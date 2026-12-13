@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 8
+contract_version: 9
 status: DRAFT (plan stage, waits on the founder plan approval)
 owner: memory-archive lane (B-9948)
 readers: memory-curation lane (B-9949)
@@ -207,6 +207,8 @@ removeAnchorSibling(p: ProjectRef, name: string): Result<void>                  
 currentCursor(p: ProjectRef): Result<number>                    // cheap read of capture_seq (5.2)
 listSessions(p: ProjectRef, opts: { afterCursor?: number; limit?: number }):
   Result<{ sessions: SessionHeader[]; cursor: number }>         // ascending capture_seq
+listRecentSessions(p: ProjectRef, opts: { limit?: number }):
+  Result<{ sessions: SessionHeader[]; upperCursor: number }>    // newest first by capture_seq; limit default 10, at most 50; upperCursor = project cursor at read time
 readEvents(p: ProjectRef, sessionId: string, opts: { afterSeq?: number; limit?: number; kinds?: EventKind[] }):
   Result<{ events: ArchiveEvent[]; lastSeq: number }>
 resolveCitation(p: ProjectRef, citation: string): Result<ArchiveEvent | { deleted: true }>
@@ -407,6 +409,7 @@ The founder rule: no manual user step except sign-in.
 A new code needs a contract version.
 
 ## Change log
+- v9 (2026-12-13): `listRecentSessions` for the curation bootstrap window (5), from the memory-curation lane.
 - v8 (2026-12-13): `removeAnchorSibling` (2.2, 5), from the memory-curation lane.
 - v7 (2026-12-13): anchor siblings `writeAnchorSibling` and `readAnchorSibling`, code `NO_ANCHOR` (2.2, 5, 12), from the memory-curation lane.
 - v6 (2026-12-13): from the archive gap analysis. Node floor 22.22 and FTS5 probe (1); guards for read and write, trust anchor, tracked and ignore checks, `.claude/` rule, exported guard names (2.2, 2.4, curation request); lock spec (2.5); per-event `head` and `tool_use_id` (3, 4.2); offsets per session (4.3); write order and visibility, read API reads the record, not the index (5.4); redaction bounds, rule fixes, `scanSecrets` input cap (7); re-redaction of stored text (7.3); delete order and secure removal (7.5); archive hook events, backfill, catch-up, worker rules (9.1b); exact hook command form (9.2); install record and restore (9.1, 9.3); children start outside the project (9.4); recall output rules (11); error codes (12).
