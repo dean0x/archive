@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 10
+contract_version: 11
 status: DRAFT (plan stage, waits on the founder plan approval)
 owner: memory-archive lane (B-9948)
 readers: memory-curation lane (B-9949)
@@ -362,6 +362,7 @@ The founder rule: no manual user step except sign-in.
   - The worker validates each item: `session_id` is a UUID; a main source is a regular file (`lstat`) named `<session_id>.jsonl` under the source root; a subagent source is a regular file named `agent-<agent id>.jsonl` in `<session_id>/subagents/` next to the main source; the first entry `cwd` of the main source resolves (2.1) to this project; `cwd` (the payload `cwd`) is used only to read HEAD for the event field `head`, and only when it resolves to the same project.
 - **Backfill.** The first `SessionStart` after `init` scans the source folder of the session and the sibling source folders whose name starts with the encoded root. It accepts a file only if it is a regular file (`lstat`) and the `cwd` of its first entry resolves (2.1) to this root and `project_id`. Else it skips the file and counts it. Oldest files first. Each run is bounded by file count and bytes. Progress is kept, so the next run continues.
 - **Catch-up.** Each `SessionStart` compares the size and the mtime of each known source with its stored offset (4.3), and also starts a worker when the queue is not empty.
+- `worker.pid` holds `{ pid, started_at }`. The live worker refreshes its mtime at each round (every round is shorter than 60 s). A pid file whose process is dead, or whose mtime is older than 60 s, counts as not alive: a new worker removes it once and retries the exclusive create.
 - `worker.pid` is a hint that saves a spawn, not a lock. A wrong hint costs one extra worker (it waits for the lock, finds no work, and exits) or a delay until the next hook. The lock and the durable queue carry the correctness.
 - The parent starts the worker with `spawn`, `shell: false`, `detached: true`, `stdio: "ignore"`, cwd outside the project, then `unref()`.
 
@@ -427,6 +428,7 @@ The founder rule: no manual user step except sign-in.
 A new code needs a contract version.
 
 ## Change log
+- v11 (2026-12-13): stale `worker.pid` rule (9.1b), from the archive revise pass.
 - v10 (2026-12-13): from the archive design review. OS lock through `lock.db` (2.5); `published` cursor and stable reads (5.2); new write order, index only under the lock from the record, tombstone filter in search, recovery rules (5.4); durable work queue and `worker.pid` hint in place of `dirty`, worker inputs and validation, `CLAUDE_CONFIG_DIR` in the env list (9.1b); `redaction_floor` (4.1, 7.3); runner-only gitleaks rules and `scanSecrets` subset (7.1, 7.4); untrusted index is refused, not rebuilt; no log without a trusted project (2.4); `TRACKED_FILES` covers `.memory` only (2.4); non-git adoption rule (2.2); `init` preflight and code order (9.1); lifecycle types and root file owner (9.1a); MCP local scope only, no `.mcp.json` route (9.6).
 - v9 (2026-12-13): `listRecentSessions` for the curation bootstrap window (5), from the memory-curation lane.
 - v8 (2026-12-13): `removeAnchorSibling` (2.2, 5), from the memory-curation lane.
