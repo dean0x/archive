@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 11
+contract_version: 12
 status: DRAFT (plan stage, waits on the founder plan approval)
 owner: memory-archive lane (B-9948)
 readers: memory-curation lane (B-9949)
@@ -348,6 +348,11 @@ The founder rule: no manual user step except sign-in.
 - Each handler is isolated: its failure is logged (9.5) and never stops the other handler. Each handler has a time budget. An unref'd watchdog exits the process with code 0 when the budget is spent.
 - The tag for a package is its handler name in the registry (`archive`, `curation`).
 - `packages/contract` holds the shared lifecycle types: `HookHandler` (input: event, parsed payload, `ProjectRef`, time budget; output: `Result<{ additionalContext?: string }>`), and the signatures of `install`, `uninstall` and `doctor`. The cli joins the `additionalContext` of both packages (archive first) into one stdout write.
+- **Participant slots** (also in `packages/contract`; the cli composes them, the packages never call each other):
+  - `ForgetParticipant`: `prepare(p, sessionIds): Result<{ token }>`, `complete(p, token, outcome: { ok: boolean }): Result<void>`, `match(p, regex, deadlineMs): Result<{ hits: { itemId }[]; complete: boolean }>`.
+  - `forget` order: the cli calls `prepare` of every participant, then the archive forget (7.5), then `complete` of every participant. If a `prepare` fails, the cli stops and the archive forget does not run. If the archive forget fails, the cli still calls `complete` with `ok: false`, so the participant keeps its block until a retry.
+  - `forget --match`: the cli calls `match` of each participant with the same deadline. A result with `complete: false` is reported as not clean, never as clean. Hits name item ids only, never matched text.
+  - `PurgeParticipant`: `purge(p): Result<void>`. `uninstall --purge` calls it before the archive removes `.memory/`. A failed `purge` stops the purge and reports the code.
 - The archive lane owns the root workspace files and `packages/cli`. The curation PR adds only its registration lines there.
 
 ### 9.1b Archive hook events
@@ -428,6 +433,7 @@ The founder rule: no manual user step except sign-in.
 A new code needs a contract version.
 
 ## Change log
+- v12 (2026-12-13): participant slots `ForgetParticipant` and `PurgeParticipant` in the lifecycle types (9.1a), from a memory-curation request.
 - v11 (2026-12-13): stale `worker.pid` rule (9.1b), from the archive revise pass.
 - v10 (2026-12-13): from the archive design review. OS lock through `lock.db` (2.5); `published` cursor and stable reads (5.2); new write order, index only under the lock from the record, tombstone filter in search, recovery rules (5.4); durable work queue and `worker.pid` hint in place of `dirty`, worker inputs and validation, `CLAUDE_CONFIG_DIR` in the env list (9.1b); `redaction_floor` (4.1, 7.3); runner-only gitleaks rules and `scanSecrets` subset (7.1, 7.4); untrusted index is refused, not rebuilt; no log without a trusted project (2.4); `TRACKED_FILES` covers `.memory` only (2.4); non-git adoption rule (2.2); `init` preflight and code order (9.1); lifecycle types and root file owner (9.1a); MCP local scope only, no `.mcp.json` route (9.6).
 - v9 (2026-12-13): `listRecentSessions` for the curation bootstrap window (5), from the memory-curation lane.
