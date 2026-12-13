@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 16
+contract_version: 17
 status: DRAFT (plan stage, waits on the founder plan approval)
 owner: memory-archive lane (B-9948)
 readers: memory-curation lane (B-9949)
@@ -332,7 +332,7 @@ Redaction runs before any write. Nothing unredacted reaches the `.memory/` folde
   4. Remove leftover temp files.
 - At start, the worker deletes any files and index rows of a tombstoned session. So a crash at any step never brings a session back.
 - `forget` of a session that already has a tombstone is not a no-op: it runs steps 2 to 4 again and returns success only after all of them and the cleanup (5.4) are done. So a retry after a crash at any step finishes the delete. Only the tombstone append is skipped.
-- `uninstall --purge` holds the install lock, then `maint.db` (zero wait, else `LOCK_BUSY`), then the main lock (2 s wait, else `LOCK_BUSY`), and keeps all three while it deletes. It deletes `project.json` first, so a holder that waited (2.5, Lock identity) stops.
+- `uninstall --purge` holds the install lock, then `maint.db` (zero wait, else `LOCK_BUSY`), then the main lock (2 s wait, else `LOCK_BUSY`), and keeps all three to the end. Under them, in this order: it calls `purge` of every participant (9.1a; `project.json` still exists, so a participant can check the project identity), then deletes `project.json` (so a holder that waited stops, 2.5 Lock identity), then removes the rest of `.memory/`.
 - `forget --match <regex>` lists the sessions whose events still match. It never prints the matched value.
 - The CLI says that the source transcript keeps the text until Claude Code deletes it. Filesystem snapshots and backups are out of scope.
 
@@ -368,7 +368,7 @@ The founder rule: no manual user step except sign-in.
   - `ForgetParticipant`: `prepare(p, sessionIds): Result<{ token }>`, `complete(p, token, outcome: { ok: boolean }): Result<void>`, `match(p, regex, deadlineMs): Result<{ hits: { itemId }[]; complete: boolean }>`.
   - `forget` order: the cli calls `prepare` of every participant, then the archive forget (7.5), then `complete` of every participant. If a `prepare` fails, the cli stops and the archive forget does not run. If the archive forget fails, the cli still calls `complete` with `ok: false`, so the participant keeps its block until a retry.
   - `forget --match`: the cli calls `match` of each participant with the same deadline. A result with `complete: false` is reported as not clean, never as clean. Hits name item ids only, never matched text.
-  - `PurgeParticipant`: `purge(p): Result<void>`. `uninstall --purge` calls it before the archive removes `.memory/`. A failed `purge` stops the purge and reports the code.
+  - `PurgeParticipant`: `purge(p): Result<void>`. `uninstall --purge` calls it under the three locks, before the archive deletes `project.json` and `.memory/` (7.5). A failed `purge` stops the purge and reports the code.
 - The archive lane owns the root workspace files and `packages/cli`. The curation PR adds only its registration lines there.
 
 ### 9.1b Archive hook events
@@ -454,6 +454,7 @@ The founder rule: no manual user step except sign-in.
 A new code needs a contract version.
 
 ## Change log
+- v17 (2026-12-14): purge order: participants `purge`, then `project.json`, then the rest of `.memory/`, all under the three locks (7.5, 9.1a); from a memory-curation question.
 - v16 (2026-12-14): from the archive design review 4. Lock identity check after each lock (2.5); cleanup also removes `-journal` sidecars of old generations and staging files (5.4); `forget` of a tombstoned session finishes the delete; `uninstall --purge` holds all three locks and deletes `project.json` first (7.5); non-git install lock at `<root>/.memory-install.lock` (9.1); checkout ids `p` and `l:<name>`, found by walking up, `head` through `git rev-parse` (9.1b); backfill and overflow folder set includes `git worktree list` checkouts, progress per folder; tail recheck before `done` (9.1b).
 - v15 (2026-12-14): from the archive design review 3. Maintenance runs one at a time under `maint.db`, samples generations under the main lock (2.5); writers raise a generation and write its data in one lock hold; cleanup of staging files and old index generations under `maint.db`, no pid rule (5.4); install lock outside the purge set, non-git in `$TMPDIR` (9.1); soft queue bound, overflow claim by rename with durable progress, dropped `SessionEnd` is a known limit; work item `checkout` and per-item `head` (4.2, 9.1b).
 - v14 (2026-12-14): from the archive revise pass 2. `appendFeedback` returns a Promise (5); the tombstone read comes before the initial header (5.4); each generation goes up before its data write (5.4); the overflow catch-up also runs the backfill scan (9.1b); `doctor --fix` removed from the install lock rule (9.1).
