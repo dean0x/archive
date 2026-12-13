@@ -10,6 +10,18 @@ execution-strategy: SEQUENTIAL_CODE_AGENTS
 context-risk: CRITICAL
 ---
 
+
+Answers recorded from the Orchestrator (2026-12-14, `orchestrator-answers-2026-12-14.md`; these do not approve the plan):
+- MCP route: local scope through `claude mcp add --scope local`, only after the linked-worktree probe (step 24). CLI recall is always present.
+- Publishing: one npm package (the cli) that bundles both modules (D-460).
+- Package name: the founder decides (card D-561). The name lives in one constant until then.
+- Cross-project recall: v1 is one project only. An opt-in comes later.
+- Retention: the default is no limit, with a `retention_days` setting.
+- AC-1 and AC-5 thresholds: the plan numbers stand; set them again from the PR 2 measurements.
+- Node floor: 22.22 (FTS5).
+- Design review pass 4 ran on this plan and contract; its results are folded in.
+
+
 Board item B-9948. Founder decision D-559 = A. Binding interface: `.devflow/docs/design/contract-archive.md` (contract v15, shared with the curation module). Where this plan and the contract differ, the contract wins.
 
 Short forms: `K/` = `packages/contract/`, `A/` = `packages/archive/`, `C/` = `packages/cli/`. Paths are relative to the repo root.
