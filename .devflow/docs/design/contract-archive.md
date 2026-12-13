@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 2
+contract_version: 3
 status: DRAFT (plan stage, waits on the founder plan approval)
 owner: memory-archive lane (B-9948)
 readers: memory-curation lane (B-9949)
@@ -61,8 +61,10 @@ A project is **active** only if `<root>/.memory/project.json` exists and parses.
 
 ```
 <root>/.memory/                 # working name; the final name follows the package name
+  .gitignore                    # one line: *
   project.json
   archive/
+    config.json                                # optional settings (section 10)
     sessions/<YYYY>/<MM>/<session_id>.json    # session header (4.1)
     sessions/<YYYY>/<MM>/<session_id>.jsonl   # events, append only (4.2)
     feedback.jsonl                             # curation feedback events (section 6)
@@ -72,7 +74,7 @@ A project is **active** only if `<root>/.memory/project.json` exists and parses.
   curation/                     # owned by the curation package
 ```
 
-- `init` adds `.memory/` to `.git/info/exclude`. It never edits a tracked `.gitignore`.
+- `init` writes `<root>/.memory/.gitignore` with the single line `*`. Git then ignores the whole data folder, in git and non-git folders alike. `init` never edits a tracked `.gitignore` or `.git/info/exclude`.
 - Files are mode 0600. Folders are mode 0700.
 - `index.db` is a cache. `reindex` rebuilds it from the JSONL files. The JSONL files are the record.
 
@@ -90,7 +92,7 @@ Stability rules:
 - A citation resolves after Claude Code deletes the source (90 days), because the archive has its own copy.
 - A re-capture of the same source never renumbers. New source entries get new seqs at the end.
 - The archive finds entries that it already has by `source_uid` (4.2). So a re-read of the source does not make duplicates.
-- A delete (section 7) removes a session. Its citations then resolve to `DELETED`, not to other text. The archive keeps a tombstone line `{session_id, deleted_at}` in `state.json`.
+- A delete (section 7) or a retention expiry (section 10) removes a session. Its citations then resolve to `{ deleted: true }` (5), never to other text. A deleted session is never captured again, even if its source still exists. The archive keeps a tombstone line `{session_id, deleted_at}` in `state.json`.
 
 ## 4. The session record
 
@@ -134,7 +136,7 @@ The header is the only file that the archive rewrites. It writes it under the lo
 | `text` | string | redacted text. At most 8,000 chars for `user` and `assistant`, at most 2,000 for `tool_use` and `tool_result`. |
 | `truncated` | boolean | true if the archive cut `text` |
 | `redactions` | integer | count of spans that redaction replaced in this event |
-| `source_uid` | string | the `uuid` of the source entry, or `h:` + the first 32 hex chars of SHA-256 over `<relative source file>\n<line number>\n<raw line>` |
+| `source_uid` | string | `<entry key>:<block index>`. The entry key is the `uuid` of the source entry, or `h:` + the first 32 hex chars of SHA-256 over `<relative source file>\n<line number>\n<raw line>`. The block index is the 0-based position of the content block in the entry that gave this event (one entry can give many events, for example a text block and two `tool_use` blocks). |
 
 Rules:
 - The archive does not keep thinking blocks, system prompts, tool definitions or images. It writes `[DROPPED:image]` in place of an image.
@@ -162,7 +164,8 @@ appendFeedback(p: ProjectRef, e: FeedbackInput): Result<{ id: string }>
 ### 5.2 Cursor: how curation reads only new turns
 - The project has one cursor: `capture_seq`, an integer in `state.json`. Each capture that adds at least one event increments it by 1 and writes the new value into the session header.
 - Curation keeps two values: the last `cursor` it saw, and per session the last `seq` it read.
-- Read loop: `listSessions({ afterCursor })` gives the sessions that got new events. For each, `readEvents({ afterSeq })` gives only the new events.
+- Read loop: `listSessions({ afterCursor })` gives the sessions whose `capture_seq` is greater than `afterCursor`, in ascending `capture_seq` order. For each, `readEvents({ afterSeq })` gives only the new events.
+- Pages: the returned `cursor` is the `capture_seq` of the last session in the page, or `afterCursor` if the page is empty. Call again with that cursor until a page is empty. Each `capture_seq` value belongs to one session only, so a page limit never skips a session. A session that gets new events later gets a new, higher `capture_seq` and comes back in a later page.
 - The cursor never goes back. `reindex` keeps it.
 
 ## 6. Feedback events (curation to archive)
@@ -225,7 +228,7 @@ The founder rule: no manual user step except sign-in.
 ### 9.1 One `init`
 - The repo ships one CLI bin. `init` runs in the project folder and does these steps, in this order:
   1. Resolve the root (2.1). Write `project.json` if it is absent (archive).
-  2. Add `.memory/` to `.git/info/exclude` (archive).
+  2. Write `.memory/.gitignore` (2.3) (archive).
   3. Write the archive settings and hook entries (9.2, 9.3).
   4. Call `install(p)` of the curation package. Curation registers its own hook entries through the helper of 9.2.
 - `init` is idempotent. A second run changes nothing and reports `already initialized`.
@@ -252,6 +255,14 @@ The founder rule: no manual user step except sign-in.
 - A hook never blocks the session: it exits 0 on every error, writes no stdout except a planned `additionalContext`, and writes errors to `.memory/<package>/errors.log` (redacted, capped).
 - Heavy work runs in a detached child. The hook itself returns in under 100 ms on a warm cache.
 
+## 10. Retention
+
+- Default: the archive keeps every session with no time limit. The reason: recall past the 90-day Claude Code cleanup is the purpose of the archive.
+- `<root>/.memory/archive/config.json` can set `{ "retention_days": <int> }`. 0 or absent means no limit.
+- An expiry pass runs after a capture, at most once a day. It removes each session whose `last_event_at` is older than the limit, the same way as `forget` (7.4), with a tombstone.
+- Curation must accept `{ deleted: true }` for a cited event, and treat that source as gone, not as a contradiction.
+
 ## Change log
+- v3 (2026-12-13): `source_uid` gets a block index (4.2); page rule for the cursor (5.2); deleted citations return `{ deleted: true }` and are never captured again (3); `.memory/.gitignore` in place of `.git/info/exclude` (2.3, 9.1); new section 10 (retention).
 - v2 (2026-12-13): add section 9 (one `init`, one settings writer, native memory off, recursion guard, hook rules), from the memory-curation lane.
 - v1 (2026-12-13): first draft. Answers the five questions of the memory-curation lane: layout (1), read interface and cursor (5, 5.2), ids (3), scope key (2.1, 2.2), feedback events (6).
