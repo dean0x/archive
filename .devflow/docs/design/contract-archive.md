@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 7
+contract_version: 8
 status: DRAFT (plan stage, waits on the founder plan approval)
 owner: memory-archive lane (B-9948)
 readers: memory-curation lane (B-9949)
@@ -60,7 +60,7 @@ The founder rule: everything is scoped to a project folder; nothing is global by
 - `remote` is information only: the origin URL with no userinfo, no query and no fragment, then redacted (7.2).
 - **Trust anchor (git projects).** `init` also writes the `project_id` to `<git common dir>/memory-anchor` (working name), mode 0600. A clone or a pull cannot write this file. A git project is active only if the anchor equals `project.json`.
 - **Non-git projects.** No anchor is possible. `init` never adopts a `.memory/` folder that it did not create in this run: it reports `UNTRUSTED_FILE` and stops.
-- **Anchor siblings.** Only the archive touches the git common dir. It exports `writeAnchorSibling(p, name, bytes)` and `readAnchorSibling(p, name)`. `name` must match `^memory-[a-z0-9-]{1,40}$` and is not `memory-anchor`. Content is at most 4 KB. The file is mode 0600, owned by the current user, and never a link. Writes use a temp file and a rename. In a non-git project both calls return `NO_ANCHOR`: the guards of 2.4 are then the only trust check, and a copied folder is a known limit.
+- **Anchor siblings.** Only the archive touches the git common dir. It exports `writeAnchorSibling(p, name, bytes)`, `readAnchorSibling(p, name)` and `removeAnchorSibling(p, name)` (an absent file is ok). `name` must match `^memory-[a-z0-9-]{1,40}$` and is not `memory-anchor`. Content is at most 4 KB. The file is mode 0600, owned by the current user, and never a link. Writes use a temp file and a rename. In a non-git project both calls return `NO_ANCHOR`: the guards of 2.4 are then the only trust check, and a copied folder is a known limit.
 
 ### 2.3 Data folder
 
@@ -203,6 +203,7 @@ guardPath(p: ProjectRef, relPath: string, mode: "read" | "write"): Result<void> 
 checkClaudeDir(root: string): Result<void>                      // 2.4
 writeAnchorSibling(p: ProjectRef, name: string, bytes: Uint8Array): Result<void>   // 2.2
 readAnchorSibling(p: ProjectRef, name: string): Result<Uint8Array>                 // 2.2
+removeAnchorSibling(p: ProjectRef, name: string): Result<void>                    // 2.2; an absent file is ok
 currentCursor(p: ProjectRef): Result<number>                    // cheap read of capture_seq (5.2)
 listSessions(p: ProjectRef, opts: { afterCursor?: number; limit?: number }):
   Result<{ sessions: SessionHeader[]; cursor: number }>         // ascending capture_seq
@@ -406,6 +407,7 @@ The founder rule: no manual user step except sign-in.
 A new code needs a contract version.
 
 ## Change log
+- v8 (2026-12-13): `removeAnchorSibling` (2.2, 5), from the memory-curation lane.
 - v7 (2026-12-13): anchor siblings `writeAnchorSibling` and `readAnchorSibling`, code `NO_ANCHOR` (2.2, 5, 12), from the memory-curation lane.
 - v6 (2026-12-13): from the archive gap analysis. Node floor 22.22 and FTS5 probe (1); guards for read and write, trust anchor, tracked and ignore checks, `.claude/` rule, exported guard names (2.2, 2.4, curation request); lock spec (2.5); per-event `head` and `tool_use_id` (3, 4.2); offsets per session (4.3); write order and visibility, read API reads the record, not the index (5.4); redaction bounds, rule fixes, `scanSecrets` input cap (7); re-redaction of stored text (7.3); delete order and secure removal (7.5); archive hook events, backfill, catch-up, worker rules (9.1b); exact hook command form (9.2); install record and restore (9.1, 9.3); children start outside the project (9.4); recall output rules (11); error codes (12).
 - v5 (2026-12-13): new `packages/cli` holds the one bin and breaks the archive-curation cycle (1, 9.1); one hook entry per event with a handler registry (9.1a, 9.2); `currentCursor` (5). From the memory-curation lane.
