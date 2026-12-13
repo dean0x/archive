@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 1
+contract_version: 2
 status: DRAFT (plan stage, waits on the founder plan approval)
 owner: memory-archive lane (B-9948)
 readers: memory-curation lane (B-9949)
@@ -218,5 +218,40 @@ Redaction runs before any write. Nothing unredacted reaches the archive folder o
 - No event for each keystroke or tool progress line. Only the entries that the parser maps (4.2).
 - No cross-project read. Every call takes one `ProjectRef`.
 
+## 9. Install, settings and hooks
+
+The founder rule: no manual user step except sign-in.
+
+### 9.1 One `init`
+- The repo ships one CLI bin. `init` runs in the project folder and does these steps, in this order:
+  1. Resolve the root (2.1). Write `project.json` if it is absent (archive).
+  2. Add `.memory/` to `.git/info/exclude` (archive).
+  3. Write the archive settings and hook entries (9.2, 9.3).
+  4. Call `install(p)` of the curation package. Curation registers its own hook entries through the helper of 9.2.
+- `init` is idempotent. A second run changes nothing and reports `already initialized`.
+- `uninstall` removes only the entries with the module tag (9.2). It keeps `.memory/` unless the user adds `--purge`.
+
+### 9.2 One writer for the settings file
+- Hooks and settings go into `<root>/.claude/settings.local.json`: project scope, not tracked, not global.
+- The archive package owns the only helper that reads and writes this file: `settingsFile.merge(p, entries)` and `settingsFile.remove(p, tag)`. Curation never writes the file itself.
+- The helper parses the file first. If the file does not parse, it changes nothing and returns `SETTINGS_UNPARSABLE`.
+- It keeps every key and hook entry that it does not own. It writes by a temp file and a rename.
+- Each hook entry that the module adds has a command that starts with the module bin. The helper finds its own entries by that bin name (the tag). It never edits an entry without the tag.
+
+### 9.3 Settings that `init` writes (archive owns them)
+- `autoMemoryEnabled: false` and `autoDreamEnabled: false` (founder rule: no native auto memory or dreaming where the modules run).
+- If a key already has another value, `init` sets the module value and reports the old value once.
+- `doctor` checks both keys, and reports a difference as a warning. `doctor` also warns when the effective `cleanupPeriodDays` is unknown or lower than 7, because the catch-up capture then has a short window.
+
+### 9.4 Recursion guard
+- Every hook of both packages first checks the env `MEMORY_INTERNAL` (working name; it follows the package name).
+- If `MEMORY_INTERNAL=1`, the hook exits 0 with no output, and captures, loads and triggers nothing.
+- Each child process that a module starts (for example the headless curator `claude -p`) gets `MEMORY_INTERNAL=1`. So the archive never captures a module child session, and a child never triggers curation.
+
+### 9.5 Hook rules for both packages
+- A hook never blocks the session: it exits 0 on every error, writes no stdout except a planned `additionalContext`, and writes errors to `.memory/<package>/errors.log` (redacted, capped).
+- Heavy work runs in a detached child. The hook itself returns in under 100 ms on a warm cache.
+
 ## Change log
+- v2 (2026-12-13): add section 9 (one `init`, one settings writer, native memory off, recursion guard, hook rules), from the memory-curation lane.
 - v1 (2026-12-13): first draft. Answers the five questions of the memory-curation lane: layout (1), read interface and cursor (5, 5.2), ids (3), scope key (2.1, 2.2), feedback events (6).
