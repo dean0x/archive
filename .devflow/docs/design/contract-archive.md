@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 4
+contract_version: 5
 status: DRAFT (plan stage, waits on the founder plan approval)
 owner: memory-archive lane (B-9948)
 readers: memory-curation lane (B-9949)
@@ -22,11 +22,13 @@ Words in this file:
 ## 1. Language and package layout
 
 - TypeScript, ESM, Node 22.13 or later (the first Node 22 without a flag for `node:sqlite`).
-- One npm workspace, three packages:
+- One npm workspace, four packages:
   - `packages/contract`: types, JSON schemas, the parse functions and the id helpers. No I/O.
-  - `packages/archive`: capture hooks, redaction, store, index, recall (MCP server and CLI), and the read API below.
+  - `packages/archive`: capture, redaction, store, index, recall engine, the MCP server, the settings helper (9.2), and the read API below.
   - `packages/curation`: the curation module (owned by the curation lane).
-- Curation imports the read API from `packages/archive`. Curation never opens archive files or the SQLite file itself.
+  - `packages/cli`: the one bin. It depends on archive and curation, and composes `init`, `uninstall`, `doctor`, the recall commands and the hook entry points. It holds no domain logic.
+- Import direction: `cli` imports `archive` and `curation`; `curation` imports the read API of `archive`; both import `contract`. `archive` never imports `curation`. No cycle.
+- Curation never opens archive files or the SQLite file itself.
 - The SQLite engine is the built-in `node:sqlite` (FTS5 is present: probe on Node 22.22.3 and 24.8.0, 2026-12-13). No native module.
 - Every API in this contract returns a `Result` (`{ ok: true, value } | { ok: false, error: { code, message } }`). No API throws.
 
@@ -159,6 +161,7 @@ Exported from `packages/archive`. All calls are read only, except `appendFeedbac
 
 ```ts
 resolveProject(cwd: string): Result<ProjectRef>                 // { root, projectId }
+currentCursor(p: ProjectRef): Result<number>                    // cheap read of capture_seq (5.2), no page read
 listSessions(p: ProjectRef, opts: { afterCursor?: number; limit?: number }):
   Result<{ sessions: SessionHeader[]; cursor: number }>         // ordered by capture_seq, ascending
 readEvents(p: ProjectRef, sessionId: string, opts: { afterSeq?: number; limit?: number; kinds?: EventKind[] }):
@@ -249,20 +252,26 @@ Redaction runs before any write. Nothing unredacted reaches the archive folder o
 The founder rule: no manual user step except sign-in.
 
 ### 9.1 One `init`
-- The repo ships one CLI bin. `init` runs in the project folder and does these steps, in this order:
-  1. Resolve the root (2.1). Write `project.json` if it is absent (archive).
-  2. Write `.memory/.gitignore` (2.3) (archive).
-  3. Write the archive settings and hook entries (9.2, 9.3).
-  4. Call `install(p)` of the curation package. Curation registers its own hook entries through the helper of 9.2.
+- `packages/cli` ships the one bin. Each of archive and curation exports `install(p)`, `uninstall(p)` and `doctor(p)`, and a list of hook handlers. They never call each other for this.
+- `init` runs in the project folder. `cli` does these steps, in this order:
+  1. `archive.install(p)`: resolve the root (2.1), write `project.json` if it is absent, write `.memory/.gitignore` (2.3), write the settings of 9.3.
+  2. `curation.install(p)`.
+  3. Write the hook entries (9.2) for the union of the events that the two handler lists need.
 - `init` is idempotent. A second run changes nothing and reports `already initialized`.
-- `uninstall` removes only the entries with the module tag (9.2). It keeps `.memory/` unless the user adds `--purge`.
+- `uninstall` calls both `uninstall(p)` functions, then removes the module hook entries (9.2). It keeps `.memory/` unless the user adds `--purge`.
+
+### 9.1a One Node start per hook event
+- Settings hold one hook entry per event: `<bin> hook <event>` (for example `<bin> hook stop`).
+- That process reads stdin once, applies the recursion guard (9.4), resolves the project once, and runs the handlers of both packages for the event, in a fixed order: archive first, then curation.
+- Each handler is isolated: its failure is logged (9.5) and never stops the other handler.
+- The tag for a package is its handler name in the registry (`archive`, `curation`), not a settings entry. A package that is not installed has no handlers in the registry.
 
 ### 9.2 One writer for the settings file
 - Hooks and settings go into `<root>/.claude/settings.local.json`: project scope, not tracked, not global.
-- The archive package owns the only helper that reads and writes this file: `settingsFile.merge(p, entries)` and `settingsFile.remove(p, tag)`. Curation never writes the file itself.
+- The archive package owns the only helper that reads and writes this file: `settingsFile.merge(p, entries)` and `settingsFile.remove(p)`. `cli` calls it. Curation never writes the file itself.
 - The helper parses the file first. If the file does not parse, it changes nothing and returns `SETTINGS_UNPARSABLE`.
 - It keeps every key and hook entry that it does not own. It writes by a temp file and a rename.
-- Each hook entry that the module adds has a command that starts with the module bin. The helper finds its own entries by that bin name (the tag). It never edits an entry without the tag.
+- Each hook entry that the module adds has the command `<quoted bin path> hook <event>`. The helper finds its own entries when the command, after unquoting, starts with the bin and ends with `hook <known event>`. It never edits any other entry.
 
 ### 9.3 Settings that `init` writes (archive owns them)
 - `autoMemoryEnabled: false` and `autoDreamEnabled: false` (founder rule: no native auto memory or dreaming where the modules run).
@@ -287,6 +296,7 @@ The founder rule: no manual user step except sign-in.
 - Curation must accept `{ deleted: true }` for a cited event, and treat that source as gone, not as a contradiction.
 
 ## Change log
+- v5 (2026-12-13): new `packages/cli` holds the one bin and breaks the archive-curation cycle (1, 9.1); one hook entry per event, `<bin> hook <event>`, with a handler registry (9.1a, 9.2); `currentCursor` (5). From the memory-curation lane.
 - v4 (2026-12-13): root from `CLAUDE_PROJECT_DIR` (2.1); origin guard against files that come with a clone (2.1); forks and `forked_from`, reopen of `status` (3, 4.1); tombstones move to `tombstones.jsonl` with `reason` (3); `listDeletions` and `scanSecrets` (5, 5.3, 7.4, from the memory-curation lane); secret-file rule correlates by `tool_use_id`, and every stored string is redacted (7.2); `cleanupPeriodDays` default is 30, not 90 (3, 9.3).
 - v3 (2026-12-13): `source_uid` gets a block index (4.2); page rule for the cursor (5.2); deleted citations return `{ deleted: true }` and are never captured again (3); `.memory/.gitignore` in place of `.git/info/exclude` (2.3, 9.1); new section 10 (retention).
 - v2 (2026-12-13): add section 9 (one `init`, one settings writer, native memory off, recursion guard, hook rules), from the memory-curation lane.
