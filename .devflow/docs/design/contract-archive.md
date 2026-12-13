@@ -1,14 +1,14 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 3
+contract_version: 4
 status: DRAFT (plan stage, waits on the founder plan approval)
 owner: memory-archive lane (B-9948)
 readers: memory-curation lane (B-9949)
 created: 2026-12-13
 ---
 
-# Archive contract v1
+# Archive contract (version: see `contract_version` above)
 
 This file is the shared interface between the two packages of the `memory` repo (working name).
 The archive package owns it. The curation package reads it.
@@ -41,11 +41,18 @@ The founder rule: everything is scoped to a project folder; nothing is global by
 2. If `cwd` is not inside a git work tree, the root is the nearest ancestor folder (or `cwd`) that holds `.memory/project.json`.
 3. Bare repos and a `--git-common-dir` that does not end in `/.git` give `NOT_A_PROJECT`.
 
-A project is **active** only if `<root>/.memory/project.json` exists and parses. The capture hooks do nothing (exit 0, no output) for a folder that is not active.
+A project is **active** only if `<root>/.memory/project.json` exists, parses, and passes the origin guard below. The capture hooks do nothing (exit 0, no output) for a folder that is not active.
+
+**Origin guard.** A cloned repo can carry files under `.memory/` that capture did not write. So every read of `project.json`, `config.json`, `state.json`, `tombstones.jsonl`, `feedback.jsonl` and session files checks, with `lstat`:
+- the file and each folder from `<root>/.memory` down to it is not a symbolic link;
+- the current user owns it;
+- a file has mode 0600 and a folder has mode 0700 (git never checks out a file with mode 0600).
+A file that fails the guard gives `UNTRUSTED_FILE`. The archive never reads it and never repairs it. `doctor` reports it, and also reports any file under `.memory/` that git tracks.
 
 - A separate clone is a separate folder, so it is a separate project. The archive does not join clones by remote URL. The `remote` field (2.2) lets curation do that later, if the founder wants it.
-- A session whose `cwd` is a subfolder of the root belongs to that root.
-- A session that changes folders mid-session belongs to the root of its first `cwd`.
+- A hook resolves the root from `CLAUDE_PROJECT_DIR` (the folder where the session started), not from the payload `cwd`. The payload `cwd` follows `cd` and worktree entry, so it can change during a session. If `CLAUDE_PROJECT_DIR` is absent, the hook uses the `cwd` of the first source entry.
+- A session that starts in a subfolder of the root belongs to that root.
+- A session that later moves to another folder stays in the project where it started.
 
 ### 2.2 `project.json`
 
@@ -70,6 +77,7 @@ A project is **active** only if `<root>/.memory/project.json` exists and parses.
     feedback.jsonl                             # curation feedback events (section 6)
     index.db                                   # SQLite + FTS5; rebuilt from the JSONL files
     state.json                                 # capture cursor and per-source byte offsets
+    tombstones.jsonl                           # deleted sessions, append only (3, 5.3)
     lock                                       # single-writer lock
   curation/                     # owned by the curation package
 ```
@@ -89,10 +97,11 @@ A project is **active** only if `<root>/.memory/project.json` exists and parses.
 | Commit | 40-hex git SHA | `head_start` and `head_end` in the session header (4.1). An event has no own commit. Cite the header SHA. |
 
 Stability rules:
-- A citation resolves after Claude Code deletes the source (90 days), because the archive has its own copy.
+- A citation resolves after Claude Code deletes the source (`cleanupPeriodDays`: default 30, 90 on the founder machine), because the archive has its own copy.
+- A forked session (`/branch`, `--fork-session`) gets a new session id and its own record. Its copied history becomes events of the new record too. The header field `forked_from` names the parent session id when the source shows it, else null.
 - A re-capture of the same source never renumbers. New source entries get new seqs at the end.
 - The archive finds entries that it already has by `source_uid` (4.2). So a re-read of the source does not make duplicates.
-- A delete (section 7) or a retention expiry (section 10) removes a session. Its citations then resolve to `{ deleted: true }` (5), never to other text. A deleted session is never captured again, even if its source still exists. The archive keeps a tombstone line `{session_id, deleted_at}` in `state.json`.
+- A delete (section 7) or a retention expiry (section 10) removes a session. Its citations then resolve to `{ deleted: true }` (5), never to other text. A deleted session is never captured again, even if its source still exists. The archive appends a tombstone line to `tombstones.jsonl`: `{ "n": <int from 1>, "session_id": "<uuid>", "deleted_at": "<ISO 8601 UTC>", "reason": "forget" | "retention" }`. `forget` means a user removed the session (for example because of a leaked secret): curation then purges every item and history entry that cites it. `retention` means an expiry: curation only marks the source as gone.
 
 ## 4. The session record
 
@@ -122,7 +131,8 @@ The header is the only file that the archive rewrites. It writes it under the lo
 | `capture_seq` | integer | the project cursor value of the last capture that added events (5.2) |
 | `cc_version` | string or null | Claude Code version from the source, if present |
 | `redaction` | `{ "rules": "<ruleset id>", "version": <int> }` | the rule set of the newest events |
-| `status` | `"open"`, `"ended"` | |
+| `status` | `"open"`, `"ended"` | A resumed session goes back to `"open"`. A session can end many times (`SessionEnd` also fires on `resume` and `clear`). |
+| `forked_from` | UUID or null | see 3 |
 
 ### 4.2 Event (one line of `<session_id>.jsonl`)
 
@@ -155,6 +165,9 @@ readEvents(p: ProjectRef, sessionId: string, opts: { afterSeq?: number; limit?: 
   Result<{ events: ArchiveEvent[]; lastSeq: number }>
 resolveCitation(p: ProjectRef, citation: string): Result<ArchiveEvent | { deleted: true }>
 appendFeedback(p: ProjectRef, e: FeedbackInput): Result<{ id: string }>
+listDeletions(p: ProjectRef, opts: { afterCursor?: number; limit?: number }):
+  Result<{ deletions: { session_id: string; deleted_at: string; reason: "forget" | "retention" }[]; cursor: number }>
+scanSecrets(text: string): Result<{ hits: { ruleId: string; start: number; end: number }[] }>   // pure, no I/O
 ```
 
 ### 5.1 Limits
@@ -167,6 +180,10 @@ appendFeedback(p: ProjectRef, e: FeedbackInput): Result<{ id: string }>
 - Read loop: `listSessions({ afterCursor })` gives the sessions whose `capture_seq` is greater than `afterCursor`, in ascending `capture_seq` order. For each, `readEvents({ afterSeq })` gives only the new events.
 - Pages: the returned `cursor` is the `capture_seq` of the last session in the page, or `afterCursor` if the page is empty. Call again with that cursor until a page is empty. Each `capture_seq` value belongs to one session only, so a page limit never skips a session. A session that gets new events later gets a new, higher `capture_seq` and comes back in a later page.
 - The cursor never goes back. `reindex` keeps it.
+
+### 5.3 Deletions cursor
+- `listDeletions({ afterCursor })` gives the tombstones with `n` greater than `afterCursor`, in ascending `n` order. The returned `cursor` is the `n` of the last tombstone in the page, or `afterCursor` if the page is empty.
+- Curation keeps this cursor apart from the capture cursor, and reacts to a `forget` without a full scan.
 
 ## 6. Feedback events (curation to archive)
 
@@ -204,14 +221,20 @@ Redaction runs before any write. Nothing unredacted reaches the archive folder o
 4. Secret assignments: in `NAME=value`, `NAME: value` and `"name": "value"`, the value when NAME contains `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `API_KEY`, `APIKEY`, `PRIVATE_KEY`, `CREDENTIAL` or `AUTH` (case ignored), and the value is 8 chars or more.
 5. Userinfo in URLs: `scheme://user:pass@host` becomes `scheme://[REDACTED:url-userinfo]@host`.
 6. JSON Web Tokens: three base64url parts separated by dots, the first part starting with `eyJ`.
-7. Secret files: a `tool_result` for a read of a path whose base name matches `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `credentials*`, `.npmrc`, `.netrc` or `.pgpass` becomes `[DROPPED:secret-file]`.
+7. Secret files: a `tool_result` for a read of a path whose base name matches `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `credentials*`, `.npmrc`, `.netrc` or `.pgpass` becomes `[DROPPED:secret-file]`. The parser finds the path in the matching `tool_use` input by `tool_use_id`. If it cannot find the `tool_use`, it treats the result as a normal result.
+9. Every stored string goes through the same redaction, not only event text: `title`, `cwd_rel`, `git_branch`, feedback `note`, and each line of `errors.log`.
 8. High-entropy strings: a token of 32 chars or more from the base64 or hex alphabet, with Shannon entropy above the threshold of the rule set, next to an assignment or a key-like name.
 
 ### 7.3 Re-redaction
 - A new rule set version applies to new events at once.
-- `redact --rerun` re-redacts archived sessions from their source, while the source still exists (at most 90 days). It keeps every seq. An event whose source is gone keeps its old redaction.
+- `redact --rerun` re-redacts archived sessions from their source, while the source still exists (at most `cleanupPeriodDays`). It keeps every seq. An event whose source is gone keeps its old redaction.
 
-### 7.4 Delete
+### 7.4 `scanSecrets` for curation
+- `packages/archive` exports `scanSecrets(text)` (5). It uses the same rule set as 7.2, rules 1 to 6 and 8 (rule 7 needs a tool context).
+- A hit gives only `ruleId`, `start` and `end`. The result never carries the matched value or a part of it.
+- Curation calls it on every item write, at render and at promotion. Curation keeps no copy of the rules.
+
+### 7.5 Delete
 - `forget <session_id>` removes the two session files and their index rows, and writes the tombstone (3).
 - `forget --match <regex>` finds events whose text still matches, so that the user can delete the sessions. The archive never prints the matched value.
 
@@ -244,7 +267,8 @@ The founder rule: no manual user step except sign-in.
 ### 9.3 Settings that `init` writes (archive owns them)
 - `autoMemoryEnabled: false` and `autoDreamEnabled: false` (founder rule: no native auto memory or dreaming where the modules run).
 - If a key already has another value, `init` sets the module value and reports the old value once.
-- `doctor` checks both keys, and reports a difference as a warning. `doctor` also warns when the effective `cleanupPeriodDays` is unknown or lower than 7, because the catch-up capture then has a short window.
+- `doctor` checks both keys, and reports a difference as a warning. `doctor` reads the settings files to find the effective `cleanupPeriodDays` (default 30). It warns when the value is unknown or lower than 7, because the catch-up capture then has a short window. `doctor` also reports `CLAUDE_CODE_DISABLE_AUTO_MEMORY=0` in the environment, because that value turns auto memory on over the setting.
+- `autoDreamEnabled` is not in the public docs. `init` writes it as a best effort. `doctor` cannot confirm that it has an effect.
 
 ### 9.4 Recursion guard
 - Every hook of both packages first checks the env `MEMORY_INTERNAL` (working name; it follows the package name).
@@ -259,10 +283,11 @@ The founder rule: no manual user step except sign-in.
 
 - Default: the archive keeps every session with no time limit. The reason: recall past the 90-day Claude Code cleanup is the purpose of the archive.
 - `<root>/.memory/archive/config.json` can set `{ "retention_days": <int> }`. 0 or absent means no limit.
-- An expiry pass runs after a capture, at most once a day. It removes each session whose `last_event_at` is older than the limit, the same way as `forget` (7.4), with a tombstone.
+- An expiry pass runs after a capture, at most once a day. It removes each session whose `last_event_at` is older than the limit, the same way as `forget` (7.5), with a tombstone with `reason: "retention"`.
 - Curation must accept `{ deleted: true }` for a cited event, and treat that source as gone, not as a contradiction.
 
 ## Change log
+- v4 (2026-12-13): root from `CLAUDE_PROJECT_DIR` (2.1); origin guard against files that come with a clone (2.1); forks and `forked_from`, reopen of `status` (3, 4.1); tombstones move to `tombstones.jsonl` with `reason` (3); `listDeletions` and `scanSecrets` (5, 5.3, 7.4, from the memory-curation lane); secret-file rule correlates by `tool_use_id`, and every stored string is redacted (7.2); `cleanupPeriodDays` default is 30, not 90 (3, 9.3).
 - v3 (2026-12-13): `source_uid` gets a block index (4.2); page rule for the cursor (5.2); deleted citations return `{ deleted: true }` and are never captured again (3); `.memory/.gitignore` in place of `.git/info/exclude` (2.3, 9.1); new section 10 (retention).
 - v2 (2026-12-13): add section 9 (one `init`, one settings writer, native memory off, recursion guard, hook rules), from the memory-curation lane.
 - v1 (2026-12-13): first draft. Answers the five questions of the memory-curation lane: layout (1), read interface and cursor (5, 5.2), ids (3), scope key (2.1, 2.2), feedback events (6).
