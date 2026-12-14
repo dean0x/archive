@@ -1,9 +1,16 @@
 import { dirname, join } from 'node:path';
 import { err, parseEvent, parseHeader, parseState, parseTombstone } from '@internal/contract';
-import type { ProjectRef, Result, SessionHeader } from '@internal/contract';
+import type { ArchiveState, ProjectRef, Result, SessionHeader } from '@internal/contract';
 import { appendPrivate, atomicWrite, makePrivateDir } from '../../packages/archive/src/fsx.js';
 import { guardPath } from '../../packages/archive/src/guards.js';
 import { SESSIONS_PATH, STATE_PATH, TOMBSTONES_PATH, pathsForHeader } from '../../packages/archive/src/store/paths.js';
+
+export function fixtureState(overrides: Partial<ArchiveState> = {}): ArchiveState {
+  return {
+    published: 0, index_gen: 1, gen_record: 0, gen_feedback: 0, strings_redaction_floor: 0,
+    hmac_key: 'a'.repeat(64), last_expiry_at: null, backfill: {}, overflow: null, ...overrides,
+  };
+}
 
 function fixtureHeader(p: ProjectRef, input: unknown): Result<SessionHeader> {
   const header = parseHeader(input);

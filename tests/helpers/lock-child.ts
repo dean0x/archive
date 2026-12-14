@@ -46,6 +46,18 @@ if (action === 'crash') {
   const path = action === 'git-install'
     ? join(root, NAMES.gitDir, NAMES.gitInstallLock) : join(root, NAMES.nonGitInstallLock);
   process.stdout.write(JSON.stringify(lock.withFileLock(path, 25, () => ok(true))));
+} else if (action === 'hold-main') {
+  const release = join(root, 'release-lock-fixture');
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  const result = lock.withMaintLock(p.value, () => lock.withLock(p.value, 0, 10_000, () => {
+    process.stdout.write('acquired\n');
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      if (existsSync(release)) return ok(undefined);
+      Atomics.wait(wait, 0, 0, 10);
+    }
+    return err('IO_ERROR');
+  }));
+  process.exitCode = result.ok ? 0 : 3;
 } else if (action === 'maint') {
   process.stdout.write(JSON.stringify(lock.withMaintLock(p.value, () => ok(true))));
 } else if (action === 'main') {

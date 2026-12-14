@@ -1,0 +1,104 @@
+import { appendFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { NAMES, err, ok, parseFeedbackEvent } from '@internal/contract';
+import type { FeedbackInput, ProjectRef } from '@internal/contract';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { fixtureState, writeFixtureState } from '../../../tests/helpers/record-fixture.js';
+import { spawnReadyChild } from '../../../tests/helpers/spawn.js';
+import * as fsx from '../src/fsx.js';
+import { archivePath } from '../src/guards.js';
+import { checkActiveProject } from '../src/project.js';
+import { createRedactionRunner } from '../src/redact/runner.js';
+import { createFeedbackWriter } from '../src/store/feedback.js';
+import { FEEDBACK_PATH } from '../src/store/paths.js';
+import { readState } from '../src/store/state.js';
+import { RULE_SAMPLES } from './fixtures/rule-samples.js';
+
+const entry = new URL('../dist/redact/worker-entry.js', import.meta.url);
+const input: FeedbackInput = { kind: 'item_applied', item_id: 'fixture:1', session_id: null, citation: null, note: 'ok' };
+let p: ProjectRef;
+let log: string;
+
+beforeEach(() => {
+  p = unwrap(checkActiveProject(initializedRoot()));
+  log = join(p.root, FEEDBACK_PATH);
+  unwrap(writeFixtureState(p, fixtureState({ gen_record: 8 })));
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  rmSync(p.root, { recursive: true });
+});
+
+function writer(worker: string | URL = entry) {
+  return createFeedbackWriter(() => createRedactionRunner(worker));
+}
+
+function storedFeedback() {
+  return readFileSync(log, 'utf8').trimEnd().split('\n').map(line => unwrap(parseFeedbackEvent(JSON.parse(line))));
+}
+
+it('rejects bad feedback before it can open a lock', async () => {
+  const append = writer();
+  for (const change of [{ item_id: 'a b' }, { item_id: 'x'.repeat(201) }, { note: 'x'.repeat(501) }, { citation: '../x' }]) {
+    expect(await append(p, { ...input, ...change })).toEqual(err('BAD_INPUT'));
+  }
+  expect(existsSync(join(p.root, archivePath(NAMES.lock)))).toBe(false);
+});
+
+it('redacts a runner-only rule and replaces a partial last line with the next id', async () => {
+  const sample = RULE_SAMPLES['1password-service-account-token'];
+  if (sample === undefined) return expect.unreachable();
+  const append = writer();
+  const start = Date.now();
+  expect(await append(p, { ...input, note: sample.text })).toEqual(ok({ id: 'fb-1' }));
+  appendFileSync(log, '{"id":"fb-2"');
+  expect(await append(p, input)).toEqual(ok({ id: 'fb-2' }));
+
+  const stored = storedFeedback();
+  expect(stored.map(event => event.id)).toEqual(['fb-1', 'fb-2']);
+  expect(stored[0]?.note).toMatch(/\[REDACTED:[^\]]+\]/u);
+  expect(stored[0]?.note).not.toContain(sample.text.slice(...sample.span));
+  expect(Date.parse(stored[1]?.ts ?? '')).toBeGreaterThanOrEqual(start);
+  expect(statSync(log).mode & 0o777).toBe(0o600);
+  expect(readState(p)).toEqual(ok(fixtureState({ gen_record: 8, gen_feedback: 2 })));
+  expect(existsSync(join(p.root, archivePath(NAMES.queueDir)))).toBe(false);
+});
+
+it('raises the feedback generation before an append that fails', async () => {
+  let generation: number | undefined;
+  vi.spyOn(fsx, 'appendPrivate').mockImplementation(() => {
+    generation = unwrap(readState(p)).gen_feedback;
+    return err('IO_ERROR');
+  });
+  expect(await writer()(p, input)).toEqual(err('IO_ERROR'));
+  expect(generation).toBe(1);
+  expect(existsSync(log)).toBe(false);
+});
+
+it('stores the drop marker on a worker time-out', async () => {
+  const worker = join(p.root, 'wait.mjs');
+  writeFileSync(worker, `
+    import { parentPort } from 'node:worker_threads';
+    parentPort.on('message', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 4_000));
+  `);
+  expect(await writer(worker)(p, input)).toEqual(ok({ id: 'fb-1' }));
+  expect(storedFeedback()[0]?.note).toBe('[DROPPED:redaction-error]');
+});
+
+it('waits at most two seconds on the main lock of a maintenance hold', async () => {
+  const childPath = fileURLToPath(new URL('../../../tests/helpers/lock-child.ts', import.meta.url));
+  const holder = spawnReadyChild(process.execPath, [childPath, 'hold-main'], 'acquired\n', p.root);
+  expect(await holder.ready).toBe(true);
+  const start = performance.now();
+  const result = await writer()(p, input);
+  const elapsed = performance.now() - start;
+  writeFileSync(join(p.root, 'release-lock-fixture'), '');
+  expect(await holder.exit).toBe(0);
+  expect(result).toEqual(err('LOCK_BUSY'));
+  expect(elapsed).toBeGreaterThan(1_950);
+  expect(elapsed).toBeLessThan(3_500);
+  expect(readState(p)).toEqual(ok(fixtureState({ gen_record: 8 })));
+  expect(existsSync(log)).toBe(false);
+});
