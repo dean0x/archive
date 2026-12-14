@@ -1,7 +1,7 @@
 ---
 type: design-artifact
 version: 1
-status: DRAFT
+status: APPROVED
 issue: pending
 title: "Curation module: scoped lessons, pitfalls and decisions from the session archive"
 slug: curation-module
@@ -9,7 +9,7 @@ created: 2026-12-13T23:57:00
 execution-strategy: SEQUENTIAL_CODE_AGENTS
 context-risk: HIGH
 ---
-Status DRAFT: the founder approves every plan; this becomes APPROVED only after the Orchestrator relays that approval.
+Status APPROVED: the founder approved this plan on 2026-12-14 (board drag, relayed by the Orchestrator).
 
 ## Acceptance Criteria
 
