@@ -1,12 +1,12 @@
 import {
   isAgentId, isCheckout, isCitation, isCommitSha, isEventAgent, isFileComponent, isHash,
-  isItemId, isProjectId, isRecallCitation, isSessionId, isSourceUid, subagentFileId,
+  isItemId, isProjectId, isRecallCitation, isSessionId, isSourceUid, parseFeedbackId, subagentFileId,
 } from './ids.js';
 import { err, ok } from './result.js';
 import type { Result } from './result.js';
 import { EVENT_KINDS, FEEDBACK_KINDS, HOOK_EVENTS } from './types.js';
 import type {
-  ArchiveConfig, ArchiveEvent, ArchiveState, BackfillProgress, CursorOptions, EventKind, FeedbackInput,
+  ArchiveConfig, ArchiveEvent, ArchiveState, BackfillProgress, CursorOptions, EventKind, FeedbackEvent, FeedbackInput,
   HookPayload, InstallState, ProjectFile, QueueItem, ReadEventsOptions, RecentSessionOptions, SearchParams,
   SessionHeader, ShowParams, SourceFileOffset, SourceOffsets, Tombstone, WorkerPid,
 } from './types.js';
@@ -218,9 +218,20 @@ export const parseTombstone = parseWith(shape<Tombstone>({
   n: positive, session_id: sessionId, deleted_at: utc, reason: oneOf('forget', 'retention'),
 }));
 
-export const parseFeedbackInput = parseWith(shape<FeedbackInput>({
+const feedbackFields = {
   kind: oneOf(...FEEDBACK_KINDS), item_id: fromGuard(isItemId), session_id: nullable(sessionId),
   citation: nullable(fromGuard(isCitation)), note: cappedText(500),
+};
+
+export const parseFeedbackInput = parseWith(shape<FeedbackInput>(feedbackFields));
+
+export const parseFeedbackEvent = parseWith(shape<FeedbackEvent>({
+  ...feedbackFields,
+  id: (input) => {
+    const id = parseFeedbackId(input);
+    return id.ok ? id.value : undefined;
+  },
+  ts: utc,
 }));
 
 export const parseConfig = parseWith<ArchiveConfig>((input) => {

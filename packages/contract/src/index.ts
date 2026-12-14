@@ -16,7 +16,8 @@ export type {
   ShowParams, SourceFileOffset, SourceOffsets, Tombstone, WorkerPid,
 } from './types.js';
 export {
-  parseConfig, parseCursorOptions, parseEvent, parseFeedbackInput, parseHeader, parseHookPayload, parseInstall,
+  parseConfig, parseCursorOptions, parseEvent, parseFeedbackEvent, parseFeedbackInput, parseHeader, parseHookPayload,
+  parseInstall,
   parseJson, parseProject, parseQueueItem, parseReadEventsOptions, parseRecentSessionOptions,
   parseSearchParams, parseShowParams, parseSrc, parseState, parseTombstone, parseWorkerPid,
 } from './parse.js';

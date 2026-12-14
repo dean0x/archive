@@ -110,6 +110,21 @@ it('enforces tombstone reasons and feedback limits before accepting the record',
   expect(contract.parseFeedbackInput({ ...feedback, note: 'x'.repeat(501) })).toEqual(contract.err('BAD_INPUT'));
 });
 
+it('parses stored feedback with an assigned id and UTC timestamp', () => {
+  const event = {
+    id: 'fb-1', ts: at, kind: 'item_applied', item_id: 'fixture:23',
+    session_id: null, citation: null, note: '[DROPPED:redaction-error]',
+  };
+  expect(contract).toHaveProperty('parseFeedbackEvent');
+  expect(contract.parseFeedbackEvent(event)).toEqual(contract.ok(event));
+  for (const invalid of [
+    { id: 'fb-0' }, { id: 'fb-01' }, { ts: '2026-02-30T00:00:00Z' },
+    { item_id: 'with spaces' }, { note: 'x'.repeat(501) }, { extra: true },
+  ]) {
+    expect(contract.parseFeedbackEvent({ ...event, ...invalid })).toEqual(contract.err('BAD_INPUT'));
+  }
+});
+
 it('accepts zero retention and preserves the distinction between missing and present old settings', () => {
   expect(contract).toHaveProperty('parseConfig');
   expect(contract.parseConfig({})).toEqual(contract.ok({}));
