@@ -301,7 +301,7 @@ export function descriptorStat(fd: number): Result<BigIntStats> {
 export type DescriptorLister = (path: string) => readonly string[];
 
 // List names only. A Dir read also runs lstat on each /dev/fd entry, and that fails with EBADF
-// on the macOS runner, so every read fails. A names-only listing makes no per-entry call.
+// on some macOS versions (seen on Darwin 25), so every read fails. A names-only listing makes no per-entry call.
 // A listed descriptor that closes before fstat is skipped by the caller.
 function descriptorIds(path: string, list: DescriptorLister): Result<readonly number[]> {
   const limit = 4_096;
