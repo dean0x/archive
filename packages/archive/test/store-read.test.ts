@@ -1,10 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES, err, ok, parseHeader, parseProjectId, parseStagingName } from '@internal/contract';
 import type { ArchiveEvent, ArchiveState, ProjectRef, SessionHeader, Tombstone } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { initializedRoot, OTHER_ID, unwrap } from '../../../tests/helpers/archive-project.js';
+import {
+  appendFixtureEvent, appendFixtureTombstone, writeFixtureHeader, writeFixtureState,
+} from '../../../tests/helpers/record-fixture.js';
 import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
 import { findHeader, scanHeaders } from '../src/store/headers.js';
@@ -246,4 +249,45 @@ it('refuses a malformed deletion or a repeated tombstone cursor', () => {
 it('refuses a linked tombstone file instead of returning no deletions', () => {
   symlinkSync(p.root, join(p.root, archivePath(NAMES.tombstones)));
   expect(readTombstones(p)).toEqual(err('UNTRUSTED_FILE'));
+});
+
+it('writes a test record in stages without the capture writer', () => {
+  const initial = header(0);
+  const captured = header(1);
+  const value = state();
+  expect(writeFixtureState(p, { ...value, published: 0 })).toEqual(ok(undefined));
+  expect(writeFixtureHeader(p, initial)).toEqual(ok(undefined));
+  expect(appendFixtureEvent(p, initial, event(1))).toEqual(ok(undefined));
+  expect(scanHeaders(p)).toEqual(ok([]));
+  expect(writeFixtureHeader(p, captured)).toEqual(ok(undefined));
+  expect(writeFixtureState(p, { ...value, published: 1 })).toEqual(ok(undefined));
+  expect(appendFixtureEvent(p, captured, event(2))).toEqual(ok(undefined));
+  expect(appendFixtureTombstone(p, tombstone(1))).toEqual(ok(undefined));
+  expect(scanHeaders(p)).toEqual(ok([captured]));
+  expect(events()).toEqual(ok([event(1), event(2)]));
+  expect(readState(p)).toEqual(ok({ ...value, published: 1 }));
+  expect(readTombstones(p)).toEqual(ok([tombstone(1)]));
+});
+
+it('writes fixture files and folders with the record modes', () => {
+  const initial = header(0);
+  unwrap(writeFixtureHeader(p, initial));
+  unwrap(appendFixtureEvent(p, initial, event(1)));
+  unwrap(writeFixtureState(p, state()));
+  unwrap(appendFixtureTombstone(p, tombstone(1)));
+  const paths = unwrap(pathsForHeader(initial));
+  for (const path of [paths.header, paths.events, archivePath(NAMES.state), archivePath(NAMES.tombstones)]) {
+    expect(statSync(join(p.root, path)).mode & 0o777).toBe(0o600);
+  }
+  expect(statSync(join(p.root, paths.dir)).mode & 0o777).toBe(0o700);
+});
+
+it('does not write a fixture header to a linked folder', () => {
+  symlinkSync(p.root, join(p.root, archivePath(NAMES.sessionsDir)));
+  expect(writeFixtureHeader(p, header(0))).toEqual(err('UNTRUSTED_FILE'));
+});
+
+it('refuses an invalid fixture record before any append', () => {
+  expect(appendFixtureTombstone(p, { ...tombstone(1), n: 0 })).toEqual(err('BAD_INPUT'));
+  expect(readTombstones(p)).toEqual(ok([]));
 });
