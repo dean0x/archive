@@ -23,24 +23,31 @@ export function currentCursor(p: ProjectRef): Result<number> {
   return project.ok ? readPublished(p) : project;
 }
 
-function stableSessions(p: ProjectRef, afterScan: () => void): Result<{ sessions: SessionHeader[]; published: number }> {
-  const project = recheckProject(p);
-  if (!project.ok) return project;
-  for (let scan = 0; scan < MAX_STABLE_SCANS; scan += 1) {
-    const p1 = readPublished(p);
-    if (!p1.ok) return p1;
-    const headers = scanHeaders(p);
-    if (!headers.ok) return headers;
-    afterScan();
-    const p2 = readPublished(p);
-    if (!p2.ok) return p2;
-    if (p1.value !== p2.value) continue;
+type SessionSnapshot = { sessions: SessionHeader[]; published: number };
 
-    const tombstones = readTombstones(p);
-    if (!tombstones.ok) return tombstones;
-    const deleted = new Set(tombstones.value.map(tombstone => tombstone.session_id));
-    const sessions = headers.value.filter(header => header.capture_seq <= p1.value && !deleted.has(header.session_id));
-    return ok({ sessions, published: p1.value });
+function readSnapshot(p: ProjectRef, afterScan: () => void): Result<SessionSnapshot> {
+  const p1 = readPublished(p);
+  if (!p1.ok) return p1;
+  const headers = scanHeaders(p);
+  if (!headers.ok) return headers;
+  afterScan();
+  const p2 = readPublished(p);
+  if (!p2.ok) return p2;
+  if (p1.value !== p2.value) return err('CONCURRENT_CHANGE');
+
+  const tombstones = readTombstones(p);
+  if (!tombstones.ok) return tombstones;
+  const deleted = new Set(tombstones.value.map(tombstone => tombstone.session_id));
+  const sessions = headers.value.filter(header => header.capture_seq <= p1.value && !deleted.has(header.session_id));
+  return ok({ sessions, published: p1.value });
+}
+
+function stableSessions(p: ProjectRef, afterScan: () => void): Result<SessionSnapshot> {
+  for (let scan = 0; scan < MAX_STABLE_SCANS; scan += 1) {
+    const project = recheckProject(p);
+    if (!project.ok) return project;
+    const snapshot = readSnapshot(p, afterScan);
+    if (snapshot.ok || snapshot.error.code !== 'CONCURRENT_CHANGE') return snapshot;
   }
   return err('LOCK_BUSY');
 }
@@ -64,7 +71,7 @@ export function createSessionReaders(afterScan: () => void = () => undefined) {
       const snapshot = stableSessions(p, afterScan);
       if (!snapshot.ok) return snapshot;
       const { sessions, published } = snapshot.value;
-      const recent = sessions.sort((a, b) => b.capture_seq - a.capture_seq).slice(0, options.value.limit);
+      const recent = sessions.toSorted((a, b) => b.capture_seq - a.capture_seq).slice(0, options.value.limit);
       return ok({ sessions: recent, upperCursor: published });
     },
   };

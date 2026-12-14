@@ -21,20 +21,9 @@ function readHeader(p: ProjectRef, id: SessionId, year: number, month: number): 
     ? header : err('UNTRUSTED_FILE');
 }
 
-function collectHeaders(p: ProjectRef, target?: SessionId): Result<readonly SessionHeader[]> {
-  let remaining = MAX_SCAN_ENTRIES;
-  function children(relPath: string): Result<readonly string[]> {
-    const guard = guardPath(p, relPath, 'read');
-    if (!guard.ok) return guard;
-    const entries = listPrivateDir(join(p.root, relPath), remaining);
-    if (!entries.ok) return entries.error.code === 'NOT_FOUND' ? ok([]) : entries;
-    remaining -= entries.value.length;
-    return entries;
-  }
+type Children = (dir: string) => Result<readonly string[]>;
 
-  const headers: SessionHeader[] = [];
-  const ids = new Set<SessionId>();
-  const cursors = new Set<number>();
+function visitMonths(children: Children, visit: (year: number, month: number, file: string) => Result<void>): Result<void> {
   const years = children(SESSIONS_PATH);
   if (!years.ok) return years;
   for (const year of years.value) {
@@ -50,23 +39,42 @@ function collectHeaders(p: ProjectRef, target?: SessionId): Result<readonly Sess
       const files = children(monthPath.value);
       if (!files.ok) return files;
       for (const file of files.value) {
-        if (!file.endsWith(NAMES.jsonSuffix)) continue;
-        const id = parseSessionId(file.slice(0, -NAMES.jsonSuffix.length));
-        if (!id.ok || (target !== undefined && target !== id.value)) continue;
-        const header = readHeader(p, id.value, Number(year), Number(month));
-        if (!header.ok) {
-          if (header.error.code === 'NOT_FOUND') continue;
-          return header;
-        }
-        const { capture_seq } = header.value;
-        if (ids.has(id.value) || (capture_seq > 0 && cursors.has(capture_seq))) return err('IO_ERROR');
-        ids.add(id.value);
-        if (capture_seq > 0) cursors.add(capture_seq);
-        if (target !== undefined || capture_seq > 0) headers.push(header.value);
+        const result = visit(Number(year), Number(month), file);
+        if (!result.ok) return result;
       }
     }
   }
-  return ok(headers);
+  return ok(undefined);
+}
+
+function collectHeaders(p: ProjectRef, target?: SessionId): Result<readonly SessionHeader[]> {
+  let remaining = MAX_SCAN_ENTRIES;
+  function children(relPath: string): Result<readonly string[]> {
+    const guard = guardPath(p, relPath, 'read');
+    if (!guard.ok) return guard;
+    const entries = listPrivateDir(join(p.root, relPath), remaining);
+    if (!entries.ok) return entries.error.code === 'NOT_FOUND' ? ok([]) : entries;
+    remaining -= entries.value.length;
+    return entries;
+  }
+
+  const headers: SessionHeader[] = [];
+  const ids = new Set<SessionId>();
+  const cursors = new Set<number>();
+  const scan = visitMonths(children, (year, month, file) => {
+    if (!file.endsWith(NAMES.jsonSuffix)) return ok(undefined);
+    const id = parseSessionId(file.slice(0, -NAMES.jsonSuffix.length));
+    if (!id.ok || (target !== undefined && target !== id.value)) return ok(undefined);
+    const header = readHeader(p, id.value, year, month);
+    if (!header.ok) return header.error.code === 'NOT_FOUND' ? ok(undefined) : header;
+    const { capture_seq } = header.value;
+    if (ids.has(id.value) || (capture_seq > 0 && cursors.has(capture_seq))) return err('IO_ERROR');
+    ids.add(id.value);
+    if (capture_seq > 0) cursors.add(capture_seq);
+    if (target !== undefined || capture_seq > 0) headers.push(header.value);
+    return ok(undefined);
+  });
+  return scan.ok ? ok(headers) : scan;
 }
 
 /** Return non-initial headers in filesystem order. Callers apply the published cursor. */

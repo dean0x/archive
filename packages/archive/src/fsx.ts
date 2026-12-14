@@ -101,7 +101,12 @@ export function withPrivateHandle<T>(
     const current = fstatSync(fd, { bigint: true });
     const previous = before.value;
     const same = previous === undefined || (previous.dev === current.dev && previous.ino === current.ino);
-    result = same && isPrivate(current, 'file') ? fn(fd, current) : err('UNTRUSTED_FILE');
+    // A writer can publish a new inode between lstat, open and fstat. Never read that handle.
+    if (access === 'read' && (current.nlink === 0n || (!same && isPrivate(current, 'file')))) {
+      result = err('CONCURRENT_CHANGE');
+    } else {
+      result = same && isPrivate(current, 'file') ? fn(fd, current) : err('UNTRUSTED_FILE');
+    }
   } catch {
     result = err('IO_ERROR');
   } finally {
