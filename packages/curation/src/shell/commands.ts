@@ -1,8 +1,10 @@
 import { err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import type { ShellResult } from '../core/errors.js';
-import { buildStatus, notInstalled } from '../core/report.js';
-import type { StatusReport } from '../core/report.js';
+import { buildShow, buildStatus, citationOf, goneSource, notInstalled, viewSource } from '../core/report.js';
+import type { CitationView, ItemCitation, Listing, ShowReport, StatusReport } from '../core/report.js';
+import { parseItemId } from '../core/schema.js';
+import type { ItemId } from '../core/schema.js';
 import { deadlineIn, withTx } from './db.js';
 import type { Store } from './db.js';
 import { archive } from './ports.js';
@@ -10,7 +12,10 @@ import type { ArchivePort } from './ports.js';
 import { DEFAULT_BUSY_MS, withStore } from './purge.js';
 import { noStages, readPendingRows } from './purge-tx.js';
 import type { StagePort } from './purge-tx.js';
-import { countGoneSources, readBudgets, readIdentity, readNotices, readParked, readStateCounts } from './store.js';
+import {
+  countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked, readStateCounts,
+} from './store.js';
+import type { StoredItem } from './store.js';
 
 /**
  * The library commands of the curation module. A descriptor has a name, a parse step for the arguments
@@ -110,4 +115,59 @@ export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.fre
   },
 });
 
-export const commands = Object.freeze({ status: statusCommand });
+interface ItemArgs {
+  readonly itemId: ItemId;
+}
+
+/** One item id: validated with the core parse before any store is opened. */
+const parseItemArgs = (input: unknown): ShellResult<ItemArgs> => {
+  const args = positional(input, 1);
+  if (!args.ok) return args;
+  const itemId = parseItemId(args.value[0]);
+  return itemId.ok ? ok(Object.freeze({ itemId: itemId.value })) : itemId;
+};
+
+interface StoredView {
+  readonly item: StoredItem;
+  readonly citations: Listing<ItemCitation>;
+}
+
+function readItem(store: Store, itemId: ItemId, deps: CommandDeps): ShellResult<StoredView> {
+  return withTx(store, { mode: 'read', deadline: deadlineIn(deps.busyMs) }, tx => {
+    const identity = readIdentity(tx, store);
+    if (!identity.ok) return identity;
+    const loaded = loadItems(tx, 'i.id = ?', [itemId]);
+    if (!loaded.ok) return loaded;
+    const item = loaded.value[0];
+    if (item === undefined) return err('NOT_FOUND');
+    const citations = readCitations(tx, itemId);
+    return citations.ok ? ok({ item, citations: citations.value }) : citations;
+  });
+}
+
+/** Ask the archive about each listed citation. A source that retention removed costs no call. */
+function resolveCitations(p: ProjectRef, listing: Listing<ItemCitation>, deps: CommandDeps): Listing<CitationView> {
+  const shown = listing.shown.map(link => Object.freeze({
+    citation: citationOf(link),
+    source: link.gone ? goneSource : viewSource(deps.archive.resolveCitation(p, citationOf(link))),
+  }));
+  return Object.freeze({ total: listing.total, shown: Object.freeze(shown) });
+}
+
+/**
+ * Show one item: its fields, its source citations and the head commit of each cited event that the archive
+ * still holds. A deleted or unavailable source prints as such, with a code and never event text. This is the
+ * one command that returns stored item text: it is data for the user's own terminal. The store opens
+ * read-only, so an unknown item changes nothing. The archive is asked after the store is closed.
+ */
+export const showCommand: CommandDescriptor<ItemArgs, ShowReport> = Object.freeze({
+  name: 'show',
+  parse: parseItemArgs,
+  run: (p: ProjectRef, args: ItemArgs, options?: CommandOptions): ShellResult<ShowReport> => {
+    const deps = depsOf(options);
+    const read = withStore(p, deps, store => readItem(store, args.itemId, deps), 'read');
+    return read.ok ? ok(buildShow(read.value.item, resolveCitations(p, read.value.citations, deps))) : read;
+  },
+});
+
+export const commands = Object.freeze({ status: statusCommand, show: showCommand });

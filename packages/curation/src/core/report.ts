@@ -1,5 +1,6 @@
+import type { ArchiveEvent, Result } from '@internal/contract';
 import { ITEM_STATES } from './rules.js';
-import type { ItemState } from './rules.js';
+import type { ItemState, RuleItem } from './rules.js';
 import { ITEM_TYPES } from './schema.js';
 import type { ItemType } from './schema.js';
 
@@ -153,5 +154,113 @@ export function formatStatus(report: StatusReport): string {
   const { lastReviewMs, due } = report.review;
   lines.push(`last review: ${lastReviewMs === null ? 'never' : new Date(lastReviewMs).toISOString()}`);
   lines.push(`review due: ${due ? 'yes' : 'no'}`);
+  return lines.join('\n');
+}
+
+// ---- show ----
+
+/** What the archive says about one cited event. The head commit is the only value that the view keeps. */
+export type SourceView =
+  | { readonly status: 'available'; readonly head: string | null }
+  | { readonly status: 'deleted' }
+  | { readonly status: 'unavailable'; readonly code: string };
+
+export interface CitationView {
+  /** The archive form of the citation: the session id, `#`, then the event number. */
+  readonly citation: string;
+  readonly source: SourceView;
+}
+
+/** One source link of a stored item. `gone` means that retention removed the source session. */
+export interface ItemCitation {
+  readonly sessionId: string;
+  readonly seq: number;
+  readonly gone: boolean;
+}
+
+export type StoredItemInput = RuleItem & {
+  readonly revision: number;
+  readonly updatedAtMs: number;
+  readonly lastUsedAtMs: number | null;
+};
+
+export interface ItemView {
+  readonly id: string;
+  readonly state: ItemState;
+  readonly type: ItemType;
+  readonly pinned: boolean;
+  readonly title: string;
+  readonly line: string;
+  readonly body: string;
+  readonly why: string;
+  readonly revision: number;
+  readonly createdAtMs: number;
+  readonly activeSinceMs: number | null;
+  readonly updatedAtMs: number;
+  readonly lastUsedAtMs: number | null;
+}
+
+export interface ShowReport {
+  readonly item: ItemView;
+  readonly citations: readonly CitationView[];
+  /** The citations that the report leaves out because the list is bounded. */
+  readonly moreCitations: number;
+}
+
+/** A source that retention removed needs no archive read. */
+export const goneSource: SourceView = Object.freeze({ status: 'deleted' });
+
+/** Reduce the archive answer for one citation to its view. The event text never leaves this function. */
+export function viewSource(resolved: Result<ArchiveEvent | { readonly deleted: true }>): SourceView {
+  if (!resolved.ok) return Object.freeze({ status: 'unavailable', code: resolved.error.code });
+  return 'deleted' in resolved.value ? goneSource : Object.freeze({ status: 'available', head: resolved.value.head });
+}
+
+export const citationOf = ({ sessionId, seq }: Pick<ItemCitation, 'sessionId' | 'seq'>): string => `${sessionId}#${seq}`;
+
+/** The item fields for the user's own terminal. This is the one report that carries stored item text. */
+export function buildShow(item: StoredItemInput, citations: Listing<CitationView>): ShowReport {
+  const { fields } = item;
+  return Object.freeze({
+    item: Object.freeze({
+      id: item.id, state: item.state, type: fields.type, pinned: item.pinned, title: fields.title, line: fields.line,
+      body: fields.body, why: fields.why, revision: item.revision, createdAtMs: item.createdAtMs,
+      activeSinceMs: item.activeSinceMs, updatedAtMs: item.updatedAtMs, lastUsedAtMs: item.lastUsedAtMs,
+    }),
+    citations: citations.shown,
+    moreCitations: citations.total - citations.shown.length,
+  });
+}
+
+const isoOrNever = (ms: number | null, never: string): string => (ms === null ? never : new Date(ms).toISOString());
+
+function sourceText(source: SourceView): string {
+  switch (source.status) {
+    case 'available': return source.head === null ? 'no head commit' : `head ${source.head}`;
+    case 'deleted': return 'deleted';
+    case 'unavailable': return `unavailable (${source.code})`;
+    default: return source satisfies never;
+  }
+}
+
+/** The terminal text of a show report. */
+export function formatShow(report: ShowReport): string {
+  const { item } = report;
+  const lines = [
+    `${item.id} (${item.type}, ${item.state}${item.pinned ? ', pinned' : ''})`,
+    `title: ${item.title}`,
+    `line: ${item.line}`,
+    `why: ${item.why}`,
+    'body:',
+    ...item.body.split('\n').map(line => `  ${line}`),
+    `created: ${isoOrNever(item.createdAtMs, '-')}`,
+    `active since: ${isoOrNever(item.activeSinceMs, '-')}`,
+    `updated: ${isoOrNever(item.updatedAtMs, '-')}`,
+    `last used: ${isoOrNever(item.lastUsedAtMs, 'never')}`,
+    `revision: ${item.revision}`,
+    `sources: ${report.citations.length + report.moreCitations}`,
+    ...report.citations.map(({ citation, source }) => `  ${citation} ${sourceText(source)}`),
+  ];
+  if (report.moreCitations > 0) lines.push(`  and ${report.moreCitations} more citation${report.moreCitations === 1 ? '' : 's'}`);
   return lines.join('\n');
 }

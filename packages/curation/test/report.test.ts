@@ -1,9 +1,15 @@
+import { err, ok } from '@internal/contract';
+import type { ArchiveEvent } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
-import { buildStatus, formatStatus, notInstalled } from '../src/core/report.js';
-import type { StatusInput } from '../src/core/report.js';
+import {
+  buildShow, buildStatus, formatShow, formatStatus, goneSource, notInstalled, viewSource,
+} from '../src/core/report.js';
+import type { StatusInput, StoredItemInput } from '../src/core/report.js';
+import type { ItemId } from '../src/core/schema.js';
 
 const TOKEN = 'token-aaaaaaaaaaaaaaaa';
 const AT = Date.UTC(2026, 11, 14, 8, 30, 0);
+const HEAD_SHA = '0123456789abcdef0123456789abcdef01234567';
 
 function input(over: Partial<StatusInput> = {}): StatusInput {
   return {
@@ -92,5 +98,80 @@ describe('status report', () => {
     expect(text).not.toContain('purge incomplete');
     expect(text).not.toContain('forgets');
     expect(text).not.toContain('promoted skills');
+  });
+});
+
+const SESSION = '00000000-0000-4000-8000-000000000001';
+const EVENT = { seq: 1, head: HEAD_SHA, text: 'event text that must not reach the report' } as unknown as ArchiveEvent;
+
+function stored(over: Partial<StoredItemInput> = {}): StoredItemInput {
+  return {
+    id: 'alpha-abc123' as ItemId, state: 'active', pinned: true, createdAtMs: AT, activeSinceMs: AT + 1, revision: 3,
+    updatedAtMs: AT + 2, lastUsedAtMs: null,
+    fields: { type: 'lesson', title: 'A title', line: 'A line', body: 'First line\nSecond line', why: 'A reason' },
+    sources: [], ...over,
+  };
+}
+
+describe('source view', () => {
+  it('shows the head commit of an event that the archive holds, and never the event text', () => {
+    expect(viewSource(ok(EVENT))).toEqual({ status: 'available', head: HEAD_SHA });
+    expect(viewSource(ok({ ...EVENT, head: null }))).toEqual({ status: 'available', head: null });
+    expect(JSON.stringify(viewSource(ok(EVENT)))).not.toContain('event text');
+  });
+
+  it('shows a deleted source as deleted and a failed read as unavailable with its code only', () => {
+    expect(viewSource(ok({ deleted: true }))).toEqual({ status: 'deleted' });
+    expect(viewSource(err('LOCK_BUSY'))).toEqual({ status: 'unavailable', code: 'LOCK_BUSY' });
+    expect(goneSource).toEqual({ status: 'deleted' });
+  });
+});
+
+describe('show report', () => {
+  const citations = {
+    total: 3,
+    shown: [
+      { citation: `${SESSION}#1`, source: { status: 'available', head: HEAD_SHA } },
+      { citation: `${SESSION}#2`, source: { status: 'deleted' } },
+    ],
+  } as const;
+
+  it('carries the item fields and counts the citations that the listing leaves out', () => {
+    const report = buildShow(stored(), citations);
+
+    expect(report.item).toEqual({
+      id: 'alpha-abc123', state: 'active', type: 'lesson', pinned: true, title: 'A title', line: 'A line',
+      body: 'First line\nSecond line', why: 'A reason', revision: 3, createdAtMs: AT, activeSinceMs: AT + 1,
+      updatedAtMs: AT + 2, lastUsedAtMs: null,
+    });
+    expect(report.citations).toEqual(citations.shown);
+    expect(report.moreCitations).toBe(1);
+  });
+
+  it('formats the fields, each citation with its head commit, and a deleted or unavailable source as such', () => {
+    const text = formatShow(buildShow(stored(), {
+      total: 4,
+      shown: [
+        ...citations.shown,
+        { citation: `${SESSION}#3`, source: { status: 'available', head: null } },
+        { citation: `${SESSION}#4`, source: { status: 'unavailable', code: 'LOCK_BUSY' } },
+      ],
+    }));
+
+    expect(text).toContain('alpha-abc123 (lesson, active, pinned)');
+    expect(text).toContain('title: A title');
+    expect(text).toContain('why: A reason');
+    expect(text).toContain('body:\n  First line\n  Second line');
+    expect(text).toContain('last used: never');
+    expect(text).toContain(`${SESSION}#1 head ${HEAD_SHA}`);
+    expect(text).toContain(`${SESSION}#2 deleted`);
+    expect(text).toContain(`${SESSION}#3 no head commit`);
+    expect(text).toContain(`${SESSION}#4 unavailable (LOCK_BUSY)`);
+    expect(text).not.toContain('more');
+  });
+
+  it('names the citations that the listing leaves out', () => {
+    expect(formatShow(buildShow(stored({ pinned: false }), citations))).toContain('and 1 more citation');
+    expect(formatShow(buildShow(stored({ pinned: false }), citations))).toContain('(lesson, active)');
   });
 });

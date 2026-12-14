@@ -1,10 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ok, parseSessionId } from '@internal/contract';
+import { err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it } from 'vitest';
-import { formatStatus } from '../src/core/report.js';
+import { formatShow, formatStatus } from '../src/core/report.js';
+import type { ShowReport } from '../src/core/report.js';
 import type { ShellResult } from '../src/core/errors.js';
 import type { RuleItem } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
@@ -18,6 +19,11 @@ import type { PurgeEnv } from '../src/shell/purge-tx.js';
 import { archive } from '../src/shell/ports.js';
 import { commitPlan, setReviewState } from '../src/shell/store.js';
 import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
+import {
+  appendFixtureEvent, appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
+} from '../../../tests/helpers/record-fixture.js';
+import { unwrap } from '../../../tests/helpers/archive-project.js';
+import { createArchiveStub } from './fixtures/archive-stub.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
 
@@ -196,5 +202,135 @@ describe('the status command', () => {
     expect(printed).not.toContain(TOKEN_A);
     expect(badArgument).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
     expect(JSON.stringify(badArgument)).not.toContain(MARKER);
+  });
+});
+
+// ---- show ----
+
+const HEAD = '0123456789abcdef0123456789abcdef01234567';
+const EVENT_MARKER = 'zq-event-text-91c3d7';
+const AT = '2026-12-14T00:00:00Z';
+
+function eventAt(seq: number, head: string | null) {
+  return {
+    seq, ts: AT, kind: 'user', agent: 'main', tool: null, tool_use_id: null, head,
+    text: `Event ${EVENT_MARKER}`, truncated: false, redactions: 0, source_uid: `${sid(1)}:${seq - 1}`,
+  };
+}
+
+/** Session 1 holds two live events, one with a head commit. Session 2 has a tombstone. Session 3 is unknown. */
+function seedArchive(env: Env): void {
+  const header = sessionFixture(env.project, sid(1), 1, 2);
+  unwrap(writeFixtureState(env.project, fixtureState({ published: 1 })));
+  unwrap(writeFixtureHeader(env.project, header));
+  unwrap(appendFixtureEvent(env.project, header, eventAt(1, HEAD)));
+  unwrap(appendFixtureEvent(env.project, header, eventAt(2, null)));
+  unwrap(appendFixtureTombstone(env.project, { n: 1, session_id: sid(2), deleted_at: AT, reason: 'forget' }));
+}
+
+function runShow(env: Env, id: string, over: CommandOptions = {}): ShellResult<ShowReport> {
+  const args = commands.show.parse([id]);
+  return args.ok ? commands.show.run(env.project, args.value, { ...options, ...over }) : args;
+}
+
+describe('the show command', () => {
+  // TP-111
+  it('prints the item text, each citation and the head commit of each event that the archive holds', () => {
+    const env = setup();
+    seedArchive(env);
+    commit(env, {
+      items: [{
+        kind: 'put',
+        item: ruleItem('alpha', 'lesson', [1, 2, 3, 4], {
+          pinned: true, sources: [1, 2, 3, 4].map(session => ({ sessionId: sid(session), gone: session === 4 })),
+        }),
+        evidence: [cite(1, 1), cite(1, 2), cite(2), cite(3), cite(4)],
+      }],
+    });
+
+    const report = good(runShow(env, itemId('alpha')));
+
+    expect(report.item).toMatchObject({
+      id: itemId('alpha'), state: 'active', type: 'lesson', pinned: true, title: `Title ${MARKER}`,
+      line: 'Line alpha', body: `Body ${MARKER}`, why: `Why ${MARKER}`,
+    });
+    expect(report.citations).toEqual([
+      { citation: `${sid(1)}#1`, source: { status: 'available', head: HEAD } },
+      { citation: `${sid(1)}#2`, source: { status: 'available', head: null } },
+      { citation: `${sid(2)}#1`, source: { status: 'deleted' } },
+      { citation: `${sid(3)}#1`, source: { status: 'unavailable', code: 'NOT_FOUND' } },
+      { citation: `${sid(4)}#1`, source: { status: 'deleted' } },
+    ]);
+    expect(report.moreCitations).toBe(0);
+    const printed = `${JSON.stringify(report)}\n${formatShow(report)}`;
+    expect(printed).toContain(MARKER);
+    expect(printed).toContain(HEAD);
+    expect(printed).not.toContain(EVENT_MARKER);
+  });
+
+  it('asks the archive nothing for a source that retention marked gone, and prints an archive failure as a code', () => {
+    const env = setup();
+    commit(env, {
+      items: [{
+        kind: 'put',
+        item: ruleItem('alpha', 'lesson', [1, 2], { sources: [{ sessionId: sid(1), gone: false }, { sessionId: sid(2), gone: true }] }),
+        evidence: [cite(1), cite(2)],
+      }],
+    });
+    const stub = createArchiveStub({ resolveCitation: [err('LOCK_BUSY')] });
+
+    const report = good(runShow(env, itemId('alpha'), { archive: { ...archive, resolveCitation: stub.port.resolveCitation } }));
+
+    expect(stub.calls.map(call => call.args[1])).toEqual([`${sid(1)}#1`]);
+    expect(report.citations.map(entry => entry.source)).toEqual([{ status: 'unavailable', code: 'LOCK_BUSY' }, { status: 'deleted' }]);
+  });
+
+  it('resolves at most 60 citations and counts the rest', () => {
+    const env = setup();
+    const evidence = Array.from({ length: 70 }, (_, index) => cite(1, index + 1));
+    commit(env, { items: [{ kind: 'put', item: ruleItem('alpha', 'lesson', [1]), evidence }] });
+    const stub = createArchiveStub({ resolveCitation: Array.from({ length: 60 }, () => ok({ deleted: true } as const)) });
+
+    const report = good(runShow(env, itemId('alpha'), { archive: { ...archive, resolveCitation: stub.port.resolveCitation } }));
+
+    expect(report.citations).toHaveLength(60);
+    expect(report.moreCitations).toBe(10);
+    expect(stub.calls).toHaveLength(60);
+  });
+
+  // TP-114 (show)
+  it('returns an error for an unknown item id and changes nothing', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    const before = readFileSync(env.dbPath);
+
+    expect(runShow(env, itemId('missing'))).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+  });
+
+  it('refuses a malformed id, a wrong argument count and a project without a store, and echoes no argument', () => {
+    const env = setup();
+    const empty = createTestProject();
+    const malformed = commands.show.parse([`Not An Id ${MARKER}`]);
+
+    expect(malformed).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(JSON.stringify(malformed)).not.toContain(MARKER);
+    expect(commands.show.parse([])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(commands.show.parse([itemId('alpha'), itemId('beta')])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(commands.show.parse([7])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(runShow({ ...env, project: empty.project }, itemId('alpha'))).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+  });
+
+  // TP-32 (show part)
+  it('puts no event text and no store text into an error', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    closeStore(env.store);
+    writeFileSync(env.dbPath, Buffer.from(`not a database ${MARKER}`), { mode: 0o600 });
+
+    const failed = runShow(env, itemId('alpha'));
+
+    expect(failed).toMatchObject({ ok: false, error: { code: 'CURATION_STORE_FOREIGN' } });
+    expect(JSON.stringify(failed)).not.toContain(MARKER);
   });
 });

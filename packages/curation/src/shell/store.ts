@@ -2,7 +2,7 @@ import { err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, ProjectId, SessionId } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import type { Listing, ParkedView, StateCount } from '../core/report.js';
+import type { ItemCitation, Listing, ParkedView, StateCount } from '../core/report.js';
 import {
   ITEM_STATES, MAX_ACTIVE, MAX_GRAVEYARD_ROWS, MAX_HISTORY_VERSIONS, MAX_OUTBOX_ROWS, MAX_SOURCE_SESSIONS,
   applyUserAction, checkTransition, withinCaps,
@@ -941,6 +941,25 @@ export function readParked(tx: ReadTx): ShellResult<Listing<ParkedView>> {
     batches.push(Object.freeze({ sessionId, fromSeq, toSeq, code }));
   }
   return ok(Object.freeze({ total: total.value, shown: Object.freeze(batches) }));
+}
+
+/** The most source links that one show lists. The listing counts the rest. */
+export const MAX_LISTED_CITATIONS = 60;
+
+/** The source links of one item in session and event order. A session of the item may have many links. */
+export function readCitations(tx: ReadTx, itemId: ItemId): ShellResult<Listing<ItemCitation>> {
+  const total = countRows(tx, 'SELECT count(*) AS n FROM item_sources WHERE item_id = ?', itemId);
+  if (!total.ok) return total;
+  const links: ItemCitation[] = [];
+  for (const row of tx.all(`SELECT session_id, seq, gone FROM item_sources WHERE item_id = ?
+    ORDER BY session_id, seq LIMIT ?`, itemId, MAX_LISTED_CITATIONS)) {
+    const sessionId = sessionOf(row.session_id);
+    const seq = int(row, 'seq');
+    const gone = flag(row, 'gone');
+    if (sessionId === undefined || seq === undefined || gone === undefined) return damaged();
+    links.push(Object.freeze({ sessionId, seq, gone }));
+  }
+  return ok(Object.freeze({ total: total.value, shown: Object.freeze(links) }));
 }
 
 /** Set the review time, the due flag or both through the planner. A field that is left out keeps its value. */
