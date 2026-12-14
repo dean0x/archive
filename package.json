@@ -8,9 +8,10 @@
   },
   "scripts": {
     "build": "npm run build --workspaces --if-present",
-    "check": "tsc --project tsconfig.base.json --noEmit",
+    "check": "tsc --project tsconfig.base.json --noEmit --allowImportingTsExtensions",
     "test": "vitest run",
     "test:perf": "vitest run --config vitest.perf.config.ts",
+    "pregen:rules": "npm run build --workspace @internal/contract",
     "gen:rules": "node packages/archive/scripts/port-gitleaks.ts",
     "gen:rules:check": "npm run gen:rules -- --check"
   },
