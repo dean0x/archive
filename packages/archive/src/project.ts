@@ -1,7 +1,8 @@
+import { isUtf8 } from 'node:buffer';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { NAMES, err, ok, parseJson, parseProject, parseProjectId } from '@internal/contract';
+import { NAMES, err, ok, parseHookPayload, parseJson, parseProject, parseProjectId } from '@internal/contract';
 import type { HookPayload, ProjectId, ProjectRef, Result } from '@internal/contract';
 import { inspectPrivate, readPrivate, statPath } from './fsx.js';
 import { gitCommonDir, gitIgnored, gitTracked } from './git.js';
@@ -97,6 +98,7 @@ function readProjectId(location: ProjectLocation): Result<ProjectId> {
   if (!guard.ok) return guard;
   const bytes = readPrivate(join(location.root, PROJECT_PATH), PROJECT_MAX_BYTES);
   if (!bytes.ok) return bytes.error.code === 'UNTRUSTED_FILE' ? bytes : err('NOT_ACTIVE');
+  if (!isUtf8(bytes.value)) return err('NOT_ACTIVE');
   const json = parseJson(bytes.value.toString('utf8'));
   if (!json.ok) return err('NOT_ACTIVE');
   const parsed = parseProject(json.value);
@@ -132,7 +134,10 @@ export function checkActiveProjectFast(location: ProjectLocation): Result<Projec
 }
 
 export function resolveHookProject(dir: string | undefined, payload?: HookPayload, configDir?: string): Result<ProjectRef> {
-  const cwd = dir === undefined ? payload && firstSourceCwd(payload, configDir) : ok(dir);
+  if (configDir !== undefined && typeof configDir !== 'string') return err('BAD_INPUT');
+  const parsed = payload === undefined ? ok(undefined) : parseHookPayload(payload);
+  if (!parsed.ok) return parsed;
+  const cwd = dir === undefined ? parsed.value && firstSourceCwd(parsed.value, configDir) : ok(dir);
   if (cwd === undefined) return err('NOT_A_PROJECT');
   if (!cwd.ok) return cwd;
   const location = resolveProject(cwd.value);
@@ -155,10 +160,6 @@ export function checkActiveProject(root: string): Result<ProjectRef> {
     if (!ignored.value) return err('NOT_IGNORED');
   }
   return active(location.value, id.value);
-}
-
-export function isCheckedProject(p: ProjectRef): boolean {
-  return activeProjects.has(p);
 }
 
 /** Recheck the identity on disk without invoking Git. */

@@ -1,9 +1,9 @@
-import { mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { err, ok } from '@internal/contract';
-import type { ArchiveEvent, ProjectRef } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
+import type { ArchiveEvent, HookPayload, ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { initializedRoot, OTHER_ID, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import {
   appendFixtureEvent, appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
 } from '../../../tests/helpers/record-fixture.js';
@@ -39,6 +39,24 @@ it('returns errors for hostile inputs at the project, guard and anchor entry poi
   expect(archive.checkClaudeDir(proxy as unknown as string)).toEqual(err('BAD_INPUT'));
   expect(archive.guardPath(p, proxy as unknown as string, 'read')).toEqual(err('BAD_INPUT'));
   expect(archive.writeAnchorSibling(p, 'memory-fixture', proxy)).toEqual(err('BAD_INPUT'));
+});
+
+it('checks the project identity again before it approves a consumer path', () => {
+  writeFileSync(join(p.root, NAMES.dataDir, NAMES.project), projectBytes(OTHER_ID));
+  expect(archive.guardPath(p, STATE_PATH, 'read')).toEqual(err('NOT_ACTIVE'));
+});
+
+it('stops consumer writes but permits reads when the queue fails its checks', () => {
+  const path = join(NAMES.dataDir, NAMES.curationDir, 'fixture');
+  symlinkSync('missing', join(p.root, NAMES.dataDir, NAMES.archiveDir, NAMES.queueDir));
+  expect(archive.guardPath(p, path, 'write')).toEqual(err('UNTRUSTED_FILE'));
+  expect(archive.guardPath(p, path, 'read')).toEqual(ok(undefined));
+});
+
+it('refuses an unreadable source payload without a path lookup', () => {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  expect(archive.resolveHookProject(undefined, proxy as HookPayload)).toEqual(err('BAD_INPUT'));
 });
 
 it('uses the Git project root and round trips bounded anchor bytes', () => {

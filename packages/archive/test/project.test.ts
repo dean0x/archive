@@ -56,6 +56,17 @@ it('checks the same anchor in fast and full mode', () => {
   expect(checkActiveProjectFast(resolved)).toMatchObject({ error: { code: 'NOT_ACTIVE' } });
 });
 
+it('refuses a project with malformed UTF-8 in a text field', () => {
+  const root = initializedRoot();
+  const path = join(root, NAMES.dataDir, NAMES.project);
+  const bytes = Buffer.from(JSON.stringify({
+    schema: 1, project_id: PROJECT_ID, created_at: '2026-12-14T00:00:00Z', remote: 'fixture',
+  }));
+  bytes[bytes.indexOf('fixture')] = 0xff;
+  writeFileSync(path, bytes);
+  expect(checkActiveProject(root)).toMatchObject({ error: { code: 'NOT_ACTIVE' } });
+});
+
 it('rejects a wrong-mode project file and an untrusted Git anchor', () => {
   const root = initializedRoot(true);
   chmodSync(join(root, NAMES.gitDir, NAMES.anchor), 0o644);

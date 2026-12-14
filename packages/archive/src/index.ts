@@ -2,8 +2,8 @@ import { isAbsolute } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { readAnchorSibling as readSibling } from './anchor.js';
-import { checkClaudeDir as checkSettings, guardPath as checkPath } from './guards.js';
-import { isCheckedProject } from './project.js';
+import { checkClaudeDir as checkSettings, checkWriterFiles, guardPath as checkPath } from './guards.js';
+import { recheckProject } from './project.js';
 import { scanSecrets as scanSpans } from './redact/scan.js';
 
 export { removeAnchorSibling, writeAnchorSibling } from './anchor.js';
@@ -21,7 +21,13 @@ export function checkClaudeDir(root: string): Result<void> {
 
 export function guardPath(p: ProjectRef, relPath: string, mode: 'read' | 'write'): Result<void> {
   if (typeof relPath !== 'string' || (mode !== 'read' && mode !== 'write')) return err('BAD_INPUT');
-  return isCheckedProject(p) ? checkPath(p, relPath, mode) : err('NOT_ACTIVE');
+  const project = recheckProject(p);
+  if (!project.ok) return project;
+  if (mode === 'write') {
+    const files = checkWriterFiles(p);
+    if (!files.ok) return files;
+  }
+  return checkPath(p, relPath, mode);
 }
 
 export function readAnchorSibling(p: ProjectRef, name: string): Result<Uint8Array> {
