@@ -67,6 +67,48 @@ it('redacts a runner-only rule and replaces a partial last line with the next id
   expect(existsSync(join(p.root, archivePath(NAMES.queueDir)))).toBe(false);
 });
 
+function largeLog(): number {
+  const count = 2_000;
+  const note = 'x'.repeat(500);
+  const ts = '2026-12-14T00:00:00Z';
+  const lines = Array.from({ length: count }, (_, i) => JSON.stringify({ ...input, note, ts, id: `fb-${i + 1}` }));
+  writeFileSync(log, `${lines.join('\n')}\n`, { mode: 0o600 });
+  unwrap(writeFixtureState(p, fixtureState({ gen_feedback: count })));
+  return count;
+}
+
+it('assigns the next id after a large valid log and an incomplete tail', async () => {
+  const count = largeLog();
+  appendFileSync(log, '{');
+  expect(await writer()(p, input)).toEqual(ok({ id: `fb-${count + 1}` }));
+  expect(storedFeedback()).toHaveLength(count + 1);
+});
+
+it('refuses to use a stale count if the log changes before the lock', async () => {
+  const count = largeLog();
+  const inspect = fsx.inspectPrivate;
+  let changed = false;
+  vi.spyOn(fsx, 'inspectPrivate').mockImplementation((path, kind, stat) => {
+    if (!changed && path === log && existsSync(join(p.root, archivePath(NAMES.lock)))) {
+      changed = true;
+      appendFileSync(log, '{');
+    }
+    return inspect(path, kind, stat);
+  });
+  expect(await writer()(p, input)).toEqual(err('LOCK_BUSY'));
+  expect(unwrap(readState(p)).gen_feedback).toBe(count);
+  expect(readFileSync(log, 'utf8').endsWith('{')).toBe(true);
+});
+
+it('refuses a complete out-of-order feedback record before any repair', async () => {
+  const line = JSON.stringify({ ...input, id: 'fb-2', ts: '2026-12-14T00:00:00Z' });
+  const body = `${line}\n{`;
+  writeFileSync(log, body, { mode: 0o600 });
+  expect(await writer()(p, input)).toEqual(err('IO_ERROR'));
+  expect(readFileSync(log, 'utf8')).toBe(body);
+  expect(unwrap(readState(p)).gen_feedback).toBe(0);
+});
+
 it('raises the feedback generation before an append that fails', async () => {
   let generation: number | undefined;
   vi.spyOn(fsx, 'appendPrivate').mockImplementation(() => {
