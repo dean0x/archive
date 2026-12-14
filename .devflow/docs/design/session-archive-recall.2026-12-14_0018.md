@@ -1,7 +1,7 @@
 ---
 type: design-artifact
 version: 1
-status: PENDING-APPROVAL
+status: APPROVED
 issue: pending
 title: "Session archive with recall"
 slug: session-archive-recall
