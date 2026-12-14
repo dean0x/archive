@@ -566,6 +566,20 @@ describe('withTx', () => {
     closeStore(store);
   });
 
+  it('commits a write that asks to keep the store revision without raising it', () => {
+    const store = unwrapStore(createStore(fresh().project, options));
+    value(withTx(store, { mode: 'write', deadline: options.deadline, revision: 'keep' }, tx => {
+      tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
+      return ok(undefined);
+    }));
+
+    expect(revisionOf(store)).toBe(0);
+    expect(value(readTx(store, tx => ok(tx.get('SELECT count(*) AS n FROM config'))))).toEqual({ n: 1 });
+    value(writeTx(store, tx => ok(tx.run(`INSERT INTO config (key, value) VALUES ('b', '2')`))));
+    expect(revisionOf(store)).toBe(1);
+    closeStore(store);
+  });
+
   it('rolls back every write when the callback returns a failed result', () => {
     const store = unwrapStore(createStore(fresh().project, options));
     const result = writeTx(store, tx => {

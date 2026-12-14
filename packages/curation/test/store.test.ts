@@ -14,6 +14,11 @@ import {
   applyUserMutation, commitPlan, readActiveIndex, readOutbox, readReviewState, readSnapshot, setReviewState,
   verifyGuard,
 } from '../src/shell/store.js';
+import {
+  CLAIM_STALE_MS, SLOT_DAY_MS, SPAWN_WINDOW_MS, advanceSpawnStamp, claimStore, freeSlot, heartbeatClaim, markSlotUsed,
+  randomToken, readSpawnGate, releaseClaim,
+} from '../src/shell/claims.js';
+import type { ClaimRequest } from '../src/shell/claims.js';
 import type { CommitPlan, ItemWrite, UserMutation, WriteGuard } from '../src/shell/store.js';
 import { OTHER_ID } from '../../../tests/helpers/archive-project.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
@@ -1013,5 +1018,316 @@ describe('review state (D-563)', () => {
       .toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
     expect(good(readReviewState(env.store, limit))).toEqual({ lastReviewMs: null, reviewDue: false });
     expect(revision(env)).toBe(0);
+  });
+});
+
+// ---- claims, model slots and the spawn stamp ----
+
+const MIN = 60_000;
+const OWNER_A = 'owner-a-0123456789';
+const OWNER_B = 'owner-b-0123456789';
+
+function claim(env: Env, over: Partial<ClaimRequest> = {}, store: Store = env.store) {
+  return claimStore(store, {
+    nowMs: T0, pid: 4242, generation: 1, reserveSlot: false, newToken: () => OWNER_A, ...over,
+  }, limit);
+}
+
+function beat(env: Env, token: string, nowMs: number, generation = 1) {
+  return heartbeatClaim(env.store, { token, generation, nowMs }, limit);
+}
+
+describe('claimStore', () => {
+  it('grants a claim with the injected token and the install generation, and keeps the revision', () => {
+    const env = setup();
+    const grant = good(claim(env));
+
+    expect(grant).toEqual({ token: OWNER_A, generation: 1, revision: 0, takenOver: false, slotId: null });
+    expect(rows(env, 'SELECT token, generation, pid, claimed_ms, heartbeat_ms, revision FROM claims')).toEqual([
+      { token: OWNER_A, generation: 1, pid: 4242, claimed_ms: T0, heartbeat_ms: T0, revision: 0 },
+    ]);
+    expect(good(readSnapshot(env.store, { deadline: limit })).claim)
+      .toEqual({ generation: 1, pid: 4242, claimedMs: T0, heartbeatMs: T0 });
+    expect(revision(env)).toBe(0);
+  });
+
+  it('refuses a second claim while the heartbeat is fresh and takes over at exactly 900 seconds (TP-72)', () => {
+    const env = setup();
+    const first = good(claim(env));
+    expect(claim(env, { nowMs: T0 + CLAIM_STALE_MS - 1, newToken: () => OWNER_B })).toMatchObject({
+      ok: false, error: { code: 'CURATION_CLAIM_HELD' },
+    });
+
+    const second = good(claim(env, { nowMs: T0 + CLAIM_STALE_MS, newToken: () => OWNER_B }));
+    expect(second).toMatchObject({ token: OWNER_B, takenOver: true });
+    expect(beat(env, first.token, T0 + CLAIM_STALE_MS)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+    expect(commit(env, { guard: { generation: 1, claimToken: first.token }, ops: [{ op: 'pin' }] }))
+      .toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+    expect(commit(env, { guard: { generation: 1, claimToken: second.token }, ops: [{ op: 'pin' }] })).toMatchObject({ ok: true });
+  });
+
+  it('counts the 900 seconds from the last heartbeat', () => {
+    const env = setup();
+    const grant = good(claim(env));
+    good(beat(env, grant.token, T0 + 800_000));
+
+    expect(claim(env, { nowMs: T0 + 800_000 + CLAIM_STALE_MS - 1, newToken: () => OWNER_B })).toMatchObject({
+      ok: false, error: { code: 'CURATION_CLAIM_HELD' },
+    });
+    expect(good(claim(env, { nowMs: T0 + 800_000 + CLAIM_STALE_MS, newToken: () => OWNER_B })).takenOver).toBe(true);
+  });
+
+  it('treats a heartbeat that lies far in the future as stale, and a small skew as live', () => {
+    const env = setup();
+    good(claim(env));
+    raw(env, db => { db.prepare('UPDATE claims SET heartbeat_ms = ?').run(T0 + 100_000); });
+    expect(claim(env, { newToken: () => OWNER_B })).toMatchObject({ ok: false, error: { code: 'CURATION_CLAIM_HELD' } });
+
+    raw(env, db => { db.prepare('UPDATE claims SET heartbeat_ms = ?').run(T0 + CLAIM_STALE_MS); });
+    expect(good(claim(env, { newToken: () => OWNER_B })).takenOver).toBe(true);
+  });
+
+  it('replaces at once a claim of an older install generation', () => {
+    const env = setup();
+    raw(env, db => {
+      db.prepare(`INSERT INTO claims (id, token, generation, pid, claimed_ms, heartbeat_ms, revision)
+        VALUES (1, 'old-generation-claim-0', 0, 7, ?, ?, 0)`).run(T0, T0);
+    });
+
+    expect(good(claim(env, { newToken: () => OWNER_B }))).toMatchObject({ takenOver: true, token: OWNER_B });
+  });
+
+  it.each([
+    ['an old generation', 'SELECT 1', { generation: 0 }, 'CURATION_STALE'],
+    ['a disabled identity', 'UPDATE identity SET enabled = 0', {}, 'NOT_ACTIVE'],
+    ['a foreign project', `UPDATE identity SET project = '${OTHER_ID}'`, {}, 'CURATION_STORE_FOREIGN'],
+  ])('refuses a claim for %s and writes nothing', (_name, statement, over, code) => {
+    const env = setup();
+    raw(env, db => { db.exec(statement); });
+    const before = dump(env);
+
+    expect(claim(env, { reserveSlot: true, ...over })).toMatchObject({ ok: false, error: { code } });
+    expect(dump(env)).toBe(before);
+  });
+
+  it.each([
+    ['a source that throws', () => { throw new Error('no entropy'); }, 'INTERNAL'],
+    ['a short token', () => 'short', 'BAD_INPUT'],
+    ['a token with other characters', () => 'owner a 0123456789!', 'BAD_INPUT'],
+    ['a token over 64 characters', () => 'a'.repeat(65), 'BAD_INPUT'],
+  ])('refuses %s from the random source', (_name, newToken, code) => {
+    const env = setup();
+    const before = dump(env);
+
+    expect(claim(env, { newToken })).toMatchObject({ ok: false, error: { code } });
+    expect(dump(env)).toBe(before);
+  });
+
+  it('refuses a request with a negative time or a pid below one', () => {
+    const env = setup();
+
+    expect(claim(env, { nowMs: -1 })).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(claim(env, { pid: 0 })).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+  });
+
+  it('lets a drain-only worker claim during a purge, and refuses a model run then', () => {
+    const env = setup();
+    raw(env, db => {
+      db.prepare('INSERT INTO pending_purges (token, session_id, created_ms) VALUES (?, ?, 1)').run(PURGE_TOKEN, sid(1));
+    });
+    const before = dump(env);
+
+    expect(claim(env, { reserveSlot: true })).toMatchObject({ ok: false, error: { code: 'CURATION_PURGE_PENDING' } });
+    expect(dump(env)).toBe(before);
+    expect(claim(env, { reserveSlot: false })).toMatchObject({ ok: true });
+  });
+
+  it('releases a claim for its owner only', () => {
+    const env = setup();
+    const grant = good(claim(env));
+
+    expect(releaseClaim(env.store, { token: OWNER_B, generation: 1 }, limit)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+    good(releaseClaim(env.store, grant, limit));
+    expect(rows(env, 'SELECT count(*) AS n FROM claims')).toEqual([{ n: 0 }]);
+    expect(releaseClaim(env.store, grant, limit)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+    expect(good(claim(env, { newToken: () => OWNER_B })).takenOver).toBe(false);
+  });
+
+  it('refuses a heartbeat for an old generation and for a disabled identity', () => {
+    const env = setup();
+    const grant = good(claim(env));
+
+    expect(beat(env, grant.token, T0 + 1, 0)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+    raw(env, db => { db.exec('UPDATE identity SET enabled = 0'); });
+    expect(beat(env, grant.token, T0 + 1)).toMatchObject({ ok: false, error: { code: 'NOT_ACTIVE' } });
+  });
+});
+
+describe('randomToken', () => {
+  it('returns distinct tokens that the claim accepts', () => {
+    const [first, second] = [randomToken(), randomToken()];
+
+    expect(first).not.toBe(second);
+    expect(first).toMatch(/^[A-Za-z0-9_-]{16,64}$/);
+    expect(good(claim(setup(), { newToken: randomToken })).token).toMatch(/^[A-Za-z0-9_-]{16,64}$/);
+  });
+});
+
+describe('model slots (TP-76)', () => {
+  const withSlot = (env: Env, nowMs: number, token = OWNER_A) => claim(env, { nowMs, reserveSlot: true, newToken: () => token });
+
+  it('reserves a slot in the claim transaction under the claim token', () => {
+    const env = setup();
+    const grant = good(withSlot(env, T0));
+
+    expect(grant.slotId).toBe(1);
+    expect(rows(env, 'SELECT reserved_ms, token, state FROM slots')).toEqual([{ reserved_ms: T0, token: OWNER_A, state: 'reserved' }]);
+    expect(good(claim(setup())).slotId).toBeNull();
+  });
+
+  it('allows one model run per 30 minutes and rechecks the limit in the claim transaction', () => {
+    const env = setup();
+    const other = second(env);
+    const first = good(withSlot(env, T0));
+    good(releaseClaim(env.store, first, limit));
+    const before = dump(env);
+
+    expect(withSlot(env, T0 + SPAWN_WINDOW_MS - 1, OWNER_B)).toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
+    expect(claim(env, { nowMs: T0 + MIN, reserveSlot: true, newToken: () => OWNER_B }, other))
+      .toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
+    expect(dump(env)).toBe(before);
+    expect(good(withSlot(env, T0 + SPAWN_WINDOW_MS, OWNER_B)).slotId).toBe(2);
+  });
+
+  it('allows ten model runs per rolling day and drops slot rows older than a day', () => {
+    const env = setup();
+    for (let n = 0; n < 10; n++) {
+      good(releaseClaim(env.store, good(withSlot(env, T0 + n * 31 * MIN)), limit));
+    }
+
+    expect(withSlot(env, T0 + 10 * 31 * MIN, OWNER_B)).toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
+    expect(rows(env, 'SELECT count(*) AS n FROM slots')).toEqual([{ n: 10 }]);
+    good(withSlot(env, T0 + SLOT_DAY_MS, OWNER_B));
+    expect(rows(env, 'SELECT count(*) AS n FROM slots')).toEqual([{ n: 10 }]);
+    expect(rows(env, 'SELECT min(reserved_ms) AS first FROM slots')).toEqual([{ first: T0 + 31 * MIN }]);
+  });
+
+  it('frees an unused slot so that it no longer counts', () => {
+    const env = setup();
+    const grant = good(withSlot(env, T0));
+
+    expect(good(freeSlot(env.store, grant, limit))).toEqual({ freed: true });
+    expect(good(freeSlot(env.store, grant, limit))).toEqual({ freed: false });
+    good(releaseClaim(env.store, grant, limit));
+    expect(good(withSlot(env, T0 + MIN, OWNER_B)).slotId).toBe(2);
+  });
+
+  it('keeps a used slot counted and refuses to free it', () => {
+    const env = setup();
+    const grant = good(withSlot(env, T0));
+
+    expect(good(markSlotUsed(env.store, grant, limit))).toEqual({ used: true });
+    expect(good(freeSlot(env.store, grant, limit))).toEqual({ freed: false });
+    good(releaseClaim(env.store, grant, limit));
+    expect(withSlot(env, T0 + MIN, OWNER_B)).toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
+  });
+
+  it('changes a slot only for the live claim owner', () => {
+    const env = setup();
+    good(withSlot(env, T0));
+
+    expect(freeSlot(env.store, { token: OWNER_B, generation: 1 }, limit)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+    expect(markSlotUsed(env.store, { token: OWNER_B, generation: 1 }, limit)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+    expect(rows(env, 'SELECT state FROM slots')).toEqual([{ state: 'reserved' }]);
+  });
+
+  it('keeps the slot of a dead owner counted after a takeover', () => {
+    const env = setup();
+    good(withSlot(env, T0));
+
+    expect(withSlot(env, T0 + CLAIM_STALE_MS, OWNER_B)).toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
+    expect(good(withSlot(env, T0 + SPAWN_WINDOW_MS, OWNER_B))).toMatchObject({ takenOver: true, slotId: 2 });
+  });
+});
+
+describe('spawn stamp (TP-75)', () => {
+  const advance = (env: Env, over: Partial<Parameters<typeof advanceSpawnStamp>[1]> = {}, store: Store = env.store) =>
+    advanceSpawnStamp(store, { nowMs: T0, generation: 1, expectedStampMs: 0, bypassWindow: false, ...over }, limit);
+
+  it('reads the gate that a hook needs without loading any item', () => {
+    const env = setup();
+    expect(good(readSpawnGate(env.store, limit))).toEqual({
+      enabled: true, generation: 1, revision: 0, pendingPurge: false, stampMs: 0,
+    });
+    raw(env, db => {
+      db.prepare('INSERT INTO pending_purges (token, session_id, created_ms) VALUES (?, ?, 1)').run(PURGE_TOKEN, sid(1));
+    });
+    expect(good(readSpawnGate(env.store, limit)).pendingPurge).toBe(true);
+  });
+
+  it('advances the stamp once when two hooks read the same stamp', () => {
+    const env = setup();
+    const other = second(env);
+
+    expect(good(advance(env))).toEqual({ advanced: true, stampMs: T0 });
+    expect(good(advance(env, { nowMs: T0 + 5 }, other))).toEqual({ advanced: false, stampMs: T0 });
+    expect(rows(env, 'SELECT spawn_stamp_ms FROM budgets')).toEqual([{ spawn_stamp_ms: T0 }]);
+    expect(revision(env)).toBe(0);
+  });
+
+  it('keeps the 30-minute window, and a pending purge starts work outside it', () => {
+    const env = setup();
+    good(advance(env));
+
+    expect(good(advance(env, { nowMs: T0 + SPAWN_WINDOW_MS - 1, expectedStampMs: T0 }))).toEqual({ advanced: false, stampMs: T0 });
+    expect(good(advance(env, { nowMs: T0 + 1, expectedStampMs: T0, bypassWindow: true }))).toEqual({ advanced: true, stampMs: T0 + 1 });
+    expect(good(advance(env, { nowMs: T0 + 1 + SPAWN_WINDOW_MS, expectedStampMs: T0 + 1 }))).toEqual({
+      advanced: true, stampMs: T0 + 1 + SPAWN_WINDOW_MS,
+    });
+  });
+
+  it('opens a window that a clock moved far back could otherwise hold shut', () => {
+    const env = setup();
+    good(advance(env, { nowMs: T0 + 3 * SPAWN_WINDOW_MS }));
+
+    expect(good(advance(env, { expectedStampMs: T0 + 3 * SPAWN_WINDOW_MS })).advanced).toBe(true);
+  });
+
+  it.each([
+    ['an old generation', 'SELECT 1', { generation: 0 }, 'CURATION_STALE'],
+    ['a disabled identity', 'UPDATE identity SET enabled = 0', {}, 'NOT_ACTIVE'],
+  ])('leaves the stamp alone for %s', (_name, statement, over, code) => {
+    const env = setup();
+    raw(env, db => { db.exec(statement); });
+
+    expect(advance(env, over)).toMatchObject({ ok: false, error: { code } });
+    expect(rows(env, 'SELECT spawn_stamp_ms FROM budgets')).toEqual([{ spawn_stamp_ms: 0 }]);
+  });
+});
+
+describe('claim bookkeeping and the revision fence (TP-71)', () => {
+  it('lets a worker commit at the revision it packed at after heartbeats, a used slot and a spawn stamp', () => {
+    const env = setup();
+    seed(env, [{ slug: 'les-a', state: 'active', sources: [[SESSION_A, false]] }]);
+    const grant = good(claim(env, { reserveSlot: true }));
+    const packedAt = good(readSnapshot(env.store, { deadline: limit })).identity.revision;
+    for (const step of [1, 2, 3]) good(beat(env, grant.token, T0 + step * 30_000));
+    good(markSlotUsed(env.store, grant, limit));
+    good(advanceSpawnStamp(second(env), { nowMs: T0 + 5, generation: 1, expectedStampMs: 0, bypassWindow: false }, limit));
+    const guard: WriteGuard = { generation: 1, claimToken: grant.token, storeRevision: packedAt, noPendingPurge: true };
+
+    expect(good(verifyGuard(env.store, guard, limit)).revision).toBe(packedAt);
+    expect(commit(env, { guard, ops: [{ op: 'curate' }] })).toMatchObject({ ok: true, value: { revision: packedAt + 1 } });
+  });
+
+  it('refuses the commit after any item mutation since the batch was packed', () => {
+    const env = setup();
+    seed(env, [{ slug: 'les-a', state: 'active', sources: [[SESSION_A, false]] }]);
+    const grant = good(claim(env));
+    const packedAt = good(readSnapshot(env.store, { deadline: limit })).identity.revision;
+    good(applyUserMutation(env.store, { mutation: 'pin', itemId: itemId('les-a'), nowMs: T0, generation: 1 }, limit));
+
+    expect(commit(env, { guard: { generation: 1, claimToken: grant.token, storeRevision: packedAt }, ops: [{ op: 'curate' }] }))
+      .toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
   });
 });

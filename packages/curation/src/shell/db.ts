@@ -550,6 +550,8 @@ export interface ReadTxOptions {
 export interface WriteTxOptions {
   readonly mode: 'write';
   readonly deadline: StoreDeadline;
+  /** `keep` commits without raising the store revision. Claim and spawn bookkeeping use it: they change no item or purge state. */
+  readonly revision?: 'raise' | 'keep';
 }
 
 function transactionFailure(cause: unknown): ShellResult<never> {
@@ -577,6 +579,7 @@ function runTx<T>(
   run: (tx: WriteTx) => ShellResult<T>,
 ): ShellResult<T> {
   const write = options.mode === 'write';
+  const raiseRevision = options.mode === 'write' && options.revision !== 'keep';
   let begun = false;
   let queryOnly = false;
   try {
@@ -590,7 +593,9 @@ function runTx<T>(
     const before = write ? totalChanges(db) : 0;
     const outcome = run(makeTx(db));
     if (!outcome.ok) return outcome;
-    if (write && totalChanges(db) > before) db.exec('UPDATE identity SET revision = revision + 1 WHERE id = 1');
+    if (raiseRevision && totalChanges(db) > before) {
+      db.exec('UPDATE identity SET revision = revision + 1 WHERE id = 1');
+    }
     db.exec('COMMIT');
     begun = false;
     return outcome;
@@ -610,7 +615,8 @@ function runTx<T>(
 /**
  * Run one transaction. A write uses BEGIN IMMEDIATE and a read uses a deferred BEGIN. The transaction
  * rolls back on a failed result, a thrown error and a commit error, so a partial refusal never commits.
- * A write that changed rows raises the store revision once. The busy wait is the remaining deadline.
+ * A write that changed rows raises the store revision once, unless it asks to keep the revision.
+ * The busy wait is the remaining deadline.
  */
 export function withTx<T>(store: Store, options: ReadTxOptions, run: (tx: ReadTx) => ShellResult<T>): ShellResult<T>;
 export function withTx<T>(store: Store, options: WriteTxOptions, run: (tx: WriteTx) => ShellResult<T>): ShellResult<T>;

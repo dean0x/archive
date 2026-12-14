@@ -10,6 +10,7 @@ import type { ItemCounts, ItemSource, ItemState, RuleItem } from '../core/rules.
 import { ITEM_TYPES, MAX_DELTA_CITATIONS, parseItemId } from '../core/schema.js';
 import type { ItemId, ItemType } from '../core/schema.js';
 import { withTx } from './db.js';
+import { damaged, flag, int, optionalInt, optionalText, text } from './rows.js';
 import type { Param, ReadTx, Row, Store, StoreDeadline, WriteTx } from './db.js';
 
 /** The identity row of a store. `revision` rises once for each changing write transaction. */
@@ -96,37 +97,10 @@ export const MAX_SNAPSHOT_CURSORS = 64;
 
 const DEFAULT_STATES: readonly ItemState[] = Object.freeze(['candidate', 'active', 'deprecated'] as const);
 
-function int(row: Row, key: string): number | undefined {
-  const value = row[key];
-  return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined;
-}
-
-/** `null` is a valid stored value. `undefined` means that the column holds something else. */
-function optionalInt(row: Row, key: string): number | null | undefined {
-  return row[key] === null ? null : int(row, key);
-}
-
-function text(row: Row, key: string): string | undefined {
-  const value = row[key];
-  return typeof value === 'string' ? value : undefined;
-}
-
-function optionalText(row: Row, key: string): string | null | undefined {
-  return row[key] === null ? null : text(row, key);
-}
-
-function flag(row: Row, key: string): boolean | undefined {
-  const value = row[key];
-  return value === 0 || value === 1 ? value === 1 : undefined;
-}
-
 function sessionOf(value: unknown): SessionId | undefined {
   const parsed = parseSessionId(value);
   return parsed.ok ? parsed.value : undefined;
 }
-
-/** A stored value that fails its own parse means that the file is not an intact store of this version. */
-const damaged = () => curationErr('CURATION_STORE_FOREIGN');
 
 /** Read the identity row. A store of another project is refused here, in every transaction that uses it. */
 export function readIdentity(tx: ReadTx, store: Store): ShellResult<StoreIdentity> {
@@ -550,6 +524,8 @@ export function verifyGuard(store: Store, guard: WriteGuard, deadline: StoreDead
 export interface GuardedWriteOptions {
   readonly deadline: StoreDeadline;
   readonly guard: WriteGuard;
+  /** `keep` is for claim and spawn bookkeeping only. Every other write raises the store revision. */
+  readonly revision?: 'raise' | 'keep';
 }
 
 /**
@@ -561,7 +537,7 @@ export interface GuardedWriteOptions {
 export function guardedWrite<T>(
   store: Store, options: GuardedWriteOptions, run: (tx: WriteTx, identity: StoreIdentity) => ShellResult<T>,
 ): ShellResult<T> {
-  return withTx(store, { mode: 'write', deadline: options.deadline }, tx => {
+  return withTx(store, { mode: 'write', deadline: options.deadline, revision: options.revision ?? 'raise' }, tx => {
     const checked = checkGuard(tx, store, options.guard);
     return checked.ok ? run(tx, checked.value) : checked;
   });
