@@ -171,3 +171,5 @@
 - [ ] TP-169 (AC-18) Record whether session context reaches subagents while retaining main-thread-only v1 scope — method:manual
 - [ ] TP-170 (AC-18) Cheapest passing model finds known lessons and abstains on noise in the fixture set — method:manual [files: packages/curation/test/fixtures/lessons/known-lessons.json]
 - [ ] TP-171 (AC-18) Installed CLI sign-out, usage-limit and filter-refusal shapes map to safe codes — method:manual
+- [ ] TP-172 (AC-19) A new store has last_review_ms null and review_due false in the budgets table, and the schema check refuses a store without them — method:ci [files: packages/curation/test/db.test.ts]
+- [ ] TP-173 (AC-19) Setting review_due and last_review_ms raises the store revision and a failed transaction leaves both unchanged — method:ci [files: packages/curation/test/db.test.ts]

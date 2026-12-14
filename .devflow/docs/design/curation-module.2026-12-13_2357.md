@@ -472,3 +472,18 @@ None yet; issue pending.
 - [ ] TP-169 (AC-18) Record whether session context reaches subagents while retaining main-thread-only v1 scope — method:manual
 - [ ] TP-170 (AC-18) Cheapest passing model finds known lessons and abstains on noise in the fixture set — method:manual [files: packages/curation/tests/fixtures/lessons/known-lessons.json]
 - [ ] TP-171 (AC-18) Installed CLI sign-out, usage-limit and filter-refusal shapes map to safe codes — method:manual
+
+## Amendment D-563 (2026-12-14)
+
+The founder approved this amendment on 2026-12-14 (card D-563, answer A, relayed by the Orchestrator). The plan text above is unchanged; its sha256 before this amendment starts with b8850cc9. Research: `/Users/dean/Sandbox/.devflow/docs/lanes/memory-curation/research-lesson-quality-2026-12-14.md`.
+
+- **AC-19 — Review run.** Add a curator review run. It runs at most once per 7 days per project at the maintenance slot, and also when active items reach 25 of 30 or one type reaches 8 of 10. It uses the existing slot limits of AC-8. The input is the active index plus the two newest source citations of each item, resolved with `resolveCitation` (at most 60 calls per run). The resolved events are the batch, so the citation-binding and user-evidence rules of AC-2 and AC-3 apply. A deleted source is marked gone. The output allows only `patch`, `supersede` and `retire`, at most three deltas, and no `add`. A merge is a `supersede` plus a `retire` in one atomic delta set. Pinned items stay out of scope. `status` shows the last review time and the items that the last review changed.
+- **AC-20 — Quality rubric.** The fixed system prompt of both run modes states the rubric. A lesson is actionable, applies beyond one task, gives its reason in `why`, and does not repeat another item. The Step 1 known-lessons fixture adds one-off noise cases. These cases must stay candidates or produce no delta.
+- **PR 1 (Step 4):** the store schema adds `last_review_ms` and `review_due` to the budgets table. Add two tests in `packages/curation/test/db.test.ts`: TP-172 and TP-173 below.
+- **PR 2 (Steps 1, 9, 14):** review mode in `src/core/curator-io.ts` and `src/core/schedule.ts`, the run mode in `src/shell/worker.ts`, the rubric, the fixture cases and the `status` lines.
+- **Cost (estimate):** about 20 lines in PR 1. About 250 to 350 lines plus tests in PR 2, inside the PR 2 forecast. One review run uses about 4,000 to 12,000 input and 1,500 output tokens. No archive contract change.
+
+Test plan additions (PR 1):
+
+- [ ] TP-172 (AC-19) A new store has last_review_ms null and review_due false in the budgets table, and the schema check refuses a store without them — method:ci [files: packages/curation/test/db.test.ts]
+- [ ] TP-173 (AC-19) Setting review_due and last_review_ms raises the store revision and a failed transaction leaves both unchanged — method:ci [files: packages/curation/test/db.test.ts]
