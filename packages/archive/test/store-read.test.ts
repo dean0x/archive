@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES, err, ok, parseHeader, parseProjectId, parseStagingName } from '@internal/contract';
-import type { ArchiveEvent, ArchiveState, ProjectRef, SessionHeader } from '@internal/contract';
+import type { ArchiveEvent, ArchiveState, ProjectRef, SessionHeader, Tombstone } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { initializedRoot, OTHER_ID, unwrap } from '../../../tests/helpers/archive-project.js';
 import { archivePath } from '../src/guards.js';
@@ -11,6 +11,7 @@ import { findHeader, scanHeaders } from '../src/store/headers.js';
 import { scanEvents } from '../src/store/jsonl.js';
 import { indexPath, indexStagingPath, pathsForHeader, sessionPaths } from '../src/store/paths.js';
 import { readPublished, readState } from '../src/store/state.js';
+import { readTombstones } from '../src/store/tombstones.js';
 
 const ID = 'f7347f14-76b7-40cb-91da-193301d6afe9';
 const START = '2026-01-31T23:59:59.999Z';
@@ -213,4 +214,36 @@ it('refuses an invalid complete header', () => {
   const value = header(4);
   placeHeader({ ...value, event_count: -1 });
   expect(scanHeaders(p)).toEqual(err('IO_ERROR'));
+});
+
+function tombstone(n: number): Tombstone {
+  return { n, session_id: header(0).session_id, deleted_at: START, reason: 'retention' };
+}
+
+function placeTombstones(text: string): void {
+  writeFileSync(join(p.root, archivePath(NAMES.tombstones)), text, { mode: 0o600 });
+}
+
+it('returns no deletions if the tombstone file does not exist', () => {
+  expect(readTombstones(p)).toEqual(ok([]));
+});
+
+it('keeps tombstone cursors and ignores an incomplete final deletion', () => {
+  const first = tombstone(1);
+  const second = { ...tombstone(2), reason: 'forget' };
+  placeTombstones(`${JSON.stringify(first)}\n${JSON.stringify(second)}\n${JSON.stringify(tombstone(3))}`);
+  expect(readTombstones(p)).toEqual(ok([first, second]));
+});
+
+it('refuses a malformed deletion or a repeated tombstone cursor', () => {
+  const first = JSON.stringify(tombstone(1));
+  placeTombstones(`${first}\n${first}\n`);
+  expect(readTombstones(p)).toEqual(err('IO_ERROR'));
+  placeTombstones(`${JSON.stringify({ ...tombstone(1), reason: 'fixture' })}\n`);
+  expect(readTombstones(p)).toEqual(err('IO_ERROR'));
+});
+
+it('refuses a linked tombstone file instead of returning no deletions', () => {
+  symlinkSync(p.root, join(p.root, archivePath(NAMES.tombstones)));
+  expect(readTombstones(p)).toEqual(err('UNTRUSTED_FILE'));
 });
