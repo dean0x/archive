@@ -1,0 +1,32 @@
+import { isAbsolute } from 'node:path';
+import { err, ok } from '@internal/contract';
+import type { ProjectRef, Result } from '@internal/contract';
+import { readAnchorSibling as readSibling } from './anchor.js';
+import { checkClaudeDir as checkSettings, guardPath as checkPath } from './guards.js';
+import { isCheckedProject } from './project.js';
+import { scanSecrets as scanSpans } from './redact/scan.js';
+
+export { removeAnchorSibling, writeAnchorSibling } from './anchor.js';
+export { currentCursor, listDeletions, listRecentSessions, listSessions, readEvents, resolveCitation } from './api.js';
+// The public resolver returns an active reference, not the internal location.
+export { checkActiveProject, checkActiveProject as resolveProject } from './project.js';
+export { appendFeedback } from './store/feedback.js';
+
+export function checkClaudeDir(root: string): Result<void> {
+  if (typeof root !== 'string' || !isAbsolute(root) || /[\u0000-\u001f\u007f-\u009f]/u.test(root)) return err('BAD_INPUT');
+  return checkSettings(root);
+}
+
+export function guardPath(p: ProjectRef, relPath: string, mode: 'read' | 'write'): Result<void> {
+  if (typeof relPath !== 'string' || (mode !== 'read' && mode !== 'write')) return err('BAD_INPUT');
+  return isCheckedProject(p) ? checkPath(p, relPath, mode) : err('NOT_ACTIVE');
+}
+
+export function readAnchorSibling(p: ProjectRef, name: string): Result<Uint8Array> {
+  return readSibling(p, name);
+}
+
+export function scanSecrets(text: string): Result<{ hits: { ruleId: string; start: number; end: number }[] }> {
+  const result = scanSpans(text);
+  return result.ok ? ok({ hits: [...result.value] }) : result;
+}

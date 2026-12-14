@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { types } from 'node:util';
 import { err, ok, parseAnchorSiblingName } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { atomicWrite, readPrivate, removePrivate } from './fsx.js';
@@ -17,13 +18,18 @@ function siblingPath(p: ProjectRef, name: unknown): Result<string> {
   return guard.ok ? ok(join(location.value.commonDir, parsed.value)) : guard;
 }
 
-export function writeAnchorSibling(p: ProjectRef, name: unknown, bytes: Uint8Array): Result<void> {
-  if (!(bytes instanceof Uint8Array)) return err('BAD_INPUT');
-  if (bytes.byteLength > MAX_BYTES) return err('INPUT_TOO_LARGE');
+export function writeAnchorSibling(p: ProjectRef, name: string, bytes: Uint8Array): Result<void> {
+  if (!types.isUint8Array(bytes)) return err('BAD_INPUT');
+  // Use the built-in getter, not a property that a caller can override.
+  const length: unknown = Reflect.get(Uint8Array.prototype, 'byteLength', bytes);
+  if (typeof length !== 'number') return err('BAD_INPUT');
+  if (length > MAX_BYTES) return err('INPUT_TOO_LARGE');
+  const copy = new Uint8Array(length);
+  for (let i = 0; i < length; i += 1) copy[i] = bytes[i] ?? 0;
   const path = siblingPath(p, name);
   if (!path.ok) return path;
   const guard = checkWriterFiles(p);
-  return guard.ok ? atomicWrite(path.value, bytes) : guard;
+  return guard.ok ? atomicWrite(path.value, copy) : guard;
 }
 
 export function readAnchorSibling(p: ProjectRef, name: unknown): Result<Buffer> {
@@ -31,7 +37,7 @@ export function readAnchorSibling(p: ProjectRef, name: unknown): Result<Buffer> 
   return path.ok ? readPrivate(path.value, MAX_BYTES) : path;
 }
 
-export function removeAnchorSibling(p: ProjectRef, name: unknown): Result<void> {
+export function removeAnchorSibling(p: ProjectRef, name: string): Result<void> {
   const path = siblingPath(p, name);
   if (!path.ok) return path;
   const guard = checkWriterFiles(p);

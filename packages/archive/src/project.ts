@@ -23,6 +23,7 @@ function resolved(root: string, commonDir: string | null): Result<ProjectLocatio
 }
 
 function physicalDir(cwd: string): Result<string> {
+  if (typeof cwd !== 'string') return err('BAD_INPUT');
   if (!isAbsolute(cwd) || CONTROL.test(cwd)) return err('NOT_A_PROJECT');
   try {
     const path = realpathSync(cwd);
@@ -145,6 +146,10 @@ export function checkActiveProject(root: string): Result<ProjectRef> {
     if (!ignored.value) return err('NOT_IGNORED');
   }
   return active(location.value, id.value);
+}
+
+export function isCheckedProject(p: ProjectRef): boolean {
+  return activeProjects.has(p);
 }
 
 /** Recheck the identity on disk without invoking Git. */

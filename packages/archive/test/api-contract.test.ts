@@ -1,4 +1,4 @@
-import { rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef } from '@internal/contract';
@@ -7,15 +7,57 @@ import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.
 import {
   appendFixtureEvent, appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
 } from '../../../tests/helpers/record-fixture.js';
-import * as api from '../src/api.js';
+import * as archive from '../src/index.js';
 import { checkActiveProject } from '../src/project.js';
 import { STATE_PATH, TOMBSTONES_PATH } from '../src/store/paths.js';
+
+const PUBLIC_API = [
+  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'guardPath', 'listDeletions',
+  'listRecentSessions', 'listSessions', 'readAnchorSibling', 'readEvents', 'removeAnchorSibling', 'resolveCitation',
+  'resolveProject', 'scanSecrets', 'writeAnchorSibling',
+];
 
 const AT = '2026-12-14T00:00:00Z';
 const sid = (n: number) => `f7347f14-76b7-40cb-91da-${String(n).padStart(12, '0')}`;
 let p: ProjectRef;
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot())); });
 afterEach(() => rmSync(p.root, { recursive: true }));
+
+it('exports only the contract API and wraps scan results', () => {
+  expect(Object.keys(archive).sort()).toEqual(PUBLIC_API);
+  expect(archive.resolveProject(p.root)).toEqual(ok(p));
+  expect(archive.guardPath(p, STATE_PATH, 'read')).toEqual(ok(undefined));
+  expect(archive.readAnchorSibling(p, 'memory-fixture')).toEqual(err('NO_ANCHOR'));
+  expect(archive.scanSecrets('ordinary text')).toEqual(ok({ hits: [] }));
+  expect(archive.scanSecrets('x'.repeat(65_537))).toEqual(err('INPUT_TOO_LARGE'));
+});
+
+it('returns errors for hostile inputs at the project, guard and anchor entry points', () => {
+  const { proxy, revoke } = Proxy.revocable(new Uint8Array(0), {});
+  revoke();
+  expect(archive.checkActiveProject(proxy as unknown as string)).toEqual(err('BAD_INPUT'));
+  expect(archive.checkClaudeDir(proxy as unknown as string)).toEqual(err('BAD_INPUT'));
+  expect(archive.guardPath(p, proxy as unknown as string, 'read')).toEqual(err('BAD_INPUT'));
+  expect(archive.writeAnchorSibling(p, 'memory-fixture', proxy)).toEqual(err('BAD_INPUT'));
+});
+
+it('uses the Git project root and round trips bounded anchor bytes', () => {
+  const root = initializedRoot(true);
+  try {
+    const child = join(root, 'subdir');
+    mkdirSync(child);
+    const project = unwrap(archive.resolveProject(child));
+    expect(project.root).toBe(root);
+    const bytes = new Uint8Array([1, 2, 3]);
+    Object.defineProperty(bytes, 'byteLength', { get: () => { throw new Error('Unexpected accessor'); } });
+    const name = 'memory-fixture';
+    expect(archive.writeAnchorSibling(project, name, bytes)).toEqual(ok(undefined));
+    expect(Array.from(unwrap(archive.readAnchorSibling(project, name)))).toEqual([1, 2, 3]);
+    expect(archive.removeAnchorSibling(project, name)).toEqual(ok(undefined));
+  } finally {
+    rmSync(root, { recursive: true });
+  }
+});
 
 function event(seq: number, kind: ArchiveEvent['kind']): ArchiveEvent {
   return {
@@ -25,7 +67,7 @@ function event(seq: number, kind: ArchiveEvent['kind']): ArchiveEvent {
 }
 
 it('pages by capture cursor and preserves that cursor when the index generation changes', () => {
-  const { currentCursor, listSessions } = api;
+  const { currentCursor, listSessions } = archive;
   const one = sessionFixture(p, sid(3), 1);
   const two = sessionFixture(p, sid(2), 2);
   const three = sessionFixture(p, sid(1), 3);
@@ -43,7 +85,7 @@ it('pages by capture cursor and preserves that cursor when the index generation 
 });
 
 it('uses the default page sizes and returns recent sessions newest first', () => {
-  const { listSessions, listRecentSessions } = api;
+  const { listSessions, listRecentSessions } = archive;
   for (let n = 1; n <= 101; n += 1) unwrap(writeFixtureHeader(p, sessionFixture(p, sid(n), n)));
   unwrap(writeFixtureState(p, fixtureState({ published: 102 })));
   expect(unwrap(listSessions(p, {}))).toMatchObject({ cursor: 100 });
@@ -55,7 +97,7 @@ it('uses the default page sizes and returns recent sessions newest first', () =>
 });
 
 it('pages durable events by matching kind up to the header count before publication', () => {
-  const { readEvents, resolveCitation } = api;
+  const { readEvents, resolveCitation } = archive;
   const header = sessionFixture(p, sid(1), 2, 3);
   unwrap(writeFixtureHeader(p, header));
   unwrap(writeFixtureState(p, fixtureState({ published: 1 })));
@@ -70,7 +112,7 @@ it('pages durable events by matching kind up to the header count before publicat
 });
 
 it('pages complete tombstones and resolves a removed session as deleted', () => {
-  const { currentCursor, listDeletions, listSessions, listRecentSessions, readEvents, resolveCitation } = api;
+  const { currentCursor, listDeletions, listSessions, listRecentSessions, readEvents, resolveCitation } = archive;
   unwrap(writeFixtureState(p, fixtureState({ published: 2 })));
   unwrap(writeFixtureHeader(p, sessionFixture(p, sid(2), 2)));
   const retention = { session_id: sid(1), deleted_at: AT, reason: 'retention' };
@@ -88,7 +130,7 @@ it('pages complete tombstones and resolves a removed session as deleted', () => 
 });
 
 it('returns fixed input errors before a guarded path lookup', () => {
-  const { currentCursor, listDeletions, listSessions, readEvents, resolveCitation } = api;
+  const { currentCursor, listDeletions, listSessions, readEvents, resolveCitation } = archive;
   symlinkSync('missing', join(p.root, STATE_PATH));
   symlinkSync('missing', join(p.root, TOMBSTONES_PATH));
   expect(readEvents(p, '../x', {})).toEqual(err('BAD_INPUT'));
