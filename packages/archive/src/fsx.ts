@@ -1,0 +1,235 @@
+import { randomBytes } from 'node:crypto';
+import {
+  closeSync, constants, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync,
+  openSync, readSync, renameSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import type { BigIntStats } from 'node:fs';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+import { NAMES, err, ok, parseStagingName } from '@internal/contract';
+import type { Result } from '@internal/contract';
+
+const FILE_MODE = 0o600;
+const DIR_MODE = 0o700;
+const NO_FOLLOW = constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const CREATE = constants.O_CREAT | constants.O_EXCL | NO_FOLLOW;
+const BLOCK_BYTES = 64 * 1024;
+const REPAIR_BLOCKS = 256;
+const INVALID_PATH = /[\u0000-\u001f\u007f]/;
+
+process.umask(0o077);
+
+export type PathStat = (path: string) => BigIntStats;
+export type PathKind = 'file' | 'directory';
+export type FileAccess = 'read' | 'update' | 'append' | 'exclusive';
+
+function errorCode(cause: unknown): unknown {
+  return typeof cause === 'object' && cause !== null && 'code' in cause ? cause.code : undefined;
+}
+
+export function statPath(path: string, stat: PathStat = p => lstatSync(p, { bigint: true })): Result<BigIntStats | undefined> {
+  if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
+  try {
+    return ok(stat(path));
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('UNTRUSTED_FILE');
+  }
+}
+
+function isPrivate(stat: BigIntStats, kind?: PathKind): boolean {
+  if (stat.uid !== BigInt(process.getuid?.() ?? -1)) return false;
+  if (stat.isDirectory()) return kind !== 'file' && (stat.mode & 0o7777n) === BigInt(DIR_MODE);
+  return kind !== 'directory' && stat.isFile() && stat.nlink === 1n && (stat.mode & 0o7777n) === BigInt(FILE_MODE);
+}
+
+export function inspectPrivate(path: string, kind?: PathKind, stat?: PathStat): Result<BigIntStats | undefined> {
+  const current = statPath(path, stat);
+  if (!current.ok || current.value === undefined) return current;
+  return isPrivate(current.value, kind) ? current : err('UNTRUSTED_FILE');
+}
+
+export function sameFile(a: BigIntStats | undefined, b: BigIntStats | undefined): Result<boolean> {
+  if (a === undefined || b === undefined) return ok(a === b);
+  return ok(a.dev === b.dev && a.ino === b.ino);
+}
+
+export function makePrivateDir(path: string): Result<void> {
+  const before = inspectPrivate(path, 'directory');
+  if (!before.ok) return before;
+  if (before.value !== undefined) return ok(undefined);
+  try {
+    mkdirSync(path, DIR_MODE);
+  } catch (cause) {
+    if (errorCode(cause) !== 'EEXIST') return err('IO_ERROR');
+  }
+  const after = inspectPrivate(path, 'directory');
+  return after.ok && after.value !== undefined ? ok(undefined) : err('UNTRUSTED_FILE');
+}
+
+export function stagingName(base: string): Result<string> {
+  try {
+    return parseStagingName(`${base}.${process.pid}.${randomBytes(12).toString('hex')}${NAMES.stagingSuffix}`);
+  } catch {
+    return err('IO_ERROR');
+  }
+}
+
+/** The caller checks ancestors. This function checks the leaf again on its open handle. */
+export function withPrivateHandle<T>(
+  path: string, access: FileAccess, fn: (fd: number, stat: BigIntStats) => Result<T>,
+): Result<T> {
+  const before = inspectPrivate(path, 'file');
+  if (!before.ok) return before;
+  const missing = before.value === undefined;
+  if (access === 'exclusive' && !missing) return err('CONCURRENT_CHANGE');
+  if (missing && (access === 'read' || access === 'update')) return err('NOT_FOUND');
+  let flags = constants.O_RDONLY;
+  if (access === 'update') flags = constants.O_RDWR;
+  if (access === 'append') flags = constants.O_WRONLY | constants.O_APPEND;
+  if (access === 'exclusive') flags = constants.O_WRONLY;
+  let fd: number;
+  try {
+    fd = openSync(path, flags | (missing ? CREATE : NO_FOLLOW), FILE_MODE);
+  } catch (cause) {
+    switch (errorCode(cause)) {
+      case 'EEXIST': case 'ENOENT': return err('CONCURRENT_CHANGE');
+      case 'ELOOP': case 'ENOTDIR': return err('UNTRUSTED_FILE');
+      default: return err('IO_ERROR');
+    }
+  }
+  let result: Result<T>;
+  try {
+    const current = fstatSync(fd, { bigint: true });
+    const previous = before.value;
+    const same = previous === undefined || (previous.dev === current.dev && previous.ino === current.ino);
+    result = same && isPrivate(current, 'file') ? fn(fd, current) : err('UNTRUSTED_FILE');
+  } catch {
+    result = err('IO_ERROR');
+  } finally {
+    try { closeSync(fd); } catch { result = err('IO_ERROR'); }
+  }
+  return result;
+}
+
+export function readPrivate(path: string, maxBytes: number): Result<Buffer> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes >= 0x7fffffff) return err('BAD_INPUT');
+  return withPrivateHandle(path, 'read', (fd, stat) => {
+    if (stat.size > BigInt(maxBytes)) return err('INPUT_TOO_LARGE');
+    const bytes = Buffer.alloc(Number(stat.size) + 1);
+    const count = readSync(fd, bytes, 0, bytes.length, 0);
+    if (BigInt(count) !== stat.size) return err('CONCURRENT_CHANGE');
+    return ok(bytes.subarray(0, count));
+  });
+}
+
+function persist(fd: number, bytes: string | Uint8Array): Result<void> {
+  writeFileSync(fd, bytes);
+  fsyncSync(fd);
+  return ok(undefined);
+}
+
+export function createPrivate(path: string, bytes: string | Uint8Array): Result<void> {
+  return withPrivateHandle(path, 'exclusive', fd => persist(fd, bytes));
+}
+
+export function appendPrivate(path: string, bytes: string | Uint8Array): Result<void> {
+  return withPrivateHandle(path, 'append', fd => persist(fd, bytes));
+}
+
+export function removePrivate(path: string): Result<void> {
+  const current = inspectPrivate(path, 'file');
+  if (!current.ok) return current;
+  if (current.value === undefined) return ok(undefined);
+  try {
+    unlinkSync(path);
+    return ok(undefined);
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('IO_ERROR');
+  }
+}
+
+export function atomicWrite(
+  path: string, bytes: string | Uint8Array, nameFor: (base: string) => Result<string> = stagingName,
+): Result<void> {
+  const before = inspectPrivate(path, 'file');
+  if (!before.ok) return before;
+  let temp: string;
+  try {
+    const name = nameFor(basename(path));
+    if (!name.ok) return name;
+    const parsed = parseStagingName(name.value);
+    if (!parsed.ok) return parsed;
+    temp = join(dirname(path), parsed.value);
+    if (temp === path) return err('BAD_INPUT');
+  } catch {
+    return err('IO_ERROR');
+  }
+  let created: BigIntStats | undefined;
+  try {
+    const write = withPrivateHandle(temp, 'exclusive', (fd, stat) => {
+      created = stat;
+      return persist(fd, bytes);
+    });
+    if (!write.ok) return write;
+    const after = inspectPrivate(path, 'file');
+    if (!after.ok) return after;
+    const old = before.value;
+    const current = after.value;
+    if (old?.dev !== current?.dev || old?.ino !== current?.ino) return err('CONCURRENT_CHANGE');
+    const staged = inspectPrivate(temp, 'file');
+    if (!staged.ok || created === undefined || staged.value?.dev !== created.dev || staged.value.ino !== created.ino) {
+      return err('UNTRUSTED_FILE');
+    }
+    renameSync(temp, path);
+    created = undefined;
+    return ok(undefined);
+  } catch {
+    return err('IO_ERROR');
+  } finally {
+    if (created !== undefined) {
+      const left = inspectPrivate(temp, 'file');
+      if (left.ok && left.value?.dev === created.dev && left.value.ino === created.ino) removePrivate(temp);
+    }
+  }
+}
+
+export function truncateToLastNewline(path: string): Result<void> {
+  const result = withPrivateHandle(path, 'update', (fd, stat) => {
+    if (stat.size > BigInt(Number.MAX_SAFE_INTEGER)) return err('INPUT_TOO_LARGE');
+    const size = Number(stat.size);
+    if (size === 0) return ok(undefined);
+    const bytes = Buffer.alloc(BLOCK_BYTES);
+    let end = size;
+    // Bound the scan even if a damaged file has no complete line near its tail.
+    for (let block = 0; block < REPAIR_BLOCKS && end > 0; block += 1) {
+      const start = Math.max(0, end - BLOCK_BYTES);
+      const length = end - start;
+      if (readSync(fd, bytes, 0, length, start) !== length) return err('CONCURRENT_CHANGE');
+      const last = bytes.subarray(0, length).lastIndexOf(0x0a);
+      if (last >= 0) {
+        const cut = start + last + 1;
+        if (cut !== size) { ftruncateSync(fd, cut); fsyncSync(fd); }
+        return ok(undefined);
+      }
+      end = start;
+    }
+    if (end !== 0) return err('INPUT_TOO_LARGE');
+    ftruncateSync(fd, 0);
+    fsyncSync(fd);
+    return ok(undefined);
+  });
+  return !result.ok && result.error.code === 'NOT_FOUND' ? ok(undefined) : result;
+}
+
+export function pidAlive(pid: number, signal: (pid: number, signal: 0) => void = process.kill): Result<boolean> {
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return err('BAD_INPUT');
+  try {
+    signal(pid, 0);
+    return ok(true);
+  } catch (cause) {
+    switch (errorCode(cause)) {
+      case 'EPERM': return ok(true);
+      case 'ESRCH': return ok(false);
+      default: return err('IO_ERROR');
+    }
+  }
+}
