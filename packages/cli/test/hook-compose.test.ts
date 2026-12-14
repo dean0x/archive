@@ -1,9 +1,12 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { checkActiveProject } from '@internal/archive';
 import { NAMES, err, ok, parseHookPayload } from '@internal/contract';
 import type { HookHandler } from '@internal/contract';
 import { expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { HANDLER_BUDGET_MS, dispatchHook } from '../src/hook.js';
+import { buildFixtureHook, runFixtureHook } from './fixtures/hook-process.js';
 
 const payload = unwrap(parseHookPayload({ hook_event_name: 'SessionStart', session_id: '12345678-1234-4234-8234-123456789abc' }));
 const project = unwrap(checkActiveProject(initializedRoot()));
@@ -29,6 +32,15 @@ it('resolves the session project once and joins context in registry order', asyn
   expect(archive).toHaveBeenCalledWith('SessionStart', payload, project, HANDLER_BUDGET_MS);
   expect(curation).toHaveBeenCalledWith('SessionStart', payload, project, HANDLER_BUDGET_MS);
   expect(output).toBe(`${JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'first\nsecond' } })}\n`);
+});
+
+it('writes both handler results to stdout once, with archive first', async () => {
+  const root = initializedRoot();
+  const bin = await buildFixtureHook();
+  const stdout = `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'first\nsecond' } })}\n`;
+  expect(runFixtureHook(bin, root, 'SessionStart', 'compose')).toMatchObject({ kind: 'clean', status: 0, stdout, stderr: '' });
+  expect(readFileSync(join(root, 'fixture-handlers'), 'utf8')).toBe(`${NAMES.archiveDir}\n${NAMES.curationDir}\n`);
+  expect(readFileSync(join(root, 'fixture-stdout'), 'utf8')).toBe(`${JSON.stringify(stdout)}\n`);
 });
 
 it('logs a Result failure and a throw without their messages', async () => {
