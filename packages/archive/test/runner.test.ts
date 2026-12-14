@@ -2,7 +2,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { GITLEAKS_RULES } from '../src/redact/rules.js';
+import { unwrap } from '../../../tests/helpers/archive-project.js';
+import { RULE_ACCOUNTING } from '../src/redact/rule-accounting.js';
+import { compileGitleaksRule, GITLEAKS_RULES, PATH_GITLEAKS_RULES, selectSecretSpan } from '../src/redact/rules.js';
 import { createRedactionRunner, REDACTION_DEADLINE_MS } from '../src/redact/runner.js';
 import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 
@@ -77,6 +79,19 @@ it('removes every pinned text sample in the full runner', async () => {
     }
   }
   expect(failures).toEqual([]);
+});
+
+it('matches the runner-only PKCS#12 path sample with the compiled path rule', () => {
+  const id = 'pkcs12-file';
+  const rule = PATH_GITLEAKS_RULES.find(candidate => candidate.id === id);
+  const sample = RULE_SAMPLES[id];
+  expect(RULE_ACCOUNTING.get(id)).toBe('runner-only');
+  if (rule === undefined || sample === undefined) return expect.unreachable();
+  const start = performance.now();
+  const match = unwrap(compileGitleaksRule(rule)).exec(sample.text);
+  if (match === null) return expect.unreachable();
+  expect(unwrap(selectSecretSpan(match, rule.secretGroup))).toEqual(sample.span);
+  expect(performance.now() - start).toBeLessThan(REDACTION_DEADLINE_MS);
 });
 
 it('does not apply a file-context rule to text', async () => {
