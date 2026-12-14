@@ -1,7 +1,8 @@
 import { Buffer } from 'node:buffer';
 import { expect, it } from 'vitest';
 import { CUSTOM_PATHOLOGICAL_INPUTS, pathologicalInput } from '../../../tests/helpers/pathological.js';
-import { GITLEAKS_RULES } from '../src/redact/rules.js';
+import { unwrap } from '../../../tests/helpers/archive-project.js';
+import { compileGitleaksRule, GITLEAKS_RULES } from '../src/redact/rules.js';
 import { createRedactionRunner, REDACTION_DEADLINE_MS, REDACTION_DROP } from '../src/redact/runner.js';
 import { scanSecrets } from '../src/redact/scan.js';
 
@@ -10,12 +11,16 @@ const SIZE = 64 * 1024;
 const workerEntry = new URL('../dist/redact/worker-entry.js', import.meta.url);
 const cases = GITLEAKS_RULES.map(rule => [rule.id, rule] as const);
 
-it.each(cases)('%s stays in its budget on a 64 KiB incomplete sample', async (id, rule) => {
+it.each(cases)('%s stays in its budget on a 64 KiB incomplete sample', async (_id, rule) => {
   const text = pathologicalInput(rule);
   expect(Buffer.byteLength(text)).toBe(SIZE);
   expect(rule.keywords.some(word => text.toLowerCase().includes(word))).toBe(true);
   const start = performance.now();
-  if (rule.target === 'text' && rule.disposition === 'runner-only') {
+  if (rule.target === 'path') {
+    // Path rules require file context and do not run in the text scanner.
+    const pattern = unwrap(compileGitleaksRule(rule));
+    expect(pattern.exec(text)).toBeNull();
+  } else if (rule.disposition === 'runner-only') {
     const runner = createRedactionRunner(workerEntry);
     try {
       const result = await runner.redact(text, SIZE);
@@ -25,9 +30,7 @@ it.each(cases)('%s stays in its budget on a 64 KiB incomplete sample', async (id
       runner.close();
     }
   } else {
-    const result = scanSecrets(text);
-    expect(result.ok).toBe(true);
-    if (rule.target === 'path' && result.ok) expect(result.value.some(hit => hit.ruleId === id)).toBe(false);
+    expect(scanSecrets(text).ok).toBe(true);
   }
   expect(performance.now() - start).toBeLessThan(BUDGET_MS);
 });
