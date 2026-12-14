@@ -2,7 +2,8 @@ import type { Result } from '@internal/contract';
 
 export const CURATION_ERROR_CODES = Object.freeze([
   'CURATION_TEXT', 'CURATION_SCHEMA', 'CURATION_LIMIT', 'CURATION_EVIDENCE',
-  'CURATION_TRANSITION', 'CURATION_PINNED',
+  'CURATION_TRANSITION', 'CURATION_PINNED', 'CURATION_STORE_FOREIGN', 'CURATION_STORE_EXISTS',
+  'CURATION_STORE_JOURNAL',
 ] as const);
 
 export type CurationErrorCode = (typeof CURATION_ERROR_CODES)[number];
@@ -14,6 +15,9 @@ const MESSAGES = {
   CURATION_EVIDENCE: 'The evidence does not meet the requirements.',
   CURATION_TRANSITION: 'The item state does not permit this operation.',
   CURATION_PINNED: 'The item is pinned.',
+  CURATION_STORE_FOREIGN: 'The curation store is not a store of this project and version.',
+  CURATION_STORE_EXISTS: 'A curation store file already exists.',
+  CURATION_STORE_JOURNAL: 'The curation store has a rollback journal that needs recovery.',
 } as const satisfies Record<CurationErrorCode, string>;
 
 type CurationFailure = {
@@ -22,6 +26,9 @@ type CurationFailure = {
 };
 
 export type CurationResult<T> = Extract<Result<T>, { readonly ok: true }> | CurationFailure;
+
+/** A shell operation can fail with an archive code or a curation code. */
+export type ShellResult<T> = Result<T> | CurationResult<T>;
 
 export function curationErr(code: CurationErrorCode): CurationFailure {
   return { ok: false, error: { code, message: MESSAGES[code] } };

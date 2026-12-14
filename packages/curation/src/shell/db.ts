@@ -1,0 +1,415 @@
+import { performance } from 'node:perf_hooks';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { BigIntStats } from 'node:fs';
+import { NAMES, err, ok } from '@internal/contract';
+import type { ProjectRef, Result } from '@internal/contract';
+import { curationErr } from '../core/errors.js';
+import type { ShellResult } from '../core/errors.js';
+import {
+  createEmptyFile, inspectLeaf, makeDirectory, newFileMatches, openFileIdentities, sameFile, withUmask,
+} from './fsguard.js';
+import { archive } from './ports.js';
+import type { ArchivePort } from './ports.js';
+
+/** The one journal mode of the store. A new store sets it; every later open verifies it. */
+export const JOURNAL_MODE = 'delete';
+export const SCHEMA_VERSION = 1;
+// The ASCII bytes of "MCUR" mark the file as a curation store.
+export const APPLICATION_ID = 0x4d435552;
+export const STORE_FILE = 'curation.db';
+
+const PRIVATE_UMASK = 0o077;
+const MAX_BUSY_MS = 600_000;
+const STORE_DIR = join(NAMES.dataDir, NAMES.curationDir);
+const SIDECARS = ['-wal', '-shm', '-journal'] as const;
+
+// STRICT tables with cheap CHECK limits. Retained history and graveyard copies own their source rows,
+// so deleting an item never removes the source links of a copy that still holds its text.
+const ID_CHECK = 'length(item_id) BETWEEN 8 AND 71';
+const SESSION_CHECK = 'length(session_id) = 36';
+const TYPES = `('decision', 'pitfall', 'lesson')`;
+const STATES = `('candidate', 'active', 'deprecated', 'retired', 'promoted')`;
+const FEEDBACK = `('item_applied', 'item_contradicted')`;
+const FIELDS = `
+  title TEXT NOT NULL CHECK (length(title) <= 80),
+  line TEXT NOT NULL CHECK (length(line) <= 110),
+  body TEXT NOT NULL CHECK (length(body) <= 1000),
+  why TEXT NOT NULL CHECK (length(why) <= 300)`;
+const SOURCE = `
+  session_id TEXT NOT NULL CHECK (${SESSION_CHECK}),
+  seq INTEGER NOT NULL CHECK (seq >= 0),
+  gone INTEGER NOT NULL DEFAULT 0 CHECK (gone IN (0, 1))`;
+
+const SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE identity (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  project TEXT NOT NULL CHECK (length(project) = 36),
+  enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+  generation INTEGER NOT NULL CHECK (generation >= 0),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  debt INTEGER NOT NULL DEFAULT 0 CHECK (debt IN (0, 1))
+) STRICT`,
+  `CREATE TABLE config (
+  key TEXT PRIMARY KEY NOT NULL CHECK (length(key) BETWEEN 1 AND 64),
+  value TEXT NOT NULL CHECK (length(value) <= 1024)
+) STRICT, WITHOUT ROWID`,
+  `CREATE TABLE items (
+  id TEXT PRIMARY KEY NOT NULL CHECK (length(id) BETWEEN 8 AND 71),
+  type TEXT NOT NULL CHECK (type IN ${TYPES}),
+  state TEXT NOT NULL CHECK (state IN ${STATES}),${FIELDS},
+  pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+  created_ms INTEGER NOT NULL CHECK (created_ms >= 0),
+  active_since_ms INTEGER CHECK (active_since_ms IS NULL OR active_since_ms >= 0),
+  last_used_ms INTEGER CHECK (last_used_ms IS NULL OR last_used_ms >= 0),
+  updated_ms INTEGER NOT NULL CHECK (updated_ms >= 0)
+) STRICT, WITHOUT ROWID`,
+  `CREATE INDEX items_by_state ON items (state, type)`,
+  `CREATE TABLE item_sources (
+  item_id TEXT NOT NULL REFERENCES items (id) ON DELETE CASCADE,${SOURCE},
+  PRIMARY KEY (item_id, session_id, seq)
+) STRICT, WITHOUT ROWID`,
+  `CREATE TABLE history (
+  id INTEGER PRIMARY KEY,
+  item_id TEXT NOT NULL CHECK (${ID_CHECK}),
+  version INTEGER NOT NULL CHECK (version >= 1),
+  type TEXT NOT NULL CHECK (type IN ${TYPES}),${FIELDS},
+  saved_ms INTEGER NOT NULL CHECK (saved_ms >= 0),
+  UNIQUE (item_id, version)
+) STRICT`,
+  `CREATE TABLE history_sources (
+  history_id INTEGER NOT NULL REFERENCES history (id) ON DELETE CASCADE,${SOURCE},
+  PRIMARY KEY (history_id, session_id, seq)
+) STRICT, WITHOUT ROWID`,
+  `CREATE TABLE signals (
+  item_id TEXT NOT NULL REFERENCES items (id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL CHECK (${SESSION_CHECK}),
+  kind TEXT NOT NULL CHECK (kind IN ('applied', 'contradicted')),
+  at_ms INTEGER NOT NULL CHECK (at_ms >= 0),
+  PRIMARY KEY (item_id, session_id, kind)
+) STRICT, WITHOUT ROWID`,
+  `CREATE TABLE graveyard (
+  id INTEGER PRIMARY KEY,
+  item_id TEXT NOT NULL CHECK (${ID_CHECK}),
+  type TEXT NOT NULL CHECK (type IN ${TYPES}),${FIELDS},
+  reason TEXT NOT NULL DEFAULT '' CHECK (length(reason) <= 200),
+  removed_ms INTEGER NOT NULL CHECK (removed_ms >= 0)
+) STRICT`,
+  `CREATE TABLE graveyard_sources (
+  graveyard_id INTEGER NOT NULL REFERENCES graveyard (id) ON DELETE CASCADE,${SOURCE},
+  PRIMARY KEY (graveyard_id, session_id, seq)
+) STRICT, WITHOUT ROWID`,
+  `CREATE TABLE notices (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (length(kind) BETWEEN 1 AND 32),
+  item_id TEXT NOT NULL CHECK (${ID_CHECK}),
+  skill_path TEXT NOT NULL,
+  source_ids TEXT NOT NULL,
+  created_ms INTEGER NOT NULL CHECK (created_ms >= 0)
+) STRICT`,
+  // An operation row holds identifiers and metadata only: no item text and no citations.
+  `CREATE TABLE ops (
+  id INTEGER PRIMARY KEY,
+  at_ms INTEGER NOT NULL CHECK (at_ms >= 0),
+  op TEXT NOT NULL CHECK (length(op) BETWEEN 1 AND 32),
+  item_id TEXT CHECK (item_id IS NULL OR ${ID_CHECK}),
+  from_state TEXT CHECK (from_state IS NULL OR from_state IN ${STATES}),
+  to_state TEXT CHECK (to_state IS NULL OR to_state IN ${STATES}),
+  revision INTEGER NOT NULL CHECK (revision >= 0)
+) STRICT`,
+  `CREATE TABLE cursors (
+  name TEXT PRIMARY KEY NOT NULL CHECK (length(name) BETWEEN 1 AND 32),
+  position INTEGER NOT NULL CHECK (position >= 0)
+) STRICT, WITHOUT ROWID`,
+  `CREATE TABLE session_scan (
+  session_id TEXT PRIMARY KEY NOT NULL CHECK (${SESSION_CHECK}),
+  scan_seq INTEGER NOT NULL DEFAULT 0 CHECK (scan_seq >= 0),
+  deliver_seq INTEGER NOT NULL DEFAULT 0 CHECK (deliver_seq >= 0),
+  user_events INTEGER NOT NULL DEFAULT 0 CHECK (user_events >= 0),
+  updated_ms INTEGER NOT NULL DEFAULT 0 CHECK (updated_ms >= 0)
+) STRICT, WITHOUT ROWID`,
+  `CREATE TABLE header_scan (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  position INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+  upper INTEGER CHECK (upper IS NULL OR upper >= 0)
+) STRICT`,
+  `CREATE TABLE budgets (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  spawn_stamp_ms INTEGER NOT NULL DEFAULT 0 CHECK (spawn_stamp_ms >= 0),
+  failure_count INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
+  failure_key TEXT CHECK (failure_key IS NULL OR length(failure_key) <= 128),
+  backoff_until_ms INTEGER NOT NULL DEFAULT 0 CHECK (backoff_until_ms >= 0),
+  maintenance_ms INTEGER CHECK (maintenance_ms IS NULL OR maintenance_ms >= 0),
+  last_review_ms INTEGER CHECK (last_review_ms IS NULL OR last_review_ms >= 0),
+  review_due INTEGER NOT NULL DEFAULT 0 CHECK (review_due IN (0, 1))
+) STRICT`,
+  `CREATE TABLE slots (
+  id INTEGER PRIMARY KEY,
+  reserved_ms INTEGER NOT NULL CHECK (reserved_ms >= 0),
+  token TEXT NOT NULL CHECK (length(token) BETWEEN 16 AND 64),
+  state TEXT NOT NULL CHECK (state IN ('reserved', 'used', 'freed'))
+) STRICT`,
+  `CREATE INDEX slots_by_time ON slots (reserved_ms)`,
+  `CREATE TABLE parked_batches (
+  id INTEGER PRIMARY KEY,
+  session_id TEXT NOT NULL CHECK (${SESSION_CHECK}),
+  from_seq INTEGER NOT NULL CHECK (from_seq >= 0),
+  to_seq INTEGER NOT NULL CHECK (to_seq >= from_seq),
+  code TEXT NOT NULL CHECK (length(code) BETWEEN 1 AND 40),
+  parked_ms INTEGER NOT NULL CHECK (parked_ms >= 0)
+) STRICT`,
+  `CREATE TABLE claims (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  token TEXT NOT NULL CHECK (length(token) BETWEEN 16 AND 64),
+  generation INTEGER NOT NULL CHECK (generation >= 0),
+  pid INTEGER NOT NULL CHECK (pid > 0),
+  claimed_ms INTEGER NOT NULL CHECK (claimed_ms >= 0),
+  heartbeat_ms INTEGER NOT NULL CHECK (heartbeat_ms >= 0),
+  revision INTEGER NOT NULL CHECK (revision >= 0)
+) STRICT`,
+  `CREATE TABLE pending_purges (
+  token TEXT NOT NULL CHECK (length(token) BETWEEN 16 AND 64),
+  session_id TEXT NOT NULL CHECK (${SESSION_CHECK}),
+  created_ms INTEGER NOT NULL CHECK (created_ms >= 0),
+  confirmed INTEGER NOT NULL DEFAULT 0 CHECK (confirmed IN (0, 1)),
+  PRIMARY KEY (token, session_id)
+) STRICT, WITHOUT ROWID`,
+  `CREATE TABLE signal_keys (
+  item_id TEXT NOT NULL CHECK (${ID_CHECK}),
+  session_id TEXT NOT NULL CHECK (${SESSION_CHECK}),
+  kind TEXT NOT NULL CHECK (kind IN ${FEEDBACK}),
+  created_ms INTEGER NOT NULL CHECK (created_ms >= 0),
+  PRIMARY KEY (item_id, session_id, kind)
+) STRICT, WITHOUT ROWID`,
+  `CREATE TABLE outbox (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ${FEEDBACK}),
+  item_id TEXT NOT NULL CHECK (${ID_CHECK}),
+  session_id TEXT NOT NULL CHECK (${SESSION_CHECK}),
+  citation TEXT CHECK (citation IS NULL OR length(citation) <= 64),
+  note TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 200),
+  created_ms INTEGER NOT NULL CHECK (created_ms >= 0),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0)
+) STRICT`,
+  `CREATE TABLE devflow_undo (
+  root TEXT PRIMARY KEY NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('intent', 'applied', 'restored')),
+  config_dev TEXT,
+  config_ino TEXT,
+  config_created INTEGER NOT NULL DEFAULT 0 CHECK (config_created IN (0, 1)),
+  created_ms INTEGER NOT NULL CHECK (created_ms >= 0)
+) STRICT, WITHOUT ROWID`,
+  `CREATE TABLE promotion_intents (
+  item_id TEXT PRIMARY KEY NOT NULL CHECK (${ID_CHECK}),
+  slug TEXT NOT NULL CHECK (length(slug) BETWEEN 1 AND 63),
+  folder_dev TEXT NOT NULL,
+  folder_ino TEXT NOT NULL,
+  item_revision INTEGER NOT NULL CHECK (item_revision >= 1),
+  generation INTEGER NOT NULL CHECK (generation >= 0),
+  content_sha TEXT NOT NULL CHECK (length(content_sha) = 64),
+  created_ms INTEGER NOT NULL CHECK (created_ms >= 0)
+) STRICT, WITHOUT ROWID`,
+];
+export const SCHEMA_SQL = SCHEMA_STATEMENTS.join(';\n');
+
+const SAFETY_PRAGMAS: readonly string[] = [
+  'PRAGMA synchronous = FULL', 'PRAGMA foreign_keys = ON', 'PRAGMA secure_delete = ON',
+  'PRAGMA temp_store = MEMORY',
+];
+
+/** The time that is left for one operation. A busy wait uses only this time, or zero. */
+export interface StoreDeadline {
+  remainingMs(): number;
+}
+
+export type StoreArchive = Pick<ArchivePort, 'guardPath'>;
+
+export interface StoreOptions {
+  readonly deadline: StoreDeadline;
+  /** The archive guard. Tests can script it; production uses the bound public export. */
+  readonly archive?: StoreArchive;
+}
+
+export interface Store {
+  readonly mode: 'read' | 'write';
+  readonly project: ProjectRef;
+  readonly path: string;
+}
+
+type Handle = { readonly db: DatabaseSync; open: boolean };
+const handles = new WeakMap<Store, Handle>();
+
+export function deadlineIn(durationMs: number, now: () => number = () => performance.now()): StoreDeadline {
+  const end = now() + (Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0);
+  return { remainingMs: () => Math.max(0, end - now()) };
+}
+
+function busyMs(deadline: StoreDeadline): number {
+  const remaining = deadline.remainingMs();
+  return Number.isFinite(remaining) ? Math.min(MAX_BUSY_MS, Math.max(0, Math.floor(remaining))) : 0;
+}
+
+function sqliteFailure(cause: unknown): ShellResult<never> {
+  const code = typeof cause === 'object' && cause !== null && 'errcode' in cause && typeof cause.errcode === 'number'
+    ? cause.errcode : undefined;
+  // 776 is SQLITE_READONLY_ROLLBACK: a hot rollback journal that a read-only connection cannot recover.
+  if (code === 776) return curationErr('CURATION_STORE_JOURNAL');
+  switch (code === undefined ? undefined : code & 0xff) {
+    case 5: case 6: return err('LOCK_BUSY');
+    case 19: return curationErr('CURATION_SCHEMA');
+    case 11: case 26: return curationErr('CURATION_STORE_FOREIGN');
+    default: return err('IO_ERROR');
+  }
+}
+
+function discard(db: DatabaseSync): void {
+  try { db.close(); } catch { /* the caller already reports the failure */ }
+}
+
+type StoreFiles = {
+  readonly dirExists: boolean;
+  readonly db: BigIntStats | undefined;
+  readonly sidecars: boolean;
+};
+
+/** Guard order: project trust and the curation directory, then the database, -wal, -shm and -journal. */
+function guardStore(p: ProjectRef, guard: StoreArchive, mode: 'read' | 'write'): ShellResult<StoreFiles> {
+  const dirGuard = guard.guardPath(p, STORE_DIR, mode);
+  if (!dirGuard.ok) return dirGuard;
+  const dir = inspectLeaf(join(p.root, STORE_DIR), 'directory');
+  if (!dir.ok) return dir;
+  if (dir.value === undefined) return ok({ dirExists: false, db: undefined, sidecars: false });
+  let db: BigIntStats | undefined;
+  let sidecars = false;
+  for (const suffix of ['', ...SIDECARS]) {
+    const rel = join(STORE_DIR, `${STORE_FILE}${suffix}`);
+    const guarded = guard.guardPath(p, rel, mode);
+    if (!guarded.ok) return guarded;
+    const leaf = inspectLeaf(join(p.root, rel), 'file');
+    if (!leaf.ok) return leaf;
+    if (suffix === '') db = leaf.value;
+    else sidecars = sidecars || leaf.value !== undefined;
+  }
+  return ok({ dirExists: true, db, sidecars });
+}
+
+/** Open a connection and prove that it holds the inspected file. The path guards run before this call. */
+function connect(path: string, expected: BigIntStats, readOnly: boolean, deadline: StoreDeadline): ShellResult<DatabaseSync> {
+  const before = openFileIdentities();
+  if (!before.ok) return before;
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(path, { readOnly, timeout: busyMs(deadline), allowExtension: false });
+  } catch (cause) {
+    return sqliteFailure(cause);
+  }
+  const held = newFileMatches(before.value, expected);
+  if (!held.ok) {
+    discard(db);
+    return held;
+  }
+  try {
+    // A per-connection setting; it never changes the file.
+    db.exec('PRAGMA trusted_schema = OFF');
+  } catch (cause) {
+    discard(db);
+    return sqliteFailure(cause);
+  }
+  return ok(db);
+}
+
+function applySafetyPragmas(db: DatabaseSync): ShellResult<void> {
+  try {
+    for (const pragma of SAFETY_PRAGMAS) db.exec(pragma);
+    return ok(undefined);
+  } catch (cause) {
+    return sqliteFailure(cause);
+  }
+}
+
+function register(p: ProjectRef, path: string, mode: 'read' | 'write', db: DatabaseSync): Store {
+  const store: Store = Object.freeze({ mode, project: p, path });
+  handles.set(store, { db, open: true });
+  return store;
+}
+
+function initialize(p: ProjectRef, path: string, expected: BigIntStats, deadline: StoreDeadline): ShellResult<Store> {
+  const connected = connect(path, expected, false, deadline);
+  if (!connected.ok) return connected;
+  const db = connected.value;
+  let begun = false;
+  try {
+    // The journal mode is set here only. Later opens verify it.
+    if (db.prepare(`PRAGMA journal_mode = ${JOURNAL_MODE}`).get()?.journal_mode !== JOURNAL_MODE) {
+      discard(db);
+      return curationErr('CURATION_STORE_FOREIGN');
+    }
+    db.exec('BEGIN EXCLUSIVE');
+    begun = true;
+    const current = inspectLeaf(path, 'file');
+    if (!current.ok || !sameFile(current.value, expected) || current.value?.size !== 0n) {
+      db.exec('ROLLBACK');
+      discard(db);
+      return err('NOT_ACTIVE');
+    }
+    db.exec(SCHEMA_SQL);
+    db.prepare('INSERT INTO identity (id, project, enabled, generation, revision) VALUES (1, ?, 1, 1, 0)')
+      .run(p.projectId);
+    db.exec('INSERT INTO budgets (id) VALUES (1)');
+    db.exec('INSERT INTO header_scan (id) VALUES (1)');
+    db.exec(`PRAGMA application_id = ${APPLICATION_ID}`);
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    db.exec('COMMIT');
+    begun = false;
+    const pragmas = applySafetyPragmas(db);
+    if (!pragmas.ok) {
+      discard(db);
+      return pragmas;
+    }
+    return ok(register(p, path, 'write', db));
+  } catch (cause) {
+    if (begun) {
+      try { db.exec('ROLLBACK'); } catch { /* closing the connection rolls back */ }
+    }
+    discard(db);
+    return sqliteFailure(cause);
+  }
+}
+
+/**
+ * Create a new store. The database file is created exclusively, so a second creator refuses and
+ * never adopts the file. An empty file that this call did not create is never a new store.
+ */
+export function createStore(p: ProjectRef, options: StoreOptions): ShellResult<Store> {
+  const guard = options.archive ?? archive;
+  return withUmask(PRIVATE_UMASK, () => {
+    let files = guardStore(p, guard, 'write');
+    if (!files.ok) return files;
+    if (!files.value.dirExists) {
+      const made = makeDirectory(join(p.root, STORE_DIR));
+      if (!made.ok) return made;
+      files = guardStore(p, guard, 'write');
+      if (!files.ok) return files;
+    }
+    if (files.value.db !== undefined) return curationErr('CURATION_STORE_EXISTS');
+    if (files.value.sidecars) return curationErr('CURATION_STORE_FOREIGN');
+    const path = join(p.root, STORE_DIR, STORE_FILE);
+    const created = createEmptyFile(path);
+    if (!created.ok) return created.error.code === 'CONCURRENT_CHANGE' ? curationErr('CURATION_STORE_EXISTS') : created;
+    return initialize(p, path, created.value, options.deadline);
+  });
+}
+
+export function closeStore(store: Store): Result<void> {
+  const handle = handles.get(store);
+  if (handle === undefined) return err('BAD_INPUT');
+  if (!handle.open) return ok(undefined);
+  handle.open = false;
+  try {
+    handle.db.close();
+    return ok(undefined);
+  } catch {
+    return err('IO_ERROR');
+  }
+}
