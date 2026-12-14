@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import {
   closeSync, constants, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync,
-  openSync, readSync, renameSync, unlinkSync, writeFileSync,
+  opendirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -231,5 +231,31 @@ export function pidAlive(pid: number, signal: (pid: number, signal: 0) => void =
       case 'ESRCH': return ok(false);
       default: return err('IO_ERROR');
     }
+  }
+}
+
+export function listPrivateDir(path: string, maxEntries: number): Result<readonly string[]> {
+  if (!Number.isSafeInteger(maxEntries) || maxEntries < 0 || maxEntries > 1_000_000) return err('BAD_INPUT');
+  const before = inspectPrivate(path, 'directory');
+  if (!before.ok) return before;
+  if (before.value === undefined) return err('NOT_FOUND');
+  try {
+    const dir = opendirSync(path);
+    try {
+      const after = inspectPrivate(path, 'directory');
+      if (!after.ok || after.value?.ino !== before.value.ino || after.value.dev !== before.value.dev) return err('UNTRUSTED_FILE');
+      const names: string[] = [];
+      for (let i = 0; i <= maxEntries; i += 1) {
+        const entry = dir.readSync();
+        if (entry === null) return ok(names);
+        if (i === maxEntries) return err('INPUT_TOO_LARGE');
+        names.push(entry.name);
+      }
+      return err('INTERNAL');
+    } finally {
+      dir.closeSync();
+    }
+  } catch {
+    return err('IO_ERROR');
   }
 }
