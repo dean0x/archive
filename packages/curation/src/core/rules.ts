@@ -49,6 +49,10 @@ export const MAX_ACTIVE = 30;
 export const MAX_ACTIVE_PER_TYPE = 10;
 export const MAX_CANDIDATES = 50;
 export const MAX_SOURCE_SESSIONS = 20;
+// Retention bounds of the store: versions per item, buried items and queued feedback rows.
+export const MAX_HISTORY_VERSIONS = 3;
+export const MAX_GRAVEYARD_ROWS = 200;
+export const MAX_OUTBOX_ROWS = 200;
 const DAY_MS = 86_400_000;
 const CANDIDATE_TTL_MS = 60 * DAY_MS;
 const INACTIVE_TTL_MS = 90 * DAY_MS;
@@ -82,6 +86,13 @@ function nonnegativeInteger(value: number): boolean {
 
 function validCounts(counts: ItemCounts): boolean {
   return nonnegativeInteger(counts.candidates) && ITEM_TYPES.every(type => nonnegativeInteger(counts.active[type]));
+}
+
+/** True when the counts stay inside every cap: 30 active, 10 active per type and 50 candidates. */
+export function withinCaps(counts: ItemCounts): boolean {
+  return validCounts(counts) && counts.candidates <= MAX_CANDIDATES &&
+    ITEM_TYPES.every(type => counts.active[type] <= MAX_ACTIVE_PER_TYPE) &&
+    ITEM_TYPES.reduce((sum, type) => sum + counts.active[type], 0) <= MAX_ACTIVE;
 }
 
 function admit(state: 'active' | 'candidate', type: ItemType, counts: ItemCounts): CurationResult<void> {

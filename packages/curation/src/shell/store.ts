@@ -1,13 +1,16 @@
 import { err, ok, parseSessionId } from '@internal/contract';
-import type { ProjectId, SessionId } from '@internal/contract';
+import type { Citation, ProjectId, SessionId } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { ITEM_STATES, MAX_ACTIVE } from '../core/rules.js';
+import {
+  ITEM_STATES, MAX_ACTIVE, MAX_GRAVEYARD_ROWS, MAX_HISTORY_VERSIONS, MAX_OUTBOX_ROWS, MAX_SOURCE_SESSIONS,
+  applyUserAction, checkTransition, withinCaps,
+} from '../core/rules.js';
 import type { ItemCounts, ItemSource, ItemState, RuleItem } from '../core/rules.js';
-import { ITEM_TYPES, parseItemId } from '../core/schema.js';
+import { ITEM_TYPES, MAX_DELTA_CITATIONS, parseItemId } from '../core/schema.js';
 import type { ItemId, ItemType } from '../core/schema.js';
 import { withTx } from './db.js';
-import type { Param, ReadTx, Row, Store, StoreDeadline } from './db.js';
+import type { Param, ReadTx, Row, Store, StoreDeadline, WriteTx } from './db.js';
 
 /** The identity row of a store. `revision` rises once for each changing write transaction. */
 export interface StoreIdentity {
@@ -376,4 +379,525 @@ export function readActiveIndex(store: Store, deadline: StoreDeadline): ShellRes
     }
     return ok(Object.freeze(items));
   });
+}
+
+/** Conditions that a write or a dispatch check must meet. The generation is always required. */
+export interface WriteGuard {
+  /** The install generation that the caller read. A later generation makes the work stale. */
+  readonly generation: number;
+  /** A worker passes its claim token. The claim must be live for the current generation. */
+  readonly claimToken?: string;
+  /** The store revision that the batch was packed at. Any other revision makes the work stale. */
+  readonly storeRevision?: number;
+  /** Refuse while a purge is pending. A worker sets it before dispatch and at commit. */
+  readonly noPendingPurge?: boolean;
+  /** Only an authorized purge path sets it. All other writes need an enabled identity. */
+  readonly allowDisabled?: boolean;
+}
+
+export type ItemPut = {
+  readonly kind: 'put';
+  readonly item: RuleItem;
+  /** The citations that link this item to its source sessions. Each one must name a session of the item. */
+  readonly evidence?: readonly Citation[];
+};
+export type ItemBury = { readonly kind: 'bury'; readonly itemId: ItemId; readonly reason: string };
+export type ItemWrite = ItemPut | ItemBury;
+
+export interface SignalWrite {
+  readonly itemId: ItemId;
+  readonly sessionId: SessionId;
+  readonly kind: 'applied' | 'contradicted';
+  readonly citation: string | null;
+  readonly note: string;
+}
+
+/** An operation record holds identifiers and metadata only. It has no field for text or citations. */
+export interface OpRecord {
+  readonly op: string;
+  readonly itemId?: ItemId;
+  readonly fromState?: ItemState;
+  readonly toState?: ItemState;
+}
+
+export interface SessionMove {
+  readonly sessionId: SessionId;
+  readonly scanSeq: number;
+  readonly deliverSeq: number;
+  readonly userEvents: number;
+}
+
+export interface CursorMoves {
+  readonly named?: readonly { readonly name: string; readonly position: number }[];
+  readonly header?: { readonly position: number; readonly upper?: number | null };
+  readonly sessions?: readonly SessionMove[];
+}
+
+export interface BudgetPatch {
+  readonly failureCount?: number;
+  readonly failureKey?: string | null;
+  readonly backoffUntilMs?: number;
+  readonly maintenanceMs?: number | null;
+  readonly lastReviewMs?: number | null;
+  readonly reviewDue?: boolean;
+}
+
+export interface ParkedBatch {
+  readonly sessionId: SessionId;
+  readonly fromSeq: number;
+  readonly toSeq: number;
+  readonly code: string;
+}
+
+export interface CommitPlan {
+  readonly nowMs: number;
+  readonly guard: WriteGuard;
+  readonly items?: readonly ItemWrite[];
+  readonly signals?: readonly SignalWrite[];
+  readonly ops?: readonly OpRecord[];
+  readonly cursors?: CursorMoves;
+  readonly budget?: BudgetPatch;
+  readonly parked?: readonly ParkedBatch[];
+  /** Outbox rows that the caller sent (`acknowledge`) or tried to send (`attempted`). At most 20 of each. */
+  readonly outbox?: { readonly acknowledge?: readonly number[]; readonly attempted?: readonly number[] };
+}
+
+export interface CommitReceipt {
+  /** The store revision after the commit. It equals the revision before when the plan changed nothing. */
+  readonly revision: number;
+  readonly changed: boolean;
+}
+
+export type UserMutation = 'pin' | 'unpin' | 'retire' | 'accept' | 'restore';
+
+export interface UserMutationRequest {
+  readonly mutation: UserMutation;
+  readonly itemId: ItemId;
+  readonly nowMs: number;
+  readonly generation: number;
+}
+
+export interface MutationOutcome {
+  readonly item: RuleItem;
+  readonly changed: boolean;
+  readonly revision: number;
+}
+
+export interface OutboxRow {
+  readonly id: number;
+  readonly kind: 'item_applied' | 'item_contradicted';
+  readonly itemId: ItemId;
+  readonly sessionId: SessionId;
+  readonly citation: string | null;
+  readonly note: string;
+  readonly createdMs: number;
+  readonly attempts: number;
+}
+
+export interface ReviewState {
+  readonly lastReviewMs: number | null;
+  readonly reviewDue: boolean;
+}
+
+export interface ReviewUpdate {
+  readonly generation: number;
+  readonly nowMs: number;
+  readonly lastReviewMs?: number | null;
+  readonly reviewDue?: boolean;
+}
+
+const MAX_PLAN_ITEMS = 500;
+const MAX_PLAN_SIGNALS = 200;
+const MAX_PLAN_OPS = 200;
+const MAX_PLAN_SESSIONS = 200;
+const MAX_PLAN_PARKED = 20;
+/** A run sends at most 20 outbox rows, so a plan names at most 20 rows to acknowledge and 20 to count. */
+const MAX_OUTBOX_BATCH = 20;
+const OP_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+const CURSOR_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
+const FEEDBACK_KIND = { applied: 'item_applied', contradicted: 'item_contradicted' } as const;
+
+const stale = () => curationErr('CURATION_STALE');
+const schema = () => curationErr('CURATION_SCHEMA');
+
+function totalChanges(tx: ReadTx): number {
+  return Number(tx.get('SELECT total_changes() AS n')?.n);
+}
+
+function checkGuard(tx: ReadTx, store: Store, guard: WriteGuard): ShellResult<StoreIdentity> {
+  const identity = readIdentity(tx, store);
+  if (!identity.ok) return identity;
+  const state = identity.value;
+  if (!state.enabled && guard.allowDisabled !== true) return err('NOT_ACTIVE');
+  if (state.generation !== guard.generation) return stale();
+  if (guard.claimToken !== undefined) {
+    const claim = tx.get('SELECT token, generation FROM claims WHERE id = 1');
+    if (claim?.token !== guard.claimToken || claim.generation !== state.generation) return stale();
+  }
+  if (guard.noPendingPurge === true && hasPendingPurge(tx)) return curationErr('CURATION_PURGE_PENDING');
+  if (guard.storeRevision !== undefined && state.revision !== guard.storeRevision) return stale();
+  return identity;
+}
+
+/**
+ * Check a guard in a deferred read transaction. A worker calls it before a model dispatch. The commit
+ * runs the same checks, so a result that is stale at dispatch time or at commit time is refused alike.
+ */
+export function verifyGuard(store: Store, guard: WriteGuard, deadline: StoreDeadline): ShellResult<StoreIdentity> {
+  return withTx(store, { mode: 'read', deadline }, tx => checkGuard(tx, store, guard));
+}
+
+export interface GuardedWriteOptions {
+  readonly deadline: StoreDeadline;
+  readonly guard: WriteGuard;
+}
+
+/**
+ * The writer lock. `BEGIN IMMEDIATE` makes one writer at a time: forget, uninstall, promotion recovery and
+ * every item mutation wait for each other here. The guard (project, enabled state, generation, claim,
+ * purge and revision) is checked inside the same transaction, before `run`. A long operation, such as
+ * promotion, runs its short guarded steps through this function and keeps no other lock.
+ */
+export function guardedWrite<T>(
+  store: Store, options: GuardedWriteOptions, run: (tx: WriteTx, identity: StoreIdentity) => ShellResult<T>,
+): ShellResult<T> {
+  return withTx(store, { mode: 'write', deadline: options.deadline }, tx => {
+    const checked = checkGuard(tx, store, options.guard);
+    return checked.ok ? run(tx, checked.value) : checked;
+  });
+}
+
+function validatePlan(plan: CommitPlan): ShellResult<void> {
+  if (!Number.isSafeInteger(plan.nowMs) || plan.nowMs < 0) return schema();
+  const bounds: readonly (readonly [number | undefined, number])[] = [
+    [plan.items?.length, MAX_PLAN_ITEMS], [plan.signals?.length, MAX_PLAN_SIGNALS], [plan.ops?.length, MAX_PLAN_OPS],
+    [plan.cursors?.sessions?.length, MAX_PLAN_SESSIONS], [plan.cursors?.named?.length, MAX_SNAPSHOT_CURSORS],
+    [plan.parked?.length, MAX_PLAN_PARKED], [plan.outbox?.acknowledge?.length, MAX_OUTBOX_BATCH],
+    [plan.outbox?.attempted?.length, MAX_OUTBOX_BATCH],
+  ];
+  if (bounds.some(([size, bound]) => size !== undefined && size > bound)) return curationErr('CURATION_LIMIT');
+  if ((plan.ops ?? []).some(({ op }) => !OP_NAME.test(op))) return schema();
+  if ((plan.cursors?.named ?? []).some(({ name }) => !CURSOR_NAME.test(name))) return schema();
+  return ok(undefined);
+}
+
+function saveHistory(tx: WriteTx, id: ItemId, nowMs: number): ShellResult<void> {
+  const saved = tx.get(`INSERT INTO history (item_id, version, type, title, line, body, why, saved_ms)
+    SELECT id, (SELECT coalesce(max(version), 0) + 1 FROM history WHERE item_id = ?), type, title, line, body, why, ?
+    FROM items WHERE id = ? RETURNING id`, id, nowMs, id);
+  const historyId = saved === undefined ? undefined : int(saved, 'id');
+  if (historyId === undefined) return damaged();
+  tx.run(`INSERT INTO history_sources (history_id, session_id, seq, gone)
+    SELECT ?, session_id, seq, gone FROM item_sources WHERE item_id = ?`, historyId, id);
+  tx.run(`DELETE FROM history WHERE item_id = ?
+    AND id NOT IN (SELECT id FROM history WHERE item_id = ? ORDER BY version DESC LIMIT ?)`, id, id, MAX_HISTORY_VERSIONS);
+  return ok(undefined);
+}
+
+/** Add the evidence links and set each source flag. Every source session of the item keeps at least one link. */
+function linkSources(tx: WriteTx, item: RuleItem, evidence: readonly Citation[]): ShellResult<boolean> {
+  let changed = false;
+  for (const { sessionId, seq } of evidence) {
+    const added = tx.run('INSERT OR IGNORE INTO item_sources (item_id, session_id, seq, gone) VALUES (?, ?, ?, 0)',
+      item.id, sessionId, seq).changes;
+    changed = changed || added > 0;
+  }
+  for (const { sessionId, gone } of item.sources) {
+    const flagged = gone ? 1 : 0;
+    const updated = tx.run('UPDATE item_sources SET gone = ? WHERE item_id = ? AND session_id = ? AND gone != ?',
+      flagged, item.id, sessionId, flagged).changes;
+    changed = changed || updated > 0;
+    if (tx.get('SELECT 1 AS linked FROM item_sources WHERE item_id = ? AND session_id = ? LIMIT 1',
+      item.id, sessionId) === undefined) {
+      return schema();
+    }
+  }
+  const total = int(tx.get('SELECT count(DISTINCT session_id) AS n FROM item_sources WHERE item_id = ?', item.id) ?? {}, 'n');
+  if (total === undefined) return damaged();
+  return total > MAX_SOURCE_SESSIONS ? curationErr('CURATION_LIMIT') : ok(changed);
+}
+
+function insertItem(tx: WriteTx, item: RuleItem, nowMs: number): void {
+  const { type, title, line, body, why } = item.fields;
+  tx.run(`INSERT INTO items (id, type, state, title, line, body, why, pinned, revision, created_ms, active_since_ms,
+    updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+  item.id, type, item.state, title, line, body, why, item.pinned ? 1 : 0, item.createdAtMs, item.activeSinceMs, nowMs);
+}
+
+function putItem(tx: WriteTx, write: ItemPut, nowMs: number): ShellResult<void> {
+  const { item } = write;
+  const evidence = write.evidence ?? [];
+  if (item.sources.length > MAX_SOURCE_SESSIONS || evidence.length > MAX_DELTA_CITATIONS) {
+    return curationErr('CURATION_LIMIT');
+  }
+  const sessions = new Set(item.sources.map(source => source.sessionId));
+  if (evidence.some(({ sessionId }) => !sessions.has(sessionId))) return schema();
+  const stored = tx.get('SELECT type, state, title, line, body, why, pinned, active_since_ms FROM items WHERE id = ?', item.id);
+  if (stored === undefined) {
+    insertItem(tx, item, nowMs);
+    const linked = linkSources(tx, item, evidence);
+    return linked.ok ? ok(undefined) : linked;
+  }
+  const from = ITEM_STATES.find(state => state === stored.state);
+  if (from === undefined) return damaged();
+  if (from !== item.state) {
+    const allowed = checkTransition(from, item.state);
+    if (!allowed.ok) return allowed;
+  }
+  const { type, title, line, body, why } = item.fields;
+  const fieldsChanged = stored.type !== type || stored.title !== title || stored.line !== line ||
+    stored.body !== body || stored.why !== why;
+  if (fieldsChanged) {
+    const saved = saveHistory(tx, item.id, nowMs);
+    if (!saved.ok) return saved;
+  }
+  const linked = linkSources(tx, item, evidence);
+  if (!linked.ok) return linked;
+  const itemChanged = fieldsChanged || from !== item.state || (stored.pinned === 1) !== item.pinned ||
+    stored.active_since_ms !== item.activeSinceMs;
+  if (itemChanged || linked.value) {
+    tx.run(`UPDATE items SET type = ?, state = ?, title = ?, line = ?, body = ?, why = ?, pinned = ?,
+      active_since_ms = ?, revision = revision + 1, updated_ms = ? WHERE id = ?`,
+    type, item.state, title, line, body, why, item.pinned ? 1 : 0, item.activeSinceMs, nowMs, item.id);
+  }
+  return ok(undefined);
+}
+
+function buryItem(tx: WriteTx, write: ItemBury, nowMs: number): ShellResult<void> {
+  const stored = tx.get('SELECT state, pinned FROM items WHERE id = ?', write.itemId);
+  if (stored === undefined) return err('NOT_FOUND');
+  if (stored.state === 'promoted') return curationErr('CURATION_TRANSITION');
+  if (stored.pinned === 1) return curationErr('CURATION_PINNED');
+  const buried = tx.get(`INSERT INTO graveyard (item_id, type, title, line, body, why, reason, removed_ms)
+    SELECT id, type, title, line, body, why, ?, ? FROM items WHERE id = ? RETURNING id`, write.reason, nowMs, write.itemId);
+  const graveId = buried === undefined ? undefined : int(buried, 'id');
+  if (graveId === undefined) return damaged();
+  tx.run(`INSERT INTO graveyard_sources (graveyard_id, session_id, seq, gone)
+    SELECT ?, session_id, seq, gone FROM item_sources WHERE item_id = ?`, graveId, write.itemId);
+  tx.run('DELETE FROM items WHERE id = ?', write.itemId);
+  tx.run(`DELETE FROM graveyard WHERE id NOT IN
+    (SELECT id FROM graveyard ORDER BY removed_ms DESC, id DESC LIMIT ?)`, MAX_GRAVEYARD_ROWS);
+  return ok(undefined);
+}
+
+function applyItems(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
+  const writes = plan.items ?? [];
+  for (const write of writes) {
+    const done = write.kind === 'put' ? putItem(tx, write, plan.nowMs) : buryItem(tx, write, plan.nowMs);
+    if (!done.ok) return done;
+  }
+  if (!writes.some(write => write.kind === 'put')) return ok(undefined);
+  // The caps are checked again here, against the rows that this transaction holds. Nothing is evicted.
+  const counts = readCounts(tx);
+  if (!counts.ok) return counts;
+  return withinCaps(counts.value) ? ok(undefined) : curationErr('CURATION_LIMIT');
+}
+
+function applyFeedback(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
+  const signals = plan.signals ?? [];
+  for (const id of plan.outbox?.acknowledge ?? []) tx.run('DELETE FROM outbox WHERE id = ?', id);
+  for (const id of plan.outbox?.attempted ?? []) tx.run('UPDATE outbox SET attempts = attempts + 1 WHERE id = ?', id);
+  for (const signal of signals) {
+    const kind = FEEDBACK_KIND[signal.kind];
+    // The durable key stays after the outbox row is acknowledged, so one signal never queues twice.
+    const fresh = tx.run('INSERT OR IGNORE INTO signal_keys (item_id, session_id, kind, created_ms) VALUES (?, ?, ?, ?)',
+      signal.itemId, signal.sessionId, kind, plan.nowMs).changes;
+    if (fresh === 0) continue;
+    tx.run('INSERT OR REPLACE INTO signals (item_id, session_id, kind, at_ms) VALUES (?, ?, ?, ?)',
+      signal.itemId, signal.sessionId, signal.kind, plan.nowMs);
+    if (signal.kind === 'applied') {
+      tx.run('UPDATE items SET last_used_ms = max(coalesce(last_used_ms, 0), ?) WHERE id = ?', plan.nowMs, signal.itemId);
+    }
+    tx.run(`INSERT INTO outbox (kind, item_id, session_id, citation, note, created_ms) VALUES (?, ?, ?, ?, ?, ?)`,
+      kind, signal.itemId, signal.sessionId, signal.citation, signal.note, plan.nowMs);
+  }
+  if (signals.length === 0) return ok(undefined);
+  const queued = int(tx.get('SELECT count(*) AS n FROM outbox') ?? {}, 'n');
+  if (queued === undefined) return damaged();
+  return queued > MAX_OUTBOX_ROWS ? curationErr('CURATION_OUTBOX_FULL') : ok(undefined);
+}
+
+function applyCursors(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
+  const { named = [], header, sessions = [] } = plan.cursors ?? {};
+  for (const { name, position } of named) {
+    const row = tx.get('SELECT position FROM cursors WHERE name = ?', name);
+    const stored = row === undefined ? null : int(row, 'position');
+    if (stored === undefined) return damaged();
+    if (stored !== null && position < stored) return curationErr('CURATION_CURSOR');
+    if (stored !== position) {
+      tx.run('INSERT INTO cursors (name, position) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET position = excluded.position',
+        name, position);
+    }
+  }
+  if (header !== undefined) {
+    const stored = readHeader(tx);
+    if (!stored.ok) return stored;
+    const upper = header.upper === undefined ? stored.value.upper : header.upper;
+    if (header.position < stored.value.position ||
+      (upper !== null && stored.value.upper !== null && upper < stored.value.upper)) {
+      return curationErr('CURATION_CURSOR');
+    }
+    if (header.position !== stored.value.position || upper !== stored.value.upper) {
+      tx.run('UPDATE header_scan SET position = ?, upper = ? WHERE id = 1', header.position, upper);
+    }
+  }
+  for (const move of sessions) {
+    const row = tx.get('SELECT scan_seq, deliver_seq, user_events FROM session_scan WHERE session_id = ?', move.sessionId);
+    const scanSeq = row === undefined ? null : int(row, 'scan_seq');
+    const deliverSeq = row === undefined ? null : int(row, 'deliver_seq');
+    const userEvents = row === undefined ? null : int(row, 'user_events');
+    if (scanSeq === undefined || deliverSeq === undefined || userEvents === undefined) return damaged();
+    if ((scanSeq !== null && move.scanSeq < scanSeq) || (deliverSeq !== null && move.deliverSeq < deliverSeq)) {
+      return curationErr('CURATION_CURSOR');
+    }
+    if (scanSeq === move.scanSeq && deliverSeq === move.deliverSeq && userEvents === move.userEvents) continue;
+    tx.run(`INSERT INTO session_scan (session_id, scan_seq, deliver_seq, user_events, updated_ms) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (session_id) DO UPDATE SET scan_seq = excluded.scan_seq, deliver_seq = excluded.deliver_seq,
+      user_events = excluded.user_events, updated_ms = excluded.updated_ms`,
+    move.sessionId, move.scanSeq, move.deliverSeq, move.userEvents, plan.nowMs);
+  }
+  return ok(undefined);
+}
+
+function applyBudget(tx: WriteTx, plan: CommitPlan): void {
+  const patch = plan.budget;
+  if (patch !== undefined) {
+    // Each column keeps its value unless the patch names it. The statement is fixed text with value markers.
+    const has = (value: unknown) => (value === undefined ? 0 : 1);
+    tx.run(`UPDATE budgets SET
+      failure_count = CASE WHEN ? THEN ? ELSE failure_count END,
+      failure_key = CASE WHEN ? THEN ? ELSE failure_key END,
+      backoff_until_ms = CASE WHEN ? THEN ? ELSE backoff_until_ms END,
+      maintenance_ms = CASE WHEN ? THEN ? ELSE maintenance_ms END,
+      last_review_ms = CASE WHEN ? THEN ? ELSE last_review_ms END,
+      review_due = CASE WHEN ? THEN ? ELSE review_due END WHERE id = 1`,
+    has(patch.failureCount), patch.failureCount ?? null, has(patch.failureKey), patch.failureKey ?? null,
+    has(patch.backoffUntilMs), patch.backoffUntilMs ?? null, has(patch.maintenanceMs), patch.maintenanceMs ?? null,
+    has(patch.lastReviewMs), patch.lastReviewMs ?? null, has(patch.reviewDue), patch.reviewDue === true ? 1 : 0);
+  }
+  for (const { sessionId, fromSeq, toSeq, code } of plan.parked ?? []) {
+    tx.run('INSERT INTO parked_batches (session_id, from_seq, to_seq, code, parked_ms) VALUES (?, ?, ?, ?, ?)',
+      sessionId, fromSeq, toSeq, code, plan.nowMs);
+  }
+}
+
+function applyOps(tx: WriteTx, plan: CommitPlan, revision: number): void {
+  for (const { op, itemId, fromState, toState } of plan.ops ?? []) {
+    tx.run('INSERT INTO ops (at_ms, op, item_id, from_state, to_state, revision) VALUES (?, ?, ?, ?, ?, ?)',
+      plan.nowMs, op, itemId ?? null, fromState ?? null, toState ?? null, revision);
+  }
+}
+
+/** The body of the planner. The caller holds the writer transaction and has passed the guard. */
+function applyPlan(tx: WriteTx, identity: StoreIdentity, plan: CommitPlan): ShellResult<CommitReceipt> {
+  const before = totalChanges(tx);
+  for (const step of [applyItems, applyFeedback, applyCursors]) {
+    const done = step(tx, plan);
+    if (!done.ok) return done;
+  }
+  applyBudget(tx, plan);
+  applyOps(tx, plan, identity.revision + 1);
+  const changed = totalChanges(tx) > before;
+  return ok({ revision: changed ? identity.revision + 1 : identity.revision, changed });
+}
+
+/**
+ * The one commit planner. It applies a validated plan in one writer transaction, all or nothing: item
+ * writes with source links, history and graveyard, signals and outbox rows, cursor moves, budgets, parked
+ * batches and text-free operation records. The guard is checked first. A stale guard returns a stale
+ * code (`CURATION_STALE` or `CURATION_PURGE_PENDING`), which the worker never counts as a batch failure.
+ */
+export function commitPlan(store: Store, plan: CommitPlan, deadline: StoreDeadline): ShellResult<CommitReceipt> {
+  const valid = validatePlan(plan);
+  if (!valid.ok) return valid;
+  return guardedWrite(store, { deadline, guard: plan.guard }, (tx, identity) => applyPlan(tx, identity, plan));
+}
+
+/** The rule fields of a stored item, without the stored extras. */
+function ruleItemOf(item: RuleItem): RuleItem {
+  const { id, state, fields, pinned, createdAtMs, activeSinceMs, sources } = item;
+  return { id, state, fields, pinned, createdAtMs, activeSinceMs, sources };
+}
+
+function changeFor(item: StoredItem, request: UserMutationRequest, counts: ItemCounts): ShellResult<RuleItem> {
+  const { mutation, nowMs } = request;
+  if (mutation === 'pin' || mutation === 'unpin') {
+    if (item.state === 'retired' || item.state === 'promoted') return curationErr('CURATION_TRANSITION');
+    return ok({ ...item, pinned: mutation === 'pin' });
+  }
+  return applyUserAction(item, mutation, counts, nowMs);
+}
+
+/**
+ * A user mutation through the same planner. The item is read inside the writer transaction, so two
+ * mutations of one item never act on a stale copy. One text-free operation records the change.
+ * A pin that already holds, or an unpin of an unpinned item, changes nothing and records nothing.
+ */
+export function applyUserMutation(
+  store: Store, request: UserMutationRequest, deadline: StoreDeadline,
+): ShellResult<MutationOutcome> {
+  const guard: WriteGuard = { generation: request.generation };
+  return guardedWrite<MutationOutcome>(store, { deadline, guard }, (tx, identity) => {
+    const loaded = loadItems(tx, 'i.id = ?', [request.itemId]);
+    if (!loaded.ok) return loaded;
+    const current = loaded.value[0];
+    if (current === undefined) return err('NOT_FOUND');
+    const counts = readCounts(tx);
+    if (!counts.ok) return counts;
+    const changed = changeFor(current, request, counts.value);
+    if (!changed.ok) return changed;
+    const next = ok(ruleItemOf(changed.value));
+    if (next.value.state === current.state && next.value.pinned === current.pinned) {
+      return ok({ item: next.value, changed: false, revision: identity.revision });
+    }
+    const planned = applyPlan(tx, identity, {
+      nowMs: request.nowMs, guard, items: [{ kind: 'put', item: next.value }],
+      ops: [{ op: request.mutation, itemId: current.id, fromState: current.state, toState: next.value.state }],
+    });
+    return planned.ok ? ok({ item: next.value, changed: true, revision: planned.value.revision }) : planned;
+  });
+}
+
+/** The oldest outbox rows, at most 20: the rows that one run may send. */
+export function readOutbox(store: Store, deadline: StoreDeadline): ShellResult<readonly OutboxRow[]> {
+  return withTx(store, { mode: 'read', deadline }, tx => {
+    const rows: OutboxRow[] = [];
+    for (const row of tx.all(`SELECT id, kind, item_id, session_id, citation, note, created_ms, attempts
+      FROM outbox ORDER BY id LIMIT ?`, MAX_OUTBOX_BATCH)) {
+      const id = int(row, 'id');
+      const kind = row.kind === 'item_applied' || row.kind === 'item_contradicted' ? row.kind : undefined;
+      const itemId = parseItemId(row.item_id);
+      const sessionId = sessionOf(row.session_id);
+      const citation = optionalText(row, 'citation');
+      const note = text(row, 'note');
+      const createdMs = int(row, 'created_ms');
+      const attempts = int(row, 'attempts');
+      if (id === undefined || kind === undefined || !itemId.ok || sessionId === undefined || citation === undefined ||
+        note === undefined || createdMs === undefined || attempts === undefined) {
+        return damaged();
+      }
+      rows.push(Object.freeze({ id, kind, itemId: itemId.value, sessionId, citation, note, createdMs, attempts }));
+    }
+    return ok(Object.freeze(rows));
+  });
+}
+
+/** The review fields of the budgets table (D-563). */
+export function readReviewState(store: Store, deadline: StoreDeadline): ShellResult<ReviewState> {
+  return withTx(store, { mode: 'read', deadline }, tx => {
+    const identity = readIdentity(tx, store);
+    if (!identity.ok) return identity;
+    const budgets = readBudgets(tx);
+    if (!budgets.ok) return budgets;
+    return ok(Object.freeze({ lastReviewMs: budgets.value.lastReviewMs, reviewDue: budgets.value.reviewDue }));
+  });
+}
+
+/** Set the review time, the due flag or both through the planner. A field that is left out keeps its value. */
+export function setReviewState(store: Store, update: ReviewUpdate, deadline: StoreDeadline): ShellResult<CommitReceipt> {
+  const budget: BudgetPatch = {
+    ...(update.lastReviewMs === undefined ? {} : { lastReviewMs: update.lastReviewMs }),
+    ...(update.reviewDue === undefined ? {} : { reviewDue: update.reviewDue }),
+  };
+  return commitPlan(store, { nowMs: update.nowMs, guard: { generation: update.generation }, budget }, deadline);
 }

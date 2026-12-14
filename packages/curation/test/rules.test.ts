@@ -3,7 +3,7 @@ import type { AgentId, Citation, SessionId } from '@internal/contract';
 import { describe, expect, test } from 'vitest';
 import type { CurationResult } from '../src/core/errors.js';
 import {
-  applyCuratorDelta, applyUserAction, checkTransition, maintainItem, markSourceGone,
+  applyCuratorDelta, applyUserAction, checkTransition, maintainItem, markSourceGone, withinCaps,
 } from '../src/core/rules.js';
 import type { BatchEvidence, ItemCounts, ItemState, RuleItem } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
@@ -207,4 +207,23 @@ test('counts distinct contradiction sessions even when a source repeats', () => 
   const active = item('active', { sources: [source, source] });
   expect(maintainItem(active, day, { ...noSignals, contradictionSessions: [first.sessionId] }))
     .toMatchObject({ ok: true, value: { state: 'active' } });
+});
+
+describe('withinCaps', () => {
+  const at = (active: Partial<Record<'decision' | 'pitfall' | 'lesson', number>>, candidates = 0): ItemCounts => ({
+    active: { decision: 0, pitfall: 0, lesson: 0, ...active }, candidates,
+  });
+
+  test('accepts the caps and refuses one more of each kind', () => {
+    expect(withinCaps(at({ decision: 10, pitfall: 10, lesson: 10 }, 50))).toBe(true);
+    expect(withinCaps(at({ decision: 11 }))).toBe(false);
+    expect(withinCaps(at({ decision: 10, pitfall: 10, lesson: 10 }, 51))).toBe(false);
+    expect(withinCaps(at({ decision: 10, pitfall: 10, lesson: 9 }, 0))).toBe(true);
+  });
+
+  test('refuses a count that is negative or not a whole number', () => {
+    expect(withinCaps(at({ lesson: -1 }))).toBe(false);
+    expect(withinCaps(at({}, 1.5))).toBe(false);
+    expect(withinCaps(at({ pitfall: Number.NaN }))).toBe(false);
+  });
 });
