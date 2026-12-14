@@ -1,4 +1,6 @@
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync } from 'node:fs';
+import {
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, renameSync, writeSync,
+} from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { err, ok } from '@internal/contract';
@@ -152,4 +154,39 @@ export function newFileMatches(
     matched = true;
   }
   return matched ? ok(undefined) : err('NOT_ACTIVE');
+}
+
+/** Append to a leaf that must still be the inspected file. Report 'full' without writing past the cap. */
+export function appendWithin(
+  path: string, expected: FileIdentity, bytes: Uint8Array, cap: number,
+): Result<'appended' | 'full'> {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | NO_FOLLOW);
+  } catch (cause) {
+    return errorCode(cause) === 'ELOOP' ? err('UNTRUSTED_FILE') : err('IO_ERROR');
+  }
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!sameFile(stat, expected) || !isPrivateStat(stat, process.getuid?.() ?? -1, 'file')) return err('UNTRUSTED_FILE');
+    if (stat.size + BigInt(bytes.length) > BigInt(cap)) return ok('full');
+    return writeSync(fd, bytes) === bytes.length ? ok('appended') : err('IO_ERROR');
+  } catch {
+    return err('IO_ERROR');
+  } finally {
+    try { closeSync(fd); } catch { /* the write result decides */ }
+  }
+}
+
+/** Rename a leaf that must still be the inspected file. An existing target is replaced. */
+export function renameLeaf(from: string, expected: FileIdentity, to: string): Result<void> {
+  const current = inspectLeaf(from, 'file');
+  if (!current.ok) return current;
+  if (!sameFile(current.value, expected)) return err('UNTRUSTED_FILE');
+  try {
+    renameSync(from, to);
+    return ok(undefined);
+  } catch {
+    return err('IO_ERROR');
+  }
 }

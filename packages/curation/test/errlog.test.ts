@@ -1,0 +1,226 @@
+import {
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { NAMES, err, ok } from '@internal/contract';
+import type { Result } from '@internal/contract';
+import { describe, expect, it } from 'vitest';
+import { OTHER_ID, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
+import { ERROR_LOG_CAP, logCurationError } from '../src/shell/errlog.js';
+import type { ErrorLogArchive } from '../src/shell/errlog.js';
+import { appendWithin } from '../src/shell/fsguard.js';
+import { archive } from '../src/shell/ports.js';
+import { createTestProject, useHomeTrap } from './fixtures/env.js';
+
+useHomeTrap();
+
+const SESSION = '00000000-0000-4000-8000-000000000001';
+const LOG = NAMES.errorLog;
+
+function setup(): ReturnType<typeof createTestProject> & { readonly log: string; readonly rotated: string } {
+  const env = createTestProject();
+  mkdirSync(env.curationDir, { mode: 0o700 });
+  return { ...env, log: join(env.curationDir, LOG), rotated: join(env.curationDir, `${LOG}.1`) };
+}
+
+function lines(path: string): readonly unknown[] {
+  return readFileSync(path, 'utf8').split('\n').filter(line => line !== '').map(line => JSON.parse(line) as unknown);
+}
+
+describe('logCurationError', () => {
+  it('writes the code and safe metadata only, never extra values (TP-13)', () => {
+    const { project, log } = setup();
+    const input = {
+      code: 'CURATION_TEXT', field: 'body', length: 1_001, sessionId: SESSION, seq: 7,
+      message: 'raw event text', value: 'field value', stdout: 'curator output',
+    };
+
+    expect(logCurationError(project, input)).toEqual(ok(undefined));
+    expect(readFileSync(log, 'utf8')).toBe(
+      `${JSON.stringify({ code: 'CURATION_TEXT', field: 'body', length: 1_001, sessionId: SESSION, seq: 7 })}\n`,
+    );
+    expect(lstatSync(log).mode & 0o7777).toBe(0o600);
+  });
+
+  it('accepts an archive code and appends lines in order', () => {
+    const { project, log } = setup();
+    expect(logCurationError(project, { code: 'LOCK_BUSY' })).toEqual(ok(undefined));
+    expect(logCurationError(project, { code: 'CURATION_LIMIT', seq: 3 })).toEqual(ok(undefined));
+    expect(lines(log)).toEqual([{ code: 'LOCK_BUSY' }, { code: 'CURATION_LIMIT', seq: 3 }]);
+  });
+
+  it.each([
+    ['an unknown code', { code: 'raw content' }],
+    ['an unknown field name', { code: 'CURATION_TEXT', field: 'password' }],
+    ['a negative length', { code: 'CURATION_TEXT', length: -1 }],
+    ['a fractional length', { code: 'CURATION_TEXT', length: 1.5 }],
+    ['a session that is not an identifier', { code: 'CURATION_TEXT', sessionId: 'raw content' }],
+    ['a negative sequence', { code: 'CURATION_TEXT', seq: -1 }],
+    ['no object', 'raw content'],
+    ['null', null],
+  ])('refuses %s and writes nothing', (_name, input) => {
+    const { project, log } = setup();
+    expect(logCurationError(project, input)).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(existsSync(log)).toBe(false);
+  });
+
+  it('writes nothing before the project passes its trust check', () => {
+    const { project, root, log } = setup();
+    writeFileSync(join(root, NAMES.gitDir, NAMES.anchor), `${OTHER_ID}\n`);
+
+    expect(logCurationError(project, { code: 'IO_ERROR' })).toMatchObject({ ok: false, error: { code: 'NOT_ACTIVE' } });
+    expect(existsSync(log)).toBe(false);
+    writeFileSync(join(root, NAMES.gitDir, NAMES.anchor), `${PROJECT_ID}\n`);
+    expect(logCurationError(project, { code: 'IO_ERROR' })).toEqual(ok(undefined));
+  });
+
+  it('runs the trust and path guards first and scans the line only after they pass', () => {
+    const { project } = setup();
+    const events: string[] = [];
+    const recording: ErrorLogArchive = {
+      guardPath: (...args) => {
+        events.push(`guard:${args[1]}`);
+        return archive.guardPath(...args);
+      },
+      scanSecrets: text => {
+        events.push(`scan:${text}`);
+        return archive.scanSecrets(text);
+      },
+    };
+
+    expect(logCurationError(project, { code: 'IO_ERROR' }, { archive: recording })).toEqual(ok(undefined));
+    const base = join(NAMES.dataDir, NAMES.curationDir);
+    expect(events).toEqual([
+      `guard:${base}`, `guard:${join(base, LOG)}`, `guard:${join(base, `${LOG}.1`)}`, `scan:${JSON.stringify({ code: 'IO_ERROR' })}`,
+    ]);
+  });
+
+  it('creates no log when the curation directory is absent', () => {
+    const env = createTestProject();
+    expect(logCurationError(env.project, { code: 'IO_ERROR' })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    expect(existsSync(env.curationDir)).toBe(false);
+  });
+
+  describe('secret scan', () => {
+    const scanning = (scan: ErrorLogArchive['scanSecrets']): ErrorLogArchive => ({
+      guardPath: archive.guardPath, scanSecrets: scan,
+    });
+
+    it('drops the line on a hit', () => {
+      const { project, log } = setup();
+      const hit = scanning(() => ok({ hits: [{ ruleId: 'rule', start: 0, end: 1 }] }));
+      expect(logCurationError(project, { code: 'IO_ERROR' }, { archive: hit })).toEqual(ok(undefined));
+      expect(existsSync(log)).toBe(false);
+    });
+
+    it('drops the line when the scan fails', () => {
+      const { project, log } = setup();
+      const failing = scanning((): Result<{ hits: { ruleId: string; start: number; end: number }[] }> => err('INTERNAL'));
+      expect(logCurationError(project, { code: 'IO_ERROR' }, { archive: failing })).toEqual(ok(undefined));
+      writeFileSync(log, '', { mode: 0o600 });
+      expect(logCurationError(project, { code: 'IO_ERROR' }, { archive: failing })).toEqual(ok(undefined));
+      expect(readFileSync(log, 'utf8')).toBe('');
+    });
+  });
+
+  describe('rotation', () => {
+    it('rotates at the cap: the old file moves aside and the new line starts a new file', () => {
+      const { project, log, rotated } = setup();
+      const unit = `${JSON.stringify({ code: 'IO_ERROR' })}\n`;
+      const old = unit.repeat(Math.floor((ERROR_LOG_CAP - 5) / unit.length));
+      writeFileSync(log, old, { mode: 0o600 });
+
+      expect(logCurationError(project, { code: 'CURATION_LIMIT' })).toEqual(ok(undefined));
+      expect(readFileSync(rotated, 'utf8')).toBe(old);
+      expect(readFileSync(log, 'utf8')).toBe(`${JSON.stringify({ code: 'CURATION_LIMIT' })}\n`);
+      expect(lstatSync(rotated).mode & 0o7777).toBe(0o600);
+      expect(ERROR_LOG_CAP).toBe(256 * 1024);
+    });
+
+    it('keeps the log under the cap and replaces the previous rotated file', () => {
+      const { project, log, rotated } = setup();
+      writeFileSync(rotated, 'previous\n', { mode: 0o600 });
+      writeFileSync(log, 'x'.repeat(ERROR_LOG_CAP - 10), { mode: 0o600 });
+      logCurationError(project, { code: 'CURATION_LIMIT' });
+
+      expect(lstatSync(rotated).size).toBe(ERROR_LOG_CAP - 10);
+      expect(readdirSync(join(log, '..')).sort()).toEqual([LOG, `${LOG}.1`]);
+      for (let index = 0; index < 5; index += 1) logCurationError(project, { code: 'CURATION_LIMIT' });
+      expect(lstatSync(log).size).toBeLessThanOrEqual(ERROR_LOG_CAP);
+    });
+  });
+
+  describe('swapped paths', () => {
+    it('refuses a log that is a link and leaves its target unchanged', () => {
+      const { project, log, root } = setup();
+      const target = join(root, 'target.txt');
+      writeFileSync(target, 'target', { mode: 0o600 });
+      symlinkSync(target, log);
+
+      expect(logCurationError(project, { code: 'IO_ERROR' })).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+      expect(readFileSync(target, 'utf8')).toBe('target');
+    });
+
+    it('refuses a log with a second hard link', () => {
+      const { project, log, root } = setup();
+      writeFileSync(log, '', { mode: 0o600 });
+      linkSync(log, join(root, 'other-name'));
+
+      expect(logCurationError(project, { code: 'IO_ERROR' })).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+      expect(readFileSync(log, 'utf8')).toBe('');
+    });
+
+    it('refuses a log with the wrong mode', () => {
+      const { project, log } = setup();
+      writeFileSync(log, '', { mode: 0o600 });
+      chmodSync(log, 0o644);
+
+      expect(logCurationError(project, { code: 'IO_ERROR' })).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+      expect(readFileSync(log, 'utf8')).toBe('');
+    });
+
+    it('refuses a rotated path that is a link even when no rotation is due', () => {
+      const { project, log, rotated, root } = setup();
+      const target = join(root, 'target.txt');
+      writeFileSync(target, 'target', { mode: 0o600 });
+      symlinkSync(target, rotated);
+
+      expect(logCurationError(project, { code: 'IO_ERROR' })).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+      expect(existsSync(log)).toBe(false);
+      expect(readFileSync(target, 'utf8')).toBe('target');
+    });
+
+    it('refuses a linked curation directory and writes nothing through it', () => {
+      const env = createTestProject();
+      const elsewhere = join(env.root, 'elsewhere');
+      mkdirSync(elsewhere, { mode: 0o700 });
+      symlinkSync(elsewhere, env.curationDir);
+
+      expect(logCurationError(env.project, { code: 'IO_ERROR' })).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+      expect(readdirSync(elsewhere)).toEqual([]);
+    });
+  });
+});
+
+describe('appendWithin', () => {
+  it('refuses a file that replaced the inspected one and leaves both files unchanged', () => {
+    const { log, rotated } = setup();
+    writeFileSync(log, 'inspected\n', { mode: 0o600 });
+    const inspected = lstatSync(log, { bigint: true });
+    writeFileSync(rotated, 'replacement\n', { mode: 0o600 });
+    renameSync(rotated, log);
+
+    expect(appendWithin(log, inspected, Buffer.from('line\n'), ERROR_LOG_CAP))
+      .toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+    expect(readFileSync(log, 'utf8')).toBe('replacement\n');
+  });
+
+  it('reports a full file without writing past the cap', () => {
+    const { log } = setup();
+    writeFileSync(log, '12345', { mode: 0o600 });
+    expect(appendWithin(log, lstatSync(log, { bigint: true }), Buffer.from('678'), 8)).toEqual(ok('appended'));
+    expect(appendWithin(log, lstatSync(log, { bigint: true }), Buffer.from('9'), 8)).toEqual(ok('full'));
+    expect(readFileSync(log, 'utf8')).toBe('12345678');
+  });
+});
