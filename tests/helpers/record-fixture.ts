@@ -12,6 +12,16 @@ export function fixtureState(overrides: Partial<ArchiveState> = {}): ArchiveStat
   };
 }
 
+export function sessionFixture(p: ProjectRef, session_id: string, capture_seq: number, event_count = 0) {
+  const at = '2026-12-14T00:00:00Z';
+  return {
+    v: 1, type: 'session', session_id, project_id: p.projectId, cwd_rel: '.', git_branch: null,
+    head_start: null, head_end: null, started_at: at, ended_at: null, last_event_at: at,
+    title: '', event_count, capture_seq, cc_version: null,
+    redaction: { rules: 'fixture', version: 1 }, redaction_floor: 1, status: 'open', forked_from: null,
+  };
+}
+
 function fixtureHeader(p: ProjectRef, input: unknown): Result<SessionHeader> {
   const header = parseHeader(input);
   if (!header.ok) return header;
