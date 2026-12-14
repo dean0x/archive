@@ -13,7 +13,7 @@ import { checkActiveProject } from '../src/project.js';
 import { findHeader, scanHeaders } from '../src/store/headers.js';
 import { scanEvents } from '../src/store/jsonl.js';
 import { indexPath, indexStagingPath, pathsForHeader, sessionPaths } from '../src/store/paths.js';
-import { readPublished, readState } from '../src/store/state.js';
+import { readPublished, readState, writeState } from '../src/store/state.js';
 import { readTombstones } from '../src/store/tombstones.js';
 
 const ID = 'f7347f14-76b7-40cb-91da-193301d6afe9';
@@ -166,6 +166,15 @@ it('does not treat missing or invalid state as a cursor reset', () => {
   const path = join(p.root, archivePath(NAMES.state));
   writeFileSync(path, JSON.stringify({ ...state(), index_gen: '../outside' }), { mode: 0o600 });
   expect(readState(p)).toEqual(err('IO_ERROR'));
+});
+
+it('keeps the last readable state if the next state exceeds the read cap', () => {
+  const current = state();
+  unwrap(writeFixtureState(p, current));
+  const progress = { after: null, complete: false };
+  const backfill = Object.fromEntries(Array.from({ length: 15_000 }, (_, n) => [`${'x'.repeat(250)}${n}`, progress]));
+  expect(writeState(p, { ...current, backfill })).toEqual(err('INPUT_TOO_LARGE'));
+  expect(readState(p)).toEqual(ok(current));
 });
 
 it('refuses a linked state file', () => {

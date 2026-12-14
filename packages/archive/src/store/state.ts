@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { ok, parseState } from '@internal/contract';
+import { err, ok, parseState } from '@internal/contract';
 import type { ArchiveState, ProjectRef, Result } from '@internal/contract';
 import { atomicWrite } from '../fsx.js';
 import { guardPath } from '../guards.js';
@@ -15,7 +15,12 @@ export function readState(p: ProjectRef): Result<ArchiveState> {
 /** Replace the state under the main lock. */
 export function writeState(p: ProjectRef, state: ArchiveState): Result<void> {
   const guard = guardPath(p, STATE_PATH, 'write');
-  return guard.ok ? atomicWrite(join(p.root, STATE_PATH), `${JSON.stringify(state)}\n`) : guard;
+  if (!guard.ok) return guard;
+  const parsed = parseState(state);
+  if (!parsed.ok) return parsed;
+  const bytes = `${JSON.stringify(parsed.value)}\n`;
+  if (Buffer.byteLength(bytes) > MAX_STATE_BYTES) return err('INPUT_TOO_LARGE');
+  return atomicWrite(join(p.root, STATE_PATH), bytes);
 }
 
 export function readPublished(p: ProjectRef): Result<number> {
