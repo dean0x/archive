@@ -46,6 +46,21 @@ it('keeps the next handler result after a throw and a log failure', async () => 
   expect(await dispatchHook('SessionStart', input, project.root, deps)).toContain('next');
 });
 
+it('isolates an unreadable handler result from the next handler', async () => {
+  const unreadable: HookHandler = () => ok({ get additionalContext(): string { throw new Error('private detail'); } });
+  const deps = setup(unreadable, () => ok({ additionalContext: 'next' }));
+  expect(await dispatchHook('SessionStart', input, project.root, deps)).toContain('next');
+  expect(deps.logError).toHaveBeenCalledWith(project, { code: 'INTERNAL', sessionId: payload.session_id }, NAMES.archiveDir);
+});
+
+it('does not let a handler change the session for the next handler', async () => {
+  const deps = setup((_event, data) => {
+    Reflect.set(data, 'session_id', 'other');
+    return ok({});
+  }, (_event, data) => ok({ additionalContext: data.session_id }));
+  expect(await dispatchHook('SessionStart', input, project.root, deps)).toContain(payload.session_id);
+});
+
 it('keeps prior context after a handler exceeds its budget', async () => {
   vi.useFakeTimers();
   try {

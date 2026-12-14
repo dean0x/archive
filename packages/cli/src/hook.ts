@@ -1,5 +1,5 @@
 import { logHookError, resolveHookProject } from '@internal/archive';
-import { HOOK_EVENTS, NAMES, err, parseHookPayload, parseJson } from '@internal/contract';
+import { ERROR_CODES, HOOK_EVENTS, NAMES, err, ok, parseHookPayload, parseJson } from '@internal/contract';
 import type { ErrorCode, HookEvent, HookHandler, HookPayload, ProjectRef, Result } from '@internal/contract';
 import { registry } from './registry.js';
 import type { Registration } from './registry.js';
@@ -22,19 +22,30 @@ function decode(input: Result<string>): Result<HookPayload> {
   return json.ok ? parseHookPayload(json.value) : json;
 }
 
-async function runHandler(handler: HookHandler, event: HookEvent, payload: HookPayload, project: ProjectRef) {
+async function runHandler(
+  handler: HookHandler, event: HookEvent, payload: HookPayload, project: ProjectRef,
+): Promise<ReturnType<HookHandler>> {
   const deadline = performance.now() + HANDLER_BUDGET_MS;
-  let watchdog: NodeJS.Timeout | undefined;
+  let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<ReturnType<HookHandler>>(resolve => {
-    watchdog = setTimeout(() => resolve(err('INTERNAL')), HANDLER_BUDGET_MS).unref();
+    // Keep the event loop alive until the next handler can run, even for an idle promise.
+    timer = setTimeout(() => resolve(err('INTERNAL')), HANDLER_BUDGET_MS);
   });
   try {
     const result = await Promise.race([timeout, handler(event, payload, project, HANDLER_BUDGET_MS)]);
-    return performance.now() >= deadline ? err('INTERNAL') : result;
+    if (performance.now() >= deadline) return err('INTERNAL');
+    // Copy only known fields inside the handler boundary. A bad result cannot stop the next handler.
+    if (!result.ok) {
+      const code = result.error.code;
+      return ERROR_CODES.includes(code) ? err(code) : err('INTERNAL');
+    }
+    const { additionalContext } = result.value;
+    if (additionalContext === undefined) return ok({});
+    return typeof additionalContext === 'string' ? ok({ additionalContext }) : err('INTERNAL');
   } catch {
     return err('INTERNAL');
   } finally {
-    clearTimeout(watchdog);
+    clearTimeout(timer);
   }
 }
 
@@ -58,11 +69,12 @@ export async function dispatchHook(
     return undefined;
   }
 
+  const data = Object.freeze(payload.value);
   const context: string[] = [];
   for (const { name, handlers } of deps.registry) {
     for (const handler of handlers) {
-      const result = await runHandler(handler, event, payload.value, project.value);
-      if (!result.ok) report(deps, project.value, name, result.error.code, payload.value.session_id);
+      const result = await runHandler(handler, event, data, project.value);
+      if (!result.ok) report(deps, project.value, name, result.error.code, data.session_id);
       else if (result.value.additionalContext) context.push(result.value.additionalContext);
     }
   }
@@ -71,9 +83,13 @@ export async function dispatchHook(
 }
 
 export function runHook(event: string | undefined, input: Result<string>): Promise<string | undefined> {
-  return dispatchHook(event, input, process.env[NAMES.claudeProjectDirEnv], {
+  const output = dispatchHook(event, input, process.env[NAMES.claudeProjectDirEnv], {
     registry,
     resolveProject: (dir, payload) => resolveHookProject(dir, payload, process.env[NAMES.claudeConfigDirEnv]),
     logError: logHookError,
   });
+  const count = registry.reduce((sum, entry) => sum + entry.handlers.length, 0);
+  // Allow one extra budget for logs and dispatch. A stalled hook must still exit zero.
+  const watchdog = setTimeout(() => process.exit(0), (count + 1) * HANDLER_BUDGET_MS).unref();
+  return output.finally(() => clearTimeout(watchdog));
 }
