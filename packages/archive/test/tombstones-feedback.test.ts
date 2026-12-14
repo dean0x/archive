@@ -167,7 +167,7 @@ it('stores the drop marker on a worker time-out', async () => {
 
 const waitsAfter = [
   { scan: 'a normal scan', code: undefined },
-  ...(process.platform === 'darwin' ? [{ scan: 'an interrupted descriptor scan', code: 'EBADF' }] : []),
+  ...(process.platform === 'darwin' ? [{ scan: 'a directory read that fails the entry stat', code: 'EBADF' }] : []),
 ];
 
 it.each(waitsAfter)('waits at most two seconds on the main lock after $scan', async ({ code }) => {
@@ -175,11 +175,11 @@ it.each(waitsAfter)('waits at most two seconds on the main lock after $scan', as
   const holder = spawnReadyChild(process.execPath, [childPath, 'hold-main'], 'acquired\n', p.root);
   expect(await holder.ready).toBe(true);
   const read = fs.Dir.prototype.readSync;
-  let interrupted = false;
+  let dirRead = false;
   if (code !== undefined) {
     vi.spyOn(fs.Dir.prototype, 'readSync').mockImplementation(function (this: fs.Dir) {
-      if (this.path === '/dev/fd' && !interrupted) {
-        interrupted = true;
+      if (this.path === '/dev/fd') {
+        dirRead = true;
         throw Object.assign(new Error('fixture directory read error'), { code });
       }
       return read.call(this);
@@ -194,7 +194,7 @@ it.each(waitsAfter)('waits at most two seconds on the main lock after $scan', as
   const elapsed = performance.now() - start;
   writeFileSync(join(p.root, 'release-lock-fixture'), '');
   expect(await holder.exit).toBe(0);
-  expect(interrupted).toBe(code !== undefined);
+  expect(dirRead).toBe(false);
   expect(result).toEqual(err('LOCK_BUSY'));
   expect(elapsed).toBeGreaterThan(1_950);
   expect(elapsed).toBeLessThan(3_500);
@@ -202,14 +202,20 @@ it.each(waitsAfter)('waits at most two seconds on the main lock after $scan', as
   expect(existsSync(log)).toBe(false);
 });
 
-it('keeps a descriptor scan I/O fault distinct from lock contention', async () => {
-  const read = fs.Dir.prototype.readSync;
+it('keeps a descriptor listing I/O fault distinct from lock contention', async () => {
+  const read = fs.readdirSync;
   const path = process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd';
-  vi.spyOn(fs.Dir.prototype, 'readSync').mockImplementation(function (this: fs.Dir) {
-    if (this.path === path) throw Object.assign(new Error('fixture directory read error'), { code: 'EIO' });
-    return read.call(this);
-  });
-  expect(await writer()(p, input)).toEqual(err('IO_ERROR'));
+  const list = vi.spyOn(fs, 'readdirSync').mockImplementation(((target: fs.PathLike, ...rest: never[]) => {
+    if (target === path) throw Object.assign(new Error('fixture directory read error'), { code: 'EIO' });
+    return read(target, ...rest);
+  }) as typeof fs.readdirSync);
+  syncBuiltinESMExports();
+  try {
+    expect(await writer()(p, input)).toEqual(err('IO_ERROR'));
+  } finally {
+    list.mockRestore();
+    syncBuiltinESMExports();
+  }
   expect(readState(p)).toEqual(ok(fixtureState({ gen_record: 8 })));
   expect(existsSync(log)).toBe(false);
 });

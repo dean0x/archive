@@ -1,9 +1,12 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { err, NAMES, ok, parseStagingName } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { appendPrivate, atomicWrite, createPrivate, makePrivateDir, pidAlive, readPrivate, stagingName, truncateToLastNewline } from '../src/fsx.js';
+import {
+  appendPrivate, atomicWrite, createPrivate, makePrivateDir, openFileDescriptors, pidAlive, readPrivate, stagingName,
+  truncateToLastNewline,
+} from '../src/fsx.js';
 
 let root: string;
 beforeEach(() => { root = mkdtempSync(join(homedir(), 'fsx-')); });
@@ -70,4 +73,31 @@ it('does not treat a directory as a regular file', () => {
   const file = join(root, NAMES.state);
   mkdirSync(file, { mode: 0o700 });
   expect(readPrivate(file, 10)).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
+});
+
+const hostLists = process.platform === 'darwin' || process.platform === 'linux';
+
+it.runIf(hostLists)('lists the open regular files without a per-entry stat', () => {
+  const fd = openSync(join(root, NAMES.state), constants.O_RDWR | constants.O_CREAT, 0o600);
+  try {
+    const listed = openFileDescriptors();
+    expect(listed.ok && listed.value.has(fd)).toBe(true);
+  } finally {
+    closeSync(fd);
+  }
+});
+
+it.runIf(hostLists)('skips a listed descriptor that is already closed', () => {
+  const closed = openSync(join(root, NAMES.state), constants.O_RDWR | constants.O_CREAT, 0o600);
+  closeSync(closed);
+  const listed = openFileDescriptors(() => [String(closed)]);
+  expect(listed).toEqual(ok(new Map()));
+});
+
+it.runIf(hostLists)('fails closed on a listing error, a stray name or an oversized listing', () => {
+  const fault = () => { throw Object.assign(new Error('fixture'), { code: 'EIO' }); };
+  expect(openFileDescriptors(fault)).toEqual(err('IO_ERROR'));
+  expect(openFileDescriptors(() => ['0', 'x'])).toEqual(err('IO_ERROR'));
+  expect(openFileDescriptors(() => ['99999999999'])).toEqual(err('IO_ERROR'));
+  expect(openFileDescriptors(() => Array.from({ length: 4_097 }, (_, i) => String(i)))).toEqual(err('IO_ERROR'));
 });

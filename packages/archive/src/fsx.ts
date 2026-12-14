@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import {
   closeSync, constants, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync,
-  opendirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync,
+  opendirSync, openSync, readdirSync, readSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -298,39 +298,34 @@ export function descriptorStat(fd: number): Result<BigIntStats> {
   }
 }
 
-function descriptorIds(path: string): Result<readonly number[]> {
+export type DescriptorLister = (path: string) => readonly string[];
+
+// List names only. A Dir read also runs lstat on each /dev/fd entry, and that fails with EBADF
+// on the macOS runner, so every read fails. A names-only listing makes no per-entry call.
+// A listed descriptor that closes before fstat is skipped by the caller.
+function descriptorIds(path: string, list: DescriptorLister): Result<readonly number[]> {
   const limit = 4_096;
-  const attempts = path === '/dev/fd' ? 4 : 1;
+  let names: readonly string[];
   try {
-    for (let attempt = 0; attempt < attempts; attempt += 1) {
-      const dir = opendirSync(path);
-      const ids: number[] = [];
-      try {
-        for (let index = 0; index <= limit; index += 1) {
-          const entry = dir.readSync();
-          if (entry === null) return ok(ids);
-          if (index === limit || !/^\d{1,10}$/.test(entry.name)) return err('IO_ERROR');
-          const fd = Number(entry.name);
-          if (fd > 0x7fffffff) return err('IO_ERROR');
-          ids.push(fd);
-        }
-      } catch (cause) {
-        // A macOS /dev/fd read can fail as descriptors close. Discard the partial list.
-        if (path !== '/dev/fd' || errorCode(cause) !== 'EBADF') return err('IO_ERROR');
-      } finally {
-        dir.closeSync();
-      }
-    }
+    names = list(path);
   } catch {
     return err('IO_ERROR');
   }
-  return err('IO_ERROR');
+  if (names.length > limit) return err('IO_ERROR');
+  const ids: number[] = [];
+  for (const name of names) {
+    if (!/^\d{1,10}$/.test(name)) return err('IO_ERROR');
+    const fd = Number(name);
+    if (fd > 0x7fffffff) return err('IO_ERROR');
+    ids.push(fd);
+  }
+  return ok(ids);
 }
 
 // Node does not expose SQLite's file descriptor. List open descriptors on supported hosts.
-export function openFileDescriptors(): Result<ReadonlyMap<number, BigIntStats>> {
+export function openFileDescriptors(list: DescriptorLister = readdirSync): Result<ReadonlyMap<number, BigIntStats>> {
   if (process.platform !== 'darwin' && process.platform !== 'linux') return err('IO_ERROR');
-  const ids = descriptorIds(process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd');
+  const ids = descriptorIds(process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd', list);
   if (!ids.ok) return ids;
   const files = new Map<number, BigIntStats>();
   for (const fd of ids.value) {
