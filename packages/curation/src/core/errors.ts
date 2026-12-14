@@ -4,7 +4,7 @@ export const CURATION_ERROR_CODES = Object.freeze([
   'CURATION_TEXT', 'CURATION_SCHEMA', 'CURATION_LIMIT', 'CURATION_EVIDENCE',
   'CURATION_TRANSITION', 'CURATION_PINNED', 'CURATION_STORE_FOREIGN', 'CURATION_STORE_EXISTS',
   'CURATION_STORE_JOURNAL', 'CURATION_PURGE_PENDING', 'CURATION_STALE', 'CURATION_CURSOR',
-  'CURATION_OUTBOX_FULL', 'CURATION_CLAIM_HELD', 'CURATION_SLOT_LIMIT',
+  'CURATION_OUTBOX_FULL', 'CURATION_CLAIM_HELD', 'CURATION_SLOT_LIMIT', 'CURATION_PURGE_INCOMPLETE',
 ] as const);
 
 export type CurationErrorCode = (typeof CURATION_ERROR_CODES)[number];
@@ -25,6 +25,7 @@ const MESSAGES = {
   CURATION_OUTBOX_FULL: 'The feedback outbox is full.',
   CURATION_CLAIM_HELD: 'Another worker holds a live claim.',
   CURATION_SLOT_LIMIT: 'The model run limit is reached.',
+  CURATION_PURGE_INCOMPLETE: 'The purge removed the data, but its cleanup is not finished.',
 } as const satisfies Record<CurationErrorCode, string>;
 
 type CurationFailure = {

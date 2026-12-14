@@ -268,7 +268,7 @@ export function readBudgets(tx: ReadTx): ShellResult<StoreBudgets> {
   }));
 }
 
-function readClaim(tx: ReadTx): ShellResult<ClaimInfo | null> {
+export function readClaim(tx: ReadTx): ShellResult<ClaimInfo | null> {
   const row = tx.get('SELECT generation, pid, claimed_ms, heartbeat_ms FROM claims WHERE id = 1');
   if (row === undefined) return ok(null);
   const generation = int(row, 'generation');

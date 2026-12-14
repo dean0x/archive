@@ -6,7 +6,7 @@ import { withTx } from './db.js';
 import type { Row, Store, StoreDeadline, WriteTx } from './db.js';
 import { damaged, int } from './rows.js';
 import { guardedWrite, hasPendingPurge, readBudgets, readIdentity } from './store.js';
-import type { WriteGuard } from './store.js';
+import type { ClaimInfo, WriteGuard } from './store.js';
 
 /** The worker calls `heartbeatClaim` at this interval. */
 export const HEARTBEAT_INTERVAL_MS = 30_000;
@@ -72,14 +72,19 @@ export function randomToken(): string {
   return randomBytes(24).toString('base64url');
 }
 
-function mintToken(newToken: () => string): ShellResult<string> {
+export function isToken(value: unknown): value is string {
+  return typeof value === 'string' && TOKEN.test(value);
+}
+
+/** Call the injected random source and check the token that it returns. */
+export function mintToken(newToken: () => string): ShellResult<string> {
   let token: unknown;
   try {
     token = newToken();
   } catch {
     return err('INTERNAL');
   }
-  return typeof token === 'string' && TOKEN.test(token) ? ok(token) : err('BAD_INPUT');
+  return isToken(token) ? ok(token) : err('BAD_INPUT');
 }
 
 /**
@@ -90,12 +95,16 @@ function within(nowMs: number, thenMs: number, windowMs: number): boolean {
   return Math.abs(nowMs - thenMs) < windowMs;
 }
 
+/** A claim of an older install generation was revoked, whatever its heartbeat says. */
+export function claimIsLive(claim: Pick<ClaimInfo, 'generation' | 'heartbeatMs'>, generation: number, nowMs: number): boolean {
+  return claim.generation === generation && within(nowMs, claim.heartbeatMs, CLAIM_STALE_MS);
+}
+
 function isLive(claim: Row, generation: number, nowMs: number): boolean | undefined {
   const claimGeneration = int(claim, 'generation');
   const heartbeatMs = int(claim, 'heartbeat_ms');
   if (claimGeneration === undefined || heartbeatMs === undefined) return undefined;
-  // A claim of an older install generation was revoked, whatever its heartbeat says.
-  return claimGeneration === generation && within(nowMs, heartbeatMs, CLAIM_STALE_MS);
+  return claimIsLive({ generation: claimGeneration, heartbeatMs }, generation, nowMs);
 }
 
 function countSlots(tx: WriteTx, nowMs: number, windowMs: number): number | undefined {
