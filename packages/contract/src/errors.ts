@@ -1,0 +1,34 @@
+export const ERROR_CODES = Object.freeze([
+  'NOT_A_PROJECT', 'ROOT_REFUSED', 'NOT_ACTIVE', 'UNTRUSTED_FILE', 'TRACKED_FILES',
+  'NOT_IGNORED', 'SETTINGS_UNTRUSTED', 'SETTINGS_UNPARSABLE', 'FTS5_MISSING', 'NO_ANCHOR',
+  'LOCK_BUSY', 'BAD_INPUT', 'LIMIT_TOO_LARGE', 'INPUT_TOO_LARGE', 'AMBIGUOUS_PREFIX',
+  'NOT_FOUND', 'IO_ERROR', 'CONCURRENT_CHANGE', 'INTERNAL',
+] as const);
+
+export type ErrorCode = (typeof ERROR_CODES)[number];
+
+export const ERROR_MESSAGES = Object.freeze({
+  NOT_A_PROJECT: 'This folder does not identify a supported project.',
+  ROOT_REFUSED: 'This folder cannot be a project root.',
+  NOT_ACTIVE: 'The project is not active.',
+  UNTRUSTED_FILE: 'A project file or folder did not pass its checks.',
+  TRACKED_FILES: 'Git tracks files in the data folder.',
+  NOT_IGNORED: 'Git does not ignore the data folder.',
+  SETTINGS_UNTRUSTED: 'The local settings did not pass their checks.',
+  SETTINGS_UNPARSABLE: 'The local settings are not a valid JSON object.',
+  FTS5_MISSING: 'SQLite FTS5 is not available.',
+  NO_ANCHOR: 'The project has no Git anchor.',
+  LOCK_BUSY: 'The project lock is busy. Try again.',
+  BAD_INPUT: 'The input is not valid.',
+  LIMIT_TOO_LARGE: 'The requested limit is too large.',
+  INPUT_TOO_LARGE: 'The input is too large.',
+  AMBIGUOUS_PREFIX: 'The prefix matches more than one session.',
+  NOT_FOUND: 'The requested record does not exist.',
+  IO_ERROR: 'The operation could not read or write its data.',
+  CONCURRENT_CHANGE: 'The project changed during the operation. Try again.',
+  INTERNAL: 'The operation could not finish.',
+} as const satisfies Record<ErrorCode, string>);
+
+export type ArchiveError = {
+  [Code in ErrorCode]: { readonly code: Code; readonly message: (typeof ERROR_MESSAGES)[Code] };
+}[ErrorCode];
