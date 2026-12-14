@@ -14,7 +14,7 @@ import type { ClaimGrant } from '../src/shell/claims.js';
 import { closeStore, createStore, openStore, openStoreReadOnly } from '../src/shell/db.js';
 import type { Store, StoreOptions } from '../src/shell/db.js';
 import { archive } from '../src/shell/ports.js';
-import { completeForget, failClosedChildren, prepareForget } from '../src/shell/purge.js';
+import { completeForget, drainDeletions, failClosedChildren, prepareForget } from '../src/shell/purge.js';
 import type { ChildControl, PurgeArchive, PurgeDeps } from '../src/shell/purge.js';
 import { purgeItems, purgeSessions, settlePurgeDebt } from '../src/shell/purge-tx.js';
 import type { PurgeEnv, StagePort } from '../src/shell/purge-tx.js';
@@ -758,3 +758,154 @@ describe('complete', () => {
 function rowsViaReader(db: DatabaseSync): readonly unknown[] {
   return db.prepare('SELECT id, title FROM items ORDER BY id').all();
 }
+
+// ---- the deletion drain ----
+
+function deletionPage(entries: readonly (readonly [session: number, reason: 'forget' | 'retention'])[], cursor: number) {
+  return ok({
+    deletions: entries.map(([session, reason]) => ({ session_id: sid(session), deleted_at: AT, reason })), cursor,
+  });
+}
+
+function deletionsCursor(env: Env): unknown {
+  return rows(env, `SELECT position FROM cursors WHERE name = 'deletions'`)[0]?.position;
+}
+
+function seedRetention(env: Env): void {
+  commit(env, {
+    items: [
+      put('alpha', MARKER, [S1, S2]), put('lonely', MARKER, [S2], { state: 'candidate', activeSinceMs: null }),
+      put('mixed', MARKER, [S2, S3], { state: 'candidate', activeSinceMs: null }), put('keep', KEEP, [S3]),
+    ],
+  });
+}
+
+describe('the deletion drain', () => {
+  // TP-105
+  it('marks sources gone on a retention tombstone, keeps active items active and expires a candidate with no live source', () => {
+    const env = setup();
+    seedWorld(env);
+    seedRetention(env);
+    tombstone(env, 1, S2, 'retention');
+    const before = count(env, 'signals');
+
+    const report = good(drainDeletions(env.store, depsOf()));
+
+    expect(report).toMatchObject({ complete: true, pending: false, purgeDebt: false, markedItems: 3, purgedSessions: 0 });
+    const state = Object.fromEntries(rows(env, 'SELECT id, state FROM items').map(row => [row.id, row.state]));
+    expect(state).toMatchObject({
+      [itemId('alpha')]: 'active', [itemId('lonely')]: 'retired', [itemId('mixed')]: 'candidate', [itemId('keep')]: 'active',
+    });
+    expect(rows(env, `SELECT item_id, gone FROM item_sources WHERE session_id = '${sid(S2)}' ORDER BY item_id`)
+      .every(row => row.gone === 1)).toBe(true);
+    expect(rows(env, `SELECT gone FROM item_sources WHERE session_id = '${sid(S1)}'`).every(row => row.gone === 0)).toBe(true);
+    expect(count(env, 'signals')).toBe(before);
+    expect(count(env, 'signals', `kind = 'contradicted'`)).toBe(0);
+    expect(count(env, 'history')).toBeGreaterThan(0);
+    expect(deletionsCursor(env)).toBe(1);
+  });
+
+  it('purges a forget tombstone that no pending token owns, and leaves one that a token owns to that token', () => {
+    const env = setup();
+    seedWorld(env);
+    const token = good(prepareForget(env.store, depsOf(), [sid(S3)])).token;
+    tombstone(env, 1, S1);
+    tombstone(env, 2, S3);
+
+    const report = good(drainDeletions(env.store, depsOf()));
+
+    expect(report).toMatchObject({ complete: true, pending: true, purgedSessions: 1 });
+    expect(count(env, 'items', `id = '${itemId('alpha')}'`)).toBe(0);
+    expect(count(env, 'items', `id = '${itemId('keep')}'`)).toBe(1);
+    expect(pending(env)).toEqual([{ token, session_id: sid(S3), confirmed: 0 }]);
+    expect(deletionsCursor(env)).toBe(2);
+  });
+
+  it('asks for at most 20 pages in one run, then resumes from the stored cursor to an empty page', () => {
+    const env = setup();
+    const pages = Array.from({ length: 21 }, (_, index) => deletionPage([[index + 10, 'retention']], index + 1));
+    const feed = scripted({ listDeletions: [...pages, deletionPage([], 21)] });
+
+    const first = good(drainDeletions(env.store, depsOf({ archive: feed.port })));
+
+    expect(first).toMatchObject({ complete: false, pages: 20 });
+    expect(deletionsCursor(env)).toBe(20);
+    const second = good(drainDeletions(env.store, depsOf({ archive: feed.port })));
+    expect(second).toMatchObject({ complete: true, pages: 2 });
+    expect(deletionsCursor(env)).toBe(21);
+    const afterCursors = feed.stub.calls.filter(call => call.name === 'listDeletions')
+      .map(call => (call.args[1] as { afterCursor: number }).afterCursor);
+    expect(afterCursors.slice(19)).toEqual([19, 20, 21]);
+  });
+
+  it('keeps the cursor and records no failure when the archive is busy', () => {
+    const env = setup();
+    const feed = scripted({ listDeletions: [deletionPage([[S1, 'retention']], 1), err('LOCK_BUSY')] });
+
+    expect(drainDeletions(env.store, depsOf({ archive: feed.port }))).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+
+    expect(deletionsCursor(env)).toBe(1);
+    expect(good(readSnapshot(env.store, { deadline: limit })).budgets).toMatchObject({ failureCount: 0, backoffUntilMs: 0 });
+  });
+
+  it('keeps the cursor and the data while a reader holds the store, and finishes on a later run', () => {
+    const env = setup();
+    seedWorld(env);
+    tombstone(env, 1, S1);
+    const reader = new DatabaseSync(env.dbPath);
+    reader.exec('BEGIN');
+    reader.prepare('SELECT count(*) FROM items').all();
+
+    expect(drainDeletions(env.store, depsOf({ busyMs: 100 }))).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+
+    expect(deletionsCursor(env)).toBeUndefined();
+    expect(count(env, 'items')).toBe(3);
+    reader.exec('COMMIT');
+    reader.close();
+    expect(good(drainDeletions(env.store, depsOf()))).toMatchObject({ complete: true, purgedSessions: 1 });
+    expect(count(env, 'items')).toBe(1);
+  });
+
+  // TP-104
+  it('finishes a forget whose outcome was recorded and whose tombstone arrived later', () => {
+    const env = setup();
+    seedWorld(env);
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    const busy = scripted({ resolveCitation: [err('LOCK_BUSY')] });
+    expect(completeForget(env.store, depsOf({ archive: busy.port }), token, { ok: true })).toMatchObject({ ok: false });
+    expect(pending(env)).toEqual([{ token, session_id: sid(S1), confirmed: 1 }]);
+    tombstone(env, 1, S1);
+
+    const report = good(drainDeletions(env.store, depsOf()));
+
+    expect(report).toMatchObject({ complete: true, pending: false });
+    expect(pending(env)).toEqual([]);
+    expect(count(env, 'items')).toBe(1);
+  });
+
+  it('keeps a recorded forget blocked while its tombstone is still missing, and still pages the deletions', () => {
+    const env = setup();
+    seedWorld(env);
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    expect(completeForget(env.store, depsOf(), token, { ok: true })).toMatchObject({ ok: false });
+
+    const report = good(drainDeletions(env.store, depsOf()));
+
+    expect(report).toMatchObject({ complete: true, pending: true });
+    expect(count(env, 'items')).toBe(3);
+  });
+
+  it('finishes a recorded forget even when the identity is disabled, then refuses the paging', () => {
+    const env = setup();
+    seedWorld(env);
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    expect(completeForget(env.store, depsOf(), token, { ok: true })).toMatchObject({ ok: false });
+    tombstone(env, 1, S1);
+    raw(env, db => { db.exec('UPDATE identity SET enabled = 0'); });
+
+    expect(drainDeletions(env.store, depsOf())).toMatchObject({ ok: false, error: { code: 'NOT_ACTIVE' } });
+
+    expect(pending(env)).toEqual([]);
+    expect(count(env, 'items')).toBe(1);
+  });
+});

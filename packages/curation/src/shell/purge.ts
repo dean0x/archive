@@ -2,15 +2,18 @@ import { err, ok } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { MAX_PENDING_ROWS, parseForgetSessions } from '../core/purge.js';
+import { MAX_PENDING_ROWS, parseForgetSessions, planDeletions } from '../core/purge.js';
+import { markSourceGone } from '../core/rules.js';
+import type { RuleItem } from '../core/rules.js';
 import { claimIsLive, isToken, mintToken } from './claims.js';
 import { deadlineIn, withTx } from './db.js';
-import type { Store, StoreDeadline } from './db.js';
+import type { Store, StoreDeadline, WriteTx } from './db.js';
 import type { ArchivePort } from './ports.js';
 import { purgeSessions, purgeWrite, readPendingRows, settlePurgeDebt } from './purge-tx.js';
-import type { PurgeEnv } from './purge-tx.js';
-import { readClaim, readIdentity } from './store.js';
-import type { ClaimInfo } from './store.js';
+import type { PendingRow, PurgeEnv } from './purge-tx.js';
+import { damaged, int } from './rows.js';
+import { commitBuiltPlan, loadItems, readClaim, readIdentity } from './store.js';
+import type { ClaimInfo, CommitPlan, ItemWrite, OpRecord, StoredItem, WriteGuard } from './store.js';
 
 /**
  * The port that stops a model child. The real one arrives with the worker. An implementation must check
@@ -149,4 +152,159 @@ export function completeForget(store: Store, deps: PurgeDeps, token: unknown, ou
   const sessions = recordOutcome(store, deps, token);
   if (!sessions.ok) return sessions;
   return finishToken(store, deps, token, sessions.value);
+}
+
+// ---- the deletion drain ----
+
+/** One run reads at most this many pages of the archive deletion log. */
+export const MAX_DRAIN_PAGES = 20;
+const DRAIN_PAGE_LIMIT = 100;
+const MAX_RESUMED_TOKENS = 20;
+const DELETIONS_CURSOR = 'deletions';
+
+export interface DrainReport {
+  /** True when the run reached an empty page. A worker calls the model only after a complete drain. */
+  readonly complete: boolean;
+  /** The calls of `listDeletions`, the empty page included. */
+  readonly pages: number;
+  /** Sessions whose copies were purged: forget tombstones and recorded forgets that finished. */
+  readonly purgedSessions: number;
+  /** Items that a retention tombstone changed: a source marked gone or a candidate expired. */
+  readonly markedItems: number;
+  /** True while pending rows remain. They block loader reads, promotion and model dispatch. */
+  readonly pending: boolean;
+  /** True while purge debt remains: the status is `purge incomplete`. */
+  readonly purgeDebt: boolean;
+}
+
+interface DrainState {
+  readonly enabled: boolean;
+  readonly generation: number;
+  readonly purgeDebt: boolean;
+  readonly cursor: number;
+  readonly pending: readonly PendingRow[];
+}
+
+function readDrainState(store: Store, deps: PurgeDeps): ShellResult<DrainState> {
+  return withTx(store, { mode: 'read', deadline: deadlineIn(deps.busyMs) }, tx => {
+    const identity = readIdentity(tx, store);
+    if (!identity.ok) return identity;
+    const pending = readPendingRows(tx);
+    if (!pending.ok) return pending;
+    const row = tx.get('SELECT position FROM cursors WHERE name = ?', DELETIONS_CURSOR);
+    const cursor = row === undefined ? 0 : int(row, 'position');
+    if (cursor === undefined) return damaged();
+    const { enabled, generation, purgeDebt } = identity.value;
+    return ok({ enabled, generation, purgeDebt, cursor, pending: pending.value });
+  });
+}
+
+/** Tokens whose successful outcome is recorded on every row: they only wait for a tombstone or a free store. */
+function recordedTokens(pending: readonly PendingRow[]): ReadonlyMap<string, readonly SessionId[]> {
+  const byToken = new Map<string, PendingRow[]>();
+  for (const row of pending) byToken.set(row.token, [...(byToken.get(row.token) ?? []), row]);
+  const recorded = new Map<string, readonly SessionId[]>();
+  for (const [token, rows] of byToken) {
+    if (rows.every(row => row.confirmed)) recorded.set(token, rows.map(row => row.sessionId));
+  }
+  return recorded;
+}
+
+/**
+ * Finish the forgets whose outcome was recorded but whose purge did not run: the archive was busy, the
+ * tombstone was late or the store was busy. A busy store or archive stops the drain with `LOCK_BUSY`. Any
+ * other refusal keeps that token blocked and lets the drain go on.
+ */
+function resumeRecorded(store: Store, deps: PurgeDeps, pending: readonly PendingRow[]): ShellResult<number> {
+  let purged = 0;
+  for (const [token, sessions] of [...recordedTokens(pending)].slice(0, MAX_RESUMED_TOKENS)) {
+    const finished = finishToken(store, deps, token, sessions);
+    if (finished.ok) purged += sessions.length;
+    else if (finished.error.code === 'LOCK_BUSY') return finished;
+    else if (finished.error.code === 'CURATION_PURGE_INCOMPLETE') purged += sessions.length;
+  }
+  return ok(purged);
+}
+
+function retentionPlan(
+  tx: WriteTx, sessions: readonly SessionId[], cursor: number, nowMs: number, guard: WriteGuard,
+): ShellResult<CommitPlan> {
+  const changed = new Map<string, { readonly before: StoredItem; readonly after: RuleItem }>();
+  for (const session of sessions) {
+    const loaded = loadItems(tx, 'i.id IN (SELECT item_id FROM item_sources WHERE session_id = ?)', [session]);
+    if (!loaded.ok) return loaded;
+    for (const item of loaded.value) {
+      const marked = markSourceGone(changed.get(item.id)?.after ?? item, session);
+      if (!marked.ok) return marked;
+      changed.set(item.id, { before: item, after: marked.value });
+    }
+  }
+  const items: ItemWrite[] = [];
+  const ops: OpRecord[] = [];
+  for (const { before, after } of changed.values()) {
+    const sourcesChanged = after.sources.some((source, index) => source.gone !== before.sources[index]?.gone);
+    if (!sourcesChanged && after.state === before.state) continue;
+    items.push({ kind: 'put', item: after });
+    if (after.state !== before.state) ops.push({ op: 'source-gone', itemId: before.id, fromState: before.state, toState: after.state });
+  }
+  return ok({ nowMs, guard, items, ops, cursors: { named: [{ name: DELETIONS_CURSOR, position: cursor }] } });
+}
+
+/**
+ * Drain the archive deletion log before any budget check. First it finishes the recorded forgets that wait.
+ * Then it reads at most 20 pages from the stored cursor until an empty page. A forget tombstone that no
+ * pending token owns purges its sessions. A retention tombstone marks sources gone, keeps active items active
+ * and expires a candidate whose sources are all gone; it never records a contradiction. Each page moves the
+ * cursor in the transaction of its effects. A busy archive or store returns `LOCK_BUSY`, which is never a
+ * batch failure. Run it again to continue.
+ */
+export function drainDeletions(store: Store, deps: PurgeDeps): ShellResult<DrainReport> {
+  settlePurgeDebt(store, deps);
+  const first = readDrainState(store, deps);
+  if (!first.ok) return first;
+  const resumed = resumeRecorded(store, deps, first.value.pending);
+  if (!resumed.ok) return resumed;
+  let purgedSessions = resumed.value;
+  let markedItems = 0;
+  let pages = 0;
+  let complete = false;
+  let state = first.value;
+  if (!state.enabled) return err('NOT_ACTIVE');
+  for (let page = 0; page < MAX_DRAIN_PAGES && !complete; page += 1) {
+    const refreshed = readDrainState(store, deps);
+    if (!refreshed.ok) return refreshed;
+    state = refreshed.value;
+    const listed = deps.archive.listDeletions(store.project, { afterCursor: state.cursor, limit: DRAIN_PAGE_LIMIT });
+    if (!listed.ok) return listed;
+    pages += 1;
+    const { deletions, cursor } = listed.value;
+    if (deletions.length === 0) {
+      complete = true;
+      continue;
+    }
+    if (cursor <= state.cursor) return err('IO_ERROR');
+    const plan = planDeletions(deletions, new Set(state.pending.map(row => row.sessionId)));
+    if (!plan.ok) return plan;
+    if (plan.value.forget.length > 0) {
+      const purged = purgeSessions(store, deps, plan.value.forget);
+      // An open cleanup keeps the debt. The data is gone, so the drain goes on.
+      if (!purged.ok && purged.error.code !== 'CURATION_PURGE_INCOMPLETE') return purged;
+      purgedSessions += plan.value.forget.length;
+    }
+    const nowMs = deps.now();
+    const guard: WriteGuard = { generation: state.generation };
+    let changes = 0;
+    const committed = commitBuiltPlan(store, { deadline: deadlineIn(deps.busyMs), guard }, tx => {
+      const built = retentionPlan(tx, plan.value.retention, cursor, nowMs, guard);
+      changes = built.ok ? (built.value.items?.length ?? 0) : 0;
+      return built;
+    });
+    if (!committed.ok) return committed;
+    markedItems += changes;
+  }
+  const last = readDrainState(store, deps);
+  if (!last.ok) return last;
+  return ok(Object.freeze({
+    complete, pages, purgedSessions, markedItems, pending: last.value.pending.length > 0, purgeDebt: last.value.purgeDebt,
+  }));
 }

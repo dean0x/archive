@@ -789,6 +789,22 @@ export function commitPlan(store: Store, plan: CommitPlan, deadline: StoreDeadli
   return guardedWrite(store, { deadline, guard: plan.guard }, (tx, identity) => applyPlan(tx, identity, plan));
 }
 
+/**
+ * The planner for work that must read the rows that it changes. `build` runs inside the writer transaction,
+ * after the guard, so its reads and the plan that it returns see the same rows. The plan applies as one.
+ * The guard of the options is the guard of the plan.
+ */
+export function commitBuiltPlan(
+  store: Store, options: GuardedWriteOptions, build: (tx: WriteTx) => ShellResult<CommitPlan>,
+): ShellResult<CommitReceipt> {
+  return guardedWrite(store, options, (tx, identity) => {
+    const plan = build(tx);
+    if (!plan.ok) return plan;
+    const valid = validatePlan(plan.value);
+    return valid.ok ? applyPlan(tx, identity, plan.value) : valid;
+  });
+}
+
 /** The rule fields of a stored item, without the stored extras. */
 function ruleItemOf(item: RuleItem): RuleItem {
   const { id, state, fields, pinned, createdAtMs, activeSinceMs, sources } = item;
