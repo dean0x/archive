@@ -1,0 +1,58 @@
+import { err, ok } from './result.js';
+import type { Result } from './result.js';
+
+// The founder selects the published package name.
+export const PUBLISHED_PACKAGE_NAME = 'REPLACE_WITH_PUBLISHED_PACKAGE_NAME';
+
+export const NAMES = Object.freeze({
+  dataDir: '.memory',
+  ignoreFile: '.gitignore',
+  project: 'project.json',
+  archiveDir: 'archive',
+  curationDir: 'curation',
+  config: 'config.json',
+  install: 'install.json',
+  state: 'state.json',
+  sessionsDir: 'sessions',
+  jsonSuffix: '.json',
+  jsonlSuffix: '.jsonl',
+  sourceSuffix: '.src.json',
+  feedback: 'feedback.jsonl',
+  tombstones: 'tombstones.jsonl',
+  indexPrefix: 'index-',
+  databaseSuffix: '.db',
+  journalSuffix: '-journal',
+  walSuffix: '-wal',
+  shmSuffix: '-shm',
+  lock: 'lock.db',
+  maintenanceLock: 'maint.db',
+  gitInstallLock: 'memory-install.lock',
+  nonGitInstallLock: '.memory-install.lock',
+  anchorPrefix: 'memory-',
+  anchor: 'memory-anchor',
+  queueDir: 'queue',
+  queueOverflow: '.overflow',
+  queueOverflowClaimed: '.overflow-claimed',
+  queueTempPrefix: '.tmp-',
+  stagingSuffix: '.tmp',
+  workerPid: 'worker.pid',
+  errorLog: 'errors.log',
+  gitDir: '.git',
+  gitWorktreesDir: 'worktrees',
+  claudeDir: '.claude',
+  claudeProjectsDir: 'projects',
+  claudeSkillsDir: 'skills',
+  settingsLocal: 'settings.local.json',
+  subagentsDir: 'subagents',
+  subagentPrefix: 'agent-',
+  captureWorkerCommand: 'capture-worker',
+  claudeProjectDirEnv: 'CLAUDE_PROJECT_DIR',
+  claudeConfigDirEnv: 'CLAUDE_CONFIG_DIR',
+  projectRootEnv: 'MEMORY_PROJECT_ROOT',
+  internalEnv: 'MEMORY_INTERNAL',
+});
+
+export function indexName(generation: number): Result<string> {
+  if (!Number.isSafeInteger(generation) || generation < 0) return err('BAD_INPUT');
+  return ok(`${NAMES.indexPrefix}${generation}${NAMES.databaseSuffix}`);
+}
