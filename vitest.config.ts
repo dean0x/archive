@@ -8,6 +8,7 @@ export default defineConfig({
     fileParallelism: false,
     maxWorkers: 1,
     testTimeout: 10_000,
+    setupFiles: ['tests/setup/isolate-env.ts'],
     include: ['tests/**/*.test.ts', 'packages/*/test/**/*.test.ts'],
     exclude: ['**/node_modules/**', '**/dist/**', '**/test/perf/**'],
   },

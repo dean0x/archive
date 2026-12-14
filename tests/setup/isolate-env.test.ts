@@ -1,0 +1,64 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { expect, it } from 'vitest';
+import { initGitRepo, runGit } from '../helpers/git.js';
+import { classifyStdinRun, spawnWithStdin } from '../helpers/spawn.js';
+import type { SpawnOutcome } from '../helpers/spawn.js';
+
+const homeAtImport = homedir();
+const envAtImport = { ...process.env };
+
+it('sets HOME to a temporary folder before the test file loads', () => {
+  expect(dirname(homeAtImport)).toBe(resolve(tmpdir()));
+  expect(envAtImport.HOME).toBe(homeAtImport);
+});
+
+it('removes inherited Claude, Git, and internal overrides before imports', () => {
+  const overrides = Object.keys(envAtImport).filter((key) =>
+    key.startsWith('CLAUDE_') || key.startsWith('GIT_') ||
+    key === 'XDG_CONFIG_HOME' || key === 'MEMORY_INTERNAL',
+  );
+  expect(overrides.sort()).toEqual(['GIT_CONFIG_NOSYSTEM']);
+  expect(envAtImport.GIT_CONFIG_NOSYSTEM).toBe('1');
+});
+
+it('passes stdin and literal arguments to a child without a shell', () => {
+  const run = spawnWithStdin(process.execPath, ['-', 'a; b'], {
+    input: 'process.stdout.write(process.argv[2]);',
+  });
+  expect(run).toMatchObject({ kind: 'clean', stdout: 'a; b' });
+});
+
+const epipe = Object.assign(new Error('Fixture stdin error'), { code: 'EPIPE' });
+const exit: SpawnOutcome = { stdout: '', stderr: '', status: 0, signal: null };
+
+it('accepts EPIPE when the child exits with status zero', () => {
+  expect(classifyStdinRun({ ...exit, error: epipe })).toMatchObject({ kind: 'clean', stdinEpipe: true });
+});
+
+it('fails a nonzero exit even when the parent gets EPIPE', () => {
+  expect(classifyStdinRun({ ...exit, status: 1, error: epipe })).toMatchObject({ kind: 'failed', status: 1 });
+});
+
+it('fails a signal exit even when the parent gets EPIPE', () => {
+  const run = classifyStdinRun({ ...exit, status: null, signal: 'SIGTERM', error: epipe });
+  expect(run).toMatchObject({ kind: 'failed', signal: 'SIGTERM' });
+});
+
+it('reports other spawn errors as harness errors', () => {
+  const error = Object.assign(new Error('Fixture timeout'), { code: 'ETIMEDOUT' });
+  expect(classifyStdinRun({ ...exit, error })).toEqual({ kind: 'harness-error', error });
+});
+
+it('creates a Git fixture on main that can commit without user settings', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'archive-test-git-'));
+  try {
+    initGitRepo(repo);
+    runGit(repo, ['commit', '--allow-empty', '-m', 'fixture']);
+    const log = runGit(repo, ['log', '-1', '--format=%D:%s%n%an <%ae>']);
+    expect(log.trim()).toBe('HEAD -> main:fixture\nArchive Test <archive-test@example.invalid>');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
