@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { appendFeedback, checkActiveProject as checkPackagedProject } from '@internal/archive';
 import { NAMES, err, ok, parseFeedbackEvent } from '@internal/contract';
 import type { FeedbackInput, ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -50,11 +51,11 @@ it('rejects bad feedback before it can open a lock', async () => {
 it('redacts a runner-only rule and replaces a partial last line with the next id', async () => {
   const sample = RULE_SAMPLES['1password-service-account-token'];
   if (sample === undefined) return expect.unreachable();
-  const append = writer();
+  const packaged = unwrap(checkPackagedProject(p.root));
   const start = Date.now();
-  expect(await append(p, { ...input, note: sample.text })).toEqual(ok({ id: 'fb-1' }));
+  expect(await appendFeedback(packaged, { ...input, note: sample.text })).toEqual(ok({ id: 'fb-1' }));
   appendFileSync(log, '{"id":"fb-2"');
-  expect(await append(p, input)).toEqual(ok({ id: 'fb-2' }));
+  expect(await appendFeedback(packaged, input)).toEqual(ok({ id: 'fb-2' }));
 
   const stored = storedFeedback();
   expect(stored.map(event => event.id)).toEqual(['fb-1', 'fb-2']);

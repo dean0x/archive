@@ -1,0 +1,9 @@
+{
+  "name": "archive-consumer-fixture",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@internal/archive": "0.0.0",
+    "@internal/contract": "0.0.0"
+  }
+}

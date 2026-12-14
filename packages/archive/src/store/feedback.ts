@@ -5,7 +5,6 @@ import { CAPTURE_HOLD_MS } from '../deadline.js';
 import type { Deadline } from '../deadline.js';
 import { appendPrivate, truncateToLastNewline } from '../fsx.js';
 import { guardPath } from '../guards.js';
-import { withLock } from '../lock.js';
 import { REDACTION_DROP, createRedactionRunner } from '../redact/runner.js';
 import type { RedactionRunner } from '../redact/runner.js';
 import { scanJsonl } from './jsonl.js';
@@ -80,7 +79,13 @@ export function createFeedbackWriter(makeRunner: () => RedactionRunner) {
     const input = parseFeedbackInput(e);
     if (!input.ok) return input;
     const note = await redactNote(input.value.note, makeRunner);
-    return withLock(p, WAIT_MS, CAPTURE_HOLD_MS, deadline => appendUnderLock(p, { ...input.value, note }, deadline));
+    // The read entry points do not load SQLite.
+    try {
+      const { withLock } = await import('../lock.js');
+      return withLock(p, WAIT_MS, CAPTURE_HOLD_MS, deadline => appendUnderLock(p, { ...input.value, note }, deadline));
+    } catch {
+      return err('INTERNAL');
+    }
   };
 }
 
