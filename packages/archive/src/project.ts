@@ -151,6 +151,8 @@ export function checkActiveProject(root: string): Result<ProjectRef> {
 export function recheckProject(p: ProjectRef): Result<ProjectLocation> {
   const location = activeProjects.get(p);
   if (location === undefined) return err('NOT_ACTIVE');
+  const physical = physicalDir(location.root);
+  if (!physical.ok || physical.value !== location.root) return err('NOT_ACTIVE');
   const id = checkIdentity(location);
   if (!id.ok) return id;
   return id.value === p.projectId ? ok(location) : err('NOT_ACTIVE');

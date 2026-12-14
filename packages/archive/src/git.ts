@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { isAbsolute, normalize } from 'node:path';
-import { err, ok } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 
 const TIMEOUT_MS = 1_000;
 const MAX_OUTPUT = 1024 * 1024;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
-const NO_REPO = /^fatal: not a git repository \(or any of the parent directories\): \.git\n$/i;
+const NO_REPO = Buffer.from(`fatal: not a git repository (or any of the parent directories): ${NAMES.gitDir}\n`);
 
 type GitExit = { readonly status: 0 | 1 | 128; readonly stdout: Buffer; readonly stderr: Buffer };
 
@@ -16,7 +16,7 @@ function runGit(cwd: string, args: readonly string[]): Result<GitExit> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   try {
     const stdout = execFileSync('git', args, {
-      cwd, env: { ...env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1' },
+      cwd, env: { ...env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_DISCOVERY_ACROSS_FILESYSTEM: '1' },
       shell: false, timeout: TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -35,7 +35,7 @@ export function gitCommonDir(cwd: string): Result<string | null> {
   const git = runGit(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--is-inside-work-tree', '--is-bare-repository']);
   if (!git.ok) return err('NOT_A_PROJECT');
   const { status, stdout, stderr } = git.value;
-  if (status === 128 && stdout.length === 0 && NO_REPO.test(stderr.toString('utf8'))) return ok(null);
+  if (status === 128 && stdout.length === 0 && NO_REPO.equals(stderr)) return ok(null);
   if (status !== 0) return err('NOT_A_PROJECT');
   const [dir, inside, bare, end, extra] = stdout.toString('utf8').split('\n', 5);
   if (dir === undefined || !Buffer.from(`${dir}\n${inside}\n${bare}\n`).equals(stdout) || !isAbsolute(dir) ||
