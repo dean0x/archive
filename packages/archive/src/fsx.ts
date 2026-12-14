@@ -298,34 +298,45 @@ export function descriptorStat(fd: number): Result<BigIntStats> {
   }
 }
 
-// Node does not expose SQLite's file descriptor. List open descriptors on supported hosts.
-export function openFileDescriptors(): Result<ReadonlyMap<number, BigIntStats>> {
-  if (process.platform !== 'darwin' && process.platform !== 'linux') return err('IO_ERROR');
-  const path = process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd';
+function descriptorIds(path: string): Result<readonly number[]> {
   const limit = 4_096;
+  const attempts = path === '/dev/fd' ? 4 : 1;
   try {
-    const dir = opendirSync(path);
-    const ids: number[] = [];
-    try {
-      for (let index = 0; index <= limit; index += 1) {
-        const entry = dir.readSync();
-        if (entry === null) break;
-        if (index === limit || !/^\d{1,10}$/.test(entry.name)) return err('IO_ERROR');
-        const fd = Number(entry.name);
-        if (fd > 0x7fffffff) return err('IO_ERROR');
-        ids.push(fd);
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const dir = opendirSync(path);
+      const ids: number[] = [];
+      try {
+        for (let index = 0; index <= limit; index += 1) {
+          const entry = dir.readSync();
+          if (entry === null) return ok(ids);
+          if (index === limit || !/^\d{1,10}$/.test(entry.name)) return err('IO_ERROR');
+          const fd = Number(entry.name);
+          if (fd > 0x7fffffff) return err('IO_ERROR');
+          ids.push(fd);
+        }
+      } catch (cause) {
+        // A macOS /dev/fd read can fail as descriptors close. Discard the partial list.
+        if (path !== '/dev/fd' || errorCode(cause) !== 'EBADF') return err('IO_ERROR');
+      } finally {
+        dir.closeSync();
       }
-    } finally {
-      dir.closeSync();
     }
-    const files = new Map<number, BigIntStats>();
-    for (const fd of ids) {
-      const stat = descriptorStat(fd);
-      if (stat.ok && stat.value.isFile()) files.set(fd, stat.value);
-      if (!stat.ok && stat.error.code !== 'NOT_FOUND') return stat;
-    }
-    return ok(files);
   } catch {
     return err('IO_ERROR');
   }
+  return err('IO_ERROR');
+}
+
+// Node does not expose SQLite's file descriptor. List open descriptors on supported hosts.
+export function openFileDescriptors(): Result<ReadonlyMap<number, BigIntStats>> {
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return err('IO_ERROR');
+  const ids = descriptorIds(process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd');
+  if (!ids.ok) return ids;
+  const files = new Map<number, BigIntStats>();
+  for (const fd of ids.value) {
+    const stat = descriptorStat(fd);
+    if (stat.ok && stat.value.isFile()) files.set(fd, stat.value);
+    if (!stat.ok && stat.error.code !== 'NOT_FOUND') return stat;
+  }
+  return ok(files);
 }
