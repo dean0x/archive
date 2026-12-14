@@ -6,7 +6,7 @@ import { MAX_PENDING_ROWS, parseForgetSessions, planDeletions } from '../core/pu
 import { markSourceGone } from '../core/rules.js';
 import type { RuleItem } from '../core/rules.js';
 import { claimIsLive, isToken, mintToken, randomToken } from './claims.js';
-import { closeStore, deadlineIn, openStore, withTx } from './db.js';
+import { closeStore, deadlineIn, openStore, openStoreReadOnly, withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
 import { matchCopies } from './match.js';
 import type { MatchDeps } from './match.js';
@@ -315,7 +315,7 @@ export function drainDeletions(store: Store, deps: PurgeDeps): ShellResult<Drain
 // ---- the forget participant ----
 
 /** The busy wait of one store step: the same 2 seconds that the archive waits for its main lock. */
-const DEFAULT_BUSY_MS = 2_000;
+export const DEFAULT_BUSY_MS = 2_000;
 
 export interface ForgetOptions {
   /** The archive reads. The default is the bound public export. */
@@ -330,8 +330,16 @@ export interface ForgetOptions {
   readonly workerUrl?: URL;
 }
 
-function withStore<T>(p: ProjectRef, deps: PurgeDeps, run: (store: Store) => ShellResult<T>): ShellResult<T> {
-  const opened = openStore(p, { deadline: deadlineIn(deps.busyMs), archive: deps.archive });
+/**
+ * Open the store for one step and close it after. A read step opens a read-only connection, which creates
+ * and changes no file. An absent store is `NOT_FOUND`.
+ */
+export function withStore<T>(
+  p: ProjectRef, access: Pick<PurgeEnv, 'archive' | 'busyMs'>, run: (store: Store) => ShellResult<T>,
+  mode: 'read' | 'write' = 'write',
+): ShellResult<T> {
+  const open = mode === 'read' ? openStoreReadOnly : openStore;
+  const opened = open(p, { deadline: deadlineIn(access.busyMs), archive: access.archive });
   if (!opened.ok) return opened;
   try {
     return run(opened.value);

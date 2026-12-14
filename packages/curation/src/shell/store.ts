@@ -2,6 +2,7 @@ import { err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, ProjectId, SessionId } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
+import type { Listing, ParkedView, StateCount } from '../core/report.js';
 import {
   ITEM_STATES, MAX_ACTIVE, MAX_GRAVEYARD_ROWS, MAX_HISTORY_VERSIONS, MAX_OUTBOX_ROWS, MAX_SOURCE_SESSIONS,
   applyUserAction, checkTransition, withinCaps,
@@ -883,6 +884,63 @@ export function readReviewState(store: Store, deadline: StoreDeadline): ShellRes
     if (!budgets.ok) return budgets;
     return ok(Object.freeze({ lastReviewMs: budgets.value.lastReviewMs, reviewDue: budgets.value.reviewDue }));
   });
+}
+
+/** The listings of the status command show at most this many entries. The total counts them all. */
+export const MAX_LISTED_NOTICES = 100;
+export const MAX_LISTED_PARKED = 20;
+
+/** The number of items for each state and type. It never loads item text. */
+export function readStateCounts(tx: ReadTx): ShellResult<readonly StateCount[]> {
+  const counts: StateCount[] = [];
+  for (const row of tx.all('SELECT state, type, count(*) AS n FROM items GROUP BY state, type ORDER BY state, type')) {
+    const state = ITEM_STATES.find(known => known === row.state);
+    const type = ITEM_TYPES.find(known => known === row.type);
+    const count = int(row, 'n');
+    if (state === undefined || type === undefined || count === undefined) return damaged();
+    counts.push(Object.freeze({ state, type, count }));
+  }
+  return ok(Object.freeze(counts));
+}
+
+/** The source links that retention marked gone, counted once for each item and session. */
+export function countGoneSources(tx: ReadTx): ShellResult<number> {
+  return countRows(tx, 'SELECT count(*) AS n FROM (SELECT DISTINCT item_id, session_id FROM item_sources WHERE gone = 1)');
+}
+
+/** One counting query: fixed text with value markers, one `n` column. */
+function countRows(tx: ReadTx, sql: string, ...params: readonly Param[]): ShellResult<number> {
+  const total = int(tx.get(sql, ...params) ?? {}, 'n');
+  return total === undefined ? damaged() : ok(total);
+}
+
+/** The skill paths of the promoted-skill notices, newest first. A notice keeps a path and no item text. */
+export function readNotices(tx: ReadTx): ShellResult<Listing<string>> {
+  const total = countRows(tx, 'SELECT count(*) AS n FROM notices');
+  if (!total.ok) return total;
+  const paths: string[] = [];
+  for (const row of tx.all(`SELECT skill_path FROM notices WHERE skill_path != '' ORDER BY id DESC LIMIT ?`, MAX_LISTED_NOTICES)) {
+    const path = text(row, 'skill_path');
+    if (path === undefined) return damaged();
+    paths.push(path);
+  }
+  return ok(Object.freeze({ total: total.value, shown: Object.freeze(paths) }));
+}
+
+/** The parked batches, newest first. */
+export function readParked(tx: ReadTx): ShellResult<Listing<ParkedView>> {
+  const total = countRows(tx, 'SELECT count(*) AS n FROM parked_batches');
+  if (!total.ok) return total;
+  const batches: ParkedView[] = [];
+  for (const row of tx.all('SELECT session_id, from_seq, to_seq, code FROM parked_batches ORDER BY id DESC LIMIT ?', MAX_LISTED_PARKED)) {
+    const sessionId = sessionOf(row.session_id);
+    const fromSeq = int(row, 'from_seq');
+    const toSeq = int(row, 'to_seq');
+    const code = text(row, 'code');
+    if (sessionId === undefined || fromSeq === undefined || toSeq === undefined || code === undefined) return damaged();
+    batches.push(Object.freeze({ sessionId, fromSeq, toSeq, code }));
+  }
+  return ok(Object.freeze({ total: total.value, shown: Object.freeze(batches) }));
 }
 
 /** Set the review time, the due flag or both through the planner. A field that is left out keeps its value. */
