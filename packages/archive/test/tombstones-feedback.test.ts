@@ -1,5 +1,7 @@
-import { appendFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, existsSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import sqlite from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { appendFeedback, checkActiveProject as checkPackagedProject } from '@internal/archive';
 import { NAMES, err, ok, parseFeedbackEvent } from '@internal/contract';
@@ -47,6 +49,39 @@ it('rejects bad feedback before it can open a lock', async () => {
   }
   expect(existsSync(join(p.root, archivePath(NAMES.lock)))).toBe(false);
 });
+
+it.each([NAMES.lock, `${NAMES.lock}${NAMES.journalSuffix}`, NAMES.state, NAMES.queueDir])(
+  'refuses feedback without opening archive files or changing bytes when %s fails its guard', async name => {
+    const dir = join(p.root, archivePath(''));
+    const path = join(dir, name);
+    const target = join(p.root, NAMES.dataDir, NAMES.project);
+    rmSync(path, { force: true });
+    symlinkSync(target, path);
+    const snapshot = () => readdirSync(dir).sort().map(entry => {
+      const item = join(dir, entry);
+      return [entry, item === path ? readlinkSync(item) : readFileSync(item)];
+    });
+    const projectBefore = readFileSync(target);
+    const before = snapshot();
+    const packaged = unwrap(checkPackagedProject(p.root));
+    const open = vi.spyOn(fs, 'openSync');
+    const connect = vi.spyOn(sqlite, 'DatabaseSync');
+    syncBuiltinESMExports();
+    try {
+      expect(await appendFeedback(packaged, input)).toEqual(err('UNTRUSTED_FILE'));
+      expect(connect).not.toHaveBeenCalled();
+      const projectOpens = open.mock.calls.map(([file]) => file).filter(file =>
+        typeof file === 'string' && file.startsWith(`${p.root}/`));
+      expect(projectOpens).toEqual([target]);
+    } finally {
+      connect.mockRestore();
+      open.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(snapshot()).toEqual(before);
+    expect(readFileSync(target)).toEqual(projectBefore);
+  },
+);
 
 it('redacts a runner-only rule and replaces a partial last line with the next id', async () => {
   const sample = RULE_SAMPLES['1password-service-account-token'];
