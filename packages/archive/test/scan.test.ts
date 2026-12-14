@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
-import { RUNNER_ONLY_RULE_IDS } from '../src/redact/rules.js';
+import { unwrap } from '../../../tests/helpers/archive-project.js';
+import { RULE_ACCOUNTING } from '../src/redact/rule-accounting.js';
 import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 
 import * as scan from '../src/redact/scan.js';
@@ -62,11 +63,17 @@ it('accepts 64 KiB but refuses one more UTF-8 byte', () => {
   expect(scan.scanSecrets(`${text}x`)).toMatchObject({ ok: false, error: { code: 'INPUT_TOO_LARGE' } });
 });
 
-it('omits runner-only gitleaks rules and publishes their ids', () => {
-  const sample = RULE_SAMPLES['jwt-base64'];
-  if (sample === undefined) return expect.unreachable();
-  expect(scan.scanSecrets(sample.text)).toEqual({ ok: true, value: [] });
-  expect(scan.RUNNER_ONLY_RULE_IDS).toEqual(RUNNER_ONLY_RULE_IDS);
+const runnerOnlyIds = [...RULE_ACCOUNTING].filter(([, disposition]) => disposition === 'runner-only').map(([id]) => id);
+
+it('publishes the runner-only ids from the independent accounting', () => {
+  expect([...scan.RUNNER_ONLY_RULE_IDS].sort()).toEqual(runnerOnlyIds.toSorted());
+});
+
+it.each(runnerOnlyIds)('does not apply the runner-only rule %s to its sample', id => {
+  const sample = RULE_SAMPLES[id];
+  if (sample === undefined) return expect.unreachable(`Missing sample: ${id}`);
+  const hits = unwrap(scan.scanSecrets(sample.text));
+  expect(hits.map(hit => hit.ruleId)).not.toContain(id);
 });
 
 it('ignores low entropy, short assignments and existing markers', () => {
