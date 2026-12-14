@@ -3,6 +3,7 @@ import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { NAMES } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
+import { OTHER_ID } from '../../../tests/helpers/archive-project.js';
 import { createTestProject, fakeHome, installHomeTrap, realSettingsDirs, useHomeTrap } from './fixtures/env.js';
 
 useHomeTrap();
@@ -59,5 +60,14 @@ describe('home trap', () => {
     expect(trap.violations).toEqual([]);
     expect(() => lstatSync(join(base, '.claude'))).toThrow(/ENOENT/);
     expect(trap.violations).toEqual([]);
+  });
+});
+
+describe('project identity', () => {
+  it('gives each test project the shared identity unless the test names another one', () => {
+    const shared = createTestProject();
+    const named = createTestProject({ projectId: OTHER_ID });
+    expect(named.project.projectId).toBe(OTHER_ID);
+    expect(shared.project.projectId).not.toBe(OTHER_ID);
   });
 });

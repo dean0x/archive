@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync,
+  chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
+  readdirSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
@@ -9,16 +10,19 @@ import type { Result } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
 import { archive } from '../src/shell/ports.js';
 import {
-  JOURNAL_MODE, SCHEMA_VERSION, closeStore, createStore, deadlineIn,
+  APPLICATION_ID, JOURNAL_MODE, SCHEMA_SQL, SCHEMA_VERSION, closeStore, createStore, openStore,
+  openStoreReadOnly,
 } from '../src/shell/db.js';
 import type { Store, StoreOptions } from '../src/shell/db.js';
-import { isPrivateStat } from '../src/shell/fsguard.js';
+import { isPrivateStat, newFileMatches, openFileIdentities } from '../src/shell/fsguard.js';
+import { OTHER_ID } from '../../../tests/helpers/archive-project.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
 
 useHomeTrap();
 
-const deadline = () => deadlineIn(2_000);
+// A fixed remaining time: the module-level options must not expire during a long run.
+const deadline = () => ({ remainingMs: () => 2_000 });
 const options: StoreOptions = { deadline: deadline() };
 const DB = 'curation.db';
 
@@ -32,8 +36,8 @@ function unwrapStore(result: { readonly ok: boolean }): Store {
   return typed.value;
 }
 
-function fresh(): TestProject & { readonly dbPath: string } {
-  const project = createTestProject();
+function fresh(projectId?: string): TestProject & { readonly dbPath: string } {
+  const project = createTestProject(projectId === undefined ? {} : { projectId });
   return { ...project, dbPath: join(project.curationDir, DB) };
 }
 
@@ -222,5 +226,248 @@ describe('isPrivateStat', () => {
   it('refuses a directory with a foreign owner or an open mode', () => {
     expect(isPrivateStat(stat({ uid: 0n, mode: 0o40700n, file: false, dir: true }), uid, 'directory')).toBe(false);
     expect(isPrivateStat(stat({ mode: 0o40755n, file: false, dir: true }), uid, 'directory')).toBe(false);
+  });
+});
+
+function entries(dir: string): string {
+  return JSON.stringify(readdirSync(dir).sort().map(name => {
+    const stat = lstatSync(join(dir, name));
+    return [name, stat.size, stat.mtimeMs, stat.ino];
+  }));
+}
+
+function snapshot(dir: string): { readonly files: string; readonly dirTime: number; readonly bytes: string } {
+  return {
+    files: entries(dir),
+    dirTime: lstatSync(dir).mtimeMs,
+    bytes: existsSync(join(dir, DB)) ? sha(join(dir, DB)) : '',
+  };
+}
+
+function storeWith(prepare: (dbPath: string, curationDir: string, root: string) => void): ReturnType<typeof fresh> {
+  const env = fresh();
+  closeStore(unwrapStore(createStore(env.project, options)));
+  prepare(env.dbPath, env.curationDir, env.root);
+  return env;
+}
+
+function raw(dbPath: string, sql: string): void {
+  const db = new DatabaseSync(dbPath);
+  try { db.exec(sql); } finally { db.close(); }
+}
+
+const JOURNAL_MAGIC = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+describe.each([['openStore', openStore, 'write'], ['openStoreReadOnly', openStoreReadOnly, 'read']] as const)(
+  '%s',
+  (_name, open, mode) => {
+    it('opens a verified store of the project without changing any file', () => {
+      const { project, curationDir } = storeWith(() => undefined);
+      const before = snapshot(curationDir);
+
+      const store = unwrapStore(open(project, options));
+      expect(store.mode).toBe(mode);
+      expect(store.project).toBe(project);
+      expect(closeStore(store)).toEqual(ok(undefined));
+      expect(snapshot(curationDir)).toEqual(before);
+    });
+
+    it('reports a missing curation directory or database as absent and creates nothing', () => {
+      const { project, root, curationDir } = fresh();
+      expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+      expect(existsSync(curationDir)).toBe(false);
+      mkdirSync(curationDir, { mode: 0o700 });
+      expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+      expect(readdirSync(curationDir)).toEqual([]);
+      expect(existsSync(join(root, NAMES.dataDir, 'curation', DB))).toBe(false);
+    });
+
+    describe('path guards refuse before SQLite opens a file', () => {
+      it('refuses a linked database even when the target is a valid store', () => {
+        const { project, curationDir, dbPath } = storeWith((db, dir) => {
+          renameSync(db, join(dir, 'real.db'));
+          symlinkSync(join(dir, 'real.db'), db);
+        });
+        const before = snapshot(curationDir);
+        expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+        expect(snapshot(curationDir)).toEqual(before);
+        expect(lstatSync(dbPath).isSymbolicLink()).toBe(true);
+      });
+
+      it('refuses a database with a second hard link', () => {
+        const { project, curationDir } = storeWith((db, dir) => linkSync(db, join(dir, 'other.db')));
+        const before = snapshot(curationDir);
+        expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+        expect(snapshot(curationDir)).toEqual(before);
+      });
+
+      it('refuses a database with the wrong mode', () => {
+        const { project, curationDir } = storeWith(db => chmodSync(db, 0o644));
+        const before = snapshot(curationDir);
+        expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+        expect(snapshot(curationDir)).toEqual(before);
+      });
+
+      it('refuses a curation directory with the wrong mode', () => {
+        const { project } = storeWith((_db, dir) => chmodSync(dir, 0o750));
+        expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+      });
+
+      it.each(['-wal', '-shm', '-journal'])('refuses a linked %s path', suffix => {
+        const { project, curationDir } = storeWith((db, dir) => {
+          writeFileSync(join(dir, 'target'), 'x', { mode: 0o600 });
+          symlinkSync(join(dir, 'target'), `${db}${suffix}`);
+        });
+        const before = snapshot(curationDir);
+        expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+        expect(snapshot(curationDir)).toEqual(before);
+      });
+
+      it.each(['-wal', '-shm', '-journal'])('refuses a %s file with the wrong mode', suffix => {
+        const { project, curationDir } = storeWith(db => {
+          writeFileSync(`${db}${suffix}`, 'x', { mode: 0o600 });
+          chmodSync(`${db}${suffix}`, 0o644);
+        });
+        const before = snapshot(curationDir);
+        expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+        expect(snapshot(curationDir)).toEqual(before);
+      });
+
+      it('runs the guards in order and stops at the first refusal', () => {
+        const { project } = storeWith(() => undefined);
+        const calls: string[] = [];
+        const scripted = {
+          guardPath: (...args: Parameters<typeof archive.guardPath>): Result<void> => {
+            calls.push(args[1]);
+            return args[1].endsWith('-wal') ? err('UNTRUSTED_FILE') : ok(undefined);
+          },
+        };
+        expect(open(project, { deadline: deadline(), archive: scripted }))
+          .toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+        const base = join(NAMES.dataDir, NAMES.curationDir);
+        expect(calls).toEqual([base, `${base}/${DB}`, `${base}/${DB}-wal`]);
+      });
+    });
+
+    describe('a foreign or unknown store is refused with its bytes unchanged', () => {
+      const refused = (prepare: (dbPath: string, dir: string) => void, code = 'CURATION_STORE_FOREIGN') => {
+        const { project, curationDir } = storeWith((db, dir) => prepare(db, dir));
+        const before = snapshot(curationDir);
+        expect(open(project, options)).toMatchObject({ ok: false, error: { code } });
+        expect(snapshot(curationDir)).toEqual(before);
+      };
+
+      it('refuses an extra table', () => refused(db => raw(db, 'CREATE TABLE extra (x)')));
+      it('refuses an extra index', () => refused(db => raw(db, 'CREATE INDEX extra_idx ON config (value)')));
+      it('refuses a view', () => refused(db => raw(db, 'CREATE VIEW extra_view AS SELECT 1 AS one')));
+      it('refuses a trigger', () => refused(db => raw(db, `CREATE TRIGGER extra_trigger AFTER INSERT ON config
+        BEGIN SELECT 1; END`)));
+      it('refuses a changed table definition', () => refused(db => raw(db, 'ALTER TABLE config ADD COLUMN extra TEXT')));
+      it('refuses a wrong schema version', () => refused(db => raw(db, 'PRAGMA user_version = 2')));
+      it('refuses a wrong application id', () => refused(db => raw(db, 'PRAGMA application_id = 7')));
+      it('refuses an empty file and never adopts it', () => refused((db, dir) => {
+        rmSync(db);
+        writeFileSync(join(dir, DB), '', { mode: 0o600 });
+      }));
+      it('refuses a file that is not a database', () => refused((db, dir) => {
+        rmSync(db);
+        writeFileSync(join(dir, DB), Buffer.alloc(200, 7), { mode: 0o600 });
+      }));
+
+      it('refuses a store of the same schema that belongs to another project', () => {
+        const { project: other } = fresh(OTHER_ID);
+        const { dbPath } = storeWith(() => undefined);
+        const target = join(other.root, NAMES.dataDir, NAMES.curationDir);
+        mkdirSync(target, { mode: 0o700 });
+        copyFileSync(dbPath, join(target, DB));
+        chmodSync(join(target, DB), 0o600);
+        const before = snapshot(target);
+        expect(open(other, options)).toMatchObject({ ok: false, error: { code: 'CURATION_STORE_FOREIGN' } });
+        expect(snapshot(target)).toEqual(before);
+      });
+
+      it('refuses a budgets table without the review columns (TP-172)', () => {
+        const { project, curationDir } = fresh();
+        mkdirSync(curationDir, { mode: 0o700 });
+        const legacy = SCHEMA_SQL.replace(/\n {2}last_review_ms[^\n]*/, '').replace(/,\n {2}review_due[^\n]*/, '');
+        expect(legacy).not.toBe(SCHEMA_SQL);
+        const dbPath = join(curationDir, DB);
+        writeFileSync(dbPath, '', { mode: 0o600 });
+        raw(dbPath, `${legacy};
+          INSERT INTO identity (id, project, enabled, generation, revision) VALUES (1, '${project.projectId}', 1, 1, 0);
+          PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${SCHEMA_VERSION}`);
+        const before = snapshot(curationDir);
+        expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'CURATION_STORE_FOREIGN' } });
+        expect(snapshot(curationDir)).toEqual(before);
+      });
+
+      it('refuses a store in write-ahead mode without creating -wal or -shm files', () => {
+        const { project, curationDir } = storeWith(db => raw(db, 'PRAGMA journal_mode = wal'));
+        const before = snapshot(curationDir);
+        expect(readdirSync(curationDir)).toEqual([DB]);
+        expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'CURATION_STORE_FOREIGN' } });
+        expect(snapshot(curationDir)).toEqual(before);
+        expect(readdirSync(curationDir)).toEqual([DB]);
+      });
+
+      it.each(['-wal', '-shm'])('refuses an existing %s file, which is foreign in rollback mode', suffix => {
+        const { project, curationDir } = storeWith(db => writeFileSync(`${db}${suffix}`, '', { mode: 0o600 }));
+        const before = snapshot(curationDir);
+        expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'CURATION_STORE_FOREIGN' } });
+        expect(snapshot(curationDir)).toEqual(before);
+      });
+    });
+
+    it('refuses a hot rollback journal and changes nothing', () => {
+      const { project, curationDir, dbPath } = storeWith(db => {
+        writeFileSync(`${db}-journal`, Buffer.concat([Buffer.from(JOURNAL_MAGIC), Buffer.alloc(504)]), { mode: 0o600 });
+      });
+      const before = snapshot(curationDir);
+      const journal = readFileSync(`${dbPath}-journal`);
+
+      expect(open(project, options)).toMatchObject({ ok: false, error: { code: 'CURATION_STORE_JOURNAL' } });
+      expect(snapshot(curationDir)).toEqual(before);
+      expect(readFileSync(`${dbPath}-journal`).equals(journal)).toBe(true);
+    });
+  },
+);
+
+describe('openStoreReadOnly', () => {
+  it('makes no change: no new file and no changed byte or modification time (TP-5)', () => {
+    const { project, curationDir, dbPath } = storeWith(() => undefined);
+    const dirStat = lstatSync(curationDir);
+    const dbStat = lstatSync(dbPath);
+    const before = snapshot(curationDir);
+
+    closeStore(unwrapStore(openStoreReadOnly(project, options)));
+
+    expect(snapshot(curationDir)).toEqual(before);
+    expect(lstatSync(curationDir).mtimeMs).toBe(dirStat.mtimeMs);
+    expect(lstatSync(dbPath).mtimeMs).toBe(dbStat.mtimeMs);
+    expect(lstatSync(dbPath).ctimeMs).toBe(dbStat.ctimeMs);
+    expect(readdirSync(curationDir)).toEqual([DB]);
+  });
+});
+
+describe('newFileMatches', () => {
+  it('accepts only the one new open file that is the inspected file', () => {
+    const { curationDir } = fresh();
+    mkdirSync(curationDir, { mode: 0o700 });
+    const target = join(curationDir, 'a');
+    const other = join(curationDir, 'b');
+    writeFileSync(target, 'a');
+    writeFileSync(other, 'b');
+    const before = openFileIdentities();
+    if (!before.ok) throw new Error('descriptor list');
+    const fd = openSync(target, 'r');
+    try {
+      expect(newFileMatches(before.value, lstatSync(target, { bigint: true }))).toEqual(ok(undefined));
+      expect(newFileMatches(before.value, lstatSync(other, { bigint: true })))
+        .toMatchObject({ ok: false, error: { code: 'NOT_ACTIVE' } });
+    } finally {
+      closeSync(fd);
+    }
+    expect(newFileMatches(before.value, lstatSync(target, { bigint: true })))
+      .toMatchObject({ ok: false, error: { code: 'NOT_ACTIVE' } });
   });
 });

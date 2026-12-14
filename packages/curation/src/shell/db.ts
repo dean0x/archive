@@ -7,7 +7,8 @@ import type { ProjectRef, Result } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import {
-  createEmptyFile, inspectLeaf, makeDirectory, newFileMatches, openFileIdentities, sameFile, withUmask,
+  createEmptyFile, inspectLeaf, makeDirectory, newFileMatches, openFileIdentities, readLeadingBytes, sameFile,
+  withUmask,
 } from './fsguard.js';
 import { archive } from './ports.js';
 import type { ArchivePort } from './ports.js';
@@ -270,7 +271,9 @@ function discard(db: DatabaseSync): void {
 type StoreFiles = {
   readonly dirExists: boolean;
   readonly db: BigIntStats | undefined;
-  readonly sidecars: boolean;
+  // A -wal or -shm file never belongs to a store in rollback mode.
+  readonly walOrShm: boolean;
+  readonly journal: boolean;
 };
 
 /** Guard order: project trust and the curation directory, then the database, -wal, -shm and -journal. */
@@ -279,9 +282,10 @@ function guardStore(p: ProjectRef, guard: StoreArchive, mode: 'read' | 'write'):
   if (!dirGuard.ok) return dirGuard;
   const dir = inspectLeaf(join(p.root, STORE_DIR), 'directory');
   if (!dir.ok) return dir;
-  if (dir.value === undefined) return ok({ dirExists: false, db: undefined, sidecars: false });
+  if (dir.value === undefined) return ok({ dirExists: false, db: undefined, walOrShm: false, journal: false });
   let db: BigIntStats | undefined;
-  let sidecars = false;
+  let walOrShm = false;
+  let journal = false;
   for (const suffix of ['', ...SIDECARS]) {
     const rel = join(STORE_DIR, `${STORE_FILE}${suffix}`);
     const guarded = guard.guardPath(p, rel, mode);
@@ -289,9 +293,65 @@ function guardStore(p: ProjectRef, guard: StoreArchive, mode: 'read' | 'write'):
     const leaf = inspectLeaf(join(p.root, rel), 'file');
     if (!leaf.ok) return leaf;
     if (suffix === '') db = leaf.value;
-    else sidecars = sidecars || leaf.value !== undefined;
+    else if (suffix === '-journal') journal = leaf.value !== undefined;
+    else walOrShm = walOrShm || leaf.value !== undefined;
   }
-  return ok({ dirExists: true, db, sidecars });
+  return ok({ dirExists: true, db, walOrShm, journal });
+}
+
+const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
+const HEADER_BYTES = 100;
+// Header bytes 18 and 19 are 1 for a rollback-journal file and 2 for a write-ahead-log file.
+const ROLLBACK_FORMAT = 1;
+
+/** Read the header bytes before SQLite opens the file, so a foreign file in another mode is never opened. */
+function checkHeader(path: string, expected: BigIntStats): ShellResult<void> {
+  const head = readLeadingBytes(path, expected, HEADER_BYTES);
+  if (!head.ok) return head;
+  const bytes = head.value;
+  const known = bytes.length === HEADER_BYTES && bytes.subarray(0, SQLITE_MAGIC.length).equals(SQLITE_MAGIC) &&
+    bytes[18] === ROLLBACK_FORMAT && bytes[19] === ROLLBACK_FORMAT &&
+    bytes.readUInt32BE(60) === SCHEMA_VERSION && bytes.readUInt32BE(68) === APPLICATION_ID;
+  return known ? ok(undefined) : curationErr('CURATION_STORE_FOREIGN');
+}
+
+type SchemaEntry = readonly [type: string, name: string, table: string, sql: string | null];
+
+function readSchema(db: DatabaseSync): readonly SchemaEntry[] {
+  return db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name').all()
+    .map(row => [String(row.type), String(row.name), String(row.tbl_name), row.sql === null ? null : String(row.sql)]);
+}
+
+let expectedSchemaCache: readonly SchemaEntry[] | undefined;
+
+/** The exact objects that the schema statements produce, read back the way a store is read. */
+function expectedSchema(): readonly SchemaEntry[] {
+  if (expectedSchemaCache === undefined) {
+    const memory = new DatabaseSync(':memory:');
+    try {
+      memory.exec(SCHEMA_SQL);
+      expectedSchemaCache = readSchema(memory);
+    } finally {
+      memory.close();
+    }
+  }
+  return expectedSchemaCache;
+}
+
+/** Read-only checks of the schema, version, application id, journal mode and project identity. */
+function verifyStore(db: DatabaseSync, p: ProjectRef): ShellResult<void> {
+  try {
+    // Any object that the expected schema lacks, including views and triggers, makes the lists differ.
+    if (JSON.stringify(readSchema(db)) !== JSON.stringify(expectedSchema())) return curationErr('CURATION_STORE_FOREIGN');
+    const identity = db.prepare('SELECT project FROM identity').all();
+    const known = db.prepare('PRAGMA user_version').get()?.user_version === SCHEMA_VERSION &&
+      db.prepare('PRAGMA application_id').get()?.application_id === APPLICATION_ID &&
+      db.prepare('PRAGMA journal_mode').get()?.journal_mode === JOURNAL_MODE &&
+      identity.length === 1 && identity[0]?.project === p.projectId;
+    return known ? ok(undefined) : curationErr('CURATION_STORE_FOREIGN');
+  } catch (cause) {
+    return sqliteFailure(cause);
+  }
 }
 
 /** Open a connection and prove that it holds the inspected file. The path guards run before this call. */
@@ -393,12 +453,66 @@ export function createStore(p: ProjectRef, options: StoreOptions): ShellResult<S
       if (!files.ok) return files;
     }
     if (files.value.db !== undefined) return curationErr('CURATION_STORE_EXISTS');
-    if (files.value.sidecars) return curationErr('CURATION_STORE_FOREIGN');
+    if (files.value.walOrShm || files.value.journal) return curationErr('CURATION_STORE_FOREIGN');
     const path = join(p.root, STORE_DIR, STORE_FILE);
     const created = createEmptyFile(path);
     if (!created.ok) return created.error.code === 'CONCURRENT_CHANGE' ? curationErr('CURATION_STORE_EXISTS') : created;
     return initialize(p, path, created.value, options.deadline);
   });
+}
+
+/**
+ * Verify an existing store through a read-only connection first. SQLite cannot recover a hot rollback
+ * journal on that connection, so a store with a pending recovery is refused before any change.
+ */
+function openExisting(p: ProjectRef, options: StoreOptions, mode: 'read' | 'write'): ShellResult<Store> {
+  const guard = options.archive ?? archive;
+  return withUmask(PRIVATE_UMASK, () => {
+    const files = guardStore(p, guard, mode);
+    if (!files.ok) return files;
+    if (files.value.walOrShm) return curationErr('CURATION_STORE_FOREIGN');
+    if (files.value.db === undefined) return err('NOT_FOUND');
+    const path = join(p.root, STORE_DIR, STORE_FILE);
+    const header = checkHeader(path, files.value.db);
+    if (!header.ok) return header;
+
+    const reader = connect(path, files.value.db, true, options.deadline);
+    if (!reader.ok) return reader;
+    const verified = verifyStore(reader.value, p);
+    if (!verified.ok) {
+      discard(reader.value);
+      return verified;
+    }
+    if (mode === 'read') return settle(p, path, 'read', reader.value);
+    discard(reader.value);
+    const writer = connect(path, files.value.db, false, options.deadline);
+    if (!writer.ok) return writer;
+    const again = verifyStore(writer.value, p);
+    if (!again.ok) {
+      discard(writer.value);
+      return again;
+    }
+    return settle(p, path, 'write', writer.value);
+  });
+}
+
+function settle(p: ProjectRef, path: string, mode: 'read' | 'write', db: DatabaseSync): ShellResult<Store> {
+  const pragmas = applySafetyPragmas(db);
+  if (!pragmas.ok) {
+    discard(db);
+    return pragmas;
+  }
+  return ok(register(p, path, mode, db));
+}
+
+/** Open an existing store for reading and writing after the schema, version, identity and mode checks. */
+export function openStore(p: ProjectRef, options: StoreOptions): ShellResult<Store> {
+  return openExisting(p, options, 'write');
+}
+
+/** Open an existing store on a read-only connection. The open creates and changes no file. */
+export function openStoreReadOnly(p: ProjectRef, options: StoreOptions): ShellResult<Store> {
+  return openExisting(p, options, 'read');
 }
 
 export function closeStore(store: Store): Result<void> {

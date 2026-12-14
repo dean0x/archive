@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import fs, { writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, join, resolve, sep } from 'node:path';
@@ -6,7 +6,7 @@ import { checkActiveProject } from '@internal/archive';
 import { NAMES } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach } from 'vitest';
-import { initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
+import { PROJECT_ID, initializedRoot, projectBytes, unwrap } from '../../../../tests/helpers/archive-project.js';
 
 export interface TestProject {
   readonly root: string;
@@ -110,10 +110,18 @@ export function useHomeTrap(): void {
   });
 }
 
-/** Create a fresh temporary git project under the fake home and check it with the public archive check. */
-export function createTestProject(): TestProject {
+/**
+ * Create a fresh temporary git project under the fake home and check it with the public archive check.
+ * Each project has the workspace helper's fixed identity unless the caller names another one.
+ */
+export function createTestProject(options: { readonly projectId?: string } = {}): TestProject {
   fakeHome();
   const root = initializedRoot(true);
+  const { projectId = PROJECT_ID } = options;
+  if (projectId !== PROJECT_ID) {
+    writeFileSync(join(root, NAMES.dataDir, NAMES.project), projectBytes(projectId), { mode: 0o600 });
+    writeFileSync(join(root, NAMES.gitDir, NAMES.anchor), `${projectId}\n`, { mode: 0o600 });
+  }
   const project = unwrap(checkActiveProject(root));
   return { root, project, curationDir: join(root, NAMES.dataDir, NAMES.curationDir) };
 }
