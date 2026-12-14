@@ -33,6 +33,24 @@ it('does not mistake a literal backslash and n for a line break in a JSON field'
   });
 });
 
+it('removes the entire header value when it contains quoted fields', () => {
+  const value = ['part', 'two'].join('-');
+  const text = `Cookie: id="${value}"; extra=more\nafter`;
+  expect(redactText(text, 200)).toMatchObject({
+    ok: true, value: { text: 'Cookie: [REDACTED:auth-header]\nafter', redactions: 1 },
+  });
+});
+
+it('keeps JSON delimiters around a header and an escaped assignment', () => {
+  const text = String.raw`{"note":"Authorization: Basic example","password" : "word \"word\"","ok":true}`;
+  expect(redactText(text, 200)).toMatchObject({
+    ok: true, value: {
+      text: String.raw`{"note":"Authorization: [REDACTED:auth-header]","password" : "[REDACTED:secret-assignment]","ok":true}`,
+      redactions: 2,
+    },
+  });
+});
+
 it('moves the cut before a token of at least 16 chars that touches the edge', () => {
   for (const cap of [10, 23]) {
     expect(redactText(`before ${'x'.repeat(16)} after`, cap)).toEqual({
@@ -52,6 +70,13 @@ it('redacts a value that finishes beyond the cap and preserves the JSON quotes',
   const text = JSON.stringify({ api_key: ['example', 'value'].join('').repeat(10), next: 'kept' });
   expect(redactText(text, 41)).toMatchObject({
     ok: true, value: { text: '{"api_key":"[REDACTED:secret-assignment]"', redactions: 1, truncated: true },
+  });
+});
+
+it('checks a decoded field even if the window cuts the JSON document', () => {
+  const text = String.raw`{"password":"${'word'.repeat(6)}","tail":"${'x'.repeat(20_000)}"}`;
+  expect(redactText(text, 100)).toMatchObject({
+    ok: true, value: { text: String.raw`{"password":"[REDACTED:secret-assignment]","tail":"`, truncated: true },
   });
 });
 

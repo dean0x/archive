@@ -13,6 +13,7 @@ it.each([
   ['secret-assignment', 'Passwd: ', ['exam', 'ple42'].join(''), ''],
   ['url-userinfo', 'https://', ['user', 'name'].join(''), '@localhost/path'],
   ['url-userinfo', 'https://', ['user', ':', 'pass'].join(''), '@localhost/path'],
+  ['url-userinfo', 'https://', ['user', "'", 'name'].join(''), '@localhost/path'],
   ['jwt', '', ['eyJ', 's', '.', 'e', '.', 'c'].join(''), ''],
   ['private-key', '', ['-----BEGIN ', 'PRIVATE KEY-----\n', 'example'].join(''), ''],
   ['high-entropy', 'value=', ['0123456789', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', '/+'].join(''), ''],
@@ -42,6 +43,17 @@ it('reports the source offsets of a token with an escaped JSON character', () =>
   expect(scan.scanSecrets(`${prefix}${encoded}"}`)).toEqual({ ok: true, value: [
     { ruleId: 'alibaba-access-key-id', start: prefix.length, end: prefix.length + encoded.length },
   ] });
+});
+
+it.each([
+  ['secret-assignment', '{"pass\\u0077ord":\n  "', ['word', 'word'].join('')],
+  ['secret-assignment', '{"my secret field": "', ['word', 'word'].join('')],
+  ['auth-header', '{"Co\\u006fkie": "', 'id=one'],
+  ['high-entropy', '{"value": "', ['\\u0030', '123456789', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].join('')],
+])('maps a decoded JSON field to its original %s value span', (ruleId, prefix, value) => {
+  expect(scan.scanSecrets(`${prefix}${value}"}`)).toMatchObject({
+    ok: true, value: expect.arrayContaining([{ ruleId, start: prefix.length, end: prefix.length + value.length }]),
+  });
 });
 
 it('accepts 64 KiB but refuses one more UTF-8 byte', () => {

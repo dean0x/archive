@@ -1,4 +1,4 @@
-import { err, ok } from '@internal/contract';
+import { err, ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { compileGitleaksRule, LINEAR_GITLEAKS_RULES, selectSecretSpan } from './rules.js';
 import type { GitleaksRule } from './rules.js';
@@ -111,51 +111,69 @@ function keyBlocks(text: string, hit: ReportHit): void {
   if (open !== undefined) hit('private-key', open.start, text.length);
 }
 
-function isJsonContainer(text: string): boolean {
-  const first = text.trimStart().charAt(0);
-  if (first !== '{' && first !== '[') return false;
-  try {
-    JSON.parse(text);
-    return true;
-  } catch {
-    return false;
+type Collect = (value: string, hit: ReportHit) => Result<void>;
+
+/** Map decoded UTF-16 offsets to the original JSON string. */
+function scanLiteral(text: string, start: number, end: number, value: string, hit: ReportHit, collect: Collect): Result<void> {
+  if (value.length === end - start) {
+    if (value.toLowerCase().includes('-----begin ')) {
+      keyBlocks(value, (id, from, to) => hit(id, start + from, start + to));
+    }
+    return ok(undefined);
   }
+  const offsets = new Uint32Array(value.length + 1);
+  let raw = start;
+  offsets[0] = raw;
+  for (let i = 1; i < offsets.length; i += 1) {
+    if (text[raw] !== '\\') raw += 1;
+    else raw += text[raw + 1] === 'u' ? 6 : 2;
+    offsets[i] = raw;
+  }
+  if (raw !== end) return err('INTERNAL');
+  return collect(value, (id, from, to) => {
+    const rawStart = offsets[from];
+    const rawEnd = offsets[to];
+    if (rawStart !== undefined && rawEnd !== undefined) hit(id, rawStart, rawEnd);
+  });
 }
 
-function jsonSpans(
-  text: string, hit: ReportHit, collect: (value: string, hit: ReportHit) => Result<void>,
-): Result<void> {
-  // These literals come from a validated JSON container. Map decoded UTF-16 offsets to their raw spans.
-  for (const match of text.matchAll(/"(?:[^"\\]|\\[\s\S])*"/g)) {
+function fieldRule(key: string, value: string): string | undefined {
+  if (/^(?:proxy-authorization|authorization|x-api-key|set-cookie|cookie)$/.test(key)) return 'auth-header';
+  if (value.length >= 8 && ASSIGNMENT_NAMES.some(word => key.includes(word))) return 'secret-assignment';
+  if (/^[a-z\d+/_-]{32,}={0,2}$/i.test(value) && entropy(value, 0, value.length) > MIN_ENTROPY) return 'high-entropy';
+  return undefined;
+}
+
+function jsonSpans(text: string, hit: ReportHit, collect: Collect): Result<void> {
+  // Keep the decoded key and its value together. Both can contain escapes.
+  const separator = /\s*:\s*(?=")/y;
+  let key = '';
+  let valueAt = -1;
+  // The window can end inside the last field. Consume that suffix once.
+  for (const match of text.matchAll(/"(?:[^"\\]|\\[\s\S])*("|\\?$)/g)) {
     const literal = match[0];
     const start = match.index + 1;
-    if (!literal.includes('\\')) {
-      if (literal.toLowerCase().includes('-----begin ')) {
-        keyBlocks(literal.slice(1, -1), (id, from, to) => hit(id, start + from, start + to));
+    if (match[1] !== '"') {
+      if (match.index === valueAt) {
+        const rule = fieldRule(key, text.slice(start));
+        if (rule !== undefined) hit(rule, start, text.length);
       }
-      continue;
+      break;
     }
-    let decoded: unknown;
-    try {
-      decoded = JSON.parse(literal);
-    } catch {
-      return err('INTERNAL');
+    const end = match.index + literal.length - 1;
+    const decoded = literal.includes('\\') ? parseJson(literal) : ok(literal.slice(1, -1));
+    if (!decoded.ok || typeof decoded.value !== 'string') continue;
+    const value = decoded.value;
+    if (match.index === valueAt) {
+      const rule = fieldRule(key, value);
+      if (rule !== undefined) hit(rule, start, end);
     }
-    if (typeof decoded !== 'string') return err('INTERNAL');
-    const offsets = new Uint32Array(decoded.length + 1);
-    let raw = start;
-    offsets[0] = raw;
-    for (let i = 1; i < offsets.length; i += 1) {
-      if (text[raw] !== '\\') raw += 1;
-      else raw += text[raw + 1] === 'u' ? 6 : 2;
-      offsets[i] = raw;
+    separator.lastIndex = end + 1;
+    if (separator.test(text)) {
+      key = value.toLowerCase();
+      valueAt = separator.lastIndex;
     }
-    if (raw !== match.index + literal.length - 1) return err('INTERNAL');
-    const result = collect(decoded, (id, from, to) => {
-      const rawStart = offsets[from];
-      const rawEnd = offsets[to];
-      if (rawStart !== undefined && rawEnd !== undefined) hit(id, rawStart, rawEnd);
-    });
+    const result = scanLiteral(text, start, end, value, hit, collect);
     if (!result.ok) return result;
   }
   return ok(undefined);
@@ -167,6 +185,7 @@ function valueSpan(text: string, offset: number, wholeLine = false): readonly [n
   const quoted = quote === '"' || quote === "'" || quote === '`';
   const start = quoted ? offset + 1 : offset;
   let end = start;
+  let innerQuote = '';
   for (; end < text.length; end += 1) {
     const char = text.charAt(end);
     if (char === '\r' || char === '\n') break;
@@ -175,7 +194,17 @@ function valueSpan(text: string, offset: number, wholeLine = false): readonly [n
       if (end + 1 < text.length) end += 1;
       continue;
     }
-    if (quoted ? char === quote : (wholeLine ? /["'`]/ : /[\s"'`{},;]/).test(char)) break;
+    if (quoted) {
+      if (char === quote) break;
+    } else if (!wholeLine) {
+      if (/[\s"'`{},;]/.test(char)) break;
+    } else if (innerQuote) {
+      if (char === innerQuote) innerQuote = '';
+    } else if (/["'`]/.test(char)) {
+      // A header can contain quoted fields inside an outer JSON or shell string.
+      if (!/[= \t]/.test(text.charAt(end - 1)) || /[,}\]]/.test(text.charAt(end + 1))) break;
+      innerQuote = char;
+    }
   }
   if (wholeLine && !quoted) {
     for (; end > start && /[ \t]/.test(text.charAt(end - 1)); end -= 1) { /* Keep trailing space. */ }
@@ -236,7 +265,7 @@ function urls(text: string, hit: ReportHit): void {
     const start = schemeEnd.lastIndex;
     let at = -1;
     let end = start;
-    for (; end < text.length && !/[\s/?#"'`<>\\]/.test(text.charAt(end)); end += 1) {
+    for (; end < text.length && !/[\s/?#"`<>\\]/.test(text.charAt(end)); end += 1) {
       if (text[end] === '@') at = end;
     }
     if (at > start && at + 1 < end) hit('url-userinfo', start, at);
@@ -287,9 +316,10 @@ export function createSpanFinder(extra: readonly GitleaksRule[] = []): Result<Sp
   return ok(text => {
     if (text.length > MAX_WINDOW_LENGTH) return err('INPUT_TOO_LARGE');
     const lower = text.toLowerCase();
-    const compactJson = (lower.includes('-----begin ') || text.includes('\\')) && isJsonContainer(text);
+    const hasFields = text.includes('"') && /^\s*[\[{]/.test(text);
+    const compactJson = hasFields && parseJson(text).ok;
     const hits: SecretHit[] = [];
-    const seen = compactJson ? new Set<string>() : undefined;
+    const seen = hasFields ? new Set<string>() : undefined;
     let markerEnds: Uint32Array | undefined;
     for (const match of text.matchAll(MARKER)) {
       markerEnds ??= new Uint32Array(text.length);
@@ -307,7 +337,7 @@ export function createSpanFinder(extra: readonly GitleaksRule[] = []): Result<Sp
     };
     const result = collect(text, lower, hit, compactJson);
     if (!result.ok) return result;
-    if (compactJson) {
+    if (hasFields) {
       const fields = jsonSpans(text, hit, (value, report) => collect(value, value.toLowerCase(), report, false));
       if (!fields.ok) return fields;
     }
