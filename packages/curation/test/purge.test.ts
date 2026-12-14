@@ -1191,3 +1191,150 @@ describe('the forget participant', () => {
     expect(typed.prepare(project.project, [sid(S1)])).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
   });
 });
+
+// ---- the caller order of the contract ----
+
+/** A participant of another package. It records each call in the shared log and answers from a script. */
+function scriptedParticipant(name: string, log: string[], prepared: Result<{ token: string }>): ForgetParticipant {
+  return {
+    prepare: () => {
+      log.push(`prepare:${name}:${prepared.ok ? 'ok' : prepared.error.code}`);
+      return prepared;
+    },
+    complete: (_p, token, outcome) => {
+      log.push(`complete:${name}:${outcome.ok}`);
+      return prepared.ok && prepared.value.token === token ? ok(undefined) : err('NOT_FOUND');
+    },
+    match: () => ok({ hits: [], complete: true }),
+  };
+}
+
+/** The curation participant behind a recorder: the calls pass through and the log keeps their order. */
+function recordedParticipant(name: string, log: string[], inner: ForgetParticipant): ForgetParticipant {
+  return {
+    prepare: (p, sessionIds) => {
+      const result = inner.prepare(p, sessionIds);
+      log.push(`prepare:${name}:${result.ok ? 'ok' : result.error.code}`);
+      return result;
+    },
+    complete: (p, token, outcome) => {
+      log.push(`complete:${name}:${outcome.ok}`);
+      return inner.complete(p, token, outcome);
+    },
+    match: (p, regex, deadlineMs) => inner.match(p, regex, deadlineMs),
+  };
+}
+
+/**
+ * A scripted caller of the contract order: `prepare` of every participant, then the archive forget, then
+ * `complete` of every participant with the archive outcome. A failed `prepare` stops the caller before the
+ * archive forget. A failed archive forget still completes every participant, with `ok: false`.
+ */
+function forgetAsScriptedCaller(
+  env: Env, participants: readonly ForgetParticipant[], sessions: readonly number[], archiveForget: () => Result<void>,
+): Result<void> {
+  const prepared: { readonly participant: ForgetParticipant; readonly token: string }[] = [];
+  for (const participant of participants) {
+    const result = participant.prepare(env.project, sessions.map(sid));
+    if (!result.ok) return result;
+    prepared.push({ participant, token: result.value.token });
+  }
+  const archived = archiveForget();
+  let completion: Result<void> = ok(undefined);
+  for (const { participant, token } of prepared) {
+    const done = participant.complete(env.project, token, { ok: archived.ok });
+    if (!done.ok && completion.ok) completion = done;
+  }
+  return archived.ok ? completion : archived;
+}
+
+describe('the forget caller order', () => {
+  const FAKE_TOKEN = 'token-fake-0000000000';
+
+  // TP-89, TP-90
+  it('prepares every participant, then runs the archive forget, then completes every participant with its own token', () => {
+    const env = setup();
+    seedWorld(env);
+    const log: string[] = [];
+    const participants = [
+      scriptedParticipant('other', log, ok({ token: FAKE_TOKEN })),
+      recordedParticipant('curation', log, createForgetParticipant(participantOptions())),
+    ];
+
+    const result = forgetAsScriptedCaller(env, participants, [S1], () => {
+      log.push('archive');
+      tombstone(env, 1, S1);
+      return ok(undefined);
+    });
+
+    expect(result).toEqual(ok(undefined));
+    expect(log).toEqual([
+      'prepare:other:ok', 'prepare:curation:ok', 'archive', 'complete:other:true', 'complete:curation:true',
+    ]);
+    expect(pending(env)).toEqual([]);
+    expect(count(env, 'items')).toBe(1);
+  });
+
+  // TP-90
+  it('stops at the first failed prepare: the later participants are not asked and the archive forget never runs', () => {
+    const env = setup();
+    seedWorld(env);
+    const log: string[] = [];
+    const participants = [
+      scriptedParticipant('other', log, err('LOCK_BUSY')),
+      recordedParticipant('curation', log, createForgetParticipant(participantOptions())),
+    ];
+
+    const result = forgetAsScriptedCaller(env, participants, [S1], () => {
+      log.push('archive');
+      return ok(undefined);
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(log).toEqual(['prepare:other:LOCK_BUSY']);
+    expect(pending(env)).toEqual([]);
+  });
+
+  it('keeps the block of a participant that prepared before another prepare failed, and loses no data', () => {
+    const env = setup();
+    seedWorld(env);
+    const log: string[] = [];
+    const participants = [
+      recordedParticipant('curation', log, createForgetParticipant(participantOptions())),
+      scriptedParticipant('other', log, err('LOCK_BUSY')),
+    ];
+
+    const result = forgetAsScriptedCaller(env, participants, [S1], () => {
+      log.push('archive');
+      return ok(undefined);
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(log).toEqual(['prepare:curation:ok', 'prepare:other:LOCK_BUSY']);
+    expect(pending(env)).toEqual([{ token: TOKEN_A, session_id: sid(S1), confirmed: 0 }]);
+    expect(count(env, 'items')).toBe(3);
+  });
+
+  // TP-91
+  it('completes every participant with ok false after a failed archive forget, and the participant keeps its block', () => {
+    const env = setup();
+    seedWorld(env);
+    const log: string[] = [];
+    const participants = [
+      recordedParticipant('curation', log, createForgetParticipant(participantOptions())),
+      scriptedParticipant('other', log, ok({ token: FAKE_TOKEN })),
+    ];
+
+    const result = forgetAsScriptedCaller(env, participants, [S1], () => {
+      log.push('archive');
+      return err('LOCK_BUSY');
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(log).toEqual([
+      'prepare:curation:ok', 'prepare:other:ok', 'archive', 'complete:curation:false', 'complete:other:false',
+    ]);
+    expect(pending(env)).toEqual([{ token: TOKEN_A, session_id: sid(S1), confirmed: 0 }]);
+    expect(count(env, 'items')).toBe(3);
+  });
+});
