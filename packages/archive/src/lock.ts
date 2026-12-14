@@ -1,0 +1,117 @@
+import { realpathSync } from 'node:fs';
+import type { BigIntStats } from 'node:fs';
+import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
+import { NAMES, err, ok } from '@internal/contract';
+import type { ProjectRef, Result } from '@internal/contract';
+import { Deadline, MAINTENANCE_HOLD_MS } from './deadline.js';
+import { createPrivate, inspectPrivate } from './fsx.js';
+import { archivePath, checkCommonDirFile, checkWriterFiles, guardPath } from './guards.js';
+import { recheckProject } from './project.js';
+import { exclusiveTransaction } from './sqlite.js';
+
+const heldPaths = new Set<string>();
+const MAX_WAIT_MS = 0x7fffffff;
+
+export interface LockOptions {
+  readonly clock?: () => number;
+  readonly beforeBegin?: () => void;
+}
+
+function emptyLock(path: string, create: boolean): Result<BigIntStats | undefined> {
+  let stat = inspectPrivate(path, 'file');
+  if (stat.ok && stat.value === undefined && create) {
+    const made = createPrivate(path, '');
+    if (!made.ok && made.error.code !== 'CONCURRENT_CHANGE') return made;
+    stat = inspectPrivate(path, 'file');
+    if (stat.ok && stat.value === undefined) return err('NOT_ACTIVE');
+  }
+  return stat.ok && stat.value !== undefined && stat.value.size !== 0n ? err('UNTRUSTED_FILE') : stat;
+}
+
+function withEmptyLock<T>(
+  path: string, waitMs: number, create: boolean, fn: () => Result<T>, beforeBegin?: () => void,
+): Result<T> {
+  if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS) return err('BAD_INPUT');
+  if (heldPaths.has(path)) return err('LOCK_BUSY');
+  const file = emptyLock(path, create);
+  if (!file.ok) return file;
+  if (file.value === undefined) return err('NOT_FOUND');
+  heldPaths.add(path);
+  try {
+    return exclusiveTransaction(path, file.value, waitMs, () => {
+      try { return fn(); } catch { return err('INTERNAL'); }
+    }, beforeBegin);
+  } finally {
+    heldPaths.delete(path);
+  }
+}
+
+function projectLockPath(p: ProjectRef, name: string): Result<string> {
+  const active = recheckProject(p);
+  if (!active.ok) return active;
+  const files = checkWriterFiles(p);
+  if (!files.ok) return files;
+  for (const suffix of ['', NAMES.journalSuffix, NAMES.walSuffix, NAMES.shmSuffix]) {
+    const safe = guardPath(p, archivePath(name + suffix), 'write');
+    if (!safe.ok) return safe;
+  }
+  return ok(join(p.root, archivePath(name)));
+}
+
+function underProjectLock<T>(
+  p: ProjectRef, name: string, waitMs: number, create: boolean, fn: () => Result<T>, beforeBegin?: () => void,
+): Result<T> {
+  const path = projectLockPath(p, name);
+  if (!path.ok) return path;
+  return withEmptyLock(path.value, waitMs, create, () => {
+    if (!recheckProject(p).ok) return err('NOT_ACTIVE');
+    const files = checkWriterFiles(p);
+    return files.ok ? fn() : files;
+  }, beforeBegin);
+}
+
+export function withLock<T>(
+  p: ProjectRef, waitMs: number, deadlineMs: number, fn: (deadline: Deadline) => Result<T>, options?: LockOptions,
+): Result<T> {
+  if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 0 || deadlineMs > MAINTENANCE_HOLD_MS) return err('BAD_INPUT');
+  return underProjectLock(p, NAMES.lock, waitMs, true, () => {
+    const deadline = Deadline.start(deadlineMs, options?.clock);
+    return deadline.ok ? fn(deadline.value) : deadline;
+  }, options?.beforeBegin);
+}
+
+export function withMaintLock<T>(p: ProjectRef, fn: () => Result<T>): Result<T> {
+  return underProjectLock(p, NAMES.maintenanceLock, 0, true, fn);
+}
+
+export function lockState(p: ProjectRef): Result<'held' | 'free'> {
+  const state = underProjectLock(p, NAMES.lock, 0, false, () => ok('free' as const));
+  if (state.ok) return state;
+  if (state.error.code === 'LOCK_BUSY') return ok('held');
+  return state.error.code === 'NOT_FOUND' ? ok('free') : state;
+}
+
+export function withFileLock<T>(path: string, waitMs: number, fn: () => Result<T>): Result<T> {
+  if (!isAbsolute(path) || normalize(path) !== path) return err('UNTRUSTED_FILE');
+  const dir = dirname(path);
+  const name = basename(path);
+  try {
+    if (realpathSync(dir) !== dir) return err('UNTRUSTED_FILE');
+  } catch {
+    return err('UNTRUSTED_FILE');
+  }
+  if (name === NAMES.gitInstallLock && basename(dir) === NAMES.gitDir) {
+    const file = checkCommonDirFile({ root: dirname(dir), commonDir: dir }, name);
+    if (!file.ok) return file;
+  } else if (name === NAMES.nonGitInstallLock) {
+    const file = guardPath({ root: dir }, name, 'write');
+    if (!file.ok) return file;
+  } else {
+    return err('UNTRUSTED_FILE');
+  }
+  for (const suffix of [NAMES.journalSuffix, NAMES.walSuffix, NAMES.shmSuffix]) {
+    const file = inspectPrivate(path + suffix, 'file');
+    if (!file.ok) return file;
+  }
+  return withEmptyLock(path, waitMs, true, fn);
+}

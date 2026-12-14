@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 interface ChildExit {
   readonly stdout: string;
@@ -47,4 +47,30 @@ export function spawnWithStdin(file: string, args: readonly string[], options: S
     stdout: result.stdout ?? '',
     stderr: result.stderr ?? '',
   });
+}
+
+export interface ReadyChild {
+  readonly ready: Promise<boolean>;
+  readonly exit: Promise<number | null>;
+}
+
+export function spawnReadyChild(file: string, args: readonly string[], readyLine: string, cwd: string): ReadyChild {
+  const child = spawn(file, args, {
+    cwd, shell: false, stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000, killSignal: 'SIGKILL',
+  });
+  const ready = new Promise<boolean>(resolve => {
+    let prefix = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (prefix.length >= readyLine.length) return;
+      prefix += chunk.subarray(0, readyLine.length - prefix.length).toString('utf8');
+      if (prefix.length === readyLine.length) resolve(prefix === readyLine);
+    });
+    child.once('error', () => resolve(false));
+    child.once('close', () => resolve(false));
+  });
+  const exit = new Promise<number | null>(resolve => {
+    child.once('close', resolve);
+    child.once('error', () => resolve(null));
+  });
+  return { ready, exit };
 }

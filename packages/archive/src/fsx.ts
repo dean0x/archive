@@ -47,7 +47,7 @@ export function inspectPrivate(path: string, kind?: PathKind, stat?: PathStat): 
   return isPrivate(current.value, kind) ? current : err('UNTRUSTED_FILE');
 }
 
-export function sameFile(a: BigIntStats | undefined, b: BigIntStats | undefined): Result<boolean> {
+export function sameFile(a: BigIntStats | undefined, b: BigIntStats | undefined) {
   if (a === undefined || b === undefined) return ok(a === b);
   return ok(a.dev === b.dev && a.ino === b.ino);
 }
@@ -255,6 +255,46 @@ export function listPrivateDir(path: string, maxEntries: number): Result<readonl
     } finally {
       dir.closeSync();
     }
+  } catch {
+    return err('IO_ERROR');
+  }
+}
+
+export function descriptorStat(fd: number): Result<BigIntStats> {
+  try {
+    return ok(fstatSync(fd, { bigint: true }));
+  } catch (cause) {
+    return errorCode(cause) === 'EBADF' ? err('NOT_FOUND') : err('IO_ERROR');
+  }
+}
+
+// Node does not expose SQLite's file descriptor. List open descriptors on supported hosts.
+export function openFileDescriptors(): Result<ReadonlyMap<number, BigIntStats>> {
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return err('IO_ERROR');
+  const path = process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd';
+  const limit = 4_096;
+  try {
+    const dir = opendirSync(path);
+    const ids: number[] = [];
+    try {
+      for (let index = 0; index <= limit; index += 1) {
+        const entry = dir.readSync();
+        if (entry === null) break;
+        if (index === limit || !/^\d{1,10}$/.test(entry.name)) return err('IO_ERROR');
+        const fd = Number(entry.name);
+        if (fd > 0x7fffffff) return err('IO_ERROR');
+        ids.push(fd);
+      }
+    } finally {
+      dir.closeSync();
+    }
+    const files = new Map<number, BigIntStats>();
+    for (const fd of ids) {
+      const stat = descriptorStat(fd);
+      if (stat.ok && stat.value.isFile()) files.set(fd, stat.value);
+      if (!stat.ok && stat.error.code !== 'NOT_FOUND') return stat;
+    }
+    return ok(files);
   } catch {
     return err('IO_ERROR');
   }
