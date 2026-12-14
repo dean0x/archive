@@ -1,4 +1,4 @@
-import { err, ok, parseSessionId } from '@internal/contract';
+import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { SessionId } from '@internal/contract';
 import { curationErr } from './errors.js';
 import type { ShellResult } from './errors.js';
@@ -66,7 +66,7 @@ export function planDeletions(
 
 /** The path of a promoted skill, relative to the project root. The slug comes from the promotion record. */
 export function skillPathOf(slug: string | undefined): string {
-  return slug === undefined ? '' : `.claude/skills/${slug}/SKILL.md`;
+  return slug === undefined ? '' : `${NAMES.claudeDir}/${NAMES.claudeSkillsDir}/${slug}/SKILL.md`;
 }
 
 export function sourceIdsText(sessions: readonly string[]): string {

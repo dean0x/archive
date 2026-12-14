@@ -24,7 +24,7 @@ export const STORE_FILE = 'curation.db';
 const PRIVATE_UMASK = 0o077;
 const MAX_BUSY_MS = 600_000;
 const STORE_DIR = join(NAMES.dataDir, NAMES.curationDir);
-const SIDECARS = ['-wal', '-shm', '-journal'] as const;
+const SIDECARS = [NAMES.walSuffix, NAMES.shmSuffix, NAMES.journalSuffix] as const;
 
 // STRICT tables with cheap CHECK limits. Retained history and graveyard copies own their source rows,
 // so deleting an item never removes the source links of a copy that still holds its text.
@@ -294,7 +294,7 @@ function guardStore(p: ProjectRef, guard: StoreArchive, mode: 'read' | 'write'):
     const leaf = inspectLeaf(join(p.root, rel), 'file');
     if (!leaf.ok) return leaf;
     if (suffix === '') db = leaf.value;
-    else if (suffix === '-journal') journal = leaf.value !== undefined;
+    else if (suffix === NAMES.journalSuffix) journal = leaf.value !== undefined;
     else walOrShm = walOrShm || leaf.value !== undefined;
   }
   return ok({ dirExists: true, db, walOrShm, journal });
