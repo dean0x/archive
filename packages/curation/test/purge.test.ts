@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, Citation, SessionId } from '@internal/contract';
@@ -14,10 +14,12 @@ import type { ClaimGrant } from '../src/shell/claims.js';
 import { closeStore, createStore, openStore, openStoreReadOnly } from '../src/shell/db.js';
 import type { Store, StoreOptions } from '../src/shell/db.js';
 import { archive } from '../src/shell/ports.js';
+import { matchCopies } from '../src/shell/match.js';
+import type { MatchDeps } from '../src/shell/match.js';
 import { completeForget, drainDeletions, failClosedChildren, prepareForget } from '../src/shell/purge.js';
 import type { ChildControl, PurgeArchive, PurgeDeps } from '../src/shell/purge.js';
 import { purgeItems, purgeSessions, settlePurgeDebt } from '../src/shell/purge-tx.js';
-import type { PurgeEnv, StagePort } from '../src/shell/purge-tx.js';
+import type { PurgeEnv, StagePort, StageText } from '../src/shell/purge-tx.js';
 import { commitPlan, readActiveIndex, readSnapshot, verifyGuard } from '../src/shell/store.js';
 import type { ClaimInfo, CommitPlan, ItemWrite } from '../src/shell/store.js';
 import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
@@ -907,5 +909,171 @@ describe('the deletion drain', () => {
 
     expect(pending(env)).toEqual([]);
     expect(count(env, 'items')).toBe(1);
+  });
+});
+
+// ---- match ----
+
+const HERE = new URL('./fixtures/', import.meta.url);
+
+function stagesOf(...texts: readonly StageText[]): StagePort {
+  return { cleanup: () => ok(undefined), readText: () => ok(texts) };
+}
+
+function matchDeps(over: Partial<MatchDeps> = {}): MatchDeps {
+  return { archive, stages: stagesOf(), ...over };
+}
+
+function seedCopies(env: Env): void {
+  commit(env, { items: [put('live', MARKER, [S1]), put('plain', KEEP, [S3])] });
+  raw(env, db => {
+    const history = db.prepare(`INSERT INTO history (item_id, version, type, title, line, body, why, saved_ms)
+      VALUES (?, 1, 'lesson', ?, 'Line', ?, 'Why', ?)`);
+    history.run(itemId('histo'), 'Old title', `Old body ${MARKER}`, T0);
+    const grave = db.prepare(`INSERT INTO graveyard (item_id, type, title, line, body, why, reason, removed_ms)
+      VALUES (?, 'lesson', ?, 'Line', 'Body', 'Why', ?, ?)`);
+    grave.run(itemId('grave'), 'Buried title', `Reason ${MARKER}`, T0);
+  });
+}
+
+function hitIds(result: ShellResult<{ readonly hits: readonly { readonly itemId: string }[]; readonly complete: boolean }>) {
+  const value = good(result);
+  return { ids: value.hits.map(hit => hit.itemId), complete: value.complete };
+}
+
+describe('match', () => {
+  // TP-106
+  it('pages item, history, graveyard and stage text and returns item ids only', () => {
+    const env = setup();
+    seedCopies(env);
+    const stages = stagesOf({ itemId: itemId('staged'), text: `staged copy ${MARKER}` }, { itemId: itemId('other'), text: 'nothing' });
+
+    const result = matchCopies(env.project, new RegExp(MARKER), 5_000, matchDeps({ stages }));
+
+    expect(hitIds(result)).toEqual({
+      ids: [itemId('grave'), itemId('histo'), itemId('live'), itemId('staged')], complete: true,
+    });
+    expect(good(result).hits.every(hit => Object.keys(hit).join() === 'itemId')).toBe(true);
+  });
+
+  // TP-106
+  it('reads every page of a table under the one deadline', () => {
+    const env = setup();
+    raw(env, db => {
+      const history = db.prepare(`INSERT INTO history (item_id, version, type, title, line, body, why, saved_ms)
+        VALUES (?, 1, 'lesson', 'T', 'L', ?, 'W', ?)`);
+      for (let index = 0; index < 250; index += 1) {
+        history.run(itemId(`row-${String(index).padStart(3, '0')}`), index === 249 ? `tail ${MARKER}` : 'noise', T0);
+      }
+    });
+
+    expect(hitIds(matchCopies(env.project, new RegExp(MARKER), 5_000, matchDeps())))
+      .toEqual({ ids: [itemId('row-249')], complete: true });
+  });
+
+  it('matches any text field and keeps a regex flag such as case folding', () => {
+    const env = setup();
+    seedCopies(env);
+
+    expect(hitIds(matchCopies(env.project, new RegExp(MARKER.toUpperCase(), 'gi'), 5_000, matchDeps())).ids)
+      .toEqual([itemId('grave'), itemId('histo'), itemId('live')]);
+    expect(hitIds(matchCopies(env.project, /Reason zq/, 5_000, matchDeps())).ids).toEqual([itemId('grave')]);
+  });
+
+  it('scans while the identity is disabled and a purge is pending', () => {
+    const env = setup();
+    seedCopies(env);
+    raw(env, db => { db.exec('UPDATE identity SET enabled = 0'); });
+    good(prepareForget(env.store, depsOf(), [sid(S1)]));
+
+    expect(hitIds(matchCopies(env.project, new RegExp(MARKER), 5_000, matchDeps())).complete).toBe(true);
+  });
+
+  it('never scans or changes a published skill', () => {
+    const env = setup();
+    seedCopies(env);
+    const skill = join(env.root, '.claude', 'skills', 'my-skill', 'SKILL.md');
+    mkdirSync(join(env.root, '.claude', 'skills', 'my-skill'), { recursive: true });
+    writeFileSync(skill, `skill text ${MARKER}`);
+
+    const result = hitIds(matchCopies(env.project, new RegExp(MARKER), 5_000, matchDeps()));
+    good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+    expect(result.ids).toEqual([itemId('grave'), itemId('histo'), itemId('live')]);
+    expect(readFileSync(skill, 'utf8')).toBe(`skill text ${MARKER}`);
+  });
+
+  it('reports a project without a store as clean, because it holds no text', () => {
+    const project = createTestProject();
+
+    expect(hitIds(matchCopies(project.project, /anything/, 5_000, matchDeps()))).toEqual({ ids: [], complete: true });
+  });
+
+  // TP-107
+  it('reports incomplete for a bad regex or a bad deadline, and never clean', () => {
+    const env = setup();
+    seedCopies(env);
+
+    for (const regex of ['zq', { source: 'zq' }, null, new RegExp('x'.repeat(2_000))]) {
+      expect(hitIds(matchCopies(env.project, regex as RegExp, 5_000, matchDeps()))).toEqual({ ids: [], complete: false });
+    }
+    for (const budget of [0, -5, Number.NaN, Number.POSITIVE_INFINITY, '5000']) {
+      expect(hitIds(matchCopies(env.project, new RegExp(MARKER), budget as number, matchDeps()))).toEqual({ ids: [], complete: false });
+    }
+  });
+
+  // TP-107
+  it('reports incomplete when a path guard fails or the store is refused', () => {
+    const env = setup();
+    seedCopies(env);
+    const refused = { ...archive, guardPath: () => err('UNTRUSTED_FILE') } as const;
+
+    expect(hitIds(matchCopies(env.project, new RegExp(MARKER), 5_000, matchDeps({ archive: refused }))))
+      .toEqual({ ids: [], complete: false });
+    closeStore(env.store);
+    writeFileSync(env.dbPath, Buffer.from('not a database'), { mode: 0o600 });
+    expect(hitIds(matchCopies(env.project, new RegExp(MARKER), 5_000, matchDeps()))).toEqual({ ids: [], complete: false });
+  });
+
+  // TP-107
+  it('reports incomplete when the stage text cannot be read', () => {
+    const env = setup();
+    seedCopies(env);
+    const stages: StagePort = { cleanup: () => ok(undefined), readText: () => err('UNTRUSTED_FILE') };
+
+    expect(hitIds(matchCopies(env.project, new RegExp(MARKER), 5_000, matchDeps({ stages }))))
+      .toEqual({ ids: [itemId('grave'), itemId('histo'), itemId('live')], complete: false });
+  });
+
+  // TP-107
+  it('reports incomplete when the worker errors, answers wrongly or dies', () => {
+    const env = setup();
+    seedCopies(env);
+
+    for (const name of ['match-worker-error.mjs', 'match-worker-garbage.mjs', 'match-worker-silent.mjs']) {
+      const workerUrl = new URL(name, HERE);
+      expect(hitIds(matchCopies(env.project, new RegExp(MARKER), 400, matchDeps({ workerUrl }))))
+        .toEqual({ ids: [], complete: false });
+    }
+  });
+
+  // TP-107
+  it('stops a catastrophic regex at the deadline and reports incomplete', () => {
+    const env = setup();
+    commit(env, { items: [put('slow', 'x', [S1], { fields: { ...fieldsOf('slow', 'x'), title: `${'a'.repeat(40)}!` } })] });
+    const started = performance.now();
+
+    const result = hitIds(matchCopies(env.project, /^(a+)+$/, 300, matchDeps()));
+
+    expect(result).toEqual({ ids: [], complete: false });
+    expect(performance.now() - started).toBeLessThan(3_000);
+  });
+
+  // TP-107
+  it('reports incomplete when the deadline is too short for the worker to answer', () => {
+    const env = setup();
+    seedCopies(env);
+
+    expect(hitIds(matchCopies(env.project, new RegExp(MARKER), 1, matchDeps())).complete).toBe(false);
   });
 });
