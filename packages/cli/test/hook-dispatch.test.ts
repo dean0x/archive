@@ -1,12 +1,13 @@
-import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { NAMES } from '@internal/contract';
-import { expect, it } from 'vitest';
+import { HOOK_EVENTS, NAMES } from '@internal/contract';
+import { beforeAll, expect, it } from 'vitest';
 import { initializedRoot, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { STDIN_MAX_BYTES } from '../src/stdin.js';
+import { buildFixtureHook, runFixtureHook } from './fixtures/hook-process.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const payload = JSON.stringify({ hook_event_name: 'Stop', session_id: PROJECT_ID });
@@ -40,10 +41,35 @@ it('exits zero for an invalid hook event', () => {
   expect(run(['hook', 'unknown'], payload)).toMatchObject(clean);
 });
 
-it('produces no output or log for an internal hook', () => {
+let fixtureBin: string;
+beforeAll(async () => { fixtureBin = await buildFixtureHook(); });
+
+it.each(HOOK_EVENTS)('takes no action for an internal %s hook', event => {
   const root = initializedRoot();
-  expect(run(['hook', 'Stop'], 'not JSON', root, '1')).toMatchObject(clean);
-  expect(existsSync(errorLog(root))).toBe(false);
+  const input = JSON.stringify({ hook_event_name: event, session_id: PROJECT_ID, agent_id: null });
+  expect(run(['hook', event], input, root, '1')).toMatchObject(clean);
+  expect(runFixtureHook(fixtureBin, root, event, 'compose', '1')).toMatchObject(clean);
+  expect(existsSync(join(root, 'fixture-handlers'))).toBe(false);
+  expect(readdirSync(join(root, NAMES.dataDir, NAMES.archiveDir))).toEqual([]);
+});
+
+it('exits zero with no stdout and a fixed log line when a handler throws', () => {
+  const root = initializedRoot();
+  const curation = join(root, NAMES.dataDir, NAMES.curationDir);
+  mkdirSync(curation, { mode: 0o700 });
+  expect(runFixtureHook(fixtureBin, root, 'SessionStart', 'throw')).toMatchObject(clean);
+  expect(readFileSync(join(curation, NAMES.errorLog), 'utf8')).toBe(
+    `${JSON.stringify({ code: 'INTERNAL', sessionId: PROJECT_ID })}\n`,
+  );
+  expect(readFileSync(join(root, 'fixture-handlers'), 'utf8')).toBe(`${NAMES.archiveDir}\n${NAMES.curationDir}\n`);
+});
+
+it('lets the watchdog exit zero after archive runs and curation hangs', () => {
+  const root = initializedRoot();
+  const start = performance.now();
+  expect(runFixtureHook(fixtureBin, root, 'SessionStart', 'hang')).toMatchObject(clean);
+  expect(performance.now() - start).toBeLessThan(750);
+  expect(readFileSync(join(root, 'fixture-handlers'), 'utf8')).toBe(`${NAMES.archiveDir}\n${NAMES.curationDir}\n`);
 });
 
 it.each([

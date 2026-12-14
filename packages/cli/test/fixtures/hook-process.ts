@@ -1,0 +1,36 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { NAMES } from '@internal/contract';
+import type { HookEvent } from '@internal/contract';
+import { build } from 'esbuild';
+import { PROJECT_ID } from '../../../../tests/helpers/archive-project.js';
+import { spawnWithStdin } from '../../../../tests/helpers/spawn.js';
+
+export async function buildFixtureHook(): Promise<string> {
+  const bin = join(homedir(), 'fixture-hook.mjs');
+  const registry = fileURLToPath(new URL('./hook-registry.ts', import.meta.url));
+  await build({
+    entryPoints: [fileURLToPath(new URL('../../src/bin.ts', import.meta.url))],
+    outfile: bin,
+    bundle: true,
+    platform: 'node',
+    target: 'node22',
+    format: 'esm',
+    conditions: ['types'],
+    plugins: [{
+      name: 'fixture-registry',
+      setup(plugin) {
+        plugin.onResolve({ filter: /^\.\/registry\.js$/ }, () => ({ path: registry }));
+      },
+    }],
+  });
+  return bin;
+}
+
+export function runFixtureHook(bin: string, root: string, event: HookEvent, mode: 'compose' | 'throw' | 'hang', internal?: string) {
+  return spawnWithStdin(process.execPath, ['--no-experimental-sqlite', bin, 'hook', event], {
+    input: JSON.stringify({ hook_event_name: event, session_id: PROJECT_ID, agent_id: null }),
+    env: { ...process.env, [NAMES.claudeProjectDirEnv]: root, [NAMES.internalEnv]: internal, QA_HOOK_MODE: mode },
+  });
+}
