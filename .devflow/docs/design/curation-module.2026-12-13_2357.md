@@ -487,3 +487,25 @@ Test plan additions (PR 1):
 
 - [ ] TP-172 (AC-19) A new store has last_review_ms null and review_due false in the budgets table, and the schema check refuses a store without them — method:ci [files: packages/curation/test/db.test.ts]
 - [ ] TP-173 (AC-19) Setting review_due and last_review_ms raises the store revision and a failed transaction leaves both unchanged — method:ci [files: packages/curation/test/db.test.ts]
+
+## Amendment J-1: rollback-journal store (2026-12-14)
+
+The Orchestrator chose option A on 2026-12-14, under the plan rule "if a required safe open cannot be shown, change the design". The plan text above is unchanged; its sha256 before this amendment starts with a9fa6b74. Where this amendment and the text above differ, this amendment wins.
+
+**Probe result (Step 1 SQLite probe, Node 22.22.3 with SQLite 3.51.3 and Node 24.8.0 with SQLite 3.53.4).** The first read of a closed WAL store creates `-wal` and `-shm`, and both files stay after close. The main file bytes do not change. `immutable=1` leaves no sidecars but misses a committed row that is still in the WAL. Exclusive locking modes fail (SQLite code 3850) or leave sidecars. `unix-none` does not protect a live reader from a truncating checkpoint. `DatabaseSync` follows a symlink even with `noFollow`. Thus no safe cold read-only WAL open exists. The archive index files already use rollback-journal mode for the same reason (contract 5.4).
+
+**Changed text:**
+- **AC-1:** Replace "WAL" with rollback-journal mode (`journal_mode=DELETE`). Set it only at exclusive creation and verify it on every later open. A `-wal` or `-shm` file next to the store is foreign: refuse it unchanged. A read-only open creates no file and changes no byte. A hot `-journal` makes a read-only open refuse with a safe code.
+- **AC-10:** Replace "checkpoint debt" with "purge debt". The delete transaction sets purge debt. Clear it only after the commit, a check that no `-journal` file remains, and guarded stage cleanup. Report `purge incomplete` until all three succeed. `secure_delete=ON` zeroes freed pages in the main file.
+- **Step 4:** Replace the WAL lines: set rollback-journal mode only during exclusive creation; a cold read-only open must create or change no file; remove the `wal_checkpoint(TRUNCATE)` retry. A writer that finds purge debt retries the journal check and guarded stage cleanup before it proceeds.
+- **Step 6:** Replace "verified truncating WAL checkpoint" with "no remaining `-journal` file". A held reader makes the delete transaction busy: keep the block, delete nothing, and retry later.
+- **Concurrency:** A reader and a writer wait for each other during a commit. Writes are rare. The loader uses only its remaining hook deadline and skips on busy (AC-16 is unchanged).
+
+**Changed test plan lines (also changed in the evidence file):**
+- TP-1 (AC-1) New store has rollback-journal mode and the required safety settings
+- TP-5 (AC-1) Cold read-only open verifies journal mode and identity and creates or changes no file
+- TP-99 (AC-10) Delete transaction records purge debt and a crash before cleanup keeps status purge incomplete
+- TP-100 (AC-10) A held reader makes the purge transaction busy, deletes nothing, keeps the block and permits a later retry
+- TP-101 (AC-10) Orphan stage, leftover journal file or failed guarded cleanup keeps purge debt until cleanup and the journal check both succeed
+- TP-102 (AC-10) After completed purge a byte scan finds no purged text in the database or a journal file
+- TP-110 (AC-11) Status reports source loss, promoted notices, parked batches, pending purges and purge debt
