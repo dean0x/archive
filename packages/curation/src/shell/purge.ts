@@ -34,7 +34,14 @@ export const failClosedChildren: ChildControl = Object.freeze({
 
 export type PurgeArchive = Pick<ArchivePort, 'guardPath' | 'listDeletions' | 'resolveCitation'>;
 
-export interface PurgeDeps extends PurgeEnv {
+/** The archive reads that finishing a recorded forget needs: the path guard and the tombstone proof. */
+export type FinishArchive = Pick<ArchivePort, 'guardPath' | 'resolveCitation'>;
+
+export interface FinishDeps extends PurgeEnv {
+  readonly archive: FinishArchive;
+}
+
+export interface PurgeDeps extends FinishDeps {
   readonly archive: PurgeArchive;
   readonly children: ChildControl;
   /** The injected random source of forget tokens. */
@@ -96,7 +103,9 @@ export function prepareForget(store: Store, deps: PurgeDeps, sessionIds: unknown
 }
 
 /** The tombstone proof: every session resolves as deleted. A missing proof keeps the block. */
-function confirmTombstones(archive: PurgeArchive, p: ProjectRef, sessions: readonly SessionId[]): ShellResult<void> {
+function confirmTombstones(
+  archive: Pick<FinishArchive, 'resolveCitation'>, p: ProjectRef, sessions: readonly SessionId[],
+): ShellResult<void> {
   for (const session of sessions) {
     const resolved = archive.resolveCitation(p, `${session}#1`);
     if (!resolved.ok) return resolved.error.code === 'NOT_FOUND' ? curationErr('CURATION_PURGE_PENDING') : resolved;
@@ -127,7 +136,7 @@ function recordOutcome(store: Store, deps: PurgeDeps, token: string): ShellResul
  * tombstone is missing (`CURATION_PURGE_PENDING`), when the archive is busy or refuses (its own code, for
  * example `LOCK_BUSY`), and when the store is busy (`LOCK_BUSY`).
  */
-export function finishToken(store: Store, deps: PurgeDeps, token: string, sessions: readonly SessionId[]): ShellResult<void> {
+export function finishToken(store: Store, deps: FinishDeps, token: string, sessions: readonly SessionId[]): ShellResult<void> {
   const confirmed = confirmTombstones(deps.archive, store.project, sessions);
   if (!confirmed.ok) return confirmed;
   const purged = purgeSessions(store, deps, sessions, { token });
@@ -214,11 +223,12 @@ function recordedTokens(pending: readonly PendingRow[]): ReadonlyMap<string, rea
 }
 
 /**
- * Finish the forgets whose outcome was recorded but whose purge did not run: the archive was busy, the
- * tombstone was late or the store was busy. A busy store or archive stops the drain with `LOCK_BUSY`. Any
- * other refusal keeps that token blocked and lets the drain go on.
+ * Finish the forgets whose successful outcome was recorded but whose purge did not run: the archive was
+ * busy, the tombstone was late or the store was busy. A token without a recorded outcome is never touched.
+ * A busy store or archive stops the run with `LOCK_BUSY`. Any other refusal keeps that token blocked and
+ * lets the run go on.
  */
-function resumeRecorded(store: Store, deps: PurgeDeps, pending: readonly PendingRow[]): ShellResult<number> {
+export function resumeRecorded(store: Store, deps: FinishDeps, pending: readonly PendingRow[]): ShellResult<number> {
   let purged = 0;
   for (const [token, sessions] of [...recordedTokens(pending)].slice(0, MAX_RESUMED_TOKENS)) {
     const finished = finishToken(store, deps, token, sessions);

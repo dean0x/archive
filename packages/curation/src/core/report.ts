@@ -264,3 +264,40 @@ export function formatShow(report: ShowReport): string {
   if (report.moreCitations > 0) lines.push(`  and ${report.moreCitations} more citation${report.moreCitations === 1 ? '' : 's'}`);
   return lines.join('\n');
 }
+
+// ---- purge ----
+
+/** What the purge removed. A promoted item leaves a notice and never its skill file. */
+export interface PurgeRemoved {
+  readonly items: number;
+  readonly history: number;
+  readonly graveyard: number;
+  readonly notices: number;
+}
+
+/** What the purge did for the forgets that were waiting. Only a recorded successful forget is finished. */
+export interface ForgetResume {
+  readonly resumedSessions: number;
+  readonly pending: PendingForgets;
+  /** The code that stopped a recorded forget: a busy archive or store. Null when nothing stopped it. */
+  readonly blockedBy: string | null;
+}
+
+export interface PurgeCommandReport {
+  readonly itemId: string;
+  readonly removed: PurgeRemoved;
+  readonly forgets: ForgetResume;
+}
+
+/** The terminal text of a purge report. A forget that waits names the retry that it needs. */
+export function formatPurge(report: PurgeCommandReport): string {
+  const { removed, forgets } = report;
+  const lines = [
+    `purged ${report.itemId}: items ${removed.items}, history ${removed.history}, graveyard ${removed.graveyard}, ` +
+      `promoted notices kept ${removed.notices}`,
+  ];
+  if (forgets.resumedSessions > 0) lines.push(`finished forgets: ${forgets.resumedSessions} sessions purged`);
+  lines.push(...forgetLines(forgets.pending));
+  if (forgets.blockedBy !== null) lines.push(`a recorded forget is blocked: ${forgets.blockedBy}`);
+  return lines.join('\n');
+}

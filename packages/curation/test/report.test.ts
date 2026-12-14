@@ -2,7 +2,7 @@ import { err, ok } from '@internal/contract';
 import type { ArchiveEvent } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
 import {
-  buildShow, buildStatus, formatShow, formatStatus, goneSource, notInstalled, viewSource,
+  buildShow, buildStatus, formatPurge, formatShow, formatStatus, goneSource, notInstalled, viewSource,
 } from '../src/core/report.js';
 import type { StatusInput, StoredItemInput } from '../src/core/report.js';
 import type { ItemId } from '../src/core/schema.js';
@@ -173,5 +173,29 @@ describe('show report', () => {
   it('names the citations that the listing leaves out', () => {
     expect(formatShow(buildShow(stored({ pinned: false }), citations))).toContain('and 1 more citation');
     expect(formatShow(buildShow(stored({ pinned: false }), citations))).toContain('(lesson, active)');
+  });
+});
+
+describe('purge report', () => {
+  const removed = { items: 1, history: 2, graveyard: 0, notices: 1 };
+
+  it('names what the purge removed and says nothing more when no forget waits', () => {
+    const text = formatPurge({
+      itemId: 'alpha-abc123', removed, forgets: { resumedSessions: 0, pending: { total: 0, unconfirmed: 0, sessions: 0 }, blockedBy: null },
+    });
+
+    expect(text).toBe('purged alpha-abc123: items 1, history 2, graveyard 0, promoted notices kept 1');
+  });
+
+  it('reports the forgets that the purge finished and the retry that each waiting forget needs', () => {
+    const text = formatPurge({
+      itemId: 'alpha-abc123', removed,
+      forgets: { resumedSessions: 3, pending: { total: 2, unconfirmed: 1, sessions: 2 }, blockedBy: 'LOCK_BUSY' },
+    });
+
+    expect(text).toContain('finished forgets: 3 sessions purged');
+    expect(text).toContain('unconfirmed forgets: 1 (run the archive forget again)');
+    expect(text).toContain('recorded forgets waiting: 1 (run purge again later)');
+    expect(text).toContain('a recorded forget is blocked: LOCK_BUSY');
   });
 });
