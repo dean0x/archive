@@ -5,6 +5,7 @@ import { stagingName } from '../fsx.js';
 import { archivePath } from '../guards.js';
 
 export const SESSIONS_PATH = archivePath(NAMES.sessionsDir);
+export const STATE_PATH = archivePath(NAMES.state);
 
 export interface SessionPaths {
   readonly dir: string;

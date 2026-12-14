@@ -1,13 +1,16 @@
+import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { NAMES, err, ok, parseStagingName } from '@internal/contract';
-import type { ArchiveEvent, ProjectRef } from '@internal/contract';
+import { NAMES, err, ok, parseHeader, parseProjectId, parseStagingName } from '@internal/contract';
+import type { ArchiveEvent, ArchiveState, ProjectRef, SessionHeader } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { initializedRoot, OTHER_ID, unwrap } from '../../../tests/helpers/archive-project.js';
 import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
+import { findHeader, scanHeaders } from '../src/store/headers.js';
 import { scanEvents } from '../src/store/jsonl.js';
-import { indexPath, indexStagingPath, sessionPaths } from '../src/store/paths.js';
+import { indexPath, indexStagingPath, pathsForHeader, sessionPaths } from '../src/store/paths.js';
+import { readPublished, readState } from '../src/store/state.js';
 
 const ID = 'f7347f14-76b7-40cb-91da-193301d6afe9';
 const START = '2026-01-31T23:59:59.999Z';
@@ -118,4 +121,96 @@ it('refuses an event file with the wrong mode', () => {
 it('refuses a link in the path to an events file', () => {
   symlinkSync(p.root, join(p.root, archivePath(NAMES.sessionsDir)));
   expect(events()).toEqual(err('UNTRUSTED_FILE'));
+});
+
+function state(): ArchiveState {
+  return {
+    published: 7, index_gen: 2, gen_record: 11, gen_feedback: 3, strings_redaction_floor: 1,
+    hmac_key: randomBytes(32).toString('hex'), last_expiry_at: null, backfill: {}, overflow: null,
+  };
+}
+
+function header(captureSeq: number, sessionId = ID): SessionHeader {
+  return unwrap(parseHeader({
+    v: 1, type: 'session', session_id: sessionId, project_id: p.projectId,
+    cwd_rel: '.', git_branch: null, head_start: null, head_end: null,
+    started_at: START, ended_at: null, last_event_at: START, title: 'fixture',
+    event_count: captureSeq === 0 ? 0 : 1, capture_seq: captureSeq, cc_version: null,
+    redaction: { rules: 'fixture', version: 1 }, redaction_floor: 1, status: 'open', forked_from: null,
+  }));
+}
+
+function placeHeader(value: SessionHeader, month = 1, id = value.session_id): void {
+  const paths = unwrap(sessionPaths(id, 2026, month));
+  mkdirSync(join(p.root, paths.dir), { recursive: true, mode: 0o700 });
+  writeFileSync(join(p.root, paths.header), JSON.stringify(value), { mode: 0o600 });
+}
+
+it('reads the current cursor and all state generations without the index', () => {
+  const value = state();
+  writeFileSync(join(p.root, archivePath(NAMES.state)), JSON.stringify(value), { mode: 0o600 });
+  for (const path of [unwrap(indexPath(value.index_gen)), archivePath(NAMES.lock)]) {
+    symlinkSync(p.root, join(p.root, path));
+  }
+  const fresh = unwrap(readState(p));
+  expect(fresh).toMatchObject({ published: 7, index_gen: 2, gen_record: 11, gen_feedback: 3, strings_redaction_floor: 1 });
+  expect(readPublished(p)).toEqual(ok(7));
+});
+
+it('does not treat missing or invalid state as a cursor reset', () => {
+  expect(readPublished(p)).toEqual(err('NOT_FOUND'));
+  const path = join(p.root, archivePath(NAMES.state));
+  writeFileSync(path, JSON.stringify({ ...state(), index_gen: '../outside' }), { mode: 0o600 });
+  expect(readState(p)).toEqual(err('IO_ERROR'));
+});
+
+it('refuses a linked state file', () => {
+  symlinkSync(p.root, join(p.root, archivePath(NAMES.state)));
+  expect(readPublished(p)).toEqual(err('UNTRUSTED_FILE'));
+});
+
+it('returns an empty header scan before the first capture', () => {
+  expect(scanHeaders(p)).toEqual(ok([]));
+});
+
+it('derives the header path from its UTC start month', () => {
+  expect(pathsForHeader(header(1))).toEqual(sessionPaths(ID, 2026, 1));
+});
+
+it('does not list an initial header but can find it by its id', () => {
+  const initial = header(0);
+  const captured = header(9, 'e8588138-fbf3-4e74-8876-624274cf6003');
+  placeHeader(initial);
+  placeHeader(captured);
+  const paths = unwrap(pathsForHeader(captured));
+  writeFileSync(join(p.root, paths.source), 'not a header');
+  expect(scanHeaders(p)).toEqual(ok([captured]));
+  expect(findHeader(p, ID)).toEqual(ok(initial));
+});
+
+it('refuses a header that does not belong to its path or project', () => {
+  const value = header(1);
+  placeHeader(value, 2);
+  expect(scanHeaders(p)).toEqual(err('UNTRUSTED_FILE'));
+  rmSync(join(p.root, archivePath(NAMES.sessionsDir)), { recursive: true });
+  placeHeader({ ...value, project_id: unwrap(parseProjectId(OTHER_ID)) });
+  expect(findHeader(p, ID)).toEqual(err('UNTRUSTED_FILE'));
+});
+
+it('rejects an invalid lookup id before it checks the record path', () => {
+  symlinkSync(p.root, join(p.root, archivePath(NAMES.sessionsDir)));
+  expect(findHeader(p, '../outside')).toEqual(err('BAD_INPUT'));
+  expect(findHeader(p, ID)).toEqual(err('UNTRUSTED_FILE'));
+});
+
+it('refuses headers that claim the same capture cursor', () => {
+  placeHeader(header(4));
+  placeHeader(header(4, 'e8588138-fbf3-4e74-8876-624274cf6003'));
+  expect(scanHeaders(p)).toEqual(err('IO_ERROR'));
+});
+
+it('refuses an invalid complete header', () => {
+  const value = header(4);
+  placeHeader({ ...value, event_count: -1 });
+  expect(scanHeaders(p)).toEqual(err('IO_ERROR'));
 });
