@@ -55,7 +55,11 @@ export interface PurgeReport {
 }
 
 export interface PurgeOptions {
-  /** The pending token that this purge completes. Its rows, and the rows that it fully covers, are cleared. */
+  /**
+   * The pending token that this purge completes. The transaction checks that the token still has its rows,
+   * all with the successful outcome, and that they name exactly the purged sessions. It clears those rows
+   * and the rows of any other token whose sessions are all purged.
+   */
   readonly token?: string;
 }
 
@@ -87,6 +91,15 @@ export function readPendingRows(tx: ReadTx): ShellResult<readonly PendingRow[]> 
     pending.push(Object.freeze({ token, sessionId: sessionId.value, confirmed }));
   }
   return ok(Object.freeze(pending));
+}
+
+/** The rows of one token. An unknown token is `NOT_FOUND`; a row without the successful outcome is still blocked. */
+function ownRows(tx: ReadTx, token: string): ShellResult<readonly PendingRow[]> {
+  const rows = readPendingRows(tx);
+  if (!rows.ok) return rows;
+  const owned = rows.value.filter(row => row.token === token);
+  if (owned.length === 0) return err('NOT_FOUND');
+  return owned.every(row => row.confirmed) ? ok(owned) : curationErr('CURATION_PURGE_PENDING');
 }
 
 function column(tx: ReadTx, sql: string, ...params: readonly string[]): ShellResult<readonly string[]> {
@@ -180,6 +193,14 @@ export function purgeCopies(
   tx: WriteTx, identity: StoreIdentity, scope: { readonly sessions: readonly SessionId[]; readonly itemIds: readonly string[] },
   nowMs: number, options: PurgeOptions = {},
 ): ShellResult<PurgeReport> {
+  if (options.token !== undefined) {
+    const owned = ownRows(tx, options.token);
+    if (!owned.ok) return owned;
+    const named = [...scope.sessions].sort();
+    if (owned.value.length !== named.length || owned.value.some((row, index) => row.sessionId !== named[index])) {
+      return curationErr('CURATION_PURGE_PENDING');
+    }
+  }
   const ids = matchingItemIds(tx, scope.sessions, scope.itemIds);
   if (!ids.ok) return ids;
   let items = 0;
