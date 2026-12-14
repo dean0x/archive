@@ -9,6 +9,9 @@
   "files": [
     "dist"
   ],
+  "scripts": {
+    "build": "node build.mjs"
+  },
   "dependencies": {
     "@internal/archive": "0.0.0",
     "@internal/contract": "0.0.0"
