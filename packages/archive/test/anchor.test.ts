@@ -31,6 +31,15 @@ it('refuses an anchor name, a linked sibling and an oversized payload', () => {
   expect(removeAnchorSibling(p, NAME)).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
 });
 
+it('rejects a malformed sibling name for read, write and remove', () => {
+  const p = unwrap(checkActiveProject(initializedRoot(true)));
+  const name = `${NAME}/fixture`;
+  const failure = { error: { code: 'BAD_INPUT' } };
+  expect(readAnchorSibling(p, name)).toMatchObject(failure);
+  expect(writeAnchorSibling(p, name, Buffer.alloc(0))).toMatchObject(failure);
+  expect(removeAnchorSibling(p, name)).toMatchObject(failure);
+});
+
 it('has no anchor siblings outside Git', () => {
   const p = unwrap(checkActiveProject(initializedRoot()));
   expect(readAnchorSibling(p, NAME)).toMatchObject({ error: { code: 'NO_ANCHOR' } });
