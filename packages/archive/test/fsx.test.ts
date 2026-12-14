@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { NAMES, ok, parseStagingName } from '@internal/contract';
+import { err, NAMES, ok, parseStagingName } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { appendPrivate, atomicWrite, createPrivate, makePrivateDir, pidAlive, readPrivate, stagingName, truncateToLastNewline } from '../src/fsx.js';
 
@@ -28,7 +28,7 @@ it('leaves an occupied staging name and its target intact', () => {
   expect(parseStagingName(name.value)).toEqual(name);
   const planted = join(root, name.value);
   symlinkSync(file, planted);
-  expect(atomicWrite(file, 'new', () => name).ok).toBe(false);
+  expect(atomicWrite(file, 'new', () => name)).toEqual(err('UNTRUSTED_FILE'));
   expect(existsSync(file)).toBe(false);
   writeFileSync(file, 'old', { mode: 0o600 });
   expect(readFileSync(planted, 'utf8')).toBe('old');
