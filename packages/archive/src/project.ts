@@ -2,11 +2,12 @@ import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { NAMES, err, ok, parseJson, parseProject, parseProjectId } from '@internal/contract';
-import type { ProjectId, ProjectRef, Result } from '@internal/contract';
+import type { HookPayload, ProjectId, ProjectRef, Result } from '@internal/contract';
 import { inspectPrivate, readPrivate, statPath } from './fsx.js';
 import { gitCommonDir, gitIgnored, gitTracked } from './git.js';
 import { archivePath, checkCommonDirFile, guardPath } from './guards.js';
 import type { ProjectLocation } from './guards.js';
+import { firstSourceCwd } from './hook-source.js';
 
 const MAX_ANCESTORS = 256;
 const PROJECT_MAX_BYTES = 64 * 1024;
@@ -128,6 +129,14 @@ export function checkActiveProjectFast(location: ProjectLocation): Result<Projec
   if (!resolvedProjects.has(location)) return err('NOT_ACTIVE');
   const id = checkIdentity(location);
   return id.ok ? active(location, id.value) : id;
+}
+
+export function resolveHookProject(dir: string | undefined, payload?: HookPayload, configDir?: string): Result<ProjectRef> {
+  const cwd = dir === undefined ? payload && firstSourceCwd(payload, configDir) : ok(dir);
+  if (cwd === undefined) return err('NOT_A_PROJECT');
+  if (!cwd.ok) return cwd;
+  const location = resolveProject(cwd.value);
+  return location.ok ? checkActiveProjectFast(location.value) : location;
 }
 
 export function checkActiveProject(root: string): Result<ProjectRef> {

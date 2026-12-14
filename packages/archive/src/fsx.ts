@@ -121,6 +121,31 @@ export function readPrivate(path: string, maxBytes: number): Result<Buffer> {
   });
 }
 
+/** Read only the first complete line of a user-owned source file. */
+export function readSourceFirstLine(path: string): Result<string> {
+  const before = statPath(path);
+  const uid = BigInt(process.getuid?.() ?? -1);
+  if (!before.ok || !before.value?.isFile() || before.value.uid !== uid || before.value.nlink !== 1n) {
+    return err('UNTRUSTED_FILE');
+  }
+  try {
+    const fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
+    try {
+      const stat = fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1n ||
+          stat.dev !== before.value.dev || stat.ino !== before.value.ino) return err('UNTRUSTED_FILE');
+      const bytes = Buffer.allocUnsafe(BLOCK_BYTES);
+      const count = readSync(fd, bytes, 0, bytes.length, 0);
+      const end = bytes.subarray(0, count).indexOf(0x0a);
+      return end < 0 ? err('BAD_INPUT') : ok(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, end)));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return err('IO_ERROR');
+  }
+}
+
 function persist(fd: number, bytes: string | Uint8Array): Result<void> {
   writeFileSync(fd, bytes);
   fsyncSync(fd);

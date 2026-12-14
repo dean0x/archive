@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { ERROR_CODES, NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { atomicWrite, readPrivate } from './fsx.js';
-import { archivePath, checkWriterFiles, guardPath } from './guards.js';
+import { checkWriterFiles, guardPath } from './guards.js';
 import { recheckProject } from './project.js';
 
 export const ERROR_LOG_CAP = 64 * 1024;
@@ -26,13 +26,18 @@ function encode(input: unknown): Result<Buffer> {
 }
 
 export function logError(p: ProjectRef, input: unknown): Result<void> {
+  return logHookError(p, input, NAMES.archiveDir);
+}
+
+export function logHookError(p: ProjectRef, input: unknown, name: typeof NAMES.archiveDir | typeof NAMES.curationDir): Result<void> {
+  if (name !== NAMES.archiveDir && name !== NAMES.curationDir) return err('BAD_INPUT');
   const line = encode(input);
   if (!line.ok) return line;
   const project = recheckProject(p);
   if (!project.ok) return project;
   const writers = checkWriterFiles(p);
   if (!writers.ok) return writers;
-  const relative = archivePath(NAMES.errorLog);
+  const relative = join(NAMES.dataDir, name, NAMES.errorLog);
   const guarded = guardPath(p, relative, 'write');
   if (!guarded.ok) return guarded;
   const path = join(p.root, relative);

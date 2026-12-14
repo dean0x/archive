@@ -9,7 +9,9 @@ import { scanSecrets as scanSpans } from './redact/scan.js';
 export { removeAnchorSibling, writeAnchorSibling } from './anchor.js';
 export { currentCursor, listDeletions, listRecentSessions, listSessions, readEvents, resolveCitation } from './api.js';
 // The public resolver returns an active reference, not the internal location.
-export { checkActiveProject, checkActiveProject as resolveProject } from './project.js';
+export { checkActiveProject, checkActiveProject as resolveProject, resolveHookProject } from './project.js';
+export { doctor, handlers, install, uninstall } from './handlers.js';
+export { logHookError } from './errlog.js';
 export { appendFeedback } from './store/feedback.js';
 
 export function checkClaudeDir(root: string): Result<void> {
