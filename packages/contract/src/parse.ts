@@ -178,14 +178,20 @@ export const parseState = parseWith(shape<ArchiveState>({
   overflow: nullable(shape({ after_session_id: nullable(sessionId), catchup_complete: flag, backfill })),
 }));
 
-export const parseHeader = parseWith(shape<SessionHeader>({
+const header = shape<SessionHeader>({
   v: oneOf(1), type: oneOf('session'), session_id: sessionId, project_id: projectId,
   cwd_rel: relativePath, git_branch: nullableText, head_start: nullableCommit, head_end: nullableCommit,
   started_at: utc, ended_at: nullable(utc), last_event_at: utc, title: cappedText(120),
   event_count: integer, capture_seq: integer, cc_version: nullableText,
   redaction: shape({ rules: text, version: integer }), redaction_floor: integer,
   status: oneOf('open', 'ended'), forked_from: nullable(sessionId),
-}));
+});
+
+export const parseHeader = parseWith<SessionHeader>(input => {
+  const value = header(input);
+  if (value?.capture_seq === 0 && value.event_count !== 0) return undefined;
+  return value;
+});
 
 const event = shape<ArchiveEvent>({
   seq: positive, ts: utc, kind: eventKind, agent: fromGuard(isEventAgent), tool: nullableText,

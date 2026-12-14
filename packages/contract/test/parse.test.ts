@@ -88,6 +88,7 @@ it('keeps durable cursors, generations, and progress but refuses malformed state
 it('accepts the initial header and enforces text caps, source keys, and event seqs', () => {
   expect(contract).toHaveProperty('parseHeader');
   expect(contract.parseHeader(header)).toEqual(contract.ok(header));
+  expect(contract.parseHeader({ ...header, event_count: 1 })).toEqual(contract.err('BAD_INPUT'));
   expect(contract.parseHeader({ ...header, cwd_rel: '/absolute' })).toEqual(contract.err('BAD_INPUT'));
   expect(contract.parseHeader({ ...header, title: 'x'.repeat(121) })).toEqual(contract.err('BAD_INPUT'));
   expect(contract.parseEvent(event)).toEqual(contract.ok(event));
