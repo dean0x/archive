@@ -31,6 +31,18 @@ it('holds an exclusive lock against a second process and leaves no data', () => 
   expect(lockState(p)).toEqual(ok('free'));
 });
 
+it('never admits a second child while a child holds the main lock', async () => {
+  const root = initializedRoot();
+  const holder = spawnReadyChild(process.execPath, [childPath, 'hold-main', 'trace'], 'acquired\n', root);
+  expect(await holder.ready).toBe(true);
+  const contender = spawnReadyChild(process.execPath, [childPath, 'contend-main'], 'blocked\n', root);
+  const blocked = await contender.ready;
+  writeFileSync(join(root, 'release-lock-fixture'), '');
+  expect(await holder.exit).toBe(0);
+  expect(await contender.exit).toBe(0);
+  expect(blocked).toBe(true);
+});
+
 it('releases the OS lock after a process dies inside its hold', () => {
   const root = initializedRoot();
   const p = unwrap(checkActiveProject(root));

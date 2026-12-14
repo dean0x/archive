@@ -52,12 +52,22 @@ if (action === 'crash') {
   const result = lock.withMaintLock(p.value, () => lock.withLock(p.value, 0, 10_000, () => {
     process.stdout.write('acquired\n');
     for (let attempt = 0; attempt < 400; attempt += 1) {
-      if (existsSync(release)) return ok(undefined);
+      if (existsSync(release)) {
+        if (process.argv[3] === 'trace') writeFileSync(join(root, 'left-lock-fixture'), '');
+        return ok(undefined);
+      }
       Atomics.wait(wait, 0, 0, 10);
     }
     return err('IO_ERROR');
   }));
   process.exitCode = result.ok ? 0 : 3;
+} else if (action === 'contend-main') {
+  const first = lock.withLock(p.value, 0, 2_000, () => ok(undefined));
+  if (first.ok || first.error.code !== 'LOCK_BUSY') process.exit(3);
+  process.stdout.write('blocked\n');
+  const next = lock.withLock(p.value, 2_000, 2_000, () =>
+    existsSync(join(root, 'left-lock-fixture')) ? ok(undefined) : err('INTERNAL'));
+  process.exitCode = next.ok ? 0 : 3;
 } else if (action === 'maint') {
   process.stdout.write(JSON.stringify(lock.withMaintLock(p.value, () => ok(true))));
 } else if (action === 'main') {
