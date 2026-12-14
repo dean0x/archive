@@ -1,0 +1,42 @@
+import { existsSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { NAMES, ok, parseProject } from '@internal/contract';
+import { expect, it } from 'vitest';
+import { initializedRoot, OTHER_ID, PROJECT_ID, unwrap } from '../../../tests/helpers/archive-project.js';
+import { archivePath } from '../src/guards.js';
+import { ERROR_LOG_CAP, logError } from '../src/errlog.js';
+import { checkActiveProject } from '../src/project.js';
+
+it('stores only a known code and parsed metadata, never extra values', () => {
+  const root = initializedRoot();
+  const p = unwrap(checkActiveProject(root));
+  const invalid = parseProject({ ignored: 'raw content' });
+  if (invalid.ok) return;
+  const input = { code: invalid.error.code, sessionId: PROJECT_ID, seq: 1, message: 'raw content' };
+  expect(logError(p, input)).toEqual(ok(undefined));
+  expect(readFileSync(join(root, archivePath(NAMES.errorLog)), 'utf8')).toBe(
+    `${JSON.stringify({ code: invalid.error.code, sessionId: PROJECT_ID, seq: 1 })}\n`,
+  );
+  expect(logError(p, { ...input, sessionId: 'raw content' })).toMatchObject({ error: { code: 'BAD_INPUT' } });
+});
+
+it('writes nothing without an active project and never follows a log link', () => {
+  const root = initializedRoot(true);
+  const p = unwrap(checkActiveProject(root));
+  const log = join(root, archivePath(NAMES.errorLog));
+  writeFileSync(join(root, NAMES.gitDir, NAMES.anchor), OTHER_ID);
+  expect(logError(p, { code: 'IO_ERROR' })).toMatchObject({ error: { code: 'NOT_ACTIVE' } });
+  expect(existsSync(log)).toBe(false);
+  writeFileSync(join(root, NAMES.gitDir, NAMES.anchor), PROJECT_ID);
+  symlinkSync(join(root, NAMES.gitDir, NAMES.anchor), log);
+  expect(logError(p, { code: 'IO_ERROR' })).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
+});
+
+it('does not grow a capped log', () => {
+  const root = initializedRoot();
+  const p = unwrap(checkActiveProject(root));
+  const log = join(root, archivePath(NAMES.errorLog));
+  writeFileSync(log, Buffer.alloc(ERROR_LOG_CAP), { mode: 0o600 });
+  expect(logError(p, { code: 'IO_ERROR' })).toEqual(ok(undefined));
+  expect(statSync(log).size).toBe(ERROR_LOG_CAP);
+});
