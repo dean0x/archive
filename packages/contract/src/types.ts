@@ -1,0 +1,186 @@
+import type { AgentId, Checkout, ProjectId, SessionId } from './ids.js';
+
+// Only archive project checks confer this type. A parsed project file does not.
+declare const checkedProject: unique symbol;
+export interface ProjectRef {
+  readonly root: string;
+  readonly projectId: ProjectId;
+  readonly [checkedProject]: true;
+}
+
+export interface ProjectFile {
+  readonly schema: 1;
+  readonly project_id: ProjectId;
+  readonly created_at: string;
+  readonly remote: string | null;
+}
+
+export interface SessionHeader {
+  readonly v: 1;
+  readonly type: 'session';
+  readonly session_id: SessionId;
+  readonly project_id: ProjectId;
+  readonly cwd_rel: string;
+  readonly git_branch: string | null;
+  readonly head_start: string | null;
+  readonly head_end: string | null;
+  readonly started_at: string;
+  readonly ended_at: string | null;
+  readonly last_event_at: string;
+  readonly title: string;
+  readonly event_count: number;
+  readonly capture_seq: number;
+  readonly cc_version: string | null;
+  readonly redaction: { readonly rules: string; readonly version: number };
+  readonly redaction_floor: number;
+  readonly status: 'open' | 'ended';
+  readonly forked_from: SessionId | null;
+}
+
+export const EVENT_KINDS = Object.freeze(['user', 'assistant', 'tool_use', 'tool_result', 'summary', 'system'] as const);
+export type EventKind = (typeof EVENT_KINDS)[number];
+
+export interface ArchiveEvent {
+  readonly seq: number;
+  readonly ts: string;
+  readonly kind: EventKind;
+  readonly agent: 'main' | `sub:${AgentId}`;
+  readonly tool: string | null;
+  readonly tool_use_id: string | null;
+  readonly head: string | null;
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly redactions: number;
+  readonly source_uid: string;
+}
+
+export interface Tombstone {
+  readonly n: number;
+  readonly session_id: SessionId;
+  readonly deleted_at: string;
+  readonly reason: 'forget' | 'retention';
+}
+
+export const FEEDBACK_KINDS = Object.freeze(['item_loaded', 'item_applied', 'item_contradicted'] as const);
+export type FeedbackKind = (typeof FEEDBACK_KINDS)[number];
+
+export interface FeedbackInput {
+  readonly kind: FeedbackKind;
+  readonly item_id: string;
+  readonly session_id: string | null;
+  readonly citation: string | null;
+  readonly note: string;
+}
+
+export interface FeedbackEvent extends FeedbackInput {
+  readonly id: string;
+  readonly ts: string;
+}
+
+export interface BackfillFolderProgress {
+  readonly after: { readonly mtime_ms: number; readonly session_id: SessionId } | null;
+  readonly complete: boolean;
+}
+
+export type BackfillProgress = Readonly<Record<string, BackfillFolderProgress>>;
+
+export interface OverflowProgress {
+  readonly after_session_id: SessionId | null;
+  readonly catchup_complete: boolean;
+  readonly backfill: BackfillProgress;
+}
+
+export interface ArchiveState {
+  readonly published: number;
+  readonly index_gen: number;
+  readonly gen_record: number;
+  readonly gen_feedback: number;
+  readonly strings_redaction_floor: number;
+  readonly hmac_key: string;
+  readonly last_expiry_at: string | null;
+  readonly backfill: BackfillProgress;
+  readonly overflow: OverflowProgress | null;
+}
+
+export interface SourceFileOffset {
+  readonly offset: number;
+  readonly size: number;
+  readonly mtime_ms: number;
+  readonly fingerprint: string | null;
+  readonly head_fingerprint: string;
+  readonly tail_fingerprint: string;
+  readonly last_seq: number;
+  // A true entry names an open tool use that needs rule 7 on its result.
+  readonly open_tool_pairs: Readonly<Record<string, boolean>>;
+}
+
+export interface SourceOffsets {
+  readonly files: Readonly<Record<string, SourceFileOffset>>;
+  readonly unknown_entries: number;
+  readonly oversize_entries: number;
+}
+
+export interface ArchiveConfig {
+  readonly retention_days?: number;
+}
+
+// The absence of a key means that its old value was absent.
+export interface InstallState {
+  readonly autoMemoryEnabled?: unknown;
+  readonly autoDreamEnabled?: unknown;
+}
+
+export const HOOK_EVENTS = Object.freeze([
+  'SessionStart', 'Stop', 'StopFailure', 'SubagentStop', 'PostCompact', 'SessionEnd',
+] as const);
+export type HookEvent = (typeof HOOK_EVENTS)[number];
+
+export interface QueueItem {
+  readonly v: 1;
+  readonly event: HookEvent;
+  readonly session_id: SessionId;
+  readonly agent_id: AgentId | null;
+  readonly checkout: Checkout;
+  readonly at: string;
+}
+
+export interface WorkerPid {
+  readonly pid: number;
+  readonly started_at: string;
+}
+
+export interface HookPayload {
+  readonly hook_event_name: HookEvent;
+  readonly session_id: SessionId;
+  readonly agent_id: AgentId | null;
+  readonly cwd?: string;
+  readonly transcript_path?: string;
+}
+
+export interface CursorOptions {
+  readonly afterCursor: number;
+  readonly limit: number;
+}
+
+export interface RecentSessionOptions {
+  readonly limit: number;
+}
+
+export interface ReadEventsOptions {
+  readonly afterSeq: number;
+  readonly limit: number;
+  readonly kinds?: readonly EventKind[];
+}
+
+export interface SearchParams {
+  readonly query: string;
+  readonly limit: number;
+  readonly since?: string;
+  readonly until?: string;
+  readonly kinds?: readonly EventKind[];
+}
+
+export interface ShowParams {
+  readonly citation: string;
+  readonly context?: number;
+}

@@ -8,3 +8,15 @@ export {
   parseProjectId, parseQueueName, parseSessionId, parseStagingName, parseSubagentFileName,
 } from './ids.js';
 export type { AgentId, Checkout, Citation, ProjectId, SessionId } from './ids.js';
+export { EVENT_KINDS, FEEDBACK_KINDS, HOOK_EVENTS } from './types.js';
+export type {
+  ArchiveConfig, ArchiveEvent, ArchiveState, BackfillFolderProgress, BackfillProgress, CursorOptions,
+  EventKind, FeedbackEvent, FeedbackInput, FeedbackKind, HookEvent, HookPayload, InstallState, OverflowProgress,
+  ProjectFile, ProjectRef, QueueItem, ReadEventsOptions, RecentSessionOptions, SearchParams, SessionHeader,
+  ShowParams, SourceFileOffset, SourceOffsets, Tombstone, WorkerPid,
+} from './types.js';
+export {
+  parseConfig, parseCursorOptions, parseEvent, parseFeedbackInput, parseHeader, parseHookPayload, parseInstall,
+  parseJson, parseProject, parseQueueItem, parseReadEventsOptions, parseRecentSessionOptions,
+  parseSearchParams, parseShowParams, parseSrc, parseState, parseTombstone, parseWorkerPid,
+} from './parse.js';
