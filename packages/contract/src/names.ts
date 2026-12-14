@@ -1,8 +1,9 @@
 import { err, ok } from './result.js';
 import type { Result } from './result.js';
 
-// The founder selects the published package name.
-export const PUBLISHED_PACKAGE_NAME = 'REPLACE_WITH_PUBLISHED_PACKAGE_NAME';
+// The published npm package and its command (founder decision D-561).
+export const PUBLISHED_PACKAGE_NAME = '@dean0x/archive';
+export const CLI_COMMAND_NAME = 'archive';
 
 export const NAMES = Object.freeze({
   dataDir: '.memory',

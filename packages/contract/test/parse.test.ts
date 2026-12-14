@@ -31,7 +31,7 @@ const src = {
 };
 const queue = { v: 1, event: 'Stop', session_id: sid, agent_id: null, checkout: 'l:feature.work', at };
 
-it('derives working file names without choosing the published name', () => {
+it('derives working file names and the published names', () => {
   expect(contract).toHaveProperty('NAMES');
   expect(contract.NAMES).toMatchObject({
     dataDir: '.memory', gitInstallLock: 'memory-install.lock', nonGitInstallLock: '.memory-install.lock',
@@ -40,7 +40,8 @@ it('derives working file names without choosing the published name', () => {
   });
   expect(contract.indexName(3)).toEqual(contract.ok('index-3.db'));
   expect(contract.indexName(-1)).toEqual(contract.err('BAD_INPUT'));
-  expect(contract.PUBLISHED_PACKAGE_NAME).not.toBe('');
+  expect(contract.PUBLISHED_PACKAGE_NAME).toBe('@dean0x/archive');
+  expect(contract.CLI_COMMAND_NAME).toBe('archive');
 });
 
 it('checks the forms of ids and refuses unsafe path components', () => {
