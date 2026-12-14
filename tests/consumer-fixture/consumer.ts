@@ -1,5 +1,5 @@
 import * as archive from '@internal/archive';
-import { ok } from '@internal/contract';
+import { NAMES, ok } from '@internal/contract';
 import type {
   ArchiveEvent, Doctor, EventKind, FeedbackInput, ForgetParticipant, HookHandler, Install,
   ProjectRef, PurgeParticipant, Result, SessionHeader, Uninstall,
@@ -38,4 +38,4 @@ const forget: ForgetParticipant = {
 };
 const purge: PurgeParticipant = { purge: () => ok(undefined) };
 
-export const registration = { name: 'curation', handlers, install, uninstall, doctor, forget, purge };
+export const registration = { name: NAMES.curationDir, handlers, install, uninstall, doctor, forget, purge } as const;

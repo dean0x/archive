@@ -12,9 +12,9 @@ import { checkActiveProject } from '../src/project.js';
 import { STATE_PATH, TOMBSTONES_PATH } from '../src/store/paths.js';
 
 const PUBLIC_API = [
-  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'guardPath', 'listDeletions',
-  'listRecentSessions', 'listSessions', 'readAnchorSibling', 'readEvents', 'removeAnchorSibling', 'resolveCitation',
-  'resolveProject', 'scanSecrets', 'writeAnchorSibling',
+  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'guardPath', 'handlers',
+  'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'logHookError', 'readAnchorSibling', 'readEvents',
+  'removeAnchorSibling', 'resolveCitation', 'resolveHookProject', 'resolveProject', 'scanSecrets', 'uninstall', 'writeAnchorSibling',
 ];
 
 const AT = '2026-12-14T00:00:00Z';
