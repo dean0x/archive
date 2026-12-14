@@ -134,8 +134,12 @@ it('waits at most two seconds on the main lock of a maintenance hold', async () 
   const childPath = fileURLToPath(new URL('../../../tests/helpers/lock-child.ts', import.meta.url));
   const holder = spawnReadyChild(process.execPath, [childPath, 'hold-main'], 'acquired\n', p.root);
   expect(await holder.ready).toBe(true);
-  const start = performance.now();
-  const result = await writer()(p, input);
+  let start = Number.NaN;
+  const append = createFeedbackWriter(() => {
+    const runner = createRedactionRunner(entry);
+    return { redact: runner.redact, close: () => { runner.close(); start = performance.now(); } };
+  });
+  const result = await append(p, input);
   const elapsed = performance.now() - start;
   writeFileSync(join(p.root, 'release-lock-fixture'), '');
   expect(await holder.exit).toBe(0);

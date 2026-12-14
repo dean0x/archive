@@ -37,7 +37,7 @@ it('keeps package imports in their allowed direction and uses public entry point
         const external = !spec.startsWith('.') && !isAbsolute(spec) && !spec.startsWith('file:') &&
           !spec.startsWith('@internal/') && name !== 'contract';
         const sqlite = spec === 'node:sqlite' || spec === 'sqlite';
-        const ownsSqlite = name === NAMES.archiveDir && /^(?:sqlite\.ts$|lock\.ts$|(?:index|recall)\/)/u.test(file);
+        const ownsSqlite = name === NAMES.archiveDir && file === 'sqlite.ts';
         if ((!local && !external && !publicEntries.has(spec)) || (sqlite && !ownsSqlite)) {
           forbidden.push(`${name}/${file} -> ${spec}`);
         }

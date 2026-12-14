@@ -69,8 +69,11 @@ it('allows tracked Claude files other than local settings', () => {
   expect(checkClaudeDir(root)).toMatchObject({ error: { code: 'SETTINGS_UNTRUSTED' } });
 });
 
-it('refuses linked Claude paths', () => {
+it.each(['', NAMES.claudeSkillsDir, NAMES.settingsLocal])('refuses a linked Claude path: %s', name => {
   const root = initializedRoot();
-  symlinkSync(join(root, NAMES.dataDir), join(root, NAMES.claudeDir));
+  const dir = join(root, NAMES.claudeDir);
+  if (name !== '') mkdirSync(dir);
+  const target = name === NAMES.settingsLocal ? join(root, NAMES.dataDir, NAMES.project) : join(root, NAMES.dataDir);
+  symlinkSync(target, join(dir, name));
   expect(checkClaudeDir(root)).toMatchObject({ error: { code: 'SETTINGS_UNTRUSTED' } });
 });
