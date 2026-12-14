@@ -62,13 +62,19 @@ it('removes every pinned text sample in the full runner', async () => {
   const runner = createRedactionRunner(entry);
   cleanups.push(runner.close);
   const failures: string[] = [];
-  for (const { id, target } of GITLEAKS_RULES) {
+  for (const { id, target, disposition } of GITLEAKS_RULES) {
     if (target !== 'text') continue;
     const sample = RULE_SAMPLES[id];
     if (sample === undefined) return expect.unreachable();
     const result = await runner.redact(sample.text, 8_000);
     const stored = result?.ok === true ? result.value.text : undefined;
-    if (!stored?.includes('[REDACTED:') || stored.includes(sample.text.slice(...sample.span))) failures.push(id);
+    const [start, end] = sample.span;
+    const expected = `${sample.text.slice(0, start)}[REDACTED:${id}]${sample.text.slice(end)}`;
+    if (disposition === 'runner-only') {
+      if (stored !== expected) failures.push(id);
+    } else if (!stored?.includes('[REDACTED:') || stored.includes(sample.text.slice(start, end))) {
+      failures.push(id);
+    }
   }
   expect(failures).toEqual([]);
 });
