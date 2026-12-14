@@ -1,14 +1,13 @@
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import * as archive from '@internal/archive';
 import { NAMES, err, ok } from '@internal/contract';
-import type { ArchiveEvent, HookPayload, ProjectRef } from '@internal/contract';
+import type { ArchiveEvent, ErrorCode, HookPayload, ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { initializedRoot, OTHER_ID, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import {
   appendFixtureEvent, appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
 } from '../../../tests/helpers/record-fixture.js';
-import * as archive from '../src/index.js';
-import { checkActiveProject } from '../src/project.js';
 import { STATE_PATH, TOMBSTONES_PATH } from '../src/store/paths.js';
 
 const PUBLIC_API = [
@@ -20,7 +19,7 @@ const PUBLIC_API = [
 const AT = '2026-12-14T00:00:00Z';
 const sid = (n: number) => `f7347f14-76b7-40cb-91da-${String(n).padStart(12, '0')}`;
 let p: ProjectRef;
-beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot())); });
+beforeEach(() => { p = unwrap(archive.checkActiveProject(initializedRoot())); });
 afterEach(() => rmSync(p.root, { recursive: true }));
 
 it('exports only the contract API and wraps scan results', () => {
@@ -32,13 +31,40 @@ it('exports only the contract API and wraps scan results', () => {
   expect(archive.scanSecrets('x'.repeat(65_537))).toEqual(err('INPUT_TOO_LARGE'));
 });
 
-it('returns errors for hostile inputs at the project, guard and anchor entry points', () => {
+it('returns fixed errors for hostile input at every callable public entry point', async () => {
   const { proxy, revoke } = Proxy.revocable(new Uint8Array(0), {});
   revoke();
-  expect(archive.checkActiveProject(proxy as unknown as string)).toEqual(err('BAD_INPUT'));
-  expect(archive.checkClaudeDir(proxy as unknown as string)).toEqual(err('BAD_INPUT'));
-  expect(archive.guardPath(p, proxy as unknown as string, 'read')).toEqual(err('BAD_INPUT'));
-  expect(archive.writeAnchorSibling(p, 'memory-fixture', proxy)).toEqual(err('BAD_INPUT'));
+  const cases = {
+    appendFeedback: [[p, proxy], 'BAD_INPUT'],
+    checkActiveProject: [[proxy], 'BAD_INPUT'],
+    checkClaudeDir: [[proxy], 'BAD_INPUT'],
+    currentCursor: [[proxy], 'NOT_ACTIVE'],
+    doctor: [[proxy], 'INTERNAL'],
+    guardPath: [[p, proxy, 'read'], 'BAD_INPUT'],
+    install: [[proxy], 'INTERNAL'],
+    listDeletions: [[p, proxy], 'BAD_INPUT'],
+    listRecentSessions: [[p, proxy], 'BAD_INPUT'],
+    listSessions: [[p, proxy], 'BAD_INPUT'],
+    logHookError: [[p, proxy, NAMES.archiveDir], 'BAD_INPUT'],
+    readAnchorSibling: [[p, proxy], 'BAD_INPUT'],
+    readEvents: [[p, sid(1), proxy], 'BAD_INPUT'],
+    removeAnchorSibling: [[p, proxy], 'BAD_INPUT'],
+    resolveCitation: [[p, proxy], 'BAD_INPUT'],
+    resolveHookProject: [[undefined, proxy], 'BAD_INPUT'],
+    resolveProject: [[proxy], 'BAD_INPUT'],
+    scanSecrets: [[proxy], 'BAD_INPUT'],
+    uninstall: [[proxy], 'INTERNAL'],
+    writeAnchorSibling: [[p, 'memory-fixture', proxy], 'BAD_INPUT'],
+  } satisfies Record<Exclude<keyof typeof archive, 'handlers'>, [unknown[], ErrorCode]>;
+
+  const { handlers, ...api } = archive;
+  expect(Object.keys(cases).sort()).toEqual(Object.keys(api).sort());
+  expect(handlers).toEqual([]);
+  for (const name of Object.keys(cases) as (keyof typeof cases)[]) {
+    const [args, code] = cases[name];
+    const result: unknown = await Reflect.apply(api[name], undefined, args);
+    expect(result, name).toEqual(err(code));
+  }
 });
 
 it('checks the project identity again before it approves a consumer path', () => {
