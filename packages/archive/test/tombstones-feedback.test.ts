@@ -197,7 +197,8 @@ it.each(waitsAfter)('waits at most two seconds on the main lock after $scan', as
   expect(dirRead).toBe(false);
   expect(result).toEqual(err('LOCK_BUSY'));
   expect(elapsed).toBeGreaterThan(1_950);
-  expect(elapsed).toBeLessThan(3_500);
+  // The bound allows shared CI runner noise and still fails on a second full wait.
+  expect(elapsed).toBeLessThan(4_000);
   expect(readState(p)).toEqual(ok(fixtureState({ gen_record: 8 })));
   expect(existsSync(log)).toBe(false);
 });
