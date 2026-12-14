@@ -32,6 +32,19 @@ it('writes nothing without an active project and never follows a log link', () =
   expect(logError(p, { code: 'IO_ERROR' })).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
 });
 
+it('keeps prior code lines but does not copy unknown data into a replacement log', () => {
+  const root = initializedRoot();
+  const p = unwrap(checkActiveProject(root));
+  const log = join(root, archivePath(NAMES.errorLog));
+  expect(logError(p, { code: 'IO_ERROR' })).toEqual(ok(undefined));
+  expect(logError(p, { code: 'BAD_INPUT' })).toEqual(ok(undefined));
+  expect(readFileSync(log, 'utf8')).toBe('{"code":"IO_ERROR"}\n{"code":"BAD_INPUT"}\n');
+  const unexpected = '{"code":"IO_ERROR","extra":"fixture"}\n';
+  writeFileSync(log, unexpected);
+  expect(logError(p, { code: 'IO_ERROR' })).toMatchObject({ error: { code: 'IO_ERROR' } });
+  expect(readFileSync(log, 'utf8')).toBe(unexpected);
+});
+
 it('does not grow a capped log', () => {
   const root = initializedRoot();
   const p = unwrap(checkActiveProject(root));

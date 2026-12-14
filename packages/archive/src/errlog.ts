@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { ERROR_CODES, NAMES, err, ok, parseSessionId } from '@internal/contract';
+import { ERROR_CODES, NAMES, err, ok, parseJson, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { atomicWrite, readPrivate } from './fsx.js';
 import { checkWriterFiles, guardPath } from './guards.js';
@@ -25,6 +25,20 @@ function encode(input: unknown): Result<Buffer> {
   }
 }
 
+/** A replacement log must contain only complete lines in the same format we emit. */
+function knownLines(bytes: Buffer): boolean {
+  for (let start = 0; start < bytes.length;) {
+    const end = bytes.indexOf(0x0a, start);
+    if (end < 0) return false;
+    const parsed = parseJson(bytes.toString('utf8', start, end));
+    if (!parsed.ok) return false;
+    const line = encode(parsed.value);
+    if (!line.ok || !line.value.equals(bytes.subarray(start, end + 1))) return false;
+    start = end + 1;
+  }
+  return true;
+}
+
 export function logError(p: ProjectRef, input: unknown): Result<void> {
   return logHookError(p, input, NAMES.archiveDir);
 }
@@ -47,5 +61,6 @@ export function logHookError(p: ProjectRef, input: unknown, name: typeof NAMES.a
     return prior.error.code === 'NOT_FOUND' ? atomicWrite(path, line.value) : prior;
   }
   if (prior.value.length + line.value.length > ERROR_LOG_CAP) return ok(undefined);
+  if (!knownLines(prior.value)) return err('IO_ERROR');
   return atomicWrite(path, Buffer.concat([prior.value, line.value]));
 }
