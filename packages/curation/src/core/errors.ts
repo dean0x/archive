@@ -3,7 +3,7 @@ import type { Result } from '@internal/contract';
 export const CURATION_ERROR_CODES = Object.freeze([
   'CURATION_TEXT', 'CURATION_SCHEMA', 'CURATION_LIMIT', 'CURATION_EVIDENCE',
   'CURATION_TRANSITION', 'CURATION_PINNED', 'CURATION_STORE_FOREIGN', 'CURATION_STORE_EXISTS',
-  'CURATION_STORE_JOURNAL',
+  'CURATION_STORE_JOURNAL', 'CURATION_PURGE_PENDING',
 ] as const);
 
 export type CurationErrorCode = (typeof CURATION_ERROR_CODES)[number];
@@ -18,6 +18,7 @@ const MESSAGES = {
   CURATION_STORE_FOREIGN: 'The curation store is not a store of this project and version.',
   CURATION_STORE_EXISTS: 'A curation store file already exists.',
   CURATION_STORE_JOURNAL: 'The curation store has a rollback journal that needs recovery.',
+  CURATION_PURGE_PENDING: 'A purge is pending for this store.',
 } as const satisfies Record<CurationErrorCode, string>;
 
 type CurationFailure = {

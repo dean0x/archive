@@ -5,7 +5,8 @@ import type { CurationResult } from './errors.js';
 import { ITEM_TYPES, MAX_DELTA_CITATIONS } from './schema.js';
 import type { CuratorDelta, ItemFields, ItemId, ItemType } from './schema.js';
 
-export type ItemState = 'candidate' | 'active' | 'deprecated' | 'retired' | 'promoted';
+export const ITEM_STATES = Object.freeze(['candidate', 'active', 'deprecated', 'retired', 'promoted'] as const);
+export type ItemState = (typeof ITEM_STATES)[number];
 export type BatchEvidence = Pick<ArchiveEvent, 'kind' | 'agent'> | { readonly deleted: true };
 export type BoundCitation = Citation & Pick<ArchiveEvent, 'kind' | 'agent'>;
 export type ItemCounts = { readonly active: Readonly<Record<ItemType, number>>; readonly candidates: number };
@@ -44,10 +45,10 @@ const TRANSITIONS: Readonly<Record<ItemState, readonly ItemState[]>> = {
   retired: ['active'],
   promoted: [],
 };
-const MAX_ACTIVE = 30;
-const MAX_ACTIVE_PER_TYPE = 10;
-const MAX_CANDIDATES = 50;
-const MAX_SOURCE_SESSIONS = 20;
+export const MAX_ACTIVE = 30;
+export const MAX_ACTIVE_PER_TYPE = 10;
+export const MAX_CANDIDATES = 50;
+export const MAX_SOURCE_SESSIONS = 20;
 const DAY_MS = 86_400_000;
 const CANDIDATE_TTL_MS = 60 * DAY_MS;
 const INACTIVE_TTL_MS = 90 * DAY_MS;
