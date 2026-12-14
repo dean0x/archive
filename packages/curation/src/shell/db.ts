@@ -1,6 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type { BigIntStats } from 'node:fs';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
@@ -526,4 +527,98 @@ export function closeStore(store: Store): Result<void> {
   } catch {
     return err('IO_ERROR');
   }
+}
+
+export type Row = Readonly<Record<string, SQLOutputValue>>;
+export type Param = SQLInputValue;
+
+export interface ReadTx {
+  get(sql: string, ...params: readonly Param[]): Row | undefined;
+  all(sql: string, ...params: readonly Param[]): readonly Row[];
+}
+
+export interface WriteTx extends ReadTx {
+  run(sql: string, ...params: readonly Param[]): { readonly changes: number };
+  exec(sql: string): void;
+}
+
+export interface ReadTxOptions {
+  readonly mode: 'read';
+  readonly deadline: StoreDeadline;
+}
+
+export interface WriteTxOptions {
+  readonly mode: 'write';
+  readonly deadline: StoreDeadline;
+}
+
+function transactionFailure(cause: unknown): ShellResult<never> {
+  // SQLite errors carry a result code. Any other throw came from the callback.
+  const sqlite = typeof cause === 'object' && cause !== null && 'errcode' in cause && typeof cause.errcode === 'number';
+  return sqlite ? sqliteFailure(cause) : err('INTERNAL');
+}
+
+function totalChanges(db: DatabaseSync): number {
+  return Number(db.prepare('SELECT total_changes() AS n').get()?.n);
+}
+
+// A read transaction type hides run and exec. SQLite also refuses a write while the transaction is a read.
+function makeTx(db: DatabaseSync): WriteTx {
+  return Object.freeze({
+    get: (sql: string, ...params: readonly Param[]) => db.prepare(sql).get(...params),
+    all: (sql: string, ...params: readonly Param[]) => db.prepare(sql).all(...params),
+    run: (sql: string, ...params: readonly Param[]) => ({ changes: Number(db.prepare(sql).run(...params).changes) }),
+    exec: (sql: string) => { db.exec(sql); },
+  });
+}
+
+function runTx<T>(
+  db: DatabaseSync, readOnlyConnection: boolean, options: ReadTxOptions | WriteTxOptions,
+  run: (tx: WriteTx) => ShellResult<T>,
+): ShellResult<T> {
+  const write = options.mode === 'write';
+  let begun = false;
+  let queryOnly = false;
+  try {
+    db.exec(`PRAGMA busy_timeout = ${busyMs(options.deadline)}`);
+    if (!write && !readOnlyConnection) {
+      db.exec('PRAGMA query_only = ON');
+      queryOnly = true;
+    }
+    db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
+    begun = true;
+    const before = write ? totalChanges(db) : 0;
+    const outcome = run(makeTx(db));
+    if (!outcome.ok) return outcome;
+    if (write && totalChanges(db) > before) db.exec('UPDATE identity SET revision = revision + 1 WHERE id = 1');
+    db.exec('COMMIT');
+    begun = false;
+    return outcome;
+  } catch (cause) {
+    return transactionFailure(cause);
+  } finally {
+    // A failed result, a throw and a failed commit all leave the transaction open: undo it.
+    if (begun) {
+      try { db.exec('ROLLBACK'); } catch { /* the original failure is the one to report */ }
+    }
+    if (queryOnly) {
+      try { db.exec('PRAGMA query_only = OFF'); } catch { /* a closed connection has no setting */ }
+    }
+  }
+}
+
+/**
+ * Run one transaction. A write uses BEGIN IMMEDIATE and a read uses a deferred BEGIN. The transaction
+ * rolls back on a failed result, a thrown error and a commit error, so a partial refusal never commits.
+ * A write that changed rows raises the store revision once. The busy wait is the remaining deadline.
+ */
+export function withTx<T>(store: Store, options: ReadTxOptions, run: (tx: ReadTx) => ShellResult<T>): ShellResult<T>;
+export function withTx<T>(store: Store, options: WriteTxOptions, run: (tx: WriteTx) => ShellResult<T>): ShellResult<T>;
+export function withTx<T>(
+  store: Store, options: ReadTxOptions | WriteTxOptions, run: (tx: WriteTx) => ShellResult<T>,
+): ShellResult<T> {
+  const handle = handles.get(store);
+  if (handle === undefined || !handle.open) return err('BAD_INPUT');
+  if (options.mode === 'write' && store.mode !== 'write') return err('BAD_INPUT');
+  return withUmask(PRIVATE_UMASK, () => runTx(handle.db, store.mode === 'read', options, run));
 }

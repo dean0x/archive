@@ -10,10 +10,12 @@ import type { Result } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
 import { archive } from '../src/shell/ports.js';
 import {
-  APPLICATION_ID, JOURNAL_MODE, SCHEMA_SQL, SCHEMA_VERSION, closeStore, createStore, openStore,
-  openStoreReadOnly,
+  APPLICATION_ID, JOURNAL_MODE, SCHEMA_SQL, SCHEMA_VERSION, closeStore, createStore, deadlineIn, openStore,
+  openStoreReadOnly, withTx,
 } from '../src/shell/db.js';
-import type { Store, StoreOptions } from '../src/shell/db.js';
+import type { ReadTx, Store, StoreOptions, WriteTx } from '../src/shell/db.js';
+import { curationErr } from '../src/core/errors.js';
+import type { ShellResult } from '../src/core/errors.js';
 import { isPrivateStat, newFileMatches, openFileIdentities } from '../src/shell/fsguard.js';
 import { OTHER_ID } from '../../../tests/helpers/archive-project.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
@@ -469,5 +471,245 @@ describe('newFileMatches', () => {
     }
     expect(newFileMatches(before.value, lstatSync(target, { bigint: true })))
       .toMatchObject({ ok: false, error: { code: 'NOT_ACTIVE' } });
+  });
+});
+
+describe('deadlineIn', () => {
+  it('counts down to zero and never goes negative', () => {
+    let now = 1_000;
+    const limit = deadlineIn(50, () => now);
+    expect(limit.remainingMs()).toBe(50);
+    now = 1_030;
+    expect(limit.remainingMs()).toBe(20);
+    now = 5_000;
+    expect(limit.remainingMs()).toBe(0);
+  });
+
+  it('treats an invalid duration as expired', () => {
+    expect(deadlineIn(Number.NaN, () => 10).remainingMs()).toBe(0);
+    expect(deadlineIn(-5, () => 10).remainingMs()).toBe(0);
+  });
+});
+
+function value<T>(result: ShellResult<T>): T {
+  if (!result.ok) throw new Error(result.error.code);
+  return result.value;
+}
+
+function writeTx<T>(store: Store, run: (tx: WriteTx) => ShellResult<T>, limit = options.deadline): ShellResult<T> {
+  return withTx(store, { mode: 'write', deadline: limit }, run);
+}
+
+function readTx<T>(store: Store, run: (tx: ReadTx) => ShellResult<T>, limit = options.deadline): ShellResult<T> {
+  return withTx(store, { mode: 'read', deadline: limit }, run);
+}
+
+function revisionOf(store: Store): unknown {
+  return value(readTx(store, tx => ok(tx.get('SELECT revision FROM identity')?.revision)));
+}
+
+function openWriter(env: ReturnType<typeof fresh>): Store {
+  return unwrapStore(openStore(env.project, options));
+}
+
+describe('connection settings', () => {
+  it.each([
+    ['a new store', (env: ReturnType<typeof fresh>) => unwrapStore(createStore(env.project, options))],
+    ['a reopened store', (env: ReturnType<typeof fresh>) => {
+      closeStore(unwrapStore(createStore(env.project, options)));
+      return openWriter(env);
+    }],
+    ['a read-only store', (env: ReturnType<typeof fresh>) => {
+      closeStore(unwrapStore(createStore(env.project, options)));
+      return unwrapStore(openStoreReadOnly(env.project, options));
+    }],
+  ])('applies the rollback journal and the safety pragmas on %s (TP-1)', (_name, make) => {
+    const store = make(fresh());
+    const pragmas = value(readTx(store, tx => ok({
+      journal: tx.get('PRAGMA journal_mode')?.journal_mode,
+      synchronous: tx.get('PRAGMA synchronous')?.synchronous,
+      foreignKeys: tx.get('PRAGMA foreign_keys')?.foreign_keys,
+      secureDelete: tx.get('PRAGMA secure_delete')?.secure_delete,
+      tempStore: tx.get('PRAGMA temp_store')?.temp_store,
+      trustedSchema: tx.get('PRAGMA trusted_schema')?.trusted_schema,
+    })));
+    closeStore(store);
+    expect(pragmas).toEqual({
+      journal: JOURNAL_MODE, synchronous: 2, foreignKeys: 1, secureDelete: 1, tempStore: 2, trustedSchema: 0,
+    });
+  });
+});
+
+describe('withTx', () => {
+  it('commits a write, raises the store revision once and keeps the data', () => {
+    const env = fresh();
+    const store = unwrapStore(createStore(env.project, options));
+    expect(revisionOf(store)).toBe(0);
+
+    value(writeTx(store, tx => {
+      tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
+      tx.run(`INSERT INTO config (key, value) VALUES ('b', '2')`);
+      return ok(undefined);
+    }));
+
+    expect(revisionOf(store)).toBe(1);
+    closeStore(store);
+    const reopened = openWriter(env);
+    expect(value(readTx(reopened, tx => ok(tx.all('SELECT key FROM config ORDER BY key'))))).toEqual([{ key: 'a' }, { key: 'b' }]);
+    closeStore(reopened);
+  });
+
+  it('leaves the revision alone when a write transaction changes nothing', () => {
+    const store = unwrapStore(createStore(fresh().project, options));
+    value(writeTx(store, tx => ok(tx.get('SELECT 1 AS one'))));
+    expect(revisionOf(store)).toBe(0);
+    closeStore(store);
+  });
+
+  it('rolls back every write when the callback returns a failed result', () => {
+    const store = unwrapStore(createStore(fresh().project, options));
+    const result = writeTx(store, tx => {
+      tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
+      tx.run(`INSERT INTO config (key, value) VALUES ('b', '2')`);
+      return curationErr('CURATION_LIMIT');
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
+    expect(value(readTx(store, tx => ok(tx.get('SELECT count(*) AS n FROM config'))))).toEqual({ n: 0 });
+    expect(revisionOf(store)).toBe(0);
+    closeStore(store);
+  });
+
+  it('rolls back and reports a failure when the callback throws', () => {
+    const store = unwrapStore(createStore(fresh().project, options));
+    const result = writeTx(store, tx => {
+      tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
+      throw new Error('boom');
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'INTERNAL' } });
+    expect(value(readTx(store, tx => ok(tx.get('SELECT count(*) AS n FROM config'))))).toEqual({ n: 0 });
+    expect(writeTx(store, () => ok('usable'))).toEqual(ok('usable'));
+    closeStore(store);
+  });
+
+  it('rolls back and reports a refusal when a statement breaks a constraint', () => {
+    const store = unwrapStore(createStore(fresh().project, options));
+    const result = writeTx(store, tx => {
+      tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
+      tx.run(`INSERT INTO items (id, type, state, title, line, body, why, created_ms, updated_ms)
+        VALUES ('bad-item-abc123', 'nope', 'active', 't', 'l', 'b', 'w', 1, 1)`);
+      return ok(undefined);
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(value(readTx(store, tx => ok(tx.get('SELECT count(*) AS n FROM config'))))).toEqual({ n: 0 });
+    closeStore(store);
+  });
+
+  it('rolls back and reports a failure when the commit itself fails', () => {
+    const store = unwrapStore(createStore(fresh().project, options));
+    const result = writeTx(store, tx => {
+      // A deferred foreign key violation passes every statement and fails only at COMMIT.
+      tx.exec('PRAGMA defer_foreign_keys = ON');
+      tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
+      tx.run(`INSERT INTO item_sources (item_id, session_id, seq)
+        VALUES ('missing-item-abc123', '00000000-0000-4000-8000-000000000001', 1)`);
+      return ok(undefined);
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(value(readTx(store, tx => ok(tx.get('SELECT count(*) AS n FROM config'))))).toEqual({ n: 0 });
+    expect(revisionOf(store)).toBe(0);
+    expect(writeTx(store, tx => {
+      tx.run(`INSERT INTO config (key, value) VALUES ('c', '3')`);
+      return ok('usable');
+    })).toEqual(ok('usable'));
+    closeStore(store);
+  });
+
+  it('refuses a write through a read transaction', () => {
+    const store = unwrapStore(createStore(fresh().project, options));
+    const result = readTx(store, tx => ok(tx.get(`INSERT INTO config (key, value) VALUES ('a', '1') RETURNING key`)));
+
+    expect(result.ok).toBe(false);
+    expect(value(readTx(store, tx => ok(tx.get('SELECT count(*) AS n FROM config'))))).toEqual({ n: 0 });
+    expect(writeTx(store, tx => ok(tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`).changes))).toEqual(ok(1));
+    closeStore(store);
+  });
+
+  it('refuses a write transaction on a read-only store and any use of a closed store', () => {
+    const env = fresh();
+    closeStore(unwrapStore(createStore(env.project, options)));
+    const reader = unwrapStore(openStoreReadOnly(env.project, options));
+    expect(writeTx(reader, () => ok(undefined))).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(readTx(reader, tx => ok(tx.get('SELECT 1 AS one')))).toEqual(ok({ one: 1 }));
+    closeStore(reader);
+    expect(readTx(reader, () => ok(undefined))).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+  });
+
+  it('keeps the review fields and the revision together (TP-173)', () => {
+    const store = unwrapStore(createStore(fresh().project, options));
+    const failed = writeTx(store, tx => {
+      tx.run('UPDATE budgets SET review_due = 1, last_review_ms = 42');
+      return err('IO_ERROR');
+    });
+    expect(failed).toMatchObject({ ok: false, error: { code: 'IO_ERROR' } });
+    expect(value(readTx(store, tx => ok(tx.get('SELECT last_review_ms, review_due FROM budgets')))))
+      .toEqual({ last_review_ms: null, review_due: 0 });
+    expect(revisionOf(store)).toBe(0);
+
+    value(writeTx(store, tx => {
+      tx.run('UPDATE budgets SET review_due = 1, last_review_ms = 42');
+      return ok(undefined);
+    }));
+    expect(value(readTx(store, tx => ok(tx.get('SELECT last_review_ms, review_due FROM budgets')))))
+      .toEqual({ last_review_ms: 42, review_due: 1 });
+    expect(revisionOf(store)).toBe(1);
+    closeStore(store);
+  });
+
+  it('lets a reader run while a writer holds its transaction, and makes a second writer wait', () => {
+    const env = fresh();
+    closeStore(unwrapStore(createStore(env.project, options)));
+    const first = openWriter(env);
+    const second = openWriter(env);
+    const outcome = writeTx(first, tx => {
+      tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
+      const concurrent = readTx(second, reader => ok(reader.get('SELECT count(*) AS n FROM config')));
+      const started = performance.now();
+      const blocked = writeTx(second, () => ok(undefined), deadlineIn(120));
+      const waited = performance.now() - started;
+      const expired = performance.now();
+      const immediate = writeTx(second, () => ok(undefined), deadlineIn(0));
+      return ok({ concurrent, blocked, waited, immediate, immediateMs: performance.now() - expired });
+    });
+    const seen = value(outcome);
+
+    expect(seen.concurrent).toEqual(ok({ n: 0 }));
+    expect(seen.blocked).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(seen.waited).toBeGreaterThanOrEqual(100);
+    expect(seen.waited).toBeLessThan(1_500);
+    expect(seen.immediate).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(seen.immediateMs).toBeLessThan(100);
+    closeStore(first);
+    closeStore(second);
+  });
+
+  it('keeps the journal private under umask 022 (TP-3)', () => {
+    const env = fresh();
+    const previous = process.umask(0o022);
+    try {
+      const store = unwrapStore(createStore(env.project, options));
+      const mode = value(writeTx(store, tx => {
+        tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
+        return ok(lstatSync(`${env.dbPath}-journal`).mode & 0o7777);
+      }));
+      expect(mode).toBe(0o600);
+      expect(process.umask(0o022)).toBe(0o022);
+      closeStore(store);
+    } finally {
+      process.umask(previous);
+    }
   });
 });
