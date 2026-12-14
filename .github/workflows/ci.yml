@@ -26,3 +26,4 @@ jobs:
       - run: npm run build
       - run: npm run gen:rules:check
       - run: npm test
+      - run: npm run test:perf -- packages/archive/test/perf/redact-bench.test.ts
