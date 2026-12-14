@@ -1,6 +1,6 @@
-import { chmodSync, lstatSync, mkdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { NAMES, ok } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
 import { expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { runGit } from '../../../tests/helpers/git.js';
@@ -67,6 +67,26 @@ it('allows tracked Claude files other than local settings', () => {
   writeFileSync(join(root, local), '{}');
   runGit(root, ['add', '--', local]);
   expect(checkClaudeDir(root)).toMatchObject({ error: { code: 'SETTINGS_UNTRUSTED' } });
+});
+
+it('refuses a settings directory whose real path differs without changing the tree', () => {
+  const root = initializedRoot();
+  const alias = `${root}-alias`;
+  const claude = join(alias, NAMES.claudeDir);
+  symlinkSync(root, alias);
+  mkdirSync(claude);
+  writeFileSync(join(claude, NAMES.settingsLocal), '{"fixture":true}\n');
+  const snapshot = () => readdirSync(root, { recursive: true, encoding: 'utf8' }).sort().map(name => {
+    const path = join(root, name);
+    return [name, lstatSync(path).isDirectory() ? null : readFileSync(path)];
+  });
+  const before = snapshot();
+
+  expect(lstatSync(claude).isDirectory()).toBe(true);
+  expect(realpathSync(claude)).not.toBe(claude);
+  expect(checkClaudeDir(root)).toEqual(ok(undefined));
+  expect(checkClaudeDir(alias)).toEqual(err('SETTINGS_UNTRUSTED'));
+  expect(snapshot()).toEqual(before);
 });
 
 it.each(['', NAMES.claudeSkillsDir, NAMES.settingsLocal])('refuses a linked Claude path: %s', name => {
