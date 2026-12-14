@@ -45,6 +45,7 @@ export function createArchiveStub(script: ArchiveScript = {}): ArchiveStub {
       checkActiveProject: scripted('checkActiveProject', script.checkActiveProject),
       checkClaudeDir: scripted('checkClaudeDir', script.checkClaudeDir),
       guardPath: scripted('guardPath', script.guardPath),
+      currentCursor: scripted('currentCursor', script.currentCursor),
       listSessions: scripted('listSessions', script.listSessions),
       listRecentSessions: scripted('listRecentSessions', script.listRecentSessions),
       readEvents: scripted('readEvents', script.readEvents),

@@ -1,7 +1,36 @@
+import * as publicArchive from '@internal/archive';
 import { err, ok } from '@internal/contract';
 import type { FeedbackInput } from '@internal/contract';
 import { expect, it } from 'vitest';
+import * as ports from '../src/shell/ports.js';
 import { createArchiveStub, fixtureProjectRef } from './fixtures/archive-stub.js';
+
+it('binds only the required public archive functions', () => {
+  expect(ports).toHaveProperty('archive', {
+    checkActiveProject: publicArchive.checkActiveProject,
+    checkClaudeDir: publicArchive.checkClaudeDir,
+    guardPath: publicArchive.guardPath,
+    currentCursor: publicArchive.currentCursor,
+    listSessions: publicArchive.listSessions,
+    listRecentSessions: publicArchive.listRecentSessions,
+    readEvents: publicArchive.readEvents,
+    listDeletions: publicArchive.listDeletions,
+    resolveCitation: publicArchive.resolveCitation,
+    appendFeedback: publicArchive.appendFeedback,
+    scanSecrets: publicArchive.scanSecrets,
+    writeAnchorSibling: publicArchive.writeAnchorSibling,
+    readAnchorSibling: publicArchive.readAnchorSibling,
+    removeAnchorSibling: publicArchive.removeAnchorSibling,
+  });
+});
+
+it('scripts the published cursor as an archive result', () => {
+  const project = fixtureProjectRef();
+  const stub = createArchiveStub({ currentCursor: [ok(23), err('LOCK_BUSY')] });
+
+  expect(stub.port.currentCursor(project)).toEqual(ok(23));
+  expect(stub.port.currentCursor(project)).toEqual(err('LOCK_BUSY'));
+});
 
 it('returns each scripted result in order', () => {
   const project = fixtureProjectRef();
