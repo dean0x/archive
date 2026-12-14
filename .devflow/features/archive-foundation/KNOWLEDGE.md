@@ -54,7 +54,7 @@ The base has no capture handlers and no install commands yet. The archive hook h
 - `errors.ts` holds `ERROR_CODES` and a fixed message for each code. A `satisfies` check keeps the two in step.
 - `names.ts` holds `NAMES`, `indexName`, and the two published names. `ids.ts` and `parse.ts` hold the parsers for ids, file names and data. `types.ts` holds the data types and the branded `ProjectRef`. `lifecycle.ts` holds the slots a module registers: `HookHandler`, `Install`, `Uninstall`, `Doctor`, `ForgetParticipant`, `PurgeParticipant`.
 - Call `parseJson` first, then a data parser. The caller applies byte caps before JSON decode.
-- Names that look like product names (`.memory`, the `MEMORY_*` variables, lock and anchor names) are placeholders. Rename them before the first publish. Only `names.ts` should need a change.
+- All product names (`.archive`, the `ARCHIVE_*` variables, lock and anchor names) are in `names.ts` (contract v18). A rename changes only `names.ts`, the contract text and the tests that use a literal name.
 
 ### Project checks (`project.ts`, `guards.ts`, `git.ts`, `anchor.ts`)
 
@@ -95,7 +95,7 @@ The base has no capture handlers and no install commands yet. The archive hook h
 ### CLI hook path (`packages/cli/src`)
 
 - `bin.ts` sets `umask(0o077)` and dispatches on argv first. `hook` is the only command. Any other command sets exit code 1.
-- For `hook`, it reads stdin once (`STDIN_MAX_BYTES`, `STDIN_TIMEOUT_MS`). Then it applies the recursion guard (`MEMORY_INTERNAL` equal to `1`, or an extra argument), and only then imports `hook.js`.
+- For `hook`, it reads stdin once (`STDIN_MAX_BYTES`, `STDIN_TIMEOUT_MS`). Then it applies the recursion guard (`ARCHIVE_INTERNAL` equal to `1`, or an extra argument), and only then imports `hook.js`.
 - `dispatchHook` ignores an unknown event. It resolves the project once. If `CLAUDE_PROJECT_DIR` is absent, it uses the `cwd` in the first line of the checked session source file. That file must be in the Claude projects folder and named by the session id.
 - If the payload event name differs from the argv event, it logs `BAD_INPUT` and prints nothing. Otherwise it freezes the payload and runs each handler in registry order. A handler has `HANDLER_BUDGET_MS`, a timer and a result check. It copies only the known `additionalContext` field.
 - It logs fixed error codes only, and only after the project checks pass. It joins context text with newlines and writes one JSON line with `hookSpecificOutput`. An unref'd watchdog exits 0 if the hook stalls.
@@ -130,7 +130,7 @@ The base has no capture handlers and no install commands yet. The archive hook h
 - **KB-INV-10** The port ignores upstream allowlists and path filters on text rules. It keeps `pkcs12-file` as a path-only rule. `rule-accounting.ts` lists every pinned id once. `redact-rules.test.ts` requires exactly one manual sample per pinned rule, with an expected span. A new gitleaks version means a new PIN, a regenerated table and new samples.
 - **KB-INV-7** `process.exit(0)` runs from several places by design: the recursion guard, the watchdog, the stdout write callback and the `catch`. Do not change one of them to a non-zero exit code. A hook must never block the tool that runs it.
 - The feedback writer scans the whole log for the next id. A large log can reach the hold deadline and return `LOCK_BUSY`. It takes a sample before the lock and compares the file identity inside the hold.
-- Test isolation: `tests/setup/isolate-env.ts` gives each test file a temporary home folder, clears inherited Claude and Git overrides and `MEMORY_INTERNAL`, and sets `GIT_CONFIG_NOSYSTEM`. Vitest runs files in isolated forks. A new helper must not rely on the real home folder or the real Git config.
+- Test isolation: `tests/setup/isolate-env.ts` gives each test file a temporary home folder, clears inherited Claude and Git overrides and `ARCHIVE_INTERNAL`, and sets `GIT_CONFIG_NOSYSTEM`. Vitest runs files in isolated forks. A new helper must not rely on the real home folder or the real Git config.
 - Performance tests are a separate set. Run them with `npm run test:perf`. The redaction bench has a p95 limit in the test file.
 - Multi-file test runs are heavy, because many tests start child processes and worker threads. Run a few named files, not the whole suite, on a shared machine.
 - `tests/helpers/record-fixture.ts` writes headers, state, events and tombstones as separate steps. Use it to test the retry path of the stable read: write a header above `published` or change state between the scan and the second read.

@@ -2,6 +2,8 @@
 
 The package name is `@dean0x/archive`. The command name is `archive`. The CLI is private in this workspace.
 
+The repo holds two standalone modules: a session archive with recall, and curation. Plans are in `.devflow/docs/design/`.
+
 - `packages/contract` defines shared types and parsers.
 - `packages/archive` owns project checks, records and redaction.
 - `packages/cli` provides the hook entry and the module registry.
