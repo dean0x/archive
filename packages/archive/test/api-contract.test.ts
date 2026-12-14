@@ -26,7 +26,7 @@ it('exports only the contract API and wraps scan results', () => {
   expect(Object.keys(archive).sort()).toEqual(PUBLIC_API);
   expect(archive.resolveProject(p.root)).toEqual(ok(p));
   expect(archive.guardPath(p, STATE_PATH, 'read')).toEqual(ok(undefined));
-  expect(archive.readAnchorSibling(p, 'memory-fixture')).toEqual(err('NO_ANCHOR'));
+  expect(archive.readAnchorSibling(p, 'archive-fixture')).toEqual(err('NO_ANCHOR'));
   expect(archive.scanSecrets('ordinary text')).toEqual(ok({ hits: [] }));
   expect(archive.scanSecrets('x'.repeat(65_537))).toEqual(err('INPUT_TOO_LARGE'));
 });
@@ -54,7 +54,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
     resolveProject: [[proxy], 'BAD_INPUT'],
     scanSecrets: [[proxy], 'BAD_INPUT'],
     uninstall: [[proxy], 'INTERNAL'],
-    writeAnchorSibling: [[p, 'memory-fixture', proxy], 'BAD_INPUT'],
+    writeAnchorSibling: [[p, 'archive-fixture', proxy], 'BAD_INPUT'],
   } satisfies Record<Exclude<keyof typeof archive, 'handlers'>, [unknown[], ErrorCode]>;
 
   const { handlers, ...api } = archive;
@@ -94,7 +94,7 @@ it('uses the Git project root and round trips bounded anchor bytes', () => {
     expect(project.root).toBe(root);
     const bytes = new Uint8Array([1, 2, 3]);
     Object.defineProperty(bytes, 'byteLength', { get: () => { throw new Error('Unexpected accessor'); } });
-    const name = 'memory-fixture';
+    const name = 'archive-fixture';
     expect(archive.writeAnchorSibling(project, name, bytes)).toEqual(ok(undefined));
     expect(Array.from(unwrap(archive.readAnchorSibling(project, name)))).toEqual([1, 2, 3]);
     expect(archive.removeAnchorSibling(project, name)).toEqual(ok(undefined));

@@ -34,7 +34,7 @@ const queue = { v: 1, event: 'Stop', session_id: sid, agent_id: null, checkout: 
 it('derives working file names and the published names', () => {
   expect(contract).toHaveProperty('NAMES');
   expect(contract.NAMES).toMatchObject({
-    dataDir: '.memory', gitInstallLock: 'memory-install.lock', nonGitInstallLock: '.memory-install.lock',
+    dataDir: '.archive', gitInstallLock: 'archive-install.lock', nonGitInstallLock: '.archive-install.lock',
     maintenanceLock: 'maint.db', queueDir: 'queue', queueOverflow: '.overflow',
     queueOverflowClaimed: '.overflow-claimed', queueTempPrefix: '.tmp-',
   });
@@ -54,7 +54,7 @@ it('checks the forms of ids and refuses unsafe path components', () => {
   }
   expect(contract.parseFeedbackId('fb-1')).toEqual(contract.ok('fb-1'));
   expect(contract.parseFeedbackId('fb-0')).toEqual(contract.err('BAD_INPUT'));
-  expect(contract.parseAnchorSiblingName('memory-curation')).toEqual(contract.ok('memory-curation'));
+  expect(contract.parseAnchorSiblingName('archive-curation')).toEqual(contract.ok('archive-curation'));
   expect(contract.parseAnchorSiblingName(contract.NAMES.anchor)).toEqual(contract.err('BAD_INPUT'));
   expect(contract.parseSubagentFileName('agent-Agent_1.jsonl')).toEqual(contract.ok('Agent_1'));
   expect(contract.parseSubagentFileName('agent-../a.jsonl')).toEqual(contract.err('BAD_INPUT'));

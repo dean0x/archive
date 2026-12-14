@@ -16,7 +16,7 @@ afterEach(() => {
 });
 
 function fixtureWorker(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'memory-redact-worker-'));
+  const dir = mkdtempSync(join(tmpdir(), 'archive-redact-worker-'));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, 'worker.mjs');
   writeFileSync(path, `

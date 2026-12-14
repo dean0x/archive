@@ -6,7 +6,7 @@ export const PUBLISHED_PACKAGE_NAME = '@dean0x/archive';
 export const CLI_COMMAND_NAME = 'archive';
 
 export const NAMES = Object.freeze({
-  dataDir: '.memory',
+  dataDir: '.archive',
   ignoreFile: '.gitignore',
   project: 'project.json',
   archiveDir: 'archive',
@@ -27,10 +27,10 @@ export const NAMES = Object.freeze({
   shmSuffix: '-shm',
   lock: 'lock.db',
   maintenanceLock: 'maint.db',
-  gitInstallLock: 'memory-install.lock',
-  nonGitInstallLock: '.memory-install.lock',
-  anchorPrefix: 'memory-',
-  anchor: 'memory-anchor',
+  gitInstallLock: 'archive-install.lock',
+  nonGitInstallLock: '.archive-install.lock',
+  anchorPrefix: 'archive-',
+  anchor: 'archive-anchor',
   queueDir: 'queue',
   queueOverflow: '.overflow',
   queueOverflowClaimed: '.overflow-claimed',
@@ -49,8 +49,8 @@ export const NAMES = Object.freeze({
   captureWorkerCommand: 'capture-worker',
   claudeProjectDirEnv: 'CLAUDE_PROJECT_DIR',
   claudeConfigDirEnv: 'CLAUDE_CONFIG_DIR',
-  projectRootEnv: 'MEMORY_PROJECT_ROOT',
-  internalEnv: 'MEMORY_INTERNAL',
+  projectRootEnv: 'ARCHIVE_PROJECT_ROOT',
+  internalEnv: 'ARCHIVE_INTERNAL',
 });
 
 export function indexName(generation: number): Result<string> {

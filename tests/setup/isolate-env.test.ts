@@ -17,7 +17,7 @@ it('sets HOME to a temporary folder before the test file loads', () => {
 it('removes inherited Claude, Git, and internal overrides before imports', () => {
   const overrides = Object.keys(envAtImport).filter((key) =>
     key.startsWith('CLAUDE_') || key.startsWith('GIT_') ||
-    key === 'XDG_CONFIG_HOME' || key === 'MEMORY_INTERNAL',
+    key === 'XDG_CONFIG_HOME' || key === 'ARCHIVE_INTERNAL',
   );
   expect(overrides.sort()).toEqual(['GIT_CONFIG_NOSYSTEM']);
   expect(envAtImport.GIT_CONFIG_NOSYSTEM).toBe('1');

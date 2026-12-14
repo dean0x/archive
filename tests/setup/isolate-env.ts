@@ -8,7 +8,7 @@ const home = mkdtempSync(join(tmpdir(), 'archive-test-home-'));
 
 for (const key of Object.keys(process.env)) {
   if (key.startsWith('CLAUDE_') || key.startsWith('GIT_') ||
-      key === 'XDG_CONFIG_HOME' || key === 'MEMORY_INTERNAL') {
+      key === 'XDG_CONFIG_HOME' || key === 'ARCHIVE_INTERNAL') {
     delete process.env[key];
   }
 }
