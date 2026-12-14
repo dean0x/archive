@@ -713,3 +713,21 @@ describe('withTx', () => {
     }
   });
 });
+
+describe('read-only open beside a running writer', () => {
+  it('verifies and reads while a write transaction holds its journal, since that journal is not hot', () => {
+    const env = fresh();
+    const writer = unwrapStore(createStore(env.project, options));
+    const seen = value(writeTx(writer, tx => {
+      tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
+      const journalExists = existsSync(`${env.dbPath}-journal`);
+      const reader = openStoreReadOnly(env.project, options);
+      const count = reader.ok ? readTx(reader.value, snapshot => ok(snapshot.get('SELECT count(*) AS n FROM config'))) : reader;
+      if (reader.ok) closeStore(reader.value);
+      return ok({ journalExists, opened: reader.ok, count });
+    }));
+
+    expect(seen).toEqual({ journalExists: true, opened: true, count: ok({ n: 0 }) });
+    closeStore(writer);
+  });
+});
