@@ -509,3 +509,15 @@ The Orchestrator chose option A on 2026-12-14, under the plan rule "if a require
 - TP-101 (AC-10) Orphan stage, leftover journal file or failed guarded cleanup keeps purge debt until cleanup and the journal check both succeed
 - TP-102 (AC-10) After completed purge a byte scan finds no purged text in the database or a journal file
 - TP-110 (AC-11) Status reports source loss, promoted notices, parked batches, pending purges and purge debt
+
+## Amendment N-1: final archive names (2026-12-14)
+
+Archive contract v18 (22f6e48 on feat/archive-foundation) sets the final names. memory-archive sent them at the Orchestrator's request. There is no behavior change. The plan text above is unchanged; its sha256 before this amendment starts with 18599d6d. Read the old names above as the new names:
+
+- `.memory/` is `.archive/`. The store is `.archive/curation/curation.db`.
+- The anchor sibling prefix `memory-` is `archive-`. The install record is `archive-curation-install`.
+- `MEMORY_INTERNAL` is `ARCHIVE_INTERNAL`. `MEMORY_PROJECT_ROOT` is `ARCHIVE_PROJECT_ROOT`.
+- The install locks are `archive-install.lock` and `.archive-install.lock`.
+- The published package is `@dean0x/archive` with the command `archive` (D-561). Workspace packages stay `@internal/*`.
+- Code takes these names from `NAMES` in `@internal/contract` and writes no literals.
+- README: curation adds a "## Curation API" section after "## Archive API" in Step 8. The archive owns the other README sections.
