@@ -6,7 +6,8 @@ import { compileGitleaksRule, GITLEAKS_RULES } from '../src/redact/rules.js';
 import { createRedactionRunner, REDACTION_DEADLINE_MS, REDACTION_DROP } from '../src/redact/runner.js';
 import { scanSecrets } from '../src/redact/scan.js';
 
-const BUDGET_MS = REDACTION_DEADLINE_MS + 200;
+// A non-drop reply proves the runner met its deadline. Allow for wall-clock overhead here.
+const RUNNER_WALL_MS = REDACTION_DEADLINE_MS + 200;
 const SIZE = 64 * 1024;
 const workerEntry = new URL('../dist/redact/worker-entry.js', import.meta.url);
 const cases = GITLEAKS_RULES.map(rule => [rule.id, rule] as const);
@@ -23,21 +24,20 @@ it.each(cases)('%s stays in its budget on a 64 KiB incomplete sample', async (_i
   } else if (rule.disposition === 'runner-only') {
     const runner = createRedactionRunner(workerEntry);
     try {
-      const result = await runner.redact(text, SIZE);
-      expect(result.ok).toBe(true);
-      if (result.ok && result.value.text === REDACTION_DROP.text) expect(result.value).toEqual(REDACTION_DROP);
+      expect(unwrap(await runner.redact(text, SIZE)).text).not.toBe(REDACTION_DROP.text);
     } finally {
       runner.close();
     }
   } else {
     expect(scanSecrets(text).ok).toBe(true);
   }
-  expect(performance.now() - start).toBeLessThan(BUDGET_MS);
+  const budget = rule.target === 'text' && rule.disposition === 'runner-only' ? RUNNER_WALL_MS : REDACTION_DEADLINE_MS;
+  expect(performance.now() - start).toBeLessThan(budget);
 });
 
 it.each(Object.entries(CUSTOM_PATHOLOGICAL_INPUTS))('%s scans 64 KiB in its budget', (_id, text) => {
   expect(Buffer.byteLength(text)).toBe(SIZE);
   const start = performance.now();
   expect(scanSecrets(text).ok).toBe(true);
-  expect(performance.now() - start).toBeLessThan(BUDGET_MS);
+  expect(performance.now() - start).toBeLessThan(REDACTION_DEADLINE_MS);
 });
