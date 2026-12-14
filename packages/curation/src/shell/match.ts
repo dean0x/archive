@@ -20,9 +20,10 @@ export interface MatchDeps {
 }
 
 export interface MatchResult {
-  readonly hits: readonly { readonly itemId: string }[];
+  // The contract type has mutable arrays, so the result has them too.
+  hits: { itemId: string }[];
   /** False means that some text was not scanned. The caller must report not clean and exit nonzero. */
-  readonly complete: boolean;
+  complete: boolean;
 }
 
 // Under Vitest this module runs from its `.ts` source and Node strips the types of the worker file.

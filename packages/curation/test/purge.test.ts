@@ -2,8 +2,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { err, ok, parseSessionId } from '@internal/contract';
-import type { ArchiveEvent, Citation, SessionId } from '@internal/contract';
+import type { ArchiveEvent, Citation, ForgetParticipant, Result, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it } from 'vitest';
+import { toContractResult } from '../src/core/errors.js';
 import type { ShellResult } from '../src/core/errors.js';
 import { parseForgetSessions, parseMatchRequest, planDeletions } from '../src/core/purge.js';
 import type { RuleItem } from '../src/core/rules.js';
@@ -16,8 +17,9 @@ import type { Store, StoreOptions } from '../src/shell/db.js';
 import { archive } from '../src/shell/ports.js';
 import { matchCopies } from '../src/shell/match.js';
 import type { MatchDeps } from '../src/shell/match.js';
-import { completeForget, drainDeletions, failClosedChildren, prepareForget } from '../src/shell/purge.js';
-import type { ChildControl, PurgeArchive, PurgeDeps } from '../src/shell/purge.js';
+import { forgetParticipant } from '../src/index.js';
+import { completeForget, createForgetParticipant, drainDeletions, failClosedChildren, prepareForget } from '../src/shell/purge.js';
+import type { ChildControl, ForgetOptions, PurgeArchive, PurgeDeps } from '../src/shell/purge.js';
 import { purgeItems, purgeSessions, settlePurgeDebt } from '../src/shell/purge-tx.js';
 import type { PurgeEnv, StagePort, StageText } from '../src/shell/purge-tx.js';
 import { commitPlan, readActiveIndex, readSnapshot, verifyGuard } from '../src/shell/store.js';
@@ -1075,5 +1077,117 @@ describe('match', () => {
     seedCopies(env);
 
     expect(hitIds(matchCopies(env.project, new RegExp(MARKER), 1, matchDeps())).complete).toBe(false);
+  });
+});
+
+// ---- the forget participant ----
+
+const participantOptions = (over: ForgetOptions = {}): ForgetOptions => ({
+  children: childSpy(), newToken: tokens(TOKEN_A, TOKEN_B), now: () => T0 + 100, busyMs: 500, ...over,
+});
+
+/** The caller order of the contract: prepare, then the archive forget, then complete with its outcome. */
+function forgetAsCaller(
+  participant: ForgetParticipant, env: Env, sessions: readonly number[], archiveForget: () => Result<void>,
+): Result<void> {
+  const prepared = participant.prepare(env.project, sessions.map(sid));
+  if (!prepared.ok) return prepared;
+  const archived = archiveForget();
+  return participant.complete(env.project, prepared.value.token, { ok: archived.ok });
+}
+
+describe('the forget participant', () => {
+  // TP-89, TP-92
+  it('prepares, completes and matches through the contract slot', () => {
+    const env = setup();
+    seedWorld(env);
+    const participant: ForgetParticipant = createForgetParticipant(participantOptions());
+
+    const prepared = good(participant.prepare(env.project, [sid(S1)]));
+    expect(pending(env)).toEqual([{ token: prepared.token, session_id: sid(S1), confirmed: 0 }]);
+    expect(good(participant.match(env.project, new RegExp(MARKER), 5_000)).hits.length).toBeGreaterThan(0);
+    tombstone(env, 1, S1);
+    expect(participant.complete(env.project, prepared.token, { ok: true })).toEqual(ok(undefined));
+
+    expect(pending(env)).toEqual([]);
+    expect(good(participant.match(env.project, new RegExp(MARKER), 5_000))).toEqual({ hits: [], complete: true });
+    expect(count(env, 'items')).toBe(1);
+  });
+
+  // TP-90 (library side)
+  it('stops the caller when prepare refuses, so the archive forget never runs and the data stays', () => {
+    const env = setup();
+    seedWorld(env);
+    claimAt(env, T0, 4242);
+    const participant = createForgetParticipant(participantOptions({ children: failClosedChildren }));
+    let archiveRuns = 0;
+
+    const result = forgetAsCaller(participant, env, [S1], () => { archiveRuns += 1; return ok(undefined); });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(archiveRuns).toBe(0);
+    expect(count(env, 'pending_purges')).toBe(0);
+    expect(count(env, 'items')).toBe(3);
+  });
+
+  // TP-94
+  it('keeps the block after a failed archive forget, and a later forget finishes it', () => {
+    const env = setup();
+    seedWorld(env);
+    const participant = createForgetParticipant(participantOptions());
+
+    expect(forgetAsCaller(participant, env, [S1], () => err('LOCK_BUSY'))).toEqual(ok(undefined));
+    expect(pending(env)).toHaveLength(1);
+    expect(count(env, 'items')).toBe(3);
+
+    expect(forgetAsCaller(participant, env, [S1], () => { tombstone(env, 1, S1); return ok(undefined); })).toEqual(ok(undefined));
+    expect(pending(env)).toEqual([]);
+    expect(count(env, 'items')).toBe(1);
+  });
+
+  it('tells a blocked retry from a refusal with contract codes only', () => {
+    const env = setup();
+    seedWorld(env);
+    const busy = scripted({ resolveCitation: [err('LOCK_BUSY')] });
+    const participant = createForgetParticipant(participantOptions());
+    const token = good(participant.prepare(env.project, [sid(S1)])).token;
+
+    expect(createForgetParticipant(participantOptions({ archive: busy.port })).complete(env.project, token, { ok: true }))
+      .toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(participant.complete(env.project, token, { ok: true })).toMatchObject({ ok: false, error: { code: 'CONCURRENT_CHANGE' } });
+    expect(participant.complete(env.project, TOKEN_B, { ok: true })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    expect(participant.complete(env.project, 'bad', { ok: true })).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(participant.prepare(env.project, [])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(participant.prepare(env.project, Array.from({ length: 201 }, (_, index) => sid(index + 1))))
+      .toMatchObject({ ok: false, error: { code: 'LIMIT_TOO_LARGE' } });
+    expect(toContractResult(purgeSessions(env.store, envOf({ stages: failingStages() }), [sid(S3)])))
+      .toMatchObject({ ok: false, error: { code: 'IO_ERROR' } });
+    expect(pending(env)).toHaveLength(1);
+  });
+
+  it('refuses a store that is not a curation store', () => {
+    const env = setup();
+    closeStore(env.store);
+    writeFileSync(env.dbPath, Buffer.from('not a database'), { mode: 0o600 });
+    const participant = createForgetParticipant(participantOptions());
+
+    expect(participant.prepare(env.project, [sid(S1)])).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+  });
+
+  it('reports a project without a store as not found for prepare and complete, and clean for match', () => {
+    const project = createTestProject();
+    const participant = createForgetParticipant(participantOptions());
+
+    expect(participant.prepare(project.project, [sid(S1)])).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    expect(participant.complete(project.project, TOKEN_A, { ok: true })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    expect(participant.match(project.project, /x/, 1_000)).toEqual(ok({ hits: [], complete: true }));
+  });
+
+  it('exports the library participant bound to the real archive', () => {
+    const project = createTestProject();
+    const typed: ForgetParticipant = forgetParticipant;
+
+    expect(Object.keys(typed).sort()).toEqual(['complete', 'match', 'prepare']);
+    expect(typed.prepare(project.project, [sid(S1)])).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
   });
 });

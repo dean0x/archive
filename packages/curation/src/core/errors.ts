@@ -1,4 +1,5 @@
-import type { Result } from '@internal/contract';
+import { err } from '@internal/contract';
+import type { ErrorCode, Result } from '@internal/contract';
 
 export const CURATION_ERROR_CODES = Object.freeze([
   'CURATION_TEXT', 'CURATION_SCHEMA', 'CURATION_LIMIT', 'CURATION_EVIDENCE',
@@ -40,4 +41,36 @@ export type ShellResult<T> = Result<T> | CurationResult<T>;
 
 export function curationErr(code: CurationErrorCode): CurationFailure {
   return { ok: false, error: { code, message: MESSAGES[code] } };
+}
+
+// A participant crosses the contract, which names archive codes only. Each curation code maps to the
+// archive code that tells the caller what to do: retry (LOCK_BUSY, CONCURRENT_CHANGE), refuse, or report.
+const CONTRACT_CODES = {
+  CURATION_TEXT: 'BAD_INPUT',
+  CURATION_SCHEMA: 'INTERNAL',
+  CURATION_LIMIT: 'LIMIT_TOO_LARGE',
+  CURATION_EVIDENCE: 'BAD_INPUT',
+  CURATION_TRANSITION: 'BAD_INPUT',
+  CURATION_PINNED: 'BAD_INPUT',
+  CURATION_STORE_FOREIGN: 'UNTRUSTED_FILE',
+  CURATION_STORE_EXISTS: 'CONCURRENT_CHANGE',
+  CURATION_STORE_JOURNAL: 'IO_ERROR',
+  CURATION_PURGE_PENDING: 'CONCURRENT_CHANGE',
+  CURATION_STALE: 'CONCURRENT_CHANGE',
+  CURATION_CURSOR: 'INTERNAL',
+  CURATION_OUTBOX_FULL: 'LIMIT_TOO_LARGE',
+  CURATION_CLAIM_HELD: 'LOCK_BUSY',
+  CURATION_SLOT_LIMIT: 'LIMIT_TOO_LARGE',
+  CURATION_PURGE_INCOMPLETE: 'IO_ERROR',
+} as const satisfies Record<CurationErrorCode, ErrorCode>;
+
+function isCurationCode(code: ErrorCode | CurationErrorCode): code is CurationErrorCode {
+  return Object.hasOwn(CONTRACT_CODES, code);
+}
+
+/** Replace a curation failure with the archive code that the contract allows. A success stays as it is. */
+export function toContractResult<T>(result: ShellResult<T>): Result<T> {
+  if (result.ok) return result;
+  const { code } = result.error;
+  return err(isCurationCode(code) ? CONTRACT_CODES[code] : code);
 }

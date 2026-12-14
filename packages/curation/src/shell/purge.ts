@@ -1,16 +1,19 @@
 import { err, ok } from '@internal/contract';
-import type { ProjectRef, SessionId } from '@internal/contract';
-import { curationErr } from '../core/errors.js';
+import type { ForgetParticipant, ProjectRef, SessionId } from '@internal/contract';
+import { curationErr, toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { MAX_PENDING_ROWS, parseForgetSessions, planDeletions } from '../core/purge.js';
 import { markSourceGone } from '../core/rules.js';
 import type { RuleItem } from '../core/rules.js';
-import { claimIsLive, isToken, mintToken } from './claims.js';
-import { deadlineIn, withTx } from './db.js';
+import { claimIsLive, isToken, mintToken, randomToken } from './claims.js';
+import { closeStore, deadlineIn, openStore, withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
+import { matchCopies } from './match.js';
+import type { MatchDeps } from './match.js';
+import { archive } from './ports.js';
 import type { ArchivePort } from './ports.js';
-import { purgeSessions, purgeWrite, readPendingRows, settlePurgeDebt } from './purge-tx.js';
-import type { PendingRow, PurgeEnv } from './purge-tx.js';
+import { noStages, purgeSessions, purgeWrite, readPendingRows, settlePurgeDebt } from './purge-tx.js';
+import type { PendingRow, PurgeEnv, StagePort } from './purge-tx.js';
 import { damaged, int } from './rows.js';
 import { commitBuiltPlan, loadItems, readClaim, readIdentity } from './store.js';
 import type { ClaimInfo, CommitPlan, ItemWrite, OpRecord, StoredItem, WriteGuard } from './store.js';
@@ -308,3 +311,61 @@ export function drainDeletions(store: Store, deps: PurgeDeps): ShellResult<Drain
     complete, pages, purgedSessions, markedItems, pending: last.value.pending.length > 0, purgeDebt: last.value.purgeDebt,
   }));
 }
+
+// ---- the forget participant ----
+
+/** The busy wait of one store step: the same 2 seconds that the archive waits for its main lock. */
+const DEFAULT_BUSY_MS = 2_000;
+
+export interface ForgetOptions {
+  /** The archive reads. The default is the bound public export. */
+  readonly archive?: PurgeArchive;
+  /** The default fails closed when a live claim exists. */
+  readonly children?: ChildControl;
+  readonly stages?: StagePort;
+  readonly newToken?: () => string;
+  readonly now?: () => number;
+  readonly busyMs?: number;
+  /** A test seam: the regex worker file. */
+  readonly workerUrl?: URL;
+}
+
+function withStore<T>(p: ProjectRef, deps: PurgeDeps, run: (store: Store) => ShellResult<T>): ShellResult<T> {
+  const opened = openStore(p, { deadline: deadlineIn(deps.busyMs), archive: deps.archive });
+  if (!opened.ok) return opened;
+  try {
+    return run(opened.value);
+  } finally {
+    closeStore(opened.value);
+  }
+}
+
+/**
+ * The forget participant of the contract, bound to the store and to an archive. Each call opens the store,
+ * runs one step and closes it. A failure carries an archive code: `LOCK_BUSY` and `CONCURRENT_CHANGE` keep
+ * the block and ask for a retry, `NOT_FOUND` names an unknown token or an absent store, `BAD_INPUT` and
+ * `LIMIT_TOO_LARGE` refuse the input, and `IO_ERROR` after `complete` means that the data is gone but the
+ * purge debt is open. Match reports a project without a store as clean.
+ */
+export function createForgetParticipant(options: ForgetOptions = {}): ForgetParticipant {
+  const deps: PurgeDeps = {
+    archive: options.archive ?? archive,
+    children: options.children ?? failClosedChildren,
+    stages: options.stages ?? noStages,
+    newToken: options.newToken ?? randomToken,
+    now: options.now ?? Date.now,
+    busyMs: options.busyMs ?? DEFAULT_BUSY_MS,
+  };
+  const matchDeps: MatchDeps = {
+    archive: deps.archive, stages: deps.stages, ...(options.workerUrl === undefined ? {} : { workerUrl: options.workerUrl }),
+  };
+  const participant: ForgetParticipant = {
+    prepare: (p, sessionIds) => toContractResult(withStore(p, deps, store => prepareForget(store, deps, sessionIds))),
+    complete: (p, token, outcome) => toContractResult(withStore(p, deps, store => completeForget(store, deps, token, outcome))),
+    match: (p, regex, deadlineMs) => matchCopies(p, regex, deadlineMs, matchDeps),
+  };
+  return Object.freeze(participant);
+}
+
+/** The participant that the package exports: real archive, no child control yet, no stage files. */
+export const forgetParticipant: ForgetParticipant = createForgetParticipant();
