@@ -85,8 +85,10 @@ interface Context {
   readonly stuck: Set<string>;
   /** Items that wait for the next round, for example after a busy lock. */
   readonly later: Set<string>;
-  /** A SessionStart item gave a catch-up of the known sources. */
+  /** A SessionStart item gave a catch-up of the known sources, and it has not reached the last known session. */
   catchUpDue: boolean;
+  /** The last session that the catch-up of this worker compared. The next round goes on after it. */
+  catchUpAfter: SessionId | null;
   /** A SessionStart item started the backfill, and it has not reached the end of every folder. */
   backfillDue: boolean;
   /** The last run of a catch-up or backfill failed. Another round would fail the same way. */
@@ -427,9 +429,11 @@ async function startupRun(context: Context): Promise<Result<void>> {
   const scan = scanContexts(context, tombstoned.value);
   if (!scan.ok) return scan;
   if (context.catchUpDue) {
-    context.catchUpDue = false;
-    const step = await runCatchUp(scan.value.catchUp, null, context.options.catchUpSessions ?? CATCHUP_SESSIONS);
+    const step = await runCatchUp(scan.value.catchUp, context.catchUpAfter, context.options.catchUpSessions ?? CATCHUP_SESSIONS);
     if (!step.ok) return step;
+    // One run compares a bounded page of the known sessions. The next round goes on from its cursor.
+    context.catchUpDue = !step.value.complete;
+    context.catchUpAfter = step.value.complete ? null : step.value.after;
   }
   if (!context.backfillDue) return ok(undefined);
   const state = readState(context.p);
@@ -472,6 +476,7 @@ async function runRound(context: Context): Promise<Result<void>> {
     logCode(p, scan.error.code);
     context.passStuck = true;
     context.catchUpDue = false;
+    context.catchUpAfter = null;
     context.backfillDue = false;
   } else {
     context.passStuck = false;
@@ -568,7 +573,8 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, options: Worker
   const runner = options.runner ?? createRedactionRunner();
   const context: Context = {
     p, options, runner, root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
-    folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, backfillDue: false, passStuck: false,
+    folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, catchUpAfter: null, backfillDue: false,
+    passStuck: false,
     tally: { done: 0, tombstoned: 0, invalid: 0 },
   };
   try {

@@ -130,6 +130,18 @@ describe('the catch-up at SessionStart', () => {
     expect(storedEvents(p, sid(1))).toHaveLength(4);
   });
 
+  it('goes on from its cursor in the next rounds until it has compared every known session', async () => {
+    for (const n of [1, 2]) writeSession(p.root, sid(n), turn(p.root, n));
+    writeSession(p.root, SESSION, turn(p.root, 9));
+    // The first SessionStart captures all three sessions and takes the backfill to its end.
+    queue(p, 'SessionStart', SESSION);
+    await runWorkerOk(p);
+    for (const n of [1, 2]) appendSourceFile(join(sourceFolderFor(p.root), `${sid(n)}.jsonl`), jsonl(turn(p.root, n + 10)));
+    queue(p, 'SessionStart', SESSION);
+    await runWorkerOk(p, { catchUpSessions: 1 });
+    for (const n of [1, 2]) expect(storedEvents(p, sid(n))).toHaveLength(4);
+  });
+
   it('drops the offsets of a subagent file that is gone', async () => {
     const folder = sourceFolderFor(p.root);
     writeSession(p.root, sid(1), turn(p.root, 1));
