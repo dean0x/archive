@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import {
-  closeSync, constants, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync,
+  closeSync, constants, fstatSync, fsyncSync, ftruncateSync, futimesSync, lstatSync, mkdirSync,
   opendirSync, openSync, readdirSync, readSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
@@ -151,6 +151,15 @@ export function withSourceHandle<T>(path: string, fn: (fd: number, stat: BigIntS
   }
 }
 
+/** The first bytes of a user-owned source file, at most `maxBytes`. The caller takes only the complete lines. */
+export function readSourceHead(path: string, maxBytes: number): Result<Buffer> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > BLOCK_BYTES * 16) return err('BAD_INPUT');
+  return withSourceHandle(path, fd => {
+    const bytes = Buffer.allocUnsafe(maxBytes);
+    return ok(bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, 0)));
+  });
+}
+
 /** Read only the first complete line of a user-owned source file. */
 export function readSourceFirstLine(path: string): Result<string> {
   const line = withSourceHandle(path, fd => {
@@ -174,6 +183,14 @@ export function createPrivate(path: string, bytes: string | Uint8Array): Result<
 
 export function appendPrivate(path: string, bytes: string | Uint8Array): Result<void> {
   return withPrivateHandle(path, 'append', fd => persist(fd, bytes));
+}
+
+/** Set the modification time of a private file to now. A live worker does this to keep its pid file fresh. */
+export function touchPrivate(path: string, now: Date = new Date()): Result<void> {
+  return withPrivateHandle(path, 'update', fd => {
+    futimesSync(fd, now, now);
+    return ok(undefined);
+  });
 }
 
 export function removePrivate(path: string): Result<void> {
@@ -275,15 +292,17 @@ export function pidAlive(pid: number, signal: (pid: number, signal: 0) => void =
   }
 }
 
-export function listPrivateDir(path: string, maxEntries: number): Result<readonly string[]> {
+function listNames(
+  path: string, maxEntries: number, inspect: () => Result<BigIntStats | undefined>,
+): Result<readonly string[]> {
   if (!Number.isSafeInteger(maxEntries) || maxEntries < 0 || maxEntries > 1_000_000) return err('BAD_INPUT');
-  const before = inspectPrivate(path, 'directory');
+  const before = inspect();
   if (!before.ok) return before;
   if (before.value === undefined) return err('NOT_FOUND');
   try {
     const dir = opendirSync(path);
     try {
-      const after = inspectPrivate(path, 'directory');
+      const after = inspect();
       if (!after.ok || after.value?.ino !== before.value.ino || after.value.dev !== before.value.dev) return err('UNTRUSTED_FILE');
       const names: string[] = [];
       for (let i = 0; i <= maxEntries; i += 1) {
@@ -299,6 +318,19 @@ export function listPrivateDir(path: string, maxEntries: number): Result<readonl
   } catch {
     return err('IO_ERROR');
   }
+}
+
+export function listPrivateDir(path: string, maxEntries: number): Result<readonly string[]> {
+  return listNames(path, maxEntries, () => inspectPrivate(path, 'directory'));
+}
+
+/** List a user-owned folder of Claude Code: a real folder of this user, never a link. Its mode is not held to 0700. */
+export function listSourceDir(path: string, maxEntries: number): Result<readonly string[]> {
+  return listNames(path, maxEntries, () => {
+    const stat = statPath(path);
+    if (!stat.ok || stat.value === undefined) return stat;
+    return stat.value.isDirectory() && stat.value.uid === BigInt(process.getuid?.() ?? -1) ? stat : err('UNTRUSTED_FILE');
+  });
 }
 
 export function descriptorStat(fd: number): Result<BigIntStats> {

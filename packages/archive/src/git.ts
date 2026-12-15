@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { isAbsolute, normalize } from 'node:path';
-import { NAMES, err, ok } from '@internal/contract';
+import { NAMES, err, ok, parseCommitSha } from '@internal/contract';
 import type { Result } from '@internal/contract';
+import { statPath } from './fsx.js';
 
 const TIMEOUT_MS = 1_000;
 const MAX_OUTPUT = 1024 * 1024;
@@ -43,6 +44,48 @@ export function gitCommonDir(cwd: string): Result<string | null> {
     return err('NOT_A_PROJECT');
   }
   return ok(dir);
+}
+
+const MAX_WORKTREES = 256;
+
+/** HEAD of one git folder, read by argv. A folder that is absent, or that has no commit yet, gives null. */
+export function gitHead(gitDir: string): Result<string | null> {
+  if (!isAbsolute(gitDir) || CONTROL.test(gitDir)) return err('BAD_INPUT');
+  const folder = statPath(gitDir);
+  if (!folder.ok) return err('IO_ERROR');
+  if (folder.value === undefined || !folder.value.isDirectory()) return ok(null);
+  const git = runGit(gitDir, [`--git-dir=${gitDir}`, 'rev-parse', '--verify', '-q', 'HEAD']);
+  if (!git.ok) return git;
+  if (git.value.status !== 0) return ok(null);
+  const text = git.value.stdout.toString('utf8');
+  const head = parseCommitSha(text.endsWith('\n') ? text.slice(0, -1) : text);
+  return ok(head.ok ? head.value : null);
+}
+
+/** The work folders that `git worktree list --porcelain` reports, the main one first. A bare entry is left out. */
+export function gitWorktrees(root: string): Result<readonly string[]> {
+  const git = runGit(root, ['worktree', 'list', '--porcelain']);
+  if (!git.ok || git.value.status !== 0) return err('IO_ERROR');
+  const folders: string[] = [];
+  let bare = false;
+  let current: string | undefined;
+  const flush = (): void => {
+    if (current !== undefined && !bare) folders.push(current);
+    current = undefined;
+    bare = false;
+  };
+  for (const line of git.value.stdout.toString('utf8').split('\n')) {
+    if (line === '') flush();
+    else if (line === 'bare') bare = true;
+    else if (line.startsWith('worktree ')) {
+      flush();
+      const path = line.slice('worktree '.length);
+      if (isAbsolute(path) && normalize(path) === path && !CONTROL.test(path)) current = path;
+    }
+    if (folders.length > MAX_WORKTREES) return err('INPUT_TOO_LARGE');
+  }
+  flush();
+  return ok(folders);
 }
 
 export function gitTracked(root: string, relativePath: string): Result<boolean> {

@@ -90,6 +90,10 @@ export function parseCheckout(input: unknown): Result<Checkout> {
   return isCheckout(input) ? ok(input) : err('BAD_INPUT');
 }
 
+export function parseCommitSha(input: unknown): Result<string> {
+  return isCommitSha(input) ? ok(input) : err('BAD_INPUT');
+}
+
 function citationParts(input: unknown): readonly [string, number] | undefined {
   if (typeof input !== 'string' || input.length > 53) return undefined;
   const hash = input.indexOf('#');

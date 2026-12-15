@@ -4,7 +4,7 @@ export { err, ok } from './result.js';
 export type { Result } from './result.js';
 export { CLI_COMMAND_NAME, NAMES, PUBLISHED_PACKAGE_NAME, indexName } from './names.js';
 export {
-  parseAgentId, parseAnchorSiblingName, parseCheckout, parseCitation, parseFeedbackId, parseIndexName,
+  parseAgentId, parseAnchorSiblingName, parseCheckout, parseCitation, parseCommitSha, parseFeedbackId, parseIndexName,
   parseProjectId, parseQueueName, parseSessionId, parseStagingName, parseSubagentFileName,
 } from './ids.js';
 export type { AgentId, Checkout, Citation, ProjectId, SessionId } from './ids.js';
