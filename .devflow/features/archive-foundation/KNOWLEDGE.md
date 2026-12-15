@@ -15,7 +15,7 @@ updated: 2026-12-15
 - **KB-INV-1** The contract package does no I/O. It parses unknown input at the boundary and returns a `Result` with a fixed error code and a fixed message.
 - **KB-INV-2** Every file and folder name comes from contract `NAMES` and the id parsers. Pass a root-relative path to `guardPath` before any I/O.
 - **KB-INV-3** Only the archive project checks give the `ProjectRef` brand. Never build, copy or serialize a `ProjectRef` by hand.
-- **KB-INV-4** `node:sqlite` loads only in `packages/archive/src/sqlite.ts`. Only `lock.ts` imports that wrapper. A test enforces the importer allowlist.
+- **KB-INV-4** Each package has one SQLite owner file. In the archive it is `packages/archive/src/sqlite.ts`, and only `lock.ts` imports that wrapper. In curation it is `packages/curation/src/shell/db.ts`. `tests/import-direction.test.ts` enforces the owner list. SQLite never loads on the hook path (KB-INV-5).
 - **KB-INV-5** The built hook bundle never loads the lock, sqlite, the archive index or the redaction worker. A test walks the built chunk graph.
 - **KB-INV-6** After a holder gets `lock.db` or `maint.db`, it compares `fstat` of its handle with `lstat` of the path. If it cannot find the descriptor, it fails closed.
 - **KB-INV-7** Every hook path exits 0 and writes stdout at most once. Each handler runs under a time budget.
