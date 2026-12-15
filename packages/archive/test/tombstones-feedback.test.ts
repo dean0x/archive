@@ -65,7 +65,8 @@ it.each([NAMES.lock, `${NAMES.lock}${NAMES.journalSuffix}`, NAMES.state, NAMES.q
     const before = snapshot();
     const packaged = unwrap(checkPackagedProject(p.root));
     const open = vi.spyOn(fs, 'openSync');
-    const connect = vi.spyOn(sqlite, 'DatabaseSync');
+    // The constructor binding cannot be replaced, and every opened connection is closed, so a close spy sees any connection.
+    const connect = vi.spyOn(sqlite.DatabaseSync.prototype, 'close');
     syncBuiltinESMExports();
     try {
       expect(await appendFeedback(packaged, input)).toEqual(err('UNTRUSTED_FILE'));
