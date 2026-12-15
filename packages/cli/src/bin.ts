@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { NAMES } from '@internal/contract';
+import { ERROR_MESSAGES, NAMES } from '@internal/contract';
 
 process.umask(0o077);
 
@@ -11,8 +11,26 @@ function exitHook(output?: string): void {
   process.stdout.write(output, () => process.exit(0));
 }
 
+function write(stream: NodeJS.WriteStream, lines: readonly string[]): void {
+  for (const line of lines) stream.write(`${line}\n`);
+}
+
 const [, , command, event, extra] = process.argv;
-if (command === 'hook') {
+if (command === 'init' || command === 'uninstall' || command === 'doctor') {
+  // The lifecycle commands run in a terminal. They print fixed text and set the exit code; they never throw.
+  try {
+    const { runLifecycleCommand } = await import('./commands/run.js');
+    const outcome = await runLifecycleCommand(command, process.argv.slice(3), {
+      cwd: process.cwd(), node: process.execPath, entry: process.argv[1],
+    });
+    write(process.stdout, outcome.stdout);
+    write(process.stderr, outcome.stderr);
+    process.exitCode = outcome.exitCode;
+  } catch {
+    process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
+    process.exitCode = 1;
+  }
+} else if (command === 'hook') {
   try {
     const { readStdin } = await import('./stdin.js');
     const input = await readStdin(process.stdin);

@@ -24,7 +24,8 @@ export async function buildFixtureHook(): Promise<string> {
         plugin.onResolve({ filter: /^\.\/registry\.js$/ }, () => ({ path: registry }));
         // The fixture is one file run with SQLite off. The capture worker command is not part of what it tests, so the
         // import stays outside the file and nothing loads it.
-        plugin.onResolve({ filter: /^\.\/capture-worker\.js$/ }, args => ({ path: args.path, external: true }));
+        // The lifecycle commands (init, uninstall, doctor) are outside this fixture for the same reason.
+        plugin.onResolve({ filter: /^\.\/(?:capture-worker|commands\/run)\.js$/ }, args => ({ path: args.path, external: true }));
       },
     }],
   });

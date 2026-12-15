@@ -1,0 +1,58 @@
+import { checkActiveProject, hookEntries, loadLifecycle, settingsFile } from '@internal/archive';
+import { ok } from '@internal/contract';
+import type { ProjectRef, Result } from '@internal/contract';
+import { failure, success } from './types.js';
+import type { CommandContext, CommandResult } from './types.js';
+
+export interface UninstallOptions {
+  readonly purge: boolean;
+}
+
+/** Remove the exact hook entries of this tool first, so that no new hook starts a capture. Then undo each module. */
+function uninstallModules(p: ProjectRef, context: CommandContext): Result<void> {
+  const hooks = hookEntries(p.root, { node: context.node, entry: context.entry });
+  if (hooks.ok) {
+    const removed = settingsFile.remove(p, { hooks: hooks.value });
+    if (!removed.ok) return removed;
+  }
+  for (const registration of context.registry) {
+    const done = registration.uninstall(p);
+    if (!done.ok) return done;
+  }
+  return ok(undefined);
+}
+
+/** Every participant removes its own data. The first failure stops the run, so the data folder stays whole. */
+function purgeParticipants(p: ProjectRef, context: CommandContext): Result<void> {
+  for (const registration of context.registry) {
+    const purged = registration.purge?.purge(p) ?? ok(undefined);
+    if (!purged.ok) return purged;
+  }
+  return ok(undefined);
+}
+
+/**
+ * `uninstall` (contract 9.1, 7.5): restore the old settings and remove the entries of the modules, under the install
+ * lock. With `--purge` it also holds `maint.db` and the main lock, asks every purge participant to remove its data
+ * while `project.json` still exists, and only then undoes the modules and removes the data folder. A participant
+ * that fails stops the run with its code, and nothing in the data folder or the settings has changed.
+ */
+export async function runUninstall(context: CommandContext, options: UninstallOptions): Promise<CommandResult> {
+  const project = checkActiveProject(context.cwd);
+  if (!project.ok) return failure(project.error.code);
+  const p = project.value;
+  const loaded = await loadLifecycle();
+  if (!loaded.ok) return failure(loaded.error.code);
+  const lifecycle = loaded.value;
+  const done = lifecycle.withInstallLock(p.root, () => {
+    if (!options.purge) return uninstallModules(p, context);
+    return lifecycle.withPurgeLocks(p, () => {
+      const purged = purgeParticipants(p, context);
+      if (!purged.ok) return purged;
+      const modules = uninstallModules(p, context);
+      return modules.ok ? lifecycle.purgeData(p) : modules;
+    });
+  });
+  if (!done.ok) return failure(done.error.code);
+  return success(options.purge ? 'uninstalled and purged' : 'uninstalled');
+}
