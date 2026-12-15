@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok, parseProject } from '@internal/contract';
@@ -59,17 +60,27 @@ it('adopts its own folder on a second run and changes no byte', () => {
 });
 
 it('refuses the home folder and the filesystem root before it creates anything', () => {
+  // The test setup points HOME at a temp folder, so homedir() is a real folder that the check must refuse.
+  expect(preflightInit(homedir(), { probe: probeOk })).toEqual(err('ROOT_REFUSED'));
   expect(preflightInit('/', { probe: probeOk })).toEqual(err('ROOT_REFUSED'));
 });
 
 const POINTS: readonly CreatePoint[] = ['anchor', 'made', 'project', 'ignore', 'archive-dir', 'synced', 'renamed', 'parent-synced'];
+// A plain folder has no anchor file to write, so its kill points start at the temp folder.
+const PLAIN_POINTS = POINTS.slice(POINTS.indexOf('made'));
+const CRASH_CASES: ReadonlyArray<readonly [CreatePoint, boolean]> = [
+  ...POINTS.map(point => [point, true] as const),
+  ...PLAIN_POINTS.map(point => [point, false] as const),
+];
 
-it.each(POINTS)('survives a kill after the step %s: no data folder without project.json, and the next init completes', point => {
-  const root = fresh(true);
+it.each(CRASH_CASES)('survives a kill after the step %s (Git: %s): the data folder appears whole at the rename and the next init completes', (point, git) => {
+  const root = fresh(git);
   const crashed = spawnWithStdin(process.execPath, [crashChild, point], { input: '', cwd: root });
   expect(crashed).toMatchObject({ kind: 'failed', signal: 'SIGKILL' });
-  // At every point the data folder is absent or whole. Never an empty folder, never one without a valid project file.
-  if (existsSync(dataPath(root))) {
+  // The data folder is absent before the rename and whole from the rename on. Never an empty folder, never one without a valid project file.
+  const renamed = POINTS.indexOf(point) >= POINTS.indexOf('renamed');
+  expect(existsSync(dataPath(root))).toBe(renamed);
+  if (renamed) {
     expect(readProjectId({ root }).ok).toBe(true);
     expect(checkAdoptable(root)).toEqual(ok(undefined));
   }
@@ -77,7 +88,8 @@ it.each(POINTS)('survives a kill after the step %s: no data folder without proje
   const p = unwrap(createProject(plan(root)));
   expect(checkAdoptable(root)).toEqual(ok(undefined));
   expect(leftovers(root)).toEqual([]);
-  expect(readFileSync(join(root, NAMES.gitDir, NAMES.anchor), 'utf8')).toBe(`${p.projectId}\n`);
+  expect(existsSync(join(root, NAMES.gitDir, NAMES.anchor))).toBe(git);
+  if (git) expect(readFileSync(join(root, NAMES.gitDir, NAMES.anchor), 'utf8')).toBe(`${p.projectId}\n`);
   expect(unwrap(checkActiveProject(root)).projectId).toBe(p.projectId);
 });
 
