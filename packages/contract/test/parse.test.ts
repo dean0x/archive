@@ -31,10 +31,13 @@ const src = {
 };
 const queue = { v: 1, event: 'Stop', session_id: sid, agent_id: null, checkout: 'l:feature.work', at };
 
-it('derives working file names and the published names', () => {
+it('holds the final contract names and derives the index names', () => {
   expect(contract).toHaveProperty('NAMES');
   expect(contract.NAMES).toMatchObject({
-    dataDir: '.archive', gitInstallLock: 'archive-install.lock', nonGitInstallLock: '.archive-install.lock',
+    dataDir: '.archive', project: 'project.json',
+    anchor: 'archive-anchor', anchorPrefix: 'archive-',
+    gitInstallLock: 'archive-install.lock', nonGitInstallLock: '.archive-install.lock',
+    projectRootEnv: 'ARCHIVE_PROJECT_ROOT', internalEnv: 'ARCHIVE_INTERNAL',
     maintenanceLock: 'maint.db', queueDir: 'queue', queueOverflow: '.overflow',
     queueOverflowClaimed: '.overflow-claimed', queueTempPrefix: '.tmp-',
   });
