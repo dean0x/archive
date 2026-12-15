@@ -39,8 +39,8 @@ it('removes the file that proves the tree after every other file', () => {
 });
 
 it.each([
-  ['700', true], ['755', true], ['1777', true], ['1770', true],
-  ['770', false], ['707', false], ['777', false], ['775', false], ['757', false],
+  ['700', true], ['755', true], ['770', true], ['775', true], ['1777', true], ['1707', true],
+  ['707', false], ['777', false], ['757', false], ['702', false], ['2777', false],
 ])('judges a holding folder with the mode %s: removal allowed is %s', (mode, allowed) => {
   const root = fresh();
   chmodSync(root, parseInt(mode, 8));
@@ -61,8 +61,18 @@ it('removes nothing from a tree whose holding folder other users can write', () 
   const tree = join(root, `${NAMES.dataTempPrefix}0123456789ab`);
   mkdirSync(tree, { mode: 0o700 });
   writeFileSync(join(tree, NAMES.project), '{}', { mode: 0o600 });
-  chmodSync(root, 0o770);
+  chmodSync(root, 0o777);
   expect(removeTree(tree)).toEqual(err('UNTRUSTED_FILE'));
   expect(unlinked).toEqual([]);
   expect(existsSync(join(tree, NAMES.project))).toBe(true);
+});
+
+it.each(['775', '1777'])('removes a tree from a holding folder that the group can write or that has the sticky bit (mode %s)', mode => {
+  const root = fresh();
+  const tree = join(root, `${NAMES.dataTempPrefix}0123456789ab`);
+  mkdirSync(tree, { mode: 0o700 });
+  writeFileSync(join(tree, NAMES.project), '{}', { mode: 0o600 });
+  chmodSync(root, parseInt(mode, 8));
+  expect(removeTree(tree)).toEqual(ok(undefined));
+  expect(existsSync(tree)).toBe(false);
 });

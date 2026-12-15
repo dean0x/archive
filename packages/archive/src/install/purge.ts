@@ -56,7 +56,7 @@ function removeAnchor(location: ProjectLocation): Result<void> {
 /**
  * Remove the data folder of this project, after every participant has purged its own data. The caller holds the
  * install lock, `maint.db` and the main lock. The whole tree must pass the guards first, and the project folder must
- * not let other users replace entries: a link, a foreign owner, a wrong mode or a writable project folder refuses the
+ * not let other users replace entries: a link, a foreign owner, a wrong mode or a project folder that other users can write refuses the
  * purge and nothing is deleted. Then the folder moves away in one rename, so `project.json` stops resolving at once
  * and a holder that waited stops by the lock identity check (contract 2.5). A stop after that point leaves the temp
  * folder, and maybe the anchor. `finishPurge` ends the work and `uninstall --purge` runs it; the file `project.json`

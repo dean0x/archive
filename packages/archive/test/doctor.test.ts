@@ -81,14 +81,16 @@ it('reports an untrusted lock.db, state.json and queue folder and a present over
   expect(report()).toMatchObject({ untrusted: [], queue: { backlog: 0, overflow: true } });
 });
 
-it('counts the folders with the temp name of this tool and says when a purge would refuse', () => {
+it('counts the folders with the temp name of this tool and says when other users can write the folder, so a purge would refuse', () => {
   expect(report().cleanup).toEqual({ tempFolders: 0, removalRefused: false });
   mkdirSync(join(p.root, `${NAMES.dataTempPrefix}0123456789ab`), { mode: 0o700 });
   mkdirSync(join(p.root, `${NAMES.dataTempPrefix}not-ours`), { mode: 0o700 });
   expect(report().cleanup).toEqual({ tempFolders: 1, removalRefused: false });
-  chmodSync(p.root, 0o770);
+  chmodSync(p.root, 0o775);
+  expect(report().cleanup.removalRefused).toBe(false);
+  chmodSync(p.root, 0o777);
   expect(report().cleanup.removalRefused).toBe(true);
-  chmodSync(p.root, 0o1770);
+  chmodSync(p.root, 0o1777);
   expect(report().cleanup.removalRefused).toBe(false);
   chmodSync(p.root, 0o700);
 });

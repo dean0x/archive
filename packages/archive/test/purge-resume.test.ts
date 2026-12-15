@@ -153,7 +153,7 @@ it('refuses a folder in which Git tracks a path, in the finish of a purge and in
   expect(snapshot(tracked)).toEqual(before);
 });
 
-it.each(['770', '707', '777'])('refuses a purge when the project folder has the mode %s, and removes nothing', mode => {
+it.each(['707', '777'])('refuses a purge when other users can write the project folder, mode %s, and removes nothing', mode => {
   const p = installed(true);
   chmodSync(p.root, parseInt(mode, 8));
   const before = snapshot(p.root);
@@ -164,15 +164,25 @@ it.each(['770', '707', '777'])('refuses a purge when the project folder has the 
   expect(existsSync(dataPath(p.root))).toBe(false);
 });
 
+it.each(['770', '775'])('purges in a project folder that only the group can write (mode %s)', mode => {
+  const p = installed(true);
+  chmodSync(p.root, parseInt(mode, 8));
+  expect(purgeData(p)).toEqual(ok(undefined));
+  expect(existsSync(dataPath(p.root))).toBe(false);
+  expect(existsSync(anchorPath(p.root))).toBe(false);
+});
+
 it.each([['the project folder', ''], ['the git folder', NAMES.gitDir]])(
-  'checks ahead that a purge refuses when %s can be written by the group, with no change to any file', (_label, folder) => {
+  'checks ahead that a purge refuses when other users can write %s, with no change to any file', (_label, folder) => {
     const p = installed(true);
     expect(checkPurgeAllowed(p)).toEqual(ok(undefined));
-    chmodSync(join(p.root, folder), 0o770);
+    chmodSync(join(p.root, folder), 0o777);
     const before = snapshot(p.root);
     expect(checkPurgeAllowed(p)).toEqual(err('UNTRUSTED_FILE'));
     expect(snapshot(p.root)).toEqual(before);
-    chmodSync(join(p.root, folder), 0o700);
+    chmodSync(join(p.root, folder), 0o775);
+    expect(checkPurgeAllowed(p)).toEqual(ok(undefined));
+    chmodSync(join(p.root, folder), 0o1777);
     expect(checkPurgeAllowed(p)).toEqual(ok(undefined));
   },
 );
@@ -183,20 +193,30 @@ it('checks ahead that the project is still the active one', () => {
   expect(checkPurgeAllowed(p)).toEqual(err('NOT_ACTIVE'));
 });
 
-it.each(['1777', '1770'])('purges in a writable project folder that has the sticky bit (mode %s)', mode => {
-  const p = installed(true);
-  chmodSync(p.root, parseInt(mode, 8));
-  expect(purgeData(p)).toEqual(ok(undefined));
-  expect(existsSync(dataPath(p.root))).toBe(false);
-  expect(existsSync(anchorPath(p.root))).toBe(false);
-});
+it.each([['the project folder', ''], ['the git folder', NAMES.gitDir]])(
+  'purges when other users can write %s and it has the sticky bit (mode 1777)', (_label, folder) => {
+    const p = installed(true);
+    chmodSync(join(p.root, folder), 0o1777);
+    expect(purgeData(p)).toEqual(ok(undefined));
+    expect(existsSync(dataPath(p.root))).toBe(false);
+    expect(existsSync(anchorPath(p.root))).toBe(false);
+  },
+);
 
-it('refuses a purge when the git folder can be written by the group, and removes nothing', () => {
+it('refuses a purge when other users can write the git folder, and removes nothing', () => {
   const p = installed(true);
-  chmodSync(join(p.root, NAMES.gitDir), 0o770);
+  chmodSync(join(p.root, NAMES.gitDir), 0o777);
   const before = snapshot(p.root);
   expect(purgeData(p)).toEqual(err('UNTRUSTED_FILE'));
   expect(snapshot(p.root)).toEqual(before);
+});
+
+it('purges when only the group can write the git folder (mode 775)', () => {
+  const p = installed(true);
+  chmodSync(join(p.root, NAMES.gitDir), 0o775);
+  expect(purgeData(p)).toEqual(ok(undefined));
+  expect(existsSync(dataPath(p.root))).toBe(false);
+  expect(existsSync(anchorPath(p.root))).toBe(false);
 });
 
 it('refuses a purge when a folder of the tree can be written by the group, and removes nothing', () => {
@@ -207,25 +227,34 @@ it('refuses a purge when a folder of the tree can be written by the group, and r
   expect(snapshot(p.root)).toEqual(before);
 });
 
-it('refuses to finish a purge in a writable project folder, says so, and finishes after the mode is fixed', () => {
+it('refuses to finish a purge in a project folder that other users can write, says so, and finishes after the mode is fixed', () => {
   const p = killedAfter('renamed', true);
-  chmodSync(p.root, 0o770);
+  chmodSync(p.root, 0o777);
   expect(findPurgeLeftover(p.root)).toEqual(ok({ root: p.root, folders: 1, anchor: true, removalRefused: true }));
   const before = snapshot(p.root);
   expect(finishPurge(p.root)).toEqual(err('UNTRUSTED_FILE'));
   expect(snapshot(p.root)).toEqual(before);
-  chmodSync(p.root, 0o700);
+  chmodSync(p.root, 0o775);
+  expect(findPurgeLeftover(p.root)).toEqual(ok({ root: p.root, folders: 1, anchor: true, removalRefused: false }));
   expect(finishPurge(p.root)).toEqual(ok(true));
 });
 
-it('keeps a leftover folder in a writable project folder when init runs, and removes it after the mode is fixed', () => {
+it('keeps a leftover folder in a project folder that other users can write when init runs, and removes it after the mode is fixed', () => {
   const root = fresh(false);
   const folder = leftoverFolder(root, OWN);
-  chmodSync(root, 0o770);
+  chmodSync(root, 0o777);
   const before = snapshot(folder);
   unwrap(createProject(plan(root)));
   expect(snapshot(folder)).toEqual(before);
   chmodSync(root, 0o700);
+  unwrap(createProject(plan(root)));
+  expect(existsSync(folder)).toBe(false);
+});
+
+it('removes a leftover folder when init runs in a project folder that only the group can write (mode 775)', () => {
+  const root = fresh(false);
+  const folder = leftoverFolder(root, OWN);
+  chmodSync(root, 0o775);
   unwrap(createProject(plan(root)));
   expect(existsSync(folder)).toBe(false);
 });

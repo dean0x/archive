@@ -66,19 +66,19 @@ it('reports the data of a stopped purge in doctor, and reports nothing more afte
   expect(finished.stderr).toEqual([expect.stringMatching(/^NOT_ACTIVE: /u)]);
 });
 
-it('refuses to finish a purge in a writable project folder, explains it in doctor, and finishes after the mode is fixed', async () => {
+it('refuses to finish a purge in a project folder that other users can write, explains it in doctor, and finishes after the mode is fixed', async () => {
   const { root, context } = await initialized(true);
   killPurgeAfter(root, 'renamed');
-  chmodSync(root, 0o770);
+  chmodSync(root, 0o777);
   const before = snapshot(root);
   const refused = await runUninstall(context, { purge: true });
   expect(refused).toMatchObject({ exitCode: 1, stdout: [], stderr: [expect.stringMatching(/^UNTRUSTED_FILE: /u)] });
   expect(snapshot(root)).toEqual(before);
   const report = await runDoctor(context);
   expect(report.stderr).toEqual([
-    expect.stringMatching(/^NOT_ACTIVE: /u), expect.stringMatching(/did not finish/u), expect.stringMatching(/^Other users can write the project folder/u),
+    expect.stringMatching(/^NOT_ACTIVE: /u), expect.stringMatching(/did not finish/u), expect.stringMatching(/^The project folder or the git folder is writable by other users\./u),
   ]);
-  chmodSync(root, 0o700);
+  chmodSync(root, 0o775);
   expect(await runUninstall(context, { purge: true })).toMatchObject({ exitCode: 0, stdout: ['purge finished'] });
   expect(tempNames(root)).toEqual([]);
 });

@@ -79,7 +79,7 @@ export interface DoctorReport {
   readonly cleanup: {
     /** Folders under the project root with the temp name of this tool. `init` removes the ones that pass its checks. */
     readonly tempFolders: number;
-    /** Other users can write the project folder or the git folder, with no sticky bit. Purge and the `init` cleanup refuse. */
+    /** The project folder or the git folder is writable by other users (o+w), with no sticky bit. Purge and the `init` cleanup refuse. */
     readonly removalRefused: boolean;
   };
   readonly capture: { readonly lastAt: string | null; readonly stale: boolean; readonly uncapturedBytes: ByteCount };

@@ -104,14 +104,14 @@ it('gives the code of a participant that fails with a code of its own and leaves
   expect(existsSync(join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.install))).toBe(true);
 });
 
-it('refuses a purge in a project folder that the group can write, before any participant or hook change', async () => {
+it('refuses a purge in a project folder that other users can write, before any participant or hook change', async () => {
   const calls: Call[] = [];
   const stub = participant(NAMES.curationDir, calls, () => ok(undefined));
   const { root, context } = await initialized(false, [stub]);
   const settings = join(root, NAMES.claudeDir, NAMES.settingsLocal);
   const settingsBytes = readFileSync(settings);
   expect(settingsBytes.toString('utf8')).toContain('hook');
-  chmodSync(root, 0o775);
+  chmodSync(root, 0o777);
   const before = snapshot(root);
   const run = await runUninstall({ ...context, registry: [archiveRegistration, stub] }, { purge: true });
   expect(run).toMatchObject({ exitCode: 1, stdout: [], stderr: [expect.stringMatching(/^UNTRUSTED_FILE: [^\n]+$/u)] });
@@ -128,18 +128,32 @@ it('refuses a purge in a project folder that the group can write, before any par
   expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
 });
 
-it('refuses a purge in a git folder that the group can write, before any participant or hook change', async () => {
+it('refuses a purge in a git folder that other users can write, before any participant or hook change', async () => {
   const calls: Call[] = [];
   const stub = participant(NAMES.curationDir, calls, () => ok(undefined));
   const { root, context } = await initialized(true, [stub]);
   const gitDir = join(root, NAMES.gitDir);
-  chmodSync(gitDir, 0o775);
+  chmodSync(gitDir, 0o777);
   const before = snapshot(root);
   const run = await runUninstall({ ...context, registry: [archiveRegistration, stub] }, { purge: true });
   expect(run).toMatchObject({ exitCode: 1, stdout: [], stderr: [expect.stringMatching(/^UNTRUSTED_FILE: [^\n]+$/u)] });
   expect(calls).toEqual([]);
   expect(snapshot(root)).toEqual(before);
   expect(existsSync(join(gitDir, NAMES.anchor))).toBe(true);
+});
+
+it.each([
+  ['the project folder', '775', ''], ['the project folder', '1777', ''],
+  ['the git folder', '775', NAMES.gitDir], ['the git folder', '1777', NAMES.gitDir],
+])('completes a purge when %s has the mode %s', async (_label, mode, folder) => {
+  const calls: Call[] = [];
+  const stub = participant(NAMES.curationDir, calls, () => ok(undefined));
+  const { root, context } = await initialized(true, [stub]);
+  chmodSync(join(root, folder), parseInt(mode, 8));
+  const run = await runUninstall({ ...context, registry: [archiveRegistration, stub] }, { purge: true });
+  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged'] });
+  expect(calls).toHaveLength(1);
+  expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
 });
 
 it('does not call a participant for an uninstall without --purge', async () => {

@@ -5,7 +5,7 @@ import { failure } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
 
 const PURGE_UNFINISHED = 'A purge did not finish. Run "uninstall --purge" to remove the data that is left.';
-const REMOVAL_REFUSED = 'Other users can write the project folder or the git folder. A purge refuses until you remove that permission.';
+const REMOVAL_REFUSED = 'The project folder or the git folder is writable by other users. A purge refuses until you remove that permission.';
 
 /**
  * A project that is not active can still hold the data of a purge that stopped halfway. Name that after the code of

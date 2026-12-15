@@ -3,7 +3,7 @@ import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { inspectPrivate, listPrivateDir, removePrivate, removePrivateDir, statPath } from '../fsx.js';
 
-const OTHERS_WRITE = 0o022n;
+const OTHERS_WRITE = 0o002n;
 const STICKY = 0o1000n;
 
 const MAX_ENTRIES = 100_000;
@@ -44,10 +44,10 @@ export function collectTree(root: string): Result<TreeEntries> {
 }
 
 /**
- * Check a folder in which the tool removes entries by path. A folder that the group or other users can write, with no
- * sticky bit, lets them rename or replace an entry between the walk and the unlink. Such a folder gives
- * `UNTRUSTED_FILE`. Every folder inside a walked tree is private (mode 0700), so this check is for the folder that
- * holds the tree.
+ * Check a folder in which the tool removes entries by path. A folder that other users can write, with no sticky bit,
+ * lets them rename or replace an entry between the walk and the unlink. Such a folder gives `UNTRUSTED_FILE`. A folder
+ * that only the group can write is accepted: a default setup gives each user a private group. Every folder inside a
+ * walked tree is private (mode 0700), so this check is for the folder that holds the tree.
  */
 export function checkRemovalFolder(path: string): Result<void> {
   const stat = statPath(path);

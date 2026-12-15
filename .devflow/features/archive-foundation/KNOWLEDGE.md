@@ -39,7 +39,7 @@ updated: 2026-12-16
 - **KB-INV-15** A queue item leaves the queue only when its outcome is durable or the item is invalid. A retry stays queued. A fatal code stops the drain.
 - **KB-INV-16** The worker trusts no input. It copies five environment names, needs `ARCHIVE_INTERNAL` equal to `1`, runs all four project checks, and stops if its root differs from `ARCHIVE_PROJECT_ROOT`.
 - **KB-INV-17** Rule 7 (secret files) runs on tool pairs before the redaction runner. It errs to yes: a wrong yes drops one result, and a wrong no keeps a secret.
-- **KB-INV-18** A purge removes by path, so it refuses a project folder or git folder that group or other users can write without the sticky bit. `uninstall --purge` asks first (`checkPurgeAllowed`), and a refusal changes nothing.
+- **KB-INV-18** A purge removes by path, so it refuses a project folder or git folder that others can write (o+w) without the sticky bit. Group write alone does not refuse. `uninstall --purge` asks first (`checkPurgeAllowed`), and a refusal changes nothing.
 - **KB-INV-19** `install.json` records the exact hook commands that `init` wrote. Ownership is exact string equality. A look-alike command belongs to someone else and gives `SETTINGS_UNTRUSTED` when no owned entry exists.
 - **KB-AP-11** Do not read `IO_ERROR` from the runner as the drop marker. It means that no thread tried the text. The parser and the worker handle it by a fixed rule (see Gotchas).
 - **KB-AP-12** Do not make the queue item write synchronous. The write, sync and rename are asynchronous, so the budget timer of the hook can end a stalled disk.
