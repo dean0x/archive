@@ -33,15 +33,17 @@ It is not active. It has no CLI command and no hook. A later release registers t
 - `forgetParticipant` is the forget participant of the contract. Use `createForgetParticipant` to set options.
   The caller runs `prepare`, then the archive forget, then `complete`. `match` returns item IDs and a `complete` flag.
 - `commands` holds the command descriptors `status`, `show` and `purge`.
-  Each descriptor is also exported alone, with a formatter: `formatStatus`, `formatShow` and `formatPurge`.
+  The library also exports each descriptor alone: `statusCommand`, `showCommand` and `purgeCommand`.
+  Use `formatStatus`, `formatShow` and `formatPurge` to make the text of each report.
 - `ArchivePort`, `StagePort` and `StageText` are the port types. The default port uses the public archive API.
-- The store is `.archive/curation/curation.db`. It uses rollback-journal mode. A `-wal` or `-shm` file next to it is refused.
+- The store is `.archive/curation/curation.db`. It uses rollback-journal mode.
+  The library refuses a store with a `-wal` or `-shm` file next to it.
 - A participant returns contract error codes only. Curation codes stay inside the library.
 
 Main limits:
 
 - Curation does not start in a folder that is not a git project.
-- After a purge, `status` shows "purge incomplete" until the cleanup is done.
+- After a purge, `status` shows "purge incomplete" until the cleanup is complete.
 
 ## Local checks
 

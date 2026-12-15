@@ -309,8 +309,10 @@ function checkSidecar(
   const retry = rel.endsWith(NAMES.journalSuffix);
   let checked = once();
   for (let attempt = 1; retry && attempt < JOURNAL_TRIES && !checked.ok; attempt += 1) {
-    if (checked.error.code !== 'UNTRUSTED_FILE' || deadline.remainingMs() <= 0) break;
-    pauseMs(JOURNAL_PAUSE_MS);
+    // The pause uses only the time that the deadline has left.
+    const pause = Math.min(JOURNAL_PAUSE_MS, busyMs(deadline));
+    if (checked.error.code !== 'UNTRUSTED_FILE' || pause <= 0) break;
+    pauseMs(pause);
     checked = once();
   }
   return checked;

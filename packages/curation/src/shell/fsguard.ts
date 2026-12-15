@@ -91,9 +91,11 @@ export function removeCreatedEmptyFile(path: string, created: FileIdentity): Res
   }
 }
 
-/** Wait for a short time without a timer. Callers pass a small fixed bound. */
+/** Wait for a short time without a timer. The wait is at most MAX_PAUSE_MS, and zero for a value that is not finite. */
 export function pauseMs(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, Math.min(ms, MAX_PAUSE_MS)));
+  // Atomics.wait treats a NaN timeout as no timeout, so only a finite value sets the wait.
+  const bounded = Number.isFinite(ms) ? Math.max(0, Math.min(ms, MAX_PAUSE_MS)) : 0;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, bounded);
 }
 
 /** Read the first bytes of a leaf that must still be the inspected file. */

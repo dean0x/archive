@@ -94,7 +94,8 @@ export function createRecordWriter(p: ProjectRef): RecordWriter {
       tombstones += 1;
       unwrap(appendFixtureTombstone(p, { n: tombstones, session_id: session, deleted_at: DELETED_AT, reason }));
       if (deleteFiles) {
-        for (const suffix of [NAMES.jsonSuffix, NAMES.jsonlSuffix]) rmSync(sessionFile(p, session, suffix), { force: true });
+        // No force: a session file that is not at the expected path fails the test and never passes silently.
+        for (const suffix of [NAMES.jsonSuffix, NAMES.jsonlSuffix]) rmSync(sessionFile(p, session, suffix));
       }
       return tombstones;
     },

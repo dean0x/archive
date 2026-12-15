@@ -1,9 +1,11 @@
 // A child process for the concurrency tests. It runs against the built libraries, as a real caller does.
-//   create <root> 0 <at>   one createStore call at the clock time <at> (milliseconds), then print the result code
-//   open <root> <rounds>   rounds of a read-only open, then a write open with one commit
+//   create <root> 0 <at>            one createStore call at the clock time <at> (milliseconds), then print the result code
+//   open <root> <rounds> [<until>]  rounds of a read-only open, then a write open with one commit;
+//                                   with <until>, stop at that clock time (milliseconds), also when the test ends early
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [mode, root, rounds = '0', at = '0'] = process.argv.slice(2);
+const until = Number(at) > 0 ? Number(at) : Number.POSITIVE_INFINITY;
 const archive = await import(new URL('../../../archive/dist/index.js', import.meta.url).href);
 const db = await import(new URL('../../dist/shell/db.js', import.meta.url).href);
 const store = await import(new URL('../../dist/shell/store.js', import.meta.url).href);
@@ -25,7 +27,7 @@ if (mode === 'create') {
   tally('create', made);
   if (made.ok) db.closeStore(made.value);
 } else if (mode === 'open') {
-  for (let round = 0; round < Number(rounds); round += 1) {
+  for (let round = 0; round < Number(rounds) && Date.now() < until; round += 1) {
     const reader = db.openStoreReadOnly(project, { deadline });
     tally('read', reader);
     if (reader.ok) db.closeStore(reader.value);

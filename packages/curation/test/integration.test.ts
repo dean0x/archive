@@ -409,10 +409,10 @@ describe('the path guard for curation paths on a real archive', () => {
 
 // ---- the forget path of the library on a real archive ----
 
-function rowsOf(env: Env, sql: string): readonly Record<string, unknown>[] {
+function rowsOf(env: Env, sql: string, ...params: readonly string[]): readonly Record<string, unknown>[] {
   const db = new DatabaseSync(join(env.root, DB));
   try {
-    return db.prepare(sql).all();
+    return db.prepare(sql).all(...params);
   } finally {
     db.close();
   }
@@ -526,8 +526,8 @@ describe('the deletion drain on a real archive', () => {
     expect(report).toMatchObject({ complete: true, pending: false, purgeDebt: false, markedItems: 2, purgedSessions: 0 });
     const states = Object.fromEntries(rowsOf(env, 'SELECT id, state FROM items').map(row => [String(row.id).split('-')[0], row.state]));
     expect(states).toEqual({ alpha: 'active', lonely: 'retired', keep: 'active' });
-    expect(rowsOf(env, `SELECT DISTINCT gone FROM item_sources WHERE session_id = '${s2}'`)).toEqual([{ gone: 1 }]);
-    expect(rowsOf(env, `SELECT DISTINCT gone FROM item_sources WHERE session_id = '${s1}'`)).toEqual([{ gone: 0 }]);
+    expect(rowsOf(env, 'SELECT DISTINCT gone FROM item_sources WHERE session_id = ?', s2)).toEqual([{ gone: 1 }]);
+    expect(rowsOf(env, 'SELECT DISTINCT gone FROM item_sources WHERE session_id = ?', s1)).toEqual([{ gone: 0 }]);
     expect(rowsOf(env, `SELECT position FROM cursors WHERE name = 'deletions'`)).toEqual([{ position: 1 }]);
   });
 

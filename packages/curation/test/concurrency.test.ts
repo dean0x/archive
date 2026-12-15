@@ -19,6 +19,12 @@ const CHILD = new URL('./fixtures/concurrency-child.mjs', import.meta.url).pathn
 const DB = 'curation.db';
 const deadline = { remainingMs: () => 2_000 };
 const options: StoreOptions = { deadline };
+// The time limit of a stress test. A background child stops at the same limit, also when the test ends early.
+const STRESS_MS = 30_000;
+// The create rounds stop at the round limit or, after the minimum, at the time budget. A slow machine stays inside STRESS_MS.
+const CREATE_ROUNDS = 40;
+const MIN_CREATE_ROUNDS = 5;
+const CREATE_BUDGET_MS = 15_000;
 
 type Counts = Readonly<Record<string, number>>;
 
@@ -72,19 +78,23 @@ describe('stores that several processes use at once', () => {
     const runs = Array.from({ length: 5 }, () => run(['open', root, '80']));
     const finished = await Promise.all(runs.map(item => item.done));
 
-    expect(finished.map(item => item.status)).toEqual([0, 0, 0, 0, 0]);
+    expect(finished.map(item => item.status), finished.map(item => item.stderr).join('\n')).toEqual([0, 0, 0, 0, 0]);
     const counts = total(finished.map(item => item.counts));
     expect(forbidden(counts)).toEqual({});
     expect(counts['read:OK']).toBe(400);
     expect(counts['write:OK']).toBe(400);
     expect(counts['commit:OK']).toBe(400);
-  }, 30_000);
+  }, STRESS_MS);
 
   it('creates exactly one store from concurrent first creates and never leaves an empty file', async () => {
     const busy = freshStore();
-    const background = Array.from({ length: 6 }, () => run(['open', busy.root, '100000']));
+    const stopAt = String(Date.now() + STRESS_MS);
+    const background = Array.from({ length: 6 }, () => run(['open', busy.root, '100000', stopAt]));
+    const started = Date.now();
+    const more = (round: number): boolean =>
+      round < CREATE_ROUNDS && (round < MIN_CREATE_ROUNDS || Date.now() - started < CREATE_BUDGET_MS);
     try {
-      for (let round = 0; round < 40; round += 1) {
+      for (let round = 0; more(round); round += 1) {
         const target = createTestProject();
         const at = String(Date.now() + 200);
         const finished = await Promise.all(
@@ -92,6 +102,8 @@ describe('stores that several processes use at once', () => {
         );
         const counts = total(finished.map(item => item.counts));
 
+        // Each creator exits with status 0 only after it reports its one result.
+        expect(finished.map(item => item.status), finished.map(item => item.stderr).join('\n')).toEqual(Array.from({ length: 8 }, () => 0));
         expect(forbidden(counts)).toEqual({});
         expect(counts['create:OK']).toBe(1);
         expect(readdirSync(target.curationDir)).toEqual([DB]);
@@ -104,7 +116,7 @@ describe('stores that several processes use at once', () => {
       for (const item of background) item.child.kill('SIGTERM');
       await Promise.all(background.map(item => item.done));
     }
-  }, 30_000);
+  }, STRESS_MS);
 });
 
 describe('a create that fails after it made the file', () => {
@@ -159,6 +171,21 @@ describe('a create that fails after it made the file', () => {
     expect(result.ok).toBe(false);
     expect(lstatSync(path).size).toBe(1);
   });
+
+  it('keeps the empty file when a -journal file sits next to it', () => {
+    const target = createTestProject();
+    const path = join(target.curationDir, DB);
+    let extra: DatabaseSync | undefined;
+    const { result } = failingCreate(target, () => {
+      writeFileSync(`${path}${NAMES.journalSuffix}`, '', { mode: 0o600 });
+      extra = new DatabaseSync(path);
+    });
+    extra?.close();
+
+    expect(result.ok).toBe(false);
+    expect(readdirSync(target.curationDir).sort()).toEqual([DB, `${DB}${NAMES.journalSuffix}`]);
+    expect(lstatSync(path).size).toBe(0);
+  });
 });
 
 describe('the -journal check of an open', () => {
@@ -204,10 +231,10 @@ describe('the -journal check of an open', () => {
     expect(script.calls()).toBe(5);
   });
 
-  it('refuses at once when the deadline has no time left', () => {
+  it.each([0, 0.5, Number.NaN])('refuses at once when the deadline leaves no whole millisecond (%s)', left => {
     const { project } = freshStore();
     const script = refusing(100);
-    const opened = openStore(project, { deadline: { remainingMs: () => 0 }, archive: script.archive });
+    const opened = openStore(project, { deadline: { remainingMs: () => left }, archive: script.archive });
 
     expect(opened).toEqual(err('UNTRUSTED_FILE'));
     expect(script.calls()).toBe(1);
