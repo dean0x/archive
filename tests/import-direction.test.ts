@@ -105,6 +105,7 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
   const pending = [join(dist, 'bin.js')];
   const visited = new Set<string>();
   const forbidden: string[] = [];
+  const skipped: string[] = [];
   const limit = readdirSync(dist).length;
   for (let i = 0; i < limit && pending.length > 0; i += 1) {
     const file = pending.shift();
@@ -114,6 +115,13 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
     const heavy = /^\/\/ .*archive\/src\/(?:redact\/|(?:sqlite|lock|index|mcp|recall)(?:[./-]|$)).*/gmu;
     forbidden.push(...(source.match(heavy) ?? []));
     for (const id of importSpecifiers(source)) {
+      // The detached capture worker is the one chunk that may load the lock, SQLite and the runner. A hook never
+      // runs it: the bin loads the command chunk by a dynamic import, and that chunk loads the worker module at its
+      // first call. Both edges are dynamic and only the internal command takes them.
+      if (/(?:^|\/)(?:capture-)?worker-[A-Z0-9]{8}\.js$/u.test(id)) {
+        skipped.push(id);
+        continue;
+      }
       if (/node:(?:sqlite|worker_threads)|(?:^|\/)(?:worker-entry|lock|index|mcp|recall)(?:[.-]|$)/u.test(id)) {
         forbidden.push(id);
       }
@@ -126,6 +134,13 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
   expect(pending).toEqual([]);
   expect([...visited]).toEqual(expect.arrayContaining([expect.stringMatching(/\/hook-[^/]+\.js$/u)]));
   expect(forbidden).toEqual([]);
+  // The two dynamic edges exist, each target is in the build, and no walk went into either.
+  expect(skipped.map(id => id.replace(/-[A-Z0-9]{8}\.js$/u, '')).sort()).toEqual(['./capture-worker', './worker']);
+  const built = readdirSync(dist);
+  for (const id of skipped) {
+    expect(built).toContain(id.replace(/^\.\//u, ''));
+    expect(visited.has(join(dist, id))).toBe(false);
+  }
 });
 
 it('emits a standalone worker entry at the absolute bundle path', async () => {

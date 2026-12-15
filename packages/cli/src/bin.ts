@@ -22,6 +22,15 @@ if (command === 'hook') {
   } catch {
     process.exit(0);
   }
+} else if (command === NAMES.captureWorkerCommand && event === undefined) {
+  // The worker is a detached process with no terminal. It never prints and it always exits zero.
+  try {
+    const { runCaptureWorkerCommand } = await import('./capture-worker.js');
+    await runCaptureWorkerCommand();
+  } catch {
+    // A failed worker leaves its items in the queue for the next hook.
+  }
+  process.exit(0);
 } else {
   process.exitCode = 1;
 }

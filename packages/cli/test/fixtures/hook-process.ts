@@ -22,6 +22,9 @@ export async function buildFixtureHook(): Promise<string> {
       name: 'fixture-registry',
       setup(plugin) {
         plugin.onResolve({ filter: /^\.\/registry\.js$/ }, () => ({ path: registry }));
+        // The fixture is one file run with SQLite off. The capture worker command is not part of what it tests, so the
+        // import stays outside the file and nothing loads it.
+        plugin.onResolve({ filter: /^\.\/capture-worker\.js$/ }, args => ({ path: args.path, external: true }));
       },
     }],
   });
