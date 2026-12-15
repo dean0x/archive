@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import {
-  closeSync, constants, fstatSync, fsyncSync, ftruncateSync, futimesSync, lstatSync, mkdirSync,
-  opendirSync, openSync, readdirSync, readSync, renameSync, unlinkSync, writeFileSync,
+  closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, futimesSync, lstatSync, mkdirSync,
+  opendirSync, openSync, readdirSync, readSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -247,6 +247,118 @@ export function atomicWrite(
       const left = inspectPrivate(temp, 'file');
       if (left.ok && left.value?.dev === created.dev && left.value.ino === created.ino) removePrivate(temp);
     }
+  }
+}
+
+export interface UserFile {
+  readonly bytes: Buffer;
+  readonly stat: BigIntStats;
+}
+
+/**
+ * Read a file that this user owns and another tool created, so its mode is free. It is a regular file with one link and
+ * never a link. A missing file gives `undefined`. The handle is checked again after the open.
+ */
+export function readUserFile(path: string, maxBytes: number): Result<UserFile | undefined> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes >= 0x7fffffff) return err('BAD_INPUT');
+  const before = statPath(path);
+  if (!before.ok) return before;
+  if (before.value === undefined) return ok(undefined);
+  const uid = BigInt(process.getuid?.() ?? -1);
+  if (!before.value.isFile() || before.value.uid !== uid || before.value.nlink !== 1n) return err('UNTRUSTED_FILE');
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
+  } catch (cause) {
+    switch (errorCode(cause)) {
+      case 'ENOENT': return err('CONCURRENT_CHANGE');
+      case 'ELOOP': case 'ENOTDIR': return err('UNTRUSTED_FILE');
+      default: return err('IO_ERROR');
+    }
+  }
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1n || stat.dev !== before.value.dev || stat.ino !== before.value.ino) {
+      return err('CONCURRENT_CHANGE');
+    }
+    if (stat.size > BigInt(maxBytes)) return err('INPUT_TOO_LARGE');
+    const bytes = Buffer.alloc(Number(stat.size) + 1);
+    const count = readSync(fd, bytes, 0, bytes.length, 0);
+    return BigInt(count) === stat.size ? ok({ bytes: bytes.subarray(0, count), stat }) : err('CONCURRENT_CHANGE');
+  } catch {
+    return err('IO_ERROR');
+  } finally {
+    try { closeSync(fd); } catch { /* The read result stands. */ }
+  }
+}
+
+/**
+ * Replace a file of this user through an exclusive temp file and a rename. The temp file gets `mode` and its bytes are
+ * on disk before `beforeRename` runs. A failed check leaves the old file in place and removes the temp file.
+ */
+export function replaceUserFile(
+  path: string, bytes: Uint8Array, mode: number, beforeRename: () => Result<void>,
+): Result<void> {
+  const name = stagingName(basename(path));
+  if (!name.ok) return name;
+  const temp = join(dirname(path), name.value);
+  let created: BigIntStats | undefined;
+  try {
+    const written = withPrivateHandle(temp, 'exclusive', (fd, stat) => {
+      created = stat;
+      fchmodSync(fd, mode);
+      return persist(fd, bytes);
+    });
+    if (!written.ok) return written;
+    const check = beforeRename();
+    if (!check.ok) return check;
+    const staged = statPath(temp);
+    if (!staged.ok || created === undefined || staged.value?.dev !== created.dev || staged.value.ino !== created.ino) {
+      return err('UNTRUSTED_FILE');
+    }
+    renameSync(temp, path);
+    created = undefined;
+    return ok(undefined);
+  } catch {
+    return err('IO_ERROR');
+  } finally {
+    if (created !== undefined) {
+      const left = statPath(temp);
+      if (left.ok && left.value?.dev === created.dev && left.value.ino === created.ino) {
+        try { unlinkSync(temp); } catch { /* A leftover temp file is harmless. */ }
+      }
+    }
+  }
+}
+
+/** Flush the entries of a folder to disk, so a rename or a create in it survives a crash. */
+export function syncDirectory(path: string): Result<void> {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  } catch {
+    return err('IO_ERROR');
+  }
+  try {
+    fsyncSync(fd);
+    return ok(undefined);
+  } catch {
+    return err('IO_ERROR');
+  } finally {
+    try { closeSync(fd); } catch { /* The sync result stands. */ }
+  }
+}
+
+/** Remove an empty private folder. A missing folder is ok; a link or a foreign folder is refused. */
+export function removePrivateDir(path: string): Result<void> {
+  const current = inspectPrivate(path, 'directory');
+  if (!current.ok) return current;
+  if (current.value === undefined) return ok(undefined);
+  try {
+    rmdirSync(path);
+    return ok(undefined);
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('IO_ERROR');
   }
 }
 
