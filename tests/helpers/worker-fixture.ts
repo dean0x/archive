@@ -54,9 +54,13 @@ export function workerEnv(p: ProjectRef): NodeJS.ProcessEnv {
 
 const noWait = (): Promise<void> => Promise.resolve();
 
-/** Run the worker in this process, with the engine in this thread and no wait between the tail rechecks. */
+/**
+ * Run the worker in this process, with the engine in this thread and no wait between the tail rechecks. A test that
+ * passes `makeRunner` gets the runners that the worker makes from it, not the engine in this thread.
+ */
 export async function runWorker(p: ProjectRef, options: WorkerOptions = {}, env: NodeJS.ProcessEnv = workerEnv(p)) {
-  return runCaptureWorker(env, { runner: inProcessRunner, sleep: noWait, ...options });
+  const engine = options.makeRunner === undefined ? { runner: inProcessRunner } : {};
+  return runCaptureWorker(env, { ...engine, sleep: noWait, ...options });
 }
 
 export async function runWorkerOk(p: ProjectRef, options: WorkerOptions = {}): Promise<WorkerReport> {

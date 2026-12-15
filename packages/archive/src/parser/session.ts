@@ -264,27 +264,43 @@ function nowText(clock: () => number): Result<string> {
   return text === undefined ? err('BAD_INPUT') : ok(text);
 }
 
-/**
- * A failure of the runner on this text never lets the raw text through: it gives the marker. A runner that has no
- * thread left to try the text (`IO_ERROR`) gives an error instead, so the caller writes nothing and the item stays queued.
- */
-async function redactText(runner: RedactionRunner, text: string, cap: number): Promise<Result<RedactedText>> {
+type Redact = (text: string, cap: number) => Promise<Result<RedactedText>>;
+
+async function tryRedact(runner: RedactionRunner, text: string, cap: number): Promise<Result<RedactedText>> {
   try {
-    const redacted = await runner.redact(text, cap);
-    if (redacted.ok || redacted.error.code === 'IO_ERROR') return redacted;
-    return ok(REDACTION_DROP);
+    return await runner.redact(text, cap);
   } catch {
-    return ok(REDACTION_DROP);
+    return err('INTERNAL');
   }
 }
 
+/**
+ * Redact the texts of one batch with the runner. A text that fails gives the marker, never the raw text. A text that
+ * no thread tried (`IO_ERROR`) depends on the batch. Before any failure in the batch, the runner was spent by an
+ * earlier batch: the error ends the parse, nothing is written and the item stays queued. After a failure in the batch,
+ * its own texts used up the thread starts: the rest of the batch gets the marker and the batch is written.
+ */
+function redactorOf(runner: RedactionRunner): Redact {
+  let failed = false;
+  return async (text, cap) => {
+    const redacted = await tryRedact(runner, text, cap);
+    if (redacted.ok) {
+      if (redacted.value === REDACTION_DROP) failed = true;
+      return redacted;
+    }
+    if (redacted.error.code === 'IO_ERROR' && !failed) return redacted;
+    failed = true;
+    return ok(REDACTION_DROP);
+  };
+}
+
 /** One event after another: the runner takes a bounded queue and drops what it cannot hold. */
-async function redactDrafts(runner: RedactionRunner, drafts: readonly Draft[], head: string | null): Promise<Result<NewEvent[]>> {
+async function redactDrafts(redact: Redact, drafts: readonly Draft[], head: string | null): Promise<Result<NewEvent[]>> {
   const events: NewEvent[] = [];
   for (const draft of drafts) {
     const redacted = draft.fixed
       ? ok({ text: draft.text, redactions: 0, truncated: false })
-      : await redactText(runner, draft.text, capFor(draft.kind));
+      : await redact(draft.text, capFor(draft.kind));
     if (!redacted.ok) return redacted;
     events.push({
       ts: draft.ts, kind: draft.kind, agent: draft.agent, tool: draft.tool, tool_use_id: draft.toolUseId, head,
@@ -310,12 +326,11 @@ function titleOf(events: readonly NewEvent[]): string {
 
 /** The fields of a new header. Every string that the archive stores goes through the runner (contract 7.2, rule 9). */
 async function newSessionMeta(
-  request: ParseRequest, acc: Collected, events: readonly NewEvent[], now: string,
+  request: ParseRequest, redact: Redact, acc: Collected, events: readonly NewEvent[], now: string,
 ): Promise<Result<SessionMeta>> {
-  const { runner } = request;
-  const cwd = await redactText(runner, relativeCwd(request.p.root, acc.meta.cwd), CWD_CAP);
+  const cwd = await redact(relativeCwd(request.p.root, acc.meta.cwd), CWD_CAP);
   if (!cwd.ok) return cwd;
-  const branch = acc.meta.gitBranch === undefined ? undefined : await redactText(runner, acc.meta.gitBranch, BRANCH_CAP);
+  const branch = acc.meta.gitBranch === undefined ? undefined : await redact(acc.meta.gitBranch, BRANCH_CAP);
   if (branch !== undefined && !branch.ok) return branch;
   const { version, forkedFrom } = acc.meta;
   const parent = forkedFrom === undefined ? undefined : parseSessionId(forkedFrom);
@@ -365,7 +380,8 @@ export async function parseSession(request: ParseRequest): Promise<Result<Parsed
     if (!read.ok) return read;
   }
 
-  const redacted = await redactDrafts(request.runner, acc.drafts, request.head);
+  const redact = redactorOf(request.runner);
+  const redacted = await redactDrafts(redact, acc.drafts, request.head);
   if (!redacted.ok) return redacted;
   const events = redacted.value;
   const { header, offsets } = stored.value;
@@ -382,7 +398,7 @@ export async function parseSession(request: ParseRequest): Promise<Result<Parsed
     return ok({ batch: undefined, done: acc.done });
   }
 
-  const meta = header === undefined ? await newSessionMeta(request, acc, events, now.value) : ok(metaOfHeader(header));
+  const meta = header === undefined ? await newSessionMeta(request, redact, acc, events, now.value) : ok(metaOfHeader(header));
   if (!meta.ok) return meta;
   return ok({
     batch: {

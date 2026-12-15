@@ -51,6 +51,16 @@ it('gives an error, not the marker, for an item that no thread tried after its w
   expect(next.ok ? 'ok' : next.error.code).toBe('IO_ERROR');
 });
 
+it('is spent once a thread failed, and not before', async () => {
+  const runner = createRedactionRunner(fixtureWorker());
+  cleanups.push(runner.close);
+  expect(runner.spent()).toBe(false);
+  await runner.redact('next', 64);
+  expect(runner.spent()).toBe(false);
+  await runner.redact('exit', 64);
+  expect(runner.spent()).toBe(true);
+});
+
 it('removes every pinned text sample in the full runner', async () => {
   const runner = createRedactionRunner(entry);
   cleanups.push(runner.close);

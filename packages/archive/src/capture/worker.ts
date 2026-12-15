@@ -12,7 +12,7 @@ import { parseSession } from '../parser/session.js';
 import type { SessionSource } from '../parser/session.js';
 import { checkActiveProject, recheckProject } from '../project.js';
 import { createRedactionRunner } from '../redact/runner.js';
-import type { RedactionRunner } from '../redact/runner.js';
+import type { RedactionRunner, ThreadRunner } from '../redact/runner.js';
 import { cleanStaging, repairAtStart } from '../store/repair.js';
 import { readState, writeState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
@@ -41,11 +41,16 @@ const CHUNK_ITEMS = 50;
 const MAX_CHUNKS = 200;
 const MAX_BATCHES = 50_000;
 const MAX_CONFLICTS = 5;
+/** One worker run makes at most this many redaction runners. Each runner starts at most four threads. */
+export const MAX_RUNNERS = 16;
 const NEW_PASS: OverflowProgress = Object.freeze({ after_session_id: null, catchup_complete: false, backfill: {} });
 
 /** Every field is an injected option. A test passes the seams. The bin passes none. */
 export interface WorkerOptions extends CaptureOptions {
+  /** One runner of the caller. The worker never replaces it and never closes it. */
   readonly runner?: RedactionRunner;
+  /** Makes the runners that the worker replaces when they are spent. A test passes a runner with its own thread file. */
+  readonly makeRunner?: () => ThreadRunner;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly tailRechecks?: number;
   readonly tailWaitMs?: number;
@@ -76,7 +81,12 @@ type Outcome =
 interface Context {
   readonly p: ProjectRef;
   readonly options: WorkerOptions;
-  readonly runner: RedactionRunner;
+  /** The runner of the caller. The worker never replaces it. */
+  readonly given: RedactionRunner | undefined;
+  /** The runner that the worker made last. It is closed when it is replaced and at the end of the run. */
+  made: ThreadRunner | undefined;
+  /** Runners that this run may still make. */
+  runnersLeft: number;
   readonly root: Result<string>;
   readonly cache: RootCache;
   readonly bound: number;
@@ -140,6 +150,22 @@ function headOf(p: ProjectRef, checkout: Checkout): string | null {
   return head.ok ? head.value : null;
 }
 
+/**
+ * The runner for the next batch. A spent runner is replaced, so a batch never pays for the failures of an earlier
+ * one. After `MAX_RUNNERS` runners the spent one stays: its next batch gives `IO_ERROR` and its item waits for the
+ * next worker run.
+ */
+function runnerFor(context: Context): RedactionRunner {
+  if (context.given !== undefined) return context.given;
+  const { made } = context;
+  if (made !== undefined && (!made.spent() || context.runnersLeft <= 0)) return made;
+  made?.close();
+  context.runnersLeft -= 1;
+  const next = (context.options.makeRunner ?? createRedactionRunner)();
+  context.made = next;
+  return next;
+}
+
 interface CaptureRequest {
   readonly sessionId: SessionId;
   readonly sources: readonly SessionSource[];
@@ -169,7 +195,7 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
     // The pid file is a hint. A failed touch costs at most one extra worker, which the lock makes safe.
     touchWorkerPid(p, options.pid);
     const parsed = await parseSession({
-      p, sessionId, sources: request.sources, head: request.head, endedAt: request.endedAt, runner: context.runner,
+      p, sessionId, sources: request.sources, head: request.head, endedAt: request.endedAt, runner: runnerFor(context),
     });
     if (!parsed.ok) return { kind: classify(parsed.error.code, 'source'), code: parsed.error.code };
     const { batch, done } = parsed.value;
@@ -592,9 +618,9 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, options: Worker
   if (!acquired.ok) return acquired;
   if (acquired.value === 'busy') return ok({ outcome: 'busy', rounds: 0, done: 0, tombstoned: 0, invalid: 0 });
 
-  const runner = options.runner ?? createRedactionRunner();
   const context: Context = {
-    p, options, runner, root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
+    p, options, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
+    root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
     folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, catchUpAfter: null, backfillDue: false,
     passStuck: false,
     tally: { done: 0, tombstoned: 0, invalid: 0 },
@@ -605,6 +631,6 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, options: Worker
     return err('INTERNAL');
   } finally {
     releaseWorkerPid(p);
-    if (options.runner === undefined) runner.close();
+    context.made?.close();
   }
 }
