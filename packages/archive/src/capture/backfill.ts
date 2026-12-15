@@ -1,0 +1,182 @@
+import { join } from 'node:path';
+import { NAMES, err, ok, parseSessionId } from '@internal/contract';
+import type { BackfillFolderProgress, BackfillProgress, ProjectRef, Result, SessionId } from '@internal/contract';
+import { listSourceDir, statPath } from '../fsx.js';
+import { gitWorktrees } from '../git.js';
+import { recheckProject } from '../project.js';
+import { belongsToProject, encodeFolderName } from './source-root.js';
+import type { RootCache } from './source-root.js';
+
+/** One run takes at most this many files and bytes. The progress keeps the rest for the next run. */
+export interface BackfillLimits {
+  readonly files: number;
+  readonly bytes: number;
+}
+
+export const BACKFILL_LIMITS: BackfillLimits = Object.freeze({ files: 25, bytes: 256 * 1024 * 1024 });
+const MAX_FOLDER_ENTRIES = 100_000;
+const MAX_FOLDERS = 1_000;
+
+export interface FolderOptions {
+  /** The `git worktree list` call. A test passes a fake. */
+  readonly worktrees?: (root: string) => Result<readonly string[]>;
+}
+
+/**
+ * The source folders that belong to this project (contract 9.1b), as names under the source root: the folder of the
+ * project root, every folder of a checkout that `git worktree list` reports (git projects only), and every sibling
+ * folder whose name starts with the encoded root. Backfill and the path computation of the worker share this set.
+ */
+export function acceptedSourceFolders(p: ProjectRef, root: string, options: FolderOptions = {}): Result<readonly string[]> {
+  const location = recheckProject(p);
+  if (!location.ok) return location;
+  const own = encodeFolderName(p.root);
+  const folders = new Set<string>([own]);
+  if (location.value.commonDir !== null) {
+    const list = (options.worktrees ?? gitWorktrees)(p.root);
+    if (!list.ok) return list;
+    for (const path of list.value) folders.add(encodeFolderName(path));
+  }
+  const names = listSourceDir(root, MAX_FOLDER_ENTRIES);
+  if (!names.ok) return names;
+  for (const name of names.value.toSorted()) {
+    if (name.startsWith(own)) folders.add(name);
+    if (folders.size > MAX_FOLDERS) return err('INPUT_TOO_LARGE');
+  }
+  return ok([...folders]);
+}
+
+export interface Candidate {
+  readonly sessionId: SessionId;
+  readonly folder: string;
+  readonly path: string;
+  readonly mtimeMs: number;
+  readonly size: number;
+}
+
+export type CaptureVerdict = 'captured' | 'skipped';
+
+export interface BackfillContext {
+  readonly p: ProjectRef;
+  readonly root: string;
+  readonly folders: readonly string[];
+  readonly tombstoned: ReadonlySet<string>;
+  readonly cache?: RootCache;
+  /** Capture one session. A session that cannot be captured gives `skipped`. A failure of the store gives an error. */
+  readonly capture: (candidate: Candidate) => Promise<Result<CaptureVerdict>>;
+}
+
+export interface BackfillCounts {
+  readonly captured: number;
+  /** Links, files of another project, and sessions that failed their checks. */
+  readonly skipped: number;
+  readonly tombstoned: number;
+}
+
+export interface BackfillStep {
+  readonly progress: BackfillProgress;
+  /** True once every folder of the set has been read to its end. */
+  readonly complete: boolean;
+  readonly counts: BackfillCounts;
+}
+
+interface Listing {
+  readonly candidates: readonly Candidate[];
+  readonly skipped: number;
+}
+
+/** The main transcripts of one folder. A link or another type that has a session name is counted and left out. */
+function listFolder(root: string, folder: string): Result<Listing> {
+  const folderPath = join(root, folder);
+  const names = listSourceDir(folderPath, MAX_FOLDER_ENTRIES);
+  if (!names.ok) return names;
+  const candidates: Candidate[] = [];
+  let skipped = 0;
+  for (const name of names.value) {
+    if (!name.endsWith(NAMES.jsonlSuffix)) continue;
+    const id = parseSessionId(name.slice(0, -NAMES.jsonlSuffix.length));
+    if (!id.ok) continue;
+    const path = join(folderPath, name);
+    const stat = statPath(path);
+    if (!stat.ok || stat.value === undefined || !stat.value.isFile()) {
+      skipped += 1;
+      continue;
+    }
+    candidates.push({ sessionId: id.value, folder, path, mtimeMs: Number(stat.value.mtimeMs), size: Number(stat.value.size) });
+  }
+  // Oldest first. Two files with the same mtime come in id order, so the cursor is a total order.
+  candidates.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.sessionId < b.sessionId ? -1 : Number(a.sessionId > b.sessionId)));
+  return ok({ candidates, skipped });
+}
+
+function isAfter(candidate: Candidate, after: BackfillFolderProgress['after']): boolean {
+  if (after === null) return true;
+  return candidate.mtimeMs > after.mtime_ms || (candidate.mtimeMs === after.mtime_ms && candidate.sessionId > after.session_id);
+}
+
+/**
+ * One bounded run of the backfill scan. It goes through the folders in order, oldest file first, and stops at the file
+ * or byte bound. It returns the new progress per folder. The caller stores the progress after the run, so a restart
+ * goes on from there. A file is taken only if it is a regular file whose first entry `cwd` resolves to this project.
+ */
+export async function runBackfill(
+  context: BackfillContext, start: BackfillProgress, limits: BackfillLimits = BACKFILL_LIMITS,
+): Promise<Result<BackfillStep>> {
+  if (!Number.isSafeInteger(limits.files) || limits.files < 1 || !Number.isSafeInteger(limits.bytes) || limits.bytes < 1) {
+    return err('BAD_INPUT');
+  }
+  const progress: Record<string, BackfillFolderProgress> = { ...start };
+  const cache = context.cache ?? new Map<string, string | undefined>();
+  let files = 0;
+  let bytes = 0;
+  let captured = 0;
+  let skipped = 0;
+  let tombstoned = 0;
+  const counts = (): BackfillCounts => ({ captured, skipped, tombstoned });
+
+  for (const folder of context.folders) {
+    if (progress[folder]?.complete === true) continue;
+    const listing = listFolder(context.root, folder);
+    if (!listing.ok) {
+      // A folder that is absent has nothing to scan. A link or a foreign owner is counted and left alone.
+      if (listing.error.code === 'NOT_FOUND' || listing.error.code === 'UNTRUSTED_FILE') {
+        skipped += listing.error.code === 'UNTRUSTED_FILE' ? 1 : 0;
+        progress[folder] = { after: null, complete: true };
+        continue;
+      }
+      return listing;
+    }
+    skipped += listing.value.skipped;
+    let after = progress[folder]?.after ?? null;
+    let exhausted = true;
+    for (const candidate of listing.value.candidates) {
+      if (!isAfter(candidate, after)) continue;
+      if (files >= limits.files || (files > 0 && bytes + candidate.size > limits.bytes)) {
+        exhausted = false;
+        break;
+      }
+      files += 1;
+      if (context.tombstoned.has(candidate.sessionId)) {
+        tombstoned += 1;
+      } else {
+        const owned = belongsToProject(context.p, candidate.path, cache);
+        if (!owned.ok || !owned.value) {
+          skipped += 1;
+        } else {
+          bytes += candidate.size;
+          const verdict = await context.capture(candidate);
+          if (!verdict.ok) {
+            progress[folder] = { after, complete: false };
+            return err(verdict.error.code);
+          }
+          if (verdict.value === 'captured') captured += 1;
+          else skipped += 1;
+        }
+      }
+      after = { mtime_ms: candidate.mtimeMs, session_id: candidate.sessionId };
+    }
+    progress[folder] = { after, complete: exhausted };
+    if (!exhausted) return ok({ progress, complete: false, counts: counts() });
+  }
+  return ok({ progress, complete: context.folders.every(folder => progress[folder]?.complete === true), counts: counts() });
+}

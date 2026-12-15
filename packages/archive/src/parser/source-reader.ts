@@ -70,6 +70,19 @@ function changed(fd: number, size: number, key: Buffer, previous: SourceFileOffs
   return tail.ok ? ok(tail.value !== previous.tail_fingerprint) : tail;
 }
 
+/**
+ * True if the file is not what the stored offsets describe: another size, another mtime, or another head or tail
+ * fingerprint. The catch-up uses it to find a source that has bytes to capture. It reads nothing but the fingerprints.
+ */
+export function sourceDiffers(path: string, key: Buffer, previous: SourceFileOffset): Result<boolean> {
+  return withSourceHandle(path, (fd, stat) => {
+    const size = Number(stat.size);
+    if (!Number.isSafeInteger(size)) return err('INPUT_TOO_LARGE');
+    if (size !== previous.size || Number(stat.mtimeMs) !== previous.mtime_ms) return ok(true);
+    return changed(fd, size, key, previous);
+  });
+}
+
 function countLines(fd: number, end: number): Result<number> {
   const block = Buffer.allocUnsafe(BLOCK_BYTES);
   let lines = 0;
