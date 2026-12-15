@@ -35,7 +35,22 @@ export interface DoctorOptions {
   readonly entry?: string | undefined;
   /** A test seam for the FTS5 probe, injected only. */
   readonly probe?: (node: string) => Result<void>;
+  /** A test seam, injected only: the most entries that the size walk visits and the most sessions that the scan reads. */
+  readonly limits?: { readonly entries?: number; readonly sessions?: number };
 }
+
+/**
+ * A byte count that says how far it can be trusted. `at-least` means that a scan limit or a read that failed cut the
+ * count, so the real total is the same or larger. `unknown` means that no count was possible.
+ */
+export type ByteCount =
+  | { readonly kind: 'exact'; readonly bytes: number }
+  | { readonly kind: 'at-least'; readonly bytes: number }
+  | { readonly kind: 'unknown' };
+
+const UNKNOWN: ByteCount = Object.freeze({ kind: 'unknown' });
+
+const counted = (bytes: number, complete: boolean): ByteCount => ({ kind: complete ? 'exact' : 'at-least', bytes });
 
 /** Fixed fields only: counts, flags, codes and names under the data folder. No text of a session, no absolute path. */
 export interface DoctorReport {
@@ -67,8 +82,8 @@ export interface DoctorReport {
     /** Other users can write the project folder or the git folder, with no sticky bit. Purge and the `init` cleanup refuse. */
     readonly removalRefused: boolean;
   };
-  readonly capture: { readonly lastAt: string | null; readonly stale: boolean; readonly uncapturedBytes: number };
-  readonly sizes: { readonly archiveBytes: number; readonly indexBytes: number };
+  readonly capture: { readonly lastAt: string | null; readonly stale: boolean; readonly uncapturedBytes: ByteCount };
+  readonly sizes: { readonly archiveBytes: ByteCount; readonly indexBytes: ByteCount };
 }
 
 type Settings = Readonly<Record<string, unknown>>;
@@ -131,68 +146,107 @@ function reportHooks(p: ProjectRef, node: string, entry: string | undefined): Do
   return { missing, foreign, unresolvable: false };
 }
 
-/** Walk the archive folder with lstat only. A link is counted by its own size and never followed. */
-function sumSizes(path: string): number {
+/**
+ * Walk the archive folder with lstat only. A link is counted by its own size and never followed. A walk that stops at
+ * its entry limit, or that cannot stat or list an entry, gives `at-least`. A root that cannot be read gives `unknown`.
+ */
+function sumSizes(path: string, maxEntries: number): ByteCount {
   const pending = [path];
   let total = 0;
-  for (let seen = 0; seen < MAX_ENTRIES; seen += 1) {
+  let complete = true;
+  for (let seen = 0; seen < maxEntries; seen += 1) {
     const next = pending.pop();
     if (next === undefined) break;
     const stat = statPath(next);
-    if (!stat.ok || stat.value === undefined) continue;
+    if (!stat.ok) {
+      if (next === path) return UNKNOWN;
+      complete = false;
+      continue;
+    }
+    if (stat.value === undefined) continue;
     total += Number(stat.value.size);
     if (!stat.value.isDirectory()) continue;
     const names = listSourceDir(next, MAX_ENTRIES);
-    if (names.ok) for (const name of names.value) pending.push(join(next, name));
+    if (!names.ok) {
+      complete = false;
+      continue;
+    }
+    for (const name of names.value) pending.push(join(next, name));
   }
-  return total;
+  return counted(total, complete && pending.length === 0);
 }
 
-function scanArchiveFolder(p: ProjectRef, currentIndex: string | null): Pick<DoctorReport, 'untrusted' | 'indexToRemove' | 'sizes'> {
+type FolderScan = Pick<DoctorReport, 'untrusted' | 'indexToRemove' | 'sizes'>;
+
+function scanArchiveFolder(p: ProjectRef, currentIndex: string | null, maxEntries: number): FolderScan {
   const folder = join(p.root, archivePath(''));
+  const archiveBytes = sumSizes(join(p.root, NAMES.dataDir), maxEntries);
   const names = listPrivateDir(folder, MAX_ENTRIES);
   if (!names.ok) {
-    return { untrusted: names.error.code === 'NOT_FOUND' ? [] : [NAMES.archiveDir], indexToRemove: null, sizes: { archiveBytes: 0, indexBytes: 0 } };
+    const absent = names.error.code === 'NOT_FOUND';
+    return {
+      untrusted: absent ? [] : [NAMES.archiveDir], indexToRemove: null,
+      sizes: { archiveBytes, indexBytes: absent ? counted(0, true) : UNKNOWN },
+    };
   }
   const untrusted: string[] = [];
   let indexBytes = 0;
+  let indexComplete = true;
   let indexToRemove: string | null = null;
   for (const name of names.value.toSorted()) {
     const base = [NAMES.journalSuffix, NAMES.walSuffix, NAMES.shmSuffix].reduce(
       (stem, suffix) => (stem.endsWith(suffix) ? stem.slice(0, -suffix.length) : stem), name,
     );
     const index = parseIndexName(base).ok;
-    const size = statPath(join(folder, name));
-    if (index && size.ok && size.value !== undefined && base === name) indexBytes += Number(size.value.size);
+    if (index && base === name) {
+      const size = statPath(join(folder, name));
+      if (!size.ok) indexComplete = false;
+      else if (size.value !== undefined) indexBytes += Number(size.value.size);
+    }
     if (guardPath(p, archivePath(name), 'read').ok) continue;
     untrusted.push(`${NAMES.archiveDir}/${name}`);
     if (index && (indexToRemove === null || base === currentIndex)) indexToRemove = name;
   }
-  return { untrusted, indexToRemove, sizes: { archiveBytes: sumSizes(join(p.root, NAMES.dataDir)), indexBytes } };
+  return { untrusted, indexToRemove, sizes: { archiveBytes, indexBytes: counted(indexBytes, indexComplete) } };
 }
 
-/** Bytes of known sources past their stored offsets. The scan covers at most one catch-up run of sessions. */
-function uncapturedBytes(p: ProjectRef, env: NodeJS.ProcessEnv): number {
+// A session that no folder holds, or whose source fails its checks, has no source of this project to capture.
+const NO_SOURCE: readonly string[] = ['NOT_FOUND', 'UNTRUSTED_FILE', 'NOT_A_PROJECT'];
+
+/**
+ * Bytes of known sources past their stored offsets. The scan covers at most one catch-up run of sessions. It gives
+ * `at-least` when it skips a session past that run or cannot read a session or a source, and `unknown` when it cannot
+ * find the source folder of Claude Code. A source folder that does not exist holds nothing to capture.
+ */
+function uncapturedBytes(p: ProjectRef, env: NodeJS.ProcessEnv, maxSessions: number): ByteCount {
   const root = sourceRoot(env);
-  if (!root.ok) return 0;
+  if (!root.ok) return root.error.code === 'NOT_FOUND' ? counted(0, true) : UNKNOWN;
   const folders = acceptedSourceFolders(p, root.value);
   const known = knownSessions(p);
-  if (!folders.ok || !known.ok) return 0;
+  if (!folders.ok || !known.ok) return UNKNOWN;
   const cache: RootCache = new Map();
   let total = 0;
-  for (const session of known.value.slice(0, CATCHUP_SESSIONS)) {
+  let complete = known.value.length <= maxSessions;
+  for (const session of known.value.slice(0, maxSessions)) {
     const located = locateSession(p, root.value, folders.value, session.id, cache);
+    if (!located.ok) {
+      if (!NO_SOURCE.includes(located.error.code)) complete = false;
+      continue;
+    }
     const stored = readSource(p, session.paths);
-    if (!located.ok || !stored.ok || stored.value === undefined) continue;
+    if (!stored.ok) {
+      complete = false;
+      continue;
+    }
+    if (stored.value === undefined) continue;
     for (const [key, previous] of Object.entries(stored.value.files)) {
       const live = key === 'main' ? located.value.main : located.value.subagents.find(source => source.key === key);
       const stat = live === undefined ? undefined : statPath(live.path);
-      if (stat?.ok && stat.value !== undefined && Number(stat.value.size) > previous.offset) {
-        total += Number(stat.value.size) - previous.offset;
-      }
+      if (stat !== undefined && !stat.ok) complete = false;
+      else if (stat?.value !== undefined && Number(stat.value.size) > previous.offset) total += Number(stat.value.size) - previous.offset;
     }
   }
-  return total;
+  return counted(total, complete);
 }
 
 /** An untrusted or missing queue folder has no countable backlog. The untrusted list names it. */
@@ -219,7 +273,9 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const node = options.node ?? process.execPath;
   const state = readState(p);
   const generation = state.ok ? state.value.index_gen : null;
-  const folder = scanArchiveFolder(p, generation === null ? null : `${NAMES.indexPrefix}${generation}${NAMES.databaseSuffix}`);
+  const folder = scanArchiveFolder(
+    p, generation === null ? null : `${NAMES.indexPrefix}${generation}${NAMES.databaseSuffix}`, options.limits?.entries ?? MAX_ENTRIES,
+  );
   const lock = lockState(p);
   const queue = reportQueue(p);
   const pid = workerPidState(p);
@@ -238,7 +294,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     capture: {
       lastAt: stateStat.ok && stateStat.value !== undefined ? new Date(Number(stateStat.value.mtimeMs)).toISOString() : null,
       stale: queue.backlog > 0 && !(pid.ok && pid.value === 'alive'),
-      uncapturedBytes: uncapturedBytes(p, env),
+      uncapturedBytes: uncapturedBytes(p, env, options.limits?.sessions ?? CATCHUP_SESSIONS),
     },
     sizes: folder.sizes,
   });

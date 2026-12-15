@@ -5,10 +5,11 @@ import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { SESSION } from '../../../tests/helpers/capture-batch.js';
+import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { appendSourceFile, jsonl, userEntry } from '../../../tests/helpers/transcript.js';
 import { queue, runWorkerOk, turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
 import { fixtureState, writeFixtureState } from '../../../tests/helpers/record-fixture.js';
+import { knownSessions } from '../src/capture/catchup.js';
 import { archivePath } from '../src/guards.js';
 import { doctor } from '../src/install/doctor.js';
 import type { DoctorOptions } from '../src/install/doctor.js';
@@ -47,9 +48,10 @@ it('reports a healthy project with a free lock and nothing to fix in the data fo
   const result = report();
   expect(result).toMatchObject({
     fts5: 'ok', lock: 'free', untrusted: [], indexToRemove: null, installLockFile: null,
-    queue: { backlog: 0, overflow: false }, capture: { stale: false, uncapturedBytes: 0 },
+    queue: { backlog: 0, overflow: false }, capture: { stale: false, uncapturedBytes: { kind: 'exact', bytes: 0 } },
   });
-  expect(result.sizes.archiveBytes).toBeGreaterThan(0);
+  expect(result.sizes.archiveBytes).toMatchObject({ kind: 'exact' });
+  expect(result.sizes.archiveBytes.kind === 'unknown' ? 0 : result.sizes.archiveBytes.bytes).toBeGreaterThan(0);
 });
 
 it('reports a failing FTS5 probe as FTS5_MISSING', () => {
@@ -95,7 +97,7 @@ it('names the current index file to remove when it fails its guard', () => {
   unwrap(writeFixtureState(p, fixtureState({ index_gen: 3 })));
   writeFileSync(archiveFile('index-3.db'), '', { mode: 0o600 });
   writeFileSync(archiveFile('index-2.db'), '', { mode: 0o600 });
-  expect(report()).toMatchObject({ untrusted: [], indexToRemove: null, sizes: { indexBytes: 0 } });
+  expect(report()).toMatchObject({ untrusted: [], indexToRemove: null, sizes: { indexBytes: { kind: 'exact', bytes: 0 } } });
   chmodSync(archiveFile('index-3.db'), 0o644);
   chmodSync(archiveFile('index-2.db'), 0o644);
   expect(report()).toMatchObject({ indexToRemove: 'index-3.db', untrusted: ['archive/index-2.db', 'archive/index-3.db'] });
@@ -114,11 +116,73 @@ it('reports the bytes of a known source that the archive has not captured yet', 
   const path = writeSession(p.root, SESSION, turn(p.root, 1));
   queue(p, 'Stop', SESSION);
   await runWorkerOk(p);
-  expect(report().capture.uncapturedBytes).toBe(0);
+  expect(report().capture.uncapturedBytes).toEqual({ kind: 'exact', bytes: 0 });
   const extra = jsonl([userEntry(9, 'a later question', {}, p.root)]);
   appendSourceFile(path, extra);
-  expect(report().capture.uncapturedBytes).toBe(Buffer.byteLength(extra));
+  expect(report().capture.uncapturedBytes).toEqual({ kind: 'exact', bytes: Buffer.byteLength(extra) });
   expect(report().capture.lastAt).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
+});
+
+/** Capture two sessions. The scan reads them in id order, so `OTHER_SESSION` comes first. */
+async function captureTwoSessions(): Promise<{ readonly first: string; readonly second: string }> {
+  const second = writeSession(p.root, SESSION, turn(p.root, 1));
+  const first = writeSession(p.root, OTHER_SESSION, turn(p.root, 2));
+  queue(p, 'Stop', SESSION);
+  queue(p, 'Stop', OTHER_SESSION);
+  await runWorkerOk(p);
+  return { first, second };
+}
+
+it('says at least when the scan reads only the first sessions, and gives the exact total with room for all', async () => {
+  const { first, second } = await captureTwoSessions();
+  const extra = jsonl([userEntry(9, 'a later question', {}, p.root)]);
+  appendSourceFile(first, extra);
+  appendSourceFile(second, extra);
+  const bytes = Buffer.byteLength(extra);
+  expect(report().capture.uncapturedBytes).toEqual({ kind: 'exact', bytes: 2 * bytes });
+  // The scan reads one session, so the total is a lower bound and not the whole.
+  expect(report({ limits: { sessions: 1 } }).capture.uncapturedBytes).toEqual({ kind: 'at-least', bytes });
+});
+
+it('says at least when the stored offsets of a known session cannot be read', async () => {
+  await captureTwoSessions();
+  const [session] = unwrap(knownSessions(p));
+  if (session === undefined) throw new Error('no known session');
+  writeFileSync(join(p.root, session.paths.source), '{', { mode: 0o600 });
+  expect(report().capture.uncapturedBytes).toMatchObject({ kind: 'at-least' });
+});
+
+it('says unknown when the source folder of Claude Code cannot be resolved', () => {
+  expect(report({ env: {} }).capture.uncapturedBytes).toEqual({ kind: 'unknown' });
+});
+
+it('says at least when the size walk stops at its entry limit, and the exact total when it does not', () => {
+  mkdirSync(join(p.root, NAMES.dataDir, 'extra'), { mode: 0o700 });
+  for (const name of ['a', 'b', 'c']) writeFileSync(join(p.root, NAMES.dataDir, 'extra', name), name, { mode: 0o600 });
+  const whole = report().sizes.archiveBytes;
+  expect(whole.kind).toBe('exact');
+  const cut = report({ limits: { entries: 3 } }).sizes.archiveBytes;
+  expect(cut.kind).toBe('at-least');
+  expect(cut.kind === 'at-least' && whole.kind === 'exact' && cut.bytes < whole.bytes).toBe(true);
+});
+
+it('says at least when a folder of the size walk cannot be listed', () => {
+  const blocked = join(p.root, NAMES.dataDir, 'blocked');
+  mkdirSync(blocked, { mode: 0o700 });
+  writeFileSync(join(blocked, 'file'), 'content', { mode: 0o600 });
+  chmodSync(blocked, 0o000);
+  try {
+    expect(report().sizes.archiveBytes).toMatchObject({ kind: 'at-least' });
+  } finally {
+    chmodSync(blocked, 0o700);
+  }
+});
+
+it('says unknown for the index size when the archive folder cannot be listed', () => {
+  const folder = join(p.root, archivePath(''));
+  chmodSync(folder, 0o755);
+  expect(report()).toMatchObject({ untrusted: [NAMES.archiveDir], sizes: { indexBytes: { kind: 'unknown' } } });
+  chmodSync(folder, 0o700);
 });
 
 it('reports a different value of the two keys, and a low or unknown cleanup period', () => {
