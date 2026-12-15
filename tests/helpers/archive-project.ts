@@ -12,9 +12,15 @@ export function projectBytes(id = PROJECT_ID): string {
   return JSON.stringify({ schema: 1, project_id: id, created_at: '2026-12-14T00:00:00Z', remote: null });
 }
 
-export function initializedRoot(git = false): string {
+/** A project folder with no data folder yet. */
+export function emptyRoot(git = false): string {
   const root = realpathSync(mkdtempSync(join(homedir(), 'project-')));
   if (git) initGitRepo(root);
+  return root;
+}
+
+export function initializedRoot(git = false): string {
+  const root = emptyRoot(git);
   mkdirSync(join(root, NAMES.dataDir), { mode: 0o700 });
   mkdirSync(join(root, NAMES.dataDir, NAMES.archiveDir), { mode: 0o700 });
   writeFileSync(join(root, NAMES.dataDir, NAMES.project), projectBytes(), { mode: 0o600 });

@@ -59,7 +59,7 @@ The founder rule: everything is scoped to a project folder; nothing is global by
 - `init` writes it once. Nothing rewrites `project_id` after that. `project_id` is the project key. Curation uses the same key.
 - `remote` is information only: the origin URL with no userinfo, no query and no fragment, then redacted (7.2).
 - **Trust anchor (git projects).** `init` also writes the `project_id` to `<git common dir>/archive-anchor`, mode 0600. A clone or a pull cannot write this file. A git project is active only if the anchor equals `project.json`.
-- **Non-git projects.** No anchor is possible. `init` adopts an existing `.archive/` only if every file in it passes `guardPath`; else it reports `UNTRUSTED_FILE` and stops. A second `init` is thus `already initialized`. A copied or extracted folder of the same user passes the guards: a known limit.
+- **Non-git projects.** No anchor is possible. `init` adopts an existing `.archive/` only if it holds this tool's own marker, a `project.json` that passes `guardPath` and parses as above, and every file in it passes `guardPath`; else it reports `UNTRUSTED_FILE` and stops, and it changes nothing. An empty `.archive/` and a `.archive/` of another tool have no marker, so both are refused. A second `init` is thus `already initialized`. A copied or extracted folder of the same user passes the guards: a known limit.
 - **Anchor siblings.** Only the archive touches the git common dir. It exports `writeAnchorSibling(p, name, bytes)`, `readAnchorSibling(p, name)` and `removeAnchorSibling(p, name)` (an absent file is ok). `name` must match `^archive-[a-z0-9-]{1,40}$` and is not `archive-anchor`. Content is at most 4 KB. The file is mode 0600, owned by the current user, and never a link. Writes use a temp file and a rename. In a non-git project both calls return `NO_ANCHOR`: the guards of 2.4 are then the only trust check, and a copied folder is a known limit.
 
 ### 2.3 Data folder
@@ -87,6 +87,7 @@ The founder rule: everything is scoped to a project folder; nothing is global by
 
 - `init` writes `<root>/.archive/.gitignore` with the single line `*`. `init` never edits a tracked `.gitignore` or `.git/info/exclude`.
 - Files are mode 0600. Folders are mode 0700.
+- `.archive` is a common folder name. The archive owns an existing `.archive/` only if it holds this tool's `project.json` (2.2). It never adopts, writes into or purges (7.5) any other `.archive/`.
 - The record is the truth. The index is a cache. Capture never depends on the index (5.4).
 
 ### 2.4 Guards
@@ -332,7 +333,7 @@ Redaction runs before any write. Nothing unredacted reaches the `.archive/` fold
   4. Remove leftover temp files.
 - At start, the worker deletes any files and index rows of a tombstoned session. So a crash at any step never brings a session back.
 - `forget` of a session that already has a tombstone is not a no-op: it runs steps 2 to 4 again and returns success only after all of them and the cleanup (5.4) are done. So a retry after a crash at any step finishes the delete. Only the tombstone append is skipped.
-- `uninstall --purge` holds the install lock, then `maint.db` (zero wait, else `LOCK_BUSY`), then the main lock (2 s wait, else `LOCK_BUSY`), and keeps all three to the end. Under them, in this order: it calls `purge` of every participant (9.1a; `project.json` still exists, so a participant can check the project identity), then deletes `project.json` (so a holder that waited stops, 2.5 Lock identity), then removes the rest of `.archive/`.
+- `uninstall --purge` holds the install lock, then `maint.db` (zero wait, else `LOCK_BUSY`), then the main lock (2 s wait, else `LOCK_BUSY`), and keeps all three to the end. Under them, in this order: it calls `purge` of every participant (9.1a; `project.json` still exists, so a participant can check the project identity), then deletes `project.json` (so a holder that waited stops, 2.5 Lock identity), then removes the rest of `.archive/`. The archive owns only a `.archive/` that holds this tool's `project.json` (2.3), so the rest is the files of this tool.
 - `forget --match <regex>` lists the sessions whose events still match. It never prints the matched value.
 - The CLI says that the source transcript keeps the text until Claude Code deletes it. Filesystem snapshots and backups are out of scope.
 

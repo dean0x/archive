@@ -1,19 +1,16 @@
-import { isUtf8 } from 'node:buffer';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { NAMES, err, ok, parseHookPayload, parseJson, parseProject, parseProjectId } from '@internal/contract';
+import { NAMES, err, ok, parseHookPayload, parseProjectId } from '@internal/contract';
 import type { HookPayload, ProjectId, ProjectRef, Result } from '@internal/contract';
 import { inspectPrivate, readPrivate, statPath } from './fsx.js';
 import { gitCommonDir, gitIgnored, gitTracked } from './git.js';
-import { archivePath, checkCommonDirFile, guardPath } from './guards.js';
+import { PROJECT_PATH, archivePath, checkCommonDirFile, guardPath, readProjectId } from './guards.js';
 import type { ProjectLocation } from './guards.js';
 import { firstSourceCwd } from './hook-source.js';
 
 const MAX_ANCESTORS = 256;
-const PROJECT_MAX_BYTES = 64 * 1024;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
-const PROJECT_PATH = join(NAMES.dataDir, NAMES.project);
 
 const resolvedProjects = new WeakSet<ProjectLocation>();
 const activeProjects = new WeakMap<ProjectRef, ProjectLocation>();
@@ -91,18 +88,6 @@ export function resolveInstallProject(cwd: string): Result<ProjectLocation> {
   if (!location.ok) return location;
   const root = checkInstallRoot(location.value.root);
   return root.ok ? location : root;
-}
-
-function readProjectId(location: ProjectLocation): Result<ProjectId> {
-  const guard = guardPath(location, PROJECT_PATH, 'read');
-  if (!guard.ok) return guard;
-  const bytes = readPrivate(join(location.root, PROJECT_PATH), PROJECT_MAX_BYTES);
-  if (!bytes.ok) return bytes.error.code === 'UNTRUSTED_FILE' ? bytes : err('NOT_ACTIVE');
-  if (!isUtf8(bytes.value)) return err('NOT_ACTIVE');
-  const json = parseJson(bytes.value.toString('utf8'));
-  if (!json.ok) return err('NOT_ACTIVE');
-  const parsed = parseProject(json.value);
-  return parsed.ok ? ok(parsed.value.project_id) : err('NOT_ACTIVE');
 }
 
 function checkIdentity(location: ProjectLocation): Result<ProjectId> {

@@ -2,10 +2,10 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSyn
 import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import { expect, it } from 'vitest';
-import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { emptyRoot, initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { archivePath, checkAdoptable, checkClaudeDir, checkWriterFiles, guardPath } from '../src/guards.js';
-import { checkActiveProject } from '../src/project.js';
+import { checkActiveProject, resolveProject } from '../src/project.js';
 
 it('refuses wrong modes, links, foreign owners and traversal', () => {
   const root = initializedRoot();
@@ -64,6 +64,85 @@ function snapshot(root: string) {
     return { name, mode: stat.mode, bytes };
   });
 }
+
+it('has nothing to adopt when no data folder exists', () => {
+  expect(checkAdoptable(emptyRoot())).toEqual(ok(undefined));
+});
+
+function looseFile(path: string, bytes: string): void {
+  writeFileSync(path, bytes);
+  chmodSync(path, 0o644);
+}
+
+const unmarked: Record<string, (data: string) => void> = {
+  'an empty folder': () => undefined,
+  'files of another tool': data => writeFileSync(join(data, 'notes.txt'), 'x', { mode: 0o600 }),
+  'a project file of another shape': data => writeFileSync(join(data, NAMES.project), '{"name":"other"}', { mode: 0o600 }),
+  'a project file with a loose mode': data => looseFile(join(data, NAMES.project), projectBytes()),
+};
+
+it.each(Object.entries(unmarked))('refuses a private data folder without this tool\'s project file: %s', (_form, fill) => {
+  const root = emptyRoot();
+  const data = join(root, NAMES.dataDir);
+  mkdirSync(data, { mode: 0o700 });
+  fill(data);
+  const before = snapshot(root);
+  expect(checkAdoptable(root)).toEqual(err('UNTRUSTED_FILE'));
+  expect(snapshot(root)).toEqual(before);
+});
+
+const foreignEntries: Record<string, (root: string) => readonly string[]> = {
+  'a folder with mode 0755 that holds a file': root => {
+    const data = join(root, NAMES.dataDir);
+    mkdirSync(data);
+    chmodSync(data, 0o755);
+    writeFileSync(join(data, 'notes.txt'), 'x', { mode: 0o600 });
+    return [root];
+  },
+  'a regular file': root => {
+    writeFileSync(join(root, NAMES.dataDir), 'x', { mode: 0o600 });
+    return [root];
+  },
+  'a link to a data folder': root => {
+    const other = initializedRoot();
+    symlinkSync(join(other, NAMES.dataDir), join(root, NAMES.dataDir));
+    return [root, other];
+  },
+};
+
+it.each(Object.entries(foreignEntries))('refuses a data-folder entry that the tool did not create and leaves the tree intact: %s', (_form, build) => {
+  const root = emptyRoot();
+  const roots = build(root);
+  const before = roots.map(snapshot);
+  expect(resolveProject(root)).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
+  expect(checkAdoptable(root)).toEqual(err('UNTRUSTED_FILE'));
+  expect(roots.map(snapshot)).toEqual(before);
+});
+
+it('stops the non-Git parent walk at a data folder that the tool did not create', () => {
+  const root = emptyRoot();
+  const data = join(root, NAMES.dataDir);
+  mkdirSync(data);
+  chmodSync(data, 0o755);
+  const cwd = join(root, 'sub', 'deeper');
+  mkdirSync(cwd, { recursive: true });
+  const before = snapshot(root);
+  expect(resolveProject(cwd)).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
+  expect(snapshot(root)).toEqual(before);
+});
+
+it('refuses a tracked data folder that a clone created with loose modes', () => {
+  const root = emptyRoot(true);
+  const data = join(root, NAMES.dataDir);
+  mkdirSync(data);
+  chmodSync(data, 0o755);
+  looseFile(join(data, NAMES.project), projectBytes());
+  runGit(root, ['add', '-f', '--', join(NAMES.dataDir, NAMES.project)]);
+  const tree = () => snapshot(root).filter(entry => entry.name !== NAMES.gitDir && !entry.name.startsWith(`${NAMES.gitDir}/`));
+  const before = tree();
+  expect(checkActiveProject(root)).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
+  expect(tree()).toEqual(before);
+});
 
 it('allows tracked Claude files other than local settings and leaves the tree intact', () => {
   const root = initializedRoot(true);
