@@ -74,19 +74,18 @@ export type StatusReport = InstalledStatus | { readonly installed: false };
 
 export const notInstalled: StatusReport = Object.freeze({ installed: false });
 
-function zeroTypes(): Record<ItemType, number> {
-  return { decision: 0, pitfall: 0, lesson: 0 };
-}
-
+// Keys come only from the fixed state and type lists, never from row values.
 function tally(counts: readonly StateCount[]): InstalledStatus['items'] {
+  const countOf = (state: ItemState, type: ItemType): number =>
+    counts.filter(row => row.state === state && row.type === type).reduce((sum, row) => sum + row.count, 0);
+  const perType = (state: ItemState): Record<ItemType, number> =>
+    ({ decision: countOf(state, 'decision'), pitfall: countOf(state, 'pitfall'), lesson: countOf(state, 'lesson') });
   const byState: Record<ItemState, Record<ItemType, number>> = {
-    candidate: zeroTypes(), active: zeroTypes(), deprecated: zeroTypes(), retired: zeroTypes(), promoted: zeroTypes(),
+    candidate: perType('candidate'), active: perType('active'), deprecated: perType('deprecated'),
+    retired: perType('retired'), promoted: perType('promoted'),
   };
-  let total = 0;
-  for (const { state, type, count } of counts) {
-    byState[state][type] += count;
-    total += count;
-  }
+  const total = ITEM_STATES.reduce(
+    (sum, state) => sum + ITEM_TYPES.reduce((inner, type) => inner + byState[state][type], 0), 0);
   return Object.freeze({ total, byState: Object.freeze(byState) });
 }
 
