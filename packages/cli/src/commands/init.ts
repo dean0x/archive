@@ -1,11 +1,12 @@
-import { hookEntries, loadLifecycle, preflightInit, settingsFile } from '@internal/archive';
+import { hookEntries, loadLifecycle, preflightInit, recordHooks, settingsFile } from '@internal/archive';
 import { ok } from '@internal/contract';
 import { failure, success } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
 
 /**
  * `init` (contract 9.1): the read-only preflight, then, under the install lock, the data folder, the install step of
- * each registered module, and the hook entries. A second run changes nothing and says so.
+ * each registered module, the record of the hook commands, and the hook entries. A second run changes nothing and
+ * says so.
  */
 export async function runInit(context: CommandContext): Promise<CommandResult> {
   const plan = preflightInit(context.cwd, { node: context.node });
@@ -27,6 +28,8 @@ export async function runInit(context: CommandContext): Promise<CommandResult> {
       const installed = registration.install(project.value);
       if (!installed.ok) return installed;
     }
+    const recorded = recordHooks(project.value, hooks.value);
+    if (!recorded.ok) return recorded;
     const merged = settingsFile.merge(project.value, { hooks: hooks.value });
     if (!merged.ok) return merged;
     const after = lifecycle.installFingerprint(plan.value.root);

@@ -13,7 +13,8 @@ export { checkActiveProject, checkActiveProject as resolveProject, resolveHookPr
 export { runCaptureWorker } from './capture/launch.js';
 export { handlers } from './handlers.js';
 export { hookEntries } from './install/hook-command.js';
-export { install, uninstall } from './install/install.js';
+export type { HookSpec } from './install/hook-command.js';
+export { install, ownedHooks, recordHooks, uninstall } from './install/install.js';
 export { doctor, loadLifecycle } from './install/launch.js';
 export { preflightInit } from './install/preflight.js';
 export type { InitPlan } from './install/preflight.js';

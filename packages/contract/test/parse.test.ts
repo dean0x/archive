@@ -142,6 +142,21 @@ it('accepts zero retention and preserves the distinction between missing and pre
   expect(contract.parseInstall({ autoDreamEnabled: undefined })).toEqual(contract.err('BAD_INPUT'));
 });
 
+it('accepts the recorded hook entries of the install record and refuses a list that is malformed or too long', () => {
+  const hook = { event: 'Stop', command: "'/usr/bin/node' '/opt/cli.js' hook Stop" };
+  expect(contract.parseInstall({ autoDreamEnabled: false, hooks: [hook] })).toEqual(
+    contract.ok({ autoDreamEnabled: false, hooks: [hook] }),
+  );
+  expect(contract.parseInstall({ hooks: [] })).toEqual(contract.ok({ hooks: [] }));
+  const refused = [
+    'Stop', [{ event: 'Other', command: 'c' }], [{ event: 'Stop', command: '' }], [{ event: 'Stop', command: 'a\nb' }],
+    [{ event: 'Stop', command: 'c'.repeat(4097) }], [{ ...hook, extra: 1 }], [{ event: 'Stop' }],
+    Array.from({ length: contract.INSTALL_HOOKS_MAX + 1 }, () => hook),
+  ];
+  for (const hooks of refused) expect(contract.parseInstall({ hooks })).toEqual(contract.err('BAD_INPUT'));
+  expect(contract.parseInstall({ hooks: Array.from({ length: contract.INSTALL_HOOKS_MAX }, () => hook) }).ok).toBe(true);
+});
+
 it('accepts only the six queue fields and refuses path data and invalid checkout names', () => {
   expect(contract).toHaveProperty('parseQueueItem');
   expect(contract.parseQueueItem(queue)).toEqual(contract.ok(queue));

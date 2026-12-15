@@ -124,16 +124,27 @@ export interface ArchiveConfig {
   readonly retention_days?: number;
 }
 
-// The absence of a key means that its old value was absent.
-export interface InstallState {
-  readonly autoMemoryEnabled?: unknown;
-  readonly autoDreamEnabled?: unknown;
-}
-
 export const HOOK_EVENTS = Object.freeze([
   'SessionStart', 'Stop', 'StopFailure', 'SubagentStop', 'PostCompact', 'SessionEnd',
 ] as const);
 export type HookEvent = (typeof HOOK_EVENTS)[number];
+
+/** A hook entry that `init` wrote: its event and its exact command string. */
+export interface InstallHook {
+  readonly event: HookEvent;
+  readonly command: string;
+}
+
+/** The most hook entries that the install record holds. */
+export const INSTALL_HOOKS_MAX = 96;
+
+// For the two keys, the absence of a key means that its old value was absent.
+// `hooks` lists the entries that `init` wrote, so that `uninstall` removes exactly those.
+export interface InstallState {
+  readonly autoMemoryEnabled?: unknown;
+  readonly autoDreamEnabled?: unknown;
+  readonly hooks?: readonly InstallHook[];
+}
 
 export interface QueueItem {
   readonly v: 1;

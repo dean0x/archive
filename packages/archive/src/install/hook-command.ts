@@ -83,12 +83,17 @@ export function isNearMatch(command: string, parts: HookCommandParts, event: Hoo
   return command.includes(parts.entry) || command.trimEnd().endsWith(` ${HOOK_WORD} ${event}`);
 }
 
-/** The entries of every event for this node binary and this entry. A failure is a code, never a throw. */
-export function hookEntries(root: string, source: HookCommandSource): Result<readonly HookSpec[]> {
+/** The parts of the hook command for this node binary and this entry. A failure is a code, never a throw. */
+export function hookParts(root: string, source: HookCommandSource): Result<HookCommandParts> {
   try {
-    const parts = resolveHookParts(root, source);
-    return parts.ok ? ok(hookSpecs(parts.value)) : parts;
+    return resolveHookParts(root, source);
   } catch {
     return err('BAD_INPUT');
   }
+}
+
+/** The entries of every event for this node binary and this entry. A failure is a code, never a throw. */
+export function hookEntries(root: string, source: HookCommandSource): Result<readonly HookSpec[]> {
+  const parts = hookParts(root, source);
+  return parts.ok ? ok(hookSpecs(parts.value)) : parts;
 }

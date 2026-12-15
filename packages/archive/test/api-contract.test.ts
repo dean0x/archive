@@ -13,8 +13,8 @@ import { STATE_PATH, TOMBSTONES_PATH } from '../src/store/paths.js';
 const PUBLIC_API = [
   'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'guardPath', 'handlers',
   'hookEntries', 'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'logHookError',
-  'preflightInit', 'readAnchorSibling', 'readEvents', 'removeAnchorSibling', 'resolveCitation', 'resolveHookProject',
-  'resolveProject', 'runCaptureWorker', 'scanSecrets', 'settingsFile', 'uninstall', 'writeAnchorSibling',
+  'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readEvents', 'recordHooks', 'removeAnchorSibling', 'resolveCitation',
+  'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'scanSecrets', 'settingsFile', 'uninstall', 'writeAnchorSibling',
 ];
 
 const AT = '2026-12-14T00:00:00Z';
@@ -48,9 +48,11 @@ it('returns fixed errors for hostile input at every callable public entry point'
     listRecentSessions: [[p, proxy], 'BAD_INPUT'],
     listSessions: [[p, proxy], 'BAD_INPUT'],
     logHookError: [[p, proxy, NAMES.archiveDir], 'BAD_INPUT'],
+    ownedHooks: [[proxy, proxy], 'NOT_ACTIVE'],
     preflightInit: [[proxy], 'BAD_INPUT'],
     readAnchorSibling: [[p, proxy], 'BAD_INPUT'],
     readEvents: [[p, sid(1), proxy], 'BAD_INPUT'],
+    recordHooks: [[proxy, proxy], 'NOT_ACTIVE'],
     removeAnchorSibling: [[p, proxy], 'BAD_INPUT'],
     resolveCitation: [[p, proxy], 'BAD_INPUT'],
     resolveHookProject: [[undefined, proxy], 'BAD_INPUT'],

@@ -37,6 +37,9 @@ const hookCommands = (settings: Record<string, unknown>, event: string): string[
   const groups = (settings['hooks'] as Record<string, { hooks: { command: string }[] }[]>)[event] ?? [];
   return groups.flatMap(group => group.hooks.map(hook => hook.command));
 };
+const readRecord = (root: string): unknown => JSON.parse(readFileSync(dataPath(root, NAMES.archiveDir, NAMES.install), 'utf8'));
+/** The hook entries that init of this bin records: the event and the exact command of each. */
+const ownHooks = (root: string) => unwrap(hookEntries(root, { node: process.execPath, entry: bin })).map(({ event, command }) => ({ event, command }));
 
 it.each([true, false])('writes the data folder, the settings keys, the install record and one hook entry per event (Git: %s)', git => {
   const root = fresh(git);
@@ -50,6 +53,7 @@ it.each([true, false])('writes the data folder, the settings keys, the install r
   const expected = unwrap(hookEntries(root, { node: process.execPath, entry: bin }));
   expect(expected.map(spec => spec.event).sort()).toEqual([...HOOK_EVENTS].sort());
   for (const spec of expected) expect(hookCommands(settings, spec.event)).toEqual([spec.command]);
+  expect(readRecord(root)).toEqual({ hooks: ownHooks(root) });
 });
 
 it('changes no byte on a second run and says so', () => {
@@ -69,7 +73,7 @@ it('keeps the settings of the user and saves the old values that it changes', ()
   expect(readSettings(root)).toMatchObject({ permissions: mine.permissions, autoMemoryEnabled: false });
   expect(hookCommands(readSettings(root), 'Stop')).toHaveLength(2);
   expect(hookCommands(readSettings(root), 'Stop')).toContain('echo mine');
-  expect(JSON.parse(readFileSync(dataPath(root, NAMES.archiveDir, NAMES.install), 'utf8'))).toEqual({ autoMemoryEnabled: true });
+  expect(readRecord(root)).toEqual({ autoMemoryEnabled: true, hooks: ownHooks(root) });
 });
 
 it('prints the code of a refusal and leaves the tree and the settings byte-identical', () => {
@@ -160,7 +164,7 @@ it.each(STATES)('completes from $name and keeps the old values that the first ru
   }
   const run = await runInit(context(root));
   expect(run).toMatchObject({ exitCode: 0, stderr: [] });
-  expect(JSON.parse(readFileSync(dataPath(root, NAMES.archiveDir, NAMES.install), 'utf8'))).toEqual({ autoMemoryEnabled: true });
+  expect(readRecord(root)).toEqual({ autoMemoryEnabled: true, hooks: ownHooks(root) });
   const settings = readSettings(root);
   expect(settings).toMatchObject({ autoMemoryEnabled: false, autoDreamEnabled: false });
   for (const event of HOOK_EVENTS) expect(hookCommands(settings, event)).toHaveLength(1);
@@ -214,7 +218,19 @@ it('prints the report of the doctor with the hook entries of this bin all presen
   expect(text.startsWith(`${NAMES.archiveDir}: {`)).toBe(true);
   const report = JSON.parse(text.slice(NAMES.archiveDir.length + 2)) as Record<string, unknown>;
   expect(report).toMatchObject({ fts5: 'ok', lock: 'free', untrusted: [], hooks: { missing: [], foreign: [] } });
+  expect(report).toMatchObject({ capture: { uncapturedBytes: { kind: 'exact', bytes: 0 } }, sizes: { archiveBytes: { kind: 'exact' } } });
   expect(text).not.toContain(root);
+});
+
+it('prints a size that it could not count as unknown and never as zero', () => {
+  const root = fresh(false);
+  cli(root, 'init');
+  const run = spawnWithStdin(process.execPath, ['--disable-warning=ExperimentalWarning', bin, 'doctor'], {
+    input: '', cwd: root, env: { ...process.env, HOME: '', [NAMES.claudeConfigDirEnv]: '' },
+  });
+  const text = run.kind === 'clean' ? run.stdout : '';
+  const report = JSON.parse(text.slice(NAMES.archiveDir.length + 2)) as { capture: { uncapturedBytes: unknown } };
+  expect(report.capture.uncapturedBytes).toEqual({ kind: 'unknown' });
 });
 
 it('refuses a hook command from a folder under the project and writes nothing', async () => {
