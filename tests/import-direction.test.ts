@@ -80,6 +80,25 @@ it('allows SQLite in exactly one owner file per package', () => {
   }
 });
 
+it('keeps the test seams out of the bin, the environment and the arguments', () => {
+  // A seam is an injected option: a step observer or a pause point.
+  const seam = /\bonStep\b|\bpause\??:\s*\(|\bpause\?\.\(/u;
+  const holders: string[] = [];
+  const offenders: string[] = [];
+  for (const name of readdirSync(packages)) {
+    const source = join(packages, name, 'src');
+    if (!existsSync(source)) continue;
+    for (const file of readdirSync(source, { recursive: true, encoding: 'utf8' }).filter(path => /\.[cm]?[jt]sx?$/u.test(path))) {
+      const text = readFileSync(join(source, file), 'utf8');
+      if (!seam.test(text)) continue;
+      holders.push(join(name, file));
+      if (name === 'cli' || /process\.(?:env|argv)/u.test(text)) offenders.push(join(name, file));
+    }
+  }
+  expect(holders).toContain(join(NAMES.archiveDir, 'store', 'writer.ts'));
+  expect(offenders).toEqual([]);
+});
+
 const dist = join(packages, 'cli', 'dist');
 
 it('keeps SQLite and the runner worker off the bundled hook path', () => {
