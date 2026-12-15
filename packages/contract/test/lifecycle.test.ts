@@ -36,7 +36,8 @@ it('lets a consumer implement lifecycle functions and return hook context', () =
     : contract.ok({});
   expectTypeOf(install).returns.toEqualTypeOf<Result<void>>();
   expectTypeOf(uninstall).returns.toEqualTypeOf<Result<void>>();
-  expectTypeOf(doctor).returns.toEqualTypeOf<Result<{ valid: boolean }>>();
+  // A doctor may load its code at the first call, so its result may be a Promise.
+  expectTypeOf(doctor).returns.toEqualTypeOf<Result<{ valid: boolean }> | Promise<Result<{ valid: boolean }>>>();
   expectTypeOf(hook).returns.toEqualTypeOf<Result<{ additionalContext?: string }>>();
   expectTypeOf<{ root: string; projectId: ProjectRef['projectId'] }>().not.toExtend<ProjectRef>();
 });

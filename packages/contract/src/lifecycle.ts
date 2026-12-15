@@ -10,7 +10,8 @@ export type HookHandler = (
 
 export type Install = (p: ProjectRef) => Result<void>;
 export type Uninstall = (p: ProjectRef) => Result<void>;
-export type Doctor<Report = unknown> = (p: ProjectRef) => Result<Report>;
+// A doctor may probe the lock, so it may load its code at the first call and answer with a Promise.
+export type Doctor<Report = unknown> = (p: ProjectRef) => Result<Report> | Promise<Result<Report>>;
 
 export interface ForgetParticipant {
   prepare(p: ProjectRef, sessionIds: readonly string[]): Result<{ token: string }>;
