@@ -92,14 +92,12 @@ it.runIf(hostLists)('lists the open regular files without a per-entry stat', () 
   }
 });
 
-function closedDescriptor(): number {
-  const fd = openSync(join(root, NAMES.state), constants.O_RDWR | constants.O_CREAT, 0o600);
-  closeSync(fd);
-  return fd;
-}
+// The largest 32-bit descriptor number. No process opens it, so it is never in use, even if another test opens a file
+// at the same time. A number of a descriptor that a test has just closed can be reused by then.
+const NEVER_OPEN = '2147483647';
 
-it.runIf(hostLists)('skips a listed descriptor that is already closed', () => {
-  const listed = openFileDescriptors(() => [String(closedDescriptor())]);
+it.runIf(hostLists)('skips a listed descriptor that is not open', () => {
+  const listed = openFileDescriptors(() => [NEVER_OPEN]);
   expect(listed).toEqual(ok(new Map()));
 });
 
@@ -111,9 +109,8 @@ it.runIf(hostLists)('fails closed on a listing error or a stray name', () => {
 });
 
 it.runIf(hostLists)('accepts a listing of exactly 4,096 names and refuses 4,097', () => {
-  const closed = String(closedDescriptor());
-  expect(openFileDescriptors(() => Array.from({ length: 4_096 }, () => closed))).toEqual(ok(new Map()));
-  expect(openFileDescriptors(() => Array.from({ length: 4_097 }, () => closed))).toEqual(err('IO_ERROR'));
+  expect(openFileDescriptors(() => Array.from({ length: 4_096 }, () => NEVER_OPEN))).toEqual(ok(new Map()));
+  expect(openFileDescriptors(() => Array.from({ length: 4_097 }, () => NEVER_OPEN))).toEqual(err('IO_ERROR'));
 });
 
 it.runIf(hostLists)('refuses a ten digit descriptor name above the 32-bit limit before any status call', () => {
