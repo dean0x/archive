@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { ok } from '@internal/contract';
+import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { makeRedactionWindow, REDACTION_DROP } from './engine.js';
 import type { RedactedText, RedactionWindow } from './engine.js';
@@ -12,8 +12,15 @@ export const REDACTION_DEADLINE_MS = 250;
 const MAX_PENDING = 8;
 const MAX_WORKER_STARTS = 4;
 const DROP = ok(REDACTION_DROP);
+/** No thread could start, so no thread tried the item. */
+const NOT_TRIED = err('IO_ERROR');
 
 export interface RedactionRunner {
+  /**
+   * An item that a thread tried and that failed or ran past its deadline gives `ok(REDACTION_DROP)`. The runner
+   * never replays it. An item that no thread tried, because none could start, gives `err('IO_ERROR')`: the caller
+   * keeps the item for a later runner and never stores a marker for it.
+   */
   redact(text: string, cap: number): Promise<Result<RedactedText>>;
   close(): void;
 }
@@ -97,15 +104,17 @@ export function createRedactionRunner(workerEntry: string | URL = new URL('./wor
         continue;
       }
       worker ??= spawn();
-      if (worker !== undefined) {
-        try {
-          worker.ref();
-          worker.postMessage([job.id, job.window]);
-          active = job;
-          return;
-        } catch {
-          retire(worker);
-        }
+      if (worker === undefined) {
+        settle(job, NOT_TRIED);
+        continue;
+      }
+      try {
+        worker.ref();
+        worker.postMessage([job.id, job.window]);
+        active = job;
+        return;
+      } catch {
+        retire(worker);
       }
       settle(job, DROP);
     }

@@ -264,29 +264,35 @@ function nowText(clock: () => number): Result<string> {
   return text === undefined ? err('BAD_INPUT') : ok(text);
 }
 
-async function redactText(runner: RedactionRunner, text: string, cap: number): Promise<RedactedText> {
+/**
+ * A failure of the runner on this text never lets the raw text through: it gives the marker. A runner that has no
+ * thread left to try the text (`IO_ERROR`) gives an error instead, so the caller writes nothing and the item stays queued.
+ */
+async function redactText(runner: RedactionRunner, text: string, cap: number): Promise<Result<RedactedText>> {
   try {
     const redacted = await runner.redact(text, cap);
-    return redacted.ok ? redacted.value : REDACTION_DROP;
+    if (redacted.ok || redacted.error.code === 'IO_ERROR') return redacted;
+    return ok(REDACTION_DROP);
   } catch {
-    // A failure of the runner never lets the raw text through.
-    return REDACTION_DROP;
+    return ok(REDACTION_DROP);
   }
 }
 
 /** One event after another: the runner takes a bounded queue and drops what it cannot hold. */
-async function redactDrafts(runner: RedactionRunner, drafts: readonly Draft[], head: string | null): Promise<NewEvent[]> {
+async function redactDrafts(runner: RedactionRunner, drafts: readonly Draft[], head: string | null): Promise<Result<NewEvent[]>> {
   const events: NewEvent[] = [];
   for (const draft of drafts) {
     const redacted = draft.fixed
-      ? { text: draft.text, redactions: 0, truncated: false }
+      ? ok({ text: draft.text, redactions: 0, truncated: false })
       : await redactText(runner, draft.text, capFor(draft.kind));
+    if (!redacted.ok) return redacted;
     events.push({
       ts: draft.ts, kind: draft.kind, agent: draft.agent, tool: draft.tool, tool_use_id: draft.toolUseId, head,
-      text: redacted.text, truncated: redacted.truncated, redactions: redacted.redactions, source_uid: draft.sourceUid,
+      text: redacted.value.text, truncated: redacted.value.truncated, redactions: redacted.value.redactions,
+      source_uid: draft.sourceUid,
     });
   }
-  return events;
+  return ok(events);
 }
 
 /** The start folder relative to the root. A folder outside the root, or an unusable name, gives the root. */
@@ -305,21 +311,24 @@ function titleOf(events: readonly NewEvent[]): string {
 /** The fields of a new header. Every string that the archive stores goes through the runner (contract 7.2, rule 9). */
 async function newSessionMeta(
   request: ParseRequest, acc: Collected, events: readonly NewEvent[], now: string,
-): Promise<SessionMeta> {
+): Promise<Result<SessionMeta>> {
   const { runner } = request;
-  const cwd = (await redactText(runner, relativeCwd(request.p.root, acc.meta.cwd), CWD_CAP)).text;
-  const branch = acc.meta.gitBranch === undefined ? null : (await redactText(runner, acc.meta.gitBranch, BRANCH_CAP)).text;
+  const cwd = await redactText(runner, relativeCwd(request.p.root, acc.meta.cwd), CWD_CAP);
+  if (!cwd.ok) return cwd;
+  const branch = acc.meta.gitBranch === undefined ? undefined : await redactText(runner, acc.meta.gitBranch, BRANCH_CAP);
+  if (branch !== undefined && !branch.ok) return branch;
   const { version, forkedFrom } = acc.meta;
   const parent = forkedFrom === undefined ? undefined : parseSessionId(forkedFrom);
-  return {
-    cwd_rel: cwd === '' || CONTROL.test(cwd) ? '.' : cwd,
-    git_branch: branch,
+  const cwdText = cwd.value.text;
+  return ok({
+    cwd_rel: cwdText === '' || CONTROL.test(cwdText) ? '.' : cwdText,
+    git_branch: branch === undefined ? null : branch.value.text,
     head_start: request.head,
     started_at: acc.firstTime ?? now,
     title: titleOf(events),
     cc_version: version !== undefined && VERSION.test(version) ? version : null,
     forked_from: parent?.ok === true && parent.value !== request.sessionId ? parent.value : null,
-  };
+  });
 }
 
 function metaOfHeader(header: SessionHeader): SessionMeta {
@@ -356,7 +365,9 @@ export async function parseSession(request: ParseRequest): Promise<Result<Parsed
     if (!read.ok) return read;
   }
 
-  const events = await redactDrafts(request.runner, acc.drafts, request.head);
+  const redacted = await redactDrafts(request.runner, acc.drafts, request.head);
+  if (!redacted.ok) return redacted;
+  const events = redacted.value;
   const { header, offsets } = stored.value;
   const next: SourceOffsets = {
     files: acc.files,
@@ -371,10 +382,11 @@ export async function parseSession(request: ParseRequest): Promise<Result<Parsed
     return ok({ batch: undefined, done: acc.done });
   }
 
-  const meta = header === undefined ? await newSessionMeta(request, acc, events, now.value) : metaOfHeader(header);
+  const meta = header === undefined ? await newSessionMeta(request, acc, events, now.value) : ok(metaOfHeader(header));
+  if (!meta.ok) return meta;
   return ok({
     batch: {
-      sessionId: request.sessionId, meta, events, source: next, sourceBase,
+      sessionId: request.sessionId, meta: meta.value, events, source: next, sourceBase,
       redaction: { rules: RULESET_ID, version: RULESET_VERSION }, headEnd: request.head, endedAt: request.endedAt,
     },
     done: acc.done,

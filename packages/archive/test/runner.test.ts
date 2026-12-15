@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
+import { writeFixtureWorker } from '../../../tests/helpers/redact-fixture-worker.js';
 import { RULE_ACCOUNTING } from '../src/redact/rule-accounting.js';
 import { compileGitleaksRule, GITLEAKS_RULES, PATH_GITLEAKS_RULES, selectSecretSpan } from '../src/redact/rules.js';
 import { createRedactionRunner, REDACTION_DEADLINE_MS } from '../src/redact/runner.js';
@@ -18,18 +19,7 @@ afterEach(() => {
 function fixtureWorker(): string {
   const dir = mkdtempSync(join(tmpdir(), 'archive-redact-worker-'));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  const path = join(dir, 'worker.mjs');
-  writeFileSync(path, `
-    import { parentPort } from 'node:worker_threads';
-    parentPort.on('message', ([id, { text }]) => {
-      if (text.startsWith('wait')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
-      if (text === 'throw') throw new Error(text);
-      if (text === 'exit') process.exit(0);
-      if (text === 'invalid') return parentPort.postMessage(text);
-      parentPort.postMessage([id, { text: 'ready', redactions: 0, truncated: false }]);
-    });
-  `);
-  return path;
+  return writeFixtureWorker(dir);
 }
 
 it.each(['wait', 'throw', 'exit', 'invalid'])('drops a worker failure (%s) and serves the next item', async mode => {
@@ -53,11 +43,12 @@ it('drops excess work immediately and resolves all admitted items when closed', 
   expect(await Promise.all(requests)).toEqual(Array(8).fill(drop));
 });
 
-it('fails closed after its worker restart budget', async () => {
+it('gives an error, not the marker, for an item that no thread tried after its worker start budget', async () => {
   const runner = createRedactionRunner(fixtureWorker());
   cleanups.push(runner.close);
   for (let i = 0; i < 4; i += 1) expect(await runner.redact('exit', 64)).toEqual(drop);
-  expect(await runner.redact('next', 64)).toEqual(drop);
+  const next = await runner.redact('next', 64);
+  expect(next.ok ? 'ok' : next.error.code).toBe('IO_ERROR');
 });
 
 it('removes every pinned text sample in the full runner', async () => {
