@@ -292,13 +292,14 @@ type Settled = { readonly remove: readonly string[] } | { readonly fatal: ErrorC
 /** Count the outcome of one group and name the items that leave the queue. A fatal outcome stops the drain. */
 function settleGroup(context: Context, group: Group, outcome: Outcome): Settled {
   const { p, tally } = context;
+  // The scans do not need the session of the item. The first SessionStart of a project may find no transcript yet.
+  if (outcome.kind !== 'fatal' && group.items.some(item => item.event === 'SessionStart')) {
+    context.catchUpDue = true;
+    context.backfillDue = true;
+  }
   switch (outcome.kind) {
     case 'done':
       tally.done += group.names.length;
-      if (group.items.some(item => item.event === 'SessionStart')) {
-        context.catchUpDue = true;
-        context.backfillDue = true;
-      }
       return { remove: group.names };
     case 'tombstoned':
       tally.tombstoned += group.names.length;

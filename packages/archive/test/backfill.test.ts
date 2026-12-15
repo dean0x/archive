@@ -212,6 +212,31 @@ describe('the first SessionStart after init', () => {
     expect(unwrap(readState(p)).backfill[encodeFolderName(p.root)]).toMatchObject({ complete: true });
   });
 
+  it('backfills the earlier sessions when the transcript of the first SessionStart is not there yet', async () => {
+    const folder = sourceFolderFor(p.root);
+    writeSession(p.root, sid(1), turn(p.root, 1), folder);
+    writeSession(p.root, sid(2), turn(p.root, 2), folder);
+    queue(p, 'SessionStart', SESSION);
+    const report = await runWorkerOk(p);
+    expect(report).toMatchObject({ done: 0, invalid: 1 });
+    expect(storedEvents(p, sid(1))).toHaveLength(2);
+    expect(storedEvents(p, sid(2))).toHaveLength(2);
+    expect(unwrap(readState(p)).backfill[encodeFolderName(p.root)]).toMatchObject({ complete: true });
+  });
+
+  it('backfills the earlier sessions when the session of the first SessionStart was forgotten', async () => {
+    const folder = sourceFolderFor(p.root);
+    writeSession(p.root, sid(1), turn(p.root, 1), folder);
+    writeSession(p.root, SESSION, turn(p.root, 3), folder);
+    unwrap(appendFixtureTombstone(p, { n: 1, session_id: SESSION, deleted_at: '2026-12-14T00:00:00Z', reason: 'forget' }));
+    queue(p, 'SessionStart', SESSION);
+    const report = await runWorkerOk(p);
+    expect(report).toMatchObject({ done: 0, tombstoned: 1 });
+    expect(storedEvents(p, sid(1))).toHaveLength(2);
+    expect(() => storedEvents(p, SESSION)).toThrow();
+    expect(unwrap(readState(p)).backfill[encodeFolderName(p.root)]).toMatchObject({ complete: true });
+  });
+
   it('goes on over several runs when the files exceed the run bound, and skips a forgotten session', async () => {
     const folder = sourceFolderFor(p.root);
     [1, 2, 3, 4].forEach(n => age(writeSession(p.root, sid(n), turn(p.root, n), folder), 1_000 - n * 100));
