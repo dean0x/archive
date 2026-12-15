@@ -9,8 +9,8 @@ import type {
 } from '../core/report.js';
 import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
-import { deadlineIn, withTx } from './db.js';
-import type { Store } from './db.js';
+import { withTx } from './db.js';
+import type { Store, StoreDeadline } from './db.js';
 import { archive, noStages } from './ports.js';
 import type { StagePort } from './ports.js';
 import { DEFAULT_BUSY_MS, resumeRecorded, withStore } from './purge.js';
@@ -37,7 +37,7 @@ export interface CommandOptions {
   /** The stage files of a promotion. The default holds none. */
   readonly stages?: StagePort;
   readonly now?: () => number;
-  /** The longest busy wait of one store transaction. */
+  /** The time budget of one command: the open of the store and every store step of the command share it. */
   readonly busyMs?: number;
 }
 
@@ -81,8 +81,8 @@ const parseNoArgs = (input: unknown): ShellResult<NoArgs> => {
   return args.ok ? ok(Object.freeze({})) : args;
 };
 
-function readStatus(store: Store, deps: CommandDeps): ShellResult<StatusReport> {
-  return withTx(store, { mode: 'read', deadline: deadlineIn(deps.busyMs) }, tx => {
+function readStatus(store: Store, deadline: StoreDeadline): ShellResult<StatusReport> {
+  return withTx(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
     const counts = readStateCounts(tx);
@@ -115,7 +115,7 @@ export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.fre
   parse: parseNoArgs,
   run: (p: ProjectRef, _args: NoArgs, options?: CommandOptions): ShellResult<StatusReport> => {
     const deps = depsOf(options);
-    const report = withStore(p, deps, store => readStatus(store, deps), 'read');
+    const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline), 'read');
     return !report.ok && report.error.code === 'NOT_FOUND' ? ok(notInstalled) : report;
   },
 });
@@ -137,8 +137,8 @@ interface StoredView {
   readonly citations: Listing<ItemCitation>;
 }
 
-function readItem(store: Store, itemId: ItemId, deps: CommandDeps): ShellResult<StoredView> {
-  return withTx(store, { mode: 'read', deadline: deadlineIn(deps.busyMs) }, tx => {
+function readItem(store: Store, itemId: ItemId, deadline: StoreDeadline): ShellResult<StoredView> {
+  return withTx(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
     const loaded = loadItems(tx, 'i.id = ?', [itemId]);
@@ -170,25 +170,26 @@ export const showCommand: CommandDescriptor<ItemCommandArgs, ShowReport> = Objec
   parse: parseItemArgs,
   run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<ShowReport> => {
     const deps = depsOf(options);
-    const read = withStore(p, deps, store => readItem(store, args.itemId, deps), 'read');
+    const read = withStore(p, deps, (store, deadline) => readItem(store, args.itemId, deadline), 'read');
     return read.ok ? ok(buildShow(read.value.item, resolveCitations(p, read.value.citations, deps))) : read;
   },
 });
 
-function readPending(store: Store, deps: CommandDeps): ShellResult<readonly PendingRow[]> {
-  return withTx(store, { mode: 'read', deadline: deadlineIn(deps.busyMs) }, tx => readPendingRows(tx));
+function readPending(store: Store, deadline: StoreDeadline): ShellResult<readonly PendingRow[]> {
+  return withTx(store, { mode: 'read', deadline }, tx => readPendingRows(tx));
 }
 
 /**
  * Finish the recorded successful forgets through the purge logic of the forget participant. A forget with no
- * recorded success is left alone and asks the archive nothing. A busy archive or store stops the resume: the
- * block stays and the report names the code.
+ * recorded success is left alone and asks the archive nothing. A busy archive or store, or a spent deadline,
+ * stops the resume: the block stays and the report names the code. The two reads of the pending rows run on
+ * a spent deadline too, so the report of a purge that already removed the data is never lost.
  */
-function resumeForgets(store: Store, deps: CommandDeps): ShellResult<ForgetResume> {
-  const before = readPending(store, deps);
+function resumeForgets(store: Store, deps: CommandDeps, deadline: StoreDeadline): ShellResult<ForgetResume> {
+  const before = readPending(store, deadline);
   if (!before.ok) return before;
-  const resumed = resumeRecorded(store, deps, before.value);
-  const after = readPending(store, deps);
+  const resumed = resumeRecorded(store, deps, before.value, deadline);
+  const after = readPending(store, deadline);
   if (!after.ok) return after;
   return ok(Object.freeze({
     resumedSessions: resumed.ok ? resumed.value : 0,
@@ -197,10 +198,10 @@ function resumeForgets(store: Store, deps: CommandDeps): ShellResult<ForgetResum
   }));
 }
 
-function purgeItem(store: Store, itemId: ItemId, deps: CommandDeps): ShellResult<PurgeCommandReport> {
-  const purged = purgeItems(store, deps, [itemId]);
+function purgeItem(store: Store, itemId: ItemId, deps: CommandDeps, deadline: StoreDeadline): ShellResult<PurgeCommandReport> {
+  const purged = purgeItems(store, deps, [itemId], deadline);
   if (!purged.ok) return purged;
-  const forgets = resumeForgets(store, deps);
+  const forgets = resumeForgets(store, deps, deadline);
   if (!forgets.ok) return forgets;
   const { items, history, graveyard, notices } = purged.value;
   return ok(Object.freeze({ itemId, removed: Object.freeze({ items, history, graveyard, notices }), forgets: forgets.value }));
@@ -218,7 +219,7 @@ export const purgeCommand: CommandDescriptor<ItemCommandArgs, PurgeCommandReport
   parse: parseItemArgs,
   run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<PurgeCommandReport> => {
     const deps = depsOf(options);
-    return withStore(p, deps, store => purgeItem(store, args.itemId, deps));
+    return withStore(p, deps, (store, deadline) => purgeItem(store, args.itemId, deps, deadline));
   },
 });
 

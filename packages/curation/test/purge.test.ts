@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, Citation, ForgetParticipant, Result, SessionId } from '@internal/contract';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { toContractResult } from '../src/core/errors.js';
 import type { ShellResult } from '../src/core/errors.js';
 import { parseForgetSessions, parseMatchRequest, planDeletions } from '../src/core/purge.js';
@@ -12,7 +12,7 @@ import { parseItemId } from '../src/core/schema.js';
 import type { ItemId } from '../src/core/schema.js';
 import { CLAIM_STALE_MS, claimStore } from '../src/shell/claims.js';
 import type { ClaimGrant } from '../src/shell/claims.js';
-import { closeStore, createStore, openStore, openStoreReadOnly } from '../src/shell/db.js';
+import { closeStore, createStore, deadlineIn, openStore, openStoreReadOnly } from '../src/shell/db.js';
 import type { Store, StoreOptions } from '../src/shell/db.js';
 import { archive } from '../src/shell/ports.js';
 import { matchCopies } from '../src/shell/match.js';
@@ -28,6 +28,8 @@ import type { ClaimInfo, CommitPlan, ItemWrite } from '../src/shell/store.js';
 import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
 import { createArchiveStub } from './fixtures/archive-stub.js';
 import type { ArchiveScript, ArchiveStub } from './fixtures/archive-stub.js';
+import type { BusyCall } from './fixtures/busy.js';
+import { recordBusyTimeouts } from './fixtures/busy.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
 
@@ -1368,5 +1370,197 @@ describe('the forget caller order', () => {
     ]);
     expect(pending(env)).toEqual([{ token: TOKEN_A, session_id: sid(S1), confirmed: 0 }]);
     expect(count(env, 'items')).toBe(3);
+  });
+});
+
+// ---- the time budget of one call ----
+
+/** A clock that only the test moves. The budget of a call runs down on it and on nothing else. */
+function fakeClock() {
+  let nowMs = 0;
+  return { now: () => nowMs, advance: (ms: number): void => { nowMs += ms; } };
+}
+
+type FakeClock = ReturnType<typeof fakeClock>;
+
+/** The archive of a script, where each read of the deletion log takes `stepMs` of the budget. */
+function slowFeed(clock: FakeClock, stepMs: number, script: ArchiveScript): PurgeArchive {
+  const feed = scripted(script);
+  return { ...feed.port, listDeletions: (p, request) => { clock.advance(stepMs); return feed.port.listDeletions(p, request); } };
+}
+
+/** The real archive, where each proof of a tombstone takes `stepMs` of the budget. */
+function slowProof(clock: FakeClock, stepMs: number, seen: string[] = []): PurgeArchive {
+  return { ...archive, resolveCitation: (p, citation) => { seen.push(citation); clock.advance(stepMs); return archive.resolveCitation(p, citation); } };
+}
+
+/** The busy timeout that each lock step of one kind held, in call order. */
+function lockWaits(calls: readonly BusyCall[], sql: 'BEGIN' | 'BEGIN IMMEDIATE' | 'COMMIT'): readonly unknown[] {
+  return calls.filter(([statement]) => statement === sql).map(([, timeout]) => timeout);
+}
+
+const retentionPages = (count: number) => [
+  ...Array.from({ length: count }, (_, index) => deletionPage([[index + 10, 'retention']], index + 1)), deletionPage([], count),
+];
+
+describe('the time budget of one call', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('gives every store step of one drain the time that is left of one deadline', () => {
+    const env = setup();
+    const clock = fakeClock();
+    const feed = slowFeed(clock, 100, { listDeletions: retentionPages(3) });
+    const calls = recordBusyTimeouts();
+
+    const report = good(drainDeletions(env.store, depsOf({ archive: feed }), deadlineIn(1_000, clock.now)));
+
+    expect(report).toMatchObject({ complete: true, pages: 4 });
+    expect(lockWaits(calls, 'BEGIN IMMEDIATE')).toEqual([900, 800, 700]);
+    const waits = calls.filter(([sql]) => sql !== 'ROLLBACK').map(([, timeout]) => Number(timeout));
+    expect(waits).toEqual([...waits].sort((a, b) => b - a));
+  });
+
+  it('gives the write of a prepare only the time that is left after the child stopped', () => {
+    const env = setup();
+    claimAt(env, T0, 4242);
+    const clock = fakeClock();
+    const children = childSpy(ok(undefined), () => clock.advance(300));
+    const calls = recordBusyTimeouts();
+
+    good(prepareForget(env.store, depsOf({ children, now: () => T0 + 10 }), [sid(S1)], deadlineIn(1_000, clock.now)));
+
+    expect(lockWaits(calls, 'BEGIN')).toEqual([1_000, 1_000]);
+    expect(lockWaits(calls, 'BEGIN IMMEDIATE')).toEqual([700]);
+    expect(lockWaits(calls, 'COMMIT').at(-1)).toBe(700);
+  });
+
+  it('stops a drain between pages when the deadline is spent, and a later call finishes from the cursor', () => {
+    const env = setup();
+    const clock = fakeClock();
+    const feed = slowFeed(clock, 400, { listDeletions: retentionPages(6) });
+
+    const first = good(drainDeletions(env.store, depsOf({ archive: feed }), deadlineIn(1_000, clock.now)));
+
+    expect(first).toMatchObject({ complete: false, pages: 3 });
+    expect(deletionsCursor(env)).toBe(3);
+    const second = good(drainDeletions(env.store, depsOf({ archive: feed })));
+    expect(second).toMatchObject({ complete: true, pages: 4 });
+    expect(deletionsCursor(env)).toBe(6);
+  });
+
+  it('reads no page when the deadline is spent before the drain starts', () => {
+    const env = setup();
+    const feed = scripted({ listDeletions: retentionPages(1) });
+
+    const report = good(drainDeletions(env.store, depsOf({ archive: feed.port }), deadlineIn(0)));
+
+    expect(report).toMatchObject({ complete: false, pages: 0 });
+    expect(feed.stub.calls.filter(call => call.name === 'listDeletions')).toEqual([]);
+    expect(deletionsCursor(env)).toBeUndefined();
+  });
+
+  it('refuses prepare with LOCK_BUSY, stops no child and writes nothing when the deadline is spent', () => {
+    const env = setup();
+    seedWorld(env);
+    claimAt(env, T0, 4242);
+    const children = childSpy();
+    const before = revisionOf(env);
+
+    const result = prepareForget(env.store, depsOf({ children, now: () => T0 + 10 }), [sid(S1)], deadlineIn(0));
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(children.stopped).toEqual([]);
+    expect(pending(env)).toEqual([]);
+    expect(revisionOf(env)).toBe(before);
+  });
+
+  it('writes no row when the deadline ends while the child stops, and a retry finds it', () => {
+    const env = setup();
+    claimAt(env, T0, 4242);
+    const clock = fakeClock();
+    const children = childSpy(ok(undefined), () => clock.advance(600));
+    const deps = depsOf({ children, now: () => T0 + 10 });
+
+    const result = prepareForget(env.store, deps, [sid(S1)], deadlineIn(500, clock.now));
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(pending(env)).toEqual([]);
+    const retried = good(prepareForget(env.store, deps, [sid(S1)]));
+    expect(pending(env)).toEqual([{ token: retried.token, session_id: sid(S1), confirmed: 0 }]);
+  });
+
+  it('refuses complete with LOCK_BUSY and changes nothing when the deadline is spent, and a retry finishes', () => {
+    const env = setup();
+    seedWorld(env);
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    tombstone(env, 1, S1);
+    const before = revisionOf(env);
+
+    const result = completeForget(env.store, depsOf(), token, { ok: true }, deadlineIn(0));
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(pending(env)).toEqual([{ token, session_id: sid(S1), confirmed: 0 }]);
+    expect(count(env, 'items')).toBe(3);
+    expect(revisionOf(env)).toBe(before);
+    expect(completeForget(env.store, depsOf(), token, { ok: true })).toEqual(ok(undefined));
+    expect(count(env, 'items')).toBe(1);
+  });
+
+  it('keeps the data when the deadline ends between the tombstone proof and the purge, and a retry finishes', () => {
+    const env = setup();
+    seedWorld(env);
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    tombstone(env, 1, S1);
+    const clock = fakeClock();
+
+    const result = completeForget(env.store, depsOf({ archive: slowProof(clock, 600) }), token, { ok: true }, deadlineIn(500, clock.now));
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(pending(env)).toEqual([{ token, session_id: sid(S1), confirmed: 1 }]);
+    expect(count(env, 'items')).toBe(3);
+    expect(completeForget(env.store, depsOf(), token, { ok: true })).toEqual(ok(undefined));
+    expect(count(env, 'items')).toBe(1);
+  });
+
+  it('asks the archive for no further tombstone once the deadline is spent', () => {
+    const env = setup();
+    seedWorld(env);
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1), sid(S2)])).token;
+    tombstone(env, 1, S1);
+    tombstone(env, 2, S2);
+    const clock = fakeClock();
+    const asked: string[] = [];
+
+    const result = completeForget(
+      env.store, depsOf({ archive: slowProof(clock, 600, asked) }), token, { ok: true }, deadlineIn(500, clock.now),
+    );
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(asked).toEqual([`${sid(S1)}#1`]);
+    expect(count(env, 'items')).toBe(3);
+  });
+
+  it('refuses an item purge with LOCK_BUSY and removes nothing when the deadline is spent', () => {
+    const env = setup();
+    seedWorld(env);
+    const before = revisionOf(env);
+
+    const result = purgeItems(env.store, envOf(), [itemId('keep')], deadlineIn(0));
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(count(env, 'items')).toBe(3);
+    expect(revisionOf(env)).toBe(before);
+  });
+
+  it('spends one budget on the open and the step of a participant call', () => {
+    const env = setup();
+    seedWorld(env);
+    const participant = createForgetParticipant(participantOptions({ busyMs: 0 }));
+
+    expect(participant.prepare(env.project, [sid(S1)])).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+
+    expect(pending(env)).toEqual([]);
   });
 });

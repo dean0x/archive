@@ -423,6 +423,18 @@ describe('the purge command', () => {
     expect(status).toMatchObject({ promotedNotices: { total: 1, paths: ['.claude/skills/my-skill/SKILL.md'] } });
   });
 
+  it('stops with LOCK_BUSY and removes nothing when the time budget of the command is spent, and a retry purges', () => {
+    const env = setup();
+    seedItems(env);
+    const revision = revisionOf(env);
+
+    expect(runPurge(env, itemId('alpha'), { busyMs: 0 })).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+
+    expect(count(env, 'items')).toBe(3);
+    expect(revisionOf(env)).toBe(revision);
+    expect(good(runPurge(env, itemId('alpha'))).removed.items).toBe(1);
+  });
+
   it('runs while the identity is disabled', () => {
     const env = setup();
     seedItems(env);

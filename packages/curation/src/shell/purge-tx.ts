@@ -6,7 +6,7 @@ import { MAX_PENDING_ROWS, skillPathOf, sourceIdsText } from '../core/purge.js';
 import { ITEM_STATES } from '../core/rules.js';
 import { parseItemId } from '../core/schema.js';
 import { deadlineIn, withTx } from './db.js';
-import type { ReadTx, Store, WriteTx } from './db.js';
+import type { ReadTx, Store, StoreDeadline, WriteTx } from './db.js';
 import type { ArchivePort, StagePort } from './ports.js';
 import { damaged, flag, text } from './rows.js';
 import { guardedWrite, purgeWrite, readIdentity, settleDebt, writeOp } from './store.js';
@@ -17,8 +17,18 @@ export interface PurgeEnv {
   readonly archive: Pick<ArchivePort, 'guardPath'>;
   readonly stages: StagePort;
   readonly now: () => number;
-  /** The longest busy wait of one store transaction. */
+  /** The time budget of one call. All the store steps of the call share it, and it runs down from the first step to the last. */
   readonly busyMs: number;
+}
+
+/** True when the call has no time left. */
+export function expired(deadline: StoreDeadline): boolean {
+  return deadline.remainingMs() <= 0;
+}
+
+/** Run one step only while the call has time left. A spent call stops between two steps, never inside one. */
+export function withinTime<T>(deadline: StoreDeadline, step: () => ShellResult<T>): ShellResult<T> {
+  return expired(deadline) ? err('LOCK_BUSY') : step();
 }
 
 export interface PendingRow {
@@ -207,15 +217,17 @@ export function purgeCopies(
  * Purge the copies of forgotten sessions in one delete transaction, then settle the purge debt. A reader
  * that holds the store makes the transaction busy: it deletes nothing and returns `LOCK_BUSY`.
  * When the cleanup that follows fails, the data is gone and the result is `CURATION_PURGE_INCOMPLETE`.
+ * Both steps use the deadline of the call. The caller checks that the call has time left before it starts.
  */
 export function purgeSessions(
   store: Store, env: PurgeEnv, sessions: readonly SessionId[], options: PurgeOptions = {},
+  deadline: StoreDeadline = deadlineIn(env.busyMs),
 ): ShellResult<PurgeReport> {
   const nowMs = env.now();
-  const purged = purgeWrite(store, deadlineIn(env.busyMs), (tx, identity) =>
+  const purged = purgeWrite(store, deadline, (tx, identity) =>
     purgeCopies(tx, identity, { sessions, itemIds: [] }, nowMs, options));
   if (!purged.ok) return purged;
-  const settled = settlePurgeDebt(store, env);
+  const settled = settlePurgeDebt(store, env, deadline);
   return settled.ok ? purged : settled;
 }
 
@@ -223,9 +235,12 @@ export function purgeSessions(
  * Explicit item purge: the item and all its copies. It runs through the guarded writer with the purge
  * allowance, so it runs when the identity is disabled. The generation that the guard checks is the one
  * that the call reads first: a reinstall between the read and the write makes the purge stale, and the
- * caller retries.
+ * caller retries. The read, the write and the settle share the deadline of the call. A call with no time
+ * left before the read or the write returns `LOCK_BUSY` and removes nothing.
  */
-export function purgeItems(store: Store, env: PurgeEnv, itemIds: readonly unknown[]): ShellResult<PurgeReport> {
+export function purgeItems(
+  store: Store, env: PurgeEnv, itemIds: readonly unknown[], deadline: StoreDeadline = deadlineIn(env.busyMs),
+): ShellResult<PurgeReport> {
   const named: string[] = [];
   for (const value of itemIds) {
     const parsed = parseItemId(value);
@@ -234,26 +249,27 @@ export function purgeItems(store: Store, env: PurgeEnv, itemIds: readonly unknow
   }
   if (named.length === 0) return err('BAD_INPUT');
   const nowMs = env.now();
-  const deadline = deadlineIn(env.busyMs);
-  const current = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
+  const current = withinTime(deadline, () => withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store)));
   if (!current.ok) return current;
   const guard: WriteGuard = { generation: current.value.generation, allowDisabled: true };
-  const purged = guardedWrite(store, { deadline, guard }, (tx, identity) => {
+  const purged = withinTime(deadline, () => guardedWrite(store, { deadline, guard }, (tx, identity) => {
     const report = purgeCopies(tx, identity, { sessions: [], itemIds: named }, nowMs);
     if (!report.ok) return report;
     const { items, history, graveyard } = report.value;
     return items + history + graveyard === 0 ? err('NOT_FOUND') : report;
-  });
+  }));
   if (!purged.ok) return purged;
-  const settled = settlePurgeDebt(store, env);
+  const settled = settlePurgeDebt(store, env, deadline);
   return settled.ok ? purged : settled;
 }
 
 
 /**
- * Settle purge debt with the stage port and the busy wait of the caller. The writers of the store run the
+ * Settle purge debt with the stage port and the time of the call. The writers of the store run the
  * same step with the ports that the store keeps, so any caller that meets debt can repeat it.
  */
-export function settlePurgeDebt(store: Store, env: PurgeEnv): ShellResult<{ readonly settled: boolean }> {
-  return settleDebt(store, deadlineIn(env.busyMs), env);
+export function settlePurgeDebt(
+  store: Store, env: PurgeEnv, deadline: StoreDeadline = deadlineIn(env.busyMs),
+): ShellResult<{ readonly settled: boolean }> {
+  return settleDebt(store, deadline, env);
 }

@@ -12,7 +12,7 @@ import { matchCopies } from './match.js';
 import type { MatchDeps } from './match.js';
 import { archive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
-import { purgeSessions, readPendingRows, settlePurgeDebt } from './purge-tx.js';
+import { expired, purgeSessions, readPendingRows, settlePurgeDebt, withinTime } from './purge-tx.js';
 import type { PendingRow, PurgeEnv } from './purge-tx.js';
 import { damaged, int } from './rows.js';
 import { commitBuiltPlan, loadItems, purgeWrite, readClaim, readIdentity } from './store.js';
@@ -68,24 +68,29 @@ function liveOwner(store: Store, nowMs: number, deadline: StoreDeadline): ShellR
  * then records one pending row per session under a new token, in one writer transaction that raises the
  * store revision. Loader reads, promotion and new model dispatch refuse from then on, and a commit that
  * began before this call is stale. If the child cannot be stopped, or another worker claims the store while
- * it stops, the call fails and writes nothing: no row is left that could block for ever.
+ * it stops, the call fails and writes nothing: no row is left that could block for ever. All the store steps
+ * share one deadline, which starts with the call. When it is spent before a step, the call stops with
+ * `LOCK_BUSY` and writes nothing, and the caller retries.
  */
-export function prepareForget(store: Store, deps: PurgeDeps, sessionIds: unknown): ShellResult<{ readonly token: string }> {
+export function prepareForget(
+  store: Store, deps: PurgeDeps, sessionIds: unknown, deadline: StoreDeadline = deadlineIn(deps.busyMs),
+): ShellResult<{ readonly token: string }> {
   const sessions = parseForgetSessions(sessionIds);
   if (!sessions.ok) return sessions;
   const minted = mintToken(deps.newToken);
   if (!minted.ok) return minted;
   const token = minted.value;
+  if (expired(deadline)) return err('LOCK_BUSY');
   // A writer that meets purge debt retries the journal check and the stage cleanup first.
-  settlePurgeDebt(store, deps);
+  settlePurgeDebt(store, deps, deadline);
   const nowMs = deps.now();
-  const deadline = deadlineIn(deps.busyMs);
-  const owner = liveOwner(store, nowMs, deadline);
+  const owner = withinTime(deadline, () => liveOwner(store, nowMs, deadline));
   if (!owner.ok) return owner;
   if (owner.value !== null) {
     const stopped = deps.children.stopOwned(owner.value);
     if (!stopped.ok) return stopped;
   }
+  if (expired(deadline)) return err('LOCK_BUSY');
   return purgeWrite(store, deadline, (tx, identity) => {
     const claim = readClaim(tx);
     if (!claim.ok) return claim;
@@ -102,11 +107,15 @@ export function prepareForget(store: Store, deps: PurgeDeps, sessionIds: unknown
   });
 }
 
-/** The tombstone proof: every session resolves as deleted. A missing proof keeps the block. */
+/**
+ * The tombstone proof: every session resolves as deleted. A missing proof keeps the block. A spent deadline
+ * stops the proof before the next archive call with `LOCK_BUSY`.
+ */
 function confirmTombstones(
-  archive: Pick<FinishArchive, 'resolveCitation'>, p: ProjectRef, sessions: readonly SessionId[],
+  archive: Pick<FinishArchive, 'resolveCitation'>, p: ProjectRef, sessions: readonly SessionId[], deadline: StoreDeadline,
 ): ShellResult<void> {
   for (const session of sessions) {
+    if (expired(deadline)) return err('LOCK_BUSY');
     const resolved = archive.resolveCitation(p, `${session}#1`);
     if (!resolved.ok) return resolved.error.code === 'NOT_FOUND' ? curationErr('CURATION_PURGE_PENDING') : resolved;
     if (!('deleted' in resolved.value) || resolved.value.deleted !== true) return curationErr('CURATION_PURGE_PENDING');
@@ -119,27 +128,31 @@ function isOutcome(value: unknown): value is { readonly ok: boolean } {
 }
 
 /** Record the successful outcome on the rows of the token. The rows tell which sessions the token names. */
-function recordOutcome(store: Store, deps: PurgeDeps, token: string): ShellResult<readonly SessionId[]> {
-  return purgeWrite(store, deadlineIn(deps.busyMs), tx => {
+function recordOutcome(store: Store, deadline: StoreDeadline, token: string): ShellResult<readonly SessionId[]> {
+  return withinTime(deadline, () => purgeWrite(store, deadline, tx => {
     const rows = readPendingRows(tx);
     if (!rows.ok) return rows;
     const owned = rows.value.filter(row => row.token === token);
     if (owned.length === 0) return err('NOT_FOUND');
     tx.run('UPDATE pending_purges SET confirmed = 1 WHERE token = ? AND confirmed = 0', token);
     return ok(owned.map(row => row.sessionId));
-  });
+  }));
 }
 
 /**
  * Finish a token whose successful outcome is recorded: check the tombstone of each session, then purge the
  * sessions and clear the rows in one delete transaction. The call keeps the block and the data when a
  * tombstone is missing (`CURATION_PURGE_PENDING`), when the archive is busy or refuses (its own code, for
- * example `LOCK_BUSY`), and when the store is busy (`LOCK_BUSY`).
+ * example `LOCK_BUSY`), when the store is busy (`LOCK_BUSY`) and when the deadline of the call is spent
+ * before the next archive call or before the purge (`LOCK_BUSY`).
  */
-export function finishToken(store: Store, deps: FinishDeps, token: string, sessions: readonly SessionId[]): ShellResult<void> {
-  const confirmed = confirmTombstones(deps.archive, store.project, sessions);
+export function finishToken(
+  store: Store, deps: FinishDeps, token: string, sessions: readonly SessionId[],
+  deadline: StoreDeadline = deadlineIn(deps.busyMs),
+): ShellResult<void> {
+  const confirmed = confirmTombstones(deps.archive, store.project, sessions, deadline);
   if (!confirmed.ok) return confirmed;
-  const purged = purgeSessions(store, deps, sessions, { token });
+  const purged = withinTime(deadline, () => purgeSessions(store, deps, sessions, { token }, deadline));
   return purged.ok ? ok(undefined) : purged;
 }
 
@@ -148,23 +161,28 @@ export function finishToken(store: Store, deps: FinishDeps, token: string, sessi
  * for every session of the token authorize the purge. An unsuccessful outcome, a missing tombstone, a
  * wrong token or an interrupted run keeps the rows blocked and the data. A token completes once.
  * Codes: `LOCK_BUSY` blocked, retry; `CURATION_PURGE_PENDING` blocked, tombstone missing; `NOT_FOUND`
- * unknown token; `CURATION_PURGE_INCOMPLETE` data purged, cleanup open; `BAD_INPUT` refused.
+ * unknown token; `CURATION_PURGE_INCOMPLETE` data purged, cleanup open; `BAD_INPUT` refused. All the store
+ * steps share one deadline, which starts with the call. A spent deadline stops the call between two steps
+ * with `LOCK_BUSY`: it keeps the block and the data, and a later call finishes the token.
  */
-export function completeForget(store: Store, deps: PurgeDeps, token: unknown, outcome: unknown): ShellResult<void> {
+export function completeForget(
+  store: Store, deps: PurgeDeps, token: unknown, outcome: unknown, deadline: StoreDeadline = deadlineIn(deps.busyMs),
+): ShellResult<void> {
   if (!isToken(token) || !isOutcome(outcome)) return err('BAD_INPUT');
+  if (expired(deadline)) return err('LOCK_BUSY');
   // A writer that meets purge debt retries the cleanup first. Open debt stays in the store and in the status.
-  settlePurgeDebt(store, deps);
+  settlePurgeDebt(store, deps, deadline);
   if (!outcome.ok) {
-    const known = withTx(store, { mode: 'read', deadline: deadlineIn(deps.busyMs) }, tx => {
+    const known = withinTime(deadline, () => withTx(store, { mode: 'read', deadline }, tx => {
       const rows = readPendingRows(tx);
       return rows.ok ? ok(rows.value.some(row => row.token === token)) : rows;
-    });
+    }));
     if (!known.ok) return known;
     return known.value ? ok(undefined) : err('NOT_FOUND');
   }
-  const sessions = recordOutcome(store, deps, token);
+  const sessions = recordOutcome(store, deadline, token);
   if (!sessions.ok) return sessions;
-  return finishToken(store, deps, token, sessions.value);
+  return finishToken(store, deps, token, sessions.value, deadline);
 }
 
 // ---- the deletion drain ----
@@ -176,7 +194,10 @@ const MAX_RESUMED_TOKENS = 20;
 const DELETIONS_CURSOR = 'deletions';
 
 export interface DrainReport {
-  /** True when the run reached an empty page. A worker calls the model only after a complete drain. */
+  /**
+   * True when the run reached an empty page. A worker calls the model only after a complete drain. It is
+   * false when the run stopped at its page limit or when its deadline was spent.
+   */
   readonly complete: boolean;
   /** The calls of `listDeletions`, the empty page included. */
   readonly pages: number;
@@ -198,8 +219,8 @@ interface DrainState {
   readonly pending: readonly PendingRow[];
 }
 
-function readDrainState(store: Store, deps: PurgeDeps): ShellResult<DrainState> {
-  return withTx(store, { mode: 'read', deadline: deadlineIn(deps.busyMs) }, tx => {
+function readDrainState(store: Store, deadline: StoreDeadline): ShellResult<DrainState> {
+  return withTx(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
     const pending = readPendingRows(tx);
@@ -226,13 +247,15 @@ function recordedTokens(pending: readonly PendingRow[]): ReadonlyMap<string, rea
 /**
  * Finish the forgets whose successful outcome was recorded but whose purge did not run: the archive was
  * busy, the tombstone was late or the store was busy. A token without a recorded outcome is never touched.
- * A busy store or archive stops the run with `LOCK_BUSY`. Any other refusal keeps that token blocked and
- * lets the run go on.
+ * A busy store or archive, or a spent deadline, stops the run with `LOCK_BUSY`. Any other refusal keeps that
+ * token blocked and lets the run go on. All the tokens share the deadline.
  */
-export function resumeRecorded(store: Store, deps: FinishDeps, pending: readonly PendingRow[]): ShellResult<number> {
+export function resumeRecorded(
+  store: Store, deps: FinishDeps, pending: readonly PendingRow[], deadline: StoreDeadline = deadlineIn(deps.busyMs),
+): ShellResult<number> {
   let purged = 0;
   for (const [token, sessions] of [...recordedTokens(pending)].slice(0, MAX_RESUMED_TOKENS)) {
-    const finished = finishToken(store, deps, token, sessions);
+    const finished = finishToken(store, deps, token, sessions, deadline);
     if (finished.ok) purged += sessions.length;
     else if (finished.error.code === 'LOCK_BUSY') return finished;
     else if (finished.error.code === 'CURATION_PURGE_INCOMPLETE') purged += sessions.length;
@@ -271,13 +294,20 @@ function retentionPlan(
  * and expires a candidate whose sources are all gone; it never records a contradiction. Each page moves the
  * cursor in the transaction of its effects. A busy archive or store returns `LOCK_BUSY`, which is never a
  * batch failure. Run it again to continue.
+ *
+ * All the store steps of one run share one deadline, which starts with the call. The run checks it before
+ * each page and before each recorded forget. A spent deadline between pages ends the run with a report that
+ * has `complete: false`; the cursor holds every finished page, so the next run continues from it. A spent
+ * deadline before a recorded forget returns `LOCK_BUSY`, as a busy store does.
  */
-export function drainDeletions(store: Store, deps: PurgeDeps): ShellResult<DrainReport> {
+export function drainDeletions(
+  store: Store, deps: PurgeDeps, deadline: StoreDeadline = deadlineIn(deps.busyMs),
+): ShellResult<DrainReport> {
   // A writer that meets purge debt retries the cleanup first. Open debt shows in the report as `purgeDebt`.
-  settlePurgeDebt(store, deps);
-  const first = readDrainState(store, deps);
+  settlePurgeDebt(store, deps, deadline);
+  const first = readDrainState(store, deadline);
   if (!first.ok) return first;
-  const resumed = resumeRecorded(store, deps, first.value.pending);
+  const resumed = resumeRecorded(store, deps, first.value.pending, deadline);
   if (!resumed.ok) return resumed;
   let purgedSessions = resumed.value;
   let markedItems = 0;
@@ -285,8 +315,8 @@ export function drainDeletions(store: Store, deps: PurgeDeps): ShellResult<Drain
   let complete = false;
   let state = first.value;
   if (!state.enabled) return err('NOT_ACTIVE');
-  for (let page = 0; page < MAX_DRAIN_PAGES && !complete; page += 1) {
-    const refreshed = readDrainState(store, deps);
+  for (let page = 0; page < MAX_DRAIN_PAGES && !complete && !expired(deadline); page += 1) {
+    const refreshed = readDrainState(store, deadline);
     if (!refreshed.ok) return refreshed;
     state = refreshed.value;
     const listed = deps.archive.listDeletions(store.project, { afterCursor: state.cursor, limit: DRAIN_PAGE_LIMIT });
@@ -301,7 +331,7 @@ export function drainDeletions(store: Store, deps: PurgeDeps): ShellResult<Drain
     const plan = planDeletions(deletions, new Set(state.pending.map(row => row.sessionId)));
     if (!plan.ok) return plan;
     if (plan.value.forget.length > 0) {
-      const purged = purgeSessions(store, deps, plan.value.forget);
+      const purged = purgeSessions(store, deps, plan.value.forget, {}, deadline);
       // An open cleanup keeps the debt. The data is gone, so the drain goes on.
       if (!purged.ok && purged.error.code !== 'CURATION_PURGE_INCOMPLETE') return purged;
       purgedSessions += plan.value.forget.length;
@@ -309,7 +339,7 @@ export function drainDeletions(store: Store, deps: PurgeDeps): ShellResult<Drain
     const nowMs = deps.now();
     const guard: WriteGuard = { generation: state.generation };
     let changes = 0;
-    const committed = commitBuiltPlan(store, { deadline: deadlineIn(deps.busyMs), guard }, tx => {
+    const committed = commitBuiltPlan(store, { deadline, guard }, tx => {
       const built = retentionPlan(tx, plan.value.retention, cursor, nowMs, guard);
       changes = built.ok ? (built.value.items?.length ?? 0) : 0;
       return built;
@@ -317,7 +347,7 @@ export function drainDeletions(store: Store, deps: PurgeDeps): ShellResult<Drain
     if (!committed.ok) return committed;
     markedItems += changes;
   }
-  const last = readDrainState(store, deps);
+  const last = readDrainState(store, deadline);
   if (!last.ok) return last;
   return ok(Object.freeze({
     complete, pages, purgedSessions, markedItems, pending: last.value.pending.length > 0, purgeDebt: last.value.purgeDebt,
@@ -326,7 +356,7 @@ export function drainDeletions(store: Store, deps: PurgeDeps): ShellResult<Drain
 
 // ---- the forget participant ----
 
-/** The busy wait of one store step: the same 2 seconds that the archive waits for its main lock. */
+/** The default time budget of one call: the same 2 seconds that the archive waits for its main lock. */
 export const DEFAULT_BUSY_MS = 2_000;
 
 export interface ForgetOptions {
@@ -337,24 +367,27 @@ export interface ForgetOptions {
   readonly stages?: StagePort;
   readonly newToken?: () => string;
   readonly now?: () => number;
+  /** The time budget of one call. The open of the store and every store step of the call share it. */
   readonly busyMs?: number;
   /** A test seam: the regex worker file. */
   readonly workerUrl?: URL;
 }
 
 /**
- * Open the store for one step and close it after. A read step opens a read-only connection, which creates
- * and changes no file. An absent store is `NOT_FOUND`.
+ * Open the store for one call and close it after. A read call opens a read-only connection, which creates
+ * and changes no file. An absent store is `NOT_FOUND`. The open and the call share one deadline, which
+ * starts here; the call gets it as its second argument.
  */
 export function withStore<T>(
-  p: ProjectRef, access: Omit<PurgeEnv, 'now'>, run: (store: Store) => ShellResult<T>,
+  p: ProjectRef, access: Omit<PurgeEnv, 'now'>, run: (store: Store, deadline: StoreDeadline) => ShellResult<T>,
   mode: 'read' | 'write' = 'write',
 ): ShellResult<T> {
   const open = mode === 'read' ? openStoreReadOnly : openStore;
-  const opened = open(p, { deadline: deadlineIn(access.busyMs), archive: access.archive, stages: access.stages });
+  const deadline = deadlineIn(access.busyMs);
+  const opened = open(p, { deadline, archive: access.archive, stages: access.stages });
   if (!opened.ok) return opened;
   try {
-    return run(opened.value);
+    return run(opened.value, deadline);
   } finally {
     closeStore(opened.value);
   }
@@ -380,8 +413,10 @@ export function createForgetParticipant(options: ForgetOptions = {}): ForgetPart
     archive: deps.archive, stages: deps.stages, ...(options.workerUrl === undefined ? {} : { workerUrl: options.workerUrl }),
   };
   const participant: ForgetParticipant = {
-    prepare: (p, sessionIds) => toContractResult(withStore(p, deps, store => prepareForget(store, deps, sessionIds))),
-    complete: (p, token, outcome) => toContractResult(withStore(p, deps, store => completeForget(store, deps, token, outcome))),
+    prepare: (p, sessionIds) =>
+      toContractResult(withStore(p, deps, (store, deadline) => prepareForget(store, deps, sessionIds, deadline))),
+    complete: (p, token, outcome) =>
+      toContractResult(withStore(p, deps, (store, deadline) => completeForget(store, deps, token, outcome, deadline))),
     match: (p, regex, deadlineMs) => matchCopies(p, regex, deadlineMs, matchDeps),
   };
   return Object.freeze(participant);
