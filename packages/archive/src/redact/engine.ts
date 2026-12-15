@@ -314,10 +314,11 @@ export function createSpanFinder(extra: readonly GitleaksRule[] = []): Result<Sp
   return ok(text => {
     if (text.length > MAX_WINDOW_LENGTH) return err('INPUT_TOO_LARGE');
     const lower = text.toLowerCase();
-    const hasFields = text.includes('"') && /^\s*[\[{]/.test(text);
-    const compactJson = hasFields && parseJson(text).ok;
+    // A JSON string can stand anywhere in a text: behind a line number, a log prefix or prose.
+    const hasStrings = text.includes('"');
+    const compactJson = hasStrings && /^\s*[\[{]/.test(text) && parseJson(text).ok;
     const hits: SecretHit[] = [];
-    const seen = hasFields ? new Set<string>() : undefined;
+    const seen = hasStrings ? new Set<string>() : undefined;
     let markerEnds: Uint32Array | undefined;
     for (const match of text.matchAll(MARKER)) {
       markerEnds ??= new Uint32Array(text.length);
@@ -335,7 +336,7 @@ export function createSpanFinder(extra: readonly GitleaksRule[] = []): Result<Sp
     };
     const result = collect(text, lower, hit, compactJson);
     if (!result.ok) return result;
-    if (hasFields) {
+    if (hasStrings) {
       const fields = jsonSpans(text, hit, (value, report) => collect(value, value.toLowerCase(), report, false));
       if (!fields.ok) return fields;
     }

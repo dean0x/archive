@@ -87,3 +87,31 @@ it.each(TEXT_RULE_IDS)('%s leaves no raw value of its hand-written sample in a J
   expect(redacted).not.toContain(raw);
   expect(redacted).not.toContain(JSON.stringify(raw).slice(1, -1));
 });
+
+// A tool result can show JSON behind a line number, a log prefix or prose. The whole text is then no JSON document.
+const LINE_NUMBER = '     1\t';
+
+it.each(TEXT_RULE_IDS)('%s leaves no raw value of its hand-written sample in a JSON string after a line number', id => {
+  const sample = RULE_SAMPLES[id];
+  if (sample === undefined) return expect.unreachable();
+  const raw = sample.text.slice(...sample.span);
+  const window = unwrap(makeRedactionWindow(`${LINE_NUMBER}${JSON.stringify({ command: sample.text })}`, 8_000));
+  const redacted = unwrap(redactWindow(window, WORKER_FINDER)).text;
+  expect(redacted).not.toContain(raw);
+  expect(redacted).not.toContain(JSON.stringify(raw).slice(1, -1));
+});
+
+it('redacts the user and password of a curl command in a JSON string behind a line number', () => {
+  const secret = ['ue14', ':', 'Ps6Qn3'].join('');
+  const text = `${LINE_NUMBER}{"deploy": "curl -u ${secret}"}`;
+  const window = unwrap(makeRedactionWindow(text, 8_000));
+  expect(unwrap(redactWindow(window, WORKER_FINDER)).text).toBe(`${LINE_NUMBER}{"deploy": "curl -u [REDACTED:curl-auth-user]"}`);
+});
+
+it('redacts the same value behind prose and behind a log prefix', () => {
+  const secret = ['ue14', ':', 'Ps6Qn3'].join('');
+  for (const prefix of ['The file shows:\n', '2026-12-15T10:00:00Z INFO ']) {
+    const window = unwrap(makeRedactionWindow(`${prefix}{"deploy": "curl -u ${secret}"}`, 8_000));
+    expect(unwrap(redactWindow(window, WORKER_FINDER)).text).not.toContain(secret);
+  }
+});
