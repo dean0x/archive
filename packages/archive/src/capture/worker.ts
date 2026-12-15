@@ -525,13 +525,33 @@ async function work(context: Context): Promise<Result<WorkerReport>> {
   return ok({ outcome: 'ran', rounds, ...context.tally });
 }
 
+const ENV_KEYS = ['HOME', NAMES.claudeConfigDirEnv, NAMES.claudeProjectDirEnv, NAMES.internalEnv, NAMES.projectRootEnv] as const;
+
+/** Copy the five settings the worker reads. Anything else in the environment is never looked at. */
+function copyEnv(input: unknown): Result<NodeJS.ProcessEnv> {
+  try {
+    if (typeof input !== 'object' || input === null) return err('BAD_INPUT');
+    const copy: NodeJS.ProcessEnv = {};
+    for (const key of ENV_KEYS) {
+      const value: unknown = Reflect.get(input, key);
+      if (typeof value === 'string') copy[key] = value;
+    }
+    return ok(Object.freeze(copy));
+  } catch {
+    return err('BAD_INPUT');
+  }
+}
+
 /**
  * The capture worker (contract 9.1b). It finds its project again from `CLAUDE_PROJECT_DIR`, runs all four project
  * checks, and writes nothing if they fail or if the root differs from `ARCHIVE_PROJECT_ROOT`. It checks the writer
  * files before it creates `worker.pid`. Then it repairs, drains the queue oldest first in rounds (at most 20), and
  * leaves what remains for the next hook. A failure is a result, never a throw.
  */
-export async function runCaptureWorker(env: NodeJS.ProcessEnv, options: WorkerOptions = {}): Promise<Result<WorkerReport>> {
+export async function runCaptureWorker(input: NodeJS.ProcessEnv, options: WorkerOptions = {}): Promise<Result<WorkerReport>> {
+  const copied = copyEnv(input);
+  if (!copied.ok) return copied;
+  const env = copied.value;
   if (env[NAMES.internalEnv] !== '1') return err('NOT_ACTIVE');
   const claimed = env[NAMES.projectRootEnv];
   if (claimed === undefined || !isAbsolute(claimed)) return err('BAD_INPUT');

@@ -1,0 +1,161 @@
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
+import type { AgentId, HookEvent, HookPayload, ProjectRef, SessionId } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
+import { runGit } from '../../../tests/helpers/git.js';
+import { createCaptureHandler } from '../src/handlers.js';
+import type { CaptureDependencies } from '../src/handlers.js';
+import { archivePath } from '../src/guards.js';
+import { checkActiveProject } from '../src/project.js';
+import { createWorkerPid } from '../src/capture/pid.js';
+import { enqueue } from '../src/capture/queue.js';
+import type { SpawnWorkerOptions } from '../src/capture/spawn.js';
+
+const ENTRY = '/opt/memory/dist/bin.js';
+
+let p: ProjectRef;
+beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot(true))); });
+afterEach(() => rmSync(p.root, { recursive: true }));
+
+const queueDir = () => join(p.root, archivePath(NAMES.queueDir));
+const queued = () => (existsSync(queueDir()) ? readdirSync(queueDir()).sort() : []);
+const item = (name: string): Record<string, unknown> => JSON.parse(readFileSync(join(queueDir(), name), 'utf8'));
+const payload = (event: HookEvent, over: Partial<HookPayload> = {}): HookPayload =>
+  ({ hook_event_name: event, session_id: SESSION, agent_id: null, ...over });
+
+interface Spawned { readonly options: SpawnWorkerOptions }
+
+function handlerWith(over: Partial<CaptureDependencies> = {}): { handle: ReturnType<typeof createCaptureHandler>; spawned: Spawned[] } {
+  const spawned: Spawned[] = [];
+  const handle = createCaptureHandler({
+    env: { [NAMES.claudeProjectDirEnv]: p.root },
+    entry: ENTRY,
+    spawn: (_p, options) => { spawned.push({ options }); return ok(undefined); },
+    ...over,
+  });
+  return { handle, spawned };
+}
+
+describe('the capture handler', () => {
+  it.each(HOOK_EVENTS)('queues one item and returns no context for %s', event => {
+    const { handle, spawned } = handlerWith();
+    const result = handle(event, payload(event), p, 100);
+    // The result has no additionalContext key at all: the hook prints nothing.
+    expect(result).toEqual(ok({}));
+    expect(Object.keys(unwrap(result))).toEqual([]);
+    expect(queued()).toHaveLength(1);
+    expect(item(queued()[0] ?? '')).toMatchObject({ v: 1, event, session_id: SESSION, agent_id: null, checkout: 'p' });
+    expect(spawned).toHaveLength(1);
+  });
+
+  it('writes an item of exactly the six fields, with no path, no cwd and no transcript path', () => {
+    const { handle } = handlerWith();
+    unwrap(handle('Stop', payload('Stop', { cwd: '/some/where/else', transcript_path: '/secret/transcript.jsonl' }), p, 100));
+    const [name] = queued();
+    const written = item(name ?? '');
+    expect(Object.keys(written).sort()).toEqual(['agent_id', 'at', 'checkout', 'event', 'session_id', 'v']);
+    expect(readFileSync(join(queueDir(), name ?? ''), 'utf8')).not.toMatch(/secret|some\/where/u);
+  });
+
+  it('keeps the subagent id of a SubagentStop and no id for the main agent', () => {
+    const { handle } = handlerWith();
+    const agent = 'a1b2c3' as AgentId;
+    unwrap(handle('SubagentStop', payload('SubagentStop', { agent_id: agent }), p, 100));
+    unwrap(handle('Stop', payload('Stop'), p, 100));
+    const agents = queued().map(name => item(name).agent_id);
+    expect(agents.sort()).toEqual([agent, null].sort());
+  });
+
+  it('takes the checkout from the project folder of the hook, never from the payload cwd', () => {
+    runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
+    const linked = join(dirname(p.root), 'side-checkout');
+    runGit(p.root, ['worktree', 'add', '-b', 'side', linked]);
+    const { handle } = handlerWith({ env: { [NAMES.claudeProjectDirEnv]: linked } });
+    unwrap(handle('Stop', payload('Stop', { cwd: p.root }), p, 100));
+    expect(item(queued()[0] ?? '').checkout).toBe('l:side-checkout');
+    rmSync(linked, { recursive: true });
+  });
+
+  it('never takes the lock: it creates no lock file and loads no lock module', () => {
+    const { handle } = handlerWith();
+    unwrap(handle('Stop', payload('Stop'), p, 100));
+    expect(existsSync(join(p.root, archivePath(NAMES.lock)))).toBe(false);
+    const source = readFileSync(new URL('../src/handlers.ts', import.meta.url), 'utf8');
+    expect(source).not.toMatch(/from '\.\/(?:lock|sqlite|index|redact|store|parser)[./]/u);
+    expect(source).not.toMatch(/capture\/worker/u);
+  });
+
+  it('starts the worker with the bin of the hook and the hook environment', () => {
+    const env = { [NAMES.claudeProjectDirEnv]: p.root, PATH: '/usr/bin' };
+    const { handle, spawned } = handlerWith({ env });
+    unwrap(handle('Stop', payload('Stop'), p, 100));
+    expect(spawned[0]?.options.entry).toBe(ENTRY);
+    expect(spawned[0]?.options.env).toBe(env);
+  });
+});
+
+describe('the worker hint', () => {
+  it('starts no second worker while a live worker holds the pid file, but still queues the item', () => {
+    unwrap(createWorkerPid(p));
+    const { handle, spawned } = handlerWith();
+    expect(handle('Stop', payload('Stop'), p, 100)).toEqual(ok({}));
+    expect(spawned).toEqual([]);
+    expect(queued()).toHaveLength(1);
+  });
+
+  it('starts a worker at SessionStart when the queue holds items and no live worker exists', () => {
+    unwrap(enqueue(p, { event: 'Stop', sessionId: OTHER_SESSION as SessionId, agentId: null, checkout: 'p' }));
+    const { handle, spawned } = handlerWith();
+    unwrap(handle('SessionStart', payload('SessionStart'), p, 100));
+    expect(queued()).toHaveLength(2);
+    expect(spawned).toHaveLength(1);
+  });
+
+  it('starts a worker when the pid file is stale', () => {
+    const { handle, spawned } = handlerWith({ pidState: () => ok('stale') });
+    unwrap(handle('Stop', payload('Stop'), p, 100));
+    expect(spawned).toHaveLength(1);
+  });
+
+  it('leaves the item queued and gives the code when the start fails', () => {
+    const { handle } = handlerWith({ spawn: () => err('IO_ERROR') });
+    expect(handle('Stop', payload('Stop'), p, 100)).toEqual(err('IO_ERROR'));
+    expect(queued()).toHaveLength(1);
+  });
+
+  it('gives a code and starts nothing when no bin path is known', () => {
+    const { handle, spawned } = handlerWith({ entry: undefined });
+    expect(handle('Stop', payload('Stop'), p, 100)).toEqual(err('IO_ERROR'));
+    expect(spawned).toEqual([]);
+    expect(queued()).toHaveLength(1);
+  });
+});
+
+describe('an untrusted queue', () => {
+  const lockPath = () => join(p.root, archivePath(NAMES.lock));
+  const statePath = () => join(p.root, archivePath(NAMES.state));
+
+  it.each([
+    ['lock.db', lockPath, ''],
+    ['state.json', statePath, '{}'],
+  ])('writes no item, no pid file and starts no worker when %s fails the guard', (_label, path, content) => {
+    writeFileSync(path(), content);
+    chmodSync(path(), 0o666);
+    const { handle, spawned } = handlerWith();
+    expect(handle('Stop', payload('Stop'), p, 100)).toEqual(err('UNTRUSTED_FILE'));
+    expect(queued()).toEqual([]);
+    expect(spawned).toEqual([]);
+    expect(existsSync(join(p.root, archivePath(NAMES.workerPid)))).toBe(false);
+  });
+
+  it('gives the code of a pid file that fails the guard and starts no worker', () => {
+    mkdirSync(join(p.root, archivePath(NAMES.workerPid)));
+    const { handle, spawned } = handlerWith();
+    const result = handle('Stop', payload('Stop'), p, 100);
+    expect(result.ok ? 'ok' : result.error.code).toBe('UNTRUSTED_FILE');
+    expect(spawned).toEqual([]);
+  });
+});

@@ -13,7 +13,7 @@ import { STATE_PATH, TOMBSTONES_PATH } from '../src/store/paths.js';
 const PUBLIC_API = [
   'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'guardPath', 'handlers',
   'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'logHookError', 'readAnchorSibling', 'readEvents',
-  'removeAnchorSibling', 'resolveCitation', 'resolveHookProject', 'resolveProject', 'scanSecrets', 'uninstall', 'writeAnchorSibling',
+  'removeAnchorSibling', 'resolveCitation', 'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'scanSecrets', 'uninstall', 'writeAnchorSibling',
 ];
 
 const AT = '2026-12-14T00:00:00Z';
@@ -52,6 +52,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
     resolveCitation: [[p, proxy], 'BAD_INPUT'],
     resolveHookProject: [[undefined, proxy], 'BAD_INPUT'],
     resolveProject: [[proxy], 'BAD_INPUT'],
+    runCaptureWorker: [[proxy], 'BAD_INPUT'],
     scanSecrets: [[proxy], 'BAD_INPUT'],
     uninstall: [[proxy], 'INTERNAL'],
     writeAnchorSibling: [[p, 'archive-fixture', proxy], 'BAD_INPUT'],
@@ -59,7 +60,8 @@ it('returns fixed errors for hostile input at every callable public entry point'
 
   const { handlers, ...api } = archive;
   expect(Object.keys(cases).sort()).toEqual(Object.keys(api).sort());
-  expect(handlers).toEqual([]);
+  // The one hook handler is the capture handler. Its behavior is in handlers.test.ts.
+  expect(handlers).toHaveLength(1);
   for (const name of Object.keys(cases) as (keyof typeof cases)[]) {
     const [args, code] = cases[name];
     const result: unknown = await Reflect.apply(api[name], undefined, args);

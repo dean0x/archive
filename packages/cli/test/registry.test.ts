@@ -6,9 +6,10 @@ import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.
 import { registry } from '../src/registry.js';
 import type { Registration } from '../src/registry.js';
 
-it('registers the archive first without handlers or participants', () => {
+it('registers the archive first with its capture handler and without participants', () => {
   expect(registry[0]).toMatchObject({
-    name: NAMES.archiveDir, handlers: [], install: expect.any(Function), uninstall: expect.any(Function), doctor: expect.any(Function),
+    name: NAMES.archiveDir, handlers: [expect.any(Function)], install: expect.any(Function),
+    uninstall: expect.any(Function), doctor: expect.any(Function),
   });
   expect(registry[0]).not.toHaveProperty('forget');
   expect(registry[0]).not.toHaveProperty('purge');
