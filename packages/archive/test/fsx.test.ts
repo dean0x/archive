@@ -1,8 +1,9 @@
-import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { err, NAMES, ok, parseStagingName } from '@internal/contract';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   appendPrivate, atomicWrite, createPrivate, makePrivateDir, openFileDescriptors, pidAlive, readPrivate, stagingName,
   truncateToLastNewline,
@@ -10,7 +11,11 @@ import {
 
 let root: string;
 beforeEach(() => { root = mkdtempSync(join(homedir(), 'fsx-')); });
-afterEach(() => rmSync(root, { recursive: true }));
+afterEach(() => {
+  vi.restoreAllMocks();
+  syncBuiltinESMExports();
+  rmSync(root, { recursive: true });
+});
 
 it('creates private directories and never clobbers an exclusive file', () => {
   const dir = join(root, NAMES.archiveDir);
@@ -87,17 +92,61 @@ it.runIf(hostLists)('lists the open regular files without a per-entry stat', () 
   }
 });
 
+function closedDescriptor(): number {
+  const fd = openSync(join(root, NAMES.state), constants.O_RDWR | constants.O_CREAT, 0o600);
+  closeSync(fd);
+  return fd;
+}
+
 it.runIf(hostLists)('skips a listed descriptor that is already closed', () => {
-  const closed = openSync(join(root, NAMES.state), constants.O_RDWR | constants.O_CREAT, 0o600);
-  closeSync(closed);
-  const listed = openFileDescriptors(() => [String(closed)]);
+  const listed = openFileDescriptors(() => [String(closedDescriptor())]);
   expect(listed).toEqual(ok(new Map()));
 });
 
-it.runIf(hostLists)('fails closed on a listing error, a stray name or an oversized listing', () => {
+it.runIf(hostLists)('fails closed on a listing error or a stray name', () => {
   const fault = () => { throw Object.assign(new Error('fixture'), { code: 'EIO' }); };
   expect(openFileDescriptors(fault)).toEqual(err('IO_ERROR'));
   expect(openFileDescriptors(() => ['0', 'x'])).toEqual(err('IO_ERROR'));
   expect(openFileDescriptors(() => ['99999999999'])).toEqual(err('IO_ERROR'));
-  expect(openFileDescriptors(() => Array.from({ length: 4_097 }, (_, i) => String(i)))).toEqual(err('IO_ERROR'));
+});
+
+it.runIf(hostLists)('accepts a listing of exactly 4,096 names and refuses 4,097', () => {
+  const closed = String(closedDescriptor());
+  expect(openFileDescriptors(() => Array.from({ length: 4_096 }, () => closed))).toEqual(ok(new Map()));
+  expect(openFileDescriptors(() => Array.from({ length: 4_097 }, () => closed))).toEqual(err('IO_ERROR'));
+});
+
+it.runIf(hostLists)('refuses a ten digit descriptor name above the 32-bit limit before any status call', () => {
+  const status = vi.spyOn(fs, 'fstatSync');
+  syncBuiltinESMExports();
+  expect(openFileDescriptors(() => ['2147483648'])).toEqual(err('IO_ERROR'));
+  expect(status).not.toHaveBeenCalled();
+  expect(openFileDescriptors(() => ['2147483647'])).toEqual(ok(new Map()));
+});
+
+it.runIf(hostLists)('fails closed if a listed descriptor has a status error other than being closed', () => {
+  const fd = openSync(join(root, NAMES.state), constants.O_RDWR | constants.O_CREAT, 0o600);
+  const status = fs.fstatSync;
+  vi.spyOn(fs, 'fstatSync').mockImplementation(((target: number, ...rest: never[]) => {
+    if (target === fd) throw Object.assign(new Error('fixture status error'), { code: 'EIO' });
+    return status(target, ...rest);
+  }) as typeof fs.fstatSync);
+  syncBuiltinESMExports();
+  try {
+    expect(openFileDescriptors(() => [String(fd)])).toEqual(err('IO_ERROR'));
+  } finally {
+    closeSync(fd);
+  }
+});
+
+it('fails closed on an unsupported platform without listing anything', () => {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+  const list = vi.fn(() => ['0']);
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    expect(openFileDescriptors(list)).toEqual(err('IO_ERROR'));
+  } finally {
+    if (original !== undefined) Object.defineProperty(process, 'platform', original);
+  }
+  expect(list).not.toHaveBeenCalled();
 });

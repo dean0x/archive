@@ -1,8 +1,11 @@
-import { existsSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { closeSync, existsSync, fstatSync, openSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { err, NAMES, ok } from '@internal/contract';
-import { expect, it } from 'vitest';
+import type { ProjectRef } from '@internal/contract';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, OTHER_ID, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { spawnReadyChild, spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { archivePath } from '../src/guards.js';
@@ -124,4 +127,101 @@ it('stops an open waiter when the holder replaces the project before release', a
   expect(await holder.exit).toBe(0);
   expect(result).toEqual(err('NOT_ACTIVE'));
   expect(withLock(unwrap(checkActiveProject(root)), 0, 2_000, () => ok(true))).toEqual(ok(true));
+});
+
+const hostLists = process.platform === 'darwin' || process.platform === 'linux';
+const fdDir = process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd';
+const extraDescriptors: number[] = [];
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  syncBuiltinESMExports();
+  for (const fd of extraDescriptors.splice(0)) closeSync(fd);
+});
+
+function lockFixture() {
+  const root = initializedRoot();
+  return { root, p: unwrap(checkActiveProject(root)), path: join(root, archivePath(NAMES.lock)) };
+}
+
+/** The first descriptor listing of a transaction stays real. The second listing is the one under test. */
+function changeSecondListing(change: (list: () => string[]) => string[]): void {
+  const read = fs.readdirSync;
+  const list = () => read(fdDir);
+  let calls = 0;
+  vi.spyOn(fs, 'readdirSync').mockImplementation(((target: fs.PathLike, ...rest: never[]) => {
+    if (target !== fdDir) return read(target, ...rest);
+    calls += 1;
+    return calls === 2 ? change(list) : list();
+  }) as typeof fs.readdirSync);
+  syncBuiltinESMExports();
+}
+
+function opensFile(name: string, path: string): boolean {
+  try {
+    const open = fstatSync(Number(name));
+    const file = statSync(path);
+    return open.ino === file.ino && open.dev === file.dev;
+  } catch {
+    return false;
+  }
+}
+
+/** `began` is true if the transaction got past the descriptor check and reached its start. */
+function attempt(p: ProjectRef) {
+  const seen = { ran: false, began: false };
+  const result = withLock(p, 0, 2_000, () => { seen.ran = true; return ok(true); }, {
+    beforeBegin: () => { seen.began = true; },
+  });
+  return { result, ...seen };
+}
+
+describe.runIf(hostLists)('the check of the connection descriptor', () => {
+  it('refuses a connection whose descriptor is missing from the second listing', () => {
+    const { p, path } = lockFixture();
+    changeSecondListing(list => list().filter(name => !opensFile(name, path)));
+    expect(attempt(p)).toEqual({ result: err('NOT_ACTIVE'), ran: false, began: false });
+  });
+
+  it.each([
+    { case: 'an unrelated regular file appears next to it', file: NAMES.project, hideConnection: false },
+    { case: 'a second descriptor of the lock file appears next to it', file: NAMES.lock, hideConnection: false },
+    { case: 'an unrelated regular file appears in its place', file: NAMES.project, hideConnection: true },
+  ])('refuses a connection if $case in the second listing', ({ file, hideConnection }) => {
+    const { root, p, path } = lockFixture();
+    const target = file === NAMES.lock ? path : join(root, NAMES.dataDir, file);
+    changeSecondListing(list => {
+      extraDescriptors.push(openSync(target, 'r'));
+      return hideConnection ? list().filter(name => !opensFile(name, path)) : list();
+    });
+    expect(attempt(p)).toEqual({ result: err('NOT_ACTIVE'), ran: false, began: false });
+  });
+});
+
+it('refuses a lock file that holds data once the transaction has begun', () => {
+  const { root, p, path } = lockFixture();
+  const seed = join(root, 'seed-fixture.db');
+  const database = new DatabaseSync(seed);
+  database.exec('CREATE TABLE seed (id INTEGER)');
+  database.close();
+  const bytes = readFileSync(seed);
+  let ran = false;
+  const result = withLock(p, 0, 2_000, () => { ran = true; return ok(true); }, {
+    beforeBegin: () => writeFileSync(path, bytes),
+  });
+  expect(result).toEqual(err('NOT_ACTIVE'));
+  expect(ran).toBe(false);
+});
+
+it('refuses a connection whose journal mode is not delete', () => {
+  const { p, path } = lockFixture();
+  const exec = DatabaseSync.prototype.exec;
+  vi.spyOn(DatabaseSync.prototype, 'exec').mockImplementation(function (this: DatabaseSync, sql: string) {
+    if (sql === 'BEGIN EXCLUSIVE') exec.call(this, 'PRAGMA journal_mode = MEMORY');
+    return exec.call(this, sql);
+  });
+  let ran = false;
+  expect(withLock(p, 0, 2_000, () => { ran = true; return ok(true); })).toEqual(err('UNTRUSTED_FILE'));
+  expect(ran).toBe(false);
+  expect(readFileSync(path)).toHaveLength(0);
 });
