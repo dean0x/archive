@@ -7,25 +7,33 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { archive } from '../src/shell/ports.js';
 import {
   APPLICATION_ID, JOURNAL_MODE, SCHEMA_SQL, SCHEMA_VERSION, closeStore, createStore, deadlineIn, openStore,
   openStoreReadOnly, withTx,
 } from '../src/shell/db.js';
-import type { ReadTx, Store, StoreOptions, WriteTx } from '../src/shell/db.js';
+import type { ReadTx, Store, StoreDeadline, StoreOptions, WriteTx } from '../src/shell/db.js';
 import { curationErr } from '../src/core/errors.js';
 import type { ShellResult } from '../src/core/errors.js';
 import { isPrivateStat, newFileMatches, openFileIdentities } from '../src/shell/fsguard.js';
 import { OTHER_ID } from '../../../tests/helpers/archive-project.js';
+import { recordBusyTimeouts } from './fixtures/busy.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
 
 useHomeTrap();
 
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 // A fixed remaining time: the module-level options must not expire during a long run.
 const deadline = () => ({ remainingMs: () => 2_000 });
 const options: StoreOptions = { deadline: deadline() };
+
+/** A deadline whose remaining time never changes, so that a recorded busy timeout is exact. */
+const remaining = (ms: number): StoreDeadline => ({ remainingMs: () => ms });
 const DB = 'curation.db';
 
 function sha(path: string): string {
@@ -725,24 +733,31 @@ describe('withTx', () => {
     closeStore(unwrapStore(createStore(env.project, options)));
     const first = openWriter(env);
     const second = openWriter(env);
+    const waits = recordBusyTimeouts();
     const outcome = writeTx(first, tx => {
       tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
       const concurrent = readTx(second, reader => ok(reader.get('SELECT count(*) AS n FROM config')));
+      const blockedFrom = waits.length;
       const started = performance.now();
-      const blocked = writeTx(second, () => ok(undefined), deadlineIn(120));
+      const blocked = writeTx(second, () => ok(undefined), remaining(120));
       const waited = performance.now() - started;
-      const expired = performance.now();
-      const immediate = writeTx(second, () => ok(undefined), deadlineIn(0));
-      return ok({ concurrent, blocked, waited, immediate, immediateMs: performance.now() - expired });
+      const immediateFrom = waits.length;
+      const immediate = writeTx(second, () => ok(undefined), remaining(0));
+      return ok({
+        concurrent, blocked, waited, immediate,
+        blockedWaits: waits.slice(blockedFrom, immediateFrom), immediateWaits: waits.slice(immediateFrom),
+      });
     });
     const seen = value(outcome);
 
     expect(seen.concurrent).toEqual(ok({ n: 0 }));
     expect(seen.blocked).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    // The wait is real. The limits are loose: SQLite sums its planned sleeps and reads no clock.
     expect(seen.waited).toBeGreaterThanOrEqual(100);
-    expect(seen.waited).toBeLessThan(1_500);
+    expect(seen.waited).toBeLessThan(10_000);
+    expect(seen.blockedWaits).toEqual([['BEGIN IMMEDIATE', 120]]);
     expect(seen.immediate).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
-    expect(seen.immediateMs).toBeLessThan(100);
+    expect(seen.immediateWaits).toEqual([['BEGIN IMMEDIATE', 0]]);
     closeStore(first);
     closeStore(second);
   });
@@ -762,6 +777,100 @@ describe('withTx', () => {
     } finally {
       process.umask(previous);
     }
+  });
+});
+
+/** A clock that moves 10 ms each time that it is read, so that every deadline check sees less time. */
+function tickingDeadline(durationMs: number): StoreDeadline {
+  let now = 0;
+  return deadlineIn(durationMs, () => (now += 10));
+}
+
+describe('the busy timeout of each lock step', () => {
+  it.each([
+    { left: 120, expected: 120 },
+    { left: 0, expected: 0 },
+    { left: 1e9, expected: 600_000 },
+    { left: Number.POSITIVE_INFINITY, expected: 0 },
+    { left: Number.NaN, expected: 0 },
+  ])('turns $left ms left into a busy timeout of $expected ms in the open phase and in a write', ({ left, expected }) => {
+    const env = fresh();
+    closeStore(unwrapStore(createStore(env.project, options)));
+    const waits = recordBusyTimeouts();
+    const reader = unwrapStore(openStoreReadOnly(env.project, { deadline: remaining(left) }));
+    const opened = waits.splice(0);
+    const writer = openWriter(env);
+    waits.length = 0;
+    value(writeTx(writer, () => ok(undefined), remaining(left)));
+
+    expect(opened).toEqual([['PRAGMA trusted_schema = OFF', expected], ['BEGIN', expected], ['COMMIT', expected]]);
+    expect(waits).toEqual([['BEGIN IMMEDIATE', expected], ['COMMIT', expected]]);
+    closeStore(reader);
+    closeStore(writer);
+  });
+
+  it.each([
+    { spent: 150, expected: 50 },
+    { spent: 199, expected: 1 },
+    { spent: 500, expected: 0 },
+  ])('gives the commit only the time that is left after $spent ms of work', ({ spent, expected }) => {
+    const writer = unwrapStore(createStore(fresh().project, options));
+    let clock = 0;
+    const limit = deadlineIn(200, () => clock);
+    const waits = recordBusyTimeouts();
+    value(writeTx(writer, tx => {
+      tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
+      clock += spent;
+      return ok(undefined);
+    }, limit));
+
+    expect(waits).toEqual([['BEGIN IMMEDIATE', 200], ['COMMIT', expected]]);
+    closeStore(writer);
+  });
+
+  it('shortens the busy timeout at each lock step of a new store as its deadline runs down', () => {
+    const waits = recordBusyTimeouts();
+    closeStore(unwrapStore(createStore(fresh().project, { deadline: tickingDeadline(1_000) })));
+    const [opened = 0, begun = 0, committed = 0] = waits.map(([, timeout]) => Number(timeout));
+
+    expect(waits.map(([sql]) => sql)).toEqual(['PRAGMA trusted_schema = OFF', 'BEGIN EXCLUSIVE', 'COMMIT']);
+    expect(opened).toBeGreaterThan(begun);
+    expect(begun).toBeGreaterThan(committed);
+    expect(committed).toBeGreaterThan(0);
+  });
+
+  it('runs the verify reads in one read transaction on the shared lock', () => {
+    const env = fresh();
+    closeStore(unwrapStore(createStore(env.project, options)));
+    const waits = recordBusyTimeouts();
+    closeStore(unwrapStore(openStoreReadOnly(env.project, options)));
+
+    expect(waits.map(([sql]) => sql)).toEqual(['PRAGMA trusted_schema = OFF', 'BEGIN', 'COMMIT']);
+  });
+
+  // Each refusal ends the verify transaction, so that no read lock stays on a store that is refused.
+  // A refusal by the checks ends with a commit. A failed read, such as the hot journal, ends with a rollback.
+  it.each([
+    {
+      store: 'an extra table', ends: 'COMMIT',
+      damage: (dbPath: string) => raw(dbPath, 'CREATE TABLE extra (x)'),
+    },
+    {
+      store: 'the identity of another project', ends: 'COMMIT',
+      damage: (dbPath: string) => raw(dbPath, `UPDATE identity SET project = '${OTHER_ID}'`),
+    },
+    {
+      store: 'a hot rollback journal', ends: 'ROLLBACK',
+      damage: (dbPath: string) => {
+        writeFileSync(`${dbPath}-journal`, Buffer.concat([Buffer.from(JOURNAL_MAGIC), Buffer.alloc(504)]), { mode: 0o600 });
+      },
+    },
+  ])('ends the verify transaction with a $ends when the store has $store', ({ damage, ends }) => {
+    const { project } = storeWith(dbPath => damage(dbPath));
+    const waits = recordBusyTimeouts();
+
+    expect(openStoreReadOnly(project, options)).toMatchObject({ ok: false });
+    expect(waits.map(([sql]) => sql)).toEqual(['PRAGMA trusted_schema = OFF', 'BEGIN', ends]);
   });
 });
 

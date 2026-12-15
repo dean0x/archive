@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { ok, parseSessionId } from '@internal/contract';
 import type { Citation, SessionId } from '@internal/contract';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ShellResult } from '../src/core/errors.js';
 import { applyUserAction } from '../src/core/rules.js';
 import type { ItemState, RuleItem } from '../src/core/rules.js';
@@ -21,6 +21,8 @@ import {
 import type { ClaimRequest } from '../src/shell/claims.js';
 import type { CommitPlan, ItemWrite, UserMutation, WriteGuard } from '../src/shell/store.js';
 import { OTHER_ID } from '../../../tests/helpers/archive-project.js';
+import { recordBusyTimeouts } from './fixtures/busy.js';
+import type { BusyCall } from './fixtures/busy.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
 
@@ -35,6 +37,7 @@ type Env = TestProject & { readonly dbPath: string; readonly store: Store };
 
 const opened: Store[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const store of opened.splice(0)) closeStore(store);
 });
 
@@ -875,25 +878,38 @@ describe('atomic commit (TP-7, TP-8)', () => {
   });
 });
 
+/** The busy timeouts of the writer lock steps. A writer first reads the purge debt in its own short read transaction. */
+function writeLocks(calls: readonly BusyCall[]): readonly BusyCall[] {
+  return calls.filter(([sql]) => sql === 'BEGIN IMMEDIATE');
+}
+
 describe('writer serialization (TP-12)', () => {
   it('makes a second writer wait only for its remaining deadline, then commits after the first ends', () => {
     const env = setup();
     const other = second(env);
+    const waits = recordBusyTimeouts();
     const seen = good(withTx(env.store, { mode: 'write', deadline: limit }, tx => {
       tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
+      const waitingFrom = waits.length;
       const started = performance.now();
-      const waiting = commitPlan(other, plan({ ops: [{ op: 'pin' }] }), deadlineIn(120));
+      const waiting = commitPlan(other, plan({ ops: [{ op: 'pin' }] }), { remainingMs: () => 120 });
       const waited = performance.now() - started;
-      const expired = performance.now();
-      const immediate = commitPlan(other, plan({ ops: [{ op: 'pin' }] }), deadlineIn(0));
-      return ok({ waiting, waited, immediate, immediateMs: performance.now() - expired });
+      const immediateFrom = waits.length;
+      const immediate = commitPlan(other, plan({ ops: [{ op: 'pin' }] }), { remainingMs: () => 0 });
+      return ok({
+        waiting, waited, immediate,
+        waitingWaits: writeLocks(waits.slice(waitingFrom, immediateFrom)),
+        immediateWaits: writeLocks(waits.slice(immediateFrom)),
+      });
     }));
 
     expect(seen.waiting).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    // The wait is real. The limits are loose: SQLite sums its planned sleeps and reads no clock.
     expect(seen.waited).toBeGreaterThanOrEqual(100);
-    expect(seen.waited).toBeLessThan(1_500);
+    expect(seen.waited).toBeLessThan(10_000);
+    expect(seen.waitingWaits).toEqual([['BEGIN IMMEDIATE', 120]]);
     expect(seen.immediate).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
-    expect(seen.immediateMs).toBeLessThan(100);
+    expect(seen.immediateWaits).toEqual([['BEGIN IMMEDIATE', 0]]);
     expect(commitPlan(other, plan({ ops: [{ op: 'pin' }] }), limit)).toMatchObject({ ok: true });
     expect(rows(env, 'SELECT count(*) AS n FROM ops')).toEqual([{ n: 1 }]);
   });

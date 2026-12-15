@@ -220,7 +220,11 @@ const SAFETY_PRAGMAS: readonly string[] = [
   'PRAGMA temp_store = MEMORY',
 ];
 
-/** The time that is left for one operation. A busy wait uses only this time, or zero. */
+/**
+ * The time that is left for one operation. Each lock step reads it again and waits for at most that time,
+ * or zero. SQLite sums its planned sleeps and reads no clock, so a wait can end one sleep step after the
+ * limit (measured about 45 to 80 ms). A write transaction has two lock steps: BEGIN IMMEDIATE and COMMIT.
+ */
 export interface StoreDeadline {
   remainingMs(): number;
 }
@@ -258,6 +262,14 @@ export function deadlineIn(durationMs: number, now: () => number = () => perform
 function busyMs(deadline: StoreDeadline): number {
   const remaining = deadline.remainingMs();
   return Number.isFinite(remaining) ? Math.min(MAX_BUSY_MS, Math.max(0, Math.floor(remaining))) : 0;
+}
+
+/**
+ * Set the busy timeout of one connection to the time that is left. SQLite starts every statement with a new
+ * count, so each statement that takes a lock needs this call first. Callers run it inside their own try block.
+ */
+function limitWait(db: DatabaseSync, deadline: StoreDeadline): void {
+  db.exec(`PRAGMA busy_timeout = ${busyMs(deadline)}`);
 }
 
 // SQLite result codes. An extended code holds its primary code in the low byte.
@@ -389,19 +401,39 @@ function expectedSchema(): readonly SchemaEntry[] {
   return expectedSchemaCache;
 }
 
-/** Read-only checks of the schema, version, application id, journal mode and project identity. */
-function verifyStore(db: DatabaseSync, p: ProjectRef): ShellResult<void> {
+function isKnownStore(db: DatabaseSync, p: ProjectRef, expected: string): boolean {
+  // Any object that the expected schema lacks, including views and triggers, makes the lists differ.
+  if (JSON.stringify(readSchema(db)) !== expected) return false;
+  const identity = db.prepare('SELECT project FROM identity').all();
+  return db.prepare('PRAGMA user_version').get()?.user_version === SCHEMA_VERSION &&
+    db.prepare('PRAGMA application_id').get()?.application_id === APPLICATION_ID &&
+    db.prepare('PRAGMA journal_mode').get()?.journal_mode === JOURNAL_MODE &&
+    identity.length === 1 && identity[0]?.project === p.projectId;
+}
+
+/**
+ * Read-only checks of the schema, version, application id, journal mode and project identity. All reads run
+ * in one deferred transaction: one lock step, one wait of the remaining deadline and one snapshot.
+ * The transaction always ends, with a rollback when a read fails.
+ */
+function verifyStore(db: DatabaseSync, p: ProjectRef, deadline: StoreDeadline): ShellResult<void> {
+  let begun = false;
   try {
-    // Any object that the expected schema lacks, including views and triggers, makes the lists differ.
-    if (JSON.stringify(readSchema(db)) !== JSON.stringify(expectedSchema())) return curationErr('CURATION_STORE_FOREIGN');
-    const identity = db.prepare('SELECT project FROM identity').all();
-    const known = db.prepare('PRAGMA user_version').get()?.user_version === SCHEMA_VERSION &&
-      db.prepare('PRAGMA application_id').get()?.application_id === APPLICATION_ID &&
-      db.prepare('PRAGMA journal_mode').get()?.journal_mode === JOURNAL_MODE &&
-      identity.length === 1 && identity[0]?.project === p.projectId;
+    // The expected schema comes from a memory database, so it is built before the read lock is taken.
+    const expected = JSON.stringify(expectedSchema());
+    limitWait(db, deadline);
+    db.exec('BEGIN');
+    begun = true;
+    const known = isKnownStore(db, p, expected);
+    db.exec('COMMIT');
+    begun = false;
     return known ? ok(undefined) : curationErr('CURATION_STORE_FOREIGN');
   } catch (cause) {
     return sqliteFailure(cause);
+  } finally {
+    if (begun) {
+      try { db.exec('ROLLBACK'); } catch { /* the original failure is the one to report */ }
+    }
   }
 }
 
@@ -460,6 +492,8 @@ function initialize(p: ProjectRef, path: string, expected: BigIntStats, options:
       discard(db);
       return curationErr('CURATION_STORE_FOREIGN');
     }
+    // The open set the timeout earlier. The exclusive lock waits only for the time that is left now.
+    limitWait(db, options.deadline);
     db.exec('BEGIN EXCLUSIVE');
     begun = true;
     const current = inspectLeaf(path, 'file');
@@ -475,6 +509,7 @@ function initialize(p: ProjectRef, path: string, expected: BigIntStats, options:
     db.exec('INSERT INTO header_scan (id) VALUES (1)');
     db.exec(`PRAGMA application_id = ${APPLICATION_ID}`);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    limitWait(db, options.deadline);
     db.exec('COMMIT');
     begun = false;
     const pragmas = applySafetyPragmas(db);
@@ -547,7 +582,7 @@ function openExisting(p: ProjectRef, options: StoreOptions, mode: 'read' | 'writ
 
     const reader = connect(path, files.value.db, true, options.deadline);
     if (!reader.ok) return reader;
-    const verified = verifyStore(reader.value, p);
+    const verified = verifyStore(reader.value, p, options.deadline);
     if (!verified.ok) {
       discard(reader.value);
       return verified;
@@ -556,7 +591,7 @@ function openExisting(p: ProjectRef, options: StoreOptions, mode: 'read' | 'writ
     discard(reader.value);
     const writer = connect(path, files.value.db, false, options.deadline);
     if (!writer.ok) return writer;
-    const again = verifyStore(writer.value, p);
+    const again = verifyStore(writer.value, p, options.deadline);
     if (!again.ok) {
       discard(writer.value);
       return again;
@@ -653,7 +688,7 @@ function runTx<T>(
   let begun = false;
   let queryOnly = false;
   try {
-    db.exec(`PRAGMA busy_timeout = ${busyMs(options.deadline)}`);
+    limitWait(db, options.deadline);
     if (!write && !readOnlyConnection) {
       db.exec('PRAGMA query_only = ON');
       queryOnly = true;
@@ -666,6 +701,8 @@ function runTx<T>(
     if (raiseRevision && totalChanges(db) > before) {
       db.exec('UPDATE identity SET revision = revision + 1 WHERE id = 1');
     }
+    // The commit needs the exclusive lock: a second lock step, with only the time that is left.
+    limitWait(db, options.deadline);
     db.exec('COMMIT');
     begun = false;
     return outcome;
@@ -686,7 +723,9 @@ function runTx<T>(
  * Run one transaction. A write uses BEGIN IMMEDIATE and a read uses a deferred BEGIN. The transaction
  * rolls back on a failed result, a thrown error and a commit error, so a partial refusal never commits.
  * A write that changed rows raises the store revision once, unless it asks to keep the revision.
- * The busy wait is the remaining deadline.
+ * Each lock step (BEGIN IMMEDIATE and COMMIT for a write) waits only for the time that is left. SQLite can end
+ * a wait up to one of its sleep steps after the limit (measured about 45 to 80 ms), so a write can take that
+ * long past its deadline at each of its two lock steps.
  */
 export function withTx<T>(store: Store, options: ReadTxOptions, run: (tx: ReadTx) => ShellResult<T>): ShellResult<T>;
 export function withTx<T>(store: Store, options: WriteTxOptions, run: (tx: WriteTx) => ShellResult<T>): ShellResult<T>;
