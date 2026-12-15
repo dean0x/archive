@@ -1,8 +1,10 @@
 import { ok } from '@internal/contract';
 import { expect, it } from 'vitest';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
-import { findLinearSpans, redactText } from '../src/redact/engine.js';
-import { compileGitleaksRule, GITLEAKS_RULES, LINEAR_GITLEAKS_RULES, selectSecretSpan } from '../src/redact/rules.js';
+import { createSpanFinder, findLinearSpans, makeRedactionWindow, redactText, redactWindow } from '../src/redact/engine.js';
+import {
+  compileGitleaksRule, GITLEAKS_RULES, LINEAR_GITLEAKS_RULES, RUNNER_ONLY_GITLEAKS_RULES, selectSecretSpan,
+} from '../src/redact/rules.js';
 import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 
 it('has exactly one manual sample per pinned rule', () => {
@@ -70,4 +72,18 @@ it.each([
   expect(redactText(prefix + value + suffix, 8_000)).toEqual(ok({
     text: `${prefix}[REDACTED:${id}]${suffix}`, redactions: 1, truncated: false,
   }));
+});
+
+const TEXT_RULE_IDS = GITLEAKS_RULES.filter(rule => rule.target === 'text').map(rule => rule.id);
+// The worker thread uses this finder: the linear rules and the rules that need the time-bounded runner.
+const WORKER_FINDER = unwrap(createSpanFinder(RUNNER_ONLY_GITLEAKS_RULES));
+
+it.each(TEXT_RULE_IDS)('%s leaves no raw value of its hand-written sample in a JSON string', id => {
+  const sample = RULE_SAMPLES[id];
+  if (sample === undefined) return expect.unreachable();
+  const raw = sample.text.slice(...sample.span);
+  const window = unwrap(makeRedactionWindow(JSON.stringify({ command: sample.text }), 8_000));
+  const redacted = unwrap(redactWindow(window, WORKER_FINDER)).text;
+  expect(redacted).not.toContain(raw);
+  expect(redacted).not.toContain(JSON.stringify(raw).slice(1, -1));
 });

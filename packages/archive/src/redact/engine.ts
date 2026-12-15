@@ -113,14 +113,12 @@ function keyBlocks(text: string, hit: ReportHit): void {
 
 type Collect = (value: string, hit: ReportHit) => Result<void>;
 
-/** Map decoded UTF-16 offsets to the original JSON string. */
+/**
+ * Map decoded UTF-16 offsets to the original JSON string. A value with no escape maps one to one. It is scanned alone
+ * too, because a rule that ends at the end of a value cannot match inside the whole text, where a quote follows it.
+ */
 function scanLiteral(text: string, start: number, end: number, value: string, hit: ReportHit, collect: Collect): Result<void> {
-  if (value.length === end - start) {
-    if (value.toLowerCase().includes('-----begin ')) {
-      keyBlocks(value, (id, from, to) => hit(id, start + from, start + to));
-    }
-    return ok(undefined);
-  }
+  if (value.length === end - start) return collect(value, (id, from, to) => hit(id, start + from, start + to));
   const offsets = new Uint32Array(value.length + 1);
   let raw = start;
   offsets[0] = raw;
