@@ -1,10 +1,12 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { NAMES } from '@internal/contract';
 import { expect, it } from 'vitest';
 import { initGitRepo, runGit } from '../helpers/git.js';
 import { classifyStdinRun, spawnWithStdin } from '../helpers/spawn.js';
 import type { SpawnOutcome } from '../helpers/spawn.js';
+import { INHERITED_ENV_NAMES, isInheritedOverride } from './inherited-env.js';
 
 const homeAtImport = homedir();
 const envAtImport = { ...process.env };
@@ -15,12 +17,17 @@ it('sets HOME to a temporary folder before the test file loads', () => {
 });
 
 it('removes inherited Claude, Git, and internal overrides before imports', () => {
-  const overrides = Object.keys(envAtImport).filter((key) =>
-    key.startsWith('CLAUDE_') || key.startsWith('GIT_') ||
-    key === 'XDG_CONFIG_HOME' || key === 'ARCHIVE_INTERNAL',
-  );
+  const overrides = Object.keys(envAtImport).filter(isInheritedOverride);
   expect(overrides.sort()).toEqual(['GIT_CONFIG_NOSYSTEM']);
   expect(envAtImport.GIT_CONFIG_NOSYSTEM).toBe('1');
+});
+
+it('removes the internal and project-root variables that the contract names', () => {
+  for (const name of [NAMES.internalEnv, NAMES.projectRootEnv]) {
+    expect(INHERITED_ENV_NAMES).toContain(name);
+    expect(isInheritedOverride(name)).toBe(true);
+    expect(envAtImport[name]).toBeUndefined();
+  }
 });
 
 it('passes stdin and literal arguments to a child without a shell', () => {
