@@ -87,6 +87,31 @@ describe('sourceCwd and belongsToProject', () => {
     expect(unwrap(sourceCwd(path))).toBe('/work/x');
   });
 
+  describe('the lead of 16 lines', () => {
+    const plain = '{"type":"summary","summary":"x"}';
+    const withCwd = '{"type":"user","cwd":"/work/lead"}';
+    const many = (text: string, count: number): string[] => Array<string>(count).fill(text);
+    const source = (before: readonly string[]): string => file('lead.jsonl', `${[...before, withCwd].join('\n')}\n`);
+
+    it('takes the cwd of an entry on line 16, after 15 entries without one', () => {
+      expect(unwrap(sourceCwd(source(many(plain, 15))))).toBe('/work/lead');
+    });
+
+    it('refuses a source whose cwd entry is on line 17, after 16 entries without one', () => {
+      const result = sourceCwd(source(many(plain, 16)));
+      expect(result.ok ? 'ok' : result.error.code).toBe('BAD_INPUT');
+    });
+
+    it('counts a blank line as a lead line: the cwd entry on line 16 after 8 blank lines and 7 entries is found', () => {
+      expect(unwrap(sourceCwd(source([...many('', 8), ...many(plain, 7)])))).toBe('/work/lead');
+    });
+
+    it('counts a blank line as a lead line: the cwd entry on line 17 after 8 blank lines and 8 entries is refused', () => {
+      const result = sourceCwd(source([...many('', 8), ...many(plain, 8)]));
+      expect(result.ok ? 'ok' : result.error.code).toBe('BAD_INPUT');
+    });
+  });
+
   it('takes the cwd of a first entry that is longer than the first head size', () => {
     const big = JSON.stringify({ type: 'user', message: { content: 'x'.repeat(200 * 1024) }, cwd: '/work/big' });
     const path = file('big.jsonl', `${big}\n${JSON.stringify({ type: 'user', cwd: '/work/later' })}\n`);
