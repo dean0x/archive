@@ -69,6 +69,38 @@ if (action === 'crash') {
   const next = lock.withLock(p.value, 2_000, 2_000, () =>
     existsSync(join(root, 'left-lock-fixture')) ? ok(undefined) : err('INTERNAL'));
   process.exitCode = next.ok ? 0 : 3;
+} else if (action === 'purge-then-init') {
+  // Holds the install lock, maint.db and the main lock. Purges and starts a new project, then releases everything.
+  const signal = join(root, 'waiter-ready-fixture');
+  const installLock: typeof import('../../packages/archive/src/install/install-lock.js') = await import(
+    new URL('../../packages/archive/dist/install/install-lock.js', import.meta.url).href
+  );
+  const purge: typeof import('../../packages/archive/src/install/purge.js') = await import(
+    new URL('../../packages/archive/dist/install/purge.js', import.meta.url).href
+  );
+  const folder: typeof import('../../packages/archive/src/install/data-folder.js') = await import(
+    new URL('../../packages/archive/dist/install/data-folder.js', import.meta.url).href
+  );
+  const flow: typeof import('../../packages/archive/src/install/preflight.js') = await import(
+    new URL('../../packages/archive/dist/install/preflight.js', import.meta.url).href
+  );
+  const plan = flow.preflightInit(root, { probe: () => ok(undefined) });
+  if (!plan.ok) process.exit(2);
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  const result = installLock.withInstallLock(root, () => installLock.withPurgeLocks(p.value, () => {
+    process.stdout.write('acquired\n');
+    for (let attempt = 0; attempt < 1_000; attempt += 1) {
+      if (existsSync(signal)) {
+        const purged = purge.purgeData(p.value);
+        if (!purged.ok) return purged;
+        const created = folder.createProject(plan.value);
+        return created.ok ? ok(undefined) : created;
+      }
+      Atomics.wait(wait, 0, 0, 10);
+    }
+    return err('IO_ERROR');
+  }));
+  process.exitCode = result.ok ? 0 : 3;
 } else if (action === 'maint') {
   process.stdout.write(JSON.stringify(lock.withMaintLock(p.value, () => ok(true))));
 } else if (action === 'main') {

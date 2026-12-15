@@ -129,6 +129,24 @@ it('stops an open waiter when the holder replaces the project before release', a
   expect(withLock(unwrap(checkActiveProject(root)), 0, 2_000, () => ok(true))).toEqual(ok(true));
 });
 
+it('stops an open waiter with NOT_ACTIVE when the holder purges the data folder and starts a new project', async () => {
+  const root = initializedRoot();
+  const p = unwrap(checkActiveProject(root));
+  const signal = join(root, 'waiter-ready-fixture');
+  const holder = spawnReadyChild(process.execPath, [
+    '--disable-warning=ExperimentalWarning', childPath, 'purge-then-init',
+  ], 'acquired\n', root);
+  expect(await holder.ready).toBe(true);
+  let ran = false;
+  const result = withLock(p, 2_000, 2_000, () => { ran = true; return ok(true); }, {
+    beforeBegin: () => writeFileSync(signal, ''),
+  });
+  expect(await holder.exit).toBe(0);
+  expect(result).toEqual(err('NOT_ACTIVE'));
+  expect(ran).toBe(false);
+  expect(unwrap(checkActiveProject(root)).projectId).not.toBe(p.projectId);
+});
+
 const hostLists = process.platform === 'darwin' || process.platform === 'linux';
 const fdDir = process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd';
 const extraDescriptors: number[] = [];
