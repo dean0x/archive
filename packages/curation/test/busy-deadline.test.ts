@@ -17,11 +17,12 @@ afterEach(() => {
 });
 
 const HOLDER = new URL('./fixtures/reserved-holder.mjs', import.meta.url);
-const DEADLINE_MS = 200;
+// The deadline is far longer than the hold, so a late timer of the holder still lets the first lock step succeed.
+const DEADLINE_MS = 1_000;
 // The first lock step waits for the lock holder, which lets go at this time.
 const RESERVED_MS = 150;
 // Only a hang limit. SQLite sums its planned sleeps and reads no clock, so a loaded runner waits longer.
-const HANG_MS = 2_000;
+const HANG_MS = 10_000;
 
 function unwrapStore(result: ShellResult<Store>): Store {
   if (!result.ok) throw new Error(result.error.code);
@@ -59,7 +60,8 @@ describe('the busy wait of one write transaction', () => {
       expect(beginMs).toBeGreaterThan(0);
       expect(beginMs).toBeLessThanOrEqual(DEADLINE_MS);
       // The commit sets its timeout after the first lock step ends, so only the time that is left counts.
-      expect(commitMs).toBeLessThanOrEqual(DEADLINE_MS - (locked - started));
+      // The first step can end after the deadline: then no time is left, and the timeout is zero.
+      expect(commitMs).toBeLessThanOrEqual(Math.max(0, DEADLINE_MS - (locked - started)));
       expect(elapsed).toBeLessThan(HANG_MS);
     } finally {
       reader.exec('ROLLBACK');
