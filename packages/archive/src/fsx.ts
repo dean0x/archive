@@ -303,6 +303,8 @@ export type DescriptorLister = (path: string) => readonly string[];
 // List names only. A Dir read also runs lstat on each /dev/fd entry, and that fails with EBADF
 // on some macOS versions (seen on Darwin 25), so every read fails. A names-only listing makes no per-entry call.
 // A listed descriptor that closes before fstat is skipped by the caller.
+// The listing reads all names before the 4,096 count check. Its cost is bounded by the descriptor limit of the
+// process, not by this code. The scan fails closed above the cap. Do not read each entry (per-entry stat) to bound it.
 function descriptorIds(path: string, list: DescriptorLister): Result<readonly number[]> {
   const limit = 4_096;
   let names: readonly string[];
