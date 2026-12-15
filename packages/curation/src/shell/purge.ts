@@ -347,7 +347,7 @@ export interface ForgetOptions {
  * and changes no file. An absent store is `NOT_FOUND`.
  */
 export function withStore<T>(
-  p: ProjectRef, access: Pick<PurgeEnv, 'archive' | 'busyMs' | 'stages'>, run: (store: Store) => ShellResult<T>,
+  p: ProjectRef, access: Omit<PurgeEnv, 'now'>, run: (store: Store) => ShellResult<T>,
   mode: 'read' | 'write' = 'write',
 ): ShellResult<T> {
   const open = mode === 'read' ? openStoreReadOnly : openStore;
