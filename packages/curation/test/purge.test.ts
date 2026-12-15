@@ -29,7 +29,7 @@ import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js
 import { createArchiveStub } from './fixtures/archive-stub.js';
 import type { ArchiveScript, ArchiveStub } from './fixtures/archive-stub.js';
 import type { BusyCall } from './fixtures/busy.js';
-import { recordBusyTimeouts } from './fixtures/busy.js';
+import { recordBusyTimeouts, stoppedClock } from './fixtures/busy.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
 
@@ -146,7 +146,7 @@ function seedWorld(env: Env): void {
 }
 
 function envOf(over: Partial<PurgeEnv> = {}): PurgeEnv {
-  return { archive, stages: { cleanup: () => ok(undefined), readText: () => ok([]) }, now: () => T0 + 100, busyMs: 500, ...over };
+  return { archive, stages: { cleanup: () => ok(undefined), readText: () => ok([]) }, now: () => T0 + 100, busyMs: 500, clock: stoppedClock, ...over };
 }
 
 /** A stage port whose guarded cleanup fails the first `failures` times, as an orphan stage would. */
@@ -1117,7 +1117,7 @@ describe('match', () => {
 // ---- the forget participant ----
 
 const participantOptions = (over: ForgetOptions = {}): ForgetOptions => ({
-  children: childSpy(), newToken: tokens(TOKEN_A, TOKEN_B), now: () => T0 + 100, busyMs: 500, ...over,
+  children: childSpy(), newToken: tokens(TOKEN_A, TOKEN_B), now: () => T0 + 100, busyMs: 500, clock: stoppedClock, ...over,
 });
 
 /** The caller order of the contract: prepare, then the archive forget, then complete with its outcome. */
@@ -1558,6 +1558,18 @@ describe('the time budget of one call', () => {
     const env = setup();
     seedWorld(env);
     const participant = createForgetParticipant(participantOptions({ busyMs: 0 }));
+
+    expect(participant.prepare(env.project, [sid(S1)])).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+
+    expect(pending(env)).toEqual([]);
+  });
+
+  it('runs the budget of a participant call on the injected clock', () => {
+    const env = setup();
+    seedWorld(env);
+    // The first read starts the budget. Every later read is past it, so the call stops before its first step.
+    let reads = 0;
+    const participant = createForgetParticipant(participantOptions({ clock: () => (reads++ === 0 ? 0 : 10_000) }));
 
     expect(participant.prepare(env.project, [sid(S1)])).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
 

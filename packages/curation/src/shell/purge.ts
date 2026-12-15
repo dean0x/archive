@@ -6,13 +6,13 @@ import { MAX_PENDING_ROWS, parseForgetSessions, planDeletions } from '../core/pu
 import { markSourceGone } from '../core/rules.js';
 import type { RuleItem } from '../core/rules.js';
 import { claimIsLive, isToken, mintToken, randomToken } from './claims.js';
-import { closeStore, deadlineIn, openStore, openStoreReadOnly, withTx } from './db.js';
+import { closeStore, openStore, openStoreReadOnly, withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
 import { matchCopies } from './match.js';
 import type { MatchDeps } from './match.js';
 import { archive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
-import { expired, purgeSessions, readPendingRows, settlePurgeDebt, withinTime } from './purge-tx.js';
+import { callDeadline, expired, purgeSessions, readPendingRows, settlePurgeDebt, withinTime } from './purge-tx.js';
 import type { PendingRow, PurgeEnv } from './purge-tx.js';
 import { damaged, int } from './rows.js';
 import { commitBuiltPlan, loadItems, purgeWrite, readClaim, readIdentity } from './store.js';
@@ -73,7 +73,7 @@ function liveOwner(store: Store, nowMs: number, deadline: StoreDeadline): ShellR
  * `LOCK_BUSY` and writes nothing, and the caller retries.
  */
 export function prepareForget(
-  store: Store, deps: PurgeDeps, sessionIds: unknown, deadline: StoreDeadline = deadlineIn(deps.busyMs),
+  store: Store, deps: PurgeDeps, sessionIds: unknown, deadline: StoreDeadline = callDeadline(deps),
 ): ShellResult<{ readonly token: string }> {
   const sessions = parseForgetSessions(sessionIds);
   if (!sessions.ok) return sessions;
@@ -148,7 +148,7 @@ function recordOutcome(store: Store, deadline: StoreDeadline, token: string): Sh
  */
 export function finishToken(
   store: Store, deps: FinishDeps, token: string, sessions: readonly SessionId[],
-  deadline: StoreDeadline = deadlineIn(deps.busyMs),
+  deadline: StoreDeadline = callDeadline(deps),
 ): ShellResult<void> {
   const confirmed = confirmTombstones(deps.archive, store.project, sessions, deadline);
   if (!confirmed.ok) return confirmed;
@@ -166,7 +166,7 @@ export function finishToken(
  * with `LOCK_BUSY`: it keeps the block and the data, and a later call finishes the token.
  */
 export function completeForget(
-  store: Store, deps: PurgeDeps, token: unknown, outcome: unknown, deadline: StoreDeadline = deadlineIn(deps.busyMs),
+  store: Store, deps: PurgeDeps, token: unknown, outcome: unknown, deadline: StoreDeadline = callDeadline(deps),
 ): ShellResult<void> {
   if (!isToken(token) || !isOutcome(outcome)) return err('BAD_INPUT');
   if (expired(deadline)) return err('LOCK_BUSY');
@@ -251,7 +251,7 @@ function recordedTokens(pending: readonly PendingRow[]): ReadonlyMap<string, rea
  * token blocked and lets the run go on. All the tokens share the deadline.
  */
 export function resumeRecorded(
-  store: Store, deps: FinishDeps, pending: readonly PendingRow[], deadline: StoreDeadline = deadlineIn(deps.busyMs),
+  store: Store, deps: FinishDeps, pending: readonly PendingRow[], deadline: StoreDeadline = callDeadline(deps),
 ): ShellResult<number> {
   let purged = 0;
   for (const [token, sessions] of [...recordedTokens(pending)].slice(0, MAX_RESUMED_TOKENS)) {
@@ -301,7 +301,7 @@ function retentionPlan(
  * deadline before a recorded forget returns `LOCK_BUSY`, as a busy store does.
  */
 export function drainDeletions(
-  store: Store, deps: PurgeDeps, deadline: StoreDeadline = deadlineIn(deps.busyMs),
+  store: Store, deps: PurgeDeps, deadline: StoreDeadline = callDeadline(deps),
 ): ShellResult<DrainReport> {
   // A writer that meets purge debt retries the cleanup first. Open debt shows in the report as `purgeDebt`.
   settlePurgeDebt(store, deps, deadline);
@@ -369,6 +369,8 @@ export interface ForgetOptions {
   readonly now?: () => number;
   /** The time budget of one call. The open of the store and every store step of the call share it. */
   readonly busyMs?: number;
+  /** The monotonic clock (milliseconds) of the time budget. The default is `performance.now`. */
+  readonly clock?: () => number;
   /** A test seam: the regex worker file. */
   readonly workerUrl?: URL;
 }
@@ -383,7 +385,7 @@ export function withStore<T>(
   mode: 'read' | 'write' = 'write',
 ): ShellResult<T> {
   const open = mode === 'read' ? openStoreReadOnly : openStore;
-  const deadline = deadlineIn(access.busyMs);
+  const deadline = callDeadline(access);
   const opened = open(p, { deadline, archive: access.archive, stages: access.stages });
   if (!opened.ok) return opened;
   try {
@@ -408,6 +410,7 @@ export function createForgetParticipant(options: ForgetOptions = {}): ForgetPart
     newToken: options.newToken ?? randomToken,
     now: options.now ?? Date.now,
     busyMs: options.busyMs ?? DEFAULT_BUSY_MS,
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
   };
   const matchDeps: MatchDeps = {
     archive: deps.archive, stages: deps.stages, ...(options.workerUrl === undefined ? {} : { workerUrl: options.workerUrl }),

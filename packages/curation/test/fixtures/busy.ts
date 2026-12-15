@@ -24,3 +24,9 @@ export function recordBusyTimeouts(): BusyCall[] {
   });
   return calls;
 }
+
+/**
+ * A clock that never moves. A call budget on this clock never runs out because a runner is slow, so only a
+ * real lock wait makes the call busy. Tests of the budget itself pass their own deadline instead.
+ */
+export const stoppedClock = (): number => 0;

@@ -22,6 +22,7 @@ import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
 import { createRecordWriter, sessionId } from './fixtures/real-archive.js';
 import type { RecordWriter } from './fixtures/real-archive.js';
+import { stoppedClock } from './fixtures/busy.js';
 
 useHomeTrap();
 
@@ -441,7 +442,7 @@ function withItems(items: readonly ItemWrite[]): { readonly env: Env; readonly s
 }
 
 function realDeps(): PurgeDeps {
-  return { archive, stages: noStages, now: () => T0 + 100, busyMs: 500, children: failClosedChildren, newToken: () => TOKEN };
+  return { archive, stages: noStages, now: () => T0 + 100, busyMs: 500, clock: stoppedClock, children: failClosedChildren, newToken: () => TOKEN };
 }
 
 describe('the forget participant on a real archive', () => {
