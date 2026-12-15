@@ -76,7 +76,7 @@ it('does not let a handler change the session for the next handler', async () =>
 it('keeps prior context after a handler exceeds its budget', async () => {
   vi.useFakeTimers();
   try {
-    // Model a JS handler that returns a pending promise across the synchronous contract.
+    // Model a handler whose promise never settles.
     const hanging = (() => new Promise(() => undefined)) as unknown as HookHandler;
     const deps = setup(() => ok({ additionalContext: 'first' }), hanging);
     const output = dispatchHook('SessionStart', input, project.root, deps);
@@ -86,6 +86,20 @@ it('keeps prior context after a handler exceeds its budget', async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+it('accepts an ok result that arrives after the budget and logs no error for it', async () => {
+  // A synchronous handler cannot be stopped. A good result that it returns late is still a good result.
+  const slow: HookHandler = () => {
+    const end = performance.now() + HANDLER_BUDGET_MS + 20;
+    while (performance.now() < end) {
+      // Hold the thread until the budget is spent.
+    }
+    return ok({ additionalContext: 'late' });
+  };
+  const deps = setup(slow, () => ok({}));
+  expect(await dispatchHook('SessionStart', input, project.root, deps)).toContain('late');
+  expect(deps.logError).not.toHaveBeenCalled();
 });
 
 it('does not dispatch a payload for a different event', async () => {

@@ -72,6 +72,17 @@ it('lets the watchdog exit zero after archive runs and curation hangs', () => {
   expect(readFileSync(join(root, 'fixture-handlers'), 'utf8')).toBe(`${NAMES.archiveDir}\n${NAMES.curationDir}\n`);
 });
 
+it('lets the budget timer end a capture write that never finishes, and exits zero with a fixed log line', () => {
+  const root = initializedRoot(true);
+  const start = performance.now();
+  expect(runFixtureHook(fixtureBin, root, 'Stop', 'stall')).toMatchObject(clean);
+  // The elapsed time is a hang limit. The handler budget is 100 ms and the watchdog stops the process at 200 ms.
+  expect(performance.now() - start).toBeLessThan(2_000);
+  // Only the handler timer logs. The watchdog exits with no log line.
+  expect(readFileSync(errorLog(root), 'utf8')).toBe(`${JSON.stringify({ code: 'INTERNAL', sessionId: PROJECT_ID })}\n`);
+  expect(existsSync(join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.queueDir))).toBe(false);
+});
+
 it.each([
   ['invalid JSON', 'private input', 'BAD_INPUT'],
   ['a byte past the cap', 'x'.repeat(STDIN_MAX_BYTES + 1), 'INPUT_TOO_LARGE'],

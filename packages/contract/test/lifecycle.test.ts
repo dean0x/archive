@@ -38,6 +38,9 @@ it('lets a consumer implement lifecycle functions and return hook context', () =
   expectTypeOf(uninstall).returns.toEqualTypeOf<Result<void>>();
   // A doctor may load its code at the first call, so its result may be a Promise.
   expectTypeOf(doctor).returns.toEqualTypeOf<Result<{ valid: boolean }> | Promise<Result<{ valid: boolean }>>>();
-  expectTypeOf(hook).returns.toEqualTypeOf<Result<{ additionalContext?: string }>>();
+  // A hook handler that waits on the disk answers with a Promise, so the budget timer can end it.
+  expectTypeOf(hook).returns.toEqualTypeOf<
+    Result<{ additionalContext?: string }> | Promise<Result<{ additionalContext?: string }>>
+  >();
   expectTypeOf<{ root: string; projectId: ProjectRef['projectId'] }>().not.toExtend<ProjectRef>();
 });

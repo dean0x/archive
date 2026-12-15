@@ -1,10 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { readSync, renameSync } from 'node:fs';
+import { rename } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { NAMES, err, ok, parseCheckout, parseJson, parseQueueItem, parseQueueName } from '@internal/contract';
 import type { AgentId, Checkout, HookEvent, ProjectRef, QueueItem, Result, SessionId } from '@internal/contract';
 import {
-  createPrivate, inspectPrivate, listPrivateDir, makePrivateDir, readPrivate, removePrivate, statPath, withSourceHandle,
+  createPrivate, createPrivateAsync, inspectPrivate, listPrivateDir, makePrivateDir, readPrivate, removePrivate, statPath,
+  withSourceHandle,
 } from '../fsx.js';
 import { archivePath, checkWriterFiles, guardPath } from '../guards.js';
 
@@ -62,12 +64,16 @@ function itemName(clock: number, random: string): string {
   return `${String(clock).padStart(TIME_DIGITS, '0')}-${random}${NAMES.jsonSuffix}`;
 }
 
+/** The write that `enqueue` still has to do after its checks: the overflow flag, or one item through a temp name. */
+export type EnqueuePlan =
+  | { readonly kind: 'overflow'; readonly flag: string }
+  | { readonly kind: 'item'; readonly bytes: string; readonly temp: string; readonly target: string };
+
 /**
- * The hook parent writes one work item (contract 9.1b): ids only, no path, no cwd, no text. The writer files are
- * checked before any write. A full queue gets no item: the parent raises the overflow flag instead.
- * The parent never takes the lock.
+ * The checks and the names of one enqueue, with no write to a queue item. The writer files are checked first. A full
+ * queue gets no item: the plan is to raise the overflow flag instead.
  */
-export function enqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions = {}): Result<Enqueued> {
+export function planEnqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions = {}): Result<EnqueuePlan> {
   const bound = options.bound ?? QUEUE_BOUND;
   if (!Number.isSafeInteger(bound) || bound < 1) return err('BAD_INPUT');
   const files = checkWriterFiles(p);
@@ -79,8 +85,8 @@ export function enqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions
   const full = queueIsFull(p, bound);
   if (!full.ok) return full;
   if (full.value) {
-    const flag = raiseFlag(p, NAMES.queueOverflow);
-    return flag.ok ? ok('overflow') : flag;
+    const flag = guarded(p, NAMES.queueOverflow, 'write');
+    return flag.ok ? ok({ kind: 'overflow', flag: flag.value }) : flag;
   }
 
   const now = (options.clock ?? Date.now)();
@@ -94,18 +100,32 @@ export function enqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions
   const random = randomBytes(9).toString('base64url');
   const temp = guarded(p, `${NAMES.queueTempPrefix}${random}`, 'write');
   if (!temp.ok) return temp;
-  const written = createPrivate(temp.value, bytes);
-  if (!written.ok) return written;
   const name = itemName(now, random);
   const target = parseQueueName(name).ok ? guarded(p, name, 'write') : err('INTERNAL');
-  if (!target.ok) {
-    removePrivate(temp.value);
-    return target;
+  return target.ok ? ok({ kind: 'item', bytes, temp: temp.value, target: target.value }) : target;
+}
+
+/**
+ * The hook parent writes one work item (contract 9.1b): ids only, no path, no cwd, no text. The checks and the folder
+ * come first (`planEnqueue`). The item goes to a temp name, is synced, then is renamed, so the worker never sees a
+ * partial item. The write, the sync and the rename are asynchronous: a stalled disk leaves a temp name that the
+ * worker removes after one hour, and it cannot block the budget timer of the hook. The parent never takes the lock.
+ */
+export async function enqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions = {}): Promise<Result<Enqueued>> {
+  const plan = planEnqueue(p, input, options);
+  if (!plan.ok) return plan;
+  if (plan.value.kind === 'overflow') {
+    const made = await createPrivateAsync(plan.value.flag, '');
+    // A flag that exists already is the same flag.
+    return made.ok || made.error.code === 'CONCURRENT_CHANGE' ? ok('overflow') : made;
   }
+  const { bytes, temp, target } = plan.value;
+  const written = await createPrivateAsync(temp, bytes);
+  if (!written.ok) return written;
   try {
-    renameSync(temp.value, target.value);
+    await rename(temp, target);
   } catch {
-    removePrivate(temp.value);
+    removePrivate(temp);
     return err('IO_ERROR');
   }
   return ok('queued');

@@ -1,12 +1,13 @@
 import type { Result } from './result.js';
 import type { HookEvent, HookPayload, ProjectRef } from './types.js';
 
+// A handler that waits on the disk answers with a Promise, so the budget timer of the hook can end it.
 export type HookHandler = (
   event: HookEvent,
   payload: HookPayload,
   p: ProjectRef,
   timeBudgetMs: number,
-) => Result<{ additionalContext?: string }>;
+) => Result<{ additionalContext?: string }> | Promise<Result<{ additionalContext?: string }>>;
 
 export type Install = (p: ProjectRef) => Result<void>;
 export type Uninstall = (p: ProjectRef) => Result<void>;

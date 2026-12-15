@@ -1,10 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import {
-  closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, futimesSync, lstatSync, mkdirSync,
-  opendirSync, openSync, readdirSync, readSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
+  close, closeSync, constants, fchmodSync, fstatSync, fsync, fsyncSync, ftruncateSync, futimesSync, lstatSync, mkdirSync,
+  opendirSync, openSync, readdirSync, readSync, renameSync, rmdirSync, unlinkSync, writeFile, writeFileSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
+import { promisify } from 'node:util';
 import { NAMES, err, ok, parseStagingName } from '@internal/contract';
 import type { Result } from '@internal/contract';
 
@@ -15,6 +16,9 @@ const CREATE = constants.O_CREAT | constants.O_EXCL | NO_FOLLOW;
 const BLOCK_BYTES = 64 * 1024;
 const REPAIR_BLOCKS = 256;
 const INVALID_PATH = /[\u0000-\u001f\u007f]/;
+const writeFd = promisify(writeFile);
+const syncFd = promisify(fsync);
+const closeFd = promisify(close);
 
 process.umask(0o077);
 
@@ -73,10 +77,13 @@ export function stagingName(base: string): Result<string> {
   }
 }
 
-/** The caller checks ancestors. This function checks the leaf again on its open handle. */
-export function withPrivateHandle<T>(
-  path: string, access: FileAccess, fn: (fd: number, stat: BigIntStats) => Result<T>,
-): Result<T> {
+interface OpenPrivate {
+  readonly fd: number;
+  readonly stat: BigIntStats;
+}
+
+/** Open the leaf and check it again on its open handle. A refused handle is closed here. The caller closes an accepted one. */
+function openPrivate(path: string, access: FileAccess): Result<OpenPrivate> {
   const before = inspectPrivate(path, 'file');
   if (!before.ok) return before;
   const missing = before.value === undefined;
@@ -96,22 +103,39 @@ export function withPrivateHandle<T>(
       default: return err('IO_ERROR');
     }
   }
-  let result: Result<T>;
+  let verdict: Result<BigIntStats>;
   try {
     const current = fstatSync(fd, { bigint: true });
     const previous = before.value;
     const same = previous === undefined || (previous.dev === current.dev && previous.ino === current.ino);
     // A writer can publish a new inode between lstat, open and fstat. Never read that handle.
     if (access === 'read' && (current.nlink === 0n || (!same && isPrivate(current, 'file')))) {
-      result = err('CONCURRENT_CHANGE');
+      verdict = err('CONCURRENT_CHANGE');
     } else {
-      result = same && isPrivate(current, 'file') ? fn(fd, current) : err('UNTRUSTED_FILE');
+      verdict = same && isPrivate(current, 'file') ? ok(current) : err('UNTRUSTED_FILE');
     }
   } catch {
-    result = err('IO_ERROR');
-  } finally {
-    try { closeSync(fd); } catch { result = err('IO_ERROR'); }
+    verdict = err('IO_ERROR');
   }
+  if (verdict.ok) return ok({ fd, stat: verdict.value });
+  try { closeSync(fd); } catch { return err('IO_ERROR'); }
+  return verdict;
+}
+
+/** The caller checks ancestors. This function checks the leaf again on its open handle. */
+export function withPrivateHandle<T>(
+  path: string, access: FileAccess, fn: (fd: number, stat: BigIntStats) => Result<T>,
+): Result<T> {
+  const opened = openPrivate(path, access);
+  if (!opened.ok) return opened;
+  const { fd, stat } = opened.value;
+  let result: Result<T>;
+  try {
+    result = fn(fd, stat);
+  } catch {
+    result = err('IO_ERROR');
+  }
+  try { closeSync(fd); } catch { result = err('IO_ERROR'); }
   return result;
 }
 
@@ -179,6 +203,25 @@ function persist(fd: number, bytes: string | Uint8Array): Result<void> {
 
 export function createPrivate(path: string, bytes: string | Uint8Array): Result<void> {
   return withPrivateHandle(path, 'exclusive', fd => persist(fd, bytes));
+}
+
+/**
+ * `createPrivate` for the hook path. The checks and the open are the same. The write, the sync and the close wait on
+ * the disk, so they run off the main thread and a timer can still fire while they wait.
+ */
+export async function createPrivateAsync(path: string, bytes: string | Uint8Array): Promise<Result<void>> {
+  const opened = openPrivate(path, 'exclusive');
+  if (!opened.ok) return opened;
+  const { fd } = opened.value;
+  let result: Result<void> = ok(undefined);
+  try {
+    await writeFd(fd, bytes);
+    await syncFd(fd);
+  } catch {
+    result = err('IO_ERROR');
+  }
+  try { await closeFd(fd); } catch { result = err('IO_ERROR'); }
+  return result;
 }
 
 export function appendPrivate(path: string, bytes: string | Uint8Array): Result<void> {

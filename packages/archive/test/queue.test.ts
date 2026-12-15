@@ -26,8 +26,8 @@ const input = (over: Partial<WorkInput> = {}): WorkInput =>
   ({ event: 'Stop', sessionId: SESSION, agentId: null, checkout: 'p', ...over });
 
 describe('enqueue', () => {
-  it('writes one item with ids only, mode 0600, and leaves no temp name', () => {
-    expect(unwrap(enqueue(p, input({ event: 'SubagentStop', agentId: 'agent-1' as never, checkout: 'l:feature' })))).toBe('queued');
+  it('writes one item with ids only, mode 0600, and leaves no temp name', async () => {
+    expect(unwrap(await enqueue(p, input({ event: 'SubagentStop', agentId: 'agent-1' as never, checkout: 'l:feature' })))).toBe('queued');
     const [name] = names();
     expect(names()).toHaveLength(1);
     expect(name).toMatch(/^\d{16}-[A-Za-z0-9_-]+\.json$/);
@@ -39,51 +39,60 @@ describe('enqueue', () => {
     expect(readFileSync(path).length).toBeLessThanOrEqual(ITEM_MAX_BYTES);
   });
 
-  it('writes no item and raises the overflow flag once the queue holds its bound', () => {
-    for (let i = 0; i < 3; i += 1) unwrap(enqueue(p, input(), { bound: 3, clock: () => 1_000 + i }));
-    expect(unwrap(enqueue(p, input(), { bound: 3 }))).toBe('overflow');
-    expect(unwrap(enqueue(p, input(), { bound: 3 }))).toBe('overflow');
+  it('returns before the item is final, so a stalled disk cannot hold the caller', async () => {
+    const pending = enqueue(p, input());
+    // The write, its sync and the rename run off the main thread. Right after the call no final item exists.
+    expect(names().filter(name => !name.startsWith('.'))).toEqual([]);
+    expect(unwrap(await pending)).toBe('queued');
+    expect(names().filter(name => !name.startsWith('.'))).toHaveLength(1);
+    expect(names().filter(name => name.startsWith(NAMES.queueTempPrefix))).toEqual([]);
+  });
+
+  it('writes no item and raises the overflow flag once the queue holds its bound', async () => {
+    for (let i = 0; i < 3; i += 1) unwrap(await enqueue(p, input(), { bound: 3, clock: () => 1_000 + i }));
+    expect(unwrap(await enqueue(p, input(), { bound: 3 }))).toBe('overflow');
+    expect(unwrap(await enqueue(p, input(), { bound: 3 }))).toBe('overflow');
     expect(names().filter(name => !name.startsWith('.'))).toHaveLength(3);
     expect(names()).toContain(NAMES.queueOverflow);
   });
 
-  it('counts a queue folder with more names than its listing cap as full', () => {
+  it('counts a queue folder with more names than its listing cap as full', async () => {
     mkdirSync(queueDir(), { mode: 0o700 });
     for (let i = 0; i < 1_030; i += 1) writeFileSync(join(queueDir(), `.tmp-${i}`), '', { mode: 0o600 });
-    expect(unwrap(enqueue(p, input(), { bound: 1 }))).toBe('overflow');
+    expect(unwrap(await enqueue(p, input(), { bound: 1 }))).toBe('overflow');
   });
 
-  it('writes nothing when the queue folder fails the guard', () => {
+  it('writes nothing when the queue folder fails the guard', async () => {
     mkdirSync(queueDir(), { mode: 0o700 });
     chmodSync(queueDir(), 0o755);
-    const result = enqueue(p, input());
+    const result = await enqueue(p, input());
     expect(result.ok ? 'ok' : result.error.code).toBe('UNTRUSTED_FILE');
     expect(readdirSync(queueDir())).toEqual([]);
   });
 
-  it('writes nothing when the queue folder is a link', () => {
+  it('writes nothing when the queue folder is a link', async () => {
     const outside = join(p.root, 'outside');
     mkdirSync(outside, { mode: 0o700 });
     symlinkSync(outside, queueDir());
-    const result = enqueue(p, input());
+    const result = await enqueue(p, input());
     expect(result.ok ? 'ok' : result.error.code).toBe('UNTRUSTED_FILE');
     expect(readdirSync(outside)).toEqual([]);
   });
 
-  it('writes nothing, even the queue folder, when lock.db fails the guard', () => {
+  it('writes nothing, even the queue folder, when lock.db fails the guard', async () => {
     const lock = join(p.root, archivePath(NAMES.lock));
     writeFileSync(lock, '');
     chmodSync(lock, 0o644);
-    const result = enqueue(p, input());
+    const result = await enqueue(p, input());
     expect(result.ok ? 'ok' : result.error.code).toBe('UNTRUSTED_FILE');
     expect(existsSync(queueDir())).toBe(false);
   });
 
-  it('writes nothing when state.json fails the guard', () => {
+  it('writes nothing when state.json fails the guard', async () => {
     const state = join(p.root, archivePath(NAMES.state));
     writeFileSync(state, '{}');
     chmodSync(state, 0o666);
-    const result = enqueue(p, input());
+    const result = await enqueue(p, input());
     expect(result.ok ? 'ok' : result.error.code).toBe('UNTRUSTED_FILE');
     expect(existsSync(queueDir())).toBe(false);
   });
@@ -153,8 +162,8 @@ describe('deriveCheckout', () => {
 });
 
 describe('worker side of the queue', () => {
-  it('lists valid items oldest first and sets stray names, temps and flags apart', () => {
-    for (const at of [3_000, 1_000, 2_000]) unwrap(enqueue(p, input(), { clock: () => at }));
+  it('lists valid items oldest first and sets stray names, temps and flags apart', async () => {
+    for (const at of [3_000, 1_000, 2_000]) unwrap(await enqueue(p, input(), { clock: () => at }));
     writeFileSync(join(queueDir(), 'junk.txt'), '', { mode: 0o600 });
     writeFileSync(join(queueDir(), `${NAMES.queueTempPrefix}abc`), '', { mode: 0o600 });
     unwrap(raiseOverflow(p));
@@ -178,16 +187,16 @@ describe('worker side of the queue', () => {
     ['a bad session id', { v: 1, event: 'Stop', session_id: 'x', agent_id: null, checkout: 'p', at: '2026-12-14T00:00:00Z' }],
     ['a bad agent id', { v: 1, event: 'Stop', session_id: SESSION, agent_id: '../x', checkout: 'p', at: '2026-12-14T00:00:00Z' }],
     ['a bad checkout', { v: 1, event: 'Stop', session_id: SESSION, agent_id: null, checkout: 'l:..', at: '2026-12-14T00:00:00Z' }],
-  ])('refuses an item with %s', (_label, body) => {
-    unwrap(enqueue(p, input()));
+  ])('refuses an item with %s', async (_label, body) => {
+    unwrap(await enqueue(p, input()));
     const name = names()[0] ?? '';
     writeFileSync(join(queueDir(), name), `${JSON.stringify(body)}\n`, { mode: 0o600 });
     const result = readQueueItem(p, name);
     expect(result.ok ? 'ok' : result.error.code).toBe('BAD_INPUT');
   });
 
-  it('refuses an item over the byte cap and reads a good one', () => {
-    unwrap(enqueue(p, input({ checkout: 'l:feature' })));
+  it('refuses an item over the byte cap and reads a good one', async () => {
+    unwrap(await enqueue(p, input({ checkout: 'l:feature' })));
     const name = names()[0] ?? '';
     expect(unwrap(readQueueItem(p, name))).toMatchObject({ v: 1, event: 'Stop', session_id: SESSION, checkout: 'l:feature' });
     writeFileSync(join(queueDir(), name), 'x'.repeat(ITEM_MAX_BYTES + 1), { mode: 0o600 });
@@ -195,8 +204,8 @@ describe('worker side of the queue', () => {
     expect(big.ok ? 'ok' : big.error.code).toBe('INPUT_TOO_LARGE');
   });
 
-  it('removes the listed entries and ignores one that is gone', () => {
-    unwrap(enqueue(p, input()));
+  it('removes the listed entries and ignores one that is gone', async () => {
+    unwrap(await enqueue(p, input()));
     const name = names()[0] ?? '';
     expect(unwrap(removeQueueEntries(p, [name, 'gone.json']))).toBe(1);
     expect(names()).toEqual([]);
@@ -215,9 +224,9 @@ describe('worker side of the queue', () => {
     expect(existsSync(young)).toBe(true);
   });
 
-  it('claims the flag by a rename, continues a claimed pass, and keeps a new flag for the next pass', () => {
+  it('claims the flag by a rename, continues a claimed pass, and keeps a new flag for the next pass', async () => {
     expect(unwrap(claimOverflow(p))).toBe('none');
-    unwrap(enqueue(p, input()));
+    unwrap(await enqueue(p, input()));
     unwrap(raiseOverflow(p));
     expect(unwrap(claimOverflow(p))).toBe('claimed');
     expect(names()).toContain(NAMES.queueOverflowClaimed);

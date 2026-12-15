@@ -2,6 +2,7 @@ import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES, ok } from '@internal/contract';
 import type { HookHandler } from '@internal/contract';
+import { createCaptureHandler } from '../../../archive/src/handlers.js';
 
 const mode = process.env.QA_HOOK_MODE;
 const root = process.env[NAMES.claudeProjectDirEnv];
@@ -27,7 +28,13 @@ if (mode === 'hang') {
   });
 }
 
-const archive: HookHandler = () => {
+// The capture handler with an item write that never ends, as a disk that stalls in its write or its sync.
+const stalledCapture = createCaptureHandler({
+  env: process.env, entry: process.argv[1], enqueue: () => new Promise<never>(() => undefined),
+});
+
+const archive: HookHandler = (event, payload, project, budget) => {
+  if (mode === 'stall') return stalledCapture(event, payload, project, budget);
   trace('fixture-handlers', NAMES.archiveDir);
   return ok(mode === 'compose' ? { additionalContext: 'first' } : {});
 };
@@ -36,7 +43,7 @@ const curation: HookHandler = () => {
   trace('fixture-handlers', NAMES.curationDir);
   if (mode === 'throw') throw new Error('fixture handler failed');
   if (mode === 'hang') return new Promise(() => undefined) as unknown as ReturnType<HookHandler>;
-  return ok({ additionalContext: 'second' });
+  return ok(mode === 'stall' ? {} : { additionalContext: 'second' });
 };
 
 export const registry = [

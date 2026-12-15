@@ -21,16 +21,17 @@ export interface CaptureDependencies {
 /**
  * The capture handler for all six events (contract 9.1b): write one work item with ids only, then start the detached
  * worker when no live worker holds the pid hint. The handler takes no lock, reads no source and returns no context.
- * An untrusted queue gives its error and starts nothing.
+ * An untrusted queue gives its error and starts nothing. The item write waits on the disk, so the handler is
+ * asynchronous: the budget timer of the hook can end a write that stalls, and the hook still exits with code 0.
  */
 export function createCaptureHandler(deps: CaptureDependencies): HookHandler {
   const put = deps.enqueue ?? enqueue;
   const pidState = deps.pidState ?? workerPidState;
   const spawn = deps.spawn ?? spawnWorker;
   const checkoutOf = deps.checkout ?? deriveCheckout;
-  return (event, payload, p: ProjectRef): Result<{ additionalContext?: string }> => {
+  return async (event, payload, p: ProjectRef): Promise<Result<{ additionalContext?: string }>> => {
     // The checkout comes from the project folder the hook runs in, never from the payload cwd.
-    const queued = put(p, {
+    const queued = await put(p, {
       event, sessionId: payload.session_id, agentId: payload.agent_id,
       checkout: checkoutOf(deps.env[NAMES.claudeProjectDirEnv] ?? p.root),
     });
