@@ -6,7 +6,8 @@ import { readSourceHead } from '../fsx.js';
 import { resolveProject } from '../project.js';
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
-const HEAD_BYTES = 64 * 1024;
+// Most heads fit the first size. A first entry with a large prompt or an image needs the second one.
+const HEAD_STEPS = [64 * 1024, 1024 * 1024] as const;
 const LEAD_LINES = 16;
 
 /**
@@ -32,20 +33,33 @@ export function encodeFolderName(path: string): string {
   return path.replace(/[^A-Za-z0-9]/gu, '-');
 }
 
-/**
- * The `cwd` of the first entry of a source that has one, within the first lines. A transcript of a resumed session may
- * begin with entries that carry no `cwd`, so the read goes on for a bounded number of lines.
- */
-export function sourceCwd(path: string): Result<string> {
-  const head = readSourceHead(path, HEAD_BYTES);
-  if (!head.ok) return head;
-  const end = head.value.lastIndexOf(0x0a);
-  if (end < 0) return err('BAD_INPUT');
-  for (const line of head.value.subarray(0, end).toString('utf8').split('\n', LEAD_LINES)) {
+/** The `cwd` of the first complete line of a head that has one, and the number of complete lines it looked at. */
+function cwdInHead(head: Buffer): { readonly cwd: string | undefined; readonly lines: number } {
+  const end = head.lastIndexOf(0x0a);
+  if (end < 0) return { cwd: undefined, lines: 0 };
+  const lines = head.subarray(0, end).toString('utf8').split('\n', LEAD_LINES);
+  for (const line of lines) {
     if (line.trim() === '') continue;
     const entry = parseJson(line);
     if (entry.ok && typeof entry.value === 'object' && entry.value !== null && 'cwd' in entry.value &&
-        typeof entry.value.cwd === 'string') return ok(entry.value.cwd);
+        typeof entry.value.cwd === 'string') return { cwd: entry.value.cwd, lines: lines.length };
+  }
+  return { cwd: undefined, lines: lines.length };
+}
+
+/**
+ * The `cwd` of the first entry of a source that has one, within the first lines. A transcript of a resumed session may
+ * begin with entries that carry no `cwd`, so the read goes on for a bounded number of lines. A head that ends inside
+ * a long entry is read again with the larger size, so a long first prompt does not hide the session.
+ */
+export function sourceCwd(path: string): Result<string> {
+  for (const size of HEAD_STEPS) {
+    const head = readSourceHead(path, size);
+    if (!head.ok) return head;
+    const found = cwdInHead(head.value);
+    if (found.cwd !== undefined) return ok(found.cwd);
+    // The whole file, or all the lead lines, without a cwd decides.
+    if (head.value.length < size || found.lines >= LEAD_LINES) break;
   }
   return err('BAD_INPUT');
 }

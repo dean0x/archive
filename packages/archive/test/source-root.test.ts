@@ -87,6 +87,18 @@ describe('sourceCwd and belongsToProject', () => {
     expect(unwrap(sourceCwd(path))).toBe('/work/x');
   });
 
+  it('takes the cwd of a first entry that is longer than the first head size', () => {
+    const big = JSON.stringify({ type: 'user', message: { content: 'x'.repeat(200 * 1024) }, cwd: '/work/big' });
+    const path = file('big.jsonl', `${big}\n${JSON.stringify({ type: 'user', cwd: '/work/later' })}\n`);
+    expect(unwrap(sourceCwd(path))).toBe('/work/big');
+  });
+
+  it('refuses a first entry that has no end within the largest head size', () => {
+    const huge = JSON.stringify({ type: 'user', message: { content: 'x'.repeat(2 * 1024 * 1024) }, cwd: '/work/huge' });
+    const result = sourceCwd(file('huge.jsonl', `${huge}\n`));
+    expect(result.ok ? 'ok' : result.error.code).toBe('BAD_INPUT');
+  });
+
   it.each([
     ['a file with no complete line', '{"type":"user","cwd":"/work/x"}'],
     ['a file with no cwd', '{"type":"user"}\n'],
