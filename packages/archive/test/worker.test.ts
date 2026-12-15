@@ -1,0 +1,386 @@
+import {
+  chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { NAMES } from '@internal/contract';
+import type { ProjectRef, SessionId } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { SESSION } from '../../../tests/helpers/capture-batch.js';
+import { runGit } from '../../../tests/helpers/git.js';
+import { storedEvents, storedFile } from '../../../tests/helpers/session-capture.js';
+import { appendSourceFile, assistantEntry, jsonl, text, userEntry, uuid } from '../../../tests/helpers/transcript.js';
+import {
+  errorCodes, linkSession, queue, queueNames, runWorker, runWorkerOk, sourceFolderFor, testSourceRoot, turn,
+  workerEnv, writeSession, writeSubagent,
+} from '../../../tests/helpers/worker-fixture.js';
+import { archivePath } from '../src/guards.js';
+import { checkActiveProject } from '../src/project.js';
+import { findHeader } from '../src/store/headers.js';
+import { readState } from '../src/store/state.js';
+import { withLock } from '../src/lock.js';
+import { ok } from '@internal/contract';
+import { encodeFolderName } from '../src/capture/source-root.js';
+
+let p: ProjectRef;
+beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot(true))); });
+afterEach(() => rmSync(p.root, { recursive: true }));
+
+const sid = (n: number): SessionId => uuid(1_000 + n) as SessionId;
+const header = (id: SessionId) => unwrap(findHeader(p, id));
+const pidFile = () => join(p.root, archivePath(NAMES.workerPid));
+
+describe('one session', () => {
+  it('captures a Stop item, removes it and leaves no pid file', async () => {
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'Stop', SESSION);
+    const report = await runWorkerOk(p);
+    expect(report).toMatchObject({ outcome: 'ran', done: 1, invalid: 0 });
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['question 1', 'answer 1']);
+    expect(header(SESSION)).toMatchObject({ status: 'open', cwd_rel: '.', title: 'question 1' });
+    expect(queueNames(p)).toEqual([]);
+    expect(existsSync(pidFile())).toBe(false);
+  });
+
+  it('stores each event once when the same item runs twice', async () => {
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    expect(storedEvents(p, SESSION)).toHaveLength(2);
+  });
+
+  it('sets ended_at on a SessionEnd item and reopens the status on a later Stop', async () => {
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'SessionEnd', SESSION);
+    await runWorkerOk(p);
+    expect(header(SESSION)).toMatchObject({ status: 'ended' });
+    expect(header(SESSION).ended_at).not.toBeNull();
+    const endedAt = header(SESSION).ended_at;
+    appendSourceFile(join(sourceFolderFor(p.root), `${SESSION}.jsonl`), jsonl(turn(p.root, 2)));
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    expect(header(SESSION)).toMatchObject({ status: 'open', ended_at: endedAt, event_count: 4 });
+  });
+
+  it('captures subagent files with the sub tag and ignores a file name that is not an agent name', async () => {
+    const folder = sourceFolderFor(p.root);
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    writeSubagent(folder, SESSION, 'agent-a1.jsonl', turn(p.root, 2, 'sub question', 'sub answer'));
+    writeSubagent(folder, SESSION, 'agent-bad name.jsonl', turn(p.root, 3, 'refused', 'refused'));
+    writeSubagent(folder, SESSION, 'notes.jsonl', turn(p.root, 4, 'refused', 'refused'));
+    queue(p, 'SubagentStop', SESSION, { agentId: 'a1' });
+    await runWorkerOk(p);
+    const events = storedEvents(p, SESSION);
+    expect(events.filter(event => String(event.agent) === 'sub:a1').map(event => event.text)).toEqual(['sub question', 'sub answer']);
+    expect(events.map(event => event.text)).not.toContain('refused');
+    expect(storedFile(p, SESSION, 'agent-a1.jsonl')).toBeDefined();
+  });
+
+  it('gives a fork its own record with forked_from', async () => {
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    writeSession(p.root, sid(2), [userEntry(1, 'forked prompt', { forkedFrom: { sessionId: SESSION } }, p.root)]);
+    queue(p, 'Stop', SESSION);
+    queue(p, 'Stop', sid(2));
+    await runWorkerOk(p);
+    expect(header(sid(2)).forked_from).toBe(SESSION);
+    expect(header(SESSION).forked_from).toBeNull();
+  });
+
+  it('finds a session that started in a subfolder by the first entry cwd', async () => {
+    const sub = join(p.root, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    writeSession(sub, SESSION, turn(sub, 1));
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    expect(header(SESSION).cwd_rel).toBe(join('packages', 'app'));
+  });
+
+  it('captures a final line that Claude Code writes 300 ms after the hook, by the tail recheck', async () => {
+    const path = writeSession(p.root, SESSION, [userEntry(1, 'first line', {}, p.root)]);
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    // The next Stop hook comes before the last line is on disk. The line follows 300 ms later.
+    queue(p, 'Stop', SESSION);
+    const timer = setTimeout(() => appendSourceFile(path, jsonl([assistantEntry(2, [text('late answer')], {}, p.root)])), 300);
+    const started = Date.now();
+    await runWorkerOk(p, { sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), tailRechecks: 3, tailWaitMs: 250 });
+    clearTimeout(timer);
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['first line', 'late answer']);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it('holds no lock while it waits between the tail rechecks', async () => {
+    writeSession(p.root, SESSION, [userEntry(1, 'only line', {}, p.root)]);
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    queue(p, 'Stop', SESSION);
+    const free: boolean[] = [];
+    await runWorkerOk(p, {
+      sleep: () => { free.push(withLock(p, 0, 2_000, () => ok(true)).ok); return Promise.resolve(); },
+    });
+    expect(free.length).toBeGreaterThan(0);
+    expect(free.every(Boolean)).toBe(true);
+  });
+});
+
+describe('tail recheck by time', () => {
+  it('picks up a line that appears while the worker waits', async () => {
+    const path = writeSession(p.root, SESSION, [userEntry(1, 'first', {}, p.root)]);
+    // The first parse stores the first turn. The late line shows in a recheck of a second item, found by timing.
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    let calls = 0;
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p, {
+      sleep: () => {
+        calls += 1;
+        if (calls === 2) appendSourceFile(path, jsonl([assistantEntry(2, [text('late')], {}, p.root)]));
+        return Promise.resolve();
+      },
+    });
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['first', 'late']);
+    expect(calls).toBe(2);
+  });
+});
+
+describe('head per checkout', () => {
+  it('records the HEAD of the checkout named in each item', async () => {
+    runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
+    const worktree = join(dirname(p.root), 'main');
+    runGit(p.root, ['worktree', 'add', '-b', 'side', worktree]);
+    runGit(worktree, ['commit', '--allow-empty', '-m', 'side work']);
+    const primaryHead = runGit(p.root, ['rev-parse', 'HEAD']).trim();
+    const linkedHead = runGit(worktree, ['rev-parse', 'HEAD']).trim();
+    expect(linkedHead).not.toBe(primaryHead);
+    // The primary session starts in a subfolder. The linked session starts in a worktree at an unrelated path.
+    const sub = join(p.root, 'sub');
+    mkdirSync(sub);
+    writeSession(sub, sid(1), turn(sub, 1));
+    writeSession(worktree, sid(2), turn(worktree, 2));
+    queue(p, 'Stop', sid(1), { checkout: 'p' });
+    queue(p, 'Stop', sid(2), { checkout: 'l:main' });
+    await runWorkerOk(p);
+    expect(new Set(storedEvents(p, sid(1)).map(event => event.head))).toEqual(new Set([primaryHead]));
+    expect(new Set(storedEvents(p, sid(2)).map(event => event.head))).toEqual(new Set([linkedHead]));
+    expect(header(sid(2)).cwd_rel).toBe('.');
+    rmSync(worktree, { recursive: true });
+  });
+
+  it('records a null head for an item with no checkout or a checkout that is gone', async () => {
+    runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
+    writeSession(p.root, sid(1), turn(p.root, 1));
+    writeSession(p.root, sid(2), turn(p.root, 2));
+    queue(p, 'Stop', sid(1), { checkout: null });
+    queue(p, 'Stop', sid(2), { checkout: 'l:gone' });
+    await runWorkerOk(p);
+    expect(storedEvents(p, sid(1)).every(event => event.head === null)).toBe(true);
+    expect(storedEvents(p, sid(2)).every(event => event.head === null)).toBe(true);
+  });
+});
+
+describe('invalid items', () => {
+  it('drops an item whose session has no source, logs the code and writes nothing', async () => {
+    queue(p, 'Stop', SESSION);
+    const report = await runWorkerOk(p);
+    expect(report.invalid).toBe(1);
+    expect(queueNames(p)).toEqual([]);
+    expect(errorCodes(p)).toEqual(['NOT_FOUND']);
+    expect(existsSync(join(p.root, archivePath(NAMES.sessionsDir)))).toBe(false);
+  });
+
+  it('drops an item whose source is a link, and never reads the target', async () => {
+    const outside = join(dirname(p.root), 'outside.jsonl');
+    writeFileSync(outside, jsonl(turn(p.root, 1)));
+    linkSession(sourceFolderFor(p.root), SESSION, outside);
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    expect(errorCodes(p)).toEqual(['UNTRUSTED_FILE']);
+    expect(existsSync(join(p.root, archivePath(NAMES.sessionsDir)))).toBe(false);
+    unlinkSync(outside);
+  });
+
+  it('drops an item whose source is not a regular file', async () => {
+    mkdirSync(join(sourceFolderFor(p.root), `${SESSION}.jsonl`));
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    expect(errorCodes(p)).toEqual(['UNTRUSTED_FILE']);
+  });
+
+  it('drops an item whose first entry cwd resolves to another project', async () => {
+    const other = unwrap(checkActiveProject(initializedRoot(true)));
+    writeSession(other.root, SESSION, turn(other.root, 1), sourceFolderFor(p.root));
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    expect(errorCodes(p)).toEqual(['NOT_A_PROJECT']);
+    expect(existsSync(join(p.root, archivePath(NAMES.sessionsDir)))).toBe(false);
+    rmSync(other.root, { recursive: true });
+  });
+
+  it('drops an item whose first entry has no usable cwd', async () => {
+    writeSession(p.root, SESSION, ['{"type":"user"}']);
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    expect(errorCodes(p)).toEqual(['NOT_A_PROJECT']);
+  });
+
+  it('takes the cwd of a later entry when the first entries are summaries', async () => {
+    writeSession(p.root, SESSION, [{ type: 'summary', summary: 'earlier work', leafUuid: uuid(0) }, ...turn(p.root, 1)]);
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    expect(storedEvents(p, SESSION).length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['a bad version', { v: 2, event: 'Stop', session_id: SESSION, agent_id: null, checkout: 'p', at: '2026-12-14T00:00:00Z' }],
+    ['a cwd key', { v: 1, event: 'Stop', session_id: SESSION, agent_id: null, checkout: 'p', at: '2026-12-14T00:00:00Z', cwd: '/x' }],
+    ['a path key', { v: 1, event: 'Stop', session_id: SESSION, agent_id: null, checkout: 'p', at: '2026-12-14T00:00:00Z', path: '/x' }],
+    ['a bad session id', { v: 1, event: 'Stop', session_id: '../x', agent_id: null, checkout: 'p', at: '2026-12-14T00:00:00Z' }],
+    ['a bad agent id', { v: 1, event: 'SubagentStop', session_id: SESSION, agent_id: '../x', checkout: 'p', at: '2026-12-14T00:00:00Z' }],
+  ])('drops an item with %s, logs the code and captures nothing', async (_label, body) => {
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'Stop', SESSION);
+    const name = queueNames(p)[0] ?? '';
+    writeFileSync(join(p.root, archivePath(NAMES.queueDir), name), `${JSON.stringify(body)}\n`, { mode: 0o600 });
+    const report = await runWorkerOk(p);
+    expect(report.invalid).toBe(1);
+    expect(errorCodes(p)).toEqual(['BAD_INPUT']);
+    expect(queueNames(p)).toEqual([]);
+    expect(existsSync(join(p.root, archivePath(NAMES.sessionsDir)))).toBe(false);
+  });
+
+  it('drops a name in the queue that is not an item name', async () => {
+    queue(p, 'Stop', SESSION);
+    writeFileSync(join(p.root, archivePath(NAMES.queueDir), 'junk.txt'), '', { mode: 0o600 });
+    await runWorkerOk(p);
+    expect(queueNames(p)).toEqual([]);
+  });
+});
+
+describe('the worker refuses to start', () => {
+  const sessionsExist = () => existsSync(join(p.root, archivePath(NAMES.sessionsDir)));
+
+  beforeEach(() => {
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'Stop', SESSION);
+  });
+
+  const untouched = () => {
+    expect(existsSync(pidFile())).toBe(false);
+    expect(sessionsExist()).toBe(false);
+    expect(existsSync(join(p.root, archivePath(NAMES.state)))).toBe(false);
+    expect(queueNames(p)).toHaveLength(1);
+  };
+
+  it('gives NOT_ACTIVE and writes nothing when the root of the env differs from the root it finds', async () => {
+    const other = unwrap(checkActiveProject(initializedRoot(true)));
+    const result = await runWorker(p, {}, { ...workerEnv(p), [NAMES.projectRootEnv]: other.root });
+    expect(result.ok ? 'ok' : result.error.code).toBe('NOT_ACTIVE');
+    untouched();
+    rmSync(other.root, { recursive: true });
+  });
+
+  it('gives NOT_ACTIVE when the project folder is not this tool project', async () => {
+    const result = await runWorker(p, {}, { ...workerEnv(p), [NAMES.claudeProjectDirEnv]: dirname(p.root) });
+    expect(result.ok).toBe(false);
+    untouched();
+  });
+
+  it('writes nothing when the anchor does not match', async () => {
+    writeFileSync(join(p.root, NAMES.gitDir, NAMES.anchor), '12345678-1234-4234-8234-123456789def\n');
+    const result = await runWorker(p);
+    expect(result.ok ? 'ok' : result.error.code).toBe('NOT_ACTIVE');
+    untouched();
+  });
+
+  it('gives TRACKED_FILES and writes nothing when git tracks a file under the data folder', async () => {
+    runGit(p.root, ['add', '-f', join(NAMES.dataDir, NAMES.project)]);
+    const result = await runWorker(p);
+    expect(result.ok ? 'ok' : result.error.code).toBe('TRACKED_FILES');
+    untouched();
+  });
+
+  it('gives NOT_IGNORED and writes nothing when the ignore file is gone', async () => {
+    unlinkSync(join(p.root, NAMES.dataDir, NAMES.ignoreFile));
+    const result = await runWorker(p);
+    expect(result.ok ? 'ok' : result.error.code).toBe('NOT_IGNORED');
+    untouched();
+  });
+
+  it('gives UNTRUSTED_FILE before it creates the pid file when lock.db fails the guard', async () => {
+    const lock = join(p.root, archivePath(NAMES.lock));
+    writeFileSync(lock, '');
+    chmodSync(lock, 0o644);
+    const result = await runWorker(p);
+    expect(result.ok ? 'ok' : result.error.code).toBe('UNTRUSTED_FILE');
+    expect(existsSync(pidFile())).toBe(false);
+    expect(sessionsExist()).toBe(false);
+    expect(queueNames(p)).toHaveLength(1);
+  });
+
+  it('gives UNTRUSTED_FILE before it creates the pid file when state.json fails the guard', async () => {
+    const state = join(p.root, archivePath(NAMES.state));
+    writeFileSync(state, '{}');
+    chmodSync(state, 0o666);
+    const result = await runWorker(p);
+    expect(result.ok ? 'ok' : result.error.code).toBe('UNTRUSTED_FILE');
+    expect(existsSync(pidFile())).toBe(false);
+    expect(sessionsExist()).toBe(false);
+  });
+
+  it('gives UNTRUSTED_FILE when the queue folder is a link', async () => {
+    const queueDir = join(p.root, archivePath(NAMES.queueDir));
+    const moved = join(p.root, 'moved-queue');
+    mkdirSync(moved, { mode: 0o700 });
+    rmSync(queueDir, { recursive: true });
+    symlinkSync(moved, queueDir);
+    const result = await runWorker(p);
+    expect(result.ok ? 'ok' : result.error.code).toBe('UNTRUSTED_FILE');
+    expect(existsSync(pidFile())).toBe(false);
+    expect(sessionsExist()).toBe(false);
+  });
+
+  it('needs the recursion guard variable and a root', async () => {
+    const withoutGuard = await runWorker(p, {}, { ...workerEnv(p), [NAMES.internalEnv]: undefined });
+    const withoutRoot = await runWorker(p, {}, { ...workerEnv(p), [NAMES.projectRootEnv]: undefined });
+    expect(withoutGuard.ok).toBe(false);
+    expect(withoutRoot.ok).toBe(false);
+    untouched();
+  });
+});
+
+describe('redaction of the header', () => {
+  it('stores no raw secret in the title, the branch or the relative folder', async () => {
+    const token = `ghp_${'a1B2c3D4e5'.repeat(4).slice(0, 36)}`;
+    const sub = join(p.root, token);
+    mkdirSync(sub);
+    writeSession(sub, SESSION, [
+      userEntry(1, `please use ${token} now`, { gitBranch: `feature/${token}` }, sub),
+      assistantEntry(2, [text('ok')], {}, sub),
+    ]);
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    const dataDir = join(p.root, NAMES.dataDir);
+    const files = readdirSync(dataDir, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile());
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      expect(readFileSync(join(file.parentPath, file.name), 'utf8'), file.name).not.toContain(token);
+    }
+  });
+});
+
+describe('state of the worker run', () => {
+  it('keeps the published cursor above every capture of earlier runs', async () => {
+    writeSession(p.root, sid(1), turn(p.root, 1));
+    queue(p, 'Stop', sid(1));
+    await runWorkerOk(p);
+    const first = unwrap(readState(p)).published;
+    writeSession(p.root, sid(2), turn(p.root, 2));
+    queue(p, 'Stop', sid(2));
+    await runWorkerOk(p);
+    expect(unwrap(readState(p)).published).toBe(first + 1);
+    expect(encodeFolderName(p.root)).toMatch(/^-/);
+    expect(testSourceRoot()).toContain('.claude');
+  });
+});

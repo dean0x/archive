@@ -27,6 +27,22 @@ export function writeSource(p: ProjectRef, paths: SessionPaths, input: SourceOff
   return atomicWrite(join(p.root, paths.source), bytes);
 }
 
+/**
+ * A string that changes when a stored offset, a counter or an open pair changes. A session with no offsets file gives
+ * `none`. A parser puts it into its batch, and the writer compares it under the lock (see `CaptureBatch.sourceBase`).
+ */
+export function sourceDigest(source: SourceOffsets | undefined): string {
+  if (source === undefined) return 'none';
+  const files = Object.keys(source.files).sort().map(name => {
+    const file = source.files[name];
+    return [
+      name, file?.offset, file?.size, file?.mtime_ms, file?.head_fingerprint, file?.tail_fingerprint,
+      Object.keys(file?.open_tool_pairs ?? {}).sort(),
+    ];
+  });
+  return JSON.stringify([source.unknown_entries, source.oversize_entries, files]);
+}
+
 /** The highest seq that the stored offsets cover. An event above it comes from a capture that stopped before step 4. */
 export function coveredSeq(source: SourceOffsets | undefined): number {
   return Object.values(source?.files ?? {}).reduce((most, file) => Math.max(most, file.last_seq), 0);

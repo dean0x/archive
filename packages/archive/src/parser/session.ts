@@ -10,7 +10,7 @@ import { LISTED_FILE_DROP, judgeToolUse, restoreOpenPairs, snapshotOpenPairs } f
 import { findHeader } from '../store/headers.js';
 import { pathsForHeader } from '../store/paths.js';
 import type { SessionPaths } from '../store/paths.js';
-import { coveredSeq, knownSourceUids, readSource } from '../store/sources.js';
+import { coveredSeq, knownSourceUids, readSource, sourceDigest } from '../store/sources.js';
 import { readState } from '../store/state.js';
 import { MAX_BATCH_EVENTS } from '../store/writer.js';
 import type { CaptureBatch, NewEvent, SessionMeta } from '../store/writer.js';
@@ -329,18 +329,6 @@ function metaOfHeader(header: SessionHeader): SessionMeta {
   };
 }
 
-/** A string that changes when a stored offset, a counter or an open pair changes. */
-function offsetsDigest(source: SourceOffsets): string {
-  const files = Object.keys(source.files).sort().map(name => {
-    const file = source.files[name];
-    return [
-      name, file?.offset, file?.size, file?.mtime_ms, file?.head_fingerprint, file?.tail_fingerprint,
-      Object.keys(file?.open_tool_pairs ?? {}).sort(),
-    ];
-  });
-  return JSON.stringify([source.unknown_entries, source.oversize_entries, files]);
-}
-
 /**
  * Read the new complete lines of a session, map them to events, apply rule 7 and redact them, then return the
  * batch for `writeBatch`. It needs the HMAC key of `state.json` and never makes one. It takes no lock: the worker
@@ -377,7 +365,8 @@ export async function parseSession(request: ParseRequest): Promise<Result<Parsed
   };
   // A new session with no event writes nothing. A known session with no event, no status change and the same offsets too.
   const noEvents = events.length === 0;
-  const unchanged = offsets !== undefined && offsetsDigest(offsets) === offsetsDigest(next);
+  const sourceBase = sourceDigest(offsets);
+  const unchanged = offsets !== undefined && sourceBase === sourceDigest(next);
   if (noEvents && (header === undefined || (request.endedAt === null && unchanged))) {
     return ok({ batch: undefined, done: acc.done });
   }
@@ -385,7 +374,7 @@ export async function parseSession(request: ParseRequest): Promise<Result<Parsed
   const meta = header === undefined ? await newSessionMeta(request, acc, events, now.value) : metaOfHeader(header);
   return ok({
     batch: {
-      sessionId: request.sessionId, meta, events, source: next,
+      sessionId: request.sessionId, meta, events, source: next, sourceBase,
       redaction: { rules: RULESET_ID, version: RULESET_VERSION }, headEnd: request.head, endedAt: request.endedAt,
     },
     done: acc.done,

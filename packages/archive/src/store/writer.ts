@@ -13,7 +13,7 @@ import { findHeader, writeHeader } from './headers.js';
 import { readTail } from './jsonl.js';
 import { pathsForHeader } from './paths.js';
 import type { SessionPaths } from './paths.js';
-import { coveredSeq, readSource, writeSource } from './sources.js';
+import { coveredSeq, readSource, sourceDigest, writeSource } from './sources.js';
 import { publishCapture, raiseRecordGeneration, readStateOrNew } from './state.js';
 import { readTombstones } from './tombstones.js';
 
@@ -77,6 +77,12 @@ export interface CaptureBatch {
   readonly events: readonly NewEvent[];
   /** The complete new offsets file. The writer sets `last_seq` of every file. */
   readonly source: SourceOffsets;
+  /**
+   * The digest of the stored offsets that the parser started from (`sourceDigest`). If another writer changed the
+   * offsets since, the batch may repeat its events, so the writer refuses it with `CONCURRENT_CHANGE` and writes
+   * nothing. The caller parses again. Absent means no check.
+   */
+  readonly sourceBase?: string;
   /** The rule set that redacted the events of this batch. */
   readonly redaction: SessionHeader['redaction'];
   readonly headEnd: string | null;
@@ -170,6 +176,7 @@ function planBatch(p: ProjectRef, batch: CaptureBatch): Result<Plan | undefined>
   if (!paths.ok) return paths;
   const offsets = readSource(p, paths.value);
   if (!offsets.ok) return offsets;
+  if (batch.sourceBase !== undefined && batch.sourceBase !== sourceDigest(offsets.value)) return err('CONCURRENT_CHANGE');
   const tail = readTail(p, paths.value.events, coveredSeq(offsets.value));
   if (!tail.ok) return tail;
   const { lastSeq } = tail.value;
