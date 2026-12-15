@@ -18,6 +18,16 @@ function importSpecifiers(source: string): string[] {
   return preProcessFile(source, true, true).importedFiles.map(item => item.fileName);
 }
 
+// One SQLite owner file per package. The hook-bundle test below keeps SQLite off the hook path.
+const sqliteOwners: Readonly<Record<string, string>> = {
+  [NAMES.archiveDir]: 'sqlite.ts',
+  [NAMES.curationDir]: join('shell', 'db.ts'),
+};
+
+function ownsSqlite(name: string, file: string): boolean {
+  return Object.hasOwn(sqliteOwners, name) && sqliteOwners[name] === file;
+}
+
 function within(root: string, path: string): boolean {
   const rel = relative(root, path);
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
@@ -45,14 +55,29 @@ it('keeps package imports in their allowed direction and uses public entry point
         const external = !spec.startsWith('.') && !isAbsolute(spec) && !spec.startsWith('file:') &&
           !spec.startsWith('@internal/') && name !== 'contract';
         const sqlite = spec === 'node:sqlite' || spec === 'sqlite';
-        const ownsSqlite = name === NAMES.archiveDir && file === 'sqlite.ts';
-        if ((!local && !external && !publicEntries.has(spec)) || (sqlite && !ownsSqlite)) {
+        if ((!local && !external && !publicEntries.has(spec)) || (sqlite && !ownsSqlite(name, file))) {
           forbidden.push(`${name}/${file} -> ${spec}`);
         }
       }
     }
   }
   expect(forbidden).toEqual([]);
+});
+
+it('allows SQLite in exactly one owner file per package', () => {
+  expect(ownsSqlite(NAMES.archiveDir, 'sqlite.ts')).toBe(true);
+  expect(ownsSqlite(NAMES.curationDir, join('shell', 'db.ts'))).toBe(true);
+  for (const [name, file] of [
+    [NAMES.archiveDir, 'lock.ts'],
+    [NAMES.archiveDir, join('shell', 'db.ts')],
+    [NAMES.curationDir, 'sqlite.ts'],
+    [NAMES.curationDir, join('shell', 'other.ts')],
+    ['cli', 'sqlite.ts'],
+    ['contract', 'sqlite.ts'],
+    ['constructor', 'sqlite.ts'],
+  ] as const) {
+    expect(ownsSqlite(name, file), `${name}/${file}`).toBe(false);
+  }
 });
 
 const dist = join(packages, 'cli', 'dist');
