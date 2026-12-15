@@ -54,9 +54,11 @@ export interface ReadyChild {
   readonly exit: Promise<number | null>;
 }
 
-export function spawnReadyChild(file: string, args: readonly string[], readyLine: string, cwd: string): ReadyChild {
+export function spawnReadyChild(
+  file: string, args: readonly string[], readyLine: string, cwd: string, timeoutMs = 5_000,
+): ReadyChild {
   const child = spawn(file, args, {
-    cwd, shell: false, stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000, killSignal: 'SIGKILL',
+    cwd, shell: false, stdio: ['ignore', 'pipe', 'ignore'], timeout: timeoutMs, killSignal: 'SIGKILL',
   });
   const ready = new Promise<boolean>(resolve => {
     let prefix = '';

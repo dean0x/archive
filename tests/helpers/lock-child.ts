@@ -49,9 +49,10 @@ if (action === 'crash') {
 } else if (action === 'hold-main') {
   const release = join(root, 'release-lock-fixture');
   const wait = new Int32Array(new SharedArrayBuffer(4));
+  // The holder waits for the release file. Its cap (12 s) is above the hang limit of the lock wait test (8 s).
   const result = lock.withMaintLock(p.value, () => lock.withLock(p.value, 0, 10_000, () => {
     process.stdout.write('acquired\n');
-    for (let attempt = 0; attempt < 400; attempt += 1) {
+    for (let attempt = 0; attempt < 1_200; attempt += 1) {
       if (existsSync(release)) {
         if (process.argv[3] === 'trace') writeFileSync(join(root, 'left-lock-fixture'), '');
         return ok(undefined);

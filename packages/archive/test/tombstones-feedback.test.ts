@@ -170,9 +170,25 @@ const waitsAfter = [
   ...(process.platform === 'darwin' ? [{ scan: 'a directory read that fails the entry stat', code: 'EBADF' }] : []),
 ];
 
+// The lock wait test fails on a hang above this limit. The holder cap (12 s) and the child kill (15 s) are above it.
+const HANG_LIMIT_MS = 8_000;
+const CHILD_KILL_MS = 15_000;
+
+// Each BEGIN EXCLUSIVE is one lock wait. Record the busy timeout of the connection that runs it.
+// The constructor binding of node:sqlite cannot be replaced (node:module does not sync it), so spy on the shared prototype.
+function recordExclusiveWaits(): unknown[] {
+  const waits: unknown[] = [];
+  const exec = sqlite.DatabaseSync.prototype.exec;
+  vi.spyOn(sqlite.DatabaseSync.prototype, 'exec').mockImplementation(function (this: InstanceType<typeof sqlite.DatabaseSync>, sql: string) {
+    if (sql === 'BEGIN EXCLUSIVE') waits.push(this.prepare('PRAGMA busy_timeout').get()?.timeout);
+    return exec.call(this, sql);
+  });
+  return waits;
+}
+
 it.each(waitsAfter)('waits at most two seconds on the main lock after $scan', async ({ code }) => {
   const childPath = fileURLToPath(new URL('../../../tests/helpers/lock-child.ts', import.meta.url));
-  const holder = spawnReadyChild(process.execPath, [childPath, 'hold-main'], 'acquired\n', p.root);
+  const holder = spawnReadyChild(process.execPath, [childPath, 'hold-main'], 'acquired\n', p.root, CHILD_KILL_MS);
   expect(await holder.ready).toBe(true);
   const read = fs.Dir.prototype.readSync;
   let dirRead = false;
@@ -190,15 +206,18 @@ it.each(waitsAfter)('waits at most two seconds on the main lock after $scan', as
     const runner = createRedactionRunner(entry);
     return { redact: runner.redact, close: () => { runner.close(); start = performance.now(); } };
   });
+  const waits = recordExclusiveWaits();
   const result = await append(p, input);
   const elapsed = performance.now() - start;
   writeFileSync(join(p.root, 'release-lock-fixture'), '');
   expect(await holder.exit).toBe(0);
   expect(dirRead).toBe(false);
   expect(result).toEqual(err('LOCK_BUSY'));
-  expect(elapsed).toBeGreaterThan(1_950);
-  // The bound allows shared CI runner noise and still fails on a second full wait.
-  expect(elapsed).toBeLessThan(4_000);
+  // One wait with the two second busy timeout. A second open or a longer timeout fails here, not in the timing check.
+  expect(waits).toEqual([2_000]);
+  expect(elapsed, `waited ${Math.round(elapsed)} ms`).toBeGreaterThan(1_950);
+  // Elapsed time on a loaded runner is noise. This bound only catches a hang.
+  expect(elapsed, `waited ${Math.round(elapsed)} ms`).toBeLessThan(HANG_LIMIT_MS);
   expect(readState(p)).toEqual(ok(fixtureState({ gen_record: 8 })));
   expect(existsSync(log)).toBe(false);
 });
