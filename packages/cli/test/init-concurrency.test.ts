@@ -134,8 +134,11 @@ it('never interleaves a purge and an init that start together: the project ends 
   const root = fresh(false);
   expect(run(root, ['init'])).toMatchObject({ stdout: 'initialized\n' });
   const outcomes = await Promise.all([start(root, ['uninstall', '--purge']), start(root, ['init'])]);
+  // The read-only preflight of init can meet the data folder while the purge removes it. It then refuses before any
+  // write with CONCURRENT_CHANGE, or with UNTRUSTED_FILE for an entry that vanished during its scan.
+  const refusal = /^(LOCK_BUSY|NOT_ACTIVE|NOT_A_PROJECT|CONCURRENT_CHANGE|UNTRUSTED_FILE): /u;
   for (const outcome of outcomes) {
-    expect(outcome.stderr === '' || /^(LOCK_BUSY|NOT_ACTIVE|NOT_A_PROJECT): /u.test(outcome.stderr)).toBe(true);
+    expect(outcome.stderr === '' || refusal.test(outcome.stderr), outcome.stderr).toBe(true);
   }
   expect(readdirSync(root).filter(name => name.startsWith(NAMES.dataTempPrefix))).toEqual([]);
   // Hook entries exist exactly when the data folder exists. A half state would break this.
