@@ -126,29 +126,40 @@ export function readPrivate(path: string, maxBytes: number): Result<Buffer> {
   });
 }
 
-/** Read only the first complete line of a user-owned source file. */
-export function readSourceFirstLine(path: string): Result<string> {
+/**
+ * Open a user-owned source file for reading: a regular file with one link, owned by this user, never a link.
+ * Claude Code owns the file, so its mode is not held to 0600. A missing file gives `NOT_FOUND`.
+ */
+export function withSourceHandle<T>(path: string, fn: (fd: number, stat: BigIntStats) => Result<T>): Result<T> {
   const before = statPath(path);
+  if (!before.ok) return before;
+  if (before.value === undefined) return err('NOT_FOUND');
   const uid = BigInt(process.getuid?.() ?? -1);
-  if (!before.ok || !before.value?.isFile() || before.value.uid !== uid || before.value.nlink !== 1n) {
-    return err('UNTRUSTED_FILE');
-  }
+  if (!before.value.isFile() || before.value.uid !== uid || before.value.nlink !== 1n) return err('UNTRUSTED_FILE');
   try {
     const fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
     try {
       const stat = fstatSync(fd, { bigint: true });
       if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1n ||
           stat.dev !== before.value.dev || stat.ino !== before.value.ino) return err('UNTRUSTED_FILE');
-      const bytes = Buffer.allocUnsafe(BLOCK_BYTES);
-      const count = readSync(fd, bytes, 0, bytes.length, 0);
-      const end = bytes.subarray(0, count).indexOf(0x0a);
-      return end < 0 ? err('BAD_INPUT') : ok(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, end)));
+      return fn(fd, stat);
     } finally {
       closeSync(fd);
     }
   } catch {
     return err('IO_ERROR');
   }
+}
+
+/** Read only the first complete line of a user-owned source file. */
+export function readSourceFirstLine(path: string): Result<string> {
+  const line = withSourceHandle(path, fd => {
+    const bytes = Buffer.allocUnsafe(BLOCK_BYTES);
+    const count = readSync(fd, bytes, 0, bytes.length, 0);
+    const end = bytes.subarray(0, count).indexOf(0x0a);
+    return end < 0 ? err('BAD_INPUT') : ok(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, end)));
+  });
+  return !line.ok && line.error.code === 'NOT_FOUND' ? err('UNTRUSTED_FILE') : line;
 }
 
 function persist(fd: number, bytes: string | Uint8Array): Result<void> {

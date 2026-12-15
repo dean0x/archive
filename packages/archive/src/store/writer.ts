@@ -13,7 +13,7 @@ import { findHeader, writeHeader } from './headers.js';
 import { readTail } from './jsonl.js';
 import { pathsForHeader } from './paths.js';
 import type { SessionPaths } from './paths.js';
-import { readSource, writeSource } from './sources.js';
+import { coveredSeq, readSource, writeSource } from './sources.js';
 import { publishCapture, raiseRecordGeneration, readStateOrNew } from './state.js';
 import { readTombstones } from './tombstones.js';
 
@@ -170,8 +170,7 @@ function planBatch(p: ProjectRef, batch: CaptureBatch): Result<Plan | undefined>
   if (!paths.ok) return paths;
   const offsets = readSource(p, paths.value);
   if (!offsets.ok) return offsets;
-  const covered = Object.values(offsets.value?.files ?? {}).reduce((most, file) => Math.max(most, file.last_seq), 0);
-  const tail = readTail(p, paths.value.events, covered);
+  const tail = readTail(p, paths.value.events, coveredSeq(offsets.value));
   if (!tail.ok) return tail;
   const { lastSeq } = tail.value;
   if (lastSeq < base.event_count) return err('IO_ERROR');
