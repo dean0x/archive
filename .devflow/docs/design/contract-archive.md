@@ -1,8 +1,8 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 18
-status: DRAFT (plan stage, waits on the founder plan approval)
+contract_version: 19
+status: ACTIVE (plan approved; PR 1 in review)
 owner: memory-archive lane (B-9948)
 readers: memory-curation lane (B-9949)
 created: 2026-12-13
@@ -118,10 +118,10 @@ A cloned or pulled repo can carry files under `.archive/` and `.claude/` that th
 ### 2.5 Lock
 
 - One lock per project: an exclusive SQLite transaction (`BEGIN EXCLUSIVE`) on `archive/lock.db`, through `node:sqlite`. The operating system holds the file lock and releases it when the process ends, so no stale-lock logic exists. `lock.db` holds no data. `doctor` probes with a zero wait and reports only `held` or `free`.
-- `COMMIT` or `ROLLBACK` releases the lock. The `busy_timeout` bounds the wait. Each holder also has a hold deadline (capture 2 s, maintenance 10 s), checked between steps; a step in progress (one fsync, one index transaction) finishes first. A kill releases the lock but undoes no other file: the write order (5.4) and the start repair make every crash point safe.
+- `COMMIT` or `ROLLBACK` releases the lock. The `busy_timeout` bounds the wait. It counts SQLite busy time, not wall-clock time. Each holder also has a hold deadline (capture 2 s, maintenance 10 s), checked between steps; a step in progress (one fsync, one index transaction) finishes first. A kill releases the lock but undoes no other file: the write order (5.4) and the start repair make every crash point safe.
 - **Lock identity.** Right after it gets `lock.db` or `maint.db`, a holder checks that the locked file is still the file at its path (`fstat` of its handle equals `lstat` of the path: device and inode) and that `project.json` still holds the `project_id` that it started with. Else it releases the lock and stops with `NOT_ACTIVE`, and writes nothing. So a holder that waited across an `uninstall --purge` never writes into a new project.
 - A capture batch holds the lock for at most 1,000 events or 2 s, not for a whole backfill.
-- `appendFeedback` waits at most 2 s, then returns `LOCK_BUSY` (retry later).
+- `appendFeedback` waits at most 2 s of SQLite busy time, then returns `LOCK_BUSY` (retry later). Elapsed time can be longer on a loaded machine: about 2.2 s locally, and up to about 3.5 s on the CI macOS runner. The contract promises no wall-clock cap. A caller that plans a time budget must allow for this. Every other 2 s lock wait (7.5, 9.1) uses the same `busy_timeout` and counts busy time in the same way.
 - Maintenance (`forget`, retention, `redact --rerun`, `reindex`) runs one at a time per project: each run holds a second OS lock, `archive/maint.db` (`BEGIN EXCLUSIVE`, zero wait, else `LOCK_BUSY`), for its whole run, prepare and publish included. Then:
   1. Sample: in a short hold of the main lock, read the generations (5.4) of the data that it will rewrite. Writers raise a generation and write its data in one hold of the main lock, so a sample taken under the lock matches the data on disk.
   2. Prepare outside the main lock, from the data read after the sample.
@@ -367,9 +367,10 @@ The founder rule: no manual user step except sign-in.
 - `packages/contract` holds the shared lifecycle types: `HookHandler` (input: event, parsed payload, `ProjectRef`, time budget; output: `Result<{ additionalContext?: string }>`), and the signatures of `install`, `uninstall` and `doctor`. The cli joins the `additionalContext` of both packages (archive first) into one stdout write.
 - **Participant slots** (also in `packages/contract`; the cli composes them, the packages never call each other):
   - `ForgetParticipant`: `prepare(p, sessionIds): Result<{ token }>`, `complete(p, token, outcome: { ok: boolean }): Result<void>`, `match(p, regex, deadlineMs): Result<{ hits: { itemId }[]; complete: boolean }>`.
-  - `forget` order: the cli calls `prepare` of every participant, then the archive forget (7.5), then `complete` of every participant. If a `prepare` fails, the cli stops and the archive forget does not run. If the archive forget fails, the cli still calls `complete` with `ok: false`, so the participant keeps its block until a retry.
+  - `forget` order: the cli calls `prepare` of every participant, then the archive forget (7.5), then `complete` of every participant (a participant whose `prepare` returned `NOT_FOUND` is the exception, below). If the archive forget fails, the cli still calls `complete` with `ok: false`, so the participant keeps its block until a retry.
+  - `forget` and `prepare`: a `prepare` that returns `NOT_FOUND` means the participant has no data for these sessions. The cli continues and does not call `complete` for that participant. Any other failed `prepare` stops the forget, and the archive forget does not run. Test: lands with the forget composition (PR 3, plan step 25).
   - `forget --match`: the cli calls `match` of each participant with the same deadline. A result with `complete: false` is reported as not clean, never as clean. Hits name item ids only, never matched text.
-  - `PurgeParticipant`: `purge(p): Result<void>`. `uninstall --purge` calls it under the three locks, before the archive deletes `project.json` and `.archive/` (7.5). A failed `purge` stops the purge and reports the code.
+  - `PurgeParticipant`: `purge(p): Result<void>`. `uninstall --purge` calls it under the three locks, before the archive deletes `project.json` and `.archive/` (7.5). `PurgeParticipant.purge` with no participant data returns ok. A participant that has data but cannot remove it fails, and the purge stops and reports the code. Test: lands with the purge composition (PR 2, plan step 18).
 - The archive lane owns the root workspace files and `packages/cli`. The curation PR adds only its registration lines there.
 
 ### 9.1b Archive hook events
@@ -454,7 +455,27 @@ The founder rule: no manual user step except sign-in.
 `NOT_A_PROJECT`, `ROOT_REFUSED`, `NOT_ACTIVE`, `UNTRUSTED_FILE`, `TRACKED_FILES`, `NOT_IGNORED`, `SETTINGS_UNTRUSTED`, `SETTINGS_UNPARSABLE`, `FTS5_MISSING`, `NO_ANCHOR`, `LOCK_BUSY`, `BAD_INPUT`, `LIMIT_TOO_LARGE`, `INPUT_TOO_LARGE`, `AMBIGUOUS_PREFIX`, `NOT_FOUND`, `IO_ERROR`, `CONCURRENT_CHANGE`, `INTERNAL`.
 A new code needs a contract version.
 
+## 13. Superseded plan names
+
+The approved plan is `.devflow/docs/design/session-archive-recall.2026-12-14_0018.md`. Nobody edits it, so its approved hash stays valid. It still uses earlier names on 21 lines. Contract v18 gave the final names, and they override the plan.
+
+Implementers of PR 2 and PR 3 must read this section before they copy a name from the plan. The final names live in `NAMES` in `packages/contract/src/names.ts`. If this table and `NAMES` differ, `NAMES` wins.
+
+| Earlier name in the plan | Final name (v18) | `NAMES` key | Plan lines |
+|---|---|---|---|
+| `.memory`, `.memory/` | `.archive`, `.archive/` | `dataDir` | 34, 102, 197, 204, 356, 376, 380, 382, 505 |
+| `MEMORY_PROJECT_ROOT` | `ARCHIVE_PROJECT_ROOT` | `projectRootEnv` | 44, 170, 171, 424, 502 |
+| `MEMORY_INTERNAL` | `ARCHIVE_INTERNAL` | `internalEnv` | 87, 134, 170, 345, 421 |
+| `memory-install.lock` (in the git common dir) | `archive-install.lock` | `gitInstallLock` | 92, 196 |
+| `.memory-install.lock` (in the root) | `.archive-install.lock` | `nonGitInstallLock` | 92, 196, 206 |
+| `MEMORY_SOURCE_DIR` | none: the worker has no source override (9.1b) | none | 87 |
+
+Plan lines 374 and 383 use the word "memory" in prose. Line 374 means the two settings keys of 9.3. Line 383 means the file `.archive/.gitignore`.
+
+The change log keeps the earlier names in its released lines. They record old text. Do not change them.
+
 ## Change log
+- v19 (2026-12-15): from the resolve round of the PR 1 review. Two participant lines in 9.1a, agreed with memory-curation (Orchestrator go 2026-12-14). A `prepare` that returns `NOT_FOUND` means no data: the cli continues and does not call `complete` for that participant. Any other failed `prepare` stops the forget. A `purge` with no participant data returns ok. A participant that cannot remove its data fails the purge. The adoption marker rule that 2.2, 2.3 and 7.5 already state (commit df2404b): an existing `.archive/` is owned only if it holds this tool's valid `project.json`. Any other `.archive/` is refused with `UNTRUSTED_FILE`. Wall-time wording of the 2 s lock wait (2.5): the bound counts SQLite busy time. Elapsed time is about 2.2 s locally and up to about 3.5 s on the CI macOS runner. No wall-clock cap is promised. New section 13 lists the superseded plan names and their final names. The status line changes from DRAFT to ACTIVE.
 - v18 (2026-12-14): final names, from the package name `@dean0x/archive`: `.archive/`, `archive-anchor`, the anchor sibling prefix `archive-`, `archive-install.lock`, `.archive-install.lock`, `ARCHIVE_PROJECT_ROOT`, `ARCHIVE_INTERNAL` (2, 7, 9, 10). No behavior change.
 - v17 (2026-12-14): purge order: participants `purge`, then `project.json`, then the rest of `.memory/`, all under the three locks (7.5, 9.1a); from a memory-curation question.
 - v16 (2026-12-14): from the archive design review 4. Lock identity check after each lock (2.5); cleanup also removes `-journal` sidecars of old generations and staging files (5.4); `forget` of a tombstoned session finishes the delete; `uninstall --purge` holds all three locks and deletes `project.json` first (7.5); non-git install lock at `<root>/.memory-install.lock` (9.1); checkout ids `p` and `l:<name>`, found by walking up, `head` through `git rev-parse` (9.1b); backfill and overflow folder set includes `git worktree list` checkouts, progress per folder; tail recheck before `done` (9.1b).
