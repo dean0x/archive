@@ -1,0 +1,577 @@
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { err, ok, parseSessionId } from '@internal/contract';
+import type { Citation, SessionId } from '@internal/contract';
+import { afterEach, describe, expect, it } from 'vitest';
+import * as index from '../src/index.js';
+import { formatPurge, formatShow, formatStatus } from '../src/core/report.js';
+import type { PurgeCommandReport, ShowReport } from '../src/core/report.js';
+import type { ShellResult } from '../src/core/errors.js';
+import type { RuleItem } from '../src/core/rules.js';
+import { parseItemId } from '../src/core/schema.js';
+import type { ItemId, ItemType } from '../src/core/schema.js';
+import { commands } from '../src/shell/commands.js';
+import type { CommandOptions } from '../src/shell/commands.js';
+import { closeStore, createStore } from '../src/shell/db.js';
+import type { Store } from '../src/shell/db.js';
+import { purgeItems } from '../src/shell/purge-tx.js';
+import type { PurgeEnv } from '../src/shell/purge-tx.js';
+import { archive } from '../src/shell/ports.js';
+import { commitPlan, setReviewState } from '../src/shell/store.js';
+import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
+import {
+  appendFixtureEvent, appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
+} from '../../../tests/helpers/record-fixture.js';
+import { unwrap } from '../../../tests/helpers/archive-project.js';
+import { createArchiveStub } from './fixtures/archive-stub.js';
+import { createTestProject, useHomeTrap } from './fixtures/env.js';
+import type { TestProject } from './fixtures/env.js';
+
+useHomeTrap();
+
+const limit = { remainingMs: () => 2_000 };
+const T0 = 1_700_000_000_000;
+// A distinctive string that no report or error text can hold by chance.
+const MARKER = 'zq-command-marker-4b81e2';
+const TOKEN_A = 'token-aaaaaaaaaaaaaaaa';
+const TOKEN_B = 'token-bbbbbbbbbbbbbbbb';
+
+type Env = TestProject & { readonly dbPath: string; readonly store: Store };
+
+const opened: Store[] = [];
+afterEach(() => {
+  for (const store of opened.splice(0)) closeStore(store);
+});
+
+function good<T>(result: ShellResult<T>): T {
+  if (!result.ok) throw new Error(result.error.code);
+  return result.value;
+}
+
+function itemId(slug: string): ItemId {
+  return good(parseItemId(`${slug}-abc123`));
+}
+
+function sid(index: number): SessionId {
+  const parsed = parseSessionId(`00000000-0000-4000-8000-${String(index).padStart(12, '0')}`);
+  if (!parsed.ok) throw new Error('bad session id');
+  return parsed.value;
+}
+
+function cite(session: number, seq = 1): Citation {
+  return { sessionId: sid(session), seq };
+}
+
+function setup(): Env {
+  const project = createTestProject();
+  const store = good(createStore(project.project, { deadline: limit }));
+  opened.push(store);
+  return { ...project, dbPath: join(project.curationDir, 'curation.db'), store };
+}
+
+function raw<T>(env: Env, run: (db: DatabaseSync) => T): T {
+  const db = new DatabaseSync(env.dbPath);
+  try {
+    db.exec('PRAGMA foreign_keys = ON');
+    return run(db);
+  } finally {
+    db.close();
+  }
+}
+
+function rows(env: Env, sql: string): readonly Record<string, unknown>[] {
+  return raw(env, db => db.prepare(sql).all());
+}
+
+function count(env: Env, table: string, where = '1 = 1'): number {
+  return Number(rows(env, `SELECT count(*) AS n FROM ${table} WHERE ${where}`)[0]?.n);
+}
+
+function ruleItem(slug: string, type: ItemType, sessions: readonly number[], over: Partial<RuleItem> = {}): RuleItem {
+  return {
+    id: itemId(slug), state: 'active',
+    fields: { type, title: `Title ${MARKER}`, line: `Line ${slug}`, body: `Body ${MARKER}`, why: `Why ${MARKER}` },
+    pinned: false, createdAtMs: T0, activeSinceMs: T0,
+    sources: sessions.map(session => ({ sessionId: sid(session), gone: false })), ...over,
+  };
+}
+
+function put(slug: string, type: ItemType, sessions: readonly number[], over: Partial<RuleItem> = {}): ItemWrite {
+  return { kind: 'put', item: ruleItem(slug, type, sessions, over), evidence: sessions.map(session => cite(session)) };
+}
+
+function commit(env: Env, over: Partial<CommitPlan>): void {
+  good(commitPlan(env.store, { nowMs: T0 + 10, guard: { generation: 1 }, ...over }, limit));
+}
+
+function envOf(): PurgeEnv {
+  return { archive, stages: { cleanup: () => ok(undefined), readText: () => ok([]) }, now: () => T0 + 100, busyMs: 500 };
+}
+
+const options: CommandOptions = { now: () => T0 + 100, busyMs: 500 };
+
+function runStatus(env: Env, over: CommandOptions = {}) {
+  return commands.status.run(env.project, good(commands.status.parse([])), { ...options, ...over });
+}
+
+describe('the status command', () => {
+  // TP-110
+  it('reports counts, source loss, promoted notices, parked batches, pending forgets, purge debt and the review state', () => {
+    const env = setup();
+    commit(env, {
+      items: [
+        put('alpha', 'lesson', [1]), put('dec', 'decision', [1]),
+        put('cand', 'pitfall', [2], { state: 'candidate', activeSinceMs: null }),
+        { kind: 'put', item: ruleItem('old', 'lesson', [3], { sources: [{ sessionId: sid(3), gone: true }] }), evidence: [cite(3)] },
+        put('promo', 'lesson', [1], { state: 'promoted' }),
+      ],
+      parked: [{ sessionId: sid(1), fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }],
+    });
+    raw(env, db => {
+      db.prepare(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation,
+        content_sha, created_ms) VALUES (?, 'my-skill', '1', '2', 1, 1, ?, ?)`).run(itemId('promo'), 'a'.repeat(64), T0);
+    });
+    good(purgeItems(env.store, envOf(), [itemId('promo')]));
+    good(setReviewState(env.store, { generation: 1, nowMs: T0 + 20, lastReviewMs: T0 + 5, reviewDue: true }, limit));
+    raw(env, db => {
+      db.exec('UPDATE identity SET debt = 1');
+      db.prepare('INSERT INTO pending_purges (token, session_id, created_ms, confirmed) VALUES (?, ?, ?, 0)').run(TOKEN_A, sid(1), T0);
+      db.prepare('INSERT INTO pending_purges (token, session_id, created_ms, confirmed) VALUES (?, ?, ?, 1)').run(TOKEN_B, sid(2), T0);
+    });
+
+    const report = good(runStatus(env));
+
+    expect(report).toEqual({
+      installed: true, enabled: true, generation: 1, revision: expect.any(Number),
+      items: {
+        total: 4,
+        byState: {
+          candidate: { decision: 0, pitfall: 1, lesson: 0 }, active: { decision: 1, pitfall: 0, lesson: 2 },
+          deprecated: { decision: 0, pitfall: 0, lesson: 0 }, retired: { decision: 0, pitfall: 0, lesson: 0 },
+          promoted: { decision: 0, pitfall: 0, lesson: 0 },
+        },
+      },
+      pendingForgets: { total: 2, unconfirmed: 1, sessions: 2 },
+      purgeIncomplete: true,
+      sourcesGone: 1,
+      promotedNotices: { total: 1, paths: ['.claude/skills/my-skill/SKILL.md'] },
+      parkedBatches: { total: 1, recent: [{ sessionId: sid(1), fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
+      review: { lastReviewMs: T0 + 5, due: true },
+    });
+  });
+
+  it('reports a project without a store as not installed, in the data and not as an error', () => {
+    const project = createTestProject();
+
+    const result = commands.status.run(project.project, good(commands.status.parse([])), options);
+
+    expect(result).toEqual(ok({ installed: false }));
+    expect(formatStatus(good(result))).toBe('curation: not installed');
+  });
+
+  it('changes no byte and creates no file, and reports a disabled store as data', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    raw(env, db => { db.exec('UPDATE identity SET enabled = 0'); });
+    const before = readFileSync(env.dbPath);
+    const files = readdirSync(env.curationDir);
+
+    const report = good(runStatus(env));
+
+    expect(report).toMatchObject({ installed: true, enabled: false });
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+    expect(readdirSync(env.curationDir)).toEqual(files);
+  });
+
+  it('refuses a file that is not a curation store with a safe code and no stored text', () => {
+    const env = setup();
+    closeStore(env.store);
+    writeFileSync(env.dbPath, Buffer.from(`not a database ${MARKER}`), { mode: 0o600 });
+
+    const result = runStatus(env);
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_STORE_FOREIGN' } });
+    expect(JSON.stringify(result)).not.toContain(MARKER);
+  });
+
+  // TP-32 (status part)
+  it('never echoes item text, a pending token or an argument in the report, the text or an error', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    raw(env, db => {
+      db.prepare('INSERT INTO pending_purges (token, session_id, created_ms, confirmed) VALUES (?, ?, ?, 0)').run(TOKEN_A, sid(1), T0);
+    });
+
+    const report = good(runStatus(env));
+    const printed = `${JSON.stringify(report)}\n${formatStatus(report)}`;
+    const badArgument = commands.status.parse([MARKER]);
+
+    expect(printed).not.toContain(MARKER);
+    expect(printed).not.toContain(TOKEN_A);
+    expect(badArgument).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(JSON.stringify(badArgument)).not.toContain(MARKER);
+  });
+});
+
+// ---- show ----
+
+const HEAD = '0123456789abcdef0123456789abcdef01234567';
+const EVENT_MARKER = 'zq-event-text-91c3d7';
+const AT = '2026-12-14T00:00:00Z';
+
+function eventAt(seq: number, head: string | null) {
+  return {
+    seq, ts: AT, kind: 'user', agent: 'main', tool: null, tool_use_id: null, head,
+    text: `Event ${EVENT_MARKER}`, truncated: false, redactions: 0, source_uid: `${sid(1)}:${seq - 1}`,
+  };
+}
+
+/** Session 1 holds two live events, one with a head commit. Session 2 has a tombstone. Session 3 is unknown. */
+function seedArchive(env: Env): void {
+  const header = sessionFixture(env.project, sid(1), 1, 2);
+  unwrap(writeFixtureState(env.project, fixtureState({ published: 1 })));
+  unwrap(writeFixtureHeader(env.project, header));
+  unwrap(appendFixtureEvent(env.project, header, eventAt(1, HEAD)));
+  unwrap(appendFixtureEvent(env.project, header, eventAt(2, null)));
+  unwrap(appendFixtureTombstone(env.project, { n: 1, session_id: sid(2), deleted_at: AT, reason: 'forget' }));
+}
+
+function runShow(env: Env, id: string, over: CommandOptions = {}): ShellResult<ShowReport> {
+  const args = commands.show.parse([id]);
+  return args.ok ? commands.show.run(env.project, args.value, { ...options, ...over }) : args;
+}
+
+describe('the show command', () => {
+  // TP-111
+  it('prints the item text, each citation and the head commit of each event that the archive holds', () => {
+    const env = setup();
+    seedArchive(env);
+    commit(env, {
+      items: [{
+        kind: 'put',
+        item: ruleItem('alpha', 'lesson', [1, 2, 3, 4], {
+          pinned: true, sources: [1, 2, 3, 4].map(session => ({ sessionId: sid(session), gone: session === 4 })),
+        }),
+        evidence: [cite(1, 1), cite(1, 2), cite(2), cite(3), cite(4)],
+      }],
+    });
+
+    const report = good(runShow(env, itemId('alpha')));
+
+    expect(report.item).toMatchObject({
+      id: itemId('alpha'), state: 'active', type: 'lesson', pinned: true, title: `Title ${MARKER}`,
+      line: 'Line alpha', body: `Body ${MARKER}`, why: `Why ${MARKER}`,
+    });
+    expect(report.citations).toEqual([
+      { citation: `${sid(1)}#1`, source: { status: 'available', head: HEAD } },
+      { citation: `${sid(1)}#2`, source: { status: 'available', head: null } },
+      { citation: `${sid(2)}#1`, source: { status: 'deleted' } },
+      { citation: `${sid(3)}#1`, source: { status: 'unavailable', code: 'NOT_FOUND' } },
+      { citation: `${sid(4)}#1`, source: { status: 'deleted' } },
+    ]);
+    expect(report.moreCitations).toBe(0);
+    const printed = `${JSON.stringify(report)}\n${formatShow(report)}`;
+    expect(printed).toContain(MARKER);
+    expect(printed).toContain(HEAD);
+    expect(printed).not.toContain(EVENT_MARKER);
+  });
+
+  it('asks the archive nothing for a source that retention marked gone, and prints an archive failure as a code', () => {
+    const env = setup();
+    commit(env, {
+      items: [{
+        kind: 'put',
+        item: ruleItem('alpha', 'lesson', [1, 2], { sources: [{ sessionId: sid(1), gone: false }, { sessionId: sid(2), gone: true }] }),
+        evidence: [cite(1), cite(2)],
+      }],
+    });
+    const stub = createArchiveStub({ resolveCitation: [err('LOCK_BUSY')] });
+
+    const report = good(runShow(env, itemId('alpha'), { archive: { ...archive, resolveCitation: stub.port.resolveCitation } }));
+
+    expect(stub.calls.map(call => call.args[1])).toEqual([`${sid(1)}#1`]);
+    expect(report.citations.map(entry => entry.source)).toEqual([{ status: 'unavailable', code: 'LOCK_BUSY' }, { status: 'deleted' }]);
+  });
+
+  it('resolves at most 60 citations and counts the rest', () => {
+    const env = setup();
+    const evidence = Array.from({ length: 70 }, (_, index) => cite(1, index + 1));
+    commit(env, { items: [{ kind: 'put', item: ruleItem('alpha', 'lesson', [1]), evidence }] });
+    const stub = createArchiveStub({ resolveCitation: Array.from({ length: 60 }, () => ok({ deleted: true } as const)) });
+
+    const report = good(runShow(env, itemId('alpha'), { archive: { ...archive, resolveCitation: stub.port.resolveCitation } }));
+
+    expect(report.citations).toHaveLength(60);
+    expect(report.moreCitations).toBe(10);
+    expect(stub.calls).toHaveLength(60);
+  });
+
+  // TP-114 (show)
+  it('returns an error for an unknown item id and changes nothing', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    const before = readFileSync(env.dbPath);
+
+    expect(runShow(env, itemId('missing'))).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+  });
+
+  it('refuses a malformed id, a wrong argument count and a project without a store, and echoes no argument', () => {
+    const env = setup();
+    const empty = createTestProject();
+    const malformed = commands.show.parse([`Not An Id ${MARKER}`]);
+
+    expect(malformed).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(JSON.stringify(malformed)).not.toContain(MARKER);
+    expect(commands.show.parse([])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(commands.show.parse([itemId('alpha'), itemId('beta')])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(commands.show.parse([7])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(runShow({ ...env, project: empty.project }, itemId('alpha'))).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+  });
+
+  // TP-32 (show part)
+  it('puts no event text and no store text into an error', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    closeStore(env.store);
+    writeFileSync(env.dbPath, Buffer.from(`not a database ${MARKER}`), { mode: 0o600 });
+
+    const failed = runShow(env, itemId('alpha'));
+
+    expect(failed).toMatchObject({ ok: false, error: { code: 'CURATION_STORE_FOREIGN' } });
+    expect(JSON.stringify(failed)).not.toContain(MARKER);
+  });
+});
+
+// ---- purge ----
+
+function runPurge(env: Env, id: string, over: CommandOptions = {}): ShellResult<PurgeCommandReport> {
+  const args = commands.purge.parse([id]);
+  return args.ok ? commands.purge.run(env.project, args.value, { ...options, ...over }) : args;
+}
+
+function pendingRow(env: Env, token: string, session: number, confirmed: 0 | 1): void {
+  raw(env, db => {
+    db.prepare('INSERT INTO pending_purges (token, session_id, created_ms, confirmed) VALUES (?, ?, ?, ?)')
+      .run(token, sid(session), T0, confirmed);
+  });
+}
+
+function revisionOf(env: Env): number {
+  return Number(rows(env, 'SELECT revision FROM identity')[0]?.revision);
+}
+
+/** Item `alpha` cites S1 and has a history version. Item `keep` cites S3. Item `promo` cites S1 and is promoted. */
+function seedItems(env: Env): void {
+  commit(env, { items: [put('alpha', 'lesson', [1]), put('keep', 'lesson', [3]), put('promo', 'lesson', [1], { state: 'promoted' })] });
+  commit(env, {
+    items: [{
+      kind: 'put',
+      item: { ...ruleItem('alpha', 'lesson', [1]), fields: { ...ruleItem('alpha', 'lesson', [1]).fields, title: `Changed ${MARKER}` } },
+    }],
+  });
+  raw(env, db => {
+    db.prepare(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation,
+      content_sha, created_ms) VALUES (?, 'my-skill', '1', '2', 1, 1, ?, ?)`).run(itemId('promo'), 'a'.repeat(64), T0);
+  });
+}
+
+describe('the purge command', () => {
+  // TP-112 (purge part)
+  it('removes the item and its copies and records one operation row without text', () => {
+    const env = setup();
+    seedItems(env);
+    const revision = revisionOf(env);
+
+    const report = good(runPurge(env, itemId('alpha')));
+
+    expect(report).toMatchObject({ itemId: itemId('alpha'), removed: { items: 1, history: 1, graveyard: 0, notices: 0 } });
+    expect(count(env, 'items', `id = '${itemId('alpha')}'`)).toBe(0);
+    expect(count(env, 'history')).toBe(0);
+    expect(count(env, 'items')).toBe(2);
+    expect(revisionOf(env)).toBeGreaterThan(revision);
+    expect(rows(env, 'SELECT op, item_id, from_state, to_state FROM ops')).toEqual([
+      { op: 'purge', item_id: itemId('alpha'), from_state: 'active', to_state: null },
+    ]);
+    expect(JSON.stringify(rows(env, 'SELECT * FROM ops'))).not.toContain(MARKER);
+  });
+
+  it('records one operation row for an item that only has a graveyard copy, and removes the copy', () => {
+    const env = setup();
+    seedItems(env);
+    commit(env, { items: [{ kind: 'bury', itemId: itemId('keep'), reason: `Reason ${MARKER}` }] });
+
+    const report = good(runPurge(env, itemId('keep')));
+
+    expect(report.removed).toEqual({ items: 0, history: 0, graveyard: 1, notices: 0 });
+    expect(count(env, 'graveyard')).toBe(0);
+    expect(rows(env, `SELECT op, item_id, from_state, to_state FROM ops WHERE op = 'purge'`)).toEqual([
+      { op: 'purge', item_id: itemId('keep'), from_state: null, to_state: null },
+    ]);
+    expect(JSON.stringify(rows(env, 'SELECT * FROM ops'))).not.toContain(MARKER);
+  });
+
+  it('keeps a promoted-skill notice with the skill path, and never touches the skill file', () => {
+    const env = setup();
+    seedItems(env);
+
+    const report = good(runPurge(env, itemId('promo')));
+    const status = good(runStatus(env));
+
+    expect(report.removed).toMatchObject({ items: 1, notices: 1 });
+    expect(status).toMatchObject({ promotedNotices: { total: 1, paths: ['.claude/skills/my-skill/SKILL.md'] } });
+  });
+
+  it('stops with LOCK_BUSY and removes nothing when the time budget of the command is spent, and a retry purges', () => {
+    const env = setup();
+    seedItems(env);
+    const revision = revisionOf(env);
+
+    expect(runPurge(env, itemId('alpha'), { busyMs: 0 })).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+
+    expect(count(env, 'items')).toBe(3);
+    expect(revisionOf(env)).toBe(revision);
+    expect(good(runPurge(env, itemId('alpha'))).removed.items).toBe(1);
+  });
+
+  it('runs while the identity is disabled', () => {
+    const env = setup();
+    seedItems(env);
+    raw(env, db => { db.exec('UPDATE identity SET enabled = 0'); });
+
+    expect(good(runPurge(env, itemId('alpha'))).removed.items).toBe(1);
+    expect(count(env, 'items', `id = '${itemId('alpha')}'`)).toBe(0);
+  });
+
+  // TP-114 (purge)
+  it('returns an error for an unknown item id and changes nothing, not even a recorded forget', () => {
+    const env = setup();
+    seedItems(env);
+    pendingRow(env, TOKEN_A, 3, 1);
+    const stub = createArchiveStub({});
+    const before = readFileSync(env.dbPath);
+
+    const result = runPurge(env, itemId('missing'), { archive: { ...archive, resolveCitation: stub.port.resolveCitation } });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+    expect(stub.calls).toEqual([]);
+  });
+
+  it('refuses a malformed id and an absent store, and echoes no argument', () => {
+    const empty = createTestProject();
+    const malformed = commands.purge.parse([`Not An Id ${MARKER}`]);
+
+    expect(malformed).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(JSON.stringify(malformed)).not.toContain(MARKER);
+    expect(commands.purge.parse([])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    const absent = commands.purge.run(empty.project, { itemId: itemId('alpha') }, options);
+    expect(absent).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+  });
+
+  it('reports the purge as incomplete when the cleanup fails, with the data already gone', () => {
+    const env = setup();
+    seedItems(env);
+    const stages = { cleanup: () => err('UNTRUSTED_FILE' as const), readText: () => ok([]) };
+
+    const result = runPurge(env, itemId('alpha'), { stages });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_PURGE_INCOMPLETE' } });
+    expect(count(env, 'items', `id = '${itemId('alpha')}'`)).toBe(0);
+    expect(good(runStatus(env))).toMatchObject({ purgeIncomplete: true });
+  });
+
+  it('finishes a forget whose successful outcome is recorded once the tombstone exists', () => {
+    const env = setup();
+    seedItems(env);
+    unwrap(writeFixtureState(env.project, fixtureState({ published: 1 })));
+    unwrap(appendFixtureTombstone(env.project, { n: 1, session_id: sid(1), deleted_at: AT, reason: 'forget' }));
+    pendingRow(env, TOKEN_A, 1, 1);
+
+    const report = good(runPurge(env, itemId('keep')));
+
+    expect(report.forgets).toEqual({ resumedSessions: 1, pending: { total: 0, unconfirmed: 0, sessions: 0 }, blockedBy: null });
+    expect(count(env, 'items')).toBe(0);
+    expect(count(env, 'pending_purges')).toBe(0);
+  });
+
+  it('keeps the block and reports a retry for a recorded forget with no tombstone yet', () => {
+    const env = setup();
+    seedItems(env);
+    unwrap(writeFixtureState(env.project, fixtureState({ published: 1 })));
+    pendingRow(env, TOKEN_A, 1, 1);
+
+    const report = good(runPurge(env, itemId('keep')));
+
+    expect(report.forgets).toEqual({ resumedSessions: 0, pending: { total: 1, unconfirmed: 0, sessions: 1 }, blockedBy: null });
+    expect(formatPurge(report)).toContain('recorded forgets waiting: 1 (run purge again later)');
+    expect(count(env, 'items', `id = '${itemId('alpha')}'`)).toBe(1);
+    expect(count(env, 'pending_purges')).toBe(1);
+  });
+
+  it('never resumes a forget that has no recorded success: it keeps the block and asks no archive question', () => {
+    const env = setup();
+    seedItems(env);
+    pendingRow(env, TOKEN_B, 1, 0);
+    const stub = createArchiveStub({});
+
+    const report = good(runPurge(env, itemId('keep'), { archive: { ...archive, resolveCitation: stub.port.resolveCitation } }));
+
+    expect(report.forgets).toEqual({ resumedSessions: 0, pending: { total: 1, unconfirmed: 1, sessions: 1 }, blockedBy: null });
+    expect(formatPurge(report)).toContain('unconfirmed forgets: 1 (run the archive forget again)');
+    expect(stub.calls).toEqual([]);
+    expect(count(env, 'items', `id = '${itemId('alpha')}'`)).toBe(1);
+  });
+
+  it('still purges the item and reports a busy archive as the reason that a recorded forget waits', () => {
+    const env = setup();
+    seedItems(env);
+    pendingRow(env, TOKEN_A, 1, 1);
+    const stub = createArchiveStub({ resolveCitation: [err('LOCK_BUSY')] });
+
+    const report = good(runPurge(env, itemId('keep'), { archive: { ...archive, resolveCitation: stub.port.resolveCitation } }));
+
+    expect(report.removed.items).toBe(1);
+    expect(report.forgets).toEqual({ resumedSessions: 0, pending: { total: 1, unconfirmed: 0, sessions: 1 }, blockedBy: 'LOCK_BUSY' });
+    expect(count(env, 'pending_purges')).toBe(1);
+  });
+
+  // TP-32 (purge part)
+  it('puts no item text or token into the report, the text or an error', () => {
+    const env = setup();
+    seedItems(env);
+    pendingRow(env, TOKEN_B, 1, 0);
+
+    const report = good(runPurge(env, itemId('keep')));
+    const failed = runPurge(env, itemId('missing'));
+
+    const printed = `${JSON.stringify(report)}\n${formatPurge(report)}\n${JSON.stringify(failed)}`;
+    expect(printed).not.toContain(MARKER);
+    expect(printed).not.toContain(TOKEN_B);
+  });
+});
+
+// ---- the library surface ----
+
+describe('the package exports', () => {
+  it('exports the command descriptors and their report text as a library, and no purge participant', () => {
+    expect(Object.keys(index).sort()).toEqual([
+      'commands', 'createForgetParticipant', 'forgetParticipant', 'formatPurge', 'formatShow', 'formatStatus',
+      'purgeCommand', 'showCommand', 'statusCommand',
+    ]);
+    expect(Object.keys(index.commands).sort()).toEqual(['purge', 'show', 'status']);
+    for (const [name, descriptor] of Object.entries(index.commands)) {
+      expect(descriptor.name).toBe(name);
+      expect(Object.keys(descriptor).sort()).toEqual(['name', 'parse', 'run']);
+    }
+  });
+
+  it('runs a descriptor through the package index with a boundary parse', () => {
+    const project = createTestProject();
+    const args = index.statusCommand.parse([]);
+
+    expect(args.ok && index.statusCommand.run(project.project, args.value, options)).toEqual(ok({ installed: false }));
+    expect(index.showCommand.parse(['not an id'])).toMatchObject({ ok: false });
+  });
+});

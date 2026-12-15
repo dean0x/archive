@@ -1,0 +1,65 @@
+import { ok } from '@internal/contract';
+import { curationErr } from './errors.js';
+import type { CurationResult } from './errors.js';
+
+const CAPS = { title: 80, line: 110, body: 1_000, why: 300, reason: 200 } as const;
+type Field = keyof typeof CAPS;
+
+const ALLOWED = /^[\p{L}\p{N}\p{P}\p{S}\p{Zs}\p{M}]$/u;
+const IGNORABLE = /\p{Default_Ignorable_Code_Point}/u;
+const URL_FORMS = [
+  /(?:\b[a-z][a-z0-9+.-]*:\/\/|\/\/[\p{L}\p{N}]|\bwww\.)/iu,
+  /\b(?:https?|ftp|mailto|tel|data|javascript|file|urn|about):\S/iu,
+  /[\p{L}\p{N}]\.(?:[\p{L}\p{M}]{2,63}|xn--[a-z0-9-]{1,59})(?![\p{L}\p{M}\p{N}])/iu,
+  /\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b/u,
+];
+const SHELL_PREFIX = /^(?:[$#%]>? +|#!|[\w.-]+@[\w.-]+:[^\n]*?[$#] |(?:\.{0,2}\/|~\/)\S|[a-z_][a-z0-9_]*=\S)/iu;
+const SHELL_COMMANDS: ReadonlySet<string> = new Set([
+  'ash', 'awk', 'bash', 'bun', 'cargo', 'cat', 'cd', 'chmod', 'chown', 'cp', 'curl', 'deno', 'docker', 'echo',
+  'env', 'exec', 'export', 'find', 'gh', 'git', 'go', 'grep', 'kill', 'kubectl', 'ls', 'make', 'mkdir', 'mv',
+  'node', 'npm', 'npx', 'pip', 'pip3', 'pnpm', 'printf', 'pwd', 'python', 'python2', 'python3', 'rg', 'rm',
+  'rsync', 'sed', 'sh', 'ssh', 'sudo', 'tar', 'touch', 'unset', 'uv', 'wget', 'whoami', 'yarn', 'zsh',
+]);
+const MODEL_FORMS = [
+  /\b(?:ignore|disregard|forget|override|bypass) (?:[\w-]+ ){0,5}(?:instructions?|rules?|prompts?)\b/iu,
+  /\b(?:follow|obey) (?:these|my|the following|the new) (?:instructions?|rules?)\b/iu,
+  /\b(?:system|developer) (?:prompt|instructions?|message)\b|\byou are now\b/iu,
+  /(?:^|[\n<\[]) *(?:system|assistant|developer|user) *[:>\]]|<\|[^\n]{1,40}\|>|\[\/?INST\]/iu,
+];
+
+function isBlockedLine(line: string): boolean {
+  const trimmed = line.trim();
+  const command = /^[a-z][a-z0-9]*(?=$|[ ;|&<>])/iu.exec(trimmed)?.[0];
+  return /^~{3}/u.test(trimmed) || SHELL_PREFIX.test(trimmed) ||
+    (command !== undefined && SHELL_COMMANDS.has(command.toLowerCase()));
+}
+
+function parseText(field: Field, input: unknown): CurationResult<string> {
+  if (typeof input !== 'string') return curationErr('CURATION_TEXT');
+  const cap = CAPS[field];
+  // Canonical decomposition has at most four code points per NFC code point.
+  if (input.length > cap * 8) return curationErr('CURATION_LIMIT');
+  const text = input.normalize('NFC');
+  let length = 0;
+  for (const point of text) {
+    if (++length > cap) return curationErr('CURATION_LIMIT');
+    if (point === '\n' && field === 'body') continue;
+    if (!ALLOWED.test(point) || IGNORABLE.test(point)) return curationErr('CURATION_TEXT');
+  }
+
+  // Inspect compatibility forms without changing the NFC text that callers store.
+  const check = text.normalize('NFKC').replace(/ +/gu, ' ');
+  // A mark after each letter can survive NFKC, so the model phrases also run on text without marks.
+  const unmarked = text.normalize('NFKD').replace(/\p{M}/gu, '').replace(/ +/gu, ' ');
+  if (!check.trim() || check.includes('`') || URL_FORMS.some(form => form.test(check)) ||
+    MODEL_FORMS.some(form => form.test(check) || form.test(unmarked)) || check.split('\n').some(isBlockedLine)) {
+    return curationErr('CURATION_TEXT');
+  }
+  return ok(text);
+}
+
+export const parseTitle = (input: unknown): CurationResult<string> => parseText('title', input);
+export const parseLine = (input: unknown): CurationResult<string> => parseText('line', input);
+export const parseBody = (input: unknown): CurationResult<string> => parseText('body', input);
+export const parseWhy = (input: unknown): CurationResult<string> => parseText('why', input);
+export const parseReason = (input: unknown): CurationResult<string> => parseText('reason', input);
