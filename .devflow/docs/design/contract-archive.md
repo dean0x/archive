@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 19
+contract_version: 20
 status: ACTIVE (plan approved; PR 1 in review)
 owner: memory-archive lane (B-9948)
 readers: memory-curation lane (B-9949)
@@ -356,6 +356,7 @@ The founder rule: no manual user step except sign-in.
   4. Write the hook entries (9.2) for the union of the events that the handler lists need.
   5. Register the recall MCP server (9.6).
 - `init` is idempotent. A second run changes nothing and reports `already initialized`. After a partial run (a crash between steps), a new run completes the missing steps; `install.json` is written before the first settings change, so the old values are never lost.
+- `init` makes `.archive/` in one safe step. It builds the folder under the temp name `.archive-tmp-<12 hex digits>` with `project.json`, `.gitignore` and `archive/`. It flushes the files, then renames the folder to `.archive/`. A crash never leaves an empty `.archive/`, or one without a valid `project.json`. The next `init` removes a leftover temp folder only if every part passes the `guardPath` rules. It never follows a link and never touches the folder of another tool.
 - `init` and `uninstall` run one at a time per project: each holds an install lock through an exclusive SQLite transaction, as in 2.5. For git it is `<git common dir>/archive-install.lock`; for non-git it is `<root>/.archive-install.lock`. Both paths depend only on the project, not on the env of the caller, and both are outside the folder that `--purge` deletes, so a waiter and a new `init` always lock the same file. The non-git lock file gets the `guardPath` file rules (regular file, owner, 0600, `O_NOFOLLOW`; its folder is the root, checked by 2.1). `--purge` keeps it; `doctor` names it. The lock file is created after the read-only preflight and before the first write, and it passes `guardPath`. A second run waits at most 2 s, then gives `LOCK_BUSY`. Each step checks its target again at write time (`guardPath`, tracked state, settings bytes); a change since the preflight gives `CONCURRENT_CHANGE`, and the steps already done stay valid for a retry.
 - `uninstall` calls both `uninstall(p)` functions, restores the old values from `install.json`, removes the hook entries and the MCP registration. It keeps `.archive/` unless the user adds `--purge`. `--purge` obeys `guardPath` and never follows a link.
 
@@ -475,6 +476,7 @@ Plan lines 374 and 383 use the word "memory" in prose. Line 374 means the two se
 The change log keeps the earlier names in its released lines. They record old text. Do not change them.
 
 ## Change log
+- v20 (2026-12-15): from the PR 2 install work. `init` makes `.archive/` in one safe step (9.1). It builds the folder under a temp name, flushes it, then renames it. A crash never leaves an empty `.archive/` or one without a valid `project.json`, which 2.2 refuses with `UNTRUSTED_FILE`. No other contract text changes.
 - v19 (2026-12-15): from the resolve round of the PR 1 review. Two participant lines in 9.1a, agreed with memory-curation (Orchestrator go 2026-12-14). A `prepare` that returns `NOT_FOUND` means no data: the cli continues and does not call `complete` for that participant. Any other failed `prepare` stops the forget. A `purge` with no participant data returns ok. A participant that cannot remove its data fails the purge. The adoption marker rule that 2.2, 2.3 and 7.5 already state (commit df2404b): an existing `.archive/` is owned only if it holds this tool's valid `project.json`. Any other `.archive/` is refused with `UNTRUSTED_FILE`. Wall-time wording of the 2 s lock wait (2.5): the bound counts SQLite busy time. Elapsed time is about 2.2 s locally and up to about 3.5 s on the CI macOS runner. No wall-clock cap is promised. New section 13 lists the superseded plan names and their final names. The status line changes from DRAFT to ACTIVE.
 - v18 (2026-12-14): final names, from the package name `@dean0x/archive`: `.archive/`, `archive-anchor`, the anchor sibling prefix `archive-`, `archive-install.lock`, `.archive-install.lock`, `ARCHIVE_PROJECT_ROOT`, `ARCHIVE_INTERNAL` (2, 7, 9, 10). No behavior change.
 - v17 (2026-12-14): purge order: participants `purge`, then `project.json`, then the rest of `.memory/`, all under the three locks (7.5, 9.1a); from a memory-curation question.
