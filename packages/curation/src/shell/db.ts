@@ -318,7 +318,11 @@ function checkSidecar(
   return checked;
 }
 
-/** Guard order: project trust and the curation directory, then the database, -wal, -shm and -journal. */
+/**
+ * Guard order: project trust and the curation directory, then the database, -wal, -shm and -journal.
+ * A creator in another process can make the database and its -journal after the database was read and before
+ * the sidecars were read. So a sidecar with no database makes one more read of the database.
+ */
 function guardStore(
   p: ProjectRef, guard: StoreArchive, mode: 'read' | 'write', deadline: StoreDeadline,
 ): ShellResult<StoreFiles> {
@@ -337,6 +341,11 @@ function guardStore(
     if (suffix === '') db = leaf.value;
     else if (suffix === NAMES.journalSuffix) journal = leaf.value !== undefined;
     else walOrShm = walOrShm || leaf.value !== undefined;
+  }
+  if (db === undefined && (walOrShm || journal)) {
+    const again = checkSidecar(p, guard, mode, join(STORE_DIR, STORE_FILE), deadline);
+    if (!again.ok) return again;
+    db = again.value;
   }
   return ok({ dirExists: true, db, walOrShm, journal });
 }

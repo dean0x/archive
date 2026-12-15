@@ -148,6 +148,43 @@ describe('createStore', () => {
     expect(existsSync(dbPath)).toBe(false);
   });
 
+  it('reports an existing store when a concurrent creator makes the database after the first database read', () => {
+    const { project, curationDir, dbPath } = fresh();
+    mkdirSync(curationDir, { mode: 0o700 });
+    // The other creator adds the database and its journal while this call guards the journal path.
+    const racing = {
+      guardPath: (...args: Parameters<typeof archive.guardPath>): Result<void> => {
+        if (args[1].endsWith('-journal') && !existsSync(dbPath)) {
+          writeFileSync(dbPath, '', { mode: 0o600 });
+          writeFileSync(`${dbPath}-journal`, 'x', { mode: 0o600 });
+        }
+        return archive.guardPath(...args);
+      },
+    };
+
+    expect(createStore(project, { deadline: deadline(), archive: racing }))
+      .toMatchObject({ ok: false, error: { code: 'CURATION_STORE_EXISTS' } });
+    expect(lstatSync(dbPath).size).toBe(0);
+  });
+
+  it('reads the database path once more, and only once, when a sidecar exists and no database does', () => {
+    const { project, curationDir, dbPath } = fresh();
+    mkdirSync(curationDir, { mode: 0o700 });
+    writeFileSync(`${dbPath}-journal`, 'x', { mode: 0o600 });
+    const databaseReads: string[] = [];
+    const recording = {
+      guardPath: (...args: Parameters<typeof archive.guardPath>) => {
+        if (args[1].endsWith(DB)) databaseReads.push(args[1]);
+        return archive.guardPath(...args);
+      },
+    };
+
+    expect(createStore(project, { deadline: deadline(), archive: recording }))
+      .toMatchObject({ ok: false, error: { code: 'CURATION_STORE_FOREIGN' } });
+    expect(databaseReads).toHaveLength(2);
+    expect(existsSync(dbPath)).toBe(false);
+  });
+
   it('guards the project, the curation directory, then the database and each sidecar, in that order', () => {
     const { project, curationDir } = fresh();
     mkdirSync(curationDir, { mode: 0o700 });
