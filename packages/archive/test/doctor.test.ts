@@ -79,6 +79,18 @@ it('reports an untrusted lock.db, state.json and queue folder and a present over
   expect(report()).toMatchObject({ untrusted: [], queue: { backlog: 0, overflow: true } });
 });
 
+it('counts the folders with the temp name of this tool and says when a purge would refuse', () => {
+  expect(report().cleanup).toEqual({ tempFolders: 0, removalRefused: false });
+  mkdirSync(join(p.root, `${NAMES.dataTempPrefix}0123456789ab`), { mode: 0o700 });
+  mkdirSync(join(p.root, `${NAMES.dataTempPrefix}not-ours`), { mode: 0o700 });
+  expect(report().cleanup).toEqual({ tempFolders: 1, removalRefused: false });
+  chmodSync(p.root, 0o770);
+  expect(report().cleanup.removalRefused).toBe(true);
+  chmodSync(p.root, 0o1770);
+  expect(report().cleanup.removalRefused).toBe(false);
+  chmodSync(p.root, 0o700);
+});
+
 it('names the current index file to remove when it fails its guard', () => {
   unwrap(writeFixtureState(p, fixtureState({ index_gen: 3 })));
   writeFileSync(archiveFile('index-3.db'), '', { mode: 0o600 });

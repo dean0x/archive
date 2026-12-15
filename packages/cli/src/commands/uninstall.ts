@@ -1,6 +1,6 @@
 import { checkActiveProject, hookEntries, loadLifecycle, settingsFile } from '@internal/archive';
 import { ok } from '@internal/contract';
-import type { ProjectRef, Result } from '@internal/contract';
+import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
 import { failure, success } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
 
@@ -32,14 +32,32 @@ function purgeParticipants(p: ProjectRef, context: CommandContext): Result<void>
 }
 
 /**
+ * A purge that stopped after the data folder moved leaves no active project. Take the install lock and remove what it
+ * left. The modules were undone before that point, so only the data and the anchor remain. When nothing is left, the
+ * run gives the code of the failed project check.
+ */
+async function finishStoppedPurge(context: CommandContext, code: ErrorCode): Promise<CommandResult> {
+  const loaded = await loadLifecycle();
+  if (!loaded.ok) return failure(loaded.error.code);
+  const lifecycle = loaded.value;
+  const found = lifecycle.findPurgeLeftover(context.cwd);
+  if (!found.ok || (found.value.folders === 0 && !found.value.anchor)) return failure(code);
+  const { root } = found.value;
+  const done = lifecycle.withInstallLock(root, () => lifecycle.finishPurge(root));
+  if (!done.ok) return failure(done.error.code);
+  return done.value ? success('purge finished') : failure(code);
+}
+
+/**
  * `uninstall` (contract 9.1, 7.5): restore the old settings and remove the entries of the modules, under the install
  * lock. With `--purge` it also holds `maint.db` and the main lock, asks every purge participant to remove its data
  * while `project.json` still exists, and only then undoes the modules and removes the data folder. A participant
- * that fails stops the run with its code, and nothing in the data folder or the settings has changed.
+ * that fails stops the run with its code, and nothing in the data folder or the settings has changed. With `--purge`
+ * and no active project, it finishes a purge that stopped after the data folder moved.
  */
 export async function runUninstall(context: CommandContext, options: UninstallOptions): Promise<CommandResult> {
   const project = checkActiveProject(context.cwd);
-  if (!project.ok) return failure(project.error.code);
+  if (!project.ok) return options.purge ? finishStoppedPurge(context, project.error.code) : failure(project.error.code);
   const p = project.value;
   const loaded = await loadLifecycle();
   if (!loaded.ok) return failure(loaded.error.code);

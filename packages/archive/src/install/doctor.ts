@@ -10,13 +10,16 @@ import { sourceRoot } from '../capture/source-root.js';
 import type { RootCache } from '../capture/source-root.js';
 import { listPrivateDir, listSourceDir, statPath } from '../fsx.js';
 import { archivePath, guardPath } from '../guards.js';
+import type { ProjectLocation } from '../guards.js';
 import { lockState } from '../lock.js';
 import { recheckProject } from '../project.js';
 import { readState } from '../store/state.js';
 import { readSource } from '../store/sources.js';
 import { probeFts5 } from './fts5.js';
 import { hookCommand, isNearMatch, resolveHookParts } from './hook-command.js';
+import { checkRemovalFolders } from './purge.js';
 import { listHookCommands, readSettingsFile } from './settings-file.js';
+import { listTempFolders } from './temp-folders.js';
 
 const MAX_ENTRIES = 100_000;
 const OWNED_KEYS = ['autoMemoryEnabled', 'autoDreamEnabled'] as const;
@@ -58,6 +61,12 @@ export interface DoctorReport {
     readonly unresolvable: boolean;
   };
   readonly queue: { readonly backlog: number; readonly overflow: boolean };
+  readonly cleanup: {
+    /** Folders under the project root with the temp name of this tool. `init` removes the ones that pass its checks. */
+    readonly tempFolders: number;
+    /** Other users can write the project folder or the git folder, with no sticky bit. Purge and the `init` cleanup refuse. */
+    readonly removalRefused: boolean;
+  };
   readonly capture: { readonly lastAt: string | null; readonly stale: boolean; readonly uncapturedBytes: number };
   readonly sizes: { readonly archiveBytes: number; readonly indexBytes: number };
 }
@@ -194,6 +203,11 @@ function reportQueue(p: ProjectRef): DoctorReport['queue'] {
   return { backlog: items.length + stray.length, overflow: overflow || claimed };
 }
 
+function reportCleanup(location: ProjectLocation): DoctorReport['cleanup'] {
+  const folders = listTempFolders(location.root);
+  return { tempFolders: folders.ok ? folders.value.length : 0, removalRefused: !checkRemovalFolders(location).ok };
+}
+
 /**
  * Report every item of contract 9.3 and the install state, for a project that passed its checks. The report holds only
  * fixed fields. A finding is a value in the report, not a failure of the call.
@@ -220,6 +234,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     settings: reportSettings(settingsFiles(p, env), env),
     hooks: reportHooks(p, node, 'entry' in options ? options.entry : process.argv[1]),
     queue,
+    cleanup: reportCleanup(active.value),
     capture: {
       lastAt: stateStat.ok && stateStat.value !== undefined ? new Date(Number(stateStat.value.mtimeMs)).toISOString() : null,
       stale: queue.backlog > 0 && !(pid.ok && pid.value === 'alive'),

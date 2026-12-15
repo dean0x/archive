@@ -1,9 +1,9 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES, err, ok, parseProjectId } from '@internal/contract';
 import type { ProjectId, ProjectRef, Result } from '@internal/contract';
-import { atomicWrite, createPrivate, listSourceDir, makePrivateDir, statPath, syncDirectory } from '../fsx.js';
+import { atomicWrite, createPrivate, makePrivateDir, statPath, syncDirectory } from '../fsx.js';
 import { gitOriginUrl, gitTracked } from '../git.js';
 import { checkAdoptable, checkCommonDirFile, guardPath, readProjectId } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
@@ -11,13 +11,11 @@ import { checkActiveProject, resolveInstallProject } from '../project.js';
 import { redactText } from '../redact/engine.js';
 import { readAnchorId } from './preflight.js';
 import type { InitPlan } from './preflight.js';
+import { checkUntracked, listTempFolders, newTempPath } from './temp-folders.js';
 import { removeTree } from './tree.js';
 
 const IGNORE_ALL = '*\n';
 const REMOTE_CAP = 2048;
-const MAX_ROOT_ENTRIES = 100_000;
-// The folders that `init` builds carry this tail. Nothing else under the temp prefix is ours.
-const TEMP_TAIL = /^[0-9a-f]{12}$/;
 const URL_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 
 /** The steps of the data folder, in order. A test seam reports each one after it is done. */
@@ -64,15 +62,17 @@ function projectFile(id: ProjectId, remote: string | null): string {
   return `${JSON.stringify({ schema: 1, project_id: id, created_at: new Date().toISOString(), remote })}\n`;
 }
 
-/** Remove the folders that a crashed `init` left behind. Only a private folder of this tool with our name shape goes. */
-function sweepLeftovers(root: string): void {
-  const names = listSourceDir(root, MAX_ROOT_ENTRIES);
+/**
+ * Remove the folders that a crashed `init` left behind. Only a private folder with our name shape goes, and only when
+ * Git tracks no path in it and no other user can write the folder that holds it. A folder that fails a check stays
+ * whole: the next `init` tries again and never blocks on it. A purge that stopped halfway is finished by
+ * `uninstall --purge`, which also removes the anchor.
+ */
+function sweepLeftovers(location: ProjectLocation): void {
+  const names = listTempFolders(location.root);
   if (!names.ok) return;
   for (const name of names.value) {
-    if (name.startsWith(NAMES.dataTempPrefix) && TEMP_TAIL.test(name.slice(NAMES.dataTempPrefix.length))) {
-      // A folder that fails its checks stays. The next `init` tries again and never blocks on it.
-      removeTree(join(root, name));
-    }
+    if (checkUntracked(location, name).ok) removeTree(join(location.root, name));
   }
 }
 
@@ -104,7 +104,7 @@ function buildDataFolder(
 ): Result<void> {
   const { root } = location;
   const data = join(root, NAMES.dataDir);
-  const temp = join(root, `${NAMES.dataTempPrefix}${randomBytes(6).toString('hex')}`);
+  const temp = newTempPath(root);
   let made = false;
   try {
     mkdirSync(temp, 0o700);
@@ -171,7 +171,7 @@ export function createProject(plan: InitPlan, options: CreateOptions = {}): Resu
   if (!located.ok) return located;
   const location = located.value;
   if (location.root !== plan.root) return err('CONCURRENT_CHANGE');
-  sweepLeftovers(location.root);
+  sweepLeftovers(location);
   const folder = statPath(join(location.root, NAMES.dataDir));
   if (!folder.ok) return err('CONCURRENT_CHANGE');
   const adopting = folder.value !== undefined;

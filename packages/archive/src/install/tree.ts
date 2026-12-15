@@ -1,7 +1,10 @@
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { inspectPrivate, listPrivateDir, removePrivate, removePrivateDir } from '../fsx.js';
+import { inspectPrivate, listPrivateDir, removePrivate, removePrivateDir, statPath } from '../fsx.js';
+
+const OTHERS_WRITE = 0o022n;
+const STICKY = 0o1000n;
 
 const MAX_ENTRIES = 100_000;
 const MAX_DEPTH = 64;
@@ -40,11 +43,33 @@ export function collectTree(root: string): Result<TreeEntries> {
   return err('INPUT_TOO_LARGE');
 }
 
-/** Remove a tree after the whole tree passed the walk. A failed walk removes nothing. */
-export function removeTree(root: string): Result<void> {
+/**
+ * Check a folder in which the tool removes entries by path. A folder that the group or other users can write, with no
+ * sticky bit, lets them rename or replace an entry between the walk and the unlink. Such a folder gives
+ * `UNTRUSTED_FILE`. Every folder inside a walked tree is private (mode 0700), so this check is for the folder that
+ * holds the tree.
+ */
+export function checkRemovalFolder(path: string): Result<void> {
+  const stat = statPath(path);
+  if (!stat.ok) return stat;
+  if (stat.value === undefined) return err('NOT_FOUND');
+  if (!stat.value.isDirectory()) return err('UNTRUSTED_FILE');
+  const swappable = (stat.value.mode & OTHERS_WRITE) !== 0n && (stat.value.mode & STICKY) === 0n;
+  return swappable ? err('UNTRUSTED_FILE') : ok(undefined);
+}
+
+/**
+ * Remove a tree after the whole tree passed the walk. A failed walk, or a holding folder that other users can write,
+ * removes nothing. The file `last` goes after every other file, so a stop in the middle leaves it as the proof of the
+ * tree.
+ */
+export function removeTree(root: string, last?: string): Result<void> {
+  const holder = checkRemovalFolder(dirname(root));
+  if (!holder.ok) return holder;
   const tree = collectTree(root);
   if (!tree.ok) return tree;
-  for (const file of tree.value.files) {
+  const files = [...tree.value.files.filter(file => file !== last), ...tree.value.files.filter(file => file === last)];
+  for (const file of files) {
     const removed = removePrivate(file);
     if (!removed.ok) return removed;
   }
