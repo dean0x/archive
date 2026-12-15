@@ -11,7 +11,13 @@ export { currentCursor, listDeletions, listRecentSessions, listSessions, readEve
 // The public resolver returns an active reference, not the internal location.
 export { checkActiveProject, checkActiveProject as resolveProject, resolveHookProject } from './project.js';
 export { runCaptureWorker } from './capture/launch.js';
-export { doctor, handlers, install, uninstall } from './handlers.js';
+export { handlers } from './handlers.js';
+export { hookEntries } from './install/hook-command.js';
+export { install, uninstall } from './install/install.js';
+export { doctor, loadLifecycle } from './install/launch.js';
+export { preflightInit } from './install/preflight.js';
+export type { InitPlan } from './install/preflight.js';
+export { settingsFile } from './install/settings-file.js';
 export { logHookError } from './errlog.js';
 export { appendFeedback } from './store/feedback.js';
 

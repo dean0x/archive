@@ -12,8 +12,9 @@ import { STATE_PATH, TOMBSTONES_PATH } from '../src/store/paths.js';
 
 const PUBLIC_API = [
   'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'guardPath', 'handlers',
-  'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'logHookError', 'readAnchorSibling', 'readEvents',
-  'removeAnchorSibling', 'resolveCitation', 'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'scanSecrets', 'uninstall', 'writeAnchorSibling',
+  'hookEntries', 'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'logHookError',
+  'preflightInit', 'readAnchorSibling', 'readEvents', 'removeAnchorSibling', 'resolveCitation', 'resolveHookProject',
+  'resolveProject', 'runCaptureWorker', 'scanSecrets', 'settingsFile', 'uninstall', 'writeAnchorSibling',
 ];
 
 const AT = '2026-12-14T00:00:00Z';
@@ -39,13 +40,15 @@ it('returns fixed errors for hostile input at every callable public entry point'
     checkActiveProject: [[proxy], 'BAD_INPUT'],
     checkClaudeDir: [[proxy], 'BAD_INPUT'],
     currentCursor: [[proxy], 'NOT_ACTIVE'],
-    doctor: [[proxy], 'INTERNAL'],
+    doctor: [[proxy], 'NOT_ACTIVE'],
     guardPath: [[p, proxy, 'read'], 'BAD_INPUT'],
-    install: [[proxy], 'INTERNAL'],
+    hookEntries: [[proxy], 'BAD_INPUT'],
+    install: [[proxy], 'NOT_ACTIVE'],
     listDeletions: [[p, proxy], 'BAD_INPUT'],
     listRecentSessions: [[p, proxy], 'BAD_INPUT'],
     listSessions: [[p, proxy], 'BAD_INPUT'],
     logHookError: [[p, proxy, NAMES.archiveDir], 'BAD_INPUT'],
+    preflightInit: [[proxy], 'BAD_INPUT'],
     readAnchorSibling: [[p, proxy], 'BAD_INPUT'],
     readEvents: [[p, sid(1), proxy], 'BAD_INPUT'],
     removeAnchorSibling: [[p, proxy], 'BAD_INPUT'],
@@ -54,14 +57,18 @@ it('returns fixed errors for hostile input at every callable public entry point'
     resolveProject: [[proxy], 'BAD_INPUT'],
     runCaptureWorker: [[proxy], 'BAD_INPUT'],
     scanSecrets: [[proxy], 'BAD_INPUT'],
-    uninstall: [[proxy], 'INTERNAL'],
+    uninstall: [[proxy], 'NOT_ACTIVE'],
     writeAnchorSibling: [[p, 'archive-fixture', proxy], 'BAD_INPUT'],
-  } satisfies Record<Exclude<keyof typeof archive, 'handlers'>, [unknown[], ErrorCode]>;
+  } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'settingsFile'>, [unknown[], ErrorCode]>;
 
-  const { handlers, ...api } = archive;
+  const { handlers, loadLifecycle, settingsFile, ...api } = archive;
   expect(Object.keys(cases).sort()).toEqual(Object.keys(api).sort());
   // The one hook handler is the capture handler. Its behavior is in handlers.test.ts.
   expect(handlers).toHaveLength(1);
+  // The settings writer and the lifecycle loader take no hostile value of their own: the writer takes a checked
+  // project, and the loader takes no argument. Their behavior is in settings-file.test.ts and install.test.ts.
+  expect(Object.keys(settingsFile).sort()).toEqual(['merge', 'remove']);
+  expect(await loadLifecycle()).toMatchObject({ ok: true });
   for (const name of Object.keys(cases) as (keyof typeof cases)[]) {
     const [args, code] = cases[name];
     const result: unknown = await Reflect.apply(api[name], undefined, args);

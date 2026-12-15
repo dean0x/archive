@@ -143,14 +143,6 @@ it('gives CONCURRENT_CHANGE when the .claude folder turns into a link before the
   expect(readdirSync(join(p.root, 'moved'))).toEqual([]);
 });
 
-it('gives CONCURRENT_CHANGE when the caller saw other bytes than the file holds now', () => {
-  plant('{"a":1}');
-  expect(mergeSettings(p, { keys: KEYS }, { expect: Buffer.from('{"a":2}') })).toEqual(err('CONCURRENT_CHANGE'));
-  expect(mergeSettings(p, { keys: KEYS }, { expect: null })).toEqual(err('CONCURRENT_CHANGE'));
-  expect(onDisk()).toBe('{"a":1}');
-  expect(unwrap(mergeSettings(p, { keys: KEYS }, { expect: Buffer.from('{"a":1}') })).changed).toBe(true);
-});
-
 it('restores old values, deletes absent keys and removes only the exact hook entries', () => {
   const near = { type: 'command', command: `${stop.command} --extra`, timeout: 5 };
   const mine = { type: 'command', command: stop.command, timeout: 5 };

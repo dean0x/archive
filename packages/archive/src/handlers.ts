@@ -1,5 +1,5 @@
 import { NAMES, err } from '@internal/contract';
-import type { Checkout, Doctor, HookHandler, Install, ProjectRef, Result, Uninstall } from '@internal/contract';
+import type { Checkout, HookHandler, ProjectRef, Result } from '@internal/contract';
 import { deriveCheckout, enqueue } from './capture/queue.js';
 import { workerPidState } from './capture/pid.js';
 import { spawnWorker } from './capture/spawn.js';
@@ -47,8 +47,3 @@ export function createCaptureHandler(deps: CaptureDependencies): HookHandler {
 export const handlers: readonly HookHandler[] = Object.freeze([
   createCaptureHandler({ env: process.env, entry: process.argv[1] }),
 ]);
-
-// The CLI does not expose these actions until the lifecycle commands exist.
-export const install: Install = () => err('INTERNAL');
-export const uninstall: Uninstall = () => err('INTERNAL');
-export const doctor: Doctor = () => err('INTERNAL');

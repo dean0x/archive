@@ -43,8 +43,6 @@ export interface SettingsRemoval {
 }
 
 export interface SettingsOptions {
-  /** The bytes that the caller saw before. A different file gives `CONCURRENT_CHANGE`. `null` means no file. */
-  readonly expect?: Buffer | null;
   /** A test seam, injected only. It runs between the parse and the pre-rename check. */
   readonly afterParse?: () => void;
 }
@@ -204,7 +202,6 @@ function apply(p: ProjectRef, change: Change, options: SettingsOptions | undefin
   if (!active.ok) return active;
   const read = readSettings(p.root);
   if (!read.ok) return read;
-  if (options?.expect !== undefined && !sameBytes(options.expect, read.value.bytes)) return err('CONCURRENT_CHANGE');
   const next = pending(read.value, change);
   if (!next.ok) return next;
   if (!next.value.changed) return ok({ changed: false, bytes: read.value.bytes });
@@ -271,4 +268,12 @@ export function listHookCommands(settings: Readonly<Json>, event: string): reado
     }
   }
   return commands;
+}
+
+/** Parse one settings file of any scope, with no folder check. A missing file gives `undefined`. `doctor` reads these. */
+export function readSettingsFile(path: string): Result<Readonly<Json> | undefined> {
+  const file = readUserFile(path, MAX_BYTES);
+  if (!file.ok) return file.error.code === 'INPUT_TOO_LARGE' ? err('SETTINGS_UNPARSABLE') : file;
+  if (file.value === undefined) return ok(undefined);
+  return decode(file.value.bytes);
 }
