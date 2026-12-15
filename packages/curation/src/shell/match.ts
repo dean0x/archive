@@ -9,7 +9,7 @@ import { parseItemId } from '../core/schema.js';
 import { closeStore, deadlineIn, openStoreReadOnly, withTx } from './db.js';
 import type { ReadTx, StoreDeadline } from './db.js';
 import type { ArchivePort } from './ports.js';
-import type { StagePort } from './purge-tx.js';
+import type { StagePort } from './ports.js';
 import { damaged, text } from './rows.js';
 
 export interface MatchDeps {

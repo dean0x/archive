@@ -1,36 +1,16 @@
-import { join } from 'node:path';
-import { NAMES, err, ok, parseSessionId } from '@internal/contract';
-import type { ProjectRef, SessionId } from '@internal/contract';
+import { err, ok, parseSessionId } from '@internal/contract';
+import type { SessionId } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { MAX_PENDING_ROWS, skillPathOf, sourceIdsText } from '../core/purge.js';
+import { ITEM_STATES } from '../core/rules.js';
 import { parseItemId } from '../core/schema.js';
-import { STORE_FILE, deadlineIn, withTx } from './db.js';
-import type { ReadTx, Store, StoreDeadline, WriteTx } from './db.js';
-import { inspectLeaf } from './fsguard.js';
-import type { ArchivePort } from './ports.js';
+import { deadlineIn, withTx } from './db.js';
+import type { ReadTx, Store, WriteTx } from './db.js';
+import type { ArchivePort, StagePort } from './ports.js';
 import { damaged, flag, text } from './rows.js';
-import { readIdentity } from './store.js';
-import type { StoreIdentity } from './store.js';
-
-/** A staged file is a private copy of text outside the database, such as a skill that is about to be published. */
-export interface StageText {
-  readonly itemId: string;
-  readonly text: string;
-}
-
-/** The hook point for staged files. PR 1 has none: the default port reports an empty set. */
-export interface StagePort {
-  /** Remove every orphan stage file under the path guards. Ok only when no stage file remains. */
-  cleanup(p: ProjectRef): ShellResult<void>;
-  /** The text of each guarded stage file, with the item that it belongs to. */
-  readText(p: ProjectRef): ShellResult<readonly StageText[]>;
-}
-
-export const noStages: StagePort = Object.freeze({
-  cleanup: () => ok(undefined),
-  readText: () => ok([]),
-});
+import { guardedWrite, purgeWrite, readIdentity, settleDebt, writeOp } from './store.js';
+import type { StoreIdentity, WriteGuard } from './store.js';
 
 /** What the purge and the debt steps need from their caller. */
 export interface PurgeEnv {
@@ -61,21 +41,6 @@ export interface PurgeOptions {
    * and the rows of any other token whose sessions are all purged.
    */
   readonly token?: string;
-}
-
-const JOURNAL_PATH = join(NAMES.dataDir, NAMES.curationDir, `${STORE_FILE}${NAMES.journalSuffix}`);
-
-/**
- * A purge transaction. It checks the project identity only: an authorized purge runs while the identity
- * is disabled or at another generation. The revision rises with the first change.
- */
-export function purgeWrite<T>(
-  store: Store, deadline: StoreDeadline, run: (tx: WriteTx, identity: StoreIdentity) => ShellResult<T>,
-): ShellResult<T> {
-  return withTx(store, { mode: 'write', deadline }, tx => {
-    const identity = readIdentity(tx, store);
-    return identity.ok ? run(tx, identity.value) : identity;
-  });
 }
 
 export function readPendingRows(tx: ReadTx): ShellResult<readonly PendingRow[]> {
@@ -134,8 +99,9 @@ function matchingItemIds(tx: WriteTx, scope: readonly SessionId[], named: readon
  */
 function noteAndRemoveItem(tx: WriteTx, identity: StoreIdentity, itemId: string, nowMs: number): ShellResult<number> {
   const stored = tx.get('SELECT state FROM items WHERE id = ?', itemId);
-  tx.run(`INSERT INTO ops (at_ms, op, item_id, from_state, to_state, revision) VALUES (?, 'purge', ?, ?, NULL, ?)`,
-    nowMs, itemId, stored === undefined ? null : text(stored, 'state') ?? null, identity.revision + 1);
+  const fromState = stored === undefined ? undefined : ITEM_STATES.find(known => known === stored.state);
+  if (stored !== undefined && fromState === undefined) return damaged();
+  writeOp(tx, nowMs, identity.revision + 1, { op: 'purge', itemId, fromState });
   if (stored === undefined) return ok(0);
   let notices = 0;
   if (stored.state === 'promoted') {
@@ -253,7 +219,12 @@ export function purgeSessions(
   return settled.ok ? purged : settled;
 }
 
-/** Explicit item purge: the item and all its copies. It runs when the identity is disabled. */
+/**
+ * Explicit item purge: the item and all its copies. It runs through the guarded writer with the purge
+ * allowance, so it runs when the identity is disabled. The generation that the guard checks is the one
+ * that the call reads first: a reinstall between the read and the write makes the purge stale, and the
+ * caller retries.
+ */
 export function purgeItems(store: Store, env: PurgeEnv, itemIds: readonly unknown[]): ShellResult<PurgeReport> {
   const named: string[] = [];
   for (const value of itemIds) {
@@ -263,7 +234,11 @@ export function purgeItems(store: Store, env: PurgeEnv, itemIds: readonly unknow
   }
   if (named.length === 0) return err('BAD_INPUT');
   const nowMs = env.now();
-  const purged = purgeWrite(store, deadlineIn(env.busyMs), (tx, identity) => {
+  const deadline = deadlineIn(env.busyMs);
+  const current = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
+  if (!current.ok) return current;
+  const guard: WriteGuard = { generation: current.value.generation, allowDisabled: true };
+  const purged = guardedWrite(store, { deadline, guard }, (tx, identity) => {
     const report = purgeCopies(tx, identity, { sessions: [], itemIds: named }, nowMs);
     if (!report.ok) return report;
     const { items, history, graveyard } = report.value;
@@ -274,29 +249,11 @@ export function purgeItems(store: Store, env: PurgeEnv, itemIds: readonly unknow
   return settled.ok ? purged : settled;
 }
 
-function journalGone(store: Store, env: PurgeEnv): ShellResult<boolean> {
-  const guarded = env.archive.guardPath(store.project, JOURNAL_PATH, 'write');
-  if (!guarded.ok) return guarded;
-  const leaf = inspectLeaf(join(store.project.root, JOURNAL_PATH), 'file');
-  return leaf.ok ? ok(leaf.value === undefined) : leaf;
-}
 
 /**
- * Clear purge debt after the commit, once no `-journal` file remains next to the database and the guarded
- * stage cleanup succeeded. Until then the debt stays and the status is `purge incomplete`. Any caller that
- * meets debt can call it again: it is safe to repeat.
+ * Settle purge debt with the stage port and the busy wait of the caller. The writers of the store run the
+ * same step with the ports that the store keeps, so any caller that meets debt can repeat it.
  */
 export function settlePurgeDebt(store: Store, env: PurgeEnv): ShellResult<{ readonly settled: boolean }> {
-  const deadline = deadlineIn(env.busyMs);
-  const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
-  if (!state.ok) return state;
-  if (!state.value.purgeDebt) return ok({ settled: false });
-  const gone = journalGone(store, env);
-  if (!gone.ok || !gone.value) return curationErr('CURATION_PURGE_INCOMPLETE');
-  if (!env.stages.cleanup(store.project).ok) return curationErr('CURATION_PURGE_INCOMPLETE');
-  const cleared = purgeWrite(store, deadline, tx => {
-    tx.run('UPDATE identity SET debt = 0 WHERE id = 1');
-    return ok(undefined);
-  });
-  return cleared.ok ? ok({ settled: true }) : cleared;
+  return settleDebt(store, deadlineIn(env.busyMs), env);
 }

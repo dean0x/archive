@@ -10,12 +10,12 @@ import { closeStore, deadlineIn, openStore, openStoreReadOnly, withTx } from './
 import type { Store, StoreDeadline, WriteTx } from './db.js';
 import { matchCopies } from './match.js';
 import type { MatchDeps } from './match.js';
-import { archive } from './ports.js';
-import type { ArchivePort } from './ports.js';
-import { noStages, purgeSessions, purgeWrite, readPendingRows, settlePurgeDebt } from './purge-tx.js';
-import type { PendingRow, PurgeEnv, StagePort } from './purge-tx.js';
+import { archive, noStages } from './ports.js';
+import type { ArchivePort, StagePort } from './ports.js';
+import { purgeSessions, readPendingRows, settlePurgeDebt } from './purge-tx.js';
+import type { PendingRow, PurgeEnv } from './purge-tx.js';
 import { damaged, int } from './rows.js';
-import { commitBuiltPlan, loadItems, readClaim, readIdentity } from './store.js';
+import { commitBuiltPlan, loadItems, purgeWrite, readClaim, readIdentity } from './store.js';
 import type { ClaimInfo, CommitPlan, ItemWrite, OpRecord, StoredItem, WriteGuard } from './store.js';
 
 /**
@@ -347,11 +347,11 @@ export interface ForgetOptions {
  * and changes no file. An absent store is `NOT_FOUND`.
  */
 export function withStore<T>(
-  p: ProjectRef, access: Pick<PurgeEnv, 'archive' | 'busyMs'>, run: (store: Store) => ShellResult<T>,
+  p: ProjectRef, access: Pick<PurgeEnv, 'archive' | 'busyMs' | 'stages'>, run: (store: Store) => ShellResult<T>,
   mode: 'read' | 'write' = 'write',
 ): ShellResult<T> {
   const open = mode === 'read' ? openStoreReadOnly : openStore;
-  const opened = open(p, { deadline: deadlineIn(access.busyMs), archive: access.archive });
+  const opened = open(p, { deadline: deadlineIn(access.busyMs), archive: access.archive, stages: access.stages });
   if (!opened.ok) return opened;
   try {
     return run(opened.value);

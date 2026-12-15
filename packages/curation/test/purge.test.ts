@@ -21,7 +21,8 @@ import { forgetParticipant } from '../src/index.js';
 import { completeForget, createForgetParticipant, drainDeletions, failClosedChildren, prepareForget } from '../src/shell/purge.js';
 import type { ChildControl, ForgetOptions, PurgeArchive, PurgeDeps } from '../src/shell/purge.js';
 import { purgeItems, purgeSessions, settlePurgeDebt } from '../src/shell/purge-tx.js';
-import type { PurgeEnv, StagePort, StageText } from '../src/shell/purge-tx.js';
+import type { StagePort, StageText } from '../src/shell/ports.js';
+import type { PurgeEnv } from '../src/shell/purge-tx.js';
 import { commitPlan, readActiveIndex, readSnapshot, verifyGuard } from '../src/shell/store.js';
 import type { ClaimInfo, CommitPlan, ItemWrite } from '../src/shell/store.js';
 import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
@@ -295,6 +296,37 @@ describe('the delete transaction', () => {
     expect(good(readSnapshot(env.store, { deadline: limit })).identity.purgeDebt).toBe(true);
     expect(good(settlePurgeDebt(env.store, envOf({ stages })))).toEqual({ settled: true });
     expect(good(readSnapshot(env.store, { deadline: limit })).identity.purgeDebt).toBe(false);
+  });
+
+  function setDebt(env: Env): void {
+    raw(env, db => { db.prepare('UPDATE identity SET debt = 1 WHERE id = 1').run(); });
+  }
+
+  const debtOf = (env: Env): boolean => good(readSnapshot(env.store, { deadline: limit })).identity.purgeDebt;
+
+  // TP-101
+  it('clears purge debt before a normal writer proceeds when no journal file remains', () => {
+    const env = setup();
+    setDebt(env);
+
+    expect(commitPlan(env.store, { nowMs: T0 + 20, guard: { generation: 1 }, ops: [{ op: 'curate' }] }, limit))
+      .toMatchObject({ ok: true });
+    expect(debtOf(env)).toBe(false);
+
+    setDebt(env);
+    claimAt(env, T0 + 30);
+    expect(debtOf(env)).toBe(false);
+  });
+
+  // TP-101
+  it('keeps purge debt and still runs the writer when the settle step fails', () => {
+    const env = setup();
+    setDebt(env);
+    writeFileSync(`${env.dbPath}-journal`, Buffer.alloc(512), { mode: 0o600 });
+
+    expect(commitPlan(env.store, { nowMs: T0 + 20, guard: { generation: 1 }, ops: [{ op: 'curate' }] }, limit))
+      .toMatchObject({ ok: true });
+    expect(debtOf(env)).toBe(true);
   });
 
   // TP-102

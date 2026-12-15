@@ -1,4 +1,5 @@
-import { err, ok, parseSessionId } from '@internal/contract';
+import { join } from 'node:path';
+import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, ProjectId, SessionId } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
@@ -10,9 +11,10 @@ import {
 import type { ItemCounts, ItemSource, ItemState, RuleItem } from '../core/rules.js';
 import { ITEM_TYPES, MAX_DELTA_CITATIONS, parseItemId } from '../core/schema.js';
 import type { ItemId, ItemType } from '../core/schema.js';
-import { withTx } from './db.js';
+import { STORE_FILE, withTx } from './db.js';
+import { inspectLeaf } from './fsguard.js';
 import { damaged, flag, int, optionalInt, optionalText, text } from './rows.js';
-import type { Param, ReadTx, Row, Store, StoreDeadline, WriteTx } from './db.js';
+import type { Param, ReadTx, Row, Store, StoreDeadline, StorePorts, WriteTx } from './db.js';
 
 /** The identity row of a store. `revision` rises once for each changing write transaction. */
 export interface StoreIdentity {
@@ -522,6 +524,49 @@ export function verifyGuard(store: Store, guard: WriteGuard, deadline: StoreDead
   return withTx(store, { mode: 'read', deadline }, tx => checkGuard(tx, store, guard));
 }
 
+const JOURNAL_PATH = join(NAMES.dataDir, NAMES.curationDir, `${STORE_FILE}${NAMES.journalSuffix}`);
+
+/**
+ * A purge transaction. It checks the project identity only: an authorized purge runs while the identity
+ * is disabled or at another generation. The revision rises with the first change.
+ */
+export function purgeWrite<T>(
+  store: Store, deadline: StoreDeadline, run: (tx: WriteTx, identity: StoreIdentity) => ShellResult<T>,
+): ShellResult<T> {
+  return withTx(store, { mode: 'write', deadline }, tx => {
+    const identity = readIdentity(tx, store);
+    return identity.ok ? run(tx, identity.value) : identity;
+  });
+}
+
+function journalGone(store: Store, ports: StorePorts): ShellResult<boolean> {
+  const guarded = ports.archive.guardPath(store.project, JOURNAL_PATH, 'write');
+  if (!guarded.ok) return guarded;
+  const leaf = inspectLeaf(join(store.project.root, JOURNAL_PATH), 'file');
+  return leaf.ok ? ok(leaf.value === undefined) : leaf;
+}
+
+/**
+ * Clear purge debt after the commit, once no `-journal` file remains next to the database and the guarded
+ * stage cleanup succeeded. Until then the debt stays and the status is `purge incomplete`. Any caller that
+ * meets debt can call it again: it is safe to repeat. The ports default to the ones that the store keeps.
+ */
+export function settleDebt(
+  store: Store, deadline: StoreDeadline, ports: StorePorts = store,
+): ShellResult<{ readonly settled: boolean }> {
+  const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
+  if (!state.ok) return state;
+  if (!state.value.purgeDebt) return ok({ settled: false });
+  const gone = journalGone(store, ports);
+  if (!gone.ok || !gone.value) return curationErr('CURATION_PURGE_INCOMPLETE');
+  if (!ports.stages.cleanup(store.project).ok) return curationErr('CURATION_PURGE_INCOMPLETE');
+  const cleared = purgeWrite(store, deadline, tx => {
+    tx.run('UPDATE identity SET debt = 0 WHERE id = 1');
+    return ok(undefined);
+  });
+  return cleared.ok ? ok({ settled: true }) : cleared;
+}
+
 export interface GuardedWriteOptions {
   readonly deadline: StoreDeadline;
   readonly guard: WriteGuard;
@@ -538,6 +583,9 @@ export interface GuardedWriteOptions {
 export function guardedWrite<T>(
   store: Store, options: GuardedWriteOptions, run: (tx: WriteTx, identity: StoreIdentity) => ShellResult<T>,
 ): ShellResult<T> {
+  // A writer that meets purge debt retries the journal check and the stage cleanup before it proceeds.
+  // A failed settle keeps the debt and the writer goes on. The settle runs before BEGIN, never inside it.
+  if (store.mode === 'write') settleDebt(store, options.deadline);
   return withTx(store, { mode: 'write', deadline: options.deadline, revision: options.revision ?? 'raise' }, tx => {
     const checked = checkGuard(tx, store, options.guard);
     return checked.ok ? run(tx, checked.value) : checked;
@@ -758,11 +806,23 @@ function applyBudget(tx: WriteTx, plan: CommitPlan): void {
   }
 }
 
+/** The one writer of operation rows. A row holds identifiers and states only, never text. */
+export function writeOp(
+  tx: WriteTx, nowMs: number, revision: number,
+  record: {
+    readonly op: string;
+    readonly itemId?: string | undefined;
+    readonly fromState?: string | undefined;
+    readonly toState?: string | undefined;
+  },
+): void {
+  const { op, itemId, fromState, toState } = record;
+  tx.run('INSERT INTO ops (at_ms, op, item_id, from_state, to_state, revision) VALUES (?, ?, ?, ?, ?, ?)',
+    nowMs, op, itemId ?? null, fromState ?? null, toState ?? null, revision);
+}
+
 function applyOps(tx: WriteTx, plan: CommitPlan, revision: number): void {
-  for (const { op, itemId, fromState, toState } of plan.ops ?? []) {
-    tx.run('INSERT INTO ops (at_ms, op, item_id, from_state, to_state, revision) VALUES (?, ?, ?, ?, ?, ?)',
-      plan.nowMs, op, itemId ?? null, fromState ?? null, toState ?? null, revision);
-  }
+  for (const record of plan.ops ?? []) writeOp(tx, plan.nowMs, revision, record);
 }
 
 /** The body of the planner. The caller holds the writer transaction and has passed the guard. */

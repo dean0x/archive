@@ -11,11 +11,12 @@ import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
 import { deadlineIn, withTx } from './db.js';
 import type { Store } from './db.js';
-import { archive } from './ports.js';
+import { archive, noStages } from './ports.js';
+import type { StagePort } from './ports.js';
 import { DEFAULT_BUSY_MS, resumeRecorded, withStore } from './purge.js';
 import type { FinishArchive } from './purge.js';
-import { noStages, purgeItems, readPendingRows } from './purge-tx.js';
-import type { PendingRow, StagePort } from './purge-tx.js';
+import { purgeItems, readPendingRows } from './purge-tx.js';
+import type { PendingRow } from './purge-tx.js';
 import {
   countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked, readStateCounts,
 } from './store.js';
@@ -206,7 +207,7 @@ function purgeItem(store: Store, itemId: ItemId, deps: CommandDeps): ShellResult
 }
 
 /**
- * Purge one item and every copy of it through the common planner path, with one text-free operation row.
+ * Purge one item and every copy of it through the guarded writer, with one text-free operation row.
  * It runs when the identity is disabled and keeps a promoted-skill notice. An unknown item is `NOT_FOUND`
  * and changes nothing. After a successful purge it finishes any forget whose success is recorded; a forget
  * without a recorded success keeps its block, and the report names the retry. A failed cleanup after the

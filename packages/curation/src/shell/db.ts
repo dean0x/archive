@@ -11,8 +11,8 @@ import {
   createEmptyFile, inspectLeaf, makeDirectory, newFileMatches, openFileIdentities, readLeadingBytes, sameFile,
   withUmask,
 } from './fsguard.js';
-import { archive } from './ports.js';
-import type { ArchivePort } from './ports.js';
+import { archive, noStages } from './ports.js';
+import type { ArchivePort, StagePort } from './ports.js';
 
 /** The one journal mode of the store. A new store sets it; every later open verifies it. */
 export const JOURNAL_MODE = 'delete';
@@ -231,9 +231,17 @@ export interface StoreOptions {
   readonly deadline: StoreDeadline;
   /** The archive guard. Tests can script it; production uses the bound public export. */
   readonly archive?: StoreArchive;
+  /** The stage files that a writer cleans up when it settles purge debt. The default has none. */
+  readonly stages?: StagePort;
 }
 
-export interface Store {
+/** The ports that a store keeps for the purge-debt settle step of every writer. */
+export interface StorePorts {
+  readonly archive: StoreArchive;
+  readonly stages: StagePort;
+}
+
+export interface Store extends StorePorts {
   readonly mode: 'read' | 'write';
   readonly project: ProjectRef;
   readonly path: string;
@@ -398,14 +406,18 @@ function applySafetyPragmas(db: DatabaseSync): ShellResult<void> {
   }
 }
 
-function register(p: ProjectRef, path: string, mode: 'read' | 'write', db: DatabaseSync): Store {
-  const store: Store = Object.freeze({ mode, project: p, path });
+function portsOf(options: StoreOptions): StorePorts {
+  return { archive: options.archive ?? archive, stages: options.stages ?? noStages };
+}
+
+function register(p: ProjectRef, path: string, mode: 'read' | 'write', db: DatabaseSync, ports: StorePorts): Store {
+  const store: Store = Object.freeze({ mode, project: p, path, ...ports });
   handles.set(store, { db, open: true });
   return store;
 }
 
-function initialize(p: ProjectRef, path: string, expected: BigIntStats, deadline: StoreDeadline): ShellResult<Store> {
-  const connected = connect(path, expected, false, deadline);
+function initialize(p: ProjectRef, path: string, expected: BigIntStats, options: StoreOptions): ShellResult<Store> {
+  const connected = connect(path, expected, false, options.deadline);
   if (!connected.ok) return connected;
   const db = connected.value;
   let begun = false;
@@ -437,7 +449,7 @@ function initialize(p: ProjectRef, path: string, expected: BigIntStats, deadline
       discard(db);
       return pragmas;
     }
-    return ok(register(p, path, 'write', db));
+    return ok(register(p, path, 'write', db, portsOf(options)));
   } catch (cause) {
     if (begun) {
       try { db.exec('ROLLBACK'); } catch { /* closing the connection rolls back */ }
@@ -467,7 +479,7 @@ export function createStore(p: ProjectRef, options: StoreOptions): ShellResult<S
     const path = join(p.root, STORE_DIR, STORE_FILE);
     const created = createEmptyFile(path);
     if (!created.ok) return created.error.code === 'CONCURRENT_CHANGE' ? curationErr('CURATION_STORE_EXISTS') : created;
-    return initialize(p, path, created.value, options.deadline);
+    return initialize(p, path, created.value, options);
   });
 }
 
@@ -493,7 +505,7 @@ function openExisting(p: ProjectRef, options: StoreOptions, mode: 'read' | 'writ
       discard(reader.value);
       return verified;
     }
-    if (mode === 'read') return settle(p, path, 'read', reader.value);
+    if (mode === 'read') return settle(p, path, 'read', reader.value, options);
     discard(reader.value);
     const writer = connect(path, files.value.db, false, options.deadline);
     if (!writer.ok) return writer;
@@ -502,17 +514,19 @@ function openExisting(p: ProjectRef, options: StoreOptions, mode: 'read' | 'writ
       discard(writer.value);
       return again;
     }
-    return settle(p, path, 'write', writer.value);
+    return settle(p, path, 'write', writer.value, options);
   });
 }
 
-function settle(p: ProjectRef, path: string, mode: 'read' | 'write', db: DatabaseSync): ShellResult<Store> {
+function settle(
+  p: ProjectRef, path: string, mode: 'read' | 'write', db: DatabaseSync, options: StoreOptions,
+): ShellResult<Store> {
   const pragmas = applySafetyPragmas(db);
   if (!pragmas.ok) {
     discard(db);
     return pragmas;
   }
-  return ok(register(p, path, mode, db));
+  return ok(register(p, path, mode, db, portsOf(options)));
 }
 
 /** Open an existing store for reading and writing after the schema, version, identity and mode checks. */
