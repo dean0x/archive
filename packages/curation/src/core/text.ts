@@ -49,8 +49,10 @@ function parseText(field: Field, input: unknown): CurationResult<string> {
 
   // Inspect compatibility forms without changing the NFC text that callers store.
   const check = text.normalize('NFKC').replace(/ +/gu, ' ');
+  // A mark after each letter can survive NFKC, so the model phrases also run on text without marks.
+  const unmarked = text.normalize('NFKD').replace(/\p{M}/gu, '').replace(/ +/gu, ' ');
   if (!check.trim() || check.includes('`') || URL_FORMS.some(form => form.test(check)) ||
-    MODEL_FORMS.some(form => form.test(check)) || check.split('\n').some(isBlockedLine)) {
+    MODEL_FORMS.some(form => form.test(check) || form.test(unmarked)) || check.split('\n').some(isBlockedLine)) {
     return curationErr('CURATION_TEXT');
   }
   return ok(text);
