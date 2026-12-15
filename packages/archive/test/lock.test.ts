@@ -1,4 +1,4 @@
-import fs, { closeSync, existsSync, fstatSync, openSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -145,6 +145,8 @@ it('stops an open waiter with NOT_ACTIVE when the holder purges the data folder 
   expect(result).toEqual(err('NOT_ACTIVE'));
   expect(ran).toBe(false);
   expect(unwrap(checkActiveProject(root)).projectId).not.toBe(p.projectId);
+  // The stopped waiter wrote nothing into the new project.
+  expect(readdirSync(join(root, NAMES.dataDir, NAMES.archiveDir))).toEqual([]);
 });
 
 const hostLists = process.platform === 'darwin' || process.platform === 'linux';

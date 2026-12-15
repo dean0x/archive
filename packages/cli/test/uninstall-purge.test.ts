@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject } from '@internal/archive';
@@ -6,17 +6,13 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { spawnReadyChild } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
-import { withLock } from '../../archive/src/lock.js';
-import { checkActiveProject as checkSourceProject } from '../../archive/src/project.js';
 import { runInit } from '../src/commands/init.js';
 import { runUninstall } from '../src/commands/uninstall.js';
 import { registry } from '../src/registry.js';
 import type { Registration } from '../src/registry.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
-const lockChild = fileURLToPath(new URL('../../../tests/helpers/lock-child.ts', import.meta.url));
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
@@ -67,7 +63,7 @@ it('calls the purge step of every participant first, while project.json still ex
   expect(existsSync(join(root, NAMES.gitDir, NAMES.anchor))).toBe(false);
 });
 
-it('continues the purge when a participant has no data and returns ok', async () => {
+it('goes on to the next participant after the archive step returns ok, in a project with no Git', async () => {
   const calls: Call[] = [];
   const empty = participant(NAMES.curationDir, calls, () => ok(undefined));
   const { root, context } = await initialized(false, [empty]);
@@ -116,24 +112,4 @@ it('does not call a participant for an uninstall without --purge', async () => {
   expect(run).toEqual({ exitCode: 0, stdout: ['uninstalled'], stderr: [] });
   expect(calls).toEqual([]);
   expect(existsSync(join(root, NAMES.dataDir, NAMES.project))).toBe(true);
-});
-
-it('stops a worker that waits on the main lock across a purge and a new init, with NOT_ACTIVE and no write', async () => {
-  const { root } = await initialized(false);
-  // The waiter is a worker of its own. It uses the source module of the lock, so its project is checked by the same module.
-  const p = unwrap(checkSourceProject(root));
-  const oldId = p.projectId;
-  const signal = join(root, 'waiter-ready-fixture');
-  const holder = spawnReadyChild(process.execPath, ['--disable-warning=ExperimentalWarning', lockChild, 'purge-then-init'], 'acquired\n', root);
-  expect(await holder.ready).toBe(true);
-  let ran = false;
-  const result = withLock(p, 2_000, 2_000, () => { ran = true; return ok(true); }, {
-    beforeBegin: () => writeFileSync(signal, ''),
-  });
-  expect(await holder.exit).toBe(0);
-  expect(result).toEqual(err('NOT_ACTIVE'));
-  expect(ran).toBe(false);
-  const next = unwrap(checkActiveProject(root));
-  expect(next.projectId).not.toBe(oldId);
-  expect(readdirSync(join(root, NAMES.dataDir, NAMES.archiveDir))).toEqual([]);
 });
