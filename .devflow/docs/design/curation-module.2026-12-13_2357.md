@@ -521,3 +521,13 @@ Archive contract v18 (22f6e48 on feat/archive-foundation) sets the final names. 
 - The published package is `@dean0x/archive` with the command `archive` (D-561). Workspace packages stay `@internal/*`.
 - Code takes these names from `NAMES` in `@internal/contract` and writes no literals.
 - README: curation adds a "## Curation API" section after "## Archive API" in Step 8. The archive owns the other README sections.
+
+## Lane notes (2026-12-15)
+
+These notes record lane decisions from the PR 1 gates (Harden, Evaluate). They change no requirement.
+
+- **fsguard.ts.** Every curation path first passes the archive `guardPath`. `src/shell/fsguard.ts` then adds the leaf kind, the device and inode identity, no-follow descriptor opens and the descriptor check after the SQLite open. Its owner, mode and link-count check repeats an archive check, because the archive keeps `inspectPrivate` internal. Harden judged the local file justified. Follow-up: a public archive export of these file helpers can replace most of `fsguard.ts`.
+- **applyUserMutation.** The store keeps one user-mutation entry, because Step 5 serializes competing item mutations under the writer lock. The pin, unpin, retire, accept and restore commands stay in PR 2 (Step 12).
+- **Status review lines.** `status` already prints the D-563 last review time and review flag. PR 2 adds the "items changed by the last review" line.
+- **Purge through the guarded writer.** Explicit item purge runs through `guardedWrite` with `allowDisabled`. It checks the current generation, so a reinstall during the purge gives a stale refusal and a retry.
+- **Purge debt in every writer.** `guardedWrite` settles purge debt before it begins. A failed settle keeps the debt, the writer proceeds and `status` reports `purge incomplete` (amendment J-1).
