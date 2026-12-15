@@ -100,10 +100,68 @@ function hashKey(key: Buffer, name: string, lineNumber: number, bytes: Buffer): 
   return `h:${hmac.update(bytes).digest('hex').slice(0, KEY_CHARS)}`;
 }
 
+interface Walk {
+  /** The end of the last line that the walk took or skipped. */
+  readonly offset: number;
+  readonly oversize: number;
+  readonly complete: boolean;
+}
+
+/**
+ * Split the bytes from `first` to `size` into complete lines and visit each one with its index from `first`. A line
+ * over the line cap is skipped and counted. The walk stops before a line that the visitor refuses, or once it passed
+ * `maxBytes`. It never holds more than one line, and never more than the line cap of it.
+ */
+function walkLines(
+  fd: number, first: number, size: number, maxBytes: number, visit: (bytes: Buffer, index: number) => Result<boolean>,
+): Result<Walk> {
+  const block = Buffer.allocUnsafe(BLOCK_BYTES);
+  let parts: Buffer[] = [];
+  let used = 0;
+  let skipping = false;
+  let passed = 0;
+  let oversize = 0;
+  let offset = first;
+  // The block loop is bounded by the file size at open. A line that grows later is left for the next run.
+  for (let position = first; position < size; position += BLOCK_BYTES) {
+    const length = Math.min(BLOCK_BYTES, size - position);
+    if (readSync(fd, block, 0, length, position) !== length) return err('CONCURRENT_CHANGE');
+    const chunk = block.subarray(0, length);
+    for (let start = 0; start < length;) {
+      const newline = chunk.indexOf(LF, start);
+      const stop = newline === -1 ? length : newline;
+      if (!skipping && used + (stop - start) > MAX_LINE_BYTES) {
+        skipping = true;
+        parts = [];
+        used = 0;
+      } else if (!skipping) {
+        // The block buffer is reused, so the piece is copied.
+        parts.push(Buffer.from(chunk.subarray(start, stop)));
+        used += stop - start;
+      }
+      if (newline === -1) break;
+      start = newline + 1;
+      if (skipping) {
+        oversize += 1;
+        skipping = false;
+      } else {
+        const taken = visit(Buffer.concat(parts, used), passed);
+        if (!taken.ok) return taken;
+        if (!taken.value) return ok({ offset, oversize, complete: false });
+      }
+      parts = [];
+      used = 0;
+      passed += 1;
+      offset = position + start;
+      if (offset - first >= maxBytes) return ok({ offset, oversize, complete: false });
+    }
+  }
+  return ok({ offset, oversize, complete: true });
+}
+
 /**
  * Read the complete lines of a source file from its stored offset, or from the start if the file changed.
  * `begin` runs once, before the first line, and says whether the run started over: its visitor then takes the lines.
- * The reader never holds more than one line, and never more than the line cap of it.
  */
 export function readSourceLines(
   path: string, options: ReadOptions, begin: (rescanned: boolean) => Result<LineVisitor>,
@@ -118,67 +176,16 @@ export function readSourceLines(
     const first = rescan.value || previous === undefined ? 0 : previous.offset;
     const visitor = begin(rescan.value);
     if (!visitor.ok) return visitor;
-
-    const block = Buffer.allocUnsafe(BLOCK_BYTES);
-    let parts: Buffer[] = [];
-    let used = 0;
-    let skipping = false;
-    let passed = 0;
-    let oversize = 0;
-    let offset = first;
-    let complete = true;
     let base: Result<number> | undefined;
-    // The block loop is bounded by the file size at open. A line that grows later is left for the next run.
-    scan: for (let position = first; position < size; position += BLOCK_BYTES) {
-      const length = Math.min(BLOCK_BYTES, size - position);
-      if (readSync(fd, block, 0, length, position) !== length) return err('CONCURRENT_CHANGE');
-      const chunk = block.subarray(0, length);
-      for (let start = 0; start < length;) {
-        const newline = chunk.indexOf(LF, start);
-        const stop = newline === -1 ? length : newline;
-        if (!skipping) {
-          if (used + (stop - start) > MAX_LINE_BYTES) {
-            skipping = true;
-            parts = [];
-            used = 0;
-          } else {
-            // The block buffer is reused, so the piece is copied.
-            parts.push(Buffer.from(chunk.subarray(start, stop)));
-            used += stop - start;
-          }
-        }
-        if (newline === -1) break;
-        start = newline + 1;
-        if (skipping) {
-          oversize += 1;
-          skipping = false;
-        } else {
-          const bytes = Buffer.concat(parts, used);
-          const index = passed;
-          const line: SourceLine = {
-            bytes,
-            hashKey: () => {
-              base ??= countLines(fd, first);
-              return base.ok ? ok(hashKey(key, name, base.value + index + 1, bytes)) : base;
-            },
-          };
-          const taken = visitor.value(line);
-          if (!taken.ok) return taken;
-          if (!taken.value) {
-            complete = false;
-            break scan;
-          }
-        }
-        parts = [];
-        used = 0;
-        passed += 1;
-        offset = position + start;
-        if (offset - first >= maxBytes) {
-          complete = false;
-          break scan;
-        }
-      }
-    }
+    const walk = walkLines(fd, first, size, maxBytes, (bytes, index) => visitor.value({
+      bytes,
+      hashKey: () => {
+        base ??= countLines(fd, first);
+        return base.ok ? ok(hashKey(key, name, base.value + index + 1, bytes)) : base;
+      },
+    }));
+    if (!walk.ok) return walk;
+    const { offset, oversize, complete } = walk.value;
 
     const head = headFingerprint(fd, key, offset);
     if (!head.ok) return head;
