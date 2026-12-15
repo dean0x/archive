@@ -397,6 +397,21 @@ describe('the purge command', () => {
     expect(JSON.stringify(rows(env, 'SELECT * FROM ops'))).not.toContain(MARKER);
   });
 
+  it('records one operation row for an item that only has a graveyard copy, and removes the copy', () => {
+    const env = setup();
+    seedItems(env);
+    commit(env, { items: [{ kind: 'bury', itemId: itemId('keep'), reason: `Reason ${MARKER}` }] });
+
+    const report = good(runPurge(env, itemId('keep')));
+
+    expect(report.removed).toEqual({ items: 0, history: 0, graveyard: 1, notices: 0 });
+    expect(count(env, 'graveyard')).toBe(0);
+    expect(rows(env, `SELECT op, item_id, from_state, to_state FROM ops WHERE op = 'purge'`)).toEqual([
+      { op: 'purge', item_id: itemId('keep'), from_state: null, to_state: null },
+    ]);
+    expect(JSON.stringify(rows(env, 'SELECT * FROM ops'))).not.toContain(MARKER);
+  });
+
   it('keeps a promoted-skill notice with the skill path, and never touches the skill file', () => {
     const env = setup();
     seedItems(env);

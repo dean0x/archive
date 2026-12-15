@@ -176,6 +176,20 @@ describe('show report', () => {
   });
 });
 
+describe('stored times outside the date range', () => {
+  // A safe integer above 8.64e15 passes the store checks but is not a valid date.
+  const FAR = 9_000_000_000_000_000;
+
+  it('prints the number of a time that has no date, and never throws', () => {
+    const status = formatStatus(buildStatus(input({ review: { lastReviewMs: FAR, due: false } })));
+    const show = formatShow(buildShow(stored({ createdAtMs: FAR, lastUsedAtMs: FAR }), { total: 0, shown: [] }));
+
+    expect(status).toContain(`last review: ${FAR}`);
+    expect(show).toContain(`created: ${FAR}`);
+    expect(show).toContain(`last used: ${FAR}`);
+  });
+});
+
 describe('purge report', () => {
   const removed = { items: 1, history: 2, graveyard: 0, notices: 1 };
 

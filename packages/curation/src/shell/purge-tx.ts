@@ -127,9 +127,15 @@ function matchingItemIds(tx: WriteTx, scope: readonly SessionId[], named: readon
   return ok([...ids].sort());
 }
 
-/** Remove a promoted item. Only a notice stays: the skill path and the source ids. The skill file is never touched. */
+/**
+ * Record one text-free purge operation for the item, then remove the item. A promoted item keeps a notice:
+ * the skill path and the source ids. The skill file is never touched. An item with only history or graveyard
+ * copies records its operation too; a purge that removes nothing rolls back with it.
+ */
 function noteAndRemoveItem(tx: WriteTx, identity: StoreIdentity, itemId: string, nowMs: number): ShellResult<number> {
   const stored = tx.get('SELECT state FROM items WHERE id = ?', itemId);
+  tx.run(`INSERT INTO ops (at_ms, op, item_id, from_state, to_state, revision) VALUES (?, 'purge', ?, ?, NULL, ?)`,
+    nowMs, itemId, stored === undefined ? null : text(stored, 'state') ?? null, identity.revision + 1);
   if (stored === undefined) return ok(0);
   let notices = 0;
   if (stored.state === 'promoted') {
@@ -140,8 +146,6 @@ function noteAndRemoveItem(tx: WriteTx, identity: StoreIdentity, itemId: string,
       itemId, skillPathOf(slug), sourceIdsText(sessions.value), nowMs);
     notices = 1;
   }
-  tx.run(`INSERT INTO ops (at_ms, op, item_id, from_state, to_state, revision) VALUES (?, 'purge', ?, ?, NULL, ?)`,
-    nowMs, itemId, text(stored, 'state') ?? null, identity.revision + 1);
   tx.run('DELETE FROM promotion_intents WHERE item_id = ?', itemId);
   tx.run('DELETE FROM items WHERE id = ?', itemId);
   return ok(notices);

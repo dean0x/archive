@@ -129,6 +129,13 @@ export function forgetLines(pending: PendingForgets): readonly string[] {
   return lines;
 }
 
+/** A stored time as ISO text. A time outside the date range prints as its number, so formatting never throws. */
+function isoOrNever(ms: number | null, never: string): string {
+  if (ms === null) return never;
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? String(ms) : date.toISOString();
+}
+
 /** The terminal text of a status report. A category with no entry prints no line. */
 export function formatStatus(report: StatusReport): string {
   if (!report.installed) return 'curation: not installed';
@@ -152,7 +159,7 @@ export function formatStatus(report: StatusReport): string {
     }
   }
   const { lastReviewMs, due } = report.review;
-  lines.push(`last review: ${lastReviewMs === null ? 'never' : new Date(lastReviewMs).toISOString()}`);
+  lines.push(`last review: ${isoOrNever(lastReviewMs, 'never')}`);
   lines.push(`review due: ${due ? 'yes' : 'no'}`);
   return lines.join('\n');
 }
@@ -231,8 +238,6 @@ export function buildShow(item: StoredItemInput, citations: Listing<CitationView
     moreCitations: citations.total - citations.shown.length,
   });
 }
-
-const isoOrNever = (ms: number | null, never: string): string => (ms === null ? never : new Date(ms).toISOString());
 
 function sourceText(source: SourceView): string {
   switch (source.status) {

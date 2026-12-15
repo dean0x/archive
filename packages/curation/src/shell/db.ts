@@ -252,15 +252,24 @@ function busyMs(deadline: StoreDeadline): number {
   return Number.isFinite(remaining) ? Math.min(MAX_BUSY_MS, Math.max(0, Math.floor(remaining))) : 0;
 }
 
+// SQLite result codes. An extended code holds its primary code in the low byte.
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED = 6;
+const SQLITE_CORRUPT = 11;
+const SQLITE_CONSTRAINT = 19;
+const SQLITE_NOTADB = 26;
+// A hot rollback journal that a read-only connection cannot recover.
+const SQLITE_READONLY_ROLLBACK = 776;
+const PRIMARY_CODE_MASK = 0xff;
+
 function sqliteFailure(cause: unknown): ShellResult<never> {
   const code = typeof cause === 'object' && cause !== null && 'errcode' in cause && typeof cause.errcode === 'number'
     ? cause.errcode : undefined;
-  // 776 is SQLITE_READONLY_ROLLBACK: a hot rollback journal that a read-only connection cannot recover.
-  if (code === 776) return curationErr('CURATION_STORE_JOURNAL');
-  switch (code === undefined ? undefined : code & 0xff) {
-    case 5: case 6: return err('LOCK_BUSY');
-    case 19: return curationErr('CURATION_SCHEMA');
-    case 11: case 26: return curationErr('CURATION_STORE_FOREIGN');
+  if (code === SQLITE_READONLY_ROLLBACK) return curationErr('CURATION_STORE_JOURNAL');
+  switch (code === undefined ? undefined : code & PRIMARY_CODE_MASK) {
+    case SQLITE_BUSY: case SQLITE_LOCKED: return err('LOCK_BUSY');
+    case SQLITE_CONSTRAINT: return curationErr('CURATION_SCHEMA');
+    case SQLITE_CORRUPT: case SQLITE_NOTADB: return curationErr('CURATION_STORE_FOREIGN');
     default: return err('IO_ERROR');
   }
 }

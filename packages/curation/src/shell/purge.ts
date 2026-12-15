@@ -152,6 +152,7 @@ export function finishToken(store: Store, deps: FinishDeps, token: string, sessi
  */
 export function completeForget(store: Store, deps: PurgeDeps, token: unknown, outcome: unknown): ShellResult<void> {
   if (!isToken(token) || !isOutcome(outcome)) return err('BAD_INPUT');
+  // A writer that meets purge debt retries the cleanup first. Open debt stays in the store and in the status.
   settlePurgeDebt(store, deps);
   if (!outcome.ok) {
     const known = withTx(store, { mode: 'read', deadline: deadlineIn(deps.busyMs) }, tx => {
@@ -272,6 +273,7 @@ function retentionPlan(
  * batch failure. Run it again to continue.
  */
 export function drainDeletions(store: Store, deps: PurgeDeps): ShellResult<DrainReport> {
+  // A writer that meets purge debt retries the cleanup first. Open debt shows in the report as `purgeDebt`.
   settlePurgeDebt(store, deps);
   const first = readDrainState(store, deps);
   if (!first.ok) return first;
