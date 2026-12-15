@@ -166,6 +166,7 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
   let conflicts = 0;
   let wrote = false;
   for (let batches = 0; batches < MAX_BATCHES; batches += 1) {
+    // The pid file is a hint. A failed touch costs at most one extra worker, which the lock makes safe.
     touchWorkerPid(p, options.pid);
     const parsed = await parseSession({
       p, sessionId, sources: request.sources, head: request.head, endedAt: request.endedAt, runner: context.runner,
@@ -255,71 +256,91 @@ function removeEntries(context: Context, names: readonly string[]): Result<void>
   return removed.ok ? ok(undefined) : removed;
 }
 
+interface Chunk {
+  readonly entries: readonly { readonly name: string; readonly item: QueueItem }[];
+  /** Stray names and items that do not parse. Each is logged and leaves the queue. */
+  readonly dropped: readonly string[];
+}
+
+/** Read the items of one chunk. An untrusted item stops the drain before anything leaves the queue. */
+function readChunk(context: Context, stray: readonly string[], names: readonly string[]): Result<Chunk> {
+  const { p, tally } = context;
+  const dropped: string[] = [];
+  for (const name of stray) {
+    logCode(p, 'BAD_INPUT');
+    tally.invalid += 1;
+    dropped.push(name);
+  }
+  const entries: { name: string; item: QueueItem }[] = [];
+  for (const name of names) {
+    const read = readQueueItem(p, name);
+    if (read.ok) {
+      entries.push({ name, item: read.value });
+    } else if (read.error.code === 'UNTRUSTED_FILE') {
+      return read;
+    } else if (read.error.code !== 'NOT_FOUND') {
+      logCode(p, read.error.code);
+      tally.invalid += 1;
+      dropped.push(name);
+    }
+  }
+  return ok({ entries, dropped });
+}
+
+type Settled = { readonly remove: readonly string[] } | { readonly fatal: ErrorCode };
+
+/** Count the outcome of one group and name the items that leave the queue. A fatal outcome stops the drain. */
+function settleGroup(context: Context, group: Group, outcome: Outcome): Settled {
+  const { p, tally } = context;
+  switch (outcome.kind) {
+    case 'done':
+      tally.done += group.names.length;
+      if (group.items.some(item => item.event === 'SessionStart')) {
+        context.catchUpDue = true;
+        context.backfillDue = true;
+      }
+      return { remove: group.names };
+    case 'tombstoned':
+      tally.tombstoned += group.names.length;
+      return { remove: group.names };
+    case 'invalid':
+      logCode(p, outcome.code, group.sessionId);
+      tally.invalid += group.names.length;
+      return { remove: group.names };
+    case 'retry': {
+      logCode(p, outcome.code, group.sessionId);
+      // A busy lock may be free next round. Any other failure would repeat.
+      const target = outcome.code === 'LOCK_BUSY' || outcome.code === 'CONCURRENT_CHANGE' ? context.later : context.stuck;
+      for (const name of group.names) target.add(name);
+      return { remove: [] };
+    }
+    case 'fatal':
+      logCode(p, outcome.code, group.sessionId);
+      return { fatal: outcome.code };
+    default: {
+      const unreachable: never = outcome;
+      return unreachable;
+    }
+  }
+}
+
 async function drainQueue(context: Context): Promise<Result<void>> {
-  const { p } = context;
   for (let chunk = 0; chunk < MAX_CHUNKS; chunk += 1) {
-    const listing = listQueue(p, context.bound);
+    const listing = listQueue(context.p, context.bound);
     if (!listing.ok) return listing.error.code === 'NOT_FOUND' ? ok(undefined) : listing;
-    const names = listing.value.items.filter(name => !context.stuck.has(name) && !context.later.has(name)).slice(0, CHUNK_ITEMS);
-    if (names.length === 0 && listing.value.stray.length === 0) return ok(undefined);
-
-    const removable: string[] = [];
-    for (const name of listing.value.stray) {
-      logCode(p, 'BAD_INPUT');
-      context.tally.invalid += 1;
-      removable.push(name);
-    }
-    const entries: { name: string; item: QueueItem }[] = [];
-    for (const name of names) {
-      const read = readQueueItem(p, name);
-      if (read.ok) {
-        entries.push({ name, item: read.value });
-      } else if (read.error.code === 'UNTRUSTED_FILE') {
-        return read;
-      } else if (read.error.code !== 'NOT_FOUND') {
-        logCode(p, read.error.code);
-        context.tally.invalid += 1;
-        removable.push(name);
+    const { items, stray } = listing.value;
+    const names = items.filter(name => !context.stuck.has(name) && !context.later.has(name)).slice(0, CHUNK_ITEMS);
+    if (names.length === 0 && stray.length === 0) return ok(undefined);
+    const read = readChunk(context, stray, names);
+    if (!read.ok) return read;
+    const removable = [...read.value.dropped];
+    for (const group of groupItems(read.value.entries)) {
+      const settled = settleGroup(context, group, await processGroup(context, group));
+      if ('fatal' in settled) {
+        const kept = removeEntries(context, removable);
+        return kept.ok ? err(settled.fatal) : kept;
       }
-    }
-
-    for (const group of groupItems(entries)) {
-      const outcome = await processGroup(context, group);
-      switch (outcome.kind) {
-        case 'done':
-          context.tally.done += group.names.length;
-          removable.push(...group.names);
-          if (group.items.some(item => item.event === 'SessionStart')) {
-            context.catchUpDue = true;
-            context.backfillDue = true;
-          }
-          break;
-        case 'tombstoned':
-          context.tally.tombstoned += group.names.length;
-          removable.push(...group.names);
-          break;
-        case 'invalid':
-          logCode(p, outcome.code, group.sessionId);
-          context.tally.invalid += group.names.length;
-          removable.push(...group.names);
-          break;
-        case 'retry': {
-          logCode(p, outcome.code, group.sessionId);
-          // A busy lock may be free next round. Any other failure would repeat.
-          const target = outcome.code === 'LOCK_BUSY' || outcome.code === 'CONCURRENT_CHANGE' ? context.later : context.stuck;
-          for (const name of group.names) target.add(name);
-          break;
-        }
-        case 'fatal': {
-          logCode(p, outcome.code, group.sessionId);
-          const kept = removeEntries(context, removable);
-          return kept.ok ? err(outcome.code) : kept;
-        }
-        default: {
-          const unreachable: never = outcome;
-          return unreachable;
-        }
-      }
+      removable.push(...settled.remove);
     }
     const removed = removeEntries(context, removable);
     if (!removed.ok) return removed;
