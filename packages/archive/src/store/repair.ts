@@ -186,8 +186,32 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
     published = highest;
   }
 
+  const headers = repairHeaders(p, live, published, deadline, progress);
+  if (!headers.ok) return headers;
+  const index: IndexCatchUp = indexError === null
+    ? catchUpIndex(p, headers.value.current, deadline, indexer)
+    : { complete: true, indexError };
+  return ok({
+    purged: purge.value.purged, repaired: headers.value.repaired, damaged: purge.value.untrusted + headers.value.damaged,
+    complete: complete && headers.value.complete && index.complete, indexError: index.indexError,
+  });
+}
+
+interface HeaderRepair {
+  /** Every live header after the repair, in scan order. */
+  readonly current: readonly SessionHeader[];
+  readonly repaired: number;
+  readonly damaged: number;
+  readonly complete: boolean;
+}
+
+/** Give a header to valid lines above `event_count`. Each fix takes the next `capture_seq` above `published`. */
+function repairHeaders(
+  p: ProjectRef, live: readonly SessionHeader[], start: number, deadline: Deadline, progress: Progress,
+): Result<HeaderRepair> {
+  let published = start;
   let repaired = 0;
-  let damaged = purge.value.untrusted;
+  let damaged = 0;
   let repairing = true;
   const current: SessionHeader[] = [];
   for (const header of live) {
@@ -204,7 +228,6 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
     }
     if (!timeLeft(deadline).ok) {
       repairing = false;
-      complete = false;
       current.push(header);
       continue;
     }
@@ -223,26 +246,21 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
     repaired += 1;
     current.push(fixed);
   }
+  return ok({ current, repaired, damaged, complete: repairing });
+}
 
-  if (indexError === null) {
-    for (const header of current) {
-      if (header.event_count === 0) continue;
-      if (!timeLeft(deadline).ok) {
-        complete = false;
-        break;
-      }
-      const indexed = runIndexer(() => indexer.indexSession(p, header, deadline));
-      if (!indexed.ok) {
-        indexError = indexed.error.code;
-        break;
-      }
-      if (!indexed.value.complete) {
-        complete = false;
-        break;
-      }
-    }
+type IndexCatchUp = { readonly complete: boolean; readonly indexError: ErrorCode | null };
+
+/** Step 7 for every header with events. It stops at the deadline, at an index run that is not done, or at a failure. */
+function catchUpIndex(p: ProjectRef, headers: readonly SessionHeader[], deadline: Deadline, indexer: Indexer): IndexCatchUp {
+  for (const header of headers) {
+    if (header.event_count === 0) continue;
+    if (!timeLeft(deadline).ok) return { complete: false, indexError: null };
+    const indexed = runIndexer(() => indexer.indexSession(p, header, deadline));
+    if (!indexed.ok) return { complete: true, indexError: indexed.error.code };
+    if (!indexed.value.complete) return { complete: false, indexError: null };
   }
-  return ok({ purged: purge.value.purged, repaired, damaged, complete, indexError });
+  return { complete: true, indexError: null };
 }
 
 /**
