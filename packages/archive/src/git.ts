@@ -102,3 +102,16 @@ export function gitIgnored(root: string, relativePath: string): Result<boolean> 
   if (git.value.status === 0) return ok(true);
   return git.value.status === 1 ? ok(false) : err('IO_ERROR');
 }
+
+const MAX_REMOTE_BYTES = 2048;
+
+/** The `origin` URL as Git stores it, or null when none is set or the value is not plain text of a fit size. */
+export function gitOriginUrl(root: string): Result<string | null> {
+  const git = runGit(root, ['config', '--get', 'remote.origin.url']);
+  if (!git.ok) return git;
+  if (git.value.status === 1) return ok(null);
+  if (git.value.status !== 0) return err('IO_ERROR');
+  const text = git.value.stdout.toString('utf8');
+  const url = text.endsWith('\n') ? text.slice(0, -1) : text;
+  return ok(url.length === 0 || Buffer.byteLength(url) > MAX_REMOTE_BYTES || CONTROL.test(url) ? null : url);
+}
