@@ -14,6 +14,7 @@ const DIR_MODE = 0o700;
 const NO_FOLLOW = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const INVALID_PATH = /[\u0000-\u001f\u007f]/;
 const MAX_OPEN_FILES = 4_096;
+const MAX_DESCRIPTOR = 0x7fffffff;
 const MAX_PAUSE_MS = 50;
 
 export type LeafKind = 'file' | 'directory';
@@ -129,24 +130,37 @@ export function withUmask<T>(mask: number, fn: () => T): T {
   }
 }
 
-/** Regular files that this process holds open. Node does not expose the SQLite descriptor. */
-export function openFileIdentities(): Result<ReadonlyMap<number, BigIntStats>> {
-  if (process.platform !== 'darwin' && process.platform !== 'linux') return err('IO_ERROR');
-  const path = process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd';
-  const ids: number[] = [];
+export type DescriptorLister = (path: string) => readonly string[];
+
+/**
+ * List names only: a listing that stats each entry fails with EBADF while other processes list the same directory.
+ * The listing reads all names before the count check. Its cost is bounded by the descriptor limit of the process.
+ */
+function descriptorIds(path: string, list: DescriptorLister): Result<readonly number[]> {
+  let names: readonly string[];
   try {
-    // Names only: a listing that stats each entry fails with EBADF while other processes list the same directory.
-    const names = readdirSync(path);
-    if (names.length > MAX_OPEN_FILES) return err('IO_ERROR');
-    for (const name of names) {
-      if (!/^\d{1,10}$/.test(name)) return err('IO_ERROR');
-      ids.push(Number(name));
-    }
+    names = list(path);
   } catch {
     return err('IO_ERROR');
   }
+  if (names.length > MAX_OPEN_FILES) return err('IO_ERROR');
+  const ids: number[] = [];
+  for (const name of names) {
+    if (!/^\d{1,10}$/.test(name)) return err('IO_ERROR');
+    const fd = Number(name);
+    if (fd > MAX_DESCRIPTOR) return err('IO_ERROR');
+    ids.push(fd);
+  }
+  return ok(ids);
+}
+
+/** Regular files that this process holds open. Node does not expose the SQLite descriptor. */
+export function openFileIdentities(list: DescriptorLister = readdirSync): Result<ReadonlyMap<number, BigIntStats>> {
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return err('IO_ERROR');
+  const ids = descriptorIds(process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd', list);
+  if (!ids.ok) return ids;
   const files = new Map<number, BigIntStats>();
-  for (const fd of ids) {
+  for (const fd of ids.value) {
     try {
       const stat = fstatSync(fd, { bigint: true });
       if (stat.isFile()) files.set(fd, stat);
