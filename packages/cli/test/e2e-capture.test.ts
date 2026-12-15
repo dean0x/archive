@@ -11,8 +11,10 @@ import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
+/** AC-2: a turn shows in `readEvents` within 3 s of its Stop hook. */
+const AC2_READ_LIMIT_MS = 3000;
 const WAIT_STEP_MS = 50;
-const WAIT_STEPS = 60;
+const WAIT_STEPS = AC2_READ_LIMIT_MS / WAIT_STEP_MS;
 
 let p: ProjectRef;
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot(true))); });
@@ -48,7 +50,9 @@ it('captures the session of a Stop hook through the detached worker, and the hoo
   const hook = runHook('Stop', SESSION);
   expect(hook).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
   // The parent has gone. The worker is its own process and finishes the capture by itself.
+  const hookExit = performance.now();
   expect(await waitFor(() => stored(SESSION) === 2)).toBe(true);
+  expect(performance.now() - hookExit).toBeLessThanOrEqual(AC2_READ_LIMIT_MS);
   const page = unwrap(readEvents(p, SESSION, { limit: 100 }));
   expect(page.events.map(event => event.text)).toEqual(['question 1', 'answer 1']);
   expect(await waitFor(() => !existsSync(join(p.root, NAMES.dataDir, NAMES.archiveDir, NAMES.workerPid)))).toBe(true);
