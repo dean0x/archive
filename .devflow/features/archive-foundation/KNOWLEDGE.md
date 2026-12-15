@@ -5,7 +5,7 @@ description: "Use when changing project checks, locks, hook dispatch, redaction 
 category: architecture
 directories: [packages/contract, packages/archive, packages/cli, tests]
 created: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-15
 ---
 
 # Archive foundation
@@ -23,13 +23,14 @@ updated: 2026-12-14
 - **KB-INV-9** Redaction fails closed. A worker failure or a timeout gives the fixed drop marker. The runner never replays that item.
 - **KB-INV-10** `rules.generated.ts` must match the output of `npm run gen:rules` byte for byte. `npm run gen:rules:check` proves it.
 - **KB-INV-11** Other packages import only the package entry points. Do not rename or remove a public export without agreement from the packages that use it.
+- **KB-INV-12** `checkAdoptable` adopts an existing `.archive/` only if it holds this tool's valid `project.json`. An empty folder or the folder of another tool gives `UNTRUSTED_FILE`, and nothing changes. A purge removes the rest of the folder, so it must never reach files that this tool did not write.
 - **KB-AP-1** Do not run runtime tests before `npm run build`. The `exports` map resolves to `dist`, so the tests fail or use old code. `npm run check` needs no build.
-- **KB-AP-2** Do not write a name as a literal in code. `PUBLISHED_PACKAGE_NAME` and `CLI_COMMAND_NAME` live only in `names.ts`. The other working names are placeholders.
+- **KB-AP-2** Do not write a name as a literal in code. Every name lives in `NAMES` in `packages/contract/src/names.ts`. The two published names are the constants `PUBLISHED_PACKAGE_NAME` and `CLI_COMMAND_NAME` in the same file.
 - **KB-AP-3** Do not import `lock.ts` statically in a hook parent or a record reader. It loads sqlite. `store/feedback.ts` uses a dynamic import for this reason.
 - **KB-AP-4** Do not log input, exception text or paths. The error log keeps codes, session ids and seqs only.
 - **KB-AP-5** Do not add a lock to the error log. It can drop a line under a concurrent update. This is deliberate, because the hook must not take the lock.
 - **KB-AP-6** Do not use the payload `cwd` to find the project. Do not copy `cwd` or `transcript_path` into queue items.
-- **KB-AP-7** Do not remove or shorten the `/dev/fd` read retry in `fsx.ts`. Without it, a transient `EBADF` gives an intermittent `IO_ERROR` in place of `LOCK_BUSY`.
+- **KB-AP-7** Do not list `/dev/fd` with a directory read, and do not add a per-entry status call to the scan in `fsx.ts`. That call fails with `EBADF` on macOS, and every lock call then gives `IO_ERROR` in place of `LOCK_BUSY`. The scan lists names only.
 - **KB-AP-8** Do not hand-edit `rules.generated.ts`. Do not write a test secret as one literal string. Build it from fragments.
 - **KB-AP-9** Do not return a partial result when a size cap is hit. Return `INPUT_TOO_LARGE`.
 - **KB-AP-10** Do not treat a staging name as permission to remove a file. The name parser returns the name only.
@@ -111,12 +112,12 @@ The base has no capture handlers and no install commands yet. The archive hook h
 ## Anti-Patterns
 
 - **KB-AP-1** A fresh checkout has no `dist`. The `exports` map resolves to `dist` at runtime, so tests that import a package fail. They can also run old code after a source change. Run `npm run build` first. The lock child fixture and the bundle tests need the built output too.
-- **KB-AP-2** The two published names are single constants. A second literal copy drifts when the name changes. The other working names are placeholders and must be renamed before the first publish. Build paths from `NAMES`, never from string literals.
+- **KB-AP-2** Every name is one constant in `NAMES` in `packages/contract/src/names.ts`. Contract v18 made all names final. The two published names are the constants `PUBLISHED_PACKAGE_NAME` and `CLI_COMMAND_NAME` in the same file. A second literal copy drifts when a name changes. Build paths from `NAMES`, never from string literals.
 - **KB-AP-3** The archive entry point must not load sqlite. A read call, a hook parent or a record reader that imports `lock.ts` loads `node:sqlite`, which slows the hook and breaks KB-INV-5. Defer the import to the moment a write needs the lock.
 - **KB-AP-4** Logs can leak user text. The error log accepts only an object with a known code, an optional parsed session id and an optional seq. Any other input is `BAD_INPUT`.
 - **KB-AP-5** The error log is read, appended in memory, and replaced with an atomic write. Two hooks that write at once can lose one line. A lock would add wait time to every hook. The log has a size cap. When the cap is reached, new lines are dropped. A log with a foreign line returns `IO_ERROR` and is not extended.
 - **KB-AP-6** The payload `cwd` is not trusted. The worker derives paths from validated ids. The parser may return `cwd` and `transcript_path`, but the queue items must not carry them.
-- **KB-AP-7** See Gotchas for the descriptor scan.
+- **KB-AP-7** A directory read of `/dev/fd` runs a status call on each entry, and that call fails with `EBADF` on macOS. The scan must list names only. See Gotchas for the descriptor scan.
 - **KB-AP-8** A test that holds a real secret as one string can trip secret scanners and leak a real value. Fragments keep the source clean. `rules.generated.ts` is output. Change the vendor file or the port script, then run `npm run gen:rules`.
 - **KB-AP-9** A cap that returns a partial result hides data loss. Callers get `INPUT_TOO_LARGE` for a line, a file, a state file, a header scan or a tombstone log that goes over its cap. The caps are constants in the `store` files.
 - **KB-AP-10** `stagingName` makes temp names. A name that matches the staging pattern is not proof that the file is ours. The caller still holds the guards and the lock.
@@ -124,13 +125,14 @@ The base has no capture handlers and no install commands yet. The archive hook h
 ## Gotchas
 
 - **KB-INV-3** The brand is a type. A valid `project.json` alone does not give it. `recheckProject` validates an issued ref. The public `resolveProject` is `checkActiveProject`, and it returns a checked ref. The internal `resolveProject` returns a location.
-- **KB-INV-6 and KB-AP-7** SQLite does not expose its file descriptor. The code lists open descriptors before and after it opens the database. It finds the one new file descriptor that matches the expected file, then compares `fstat` of that descriptor with `lstat` of the path. This catches a lock file that someone replaces. On macOS, reading `/dev/fd` can fail with a transient `EBADF` while descriptors close. `descriptorIds` in `fsx.ts` retries a fixed number of times for `/dev/fd` only, and discards the partial list. `/proc/self/fd` gets one attempt. Before this retry, load made the lock return `IO_ERROR` in place of `LOCK_BUSY`. A macOS-only test case in `tombstones-feedback.test.ts` injects an interrupted descriptor scan.
+- **KB-INV-6 and KB-AP-7** SQLite does not expose its file descriptor. The code lists open descriptors before and after it opens the database. It finds the one new file descriptor that matches the expected file, then compares `fstat` of that descriptor with `lstat` of the path. This catches a lock file that someone replaces. `descriptorIds` in `fsx.ts` lists the names in `/dev/fd` (macOS) or `/proc/self/fd` (Linux) with one `readdirSync` call. It makes no per-entry status call, because a directory read runs `lstat` on each `/dev/fd` entry and that call fails with `EBADF` on macOS. The caller then runs `fstat` on each listed number. It skips a descriptor that closed in between (`NOT_FOUND`). Any other `fstat` fault, a bad name, a listing fault or more than 4,096 names fails closed with `IO_ERROR`. A macOS-only test case in `tombstones-feedback.test.ts` makes a `/dev/fd` directory read fail. It asserts that the lock wait does no directory read.
+- **KB-INV-12** An `init` that creates `.archive/` before it writes `project.json` leaves a folder that the next `init` refuses with `UNTRUSTED_FILE`, because an empty folder has no marker. The `init` code in a later PR must account for a crash between the two steps.
 - **KB-INV-8** `truncateToLastNewline` repairs a log tail. Only a writer under the lock may call it. It stops with `INPUT_TOO_LARGE` when damage is beyond its scan limit. A reader ignores a partial last line.
 - **KB-INV-9** A worker failure is a successful result with `REDACTION_DROP` as its value. Callers that need to know must compare with that marker. A closed runner or a full queue also gives the marker. Call `close()` after the last use. After the worker start limit, each next item gets the marker.
 - **KB-INV-10** The port ignores upstream allowlists and path filters on text rules. It keeps `pkcs12-file` as a path-only rule. `rule-accounting.ts` lists every pinned id once. `redact-rules.test.ts` requires exactly one manual sample per pinned rule, with an expected span. A new gitleaks version means a new PIN, a regenerated table and new samples.
 - **KB-INV-7** `process.exit(0)` runs from several places by design: the recursion guard, the watchdog, the stdout write callback and the `catch`. Do not change one of them to a non-zero exit code. A hook must never block the tool that runs it.
 - The feedback writer scans the whole log for the next id. A large log can reach the hold deadline and return `LOCK_BUSY`. It takes a sample before the lock and compares the file identity inside the hold.
-- Test isolation: `tests/setup/isolate-env.ts` gives each test file a temporary home folder, clears inherited Claude and Git overrides and `ARCHIVE_INTERNAL`, and sets `GIT_CONFIG_NOSYSTEM`. Vitest runs files in isolated forks. A new helper must not rely on the real home folder or the real Git config.
+- Test isolation: `tests/setup/isolate-env.ts` gives each test file a temporary home folder, clears the inherited Claude and Git overrides, `XDG_CONFIG_HOME`, `ARCHIVE_INTERNAL` and `ARCHIVE_PROJECT_ROOT` (one list in `tests/setup/inherited-env.ts`), and sets `GIT_CONFIG_NOSYSTEM`. Vitest runs files in isolated forks. A new helper must not rely on the real home folder or the real Git config.
 - Performance tests are a separate set. Run them with `npm run test:perf`. The redaction bench has a p95 limit in the test file.
 - Multi-file test runs are heavy, because many tests start child processes and worker threads. Run a few named files, not the whole suite, on a shared machine.
 - `tests/helpers/record-fixture.ts` writes headers, state, events and tombstones as separate steps. Use it to test the retry path of the stable read: write a header above `published` or change state between the scan and the second read.
@@ -148,7 +150,7 @@ The base has no capture handlers and no install commands yet. The archive hook h
 - `packages/archive/src/redact/*`, `vendor/gitleaks/*`, `scripts/port-gitleaks.ts` — redaction engine, runner, rule table, vendored rules, port script.
 - `packages/cli/src/bin.ts`, `hook.ts`, `stdin.ts`, `registry.ts`, `build.mjs` — dispatch, hook, input cap, registry, bundle.
 - `tests/import-direction.test.ts` — import direction, sqlite allowlist, hook chunk graph, worker entry.
-- `tests/setup/isolate-env.ts`, `tests/helpers/*`, `tests/consumer-fixture/*` — test isolation, fixtures, consumer check.
+- `tests/setup/isolate-env.ts`, `tests/setup/inherited-env.ts`, `tests/helpers/*`, `tests/consumer-fixture/*` — test isolation, the list of inherited env names and prefixes that the setup clears, fixtures, consumer check.
 - `README.md` — module layout, build and test commands.
 
 ## Related
