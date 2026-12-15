@@ -36,6 +36,16 @@ export function checkRemovalFolders(location: ProjectLocation): Result<void> {
   return location.commonDir === null ? ok(undefined) : checkRemovalFolder(location.commonDir);
 }
 
+/**
+ * Ask whether `purgeData` would accept the project folder and the git folder. It changes no file. `uninstall --purge`
+ * asks this under the install lock before any participant removes data, so a refusal changes nothing. `purgeData`
+ * checks again, because the folders can change between the two calls.
+ */
+export function checkPurgeAllowed(p: ProjectRef): Result<void> {
+  const location = recheckProject(p);
+  return location.ok ? checkRemovalFolders(location.value) : location;
+}
+
 /** The anchor belongs to the project that is gone. A later `init` writes a new one. */
 function removeAnchor(location: ProjectLocation): Result<void> {
   if (location.commonDir === null) return ok(undefined);

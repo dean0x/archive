@@ -49,7 +49,8 @@ async function finishStoppedPurge(context: CommandContext, code: ErrorCode): Pro
 /**
  * `uninstall` (contract 9.1, 7.5): restore the old settings and remove the entries of the modules, under the install
  * lock. It removes the hook commands that `init` recorded and the ones that this process would write. It stops with an
- * error, and changes nothing, when it cannot tell which hook entries it owns. With `--purge` it also holds `maint.db`
+ * error, and changes nothing, when it cannot tell which hook entries it owns. With `--purge` it first checks that the
+ * purge accepts the project folder and the git folder, and changes nothing when it refuses. Then it holds `maint.db`
  * and the main lock, asks every purge participant to remove its data while `project.json` still exists, and only then
  * undoes the modules and removes the data folder. A participant that fails stops the run with its code, and nothing
  * in the data folder or the settings has changed. With `--purge` and no active project, it finishes a purge that
@@ -67,6 +68,9 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
     const hooks = ownedHooks(p, { node: context.node, entry: context.entry });
     if (!hooks.ok) return hooks;
     if (!options.purge) return uninstallModules(p, context, hooks.value);
+    // A folder that the purge refuses must stop the run now, before any lock file, participant or hook changes.
+    const allowed = lifecycle.checkPurgeAllowed(p);
+    if (!allowed.ok) return allowed;
     return lifecycle.withPurgeLocks(p, () => {
       const purged = purgeParticipants(p, context);
       if (!purged.ok) return purged;

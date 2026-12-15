@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject } from '@internal/archive';
@@ -102,6 +102,44 @@ it('gives the code of a participant that fails with a code of its own and leaves
   expect(run.stderr[0]).toMatch(/^UNTRUSTED_FILE: /u);
   expect(readFileSync(join(root, NAMES.claudeDir, NAMES.settingsLocal), 'utf8')).toContain('hook');
   expect(existsSync(join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.install))).toBe(true);
+});
+
+it('refuses a purge in a project folder that the group can write, before any participant or hook change', async () => {
+  const calls: Call[] = [];
+  const stub = participant(NAMES.curationDir, calls, () => ok(undefined));
+  const { root, context } = await initialized(false, [stub]);
+  const settings = join(root, NAMES.claudeDir, NAMES.settingsLocal);
+  const settingsBytes = readFileSync(settings);
+  expect(settingsBytes.toString('utf8')).toContain('hook');
+  chmodSync(root, 0o775);
+  const before = snapshot(root);
+  const run = await runUninstall({ ...context, registry: [archiveRegistration, stub] }, { purge: true });
+  expect(run).toMatchObject({ exitCode: 1, stdout: [], stderr: [expect.stringMatching(/^UNTRUSTED_FILE: [^\n]+$/u)] });
+  // No participant ran. The hook entries, the settings and the data folder are byte-identical.
+  expect(calls).toEqual([]);
+  expect(readFileSync(settings).equals(settingsBytes)).toBe(true);
+  expect(snapshot(root)).toEqual(before);
+  expect(unwrap(checkActiveProject(root)).root).toBe(root);
+  // Once the folder is private again, the same command completes with no manual step.
+  chmodSync(root, 0o700);
+  const again = await runUninstall({ ...context, registry: [archiveRegistration, stub] }, { purge: true });
+  expect(again).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged'] });
+  expect(calls).toHaveLength(1);
+  expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
+});
+
+it('refuses a purge in a git folder that the group can write, before any participant or hook change', async () => {
+  const calls: Call[] = [];
+  const stub = participant(NAMES.curationDir, calls, () => ok(undefined));
+  const { root, context } = await initialized(true, [stub]);
+  const gitDir = join(root, NAMES.gitDir);
+  chmodSync(gitDir, 0o775);
+  const before = snapshot(root);
+  const run = await runUninstall({ ...context, registry: [archiveRegistration, stub] }, { purge: true });
+  expect(run).toMatchObject({ exitCode: 1, stdout: [], stderr: [expect.stringMatching(/^UNTRUSTED_FILE: [^\n]+$/u)] });
+  expect(calls).toEqual([]);
+  expect(snapshot(root)).toEqual(before);
+  expect(existsSync(join(gitDir, NAMES.anchor))).toBe(true);
 });
 
 it('does not call a participant for an uninstall without --purge', async () => {

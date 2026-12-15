@@ -10,7 +10,7 @@ import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { createProject } from '../src/install/data-folder.js';
 import { preflightInit } from '../src/install/preflight.js';
-import { finishPurge, findPurgeLeftover, purgeData } from '../src/install/purge.js';
+import { checkPurgeAllowed, finishPurge, findPurgeLeftover, purgeData } from '../src/install/purge.js';
 import type { PurgePoint } from '../src/install/purge.js';
 
 const crashChild = fileURLToPath(new URL('../../../tests/helpers/install-crash-child.ts', import.meta.url));
@@ -162,6 +162,25 @@ it.each(['770', '707', '777'])('refuses a purge when the project folder has the 
   chmodSync(p.root, 0o700);
   expect(purgeData(p)).toEqual(ok(undefined));
   expect(existsSync(dataPath(p.root))).toBe(false);
+});
+
+it.each([['the project folder', ''], ['the git folder', NAMES.gitDir]])(
+  'checks ahead that a purge refuses when %s can be written by the group, with no change to any file', (_label, folder) => {
+    const p = installed(true);
+    expect(checkPurgeAllowed(p)).toEqual(ok(undefined));
+    chmodSync(join(p.root, folder), 0o770);
+    const before = snapshot(p.root);
+    expect(checkPurgeAllowed(p)).toEqual(err('UNTRUSTED_FILE'));
+    expect(snapshot(p.root)).toEqual(before);
+    chmodSync(join(p.root, folder), 0o700);
+    expect(checkPurgeAllowed(p)).toEqual(ok(undefined));
+  },
+);
+
+it('checks ahead that the project is still the active one', () => {
+  const p = installed(false);
+  writeFileSync(dataPath(p.root, NAMES.project), projectBytes(OTHER_ID), { mode: 0o600 });
+  expect(checkPurgeAllowed(p)).toEqual(err('NOT_ACTIVE'));
 });
 
 it.each(['1777', '1770'])('purges in a writable project folder that has the sticky bit (mode %s)', mode => {
