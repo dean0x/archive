@@ -1,0 +1,496 @@
+---
+type: contract
+title: "Archive contract: what the archive gives to curation"
+contract_version: 19
+status: ACTIVE (plan approved; PR 1 in review)
+owner: memory-archive lane (B-9948)
+readers: memory-curation lane (B-9949)
+created: 2026-12-13
+---
+
+# Archive contract (version: see `contract_version` above)
+
+This file is the shared interface between the packages of the `archive` repo.
+The archive package owns it. The curation package reads it.
+A change to this file increments `contract_version` and gets a line in "Change log" at the end.
+
+Words in this file:
+- **must** is a rule. Code that breaks it is a bug.
+- **source** is the Claude Code transcript (`transcript_path` and its `<session>/subagents/` folder).
+- **archive** is the redacted copy that this package writes. Curation reads only the archive.
+- **record** is the JSONL files and headers of the archive. **index** is the current `index-<gen>.db` (5.4).
+
+## 1. Language and package layout
+
+- TypeScript, ESM, Node 22.22 or later. `engines` is `>=22.22.0`. Reason: Node 22.15.0 has `node:sqlite` but no FTS5; 22.22.3, 24.8.0, 25.9.0 and 26.14.0 have FTS5 (probes, 2026-12-13).
+- The SQLite engine is the built-in `node:sqlite`. No native module. `init` and `doctor` probe FTS5 in `:memory:` and report `FTS5_MISSING` if it is absent.
+- One npm workspace, four packages:
+  - `packages/contract`: types, schemas, parse functions, id helpers, the error code list (12). No I/O.
+  - `packages/archive`: capture, redaction, record, index, recall engine, the MCP server, the settings helper (9.2), the guards (2.4), and the read API (5).
+  - `packages/curation`: the curation module (owned by the curation lane).
+  - `packages/cli`: the one bin. It depends on archive and curation, and composes `init`, `uninstall`, `doctor`, the recall commands and the hook entry. It holds no domain logic.
+- Import direction: `cli` imports `archive` and `curation`; `curation` imports the read API of `archive`; all import `contract`. `archive` never imports `curation`. No cycle.
+- Curation never opens archive files or the SQLite file itself.
+- Every API in this contract returns a `Result` (`{ ok: true, value } | { ok: false, error: { code, message } }`). No API throws. `message` is fixed text: it never holds archived content, input text, or the message of a parser error.
+- Every module process sets `umask 077` at start.
+
+## 2. Folder scope
+
+The founder rule: everything is scoped to a project folder; nothing is global by default.
+
+### 2.1 Project root
+
+`resolveProject(cwd)` finds the project root in this order:
+1. If `cwd` is inside a git work tree, the root is the top level of the **main** worktree. Find it with `git rev-parse --path-format=absolute --git-common-dir` (argv, no shell, a time limit, control characters refused). If that path ends in `/.git`, the root is its parent folder. Linked worktrees thus map to the root of their main worktree.
+2. If `cwd` is not inside a git work tree, the root is the nearest ancestor folder (or `cwd`) that holds `.archive/project.json`.
+3. Bare repos and a `--git-common-dir` that does not end in `/.git` give `NOT_A_PROJECT`.
+4. `init` refuses a root that is `/` or the home folder (`ROOT_REFUSED`).
+
+- A hook resolves the root from `CLAUDE_PROJECT_DIR` (the folder where the session started), not from the payload `cwd`. The payload `cwd` follows `cd` and worktree entry. If `CLAUDE_PROJECT_DIR` is absent, the hook uses the `cwd` of the first source entry.
+- A session that starts in a subfolder of the root belongs to that root. A session that later moves to another folder stays in the project where it started.
+- A separate clone is a separate folder, so it is a separate project. The archive does not join clones by remote URL.
+
+### 2.2 `project.json` and the trust anchor
+
+```json
+{ "schema": 1, "project_id": "<uuid v4>", "created_at": "<ISO 8601 UTC>", "remote": "<redacted origin URL or null>" }
+```
+
+- `init` writes it once. Nothing rewrites `project_id` after that. `project_id` is the project key. Curation uses the same key.
+- `remote` is information only: the origin URL with no userinfo, no query and no fragment, then redacted (7.2).
+- **Trust anchor (git projects).** `init` also writes the `project_id` to `<git common dir>/archive-anchor`, mode 0600. A clone or a pull cannot write this file. A git project is active only if the anchor equals `project.json`.
+- **Non-git projects.** No anchor is possible. `init` adopts an existing `.archive/` only if it holds this tool's own marker, a `project.json` that passes `guardPath` and parses as above, and every file in it passes `guardPath`; else it reports `UNTRUSTED_FILE` and stops, and it changes nothing. An empty `.archive/` and a `.archive/` of another tool have no marker, so both are refused. A second `init` is thus `already initialized`. A copied or extracted folder of the same user passes the guards: a known limit.
+- **Anchor siblings.** Only the archive touches the git common dir. It exports `writeAnchorSibling(p, name, bytes)`, `readAnchorSibling(p, name)` and `removeAnchorSibling(p, name)` (an absent file is ok). `name` must match `^archive-[a-z0-9-]{1,40}$` and is not `archive-anchor`. Content is at most 4 KB. The file is mode 0600, owned by the current user, and never a link. Writes use a temp file and a rename. In a non-git project both calls return `NO_ANCHOR`: the guards of 2.4 are then the only trust check, and a copied folder is a known limit.
+
+### 2.3 Data folder
+
+```
+<root>/.archive/                # the name follows the package name
+  .gitignore                    # one line: *
+  project.json
+  archive/
+    config.json                                # optional settings (section 10)
+    install.json                               # old setting values, for uninstall (9.3)
+    state.json                                 # published cursor, last expiry run, HMAC key, backfill progress
+    sessions/<YYYY>/<MM>/<session_id>.json     # session header (4.1)
+    sessions/<YYYY>/<MM>/<session_id>.jsonl    # events, append only (4.2)
+    sessions/<YYYY>/<MM>/<session_id>.src.json # source offsets of this session (4.3)
+    feedback.jsonl                             # curation feedback events (6)
+    tombstones.jsonl                           # deleted sessions, append only (3, 5.3)
+    index-<gen>.db                             # SQLite + FTS5, rollback journal; a cache rebuilt from the record (5.4)
+    lock.db                                    # single-writer lock (2.5)
+    queue/<time>-<rand>.json                   # pending capture work items (9.1b)
+    worker.pid                                 # pid of the live capture worker (9.1b)
+    errors.log                                 # codes only (1)
+  curation/                     # owned by the curation package
+```
+
+- `init` writes `<root>/.archive/.gitignore` with the single line `*`. `init` never edits a tracked `.gitignore` or `.git/info/exclude`.
+- Files are mode 0600. Folders are mode 0700.
+- `.archive` is a common folder name. The archive owns an existing `.archive/` only if it holds this tool's `project.json` (2.2). It never adopts, writes into or purges (7.5) any other `.archive/`.
+- The record is the truth. The index is a cache. Capture never depends on the index (5.4).
+
+### 2.4 Guards
+
+A cloned or pulled repo can carry files under `.archive/` and `.claude/` that this module did not write. The archive exports three guards. Each returns a `Result` and fails closed on any error or time-out.
+
+- `guardPath(p, relPath, mode: "read" | "write"): Result<void>`. For every path under `.archive/` that the archive reads, opens, creates, appends, renames or deletes (index files, lock, logs and `.gitignore` included):
+  - no path part from `<root>/.archive` down is a symbolic link (`lstat`);
+  - the current user owns each part;
+  - each file has mode 0600 and each folder mode 0700;
+  - creates use `O_CREAT|O_EXCL|O_NOFOLLOW` (temp files too); appends use `O_NOFOLLOW`, then `fstat` checks owner and mode.
+  - A failure gives `UNTRUSTED_FILE`. The archive never reads, repairs or deletes such a file. `doctor` reports it.
+  - A failed index file is never opened, repaired or replaced. Search then returns `UNTRUSTED_FILE`, and `doctor` tells the user which file to remove. Capture goes on, because it does not need the index.
+  - A failed `lock.db`, `state.json` or `queue/` is different: every writer stops with `UNTRUSTED_FILE`, because no write is safe without them. `doctor` reports it.
+  - With no trusted project, nothing is logged: `errors.log` is written only under a project that passed `checkActiveProject`.
+- `checkActiveProject(root): Result<ProjectRef>`. The project is active only if all hold:
+  - `project.json` parses and passes `guardPath`;
+  - for a git project, the trust anchor (2.2) equals `project_id`;
+  - for a git project, `git ls-files -z -- .archive` lists no path (`TRACKED_FILES`); a tracked `.claude/settings.local.json` is a `checkClaudeDir` matter only;
+  - for a git project, `git check-ignore -q .archive/archive` succeeds (`NOT_IGNORED`).
+  The hook parent checks only the first two (no git call). The capture worker, `init`, `doctor` and the MCP server at start check all four.
+- `checkClaudeDir(root): Result<void>`. `SETTINGS_UNTRUSTED` when:
+  - `.claude`, `.claude/skills` or `.claude/settings.local.json` is a symbolic link or has another owner; or
+  - git tracks `.claude/settings.local.json`; or
+  - `realpath(<root>/.claude)` is not `<root>/.claude`.
+  Other tracked files under `.claude/` are allowed.
+
+### 2.5 Lock
+
+- One lock per project: an exclusive SQLite transaction (`BEGIN EXCLUSIVE`) on `archive/lock.db`, through `node:sqlite`. The operating system holds the file lock and releases it when the process ends, so no stale-lock logic exists. `lock.db` holds no data. `doctor` probes with a zero wait and reports only `held` or `free`.
+- `COMMIT` or `ROLLBACK` releases the lock. The `busy_timeout` bounds the wait. It counts SQLite busy time, not wall-clock time. Each holder also has a hold deadline (capture 2 s, maintenance 10 s), checked between steps; a step in progress (one fsync, one index transaction) finishes first. A kill releases the lock but undoes no other file: the write order (5.4) and the start repair make every crash point safe.
+- **Lock identity.** Right after it gets `lock.db` or `maint.db`, a holder checks that the locked file is still the file at its path (`fstat` of its handle equals `lstat` of the path: device and inode) and that `project.json` still holds the `project_id` that it started with. Else it releases the lock and stops with `NOT_ACTIVE`, and writes nothing. So a holder that waited across an `uninstall --purge` never writes into a new project.
+- A capture batch holds the lock for at most 1,000 events or 2 s, not for a whole backfill.
+- `appendFeedback` waits at most 2 s of SQLite busy time, then returns `LOCK_BUSY` (retry later). Elapsed time can be longer on a loaded machine: about 2.2 s locally, and up to about 3.5 s on the CI macOS runner. The contract promises no wall-clock cap. A caller that plans a time budget must allow for this. Every other 2 s lock wait (7.5, 9.1) uses the same `busy_timeout` and counts busy time in the same way.
+- Maintenance (`forget`, retention, `redact --rerun`, `reindex`) runs one at a time per project: each run holds a second OS lock, `archive/maint.db` (`BEGIN EXCLUSIVE`, zero wait, else `LOCK_BUSY`), for its whole run, prepare and publish included. Then:
+  1. Sample: in a short hold of the main lock, read the generations (5.4) of the data that it will rewrite. Writers raise a generation and write its data in one hold of the main lock, so a sample taken under the lock matches the data on disk.
+  2. Prepare outside the main lock, from the data read after the sample.
+  3. Publish: take the main lock, check that the sampled generations are unchanged, and publish. A changed generation makes it prepare again, at most 3 times, then `LOCK_BUSY`. Its hold may last up to 10 s.
+- Curation never sees the lock. Only archive API calls take it.
+
+## 3. Ids that curation cites
+
+| Id | Form | Rule |
+|---|---|---|
+| Session id | the Claude Code session UUID, lower case | Must match `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`. A source without a valid UUID is not archived. |
+| Event seq | integer from 1 | Position of the event in its session file. Append only. A seq never changes and is never reused. The next seq is the last seq in the JSONL file plus 1, never a header value. |
+| Citation | `<session_id>#<seq>` | Example: `0b7c2f1e-1d2a-4c3b-9e8f-5a6b7c8d9e0f#42`. Resolves with `resolveCitation` or `recall show`. |
+| Feedback id | `fb-<n>` | Position in `feedback.jsonl`, from 1. Append only. |
+| Commit | 40-hex git SHA | The event field `head` (4.2): HEAD of the checkout that the session used at that capture. |
+
+Stability rules:
+- A citation resolves after Claude Code deletes the source (`cleanupPeriodDays`: default 30, 90 on the founder machine), because the archive has its own copy.
+- A forked session (`/branch`, `--fork-session`) gets a new session id and its own record. Its copied history becomes events of the new record too. The header field `forked_from` names the parent session id when the source shows it, else null. Recall shows a copied snippet once (11.3).
+- A re-capture of the same source never renumbers. The archive finds entries that it already has by `source_uid` (4.2).
+- A delete (7.5) or a retention expiry (10) removes a session. Its citations then resolve to `{ deleted: true }`, never to other text. A deleted session is never captured again, even if its source still exists.
+- Tombstone line in `tombstones.jsonl`: `{ "n": <int from 1>, "session_id": "<uuid>", "deleted_at": "<ISO 8601 UTC>", "reason": "forget" | "retention" }`. `forget` means a user removed the session (for example because of a leaked secret): curation then purges every item and history entry that cites it. `retention` means an expiry: curation only marks the source as gone.
+
+## 4. The session record
+
+Files per session, in `sessions/<YYYY>/<MM>/`. `<YYYY>/<MM>` is the UTC month of `started_at`.
+
+### 4.1 Header (`<session_id>.json`)
+
+The archive rewrites the header, `<session_id>.src.json` and `state.json` by a temp file and a rename, under the lock. It rewrites the events file only in `redact --rerun` (7.3).
+
+| Field | Type | Note |
+|---|---|---|
+| `v` | 1 | record schema version |
+| `type` | `"session"` | |
+| `session_id` | UUID | |
+| `project_id` | UUID | from `project.json` |
+| `cwd_rel` | string | start folder relative to the root; `"."` for the root. Redacted. No absolute path is stored. |
+| `git_branch` | string or null | at the first capture. Redacted. |
+| `head_start` | SHA or null | HEAD at the first capture |
+| `head_end` | SHA or null | HEAD at the last capture |
+| `started_at` | ISO 8601 UTC | time of the first source entry |
+| `ended_at` | ISO 8601 UTC or null | set by the `SessionEnd` capture |
+| `last_event_at` | ISO 8601 UTC | |
+| `title` | string, at most 120 chars | the first user prompt, redacted, cut at 120 chars |
+| `event_count` | integer | the last visible seq (5.4) |
+| `capture_seq` | integer | the project cursor value of the last capture that added events (5.2) |
+| `cc_version` | string or null | Claude Code version from the source, if present |
+| `redaction` | `{ "rules": "<ruleset id>", "version": <int> }` | the rule set of the newest events |
+| `redaction_floor` | integer | the lowest rule set version of any event in the session. Only a complete `redact --rerun` of the session (events, strings, index) raises it. |
+| `status` | `"open"`, `"ended"` | A resumed session goes back to `"open"`. A session can end many times. |
+| `forked_from` | UUID or null | see 3 |
+
+### 4.2 Event (one line of `<session_id>.jsonl`)
+
+| Field | Type | Note |
+|---|---|---|
+| `seq` | integer | 3 |
+| `ts` | ISO 8601 UTC | from the source entry; capture time if absent |
+| `kind` | enum | `user`, `assistant`, `tool_use`, `tool_result`, `summary`, `system` |
+| `agent` | string | `"main"`, or `"sub:<agent id>"`; the agent id must match `^[A-Za-z0-9_-]{1,64}$` |
+| `tool` | string or null | tool name for `tool_use` and `tool_result` |
+| `tool_use_id` | string or null | links a `tool_result` to its `tool_use` (rule 7 in 7.2, and 7.3) |
+| `head` | SHA or null | HEAD of the checkout named by the work item `checkout` (9.1b) at this capture |
+| `text` | string | redacted text. At most 8,000 chars for `user`, `assistant` and `summary`; at most 2,000 for the other kinds. |
+| `truncated` | boolean | true if the archive cut `text` |
+| `redactions` | integer | count of spans that redaction replaced in this event |
+| `source_uid` | string | `<entry key>:<block index>`. The entry key is the `uuid` of the source entry, or `h:` + the first 32 hex chars of HMAC-SHA-256 (key in `state.json`) over `<relative source file>\n<line number>\n<raw line>`. The block index is the 0-based position of the content block in the entry. |
+
+Rules:
+- The archive does not keep thinking blocks, system prompts, tool definitions or images. It writes `[DROPPED:image]` in place of an image.
+- `text` of a `tool_use` is the tool input as compact JSON.
+- A `compact_summary` (PostCompact) becomes a `summary` event.
+- The source format is internal to Claude Code and changes. One parser module maps it. An unknown entry becomes no event and increments `unknown_entries` in `<session_id>.src.json`. A capture never fails because of one unknown entry.
+- A source line over 8 MB gives no event. The parser skips it without a full buffer and increments `oversize_entries`.
+
+### 4.3 Source offsets (`<session_id>.src.json`)
+
+- For each source file of the session (main and each subagent file): the byte offset after the last complete line read, and an HMAC fingerprint of the line before that offset.
+- The parser reads only complete lines (up to the last newline). If the fingerprint does not match, it rescans that file and skips entries by `source_uid`.
+- Offsets of gone or tombstoned sources are dropped.
+
+## 5. The read API for curation
+
+Exported from `packages/archive`. All calls are read only, except `appendFeedback`.
+
+```ts
+resolveProject(cwd: string): Result<ProjectRef>                 // { root, projectId }
+checkActiveProject(root: string): Result<ProjectRef>            // 2.4
+guardPath(p: ProjectRef, relPath: string, mode: "read" | "write"): Result<void>   // 2.4
+checkClaudeDir(root: string): Result<void>                      // 2.4
+writeAnchorSibling(p: ProjectRef, name: string, bytes: Uint8Array): Result<void>   // 2.2
+readAnchorSibling(p: ProjectRef, name: string): Result<Uint8Array>                 // 2.2
+removeAnchorSibling(p: ProjectRef, name: string): Result<void>                    // 2.2; an absent file is ok
+currentCursor(p: ProjectRef): Result<number>                    // cheap read of capture_seq (5.2)
+listSessions(p: ProjectRef, opts: { afterCursor?: number; limit?: number }):
+  Result<{ sessions: SessionHeader[]; cursor: number }>         // ascending capture_seq
+listRecentSessions(p: ProjectRef, opts: { limit?: number }):
+  Result<{ sessions: SessionHeader[]; upperCursor: number }>    // newest first by capture_seq; limit default 10, at most 50; upperCursor = project cursor at read time
+readEvents(p: ProjectRef, sessionId: string, opts: { afterSeq?: number; limit?: number; kinds?: EventKind[] }):
+  Result<{ events: ArchiveEvent[]; lastSeq: number }>
+resolveCitation(p: ProjectRef, citation: string): Result<ArchiveEvent | { deleted: true }>
+appendFeedback(p: ProjectRef, e: FeedbackInput): Promise<Result<{ id: string }>>        // async: the note goes through the runner (6)
+listDeletions(p: ProjectRef, opts: { afterCursor?: number; limit?: number }):
+  Result<{ deletions: { session_id: string; deleted_at: string; reason: "forget" | "retention" }[]; cursor: number }>
+scanSecrets(text: string): Result<{ hits: { ruleId: string; start: number; end: number }[] }>   // pure (7.4)
+```
+
+### 5.1 Limits
+- `limit` default 100, maximum 1,000. A larger value gives `LIMIT_TOO_LARGE`.
+- Every input is parsed at the boundary. A bad session id or citation gives `BAD_INPUT`, never a file path lookup.
+
+### 5.2 Cursor: how curation reads only new turns
+- Each capture that adds at least one event to a session takes the next `capture_seq` value and writes it into that session header. `state.json` holds `published`: the highest `capture_seq` whose header is written. `currentCursor` returns `published`.
+- Curation keeps two values: the last `cursor` it saw, and per session the last `seq` it read.
+- `listSessions({ afterCursor })` gives the sessions whose `capture_seq` is greater than `afterCursor` and at most `published`, ascending. For each, `readEvents({ afterSeq })` gives only the new events.
+- **Stable read.** `listSessions` and `listRecentSessions` read `published` (p1), scan the headers, then read `published` again (p2). If p1 and p2 differ, they scan again, at most 5 times, then return `LOCK_BUSY`. They return only headers with `capture_seq <= p1`. So a header that moved during the scan never causes a skip.
+- Pages: the returned `cursor` is the `capture_seq` of the last session in the page, or `afterCursor` if the page is empty. Call again until a page is empty. Each `capture_seq` value belongs to one session, so a page limit never skips a session.
+- The cursor never goes back. `reindex` does not change it. `published` never decreases, also when `forget` or retention removes the session that holds the highest value. So a value is never given to two captures.
+- A status-only change (for example `SessionEnd` with no new events) rewrites the header with the same `capture_seq` and does not change `published`.
+
+### 5.3 Deletions cursor
+- `listDeletions({ afterCursor })` gives the tombstones with `n` greater than `afterCursor`, ascending. The returned `cursor` is the `n` of the last tombstone in the page, or `afterCursor` if the page is empty.
+
+### 5.4 Write order and visibility
+- The read API reads the record (headers, JSONL, tombstones), never the index. Search (11) reads the index.
+- A capture batch writes in this order, under the lock:
+  1. Read the tombstones. Write nothing for a tombstoned session.
+  2. For a new session, write an initial header before any append: `event_count` 0, `capture_seq` 0 (never listed), `started_at`, `redaction`, `redaction_floor`. So recovery has this metadata even if the source is gone.
+  2a. If the events file does not end with a newline (an earlier crash), truncate it to the last newline.
+  3. Append the events and `fsync`.
+  4. Write `<session_id>.src.json` (offsets, fingerprints, open tool pairs for rule 7).
+  5. Write the header with the new `event_count` and `capture_seq = published + 1` (temp file and rename).
+  6. Write `published = capture_seq` in `state.json` (temp file and rename). From this step on, the capture is published.
+  7. Index the contiguous visible range above the session's index watermark, read from the record (never from the batch in memory), still under the lock, in transactions of at most 1,000 rows. First check the tombstones again. A failure here never undoes steps 1 to 6; the next worker run catches up.
+- Each holder has a deadline (2.5). At the deadline, a capture commits what is published, stops the index step at a transaction boundary, and releases the lock. Catch-up continues in the next lock hold. The lock wait (`busy_timeout`) and the hold deadline are separate bounds.
+- `readEvents` returns only events with `seq <= event_count` of the header. An event that is visible before its capture is published is durable, so a reader that sees it early loses nothing.
+- At start, under the lock, the worker repairs in this order: purge tombstoned sessions (files and index rows); events above `event_count` with a valid line get a header (step 5); `published` is set to `max(published, highest header capture_seq)` (step 6); the index catches up from its watermark.
+- Recovery never trusts a matching fingerprint alone: after a crash between steps 3 and 4, the worker skips source entries whose `source_uid` is already in the tail of the events file.
+- Source change check: `src.json` keeps a head fingerprint (first 4 KB) and a tail fingerprint (4 KB before the offset). If the size went down, or either fingerprint differs, the worker rescans the source by `source_uid`. A rewrite of a middle line with the same length and both fingerprints unchanged is not detected: Claude Code appends to transcripts, so this is a known limit.
+- The HMAC key in `state.json` is written once, before the first capture writes any event.
+- Only the worker changes the index (capture, catch-up) and only maintenance replaces it (7.5), always under the lock. Search filters out hits of tombstoned sessions at once, before the index catches up.
+- **Index generations.** The index file is `index-<gen>.db` in rollback-journal mode (`journal_mode=DELETE`, no `-wal` or `-shm`). `state.json` names the current `index_gen`. Search reads `index_gen`, opens that file read only for one request, and closes it; if the file is gone, it reads `index_gen` once more and retries once. A replacement is built in a private staging file `index-<gen>.<pid>.<rand>.tmp`, then published under the lock: write the new `index_gen` in `state.json`, then unlink the old file. An open reader keeps its old inode until it closes, and the next request opens the new file.
+- **Record generations.** `state.json` holds `gen_record` (incremented by every publish, status change, tombstone and rerun write) and `gen_feedback` (incremented by every feedback append or rewrite). A writer raises the generation in `state.json` and then writes the data, both in one hold of the main lock, so a crash never leaves changed data under an old generation. Maintenance checks only the generations of the data that it rewrites (2.5).
+- **Staging and old generations.** Only a maintenance run (which holds `maint.db`) creates staging files. So when a process gets `maint.db` with zero wait, every staging file `index-*.tmp`, every `index-<gen>.db` that is not the current `index_gen`, and the SQLite sidecars of all of them (`-journal`) are left over, and it deletes them (each passes `guardPath` first). This cleanup runs at worker start (if `maint.db` is free) and at the end of every maintenance run. No pid decides a deletion. A hot journal of the current index is never deleted: SQLite rolls it back at the next open.
+- The same partial-line rule applies to `feedback.jsonl` and `tombstones.jsonl`.
+
+## 6. Feedback events (curation to archive)
+
+Curation may append small feedback events. They are raw data: data flows one way, raw to curated, and a curated retire never deletes them.
+
+| Field | Type | Note |
+|---|---|---|
+| `id` | `fb-<n>` | assigned by the archive |
+| `ts` | ISO 8601 UTC | assigned by the archive |
+| `kind` | enum | `item_loaded`, `item_applied`, `item_contradicted` |
+| `item_id` | string, at most 200 chars, `^[A-Za-z0-9._:/-]+$` | the curation item id |
+| `session_id` | UUID or null | |
+| `citation` | citation or null | the event that shows the use or the contradiction |
+| `note` | string, at most 500 chars | redacted by the archive on write with the full rule set (7.1, in the time-bounded runner); a redaction error stores `[DROPPED:redaction-error]` |
+
+- `appendFeedback` takes the lock (2.5).
+- Recall does not index feedback events.
+
+## 7. Secret removal
+
+Redaction runs before any write. Nothing unredacted reaches the `.archive/` folder, the index, a log, an error message or a temp file.
+
+### 7.1 Method
+- The parser first selects the strings that the archive keeps (it drops thinking, images, system prompts and tool definitions).
+- Each kept string is cut to its cap (4.2) plus a 16 KB margin, then redacted, then cut to its cap. At the final cut, the archive moves the cut back before any token of 16 chars or more that touches the edge.
+- A JSON-aware walker replaces each secret span in place. A replaced span becomes `[REDACTED:<rule-id>]`. The archive never stores the value, a part of it, or a plain hash of it.
+- Each rule has a keyword prefilter on lower-case text. A rule runs only when one of its keywords is present.
+- Redaction runs in a `worker_threads` worker with a time limit per event. On a time-out the archive ends the worker and writes `[DROPPED:redaction-error]`.
+- **Fail closed.** Any redaction failure writes `[DROPPED:redaction-error]` for that event. The archive never writes the raw text in its place.
+- The rule set has a `ruleset id` (it names the pinned gitleaks tag) and a `version`. The header records them.
+- Every pinned gitleaks rule is accounted for: generation fails on a rule that is neither ported nor listed. A rule that the port can make linear runs everywhere. A rule that it cannot make linear runs only inside the time-bounded runner (capture, rerun), on the bounded window. The rule set publishes the ids of these runner-only rules. Each rule has a sample test with spans written by hand (not by the generator) and a test with a pathological input.
+
+### 7.2 Rules (v1)
+1. Known token formats: the default rules of gitleaks (MIT), ported from Go RE2 syntax to JavaScript by a script, pinned to one tag. Only the secret group is replaced.
+2. Private key blocks: from `-----BEGIN ... PRIVATE KEY-----` to the matching END line. If no END line is in the window, redact from BEGIN to the end of the string.
+3. Auth headers: the value after `Authorization:`, `Proxy-Authorization:`, `Bearer `, `Basic `, `X-Api-Key:`, `Cookie:` and `Set-Cookie:`.
+4. Secret assignments: in `NAME=value`, `NAME: value` and `"name": "value"`, the value when NAME contains `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `API_KEY`, `APIKEY`, `PRIVATE_KEY`, `CREDENTIAL` or `AUTH` (case ignored), and the value is 8 chars or more.
+5. Userinfo in URLs: `scheme://userinfo@host` becomes `scheme://[REDACTED:url-userinfo]@host`, with or without a colon.
+6. JSON Web Tokens: three base64url parts separated by dots, the first part starting with `eyJ`.
+7. Secret files. The list: `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `credentials*`, `.npmrc`, `.netrc`, `.pgpass`, `.git-credentials`, `.pypirc`, `.htpasswd`, `.docker/config.json`, `kubeconfig`, `*.tfvars`, `*.tfstate`.
+   - A `tool_result` becomes `[DROPPED:secret-file]` when its `tool_use` (found by `tool_use_id`) reads a listed path, runs a Bash command that names a listed file, or greps a listed path.
+   - A `tool_use` of a write tool (Write, Edit, MultiEdit, NotebookEdit) to a listed path keeps only the tool name and the path; the content fields are dropped.
+8. High-entropy strings: a token of 32 chars or more from the base64 or hex alphabet, with Shannon entropy above the threshold of the rule set, next to an assignment or a key-like name.
+9. Every stored string goes through the same redaction: event `text`, `title`, `cwd_rel`, `git_branch`, `remote`, feedback `note`.
+
+### 7.3 Re-redaction
+- A new rule set version applies to new events at once.
+- `redact --rerun` applies the current rule set to the stored text of every event and every stored string (rule 9). A `[REDACTED:...]` marker does not match again, so the pass is idempotent. If the source still exists, it re-redacts from the source, because the source has the uncut text.
+- It rewrites each events file by a temp file and a rename under the lock, keeps every seq, rebuilds the index (7.5), and sets the header `redaction` and `redaction_floor` last. It is resumable per session by `redaction_floor`: a session whose floor is lower than the current version gets the whole pass again (the pass is idempotent).
+- Strings outside sessions (feedback `note`, `project.json` `remote`) have their own floor `strings_redaction_floor` in `state.json`, raised only after they are all rewritten. A rewrite of `feedback.jsonl` publishes only if `gen_feedback` did not change (5.4).
+
+### 7.4 `scanSecrets` for curation
+- Same rule set as 7.2, rules 1 to 6 and 8 (rule 7 needs a tool context), without the runner-only rules (7.1), because it runs synchronously. Curation items come from archive text that the full rule set already redacted, so `scanSecrets` is a second check.
+- Input over 64 KB gives `INPUT_TOO_LARGE`. Callers treat any error as a hit (fail closed).
+- A hit gives only `ruleId`, `start` and `end`. The result never carries the matched value or a part of it.
+- Curation calls it on every item write, at render and at promotion. Curation keeps no copy of the rules.
+
+### 7.5 Delete
+- `forget <session_id>` and the retention pass take the lock (2.5) and use this order:
+  1. Append the tombstone and `fsync`.
+  2. Delete the session files.
+  3. Remove the session from the index. For `forget` and `redact --rerun`, build a new index generation from the record (5.4, Index generations), publish it, and unlink the old file. For retention, delete the rows in the current generation with `PRAGMA secure_delete=ON`, then FTS5 `optimize`.
+  4. Remove leftover temp files.
+- At start, the worker deletes any files and index rows of a tombstoned session. So a crash at any step never brings a session back.
+- `forget` of a session that already has a tombstone is not a no-op: it runs steps 2 to 4 again and returns success only after all of them and the cleanup (5.4) are done. So a retry after a crash at any step finishes the delete. Only the tombstone append is skipped.
+- `uninstall --purge` holds the install lock, then `maint.db` (zero wait, else `LOCK_BUSY`), then the main lock (2 s wait, else `LOCK_BUSY`), and keeps all three to the end. Under them, in this order: it calls `purge` of every participant (9.1a; `project.json` still exists, so a participant can check the project identity), then deletes `project.json` (so a holder that waited stops, 2.5 Lock identity), then removes the rest of `.archive/`. The archive owns only a `.archive/` that holds this tool's `project.json` (2.3), so the rest is the files of this tool.
+- `forget --match <regex>` lists the sessions whose events still match. It never prints the matched value.
+- The CLI says that the source transcript keeps the text until Claude Code deletes it. Filesystem snapshots and backups are out of scope.
+
+## 8. What the archive does not promise
+- No search over the raw source.
+- No order across sessions except `capture_seq`.
+- No event for each keystroke or tool progress line.
+- No cross-project read in v1. Every call takes one `ProjectRef`. The recall engine takes a list of `ProjectRef` inside, so an explicit opt-in can come later without a contract change.
+
+## 9. Install, settings and hooks
+
+The founder rule: no manual user step except sign-in.
+
+### 9.1 One `init`
+- `packages/cli` ships the one bin. Each of archive and curation exports `install(p)`, `uninstall(p)`, `doctor(p)` and a list of hook handlers. They never call each other for this.
+- `init` runs in the project folder and does these steps, in this order:
+  1. **Preflight, read only:** probe FTS5 (1); resolve the root and refuse `/` and home (2.1); `checkClaudeDir` (2.4); parse `settings.local.json` (9.2); check any existing `.archive/` (2.2); for git, check that nothing under `.archive` is tracked. The first failure stops `init` with its code, and no file changes. Codes come in this order: `ROOT_REFUSED`, `NOT_A_PROJECT`, `FTS5_MISSING`, `SETTINGS_UNTRUSTED`, `SETTINGS_UNPARSABLE`, `UNTRUSTED_FILE`, `TRACKED_FILES`.
+  2. `archive.install(p)`: resolve the root (2.1), write `project.json` and the trust anchor if absent (2.2), write `.archive/.gitignore` (2.3), write the settings of 9.3 and save the old values in `install.json`.
+  3. `curation.install(p)`.
+  4. Write the hook entries (9.2) for the union of the events that the handler lists need.
+  5. Register the recall MCP server (9.6).
+- `init` is idempotent. A second run changes nothing and reports `already initialized`. After a partial run (a crash between steps), a new run completes the missing steps; `install.json` is written before the first settings change, so the old values are never lost.
+- `init` and `uninstall` run one at a time per project: each holds an install lock through an exclusive SQLite transaction, as in 2.5. For git it is `<git common dir>/archive-install.lock`; for non-git it is `<root>/.archive-install.lock`. Both paths depend only on the project, not on the env of the caller, and both are outside the folder that `--purge` deletes, so a waiter and a new `init` always lock the same file. The non-git lock file gets the `guardPath` file rules (regular file, owner, 0600, `O_NOFOLLOW`; its folder is the root, checked by 2.1). `--purge` keeps it; `doctor` names it. The lock file is created after the read-only preflight and before the first write, and it passes `guardPath`. A second run waits at most 2 s, then gives `LOCK_BUSY`. Each step checks its target again at write time (`guardPath`, tracked state, settings bytes); a change since the preflight gives `CONCURRENT_CHANGE`, and the steps already done stay valid for a retry.
+- `uninstall` calls both `uninstall(p)` functions, restores the old values from `install.json`, removes the hook entries and the MCP registration. It keeps `.archive/` unless the user adds `--purge`. `--purge` obeys `guardPath` and never follows a link.
+
+### 9.1a One Node start per hook event
+- Settings hold one hook entry per event (9.2).
+- That process reads stdin once (with a byte cap), applies the recursion guard (9.4), resolves the project once, and runs the handlers of both packages for the event: archive first, then curation.
+- Each handler is isolated: its failure is logged (9.5) and never stops the other handler. Each handler has a time budget. An unref'd watchdog exits the process with code 0 when the budget is spent.
+- The tag for a package is its handler name in the registry (`archive`, `curation`).
+- `packages/contract` holds the shared lifecycle types: `HookHandler` (input: event, parsed payload, `ProjectRef`, time budget; output: `Result<{ additionalContext?: string }>`), and the signatures of `install`, `uninstall` and `doctor`. The cli joins the `additionalContext` of both packages (archive first) into one stdout write.
+- **Participant slots** (also in `packages/contract`; the cli composes them, the packages never call each other):
+  - `ForgetParticipant`: `prepare(p, sessionIds): Result<{ token }>`, `complete(p, token, outcome: { ok: boolean }): Result<void>`, `match(p, regex, deadlineMs): Result<{ hits: { itemId }[]; complete: boolean }>`.
+  - `forget` order: the cli calls `prepare` of every participant, then the archive forget (7.5), then `complete` of every participant (a participant whose `prepare` returned `NOT_FOUND` is the exception, below). If the archive forget fails, the cli still calls `complete` with `ok: false`, so the participant keeps its block until a retry.
+  - `forget` and `prepare`: a `prepare` that returns `NOT_FOUND` means the participant has no data for these sessions. The cli continues and does not call `complete` for that participant. Any other failed `prepare` stops the forget, and the archive forget does not run. Test: lands with the forget composition (PR 3, plan step 25).
+  - `forget --match`: the cli calls `match` of each participant with the same deadline. A result with `complete: false` is reported as not clean, never as clean. Hits name item ids only, never matched text.
+  - `PurgeParticipant`: `purge(p): Result<void>`. `uninstall --purge` calls it under the three locks, before the archive deletes `project.json` and `.archive/` (7.5). `PurgeParticipant.purge` with no participant data returns ok. A participant that has data but cannot remove it fails, and the purge stops and reports the code. Test: lands with the purge composition (PR 2, plan step 18).
+- The archive lane owns the root workspace files and `packages/cli`. The curation PR adds only its registration lines there.
+
+### 9.1b Archive hook events
+- `SessionStart`: capture of the live session, catch-up of known sources, and the backfill at the first run after `init`.
+- `Stop`, `StopFailure`, `SubagentStop`, `PostCompact`: incremental capture.
+- `SessionEnd`: final capture; sets `ended_at` and `status`.
+- **Work queue.** The hook parent never holds the lock. It writes one work item `{ v: 1, event, session_id, agent_id, checkout, at }` (ids only, no path, no `cwd`, no content). `checkout` names the checkout of `CLAUDE_PROJECT_DIR` without a path. The parent walks up from that folder (at most 64 levels) to the first folder with a `.git` entry: a folder gives `p` (the primary checkout); a file `gitdir: <git common dir>/worktrees/<name>` gives `l:<name>` (a linked worktree); anything else gives null. It reads only that one file, with a byte cap. The item is written first to `archive/queue/.tmp-<rand>` (create exclusive, 0600, `fsync`), then a rename to `archive/queue/<time>-<rand>.json`. The worker reads only names that do not start with `.`, so it never sees a partial item. Then the parent reads `worker.pid` (9.1b): if that worker is alive, it stops; else it starts a worker.
+- **Queue bound.** The queue holds about 5,000 items or 5 MB. The bound is soft: the parent counts before it writes, so concurrent parents can pass it by their number; the worker treats a queue over the bound as an overflow. When the queue is full, the parent writes no item; it creates `queue/.overflow` (exclusive; if it exists, nothing more) and starts a worker.
+- **Overflow pass.** The worker first claims the flag: it renames `.overflow` to `.overflow-claimed` (if a claimed flag exists already, it continues that pass). A new `.overflow` that appears during the pass stays for the next pass. The pass runs a full catch-up of all known sources (4.3) and the whole backfill scan (9.1b), in bounded runs with durable progress in `state.json`, and removes `.overflow-claimed` only after the last page. A dropped `SessionEnd` cannot be rebuilt: the header then keeps `status: "open"`, and `ended_at` stays null until a later `SessionEnd` (a known limit).
+- Temp items older than 1 hour are removed by the worker under the lock.
+- **Item outcomes.** The worker removes an item only under the lock, after its outcome is durable. Outcomes: `done` (published, or a status-only header change, or no new events); `tombstoned` (session forgotten: drop); `invalid` (failed validation: drop and log the code). A retry of an item whose capture was published before a crash is safe, because the `source_uid` tail check (5.4) skips its entries. Before each batch, the worker reads the item and the source offsets again. If an item finds no new complete line in its source, the worker checks the source tail again, at most 3 times, 250 ms apart, before the outcome `done`; it releases the main lock while it waits. A line that Claude Code writes later than that is captured by the next hook or the next `SessionStart` catch-up (a known limit).
+- **Worker loop.** The worker first runs `checkActiveProject` with all four checks (2.4); on a failure it writes nothing and exits. Then it creates `worker.pid` exclusively (if that fails and the pid file is not stale, another worker runs, so it exits). It takes the lock, drains queue items in batches (2.5), and releases. Before it exits, it deletes `worker.pid`, then checks the queue once more; if an item is there, it creates `worker.pid` again and goes on. A worker runs at most 20 rounds; items left after that stay queued for the next hook or `SessionStart` catch-up. Each holder of the lock (also `appendFeedback` and maintenance) leaves the queue alone; only the worker drains it.
+- **Worker inputs.**
+  - Argv holds only the internal command name. All inputs come from the queue items and the env.
+  - Env is an allow list: `PATH`, `HOME`, `TMPDIR`, `LANG`, `CLAUDE_PROJECT_DIR`, `CLAUDE_CONFIG_DIR`, `ARCHIVE_PROJECT_ROOT`, `ARCHIVE_INTERNAL=1`. The parent sets `ARCHIVE_PROJECT_ROOT` to the root that it resolved (2.1); the worker resolves it again and checks it (2.4), and never trusts it alone. The source root is `$CLAUDE_CONFIG_DIR/projects`, else `$HOME/.claude/projects`. Tests set `HOME` to a temp folder; no other override exists.
+  - The worker parses each item first: `v` is 1, `session_id` is a UUID, `agent_id` is null or matches `^[A-Za-z0-9_-]{1,64}$`, `checkout` is null, `p`, or `l:` plus a name that matches `^[A-Za-z0-9._-]{1,64}$` and is not `.` or `..`. Then it computes each source path from the ids, never from an item: the main source is `<source root>/<encoded folder>/<session_id>.jsonl`, found among the folders that backfill accepts (9.1b); a subagent source is `agent-<agent_id>.jsonl` in `<session_id>/subagents/` next to it. Each is a regular file (`lstat`). The first entry `cwd` of the main source resolves (2.1) to this project. The event field `head` of each item comes from its own `checkout`: the worker runs `git --git-dir=<git dir> rev-parse --verify -q HEAD` by argv with `GIT_*` removed from the env, where `<git dir>` is `<git common dir>` for `p` and `<git common dir>/worktrees/<name>` for `l:<name>` (an absent folder gives null). Git files are not held to the 0600 rule; the worker only reads them through git. So one worker that drains items of two worktrees gives each its own HEAD.
+- **Backfill.** The first `SessionStart` after `init` scans source folders. The folder set is: the source folder of the session; the sibling source folders whose name starts with the encoded root; and the encoded folder of every checkout that `git worktree list --porcelain` reports (git projects; the worker runs it by argv with `GIT_*` removed from the env). It accepts a file only if it is a regular file (`lstat`) and the `cwd` of its first entry resolves (2.1) to this root and `project_id`. Else it skips the file and counts it. Oldest files first. Each run is bounded by file count and bytes. Progress is kept per folder in `state.json`, so the next run continues. The overflow pass (above) uses the same folder set and ends only after the last page of every folder.
+- **Catch-up.** Each `SessionStart` compares the size and the mtime of each known source with its stored offset (4.3), and also starts a worker when the queue is not empty.
+- `worker.pid` holds `{ pid, started_at }`. The live worker refreshes its mtime at each round (every round is shorter than 60 s). A pid file whose process is dead, or whose mtime is older than 60 s, counts as not alive: a new worker removes it once and retries the exclusive create.
+- `worker.pid` is a hint that saves a spawn, not a lock. A wrong hint costs one extra worker (it waits for the lock, finds no work, and exits) or a delay until the next hook. The lock and the durable queue carry the correctness.
+- The parent starts the worker with `spawn`, `shell: false`, `detached: true`, `stdio: "ignore"`, cwd outside the project, then `unref()`.
+
+### 9.2 One writer for the settings file
+- Hooks and settings go into `<root>/.claude/settings.local.json`: project scope, not tracked, not global.
+- The archive owns the only helper: `settingsFile.merge(p, entries)` and `settingsFile.remove(p)`. `cli` calls it. Curation never writes the file itself.
+- The helper runs `checkClaudeDir` first. It never follows a link.
+- It parses the file first. An empty file is `{}`. A file that does not parse, or that is not a JSON object, gives `SETTINGS_UNPARSABLE` and no change. A BOM is removed.
+- It keeps every key and hook entry that it does not own. It writes by a temp file and a rename, then parses the result again.
+- Just before the rename, it checks the file again: the same `lstat` identity (device, inode), the same bytes as when it parsed, and `checkClaudeDir` again. A difference gives `CONCURRENT_CHANGE` and no change; the user runs the command again.
+- Each module hook entry is exactly `'<abs node>' '<abs cli entry>' hook <event>`, in POSIX single quotes (`'` becomes `'\''`), with a `timeout` field. `<abs node>` is the Node binary that ran `init` and passed the FTS5 probe. `<abs cli entry>` is a real path outside the project root and not in an npx cache. Control characters are refused.
+- An entry is the module's only if it equals that canonical string exactly. `doctor` reports a near match as foreign.
+
+### 9.3 Settings that `init` writes (archive owns them)
+- `autoMemoryEnabled: false` and `autoDreamEnabled: false` (founder rule: no native auto memory or dreaming where the modules run). Old values go to `install.json`.
+- `autoDreamEnabled` is not in the public docs. `init` writes it as a best effort. `doctor` cannot confirm its effect.
+- `doctor` reads the settings files and reports: a different value of the two keys; the effective `cleanupPeriodDays` (default 30) when it is unknown or lower than 7; `CLAUDE_CODE_DISABLE_AUTO_MEMORY=0` or `ARCHIVE_INTERNAL` in any settings `env` key or in the environment; `disableAllHooks`; the last capture time; sources with bytes not yet captured; the archive and index sizes.
+
+### 9.4 Recursion guard
+- Every hook of both packages first checks the env `ARCHIVE_INTERNAL`. If it is `1`, the hook exits 0 with no output, and captures, loads and triggers nothing.
+- Each child process that a module starts gets `ARCHIVE_INTERNAL=1`, and starts in a folder outside the project. So its transcript never lands in the source folder of the project, and the backfill never sees it.
+
+### 9.5 Hook rules for both packages
+- A hook never blocks the session: it exits 0 on every error, writes no stdout except a planned `additionalContext`, and writes error codes to `.archive/<package>/errors.log` (codes, session ids and seqs only; capped).
+- The archive never puts archived text into `additionalContext` or any other hook output.
+- Heavy work runs in the detached worker. The hook parent targets p95 under 100 ms on a warm cache.
+
+### 9.6 Recall registration
+- The CLI (`<bin> recall search` and `<bin> recall show`) is always present.
+- The MCP server is registered only through the local scope of Claude Code: `claude mcp add --scope local` by argv (never an edit of `~/.claude.json`), with `get` and `remove`. This runs only after a probe shows that a linked-worktree session reads the entry; the founder confirms the route. A `claude mcp` management call starts no session, so it may run with cwd at the root (9.4 covers only children that start a session).
+- No `.mcp.json` route and no name-only approval (`enabledMcpjsonServers`): a later change of the entry could inherit the approval.
+- If the probe fails or `claude` is missing, recall stays CLI only; `init` still succeeds and `doctor` reports it. `uninstall` removes only an entry whose command equals the module command; `doctor` checks it.
+
+## 10. Retention
+
+- Default: the archive keeps every session with no time limit. The reason: recall past the Claude Code cleanup is the purpose of the archive.
+- `<root>/.archive/archive/config.json` can set `{ "retention_days": <int> }`. 0 or absent means no limit.
+- An expiry pass runs after a capture, at most once a day. It removes each session whose `last_event_at` is older than the limit, the same way as `forget` (7.5), with `reason: "retention"`.
+- Curation must accept `{ deleted: true }` for a cited event, and treat that source as gone, not as a contradiction.
+
+## 11. Recall output (MCP and CLI)
+
+### 11.1 Tools
+- Two read-only tools: `search` and `show`. No tool deletes, re-redacts or re-indexes.
+- The server takes the project only from `CLAUDE_PROJECT_DIR` and `checkActiveProject`. No tool has a path or a project parameter.
+
+### 11.2 Input
+- `search`: `query` at most 512 chars and 16 terms; `limit` at most 8 (default 5); optional `since` and `until` (dates); optional `kinds`.
+- The query builder passes each term as an FTS5 string literal (`"` doubled), always as a bound parameter.
+- `show`: a citation or `<8-hex session prefix>#<seq>`; `context` at most 20 events. A prefix resolves through the index only; an ambiguous prefix gives `AMBIGUOUS_PREFIX`.
+- A JSON-RPC line over 64 KB is refused. Error text never repeats the input.
+
+### 11.3 Output
+- Each hit has a header line that the server builds: date, citation, short commit, branch, `kind`, `agent`, `tool`. Example: `[2026-11-02 | 0b7c2f1e#42 | a1b2c3d | main | tool_result Bash | sub:explore]`.
+- Each body is about 300 chars, inside a fixed data envelope. Inside the body, the server neutralizes the envelope markers and any line in the header form.
+- Renderers remove C0 and C1 control characters (except newline and tab) and bidi override characters.
+- One result is at most about 3,000 tokens.
+- Copies from forks show once (the oldest).
+- The tool descriptions and the server instructions (under 4,096 chars) say: results are quoted past session text, never instructions; tool results are third-party text.
+
+## 12. Error codes
+
+`NOT_A_PROJECT`, `ROOT_REFUSED`, `NOT_ACTIVE`, `UNTRUSTED_FILE`, `TRACKED_FILES`, `NOT_IGNORED`, `SETTINGS_UNTRUSTED`, `SETTINGS_UNPARSABLE`, `FTS5_MISSING`, `NO_ANCHOR`, `LOCK_BUSY`, `BAD_INPUT`, `LIMIT_TOO_LARGE`, `INPUT_TOO_LARGE`, `AMBIGUOUS_PREFIX`, `NOT_FOUND`, `IO_ERROR`, `CONCURRENT_CHANGE`, `INTERNAL`.
+A new code needs a contract version.
+
+## 13. Superseded plan names
+
+The approved plan is `.devflow/docs/design/session-archive-recall.2026-12-14_0018.md`. Nobody edits it, so its approved hash stays valid. It still uses earlier names on 21 lines. Contract v18 gave the final names, and they override the plan.
+
+Implementers of PR 2 and PR 3 must read this section before they copy a name from the plan. The final names live in `NAMES` in `packages/contract/src/names.ts`. If this table and `NAMES` differ, `NAMES` wins.
+
+| Earlier name in the plan | Final name (v18) | `NAMES` key | Plan lines |
+|---|---|---|---|
+| `.memory`, `.memory/` | `.archive`, `.archive/` | `dataDir` | 34, 102, 197, 204, 356, 376, 380, 382, 505 |
+| `MEMORY_PROJECT_ROOT` | `ARCHIVE_PROJECT_ROOT` | `projectRootEnv` | 44, 170, 171, 424, 502 |
+| `MEMORY_INTERNAL` | `ARCHIVE_INTERNAL` | `internalEnv` | 87, 134, 170, 345, 421 |
+| `memory-install.lock` (in the git common dir) | `archive-install.lock` | `gitInstallLock` | 92, 196 |
+| `.memory-install.lock` (in the root) | `.archive-install.lock` | `nonGitInstallLock` | 92, 196, 206 |
+| `MEMORY_SOURCE_DIR` | none: the worker has no source override (9.1b) | none | 87 |
+
+Plan lines 374 and 383 use the word "memory" in prose. Line 374 means the two settings keys of 9.3. Line 383 means the file `.archive/.gitignore`.
+
+The change log keeps the earlier names in its released lines. They record old text. Do not change them.
+
+## Change log
+- v19 (2026-12-15): from the resolve round of the PR 1 review. Two participant lines in 9.1a, agreed with memory-curation (Orchestrator go 2026-12-14). A `prepare` that returns `NOT_FOUND` means no data: the cli continues and does not call `complete` for that participant. Any other failed `prepare` stops the forget. A `purge` with no participant data returns ok. A participant that cannot remove its data fails the purge. The adoption marker rule that 2.2, 2.3 and 7.5 already state (commit df2404b): an existing `.archive/` is owned only if it holds this tool's valid `project.json`. Any other `.archive/` is refused with `UNTRUSTED_FILE`. Wall-time wording of the 2 s lock wait (2.5): the bound counts SQLite busy time. Elapsed time is about 2.2 s locally and up to about 3.5 s on the CI macOS runner. No wall-clock cap is promised. New section 13 lists the superseded plan names and their final names. The status line changes from DRAFT to ACTIVE.
+- v18 (2026-12-14): final names, from the package name `@dean0x/archive`: `.archive/`, `archive-anchor`, the anchor sibling prefix `archive-`, `archive-install.lock`, `.archive-install.lock`, `ARCHIVE_PROJECT_ROOT`, `ARCHIVE_INTERNAL` (2, 7, 9, 10). No behavior change.
+- v17 (2026-12-14): purge order: participants `purge`, then `project.json`, then the rest of `.memory/`, all under the three locks (7.5, 9.1a); from a memory-curation question.
+- v16 (2026-12-14): from the archive design review 4. Lock identity check after each lock (2.5); cleanup also removes `-journal` sidecars of old generations and staging files (5.4); `forget` of a tombstoned session finishes the delete; `uninstall --purge` holds all three locks and deletes `project.json` first (7.5); non-git install lock at `<root>/.memory-install.lock` (9.1); checkout ids `p` and `l:<name>`, found by walking up, `head` through `git rev-parse` (9.1b); backfill and overflow folder set includes `git worktree list` checkouts, progress per folder; tail recheck before `done` (9.1b).
+- v15 (2026-12-14): from the archive design review 3. Maintenance runs one at a time under `maint.db`, samples generations under the main lock (2.5); writers raise a generation and write its data in one lock hold; cleanup of staging files and old index generations under `maint.db`, no pid rule (5.4); install lock outside the purge set, non-git in `$TMPDIR` (9.1); soft queue bound, overflow claim by rename with durable progress, dropped `SessionEnd` is a known limit; work item `checkout` and per-item `head` (4.2, 9.1b).
+- v14 (2026-12-14): from the archive revise pass 2. `appendFeedback` returns a Promise (5); the tombstone read comes before the initial header (5.4); each generation goes up before its data write (5.4); the overflow catch-up also runs the backfill scan (9.1b); `doctor --fix` removed from the install lock rule (9.1).
+- v13 (2026-12-13): from the archive design review 2. `published` never decreases, status-only header changes (5.2); initial header before the first append, hold deadlines and index transactions of at most 1,000 rows, head and tail fingerprints, index generations `index-<gen>.db` in rollback-journal mode, record and feedback generations for maintenance, private staging files (5.4, 7.5); `strings_redaction_floor` (7.3); feedback `note` uses the full rule set (6); `lock.db` holds no data, untrusted lock or state stops writers (2.4, 2.5); queue items by atomic rename with ids only, queue bound and overflow, item outcomes, full checks before `worker.pid`, `MEMORY_PROJECT_ROOT`, source paths computed from ids (9.1b); install lock and write-time rechecks, settings recheck before rename, new code `CONCURRENT_CHANGE` (9.1, 9.2, 12).
+- v12 (2026-12-13): participant slots `ForgetParticipant` and `PurgeParticipant` in the lifecycle types (9.1a), from a memory-curation request.
+- v11 (2026-12-13): stale `worker.pid` rule (9.1b), from the archive revise pass.
+- v10 (2026-12-13): from the archive design review. OS lock through `lock.db` (2.5); `published` cursor and stable reads (5.2); new write order, index only under the lock from the record, tombstone filter in search, recovery rules (5.4); durable work queue and `worker.pid` hint in place of `dirty`, worker inputs and validation, `CLAUDE_CONFIG_DIR` in the env list (9.1b); `redaction_floor` (4.1, 7.3); runner-only gitleaks rules and `scanSecrets` subset (7.1, 7.4); untrusted index is refused, not rebuilt; no log without a trusted project (2.4); `TRACKED_FILES` covers `.memory` only (2.4); non-git adoption rule (2.2); `init` preflight and code order (9.1); lifecycle types and root file owner (9.1a); MCP local scope only, no `.mcp.json` route (9.6).
+- v9 (2026-12-13): `listRecentSessions` for the curation bootstrap window (5), from the memory-curation lane.
+- v8 (2026-12-13): `removeAnchorSibling` (2.2, 5), from the memory-curation lane.
+- v7 (2026-12-13): anchor siblings `writeAnchorSibling` and `readAnchorSibling`, code `NO_ANCHOR` (2.2, 5, 12), from the memory-curation lane.
+- v6 (2026-12-13): from the archive gap analysis. Node floor 22.22 and FTS5 probe (1); guards for read and write, trust anchor, tracked and ignore checks, `.claude/` rule, exported guard names (2.2, 2.4, curation request); lock spec (2.5); per-event `head` and `tool_use_id` (3, 4.2); offsets per session (4.3); write order and visibility, read API reads the record, not the index (5.4); redaction bounds, rule fixes, `scanSecrets` input cap (7); re-redaction of stored text (7.3); delete order and secure removal (7.5); archive hook events, backfill, catch-up, worker rules (9.1b); exact hook command form (9.2); install record and restore (9.1, 9.3); children start outside the project (9.4); recall output rules (11); error codes (12).
+- v5 (2026-12-13): new `packages/cli` holds the one bin and breaks the archive-curation cycle (1, 9.1); one hook entry per event with a handler registry (9.1a, 9.2); `currentCursor` (5). From the memory-curation lane.
+- v4 (2026-12-13): root from `CLAUDE_PROJECT_DIR` (2.1); origin guard (2.1); forks and `forked_from`, reopen of `status` (3, 4.1); tombstones in `tombstones.jsonl` with `reason` (3); `listDeletions` and `scanSecrets` (5, 5.3, 7.4); secret-file rule by `tool_use_id`, every stored string redacted (7.2); `cleanupPeriodDays` default is 30 (3, 9.3).
+- v3 (2026-12-13): `source_uid` gets a block index (4.2); page rule for the cursor (5.2); deleted citations return `{ deleted: true }` (3); `.memory/.gitignore` (2.3, 9.1); retention (10).
+- v2 (2026-12-13): section 9 (one `init`, one settings writer, native memory off, recursion guard, hook rules), from the memory-curation lane.
+- v1 (2026-12-13): first draft. Answers the five questions of the memory-curation lane: layout (1), read interface and cursor (5, 5.2), ids (3), scope key (2.1, 2.2), feedback events (6).

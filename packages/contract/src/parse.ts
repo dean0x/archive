@@ -1,0 +1,407 @@
+import {
+  isAgentId, isCheckout, isCitation, isCommitSha, isEventAgent, isFileComponent, isHash,
+  isItemId, isProjectId, isRecallCitation, isSessionId, isSourceUid, parseFeedbackId, subagentFileId,
+} from './ids.js';
+import { err, ok } from './result.js';
+import type { Result } from './result.js';
+import { EVENT_KINDS, FEEDBACK_KINDS, HOOK_EVENTS } from './types.js';
+import type {
+  ArchiveConfig, ArchiveEvent, ArchiveState, BackfillProgress, CursorOptions, EventKind, FeedbackEvent, FeedbackInput,
+  HookPayload, InstallState, ProjectFile, QueueItem, ReadEventsOptions, RecentSessionOptions, SearchParams,
+  SessionHeader, ShowParams, SourceFileOffset, SourceOffsets, Tombstone, WorkerPid,
+} from './types.js';
+
+type Decoder<T> = (input: unknown) => T | undefined;
+type Data = Readonly<Record<string, unknown>>;
+
+function guarded<T>(parse: () => Result<T>): Result<T> {
+  try {
+    return parse();
+  } catch {
+    // A hostile object can throw from reflection. Do not use its error text.
+    return err('BAD_INPUT');
+  }
+}
+
+function parseWith<T>(decode: Decoder<T>): (input: unknown) => Result<T> {
+  return (input) => guarded(() => {
+    const value = decode(input);
+    return value === undefined ? err('BAD_INPUT') : ok(value);
+  });
+}
+
+export function parseJson(input: unknown): Result<unknown> {
+  if (typeof input !== 'string') return err('BAD_INPUT');
+  return guarded(() => ok<unknown>(JSON.parse(input)));
+}
+
+// Copy own data fields. Do not read inherited fields or invoke accessor functions.
+function record(input: unknown, fields?: readonly string[], exact = true): Data | undefined {
+  if (input === null || typeof input !== 'object') return undefined;
+  const prototype: unknown = Object.getPrototypeOf(input);
+  if (prototype !== null && prototype !== Object.prototype) return undefined;
+  const keys = fields === undefined || exact ? Reflect.ownKeys(input) : fields;
+  const copy: Record<string, unknown> = { __proto__: null };
+  for (const key of keys) {
+    if (typeof key !== 'string' || (exact && fields !== undefined && !fields.includes(key))) return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(input, key);
+    if (descriptor === undefined) continue;
+    if (!Object.hasOwn(descriptor, 'value')) return undefined;
+    copy[key] = descriptor.value;
+  }
+  return copy;
+}
+
+function shape<T extends object>(fields: { [K in keyof T]-?: Decoder<T[K]> }): Decoder<T> {
+  const keys = Object.keys(fields) as (keyof T & string)[];
+  return (input) => {
+    const data = record(input, keys);
+    if (data === undefined) return undefined;
+    const pairs = [];
+    for (const key of keys) {
+      const value = fields[key](data[key]);
+      if (value === undefined) return undefined;
+      pairs.push([key, value] as const);
+    }
+    // Each pair passed the decoder for its key.
+    return Object.fromEntries(pairs) as T;
+  };
+}
+
+function dictionary<T>(validKey: (key: string) => boolean, decode: Decoder<T>): Decoder<Readonly<Record<string, T>>> {
+  return (input) => {
+    const data = record(input);
+    if (data === undefined) return undefined;
+    const pairs = [];
+    for (const key of Object.keys(data)) {
+      if (!validKey(key)) return undefined;
+      const value = decode(data[key]);
+      if (value === undefined) return undefined;
+      pairs.push([key, value] as const);
+    }
+    return Object.fromEntries(pairs);
+  };
+}
+
+function fromGuard<T>(guard: (input: unknown) => input is T): Decoder<T> {
+  return (input) => guard(input) ? input : undefined;
+}
+
+function nullable<T>(decode: Decoder<T>): Decoder<T | null> {
+  return (input) => input === null ? null : decode(input);
+}
+
+function oneOf<const T extends string | number>(...values: readonly T[]): Decoder<T> {
+  return (input) => values.find((value) => input === value);
+}
+
+function text(input: unknown): string | undefined {
+  return typeof input === 'string' ? input : undefined;
+}
+
+function withinChars(input: string, max: number): boolean {
+  if (input.length <= max) return true;
+  return input.length <= 2 * max && Array.from(input).length <= max;
+}
+
+function cappedText(max: number): Decoder<string> {
+  return (input) => typeof input === 'string' && withinChars(input, max) ? input : undefined;
+}
+
+function integer(input: unknown): number | undefined {
+  return typeof input === 'number' && Number.isSafeInteger(input) && input >= 0 ? input : undefined;
+}
+
+function positive(input: unknown): number | undefined {
+  const value = integer(input);
+  return value === 0 ? undefined : value;
+}
+
+function mtime(input: unknown): number | undefined {
+  return typeof input === 'number' && Number.isFinite(input) ? input : undefined;
+}
+
+function flag(input: unknown): boolean | undefined {
+  return typeof input === 'boolean' ? input : undefined;
+}
+
+const UTC = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z$/;
+const DATE_ONLY = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+function utc(input: unknown): string | undefined {
+  if (typeof input !== 'string' || input.length > 30 || !UTC.test(input)) return undefined;
+  const ms = Date.parse(input);
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== input.slice(0, 19)) return undefined;
+  return input;
+}
+
+function date(input: unknown): string | undefined {
+  if (typeof input === 'string' && input.length === 10 && DATE_ONLY.test(input)) {
+    return utc(`${input}T00:00:00Z`) === undefined ? undefined : input;
+  }
+  return utc(input);
+}
+
+function pathText(input: unknown): string | undefined {
+  return typeof input === 'string' && input.length !== 0 && !CONTROL.test(input) ? input : undefined;
+}
+
+function relativePath(input: unknown): string | undefined {
+  const path = pathText(input);
+  if (path === undefined || /^(?:[/\\]|[A-Za-z]:)/.test(path) || /(?:^|[/\\])\.\.(?:$|[/\\])/.test(path)) {
+    return undefined;
+  }
+  return path;
+}
+
+const sessionId = fromGuard(isSessionId);
+const projectId = fromGuard(isProjectId);
+const hash = fromGuard(isHash);
+const nullableCommit = nullable(fromGuard(isCommitSha));
+const nullableText = nullable(text);
+const eventKind = oneOf(...EVENT_KINDS);
+const hookEvent = oneOf(...HOOK_EVENTS);
+
+export const parseProject = parseWith(shape<ProjectFile>({
+  schema: oneOf(1), project_id: projectId, created_at: utc, remote: nullableText,
+}));
+
+const backfill: Decoder<BackfillProgress> = dictionary(isFileComponent, shape({
+  after: nullable(shape({ mtime_ms: mtime, session_id: sessionId })),
+  complete: flag,
+}));
+
+export const parseState = parseWith(shape<ArchiveState>({
+  published: integer, index_gen: integer, gen_record: integer, gen_feedback: integer,
+  strings_redaction_floor: integer, hmac_key: hash, last_expiry_at: nullable(utc), backfill,
+  overflow: nullable(shape({ after_session_id: nullable(sessionId), catchup_complete: flag, backfill })),
+}));
+
+const header = shape<SessionHeader>({
+  v: oneOf(1), type: oneOf('session'), session_id: sessionId, project_id: projectId,
+  cwd_rel: relativePath, git_branch: nullableText, head_start: nullableCommit, head_end: nullableCommit,
+  started_at: utc, ended_at: nullable(utc), last_event_at: utc, title: cappedText(120),
+  event_count: integer, capture_seq: integer, cc_version: nullableText,
+  redaction: shape({ rules: text, version: integer }), redaction_floor: integer,
+  status: oneOf('open', 'ended'), forked_from: nullable(sessionId),
+});
+
+export const parseHeader = parseWith<SessionHeader>(input => {
+  const value = header(input);
+  if (value?.capture_seq === 0 && value.event_count !== 0) return undefined;
+  return value;
+});
+
+const event = shape<ArchiveEvent>({
+  seq: positive, ts: utc, kind: eventKind, agent: fromGuard(isEventAgent), tool: nullableText,
+  tool_use_id: nullableText, head: nullableCommit, text, truncated: flag, redactions: integer,
+  source_uid: fromGuard(isSourceUid),
+});
+
+export const parseEvent = parseWith<ArchiveEvent>((input) => {
+  const value = event(input);
+  if (value === undefined) return undefined;
+  const { kind, text: body } = value;
+  const max = kind === 'user' || kind === 'assistant' || kind === 'summary' ? 8_000 : 2_000;
+  return withinChars(body, max) ? value : undefined;
+});
+
+const sourceFile = shape<SourceFileOffset>({
+  offset: integer, size: integer, mtime_ms: mtime, fingerprint: nullable(hash), head_fingerprint: hash,
+  tail_fingerprint: hash, last_seq: integer, open_tool_pairs: dictionary((key) => key.length > 0, flag),
+});
+
+export const parseSrc = parseWith(shape<SourceOffsets>({
+  files: dictionary((key) => key === 'main' || subagentFileId(key) !== undefined, (input) => {
+    const file = sourceFile(input);
+    return file !== undefined && file.offset <= file.size ? file : undefined;
+  }),
+  unknown_entries: integer, oversize_entries: integer,
+}));
+
+export const parseTombstone = parseWith(shape<Tombstone>({
+  n: positive, session_id: sessionId, deleted_at: utc, reason: oneOf('forget', 'retention'),
+}));
+
+const feedbackFields = {
+  kind: oneOf(...FEEDBACK_KINDS), item_id: fromGuard(isItemId), session_id: nullable(sessionId),
+  citation: nullable(fromGuard(isCitation)), note: cappedText(500),
+};
+
+export const parseFeedbackInput = parseWith(shape<FeedbackInput>(feedbackFields));
+
+export const parseFeedbackEvent = parseWith(shape<FeedbackEvent>({
+  ...feedbackFields,
+  id: (input) => {
+    const id = parseFeedbackId(input);
+    return id.ok ? id.value : undefined;
+  },
+  ts: utc,
+}));
+
+export const parseConfig = parseWith<ArchiveConfig>((input) => {
+  const data = record(input, ['retention_days']);
+  if (data === undefined) return undefined;
+  if (!Object.hasOwn(data, 'retention_days')) return {};
+  const days = integer(data.retention_days);
+  return days === undefined ? undefined : { retention_days: days };
+});
+
+// Old settings can have wrong types. Copy JSON data without calling user code.
+function jsonData(input: unknown, budget: { left: number }, depth: number): unknown {
+  if (budget.left <= 0 || depth > 64) return undefined;
+  budget.left -= 1;
+  if (input === null || typeof input === 'boolean' || typeof input === 'string' ||
+    (typeof input === 'number' && Number.isFinite(input))) return input;
+  if (Array.isArray(input)) {
+    const length = integer(Object.getOwnPropertyDescriptor(input, 'length')?.value);
+    if (length === undefined || length > budget.left) return undefined;
+    const values: unknown[] = [];
+    for (let i = 0; i < length; i++) {
+      const value = jsonData(Object.getOwnPropertyDescriptor(input, i)?.value, budget, depth + 1);
+      if (value === undefined) return undefined;
+      values.push(value);
+    }
+    return values;
+  }
+  const data = record(input);
+  if (data === undefined) return undefined;
+  const entries = [];
+  for (const key of Object.keys(data)) {
+    const value = jsonData(data[key], budget, depth + 1);
+    if (value === undefined) return undefined;
+    entries.push([key, value] as const);
+  }
+  return Object.fromEntries(entries);
+}
+
+export const parseInstall = parseWith<InstallState>((input) => {
+  const fields = ['autoMemoryEnabled', 'autoDreamEnabled'] as const;
+  const data = record(input, fields);
+  if (data === undefined) return undefined;
+  const snapshot: Partial<Record<(typeof fields)[number], unknown>> = {};
+  const budget = { left: 65_536 };
+  for (const key of fields) {
+    if (!Object.hasOwn(data, key)) continue;
+    const value = jsonData(data[key], budget, 0);
+    if (value === undefined) return undefined;
+    snapshot[key] = value;
+  }
+  return snapshot;
+});
+
+export const parseQueueItem = parseWith(shape<QueueItem>({
+  v: oneOf(1), event: hookEvent, session_id: sessionId, agent_id: nullable(fromGuard(isAgentId)),
+  checkout: fromGuard(isCheckout), at: utc,
+}));
+
+export const parseWorkerPid = parseWith(shape<WorkerPid>({ pid: positive, started_at: utc }));
+
+export const parseHookPayload = parseWith<HookPayload>((input) => {
+  const data = record(input, ['hook_event_name', 'session_id', 'agent_id', 'cwd', 'transcript_path'], false);
+  if (data === undefined) return undefined;
+  const eventName = hookEvent(data.hook_event_name);
+  const session = sessionId(data.session_id);
+  const agent = data.agent_id ?? null;
+  const cwd = pathText(data.cwd);
+  const transcript = pathText(data.transcript_path);
+  if (eventName === undefined || session === undefined || (agent !== null && !isAgentId(agent)) ||
+    (eventName === 'SubagentStop' && agent === null) || (Object.hasOwn(data, 'cwd') && cwd === undefined) ||
+    (Object.hasOwn(data, 'transcript_path') && transcript === undefined)) return undefined;
+  return {
+    hook_event_name: eventName, session_id: session, agent_id: agent,
+    ...(cwd === undefined ? {} : { cwd }),
+    ...(transcript === undefined ? {} : { transcript_path: transcript }),
+  };
+});
+
+function eventKinds(input: unknown): readonly EventKind[] | undefined {
+  if (!Array.isArray(input)) return undefined;
+  const length = integer(Object.getOwnPropertyDescriptor(input, 'length')?.value);
+  if (length === undefined || length > EVENT_KINDS.length) return undefined;
+  const kinds: EventKind[] = [];
+  for (let i = 0; i < length; i++) {
+    const kind = eventKind(Object.getOwnPropertyDescriptor(input, i)?.value);
+    if (kind === undefined) return undefined;
+    kinds.push(kind);
+  }
+  return kinds;
+}
+
+function limitOf(data: Data, fallback: number, max: number): Result<number> {
+  if (!Object.hasOwn(data, 'limit')) return ok(fallback);
+  const value = positive(data.limit);
+  if (value === undefined) return err('BAD_INPUT');
+  return value > max ? err('LIMIT_TOO_LARGE') : ok(value);
+}
+
+const PAGE_SIZE = 100;
+const PAGE_MAX = 1_000;
+
+export function parseCursorOptions(input: unknown): Result<CursorOptions> {
+  return guarded(() => {
+    const data = record(input, ['afterCursor', 'limit']);
+    if (data === undefined) return err('BAD_INPUT');
+    const afterCursor = Object.hasOwn(data, 'afterCursor') ? integer(data.afterCursor) : 0;
+    if (afterCursor === undefined) return err('BAD_INPUT');
+    const limit = limitOf(data, PAGE_SIZE, PAGE_MAX);
+    return limit.ok ? ok({ afterCursor, limit: limit.value }) : limit;
+  });
+}
+
+export function parseRecentSessionOptions(input: unknown): Result<RecentSessionOptions> {
+  return guarded(() => {
+    const data = record(input, ['limit']);
+    if (data === undefined) return err('BAD_INPUT');
+    const limit = limitOf(data, 10, 50);
+    return limit.ok ? ok({ limit: limit.value }) : limit;
+  });
+}
+
+export function parseReadEventsOptions(input: unknown): Result<ReadEventsOptions> {
+  return guarded(() => {
+    const data = record(input, ['afterSeq', 'limit', 'kinds']);
+    if (data === undefined) return err('BAD_INPUT');
+    const afterSeq = Object.hasOwn(data, 'afterSeq') ? integer(data.afterSeq) : 0;
+    const kinds = eventKinds(data.kinds);
+    if (afterSeq === undefined || (Object.hasOwn(data, 'kinds') && kinds === undefined)) return err('BAD_INPUT');
+    const limit = limitOf(data, PAGE_SIZE, PAGE_MAX);
+    return limit.ok ? ok({ afterSeq, limit: limit.value, ...(kinds === undefined ? {} : { kinds }) }) : limit;
+  });
+}
+
+export function parseSearchParams(input: unknown): Result<SearchParams> {
+  return guarded(() => {
+    const data = record(input, ['query', 'limit', 'since', 'until', 'kinds']);
+    if (data === undefined || typeof data.query !== 'string') return err('BAD_INPUT');
+    const query = data.query;
+    if (!withinChars(query, 512)) return err('INPUT_TOO_LARGE');
+    if (query.trim() === '' || CONTROL.test(query)) return err('BAD_INPUT');
+    if (query.trim().split(/\s+/u).length > 16) return err('INPUT_TOO_LARGE');
+    const limit = limitOf(data, 5, 8);
+    if (!limit.ok) return limit;
+    const since = date(data.since);
+    const until = date(data.until);
+    const kinds = eventKinds(data.kinds);
+    if ((Object.hasOwn(data, 'since') && since === undefined) || (Object.hasOwn(data, 'until') && until === undefined) ||
+      (Object.hasOwn(data, 'kinds') && kinds === undefined)) return err('BAD_INPUT');
+    return ok({
+      query, limit: limit.value,
+      ...(since === undefined ? {} : { since }), ...(until === undefined ? {} : { until }),
+      ...(kinds === undefined ? {} : { kinds }),
+    });
+  });
+}
+
+export function parseShowParams(input: unknown): Result<ShowParams> {
+  return guarded(() => {
+    const data = record(input, ['citation', 'context']);
+    if (data === undefined || !isRecallCitation(data.citation)) return err('BAD_INPUT');
+    const { citation } = data;
+    if (!Object.hasOwn(data, 'context')) return ok({ citation });
+    const context = integer(data.context);
+    if (context === undefined) return err('BAD_INPUT');
+    return context > 20 ? err('LIMIT_TOO_LARGE') : ok({ citation, context });
+  });
+}

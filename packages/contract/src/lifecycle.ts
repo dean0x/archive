@@ -1,0 +1,23 @@
+import type { Result } from './result.js';
+import type { HookEvent, HookPayload, ProjectRef } from './types.js';
+
+export type HookHandler = (
+  event: HookEvent,
+  payload: HookPayload,
+  p: ProjectRef,
+  timeBudgetMs: number,
+) => Result<{ additionalContext?: string }>;
+
+export type Install = (p: ProjectRef) => Result<void>;
+export type Uninstall = (p: ProjectRef) => Result<void>;
+export type Doctor<Report = unknown> = (p: ProjectRef) => Result<Report>;
+
+export interface ForgetParticipant {
+  prepare(p: ProjectRef, sessionIds: readonly string[]): Result<{ token: string }>;
+  complete(p: ProjectRef, token: string, outcome: { ok: boolean }): Result<void>;
+  match(p: ProjectRef, regex: RegExp, deadlineMs: number): Result<{ hits: { itemId: string }[]; complete: boolean }>;
+}
+
+export interface PurgeParticipant {
+  purge(p: ProjectRef): Result<void>;
+}

@@ -1,0 +1,152 @@
+import fs, { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { err, NAMES, ok, parseStagingName } from '@internal/contract';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import {
+  appendPrivate, atomicWrite, createPrivate, makePrivateDir, openFileDescriptors, pidAlive, readPrivate, stagingName,
+  truncateToLastNewline,
+} from '../src/fsx.js';
+
+let root: string;
+beforeEach(() => { root = mkdtempSync(join(homedir(), 'fsx-')); });
+afterEach(() => {
+  vi.restoreAllMocks();
+  syncBuiltinESMExports();
+  rmSync(root, { recursive: true });
+});
+
+it('creates private directories and never clobbers an exclusive file', () => {
+  const dir = join(root, NAMES.archiveDir);
+  const file = join(dir, NAMES.feedback);
+  expect(makePrivateDir(dir)).toEqual(ok(undefined));
+  expect(statSync(dir).mode & 0o777).toBe(0o700);
+  expect(createPrivate(file, 'first')).toEqual(ok(undefined));
+  expect(createPrivate(file, 'second').ok).toBe(false);
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  expect(readFileSync(file, 'utf8')).toBe('first');
+});
+
+it('leaves an occupied staging name and its target intact', () => {
+  const file = join(root, NAMES.state);
+  const name = stagingName(NAMES.state);
+  expect(name.ok).toBe(true);
+  if (!name.ok) return;
+  expect(parseStagingName(name.value)).toEqual(name);
+  const planted = join(root, name.value);
+  symlinkSync(file, planted);
+  expect(atomicWrite(file, 'new', () => name)).toEqual(err('UNTRUSTED_FILE'));
+  expect(existsSync(file)).toBe(false);
+  writeFileSync(file, 'old', { mode: 0o600 });
+  expect(readFileSync(planted, 'utf8')).toBe('old');
+  expect(atomicWrite(file, 'new')).toEqual(ok(undefined));
+  expect(readFileSync(file, 'utf8')).toBe('new');
+});
+
+it('refuses a linked or non-private file on read, append and replace', () => {
+  const file = join(root, NAMES.feedback);
+  const link = join(root, NAMES.tombstones);
+  writeFileSync(file, 'old', { mode: 0o600 });
+  symlinkSync(file, link);
+  chmodSync(file, 0o644);
+  for (const path of [file, link]) {
+    expect(readPrivate(path, 20)).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
+    expect(appendPrivate(path, 'new')).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
+    expect(atomicWrite(path, 'new')).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
+  }
+  expect(readFileSync(file, 'utf8')).toBe('old');
+});
+
+it('keeps only complete lines and bounds reads', () => {
+  const file = join(root, NAMES.feedback);
+  expect(appendPrivate(file, 'one\ntwo\npartial')).toEqual(ok(undefined));
+  expect(readPrivate(file, 3)).toMatchObject({ error: { code: 'INPUT_TOO_LARGE' } });
+  expect(truncateToLastNewline(file)).toEqual(ok(undefined));
+  expect(readFileSync(file, 'utf8')).toBe('one\ntwo\n');
+  expect(truncateToLastNewline(file)).toEqual(ok(undefined));
+});
+
+it('classifies permission denial as alive and refuses process group ids', () => {
+  expect(pidAlive(process.pid)).toEqual(ok(true));
+  expect(pidAlive(0)).toMatchObject({ error: { code: 'BAD_INPUT' } });
+  expect(pidAlive(1, () => { throw Object.assign(new Error(), { code: 'EPERM' }); })).toEqual(ok(true));
+  expect(pidAlive(1, () => { throw Object.assign(new Error(), { code: 'ESRCH' }); })).toEqual(ok(false));
+});
+
+it('does not treat a directory as a regular file', () => {
+  const file = join(root, NAMES.state);
+  mkdirSync(file, { mode: 0o700 });
+  expect(readPrivate(file, 10)).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
+});
+
+const hostLists = process.platform === 'darwin' || process.platform === 'linux';
+
+it.runIf(hostLists)('lists the open regular files without a per-entry stat', () => {
+  const fd = openSync(join(root, NAMES.state), constants.O_RDWR | constants.O_CREAT, 0o600);
+  try {
+    const listed = openFileDescriptors();
+    expect(listed.ok && listed.value.has(fd)).toBe(true);
+  } finally {
+    closeSync(fd);
+  }
+});
+
+function closedDescriptor(): number {
+  const fd = openSync(join(root, NAMES.state), constants.O_RDWR | constants.O_CREAT, 0o600);
+  closeSync(fd);
+  return fd;
+}
+
+it.runIf(hostLists)('skips a listed descriptor that is already closed', () => {
+  const listed = openFileDescriptors(() => [String(closedDescriptor())]);
+  expect(listed).toEqual(ok(new Map()));
+});
+
+it.runIf(hostLists)('fails closed on a listing error or a stray name', () => {
+  const fault = () => { throw Object.assign(new Error('fixture'), { code: 'EIO' }); };
+  expect(openFileDescriptors(fault)).toEqual(err('IO_ERROR'));
+  expect(openFileDescriptors(() => ['0', 'x'])).toEqual(err('IO_ERROR'));
+  expect(openFileDescriptors(() => ['99999999999'])).toEqual(err('IO_ERROR'));
+});
+
+it.runIf(hostLists)('accepts a listing of exactly 4,096 names and refuses 4,097', () => {
+  const closed = String(closedDescriptor());
+  expect(openFileDescriptors(() => Array.from({ length: 4_096 }, () => closed))).toEqual(ok(new Map()));
+  expect(openFileDescriptors(() => Array.from({ length: 4_097 }, () => closed))).toEqual(err('IO_ERROR'));
+});
+
+it.runIf(hostLists)('refuses a ten digit descriptor name above the 32-bit limit before any status call', () => {
+  const status = vi.spyOn(fs, 'fstatSync');
+  syncBuiltinESMExports();
+  expect(openFileDescriptors(() => ['2147483648'])).toEqual(err('IO_ERROR'));
+  expect(status).not.toHaveBeenCalled();
+  expect(openFileDescriptors(() => ['2147483647'])).toEqual(ok(new Map()));
+});
+
+it.runIf(hostLists)('fails closed if a listed descriptor has a status error other than being closed', () => {
+  const fd = openSync(join(root, NAMES.state), constants.O_RDWR | constants.O_CREAT, 0o600);
+  const status = fs.fstatSync;
+  vi.spyOn(fs, 'fstatSync').mockImplementation(((target: number, ...rest: never[]) => {
+    if (target === fd) throw Object.assign(new Error('fixture status error'), { code: 'EIO' });
+    return status(target, ...rest);
+  }) as typeof fs.fstatSync);
+  syncBuiltinESMExports();
+  try {
+    expect(openFileDescriptors(() => [String(fd)])).toEqual(err('IO_ERROR'));
+  } finally {
+    closeSync(fd);
+  }
+});
+
+it('fails closed on an unsupported platform without listing anything', () => {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+  const list = vi.fn(() => ['0']);
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    expect(openFileDescriptors(list)).toEqual(err('IO_ERROR'));
+  } finally {
+    if (original !== undefined) Object.defineProperty(process, 'platform', original);
+  }
+  expect(list).not.toHaveBeenCalled();
+});

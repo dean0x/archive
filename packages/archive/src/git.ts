@@ -1,0 +1,61 @@
+import { execFileSync } from 'node:child_process';
+import { isAbsolute, normalize } from 'node:path';
+import { NAMES, err, ok } from '@internal/contract';
+import type { Result } from '@internal/contract';
+
+const TIMEOUT_MS = 1_000;
+const MAX_OUTPUT = 1024 * 1024;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const NO_REPO = Buffer.from(`fatal: not a git repository (or any of the parent directories): ${NAMES.gitDir}\n`);
+
+type GitExit = { readonly status: 0 | 1 | 128; readonly stdout: Buffer; readonly stderr: Buffer };
+
+// Use Git's argv and exit status. Do not inherit Git variables that redirect its searches.
+function runGit(cwd: string, args: readonly string[]): Result<GitExit> {
+  if (!isAbsolute(cwd) || CONTROL.test(cwd)) return err('NOT_A_PROJECT');
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  try {
+    const stdout = execFileSync('git', args, {
+      cwd, env: { ...env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_DISCOVERY_ACROSS_FILESYSTEM: '1' },
+      shell: false, timeout: TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return ok({ status: 0, stdout, stderr: Buffer.alloc(0) });
+  } catch (cause) {
+    if (typeof cause === 'object' && cause !== null && 'status' in cause &&
+      (cause.status === 1 || cause.status === 128) && 'stdout' in cause && 'stderr' in cause &&
+      Buffer.isBuffer(cause.stdout) && Buffer.isBuffer(cause.stderr)) {
+      return ok({ status: cause.status, stdout: cause.stdout, stderr: cause.stderr });
+    }
+    return err('IO_ERROR');
+  }
+}
+
+export function gitCommonDir(cwd: string): Result<string | null> {
+  const git = runGit(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--is-inside-work-tree', '--is-bare-repository']);
+  if (!git.ok) return err('NOT_A_PROJECT');
+  const { status, stdout, stderr } = git.value;
+  if (status === 128 && stdout.length === 0 && NO_REPO.equals(stderr)) return ok(null);
+  if (status !== 0) return err('NOT_A_PROJECT');
+  const [dir, inside, bare, end, extra] = stdout.toString('utf8').split('\n', 5);
+  if (dir === undefined || !Buffer.from(`${dir}\n${inside}\n${bare}\n`).equals(stdout) || !isAbsolute(dir) ||
+    normalize(dir) !== dir || CONTROL.test(dir) || inside !== 'true' || bare !== 'false' || end !== '' || extra !== undefined) {
+    return err('NOT_A_PROJECT');
+  }
+  return ok(dir);
+}
+
+export function gitTracked(root: string, relativePath: string): Result<boolean> {
+  const git = runGit(root, ['--literal-pathspecs', 'ls-files', '-z', '--', relativePath]);
+  if (!git.ok || git.value.status !== 0) return err('IO_ERROR');
+  const { stdout } = git.value;
+  if (stdout.length > 0 && stdout.at(-1) !== 0) return err('IO_ERROR');
+  return ok(stdout.length > 0);
+}
+
+export function gitIgnored(root: string, relativePath: string): Result<boolean> {
+  const git = runGit(root, ['check-ignore', '-q', '--', relativePath]);
+  if (!git.ok || git.value.stdout.length !== 0 || git.value.stderr.length !== 0) return err('IO_ERROR');
+  if (git.value.status === 0) return ok(true);
+  return git.value.status === 1 ? ok(false) : err('IO_ERROR');
+}

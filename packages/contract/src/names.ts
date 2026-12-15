@@ -1,0 +1,59 @@
+import { err, ok } from './result.js';
+import type { Result } from './result.js';
+
+// The published npm package and its command (founder decision D-561).
+export const PUBLISHED_PACKAGE_NAME = '@dean0x/archive';
+export const CLI_COMMAND_NAME = 'archive';
+
+export const NAMES = Object.freeze({
+  dataDir: '.archive',
+  ignoreFile: '.gitignore',
+  project: 'project.json',
+  archiveDir: 'archive',
+  curationDir: 'curation',
+  config: 'config.json',
+  install: 'install.json',
+  state: 'state.json',
+  sessionsDir: 'sessions',
+  jsonSuffix: '.json',
+  jsonlSuffix: '.jsonl',
+  sourceSuffix: '.src.json',
+  feedback: 'feedback.jsonl',
+  tombstones: 'tombstones.jsonl',
+  indexPrefix: 'index-',
+  databaseSuffix: '.db',
+  journalSuffix: '-journal',
+  walSuffix: '-wal',
+  shmSuffix: '-shm',
+  lock: 'lock.db',
+  maintenanceLock: 'maint.db',
+  gitInstallLock: 'archive-install.lock',
+  nonGitInstallLock: '.archive-install.lock',
+  anchorPrefix: 'archive-',
+  anchor: 'archive-anchor',
+  queueDir: 'queue',
+  queueOverflow: '.overflow',
+  queueOverflowClaimed: '.overflow-claimed',
+  queueTempPrefix: '.tmp-',
+  stagingSuffix: '.tmp',
+  workerPid: 'worker.pid',
+  errorLog: 'errors.log',
+  gitDir: '.git',
+  gitWorktreesDir: 'worktrees',
+  claudeDir: '.claude',
+  claudeProjectsDir: 'projects',
+  claudeSkillsDir: 'skills',
+  settingsLocal: 'settings.local.json',
+  subagentsDir: 'subagents',
+  subagentPrefix: 'agent-',
+  captureWorkerCommand: 'capture-worker',
+  claudeProjectDirEnv: 'CLAUDE_PROJECT_DIR',
+  claudeConfigDirEnv: 'CLAUDE_CONFIG_DIR',
+  projectRootEnv: 'ARCHIVE_PROJECT_ROOT',
+  internalEnv: 'ARCHIVE_INTERNAL',
+});
+
+export function indexName(generation: number): Result<string> {
+  if (!Number.isSafeInteger(generation) || generation < 0) return err('BAD_INPUT');
+  return ok(`${NAMES.indexPrefix}${generation}${NAMES.databaseSuffix}`);
+}

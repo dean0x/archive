@@ -1,0 +1,22 @@
+{
+  "name": "@internal/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "archive": "./dist/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@internal/archive": "0.0.0",
+    "@internal/contract": "0.0.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}
