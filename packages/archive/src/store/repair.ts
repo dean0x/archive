@@ -1,0 +1,293 @@
+import { join } from 'node:path';
+import { NAMES, ok, parseIndexName, parseSessionId, parseStagingName } from '@internal/contract';
+import type { ErrorCode, ProjectRef, Result, SessionHeader, SessionId } from '@internal/contract';
+import { CAPTURE_HOLD_MS } from '../deadline.js';
+import type { Deadline } from '../deadline.js';
+import { listPrivateDir, removePrivate } from '../fsx.js';
+import { archivePath, guardPath } from '../guards.js';
+import { withLock, withMaintLock } from '../lock.js';
+import { listSessionFiles, scanAllHeaders, writeHeader } from './headers.js';
+import type { SessionFile } from './headers.js';
+import { readTail } from './jsonl.js';
+import { pathsForHeader, sessionMonthPath } from './paths.js';
+import { publishCapture, raiseRecordGeneration, readState, readStateOrNew, writeState } from './state.js';
+import { readTombstones } from './tombstones.js';
+import { LOCK_WAIT_MS, NO_INDEXER, lockOptions, runIndexer, timeLeft } from './writer.js';
+import type { CaptureOptions, Indexer } from './writer.js';
+
+const MAX_ARCHIVE_ENTRIES = 100_000;
+
+export interface RepairResult {
+  /** Tombstoned sessions that still had files. */
+  readonly purged: number;
+  /** Sessions that got a header for valid lines above `event_count`. */
+  readonly repaired: number;
+  /** Sessions or files that repair left alone because they failed a check. `doctor` reports them. */
+  readonly damaged: number;
+  /** False if the hold deadline stopped repair. Call it again. */
+  readonly complete: boolean;
+  readonly indexError: ErrorCode | null;
+}
+
+export interface StagingCleanup {
+  readonly removed: number;
+  /** Candidates that failed a path guard. They are never deleted. */
+  readonly untrusted: number;
+  /** True if another process holds `maint.db`. Nothing was deleted. */
+  readonly busy: boolean;
+}
+
+type FileKind = 'events' | 'source' | 'header';
+// The order is the order of deletion. The header goes last, so a crash leaves what the next start purges.
+const FILE_KINDS: readonly (readonly [string, FileKind])[] = [
+  [NAMES.sourceSuffix, 'source'], [NAMES.jsonlSuffix, 'events'], [NAMES.jsonSuffix, 'header'],
+];
+const DELETE_ORDER: readonly FileKind[] = ['events', 'source', 'header'];
+
+function sessionFile(name: string): { readonly id: SessionId; readonly kind: FileKind } | undefined {
+  for (const [suffix, kind] of FILE_KINDS) {
+    if (!name.endsWith(suffix)) continue;
+    const id = parseSessionId(name.slice(0, -suffix.length));
+    return id.ok ? { id: id.value, kind } : undefined;
+  }
+  return undefined;
+}
+
+/** The name that an atomic write started from. `undefined` if the name is not a temp name of `stagingName`. */
+function tempBase(name: string): string | undefined {
+  if (!parseStagingName(name).ok) return undefined;
+  const stem = name.slice(0, -NAMES.stagingSuffix.length);
+  const random = stem.lastIndexOf('.');
+  const pid = stem.lastIndexOf('.', random - 1);
+  return pid > 0 ? stem.slice(0, pid) : undefined;
+}
+
+/** A name is only a candidate. The guard and the owner check decide, and a failed check is counted, not deleted. */
+function removeFile(p: ProjectRef, relPath: string): Result<'removed' | 'untrusted'> {
+  const guard = guardPath(p, relPath, 'write');
+  if (!guard.ok) return guard.error.code === 'UNTRUSTED_FILE' ? ok('untrusted') : guard;
+  const removed = removePrivate(join(p.root, relPath));
+  if (removed.ok) return ok('removed');
+  return removed.error.code === 'UNTRUSTED_FILE' ? ok('untrusted') : removed;
+}
+
+function sessionFilePath(file: SessionFile): Result<string> {
+  const dir = sessionMonthPath(file.year, file.month);
+  return dir.ok ? ok(join(dir.value, file.name)) : dir;
+}
+
+interface Progress {
+  readonly raise: () => Result<void>;
+}
+
+function purgeTombstoned(
+  p: ProjectRef, files: readonly SessionFile[], dead: ReadonlySet<string>, progress: Progress,
+): Result<{ readonly purged: number; readonly untrusted: number }> {
+  const doomed = files.flatMap(file => {
+    const parsed = sessionFile(file.name);
+    return parsed !== undefined && dead.has(parsed.id) ? [{ file, ...parsed }] : [];
+  }).sort((a, b) => DELETE_ORDER.indexOf(a.kind) - DELETE_ORDER.indexOf(b.kind));
+  if (doomed.length === 0) return ok({ purged: 0, untrusted: 0 });
+  const raised = progress.raise();
+  if (!raised.ok) return raised;
+  let untrusted = 0;
+  for (const item of doomed) {
+    const path = sessionFilePath(item.file);
+    if (!path.ok) return path;
+    const removal = removeFile(p, path.value);
+    if (!removal.ok) return removal;
+    if (removal.value === 'untrusted') untrusted += 1;
+  }
+  return ok({ purged: new Set(doomed.map(item => item.id)).size, untrusted });
+}
+
+/** Only files that the main lock alone guards: a maintenance run may prepare other temp files while it lives. */
+function removeLeftoverTemps(p: ProjectRef, files: readonly SessionFile[]): Result<void> {
+  for (const file of files) {
+    const base = tempBase(file.name);
+    const kind = base === undefined ? undefined : sessionFile(base)?.kind;
+    if (kind !== 'header' && kind !== 'source') continue;
+    const path = sessionFilePath(file);
+    if (!path.ok) return path;
+    const removal = removeFile(p, path.value);
+    if (!removal.ok) return removal;
+  }
+  const archive = archivePath('');
+  const listed = listArchive(p);
+  if (!listed.ok) return listed;
+  for (const name of listed.value) {
+    if (tempBase(name) !== NAMES.state) continue;
+    const removal = removeFile(p, join(archive, name));
+    if (!removal.ok) return removal;
+  }
+  return ok(undefined);
+}
+
+function listArchive(p: ProjectRef): Result<readonly string[]> {
+  const relPath = archivePath('');
+  const guard = guardPath(p, relPath, 'read');
+  if (!guard.ok) return guard;
+  const names = listPrivateDir(join(p.root, relPath), MAX_ARCHIVE_ENTRIES);
+  if (names.ok) return names;
+  return names.error.code === 'NOT_FOUND' ? ok([]) : names;
+}
+
+function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline): Result<RepairResult> {
+  const indexer: Indexer = options.indexer ?? NO_INDEXER;
+  let raised = false;
+  const progress: Progress = {
+    raise: () => {
+      if (raised) return ok(undefined);
+      const done = raiseRecordGeneration(p);
+      raised = done.ok;
+      return done;
+    },
+  };
+
+  // The key exists before any capture parses a source entry that needs it.
+  const loaded = readStateOrNew(p);
+  if (!loaded.ok) return loaded;
+  if (!loaded.value.stored) {
+    const stored = writeState(p, loaded.value.state);
+    if (!stored.ok) return stored;
+  }
+  const tombstones = readTombstones(p);
+  if (!tombstones.ok) return tombstones;
+  const dead = new Set<string>(tombstones.value.map(tombstone => tombstone.session_id));
+  const files = listSessionFiles(p);
+  if (!files.ok) return files;
+
+  const purge = purgeTombstoned(p, files.value, dead, progress);
+  if (!purge.ok) return purge;
+  const temps = removeLeftoverTemps(p, files.value);
+  if (!temps.ok) return temps;
+
+  let complete = true;
+  let indexError: ErrorCode | null = null;
+  if (dead.size > 0) {
+    const removed = runIndexer(() => indexer.removeSessions(p, [...dead] as SessionId[], deadline));
+    if (!removed.ok) indexError = removed.error.code;
+    else if (!removed.value.complete) complete = false;
+  }
+
+  const scanned = scanAllHeaders(p);
+  if (!scanned.ok) return scanned;
+  const live = scanned.value.filter(header => !dead.has(header.session_id));
+  const stateNow = readState(p);
+  if (!stateNow.ok) return stateNow;
+  let published = stateNow.value.published;
+  // A crash between steps 5 and 6 left a header above published. Fix that first, so no new value repeats it.
+  const highest = live.reduce((most, header) => Math.max(most, header.capture_seq), 0);
+  if (highest > published) {
+    const raise = progress.raise();
+    if (!raise.ok) return raise;
+    const publish = publishCapture(p, highest);
+    if (!publish.ok) return publish;
+    published = highest;
+  }
+
+  let repaired = 0;
+  let damaged = purge.value.untrusted;
+  let repairing = true;
+  const current: SessionHeader[] = [];
+  for (const header of live) {
+    const paths = pathsForHeader(header);
+    const tail = paths.ok ? readTail(p, paths.value.events, header.event_count) : paths;
+    if (!tail.ok || tail.value.lastSeq < header.event_count) {
+      damaged += 1;
+      current.push(header);
+      continue;
+    }
+    if (tail.value.lastSeq === header.event_count || !repairing) {
+      current.push(header);
+      continue;
+    }
+    if (!timeLeft(deadline).ok) {
+      repairing = false;
+      complete = false;
+      current.push(header);
+      continue;
+    }
+    const raise = progress.raise();
+    if (!raise.ok) return raise;
+    const captureSeq = published + 1;
+    const fixed: SessionHeader = {
+      ...header, event_count: tail.value.lastSeq, capture_seq: captureSeq,
+      last_event_at: tail.value.events.at(-1)?.ts ?? header.last_event_at,
+    };
+    const written = writeHeader(p, fixed);
+    if (!written.ok) return written;
+    const publish = publishCapture(p, captureSeq);
+    if (!publish.ok) return publish;
+    published = captureSeq;
+    repaired += 1;
+    current.push(fixed);
+  }
+
+  if (indexError === null) {
+    for (const header of current) {
+      if (header.event_count === 0) continue;
+      if (!timeLeft(deadline).ok) {
+        complete = false;
+        break;
+      }
+      const indexed = runIndexer(() => indexer.indexSession(p, header, deadline));
+      if (!indexed.ok) {
+        indexError = indexed.error.code;
+        break;
+      }
+      if (!indexed.value.complete) {
+        complete = false;
+        break;
+      }
+    }
+  }
+  return ok({ purged: purge.value.purged, repaired, damaged, complete, indexError });
+}
+
+/**
+ * The first work of a capture worker, in one hold of the main lock (contract 5.4): make the state file, purge
+ * tombstoned sessions, give headers to valid lines above `event_count`, raise `published` to the highest header
+ * value and catch the index up. Call it again while `complete` is false, up to a fixed number of rounds.
+ */
+export function repairAtStart(p: ProjectRef, options: CaptureOptions = {}): Result<RepairResult> {
+  return withLock(
+    p, options.waitMs ?? LOCK_WAIT_MS, CAPTURE_HOLD_MS, deadline => repairLocked(p, options, deadline), lockOptions(options),
+  );
+}
+
+function isStale(name: string, currentGeneration: number): boolean {
+  const base = name.endsWith(NAMES.journalSuffix) ? name.slice(0, -NAMES.journalSuffix.length) : name;
+  if (!base.startsWith(NAMES.indexPrefix)) return false;
+  if (parseStagingName(base).ok) return true;
+  const generation = parseIndexName(base);
+  return generation.ok && generation.value !== currentGeneration;
+}
+
+function cleanLocked(p: ProjectRef): Result<StagingCleanup> {
+  const state = readState(p);
+  if (!state.ok) return state.error.code === 'NOT_FOUND' ? ok({ removed: 0, untrusted: 0, busy: false }) : state;
+  const names = listArchive(p);
+  if (!names.ok) return names;
+  let removed = 0;
+  let untrusted = 0;
+  for (const name of names.value) {
+    if (!isStale(name, state.value.index_gen)) continue;
+    const removal = removeFile(p, archivePath(name));
+    if (!removal.ok) return removal;
+    if (removal.value === 'removed') removed += 1;
+    else untrusted += 1;
+  }
+  return ok({ removed, untrusted, busy: false });
+}
+
+/**
+ * Delete the leftovers of index replacements (contract 5.4): every `index-*.tmp`, every index file that is not the
+ * current generation, and their journals. It runs only while this process holds `maint.db` with zero wait, so no
+ * live maintenance run owns a file that it deletes. No pid decides. The journal of the current index stays.
+ */
+export function cleanStaging(p: ProjectRef): Result<StagingCleanup> {
+  const run = withMaintLock(p, () => cleanLocked(p));
+  if (run.ok) return run;
+  return run.error.code === 'LOCK_BUSY' ? ok({ removed: 0, untrusted: 0, busy: true }) : run;
+}

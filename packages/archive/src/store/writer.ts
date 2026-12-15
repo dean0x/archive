@@ -214,6 +214,15 @@ function appendEvents(p: ProjectRef, paths: SessionPaths, bytes: string): Result
   return guard.ok ? appendPrivate(join(p.root, paths.events), bytes) : guard;
 }
 
+/** An injected indexer may throw. Its failure is a result, so it never reaches the lock wrapper. */
+export function runIndexer<T>(run: () => Result<T>): Result<T> {
+  try {
+    return run();
+  } catch {
+    return err('INTERNAL');
+  }
+}
+
 type IndexOutcome = { readonly indexed: boolean; readonly indexError: ErrorCode | null };
 
 /** Step 7. A failure here never undoes steps 1 to 6: the next lock hold catches up. */
@@ -224,12 +233,8 @@ function indexPublished(p: ProjectRef, header: SessionHeader, deadline: Deadline
   const tombstones = readTombstones(p);
   if (!tombstones.ok) return { indexed: false, indexError: tombstones.error.code };
   if (tombstones.value.some(tombstone => tombstone.session_id === header.session_id)) return { indexed: false, indexError: null };
-  try {
-    const result = indexer.indexSession(p, header, deadline);
-    return result.ok ? { indexed: result.value.complete, indexError: null } : { indexed: false, indexError: result.error.code };
-  } catch {
-    return { indexed: false, indexError: 'INTERNAL' };
-  }
+  const result = runIndexer(() => indexer.indexSession(p, header, deadline));
+  return result.ok ? { indexed: result.value.complete, indexError: null } : { indexed: false, indexError: result.error.code };
 }
 
 function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options: CaptureOptions): Result<BatchResult> {
