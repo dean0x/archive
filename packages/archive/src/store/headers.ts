@@ -1,10 +1,11 @@
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { NAMES, err, ok, parseHeader, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result, SessionHeader, SessionId } from '@internal/contract';
-import { listPrivateDir } from '../fsx.js';
+import { atomicWrite, listPrivateDir, makePrivateDir } from '../fsx.js';
 import { guardPath } from '../guards.js';
 import { readJsonRecord } from './jsonl.js';
 import { SESSIONS_PATH, pathsForHeader, sessionMonthPath, sessionPaths, sessionYearPath } from './paths.js';
+import type { SessionPaths } from './paths.js';
 
 const MAX_SCAN_ENTRIES = 100_000;
 const MAX_HEADER_BYTES = 64 * 1024;
@@ -47,17 +48,21 @@ function visitMonths(children: Children, visit: (year: number, month: number, fi
   return ok(undefined);
 }
 
-function collectHeaders(p: ProjectRef, target?: SessionId): Result<readonly SessionHeader[]> {
+/** One scan shares one budget of entries, so a large archive fails closed. */
+function childLister(p: ProjectRef): Children {
   let remaining = MAX_SCAN_ENTRIES;
-  function children(relPath: string): Result<readonly string[]> {
+  return relPath => {
     const guard = guardPath(p, relPath, 'read');
     if (!guard.ok) return guard;
     const entries = listPrivateDir(join(p.root, relPath), remaining);
     if (!entries.ok) return entries.error.code === 'NOT_FOUND' ? ok([]) : entries;
     remaining -= entries.value.length;
     return entries;
-  }
+  };
+}
 
+function collectHeaders(p: ProjectRef, target?: SessionId, initial = target !== undefined): Result<readonly SessionHeader[]> {
+  const children = childLister(p);
   const headers: SessionHeader[] = [];
   const ids = new Set<SessionId>();
   const cursors = new Set<number>();
@@ -71,7 +76,7 @@ function collectHeaders(p: ProjectRef, target?: SessionId): Result<readonly Sess
     if (ids.has(id.value) || (capture_seq > 0 && cursors.has(capture_seq))) return err('IO_ERROR');
     ids.add(id.value);
     if (capture_seq > 0) cursors.add(capture_seq);
-    if (target !== undefined || capture_seq > 0) headers.push(header.value);
+    if (initial || capture_seq > 0) headers.push(header.value);
     return ok(undefined);
   });
   return scan.ok ? ok(headers) : scan;
@@ -90,4 +95,52 @@ export function findHeader(p: ProjectRef, id: unknown): Result<SessionHeader> {
   if (!headers.ok) return headers;
   const header = headers.value[0];
   return header === undefined ? err('NOT_FOUND') : ok(header);
+}
+
+/** Return every header, initial headers included. Only a writer under the main lock uses this. */
+export function scanAllHeaders(p: ProjectRef): Result<readonly SessionHeader[]> {
+  return collectHeaders(p, undefined, true);
+}
+
+export interface SessionFile {
+  readonly year: number;
+  readonly month: number;
+  readonly name: string;
+}
+
+/** List the names in the month folders. The names are not checked: a caller parses them before it uses one. */
+export function listSessionFiles(p: ProjectRef): Result<readonly SessionFile[]> {
+  const files: SessionFile[] = [];
+  const scan = visitMonths(childLister(p), (year, month, name) => {
+    files.push({ year, month, name });
+    return ok(undefined);
+  });
+  return scan.ok ? ok(files) : scan;
+}
+
+function ensureSessionDir(p: ProjectRef, paths: SessionPaths): Result<void> {
+  const year = dirname(paths.dir);
+  for (const relPath of [SESSIONS_PATH, year, paths.dir]) {
+    const guard = guardPath(p, relPath, 'write');
+    if (!guard.ok) return guard;
+    const made = makePrivateDir(join(p.root, relPath));
+    if (!made.ok) return made;
+  }
+  return ok(undefined);
+}
+
+/** Replace a header by a temp file and a rename, under the main lock. The month folder is made when it is absent. */
+export function writeHeader(p: ProjectRef, input: SessionHeader): Result<void> {
+  const header = parseHeader(input);
+  if (!header.ok) return header;
+  if (header.value.project_id !== p.projectId) return err('BAD_INPUT');
+  const paths = pathsForHeader(header.value);
+  if (!paths.ok) return paths;
+  const bytes = `${JSON.stringify(header.value)}\n`;
+  if (Buffer.byteLength(bytes) > MAX_HEADER_BYTES) return err('INPUT_TOO_LARGE');
+  const dir = ensureSessionDir(p, paths.value);
+  if (!dir.ok) return dir;
+  const guard = guardPath(p, paths.value.header, 'write');
+  if (!guard.ok) return guard;
+  return atomicWrite(join(p.root, paths.value.header), bytes);
 }

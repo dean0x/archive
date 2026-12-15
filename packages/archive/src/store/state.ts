@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { err, ok, parseState } from '@internal/contract';
 import type { ArchiveState, ProjectRef, Result } from '@internal/contract';
@@ -26,4 +27,42 @@ export function writeState(p: ProjectRef, state: ArchiveState): Result<void> {
 export function readPublished(p: ProjectRef): Result<number> {
   const state = readState(p);
   return state.ok ? ok(state.value.published) : state;
+}
+
+/** The state of a project that has captured nothing. It holds the HMAC key that the archive writes once. */
+export function newState(): Result<ArchiveState> {
+  try {
+    return ok({
+      published: 0, index_gen: 0, gen_record: 0, gen_feedback: 0, strings_redaction_floor: 0,
+      hmac_key: randomBytes(32).toString('hex'), last_expiry_at: null, backfill: {}, overflow: null,
+    });
+  } catch {
+    return err('IO_ERROR');
+  }
+}
+
+/** Read the stored state, or make a new one that the caller has not stored yet. */
+export function readStateOrNew(p: ProjectRef): Result<{ readonly state: ArchiveState; readonly stored: boolean }> {
+  const state = readState(p);
+  if (state.ok) return ok({ state: state.value, stored: true });
+  if (state.error.code !== 'NOT_FOUND') return state;
+  const fresh = newState();
+  return fresh.ok ? ok({ state: fresh.value, stored: false }) : fresh;
+}
+
+/** Call under the main lock, before the data of the same hold changes. A new state is stored with its key. */
+export function raiseRecordGeneration(p: ProjectRef): Result<void> {
+  const current = readStateOrNew(p);
+  if (!current.ok) return current;
+  const gen_record = current.value.state.gen_record + 1;
+  if (!Number.isSafeInteger(gen_record)) return err('IO_ERROR');
+  return writeState(p, { ...current.value.state, gen_record });
+}
+
+/** Call under the main lock. The value of `published` never goes down. */
+export function publishCapture(p: ProjectRef, captureSeq: number): Result<void> {
+  if (!Number.isSafeInteger(captureSeq) || captureSeq < 1) return err('BAD_INPUT');
+  const state = readState(p);
+  if (!state.ok) return state;
+  return captureSeq > state.value.published ? writeState(p, { ...state.value, published: captureSeq }) : ok(undefined);
 }
