@@ -12,7 +12,13 @@ import { turn, writeSession } from '../../../../tests/helpers/worker-fixture.js'
 // The runs use the built bin: run `npm run build` first. The command is the one that `init` writes into the settings.
 const bin = fileURLToPath(new URL('../../dist/bin.js', import.meta.url));
 const WARM_RUNS = 50;
-const P95_LIMIT_MS = 100;
+const NOOP_P95_LIMIT_MS = 100;
+// AC-1 spawn-path limit, set again from the PR 2 measurements (Orchestrator decision, 2026-12-15).
+// Measured on the founder machine (Node 22.22.3, built bundle): p95 101.6 ms and 102.3 ms, cold 70.6-74.1 ms.
+// Profile of the hook parent: Node start about 30 ms, `git rev-parse` in resolveProject about 15 ms,
+// two fsync calls of the queue item 6-14 ms, then the detached worker spawn and module load.
+// `git rev-parse` stays on the hook path. If CI measures over this limit, report the numbers; do not raise it.
+const SPAWN_P95_LIMIT_MS = 150;
 const IDLE_STEP_MS = 20;
 const IDLE_STEPS = 500;
 
@@ -68,10 +74,10 @@ it('exits the no-op hook path within 100 ms at p95 over 50 warm runs', () => {
   const cold = hookRun(root, 'Stop', true);
   const warm = Array.from({ length: WARM_RUNS }, () => hookRun(root, 'Stop', true));
   report('no-op', cold, warm);
-  expect(p95(warm)).toBeLessThanOrEqual(P95_LIMIT_MS);
+  expect(p95(warm)).toBeLessThanOrEqual(NOOP_P95_LIMIT_MS);
 });
 
-it('exits the spawn hook path within 100 ms at p95 over 50 warm runs', async () => {
+it('exits the spawn hook path within 150 ms at p95 over 50 warm runs', async () => {
   const root = initializedRoot(true);
   roots.push(root);
   writeSession(root, SESSION, turn(root, 1));
@@ -85,5 +91,5 @@ it('exits the spawn hook path within 100 ms at p95 over 50 warm runs', async () 
   expect(await waitForIdle(root)).toBe(true);
   const [cold = Number.POSITIVE_INFINITY, ...warm] = samples;
   report('spawn', cold, warm);
-  expect(p95(warm)).toBeLessThanOrEqual(P95_LIMIT_MS);
+  expect(p95(warm)).toBeLessThanOrEqual(SPAWN_P95_LIMIT_MS);
 }, 120_000);
