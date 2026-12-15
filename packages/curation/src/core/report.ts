@@ -1,0 +1,307 @@
+import type { ArchiveEvent, Result } from '@internal/contract';
+import { ITEM_STATES } from './rules.js';
+import type { ItemState, RuleItem } from './rules.js';
+import { ITEM_TYPES } from './schema.js';
+import type { ItemType } from './schema.js';
+
+/** A bounded list: the newest entries and the size of the whole set. */
+export interface Listing<T> {
+  readonly total: number;
+  readonly shown: readonly T[];
+}
+
+export interface StateCount {
+  readonly state: ItemState;
+  readonly type: ItemType;
+  readonly count: number;
+}
+
+/** A pending forget row without its session. The token names the forget; it never leaves the store. */
+export interface PendingRowView {
+  readonly token: string;
+  readonly confirmed: boolean;
+}
+
+export interface ParkedView {
+  readonly sessionId: string;
+  readonly fromSeq: number;
+  readonly toSeq: number;
+  readonly code: string;
+}
+
+export interface StatusInput {
+  readonly identity: {
+    readonly enabled: boolean;
+    readonly generation: number;
+    readonly revision: number;
+    readonly purgeDebt: boolean;
+  };
+  readonly counts: readonly StateCount[];
+  readonly pending: readonly PendingRowView[];
+  readonly goneSources: number;
+  /** The skill paths of the promoted-skill notices. A notice holds no item text. */
+  readonly notices: Listing<string>;
+  readonly parked: Listing<ParkedView>;
+  readonly review: { readonly lastReviewMs: number | null; readonly due: boolean };
+}
+
+/** Forgets that wait. A forget is unconfirmed until the archive forget reports success. */
+export interface PendingForgets {
+  readonly total: number;
+  readonly unconfirmed: number;
+  readonly sessions: number;
+}
+
+export interface InstalledStatus {
+  readonly installed: true;
+  readonly enabled: boolean;
+  readonly generation: number;
+  readonly revision: number;
+  readonly items: {
+    readonly total: number;
+    readonly byState: Readonly<Record<ItemState, Readonly<Record<ItemType, number>>>>;
+  };
+  readonly pendingForgets: PendingForgets;
+  /** True while purge debt remains: the status of the store is `purge incomplete`. */
+  readonly purgeIncomplete: boolean;
+  readonly sourcesGone: number;
+  readonly promotedNotices: { readonly total: number; readonly paths: readonly string[] };
+  readonly parkedBatches: { readonly total: number; readonly recent: readonly ParkedView[] };
+  readonly review: { readonly lastReviewMs: number | null; readonly due: boolean };
+}
+
+export type StatusReport = InstalledStatus | { readonly installed: false };
+
+export const notInstalled: StatusReport = Object.freeze({ installed: false });
+
+// Keys come only from the fixed state and type lists, never from row values.
+function tally(counts: readonly StateCount[]): InstalledStatus['items'] {
+  const countOf = (state: ItemState, type: ItemType): number =>
+    counts.filter(row => row.state === state && row.type === type).reduce((sum, row) => sum + row.count, 0);
+  const perType = (state: ItemState): Record<ItemType, number> =>
+    ({ decision: countOf(state, 'decision'), pitfall: countOf(state, 'pitfall'), lesson: countOf(state, 'lesson') });
+  const byState: Record<ItemState, Record<ItemType, number>> = {
+    candidate: perType('candidate'), active: perType('active'), deprecated: perType('deprecated'),
+    retired: perType('retired'), promoted: perType('promoted'),
+  };
+  const total = ITEM_STATES.reduce(
+    (sum, state) => sum + ITEM_TYPES.reduce((inner, type) => inner + byState[state][type], 0), 0);
+  return Object.freeze({ total, byState: Object.freeze(byState) });
+}
+
+/** Group the pending rows by token. All rows of one token share one outcome. */
+export function summarizePending(rows: readonly PendingRowView[]): PendingForgets {
+  const confirmed = new Map<string, boolean>();
+  for (const row of rows) confirmed.set(row.token, (confirmed.get(row.token) ?? true) && row.confirmed);
+  const unconfirmed = [...confirmed.values()].filter(done => !done).length;
+  return Object.freeze({ total: confirmed.size, unconfirmed, sessions: rows.length });
+}
+
+/** Turn the raw reads of one store into the plain data report. It holds identifiers, counts and paths only. */
+export function buildStatus(input: StatusInput): InstalledStatus {
+  const { identity } = input;
+  return Object.freeze({
+    installed: true,
+    enabled: identity.enabled,
+    generation: identity.generation,
+    revision: identity.revision,
+    items: tally(input.counts),
+    pendingForgets: summarizePending(input.pending),
+    purgeIncomplete: identity.purgeDebt,
+    sourcesGone: input.goneSources,
+    promotedNotices: Object.freeze({ total: input.notices.total, paths: input.notices.shown }),
+    parkedBatches: Object.freeze({ total: input.parked.total, recent: input.parked.shown }),
+    review: Object.freeze({ ...input.review }),
+  });
+}
+
+function typeLine(counts: Readonly<Record<ItemType, number>>): string {
+  return ITEM_TYPES.map(type => `${type} ${counts[type]}`).join(', ');
+}
+
+/** The advice that the pending forgets call for. An unconfirmed forget needs the archive forget again. */
+export function forgetLines(pending: PendingForgets): readonly string[] {
+  const lines: string[] = [];
+  if (pending.unconfirmed > 0) lines.push(`unconfirmed forgets: ${pending.unconfirmed} (run the archive forget again)`);
+  const recorded = pending.total - pending.unconfirmed;
+  if (recorded > 0) lines.push(`recorded forgets waiting: ${recorded} (run purge again later)`);
+  return lines;
+}
+
+/** A stored time as ISO text. A time outside the date range prints as its number, so formatting never throws. */
+function isoOrNever(ms: number | null, never: string): string {
+  if (ms === null) return never;
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? String(ms) : date.toISOString();
+}
+
+/** The terminal text of a status report. A category with no entry prints no line. */
+export function formatStatus(report: StatusReport): string {
+  if (!report.installed) return 'curation: not installed';
+  const lines = [`curation: ${report.enabled ? 'enabled' : 'disabled'}, generation ${report.generation}, revision ${report.revision}`];
+  lines.push(`items: ${report.items.total}`);
+  for (const state of ITEM_STATES) {
+    const counts = report.items.byState[state];
+    if (ITEM_TYPES.some(type => counts[type] > 0)) lines.push(`  ${state}: ${typeLine(counts)}`);
+  }
+  if (report.purgeIncomplete) lines.push('purge incomplete: the cleanup after a purge is not finished');
+  lines.push(...forgetLines(report.pendingForgets));
+  if (report.sourcesGone > 0) lines.push(`sources gone: ${report.sourcesGone}`);
+  if (report.promotedNotices.total > 0) {
+    const more = report.promotedNotices.total - report.promotedNotices.paths.length;
+    lines.push(`promoted skills: ${report.promotedNotices.paths.join(', ')}${more > 0 ? ` (and ${more} more)` : ''}`);
+  }
+  if (report.parkedBatches.total > 0) {
+    lines.push(`parked batches: ${report.parkedBatches.total}`);
+    for (const { sessionId, fromSeq, toSeq, code } of report.parkedBatches.recent) {
+      lines.push(`  ${sessionId} #${fromSeq}-#${toSeq} ${code}`);
+    }
+  }
+  const { lastReviewMs, due } = report.review;
+  lines.push(`last review: ${isoOrNever(lastReviewMs, 'never')}`);
+  lines.push(`review due: ${due ? 'yes' : 'no'}`);
+  return lines.join('\n');
+}
+
+// ---- show ----
+
+/** What the archive says about one cited event. The head commit is the only value that the view keeps. */
+export type SourceView =
+  | { readonly status: 'available'; readonly head: string | null }
+  | { readonly status: 'deleted' }
+  | { readonly status: 'unavailable'; readonly code: string };
+
+export interface CitationView {
+  /** The archive form of the citation: the session id, `#`, then the event number. */
+  readonly citation: string;
+  readonly source: SourceView;
+}
+
+/** One source link of a stored item. `gone` means that retention removed the source session. */
+export interface ItemCitation {
+  readonly sessionId: string;
+  readonly seq: number;
+  readonly gone: boolean;
+}
+
+export type StoredItemInput = RuleItem & {
+  readonly revision: number;
+  readonly updatedAtMs: number;
+  readonly lastUsedAtMs: number | null;
+};
+
+export interface ItemView {
+  readonly id: string;
+  readonly state: ItemState;
+  readonly type: ItemType;
+  readonly pinned: boolean;
+  readonly title: string;
+  readonly line: string;
+  readonly body: string;
+  readonly why: string;
+  readonly revision: number;
+  readonly createdAtMs: number;
+  readonly activeSinceMs: number | null;
+  readonly updatedAtMs: number;
+  readonly lastUsedAtMs: number | null;
+}
+
+export interface ShowReport {
+  readonly item: ItemView;
+  readonly citations: readonly CitationView[];
+  /** The citations that the report leaves out because the list is bounded. */
+  readonly moreCitations: number;
+}
+
+/** A source that retention removed needs no archive read. */
+export const goneSource: SourceView = Object.freeze({ status: 'deleted' });
+
+/** Reduce the archive answer for one citation to its view. The event text never leaves this function. */
+export function viewSource(resolved: Result<ArchiveEvent | { readonly deleted: true }>): SourceView {
+  if (!resolved.ok) return Object.freeze({ status: 'unavailable', code: resolved.error.code });
+  return 'deleted' in resolved.value ? goneSource : Object.freeze({ status: 'available', head: resolved.value.head });
+}
+
+export const citationOf = ({ sessionId, seq }: Pick<ItemCitation, 'sessionId' | 'seq'>): string => `${sessionId}#${seq}`;
+
+/** The item fields for the user's own terminal. This is the one report that carries stored item text. */
+export function buildShow(item: StoredItemInput, citations: Listing<CitationView>): ShowReport {
+  const { fields } = item;
+  return Object.freeze({
+    item: Object.freeze({
+      id: item.id, state: item.state, type: fields.type, pinned: item.pinned, title: fields.title, line: fields.line,
+      body: fields.body, why: fields.why, revision: item.revision, createdAtMs: item.createdAtMs,
+      activeSinceMs: item.activeSinceMs, updatedAtMs: item.updatedAtMs, lastUsedAtMs: item.lastUsedAtMs,
+    }),
+    citations: citations.shown,
+    moreCitations: citations.total - citations.shown.length,
+  });
+}
+
+function sourceText(source: SourceView): string {
+  switch (source.status) {
+    case 'available': return source.head === null ? 'no head commit' : `head ${source.head}`;
+    case 'deleted': return 'deleted';
+    case 'unavailable': return `unavailable (${source.code})`;
+    default: return source satisfies never;
+  }
+}
+
+/** The terminal text of a show report. */
+export function formatShow(report: ShowReport): string {
+  const { item } = report;
+  const lines = [
+    `${item.id} (${item.type}, ${item.state}${item.pinned ? ', pinned' : ''})`,
+    `title: ${item.title}`,
+    `line: ${item.line}`,
+    `why: ${item.why}`,
+    'body:',
+    ...item.body.split('\n').map(line => `  ${line}`),
+    `created: ${isoOrNever(item.createdAtMs, '-')}`,
+    `active since: ${isoOrNever(item.activeSinceMs, '-')}`,
+    `updated: ${isoOrNever(item.updatedAtMs, '-')}`,
+    `last used: ${isoOrNever(item.lastUsedAtMs, 'never')}`,
+    `revision: ${item.revision}`,
+    `sources: ${report.citations.length + report.moreCitations}`,
+    ...report.citations.map(({ citation, source }) => `  ${citation} ${sourceText(source)}`),
+  ];
+  if (report.moreCitations > 0) lines.push(`  and ${report.moreCitations} more citation${report.moreCitations === 1 ? '' : 's'}`);
+  return lines.join('\n');
+}
+
+// ---- purge ----
+
+/** What the purge removed. A promoted item leaves a notice and never its skill file. */
+export interface PurgeRemoved {
+  readonly items: number;
+  readonly history: number;
+  readonly graveyard: number;
+  readonly notices: number;
+}
+
+/** What the purge did for the forgets that were waiting. Only a recorded successful forget is finished. */
+export interface ForgetResume {
+  readonly resumedSessions: number;
+  readonly pending: PendingForgets;
+  /** The code that stopped a recorded forget: a busy archive or store. Null when nothing stopped it. */
+  readonly blockedBy: string | null;
+}
+
+export interface PurgeCommandReport {
+  readonly itemId: string;
+  readonly removed: PurgeRemoved;
+  readonly forgets: ForgetResume;
+}
+
+/** The terminal text of a purge report. A forget that waits names the retry that it needs. */
+export function formatPurge(report: PurgeCommandReport): string {
+  const { removed, forgets } = report;
+  const lines = [
+    `purged ${report.itemId}: items ${removed.items}, history ${removed.history}, graveyard ${removed.graveyard}, ` +
+      `promoted notices kept ${removed.notices}`,
+  ];
+  if (forgets.resumedSessions > 0) lines.push(`finished forgets: ${forgets.resumedSessions} sessions purged`);
+  lines.push(...forgetLines(forgets.pending));
+  if (forgets.blockedBy !== null) lines.push(`a recorded forget is blocked: ${forgets.blockedBy}`);
+  return lines.join('\n');
+}

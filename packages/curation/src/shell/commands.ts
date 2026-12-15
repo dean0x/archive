@@ -1,0 +1,226 @@
+import { err, ok } from '@internal/contract';
+import type { ProjectRef } from '@internal/contract';
+import type { ShellResult } from '../core/errors.js';
+import {
+  buildShow, buildStatus, citationOf, goneSource, notInstalled, summarizePending, viewSource,
+} from '../core/report.js';
+import type {
+  CitationView, ForgetResume, ItemCitation, Listing, PurgeCommandReport, ShowReport, StatusReport,
+} from '../core/report.js';
+import { parseItemId } from '../core/schema.js';
+import type { ItemId } from '../core/schema.js';
+import { withTx } from './db.js';
+import type { Store, StoreDeadline } from './db.js';
+import { archive, noStages } from './ports.js';
+import type { StagePort } from './ports.js';
+import { DEFAULT_BUSY_MS, resumeRecorded, withStore } from './purge.js';
+import type { FinishArchive } from './purge.js';
+import { purgeItems, readPendingRows } from './purge-tx.js';
+import type { PendingRow } from './purge-tx.js';
+import {
+  countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked, readStateCounts,
+} from './store.js';
+import type { StoredItem } from './store.js';
+
+/**
+ * The library commands of the curation module. A descriptor has a name, a parse step for the arguments
+ * at the boundary and a run function that returns a result with a plain data report. The module registers
+ * no route, no registry entry and no hook: the CLI composes these descriptors.
+ */
+export type CommandName = 'status' | 'show' | 'purge';
+
+/** The archive reads that the commands use. The default is the bound public export. */
+export type CommandArchive = FinishArchive;
+
+export interface CommandOptions {
+  readonly archive?: CommandArchive;
+  /** The stage files of a promotion. The default holds none. */
+  readonly stages?: StagePort;
+  readonly now?: () => number;
+  /** The time budget of one command: the open of the store and every store step of the command share it. */
+  readonly busyMs?: number;
+}
+
+export interface CommandDescriptor<Args, Report> {
+  readonly name: CommandName;
+  /** Parse the positional arguments. An argument is never echoed in an error. */
+  readonly parse: (input: unknown) => ShellResult<Args>;
+  readonly run: (p: ProjectRef, args: Args, options?: CommandOptions) => ShellResult<Report>;
+}
+
+export type NoArgs = Readonly<Record<never, never>>;
+
+interface CommandDeps {
+  readonly archive: CommandArchive;
+  readonly stages: StagePort;
+  readonly now: () => number;
+  readonly busyMs: number;
+}
+
+function depsOf(options: CommandOptions = {}): CommandDeps {
+  return {
+    archive: options.archive ?? archive, stages: options.stages ?? noStages, now: options.now ?? Date.now,
+    busyMs: options.busyMs ?? DEFAULT_BUSY_MS,
+  };
+}
+
+/** The positional arguments of a command: exactly `count` strings. */
+function positional(input: unknown, count: number): ShellResult<readonly string[]> {
+  if (!Array.isArray(input) || input.length !== count) return err('BAD_INPUT');
+  const values: readonly unknown[] = input;
+  const args: string[] = [];
+  for (const value of values) {
+    if (typeof value !== 'string') return err('BAD_INPUT');
+    args.push(value);
+  }
+  return ok(args);
+}
+
+const parseNoArgs = (input: unknown): ShellResult<NoArgs> => {
+  const args = positional(input, 0);
+  return args.ok ? ok(Object.freeze({})) : args;
+};
+
+function readStatus(store: Store, deadline: StoreDeadline): ShellResult<StatusReport> {
+  return withTx(store, { mode: 'read', deadline }, tx => {
+    const identity = readIdentity(tx, store);
+    if (!identity.ok) return identity;
+    const counts = readStateCounts(tx);
+    if (!counts.ok) return counts;
+    const pending = readPendingRows(tx);
+    if (!pending.ok) return pending;
+    const goneSources = countGoneSources(tx);
+    if (!goneSources.ok) return goneSources;
+    const notices = readNotices(tx);
+    if (!notices.ok) return notices;
+    const parked = readParked(tx);
+    if (!parked.ok) return parked;
+    const budgets = readBudgets(tx);
+    if (!budgets.ok) return budgets;
+    return ok(buildStatus({
+      identity: identity.value, counts: counts.value, pending: pending.value, goneSources: goneSources.value,
+      notices: notices.value, parked: parked.value,
+      review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue },
+    }));
+  });
+}
+
+/**
+ * Report the state of the store: counts by state and type, pending forgets, purge debt, sources gone,
+ * promoted-skill notices, parked batches and the review state. The store opens read-only. A project without
+ * a store reports as not installed, in the data. The report holds counts, codes and paths and never item text.
+ */
+export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.freeze({
+  name: 'status',
+  parse: parseNoArgs,
+  run: (p: ProjectRef, _args: NoArgs, options?: CommandOptions): ShellResult<StatusReport> => {
+    const deps = depsOf(options);
+    const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline), 'read');
+    return !report.ok && report.error.code === 'NOT_FOUND' ? ok(notInstalled) : report;
+  },
+});
+
+export interface ItemCommandArgs {
+  readonly itemId: ItemId;
+}
+
+/** One item id: validated with the core parse before any store is opened. */
+const parseItemArgs = (input: unknown): ShellResult<ItemCommandArgs> => {
+  const args = positional(input, 1);
+  if (!args.ok) return args;
+  const itemId = parseItemId(args.value[0]);
+  return itemId.ok ? ok(Object.freeze({ itemId: itemId.value })) : itemId;
+};
+
+interface StoredView {
+  readonly item: StoredItem;
+  readonly citations: Listing<ItemCitation>;
+}
+
+function readItem(store: Store, itemId: ItemId, deadline: StoreDeadline): ShellResult<StoredView> {
+  return withTx(store, { mode: 'read', deadline }, tx => {
+    const identity = readIdentity(tx, store);
+    if (!identity.ok) return identity;
+    const loaded = loadItems(tx, 'i.id = ?', [itemId]);
+    if (!loaded.ok) return loaded;
+    const item = loaded.value[0];
+    if (item === undefined) return err('NOT_FOUND');
+    const citations = readCitations(tx, itemId);
+    return citations.ok ? ok({ item, citations: citations.value }) : citations;
+  });
+}
+
+/** Ask the archive about each listed citation. A source that retention removed costs no call. */
+function resolveCitations(p: ProjectRef, listing: Listing<ItemCitation>, deps: CommandDeps): Listing<CitationView> {
+  const shown = listing.shown.map(link => Object.freeze({
+    citation: citationOf(link),
+    source: link.gone ? goneSource : viewSource(deps.archive.resolveCitation(p, citationOf(link))),
+  }));
+  return Object.freeze({ total: listing.total, shown: Object.freeze(shown) });
+}
+
+/**
+ * Show one item: its fields, its source citations and the head commit of each cited event that the archive
+ * still holds. A deleted or unavailable source prints as such, with a code and never event text. This is the
+ * one command that returns stored item text: it is data for the user's own terminal. The store opens
+ * read-only, so an unknown item changes nothing. The archive is asked after the store is closed.
+ */
+export const showCommand: CommandDescriptor<ItemCommandArgs, ShowReport> = Object.freeze({
+  name: 'show',
+  parse: parseItemArgs,
+  run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<ShowReport> => {
+    const deps = depsOf(options);
+    const read = withStore(p, deps, (store, deadline) => readItem(store, args.itemId, deadline), 'read');
+    return read.ok ? ok(buildShow(read.value.item, resolveCitations(p, read.value.citations, deps))) : read;
+  },
+});
+
+function readPending(store: Store, deadline: StoreDeadline): ShellResult<readonly PendingRow[]> {
+  return withTx(store, { mode: 'read', deadline }, tx => readPendingRows(tx));
+}
+
+/**
+ * Finish the recorded successful forgets through the purge logic of the forget participant. A forget with no
+ * recorded success is left alone and asks the archive nothing. A busy archive or store, or a spent deadline,
+ * stops the resume: the block stays and the report names the code. The two reads of the pending rows run on
+ * a spent deadline too, so the report of a purge that already removed the data is never lost.
+ */
+function resumeForgets(store: Store, deps: CommandDeps, deadline: StoreDeadline): ShellResult<ForgetResume> {
+  const before = readPending(store, deadline);
+  if (!before.ok) return before;
+  const resumed = resumeRecorded(store, deps, before.value, deadline);
+  const after = readPending(store, deadline);
+  if (!after.ok) return after;
+  return ok(Object.freeze({
+    resumedSessions: resumed.ok ? resumed.value : 0,
+    pending: summarizePending(after.value),
+    blockedBy: resumed.ok ? null : resumed.error.code,
+  }));
+}
+
+function purgeItem(store: Store, itemId: ItemId, deps: CommandDeps, deadline: StoreDeadline): ShellResult<PurgeCommandReport> {
+  const purged = purgeItems(store, deps, [itemId], deadline);
+  if (!purged.ok) return purged;
+  const forgets = resumeForgets(store, deps, deadline);
+  if (!forgets.ok) return forgets;
+  const { items, history, graveyard, notices } = purged.value;
+  return ok(Object.freeze({ itemId, removed: Object.freeze({ items, history, graveyard, notices }), forgets: forgets.value }));
+}
+
+/**
+ * Purge one item and every copy of it through the guarded writer, with one text-free operation row.
+ * It runs when the identity is disabled and keeps a promoted-skill notice. An unknown item is `NOT_FOUND`
+ * and changes nothing. After a successful purge it finishes any forget whose success is recorded; a forget
+ * without a recorded success keeps its block, and the report names the retry. A failed cleanup after the
+ * purge is `CURATION_PURGE_INCOMPLETE`: the data is gone and the status shows `purge incomplete`.
+ */
+export const purgeCommand: CommandDescriptor<ItemCommandArgs, PurgeCommandReport> = Object.freeze({
+  name: 'purge',
+  parse: parseItemArgs,
+  run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<PurgeCommandReport> => {
+    const deps = depsOf(options);
+    return withStore(p, deps, (store, deadline) => purgeItem(store, args.itemId, deps, deadline));
+  },
+});
+
+export const commands = Object.freeze({ status: statusCommand, show: showCommand, purge: purgeCommand });
