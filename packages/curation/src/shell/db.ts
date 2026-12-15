@@ -8,8 +8,8 @@ import type { ProjectRef, Result } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import {
-  createEmptyFile, inspectLeaf, makeDirectory, newFileMatches, openFileIdentities, readLeadingBytes, sameFile,
-  withUmask,
+  createEmptyFile, inspectLeaf, makeDirectory, newFileMatches, openFileIdentities, pauseMs, readLeadingBytes,
+  removeCreatedEmptyFile, sameFile, withUmask,
 } from './fsguard.js';
 import { archive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
@@ -294,8 +294,32 @@ type StoreFiles = {
   readonly journal: boolean;
 };
 
+// A committer in another process deletes the -journal file while this process looks at it. The file then shows
+// link count 0 or vanishes between the checks. Only that sidecar is checked again, a fixed number of times.
+const JOURNAL_TRIES = 5;
+const JOURNAL_PAUSE_MS = 5;
+
+function checkSidecar(
+  p: ProjectRef, guard: StoreArchive, mode: 'read' | 'write', rel: string, deadline: StoreDeadline,
+): ShellResult<BigIntStats | undefined> {
+  const once = (): ShellResult<BigIntStats | undefined> => {
+    const guarded = guard.guardPath(p, rel, mode);
+    return guarded.ok ? inspectLeaf(join(p.root, rel), 'file') : guarded;
+  };
+  const retry = rel.endsWith(NAMES.journalSuffix);
+  let checked = once();
+  for (let attempt = 1; retry && attempt < JOURNAL_TRIES && !checked.ok; attempt += 1) {
+    if (checked.error.code !== 'UNTRUSTED_FILE' || deadline.remainingMs() <= 0) break;
+    pauseMs(JOURNAL_PAUSE_MS);
+    checked = once();
+  }
+  return checked;
+}
+
 /** Guard order: project trust and the curation directory, then the database, -wal, -shm and -journal. */
-function guardStore(p: ProjectRef, guard: StoreArchive, mode: 'read' | 'write'): ShellResult<StoreFiles> {
+function guardStore(
+  p: ProjectRef, guard: StoreArchive, mode: 'read' | 'write', deadline: StoreDeadline,
+): ShellResult<StoreFiles> {
   const dirGuard = guard.guardPath(p, STORE_DIR, mode);
   if (!dirGuard.ok) return dirGuard;
   const dir = inspectLeaf(join(p.root, STORE_DIR), 'directory');
@@ -306,9 +330,7 @@ function guardStore(p: ProjectRef, guard: StoreArchive, mode: 'read' | 'write'):
   let journal = false;
   for (const suffix of ['', ...SIDECARS]) {
     const rel = join(STORE_DIR, `${STORE_FILE}${suffix}`);
-    const guarded = guard.guardPath(p, rel, mode);
-    if (!guarded.ok) return guarded;
-    const leaf = inspectLeaf(join(p.root, rel), 'file');
+    const leaf = checkSidecar(p, guard, mode, rel, deadline);
     if (!leaf.ok) return leaf;
     if (suffix === '') db = leaf.value;
     else if (suffix === NAMES.journalSuffix) journal = leaf.value !== undefined;
@@ -466,12 +488,12 @@ function initialize(p: ProjectRef, path: string, expected: BigIntStats, options:
 export function createStore(p: ProjectRef, options: StoreOptions): ShellResult<Store> {
   const guard = options.archive ?? archive;
   return withUmask(PRIVATE_UMASK, () => {
-    let files = guardStore(p, guard, 'write');
+    let files = guardStore(p, guard, 'write', options.deadline);
     if (!files.ok) return files;
     if (!files.value.dirExists) {
       const made = makeDirectory(join(p.root, STORE_DIR));
       if (!made.ok) return made;
-      files = guardStore(p, guard, 'write');
+      files = guardStore(p, guard, 'write', options.deadline);
       if (!files.ok) return files;
     }
     if (files.value.db !== undefined) return curationErr('CURATION_STORE_EXISTS');
@@ -479,8 +501,22 @@ export function createStore(p: ProjectRef, options: StoreOptions): ShellResult<S
     const path = join(p.root, STORE_DIR, STORE_FILE);
     const created = createEmptyFile(path);
     if (!created.ok) return created.error.code === 'CONCURRENT_CHANGE' ? curationErr('CURATION_STORE_EXISTS') : created;
-    return initialize(p, path, created.value, options);
+    const initialized = initialize(p, path, created.value, options);
+    if (!initialized.ok) discardCreated(p, guard, created.value, options.deadline);
+    return initialized;
   });
+}
+
+/**
+ * After a failed initialization, remove the file that this call created, so that a later create can run.
+ * The file goes only when the guards still show the same empty private file and no sidecar. Any other
+ * file stays, and so does the original error.
+ */
+function discardCreated(p: ProjectRef, guard: StoreArchive, created: BigIntStats, deadline: StoreDeadline): void {
+  const files = guardStore(p, guard, 'write', deadline);
+  if (!files.ok || files.value.walOrShm || files.value.journal) return;
+  if (!sameFile(files.value.db, created) || files.value.db?.size !== 0n) return;
+  removeCreatedEmptyFile(join(p.root, STORE_DIR, STORE_FILE), created);
 }
 
 /**
@@ -490,7 +526,7 @@ export function createStore(p: ProjectRef, options: StoreOptions): ShellResult<S
 function openExisting(p: ProjectRef, options: StoreOptions, mode: 'read' | 'write'): ShellResult<Store> {
   const guard = options.archive ?? archive;
   return withUmask(PRIVATE_UMASK, () => {
-    const files = guardStore(p, guard, mode);
+    const files = guardStore(p, guard, mode, options.deadline);
     if (!files.ok) return files;
     if (files.value.walOrShm) return curationErr('CURATION_STORE_FOREIGN');
     if (files.value.db === undefined) return err('NOT_FOUND');

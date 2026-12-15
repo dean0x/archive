@@ -1,5 +1,6 @@
 import {
-  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, renameSync, writeSync,
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, unlinkSync,
+  writeSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -13,6 +14,7 @@ const DIR_MODE = 0o700;
 const NO_FOLLOW = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const INVALID_PATH = /[\u0000-\u001f\u007f]/;
 const MAX_OPEN_FILES = 4_096;
+const MAX_PAUSE_MS = 50;
 
 export type LeafKind = 'file' | 'directory';
 export type FileIdentity = Pick<BigIntStats, 'dev' | 'ino'>;
@@ -74,6 +76,26 @@ export function createEmptyFile(path: string): Result<BigIntStats> {
   }
 }
 
+/** Remove an empty private file that must still be the exact file that the caller created. */
+export function removeCreatedEmptyFile(path: string, created: FileIdentity): Result<void> {
+  const current = inspectLeaf(path, 'file');
+  if (!current.ok) return current;
+  if (current.value === undefined || !sameFile(current.value, created) || current.value.size !== 0n) {
+    return err('UNTRUSTED_FILE');
+  }
+  try {
+    unlinkSync(path);
+    return ok(undefined);
+  } catch {
+    return err('IO_ERROR');
+  }
+}
+
+/** Wait for a short time without a timer. Callers pass a small fixed bound. */
+export function pauseMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, Math.min(ms, MAX_PAUSE_MS)));
+}
+
 /** Read the first bytes of a leaf that must still be the inspected file. */
 export function readLeadingBytes(path: string, expected: FileIdentity, length: number): Result<Buffer> {
   let fd: number;
@@ -111,16 +133,12 @@ export function openFileIdentities(): Result<ReadonlyMap<number, BigIntStats>> {
   const path = process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd';
   const ids: number[] = [];
   try {
-    const dir = opendirSync(path);
-    try {
-      for (let index = 0; index <= MAX_OPEN_FILES; index += 1) {
-        const entry = dir.readSync();
-        if (entry === null) break;
-        if (index === MAX_OPEN_FILES || !/^\d{1,10}$/.test(entry.name)) return err('IO_ERROR');
-        ids.push(Number(entry.name));
-      }
-    } finally {
-      dir.closeSync();
+    // Names only: a listing that stats each entry fails with EBADF while other processes list the same directory.
+    const names = readdirSync(path);
+    if (names.length > MAX_OPEN_FILES) return err('IO_ERROR');
+    for (const name of names) {
+      if (!/^\d{1,10}$/.test(name)) return err('IO_ERROR');
+      ids.push(Number(name));
     }
   } catch {
     return err('IO_ERROR');
