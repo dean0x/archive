@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,9 +14,31 @@ import { registry } from '../src/registry.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const NODE_FLAGS = ['--disable-warning=ExperimentalWarning', bin];
+// A normal run of one command takes well under 2 s. A command that runs this long hangs, and the test kills it.
 const HANG_LIMIT_MS = 20_000;
+// The time limit of a test that starts commands is above the hang limit. The kill then happens first, and the test
+// reports the hung command by its own check, before Vitest stops the test and the clean-up starts.
+const RACE_TIMEOUT_MS = 3 * HANG_LIMIT_MS;
+const KILL_WAIT_MS = 5_000;
 const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+const live = new Set<ChildProcess>();
+
+/** End a child that still runs and wait, for a bounded time, until it has ended. */
+function stopChild(child: ChildProcess): Promise<void> {
+  return new Promise(resolve => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve();
+    const timer = setTimeout(resolve, KILL_WAIT_MS);
+    child.once('exit', () => { clearTimeout(timer); resolve(); });
+    child.kill('SIGKILL');
+  });
+}
+
+// No child runs when its folder goes: the clean-up ends each live child first.
+afterEach(async () => {
+  await Promise.all([...live].map(stopChild));
+  live.clear();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
 
 function fresh(git: boolean): string {
   const root = emptyRoot(git);
@@ -23,18 +46,28 @@ function fresh(git: boolean): string {
   return root;
 }
 
-interface Outcome { readonly status: number | null; readonly stdout: string; readonly stderr: string }
+interface Outcome {
+  readonly status: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly stdout: string;
+  readonly stderr: string;
+}
 
 /** Start one command and resolve when it ends. A process that does not end within the hang limit is killed. */
 function start(cwd: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<Outcome> {
   return new Promise(resolve => {
     const child = spawn(process.execPath, [...NODE_FLAGS, ...args], { cwd, env, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    live.add(child);
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });
     child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
     const timer = setTimeout(() => child.kill('SIGKILL'), HANG_LIMIT_MS);
-    child.on('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+    child.on('close', (status, signal) => {
+      clearTimeout(timer);
+      live.delete(child);
+      resolve({ status, signal, stdout, stderr });
+    });
   });
 }
 
@@ -46,6 +79,13 @@ const run = (cwd: string, args: readonly string[], env: NodeJS.ProcessEnv = proc
 
 const settingsPath = (root: string) => join(root, NAMES.claudeDir, NAMES.settingsLocal);
 const projectFile = (root: string) => join(root, NAMES.dataDir, NAMES.project);
+
+/** A command succeeds with status 0 and no stderr, or refuses with status 1 and one code of its own set. A signal or any other status fails. */
+function expectSuccessOrRefusal(outcome: Outcome, refusal: RegExp): void {
+  const succeeded = outcome.status === 0 && outcome.stderr === '';
+  const refused = outcome.status === 1 && refusal.test(outcome.stderr);
+  expect(succeeded || refused, `status ${outcome.status}, signal ${outcome.signal}, stderr ${outcome.stderr}`).toBe(true);
+}
 
 function tmpFolder(root: string, name: string): string {
   const folder = join(root, name);
@@ -66,7 +106,7 @@ it('serializes two concurrent inits: one initializes, the other waits or reports
     .toBe(readFileSync(join(single, NAMES.dataDir, NAMES.archiveDir, NAMES.install), 'utf8'));
   expect(readdirSync(root).filter(name => name.startsWith(NAMES.dataTempPrefix))).toEqual([]);
   expect(run(root, ['init'])).toMatchObject({ stdout: 'already initialized\n' });
-});
+}, RACE_TIMEOUT_MS);
 
 const context = (cwd: string) => ({ cwd, node: process.execPath, entry: bin, registry });
 
@@ -133,16 +173,16 @@ it('gives LOCK_BUSY to init and to purge when another process holds the install 
 it('never interleaves a purge and an init that start together: the project ends whole or purged', async () => {
   const root = fresh(false);
   expect(run(root, ['init'])).toMatchObject({ stdout: 'initialized\n' });
-  const outcomes = await Promise.all([start(root, ['uninstall', '--purge']), start(root, ['init'])]);
-  // The read-only preflight of init can meet the data folder while the purge removes it. It then refuses before any
-  // write with CONCURRENT_CHANGE, or with UNTRUSTED_FILE for an entry that vanished during its scan.
-  const refusal = /^(LOCK_BUSY|NOT_ACTIVE|NOT_A_PROJECT|CONCURRENT_CHANGE|UNTRUSTED_FILE): /u;
-  for (const outcome of outcomes) {
-    expect(outcome.stderr === '' || refusal.test(outcome.stderr), outcome.stderr).toBe(true);
-  }
+  const [purge, init] = await Promise.all([start(root, ['uninstall', '--purge']), start(root, ['init'])]);
+  // A purge waits for the install lock and re-checks the project under it, so it can only refuse for a busy lock or
+  // for a project that is no longer active. The read-only preflight of init can meet the data folder while the purge
+  // removes it. It then refuses before any write with CONCURRENT_CHANGE, or with UNTRUSTED_FILE for an entry that
+  // vanished during its scan.
+  expectSuccessOrRefusal(purge, /^(LOCK_BUSY|NOT_ACTIVE): /u);
+  expectSuccessOrRefusal(init, /^(LOCK_BUSY|NOT_ACTIVE|NOT_A_PROJECT|CONCURRENT_CHANGE|UNTRUSTED_FILE): /u);
   expect(readdirSync(root).filter(name => name.startsWith(NAMES.dataTempPrefix))).toEqual([]);
   // Hook entries exist exactly when the data folder exists. A half state would break this.
   const hooks = existsSync(settingsPath(root)) && readFileSync(settingsPath(root), 'utf8').includes('"hooks"');
   expect(hooks).toBe(existsSync(projectFile(root)));
   if (existsSync(projectFile(root))) expect(run(root, ['doctor'])).toMatchObject({ kind: 'clean' });
-});
+}, RACE_TIMEOUT_MS);
