@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it } from 'vitest';
+import * as index from '../src/index.js';
 import { formatPurge, formatShow, formatStatus } from '../src/core/report.js';
 import type { PurgeCommandReport, ShowReport } from '../src/core/report.js';
 import type { ShellResult } from '../src/core/errors.js';
@@ -521,5 +522,29 @@ describe('the purge command', () => {
     const printed = `${JSON.stringify(report)}\n${formatPurge(report)}\n${JSON.stringify(failed)}`;
     expect(printed).not.toContain(MARKER);
     expect(printed).not.toContain(TOKEN_B);
+  });
+});
+
+// ---- the library surface ----
+
+describe('the package exports', () => {
+  it('exports the command descriptors and their report text as a library, and no purge participant', () => {
+    expect(Object.keys(index).sort()).toEqual([
+      'commands', 'createForgetParticipant', 'forgetParticipant', 'formatPurge', 'formatShow', 'formatStatus',
+      'purgeCommand', 'showCommand', 'statusCommand',
+    ]);
+    expect(Object.keys(index.commands).sort()).toEqual(['purge', 'show', 'status']);
+    for (const [name, descriptor] of Object.entries(index.commands)) {
+      expect(descriptor.name).toBe(name);
+      expect(Object.keys(descriptor).sort()).toEqual(['name', 'parse', 'run']);
+    }
+  });
+
+  it('runs a descriptor through the package index with a boundary parse', () => {
+    const project = createTestProject();
+    const args = index.statusCommand.parse([]);
+
+    expect(args.ok && index.statusCommand.run(project.project, args.value, options)).toEqual(ok({ installed: false }));
+    expect(index.showCommand.parse(['not an id'])).toMatchObject({ ok: false });
   });
 });

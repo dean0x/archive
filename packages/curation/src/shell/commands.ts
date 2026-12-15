@@ -119,12 +119,12 @@ export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.fre
   },
 });
 
-interface ItemArgs {
+export interface ItemCommandArgs {
   readonly itemId: ItemId;
 }
 
 /** One item id: validated with the core parse before any store is opened. */
-const parseItemArgs = (input: unknown): ShellResult<ItemArgs> => {
+const parseItemArgs = (input: unknown): ShellResult<ItemCommandArgs> => {
   const args = positional(input, 1);
   if (!args.ok) return args;
   const itemId = parseItemId(args.value[0]);
@@ -164,10 +164,10 @@ function resolveCitations(p: ProjectRef, listing: Listing<ItemCitation>, deps: C
  * one command that returns stored item text: it is data for the user's own terminal. The store opens
  * read-only, so an unknown item changes nothing. The archive is asked after the store is closed.
  */
-export const showCommand: CommandDescriptor<ItemArgs, ShowReport> = Object.freeze({
+export const showCommand: CommandDescriptor<ItemCommandArgs, ShowReport> = Object.freeze({
   name: 'show',
   parse: parseItemArgs,
-  run: (p: ProjectRef, args: ItemArgs, options?: CommandOptions): ShellResult<ShowReport> => {
+  run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<ShowReport> => {
     const deps = depsOf(options);
     const read = withStore(p, deps, store => readItem(store, args.itemId, deps), 'read');
     return read.ok ? ok(buildShow(read.value.item, resolveCitations(p, read.value.citations, deps))) : read;
@@ -212,10 +212,10 @@ function purgeItem(store: Store, itemId: ItemId, deps: CommandDeps): ShellResult
  * without a recorded success keeps its block, and the report names the retry. A failed cleanup after the
  * purge is `CURATION_PURGE_INCOMPLETE`: the data is gone and the status shows `purge incomplete`.
  */
-export const purgeCommand: CommandDescriptor<ItemArgs, PurgeCommandReport> = Object.freeze({
+export const purgeCommand: CommandDescriptor<ItemCommandArgs, PurgeCommandReport> = Object.freeze({
   name: 'purge',
   parse: parseItemArgs,
-  run: (p: ProjectRef, args: ItemArgs, options?: CommandOptions): ShellResult<PurgeCommandReport> => {
+  run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<PurgeCommandReport> => {
     const deps = depsOf(options);
     return withStore(p, deps, store => purgeItem(store, args.itemId, deps));
   },
