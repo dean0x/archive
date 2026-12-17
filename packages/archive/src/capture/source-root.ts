@@ -1,0 +1,79 @@
+import { realpathSync } from 'node:fs';
+import { isAbsolute, join, normalize } from 'node:path';
+import { NAMES, err, ok, parseJson } from '@internal/contract';
+import type { ProjectRef, Result } from '@internal/contract';
+import { readSourceHead } from '../fsx.js';
+import { resolveProject } from '../project.js';
+
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+// Most heads fit the first size. A first entry with a large prompt or an image needs the second one.
+const HEAD_STEPS = [64 * 1024, 1024 * 1024] as const;
+const LEAD_LINES = 16;
+
+/**
+ * The folder of the Claude Code transcripts: `$CLAUDE_CONFIG_DIR/projects`, else `$HOME/.claude/projects`.
+ * No other variable changes it, and no option does (contract 9.1b). A test sets HOME to a temp folder.
+ */
+export function sourceRoot(env: NodeJS.ProcessEnv): Result<string> {
+  const config = env[NAMES.claudeConfigDirEnv];
+  const home = env['HOME'];
+  const base = config !== undefined && config !== '' ? config : home === undefined || home === '' ? undefined : join(home, NAMES.claudeDir);
+  if (base === undefined || !isAbsolute(base) || normalize(base) !== base || CONTROL.test(base)) return err('BAD_INPUT');
+  try {
+    // The config folder itself may be a link to a dotfiles folder. Entries inside it are checked one by one.
+    const path = realpathSync(join(base, NAMES.claudeProjectsDir));
+    return CONTROL.test(path) ? err('BAD_INPUT') : ok(path);
+  } catch {
+    return err('NOT_FOUND');
+  }
+}
+
+/** Claude Code names the folder of a project by its path, with each character outside A-Z, a-z and 0-9 as a dash. */
+export function encodeFolderName(path: string): string {
+  return path.replace(/[^A-Za-z0-9]/gu, '-');
+}
+
+/** The `cwd` of the first complete line of a head that has one, and the number of complete lines it looked at. */
+function cwdInHead(head: Buffer): { readonly cwd: string | undefined; readonly lines: number } {
+  const end = head.lastIndexOf(0x0a);
+  if (end < 0) return { cwd: undefined, lines: 0 };
+  const lines = head.subarray(0, end).toString('utf8').split('\n', LEAD_LINES);
+  for (const line of lines) {
+    if (line.trim() === '') continue;
+    const entry = parseJson(line);
+    if (entry.ok && typeof entry.value === 'object' && entry.value !== null && 'cwd' in entry.value &&
+        typeof entry.value.cwd === 'string') return { cwd: entry.value.cwd, lines: lines.length };
+  }
+  return { cwd: undefined, lines: lines.length };
+}
+
+/**
+ * The `cwd` of the first entry of a source that has one, within the first lines. A transcript of a resumed session may
+ * begin with entries that carry no `cwd`, so the read goes on for a bounded number of lines. A head that ends inside
+ * a long entry is read again with the larger size, so a long first prompt does not hide the session.
+ */
+export function sourceCwd(path: string): Result<string> {
+  for (const size of HEAD_STEPS) {
+    const head = readSourceHead(path, size);
+    if (!head.ok) return head;
+    const found = cwdInHead(head.value);
+    if (found.cwd !== undefined) return ok(found.cwd);
+    // The whole file, or all the lead lines, without a cwd decides.
+    if (head.value.length < size || found.lines >= LEAD_LINES) break;
+  }
+  return err('BAD_INPUT');
+}
+
+/** Cache of `cwd` to project root for one run. A backfill meets the same folder in many files. */
+export type RootCache = Map<string, string | undefined>;
+
+/** True if the first entry `cwd` of the source resolves to the root of this project (contract 2.1). */
+export function belongsToProject(p: ProjectRef, path: string, cache: RootCache = new Map()): Result<boolean> {
+  const cwd = sourceCwd(path);
+  if (!cwd.ok) return cwd;
+  if (!cache.has(cwd.value)) {
+    const location = resolveProject(cwd.value);
+    cache.set(cwd.value, location.ok ? location.value.root : undefined);
+  }
+  return ok(cache.get(cwd.value) === p.root);
+}

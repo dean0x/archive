@@ -1,0 +1,247 @@
+import { chmodSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
+import type { ProjectRef } from '@internal/contract';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
+import { appendSourceFile, jsonl, userEntry } from '../../../tests/helpers/transcript.js';
+import { queue, runWorkerOk, turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { fixtureState, writeFixtureState } from '../../../tests/helpers/record-fixture.js';
+import { knownSessions } from '../src/capture/catchup.js';
+import { archivePath } from '../src/guards.js';
+import { doctor } from '../src/install/doctor.js';
+import type { DoctorOptions } from '../src/install/doctor.js';
+import { hookCommand } from '../src/install/hook-command.js';
+import { mergeSettings } from '../src/install/settings-file.js';
+import { withLock } from '../src/lock.js';
+import { checkActiveProject } from '../src/project.js';
+import * as launched from '../src/install/launch.js';
+
+let p: ProjectRef;
+const folders: string[] = [];
+beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot())); });
+afterEach(() => {
+  rmSync(p.root, { recursive: true });
+  for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
+});
+
+const entry = (): string => {
+  const folder = join(homedir(), `doctor-entry-${folders.length}`);
+  mkdirSync(folder, { recursive: true });
+  folders.push(folder);
+  const file = join(folder, 'bin.js');
+  writeFileSync(file, '');
+  return file;
+};
+
+const NODE = '/usr/local/bin/node';
+const options = (extra: Partial<DoctorOptions> = {}): DoctorOptions => ({
+  probe: () => ok(undefined), env: { HOME: homedir() }, node: NODE, entry: entry(), ...extra,
+});
+
+const report = (extra?: Partial<DoctorOptions>) => unwrap(doctor(p, options(extra)));
+const archiveFile = (name: string) => join(p.root, archivePath(name));
+
+it('reports a healthy project with a free lock and nothing to fix in the data folder', () => {
+  const result = report();
+  expect(result).toMatchObject({
+    fts5: 'ok', lock: 'free', untrusted: [], indexToRemove: null, installLockFile: null,
+    queue: { backlog: 0, overflow: false }, capture: { stale: false, uncapturedBytes: { kind: 'exact', bytes: 0 } },
+  });
+  expect(result.sizes.archiveBytes).toMatchObject({ kind: 'exact' });
+  expect(result.sizes.archiveBytes.kind === 'unknown' ? 0 : result.sizes.archiveBytes.bytes).toBeGreaterThan(0);
+});
+
+it('reports a failing FTS5 probe as FTS5_MISSING', () => {
+  expect(report({ probe: () => err('FTS5_MISSING') }).fts5).toBe('FTS5_MISSING');
+});
+
+it('reports the lock as held or free and nothing more, and leaves lock.db empty', () => {
+  expect(report().lock).toBe('free');
+  expect(unwrap(withLock(p, 0, 2_000, () => ok(report().lock)))).toBe('held');
+  expect(report().lock).toBe('free');
+  expect(JSON.stringify(report())).not.toMatch(/pid|holder|owner/iu);
+});
+
+it('reports an untrusted lock.db, state.json and queue folder and a present overflow flag', () => {
+  mkdirSync(archiveFile(NAMES.queueDir), { mode: 0o700 });
+  writeFileSync(archiveFile(NAMES.lock), '', { mode: 0o600 });
+  chmodSync(archiveFile(NAMES.lock), 0o644);
+  writeFileSync(join(p.root, 'elsewhere'), '{}', { mode: 0o600 });
+  symlinkSync(join(p.root, 'elsewhere'), archiveFile(NAMES.state));
+  expect(report().untrusted).toEqual([`${NAMES.archiveDir}/${NAMES.lock}`, `${NAMES.archiveDir}/${NAMES.state}`]);
+  rmSync(archiveFile(NAMES.lock));
+  rmSync(archiveFile(NAMES.state));
+  chmodSync(archiveFile(NAMES.queueDir), 0o755);
+  expect(report().untrusted).toEqual([`${NAMES.archiveDir}/${NAMES.queueDir}`]);
+  chmodSync(archiveFile(NAMES.queueDir), 0o700);
+  writeFileSync(join(archiveFile(NAMES.queueDir), NAMES.queueOverflow), '', { mode: 0o600 });
+  expect(report()).toMatchObject({ untrusted: [], queue: { backlog: 0, overflow: true } });
+});
+
+it('counts the folders with the temp name of this tool and says when other users can write the folder, so a purge would refuse', () => {
+  expect(report().cleanup).toEqual({ tempFolders: 0, removalRefused: false });
+  mkdirSync(join(p.root, `${NAMES.dataTempPrefix}0123456789ab`), { mode: 0o700 });
+  mkdirSync(join(p.root, `${NAMES.dataTempPrefix}not-ours`), { mode: 0o700 });
+  expect(report().cleanup).toEqual({ tempFolders: 1, removalRefused: false });
+  chmodSync(p.root, 0o775);
+  expect(report().cleanup.removalRefused).toBe(false);
+  chmodSync(p.root, 0o777);
+  expect(report().cleanup.removalRefused).toBe(true);
+  chmodSync(p.root, 0o1777);
+  expect(report().cleanup.removalRefused).toBe(false);
+  chmodSync(p.root, 0o700);
+});
+
+it('names the current index file to remove when it fails its guard', () => {
+  unwrap(writeFixtureState(p, fixtureState({ index_gen: 3 })));
+  writeFileSync(archiveFile('index-3.db'), '', { mode: 0o600 });
+  writeFileSync(archiveFile('index-2.db'), '', { mode: 0o600 });
+  expect(report()).toMatchObject({ untrusted: [], indexToRemove: null, sizes: { indexBytes: { kind: 'exact', bytes: 0 } } });
+  chmodSync(archiveFile('index-3.db'), 0o644);
+  chmodSync(archiveFile('index-2.db'), 0o644);
+  expect(report()).toMatchObject({ indexToRemove: 'index-3.db', untrusted: ['archive/index-2.db', 'archive/index-3.db'] });
+});
+
+it('counts the queue backlog and reports a capture as stale when nobody drains it', async () => {
+  mkdirSync(archiveFile(NAMES.queueDir), { mode: 0o700 });
+  writeSession(p.root, SESSION, turn(p.root, 1));
+  queue(p, 'Stop', SESSION);
+  expect(report()).toMatchObject({ queue: { backlog: 1 }, capture: { stale: true } });
+  await runWorkerOk(p);
+  expect(report()).toMatchObject({ queue: { backlog: 0 }, capture: { stale: false } });
+});
+
+it('reports the bytes of a known source that the archive has not captured yet', async () => {
+  const path = writeSession(p.root, SESSION, turn(p.root, 1));
+  queue(p, 'Stop', SESSION);
+  await runWorkerOk(p);
+  expect(report().capture.uncapturedBytes).toEqual({ kind: 'exact', bytes: 0 });
+  const extra = jsonl([userEntry(9, 'a later question', {}, p.root)]);
+  appendSourceFile(path, extra);
+  expect(report().capture.uncapturedBytes).toEqual({ kind: 'exact', bytes: Buffer.byteLength(extra) });
+  expect(report().capture.lastAt).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
+});
+
+/** Capture two sessions. The scan reads them in id order, so `OTHER_SESSION` comes first. */
+async function captureTwoSessions(): Promise<{ readonly first: string; readonly second: string }> {
+  const second = writeSession(p.root, SESSION, turn(p.root, 1));
+  const first = writeSession(p.root, OTHER_SESSION, turn(p.root, 2));
+  queue(p, 'Stop', SESSION);
+  queue(p, 'Stop', OTHER_SESSION);
+  await runWorkerOk(p);
+  return { first, second };
+}
+
+it('says at least when the scan reads only the first sessions, and gives the exact total with room for all', async () => {
+  const { first, second } = await captureTwoSessions();
+  const extra = jsonl([userEntry(9, 'a later question', {}, p.root)]);
+  appendSourceFile(first, extra);
+  appendSourceFile(second, extra);
+  const bytes = Buffer.byteLength(extra);
+  expect(report().capture.uncapturedBytes).toEqual({ kind: 'exact', bytes: 2 * bytes });
+  // The scan reads one session, so the total is a lower bound and not the whole.
+  expect(report({ limits: { sessions: 1 } }).capture.uncapturedBytes).toEqual({ kind: 'at-least', bytes });
+});
+
+it('says at least when the stored offsets of a known session cannot be read', async () => {
+  await captureTwoSessions();
+  const [session] = unwrap(knownSessions(p));
+  if (session === undefined) throw new Error('no known session');
+  writeFileSync(join(p.root, session.paths.source), '{', { mode: 0o600 });
+  expect(report().capture.uncapturedBytes).toMatchObject({ kind: 'at-least' });
+});
+
+it('says unknown when the source folder of Claude Code cannot be resolved', () => {
+  expect(report({ env: {} }).capture.uncapturedBytes).toEqual({ kind: 'unknown' });
+});
+
+it('says at least when the size walk stops at its entry limit, and the exact total when it does not', () => {
+  mkdirSync(join(p.root, NAMES.dataDir, 'extra'), { mode: 0o700 });
+  for (const name of ['a', 'b', 'c']) writeFileSync(join(p.root, NAMES.dataDir, 'extra', name), name, { mode: 0o600 });
+  const whole = report().sizes.archiveBytes;
+  expect(whole.kind).toBe('exact');
+  const cut = report({ limits: { entries: 3 } }).sizes.archiveBytes;
+  expect(cut.kind).toBe('at-least');
+  expect(cut.kind === 'at-least' && whole.kind === 'exact' && cut.bytes < whole.bytes).toBe(true);
+});
+
+it('says at least when a folder of the size walk cannot be listed', () => {
+  const blocked = join(p.root, NAMES.dataDir, 'blocked');
+  mkdirSync(blocked, { mode: 0o700 });
+  writeFileSync(join(blocked, 'file'), 'content', { mode: 0o600 });
+  chmodSync(blocked, 0o000);
+  try {
+    expect(report().sizes.archiveBytes).toMatchObject({ kind: 'at-least' });
+  } finally {
+    chmodSync(blocked, 0o700);
+  }
+});
+
+it('says unknown for the index size when the archive folder cannot be listed', () => {
+  const folder = join(p.root, archivePath(''));
+  chmodSync(folder, 0o755);
+  expect(report()).toMatchObject({ untrusted: [NAMES.archiveDir], sizes: { indexBytes: { kind: 'unknown' } } });
+  chmodSync(folder, 0o700);
+});
+
+it('reports a different value of the two keys, and a low or unknown cleanup period', () => {
+  const user = join(homedir(), 'claude-config');
+  mkdirSync(user, { recursive: true });
+  folders.push(user);
+  expect(report().settings).toMatchObject({
+    keysNotOff: ['autoMemoryEnabled', 'autoDreamEnabled'], cleanupPeriodDays: { value: 30, known: false, low: false },
+  });
+  writeFileSync(join(user, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 3, autoMemoryEnabled: false }));
+  const env = { HOME: homedir(), [NAMES.claudeConfigDirEnv]: user };
+  expect(report({ env }).settings).toMatchObject({
+    keysNotOff: ['autoDreamEnabled'], cleanupPeriodDays: { value: 3, known: true, low: true },
+  });
+  unwrap(mergeSettings(p, { keys: { autoMemoryEnabled: false, autoDreamEnabled: false, cleanupPeriodDays: 30 } }));
+  expect(report({ env }).settings).toMatchObject({ keysNotOff: [], cleanupPeriodDays: { value: 30, known: true, low: false } });
+});
+
+it('reports the settings env keys and the environment that break the recursion guard or native memory', () => {
+  unwrap(mergeSettings(p, { keys: { disableAllHooks: true, env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0', [NAMES.internalEnv]: '1' } } }));
+  const result = report({ env: { HOME: homedir(), [NAMES.internalEnv]: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0' } });
+  expect(result.settings.disableAllHooks).toBe(true);
+  expect(result.settings.envProblems).toEqual([
+    'CLAUDE_CODE_DISABLE_AUTO_MEMORY=0 in settings', `${NAMES.internalEnv} in settings`,
+    'CLAUDE_CODE_DISABLE_AUTO_MEMORY=0 in environment', `${NAMES.internalEnv} in environment`,
+  ]);
+});
+
+it('reports missing hook entries, a near match as foreign, and an unresolvable hook command', () => {
+  const own = options();
+  const parts = { node: NODE, entry: own.entry as string };
+  expect(unwrap(doctor(p, own)).hooks).toEqual({ missing: [...HOOK_EVENTS], foreign: [], unresolvable: false });
+  const real = { node: NODE, entry: realpathSync(parts.entry) };
+  unwrap(mergeSettings(p, { hooks: HOOK_EVENTS.map(event => ({ event, command: hookCommand(real, event), timeout: 5 })) }));
+  expect(unwrap(doctor(p, own)).hooks).toEqual({ missing: [], foreign: [], unresolvable: false });
+  unwrap(mergeSettings(p, { hooks: [{ event: 'Stop', command: `${hookCommand(real, 'Stop')} --other`, timeout: 5 }] }));
+  expect(unwrap(doctor(p, own)).hooks).toMatchObject({ missing: [], foreign: ['Stop'] });
+  expect(unwrap(doctor(p, options({ entry: undefined }))).hooks).toMatchObject({ unresolvable: true });
+});
+
+it('names the install lock file of a non-git project when it exists', () => {
+  expect(report().installLockFile).toBeNull();
+  writeFileSync(join(p.root, NAMES.nonGitInstallLock), '', { mode: 0o600 });
+  expect(report().installLockFile).toBe(NAMES.nonGitInstallLock);
+});
+
+it('holds no absolute path and no session text in its report', async () => {
+  writeSession(p.root, SESSION, turn(p.root, 1));
+  queue(p, 'Stop', SESSION);
+  await runWorkerOk(p);
+  const text = JSON.stringify(report());
+  expect(text).not.toContain(p.root);
+  expect(text).not.toContain('question 1');
+});
+
+it('is the lazy slot of the package: it answers the same report and refuses a project that is not checked', async () => {
+  expect(await launched.doctor({ ...p })).toEqual(err('NOT_ACTIVE'));
+  const result = await launched.doctor(p);
+  expect(result.ok).toBe(true);
+});

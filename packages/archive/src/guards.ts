@@ -84,17 +84,24 @@ export function checkWriterFiles(p: ProjectRef, stat?: PathStat): Result<void> {
   return ok(undefined);
 }
 
-/** Read the project id from `project.json` after the path guard. The file is the only marker of this tool's data folder. */
-export function readProjectId(p: Pick<ProjectRef, 'root'>): Result<ProjectId> {
-  const guard = guardPath(p, PROJECT_PATH, 'read');
-  if (!guard.ok) return guard;
-  const bytes = readPrivate(join(p.root, PROJECT_PATH), PROJECT_MAX_BYTES);
+/**
+ * Read the project id from a `project.json` at a path that the caller has checked: a private file of this user. The
+ * file is the only marker of this tool's data folder, wherever that folder is now.
+ */
+export function readProjectFile(path: string): Result<ProjectId> {
+  const bytes = readPrivate(path, PROJECT_MAX_BYTES);
   if (!bytes.ok) return bytes.error.code === 'UNTRUSTED_FILE' ? bytes : err('NOT_ACTIVE');
   if (!isUtf8(bytes.value)) return err('NOT_ACTIVE');
   const json = parseJson(bytes.value.toString('utf8'));
   if (!json.ok) return err('NOT_ACTIVE');
   const parsed = parseProject(json.value);
   return parsed.ok ? ok(parsed.value.project_id) : err('NOT_ACTIVE');
+}
+
+/** Read the project id from `project.json` after the path guard. */
+export function readProjectId(p: Pick<ProjectRef, 'root'>): Result<ProjectId> {
+  const guard = guardPath(p, PROJECT_PATH, 'read');
+  return guard.ok ? readProjectFile(join(p.root, PROJECT_PATH)) : guard;
 }
 
 /**

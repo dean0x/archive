@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { isAbsolute, normalize } from 'node:path';
-import { NAMES, err, ok } from '@internal/contract';
+import { NAMES, err, ok, parseCommitSha } from '@internal/contract';
 import type { Result } from '@internal/contract';
+import { statPath } from './fsx.js';
 
 const TIMEOUT_MS = 1_000;
 const MAX_OUTPUT = 1024 * 1024;
@@ -45,6 +46,48 @@ export function gitCommonDir(cwd: string): Result<string | null> {
   return ok(dir);
 }
 
+const MAX_WORKTREES = 256;
+
+/** HEAD of one git folder, read by argv. A folder that is absent, or that has no commit yet, gives null. */
+export function gitHead(gitDir: string): Result<string | null> {
+  if (!isAbsolute(gitDir) || CONTROL.test(gitDir)) return err('BAD_INPUT');
+  const folder = statPath(gitDir);
+  if (!folder.ok) return err('IO_ERROR');
+  if (folder.value === undefined || !folder.value.isDirectory()) return ok(null);
+  const git = runGit(gitDir, [`--git-dir=${gitDir}`, 'rev-parse', '--verify', '-q', 'HEAD']);
+  if (!git.ok) return git;
+  if (git.value.status !== 0) return ok(null);
+  const text = git.value.stdout.toString('utf8');
+  const head = parseCommitSha(text.endsWith('\n') ? text.slice(0, -1) : text);
+  return ok(head.ok ? head.value : null);
+}
+
+/** The work folders that `git worktree list --porcelain` reports, the main one first. A bare entry is left out. */
+export function gitWorktrees(root: string): Result<readonly string[]> {
+  const git = runGit(root, ['worktree', 'list', '--porcelain']);
+  if (!git.ok || git.value.status !== 0) return err('IO_ERROR');
+  const folders: string[] = [];
+  let bare = false;
+  let current: string | undefined;
+  const flush = (): void => {
+    if (current !== undefined && !bare) folders.push(current);
+    current = undefined;
+    bare = false;
+  };
+  for (const line of git.value.stdout.toString('utf8').split('\n')) {
+    if (line === '') flush();
+    else if (line === 'bare') bare = true;
+    else if (line.startsWith('worktree ')) {
+      flush();
+      const path = line.slice('worktree '.length);
+      if (isAbsolute(path) && normalize(path) === path && !CONTROL.test(path)) current = path;
+    }
+    if (folders.length > MAX_WORKTREES) return err('INPUT_TOO_LARGE');
+  }
+  flush();
+  return ok(folders);
+}
+
 export function gitTracked(root: string, relativePath: string): Result<boolean> {
   const git = runGit(root, ['--literal-pathspecs', 'ls-files', '-z', '--', relativePath]);
   if (!git.ok || git.value.status !== 0) return err('IO_ERROR');
@@ -58,4 +101,17 @@ export function gitIgnored(root: string, relativePath: string): Result<boolean> 
   if (!git.ok || git.value.stdout.length !== 0 || git.value.stderr.length !== 0) return err('IO_ERROR');
   if (git.value.status === 0) return ok(true);
   return git.value.status === 1 ? ok(false) : err('IO_ERROR');
+}
+
+const MAX_REMOTE_BYTES = 2048;
+
+/** The `origin` URL as Git stores it, or null when none is set or the value is not plain text of a fit size. */
+export function gitOriginUrl(root: string): Result<string | null> {
+  const git = runGit(root, ['config', '--get', 'remote.origin.url']);
+  if (!git.ok) return git;
+  if (git.value.status === 1) return ok(null);
+  if (git.value.status !== 0) return err('IO_ERROR');
+  const text = git.value.stdout.toString('utf8');
+  const url = text.endsWith('\n') ? text.slice(0, -1) : text;
+  return ok(url.length === 0 || Buffer.byteLength(url) > MAX_REMOTE_BYTES || CONTROL.test(url) ? null : url);
 }

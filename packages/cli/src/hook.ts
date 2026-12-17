@@ -24,16 +24,15 @@ function decode(input: Result<string>): Result<HookPayload> {
 
 async function runHandler(
   handler: HookHandler, event: HookEvent, payload: HookPayload, project: ProjectRef,
-): Promise<ReturnType<HookHandler>> {
-  const deadline = performance.now() + HANDLER_BUDGET_MS;
+): Promise<Result<{ additionalContext?: string }>> {
   let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<ReturnType<HookHandler>>(resolve => {
+  const timeout = new Promise<Result<{ additionalContext?: string }>>(resolve => {
     // Keep the event loop alive until the next handler can run, even for an idle promise.
     timer = setTimeout(() => resolve(err('INTERNAL')), HANDLER_BUDGET_MS);
   });
   try {
+    // A handler that has no answer at the budget gets INTERNAL. An ok answer that arrives first is kept, also a late one.
     const result = await Promise.race([timeout, handler(event, payload, project, HANDLER_BUDGET_MS)]);
-    if (performance.now() >= deadline) return err('INTERNAL');
     // Copy only known fields inside the handler boundary. A bad result cannot stop the next handler.
     if (!result.ok) {
       const code = result.error.code;

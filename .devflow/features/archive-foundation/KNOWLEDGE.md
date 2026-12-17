@@ -1,11 +1,11 @@
 ---
 feature: archive-foundation
-name: Archive foundation (contract, archive read side, redaction, lock, hook dispatcher)
-description: "Use when changing project checks, locks, hook dispatch, redaction rules, the archive read API, or contract names. Keywords: archive, ProjectRef, lock, hook, redaction, gitleaks, NAMES, Result."
+name: Archive foundation (contract, archive, cli)
+description: "Use when changing capture, the worker, the writer, init, uninstall, purge, doctor, hook dispatch, locks, redaction or contract names. Keywords: archive, ProjectRef, lock, queue, hook, purge, redaction."
 category: architecture
-directories: [packages/contract, packages/archive, packages/cli, tests]
+directories: [packages/contract/src, packages/archive/src/capture, packages/archive/src/install, packages/archive/src/redact, packages/archive/src/parser, packages/archive/src/store, packages/archive/src (handlers.ts, fsx.ts, sqlite.ts), packages/cli/src, tests]
 created: 2026-12-14
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # Archive foundation
@@ -32,14 +32,26 @@ updated: 2026-12-15
 - **KB-AP-6** Do not use the payload `cwd` to find the project. Do not copy `cwd` or `transcript_path` into queue items.
 - **KB-AP-7** Do not list `/dev/fd` with a directory read, and do not add a per-entry status call to the scan in `fsx.ts`. That call fails with `EBADF` on macOS, and every lock call then gives `IO_ERROR` in place of `LOCK_BUSY`. The scan lists names only.
 - **KB-AP-8** Do not hand-edit `rules.generated.ts`. Do not write a test secret as one literal string. Build it from fragments.
-- **KB-AP-9** Do not return a partial result when a size cap is hit. Return `INPUT_TOO_LARGE`.
+- **KB-AP-9** Do not return a partial result when a size cap is hit. Return `INPUT_TOO_LARGE`. The one exception is the `doctor` totals: they are a `ByteCount` (`exact`, `at-least` or `unknown`) that says how far the number can be trusted.
 - **KB-AP-10** Do not treat a staging name as permission to remove a file. The name parser returns the name only.
+- **KB-INV-13** The hook parent only queues: it writes one work item with ids only, starts the detached worker when no live pid hint exists, and takes no lock, reads no source and returns no context.
+- **KB-INV-14** One capture batch is one hold of the main lock, in the fixed order of `WRITE_STEPS`. A batch whose `sourceBase` no longer matches the stored offsets writes nothing and gives `CONCURRENT_CHANGE`.
+- **KB-INV-15** A queue item leaves the queue only when its outcome is durable or the item is invalid. A retry stays queued. A fatal code stops the drain.
+- **KB-INV-16** The worker trusts no input. It copies five environment names, needs `ARCHIVE_INTERNAL` equal to `1`, runs all four project checks, and stops if its root differs from `ARCHIVE_PROJECT_ROOT`.
+- **KB-INV-17** Rule 7 (secret files) runs on tool pairs before the redaction runner. It errs to yes: a wrong yes drops one result, and a wrong no keeps a secret.
+- **KB-INV-18** A purge removes by path, so it refuses a project folder or git folder that others can write (o+w) without the sticky bit. Group write alone does not refuse. `uninstall --purge` asks first (`checkPurgeAllowed`), and a refusal changes nothing.
+- **KB-INV-19** `install.json` records the exact hook commands that `init` wrote. Ownership is exact string equality. A look-alike command belongs to someone else and gives `SETTINGS_UNTRUSTED` when no owned entry exists.
+- **KB-AP-11** Do not read `IO_ERROR` from the runner as the drop marker. It means that no thread tried the text. The parser and the worker handle it by a fixed rule (see Gotchas).
+- **KB-AP-12** Do not make the queue item write synchronous. The write, sync and rename are asynchronous, so the budget timer of the hook can end a stalled disk.
+- **KB-AP-13** Do not remove a folder because its name has the temp shape. Prove that this tool wrote it (`project.json` plus the anchor), and check that Git tracks nothing in it.
+- **KB-AP-14** Do not prove a lock wait with an elapsed time or a spy on the `DatabaseSync` constructor. Spy `DatabaseSync.prototype.exec` and assert the busy timeout of each lock statement. An elapsed bound is a hang limit only.
+- **KB-AP-15** Do not gate CI on the hook latency targets or on the 1 ms redaction p95 target (`redact-bench.test.ts`). CI asserts only a wide hang bound. The targets run with `ARCHIVE_PERF_STRICT=1` on a local machine.
 
 ## Overview
 
-This area is the base of the session archive. It has three packages. `contract` holds types, parsers, error codes and names. `archive` holds project checks, guarded file access, the lock, the read side of the stored records, and redaction. `cli` holds the private `bin`, the hook dispatcher and the registry of modules.
+This area is the base of the session archive. It has three packages. `contract` holds types, parsers, error codes and names. `archive` holds project checks, guarded file access, the lock, the capture path (queue, worker, parser, writer), redaction, and the install, purge and doctor steps. `cli` holds the private `bin`, the hook dispatcher, the lifecycle commands (`init`, `uninstall`, `doctor`) and the registry of modules.
 
-The base has no capture handlers and no install commands yet. The archive hook handler list is empty. The lifecycle functions `install`, `uninstall` and `doctor` return `INTERNAL`, so they fail closed. Later work fills these in. The base must stay safe for a hook that runs on every Claude Code event, so most rules here limit what the hook path can load, touch or print.
+Capture works in two processes. The hook parent writes one work item and may start a detached worker. The worker reads the Claude Code transcript, redacts it, and writes batches under the main lock. The search index and the curation module are not part of this area yet (the writer takes an injected `Indexer`, and the default one does nothing). The base must stay safe for a hook that runs on every Claude Code event, so most rules here limit what the hook path can load, touch or print.
 
 ## System Context
 
@@ -73,6 +85,8 @@ The base has no capture handlers and no install commands yet. The archive hook h
 - `lockState` reports `held` or `free`. `withFileLock` serves the install lock files. It accepts only an absolute, normalized path in a real directory, and only the two install lock names.
 - A lock file must be empty. A non-empty file is `UNTRUSTED_FILE`. The transaction ends with `ROLLBACK`, so a new lock file stays empty. The journal mode must be `delete`.
 - A second `withLock` on the same path in one process returns `LOCK_BUSY` at once. SQLite busy codes map to `LOCK_BUSY`. A callback that throws gives `INTERNAL`.
+- A purge removes the lock file while a waiter waits. If `BEGIN EXCLUSIVE` fails and the waiter handle no longer matches the path, the result is `NOT_ACTIVE`, not an I/O error. A plain busy wait stays `LOCK_BUSY`.
+- A purge holds two locks after the install lock: `maint.db` with no wait, then the main lock (`withPurgeLocks`). The install lock files lie outside the data folder, so a purge keeps them.
 - Before the callback, the lock code rechecks the project id and the writer files again.
 
 ### Record read side (`store/*`, `api.ts`)
@@ -88,17 +102,51 @@ The base has no capture handlers and no install commands yet. The archive hook h
 - The rules come from a vendored gitleaks file. `vendor/gitleaks/PIN` holds the tag and the SHA-256. `scripts/port-gitleaks.ts` checks the pin and ports each rule to a fixed RE2-like form. It rejects syntax it does not know.
 - `rule-accounting.ts` marks each rule `linear` or `runner-only`. The linear checker does not certify unbounded repeats or repeats over groups with alternatives or repeats. Those rules are runner-only.
 - `scanSecrets` is synchronous. It runs only the linear rules. It does not run the runner-only rules, and it rejects text over `MAX_TEXT_CAP`. Offsets are UTF-16. The end offset is exclusive.
-- `createRedactionRunner` runs all text rules in a `worker_threads` worker. It uses one worker, a queue with `MAX_PENDING`, one active item, and `MAX_WORKER_STARTS`. A deadline of `REDACTION_DEADLINE_MS` starts at admission and includes queue time. On expiry or any failure, the result is `ok(REDACTION_DROP)`.
+- `createRedactionRunner` runs all text rules in a `worker_threads` worker. It uses one worker, a queue with `MAX_PENDING`, one active item, and `MAX_WORKER_STARTS`. The start limit is per runner. A deadline of `REDACTION_DEADLINE_MS` starts at admission and includes queue time. On expiry or any failure, the result is `ok(REDACTION_DROP)`. A text that no thread tried, because no thread could start, gives `err('IO_ERROR')` and never the marker.
+- The runner reports `spent()` after a thread failed or ran past its deadline, or after `close`. The capture worker replaces a spent runner (see Capture worker).
 - The worker gets no environment and no `execArgv`. The runner discards all worker output, because errors could contain input text.
 - The engine scans the cap plus `WINDOW_MARGIN_BYTES`. It cuts back before long tokens and keeps markers whole. It merges only intersecting value spans and maps JSON string hits back to their source offsets.
-- Path-target rules stay out of text scans. File-context redaction is not part of this base.
+- The engine scans every JSON string in a text, also when the text is not JSON as a whole (a line number, a log prefix or prose can come first). A string with no escape is scanned alone too, because a rule that ends at the end of a value cannot match inside the whole text, where a quote follows it.
+- Path-target rules stay out of text scans. Rule 7 (`secret-files.ts`, `secret-glob.ts`) judges tool inputs instead. It reads the tool name and input of a `tool_use` and judges the matching `tool_result` by id. A path field (`file_path`, `path`, `paths`, `glob` and similar names) and a shell command both count, and so does a glob that can name a listed file. A hit drops the result with `LISTED_FILE_DROP`. A too long word or a glob with too many variants counts as a hit.
+
+### Capture queue and hook handler (`handlers.ts`, `capture/queue.ts`, `pid.ts`, `spawn.ts`)
+
+- `createCaptureHandler` is the one archive handler. It runs for all six hook events. It derives the checkout from `CLAUDE_PROJECT_DIR` (or the project root), never from the payload `cwd`, and calls `enqueue`.
+- `enqueue` checks the writer files, then writes the item to a temp name, syncs it and renames it, so the worker never sees a partial item. A full queue (soft bound `QUEUE_BOUND`) gets the overflow flag in place of an item. A stalled temp name stays until the worker removes it (`TEMP_MAX_AGE_MS`).
+- `worker.pid` is a hint, not a lock. `workerPidState` says `alive`, `stale` or `absent` from the mtime (`PID_STALE_MS`) and a process check. The lock makes a second worker safe.
+- `spawnWorker` runs the same bin with the internal `capture-worker` command: no shell, ignored stdio, detached, then `unref`. It copies an allow list of environment names and sets `ARCHIVE_INTERNAL` and `ARCHIVE_PROJECT_ROOT`.
+
+### Capture worker (`capture/worker.ts`, `catchup.ts`, `backfill.ts`)
+
+- `runCaptureWorker` takes `worker.pid` (a live holder gives `busy`), runs `repairAtStart`, then drains the queue oldest first in rounds (`MAX_ROUNDS`). It releases the pid file after each round and reads the queue again, so an item that came just before the release is not lost.
+- Items of one session form a group. The worker finds the sources from the session id alone (`locateSession`: the main file and the subagent files). A main file counts only if its first entry `cwd` resolves to this project. A source with no new complete line is read again a few times (`TAIL_RECHECKS`, `TAIL_WAIT_MS`) with no lock held, because Claude Code may write its last line just after the hook.
+- Outcomes: `done`, `tombstoned` and `invalid` leave the queue. `retry` stays: a busy lock or `CONCURRENT_CHANGE` waits for the next round, any other code waits for the next worker run. `fatal` stops the drain.
+- A `SessionStart` item starts a catch-up of the known sources (`CATCHUP_SESSIONS` per run, with a cursor) and a bounded backfill of the source folders (`BACKFILL_LIMITS`, progress in `state.json`). They need no session of the item, because the first SessionStart of a project may find no transcript yet. A queue over its bound, or an overflow flag, starts an overflow pass of both. A failed scan is logged and not repeated in the same run.
+- The runner for each batch comes from `runnerFor`. A runner that is `spent()` is closed and replaced before the next batch, up to `MAX_RUNNERS` runners in one run. After that limit the spent one stays.
+
+### Parser and writer (`parser/*`, `store/writer.ts`, `store/repair.ts`)
+
+- `parseSession` takes no lock. It reads the new complete lines from the stored offsets (`source-reader.ts`), maps each line to a draft (`map.ts`), applies rule 7 to every block (also blocks that an earlier capture stored), redacts every stored string, and returns a `CaptureBatch`. It needs the HMAC key of `state.json` and never makes one. A batch is bounded by `MAX_BATCH_BYTES` and `MAX_BATCH_EVENTS`, and `done` is false when more is left.
+- `writeBatch` writes one batch in one hold of the main lock: tombstones check, generation raise, initial header, tail repair, append, offsets file, header, publish, index (`WRITE_STEPS`; `onStep` and `pause` are the test seams). After the append, the next steps run to the end, so a half-published capture waits only for the next repair.
+- The next seq comes from the last line of the events file, never from the header. Events whose `source_uid` is stored are not appended again.
+- The index step never undoes the earlier steps. If it does not finish, `indexed` is false and the next hold catches up. `repairAtStart` (once per worker run, under the lock) makes the state file, purges tombstoned sessions, gives headers to valid lines above `event_count`, raises `published`, and catches the index up. `cleanStaging` removes index leftovers only under `maint.db`.
+
+### Install, uninstall, purge and doctor (`install/*`, `packages/cli/src/commands/*`)
+
+- `init` runs `preflightInit` (read-only, fixed order of failure codes) and resolves the hook entries before any write. Under the install lock it runs `createProject` (anchor, then the data folder built under a temp name and renamed, so `.archive` appears complete or not at all), each module `install`, `recordHooks`, then the settings merge. A second run changes nothing and says `already initialized` (compared by `installFingerprint`).
+- `install` saves the old values of the two owned settings keys in `install.json` before it writes them, and never overwrites an existing record. `uninstall` puts the old values back (a key that was absent is deleted) and removes the record.
+- Hook command record: `recordHooks` adds the exact command of each event to `install.json` before the entries reach the settings, and drops a recorded command that the settings no longer hold. `ownedHooks` gives the recorded commands plus the ones that this node binary and entry would write now. So `uninstall` still finds its entries after the node binary or the cli entry moved. The command is `'<node>' '<entry>' hook <event>` with POSIX quoting. The entry must be a real path outside the project root and outside an `_npx` cache, with no control character.
+- `uninstall` removes the owned hook entries first, so that no new hook starts a capture, then undoes each module. With `--purge` it asks `checkPurgeAllowed` before anything changes, takes `maint.db` and the main lock, lets every purge participant remove its data while `project.json` still exists, undoes the modules, and then calls `purgeData`.
+- `purgeData` walks the whole tree with the guards first (`collectTree`: private files and folders of this user, no link, bounded). Then one rename moves the data folder to a temp name, so `project.json` stops resolving at once. It syncs the root, removes the tree with `project.json` as the last file, then removes the anchor. A stop after the rename leaves the temp folder and maybe the anchor.
+- `finishPurge` ends a stopped purge (`uninstall --purge` with no active project, under the install lock). With no data folder, it removes each temp folder that this tool wrote, then the anchor. A temp folder is ours if it holds a valid `project.json` whose id matches the anchor (no anchor, no match needed), or a tree with no file, and Git tracks nothing in it. A folder that is not ours stays. A project folder that others can write gives `UNTRUSTED_FILE`.
+- `doctor` gives a report of fixed fields. A finding is a value, not a failure. Sizes and the uncaptured backlog are a `ByteCount`: `exact`, `at-least` (a limit or a failed read cut the count) or `unknown`. The cleanup field counts temp folders and says whether removal is refused (`findPurgeLeftover` gives the same facts and changes no file).
 
 ### CLI hook path (`packages/cli/src`)
 
-- `bin.ts` sets `umask(0o077)` and dispatches on argv first. `hook` is the only command. Any other command sets exit code 1.
+- `bin.ts` sets `umask(0o077)` and dispatches on argv first. The commands are `init`, `uninstall` and `doctor` (terminal, fixed text, exit code, never throw), `hook` (every path exits 0), and the internal `capture-worker` (no argument, no output, exit 0). Any other command sets exit code 1.
 - For `hook`, it reads stdin once (`STDIN_MAX_BYTES`, `STDIN_TIMEOUT_MS`). Then it applies the recursion guard (`ARCHIVE_INTERNAL` equal to `1`, or an extra argument), and only then imports `hook.js`.
 - `dispatchHook` ignores an unknown event. It resolves the project once. If `CLAUDE_PROJECT_DIR` is absent, it uses the `cwd` in the first line of the checked session source file. That file must be in the Claude projects folder and named by the session id.
-- If the payload event name differs from the argv event, it logs `BAD_INPUT` and prints nothing. Otherwise it freezes the payload and runs each handler in registry order. A handler has `HANDLER_BUDGET_MS`, a timer and a result check. It copies only the known `additionalContext` field.
+- If the payload event name differs from the argv event, it logs `BAD_INPUT` and prints nothing. Otherwise it freezes the payload and runs each handler in registry order. A handler may be asynchronous. It has `HANDLER_BUDGET_MS`, a timer and a result check: no answer at the budget gives `INTERNAL`, and an ok answer that arrives first is kept. It copies only the known `additionalContext` field.
 - It logs fixed error codes only, and only after the project checks pass. It joins context text with newlines and writes one JSON line with `hookSpecificOutput`. An unref'd watchdog exits 0 if the hook stalls.
 - `registry.ts` is the ordered list of modules. A `Registration` has a name, handlers and the lifecycle slots. The curation module will add one entry after the archive entry. `esbuild` in `build.mjs` splits the bundle and writes `worker-entry.js` beside the chunks, because the runner finds it by a sibling file URL.
 
@@ -119,18 +167,30 @@ The base has no capture handlers and no install commands yet. The archive hook h
 - **KB-AP-6** The payload `cwd` is not trusted. The worker derives paths from validated ids. The parser may return `cwd` and `transcript_path`, but the queue items must not carry them.
 - **KB-AP-7** A directory read of `/dev/fd` runs a status call on each entry, and that call fails with `EBADF` on macOS. The scan must list names only. See Gotchas for the descriptor scan.
 - **KB-AP-8** A test that holds a real secret as one string can trip secret scanners and leak a real value. Fragments keep the source clean. `rules.generated.ts` is output. Change the vendor file or the port script, then run `npm run gen:rules`.
-- **KB-AP-9** A cap that returns a partial result hides data loss. Callers get `INPUT_TOO_LARGE` for a line, a file, a state file, a header scan or a tombstone log that goes over its cap. The caps are constants in the `store` files.
+- **KB-AP-9** A cap that returns a partial result hides data loss. Callers get `INPUT_TOO_LARGE` for a line, a file, a state file, a header scan or a tombstone log that goes over its cap. The caps are constants in the `store` files. A `doctor` total is the one case that needs a number even when a scan stops early, so it carries its trust level: `exact`, `at-least` or `unknown`. A reader of the report must not treat `at-least` as exact.
 - **KB-AP-10** `stagingName` makes temp names. A name that matches the staging pattern is not proof that the file is ours. The caller still holds the guards and the lock.
+- **KB-AP-11** The marker would hide that the runner is spent and would store the text as if it had failed. The Gotcha for KB-INV-9 says how a batch handles `IO_ERROR`.
+- **KB-AP-12** A synchronous write puts the disk wait in the event loop, so the budget timer of the hook cannot fire on a slow disk.
+- **KB-AP-13** The temp shape is a reserved prefix and 12 hex characters (`listTempFolders`). A user can make a folder with that name. `finishFolder` checks the folder type, the tree, the project id against the anchor, and `git ls-files`. A Git failure refuses too.
+- **KB-AP-14** SQLite reads no clock. It sums planned sleeps, and each lock statement starts its own wait, so a loaded machine passes a deadline by far. A constructor spy never fires, because `node:sqlite` is skipped by the export sync.
+- **KB-AP-15** The targets came from one development machine. Over a target in a strict run, report the numbers and do not raise it.
 
 ## Gotchas
 
 - **KB-INV-3** The brand is a type. A valid `project.json` alone does not give it. `recheckProject` validates an issued ref. The public `resolveProject` is `checkActiveProject`, and it returns a checked ref. The internal `resolveProject` returns a location.
 - **KB-INV-6 and KB-AP-7** SQLite does not expose its file descriptor. The code lists open descriptors before and after it opens the database. It finds the one new file descriptor that matches the expected file, then compares `fstat` of that descriptor with `lstat` of the path. This catches a lock file that someone replaces. `descriptorIds` in `fsx.ts` lists the names in `/dev/fd` (macOS) or `/proc/self/fd` (Linux) with one `readdirSync` call. It makes no per-entry status call, because a directory read runs `lstat` on each `/dev/fd` entry and that call fails with `EBADF` on macOS. The caller then runs `fstat` on each listed number. It skips a descriptor that closed in between (`NOT_FOUND`). Any other `fstat` fault, a bad name, a listing fault or more than 4,096 names fails closed with `IO_ERROR`. A macOS-only test case in `tombstones-feedback.test.ts` makes a `/dev/fd` directory read fail. It asserts that the lock wait does no directory read.
-- **KB-INV-12** An `init` that creates `.archive/` before it writes `project.json` leaves a folder that the next `init` refuses with `UNTRUSTED_FILE`, because an empty folder has no marker. The `init` code in a later PR must account for a crash between the two steps.
+- **KB-INV-12** An empty `.archive/` has no marker, so the next `init` refuses it with `UNTRUSTED_FILE`. `init` therefore builds the whole folder under a temp name and renames it, so a crash leaves a temp folder and never an unmarked `.archive`. The next `init` removes such a temp folder when it is private, Git tracks nothing in it and no other user can write the folder that holds it.
 - **KB-INV-8** `truncateToLastNewline` repairs a log tail. Only a writer under the lock may call it. It stops with `INPUT_TOO_LARGE` when damage is beyond its scan limit. A reader ignores a partial last line.
-- **KB-INV-9** A worker failure is a successful result with `REDACTION_DROP` as its value. Callers that need to know must compare with that marker. A closed runner or a full queue also gives the marker. Call `close()` after the last use. After the worker start limit, each next item gets the marker.
+- **KB-INV-9** A worker failure is a successful result with `REDACTION_DROP` as its value. Callers that need to know must compare with that marker. A closed runner or a full queue also gives the marker. Call `close()` after the last use. The start limit is per runner (`MAX_WORKER_STARTS`). A text that no thread tried, because no thread could start, gives `err('IO_ERROR')` and not the marker. The capture worker handles it so: it replaces a spent runner before each batch (`MAX_RUNNERS` per run, each with its own start limit). If the runner is still spent before any failure in the batch, the error ends the parse, nothing is written, and the item stays queued for the next worker run. After a failure in the same batch, its own texts used up the starts, so the rest of the batch gets the marker and the batch is written.
 - **KB-INV-10** The port ignores upstream allowlists and path filters on text rules. It keeps `pkcs12-file` as a path-only rule. `rule-accounting.ts` lists every pinned id once. `redact-rules.test.ts` requires exactly one manual sample per pinned rule, with an expected span. A new gitleaks version means a new PIN, a regenerated table and new samples.
 - **KB-INV-7** `process.exit(0)` runs from several places by design: the recursion guard, the watchdog, the stdout write callback and the `catch`. Do not change one of them to a non-zero exit code. A hook must never block the tool that runs it.
+- **KB-INV-14** A crash between steps leaves a known state: events above `event_count` get a header from `repairAtStart`, and events above the offsets file are not appended again (`source_uid` is checked). A `CONCURRENT_CHANGE` from `sourceBase` makes the worker parse again, up to `MAX_CONFLICTS`.
+- **KB-INV-15** An item that fails with a code that a retry does not change stays queued and is skipped for the rest of the run (`stuck`), so it does not block the others. An item name that does not parse is logged as `BAD_INPUT` and removed. An untrusted item stops the drain before anything leaves the queue.
+- **KB-INV-16** The worker never prints. Tests call `runCaptureWorker` with injected seams (`makeRunner`, `sleep`, `pid`, `folders`, `between`). The bin passes none.
+- **KB-INV-17** Rule 7 lists names by exact name, prefix and suffix, in lower case (the lists are constants in `secret-files.ts`). Open secret-file reads are kept as pair state in the offsets file. A session with more open pairs than `MAX_OPEN_SECRET_PAIRS` cannot be captured, and a path field with more values than `MAX_PATH_VALUES` counts as a hit.
+- **KB-INV-18** A folder with the sticky bit is accepted. The check covers the folder that holds the tree only. `doctor` reports `removalRefused`. `purgeData` reports each step through `reached`, so a test can stop at each point and check `finishPurge`.
+- **KB-INV-19** A hook list longer than `INSTALL_HOOKS_MAX` gives `INPUT_TOO_LARGE`. A record with no hook list falls back to the commands that the current node and entry would write. With nothing recorded and a command that does not resolve, `uninstall` gives `BAD_INPUT` and changes nothing.
+- **KB-AP-15** The latency gate (`packages/cli/test/perf/hook-latency.test.ts`) uses the built bin. CI prints p50, p95 and max and asserts a hang bound only.
 - The feedback writer scans the whole log for the next id. A large log can reach the hold deadline and return `LOCK_BUSY`. It takes a sample before the lock and compares the file identity inside the hold.
 - Test isolation: `tests/setup/isolate-env.ts` gives each test file a temporary home folder, clears the inherited Claude and Git overrides, `XDG_CONFIG_HOME`, `ARCHIVE_INTERNAL` and `ARCHIVE_PROJECT_ROOT` (one list in `tests/setup/inherited-env.ts`), and sets `GIT_CONFIG_NOSYSTEM`. Vitest runs files in isolated forks. A new helper must not rely on the real home folder or the real Git config.
 - Performance tests are a separate set. Run them with `npm run test:perf`. The redaction bench has a p95 limit in the test file.
@@ -145,7 +205,10 @@ The base has no capture handlers and no install commands yet. The archive hook h
 - `packages/archive/src/index.ts` — the public entry point of the archive package.
 - `packages/archive/src/project.ts`, `guards.ts`, `fsx.ts` — project checks, path guards, private file access, descriptor scan.
 - `packages/archive/src/lock.ts`, `sqlite.ts`, `deadline.ts` — lock, the only sqlite wrapper, hold deadline.
-- `packages/archive/src/errlog.ts`, `hook-source.ts`, `handlers.ts` — capped error log, hook project source, empty handler list.
+- `packages/archive/src/errlog.ts`, `hook-source.ts`, `handlers.ts` — capped error log, hook project source, the capture handler.
+- `packages/archive/src/capture/*` — queue, pid hint, spawn, worker, catch-up, backfill, source location.
+- `packages/archive/src/parser/*`, `store/writer.ts`, `store/repair.ts` — session parser, batch writer, start repair.
+- `packages/archive/src/install/*`, `packages/cli/src/commands/*` — install, hook command, settings file, purge, temp folders, doctor, lifecycle commands.
 - `packages/archive/src/api.ts`, `store/*` — read side, feedback append, state write.
 - `packages/archive/src/redact/*`, `vendor/gitleaks/*`, `scripts/port-gitleaks.ts` — redaction engine, runner, rule table, vendored rules, port script.
 - `packages/cli/src/bin.ts`, `hook.ts`, `stdin.ts`, `registry.ts`, `build.mjs` — dispatch, hook, input cap, registry, bundle.
@@ -158,4 +221,6 @@ The base has no capture handlers and no install commands yet. The archive hook h
 - No other feature knowledge base covers this area yet.
 - `packages/archive/src/redact/rule-accounting.ts` — rule dispositions.
 - `packages/cli/test/hook-dispatch.test.ts`, `packages/cli/test/hook-compose.test.ts` — hook behavior in tests.
+- `packages/cli/test/perf/hook-latency.test.ts` — the latency gate.
+- `.devflow/docs/design/contract-archive.md` — the contract text (the authority with the code).
 - `packages/archive/test/lock.test.ts` — lock cases: second process, dead holder, replaced inode, project change.

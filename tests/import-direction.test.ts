@@ -80,12 +80,32 @@ it('allows SQLite in exactly one owner file per package', () => {
   }
 });
 
+it('keeps the test seams out of the bin, the environment and the arguments', () => {
+  // A seam is an injected option: a step observer or a pause point.
+  const seam = /\bonStep\b|\bpause\??:\s*\(|\bpause\?\.\(/u;
+  const holders: string[] = [];
+  const offenders: string[] = [];
+  for (const name of readdirSync(packages)) {
+    const source = join(packages, name, 'src');
+    if (!existsSync(source)) continue;
+    for (const file of readdirSync(source, { recursive: true, encoding: 'utf8' }).filter(path => /\.[cm]?[jt]sx?$/u.test(path))) {
+      const text = readFileSync(join(source, file), 'utf8');
+      if (!seam.test(text)) continue;
+      holders.push(join(name, file));
+      if (name === 'cli' || /process\.(?:env|argv)/u.test(text)) offenders.push(join(name, file));
+    }
+  }
+  expect(holders).toContain(join(NAMES.archiveDir, 'store', 'writer.ts'));
+  expect(offenders).toEqual([]);
+});
+
 const dist = join(packages, 'cli', 'dist');
 
 it('keeps SQLite and the runner worker off the bundled hook path', () => {
   const pending = [join(dist, 'bin.js')];
   const visited = new Set<string>();
   const forbidden: string[] = [];
+  const skipped: string[] = [];
   const limit = readdirSync(dist).length;
   for (let i = 0; i < limit && pending.length > 0; i += 1) {
     const file = pending.shift();
@@ -95,6 +115,13 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
     const heavy = /^\/\/ .*archive\/src\/(?:redact\/|(?:sqlite|lock|index|mcp|recall)(?:[./-]|$)).*/gmu;
     forbidden.push(...(source.match(heavy) ?? []));
     for (const id of importSpecifiers(source)) {
+      // The detached capture worker, the lifecycle steps (install lock, purge, data folder) and the doctor may load the
+      // lock, SQLite and the runner. A hook never runs them: each is a dynamic import that its own command takes at the
+      // first call (the internal command, `init`, `uninstall` and `doctor`).
+      if (/(?:^|\/)(?:capture-worker|worker|service|doctor)-[A-Z0-9]{8}\.js$/u.test(id)) {
+        skipped.push(id);
+        continue;
+      }
       if (/node:(?:sqlite|worker_threads)|(?:^|\/)(?:worker-entry|lock|index|mcp|recall)(?:[.-]|$)/u.test(id)) {
         forbidden.push(id);
       }
@@ -107,6 +134,15 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
   expect(pending).toEqual([]);
   expect([...visited]).toEqual(expect.arrayContaining([expect.stringMatching(/\/hook-[^/]+\.js$/u)]));
   expect(forbidden).toEqual([]);
+  // The four dynamic edges exist, each target is in the build, and no walk went into any of them.
+  expect(skipped.map(id => id.replace(/-[A-Z0-9]{8}\.js$/u, '')).sort()).toEqual([
+    './capture-worker', './doctor', './service', './worker',
+  ]);
+  const built = readdirSync(dist);
+  for (const id of skipped) {
+    expect(built).toContain(id.replace(/^\.\//u, ''));
+    expect(visited.has(join(dist, id))).toBe(false);
+  }
 });
 
 it('emits a standalone worker entry at the absolute bundle path', async () => {

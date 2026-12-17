@@ -1,0 +1,410 @@
+import { isAbsolute, relative } from 'node:path';
+import { NAMES, err, ok, parseJson, parseSessionId, parseSubagentFileName } from '@internal/contract';
+import type {
+  ArchiveEvent, EventKind, ProjectRef, Result, SessionHeader, SessionId, SourceFileOffset, SourceOffsets,
+} from '@internal/contract';
+import { RULESET_ID, RULESET_VERSION } from '../redact/rules.js';
+import { REDACTION_DROP } from '../redact/runner.js';
+import type { RedactedText, RedactionRunner } from '../redact/runner.js';
+import { LISTED_FILE_DROP, judgeToolUse, restoreOpenPairs, snapshotOpenPairs } from '../redact/secret-files.js';
+import { findHeader } from '../store/headers.js';
+import { pathsForHeader } from '../store/paths.js';
+import type { SessionPaths } from '../store/paths.js';
+import { coveredSeq, knownSourceUids, readSource, sourceDigest } from '../store/sources.js';
+import { readState } from '../store/state.js';
+import { MAX_BATCH_EVENTS } from '../store/writer.js';
+import type { CaptureBatch, NewEvent, SessionMeta } from '../store/writer.js';
+import { mapEntry, normalizeTime } from './map.js';
+import type { EntryMeta, MappedBlock } from './map.js';
+import { readSourceLines } from './source-reader.js';
+import type { SourceLine } from './source-reader.js';
+
+/** One batch holds at most this many bytes of source lines that give events. */
+export const MAX_BATCH_BYTES = 16 * 1024 * 1024;
+
+const MAIN = 'main';
+const LONG_CAP = 8_000;
+const SHORT_CAP = 2_000;
+const CWD_CAP = 1_024;
+const BRANCH_CAP = 256;
+const TITLE_CHARS = 120;
+const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$/;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
+
+export interface SessionSource {
+  /** `main`, or the subagent file name `agent-<id>.jsonl`. */
+  readonly key: string;
+  /** The absolute path. The caller computes it from ids, never from a queue item. */
+  readonly path: string;
+}
+
+export interface ParseRequest {
+  readonly p: ProjectRef;
+  readonly sessionId: SessionId;
+  /** The sources to read now. The stored offsets of any other source stay as they are. */
+  readonly sources: readonly SessionSource[];
+  /** HEAD of the checkout of the work item. Every event of the batch gets it. */
+  readonly head: string | null;
+  /** The time of a `SessionEnd` capture, else null. */
+  readonly endedAt: string | null;
+  readonly runner: RedactionRunner;
+  readonly clock?: () => number;
+}
+
+export interface ParsedSession {
+  /** Undefined if there is nothing to write: no event, no new offsets and no status change. */
+  readonly batch: CaptureBatch | undefined;
+  /** False if the batch stopped at a size bound. Call again for the rest. */
+  readonly done: boolean;
+}
+
+interface Draft {
+  readonly kind: EventKind;
+  readonly ts: string;
+  readonly agent: ArchiveEvent['agent'];
+  readonly tool: string | null;
+  readonly toolUseId: string | null;
+  readonly text: string;
+  /** A fixed marker is stored as it is. Any other text goes through the redaction runner. */
+  readonly fixed: boolean;
+  readonly sourceUid: string;
+}
+
+interface Stored {
+  readonly header: SessionHeader | undefined;
+  readonly paths: SessionPaths | undefined;
+  readonly offsets: SourceOffsets | undefined;
+}
+
+interface Collected {
+  readonly drafts: Draft[];
+  readonly files: Record<string, SourceFileOffset>;
+  /** Every `source_uid` that must not be stored again, including the ones of this batch. */
+  readonly seen: Set<string>;
+  unknown: number;
+  oversize: number;
+  bytes: number;
+  done: boolean;
+  firstTime: string | undefined;
+  meta: EntryMeta;
+}
+
+interface FileContext {
+  readonly acc: Collected;
+  readonly agent: ArchiveEvent['agent'];
+  readonly now: string;
+  readonly open: Set<string>;
+  readonly names: Map<string, string>;
+}
+
+function capFor(kind: EventKind): number {
+  return kind === 'user' || kind === 'assistant' || kind === 'summary' ? LONG_CAP : SHORT_CAP;
+}
+
+function compactJson(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value ?? {});
+  } catch {
+    return undefined;
+  }
+}
+
+function sourceName(sessionId: SessionId, key: string): string {
+  return key === MAIN ? `${sessionId}${NAMES.jsonlSuffix}` : `${sessionId}/${NAMES.subagentsDir}/${key}`;
+}
+
+function byKey(a: SessionSource, b: SessionSource): number {
+  if (a.key === MAIN || b.key === MAIN) return Number(b.key === MAIN) - Number(a.key === MAIN);
+  return a.key < b.key ? -1 : Number(a.key > b.key);
+}
+
+function agentOf(key: string): Result<ArchiveEvent['agent']> {
+  if (key === MAIN) return ok(MAIN);
+  const id = parseSubagentFileName(key);
+  return id.ok ? ok(`sub:${id.value}` as const) : id;
+}
+
+/** Take the first value of each session fact. Later entries do not change them. */
+function takeMeta(acc: Collected, time: string | undefined, meta: EntryMeta): void {
+  acc.firstTime ??= time;
+  acc.meta = {
+    cwd: acc.meta.cwd ?? meta.cwd, gitBranch: acc.meta.gitBranch ?? meta.gitBranch,
+    version: acc.meta.version ?? meta.version, forkedFrom: acc.meta.forkedFrom ?? meta.forkedFrom,
+  };
+}
+
+/** Rule 7 sees every block, also the ones that an earlier capture stored. Only a new block gives a draft. */
+function blockDraft(ctx: FileContext, block: MappedBlock, uid: string, ts: string): Draft {
+  const { agent, open, names } = ctx;
+  const base = { ts, agent, sourceUid: uid };
+  switch (block.type) {
+    case 'text':
+      return { ...base, kind: block.kind, tool: null, toolUseId: null, text: block.text, fixed: false };
+    case 'tool_use': {
+      const verdict = judgeToolUse(block.name, block.input);
+      if (verdict.hit) open.add(block.id);
+      names.set(block.id, block.name);
+      const json = compactJson(verdict.input);
+      return {
+        ...base, kind: 'tool_use', tool: block.name, toolUseId: block.id,
+        text: json ?? REDACTION_DROP.text, fixed: json === undefined,
+      };
+    }
+    case 'tool_result': {
+      const dropped = open.delete(block.id);
+      return {
+        ...base, kind: 'tool_result', tool: names.get(block.id) ?? null, toolUseId: block.id,
+        text: dropped ? LISTED_FILE_DROP : block.text, fixed: dropped,
+      };
+    }
+    default: {
+      const unreachable: never = block;
+      return unreachable;
+    }
+  }
+}
+
+/** Take one source line. Return ok(false) before any change if the batch is full. */
+function visitLine(ctx: FileContext, line: SourceLine): Result<boolean> {
+  const { acc } = ctx;
+  const text = line.bytes.toString('utf8');
+  if (text.trim() === '') return ok(true);
+  const parsed = parseJson(text);
+  const entry = mapEntry(parsed.ok ? parsed.value : undefined);
+  let key = '';
+  if (entry.blocks.length > 0) {
+    const found = entry.uuid === undefined ? line.hashKey() : ok(entry.uuid);
+    if (!found.ok) return found;
+    key = found.value;
+  }
+  const fresh = entry.blocks.filter(block => !acc.seen.has(`${key}:${block.index}`)).length;
+  const held = acc.drafts.length;
+  if (fresh > 0 && held > 0 && (held + fresh > MAX_BATCH_EVENTS || acc.bytes + line.bytes.length > MAX_BATCH_BYTES)) {
+    return ok(false);
+  }
+  if (fresh > MAX_BATCH_EVENTS) return err('INPUT_TOO_LARGE');
+
+  if (entry.unknown) acc.unknown += 1;
+  takeMeta(acc, entry.timestamp, entry.meta);
+  for (const block of entry.blocks) {
+    const uid = `${key}:${block.index}`;
+    const stored = acc.seen.has(uid);
+    const draft = blockDraft(ctx, block, uid, entry.timestamp ?? ctx.now);
+    if (!stored) {
+      acc.seen.add(uid);
+      acc.drafts.push(draft);
+    }
+  }
+  if (fresh > 0) acc.bytes += line.bytes.length;
+  return ok(true);
+}
+
+function loadKnown(p: ProjectRef, stored: Stored, rescanned: boolean): Result<ReadonlySet<string>> {
+  if (stored.paths === undefined) return ok(new Set());
+  // Without stored offsets, every stored event may belong to this source.
+  return knownSourceUids(p, stored.paths, coveredSeq(stored.offsets), rescanned || stored.offsets === undefined);
+}
+
+function collectFile(
+  request: ParseRequest, key: Buffer, stored: Stored, source: SessionSource, acc: Collected, now: string,
+): Result<void> {
+  const agent = agentOf(source.key);
+  if (!agent.ok) return agent;
+  const previous = acc.files[source.key];
+  const ctx: FileContext = { acc, agent: agent.value, now, open: new Set(), names: new Map() };
+  const outcome = readSourceLines(
+    source.path,
+    { key, name: sourceName(request.sessionId, source.key), previous, maxBytes: MAX_BATCH_BYTES },
+    rescanned => {
+      const known = loadKnown(request.p, stored, rescanned);
+      if (!known.ok) return known;
+      for (const uid of known.value) acc.seen.add(uid);
+      // A source that started over rebuilds its pairs from its first line.
+      for (const id of rescanned ? [] : restoreOpenPairs(previous?.open_tool_pairs ?? {})) ctx.open.add(id);
+      return ok(line => visitLine(ctx, line));
+    },
+  );
+  if (!outcome.ok) {
+    if (outcome.error.code !== 'NOT_FOUND') return outcome;
+    // A source that is gone loses its offsets (contract 4.3).
+    delete acc.files[source.key];
+    return ok(undefined);
+  }
+  const pairs = snapshotOpenPairs(ctx.open);
+  if (!pairs.ok) return pairs;
+  acc.files[source.key] = { ...outcome.value.offsets, last_seq: previous?.last_seq ?? 0, open_tool_pairs: pairs.value };
+  acc.oversize += outcome.value.oversize;
+  acc.done = acc.done && outcome.value.complete;
+  return ok(undefined);
+}
+
+function loadStored(p: ProjectRef, sessionId: SessionId): Result<Stored> {
+  const header = findHeader(p, sessionId);
+  if (!header.ok) {
+    return header.error.code === 'NOT_FOUND' ? ok({ header: undefined, paths: undefined, offsets: undefined }) : header;
+  }
+  const paths = pathsForHeader(header.value);
+  if (!paths.ok) return paths;
+  const offsets = readSource(p, paths.value);
+  return offsets.ok ? ok({ header: header.value, paths: paths.value, offsets: offsets.value }) : offsets;
+}
+
+function checkSources(sources: readonly SessionSource[]): Result<readonly SessionSource[]> {
+  const keys = new Set<string>();
+  for (const source of sources) {
+    if (keys.has(source.key) || !agentOf(source.key).ok) return err('BAD_INPUT');
+    keys.add(source.key);
+  }
+  return ok(sources.toSorted(byKey));
+}
+
+function nowText(clock: () => number): Result<string> {
+  const date = new Date(clock());
+  const text = Number.isFinite(date.getTime()) ? normalizeTime(date.toISOString()) : undefined;
+  return text === undefined ? err('BAD_INPUT') : ok(text);
+}
+
+type Redact = (text: string, cap: number) => Promise<Result<RedactedText>>;
+
+async function tryRedact(runner: RedactionRunner, text: string, cap: number): Promise<Result<RedactedText>> {
+  try {
+    return await runner.redact(text, cap);
+  } catch {
+    return err('INTERNAL');
+  }
+}
+
+/**
+ * Redact the texts of one batch with the runner. A text that fails gives the marker, never the raw text. A text that
+ * no thread tried (`IO_ERROR`) depends on the batch. Before any failure in the batch, the runner was spent by an
+ * earlier batch: the error ends the parse, nothing is written and the item stays queued. After a failure in the batch,
+ * its own texts used up the thread starts: the rest of the batch gets the marker and the batch is written.
+ */
+function redactorOf(runner: RedactionRunner): Redact {
+  let failed = false;
+  return async (text, cap) => {
+    const redacted = await tryRedact(runner, text, cap);
+    if (redacted.ok) {
+      if (redacted.value === REDACTION_DROP) failed = true;
+      return redacted;
+    }
+    if (redacted.error.code === 'IO_ERROR' && !failed) return redacted;
+    failed = true;
+    return ok(REDACTION_DROP);
+  };
+}
+
+/** One event after another: the runner takes a bounded queue and drops what it cannot hold. */
+async function redactDrafts(redact: Redact, drafts: readonly Draft[], head: string | null): Promise<Result<NewEvent[]>> {
+  const events: NewEvent[] = [];
+  for (const draft of drafts) {
+    const redacted = draft.fixed
+      ? ok({ text: draft.text, redactions: 0, truncated: false })
+      : await redact(draft.text, capFor(draft.kind));
+    if (!redacted.ok) return redacted;
+    events.push({
+      ts: draft.ts, kind: draft.kind, agent: draft.agent, tool: draft.tool, tool_use_id: draft.toolUseId, head,
+      text: redacted.value.text, truncated: redacted.value.truncated, redactions: redacted.value.redactions,
+      source_uid: draft.sourceUid,
+    });
+  }
+  return ok(events);
+}
+
+/** The start folder relative to the root. A folder outside the root, or an unusable name, gives the root. */
+function relativeCwd(root: string, cwd: string | undefined): string {
+  if (cwd === undefined || !isAbsolute(cwd)) return '.';
+  const path = relative(root, cwd);
+  if (path === '' || path === '..' || path.startsWith('../') || isAbsolute(path)) return '.';
+  return path;
+}
+
+function titleOf(events: readonly NewEvent[]): string {
+  const prompt = events.find(event => event.kind === 'user')?.text ?? '';
+  return Array.from(prompt.replace(/\s+/gu, ' ').trim()).slice(0, TITLE_CHARS).join('');
+}
+
+/** The fields of a new header. Every string that the archive stores goes through the runner (contract 7.2, rule 9). */
+async function newSessionMeta(
+  request: ParseRequest, redact: Redact, acc: Collected, events: readonly NewEvent[], now: string,
+): Promise<Result<SessionMeta>> {
+  const cwd = await redact(relativeCwd(request.p.root, acc.meta.cwd), CWD_CAP);
+  if (!cwd.ok) return cwd;
+  const branch = acc.meta.gitBranch === undefined ? undefined : await redact(acc.meta.gitBranch, BRANCH_CAP);
+  if (branch !== undefined && !branch.ok) return branch;
+  const { version, forkedFrom } = acc.meta;
+  const parent = forkedFrom === undefined ? undefined : parseSessionId(forkedFrom);
+  const cwdText = cwd.value.text;
+  return ok({
+    cwd_rel: cwdText === '' || CONTROL.test(cwdText) ? '.' : cwdText,
+    git_branch: branch === undefined ? null : branch.value.text,
+    head_start: request.head,
+    started_at: acc.firstTime ?? now,
+    title: titleOf(events),
+    cc_version: version !== undefined && VERSION.test(version) ? version : null,
+    forked_from: parent?.ok === true && parent.value !== request.sessionId ? parent.value : null,
+  });
+}
+
+function metaOfHeader(header: SessionHeader): SessionMeta {
+  return {
+    cwd_rel: header.cwd_rel, git_branch: header.git_branch, head_start: header.head_start,
+    started_at: header.started_at, title: header.title, cc_version: header.cc_version, forked_from: header.forked_from,
+  };
+}
+
+/**
+ * Read the new complete lines of a session, map them to events, apply rule 7 and redact them, then return the
+ * batch for `writeBatch`. It needs the HMAC key of `state.json` and never makes one. It takes no lock: the worker
+ * calls it for a session and writes the batch under the main lock, and reads the offsets again before it writes.
+ */
+export async function parseSession(request: ParseRequest): Promise<Result<ParsedSession>> {
+  const sources = checkSources(request.sources);
+  if (!sources.ok) return sources;
+  const now = nowText(request.clock ?? Date.now);
+  if (!now.ok) return now;
+  const state = readState(request.p);
+  if (!state.ok) return state;
+  const stored = loadStored(request.p, request.sessionId);
+  if (!stored.ok) return stored;
+
+  const key = Buffer.from(state.value.hmac_key, 'hex');
+  const acc: Collected = {
+    drafts: [], files: { ...stored.value.offsets?.files }, seen: new Set(), unknown: 0, oversize: 0, bytes: 0,
+    done: true, firstTime: undefined, meta: { cwd: undefined, gitBranch: undefined, version: undefined, forkedFrom: undefined },
+  };
+  for (const source of sources.value) {
+    // A source after a full batch waits for the next call.
+    if (!acc.done) break;
+    const read = collectFile(request, key, stored.value, source, acc, now.value);
+    if (!read.ok) return read;
+  }
+
+  const redact = redactorOf(request.runner);
+  const redacted = await redactDrafts(redact, acc.drafts, request.head);
+  if (!redacted.ok) return redacted;
+  const events = redacted.value;
+  const { header, offsets } = stored.value;
+  const next: SourceOffsets = {
+    files: acc.files,
+    unknown_entries: (offsets?.unknown_entries ?? 0) + acc.unknown,
+    oversize_entries: (offsets?.oversize_entries ?? 0) + acc.oversize,
+  };
+  // A new session with no event writes nothing. A known session with no event, no status change and the same offsets too.
+  const noEvents = events.length === 0;
+  const sourceBase = sourceDigest(offsets);
+  const unchanged = offsets !== undefined && sourceBase === sourceDigest(next);
+  if (noEvents && (header === undefined || (request.endedAt === null && unchanged))) {
+    return ok({ batch: undefined, done: acc.done });
+  }
+
+  const meta = header === undefined ? await newSessionMeta(request, redact, acc, events, now.value) : ok(metaOfHeader(header));
+  if (!meta.ok) return meta;
+  return ok({
+    batch: {
+      sessionId: request.sessionId, meta: meta.value, events, source: next, sourceBase,
+      redaction: { rules: RULESET_ID, version: RULESET_VERSION }, headEnd: request.head, endedAt: request.endedAt,
+    },
+    done: acc.done,
+  });
+}

@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { ok } from '@internal/contract';
+import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { makeRedactionWindow, REDACTION_DROP } from './engine.js';
 import type { RedactedText, RedactionWindow } from './engine.js';
@@ -12,10 +12,23 @@ export const REDACTION_DEADLINE_MS = 250;
 const MAX_PENDING = 8;
 const MAX_WORKER_STARTS = 4;
 const DROP = ok(REDACTION_DROP);
+/** No thread could start, so no thread tried the item. */
+const NOT_TRIED = err('IO_ERROR');
 
 export interface RedactionRunner {
+  /**
+   * An item that a thread tried and that failed or ran past its deadline gives `ok(REDACTION_DROP)`. The runner
+   * never replays it. An item that no thread tried, because none could start, gives `err('IO_ERROR')`, never the
+   * marker, so the caller can tell the two cases apart.
+   */
   redact(text: string, cap: number): Promise<Result<RedactedText>>;
   close(): void;
+}
+
+/** The runner of worker threads. A caller that goes on after a failure replaces a spent runner with a new one. */
+export interface ThreadRunner extends RedactionRunner {
+  /** True once a thread failed or ran past its deadline, or after `close`. A new runner has the whole start budget. */
+  spent(): boolean;
 }
 
 interface Job {
@@ -39,11 +52,12 @@ function readReply(reply: unknown, job: Job): RedactedText | undefined {
 }
 
 /** Reuse one worker. A deadline includes time in the queue and time to start the worker. */
-export function createRedactionRunner(workerEntry: string | URL = new URL('./worker-entry.js', import.meta.url)): RedactionRunner {
+export function createRedactionRunner(workerEntry: string | URL = new URL('./worker-entry.js', import.meta.url)): ThreadRunner {
   const queue: Job[] = [];
   let worker: Worker | undefined;
   let active: Job | undefined;
   let closed = false;
+  let failed = false;
   let starts = 0;
   let nextId = 0;
 
@@ -54,6 +68,7 @@ export function createRedactionRunner(workerEntry: string | URL = new URL('./wor
 
   function retire(thread: Worker): void {
     worker = undefined;
+    failed = true;
     // Do not defer a fail-closed result until Node finishes thread teardown.
     void thread.terminate().catch(() => undefined);
   }
@@ -83,6 +98,7 @@ export function createRedactionRunner(workerEntry: string | URL = new URL('./wor
       thread.on('exit', () => finish(thread));
       return thread;
     } catch {
+      failed = true;
       return undefined;
     }
   }
@@ -97,15 +113,17 @@ export function createRedactionRunner(workerEntry: string | URL = new URL('./wor
         continue;
       }
       worker ??= spawn();
-      if (worker !== undefined) {
-        try {
-          worker.ref();
-          worker.postMessage([job.id, job.window]);
-          active = job;
-          return;
-        } catch {
-          retire(worker);
-        }
+      if (worker === undefined) {
+        settle(job, NOT_TRIED);
+        continue;
+      }
+      try {
+        worker.ref();
+        worker.postMessage([job.id, job.window]);
+        active = job;
+        return;
+      } catch {
+        retire(worker);
       }
       settle(job, DROP);
     }
@@ -134,6 +152,7 @@ export function createRedactionRunner(workerEntry: string | URL = new URL('./wor
         dispatch();
       });
     },
+    spent: () => failed || closed,
     close() {
       closed = true;
       if (worker !== undefined) retire(worker);

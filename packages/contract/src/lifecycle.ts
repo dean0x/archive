@@ -1,16 +1,18 @@
 import type { Result } from './result.js';
 import type { HookEvent, HookPayload, ProjectRef } from './types.js';
 
+// A handler that waits on the disk answers with a Promise, so the budget timer of the hook can end it.
 export type HookHandler = (
   event: HookEvent,
   payload: HookPayload,
   p: ProjectRef,
   timeBudgetMs: number,
-) => Result<{ additionalContext?: string }>;
+) => Result<{ additionalContext?: string }> | Promise<Result<{ additionalContext?: string }>>;
 
 export type Install = (p: ProjectRef) => Result<void>;
 export type Uninstall = (p: ProjectRef) => Result<void>;
-export type Doctor<Report = unknown> = (p: ProjectRef) => Result<Report>;
+// A doctor may probe the lock, so it may load its code at the first call and answer with a Promise.
+export type Doctor<Report = unknown> = (p: ProjectRef) => Result<Report> | Promise<Result<Report>>;
 
 export interface ForgetParticipant {
   prepare(p: ProjectRef, sessionIds: readonly string[]): Result<{ token: string }>;

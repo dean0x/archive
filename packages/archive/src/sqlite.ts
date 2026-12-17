@@ -34,6 +34,19 @@ function verifyIdentity(path: string, fd: number): Result<void> {
   return ok(undefined);
 }
 
+function beginExclusive(db: DatabaseSync, path: string, fd: number): Result<void> {
+  try {
+    db.exec('BEGIN EXCLUSIVE');
+    return ok(undefined);
+  } catch (cause) {
+    // A purge removes the lock file while a waiter waits, and SQLite then reports an I/O error. A waiter whose file
+    // left its path is not a worker of this project any more.
+    const failure = sqliteError(cause);
+    const waited = !failure.ok && failure.error.code === 'LOCK_BUSY';
+    return waited || verifyIdentity(path, fd).ok ? failure : err('NOT_ACTIVE');
+  }
+}
+
 /** The caller guards ancestors and supplies the inode of an existing empty file. */
 export function exclusiveTransaction<T>(
   path: string, expected: BigIntStats, waitMs: number, fn: () => Result<T>, beforeBegin?: () => void,
@@ -54,12 +67,16 @@ export function exclusiveTransaction<T>(
       result = fd;
     } else {
       beforeBegin?.();
-      db.exec('BEGIN EXCLUSIVE');
-      begun = true;
-      const identity = verifyIdentity(path, fd.value);
-      if (!identity.ok) result = identity;
-      else if (db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'delete') result = err('UNTRUSTED_FILE');
-      else result = fn();
+      const started = beginExclusive(db, path, fd.value);
+      if (!started.ok) {
+        result = started;
+      } else {
+        begun = true;
+        const identity = verifyIdentity(path, fd.value);
+        if (!identity.ok) result = identity;
+        else if (db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'delete') result = err('UNTRUSTED_FILE');
+        else result = fn();
+      }
     }
   } catch (cause) {
     result = sqliteError(cause);

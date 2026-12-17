@@ -81,3 +81,65 @@ export function scanEvents(
     return visit(event);
   });
 }
+
+const MAX_TAIL_BYTES = 64 * 1024 * 1024;
+const MAX_TAIL_EVENTS = 10_000;
+
+export interface EventTail {
+  /** The seq of the newest complete line, or 0 if the file has none. */
+  readonly lastSeq: number;
+  /** The complete lines with a seq above the stop seq, oldest first. */
+  readonly events: readonly ArchiveEvent[];
+}
+
+/** A result of `undefined` means that a line may begin before the window. */
+function readWindow(fd: number, size: number, width: number, stopSeq: number): Result<EventTail | undefined> {
+  const start = Math.max(0, size - width);
+  const bytes = Buffer.alloc(size - start);
+  if (readSync(fd, bytes, 0, bytes.length, start) !== bytes.length) return err('CONCURRENT_CHANGE');
+  const newest: ArchiveEvent[] = [];
+  let lastSeq = 0;
+  let previous: number | undefined;
+  // A partial last line has no newline. Only the complete lines before it count.
+  let end = bytes.lastIndexOf(LF);
+  if (end < 0 && start > 0) return ok(undefined);
+  while (end >= 0) {
+    const before = end === 0 ? -1 : bytes.lastIndexOf(LF, end - 1);
+    if (before < 0 && start > 0) return ok(undefined);
+    if (end - (before + 1) > LINE_BYTES) return err('INPUT_TOO_LARGE');
+    const event = decode(bytes.subarray(before + 1, end), parseEvent);
+    if (!event.ok) return event;
+    const { seq } = event.value;
+    if (previous === undefined) lastSeq = seq;
+    else if (seq !== previous - 1) return err('IO_ERROR');
+    previous = seq;
+    if (seq <= stopSeq) break;
+    if (newest.length === MAX_TAIL_EVENTS) return err('INPUT_TOO_LARGE');
+    newest.push(event.value);
+    end = before;
+  }
+  return ok({ lastSeq, events: newest.toReversed() });
+}
+
+/**
+ * Read the end of an events file without a scan from the start. A missing file is an empty tail.
+ * The caller holds the main lock when a repair or an append depends on the result.
+ */
+export function readTail(p: ProjectRef, relPath: string, stopSeq: number): Result<EventTail> {
+  if (!Number.isSafeInteger(stopSeq) || stopSeq < 0) return err('BAD_INPUT');
+  const guard = guardPath(p, relPath, 'read');
+  if (!guard.ok) return guard;
+  const tail = withPrivateHandle(join(p.root, relPath), 'read', (fd, stat) => {
+    const size = Number(stat.size);
+    if (!Number.isSafeInteger(size)) return err('INPUT_TOO_LARGE');
+    // The window doubles up to a fixed cap, so the loop has a fixed bound.
+    for (let width = BLOCK_BYTES; width <= MAX_TAIL_BYTES; width *= 2) {
+      const found = readWindow(fd, size, width, stopSeq);
+      if (!found.ok) return found;
+      if (found.value !== undefined) return ok(found.value);
+    }
+    return err('INPUT_TOO_LARGE');
+  });
+  if (tail.ok || tail.error.code !== 'NOT_FOUND') return tail;
+  return ok({ lastSeq: 0, events: [] });
+}

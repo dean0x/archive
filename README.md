@@ -8,8 +8,35 @@ The repo holds two standalone modules: a session archive with recall, and curati
 - `packages/archive` owns project checks, records and redaction.
 - `packages/cli` provides the hook entry and the module registry.
 
-This workspace contains the foundation only. It has no capture handlers or install commands yet.
+This workspace holds the foundation and the capture path. It has the hook handlers, the capture worker and the `init`, `uninstall` and `doctor` commands. It has no recall index or MCP server yet.
 The archive supports file locks on macOS and Linux. On other systems, an operation that needs a lock stops with `IO_ERROR`.
+
+## Local install
+
+The package is not on npm yet. Run the CLI from this workspace.
+
+1. Use Node.js 22.22.0 or later. Run `npm ci` and `npm run build` in this workspace.
+2. Open a terminal in the project folder that you want to archive. The project folder must not contain this workspace.
+3. Run `node <workspace>/packages/cli/dist/bin.js init`. Replace `<workspace>` with the path of this workspace.
+
+`init` writes `.archive/` and `.claude/settings.local.json` in the project folder. It sets `autoMemoryEnabled` and `autoDreamEnabled` to `false` in that file. Run `init` again at any time. A second run changes nothing.
+
+Each hook event of Claude Code starts a capture. The first `SessionStart` after `init` also captures the earlier sessions of the project.
+
+The hook entries hold the absolute path of the Node binary and of `bin.js`. If one of them moves, the capture stops. Run `doctor` in the project folder to see the problem.
+
+- `node <workspace>/packages/cli/dist/bin.js doctor` reports the state of the install and the capture.
+- `node <workspace>/packages/cli/dist/bin.js uninstall` removes the hook entries and restores the old settings. It keeps `.archive/`.
+- `node <workspace>/packages/cli/dist/bin.js uninstall --purge` also removes `.archive/`.
+
+## Privacy
+
+- The archive keeps all data on this machine, in `.archive/` in the project folder. It sends nothing over a network.
+- The archive replaces a secret with `[REDACTED:<rule>]` before it writes any file. It replaces the result of a read of a secret file, such as `.env`, with `[DROPPED:secret-file]`.
+- Redaction cannot find every secret. Do not use it as your only control.
+- The archive does not keep thinking blocks, images, system prompts or tool definitions.
+- Claude Code keeps the original transcript until Claude Code deletes it. Backups and file snapshots can also keep a copy.
+- Git ignores `.archive/`.
 
 ## Archive API
 
@@ -56,3 +83,5 @@ npm run build
 npm run gen:rules:check
 npm test
 ```
+
+The perf checks need the build. Run `npm run test:perf` to run all of them, or name one file. The hook latency check also runs in CI. The large session check needs 100 MB of free disk space.

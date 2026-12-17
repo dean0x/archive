@@ -1,0 +1,368 @@
+import { rmSync } from 'node:fs';
+import { err } from '@internal/contract';
+import type { ProjectRef } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { SESSION } from '../../../tests/helpers/capture-batch.js';
+import { captureSession, eventsFileText, storedEvents, storedFile } from '../../../tests/helpers/session-capture.js';
+import {
+  appendSourceFile, assistantEntry, jsonl, resultEntry, sourceFolder, toolUse, userEntry, writeSourceFile,
+} from '../../../tests/helpers/transcript.js';
+import { checkActiveProject } from '../src/project.js';
+import {
+  MAX_OPEN_SECRET_PAIRS, MAX_PATH_VALUES, LISTED_FILE_DROP, isSecretFilePath, judgeToolUse, namesSecretFile,
+  restoreOpenPairs, snapshotOpenPairs,
+} from '../src/redact/secret-files.js';
+import { MAX_GLOB_WORD_LENGTH } from '../src/redact/secret-glob.js';
+import { repairAtStart } from '../src/store/repair.js';
+
+describe('the list of secret files', () => {
+  it.each([
+    '.env', '.env.local', 'config/.env', '.env.production', 'server.pem', 'a/b/private.key', 'cert.p12', 'cert.pfx',
+    'store.jks', 'app.keystore', '~/.ssh/id_rsa', 'id_rsa.pub', 'id_ed25519', 'keys/id_ecdsa', 'credentials',
+    'credentials.json', '.npmrc', '.netrc', '.pgpass', '.git-credentials', '.pypirc', '.htpasswd',
+    '.docker/config.json', '/home/me/.docker/config.json', 'kubeconfig', 'main.tfvars', 'terraform.tfstate',
+    'C:\\keys\\SERVER.PEM', ' .env ',
+  ])('names %j', path => {
+    expect(isSecretFilePath(path)).toBe(true);
+  });
+
+  it.each([
+    '.environment', 'env', 'envrc', 'README.md', 'src/keyboard.ts', 'docker/config.json', 'config.json', 'my.env.sh', 'pem',
+    'monkey', 'src/index.ts', '.docker/config.jsonx', '',
+  ])('does not name %j', path => {
+    expect(isSecretFilePath(path)).toBe(false);
+  });
+});
+
+describe('a shell command that names a secret file', () => {
+  it.each([
+    'cat .env', 'cat "./config/.env"', "source '.env.local'", 'grep KEY ~/.aws/credentials', 'X=$(cat .env)',
+    'cat .env; rm x', 'cat < .env', 'docker --config ~/.docker/config.json ps', 'openssl x509 -in server.pem',
+    'cp id_rsa /tmp', 'tar cf a.tar *.pem', 'cat a.txt && cat .npmrc', 'node run --env-file=.env',
+    'ssh -i ~/.ssh/id_ed25519 host',
+  ])('names a file in %j', command => {
+    expect(namesSecretFile(command)).toBe(true);
+  });
+
+  it.each(['ls -la', 'echo hello', 'cat README.md', 'git status', 'npm test', 'grep -r TODO src', ''])(
+    'names no file in %j', command => {
+      expect(namesSecretFile(command)).toBe(false);
+    },
+  );
+});
+
+describe('a shell command or a path with a glob that can name a secret file', () => {
+  it.each([
+    'cat .env*', 'cat *.{pem,key}', 'cat .en?', 'cat .[e]nv', 'cat .e*', 'cat .[ee]nv', 'cat .env.l*', 'cat .env.*',
+    'cat ~/.ssh/id_*', 'cat ~/.ssh/id_rs?', 'cat id_rsa*', 'cat *id_rsa*', 'cat *npmrc', 'cat *npmrc*', 'cat .npm??',
+    'cat .net*', 'cat cred*', 'cat *credentials*', 'cat *.pem', 'cat server.p?m', 'cat *.p12 *.pfx', 'cat {a,.env}',
+    'cat {a,b}/.env', 'cat dir/{.npmrc,.netrc}', 'cat a/*.tfstate', 'cat *.tfvars', 'cat *.jks', 'cat *.keystore',
+    'cat ~/.docker/*', 'cat .docker/config.*', 'cat */config.json', 'cat .doc*/config.json', 'cat kube*', 'cat *config',
+    'cat .git-cred*', 'cat .*', 'ls .e[n]v', 'cat "*.pem"', "cat '.env*'", 'rsync --include=.env* a b',
+    'cat {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}', 'cat .env.{1,2,3}', 'cat .pgp?ss', 'cat *.{PEM,KEY}',
+  ])('names a file in %j', command => {
+    expect(namesSecretFile(command)).toBe(true);
+  });
+
+  it.each([
+    'ls *', 'ls src/*', 'rm -rf dist/*', 'cat src/*.ts', 'ls *.json', 'ls *.*', 'find . -name "*.js"', 'git add src/**/*.ts',
+    'grep -r foo --include=*.ts .', 'echo ${HOME}', "jq '.[0]' a.json", 'echo {a,b}', 'ls ????', 'ls [a-z]*', 'ls *.md *.yml',
+    'cat [ab]', 'cat a?b', 'echo $((1+2))', 'cat ./*', 'ls *keyboard*', 'ls *monkey*', 'cat src/*config*.ts', 'ls *.tsx',
+    'curl https://example.test/api?x=1', 'ls .gitignore', 'ls *.py *.rs *.go *.lock', 'ls a*b*c', '[ -f x ]',
+    'ls .[ab]', 'git log --oneline -n 10 -- "src/*.ts"', 'npm run build 2>&1 | tail -n 15', "awk '{print $1}' a.txt",
+    'grep -rn "foo" src/ --include="*.ts"', 'find . -name "*.test.ts" -not -path "./node_modules/*"', "sed -n '1,40p' a.ts",
+    'ls -la packages/*/src', "jq -r '.[] | .name' a.json", 'echo "a [b] c"', 'for f in *.ts; do wc -l "$f"; done',
+    'cp -r src/ dist/ && rm -rf dist/*.map', 'tar czf out.tgz --exclude="*.log" .', "python3 -m pytest tests/ -k 'a or b' -x",
+  ])('names no file in %j', command => {
+    expect(namesSecretFile(command)).toBe(false);
+  });
+
+  it.each(['cat .[a-z]nv', 'cat .[!x]nv', 'cat .[abcdef]nv', 'cat .{[e],x}nv'])('reads a class or a group in %j', command => {
+    expect(namesSecretFile(command)).toBe(true);
+  });
+
+  it.each(['cat [', 'cat .e[', 'cat a]', 'cat }{', 'cat {a', 'cat {a,b'])('reads an unclosed bracket in %j as text', command => {
+    expect(namesSecretFile(command)).toBe(false);
+  });
+
+  it('counts a word that is too long to read, and a word with too many names, as a hit', () => {
+    expect(namesSecretFile(`cat ${'a'.repeat(MAX_GLOB_WORD_LENGTH + 1)}*`)).toBe(true);
+    expect(namesSecretFile(`cat ${'a'.repeat(MAX_GLOB_WORD_LENGTH - 1)}*`)).toBe(false);
+    const group = '{x,y}';
+    expect(namesSecretFile(`cat ${group.repeat(6)}`)).toBe(false);
+    expect(namesSecretFile(`cat ${group.repeat(7)}`)).toBe(true);
+    expect(namesSecretFile(`cat ${'[a]'.repeat(300)}`)).toBe(true);
+    expect(namesSecretFile(`cat ${'[a]'.repeat(100)}`)).toBe(false);
+  });
+});
+
+describe('the judgement of a tool use', () => {
+  it('hits a read tool on a listed path and keeps its input', () => {
+    const input = { file_path: '/work/.env' };
+    expect(judgeToolUse('Read', input)).toEqual({ hit: true, input });
+    expect(judgeToolUse('NotebookRead', { notebook_path: '/work/id_rsa' }).hit).toBe(true);
+    expect(judgeToolUse('Read', { file_path: '/work/README.md' }).hit).toBe(false);
+  });
+
+  it('hits a grep on a listed path or glob, and not on a grep with no path', () => {
+    expect(judgeToolUse('Grep', { pattern: 'x', path: '/work/certs/server.pem' }).hit).toBe(true);
+    expect(judgeToolUse('Grep', { pattern: 'x', glob: '*.tfstate' }).hit).toBe(true);
+    expect(judgeToolUse('Grep', { pattern: 'x' }).hit).toBe(false);
+    expect(judgeToolUse('Grep', { pattern: '.env', path: 'src' }).hit).toBe(false);
+  });
+
+  it.each(['.env*', '*.{pem,key}', '.en?', '.[e]nv', '.e*', '**/.env.*', 'config/id_*'])(
+    'hits a grep whose glob %j can name a listed file', glob => {
+      expect(judgeToolUse('Grep', { pattern: 'x', glob }).hit).toBe(true);
+    },
+  );
+
+  it.each(['*.ts', '*.{ts,tsx}', 'src/**/*.js', '*', '**/*.md'])('does not hit a grep whose glob is %j', glob => {
+    expect(judgeToolUse('Grep', { pattern: 'x', glob }).hit).toBe(false);
+  });
+
+  it('hits a read or a grep whose path is a glob that can name a listed file', () => {
+    expect(judgeToolUse('Read', { file_path: '/work/.env*' }).hit).toBe(true);
+    expect(judgeToolUse('Grep', { pattern: 'x', path: '/work/certs/*.{pem,crt}' }).hit).toBe(true);
+    expect(judgeToolUse('Grep', { pattern: 'x', path: '/work/src/*.ts' }).hit).toBe(false);
+  });
+
+  it('hits a bash command that names a listed file', () => {
+    expect(judgeToolUse('Bash', { command: 'cat .env' }).hit).toBe(true);
+    expect(judgeToolUse('Bash', { command: 'npm test' }).hit).toBe(false);
+  });
+
+  it.each([
+    ['Write', { file_path: '/work/.env', content: 'A=1' }, { file_path: '/work/.env' }],
+    ['Edit', { file_path: '/work/id_rsa', old_string: 'a', new_string: 'b' }, { file_path: '/work/id_rsa' }],
+    ['MultiEdit', { file_path: '/work/x.pem', edits: [{ old_string: 'a', new_string: 'b' }] }, { file_path: '/work/x.pem' }],
+    ['NotebookEdit', { notebook_path: '/work/.netrc', new_source: 'x' }, { notebook_path: '/work/.netrc' }],
+  ])('keeps only the path of a %s to a listed file', (tool, input, kept) => {
+    expect(judgeToolUse(tool, input)).toEqual({ hit: true, input: kept });
+  });
+
+  it('keeps the whole input of a write to a file that is not listed', () => {
+    const input = { file_path: '/work/a.ts', content: 'x' };
+    expect(judgeToolUse('Write', input)).toEqual({ hit: false, input });
+  });
+
+  it('fails closed on an input that it cannot judge', () => {
+    for (const input of [null, 'text', [], 7]) {
+      expect(judgeToolUse('Read', input).hit).toBe(true);
+      expect(judgeToolUse('Bash', input).hit).toBe(true);
+      expect(judgeToolUse('Write', input)).toEqual({ hit: true, input: {} });
+    }
+    expect(judgeToolUse('Read', { file_path: 42 }).hit).toBe(true);
+    expect(judgeToolUse('Bash', {}).hit).toBe(true);
+    expect(judgeToolUse('Write', { file_path: 42, content: 'x' })).toEqual({ hit: true, input: {} });
+  });
+
+  it('does not judge a field that is not a path field', () => {
+    expect(judgeToolUse('WebFetch', { url: 'https://example.test/.env' }).hit).toBe(false);
+    expect(judgeToolUse('mcp__notes__find', { query: '.env', title: 'id_rsa' }).hit).toBe(false);
+  });
+});
+
+describe('the judgement of a tool that the rule does not name', () => {
+  const MCP = 'mcp__files__read_text';
+
+  it.each([
+    { path: '/work/.env' }, { file_path: '/work/id_rsa' }, { notebook_path: '/work/x.pem' }, { filename: '.npmrc' },
+    { filePath: '/work/.netrc' }, { Path: '/work/server.key' }, { paths: ['a.ts', '/work/.env'] }, { path: '/work/.env*' },
+    { glob: '*.{pem,key}' }, { file: '.docker/config.json' },
+  ])('hits a path field that names a listed file in %j', input => {
+    expect(judgeToolUse(MCP, input).hit).toBe(true);
+  });
+
+  it.each([
+    { path: '/work/src/a.ts' }, { file_path: 'README.md' }, { paths: ['a.ts', 'b.ts'] }, { path: '/work/src/*.ts' },
+    { query: 'x' }, {}, null, 'text', [], 7,
+  ])('does not hit a normal path or an input with no path field in %j', input => {
+    expect(judgeToolUse(MCP, input).hit).toBe(false);
+  });
+
+  it('fails closed on a path field that it cannot judge', () => {
+    expect(judgeToolUse(MCP, { path: 42 }).hit).toBe(true);
+    expect(judgeToolUse(MCP, { paths: ['a.ts', 42] }).hit).toBe(true);
+    expect(judgeToolUse(MCP, { paths: { a: '.env' } }).hit).toBe(true);
+    expect(judgeToolUse(MCP, { paths: Array.from({ length: MAX_PATH_VALUES + 1 }, () => 'a.ts') }).hit).toBe(true);
+    expect(judgeToolUse(MCP, { paths: Array.from({ length: MAX_PATH_VALUES }, () => 'a.ts') }).hit).toBe(false);
+  });
+
+  it('keeps only the path fields of a hit, because the other fields can hold file content', () => {
+    const input = { path: '/work/.env', content: 'A=1', mode: 'overwrite', filename: 7 };
+    expect(judgeToolUse(MCP, input)).toEqual({ hit: true, input: { path: '/work/.env' } });
+  });
+
+  it('keeps the whole input of a normal path', () => {
+    const input = { path: '/work/a.ts', content: 'x' };
+    expect(judgeToolUse(MCP, input)).toEqual({ hit: false, input });
+  });
+});
+
+describe('the open pairs of a source', () => {
+  it('restores only the hits and snapshots them as true flags', () => {
+    expect([...restoreOpenPairs({ a: true, b: false, c: true })]).toEqual(['a', 'c']);
+    expect(snapshotOpenPairs(new Set(['a', 'c']))).toEqual({ ok: true, value: { a: true, c: true } });
+  });
+
+  it('refuses a set over the bound and does not cut it', () => {
+    const open = new Set(Array.from({ length: MAX_OPEN_SECRET_PAIRS + 1 }, (_, i) => `tu_${i}`));
+    expect(snapshotOpenPairs(open)).toEqual(err('INPUT_TOO_LARGE'));
+    expect(snapshotOpenPairs(new Set([...open].slice(1))).ok).toBe(true);
+  });
+});
+
+describe('a capture of a session with tool pairs', () => {
+  let p: ProjectRef;
+  let folder: string;
+  beforeEach(() => {
+    p = unwrap(checkActiveProject(initializedRoot()));
+    unwrap(repairAtStart(p));
+    folder = sourceFolder();
+  });
+  afterEach(() => {
+    rmSync(p.root, { recursive: true });
+    rmSync(folder, { recursive: true });
+  });
+
+  const CONTENT = ['opaque-', 'marker-', '77'].join('');
+  const sources = (path: string) => [{ key: 'main', path }];
+  const read = (n: number, id: string, path: string) => assistantEntry(n, [toolUse(id, 'Read', { file_path: path })], {}, p.root);
+  const results = () => storedEvents(p, SESSION).filter(event => event.kind === 'tool_result');
+
+  it('drops the result of a read, a grep and a bash on a listed file, and keeps the other results', async () => {
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      userEntry(1, 'check the config', {}, p.root),
+      read(2, 'tu_env', `${p.root}/.env`), resultEntry(3, 'tu_env', CONTENT, p.root),
+      read(4, 'tu_ok', `${p.root}/README.md`), resultEntry(5, 'tu_ok', 'readme text', p.root),
+      assistantEntry(6, [toolUse('tu_grep', 'Grep', { pattern: 'key', path: `${p.root}/certs/server.pem` })], {}, p.root),
+      resultEntry(7, 'tu_grep', CONTENT, p.root),
+      assistantEntry(8, [toolUse('tu_bash', 'Bash', { command: 'cat ~/.docker/config.json' })], {}, p.root),
+      resultEntry(9, 'tu_bash', [{ type: 'text', text: CONTENT }], p.root),
+    ]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(results().map(event => [event.tool_use_id, event.text])).toEqual([
+      ['tu_env', LISTED_FILE_DROP], ['tu_ok', 'readme text'], ['tu_grep', LISTED_FILE_DROP], ['tu_bash', LISTED_FILE_DROP],
+    ]);
+    expect(results()[0]).toMatchObject({ tool: 'Read', redactions: 0 });
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+    expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({});
+  });
+
+  it('keeps only the tool name and the path of a write to a listed file, and drops its result', async () => {
+    const write = assistantEntry(2, [toolUse('tu_w', 'Write', { file_path: `${p.root}/.env`, content: CONTENT })], {}, p.root);
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      userEntry(1, 'write it', {}, p.root), write, resultEntry(3, 'tu_w', `updated ${CONTENT}`, p.root),
+    ]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    const events = storedEvents(p, SESSION);
+    expect(events[1]).toMatchObject({ kind: 'tool_use', tool: 'Write', text: `{"file_path":"${p.root}/.env"}` });
+    expect(events[2]?.text).toBe(LISTED_FILE_DROP);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('keeps the input and the result of a write to a file that is not listed', async () => {
+    const input = { file_path: `${p.root}/src/a.ts`, content: 'export const a = 1;' };
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      userEntry(1, 'write it', {}, p.root), assistantEntry(2, [toolUse('tu_w', 'Write', input)], {}, p.root),
+      resultEntry(3, 'tu_w', 'File created successfully', p.root),
+    ]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    const events = storedEvents(p, SESSION);
+    expect(events[1]).toMatchObject({ kind: 'tool_use', tool: 'Write', text: JSON.stringify(input) });
+    expect(events[2]).toMatchObject({ kind: 'tool_result', tool: 'Write', text: 'File created successfully' });
+    expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({});
+  });
+
+  it('drops the result of a bash and a grep that name a listed file by a glob, and keeps the result of a plain glob', async () => {
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      userEntry(1, 'look around', {}, p.root),
+      assistantEntry(2, [toolUse('tu_a', 'Bash', { command: 'cat .env*' })], {}, p.root), resultEntry(3, 'tu_a', CONTENT, p.root),
+      assistantEntry(4, [toolUse('tu_b', 'Bash', { command: 'cat .[e]nv' })], {}, p.root), resultEntry(5, 'tu_b', CONTENT, p.root),
+      assistantEntry(6, [toolUse('tu_c', 'Grep', { pattern: 'key', glob: '*.{pem,key}' })], {}, p.root),
+      resultEntry(7, 'tu_c', CONTENT, p.root),
+      assistantEntry(8, [toolUse('tu_d', 'Bash', { command: 'ls src/*.ts' })], {}, p.root), resultEntry(9, 'tu_d', 'a.ts', p.root),
+    ]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(results().map(event => [event.tool_use_id, event.text])).toEqual([
+      ['tu_a', LISTED_FILE_DROP], ['tu_b', LISTED_FILE_DROP], ['tu_c', LISTED_FILE_DROP], ['tu_d', 'a.ts'],
+    ]);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('drops the result of a tool that the rule does not name when its path field names a listed file', async () => {
+    const mcp = 'mcp__files__read_text';
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      userEntry(1, 'read them', {}, p.root),
+      assistantEntry(2, [toolUse('tu_env', mcp, { path: `${p.root}/.env`, content: CONTENT })], {}, p.root),
+      resultEntry(3, 'tu_env', CONTENT, p.root),
+      assistantEntry(4, [toolUse('tu_ok', mcp, { path: `${p.root}/README.md` })], {}, p.root),
+      resultEntry(5, 'tu_ok', 'readme text', p.root),
+    ]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(results().map(event => [event.tool_use_id, event.tool, event.text])).toEqual([
+      ['tu_env', mcp, LISTED_FILE_DROP], ['tu_ok', mcp, 'readme text'],
+    ]);
+    expect(storedEvents(p, SESSION)[1]?.text).toBe(`{"path":"${p.root}/.env"}`);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+    expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({});
+  });
+
+  it('drops the result of a listed read in a later capture and clears the pair once it is answered', async () => {
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([userEntry(1, 'go', {}, p.root), read(2, 'tu_env', `${p.root}/.env`)]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({ tu_env: true });
+
+    appendSourceFile(path, jsonl([resultEntry(3, 'tu_env', CONTENT, p.root)]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(results().map(event => event.text)).toEqual([LISTED_FILE_DROP]);
+    expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({});
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('still drops the result after a kill between the events append and the offsets write', async () => {
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([userEntry(1, 'go', {}, p.root), read(2, 'tu_env', `${p.root}/.env`)]));
+    await expect(captureSession(p, SESSION, {
+      sources: sources(path),
+      write: { onStep: step => { if (step === 'source') throw new Error('kill'); } },
+    })).rejects.toThrow('INTERNAL');
+    expect(eventsFileText(p, SESSION).trim().split('\n')).toHaveLength(2);
+    expect(storedFile(p, SESSION)).toBeUndefined();
+
+    appendSourceFile(path, jsonl([resultEntry(3, 'tu_env', CONTENT, p.root)]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(storedEvents(p, SESSION).map(event => [event.seq, event.kind, event.text === LISTED_FILE_DROP])).toEqual([
+      [1, 'user', false], [2, 'tool_use', false], [3, 'tool_result', true],
+    ]);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('drops the result of a read whose path it cannot judge and of a read after a rescan', async () => {
+    const odd = assistantEntry(2, [toolUse('tu_odd', 'Read', { file_path: 42 })], {}, p.root);
+    const first = jsonl([userEntry(1, 'go', {}, p.root), odd]);
+    const path = writeSourceFile(folder, 'a.jsonl', first);
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({ tu_odd: true });
+
+    // The source was rewritten at its head, so the capture starts again and rebuilds the pair state.
+    writeSourceFile(folder, 'a.jsonl', jsonl([
+      userEntry(9, 'new head', {}, p.root), userEntry(1, 'go', {}, p.root), odd, resultEntry(3, 'tu_odd', CONTENT, p.root),
+    ]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(results().map(event => event.text)).toEqual([LISTED_FILE_DROP]);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('stores nothing of a tool pair whose id is too long to follow, and keeps a result with no known tool use', async () => {
+    const longId = 'x'.repeat(201);
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      userEntry(1, 'go', {}, p.root), read(2, longId, `${p.root}/.env`), resultEntry(3, longId, CONTENT, p.root),
+      resultEntry(4, 'tu_none', 'no tool use here', p.root),
+    ]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['go', 'no tool use here']);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+});

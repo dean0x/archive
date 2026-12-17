@@ -4,14 +4,14 @@ export { err, ok } from './result.js';
 export type { Result } from './result.js';
 export { CLI_COMMAND_NAME, NAMES, PUBLISHED_PACKAGE_NAME, indexName } from './names.js';
 export {
-  parseAgentId, parseAnchorSiblingName, parseCheckout, parseCitation, parseFeedbackId, parseIndexName,
+  parseAgentId, parseAnchorSiblingName, parseCheckout, parseCitation, parseCommitSha, parseFeedbackId, parseIndexName,
   parseProjectId, parseQueueName, parseSessionId, parseStagingName, parseSubagentFileName,
 } from './ids.js';
 export type { AgentId, Checkout, Citation, ProjectId, SessionId } from './ids.js';
-export { EVENT_KINDS, FEEDBACK_KINDS, HOOK_EVENTS } from './types.js';
+export { EVENT_KINDS, FEEDBACK_KINDS, HOOK_EVENTS, INSTALL_HOOKS_MAX } from './types.js';
 export type {
   ArchiveConfig, ArchiveEvent, ArchiveState, BackfillFolderProgress, BackfillProgress, CursorOptions,
-  EventKind, FeedbackEvent, FeedbackInput, FeedbackKind, HookEvent, HookPayload, InstallState, OverflowProgress,
+  EventKind, FeedbackEvent, FeedbackInput, FeedbackKind, HookEvent, HookPayload, InstallHook, InstallState, OverflowProgress,
   ProjectFile, ProjectRef, QueueItem, ReadEventsOptions, RecentSessionOptions, SearchParams, SessionHeader,
   ShowParams, SourceFileOffset, SourceOffsets, Tombstone, WorkerPid,
 } from './types.js';

@@ -10,7 +10,15 @@ export { removeAnchorSibling, writeAnchorSibling } from './anchor.js';
 export { currentCursor, listDeletions, listRecentSessions, listSessions, readEvents, resolveCitation } from './api.js';
 // The public resolver returns an active reference, not the internal location.
 export { checkActiveProject, checkActiveProject as resolveProject, resolveHookProject } from './project.js';
-export { doctor, handlers, install, uninstall } from './handlers.js';
+export { runCaptureWorker } from './capture/launch.js';
+export { handlers } from './handlers.js';
+export { hookEntries } from './install/hook-command.js';
+export type { HookSpec } from './install/hook-command.js';
+export { install, ownedHooks, recordHooks, uninstall } from './install/install.js';
+export { doctor, loadLifecycle } from './install/launch.js';
+export { preflightInit } from './install/preflight.js';
+export type { InitPlan } from './install/preflight.js';
+export { settingsFile } from './install/settings-file.js';
 export { logHookError } from './errlog.js';
 export { appendFeedback } from './store/feedback.js';
 

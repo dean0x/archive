@@ -1,1 +1,1 @@
-- **archive-foundation** — packages/contract, packages/archive, packages/cli, tests — Use when changing project checks, locks, hook dispatch, redaction rules, the archive read API, or contract names. Keywords: archive, ProjectRef, lock, hook, redaction, gitleaks, NAMES, Result.
+- **archive-foundation** — packages/contract, packages/archive, packages/cli, tests — Use when changing capture, the worker, the writer, init, uninstall, purge, doctor, hook dispatch, locks, redaction or contract names. Keywords: archive, ProjectRef, lock, queue, hook, purge, redaction.

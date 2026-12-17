@@ -4,10 +4,10 @@ import {
 } from './ids.js';
 import { err, ok } from './result.js';
 import type { Result } from './result.js';
-import { EVENT_KINDS, FEEDBACK_KINDS, HOOK_EVENTS } from './types.js';
+import { EVENT_KINDS, FEEDBACK_KINDS, HOOK_EVENTS, INSTALL_HOOKS_MAX } from './types.js';
 import type {
   ArchiveConfig, ArchiveEvent, ArchiveState, BackfillProgress, CursorOptions, EventKind, FeedbackEvent, FeedbackInput,
-  HookPayload, InstallState, ProjectFile, QueueItem, ReadEventsOptions, RecentSessionOptions, SearchParams,
+  HookPayload, InstallHook, InstallState, ProjectFile, QueueItem, ReadEventsOptions, RecentSessionOptions, SearchParams,
   SessionHeader, ShowParams, SourceFileOffset, SourceOffsets, Tombstone, WorkerPid,
 } from './types.js';
 
@@ -276,17 +276,45 @@ function jsonData(input: unknown, budget: { left: number }, depth: number): unkn
   return Object.fromEntries(entries);
 }
 
+const MAX_HOOK_COMMAND_CHARS = 4096;
+
+const installHook = shape<InstallHook>({
+  event: hookEvent,
+  command: (input) => {
+    const command = cappedText(MAX_HOOK_COMMAND_CHARS)(input);
+    return command === undefined || command === '' || CONTROL.test(command) ? undefined : command;
+  },
+});
+
+function installHooks(input: unknown): readonly InstallHook[] | undefined {
+  if (!Array.isArray(input)) return undefined;
+  const length = integer(Object.getOwnPropertyDescriptor(input, 'length')?.value);
+  if (length === undefined || length > INSTALL_HOOKS_MAX) return undefined;
+  const hooks: InstallHook[] = [];
+  for (let i = 0; i < length; i++) {
+    const hook = installHook(Object.getOwnPropertyDescriptor(input, i)?.value);
+    if (hook === undefined) return undefined;
+    hooks.push(hook);
+  }
+  return hooks;
+}
+
 export const parseInstall = parseWith<InstallState>((input) => {
   const fields = ['autoMemoryEnabled', 'autoDreamEnabled'] as const;
-  const data = record(input, fields);
+  const data = record(input, [...fields, 'hooks']);
   if (data === undefined) return undefined;
-  const snapshot: Partial<Record<(typeof fields)[number], unknown>> = {};
+  const snapshot: Partial<Record<(typeof fields)[number], unknown>> & { hooks?: readonly InstallHook[] } = {};
   const budget = { left: 65_536 };
   for (const key of fields) {
     if (!Object.hasOwn(data, key)) continue;
     const value = jsonData(data[key], budget, 0);
     if (value === undefined) return undefined;
     snapshot[key] = value;
+  }
+  if (Object.hasOwn(data, 'hooks')) {
+    const hooks = installHooks(data['hooks']);
+    if (hooks === undefined) return undefined;
+    snapshot.hooks = hooks;
   }
   return snapshot;
 });

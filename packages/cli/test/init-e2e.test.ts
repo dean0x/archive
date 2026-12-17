@@ -1,0 +1,245 @@
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { hookEntries, install, preflightInit, loadLifecycle, settingsFile } from '@internal/archive';
+import { HOOK_EVENTS, NAMES, ok } from '@internal/contract';
+import { afterEach, expect, it } from 'vitest';
+import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { runGit } from '../../../tests/helpers/git.js';
+import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
+import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { runInit } from '../src/commands/init.js';
+import { registry } from '../src/registry.js';
+
+const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+function fresh(git: boolean): string {
+  const root = emptyRoot(git);
+  roots.push(root);
+  return root;
+}
+
+/** Run the built bin the way a person does: the command in a terminal, no stdin. */
+const cli = (cwd: string, ...args: string[]) => {
+  const run = spawnWithStdin(process.execPath, ['--disable-warning=ExperimentalWarning', bin, ...args], { input: '', cwd });
+  if (run.kind === 'harness-error') throw run.error;
+  return run;
+};
+
+const dataPath = (root: string, ...parts: string[]) => join(root, NAMES.dataDir, ...parts);
+const settingsPath = (root: string) => join(root, NAMES.claudeDir, NAMES.settingsLocal);
+const readSettings = (root: string) => JSON.parse(readFileSync(settingsPath(root), 'utf8')) as Record<string, unknown>;
+const context = (cwd: string) => ({ cwd, node: process.execPath, entry: bin, registry });
+const hookCommands = (settings: Record<string, unknown>, event: string): string[] => {
+  const groups = (settings['hooks'] as Record<string, { hooks: { command: string }[] }[]>)[event] ?? [];
+  return groups.flatMap(group => group.hooks.map(hook => hook.command));
+};
+const readRecord = (root: string): unknown => JSON.parse(readFileSync(dataPath(root, NAMES.archiveDir, NAMES.install), 'utf8'));
+/** The hook entries that init of this bin records: the event and the exact command of each. */
+const ownHooks = (root: string) => unwrap(hookEntries(root, { node: process.execPath, entry: bin })).map(({ event, command }) => ({ event, command }));
+
+it.each([true, false])('writes the data folder, the settings keys, the install record and one hook entry per event (Git: %s)', git => {
+  const root = fresh(git);
+  const run = cli(root, 'init');
+  expect(run).toMatchObject({ kind: 'clean', stdout: 'initialized\n', stderr: '' });
+  expect(JSON.parse(readFileSync(dataPath(root, NAMES.project), 'utf8'))).toMatchObject({ schema: 1, remote: null });
+  expect(existsSync(dataPath(root, NAMES.archiveDir, NAMES.install))).toBe(true);
+  expect(existsSync(join(root, NAMES.gitDir, NAMES.anchor))).toBe(git);
+  const settings = readSettings(root);
+  expect(settings).toMatchObject({ autoMemoryEnabled: false, autoDreamEnabled: false });
+  const expected = unwrap(hookEntries(root, { node: process.execPath, entry: bin }));
+  expect(expected.map(spec => spec.event).sort()).toEqual([...HOOK_EVENTS].sort());
+  for (const spec of expected) expect(hookCommands(settings, spec.event)).toEqual([spec.command]);
+  expect(readRecord(root)).toEqual({ hooks: ownHooks(root) });
+});
+
+it('changes no byte on a second run and says so', () => {
+  const root = fresh(true);
+  expect(cli(root, 'init')).toMatchObject({ stdout: 'initialized\n' });
+  const before = snapshot(root, ['.git']);
+  expect(cli(root, 'init')).toMatchObject({ kind: 'clean', stdout: 'already initialized\n', stderr: '' });
+  expect(snapshot(root, ['.git'])).toEqual(before);
+});
+
+it('keeps the settings of the user and saves the old values that it changes', () => {
+  const root = fresh(false);
+  mkdirSync(join(root, NAMES.claudeDir));
+  const mine = { permissions: { allow: ['Bash(ls)'] }, autoMemoryEnabled: true, hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] } };
+  writeFileSync(settingsPath(root), JSON.stringify(mine), { mode: 0o600 });
+  expect(cli(root, 'init')).toMatchObject({ stdout: 'initialized\n' });
+  expect(readSettings(root)).toMatchObject({ permissions: mine.permissions, autoMemoryEnabled: false });
+  expect(hookCommands(readSettings(root), 'Stop')).toHaveLength(2);
+  expect(hookCommands(readSettings(root), 'Stop')).toContain('echo mine');
+  expect(readRecord(root)).toEqual({ autoMemoryEnabled: true, hooks: ownHooks(root) });
+});
+
+it('prints the code of a refusal and leaves the tree and the settings byte-identical', () => {
+  const home = cli(homedir(), 'init');
+  expect(home).toMatchObject({ kind: 'failed', status: 1, stdout: '' });
+  expect(home.kind === 'failed' && home.stderr).toMatch(/^ROOT_REFUSED: [^\n]+\n$/u);
+  const plain = fresh(false);
+  mkdirSync(dataPath(plain), { mode: 0o700 });
+  mkdirSync(join(plain, NAMES.claudeDir));
+  writeFileSync(settingsPath(plain), '{"broken":', { mode: 0o600 });
+  const before = snapshot(plain);
+  const untrusted = cli(plain, 'init');
+  expect(untrusted.kind === 'failed' && untrusted.stderr).toMatch(/^SETTINGS_UNPARSABLE: /u);
+  expect(snapshot(plain)).toEqual(before);
+  writeFileSync(settingsPath(plain), '{}', { mode: 0o600 });
+  const empty = snapshot(plain);
+  const refused = cli(plain, 'init');
+  expect(refused.kind === 'failed' && refused.stderr).toMatch(/^UNTRUSTED_FILE: /u);
+  expect(snapshot(plain)).toEqual(empty);
+});
+
+it('gives TRACKED_FILES for a data folder with a tracked file and writes nothing', () => {
+  const root = fresh(true);
+  cli(root, 'init');
+  runGit(root, ['add', '-f', join(NAMES.dataDir, NAMES.project)]);
+  const before = snapshot(root, ['.git']);
+  const run = cli(root, 'init');
+  expect(run.kind === 'failed' && run.stderr).toMatch(/^TRACKED_FILES: /u);
+  expect(snapshot(root, ['.git'])).toEqual(before);
+});
+
+it('prints no path and no input in a failure message', () => {
+  const root = fresh(false);
+  mkdirSync(dataPath(root), { mode: 0o700 });
+  const run = cli(root, 'init');
+  expect(run.kind === 'failed' && run.stderr).not.toContain(root);
+  expect(run.kind === 'failed' && run.stderr.trimEnd().split('\n')).toHaveLength(1);
+});
+
+it('refuses an argument that it does not know before it does any work', () => {
+  const root = fresh(false);
+  const before = snapshot(root);
+  const run = cli(root, 'init', '--force');
+  expect(run.kind === 'failed' && run.stderr).toMatch(/^BAD_INPUT: /u);
+  expect(snapshot(root)).toEqual(before);
+});
+
+it('finishes after a crash that left a temp data folder or an anchor with no data folder', () => {
+  const root = fresh(true);
+  const leftover = dataPath(root, '..', `${NAMES.dataTempPrefix}0123456789ab`);
+  mkdirSync(leftover, { mode: 0o700 });
+  writeFileSync(join(leftover, NAMES.project), '{"partial', { mode: 0o600 });
+  const anchorId = '12345678-1234-4234-8234-123456789abc';
+  writeFileSync(join(root, NAMES.gitDir, NAMES.anchor), `${anchorId}\n`, { mode: 0o600 });
+  expect(cli(root, 'init')).toMatchObject({ kind: 'clean', stdout: 'initialized\n' });
+  expect(readdirSync(root).filter(name => name.startsWith(NAMES.dataTempPrefix))).toEqual([]);
+  expect(JSON.parse(readFileSync(dataPath(root, NAMES.project), 'utf8'))).toMatchObject({ project_id: anchorId });
+});
+
+it('refuses an empty data folder from another tool and changes nothing', () => {
+  const root = fresh(false);
+  mkdirSync(dataPath(root), { mode: 0o700 });
+  const before = snapshot(root);
+  const run = cli(root, 'init');
+  expect(run.kind === 'failed' && run.stderr).toMatch(/^UNTRUSTED_FILE: /u);
+  expect(snapshot(root)).toEqual(before);
+});
+
+// Every state that a run killed between two steps can leave. The next run completes the missing steps.
+const STATES = [
+  { name: 'only the data folder', steps: 1 },
+  { name: 'the data folder and the install record', steps: 2 },
+  { name: 'the data folder, the install record and the keys', steps: 3 },
+  { name: 'every step but the last hook entries', steps: 4 },
+];
+
+it.each(STATES)('completes from $name and keeps the old values that the first run saved', async ({ steps }) => {
+  const root = fresh(true);
+  mkdirSync(join(root, NAMES.claudeDir));
+  writeFileSync(settingsPath(root), JSON.stringify({ autoMemoryEnabled: true }), { mode: 0o600 });
+  const plan = unwrap(preflightInit(root, { probe: () => ok(undefined) }));
+  const lifecycle = unwrap(await loadLifecycle());
+  const p = unwrap(lifecycle.createProject(plan));
+  if (steps >= 2) unwrap(install(p));
+  if (steps >= 4) {
+    const specs = unwrap(hookEntries(root, { node: process.execPath, entry: bin }));
+    unwrap(settingsFile.merge(p, { hooks: specs.slice(0, 2) }));
+  }
+  const run = await runInit(context(root));
+  expect(run).toMatchObject({ exitCode: 0, stderr: [] });
+  expect(readRecord(root)).toEqual({ autoMemoryEnabled: true, hooks: ownHooks(root) });
+  const settings = readSettings(root);
+  expect(settings).toMatchObject({ autoMemoryEnabled: false, autoDreamEnabled: false });
+  for (const event of HOOK_EVENTS) expect(hookCommands(settings, event)).toHaveLength(1);
+  expect(await runInit(context(root))).toMatchObject({ stdout: ['already initialized'] });
+});
+
+it('removes its own hook entries and restores the old values on uninstall, and keeps the data', () => {
+  const root = fresh(false);
+  mkdirSync(join(root, NAMES.claudeDir));
+  const mine = { permissions: { allow: ['Bash(ls)'] }, autoMemoryEnabled: true };
+  writeFileSync(settingsPath(root), JSON.stringify(mine), { mode: 0o600 });
+  cli(root, 'init');
+  expect(cli(root, 'uninstall')).toMatchObject({ kind: 'clean', stdout: 'uninstalled\n', stderr: '' });
+  expect(readSettings(root)).toEqual(mine);
+  expect(existsSync(dataPath(root, NAMES.archiveDir, NAMES.install))).toBe(false);
+  expect(existsSync(dataPath(root, NAMES.project))).toBe(true);
+  // A later init saves the values of that time again.
+  expect(cli(root, 'init')).toMatchObject({ stdout: 'initialized\n' });
+});
+
+it('removes the data folder and the anchor on uninstall --purge, and a later init makes a new project', () => {
+  const root = fresh(true);
+  cli(root, 'init');
+  const first = JSON.parse(readFileSync(dataPath(root, NAMES.project), 'utf8')) as { project_id: string };
+  expect(cli(root, 'uninstall', '--purge')).toMatchObject({ kind: 'clean', stdout: 'uninstalled and purged\n' });
+  expect(existsSync(dataPath(root))).toBe(false);
+  expect(existsSync(join(root, NAMES.gitDir, NAMES.anchor))).toBe(false);
+  expect(readdirSync(root).filter(name => name.startsWith(NAMES.dataTempPrefix))).toEqual([]);
+  expect(cli(root, 'init')).toMatchObject({ stdout: 'initialized\n' });
+  const second = JSON.parse(readFileSync(dataPath(root, NAMES.project), 'utf8')) as { project_id: string };
+  expect(second.project_id).not.toBe(first.project_id);
+});
+
+it('refuses uninstall and doctor before init, and an unknown argument', () => {
+  const root = fresh(true);
+  for (const command of ['uninstall', 'doctor']) {
+    const run = cli(root, command);
+    expect(run).toMatchObject({ kind: 'failed', status: 1, stdout: '' });
+    expect(run.kind === 'failed' && run.stderr).toMatch(/^NOT_ACTIVE: /u);
+  }
+  const unknown = cli(root, 'uninstall', '--all');
+  expect(unknown.kind === 'failed' && unknown.stderr).toMatch(/^BAD_INPUT: /u);
+});
+
+it('prints the report of the doctor with the hook entries of this bin all present', () => {
+  const root = fresh(false);
+  cli(root, 'init');
+  const run = cli(root, 'doctor');
+  expect(run).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+  const text = run.kind === 'clean' ? run.stdout : '';
+  expect(text.startsWith(`${NAMES.archiveDir}: {`)).toBe(true);
+  const report = JSON.parse(text.slice(NAMES.archiveDir.length + 2)) as Record<string, unknown>;
+  expect(report).toMatchObject({ fts5: 'ok', lock: 'free', untrusted: [], hooks: { missing: [], foreign: [] } });
+  expect(report).toMatchObject({ capture: { uncapturedBytes: { kind: 'exact', bytes: 0 } }, sizes: { archiveBytes: { kind: 'exact' } } });
+  expect(text).not.toContain(root);
+});
+
+it('prints a size that it could not count as unknown and never as zero', () => {
+  const root = fresh(false);
+  cli(root, 'init');
+  const run = spawnWithStdin(process.execPath, ['--disable-warning=ExperimentalWarning', bin, 'doctor'], {
+    input: '', cwd: root, env: { ...process.env, HOME: '', [NAMES.claudeConfigDirEnv]: '' },
+  });
+  const text = run.kind === 'clean' ? run.stdout : '';
+  const report = JSON.parse(text.slice(NAMES.archiveDir.length + 2)) as { capture: { uncapturedBytes: unknown } };
+  expect(report.capture.uncapturedBytes).toEqual({ kind: 'unknown' });
+});
+
+it('refuses a hook command from a folder under the project and writes nothing', async () => {
+  const root = fresh(false);
+  const inside = join(root, 'cli.js');
+  writeFileSync(inside, '');
+  chmodSync(inside, 0o644);
+  const before = snapshot(root);
+  const run = await runInit({ ...context(root), entry: inside });
+  expect(run).toMatchObject({ exitCode: 1, stderr: [expect.stringMatching(/^BAD_INPUT: /u)] });
+  expect(snapshot(root)).toEqual(before);
+});

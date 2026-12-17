@@ -113,14 +113,12 @@ function keyBlocks(text: string, hit: ReportHit): void {
 
 type Collect = (value: string, hit: ReportHit) => Result<void>;
 
-/** Map decoded UTF-16 offsets to the original JSON string. */
+/**
+ * Map decoded UTF-16 offsets to the original JSON string. A value with no escape maps one to one. It is scanned alone
+ * too, because a rule that ends at the end of a value cannot match inside the whole text, where a quote follows it.
+ */
 function scanLiteral(text: string, start: number, end: number, value: string, hit: ReportHit, collect: Collect): Result<void> {
-  if (value.length === end - start) {
-    if (value.toLowerCase().includes('-----begin ')) {
-      keyBlocks(value, (id, from, to) => hit(id, start + from, start + to));
-    }
-    return ok(undefined);
-  }
+  if (value.length === end - start) return collect(value, (id, from, to) => hit(id, start + from, start + to));
   const offsets = new Uint32Array(value.length + 1);
   let raw = start;
   offsets[0] = raw;
@@ -316,10 +314,11 @@ export function createSpanFinder(extra: readonly GitleaksRule[] = []): Result<Sp
   return ok(text => {
     if (text.length > MAX_WINDOW_LENGTH) return err('INPUT_TOO_LARGE');
     const lower = text.toLowerCase();
-    const hasFields = text.includes('"') && /^\s*[\[{]/.test(text);
-    const compactJson = hasFields && parseJson(text).ok;
+    // A JSON string can stand anywhere in a text: behind a line number, a log prefix or prose.
+    const hasStrings = text.includes('"');
+    const compactJson = hasStrings && /^\s*[\[{]/.test(text) && parseJson(text).ok;
     const hits: SecretHit[] = [];
-    const seen = hasFields ? new Set<string>() : undefined;
+    const seen = hasStrings ? new Set<string>() : undefined;
     let markerEnds: Uint32Array | undefined;
     for (const match of text.matchAll(MARKER)) {
       markerEnds ??= new Uint32Array(text.length);
@@ -337,7 +336,7 @@ export function createSpanFinder(extra: readonly GitleaksRule[] = []): Result<Sp
     };
     const result = collect(text, lower, hit, compactJson);
     if (!result.ok) return result;
-    if (hasFields) {
+    if (hasStrings) {
       const fields = jsonSpans(text, hit, (value, report) => collect(value, value.toLowerCase(), report, false));
       if (!fields.ok) return fields;
     }
