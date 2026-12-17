@@ -3,10 +3,10 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { MAINTENANCE_HOLD_MS } from '../deadline.js';
 import { removePrivate, renamePrivate } from '../fsx.js';
-import { withLock, withMaintLock } from '../lock.js';
+import { withLock, withMaintLock, withMaintLockAsync } from '../lock.js';
 import { indexPath } from '../store/paths.js';
 import { removeStaleIndexFiles } from '../store/repair.js';
-import { readState, writeState } from '../store/state.js';
+import { readState, readStateOrNew, writeState } from '../store/state.js';
 import { LOCK_WAIT_MS } from '../store/writer.js';
 import { guardIndexFiles } from './db.js';
 import { buildStagingIndex, discardStaging } from './rebuild.js';
@@ -57,12 +57,32 @@ export function runMaintenance<T>(p: ProjectRef, run: (hold: MaintenanceHold) =>
   });
 }
 
-/** Read the generations in a short hold of the main lock, so they match the data on disk (contract 2.5). */
+/**
+ * `runMaintenance` for a run that waits on the redaction runner. `maint.db` stays held across the waits, and the main
+ * lock is taken only in the short synchronous steps.
+ */
+export function runMaintenanceAsync<T>(p: ProjectRef, run: (hold: MaintenanceHold) => Promise<Result<T>>): Promise<Result<T>> {
+  return withMaintLockAsync(p, async () => {
+    const result = await run({} as MaintenanceHold);
+    const cleaned = removeStaleIndexFiles(p);
+    if (!result.ok) return result;
+    return cleaned.ok ? result : cleaned;
+  });
+}
+
+/**
+ * Read the generations in a short hold of the main lock, so they match the data on disk (contract 2.5). A project
+ * that has captured nothing has no `state.json` yet: the sample makes it, with its key, as the first writer does.
+ */
 export function sampleGenerations(p: ProjectRef): Result<Sample> {
   return withLock(p, LOCK_WAIT_MS, MAINTENANCE_HOLD_MS, () => {
-    const state = readState(p);
-    if (!state.ok) return state;
-    const { gen_record, gen_feedback, index_gen } = state.value;
+    const loaded = readStateOrNew(p);
+    if (!loaded.ok) return loaded;
+    if (!loaded.value.stored) {
+      const stored = writeState(p, loaded.value.state);
+      if (!stored.ok) return stored;
+    }
+    const { gen_record, gen_feedback, index_gen } = loaded.value.state;
     return ok({ gen_record, gen_feedback, index_gen });
   });
 }
@@ -90,6 +110,27 @@ export function prepareAndPublish<Prepared, Published>(p: ProjectRef, steps: Pre
     if (!sample.ok) return sample;
     steps.onStep?.('sampled');
     const prepared = steps.prepare(sample.value);
+    if (!prepared.ok) return prepared;
+    steps.onStep?.('built');
+    const published = steps.publish(prepared.value, sample.value);
+    if (published.ok) return published;
+    steps.discard(prepared.value);
+    if (published.error.code !== 'CONCURRENT_CHANGE') return published;
+  }
+  return err('LOCK_BUSY');
+}
+
+/** `prepareAndPublish` for a `prepare` that waits on the redaction runner. */
+export async function prepareAndPublishAsync<Prepared, Published>(
+  p: ProjectRef, steps: Omit<PreparedPublish<Prepared, Published>, 'prepare'> & {
+    readonly prepare: (sample: Sample) => Promise<Result<Prepared>>;
+  },
+): Promise<Result<Published>> {
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    const sample = sampleGenerations(p);
+    if (!sample.ok) return sample;
+    steps.onStep?.('sampled');
+    const prepared = await steps.prepare(sample.value);
     if (!prepared.ok) return prepared;
     steps.onStep?.('built');
     const published = steps.publish(prepared.value, sample.value);

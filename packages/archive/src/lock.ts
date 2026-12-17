@@ -7,7 +7,7 @@ import { Deadline, MAINTENANCE_HOLD_MS } from './deadline.js';
 import { createPrivate, inspectPrivate } from './fsx.js';
 import { archivePath, checkCommonDirFile, checkWriterFiles, guardPath } from './guards.js';
 import { recheckProject } from './project.js';
-import { exclusiveTransaction } from './sqlite.js';
+import { exclusiveTransaction, exclusiveTransactionAsync } from './sqlite.js';
 
 const heldPaths = new Set<string>();
 const MAX_WAIT_MS = 0x7fffffff;
@@ -28,19 +28,40 @@ function emptyLock(path: string, create: boolean): Result<BigIntStats | undefine
   return stat.ok && stat.value !== undefined && stat.value.size !== 0n ? err('UNTRUSTED_FILE') : stat;
 }
 
-function withEmptyLock<T>(
-  path: string, waitMs: number, create: boolean, fn: () => Result<T>, beforeBegin?: () => void,
-): Result<T> {
+/** The checked lock file, before any open. A lock of this process that is already held gives `LOCK_BUSY`. */
+function lockFile(path: string, waitMs: number, create: boolean): Result<BigIntStats> {
   if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS) return err('BAD_INPUT');
   if (heldPaths.has(path)) return err('LOCK_BUSY');
   const file = emptyLock(path, create);
   if (!file.ok) return file;
-  if (file.value === undefined) return err('NOT_FOUND');
+  return file.value === undefined ? err('NOT_FOUND') : ok(file.value);
+}
+
+function withEmptyLock<T>(
+  path: string, waitMs: number, create: boolean, fn: () => Result<T>, beforeBegin?: () => void,
+): Result<T> {
+  const file = lockFile(path, waitMs, create);
+  if (!file.ok) return file;
   heldPaths.add(path);
   try {
     return exclusiveTransaction(path, file.value, waitMs, () => {
       try { return fn(); } catch { return err('INTERNAL'); }
     }, beforeBegin);
+  } finally {
+    heldPaths.delete(path);
+  }
+}
+
+async function withEmptyLockAsync<T>(
+  path: string, waitMs: number, create: boolean, fn: () => Promise<Result<T>>,
+): Promise<Result<T>> {
+  const file = lockFile(path, waitMs, create);
+  if (!file.ok) return file;
+  heldPaths.add(path);
+  try {
+    return await exclusiveTransactionAsync(path, file.value, waitMs, async () => {
+      try { return await fn(); } catch { return err('INTERNAL'); }
+    });
   } finally {
     heldPaths.delete(path);
   }
@@ -82,6 +103,20 @@ export function withLock<T>(
 
 export function withMaintLock<T>(p: ProjectRef, fn: () => Result<T>): Result<T> {
   return underProjectLock(p, NAMES.maintenanceLock, 0, true, fn);
+}
+
+/**
+ * `withMaintLock` for a run that waits on the redaction runner. `maint.db` stays held across the waits, to the end
+ * of `fn`. The run takes the main lock only in its short synchronous steps.
+ */
+export async function withMaintLockAsync<T>(p: ProjectRef, fn: () => Promise<Result<T>>): Promise<Result<T>> {
+  const path = projectLockPath(p, NAMES.maintenanceLock);
+  if (!path.ok) return path;
+  return withEmptyLockAsync(path.value, 0, true, async () => {
+    if (!recheckProject(p).ok) return err('NOT_ACTIVE');
+    const files = checkWriterFiles(p);
+    return files.ok ? fn() : files;
+  });
 }
 
 export function lockState(p: ProjectRef): Result<'held' | 'free'> {

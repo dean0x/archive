@@ -50,10 +50,15 @@ function beginExclusive(db: DatabaseSync, path: string, fd: number): Result<void
   }
 }
 
-/** The caller guards ancestors and supplies the inode of an existing empty file. */
-export function exclusiveTransaction<T>(
-  path: string, expected: BigIntStats, waitMs: number, fn: () => Result<T>, beforeBegin?: () => void,
-): Result<T> {
+interface ExclusiveHold {
+  /** Roll back and close. A failure of either gives `IO_ERROR`. */
+  release(): Result<void>;
+}
+
+/** Take the exclusive transaction of a lock file. A refused hold is already released. */
+function acquireExclusive(
+  path: string, expected: BigIntStats, waitMs: number, beforeBegin?: () => void,
+): Result<ExclusiveHold> {
   const opened = openFileDescriptors();
   if (!opened.ok) return opened;
   let db: DatabaseSync;
@@ -62,38 +67,77 @@ export function exclusiveTransaction<T>(
   } catch (cause) {
     return sqliteError(cause);
   }
-  let result: Result<T> = err('INTERNAL');
+  let refusal: Result<never> | undefined;
   let begun = false;
   try {
     const fd = connectionDescriptor(opened.value, expected);
     if (!fd.ok) {
-      result = fd;
+      refusal = fd;
     } else {
       beforeBegin?.();
       const started = beginExclusive(db, path, fd.value);
       if (!started.ok) {
-        result = started;
+        refusal = started;
       } else {
         begun = true;
         const identity = verifyIdentity(path, fd.value);
-        if (!identity.ok) result = identity;
-        else if (db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'delete') result = err('UNTRUSTED_FILE');
-        else result = fn();
+        if (!identity.ok) refusal = identity;
+        else if (db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'delete') refusal = err('UNTRUSTED_FILE');
       }
     }
   } catch (cause) {
-    result = sqliteError(cause);
-  } finally {
+    refusal = sqliteError(cause);
+  }
+  const release = (): Result<void> => {
+    let released: Result<void> = ok(undefined);
     try {
       // ROLLBACK keeps a new lock file empty.
       if (begun) db.exec('ROLLBACK');
     } catch {
-      result = err('IO_ERROR');
+      released = err('IO_ERROR');
     } finally {
-      try { db.close(); } catch { result = err('IO_ERROR'); }
+      try { db.close(); } catch { released = err('IO_ERROR'); }
     }
+    return released;
+  };
+  if (refusal === undefined) return ok({ release });
+  const released = release();
+  return released.ok ? refusal : released;
+}
+
+/** The caller guards ancestors and supplies the inode of an existing empty file. */
+export function exclusiveTransaction<T>(
+  path: string, expected: BigIntStats, waitMs: number, fn: () => Result<T>, beforeBegin?: () => void,
+): Result<T> {
+  const held = acquireExclusive(path, expected, waitMs, beforeBegin);
+  if (!held.ok) return held;
+  let result: Result<T>;
+  try {
+    result = fn();
+  } catch (cause) {
+    result = sqliteError(cause);
   }
-  return result;
+  const released = held.value.release();
+  return released.ok ? result : released;
+}
+
+/**
+ * `exclusiveTransaction` for a holder that waits on other work, such as the redaction runner. The connection stays
+ * open across the waits, so the hold lasts to the end of `fn`.
+ */
+export async function exclusiveTransactionAsync<T>(
+  path: string, expected: BigIntStats, waitMs: number, fn: () => Promise<Result<T>>, beforeBegin?: () => void,
+): Promise<Result<T>> {
+  const held = acquireExclusive(path, expected, waitMs, beforeBegin);
+  if (!held.ok) return held;
+  let result: Result<T>;
+  try {
+    result = await fn();
+  } catch (cause) {
+    result = sqliteError(cause);
+  }
+  const released = held.value.release();
+  return released.ok ? result : released;
 }
 
 export type SqlValue = string | number | bigint | null | Uint8Array;
