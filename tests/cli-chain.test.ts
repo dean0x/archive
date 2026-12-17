@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,7 @@ import { commitPlan } from '../packages/curation/src/shell/store.js';
 import { writeGuarded } from '../packages/curation/src/shell/guarded-file.js';
 import { archive } from '../packages/curation/src/shell/ports.js';
 import { PROJECT_ID, emptyRoot, unwrap } from './helpers/archive-project.js';
-import { useFakeClaude } from './helpers/fake-claude.js';
+import { envWithoutClaude, useFakeClaude } from './helpers/fake-claude.js';
 import { spawnWithStdin } from './helpers/spawn.js';
 import { snapshot } from './helpers/tree-snapshot.js';
 
@@ -112,10 +112,22 @@ function writeIndexFile(root: string): void {
   unwrap(writeGuarded(project, INDEX_FILE, bytes, { archive }));
 }
 
-/** A search path with no `claude` file: an empty folder, then the system folders that hold git. */
-function searchPathWithoutClaude(): string {
-  const empty = realpathSync(mkdtempSync(join(homedir(), 'empty-')));
-  return [empty, '/usr/bin', '/bin'].join(delimiter);
+const holdsGit = (folder: string): boolean => folder !== '' && existsSync(join(folder, 'git'));
+
+/**
+ * The env of this process with no `claude` on the search path and a `git` that works. The folders that hold no `claude`
+ * stay, so the git of the runner stays. If git and `claude` share one folder, that folder goes and a new folder with only
+ * a link to the git takes its place.
+ */
+function envWithoutClaudeKeepingGit(): NodeJS.ProcessEnv {
+  const env = envWithoutClaude();
+  const kept = (env['PATH'] ?? '').split(delimiter);
+  const original = (process.env['PATH'] ?? '').split(delimiter).find(holdsGit);
+  if (kept.some(holdsGit) || original === undefined) return env;
+  const link = realpathSync(mkdtempSync(join(homedir(), 'git-link-')));
+  roots.push(link);
+  symlinkSync(join(original, 'git'), join(link, 'git'));
+  return { ...env, PATH: [...kept, link].join(delimiter) };
 }
 
 // TP-115, TP-133, TP-165
@@ -218,7 +230,7 @@ it('stops init at a refusal of the archive before any curation file, and a later
 // TP-138
 it('stops init at a refusal of the curation install before any hook entry, and a later init completes', () => {
   const root = fresh(true);
-  const refused = run(root, ['init'], { env: { ...process.env, PATH: searchPathWithoutClaude() } });
+  const refused = run(root, ['init'], { env: envWithoutClaudeKeepingGit() });
 
   expect(refused).toMatchObject({ kind: 'failed', status: 1, stdout: '' });
   expect(refused.stderr).toMatch(/^NOT_FOUND: /u);
