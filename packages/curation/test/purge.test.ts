@@ -247,6 +247,84 @@ describe('the delete transaction', () => {
     expect(rows(env, `SELECT skill_path FROM notices`)).toEqual([{ skill_path: '.claude/skills/my-skill/SKILL.md' }]);
   });
 
+  describe('an item whose last copy the purge removes (S-7)', () => {
+    /** The names of the tables that have a row with the text. */
+    function tablesHolding(env: Env, needle: string): readonly string[] {
+      return raw(env, db => db.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+        .all().map(table => String(table.name))
+        .filter(name => JSON.stringify(db.prepare(`SELECT * FROM "${name}"`).all()).includes(needle)));
+    }
+
+    const feedback = (slug: string) => ({
+      itemId: itemId(slug), sessionId: sid(S3), kind: 'applied', citation: null, note: 'note',
+    }) as const;
+
+    /** Item `gamma` has only a graveyard copy that cites S1. Its feedback and operation rows cite S3 and no item. */
+    function graveyardOnly(env: Env): string {
+      commit(env, { items: [put('gamma', MARKER, [S1]), put('keep', KEEP, [S3])] });
+      commit(env, { signals: [feedback('gamma')], ops: [{ op: 'curate', itemId: itemId('gamma') }, { op: 'curate', itemId: itemId('keep') }] });
+      commit(env, { items: [{ kind: 'bury', itemId: itemId('gamma'), reason: 'old' }] });
+      return 'gamma';
+    }
+
+    /** Item `ancient` has only a history copy that cites S1, and its item row is gone. */
+    function historyOnly(env: Env): string {
+      commit(env, { items: [put('ancient', MARKER, [S1]), put('keep', KEEP, [S3])] });
+      commit(env, { items: [put('ancient', MARKER, [S1], { fields: fieldsOf('ancient', MARKER, `Changed ${MARKER}`) })] });
+      commit(env, { signals: [feedback('ancient')], ops: [{ op: 'curate', itemId: itemId('ancient') }, { op: 'curate', itemId: itemId('keep') }] });
+      raw(env, db => { db.prepare('DELETE FROM items WHERE id = ?').run(itemId('ancient')); });
+      return 'ancient';
+    }
+
+    it.each([
+      ['a graveyard copy', graveyardOnly], ['a history copy', historyOnly],
+    ])('leaves no row with the id or a slug word after a purge by session removes %s', (_name, seedGone) => {
+      const env = setup();
+      const slug = seedGone(env);
+      expect(tablesHolding(env, slug)).toEqual(expect.arrayContaining(['ops', 'outbox', 'signal_keys']));
+
+      good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+      expect(tablesHolding(env, slug)).toEqual([]);
+      expect(count(env, 'ops', `item_id = '${itemId('keep')}'`)).toBe(1);
+      expect(count(env, 'outbox', `item_id = '${itemId('keep')}'`)).toBe(0);
+    });
+
+    it.each([
+      ['a graveyard copy', graveyardOnly], ['a history copy', historyOnly],
+    ])('leaves no row with the id or a slug word after an explicit item purge removes %s', (_name, seedGone) => {
+      const env = setup();
+      const slug = seedGone(env);
+
+      good(purgeItems(env.store, envOf(), [itemId(slug)]));
+
+      expect(tablesHolding(env, slug)).toEqual([]);
+      expect(count(env, 'ops', `item_id = '${itemId('keep')}'`)).toBe(1);
+    });
+
+    it('keeps the rows of an item that still has a copy after the purge', () => {
+      const env = setup();
+      raw(env, db => {
+        const twin = itemId('twin');
+        const history = db.prepare(`INSERT INTO history (item_id, version, type, title, line, body, why, saved_ms)
+          VALUES (?, 1, 'lesson', 'T', 'L', 'B', 'W', ?) RETURNING id`).get(twin, T0);
+        db.prepare('INSERT INTO history_sources (history_id, session_id, seq, gone) VALUES (?, ?, 1, 0)')
+          .run(Number(history?.id), sid(S3));
+        const grave = db.prepare(`INSERT INTO graveyard (item_id, type, title, line, body, why, reason, removed_ms)
+          VALUES (?, 'lesson', 'T', 'L', 'B', 'W', '', ?) RETURNING id`).get(twin, T0);
+        db.prepare('INSERT INTO graveyard_sources (graveyard_id, session_id, seq, gone) VALUES (?, ?, 1, 0)')
+          .run(Number(grave?.id), sid(S1));
+        db.prepare(`INSERT INTO ops (at_ms, op, item_id, revision) VALUES (?, 'curate', ?, 1)`).run(T0, twin);
+      });
+
+      good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+      expect(count(env, 'graveyard')).toBe(0);
+      expect(count(env, 'history', `item_id = '${itemId('twin')}'`)).toBe(1);
+      expect(count(env, 'ops', `item_id = '${itemId('twin')}'`)).toBe(1);
+    });
+  });
+
   it('keeps an item that cites no purged session and raises the store revision', () => {
     const env = setup();
     seedWorld(env);

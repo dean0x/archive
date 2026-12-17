@@ -119,18 +119,39 @@ function purgedReference(itemId: string): string {
   return `purged-${createHash('sha256').update(itemId).digest('hex').slice(0, 16)}`;
 }
 
+/** True while an item row, a history version or a graveyard copy still has the id. */
+function holdsCopy(tx: ReadTx, itemId: string): boolean {
+  return tx.get(`SELECT 1 AS held WHERE EXISTS (SELECT 1 FROM items WHERE id = ?)
+    OR EXISTS (SELECT 1 FROM history WHERE item_id = ?) OR EXISTS (SELECT 1 FROM graveyard WHERE item_id = ?)`,
+  itemId, itemId, itemId) !== undefined;
+}
+
 /**
- * Record one text-free purge operation for the item, then remove the item. The operation rows of the item,
- * old and new, keep the purged reference and not the item id. A promoted item keeps a notice: the reference,
- * the skill path and the source ids. The skill file is never touched. An item with only history or graveyard
- * copies records its operation too; a purge that removes nothing rolls back with it.
+ * The one step that clears the rows that a purge would otherwise keep for an item with the raw id. It runs
+ * for every item that the purge touched, by session or by name, after all copies are removed. An item that
+ * still has a copy keeps its rows. Otherwise the operation rows of the item, old and new, keep the purged
+ * reference, and its outbox rows, signal keys and promotion record go. The signals and source links of an
+ * item go with its item row, by cascade.
+ */
+function clearKeptRows(tx: WriteTx, itemId: string): void {
+  if (holdsCopy(tx, itemId)) return;
+  tx.run('UPDATE ops SET item_id = ? WHERE item_id = ?', purgedReference(itemId), itemId);
+  for (const table of ['outbox', 'signal_keys', 'promotion_intents']) {
+    tx.run(`DELETE FROM ${table} WHERE item_id = ?`, itemId);
+  }
+}
+
+/**
+ * Record one text-free purge operation for the item, then remove the item. The operation holds the purged
+ * reference and not the item id. A promoted item keeps a notice: the reference, the skill path and the
+ * source ids. The skill file is never touched. An item with only history or graveyard copies records its
+ * operation too; a purge that removes nothing rolls back with it.
  */
 function noteAndRemoveItem(tx: WriteTx, identity: StoreIdentity, itemId: string, nowMs: number): ShellResult<number> {
   const stored = tx.get('SELECT state FROM items WHERE id = ?', itemId);
   const fromState = stored === undefined ? undefined : ITEM_STATES.find(known => known === stored.state);
   if (stored !== undefined && fromState === undefined) return damaged();
   const reference = purgedReference(itemId);
-  tx.run('UPDATE ops SET item_id = ? WHERE item_id = ?', reference, itemId);
   writeOp(tx, nowMs, identity.revision + 1, { op: 'purge', itemId: reference, fromState });
   if (stored === undefined) return ok(0);
   let notices = 0;
@@ -142,15 +163,20 @@ function noteAndRemoveItem(tx: WriteTx, identity: StoreIdentity, itemId: string,
       reference, skillPathOf(slug), sourceIdsText(sessions.value), nowMs);
     notices = 1;
   }
-  tx.run('DELETE FROM promotion_intents WHERE item_id = ?', itemId);
   tx.run('DELETE FROM items WHERE id = ?', itemId);
   return ok(notices);
+}
+
+/** The copies that one removal took out: how many, and the ids of the items that owned them. */
+interface RemovedCopies {
+  readonly removed: number;
+  readonly itemIds: ReadonlySet<string>;
 }
 
 function removeCopies(
   tx: WriteTx, table: 'history' | 'graveyard', sources: 'history_sources' | 'graveyard_sources',
   sessions: readonly SessionId[], itemIds: readonly string[],
-): ShellResult<number> {
+): ShellResult<RemovedCopies> {
   const ids = new Set<string>();
   const link = table === 'history' ? 'history_id' : 'graveyard_id';
   for (const session of sessions) {
@@ -165,8 +191,16 @@ function removeCopies(
   }
   // The copy owns its source links, so deleting it removes them too.
   let removed = 0;
-  for (const id of ids) removed += tx.run(`DELETE FROM ${table} WHERE id = ?`, Number(id)).changes;
-  return ok(removed);
+  const owners = new Set<string>();
+  for (const id of ids) {
+    const row = tx.get(`SELECT item_id FROM ${table} WHERE id = ?`, Number(id));
+    if (row === undefined) continue;
+    const owner = text(row, 'item_id');
+    if (owner === undefined) return damaged();
+    owners.add(owner);
+    removed += tx.run(`DELETE FROM ${table} WHERE id = ?`, Number(id)).changes;
+  }
+  return ok({ removed, itemIds: owners });
 }
 
 /** Clear a token and every other token whose sessions are all in the purged set: their goal is met. */
@@ -187,7 +221,9 @@ function clearPending(tx: WriteTx, token: string, purged: ReadonlySet<string>): 
 /**
  * The body of the delete transaction: every item that cites a session, every history version and graveyard
  * entry of those items or of those sessions, the outbox rows, signal records, session positions and parked
- * batches of the sessions. Purge debt is set in the same transaction. The caller holds the writer transaction.
+ * batches of the sessions. An item with no copy left, however the purge reached it, also loses its outbox rows,
+ * signal keys and promotion record, and its operation rows keep a purged reference. Purge debt is set in the
+ * same transaction. The caller holds the writer transaction.
  */
 export function purgeCopies(
   tx: WriteTx, identity: StoreIdentity, scope: { readonly sessions: readonly SessionId[]; readonly itemIds: readonly string[] },
@@ -211,13 +247,13 @@ export function purgeCopies(
     if (!noted.ok) return noted;
     notices += noted.value;
     items += had ? 1 : 0;
-    tx.run('DELETE FROM outbox WHERE item_id = ?', id);
-    tx.run('DELETE FROM signal_keys WHERE item_id = ?', id);
   }
   const history = removeCopies(tx, 'history', 'history_sources', scope.sessions, ids.value);
   if (!history.ok) return history;
   const graveyard = removeCopies(tx, 'graveyard', 'graveyard_sources', scope.sessions, ids.value);
   if (!graveyard.ok) return graveyard;
+  // An item that a session purge reaches only through a copy has no item row, so it is not in `ids`.
+  for (const id of new Set([...ids.value, ...history.value.itemIds, ...graveyard.value.itemIds])) clearKeptRows(tx, id);
   for (const session of scope.sessions) {
     tx.run('DELETE FROM outbox WHERE session_id = ?', session);
     tx.run('DELETE FROM signal_keys WHERE session_id = ?', session);
@@ -230,7 +266,7 @@ export function purgeCopies(
     if (!cleared.ok) return cleared;
   }
   tx.run('UPDATE identity SET debt = 1 WHERE id = 1');
-  return ok(Object.freeze({ items, history: history.value, graveyard: graveyard.value, notices }));
+  return ok(Object.freeze({ items, history: history.value.removed, graveyard: graveyard.value.removed, notices }));
 }
 
 /**
