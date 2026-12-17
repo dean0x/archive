@@ -18,8 +18,9 @@ afterEach(() => rmSync(p.root, { recursive: true }));
 const SHA = 'a1b2c3d'.padEnd(40, '4');
 const SESSION_PREFIX = SESSION.slice(0, 8);
 const indexFile = () => join(p.root, archivePath('index-0.db'));
-const headers = (text: string) => text.split('\n').filter(line => /^\[.*\|.*\]$/u.test(line));
-const bodies = (text: string) => [...text.matchAll(/<recalled-text>\n([\s\S]*?)\n<\/recalled-text>/gu)].map(match => match[1] ?? '');
+const headers = (text: string) => text.split('\n').filter(line => line.startsWith('[') && line.endsWith(']') && line.slice(1, -1).includes('|'));
+const bodies = (text: string) => text.split('<recalled-text>\n').slice(1)
+  .flatMap(part => (part.includes('\n</recalled-text>') ? [part.slice(0, part.indexOf('\n</recalled-text>'))] : []));
 const forget = (id: string, n = 1) => unwrap(appendFixtureTombstone(p, { n, session_id: id, deleted_at: '2026-12-15T00:00:00Z', reason: 'forget' }));
 
 it('finds an indexed event and prints its header line and its body inside the envelope', () => {
