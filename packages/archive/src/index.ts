@@ -20,7 +20,7 @@ export { preflightInit } from './install/preflight.js';
 export type { InitPlan } from './install/preflight.js';
 export { settingsFile } from './install/settings-file.js';
 export { logHookError } from './errlog.js';
-export { searchRecall, showRecall } from './lookup.js';
+export { runMcpServer, searchRecall, showRecall } from './lookup.js';
 export { appendFeedback } from './store/feedback.js';
 
 export function checkClaudeDir(root: string): Result<void> {
