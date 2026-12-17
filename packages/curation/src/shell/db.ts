@@ -194,9 +194,17 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   created_ms INTEGER NOT NULL CHECK (created_ms >= 0),
   attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0)
 ) STRICT`,
+  // One row for each checkout whose devflow config the switch changed or is about to change. The row holds the
+  // device and inode of the checkout folder and of its .devflow folder. The config pair is the file that the next
+  // step expects: the prior file while the state is intent, the file that the switch wrote once it is applied.
+  // A finished restore deletes the row.
   `CREATE TABLE devflow_undo (
-  root TEXT PRIMARY KEY NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('intent', 'applied', 'restored')),
+  root TEXT PRIMARY KEY NOT NULL CHECK (length(root) BETWEEN 1 AND 4096),
+  state TEXT NOT NULL CHECK (state IN ('intent', 'applied')),
+  root_dev TEXT NOT NULL,
+  root_ino TEXT NOT NULL,
+  dir_dev TEXT NOT NULL,
+  dir_ino TEXT NOT NULL,
   config_dev TEXT,
   config_ino TEXT,
   config_created INTEGER NOT NULL DEFAULT 0 CHECK (config_created IN (0, 1)),
