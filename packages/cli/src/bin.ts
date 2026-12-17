@@ -53,6 +53,18 @@ if (command === 'init' || command === 'uninstall' || command === 'doctor') {
     process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
     process.exitCode = 1;
   }
+} else if (command === 'mcp') {
+  // Claude Code starts the server and talks to it over stdin and stdout. Its module loads here, so a hook process never
+  // loads the MCP code. A refusal goes to stderr only: stdout carries protocol messages and nothing else.
+  try {
+    const { runMcpCommand } = await import('./commands/mcp.js');
+    const outcome = await runMcpCommand(process.argv.slice(3), { env: process.env, input: process.stdin, output: process.stdout });
+    write(process.stderr, outcome.stderr);
+    process.exitCode = outcome.exitCode;
+  } catch {
+    process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
+    process.exitCode = 1;
+  }
 } else if (command === NAMES.captureWorkerCommand && event === undefined) {
   // The worker is a detached process with no terminal. It never prints and it always exits zero.
   try {
