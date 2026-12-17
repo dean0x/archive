@@ -16,7 +16,7 @@ import type { DisablePlan, RestorePlan } from '../src/core/devflow-config.js';
 import { closeStore, createStore } from '../src/shell/db.js';
 import { MANUAL_DISABLE, MAX_UNDO_ROWS, disableDevflow, restoreDevflow } from '../src/shell/devflow-switch.js';
 import type { Refusal, SwitchEnv } from '../src/shell/devflow-switch.js';
-import { git } from '../src/shell/git.js';
+import { GIT_TIMEOUT_MS, git } from '../src/shell/git.js';
 import type { GitPort } from '../src/shell/git.js';
 import { archive } from '../src/shell/ports.js';
 import type { StagePort } from '../src/shell/ports.js';
@@ -351,9 +351,9 @@ function foreignOwner(): GitPort {
   let foreign = false;
   vi.spyOn(process, 'getuid').mockImplementation(() => (foreign ? real + 1 : real));
   return {
-    checkout: cwd => {
+    checkout: (cwd, timeoutMs) => {
       foreign = true;
-      return git.checkout(cwd);
+      return git.checkout(cwd, timeoutMs);
     },
     isTracked: git.isTracked,
   };
@@ -364,6 +364,42 @@ describe('shell', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     syncBuiltinESMExports();
+  });
+
+  describe('the git port waits for the time that its caller gives', () => {
+    test('the switch asks git with the one-second wait of a caller outside a hook', () => {
+      const env = setup();
+      seedDevflow(env.root, BASE);
+      const waits: number[] = [];
+      const watched: GitPort = {
+        checkout: (cwd, timeoutMs) => {
+          waits.push(timeoutMs);
+          return git.checkout(cwd, timeoutMs);
+        },
+        isTracked: (root, rel, timeoutMs) => {
+          waits.push(timeoutMs);
+          return git.isTracked(root, rel, timeoutMs);
+        },
+      };
+
+      expect(good(disableDevflow(env.project, env.root, envOf({ git: watched }))).kind).toBe('disabled');
+
+      expect(GIT_TIMEOUT_MS).toBe(1_000);
+      expect(waits).toHaveLength(4);
+      expect(new Set(waits)).toEqual(new Set([GIT_TIMEOUT_MS]));
+    });
+
+    test('a wait that is spent or not a finite number starts no git process and refuses', () => {
+      const env = setup();
+      seedDevflow(env.root, BASE);
+      expect(git.checkout(env.root, GIT_TIMEOUT_MS).ok).toBe(true);
+      expect(git.isTracked(env.root, '.devflow/config.json', GIT_TIMEOUT_MS)).toEqual(ok(false));
+      for (const wait of [0, 0.5, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+        expect(git.checkout(env.root, wait), `checkout ${wait}`).toMatchObject({ ok: false, error: { code: 'NOT_A_PROJECT' } });
+        expect(git.isTracked(env.root, '.devflow/config.json', wait), `tracked ${wait}`)
+          .toMatchObject({ ok: false, error: { code: 'IO_ERROR' } });
+      }
+    });
   });
 
   // TP-139
@@ -377,13 +413,13 @@ describe('shell', () => {
         if (args[0] === path) events.push('open-config');
       });
       const watched: GitPort = {
-        checkout: cwd => {
+        checkout: (cwd, timeoutMs) => {
           events.push('git-checkout');
-          return git.checkout(cwd);
+          return git.checkout(cwd, timeoutMs);
         },
-        isTracked: (root, rel) => {
+        isTracked: (root, rel, timeoutMs) => {
           events.push('git-tracked');
-          return git.isTracked(root, rel);
+          return git.isTracked(root, rel, timeoutMs);
         },
       };
 
@@ -923,10 +959,10 @@ describe('shell', () => {
       let tracked = 0;
       const racing: GitPort = {
         checkout: git.checkout,
-        isTracked: (root, rel) => {
+        isTracked: (root, rel, timeoutMs) => {
           tracked += 1;
           if (tracked === 2) writeFileSync(path, edited);
-          return git.isTracked(root, rel);
+          return git.isTracked(root, rel, timeoutMs);
         },
       };
 
@@ -943,10 +979,10 @@ describe('shell', () => {
       const path = seedDevflow(env.root, BASE);
       let checkouts = 0;
       const racing: GitPort = {
-        checkout: cwd => {
+        checkout: (cwd, timeoutMs) => {
           checkouts += 1;
           if (checkouts === 2) replaceWithCopy(path);
-          return git.checkout(cwd);
+          return git.checkout(cwd, timeoutMs);
         },
         isTracked: git.isTracked,
       };

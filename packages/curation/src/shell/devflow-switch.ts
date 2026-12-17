@@ -11,6 +11,7 @@ import {
   createUserFile, inspectUserChain, readUserFile, removeUserFile, replaceUserFile, syncDirectory,
 } from './fsguard.js';
 import type { ChainPart } from './fsguard.js';
+import { GIT_TIMEOUT_MS } from './git.js';
 import type { GitPort } from './git.js';
 import { withStore } from './purge.js';
 import type { PurgeEnv } from './purge-tx.js';
@@ -81,7 +82,7 @@ type GitEnv = Pick<SwitchEnv, 'git'>;
 function verifyCheckout(
   p: ProjectRef, cwd: string, env: GitEnv,
 ): { readonly root: string } | { readonly reason: Refusal } {
-  const located = env.git.checkout(cwd);
+  const located = env.git.checkout(cwd, GIT_TIMEOUT_MS);
   if (!located.ok || located.value.commonDir !== join(p.root, NAMES.gitDir)) return { reason: 'not-in-project' };
   return { root: located.value.root };
 }
@@ -98,7 +99,7 @@ function inspectFolders(root: string, env: GitEnv): Inspection {
   const [top, dir, config] = chain.value;
   if (top === undefined) return { reason: 'unsafe-path' };
   if (dir === undefined) return { seen: { root: top, dir, config: undefined } };
-  const tracked = env.git.isTracked(root, CONFIG_REL);
+  const tracked = env.git.isTracked(root, CONFIG_REL, GIT_TIMEOUT_MS);
   if (!tracked.ok) return { reason: 'unsafe-path' };
   if (tracked.value) return { reason: 'tracked' };
   if (config === undefined) return { seen: { root: top, dir, config: undefined } };
