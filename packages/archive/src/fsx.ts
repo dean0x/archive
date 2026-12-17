@@ -150,6 +150,17 @@ export function readPrivate(path: string, maxBytes: number): Result<Buffer> {
   });
 }
 
+/** Read at most `maxBytes` from the start of a private file. A shorter file gives all its bytes. */
+export function readPrivateHead(path: string, maxBytes: number): Result<Buffer> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > BLOCK_BYTES) return err('BAD_INPUT');
+  return withPrivateHandle(path, 'read', (fd, stat) => {
+    const length = Number(stat.size < BigInt(maxBytes) ? stat.size : BigInt(maxBytes));
+    const bytes = Buffer.alloc(length);
+    if (readSync(fd, bytes, 0, length, 0) !== length) return err('CONCURRENT_CHANGE');
+    return ok(bytes);
+  });
+}
+
 /**
  * Open a user-owned source file for reading: a regular file with one link, owned by this user, never a link.
  * Claude Code owns the file, so its mode is not held to 0600. A missing file gives `NOT_FOUND`.
@@ -390,6 +401,25 @@ export function syncDirectory(path: string): Result<void> {
   } finally {
     try { closeSync(fd); } catch { /* The sync result stands. */ }
   }
+}
+
+/**
+ * Move a private file to a name in the same folder, then flush the folder. The name may be absent or a private file,
+ * which the move replaces. The caller guards both paths.
+ */
+export function renamePrivate(from: string, to: string): Result<void> {
+  if (dirname(from) !== dirname(to)) return err('BAD_INPUT');
+  const source = inspectPrivate(from, 'file');
+  if (!source.ok) return source;
+  if (source.value === undefined) return err('NOT_FOUND');
+  const target = inspectPrivate(to, 'file');
+  if (!target.ok) return target;
+  try {
+    renameSync(from, to);
+  } catch {
+    return err('IO_ERROR');
+  }
+  return syncDirectory(dirname(to));
 }
 
 /** Remove an empty private folder. A missing folder is ok; a link or a foreign folder is refused. */

@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { err, NAMES, ok, parseStagingName } from '@internal/contract';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
-  appendPrivate, atomicWrite, createPrivate, createPrivateAsync, makePrivateDir, openFileDescriptors, pidAlive, readPrivate, stagingName,
+  appendPrivate, atomicWrite, createPrivate, createPrivateAsync, makePrivateDir, openFileDescriptors, pidAlive, readPrivate,
+  readPrivateHead, renamePrivate, stagingName,
   truncateToLastNewline,
 } from '../src/fsx.js';
 
@@ -161,4 +162,38 @@ it('fails closed on an unsupported platform without listing anything', () => {
     if (original !== undefined) Object.defineProperty(process, 'platform', original);
   }
   expect(list).not.toHaveBeenCalled();
+});
+
+it('reads only the head of a private file and refuses a link', () => {
+  const file = join(root, NAMES.state);
+  expect(createPrivate(file, 'abcdefghij')).toEqual(ok(undefined));
+  expect(readPrivateHead(file, 4)).toEqual(ok(Buffer.from('abcd')));
+  expect(readPrivateHead(file, 64)).toEqual(ok(Buffer.from('abcdefghij')));
+  expect(readPrivateHead(file, 0)).toEqual(err('BAD_INPUT'));
+  const link = join(root, NAMES.tombstones);
+  symlinkSync(file, link);
+  expect(readPrivateHead(link, 4)).toEqual(err('UNTRUSTED_FILE'));
+});
+
+it('moves a private file over a private file or an absent name, and refuses anything else', () => {
+  const from = join(root, 'from');
+  const to = join(root, 'to');
+  expect(createPrivate(from, 'new')).toEqual(ok(undefined));
+  expect(createPrivate(to, 'old')).toEqual(ok(undefined));
+  expect(renamePrivate(from, to)).toEqual(ok(undefined));
+  expect(existsSync(from)).toBe(false);
+  expect(readFileSync(to, 'utf8')).toBe('new');
+  expect(renamePrivate(from, join(root, 'other'))).toEqual(err('NOT_FOUND'));
+
+  const link = join(root, 'link');
+  const target = join(root, 'target');
+  expect(createPrivate(target, 'kept')).toEqual(ok(undefined));
+  symlinkSync(target, link);
+  expect(createPrivate(from, 'again')).toEqual(ok(undefined));
+  expect(renamePrivate(from, link)).toEqual(err('UNTRUSTED_FILE'));
+  expect(readFileSync(target, 'utf8')).toBe('kept');
+  expect(readFileSync(from, 'utf8')).toBe('again');
+
+  mkdirSync(join(root, 'sub'), { mode: 0o700 });
+  expect(renamePrivate(from, join(root, 'sub', 'to'))).toEqual(err('BAD_INPUT'));
 });

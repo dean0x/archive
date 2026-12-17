@@ -1,13 +1,16 @@
 import { DatabaseSync } from 'node:sqlite';
+import type { StatementSync } from 'node:sqlite';
 import type { BigIntStats } from 'node:fs';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { descriptorStat, inspectPrivate, openFileDescriptors, sameFile } from './fsx.js';
+import { descriptorStat, inspectPrivate, openFileDescriptors, readPrivateHead, sameFile } from './fsx.js';
 
 function sqliteError(cause: unknown): Result<never> {
   if (typeof cause === 'object' && cause !== null && 'errcode' in cause && typeof cause.errcode === 'number') {
     const primary = cause.errcode & 0xff;
-    if (primary === 5 || primary === 6) return err('LOCK_BUSY');
+    // A read-only connection cannot roll back the hot journal that a killed writer left. The next write open does it,
+    // so the caller tries again later.
+    if (primary === 5 || primary === 6 || primary === 8) return err('LOCK_BUSY');
   }
   return err('IO_ERROR');
 }
@@ -91,4 +94,130 @@ export function exclusiveTransaction<T>(
     }
   }
   return result;
+}
+
+export type SqlValue = string | number | bigint | null | Uint8Array;
+export type SqlRow = Readonly<Record<string, SqlValue>>;
+
+export interface Statement {
+  /** The number of rows that the statement changed. */
+  run(...params: readonly SqlValue[]): Result<number>;
+  all(...params: readonly SqlValue[]): Result<readonly SqlRow[]>;
+  get(...params: readonly SqlValue[]): Result<SqlRow | undefined>;
+}
+
+export interface Database {
+  exec(sql: string): Result<void>;
+  prepare(sql: string): Result<Statement>;
+  /** A write transaction commits if `fn` is ok and rolls back if not. A read transaction always rolls back. */
+  transaction<T>(mode: 'read' | 'write', fn: () => Result<T>): Result<T>;
+  close(): Result<void>;
+}
+
+export interface OpenOptions {
+  readonly readOnly: boolean;
+  /** The SQLite busy timeout in milliseconds. A wait that runs out gives `LOCK_BUSY`. */
+  readonly waitMs: number;
+}
+
+const SQLITE_MAGIC = Buffer.from('SQLite format 3\0');
+const HEADER_BYTES = 20;
+
+function attempt<T>(run: () => Result<T>): Result<T> {
+  try {
+    return run();
+  } catch (cause) {
+    return sqliteError(cause);
+  }
+}
+
+function wrapStatement(statement: StatementSync): Statement {
+  return {
+    run: (...params) => attempt(() => ok(Number(statement.run(...params).changes))),
+    all: (...params) => attempt(() => ok(statement.all(...params))),
+    get: (...params) => attempt(() => ok(statement.get(...params))),
+  };
+}
+
+function runTransaction<T>(db: DatabaseSync, mode: 'read' | 'write', fn: () => Result<T>): Result<T> {
+  let result: Result<T> = err('INTERNAL');
+  let begun = false;
+  try {
+    db.exec(mode === 'write' ? 'BEGIN IMMEDIATE' : 'BEGIN');
+    begun = true;
+    result = fn();
+    if (mode === 'write' && result.ok) {
+      db.exec('COMMIT');
+      begun = false;
+    }
+  } catch (cause) {
+    result = sqliteError(cause);
+  } finally {
+    try {
+      if (begun) db.exec('ROLLBACK');
+    } catch {
+      result = err('IO_ERROR');
+    }
+  }
+  return result;
+}
+
+function wrapDatabase(db: DatabaseSync): Database {
+  return {
+    exec: sql => attempt(() => { db.exec(sql); return ok(undefined); }),
+    prepare: sql => attempt(() => ok(wrapStatement(db.prepare(sql)))),
+    transaction: (mode, fn) => runTransaction(db, mode, fn),
+    close: () => attempt(() => { db.close(); return ok(undefined); }),
+  };
+}
+
+/**
+ * A database file keeps its journal mode in its header. A file in write-ahead log mode would make SQLite create
+ * `-wal` and `-shm` files at the first read, so the header is checked before the open.
+ */
+function rollbackJournalOnly(path: string): Result<void> {
+  const head = readPrivateHead(path, HEADER_BYTES);
+  if (!head.ok) return head;
+  if (head.value.length === 0) return ok(undefined);
+  if (head.value.length < HEADER_BYTES || !head.value.subarray(0, SQLITE_MAGIC.length).equals(SQLITE_MAGIC)) return err('IO_ERROR');
+  return head.value[18] === 1 && head.value[19] === 1 ? ok(undefined) : err('UNTRUSTED_FILE');
+}
+
+function checkOpened(
+  db: DatabaseSync, path: string, before: ReadonlyMap<number, BigIntStats>, expected: BigIntStats, options: OpenOptions,
+): Result<void> {
+  const fd = connectionDescriptor(before, expected);
+  if (!fd.ok) return err('UNTRUSTED_FILE');
+  const opened = descriptorStat(fd.value);
+  const current = inspectPrivate(path, 'file');
+  if (!opened.ok || !current.ok || !sameFile(opened.value, current.value).value) return err('UNTRUSTED_FILE');
+  return attempt(() => {
+    // Views and triggers of a foreign schema may not call unsafe functions.
+    db.exec('PRAGMA trusted_schema = OFF');
+    if (options.readOnly) db.exec('PRAGMA query_only = ON');
+    return db.prepare('PRAGMA journal_mode').get()?.journal_mode === 'delete' ? ok(undefined) : err('UNTRUSTED_FILE');
+  });
+}
+
+/**
+ * Open a data file. The caller passes the checked stat of the file (`inspectPrivate`) and guards its sidecar names.
+ * The open fails closed if the descriptor of the connection is not that file, or if the file is not in rollback
+ * journal mode.
+ */
+export function openDatabase(path: string, expected: BigIntStats, options: OpenOptions): Result<Database> {
+  const header = rollbackJournalOnly(path);
+  if (!header.ok) return header;
+  const before = openFileDescriptors();
+  if (!before.ok) return before;
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(path, { timeout: options.waitMs, readOnly: options.readOnly, allowExtension: false });
+  } catch (cause) {
+    const gone = inspectPrivate(path, 'file');
+    return gone.ok && gone.value === undefined ? err('NOT_FOUND') : sqliteError(cause);
+  }
+  const checked = checkOpened(db, path, before.value, expected, options);
+  if (checked.ok) return ok(wrapDatabase(db));
+  try { db.close(); } catch { /* The result of the check stands. */ }
+  return checked;
 }
