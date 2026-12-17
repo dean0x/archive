@@ -27,8 +27,9 @@ export interface MatchResult {
 }
 
 // Under Vitest this module runs from its `.ts` source and Node strips the types of the worker file.
-// After the build both files are `.js`. The worker file has no import of a local module.
-const WORKER_FILE = import.meta.url.endsWith('.ts') ? './match-worker.ts' : './match-worker.js';
+// After the build both files are `.js`. The worker file has no import of a local module. Its name differs from the
+// archive match worker, because the cli bundle puts both workers in the folder of its chunks.
+const WORKER_FILE = import.meta.url.endsWith('.ts') ? './curation-match-worker.ts' : './curation-match-worker.js';
 const DEFAULT_WORKER = new URL(WORKER_FILE, import.meta.url);
 const WORKER_LIMITS = Object.freeze({ maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16, stackSizeMb: 4 });
 const PAGE_ROWS = 100;

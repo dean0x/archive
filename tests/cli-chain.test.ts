@@ -4,10 +4,14 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { checkActiveProject } from '@internal/archive';
-import { HOOK_EVENTS, NAMES } from '@internal/contract';
+import { HOOK_EVENTS, NAMES, parseSessionId } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { INDEX_FILE, encodeIndexFile } from '../packages/curation/src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../packages/curation/src/core/render.js';
+import type { ShellResult } from '../packages/curation/src/core/errors.js';
+import { parseItemId } from '../packages/curation/src/core/schema.js';
+import { closeStore, openStore } from '../packages/curation/src/shell/db.js';
+import { commitPlan } from '../packages/curation/src/shell/store.js';
 import { writeGuarded } from '../packages/curation/src/shell/guarded-file.js';
 import { archive } from '../packages/curation/src/shell/ports.js';
 import { PROJECT_ID, emptyRoot, unwrap } from './helpers/archive-project.js';
@@ -229,3 +233,35 @@ it('stops init at a refusal of the curation install before any hook entry, and a
   expect(existsSync(curationPath(root, 'curation.db'))).toBe(true);
   expect(run(root, ['init'])).toMatchObject({ kind: 'clean', stdout: 'already initialized\n' });
 });
+
+// The cli bundle puts the archive match worker and the curation match worker in one folder. The curation scan must start
+// its own worker: the archive worker has another protocol, so with it each scan of curation ends as not complete.
+it('finds a curation item with forget --match through the bin, and the scan is complete', () => {
+  const root = fresh(true);
+  expect(run(root, ['init'])).toMatchObject({ kind: 'clean', status: 0, stdout: 'initialized\n', stderr: '' });
+  const marker = ['zq', 'match', 'marker', '41c7'].join('-');
+  const id = shellValue(parseItemId('match-item-abc123'));
+  const session = unwrap(parseSessionId(PROJECT_ID));
+  const project = unwrap(checkActiveProject(root));
+  const deadline = { remainingMs: () => 2_000 };
+  const store = shellValue(openStore(project, { deadline, archive }));
+  try {
+    const item = {
+      id, state: 'candidate' as const, pinned: false, createdAtMs: 1, activeSinceMs: 1, sources: [{ sessionId: session, gone: false }],
+      fields: { type: 'lesson' as const, title: 'Title', line: 'Line.', body: `Body ${marker}.`, why: 'Why.' },
+    };
+    shellValue(commitPlan(store, { nowMs: 10, guard: { generation: 1 }, items: [{ kind: 'put', item, evidence: [{ sessionId: session, seq: 1 }] }] }, deadline));
+  } finally {
+    closeStore(store);
+  }
+
+  const found = run(root, ['forget', '--match', marker]);
+  expect(found).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+  expect(found.stdout.split('\n')).toContain(`item ${id}`);
+}, 30_000);
+
+/** The value of a curation result. A refusal fails the test with its code. */
+function shellValue<T>(result: ShellResult<T>): T {
+  if (!result.ok) throw new Error(result.error.code);
+  return result.value;
+}

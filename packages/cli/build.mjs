@@ -13,6 +13,7 @@ const result = await build({
     bin: 'src/bin.ts',
     'worker-entry': '../archive/src/redact/worker-entry.ts',
     'match-worker': '../archive/src/match-worker.ts',
+    'curation-match-worker': '../curation/src/shell/curation-match-worker.ts',
   },
   // Keep all chunks beside the worker entries so the runner and the match run can use an absolute file URL.
   outdir: 'dist',
