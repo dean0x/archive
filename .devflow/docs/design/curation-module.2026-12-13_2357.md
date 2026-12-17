@@ -9,7 +9,7 @@ created: 2026-12-13T23:57:00
 execution-strategy: SEQUENTIAL_CODE_AGENTS
 context-risk: HIGH
 ---
-Status APPROVED: the founder approved this plan on 2026-12-14 (board drag, relayed by the Orchestrator).
+Status APPROVED: the maintainer approved this plan on 2026-12-14. Public cleanup (2026-12-17): local paths and internal process names are removed from this text. The sha256 values in the amendments refer to the text before that cleanup.
 
 ## Acceptance Criteria
 
@@ -191,7 +191,7 @@ All paths below are under `packages/curation/` unless they start with `packages/
 - **Callers and consumers to update:** CLI `init`, `uninstall`, `doctor`, `hook <event>`, `curation <sub>` and forget. Wait for archive PR 1 (foundation) merge. Wait for archive PR 3 for real forget and purge command dispatch and production activation.
 - **Must:** Register all curation commands, hook handlers, forget participant and purge participant only in PR 2. Use the registry slots and types from archive PR 1. The CLI runs archive handlers before curation, joins planned contexts in one stdout write and sets umask before curation opens. Keep curation context within 4,400 characters of the 10,000-character hook cap. Settings writes go only through the archive helper.
 - **Must:** Require archive preflight, archive install, then curation install. For uninstall, disable curation and restore safe switch changes. For purge, call the curation purge participant before archive removes `.memory/`, and stop on participant failure. Confirm actual registry signatures, all four checks, absent-file rules and safe archive reactivation with the archive owner before activation. Do not claim end-to-end forget or purge support until archive PR 3 calls the participants and the real CLI tests pass.
-- **Must:** Obtain founder approval for the Gate 1 changes to editable item files and `item_loaded` before release. Run real CLI subprocess integration on temporary git projects and repeat the installed CLI feasibility tests. Document commands, main-thread scope, freshness, devflow fallback, purge debt, measured whole-hook latency and token estimates.
+- **Must:** Obtain maintainer approval for the Gate 1 changes to editable item files and `item_loaded` before release. Run real CLI subprocess integration on temporary git projects and repeat the installed CLI feasibility tests. Document commands, main-thread scope, freshness, devflow fallback, purge debt, measured whole-hook latency and token estimates.
 - **Rung:** Reuse the CLI registry and minimum new code.
 
 ### Token cost
@@ -209,13 +209,13 @@ Size forecast: files 50-56, added 6900-10200, removed 0-40, commits 15-19
 
 ## Patterns to Follow
 
-- Use additive, idempotent settings composition, owned by the archive CLI, rather than a second settings writer. The existing devflow pattern is in `/Users/dean/Sandbox/devflow/src/targets/claude-code/post-install.ts:1076` and its settings template is at `/Users/dean/Sandbox/devflow/src/targets/claude-code/templates/settings.json:6`.
-- Treat a project checkout separately from its shared git root. The existing root resolution starts at `/Users/dean/Sandbox/devflow/src/assets/scripts/resolve-root.cjs:13`; the checkout-local curation key is read at `/Users/dean/Sandbox/devflow/src/assets/scripts/hooks/session-start-context:117` and `/Users/dean/Sandbox/devflow/src/assets/scripts/hooks/session-start-context:262`.
-- Preserve shared capture hooks when devflow curation is disabled. Shared queue behavior is at `/Users/dean/Sandbox/devflow/src/assets/scripts/hooks/queue-append:2` and the switch implementation starts at `/Users/dean/Sandbox/devflow/src/targets/claude-code/curation-install.ts:2`.
-- Use owner tokens, heartbeats and stale takeover rather than an unowned worker claim. The existing claim pattern is at `/Users/dean/Sandbox/devflow/src/assets/scripts/hooks/lib/curation-store.cjs:1622`.
-- Keep the loaded index small and factual. Existing context and decision-load entry points are at `/Users/dean/Sandbox/devflow/src/assets/scripts/hooks/session-start-context:254` and `/Users/dean/Sandbox/devflow/src/assets/commands/_partials/_decisions.mds:44`; the new implementation must not depend on a model directive to start work.
-- Use temporary project trees, fake clocks, fake HOME and hook subprocesses. Examples are at `/Users/dean/Sandbox/devflow/tests/decisions/curation-fixtures.ts:54`, `/Users/dean/Sandbox/devflow/tests/capture-hooks.test.ts:35` and `/Users/dean/Sandbox/devflow/tests/queue-append.test.ts:35`.
-- Use two distinct sessions for automatic admission and explicit retention bounds. Related prior patterns are at `/Users/dean/Sandbox/self/templates/agents/self-learning.md:39` and `/Users/dean/Sandbox/self/templates/agents/self-improvement.md:28`. The requirements in this plan, not those examples, set the actual thresholds.
+- Use additive, idempotent settings composition, owned by the archive CLI, rather than a second settings writer. The existing devflow pattern is in `devflow/src/targets/claude-code/post-install.ts:1076` and its settings template is at `devflow/src/targets/claude-code/templates/settings.json:6`.
+- Treat a project checkout separately from its shared git root. The existing root resolution starts at `devflow/src/assets/scripts/resolve-root.cjs:13`; the checkout-local curation key is read at `devflow/src/assets/scripts/hooks/session-start-context:117` and `devflow/src/assets/scripts/hooks/session-start-context:262`.
+- Preserve shared capture hooks when devflow curation is disabled. Shared queue behavior is at `devflow/src/assets/scripts/hooks/queue-append:2` and the switch implementation starts at `devflow/src/targets/claude-code/curation-install.ts:2`.
+- Use owner tokens, heartbeats and stale takeover rather than an unowned worker claim. The existing claim pattern is at `devflow/src/assets/scripts/hooks/lib/curation-store.cjs:1622`.
+- Keep the loaded index small and factual. Existing context and decision-load entry points are at `devflow/src/assets/scripts/hooks/session-start-context:254` and `devflow/src/assets/commands/_partials/_decisions.mds:44`; the new implementation must not depend on a model directive to start work.
+- Use temporary project trees, fake clocks, fake HOME and hook subprocesses. Examples are at `devflow/tests/decisions/curation-fixtures.ts:54`, `devflow/tests/capture-hooks.test.ts:35` and `devflow/tests/queue-append.test.ts:35`.
+- Use two distinct sessions for automatic admission and explicit retention bounds. The requirements in this plan set the actual thresholds.
 
 ## Known limits and deferrals
 
@@ -234,7 +234,7 @@ Size forecast: files 50-56, added 6900-10200, removed 0-40, commits 15-19
 
 ### Accepted limits and release dependencies
 
-- Gate 1 described editable item files and `item_loaded`; this design instead uses database-only item changes and no load receipt. The founder must approve both scope changes before release.
+- Gate 1 described editable item files and `item_loaded`; this design instead uses database-only item changes and no load receipt. The maintainer must approve both scope changes before release.
 - Feedback is at least once: the archive has no idempotency key, so a crash after acknowledgement and before outbox deletion can repeat a signal. Durable signal keys prevent duplicate local enqueue, not that acknowledgement gap.
 - Non-git folders have no curation in v1: `NO_ANCHOR` fails closed. Doctor explains the restriction. Safe archive reactivation still requires archive-owner confirmation.
 - A first-create crash can leave an empty store that cannot be proven to belong to this install. Refuse it unchanged rather than adopt an unknown file.
@@ -255,7 +255,7 @@ Size forecast: files 50-56, added 6900-10200, removed 0-40, commits 15-19
 - Archive PR 1 supplies the participant types and registry slots; archive PR 3 supplies the forget and uninstall purge commands that invoke them. Curation PR 2 can register after archive PR 1, but production activation and the real end-to-end forget and purge test wait for archive PR 3.
 - Installed CLI flag support, isolation, error shapes and cold SQLite behavior require the first and release probes. Failure blocks activation until the design is corrected.
 
-### Founder choices
+### Maintainer choices
 
 - **FC-1 — Approval gate:** Recommend automatic activation after two sessions with a bound main-user citation; assistant-only candidates wait for optional user `accept`. The alternative is a required user approval gate for every item.
 - **FC-2 — Devflow switch:** Recommend a guarded per-checkout automatic off switch with safe restore; the alternative is to print the manual disable command only.
@@ -266,7 +266,7 @@ Size forecast: files 50-56, added 6900-10200, removed 0-40, commits 15-19
 
 ### Gate 2
 
-The design review ran three rounds (plan, revision 1, revision 2); the revise budget of 2 is used; the last review was BLOCKING with 5 critical and 5 high findings, all folded into Must lines above; the founder decides Accept or Restart at plan approval.
+The design review ran three rounds (plan, revision 1, revision 2); the revise budget of 2 is used; the last review was BLOCKING with 5 critical and 5 high findings, all folded into Must lines above; the maintainer decides Accept or Restart at plan approval.
 
 ## PR Description Guidance
 
@@ -473,9 +473,9 @@ None yet; issue pending.
 - [ ] TP-170 (AC-18) Cheapest passing model finds known lessons and abstains on noise in the fixture set — method:manual [files: packages/curation/tests/fixtures/lessons/known-lessons.json]
 - [ ] TP-171 (AC-18) Installed CLI sign-out, usage-limit and filter-refusal shapes map to safe codes — method:manual
 
-## Amendment D-563 (2026-12-14)
+## Amendment L-1: lesson quality (2026-12-14)
 
-The founder approved this amendment on 2026-12-14 (card D-563, answer A, relayed by the Orchestrator). The plan text above is unchanged; its sha256 before this amendment starts with b8850cc9. Research: `/Users/dean/Sandbox/.devflow/docs/lanes/memory-curation/research-lesson-quality-2026-12-14.md`.
+The maintainer approved this amendment on 2026-12-14. The plan text above is unchanged; its sha256 before this amendment starts with b8850cc9.
 
 - **AC-19 — Review run.** Add a curator review run. It runs at most once per 7 days per project at the maintenance slot, and also when active items reach 25 of 30 or one type reaches 8 of 10. It uses the existing slot limits of AC-8. The input is the active index plus the two newest source citations of each item, resolved with `resolveCitation` (at most 60 calls per run). The resolved events are the batch, so the citation-binding and user-evidence rules of AC-2 and AC-3 apply. A deleted source is marked gone. The output allows only `patch`, `supersede` and `retire`, at most three deltas, and no `add`. A merge is a `supersede` plus a `retire` in one atomic delta set. Pinned items stay out of scope. `status` shows the last review time and the items that the last review changed.
 - **AC-20 — Quality rubric.** The fixed system prompt of both run modes states the rubric. A lesson is actionable, applies beyond one task, gives its reason in `why`, and does not repeat another item. The Step 1 known-lessons fixture adds one-off noise cases. These cases must stay candidates or produce no delta.
@@ -490,7 +490,7 @@ Test plan additions (PR 1):
 
 ## Amendment J-1: rollback-journal store (2026-12-14)
 
-The Orchestrator chose option A on 2026-12-14, under the plan rule "if a required safe open cannot be shown, change the design". The plan text above is unchanged; its sha256 before this amendment starts with a9fa6b74. Where this amendment and the text above differ, this amendment wins.
+The maintainer chose option A on 2026-12-14, under the plan rule "if a required safe open cannot be shown, change the design". The plan text above is unchanged; its sha256 before this amendment starts with a9fa6b74. Where this amendment and the text above differ, this amendment wins.
 
 **Probe result (Step 1 SQLite probe, Node 22.22.3 with SQLite 3.51.3 and Node 24.8.0 with SQLite 3.53.4).** The first read of a closed WAL store creates `-wal` and `-shm`, and both files stay after close. The main file bytes do not change. `immutable=1` leaves no sidecars but misses a committed row that is still in the WAL. Exclusive locking modes fail (SQLite code 3850) or leave sidecars. `unix-none` does not protect a live reader from a truncating checkpoint. `DatabaseSync` follows a symlink even with `noFollow`. Thus no safe cold read-only WAL open exists. The archive index files already use rollback-journal mode for the same reason (contract 5.4).
 
@@ -512,22 +512,22 @@ The Orchestrator chose option A on 2026-12-14, under the plan rule "if a require
 
 ## Amendment N-1: final archive names (2026-12-14)
 
-Archive contract v18 (22f6e48 on feat/archive-foundation) sets the final names. memory-archive sent them at the Orchestrator's request. There is no behavior change. The plan text above is unchanged; its sha256 before this amendment starts with 18599d6d. Read the old names above as the new names:
+Archive contract v18 (22f6e48 on feat/archive-foundation) sets the final names. The archive module sent them. There is no behavior change. The plan text above is unchanged; its sha256 before this amendment starts with 18599d6d. Read the old names above as the new names:
 
 - `.memory/` is `.archive/`. The store is `.archive/curation/curation.db`.
 - The anchor sibling prefix `memory-` is `archive-`. The install record is `archive-curation-install`.
 - `MEMORY_INTERNAL` is `ARCHIVE_INTERNAL`. `MEMORY_PROJECT_ROOT` is `ARCHIVE_PROJECT_ROOT`.
 - The install locks are `archive-install.lock` and `.archive-install.lock`.
-- The published package is `@dean0x/archive` with the command `archive` (D-561). Workspace packages stay `@internal/*`.
+- The published package is `@dean0x/archive` with the command `archive`. Workspace packages stay `@internal/*`.
 - Code takes these names from `NAMES` in `@internal/contract` and writes no literals.
 - README: curation adds a "## Curation API" section after "## Archive API" in Step 8. The archive owns the other README sections.
 
-## Lane notes (2026-12-15)
+## Build notes (2026-12-15)
 
-These notes record lane decisions from the PR 1 gates (Harden, Evaluate). They change no requirement.
+These notes record build decisions from the PR 1 gates (Harden, Evaluate). They change no requirement.
 
 - **fsguard.ts.** Every curation path first passes the archive `guardPath`. `src/shell/fsguard.ts` then adds the leaf kind, the device and inode identity, no-follow descriptor opens and the descriptor check after the SQLite open. Its owner, mode and link-count check repeats an archive check, because the archive keeps `inspectPrivate` internal. Harden judged the local file justified. Follow-up: a public archive export of these file helpers can replace most of `fsguard.ts`.
 - **applyUserMutation.** The store keeps one user-mutation entry, because Step 5 serializes competing item mutations under the writer lock. The pin, unpin, retire, accept and restore commands stay in PR 2 (Step 12).
-- **Status review lines.** `status` already prints the D-563 last review time and review flag. PR 2 adds the "items changed by the last review" line.
+- **Status review lines.** `status` already prints the last review time (amendment L-1) and review flag. PR 2 adds the "items changed by the last review" line.
 - **Purge through the guarded writer.** Explicit item purge runs through `guardedWrite` with `allowDisabled`. It checks the current generation, so a reinstall during the purge gives a stale refusal and a retry.
 - **Purge debt in every writer.** `guardedWrite` settles purge debt before it begins. A failed settle keeps the debt, the writer proceeds and `status` reports `purge incomplete` (amendment J-1).

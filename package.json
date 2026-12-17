@@ -1,6 +1,7 @@
 {
   "name": "@internal/workspace",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "workspaces": ["packages/*"],
   "engines": {

@@ -1013,7 +1013,7 @@ describe('applyUserMutation', () => {
   });
 });
 
-describe('review state (D-563)', () => {
+describe('review state (amendment L-1)', () => {
   it('reads no review time and no due flag in a new store, then sets both through the planner', () => {
     const env = setup();
     expect(good(readReviewState(env.store, limit))).toEqual({ lastReviewMs: null, reviewDue: false });
