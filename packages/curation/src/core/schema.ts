@@ -207,6 +207,12 @@ function parseDelta(input: unknown): CurationResult<CuratorDelta> {
   }
 }
 
+/** The reply of the model: one object with the key `deltas` and no other key, so an error envelope never passes. */
+export function parseDeltaSet(input: unknown): CurationResult<readonly CuratorDelta[]> {
+  const record = readObject(input, ['deltas']);
+  return record?.size === 1 ? parseDeltas(record.get('deltas')) : curationErr('CURATION_SCHEMA');
+}
+
 export function parseDeltas(input: unknown): CurationResult<readonly CuratorDelta[]> {
   const list = readArray(input, MAX_DELTAS);
   if (!list.ok) return list;

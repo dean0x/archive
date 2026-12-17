@@ -1,4 +1,5 @@
 import { ok } from '@internal/contract';
+import type { Result } from '@internal/contract';
 import { curationErr } from './errors.js';
 import type { CurationResult } from './errors.js';
 
@@ -63,3 +64,16 @@ export const parseLine = (input: unknown): CurationResult<string> => parseText('
 export const parseBody = (input: unknown): CurationResult<string> => parseText('body', input);
 export const parseWhy = (input: unknown): CurationResult<string> => parseText('why', input);
 export const parseReason = (input: unknown): CurationResult<string> => parseText('reason', input);
+
+/** The archive secret scan, injected: core code does not import the archive. */
+export type SecretScan = (text: string) => Result<{ readonly hits: readonly unknown[] }>;
+
+/** True when the scan finds a secret. A scan that fails or throws counts as a hit. */
+export function containsSecret(scan: SecretScan, text: string): boolean {
+  try {
+    const result = scan(text);
+    return !result.ok || result.value.hits.length > 0;
+  } catch {
+    return true;
+  }
+}

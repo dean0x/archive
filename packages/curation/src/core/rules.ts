@@ -125,7 +125,10 @@ function extendSources(
 }
 
 /** The curator reads only main-agent user, assistant and summary events. */
-export function isEligible({ agent, kind }: Pick<ArchiveEvent, 'kind' | 'agent'>): boolean {
+export function isEligible<E extends Pick<ArchiveEvent, 'kind' | 'agent'>>(
+  event: E,
+): event is E & { readonly kind: 'user' | 'assistant' | 'summary'; readonly agent: 'main' } {
+  const { agent, kind } = event;
   return agent === 'main' && (kind === 'user' || kind === 'assistant' || kind === 'summary');
 }
 
