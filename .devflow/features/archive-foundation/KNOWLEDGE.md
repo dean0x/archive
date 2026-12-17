@@ -45,7 +45,7 @@ updated: 2026-12-16
 - **KB-AP-12** Do not make the queue item write synchronous. The write, sync and rename are asynchronous, so the budget timer of the hook can end a stalled disk.
 - **KB-AP-13** Do not remove a folder because its name has the temp shape. Prove that this tool wrote it (`project.json` plus the anchor), and check that Git tracks nothing in it.
 - **KB-AP-14** Do not prove a lock wait with an elapsed time or a spy on the `DatabaseSync` constructor. Spy `DatabaseSync.prototype.exec` and assert the busy timeout of each lock statement. An elapsed bound is a hang limit only.
-- **KB-AP-15** Do not gate CI on the hook latency targets. CI asserts only a wide hang bound. The targets run with `ARCHIVE_PERF_STRICT=1` on a local machine.
+- **KB-AP-15** Do not gate CI on the hook latency targets or on the 1 ms redaction p95 target (`redact-bench.test.ts`). CI asserts only a wide hang bound. The targets run with `ARCHIVE_PERF_STRICT=1` on a local machine.
 
 ## Overview
 
