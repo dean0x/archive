@@ -558,7 +558,7 @@ Archive PR 3 (session capture, init, uninstall and doctor) merged on main as 113
 - **Forget (AC-10, AC-17).** Main has no `forget` command yet. The next archive PR adds it (archive plan steps 20 to 26). PR 2 fills the `forget` registry slot. The end-to-end forget tests and production activation wait for that archive PR, as AC-17 states.
 - **CLI routes (Step 15).** `bin.ts` routes only `init`, `uninstall`, `doctor`, `hook` and the capture worker. The `curation <sub>` commands and the detached curation worker need two new routes in this archive-owned file. Their form (decided 2026-12-17):
   - One `curation` branch, directly before the final `else`. It loads `runCurationCommand` by dynamic import, prints its result as the lifecycle branch does, and prints `INTERNAL` on any throw. Curation maps its codes inside its own package.
-  - A new additive `NAMES.curationWorkerCommand` (`curation-worker`) in contract v22, with its change-log line. Its branch copies the capture-worker branch: no output and exit 0.
+  - A new additive `NAMES.curationWorkerCommand` (`curation-worker`) in contract v23, with its change-log line. Its branch copies the capture-worker branch: no output and exit 0.
   - The hook chunk loads no SQLite, no lock and no store owner (archive invariant KB-INV-5, checked by the chunk-graph test). Curation hook handlers load such code only by dynamic import.
   - If the archive recall PR merges first, PR 2 rebases and takes the next contract version. The curation branch stays a separate block.
 - **Release fields.** PR 2 sets no package name and no release field until the package split is decided and the archive plan records it.
