@@ -549,12 +549,12 @@ describe('the PR 1 boundary: a library with no activation', () => {
   });
 
   // TP-163
-  it('exports the library: the participants, the lifecycle, the command descriptors and their formatters', () => {
+  it('exports the library: the participants, the lifecycle, the worker, the command descriptors and their formatters', () => {
     expect(Object.keys(curation).sort()).toEqual([
-      'acceptCommand', 'commands', 'createForgetParticipant', 'createLifecycle', 'createVersionRunner', 'doctor',
-      'forgetParticipant', 'formatMutation', 'formatPromote', 'formatPurge', 'formatShow', 'formatStatus', 'install',
-      'pinCommand', 'promoteCommand', 'purgeCommand', 'purgeParticipant', 'restoreCommand', 'retireCommand', 'showCommand',
-      'statusCommand', 'uninstall', 'unpinCommand', 'validateExecutable',
+      'WATCHDOG_MS', 'acceptCommand', 'commands', 'createForgetParticipant', 'createLifecycle', 'createVersionRunner',
+      'createWorkerDeps', 'doctor', 'forgetParticipant', 'formatMutation', 'formatPromote', 'formatPurge', 'formatShow',
+      'formatStatus', 'install', 'pinCommand', 'promoteCommand', 'purgeCommand', 'purgeParticipant', 'restoreCommand',
+      'retireCommand', 'runWorker', 'showCommand', 'statusCommand', 'uninstall', 'unpinCommand', 'validateExecutable',
     ]);
     expect(Object.keys(curation.commands).sort()).toEqual([
       'accept', 'pin', 'promote', 'purge', 'restore', 'retire', 'show', 'status', 'unpin',

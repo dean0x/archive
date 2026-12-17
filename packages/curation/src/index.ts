@@ -6,6 +6,8 @@ export { createLifecycle, doctor, install, purgeParticipant, uninstall, validate
 export type { Lifecycle, LifecycleOptions } from './shell/lifecycle.js';
 export { createVersionRunner } from './shell/spawn.js';
 export type { VersionRunner } from './shell/spawn.js';
+export { WATCHDOG_MS, createWorkerDeps, runWorker } from './shell/worker.js';
+export type { WorkerArchive, WorkerDeps, WorkerOutcome } from './shell/worker.js';
 export type { Check, DoctorReport, SwitchState } from './shell/doctor.js';
 export type { EnvMap } from './shell/install.js';
 export type { InstallRecord } from './core/install.js';
