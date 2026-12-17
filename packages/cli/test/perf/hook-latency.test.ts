@@ -23,8 +23,8 @@ const WARM_RUNS = 50;
 const STRICT = process.env.ARCHIVE_PERF_STRICT === '1';
 const HANG_BOUND_MS = 500;
 const NOOP_TARGET_MS = 100;
-// AC-1 spawn-path target, set again from the PR 2 measurements (Orchestrator decision, 2026-12-15).
-// Measured on the founder machine (Node 22.22.3, built bundle): p95 101.6 ms and 102.3 ms, cold 70.6-74.1 ms.
+// AC-1 spawn-path target, set again from the PR 2 measurements (2026-12-15).
+// Measured on one development machine (Node 22.22.3, built bundle): p95 101.6 ms and 102.3 ms, cold 70.6-74.1 ms.
 // Profile of the hook parent: Node start about 30 ms, `git rev-parse` in resolveProject about 15 ms,
 // two fsync calls of the queue item 6-14 ms, then the detached worker spawn and module load.
 // `git rev-parse` stays on the hook path. If a strict run measures over a target, report the numbers; do not raise it.

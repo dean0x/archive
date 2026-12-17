@@ -10,7 +10,7 @@ import { listHookCommands, mergeSettings, readSettings, removeSettings } from '.
 
 const INSTALL_BYTES = 64 * 1024;
 const INSTALL_PATH = archivePath(NAMES.install);
-// Founder rule: no native auto memory or dreaming where the modules run (contract 9.3).
+// Design rule: no native auto memory or dreaming where the modules run (contract 9.3).
 const OWNED_KEYS = Object.freeze({ autoMemoryEnabled: false, autoDreamEnabled: false });
 type OwnedValues = Omit<InstallState, 'hooks'>;
 const KEY_NAMES = Object.freeze(Object.keys(OWNED_KEYS)) as readonly (keyof OwnedValues & string)[];

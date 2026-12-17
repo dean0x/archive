@@ -3,8 +3,8 @@ type: contract
 title: "Archive contract: what the archive gives to curation"
 contract_version: 21
 status: ACTIVE (plan approved; PR 1 in review)
-owner: memory-archive lane (B-9948)
-readers: memory-curation lane (B-9949)
+owner: archive module
+readers: curation module
 created: 2026-12-13
 ---
 
@@ -27,7 +27,7 @@ Words in this file:
 - One npm workspace, four packages:
   - `packages/contract`: types, schemas, parse functions, id helpers, the error code list (12). No I/O.
   - `packages/archive`: capture, redaction, record, index, recall engine, the MCP server, the settings helper (9.2), the guards (2.4), and the read API (5).
-  - `packages/curation`: the curation module (owned by the curation lane).
+  - `packages/curation`: the curation module.
   - `packages/cli`: the one bin. It depends on archive and curation, and composes `init`, `uninstall`, `doctor`, the recall commands and the hook entry. It holds no domain logic.
 - Import direction: `cli` imports `archive` and `curation`; `curation` imports the read API of `archive`; all import `contract`. `archive` never imports `curation`. No cycle.
 - Curation never opens archive files or the SQLite file itself.
@@ -36,7 +36,7 @@ Words in this file:
 
 ## 2. Folder scope
 
-The founder rule: everything is scoped to a project folder; nothing is global by default.
+Design rule: everything is scoped to a project folder; nothing is global by default.
 
 ### 2.1 Project root
 
@@ -140,7 +140,7 @@ A cloned or pulled repo can carry files under `.archive/` and `.claude/` that th
 | Commit | 40-hex git SHA | The event field `head` (4.2): HEAD of the checkout that the session used at that capture. `packages/contract` exports `parseCommitSha(input): Result<string>`; any other input gives `BAD_INPUT`. |
 
 Stability rules:
-- A citation resolves after Claude Code deletes the source (`cleanupPeriodDays`: default 30, 90 on the founder machine), because the archive has its own copy.
+- A citation resolves after Claude Code deletes the source (`cleanupPeriodDays`: default 30, 90 on the development machine), because the archive has its own copy.
 - A forked session (`/branch`, `--fork-session`) gets a new session id and its own record. Its copied history becomes events of the new record too. The header field `forked_from` names the parent session id when the source shows it, else null. Recall shows a copied snippet once (11.3).
 - A re-capture of the same source never renumbers. The archive finds entries that it already has by `source_uid` (4.2).
 - A delete (7.5) or a retention expiry (10) removes a session. Its citations then resolve to `{ deleted: true }`, never to other text. A deleted session is never captured again, even if its source still exists.
@@ -359,7 +359,7 @@ Redaction runs before any write. Nothing unredacted reaches the `.archive/` fold
 
 ## 9. Install, settings and hooks
 
-The founder rule: no manual user step except sign-in.
+Design rule: no manual user step except sign-in.
 
 ### 9.1 One `init`
 - `packages/cli` ships the one bin. Each of archive and curation exports `install(p)`, `uninstall(p)`, `doctor(p)` and a list of hook handlers. They never call each other for this.
@@ -388,7 +388,7 @@ The founder rule: no manual user step except sign-in.
   - `forget` and `prepare`: a `prepare` that returns `NOT_FOUND` means the participant has no data for these sessions. The cli continues and does not call `complete` for that participant. Any other failed `prepare` stops the forget, and the archive forget does not run. Test: lands with the forget composition (PR 3, plan step 25).
   - `forget --match`: the cli calls `match` of each participant with the same deadline. A result with `complete: false` is reported as not clean, never as clean. Hits name item ids only, never matched text.
   - `PurgeParticipant`: `purge(p): Result<void>`. `uninstall --purge` calls it under the three locks, before the archive deletes `project.json` and `.archive/` (7.5). `PurgeParticipant.purge` with no participant data returns ok. A participant that has data but cannot remove it fails, and the purge stops and reports the code. Test: lands with the purge composition (PR 2, plan step 18).
-- The archive lane owns the root workspace files and `packages/cli`. The curation PR adds only its registration lines there.
+- The archive module owns the root workspace files and `packages/cli`. The curation PR adds only its registration lines there.
 
 ### 9.1b Archive hook events
 - `SessionStart`: capture of the live session, catch-up of known sources, and the backfill at the first run after `init`. The catch-up and the backfill run for every outcome of the item except `fatal` (Item outcomes, below).
@@ -422,7 +422,7 @@ The founder rule: no manual user step except sign-in.
 - An entry is the module's only if it equals that canonical string exactly. `uninstall` also accepts a command that `init` recorded in `install.json` (9.1), by exact equality too, so an older canonical string (from an earlier node binary or cli entry) still counts as owned. `doctor` reports a near match as foreign.
 
 ### 9.3 Settings that `init` writes (archive owns them)
-- `autoMemoryEnabled: false` and `autoDreamEnabled: false` (founder rule: no native auto memory or dreaming where the modules run). Old values go to `install.json`.
+- `autoMemoryEnabled: false` and `autoDreamEnabled: false` (design rule: no native auto memory or dreaming where the modules run). Old values go to `install.json`.
 - `install.json` also holds `hooks`: a list of `{ event, command }` with the exact command of each hook entry that `init` wrote (9.1). `packages/contract` types it as `InstallHook`, and `InstallState.hooks` is optional. The list has at most 96 entries (`INSTALL_HOOKS_MAX`). A command has 1 to 4,096 chars and no control character. `init` drops a recorded command that the settings no longer hold, and writes nothing when the list does not change. A record with no `hooks` list is valid (an older `init` wrote it).
 - `autoDreamEnabled` is not in the public docs. `init` writes it as a best effort. `doctor` cannot confirm its effect.
 - `doctor` reads the settings files and reports: a different value of the two keys; the effective `cleanupPeriodDays` (default 30) when it is unknown or lower than 7; `CLAUDE_CODE_DISABLE_AUTO_MEMORY=0` or `ARCHIVE_INTERNAL` in any settings `env` key or in the environment; `disableAllHooks`; the last capture time; sources with bytes not yet captured; the archive and index sizes; the temp folders of this tool under the root and whether removal is refused (`cleanup: { tempFolders, removalRefused }`).
@@ -441,7 +441,7 @@ The founder rule: no manual user step except sign-in.
 
 ### 9.6 Recall registration
 - The CLI (`<bin> recall search` and `<bin> recall show`) is always present.
-- The MCP server is registered only through the local scope of Claude Code: `claude mcp add --scope local` by argv (never an edit of `~/.claude.json`), with `get` and `remove`. This runs only after a probe shows that a linked-worktree session reads the entry; the founder confirms the route. A `claude mcp` management call starts no session, so it may run with cwd at the root (9.4 covers only children that start a session).
+- The MCP server is registered only through the local scope of Claude Code: `claude mcp add --scope local` by argv (never an edit of `~/.claude.json`), with `get` and `remove`. This runs only after a probe shows that a linked-worktree session reads the entry; the maintainer confirms the route. A `claude mcp` management call starts no session, so it may run with cwd at the root (9.4 covers only children that start a session).
 - No `.mcp.json` route and no name-only approval (`enabledMcpjsonServers`): a later change of the entry could inherit the approval.
 - If the probe fails or `claude` is missing, recall stays CLI only; `init` still succeeds and `doctor` reports it. `uninstall` removes only an entry whose command equals the module command; `doctor` checks it.
 
@@ -500,12 +500,12 @@ The change log keeps the earlier names in its released lines. They record old te
 - v21 (2026-12-16): from the resolve round of the PR 2 review. What changed:
   - Purge (7.5, 9.1): the steps are participants, hook entries, settings restore, then a rename of `.archive/` to a temp name (`NAMES.dataTempPrefix`), a flush, the tree removal with `project.json` last, and the removal of the git anchor.
   - A purge that stopped after the rename is finished by the next `uninstall --purge` with no active project. It takes the install lock, removes this tool's temp folder, then removes the anchor. `doctor` reports such a purge.
-  - Removal policy (Orchestrator, 2026-12-16): purge and the `init` sweep refuse when the project root, the git folder or the folder that holds the tree is writable by others (o+w) without the sticky bit; group write alone does not refuse. `doctor` reports `cleanup.removalRefused`.
+  - Removal policy (2026-12-16): purge and the `init` sweep refuse when the project root, the git folder or the folder that holds the tree is writable by others (o+w) without the sticky bit; group write alone does not refuse. `doctor` reports `cleanup.removalRefused`.
   - Untracked check: the sweep and the finish of a purge remove a temp folder only if git tracks no path in it (`TRACKED_FILES`).
   - `guardPath` wording (2.4, 9.1): purge and the sweep do not call it. They apply the owner, mode, one-link and no-link checks to each walked entry.
-  - Rule 7 (7.2): glob forms are hits when they can start, end or expand to a listed name. The path fields of every tool are judged (list items up to 256). On a hit, a tool other than the read tools and Bash keeps only its path fields, and its result is dropped. Known limit, deferred (Orchestrator, 2026-12-15): text that comes back through a later call is not judged.
+  - Rule 7 (7.2): glob forms are hits when they can start, end or expand to a listed name. The path fields of every tool are judged (list items up to 256). On a hit, a tool other than the read tools and Bash keeps only its path fields, and its result is dropped. Known limit, deferred (2026-12-15): rule 7 does not cover every route by which text can come back to the session.
   - First-entry `cwd` (9.1b): the first 16 lines, from a 64 KB head, then a 1 MB head.
-  - Hook time targets (9.5): p95 at most 100 ms on the no-op path and at most 150 ms on the spawn path (founder, 2026-12-15), asserted by a local run with `ARCHIVE_PERF_STRICT=1`. CI asserts only a 500 ms hang bound.
+  - Hook time targets (9.5): p95 at most 100 ms on the no-op path and at most 150 ms on the spawn path (2026-12-15), asserted by a local run with `ARCHIVE_PERF_STRICT=1`. CI asserts only a 500 ms hang bound.
   - `install.json` hook record (9.1, 9.3): the exact hook commands (`hooks`), written before the hook entries.
   - `uninstall` (9.1, 9.2): it removes the entries that equal a recorded or a rebuilt command. It gives `BAD_INPUT` or `SETTINGS_UNTRUSTED` before any change, under the install lock.
   - `doctor` (9.3): byte totals are `ByteCount`, so a capped total never looks complete. The report adds `cleanup: { tempFolders, removalRefused }`, and a note when a purge did not finish.
@@ -517,22 +517,22 @@ The change log keeps the earlier names in its released lines. They record old te
   - Shared types that change in `packages/contract`: `HookHandler` and `Doctor` may return a Promise of their `Result` (a caller must await; a synchronous implementation still fits). `InstallState` gets the optional field `hooks`, with the new type `InstallHook` and the constant `INSTALL_HOOKS_MAX`.
   - Not a contract type, but a new report shape: the doctor byte totals change from a number to `ByteCount`.
 - v20 (2026-12-15): from the PR 2 install work. `init` makes `.archive/` in one safe step (9.1). It builds the folder under a temp name, flushes it, then renames it. A crash never leaves an empty `.archive/` or one without a valid `project.json`, which 2.2 refuses with `UNTRUSTED_FILE`. No other contract text changes.
-- v19 (2026-12-15): from the resolve round of the PR 1 review. Two participant lines in 9.1a, agreed with memory-curation (Orchestrator go 2026-12-14). A `prepare` that returns `NOT_FOUND` means no data: the cli continues and does not call `complete` for that participant. Any other failed `prepare` stops the forget. A `purge` with no participant data returns ok. A participant that cannot remove its data fails the purge. The adoption marker rule that 2.2, 2.3 and 7.5 already state (commit df2404b): an existing `.archive/` is owned only if it holds this tool's valid `project.json`. Any other `.archive/` is refused with `UNTRUSTED_FILE`. Wall-time wording of the 2 s lock wait (2.5): the bound counts SQLite busy time. Elapsed time is about 2.2 s locally and up to about 3.5 s on the CI macOS runner. No wall-clock cap is promised. New section 13 lists the superseded plan names and their final names. The status line changes from DRAFT to ACTIVE.
+- v19 (2026-12-15): from the resolve round of the PR 1 review. Two participant lines in 9.1a, agreed with the curation module. A `prepare` that returns `NOT_FOUND` means no data: the cli continues and does not call `complete` for that participant. Any other failed `prepare` stops the forget. A `purge` with no participant data returns ok. A participant that cannot remove its data fails the purge. The adoption marker rule that 2.2, 2.3 and 7.5 already state (commit df2404b): an existing `.archive/` is owned only if it holds this tool's valid `project.json`. Any other `.archive/` is refused with `UNTRUSTED_FILE`. Wall-time wording of the 2 s lock wait (2.5): the bound counts SQLite busy time. Elapsed time is about 2.2 s locally and up to about 3.5 s on the CI macOS runner. No wall-clock cap is promised. New section 13 lists the superseded plan names and their final names. The status line changes from DRAFT to ACTIVE.
 - v18 (2026-12-14): final names, from the package name `@dean0x/archive`: `.archive/`, `archive-anchor`, the anchor sibling prefix `archive-`, `archive-install.lock`, `.archive-install.lock`, `ARCHIVE_PROJECT_ROOT`, `ARCHIVE_INTERNAL` (2, 7, 9, 10). No behavior change.
-- v17 (2026-12-14): purge order: participants `purge`, then `project.json`, then the rest of `.memory/`, all under the three locks (7.5, 9.1a); from a memory-curation question.
+- v17 (2026-12-14): purge order: participants `purge`, then `project.json`, then the rest of `.memory/`, all under the three locks (7.5, 9.1a); from a curation question.
 - v16 (2026-12-14): from the archive design review 4. Lock identity check after each lock (2.5); cleanup also removes `-journal` sidecars of old generations and staging files (5.4); `forget` of a tombstoned session finishes the delete; `uninstall --purge` holds all three locks and deletes `project.json` first (7.5); non-git install lock at `<root>/.memory-install.lock` (9.1); checkout ids `p` and `l:<name>`, found by walking up, `head` through `git rev-parse` (9.1b); backfill and overflow folder set includes `git worktree list` checkouts, progress per folder; tail recheck before `done` (9.1b).
 - v15 (2026-12-14): from the archive design review 3. Maintenance runs one at a time under `maint.db`, samples generations under the main lock (2.5); writers raise a generation and write its data in one lock hold; cleanup of staging files and old index generations under `maint.db`, no pid rule (5.4); install lock outside the purge set, non-git in `$TMPDIR` (9.1); soft queue bound, overflow claim by rename with durable progress, dropped `SessionEnd` is a known limit; work item `checkout` and per-item `head` (4.2, 9.1b).
 - v14 (2026-12-14): from the archive revise pass 2. `appendFeedback` returns a Promise (5); the tombstone read comes before the initial header (5.4); each generation goes up before its data write (5.4); the overflow catch-up also runs the backfill scan (9.1b); `doctor --fix` removed from the install lock rule (9.1).
 - v13 (2026-12-13): from the archive design review 2. `published` never decreases, status-only header changes (5.2); initial header before the first append, hold deadlines and index transactions of at most 1,000 rows, head and tail fingerprints, index generations `index-<gen>.db` in rollback-journal mode, record and feedback generations for maintenance, private staging files (5.4, 7.5); `strings_redaction_floor` (7.3); feedback `note` uses the full rule set (6); `lock.db` holds no data, untrusted lock or state stops writers (2.4, 2.5); queue items by atomic rename with ids only, queue bound and overflow, item outcomes, full checks before `worker.pid`, `MEMORY_PROJECT_ROOT`, source paths computed from ids (9.1b); install lock and write-time rechecks, settings recheck before rename, new code `CONCURRENT_CHANGE` (9.1, 9.2, 12).
-- v12 (2026-12-13): participant slots `ForgetParticipant` and `PurgeParticipant` in the lifecycle types (9.1a), from a memory-curation request.
+- v12 (2026-12-13): participant slots `ForgetParticipant` and `PurgeParticipant` in the lifecycle types (9.1a), from a curation request.
 - v11 (2026-12-13): stale `worker.pid` rule (9.1b), from the archive revise pass.
 - v10 (2026-12-13): from the archive design review. OS lock through `lock.db` (2.5); `published` cursor and stable reads (5.2); new write order, index only under the lock from the record, tombstone filter in search, recovery rules (5.4); durable work queue and `worker.pid` hint in place of `dirty`, worker inputs and validation, `CLAUDE_CONFIG_DIR` in the env list (9.1b); `redaction_floor` (4.1, 7.3); runner-only gitleaks rules and `scanSecrets` subset (7.1, 7.4); untrusted index is refused, not rebuilt; no log without a trusted project (2.4); `TRACKED_FILES` covers `.memory` only (2.4); non-git adoption rule (2.2); `init` preflight and code order (9.1); lifecycle types and root file owner (9.1a); MCP local scope only, no `.mcp.json` route (9.6).
-- v9 (2026-12-13): `listRecentSessions` for the curation bootstrap window (5), from the memory-curation lane.
-- v8 (2026-12-13): `removeAnchorSibling` (2.2, 5), from the memory-curation lane.
-- v7 (2026-12-13): anchor siblings `writeAnchorSibling` and `readAnchorSibling`, code `NO_ANCHOR` (2.2, 5, 12), from the memory-curation lane.
+- v9 (2026-12-13): `listRecentSessions` for the curation bootstrap window (5), from the curation module.
+- v8 (2026-12-13): `removeAnchorSibling` (2.2, 5), from the curation module.
+- v7 (2026-12-13): anchor siblings `writeAnchorSibling` and `readAnchorSibling`, code `NO_ANCHOR` (2.2, 5, 12), from the curation module.
 - v6 (2026-12-13): from the archive gap analysis. Node floor 22.22 and FTS5 probe (1); guards for read and write, trust anchor, tracked and ignore checks, `.claude/` rule, exported guard names (2.2, 2.4, curation request); lock spec (2.5); per-event `head` and `tool_use_id` (3, 4.2); offsets per session (4.3); write order and visibility, read API reads the record, not the index (5.4); redaction bounds, rule fixes, `scanSecrets` input cap (7); re-redaction of stored text (7.3); delete order and secure removal (7.5); archive hook events, backfill, catch-up, worker rules (9.1b); exact hook command form (9.2); install record and restore (9.1, 9.3); children start outside the project (9.4); recall output rules (11); error codes (12).
-- v5 (2026-12-13): new `packages/cli` holds the one bin and breaks the archive-curation cycle (1, 9.1); one hook entry per event with a handler registry (9.1a, 9.2); `currentCursor` (5). From the memory-curation lane.
+- v5 (2026-12-13): new `packages/cli` holds the one bin and breaks the archive-curation cycle (1, 9.1); one hook entry per event with a handler registry (9.1a, 9.2); `currentCursor` (5). From the curation module.
 - v4 (2026-12-13): root from `CLAUDE_PROJECT_DIR` (2.1); origin guard (2.1); forks and `forked_from`, reopen of `status` (3, 4.1); tombstones in `tombstones.jsonl` with `reason` (3); `listDeletions` and `scanSecrets` (5, 5.3, 7.4); secret-file rule by `tool_use_id`, every stored string redacted (7.2); `cleanupPeriodDays` default is 30 (3, 9.3).
 - v3 (2026-12-13): `source_uid` gets a block index (4.2); page rule for the cursor (5.2); deleted citations return `{ deleted: true }` (3); `.memory/.gitignore` (2.3, 9.1); retention (10).
-- v2 (2026-12-13): section 9 (one `init`, one settings writer, native memory off, recursion guard, hook rules), from the memory-curation lane.
-- v1 (2026-12-13): first draft. Answers the five questions of the memory-curation lane: layout (1), read interface and cursor (5, 5.2), ids (3), scope key (2.1, 2.2), feedback events (6).
+- v2 (2026-12-13): section 9 (one `init`, one settings writer, native memory off, recursion guard, hook rules), from the curation module.
+- v1 (2026-12-13): first draft. Answers the five questions of the curation module: layout (1), read interface and cursor (5, 5.2), ids (3), scope key (2.1, 2.2), feedback events (6).
