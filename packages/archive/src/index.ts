@@ -1,5 +1,6 @@
 // The package index holds only re-exports. Each public function lives in its own module, so that a bundle keeps only
-// the modules that it calls (the hook path loads no secret scan, no lock and no SQLite).
+// the modules that it calls. The index has no static line to the feedback writer or the secret scan: each loads
+// through its async door in lookup.ts, so the hook path loads no secret scan, no lock and no SQLite.
 export { removeAnchorSibling, writeAnchorSibling } from './anchor.js';
 export { currentCursor, listDeletions, listRecentSessions, listSessions, readEvents, resolveCitation } from './api.js';
 // The public resolver returns an active reference, not the internal location.
@@ -20,4 +21,3 @@ export {
 } from './lookup.js';
 export type { ForgetReport, MatchReport, ReindexReport, RerunReport } from './maintenance.js';
 export { checkClaudeDir, guardPath, readAnchorSibling } from './public-guards.js';
-export { scanSecrets } from './public-scan.js';

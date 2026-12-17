@@ -9,6 +9,7 @@ import {
   appendFixtureEvent, appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
 } from '../../../tests/helpers/record-fixture.js';
 import { STATE_PATH, TOMBSTONES_PATH } from '../src/store/paths.js';
+import { scanSecrets as scanSpans } from '../src/redact/scan.js';
 import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 
 const PUBLIC_API = [
@@ -16,7 +17,7 @@ const PUBLIC_API = [
   'hookEntries', 'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
   'matchSessions', 'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readEvents', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
-  'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'scanSecrets', 'searchRecall', 'settingsFile', 'showRecall',
+  'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'settingsFile', 'showRecall',
   'uninstall', 'writeAnchorSibling',
 ];
 
@@ -26,26 +27,31 @@ let p: ProjectRef;
 beforeEach(() => { p = unwrap(archive.checkActiveProject(initializedRoot())); });
 afterEach(() => rmSync(p.root, { recursive: true }));
 
-it('exports only the contract API and wraps scan results', () => {
+it('exports only the contract API', () => {
   expect(Object.keys(archive).sort()).toEqual(PUBLIC_API);
   expect(archive.resolveProject(p.root)).toEqual(ok(p));
   expect(archive.guardPath(p, STATE_PATH, 'read')).toEqual(ok(undefined));
   expect(archive.readAnchorSibling(p, 'archive-fixture')).toEqual(err('NO_ANCHOR'));
-  expect(archive.scanSecrets('ordinary text')).toEqual(ok({ hits: [] }));
-  expect(archive.scanSecrets('x'.repeat(65_537))).toEqual(err('INPUT_TOO_LARGE'));
 });
 
-it('loads the same secret scan through the door, with the same hits', async () => {
+it('loads the synchronous secret scan through the door and wraps its spans (7.4)', async () => {
   const loaded = await archive.loadSecretScan();
   if (!loaded.ok) return expect.unreachable();
+  const scan = loaded.value;
   let found = 0;
   for (const sample of Object.values(RULE_SAMPLES)) {
-    const hits = loaded.value(sample.text);
-    expect(hits).toEqual(archive.scanSecrets(sample.text));
+    const spans = scanSpans(sample.text);
+    if (!spans.ok) return expect.unreachable();
+    const hits = scan(sample.text);
+    expect(hits).toEqual(ok({ hits: [...spans.value] }));
     if (hits.ok && hits.value.hits.length > 0) found += 1;
   }
   expect(found).toBeGreaterThan(0);
-  expect(loaded.value('ordinary text')).toEqual(ok({ hits: [] }));
+  expect(scan('ordinary text')).toEqual(ok({ hits: [] }));
+  expect(scan('x'.repeat(65_537))).toEqual(err('INPUT_TOO_LARGE'));
+  const { proxy, revoke } = Proxy.revocable(new Uint8Array(0), {});
+  revoke();
+  expect(Reflect.apply(scan, undefined, [proxy])).toEqual(err('BAD_INPUT'));
   expect(await archive.loadSecretScan()).toEqual(loaded);
 });
 
@@ -80,7 +86,6 @@ it('returns fixed errors for hostile input at every callable public entry point'
     resolveProject: [[proxy], 'BAD_INPUT'],
     runCaptureWorker: [[proxy], 'BAD_INPUT'],
     runMcpServer: [[p, proxy], 'BAD_INPUT'],
-    scanSecrets: [[proxy], 'BAD_INPUT'],
     searchRecall: [[p, proxy], 'BAD_INPUT'],
     showRecall: [[p, proxy], 'BAD_INPUT'],
     uninstall: [[proxy], 'NOT_ACTIVE'],
@@ -91,9 +96,11 @@ it('returns fixed errors for hostile input at every callable public entry point'
   expect(Object.keys(cases).sort()).toEqual(Object.keys(api).sort());
   // The one hook handler is the capture handler. Its behavior is in handlers.test.ts.
   expect(handlers).toHaveLength(1);
-  // The settings writer and the lifecycle loader take no hostile value of their own: the writer takes a checked
-  // project, and the loader takes no argument. Their behavior is in settings-file.test.ts and install.test.ts.
+  // The settings writer and the two loaders take no hostile value of their own: the writer takes a checked project,
+  // and the loaders take no argument. Their behavior is in settings-file.test.ts, install.test.ts and the scan test
+  // above, which also gives the loaded scan a hostile value.
   expect(Object.keys(settingsFile).sort()).toEqual(['merge', 'remove']);
+  expect(await loadSecretScan()).toMatchObject({ ok: true });
   expect(await loadLifecycle()).toMatchObject({ ok: true });
   for (const name of Object.keys(cases) as (keyof typeof cases)[]) {
     const [args, code] = cases[name];

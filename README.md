@@ -75,7 +75,7 @@ Each call returns a `Result`. Check `ok` before you use `value`.
 - Use `listSessions` and `listDeletions` with separate cursors. Pass each page cursor as `afterCursor` until the page is empty.
 - Use `listRecentSessions` for a snapshot, newest first. Use `readEvents` with `afterSeq` for one session.
 - Use `resolveCitation` to get an event or `{ deleted: true }`.
-- Use `scanSecrets` for text up to 64 KiB. Its `hits` use UTF-16 offsets. The end is exclusive.
+- Use `await loadSecretScan()` once to get the synchronous secret scan. Scan text up to 64 KiB. Its `hits` use UTF-16 offsets. The end is exclusive.
   The synchronous scan omits the [worker-only rules](packages/archive/src/redact/rule-accounting.ts).
 - Use `await appendFeedback(project, input)` to add feedback. The worker checks the note before the archive takes the lock.
 - Use `await forgetSessions(project, sessionIds)` to forget sessions. It writes a tombstone for each session, deletes its files and builds a new index. It takes 1 to 1,000 session IDs.

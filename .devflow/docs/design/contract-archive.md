@@ -228,7 +228,8 @@ resolveCitation(p: ProjectRef, citation: string): Result<ArchiveEvent | { delete
 appendFeedback(p: ProjectRef, e: FeedbackInput): Promise<Result<{ id: string }>>        // async: the note goes through the runner (6)
 listDeletions(p: ProjectRef, opts: { afterCursor?: number; limit?: number }):
   Result<{ deletions: { session_id: string; deleted_at: string; reason: "forget" | "retention" }[]; cursor: number }>
-scanSecrets(text: string): Result<{ hits: { ruleId: string; start: number; end: number }[] }>   // pure (7.4)
+loadSecretScan(): Promise<Result<(text: string) => Result<{ hits: { ruleId: string; start: number; end: number }[] }>>>
+  // async load once; the scan that it gives is pure and synchronous (7.4)
 ```
 
 ### 5.1 Limits
@@ -325,8 +326,9 @@ Redaction runs before any write. Nothing unredacted reaches the `.archive/` fold
 - It rewrites each events file by a temp file and a rename under the lock, keeps every seq, rebuilds the index (7.5), and sets the header `redaction` and `redaction_floor` last. It is resumable per session by `redaction_floor`: a session whose floor is lower than the current version gets the whole pass again (the pass is idempotent).
 - Strings outside sessions (feedback `note`, `project.json` `remote`) have their own floor `strings_redaction_floor` in `state.json`, raised only after they are all rewritten. A rewrite of `feedback.jsonl` publishes only if `gen_feedback` did not change (5.4).
 
-### 7.4 `scanSecrets` for curation
-- Same rule set as 7.2, rules 1 to 6 and 8 (rule 7 needs a tool context), without the runner-only rules (7.1), because it runs synchronously. Curation items come from archive text that the full rule set already redacted, so `scanSecrets` is a second check.
+### 7.4 The secret scan for curation (`loadSecretScan`)
+- `loadSecretScan()` gives the synchronous scan. The function itself stays synchronous. The package index does not export the scan directly: the async load keeps the redaction rules off the hook path. A caller awaits it once, before its first scan. A failed load is `INTERNAL`.
+- Same rule set as 7.2, rules 1 to 6 and 8 (rule 7 needs a tool context), without the runner-only rules (7.1), because it runs synchronously. Curation items come from archive text that the full rule set already redacted, so the scan is a second check.
 - Input over 64 KB gives `INPUT_TOO_LARGE`. Callers treat any error as a hit (fail closed).
 - A hit gives only `ruleId`, `start` and `end`. The result never carries the matched value or a part of it.
 - Curation calls it on every item write, at render and at promotion. Curation keeps no copy of the rules.
@@ -497,7 +499,10 @@ Plan lines 374 and 383 use the word "memory" in prose. Line 374 means the two se
 The change log keeps the earlier names in its released lines. They record old text. Do not change them.
 
 ## Change log
-- v22 (2026-12-17): from the curation activation. Additive, with no change to a shared type. `NAMES.curationWorkerCommand` (`curation-worker`) is the internal command of the detached curation worker, as `NAMES.captureWorkerCommand` is for the capture worker. The bin runs it with no output and always exits zero. The bin also routes `curation <sub>` to the curation package, which prints only contract error codes.
+- v22 (2026-12-17): from the curation activation. What changed:
+  - Added: `NAMES.curationWorkerCommand` (`curation-worker`) is the internal command of the detached curation worker, as `NAMES.captureWorkerCommand` is for the capture worker. The bin runs it with no output and always exits zero. The bin also routes `curation <sub>` to the curation package, which prints only contract error codes.
+  - Changed (5, 7.4): the package index no longer exports `scanSecrets`. `loadSecretScan()` gives the same synchronous scan after one dynamic import, so the redaction rules stay off the hook path. Curation, the only caller, awaits it once before its first scan.
+  - Unchanged in signature: `appendFeedback` now loads its writer at the first call, so the writer, the redaction runner and the lock also stay off the hook path.
 - v21 (2026-12-16): from the resolve round of the PR 2 review. What changed:
   - Purge (7.5, 9.1): the steps are participants, hook entries, settings restore, then a rename of `.archive/` to a temp name (`NAMES.dataTempPrefix`), a flush, the tree removal with `project.json` last, and the removal of the git anchor.
   - A purge that stopped after the rename is finished by the next `uninstall --purge` with no active project. It takes the install lock, removes this tool's temp folder, then removes the anchor. `doctor` reports such a purge.
