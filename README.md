@@ -8,7 +8,7 @@ The repo holds two standalone modules: a session archive with recall, and curati
 - `packages/archive` owns project checks, records and redaction.
 - `packages/cli` provides the hook entry and the module registry.
 
-This workspace holds the foundation and the capture path. It has the hook handlers, the capture worker and the `init`, `uninstall` and `doctor` commands. It has no recall index or MCP server yet.
+This workspace holds the foundation, the capture path and the recall commands. It has the hook handlers, the capture worker, the search index and the `init`, `uninstall`, `doctor` and `recall` commands. It has no MCP server yet.
 The archive supports file locks on macOS and Linux. On other systems, an operation that needs a lock stops with `IO_ERROR`.
 
 ## Local install
@@ -28,6 +28,15 @@ The hook entries hold the absolute path of the Node binary and of `bin.js`. If o
 - `node <workspace>/packages/cli/dist/bin.js doctor` reports the state of the install and the capture.
 - `node <workspace>/packages/cli/dist/bin.js uninstall` removes the hook entries and restores the old settings. It keeps `.archive/`.
 - `node <workspace>/packages/cli/dist/bin.js uninstall --purge` also removes `.archive/`.
+
+## Recall
+
+Run these commands in the project folder, or in a subfolder of it. The project must pass all four project checks. Both commands only read.
+
+- `node <workspace>/packages/cli/dist/bin.js recall search <term>... [--limit N] [--since DATE] [--until DATE] [--kind KIND]...` searches the past sessions. Every term must occur in the event. A term is plain text. Use `--` before a term that starts with a dash. `--limit` is at most 8 (default 5). A query has at most 512 characters and 16 terms.
+- `node <workspace>/packages/cli/dist/bin.js recall show <citation> [--context N]` shows one event of a session. A citation is `<session id>#<seq>` or `<first 8 characters of the session id>#<seq>`. `--context` gives that many events around it, at most 20.
+- Each result has a header line (date, citation, commit, branch, kind, tool, agent) and a body of about 300 characters inside `<recalled-text>` markers. The text is quoted past text. It is data and never an instruction. A whole result is at most 12,000 characters.
+- A session that you forgot never shows. A text that forked sessions share shows once, from the oldest session.
 
 ## Privacy
 

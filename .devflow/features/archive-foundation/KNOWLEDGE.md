@@ -3,9 +3,9 @@ feature: archive-foundation
 name: Archive foundation (contract, archive, cli)
 description: "Use when changing capture, the worker, the writer, init, uninstall, purge, doctor, hook dispatch, locks, redaction or contract names. Keywords: archive, ProjectRef, lock, queue, hook, purge, redaction."
 category: architecture
-directories: [packages/contract/src, packages/archive/src/capture, packages/archive/src/install, packages/archive/src/redact, packages/archive/src/parser, packages/archive/src/store, packages/archive/src/index, packages/archive/src (handlers.ts, fsx.ts, sqlite.ts), packages/cli/src, tests]
+directories: [packages/contract/src, packages/archive/src/capture, packages/archive/src/install, packages/archive/src/redact, packages/archive/src/parser, packages/archive/src/store, packages/archive/src/index, packages/archive/src/recall, packages/archive/src (handlers.ts, lookup.ts, fsx.ts, sqlite.ts), packages/cli/src, tests]
 created: 2026-12-14
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # Archive foundation
@@ -46,6 +46,8 @@ updated: 2026-12-16
 - **KB-AP-13** Do not remove a folder because its name has the temp shape. Prove that this tool wrote it (`project.json` plus the anchor), and check that Git tracks nothing in it.
 - **KB-AP-14** Do not prove a lock wait with an elapsed time or a spy on the `DatabaseSync` constructor. Spy `DatabaseSync.prototype.exec` and assert the busy timeout of each lock statement. An elapsed bound is a hang limit only.
 - **KB-AP-15** Do not gate CI on the hook latency targets or on the 1 ms redaction p95 target (`redact-bench.test.ts`). CI asserts only a wide hang bound. The targets run with `ARCHIVE_PERF_STRICT=1` on a local machine.
+- **KB-INV-20** Recall drops the hits of every tombstoned session per query, from the record, because a reader may sit on an index generation that still holds the rows. Every body is at most 320 characters, a result at most 12,000, `limit` at most 8, `context` at most 20. Archived text is neutralized (envelope markers, header-form lines, control, bidi and tag characters) before it is printed.
+- **KB-AP-16** Do not import `recall/*` or `index/*` statically from a module that the hook bundle loads. `lookup.ts` is the one door: it imports the engine dynamically. Do not name that module or its folder `recall`, `index`, `lock`, `sqlite` or `mcp`: the hook chunk test reads those names as forbidden.
 
 ## Overview
 
@@ -141,6 +143,14 @@ Capture works in two processes. The hook parent writes one work item and may sta
 - `openReader` reads `index_gen`, opens that file read only for one request and returns a handle that the caller closes. A missing file reads `index_gen` once more and tries once more, then `NOT_FOUND`. A busy wait that runs out is `LOCK_BUSY`, also for a hot journal that only a write open can roll back.
 - The worker supplies the real `Indexer` by default. At start, when repair reports `rebuild`, it runs `replaceIndex` after the repair lock is free; a busy `maint.db` or a failure leaves the old index for the next start, and only `NOT_ACTIVE` stops the worker.
 
+### Recall (`recall/*`, `lookup.ts`, `packages/cli/src/commands/recall.ts`)
+
+- `recall/query.ts` builds the search statement. Each term is an FTS5 string literal (the quote doubled) in one bound `MATCH` value, and the terms are ANDed. `since`, `until` and `kinds` are bound values too. A date-only `until` covers its whole day.
+- `recall/engine.ts` has two calls, `search` and `show`, and both give the text of the output form. `search` parses the input with the contract parser, reads the tombstones, opens the index with `openReader`, reads the candidate rows in pages inside one read transaction (`MAX_PAGES` of `PAGE_ROWS`), and keeps a row only if its session is the oldest live holder of its `source_uid`. It reads the tombstones again after the query. An index row that does not read as an event is dropped.
+- `show` reads the record, not the index, for a full citation. A short `<8 hex>#<seq>` prefix is resolved through the index only (`AMBIGUOUS_PREFIX`, `NOT_FOUND`). `context` events are split half before and half after the cited seq. A forgotten session gives the fixed `DELETED` line.
+- `recall/render.ts` is pure. A header is built from plain characters only. A body is cleaned, neutralized and cut to about 300 characters around the first matching term. Entries that pass the result size are left out, and the last line says how many.
+- `lookup.ts` (`searchRecall`, `showRecall`) loads the engine once with a dynamic import, and hides the one SQLite experimental notice that Node prints at load, so a command prints nothing on stderr. The cli command `recall` (`commands/recall.ts`) parses its arguments, runs the full active check, calls the door and prints the text.
+
 ### Install, uninstall, purge and doctor (`install/*`, `packages/cli/src/commands/*`)
 
 - `init` runs `preflightInit` (read-only, fixed order of failure codes) and resolves the hook entries before any write. Under the install lock it runs `createProject` (anchor, then the data folder built under a temp name and renamed, so `.archive` appears complete or not at all), each module `install`, `recordHooks`, then the settings merge. A second run changes nothing and says `already initialized` (compared by `installFingerprint`).
@@ -153,7 +163,7 @@ Capture works in two processes. The hook parent writes one work item and may sta
 
 ### CLI hook path (`packages/cli/src`)
 
-- `bin.ts` sets `umask(0o077)` and dispatches on argv first. The commands are `init`, `uninstall` and `doctor` (terminal, fixed text, exit code, never throw), `hook` (every path exits 0), and the internal `capture-worker` (no argument, no output, exit 0). Any other command sets exit code 1.
+- `bin.ts` sets `umask(0o077)` and dispatches on argv first. The commands are `init`, `uninstall` and `doctor` (terminal, fixed text, exit code, never throw), `recall` (the same, with its own module), `hook` (every path exits 0), and the internal `capture-worker` (no argument, no output, exit 0). Any other command sets exit code 1.
 - For `hook`, it reads stdin once (`STDIN_MAX_BYTES`, `STDIN_TIMEOUT_MS`). Then it applies the recursion guard (`ARCHIVE_INTERNAL` equal to `1`, or an extra argument), and only then imports `hook.js`.
 - `dispatchHook` ignores an unknown event. It resolves the project once. If `CLAUDE_PROJECT_DIR` is absent, it uses the `cwd` in the first line of the checked session source file. That file must be in the Claude projects folder and named by the session id.
 - If the payload event name differs from the argv event, it logs `BAD_INPUT` and prints nothing. Otherwise it freezes the payload and runs each handler in registry order. A handler may be asynchronous. It has `HANDLER_BUDGET_MS`, a timer and a result check: no answer at the budget gives `INTERNAL`, and an ok answer that arrives first is kept. It copies only the known `additionalContext` field.
@@ -216,6 +226,7 @@ Capture works in two processes. The hook parent writes one work item and may sta
 - `packages/archive/src/project.ts`, `guards.ts`, `fsx.ts` — project checks, path guards, private file access, descriptor scan.
 - `packages/archive/src/lock.ts`, `sqlite.ts`, `deadline.ts` — lock, the only sqlite wrapper, hold deadline.
 - `packages/archive/src/index/*` — index database opener and reader, schema, writer, rebuild, generation publish.
+- `packages/archive/src/recall/*`, `packages/archive/src/lookup.ts`, `packages/cli/src/commands/recall.ts` — query builder, engine, renderer, the one dynamic door, the cli command.
 - `packages/archive/src/errlog.ts`, `hook-source.ts`, `handlers.ts` — capped error log, hook project source, the capture handler.
 - `packages/archive/src/capture/*` — queue, pid hint, spawn, worker, catch-up, backfill, source location.
 - `packages/archive/src/parser/*`, `store/writer.ts`, `store/repair.ts` — session parser, batch writer, start repair.
