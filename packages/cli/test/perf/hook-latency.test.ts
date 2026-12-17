@@ -7,7 +7,7 @@ import { NAMES } from '@internal/contract';
 import type { HookEvent, ProjectRef } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
-import { archiveErrorLog, internalLines } from '../../../../tests/helpers/built-bin.js';
+import { MAX_HOOK_REPEATS, archiveErrorLog, internalLines, runBuiltHookKept } from '../../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../../tests/helpers/capture-batch.js';
 import { spawnWithStdin } from '../../../../tests/helpers/spawn.js';
 import { appendSourceFile, jsonl } from '../../../../tests/helpers/transcript.js';
@@ -38,9 +38,8 @@ const IDLE_STEPS = 500;
 const IDLE_LIMIT_MS = IDLE_STEPS * IDLE_STEP_MS;
 // `spawnWithStdin` kills a hook that runs longer than 5 s, so one run is at most this long.
 const HOOK_RUN_LIMIT_MS = 5_000;
-// The drain hooks that follow one hook that spent its handler budget (see `drainAfterOverrun`).
-const MAX_DRAINS = 3;
-const DRAIN_LIMIT_MS = MAX_DRAINS * (HOOK_RUN_LIMIT_MS + IDLE_LIMIT_MS) + IDLE_LIMIT_MS;
+// The drain after a hook that spent its handler budget: at most 1 + MAX_HOOK_REPEATS hooks, then one wait for idle.
+const DRAIN_LIMIT_MS = (1 + MAX_HOOK_REPEATS) * HOOK_RUN_LIMIT_MS + IDLE_LIMIT_MS;
 // The worst case of a test that passes: every run takes its full limit. A run that goes over fails its own check first.
 const NOOP_TEST_TIMEOUT_MS = (WARM_RUNS + 1) * HOOK_RUN_LIMIT_MS;
 const SPAWN_TEST_TIMEOUT_MS = (WARM_RUNS + 1) * (IDLE_LIMIT_MS + HOOK_RUN_LIMIT_MS + DRAIN_LIMIT_MS) + IDLE_LIMIT_MS;
@@ -125,13 +124,12 @@ function sampledHook(root: string): { readonly elapsed: number; readonly overran
 /**
  * A hook whose handler spends its time budget (for example a slow `fsync` on a shared CI runner) gets `INTERNAL` and
  * exits (contract 9.1a). It may exit before it spawns the worker, and a cut write leaves only a temp name. Its turn
- * then waits for the next hook. Run that next hook outside the samples until one keeps its budget, at most
- * `MAX_DRAINS` times, and wait for idle. The count of stored events at the end checks that every turn was stored.
+ * then waits for the next hook. Run that next hook outside the samples until one keeps its budget, and wait for idle.
  */
 async function drainAfterOverrun(root: string): Promise<string> {
-  for (let drain = 0; drain < MAX_DRAINS; drain += 1) {
-    if (!sampledHook(root).overran) return waitForIdle(root);
-  }
+  const drain = runBuiltHookKept(root, 'Stop', SESSION);
+  expect(drain.run).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
+  expect(drain.overran).toBe(false);
   return waitForIdle(root);
 }
 
@@ -161,6 +159,7 @@ it(`exits the spawn hook path within ${SPAWN_P95_LIMIT_MS} ms at p95 over ${WARM
     if (overran) {
       overruns += 1;
       expect(await drainAfterOverrun(root)).toBe('idle');
+      expect(storedEvents(project)).toBe(2 * (run + 1));
       continue;
     }
     // A hook that took the no-op path leaves nothing. The worker may already have stored its turn when this check runs.

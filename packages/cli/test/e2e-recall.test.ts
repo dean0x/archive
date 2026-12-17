@@ -33,7 +33,9 @@ afterEach(async () => {
  */
 function stopWithMarker(): number {
   writeSession(p.root, SESSION, turn(p.root, 1, `question ${MARKER}`, `answer ${MARKER}`));
-  expect(runBuiltHookKept(p.root, 'Stop', SESSION).run).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
+  const hook = runBuiltHookKept(p.root, 'Stop', SESSION);
+  expect(hook.overran).toBe(false);
+  expect(hook.run).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
   return performance.now();
 }
 
@@ -58,7 +60,9 @@ it('finds a turn by recall search within 5 s of its Stop hook, with a citation t
 it('prints the fixed recall line at SessionStart and no archived text, once the archive holds text', async () => {
   stopWithMarker();
   expect(await waitFor(() => searchMarker().stdout.includes(MARKER), AC2_SEARCH_LIMIT_MS)).toBe(true);
-  const start = runBuiltHookKept(p.root, 'SessionStart', SESSION).run;
+  const kept = runBuiltHookKept(p.root, 'SessionStart', SESSION);
+  expect(kept.overran).toBe(false);
+  const start = kept.run;
   expect(start).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   const output = JSON.parse(start.stdout) as { hookSpecificOutput: { hookEventName: string; additionalContext: string } };
   expect(Object.keys(output)).toEqual(['hookSpecificOutput']);

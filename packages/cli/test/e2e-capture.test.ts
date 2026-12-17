@@ -20,7 +20,11 @@ afterEach(async () => {
   rmSync(p.root, { recursive: true });
 });
 
-const runHook = (event: HookEvent, sessionId: string) => runBuiltHookKept(p.root, event, sessionId);
+function runHook(event: HookEvent, sessionId: string) {
+  const kept = runBuiltHookKept(p.root, event, sessionId);
+  expect(kept.overran).toBe(false);
+  return kept;
+}
 const stored = (sessionId: string): number => {
   const page = readEvents(p, sessionId, { limit: 100 });
   return page.ok ? page.value.events.length : 0;
