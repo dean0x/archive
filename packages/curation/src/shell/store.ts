@@ -1207,6 +1207,39 @@ export function readCitations(tx: ReadTx, itemId: ItemId): ShellResult<Listing<I
   return ok(Object.freeze({ total: total.value, shown: Object.freeze(links) }));
 }
 
+export interface ReviewSource {
+  readonly sessionId: SessionId;
+  readonly seq: number;
+  /** True when retention marked the source gone. */
+  readonly gone: boolean;
+}
+
+/**
+ * The source links that a review reads for each named item, at most `perItem` of them. A source link has no time,
+ * so the newest are the live links first, then the highest event numbers. At most `MAX_SNAPSHOT_ITEMS` items.
+ */
+export function readReviewSources(
+  store: Store, itemIds: readonly ItemId[], perItem: number, deadline: StoreDeadline,
+): ShellResult<ReadonlyMap<ItemId, readonly ReviewSource[]>> {
+  if (itemIds.length > MAX_SNAPSHOT_ITEMS) return curationErr('CURATION_LIMIT');
+  return withTx(store, { mode: 'read', deadline }, tx => {
+    const byItem = new Map<ItemId, ReviewSource[]>();
+    for (const id of itemIds) {
+      const links: ReviewSource[] = [];
+      for (const row of tx.all(`SELECT session_id, seq, gone FROM item_sources WHERE item_id = ?
+        ORDER BY gone, seq DESC, session_id DESC LIMIT ?`, id, perItem)) {
+        const sessionId = sessionOf(row.session_id);
+        const seq = int(row, 'seq');
+        const gone = flag(row, 'gone');
+        if (sessionId === undefined || seq === undefined || gone === undefined) return damaged();
+        links.push(Object.freeze({ sessionId, seq, gone }));
+      }
+      byItem.set(id, links);
+    }
+    return ok(byItem);
+  });
+}
+
 /** Set the review time, the due flag or both through the planner. A field that is left out keeps its value. */
 export function setReviewState(store: Store, update: ReviewUpdate, deadline: StoreDeadline): ShellResult<CommitReceipt> {
   const budget: BudgetPatch = {

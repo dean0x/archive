@@ -12,8 +12,8 @@ import type { ItemType } from '../src/core/schema.js';
 import {
   BACKOFF_MS, DELIVERY_RESERVE_READS, MAX_EVENT_READS, MAX_HEADER_PAGES, MAX_SCAN_READS, MIN_USER_EVENTS,
   NO_FAILURE, SLOT_DAY_MS, SPAWN_WINDOW_MS, advanceDelivery, advanceScan, canDeliver, canReadHeaderPage, canScan,
-  countEligible, crossedReviewThreshold, decideTrigger, maintenanceDue, modelGate, projectCursor, recordFailure,
-  reviewDue, reviewThresholdReached, slotCheck,
+  countEligible, crossedReviewThreshold, decideTrigger, failureKindOf, maintenanceDue, modelGate, projectCursor,
+  recordFailure, reviewDue, reviewThresholdReached, slotCheck,
 } from '../src/core/schedule.js';
 import type { GateInput, ScanPage, SessionCursor, SlotUse, TriggerInput } from '../src/core/schedule.js';
 import type { SecretScan } from '../src/core/text.js';
@@ -192,6 +192,31 @@ describe('failures and back-off', () => {
   test('a batch failure needs a bounded batch key', () => {
     expect(recordFailure(NO_FAILURE, 'batch', null, NOW)).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
     expect(recordFailure(NO_FAILURE, 'batch', 'x'.repeat(129), NOW)).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
+  });
+
+  test('TP-79 a code that the batch text can cause is a batch failure', () => {
+    for (const code of [
+      'CURATION_SCHEMA', 'CURATION_EVIDENCE', 'CURATION_TEXT', 'CURATION_LIMIT', 'CURATION_REFUSED', 'CURATION_MAX_TURNS',
+      'CURATION_PINNED', 'CURATION_TRANSITION',
+    ]) {
+      expect(failureKindOf(code), code).toBe('batch');
+    }
+  });
+
+  test('TP-79 a busy archive or store is busy and a stale or blocked run records nothing', () => {
+    for (const code of ['LOCK_BUSY', 'CONCURRENT_CHANGE']) expect(failureKindOf(code), code).toBe('busy');
+    for (const code of ['CURATION_STALE', 'CURATION_PURGE_PENDING', 'CURATION_CLAIM_HELD', 'CURATION_SLOT_LIMIT', 'NOT_ACTIVE']) {
+      expect(failureKindOf(code), code).toBe('none');
+    }
+  });
+
+  test('TP-81 every other code is an environment failure that never parks', () => {
+    for (const code of [
+      'NOT_FOUND', 'UNTRUSTED_FILE', 'NO_ANCHOR', 'CURATION_VERSION', 'CURATION_SIGNED_OUT', 'CURATION_USAGE_LIMIT',
+      'CURATION_TIMEOUT', 'IO_ERROR', 'SOMETHING_NEW',
+    ]) {
+      expect(failureKindOf(code), code).toBe('environment');
+    }
   });
 });
 

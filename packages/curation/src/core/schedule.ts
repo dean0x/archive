@@ -162,6 +162,28 @@ export interface FailureOutcome {
   readonly park: boolean;
 }
 
+const BATCH_CODES: ReadonlySet<string> = new Set([
+  'CURATION_SCHEMA', 'CURATION_EVIDENCE', 'CURATION_TEXT', 'CURATION_LIMIT', 'CURATION_REFUSED', 'CURATION_MAX_TURNS',
+  'CURATION_PINNED', 'CURATION_TRANSITION',
+]);
+const BUSY_CODES: ReadonlySet<string> = new Set(['LOCK_BUSY', 'CONCURRENT_CHANGE']);
+/** The work went stale or another owner holds it. Nothing failed, so nothing is recorded. */
+const BLOCKED_CODES: ReadonlySet<string> = new Set([
+  'CURATION_STALE', 'CURATION_PURGE_PENDING', 'CURATION_CLAIM_HELD', 'CURATION_SLOT_LIMIT', 'NOT_ACTIVE',
+]);
+
+/**
+ * The class of a failure code. A batch failure is a code that the text of the batch can cause. A busy archive or
+ * store is `busy`. A stale or blocked run is `none`, which records no failure. Every other code is an environment
+ * failure (no record, no CLI, sign-out, usage limit, time-out, a read or write error, an untrusted file): it backs
+ * off and never parks.
+ */
+export function failureKindOf(code: string): FailureKind | 'none' {
+  if (BLOCKED_CODES.has(code)) return 'none';
+  if (BUSY_CODES.has(code)) return 'busy';
+  return BATCH_CODES.has(code) ? 'batch' : 'environment';
+}
+
 function backoff(step: number, nowMs: number): number {
   return nowMs + (BACKOFF_MS[Math.min(step, BACKOFF_MS.length) - 1] ?? MAX_BACKOFF_MS);
 }

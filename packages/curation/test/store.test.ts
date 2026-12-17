@@ -11,8 +11,8 @@ import type { ItemId, ItemType } from '../src/core/schema.js';
 import { closeStore, createStore, deadlineIn, openStore, withTx } from '../src/shell/db.js';
 import type { Store, StoreOptions } from '../src/shell/db.js';
 import {
-  MAX_SNAPSHOT_SESSIONS, applyUserMutation, commitPlan, readActiveIndex, readOutbox, readReviewState, readSnapshot,
-  setReviewState, verifyGuard,
+  MAX_SNAPSHOT_ITEMS, MAX_SNAPSHOT_SESSIONS, applyUserMutation, commitPlan, readActiveIndex, readOutbox, readReviewSources,
+  readReviewState, readSnapshot, setReviewState, verifyGuard,
 } from '../src/shell/store.js';
 import { SLOT_DAY_MS, SPAWN_WINDOW_MS } from '../src/core/schedule.js';
 import {
@@ -1238,6 +1238,36 @@ describe('review state (amendment L-1)', () => {
       .toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
     expect(good(readReviewState(env.store, limit))).toEqual({ lastReviewMs: null, reviewDue: false });
     expect(revision(env)).toBe(0);
+  });
+});
+
+describe('review sources (AC-19)', () => {
+  it('reads at most the asked count of links for each item, live links first and then the highest event numbers', () => {
+    const env = setup();
+    seed(env, [{ slug: 'alpha' }, { slug: 'beta' }, { slug: 'empty' }]);
+    raw(env, db => {
+      const insert = db.prepare('INSERT INTO item_sources (item_id, session_id, seq, gone) VALUES (?, ?, ?, ?)');
+      insert.run(itemId('alpha'), sid(1), 50, 1);
+      insert.run(itemId('alpha'), sid(2), 3, 0);
+      insert.run(itemId('alpha'), sid(3), 9, 0);
+      insert.run(itemId('alpha'), sid(4), 9, 0);
+      insert.run(itemId('beta'), sid(1), 2, 1);
+    });
+
+    const found = good(readReviewSources(env.store, [itemId('alpha'), itemId('beta'), itemId('empty')], 2, limit));
+
+    expect(found.get(itemId('alpha'))).toEqual([
+      { sessionId: sid(4), seq: 9, gone: false }, { sessionId: sid(3), seq: 9, gone: false },
+    ]);
+    expect(found.get(itemId('beta'))).toEqual([{ sessionId: sid(1), seq: 2, gone: true }]);
+    expect(found.get(itemId('empty'))).toEqual([]);
+  });
+
+  it('refuses more items than a snapshot holds', () => {
+    const env = setup();
+    const many = Array.from({ length: MAX_SNAPSHOT_ITEMS + 1 }, (_, index) => itemId(`item${index}`));
+
+    expect(readReviewSources(env.store, many, 2, limit)).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
   });
 });
 
