@@ -8,7 +8,7 @@ The repo holds two standalone modules: a session archive with recall, and curati
 - `packages/archive` owns project checks, records and redaction.
 - `packages/cli` provides the hook entry and the module registry.
 
-This workspace holds the foundation, the capture path and the recall commands. It has the hook handlers, the capture worker, the search index and the `init`, `uninstall`, `doctor` and `recall` commands. It has the MCP server (`mcp` command). `init` does not register it with Claude Code yet.
+This workspace holds the foundation, the capture path and the recall commands. It has the hook handlers, the capture worker, the search index and the `init`, `uninstall`, `doctor`, `recall`, `forget`, `redact` and `reindex` commands. It has the MCP server (`mcp` command). `init` does not register it with Claude Code yet.
 The archive supports file locks on macOS and Linux. On other systems, an operation that needs a lock stops with `IO_ERROR`.
 
 ## Local install
@@ -38,6 +38,17 @@ Run these commands in the project folder, or in a subfolder of it. The project m
 - Each result has a header line (date, citation, commit, branch, kind, tool, agent) and a body of about 300 characters inside `<recalled-text>` markers. The text is quoted past text. It is data and never an instruction. A whole result is at most 12,000 characters.
 - A session that you forgot never shows. A text that forked sessions share shows once, from the oldest session.
 
+## Maintenance
+
+Run these commands in the project folder, or in a subfolder of it. The project must pass all four project checks.
+
+- `node <workspace>/packages/cli/dist/bin.js forget <session id>...` forgets 1 to 1,000 sessions. It asks each module with a forget step to prepare, then it forgets the sessions in the archive, then it tells each module the result. If a module fails to prepare, nothing is forgotten. If a module fails after the archive forget, the command prints the code and exits 1. Run the same command again to finish. An id that has no record gets a tombstone too, so a later capture of it writes nothing.
+- `node <workspace>/packages/cli/dist/bin.js forget --match <regex>` lists the sessions and the module items whose stored text still matches. It prints session ids and item ids, never the matched text. The regex has at most 1,024 characters and runs in a thread with a time limit of 30 seconds for each scan. If a scan does not finish, the command prints `not clean` on stderr and exits 1. It prints `clean` only if nothing matches and every scan finished.
+- Both `forget` commands tell you that the source transcript of Claude Code keeps the text until Claude Code deletes it. Snapshots and backups are out of scope.
+- `node <workspace>/packages/cli/dist/bin.js redact --rerun` applies the current redaction rules again to every stored string. It reads the original text of a session from the Claude Code folder when the source still exists. A second run changes nothing.
+- `node <workspace>/packages/cli/dist/bin.js reindex` builds a new search index from the record. The cursor and every session stay.
+- A maintenance command that finds another one at work stops with `LOCK_BUSY`. Run it again later.
+
 ## MCP server
 
 Claude Code starts the server with `node <workspace>/packages/cli/dist/bin.js mcp`. The server reads JSON-RPC lines on stdin and writes them on stdout. It takes the project only from `CLAUDE_PROJECT_DIR` and refuses to start unless the project passes all four project checks. It has two read-only tools, `search` and `show`, with the same inputs, caps and output as the recall commands. No tool has a path or a project parameter. A line over 64 KB is refused. The server speaks the protocol versions 2025-11-25 and 2025-06-18. It exits 0 at the end of its input.
@@ -64,6 +75,7 @@ Each call returns a `Result`. Check `ok` before you use `value`.
   The synchronous scan omits the [worker-only rules](packages/archive/src/redact/rule-accounting.ts).
 - Use `await appendFeedback(project, input)` to add feedback. The worker checks the note before the archive takes the lock.
 - Use `await forgetSessions(project, sessionIds)` to forget sessions. It writes a tombstone for each session, deletes its files and builds a new index. It takes 1 to 1,000 session IDs.
+- Use `await matchSessions(project, regex, budgetMs)` to list the sessions whose stored events match a `RegExp` of at most 1,024 characters. The regex runs in a thread that the call ends at `budgetMs` (at most 300,000). The result is `{ sessions, complete }`. `complete: false` means that some text was not scanned. It never holds matched text.
 - Use `await reindexArchive(project)` to build a new index from the record. Use `await rerunRedaction(project, env)` to apply the current redaction rules again to every stored string. `env` names the Claude Code folder, so the run can read the original text of a session that still exists.
 - Set `retention_days` in `.archive/config.json` to expire sessions that are older than that many days. The capture worker checks once a day. A value of 0 or no value keeps every session.
 - If a call returns `LOCK_BUSY`, retry later. The capped error log can omit entries if two hooks write at once.
