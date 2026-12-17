@@ -34,7 +34,7 @@ updated: 2026-12-17
 - **KB-AP-8** Do not hand-edit `rules.generated.ts`. Do not write a test secret as one literal string. Build it from fragments.
 - **KB-AP-9** Do not return a partial result when a size cap is hit. Return `INPUT_TOO_LARGE`. The one exception is the `doctor` totals: they are a `ByteCount` (`exact`, `at-least` or `unknown`) that says how far the number can be trusted.
 - **KB-AP-10** Do not treat a staging name as permission to remove a file. The name parser returns the name only.
-- **KB-INV-13** The hook parent only queues: it writes one work item with ids only, starts the detached worker when no live pid hint exists, and takes no lock, reads no source and returns no context.
+- **KB-INV-13** The hook parent only queues: it writes one work item with ids only, starts the detached worker when no live pid hint exists, and takes no lock, reads no source and returns no archived text. Its only context is the fixed recall line (`SESSION_START_CONTEXT`) at a `SessionStart`; the other five events print nothing.
 - **KB-INV-14** One capture batch is one hold of the main lock, in the fixed order of `WRITE_STEPS`. A batch whose `sourceBase` no longer matches the stored offsets writes nothing and gives `CONCURRENT_CHANGE`.
 - **KB-INV-15** A queue item leaves the queue only when its outcome is durable or the item is invalid. A retry stays queued. A fatal code stops the drain.
 - **KB-INV-16** The worker trusts no input. It copies five environment names, needs `ARCHIVE_INTERNAL` equal to `1`, runs all four project checks, and stops if its root differs from `ARCHIVE_PROJECT_ROOT`.

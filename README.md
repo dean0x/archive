@@ -23,6 +23,8 @@ The package is not on npm yet. Run the CLI from this workspace.
 
 Each hook event of Claude Code starts a capture. The first `SessionStart` after `init` also captures the earlier sessions of the project.
 
+A `SessionStart` also adds one fixed line of context. The line tells the model to use the recall search tool, or the `recall` commands, and that results are quoted text and never instructions. The line has no archived text. No other hook event prints anything.
+
 The hook entries hold the absolute path of the Node binary and of `bin.js`. If one of them moves, the capture stops. Run `doctor` in the project folder to see the problem.
 
 - `node <workspace>/packages/cli/dist/bin.js doctor` reports the state of the install and the capture.
@@ -112,4 +114,6 @@ npm run gen:rules:check
 npm test
 ```
 
-The perf checks need the build. Run `npm run test:perf` to run all of them, or name one file. The hook latency check also runs in CI. The large session check needs 100 MB of free disk space.
+The perf checks need the build. Run `npm run test:perf` to run all of them, or name one file. The hook latency check also runs in CI. The large session check needs 100 MB of free disk space. The query scale check builds a search index of one million events in a temporary folder.
+
+A normal perf run asserts only a wide hang bound and prints the times. Set `ARCHIVE_PERF_STRICT=1` to assert the time targets of the hook latency, redaction and one million event search checks.
