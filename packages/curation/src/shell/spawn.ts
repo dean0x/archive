@@ -43,8 +43,8 @@ const CONTEXT_OFF: Readonly<Record<string, string>> = Object.freeze({
 
 /**
  * The arguments of the model call. The fixed instructions are the system prompt; the events of the archive reach the
- * model only as JSON on stdin. No tool, a strict empty MCP config, one turn, no hook, user settings only, no slash
- * command and no stored session. `--bare` is not used.
+ * model only as JSON on stdin. No tool, a strict empty MCP config, one turn, no hook, user settings only, every
+ * permission prompt denied, no slash command and no stored session. `--bare` is not used.
  */
 export const CURATOR_ARGV: readonly string[] = Object.freeze([
   '-p',
@@ -56,6 +56,7 @@ export const CURATOR_ARGV: readonly string[] = Object.freeze([
   '--setting-sources', 'user',
   '--safe-mode',
   '--permission-mode', 'dontAsk',
+  '--permission-prompts', 'none',
   '--disable-slash-commands',
   '--no-session-persistence',
   '--output-format', 'json',

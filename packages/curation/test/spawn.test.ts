@@ -299,6 +299,8 @@ describe('the child arguments and input', () => {
     expect(after(argv, '--setting-sources')).toBe('user');
     expect(argv).toContain('--safe-mode');
     expect(after(argv, '--permission-mode')).toBe('dontAsk');
+    expect(argv.indexOf('--permission-prompts')).toBe(argv.indexOf('--permission-mode') + 2);
+    expect(after(argv, '--permission-prompts')).toBe('none');
     expect(argv).toContain('--disable-slash-commands');
     expect(argv).toContain('--no-session-persistence');
     expect(after(argv, '--output-format')).toBe('json');
