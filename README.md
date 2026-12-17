@@ -8,7 +8,7 @@ The repo holds two standalone modules: a session archive with recall, and curati
 - `packages/archive` owns project checks, records and redaction.
 - `packages/cli` provides the hook entry and the module registry.
 
-This workspace holds the foundation, the capture path and the recall commands. It has the hook handlers, the capture worker, the search index and the `init`, `uninstall`, `doctor`, `recall`, `forget`, `redact` and `reindex` commands. It has the MCP server (`mcp` command), and `init` registers it with Claude Code (see "MCP server").
+This workspace holds the foundation, the capture path and the recall commands. It has the hook handlers, the capture worker, the search index and the `init`, `uninstall`, `doctor`, `recall`, `forget`, `redact` and `reindex` commands. It has the MCP server (`mcp` command), and `init` registers it with Claude Code (see "MCP server"). It also holds curation, with its hook handler, its worker and the `curation <sub>` commands.
 The archive supports file locks on macOS and Linux. On other systems, an operation that needs a lock stops with `IO_ERROR`.
 
 ## Local install
@@ -57,6 +57,25 @@ Claude Code starts the server with `node <workspace>/packages/cli/dist/bin.js mc
 
 `init` registers the server with `claude mcp add --scope local archive -- <node> <bin.js> mcp`. It runs `claude` by argv in the project folder. It never edits `~/.claude.json`, writes no `.mcp.json` and writes no approval key. Claude Code keys the local scope by the main checkout, so one entry serves the repo and all its linked worktrees. `uninstall` runs `claude mcp remove archive -s local` and removes the entry only when its command is exactly the one that `init` writes. An entry with the name `archive` and another command stays, and `init`, `uninstall` and `doctor` report it. If `claude` is missing or a `claude` call fails, `init` still succeeds, recall works through the CLI only, and `doctor` reports `recall.cliOnly`.
 
+## Curation commands
+
+`init` also installs curation. It needs a trusted `claude` file on the search path. If `init` finds none, it stops with `NOT_FOUND`. Install `claude`, then run `init` again.
+Curation does not start in a folder that is not a git project. `init` still succeeds there.
+
+Run `node <workspace>/packages/cli/dist/bin.js curation <sub>` in the project folder. `<sub>` is one of these subcommands:
+
+- `status` shows the state of the store, the item counts and the review. It prints `curation: not installed` when the project has no store.
+- `show <item>` shows one item and its sources.
+- `pin <item>` keeps the item as it is, so the curator cannot change it. `unpin <item>` removes that protection.
+- `retire <item>` retires an item.
+- `accept <item>` makes a candidate active.
+- `restore <item>` brings back a retired item.
+- `promote <item>` makes an active item a skill.
+- `purge <item>` removes an item and every copy of it.
+- `doctor` reports the state of the curation install in fixed fields.
+
+Each command prints its result and sets the exit code. A failed command prints one error code and one fixed message. It never prints the text of an argument.
+
 ## Privacy
 
 - The archive keeps all data on this machine, in `.archive/` in the project folder. It sends nothing over a network.
@@ -86,19 +105,23 @@ Each call returns a `Result`. Check `ok` before you use `value`.
 
 ## Curation API
 
-Import the curation library from `@internal/curation`. In this release it is a library only.
-It is not active. It has no CLI command and no hook. A later release registers them.
+Import the curation entry from `@internal/curation`. The cli registers it next to the archive.
+The entry is light. It loads no `node:sqlite`, no store and no worker thread when a hook starts.
+Each part that needs them loads when its command runs.
 
-- `forgetParticipant` is the forget participant of the contract. Use `createForgetParticipant` to set options.
-  The caller runs `prepare`, then the archive forget, then `complete`. `match` returns item IDs and a `complete` flag.
-- `commands` holds the command descriptors `status`, `show`, `purge`, `pin`, `unpin`, `retire`, `accept`, `restore` and `promote`.
-  The library also exports each descriptor alone, for example `statusCommand` and `promoteCommand`.
-  Use `formatStatus`, `formatShow`, `formatPurge`, `formatMutation` and `formatPromote` to make the text of each report.
-- `install`, `uninstall`, `doctor`, `purgeParticipant` and `validateExecutable` are the lifecycle functions, typed with the contract.
-  Use `createLifecycle` to set the archive, the search path, the version runner and the child control.
-  `install` stores the trusted record of the `claude` file. `validateExecutable` checks that record before a probe or a launch.
-  `doctor` returns a report of fixed fields: codes, counts, flags and a version number, with no path and no text.
-- `ArchivePort`, `StagePort` and `StageText` are the port types. The default port uses the public archive API.
+- `handlers` is the list of hook handlers. One handler serves every event. It loads the index at a session start and starts the detached worker.
+- `await loadCuration()` loads the lifecycle once. The contract types `install`, `uninstall`, `purge` and `forget` as synchronous.
+  Await `loadCuration` before you call them. A second call changes nothing. A failed load returns `INTERNAL`.
+  A call to one of those functions before a successful load also returns `INTERNAL`.
+- `install` and `uninstall` are the lifecycle functions of the contract. `install` stores the trusted record of the `claude` file.
+  In a project with no git anchor, both return `ok` and write nothing.
+- `purge` is the purge participant. It removes all curation files before it returns, and it fails closed when a worker holds a claim.
+- `forget` is the forget participant. The caller runs `prepare`, then the archive forget, then `complete`.
+  `match` returns item IDs and a `complete` flag. The archive has no forget command yet, so no command calls `forget` today.
+- `doctor` loads the lifecycle at its first call. It returns a report of fixed fields: codes, counts, flags and a version number, with no path and no text.
+- `runCurationCommand(argv, { cwd })` runs one `curation <sub>` command. `argv` holds the subcommand and its arguments.
+  It returns the exit code, the lines for stdout and the lines for stderr. A failed load throws, and the bin prints `INTERNAL`.
+- `runCurationWorker()` runs the detached worker. It prints nothing.
 - The store is `.archive/curation/curation.db`. It uses rollback-journal mode.
   The library refuses a store with a `-wal` or `-shm` file next to it.
 - A participant returns contract error codes only. Curation codes stay inside the library.
