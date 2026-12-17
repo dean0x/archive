@@ -158,16 +158,17 @@ describe('uninstall', () => {
     expect(await runUninstall(context(root), { purge: false })).toMatchObject({ exitCode: 0, stdout: ['uninstalled'] });
   });
 
-  it('gives IO_ERROR when claude cannot remove our own entry, keeps the data, and a new run finishes', async () => {
+  it.each([false, true])('gives IO_ERROR when claude cannot remove our own entry, keeps the entry and the data, and a new run finishes (purge: %s)', async purge => {
     const root = fresh();
     await runInit(context(root));
     fake.mode({ removeFails: true });
-    const failed = await runUninstall(context(root), { purge: true });
+    const failed = await runUninstall(context(root), { purge });
     expect(failed).toMatchObject({ exitCode: 1, stdout: [], stderr: [expect.stringMatching(/^IO_ERROR: /u)] });
+    expect(fake.entries(root)[NAME]).toMatchObject(ours);
     expect(existsSync(join(root, NAMES.dataDir, NAMES.project))).toBe(true);
     fake.mode({});
-    expect(await runUninstall(context(root), { purge: true })).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged'] });
+    expect(await runUninstall(context(root), { purge })).toMatchObject({ exitCode: 0, stdout: [purge ? 'uninstalled and purged' : 'uninstalled'] });
     expect(fake.entries(root)).toEqual({});
-    expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
+    expect(existsSync(join(root, NAMES.dataDir))).toBe(!purge);
   });
 });
