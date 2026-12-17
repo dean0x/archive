@@ -1,6 +1,6 @@
 import {
   closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync,
-  readdirSync, realpathSync, renameSync, unlinkSync, writeSync,
+  readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { isAbsolute, join, normalize } from 'node:path';
@@ -497,4 +497,92 @@ export function listUserDirectory(path: string, expected: FileIdentity, max: num
   const after = inspectUserLeaf(path, 'directory');
   if (!after.ok) return after;
   return sameFile(after.value, expected) ? ok(names) : err('CONCURRENT_CHANGE');
+}
+
+// ---- The executable of the install record ----
+const GROUP_OTHER_WRITE = 0o022n;
+const EXECUTE_BITS = 0o111n;
+const ROOT_UID = 0n;
+
+/**
+ * Look for a file called `name` in the folders, in the order given. The first folder that holds an entry of that
+ * name decides, as in a shell, and the result is the physical path of that entry. An entry that cannot be
+ * resolved is untrusted. The caller bounds the list.
+ */
+export function findOnPath(dirs: readonly string[], name: string): Result<string> {
+  for (const dir of dirs) {
+    const candidate = join(dir, name);
+    try {
+      lstatSync(candidate);
+    } catch {
+      continue;
+    }
+    try {
+      return ok(realpathSync(candidate));
+    } catch {
+      return err('UNTRUSTED_FILE');
+    }
+  }
+  return err('NOT_FOUND');
+}
+
+/**
+ * The identity of an executable that curation may launch. The path must be its own physical path, so no link lies
+ * on the way. The leaf must be a regular file that this user or root owns, with an execute bit and no write bit
+ * for the group or for others. An absent file is `NOT_FOUND`. Any other doubt is `UNTRUSTED_FILE`.
+ */
+export function inspectExecutable(path: string): Result<BigIntStats> {
+  if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
+  let stat: BigIntStats;
+  try {
+    if (realpathSync(path) !== path) return err('UNTRUSTED_FILE');
+    stat = lstatSync(path, { bigint: true });
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? err('NOT_FOUND') : err('UNTRUSTED_FILE');
+  }
+  const owned = stat.uid === BigInt(currentUid()) || stat.uid === ROOT_UID;
+  const safe = stat.isFile() && owned && (stat.mode & GROUP_OTHER_WRITE) === 0n && (stat.mode & EXECUTE_BITS) !== 0n;
+  return safe ? ok(stat) : err('UNTRUSTED_FILE');
+}
+
+// ---- Private files that the purge removes ----
+
+/** Remove a private file. An absent file is `false`. A link, a file of another owner or any other leaf is refused and stays. */
+export function removePrivateFile(path: string): Result<boolean> {
+  const current = inspectLeaf(path, 'file');
+  if (!current.ok) return current;
+  if (current.value === undefined) return ok(false);
+  try {
+    unlinkSync(path);
+    return ok(true);
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? ok(false) : err('IO_ERROR');
+  }
+}
+
+/** The sorted names in a private folder, or undefined when it is absent. More than `max` names are refused. */
+export function listPrivateDirectory(path: string, max: number): Result<readonly string[] | undefined> {
+  const dir = inspectLeaf(path, 'directory');
+  if (!dir.ok) return dir;
+  if (dir.value === undefined) return ok(undefined);
+  let names: string[];
+  try {
+    names = readdirSync(path).sort();
+  } catch {
+    return err('IO_ERROR');
+  }
+  return names.length > max ? err('INPUT_TOO_LARGE') : ok(names);
+}
+
+/** Remove a private folder that holds nothing. A folder with an entry stays. */
+export function removeEmptyPrivateDirectory(path: string): Result<void> {
+  const dir = inspectLeaf(path, 'directory');
+  if (!dir.ok) return dir;
+  if (dir.value === undefined) return ok(undefined);
+  try {
+    rmdirSync(path);
+    return ok(undefined);
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('IO_ERROR');
+  }
 }

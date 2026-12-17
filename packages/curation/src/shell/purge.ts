@@ -48,12 +48,12 @@ export interface PurgeDeps extends FinishDeps {
   readonly newToken: () => string;
 }
 
-function sameOwner(a: ClaimInfo, b: ClaimInfo): boolean {
+export function sameOwner(a: ClaimInfo, b: ClaimInfo): boolean {
   return a.pid === b.pid && a.generation === b.generation && a.claimedMs === b.claimedMs;
 }
 
 /** The claim of a worker that still runs: the heartbeat is recent and the install generation is current. */
-function liveOwner(store: Store, nowMs: number, deadline: StoreDeadline): ShellResult<ClaimInfo | null> {
+export function liveOwner(store: Store, nowMs: number, deadline: StoreDeadline): ShellResult<ClaimInfo | null> {
   return withTx(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;

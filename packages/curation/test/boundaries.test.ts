@@ -195,19 +195,27 @@ describe('package boundaries', () => {
 
 describe('no second path guard', () => {
   // TP-159
-  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets five files use it', () => {
+  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets six files use it', () => {
     expect([...new Set(specs('shell/fsguard.ts'))].sort()).toEqual(['@internal/contract', 'node:fs', 'node:path']);
     const users = filesImporting(ref => /(^|\/)fsguard\.js$/u.test(ref.spec));
-    expect(users).toEqual(['shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/promote.ts', 'shell/store.ts']);
+    expect(users).toEqual([
+      'shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/executable.ts', 'shell/promote.ts', 'shell/store.ts',
+    ]);
   });
 
   // TP-159
-  it('calls the archive guardPath or checkClaudeDir in every file that uses fsguard.ts, and declares no guard of its own', () => {
+  it('calls the archive guardPath or checkClaudeDir in every file that uses fsguard.ts for a project path, and declares no guard of its own', () => {
     for (const file of ['shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/promote.ts', 'shell/store.ts']) {
       expect(readFileSync(join(SRC, file), 'utf8'), file).toMatch(/\.(guardPath|checkClaudeDir)\(/u);
     }
     const copies = ALL.filter(file => ['guardPath', 'checkActiveProject', 'checkClaudeDir'].some(name => declaredNames(join(SRC, file)).has(name)));
     expect(copies).toEqual([]);
+  });
+
+  // TP-159
+  it('limits executable.ts to the checks of a file outside the project, which no project path guard covers', () => {
+    const used = importsOf(join(SRC, 'shell/executable.ts')).filter(ref => /(^|\/)fsguard\.js$/u.test(ref.spec)).flatMap(ref => ref.names);
+    expect([...used].sort()).toEqual(['findOnPath', 'inspectExecutable']);
   });
 
   // The archive decision is final: when the archive guard refuses a path, nothing is created or opened behind it.

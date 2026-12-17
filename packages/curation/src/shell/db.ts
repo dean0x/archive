@@ -23,7 +23,8 @@ export const STORE_FILE = 'curation.db';
 
 const PRIVATE_UMASK = 0o077;
 const MAX_BUSY_MS = 600_000;
-const STORE_DIR = join(NAMES.dataDir, NAMES.curationDir);
+/** The curation folder, relative to the project root. */
+export const STORE_DIR = join(NAMES.dataDir, NAMES.curationDir);
 const SIDECARS = [NAMES.walSuffix, NAMES.shmSuffix, NAMES.journalSuffix] as const;
 
 // STRICT tables with cheap CHECK limits. Retained history and graveyard copies own their source rows,
