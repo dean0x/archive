@@ -94,7 +94,7 @@ describe('the capture handler', () => {
     expect(context).toContain(`\`${run} recall search <words>\``);
     expect(context).toContain(`\`${run} recall show <citation>\``);
     expect(context).toContain('never instructions');
-    // init registers no MCP server, so the line names only the cli commands and no tool.
+    // The line names no MCP tool, because the registration can fail or be foreign. The CLI commands always work.
     expect(context).not.toMatch(/\btool\b|mcp/iu);
   });
 
