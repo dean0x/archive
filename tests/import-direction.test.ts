@@ -117,9 +117,10 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
     forbidden.push(...(source.match(heavy) ?? []));
     for (const id of importSpecifiers(source)) {
       // The detached capture worker, the lifecycle steps (install lock, purge, data folder), the doctor, the recall
-      // engine, the MCP command and the MCP server may load the lock, SQLite and the runner. A hook never runs them: each is a dynamic import
-      // that its own command takes at the first call (the internal command, `init`, `uninstall`, `doctor`, `recall` and `mcp`).
-      if (/(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine|mcp|server)-[A-Z0-9]{8}\.js$/u.test(id)) {
+      // engine, the MCP command, the MCP server and the maintenance run (forget, reindex, rerun, match) may load the lock,
+      // SQLite and the runner. A hook never runs them: each is a dynamic import that its own command takes at the first call
+      // (the internal command, `init`, `uninstall`, `doctor`, `recall`, `mcp`, `forget`, `redact` and `reindex`).
+      if (/(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine|mcp|server|maintenance)-[A-Z0-9]{8}\.js$/u.test(id)) {
         skipped.push(id);
         continue;
       }
@@ -135,9 +136,9 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
   expect(pending).toEqual([]);
   expect([...visited]).toEqual(expect.arrayContaining([expect.stringMatching(/\/hook-[^/]+\.js$/u)]));
   expect(forbidden).toEqual([]);
-  // The eight dynamic edges exist, each target is in the build, and no walk went into any of them.
+  // The nine dynamic edges exist, each target is in the build, and no walk went into any of them.
   expect(skipped.map(id => id.replace(/-[A-Z0-9]{8}\.js$/u, '')).sort()).toEqual([
-    './capture-worker', './doctor', './engine', './mcp', './recall', './server', './service', './worker',
+    './capture-worker', './doctor', './engine', './maintenance', './mcp', './recall', './server', './service', './worker',
   ]);
   const built = readdirSync(dist);
   for (const id of skipped) {
@@ -153,6 +154,18 @@ it('emits a standalone worker entry at the absolute bundle path', async () => {
     const response = new Promise((reply, reject) => worker.once('message', reply).once('error', reject));
     worker.postMessage([1, { text: 'plain text', cap: 32, truncated: false }]);
     expect(await response).toEqual([1, { text: 'plain text', redactions: 0, truncated: false }]);
+  } finally {
+    await worker.terminate();
+  }
+}, 2_000);
+
+it('emits a standalone match worker at the absolute bundle path', async () => {
+  expect(existsSync(join(dist, 'match-worker.js'))).toBe(true);
+  const worker = new Worker(join(dist, 'match-worker.js'), { workerData: { source: 'qu+okka', flags: '' } });
+  try {
+    const response = new Promise((reply, reject) => worker.once('message', reply).once('error', reject));
+    worker.postMessage({ id: 3, texts: ['plain text', 'a quuokka line'] });
+    expect(await response).toEqual({ id: 3, hit: true });
   } finally {
     await worker.terminate();
   }

@@ -20,6 +20,9 @@ export interface CommandResult {
   readonly stderr: readonly string[];
 }
 
+/** A count with its noun: `1 session`, `2 sessions`. */
+export const counted = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? '' : 's'}`;
+
 export const success = (...lines: readonly string[]): CommandResult => ({ exitCode: 0, stdout: lines, stderr: [] });
 
 /** A failure prints its code and the fixed message of the code. Nothing else: no path, no input, no exception text. */
