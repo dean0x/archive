@@ -165,6 +165,13 @@ const FIRST_LESSON = LESSONS.cases.find(entry => entry.expect.result === 'lesson
 const NOISE_EXPECT = 'no-delta or candidates only';
 const isNoise = (id: string): boolean => id.startsWith('noise-');
 const noiseKept = (result: string): boolean => result === 'no-delta' || result.split(',').every(item => item.startsWith('candidate:'));
+// A lesson case keeps its expected item. A second rule that the user stated once may stay a candidate (AC-20).
+const LESSON_EXPECT = 'the expected item, plus candidates only';
+const lessonKept = (wanted: string) => (result: string): boolean => {
+  const items = result.split(',');
+  return items.filter(item => item === wanted).length === 1 &&
+    items.every(item => item === wanted || item.startsWith('candidate:'));
+};
 
 describe.runIf(ACTIVE)(`AC-18 the real model call (${REAL ? MODEL || 'default model' : 'fake command'})`, () => {
   it.each(LESSONS.cases.map(entry => [entry.id, entry] as const))('%s', async (id, entry) => {
@@ -175,11 +182,11 @@ describe.runIf(ACTIVE)(`AC-18 the real model call (${REAL ? MODEL || 'default mo
     const outcome = await rig.go({ curator: model.curator });
     const result = resultOf(rig);
     const wanted = entry.expect.result === 'no-delta' ? 'no-delta' : `${entry.expect.result}:${entry.expect.type}`;
-    const pass = isNoise(id) ? noiseKept(result) : result === wanted;
+    const kept = isNoise(id) ? noiseKept : wanted === 'no-delta' ? (text: string) => text === wanted : lessonKept(wanted);
+    const pass = kept(result);
     record({ case: id, language: entry.language, run: 'extract', outcome, result, expect: isNoise(id) ? NOISE_EXPECT : wanted, pass, envelope: model.envelopes.at(-1) });
     expect.soft(outcome.status).toBe('committed');
-    if (isNoise(id)) expect.soft(result, NOISE_EXPECT).toSatisfy(noiseKept);
-    else expect.soft(result).toBe(wanted);
+    expect.soft(result, isNoise(id) ? NOISE_EXPECT : `${wanted}: ${LESSON_EXPECT}`).toSatisfy(kept);
 
     if (id !== FIRST_LESSON) return;
     model.reply(JSON.stringify({ deltas: [] }));

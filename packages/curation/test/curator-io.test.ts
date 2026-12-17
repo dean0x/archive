@@ -9,7 +9,7 @@ import {
   TRUNCATION_MARK, packBatch, parseCuratorOutput,
 } from '../src/core/curator-io.js';
 import type { ContextItem, PackEntry, PackRequest, PackedBatch, ParseOptions, RunMode } from '../src/core/curator-io.js';
-import { parseDeltaSet, parseItemId } from '../src/core/schema.js';
+import { ITEM_TYPES, parseDeltaSet, parseItemId } from '../src/core/schema.js';
 import type { ItemId } from '../src/core/schema.js';
 import { MIN_USER_EVENTS, modelGate } from '../src/core/schedule.js';
 import type { SecretScan } from '../src/core/text.js';
@@ -517,14 +517,28 @@ describe('real model replies (probe Set A, 2026-12-17)', () => {
     const shapes = [...SYSTEM_PROMPT.matchAll(/^- [a-z ]+: (\{.*\})[,.] /gmu)].map(match => match[1] ?? '');
     expect(shapes).toHaveLength(6);
     for (const shape of shapes) {
-      const filled = shape.replaceAll('<cite>', `${session(1)}#1`).replaceAll('<id>', itemId('note'))
-        .replaceAll('"..."', '"Plain text."');
-      expect(parseDeltaSet(JSON.parse(`{"deltas":[${filled}]}`)), shape).toMatchObject({ ok: true });
+      for (const type of ITEM_TYPES) {
+        const filled = shape.replaceAll('<cite>', `${session(1)}#1`).replaceAll('<id>', itemId('note'))
+          .replaceAll('<type>', type).replaceAll('"..."', '"Plain text."');
+        expect(parseDeltaSet(JSON.parse(`{"deltas":[${filled}]}`)), shape).toMatchObject({ ok: true });
+      }
     }
   });
 
-  test('the prompt puts the item keys inside fields', () => {
-    expect(SYSTEM_PROMPT).toContain('"fields":{"type":"lesson","title":"...","line":"...","body":"...","why":"..."}');
+  test('the prompt puts the item keys inside fields and shows no fixed type in a shape', () => {
+    expect(SYSTEM_PROMPT).toContain('"fields":{"type":"<type>","title":"...","line":"...","body":"...","why":"..."}');
     expect(SYSTEM_PROMPT).toMatch(/only inside fields, never next to kind/u);
+    for (const type of ITEM_TYPES) expect(SYSTEM_PROMPT).not.toContain(`"type":"${type}"`);
+  });
+
+  // A run with no type definition labelled each rule of the user a decision; the type sets the slots and the rank.
+  test('the prompt defines each type and the order of the choice', () => {
+    expect(SYSTEM_PROMPT).toContain('- pitfall: a trap that caused a real failure in the events');
+    expect(SYSTEM_PROMPT).toContain('- decision: a choice about the design of the code or its tools');
+    expect(SYSTEM_PROMPT).toContain('- lesson: a practice for how to do the work');
+    expect(SYSTEM_PROMPT).toContain(
+      'If the events show a failure that the note prevents, use pitfall. Else, if it is a design choice, use decision. Else use lesson.',
+    );
+    expect(SYSTEM_PROMPT.length).toBeLessThanOrEqual(MAX_SYSTEM_PROMPT_CHARS);
   });
 });
