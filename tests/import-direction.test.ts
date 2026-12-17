@@ -119,8 +119,10 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
       // The detached capture worker, the lifecycle steps (install lock, purge, data folder), the doctor, the recall
       // engine, the MCP command, the MCP server and the maintenance run (forget, reindex, rerun, match) may load the lock,
       // SQLite and the runner. A hook never runs them: each is a dynamic import that its own command takes at the first call
-      // (the internal command, `init`, `uninstall`, `doctor`, `recall`, `mcp`, `forget`, `redact` and `reindex`).
-      if (/(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine|mcp|server|maintenance)-[A-Z0-9]{8}\.js$/u.test(id)) {
+      // (the internal command, `init`, `uninstall`, `doctor`, `recall`, `mcp`, `forget`, `redact` and `reindex`). The
+      // feedback writer loads at the first feedback call of the curation worker. The curation lifecycle, its commands and
+      // its worker load the same way.
+      if (/(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine|mcp|server|maintenance|feedback|lifecycle|cli)-[A-Z0-9]{8}\.js$/u.test(id)) {
         skipped.push(id);
         continue;
       }
@@ -136,9 +138,11 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
   expect(pending).toEqual([]);
   expect([...visited]).toEqual(expect.arrayContaining([expect.stringMatching(/\/hook-[^/]+\.js$/u)]));
   expect(forbidden).toEqual([]);
-  // The nine dynamic edges exist, each target is in the build, and no walk went into any of them.
+  // The thirteen dynamic edges exist, each target is in the build, and no walk went into any of them. The two `./worker`
+  // edges are the runner worker of the archive and the curation worker.
   expect(skipped.map(id => id.replace(/-[A-Z0-9]{8}\.js$/u, '')).sort()).toEqual([
-    './capture-worker', './doctor', './engine', './maintenance', './mcp', './recall', './server', './service', './worker',
+    './capture-worker', './cli', './doctor', './engine', './feedback', './lifecycle', './maintenance', './mcp',
+    './recall', './server', './service', './worker', './worker',
   ]);
   const built = readdirSync(dist);
   for (const id of skipped) {

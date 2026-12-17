@@ -1,10 +1,14 @@
+// The doors of the package: each heavy module loads by a dynamic import at its first call, so a hook process never
+// loads it. The doors are the recall engine (searchRecall, showRecall), the MCP server (runMcpServer), the maintenance
+// run (forgetSessions, reindexArchive, rerunRedaction, matchSessions) and the feedback writer (appendFeedback).
 import { err, ok } from '@internal/contract';
-import type { ProjectRef, Result } from '@internal/contract';
+import type { FeedbackInput, ProjectRef, Result } from '@internal/contract';
 import type { McpStreams } from './mcp/server.js';
 import type { ForgetReport, MatchReport, RerunReport, ReindexReport } from './maintenance.js';
 
 type Engine = typeof import('./recall/engine.js');
 type Maintenance = typeof import('./maintenance.js');
+type Feedback = typeof import('./store/feedback.js');
 
 /** Node prints this one notice when `node:sqlite` loads. The notice is no news to the user of a recall command. */
 function isSqliteNotice(warning: unknown, rest: readonly unknown[]): boolean {
@@ -102,4 +106,21 @@ export async function rerunRedaction(p: ProjectRef, env: unknown): Promise<Resul
 export async function matchSessions(p: ProjectRef, regex: unknown, budgetMs: unknown): Promise<Result<MatchReport>> {
   const loaded = await loadMaintenance();
   return loaded.ok ? loaded.value.matchSessions(p, regex, budgetMs) : loaded;
+}
+
+// One load per process. The feedback writer loads the redaction runner and the lock.
+let feedback: Promise<Result<Feedback>> | undefined;
+
+function loadFeedback(): Promise<Result<Feedback>> {
+  feedback ??= import('./store/feedback.js').then(
+    (loaded): Result<Feedback> => ok(loaded),
+    (): Result<Feedback> => err('INTERNAL'),
+  );
+  return feedback;
+}
+
+/** Append one feedback event (contract section 6). A failed load of the writer is `INTERNAL`, never a throw. */
+export async function appendFeedback(p: ProjectRef, e: FeedbackInput): Promise<Result<{ id: string }>> {
+  const loaded = await loadFeedback();
+  return loaded.ok ? loaded.value.appendFeedback(p, e) : loaded;
 }
