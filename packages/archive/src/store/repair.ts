@@ -129,6 +129,31 @@ export function removeSessionFiles(p: ProjectRef, ids: ReadonlySet<string>): Res
   return files.ok ? purgeTombstoned(p, files.value, ids, { raise: () => ok(undefined) }, true) : files;
 }
 
+/**
+ * Remove what a crashed rerun left: the temp files of events files in the month folders and of `feedback.jsonl`.
+ * Only a caller that holds `maint.db` may call it, because a live rerun owns such temp files.
+ */
+export function removeMaintenanceTemps(p: ProjectRef): Result<void> {
+  const files = listSessionFiles(p);
+  if (!files.ok) return files;
+  for (const file of files.value) {
+    const base = tempBase(file.name);
+    if (base === undefined || sessionFile(base)?.kind !== 'events') continue;
+    const path = sessionFilePath(file);
+    if (!path.ok) return path;
+    const removal = removeFile(p, path.value);
+    if (!removal.ok) return removal;
+  }
+  const listed = listArchive(p);
+  if (!listed.ok) return listed;
+  for (const name of listed.value) {
+    if (tempBase(name) !== NAMES.feedback) continue;
+    const removal = removeFile(p, archivePath(name));
+    if (!removal.ok) return removal;
+  }
+  return ok(undefined);
+}
+
 /** Only files that the main lock alone guards: a maintenance run may prepare other temp files while it lives. */
 function removeLeftoverTemps(p: ProjectRef, files: readonly SessionFile[]): Result<void> {
   for (const file of files) {

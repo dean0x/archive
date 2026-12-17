@@ -13,7 +13,8 @@ const MAX_SCAN_BYTES = 1024 ** 3;
 const LF = 0x0a;
 
 type Parser<T> = (data: unknown) => Result<T>;
-type Visitor<T> = (value: T) => Result<boolean>;
+/** The visitor gets each record and the byte offset after its line. */
+type Visitor<T> = (value: T, end: number) => Result<boolean>;
 
 function decode<T>(bytes: Buffer, parse: Parser<T>): Result<T> {
   if (!isUtf8(bytes)) return err('IO_ERROR');
@@ -31,12 +32,12 @@ export function readJsonRecord<T>(p: ProjectRef, relPath: string, maxBytes: numb
   return bytes.ok ? decode(bytes.value, parse) : bytes;
 }
 
-function scan<T>(fd: number, size: bigint, parse: Parser<T>, visit: Visitor<T>): Result<void> {
+function scan<T>(fd: number, size: bigint, parse: Parser<T>, visit: Visitor<T>, start: number): Result<void> {
   const block = Buffer.alloc(BLOCK_BYTES);
   const line = Buffer.alloc(LINE_BYTES);
   const end = size > BigInt(MAX_SCAN_BYTES) ? MAX_SCAN_BYTES : Number(size);
   let used = 0;
-  for (let position = 0; position < end; position += BLOCK_BYTES) {
+  for (let position = start; position < end; position += BLOCK_BYTES) {
     const length = Math.min(BLOCK_BYTES, end - position);
     if (readSync(fd, block, 0, length, position) !== length) return err('CONCURRENT_CHANGE');
     const chunk = block.subarray(0, length);
@@ -51,7 +52,7 @@ function scan<T>(fd: number, size: bigint, parse: Parser<T>, visit: Visitor<T>):
       if (used > LINE_BYTES) return err('INPUT_TOO_LARGE');
       const record = decode(line.subarray(0, used), parse);
       if (!record.ok) return record;
-      const result = visit(record.value);
+      const result = visit(record.value, position + stop + 1);
       if (!result.ok) return result;
       if (!result.value) return ok(undefined);
       used = 0;
@@ -61,21 +62,33 @@ function scan<T>(fd: number, size: bigint, parse: Parser<T>, visit: Visitor<T>):
   return size > BigInt(MAX_SCAN_BYTES) ? err('INPUT_TOO_LARGE') : ok(undefined);
 }
 
-/** Pass a path from paths.ts. Returning ok(false) stops the scan. */
-export function scanJsonl<T>(p: ProjectRef, relPath: string, parse: Parser<T>, visit: Visitor<T>): Result<void> {
+/** Pass a path from paths.ts. Returning ok(false) stops the scan. `start` is the offset of the first line to read. */
+export function scanJsonl<T>(p: ProjectRef, relPath: string, parse: Parser<T>, visit: Visitor<T>, start = 0): Result<void> {
   const guard = guardPath(p, relPath, 'read');
   if (!guard.ok) return guard;
-  return withPrivateHandle(join(p.root, relPath), 'read', (fd, stat) => scan(fd, stat.size, parse, visit));
+  if (!Number.isSafeInteger(start) || start < 0) return err('BAD_INPUT');
+  return withPrivateHandle(join(p.root, relPath), 'read', (fd, stat) => scan(fd, stat.size, parse, visit, start));
 }
 
-/** Scan the events file at a path from paths.ts, from seq 1. A gap or a repeat in the seqs gives `IO_ERROR`. */
-export function scanEventsFile(p: ProjectRef, relPath: string, visit: Visitor<ArchiveEvent>): Result<void> {
-  let expected = 1;
-  return scanJsonl(p, relPath, parseEvent, event => {
+/**
+ * Scan the events file at a path from paths.ts, from the line that has seq `from.seq` and begins at byte `from.offset`
+ * (the start of the file for seq 1, or the offset that an earlier visit reported). A gap or a repeat in the seqs gives
+ * `IO_ERROR`.
+ */
+export function scanEventsFrom(
+  p: ProjectRef, relPath: string, from: { readonly offset: number; readonly seq: number }, visit: Visitor<ArchiveEvent>,
+): Result<void> {
+  let expected = from.seq;
+  return scanJsonl(p, relPath, parseEvent, (event, end) => {
     if (event.seq !== expected) return err('IO_ERROR');
     expected += 1;
-    return visit(event);
-  });
+    return visit(event, end);
+  }, from.offset);
+}
+
+/** Scan the events file at a path from paths.ts, from seq 1. */
+export function scanEventsFile(p: ProjectRef, relPath: string, visit: Visitor<ArchiveEvent>): Result<void> {
+  return scanEventsFrom(p, relPath, { offset: 0, seq: 1 }, visit);
 }
 
 /** Scan physical events. The caller applies the header's visibility limit. */

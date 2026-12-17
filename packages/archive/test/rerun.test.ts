@@ -1,0 +1,306 @@
+import { existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { NAMES, err, ok } from '@internal/contract';
+import type { FeedbackEvent, ProjectRef, SessionId } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { PROJECT_ID, initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
+import { SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
+import { captureSession, eventsFileText, storedEvents, headerFileText } from '../../../tests/helpers/session-capture.js';
+import { userEntry } from '../../../tests/helpers/transcript.js';
+import { writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { archivePath } from '../src/guards.js';
+import { createIndexer } from '../src/index/writer.js';
+import { checkActiveProject } from '../src/project.js';
+import { redactText } from '../src/redact/engine.js';
+import { RULESET_ID, RULESET_VERSION } from '../src/redact/rules.js';
+import { REDACTION_DROP } from '../src/redact/runner.js';
+import type { ThreadRunner } from '../src/redact/runner.js';
+import { RERUN_PAGE, rerunRedaction } from '../src/redact/rerun.js';
+import type { RerunOptions, RerunStep } from '../src/redact/rerun.js';
+import { findHeader } from '../src/store/headers.js';
+import { pathsForHeader } from '../src/store/paths.js';
+import { readState } from '../src/store/state.js';
+import { repairAtStart } from '../src/store/repair.js';
+import { writeBatch } from '../src/store/writer.js';
+
+let p: ProjectRef;
+beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot())); });
+afterEach(() => rmSync(p.root, { recursive: true }));
+
+/** Built from fragments, in lower case, so that the full text index would hold it as one token. */
+const SECRET = ['zq8vx2', 'lm9rt4', 'wn7kd3'].join('');
+const RAW = `deploy with MY_API_KEY=${SECRET} today`;
+const archiveDir = () => join(p.root, archivePath(''));
+const state = () => unwrap(readState(p));
+const header = (id: SessionId = SESSION) => unwrap(findHeader(p, id));
+
+const engine: ThreadRunner = { redact: (text, cap) => Promise.resolve(redactText(text, cap)), close: () => undefined, spent: () => false };
+const dropping: ThreadRunner = { redact: () => Promise.resolve(ok(REDACTION_DROP)), close: () => undefined, spent: () => false };
+const unable: ThreadRunner = { redact: () => Promise.resolve(err('IO_ERROR')), close: () => undefined, spent: () => false };
+const rerun = (options: RerunOptions = {}) => rerunRedaction(p, { makeRunner: () => engine, ...options });
+
+/** A session that an older rule set stored: its text still holds the raw value, and its floor is 0. */
+function oldSession(texts: readonly string[] = ['plain question', RAW, 'plain answer'], meta: Partial<ReturnType<typeof fixtureBatch>['meta']> = {}) {
+  const base = fixtureBatch(SESSION, 0, texts.length, { redactionVersion: 0 });
+  unwrap(writeBatch(p, {
+    ...base, events: texts.map((text, i) => fixtureEvent(i, text)), meta: { ...base.meta, ...meta },
+  }, { indexer: createIndexer() }));
+}
+
+function leaks(word: string): string[] {
+  const root = join(p.root, NAMES.dataDir);
+  return readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => join(entry.parentPath, entry.name))
+    .filter(path => readFileSync(path).includes(word));
+}
+
+it('has a fixture that the current rules redact', () => {
+  expect(unwrap(redactText(RAW, 8_000)).text).not.toContain(SECRET);
+});
+
+describe('the stored text', () => {
+  it('redacts every event, keeps every seq and raises redaction and the floor last', async () => {
+    oldSession();
+    expect(leaks(SECRET).length).toBeGreaterThan(0);
+    const before = storedEvents(p, SESSION);
+    const seen: { step: RerunStep; floor: number; clean: boolean }[] = [];
+    const report = unwrap(await rerun({
+      onStep: name => seen.push({ step: name, floor: header().redaction_floor, clean: !eventsFileText(p, SESSION).includes(SECRET) }),
+    }));
+    expect(report).toMatchObject({ sessions: 1, current: 0, strings: true });
+    const after = storedEvents(p, SESSION);
+    expect(after.map(event => event.seq)).toEqual(before.map(event => event.seq));
+    expect(after.map(event => [event.ts, event.kind, event.source_uid])).toEqual(before.map(event => [event.ts, event.kind, event.source_uid]));
+    expect(after[1]?.text).toContain('[REDACTED:');
+    expect(after[1]?.redactions).toBe(1);
+    expect(after[0]?.text).toBe('plain question');
+    expect(leaks(SECRET)).toEqual([]);
+    expect(header()).toMatchObject({ redaction: { rules: RULESET_ID, version: RULESET_VERSION }, redaction_floor: RULESET_VERSION });
+    // The floor is still low at every step before the header write, and the events are clean once the index is built.
+    const headers = seen.find(item => item.step === 'headers');
+    expect(headers).toMatchObject({ floor: 0, clean: true });
+    expect(seen.filter(item => item.step === 'events').every(item => item.floor === 0)).toBe(true);
+  });
+
+  it('builds a new index generation without the raw value and removes the old one', async () => {
+    oldSession();
+    expect(state().index_gen).toBe(0);
+    const report = unwrap(await rerun());
+    expect(report.generation).toBe(1);
+    expect(state().index_gen).toBe(1);
+    expect(readdirSync(archiveDir()).filter(name => name.startsWith(NAMES.indexPrefix))).toEqual(['index-1.db']);
+    expect(leaks(SECRET)).toEqual([]);
+  });
+
+  it('keeps published, the cursor and the session list, and raises the record generation', async () => {
+    oldSession();
+    const before = state();
+    unwrap(await rerun());
+    expect(state().published).toBe(before.published);
+    expect(header().capture_seq).toBe(1);
+    expect(state().gen_record).toBeGreaterThan(before.gen_record);
+  });
+
+  it('does nothing in a second run: the same bytes and the same index generation', async () => {
+    oldSession();
+    unwrap(await rerun());
+    const bytes = eventsFileText(p, SESSION);
+    const generation = state().index_gen;
+    const again = unwrap(await rerun());
+    expect(again).toEqual({ sessions: 0, current: 1, strings: false, generation: null });
+    expect(eventsFileText(p, SESSION)).toBe(bytes);
+    expect(state().index_gen).toBe(generation);
+  });
+
+  it('skips a session whose floor is at the version of the rule set', async () => {
+    const base = fixtureBatch(SESSION, 0, 1, { redactionVersion: RULESET_VERSION });
+    unwrap(writeBatch(p, { ...base, events: [fixtureEvent(0, RAW)] }));
+    expect(unwrap(await rerun())).toMatchObject({ sessions: 0, current: 1 });
+    expect(eventsFileText(p, SESSION)).toContain(SECRET);
+  });
+
+  it('pages a long events file and keeps all of it', async () => {
+    const texts = Array.from({ length: RERUN_PAGE * 2 }, (_, i) => (i % 100 === 0 ? RAW : `turn text ${i}`));
+    oldSession(texts);
+    unwrap(await rerun());
+    const after = storedEvents(p, SESSION);
+    expect(after).toHaveLength(texts.length);
+    expect(after.map(event => event.seq)).toEqual(texts.map((_, i) => i + 1));
+    expect(leaks(SECRET)).toEqual([]);
+  });
+
+  it('redacts the title and the branch of the header', async () => {
+    oldSession(undefined, { title: RAW.slice(0, 80), git_branch: `feature/MY_API_KEY=${SECRET}` });
+    unwrap(await rerun());
+    expect(header().title).toContain('[REDACTED:');
+    expect(header().git_branch).toContain('[REDACTED:');
+    expect(headerFileText(p, SESSION)).not.toContain(SECRET);
+  });
+});
+
+describe('the strings outside sessions', () => {
+  const feedbackLine = (n: number, note: string): FeedbackEvent => ({
+    id: `fb-${n}`, ts: '2026-12-14T00:00:00Z', kind: 'item_applied', item_id: 'fixture:1', session_id: null, citation: null, note,
+  });
+  const writeFeedback = (notes: readonly string[]) => writeFileSync(
+    join(archiveDir(), NAMES.feedback), notes.map((note, i) => `${JSON.stringify(feedbackLine(i + 1, note))}\n`).join(''), { mode: 0o600 },
+  );
+  const writeRemote = (remote: string) => writeFileSync(
+    join(p.root, NAMES.dataDir, NAMES.project),
+    JSON.stringify({ schema: 1, project_id: PROJECT_ID, created_at: '2026-12-14T00:00:00Z', remote }) + '\n', { mode: 0o600 },
+  );
+  const notes = () => readFileSync(join(archiveDir(), NAMES.feedback), 'utf8').trimEnd().split('\n').map(line => (JSON.parse(line) as FeedbackEvent).note);
+  const projectFile = () => JSON.parse(readFileSync(join(p.root, NAMES.dataDir, NAMES.project), 'utf8')) as { project_id: string; remote: string | null };
+
+  it('redacts each feedback note and the remote, keeps the project id and raises the strings floor last', async () => {
+    writeFeedback(['clean note', RAW]);
+    writeRemote(`https://deploy:${SECRET}@example.test/repo.git`);
+    const seen: { step: RerunStep; strings: number }[] = [];
+    const report = unwrap(await rerun({ onStep: name => seen.push({ step: name, strings: state().strings_redaction_floor }) }));
+    expect(report).toMatchObject({ sessions: 0, strings: true });
+    expect(notes()[0]).toBe('clean note');
+    expect(notes()[1]).toContain('[REDACTED:');
+    expect(projectFile().project_id).toBe(PROJECT_ID);
+    expect(projectFile().remote).toContain('[REDACTED:');
+    expect(leaks(SECRET)).toEqual([]);
+    expect(state().strings_redaction_floor).toBe(RULESET_VERSION);
+    expect(state().gen_feedback).toBe(1);
+    expect(seen.find(item => item.step === 'floor')?.strings).toBe(0);
+  });
+
+  it('leaves a project with no feedback file and no remote alone and still raises the floor', async () => {
+    writeFileSync(join(p.root, NAMES.dataDir, NAMES.project), projectBytes(), { mode: 0o600 });
+    expect(unwrap(await rerun())).toMatchObject({ strings: true });
+    expect(state().strings_redaction_floor).toBe(RULESET_VERSION);
+    expect(existsSync(join(archiveDir(), NAMES.feedback))).toBe(false);
+  });
+
+  it('does not run again once the strings floor is current', async () => {
+    writeFeedback([RAW]);
+    unwrap(await rerun());
+    const generation = state().gen_feedback;
+    expect(unwrap(await rerun())).toMatchObject({ strings: false });
+    expect(state().gen_feedback).toBe(generation);
+  });
+});
+
+describe('a run that stops', () => {
+  const crashAt = (target: RerunStep) => (name: RerunStep) => { if (name === target) throw new Error('fixture crash'); };
+
+  it.each(['events', 'headers', 'feedback', 'remote', 'floor'] as const)('goes on after a crash before %s', async target => {
+    oldSession();
+    writeFileSync(join(archiveDir(), NAMES.feedback), `${JSON.stringify({
+      id: 'fb-1', ts: '2026-12-14T00:00:00Z', kind: 'item_applied', item_id: 'fixture:1', session_id: null, citation: null, note: RAW,
+    })}\n`, { mode: 0o600 });
+    writeFileSync(join(p.root, NAMES.dataDir, NAMES.project), JSON.stringify({
+      schema: 1, project_id: PROJECT_ID, created_at: '2026-12-14T00:00:00Z', remote: `https://deploy:${SECRET}@example.test/r`,
+    }), { mode: 0o600 });
+    expect(await rerun({ onStep: crashAt(target) })).toEqual(err('INTERNAL'));
+    // The floor of a session goes up only after the events and the index are done.
+    if (target === 'events') expect(header().redaction_floor).toBe(0);
+    expect(state().strings_redaction_floor).toBe(0);
+
+    unwrap(await rerun());
+    expect(header().redaction_floor).toBe(RULESET_VERSION);
+    expect(state().strings_redaction_floor).toBe(RULESET_VERSION);
+    expect(leaks(SECRET)).toEqual([]);
+    expect(readdirSync(archiveDir()).filter(name => name.endsWith(NAMES.stagingSuffix))).toEqual([]);
+  });
+
+  it('removes the temp events file of an earlier run before it starts', async () => {
+    oldSession();
+    const paths = unwrap(pathsForHeader(header()));
+    const stale = join(p.root, `${paths.events}.123.abcdef.tmp`);
+    writeFileSync(stale, 'half', { mode: 0o600 });
+    unwrap(await rerun());
+    expect(existsSync(stale)).toBe(false);
+  });
+});
+
+describe('fail closed', () => {
+  it('writes the marker, never the raw text, for an event that its thread could not redact', async () => {
+    oldSession();
+    unwrap(await rerun({ makeRunner: () => dropping }));
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(Array(3).fill(REDACTION_DROP.text));
+    expect(leaks(SECRET)).toEqual([]);
+  });
+
+  it('stops with IO_ERROR when no thread could try the text, and changes nothing', async () => {
+    oldSession();
+    const bytes = eventsFileText(p, SESSION);
+    expect(await rerun({ makeRunner: () => unable })).toEqual(err('IO_ERROR'));
+    expect(eventsFileText(p, SESSION)).toBe(bytes);
+    expect(header().redaction_floor).toBe(0);
+    const paths = unwrap(pathsForHeader(header()));
+    expect(readdirSync(join(p.root, paths.dir)).filter(name => name.endsWith(NAMES.stagingSuffix))).toEqual([]);
+  });
+
+  it('refuses an events file that fails its guard and changes nothing', async () => {
+    oldSession();
+    const paths = unwrap(pathsForHeader(header()));
+    const events = join(p.root, paths.events);
+    const moved = `${events}.moved`;
+    writeFileSync(moved, readFileSync(events));
+    rmSync(events);
+    symlinkSync(moved, events);
+    expect(await rerun()).toEqual(err('UNTRUSTED_FILE'));
+    expect(header().redaction_floor).toBe(0);
+    expect(readFileSync(moved, 'utf8')).toContain(SECRET);
+  });
+
+  it('rejects a rule set that is not a name and a version', async () => {
+    oldSession();
+    expect(await rerun({ ruleset: { rules: '', version: 1 } })).toEqual(err('BAD_INPUT'));
+    expect(await rerun({ ruleset: { rules: 'x', version: -1 } })).toEqual(err('BAD_INPUT'));
+    expect(header().redaction_floor).toBe(0);
+  });
+});
+
+describe('from the source', () => {
+  const NEXT = RULESET_VERSION + 1;
+  const sourceOf = (path: string) => () => ok([{ key: 'main', path }] as const);
+
+  async function capturedWithDrops() {
+    unwrap(repairAtStart(p));
+    const path = writeSession(p.root, SESSION, [userEntry(1, `please run the check\n${RAW}`, {}, p.root)]);
+    await captureSession(p, SESSION, { sources: [{ key: 'main', path }], runner: dropping });
+    return path;
+  }
+
+  it('re-redacts from the uncut source text and keeps the secret out', async () => {
+    const path = await capturedWithDrops();
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([REDACTION_DROP.text]);
+
+    unwrap(await rerun({ ruleset: { rules: RULESET_ID, version: NEXT }, sources: sourceOf(path) }));
+
+    const [event] = storedEvents(p, SESSION);
+    expect(event?.text).toContain('please run the check');
+    expect(event?.text).toContain('[REDACTED:');
+    expect(event?.text).not.toContain(SECRET);
+    expect(leaks(SECRET)).toEqual([]);
+    expect(header()).toMatchObject({ redaction_floor: NEXT, redaction: { version: NEXT } });
+  });
+
+  it('redacts the stored text again when no source is given', async () => {
+    await capturedWithDrops();
+    unwrap(await rerun({ ruleset: { rules: RULESET_ID, version: NEXT } }));
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([REDACTION_DROP.text]);
+    expect(header().redaction_floor).toBe(NEXT);
+  });
+
+  it('redacts the stored text again when the source is gone', async () => {
+    await capturedWithDrops();
+    unwrap(await rerun({ ruleset: { rules: RULESET_ID, version: NEXT }, sources: () => err('NOT_FOUND') }));
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([REDACTION_DROP.text]);
+  });
+
+  it('keeps an event that the source no longer has, with its stored text redacted again', async () => {
+    oldSession(['kept one', RAW]);
+    const path = writeSession(p.root, SESSION, [userEntry(1, 'only entry', {}, p.root)]);
+    unwrap(await rerun({ sources: sourceOf(path) }));
+    const texts = storedEvents(p, SESSION).map(event => event.text);
+    expect(texts[0]).toBe('kept one');
+    expect(texts[1]).toContain('[REDACTED:');
+  });
+});

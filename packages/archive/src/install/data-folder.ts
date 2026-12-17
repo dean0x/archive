@@ -15,7 +15,7 @@ import { checkUntracked, listTempFolders, newTempPath } from './temp-folders.js'
 import { removeTree } from './tree.js';
 
 const IGNORE_ALL = '*\n';
-const REMOTE_CAP = 2048;
+export const REMOTE_CAP = 2048;
 const URL_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 
 /** The steps of the data folder, in order. A test seam reports each one after it is done. */
