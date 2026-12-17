@@ -3,7 +3,7 @@ import {
   readSync, readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
-import { isAbsolute, join, normalize } from 'node:path';
+import { dirname, isAbsolute, join, normalize } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 
@@ -551,9 +551,45 @@ export function inspectExecutable(path: string): Result<BigIntStats> {
 const MAX_WORK_ENTRIES = 1_024;
 const MAX_WORK_DEPTH = 8;
 
+const STICKY = 0o1000n;
+const MAX_ANCESTORS = 64;
+
+/** A folder that no other account can swap or rewrite: root or this user owns it, and other write needs the sticky bit. */
+function isSafeAncestor(path: string): boolean {
+  try {
+    const stat = lstatSync(path, { bigint: true });
+    const owned = stat.uid === ROOT_UID || stat.uid === BigInt(currentUid());
+    return stat.isDirectory() && owned && ((stat.mode & OTHER_WRITE) === 0n || (stat.mode & STICKY) !== 0n);
+  } catch {
+    return false;
+  }
+}
+
 /**
- * The physical path of a temp root: an absolute path whose folder this user owns and no other account can write.
- * Links on the way resolve once, and the folder that results is the one that is checked.
+ * The shared temp root of the system, such as `/tmp`: a real folder that root owns, with the sticky bit, so no
+ * other account can remove or rename the folders that this user makes in it. Every parent must be safe as well.
+ */
+function isSharedTempRoot(physical: string): boolean {
+  try {
+    const stat = lstatSync(physical, { bigint: true });
+    if (!stat.isDirectory() || stat.uid !== ROOT_UID || (stat.mode & STICKY) === 0n) return false;
+  } catch {
+    return false;
+  }
+  let parent = dirname(physical);
+  for (let depth = 0; depth < MAX_ANCESTORS; depth += 1) {
+    if (!isSafeAncestor(parent)) return false;
+    const next = dirname(parent);
+    if (next === parent) return true;
+    parent = next;
+  }
+  return false;
+}
+
+/**
+ * The physical path of a temp root: an absolute path whose folder this user owns and no other account can write,
+ * or the shared temp root of the system that root owns with the sticky bit. Links on the way resolve once, and the
+ * folder that results is the one that is checked.
  */
 export function inspectTempRoot(path: string): Result<string> {
   if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
@@ -564,7 +600,8 @@ export function inspectTempRoot(path: string): Result<string> {
     return err('UNTRUSTED_FILE');
   }
   const chain = inspectUserChain(physical, []);
-  return chain.ok ? ok(physical) : chain;
+  if (chain.ok) return ok(physical);
+  return isSharedTempRoot(physical) ? ok(physical) : chain;
 }
 
 /** Make a new folder with exclusive creation and mode 0700. It is empty and private, or the call fails and leaves nothing. */

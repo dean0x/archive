@@ -30,6 +30,8 @@ const PROBE_TIMEOUT_MS = 2_000;
 const PROBE_MAX_OUTPUT = 4_096;
 const PRIVATE_UMASK = 0o077;
 const FOLDER_PREFIX = 'curation-';
+/** The temp root when `TMPDIR` is unset or empty, as on many Linux systems. */
+const DEFAULT_TEMP_ROOT = '/tmp';
 const SUFFIX = /^[A-Za-z0-9]{1,64}$/u;
 /** The variables that any `claude` child may see. It never gets a credential, a token or an endpoint. */
 const BASE_ENV_KEYS = ['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR'] as const;
@@ -122,7 +124,7 @@ export interface CuratorLimits {
 
 export interface CuratorDeps {
   readonly archive: Pick<ArchivePort, 'readAnchorSibling' | 'scanSecrets'>;
-  /** The environment of the call. The default is `process.env`. `TMPDIR` is the temp root of the working folder. */
+  /** The environment of the call. The default is `process.env`. `TMPDIR` is the temp root of the working folder, `/tmp` when unset. */
   readonly env?: () => EnvMap;
   readonly version?: VersionRunner;
   readonly spawn?: SpawnChild;
@@ -191,8 +193,7 @@ interface Folder {
 /** A new private folder under the temp root. The root must be safe and lie outside the project. */
 function openFolder(p: ProjectRef, source: EnvMap, deps: Resolved): ShellResult<Folder> {
   const configured = source.TMPDIR;
-  if (typeof configured !== 'string') return err('UNTRUSTED_FILE');
-  const root = inspectTempRoot(configured);
+  const root = inspectTempRoot(typeof configured === 'string' && configured !== '' ? configured : DEFAULT_TEMP_ROOT);
   if (!root.ok) return root;
   if (isInside(p.root, root.value)) return err('UNTRUSTED_FILE');
   const suffix = deps.nameSuffix();

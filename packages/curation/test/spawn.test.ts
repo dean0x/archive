@@ -1,15 +1,16 @@
 import { EventEmitter } from 'node:events';
-import {
+import fs, {
   chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync,
   statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, SessionId } from '@internal/contract';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SYSTEM_PROMPT, packBatch } from '../src/core/curator-io.js';
 import type { PackedBatch } from '../src/core/curator-io.js';
 import { unwrapEnvelope } from '../src/core/envelope.js';
@@ -472,7 +473,6 @@ describe('the working folder', () => {
 
   describe('TP-50 refuses an unsafe temp root with a safe code and starts nothing', () => {
     const unsafe: [string, (r: Rig) => EnvMap][] = [
-      ['an unset TMPDIR', r => { const { TMPDIR: _unset, ...rest } = sourceEnv(r.tmp); return rest; }],
       ['a relative path', r => sourceEnv(r.tmp, { TMPDIR: 'relative/tmp' })],
       ['a missing folder', r => sourceEnv(r.tmp, { TMPDIR: join(r.tmp, 'missing') })],
       ['a file', r => {
@@ -497,6 +497,12 @@ describe('the working folder', () => {
         chmodSync(open, 0o777);
         return sourceEnv(r.tmp, { TMPDIR: open });
       }],
+      ['a folder of the user that other accounts can write, also with the sticky bit', r => {
+        const open = join(r.tmp, 'open');
+        mkdirSync(open);
+        chmodSync(open, 0o1777);
+        return sourceEnv(r.tmp, { TMPDIR: open });
+      }],
     ];
 
     it.each(unsafe)('%s', async (_title, makeEnv) => {
@@ -509,6 +515,84 @@ describe('the working folder', () => {
       expect(codeOf(result)).toBe('UNTRUSTED_FILE');
       expect(ran(r, 'dump.json')).toBe(false);
       expect(readdirSync(r.tmp).sort()).toEqual(before);
+    });
+  });
+
+  describe('TP-50 the temp root of a system with no TMPDIR, and a shared temp root that root owns', () => {
+    const DIRECTORY = 0o040000;
+    const ROOT = 0;
+    const OPEN_STICKY = 0o1777;
+    const OPEN = 0o777;
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      syncBuiltinESMExports();
+    });
+
+    interface View { readonly path: string; readonly uid: number; readonly mode: number }
+
+    /** The check sees each path as a folder of the given owner and mode. The folders on the disk do not change. */
+    function appearAs(...views: readonly View[]): void {
+      const real = fs.lstatSync;
+      vi.spyOn(fs, 'lstatSync').mockImplementation(((target: fs.PathLike, ...rest: never[]) => {
+        const stat = real(target, ...rest);
+        const view = views.find(candidate => candidate.path === target);
+        return view === undefined
+          ? stat
+          : Object.create(stat, { uid: { value: BigInt(view.uid) }, mode: { value: BigInt(DIRECTORY | view.mode) } });
+      }) as typeof fs.lstatSync);
+      syncBuiltinESMExports();
+    }
+
+    const without = (r: Rig): EnvMap => { const { TMPDIR: _unset, ...rest } = sourceEnv(r.tmp); return rest; };
+
+    it.each([
+      ['an unset TMPDIR', without],
+      ['an empty TMPDIR', (r: Rig) => sourceEnv(r.tmp, { TMPDIR: '' })],
+    ])('TP-50 uses /tmp as the temp root for %s and removes its folder', async (_title, makeEnv) => {
+      const r = rig({ mode: 'valid' });
+      const shared = realpathSync('/tmp');
+
+      const result = await finish(r, { env: () => makeEnv(r), nameSuffix: () => 'nodefaulttmp' });
+
+      expect(result).toEqual({ ok: true, value: [] });
+      expect(dirname(seen(r).cwd)).toBe(shared);
+      expect(seen(r).env.TMPDIR).toBe(shared);
+      expect(existsSync(join(shared, 'curation-nodefaulttmp'))).toBe(false);
+    });
+
+    it('TP-50 accepts a temp root that root owns when it has the sticky bit, and makes the folder as before', async () => {
+      const r = rig({ mode: 'valid' });
+      appearAs({ path: r.tmp, uid: ROOT, mode: OPEN_STICKY });
+
+      const result = await finish(r);
+
+      expect(result).toEqual({ ok: true, value: [] });
+      expect(dirname(seen(r).cwd)).toBe(r.tmp);
+      expect(seen(r).cwdMode).toBe(0o700);
+      expect(readdirSync(r.tmp)).toEqual([]);
+    });
+
+    it('TP-50 refuses a temp root that root owns with other write and no sticky bit', async () => {
+      const r = rig({ mode: 'valid' });
+      appearAs({ path: r.tmp, uid: ROOT, mode: OPEN });
+
+      expect(codeOf(await finish(r))).toBe('UNTRUSTED_FILE');
+
+      expect(ran(r, 'dump.json')).toBe(false);
+      expect(readdirSync(r.tmp)).toEqual([]);
+    });
+
+    it('TP-50 refuses a sticky temp root of root when a parent folder lets other accounts rename it', async () => {
+      const r = rig({ mode: 'valid' });
+      const sticky = join(r.tmp, 'shared');
+      mkdirSync(sticky, { mode: 0o700 });
+      appearAs({ path: sticky, uid: ROOT, mode: OPEN_STICKY }, { path: r.tmp, uid: ROOT, mode: OPEN });
+
+      expect(codeOf(await finish(r, { env: () => sourceEnv(r.tmp, { TMPDIR: sticky }) }))).toBe('UNTRUSTED_FILE');
+
+      expect(ran(r, 'dump.json')).toBe(false);
+      expect(readdirSync(sticky)).toEqual([]);
     });
   });
 
