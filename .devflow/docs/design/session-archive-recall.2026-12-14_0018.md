@@ -209,7 +209,7 @@ Each phase has at most about 5 files per Code agent hand-off. Phases run in orde
 19. **Capture acceptance harness.**
     - Files: `C/test/perf/hook-latency.test.ts`, `A/test/perf/large-session.test.ts`, `A/test/leak-grep.test.ts`, `.github/workflows/ci.yml` (adds the hook-latency target), `README.md` (local install until the first publish, privacy note).
     - Callers and consumers: CI, checks on a development machine.
-    - Must: perf tests run only under `vitest.perf.config.ts`. Heavy runs take the machine lock. The cli stays private.
+    - Must: perf tests run only under `vitest.perf.config.ts`. Run the heavy perf tests one at a time. The cli stays private.
     - Rung: minimum new code.
 20. **Index generations (PR 3).**
     - Files: `A/src/index/{db,schema,writer,rebuild,generation}.ts`, `A/test/{index,index-rebuild,index-generation}.test.ts`; edits to `A/src/store/{writer,repair}.ts`.
