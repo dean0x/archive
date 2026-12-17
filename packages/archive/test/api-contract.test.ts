@@ -9,10 +9,11 @@ import {
   appendFixtureEvent, appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
 } from '../../../tests/helpers/record-fixture.js';
 import { STATE_PATH, TOMBSTONES_PATH } from '../src/store/paths.js';
+import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 
 const PUBLIC_API = [
   'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'forgetSessions', 'guardPath', 'handlers',
-  'hookEntries', 'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'logHookError',
+  'hookEntries', 'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
   'matchSessions', 'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readEvents', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
   'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'scanSecrets', 'searchRecall', 'settingsFile', 'showRecall',
@@ -32,6 +33,20 @@ it('exports only the contract API and wraps scan results', () => {
   expect(archive.readAnchorSibling(p, 'archive-fixture')).toEqual(err('NO_ANCHOR'));
   expect(archive.scanSecrets('ordinary text')).toEqual(ok({ hits: [] }));
   expect(archive.scanSecrets('x'.repeat(65_537))).toEqual(err('INPUT_TOO_LARGE'));
+});
+
+it('loads the same secret scan through the door, with the same hits', async () => {
+  const loaded = await archive.loadSecretScan();
+  if (!loaded.ok) return expect.unreachable();
+  let found = 0;
+  for (const sample of Object.values(RULE_SAMPLES)) {
+    const hits = loaded.value(sample.text);
+    expect(hits).toEqual(archive.scanSecrets(sample.text));
+    if (hits.ok && hits.value.hits.length > 0) found += 1;
+  }
+  expect(found).toBeGreaterThan(0);
+  expect(loaded.value('ordinary text')).toEqual(ok({ hits: [] }));
+  expect(await archive.loadSecretScan()).toEqual(loaded);
 });
 
 it('returns fixed errors for hostile input at every callable public entry point', async () => {
@@ -70,9 +85,9 @@ it('returns fixed errors for hostile input at every callable public entry point'
     showRecall: [[p, proxy], 'BAD_INPUT'],
     uninstall: [[proxy], 'NOT_ACTIVE'],
     writeAnchorSibling: [[p, 'archive-fixture', proxy], 'BAD_INPUT'],
-  } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'settingsFile'>, [unknown[], ErrorCode]>;
+  } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'loadSecretScan' | 'settingsFile'>, [unknown[], ErrorCode]>;
 
-  const { handlers, loadLifecycle, settingsFile, ...api } = archive;
+  const { handlers, loadLifecycle, loadSecretScan, settingsFile, ...api } = archive;
   expect(Object.keys(cases).sort()).toEqual(Object.keys(api).sort());
   // The one hook handler is the capture handler. Its behavior is in handlers.test.ts.
   expect(handlers).toHaveLength(1);

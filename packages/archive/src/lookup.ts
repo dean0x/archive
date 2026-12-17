@@ -1,6 +1,7 @@
 // The doors of the package: each heavy module loads by a dynamic import at its first call, so a hook process never
 // loads it. The doors are the recall engine (searchRecall, showRecall), the MCP server (runMcpServer), the maintenance
-// run (forgetSessions, reindexArchive, rerunRedaction, matchSessions) and the feedback writer (appendFeedback).
+// run (forgetSessions, reindexArchive, rerunRedaction, matchSessions), the feedback writer (appendFeedback) and the
+// secret scan (loadSecretScan).
 import { err, ok } from '@internal/contract';
 import type { FeedbackInput, ProjectRef, Result } from '@internal/contract';
 import type { McpStreams } from './mcp/server.js';
@@ -9,6 +10,7 @@ import type { ForgetReport, MatchReport, RerunReport, ReindexReport } from './ma
 type Engine = typeof import('./recall/engine.js');
 type Maintenance = typeof import('./maintenance.js');
 type Feedback = typeof import('./store/feedback.js');
+type SecretScan = (text: string) => Result<{ hits: { ruleId: string; start: number; end: number }[] }>;
 
 /** Node prints this one notice when `node:sqlite` loads. The notice is no news to the user of a recall command. */
 function isSqliteNotice(warning: unknown, rest: readonly unknown[]): boolean {
@@ -108,8 +110,10 @@ export async function matchSessions(p: ProjectRef, regex: unknown, budgetMs: unk
   return loaded.ok ? loaded.value.matchSessions(p, regex, budgetMs) : loaded;
 }
 
-// One load per process. The feedback writer loads the redaction runner and the lock.
+// One load per process. The feedback writer loads the redaction runner and the lock, and the secret scan loads the
+// redaction rules.
 let feedback: Promise<Result<Feedback>> | undefined;
+let secretScan: Promise<Result<SecretScan>> | undefined;
 
 function loadFeedback(): Promise<Result<Feedback>> {
   feedback ??= import('./store/feedback.js').then(
@@ -123,4 +127,16 @@ function loadFeedback(): Promise<Result<Feedback>> {
 export async function appendFeedback(p: ProjectRef, e: FeedbackInput): Promise<Result<{ id: string }>> {
   const loaded = await loadFeedback();
   return loaded.ok ? loaded.value.appendFeedback(p, e) : loaded;
+}
+
+/**
+ * The synchronous `scanSecrets` (contract section 7), loaded by a dynamic import. A caller off the hook path awaits it
+ * once and then scans with no further wait. A failed load is `INTERNAL`, never a throw.
+ */
+export async function loadSecretScan(): Promise<Result<(text: string) => Result<{ hits: { ruleId: string; start: number; end: number }[] }>>> {
+  secretScan ??= import('./public-scan.js').then(
+    (loaded): Result<SecretScan> => ok(loaded.scanSecrets),
+    (): Result<SecretScan> => err('INTERNAL'),
+  );
+  return secretScan;
 }

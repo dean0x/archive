@@ -15,7 +15,8 @@ export type { InitPlan } from './install/preflight.js';
 export { settingsFile } from './install/settings-file.js';
 export { logHookError } from './errlog.js';
 export {
-  appendFeedback, forgetSessions, matchSessions, reindexArchive, rerunRedaction, runMcpServer, searchRecall, showRecall,
+  appendFeedback, forgetSessions, loadSecretScan, matchSessions, reindexArchive, rerunRedaction, runMcpServer,
+  searchRecall, showRecall,
 } from './lookup.js';
 export type { ForgetReport, MatchReport, ReindexReport, RerunReport } from './maintenance.js';
 export { checkClaudeDir, guardPath, readAnchorSibling } from './public-guards.js';
