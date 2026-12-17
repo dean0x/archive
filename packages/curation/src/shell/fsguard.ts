@@ -505,6 +505,15 @@ const GROUP_OTHER_WRITE = 0o022n;
 const EXECUTE_BITS = 0o111n;
 const ROOT_UID = 0n;
 
+/** The physical path of `path`, with every link resolved. A path that does not resolve is `UNTRUSTED_FILE`. */
+export function physicalPath(path: string): Result<string> {
+  try {
+    return ok(realpathSync(path));
+  } catch {
+    return err('UNTRUSTED_FILE');
+  }
+}
+
 /**
  * Look for a file called `name` in the folders, in the order given. The first folder that holds an entry of that
  * name decides, as in a shell, and the result is the physical path of that entry. An entry that cannot be

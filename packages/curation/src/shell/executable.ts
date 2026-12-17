@@ -1,9 +1,8 @@
-import { realpathSync } from 'node:fs';
 import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { CLAUDE_COMMAND, isInside, isPhysicalPath, pathDirectories } from '../core/install.js';
 import type { InstallRecord } from '../core/install.js';
-import { findOnPath, inspectExecutable } from './fsguard.js';
+import { findOnPath, inspectExecutable, physicalPath } from './fsguard.js';
 
 // This file looks at files outside the project, so the project path guards of the archive do not apply to them.
 // The checks are the owner, the type, the mode and the identity of one file, never its content.
@@ -13,11 +12,8 @@ const PATH_SEPARATOR = ':';
 
 /** True when `path` resolves to a physical path outside the project. A path that does not resolve is not safe. */
 function resolvesOutside(p: ProjectRef, path: string): boolean {
-  try {
-    return !isInside(p.root, realpathSync(path));
-  } catch {
-    return false;
-  }
+  const physical = physicalPath(path);
+  return physical.ok && !isInside(p.root, physical.value);
 }
 
 /**
@@ -46,12 +42,8 @@ export function safeSearchPath(p: ProjectRef, value: string | undefined): Result
  */
 export function safeConfigDirectory(p: ProjectRef, value: string | undefined): string | undefined {
   if (!isPhysicalPath(value)) return undefined;
-  try {
-    const physical = realpathSync(value);
-    return isInside(p.root, physical) ? undefined : physical;
-  } catch {
-    return undefined;
-  }
+  const physical = physicalPath(value);
+  return physical.ok && !isInside(p.root, physical.value) ? physical.value : undefined;
 }
 
 /**
