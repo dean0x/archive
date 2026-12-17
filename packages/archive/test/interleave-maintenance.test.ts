@@ -1,13 +1,16 @@
-import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import * as sqlite from 'node:sqlite';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok } from '@internal/contract';
 import type { FeedbackEvent, ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
 import { OTHER_SESSION, SESSION, fixtureBatch, fixtureEvent, fixtureSource } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { eventsFileText, storedEvents } from '../../../tests/helpers/session-capture.js';
+import { spawnReadyChild, spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { forgetSessions } from '../src/forget.js';
 import { archivePath } from '../src/guards.js';
 import { createIndexer } from '../src/index/writer.js';
@@ -22,12 +25,24 @@ import { readState, writeState } from '../src/store/state.js';
 import { readTombstones } from '../src/store/tombstones.js';
 import { LOCK_WAIT_MS, writeBatch } from '../src/store/writer.js';
 
+// The children run the built package: run `npm run build` first.
+const interleaveChild = fileURLToPath(new URL('../../../tests/helpers/interleave-child.ts', import.meta.url));
+const NODE = ['--disable-warning=ExperimentalWarning'];
+
 let p: ProjectRef;
+const barriers: string[] = [];
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot())); });
 afterEach(() => {
   vi.restoreAllMocks();
   rmSync(p.root, { recursive: true });
+  for (const dir of barriers.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
+
+function barrier(): string {
+  const dir = makeBarrier();
+  barriers.push(dir);
+  return dir;
+}
 
 /** Built from fragments, so no secret is in the source of the test. */
 const SECRET = ['zq8vx2', 'lm9rt4', 'wn7kd3'].join('');
@@ -212,5 +227,134 @@ describe('lock waits', () => {
     expect(waits[0]).toBe(0);
     expect(waits.length).toBeGreaterThan(1);
     expect(waits.slice(1).every(wait => wait === LOCK_WAIT_MS)).toBe(true);
+  });
+});
+
+/** The rows of the current index generation that match a word. */
+function hits(word: string): number {
+  const file = join(archiveDir(), `${NAMES.indexPrefix}${state().index_gen}${NAMES.databaseSuffix}`);
+  const db = new sqlite.DatabaseSync(file, { readOnly: true });
+  try {
+    return (db.prepare('SELECT count(*) AS n FROM events_fts WHERE events_fts MATCH ?').get(word) as { n: number }).n;
+  } finally {
+    db.close();
+  }
+}
+
+interface ReindexOutcome {
+  readonly result: { readonly ok: boolean; readonly error?: { readonly code: string } };
+  /** The busy timeout of each exclusive lock wait, in order. */
+  readonly waits: readonly unknown[];
+  /** Whether the released point was released when the sample wait ended. Null when the child had no barrier. */
+  readonly released: boolean | null;
+}
+
+const readOutcome = (file: string): ReindexOutcome => JSON.parse(readFileSync(file, 'utf8')) as ReindexOutcome;
+
+describe('a live search reader across a generation swap', () => {
+  it('reads the generation that it opened and shows no hit of the forgotten session and no error text', async () => {
+    // The two events have different sources, so neither hides the other as a fork copy.
+    capture(OTHER_SESSION, ['goneword shared'], 0);
+    capture(SESSION, ['keepword shared'], 1);
+    const opened = state().index_gen;
+    const dir = barrier();
+    const resultFile = join(dir, 'result.json');
+    const reader = spawnReadyChild(
+      process.execPath, [...NODE, interleaveChild, 'search', dir, resultFile, 'shared'], 'never printed', p.root,
+    );
+    await waitForReach(dir, 'reader-read');
+
+    // The swap: a new generation is published and the old file is unlinked while the reader holds its transaction.
+    unwrap(forgetSessions(p, [OTHER_SESSION]));
+    expect(state().index_gen).toBe(opened + 1);
+    expect(indexFiles()).toEqual([`${NAMES.indexPrefix}${opened + 1}${NAMES.databaseSuffix}`]);
+
+    release(dir, 'reader-read');
+    expect(await reader.exit).toBe(0);
+    const { result, rowsText } = JSON.parse(readFileSync(resultFile, 'utf8')) as { result: { ok: boolean; value?: string }; rowsText: string };
+    // The reader sat on the old generation: its page still held the forgotten session.
+    expect(rowsText).toContain('goneword');
+    expect(result.ok).toBe(true);
+    expect(result.value).toContain('keepword');
+    expect(result.value).not.toContain('goneword');
+  });
+});
+
+describe('a reindex during a redact rerun', () => {
+  function reindexInChild(): ReindexOutcome {
+    const resultFile = join(barrier(), 'reindex.json');
+    const run = spawnWithStdin(process.execPath, [...NODE, interleaveChild, 'reindex', resultFile], { input: '', cwd: p.root });
+    if (run.kind === 'harness-error') throw run.error;
+    return readOutcome(resultFile);
+  }
+
+  it('gets LOCK_BUSY with no wait and changes nothing, and a retry after the rerun leaves no text from before it', async () => {
+    capture(SESSION, ['first', RAW]);
+    expect(hits(SECRET)).toBe(1);
+    const during: { readonly outcome: ReindexOutcome; readonly generation: number; readonly files: readonly string[] }[] = [];
+    const generation = state().index_gen;
+    unwrap(await rerun({
+      onStep: step => {
+        if (step !== 'built' || during.length > 0) return;
+        // The rerun holds maint.db here, before it has rewritten any event.
+        during.push({ outcome: reindexInChild(), generation: state().index_gen, files: indexFiles() });
+      },
+    }));
+
+    expect(during).toHaveLength(1);
+    expect(during[0]?.outcome.result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    // One exclusive wait, the one on maint.db, and it had no busy timeout.
+    expect(during[0]?.outcome.waits).toEqual([0]);
+    expect(during[0]?.generation).toBe(generation);
+    expect(during[0]?.files).toEqual([`${NAMES.indexPrefix}${generation}${NAMES.databaseSuffix}`]);
+
+    const retry = reindexInChild();
+    expect(retry.result.ok).toBe(true);
+    expect(retry.waits[0]).toBe(0);
+    expect(hits(SECRET)).toBe(0);
+    expect(readdirSync(archiveDir(), { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile() && readFileSync(join(entry.parentPath, entry.name)).includes(SECRET))).toEqual([]);
+    expect(stagingFiles()).toEqual([]);
+  });
+});
+
+describe('a writer paused after its generation bump', () => {
+  it('makes the maintenance sample wait, lets the writer finish, and publishes a generation that holds its capture', async () => {
+    capture(SESSION, ['firstword'], 0);
+    const bumped = state().gen_record;
+    const opened = state().index_gen;
+    const dir = barrier();
+    const batchFile = join(dir, 'batch.json');
+    writeFileSync(batchFile, JSON.stringify({
+      ...fixtureBatch(SESSION, 1, 2, { redactionVersion: 0 }), events: [fixtureEvent(1, 'lateword')], source: fixtureSource(2),
+    }));
+    const writer = spawnReadyChild(
+      process.execPath, [...NODE, interleaveChild, 'write', 'generation-raised', dir, batchFile], 'never printed', p.root,
+    );
+    await waitForReach(dir, 'generation-raised');
+    // The writer holds the main lock between its generation bump and its data.
+    expect(state().gen_record).toBe(bumped + 1);
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['firstword']);
+
+    const resultFile = join(dir, 'reindex.json');
+    const maintenance = spawnReadyChild(
+      process.execPath, [...NODE, interleaveChild, 'reindex', resultFile, dir, 'sample', 'generation-raised'], 'never printed', p.root,
+    );
+    await waitForReach(dir, 'sample');
+    release(dir, 'generation-raised');
+    expect(await writer.exit).toBe(0);
+    expect(await maintenance.exit).toBe(0);
+
+    const outcome = readOutcome(resultFile);
+    // The wait on the main lock for the sample ended only after the writer was released.
+    expect(outcome.released).toBe(true);
+    expect(outcome.waits[0]).toBe(0);
+    expect(outcome.waits[1]).toBe(LOCK_WAIT_MS);
+    // Maintenance sampled the record after the writer, so the new generation holds the capture and no stale copy.
+    expect(state().index_gen).toBe(opened + 1);
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['firstword', 'lateword']);
+    expect(hits('lateword')).toBe(1);
+    expect(hits('firstword')).toBe(1);
+    expect(indexFiles()).toEqual([`${NAMES.indexPrefix}${opened + 1}${NAMES.databaseSuffix}`]);
   });
 });
