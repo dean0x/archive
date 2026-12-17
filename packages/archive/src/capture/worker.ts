@@ -11,6 +11,7 @@ import { replaceIndex } from '../index/generation.js';
 import { createIndexer } from '../index/writer.js';
 import { withLock } from '../lock.js';
 import { parseSession } from '../parser/session.js';
+import { expireSessions } from '../retention.js';
 import type { SessionSource } from '../parser/session.js';
 import { checkActiveProject, recheckProject } from '../project.js';
 import { createRedactionRunner } from '../redact/runner.js';
@@ -62,6 +63,8 @@ export interface WorkerOptions extends CaptureOptions {
   readonly catchUpSessions?: number;
   readonly folders?: FolderOptions;
   readonly pid?: PidOptions;
+  /** The wall clock of the retention pass, in milliseconds since the epoch. */
+  readonly now?: () => number;
   /** Called around the removal of the pid file at the end of a round. A test queues an item here. */
   readonly between?: (point: 'before-pid-release' | 'after-pid-release') => void;
 }
@@ -565,6 +568,25 @@ function repairStart(p: ProjectRef, options: WorkerOptions): Result<void> {
   return ok(undefined);
 }
 
+/**
+ * The expiry pass of contract 10, after a capture. It runs at most once a day (the pass keeps its own day mark) and
+ * waits for nothing: a busy maintenance run leaves it for the next capture. Only a project that is no longer active
+ * stops the worker. Any other failure is logged by its code, and capture goes on.
+ */
+function expireAfterCapture(context: Context): Result<void> {
+  const { p, options } = context;
+  if (context.tally.done === 0) return ok(undefined);
+  const expired = expireSessions(p, {
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
+    ...(options.indexer === undefined ? {} : { indexer: options.indexer }),
+  });
+  if (expired.ok || expired.error.code === 'LOCK_BUSY') return ok(undefined);
+  if (expired.error.code === 'NOT_ACTIVE') return expired;
+  logCode(p, expired.error.code);
+  return ok(undefined);
+}
+
 async function work(context: Context): Promise<Result<WorkerReport>> {
   const { p, options } = context;
   const started = repairStart(p, options);
@@ -575,6 +597,9 @@ async function work(context: Context): Promise<Result<WorkerReport>> {
     rounds += 1;
     const round = await runRound(context);
     if (!round.ok) return round;
+    // The pid file is still ours here, so no second worker starts while the pass holds the locks.
+    const expiry = expireAfterCapture(context);
+    if (!expiry.ok) return expiry;
     options.between?.('before-pid-release');
     const released = releaseWorkerPid(p);
     if (!released.ok) return released;

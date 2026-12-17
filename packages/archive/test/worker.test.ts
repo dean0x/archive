@@ -23,6 +23,8 @@ import { ok } from '@internal/contract';
 import { DatabaseSync } from 'node:sqlite';
 import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
 import { encodeFolderName } from '../src/capture/source-root.js';
+import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
+import { readTombstones } from '../src/store/tombstones.js';
 
 let p: ProjectRef;
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot(true))); });
@@ -435,5 +437,40 @@ describe('the index', () => {
     const report = await runWorkerOk(p);
     expect(report).toMatchObject({ outcome: 'ran', done: 1 });
     expect(storedEvents(p, sid(1)).map(event => event.text)).toEqual(['question 1', 'answer 1']);
+  });
+});
+
+describe('retention after a capture', () => {
+  const NOW = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const setConfig = (text: string) => writeFileSync(join(p.root, archivePath(NAMES.config)), text, { mode: 0o600 });
+  const old = (id: SessionId) => captureIndexed(p, id, [{ text: 'dusty old turn', ts: '2026-01-01T00:00:00Z' }]);
+
+  it('expires an old session after the worker captured a turn and keeps the new one', async () => {
+    setConfig('{"retention_days":30}');
+    old(sid(9));
+    writeSession(p.root, sid(1), turn(p.root, 1));
+    queue(p, 'Stop', sid(1));
+    await runWorkerOk(p, { now: () => NOW });
+    expect(unwrap(readTombstones(p))).toMatchObject([{ session_id: sid(9), reason: 'retention' }]);
+    expect(storedEvents(p, sid(1)).map(event => event.text)).toEqual(['question 1', 'answer 1']);
+    expect(unwrap(readState(p)).last_expiry_at).toBe(new Date(NOW).toISOString());
+  });
+
+  it('runs no pass when the worker captured nothing', async () => {
+    setConfig('{"retention_days":30}');
+    old(sid(9));
+    await runWorkerOk(p, { now: () => NOW });
+    expect(unwrap(readTombstones(p))).toEqual([]);
+  });
+
+  it('captures on and logs the code when the pass fails', async () => {
+    setConfig('{"retention_days":"thirty"}');
+    old(sid(9));
+    writeSession(p.root, sid(1), turn(p.root, 1));
+    queue(p, 'Stop', sid(1));
+    const report = await runWorkerOk(p, { now: () => NOW });
+    expect(report).toMatchObject({ outcome: 'ran', done: 1 });
+    expect(errorCodes(p)).toEqual(['IO_ERROR']);
+    expect(unwrap(readTombstones(p))).toEqual([]);
   });
 });
