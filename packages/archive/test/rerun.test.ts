@@ -37,6 +37,15 @@ const header = (id: SessionId = SESSION) => unwrap(findHeader(p, id));
 const engine: ThreadRunner = { redact: (text, cap) => Promise.resolve(redactText(text, cap)), close: () => undefined, spent: () => false };
 const dropping: ThreadRunner = { redact: () => Promise.resolve(ok(REDACTION_DROP)), close: () => undefined, spent: () => false };
 const unable: ThreadRunner = { redact: () => Promise.resolve(err('IO_ERROR')), close: () => undefined, spent: () => false };
+/** A runner whose thread tries one text and fails it, so the marker is right for that text. It tries no other. */
+const spentAfterOne = (): ThreadRunner => {
+  let tried = false;
+  return {
+    redact: () => { const first = !tried; tried = true; return Promise.resolve(first ? ok(REDACTION_DROP) : err('IO_ERROR')); },
+    close: () => undefined,
+    spent: () => tried,
+  };
+};
 const rerun = (options: RerunOptions = {}) => rerunRedaction(p, { makeRunner: () => engine, ...options });
 
 /** A session that an older rule set stored: its text still holds the raw value, and its floor is 0. */
@@ -136,6 +145,17 @@ describe('the stored text', () => {
     expect(header().title).toContain('[REDACTED:');
     expect(header().git_branch).toContain('[REDACTED:');
     expect(headerFileText(p, SESSION)).not.toContain(SECRET);
+    // The new index generation takes the branch from the header, so it holds no raw value either.
+    expect(leaks(SECRET)).toEqual([]);
+  });
+
+  it('holds no raw value in the record or the index when the run stops before the floors go up', async () => {
+    oldSession(undefined, { title: RAW.slice(0, 80), git_branch: `feature/MY_API_KEY=${SECRET}` });
+    const stopAtFloors = (name: RerunStep) => { if (name === 'headers') throw new Error('fixture crash'); };
+    expect(await rerun({ onStep: stopAtFloors })).toEqual(err('INTERNAL'));
+    expect(header().redaction_floor).toBe(0);
+    expect(header().git_branch).toContain('[REDACTED:');
+    expect(leaks(SECRET)).toEqual([]);
   });
 });
 
@@ -236,6 +256,28 @@ describe('fail closed', () => {
     expect(readdirSync(join(p.root, paths.dir)).filter(name => name.endsWith(NAMES.stagingSuffix))).toEqual([]);
   });
 
+  it('redacts the later texts with a new runner after the first one is spent, and writes no marker for them', async () => {
+    oldSession();
+    let made = 0;
+    unwrap(await rerun({ makeRunner: () => (made++ === 0 ? spentAfterOne() : engine) }));
+    const texts = storedEvents(p, SESSION).map(event => event.text);
+    expect(texts[0]).toBe(REDACTION_DROP.text);
+    expect(texts[1]).toContain('[REDACTED:');
+    expect(texts[2]).toBe('plain answer');
+    expect(leaks(SECRET)).toEqual([]);
+  });
+
+  it('stops with IO_ERROR and changes nothing when no thread can try the texts after a spent runner', async () => {
+    oldSession();
+    const bytes = eventsFileText(p, SESSION);
+    const noMoreThreads = spentAfterOne();
+    expect(await rerun({ makeRunner: () => noMoreThreads })).toEqual(err('IO_ERROR'));
+    expect(eventsFileText(p, SESSION)).toBe(bytes);
+    expect(header().redaction_floor).toBe(0);
+    const paths = unwrap(pathsForHeader(header()));
+    expect(readdirSync(join(p.root, paths.dir)).filter(name => name.endsWith(NAMES.stagingSuffix))).toEqual([]);
+  });
+
   it('refuses an events file that fails its guard and changes nothing', async () => {
     oldSession();
     const paths = unwrap(pathsForHeader(header()));
@@ -280,6 +322,20 @@ describe('from the source', () => {
     expect(event?.text).not.toContain(SECRET);
     expect(leaks(SECRET)).toEqual([]);
     expect(header()).toMatchObject({ redaction_floor: NEXT, redaction: { version: NEXT } });
+  });
+
+  it('keeps the stored text, redacted again, when the replay gives the marker for a text that no thread tried', async () => {
+    unwrap(repairAtStart(p));
+    const path = writeSession(p.root, SESSION, [userEntry(1, `please run the check\n${RAW}`, {}, p.root)]);
+    await captureSession(p, SESSION, { sources: [{ key: 'main', path }], runner: engine });
+    const [stored] = storedEvents(p, SESSION);
+    expect(stored?.text).toContain('[REDACTED:');
+
+    let made = 0;
+    unwrap(await rerun({ ruleset: { rules: RULESET_ID, version: NEXT }, sources: sourceOf(path), makeRunner: () => (made++ === 0 ? spentAfterOne() : engine) }));
+
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([stored?.text]);
+    expect(header().redaction_floor).toBe(NEXT);
   });
 
   it('redacts the stored text again when no source is given', async () => {

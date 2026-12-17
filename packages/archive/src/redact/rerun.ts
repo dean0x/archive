@@ -24,7 +24,7 @@ import { raiseRecordGeneration, readState, writeState } from '../store/state.js'
 import { readTombstones } from '../store/tombstones.js';
 import { LOCK_WAIT_MS } from '../store/writer.js';
 import { RULESET_ID, RULESET_VERSION } from './rules.js';
-import { createRedactionRunner } from './runner.js';
+import { REDACTION_DROP, createRedactionRunner } from './runner.js';
 import type { RedactedText, RedactionRunner, ThreadRunner } from './runner.js';
 
 /** Events or feedback lines that are read, redacted and written in one step. */
@@ -106,6 +106,16 @@ function runnerPool(make: () => ThreadRunner): Runners {
   };
 }
 
+/**
+ * Redact each text with the runner that the pool holds at that moment. The redactor of a parse remembers a failure and
+ * then turns every later `IO_ERROR` into the marker. Here each text gets a new redactor, so a text that no thread could
+ * try stops the run with `IO_ERROR`: the marker goes only to a text that a thread tried and failed, never over the
+ * stored text because its runner is spent.
+ */
+function redactorOfPool(runners: Runners): Redact {
+  return (text, cap) => redactorOf(runners.next())(text, cap);
+}
+
 interface Context {
   readonly p: ProjectRef;
   readonly hold: MaintenanceHold;
@@ -177,7 +187,7 @@ async function rewriteLog<T>(p: ProjectRef, target: string, log: LogRewrite<T>):
     const read = log.page(offset);
     if (!read.ok) return read.error.code === 'NOT_FOUND' && temp === undefined ? ok(undefined) : abandon(read);
     const { items, end } = read.value;
-    if (items.length === 0) break;
+    if (items.length === 0) return ok(temp);
     if (temp === undefined) {
       const made = newTemp(p, target);
       if (!made.ok) return made;
@@ -194,7 +204,8 @@ async function rewriteLog<T>(p: ProjectRef, target: string, log: LogRewrite<T>):
     offset = end;
     if (items.length < RERUN_PAGE) return ok(temp);
   }
-  return ok(temp);
+  // The bound ended the loop with records left: a cut copy must never replace the log.
+  return abandon(err('INPUT_TOO_LARGE'));
 }
 
 /** The text of an event as the pass leaves it, with the flags that go with it. */
@@ -221,6 +232,8 @@ async function replaySources(context: Context, sessionId: SessionId): Promise<Re
     for (const event of parsedBatch?.events ?? []) {
       chars += event.text.length;
       if (chars > MAX_REPLAY_CHARS) return undefined;
+      // The parse gives the marker to a text that no thread tried, too. Such a text keeps its stored text, redacted again.
+      if (event.text === REDACTION_DROP.text) continue;
       fresh.set(event.source_uid, { text: event.text, truncated: event.truncated, redactions: event.redactions });
     }
     if (done) return fresh;
@@ -261,7 +274,7 @@ async function buildEvents(context: Context, header: SessionHeader): Promise<Res
   if (!paths.ok) return paths;
   const target = paths.value.events;
   const fresh = await replaySources(context, header.session_id);
-  const redact = redactorOf(context.runners.next());
+  const redact = redactorOfPool(context.runners);
   let seq = 1;
   const temp = await rewriteLog<ArchiveEvent>(p, target, {
     page: offset => {
@@ -320,23 +333,23 @@ async function redactHeader(redact: Redact, header: SessionHeader): Promise<Resu
   });
 }
 
-/** The last step of a session (contract 7.3): the new strings, `redaction` and `redaction_floor`, in one header write. */
-function finishHeader(context: Context, sessionId: SessionId, strings: HeaderStrings): Result<void> {
-  const { p, ruleset } = context;
+/** Change the header of a session under the main lock, from the header as it is then. */
+function updateHeader(context: Context, sessionId: SessionId, change: (found: SessionHeader) => SessionHeader): Result<void> {
+  const { p } = context;
   return lockedBy(context, () => {
     const found = findHeader(p, sessionId);
-    // A session that left meanwhile has nothing to finish.
+    // A session that left meanwhile has nothing to change.
     if (!found.ok) return found.error.code === 'NOT_FOUND' ? ok(undefined) : found;
     const raised = raiseRecordGeneration(p);
     if (!raised.ok) return raised;
-    return writeHeader(p, { ...found.value, ...strings, redaction: { rules: ruleset.rules, version: ruleset.version }, redaction_floor: ruleset.version });
+    return writeHeader(p, change(found.value));
   });
 }
 
 /** The feedback log with each note redacted again, in a temp file. */
 async function buildFeedback(context: Context): Promise<Result<Built | undefined>> {
   const { p } = context;
-  const redact = redactorOf(context.runners.next());
+  const redact = redactorOfPool(context.runners);
   const temp = await rewriteLog<FeedbackEvent>(p, FEEDBACK_PATH, {
     page: offset => readPage<FeedbackEvent>(visit => scanJsonl(p, FEEDBACK_PATH, parseFeedbackEvent, visit, offset), offset),
     line: async event => {
@@ -387,7 +400,7 @@ async function rewriteRemote(context: Context): Promise<Result<void>> {
   if (!project.ok) return project;
   const { remote } = project.value;
   if (remote === null) return ok(undefined);
-  const redacted = await redactorOf(context.runners.next())(remote, REMOTE_CAP);
+  const redacted = await redactorOfPool(context.runners)(remote, REMOTE_CAP);
   if (!redacted.ok) return redacted;
   if (redacted.value.text === remote) return ok(undefined);
   step(context, 'remote');
@@ -432,9 +445,15 @@ async function run(context: Context): Promise<Result<RerunReport>> {
   const todo = live.filter(header => header.redaction_floor < ruleset.version)
     .toSorted((a, b) => a.started_at.localeCompare(b.started_at) || a.session_id.localeCompare(b.session_id));
 
+  const redact = redactorOfPool(context.runners);
   for (const header of todo) {
     const rewritten = await rewriteEvents(context, header);
     if (!rewritten.ok) return rewritten;
+    // The new index takes the branch from the header, so the strings of the header are rewritten before it is built.
+    const strings = await redactHeader(redact, header);
+    if (!strings.ok) return strings;
+    const written = updateHeader(context, header.session_id, found => ({ ...found, ...strings.value }));
+    if (!written.ok) return written;
   }
   let generation: number | null = null;
   if (todo.length > 0) {
@@ -443,14 +462,13 @@ async function run(context: Context): Promise<Result<RerunReport>> {
     generation = rebuilt.value.generation;
   }
 
-  // `redaction` and `redaction_floor` go up last, per session, after its events and the index are done.
+  // `redaction` and `redaction_floor` go up last, per session, after its events, its header strings and the index are done.
   step(context, 'headers');
-  const redact = redactorOf(context.runners.next());
   for (const header of todo) {
-    const strings = await redactHeader(redact, header);
-    if (!strings.ok) return strings;
-    const finished = finishHeader(context, header.session_id, strings.value);
-    if (!finished.ok) return finished;
+    const raised = updateHeader(context, header.session_id, found => ({
+      ...found, redaction: { rules: ruleset.rules, version: ruleset.version }, redaction_floor: ruleset.version,
+    }));
+    if (!raised.ok) return raised;
   }
 
   const state = readState(p);
@@ -472,10 +490,10 @@ function parseRuleset(input: Ruleset | undefined): Result<Ruleset> {
 /**
  * `redact --rerun` (contract 7.3). A maintenance run that applies the rule set to every stored string: the events of
  * each session (from the source when it still exists), the strings of its header, the feedback notes and the remote of
- * `project.json`. It rewrites each events file by a temp file and a rename under the main lock, keeps every seq, builds
- * a new index generation, and sets `redaction` and `redaction_floor` last. A session whose floor is below the version
- * gets the whole pass again, so a run that stopped goes on where it was. The strings outside sessions have their own
- * floor, raised after all of them are written.
+ * `project.json`. It rewrites each events file by a temp file and a rename under the main lock, keeps every seq, writes
+ * the new strings of each header, builds a new index generation from them, and sets `redaction` and `redaction_floor`
+ * last. A session whose floor is below the version gets the whole pass again, so a run that stopped goes on where it
+ * was. The strings outside sessions have their own floor, raised after all of them are written.
  */
 export async function rerunRedaction(p: ProjectRef, options: RerunOptions = {}): Promise<Result<RerunReport>> {
   const ruleset = parseRuleset(options.ruleset);
