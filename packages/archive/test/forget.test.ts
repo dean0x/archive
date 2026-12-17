@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { NAMES, err } from '@internal/contract';
@@ -14,7 +14,7 @@ import { archivePath } from '../src/guards.js';
 import { withMaintLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
 import { findHeader } from '../src/store/headers.js';
-import { pathsForHeader } from '../src/store/paths.js';
+import { TOMBSTONES_PATH, pathsForHeader } from '../src/store/paths.js';
 import { readState } from '../src/store/state.js';
 import { readTombstones } from '../src/store/tombstones.js';
 import { writeBatch } from '../src/store/writer.js';
@@ -172,6 +172,18 @@ describe('a retry after a crash', () => {
     expect(unwrap(readTombstones(p))).toHaveLength(1);
   });
 
+  it('cuts a partial last line of the tombstone log before it appends the next tombstone', () => {
+    twoSessions();
+    unwrap(forgetSessions(p, [SESSION]));
+    const log = join(p.root, TOMBSTONES_PATH);
+    appendFileSync(log, '{"n":2,"sess');
+    expect(unwrap(readTombstones(p))).toHaveLength(1);
+
+    unwrap(forgetSessions(p, [OTHER_SESSION]));
+    expect(unwrap(readTombstones(p)).map(item => [item.n, item.session_id])).toEqual([[1, SESSION], [2, OTHER_SESSION]]);
+    expect(readFileSync(log, 'utf8').trimEnd().split('\n')).toHaveLength(2);
+  });
+
   it('removes the leftover temp files of the session', () => {
     twoSessions();
     const [header, events] = filesOf(SESSION) as [string, string, string];
@@ -230,5 +242,22 @@ describe('what a forget refuses', () => {
     expect(forgetSessions(p, [SESSION])).toEqual(err('UNTRUSTED_FILE'));
     expect(unwrap(readTombstones(p))).toHaveLength(1);
     expect(readFileSync(target, 'utf8')).toContain('project_id');
+  });
+
+  it('refuses a tombstone log that is a link: no session file goes, the record generation stays, the link target stays', () => {
+    twoSessions();
+    const log = join(p.root, TOMBSTONES_PATH);
+    const target = join(p.root, NAMES.dataDir, NAMES.project);
+    const targetBytes = readFileSync(target, 'utf8');
+    const before = state();
+    const seen: ForgetStep[] = [];
+    symlinkSync(target, log);
+    expect(forgetSessions(p, [SESSION], { onStep: step => seen.push(step) })).toEqual(err('UNTRUSTED_FILE'));
+    expect(seen).not.toContain('tombstone');
+    expect(filesOf(SESSION).every(file => existsSync(file))).toBe(true);
+    expect(state().gen_record).toBe(before.gen_record);
+    expect(state().index_gen).toBe(before.index_gen);
+    expect(indexFiles()).toEqual(['index-0.db']);
+    expect(readFileSync(target, 'utf8')).toBe(targetBytes);
   });
 });
