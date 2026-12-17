@@ -59,7 +59,7 @@ Claude Code starts the server with `node <workspace>/packages/cli/dist/bin.js mc
 
 ## Curation commands
 
-`init` also installs curation. It needs a trusted `claude` file on the search path. If `init` finds none, it stops with `NOT_FOUND`. Install `claude`, then run `init` again.
+`init` also installs curation. It needs a trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project. If `init` finds no file, it stops with `NOT_FOUND`. Install `claude`, then run `init` again.
 Curation does not start in a folder that is not a git project. `init` still succeeds there.
 
 Run `node <workspace>/packages/cli/dist/bin.js curation <sub>` in the project folder. `<sub>` is one of these subcommands:
