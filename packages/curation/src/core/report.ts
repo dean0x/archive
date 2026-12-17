@@ -42,7 +42,12 @@ export interface StatusInput {
   /** The skill paths of the promoted-skill notices. A notice holds no item text. */
   readonly notices: Listing<string>;
   readonly parked: Listing<ParkedView>;
-  readonly review: { readonly lastReviewMs: number | null; readonly due: boolean };
+  readonly review: {
+    readonly lastReviewMs: number | null;
+    readonly due: boolean;
+    /** The ids of the items that the last review changed. */
+    readonly changedItems: Listing<string>;
+  };
 }
 
 /** Forgets that wait. A forget is unconfirmed until the archive forget reports success. */
@@ -67,7 +72,11 @@ export interface InstalledStatus {
   readonly sourcesGone: number;
   readonly promotedNotices: { readonly total: number; readonly paths: readonly string[] };
   readonly parkedBatches: { readonly total: number; readonly recent: readonly ParkedView[] };
-  readonly review: { readonly lastReviewMs: number | null; readonly due: boolean };
+  readonly review: {
+    readonly lastReviewMs: number | null;
+    readonly due: boolean;
+    readonly changedItems: { readonly total: number; readonly ids: readonly string[] };
+  };
 }
 
 export type StatusReport = InstalledStatus | { readonly installed: false };
@@ -111,7 +120,11 @@ export function buildStatus(input: StatusInput): InstalledStatus {
     sourcesGone: input.goneSources,
     promotedNotices: Object.freeze({ total: input.notices.total, paths: input.notices.shown }),
     parkedBatches: Object.freeze({ total: input.parked.total, recent: input.parked.shown }),
-    review: Object.freeze({ ...input.review }),
+    review: Object.freeze({
+      lastReviewMs: input.review.lastReviewMs,
+      due: input.review.due,
+      changedItems: Object.freeze({ total: input.review.changedItems.total, ids: input.review.changedItems.shown }),
+    }),
   });
 }
 
@@ -157,9 +170,13 @@ export function formatStatus(report: StatusReport): string {
       lines.push(`  ${sessionId} #${fromSeq}-#${toSeq} ${code}`);
     }
   }
-  const { lastReviewMs, due } = report.review;
+  const { lastReviewMs, due, changedItems } = report.review;
   lines.push(`last review: ${isoOrNever(lastReviewMs, 'never')}`);
   lines.push(`review due: ${due ? 'yes' : 'no'}`);
+  const unlisted = changedItems.total - changedItems.ids.length;
+  const more = unlisted > 0 ? ` and ${unlisted} more` : '';
+  const listed = changedItems.ids.length === 0 ? '' : ` (${changedItems.ids.join(', ')}${more})`;
+  lines.push(`items changed by the last review: ${changedItems.total}${listed}`);
   return lines.join('\n');
 }
 

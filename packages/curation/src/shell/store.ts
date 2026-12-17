@@ -6,7 +6,7 @@ import type { ShellResult } from '../core/errors.js';
 import type { ItemCitation, Listing, ParkedView, StateCount } from '../core/report.js';
 import {
   ITEM_STATES, MAX_ACTIVE, MAX_GRAVEYARD_ROWS, MAX_HISTORY_VERSIONS, MAX_OPS_ROWS, MAX_OUTBOX_ROWS, MAX_SIGNAL_KEYS,
-  MAX_SOURCE_SESSIONS, applyUserAction, checkTransition, withinCaps,
+  MAX_SOURCE_SESSIONS, REVIEW_OP_PREFIX, applyUserAction, checkTransition, withinCaps,
 } from '../core/rules.js';
 import type { ItemCounts, ItemSource, ItemState, RuleItem } from '../core/rules.js';
 import { ITEM_TYPES, MAX_DELTA_CITATIONS, parseItemId } from '../core/schema.js';
@@ -1063,6 +1063,29 @@ export function readParked(tx: ReadTx): ShellResult<Listing<ParkedView>> {
     batches.push(Object.freeze({ sessionId, fromSeq, toSeq, code }));
   }
   return ok(Object.freeze({ total: total.value, shown: Object.freeze(batches) }));
+}
+
+/** The status lists at most this many items of the last review. */
+export const MAX_LISTED_REVIEW_ITEMS = 20;
+
+/**
+ * The items that the last review changed: each item with a review operation row at or after the time of the last
+ * review, once, in the order of its first row. A store that was never reviewed lists none.
+ */
+export function readReviewChanges(tx: ReadTx, lastReviewMs: number | null): ShellResult<Listing<string>> {
+  if (lastReviewMs === null) return ok(Object.freeze({ total: 0, shown: Object.freeze([]) }));
+  const pattern = `${REVIEW_OP_PREFIX}%`;
+  const total = countRows(tx, `SELECT count(*) AS n FROM
+    (SELECT DISTINCT item_id FROM ops WHERE op LIKE ? AND at_ms >= ? AND item_id IS NOT NULL)`, pattern, lastReviewMs);
+  if (!total.ok) return total;
+  const ids: string[] = [];
+  for (const row of tx.all(`SELECT item_id FROM ops WHERE op LIKE ? AND at_ms >= ? AND item_id IS NOT NULL
+    GROUP BY item_id ORDER BY min(id) LIMIT ?`, pattern, lastReviewMs, MAX_LISTED_REVIEW_ITEMS)) {
+    const id = text(row, 'item_id');
+    if (id === undefined) return damaged();
+    ids.push(id);
+  }
+  return ok(Object.freeze({ total: total.value, shown: Object.freeze(ids) }));
 }
 
 /** The most source links that one show lists. The listing counts the rest. */

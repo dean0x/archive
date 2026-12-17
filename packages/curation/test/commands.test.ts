@@ -128,7 +128,13 @@ describe('the status command', () => {
         put('promo', 'lesson', [1], { state: 'promoted' }),
       ],
       parked: [{ sessionId: sid(1), fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }],
+      // Two items that the last review changed (one of them twice), one user operation, and one older review.
+      ops: [
+        { op: 'review-patch', itemId: itemId('alpha') }, { op: 'review-supersede', itemId: itemId('alpha') },
+        { op: 'review-retire', itemId: itemId('dec') }, { op: 'retire', itemId: itemId('cand') },
+      ],
     });
+    commit(env, { nowMs: T0 + 1, ops: [{ op: 'review-patch', itemId: itemId('old') }] });
     raw(env, db => {
       db.prepare(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation,
         content_sha, created_ms) VALUES (?, 'my-skill', '1', '2', 1, 1, ?, ?)`).run(itemId('promo'), 'a'.repeat(64), T0);
@@ -158,8 +164,9 @@ describe('the status command', () => {
       sourcesGone: 1,
       promotedNotices: { total: 1, paths: ['.claude/skills/my-skill/SKILL.md'] },
       parkedBatches: { total: 1, recent: [{ sessionId: sid(1), fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: T0 + 5, due: true },
+      review: { lastReviewMs: T0 + 5, due: true, changedItems: { total: 2, ids: [itemId('alpha'), itemId('dec')] } },
     });
+    expect(formatStatus(report)).toContain(`items changed by the last review: 2 (${itemId('alpha')}, ${itemId('dec')})`);
   });
 
   it('reports a project without a store as not installed, in the data and not as an error', () => {

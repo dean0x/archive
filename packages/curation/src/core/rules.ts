@@ -56,6 +56,9 @@ export const MAX_GRAVEYARD_ROWS = 200;
 export const MAX_OUTBOX_ROWS = 200;
 export const MAX_OPS_ROWS = 1_000;
 export const MAX_SIGNAL_KEYS = 20_000;
+// A review run writes one operation row for each item that it changes, named `review-` and the delta kind.
+// Status finds the items of the last review by this prefix.
+export const REVIEW_OP_PREFIX = 'review-';
 const DAY_MS = 86_400_000;
 const CANDIDATE_TTL_MS = 60 * DAY_MS;
 const INACTIVE_TTL_MS = 90 * DAY_MS;

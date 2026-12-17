@@ -18,7 +18,8 @@ import type { FinishArchive } from './purge.js';
 import { purgeItems, readPendingRows } from './purge-tx.js';
 import type { PendingRow } from './purge-tx.js';
 import {
-  countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked, readStateCounts,
+  countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked, readReviewChanges,
+  readStateCounts,
 } from './store.js';
 import type { StoredItem } from './store.js';
 
@@ -101,10 +102,12 @@ function readStatus(store: Store, deadline: StoreDeadline): ShellResult<StatusRe
     if (!parked.ok) return parked;
     const budgets = readBudgets(tx);
     if (!budgets.ok) return budgets;
+    const changedItems = readReviewChanges(tx, budgets.value.lastReviewMs);
+    if (!changedItems.ok) return changedItems;
     return ok(buildStatus({
       identity: identity.value, counts: counts.value, pending: pending.value, goneSources: goneSources.value,
       notices: notices.value, parked: parked.value,
-      review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue },
+      review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue, changedItems: changedItems.value },
     }));
   });
 }

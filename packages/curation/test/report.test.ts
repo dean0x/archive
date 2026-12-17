@@ -19,7 +19,7 @@ function input(over: Partial<StatusInput> = {}): StatusInput {
     goneSources: 0,
     notices: { total: 0, shown: [] },
     parked: { total: 0, shown: [] },
-    review: { lastReviewMs: null, due: false },
+    review: { lastReviewMs: null, due: false, changedItems: { total: 0, shown: [] } },
     ...over,
   };
 }
@@ -51,14 +51,14 @@ describe('status report', () => {
       goneSources: 2,
       notices: { total: 1, shown: ['.claude/skills/a/SKILL.md'] },
       parked: { total: 1, shown: [{ sessionId: 's', fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: AT, due: true },
+      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, shown: ['a-abc123', 'b-abc123'] } },
     }));
 
     expect(report).toMatchObject({
       installed: true, enabled: false, generation: 3, revision: 4, purgeIncomplete: true, sourcesGone: 2,
       promotedNotices: { total: 1, paths: ['.claude/skills/a/SKILL.md'] },
       parkedBatches: { total: 1, recent: [{ sessionId: 's', fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: AT, due: true },
+      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, ids: ['a-abc123', 'b-abc123'] } },
     });
   });
 
@@ -74,7 +74,7 @@ describe('status report', () => {
       goneSources: 1,
       notices: { total: 1, shown: ['.claude/skills/a/SKILL.md'] },
       parked: { total: 1, shown: [{ sessionId: 's', fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: AT, due: true },
+      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, shown: ['a-abc123', 'b-abc123'] } },
     })));
 
     expect(text).toContain('curation: enabled, generation 2, revision 9');
@@ -87,6 +87,7 @@ describe('status report', () => {
     expect(text).toContain('parked batches: 1');
     expect(text).toContain('last review: 2026-12-14T08:30:00.000Z');
     expect(text).toContain('review due: yes');
+    expect(text).toContain('items changed by the last review: 3 (a-abc123, b-abc123 and 1 more)');
     expect(text).not.toContain(TOKEN);
   });
 
@@ -95,6 +96,7 @@ describe('status report', () => {
 
     expect(text).toContain('last review: never');
     expect(text).toContain('review due: no');
+    expect(text).toContain('items changed by the last review: 0');
     expect(text).not.toContain('purge incomplete');
     expect(text).not.toContain('forgets');
     expect(text).not.toContain('promoted skills');
@@ -181,7 +183,9 @@ describe('stored times outside the date range', () => {
   const FAR = 9_000_000_000_000_000;
 
   it('prints the number of a time that has no date, and never throws', () => {
-    const status = formatStatus(buildStatus(input({ review: { lastReviewMs: FAR, due: false } })));
+    const status = formatStatus(buildStatus(input({
+      review: { lastReviewMs: FAR, due: false, changedItems: { total: 0, shown: [] } },
+    })));
     const show = formatShow(buildShow(stored({ createdAtMs: FAR, lastUsedAtMs: FAR }), { total: 0, shown: [] }));
 
     expect(status).toContain(`last review: ${FAR}`);
