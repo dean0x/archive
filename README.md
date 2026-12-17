@@ -8,7 +8,7 @@ The repo holds two standalone modules: a session archive with recall, and curati
 - `packages/archive` owns project checks, records and redaction.
 - `packages/cli` provides the hook entry and the module registry.
 
-This workspace holds the foundation, the capture path and the recall commands. It has the hook handlers, the capture worker, the search index and the `init`, `uninstall`, `doctor`, `recall`, `forget`, `redact` and `reindex` commands. It has the MCP server (`mcp` command). `init` does not register it with Claude Code yet.
+This workspace holds the foundation, the capture path and the recall commands. It has the hook handlers, the capture worker, the search index and the `init`, `uninstall`, `doctor`, `recall`, `forget`, `redact` and `reindex` commands. It has the MCP server (`mcp` command), and `init` registers it with Claude Code (see "MCP server").
 The archive supports file locks on macOS and Linux. On other systems, an operation that needs a lock stops with `IO_ERROR`.
 
 ## Local install
@@ -54,6 +54,8 @@ Run these commands in the project folder, or in a subfolder of it. The project m
 ## MCP server
 
 Claude Code starts the server with `node <workspace>/packages/cli/dist/bin.js mcp`. The server reads JSON-RPC lines on stdin and writes them on stdout. It takes the project only from `CLAUDE_PROJECT_DIR` and refuses to start unless the project passes all four project checks. It has two read-only tools, `search` and `show`, with the same inputs, caps and output as the recall commands. No tool has a path or a project parameter. A line over 64 KB is refused. The server speaks the protocol versions 2025-11-25 and 2025-06-18. It exits 0 at the end of its input.
+
+`init` registers the server with `claude mcp add --scope local archive -- <node> <bin.js> mcp`. It runs `claude` by argv in the project folder. It never edits `~/.claude.json`, writes no `.mcp.json` and writes no approval key. Claude Code keys the local scope by the main checkout, so one entry serves the repo and all its linked worktrees. `uninstall` runs `claude mcp remove archive -s local` and removes the entry only when its command is exactly the one that `init` writes. An entry with the name `archive` and another command stays, and `init`, `uninstall` and `doctor` report it. If `claude` is missing or a `claude` call fails, `init` still succeeds, recall works through the CLI only, and `doctor` reports `recall.cliOnly`.
 
 ## Privacy
 

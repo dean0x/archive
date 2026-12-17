@@ -27,7 +27,7 @@ export interface CaptureDependencies {
  * always present (contract 9.6). Nothing puts the cli on the PATH, so each command starts with the node path and the
  * `bin.js` path of the install, quoted for a POSIX shell the same way as the hook command. These paths are not archived
  * text (contract 9.5). The line holds no archived text, no session id and no citation. It names no MCP tool, because
- * `init` does not register the MCP server.
+ * the MCP registration can fail or be foreign (contract 9.6), while the CLI is always correct.
  */
 export function sessionStartContext(parts: HookCommandParts): string {
   const run = `${shellQuote(parts.node)} ${shellQuote(parts.entry)}`;

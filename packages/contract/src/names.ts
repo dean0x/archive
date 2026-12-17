@@ -53,6 +53,8 @@ export const NAMES = Object.freeze({
   claudeConfigDirEnv: 'CLAUDE_CONFIG_DIR',
   projectRootEnv: 'ARCHIVE_PROJECT_ROOT',
   internalEnv: 'ARCHIVE_INTERNAL',
+  // The name of the recall MCP server in the local scope of Claude Code, and the name that its tools carry.
+  mcpServer: CLI_COMMAND_NAME,
 });
 
 export function indexName(generation: number): Result<string> {

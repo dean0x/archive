@@ -9,6 +9,8 @@ export interface UninstallOptions {
   readonly purge: boolean;
 }
 
+const MCP_FOREIGN = 'An MCP entry with the name of this tool exists and is not ours. It stays as it is.';
+
 /** Remove the owned hook entries first, so that no new hook starts a capture. Then undo each module. */
 function uninstallModules(p: ProjectRef, context: CommandContext, hooks: readonly HookSpec[]): Result<void> {
   const removed = settingsFile.remove(p, { hooks });
@@ -55,6 +57,12 @@ async function finishStoppedPurge(context: CommandContext, code: ErrorCode): Pro
  * undoes the modules and removes the data folder. A participant that fails stops the run with its code, and nothing
  * in the data folder or the settings has changed. With `--purge` and no active project, it finishes a purge that
  * stopped after the data folder moved.
+ *
+ * The recall MCP entry (contract 9.6) is the last step before the data folder goes. Claude Code keys the local scope by
+ * the main checkout, so one entry serves the repo and all its worktrees, and so does the project: `uninstall` from any
+ * checkout removes the entry once, and only when its command equals the one that this node binary and entry write now.
+ * An entry with our name and another command stays, and the run says so. A failed removal of our own entry gives
+ * `IO_ERROR` before the data folder goes, so a new run finishes the work.
  */
 export async function runUninstall(context: CommandContext, options: UninstallOptions): Promise<CommandResult> {
   const project = checkActiveProject(context.cwd);
@@ -63,11 +71,20 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
   const loaded = await loadLifecycle();
   if (!loaded.ok) return failure(loaded.error.code);
   const lifecycle = loaded.value;
+  let foreignEntry = false;
+  const removeRecall = (): Result<void> => {
+    const removed = lifecycle.removeMcp(p.root, { node: context.node, entry: context.entry }, { env: context.env ?? process.env });
+    if (removed.ok) foreignEntry = removed.value === 'foreign';
+    return removed.ok ? ok(undefined) : removed;
+  };
   const done = lifecycle.withInstallLock(p.root, () => {
     // Find the owned entries before any change, so that a refusal leaves the data and the settings as they were.
     const hooks = ownedHooks(p, { node: context.node, entry: context.entry });
     if (!hooks.ok) return hooks;
-    if (!options.purge) return uninstallModules(p, context, hooks.value);
+    if (!options.purge) {
+      const modules = uninstallModules(p, context, hooks.value);
+      return modules.ok ? removeRecall() : modules;
+    }
     // A folder that the purge refuses must stop the run now, before any lock file, participant or hook changes.
     const allowed = lifecycle.checkPurgeAllowed(p);
     if (!allowed.ok) return allowed;
@@ -75,9 +92,11 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
       const purged = purgeParticipants(p, context);
       if (!purged.ok) return purged;
       const modules = uninstallModules(p, context, hooks.value);
-      return modules.ok ? lifecycle.purgeData(p) : modules;
+      if (!modules.ok) return modules;
+      const recall = removeRecall();
+      return recall.ok ? lifecycle.purgeData(p) : recall;
     });
   });
   if (!done.ok) return failure(done.error.code);
-  return success(options.purge ? 'uninstalled and purged' : 'uninstalled');
+  return success(options.purge ? 'uninstalled and purged' : 'uninstalled', ...(foreignEntry ? [MCP_FOREIGN] : []));
 }

@@ -1,5 +1,5 @@
 import type { Writable } from 'node:stream';
-import { CLI_COMMAND_NAME, ERROR_MESSAGES, err, ok } from '@internal/contract';
+import { ERROR_MESSAGES, NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { recheckProject } from '../project.js';
 import { createFrameReader } from './frames.js';
@@ -16,7 +16,7 @@ import { INSTRUCTIONS, SEARCH_TOOL, SHOW_TOOL, TOOLS } from './instructions.js';
  */
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18'] as const;
 
-const SERVER_INFO = { name: CLI_COMMAND_NAME, title: 'Session archive recall', version: '1.0.0' } as const;
+const SERVER_INFO = { name: NAMES.mcpServer, title: 'Session archive recall', version: '1.0.0' } as const;
 
 type Id = string | number;
 type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
