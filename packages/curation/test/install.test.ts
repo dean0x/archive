@@ -3,21 +3,26 @@ import fs, {
   statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
-import { NAMES, ok } from '@internal/contract';
+import { ERROR_CODES, NAMES, err, ok } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CurationResult, ShellResult } from '../src/core/errors.js';
 import {
   INSTALL_RECORD_NAME, encodeInstallRecord, isInside, isPhysicalPath, parseInstallRecord, parseVersion, pathDirectories,
 } from '../src/core/install.js';
+import { planPromotion } from '../src/core/promote.js';
+import type { Sha256 } from '../src/core/promote.js';
 import { claimStore, heartbeatClaim } from '../src/shell/claims.js';
 import { closeStore, createStore, openStore } from '../src/shell/db.js';
-import { disableDevflow } from '../src/shell/devflow-switch.js';
+import { MANUAL_DISABLE, disableDevflow } from '../src/shell/devflow-switch.js';
 import type { SwitchEnv } from '../src/shell/devflow-switch.js';
+import { createVersionRunner, doctor } from '../src/shell/doctor.js';
+import type { DoctorDeps, DoctorReport } from '../src/shell/doctor.js';
 import { git } from '../src/shell/git.js';
 import { logCurationError } from '../src/shell/errlog.js';
 import { install, uninstall, validateExecutable } from '../src/shell/install.js';
@@ -28,7 +33,8 @@ import { failClosedChildren } from '../src/shell/purge.js';
 import type { ChildControl } from '../src/shell/purge.js';
 import { purgeCuration } from '../src/shell/purge-files.js';
 import type { PurgeFilesDeps } from '../src/shell/purge-files.js';
-import { OTHER_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { OTHER_ID, emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { runGit } from '../../../tests/helpers/git.js';
 import { stoppedClock } from './fixtures/busy.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
@@ -810,5 +816,290 @@ describe('purge participant', () => {
 
     expect(readFileSync(config, 'utf8')).not.toContain('curation');
     expect(existsSync(env.curationDir)).toBe(false);
+  });
+});
+
+// ---- doctor ----
+
+const sha256: Sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const SESSION = '00000000-0000-4000-8000-000000000001';
+const NO_CONFLICTS = { stale: 0, content: 0, missing: 0, identity: 0, foreign: 0 };
+
+function doctorDeps(pathValue: string, over: Partial<DoctorDeps> = {}): DoctorDeps {
+  return { ...switchEnv(), archive, env: () => ({ PATH: pathValue }), version: () => ok('2.1.7 (Claude Code)\n'), ...over };
+}
+
+function reportOf(env: Env, deps: DoctorDeps): DoctorReport {
+  return unwrap(doctor(env.project, deps));
+}
+
+/** Every string that a report holds, at any depth. */
+function stringsOf(value: unknown): readonly string[] {
+  if (typeof value === 'string') return [value];
+  if (typeof value !== 'object' || value === null) return [];
+  return Object.values(value).flatMap(stringsOf);
+}
+
+/** A recorded promotion that stopped after the folder was made. The item is the one that `addItem` stores. */
+function strandIntent(env: Env): string {
+  const plan = good(planPromotion({
+    state: 'active', fields: { type: 'lesson', title: 'Local data', line: 'Use local data.', body: 'Body.', why: 'Why.' },
+  }, archive.scanSecrets, sha256));
+  const folder = join(env.root, '.claude', 'skills', plan.slug);
+  mkdirSync(folder, { recursive: true, mode: 0o755 });
+  const stat = statSync(folder, { bigint: true });
+  raw(env, db => {
+    db.prepare(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation, content_sha,
+      created_ms) VALUES ('local-data-abc123', ?, ?, ?, 1, 1, ?, ?)`).run(plan.slug, stat.dev.toString(), stat.ino.toString(), plan.sha256, T0);
+  });
+  return folder;
+}
+
+describe('doctor', () => {
+  // TP-136
+  it('TP-136 reports a healthy install in fixed fields', () => {
+    const { env, claude } = installedProject();
+
+    expect(reportOf(env, doctorDeps(claude.dir))).toEqual({
+      anchor: 'present',
+      guards: { project: 'ok', curationFolder: 'ok', database: 'ok', journal: 'ok', claudeFolder: 'ok' },
+      store: { state: 'open', check: 'ok' },
+      identity: { enabled: true, generation: 1, revision: 0 },
+      pending: { forgetRows: 0, purgeDebt: false },
+      parkedBatches: 0,
+      strayFiles: 0,
+      strayRecursionGuard: false,
+      executable: { check: 'ok', version: '2.1.7', versionCheck: 'ok' },
+      devflowSwitch: { state: 'no-devflow', refusal: null, manual: null, undoRows: 0 },
+      promotions: { check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS },
+    });
+  });
+
+  // TP-136
+  it('TP-136 holds only JSON-safe, text-free values: no path, no item text, no message', () => {
+    const { env, claude } = installedProject();
+    raw(env, db => { db.exec(`UPDATE items SET title = 'Marker title zq'`); });
+    const found = reportOf(env, doctorDeps(claude.dir));
+
+    expect(JSON.parse(JSON.stringify(found))).toEqual(found);
+    const allowed = new Set<string>([...ERROR_CODES, 'ok', 'present', 'open', 'absent', 'refused', 'skipped', 'unavailable', MANUAL_DISABLE]);
+    for (const text of stringsOf(found)) {
+      expect(allowed.has(text) || /^[a-z-]{1,16}$/u.test(text) || /^[0-9.]{1,16}$/u.test(text), text).toBe(true);
+    }
+    expect(JSON.stringify(found)).not.toMatch(/marker|tools-|project-|\//iu);
+  });
+
+  // TP-136 TP-155
+  it('TP-136 TP-155 says why a project with no git anchor stays inactive', () => {
+    const project = unwrap(archive.checkActiveProject(initializedRoot(false)));
+    const found = unwrap(doctor(project, doctorDeps(tool().dir)));
+
+    expect(found.anchor).toBe('NO_ANCHOR');
+    expect(found.store).toEqual({ state: 'absent', check: 'ok' });
+    expect(found.identity).toBeNull();
+    expect(found.executable).toEqual({ check: 'NO_ANCHOR', version: null, versionCheck: 'skipped' });
+  });
+
+  // TP-136
+  it('TP-136 reports pending forgets, purge debt, parked batches and files that curation did not write', () => {
+    const { env, claude } = installedProject();
+    raw(env, db => {
+      db.prepare(`INSERT INTO pending_purges (token, session_id, created_ms, confirmed) VALUES ('token-0123456789ab', ?, ?, 0)`).run(SESSION, T0);
+      db.exec('UPDATE identity SET debt = 1');
+      db.prepare(`INSERT INTO parked_batches (session_id, from_seq, to_seq, code, parked_ms) VALUES (?, 1, 3, 'CURATION_TEXT', ?)`).run(SESSION, T0);
+    });
+    writeFileSync(join(env.curationDir, 'notes.txt'), 'user note', { mode: 0o600 });
+
+    const found = reportOf(env, doctorDeps(claude.dir));
+
+    expect(found.pending).toEqual({ forgetRows: 1, purgeDebt: true });
+    expect(found.parkedBatches).toBe(1);
+    expect(found.strayFiles).toBe(1);
+  });
+
+  // TP-136
+  it('TP-136 reports a recursion guard variable that is set in the process', () => {
+    const { env, claude } = installedProject();
+
+    expect(reportOf(env, doctorDeps(claude.dir, { env: () => ({ PATH: claude.dir, [NAMES.internalEnv]: '1' }) })).strayRecursionGuard).toBe(true);
+    expect(reportOf(env, doctorDeps(claude.dir)).strayRecursionGuard).toBe(false);
+  });
+
+  // TP-136
+  it('TP-136 reports a store that is disabled, foreign or reached through a link, with codes only', () => {
+    const { env, claude } = installedProject();
+    good(uninstall(env.project, switchEnv()));
+    expect(reportOf(env, doctorDeps(claude.dir)).identity).toEqual({ enabled: false, generation: 2, revision: 1 });
+
+    raw(env, db => { db.prepare('UPDATE identity SET project = ?').run(OTHER_ID); });
+    expect(reportOf(env, doctorDeps(claude.dir))).toMatchObject({
+      store: { state: 'refused', check: 'UNTRUSTED_FILE' }, identity: null, pending: { forgetRows: 0, purgeDebt: false },
+    });
+
+    const moved = `${env.dbPath}.moved`;
+    renameSync(env.dbPath, moved);
+    symlinkSync(moved, env.dbPath);
+    expect(reportOf(env, doctorDeps(claude.dir))).toMatchObject({
+      guards: { database: 'UNTRUSTED_FILE' }, store: { state: 'refused', check: 'UNTRUSTED_FILE' },
+    });
+  });
+
+  // TP-54 TP-136
+  describe('TP-54 TP-136 the version probe runs only for a trusted executable', () => {
+    it('probes the recorded file once and reports its version', () => {
+      const { env, claude } = installedProject();
+      const version = vi.fn(() => ok('2.1.7 (Claude Code)\n'));
+
+      expect(reportOf(env, doctorDeps(claude.dir, { version })).executable).toEqual({ check: 'ok', version: '2.1.7', versionCheck: 'ok' });
+
+      expect(version).toHaveBeenCalledExactlyOnceWith(claude.path);
+    });
+
+    it('does not probe when no record exists, or when the file was replaced', () => {
+      const version = vi.fn(() => ok('2.1.7\n'));
+      const none = setup();
+      expect(reportOf(none, doctorDeps('/nonexistent', { version })).executable).toEqual({
+        check: 'NOT_FOUND', version: null, versionCheck: 'skipped',
+      });
+
+      const { env, claude } = installedProject();
+      const other = join(claude.dir, 'other');
+      writeFileSync(other, SCRIPT);
+      chmodSync(other, 0o755);
+      renameSync(other, claude.path);
+      expect(reportOf(env, doctorDeps(claude.dir, { version })).executable).toEqual({
+        check: 'UNTRUSTED_FILE', version: null, versionCheck: 'skipped',
+      });
+      expect(version).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a probe that fails', () => err('IO_ERROR'), 'IO_ERROR'],
+      ['output that is not a version number', () => ok('hello world\n'), 'BAD_INPUT'],
+      ['a version number with trailing text', () => ok('2.1.7; run\n'), 'BAD_INPUT'],
+    ])('reports %s as a code and no version', (_title, run, code) => {
+      const { env, claude } = installedProject();
+
+      expect(reportOf(env, doctorDeps(claude.dir, { version: run })).executable).toEqual({ check: 'ok', version: null, versionCheck: code });
+    });
+
+    it('the default runner starts the file by argv in its own folder with an environment of five variables and the guard', () => {
+      const dir = realpathSync(mkdtempSync(join(homedir(), 'tools-')));
+      const path = join(dir, 'claude');
+      writeFileSync(path, '#!/bin/sh\necho "2.1.7 (Claude Code) guard=${ARCHIVE_INTERNAL:-unset} secret=${SECRET_TOKEN:-none} cwd=$(pwd -P)"\n');
+      chmodSync(path, 0o755);
+      const run = createVersionRunner(() => ({ PATH: '/usr/bin:/bin', HOME: homedir(), SECRET_TOKEN: 'synthetic-value' }));
+
+      const result = run(path);
+
+      expect(result).toEqual(ok(`2.1.7 (Claude Code) guard=1 secret=none cwd=${dir}\n`));
+      expect(parseVersion(unwrap(result))).toBe('2.1.7');
+    });
+
+    it('the default runner reports a file that exits with an error as IO_ERROR', () => {
+      const dir = realpathSync(mkdtempSync(join(homedir(), 'tools-')));
+      const path = join(dir, 'claude');
+      writeFileSync(path, '#!/bin/sh\nexit 3\n');
+      chmodSync(path, 0o755);
+
+      expect(createVersionRunner(() => ({}))(path)).toMatchObject({ ok: false, error: { code: 'IO_ERROR' } });
+    });
+  });
+
+  // TP-148
+  describe('TP-148 doctor tells the state of the devflow switch and offers the manual command after a guard failure', () => {
+    function withConfig(env: Env, mode = 0o644): string {
+      mkdirSync(join(env.root, '.devflow'), { mode: 0o755 });
+      const config = join(env.root, '.devflow', 'config.json');
+      writeFileSync(config, '{"a": 1}\n', { mode });
+      chmodSync(config, mode);
+      return config;
+    }
+
+    it('reports ready before the switch runs, and decided with one undo row after it', () => {
+      const { env, claude } = installedProject();
+      withConfig(env);
+      expect(reportOf(env, doctorDeps(claude.dir)).devflowSwitch).toEqual({ state: 'ready', refusal: null, manual: null, undoRows: 0 });
+
+      good(disableDevflow(env.project, env.root, switchEnv()));
+
+      expect(reportOf(env, doctorDeps(claude.dir)).devflowSwitch).toEqual({ state: 'decided', refusal: null, manual: null, undoRows: 1 });
+    });
+
+    it('offers the manual command when a guard refuses: a config that other accounts can write', () => {
+      const { env, claude } = installedProject();
+      withConfig(env, 0o666);
+
+      expect(reportOf(env, doctorDeps(claude.dir)).devflowSwitch).toEqual({
+        state: 'refused', refusal: 'unsafe-path', manual: MANUAL_DISABLE, undoRows: 0,
+      });
+    });
+
+    it('offers the manual command for a config that git tracks', () => {
+      const { env, claude } = installedProject();
+      withConfig(env);
+      runGit(env.root, ['add', '.devflow/config.json']);
+
+      expect(reportOf(env, doctorDeps(claude.dir)).devflowSwitch).toMatchObject({ state: 'refused', refusal: 'tracked', manual: MANUAL_DISABLE });
+    });
+
+    it('offers the manual command for a checkout folder that is not in the project, and follows a subfolder to its checkout', () => {
+      const { env, claude } = installedProject();
+      withConfig(env);
+      const elsewhere = emptyRoot(true);
+      const sub = join(env.root, 'sub');
+      mkdirSync(sub, { mode: 0o755 });
+
+      expect(reportOf(env, doctorDeps(claude.dir, { env: () => ({ PATH: claude.dir, [NAMES.claudeProjectDirEnv]: elsewhere }) })).devflowSwitch)
+        .toMatchObject({ state: 'refused', refusal: 'not-in-project', manual: MANUAL_DISABLE });
+      expect(reportOf(env, doctorDeps(claude.dir, { env: () => ({ PATH: claude.dir, [NAMES.claudeProjectDirEnv]: sub }) })).devflowSwitch)
+        .toMatchObject({ state: 'ready', manual: null });
+    });
+
+    it('changes no file and no store row, and writes no hook setting', () => {
+      const { env, claude } = installedProject();
+      withConfig(env);
+      const before = snapshot(env);
+      const config = readFileSync(join(env.root, '.devflow', 'config.json'), 'utf8');
+      const folders = readdirSync(env.root).sort();
+
+      reportOf(env, doctorDeps(claude.dir));
+
+      expect(snapshot(env)).toEqual(before);
+      expect(readFileSync(join(env.root, '.devflow', 'config.json'), 'utf8')).toBe(config);
+      expect(readdirSync(env.root).sort()).toEqual(folders);
+      expect(existsSync(join(env.root, NAMES.claudeDir))).toBe(false);
+      expect(rows(env, 'SELECT root FROM devflow_undo')).toEqual([]);
+    });
+  });
+
+  // TP-136
+  describe('TP-136 doctor counts the recorded promotions that cannot finish, by reason', () => {
+    it.each([
+      ['missing', (folder: string) => { rmSync(folder, { recursive: true }); }],
+      ['foreign', (folder: string) => { writeFileSync(join(folder, 'other.txt'), 'user file', { mode: 0o644 }); }],
+      ['identity', (folder: string) => { renameSync(folder, `${folder}-moved`); mkdirSync(folder, { mode: 0o755 }); }],
+      ['stale', (_folder: string, env?: Env) => { if (env !== undefined) raw(env, db => { db.exec('UPDATE items SET revision = revision + 1'); }); }],
+    ] as const)('counts one %s conflict and changes nothing', (reason, arrange) => {
+      const { env, claude } = installedProject();
+      const folder = strandIntent(env);
+      arrange(folder, env);
+      const before = snapshot(env);
+
+      const found = reportOf(env, doctorDeps(claude.dir));
+
+      expect(found.promotions).toEqual({ check: 'ok', unfinished: 1, conflicts: { ...NO_CONFLICTS, [reason]: 1 } });
+      expect(snapshot(env)).toEqual(before);
+    });
+
+    it('counts nothing for a folder that still waits for its file, and nothing for a promoted item', () => {
+      const { env, claude } = installedProject();
+      strandIntent(env);
+      expect(reportOf(env, doctorDeps(claude.dir)).promotions).toEqual({ check: 'ok', unfinished: 1, conflicts: NO_CONFLICTS });
+
+      raw(env, db => { db.exec(`UPDATE items SET state = 'promoted'`); });
+
+      expect(reportOf(env, doctorDeps(claude.dir)).promotions).toEqual({ check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS });
+    });
   });
 });

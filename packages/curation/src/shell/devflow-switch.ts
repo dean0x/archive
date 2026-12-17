@@ -60,7 +60,7 @@ interface Seen {
 }
 type Inspection = { readonly seen: Seen } | { readonly reason: Refusal };
 
-function refused(reason: Refusal): DisableOutcome {
+function refused(reason: Refusal): Extract<DisableOutcome, { readonly kind: 'refused' }> {
   return { kind: 'refused', reason, manual: MANUAL_DISABLE };
 }
 
@@ -75,9 +75,11 @@ function refusalOf(code: ErrorCode | CurationErrorCode): Refusal {
   }
 }
 
+type GitEnv = Pick<SwitchEnv, 'git'>;
+
 /** The checkout that holds `cwd`, if it belongs to the git common directory of the project. */
 function verifyCheckout(
-  p: ProjectRef, cwd: string, env: SwitchEnv,
+  p: ProjectRef, cwd: string, env: GitEnv,
 ): { readonly root: string } | { readonly reason: Refusal } {
   const located = env.git.checkout(cwd);
   if (!located.ok || located.value.commonDir !== join(p.root, NAMES.gitDir)) return { reason: 'not-in-project' };
@@ -90,7 +92,7 @@ function verifyCheckout(
  * does not track, under the size cap. The read uses a no-follow descriptor and checks the identity that the
  * guard saw.
  */
-function inspectFolders(root: string, env: SwitchEnv): Inspection {
+function inspectFolders(root: string, env: GitEnv): Inspection {
   const chain = inspectUserChain(root, CHAIN);
   if (!chain.ok) return { reason: refusalOf(chain.error.code) };
   const [top, dir, config] = chain.value;
@@ -115,7 +117,7 @@ function sameSeen(a: Seen, b: Seen): boolean {
 }
 
 /** The whole guard again, under the lock: the checkout, the identities and the bytes must be the ones that were planned. */
-function recheck(p: ProjectRef, root: string, env: SwitchEnv, expected: Seen): Inspection {
+function recheck(p: ProjectRef, root: string, env: GitEnv, expected: Seen): Inspection {
   const located = verifyCheckout(p, root, env);
   if ('reason' in located) return located;
   if (located.root !== root) return { reason: 'not-in-project' };
@@ -191,6 +193,47 @@ function applyDisable(
   });
 }
 
+/** An outcome that the plan alone can reach: no file or row was changed. */
+type Settled = Exclude<DisableOutcome, { readonly kind: 'disabled' | 'skipped' }>;
+
+type Planned =
+  | { readonly outcome: Settled }
+  | {
+    readonly root: string;
+    readonly seen: Seen;
+    readonly dir: BigIntStats;
+    readonly write: { readonly bytes: Uint8Array; readonly created: boolean };
+  };
+
+/** The read-only half of the switch: every guard, the read of the config and the plan. It changes nothing. */
+function planSwitch(p: ProjectRef, startDir: string, env: GitEnv): Planned {
+  const located = verifyCheckout(p, startDir, env);
+  if ('reason' in located) return { outcome: refused(located.reason) };
+  const inspected = inspectFolders(located.root, env);
+  if ('reason' in inspected) return { outcome: refused(inspected.reason) };
+  const { seen } = inspected;
+  const { dir } = seen;
+  if (dir === undefined) return { outcome: { kind: 'unchanged', reason: 'no-devflow' } };
+  const plan = planDisable(seen.config?.bytes ?? null);
+  if (!plan.ok) return { outcome: refused(refusalOf(plan.error.code)) };
+  if (plan.value.kind === 'none') return { outcome: { kind: 'unchanged', reason: 'decided' } };
+  return { root: located.root, seen, dir, write: plan.value };
+}
+
+/** What `disableDevflow` would find now. `ready` means that it would turn devflow curation off. */
+export type SwitchCheck = Settled | { readonly kind: 'ready' };
+
+/**
+ * Run every guard of the switch for the checkout that holds `startDir`, and change nothing: no file, no store row.
+ * Doctor uses it to tell the user whether the switch can run and to offer the manual command when a guard fails.
+ */
+export function checkDevflow(p: ProjectRef, startDir: string, env: Pick<SwitchEnv, 'archive' | 'git'>): ShellResult<SwitchCheck> {
+  const trusted = env.archive.guardPath(p, NAMES.dataDir, 'read');
+  if (!trusted.ok) return trusted;
+  const planned = planSwitch(p, startDir, env);
+  return ok('outcome' in planned ? planned.outcome : { kind: 'ready' });
+}
+
 /**
  * Turn devflow curation off for the checkout that holds `startDir` (the value of `CLAUDE_PROJECT_DIR`, passed in
  * by the caller). The checkout must belong to the git common directory of the project, so a linked worktree and a
@@ -202,18 +245,10 @@ function applyDisable(
 export function disableDevflow(p: ProjectRef, startDir: string, env: SwitchEnv): ShellResult<DisableOutcome> {
   const trusted = env.archive.guardPath(p, NAMES.dataDir, 'read');
   if (!trusted.ok) return trusted;
-  const located = verifyCheckout(p, startDir, env);
-  if ('reason' in located) return ok(refused(located.reason));
-  const inspected = inspectFolders(located.root, env);
-  if ('reason' in inspected) return ok(refused(inspected.reason));
-  const { seen } = inspected;
-  const { dir } = seen;
-  if (dir === undefined) return ok({ kind: 'unchanged', reason: 'no-devflow' });
-  const plan = planDisable(seen.config?.bytes ?? null);
-  if (!plan.ok) return ok(refused(refusalOf(plan.error.code)));
-  if (plan.value.kind === 'none') return ok({ kind: 'unchanged', reason: 'decided' });
-  const write = plan.value;
-  return withStore(p, env, (store, deadline) => applyDisable(store, deadline, p, located.root, seen, dir, write, env));
+  const planned = planSwitch(p, startDir, env);
+  if ('outcome' in planned) return ok(planned.outcome);
+  const { root, seen, dir, write } = planned;
+  return withStore(p, env, (store, deadline) => applyDisable(store, deadline, p, root, seen, dir, write, env));
 }
 
 function sameRecorded(dev: string | undefined, ino: string | undefined, stat: BigIntStats | undefined): boolean {

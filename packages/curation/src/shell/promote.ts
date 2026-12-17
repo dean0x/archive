@@ -7,6 +7,7 @@ import type { ShellResult } from '../core/errors.js';
 import { planPromotion } from '../core/promote.js';
 import type { ConflictReason, Sha256, SkillPlan } from '../core/promote.js';
 import { skillPathOf } from '../core/purge.js';
+import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
 import { withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline } from './db.js';
@@ -173,6 +174,48 @@ function checkPublished(p: ProjectRef, row: Intent, plan: SkillPlan): Published 
   return { fileId: read.value.stat };
 }
 
+type Examined =
+  /** The item is promoted already: the recorded promotion is finished. */
+  | { readonly kind: 'done' }
+  | { readonly kind: 'conflict'; readonly reason: ConflictReason }
+  /** The item, the skill and the folder agree. An empty `names` means that the file is still to be made; otherwise the folder holds the intended file. */
+  | { readonly kind: 'ready'; readonly plan: SkillPlan; readonly names: readonly string[] };
+
+/**
+ * The checks that come before any write of a recorded promotion, and nothing else: they read the item, the settings
+ * guard and the folder, and change no file and no row. The item must be the active item at the recorded revision and
+ * generation, the skill that it gives must be the recorded one, and the folder must be the recorded folder.
+ */
+function examineIntent(
+  tx: ReadTx, p: ProjectRef, itemId: ItemId, row: Intent, generation: number, env: PromoteEnv,
+): ShellResult<Examined> {
+  const conflict = (reason: ConflictReason): ShellResult<Examined> => ok({ kind: 'conflict', reason });
+  const item = loadItem(tx, itemId);
+  if (!item.ok) return item;
+  if (item.value === undefined) return conflict('stale');
+  if (item.value.state === 'promoted') return ok({ kind: 'done' });
+  if (item.value.state !== 'active' || item.value.revision !== row.itemRevision || row.generation !== generation) {
+    return conflict('stale');
+  }
+  const plan = planPromotion(item.value, env.archive.scanSecrets, env.sha256 ?? sha256Of);
+  if (!plan.ok) return plan;
+  if (plan.value.slug !== row.slug || plan.value.sha256 !== row.contentSha) return conflict('content');
+  const claude = env.archive.checkClaudeDir(p.root);
+  if (!claude.ok) return claude;
+  const chain = inspectUserChain(p.root, chainOf(row.slug));
+  if (!chain.ok) return conflict('identity');
+  const folder = chain.value[3];
+  if (folder === undefined) return conflict('missing');
+  if (folder.dev.toString() !== row.folderDev || folder.ino.toString() !== row.folderIno) return conflict('identity');
+  const names = listUserDirectory(join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir, row.slug), folder, MAX_FOLDER_ENTRIES);
+  if (!names.ok) return conflict('foreign');
+  if (names.value.length > 0) {
+    const published = checkPublished(p, row, plan.value);
+    if ('conflict' in published) return conflict(published.conflict);
+  }
+  return ok({ kind: 'ready', plan: plan.value, names: names.value });
+}
+
 function syncPublished(p: ProjectRef, slug: string, fileId: FileIdentity): ShellResult<void> {
   const skills = join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir);
   const synced = syncUserFile(join(skills, slug, SKILL_FILE), fileId);
@@ -205,42 +248,28 @@ function finishPromotion(
     if (row === undefined) return ok({ kind: 'none' });
     const path = skillPathOf(row.slug);
     const conflict = (reason: ConflictReason): ShellResult<RecoveryOutcome> => ok({ kind: 'conflict', reason, path });
-    const item = loadItem(tx, itemId);
-    if (!item.ok) return item;
-    if (item.value === undefined) return conflict('stale');
-    if (item.value.state === 'promoted') return ok({ kind: 'none' });
-    if (item.value.state !== 'active' || item.value.revision !== row.itemRevision || row.generation !== identity.generation) {
-      return conflict('stale');
-    }
-    const plan = planPromotion(item.value, env.archive.scanSecrets, env.sha256 ?? sha256Of);
-    if (!plan.ok) return plan;
-    if (plan.value.slug !== row.slug || plan.value.sha256 !== row.contentSha) return conflict('content');
-    const claude = env.archive.checkClaudeDir(p.root);
-    if (!claude.ok) return claude;
-    const chain = inspectUserChain(p.root, chainOf(row.slug));
-    if (!chain.ok) return conflict('identity');
-    const folder = chain.value[3];
-    if (folder === undefined) return conflict('missing');
-    if (folder.dev.toString() !== row.folderDev || folder.ino.toString() !== row.folderIno) return conflict('identity');
-    const names = listUserDirectory(join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir, row.slug), folder, MAX_FOLDER_ENTRIES);
-    if (!names.ok) return conflict('foreign');
-    if (names.value.length === 0) {
+    const examined = examineIntent(tx, p, itemId, row, identity.generation, env);
+    if (!examined.ok) return examined;
+    if (examined.value.kind === 'done') return ok({ kind: 'none' });
+    if (examined.value.kind === 'conflict') return conflict(examined.value.reason);
+    const { plan, names } = examined.value;
+    if (names.length === 0) {
       const created = createUserFile(
-        join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir, row.slug, SKILL_FILE), plan.value.bytes, FILE_MODE, 'keep',
+        join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir, row.slug, SKILL_FILE), plan.bytes, FILE_MODE, 'keep',
       );
       if (!created.ok) return created.error.code === 'CONCURRENT_CHANGE' ? conflict('foreign') : created;
     }
-    const published = checkPublished(p, row, plan.value);
+    const published = checkPublished(p, row, plan);
     if ('conflict' in published) return conflict(published.conflict);
     const synced = syncPublished(p, row.slug, published.fileId);
     if (!synced.ok) return synced;
-    const rechecked = checkPublished(p, row, plan.value);
+    const rechecked = checkPublished(p, row, plan);
     if ('conflict' in rechecked) return conflict(rechecked.conflict);
     const moved = userMutationIn(tx, identity, {
       mutation: 'promote', itemId, nowMs: env.now(), generation: identity.generation, expectedRevision: row.itemRevision,
     });
     if (!moved.ok) return moved;
-    return ok({ kind: 'promoted', slug: row.slug, path, text: plan.value.text });
+    return ok({ kind: 'promoted', slug: row.slug, path, text: plan.text });
   });
 }
 
@@ -308,5 +337,45 @@ export function dropAbsentIntent(p: ProjectRef, itemId: ItemId, env: PromoteEnv)
       tx.run('DELETE FROM promotion_intents WHERE item_id = ?', itemId);
       return ok(true);
     });
+  });
+}
+
+/** Doctor reads at most this many unfinished promotions. */
+export const MAX_DIAGNOSED_INTENTS = 20;
+
+export interface PromotionSummary {
+  /** The recorded promotions of items that are not promoted yet. */
+  readonly unfinished: number;
+  /** The conflicts among the first `MAX_DIAGNOSED_INTENTS` unfinished promotions, by reason. */
+  readonly conflicts: Readonly<Record<ConflictReason, number>>;
+}
+
+/**
+ * Tell which recorded promotions cannot finish and why, in one read transaction on an open store. It runs the same
+ * checks as a recovery, up to the first write, and changes no file and no row. A promoted item has no unfinished
+ * promotion, so its intent row, which a later purge needs, is not counted.
+ */
+export function diagnosePromotions(
+  store: Store, p: ProjectRef, env: PromoteEnv, deadline: StoreDeadline,
+): ShellResult<PromotionSummary> {
+  return withTx(store, { mode: 'read', deadline }, tx => {
+    const identity = readIdentity(tx, store);
+    if (!identity.ok) return identity;
+    const unfinished = `FROM promotion_intents i LEFT JOIN items t ON t.id = i.item_id WHERE t.state IS NOT 'promoted'`;
+    const total = int(tx.get(`SELECT count(*) AS n ${unfinished}`) ?? {}, 'n');
+    if (total === undefined) return damaged();
+    const counts: Record<ConflictReason, number> = { stale: 0, content: 0, missing: 0, identity: 0, foreign: 0 };
+    const rows = tx.all(`SELECT i.item_id AS item_id ${unfinished} ORDER BY i.item_id LIMIT ?`, MAX_DIAGNOSED_INTENTS);
+    for (const row of rows) {
+      const itemId = parseItemId(text(row, 'item_id'));
+      if (!itemId.ok) return damaged();
+      const intent = readIntent(tx, itemId.value);
+      if (!intent.ok) return intent;
+      if (intent.value === undefined) continue;
+      const examined = examineIntent(tx, p, itemId.value, intent.value, identity.value.generation, env);
+      if (!examined.ok) return examined;
+      if (examined.value.kind === 'conflict') counts[examined.value.reason] += 1;
+    }
+    return ok({ unfinished: total, conflicts: Object.freeze(counts) });
   });
 }

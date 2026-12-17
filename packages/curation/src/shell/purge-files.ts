@@ -57,15 +57,28 @@ function quiesce(store: Store, deps: PurgeFilesDeps, deadline: StoreDeadline): S
   });
 }
 
+/** The names in the curation folder, or undefined when it is absent. The folder passes the archive guard first. */
+function listFolder(
+  p: ProjectRef, archive: Pick<ArchivePort, 'guardPath'>, mode: 'read' | 'write',
+): ShellResult<readonly string[] | undefined> {
+  const guarded = archive.guardPath(p, STORE_DIR, mode);
+  return guarded.ok ? listPrivateDirectory(join(p.root, STORE_DIR), MAX_FOLDER_ENTRIES) : guarded;
+}
+
+/** How many entries of the curation folder are not files that curation wrote. A purge keeps them and fails. */
+export function strayEntries(p: ProjectRef, archive: Pick<ArchivePort, 'guardPath'>): ShellResult<number> {
+  const listed = listFolder(p, archive, 'read');
+  if (!listed.ok) return listed;
+  return ok(listed.value === undefined ? 0 : listed.value.filter(name => !KNOWN_FILES.includes(name)).length);
+}
+
 /**
  * Remove the files that curation wrote in its folder. Each path passes the archive guard, and each leaf must be a
  * private regular file with one link: nothing is followed. A file that is unknown, or that a guard refuses, stays,
  * and the purge fails after the other files are gone.
  */
 function removeFiles(p: ProjectRef, deps: PurgeFilesDeps): ShellResult<void> {
-  const guarded = deps.archive.guardPath(p, STORE_DIR, 'write');
-  if (!guarded.ok) return guarded;
-  const listed = listPrivateDirectory(join(p.root, STORE_DIR), MAX_FOLDER_ENTRIES);
+  const listed = listFolder(p, deps.archive, 'write');
   if (!listed.ok) return listed;
   if (listed.value === undefined) return ok(undefined);
   const present = new Set(listed.value);

@@ -24,7 +24,9 @@ export interface InstallDeps extends PurgeEnv {
   readonly env: () => EnvMap;
 }
 
-export type RecordDeps = Pick<InstallDeps, 'archive'>;
+export interface RecordDeps {
+  readonly archive: Pick<ArchivePort, 'readAnchorSibling'>;
+}
 
 /** What an install changed. Each part says `unchanged` when the call wrote nothing there. */
 export interface InstallOutcome {
