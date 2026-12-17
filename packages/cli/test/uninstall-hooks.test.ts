@@ -54,14 +54,15 @@ it('removes the hook entries that init wrote after the node binary changed', asy
   const { root, context } = await initializedWith(otherNodePath());
   expect(hookCommands(root)).toHaveLength(HOOK_EVENTS.length);
   const run = await runUninstall({ ...context, node: process.execPath }, { purge: false });
-  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled'] });
+  // init registered the recall server with the other node path, so uninstall keeps that entry and says so.
+  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled', expect.stringContaining('not ours')] });
   expect(hookCommands(root)).toEqual([]);
 });
 
 it('removes the recorded hook entries of a purge after the node binary changed', async () => {
   const { root, context } = await initializedWith(otherNodePath());
   const run = await runUninstall({ ...context, node: process.execPath }, { purge: true });
-  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged'] });
+  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged', expect.stringContaining('not ours')] });
   expect(hookCommands(root)).toEqual([]);
   expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
 });

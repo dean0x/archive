@@ -92,6 +92,15 @@ function curationWorkerDone(root: string): boolean {
 
 const INDEX_TEXT = `${CONTEXT_FRAME}lesson: Line one`;
 
+/**
+ * The context that a session start gives, or '' when it gives none. The cli joins the context of each module with a
+ * line break, and the archive context comes first.
+ */
+function contextOf(stdout: string): string {
+  if (stdout === '') return '';
+  return (JSON.parse(stdout) as { hookSpecificOutput: { additionalContext: string } }).hookSpecificOutput.additionalContext;
+}
+
 /** The index file as a writer of curation makes it, for the project that `init` made. */
 function writeIndexFile(root: string): void {
   const project = unwrap(checkActiveProject(root));
@@ -119,9 +128,11 @@ it('runs init, the hook, curation status and uninstall --purge through the bin, 
   expect(guarded).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
   expect(snapshot(root, [NAMES.gitDir])).toEqual(before);
 
-  // A session start with no index file gives no context. The curation handler starts its worker, which finds nothing to do.
+  // A session start with no index file gives no curation context. The curation handler starts its worker, which finds
+  // nothing to do.
   const started = hook(root, 'SessionStart', { source: 'startup' });
-  expect(started).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
+  expect(started).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+  expect(contextOf(started.stdout)).not.toContain(CONTEXT_FRAME);
   expect(await waitFor(() => curationWorkerDone(root))).toBe(true);
   expect(await waitFor(() => archiveIdle(root))).toBe(true);
 
@@ -146,8 +157,10 @@ it('gives the index file to a session start with the source startup and gives no
 
   const started = hook(root, 'SessionStart', { source: 'startup' });
   expect(started).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
-  const context = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: INDEX_TEXT } };
-  expect(started.stdout).toBe(`${JSON.stringify(context)}\n`);
+  expect(started.stdout).toMatch(/^\{"hookSpecificOutput":\{"hookEventName":"SessionStart",/u);
+  const text = contextOf(started.stdout);
+  expect(text.slice(-INDEX_TEXT.length - 1)).toBe(`\n${INDEX_TEXT}`);
+  expect(text.split(CONTEXT_FRAME)).toHaveLength(2);
 
   // The worker that the start launched may refresh the index file. Let it finish, then write the file again.
   expect(await waitFor(() => curationWorkerDone(root))).toBe(true);
@@ -156,7 +169,8 @@ it('gives the index file to a session start with the source startup and gives no
   expect(existsSync(curationPath(root, INDEX_FILE))).toBe(true);
 
   const resumed = hook(root, 'SessionStart', { source: 'resume' });
-  expect(resumed).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
+  expect(resumed).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+  expect(contextOf(resumed.stdout)).not.toContain(CONTEXT_FRAME);
 
   expect(await waitFor(() => archiveIdle(root))).toBe(true);
   expect(run(root, ['uninstall', '--purge'])).toMatchObject({ kind: 'clean', status: 0, stdout: 'uninstalled and purged\n', stderr: '' });
