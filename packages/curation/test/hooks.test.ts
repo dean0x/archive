@@ -126,7 +126,7 @@ describe('the worker start', () => {
       const [request] = rig.launches as [LaunchRequest];
       expect(request.env).toEqual({
         PATH: '/usr/bin', HOME: '/home/synthetic', USER: 'synthetic', LANG: 'C', TMPDIR: '/tmp/synthetic', [NAMES.claudeConfigDirEnv]: '/cfg',
-        [NAMES.claudeProjectDirEnv]: rig.project.root, [NAMES.internalEnv]: '1',
+        [NAMES.claudeProjectDirEnv]: rig.project.root, [NAMES.internalEnv]: '1', [NAMES.projectRootEnv]: rig.project.root,
       });
       expect(request.cwd.startsWith(rig.project.root)).toBe(false);
     });

@@ -40,6 +40,13 @@ export function good<T>(result: ShellResult<T>): T {
   return result.value;
 }
 
+/** The environment that a hook gives to a detached worker of the project: the checkout, the guard and the root. */
+export function startEnv(project: TestProject): EnvMap {
+  return {
+    [NAMES.claudeProjectDirEnv]: project.root, [NAMES.internalEnv]: '1', [NAMES.projectRootEnv]: project.project.root,
+  };
+}
+
 // ---- the model child as a script ----
 
 export type Behaviour = (request: CuratorRequest) => CuratorRun;
@@ -272,7 +279,7 @@ export function createRig(options: RigOptions = {}): Rig {
     return (queue.shift() ?? answer(() => []))(request);
   };
   const deps = (over: Partial<WorkerDeps> = {}): WorkerDeps => createWorkerDeps({
-    archive: tap.archive, env: () => ({ CLAUDE_PROJECT_DIR: project.root }), now: () => time.now, clock: stoppedClock,
+    archive: tap.archive, env: () => startEnv(project), now: () => time.now, clock: stoppedClock,
     busyMs: 500, timers, curator, git, stages: noStages, newToken: () => `token${(tokens += 1)}`.padEnd(24, 'x'),
     itemSuffix: () => (suffixes += 1).toString(36).padStart(6, '0'), nameSuffix: () => 'testsuffix', pid: 4242,
     setUmask: mask => {

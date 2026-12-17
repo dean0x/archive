@@ -18,10 +18,11 @@ import { MAX_PURGE_POLLS, PURGE_POLL_MS, WATCHDOG_MS, createWorkerDeps, runWorke
 import type { WorkerArchive } from '../src/shell/worker.js';
 import { itemId, put, ruleItem } from './fixtures/curation-store.js';
 import { useHomeTrap } from './fixtures/env.js';
+import { makeRig as makeHookRig } from './fixtures/hook-rig.js';
 import { sessionId } from './fixtures/real-archive.js';
 import {
   DAY, HOUR, LIMIT, MINUTE, SUBAGENT, T0, addLesson, answer, applied, cite, contradicted, createRig, fail, failArchive, good,
-  hang, installFakeModel, sentSessions, stopper, userCitations,
+  hang, installFakeModel, sentSessions, startEnv, stopper, userCitations,
 } from './fixtures/worker-rig.js';
 import type { Behaviour, Rig } from './fixtures/worker-rig.js';
 
@@ -128,6 +129,61 @@ describe('TP-59 either failed project check stops the worker before a claim', ()
     expect(countOf(rig, 'claims')).toBe(0);
     expect(rig.tap.calls.listRecentSessions).toBe(0);
     expect(rig.requests).toHaveLength(0);
+  });
+});
+
+describe('the worker runs only from the start of a hook', () => {
+  it('does nothing when the internal marker is missing or is not 1', async () => {
+    for (const marker of [undefined, '', '0', 'true']) {
+      const rig = createRig();
+      rig.seed(2, 3);
+
+      const result = await rig.run({ env: () => ({ ...startEnv(rig.project), [NAMES.internalEnv]: marker }) });
+
+      expect(result, `marker ${String(marker)}`).toMatchObject({ ok: false, error: { code: 'NOT_ACTIVE' } });
+      expect(rig.tap.calls.checkActiveProject).toBe(0);
+      expect(countOf(rig, 'claims')).toBe(0);
+      expect(rig.requests).toHaveLength(0);
+    }
+  });
+
+  it('does nothing when the root of the start differs from the root of the project', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+
+    const result = await rig.run({ env: () => ({ ...startEnv(rig.project), [NAMES.projectRootEnv]: join(rig.project.root, 'other') }) });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'NOT_ACTIVE' } });
+    expect(rig.tap.calls.checkClaudeDir).toBe(0);
+    expect(countOf(rig, 'claims')).toBe(0);
+    expect(rig.requests).toHaveLength(0);
+  });
+
+  it('does nothing when the root of the start is missing or is not an absolute path', async () => {
+    for (const root of [undefined, '', 'relative/root']) {
+      const rig = createRig();
+      rig.seed(2, 3);
+
+      const result = await rig.run({ env: () => ({ ...startEnv(rig.project), [NAMES.projectRootEnv]: root }) });
+
+      expect(result, `root ${String(root)}`).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+      expect(rig.tap.calls.checkActiveProject).toBe(0);
+      expect(countOf(rig, 'claims')).toBe(0);
+      expect(rig.requests).toHaveLength(0);
+    }
+  });
+
+  it('runs the model step with the environment that the hook builds for its worker', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const hook = makeHookRig({ project: rig.project });
+    hook.call('SessionEnd');
+    const launched = hook.launches[0];
+    if (launched === undefined) throw new Error('The hook started no worker');
+
+    await rig.go({ env: () => launched.env });
+
+    expect(rig.requests).toHaveLength(1);
   });
 });
 

@@ -70,7 +70,10 @@ function outsideFolder(root: string, candidates: readonly string[]): string | un
   return candidates.find(path => isAbsolute(path) && !CONTROL.test(path) && !isInside(root, path));
 }
 
-/** The env of the worker: the allow list, the recursion guard, and the checkout folder that the worker starts its work from. */
+/**
+ * The env of the worker: the allow list, the recursion guard, the project root that the worker must find again, and
+ * the checkout folder that the worker starts its work from.
+ */
 function workerEnv(source: HookEnv, root: string): Readonly<Record<string, string>> {
   const env: Record<string, string> = {};
   for (const key of COPIED_ENV) {
@@ -81,6 +84,7 @@ function workerEnv(source: HookEnv, root: string): Readonly<Record<string, strin
   const plain = typeof checkout === 'string' && isAbsolute(checkout) && normalize(checkout) === checkout && !CONTROL.test(checkout);
   env[NAMES.claudeProjectDirEnv] = plain ? checkout : root;
   env[NAMES.internalEnv] = '1';
+  env[NAMES.projectRootEnv] = root;
   return Object.freeze(env);
 }
 

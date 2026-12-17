@@ -5,7 +5,10 @@ import { createLauncher } from '../src/shell/launch.js';
 import type { SpawnFunction } from '../src/shell/launch.js';
 
 const ENTRY = '/opt/archive/dist/bin.js';
-const REQUEST = { cwd: '/var/empty', env: { PATH: '/usr/bin', [NAMES.internalEnv]: '1' } } as const;
+const REQUEST = {
+  cwd: '/var/empty',
+  env: { PATH: '/usr/bin', [NAMES.internalEnv]: '1', [NAMES.claudeProjectDirEnv]: '/work/project', [NAMES.projectRootEnv]: '/work/project' },
+} as const;
 
 interface Call {
   readonly command: string;

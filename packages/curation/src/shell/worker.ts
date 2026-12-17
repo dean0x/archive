@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
@@ -54,7 +55,10 @@ export type WorkerArchive = Pick<ArchivePort,
 
 export interface WorkerDeps {
   readonly archive: WorkerArchive;
-  /** The environment of the worker. `CLAUDE_PROJECT_DIR` names the checkout. */
+  /**
+   * The environment of the worker. `CLAUDE_PROJECT_DIR` names the checkout. `ARCHIVE_INTERNAL` must be `1`, and
+   * `ARCHIVE_PROJECT_ROOT` must name the root that the project check finds.
+   */
   readonly env: () => EnvMap;
   /** The wall clock in milliseconds. */
   readonly now: () => number;
@@ -618,11 +622,18 @@ function switchDevflow(deps: WorkerDeps, p: ProjectRef, checkout: string): void 
 }
 
 async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<WorkerOutcome>> {
-  const checkout = deps.env()[NAMES.claudeProjectDirEnv];
+  const env = deps.env();
+  const checkout = env[NAMES.claudeProjectDirEnv];
   if (typeof checkout !== 'string' || checkout === '') return err('NOT_A_PROJECT');
+  // Only the start of a hook runs the worker: it sets the internal marker and names the root of the project. Any
+  // other start does nothing, and a root that the project check does not confirm does nothing.
+  if (env[NAMES.internalEnv] !== '1') return err('NOT_ACTIVE');
+  const claimed = env[NAMES.projectRootEnv];
+  if (typeof claimed !== 'string' || !isAbsolute(claimed)) return err('BAD_INPUT');
   const active = deps.archive.checkActiveProject(checkout);
   if (!active.ok) return active.error.code === 'NO_ANCHOR' ? ok(idle('no-anchor')) : active;
   const p = active.value;
+  if (p.root !== claimed) return err('NOT_ACTIVE');
   const settings = deps.archive.checkClaudeDir(p.root);
   if (!settings.ok) return settings.error.code === 'NO_ANCHOR' ? ok(idle('no-anchor')) : settings;
   const deadline = (): StoreDeadline => deadlineIn(deps.busyMs ?? DEFAULT_BUSY_MS, deps.clock);
@@ -642,7 +653,8 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
 
 /**
  * Run the worker once. The umask is 077 and a watchdog ends the run after 300 seconds. `CLAUDE_PROJECT_DIR` names the
- * checkout. A project with no anchor does nothing. A failed project check ends the run before any claim. The result
+ * checkout. A start without the internal marker, or with a root that differs from the root of the project, does
+ * nothing. A project with no anchor does nothing. A failed project check ends the run before any claim. The result
  * is the outcome, or the code of a failure that no run state can hold.
  */
 export async function runWorker(deps: WorkerDeps): Promise<ShellResult<WorkerOutcome>> {
