@@ -1076,6 +1076,40 @@ describe('match', () => {
     expect(hitIds(matchCopies(project.project, /anything/, 5_000, matchDeps()))).toEqual({ ids: [], complete: true });
   });
 
+  // TP-106
+  it('scans the stage text when the database is absent and reports the hit as not clean', () => {
+    const project = createTestProject();
+    const stages = stagesOf({ itemId: itemId('staged'), text: `staged copy ${MARKER}` }, { itemId: itemId('other'), text: 'nothing' });
+
+    expect(hitIds(matchCopies(project.project, new RegExp(MARKER), 5_000, matchDeps({ stages }))))
+      .toEqual({ ids: [itemId('staged')], complete: false });
+  });
+
+  // TP-107
+  it('reports incomplete when the database is absent and a -journal file is left', () => {
+    const project = createTestProject();
+    mkdirSync(project.curationDir, { mode: 0o700 });
+    writeFileSync(join(project.curationDir, 'curation.db-journal'), 'x', { mode: 0o600 });
+
+    expect(hitIds(matchCopies(project.project, /anything/, 5_000, matchDeps()))).toEqual({ ids: [], complete: false });
+  });
+
+  it('reports clean when the database is absent, no -journal file is left and no stage text matches', () => {
+    const project = createTestProject();
+    mkdirSync(project.curationDir, { mode: 0o700 });
+    const stages = stagesOf({ itemId: itemId('other'), text: 'nothing' });
+
+    expect(hitIds(matchCopies(project.project, new RegExp(MARKER), 5_000, matchDeps({ stages }))))
+      .toEqual({ ids: [], complete: true });
+  });
+
+  it('reports incomplete when the database is absent and the stage text cannot be read', () => {
+    const project = createTestProject();
+    const stages: StagePort = { cleanup: () => ok(undefined), readText: () => err('UNTRUSTED_FILE') };
+
+    expect(hitIds(matchCopies(project.project, /anything/, 5_000, matchDeps({ stages })))).toEqual({ ids: [], complete: false });
+  });
+
   // TP-107
   it('reports incomplete for a bad regex or a bad deadline, and never clean', () => {
     const env = setup();

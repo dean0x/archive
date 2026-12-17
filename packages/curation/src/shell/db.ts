@@ -621,6 +621,15 @@ export function openStoreReadOnly(p: ProjectRef, options: StoreOptions): ShellRe
   return openExisting(p, options, 'read');
 }
 
+/**
+ * Whether a `-journal` file is left next to an absent database. Such a file holds page content of a store
+ * that is gone. The check runs the same guards as an open and creates and changes no file.
+ */
+export function hasLeftoverJournal(p: ProjectRef, options: StoreOptions): ShellResult<boolean> {
+  const files = guardStore(p, options.archive ?? archive, 'read', options.deadline);
+  return files.ok ? ok(files.value.journal) : files;
+}
+
 export function closeStore(store: Store): Result<void> {
   const handle = handles.get(store);
   if (handle === undefined) return err('BAD_INPUT');

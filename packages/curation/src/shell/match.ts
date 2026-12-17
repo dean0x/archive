@@ -6,7 +6,7 @@ import type { ShellResult } from '../core/errors.js';
 import { parseMatchRequest } from '../core/purge.js';
 import type { MatchRequest } from '../core/purge.js';
 import { parseItemId } from '../core/schema.js';
-import { closeStore, deadlineIn, openStoreReadOnly, withTx } from './db.js';
+import { closeStore, deadlineIn, hasLeftoverJournal, openStoreReadOnly, withTx } from './db.js';
 import type { ReadTx, StoreDeadline } from './db.js';
 import type { ArchivePort } from './ports.js';
 import type { StagePort } from './ports.js';
@@ -170,11 +170,31 @@ function outcome(hits: ReadonlySet<string>, complete: boolean): Result<MatchResu
 }
 
 /**
+ * A project with no database can still hold stage text and a leftover `-journal` file. The stage scan runs.
+ * The result is clean only when the scan reads all stage text, no stage text matches and no `-journal` is left.
+ */
+function matchWithoutStore(
+  p: ProjectRef, request: MatchRequest, deadline: StoreDeadline, deps: MatchDeps,
+): Result<MatchResult> {
+  const hits = new Set<string>();
+  const journal = hasLeftoverJournal(p, { deadline, archive: deps.archive });
+  const worker = startWorker(deps.workerUrl ?? DEFAULT_WORKER, request);
+  if (!worker.ok) return outcome(hits, false);
+  try {
+    const staged = scanStages(deps.stages, p, worker.value, deadline, hits);
+    return outcome(hits, staged.ok && journal.ok && !journal.value && hits.size === 0);
+  } finally {
+    worker.value.close();
+  }
+}
+
+/**
  * Match a regex against the text of items, history versions, graveyard entries, outbox notes and guarded
  * stage files, under one deadline, and return item ids only. The regex runs in a bounded worker thread that is
  * terminated at the deadline. A bad regex, a bad deadline, a guard or store refusal, a worker error and an
  * expired deadline all return `complete: false` with the hits found so far: the caller reports not clean.
- * A project without a store holds no text and reports clean. The scan reads the database in one read
+ * A project without a database still has its stage text scanned and its `-journal` file checked: it reports
+ * clean only when no stage text matches and no `-journal` file is left. The scan reads the database in one read
  * transaction, whether or not the identity is enabled, and never reads or changes a published skill.
  */
 export function matchCopies(p: ProjectRef, regex: unknown, deadlineMs: unknown, deps: MatchDeps): Result<MatchResult> {
@@ -182,7 +202,9 @@ export function matchCopies(p: ProjectRef, regex: unknown, deadlineMs: unknown, 
   if (!request.ok) return outcome(new Set(), false);
   const deadline = deadlineIn(request.value.budgetMs);
   const opened = openStoreReadOnly(p, { deadline, archive: deps.archive });
-  if (!opened.ok) return outcome(new Set(), opened.error.code === 'NOT_FOUND');
+  if (!opened.ok) {
+    return opened.error.code === 'NOT_FOUND' ? matchWithoutStore(p, request.value, deadline, deps) : outcome(new Set(), false);
+  }
   const store = opened.value;
   const hits = new Set<string>();
   try {
