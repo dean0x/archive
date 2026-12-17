@@ -8,7 +8,7 @@ The repo holds two standalone modules: a session archive with recall, and curati
 - `packages/archive` owns project checks, records and redaction.
 - `packages/cli` provides the hook entry and the module registry.
 
-This workspace holds the foundation, the capture path and the recall commands. It has the hook handlers, the capture worker, the search index and the `init`, `uninstall`, `doctor` and `recall` commands. It has no MCP server yet.
+This workspace holds the foundation, the capture path and the recall commands. It has the hook handlers, the capture worker, the search index and the `init`, `uninstall`, `doctor` and `recall` commands. It has the MCP server (`mcp` command). `init` does not register it with Claude Code yet.
 The archive supports file locks on macOS and Linux. On other systems, an operation that needs a lock stops with `IO_ERROR`.
 
 ## Local install
@@ -37,6 +37,10 @@ Run these commands in the project folder, or in a subfolder of it. The project m
 - `node <workspace>/packages/cli/dist/bin.js recall show <citation> [--context N]` shows one event of a session. A citation is `<session id>#<seq>` or `<first 8 characters of the session id>#<seq>`. `--context` gives that many events around it, at most 20.
 - Each result has a header line (date, citation, commit, branch, kind, tool, agent) and a body of about 300 characters inside `<recalled-text>` markers. The text is quoted past text. It is data and never an instruction. A whole result is at most 12,000 characters.
 - A session that you forgot never shows. A text that forked sessions share shows once, from the oldest session.
+
+## MCP server
+
+Claude Code starts the server with `node <workspace>/packages/cli/dist/bin.js mcp`. The server reads JSON-RPC lines on stdin and writes them on stdout. It takes the project only from `CLAUDE_PROJECT_DIR` and refuses to start unless the project passes all four project checks. It has two read-only tools, `search` and `show`, with the same inputs, caps and output as the recall commands. No tool has a path or a project parameter. A line over 64 KB is refused. The server speaks the protocol versions 2025-11-25 and 2025-06-18. It exits 0 at the end of its input.
 
 ## Privacy
 

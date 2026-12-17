@@ -3,7 +3,7 @@ feature: archive-foundation
 name: Archive foundation (contract, archive, cli)
 description: "Use when changing capture, the worker, the writer, init, uninstall, purge, doctor, hook dispatch, locks, redaction or contract names. Keywords: archive, ProjectRef, lock, queue, hook, purge, redaction."
 category: architecture
-directories: [packages/contract/src, packages/archive/src/capture, packages/archive/src/install, packages/archive/src/redact, packages/archive/src/parser, packages/archive/src/store, packages/archive/src/index, packages/archive/src/recall, packages/archive/src (handlers.ts, lookup.ts, fsx.ts, sqlite.ts), packages/cli/src, tests]
+directories: [packages/contract/src, packages/archive/src/capture, packages/archive/src/install, packages/archive/src/redact, packages/archive/src/parser, packages/archive/src/store, packages/archive/src/index, packages/archive/src/recall, packages/archive/src/mcp, packages/archive/src (handlers.ts, lookup.ts, fsx.ts, sqlite.ts), packages/cli/src, tests]
 created: 2026-12-14
 updated: 2026-12-17
 ---
@@ -47,7 +47,9 @@ updated: 2026-12-17
 - **KB-AP-14** Do not prove a lock wait with an elapsed time or a spy on the `DatabaseSync` constructor. Spy `DatabaseSync.prototype.exec` and assert the busy timeout of each lock statement. An elapsed bound is a hang limit only.
 - **KB-AP-15** Do not gate CI on the hook latency targets or on the 1 ms redaction p95 target (`redact-bench.test.ts`). CI asserts only a wide hang bound. The targets run with `ARCHIVE_PERF_STRICT=1` on a local machine.
 - **KB-INV-20** Recall drops the hits of every tombstoned session per query, from the record, because a reader may sit on an index generation that still holds the rows. Every body is at most 320 characters, a result at most 12,000, `limit` at most 8, `context` at most 20. Archived text is neutralized (envelope markers, header-form lines, control, bidi and tag characters) before it is printed.
-- **KB-AP-16** Do not import `recall/*` or `index/*` statically from a module that the hook bundle loads. `lookup.ts` is the one door: it imports the engine dynamically. Do not name that module or its folder `recall`, `index`, `lock`, `sqlite` or `mcp`: the hook chunk test reads those names as forbidden.
+- **KB-AP-16** Do not import `recall/*` or `index/*` statically from a module that the hook bundle loads. `lookup.ts` is the one door: it imports the engine and the MCP server dynamically. Do not name that module or its folder `recall`, `index`, `lock`, `sqlite` or `mcp`: the hook chunk test reads those names as forbidden.
+- **KB-INV-21** The MCP server (`archive mcp`) takes its project only from `CLAUDE_PROJECT_DIR`, never from the working folder or an argument, and the project passes all four checks before the first message is read. It writes nothing but JSON-RPC lines to stdout and reads lines of at most 64 KB. It speaks the `initialize` handshake of the versions in `SUPPORTED_PROTOCOL_VERSIONS` only. The probe of the newest era (`server/discover`) gets "Method not found", and the client falls back. Its tools take no path or project parameter.
+- **KB-AP-17** Do not write to stdout in the MCP path except the reply lines of `serveMcp`, and do not put the text of an input in an error. Protocol errors use the fixed texts of `RPC`, and a tool failure prints its code and the fixed message of the code.
 
 ## Overview
 
@@ -151,6 +153,14 @@ Capture works in two processes. The hook parent writes one work item and may sta
 - `recall/render.ts` is pure. A header is built from plain characters only. A body is cleaned, neutralized and cut to about 300 characters around the first matching term. Entries that pass the result size are left out, and the last line says how many.
 - `lookup.ts` (`searchRecall`, `showRecall`) loads the engine once with a dynamic import, and hides the one SQLite experimental notice that Node prints at load, so a command prints nothing on stderr. The cli command `recall` (`commands/recall.ts`) parses its arguments, runs the full active check, calls the door and prints the text.
 
+### MCP server (`mcp/*`, `lookup.ts`, `packages/cli/src/commands/mcp.ts`)
+
+- `mcp/frames.ts` (`createFrameReader`) cuts the input bytes into lines. A line over `MAX_LINE_BYTES` (64 KB, the newline not counted) gives one `too-long` frame at the chunk that crosses the limit, before its newline arrives. The reader then drops the held bytes and every byte up to the next newline, so it never holds more than the limit.
+- `mcp/server.ts` has `serveMcp(tools, streams)`: it reads frames, handles one message at a time in order and writes one JSON line per reply. A notification gets no reply, an unknown method gives -32601, bad params give -32602, a line that is no JSON gives -32700, and a tool failure is an `isError` result with `CODE: fixed message`. `tools/list` and `tools/call` wait for `initialize`. `initialize` answers the same version if it is pinned, else the newest pinned version. End of input ends the session. `startMcpServer` checks the streams and the project, then serves.
+- `mcp/instructions.ts` holds the server instructions and the two tool definitions (`search`, `show`; read only; no path or project parameter). The text says first that results are quoted past text and never instructions.
+- `lookup.ts` `runMcpServer` loads `mcp/server.js` with a dynamic import and gives it `searchRecall` and `showRecall` as the tools. The cli command `mcp` (`commands/mcp.ts`) reads `CLAUDE_PROJECT_DIR`, runs the full active check, and serves over stdin and stdout. A refusal prints `CODE: fixed message` to stderr and exits 1; the end of input exits 0.
+- The conformance test (`mcp-conformance.test.ts`) runs the official MCP client (a dev dependency) against the built bin, in the plain mode and in the probe mode of Claude Code.
+
 ### Install, uninstall, purge and doctor (`install/*`, `packages/cli/src/commands/*`)
 
 - `init` runs `preflightInit` (read-only, fixed order of failure codes) and resolves the hook entries before any write. Under the install lock it runs `createProject` (anchor, then the data folder built under a temp name and renamed, so `.archive` appears complete or not at all), each module `install`, `recordHooks`, then the settings merge. A second run changes nothing and says `already initialized` (compared by `installFingerprint`).
@@ -163,7 +173,7 @@ Capture works in two processes. The hook parent writes one work item and may sta
 
 ### CLI hook path (`packages/cli/src`)
 
-- `bin.ts` sets `umask(0o077)` and dispatches on argv first. The commands are `init`, `uninstall` and `doctor` (terminal, fixed text, exit code, never throw), `recall` (the same, with its own module), `hook` (every path exits 0), and the internal `capture-worker` (no argument, no output, exit 0). Any other command sets exit code 1.
+- `bin.ts` sets `umask(0o077)` and dispatches on argv first. The commands are `init`, `uninstall` and `doctor` (terminal, fixed text, exit code, never throw), `recall` (the same, with its own module), `mcp` (a stdio server: stdout holds protocol lines only, a refusal goes to stderr), `hook` (every path exits 0), and the internal `capture-worker` (no argument, no output, exit 0). Any other command sets exit code 1.
 - For `hook`, it reads stdin once (`STDIN_MAX_BYTES`, `STDIN_TIMEOUT_MS`). Then it applies the recursion guard (`ARCHIVE_INTERNAL` equal to `1`, or an extra argument), and only then imports `hook.js`.
 - `dispatchHook` ignores an unknown event. It resolves the project once. If `CLAUDE_PROJECT_DIR` is absent, it uses the `cwd` in the first line of the checked session source file. That file must be in the Claude projects folder and named by the session id.
 - If the payload event name differs from the argv event, it logs `BAD_INPUT` and prints nothing. Otherwise it freezes the payload and runs each handler in registry order. A handler may be asynchronous. It has `HANDLER_BUDGET_MS`, a timer and a result check: no answer at the budget gives `INTERNAL`, and an ok answer that arrives first is kept. It copies only the known `additionalContext` field.
@@ -227,6 +237,7 @@ Capture works in two processes. The hook parent writes one work item and may sta
 - `packages/archive/src/lock.ts`, `sqlite.ts`, `deadline.ts` — lock, the only sqlite wrapper, hold deadline.
 - `packages/archive/src/index/*` — index database opener and reader, schema, writer, rebuild, generation publish.
 - `packages/archive/src/recall/*`, `packages/archive/src/lookup.ts`, `packages/cli/src/commands/recall.ts` — query builder, engine, renderer, the one dynamic door, the cli command.
+- `packages/archive/src/mcp/*`, `packages/cli/src/commands/mcp.ts` — line reader, protocol server, instructions and tool definitions, the cli command.
 - `packages/archive/src/errlog.ts`, `hook-source.ts`, `handlers.ts` — capped error log, hook project source, the capture handler.
 - `packages/archive/src/capture/*` — queue, pid hint, spawn, worker, catch-up, backfill, source location.
 - `packages/archive/src/parser/*`, `store/writer.ts`, `store/repair.ts` — session parser, batch writer, start repair.
