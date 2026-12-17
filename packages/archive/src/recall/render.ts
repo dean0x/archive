@@ -32,7 +32,7 @@ const MARKER_REMOVED = '[envelope marker removed]';
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu;
 // Bidi marks and overrides, zero-width characters that hide text, and the tag block that smuggles ASCII.
 const HIDDEN = /[\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
-const MARKER = /<\s*\/?\s*recalled-text[^>\n]*>?/giu;
+const MARKER = /<\s*(?:\/\s*)?recalled-text[^>\n]*>?/giu;
 // A line that opens with a bracket and holds the field separator could pass for the header of a result.
 const HEADER_FORM = /^\s*\[.*\|/u;
 const FIELD_UNSAFE = /[^A-Za-z0-9._/@+:#=-]/gu;
