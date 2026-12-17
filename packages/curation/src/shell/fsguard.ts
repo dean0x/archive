@@ -243,7 +243,7 @@ export interface ChainPart {
 }
 
 /** Owner, type, link count and mode of a leaf of the user. Group and other accounts have no write bit. */
-export function isUserStat(
+function isUserStat(
   stat: Pick<BigIntStats, 'uid' | 'mode' | 'nlink' | 'isFile' | 'isDirectory'>, uid: number, kind: LeafKind,
 ): boolean {
   if (stat.uid !== BigInt(uid) || (stat.mode & SHARED_WRITE) !== 0n) return false;
@@ -251,7 +251,7 @@ export function isUserStat(
 }
 
 /** Return the stat of a leaf of the user, undefined when absent, or UNTRUSTED_FILE for anything else. */
-export function inspectUserLeaf(path: string, kind: LeafKind): Result<BigIntStats | undefined> {
+function inspectUserLeaf(path: string, kind: LeafKind): Result<BigIntStats | undefined> {
   if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
   try {
     const stat = lstatSync(path, { bigint: true });

@@ -195,16 +195,16 @@ describe('package boundaries', () => {
 
 describe('no second path guard', () => {
   // TP-159
-  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets four files use it', () => {
+  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets five files use it', () => {
     expect([...new Set(specs('shell/fsguard.ts'))].sort()).toEqual(['@internal/contract', 'node:fs', 'node:path']);
     const users = filesImporting(ref => /(^|\/)fsguard\.js$/u.test(ref.spec));
-    expect(users).toEqual(['shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/store.ts']);
+    expect(users).toEqual(['shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/promote.ts', 'shell/store.ts']);
   });
 
   // TP-159
-  it('calls the archive guardPath in every file that uses fsguard.ts, and declares no guard of its own', () => {
-    for (const file of ['shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/store.ts']) {
-      expect(readFileSync(join(SRC, file), 'utf8'), file).toMatch(/\.guardPath\(/u);
+  it('calls the archive guardPath or checkClaudeDir in every file that uses fsguard.ts, and declares no guard of its own', () => {
+    for (const file of ['shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/promote.ts', 'shell/store.ts']) {
+      expect(readFileSync(join(SRC, file), 'utf8'), file).toMatch(/\.(guardPath|checkClaudeDir)\(/u);
     }
     const copies = ALL.filter(file => ['guardPath', 'checkActiveProject', 'checkClaudeDir'].some(name => declaredNames(join(SRC, file)).has(name)));
     expect(copies).toEqual([]);
