@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 21
+contract_version: 22
 status: ACTIVE (plan approved; PR 1 in review)
 owner: archive module
 readers: curation module
@@ -497,6 +497,7 @@ Plan lines 374 and 383 use the word "memory" in prose. Line 374 means the two se
 The change log keeps the earlier names in its released lines. They record old text. Do not change them.
 
 ## Change log
+- v22 (2026-12-17): from the curation activation. Additive, with no change to a shared type. `NAMES.curationWorkerCommand` (`curation-worker`) is the internal command of the detached curation worker, as `NAMES.captureWorkerCommand` is for the capture worker. The bin runs it with no output and always exits zero. The bin also routes `curation <sub>` to the curation package, which prints only contract error codes.
 - v21 (2026-12-16): from the resolve round of the PR 2 review. What changed:
   - Purge (7.5, 9.1): the steps are participants, hook entries, settings restore, then a rename of `.archive/` to a temp name (`NAMES.dataTempPrefix`), a flush, the tree removal with `project.json` last, and the removal of the git anchor.
   - A purge that stopped after the rename is finished by the next `uninstall --purge` with no active project. It takes the install lock, removes this tool's temp folder, then removes the anchor. `doctor` reports such a purge.

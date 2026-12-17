@@ -40,6 +40,7 @@ it('holds the final contract names and derives the index names', () => {
     projectRootEnv: 'ARCHIVE_PROJECT_ROOT', internalEnv: 'ARCHIVE_INTERNAL',
     maintenanceLock: 'maint.db', queueDir: 'queue', queueOverflow: '.overflow',
     queueOverflowClaimed: '.overflow-claimed', queueTempPrefix: '.tmp-',
+    captureWorkerCommand: 'capture-worker', curationWorkerCommand: 'curation-worker',
   });
   expect(contract.indexName(3)).toEqual(contract.ok('index-3.db'));
   expect(contract.indexName(-1)).toEqual(contract.err('BAD_INPUT'));

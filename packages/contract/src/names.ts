@@ -49,6 +49,7 @@ export const NAMES = Object.freeze({
   subagentsDir: 'subagents',
   subagentPrefix: 'agent-',
   captureWorkerCommand: 'capture-worker',
+  curationWorkerCommand: 'curation-worker',
   claudeProjectDirEnv: 'CLAUDE_PROJECT_DIR',
   claudeConfigDirEnv: 'CLAUDE_CONFIG_DIR',
   projectRootEnv: 'ARCHIVE_PROJECT_ROOT',
