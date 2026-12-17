@@ -14,7 +14,8 @@ const PUBLIC_API = [
   'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'guardPath', 'handlers',
   'hookEntries', 'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'logHookError',
   'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readEvents', 'recordHooks', 'removeAnchorSibling', 'resolveCitation',
-  'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'scanSecrets', 'settingsFile', 'uninstall', 'writeAnchorSibling',
+  'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'scanSecrets', 'searchRecall', 'settingsFile', 'showRecall',
+  'uninstall', 'writeAnchorSibling',
 ];
 
 const AT = '2026-12-14T00:00:00Z';
@@ -59,6 +60,8 @@ it('returns fixed errors for hostile input at every callable public entry point'
     resolveProject: [[proxy], 'BAD_INPUT'],
     runCaptureWorker: [[proxy], 'BAD_INPUT'],
     scanSecrets: [[proxy], 'BAD_INPUT'],
+    searchRecall: [[p, proxy], 'BAD_INPUT'],
+    showRecall: [[p, proxy], 'BAD_INPUT'],
     uninstall: [[proxy], 'NOT_ACTIVE'],
     writeAnchorSibling: [[p, 'archive-fixture', proxy], 'BAD_INPUT'],
   } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'settingsFile'>, [unknown[], ErrorCode]>;
