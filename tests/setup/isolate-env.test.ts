@@ -1,12 +1,12 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { NAMES } from '@internal/contract';
 import { expect, it } from 'vitest';
 import { initGitRepo, runGit } from '../helpers/git.js';
 import { classifyStdinRun, spawnWithStdin } from '../helpers/spawn.js';
 import type { SpawnOutcome } from '../helpers/spawn.js';
-import { INHERITED_ENV_NAMES, isInheritedOverride } from './inherited-env.js';
+import { BLOCKED_CLAUDE_FOLDER, INHERITED_ENV_NAMES, isInheritedOverride } from './inherited-env.js';
 
 const homeAtImport = homedir();
 const envAtImport = { ...process.env };
@@ -20,6 +20,13 @@ it('removes inherited Claude, Git, and internal overrides before imports', () =>
   const overrides = Object.keys(envAtImport).filter(isInheritedOverride);
   expect(overrides.sort()).toEqual(['GIT_CONFIG_NOSYSTEM']);
   expect(envAtImport.GIT_CONFIG_NOSYSTEM).toBe('1');
+});
+
+it('puts a claude that fails first on PATH, so that no test reaches the real one', () => {
+  const blocked = join(homeAtImport, BLOCKED_CLAUDE_FOLDER);
+  expect((envAtImport.PATH ?? '').split(delimiter)[0]).toBe(blocked);
+  expect(readFileSync(join(blocked, 'claude'), 'utf8')).toBe('#!/bin/sh\nexit 1\n');
+  expect(statSync(join(blocked, 'claude')).mode & 0o111).not.toBe(0);
 });
 
 it('removes the internal and project-root variables that the contract names', () => {

@@ -271,7 +271,7 @@ function leaveOrphans(id: typeof SESSION, from: number, to: number): void {
 }
 
 it('makes the state file with its key when it is absent and then changes nothing', () => {
-  expect(repair()).toEqual({ purged: 0, repaired: 0, damaged: 0, complete: true, indexError: null });
+  expect(repair()).toEqual({ purged: 0, repaired: 0, damaged: 0, complete: true, indexError: null, rebuild: false });
   const first = state();
   expect(first.hmac_key).toMatch(/^[0-9a-f]{64}$/u);
   repair();

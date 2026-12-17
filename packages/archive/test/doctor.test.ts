@@ -3,9 +3,11 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
+import { installFakeClaude } from '../../../tests/helpers/fake-claude.js';
+import type { FakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { appendSourceFile, jsonl, userEntry } from '../../../tests/helpers/transcript.js';
 import { queue, runWorkerOk, turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
 import { fixtureState, writeFixtureState } from '../../../tests/helpers/record-fixture.js';
@@ -14,6 +16,7 @@ import { archivePath } from '../src/guards.js';
 import { doctor } from '../src/install/doctor.js';
 import type { DoctorOptions } from '../src/install/doctor.js';
 import { hookCommand } from '../src/install/hook-command.js';
+import { registerMcp } from '../src/install/mcp-register.js';
 import { mergeSettings } from '../src/install/settings-file.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
@@ -244,4 +247,34 @@ it('is the lazy slot of the package: it answers the same report and refuses a pr
   expect(await launched.doctor({ ...p })).toEqual(err('NOT_ACTIVE'));
   const result = await launched.doctor(p);
   expect(result.ok).toBe(true);
+});
+
+describe('the recall registration', () => {
+  const fakes: FakeClaude[] = [];
+  afterEach(() => { for (const fake of fakes.splice(0)) fake.dispose(); });
+  const withFake = (): { fake: FakeClaude; own: DoctorOptions } => {
+    const fake = installFakeClaude();
+    fakes.push(fake);
+    return { fake, own: options({ env: fake.env }) };
+  };
+  const source = (own: DoctorOptions) => ({ node: NODE, entry: own.entry });
+
+  it('reports CLI only recall when no claude is found', () => {
+    expect(report().recall).toEqual({ mcp: 'unavailable', cliOnly: true });
+  });
+
+  it('reports an absent entry as CLI only and an entry that is ours as registered', () => {
+    const { fake, own } = withFake();
+    expect(unwrap(doctor(p, own)).recall).toEqual({ mcp: 'absent', cliOnly: true });
+    expect(registerMcp(p.root, source(own), { env: fake.env })).toBe('registered');
+    expect(unwrap(doctor(p, own)).recall).toEqual({ mcp: 'registered', cliOnly: false });
+  });
+
+  it('reports an entry with our name and another command as foreign and CLI only, and changes nothing', () => {
+    const { fake, own } = withFake();
+    fake.seed(p.root, NAMES.mcpServer, { command: '/usr/bin/true', args: [] });
+    expect(unwrap(doctor(p, own)).recall).toEqual({ mcp: 'foreign', cliOnly: true });
+    expect(fake.calls().map(call => call.argv[1])).toEqual(['get']);
+    expect(fake.entries(p.root)[NAMES.mcpServer]).toMatchObject({ command: '/usr/bin/true' });
+  });
 });

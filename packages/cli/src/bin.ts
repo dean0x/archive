@@ -16,12 +16,12 @@ function write(stream: NodeJS.WriteStream, lines: readonly string[]): void {
 }
 
 const [, , command, event, extra] = process.argv;
-if (command === 'init' || command === 'uninstall' || command === 'doctor') {
-  // The lifecycle commands run in a terminal. They print fixed text and set the exit code; they never throw.
+if (command === 'init' || command === 'uninstall' || command === 'doctor' || command === 'forget' || command === 'redact' || command === 'reindex') {
+  // The lifecycle and maintenance commands run in a terminal. They print fixed text and ids, and set the exit code; they never throw.
   try {
     const { runLifecycleCommand } = await import('./commands/run.js');
     const outcome = await runLifecycleCommand(command, process.argv.slice(3), {
-      cwd: process.cwd(), node: process.execPath, entry: process.argv[1],
+      cwd: process.cwd(), node: process.execPath, entry: process.argv[1], env: process.env,
     });
     write(process.stdout, outcome.stdout);
     write(process.stderr, outcome.stderr);
@@ -39,6 +39,31 @@ if (command === 'init' || command === 'uninstall' || command === 'doctor') {
     exitHook(await runHook(event, input));
   } catch {
     process.exit(0);
+  }
+} else if (command === 'recall') {
+  // Recall runs in a terminal or through the Bash tool of a session. It prints the result or a fixed error, and it
+  // never throws. Its module loads here, so a hook process never loads the index or SQLite.
+  try {
+    const { runRecallCommand } = await import('./commands/recall.js');
+    const outcome = await runRecallCommand(process.argv.slice(3), { cwd: process.cwd() });
+    write(process.stdout, outcome.stdout);
+    write(process.stderr, outcome.stderr);
+    process.exitCode = outcome.exitCode;
+  } catch {
+    process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
+    process.exitCode = 1;
+  }
+} else if (command === 'mcp') {
+  // Claude Code starts the server and talks to it over stdin and stdout. Its module loads here, so a hook process never
+  // loads the MCP code. A refusal goes to stderr only: stdout carries protocol messages and nothing else.
+  try {
+    const { runMcpCommand } = await import('./commands/mcp.js');
+    const outcome = await runMcpCommand(process.argv.slice(3), { env: process.env, input: process.stdin, output: process.stdout });
+    write(process.stderr, outcome.stderr);
+    process.exitCode = outcome.exitCode;
+  } catch {
+    process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
+    process.exitCode = 1;
   }
 } else if (command === NAMES.captureWorkerCommand && event === undefined) {
   // The worker is a detached process with no terminal. It never prints and it always exits zero.

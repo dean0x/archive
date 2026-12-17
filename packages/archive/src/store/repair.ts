@@ -27,6 +27,8 @@ export interface RepairResult {
   /** False if the hold deadline stopped repair. Call it again. */
   readonly complete: boolean;
   readonly indexError: ErrorCode | null;
+  /** True if the index needs a new generation, built outside the main lock (`replaceIndex`). */
+  readonly rebuild: boolean;
 }
 
 export interface StagingCleanup {
@@ -80,13 +82,30 @@ interface Progress {
   readonly raise: () => Result<void>;
 }
 
+interface SessionDoom {
+  readonly file: SessionFile;
+  readonly id: SessionId;
+  readonly kind: FileKind | 'temp';
+}
+
+/** A temp file of a session: the name that an atomic write started from names the session. Any kind of file counts. */
+function doomOf(file: SessionFile, dead: ReadonlySet<string>, temps: boolean): SessionDoom | undefined {
+  const parsed = sessionFile(file.name);
+  if (parsed !== undefined) return dead.has(parsed.id) ? { file, ...parsed } : undefined;
+  const base = temps ? tempBase(file.name) : undefined;
+  const owner = base === undefined ? undefined : sessionFile(base);
+  return owner !== undefined && dead.has(owner.id) ? { file, id: owner.id, kind: 'temp' } : undefined;
+}
+
 function purgeTombstoned(
-  p: ProjectRef, files: readonly SessionFile[], dead: ReadonlySet<string>, progress: Progress,
+  p: ProjectRef, files: readonly SessionFile[], dead: ReadonlySet<string>, progress: Progress, temps = false,
 ): Result<{ readonly purged: number; readonly untrusted: number }> {
+  // The temp files go first and the header goes last, so a crash leaves what the next start purges.
+  const order = (doom: SessionDoom): number => (doom.kind === 'temp' ? -1 : DELETE_ORDER.indexOf(doom.kind));
   const doomed = files.flatMap(file => {
-    const parsed = sessionFile(file.name);
-    return parsed !== undefined && dead.has(parsed.id) ? [{ file, ...parsed }] : [];
-  }).sort((a, b) => DELETE_ORDER.indexOf(a.kind) - DELETE_ORDER.indexOf(b.kind));
+    const doom = doomOf(file, dead, temps);
+    return doom === undefined ? [] : [doom];
+  }).sort((a, b) => order(a) - order(b));
   if (doomed.length === 0) return ok({ purged: 0, untrusted: 0 });
   const raised = progress.raise();
   if (!raised.ok) return raised;
@@ -99,6 +118,40 @@ function purgeTombstoned(
     if (removal.value === 'untrusted') untrusted += 1;
   }
   return ok({ purged: new Set(doomed.map(item => item.id)).size, untrusted });
+}
+
+/**
+ * Delete the files of the listed sessions and every leftover temp file of theirs (contract 7.5, steps 2 and 4). The
+ * caller holds the main lock and `maint.db`, so no live run owns a temp file of these sessions.
+ */
+export function removeSessionFiles(p: ProjectRef, ids: ReadonlySet<string>): Result<{ readonly purged: number; readonly untrusted: number }> {
+  const files = listSessionFiles(p);
+  return files.ok ? purgeTombstoned(p, files.value, ids, { raise: () => ok(undefined) }, true) : files;
+}
+
+/**
+ * Remove what a crashed rerun left: the temp files of events files in the month folders and of `feedback.jsonl`.
+ * Only a caller that holds `maint.db` may call it, because a live rerun owns such temp files.
+ */
+export function removeMaintenanceTemps(p: ProjectRef): Result<void> {
+  const files = listSessionFiles(p);
+  if (!files.ok) return files;
+  for (const file of files.value) {
+    const base = tempBase(file.name);
+    if (base === undefined || sessionFile(base)?.kind !== 'events') continue;
+    const path = sessionFilePath(file);
+    if (!path.ok) return path;
+    const removal = removeFile(p, path.value);
+    if (!removal.ok) return removal;
+  }
+  const listed = listArchive(p);
+  if (!listed.ok) return listed;
+  for (const name of listed.value) {
+    if (tempBase(name) !== NAMES.feedback) continue;
+    const removal = removeFile(p, archivePath(name));
+    if (!removal.ok) return removal;
+  }
+  return ok(undefined);
 }
 
 /** Only files that the main lock alone guards: a maintenance run may prepare other temp files while it lives. */
@@ -163,11 +216,15 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
   if (!temps.ok) return temps;
 
   let complete = true;
+  let rebuild = false;
   let indexError: ErrorCode | null = null;
   if (dead.size > 0) {
     const removed = runIndexer(() => indexer.removeSessions(p, [...dead] as SessionId[], deadline));
     if (!removed.ok) indexError = removed.error.code;
-    else if (!removed.value.complete) complete = false;
+    else {
+      complete = removed.value.complete;
+      rebuild = removed.value.rebuild === true;
+    }
   }
 
   const scanned = scanAllHeaders(p);
@@ -188,12 +245,14 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
 
   const headers = repairHeaders(p, live, published, deadline, progress);
   if (!headers.ok) return headers;
-  const index: IndexCatchUp = indexError === null
+  // A replacement index catches up by its own build, so rows that a rebuild will drop are not worth the time.
+  const index: IndexCatchUp = indexError === null && !rebuild
     ? catchUpIndex(p, headers.value.current, deadline, indexer)
-    : { complete: true, indexError };
+    : { complete: true, indexError, rebuild };
   return ok({
     purged: purge.value.purged, repaired: headers.value.repaired, damaged: purge.value.untrusted + headers.value.damaged,
     complete: complete && headers.value.complete && index.complete, indexError: index.indexError,
+    rebuild: index.rebuild,
   });
 }
 
@@ -249,18 +308,22 @@ function repairHeaders(
   return ok({ current, repaired, damaged, complete: repairing });
 }
 
-type IndexCatchUp = { readonly complete: boolean; readonly indexError: ErrorCode | null };
+type IndexCatchUp = { readonly complete: boolean; readonly indexError: ErrorCode | null; readonly rebuild: boolean };
 
-/** Step 7 for every header with events. It stops at the deadline, at an index run that is not done, or at a failure. */
+/**
+ * Step 7 for every header with events. It stops at the deadline, at an index run that is not done, at a failure, or
+ * at an index that asks for a new generation.
+ */
 function catchUpIndex(p: ProjectRef, headers: readonly SessionHeader[], deadline: Deadline, indexer: Indexer): IndexCatchUp {
   for (const header of headers) {
     if (header.event_count === 0) continue;
-    if (!timeLeft(deadline).ok) return { complete: false, indexError: null };
+    if (!timeLeft(deadline).ok) return { complete: false, indexError: null, rebuild: false };
     const indexed = runIndexer(() => indexer.indexSession(p, header, deadline));
-    if (!indexed.ok) return { complete: true, indexError: indexed.error.code };
-    if (!indexed.value.complete) return { complete: false, indexError: null };
+    if (!indexed.ok) return { complete: true, indexError: indexed.error.code, rebuild: false };
+    if (indexed.value.rebuild === true) return { complete: true, indexError: null, rebuild: true };
+    if (!indexed.value.complete) return { complete: false, indexError: null, rebuild: false };
   }
-  return { complete: true, indexError: null };
+  return { complete: true, indexError: null, rebuild: false };
 }
 
 /**
@@ -282,7 +345,8 @@ function isStale(name: string, currentGeneration: number): boolean {
   return generation.ok && generation.value !== currentGeneration;
 }
 
-function cleanLocked(p: ProjectRef): Result<StagingCleanup> {
+/** The cleanup itself, for a caller that holds `maint.db`. */
+export function removeStaleIndexFiles(p: ProjectRef): Result<StagingCleanup> {
   const state = readState(p);
   if (!state.ok) return state.error.code === 'NOT_FOUND' ? ok({ removed: 0, untrusted: 0, busy: false }) : state;
   const names = listArchive(p);
@@ -305,7 +369,7 @@ function cleanLocked(p: ProjectRef): Result<StagingCleanup> {
  * live maintenance run owns a file that it deletes. No pid decides. The journal of the current index stays.
  */
 export function cleanStaging(p: ProjectRef): Result<StagingCleanup> {
-  const run = withMaintLock(p, () => cleanLocked(p));
+  const run = withMaintLock(p, () => removeStaleIndexFiles(p));
   if (run.ok) return run;
   return run.error.code === 'LOCK_BUSY' ? ok({ removed: 0, untrusted: 0, busy: true }) : run;
 }

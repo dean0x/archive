@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, OTHER_ID, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { spawnReadyChild, spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { archivePath } from '../src/guards.js';
-import { lockState, withFileLock, withLock, withMaintLock } from '../src/lock.js';
+import { lockState, withFileLock, withLock, withMaintLock, withMaintLockAsync } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
 
 const childPath = fileURLToPath(new URL('../../../tests/helpers/lock-child.ts', import.meta.url));
@@ -244,4 +244,35 @@ it('refuses a connection whose journal mode is not delete', () => {
   expect(withLock(p, 0, 2_000, () => { ran = true; return ok(true); })).toEqual(err('UNTRUSTED_FILE'));
   expect(ran).toBe(false);
   expect(readFileSync(path)).toHaveLength(0);
+});
+
+it('holds maint.db across the waits of an async run, against a second process and this one, and frees it after', async () => {
+  const root = initializedRoot();
+  const p = unwrap(checkActiveProject(root));
+  const held = await withMaintLockAsync(p, async () => {
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const probe = child(root, 'maint');
+    await new Promise(resolve => setTimeout(resolve, 5));
+    return ok({ probe, here: withMaintLock(p, () => ok(true)) });
+  });
+  expect(unwrap(held)).toEqual({
+    probe: expect.objectContaining({ kind: 'clean', stdout: JSON.stringify(err('LOCK_BUSY')) }),
+    here: err('LOCK_BUSY'),
+  });
+  expect(child(root, 'maint')).toMatchObject({ kind: 'clean', stdout: JSON.stringify(ok(true)) });
+});
+
+it('releases maint.db when an async run throws and reports INTERNAL', async () => {
+  const p = unwrap(checkActiveProject(initializedRoot()));
+  expect(await withMaintLockAsync(p, () => Promise.reject(new Error('fixture crash')))).toEqual(err('INTERNAL'));
+  expect(withMaintLock(p, () => ok(true))).toEqual(ok(true));
+});
+
+it('does not open the async maintenance lock if a writer file fails a guard', async () => {
+  const root = initializedRoot();
+  const p = unwrap(checkActiveProject(root));
+  symlinkSync(join(root, NAMES.dataDir, NAMES.project), join(root, archivePath(NAMES.maintenanceLock)));
+  let ran = false;
+  expect(await withMaintLockAsync(p, () => { ran = true; return Promise.resolve(ok(true)); })).toEqual(err('UNTRUSTED_FILE'));
+  expect(ran).toBe(false);
 });

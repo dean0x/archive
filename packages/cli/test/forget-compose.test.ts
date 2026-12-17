@@ -1,0 +1,286 @@
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ERROR_MESSAGES, err, ok } from '@internal/contract';
+import type { ErrorCode, ForgetParticipant, ProjectRef, Result } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { checkActiveProject } from '../../archive/src/project.js';
+import { MAX_FORGET_SESSIONS } from '../../archive/src/forget.js';
+import { withMaintLockAsync } from '../../archive/src/lock.js';
+import { findHeader } from '../../archive/src/store/headers.js';
+import { pathsForHeader } from '../../archive/src/store/paths.js';
+import { readTombstones } from '../../archive/src/store/tombstones.js';
+import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
+import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
+import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { MATCH_BUDGET_MS, MAX_FORGET_IDS, SOURCE_NOTICE, runForget } from '../src/commands/forget.js';
+import { registry } from '../src/registry.js';
+import type { Registration } from '../src/registry.js';
+
+const NEVER_SEEN = 'a1b2c3d4-0000-4000-8000-000000000001';
+const archiveRegistration = (() => {
+  const first = registry[0];
+  if (first === undefined) throw new Error('The archive registration is missing');
+  return first;
+})();
+
+let root: string;
+let p: ProjectRef;
+beforeEach(() => {
+  root = initializedRoot(false);
+  p = unwrap(checkActiveProject(root));
+  captureIndexed(p, SESSION, [{ text: 'the quokka line' }, { text: 'second line' }]);
+  captureIndexed(p, OTHER_SESSION, [{ text: 'an unrelated line' }]);
+});
+afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+const hasRecord = (id: string): boolean => findHeader(p, id).ok;
+const refusal = (code: ErrorCode) => ({ exitCode: 1, stdout: [], stderr: [`${code}: ${ERROR_MESSAGES[code]}`] });
+
+interface Script {
+  readonly prepare?: () => Result<{ token: string }>;
+  readonly complete?: () => Result<void>;
+  readonly match?: (regex: RegExp, deadlineMs: number) => Result<{ hits: { itemId: string }[]; complete: boolean }>;
+}
+
+/** A participant of another package. Each call goes in the shared log with the state of the archive at that time. */
+function participant(name: string, log: string[], script: Script = {}): Registration {
+  const forget: ForgetParticipant = {
+    prepare: (_p, ids) => {
+      log.push(`prepare:${name}:${ids.join(',')}:record=${hasRecord(ids[0] ?? '')}`);
+      return script.prepare?.() ?? ok({ token: `token-${name}` });
+    },
+    complete: (_p, token, outcome) => {
+      log.push(`complete:${name}:${token}:ok=${outcome.ok}:record=${hasRecord(SESSION)}`);
+      return script.complete?.() ?? ok(undefined);
+    },
+    match: (_p, regex, deadlineMs) => {
+      log.push(`match:${name}:${regex.source}:${deadlineMs}`);
+      return script.match?.(regex, deadlineMs) ?? ok({ hits: [], complete: true });
+    },
+  };
+  return { ...archiveRegistration, name: name as Registration['name'], handlers: [], forget };
+}
+
+const run = (args: readonly string[], registrations: readonly Registration[] = []) =>
+  runForget(args, { cwd: root, registry: [archiveRegistration, ...registrations] });
+
+describe('forget', () => {
+  it('prepares every participant, runs the archive forget, then completes each with the archive outcome', async () => {
+    const log: string[] = [];
+    const result = await run([SESSION], [participant('one', log), participant('two', log)]);
+    expect(result).toEqual({ exitCode: 0, stdout: ['forgot 1 session', SOURCE_NOTICE], stderr: [] });
+    expect(log).toEqual([
+      `prepare:one:${SESSION}:record=true`, `prepare:two:${SESSION}:record=true`,
+      'complete:one:token-one:ok=true:record=false', 'complete:two:token-two:ok=true:record=false',
+    ]);
+    expect(hasRecord(SESSION)).toBe(false);
+    expect(hasRecord(OTHER_SESSION)).toBe(true);
+    expect(unwrap(readTombstones(p)).map(tombstone => tombstone.session_id)).toEqual([SESSION]);
+  });
+
+  it('stops at a failed prepare: the archive forget does not run and no participant completes', async () => {
+    const log: string[] = [];
+    const busy = participant('two', log, { prepare: () => err('LOCK_BUSY') });
+    const result = await run([SESSION], [participant('one', log), busy, participant('three', log)]);
+    expect(result).toEqual(refusal('LOCK_BUSY'));
+    expect(log).toEqual([`prepare:one:${SESSION}:record=true`, `prepare:two:${SESSION}:record=true`]);
+    expect(hasRecord(SESSION)).toBe(true);
+    expect(unwrap(readTombstones(p))).toEqual([]);
+  });
+
+  it('goes on after a prepare that has no data, and does not complete that participant', async () => {
+    const log: string[] = [];
+    const empty = participant('empty', log, { prepare: () => err('NOT_FOUND') });
+    const result = await run([SESSION], [empty, participant('two', log)]);
+    expect(result).toMatchObject({ exitCode: 0, stderr: [] });
+    expect(log.filter(line => line.startsWith('complete'))).toEqual(['complete:two:token-two:ok=true:record=false']);
+    expect(hasRecord(SESSION)).toBe(false);
+  });
+
+  it('completes every prepared participant with ok false after a failed archive forget, and reports the archive code', async () => {
+    const log: string[] = [];
+    const held = await withMaintLockAsync(p, async () => ok(await run([SESSION], [participant('one', log), participant('two', log)])));
+    expect(unwrap(held)).toEqual(refusal('LOCK_BUSY'));
+    expect(log.filter(line => line.startsWith('complete'))).toEqual([
+      'complete:one:token-one:ok=false:record=true', 'complete:two:token-two:ok=false:record=true',
+    ]);
+    expect(hasRecord(SESSION)).toBe(true);
+  });
+
+  it('reports the code of a failed complete after the archive forget, still completes the others, and a retry finishes', async () => {
+    const log: string[] = [];
+    const header = unwrap(findHeader(p, SESSION));
+    const eventsFile = join(root, unwrap(pathsForHeader(header)).events);
+    const events = readFileSync(eventsFile);
+    let failing = true;
+    const flaky = participant('one', log, { complete: () => (failing ? err('IO_ERROR') : ok(undefined)) });
+
+    const first = await run([SESSION], [flaky, participant('two', log)]);
+    expect(first).toEqual(refusal('IO_ERROR'));
+    expect(log.filter(line => line.startsWith('complete'))).toEqual([
+      'complete:one:token-one:ok=true:record=false', 'complete:two:token-two:ok=true:record=false',
+    ]);
+    expect(existsSync(eventsFile)).toBe(false);
+
+    // A crash that left a file of the session: the retry runs the archive forget again and every participant again.
+    writeFileSync(eventsFile, events, { mode: 0o600 });
+    failing = false;
+    log.length = 0;
+    const retry = await run([SESSION], [flaky, participant('two', log)]);
+    expect(retry).toMatchObject({ exitCode: 0, stderr: [] });
+    expect(log.filter(line => line.startsWith('prepare'))).toHaveLength(2);
+    expect(existsSync(eventsFile)).toBe(false);
+    expect(unwrap(readTombstones(p))).toHaveLength(1);
+  });
+
+  it.each([
+    ['a prepare that throws', { prepare: () => { throw new Error('fixture'); } }],
+    ['a prepare with no token', { prepare: () => ok({ token: 7 as unknown as string }) }],
+  ])('stops with INTERNAL on %s and runs no archive forget', async (_name, script) => {
+    const result = await run([SESSION], [participant('one', [], script)]);
+    expect(result).toEqual(refusal('INTERNAL'));
+    expect(hasRecord(SESSION)).toBe(true);
+  });
+
+  it('reports INTERNAL for a complete that throws, after the archive forget', async () => {
+    const throwing = participant('one', [], { complete: () => { throw new Error('fixture'); } });
+    expect(await run([SESSION], [throwing])).toEqual(refusal('INTERNAL'));
+    expect(hasRecord(SESSION)).toBe(false);
+  });
+
+  it('gives the participants the same checked list: no repeat, in the order given', async () => {
+    const log: string[] = [];
+    await run([OTHER_SESSION, SESSION, OTHER_SESSION], [participant('one', log)]);
+    expect(log[0]).toBe(`prepare:one:${OTHER_SESSION},${SESSION}:record=true`);
+  });
+
+  it('accepts an id that has no record, writes its tombstone and counts it', async () => {
+    const result = await run([NEVER_SEEN]);
+    expect(result).toEqual({ exitCode: 0, stdout: ['forgot 1 session', SOURCE_NOTICE], stderr: [] });
+    expect(unwrap(readTombstones(p)).map(tombstone => tombstone.session_id)).toEqual([NEVER_SEEN]);
+  });
+
+  it.each([
+    ['no id', [], 'BAD_INPUT'],
+    ['an id that is not a session id', ['not-an-id'], 'BAD_INPUT'],
+    ['an option that forget does not know', ['--all'], 'BAD_INPUT'],
+    ['one bad id among good ones', [SESSION, 'not-an-id'], 'BAD_INPUT'],
+    ['more ids than the archive takes', Array.from({ length: MAX_FORGET_IDS + 1 }, (_, i) => `f7347f14-76b7-40cb-91da-${String(i).padStart(12, '0')}`), 'INPUT_TOO_LARGE'],
+  ] as const)('refuses %s before it calls any participant or changes any file', async (_name, args, code) => {
+    const log: string[] = [];
+    expect(await run(args, [participant('one', log)])).toEqual(refusal(code));
+    expect(log).toEqual([]);
+    expect(hasRecord(SESSION)).toBe(true);
+    expect(unwrap(readTombstones(p))).toEqual([]);
+  });
+
+  it('takes as many ids as the archive forget takes', () => {
+    expect(MAX_FORGET_IDS).toBe(MAX_FORGET_SESSIONS);
+  });
+
+  it('refuses a folder that is not an active project before it calls any participant', async () => {
+    const log: string[] = [];
+    const bare = emptyRoot(false);
+    try {
+      const result = await runForget([SESSION], { cwd: bare, registry: [archiveRegistration, participant('one', log)] });
+      expect(result).toEqual(refusal('NOT_A_PROJECT'));
+      expect(log).toEqual([]);
+    } finally {
+      rmSync(bare, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('forget --match', () => {
+  const hit = (...ids: string[]) => () => ok({ hits: ids.map(itemId => ({ itemId })), complete: true });
+
+  it('lists the sessions of the archive and the items of the participants by id, with the source notice', async () => {
+    const log: string[] = [];
+    const result = await run(['--match', 'quokka'], [
+      participant('one', log, { match: hit('note-b2c3d4', 'note-a1b2c3') }), participant('two', log, { match: hit('note-a1b2c3') }),
+    ]);
+    expect(result).toEqual({
+      exitCode: 0,
+      stdout: [`session ${SESSION}`, 'item note-a1b2c3', 'item note-b2c3d4', SOURCE_NOTICE],
+      stderr: [],
+    });
+  });
+
+  it('calls each participant with the same regex and the same deadline', async () => {
+    const log: string[] = [];
+    await run(['--match', 'qu+okka'], [participant('one', log), participant('two', log)]);
+    expect(log).toEqual([`match:one:qu+okka:${MATCH_BUDGET_MS}`, `match:two:qu+okka:${MATCH_BUDGET_MS}`]);
+  });
+
+  it('says clean only when nothing matches and every scan is complete', async () => {
+    const result = await run(['--match', 'zzz-no-match'], [participant('one', [])]);
+    expect(result).toEqual({ exitCode: 0, stdout: ['clean', SOURCE_NOTICE], stderr: [] });
+  });
+
+  it('reports a participant result with complete false as not clean, never as clean, and exits non-zero', async () => {
+    const partial = participant('one', [], { match: () => ok({ hits: [], complete: false }) });
+    const result = await run(['--match', 'zzz-no-match'], [partial]);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).not.toContain('clean');
+    expect(result.stderr).toEqual(['not clean: the search did not finish']);
+  });
+
+  it('keeps the hits that an incomplete participant found', async () => {
+    const partial = participant('one', [], { match: () => ok({ hits: [{ itemId: 'note-a1b2c3' }], complete: false }) });
+    const result = await run(['--match', 'quokka'], [partial]);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toEqual([`session ${SESSION}`, 'item note-a1b2c3', SOURCE_NOTICE]);
+  });
+
+  it.each([
+    ['an error', { match: () => err('LOCK_BUSY') }],
+    ['a throw', { match: () => { throw new Error('fixture'); } }],
+    ['a result of the wrong shape', { match: () => ok({ hits: 'none', complete: true } as never) }],
+  ])('reports %s of a participant as not clean', async (_name, script) => {
+    const result = await run(['--match', 'zzz-no-match'], [participant('one', [], script)]);
+    expect(result).toMatchObject({ exitCode: 1, stderr: ['not clean: the search did not finish'] });
+    expect(result.stdout).not.toContain('clean');
+  });
+
+  it('never prints an item id that holds control characters or text, and reports not clean', async () => {
+    const hostile = participant('one', [], { match: hit('note-a1b2c3', 'x\u001b[31mred', 'a secret value here') });
+    const result = await run(['--match', 'zzz-no-match'], [hostile]);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout.join('\n')).not.toMatch(/\u001b|secret value/u);
+    expect(result.stdout).toContain('item note-a1b2c3');
+  });
+
+  it('prints ids and fixed lines only: no matched text', async () => {
+    const result = await run(['--match', 'quokka']);
+    expect(result.stdout.join('\n')).not.toContain('quokka line');
+    for (const line of result.stdout) expect(line).toMatch(/^(?:session [0-9a-f-]{36}|item [a-z0-9-]+|clean)$|^The source transcript/u);
+  });
+
+  it('reports an archive session that cannot be read as not clean, and still lists the other sessions', async () => {
+    const header = unwrap(findHeader(p, OTHER_SESSION));
+    writeFileSync(join(root, unwrap(pathsForHeader(header)).events), 'not json\n');
+    const result = await run(['--match', 'quokka']);
+    expect(result).toEqual({
+      exitCode: 1, stdout: [`session ${SESSION}`, SOURCE_NOTICE], stderr: ['not clean: the search did not finish'],
+    });
+  });
+
+  it.each([
+    ['no regex', ['--match']],
+    ['an empty regex', ['--match', '']],
+    ['a regex that does not compile', ['--match', '(']],
+    ['a second regex', ['--match', 'a', 'b']],
+    ['a regex over 1,024 characters', ['--match', 'a'.repeat(1_025)]],
+  ])('refuses %s before it scans anything', async (_name, args) => {
+    const log: string[] = [];
+    expect(await run(args, [participant('one', log)])).toEqual(refusal('BAD_INPUT'));
+    expect(log).toEqual([]);
+  });
+
+  it('changes no file under the data folder', async () => {
+    const before = snapshot(root);
+    await run(['--match', 'quokka'], [participant('one', [])]);
+    expect(snapshot(root)).toEqual(before);
+  });
+});

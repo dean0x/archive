@@ -25,11 +25,11 @@ export const MAX_BATCH_BYTES = 16 * 1024 * 1024;
 const MAIN = 'main';
 const LONG_CAP = 8_000;
 const SHORT_CAP = 2_000;
-const CWD_CAP = 1_024;
-const BRANCH_CAP = 256;
-const TITLE_CHARS = 120;
+export const CWD_CAP = 1_024;
+export const BRANCH_CAP = 256;
+export const TITLE_CHARS = 120;
 const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$/;
-const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
+export const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
 
 export interface SessionSource {
   /** `main`, or the subagent file name `agent-<id>.jsonl`. */
@@ -49,6 +49,12 @@ export interface ParseRequest {
   readonly endedAt: string | null;
   readonly runner: RedactionRunner;
   readonly clock?: () => number;
+  /**
+   * Read the sources from their start and ignore the stored events and offsets (contract 7.3, `redact --rerun`). The
+   * result is a replay: the caller writes nothing of it. `offsets` are the ones of the batch that the last call
+   * returned, or undefined for the first call; call again while `done` is false.
+   */
+  readonly replay?: { readonly offsets: SourceOffsets | undefined };
 }
 
 export interface ParsedSession {
@@ -97,7 +103,7 @@ interface FileContext {
   readonly names: Map<string, string>;
 }
 
-function capFor(kind: EventKind): number {
+export function capFor(kind: EventKind): number {
   return kind === 'user' || kind === 'assistant' || kind === 'summary' ? LONG_CAP : SHORT_CAP;
 }
 
@@ -264,7 +270,7 @@ function nowText(clock: () => number): Result<string> {
   return text === undefined ? err('BAD_INPUT') : ok(text);
 }
 
-type Redact = (text: string, cap: number) => Promise<Result<RedactedText>>;
+export type Redact = (text: string, cap: number) => Promise<Result<RedactedText>>;
 
 async function tryRedact(runner: RedactionRunner, text: string, cap: number): Promise<Result<RedactedText>> {
   try {
@@ -280,7 +286,7 @@ async function tryRedact(runner: RedactionRunner, text: string, cap: number): Pr
  * earlier batch: the error ends the parse, nothing is written and the item stays queued. After a failure in the batch,
  * its own texts used up the thread starts: the rest of the batch gets the marker and the batch is written.
  */
-function redactorOf(runner: RedactionRunner): Redact {
+export function redactorOf(runner: RedactionRunner): Redact {
   let failed = false;
   return async (text, cap) => {
     const redacted = await tryRedact(runner, text, cap);
@@ -365,18 +371,22 @@ export async function parseSession(request: ParseRequest): Promise<Result<Parsed
   if (!now.ok) return now;
   const state = readState(request.p);
   if (!state.ok) return state;
-  const stored = loadStored(request.p, request.sessionId);
-  if (!stored.ok) return stored;
+  const loaded = loadStored(request.p, request.sessionId);
+  if (!loaded.ok) return loaded;
+  // A replay starts from the offsets of its own last call and knows no stored event, so every source entry gives a draft.
+  const stored: Stored = request.replay === undefined
+    ? loaded.value
+    : { header: loaded.value.header, paths: undefined, offsets: request.replay.offsets };
 
   const key = Buffer.from(state.value.hmac_key, 'hex');
   const acc: Collected = {
-    drafts: [], files: { ...stored.value.offsets?.files }, seen: new Set(), unknown: 0, oversize: 0, bytes: 0,
+    drafts: [], files: { ...stored.offsets?.files }, seen: new Set(), unknown: 0, oversize: 0, bytes: 0,
     done: true, firstTime: undefined, meta: { cwd: undefined, gitBranch: undefined, version: undefined, forkedFrom: undefined },
   };
   for (const source of sources.value) {
     // A source after a full batch waits for the next call.
     if (!acc.done) break;
-    const read = collectFile(request, key, stored.value, source, acc, now.value);
+    const read = collectFile(request, key, stored, source, acc, now.value);
     if (!read.ok) return read;
   }
 
@@ -384,7 +394,7 @@ export async function parseSession(request: ParseRequest): Promise<Result<Parsed
   const redacted = await redactDrafts(redact, acc.drafts, request.head);
   if (!redacted.ok) return redacted;
   const events = redacted.value;
-  const { header, offsets } = stored.value;
+  const { header, offsets } = stored;
   const next: SourceOffsets = {
     files: acc.files,
     unknown_entries: (offsets?.unknown_entries ?? 0) + acc.unknown,

@@ -1,0 +1,118 @@
+import { readFileSync, readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ERROR_MESSAGES, NAMES } from '@internal/contract';
+import type { ErrorCode, ProjectRef } from '@internal/contract';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { checkActiveProject } from '../../archive/src/project.js';
+import { createIndexer } from '../../archive/src/index/writer.js';
+import { readState } from '../../archive/src/store/state.js';
+import { writeBatch } from '../../archive/src/store/writer.js';
+import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
+import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
+import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
+import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+
+const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
+let root: string;
+let p: ProjectRef;
+beforeEach(() => {
+  root = initializedRoot(false);
+  p = unwrap(checkActiveProject(root));
+});
+afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+/** Built from fragments, in lower case, so that a byte search finds only a stored copy. */
+const SECRET = ['zq8vx2', 'lm9rt4', 'wn7kd3'].join('');
+const RAW = `deploy with MY_API_KEY=${SECRET} today`;
+
+/** Run the built bin in the project folder. The bin is the only place where the default redaction runner and the thread file exist. */
+function cli(cwd: string, ...args: string[]) {
+  const run = spawnWithStdin(process.execPath, [bin, ...args], { input: '', cwd });
+  if (run.kind === 'harness-error') throw run.error;
+  return run;
+}
+
+const refusal = (code: ErrorCode) => `${code}: ${ERROR_MESSAGES[code]}\n`;
+
+/** A session that an older rule set stored: its text holds the raw value and its floor is 0. */
+function oldSession(): void {
+  const texts = ['plain question', RAW, 'plain answer'];
+  const base = fixtureBatch(SESSION, 0, texts.length, { redactionVersion: 0 });
+  unwrap(writeBatch(p, { ...base, events: texts.map((text, i) => fixtureEvent(i, text)) }, { indexer: createIndexer() }));
+}
+
+function filesHolding(word: string): string[] {
+  const data = join(root, NAMES.dataDir);
+  return readdirSync(data, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => join(entry.parentPath, entry.name))
+    .filter(path => readFileSync(path).includes(word));
+}
+
+it('reindex builds the next index generation from the built bin and keeps the cursor', () => {
+  captureIndexed(p, SESSION, [{ text: 'a line' }]);
+  const before = unwrap(readState(p));
+  const run = cli(root, 'reindex');
+  expect(run).toMatchObject({ kind: 'clean', stdout: 'reindexed\n', stderr: '' });
+  const after = unwrap(readState(p));
+  expect(after.index_gen).toBe(before.index_gen + 1);
+  expect(after.published).toBe(before.published);
+});
+
+it('redact --rerun removes the raw value from every file, from the built bin, and reports only counts', () => {
+  oldSession();
+  expect(filesHolding(SECRET).length).toBeGreaterThan(0);
+  const run = cli(root, 'redact', '--rerun');
+  expect(run).toMatchObject({ kind: 'clean', stdout: 'redacted 1 session, 0 already current\n', stderr: '' });
+  expect(filesHolding(SECRET)).toEqual([]);
+  expect(run.stdout + run.stderr).not.toContain(SECRET);
+});
+
+it('redact --rerun a second time finds every session current and changes no file', () => {
+  oldSession();
+  cli(root, 'redact', '--rerun');
+  const before = snapshot(root);
+  expect(cli(root, 'redact', '--rerun')).toMatchObject({ kind: 'clean', stdout: 'redacted 0 sessions, 1 already current\n' });
+  expect(snapshot(root)).toEqual(before);
+});
+
+it.each([
+  ['reindex with an argument', ['reindex', 'now']],
+  ['redact with no option', ['redact']],
+  ['redact with another option', ['redact', '--all']],
+  ['redact --rerun with a word', ['redact', '--rerun', 'now']],
+])('refuses %s before it changes any file', (_name, args) => {
+  captureIndexed(p, SESSION, [{ text: 'a line' }]);
+  const before = snapshot(root);
+  const run = cli(root, ...args);
+  expect(run).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: refusal('BAD_INPUT') });
+  expect(snapshot(root)).toEqual(before);
+});
+
+it.each([['reindex'], ['redact', '--rerun']])('refuses %s in a folder that is not a project, with a fixed message', (...args) => {
+  const bare = emptyRoot(false);
+  try {
+    expect(cli(bare, ...args)).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: refusal('NOT_A_PROJECT') });
+  } finally {
+    rmSync(bare, { recursive: true, force: true });
+  }
+});
+
+it('forget from the built bin removes a session and says that the source keeps its text', () => {
+  captureIndexed(p, SESSION, [{ text: 'a line' }]);
+  const run = cli(root, 'forget', SESSION);
+  expect(run).toMatchObject({
+    kind: 'clean', stdout: 'forgot 1 session\nThe source transcript keeps the text until Claude Code deletes it.\n', stderr: '',
+  });
+  expect(readdirSync(join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.sessionsDir), { recursive: true }).filter(name => String(name).endsWith(NAMES.jsonlSuffix))).toEqual([]);
+});
+
+it('forget --match from the built bin lists the session id and never the matched text', () => {
+  captureIndexed(p, SESSION, [{ text: 'a quokka line' }]);
+  const run = cli(root, 'forget', '--match', 'quokka');
+  expect(run).toMatchObject({
+    kind: 'clean', stdout: `session ${SESSION}\nThe source transcript keeps the text until Claude Code deletes it.\n`, stderr: '',
+  });
+});

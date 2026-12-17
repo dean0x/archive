@@ -3,6 +3,9 @@
 export const INHERITED_ENV_PREFIXES: readonly string[] = ['CLAUDE_', 'GIT_'];
 export const INHERITED_ENV_NAMES: readonly string[] = ['XDG_CONFIG_HOME', 'ARCHIVE_INTERNAL', 'ARCHIVE_PROJECT_ROOT'];
 
+// The folder in the test home whose `claude` fails at once and comes first on PATH.
+export const BLOCKED_CLAUDE_FOLDER = '.blocked-claude';
+
 export function isInheritedOverride(key: string): boolean {
   return INHERITED_ENV_NAMES.includes(key) || INHERITED_ENV_PREFIXES.some(prefix => key.startsWith(prefix));
 }

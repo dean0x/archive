@@ -20,7 +20,11 @@ import { findHeader } from '../src/store/headers.js';
 import { readState } from '../src/store/state.js';
 import { withLock } from '../src/lock.js';
 import { ok } from '@internal/contract';
+import { DatabaseSync } from 'node:sqlite';
+import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
 import { encodeFolderName } from '../src/capture/source-root.js';
+import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
+import { readTombstones } from '../src/store/tombstones.js';
 
 let p: ProjectRef;
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot(true))); });
@@ -382,5 +386,91 @@ describe('state of the worker run', () => {
     expect(unwrap(readState(p)).published).toBe(first + 1);
     expect(encodeFolderName(p.root)).toMatch(/^-/);
     expect(testSourceRoot()).toContain('.claude');
+  });
+});
+
+describe('the index', () => {
+  const indexFile = (generation: number) => join(p.root, archivePath(`${NAMES.indexPrefix}${generation}${NAMES.databaseSuffix}`));
+  const sessionsIn = (generation: number): string[] => {
+    const db = new DatabaseSync(indexFile(generation), { readOnly: true });
+    try {
+      return (db.prepare('SELECT DISTINCT session_id FROM events ORDER BY session_id').all() as { session_id: string }[]).map(row => row.session_id);
+    } finally {
+      db.close();
+    }
+  };
+
+  it('indexes each captured turn into the current index', async () => {
+    writeSession(p.root, sid(1), turn(p.root, 1));
+    queue(p, 'Stop', sid(1));
+    await runWorkerOk(p);
+    expect(sessionsIn(0)).toEqual([sid(1)]);
+    const db = new DatabaseSync(indexFile(0), { readOnly: true });
+    try {
+      expect(db.prepare('SELECT count(*) AS n FROM events_fts WHERE events_fts MATCH ?').get('answer')).toEqual({ n: 1 });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('builds a new generation at start when a forgotten session still has rows, and removes the old file', async () => {
+    writeSession(p.root, sid(1), turn(p.root, 1));
+    writeSession(p.root, sid(2), turn(p.root, 2));
+    queue(p, 'Stop', sid(1));
+    queue(p, 'Stop', sid(2));
+    await runWorkerOk(p);
+    expect(sessionsIn(0)).toEqual([sid(1), sid(2)]);
+    unwrap(appendFixtureTombstone(p, { n: 1, session_id: sid(1), deleted_at: '2026-12-14T00:00:00Z', reason: 'forget' }));
+
+    await runWorkerOk(p);
+
+    expect(unwrap(readState(p)).index_gen).toBe(1);
+    expect(existsSync(indexFile(0))).toBe(false);
+    expect(sessionsIn(1)).toEqual([sid(2)]);
+    expect(readFileSync(indexFile(1)).includes('question 1')).toBe(false);
+  });
+
+  it('captures on when the index fails a guard', async () => {
+    symlinkSync(join(p.root, NAMES.dataDir, NAMES.project), indexFile(0));
+    writeSession(p.root, sid(1), turn(p.root, 1));
+    queue(p, 'Stop', sid(1));
+    const report = await runWorkerOk(p);
+    expect(report).toMatchObject({ outcome: 'ran', done: 1 });
+    expect(storedEvents(p, sid(1)).map(event => event.text)).toEqual(['question 1', 'answer 1']);
+  });
+});
+
+describe('retention after a capture', () => {
+  const NOW = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const setConfig = (text: string) => writeFileSync(join(p.root, archivePath(NAMES.config)), text, { mode: 0o600 });
+  const old = (id: SessionId) => captureIndexed(p, id, [{ text: 'dusty old turn', ts: '2026-01-01T00:00:00Z' }]);
+
+  it('expires an old session after the worker captured a turn and keeps the new one', async () => {
+    setConfig('{"retention_days":30}');
+    old(sid(9));
+    writeSession(p.root, sid(1), turn(p.root, 1));
+    queue(p, 'Stop', sid(1));
+    await runWorkerOk(p, { now: () => NOW });
+    expect(unwrap(readTombstones(p))).toMatchObject([{ session_id: sid(9), reason: 'retention' }]);
+    expect(storedEvents(p, sid(1)).map(event => event.text)).toEqual(['question 1', 'answer 1']);
+    expect(unwrap(readState(p)).last_expiry_at).toBe(new Date(NOW).toISOString());
+  });
+
+  it('runs no pass when the worker captured nothing', async () => {
+    setConfig('{"retention_days":30}');
+    old(sid(9));
+    await runWorkerOk(p, { now: () => NOW });
+    expect(unwrap(readTombstones(p))).toEqual([]);
+  });
+
+  it('captures on and logs the code when the pass fails', async () => {
+    setConfig('{"retention_days":"thirty"}');
+    old(sid(9));
+    writeSession(p.root, sid(1), turn(p.root, 1));
+    queue(p, 'Stop', sid(1));
+    const report = await runWorkerOk(p, { now: () => NOW });
+    expect(report).toMatchObject({ outcome: 'ran', done: 1 });
+    expect(errorCodes(p)).toEqual(['IO_ERROR']);
+    expect(unwrap(readTombstones(p))).toEqual([]);
   });
 });

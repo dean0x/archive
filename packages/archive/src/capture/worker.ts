@@ -7,8 +7,11 @@ import { CAPTURE_HOLD_MS } from '../deadline.js';
 import { logError } from '../errlog.js';
 import { gitHead } from '../git.js';
 import { checkWriterFiles } from '../guards.js';
+import { replaceIndex } from '../index/generation.js';
+import { createIndexer } from '../index/writer.js';
 import { withLock } from '../lock.js';
 import { parseSession } from '../parser/session.js';
+import { expireSessions } from '../retention.js';
 import type { SessionSource } from '../parser/session.js';
 import { checkActiveProject, recheckProject } from '../project.js';
 import { createRedactionRunner } from '../redact/runner.js';
@@ -60,6 +63,8 @@ export interface WorkerOptions extends CaptureOptions {
   readonly catchUpSessions?: number;
   readonly folders?: FolderOptions;
   readonly pid?: PidOptions;
+  /** The wall clock of the retention pass, in milliseconds since the epoch. */
+  readonly now?: () => number;
   /** Called around the removal of the pid file at the end of a round. A test queues an item here. */
   readonly between?: (point: 'before-pid-release' | 'after-pid-release') => void;
 }
@@ -542,14 +547,43 @@ function hasMoreWork(context: Context): Result<boolean> {
 }
 
 function repairStart(p: ProjectRef, options: WorkerOptions): Result<void> {
+  let rebuild = false;
   for (let run = 0; run < REPAIR_RUNS; run += 1) {
     const repaired = repairAtStart(p, options);
     if (!repaired.ok) return repaired;
+    rebuild = rebuild || repaired.value.rebuild;
     if (repaired.value.complete) break;
+  }
+  if (rebuild) {
+    // The lock of repair is free here: a new generation is built outside it, and its run cleans up. A busy
+    // maintenance run, or a failure, leaves the old index for the next start. A guard failure of the index never
+    // stops capture.
+    const replaced = replaceIndex(p);
+    if (replaced.ok) return ok(undefined);
+    if (replaced.error.code === 'NOT_ACTIVE') return replaced;
   }
   // The cleanup waits for nothing. A busy maintenance run, or a failure of one file, leaves it for the next start.
   const cleaned = cleanStaging(p);
   if (!cleaned.ok && isFatal(cleaned.error.code)) return cleaned;
+  return ok(undefined);
+}
+
+/**
+ * The expiry pass of contract 10, after a capture. It runs at most once a day (the pass keeps its own day mark) and
+ * waits for nothing: a busy maintenance run leaves it for the next capture. Only a project that is no longer active
+ * stops the worker. Any other failure is logged by its code, and capture goes on.
+ */
+function expireAfterCapture(context: Context): Result<void> {
+  const { p, options } = context;
+  if (context.tally.done === 0) return ok(undefined);
+  const expired = expireSessions(p, {
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
+    ...(options.indexer === undefined ? {} : { indexer: options.indexer }),
+  });
+  if (expired.ok || expired.error.code === 'LOCK_BUSY') return ok(undefined);
+  if (expired.error.code === 'NOT_ACTIVE') return expired;
+  logCode(p, expired.error.code);
   return ok(undefined);
 }
 
@@ -563,6 +597,9 @@ async function work(context: Context): Promise<Result<WorkerReport>> {
     rounds += 1;
     const round = await runRound(context);
     if (!round.ok) return round;
+    // The pid file is still ours here, so no second worker starts while the pass holds the locks.
+    const expiry = expireAfterCapture(context);
+    if (!expiry.ok) return expiry;
     options.between?.('before-pid-release');
     const released = releaseWorkerPid(p);
     if (!released.ok) return released;
@@ -598,10 +635,12 @@ function copyEnv(input: unknown): Result<NodeJS.ProcessEnv> {
 /**
  * The capture worker (contract 9.1b). It finds its project again from `CLAUDE_PROJECT_DIR`, runs all four project
  * checks, and writes nothing if they fail or if the root differs from `ARCHIVE_PROJECT_ROOT`. It checks the writer
- * files before it creates `worker.pid`. Then it repairs, drains the queue oldest first in rounds (at most 20), and
- * leaves what remains for the next hook. A failure is a result, never a throw.
+ * files before it creates `worker.pid`. Then it repairs, builds a new index generation if repair asks for one, drains
+ * the queue oldest first in rounds (at most 20), and leaves what remains for the next hook. A failure is a result,
+ * never a throw.
  */
-export async function runCaptureWorker(input: NodeJS.ProcessEnv, options: WorkerOptions = {}): Promise<Result<WorkerReport>> {
+export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOptions = {}): Promise<Result<WorkerReport>> {
+  const options: WorkerOptions = { ...given, indexer: given.indexer ?? createIndexer() };
   const copied = copyEnv(input);
   if (!copied.ok) return copied;
   const env = copied.value;

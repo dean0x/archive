@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -281,7 +281,7 @@ it('refuses a purge when any part is a link, a foreign mode or a plain file of a
   const before = snapshot(p.root);
   expect(purgeData(p)).toEqual(err('UNTRUSTED_FILE'));
   expect(snapshot(p.root)).toEqual(before);
-  rmSync(dataPath(p.root, NAMES.archiveDir, 'linked'));
+  unlinkSync(dataPath(p.root, NAMES.archiveDir, 'linked'));
   writeFileSync(dataPath(p.root, NAMES.archiveDir, 'wide.txt'), 'x', { mode: 0o600 });
   chmodSync(dataPath(p.root, NAMES.archiveDir, 'wide.txt'), 0o644);
   expect(purgeData(p)).toEqual(err('UNTRUSTED_FILE'));

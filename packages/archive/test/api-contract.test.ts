@@ -11,10 +11,12 @@ import {
 import { STATE_PATH, TOMBSTONES_PATH } from '../src/store/paths.js';
 
 const PUBLIC_API = [
-  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'guardPath', 'handlers',
+  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'forgetSessions', 'guardPath', 'handlers',
   'hookEntries', 'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'logHookError',
-  'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readEvents', 'recordHooks', 'removeAnchorSibling', 'resolveCitation',
-  'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'scanSecrets', 'settingsFile', 'uninstall', 'writeAnchorSibling',
+  'matchSessions', 'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readEvents', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
+  'rerunRedaction', 'resolveCitation',
+  'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'scanSecrets', 'searchRecall', 'settingsFile', 'showRecall',
+  'uninstall', 'writeAnchorSibling',
 ];
 
 const AT = '2026-12-14T00:00:00Z';
@@ -41,6 +43,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
     checkClaudeDir: [[proxy], 'BAD_INPUT'],
     currentCursor: [[proxy], 'NOT_ACTIVE'],
     doctor: [[proxy], 'NOT_ACTIVE'],
+    forgetSessions: [[p, proxy], 'BAD_INPUT'],
     guardPath: [[p, proxy, 'read'], 'BAD_INPUT'],
     hookEntries: [[proxy], 'BAD_INPUT'],
     install: [[proxy], 'NOT_ACTIVE'],
@@ -48,17 +51,23 @@ it('returns fixed errors for hostile input at every callable public entry point'
     listRecentSessions: [[p, proxy], 'BAD_INPUT'],
     listSessions: [[p, proxy], 'BAD_INPUT'],
     logHookError: [[p, proxy, NAMES.archiveDir], 'BAD_INPUT'],
+    matchSessions: [[p, proxy, 1_000], 'BAD_INPUT'],
     ownedHooks: [[proxy, proxy], 'NOT_ACTIVE'],
     preflightInit: [[proxy], 'BAD_INPUT'],
     readAnchorSibling: [[p, proxy], 'BAD_INPUT'],
     readEvents: [[p, sid(1), proxy], 'BAD_INPUT'],
     recordHooks: [[proxy, proxy], 'NOT_ACTIVE'],
+    reindexArchive: [[proxy], 'NOT_ACTIVE'],
     removeAnchorSibling: [[p, proxy], 'BAD_INPUT'],
+    rerunRedaction: [[p, proxy], 'BAD_INPUT'],
     resolveCitation: [[p, proxy], 'BAD_INPUT'],
     resolveHookProject: [[undefined, proxy], 'BAD_INPUT'],
     resolveProject: [[proxy], 'BAD_INPUT'],
     runCaptureWorker: [[proxy], 'BAD_INPUT'],
+    runMcpServer: [[p, proxy], 'BAD_INPUT'],
     scanSecrets: [[proxy], 'BAD_INPUT'],
+    searchRecall: [[p, proxy], 'BAD_INPUT'],
+    showRecall: [[p, proxy], 'BAD_INPUT'],
     uninstall: [[proxy], 'NOT_ACTIVE'],
     writeAnchorSibling: [[p, 'archive-fixture', proxy], 'BAD_INPUT'],
   } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'settingsFile'>, [unknown[], ErrorCode]>;

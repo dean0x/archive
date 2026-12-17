@@ -17,6 +17,8 @@ import { readState } from '../store/state.js';
 import { readSource } from '../store/sources.js';
 import { probeFts5 } from './fts5.js';
 import { hookCommand, isNearMatch, resolveHookParts } from './hook-command.js';
+import { mcpState } from './mcp-register.js';
+import type { McpState } from './mcp-register.js';
 import { checkRemovalFolders } from './purge.js';
 import { listHookCommands, readSettingsFile } from './settings-file.js';
 import { listTempFolders } from './temp-folders.js';
@@ -28,7 +30,7 @@ const LOW_CLEANUP_DAYS = 7;
 const AUTO_MEMORY_ENV = 'CLAUDE_CODE_DISABLE_AUTO_MEMORY';
 
 export interface DoctorOptions {
-  /** The environment to inspect. It defaults to the environment of this process. */
+  /** The environment to inspect, and the one that finds `claude`. It defaults to the environment of this process. */
   readonly env?: NodeJS.ProcessEnv;
   /** The node binary of the hooks, and the cli entry that runs. They default to this process. */
   readonly node?: string;
@@ -75,6 +77,11 @@ export interface DoctorReport {
     readonly foreign: readonly HookEvent[];
     readonly unresolvable: boolean;
   };
+  /**
+   * The recall registration (contract 9.6). `mcp` is the state of the entry in the local scope of Claude Code. The CLI
+   * is always present, and the MCP server only when the entry is ours, so `cliOnly` is true in every other state.
+   */
+  readonly recall: { readonly mcp: McpState; readonly cliOnly: boolean };
   readonly queue: { readonly backlog: number; readonly overflow: boolean };
   readonly cleanup: {
     /** Folders under the project root with the temp name of this tool. `init` removes the ones that pass its checks. */
@@ -144,6 +151,11 @@ function reportHooks(p: ProjectRef, node: string, entry: string | undefined): Do
     if (commands.some(command => isNearMatch(command, parts.value, event))) foreign.push(event);
   }
   return { missing, foreign, unresolvable: false };
+}
+
+function reportRecall(root: string, node: string, entry: string | undefined, env: NodeJS.ProcessEnv): DoctorReport['recall'] {
+  const mcp = mcpState(root, { node, entry }, { env });
+  return { mcp, cliOnly: mcp !== 'registered' };
 }
 
 /**
@@ -271,6 +283,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   if (!active.ok) return active;
   const env = options.env ?? process.env;
   const node = options.node ?? process.execPath;
+  const entry = 'entry' in options ? options.entry : process.argv[1];
   const state = readState(p);
   const generation = state.ok ? state.value.index_gen : null;
   const folder = scanArchiveFolder(
@@ -288,7 +301,8 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     untrusted: folder.untrusted,
     indexToRemove: folder.indexToRemove,
     settings: reportSettings(settingsFiles(p, env), env),
-    hooks: reportHooks(p, node, 'entry' in options ? options.entry : process.argv[1]),
+    hooks: reportHooks(p, node, entry),
+    recall: reportRecall(p.root, node, entry, env),
     queue,
     cleanup: reportCleanup(active.value),
     capture: {
