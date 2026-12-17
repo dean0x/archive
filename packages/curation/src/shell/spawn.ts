@@ -162,7 +162,7 @@ interface Resolved {
   readonly nameSuffix: () => string;
 }
 
-const realTimers: Timers = {
+export const realTimers: Timers = {
   set: (fn, ms) => {
     const handle = setTimeout(fn, ms);
     return () => clearTimeout(handle);
