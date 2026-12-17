@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { arch, platform, release } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +7,7 @@ import { NAMES } from '@internal/contract';
 import type { HookEvent, ProjectRef } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
+import { archiveErrorLog, internalLines } from '../../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../../tests/helpers/capture-batch.js';
 import { spawnWithStdin } from '../../../../tests/helpers/spawn.js';
 import { appendSourceFile, jsonl } from '../../../../tests/helpers/transcript.js';
@@ -37,9 +38,12 @@ const IDLE_STEPS = 500;
 const IDLE_LIMIT_MS = IDLE_STEPS * IDLE_STEP_MS;
 // `spawnWithStdin` kills a hook that runs longer than 5 s, so one run is at most this long.
 const HOOK_RUN_LIMIT_MS = 5_000;
+// The drain hooks that follow one hook that spent its handler budget (see `drainAfterOverrun`).
+const MAX_DRAINS = 3;
+const DRAIN_LIMIT_MS = MAX_DRAINS * (HOOK_RUN_LIMIT_MS + IDLE_LIMIT_MS) + IDLE_LIMIT_MS;
 // The worst case of a test that passes: every run takes its full limit. A run that goes over fails its own check first.
 const NOOP_TEST_TIMEOUT_MS = (WARM_RUNS + 1) * HOOK_RUN_LIMIT_MS;
-const SPAWN_TEST_TIMEOUT_MS = (WARM_RUNS + 1) * (IDLE_LIMIT_MS + HOOK_RUN_LIMIT_MS) + IDLE_LIMIT_MS;
+const SPAWN_TEST_TIMEOUT_MS = (WARM_RUNS + 1) * (IDLE_LIMIT_MS + HOOK_RUN_LIMIT_MS + DRAIN_LIMIT_MS) + IDLE_LIMIT_MS;
 
 const roots: string[] = [];
 afterEach(() => {
@@ -65,20 +69,24 @@ function p95(samples: readonly number[]): number {
   return sorted[Math.ceil(sorted.length * 0.95) - 1] ?? Number.POSITIVE_INFINITY;
 }
 
-function report(path: string, cold: number, warm: readonly number[], limit: number): void {
+function report(path: string, cold: number, warm: readonly number[], limit: number, overruns = 0): void {
   const sorted = [...warm].sort((left, right) => left - right);
   const median = sorted[Math.ceil(sorted.length * 0.5) - 1] ?? Number.POSITIVE_INFINITY;
   console.info(
     `Hook latency, ${path} path: cold=${cold.toFixed(1)} ms, ` +
     `p50=${median.toFixed(1)} ms, p95=${p95(warm).toFixed(1)} ms, max=${(sorted.at(-1) ?? 0).toFixed(1)} ms ` +
-    `(${warm.length} warm runs, p95 limit ${limit} ms, ${STRICT ? 'strict' : 'hang bound'}), ` +
+    `(${warm.length} warm runs, p95 limit ${limit} ms, ${STRICT ? 'strict' : 'hang bound'}, ` +
+    `${overruns} handler budget overruns), ` +
     `${platform()} ${release()} ${arch()}, node ${process.version}`,
   );
 }
 
 const workerPid = (root: string): string => join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.workerPid);
 const queueFolder = (root: string): string => join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.queueDir);
-const queuedItems = (root: string): number => (existsSync(queueFolder(root)) ? readdirSync(queueFolder(root)).length : 0);
+const queueNames = (root: string): string[] => (existsSync(queueFolder(root)) ? readdirSync(queueFolder(root)) : []);
+// A write that the handler budget cut leaves a temp name. The worker removes it only after one hour, and it is no work.
+const queuedItems = (root: string): number => queueNames(root).filter(name => !name.startsWith(NAMES.queueTempPrefix)).length;
+const queuedTemps = (root: string): number => queueNames(root).filter(name => name.startsWith(NAMES.queueTempPrefix)).length;
 
 /** The events that the archive holds for the session. A worker that has not stored its turn yet gives a lower count. */
 function storedEvents(p: ProjectRef): number {
@@ -86,13 +94,45 @@ function storedEvents(p: ProjectRef): number {
   return page.ok ? (page.value.sessions.find(header => header.session_id === SESSION)?.event_count ?? 0) : 0;
 }
 
-/** Wait until no worker runs and no item waits, at most `IDLE_STEPS` steps. A hook that finds no worker then spawns one. */
-async function waitForIdle(root: string): Promise<boolean> {
+const ERROR_LOG_SHOWN = 2_000;
+
+/** The state that a failed wait shows: the pid file, the queue and the end of the error log. */
+function busyState(root: string): string {
+  const errorLog = archiveErrorLog(root);
+  const log = existsSync(errorLog) ? readFileSync(errorLog, 'utf8').slice(-ERROR_LOG_SHOWN) : '(none)';
+  return `worker.pid=${existsSync(workerPid(root))} queued=${queuedItems(root)} temps=${queuedTemps(root)} errors.log=${log}`;
+}
+
+/**
+ * Wait until no worker runs and no item waits, at most `IDLE_STEPS` steps. A hook that finds no worker then spawns one.
+ * Gives 'idle', or the state at the limit.
+ */
+async function waitForIdle(root: string): Promise<string> {
   const idle = (): boolean => !existsSync(workerPid(root)) && queuedItems(root) === 0;
   for (let step = 0; step < IDLE_STEPS && !idle(); step += 1) {
     await new Promise(resolve => setTimeout(resolve, IDLE_STEP_MS));
   }
-  return idle();
+  return idle() ? 'idle' : busyState(root);
+}
+
+/** Run one hook on the spawn path. Gives its time, and true if its handler spent the time budget. */
+function sampledHook(root: string): { readonly elapsed: number; readonly overran: boolean } {
+  const before = internalLines(root);
+  const elapsed = hookRun(root, 'Stop', false);
+  return { elapsed, overran: internalLines(root) > before };
+}
+
+/**
+ * A hook whose handler spends its time budget (for example a slow `fsync` on a shared CI runner) gets `INTERNAL` and
+ * exits (contract 9.1a). It may exit before it spawns the worker, and a cut write leaves only a temp name. Its turn
+ * then waits for the next hook. Run that next hook outside the samples until one keeps its budget, at most
+ * `MAX_DRAINS` times, and wait for idle. The count of stored events at the end checks that every turn was stored.
+ */
+async function drainAfterOverrun(root: string): Promise<string> {
+  for (let drain = 0; drain < MAX_DRAINS; drain += 1) {
+    if (!sampledHook(root).overran) return waitForIdle(root);
+  }
+  return waitForIdle(root);
 }
 
 it(`exits the no-op hook path within ${NOOP_P95_LIMIT_MS} ms at p95 over ${WARM_RUNS} warm runs`, () => {
@@ -110,20 +150,28 @@ it(`exits the spawn hook path within ${SPAWN_P95_LIMIT_MS} ms at p95 over ${WARM
   const project = unwrap(checkActiveProject(root));
   const session = writeSession(root, SESSION, turn(root, 1));
   const samples: number[] = [];
+  let overruns = 0;
   // Each run starts when the last worker has gone, and a new turn is waiting in the source file. So each run queues one
   // item and spawns one worker, and that worker stores two new events.
   for (let run = 0; run <= WARM_RUNS; run += 1) {
-    expect(await waitForIdle(root)).toBe(true);
+    expect(await waitForIdle(root)).toBe('idle');
     if (run > 0) appendSourceFile(session, jsonl(turn(root, run + 1)));
-    samples.push(hookRun(root, 'Stop', false));
+    const { elapsed, overran } = sampledHook(root);
+    samples.push(elapsed);
+    if (overran) {
+      overruns += 1;
+      expect(await drainAfterOverrun(root)).toBe('idle');
+      continue;
+    }
     // A hook that took the no-op path leaves nothing. The worker may already have stored its turn when this check runs.
     const left = existsSync(workerPid(root)) || queuedItems(root) > 0 || storedEvents(project) === 2 * (run + 1);
     expect(left).toBe(true);
   }
-  // The last worker must also finish its item. Every run then stored its own turn, so each one spawned a worker.
-  expect(await waitForIdle(root)).toBe(true);
+  // The last worker must also finish its item. Every turn is then stored: by the worker of its own run, or after a
+  // handler budget overrun by the worker of a drain hook.
+  expect(await waitForIdle(root)).toBe('idle');
   expect(storedEvents(project)).toBe(2 * (WARM_RUNS + 1));
   const [cold = Number.POSITIVE_INFINITY, ...warm] = samples;
-  report('spawn', cold, warm, SPAWN_P95_LIMIT_MS);
+  report('spawn', cold, warm, SPAWN_P95_LIMIT_MS, overruns);
   expect(p95(warm)).toBeLessThanOrEqual(SPAWN_P95_LIMIT_MS);
 }, SPAWN_TEST_TIMEOUT_MS);

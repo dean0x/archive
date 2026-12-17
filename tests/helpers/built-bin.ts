@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
@@ -16,6 +18,37 @@ export function runBuiltHook(root: string, event: HookEvent, sessionId: string) 
   });
   if (run.kind === 'harness-error') throw run.error;
   return run;
+}
+
+/** The error log of the archive in a project. */
+export const archiveErrorLog = (root: string): string => join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.errorLog);
+
+/** The lines of the archive error log with the code `INTERNAL`. The cli logs one when a handler spends its time budget. */
+export function internalLines(root: string): number {
+  if (!existsSync(archiveErrorLog(root))) return 0;
+  return readFileSync(archiveErrorLog(root), 'utf8').split('\n').filter(line => line.includes('"code":"INTERNAL"')).length;
+}
+
+/** The hooks that `runBuiltHookKept` runs after the first one. */
+export const MAX_HOOK_REPEATS = 3;
+
+/**
+ * Run one hook, then run it again while its handler spends the time budget, at most `MAX_HOOK_REPEATS` times. A hook
+ * past its budget (for example a slow `fsync` on a shared CI runner) gets `INTERNAL` and exits, maybe before it
+ * spawns the worker, and its turn waits for the next hook (contract 9.1a, 9.1b). The repeat is that next hook. The
+ * worker can also log `INTERNAL`. Then the repeat is one more hook that finds no new turn. Gives the last run and the
+ * count of repeats.
+ */
+export function runBuiltHookKept(root: string, event: HookEvent, sessionId: string) {
+  let before = internalLines(root);
+  let run = runBuiltHook(root, event, sessionId);
+  let repeats = 0;
+  while (repeats < MAX_HOOK_REPEATS && internalLines(root) > before) {
+    repeats += 1;
+    before = internalLines(root);
+    run = runBuiltHook(root, event, sessionId);
+  }
+  return { run, repeats };
 }
 
 /** Run a command of the built bin in a folder, with no stdin and no flag that hides Node warnings. */
