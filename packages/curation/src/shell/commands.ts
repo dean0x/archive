@@ -39,6 +39,8 @@ export interface CommandOptions {
   readonly now?: () => number;
   /** The time budget of one command: the open of the store and every store step of the command share it. */
   readonly busyMs?: number;
+  /** The monotonic clock (milliseconds) of the time budget. The default is `performance.now`. */
+  readonly clock?: () => number;
 }
 
 export interface CommandDescriptor<Args, Report> {
@@ -55,12 +57,14 @@ interface CommandDeps {
   readonly stages: StagePort;
   readonly now: () => number;
   readonly busyMs: number;
+  readonly clock?: () => number;
 }
 
 function depsOf(options: CommandOptions = {}): CommandDeps {
   return {
     archive: options.archive ?? archive, stages: options.stages ?? noStages, now: options.now ?? Date.now,
     busyMs: options.busyMs ?? DEFAULT_BUSY_MS,
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
   };
 }
 

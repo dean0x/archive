@@ -26,6 +26,7 @@ import { settleDebt } from '../src/shell/store.js';
 import { registry } from '../../cli/src/registry.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import { sessionId } from './fixtures/real-archive.js';
+import { stoppedClock } from './fixtures/busy.js';
 
 useHomeTrap();
 
@@ -333,7 +334,7 @@ describe('curation error codes', () => {
     if (!created.ok) throw new Error(created.error.code);
     opened.push(created.value);
     const deps: PurgeDeps = {
-      archive, stages: noStages, now: () => T0 + 100, busyMs: 500, children: failClosedChildren, newToken: () => TOKEN,
+      archive, stages: noStages, now: () => T0 + 100, busyMs: 500, clock: stoppedClock, children: failClosedChildren, newToken: () => TOKEN,
     };
     return { project, store: created.value, deps };
   }
@@ -382,7 +383,7 @@ describe('curation error codes', () => {
 
   // TP-160
   it('returns only contract codes from the forget participant when the library fails with a curation code', () => {
-    const forget = createForgetParticipant({ newToken: () => TOKEN, now: () => T0 + 100, busyMs: 500 });
+    const forget = createForgetParticipant({ newToken: () => TOKEN, now: () => T0 + 100, busyMs: 500, clock: stoppedClock });
 
     // CURATION_LIMIT: more sessions than one forget can name.
     const limit = setup();
@@ -411,7 +412,7 @@ describe('curation error codes', () => {
     const db = new DatabaseSync(join(env.project.root, NAMES.dataDir, NAMES.curationDir, 'curation.db'));
     db.exec('CREATE TABLE foreign_table (id INTEGER)');
     db.close();
-    const forget = createForgetParticipant({ now: () => T0 + 100, busyMs: 500 });
+    const forget = createForgetParticipant({ now: () => T0 + 100, busyMs: 500, clock: stoppedClock });
 
     expect(internal(openStore(env.project.project, { deadline: { remainingMs: () => 2_000 } }))).toBe('CURATION_STORE_FOREIGN');
     expect(crossed(forget.prepare(env.project.project, [sessionId(1)]))).toBe('UNTRUSTED_FILE');
