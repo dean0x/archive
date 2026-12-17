@@ -119,6 +119,8 @@ export function install(p: ProjectRef, deps: InstallDeps): ShellResult<InstallOu
  * must exist and parse, and the file at its path must still be the recorded file: its own physical path, the
  * recorded device and inode, outside the project, with the owner and mode rules of install. A missing record is
  * `NOT_FOUND`; a malformed, copied, replaced or unsafe executable is `UNTRUSTED_FILE`; a project with no anchor is `NO_ANCHOR`.
+ * On some file systems a new file at the same path can take the device and inode of a file that was deleted. The check
+ * does not detect that case. The owner and mode rules still apply to the new file.
  */
 export function validateExecutable(p: ProjectRef, deps: RecordDeps): Result<InstallRecord> {
   const bytes = readRecord(p, deps);

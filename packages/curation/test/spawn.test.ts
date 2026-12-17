@@ -5,7 +5,7 @@ import fs, {
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok, parseSessionId } from '@internal/contract';
@@ -353,9 +353,10 @@ describe('the child environment', () => {
   // TP-48
   it('TP-48 gives the child only the allow list, the recursion guard and the two context switches', async () => {
     const r = rig({ mode: 'valid' });
+    const config = privateFolder('config-');
     const source = sourceEnv(r.tmp, {
       ANTHROPIC_API_KEY: 'synthetic-key', ANTHROPIC_AUTH_TOKEN: 'synthetic-token', ANTHROPIC_BASE_URL: 'http://127.0.0.1:1',
-      CLAUDE_CONFIG_DIR: '/synthetic/config', CLAUDE_CODE_USE_BEDROCK: '1', HTTPS_PROXY: 'http://127.0.0.1:2',
+      CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_USE_BEDROCK: '1', HTTPS_PROXY: 'http://127.0.0.1:2',
       CLAUDE_PROJECT_DIR: r.project.root, [NAMES.projectRootEnv]: r.project.root, SECRET_TOKEN: 'synthetic-secret',
       CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '0', [NAMES.internalEnv]: '0',
     });
@@ -363,8 +364,8 @@ describe('the child environment', () => {
     await finish(r, { env: () => source });
 
     expect(seen(r).env).toEqual({
-      PATH: source.PATH, HOME: source.HOME, USER: 'tester', LANG: 'C.UTF-8', TMPDIR: r.tmp, [NAMES.internalEnv]: '1',
-      CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+      PATH: source.PATH, HOME: source.HOME, USER: 'tester', LANG: 'C.UTF-8', TMPDIR: r.tmp, CLAUDE_CONFIG_DIR: config,
+      [NAMES.internalEnv]: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
     });
   });
 
@@ -381,7 +382,8 @@ describe('the child environment', () => {
   // TP-48 TP-136
   it('TP-48 TP-136 probes the version by argv in the folder of the file with the base environment and the guard', () => {
     const r = rig({ mode: 'valid', version: '2.1.7 (Claude Code)' });
-    const env = sourceEnv(r.tmp, { SECRET_TOKEN: 'synthetic-secret', ANTHROPIC_API_KEY: 'synthetic-key', CLAUDE_CONFIG_DIR: '/synthetic/config' });
+    const config = privateFolder('config-');
+    const env = sourceEnv(r.tmp, { SECRET_TOKEN: 'synthetic-secret', ANTHROPIC_API_KEY: 'synthetic-key', CLAUDE_CONFIG_DIR: config });
 
     const result = createVersionRunner({ archive, env: () => env })(r.project.project);
 
@@ -389,7 +391,9 @@ describe('the child environment', () => {
     const probe = withoutOsVariables(readJson<Dump>(r.dir, 'probe.json'));
     expect(probe?.argv).toEqual(['--version']);
     expect(probe?.cwd).toBe(r.dir);
-    expect(probe?.env).toEqual({ PATH: env.PATH, HOME: env.HOME, USER: 'tester', LANG: 'C.UTF-8', TMPDIR: r.tmp, [NAMES.internalEnv]: '1' });
+    expect(probe?.env).toEqual({
+      PATH: env.PATH, HOME: env.HOME, USER: 'tester', LANG: 'C.UTF-8', TMPDIR: r.tmp, CLAUDE_CONFIG_DIR: config, [NAMES.internalEnv]: '1',
+    });
   });
 
   // TP-136
@@ -397,6 +401,108 @@ describe('the child environment', () => {
     const r = rig({ mode: 'valid', version: 'fail' });
 
     expect(createVersionRunner({ archive, env: () => sourceEnv(r.tmp) })(r.project.project)).toEqual(err('IO_ERROR'));
+  });
+});
+
+describe('the search path of the child', () => {
+  /** A folder in the project that holds a file named like the command. It stays outside every safe path. */
+  function projectBin(r: Rig): string {
+    const bin = join(r.project.root, 'bin');
+    mkdirSync(bin);
+    return bin;
+  }
+
+  it('gives the child and the version probe a PATH with no project folder, no relative entry and no empty entry', async () => {
+    const r = rig({ mode: 'valid' });
+    const safe = sourceEnv(r.tmp).PATH;
+    const linked = join(privateFolder('links-'), 'bin');
+    symlinkSync(projectBin(r), linked);
+    const env = sourceEnv(r.tmp, { PATH: `${join(r.project.root, 'bin')}::bin:.:${linked}:${safe}` });
+
+    const probed = createVersionRunner({ archive, env: () => env })(r.project.project);
+    await finish(r, { env: () => env });
+
+    expect(probed.ok).toBe(true);
+    expect(withoutOsVariables(readJson<Dump>(r.dir, 'probe.json'))?.env.PATH).toBe(safe);
+    expect(seen(r).env.PATH).toBe(safe);
+  });
+
+  it('keeps the entries that are safe, in their order', async () => {
+    const r = rig({ mode: 'valid' });
+    const first = privateFolder('first-');
+    const env = sourceEnv(r.tmp, { PATH: `${first}:${projectBin(r)}:${NODE_DIR}:/usr/bin:/bin` });
+
+    await finish(r, { env: () => env });
+
+    expect(seen(r).env.PATH).toBe(`${first}:${NODE_DIR}:/usr/bin:/bin`);
+  });
+
+  const emptyCases: [string, (r: Rig) => string | undefined][] = [
+    ['only a project folder', r => projectBin(r)],
+    ['only a relative and an empty entry', () => 'bin::.'],
+    ['a folder that does not exist', r => join(r.tmp, 'missing')],
+    ['an empty value', () => ''],
+    ['no value', () => undefined],
+  ];
+
+  it.each(emptyCases)('refuses the probe and the call before any start when the PATH holds %s', async (_title, make) => {
+    const r = rig({ mode: 'valid' });
+    const value = make(r);
+    const env = (): EnvMap => ({ ...sourceEnv(r.tmp), PATH: value });
+    const spawned = vi.fn<NonNullable<CuratorDeps['spawn']>>();
+
+    expect(codeOf(createVersionRunner({ archive, env })(r.project.project))).toBe('UNTRUSTED_FILE');
+    expect(codeOf(await finish(r, { env }))).toBe('UNTRUSTED_FILE');
+    expect(codeOf(await finish(r, { env, version: () => ok('2.1.300 (Claude Code)\n'), spawn: spawned }))).toBe('UNTRUSTED_FILE');
+
+    expect(spawned).not.toHaveBeenCalled();
+    expect(ran(r, 'probe.json') || ran(r, 'dump.json')).toBe(false);
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+});
+
+describe('the config folder of the child', () => {
+  const leftOut: [string, (r: Rig) => string][] = [
+    ['a relative folder', () => 'config'],
+    ['a folder with a parent part', () => { const dir = privateFolder('config-'); return `${dir}/../${basename(dir)}`; }],
+    ['a folder with a trailing slash', () => `${privateFolder('config-')}/`],
+    ['a folder that does not exist', r => join(r.tmp, 'missing')],
+    ['a folder in the project', r => { const dir = join(r.project.root, 'config'); mkdirSync(dir); return dir; }],
+    ['a link to a folder in the project', r => {
+      const dir = join(r.project.root, 'config');
+      mkdirSync(dir);
+      const link = join(privateFolder('links-'), 'config');
+      symlinkSync(dir, link);
+      return link;
+    }],
+    ['an empty value', () => ''],
+  ];
+
+  it('passes a folder outside the project to the child and the probe as its physical path', async () => {
+    const r = rig({ mode: 'valid' });
+    const config = privateFolder('config-');
+    const link = join(privateFolder('links-'), 'config');
+    symlinkSync(config, link);
+    const env = sourceEnv(r.tmp, { CLAUDE_CONFIG_DIR: link });
+
+    createVersionRunner({ archive, env: () => env })(r.project.project);
+    await finish(r, { env: () => env });
+
+    expect(withoutOsVariables(readJson<Dump>(r.dir, 'probe.json'))?.env.CLAUDE_CONFIG_DIR).toBe(config);
+    expect(seen(r).env.CLAUDE_CONFIG_DIR).toBe(config);
+  });
+
+  it.each(leftOut)('leaves out %s and still runs', async (_title, make) => {
+    const r = rig({ mode: 'valid' });
+    const env = sourceEnv(r.tmp, { CLAUDE_CONFIG_DIR: make(r) });
+
+    const probed = createVersionRunner({ archive, env: () => env })(r.project.project);
+    const result = await finish(r, { env: () => env });
+
+    expect(probed.ok).toBe(true);
+    expect(result).toEqual({ ok: true, value: [] });
+    expect(withoutOsVariables(readJson<Dump>(r.dir, 'probe.json'))?.env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
+    expect(seen(r).env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
   });
 });
 
@@ -697,16 +803,21 @@ describe('the trusted executable', () => {
   // TP-56
   describe('TP-56 refuses model work for an unsupported or unreadable version', () => {
     it.each([
-      ['2.1.285 (Claude Code)', 'CURATION_VERSION'],
-      ['1.0.0', 'CURATION_VERSION'],
-      ['hello world', 'CURATION_VERSION'],
-      ['2.1.300; run', 'CURATION_VERSION'],
-      ['fail', 'IO_ERROR'],
-    ])('a version text of %s is %s', async (version, code) => {
+      { title: '2.1.285 (Claude Code)', version: '2.1.285 (Claude Code)', code: 'CURATION_VERSION' },
+      { title: '1.0.0', version: '1.0.0', code: 'CURATION_VERSION' },
+      { title: 'hello world', version: 'hello world', code: 'CURATION_VERSION' },
+      { title: '2.1.300; run', version: '2.1.300; run', code: 'CURATION_VERSION' },
+      { title: 'fail', version: 'fail', code: 'IO_ERROR' },
+      { title: 'a version number and 5,000 more characters', version: `2.1.300 ${'x'.repeat(5_000)}`, code: 'IO_ERROR' },
+      { title: 'a probe that does not end', version: 'hang', code: 'IO_ERROR' },
+    ])('a version text of $title is $code', async ({ version, code }) => {
       const r = rig({ mode: 'valid', version });
+      const started = Date.now();
 
       expect(codeOf(await finish(r))).toBe(code);
 
+      // The fake probe waits 20 seconds: only the time limit of the probe can end it. This is a hang limit, not a tight bound.
+      expect(Date.now() - started).toBeLessThan(15_000);
       expect(ran(r, 'probe.json')).toBe(true);
       expect(ran(r, 'dump.json')).toBe(false);
       expect(readdirSync(r.tmp)).toEqual([]);

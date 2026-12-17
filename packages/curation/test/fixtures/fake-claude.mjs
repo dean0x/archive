@@ -4,7 +4,8 @@
 // the mode, so no environment variable is needed: the child environment drops them.
 //
 // mode.json: { "mode": <name>, "version": <text>, "reply": <text>, "target": <path> }
-// `claude --version` prints `version` and writes `probe.json`. Any other call writes `dump.json` first, then acts.
+// `claude --version` prints `version` and writes `probe.json`. The version `fail` exits with a failure code and the
+// version `hang` stays alive until a signal ends it. Any other call writes `dump.json` first, then acts.
 import { mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,6 +28,7 @@ function hang() {
 function probe() {
   writeFileSync(join(here, 'probe.json'), JSON.stringify(facts));
   if (config.version === 'fail') process.exit(3);
+  if (config.version === 'hang') return hang();
   process.stdout.write(`${config.version ?? '2.1.300 (Claude Code)'}\n`, () => process.exit(0));
 }
 

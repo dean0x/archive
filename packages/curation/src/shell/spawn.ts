@@ -13,6 +13,7 @@ import type { CuratorDelta } from '../core/schema.js';
 import { createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
 import type { FileIdentity } from './fsguard.js';
 import { randomSuffix } from './guarded-file.js';
+import { safeConfigDirectory, safeSearchPath } from './executable.js';
 import { validateExecutable } from './install.js';
 import type { EnvMap } from './install.js';
 import type { ArchivePort } from './ports.js';
@@ -33,8 +34,11 @@ const FOLDER_PREFIX = 'curation-';
 /** The temp root when `TMPDIR` is unset or empty, as on many Linux systems. */
 const DEFAULT_TEMP_ROOT = '/tmp';
 const SUFFIX = /^[A-Za-z0-9]{1,64}$/u;
-/** The variables that any `claude` child may see. It never gets a credential, a token or an endpoint. */
-const BASE_ENV_KEYS = ['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR'] as const;
+/**
+ * The variables that any `claude` child may see, copied as they are. It never gets a credential, a token or an
+ * endpoint. `PATH` and the config folder are checked first and are added by `baseEnv`.
+ */
+const BASE_ENV_KEYS = ['HOME', 'USER', 'LANG', 'TMPDIR'] as const;
 /** The two switches that keep instruction files and automatic memory out of the model call. */
 const CONTEXT_OFF: Readonly<Record<string, string>> = Object.freeze({
   CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
@@ -62,14 +66,23 @@ export const CURATOR_ARGV: readonly string[] = Object.freeze([
   '--output-format', 'json',
 ]);
 
-function baseEnv(source: EnvMap): Record<string, string> {
-  const env: Record<string, string> = {};
+/**
+ * The environment of a `claude` child. `PATH` keeps only the safe folders of the source (absolute, resolved, outside
+ * the project), and the call is refused when none is left, so no child searches its working folder. The config folder
+ * passes as its physical path when it is safe, and stays out when it is not.
+ */
+function baseEnv(p: ProjectRef, source: EnvMap): Result<Record<string, string>> {
+  const searchPath = safeSearchPath(p, source.PATH);
+  if (!searchPath.ok) return searchPath;
+  const env: Record<string, string> = { PATH: searchPath.value };
   for (const key of BASE_ENV_KEYS) {
     const value = source[key];
     if (typeof value === 'string' && value !== '' && !value.includes('\0')) env[key] = value;
   }
+  const config = safeConfigDirectory(p, source[NAMES.claudeConfigDirEnv]);
+  if (config !== undefined) env[NAMES.claudeConfigDirEnv] = config;
   env[NAMES.internalEnv] = '1';
-  return env;
+  return ok(env);
 }
 
 // ---- the version probe ----
@@ -79,23 +92,25 @@ export type VersionRunner = (p: ProjectRef) => Result<string>;
 
 export interface VersionDeps {
   readonly archive: Pick<ArchivePort, 'readAnchorSibling'>;
-  /** Only the five allowed variables are read from it. */
+  /** Only the variables of the base environment are read from it. */
   readonly env: () => EnvMap;
 }
 
 /**
  * The default version runner. It runs the trusted-record check first, then starts the recorded file by argv with no
  * shell, in the folder of the file (outside the project), with a short timeout, a small output cap and the base
- * environment plus the recursion guard.
+ * environment plus the recursion guard. A search path with no safe folder refuses the probe before any start.
  */
 export function createVersionRunner(deps: VersionDeps): VersionRunner {
   return p => {
     const trusted = validateExecutable(p, deps);
     if (!trusted.ok) return trusted;
     const { path } = trusted.value;
+    const env = baseEnv(p, deps.env());
+    if (!env.ok) return env;
     try {
       const stdout = execFileSync(path, ['--version'], {
-        cwd: dirname(path), env: baseEnv(deps.env()), shell: false, timeout: PROBE_TIMEOUT_MS,
+        cwd: dirname(path), env: env.value, shell: false, timeout: PROBE_TIMEOUT_MS,
         killSignal: 'SIGKILL', maxBuffer: PROBE_MAX_OUTPUT, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8',
       });
       return ok(stdout);
@@ -209,9 +224,9 @@ interface Started {
   readonly folder: Folder;
 }
 
-function launch(path: string, folder: Folder, source: EnvMap, deps: Resolved): ShellResult<ChildLike> {
+function launch(path: string, folder: Folder, base: Readonly<Record<string, string>>, deps: Resolved): ShellResult<ChildLike> {
   try {
-    const env = { ...baseEnv(source), TMPDIR: folder.root, ...CONTEXT_OFF };
+    const env = { ...base, TMPDIR: folder.root, ...CONTEXT_OFF };
     return ok(deps.spawn(path, CURATOR_ARGV, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] }));
   } catch {
     return err('IO_ERROR');
@@ -220,7 +235,8 @@ function launch(path: string, folder: Folder, source: EnvMap, deps: Resolved): S
 
 /**
  * Everything that must hold before the child starts. The version probe checks the trusted record first, and the
- * record is checked again right before the launch. The folder and the child start under umask 077.
+ * record is checked again right before the launch. A search path with no safe folder refuses before the working
+ * folder exists. The folder and the child start under umask 077.
  */
 function start(request: CuratorRequest, deps: Resolved): ShellResult<Started> {
   const { runMs, killMs } = deps.limits;
@@ -233,10 +249,12 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started> {
   const trusted = validateExecutable(request.p, deps);
   if (!trusted.ok) return trusted;
   const source = deps.env();
+  const base = baseEnv(request.p, source);
+  if (!base.ok) return base;
   return withUmask(PRIVATE_UMASK, () => {
     const folder = openFolder(request.p, source, deps);
     if (!folder.ok) return folder;
-    const child = launch(trusted.value.path, folder.value, source, deps);
+    const child = launch(trusted.value.path, folder.value, base.value, deps);
     if (child.ok) return ok({ child: child.value, folder: folder.value });
     removeWorkFolder(folder.value.path, folder.value.identity);
     return child;

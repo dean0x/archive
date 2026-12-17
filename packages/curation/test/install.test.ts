@@ -229,7 +229,6 @@ describe('install', () => {
     }
 
     it.each([
-      ['a file inside the project', (env: Env) => inProject(env).dir],
       ['a link to a file inside the project', (env: Env) => {
         const target = inProject(env);
         const links = realpathSync(mkdtempSync(join(homedir(), 'links-')));
@@ -286,6 +285,45 @@ describe('install', () => {
       expect(codeOf(install(env.project, depsFor('x', { env: () => ({}) })))).toBe('NOT_FOUND');
       expect(existsSync(env.curationDir)).toBe(false);
       expect(existsSync(env.recordPath)).toBe(false);
+    });
+
+    // A folder of the project is never searched, so a file or a link in it is never recorded.
+    describe('skips a search path entry that lies in the project', () => {
+      const entries: [string, (env: Env) => string][] = [
+        ['a folder in the project that holds a file', env => inProject(env).dir],
+        ['a folder in the project that holds a link to a file outside', env => {
+          const dir = join(env.root, 'bin');
+          mkdirSync(dir, { mode: 0o755 });
+          symlinkSync(tool().path, join(dir, 'claude'));
+          return dir;
+        }],
+        ['a link to a folder in the project', env => {
+          const links = realpathSync(mkdtempSync(join(homedir(), 'links-')));
+          const link = join(links, 'bin');
+          symlinkSync(inProject(env).dir, link);
+          return link;
+        }],
+      ];
+
+      it.each(entries)('finds no file when the only entry is %s', (_title, arrange) => {
+        const env = setup();
+        const dir = arrange(env);
+
+        expect(codeOf(install(env.project, depsFor(dir)))).toBe('NOT_FOUND');
+
+        expect(existsSync(env.curationDir)).toBe(false);
+        expect(existsSync(env.recordPath)).toBe(false);
+      });
+
+      it.each(entries)('records the next entry that is safe when the first entry is %s', (_title, arrange) => {
+        const env = setup();
+        const first = arrange(env);
+        const second = tool();
+
+        good(install(env.project, depsFor(`${first}:${second.dir}`)));
+
+        expect(recordOf(env).path).toBe(second.path);
+      });
     });
 
     it('leaves an existing store and record as they are when the executable is refused', () => {
@@ -484,7 +522,8 @@ describe('validateExecutable', () => {
   it('TP-54 refuses a copy of the file at the same path, a file moved in its place and a removed file', () => {
     const { env, claude, deps } = installed();
     const copy = readFileSync(claude.path);
-    rmSync(claude.path);
+    // The recorded file moves aside and stays there: its inode is in use for the whole test, so no new file can take it.
+    renameSync(claude.path, join(claude.dir, 'recorded'));
     expect(codeOf(validateExecutable(env.project, deps))).toBe('NOT_FOUND');
 
     writeFileSync(claude.path, copy);
