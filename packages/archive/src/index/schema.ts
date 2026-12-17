@@ -12,7 +12,9 @@ const VERSION_KEY = 'schema_version';
 // The full text table reads its text from `events` (external content). A row leaves it only through the FTS5
 // `delete` command with the stored text, so the writer keeps both tables in step inside one transaction. The
 // `secure-delete` option makes that command remove the words of the row from the index segments at once, in the same
-// transaction, so a deleted row leaves no word behind and no later merge is needed (SQLite 3.42.0 or later).
+// transaction (SQLite 3.42.0 or later). No path deletes rows in place: a removed session leaves through a new
+// generation, because old copies of moved rows stay in the free space of live pages. The option stays, so the
+// schema version does not change.
 const STATEMENTS: readonly string[] = [
   'CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID',
   `CREATE TABLE sessions (

@@ -12,8 +12,7 @@ import { appendFixtureTombstone, sessionFixture, writeFixtureHeader } from '../.
 import { Deadline } from '../src/deadline.js';
 import { inspectPrivate } from '../src/fsx.js';
 import { archivePath } from '../src/guards.js';
-import { openCurrentIndex } from '../src/index/db.js';
-import { createIndexer, deleteSessionRows } from '../src/index/writer.js';
+import { createIndexer } from '../src/index/writer.js';
 import { checkActiveProject } from '../src/project.js';
 import { openDatabase } from '../src/sqlite.js';
 import { findHeader } from '../src/store/headers.js';
@@ -193,88 +192,19 @@ const tombstone = (n: number, session: typeof SESSION, reason: Tombstone['reason
   n, session_id: session, deleted_at: '2026-12-14T00:00:00Z', reason,
 }));
 
-it('removes the rows of a session that a retention tombstone names, with no word of it left in the file', () => {
-  capture(batchOf(SESSION, ['unique-pi-word one', 'shared text']), { indexer });
-  capture(batchOf(OTHER_SESSION, ['unique-rho-word two', 'shared text']), { indexer });
-  tombstone(1, SESSION, 'retention');
-
-  expect(unwrap(indexer.removeSessions(p, [SESSION], deadline()))).toEqual({ complete: true });
-
-  expect(query('SELECT session_id FROM sessions')).toEqual([{ session_id: OTHER_SESSION }]);
-  expect(query('SELECT session_id FROM events GROUP BY session_id')).toEqual([{ session_id: OTHER_SESSION }]);
-  expect(hits('shared')).toBe(1);
-  expect(readFileSync(indexFile()).includes('pi-word')).toBe(false);
-  expect(readFileSync(indexFile()).includes('rho-word')).toBe(true);
-  const db = new DatabaseSync(indexFile());
-  try {
-    expect(() => db.exec("INSERT INTO events_fts(events_fts, rank) VALUES('integrity-check', 1)")).not.toThrow();
-  } finally {
-    db.close();
-  }
-});
-
 it('sets the secure-delete option of the full text table when it makes the index', () => {
   capture(batchOf(SESSION, ['mark one']), { indexer });
   expect(query('SELECT v FROM events_fts_config WHERE k = ?', 'secure-delete')).toEqual([{ v: 1 }]);
 });
 
-/** One session of 1,500 events: 1,000 of `alphamark`, which one delete batch takes, then 500 of `omegamark`. */
-function captureTwoBatches(): void {
-  capture(batchOf(SESSION, Array.from({ length: 1_000 }, (_, i) => `alphamark ${i}`)), { indexer });
-  capture(batchOf(SESSION, Array.from({ length: 500 }, (_, i) => `omegamark ${i}`), 1_000), { indexer });
-}
-
-/** True if the word is in a data page or a term of the full text table. The content table is not read. */
-const indexHolds = (word: string): boolean => [
-  ...query<{ part: Uint8Array }>('SELECT block AS part FROM events_fts_data'),
-  ...query<{ part: Uint8Array }>('SELECT term AS part FROM events_fts_idx'),
-].some(row => Buffer.from(row.part).includes(word));
-
-it('leaves no word of a deleted batch in the full text index once that batch commits, with no merge after it', () => {
-  captureTwoBatches();
-  const opened = unwrap(openCurrentIndex(p, { create: false }));
-  try {
-    // The first clock reading starts the deadline. The next one, after the first batch, is past the end.
-    const readings = [0, 5_000];
-    const stopped = unwrap(deleteSessionRows(opened.db, SESSION, deadline(2_000, () => readings.shift() ?? 5_000)));
-    expect(stopped).toEqual({ complete: false });
-  } finally {
-    opened.db.close();
-  }
-
-  expect(indexHolds('alphamark')).toBe(false);
-  expect(indexHolds('omegamark')).toBe(true);
-  expect(query('SELECT count(*) AS n FROM events')).toEqual([{ n: 500 }]);
-  expect(hits('omegamark')).toBe(500);
-});
-
-it('keeps the rows of a batch that fails, and the next run deletes them with their words', () => {
-  captureTwoBatches();
-  tombstone(1, SESSION, 'retention');
-  const trap = new DatabaseSync(indexFile());
-  trap.exec("CREATE TRIGGER stop_delete BEFORE DELETE ON events WHEN old.seq = 1200 BEGIN SELECT RAISE(ABORT, 'stop'); END");
-  trap.close();
-
-  expect(indexer.removeSessions(p, [SESSION], deadline())).toEqual(err('IO_ERROR'));
-  expect(query('SELECT count(*) AS n FROM events')).toEqual([{ n: 500 }]);
-  expect(hits('omegamark')).toBe(500);
-  expect(indexHolds('alphamark')).toBe(false);
-
-  const free = new DatabaseSync(indexFile());
-  free.exec('DROP TRIGGER stop_delete');
-  free.close();
-  expect(unwrap(indexer.removeSessions(p, [SESSION], deadline()))).toEqual({ complete: true });
-  expect(query('SELECT count(*) AS n FROM events')).toEqual([{ n: 0 }]);
-  expect(query('SELECT count(*) AS n FROM sessions')).toEqual([{ n: 0 }]);
-  expect(indexHolds('omegamark')).toBe(false);
-});
-
-it('leaves the rows of a forgotten session for a rebuild and asks for one', () => {
+it.each(['forget', 'retention'] as const)('leaves the rows of a session with a %s tombstone for a rebuild and asks for one', reason => {
   capture(batchOf(SESSION, ['sigma']), { indexer });
-  tombstone(1, SESSION, 'forget');
+  capture(batchOf(OTHER_SESSION, ['tau']), { indexer });
+  tombstone(1, SESSION, reason);
 
   expect(unwrap(indexer.removeSessions(p, [SESSION], deadline()))).toEqual({ complete: true, rebuild: true });
   expect(hits('sigma')).toBe(1);
+  expect(hits('tau')).toBe(1);
 });
 
 it('finds nothing to remove when no index file exists or the session has no rows', () => {

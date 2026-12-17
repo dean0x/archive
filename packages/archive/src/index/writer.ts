@@ -3,7 +3,6 @@ import type { ArchiveEvent, ProjectRef, Result, SessionHeader } from '@internal/
 import type { Deadline } from '../deadline.js';
 import { readTail, scanEventsFile } from '../store/jsonl.js';
 import { pathsForHeader } from '../store/paths.js';
-import { readTombstones } from '../store/tombstones.js';
 import type { IndexStep, Indexer } from '../store/writer.js';
 import { openCurrentIndex } from './db.js';
 import type { CurrentIndex, Database, Statement } from './db.js';
@@ -156,59 +155,6 @@ function hasRows(db: Database, sessionId: string): Result<boolean> {
   return row.ok ? ok(row.value?.['found'] === 1) : row;
 }
 
-function countRows(db: Database, sessionId: string): Result<number> {
-  const statement = db.prepare('SELECT count(*) AS n FROM events WHERE session_id = ?');
-  if (!statement.ok) return statement;
-  const row = statement.value.get(sessionId);
-  if (!row.ok) return row;
-  const count = row.value?.['n'];
-  return typeof count === 'number' ? ok(count) : err('IO_ERROR');
-}
-
-/**
- * Delete the rows of one session in the current generation (retention). Each batch of at most 1,000 rows leaves the
- * full text table by the FTS5 `delete` command with its stored text, then the content row goes, with secure delete on,
- * so the freed pages hold no text. The secure-delete option of the full text table removes the words of each batch from
- * the index segments in the same transaction. A batch that fails rolls back with its rows, so the next run deletes
- * it again. The deadline is checked between batches.
- */
-export function deleteSessionRows(db: Database, sessionId: string, deadline: Deadline): Result<{ readonly complete: boolean }> {
-  const secure = db.exec('PRAGMA secure_delete = ON');
-  if (!secure.ok) return secure;
-  const total = countRows(db, sessionId);
-  if (!total.ok) return total;
-  const select = db.prepare('SELECT id, text FROM events WHERE session_id = ? ORDER BY id LIMIT ?');
-  if (!select.ok) return select;
-  const drop = db.prepare("INSERT INTO events_fts (events_fts, rowid, text) VALUES ('delete', ?, ?)");
-  if (!drop.ok) return drop;
-  const remove = db.prepare('DELETE FROM events WHERE id = ?');
-  if (!remove.ok) return remove;
-  // The row count bounds the rounds.
-  const rounds = Math.ceil(total.value / MAX_TX_ROWS);
-  for (let round = 0; round < rounds; round += 1) {
-    const rows = select.value.all(sessionId, MAX_TX_ROWS);
-    if (!rows.ok) return rows;
-    const done = db.transaction('write', () => {
-      for (const row of rows.value) {
-        const dropped = drop.value.run(row['id'] ?? null, row['text'] ?? null);
-        if (!dropped.ok) return dropped;
-        const removed = remove.value.run(row['id'] ?? null);
-        if (!removed.ok) return removed;
-      }
-      return ok(undefined);
-    });
-    if (!done.ok) return done;
-    if (round + 1 === rounds) break;
-    const expired = deadline.expired();
-    if (!expired.ok) return expired;
-    if (expired.value) return ok({ complete: false });
-  }
-  const session = db.prepare('DELETE FROM sessions WHERE session_id = ?');
-  if (!session.ok) return session;
-  const gone = db.transaction('write', () => session.value.run(sessionId));
-  return gone.ok ? ok({ complete: true }) : gone;
-}
-
 function withIndex<T>(opened: Result<CurrentIndex>, use: (db: Database, state: SchemaState) => Result<T>): Result<T> {
   if (!opened.ok) return opened;
   const { db, state } = opened.value;
@@ -222,25 +168,20 @@ function withIndex<T>(opened: Result<CurrentIndex>, use: (db: Database, state: S
   return result.ok && !closed.ok ? closed : result;
 }
 
-function removeRows(db: Database, state: SchemaState, ids: readonly string[], retained: ReadonlySet<string>, deadline: Deadline): Result<IndexStep> {
+/**
+ * A tombstoned session (forget or retention) leaves no byte in any generation, so its rows are never deleted in place:
+ * SQLite keeps old copies of moved cells in the free space of live pages, and no pragma clears them. Only a new
+ * generation, built from the record, gives that. An index of another schema version is replaced as a whole too.
+ */
+function removeRows(db: Database, state: SchemaState, ids: readonly string[]): Result<IndexStep> {
   if (state === 'empty') return ok({ complete: true });
-  // An index of another schema version is replaced as a whole, with no row of a tombstoned session in the new one.
   if (state === 'stale') return ok({ complete: true, rebuild: true });
-  let rebuild = false;
   for (const id of ids) {
     const found = hasRows(db, id);
     if (!found.ok) return found;
-    if (!found.value) continue;
-    // A forgotten session leaves no word in any generation: only a new generation gives that.
-    if (!retained.has(id)) {
-      rebuild = true;
-      continue;
-    }
-    const gone = deleteSessionRows(db, id, deadline);
-    if (!gone.ok) return gone;
-    if (!gone.value.complete) return ok(rebuild ? { complete: false, rebuild } : { complete: false });
+    if (found.value) return ok({ complete: true, rebuild: true });
   }
-  return ok(rebuild ? { complete: true, rebuild } : { complete: true });
+  return ok({ complete: true });
 }
 
 export interface IndexerOptions {
@@ -262,14 +203,11 @@ export function createIndexer(options: IndexerOptions = {}): Indexer {
         state === 'current' ? indexRange(p, db, header, deadline) : ok({ complete: false, rebuild: true })
       ));
     },
-    removeSessions: (p, sessionIds, deadline) => {
+    removeSessions: (p, sessionIds) => {
       if (sessionIds.length === 0) return ok({ complete: true });
-      const tombstones = readTombstones(p);
-      if (!tombstones.ok) return tombstones;
-      const retained = new Set<string>(tombstones.value.filter(item => item.reason === 'retention').map(item => item.session_id));
       const opened = openCurrentIndex(p, { create: false, ...wait });
       if (!opened.ok && opened.error.code === 'NOT_FOUND') return ok({ complete: true });
-      return withIndex(opened, (db, state) => removeRows(db, state, sessionIds, retained, deadline));
+      return withIndex(opened, (db, state) => removeRows(db, state, sessionIds));
     },
   };
 }
