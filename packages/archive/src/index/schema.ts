@@ -2,15 +2,17 @@ import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import type { Database } from './db.js';
 
-/** A change of the tables below raises this number. An index of another version is replaced, never changed. */
-export const SCHEMA_VERSION = 1;
+/** A change of the tables or options below raises this number. An index of another version is replaced, never changed. */
+export const SCHEMA_VERSION = 2;
 
 export type SchemaState = 'empty' | 'current' | 'stale';
 
 const VERSION_KEY = 'schema_version';
 
 // The full text table reads its text from `events` (external content). A row leaves it only through the FTS5
-// `delete` command with the stored text, so the writer keeps both tables in step inside one transaction.
+// `delete` command with the stored text, so the writer keeps both tables in step inside one transaction. The
+// `secure-delete` option makes that command remove the words of the row from the index segments at once, in the same
+// transaction, so a deleted row leaves no word behind and no later merge is needed (SQLite 3.42.0 or later).
 const STATEMENTS: readonly string[] = [
   'CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID',
   `CREATE TABLE sessions (
@@ -25,6 +27,7 @@ const STATEMENTS: readonly string[] = [
   `CREATE VIRTUAL TABLE events_fts USING fts5(
     text, content = 'events', content_rowid = 'id', tokenize = 'unicode61 remove_diacritics 2'
   )`,
+  "INSERT INTO events_fts (events_fts, rank) VALUES ('secure-delete', 1)",
 ];
 
 /** Create the tables in an empty database, in one transaction. */

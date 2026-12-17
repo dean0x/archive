@@ -168,7 +168,9 @@ function countRows(db: Database, sessionId: string): Result<number> {
 /**
  * Delete the rows of one session in the current generation (retention). Each batch of at most 1,000 rows leaves the
  * full text table by the FTS5 `delete` command with its stored text, then the content row goes, with secure delete on,
- * so the freed pages hold no text. The deadline is checked between batches.
+ * so the freed pages hold no text. The secure-delete option of the full text table removes the words of each batch from
+ * the index segments in the same transaction. A batch that fails rolls back with its rows, so the next run deletes
+ * it again. The deadline is checked between batches.
  */
 export function deleteSessionRows(db: Database, sessionId: string, deadline: Deadline): Result<{ readonly complete: boolean }> {
   const secure = db.exec('PRAGMA secure_delete = ON');
@@ -225,7 +227,6 @@ function removeRows(db: Database, state: SchemaState, ids: readonly string[], re
   // An index of another schema version is replaced as a whole, with no row of a tombstoned session in the new one.
   if (state === 'stale') return ok({ complete: true, rebuild: true });
   let rebuild = false;
-  let deleted = false;
   for (const id of ids) {
     const found = hasRows(db, id);
     if (!found.ok) return found;
@@ -237,12 +238,7 @@ function removeRows(db: Database, state: SchemaState, ids: readonly string[], re
     }
     const gone = deleteSessionRows(db, id, deadline);
     if (!gone.ok) return gone;
-    deleted = true;
     if (!gone.value.complete) return ok(rebuild ? { complete: false, rebuild } : { complete: false });
-  }
-  if (deleted) {
-    const merged = db.exec("INSERT INTO events_fts (events_fts) VALUES ('optimize')");
-    if (!merged.ok) return merged;
   }
   return ok(rebuild ? { complete: true, rebuild } : { complete: true });
 }
