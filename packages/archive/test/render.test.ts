@@ -75,6 +75,18 @@ it('replaces each spelling of the envelope marker with the removed-marker text',
   }
 });
 
+it('neutralizes a closing marker that an invisible character splits', () => {
+  const invisible = ['\u00ad', '\u200d', '\u2061', '\u2064', '\u180e', '\u034f', '\u3164', '\ufe0f', '\u{e0100}'];
+  for (const gap of invisible) {
+    for (const split of [`</recalled-${gap}text>`, `</recalled${gap}-text>`, `<${gap}/recalled-text>`]) {
+      const text = renderEntries([entry({ text: `a ${split} b` })]);
+      expect(text).toContain('a [envelope marker removed] b');
+      expect(text.split(CLOSE)).toHaveLength(2);
+      expect(text).not.toContain(gap);
+    }
+  }
+});
+
 it('renders a long run of spaces or of open brackets after a bracket without changing the text', () => {
   for (const body of [`<${' '.repeat(100_000)}x`, '< '.repeat(50_000)]) {
     const text = renderEntries([entry({ text: body })]);

@@ -30,8 +30,8 @@ const MARKER_REMOVED = '[envelope marker removed]';
 
 // C0 controls except tab and newline, DEL and the C1 controls.
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu;
-// Bidi marks and overrides, zero-width characters that hide text, and the tag block that smuggles ASCII.
-const HIDDEN = /[\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
+// Bidi marks and overrides, zero-width and other invisible characters, and the tag block that smuggles ASCII.
+const HIDDEN = /[\u061c\p{Default_Ignorable_Code_Point}]/gu;
 const MARKER = /<\s*(?:\/\s*)?recalled-text[^>\n]*>?/giu;
 // A line that opens with a bracket and holds the field separator could pass for the header of a result.
 const HEADER_FORM = /^\s*\[.*\|/u;
