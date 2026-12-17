@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
@@ -16,6 +18,39 @@ export function runBuiltHook(root: string, event: HookEvent, sessionId: string) 
   });
   if (run.kind === 'harness-error') throw run.error;
   return run;
+}
+
+/** The error log of the archive in a project. */
+export const archiveErrorLog = (root: string): string => join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.errorLog);
+
+/** The lines of the archive error log with the code `INTERNAL`. The cli logs one when a handler spends its time budget. */
+export function internalLines(root: string): number {
+  if (!existsSync(archiveErrorLog(root))) return 0;
+  return readFileSync(archiveErrorLog(root), 'utf8').split('\n').filter(line => line.includes('"code":"INTERNAL"')).length;
+}
+
+/** The hooks that `runBuiltHookKept` runs after the first one. */
+export const MAX_HOOK_REPEATS = 3;
+
+/**
+ * Run one hook, then run it again while its handler spends the time budget, at most `MAX_HOOK_REPEATS` times. A hook
+ * past its budget (for example a slow `fsync` on a shared CI runner) gets `INTERNAL` and exits, maybe before it
+ * spawns the worker, and its turn waits for the next hook (contract 9.1a, 9.1b). The repeat is that next hook.
+ * Limit: the log has one code, `INTERNAL`, for a spent budget, a throw and a bad result of a handler. A worker can
+ * also log `INTERNAL` while the hook runs. Each of these gives one more hook that finds no new turn. A queue item that
+ * no worker drains still fails the caller's next wait. Gives the last run, the count of repeats, and `overran` true
+ * if the last run also logged `INTERNAL`.
+ */
+export function runBuiltHookKept(root: string, event: HookEvent, sessionId: string) {
+  let before = internalLines(root);
+  let run = runBuiltHook(root, event, sessionId);
+  let repeats = 0;
+  while (repeats < MAX_HOOK_REPEATS && internalLines(root) > before) {
+    repeats += 1;
+    before = internalLines(root);
+    run = runBuiltHook(root, event, sessionId);
+  }
+  return { run, repeats, overran: internalLines(root) > before };
 }
 
 /** Run a command of the built bin in a folder, with no stdin and no flag that hides Node warnings. */
