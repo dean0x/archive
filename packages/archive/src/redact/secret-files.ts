@@ -52,8 +52,7 @@ const globNamesListedFile = createGlobTest(
 
 /**
  * True if a shell command, or a path field, names a file of the list, or holds a glob that can name one. Only a name
- * or a glob that stands in the text counts: a name that the shell builds from a variable or from quoted pieces is a
- * known limit.
+ * or a glob that stands in the text counts.
  */
 export function namesSecretFile(command: string): boolean {
   return command.split(COMMAND_SEPARATORS).some(token => token !== '' && isSecretFilePath(token)) ||
