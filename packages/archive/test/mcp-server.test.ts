@@ -11,7 +11,7 @@ import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { checkActiveProject } from '../src/project.js';
 import { search, show } from '../src/recall/engine.js';
-import { BODY_CHARS, RESULT_CHARS } from '../src/recall/render.js';
+import { RESULT_CHARS } from '../src/recall/render.js';
 import { INSTRUCTIONS, TOOLS } from '../src/mcp/instructions.js';
 import { runMcpServer } from '../src/lookup.js';
 import { SUPPORTED_PROTOCOL_VERSIONS } from '../src/mcp/server.js';
@@ -37,6 +37,10 @@ async function calls(p: ProjectRef, ...requests: readonly unknown[]): Promise<un
   return replies.slice(1);
 }
 
+const headers = (text: string) => text.split('\n').filter(line => line.startsWith('[') && line.endsWith(']') && line.slice(1, -1).includes('|'));
+const bodies = (text: string) => text.split('<recalled-text>\n').slice(1)
+  .flatMap(part => (part.includes('\n</recalled-text>') ? [part.slice(0, part.indexOf('\n</recalled-text>'))] : []));
+
 const refusal = (code: ErrorCode) => ({ text: `${code}: ${ERROR_MESSAGES[code]}`, isError: true });
 
 it('returns the text of the shared renderer for a search and for a show', async () => {
@@ -53,17 +57,14 @@ it('keeps the caps of the renderer: at most 8 hits, 320 characters a body and 12
   const [searched, shown] = await calls(p,
     call(2, 'search', { query: 'migration', limit: 8 }),
     call(3, 'show', { citation: `${SESSION}#20`, context: 20 }));
-  for (const reply of [searched, shown]) {
+  for (const [reply, hits] of [[searched, 8], [shown, 21]] as const) {
     const { text, isError } = toolResult(reply);
     expect(isError).toBe(false);
     expect(text.length).toBeLessThanOrEqual(RESULT_CHARS);
-    const inside = text.slice(text.indexOf('<recalled-text>'), text.indexOf('</recalled-text>'));
-    for (const body of inside.split('\n').filter(part => part !== '' && !part.startsWith('[') && !part.startsWith('<'))) {
-      expect(body.length).toBeLessThanOrEqual(BODY_CHARS + 20);
-    }
+    expect(headers(text)).toHaveLength(hits);
+    expect(bodies(text)).toHaveLength(hits);
+    for (const body of bodies(text)) expect(body.length).toBeLessThanOrEqual(320);
   }
-  expect(toolResult(searched).text.match(/^\[\d{4}-\d{2}-\d{2} \|/gmu)).toHaveLength(8);
-  expect(toolResult(shown).text.match(/^\[\d{4}-\d{2}-\d{2} \|/gmu)).toHaveLength(21);
 });
 
 it.each([
