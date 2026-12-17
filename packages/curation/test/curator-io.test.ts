@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, EventKind, SessionId } from '@internal/contract';
 import { describe, expect, test } from 'vitest';
@@ -7,7 +9,7 @@ import {
   TRUNCATION_MARK, packBatch, parseCuratorOutput,
 } from '../src/core/curator-io.js';
 import type { ContextItem, PackEntry, PackRequest, PackedBatch, ParseOptions, RunMode } from '../src/core/curator-io.js';
-import { parseItemId } from '../src/core/schema.js';
+import { parseDeltaSet, parseItemId } from '../src/core/schema.js';
 import type { ItemId } from '../src/core/schema.js';
 import { MIN_USER_EVENTS, modelGate } from '../src/core/schedule.js';
 import type { SecretScan } from '../src/core/text.js';
@@ -457,5 +459,72 @@ describe('prompt and bounds', () => {
     const text = reply([delta, delta, delta]);
     expect(new TextEncoder().encode(text).length).toBeLessThan(MAX_STDOUT_BYTES);
     expect(parseCuratorOutput(text, options(batch))).toMatchObject({ ok: true });
+  });
+});
+
+describe('real model replies (probe Set A, 2026-12-17)', () => {
+  type RealReply = { readonly case: string; readonly run: string; readonly reply: string };
+  const REAL: readonly RealReply[] = (JSON.parse(
+    readFileSync(fileURLToPath(new URL('fixtures/real-replies.json', import.meta.url)), 'utf8'),
+  ) as { readonly replies: readonly RealReply[] }).replies;
+  const ITEM_KEYS = ['type', 'title', 'line', 'body', 'why'];
+  const FENCED = /^```json\n([\s\S]*)\n```$/u;
+
+  // The events that the real cases cite: two sessions with three and two user events.
+  function realBatch(): PackedBatch {
+    return pack(request([
+      ...entry(1, event(1, 'user', 'One.'), event(2, 'user', 'Two.'), event(3, 'user', 'Three.')),
+      ...entry(2, event(1, 'user', 'Four.'), event(2, 'user', 'Five.')),
+    ]));
+  }
+
+  // The same reply with the item keys moved under `fields`, in the same fence.
+  function nested(text: string): string {
+    const inner = FENCED.exec(text)?.[1];
+    if (inner === undefined) throw new Error('no fence');
+    const { deltas } = JSON.parse(inner) as { readonly deltas: readonly Record<string, unknown>[] };
+    const moved = deltas.map(delta => ({
+      kind: delta['kind'], citations: delta['citations'],
+      fields: Object.fromEntries(ITEM_KEYS.map(key => [key, delta[key]])),
+    }));
+    return `\`\`\`json\n${JSON.stringify({ deltas: moved })}\n\`\`\``;
+  }
+
+  test('the fixture holds the six refused replies of the run', () => {
+    expect(REAL.map(entry => entry.case)).toEqual([
+      'pitfall-mock-store-en', 'pitfall-mock-store-en', 'lesson-small-commits-de', 'decision-result-type-ja',
+      'pitfall-timezone-es', 'lesson-reason-in-comments-zh',
+    ]);
+  });
+
+  test.each(REAL.map((entry, index) => [`${entry.case} (${entry.run} ${index})`, entry] as const))(
+    'the strict schema refuses the flat item keys of %s',
+    (_name, entry) => {
+      expect(parseCuratorOutput(entry.reply, options(realBatch()))).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    },
+  );
+
+  test.each(REAL.map((entry, index) => [`${entry.case} (${entry.run} ${index})`, entry] as const))(
+    'the same text of %s in the prompt shape passes the full parse',
+    (_name, entry) => {
+      const parsed = value(parseCuratorOutput(nested(entry.reply), options(realBatch())));
+      expect(parsed.length).toBeGreaterThan(0);
+      for (const delta of parsed) expect(delta.kind).toBe('add');
+    },
+  );
+
+  test('every delta shape that the prompt shows passes the strict schema', () => {
+    const shapes = [...SYSTEM_PROMPT.matchAll(/^- [a-z ]+: (\{.*\})[,.] /gmu)].map(match => match[1] ?? '');
+    expect(shapes).toHaveLength(6);
+    for (const shape of shapes) {
+      const filled = shape.replaceAll('<cite>', `${session(1)}#1`).replaceAll('<id>', itemId('note'))
+        .replaceAll('"..."', '"Plain text."');
+      expect(parseDeltaSet(JSON.parse(`{"deltas":[${filled}]}`)), shape).toMatchObject({ ok: true });
+    }
+  });
+
+  test('the prompt puts the item keys inside fields', () => {
+    expect(SYSTEM_PROMPT).toContain('"fields":{"type":"lesson","title":"...","line":"...","body":"...","why":"..."}');
+    expect(SYSTEM_PROMPT).toMatch(/only inside fields, never next to kind/u);
   });
 });
