@@ -196,6 +196,35 @@ it('checks the worker hint and parses only the hook fields the dispatcher uses',
   );
 });
 
+it.each(['startup', 'resume', 'clear', 'compact'])('keeps the %s source of a SessionStart payload', (source) => {
+  const input = { hook_event_name: 'SessionStart', session_id: sid, agent_id: null };
+  expect(contract.parseHookPayload({ ...input, source })).toEqual(contract.ok({ ...input, source }));
+});
+
+it.each([
+  ['a number', 7],
+  ['a list', ['startup']],
+  ['null', null],
+  ['an unknown string', 'other'],
+  ['a string of another case', 'Startup'],
+])('omits the source of a SessionStart payload when it is %s, and does not refuse the payload', (_name, source) => {
+  const input = { hook_event_name: 'SessionStart', session_id: sid, agent_id: null };
+  expect(contract.parseHookPayload({ ...input, source })).toEqual(contract.ok(input));
+});
+
+it('omits the source of every event other than SessionStart, and does not refuse the payload', () => {
+  const input = { hook_event_name: 'Stop', session_id: sid, agent_id: null };
+  expect(contract.parseHookPayload({ ...input, source: 'startup' })).toEqual(contract.ok(input));
+});
+
+it('does not run an accessor of the source', () => {
+  const input = { hook_event_name: 'SessionStart', session_id: sid, agent_id: null };
+  let called = false;
+  const accessor = { ...input, get source(): string { called = true; return 'startup'; } };
+  expect(contract.parseHookPayload(accessor)).toEqual(contract.err('BAD_INPUT'));
+  expect(called).toBe(false);
+});
+
 it('enforces read and recall bounds and refuses project and path parameters', () => {
   expect(contract).toHaveProperty('parseCursorOptions');
   expect(contract.parseCursorOptions({})).toEqual(contract.ok({ afterCursor: 0, limit: 100 }));
