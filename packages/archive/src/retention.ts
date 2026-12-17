@@ -84,7 +84,8 @@ type Locked = { readonly expired: number; readonly complete: boolean; readonly r
 
 /**
  * Contract 7.5 for a retention expiry, in one hold of the main lock: the tombstones and a flush, the session files,
- * then the rows in the current index generation (secure delete, then optimize). The record generation goes up first.
+ * then the rows in the current index generation (secure delete; the full-text table removes their words in each batch).
+ * The record generation goes up first.
  */
 function expireLocked(pass: Pass, candidates: readonly SessionId[], deadline: Deadline): Result<Locked> {
   if (candidates.length === 0) return ok({ expired: 0, complete: true, rebuild: false });
