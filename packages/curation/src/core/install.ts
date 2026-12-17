@@ -78,3 +78,21 @@ export function parseVersion(output: string): string | undefined {
   const word = output.split('\n', 1)[0]?.trim().split(/\s+/u, 1)[0];
   return word !== undefined && VERSION.test(word) ? word : undefined;
 }
+
+/** The oldest `claude` that curation launches: the lowest version on which the whole argument list was measured. */
+export const MIN_CLAUDE_VERSION = '2.1.286';
+
+/**
+ * True when `version` is `minimum` or newer. Both hold digits and dots, at most four groups, and a missing group
+ * counts as zero. A text that is not a version number is never at least the minimum.
+ */
+export function versionAtLeast(version: string, minimum: string): boolean {
+  const left = version.split('.', 4).map(Number);
+  const right = minimum.split('.', 4).map(Number);
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    const a = left[index] ?? 0;
+    const b = right[index] ?? 0;
+    if (a !== b) return a > b;
+  }
+  return true;
+}
