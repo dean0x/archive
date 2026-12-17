@@ -24,6 +24,8 @@ export interface LifecycleOptions {
   readonly git?: GitPort;
   /** The environment: the search path, the checkout folder and the recursion guard are read from it. The default is `process.env`. */
   readonly env?: () => EnvMap;
+  /** The working folder of `init`, where the devflow switch of an install starts. The default is `process.cwd`. */
+  readonly cwd?: () => string;
   /** Runs `--version` of the trusted executable. The default starts the file by argv with no shell. */
   readonly version?: VersionRunner;
   readonly now?: () => number;
@@ -54,7 +56,7 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
   const switchEnv = {
     ...base, git: options.git ?? realGit, ...(options.nameSuffix === undefined ? {} : { nameSuffix: options.nameSuffix }),
   };
-  const installDeps: InstallDeps = { ...base, env };
+  const installDeps: InstallDeps = { ...switchEnv, env, cwd: options.cwd ?? (() => process.cwd()) };
   const purgeDeps: PurgeFilesDeps = { ...switchEnv, children: options.children ?? failClosedChildren };
   const doctorDeps: DoctorDeps = { ...switchEnv, env, version: options.version ?? createVersionRunner(env) };
   const lifecycle: Lifecycle = {

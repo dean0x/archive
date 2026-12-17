@@ -5,23 +5,25 @@ import { INSTALL_RECORD_NAME, encodeInstallRecord, parseInstallRecord, sameRecor
 import type { InstallRecord } from '../core/install.js';
 import { closeStore, createStore, withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
-import { restoreDevflow } from './devflow-switch.js';
+import { disableDevflow, restoreDevflow } from './devflow-switch.js';
 import type { SwitchEnv } from './devflow-switch.js';
 import { executableIdentity, locateClaude } from './executable.js';
+import { removeIndexFile } from './index-file.js';
 import type { ArchivePort } from './ports.js';
 import { withStore } from './purge.js';
 import { callDeadline } from './purge-tx.js';
-import type { PurgeEnv } from './purge-tx.js';
 import { guardedWrite, readIdentity, writeOp } from './store.js';
 import type { StoreIdentity } from './store.js';
 
 /** The environment that a call reads. The default binding is `process.env`; tests pass their own. */
 export type EnvMap = Readonly<Record<string, string | undefined>>;
 
-export interface InstallDeps extends PurgeEnv {
+export interface InstallDeps extends SwitchEnv {
   readonly archive: Pick<ArchivePort, 'guardPath' | 'readAnchorSibling' | 'writeAnchorSibling'>;
   /** Only the search path is read from it. */
   readonly env: () => EnvMap;
+  /** The working folder of `init`. The devflow switch runs for the checkout that holds it. */
+  readonly cwd: () => string;
 }
 
 export interface RecordDeps {
@@ -90,6 +92,8 @@ function applyStore(p: ProjectRef, step: StoreStep, deps: InstallDeps): ShellRes
  * refuses and stays as it is. Then the store is created, or reactivated with a higher generation, or kept; an enabled
  * store of this project is not touched. The record of the executable is written last and only when its bytes
  * differ, so a later call finishes an install that stopped before the record. No credential file is read.
+ * When the install is complete, the devflow switch runs for the checkout of `init` (amendment R-3). A switch that
+ * refuses or fails never fails the install: it leaves the config as it was, and doctor offers the manual command.
  */
 export function install(p: ProjectRef, deps: InstallDeps): ShellResult<InstallOutcome> {
   const existing = readRecord(p, deps);
@@ -106,6 +110,7 @@ export function install(p: ProjectRef, deps: InstallDeps): ShellResult<InstallOu
     const written = deps.archive.writeAnchorSibling(p, INSTALL_RECORD_NAME, bytes);
     if (!written.ok) return written;
   }
+  disableDevflow(p, deps.cwd(), deps);
   return ok({ store: store.value, record: matching ? 'unchanged' : 'written' });
 }
 
@@ -151,14 +156,19 @@ function disable(store: Store, deadline: StoreDeadline, nowMs: number): ShellRes
 }
 
 /**
- * Uninstall curation. The identity is disabled and its generation rises, the claim and the unused slots go, and then
- * the guarded devflow restore runs. Items, history and skills stay. A project with no store has nothing to disable.
- * A store that fails its checks refuses and stays as it is. A restore that its guards refuse keeps its undo row
- * and does not fail the uninstall. A worker that still runs is not stopped: its claim is gone and its commit is stale.
+ * Uninstall curation. The identity is disabled and its generation rises, the claim and the unused slots go, the index
+ * file of the hook path is removed, and then the guarded devflow restore runs. Items, history and skills stay. A
+ * project with no store has nothing to disable. A store that fails its checks refuses and stays as it is. An index
+ * file that cannot be removed fails the uninstall, because a hook would still load it. A restore that its guards
+ * refuse keeps its undo row and does not fail the uninstall. A worker that still runs is not stopped: its claim is
+ * gone and its commit is stale.
  */
 export function uninstall(p: ProjectRef, deps: SwitchEnv): ShellResult<void> {
   const disabled = withStore(p, deps, (store, deadline) => disable(store, deadline, deps.now()));
-  if (!disabled.ok) return disabled.error.code === 'NOT_FOUND' ? ok(undefined) : disabled;
+  if (!disabled.ok && disabled.error.code !== 'NOT_FOUND') return disabled;
+  const removed = removeIndexFile(p, deps.archive);
+  if (!removed.ok) return removed;
+  if (!disabled.ok) return ok(undefined);
   const restored = restoreDevflow(p, deps);
   return restored.ok ? ok(undefined) : restored;
 }

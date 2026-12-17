@@ -8,6 +8,7 @@ import type { RuleItem } from '../core/rules.js';
 import { claimIsLive, isToken, mintToken, randomToken } from './claims.js';
 import { closeStore, openStore, openStoreReadOnly, withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
+import { refreshIndexFile, removeIndexFile } from './index-file.js';
 import { matchCopies } from './match.js';
 import type { MatchDeps } from './match.js';
 import { archive, noStages } from './ports.js';
@@ -15,6 +16,7 @@ import type { ArchivePort, StagePort } from './ports.js';
 import { callDeadline, expired, purgeSessions, readPendingRows, settlePurgeDebt, withinTime } from './purge-tx.js';
 import type { PendingRow, PurgeEnv } from './purge-tx.js';
 import { damaged, int } from './rows.js';
+import { writeMarker } from './spawn-hint.js';
 import { commitBuiltPlan, loadItems, purgeWrite, readClaim, readIdentity } from './store.js';
 import type { ClaimInfo, CommitPlan, ItemWrite, OpRecord, StoredItem, WriteGuard } from './store.js';
 
@@ -32,7 +34,7 @@ export const failClosedChildren: ChildControl = Object.freeze({
   stopOwned: () => curationErr('CURATION_CLAIM_HELD'),
 });
 
-export type PurgeArchive = Pick<ArchivePort, 'guardPath' | 'listDeletions' | 'resolveCitation'>;
+export type PurgeArchive = Pick<ArchivePort, 'guardPath' | 'listDeletions' | 'resolveCitation' | 'scanSecrets'>;
 
 /** The archive reads that finishing a recorded forget needs: the path guard and the tombstone proof. */
 export type FinishArchive = Pick<ArchivePort, 'guardPath' | 'resolveCitation'>;
@@ -66,9 +68,10 @@ export function liveOwner(store: Store, nowMs: number, deadline: StoreDeadline):
 /**
  * Step one of a forget, before the archive forget. It stops the child of a live claim and confirms the exit,
  * then records one pending row per session under a new token, in one writer transaction that raises the
- * store revision. Loader reads, promotion and new model dispatch refuse from then on, and a commit that
+ * store revision, and removes the index file of the hook path before it reports success. Loader reads, promotion
+ * and new model dispatch refuse from then on, and a commit that
  * began before this call is stale. If the child cannot be stopped, or another worker claims the store while
- * it stops, the call fails and writes nothing: no row is left that could block for ever. All the store steps
+ * it stops, or the index file stays, the call fails and leaves no row that could block for ever. All the store steps
  * share one deadline, which starts with the call. When it is spent before a step, the call stops with
  * `LOCK_BUSY` and writes nothing, and the caller retries.
  */
@@ -91,7 +94,7 @@ export function prepareForget(
     if (!stopped.ok) return stopped;
   }
   if (expired(deadline)) return err('LOCK_BUSY');
-  return purgeWrite(store, deadline, (tx, identity) => {
+  const recorded = purgeWrite(store, deadline, (tx, identity) => {
     const claim = readClaim(tx);
     if (!claim.ok) return claim;
     const live = claim.value !== null && claimIsLive(claim.value, identity.generation, nowMs) ? claim.value : null;
@@ -105,6 +108,28 @@ export function prepareForget(
     }
     return ok({ token });
   });
+  return recorded.ok ? hideIndexOfForgotten(store, deps, token) : recorded;
+}
+
+/**
+ * Close the hook path after the pending rows are committed: no hook may load an index that holds the text of the
+ * sessions that the archive is about to forget. The index file goes, and a writer that starts later sees the
+ * pending rows and writes none. A file that cannot be removed fails the call, and the archive forget does not run.
+ * Nothing is forgotten yet in that case, so the rows of this token are withdrawn, and the failed call leaves no
+ * block that nothing can clear. The marker only lets a hook start the worker outside its short window: a marker
+ * that cannot be written costs a delay and fails nothing.
+ */
+function hideIndexOfForgotten(store: Store, deps: PurgeDeps, token: string): ShellResult<{ readonly token: string }> {
+  const removed = removeIndexFile(store.project, deps.archive);
+  if (!removed.ok) {
+    purgeWrite(store, callDeadline(deps), tx => {
+      tx.run('DELETE FROM pending_purges WHERE token = ?', token);
+      return ok(undefined);
+    });
+    return removed;
+  }
+  writeMarker(store.project, deps);
+  return ok({ token });
 }
 
 /**
@@ -182,7 +207,12 @@ export function completeForget(
   }
   const sessions = recordOutcome(store, deadline, token);
   if (!sessions.ok) return sessions;
-  return finishToken(store, deps, token, sessions.value, deadline);
+  const finished = finishToken(store, deps, token, sessions.value, deadline);
+  // The data is gone once the purge ran, also when its cleanup is open. The hook files follow the store: the marker
+  // goes and the index returns when no other forget is pending. A failed refresh leaves the index file absent, which
+  // is the safe state, and the next refresh restores it. It must not turn a purge that ran into a failure.
+  if (finished.ok || finished.error.code === 'CURATION_PURGE_INCOMPLETE') refreshIndexFile(store, deps, deadline);
+  return finished;
 }
 
 // ---- the deletion drain ----

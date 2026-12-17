@@ -9,6 +9,7 @@ import * as index from '../src/index.js';
 import { formatMutation, formatPromote, formatPurge, formatShow, formatStatus } from '../src/core/report.js';
 import type { MutationReport, PromoteReport, PurgeCommandReport, ShowReport } from '../src/core/report.js';
 import type { ShellResult } from '../src/core/errors.js';
+import { INDEX_FILE, parseIndexFile } from '../src/core/hook-files.js';
 import { planPromotion } from '../src/core/promote.js';
 import type { Sha256, SkillPlan } from '../src/core/promote.js';
 import type { RuleItem } from '../src/core/rules.js';
@@ -18,6 +19,7 @@ import { commands } from '../src/shell/commands.js';
 import type { CommandOptions } from '../src/shell/commands.js';
 import { closeStore, createStore } from '../src/shell/db.js';
 import type { Store } from '../src/shell/db.js';
+import { refreshIndexFile } from '../src/shell/index-file.js';
 import { purgeItems } from '../src/shell/purge-tx.js';
 import type { PurgeEnv } from '../src/shell/purge-tx.js';
 import { archive } from '../src/shell/ports.js';
@@ -910,6 +912,112 @@ describe('the promote command', () => {
     expect(malformed).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
     expect(JSON.stringify(malformed)).not.toContain(MARKER);
     expect(commands.promote.parse([])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+  });
+});
+
+// ---- the index file that the hook path loads ----
+
+const indexPath = (env: Env): string => join(env.curationDir, INDEX_FILE);
+
+/** The index text that the loader would inject, or undefined when no index file exists. */
+function indexText(env: Env): string | undefined {
+  return existsSync(indexPath(env)) ? good(parseIndexFile(readFileSync(indexPath(env)))).text : undefined;
+}
+
+const indexLines = (env: Env): readonly string[] => (indexText(env) ?? '').split('\n').slice(1);
+
+describe('the index file after a command', () => {
+  function seedIndex(): Env {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1]), put('beta', 'lesson', [2]), put('cand', 'lesson', [2], { state: 'candidate', activeSinceMs: null })] });
+    good(refreshIndexFile(env.store, { archive }, limit));
+    return env;
+  }
+
+  // TP-45
+  it('shows a pin on the next session start: the pinned item comes first', () => {
+    const env = seedIndex();
+    expect(indexLines(env)).toEqual(['lesson: Line alpha', 'lesson: Line beta']);
+
+    good(runMutation(env, 'pin', itemId('beta')));
+
+    expect(indexLines(env)).toEqual(['lesson: Line beta', 'lesson: Line alpha']);
+  });
+
+  // TP-45
+  it('shows a retire, an accept and a restore on the next session start', () => {
+    const env = seedIndex();
+
+    good(runMutation(env, 'retire', itemId('alpha')));
+    expect(indexLines(env)).toEqual(['lesson: Line beta']);
+    good(runMutation(env, 'accept', itemId('cand')));
+    expect(indexLines(env)).toEqual(expect.arrayContaining(['lesson: Line beta', 'lesson: Line cand']));
+    expect(indexLines(env)).toHaveLength(2);
+    good(runMutation(env, 'restore', itemId('alpha')));
+    expect(indexLines(env)).toHaveLength(3);
+  });
+
+  // TP-45
+  it('shows a purge on the next session start: the purged text and, for the last item, the file are gone', () => {
+    const env = seedIndex();
+
+    good(runPurge(env, itemId('alpha')));
+    expect(indexLines(env)).toEqual(['lesson: Line beta']);
+    expect(readFileSync(indexPath(env), 'utf8')).not.toContain('Line alpha');
+    good(runPurge(env, itemId('beta')));
+    expect(existsSync(indexPath(env))).toBe(false);
+  });
+
+  it('removes a promoted item from the index', () => {
+    const env = seedIndex();
+
+    expect(good(runPromote(env, itemId('alpha'))).kind).toBe('promoted');
+
+    expect(indexLines(env)).toEqual(['lesson: Line beta']);
+  });
+
+  it('brings the file in line also when the mutation finds nothing to change, so that a retry repairs it', () => {
+    const env = seedIndex();
+    good(runMutation(env, 'pin', itemId('alpha')));
+    rmSync(indexPath(env));
+
+    expect(good(runMutation(env, 'pin', itemId('alpha')))).toMatchObject({ changed: false });
+
+    expect(indexLines(env)).toEqual(['lesson: Line alpha', 'lesson: Line beta']);
+  });
+
+  it('writes the identity, the generation and the revision of the store into the file', () => {
+    const env = seedIndex();
+
+    good(runMutation(env, 'pin', itemId('alpha')));
+
+    expect(good(parseIndexFile(readFileSync(indexPath(env))))).toMatchObject({
+      project: env.project.projectId, generation: 1, revision: revisionOf(env),
+    });
+  });
+
+  it('fails the command, and leaves no stale index, when the file cannot be written after the commit', () => {
+    const env = seedIndex();
+    const refusing = { ...archive, guardPath: (p: Parameters<typeof archive.guardPath>[0], rel: string, mode: 'read' | 'write') =>
+      rel.endsWith('.tmp') ? err('UNTRUSTED_FILE') : archive.guardPath(p, rel, mode) };
+
+    const result = runMutation(env, 'pin', itemId('beta'), { archive: refusing });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+    expect(itemRow(env, 'beta')).toMatchObject({ pinned: 1 });
+    expect(existsSync(indexPath(env))).toBe(false);
+    expect(good(runMutation(env, 'pin', itemId('beta')))).toMatchObject({ changed: false });
+    expect(indexLines(env)).toEqual(['lesson: Line beta', 'lesson: Line alpha']);
+  });
+
+  it('removes the file when the purge of an item reports an open cleanup, because the item is gone', () => {
+    const env = seedIndex();
+    const failing = { ...options, stages: { cleanup: () => err('IO_ERROR' as const), readText: () => ok([]) } };
+
+    const result = commands.purge.run(env.project, good(commands.purge.parse([itemId('alpha')])), failing);
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_PURGE_INCOMPLETE' } });
+    expect(readFileSync(indexPath(env), 'utf8')).not.toContain('Line alpha');
   });
 });
 

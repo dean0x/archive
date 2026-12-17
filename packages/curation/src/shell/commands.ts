@@ -12,6 +12,7 @@ import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
 import { withTx } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
+import { refreshIndexFile } from './index-file.js';
 import { archive, noStages } from './ports.js';
 import type { StagePort } from './ports.js';
 import { dropAbsentIntent, promoteItem, recoverPromotion } from './promote.js';
@@ -210,9 +211,15 @@ function resumeForgets(store: Store, deps: CommandDeps, deadline: StoreDeadline)
 
 function purgeItem(store: Store, itemId: ItemId, deps: CommandDeps, deadline: StoreDeadline): ShellResult<PurgeCommandReport> {
   const purged = purgeItems(store, deps, [itemId], deadline);
-  if (!purged.ok) return purged;
+  if (!purged.ok) {
+    // An open cleanup still removed the item, so the index file must follow the store. Any other refusal changed nothing.
+    if (purged.error.code === 'CURATION_PURGE_INCOMPLETE') refreshIndexFile(store, deps, deadline);
+    return purged;
+  }
   const forgets = resumeForgets(store, deps, deadline);
+  const refreshed = refreshIndexFile(store, deps, deadline);
   if (!forgets.ok) return forgets;
+  if (!refreshed.ok) return refreshed;
   const { items, history, graveyard, notices } = purged.value;
   return ok(Object.freeze({ itemId, removed: Object.freeze({ items, history, graveyard, notices }), forgets: forgets.value }));
 }
@@ -240,6 +247,9 @@ function mutateItem(
   if (!state.ok) return state;
   const outcome = applyUserMutation(store, { mutation, itemId, nowMs: deps.now(), generation: state.value.generation }, deadline);
   if (!outcome.ok) return outcome;
+  // Also a mutation that found nothing to change brings the file in line, so a retry after a failed refresh repairs it.
+  const refreshed = refreshIndexFile(store, deps, deadline);
+  if (!refreshed.ok) return refreshed;
   const { item, changed, revision } = outcome.value;
   return ok(Object.freeze({ itemId, mutation, state: item.state, pinned: item.pinned, changed, revision }));
 }
@@ -296,12 +306,20 @@ function promoteReport(
     : Object.freeze({ kind: 'promoted', itemId, slug: outcome.slug, path: outcome.path, text: outcome.text });
 }
 
-function promote(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<PromoteReport> {
+function promoteOnce(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<PromoteReport> {
   const recovered: ShellResult<RecoveryOutcome> = recoverPromotion(p, itemId, deps);
   if (!recovered.ok) return recovered;
   if (recovered.value.kind !== 'none') return ok(promoteReport(p, itemId, recovered.value, deps));
   const promoted = promoteItem(p, itemId, deps);
   return promoted.ok ? ok(promoteReport(p, itemId, promoted.value, deps)) : promoted;
+}
+
+/** A promoted item leaves the index: the file follows the store once the promotion or its recovery ends. */
+function promote(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<PromoteReport> {
+  const report = promoteOnce(p, itemId, deps);
+  if (!report.ok) return report;
+  const refreshed = withStore(p, deps, (store, deadline) => refreshIndexFile(store, deps, deadline));
+  return refreshed.ok ? report : refreshed;
 }
 
 /**

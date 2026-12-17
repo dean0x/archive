@@ -12,6 +12,7 @@ import type { SQLInputValue } from 'node:sqlite';
 import { ERROR_CODES, NAMES, err, ok } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CurationResult, ShellResult } from '../src/core/errors.js';
+import { HINT_FILE, INDEX_FILE, MARKER_FILE } from '../src/core/hook-files.js';
 import {
   INSTALL_RECORD_NAME, encodeInstallRecord, isInside, isPhysicalPath, parseInstallRecord, parseVersion, pathDirectories,
 } from '../src/core/install.js';
@@ -25,6 +26,7 @@ import { createVersionRunner, doctor } from '../src/shell/doctor.js';
 import type { DoctorDeps, DoctorReport } from '../src/shell/doctor.js';
 import { git } from '../src/shell/git.js';
 import { logCurationError } from '../src/shell/errlog.js';
+import { refreshIndexFile } from '../src/shell/index-file.js';
 import { install, uninstall, validateExecutable } from '../src/shell/install.js';
 import type { InstallDeps } from '../src/shell/install.js';
 import { createLifecycle } from '../src/shell/lifecycle.js';
@@ -80,7 +82,10 @@ function tool(mode = 0o755, name = 'claude'): { readonly dir: string; readonly p
 }
 
 function depsFor(pathValue: string, over: Partial<InstallDeps> = {}): InstallDeps {
-  return { archive, stages: noStages, now: () => T0, busyMs: 500, clock: stoppedClock, env: () => ({ PATH: pathValue }), ...over };
+  return {
+    archive, stages: noStages, git, now: () => T0, busyMs: 500, clock: stoppedClock, nameSuffix: () => 'testsuffix',
+    env: () => ({ PATH: pathValue }), cwd: () => homedir(), ...over,
+  };
 }
 
 function switchEnv(over: Partial<SwitchEnv> = {}): SwitchEnv {
@@ -614,6 +619,141 @@ describe('uninstall', () => {
   });
 });
 
+// ---- the hook files and the devflow switch of the lifecycle (amendment R-3) ----
+
+const indexPathOf = (env: Env): string => join(env.curationDir, INDEX_FILE);
+
+/** Write the index file of the store, as a user command or the worker does after a commit. */
+function writeIndexFile(env: Env): void {
+  const store = good(openStore(env.project, { deadline: limit }));
+  try {
+    good(refreshIndexFile(store, { archive }, limit));
+  } finally {
+    closeStore(store);
+  }
+}
+
+/** The real archive, except that its guard refuses the write path of one file. */
+function refusingWrite(name: string): SwitchEnv['archive'] {
+  return { ...archive, guardPath: (p, rel, mode) => (mode === 'write' && rel.endsWith(name) ? err('UNTRUSTED_FILE') : archive.guardPath(p, rel, mode)) };
+}
+
+describe('uninstall and the index file', () => {
+  // TP-95
+  it('removes the index file with the disable, so that no hook loads it afterwards', () => {
+    const env = setup();
+    good(install(env.project, depsFor(tool().dir)));
+    addItem(env);
+    writeIndexFile(env);
+    expect(existsSync(indexPathOf(env))).toBe(true);
+
+    good(uninstall(env.project, switchEnv()));
+
+    expect(existsSync(indexPathOf(env))).toBe(false);
+    expect(identityOf(env)).toMatchObject({ enabled: 0, generation: 2 });
+  });
+
+  // TP-95
+  it('fails when the index file cannot be removed, and the store stays disabled', () => {
+    const env = setup();
+    good(install(env.project, depsFor(tool().dir)));
+    addItem(env);
+    writeIndexFile(env);
+
+    expect(codeOf(uninstall(env.project, switchEnv({ archive: refusingWrite(INDEX_FILE) })))).toBe('UNTRUSTED_FILE');
+
+    expect(existsSync(indexPathOf(env))).toBe(true);
+    expect(identityOf(env)).toMatchObject({ enabled: 0 });
+    good(uninstall(env.project, switchEnv()));
+    expect(existsSync(indexPathOf(env))).toBe(false);
+  });
+
+  it('removes an index file that remains when the store is absent', () => {
+    const env = setup();
+    mkdirSync(env.curationDir, { recursive: true, mode: 0o700 });
+    writeFileSync(indexPathOf(env), '{}', { mode: 0o600 });
+
+    good(uninstall(env.project, switchEnv()));
+
+    expect(existsSync(indexPathOf(env))).toBe(false);
+  });
+});
+
+describe('install and the devflow switch', () => {
+  function withConfig(env: Env, mode = 0o644): string {
+    mkdirSync(join(env.root, '.devflow'), { mode: 0o755 });
+    const config = join(env.root, '.devflow', 'config.json');
+    writeFileSync(config, '{"a": 1}\n', { mode });
+    chmodSync(config, mode);
+    return config;
+  }
+
+  it('turns devflow curation off for the checkout of init, after the record is written', () => {
+    const env = setup();
+    const claude = tool();
+    const config = withConfig(env);
+
+    good(install(env.project, depsFor(claude.dir, { cwd: () => env.root })));
+
+    expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual({ a: 1, features: { curation: false } });
+    expect(rows(env, 'SELECT root FROM devflow_undo')).toHaveLength(1);
+    expect(existsSync(env.recordPath)).toBe(true);
+  });
+
+  it('follows a subfolder of init to its checkout', () => {
+    const env = setup();
+    const config = withConfig(env);
+    const sub = join(env.root, 'sub');
+    mkdirSync(sub, { mode: 0o755 });
+
+    good(install(env.project, depsFor(tool().dir, { cwd: () => sub })));
+
+    expect(readFileSync(config, 'utf8')).toContain('"curation": false');
+  });
+
+  it('does not fail the install when a guard refuses the switch, and leaves the config as it was', () => {
+    const env = setup();
+    const config = withConfig(env, 0o666);
+
+    expect(good(install(env.project, depsFor(tool().dir, { cwd: () => env.root })))).toEqual({ store: 'created', record: 'written' });
+
+    expect(readFileSync(config, 'utf8')).toBe('{"a": 1}\n');
+    expect(existsSync(env.recordPath)).toBe(true);
+    expect(rows(env, 'SELECT root FROM devflow_undo')).toEqual([]);
+  });
+
+  it('does not fail the install when init runs outside the project, and changes no config', () => {
+    const env = setup();
+    const config = withConfig(env);
+
+    good(install(env.project, depsFor(tool().dir, { cwd: () => homedir() })));
+
+    expect(readFileSync(config, 'utf8')).toBe('{"a": 1}\n');
+  });
+
+  it('does not run the switch when the install itself fails', () => {
+    const env = setup();
+    const config = withConfig(env);
+    const empty = realpathSync(mkdtempSync(join(homedir(), 'tools-')));
+
+    expect(codeOf(install(env.project, depsFor(empty, { cwd: () => env.root })))).not.toBe('ok');
+
+    expect(readFileSync(config, 'utf8')).toBe('{"a": 1}\n');
+  });
+
+  it('keeps an earlier decision when the install runs again', () => {
+    const env = setup();
+    const claude = tool();
+    const config = withConfig(env);
+    good(install(env.project, depsFor(claude.dir, { cwd: () => env.root })));
+    writeFileSync(config, '{"a": 1, "features": {"curation": true}}\n', { mode: 0o644 });
+
+    expect(good(install(env.project, depsFor(claude.dir, { cwd: () => env.root })))).toEqual({ store: 'unchanged', record: 'unchanged' });
+
+    expect(readFileSync(config, 'utf8')).toBe('{"a": 1, "features": {"curation": true}}\n');
+  });
+});
+
 function purgeDeps(over: Partial<PurgeFilesDeps> = {}): PurgeFilesDeps {
   return { ...switchEnv(), archive, children: failClosedChildren, ...over };
 }
@@ -645,6 +785,52 @@ describe('purge participant', () => {
     expect(cleanup).toHaveBeenCalledWith(env.project);
     expect(dataFolderOf(env)).toEqual(others);
     expect(existsSync(join(env.root, NAMES.dataDir, NAMES.project))).toBe(true);
+  });
+
+  // TP-133, TP-95
+  it('TP-133 removes the index file, the spawn hint, the forget marker and a temporary file that a crash left', () => {
+    const { env } = installedProject();
+    writeIndexFile(env);
+    for (const name of [HINT_FILE, MARKER_FILE, `${INDEX_FILE}.0123456789abcdef.tmp`]) {
+      writeFileSync(join(env.curationDir, name), '{}', { mode: 0o600 });
+    }
+
+    expect(codeOf(purgeCuration(env.project, purgeDeps()))).toBe('ok');
+
+    expect(existsSync(env.curationDir)).toBe(false);
+  });
+
+  // TP-133, TP-95
+  it('TP-133 removes the index file while the database still exists', () => {
+    const { env } = installedProject();
+    writeIndexFile(env);
+    const seen: boolean[] = [];
+    const watching: PurgeFilesDeps['archive'] = {
+      ...archive,
+      guardPath: (p, rel, mode) => {
+        if (mode === 'write' && rel.endsWith(INDEX_FILE)) seen.push(existsSync(env.dbPath));
+        return archive.guardPath(p, rel, mode);
+      },
+    };
+
+    expect(codeOf(purgeCuration(env.project, purgeDeps({ archive: watching })))).toBe('ok');
+
+    expect(seen).toEqual([true]);
+  });
+
+  // TP-133, TP-95
+  it('TP-133 fails the purge and keeps the index file when its removal is refused', () => {
+    const { env } = installedProject();
+    writeIndexFile(env);
+    const refusing: PurgeFilesDeps['archive'] = {
+      ...archive,
+      guardPath: (p, rel, mode) => (mode === 'write' && rel.endsWith(INDEX_FILE) ? err('UNTRUSTED_FILE') : archive.guardPath(p, rel, mode)),
+    };
+
+    expect(codeOf(purgeCuration(env.project, purgeDeps({ archive: refusing })))).toBe('UNTRUSTED_FILE');
+
+    expect(existsSync(indexPathOf(env))).toBe(true);
+    expect(existsSync(env.dbPath)).toBe(false);
   });
 
   // TP-133
@@ -1112,7 +1298,7 @@ describe('the lifecycle at the contract boundary', () => {
   function lifecycleFor(pathValue: string, over: LifecycleOptions = {}): Lifecycle {
     return createLifecycle({
       env: () => ({ PATH: pathValue }), version: () => ok('2.1.7\n'), git, now: () => T0, busyMs: 500, clock: stoppedClock,
-      nameSuffix: () => 'testsuffix', ...over,
+      nameSuffix: () => 'testsuffix', cwd: () => homedir(), ...over,
     });
   }
 

@@ -1,11 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, Citation, ForgetParticipant, Result, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { toContractResult } from '../src/core/errors.js';
 import type { ShellResult } from '../src/core/errors.js';
+import { INDEX_FILE, MARKER_FILE, parseIndexFile } from '../src/core/hook-files.js';
 import { parseForgetSessions, parseMatchRequest, planDeletions } from '../src/core/purge.js';
 import type { RuleItem } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
@@ -14,6 +15,7 @@ import { CLAIM_STALE_MS, claimStore } from '../src/shell/claims.js';
 import type { ClaimGrant } from '../src/shell/claims.js';
 import { closeStore, createStore, deadlineIn, openStore, openStoreReadOnly } from '../src/shell/db.js';
 import type { Store, StoreOptions } from '../src/shell/db.js';
+import { refreshIndexFile } from '../src/shell/index-file.js';
 import { archive } from '../src/shell/ports.js';
 import { matchCopies } from '../src/shell/match.js';
 import type { MatchDeps } from '../src/shell/match.js';
@@ -22,6 +24,7 @@ import { completeForget, createForgetParticipant, drainDeletions, failClosedChil
 import type { ChildControl, ForgetOptions, PurgeArchive, PurgeDeps } from '../src/shell/purge.js';
 import { purgeItems, purgeSessions, settlePurgeDebt } from '../src/shell/purge-tx.js';
 import type { StagePort, StageText } from '../src/shell/ports.js';
+import { forgetPending } from '../src/shell/spawn-hint.js';
 import type { PurgeEnv } from '../src/shell/purge-tx.js';
 import { MAX_SNAPSHOT_SESSIONS, commitPlan, readActiveIndex, readSnapshot, verifyGuard } from '../src/shell/store.js';
 import type { ClaimInfo, CommitPlan, ItemWrite } from '../src/shell/store.js';
@@ -894,6 +897,148 @@ describe('complete', () => {
     expect(pending(env)).toEqual([]);
     expect(count(env, 'items')).toBe(1);
     expect(good(readSnapshot(env.store, { deadline: limit })).identity.purgeDebt).toBe(true);
+  });
+});
+
+// ---- the files of the hook path ----
+
+const hookFile = (env: Env, name: string): string => join(env.curationDir, name);
+const hasFile = (env: Env, name: string): boolean => existsSync(hookFile(env, name));
+
+/** The real archive, except that its guard refuses the write path of one file. */
+function refusingFile(name: string): PurgeArchive {
+  return {
+    ...archive,
+    guardPath: (p, rel, mode) => (mode === 'write' && rel.endsWith(name) ? err('UNTRUSTED_FILE') : archive.guardPath(p, rel, mode)),
+  };
+}
+
+describe('the files of the hook path during a forget', () => {
+  function withIndex(): Env {
+    const env = setup();
+    seedWorld(env);
+    good(refreshIndexFile(env.store, { archive }, limit));
+    expect(hasFile(env, INDEX_FILE)).toBe(true);
+    return env;
+  }
+
+  // TP-95
+  it('removes the index file and writes the marker before prepare reports success', () => {
+    const env = withIndex();
+
+    expect(good(prepareForget(env.store, depsOf(), [sid(S1)]))).toEqual({ token: TOKEN_A });
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+    expect(hasFile(env, MARKER_FILE)).toBe(true);
+    expect(good(forgetPending(env.project, archive))).toBe(true);
+  });
+
+  // TP-95
+  it('fails prepare, and withdraws its rows, when the index file cannot be removed', () => {
+    const env = withIndex();
+    const before = revisionOf(env);
+
+    const result = prepareForget(env.store, depsOf({ archive: refusingFile(INDEX_FILE) }), [sid(S1)]);
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+    expect(count(env, 'pending_purges')).toBe(0);
+    expect(revisionOf(env)).toBeGreaterThanOrEqual(before);
+    expect(hasFile(env, INDEX_FILE)).toBe(true);
+    expect(hasFile(env, MARKER_FILE)).toBe(false);
+    expect(good(prepareForget(env.store, depsOf(), [sid(S1)]))).toEqual({ token: TOKEN_A });
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+  });
+
+  it('still succeeds when only the marker cannot be written, and leaves no index file', () => {
+    const env = withIndex();
+
+    expect(good(prepareForget(env.store, depsOf({ archive: refusingFile(MARKER_FILE) }), [sid(S1)]))).toEqual({ token: TOKEN_A });
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+    expect(hasFile(env, MARKER_FILE)).toBe(false);
+    expect(count(env, 'pending_purges')).toBe(1);
+  });
+
+  // TP-95
+  it('prepares a forget when no index file exists', () => {
+    const env = setup();
+    seedWorld(env);
+
+    expect(good(prepareForget(env.store, depsOf(), [sid(S1)]))).toEqual({ token: TOKEN_A });
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+  });
+
+  it('keeps the marker and no index file after an unsuccessful outcome, because the rows still block', () => {
+    const env = withIndex();
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+
+    expect(completeForget(env.store, depsOf(), token, { ok: false })).toEqual(ok(undefined));
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+    expect(hasFile(env, MARKER_FILE)).toBe(true);
+  });
+
+  it('keeps the marker and no index file while a tombstone is missing', () => {
+    const env = withIndex();
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    const missing = scripted({ resolveCitation: [err('NOT_FOUND')] });
+
+    expect(completeForget(env.store, depsOf({ archive: missing.port }), token, { ok: true }))
+      .toMatchObject({ ok: false, error: { code: 'CURATION_PURGE_PENDING' } });
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+    expect(hasFile(env, MARKER_FILE)).toBe(true);
+  });
+
+  // TP-95
+  it('removes the marker and writes the index of the remaining items once the purge ran, without the purged text', () => {
+    const env = withIndex();
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    tombstone(env, 1, S1);
+
+    expect(completeForget(env.store, depsOf(), token, { ok: true })).toEqual(ok(undefined));
+
+    expect(hasFile(env, MARKER_FILE)).toBe(false);
+    const text = good(parseIndexFile(readFileSync(hookFile(env, INDEX_FILE)))).text;
+    expect(text).toContain('Line keep');
+    expect(text).not.toContain('Line alpha');
+  });
+
+  it('keeps the marker and no index file while another forget is still pending', () => {
+    const env = withIndex();
+    const first = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    good(prepareForget(env.store, depsOf({ newToken: tokens(TOKEN_B) }), [sid(S3)]));
+    tombstone(env, 1, S1);
+
+    expect(completeForget(env.store, depsOf(), first, { ok: true })).toEqual(ok(undefined));
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+    expect(hasFile(env, MARKER_FILE)).toBe(true);
+  });
+
+  it('removes the marker and writes the index when the purge ran but its cleanup is open', () => {
+    const env = withIndex();
+    const stages = failingStages(5);
+    const token = good(prepareForget(env.store, depsOf({ stages }), [sid(S1)])).token;
+    tombstone(env, 1, S1);
+
+    expect(completeForget(env.store, depsOf({ stages }), token, { ok: true }))
+      .toMatchObject({ ok: false, error: { code: 'CURATION_PURGE_INCOMPLETE' } });
+
+    expect(hasFile(env, MARKER_FILE)).toBe(false);
+    expect(readFileSync(hookFile(env, INDEX_FILE), 'utf8')).not.toContain('Line alpha');
+  });
+
+  it('does not turn a purge that ran into a failure when the index cannot be written afterwards', () => {
+    const env = withIndex();
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    tombstone(env, 1, S1);
+
+    expect(completeForget(env.store, depsOf({ archive: refusingFile('.tmp') }), token, { ok: true })).toEqual(ok(undefined));
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+    expect(count(env, 'pending_purges')).toBe(0);
   });
 });
 

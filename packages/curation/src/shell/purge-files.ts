@@ -3,6 +3,7 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
+import { INDEX_FILE, isHookFileName } from '../core/hook-files.js';
 import { INSTALL_RECORD_NAME } from '../core/install.js';
 import { claimIsLive } from './claims.js';
 import { STORE_DIR, STORE_FILE } from './db.js';
@@ -21,10 +22,22 @@ export interface PurgeFilesDeps extends SwitchEnv {
   readonly children: ChildControl;
 }
 
-/** The files that curation writes in its folder, in the order that the purge removes them: the journal goes before the database. */
-const KNOWN_FILES: readonly string[] = [
+/** The store files that curation writes in its folder, in the order that the purge removes them: the journal goes before the database. */
+const STORE_FILES: readonly string[] = [
   `${STORE_FILE}${NAMES.journalSuffix}`, STORE_FILE, NAMES.errorLog, `${NAMES.errorLog}.1`,
 ];
+
+/** True for a file that curation wrote: a store file, a file of the hook path, or a temporary file that a crash left. */
+const isKnownFile = (name: string): boolean => STORE_FILES.includes(name) || isHookFileName(name);
+
+/**
+ * The known names that the folder holds, in removal order. The index file goes first, so that no hook loads text while
+ * the store is taken down. The other files of the hook path and the temporary files follow the store files.
+ */
+function removalOrder(names: readonly string[]): readonly string[] {
+  const hookNames = names.filter(name => isHookFileName(name) && name !== INDEX_FILE);
+  return [INDEX_FILE, ...STORE_FILES, ...hookNames].filter(name => names.includes(name));
+}
 /** A curation folder with more entries than this holds foreign files, and the purge refuses it. */
 const MAX_FOLDER_ENTRIES = 64;
 
@@ -69,7 +82,7 @@ function listFolder(
 export function strayEntries(p: ProjectRef, archive: Pick<ArchivePort, 'guardPath'>): ShellResult<number> {
   const listed = listFolder(p, archive, 'read');
   if (!listed.ok) return listed;
-  return ok(listed.value === undefined ? 0 : listed.value.filter(name => !KNOWN_FILES.includes(name)).length);
+  return ok(listed.value === undefined ? 0 : listed.value.filter(name => !isKnownFile(name)).length);
 }
 
 /**
@@ -81,10 +94,8 @@ function removeFiles(p: ProjectRef, deps: PurgeFilesDeps): ShellResult<void> {
   const listed = listFolder(p, deps.archive, 'write');
   if (!listed.ok) return listed;
   if (listed.value === undefined) return ok(undefined);
-  const present = new Set(listed.value);
-  let failure: Result<never> | undefined = listed.value.some(name => !KNOWN_FILES.includes(name)) ? err('UNTRUSTED_FILE') : undefined;
-  for (const name of KNOWN_FILES) {
-    if (!present.has(name)) continue;
+  let failure: Result<never> | undefined = listed.value.some(name => !isKnownFile(name)) ? err('UNTRUSTED_FILE') : undefined;
+  for (const name of removalOrder(listed.value)) {
     const rel = join(STORE_DIR, name);
     const allowed = deps.archive.guardPath(p, rel, 'write');
     const removed = allowed.ok ? removePrivateFile(join(p.root, rel)) : allowed;
@@ -98,8 +109,8 @@ function removeFiles(p: ProjectRef, deps: PurgeFilesDeps): ShellResult<void> {
  * 1. The project of the call must be the project of `project.json`, and the store must be the store of that
  *    project; otherwise nothing is deleted and the call fails.
  * 2. The users of the store are stopped and kept out; the guarded devflow restore runs while its undo rows exist.
- * 3. The database, the journal and the logs are removed, then the stage files, then the empty folder. A file that
- *    is unknown or refused stays, and the call fails.
+ * 3. The index file is removed first, then the database, the journal, the logs and the other files of the hook path,
+ *    then the stage files, then the empty folder. A file that is unknown or refused stays, and the call fails.
  * 4. The install record is removed. A project with no store data passes the steps that have nothing to do.
  */
 export function purgeCuration(p: ProjectRef, deps: PurgeFilesDeps): ShellResult<void> {
