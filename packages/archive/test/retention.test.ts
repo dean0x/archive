@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { NAMES, err } from '@internal/contract';
@@ -174,5 +174,21 @@ describe('with retention_days set', () => {
     expect(expireSessions(p, { now: () => NOW })).toEqual(err('UNTRUSTED_FILE'));
     expect(unwrap(readTombstones(p))).toEqual([]);
     expect(filesOf(SESSION).every(file => existsSync(file))).toBe(true);
+  });
+
+  it('expires the session but reports UNTRUSTED_FILE when an old index generation is not private and stays', () => {
+    oldAndRecent();
+    const doomed = filesOf(SESSION);
+    // An old generation that still holds the words of the session, and that fails its write guard.
+    const stale = join(archiveDir(), `index-${state().index_gen + 1}.db`);
+    copyFileSync(join(archiveDir(), `index-${state().index_gen}.db`), stale);
+    chmodSync(stale, 0o644);
+
+    expect(expireSessions(p, { now: () => NOW })).toEqual(err('UNTRUSTED_FILE'));
+    expect(unwrap(readTombstones(p))).toHaveLength(1);
+    expect(doomed.some(file => existsSync(file))).toBe(false);
+    expect(indexedWords('zebra')).toBe(0);
+    expect(existsSync(stale)).toBe(true);
+    expect(wordsIn('zebra')).toEqual([stale]);
   });
 });
