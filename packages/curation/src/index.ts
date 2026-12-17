@@ -19,6 +19,24 @@ export const handlers = createCurationHandlers({
 
 let loaded: Lifecycle | undefined;
 
+/** Node prints this one notice when `node:sqlite` loads. It is no news to the user of a command. */
+function isSqliteNotice(warning: unknown, rest: readonly unknown[]): boolean {
+  return typeof warning === 'string' && warning.startsWith('SQLite ') && rest[0] === 'ExperimentalWarning';
+}
+
+/** Run an import that loads SQLite, with that one notice hidden. Every other warning goes through. */
+async function quietImport<T>(load: () => Promise<T>): Promise<T> {
+  const emit = process.emitWarning;
+  process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
+    if (!isSqliteNotice(warning, rest)) Reflect.apply(emit, process, [warning, ...rest]);
+  }) as typeof process.emitWarning;
+  try {
+    return await load();
+  } finally {
+    process.emitWarning = emit;
+  }
+}
+
 /**
  * Load the lifecycle (the store, the install lock waits, the devflow switch). The contract types `install`,
  * `uninstall`, `purge` and `forget` as synchronous, so a caller awaits this once before it calls them. A failed load
@@ -27,7 +45,7 @@ let loaded: Lifecycle | undefined;
 export async function loadCuration(): Promise<Result<void>> {
   if (loaded !== undefined) return ok(undefined);
   try {
-    ({ lifecycle: loaded } = await import('./shell/lifecycle.js'));
+    ({ lifecycle: loaded } = await quietImport(() => import('./shell/lifecycle.js')));
     return ok(undefined);
   } catch {
     return err('INTERNAL');
@@ -58,7 +76,7 @@ export const doctor: Doctor = async p => {
 
 /** `curation <sub> [args]`: `argv` holds the subcommand and its arguments. A failed load throws, and the bin prints `INTERNAL`. */
 export async function runCurationCommand(argv: readonly string[], context: CliContext): Promise<CliResult> {
-  const { runCommand } = await import('./shell/cli.js');
+  const { runCommand } = await quietImport(() => import('./shell/cli.js'));
   return runCommand(argv, context);
 }
 
