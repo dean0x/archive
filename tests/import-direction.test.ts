@@ -119,7 +119,7 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
       // The detached capture worker, the lifecycle steps (install lock, purge, data folder), the doctor and the recall
       // engine may load the lock, SQLite and the runner. A hook never runs them: each is a dynamic import that its own
       // command takes at the first call (the internal command, `init`, `uninstall`, `doctor` and `recall`).
-      if (/(?:^|\/)(?:capture-worker|worker|service|doctor|engine)-[A-Z0-9]{8}\.js$/u.test(id)) {
+      if (/(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine)-[A-Z0-9]{8}\.js$/u.test(id)) {
         skipped.push(id);
         continue;
       }
@@ -135,9 +135,9 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
   expect(pending).toEqual([]);
   expect([...visited]).toEqual(expect.arrayContaining([expect.stringMatching(/\/hook-[^/]+\.js$/u)]));
   expect(forbidden).toEqual([]);
-  // The five dynamic edges exist, each target is in the build, and no walk went into any of them.
+  // The six dynamic edges exist, each target is in the build, and no walk went into any of them.
   expect(skipped.map(id => id.replace(/-[A-Z0-9]{8}\.js$/u, '')).sort()).toEqual([
-    './capture-worker', './doctor', './engine', './service', './worker',
+    './capture-worker', './doctor', './engine', './recall', './service', './worker',
   ]);
   const built = readdirSync(dist);
   for (const id of skipped) {

@@ -40,6 +40,19 @@ if (command === 'init' || command === 'uninstall' || command === 'doctor') {
   } catch {
     process.exit(0);
   }
+} else if (command === 'recall') {
+  // Recall runs in a terminal or through the Bash tool of a session. It prints the result or a fixed error, and it
+  // never throws. Its module loads here, so a hook process never loads the index or SQLite.
+  try {
+    const { runRecallCommand } = await import('./commands/recall.js');
+    const outcome = await runRecallCommand(process.argv.slice(3), { cwd: process.cwd() });
+    write(process.stdout, outcome.stdout);
+    write(process.stderr, outcome.stderr);
+    process.exitCode = outcome.exitCode;
+  } catch {
+    process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
+    process.exitCode = 1;
+  }
 } else if (command === NAMES.captureWorkerCommand && event === undefined) {
   // The worker is a detached process with no terminal. It never prints and it always exits zero.
   try {
