@@ -8,6 +8,7 @@ export const SESSIONS_PATH = archivePath(NAMES.sessionsDir);
 export const STATE_PATH = archivePath(NAMES.state);
 export const TOMBSTONES_PATH = archivePath(NAMES.tombstones);
 export const FEEDBACK_PATH = archivePath(NAMES.feedback);
+export const CONFIG_PATH = archivePath(NAMES.config);
 
 export interface SessionPaths {
   readonly dir: string;
