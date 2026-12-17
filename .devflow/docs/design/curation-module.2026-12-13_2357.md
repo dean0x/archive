@@ -531,3 +531,17 @@ These notes record build decisions from the PR 1 gates (Harden, Evaluate). They 
 - **Status review lines.** `status` already prints the last review time (amendment L-1) and review flag. PR 2 adds the "items changed by the last review" line.
 - **Purge through the guarded writer.** Explicit item purge runs through `guardedWrite` with `allowDisabled`. It checks the current generation, so a reinstall during the purge gives a stale refusal and a retry.
 - **Purge debt in every writer.** `guardedWrite` settles purge debt before it begins. A failed settle keeps the debt, the writer proceeds and `status` reports `purge incomplete` (amendment J-1).
+
+## Amendment R-2: PR 1 review fixes in PR 2 (2026-12-17)
+
+The PR 1 resolve round (review 2026-12-15_1330) made four items MUST for PR 2. The Orchestrator confirmed on 2026-12-17 that they are review fixes inside the approved plan. They are Step A of PR 2 and change only curation code. Steps 9 to 15 follow after archive PR #3 merges.
+
+- **B-5 (AC-10, Step 6).** The regex match also scans `outbox.note`. The owner of a hit is the `item_id` of the outbox row, and the key is the row `id`. The outbox read falls under the same page and row caps as the other tables. AC-10: the match list is items, history, graveyard, outbox and guarded stage files.
+- **S-4 (AC-10, Step 6).** A match on an absent database reports `complete: true` only when the stage scan finds no text and no `-journal` sidecar is left. A leftover sidecar gives `complete: false`. The stage scan runs in all cases.
+- **B-7 (AC-1, Steps 4-6).** No store table grows with no bound. Owners and limits:
+  - The retention transaction deletes the `session_scan`, `parked_batches` and `signal_keys` rows of each removed session, in the same transaction that marks its sources gone.
+  - The graveyard prune deletes the `history` rows of an item when it removes the last graveyard copy and no live item has that id.
+  - `ops` keeps at most `MAX_OPS_ROWS` rows. Each op write prunes the oldest rows.
+  - `signal_keys` keeps at most `MAX_SIGNAL_KEYS` rows. Each signal write prunes the oldest rows.
+  - The snapshot read does not fail for ever when the project has more sessions than its read cap. A test shows that the snapshot read passes after 5,000 sessions.
+- **S-7 (AC-10, Step 6).** After a purge, no kept row or notice holds words of the purged text. The `ops` row and the promotion notice keep a non-reversible reference (`purged-` plus a 16-hex SHA-256 prefix of the item id), not the item id. The notice keeps the skill path and source ids, as AC-10 requires: the skill file stays outside the store, and the user needs its path.
