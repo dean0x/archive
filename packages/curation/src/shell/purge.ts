@@ -284,16 +284,19 @@ function retentionPlan(
     items.push({ kind: 'put', item: after });
     if (after.state !== before.state) ops.push({ op: 'source-gone', itemId: before.id, fromState: before.state, toState: after.state });
   }
-  return ok({ nowMs, guard, items, ops, cursors: { named: [{ name: DELETIONS_CURSOR, position: cursor }] } });
+  return ok({
+    nowMs, guard, items, ops, expiredSessions: sessions, cursors: { named: [{ name: DELETIONS_CURSOR, position: cursor }] },
+  });
 }
 
 /**
  * Drain the archive deletion log before any budget check. First it finishes the recorded forgets that wait.
  * Then it reads at most 20 pages from the stored cursor until an empty page. A forget tombstone that no
  * pending token owns purges its sessions. A retention tombstone marks sources gone, keeps active items active
- * and expires a candidate whose sources are all gone; it never records a contradiction. Each page moves the
- * cursor in the transaction of its effects. A busy archive or store returns `LOCK_BUSY`, which is never a
- * batch failure. Run it again to continue.
+ * and expires a candidate whose sources are all gone; it never records a contradiction. In the same transaction
+ * it drops the position, parked ranges and signal keys of the session, which the archive never captures again.
+ * Each page moves the cursor in the transaction of its effects. A busy archive or store returns `LOCK_BUSY`,
+ * which is never a batch failure. Run it again to continue.
  *
  * All the store steps of one run share one deadline, which starts with the call. The run checks it before
  * each page and before each recorded forget. A spent deadline between pages ends the run with a report that

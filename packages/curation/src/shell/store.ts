@@ -5,8 +5,8 @@ import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { ItemCitation, Listing, ParkedView, StateCount } from '../core/report.js';
 import {
-  ITEM_STATES, MAX_ACTIVE, MAX_GRAVEYARD_ROWS, MAX_HISTORY_VERSIONS, MAX_OUTBOX_ROWS, MAX_SOURCE_SESSIONS,
-  applyUserAction, checkTransition, withinCaps,
+  ITEM_STATES, MAX_ACTIVE, MAX_GRAVEYARD_ROWS, MAX_HISTORY_VERSIONS, MAX_OPS_ROWS, MAX_OUTBOX_ROWS, MAX_SIGNAL_KEYS,
+  MAX_SOURCE_SESSIONS, applyUserAction, checkTransition, withinCaps,
 } from '../core/rules.js';
 import type { ItemCounts, ItemSource, ItemState, RuleItem } from '../core/rules.js';
 import { ITEM_TYPES, MAX_DELTA_CITATIONS, parseItemId } from '../core/schema.js';
@@ -80,6 +80,12 @@ export interface SnapshotOptions {
   readonly deadline: StoreDeadline;
   /** The item states to load. The default is the states that hold work: candidate, active and deprecated. */
   readonly states?: readonly ItemState[];
+  /**
+   * The sessions whose scan and delivery positions the snapshot carries, at most `MAX_SNAPSHOT_SESSIONS`.
+   * The default is none. A session without a stored position is left out. The store keeps one position row
+   * for each live session, so the snapshot reads these rows by key and never the whole table.
+   */
+  readonly sessions?: readonly SessionId[];
 }
 
 /** The fields that the hook loader needs for one active item. It carries no body and no history. */
@@ -93,7 +99,7 @@ export interface IndexItem {
   readonly activeSinceMs: number | null;
 }
 
-/** A snapshot never truncates: a store beyond these bounds is refused with a limit code. */
+/** A snapshot never truncates: a store or a request beyond these bounds is refused with a limit code. */
 export const MAX_SNAPSHOT_ITEMS = 500;
 export const MAX_SNAPSHOT_SESSIONS = 5_000;
 export const MAX_SNAPSHOT_CURSORS = 64;
@@ -231,10 +237,15 @@ function readHeader(tx: ReadTx): ShellResult<HeaderScan> {
   return position === undefined || upper === undefined ? damaged() : ok(Object.freeze({ position, upper }));
 }
 
-function readSessions(tx: ReadTx): ShellResult<readonly SessionPosition[]> {
-  const rows = tx.all(`SELECT session_id, scan_seq, deliver_seq, user_events, updated_ms FROM session_scan
-    ORDER BY session_id LIMIT ${MAX_SNAPSHOT_SESSIONS + 1}`);
-  if (rows.length > MAX_SNAPSHOT_SESSIONS) return curationErr('CURATION_LIMIT');
+/** The position rows of the named sessions, by key and in session order. A session with no row is left out. */
+function readSessions(tx: ReadTx, named: readonly SessionId[]): ShellResult<readonly SessionPosition[]> {
+  if (named.length > MAX_SNAPSHOT_SESSIONS) return curationErr('CURATION_LIMIT');
+  const rows: Row[] = [];
+  for (const id of [...new Set(named)].sort()) {
+    const row = tx.get(`SELECT session_id, scan_seq, deliver_seq, user_events, updated_ms FROM session_scan
+      WHERE session_id = ?`, id);
+    if (row !== undefined) rows.push(row);
+  }
   const sessions: SessionPosition[] = [];
   for (const row of rows) {
     const sessionId = sessionOf(row.session_id);
@@ -284,8 +295,8 @@ export function readClaim(tx: ReadTx): ShellResult<ClaimInfo | null> {
   return ok(Object.freeze({ generation, pid, claimedMs, heartbeatMs }));
 }
 
-function statePlaceholders(states: readonly ItemState[]): string {
-  return states.map(() => '?').join(', ');
+function placeholders(values: readonly unknown[]): string {
+  return values.map(() => '?').join(', ');
 }
 
 /**
@@ -299,13 +310,13 @@ export function readSnapshot(store: Store, options: SnapshotOptions): ShellResul
     if (!identity.ok) return identity;
     const counts = readCounts(tx);
     if (!counts.ok) return counts;
-    const items = states.length === 0 ? ok<readonly StoredItem[]>(Object.freeze([])) : loadItems(tx, `i.state IN (${statePlaceholders(states)})`, states);
+    const items = states.length === 0 ? ok<readonly StoredItem[]>(Object.freeze([])) : loadItems(tx, `i.state IN (${placeholders(states)})`, states);
     if (!items.ok) return items;
     const cursors = readCursors(tx);
     if (!cursors.ok) return cursors;
     const header = readHeader(tx);
     if (!header.ok) return header;
-    const sessions = readSessions(tx);
+    const sessions = readSessions(tx, options.sessions ?? []);
     if (!sessions.ok) return sessions;
     const budgets = readBudgets(tx);
     if (!budgets.ok) return budgets;
@@ -435,6 +446,12 @@ export interface CommitPlan {
   readonly cursors?: CursorMoves;
   readonly budget?: BudgetPatch;
   readonly parked?: readonly ParkedBatch[];
+  /**
+   * Sessions that the archive removed by retention. Their positions, parked ranges and signal keys go in the
+   * transaction of the plan, after the cursor moves. A removed session never returns, so no batch repeats.
+   * At most 200.
+   */
+  readonly expiredSessions?: readonly SessionId[];
   /** Outbox rows that the caller sent (`acknowledge`) or tried to send (`attempted`). At most 20 of each. */
   readonly outbox?: { readonly acknowledge?: readonly number[]; readonly attempted?: readonly number[] };
 }
@@ -596,7 +613,8 @@ function validatePlan(plan: CommitPlan): ShellResult<void> {
   if (!Number.isSafeInteger(plan.nowMs) || plan.nowMs < 0) return schema();
   const bounds: readonly (readonly [number | undefined, number])[] = [
     [plan.items?.length, MAX_PLAN_ITEMS], [plan.signals?.length, MAX_PLAN_SIGNALS], [plan.ops?.length, MAX_PLAN_OPS],
-    [plan.cursors?.sessions?.length, MAX_PLAN_SESSIONS], [plan.cursors?.named?.length, MAX_SNAPSHOT_CURSORS],
+    [plan.cursors?.sessions?.length, MAX_PLAN_SESSIONS], [plan.expiredSessions?.length, MAX_PLAN_SESSIONS],
+    [plan.cursors?.named?.length, MAX_SNAPSHOT_CURSORS],
     [plan.parked?.length, MAX_PLAN_PARKED], [plan.outbox?.acknowledge?.length, MAX_OUTBOX_BATCH],
     [plan.outbox?.attempted?.length, MAX_OUTBOX_BATCH],
   ];
@@ -700,9 +718,24 @@ function buryItem(tx: WriteTx, write: ItemBury, nowMs: number): ShellResult<void
   tx.run(`INSERT INTO graveyard_sources (graveyard_id, session_id, seq, gone)
     SELECT ?, session_id, seq, gone FROM item_sources WHERE item_id = ?`, graveId, write.itemId);
   tx.run('DELETE FROM items WHERE id = ?', write.itemId);
-  tx.run(`DELETE FROM graveyard WHERE id NOT IN
-    (SELECT id FROM graveyard ORDER BY removed_ms DESC, id DESC LIMIT ?)`, MAX_GRAVEYARD_ROWS);
+  pruneGraveyard(tx);
   return ok(undefined);
+}
+
+// The newest graveyard rows, which the prune keeps.
+const NEWEST_GRAVES = 'SELECT id FROM graveyard ORDER BY removed_ms DESC, id DESC LIMIT ?';
+
+/**
+ * Keep the newest `MAX_GRAVEYARD_ROWS` graveyard rows. When the prune removes the last graveyard copy of an
+ * item and no item row has that id, the history of the item goes first: nothing else refers to it. The
+ * history links go with it by cascade.
+ */
+function pruneGraveyard(tx: WriteTx): void {
+  tx.run(`DELETE FROM history
+    WHERE item_id IN (SELECT item_id FROM graveyard WHERE id NOT IN (${NEWEST_GRAVES}))
+    AND item_id NOT IN (SELECT item_id FROM graveyard WHERE id IN (${NEWEST_GRAVES}))
+    AND item_id NOT IN (SELECT id FROM items)`, MAX_GRAVEYARD_ROWS, MAX_GRAVEYARD_ROWS);
+  tx.run(`DELETE FROM graveyard WHERE id NOT IN (${NEWEST_GRAVES})`, MAX_GRAVEYARD_ROWS);
 }
 
 function applyItems(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
@@ -737,6 +770,11 @@ function applyFeedback(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
       kind, signal.itemId, signal.sessionId, signal.citation, signal.note, plan.nowMs);
   }
   if (signals.length === 0) return ok(undefined);
+  // Keep the newest keys. The keys of this plan are the newest, and a plan holds far fewer signals than the cap.
+  // The key has no row id, so rows of the same time go by key order. A scalar `max` keeps the limit from going negative.
+  tx.run(`DELETE FROM signal_keys WHERE (item_id, session_id, kind) IN (
+    SELECT item_id, session_id, kind FROM signal_keys ORDER BY created_ms, item_id, session_id, kind
+    LIMIT max(0, (SELECT count(*) FROM signal_keys) - ?))`, MAX_SIGNAL_KEYS);
   const queued = int(tx.get('SELECT count(*) AS n FROM outbox') ?? {}, 'n');
   if (queued === undefined) return damaged();
   return queued > MAX_OUTBOX_ROWS ? curationErr('CURATION_OUTBOX_FULL') : ok(undefined);
@@ -784,6 +822,15 @@ function applyCursors(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
   return ok(undefined);
 }
 
+function applyExpired(tx: WriteTx, plan: CommitPlan): void {
+  const sessions = plan.expiredSessions ?? [];
+  if (sessions.length === 0) return;
+  // The statement text is fixed apart from its value markers. One scan of each table serves every session.
+  for (const table of ['session_scan', 'parked_batches', 'signal_keys']) {
+    tx.run(`DELETE FROM ${table} WHERE session_id IN (${placeholders(sessions)})`, ...sessions);
+  }
+}
+
 function applyBudget(tx: WriteTx, plan: CommitPlan): void {
   const patch = plan.budget;
   if (patch !== undefined) {
@@ -819,6 +866,8 @@ export function writeOp(
   const { op, itemId, fromState, toState } = record;
   tx.run('INSERT INTO ops (at_ms, op, item_id, from_state, to_state, revision) VALUES (?, ?, ?, ?, ?, ?)',
     nowMs, op, itemId ?? null, fromState ?? null, toState ?? null, revision);
+  // Keep the newest rows. The offset row is the newest row that goes; a table within the cap has no such row.
+  tx.run('DELETE FROM ops WHERE id <= (SELECT id FROM ops ORDER BY id DESC LIMIT 1 OFFSET ?)', MAX_OPS_ROWS);
 }
 
 function applyOps(tx: WriteTx, plan: CommitPlan, revision: number): void {
@@ -832,6 +881,7 @@ function applyPlan(tx: WriteTx, identity: StoreIdentity, plan: CommitPlan): Shel
     const done = step(tx, plan);
     if (!done.ok) return done;
   }
+  applyExpired(tx, plan);
   applyBudget(tx, plan);
   applyOps(tx, plan, identity.revision + 1);
   const changed = totalChanges(tx) > before;

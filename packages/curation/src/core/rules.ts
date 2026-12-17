@@ -49,10 +49,13 @@ export const MAX_ACTIVE = 30;
 export const MAX_ACTIVE_PER_TYPE = 10;
 export const MAX_CANDIDATES = 50;
 export const MAX_SOURCE_SESSIONS = 20;
-// Retention bounds of the store: versions per item, buried items and queued feedback rows.
+// Retention bounds of the store: versions per item, buried items, queued feedback rows, operation records
+// and the durable keys of sent signals.
 export const MAX_HISTORY_VERSIONS = 3;
 export const MAX_GRAVEYARD_ROWS = 200;
 export const MAX_OUTBOX_ROWS = 200;
+export const MAX_OPS_ROWS = 1_000;
+export const MAX_SIGNAL_KEYS = 20_000;
 const DAY_MS = 86_400_000;
 const CANDIDATE_TTL_MS = 60 * DAY_MS;
 const INACTIVE_TTL_MS = 90 * DAY_MS;

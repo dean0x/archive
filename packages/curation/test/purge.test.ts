@@ -23,7 +23,7 @@ import type { ChildControl, ForgetOptions, PurgeArchive, PurgeDeps } from '../sr
 import { purgeItems, purgeSessions, settlePurgeDebt } from '../src/shell/purge-tx.js';
 import type { StagePort, StageText } from '../src/shell/ports.js';
 import type { PurgeEnv } from '../src/shell/purge-tx.js';
-import { commitPlan, readActiveIndex, readSnapshot, verifyGuard } from '../src/shell/store.js';
+import { MAX_SNAPSHOT_SESSIONS, commitPlan, readActiveIndex, readSnapshot, verifyGuard } from '../src/shell/store.js';
 import type { ClaimInfo, CommitPlan, ItemWrite } from '../src/shell/store.js';
 import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
 import { createArchiveStub } from './fixtures/archive-stub.js';
@@ -841,6 +841,58 @@ describe('the deletion drain', () => {
     expect(count(env, 'signals', `kind = 'contradicted'`)).toBe(0);
     expect(count(env, 'history')).toBeGreaterThan(0);
     expect(deletionsCursor(env)).toBe(1);
+  });
+
+  it('drops the position, parked ranges and signal keys of a retention session, and those of no other session', () => {
+    const env = setup();
+    seedWorld(env);
+    tombstone(env, 1, S1, 'retention');
+    expect(count(env, 'session_scan')).toBe(2);
+    expect(count(env, 'parked_batches', `session_id = '${sid(S1)}'`)).toBe(1);
+    expect(count(env, 'signal_keys', `session_id = '${sid(S1)}'`)).toBe(1);
+    const signals = count(env, 'signals');
+    const outbox = count(env, 'outbox');
+
+    good(drainDeletions(env.store, depsOf()));
+
+    expect(count(env, 'session_scan', `session_id = '${sid(S1)}'`)).toBe(0);
+    expect(count(env, 'parked_batches', `session_id = '${sid(S1)}'`)).toBe(0);
+    expect(count(env, 'signal_keys', `session_id = '${sid(S1)}'`)).toBe(0);
+    expect(count(env, 'session_scan', `session_id = '${sid(S3)}'`)).toBe(1);
+    expect(count(env, 'signal_keys', `session_id = '${sid(S3)}'`)).toBe(1);
+    expect(count(env, 'signals')).toBe(signals);
+    expect(count(env, 'outbox')).toBe(outbox);
+    expect(rows(env, `SELECT gone FROM item_sources WHERE session_id = '${sid(S1)}'`).every(row => row.gone === 1)).toBe(true);
+  });
+
+  it('drops the rows of a retention session even when no item cites it', () => {
+    const env = setup();
+    raw(env, db => {
+      db.prepare('INSERT INTO session_scan (session_id, scan_seq, deliver_seq, user_events, updated_ms) VALUES (?, 3, 3, 1, 1)')
+        .run(sid(S2));
+    });
+    tombstone(env, 1, S2, 'retention');
+
+    good(drainDeletions(env.store, depsOf()));
+
+    expect(count(env, 'session_scan')).toBe(0);
+  });
+
+  it('keeps the snapshot readable when more sessions than the snapshot cap were scanned', () => {
+    const env = setup();
+    raw(env, db => {
+      const insert = db.prepare('INSERT INTO session_scan (session_id, scan_seq, deliver_seq, user_events, updated_ms) VALUES (?, 1, 1, 1, 1)');
+      db.exec('BEGIN');
+      for (let n = 1; n <= MAX_SNAPSHOT_SESSIONS + 2; n++) insert.run(sid(n));
+      db.exec('COMMIT');
+    });
+    tombstone(env, 1, 1, 'retention');
+    tombstone(env, 2, 2, 'retention');
+
+    good(drainDeletions(env.store, depsOf()));
+
+    expect(count(env, 'session_scan')).toBe(MAX_SNAPSHOT_SESSIONS);
+    expect(readSnapshot(env.store, { deadline: limit })).toMatchObject({ ok: true });
   });
 
   it('purges a forget tombstone that no pending token owns, and leaves one that a token owns to that token', () => {
