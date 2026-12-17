@@ -1039,6 +1039,37 @@ describe('match', () => {
     expect(readFileSync(skill, 'utf8')).toBe(`skill text ${MARKER}`);
   });
 
+  it('scans the note of an outbox row and returns the item of a matching row only', () => {
+    const env = setup();
+    commit(env, { items: [put('live', KEEP, [S1]), put('plain', KEEP, [S3])] });
+    commit(env, {
+      signals: [
+        { itemId: itemId('live'), sessionId: sid(S1), kind: 'applied', citation: null, note: `note ${MARKER}` },
+        { itemId: itemId('plain'), sessionId: sid(S3), kind: 'applied', citation: null, note: 'a clean note' },
+      ],
+    });
+
+    expect(hitIds(matchCopies(env.project, new RegExp(MARKER), 5_000, matchDeps())))
+      .toEqual({ ids: [itemId('live')], complete: true });
+    expect(hitIds(matchCopies(env.project, /no such note/, 5_000, matchDeps())))
+      .toEqual({ ids: [], complete: true });
+  });
+
+  it('reads an outbox of more than one page under the one deadline', () => {
+    const env = setup();
+    commit(env, { items: [put('live', KEEP, [S1])] });
+    raw(env, db => {
+      const outbox = db.prepare(`INSERT INTO outbox (kind, item_id, session_id, note, created_ms)
+        VALUES ('item_applied', ?, ?, ?, ?)`);
+      for (let index = 0; index < 250; index += 1) {
+        outbox.run(itemId(index === 249 ? 'tail' : 'live'), sid(S1), index === 249 ? `tail ${MARKER}` : 'noise', T0);
+      }
+    });
+
+    expect(hitIds(matchCopies(env.project, new RegExp(MARKER), 5_000, matchDeps())))
+      .toEqual({ ids: [itemId('tail')], complete: true });
+  });
+
   it('reports a project without a store as clean, because it holds no text', () => {
     const project = createTestProject();
 

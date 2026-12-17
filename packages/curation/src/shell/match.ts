@@ -105,6 +105,8 @@ const TABLES: readonly Table[] = Object.freeze([
     fields: ['title', 'line', 'body', 'why'], start: 0 },
   { sql: `SELECT item_id AS owner, id AS key, title, line, body, why, reason FROM graveyard
     WHERE id > ? ORDER BY id LIMIT ?`, fields: ['title', 'line', 'body', 'why', 'reason'], start: 0 },
+  { sql: 'SELECT item_id AS owner, id AS key, note FROM outbox WHERE id > ? ORDER BY id LIMIT ?',
+    fields: ['note'], start: 0 },
 ]);
 
 function addHits(hits: Set<string>, owners: readonly string[], indexes: readonly number[]): void {
@@ -168,8 +170,8 @@ function outcome(hits: ReadonlySet<string>, complete: boolean): Result<MatchResu
 }
 
 /**
- * Match a regex against the text of items, history versions, graveyard entries and guarded stage files,
- * under one deadline, and return item ids only. The regex runs in a bounded worker thread that is
+ * Match a regex against the text of items, history versions, graveyard entries, outbox notes and guarded
+ * stage files, under one deadline, and return item ids only. The regex runs in a bounded worker thread that is
  * terminated at the deadline. A bad regex, a bad deadline, a guard or store refusal, a worker error and an
  * expired deadline all return `complete: false` with the hits found so far: the caller reports not clean.
  * A project without a store holds no text and reports clean. The scan reads the database in one read
