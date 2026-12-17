@@ -1960,3 +1960,38 @@ describe('the time budget of one call', () => {
     expect(pending(env)).toEqual([]);
   });
 });
+
+describe('purge residue in the database file', () => {
+  // Many rows of different length, so that the purge moves rows between pages. A moved row can leave an old copy in
+  // the free space of a live page, which secure delete alone does not clear.
+  function largeItem(n: number, mark: string, session: number, version: number): RuleItem {
+    const slug = `row-${String(n).padStart(3, '0')}`;
+    const pad = 'x'.repeat(100 + ((n * 37 + version * 101) % 700));
+    return ruleItem(slug, mark, [session], {
+      state: n % 4 === 0 ? 'active' : 'candidate',
+      fields: { type: (['decision', 'pitfall', 'lesson'] as const)[n % 3] ?? 'lesson', title: `Title ${mark} ${version}`, line: `Line ${slug}`, body: `Body ${mark}${n} ${pad}`, why: `Why ${mark}${n}` },
+    });
+  }
+
+  it('leaves no byte of the purged items in any file after a purge of many rows of mixed length', () => {
+    const env = setup();
+    // Within the caps of the store: 15 active items of three types and 45 candidates.
+    const ROWS = 60;
+    for (let version = 0; version < 4; version += 1) {
+      const items = Array.from({ length: ROWS }, (_, n) => {
+        const purged = n % 2 === 0;
+        const item = largeItem(n, purged ? MARKER : KEEP, purged ? S1 : S3, version);
+        return { kind: 'put' as const, item, evidence: [cite(purged ? S1 : S3, version + 1)] };
+      });
+      commit(env, { nowMs: T0 + 10 + version, items });
+    }
+    expect(readFileSync(env.dbPath).includes(MARKER)).toBe(true);
+
+    good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+    const files = readdirSync(env.curationDir).filter(name => name.startsWith('curation.db'));
+    expect(files).toEqual(['curation.db']);
+    for (const name of files) expect(readFileSync(join(env.curationDir, name)).includes(MARKER)).toBe(false);
+    expect(readFileSync(env.dbPath).includes(KEEP)).toBe(true);
+  });
+});
