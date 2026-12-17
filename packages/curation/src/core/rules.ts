@@ -124,8 +124,18 @@ function extendSources(
   return ok([...bySession.values()]);
 }
 
+/** The curator reads only main-agent user, assistant and summary events. */
+export function isEligible({ agent, kind }: Pick<ArchiveEvent, 'kind' | 'agent'>): boolean {
+  return agent === 'main' && (kind === 'user' || kind === 'assistant' || kind === 'summary');
+}
+
+/** A main-agent user event is the only evidence of what the user wants. */
+export function isEligibleUser({ agent, kind }: Pick<ArchiveEvent, 'kind' | 'agent'>): boolean {
+  return agent === 'main' && kind === 'user';
+}
+
 function hasMainUser(evidence: readonly BoundCitation[]): boolean {
-  return evidence.some(({ agent, kind }) => agent === 'main' && kind === 'user');
+  return evidence.some(isEligibleUser);
 }
 
 function canActivate(sources: readonly ItemSource[], evidence: readonly BoundCitation[]): boolean {
