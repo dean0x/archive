@@ -1,6 +1,33 @@
-import { describe, expect, it } from 'vitest';
+import { EventEmitter } from 'node:events';
+import {
+  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync,
+  statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { NAMES, err, ok, parseSessionId } from '@internal/contract';
+import type { ArchiveEvent, SessionId } from '@internal/contract';
+import { describe, expect, it, vi } from 'vitest';
+import { SYSTEM_PROMPT, packBatch } from '../src/core/curator-io.js';
+import type { PackedBatch } from '../src/core/curator-io.js';
 import { unwrapEnvelope } from '../src/core/envelope.js';
-import { MIN_CLAUDE_VERSION, versionAtLeast } from '../src/core/install.js';
+import type { ShellResult } from '../src/core/errors.js';
+import { INSTALL_RECORD_NAME, MIN_CLAUDE_VERSION, encodeInstallRecord, parseInstallRecord, versionAtLeast } from '../src/core/install.js';
+import { logCurationError } from '../src/shell/errlog.js';
+import { git } from '../src/shell/git.js';
+import { install } from '../src/shell/install.js';
+import type { EnvMap, InstallDeps } from '../src/shell/install.js';
+import { archive, noStages } from '../src/shell/ports.js';
+import { CURATOR_ARGV, createVersionRunner, runCurator } from '../src/shell/spawn.js';
+import type { ChildLike, CuratorDeps, CuratorRun, VersionRunner } from '../src/shell/spawn.js';
+import { unwrap } from '../../../tests/helpers/archive-project.js';
+import { stoppedClock } from './fixtures/busy.js';
+import { createTestProject, useHomeTrap } from './fixtures/env.js';
+import type { TestProject } from './fixtures/env.js';
+
+useHomeTrap();
 
 const codeOf = (result: { readonly ok: boolean; readonly error?: { readonly code: string } }): string =>
   result.ok ? 'ok' : (result.error?.code ?? 'none');
@@ -83,5 +110,690 @@ describe('the version floor', () => {
   it('refuses a text that is not a version number', () => {
     expect(versionAtLeast('abc', MIN_CLAUDE_VERSION)).toBe(false);
     expect(versionAtLeast('', MIN_CLAUDE_VERSION)).toBe(false);
+  });
+});
+
+// ---- the model child, with the fake `claude` ----
+
+const FIXTURE = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url));
+const T0 = 1_700_000_000_000;
+const SESSION: SessionId = unwrap(parseSessionId('00000000-0000-4000-8000-000000000001'));
+const CITE = `${SESSION}#1`;
+const NODE_DIR = dirname(process.execPath);
+/** Long enough for the node start of the fake, short enough that a hung child fails the test at once. */
+const NORMAL = { runMs: 8_000, killMs: 4_000 };
+
+interface Dump {
+  readonly argv: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  readonly cwd: string;
+  readonly umask: number;
+  readonly pid: number;
+  readonly stdin: string;
+  readonly cwdEntries: readonly string[];
+  readonly cwdMode: number;
+}
+
+interface Rig {
+  readonly project: TestProject;
+  /** The folder of the fake `claude` and its files. */
+  readonly dir: string;
+  readonly path: string;
+  /** The temp root of the working folders: private, outside the project. */
+  readonly tmp: string;
+}
+
+function privateFolder(prefix: string): string {
+  return realpathSync(mkdtempSync(join(homedir(), prefix)));
+}
+
+function installDeps(pathValue: string): InstallDeps {
+  return {
+    archive, stages: noStages, git, now: () => T0, busyMs: 500, clock: stoppedClock, nameSuffix: () => 'testsuffix',
+    env: () => ({ PATH: pathValue }), cwd: () => homedir(),
+  };
+}
+
+/** A fake `claude` in its own folder, with the mode that the fixture reads. */
+function fakeClaude(config: Readonly<Record<string, unknown>>): { readonly dir: string; readonly path: string } {
+  const dir = privateFolder('tools-');
+  const path = join(dir, 'claude');
+  copyFileSync(FIXTURE, path);
+  chmodSync(path, 0o755);
+  writeFileSync(join(dir, 'mode.json'), JSON.stringify(config));
+  return { dir, path };
+}
+
+/** A project with the fake `claude` installed through the real install, so the record is the real one. */
+function rig(config: Readonly<Record<string, unknown>>, options: { readonly installed?: boolean } = {}): Rig {
+  const project = createTestProject();
+  const claude = fakeClaude(config);
+  if (options.installed !== false) {
+    const done = install(project.project, installDeps(claude.dir));
+    if (!done.ok) throw new Error(done.error.code);
+  }
+  return { project, ...claude, tmp: privateFolder('tmp-') };
+}
+
+function sourceEnv(tmp: string, extra: Readonly<Record<string, string>> = {}): EnvMap {
+  return { PATH: `${NODE_DIR}:/usr/bin:/bin`, HOME: homedir(), USER: 'tester', LANG: 'C.UTF-8', TMPDIR: tmp, ...extra };
+}
+
+function event(seq: number, text: string): ArchiveEvent {
+  return {
+    seq, ts: '2026-12-17T10:00:00Z', kind: 'user', agent: 'main', tool: null, tool_use_id: null, head: null, text,
+    truncated: false, redactions: 0, source_uid: `h:${'0'.repeat(32)}`,
+  };
+}
+
+function batchOf(text = 'Never mock the store.'): PackedBatch {
+  const packed = packBatch({ mode: 'extract', items: [], entries: [{ sessionId: SESSION, event: event(1, text) }] });
+  if (!packed.ok) throw new Error(packed.error.code);
+  return packed.value;
+}
+
+function begin(r: Rig, over: Partial<CuratorDeps> = {}, batch: PackedBatch = batchOf()): CuratorRun {
+  return runCurator({ p: r.project.project, batch }, { archive, env: () => sourceEnv(r.tmp), limits: NORMAL, ...over });
+}
+
+const finish = (r: Rig, over: Partial<CuratorDeps> = {}, batch?: PackedBatch): Promise<ShellResult<unknown>> =>
+  begin(r, over, batch).result;
+
+function readJson<T>(dir: string, name: string): T | undefined {
+  try {
+    return JSON.parse(readFileSync(join(dir, name), 'utf8')) as T;
+  } catch {
+    return undefined;
+  }
+}
+
+/** macOS adds this variable to every process that it starts. The code under test does not pass it. */
+const OS_ADDED = '__CF_USER_TEXT_ENCODING';
+
+function withoutOsVariables(dump: Dump | undefined): Dump | undefined {
+  if (dump === undefined) return undefined;
+  const { [OS_ADDED]: _added, ...env } = dump.env;
+  return { ...dump, env };
+}
+
+const dumpOf = (r: Rig): Dump | undefined => withoutOsVariables(readJson<Dump>(r.dir, 'dump.json'));
+const ran = (r: Rig, name: 'dump.json' | 'probe.json'): boolean => existsSync(join(r.dir, name));
+
+function seen(r: Rig): Dump {
+  const dump = dumpOf(r);
+  if (dump === undefined) throw new Error('The fake child did not start');
+  return dump;
+}
+
+async function untilStarted(r: Rig): Promise<Dump> {
+  for (let round = 0; round < 200; round += 1) {
+    const dump = dumpOf(r);
+    if (dump !== undefined) return dump;
+    await new Promise<void>(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error('The fake child never started');
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const after = (argv: readonly string[], flag: string): string | undefined => argv[argv.indexOf(flag) + 1];
+
+function writeRecord(r: Rig, bytes: Uint8Array): void {
+  unwrap(archive.writeAnchorSibling(r.project.project, INSTALL_RECORD_NAME, bytes));
+}
+
+function recordOf(r: Rig): { readonly path: string; readonly dev: string; readonly ino: string } {
+  return unwrap(parseInstallRecord(unwrap(archive.readAnchorSibling(r.project.project, INSTALL_RECORD_NAME))));
+}
+
+describe('a valid reply', () => {
+  it('AC-6 returns the deltas of a reply that binds to the sent batch', async () => {
+    const reply = JSON.stringify({ deltas: [{
+      kind: 'add', citations: [CITE],
+      fields: { type: 'lesson', title: 'Use real stores', line: 'Use a real store in tests.', body: 'A mock hides faults.', why: 'A mock store passed while the real store failed.' },
+    }] });
+    const r = rig({ mode: 'valid', reply });
+
+    const result = await finish(r);
+
+    expect(result).toMatchObject({ ok: true, value: [{ kind: 'add', fields: { title: 'Use real stores' }, citations: [{ sessionId: SESSION, seq: 1 }] }] });
+  });
+
+  it('AC-3 refuses a reply that cites an event that was never sent', async () => {
+    const reply = JSON.stringify({ deltas: [{ kind: 'reinforce', itemId: 'use-real-abc123', citations: [`${SESSION}#9`] }] });
+    const r = rig({ mode: 'valid', reply });
+
+    expect(codeOf(await finish(r))).toBe('CURATION_EVIDENCE');
+  });
+
+  it('AC-6 returns an empty delta set for an empty reply', async () => {
+    expect(await finish(rig({ mode: 'valid' }))).toEqual({ ok: true, value: [] });
+  });
+});
+
+describe('the child arguments and input', () => {
+  // TP-49
+  it('TP-49 starts the child with no tool, a strict empty MCP config, one turn, no hook, user settings only and no stored session', async () => {
+    const r = rig({ mode: 'valid' });
+
+    await finish(r);
+
+    const { argv } = seen(r);
+    expect(argv).toEqual(CURATOR_ARGV);
+    expect(argv[0]).toBe('-p');
+    expect(argv).not.toContain('--bare');
+    expect(after(argv, '--tools')).toBe('');
+    expect(argv).toContain('--strict-mcp-config');
+    expect(after(argv, '--mcp-config')).toBe('{"mcpServers":{}}');
+    expect(after(argv, '--max-turns')).toBe('1');
+    expect(JSON.parse(after(argv, '--settings') ?? '')).toEqual({ disableAllHooks: true });
+    expect(after(argv, '--setting-sources')).toBe('user');
+    expect(argv).toContain('--safe-mode');
+    expect(after(argv, '--permission-mode')).toBe('dontAsk');
+    expect(argv).toContain('--disable-slash-commands');
+    expect(argv).toContain('--no-session-persistence');
+    expect(after(argv, '--output-format')).toBe('json');
+  });
+
+  // TP-49
+  it('TP-49 starts the file of the record by argv with no shell, in the working folder, with a piped stdin and no stderr', async () => {
+    const r = rig({ mode: 'valid' });
+    const calls: { file: string; args: readonly string[]; options: Record<string, unknown> }[] = [];
+    const { child } = stuckChild();
+
+    await finish(r, { limits: { runMs: 30, killMs: 30 }, spawn: (file, args, options) => {
+      calls.push({ file, args, options: { ...options } });
+      return child;
+    } });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ file: r.path, args: CURATOR_ARGV, options: { shell: false, stdio: ['pipe', 'pipe', 'ignore'] } });
+    expect(dirname(String(calls[0]?.options.cwd))).toBe(r.tmp);
+  });
+
+  // TP-58
+  it('TP-58 sends the fixed instructions as the system prompt and the events as JSON on stdin only', async () => {
+    const marker = 'zq-synthetic-event-text';
+    const r = rig({ mode: 'valid' });
+    const batch = batchOf(`Never mock the store ${marker}.`);
+
+    await finish(r, {}, batch);
+
+    const dump = seen(r);
+    expect(after(dump.argv, '--system-prompt')).toBe(SYSTEM_PROMPT);
+    expect(SYSTEM_PROMPT).not.toContain(marker);
+    expect(dump.stdin).toBe(batch.stdin);
+    expect(JSON.parse(dump.stdin)).toMatchObject({ mode: 'extract', events: [{ cite: CITE, kind: 'user', text: expect.stringContaining(marker) }] });
+    expect(dump.argv.join('\n')).not.toContain(marker);
+    expect(Object.values(dump.env).join('\n')).not.toContain(marker);
+  });
+
+  it('AC-15 refuses an input over the 40,000 character cap before any start', async () => {
+    const r = rig({ mode: 'valid' });
+
+    const result = await finish(r, {}, { ...batchOf(), stdin: 'x'.repeat(40_001) });
+
+    expect(codeOf(result)).toBe('CURATION_LIMIT');
+    expect(ran(r, 'probe.json') || ran(r, 'dump.json')).toBe(false);
+  });
+});
+
+describe('the child environment', () => {
+  // TP-48
+  it('TP-48 gives the child only the allow list, the recursion guard and the two context switches', async () => {
+    const r = rig({ mode: 'valid' });
+    const source = sourceEnv(r.tmp, {
+      ANTHROPIC_API_KEY: 'synthetic-key', ANTHROPIC_AUTH_TOKEN: 'synthetic-token', ANTHROPIC_BASE_URL: 'http://127.0.0.1:1',
+      CLAUDE_CONFIG_DIR: '/synthetic/config', CLAUDE_CODE_USE_BEDROCK: '1', HTTPS_PROXY: 'http://127.0.0.1:2',
+      CLAUDE_PROJECT_DIR: r.project.root, [NAMES.projectRootEnv]: r.project.root, SECRET_TOKEN: 'synthetic-secret',
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '0', [NAMES.internalEnv]: '0',
+    });
+
+    await finish(r, { env: () => source });
+
+    expect(seen(r).env).toEqual({
+      PATH: source.PATH, HOME: source.HOME, USER: 'tester', LANG: 'C.UTF-8', TMPDIR: r.tmp, [NAMES.internalEnv]: '1',
+      CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+    });
+  });
+
+  // TP-48
+  it('TP-48 drops an allowed variable that is empty or holds a NUL byte', async () => {
+    const r = rig({ mode: 'valid' });
+
+    await finish(r, { env: () => sourceEnv(r.tmp, { USER: '', LANG: 'C\0x' }) });
+
+    expect(Object.keys(seen(r).env)).not.toContain('USER');
+    expect(Object.keys(seen(r).env)).not.toContain('LANG');
+  });
+
+  // TP-48 TP-136
+  it('TP-48 TP-136 probes the version by argv in the folder of the file with the base environment and the guard', () => {
+    const r = rig({ mode: 'valid', version: '2.1.7 (Claude Code)' });
+    const env = sourceEnv(r.tmp, { SECRET_TOKEN: 'synthetic-secret', ANTHROPIC_API_KEY: 'synthetic-key', CLAUDE_CONFIG_DIR: '/synthetic/config' });
+
+    const result = createVersionRunner({ archive, env: () => env })(r.project.project);
+
+    expect(result).toEqual(ok('2.1.7 (Claude Code)\n'));
+    const probe = withoutOsVariables(readJson<Dump>(r.dir, 'probe.json'));
+    expect(probe?.argv).toEqual(['--version']);
+    expect(probe?.cwd).toBe(r.dir);
+    expect(probe?.env).toEqual({ PATH: env.PATH, HOME: env.HOME, USER: 'tester', LANG: 'C.UTF-8', TMPDIR: r.tmp, [NAMES.internalEnv]: '1' });
+  });
+
+  // TP-136
+  it('TP-136 reports a probe that fails as IO_ERROR', () => {
+    const r = rig({ mode: 'valid', version: 'fail' });
+
+    expect(createVersionRunner({ archive, env: () => sourceEnv(r.tmp) })(r.project.project)).toEqual(err('IO_ERROR'));
+  });
+});
+
+describe('the working folder', () => {
+  // TP-50
+  it('TP-50 runs the child in a new, empty, private folder under the temp root and removes it after the call', async () => {
+    const r = rig({ mode: 'valid' });
+
+    await finish(r);
+    const first = seen(r);
+    await finish(r);
+    const second = seen(r);
+
+    for (const dump of [first, second]) {
+      expect(dirname(dump.cwd)).toBe(r.tmp);
+      expect(dump.cwd.startsWith(r.project.root)).toBe(false);
+      expect(dump.cwdEntries).toEqual([]);
+      expect(dump.cwdMode).toBe(0o700);
+    }
+    expect(second.cwd).not.toBe(first.cwd);
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  // TP-50
+  it('TP-50 removes the folder after a failed call too', async () => {
+    const r = rig({ mode: 'sign-out' });
+
+    expect(codeOf(await finish(r))).toBe('CURATION_SIGNED_OUT');
+
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  // TP-50
+  it('TP-50 removes what the child left, and a link in the folder never leads the removal outside it', async () => {
+    const outside = privateFolder('outside-');
+    writeFileSync(join(outside, 'keep.txt'), 'synthetic');
+    const r = rig({ mode: 'litter', target: outside });
+
+    expect(await finish(r)).toEqual({ ok: true, value: [] });
+
+    expect(readdirSync(r.tmp)).toEqual([]);
+    expect(readFileSync(join(outside, 'keep.txt'), 'utf8')).toBe('synthetic');
+  });
+
+  // TP-50
+  it('TP-50 reports a folder that it cannot remove, and leaves it, when the child left a tree over the depth bound', async () => {
+    const r = rig({ mode: 'deep' });
+
+    expect(codeOf(await finish(r))).toBe('LIMIT_TOO_LARGE');
+
+    expect(readdirSync(r.tmp)).toHaveLength(1);
+  });
+
+  // TP-50
+  it('TP-50 removes the folder when the start of the child throws', async () => {
+    const r = rig({ mode: 'valid' });
+
+    const result = await finish(r, { spawn: () => { throw new Error('synthetic failure'); } });
+
+    expect(result).toEqual(err('IO_ERROR'));
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  describe('TP-50 refuses an unsafe temp root with a safe code and starts nothing', () => {
+    const unsafe: [string, (r: Rig) => EnvMap][] = [
+      ['an unset TMPDIR', r => { const { TMPDIR: _unset, ...rest } = sourceEnv(r.tmp); return rest; }],
+      ['a relative path', r => sourceEnv(r.tmp, { TMPDIR: 'relative/tmp' })],
+      ['a missing folder', r => sourceEnv(r.tmp, { TMPDIR: join(r.tmp, 'missing') })],
+      ['a file', r => {
+        const file = join(r.tmp, 'file');
+        writeFileSync(file, 'synthetic');
+        return sourceEnv(r.tmp, { TMPDIR: file });
+      }],
+      ['a folder inside the project', r => {
+        const inside = join(r.project.root, 'scratch');
+        mkdirSync(inside, { mode: 0o700 });
+        return sourceEnv(r.tmp, { TMPDIR: inside });
+      }],
+      ['a link to a folder inside the project', r => {
+        const inside = join(r.project.root, 'scratch');
+        mkdirSync(inside, { mode: 0o700 });
+        symlinkSync(inside, join(r.tmp, 'link'));
+        return sourceEnv(r.tmp, { TMPDIR: join(r.tmp, 'link') });
+      }],
+      ['a folder that other accounts can write', r => {
+        const open = join(r.tmp, 'open');
+        mkdirSync(open);
+        chmodSync(open, 0o777);
+        return sourceEnv(r.tmp, { TMPDIR: open });
+      }],
+    ];
+
+    it.each(unsafe)('%s', async (_title, makeEnv) => {
+      const r = rig({ mode: 'valid' });
+      const env = makeEnv(r);
+      const before = readdirSync(r.tmp).sort();
+
+      const result = await finish(r, { env: () => env });
+
+      expect(codeOf(result)).toBe('UNTRUSTED_FILE');
+      expect(ran(r, 'dump.json')).toBe(false);
+      expect(readdirSync(r.tmp).sort()).toEqual(before);
+    });
+  });
+
+  // TP-50
+  it('TP-50 refuses a folder name that is not one plain name', async () => {
+    const r = rig({ mode: 'valid' });
+
+    expect(codeOf(await finish(r, { nameSuffix: () => '../escape' }))).toBe('BAD_INPUT');
+
+    expect(ran(r, 'dump.json')).toBe(false);
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  // TP-52
+  it('TP-52 starts the child with umask 077, so the files that it makes are private, and restores the umask of the caller', async () => {
+    const r = rig({ mode: 'valid' });
+    const before = process.umask(0o022);
+    try {
+      await finish(r);
+      expect(process.umask()).toBe(0o022);
+    } finally {
+      process.umask(before);
+    }
+
+    expect(seen(r).umask).toBe(0o077);
+    expect(statSync(join(r.dir, 'dump.json')).mode & 0o777).toBe(0o600);
+  });
+});
+
+describe('the trusted executable', () => {
+  // TP-53
+  it('TP-53 starts the recorded file even when a different claude comes first on the search path', async () => {
+    const r = rig({ mode: 'valid' });
+    const decoy = fakeClaude({ mode: 'valid' });
+    const env = sourceEnv(r.tmp, { PATH: `${decoy.dir}:${NODE_DIR}:/usr/bin:/bin` });
+
+    expect(await finish(r, { env: () => env })).toEqual({ ok: true, value: [] });
+
+    expect(ran(r, 'dump.json')).toBe(true);
+    expect(existsSync(join(decoy.dir, 'dump.json')) || existsSync(join(decoy.dir, 'probe.json'))).toBe(false);
+  });
+
+  // TP-55
+  describe('TP-55 refuses to probe or launch when the trusted record or the file fails its check', () => {
+    const cases: [string, string, (r: Rig) => void][] = [
+      ['the file was replaced by a copy', 'UNTRUSTED_FILE', r => {
+        const copy = join(r.dir, 'copy');
+        copyFileSync(r.path, copy);
+        chmodSync(copy, 0o755);
+        renameSync(copy, r.path);
+      }],
+      ['the record holds another inode', 'UNTRUSTED_FILE', r => {
+        const record = recordOf(r);
+        writeRecord(r, encodeInstallRecord({ ...record, ino: String(BigInt(record.ino) + 1n) }));
+      }],
+      ['the record is not valid', 'UNTRUSTED_FILE', r => { writeRecord(r, new TextEncoder().encode('not a record')); }],
+      ['the record names a file in the project', 'UNTRUSTED_FILE', r => {
+        writeRecord(r, encodeInstallRecord({ path: join(r.project.root, 'claude'), dev: '1', ino: '1' }));
+      }],
+      ['the file lost its mode', 'UNTRUSTED_FILE', r => { chmodSync(r.path, 0o775); }],
+      ['the file is gone', 'NOT_FOUND', r => { rmSync(r.path); }],
+    ];
+
+    it.each(cases)('%s', async (_title, code, change) => {
+      const r = rig({ mode: 'valid' });
+      change(r);
+
+      expect(codeOf(await finish(r))).toBe(code);
+      expect(codeOf(createVersionRunner({ archive, env: () => sourceEnv(r.tmp) })(r.project.project))).toBe(code);
+
+      expect(ran(r, 'probe.json')).toBe(false);
+      expect(ran(r, 'dump.json')).toBe(false);
+      expect(readdirSync(r.tmp)).toEqual([]);
+    });
+
+    it('there is no record', async () => {
+      const r = rig({ mode: 'valid' }, { installed: false });
+
+      expect(codeOf(await finish(r))).toBe('NOT_FOUND');
+      expect(createVersionRunner({ archive, env: () => sourceEnv(r.tmp) })(r.project.project)).toEqual(err('NOT_FOUND'));
+      expect(ran(r, 'probe.json') || ran(r, 'dump.json')).toBe(false);
+    });
+
+    it('the file is swapped after the version probe: the launch check still refuses', async () => {
+      const r = rig({ mode: 'valid' });
+      const swap = (): ReturnType<VersionRunner> => {
+        const probed = createVersionRunner({ archive, env: () => sourceEnv(r.tmp) })(r.project.project);
+        const copy = join(r.dir, 'copy');
+        copyFileSync(r.path, copy);
+        chmodSync(copy, 0o755);
+        renameSync(copy, r.path);
+        return probed;
+      };
+
+      expect(codeOf(await finish(r, { version: swap }))).toBe('UNTRUSTED_FILE');
+      expect(ran(r, 'dump.json')).toBe(false);
+    });
+  });
+
+  // TP-56
+  describe('TP-56 refuses model work for an unsupported or unreadable version', () => {
+    it.each([
+      ['2.1.285 (Claude Code)', 'CURATION_VERSION'],
+      ['1.0.0', 'CURATION_VERSION'],
+      ['hello world', 'CURATION_VERSION'],
+      ['2.1.300; run', 'CURATION_VERSION'],
+      ['fail', 'IO_ERROR'],
+    ])('a version text of %s is %s', async (version, code) => {
+      const r = rig({ mode: 'valid', version });
+
+      expect(codeOf(await finish(r))).toBe(code);
+
+      expect(ran(r, 'probe.json')).toBe(true);
+      expect(ran(r, 'dump.json')).toBe(false);
+      expect(readdirSync(r.tmp)).toEqual([]);
+    });
+
+    it('launches at the version floor', async () => {
+      const r = rig({ mode: 'valid', version: `${MIN_CLAUDE_VERSION} (Claude Code)` });
+
+      expect(await finish(r)).toEqual({ ok: true, value: [] });
+      expect(ran(r, 'dump.json')).toBe(true);
+    });
+  });
+});
+
+describe('the stdout cap', () => {
+  // TP-24
+  it('TP-24 stops a child whose stdout goes over 64 KB and refuses before any parse', async () => {
+    const r = rig({ mode: 'oversize' });
+    const scanSecrets = vi.fn(archive.scanSecrets);
+    const started = Date.now();
+
+    const result = await finish(r, { archive: { readAnchorSibling: archive.readAnchorSibling, scanSecrets } });
+
+    expect(codeOf(result)).toBe('CURATION_LIMIT');
+    // The fake would hang for 20 seconds: only the cap stopped it, by the termination signal.
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(alive(seen(r).pid)).toBe(false);
+    expect(scanSecrets).not.toHaveBeenCalled();
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  // TP-24
+  it('TP-24 does not refuse a stdout of exactly 64 KB for its size', async () => {
+    const r = rig({ mode: 'exact-cap' });
+
+    expect(codeOf(await finish(r))).toBe('CURATION_SCHEMA');
+  });
+});
+
+describe('failures of the child map to one safe code', () => {
+  // TP-27 TP-32
+  it.each([
+    ['sign-out', 'CURATION_SIGNED_OUT'],
+    ['usage-limit', 'CURATION_USAGE_LIMIT'],
+    ['max-turns', 'CURATION_MAX_TURNS'],
+    ['refusal', 'CURATION_REFUSED'],
+    ['error-envelope', 'IO_ERROR'],
+    ['invalid-json', 'CURATION_SCHEMA'],
+  ])('a child in the %s mode gives %s', async (mode, code) => {
+    const r = rig({ mode });
+
+    expect(codeOf(await finish(r))).toBe(code);
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  // TP-32
+  it.each(['sign-out', 'usage-limit', 'error-envelope'])('TP-32 echoes no stdout text in the error or in the error log for the %s mode', async mode => {
+    const r = rig({ mode });
+
+    const result = await finish(r);
+
+    expect(JSON.stringify(result)).not.toContain('synthetic-marker');
+    const code = codeOf(result);
+    expect(logCurationError(r.project.project, { code }).ok).toBe(true);
+    const log = readFileSync(join(r.project.curationDir, NAMES.errorLog), 'utf8');
+    expect(log).toContain(code);
+    expect(log).not.toContain('synthetic-marker');
+  });
+
+  it('AC-6 reports a nonzero exit with no known cause as IO_ERROR', async () => {
+    expect(await finish(rig({ mode: 'unknown-mode' }))).toEqual(err('IO_ERROR'));
+  });
+
+  it('AC-6 refuses unusable limits before any start', async () => {
+    for (const limits of [{ runMs: 0, killMs: 10 }, { runMs: 10, killMs: -1 }, { runMs: Number.NaN, killMs: 10 }]) {
+      const r = rig({ mode: 'valid' });
+
+      expect(codeOf(await finish(r, { limits }))).toBe('BAD_INPUT');
+      expect(ran(r, 'probe.json') || ran(r, 'dump.json')).toBe(false);
+    }
+  });
+});
+
+/** A child that never exits and ignores both signals. Its `kill` records the signals. */
+function stuckChild(): { readonly child: ChildLike; readonly kills: string[] } {
+  const kills: string[] = [];
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), kill: (signal: string): boolean => { kills.push(signal); return true; },
+  });
+  return { child: child as unknown as ChildLike, kills };
+}
+
+describe('the time limit and the stop handle', () => {
+  // TP-57
+  it('TP-57 ends a child that runs too long with the termination signal and no forced stop', async () => {
+    const r = rig({ mode: 'slow' });
+    const started = Date.now();
+
+    const result = await finish(r, { limits: { runMs: 300, killMs: 3_000 } });
+
+    expect(codeOf(result)).toBe('CURATION_TIMEOUT');
+    expect(Date.now() - started).toBeLessThan(2_500);
+    expect(alive(seen(r).pid)).toBe(false);
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  // TP-57
+  it('TP-57 stops a child that ignores the termination signal with a forced stop after the grace time', async () => {
+    const r = rig({ mode: 'stubborn' });
+
+    const result = await finish(r, { limits: { runMs: 700, killMs: 300 } });
+
+    expect(codeOf(result)).toBe('CURATION_TIMEOUT');
+    expect(existsSync(join(r.dir, 'term-seen'))).toBe(true);
+    expect(alive(seen(r).pid)).toBe(false);
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  // TP-57
+  it('TP-57 gives up with a code, and does not wait for ever, when the exit is never confirmed', async () => {
+    const r = rig({ mode: 'valid' });
+    const { child, kills } = stuckChild();
+    const started = Date.now();
+
+    const result = await finish(r, { spawn: () => child, limits: { runMs: 40, killMs: 40 } });
+
+    expect(result).toEqual(err('IO_ERROR'));
+    expect(kills).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  it('AC-10 stops a running child on request, confirms its exit, and marks the call stale', async () => {
+    const r = rig({ mode: 'slow' });
+    const run = begin(r);
+    const { pid } = await untilStarted(r);
+
+    const stopped = await run.stop();
+
+    expect(stopped).toEqual(ok(undefined));
+    expect(alive(pid)).toBe(false);
+    expect(codeOf(await run.result)).toBe('CURATION_STALE');
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  it('AC-10 stops a child that ignores the termination signal and confirms the exit only after the forced stop', async () => {
+    const r = rig({ mode: 'stubborn' });
+    const run = begin(r, { limits: { runMs: 8_000, killMs: 300 } });
+    const { pid } = await untilStarted(r);
+
+    expect(await run.stop()).toEqual(ok(undefined));
+
+    expect(alive(pid)).toBe(false);
+    expect(codeOf(await run.result)).toBe('CURATION_STALE');
+  });
+
+  it('AC-10 answers two stop requests with one confirmed exit', async () => {
+    const r = rig({ mode: 'slow' });
+    const run = begin(r);
+    const { pid } = await untilStarted(r);
+
+    expect(await Promise.all([run.stop(), run.stop()])).toEqual([ok(undefined), ok(undefined)]);
+    expect(alive(pid)).toBe(false);
+  });
+
+  it('AC-10 reports a stop whose exit is not confirmed, within the bound', async () => {
+    const r = rig({ mode: 'valid' });
+    const { child } = stuckChild();
+    const run = begin(r, { spawn: () => child, limits: { runMs: 8_000, killMs: 40 } });
+
+    expect(await run.stop()).toEqual(err('IO_ERROR'));
+    expect(await run.result).toEqual(err('IO_ERROR'));
+  });
+
+  it('AC-10 treats a stop after the call ended as done', async () => {
+    const r = rig({ mode: 'valid' });
+    const run = begin(r);
+    await run.result;
+
+    expect(await run.stop()).toEqual(ok(undefined));
+  });
+
+  it('AC-10 returns a stop handle that does nothing for a call that never started', async () => {
+    const r = rig({ mode: 'valid' }, { installed: false });
+    const run = begin(r);
+
+    expect(await run.stop()).toEqual(ok(undefined));
+    expect(codeOf(await run.result)).toBe('NOT_FOUND');
   });
 });

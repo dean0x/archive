@@ -191,16 +191,78 @@ describe('package boundaries', () => {
     const valueImporters = filesImporting(ref => !ref.typeOnly && /^(node:)?fs(\/promises)?$/u.test(ref.spec));
     expect(valueImporters).toEqual(['shell/fsguard.ts']);
   });
+
+  // TP-159
+  it('keeps the child process imports in git.ts, which runs git, and spawn.ts, which starts the claude command', () => {
+    expect(filesImporting(ref => !ref.typeOnly && ref.spec === 'node:child_process')).toEqual(['shell/git.ts', 'shell/spawn.ts']);
+  });
+});
+
+// The hook path runs inside the hook process of the archive cli. It loads no SQLite, no thread and no child process
+// (amendment R-3, hook path without SQLite). The walk follows every run-time import that stays inside the package,
+// the dynamic ones too. A type-only import has no run-time effect and is not followed.
+describe('the hook path imports', () => {
+  const ROOTS = ['shell/loader.ts', 'shell/hooks.ts'];
+  const FORBIDDEN_FILES = ['shell/db.ts', 'shell/spawn.ts'];
+  const FORBIDDEN_MODULES = ['node:sqlite', 'node:worker_threads', 'node:child_process'];
+  const MAX_STEPS = 10_000;
+
+  /** Each file that the roots load at run time, with the specifiers that it names. */
+  function reachable(roots: readonly string[]): ReadonlyMap<string, readonly string[]> {
+    const reached = new Map<string, readonly string[]>();
+    const queue = [...roots];
+    for (let step = 0; step < MAX_STEPS && queue.length > 0; step += 1) {
+      const file = queue.shift();
+      if (file === undefined || reached.has(file)) continue;
+      const refs = importsOf(join(SRC, file)).filter(ref => !ref.typeOnly);
+      reached.set(file, refs.map(ref => ref.spec));
+      for (const { spec } of refs) {
+        if (!spec.startsWith('.')) continue;
+        const target = relative(SRC, resolve(SRC, dirname(file), spec.replace(/\.js$/u, '.ts')));
+        queue.push(target.split(sep).join('/'));
+      }
+    }
+    expect(queue, 'the walk ended before the queue was empty').toEqual([]);
+    return reached;
+  }
+
+  // TP-159
+  it('reaches no store file, no spawn file, no SQLite, no worker thread and no child process from the loader or the hook handler', () => {
+    const reached = reachable(ROOTS);
+
+    expect([...reached.keys()]).toEqual(expect.arrayContaining(['shell/loader.ts', 'shell/hooks.ts', 'shell/guarded-file.ts', 'shell/spawn-hint.ts']));
+    expect([...reached.keys()].filter(file => FORBIDDEN_FILES.includes(file))).toEqual([]);
+    for (const [file, specs] of reached) {
+      expect(specs.filter(spec => FORBIDDEN_MODULES.includes(spec)), file).toEqual([]);
+    }
+  });
+
+  // TP-159
+  it('would notice a forbidden file: the same walk from the lifecycle reaches the store, the spawn file and its modules', () => {
+    const reached = reachable(['shell/lifecycle.ts']);
+    const modules = [...reached.values()].flat();
+
+    expect([...reached.keys()]).toEqual(expect.arrayContaining(FORBIDDEN_FILES));
+    expect(modules).toEqual(expect.arrayContaining(FORBIDDEN_MODULES.filter(module => module !== 'node:worker_threads')));
+  });
+
+  // TP-159
+  it('does not follow an import that is type-only, because it has no run-time effect', () => {
+    const typeOnly = importsOf(join(SRC, 'shell/hooks.ts')).filter(ref => ref.typeOnly).map(ref => ref.spec);
+
+    expect(typeOnly).toContain('./ports.js');
+    expect(reachable(['shell/hooks.ts']).has('shell/ports.ts')).toBe(false);
+  });
 });
 
 describe('no second path guard', () => {
   // TP-159
-  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets nine files use it', () => {
+  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets ten files use it', () => {
     expect([...new Set(specs('shell/fsguard.ts'))].sort()).toEqual(['@internal/contract', 'node:fs', 'node:path']);
     const users = filesImporting(ref => /(^|\/)fsguard\.js$/u.test(ref.spec));
     expect(users).toEqual([
       'shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/executable.ts', 'shell/guarded-file.ts',
-      'shell/promote.ts', 'shell/purge-files.ts', 'shell/spawn-hint.ts', 'shell/store.ts',
+      'shell/promote.ts', 'shell/purge-files.ts', 'shell/spawn-hint.ts', 'shell/spawn.ts', 'shell/store.ts',
     ]);
   });
 
@@ -220,6 +282,12 @@ describe('no second path guard', () => {
   it('limits executable.ts to the checks of a file outside the project, which no project path guard covers', () => {
     const used = importsOf(join(SRC, 'shell/executable.ts')).filter(ref => /(^|\/)fsguard\.js$/u.test(ref.spec)).flatMap(ref => ref.names);
     expect([...used].sort()).toEqual(['findOnPath', 'inspectExecutable']);
+  });
+
+  // TP-159
+  it('limits spawn.ts to the working folder under the temp root, which no project path guard covers, and the umask', () => {
+    const used = importsOf(join(SRC, 'shell/spawn.ts')).filter(ref => !ref.typeOnly && /(^|\/)fsguard\.js$/u.test(ref.spec)).flatMap(ref => ref.names);
+    expect([...used].sort()).toEqual(['createWorkFolder', 'inspectTempRoot', 'removeWorkFolder', 'withUmask']);
   });
 
   // The archive decision is final: when the archive guard refuses a path, nothing is created or opened behind it.
@@ -472,10 +540,12 @@ describe('the PR 1 boundary: a library with no activation', () => {
   });
 
   // TP-163
-  it('types the lifecycle with the contract slots but registers no hook handler', () => {
-    const named = ALL.flatMap(file => importsOf(join(SRC, file)).filter(ref => ref.spec === CONTRACT_ENTRY).flatMap(ref => ref.names));
-    expect(named.filter(name => REGISTRATION_SLOTS.includes(name))).toEqual([]);
-    expect(named).toEqual(expect.arrayContaining(['ForgetParticipant', 'Install', 'Uninstall', 'Doctor', 'PurgeParticipant']));
+  it('types the lifecycle with the contract slots, and names the hook handler type in the hook module only', () => {
+    const namesIn = (files: readonly string[]): readonly string[] =>
+      files.flatMap(file => importsOf(join(SRC, file)).filter(ref => ref.spec === CONTRACT_ENTRY).flatMap(ref => ref.names));
+    expect(namesIn(ALL.filter(file => file !== 'shell/hooks.ts')).filter(name => REGISTRATION_SLOTS.includes(name))).toEqual([]);
+    expect(namesIn(['shell/hooks.ts'])).toEqual(expect.arrayContaining(REGISTRATION_SLOTS));
+    expect(namesIn(ALL)).toEqual(expect.arrayContaining(['ForgetParticipant', 'Install', 'Uninstall', 'Doctor', 'PurgeParticipant']));
   });
 
   // TP-163

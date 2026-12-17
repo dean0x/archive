@@ -2,8 +2,8 @@ import { ok } from '@internal/contract';
 import type { Doctor, Install, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
 import { toContractResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
-import { createVersionRunner, doctor as runDoctor } from './doctor.js';
-import type { DoctorDeps, DoctorReport, VersionRunner } from './doctor.js';
+import { doctor as runDoctor } from './doctor.js';
+import type { DoctorDeps, DoctorReport } from './doctor.js';
 import { git as realGit } from './git.js';
 import type { GitPort } from './git.js';
 import { install as installCuration, uninstall as uninstallCuration, validateExecutable as validateRecord } from './install.js';
@@ -14,6 +14,8 @@ import { DEFAULT_BUSY_MS, failClosedChildren } from './purge.js';
 import type { ChildControl } from './purge.js';
 import { purgeCuration } from './purge-files.js';
 import type { PurgeFilesDeps } from './purge-files.js';
+import { createVersionRunner } from './spawn.js';
+import type { VersionRunner } from './spawn.js';
 
 export interface LifecycleOptions {
   /** The archive calls. The default is the bound public export. */
@@ -26,7 +28,7 @@ export interface LifecycleOptions {
   readonly env?: () => EnvMap;
   /** The working folder of `init`, where the devflow switch of an install starts. The default is `process.cwd`. */
   readonly cwd?: () => string;
-  /** Runs `--version` of the trusted executable. The default starts the file by argv with no shell. */
+  /** Runs `--version` of the trusted executable. The default checks the install record, then starts the file by argv with no shell. */
   readonly version?: VersionRunner;
   readonly now?: () => number;
   /** The time budget of one call. All the store steps of the call share it. */
@@ -58,7 +60,7 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
   };
   const installDeps: InstallDeps = { ...switchEnv, env, cwd: options.cwd ?? (() => process.cwd()) };
   const purgeDeps: PurgeFilesDeps = { ...switchEnv, children: options.children ?? failClosedChildren };
-  const doctorDeps: DoctorDeps = { ...switchEnv, env, version: options.version ?? createVersionRunner(env) };
+  const doctorDeps: DoctorDeps = { ...switchEnv, env, version: options.version ?? createVersionRunner({ archive, env }) };
   const lifecycle: Lifecycle = {
     install: p => {
       const done = installCuration(p, installDeps);

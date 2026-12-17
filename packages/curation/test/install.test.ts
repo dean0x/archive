@@ -22,7 +22,7 @@ import { claimStore, heartbeatClaim } from '../src/shell/claims.js';
 import { closeStore, createStore, openStore } from '../src/shell/db.js';
 import { MANUAL_DISABLE, disableDevflow } from '../src/shell/devflow-switch.js';
 import type { SwitchEnv } from '../src/shell/devflow-switch.js';
-import { createVersionRunner, doctor } from '../src/shell/doctor.js';
+import { doctor } from '../src/shell/doctor.js';
 import type { DoctorDeps, DoctorReport } from '../src/shell/doctor.js';
 import { git } from '../src/shell/git.js';
 import { logCurationError } from '../src/shell/errlog.js';
@@ -1140,7 +1140,7 @@ describe('doctor', () => {
 
       expect(reportOf(env, doctorDeps(claude.dir, { version })).executable).toEqual({ check: 'ok', version: '2.1.7', versionCheck: 'ok' });
 
-      expect(version).toHaveBeenCalledExactlyOnceWith(claude.path);
+      expect(version).toHaveBeenCalledExactlyOnceWith(env.project);
     });
 
     it('does not probe when no record exists, or when the file was replaced', () => {
@@ -1169,28 +1169,6 @@ describe('doctor', () => {
       const { env, claude } = installedProject();
 
       expect(reportOf(env, doctorDeps(claude.dir, { version: run })).executable).toEqual({ check: 'ok', version: null, versionCheck: code });
-    });
-
-    it('the default runner starts the file by argv in its own folder with an environment of five variables and the guard', () => {
-      const dir = realpathSync(mkdtempSync(join(homedir(), 'tools-')));
-      const path = join(dir, 'claude');
-      writeFileSync(path, '#!/bin/sh\necho "2.1.7 (Claude Code) guard=${ARCHIVE_INTERNAL:-unset} secret=${SECRET_TOKEN:-none} cwd=$(pwd -P)"\n');
-      chmodSync(path, 0o755);
-      const run = createVersionRunner(() => ({ PATH: '/usr/bin:/bin', HOME: homedir(), SECRET_TOKEN: 'synthetic-value' }));
-
-      const result = run(path);
-
-      expect(result).toEqual(ok(`2.1.7 (Claude Code) guard=1 secret=none cwd=${dir}\n`));
-      expect(parseVersion(unwrap(result))).toBe('2.1.7');
-    });
-
-    it('the default runner reports a file that exits with an error as IO_ERROR', () => {
-      const dir = realpathSync(mkdtempSync(join(homedir(), 'tools-')));
-      const path = join(dir, 'claude');
-      writeFileSync(path, '#!/bin/sh\nexit 3\n');
-      chmodSync(path, 0o755);
-
-      expect(createVersionRunner(() => ({}))(path)).toMatchObject({ ok: false, error: { code: 'IO_ERROR' } });
     });
   });
 

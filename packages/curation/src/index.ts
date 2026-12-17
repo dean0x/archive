@@ -4,8 +4,9 @@ export type { ChildControl, ForgetOptions } from './shell/purge.js';
 export type { StagePort, StageText } from './shell/ports.js';
 export { createLifecycle, doctor, install, purgeParticipant, uninstall, validateExecutable } from './shell/lifecycle.js';
 export type { Lifecycle, LifecycleOptions } from './shell/lifecycle.js';
-export { createVersionRunner } from './shell/doctor.js';
-export type { Check, DoctorReport, SwitchState, VersionRunner } from './shell/doctor.js';
+export { createVersionRunner } from './shell/spawn.js';
+export type { VersionRunner } from './shell/spawn.js';
+export type { Check, DoctorReport, SwitchState } from './shell/doctor.js';
 export type { EnvMap } from './shell/install.js';
 export type { InstallRecord } from './core/install.js';
 export {

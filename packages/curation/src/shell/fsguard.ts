@@ -1,6 +1,6 @@
 import {
-  closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync,
-  readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync,
+  closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, opendirSync,
+  readSync, readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { isAbsolute, join, normalize } from 'node:path';
@@ -544,6 +544,90 @@ export function inspectExecutable(path: string): Result<BigIntStats> {
   const owned = stat.uid === BigInt(currentUid()) || stat.uid === ROOT_UID;
   const safe = stat.isFile() && owned && (stat.mode & GROUP_OTHER_WRITE) === 0n && (stat.mode & EXECUTE_BITS) !== 0n;
   return safe ? ok(stat) : err('UNTRUSTED_FILE');
+}
+
+// ---- The working folder of the model child ----
+// The folder lies under the temp root of the user, outside the project, so no project path guard covers it.
+const MAX_WORK_ENTRIES = 1_024;
+const MAX_WORK_DEPTH = 8;
+
+/**
+ * The physical path of a temp root: an absolute path whose folder this user owns and no other account can write.
+ * Links on the way resolve once, and the folder that results is the one that is checked.
+ */
+export function inspectTempRoot(path: string): Result<string> {
+  if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
+  let physical: string;
+  try {
+    physical = realpathSync(path);
+  } catch {
+    return err('UNTRUSTED_FILE');
+  }
+  const chain = inspectUserChain(physical, []);
+  return chain.ok ? ok(physical) : chain;
+}
+
+/** Make a new folder with exclusive creation and mode 0700. It is empty and private, or the call fails and leaves nothing. */
+export function createWorkFolder(path: string): Result<BigIntStats> {
+  const made = createUserDirectory(path, DIR_MODE);
+  if (!made.ok) return made;
+  const checked = inspectLeaf(path, 'directory');
+  if (checked.ok && sameFile(checked.value, made.value)) return ok(made.value);
+  try {
+    rmdirSync(path);
+  } catch { /* the folder is empty and ours: the failed check below is the result */ }
+  return err('UNTRUSTED_FILE');
+}
+
+/** The names in a folder, or undefined when there are more than `max`. */
+function boundedNames(path: string, max: number): string[] | undefined {
+  const dir = opendirSync(path);
+  try {
+    const names: string[] = [];
+    for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+      if (names.length >= max) return undefined;
+      names.push(entry.name);
+    }
+    return names;
+  } finally {
+    dir.closeSync();
+  }
+}
+
+/** Remove what is below a folder. A link is removed and never followed. False when a bound is reached. */
+function emptyFolder(path: string, depth: number, budget: { left: number }): boolean {
+  if (depth > MAX_WORK_DEPTH) return false;
+  const names = boundedNames(path, budget.left);
+  if (names === undefined) return false;
+  budget.left -= names.length;
+  for (const name of names) {
+    const entry = join(path, name);
+    if (lstatSync(entry).isDirectory()) {
+      if (!emptyFolder(entry, depth + 1, budget)) return false;
+      rmdirSync(entry);
+    } else {
+      unlinkSync(entry);
+    }
+  }
+  return true;
+}
+
+/**
+ * Remove the folder that `createWorkFolder` made, with everything that the child left in it. The path must still
+ * be that folder. At most 1,024 entries and 8 levels are removed: a larger tree stays and the call fails.
+ */
+export function removeWorkFolder(path: string, created: FileIdentity): Result<void> {
+  const top = inspectLeaf(path, 'directory');
+  if (!top.ok) return top;
+  if (top.value === undefined) return ok(undefined);
+  if (!sameFile(top.value, created)) return err('UNTRUSTED_FILE');
+  try {
+    if (!emptyFolder(path, 0, { left: MAX_WORK_ENTRIES })) return err('LIMIT_TOO_LARGE');
+    rmdirSync(path);
+    return ok(undefined);
+  } catch {
+    return err('IO_ERROR');
+  }
 }
 
 // ---- Private files that the purge removes ----

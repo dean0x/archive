@@ -1,6 +1,5 @@
-import { execFileSync } from 'node:child_process';
-import { dirname, join } from 'node:path';
-import { NAMES, err, ok } from '@internal/contract';
+import { join } from 'node:path';
+import { NAMES, ok } from '@internal/contract';
 import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
 import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
@@ -17,13 +16,11 @@ import { diagnosePromotions } from './promote.js';
 import { withStore } from './purge.js';
 import { strayEntries } from './purge-files.js';
 import { damaged, int } from './rows.js';
+import type { VersionRunner } from './spawn.js';
 import { readIdentity } from './store.js';
 
 /** The result of one check: `ok`, or the contract code of the failure. */
 export type Check = 'ok' | ErrorCode;
-
-/** Runs `<executable> --version` and returns what it printed. Tests replace it with a fake. */
-export type VersionRunner = (executable: string) => Result<string>;
 
 export interface DoctorDeps extends SwitchEnv {
   readonly archive: Pick<ArchivePort, 'guardPath' | 'checkClaudeDir' | 'scanSecrets' | 'readAnchorSibling'>;
@@ -128,7 +125,7 @@ function switchOf(p: ProjectRef, deps: DoctorDeps, undoRows: number): DoctorRepo
 function executableOf(p: ProjectRef, deps: DoctorDeps): DoctorReport['executable'] {
   const trusted = validateExecutable(p, deps);
   if (!trusted.ok) return { check: trusted.error.code, version: null, versionCheck: 'skipped' };
-  const probed = deps.version(trusted.value.path);
+  const probed = deps.version(p);
   if (!probed.ok) return { check: 'ok', version: null, versionCheck: probed.error.code };
   const version = parseVersion(probed.value);
   return version === undefined
@@ -170,30 +167,4 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
     devflowSwitch: switchOf(p, deps, facts?.undoRows ?? 0),
     promotions: facts?.promotions ?? { check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS },
   } satisfies DoctorReport));
-}
-
-const VERSION_TIMEOUT_MS = 2_000;
-const VERSION_MAX_OUTPUT = 4_096;
-/** The variables that the version probe may see. It never gets a credential or a token. */
-const VERSION_ENV_KEYS = ['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR'] as const;
-
-/**
- * The default version runner. It starts the executable by argv with no shell, in the folder of the executable
- * (outside the project), with a short timeout, a small output cap and an environment of five named variables plus the
- * recursion guard. The caller has already passed the trusted-record check.
- */
-export function createVersionRunner(env: () => EnvMap): VersionRunner {
-  return executable => {
-    const source = env();
-    const allowed = Object.fromEntries(VERSION_ENV_KEYS.flatMap(key => (source[key] === undefined ? [] : [[key, source[key]]])));
-    try {
-      const stdout = execFileSync(executable, ['--version'], {
-        cwd: dirname(executable), env: { ...allowed, [NAMES.internalEnv]: '1' }, shell: false, timeout: VERSION_TIMEOUT_MS,
-        killSignal: 'SIGKILL', maxBuffer: VERSION_MAX_OUTPUT, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8',
-      });
-      return ok(stdout);
-    } catch {
-      return err('IO_ERROR');
-    }
-  };
 }
