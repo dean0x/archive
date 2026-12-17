@@ -527,6 +527,15 @@ describe('shell', () => {
       expect(good(disableDevflow(env.project, env.root, envOf())).kind).toBe('disabled');
     });
 
+    test('TP-141 group write alone on the config and its folders does not refuse the switch', () => {
+      const env = setup();
+      const path = seedDevflow(env.root, BASE);
+      chmodSync(path, 0o664);
+      chmodSync(join(env.root, DEVFLOW_DIR), 0o775);
+      chmodSync(env.root, 0o775);
+      expect(good(disableDevflow(env.project, env.root, envOf())).kind).toBe('disabled');
+    });
+
     test('a disabled curation identity refuses the switch and changes nothing', () => {
       const env = setup();
       const path = seedDevflow(env.root, BASE);
@@ -565,8 +574,8 @@ describe('shell', () => {
         mkdirSync(path);
         return undefined;
       }],
-      ['a group-writable config.json', 'unsafe-path', (_env, path) => {
-        chmodSync(path, 0o664);
+      ['a config.json that others can write', 'unsafe-path', (_env, path) => {
+        chmodSync(path, 0o646);
         return undefined;
       }],
       ['a world-writable .devflow folder', 'unsafe-path', env => {
@@ -744,7 +753,7 @@ describe('shell', () => {
         symlinkSync(target, path);
         return undefined;
       }],
-      ['a config that became group-writable', 'unsafe-path', (_env, path) => {
+      ['a config that others can now write', 'unsafe-path', (_env, path) => {
         chmodSync(path, 0o666);
         return undefined;
       }],

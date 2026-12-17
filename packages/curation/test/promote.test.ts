@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import fs, {
-  constants, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, constants, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -548,6 +548,24 @@ describe('shell', () => {
 
       expect(good(promoteItem(env.project, env.itemId, envOf())).kind).toBe('promoted');
       expect(readFileSync(join(env.root, '.claude', 'settings.json'), 'utf8')).toBe('{}\n');
+    });
+
+    test('group write alone on the project and skill folders leaves the promotion working', () => {
+      const env = setup();
+      mkdirSync(skillsOf(env.root), { recursive: true });
+      for (const path of [env.root, join(env.root, '.claude'), skillsOf(env.root)]) chmodSync(path, 0o775);
+
+      expect(good(promoteItem(env.project, env.itemId, envOf())).kind).toBe('promoted');
+    });
+
+    test('a skills folder that others can write stops the promotion', () => {
+      const env = setup();
+      mkdirSync(skillsOf(env.root), { recursive: true });
+      chmodSync(skillsOf(env.root), 0o777);
+
+      expect(shellCode(promoteItem(env.project, env.itemId, envOf()))).toBe('UNTRUSTED_FILE');
+      expect(intentRows(env)).toEqual([]);
+      expect(readdirSync(skillsOf(env.root))).toEqual([]);
     });
   });
 

@@ -228,7 +228,8 @@ export function renameLeaf(from: string, expected: FileIdentity, to: string): Re
 // ---- Files and folders of the user: the devflow switch and the skill promotion ----
 // These are not private store files. A leaf is trusted only when this user owns it, it is no link and no other
 // account can write to it. Every call that follows a path first needs the archive guard or `checkClaudeDir`.
-const SHARED_WRITE = 0o022n;
+// The archive rule: write by other accounts refuses, group write alone does not (a private group per user is common).
+const OTHER_WRITE = 0o002n;
 const MAX_CHAIN_PARTS = 8;
 const MAX_WRITE_ROUNDS = 4_096;
 const MAX_READ_ROUNDS = 4_096;
@@ -242,11 +243,11 @@ export interface ChainPart {
   readonly kind: LeafKind;
 }
 
-/** Owner, type, link count and mode of a leaf of the user. Group and other accounts have no write bit. */
+/** Owner, type, link count and mode of a leaf of the user. Other accounts have no write bit; group write is allowed. */
 function isUserStat(
   stat: Pick<BigIntStats, 'uid' | 'mode' | 'nlink' | 'isFile' | 'isDirectory'>, uid: number, kind: LeafKind,
 ): boolean {
-  if (stat.uid !== BigInt(uid) || (stat.mode & SHARED_WRITE) !== 0n) return false;
+  if (stat.uid !== BigInt(uid) || (stat.mode & OTHER_WRITE) !== 0n) return false;
   return kind === 'directory' ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n;
 }
 
