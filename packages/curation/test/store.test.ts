@@ -1176,6 +1176,15 @@ describe('applyUserMutation', () => {
     expect(dump(env)).toBe(before);
   });
 
+  it('refuses a promotion at this entry, because only the promotion steps create the skill folder', () => {
+    const env = setup();
+    seed(env, [{ slug: 'les-a', state: 'active', sources: [[SESSION_A, false]] }]);
+    const before = dump(env);
+
+    expect(run(env, 'promote')).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(dump(env)).toBe(before);
+  });
+
   it('refuses an accept at the active cap without eviction', () => {
     const env = setup();
     seed(env, [

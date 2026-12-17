@@ -462,13 +462,15 @@ export interface CommitReceipt {
   readonly changed: boolean;
 }
 
-export type UserMutation = 'pin' | 'unpin' | 'retire' | 'accept' | 'restore';
+export type UserMutation = 'pin' | 'unpin' | 'retire' | 'accept' | 'restore' | 'promote';
 
 export interface UserMutationRequest {
   readonly mutation: UserMutation;
   readonly itemId: ItemId;
   readonly nowMs: number;
   readonly generation: number;
+  /** When set, an item at any other revision is stale. A promotion sets it to the revision that it published. */
+  readonly expectedRevision?: number;
 }
 
 export interface MutationOutcome {
@@ -932,33 +934,43 @@ function changeFor(item: StoredItem, request: UserMutationRequest, counts: ItemC
 }
 
 /**
- * A user mutation through the same planner. The item is read inside the writer transaction, so two
- * mutations of one item never act on a stale copy. One text-free operation records the change.
+ * The body of a user mutation. The caller holds the writer transaction and has passed the guard. The item is
+ * read here, so a mutation never acts on a stale copy. One text-free operation records the change.
  * A pin that already holds, or an unpin of an unpinned item, changes nothing and records nothing.
+ */
+export function userMutationIn(
+  tx: WriteTx, identity: StoreIdentity, request: UserMutationRequest,
+): ShellResult<MutationOutcome> {
+  const loaded = loadItems(tx, 'i.id = ?', [request.itemId]);
+  if (!loaded.ok) return loaded;
+  const current = loaded.value[0];
+  if (current === undefined) return err('NOT_FOUND');
+  if (request.expectedRevision !== undefined && current.revision !== request.expectedRevision) return stale();
+  const counts = readCounts(tx);
+  if (!counts.ok) return counts;
+  const changed = changeFor(current, request, counts.value);
+  if (!changed.ok) return changed;
+  const next = ok(ruleItemOf(changed.value));
+  if (next.value.state === current.state && next.value.pinned === current.pinned) {
+    return ok({ item: next.value, changed: false, revision: identity.revision });
+  }
+  const planned = applyPlan(tx, identity, {
+    nowMs: request.nowMs, guard: { generation: request.generation }, items: [{ kind: 'put', item: next.value }],
+    ops: [{ op: request.mutation, itemId: current.id, fromState: current.state, toState: next.value.state }],
+  });
+  return planned.ok ? ok({ item: next.value, changed: true, revision: planned.value.revision }) : planned;
+}
+
+/**
+ * A user mutation through the same planner, in its own writer transaction. A promotion is not one of these:
+ * it needs the skill folder that only the promotion steps create, so this entry refuses it.
  */
 export function applyUserMutation(
   store: Store, request: UserMutationRequest, deadline: StoreDeadline,
 ): ShellResult<MutationOutcome> {
+  if (request.mutation === 'promote') return err('BAD_INPUT');
   const guard: WriteGuard = { generation: request.generation };
-  return guardedWrite<MutationOutcome>(store, { deadline, guard }, (tx, identity) => {
-    const loaded = loadItems(tx, 'i.id = ?', [request.itemId]);
-    if (!loaded.ok) return loaded;
-    const current = loaded.value[0];
-    if (current === undefined) return err('NOT_FOUND');
-    const counts = readCounts(tx);
-    if (!counts.ok) return counts;
-    const changed = changeFor(current, request, counts.value);
-    if (!changed.ok) return changed;
-    const next = ok(ruleItemOf(changed.value));
-    if (next.value.state === current.state && next.value.pinned === current.pinned) {
-      return ok({ item: next.value, changed: false, revision: identity.revision });
-    }
-    const planned = applyPlan(tx, identity, {
-      nowMs: request.nowMs, guard, items: [{ kind: 'put', item: next.value }],
-      ops: [{ op: request.mutation, itemId: current.id, fromState: current.state, toState: next.value.state }],
-    });
-    return planned.ok ? ok({ item: next.value, changed: true, revision: planned.value.revision }) : planned;
-  });
+  return guardedWrite<MutationOutcome>(store, { deadline, guard }, (tx, identity) => userMutationIn(tx, identity, request));
 }
 
 /** The oldest outbox rows, at most 20: the rows that one run may send. */
