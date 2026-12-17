@@ -2,10 +2,10 @@ import { homedir, tmpdir } from 'node:os';
 import { err, ok } from '@internal/contract';
 import type { Doctor, ForgetParticipant, Install, PurgeParticipant, Result, Uninstall } from '@internal/contract';
 import type { CliContext, CliResult } from './shell/cli.js';
+import { hookArchive } from './shell/hook-archive.js';
 import { createCurationHandlers } from './shell/hooks.js';
 import { createLauncher } from './shell/launch.js';
 import type { Lifecycle } from './shell/lifecycle.js';
-import { hookArchive } from './shell/ports.js';
 
 // The light entry of the package. The cli loads it on the hook path, so it loads no `node:sqlite`, no store and no
 // worker thread. Everything that needs them is a dynamic import, which only a command that needs it runs.

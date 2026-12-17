@@ -175,8 +175,8 @@ describe('package boundaries', () => {
   });
 
   // TP-159
-  it('binds the archive in one file, the narrow port', () => {
-    expect(filesImporting(ref => ref.spec === ARCHIVE_ENTRY)).toEqual(['shell/ports.ts']);
+  it('binds the archive in two files: the narrow port, and the three reads of the hook path', () => {
+    expect(filesImporting(ref => ref.spec === ARCHIVE_ENTRY)).toEqual(['shell/hook-archive.ts', 'shell/ports.ts']);
   });
 
   // TP-159
@@ -254,7 +254,7 @@ describe('the hook path imports', () => {
     const statics = [...source.matchAll(/^(?:import|export)\s(?!type\b)[^;]*?from\s'([^']+)';/gmu)].map(match => match[1]);
     const dynamics = [...source.matchAll(/\bimport\('([^']+)'\)/gu)].map(match => match[1]);
 
-    expect(statics.sort()).toEqual(['./shell/hooks.js', './shell/launch.js', './shell/ports.js', '@internal/contract', 'node:os']);
+    expect(statics.sort()).toEqual(['./shell/hook-archive.js', './shell/hooks.js', './shell/launch.js', '@internal/contract', 'node:os']);
     expect(dynamics.sort()).toEqual(['./shell/cli.js', './shell/lifecycle.js', './shell/worker.js']);
   });
 
