@@ -137,6 +137,17 @@ describe('mcpState', () => {
     expect(mcpState(root, source, options())).toBe('foreign');
     expect(verbs().filter(verb => verb !== 'mcp get').length).toBe(1);
   });
+
+  it('reads the real not-found sentence as absent, with or without other servers configured', () => {
+    expect(mcpState(root, source, options())).toBe('absent');
+    fake.seed(root, 'other', { command: '/usr/bin/true', args: [] });
+    expect(mcpState(root, source, options())).toBe('absent');
+  });
+
+  it('reads an unknown failure of get as unavailable', () => {
+    fake.mode({ getFails: true });
+    expect(mcpState(root, source, options())).toBe('unavailable');
+  });
 });
 
 describe('the lookup of claude', () => {

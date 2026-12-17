@@ -20,7 +20,8 @@ const MCP_WORD = 'mcp';
 const LOCAL_SCOPE = 'local';
 const TIMEOUT_MS = 15_000;
 const MAX_OUTPUT = 64 * 1024;
-const NOT_FOUND = /no mcp server found/iu;
+// Claude Code prints `No MCP server named "<name>". Configured servers: <list>`; older wording was `No MCP server found`.
+const NOT_FOUND = /no mcp server (?:named|found)\b/iu;
 // The first words of the `Scope:` line that `claude mcp get` prints for an entry of the local scope.
 const LOCAL_SCOPE_TEXT = 'Local config';
 

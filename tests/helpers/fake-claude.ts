@@ -81,12 +81,13 @@ function main() {
   if (verb === 'get' && argv.length === 3) {
     if (mode.getFails) fail(2, 'internal failure');
     const entry = entries[name];
-    if (entry === undefined) fail(1, 'No MCP server found with name: ' + name);
-    const lines = [name + ':', '  Scope: ' + SCOPES[entry.scope ?? 'local'], '  Status: x Failed to connect', '  Type: stdio', '  Command: ' + entry.command];
+    if (entry === undefined) fail(1, 'No MCP server named "' + name + '". Configured servers: ' + Object.keys(entries).join(', '));
+    const lines = [name + ':', '  Scope: ' + SCOPES[entry.scope ?? 'local'], '  Status: \u2718 Failed to connect', '  Issue: CONNECTION_CLOSED: Connection closed', '  Type: stdio', '  Command: ' + entry.command];
     if (entry.args.length > 0) lines.push('  Args: ' + entry.args.join(' '));
-    lines.push('  Environment:');
-    for (const [k, v] of Object.entries(entry.env ?? {})) lines.push('    ' + k + '=' + v);
-    lines.push('', 'To remove this server, run: claude mcp remove "' + name + '" -s local');
+    const variables = Object.entries(entry.env ?? {});
+    if (variables.length > 0) lines.push('  Environment:');
+    for (const [k, v] of variables) lines.push('    ' + k + '=' + v);
+    lines.push('', 'To remove this server, run: claude mcp remove ' + name + ' -s local');
     process.stdout.write(lines.join('\n') + '\n');
   } else if (verb === 'add' && argv[2] === '--scope' && argv[3] === 'local' && argv[5] === '--' && argv.length >= 7) {
     const added = argv[4];
