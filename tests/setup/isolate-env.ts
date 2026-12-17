@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterAll } from 'vitest';
-import { isInheritedOverride } from './inherited-env.js';
+import { BLOCKED_CLAUDE_FOLDER, isInheritedOverride } from './inherited-env.js';
 
 // Vitest loads this file before each test file. Do not load application code here.
 const home = mkdtempSync(join(tmpdir(), 'archive-test-home-'));
@@ -12,6 +12,14 @@ for (const key of Object.keys(process.env)) {
 }
 process.env.HOME = home;
 process.env.GIT_CONFIG_NOSYSTEM = '1';
+
+// No test runs the real `claude`. The first PATH entry holds a `claude` that fails at once, so that the code under test,
+// and every child that it starts, finds it before any real one. A test that needs a working `claude` puts the fake of
+// tests/helpers/fake-claude.ts first on its own PATH.
+const blocked = join(home, BLOCKED_CLAUDE_FOLDER);
+mkdirSync(blocked);
+writeFileSync(join(blocked, 'claude'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+process.env.PATH = [blocked, process.env.PATH ?? ''].join(delimiter);
 
 if (homedir() !== home) {
   rmSync(home, { recursive: true, force: true });
