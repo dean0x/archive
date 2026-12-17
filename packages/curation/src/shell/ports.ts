@@ -32,6 +32,14 @@ export const archive: ArchivePort = {
   resolveCitation, scanSecrets, writeAnchorSibling,
 };
 
+/**
+ * The archive reads of the hook path: the published cursor, the path guard and the anchor sibling. They are the same
+ * functions as in `archive`, bound again here so that the light entry names no more of the archive than the hook uses.
+ */
+export const hookArchive: Pick<ArchivePort, 'currentCursor' | 'guardPath' | 'readAnchorSibling'> = Object.freeze({
+  currentCursor, guardPath, readAnchorSibling,
+});
+
 /** A staged file is a private copy of text outside the database, such as a skill that is about to be published. */
 export interface StageText {
   readonly itemId: string;

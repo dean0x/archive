@@ -84,12 +84,5 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
   return Object.freeze(lifecycle);
 }
 
-const bound = createLifecycle();
-
 /** The lifecycle that the package binds: the real archive, the real child control of a forget, no stage files. */
-export const install: Install = bound.install;
-export const uninstall: Uninstall = bound.uninstall;
-export const doctor: Doctor<DoctorReport> = bound.doctor;
-export const purgeParticipant: PurgeParticipant = bound.purgeParticipant;
-export const forgetParticipant: ForgetParticipant = bound.forgetParticipant;
-export const validateExecutable = bound.validateExecutable;
+export const lifecycle: Lifecycle = createLifecycle();

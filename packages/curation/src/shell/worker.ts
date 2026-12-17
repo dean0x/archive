@@ -654,3 +654,22 @@ export async function runWorker(deps: WorkerDeps): Promise<ShellResult<WorkerOut
     deps.setUmask(previous);
   }
 }
+
+/** A stop request from the process signal `SIGTERM`. It gives the function that removes the listener. */
+export function stopOnSigterm(listener: () => void): () => void {
+  process.on('SIGTERM', listener);
+  return () => { process.off('SIGTERM', listener); };
+}
+
+/**
+ * The detached worker process: the real deps, and `SIGTERM` as a stop request. It prints nothing and never throws.
+ * A failed run has no caller to tell: its claim stays for the takeover, and its code is in the error log when the
+ * project was known.
+ */
+export async function runWorkerProcess(): Promise<void> {
+  try {
+    await runWorker(createWorkerDeps({ onStop: stopOnSigterm }));
+  } catch {
+    // A worker that fails leaves its claim to the takeover after 900 seconds.
+  }
+}

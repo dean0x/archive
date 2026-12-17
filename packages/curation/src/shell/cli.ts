@@ -7,7 +7,7 @@ import { commands } from './commands.js';
 import type { CommandDescriptor, CommandOptions } from './commands.js';
 import type { DoctorReport } from './doctor.js';
 import { logCurationError } from './errlog.js';
-import { doctor as realDoctor } from './lifecycle.js';
+import { lifecycle } from './lifecycle.js';
 import { archive as realArchive } from './ports.js';
 import type { ArchivePort } from './ports.js';
 
@@ -86,7 +86,7 @@ async function dispatch(sub: CurationSubcommand, rest: readonly string[], p: Pro
       return execute(commands.promote, rest, p, options, report => printed(formatPromote(report), report.kind === 'conflict' ? 1 : 0));
     case 'doctor': {
       if (rest.length > 0) return { ok: false, error: { code: 'BAD_INPUT', message: ERROR_MESSAGES.BAD_INPUT } };
-      const report = await (deps.doctor ?? realDoctor)(p);
+      const report = await (deps.doctor ?? lifecycle.doctor)(p);
       return report.ok ? { ok: true, value: printed(`${NAMES.curationDir}: ${JSON.stringify(report.value, null, 2)}`) } : report;
     }
     default: {

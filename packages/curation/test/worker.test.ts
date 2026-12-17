@@ -1,9 +1,9 @@
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { err, ok } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
 import type { ErrorCode, FeedbackInput, SessionId } from '@internal/contract';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js';
 import { INDEX_FILE } from '../src/core/hook-files.js';
 import { parseItemId } from '../src/core/schema.js';
@@ -14,7 +14,7 @@ import { archive, noStages } from '../src/shell/ports.js';
 import { realTimers } from '../src/shell/spawn.js';
 import { commitPlan } from '../src/shell/store.js';
 import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
-import { MAX_PURGE_POLLS, PURGE_POLL_MS, WATCHDOG_MS, createWorkerDeps } from '../src/shell/worker.js';
+import { MAX_PURGE_POLLS, PURGE_POLL_MS, WATCHDOG_MS, createWorkerDeps, runWorkerProcess, stopOnSigterm } from '../src/shell/worker.js';
 import type { WorkerArchive } from '../src/shell/worker.js';
 import { itemId, put, ruleItem } from './fixtures/curation-store.js';
 import { useHomeTrap } from './fixtures/env.js';
@@ -141,6 +141,40 @@ describe('the deps of a production run', () => {
     expect(deps.pid).toBe(process.pid);
     expect(deps.watchdogMs ?? WATCHDOG_MS).toBe(300_000);
     expect(createWorkerDeps({ pid: 7 }).pid).toBe(7);
+  });
+});
+
+describe('the detached worker process', () => {
+  it('listens for SIGTERM as a stop request and removes its listener when the run ends', () => {
+    const before = process.listenerCount('SIGTERM');
+    let stops = 0;
+
+    const unsubscribe = stopOnSigterm(() => { stops += 1; });
+    expect(process.listenerCount('SIGTERM')).toBe(before + 1);
+    process.emit('SIGTERM');
+    unsubscribe();
+
+    expect(stops).toBe(1);
+    expect(process.listenerCount('SIGTERM')).toBe(before);
+  });
+
+  it('resolves with no output and no listener left when the checkout is not named, and never throws', async () => {
+    const before = process.listenerCount('SIGTERM');
+    const saved = process.env[NAMES.claudeProjectDirEnv];
+    delete process.env[NAMES.claudeProjectDirEnv];
+    const written: unknown[] = [];
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(chunk => { written.push(chunk); return true; });
+    const errOut = vi.spyOn(process.stderr, 'write').mockImplementation(chunk => { written.push(chunk); return true; });
+    try {
+      await expect(runWorkerProcess()).resolves.toBeUndefined();
+    } finally {
+      out.mockRestore();
+      errOut.mockRestore();
+      if (saved !== undefined) process.env[NAMES.claudeProjectDirEnv] = saved;
+    }
+
+    expect(written).toEqual([]);
+    expect(process.listenerCount('SIGTERM')).toBe(before);
   });
 });
 

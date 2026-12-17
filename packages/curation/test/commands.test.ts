@@ -1024,27 +1024,28 @@ describe('the index file after a command', () => {
 // ---- the library surface ----
 
 describe('the package exports', () => {
-  it('exports the command descriptors, their report text and the lifecycle as a library', () => {
+  it('exports the light entry only: the hook handlers, the lifecycle slots and the two internal commands', () => {
     expect(Object.keys(index).sort()).toEqual([
-      'acceptCommand', 'commands', 'createForgetParticipant', 'createLifecycle', 'createVersionRunner', 'doctor',
-      'forgetParticipant', 'formatMutation', 'formatPromote', 'formatPurge', 'formatShow', 'formatStatus', 'install',
-      'pinCommand', 'promoteCommand', 'purgeCommand', 'purgeParticipant', 'restoreCommand', 'retireCommand', 'showCommand',
-      'statusCommand', 'uninstall', 'unpinCommand', 'validateExecutable',
+      'doctor', 'forget', 'handlers', 'install', 'loadCuration', 'purge', 'runCurationCommand', 'runCurationWorker',
+      'uninstall',
     ]);
-    expect(Object.keys(index.commands).sort()).toEqual([
+  });
+
+  it('holds the command descriptors in their own module, each with a name, a parse step and a run step', () => {
+    expect(Object.keys(commands).sort()).toEqual([
       'accept', 'pin', 'promote', 'purge', 'restore', 'retire', 'show', 'status', 'unpin',
     ]);
-    for (const [name, descriptor] of Object.entries(index.commands)) {
+    for (const [name, descriptor] of Object.entries(commands)) {
       expect(descriptor.name).toBe(name);
       expect(Object.keys(descriptor).sort()).toEqual(['name', 'parse', 'run']);
     }
   });
 
-  it('runs a descriptor through the package index with a boundary parse', () => {
+  it('runs a descriptor with a boundary parse', () => {
     const project = createTestProject();
-    const args = index.statusCommand.parse([]);
+    const args = commands.status.parse([]);
 
-    expect(args.ok && index.statusCommand.run(project.project, args.value, options)).toEqual(ok({ installed: false }));
-    expect(index.showCommand.parse(['not an id'])).toMatchObject({ ok: false });
+    expect(args.ok && commands.status.run(project.project, args.value, options)).toEqual(ok({ installed: false }));
+    expect(commands.show.parse(['not an id'])).toMatchObject({ ok: false });
   });
 });

@@ -23,7 +23,6 @@ import { archive, noStages } from '../src/shell/ports.js';
 import { completeForget, createForgetParticipant, failClosedChildren, prepareForget } from '../src/shell/purge.js';
 import type { PurgeDeps } from '../src/shell/purge.js';
 import { settleDebt } from '../src/shell/store.js';
-import { registry } from '../../cli/src/registry.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import { sessionId } from './fixtures/real-archive.js';
 import { stoppedClock } from './fixtures/busy.js';
@@ -123,7 +122,7 @@ function filesImporting(match: (ref: ImportRef) => boolean): readonly string[] {
 
 // The node modules that the shell uses. A new module needs a reviewer's decision, so it is named here.
 const SHELL_NODE_MODULES: ReadonlySet<string> = new Set([
-  'node:child_process', 'node:crypto', 'node:fs', 'node:path', 'node:perf_hooks', 'node:sqlite', 'node:worker_threads',
+  'node:child_process', 'node:crypto', 'node:fs', 'node:os', 'node:path', 'node:perf_hooks', 'node:sqlite', 'node:worker_threads',
 ]);
 const ARCHIVE_ENTRY = '@internal/archive';
 const CONTRACT_ENTRY = '@internal/contract';
@@ -236,6 +235,27 @@ describe('the hook path imports', () => {
     for (const [file, specs] of reached) {
       expect(specs.filter(spec => FORBIDDEN_MODULES.includes(spec)), file).toEqual([]);
     }
+  });
+
+  // TP-159
+  it('lets the launcher start a process and nothing else that is forbidden', () => {
+    const reached = reachable(['shell/launch.ts']);
+
+    expect([...reached.keys()].filter(file => FORBIDDEN_FILES.includes(file))).toEqual([]);
+    for (const [file, specs] of reached) {
+      expect(specs.filter(spec => FORBIDDEN_MODULES.includes(spec) && spec !== 'node:child_process'), file).toEqual([]);
+    }
+  });
+
+  // TP-159
+  it('names the store, the command runner and the worker of the light entry only by dynamic import', () => {
+    const source = readFileSync(join(SRC, 'index.ts'), 'utf8');
+
+    const statics = [...source.matchAll(/^(?:import|export)\s(?!type\b)[^;]*?from\s'([^']+)';/gmu)].map(match => match[1]);
+    const dynamics = [...source.matchAll(/\bimport\('([^']+)'\)/gu)].map(match => match[1]);
+
+    expect(statics.sort()).toEqual(['./shell/hooks.js', './shell/launch.js', './shell/ports.js', '@internal/contract', 'node:os']);
+    expect(dynamics.sort()).toEqual(['./shell/cli.js', './shell/lifecycle.js', './shell/worker.js']);
   });
 
   // TP-159
@@ -501,12 +521,8 @@ describe('curation error codes', () => {
   });
 });
 
-describe('the PR 1 boundary: a library with no activation', () => {
+describe('the package boundary: the activation sits in the cli, and the package exposes its light entry', () => {
   const REGISTRATION_SLOTS = ['HookHandler'];
-
-  function cliSources(): readonly string[] {
-    return sourceFiles(join(PACKAGES, 'cli', 'src'));
-  }
 
   interface Manifest {
     readonly dependencies?: Record<string, string>;
@@ -516,19 +532,6 @@ describe('the PR 1 boundary: a library with no activation', () => {
   function manifest(name: string): Manifest {
     return JSON.parse(readFileSync(join(PACKAGES, name, 'package.json'), 'utf8')) as Manifest;
   }
-
-  // TP-163
-  it('registers nothing in packages/cli: no curation import, no dependency and no registry entry', () => {
-    expect(cliSources().length).toBeGreaterThan(0);
-    const importers = cliSources().filter(file => importsOf(join(PACKAGES, 'cli', 'src', file)).some(ref => /curation/iu.test(ref.spec)));
-    expect(importers).toEqual([]);
-    expect(Object.keys(manifest('cli').dependencies ?? {}).sort()).toEqual(['@internal/archive', '@internal/contract']);
-    expect(registry.map(entry => entry.name)).toEqual([NAMES.archiveDir]);
-    for (const entry of registry) {
-      expect(entry).not.toHaveProperty('forget');
-      expect(entry).not.toHaveProperty('purge');
-    }
-  });
 
   // TP-163
   it('leaves the archive and the contract with no way to reach curation', () => {
@@ -550,15 +553,10 @@ describe('the PR 1 boundary: a library with no activation', () => {
   });
 
   // TP-163
-  it('exports the library: the participants, the lifecycle, the worker, the command descriptors and their formatters', () => {
+  it('exports the light entry only: the hook handlers, the lifecycle slots and the two internal commands', () => {
     expect(Object.keys(curation).sort()).toEqual([
-      'WATCHDOG_MS', 'acceptCommand', 'commands', 'createForgetParticipant', 'createLifecycle', 'createVersionRunner',
-      'createWorkerDeps', 'doctor', 'formatMutation', 'formatPromote', 'formatPurge', 'formatShow',
-      'formatStatus', 'install', 'pinCommand', 'promoteCommand', 'purgeCommand', 'purgeParticipant', 'restoreCommand',
-      'retireCommand', 'runWorker', 'showCommand', 'statusCommand', 'uninstall', 'unpinCommand', 'validateExecutable',
-    ]);
-    expect(Object.keys(curation.commands).sort()).toEqual([
-      'accept', 'pin', 'promote', 'purge', 'restore', 'retire', 'show', 'status', 'unpin',
+      'doctor', 'forget', 'handlers', 'install', 'loadCuration', 'purge', 'runCurationCommand', 'runCurationWorker',
+      'uninstall',
     ]);
   });
 
