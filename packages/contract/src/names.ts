@@ -1,7 +1,7 @@
 import { err, ok } from './result.js';
 import type { Result } from './result.js';
 
-// The published npm package and its command (founder decision D-561).
+// The published npm package and its command.
 export const PUBLISHED_PACKAGE_NAME = '@dean0x/archive';
 export const CLI_COMMAND_NAME = 'archive';
 

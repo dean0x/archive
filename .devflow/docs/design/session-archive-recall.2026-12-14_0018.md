@@ -11,10 +11,10 @@ context-risk: CRITICAL
 ---
 
 
-Answers recorded from the Orchestrator (2026-12-14, `orchestrator-answers-2026-12-14.md`; these do not approve the plan):
+Answers recorded on 2026-12-14 (these do not approve the plan):
 - MCP route: local scope through `claude mcp add --scope local`, only after the linked-worktree probe (step 24). CLI recall is always present.
-- Publishing: one npm package (the cli) that bundles both modules (D-460).
-- Package name: the founder decides (card D-561). The name lives in one constant until then.
+- Publishing: one npm package (the cli) that bundles both modules.
+- Package name: the maintainer decides. The name lives in one constant until then.
 - Cross-project recall: v1 is one project only. An opt-in comes later.
 - Retention: the default is no limit, with a `retention_days` setting.
 - AC-1 and AC-5 thresholds: the plan numbers stand; set them again from the PR 2 measurements.
@@ -22,7 +22,7 @@ Answers recorded from the Orchestrator (2026-12-14, `orchestrator-answers-2026-1
 - Design review pass 4 ran on this plan and contract; its results are folded in.
 
 
-Board item B-9948. Founder decision D-559 = A. Binding interface: `.devflow/docs/design/contract-archive.md` (contract v17, shared with the curation module). Where this plan and the contract differ, the contract wins.
+Binding interface: `.devflow/docs/design/contract-archive.md` (contract v17, shared with the curation module). Where this plan and the contract differ, the contract wins.
 
 Short forms: `K/` = `packages/contract/`, `A/` = `packages/archive/`, `C/` = `packages/cli/`. Paths are relative to the repo root.
 
@@ -32,7 +32,7 @@ Short forms: `K/` = `packages/contract/`, `A/` = `packages/archive/`, `C/` = `pa
 - AC-2 Searchable delay: a turn shows in `readEvents` within 3 s of its Stop, and in recall search within 5 s (no backlog, turn at most 1 MB). This assumes that the source line exists by the time of the tail rechecks (contract 9.1b); a later line comes with the next hook or SessionStart catch-up.
 - AC-3 Crash safety: a kill at each write step of contract 5.4 (1, 2, 2a, 3 to 7), then a rerun, gives no duplicate seq, no lost event and no early visibility in the cursor lists (`listSessions`, `listRecentSessions`); a direct `readEvents` may show durable events before `published` moves. Partial lines are repaired. No queued work item is lost by a kill of the worker, a race with its exit, a full queue or a retry after publication. A staging file of a live process is never deleted.
 - AC-4 No raw value at rest: a fixture with one sample per rule leaves no raw value anywhere under `.memory/`, in the index files, in `errors.log`, or in hook or CLI output (byte grep).
-- AC-5 Scale: a 100 MB session takes at most 120 s with peak RSS at most 300 MB. A capture batch holds the lock at most 2 s, its index step included; a maintenance hold is at most 10 s by its hold deadline, checked between steps (a step in progress finishes first), with at most 3 retries; appendFeedback may return LOCK_BUSY during such a hold and the caller retries. Index transactions hold at most 1,000 rows. Redaction p95 is at most 1 ms per 2 KB event. A 1M-row query takes under 1 s. (Proposed numbers; the founder may change them.)
+- AC-5 Scale: a 100 MB session takes at most 120 s with peak RSS at most 300 MB. A capture batch holds the lock at most 2 s, its index step included; a maintenance hold is at most 10 s by its hold deadline, checked between steps (a step in progress finishes first), with at most 3 retries; appendFeedback may return LOCK_BUSY during such a hold and the caller retries. Index transactions hold at most 1,000 rows. Redaction p95 is at most 1 ms per 2 KB event. A 1M-row query takes under 1 s. (Proposed numbers; the maintainer may change them.)
 - AC-6 Recall size: each body at most 320 chars, a result at most 12,000 chars (about 3,000 tokens), `limit` at most 8, `context` at most 20.
 - AC-7 `init` is idempotent and needs no manual step, the backfill included. Concurrent `init` runs serialize on the install lock, and a change after the preflight gives `CONCURRENT_CHANGE` with done steps valid.
 - AC-8 `uninstall` restores the old settings and removes only its own entries. `--purge` calls every purge participant first and stops on its failure.
@@ -69,8 +69,8 @@ Each phase has at most about 5 files per Code agent hand-off. Phases run in orde
 
 ### PR split (3 PRs)
 - **PR 1 "foundation"** (steps 1-10). Contract package with the lifecycle types and the participant slots `ForgetParticipant` and `PurgeParticipant`, fs primitives, guards, OS lock with hold deadlines, record read side, tombstone reads, feedback writer, published-cursor reads, the full gitleaks port, the time-bounded redaction runner, `scanSecrets`, anchor siblings, cli registry (with the participant slots) and dispatcher. It has no capture writer. Read-API tests use a fixture-writer helper. A consumer fixture compiles against the public exports only. Reason: curation can start and merge against a small, stable base with no user-facing effect. The full gitleaks port and the time-bounded runner stay in PR 1 because `appendFeedback` (PR 1) must redact its `note` with the full rule set in the runner (contract 6), and `scanSecrets` needs the linear subset (7.4); both are fail-closed paths that curation depends on. About 3.2k lines are the vendored gitleaks TOML and about 2k lines are generated rules. Review the generator, the linear check, the rule accounting, the runner and the hand-written samples. CI checks that the generated file matches.
-- **PR 2 "capture"** (steps 11-19). Capture writer and crash harness, the interleaving harness, source reader, rule 7, work queue (atomic rename, bound, outcomes) and worker, backfill, handlers, settings helper with the pre-rename recheck, install lock, install, uninstall with purge participants, doctor. This is an internal milestone: the cli stays `private` and nothing goes to npm. The founder runs it from a local install outside the repo. Reason: the write path and its crash tests get their own review round, apart from the read API and apart from the index.
-- **PR 3 "recall"** (steps 20-26). Index generations, recall, MCP, maintenance with record and feedback generations, forget with participants. Reason: this PR holds everything that needs the index. The MCP registration waits on the probe and the founder, so it must not hold back capture. Step 26 makes the cli publishable.
+- **PR 2 "capture"** (steps 11-19). Capture writer and crash harness, the interleaving harness, source reader, rule 7, work queue (atomic rename, bound, outcomes) and worker, backfill, handlers, settings helper with the pre-rename recheck, install lock, install, uninstall with purge participants, doctor. This is an internal milestone: the cli stays `private` and nothing goes to npm. The maintainer runs it from a local install outside the repo. Reason: the write path and its crash tests get their own review round, apart from the read API and apart from the index.
+- **PR 3 "recall"** (steps 20-26). Index generations, recall, MCP, maintenance with record and feedback generations, forget with participants. Reason: this PR holds everything that needs the index. The MCP registration waits on the probe and the maintainer, so it must not hold back capture. Step 26 makes the cli publishable.
 - Publishing: one npm package (the cli) that bundles the workspace packages, published only after PR 3 merges. The name lives in one constant (`K/src/names.ts`).
 - CI: each PR turns on only the targets it supplies. PR 1 adds check, gen:rules:check, build, test and the redaction bench. PR 2 adds the hook-latency perf test. PR 3 adds no new CI target (query scale is local).
 
@@ -79,7 +79,7 @@ Each phase has at most about 5 files per Code agent hand-off. Phases run in orde
 1. **Workspace scaffold.**
    - Files: `package.json`, `package-lock.json`, `tsconfig.base.json`, `vitest.config.ts`, `vitest.perf.config.ts`, `.gitignore`, `.github/workflows/ci.yml`.
    - Callers and consumers: all packages, CI, the curation PR (adds only its registration lines).
-   - Must: private root, workspaces `packages/*`, engines `>=22.22.0`. Scripts: build, check (tsc), test, test:perf, gen:rules, gen:rules:check. `.gitignore` adds `node_modules` and `dist` and keeps its existing lines. CI pins action SHAs, uses `contents: read`, and runs a matrix of ubuntu and macos x Node 22.22.x and 24. It runs npm ci, check, gen:rules:check, build, test and the perf files of this PR only (redaction bench; step 19 adds hook latency). It has no publish workflow before step 26. The archive lane owns the root files (contract 9.1a). If root files already exist, merge into them and never overwrite. typescript, vitest and @types/node pass `devflow:dependency-research` before install.
+   - Must: private root, workspaces `packages/*`, engines `>=22.22.0`. Scripts: build, check (tsc), test, test:perf, gen:rules, gen:rules:check. `.gitignore` adds `node_modules` and `dist` and keeps its existing lines. CI pins action SHAs, uses `contents: read`, and runs a matrix of ubuntu and macos x Node 22.22.x and 24. It runs npm ci, check, gen:rules:check, build, test and the perf files of this PR only (redaction bench; step 19 adds hook latency). It has no publish workflow before step 26. The archive module owns the root files (contract 9.1a). If root files already exist, merge into them and never overwrite. typescript, vitest and @types/node pass `devflow:dependency-research` before install.
    - Rung: new dev dependency, after research.
 2. **Test isolation and helpers.**
    - Files: `tests/setup/isolate-env.ts`, `tests/setup/isolate-env.test.ts`, `tests/helpers/spawn.ts`, `tests/helpers/git.ts`.
@@ -208,7 +208,7 @@ Each phase has at most about 5 files per Code agent hand-off. Phases run in orde
     - Rung: minimum new code.
 19. **Capture acceptance harness.**
     - Files: `C/test/perf/hook-latency.test.ts`, `A/test/perf/large-session.test.ts`, `A/test/leak-grep.test.ts`, `.github/workflows/ci.yml` (adds the hook-latency target), `README.md` (local install until the first publish, privacy note).
-    - Callers and consumers: CI, founder machine checks.
+    - Callers and consumers: CI, checks on a development machine.
     - Must: perf tests run only under `vitest.perf.config.ts`. Heavy runs take the machine lock. The cli stays private.
     - Rung: minimum new code.
 20. **Index generations (PR 3).**
@@ -244,7 +244,7 @@ Each phase has at most about 5 files per Code agent hand-off. Phases run in orde
     - Files: `A/src/install/mcp-register.ts`, `A/test/mcp-register.test.ts`, `tests/helpers/fake-claude.ts`; edits to `install.ts`, `uninstall.ts`, `doctor.ts`. No contract edit (v10 settles 9.6).
     - Callers and consumers: init, uninstall, doctor.
     - Must:
-      - Run probe TP-68 and get the founder's confirmation first.
+      - Run probe TP-68 and get the maintainer's confirmation first.
       - One route only: `claude mcp add --scope local <name> -- <node> <entry> mcp` by argv, plus get and remove. cwd at the root is allowed.
       - Never edit `~/.claude.json`. No `.mcp.json` write and no `enabledMcpjsonServers`.
       - An entry with our name is ours only if its command matches exactly. Init keeps a foreign entry and reports it, uninstall keeps it, doctor reports it.
@@ -273,14 +273,16 @@ Size forecast: files 185-225, added 33000-46000, removed 20-250, commits 46-62
 
 ## Patterns to Follow
 
-- Atomic write with an exclusive temp file: `/Users/dean/Sandbox/devflow/src/core/fs-atomic.ts:20-77` (do not port `resolveLinkedFile`, `fs-atomic.ts:88-109`).
-- Hook entry ownership and removal: `/Users/dean/Sandbox/devflow/src/targets/claude-code/hooks.ts:90-146` (replace the ends-with test by exact equality).
-- Bounded stdin read: `/Users/dean/Sandbox/devflow/src/assets/scripts/hooks/json-helper.cjs:125-175`, pinned by `/Users/dean/Sandbox/devflow/tests/decisions/json-helper-stdin.test.ts:56`.
-- Release in `finally` and a Result: `/Users/dean/Sandbox/devflow/src/assets/scripts/hooks/lib/curation-store.cjs:744` (result shape and `finally` only; the lock is the SQLite lock of step 6).
-- Git common dir by argv with a time limit: `/Users/dean/Sandbox/devflow/src/core/ledger-root.ts:12-60` (drop the devflow fallbacks).
-- Test isolation: `/Users/dean/Sandbox/devflow/tests/setup/isolate-env.ts`; hook spawn helper `/Users/dean/Sandbox/devflow/tests/shell-hooks-helpers.ts:166-229`.
-- Drain stdin before any early exit: `/Users/dean/Sandbox/devflow/src/assets/scripts/hooks/session-start-context:70`.
-- Single bin, `files: [dist]`: `/Users/dean/Sandbox/devflow/package.json:5`.
+Paths that start with `devflow/` are in the devflow repo (`github.com/dean0x/devflow`).
+
+- Atomic write with an exclusive temp file: `devflow/src/core/fs-atomic.ts:20-77` (do not port `resolveLinkedFile`, `fs-atomic.ts:88-109`).
+- Hook entry ownership and removal: `devflow/src/targets/claude-code/hooks.ts:90-146` (replace the ends-with test by exact equality).
+- Bounded stdin read: `devflow/src/assets/scripts/hooks/json-helper.cjs:125-175`, pinned by `devflow/tests/decisions/json-helper-stdin.test.ts:56`.
+- Release in `finally` and a Result: `devflow/src/assets/scripts/hooks/lib/curation-store.cjs:744` (result shape and `finally` only; the lock is the SQLite lock of step 6).
+- Git common dir by argv with a time limit: `devflow/src/core/ledger-root.ts:12-60` (drop the devflow fallbacks).
+- Test isolation: `devflow/tests/setup/isolate-env.ts`; hook spawn helper `devflow/tests/shell-hooks-helpers.ts:166-229`.
+- Drain stdin before any early exit: `devflow/src/assets/scripts/hooks/session-start-context:70`.
+- Single bin, `files: [dist]`: `devflow/package.json:5`.
 
 ## Known limits and deferrals
 
@@ -288,7 +290,7 @@ Size forecast: files 185-225, added 33000-46000, removed 20-250, commits 46-62
 |---|---|
 | A session that crashes in a project nobody opens within `cleanupPeriodDays` loses its last turns. | Catch-up runs only at a SessionStart, and no hook fires after a SIGKILL. |
 | A synchronous busy loop in a handler escapes the unref'd watchdog. | The timer cannot fire while the loop runs; the Claude Code hook `timeout` is the backstop. |
-| Each recall call may ask for permission outside auto mode. | The founder wants no allow rules. |
+| Each recall call may ask for permission outside auto mode. | The design adds no allow rules. |
 | `tool-results/` spill files are not captured. | No accepted gap asks for it; the main transcript holds the capped result. |
 | Stop entries are not `async`. | A lost spawn at teardown in `-p` mode is the cost of async. |
 | gitleaks allowlists are ignored. | Over-redaction is the fail-safe side. |
@@ -344,10 +346,10 @@ Closes {ISSUE_REF}
 
 - [ ] TP-1 (AC-1) No-op hook path with MEMORY_INTERNAL set and an inactive project has p95 at most 100 ms over 50 warm runs, cold run reported — method:ci [files: packages/cli/test/perf/hook-latency.test.ts]
 - [ ] TP-2 (AC-1) Stop event spawn path on an active project has p95 at most 100 ms over 50 warm runs — method:ci [files: packages/cli/test/perf/hook-latency.test.ts]
-- [ ] TP-3 (AC-1) Same two paths on the founder machine with Node 22.22 meet p95 at most 100 ms — method:local [files: packages/cli/test/perf/hook-latency.test.ts]
+- [ ] TP-3 (AC-1) Same two paths on a development machine with Node 22.22 meet p95 at most 100 ms — method:local [files: packages/cli/test/perf/hook-latency.test.ts]
 - [ ] TP-4 (AC-2) A synthetic turn is visible through readEvents at most 3 s after its Stop hook returns — method:ci [files: packages/archive/test/e2e-capture.test.ts]
 - [ ] TP-5 (AC-2) A synthetic turn is a recall search hit at most 5 s after its Stop hook returns — method:ci [files: packages/archive/test/e2e-recall.test.ts]
-- [ ] TP-6 (AC-2) In a live Claude Code session on the founder machine a finished turn is found by recall search within 5 s — method:manual
+- [ ] TP-6 (AC-2) In a live Claude Code session on a development machine a finished turn is found by recall search within 5 s — method:manual
 - [ ] TP-7 (AC-3) SIGKILL at each capture write step then rerun gives unique seqs, no lost event and no session in listSessions or listRecentSessions before its capture_seq is published — method:ci [files: packages/archive/test/writer-crash.test.ts, tests/helpers/crash-child.ts]
 - [ ] TP-8 (AC-3) Events, feedback and tombstones files without a final newline are cut to the last newline before the next append — method:ci [files: packages/archive/test/writer.test.ts, packages/archive/test/tombstones-feedback.test.ts]
 - [ ] TP-9 (AC-3) Worker start repair purges tombstoned sessions, heads valid lines above event_count, sets published to max(published, highest capture_seq), catches the index up and cleans staging if maint.db is free — method:ci [files: packages/archive/test/writer.test.ts, packages/archive/test/index.test.ts]
@@ -370,11 +372,11 @@ Closes {ISSUE_REF}
 - [ ] TP-26 (AC-7) The first SessionStart after init backfills earlier sessions of the project with no user action — method:ci [files: packages/archive/test/backfill.test.ts]
 - [ ] TP-27 (AC-7) Hook command is the canonical single-quoted form with a timeout and refuses an npx cache entry, an entry inside the root and control characters — method:ci [files: packages/archive/test/hook-command.test.ts]
 - [ ] TP-28 (AC-9) init refuses the home folder and the filesystem root with ROOT_REFUSED and a bare repo with NOT_A_PROJECT — method:ci [files: packages/archive/test/project.test.ts, packages/archive/test/install.test.ts]
-- [ ] TP-29 (AC-7) On the founder machine a global install then init in a project captures the next session with no other step — method:manual
+- [ ] TP-29 (AC-7) On a development machine a global install then init in a project captures the next session with no other step — method:manual
 - [ ] TP-30 (AC-8) uninstall restores old values of both memory keys, removes keys that were absent and keeps foreign keys and hooks unchanged — method:ci [files: packages/archive/test/install.test.ts]
 - [ ] TP-31 (AC-8) uninstall removes only exact module hook entries and the recall registration and keeps a near match — method:ci [files: packages/archive/test/install.test.ts, packages/archive/test/mcp-register.test.ts]
 - [ ] TP-32 (AC-8) uninstall keeps .memory by default and purge deletes it, refusing a linked part and never following a link — method:ci [files: packages/archive/test/install.test.ts]
-- [ ] TP-33 (AC-8) On the founder machine init then uninstall leaves settings.local.json equal to its pre-init content and no MCP entry — method:manual
+- [ ] TP-33 (AC-8) On a development machine init then uninstall leaves settings.local.json equal to its pre-init content and no MCP entry — method:manual
 - [ ] TP-34 (AC-9) UNTRUSTED_FILE for a link in any path part, a wrong mode, a foreign owner by injected stat and a planted temp path, with no read, repair or delete — method:ci [files: packages/archive/test/guards.test.ts, packages/archive/test/fsx.test.ts]
 - [ ] TP-35 (AC-9) A planted index generation file, journal, wal, shm or staging file that fails the guard is never opened, search gives UNTRUSTED_FILE, doctor names the file and capture goes on — method:ci [files: packages/archive/test/index.test.ts, packages/archive/test/doctor.test.ts]
 - [ ] TP-36 (AC-9) Non-git init adopts an existing .memory only when every file passes the guard, else UNTRUSTED_FILE with no change — method:ci [files: packages/archive/test/preflight.test.ts]
