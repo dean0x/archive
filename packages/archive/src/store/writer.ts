@@ -44,7 +44,7 @@ export interface IndexStep {
 export interface Indexer {
   /** Index the visible range of one session above its watermark, in transactions of at most 1,000 rows. */
   indexSession(p: ProjectRef, header: SessionHeader, deadline: Deadline): Result<IndexStep>;
-  /** Remove every row of the listed sessions that still has rows. */
+  /** Ask for a new generation (`rebuild`) when a listed session still has rows. It deletes no row in place. */
   removeSessions(p: ProjectRef, sessionIds: readonly SessionId[], deadline: Deadline): Result<IndexStep>;
 }
 

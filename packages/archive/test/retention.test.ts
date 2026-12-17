@@ -8,12 +8,14 @@ import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.
 import { OTHER_SESSION, SESSION, fixtureBatch, fixtureEvent, fixtureSource } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { archivePath } from '../src/guards.js';
+import { replaceIndex } from '../src/index/generation.js';
 import { createIndexer } from '../src/index/writer.js';
 import { withMaintLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
 import { expireSessions } from '../src/retention.js';
 import { findHeader } from '../src/store/headers.js';
 import { pathsForHeader } from '../src/store/paths.js';
+import { repairAtStart } from '../src/store/repair.js';
 import { readState } from '../src/store/state.js';
 import { readTombstones } from '../src/store/tombstones.js';
 import { MAX_BATCH_EVENTS, writeBatch } from '../src/store/writer.js';
@@ -111,6 +113,23 @@ describe('with retention_days set', () => {
     expect(indexedWords('zebra')).toBe(0);
     expect(indexedWords('giraffe')).toBe(2);
     expect(wordsIn('zebra')).toEqual([]);
+  });
+
+  it('leaves the rows for the next worker start when the new generation fails, and that start removes every word', () => {
+    oldAndRecent();
+    // A file at the number of the next generation that fails its write guard stops the publish.
+    const blocker = join(archiveDir(), `index-${state().index_gen + 1}.db`);
+    copyFileSync(join(archiveDir(), `index-${state().index_gen}.db`), blocker);
+    chmodSync(blocker, 0o644);
+    expect(expireSessions(p, { now: () => NOW })).toEqual(err('UNTRUSTED_FILE'));
+    expect(state().last_expiry_at).toBe(new Date(NOW).toISOString());
+    expect(indexedWords('zebra')).toBe(2);
+
+    rmSync(blocker);
+    expect(unwrap(repairAtStart(p, { indexer: createIndexer() }))).toMatchObject({ rebuild: true });
+    unwrap(replaceIndex(p));
+    expect(wordsIn('zebra')).toEqual([]);
+    expect(indexedWords('giraffe')).toBe(2);
   });
 
   it('leaves no byte of a large expired session in any file, also where its rows moved between pages', () => {
