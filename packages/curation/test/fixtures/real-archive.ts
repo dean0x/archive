@@ -1,7 +1,7 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES, parseSessionId } from '@internal/contract';
-import type { ProjectRef, SessionId } from '@internal/contract';
+import type { ArchiveEvent, EventKind, ProjectRef, SessionId } from '@internal/contract';
 import { unwrap } from '../../../../tests/helpers/archive-project.js';
 import {
   appendFixtureEvent, appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
@@ -17,11 +17,19 @@ const DELETED_AT = '2026-12-15T00:00:00Z';
 
 export type DeletionReason = 'forget' | 'retention';
 
+/** A text is a main-agent user event. A spec names another kind or agent. */
+export type CapturedEvent = string | {
+  readonly text: string;
+  readonly kind?: EventKind;
+  readonly agent?: ArchiveEvent['agent'];
+  readonly tool?: string;
+};
+
 export interface RecordWriter {
   /** The highest capture_seq that is published. */
   published(): number;
   /** Capture new events of a session. The session takes the next capture_seq and the capture is published. */
-  capture(session: SessionId, texts: readonly string[]): number;
+  capture(session: SessionId, events: readonly CapturedEvent[]): number;
   /** Rewrite the header with status ended. The capture_seq and the published cursor stay as they are. */
   endSession(session: SessionId): void;
   /**
@@ -37,9 +45,11 @@ export function sessionId(index: number): SessionId {
   return parsed.value;
 }
 
-function eventOf(session: SessionId, seq: number, text: string) {
+function eventOf(session: SessionId, seq: number, captured: CapturedEvent) {
+  const spec: Exclude<CapturedEvent, string> = typeof captured === 'string' ? { text: captured } : captured;
+  const { text, kind = 'user', agent = 'main', tool = null } = spec;
   return {
-    seq, ts: STARTED_AT, text, kind: 'user', agent: 'main', tool: null, tool_use_id: null,
+    seq, ts: STARTED_AT, text, kind, agent, tool, tool_use_id: null,
     head: null, truncated: false, redactions: 0, source_uid: `${session}:${seq - 1}`,
   };
 }
@@ -67,17 +77,17 @@ export function createRecordWriter(p: ProjectRef): RecordWriter {
 
   return {
     published: () => published,
-    capture(session, texts) {
-      if (texts.length === 0) throw new Error('A capture adds at least one event');
+    capture(session, events) {
+      if (events.length === 0) throw new Error('A capture adds at least one event');
       if (!eventCounts.has(session)) {
         eventCounts.set(session, 0);
         unwrap(writeFixtureHeader(p, headerOf(session, 0)));
       }
       const before = eventCounts.get(session) ?? 0;
-      texts.forEach((text, index) => {
-        unwrap(appendFixtureEvent(p, sessionFixture(p, session, 0), eventOf(session, before + index + 1, text)));
+      events.forEach((captured, index) => {
+        unwrap(appendFixtureEvent(p, sessionFixture(p, session, 0), eventOf(session, before + index + 1, captured)));
       });
-      eventCounts.set(session, before + texts.length);
+      eventCounts.set(session, before + events.length);
       published += 1;
       captureSeqs.set(session, published);
       unwrap(writeFixtureHeader(p, headerOf(session, published)));

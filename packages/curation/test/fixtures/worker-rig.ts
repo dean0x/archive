@@ -1,0 +1,360 @@
+import { copyFileSync, chmodSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { NAMES, err, ok, parseAgentId, parseCitation } from '@internal/contract';
+import type { Citation, ErrorCode, SessionId } from '@internal/contract';
+import { curationErr } from '../../src/core/errors.js';
+import type { CurationErrorCode, ShellResult } from '../../src/core/errors.js';
+import type { CuratorDelta, ItemId } from '../../src/core/schema.js';
+import { closeStore, createStore, openStore } from '../../src/shell/db.js';
+import { git } from '../../src/shell/git.js';
+import { install } from '../../src/shell/install.js';
+import type { EnvMap } from '../../src/shell/install.js';
+import { archive, noStages } from '../../src/shell/ports.js';
+import { runCurator } from '../../src/shell/spawn.js';
+import type { CuratorRequest, CuratorRun, Timers } from '../../src/shell/spawn.js';
+import { readSnapshot } from '../../src/shell/store.js';
+import type { StoreSnapshot } from '../../src/shell/store.js';
+import { createWorkerDeps, runWorker } from '../../src/shell/worker.js';
+import type { WorkerArchive, WorkerDeps, WorkerOutcome } from '../../src/shell/worker.js';
+import type { ScanLimits } from '../../src/shell/worker-scan.js';
+import { stoppedClock } from './busy.js';
+import { createTestProject } from './env.js';
+import type { TestProject } from './env.js';
+import { createRecordWriter, sessionId } from './real-archive.js';
+import type { RecordWriter } from './real-archive.js';
+
+// A worker run on a real archive project and a real store. The model child is a script that the test queues, or the
+// fake `claude` command. The clock, the timers, the umask and the random sources are the test's own.
+
+export const T0 = 1_700_000_000_000;
+export const MINUTE = 60_000;
+export const HOUR = 60 * MINUTE;
+export const DAY = 24 * HOUR;
+export const LIMIT = { remainingMs: () => 2_000 };
+
+export function good<T>(result: ShellResult<T>): T {
+  if (!result.ok) throw new Error(result.error.code);
+  return result.value;
+}
+
+// ---- the model child as a script ----
+
+export type Behaviour = (request: CuratorRequest) => CuratorRun;
+
+const stopped = async (): Promise<ShellResult<void>> => ok(undefined);
+
+/** A child that answers at once with the deltas that `make` builds from the request. */
+export const answer = (make: (request: CuratorRequest) => readonly CuratorDelta[]): Behaviour =>
+  request => ({ result: Promise.resolve(ok(make(request))), stop: stopped });
+
+/** A child that fails with `code`. */
+export const fail = (code: CurationErrorCode): Behaviour =>
+  () => ({ result: Promise.resolve(curationErr(code)), stop: stopped });
+
+/** A child that fails with a code of the archive contract. */
+export const failArchive = (code: ErrorCode): Behaviour =>
+  () => ({ result: Promise.resolve(err(code)), stop: stopped });
+
+export interface Hanging {
+  readonly behaviour: Behaviour;
+  /** The number of stop calls that the child got. */
+  readonly stops: () => number;
+  /** The request that the child got, once it started. */
+  readonly started: () => boolean;
+}
+
+/** A child that never answers. A stop call ends it with the stale code, as the real child does. */
+export function hang(): Hanging {
+  let stops = 0;
+  let started = false;
+  const behaviour: Behaviour = () => {
+    started = true;
+    let finish: (value: ShellResult<readonly CuratorDelta[]>) => void = () => undefined;
+    const result = new Promise<ShellResult<readonly CuratorDelta[]>>(resolve => { finish = resolve; });
+    return {
+      result,
+      stop: async () => {
+        stops += 1;
+        finish(curationErr('CURATION_STALE'));
+        return ok(undefined);
+      },
+    };
+  };
+  return { behaviour, stops: () => stops, started: () => started };
+}
+
+/** The citations of the first `count` main-agent user events of the batch that the model got. */
+export function userCitations(request: CuratorRequest, count: number): readonly Citation[] {
+  const found: Citation[] = [];
+  for (const [key, evidence] of request.batch.batch) {
+    if ('deleted' in evidence || evidence.kind !== 'user' || evidence.agent !== 'main') continue;
+    found.push(good(parseCitation(key)));
+    if (found.length === count) break;
+  }
+  if (found.length < count) throw new Error(`The batch holds ${found.length} user events, not ${count}`);
+  return found;
+}
+
+export const cite = (session: SessionId, seq: number): Citation => good(parseCitation(`${session}#${seq}`));
+
+const helper = parseAgentId('helper');
+if (!helper.ok) throw new Error('The test agent id is not valid');
+/** The agent field of an event that a subagent wrote. */
+export const SUBAGENT = `sub:${helper.value}` as const;
+
+/** The session ids of the events that a request sent, without repeats, in the order of the pack. */
+export const sentSessions = (request: CuratorRequest): readonly string[] =>
+  [...new Set([...request.batch.batch.keys()].map(key => key.split('#')[0] ?? ''))];
+
+export interface Stopper {
+  /** The `onStop` of the worker deps. */
+  readonly onStop: (listener: () => void) => () => void;
+  /** Call every listener that is set, as a forget that needs the child to end does. */
+  trigger(): void;
+}
+
+export function stopper(): Stopper {
+  const listeners = new Set<() => void>();
+  return {
+    onStop: listener => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    trigger: () => { for (const listener of listeners) listener(); },
+  };
+}
+
+let counter = 0;
+
+/** An `add` delta of a new lesson, with text that passes the text rules. The title is unique. */
+export function addLesson(citations: readonly Citation[], label = `Lesson ${(counter += 1)}`): CuratorDelta {
+  return {
+    kind: 'add', citations,
+    fields: {
+      type: 'lesson', title: label, line: `Keep the rule of ${label} in view.`,
+      body: `The user asked for the rule of ${label}.`, why: `The user repeated the rule of ${label} in a later session.`,
+    },
+  };
+}
+
+export function applied(itemId: ItemId, citations: readonly Citation[]): CuratorDelta {
+  return { kind: 'applied', itemId, citations, reason: 'The rule applied here.' };
+}
+
+export function contradicted(itemId: ItemId, citations: readonly Citation[]): CuratorDelta {
+  return { kind: 'contradicted', itemId, citations, reason: 'The user chose the opposite.' };
+}
+
+// ---- the archive port with counters ----
+
+const PORT_KEYS = [
+  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'guardPath', 'listDeletions', 'listRecentSessions',
+  'listSessions', 'readAnchorSibling', 'readEvents', 'resolveCitation', 'scanSecrets',
+] as const satisfies readonly (keyof WorkerArchive)[];
+
+export interface Tap {
+  readonly archive: WorkerArchive;
+  /** The number of calls of each port function. The object is live. */
+  readonly calls: Record<keyof WorkerArchive, number>;
+  /** Each call of `readEvents`, in order. */
+  readonly reads: Array<{ readonly sessionId: string; readonly afterSeq: number; readonly kinds: readonly string[] }>;
+}
+
+export function tapArchive(over: Partial<WorkerArchive> = {}): Tap {
+  const source: WorkerArchive = { ...archive, ...over };
+  const calls = Object.fromEntries(PORT_KEYS.map(key => [key, 0])) as Record<keyof WorkerArchive, number>;
+  const reads: Tap['reads'] = [];
+  const wrapped = Object.fromEntries(PORT_KEYS.map(key => [key, (...args: unknown[]) => {
+    calls[key] += 1;
+    if (key === 'readEvents') {
+      const [, id, options] = args as [unknown, string, { afterSeq: number; kinds: readonly string[] }];
+      reads.push({ sessionId: id, afterSeq: options.afterSeq, kinds: options.kinds });
+    }
+    return (source[key] as (...rest: unknown[]) => unknown)(...args);
+  }])) as unknown as WorkerArchive;
+  return { archive: wrapped, calls, reads };
+}
+
+// ---- timers, umask and the rig ----
+
+export interface FakeTimers extends Timers {
+  /** The waits that were set, in order. */
+  readonly delays: number[];
+  /** Run every timer that is set and not cancelled. */
+  fire(): void;
+  /** The number of timers that are set and not cancelled. */
+  pending(): number;
+}
+
+export function fakeTimers(): FakeTimers {
+  const set: Array<{ readonly fn: () => void; cancelled: boolean }> = [];
+  const delays: number[] = [];
+  return {
+    delays,
+    set: (fn, ms) => {
+      const entry = { fn, cancelled: false };
+      set.push(entry);
+      delays.push(ms);
+      return () => { entry.cancelled = true; };
+    },
+    fire: () => { for (const entry of set) if (!entry.cancelled) entry.fn(); },
+    pending: () => set.filter(entry => !entry.cancelled).length,
+  };
+}
+
+export interface RigOptions {
+  readonly archive?: Partial<WorkerArchive>;
+  readonly limits?: Partial<ScanLimits>;
+}
+
+export interface Rig {
+  readonly project: TestProject;
+  readonly writer: RecordWriter;
+  readonly tap: Tap;
+  readonly timers: FakeTimers;
+  /** The wall clock of the worker. A test moves it with `advance`. */
+  readonly time: { now: number };
+  /** Every request that reached the model child. */
+  readonly requests: CuratorRequest[];
+  /** The masks that the worker set, in order. */
+  readonly umasks: number[];
+  /** The path of the store file. */
+  readonly dbPath: string;
+  /** Queue the next model children. A run with no child queued gets an empty reply. */
+  script(...behaviours: Behaviour[]): void;
+  deps(over?: Partial<WorkerDeps>): WorkerDeps;
+  run(over?: Partial<WorkerDeps>): Promise<ShellResult<WorkerOutcome>>;
+  /** Run and unwrap the outcome. */
+  go(over?: Partial<WorkerDeps>): Promise<WorkerOutcome>;
+  advance(ms: number): void;
+  /** The store, read with every item state, with the positions of the named sessions. */
+  snapshot(sessions?: readonly SessionId[]): StoreSnapshot;
+  raw<T>(run: (db: DatabaseSync) => T): T;
+  /** The codes in the error log, in order. */
+  errorCodes(): readonly string[];
+  /** The text of the error log. */
+  errorText(): string;
+  /** Add sessions 1..count with `events` main-agent user events each. Returns their ids. */
+  seed(count: number, events: number, label?: string): readonly SessionId[];
+}
+
+const ALL_STATES = ['candidate', 'active', 'deprecated', 'retired', 'promoted'] as const;
+
+export function createRig(options: RigOptions = {}): Rig {
+  const project = createTestProject();
+  const writer = createRecordWriter(project.project);
+  const created = good(createStore(project.project, { deadline: LIMIT }));
+  closeStore(created);
+  const tap = tapArchive(options.archive);
+  const timers = fakeTimers();
+  const time = { now: T0 };
+  const requests: CuratorRequest[] = [];
+  const umasks: number[] = [];
+  const queue: Behaviour[] = [];
+  const dbPath = join(project.curationDir, 'curation.db');
+  let tokens = 0;
+  let suffixes = 0;
+
+  const curator = (request: CuratorRequest): CuratorRun => {
+    requests.push(request);
+    return (queue.shift() ?? answer(() => []))(request);
+  };
+  const deps = (over: Partial<WorkerDeps> = {}): WorkerDeps => createWorkerDeps({
+    archive: tap.archive, env: () => ({ CLAUDE_PROJECT_DIR: project.root }), now: () => time.now, clock: stoppedClock,
+    busyMs: 500, timers, curator, git, stages: noStages, newToken: () => `token${(tokens += 1)}`.padEnd(24, 'x'),
+    itemSuffix: () => (suffixes += 1).toString(36).padStart(6, '0'), nameSuffix: () => 'testsuffix', pid: 4242,
+    setUmask: mask => {
+      umasks.push(mask);
+      return 0o022;
+    },
+    ...(options.limits === undefined ? {} : { limits: options.limits }), ...over,
+  });
+  const run = (over: Partial<WorkerDeps> = {}): Promise<ShellResult<WorkerOutcome>> => runWorker(deps(over));
+  const errorText = (): string => {
+    try {
+      return readFileSync(join(project.curationDir, NAMES.errorLog), 'utf8');
+    } catch {
+      return '';
+    }
+  };
+  return {
+    project, writer, tap, timers, time, requests, umasks, dbPath,
+    script: (...behaviours) => { queue.push(...behaviours); },
+    deps, run,
+    go: async over => good(await run(over)),
+    advance: ms => { time.now += ms; },
+    snapshot: (sessions = []) => {
+      const store = good(openStore(project.project, { deadline: LIMIT }));
+      try {
+        return good(readSnapshot(store, { deadline: LIMIT, states: ALL_STATES, sessions }));
+      } finally {
+        closeStore(store);
+      }
+    },
+    raw: fn => {
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.exec('PRAGMA foreign_keys = ON');
+        return fn(db);
+      } finally {
+        db.close();
+      }
+    },
+    errorCodes: () => errorText().split('\n').filter(line => line !== '').map(line => String(JSON.parse(line).code)),
+    errorText,
+    seed: (count, events, label = 'Remember the rule') => Array.from({ length: count }, (_, index) => {
+      const id = sessionId(index + 1);
+      writer.capture(id, Array.from({ length: events }, (__, seq) => `${label} number ${index + 1} of ${seq + 1}.`));
+      return id;
+    }),
+  };
+}
+
+// ---- the fake `claude` ----
+
+const FIXTURE = fileURLToPath(new URL('./fake-claude.mjs', import.meta.url));
+const NODE_DIR = dirname(process.execPath);
+const NORMAL = { runMs: 8_000, killMs: 4_000 };
+
+export interface FakeModel {
+  /** The curator of a worker run that starts the fake `claude`. */
+  readonly curator: (request: CuratorRequest) => CuratorRun;
+  /** Set the next replies of the fake: the mode and, for `valid`, the model text. */
+  set(config: Readonly<Record<string, unknown>>): void;
+  /** What the fake saw in its last call, or undefined. */
+  dump(): { readonly stdin: string; readonly argv: readonly string[] } | undefined;
+}
+
+function privateFolder(prefix: string): string {
+  return realpathSync(mkdtempSync(join(homedir(), prefix)));
+}
+
+/** Install a fake `claude` for the project and give back the curator that runs it through the real model child. */
+export function installFakeModel(rig: Rig, config: Readonly<Record<string, unknown>>, limits = NORMAL): FakeModel {
+  const dir = privateFolder('tools-');
+  const path = join(dir, 'claude');
+  copyFileSync(FIXTURE, path);
+  chmodSync(path, 0o755);
+  writeFileSync(join(dir, 'mode.json'), JSON.stringify(config));
+  const installed = install(rig.project.project, {
+    archive, stages: noStages, git, now: () => T0, busyMs: 500, clock: stoppedClock, nameSuffix: () => 'testsuffix',
+    env: (): EnvMap => ({ PATH: dir }), cwd: () => homedir(),
+  });
+  if (!installed.ok) throw new Error(installed.error.code);
+  const tmp = privateFolder('tmp-');
+  const env = (): EnvMap => ({ PATH: `${NODE_DIR}:/usr/bin:/bin`, HOME: homedir(), USER: 'tester', LANG: 'C.UTF-8', TMPDIR: tmp });
+  return {
+    curator: request => runCurator(request, { archive: rig.tap.archive, env, limits }),
+    set: next => writeFileSync(join(dir, 'mode.json'), JSON.stringify(next)),
+    dump: () => {
+      try {
+        return JSON.parse(readFileSync(join(dir, 'dump.json'), 'utf8'));
+      } catch {
+        return undefined;
+      }
+    },
+  };
+}

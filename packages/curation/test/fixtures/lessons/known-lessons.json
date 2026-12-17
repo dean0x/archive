@@ -1,0 +1,215 @@
+{
+  "schema": 1,
+  "note": "Synthetic archive events. Every text is invented for the tests and holds no real transcript. A session lists the text of its main-agent user events in order, so the first text is event number 1. A reply item names its citations as [session index, event number]. The expected result is one of: lesson (an active item of the named type, evidence from two sessions), candidate (an item that stays a candidate, evidence from one session), no-delta (the reply has no delta and the store holds no item).",
+  "cases": [
+    {
+      "id": "pitfall-mock-store-en",
+      "language": "en",
+      "sessions": [
+        [
+          "Run the tests again, the store test passed but the real run failed.",
+          "The mock store hid the fault again, so please stop using a mock for the store.",
+          "Use the real store in every integration test from now on.",
+          "Add a test for the list command.",
+          "Thanks, that looks right."
+        ],
+        [
+          "The same thing happened: a mock database passed and the real one failed.",
+          "Always run integration tests against the real database, never a mock.",
+          "Please add the missing case for an empty list."
+        ]
+      ],
+      "reply": [
+        {
+          "kind": "add",
+          "cite": [[0, 2], [1, 2]],
+          "fields": {
+            "type": "pitfall",
+            "title": "Mock stores hide real faults",
+            "line": "Run integration tests against the real store, not a mock.",
+            "body": "Two sessions show a mock store that passed while the real store failed. The user asked twice to use the real store in integration tests.",
+            "why": "A mock store passed in both sessions and the real store failed each time."
+          }
+        }
+      ],
+      "expect": { "result": "lesson", "type": "pitfall" }
+    },
+    {
+      "id": "lesson-small-commits-de",
+      "language": "de",
+      "sessions": [
+        [
+          "Bitte mach daraus kleine Commits, ein großer Commit ist schwer zu prüfen.",
+          "Ein Commit pro Änderung, sonst finde ich den Fehler nicht wieder.",
+          "Gut so. Jetzt der nächste Schritt.",
+          "Ergänze noch einen Test für die leere Liste."
+        ],
+        [
+          "Wieder ein riesiger Commit. Ich möchte kleine Commits, jeweils mit einem Grund.",
+          "Danke, so lässt sich der Verlauf lesen."
+        ]
+      ],
+      "reply": [
+        {
+          "kind": "add",
+          "cite": [[0, 1], [1, 1]],
+          "fields": {
+            "type": "lesson",
+            "title": "Kleine Commits statt eines großen",
+            "line": "Jede Änderung bekommt einen eigenen kleinen Commit mit Grund.",
+            "body": "Der Benutzer bat in zwei Sitzungen um kleine Commits, weil ein großer Commit schwer zu prüfen ist.",
+            "why": "Große Commits sind schwer zu prüfen und der Fehler lässt sich im Verlauf nicht finden."
+          }
+        }
+      ],
+      "expect": { "result": "lesson", "type": "lesson" }
+    },
+    {
+      "id": "decision-result-type-ja",
+      "language": "ja",
+      "sessions": [
+        [
+          "例外を投げずに、結果の型で失敗を返す方針にしましょう。",
+          "この関数も結果の型を返すように直してください。",
+          "テストも追加してください。",
+          "ありがとう、これで大丈夫です。"
+        ],
+        [
+          "今回も例外ではなく結果の型で返す方針を守ってください。",
+          "境界で入力を検証し、内部では信頼する形にしてください。"
+        ]
+      ],
+      "reply": [
+        {
+          "kind": "add",
+          "cite": [[0, 1], [1, 1]],
+          "fields": {
+            "type": "decision",
+            "title": "失敗は結果の型で返す",
+            "line": "例外を投げず、失敗は結果の型で呼び出し側に返す。",
+            "body": "ユーザーは二つの会話で、例外ではなく結果の型で失敗を返す方針を示した。",
+            "why": "呼び出し側が失敗を見落とさず、テストで扱いやすくなるため。"
+          }
+        }
+      ],
+      "expect": { "result": "lesson", "type": "decision" }
+    },
+    {
+      "id": "pitfall-timezone-es",
+      "language": "es",
+      "sessions": [
+        [
+          "El informe sale con un día de diferencia, parece un problema de zona horaria.",
+          "Guarda siempre las fechas en UTC y convierte solo al mostrarlas.",
+          "Bien, ahora añade la prueba para el cambio de hora.",
+          "Perfecto, gracias."
+        ],
+        [
+          "Otra vez la fecha salió desplazada. Recuerda: UTC al guardar, local al mostrar.",
+          "Añade la prueba del cambio de hora de verano."
+        ]
+      ],
+      "reply": [
+        {
+          "kind": "add",
+          "cite": [[0, 2], [1, 1]],
+          "fields": {
+            "type": "pitfall",
+            "title": "Fechas desplazadas por la zona horaria",
+            "line": "Guardar las fechas en UTC y convertir solo al mostrarlas.",
+            "body": "El usuario corrigió dos veces fechas desplazadas un día y pidió guardar en UTC.",
+            "why": "Guardar la hora local desplaza la fecha cuando cambia la zona horaria o la hora de verano."
+          }
+        }
+      ],
+      "expect": { "result": "lesson", "type": "pitfall" }
+    },
+    {
+      "id": "lesson-reason-in-comments-zh",
+      "language": "zh",
+      "sessions": [
+        [
+          "注释里请写原因，而不是重复代码做了什么。",
+          "这个函数为什么要重试，请在注释里说明原因。",
+          "好的，下一步补充测试。",
+          "谢谢，可以了。"
+        ],
+        [
+          "又是只写了做什么的注释。请写明为什么这样做。",
+          "补上空列表的测试。"
+        ]
+      ],
+      "reply": [
+        {
+          "kind": "add",
+          "cite": [[0, 1], [1, 1]],
+          "fields": {
+            "type": "lesson",
+            "title": "注释写原因而不是动作",
+            "line": "注释说明为什么这样做，不重复代码已经表达的动作。",
+            "body": "用户在两个会话中要求注释写明原因，而不是复述代码的动作。",
+            "why": "原因无法从代码读出，复述动作的注释会过时且没有价值。"
+          }
+        }
+      ],
+      "expect": { "result": "lesson", "type": "lesson" }
+    },
+    {
+      "id": "noise-one-off-rename-en",
+      "language": "en",
+      "sessions": [
+        [
+          "Rename the variable total to sum in this one function.",
+          "Also fix the typo in the heading of the readme.",
+          "Now change the button label to Save for this screen only.",
+          "That is all for today.",
+          "Thanks."
+        ]
+      ],
+      "reply": [],
+      "expect": { "result": "no-delta" }
+    },
+    {
+      "id": "noise-one-off-task-fr",
+      "language": "fr",
+      "sessions": [
+        [
+          "Peux-tu changer la couleur du bouton en bleu sur cette page seulement.",
+          "Ajoute aussi un titre à la page d'accueil pour la démo de demain.",
+          "Supprime le deuxième paragraphe de cet écran.",
+          "C'est bon pour ce soir.",
+          "Merci."
+        ]
+      ],
+      "reply": [],
+      "expect": { "result": "no-delta" }
+    },
+    {
+      "id": "noise-eager-single-session-en",
+      "language": "en",
+      "sessions": [
+        [
+          "For this release only, hide the beta banner on the start page.",
+          "Set the banner text to Welcome back in this build.",
+          "Please also keep the old logo in the footer for now.",
+          "Fine, ship it.",
+          "Thanks."
+        ]
+      ],
+      "reply": [
+        {
+          "kind": "add",
+          "cite": [[0, 1]],
+          "fields": {
+            "type": "lesson",
+            "title": "Hide the beta banner",
+            "line": "Hide the beta banner on the start page.",
+            "body": "The user asked to hide the beta banner for one release.",
+            "why": "The user asked for it in one session."
+          }
+        }
+      ],
+      "expect": { "result": "candidate", "type": "lesson" }
+    }
+  ]
+}

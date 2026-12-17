@@ -1,0 +1,1272 @@
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { err, ok } from '@internal/contract';
+import type { ErrorCode, FeedbackInput, SessionId } from '@internal/contract';
+import { describe, expect, it } from 'vitest';
+import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js';
+import { INDEX_FILE } from '../src/core/hook-files.js';
+import { parseItemId } from '../src/core/schema.js';
+import type { ItemId } from '../src/core/schema.js';
+import { claimStore } from '../src/shell/claims.js';
+import { closeStore, openStore } from '../src/shell/db.js';
+import { archive, noStages } from '../src/shell/ports.js';
+import { realTimers } from '../src/shell/spawn.js';
+import { commitPlan } from '../src/shell/store.js';
+import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
+import { WATCHDOG_MS, createWorkerDeps } from '../src/shell/worker.js';
+import type { WorkerArchive } from '../src/shell/worker.js';
+import { itemId, put, ruleItem } from './fixtures/curation-store.js';
+import { useHomeTrap } from './fixtures/env.js';
+import { sessionId } from './fixtures/real-archive.js';
+import {
+  DAY, HOUR, LIMIT, MINUTE, SUBAGENT, T0, addLesson, answer, applied, cite, contradicted, createRig, fail, failArchive, good,
+  hang, installFakeModel, sentSessions, stopper, userCitations,
+} from './fixtures/worker-rig.js';
+import type { Behaviour, Rig } from './fixtures/worker-rig.js';
+
+useHomeTrap();
+
+const STAMP_WINDOW = 31 * MINUTE;
+
+function rows(rig: Rig, text: string, ...params: Array<string | number>): Array<Record<string, unknown>> {
+  return rig.raw(db => db.prepare(text).all(...params));
+}
+
+const countOf = (rig: Rig, table: string): number => Number(rows(rig, `SELECT count(*) AS n FROM ${table}`)[0]?.n);
+
+/** The claim that a worker of another process holds, with no slot. */
+function holdClaim(rig: Rig, nowMs: number): void {
+  const store = good(openStore(rig.project.project, { deadline: LIMIT }));
+  try {
+    good(claimStore(store, { nowMs, pid: 99, generation: 1, reserveSlot: false, newToken: () => 'othertoken'.padEnd(24, 'x') }, LIMIT));
+  } finally {
+    closeStore(store);
+  }
+}
+
+/** Run once with two sessions of three events and a model that adds one lesson that cites both sessions. */
+async function withLesson(rig: Rig): Promise<{ readonly ids: readonly SessionId[]; readonly itemId: ItemId }> {
+  const ids = rig.seed(2, 3);
+  rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)])]));
+  await rig.go();
+  const [item] = rig.snapshot().items;
+  if (item === undefined) throw new Error('The first run stored no item');
+  return { ids, itemId: item.id };
+}
+
+function seedDevflow(root: string, text: string): string {
+  const dir = join(root, DEVFLOW_DIR);
+  mkdirSync(dir, { recursive: true });
+  chmodSync(dir, 0o755);
+  const path = join(dir, DEVFLOW_CONFIG_FILE);
+  writeFileSync(path, text);
+  chmodSync(path, 0o644);
+  return path;
+}
+
+const positions = (rig: Rig, ids: readonly SessionId[]): Array<readonly [number, number, number]> =>
+  rig.snapshot(ids).sessions.map(({ scanSeq, deliverSeq, userEvents }) => [scanSeq, deliverSeq, userEvents] as const);
+
+const deliveryCursor = (rig: Rig): number | undefined => rig.snapshot().cursors.get('delivery');
+
+describe('TP-59 either failed project check stops the worker before a claim', () => {
+  it('stops on a failed project check with no claim, no archive read and no model call', async () => {
+    const rig = createRig({ archive: { checkActiveProject: () => err('UNTRUSTED_FILE') } });
+    rig.seed(2, 3);
+
+    const result = await rig.run();
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+    expect(countOf(rig, 'claims')).toBe(0);
+    expect(countOf(rig, 'slots')).toBe(0);
+    expect(rig.tap.calls.listRecentSessions).toBe(0);
+    expect(rig.requests).toHaveLength(0);
+  });
+
+  it('stops on a failed settings folder check with no claim, no archive read and no model call', async () => {
+    const rig = createRig({ archive: { checkClaudeDir: () => err('UNTRUSTED_FILE') } });
+    rig.seed(2, 3);
+
+    const result = await rig.run();
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+    expect(rig.tap.calls.checkClaudeDir).toBe(1);
+    expect(countOf(rig, 'claims')).toBe(0);
+    expect(rig.tap.calls.listRecentSessions).toBe(0);
+    expect(rig.requests).toHaveLength(0);
+  });
+
+  it('runs both checks before it opens the store, in the order of the contract', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+
+    await rig.go();
+
+    expect(rig.tap.calls.checkActiveProject).toBe(1);
+    expect(rig.tap.calls.checkClaudeDir).toBe(1);
+  });
+
+  it('does nothing without CLAUDE_PROJECT_DIR', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+
+    const result = await rig.run({ env: () => ({}) });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'NOT_A_PROJECT' } });
+    expect(countOf(rig, 'claims')).toBe(0);
+    expect(rig.tap.calls.checkActiveProject).toBe(0);
+  });
+
+  it('does nothing for a project with no anchor', async () => {
+    const rig = createRig({ archive: { checkActiveProject: () => err('NO_ANCHOR') } });
+    rig.seed(2, 3);
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'idle', reason: 'no-anchor' });
+    expect(countOf(rig, 'claims')).toBe(0);
+    expect(rig.tap.calls.listRecentSessions).toBe(0);
+    expect(rig.requests).toHaveLength(0);
+  });
+});
+
+describe('the deps of a production run', () => {
+  it('wire the real archive, the real timers and the 300-second watchdog unless a test replaces them', () => {
+    const deps = createWorkerDeps();
+
+    expect(deps.archive).toBe(archive);
+    expect(deps.timers).toBe(realTimers);
+    expect(deps.stages).toBe(noStages);
+    expect(deps.pid).toBe(process.pid);
+    expect(deps.watchdogMs ?? WATCHDOG_MS).toBe(300_000);
+    expect(createWorkerDeps({ pid: 7 }).pid).toBe(7);
+  });
+});
+
+describe('the start of a run', () => {
+  it('sets the private umask for the run, restores the old one and cancels the 300-second watchdog', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+
+    await rig.go();
+
+    expect(rig.umasks).toEqual([0o077, 0o022]);
+    expect(rig.timers.delays).toEqual([300_000]);
+    expect(rig.timers.pending()).toBe(0);
+  });
+
+  it('turns devflow curation off for the checkout of CLAUDE_PROJECT_DIR', async () => {
+    const rig = createRig();
+    const config = seedDevflow(rig.project.root, '{\n  "reviewPublication": "auto"\n}\n');
+
+    const outcome = await rig.go();
+
+    expect(outcome.status).toBe('idle');
+    expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual({ reviewPublication: 'auto', features: { curation: false } });
+  });
+
+  it('goes on after a refused switch and logs a code only', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const config = seedDevflow(rig.project.root, '{ not json');
+
+    const outcome = await rig.go();
+
+    expect(outcome.status).toBe('committed');
+    expect(rig.requests).toHaveLength(1);
+    expect(readFileSync(config, 'utf8')).toBe('{ not json');
+    expect(rig.errorCodes()).toContain('UNTRUSTED_FILE');
+    expect(rig.errorText()).not.toContain('not json');
+  });
+});
+
+describe('TP-60 the batch holds only the eligible main-agent kinds', () => {
+  it('leaves out tool, system and subagent text', async () => {
+    const rig = createRig();
+    rig.writer.capture(sessionId(1), [
+      'First rule from the user zz-user-1.', 'Second rule from the user zz-user-2.', 'Third rule from the user zz-user-3.',
+      { text: 'Assistant reply zz-assistant.', kind: 'assistant' },
+      { text: 'Tool call zz-tool-use.', kind: 'tool_use', tool: 'Bash' },
+      { text: 'Tool output zz-tool-result.', kind: 'tool_result' },
+      { text: 'System note zz-system.', kind: 'system' },
+      { text: 'Summary of the work zz-summary.', kind: 'summary' },
+      { text: 'Prompt of a subagent zz-sub-user.', kind: 'user', agent: SUBAGENT },
+      { text: 'Reply of a subagent zz-sub-assistant.', kind: 'assistant', agent: SUBAGENT },
+    ]);
+    rig.writer.capture(sessionId(2), ['Fourth rule from the user zz-user-4.', 'Fifth rule from the user zz-user-5.']);
+
+    await rig.go();
+
+    const [request] = rig.requests;
+    const first = `${sessionId(1)}#`;
+    const kept = [...(request?.batch.batch.keys() ?? [])].filter(key => key.startsWith(first)).map(key => Number(key.slice(first.length)));
+    expect(kept).toEqual([1, 2, 3, 4, 8]);
+    for (const left of ['zz-tool-use', 'zz-tool-result', 'zz-system', 'zz-sub-user', 'zz-sub-assistant']) {
+      expect(request?.batch.stdin).not.toContain(left);
+    }
+    for (const kept of ['zz-user-1', 'zz-assistant', 'zz-summary', 'zz-user-5']) expect(request?.batch.stdin).toContain(kept);
+  });
+
+  it('does not count the user events of a subagent towards the five', async () => {
+    const rig = createRig();
+    rig.writer.capture(sessionId(1), [
+      'First rule from the user.', 'Second rule from the user.', 'Third rule from the user.', 'Fourth rule from the user.',
+      { text: 'Prompt one of a subagent.', kind: 'user', agent: SUBAGENT },
+      { text: 'Prompt two of a subagent.', kind: 'user', agent: SUBAGENT },
+    ]);
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(rig.requests).toHaveLength(0);
+  });
+});
+
+describe('TP-69 the bootstrap takes the ten newest live sessions and freezes the upper cursor', () => {
+  it('delivers only the newest ten of a large archive and keeps the upper cursor on later runs', async () => {
+    const rig = createRig();
+    const ids = rig.seed(25, 1);
+    rig.script(answer(() => []), answer(() => []));
+
+    await rig.go();
+
+    expect(new Set(sentSessions(rig.requests[0]!))).toEqual(new Set(ids.slice(15)));
+    expect(rig.tap.reads.filter(read => ids.slice(0, 15).includes(read.sessionId as SessionId))).toEqual([]);
+    expect(rig.tap.calls.listRecentSessions).toBe(1);
+    expect(rig.snapshot().header).toEqual({ position: 25, upper: 25 });
+    expect(deliveryCursor(rig)).toBe(25);
+
+    rig.advance(STAMP_WINDOW);
+    for (const index of [26, 27, 28]) rig.writer.capture(sessionId(index), ['A new rule from the user.', 'Another new rule.']);
+    await rig.go();
+
+    expect(new Set(sentSessions(rig.requests[1]!))).toEqual(new Set([sessionId(26), sessionId(27), sessionId(28)]));
+    expect(rig.tap.calls.listRecentSessions).toBe(1);
+    expect(rig.snapshot().header).toEqual({ position: 28, upper: 25 });
+    expect(deliveryCursor(rig)).toBe(28);
+  });
+});
+
+describe('TP-72 a stale claim is taken over after 900 seconds and a zero-delta reply commits valid positions', () => {
+  it('leaves a live claim alone and takes the claim over when its heartbeat is 900 seconds old', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    holdClaim(rig, rig.time.now);
+
+    rig.advance(100_000);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'claim-held' });
+    expect(rig.requests).toHaveLength(0);
+
+    rig.advance(800_000);
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'committed', deltas: 0 });
+    expect(rig.requests).toHaveLength(1);
+    expect(countOf(rig, 'claims')).toBe(0);
+    expect(positions(rig, ids)).toEqual([[3, 3, 0], [3, 3, 0]]);
+    expect(deliveryCursor(rig)).toBe(2);
+  });
+});
+
+const readsOf = (rig: Rig): number => rig.tap.calls.readEvents;
+const headerCallsOf = (rig: Rig): number => rig.tap.calls.listRecentSessions + rig.tap.calls.listSessions;
+const longText = (index: number): string => `${'r'.repeat(3_000)} ${index}`;
+const assistantOnly = (rig: Rig, from: number, to: number): void => {
+  for (let index = from; index <= to; index += 1) {
+    rig.writer.capture(sessionId(index), [{ text: `A note of the assistant, number ${index}.`, kind: 'assistant' }]);
+  }
+};
+
+describe('TP-78 fewer than five eligible user events make no model call but keep safe scan progress', () => {
+  it('counts the events, keeps the scan position and frees the slot, then resumes after the fifth event', async () => {
+    const rig = createRig();
+    const [id] = rig.seed(1, 4);
+
+    const first = await rig.go();
+
+    expect(first).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(rig.requests).toHaveLength(0);
+    expect(positions(rig, [id!])).toEqual([[4, 0, 4]]);
+    expect(rows(rig, 'SELECT state FROM slots')).toEqual([{ state: 'freed' }]);
+    expect(countOf(rig, 'claims')).toBe(0);
+
+    rig.writer.capture(id!, ['The fifth rule from the user.']);
+    rig.advance(STAMP_WINDOW);
+    const scansBefore = rig.tap.reads.length;
+    const second = await rig.go();
+
+    expect(second.status).toBe('committed');
+    expect(rig.requests).toHaveLength(1);
+    const scans = rig.tap.reads.slice(scansBefore).filter(read => read.kinds.length === 1);
+    expect(scans.map(read => read.afterSeq)).toEqual([4]);
+    expect([...rig.requests[0]!.batch.batch.keys()]).toHaveLength(5);
+  });
+});
+
+describe('TP-63 a scan that is cut off by the read limit resumes without skipping delivery', () => {
+  it('stops after ten scan reads, keeps the positions and delivers every event on the next run', async () => {
+    const rig = createRig();
+    rig.seed(1, 5);
+    await rig.go();
+    assistantOnly(rig, 2, 15);
+    rig.writer.capture(sessionId(16), ['Rule one.', 'Rule two.', 'Rule three.', 'Rule four.', 'Rule five.']);
+
+    rig.advance(STAMP_WINDOW);
+    const before = readsOf(rig);
+    const cut = await rig.go();
+
+    expect(cut).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(readsOf(rig) - before).toBe(10);
+    const scanned = Array.from({ length: 10 }, (_, index) => sessionId(index + 2));
+    expect(positions(rig, scanned)).toEqual(scanned.map(() => [1, 0, 0]));
+    expect(rig.snapshot().header.position).toBe(11);
+
+    rig.advance(STAMP_WINDOW);
+    const resumedAt = rig.tap.reads.length;
+    const before2 = readsOf(rig);
+    const resumed = await rig.go();
+
+    expect(resumed.status).toBe('committed');
+    expect(readsOf(rig) - before2).toBeLessThanOrEqual(20);
+    const again = rig.tap.reads.slice(resumedAt).filter(read => read.kinds.length === 1 && scanned.includes(read.sessionId as SessionId));
+    expect(again).toEqual([]);
+    const sent = [...rig.requests[1]!.batch.batch.keys()];
+    for (let seq = 1; seq <= 5; seq += 1) expect(sent).toContain(`${sessionId(16)}#${seq}`);
+    expect(deliveryCursor(rig)).toBe(16);
+  });
+});
+
+describe('TP-64 the header cursor advances across runs on pages that hold no user event', () => {
+  it('moves over at most eight sessions in a run and finishes in the next run', async () => {
+    const rig = createRig({ limits: { headerPage: 2 } });
+    rig.seed(1, 5);
+    await rig.go();
+    assistantOnly(rig, 2, 15);
+    const marks: number[] = [];
+
+    for (const _run of [1, 2]) {
+      rig.advance(STAMP_WINDOW);
+      const calls = headerCallsOf(rig);
+      expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'few-events' });
+      expect(headerCallsOf(rig) - calls).toBeLessThanOrEqual(5);
+      marks.push(rig.snapshot().header.position);
+    }
+
+    expect(marks).toEqual([9, 15]);
+    expect(rig.requests).toHaveLength(1);
+  });
+});
+
+describe('TP-65 a partial pack eventually advances without skipping an eligible event', () => {
+  it('sends every event once over two runs and moves the project cursor past complete headers only', async () => {
+    const rig = createRig();
+    for (const index of [1, 2]) {
+      rig.writer.capture(sessionId(index), Array.from({ length: 10 }, (_, seq) => longText(seq + 1)));
+    }
+
+    await rig.go();
+    const first = [...rig.requests[0]!.batch.batch.keys()];
+
+    expect(first.length).toBeGreaterThan(10);
+    expect(first.length).toBeLessThan(20);
+    const [one, two] = positions(rig, [sessionId(1), sessionId(2)]);
+    expect(one).toEqual([10, 10, 0]);
+    expect(two?.[1]).toBe(first.length - 10);
+    expect(deliveryCursor(rig)).toBe(1);
+
+    rig.advance(STAMP_WINDOW);
+    rig.script(answer(() => []));
+    await rig.go();
+    const second = [...rig.requests[1]!.batch.batch.keys()];
+
+    expect([...first, ...second].toSorted()).toEqual(
+      [1, 2].flatMap(index => Array.from({ length: 10 }, (_, seq) => `${sessionId(index)}#${seq + 1}`)).toSorted(),
+    );
+    expect(new Set([...first, ...second]).size).toBe(20);
+    expect(deliveryCursor(rig)).toBe(2);
+  });
+});
+
+describe('TP-66 a resumed session keeps its positions and the project cursor passes complete headers only', () => {
+  it('reads a session that came back after the stored positions and passes both headers in capture order', async () => {
+    const rig = createRig();
+    for (const index of [1, 2]) {
+      rig.writer.capture(sessionId(index), Array.from({ length: 10 }, (_, seq) => longText(seq + 1)));
+    }
+    await rig.go();
+    expect(deliveryCursor(rig)).toBe(1);
+    rig.writer.capture(sessionId(1), ['A rule from the resumed session.', 'Another rule from it.', 'A third rule.']);
+
+    rig.advance(STAMP_WINDOW);
+    const mark = rig.tap.reads.length;
+    await rig.go();
+
+    const resumed = rig.tap.reads.slice(mark).filter(read => read.sessionId === sessionId(1));
+    expect(resumed.length).toBeGreaterThan(0);
+    expect(resumed.every(read => read.afterSeq >= 10)).toBe(true);
+    expect(positions(rig, [sessionId(1), sessionId(2)])).toEqual([[13, 13, 0], [10, 10, 0]]);
+    expect(deliveryCursor(rig)).toBe(3);
+  });
+});
+
+describe('TP-67 each run respects the header page and event read limits and keeps unfinished positions', () => {
+  it('reads at most 20 event pages and five header pages, then resumes from the stored positions', async () => {
+    const rig = createRig({ limits: { eventPage: 2 } });
+    const ids = rig.seed(3, 12);
+
+    await rig.go();
+
+    expect(readsOf(rig)).toBeLessThanOrEqual(20);
+    expect(headerCallsOf(rig)).toBeLessThanOrEqual(5);
+    const stored = positions(rig, ids);
+    expect(stored[0]).toEqual([12, 12, 0]);
+    expect(stored[1]?.[0]).toBeLessThan(12);
+
+    rig.advance(STAMP_WINDOW);
+    const mark = rig.tap.reads.length;
+    const before = readsOf(rig);
+    await rig.go();
+
+    expect(readsOf(rig) - before).toBeLessThanOrEqual(20);
+    const second = rig.tap.reads.slice(mark).find(read => read.sessionId === ids[1]);
+    expect(second?.afterSeq).toBe(stored[1]?.[0]);
+    expect(rig.tap.reads.slice(mark).filter(read => read.sessionId === ids[0])).toEqual([]);
+  });
+});
+
+const pendingPurge = (rig: Rig, session: SessionId): void => {
+  rig.raw(db => db.prepare('INSERT INTO pending_purges (token, session_id, created_ms, confirmed) VALUES (?, ?, ?, 0)')
+    .run('pendingtoken'.padEnd(24, 'x'), session, rig.time.now));
+};
+
+const failureOf = (rig: Rig): { readonly count: number; readonly key: string | null; readonly backoffUntilMs: number } => {
+  const { failureCount, failureKey, backoffUntilMs } = rig.snapshot().budgets;
+  return { count: failureCount, key: failureKey, backoffUntilMs };
+};
+
+describe('TP-76 the claim rechecks the slot limits and unused slots are released', () => {
+  it('refuses at the slot limit with no model call, no new slot and no claim left', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    rig.raw(db => db.prepare(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'used')`)
+      .run(T0 - 10 * MINUTE, 'oldtoken'.padEnd(24, 'x')));
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'idle', reason: 'slot-limit' });
+    expect(rig.requests).toHaveLength(0);
+    expect(countOf(rig, 'slots')).toBe(1);
+    expect(countOf(rig, 'claims')).toBe(0);
+  });
+
+  it('lets one of two workers that start together call the model and holds one slot for it', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const model = hang();
+    rig.script(model.behaviour);
+    const stop = stopper();
+
+    const first = rig.go({ onStop: stop.onStop });
+    expect(model.started()).toBe(true);
+    const second = await rig.go();
+
+    expect(second).toMatchObject({ status: 'idle', reason: 'claim-held' });
+    expect(rig.requests).toHaveLength(1);
+    expect(rows(rig, 'SELECT state FROM slots')).toEqual([{ state: 'used' }]);
+    stop.trigger();
+    expect(await first).toMatchObject({ status: 'stale' });
+  });
+
+  it('reserves no slot for a run that the spawn window refuses', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    await rig.go();
+    rig.advance(10 * MINUTE);
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'idle', reason: 'window' });
+    expect(rows(rig, 'SELECT state FROM slots')).toEqual([{ state: 'used' }]);
+    expect(rig.requests).toHaveLength(1);
+  });
+});
+
+describe('TP-77 the deletion drain bypasses the spawn window and runs before the budget and event checks', () => {
+  it('purges a forgotten session while the window is closed, a back-off holds and no new event came', async () => {
+    const rig = createRig();
+    const { ids, itemId } = await withLesson(rig);
+    expect(rig.snapshot().items.map(item => item.id)).toEqual([itemId]);
+    rig.writer.remove(ids[0]!, 'forget');
+    rig.raw(db => db.prepare('UPDATE budgets SET backoff_until_ms = ? WHERE id = 1').run(T0 + 10 * HOUR));
+    rig.advance(5 * MINUTE);
+    const listed = rig.tap.calls.listDeletions;
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'idle', reason: 'backoff' });
+    expect(rig.tap.calls.listDeletions).toBeGreaterThan(listed);
+    expect(rig.requests).toHaveLength(1);
+    expect(rig.snapshot().items).toEqual([]);
+  });
+});
+
+describe('TP-83 the 300-second watchdog exits safely and a later worker takes over the stale claim', () => {
+  it('stops the child, keeps the claim and leaves the takeover to the next worker', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const model = hang();
+    rig.script(model.behaviour);
+
+    const running = rig.go();
+    expect(rig.timers.delays).toEqual([300_000]);
+    rig.timers.fire();
+    const outcome = await running;
+
+    expect(outcome).toMatchObject({ status: 'watchdog' });
+    expect(model.stops()).toBeGreaterThanOrEqual(1);
+    expect(countOf(rig, 'claims')).toBe(1);
+    expect(failureOf(rig).count).toBe(0);
+    expect(rig.snapshot().items).toHaveLength(0);
+
+    rig.advance(100_000);
+    expect(await rig.go()).toMatchObject({ status: 'idle' });
+    expect(rig.requests).toHaveLength(1);
+
+    rig.advance(STAMP_WINDOW);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.requests).toHaveLength(2);
+    expect(countOf(rig, 'claims')).toBe(0);
+  });
+});
+
+describe('TP-95 a pending purge blocks the dispatch', () => {
+  it('makes no model call when a forget lands after the pack and records no failure', async () => {
+    let armed = true;
+    const holder: { rig?: Rig } = {};
+    const rig = createRig({
+      archive: {
+        readEvents: (p, id, options) => {
+          if (armed) {
+            armed = false;
+            pendingPurge(holder.rig!, sessionId(1));
+          }
+          return archive.readEvents(p, id, options);
+        },
+      },
+    });
+    holder.rig = rig;
+    rig.seed(2, 3);
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'stale', reason: 'CURATION_PURGE_PENDING' });
+    expect(rig.requests).toHaveLength(0);
+    expect(failureOf(rig).count).toBe(0);
+    expect(countOf(rig, 'claims')).toBe(0);
+    expect(rows(rig, 'SELECT state FROM slots')).toEqual([{ state: 'freed' }]);
+  });
+
+  it('makes no model call when the store changed after the pack and records no failure', async () => {
+    let armed = true;
+    const holder: { rig?: Rig } = {};
+    const rig = createRig({
+      archive: {
+        readEvents: (p, id, options) => {
+          if (armed) {
+            armed = false;
+            holder.rig!.raw(db => db.exec('UPDATE identity SET revision = revision + 1'));
+          }
+          return archive.readEvents(p, id, options);
+        },
+      },
+    });
+    holder.rig = rig;
+    rig.seed(2, 3);
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'stale', reason: 'CURATION_STALE' });
+    expect(rig.requests).toHaveLength(0);
+    expect(failureOf(rig).count).toBe(0);
+  });
+});
+
+describe('TP-96 a forget during model work makes its output stale without a batch failure', () => {
+  it('stops the child on a stop request, ends the run and records no failure', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const model = hang();
+    rig.script(model.behaviour);
+    const stop = stopper();
+
+    const running = rig.go({ onStop: stop.onStop });
+    expect(model.started()).toBe(true);
+    stop.trigger();
+    const outcome = await running;
+
+    expect(outcome).toMatchObject({ status: 'stale', reason: 'stopped' });
+    expect(model.stops()).toBeGreaterThanOrEqual(1);
+    expect(failureOf(rig)).toEqual({ count: 0, key: null, backoffUntilMs: 0 });
+    expect(rig.snapshot().items).toHaveLength(0);
+    expect(positions(rig, [sessionId(1), sessionId(2)])).toEqual([[3, 0, 3], [3, 0, 3]]);
+    expect(countOf(rig, 'claims')).toBe(0);
+  });
+
+  it('commits nothing of a late reply when a purge is pending at the commit', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    rig.script(request => {
+      pendingPurge(rig, ids[0]!);
+      return answer(late => [addLesson(userCitations(late, 2))])(request);
+    });
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'stale', reason: 'CURATION_PURGE_PENDING' });
+    expect(rig.snapshot().items).toHaveLength(0);
+    expect(failureOf(rig)).toEqual({ count: 0, key: null, backoffUntilMs: 0 });
+    expect(positions(rig, ids)).toEqual([[3, 0, 3], [3, 0, 3]]);
+  });
+});
+
+describe('TP-103 a bounded deletion drain resumes to an empty page before any model call', () => {
+  it('ends a run that spent its 20 pages with no model call and finishes in the next run', async () => {
+    const pages = 25;
+    const listDeletions: WorkerArchive['listDeletions'] = (_p, options) => {
+      const after = options.afterCursor ?? 0;
+      if (after >= pages) return ok({ deletions: [], cursor: after });
+      const deleted = { n: after + 1, session_id: sessionId(900 + after), deleted_at: '2026-12-15T00:00:00Z', reason: 'retention' } as const;
+      return ok({ deletions: [deleted], cursor: after + 1 });
+    };
+    const rig = createRig({ archive: { listDeletions } });
+    rig.seed(2, 3);
+
+    const first = await rig.go();
+
+    expect(first).toMatchObject({ status: 'idle', reason: 'draining' });
+    expect(rig.tap.calls.listDeletions).toBe(20);
+    expect(rig.requests).toHaveLength(0);
+    expect(countOf(rig, 'claims')).toBe(0);
+
+    rig.advance(MINUTE);
+    const second = await rig.go();
+
+    expect(second.status).toBe('committed');
+    expect(rig.tap.calls.listDeletions).toBe(26);
+    expect(rig.requests).toHaveLength(1);
+  });
+});
+
+describe('TP-104 an idle project handles a forget tombstone on the next safe worker retry', () => {
+  it('keeps the tombstone while the store is busy, records no failure and purges it on the next run', async () => {
+    const rig = createRig();
+    const { ids, itemId } = await withLesson(rig);
+    rig.writer.remove(ids[0]!, 'forget');
+    rig.advance(STAMP_WINDOW);
+    const writer = new DatabaseSync(rig.dbPath);
+    writer.exec('BEGIN IMMEDIATE');
+
+    const blocked = await rig.go({ busyMs: 100 });
+    writer.exec('ROLLBACK');
+    writer.close();
+
+    expect(blocked).toMatchObject({ status: 'failed', reason: 'LOCK_BUSY' });
+    expect(rig.snapshot().items.map(item => item.id)).toEqual([itemId]);
+    expect(failureOf(rig).count).toBe(0);
+    expect(rig.requests).toHaveLength(1);
+
+    rig.advance(MINUTE);
+    const retried = await rig.go();
+
+    expect(retried.status).toBe('idle');
+    expect(rig.snapshot().items).toEqual([]);
+    expect(rig.requests).toHaveLength(1);
+  });
+});
+
+type FailureKind = 'environment' | 'batch' | 'busy';
+
+const failing = (behaviour: Behaviour) => (): Rig => {
+  const rig = createRig();
+  rig.script(behaviour);
+  return rig;
+};
+
+const FAILURES: ReadonlyArray<readonly [label: string, code: string, kind: FailureKind, make: () => Rig]> = [
+  ['the archive is absent', 'NOT_FOUND', 'environment', () => createRig({ archive: { listSessions: () => err('NOT_FOUND') } })],
+  ['an archive read fails', 'IO_ERROR', 'environment', () => createRig({ archive: { readEvents: () => err('IO_ERROR') } })],
+  ['the store is busy', 'LOCK_BUSY', 'busy', failing(failArchive('LOCK_BUSY'))],
+  ['the CLI is missing', 'NOT_FOUND', 'environment', failing(failArchive('NOT_FOUND'))],
+  ['the CLI is signed out', 'CURATION_SIGNED_OUT', 'environment', failing(fail('CURATION_SIGNED_OUT'))],
+  ['the usage limit is reached', 'CURATION_USAGE_LIMIT', 'environment', failing(fail('CURATION_USAGE_LIMIT'))],
+  ['the content filter refuses the batch', 'CURATION_REFUSED', 'batch', failing(fail('CURATION_REFUSED'))],
+  ['the turn limit is reached', 'CURATION_MAX_TURNS', 'batch', failing(fail('CURATION_MAX_TURNS'))],
+  ['the child times out', 'CURATION_TIMEOUT', 'environment', failing(fail('CURATION_TIMEOUT'))],
+];
+
+describe('TP-79 a failed run keeps the delivery positions, and a busy archive adds no failure', () => {
+  it.each(FAILURES)('%s', async (_label, code, kind, make) => {
+    const rig = make();
+    const ids = rig.seed(2, 3);
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'failed', reason: code, parked: false });
+    expect(rig.snapshot(ids).sessions.map(position => position.deliverSeq)).not.toContain(3);
+    expect(deliveryCursor(rig) ?? 0).toBe(0);
+    expect(countOf(rig, 'parked_batches')).toBe(0);
+    expect(countOf(rig, 'claims')).toBe(0);
+    const failure = failureOf(rig);
+    if (kind === 'busy') expect(failure).toEqual({ count: 0, key: null, backoffUntilMs: 0 });
+    if (kind === 'environment') expect(failure).toEqual({ count: 1, key: null, backoffUntilMs: T0 + HOUR });
+    if (kind === 'batch') expect(failure).toMatchObject({ count: 1, backoffUntilMs: T0 + HOUR, key: expect.any(String) });
+  });
+});
+
+describe('TP-81 the third failure of one batch parks its range and moves past it', () => {
+  it('parks after three batch failures in a row and starts again with the next events', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    rig.script(fail('CURATION_SCHEMA'), fail('CURATION_SCHEMA'), fail('CURATION_SCHEMA'));
+
+    expect(await rig.go()).toMatchObject({ status: 'failed', parked: false });
+    rig.advance(2 * HOUR);
+    expect(await rig.go()).toMatchObject({ status: 'failed', parked: false });
+    expect(failureOf(rig).count).toBe(2);
+    rig.advance(7 * HOUR);
+    const third = await rig.go();
+
+    expect(third).toMatchObject({ status: 'failed', reason: 'CURATION_SCHEMA', parked: true });
+    expect(rows(rig, 'SELECT session_id, from_seq, to_seq, code FROM parked_batches ORDER BY session_id')).toEqual(
+      ids.map(id => ({ session_id: id, from_seq: 1, to_seq: 3, code: 'CURATION_SCHEMA' })),
+    );
+    expect(positions(rig, ids)).toEqual([[3, 3, 0], [3, 3, 0]]);
+    expect(deliveryCursor(rig)).toBe(2);
+    expect(failureOf(rig)).toEqual({ count: 0, key: null, backoffUntilMs: 0 });
+    expect(rig.requests).toHaveLength(3);
+  });
+
+  it('counts the failures of another batch from the start', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    rig.script(fail('CURATION_SCHEMA'), fail('CURATION_SCHEMA'));
+    await rig.go();
+    rig.advance(2 * HOUR);
+    await rig.go();
+    expect(failureOf(rig).count).toBe(2);
+
+    rig.writer.capture(sessionId(1), ['A fourth rule.']);
+    rig.advance(7 * HOUR);
+    rig.script(fail('CURATION_SCHEMA'));
+    await rig.go();
+
+    expect(failureOf(rig).count).toBe(1);
+    expect(countOf(rig, 'parked_batches')).toBe(0);
+  });
+
+  it('never parks an environment failure and caps its back-off at 24 hours', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    rig.script(fail('CURATION_TIMEOUT'), fail('CURATION_TIMEOUT'), fail('CURATION_TIMEOUT'), fail('CURATION_TIMEOUT'));
+    const steps: number[] = [];
+
+    for (const wait of [0, 2 * HOUR, 7 * HOUR, 25 * HOUR]) {
+      rig.advance(wait);
+      expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'CURATION_TIMEOUT', parked: false });
+      steps.push(failureOf(rig).backoffUntilMs - rig.time.now);
+    }
+
+    expect(steps).toEqual([HOUR, 6 * HOUR, 24 * HOUR, 24 * HOUR]);
+    expect(failureOf(rig).count).toBe(3);
+    expect(countOf(rig, 'parked_batches')).toBe(0);
+    expect(positions(rig, ids)).toEqual([[3, 0, 3], [3, 0, 3]]);
+  });
+
+  it('refuses a run while the back-off holds and calls no model', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    rig.script(fail('CURATION_TIMEOUT'));
+    await rig.go();
+    rig.advance(STAMP_WINDOW);
+
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'backoff' });
+    expect(rig.requests).toHaveLength(1);
+  });
+});
+
+describe('TP-57 the cursor stays unchanged after a timed-out child', () => {
+  it('records one environment failure and keeps every position with the real child runner', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    const model = installFakeModel(rig, { mode: 'slow' }, { runMs: 1_000, killMs: 1_000 });
+
+    const outcome = await rig.go({ curator: model.curator });
+
+    expect(outcome).toMatchObject({ status: 'failed', reason: 'CURATION_TIMEOUT' });
+    expect(positions(rig, ids)).toEqual([[3, 0, 3], [3, 0, 3]]);
+    expect(deliveryCursor(rig) ?? 0).toBe(0);
+    expect(failureOf(rig)).toEqual({ count: 1, key: null, backoffUntilMs: T0 + HOUR });
+    expect(countOf(rig, 'claims')).toBe(0);
+  });
+});
+
+describe('TP-32 logs and results never echo field values, event text or model stdout', () => {
+  const fieldReply = (id: SessionId): string => JSON.stringify({
+    deltas: [{
+      kind: 'add', citations: [`${id}#1`],
+      fields: { type: 'lesson', title: 'See https://zq-field-marker.example now', line: 'A line.', body: 'A body.', why: 'A reason.' },
+    }],
+  });
+  const CASES: ReadonlyArray<readonly [label: string, code: string, config: (id: SessionId) => Record<string, unknown>]> = [
+    ['a signed-out reply with text', 'CURATION_SIGNED_OUT', () => ({ mode: 'sign-out' })],
+    ['an error envelope with a message', 'IO_ERROR', () => ({ mode: 'error-envelope' })],
+    ['text that no field may hold', 'CURATION_TEXT', id => ({ mode: 'valid', reply: fieldReply(id) })],
+  ];
+
+  it.each(CASES)('%s leaves only a code in the log and in the result', async (_label, code, config) => {
+    const rig = createRig();
+    const [id] = rig.seed(2, 3, 'An event text zq-event-marker');
+    const model = installFakeModel(rig, config(id!));
+
+    const outcome = await rig.go({ curator: model.curator });
+
+    expect(outcome.status).toBe('failed');
+    expect(rig.errorCodes().length).toBeGreaterThan(0);
+    const shown = `${rig.errorText()}${JSON.stringify(outcome)}`;
+    for (const marker of ['synthetic-marker', 'zq-field-marker', 'zq-event-marker']) expect(shown).not.toContain(marker);
+    expect(outcome.reason).toBe(code);
+    expect(rig.errorCodes()).toContain(code);
+  });
+});
+
+interface LessonCase {
+  readonly id: string;
+  readonly sessions: ReadonlyArray<readonly string[]>;
+  readonly reply: ReadonlyArray<{ readonly kind: 'add'; readonly cite: ReadonlyArray<readonly [number, number]>; readonly fields: Record<string, string> }>;
+  readonly expect: { readonly result: 'lesson' | 'candidate' | 'no-delta'; readonly type?: string };
+}
+
+const LESSONS: { readonly cases: readonly LessonCase[] } = JSON.parse(
+  readFileSync(new URL('./fixtures/lessons/known-lessons.json', import.meta.url), 'utf8'),
+);
+
+describe('AC-20 the known lessons are found and the one-off noise stays out of the active items', () => {
+  it.each(LESSONS.cases.map(entry => [entry.id, entry] as const))('%s', async (_id, entry) => {
+    const rig = createRig();
+    entry.sessions.forEach((texts, index) => rig.writer.capture(sessionId(index + 1), texts));
+    const deltas = entry.reply.map(({ kind, cite: cited, fields }) => ({
+      kind, fields, citations: cited.map(([session, seq]) => `${sessionId(session + 1)}#${seq}`),
+    }));
+    const model = installFakeModel(rig, { mode: 'valid', reply: JSON.stringify({ deltas }) });
+
+    const outcome = await rig.go({ curator: model.curator });
+
+    expect(outcome).toMatchObject({ status: 'committed', deltas: entry.reply.length });
+    expect(model.dump()?.stdin).toContain(entry.sessions[0]?.[0]);
+    const items = rig.snapshot().items;
+    if (entry.expect.result === 'no-delta') {
+      expect(items).toEqual([]);
+      expect(deliveryCursor(rig)).toBe(entry.sessions.length);
+      return;
+    }
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      state: entry.expect.result === 'lesson' ? 'active' : 'candidate',
+      fields: { type: entry.expect.type, title: entry.reply[0]?.fields.title },
+    });
+  });
+});
+
+interface Sink {
+  readonly archive: Partial<WorkerArchive>;
+  /** Every input that the archive got, also the ones that it refused. */
+  readonly calls: FeedbackInput[];
+}
+
+/** An archive feedback writer. The nth call fails with the nth code of `codes`, and succeeds when there is none. */
+function feedbackSink(codes: ReadonlyArray<ErrorCode | undefined> = []): Sink {
+  const calls: FeedbackInput[] = [];
+  const appendFeedback: WorkerArchive['appendFeedback'] = async (_p, input) => {
+    const code = codes[calls.length];
+    calls.push(input);
+    await Promise.resolve();
+    return code === undefined ? ok({ id: `fb-${calls.length}` }) : err(code);
+  };
+  return { archive: { appendFeedback }, calls };
+}
+
+/** Two more events in each session, then one run whose model applies the item in one session and contradicts it in the other. */
+async function signalRun(rig: Rig, ids: readonly SessionId[], itemId: ItemId): Promise<void> {
+  for (const id of ids) rig.writer.capture(id, ['A new rule.', 'Another new rule.', 'A third new rule.']);
+  rig.advance(STAMP_WINDOW);
+  rig.script(answer(() => [applied(itemId, [cite(ids[0]!, 4)]), contradicted(itemId, [cite(ids[1]!, 4)])]));
+  await rig.go();
+}
+
+const outboxOf = (rig: Rig): Array<Record<string, unknown>> => rows(rig, 'SELECT kind, session_id, attempts FROM outbox ORDER BY id');
+
+/** Commit the given writes at generation 1 with the store API, as another process would. */
+function storeWrites(rig: Rig, plan: Partial<CommitPlan>): void {
+  const store = good(openStore(rig.project.project, { deadline: LIMIT }));
+  try {
+    good(commitPlan(store, { nowMs: rig.time.now, guard: { generation: 1 }, ...plan }, LIMIT));
+  } finally {
+    closeStore(store);
+  }
+}
+
+describe('TP-84 each item, session and signal kind has one durable key across the outbox acknowledgement', () => {
+  it('queues a signal once and never again after the archive took it', async () => {
+    const sink = feedbackSink();
+    const rig = createRig({ archive: sink.archive });
+    const { ids, itemId } = await withLesson(rig);
+
+    await signalRun(rig, ids, itemId);
+
+    expect(sink.calls.map(call => [call.kind, call.session_id, call.item_id])).toEqual([
+      ['item_applied', ids[0], itemId], ['item_contradicted', ids[1], itemId],
+    ]);
+    expect(countOf(rig, 'signal_keys')).toBe(2);
+    expect(countOf(rig, 'outbox')).toBe(0);
+
+    rig.writer.capture(ids[0]!, ['Rule one.', 'Rule two.', 'Rule three.', 'Rule four.', 'Rule five.']);
+    rig.advance(STAMP_WINDOW);
+    rig.script(answer(() => [applied(itemId, [cite(ids[0]!, 7)])]));
+    await rig.go();
+
+    expect(sink.calls).toHaveLength(2);
+    expect(countOf(rig, 'signal_keys')).toBe(2);
+    expect(countOf(rig, 'outbox')).toBe(0);
+    expect(rows(rig, 'SELECT op FROM ops ORDER BY id').map(row => row.op)).toEqual(['add', 'applied', 'contradicted', 'applied']);
+  });
+});
+
+describe('TP-85 awaited feedback keeps busy, untrusted or inactive rows and stops the drain without a batch failure', () => {
+  it.each(['LOCK_BUSY', 'UNTRUSTED_FILE'] as const)('keeps both rows on %s, stops after the first call and sends them in the next run', async code => {
+    const sink = feedbackSink([code]);
+    const rig = createRig({ archive: sink.archive });
+    const { ids, itemId } = await withLesson(rig);
+
+    await signalRun(rig, ids, itemId);
+
+    expect(sink.calls).toHaveLength(1);
+    expect(outboxOf(rig)).toEqual([
+      { kind: 'item_applied', session_id: ids[0], attempts: 0 }, { kind: 'item_contradicted', session_id: ids[1], attempts: 0 },
+    ]);
+    expect(failureOf(rig).count).toBe(0);
+    expect(rig.snapshot().items).toHaveLength(1);
+
+    rig.advance(STAMP_WINDOW);
+    const retry = await rig.go();
+
+    expect(retry).toMatchObject({ status: 'idle', feedbackSent: 2 });
+    expect(sink.calls).toHaveLength(3);
+    expect(countOf(rig, 'outbox')).toBe(0);
+  });
+
+  it('keeps both rows on NOT_ACTIVE, ends the run and counts no attempt and no failure', async () => {
+    const sink = feedbackSink(['NOT_ACTIVE']);
+    const rig = createRig({ archive: sink.archive });
+    const { ids, itemId } = await withLesson(rig);
+
+    await signalRun(rig, ids, itemId);
+
+    expect(sink.calls).toHaveLength(1);
+    expect(outboxOf(rig).map(row => row.attempts)).toEqual([0, 0]);
+    expect(failureOf(rig).count).toBe(0);
+    expect(countOf(rig, 'claims')).toBe(0);
+  });
+
+  it('counts one attempt on another error, keeps the row and stops', async () => {
+    const sink = feedbackSink(['IO_ERROR']);
+    const rig = createRig({ archive: sink.archive });
+    const { ids, itemId } = await withLesson(rig);
+
+    await signalRun(rig, ids, itemId);
+
+    expect(sink.calls).toHaveLength(1);
+    expect(outboxOf(rig).map(row => row.attempts)).toEqual([1, 0]);
+    expect(failureOf(rig).count).toBe(0);
+  });
+});
+
+describe('TP-86 a run sends at most 20 rows and keeps each row until its success', () => {
+  const queue = (rig: Rig, itemId: ItemId, count: number): void => storeWrites(rig, {
+    signals: Array.from({ length: count }, (_, index) => (
+      { itemId, sessionId: sessionId(100 + index), kind: 'applied' as const, citation: null, note: '' }
+    )),
+  });
+
+  it('sends 20 rows in a run and the rest in the next run', async () => {
+    const sink = feedbackSink();
+    const rig = createRig({ archive: sink.archive });
+    const { itemId } = await withLesson(rig);
+    queue(rig, itemId, 25);
+
+    rig.advance(STAMP_WINDOW);
+    expect(await rig.go()).toMatchObject({ feedbackSent: 20 });
+    expect(sink.calls).toHaveLength(20);
+    expect(countOf(rig, 'outbox')).toBe(5);
+
+    rig.advance(STAMP_WINDOW);
+    expect(await rig.go()).toMatchObject({ feedbackSent: 5 });
+    expect(sink.calls).toHaveLength(25);
+    expect(countOf(rig, 'outbox')).toBe(0);
+  });
+
+  it('removes a row only after its call succeeded', async () => {
+    const sink = feedbackSink([undefined, undefined, 'IO_ERROR']);
+    const rig = createRig({ archive: sink.archive });
+    const { itemId } = await withLesson(rig);
+    queue(rig, itemId, 5);
+
+    rig.advance(STAMP_WINDOW);
+    const outcome = await rig.go();
+
+    expect(outcome.feedbackSent).toBe(2);
+    expect(sink.calls).toHaveLength(3);
+    expect(outboxOf(rig).map(row => row.attempts)).toEqual([1, 0, 0]);
+  });
+});
+
+describe('TP-87 a repeat of a delivered row creates no second local signal key', () => {
+  it('sends the row again after a lost acknowledgement and keeps one key', async () => {
+    const sink = feedbackSink(['IO_ERROR']);
+    const rig = createRig({ archive: sink.archive });
+    const { ids, itemId } = await withLesson(rig);
+    for (const id of ids) rig.writer.capture(id, ['A new rule.', 'Another new rule.', 'A third new rule.']);
+    rig.advance(STAMP_WINDOW);
+    rig.script(answer(() => [applied(itemId, [cite(ids[0]!, 4)])]));
+    await rig.go();
+    expect(countOf(rig, 'outbox')).toBe(1);
+    expect(countOf(rig, 'signal_keys')).toBe(1);
+
+    rig.advance(STAMP_WINDOW);
+    await rig.go();
+
+    expect(sink.calls.map(call => call.session_id)).toEqual([ids[0], ids[0]]);
+    expect(countOf(rig, 'outbox')).toBe(0);
+    expect(countOf(rig, 'signal_keys')).toBe(1);
+  });
+});
+
+describe('the commit of a model reply', () => {
+  it('stores new items with their evidence, an op for each delta and the failure state reset', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 2)], 'Use the real store')]));
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'committed', mode: 'extract', deltas: 1 });
+    const [item] = rig.snapshot().items;
+    expect(item).toMatchObject({ state: 'active', fields: { type: 'lesson', title: 'Use the real store' } });
+    expect(item?.id).toMatch(/^use-the-real-store-[a-z0-9]{6}$/);
+    expect(rows(rig, 'SELECT op, from_state, to_state FROM ops')).toEqual([{ op: 'add', from_state: null, to_state: 'active' }]);
+    expect(rows(rig, 'SELECT session_id, seq FROM item_sources ORDER BY session_id')).toEqual([
+      { session_id: ids[0], seq: 1 }, { session_id: ids[1], seq: 2 },
+    ]);
+    expect(failureOf(rig)).toEqual({ count: 0, key: null, backoffUntilMs: 0 });
+  });
+
+  it('keeps a lesson from one session a candidate', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[0]!, 2)])]));
+
+    await rig.go();
+
+    expect(rig.snapshot().items[0]?.state).toBe('candidate');
+  });
+
+  it('supersedes an active item with a replacement and records one op', async () => {
+    const rig = createRig();
+    const { ids, itemId } = await withLesson(rig);
+    for (const id of ids) rig.writer.capture(id, ['A new rule.', 'Another new rule.', 'A third new rule.']);
+    rig.advance(STAMP_WINDOW);
+    const replacement = addLesson([cite(ids[0]!, 4), cite(ids[1]!, 4)], 'A better rule');
+    if (replacement.kind !== 'add') throw new Error('The helper makes an add delta');
+    rig.script(answer(() => [{ kind: 'supersede', itemId, citations: replacement.citations, fields: replacement.fields }]));
+
+    await rig.go();
+
+    const byState = Object.fromEntries(rig.snapshot().items.map(item => [item.state, item.fields.title]));
+    expect(byState).toEqual({ deprecated: expect.any(String), active: 'A better rule' });
+    expect(rows(rig, 'SELECT op, from_state, to_state FROM ops ORDER BY id').at(-1))
+      .toEqual({ op: 'supersede', from_state: 'active', to_state: 'deprecated' });
+  });
+
+  it('refuses the whole set when one delta is refused, stores nothing and records a batch failure', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    const ghost = good(parseItemId('ghost-abc123'));
+    rig.script(answer(() => [
+      addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)]),
+      { kind: 'retire', itemId: ghost, citations: [cite(ids[0]!, 2)], reason: 'It is no longer true.' },
+    ]));
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'failed', reason: 'CURATION_SCHEMA' });
+    expect(rig.snapshot().items).toEqual([]);
+    expect(countOf(rig, 'ops')).toBe(0);
+    expect(positions(rig, ids)).toEqual([[3, 0, 3], [3, 0, 3]]);
+    expect(failureOf(rig).count).toBe(1);
+  });
+
+  it('writes the index file after a commit that changed items', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Show me in the index')]));
+
+    await rig.go();
+
+    expect(readFileSync(join(rig.project.curationDir, INDEX_FILE), 'utf8')).toContain('Show me in the index');
+  });
+
+  it('keeps the commit and logs a code when the index file cannot be written', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    mkdirSync(join(rig.project.curationDir, INDEX_FILE));
+    rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)])]));
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'committed', deltas: 1 });
+    expect(rig.snapshot().items).toHaveLength(1);
+    expect(rig.errorCodes()).toHaveLength(1);
+  });
+
+  it('raises the review flag when the active items cross the threshold', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    storeWrites(rig, {
+      items: Array.from({ length: 7 }, (_, index) => put(`lesson${index}`, 'lesson', `Line ${index}.`)),
+      budget: { maintenanceMs: T0 - DAY, lastReviewMs: T0 - DAY },
+    });
+    rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)])]));
+
+    await rig.go();
+
+    expect(rig.snapshot().budgets.reviewDue).toBe(true);
+  });
+});
+
+describe('the weekly maintenance', () => {
+  it('retires a candidate that is 60 days old once in seven days and records the time', async () => {
+    const rig = createRig();
+    rig.seed(1, 2);
+    storeWrites(rig, {
+      items: [put('stale', 'lesson', 'An old candidate.', { state: 'candidate', activeSinceMs: null, createdAtMs: T0 - 61 * DAY })],
+    });
+
+    await rig.go();
+
+    expect(rig.snapshot().items[0]?.state).toBe('retired');
+    expect(rows(rig, 'SELECT op, from_state, to_state FROM ops')).toEqual([{ op: 'maintain', from_state: 'candidate', to_state: 'retired' }]);
+    expect(rig.snapshot().budgets.maintenanceMs).toBe(T0);
+
+    rig.advance(STAMP_WINDOW);
+    await rig.go();
+
+    expect(rig.snapshot().budgets.maintenanceMs).toBe(T0);
+    expect(countOf(rig, 'ops')).toBe(1);
+  });
+});
+
+describe('AC-19 the review run', () => {
+  const alpha = (): ItemWrite => put('alpha', 'lesson', 'Alpha line.');
+  const sessionOne = sessionId(1);
+
+  it('reviews at the weekly slot with the active index and the sources of each item, and names the ops review-patch', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    storeWrites(rig, { items: [alpha(), put('beta', 'pitfall', 'Beta line.'), put('gamma', 'decision', 'Gamma line.')] });
+    rig.script(answer(() => [{ kind: 'patch', itemId: itemId('alpha'), citations: [cite(sessionOne, 1)], fields: { line: 'A better alpha line.' } }]));
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'committed', mode: 'review', deltas: 1 });
+    expect(rig.requests).toHaveLength(1);
+    expect(rig.requests[0]?.batch.mode).toBe('review');
+    for (const title of ['Title alpha', 'Title beta', 'Title gamma']) expect(rig.requests[0]?.batch.stdin).toContain(title);
+    expect(rig.requests[0]?.batch.batch.has(`${sessionOne}#1`)).toBe(true);
+    expect(rig.tap.calls.resolveCitation).toBe(3);
+    expect(rig.snapshot().items.find(item => item.id === itemId('alpha'))?.fields.line).toBe('A better alpha line.');
+    expect(rows(rig, 'SELECT op FROM ops ORDER BY id').map(row => row.op)).toEqual(['review-patch']);
+    expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: T0, reviewDue: false });
+    expect(deliveryCursor(rig) ?? 0).toBe(0);
+  });
+
+  it('reviews when the flag is raised although the last review is recent', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    storeWrites(rig, { items: [alpha()], budget: { maintenanceMs: T0 - DAY, lastReviewMs: T0 - DAY, reviewDue: true } });
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'committed', mode: 'review' });
+    expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: T0, reviewDue: false });
+  });
+
+  it('does not review when a recent review ran and no flag is raised', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    storeWrites(rig, { items: [alpha()], budget: { maintenanceMs: T0 - DAY, lastReviewMs: T0 - DAY } });
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'committed', mode: 'extract' });
+  });
+
+  it('runs no review when every active item is pinned', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    storeWrites(rig, { items: [put('fixed', 'lesson', 'A pinned line.', { pinned: true })] });
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'committed', mode: 'extract' });
+    expect(rig.tap.calls.resolveCitation).toBe(0);
+  });
+
+  it('resolves at most 60 sources and takes the two newest of each item', async () => {
+    const cited: string[] = [];
+    const rig = createRig({
+      archive: { resolveCitation: (p, citation) => { cited.push(citation); return archive.resolveCitation(p, citation); } },
+    });
+    const ids = rig.seed(3, 3);
+    const sources = ids.map(id => ({ sessionId: id, gone: false }));
+    const items: ItemWrite[] = (['lesson', 'pitfall', 'decision'] as const).flatMap(type => Array.from({ length: 10 }, (_, index) => ({
+      kind: 'put' as const,
+      item: ruleItem(`${type}${index}`, type, `A ${type} line.`, { sources }),
+      evidence: [cite(ids[0]!, 1), cite(ids[1]!, 2), cite(ids[2]!, 2)],
+    })));
+    storeWrites(rig, { items });
+
+    const outcome = await rig.go();
+
+    expect(outcome).toMatchObject({ status: 'committed', mode: 'review' });
+    expect(cited).toHaveLength(60);
+    expect(new Set(cited)).toEqual(new Set([`${ids[1]}#2`, `${ids[2]}#2`]));
+  });
+
+  it('parks no range when a review fails three times and starts the interval again', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    storeWrites(rig, { items: [alpha()] });
+    rig.script(fail('CURATION_SCHEMA'), fail('CURATION_SCHEMA'), fail('CURATION_SCHEMA'));
+
+    await rig.go();
+    rig.advance(2 * HOUR);
+    await rig.go();
+    rig.advance(7 * HOUR);
+    const third = await rig.go();
+
+    expect(third).toMatchObject({ status: 'failed', parked: true });
+    expect(rig.requests.map(request => request.batch.mode)).toEqual(['review', 'review', 'review']);
+    expect(countOf(rig, 'parked_batches')).toBe(0);
+    expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: rig.time.now, reviewDue: false });
+  });
+});
