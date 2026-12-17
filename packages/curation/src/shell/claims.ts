@@ -13,7 +13,6 @@ import type { ClaimInfo, WriteGuard } from './store.js';
 export const HEARTBEAT_INTERVAL_MS = 30_000;
 /** A claim whose last heartbeat is this old, or older, belongs to a dead owner. */
 export const CLAIM_STALE_MS = 900_000;
-export { MAX_SLOTS_PER_DAY, SLOT_DAY_MS, SPAWN_WINDOW_MS };
 
 const TOKEN = /^[A-Za-z0-9_-]{16,64}$/;
 

@@ -14,8 +14,9 @@ import {
   MAX_SNAPSHOT_SESSIONS, applyUserMutation, commitPlan, readActiveIndex, readOutbox, readReviewState, readSnapshot,
   setReviewState, verifyGuard,
 } from '../src/shell/store.js';
+import { SLOT_DAY_MS, SPAWN_WINDOW_MS } from '../src/core/schedule.js';
 import {
-  CLAIM_STALE_MS, SLOT_DAY_MS, SPAWN_WINDOW_MS, advanceSpawnStamp, claimStore, freeSlot, heartbeatClaim, markSlotUsed,
+  CLAIM_STALE_MS, advanceSpawnStamp, claimStore, freeSlot, heartbeatClaim, markSlotUsed,
   randomToken, readSpawnGate, releaseClaim,
 } from '../src/shell/claims.js';
 import type { ClaimRequest } from '../src/shell/claims.js';
