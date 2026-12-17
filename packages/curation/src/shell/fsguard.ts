@@ -1,9 +1,9 @@
 import {
-  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, unlinkSync,
-  writeSync,
+  closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync,
+  readdirSync, realpathSync, renameSync, unlinkSync, writeSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join, normalize } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 
@@ -223,4 +223,278 @@ export function renameLeaf(from: string, expected: FileIdentity, to: string): Re
   } catch {
     return err('IO_ERROR');
   }
+}
+
+// ---- Files and folders of the user: the devflow switch and the skill promotion ----
+// These are not private store files. A leaf is trusted only when this user owns it, it is no link and no other
+// account can write to it. Every call that follows a path first needs the archive guard or `checkClaudeDir`.
+const SHARED_WRITE = 0o022n;
+const MAX_CHAIN_PARTS = 8;
+const MAX_WRITE_ROUNDS = 4_096;
+const MAX_READ_ROUNDS = 4_096;
+const PART_NAME = /^[^/\\\u0000-\u001f\u007f]{1,255}$/;
+
+const currentUid = (): number => process.getuid?.() ?? -1;
+
+export interface ChainPart {
+  readonly name: string;
+  /** Only the last part of a chain may be a file. */
+  readonly kind: LeafKind;
+}
+
+/** Owner, type, link count and mode of a leaf of the user. Group and other accounts have no write bit. */
+export function isUserStat(
+  stat: Pick<BigIntStats, 'uid' | 'mode' | 'nlink' | 'isFile' | 'isDirectory'>, uid: number, kind: LeafKind,
+): boolean {
+  if (stat.uid !== BigInt(uid) || (stat.mode & SHARED_WRITE) !== 0n) return false;
+  return kind === 'directory' ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n;
+}
+
+/** Return the stat of a leaf of the user, undefined when absent, or UNTRUSTED_FILE for anything else. */
+export function inspectUserLeaf(path: string, kind: LeafKind): Result<BigIntStats | undefined> {
+  if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
+  try {
+    const stat = lstatSync(path, { bigint: true });
+    return isUserStat(stat, currentUid(), kind) ? ok(stat) : err('UNTRUSTED_FILE');
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('UNTRUSTED_FILE');
+  }
+}
+
+/**
+ * Check a root folder and the parts below it, one by one. The root must be its own physical path, so no
+ * link lies on the way to it. The result lists the root first, then one entry for each part, and an entry is
+ * undefined from the first absent part on.
+ */
+export function inspectUserChain(root: string, parts: readonly ChainPart[]): Result<readonly (BigIntStats | undefined)[]> {
+  if (parts.length > MAX_CHAIN_PARTS || !isAbsolute(root) || normalize(root) !== root || INVALID_PATH.test(root)) {
+    return err('UNTRUSTED_FILE');
+  }
+  try {
+    if (realpathSync(root) !== root) return err('UNTRUSTED_FILE');
+  } catch {
+    return err('UNTRUSTED_FILE');
+  }
+  const top = inspectUserLeaf(root, 'directory');
+  if (!top.ok) return top;
+  if (top.value === undefined) return err('UNTRUSTED_FILE');
+  const stats: (BigIntStats | undefined)[] = [top.value];
+  let path = root;
+  let absent = false;
+  for (const [index, part] of parts.entries()) {
+    if (!PART_NAME.test(part.name) || part.name === '.' || part.name === '..') return err('UNTRUSTED_FILE');
+    if (part.kind === 'file' && index !== parts.length - 1) return err('UNTRUSTED_FILE');
+    if (absent) {
+      stats.push(undefined);
+      continue;
+    }
+    path = join(path, part.name);
+    const leaf = inspectUserLeaf(path, part.kind);
+    if (!leaf.ok) return leaf;
+    stats.push(leaf.value);
+    absent = leaf.value === undefined;
+  }
+  return ok(stats);
+}
+
+export interface UserFileRead {
+  readonly bytes: Buffer;
+  readonly stat: BigIntStats;
+}
+
+/**
+ * Read a whole file of the user through a no-follow descriptor. The descriptor must show a regular file of
+ * the user, with the expected identity when one is given, and at most `maxBytes` bytes.
+ */
+export function readUserFile(path: string, maxBytes: number, expected?: FileIdentity): Result<UserFileRead> {
+  if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? err('CONCURRENT_CHANGE') : err('UNTRUSTED_FILE');
+  }
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!isUserStat(stat, currentUid(), 'file') || (expected !== undefined && !sameFile(stat, expected))) {
+      return err('UNTRUSTED_FILE');
+    }
+    if (stat.size > BigInt(maxBytes)) return err('INPUT_TOO_LARGE');
+    const size = Number(stat.size);
+    const bytes = Buffer.alloc(size);
+    let offset = 0;
+    for (let round = 0; round < MAX_READ_ROUNDS && offset < size; round += 1) {
+      const count = readSync(fd, bytes, offset, size - offset, offset);
+      if (count === 0) break;
+      offset += count;
+    }
+    return offset === size ? ok({ bytes, stat }) : err('CONCURRENT_CHANGE');
+  } catch {
+    return err('IO_ERROR');
+  } finally {
+    try { closeSync(fd); } catch { /* the read result decides */ }
+  }
+}
+
+function writeAll(fd: number, bytes: Uint8Array): boolean {
+  let offset = 0;
+  for (let round = 0; round < MAX_WRITE_ROUNDS && offset < bytes.length; round += 1) {
+    offset += writeSync(fd, bytes, offset, bytes.length - offset);
+  }
+  return offset === bytes.length;
+}
+
+/** Unlink a file that this call created, but only while the path still names it. */
+function discardCreated(path: string, created: FileIdentity): void {
+  try {
+    const current = lstatSync(path, { bigint: true });
+    if (current.isFile() && sameFile(current, created)) unlinkSync(path);
+  } catch { /* nothing more is safe to do: the original failure is the one to report */ }
+}
+
+/**
+ * Create a new file with exclusive, no-follow creation and give it exactly `mode`. The bytes and the file are
+ * synced before the call returns. An existing path is `CONCURRENT_CHANGE` and is never adopted. After a failed
+ * write the file stays with `keep`; with `discard` it goes, if the path still names the file that this call made.
+ */
+export function createUserFile(
+  path: string, bytes: Uint8Array, mode: number, onFailure: 'keep' | 'discard',
+): Result<BigIntStats> {
+  if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW, mode);
+  } catch (cause) {
+    return errorCode(cause) === 'EEXIST' ? err('CONCURRENT_CHANGE') : err('IO_ERROR');
+  }
+  let created: BigIntStats | undefined;
+  let outcome: Result<BigIntStats> = err('IO_ERROR');
+  try {
+    created = fstatSync(fd, { bigint: true });
+    fchmodSync(fd, mode);
+    if (writeAll(fd, bytes)) {
+      fsyncSync(fd);
+      const stat = fstatSync(fd, { bigint: true });
+      outcome = isUserStat(stat, currentUid(), 'file') ? ok(stat) : err('UNTRUSTED_FILE');
+    }
+  } catch {
+    outcome = err('IO_ERROR');
+  } finally {
+    try { closeSync(fd); } catch { /* the write result decides */ }
+  }
+  if (!outcome.ok && onFailure === 'discard' && created !== undefined) discardCreated(path, created);
+  return outcome;
+}
+
+/** Create a folder with a plain `mkdir`. An existing path, of any kind, is `CONCURRENT_CHANGE`. */
+export function createUserDirectory(path: string, mode: number): Result<BigIntStats> {
+  if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
+  try {
+    mkdirSync(path, mode);
+  } catch (cause) {
+    return errorCode(cause) === 'EEXIST' ? err('CONCURRENT_CHANGE') : err('IO_ERROR');
+  }
+  const made = inspectUserLeaf(path, 'directory');
+  return made.ok && made.value !== undefined ? ok(made.value) : err('UNTRUSTED_FILE');
+}
+
+/** Sync a folder of the user, so the names in it are durable. The descriptor must show a folder of the user. */
+export function syncDirectory(path: string): Result<void> {
+  if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | NO_FOLLOW);
+  } catch (cause) {
+    return errorCode(cause) === 'ELOOP' || errorCode(cause) === 'ENOTDIR' ? err('UNTRUSTED_FILE') : err('IO_ERROR');
+  }
+  try {
+    if (!isUserStat(fstatSync(fd, { bigint: true }), currentUid(), 'directory')) return err('UNTRUSTED_FILE');
+    fsyncSync(fd);
+    return ok(undefined);
+  } catch {
+    return err('IO_ERROR');
+  } finally {
+    try { closeSync(fd); } catch { /* the sync result decides */ }
+  }
+}
+
+/** Sync a file of the user that must still be the expected file. */
+export function syncUserFile(path: string, expected: FileIdentity): Result<void> {
+  if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
+  } catch {
+    return err('UNTRUSTED_FILE');
+  }
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!sameFile(stat, expected) || !isUserStat(stat, currentUid(), 'file')) return err('UNTRUSTED_FILE');
+    fsyncSync(fd);
+    return ok(undefined);
+  } catch {
+    return err('IO_ERROR');
+  } finally {
+    try { closeSync(fd); } catch { /* the sync result decides */ }
+  }
+}
+
+/**
+ * Put a new file in place of a target. `made` must still be the file at `from`. With `replaced` the target
+ * must still be that file, and a rename replaces it. Without `replaced` the target must be absent, and a hard
+ * link creates it, so a file that appeared in the meantime is never overwritten.
+ */
+export function replaceUserFile(
+  from: string, made: FileIdentity, to: string, replaced: FileIdentity | undefined,
+): Result<void> {
+  const source = inspectUserLeaf(from, 'file');
+  if (!source.ok) return source;
+  if (!sameFile(source.value, made)) return err('UNTRUSTED_FILE');
+  const target = inspectUserLeaf(to, 'file');
+  if (!target.ok) return target;
+  if (replaced === undefined ? target.value !== undefined : !sameFile(target.value, replaced)) {
+    return err('CONCURRENT_CHANGE');
+  }
+  try {
+    if (replaced === undefined) linkSync(from, to);
+    else renameSync(from, to);
+  } catch (cause) {
+    return errorCode(cause) === 'EEXIST' ? err('CONCURRENT_CHANGE') : err('IO_ERROR');
+  }
+  if (replaced === undefined) {
+    try {
+      unlinkSync(from);
+    } catch { /* the target is in place: a leftover temporary name is harmless */ }
+  }
+  return ok(undefined);
+}
+
+/** Remove a file of the user that must still be the expected file. */
+export function removeUserFile(path: string, expected: FileIdentity): Result<void> {
+  const current = inspectUserLeaf(path, 'file');
+  if (!current.ok) return current;
+  if (!sameFile(current.value, expected)) return err('UNTRUSTED_FILE');
+  try {
+    unlinkSync(path);
+    return ok(undefined);
+  } catch {
+    return err('IO_ERROR');
+  }
+}
+
+/** The names in a folder of the user that must still be the expected folder, sorted. More than `max` is refused. */
+export function listUserDirectory(path: string, expected: FileIdentity, max: number): Result<readonly string[]> {
+  const before = inspectUserLeaf(path, 'directory');
+  if (!before.ok) return before;
+  if (!sameFile(before.value, expected)) return err('UNTRUSTED_FILE');
+  let names: string[];
+  try {
+    names = readdirSync(path).sort();
+  } catch {
+    return err('IO_ERROR');
+  }
+  if (names.length > max) return err('INPUT_TOO_LARGE');
+  const after = inspectUserLeaf(path, 'directory');
+  if (!after.ok) return after;
+  return sameFile(after.value, expected) ? ok(names) : err('CONCURRENT_CHANGE');
 }

@@ -123,7 +123,7 @@ function filesImporting(match: (ref: ImportRef) => boolean): readonly string[] {
 
 // The node modules that the shell uses. A new module needs a reviewer's decision, so it is named here.
 const SHELL_NODE_MODULES: ReadonlySet<string> = new Set([
-  'node:crypto', 'node:fs', 'node:path', 'node:perf_hooks', 'node:sqlite', 'node:worker_threads',
+  'node:child_process', 'node:crypto', 'node:fs', 'node:path', 'node:perf_hooks', 'node:sqlite', 'node:worker_threads',
 ]);
 const ARCHIVE_ENTRY = '@internal/archive';
 const CONTRACT_ENTRY = '@internal/contract';
@@ -195,15 +195,15 @@ describe('package boundaries', () => {
 
 describe('no second path guard', () => {
   // TP-159
-  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets three files use it', () => {
+  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets four files use it', () => {
     expect([...new Set(specs('shell/fsguard.ts'))].sort()).toEqual(['@internal/contract', 'node:fs', 'node:path']);
     const users = filesImporting(ref => /(^|\/)fsguard\.js$/u.test(ref.spec));
-    expect(users).toEqual(['shell/db.ts', 'shell/errlog.ts', 'shell/store.ts']);
+    expect(users).toEqual(['shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/store.ts']);
   });
 
   // TP-159
   it('calls the archive guardPath in every file that uses fsguard.ts, and declares no guard of its own', () => {
-    for (const file of ['shell/db.ts', 'shell/errlog.ts', 'shell/store.ts']) {
+    for (const file of ['shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/store.ts']) {
       expect(readFileSync(join(SRC, file), 'utf8'), file).toMatch(/\.guardPath\(/u);
     }
     const copies = ALL.filter(file => ['guardPath', 'checkActiveProject', 'checkClaudeDir'].some(name => declaredNames(join(SRC, file)).has(name)));
