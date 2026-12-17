@@ -5,7 +5,7 @@ import { NAMES } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { runBuiltCommand, runBuiltHook, waitFor } from '../../../tests/helpers/built-bin.js';
+import { runBuiltCommand, runBuiltHookKept, waitFor } from '../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
@@ -27,10 +27,15 @@ afterEach(async () => {
   rmSync(p.root, { recursive: true });
 });
 
-/** Stop hook of a one-turn session that holds the marker. Returns the time of the hook exit. */
+/**
+ * Stop hook of a one-turn session that holds the marker. Returns the time of the hook exit: of the repeat, if the first
+ * hook spent its handler budget.
+ */
 function stopWithMarker(): number {
   writeSession(p.root, SESSION, turn(p.root, 1, `question ${MARKER}`, `answer ${MARKER}`));
-  expect(runBuiltHook(p.root, 'Stop', SESSION)).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
+  const hook = runBuiltHookKept(p.root, 'Stop', SESSION);
+  expect(hook.overran).toBe(false);
+  expect(hook.run).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
   return performance.now();
 }
 
@@ -55,7 +60,9 @@ it('finds a turn by recall search within 5 s of its Stop hook, with a citation t
 it('prints the fixed recall line at SessionStart and no archived text, once the archive holds text', async () => {
   stopWithMarker();
   expect(await waitFor(() => searchMarker().stdout.includes(MARKER), AC2_SEARCH_LIMIT_MS)).toBe(true);
-  const start = runBuiltHook(p.root, 'SessionStart', SESSION);
+  const kept = runBuiltHookKept(p.root, 'SessionStart', SESSION);
+  expect(kept.overran).toBe(false);
+  const start = kept.run;
   expect(start).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   const output = JSON.parse(start.stdout) as { hookSpecificOutput: { hookEventName: string; additionalContext: string } };
   expect(Object.keys(output)).toEqual(['hookSpecificOutput']);
