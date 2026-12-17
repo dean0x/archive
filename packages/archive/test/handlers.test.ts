@@ -1,12 +1,13 @@
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
+import { CLI_COMMAND_NAME, HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
 import type { AgentId, HookEvent, HookPayload, ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { runGit } from '../../../tests/helpers/git.js';
-import { createCaptureHandler } from '../src/handlers.js';
+import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
+import { createCaptureHandler, SESSION_START_CONTEXT } from '../src/handlers.js';
 import type { CaptureDependencies } from '../src/handlers.js';
 import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
@@ -40,7 +41,7 @@ function handlerWith(over: Partial<CaptureDependencies> = {}): { handle: ReturnT
 }
 
 describe('the capture handler', () => {
-  it.each(HOOK_EVENTS)('queues one item and returns no context for %s', async event => {
+  it.each(HOOK_EVENTS.filter(event => event !== 'SessionStart'))('queues one item and returns no context for %s', async event => {
     const { handle, spawned } = handlerWith();
     const result = await handle(event, payload(event), p, 100);
     // The result has no additionalContext key at all: the hook prints nothing.
@@ -49,6 +50,32 @@ describe('the capture handler', () => {
     expect(queued()).toHaveLength(1);
     expect(item(queued()[0] ?? '')).toMatchObject({ v: 1, event, session_id: SESSION, agent_id: null, checkout: 'p' });
     expect(spawned).toHaveLength(1);
+  });
+
+  it('queues one item and returns the fixed recall line as the only context at SessionStart', async () => {
+    const { handle, spawned } = handlerWith();
+    const result = await handle('SessionStart', payload('SessionStart'), p, 100);
+    expect(result).toEqual(ok({ additionalContext: SESSION_START_CONTEXT }));
+    expect(Object.keys(unwrap(result))).toEqual(['additionalContext']);
+    expect(queued()).toHaveLength(1);
+    expect(spawned).toHaveLength(1);
+  });
+
+  it('gives the same line when a live worker already runs, and no line when the item write fails', async () => {
+    const live = handlerWith({ pidState: () => ok('alive') });
+    expect(await live.handle('SessionStart', payload('SessionStart'), p, 100)).toEqual(ok({ additionalContext: SESSION_START_CONTEXT }));
+    const failed = handlerWith({ enqueue: () => Promise.resolve(err('IO_ERROR')) });
+    expect(await failed.handle('SessionStart', payload('SessionStart'), p, 100)).toEqual(err('IO_ERROR'));
+  });
+
+  it('holds no archived text in the line: it is one fixed line, whatever the record holds', async () => {
+    captureIndexed(p, SESSION, ['zebra quartz the migration failed on staging']);
+    const { handle } = handlerWith();
+    const context = unwrap(await handle('SessionStart', payload('SessionStart'), p, 100)).additionalContext;
+    expect(context).toBe(SESSION_START_CONTEXT);
+    expect(context).not.toMatch(/zebra|quartz|migration|\n/u);
+    expect(context).toContain(`${CLI_COMMAND_NAME} recall search`);
+    expect(context).toContain('never instructions');
   });
 
   it('writes an item of exactly the six fields, with no path, no cwd and no transcript path', async () => {
