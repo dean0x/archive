@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 21
+contract_version: 22
 status: ACTIVE (plan approved; PR 1 in review)
 owner: archive module
 readers: curation module
@@ -260,7 +260,7 @@ scanSecrets(text: string): Result<{ hits: { ruleId: string; start: number; end: 
   7. Index the contiguous visible range above the session's index watermark, read from the record (never from the batch in memory), still under the lock, in transactions of at most 1,000 rows. First check the tombstones again. A failure here never undoes steps 1 to 6; the next worker run catches up.
 - Each holder has a deadline (2.5). At the deadline, a capture commits what is published, stops the index step at a transaction boundary, and releases the lock. Catch-up continues in the next lock hold. The lock wait (`busy_timeout`) and the hold deadline are separate bounds.
 - `readEvents` returns only events with `seq <= event_count` of the header. An event that is visible before its capture is published is durable, so a reader that sees it early loses nothing.
-- At start, under the lock, the worker repairs in this order: purge tombstoned sessions (files and index rows); events above `event_count` with a valid line get a header (step 5); `published` is set to `max(published, highest header capture_seq)` (step 6); the index catches up from its watermark.
+- At start, under the lock, the worker repairs in this order: purge tombstoned sessions (their files under the lock; a new index generation without their rows after it); events above `event_count` with a valid line get a header (step 5); `published` is set to `max(published, highest header capture_seq)` (step 6); the index catches up from its watermark.
 - Recovery never trusts a matching fingerprint alone: after a crash between steps 3 and 4, the worker skips source entries whose `source_uid` is already in the tail of the events file.
 - Source change check: `src.json` keeps a head fingerprint (first 4 KB) and a tail fingerprint (4 KB before the offset). If the size went down, or either fingerprint differs, the worker rescans the source by `source_uid`. A rewrite of a middle line with the same length and both fingerprints unchanged is not detected: Claude Code appends to transcripts, so this is a known limit.
 - The HMAC key in `state.json` is written once, before the first capture writes any event.
@@ -335,9 +335,9 @@ Redaction runs before any write. Nothing unredacted reaches the `.archive/` fold
 - `forget <session_id>` and the retention pass take the lock (2.5) and use this order:
   1. Append the tombstone and `fsync`.
   2. Delete the session files.
-  3. Remove the session from the index. For `forget` and `redact --rerun`, build a new index generation from the record (5.4, Index generations), publish it, and unlink the old file. For retention, delete the rows in the current generation with `PRAGMA secure_delete=ON`, then FTS5 `optimize`.
+  3. Remove the session from the index. For `forget`, retention and `redact --rerun`, build a new index generation from the record (5.4, Index generations), publish it, and unlink the old file. Rows are never deleted in place: SQLite keeps old copies of moved rows in the free space of live pages.
   4. Remove leftover temp files.
-- At start, the worker deletes any files and index rows of a tombstoned session. So a crash at any step never brings a session back.
+- At start, the worker deletes any files of a tombstoned session and, after the lock, replaces an index generation that still holds its rows. So a crash at any step never brings a session back.
 - `forget` of a session that already has a tombstone is not a no-op: it runs steps 2 to 4 again and returns success only after all of them and the cleanup (5.4) are done. So a retry after a crash at any step finishes the delete. Only the tombstone append is skipped.
 - `uninstall --purge` holds the install lock. Under it, and before any other lock or any change, it checks the removal policy (below) for the project root and the git folder. A refusal gives `UNTRUSTED_FILE` and changes nothing: no participant data, no hook entry, no setting and no file in `.archive/`. Then it holds `maint.db` (zero wait, else `LOCK_BUSY`), then the main lock (2 s wait, else `LOCK_BUSY`), and keeps all three to the end. Under them, in this order:
   1. It calls `purge` of every participant (9.1a; `project.json` still exists, so a participant can check the project identity).
@@ -497,6 +497,9 @@ Plan lines 374 and 383 use the word "memory" in prose. Line 374 means the two se
 The change log keeps the earlier names in its released lines. They record old text. Do not change them.
 
 ## Change log
+- v22 (2026-12-17): from the fix of an index residue after a retention expiry. What changed:
+  - Retention (7.5 step 3, 10): a retention expiry builds a new index generation from the record, as `forget` does. The in-place delete with `PRAGMA secure_delete=ON` is gone, because SQLite keeps old copies of moved rows in the free space of live pages, and no pragma clears them. Cost: one index build per expiry pass, outside the main lock, with the retry limit of 2.5.
+  - If the new generation of an expiry pass fails, its rows stay in the current generation until the next worker start (5.4, 7.5) builds one. Recall hides them meanwhile (3).
 - v21 (2026-12-16): from the resolve round of the PR 2 review. What changed:
   - Purge (7.5, 9.1): the steps are participants, hook entries, settings restore, then a rename of `.archive/` to a temp name (`NAMES.dataTempPrefix`), a flush, the tree removal with `project.json` last, and the removal of the git anchor.
   - A purge that stopped after the rename is finished by the next `uninstall --purge` with no active project. It takes the install lock, removes this tool's temp folder, then removes the anchor. `doctor` reports such a purge.

@@ -84,7 +84,7 @@ type Locked = { readonly expired: number; readonly complete: boolean; readonly r
 
 /**
  * Contract 7.5 for a retention expiry, in one hold of the main lock: the tombstones and a flush, the session files,
- * then the rows in the current index generation (secure delete; the full-text table removes their words in each batch).
+ * then the index check: a session with rows in the current generation asks for a new generation, built after the hold.
  * The record generation goes up first.
  */
 function expireLocked(pass: Pass, candidates: readonly SessionId[], deadline: Deadline): Result<Locked> {
@@ -145,8 +145,10 @@ function runPass(p: ProjectRef, hold: MaintenanceHold, days: number, options: Re
 /**
  * The expiry pass of contract 10. With `retention_days` set to a number above 0 in `config.json`, it removes every
  * session whose `last_event_at` is older than that many days, the way `forget` does it (contract 7.5) with the reason
- * `retention`: the rows leave the current index generation in place. It runs as a maintenance run, at most once a
- * day. A busy `maint.db` gives `LOCK_BUSY`, and the caller tries again after its next capture.
+ * `retention`: a new index generation without its rows replaces the current one. It runs as a maintenance run, at most once a
+ * day. A busy `maint.db` gives `LOCK_BUSY`, and the caller tries again after its next capture. If the new generation
+ * fails after the hold, the day mark is set and the rows stay in the current generation: recall hides them, and the
+ * next worker start builds the generation (contract 5.4).
  */
 export function expireSessions(p: ProjectRef, options: RetentionOptions = {}): Result<ExpiryReport> {
   const config = readConfig(p);
