@@ -55,7 +55,7 @@ export interface Lifecycle {
   readonly validateExecutable: (p: ProjectRef) => Result<InstallRecord>;
 }
 
-/** A project with no git anchor has no store: curation stays inactive there, so its install and uninstall are no failure. */
+/** A project with no git anchor has no store: curation stays inactive there, so its install is no failure. */
 const hasNoAnchor = (done: ShellResult<unknown>): boolean => !done.ok && done.error.code === 'NO_ANCHOR';
 
 export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
@@ -76,10 +76,7 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
       const done = installCuration(p, installDeps);
       return toContractResult(done.ok || hasNoAnchor(done) ? ok(undefined) : done);
     },
-    uninstall: p => {
-      const done = uninstallCuration(p, switchEnv);
-      return toContractResult(hasNoAnchor(done) ? ok(undefined) : done);
-    },
+    uninstall: p => toContractResult(uninstallCuration(p, switchEnv)),
     doctor: p => runDoctor(p, doctorDeps),
     purgeParticipant: Object.freeze<PurgeParticipant>({ purge: p => toContractResult(purgeCuration(p, purgeDeps)) }),
     forgetParticipant: createForgetParticipant({
