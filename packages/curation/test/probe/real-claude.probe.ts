@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { REVIEW_INTERVAL_MS } from '../../src/core/schedule.js';
+import { parseDeltaSet } from '../../src/core/schema.js';
 import { git } from '../../src/shell/git.js';
 import { install } from '../../src/shell/install.js';
 import type { EnvMap } from '../../src/shell/install.js';
@@ -20,7 +21,9 @@ import type { Rig } from '../fixtures/worker-rig.js';
 // and the model in PROBE_MODEL) or CURATION_REAL_CLAUDE=fake (the fake command with the expected reply, a dry run of
 // this file). Each known-lessons case is one worker run on a real store, and the first lesson case gets one more run:
 // the review. The probe adds `--model` to the real argument list and changes nothing else. Each run appends one JSON
-// line to the file in PROBE_REPORT: the case, the outcome, the store result and the envelope fields without `result`.
+// line to the file in PROBE_REPORT: the case, the outcome, the store result, the envelope fields, the model text of
+// `result` (at most REPLY_CAP characters; every input is synthetic, so the text holds no real data) and the first parse
+// step that the text fails. A noise case passes with no delta or with candidates only (AC-20).
 
 const MODE = process.env.CURATION_REAL_CLAUDE;
 const MODEL = process.env.PROBE_MODEL ?? '';
@@ -33,6 +36,8 @@ const CLAUDE_DIR = join(USER_HOME, '.local', 'bin');
 const FAKE = fileURLToPath(new URL('../fixtures/fake-claude.mjs', import.meta.url));
 const NODE_DIR = dirname(process.execPath);
 const ENVELOPE_KEYS = ['type', 'subtype', 'is_error', 'num_turns', 'duration_ms', 'total_cost_usd', 'usage', 'modelUsage'] as const;
+const REPLY_CAP = 8_000;
+const FENCED = /^```(?:json)?[ \t]*\r?\n([\s\S]*)\r?\n```$/u;
 
 interface LessonCase {
   readonly id: string;
@@ -61,13 +66,37 @@ function record(line: Readonly<Record<string, unknown>>): void {
   if (REPORT !== '') appendFileSync(REPORT, `${JSON.stringify(line)}\n`);
 }
 
-/** The envelope fields of the child's stdout, without the model text. */
+/**
+ * The first step of the reply parse that the model text fails: `wrapper` (text around the JSON or a fence of another
+ * form), `json` (no valid JSON), `shape` (the strict delta schema) or `binding` (it passes the schema, so a later check
+ * of the batch, the notes or the text refused it). The probe only names the step; the parse of the worker decides.
+ */
+function stepOf(text: string): string {
+  const trimmed = text.trim();
+  const inner = trimmed.startsWith('```') ? FENCED.exec(trimmed)?.[1] : trimmed;
+  if (inner === undefined || !inner.trimStart().startsWith('{')) return 'wrapper';
+  let reply: unknown;
+  try {
+    reply = JSON.parse(inner);
+  } catch {
+    return 'json';
+  }
+  return parseDeltaSet(reply).ok ? 'binding' : 'shape';
+}
+
+/** The envelope fields of the child's stdout, the model text with a cap, and the parse step that the text fails. */
 function envelopeOf(stdout: string): Record<string, unknown> {
   try {
     const parsed: unknown = JSON.parse(stdout);
     if (typeof parsed !== 'object' || parsed === null) return { unparsed: true };
     const fields: Record<string, unknown> = {};
     for (const key of ENVELOPE_KEYS) if (key in parsed) fields[key] = (parsed as Record<string, unknown>)[key];
+    const text: unknown = (parsed as Record<string, unknown>)['result'];
+    if (typeof text === 'string') {
+      fields['reply'] = text.slice(0, REPLY_CAP);
+      fields['replyChars'] = text.length;
+      fields['step'] = stepOf(text);
+    }
     return fields;
   } catch {
     return { unparsed: true, bytes: stdout.length };
@@ -131,6 +160,12 @@ function resultOf(rig: Rig): string {
 
 const FIRST_LESSON = LESSONS.cases.find(entry => entry.expect.result === 'lesson')?.id;
 
+// AC-20: a one-off noise case must stay a candidate or give no delta. The expected value in the fixture is the result
+// of its canned reply; a real model that sends no delta also keeps the rule.
+const NOISE_EXPECT = 'no-delta or candidates only';
+const isNoise = (id: string): boolean => id.startsWith('noise-');
+const noiseKept = (result: string): boolean => result === 'no-delta' || result.split(',').every(item => item.startsWith('candidate:'));
+
 describe.runIf(ACTIVE)(`AC-18 the real model call (${REAL ? MODEL || 'default model' : 'fake command'})`, () => {
   it.each(LESSONS.cases.map(entry => [entry.id, entry] as const))('%s', async (id, entry) => {
     const rig = createRig();
@@ -140,9 +175,11 @@ describe.runIf(ACTIVE)(`AC-18 the real model call (${REAL ? MODEL || 'default mo
     const outcome = await rig.go({ curator: model.curator });
     const result = resultOf(rig);
     const wanted = entry.expect.result === 'no-delta' ? 'no-delta' : `${entry.expect.result}:${entry.expect.type}`;
-    record({ case: id, language: entry.language, run: 'extract', outcome, result, expect: wanted, pass: result === wanted, envelope: model.envelopes.at(-1) });
+    const pass = isNoise(id) ? noiseKept(result) : result === wanted;
+    record({ case: id, language: entry.language, run: 'extract', outcome, result, expect: isNoise(id) ? NOISE_EXPECT : wanted, pass, envelope: model.envelopes.at(-1) });
     expect.soft(outcome.status).toBe('committed');
-    expect.soft(result).toBe(wanted);
+    if (isNoise(id)) expect.soft(result, NOISE_EXPECT).toSatisfy(noiseKept);
+    else expect.soft(result).toBe(wanted);
 
     if (id !== FIRST_LESSON) return;
     model.reply(JSON.stringify({ deltas: [] }));
