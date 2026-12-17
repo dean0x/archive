@@ -1,15 +1,18 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ERROR_CODES, ERROR_MESSAGES, NAMES } from '@internal/contract';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CURATION_ERROR_CODES } from '../src/core/errors.js';
+import { planPromotion } from '../src/core/promote.js';
+import type { Sha256 } from '../src/core/promote.js';
 import { CURATION_SUBCOMMANDS, runCommand } from '../src/shell/cli.js';
 import type { CliResult } from '../src/shell/cli.js';
 import type { Store } from '../src/shell/db.js';
 import { archive } from '../src/shell/ports.js';
 import { emptyRoot } from '../../../tests/helpers/archive-project.js';
 import { stoppedClock } from './fixtures/busy.js';
-import { closeAll, commitItems, itemId, openFixtureStore, put } from './fixtures/curation-store.js';
+import { closeAll, commitItems, good, itemId, openFixtureStore, put, rawDb, ruleItem } from './fixtures/curation-store.js';
 import type { StoreEnv } from './fixtures/curation-store.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 
@@ -116,6 +119,56 @@ describe('the curation subcommands: parser and routes', () => {
       expect(text(result.stderr), argv.join(' ')).toMatch(/^[A-Z_]+: [^\n]+$/u);
       expect(text(result.stderr)).not.toContain(secret);
     }
+  });
+});
+
+const sha256: Sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const FOREIGN_SKILL = 'A skill that a user wrote by hand.\n';
+
+/**
+ * Stop the promotion of `alpha` after its first step: the folder of the skill exists, it holds a `SKILL.md` that this
+ * module did not write, and the promotion is recorded. The file of the skill is the result.
+ */
+function strandWithForeignSkill(env: StoreEnv): string {
+  const fields = ruleItem('alpha', 'lesson', 'Keep alpha in view.').fields;
+  const plan = good(planPromotion({ state: 'active', fields }, archive.scanSecrets, sha256));
+  const folder = join(env.root, NAMES.claudeDir, NAMES.claudeSkillsDir, plan.slug);
+  mkdirSync(folder, { recursive: true, mode: 0o755 });
+  const file = join(folder, 'SKILL.md');
+  writeFileSync(file, FOREIGN_SKILL, { mode: 0o644 });
+  const { dev, ino } = statSync(folder, { bigint: true });
+  rawDb(env, db => {
+    const revision = Number(db.prepare('SELECT revision FROM items WHERE id = ?').get(itemId('alpha'))?.['revision']);
+    db.prepare(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation, content_sha,
+      created_ms) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`)
+      .run(itemId('alpha'), plan.slug, dev.toString(), ino.toString(), revision, plan.sha256, 1_700_000_000_000);
+  });
+  return file;
+}
+
+describe('the exit code of promote', () => {
+  it('exits one with the report on stdout and nothing on stderr when the promotion ends in a conflict, and changes nothing', async () => {
+    const env = withItems();
+    const file = strandWithForeignSkill(env);
+
+    const result = await run(env.root, 'promote', itemId('alpha'));
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toEqual([]);
+    expect(text(result.stdout)).toContain(`promotion of ${itemId('alpha')} cannot finish (foreign)`);
+    expect(text(result.stdout)).toContain('Nothing was changed.');
+    expect(readFileSync(file, 'utf8')).toBe(FOREIGN_SKILL);
+    expect(rawDb(env, db => db.prepare('SELECT state FROM items WHERE id = ?').get(itemId('alpha'))?.['state'])).toBe('active');
+  });
+
+  it('exits zero and prints the skill when the promotion finishes', async () => {
+    const env = withItems();
+
+    const result = await run(env.root, 'promote', itemId('alpha'));
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toEqual([]);
+    expect(text(result.stdout)).toContain(`promoted ${itemId('alpha')} as ${NAMES.claudeDir}/${NAMES.claudeSkillsDir}/`);
   });
 });
 
