@@ -1,4 +1,5 @@
 import type { ArchiveEvent, Result } from '@internal/contract';
+import type { ConflictReason } from './promote.js';
 import { ITEM_STATES } from './rules.js';
 import type { ItemState, RuleItem } from './rules.js';
 import { ITEM_TYPES } from './schema.js';
@@ -306,6 +307,50 @@ export interface MutationReport {
 export function formatMutation(report: MutationReport): string {
   const line = `${report.mutation} ${report.itemId}: ${report.state}${report.pinned ? ', pinned' : ''}`;
   return report.changed ? line : `${line} (no change)`;
+}
+
+// ---- promote ----
+
+/**
+ * What a promotion did. A conflict and a dropped record are data for the user, not failures of the call: the
+ * caller prints them, and a conflict needs the user to act.
+ */
+export type PromoteReport =
+  | {
+    readonly kind: 'promoted';
+    readonly itemId: string;
+    readonly slug: string;
+    /** The skill file, relative to the project root. */
+    readonly path: string;
+    /** The full text of the skill file, for the terminal of the user. */
+    readonly text: string;
+  }
+  | { readonly kind: 'conflict'; readonly itemId: string; readonly reason: ConflictReason; readonly path: string }
+  /** The folder that an earlier promotion recorded is gone. The record is removed and no file was touched. */
+  | { readonly kind: 'intent-dropped'; readonly itemId: string; readonly path: string };
+
+const CONFLICT_TEXT: Readonly<Record<ConflictReason, string>> = {
+  stale: 'the item or the install changed after the promotion began',
+  content: 'the skill that the item gives now is not the skill that was recorded',
+  missing: 'the recorded folder is gone',
+  identity: 'the folder at the path is not the folder that was recorded',
+  foreign: 'the folder holds an entry that this module did not write',
+};
+
+/** The terminal text of a promote report. A promoted skill prints in full. */
+export function formatPromote(report: PromoteReport): string {
+  switch (report.kind) {
+    case 'promoted':
+      return [`promoted ${report.itemId} as ${report.path}`, '', report.text].join('\n');
+    case 'conflict':
+      return `promotion of ${report.itemId} cannot finish (${report.reason}): ${CONFLICT_TEXT[report.reason]}. ` +
+        `Nothing was changed. Path: ${report.path}`;
+    case 'intent-dropped':
+      return `The folder that the promotion of ${report.itemId} recorded is gone. The record is removed and no file ` +
+        'was touched. Run promote again.';
+    default:
+      return report satisfies never;
+  }
 }
 
 // ---- purge ----

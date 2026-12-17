@@ -469,11 +469,13 @@ describe('the PR 1 boundary: a library with no activation', () => {
   // TP-163
   it('exports only the library: the forget participant, the command descriptors and their formatters', () => {
     expect(Object.keys(curation).sort()).toEqual([
-      'acceptCommand', 'commands', 'createForgetParticipant', 'forgetParticipant', 'formatMutation', 'formatPurge',
-      'formatShow', 'formatStatus', 'pinCommand', 'purgeCommand', 'restoreCommand', 'retireCommand', 'showCommand',
-      'statusCommand', 'unpinCommand',
+      'acceptCommand', 'commands', 'createForgetParticipant', 'forgetParticipant', 'formatMutation', 'formatPromote',
+      'formatPurge', 'formatShow', 'formatStatus', 'pinCommand', 'promoteCommand', 'purgeCommand', 'restoreCommand',
+      'retireCommand', 'showCommand', 'statusCommand', 'unpinCommand',
     ]);
-    expect(Object.keys(curation.commands).sort()).toEqual(['accept', 'pin', 'purge', 'restore', 'retire', 'show', 'status', 'unpin']);
+    expect(Object.keys(curation.commands).sort()).toEqual([
+      'accept', 'pin', 'promote', 'purge', 'restore', 'retire', 'show', 'status', 'unpin',
+    ]);
   });
 
   // TP-163

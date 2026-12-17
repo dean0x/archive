@@ -5,7 +5,7 @@ import type { ProjectRef } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { planPromotion } from '../core/promote.js';
-import type { Sha256, SkillPlan } from '../core/promote.js';
+import type { ConflictReason, Sha256, SkillPlan } from '../core/promote.js';
 import { skillPathOf } from '../core/purge.js';
 import type { ItemId } from '../core/schema.js';
 import { withTx } from './db.js';
@@ -33,15 +33,6 @@ export interface PromoteEnv extends PurgeEnv {
   /** The SHA-256 of the skill bytes. The default is `node:crypto`. */
   readonly sha256?: Sha256;
 }
-
-/**
- * Why a recorded promotion cannot finish. A conflict changes no file and no row: the user decides.
- * `stale`: the item, its revision or the install generation changed after the intent was recorded.
- * `content`: the skill that the item gives now is not the skill that the intent recorded.
- * `missing`: the recorded folder is gone. `identity`: the folder at the path is not the recorded folder.
- * `foreign`: the folder holds an entry other than the one intended `SKILL.md`, or that file has other bytes.
- */
-export type ConflictReason = 'stale' | 'content' | 'missing' | 'identity' | 'foreign';
 
 export type PromotionOutcome =
   | {
@@ -290,5 +281,32 @@ export function recoverPromotion(p: ProjectRef, itemId: ItemId, env: PromoteEnv)
     const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
     if (!state.ok) return state;
     return finishPromotion(store, p, itemId, env, deadline, state.value.generation);
+  });
+}
+
+/**
+ * Remove the recorded intent of an item whose recorded skill folder is gone, so that the user can promote again.
+ * No file is touched. The removal needs a safe path chain that shows the folder as absent: a path that is unsafe,
+ * or a folder that exists, in any state, keeps the intent. The intent of a promoted item stays, because the
+ * promotion notice of a later purge takes its slug from it. The result tells whether the row was removed.
+ */
+export function dropAbsentIntent(p: ProjectRef, itemId: ItemId, env: PromoteEnv): ShellResult<boolean> {
+  return withStore(p, env, (store, deadline) => {
+    const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
+    if (!state.ok) return state;
+    const guard: WriteGuard = { generation: state.value.generation };
+    return guardedWrite(store, { deadline, guard }, tx => {
+      const intent = readIntent(tx, itemId);
+      if (!intent.ok) return intent;
+      const item = loadItem(tx, itemId);
+      if (!item.ok) return item;
+      if (intent.value === undefined || item.value?.state === 'promoted') return ok(false);
+      const claude = env.archive.checkClaudeDir(p.root);
+      if (!claude.ok) return claude;
+      const chain = inspectUserChain(p.root, chainOf(intent.value.slug));
+      if (!chain.ok || chain.value[3] !== undefined) return ok(false);
+      tx.run('DELETE FROM promotion_intents WHERE item_id = ?', itemId);
+      return ok(true);
+    });
   });
 }

@@ -11,6 +11,15 @@ export type PromotionItem = Pick<RuleItem, 'state' | 'fields'>;
 /** The SHA-256 of the bytes, as 64 lower-case hex digits. The shell injects it, so core needs no `node:crypto`. */
 export type Sha256 = (bytes: Uint8Array) => string;
 
+/**
+ * Why a recorded promotion cannot finish. A conflict changes no file and no row: the user decides.
+ * `stale`: the item, its revision or the install generation changed after the intent was recorded.
+ * `content`: the skill that the item gives now is not the skill that the intent recorded.
+ * `missing`: the recorded folder is gone. `identity`: the folder at the path is not the recorded folder.
+ * `foreign`: the folder holds an entry other than the one intended `SKILL.md`, or that file has other bytes.
+ */
+export type ConflictReason = 'stale' | 'content' | 'missing' | 'identity' | 'foreign';
+
 export interface SkillPlan {
   /** The folder name of the skill and its `name` value. */
   readonly slug: string;

@@ -1,13 +1,16 @@
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it } from 'vitest';
 import * as index from '../src/index.js';
-import { formatMutation, formatPurge, formatShow, formatStatus } from '../src/core/report.js';
-import type { MutationReport, PurgeCommandReport, ShowReport } from '../src/core/report.js';
+import { formatMutation, formatPromote, formatPurge, formatShow, formatStatus } from '../src/core/report.js';
+import type { MutationReport, PromoteReport, PurgeCommandReport, ShowReport } from '../src/core/report.js';
 import type { ShellResult } from '../src/core/errors.js';
+import { planPromotion } from '../src/core/promote.js';
+import type { Sha256, SkillPlan } from '../src/core/promote.js';
 import type { RuleItem } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemId, ItemType } from '../src/core/schema.js';
@@ -732,16 +735,196 @@ describe('the item mutation commands', () => {
   });
 });
 
+// ---- promote ----
+
+const sha256: Sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function runPromote(env: Env, id: string, over: CommandOptions = {}): ShellResult<PromoteReport> {
+  const args = commands.promote.parse([id]);
+  return args.ok ? commands.promote.run(env.project, args.value, { ...options, ...over }) : args;
+}
+
+/** The skill that the item `alpha` gives: its folder and its intended bytes. */
+function skillOfAlpha(env: Env): { readonly folder: string; readonly file: string; readonly plan: SkillPlan } {
+  const plan = good(planPromotion({ state: 'active', fields: ruleItem('alpha', 'lesson', [1]).fields }, archive.scanSecrets, sha256));
+  const folder = join(env.root, '.claude', 'skills', plan.slug);
+  return { folder, file: join(folder, 'SKILL.md'), plan };
+}
+
+/** A promotion that stopped after its first lock hold: the folder exists, it is empty, and its intent is recorded. */
+function strandPromotion(env: Env): ReturnType<typeof skillOfAlpha> {
+  const skill = skillOfAlpha(env);
+  mkdirSync(skill.folder, { recursive: true, mode: 0o755 });
+  const folder = statSync(skill.folder, { bigint: true });
+  const revision = Number(rows(env, `SELECT revision FROM items WHERE id = '${itemId('alpha')}'`)[0]?.revision);
+  raw(env, db => {
+    db.prepare(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation,
+      content_sha, created_ms) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`)
+      .run(itemId('alpha'), skill.plan.slug, folder.dev.toString(), folder.ino.toString(), revision, skill.plan.sha256, T0);
+  });
+  return skill;
+}
+
+function intents(env: Env): readonly Record<string, unknown>[] {
+  return rows(env, 'SELECT item_id, slug FROM promotion_intents');
+}
+
+describe('the promote command', () => {
+  function promotable(): Env {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    return env;
+  }
+
+  it('prints the full skill, creates the file, commits promoted and records one operation row', () => {
+    const env = promotable();
+    const skill = skillOfAlpha(env);
+
+    const report = good(runPromote(env, itemId('alpha')));
+
+    expect(report).toEqual({
+      kind: 'promoted', itemId: itemId('alpha'), slug: skill.plan.slug, path: `.claude/skills/${skill.plan.slug}/SKILL.md`,
+      text: skill.plan.text,
+    });
+    expect(readFileSync(skill.file, 'utf8')).toBe(skill.plan.text);
+    expect(formatPromote(report)).toContain(skill.plan.text);
+    expect(itemRow(env, 'alpha')).toMatchObject({ state: 'promoted' });
+    expect(opRows(env)).toEqual([{ op: 'promote', item_id: itemId('alpha'), from_state: 'active', to_state: 'promoted' }]);
+    expect(JSON.stringify(rows(env, 'SELECT * FROM ops'))).not.toContain(MARKER);
+  });
+
+  it('first finishes a recorded promotion that stopped after the folder was made', () => {
+    const env = promotable();
+    const skill = strandPromotion(env);
+    const folder = statSync(skill.folder, { bigint: true });
+
+    const report = good(runPromote(env, itemId('alpha')));
+
+    expect(report).toMatchObject({ kind: 'promoted', slug: skill.plan.slug });
+    expect(readFileSync(skill.file, 'utf8')).toBe(skill.plan.text);
+    expect(statSync(skill.folder, { bigint: true }).ino).toBe(folder.ino);
+    expect(itemRow(env, 'alpha')).toMatchObject({ state: 'promoted' });
+  });
+
+  it('drops a recorded intent whose folder is gone, reports it, touches no file, and a later promote publishes', () => {
+    const env = promotable();
+    const skill = strandPromotion(env);
+    rmSync(skill.folder, { recursive: true });
+    const skills = join(env.root, '.claude', 'skills');
+
+    const report = good(runPromote(env, itemId('alpha')));
+
+    expect(report).toEqual({ kind: 'intent-dropped', itemId: itemId('alpha'), path: `.claude/skills/${skill.plan.slug}/SKILL.md` });
+    expect(formatPromote(report)).toContain('promote again');
+    expect(intents(env)).toEqual([]);
+    expect(readdirSync(skills)).toEqual([]);
+    expect(itemRow(env, 'alpha')).toMatchObject({ state: 'active' });
+    expect(opRows(env)).toEqual([]);
+
+    expect(good(runPromote(env, itemId('alpha')))).toMatchObject({ kind: 'promoted' });
+    expect(readFileSync(skill.file, 'utf8')).toBe(skill.plan.text);
+  });
+
+  it('drops the intent of an absent folder also when the item changed after the intent', () => {
+    const env = promotable();
+    const skill = strandPromotion(env);
+    rmSync(skill.folder, { recursive: true });
+    good(runMutation(env, 'pin', itemId('alpha')));
+
+    expect(good(runPromote(env, itemId('alpha')))).toMatchObject({ kind: 'intent-dropped' });
+    expect(intents(env)).toEqual([]);
+  });
+
+  it.each([
+    {
+      reason: 'foreign',
+      arrange: (skill: ReturnType<typeof skillOfAlpha>) => { writeFileSync(join(skill.folder, 'other.txt'), 'user file', { mode: 0o644 }); },
+    },
+    {
+      reason: 'identity',
+      arrange: (skill: ReturnType<typeof skillOfAlpha>) => {
+        renameSync(skill.folder, `${skill.folder}-moved`);
+        mkdirSync(skill.folder, { mode: 0o755 });
+      },
+    },
+  ] as const)('keeps a $reason conflict as a report, changes no file and no row', ({ reason, arrange }) => {
+    const env = promotable();
+    const skill = strandPromotion(env);
+    arrange(skill);
+    const before = readFileSync(env.dbPath);
+    const tree = readdirSync(join(env.root, '.claude', 'skills')).sort();
+
+    const report = good(runPromote(env, itemId('alpha')));
+
+    expect(report).toEqual({
+      kind: 'conflict', itemId: itemId('alpha'), reason, path: `.claude/skills/${skill.plan.slug}/SKILL.md`,
+    });
+    expect(formatPromote(report)).toContain(reason);
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+    expect(readdirSync(join(env.root, '.claude', 'skills')).sort()).toEqual(tree);
+    expect(intents(env)).toHaveLength(1);
+  });
+
+  it('keeps a stale conflict as a report while the recorded folder still exists', () => {
+    const env = promotable();
+    strandPromotion(env);
+    good(runMutation(env, 'pin', itemId('alpha')));
+
+    expect(good(runPromote(env, itemId('alpha')))).toMatchObject({ kind: 'conflict', reason: 'stale' });
+    expect(intents(env)).toHaveLength(1);
+  });
+
+  it('never drops the intent of a promoted item, whose skill notice needs its slug', () => {
+    const env = promotable();
+    const skill = skillOfAlpha(env);
+    good(runPromote(env, itemId('alpha')));
+    rmSync(skill.folder, { recursive: true });
+
+    expect(runPromote(env, itemId('alpha'))).toMatchObject({ ok: false, error: { code: 'CURATION_TRANSITION' } });
+    expect(intents(env)).toHaveLength(1);
+  });
+
+  it.each([
+    { title: 'an unknown item', slug: 'missing', arrange: () => undefined, code: 'NOT_FOUND' },
+    { title: 'an item that is not active', slug: 'cand', arrange: () => undefined, code: 'CURATION_TRANSITION' },
+    { title: 'a pending purge', slug: 'alpha', arrange: (env: Env) => pendingRow(env, TOKEN_A, 1, 0), code: 'CURATION_PURGE_PENDING' },
+    {
+      title: 'a disabled identity', slug: 'alpha', arrange: (env: Env) => raw(env, db => { db.exec('UPDATE identity SET enabled = 0'); }),
+      code: 'NOT_ACTIVE',
+    },
+  ])('refuses $title and changes nothing', ({ slug, arrange, code }) => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1]), put('cand', 'lesson', [2], { state: 'candidate', activeSinceMs: null })] });
+    arrange(env);
+    const before = readFileSync(env.dbPath);
+
+    expect(runPromote(env, itemId(slug))).toMatchObject({ ok: false, error: { code } });
+
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+    expect(existsSync(join(env.root, '.claude'))).toBe(false);
+  });
+
+  it('refuses a malformed id and a wrong argument count, and echoes no argument', () => {
+    const malformed = commands.promote.parse([`Not An Id ${MARKER}`]);
+
+    expect(malformed).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(JSON.stringify(malformed)).not.toContain(MARKER);
+    expect(commands.promote.parse([])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+  });
+});
+
 // ---- the library surface ----
 
 describe('the package exports', () => {
   it('exports the command descriptors and their report text as a library, and no purge participant', () => {
     expect(Object.keys(index).sort()).toEqual([
-      'acceptCommand', 'commands', 'createForgetParticipant', 'forgetParticipant', 'formatMutation', 'formatPurge',
-      'formatShow', 'formatStatus', 'pinCommand', 'purgeCommand', 'restoreCommand', 'retireCommand', 'showCommand',
-      'statusCommand', 'unpinCommand',
+      'acceptCommand', 'commands', 'createForgetParticipant', 'forgetParticipant', 'formatMutation', 'formatPromote',
+      'formatPurge', 'formatShow', 'formatStatus', 'pinCommand', 'promoteCommand', 'purgeCommand', 'restoreCommand',
+      'retireCommand', 'showCommand', 'statusCommand', 'unpinCommand',
     ]);
-    expect(Object.keys(index.commands).sort()).toEqual(['accept', 'pin', 'purge', 'restore', 'retire', 'show', 'status', 'unpin']);
+    expect(Object.keys(index.commands).sort()).toEqual([
+      'accept', 'pin', 'promote', 'purge', 'restore', 'retire', 'show', 'status', 'unpin',
+    ]);
     for (const [name, descriptor] of Object.entries(index.commands)) {
       expect(descriptor.name).toBe(name);
       expect(Object.keys(descriptor).sort()).toEqual(['name', 'parse', 'run']);

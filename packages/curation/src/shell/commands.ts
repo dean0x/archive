@@ -5,8 +5,8 @@ import {
   buildShow, buildStatus, citationOf, goneSource, notInstalled, summarizePending, viewSource,
 } from '../core/report.js';
 import type {
-  CitationView, ForgetResume, ItemCitation, Listing, MutationName, MutationReport, PurgeCommandReport, ShowReport,
-  StatusReport,
+  CitationView, ForgetResume, ItemCitation, Listing, MutationName, MutationReport, PromoteReport, PurgeCommandReport,
+  ShowReport, StatusReport,
 } from '../core/report.js';
 import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
@@ -14,6 +14,8 @@ import { withTx } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import { archive, noStages } from './ports.js';
 import type { StagePort } from './ports.js';
+import { dropAbsentIntent, promoteItem, recoverPromotion } from './promote.js';
+import type { PromoteEnv, PromotionOutcome, RecoveryOutcome } from './promote.js';
 import { DEFAULT_BUSY_MS, resumeRecorded, withStore } from './purge.js';
 import type { FinishArchive } from './purge.js';
 import { purgeItems, readPendingRows } from './purge-tx.js';
@@ -29,10 +31,10 @@ import type { StoredItem } from './store.js';
  * at the boundary and a run function that returns a result with a plain data report. The module registers
  * no route, no registry entry and no hook: the CLI composes these descriptors.
  */
-export type CommandName = 'status' | 'show' | 'purge' | MutationName;
+export type CommandName = 'status' | 'show' | 'purge' | 'promote' | MutationName;
 
-/** The archive reads that the commands use. The default is the bound public export. */
-export type CommandArchive = FinishArchive;
+/** The archive calls that the commands use. The default is the bound public export. */
+export type CommandArchive = FinishArchive & PromoteEnv['archive'];
 
 export interface CommandOptions {
   readonly archive?: CommandArchive;
@@ -272,7 +274,51 @@ export const acceptCommand = mutationCommand('accept');
  */
 export const restoreCommand = mutationCommand('restore');
 
+/**
+ * A conflict of a recorded promotion stays a report that changes nothing. The one exception is a recorded folder
+ * that is gone: no file is left to protect, so the stale intent goes and the user can promote again. A removal
+ * that fails leaves the conflict as it is.
+ */
+function conflictReport(
+  p: ProjectRef, itemId: ItemId, outcome: Extract<PromotionOutcome, { readonly kind: 'conflict' }>, deps: CommandDeps,
+): PromoteReport {
+  const dropped = dropAbsentIntent(p, itemId, deps);
+  return dropped.ok && dropped.value
+    ? Object.freeze({ kind: 'intent-dropped', itemId, path: outcome.path })
+    : Object.freeze({ kind: 'conflict', itemId, reason: outcome.reason, path: outcome.path });
+}
+
+function promoteReport(
+  p: ProjectRef, itemId: ItemId, outcome: PromotionOutcome, deps: CommandDeps,
+): PromoteReport {
+  return outcome.kind === 'conflict'
+    ? conflictReport(p, itemId, outcome, deps)
+    : Object.freeze({ kind: 'promoted', itemId, slug: outcome.slug, path: outcome.path, text: outcome.text });
+}
+
+function promote(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<PromoteReport> {
+  const recovered: ShellResult<RecoveryOutcome> = recoverPromotion(p, itemId, deps);
+  if (!recovered.ok) return recovered;
+  if (recovered.value.kind !== 'none') return ok(promoteReport(p, itemId, recovered.value, deps));
+  const promoted = promoteItem(p, itemId, deps);
+  return promoted.ok ? ok(promoteReport(p, itemId, promoted.value, deps)) : promoted;
+}
+
+/**
+ * Promote an active item to a skill, on the word of the user. It first finishes the recorded promotion of the item,
+ * if there is one; a recorded promotion that cannot finish is a conflict in the report, and a recorded folder
+ * that is gone is dropped (see `conflictReport`). Only an item with no recorded promotion starts a new one. The
+ * report carries the full skill text. Nothing is staged in git.
+ */
+export const promoteCommand: CommandDescriptor<ItemCommandArgs, PromoteReport> = Object.freeze({
+  name: 'promote',
+  parse: parseItemArgs,
+  run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<PromoteReport> =>
+    promote(p, args.itemId, depsOf(options)),
+});
+
 export const commands = Object.freeze({
   status: statusCommand, show: showCommand, purge: purgeCommand,
   pin: pinCommand, unpin: unpinCommand, retire: retireCommand, accept: acceptCommand, restore: restoreCommand,
+  promote: promoteCommand,
 });
