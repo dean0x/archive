@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES, ok } from '@internal/contract';
@@ -13,6 +12,7 @@ import {
 import type { ChainPart } from './fsguard.js';
 import { GIT_TIMEOUT_MS } from './git.js';
 import type { GitPort } from './git.js';
+import { randomSuffix } from './guarded-file.js';
 import { withStore } from './purge.js';
 import type { PurgeEnv } from './purge-tx.js';
 import { damaged, flag, int, optionalText, text } from './rows.js';
@@ -126,8 +126,6 @@ function recheck(p: ProjectRef, root: string, env: GitEnv, expected: Seen): Insp
   if ('reason' in now) return now;
   return sameSeen(expected, now.seen) ? now : { reason: 'changed' };
 }
-
-const randomSuffix = (): string => randomBytes(8).toString('hex');
 
 /**
  * Write the config through a new temporary file in the same folder, then put it in place: a rename over the file

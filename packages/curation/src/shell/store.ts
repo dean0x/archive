@@ -345,8 +345,22 @@ function parseIndexItem(row: Row): IndexItem | undefined {
   return Object.freeze({ id: id.value, type, title, line, pinned, lastUsedAtMs, activeSinceMs });
 }
 
+/** The active items, ranked, with the fields of one index line. The caller holds the read transaction. */
+export function readActiveItems(tx: ReadTx): ShellResult<readonly IndexItem[]> {
+  const items: IndexItem[] = [];
+  for (const row of tx.all(`SELECT id, type, title, line, pinned, last_used_ms, active_since_ms FROM items
+    WHERE state = 'active'
+    ORDER BY pinned DESC, CASE type WHEN 'decision' THEN 0 WHEN 'pitfall' THEN 1 ELSE 2 END,
+      coalesce(last_used_ms, active_since_ms, created_ms) DESC, id LIMIT ?`, MAX_ACTIVE)) {
+    const item = parseIndexItem(row);
+    if (item === undefined) return damaged();
+    items.push(item);
+  }
+  return ok(Object.freeze(items));
+}
+
 /**
- * The narrow read of the hook loader: active items only, ranked, with the fields of one index line.
+ * The narrow read of an index: active items only, ranked, with the fields of one index line.
  * It requires the identity of this project, an enabled store and no pending purge, in the same read
  * transaction as the query. Any refusal returns no item.
  */
@@ -356,16 +370,7 @@ export function readActiveIndex(store: Store, deadline: StoreDeadline): ShellRes
     if (!identity.ok) return identity;
     if (!identity.value.enabled) return err('NOT_ACTIVE');
     if (hasPendingPurge(tx)) return curationErr('CURATION_PURGE_PENDING');
-    const items: IndexItem[] = [];
-    for (const row of tx.all(`SELECT id, type, title, line, pinned, last_used_ms, active_since_ms FROM items
-      WHERE state = 'active'
-      ORDER BY pinned DESC, CASE type WHEN 'decision' THEN 0 WHEN 'pitfall' THEN 1 ELSE 2 END,
-        coalesce(last_used_ms, active_since_ms, created_ms) DESC, id LIMIT ?`, MAX_ACTIVE)) {
-      const item = parseIndexItem(row);
-      if (item === undefined) return damaged();
-      items.push(item);
-    }
-    return ok(Object.freeze(items));
+    return readActiveItems(tx);
   });
 }
 
