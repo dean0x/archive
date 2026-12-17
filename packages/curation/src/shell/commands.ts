@@ -5,7 +5,8 @@ import {
   buildShow, buildStatus, citationOf, goneSource, notInstalled, summarizePending, viewSource,
 } from '../core/report.js';
 import type {
-  CitationView, ForgetResume, ItemCitation, Listing, PurgeCommandReport, ShowReport, StatusReport,
+  CitationView, ForgetResume, ItemCitation, Listing, MutationName, MutationReport, PurgeCommandReport, ShowReport,
+  StatusReport,
 } from '../core/report.js';
 import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
@@ -18,8 +19,8 @@ import type { FinishArchive } from './purge.js';
 import { purgeItems, readPendingRows } from './purge-tx.js';
 import type { PendingRow } from './purge-tx.js';
 import {
-  countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked, readReviewChanges,
-  readStateCounts,
+  applyUserMutation, countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked,
+  readReviewChanges, readStateCounts,
 } from './store.js';
 import type { StoredItem } from './store.js';
 
@@ -28,7 +29,7 @@ import type { StoredItem } from './store.js';
  * at the boundary and a run function that returns a result with a plain data report. The module registers
  * no route, no registry entry and no hook: the CLI composes these descriptors.
  */
-export type CommandName = 'status' | 'show' | 'purge';
+export type CommandName = 'status' | 'show' | 'purge' | MutationName;
 
 /** The archive reads that the commands use. The default is the bound public export. */
 export type CommandArchive = FinishArchive;
@@ -230,4 +231,48 @@ export const purgeCommand: CommandDescriptor<ItemCommandArgs, PurgeCommandReport
   },
 });
 
-export const commands = Object.freeze({ status: statusCommand, show: showCommand, purge: purgeCommand });
+function mutateItem(
+  store: Store, mutation: MutationName, itemId: ItemId, deps: CommandDeps, deadline: StoreDeadline,
+): ShellResult<MutationReport> {
+  const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
+  if (!state.ok) return state;
+  const outcome = applyUserMutation(store, { mutation, itemId, nowMs: deps.now(), generation: state.value.generation }, deadline);
+  if (!outcome.ok) return outcome;
+  const { item, changed, revision } = outcome.value;
+  return ok(Object.freeze({ itemId, mutation, state: item.state, pinned: item.pinned, changed, revision }));
+}
+
+/**
+ * One command that changes one item through the common planner: one writer transaction, one text-free
+ * operation row, and one revision step. A mutation that finds the item already in the asked state writes
+ * nothing. An unknown item is `NOT_FOUND`, a state that the rules do not allow is `CURATION_TRANSITION`, and a
+ * disabled identity is `NOT_ACTIVE`: each changes nothing.
+ */
+function mutationCommand(name: MutationName): CommandDescriptor<ItemCommandArgs, MutationReport> {
+  return Object.freeze({
+    name,
+    parse: parseItemArgs,
+    run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<MutationReport> => {
+      const deps = depsOf(options);
+      return withStore(p, deps, (store, deadline) => mutateItem(store, name, args.itemId, deps, deadline));
+    },
+  });
+}
+
+/** Pin an item, so the curator cannot change it. A retired or promoted item cannot be pinned. */
+export const pinCommand = mutationCommand('pin');
+export const unpinCommand = mutationCommand('unpin');
+/** Retire an item on the word of the user. */
+export const retireCommand = mutationCommand('retire');
+/** Make a candidate active, as the user's explicit acceptance. */
+export const acceptCommand = mutationCommand('accept');
+/**
+ * Bring an item back. A retired or deprecated item becomes active again. A live item goes back to its last history
+ * version. An item that only exists as a graveyard copy returns from its newest copy, with its source links.
+ */
+export const restoreCommand = mutationCommand('restore');
+
+export const commands = Object.freeze({
+  status: statusCommand, show: showCommand, purge: purgeCommand,
+  pin: pinCommand, unpin: unpinCommand, retire: retireCommand, accept: acceptCommand, restore: restoreCommand,
+});

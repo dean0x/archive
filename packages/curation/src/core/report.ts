@@ -286,6 +286,28 @@ export function formatShow(report: ShowReport): string {
   return lines.join('\n');
 }
 
+// ---- item mutations ----
+
+/** The commands that change one item through the common planner. A promotion has its own report. */
+export type MutationName = 'pin' | 'unpin' | 'retire' | 'accept' | 'restore';
+
+/** What a mutation did. It holds ids, states and counters only: no item text. */
+export interface MutationReport {
+  readonly itemId: string;
+  readonly mutation: MutationName;
+  readonly state: ItemState;
+  readonly pinned: boolean;
+  /** False when the item already was in the asked state: nothing was written and no operation was recorded. */
+  readonly changed: boolean;
+  readonly revision: number;
+}
+
+/** The terminal text of a mutation report. */
+export function formatMutation(report: MutationReport): string {
+  const line = `${report.mutation} ${report.itemId}: ${report.state}${report.pinned ? ', pinned' : ''}`;
+  return report.changed ? line : `${line} (no change)`;
+}
+
 // ---- purge ----
 
 /** What the purge removed. A promoted item leaves a notice and never its skill file. */

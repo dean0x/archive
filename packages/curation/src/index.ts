@@ -2,12 +2,14 @@ export type { ArchivePort } from './shell/ports.js';
 export { createForgetParticipant, forgetParticipant } from './shell/purge.js';
 export type { ChildControl, ForgetOptions } from './shell/purge.js';
 export type { StagePort, StageText } from './shell/ports.js';
-export { commands, purgeCommand, showCommand, statusCommand } from './shell/commands.js';
+export {
+  acceptCommand, commands, pinCommand, purgeCommand, restoreCommand, retireCommand, showCommand, statusCommand, unpinCommand,
+} from './shell/commands.js';
 export type {
   CommandArchive, CommandDescriptor, CommandName, CommandOptions, ItemCommandArgs, NoArgs,
 } from './shell/commands.js';
-export { formatPurge, formatShow, formatStatus } from './core/report.js';
+export { formatMutation, formatPurge, formatShow, formatStatus } from './core/report.js';
 export type {
-  CitationView, ForgetResume, InstalledStatus, ItemView, ParkedView, PendingForgets, PurgeCommandReport,
-  PurgeRemoved, ShowReport, SourceView, StatusReport,
+  CitationView, ForgetResume, InstalledStatus, ItemView, MutationName, MutationReport, ParkedView, PendingForgets,
+  PurgeCommandReport, PurgeRemoved, ShowReport, SourceView, StatusReport,
 } from './core/report.js';

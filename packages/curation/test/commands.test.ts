@@ -5,8 +5,8 @@ import { err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it } from 'vitest';
 import * as index from '../src/index.js';
-import { formatPurge, formatShow, formatStatus } from '../src/core/report.js';
-import type { PurgeCommandReport, ShowReport } from '../src/core/report.js';
+import { formatMutation, formatPurge, formatShow, formatStatus } from '../src/core/report.js';
+import type { MutationReport, PurgeCommandReport, ShowReport } from '../src/core/report.js';
 import type { ShellResult } from '../src/core/errors.js';
 import type { RuleItem } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
@@ -572,15 +572,176 @@ describe('the purge command', () => {
   });
 });
 
+// ---- item mutations ----
+
+type MutationName = 'pin' | 'unpin' | 'retire' | 'accept' | 'restore';
+
+function runMutation(env: Env, name: MutationName, id: string, over: CommandOptions = {}): ShellResult<MutationReport> {
+  const descriptor = commands[name];
+  const args = descriptor.parse([id]);
+  return args.ok ? descriptor.run(env.project, args.value, { ...options, ...over }) : args;
+}
+
+function itemRow(env: Env, slug: string): Record<string, unknown> | undefined {
+  return rows(env, `SELECT state, pinned, title, revision FROM items WHERE id = '${itemId(slug)}'`)[0];
+}
+
+function opRows(env: Env): readonly Record<string, unknown>[] {
+  return rows(env, 'SELECT op, item_id, from_state, to_state FROM ops ORDER BY id');
+}
+
+describe('the item mutation commands', () => {
+  const FROM_TO = { from: 'active', to: 'active' } as const;
+  // TP-112
+  it.each([
+    { name: 'pin', slug: 'alpha', arrange: {}, expected: { state: 'active', pinned: true }, ...FROM_TO },
+    { name: 'unpin', slug: 'alpha', arrange: { pinned: true }, expected: { state: 'active', pinned: false }, ...FROM_TO },
+    { name: 'retire', slug: 'alpha', arrange: {}, expected: { state: 'retired', pinned: false }, from: 'active', to: 'retired' },
+    {
+      name: 'accept', slug: 'alpha', arrange: { state: 'candidate', activeSinceMs: null }, expected: { state: 'active', pinned: false },
+      from: 'candidate', to: 'active',
+    },
+    { name: 'restore', slug: 'alpha', arrange: { state: 'retired' }, expected: { state: 'active', pinned: false }, from: 'retired', to: 'active' },
+  ] as const)('$name commits one transaction and one text-free operation row', ({ name, slug, arrange, expected, from, to }) => {
+    const env = setup();
+    commit(env, { items: [put(slug, 'lesson', [1], arrange as Partial<RuleItem>), put('other', 'lesson', [2])] });
+    const revision = revisionOf(env);
+
+    const report = good(runMutation(env, name, itemId(slug)));
+
+    expect(report).toEqual({ itemId: itemId(slug), mutation: name, ...expected, changed: true, revision: revision + 1 });
+    expect(itemRow(env, slug)).toMatchObject({ state: expected.state, pinned: expected.pinned ? 1 : 0 });
+    expect(revisionOf(env)).toBe(revision + 1);
+    expect(opRows(env)).toEqual([{ op: name, item_id: itemId(slug), from_state: from, to_state: to }]);
+    expect(itemRow(env, 'other')).toMatchObject({ state: 'active', pinned: 0 });
+    const printed = `${JSON.stringify(report)}\n${formatMutation(report)}\n${JSON.stringify(rows(env, 'SELECT * FROM ops'))}`;
+    expect(printed).not.toContain(MARKER);
+  });
+
+  it('changes nothing and records no operation when a pin already holds or an unpin has nothing to do', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1], { pinned: true }), put('beta', 'lesson', [2])] });
+    const revision = revisionOf(env);
+    const before = readFileSync(env.dbPath);
+
+    expect(good(runMutation(env, 'pin', itemId('alpha')))).toMatchObject({ changed: false, revision });
+    expect(good(runMutation(env, 'unpin', itemId('beta')))).toMatchObject({ changed: false, revision });
+
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+    expect(opRows(env)).toEqual([]);
+    expect(formatMutation(good(runMutation(env, 'pin', itemId('alpha'))))).toContain('no change');
+  });
+
+  // TP-113
+  it('restores the last history version of an item that a patch changed, and keeps the patched text as a version', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    const patched = { ...ruleItem('alpha', 'lesson', [1]).fields, title: `Patched ${MARKER}`, body: 'Patched body' };
+    commit(env, { nowMs: T0 + 20, items: [{ kind: 'put', item: { ...ruleItem('alpha', 'lesson', [1]), fields: patched } }] });
+    expect(itemRow(env, 'alpha')).toMatchObject({ title: `Patched ${MARKER}` });
+
+    const report = good(runMutation(env, 'restore', itemId('alpha')));
+
+    expect(report).toMatchObject({ mutation: 'restore', state: 'active', changed: true });
+    expect(itemRow(env, 'alpha')).toMatchObject({ title: `Title ${MARKER}`, state: 'active' });
+    expect(rows(env, `SELECT version, title FROM history WHERE item_id = '${itemId('alpha')}' ORDER BY version`))
+      .toEqual([{ version: 1, title: `Title ${MARKER}` }, { version: 2, title: `Patched ${MARKER}` }]);
+    expect(opRows(env)).toEqual([{ op: 'restore', item_id: itemId('alpha'), from_state: 'active', to_state: 'active' }]);
+  });
+
+  // TP-113
+  it('restores a buried item from its graveyard copy with its source links, and removes the copy', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'decision', [1, 2])] });
+    commit(env, { items: [{ kind: 'bury', itemId: itemId('alpha'), reason: 'superseded' }] });
+    expect(count(env, 'items')).toBe(0);
+    expect(count(env, 'graveyard')).toBe(1);
+
+    const report = good(runMutation(env, 'restore', itemId('alpha')));
+
+    expect(report).toMatchObject({ itemId: itemId('alpha'), mutation: 'restore', state: 'active', pinned: false, changed: true });
+    expect(itemRow(env, 'alpha')).toMatchObject({ state: 'active', title: `Title ${MARKER}` });
+    expect(rows(env, `SELECT session_id FROM item_sources WHERE item_id = '${itemId('alpha')}' ORDER BY session_id`))
+      .toEqual([{ session_id: sid(1) }, { session_id: sid(2) }]);
+    expect(count(env, 'graveyard')).toBe(0);
+    expect(count(env, 'graveyard_sources')).toBe(0);
+    expect(opRows(env)).toEqual([{ op: 'restore', item_id: itemId('alpha'), from_state: null, to_state: 'active' }]);
+  });
+
+  it('refuses a graveyard restore at the active cap, without eviction and without a change', () => {
+    const env = setup();
+    const full = Array.from({ length: 10 }, (_, index) => put(`fill-${String.fromCharCode(97 + index)}`, 'decision', [1]));
+    commit(env, { items: [put('alpha', 'decision', [1])] });
+    commit(env, { items: [{ kind: 'bury', itemId: itemId('alpha'), reason: 'superseded' }] });
+    commit(env, { items: full });
+    const before = readFileSync(env.dbPath);
+
+    expect(runMutation(env, 'restore', itemId('alpha'))).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
+
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+  });
+
+  // TP-114
+  it.each(['pin', 'unpin', 'retire', 'accept', 'restore'] as const)('%s refuses an unknown item id and changes nothing', name => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    const before = readFileSync(env.dbPath);
+
+    expect(runMutation(env, name, itemId('missing'))).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+  });
+
+  it.each([
+    { name: 'accept', arrange: {}, code: 'CURATION_TRANSITION' },
+    { name: 'restore', arrange: { state: 'promoted' }, code: 'CURATION_TRANSITION' },
+    { name: 'restore', arrange: {}, code: 'CURATION_TRANSITION' },
+    { name: 'pin', arrange: { state: 'retired' }, code: 'CURATION_TRANSITION' },
+    { name: 'retire', arrange: { state: 'promoted' }, code: 'CURATION_TRANSITION' },
+  ] as const)('$name refuses an item that the state does not allow ($code) and changes nothing', ({ name, arrange, code }) => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1], arrange as Partial<RuleItem>)] });
+    const before = readFileSync(env.dbPath);
+
+    expect(runMutation(env, name, itemId('alpha'))).toMatchObject({ ok: false, error: { code } });
+
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+  });
+
+  it('refuses a disabled identity and changes nothing', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    raw(env, db => { db.exec('UPDATE identity SET enabled = 0'); });
+    const before = readFileSync(env.dbPath);
+
+    expect(runMutation(env, 'pin', itemId('alpha'))).toMatchObject({ ok: false, error: { code: 'NOT_ACTIVE' } });
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+  });
+
+  it('refuses a malformed id, a wrong argument count and an absent store, and echoes no argument', () => {
+    const empty = createTestProject();
+    const malformed = commands.pin.parse([`Not An Id ${MARKER}`]);
+
+    expect(malformed).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(JSON.stringify(malformed)).not.toContain(MARKER);
+    for (const name of ['pin', 'unpin', 'retire', 'accept', 'restore'] as const) {
+      expect(commands[name].parse([])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+      expect(commands[name].parse([itemId('a'), itemId('b')])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    }
+    expect(runMutation({ ...setup(), project: empty.project }, 'pin', itemId('alpha'))).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+  });
+});
+
 // ---- the library surface ----
 
 describe('the package exports', () => {
   it('exports the command descriptors and their report text as a library, and no purge participant', () => {
     expect(Object.keys(index).sort()).toEqual([
-      'commands', 'createForgetParticipant', 'forgetParticipant', 'formatPurge', 'formatShow', 'formatStatus',
-      'purgeCommand', 'showCommand', 'statusCommand',
+      'acceptCommand', 'commands', 'createForgetParticipant', 'forgetParticipant', 'formatMutation', 'formatPurge',
+      'formatShow', 'formatStatus', 'pinCommand', 'purgeCommand', 'restoreCommand', 'retireCommand', 'showCommand',
+      'statusCommand', 'unpinCommand',
     ]);
-    expect(Object.keys(index.commands).sort()).toEqual(['purge', 'show', 'status']);
+    expect(Object.keys(index.commands).sort()).toEqual(['accept', 'pin', 'purge', 'restore', 'retire', 'show', 'status', 'unpin']);
     for (const [name, descriptor] of Object.entries(index.commands)) {
       expect(descriptor.name).toBe(name);
       expect(Object.keys(descriptor).sort()).toEqual(['name', 'parse', 'run']);

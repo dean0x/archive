@@ -10,7 +10,7 @@ import {
 } from '../core/rules.js';
 import type { ItemCounts, ItemSource, ItemState, RuleItem } from '../core/rules.js';
 import { ITEM_TYPES, MAX_DELTA_CITATIONS, parseItemId } from '../core/schema.js';
-import type { ItemId, ItemType } from '../core/schema.js';
+import type { ItemFields, ItemId, ItemType } from '../core/schema.js';
 import { STORE_FILE, withTx } from './db.js';
 import { inspectLeaf } from './fsguard.js';
 import { damaged, flag, int, optionalInt, optionalText, text } from './rows.js';
@@ -924,13 +924,106 @@ function ruleItemOf(item: RuleItem): RuleItem {
   return { id, state, fields, pinned, createdAtMs, activeSinceMs, sources };
 }
 
-function changeFor(item: StoredItem, request: UserMutationRequest, counts: ItemCounts): ShellResult<RuleItem> {
+function fieldsOf(row: Row): ShellResult<ItemFields> {
+  const type = ITEM_TYPES.find(known => known === row.type);
+  const title = text(row, 'title');
+  const line = text(row, 'line');
+  const body = text(row, 'body');
+  const why = text(row, 'why');
+  if (type === undefined || title === undefined || line === undefined || body === undefined || why === undefined) {
+    return damaged();
+  }
+  return ok(Object.freeze({ type, title, line, body, why }));
+}
+
+function sameFields(a: ItemFields, b: ItemFields): boolean {
+  return a.type === b.type && a.title === b.title && a.line === b.line && a.body === b.body && a.why === b.why;
+}
+
+/** The fields that the last change of an item replaced: its newest history version. */
+function lastHistoryFields(tx: ReadTx, itemId: ItemId): ShellResult<ItemFields | undefined> {
+  const row = tx.get('SELECT type, title, line, body, why FROM history WHERE item_id = ? ORDER BY version DESC LIMIT 1', itemId);
+  return row === undefined ? ok(undefined) : fieldsOf(row);
+}
+
+/**
+ * A restore of a live item. A retired or deprecated item becomes active again. A candidate or an active item has
+ * nothing to reactivate, so the restore puts back its last history version; the text that it replaces becomes
+ * the newest history version, so a second restore undoes the first. An item with no history refuses.
+ */
+function restoreLive(tx: ReadTx, item: StoredItem, counts: ItemCounts, nowMs: number): ShellResult<RuleItem> {
+  if (item.state !== 'candidate' && item.state !== 'active') return applyUserAction(item, 'restore', counts, nowMs);
+  const fields = lastHistoryFields(tx, item.id);
+  if (!fields.ok) return fields;
+  return fields.value === undefined ? curationErr('CURATION_TRANSITION') : ok({ ...item, fields: fields.value });
+}
+
+function changeFor(tx: ReadTx, item: StoredItem, request: UserMutationRequest, counts: ItemCounts): ShellResult<RuleItem> {
   const { mutation, nowMs } = request;
   if (mutation === 'pin' || mutation === 'unpin') {
     if (item.state === 'retired' || item.state === 'promoted') return curationErr('CURATION_TRANSITION');
     return ok({ ...item, pinned: mutation === 'pin' });
   }
-  return applyUserAction(item, mutation, counts, nowMs);
+  return mutation === 'restore' ? restoreLive(tx, item, counts, nowMs) : applyUserAction(item, mutation, counts, nowMs);
+}
+
+/** A buried item: the fields of its newest graveyard copy and the source links that the copy kept. */
+interface Buried {
+  readonly graveId: number;
+  readonly fields: ItemFields;
+  readonly sources: readonly ItemSource[];
+  readonly evidence: readonly Citation[];
+}
+
+function newestGrave(tx: ReadTx, itemId: ItemId): ShellResult<Buried | undefined> {
+  const row = tx.get(`SELECT id, type, title, line, body, why FROM graveyard WHERE item_id = ?
+    ORDER BY removed_ms DESC, id DESC LIMIT 1`, itemId);
+  if (row === undefined) return ok(undefined);
+  const graveId = int(row, 'id');
+  const fields = fieldsOf(row);
+  if (graveId === undefined) return damaged();
+  if (!fields.ok) return fields;
+  const links = tx.all('SELECT session_id, seq, gone FROM graveyard_sources WHERE graveyard_id = ? ORDER BY session_id, seq LIMIT ?',
+    graveId, MAX_DELTA_CITATIONS + 1);
+  if (links.length > MAX_DELTA_CITATIONS) return curationErr('CURATION_LIMIT');
+  const gone = new Map<SessionId, boolean>();
+  const evidence: Citation[] = [];
+  for (const link of links) {
+    const sessionId = sessionOf(link.session_id);
+    const seq = int(link, 'seq');
+    const flagged = flag(link, 'gone');
+    if (sessionId === undefined || seq === undefined || flagged === undefined) return damaged();
+    gone.set(sessionId, (gone.get(sessionId) ?? false) || flagged);
+    evidence.push({ sessionId, seq });
+  }
+  const sources = [...gone].map(([sessionId, isGone]) => ({ sessionId, gone: isGone }));
+  return ok({ graveId, fields: fields.value, sources, evidence });
+}
+
+/**
+ * A restore of an item that has no live row: it comes back from its newest graveyard copy as an active, unpinned
+ * item with its source links, under the same caps as any activation. The copy is removed in the same transaction.
+ * An id with no graveyard copy is unknown.
+ */
+function restoreBuried(
+  tx: WriteTx, identity: StoreIdentity, request: UserMutationRequest, counts: ItemCounts,
+): ShellResult<MutationOutcome> {
+  const grave = newestGrave(tx, request.itemId);
+  if (!grave.ok) return grave;
+  if (grave.value === undefined) return err('NOT_FOUND');
+  const { graveId, fields, sources, evidence } = grave.value;
+  const buried: RuleItem = {
+    id: request.itemId, state: 'retired', fields, pinned: false, createdAtMs: request.nowMs, activeSinceMs: null, sources,
+  };
+  const restored = applyUserAction(buried, 'restore', counts, request.nowMs);
+  if (!restored.ok) return restored;
+  const planned = applyPlan(tx, identity, {
+    nowMs: request.nowMs, guard: { generation: request.generation }, items: [{ kind: 'put', item: restored.value, evidence }],
+    ops: [{ op: request.mutation, itemId: request.itemId, toState: restored.value.state }],
+  });
+  if (!planned.ok) return planned;
+  tx.run('DELETE FROM graveyard WHERE id = ?', graveId);
+  return ok({ item: restored.value, changed: true, revision: planned.value.revision });
 }
 
 /**
@@ -944,21 +1037,23 @@ export function userMutationIn(
   const loaded = loadItems(tx, 'i.id = ?', [request.itemId]);
   if (!loaded.ok) return loaded;
   const current = loaded.value[0];
-  if (current === undefined) return err('NOT_FOUND');
-  if (request.expectedRevision !== undefined && current.revision !== request.expectedRevision) return stale();
   const counts = readCounts(tx);
   if (!counts.ok) return counts;
-  const changed = changeFor(current, request, counts.value);
+  if (current === undefined) {
+    return request.mutation === 'restore' ? restoreBuried(tx, identity, request, counts.value) : err('NOT_FOUND');
+  }
+  if (request.expectedRevision !== undefined && current.revision !== request.expectedRevision) return stale();
+  const changed = changeFor(tx, current, request, counts.value);
   if (!changed.ok) return changed;
-  const next = ok(ruleItemOf(changed.value));
-  if (next.value.state === current.state && next.value.pinned === current.pinned) {
-    return ok({ item: next.value, changed: false, revision: identity.revision });
+  const next = ruleItemOf(changed.value);
+  if (next.state === current.state && next.pinned === current.pinned && sameFields(next.fields, current.fields)) {
+    return ok({ item: next, changed: false, revision: identity.revision });
   }
   const planned = applyPlan(tx, identity, {
-    nowMs: request.nowMs, guard: { generation: request.generation }, items: [{ kind: 'put', item: next.value }],
-    ops: [{ op: request.mutation, itemId: current.id, fromState: current.state, toState: next.value.state }],
+    nowMs: request.nowMs, guard: { generation: request.generation }, items: [{ kind: 'put', item: next }],
+    ops: [{ op: request.mutation, itemId: current.id, fromState: current.state, toState: next.state }],
   });
-  return planned.ok ? ok({ item: next.value, changed: true, revision: planned.value.revision }) : planned;
+  return planned.ok ? ok({ item: next, changed: true, revision: planned.value.revision }) : planned;
 }
 
 /**
