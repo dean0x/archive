@@ -37,7 +37,8 @@ it('keeps package imports in their allowed direction and uses public entry point
   const forbidden: string[] = [];
   const archiveSources = join(packages, NAMES.archiveDir, 'src');
   const sqliteWrapper = join(archiveSources, 'sqlite');
-  const sqliteClients = new Set(['lock.ts', 'index.ts', 'recall.ts'].map(file => join(archiveSources, file)));
+  // The lock and the index database opener are the only files that use the wrapper.
+  const sqliteClients = new Set(['lock.ts', join('index', 'db.ts')].map(file => join(archiveSources, file)));
   for (const [name, allowed] of Object.entries(dependencies)) {
     const folder = join(packages, name);
     if (name === NAMES.curationDir && !existsSync(folder)) continue;

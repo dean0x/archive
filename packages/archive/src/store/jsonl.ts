@@ -68,18 +68,22 @@ export function scanJsonl<T>(p: ProjectRef, relPath: string, parse: Parser<T>, v
   return withPrivateHandle(join(p.root, relPath), 'read', (fd, stat) => scan(fd, stat.size, parse, visit));
 }
 
+/** Scan the events file at a path from paths.ts, from seq 1. A gap or a repeat in the seqs gives `IO_ERROR`. */
+export function scanEventsFile(p: ProjectRef, relPath: string, visit: Visitor<ArchiveEvent>): Result<void> {
+  let expected = 1;
+  return scanJsonl(p, relPath, parseEvent, event => {
+    if (event.seq !== expected) return err('IO_ERROR');
+    expected += 1;
+    return visit(event);
+  });
+}
+
 /** Scan physical events. The caller applies the header's visibility limit. */
 export function scanEvents(
   p: ProjectRef, id: unknown, year: number, month: number, visit: Visitor<ArchiveEvent>,
 ): Result<void> {
   const paths = sessionPaths(id, year, month);
-  if (!paths.ok) return paths;
-  let expected = 1;
-  return scanJsonl(p, paths.value.events, parseEvent, event => {
-    if (event.seq !== expected) return err('IO_ERROR');
-    expected += 1;
-    return visit(event);
-  });
+  return paths.ok ? scanEventsFile(p, paths.value.events, visit) : paths;
 }
 
 const MAX_TAIL_BYTES = 64 * 1024 * 1024;

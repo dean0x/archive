@@ -27,6 +27,8 @@ export interface RepairResult {
   /** False if the hold deadline stopped repair. Call it again. */
   readonly complete: boolean;
   readonly indexError: ErrorCode | null;
+  /** True if the index needs a new generation, built outside the main lock (`replaceIndex`). */
+  readonly rebuild: boolean;
 }
 
 export interface StagingCleanup {
@@ -163,11 +165,15 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
   if (!temps.ok) return temps;
 
   let complete = true;
+  let rebuild = false;
   let indexError: ErrorCode | null = null;
   if (dead.size > 0) {
     const removed = runIndexer(() => indexer.removeSessions(p, [...dead] as SessionId[], deadline));
     if (!removed.ok) indexError = removed.error.code;
-    else if (!removed.value.complete) complete = false;
+    else {
+      complete = removed.value.complete;
+      rebuild = removed.value.rebuild === true;
+    }
   }
 
   const scanned = scanAllHeaders(p);
@@ -188,12 +194,14 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
 
   const headers = repairHeaders(p, live, published, deadline, progress);
   if (!headers.ok) return headers;
-  const index: IndexCatchUp = indexError === null
+  // A replacement index catches up by its own build, so rows that a rebuild will drop are not worth the time.
+  const index: IndexCatchUp = indexError === null && !rebuild
     ? catchUpIndex(p, headers.value.current, deadline, indexer)
-    : { complete: true, indexError };
+    : { complete: true, indexError, rebuild };
   return ok({
     purged: purge.value.purged, repaired: headers.value.repaired, damaged: purge.value.untrusted + headers.value.damaged,
     complete: complete && headers.value.complete && index.complete, indexError: index.indexError,
+    rebuild: index.rebuild,
   });
 }
 
@@ -249,18 +257,22 @@ function repairHeaders(
   return ok({ current, repaired, damaged, complete: repairing });
 }
 
-type IndexCatchUp = { readonly complete: boolean; readonly indexError: ErrorCode | null };
+type IndexCatchUp = { readonly complete: boolean; readonly indexError: ErrorCode | null; readonly rebuild: boolean };
 
-/** Step 7 for every header with events. It stops at the deadline, at an index run that is not done, or at a failure. */
+/**
+ * Step 7 for every header with events. It stops at the deadline, at an index run that is not done, at a failure, or
+ * at an index that asks for a new generation.
+ */
 function catchUpIndex(p: ProjectRef, headers: readonly SessionHeader[], deadline: Deadline, indexer: Indexer): IndexCatchUp {
   for (const header of headers) {
     if (header.event_count === 0) continue;
-    if (!timeLeft(deadline).ok) return { complete: false, indexError: null };
+    if (!timeLeft(deadline).ok) return { complete: false, indexError: null, rebuild: false };
     const indexed = runIndexer(() => indexer.indexSession(p, header, deadline));
-    if (!indexed.ok) return { complete: true, indexError: indexed.error.code };
-    if (!indexed.value.complete) return { complete: false, indexError: null };
+    if (!indexed.ok) return { complete: true, indexError: indexed.error.code, rebuild: false };
+    if (indexed.value.rebuild === true) return { complete: true, indexError: null, rebuild: true };
+    if (!indexed.value.complete) return { complete: false, indexError: null, rebuild: false };
   }
-  return { complete: true, indexError: null };
+  return { complete: true, indexError: null, rebuild: false };
 }
 
 /**
@@ -282,7 +294,8 @@ function isStale(name: string, currentGeneration: number): boolean {
   return generation.ok && generation.value !== currentGeneration;
 }
 
-function cleanLocked(p: ProjectRef): Result<StagingCleanup> {
+/** The cleanup itself, for a caller that holds `maint.db`. */
+export function removeStaleIndexFiles(p: ProjectRef): Result<StagingCleanup> {
   const state = readState(p);
   if (!state.ok) return state.error.code === 'NOT_FOUND' ? ok({ removed: 0, untrusted: 0, busy: false }) : state;
   const names = listArchive(p);
@@ -305,7 +318,7 @@ function cleanLocked(p: ProjectRef): Result<StagingCleanup> {
  * live maintenance run owns a file that it deletes. No pid decides. The journal of the current index stays.
  */
 export function cleanStaging(p: ProjectRef): Result<StagingCleanup> {
-  const run = withMaintLock(p, () => cleanLocked(p));
+  const run = withMaintLock(p, () => removeStaleIndexFiles(p));
   if (run.ok) return run;
   return run.error.code === 'LOCK_BUSY' ? ok({ removed: 0, untrusted: 0, busy: true }) : run;
 }

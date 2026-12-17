@@ -30,12 +30,22 @@ export type WriteStep = (typeof WRITE_STEPS)[number];
 export const PAUSE_POINTS = ['generation-raised', 'published'] as const;
 export type PausePoint = (typeof PAUSE_POINTS)[number];
 
-/** Step 7. The index owner (plan step 20) supplies it. It reads the record, never the batch. */
+/**
+ * What one index call did. `complete` is false when the deadline stopped it. `rebuild` asks for a new index
+ * generation, built outside the main lock: the file cannot be changed in place (another schema version, or rows of a
+ * forgotten session).
+ */
+export interface IndexStep {
+  readonly complete: boolean;
+  readonly rebuild?: boolean;
+}
+
+/** Step 7. The index (`index/writer.ts`) supplies it. It reads the record, never the batch. */
 export interface Indexer {
   /** Index the visible range of one session above its watermark, in transactions of at most 1,000 rows. */
-  indexSession(p: ProjectRef, header: SessionHeader, deadline: Deadline): Result<{ complete: boolean }>;
+  indexSession(p: ProjectRef, header: SessionHeader, deadline: Deadline): Result<IndexStep>;
   /** Remove every row of the listed sessions that still has rows. */
-  removeSessions(p: ProjectRef, sessionIds: readonly SessionId[], deadline: Deadline): Result<{ complete: boolean }>;
+  removeSessions(p: ProjectRef, sessionIds: readonly SessionId[], deadline: Deadline): Result<IndexStep>;
 }
 
 export const NO_INDEXER: Indexer = Object.freeze({
