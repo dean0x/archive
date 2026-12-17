@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 21
+contract_version: 22
 status: ACTIVE (plan approved; PR 1 in review)
 owner: archive module
 readers: curation module
@@ -335,7 +335,7 @@ Redaction runs before any write. Nothing unredacted reaches the `.archive/` fold
 - `forget <session_id>` and the retention pass take the lock (2.5) and use this order:
   1. Append the tombstone and `fsync`.
   2. Delete the session files.
-  3. Remove the session from the index. For `forget` and `redact --rerun`, build a new index generation from the record (5.4, Index generations), publish it, and unlink the old file. For retention, delete the rows in the current generation with `PRAGMA secure_delete=ON`, then FTS5 `optimize`.
+  3. Remove the session from the index. For `forget`, retention and `redact --rerun`, build a new index generation from the record (5.4, Index generations), publish it, and unlink the old file. Rows are never deleted in place: SQLite keeps old copies of moved rows in the free space of live pages.
   4. Remove leftover temp files.
 - At start, the worker deletes any files and index rows of a tombstoned session. So a crash at any step never brings a session back.
 - `forget` of a session that already has a tombstone is not a no-op: it runs steps 2 to 4 again and returns success only after all of them and the cleanup (5.4) are done. So a retry after a crash at any step finishes the delete. Only the tombstone append is skipped.
@@ -497,6 +497,8 @@ Plan lines 374 and 383 use the word "memory" in prose. Line 374 means the two se
 The change log keeps the earlier names in its released lines. They record old text. Do not change them.
 
 ## Change log
+- v22 (2026-12-17): from the fix of an index residue after a retention expiry. What changed:
+  - Retention (7.5 step 3): a retention expiry builds a new index generation from the record, as `forget` does. The in-place delete with `PRAGMA secure_delete=ON` is gone, because SQLite keeps old copies of moved rows in the free space of live pages, and no pragma clears them. Cost: one index build per expiry pass, outside the main lock, with the retry limit of 2.5.
 - v21 (2026-12-16): from the resolve round of the PR 2 review. What changed:
   - Purge (7.5, 9.1): the steps are participants, hook entries, settings restore, then a rename of `.archive/` to a temp name (`NAMES.dataTempPrefix`), a flush, the tree removal with `project.json` last, and the removal of the git anchor.
   - A purge that stopped after the rename is finished by the next `uninstall --purge` with no active project. It takes the install lock, removes this tool's temp folder, then removes the anchor. `doctor` reports such a purge.

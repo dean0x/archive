@@ -5,7 +5,7 @@ import { NAMES, err } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { OTHER_SESSION, SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
+import { OTHER_SESSION, SESSION, fixtureBatch, fixtureEvent, fixtureSource } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { archivePath } from '../src/guards.js';
 import { createIndexer } from '../src/index/writer.js';
@@ -16,7 +16,7 @@ import { findHeader } from '../src/store/headers.js';
 import { pathsForHeader } from '../src/store/paths.js';
 import { readState } from '../src/store/state.js';
 import { readTombstones } from '../src/store/tombstones.js';
-import { writeBatch } from '../src/store/writer.js';
+import { MAX_BATCH_EVENTS, writeBatch } from '../src/store/writer.js';
 
 let p: ProjectRef;
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot())); });
@@ -41,6 +41,18 @@ const aged = (words: readonly string[], ts: string) => words.map(text => ({ text
 function oldAndRecent(): void {
   captureIndexed(p, SESSION, aged(['zebra old one', 'zebra old two'], OLD));
   captureIndexed(p, OTHER_SESSION, aged(['giraffe new one', 'giraffe new two'], RECENT));
+}
+
+/** Capture one session in batches of at most 1,000 events. Each text holds the marker and has a length of 40-400. */
+function captureLarge(id: SessionId, marker: string, count: number, ts: string): void {
+  for (let from = 0; from < count; from += MAX_BATCH_EVENTS) {
+    const to = Math.min(count, from + MAX_BATCH_EVENTS);
+    const events = Array.from({ length: to - from }, (_, i) => {
+      const n = from + i;
+      return { ...fixtureEvent(n, `${marker}${n} ${'x'.repeat(40 + ((n * 37) % 360))}`), ts };
+    });
+    unwrap(writeBatch(p, { ...fixtureBatch(id, from, to), events, source: fixtureSource(to) }, { indexer: createIndexer() }));
+  }
 }
 
 function wordsIn(word: string): string[] {
@@ -90,15 +102,23 @@ describe('with retention_days set', () => {
     expect(state().last_expiry_at).toBe(new Date(NOW).toISOString());
   });
 
-  it('deletes the rows in place: the same generation holds no word of the session and the other session stays', () => {
+  it('builds a new generation: no index file holds a word of the session and the other session stays', () => {
     oldAndRecent();
     const before = state();
     unwrap(expireSessions(p, { now: () => NOW }));
-    expect(state().index_gen).toBe(before.index_gen);
+    expect(state().index_gen).toBe(before.index_gen + 1);
     expect(state().published).toBe(before.published);
     expect(indexedWords('zebra')).toBe(0);
     expect(indexedWords('giraffe')).toBe(2);
     expect(wordsIn('zebra')).toEqual([]);
+  });
+
+  it('leaves no byte of a large expired session in any file, also where its rows moved between pages', () => {
+    captureLarge(SESSION, 'zqxmark', 1_500, OLD);
+    captureLarge(OTHER_SESSION, 'kiwimark', 300, RECENT);
+    expect(unwrap(expireSessions(p, { now: () => NOW }))).toEqual({ outcome: 'done', expired: 1 });
+    expect(wordsIn('zqxmark')).toEqual([]);
+    expect(wordsIn('kiwimark')).toContain(join(archiveDir(), `index-${state().index_gen}.db`));
   });
 
   it('runs at most once a day and then again a day later', () => {
@@ -179,8 +199,9 @@ describe('with retention_days set', () => {
   it('expires the session but reports UNTRUSTED_FILE when an old index generation is not private and stays', () => {
     oldAndRecent();
     const doomed = filesOf(SESSION);
-    // An old generation that still holds the words of the session, and that fails its write guard.
-    const stale = join(archiveDir(), `index-${state().index_gen + 1}.db`);
+    // A stale generation that still holds the words of the session, and that fails its write guard. Its number is not
+    // the next one, because the expiry builds the next generation.
+    const stale = join(archiveDir(), `index-${state().index_gen + 9}.db`);
     copyFileSync(join(archiveDir(), `index-${state().index_gen}.db`), stale);
     chmodSync(stale, 0o644);
 

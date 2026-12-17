@@ -33,7 +33,7 @@ export type PausePoint = (typeof PAUSE_POINTS)[number];
 /**
  * What one index call did. `complete` is false when the deadline stopped it. `rebuild` asks for a new index
  * generation, built outside the main lock: the file cannot be changed in place (another schema version, or rows of a
- * forgotten session).
+ * tombstoned session).
  */
 export interface IndexStep {
   readonly complete: boolean;
