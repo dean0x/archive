@@ -2,6 +2,12 @@ export type { ArchivePort } from './shell/ports.js';
 export { createForgetParticipant, forgetParticipant } from './shell/purge.js';
 export type { ChildControl, ForgetOptions } from './shell/purge.js';
 export type { StagePort, StageText } from './shell/ports.js';
+export { createLifecycle, doctor, install, purgeParticipant, uninstall, validateExecutable } from './shell/lifecycle.js';
+export type { Lifecycle, LifecycleOptions } from './shell/lifecycle.js';
+export { createVersionRunner } from './shell/doctor.js';
+export type { Check, DoctorReport, SwitchState, VersionRunner } from './shell/doctor.js';
+export type { EnvMap } from './shell/install.js';
+export type { InstallRecord } from './core/install.js';
 export {
   acceptCommand, commands, pinCommand, promoteCommand, purgeCommand, restoreCommand, retireCommand, showCommand,
   statusCommand, unpinCommand,

@@ -430,7 +430,7 @@ describe('curation error codes', () => {
 });
 
 describe('the PR 1 boundary: a library with no activation', () => {
-  const REGISTRATION_SLOTS = ['HookHandler', 'Install', 'Uninstall', 'Doctor', 'PurgeParticipant'];
+  const REGISTRATION_SLOTS = ['HookHandler'];
 
   function cliSources(): readonly string[] {
     return sourceFiles(join(PACKAGES, 'cli', 'src'));
@@ -469,18 +469,19 @@ describe('the PR 1 boundary: a library with no activation', () => {
   });
 
   // TP-163
-  it('uses no registration slot of the contract: no hook handler, install, uninstall, doctor or purge participant', () => {
+  it('types the lifecycle with the contract slots but registers no hook handler', () => {
     const named = ALL.flatMap(file => importsOf(join(SRC, file)).filter(ref => ref.spec === CONTRACT_ENTRY).flatMap(ref => ref.names));
     expect(named.filter(name => REGISTRATION_SLOTS.includes(name))).toEqual([]);
-    expect(named).toContain('ForgetParticipant');
+    expect(named).toEqual(expect.arrayContaining(['ForgetParticipant', 'Install', 'Uninstall', 'Doctor', 'PurgeParticipant']));
   });
 
   // TP-163
-  it('exports only the library: the forget participant, the command descriptors and their formatters', () => {
+  it('exports the library: the participants, the lifecycle, the command descriptors and their formatters', () => {
     expect(Object.keys(curation).sort()).toEqual([
-      'acceptCommand', 'commands', 'createForgetParticipant', 'forgetParticipant', 'formatMutation', 'formatPromote',
-      'formatPurge', 'formatShow', 'formatStatus', 'pinCommand', 'promoteCommand', 'purgeCommand', 'restoreCommand',
-      'retireCommand', 'showCommand', 'statusCommand', 'unpinCommand',
+      'acceptCommand', 'commands', 'createForgetParticipant', 'createLifecycle', 'createVersionRunner', 'doctor',
+      'forgetParticipant', 'formatMutation', 'formatPromote', 'formatPurge', 'formatShow', 'formatStatus', 'install',
+      'pinCommand', 'promoteCommand', 'purgeCommand', 'purgeParticipant', 'restoreCommand', 'retireCommand', 'showCommand',
+      'statusCommand', 'uninstall', 'unpinCommand', 'validateExecutable',
     ]);
     expect(Object.keys(curation.commands).sort()).toEqual([
       'accept', 'pin', 'promote', 'purge', 'restore', 'retire', 'show', 'status', 'unpin',

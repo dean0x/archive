@@ -916,11 +916,12 @@ describe('the promote command', () => {
 // ---- the library surface ----
 
 describe('the package exports', () => {
-  it('exports the command descriptors and their report text as a library, and no purge participant', () => {
+  it('exports the command descriptors, their report text and the lifecycle as a library', () => {
     expect(Object.keys(index).sort()).toEqual([
-      'acceptCommand', 'commands', 'createForgetParticipant', 'forgetParticipant', 'formatMutation', 'formatPromote',
-      'formatPurge', 'formatShow', 'formatStatus', 'pinCommand', 'promoteCommand', 'purgeCommand', 'restoreCommand',
-      'retireCommand', 'showCommand', 'statusCommand', 'unpinCommand',
+      'acceptCommand', 'commands', 'createForgetParticipant', 'createLifecycle', 'createVersionRunner', 'doctor',
+      'forgetParticipant', 'formatMutation', 'formatPromote', 'formatPurge', 'formatShow', 'formatStatus', 'install',
+      'pinCommand', 'promoteCommand', 'purgeCommand', 'purgeParticipant', 'restoreCommand', 'retireCommand', 'showCommand',
+      'statusCommand', 'uninstall', 'unpinCommand', 'validateExecutable',
     ]);
     expect(Object.keys(index.commands).sort()).toEqual([
       'accept', 'pin', 'promote', 'purge', 'restore', 'retire', 'show', 'status', 'unpin',

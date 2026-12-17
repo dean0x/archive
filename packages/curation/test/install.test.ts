@@ -27,6 +27,8 @@ import { git } from '../src/shell/git.js';
 import { logCurationError } from '../src/shell/errlog.js';
 import { install, uninstall, validateExecutable } from '../src/shell/install.js';
 import type { InstallDeps } from '../src/shell/install.js';
+import { createLifecycle } from '../src/shell/lifecycle.js';
+import type { Lifecycle, LifecycleOptions } from '../src/shell/lifecycle.js';
 import { archive } from '../src/shell/ports.js';
 import type { StagePort } from '../src/shell/ports.js';
 import { failClosedChildren } from '../src/shell/purge.js';
@@ -1101,5 +1103,72 @@ describe('doctor', () => {
 
       expect(reportOf(env, doctorDeps(claude.dir)).promotions).toEqual({ check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS });
     });
+  });
+});
+
+// ---- the lifecycle at the contract boundary ----
+
+describe('the lifecycle at the contract boundary', () => {
+  function lifecycleFor(pathValue: string, over: LifecycleOptions = {}): Lifecycle {
+    return createLifecycle({
+      env: () => ({ PATH: pathValue }), version: () => ok('2.1.7\n'), git, now: () => T0, busyMs: 500, clock: stoppedClock,
+      nameSuffix: () => 'testsuffix', ...over,
+    });
+  }
+
+  it('runs install, doctor, validateExecutable, uninstall and purge as contract functions that return a plain Result', () => {
+    const env = setup();
+    const claude = tool();
+    const lifecycle = lifecycleFor(claude.dir);
+
+    expect(lifecycle.install(env.project)).toEqual(ok(undefined));
+    const found = lifecycle.doctor(env.project);
+    expect(found).not.toBeInstanceOf(Promise);
+    expect(found).toMatchObject({ ok: true, value: { anchor: 'present', identity: { enabled: true, generation: 1 } } });
+    expect(lifecycle.validateExecutable(env.project)).toMatchObject({ ok: true, value: { path: claude.path } });
+    expect(lifecycle.uninstall(env.project)).toEqual(ok(undefined));
+    expect(lifecycle.purgeParticipant.purge(env.project)).toEqual(ok(undefined));
+    expect(existsSync(env.curationDir)).toBe(false);
+    expect(existsSync(env.recordPath)).toBe(false);
+  });
+
+  it('maps every curation code to a contract code and keeps the contract codes as they are', () => {
+    const env = setup();
+    const lifecycle = lifecycleFor(tool().dir);
+    expect(lifecycle.install(env.project).ok).toBe(true);
+    raw(env, db => { db.prepare('UPDATE identity SET project = ?').run(OTHER_ID); });
+
+    const codes = [
+      lifecycle.install(env.project), lifecycle.uninstall(env.project), lifecycle.purgeParticipant.purge(env.project),
+    ].map(result => (result.ok ? 'ok' : result.error.code));
+
+    expect(codes).toEqual(['UNTRUSTED_FILE', 'UNTRUSTED_FILE', 'UNTRUSTED_FILE']);
+    const none = setup();
+    expect(lifecycleFor('/nonexistent').install(none.project)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    for (const code of codes) expect(ERROR_CODES).toContain(code);
+  });
+
+  it('maps a worker that cannot be stopped to LOCK_BUSY, and stops a live worker through the child port it was given', () => {
+    const { env, claude } = installedProject();
+    const store = good(openStore(env.project, { deadline: limit }));
+    good(claimStore(store, { nowMs: T0, pid: 4242, generation: 1, reserveSlot: false, newToken: () => 'token-aaaaaaaaaaaaaaaa' }, limit));
+    closeStore(store);
+
+    expect(lifecycleFor(claude.dir).purgeParticipant.purge(env.project)).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(existsSync(env.dbPath)).toBe(true);
+
+    const children: ChildControl = { stopOwned: () => ok(undefined) };
+    expect(lifecycleFor(claude.dir, { children }).purgeParticipant.purge(env.project)).toEqual(ok(undefined));
+  });
+
+  it('reads the search path from the environment at the time of each call, not when the lifecycle is made', () => {
+    const env = setup();
+    const claude = tool();
+    let current = '/nonexistent';
+    const lifecycle = lifecycleFor('', { env: () => ({ PATH: current }) });
+
+    expect(lifecycle.install(env.project)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    current = claude.dir;
+    expect(lifecycle.install(env.project)).toEqual(ok(undefined));
   });
 });

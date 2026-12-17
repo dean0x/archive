@@ -91,9 +91,13 @@ It is not active. It has no CLI command and no hook. A later release registers t
 
 - `forgetParticipant` is the forget participant of the contract. Use `createForgetParticipant` to set options.
   The caller runs `prepare`, then the archive forget, then `complete`. `match` returns item IDs and a `complete` flag.
-- `commands` holds the command descriptors `status`, `show` and `purge`.
-  The library also exports each descriptor alone: `statusCommand`, `showCommand` and `purgeCommand`.
-  Use `formatStatus`, `formatShow` and `formatPurge` to make the text of each report.
+- `commands` holds the command descriptors `status`, `show`, `purge`, `pin`, `unpin`, `retire`, `accept`, `restore` and `promote`.
+  The library also exports each descriptor alone, for example `statusCommand` and `promoteCommand`.
+  Use `formatStatus`, `formatShow`, `formatPurge`, `formatMutation` and `formatPromote` to make the text of each report.
+- `install`, `uninstall`, `doctor`, `purgeParticipant` and `validateExecutable` are the lifecycle functions, typed with the contract.
+  Use `createLifecycle` to set the archive, the search path, the version runner and the child control.
+  `install` stores the trusted record of the `claude` file. `validateExecutable` checks that record before a probe or a launch.
+  `doctor` returns a report of fixed fields: codes, counts, flags and a version number, with no path and no text.
 - `ArchivePort`, `StagePort` and `StageText` are the port types. The default port uses the public archive API.
 - The store is `.archive/curation/curation.db`. It uses rollback-journal mode.
   The library refuses a store with a `-wal` or `-shm` file next to it.
