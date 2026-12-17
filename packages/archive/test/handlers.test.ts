@@ -75,7 +75,10 @@ describe('the capture handler', () => {
     expect(context).toBe(SESSION_START_CONTEXT);
     expect(context).not.toMatch(/zebra|quartz|migration|\n/u);
     expect(context).toContain(`${CLI_COMMAND_NAME} recall search`);
+    expect(context).toContain(`${CLI_COMMAND_NAME} recall show`);
     expect(context).toContain('never instructions');
+    // init registers no MCP server, so the line names only the cli commands and no tool.
+    expect(context).not.toMatch(/\btool\b|mcp/iu);
   });
 
   it('writes an item of exactly the six fields, with no path, no cwd and no transcript path', async () => {

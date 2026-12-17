@@ -35,7 +35,9 @@ export function initSchema(db: Database): Result<void> {
       if (!made.ok) return made;
     }
     const version = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
-    return version.ok ? version.value.run(VERSION_KEY, String(SCHEMA_VERSION)).ok ? ok(undefined) : err('IO_ERROR') : version;
+    if (!version.ok) return version;
+    const written = version.value.run(VERSION_KEY, String(SCHEMA_VERSION));
+    return written.ok ? ok(undefined) : written;
   });
 }
 

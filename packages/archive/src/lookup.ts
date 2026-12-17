@@ -83,7 +83,7 @@ export async function forgetSessions(p: ProjectRef, sessionIds: unknown): Promis
   return loaded.ok ? loaded.value.forget(p, sessionIds) : loaded;
 }
 
-/** Build a new index generation from the record (contract 7.4). The cursor and every record stay. */
+/** Build a new index generation from the record (contract 5.4). The cursor and every record stay. */
 export async function reindexArchive(p: ProjectRef): Promise<Result<ReindexReport>> {
   const loaded = await loadMaintenance();
   return loaded.ok ? loaded.value.reindex(p) : loaded;

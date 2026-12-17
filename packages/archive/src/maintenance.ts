@@ -37,7 +37,7 @@ export function forget(p: ProjectRef, sessionIds: unknown): Result<ForgetReport>
   return forgetSessions(p, sessionIds);
 }
 
-/** `reindex` (contract 7.4): a new index generation from the record. The cursor and every record stay. */
+/** `reindex` (contract 5.4): a new index generation from the record. The cursor and every record stay. */
 export function reindex(p: ProjectRef): Result<ReindexReport> {
   return replaceIndex(p);
 }
