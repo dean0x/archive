@@ -32,6 +32,7 @@ export interface ReplaceOptions extends PublishOptions {
 /** The generations that a build starts from. */
 export interface Sample {
   readonly gen_record: number;
+  readonly gen_feedback: number;
   readonly index_gen: number;
 }
 
@@ -43,12 +44,60 @@ export function withMaintenance<T>(p: ProjectRef, run: (hold: MaintenanceHold) =
   return withMaintLock(p, () => run({} as MaintenanceHold));
 }
 
+/**
+ * A maintenance run (contract 2.5): `withMaintenance`, and at the end, while it still holds `maint.db`, the cleanup
+ * of staging files, old generations and their journals. The result is ok only after the cleanup.
+ */
+export function runMaintenance<T>(p: ProjectRef, run: (hold: MaintenanceHold) => Result<T>): Result<T> {
+  return withMaintenance(p, hold => {
+    const result = run(hold);
+    const cleaned = removeStaleIndexFiles(p);
+    if (!result.ok) return result;
+    return cleaned.ok ? result : cleaned;
+  });
+}
+
 /** Read the generations in a short hold of the main lock, so they match the data on disk (contract 2.5). */
 export function sampleGenerations(p: ProjectRef): Result<Sample> {
   return withLock(p, LOCK_WAIT_MS, MAINTENANCE_HOLD_MS, () => {
     const state = readState(p);
-    return state.ok ? ok({ gen_record: state.value.gen_record, index_gen: state.value.index_gen }) : state;
+    if (!state.ok) return state;
+    const { gen_record, gen_feedback, index_gen } = state.value;
+    return ok({ gen_record, gen_feedback, index_gen });
   });
+}
+
+export interface PreparedPublish<Prepared, Published> {
+  /** Build the new data from what is on disk after the sample. It holds no lock. */
+  readonly prepare: (sample: Sample) => Result<Prepared>;
+  /**
+   * Take the main lock, check that the generations are the sampled ones and publish. A sample that the record outran
+   * gives `CONCURRENT_CHANGE`, with nothing written.
+   */
+  readonly publish: (prepared: Prepared, sample: Sample) => Result<Published>;
+  /** Remove what `prepare` made, for a prepared value that was not published. */
+  readonly discard: (prepared: Prepared) => void;
+  readonly onStep?: (step: GenerationStep) => void;
+}
+
+/**
+ * The sample, prepare, publish cycle of contract 2.5 for a caller that holds `maint.db`. A publish that finds a changed
+ * generation prepares again, at most 3 times, then gives `LOCK_BUSY`.
+ */
+export function prepareAndPublish<Prepared, Published>(p: ProjectRef, steps: PreparedPublish<Prepared, Published>): Result<Published> {
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    const sample = sampleGenerations(p);
+    if (!sample.ok) return sample;
+    steps.onStep?.('sampled');
+    const prepared = steps.prepare(sample.value);
+    if (!prepared.ok) return prepared;
+    steps.onStep?.('built');
+    const published = steps.publish(prepared.value, sample.value);
+    if (published.ok) return published;
+    steps.discard(prepared.value);
+    if (published.error.code !== 'CONCURRENT_CHANGE') return published;
+  }
+  return err('LOCK_BUSY');
 }
 
 function removeOldGeneration(p: ProjectRef, generation: number): void {
@@ -93,37 +142,28 @@ export function publishStaged(p: ProjectRef, staged: StagedIndex, sample: Sample
   return withLock(p, LOCK_WAIT_MS, MAINTENANCE_HOLD_MS, () => publishLocked(p, staged, sample, options));
 }
 
-function attempts(p: ProjectRef, hold: MaintenanceHold, options: ReplaceOptions): Result<{ readonly generation: number }> {
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
-    const sample = sampleGenerations(p);
-    if (!sample.ok) return sample;
-    options.onStep?.('sampled');
-    const staged = buildStagingIndex(p, hold, {
-      generation: sample.value.index_gen + 1, ...(options.exclude === undefined ? {} : { exclude: options.exclude }),
-    });
-    if (!staged.ok) return staged;
-    options.onStep?.('built');
-    const published = publishStaged(p, staged.value, sample.value, options);
-    if (published.ok) return ok({ generation: published.value });
-    discardStaging(p, staged.value.relPath);
-    if (published.error.code !== 'CONCURRENT_CHANGE') return published;
-  }
-  return err('LOCK_BUSY');
+/**
+ * Build a new index generation from the record and publish it, for a caller that holds `maint.db`: sample, build
+ * outside the main lock, publish if the generations are unchanged, else build again (contract 5.4).
+ */
+export function rebuildIndex(p: ProjectRef, hold: MaintenanceHold, options: ReplaceOptions = {}): Result<{ readonly generation: number }> {
+  const published = prepareAndPublish(p, {
+    prepare: sample => buildStagingIndex(p, hold, {
+      generation: sample.index_gen + 1, ...(options.exclude === undefined ? {} : { exclude: options.exclude }),
+    }),
+    publish: (staged, sample) => publishStaged(p, staged, sample, options),
+    discard: staged => discardStaging(p, staged.relPath),
+    ...(options.onStep === undefined ? {} : { onStep: options.onStep }),
+  });
+  return published.ok ? ok({ generation: published.value }) : published;
 }
 
 /**
- * Build a new index generation from the record and publish it (contract 5.4). A maintenance run: it takes `maint.db`
- * with zero wait (else `LOCK_BUSY`) and holds it to the end. It samples the generations, builds outside the main
- * lock, and publishes if they are unchanged; else it builds again, at most 3 times, then gives `LOCK_BUSY`. At the
- * end, while it still holds `maint.db`, it deletes the staging files, the other generations and their journals.
- * The result is ok only after that cleanup.
+ * A maintenance run that builds a new index generation from the record and publishes it (contract 5.4). It takes
+ * `maint.db` with zero wait (else `LOCK_BUSY`) and holds it to the end. At the end, while it still holds `maint.db`,
+ * it deletes the staging files, the other generations and their journals. The result is ok only after that cleanup.
  */
 export function replaceIndex(p: ProjectRef, options: ReplaceOptions = {}): Result<{ readonly generation: number }> {
-  return withMaintenance(p, hold => {
-    const replaced = attempts(p, hold, options);
-    const cleaned = removeStaleIndexFiles(p);
-    if (!replaced.ok) return replaced;
-    return cleaned.ok ? replaced : cleaned;
-  });
+  return runMaintenance(p, hold => rebuildIndex(p, hold, options));
 }
 

@@ -82,13 +82,30 @@ interface Progress {
   readonly raise: () => Result<void>;
 }
 
+interface SessionDoom {
+  readonly file: SessionFile;
+  readonly id: SessionId;
+  readonly kind: FileKind | 'temp';
+}
+
+/** A temp file of a session: the name that an atomic write started from names the session. Any kind of file counts. */
+function doomOf(file: SessionFile, dead: ReadonlySet<string>, temps: boolean): SessionDoom | undefined {
+  const parsed = sessionFile(file.name);
+  if (parsed !== undefined) return dead.has(parsed.id) ? { file, ...parsed } : undefined;
+  const base = temps ? tempBase(file.name) : undefined;
+  const owner = base === undefined ? undefined : sessionFile(base);
+  return owner !== undefined && dead.has(owner.id) ? { file, id: owner.id, kind: 'temp' } : undefined;
+}
+
 function purgeTombstoned(
-  p: ProjectRef, files: readonly SessionFile[], dead: ReadonlySet<string>, progress: Progress,
+  p: ProjectRef, files: readonly SessionFile[], dead: ReadonlySet<string>, progress: Progress, temps = false,
 ): Result<{ readonly purged: number; readonly untrusted: number }> {
+  // The temp files go first and the header goes last, so a crash leaves what the next start purges.
+  const order = (doom: SessionDoom): number => (doom.kind === 'temp' ? -1 : DELETE_ORDER.indexOf(doom.kind));
   const doomed = files.flatMap(file => {
-    const parsed = sessionFile(file.name);
-    return parsed !== undefined && dead.has(parsed.id) ? [{ file, ...parsed }] : [];
-  }).sort((a, b) => DELETE_ORDER.indexOf(a.kind) - DELETE_ORDER.indexOf(b.kind));
+    const doom = doomOf(file, dead, temps);
+    return doom === undefined ? [] : [doom];
+  }).sort((a, b) => order(a) - order(b));
   if (doomed.length === 0) return ok({ purged: 0, untrusted: 0 });
   const raised = progress.raise();
   if (!raised.ok) return raised;
@@ -101,6 +118,15 @@ function purgeTombstoned(
     if (removal.value === 'untrusted') untrusted += 1;
   }
   return ok({ purged: new Set(doomed.map(item => item.id)).size, untrusted });
+}
+
+/**
+ * Delete the files of the listed sessions and every leftover temp file of theirs (contract 7.5, steps 2 and 4). The
+ * caller holds the main lock and `maint.db`, so no live run owns a temp file of these sessions.
+ */
+export function removeSessionFiles(p: ProjectRef, ids: ReadonlySet<string>): Result<{ readonly purged: number; readonly untrusted: number }> {
+  const files = listSessionFiles(p);
+  return files.ok ? purgeTombstoned(p, files.value, ids, { raise: () => ok(undefined) }, true) : files;
 }
 
 /** Only files that the main lock alone guards: a maintenance run may prepare other temp files while it lives. */
