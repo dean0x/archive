@@ -184,11 +184,13 @@ function withDefaults(deps: CuratorDeps): Resolved {
 interface Folder {
   readonly path: string;
   readonly identity: FileIdentity;
+  /** The physical path of the temp root that was checked. The child gets this value as `TMPDIR`. */
+  readonly root: string;
 }
 
 /** A new private folder under the temp root. The root must be safe and lie outside the project. */
-function openFolder(p: ProjectRef, deps: Resolved): ShellResult<Folder> {
-  const configured = deps.env().TMPDIR;
+function openFolder(p: ProjectRef, source: EnvMap, deps: Resolved): ShellResult<Folder> {
+  const configured = source.TMPDIR;
   if (typeof configured !== 'string') return err('UNTRUSTED_FILE');
   const root = inspectTempRoot(configured);
   if (!root.ok) return root;
@@ -197,7 +199,7 @@ function openFolder(p: ProjectRef, deps: Resolved): ShellResult<Folder> {
   if (!SUFFIX.test(suffix)) return err('BAD_INPUT');
   const path = join(root.value, `${FOLDER_PREFIX}${suffix}`);
   const made = createWorkFolder(path);
-  return made.ok ? ok({ path, identity: made.value }) : made;
+  return made.ok ? ok({ path, identity: made.value, root: root.value }) : made;
 }
 
 interface Started {
@@ -205,9 +207,9 @@ interface Started {
   readonly folder: Folder;
 }
 
-function launch(path: string, folder: Folder, deps: Resolved): ShellResult<ChildLike> {
+function launch(path: string, folder: Folder, source: EnvMap, deps: Resolved): ShellResult<ChildLike> {
   try {
-    const env = { ...baseEnv(deps.env()), ...CONTEXT_OFF };
+    const env = { ...baseEnv(source), TMPDIR: folder.root, ...CONTEXT_OFF };
     return ok(deps.spawn(path, CURATOR_ARGV, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] }));
   } catch {
     return err('IO_ERROR');
@@ -228,10 +230,11 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started> {
   if (version === undefined || !versionAtLeast(version, MIN_CLAUDE_VERSION)) return curationErr('CURATION_VERSION');
   const trusted = validateExecutable(request.p, deps);
   if (!trusted.ok) return trusted;
+  const source = deps.env();
   return withUmask(PRIVATE_UMASK, () => {
-    const folder = openFolder(request.p, deps);
+    const folder = openFolder(request.p, source, deps);
     if (!folder.ok) return folder;
-    const child = launch(trusted.value.path, folder.value, deps);
+    const child = launch(trusted.value.path, folder.value, source, deps);
     if (child.ok) return ok({ child: child.value, folder: folder.value });
     removeWorkFolder(folder.value.path, folder.value.identity);
     return child;
@@ -245,7 +248,7 @@ interface Watched {
   readonly exit: Promise<Exit>;
   readonly stop: () => Promise<ShellResult<void>>;
   /** What the child printed. Valid after `exit` settles. */
-  readonly output: () => { readonly stdout: Buffer; readonly reason: StopReason | undefined; readonly spawnFailed: boolean };
+  readonly output: () => { readonly stdout: Buffer; readonly reason: StopReason | undefined };
 }
 
 /**
@@ -259,15 +262,15 @@ function watch(child: ChildLike, input: string, deps: Resolved): Watched {
   let reason: StopReason | undefined;
   let signalled = false;
   let closed = false;
-  let spawnFailed = false;
   let settle: (exit: Exit) => void = () => undefined;
   const exit = new Promise<Exit>(resolveExit => { settle = resolveExit; });
   const cancels: (() => void)[] = [];
   const later = (fn: () => void, ms: number): void => { cancels.push(deps.timers.set(fn, ms)); };
 
   const terminate = (why: StopReason): void => {
+    if (closed) return;
     reason ??= why;
-    if (signalled || closed) return;
+    if (signalled) return;
     signalled = true;
     child.kill('SIGTERM');
     later(() => {
@@ -276,7 +279,8 @@ function watch(child: ChildLike, input: string, deps: Resolved): Watched {
     }, deps.limits.killMs);
   };
 
-  child.on('error', () => { spawnFailed = true; });
+  // An error event follows a failed start or a failed signal. The close event and the exit code decide the result.
+  child.on('error', () => undefined);
   child.on('close', code => {
     closed = true;
     for (const cancel of cancels.splice(0)) cancel();
@@ -304,7 +308,7 @@ function watch(child: ChildLike, input: string, deps: Resolved): Watched {
       terminate('stopped');
       return (await exit).kind === 'closed' ? ok(undefined) : err('IO_ERROR');
     },
-    output: () => ({ stdout: Buffer.concat(chunks), reason, spawnFailed }),
+    output: () => ({ stdout: Buffer.concat(chunks), reason }),
   };
 }
 
@@ -318,7 +322,7 @@ function decode(stdout: Buffer): ShellResult<string> {
 
 function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Resolved): ShellResult<readonly CuratorDelta[]> {
   if (done.kind === 'unconfirmed') return err('IO_ERROR');
-  const { stdout, reason, spawnFailed } = watched.output();
+  const { stdout, reason } = watched.output();
   switch (reason) {
     case 'stopped': return curationErr('CURATION_STALE');
     case 'timeout': return curationErr('CURATION_TIMEOUT');
@@ -326,7 +330,6 @@ function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Re
     case undefined: break;
     default: return reason satisfies never;
   }
-  if (spawnFailed) return err('IO_ERROR');
   const text = decode(stdout);
   if (!text.ok) return text;
   const unwrapped = unwrapEnvelope(text.value, done.code);

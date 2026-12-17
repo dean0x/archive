@@ -69,6 +69,7 @@ describe('the CLI envelope', () => {
     ['a refusal stop reason', envelope({ stop_reason: 'refusal', result: '' }), 0, 'CURATION_REFUSED'],
     ['an error flag with other text', envelope({ is_error: true, result: 'Something else broke' }), 1, 'IO_ERROR'],
     ['an error subtype with no flag', envelope({ subtype: 'error_during_execution', result: 'x' }), 0, 'IO_ERROR'],
+    ['an error flag with exit zero', envelope({ is_error: true, result: 'Something else broke' }), 0, 'IO_ERROR'],
     ['a success envelope with a failing exit', envelope({ result: '{"deltas":[]}' }), 1, 'IO_ERROR'],
     ['a success envelope with no exit code', envelope({ result: '{"deltas":[]}' }), null, 'IO_ERROR'],
     ['unknown text with a failing exit', 'unknown words', 2, 'IO_ERROR'],
@@ -417,6 +418,19 @@ describe('the working folder', () => {
   });
 
   // TP-50
+  it('TP-50 resolves a link to a safe temp root once, and gives the child the physical path that was checked', async () => {
+    const r = rig({ mode: 'valid' });
+    const links = privateFolder('links-');
+    symlinkSync(r.tmp, join(links, 'tmp'));
+
+    await finish(r, { env: () => sourceEnv(r.tmp, { TMPDIR: join(links, 'tmp') }) });
+
+    expect(seen(r).env.TMPDIR).toBe(r.tmp);
+    expect(dirname(seen(r).cwd)).toBe(r.tmp);
+    expect(readdirSync(links)).toEqual(['tmp']);
+  });
+
+  // TP-50
   it('TP-50 removes the folder after a failed call too', async () => {
     const r = rig({ mode: 'sign-out' });
 
@@ -676,6 +690,22 @@ describe('failures of the child map to one safe code', () => {
     expect(log).not.toContain('synthetic-marker');
   });
 
+  it('AC-6 reports a child that cannot start, with an error event and a close event, as IO_ERROR', async () => {
+    const r = rig({ mode: 'valid' });
+    const { child, events } = stuckChild();
+
+    const result = await finish(r, { spawn: () => {
+      queueMicrotask(() => {
+        events.emit('error', new Error('synthetic failure'));
+        events.emit('close', -2, null);
+      });
+      return child;
+    } });
+
+    expect(result).toEqual(err('IO_ERROR'));
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
   it('AC-6 reports a nonzero exit with no known cause as IO_ERROR', async () => {
     expect(await finish(rig({ mode: 'unknown-mode' }))).toEqual(err('IO_ERROR'));
   });
@@ -690,13 +720,14 @@ describe('failures of the child map to one safe code', () => {
   });
 });
 
-/** A child that never exits and ignores both signals. Its `kill` records the signals. */
-function stuckChild(): { readonly child: ChildLike; readonly kills: string[] } {
+/** A child that never exits unless the test emits its events, and ignores both signals. Its `kill` records the signals. */
+function stuckChild(): { readonly child: ChildLike; readonly kills: string[]; readonly events: EventEmitter } {
   const kills: string[] = [];
-  const child = Object.assign(new EventEmitter(), {
+  const events = new EventEmitter();
+  const child = Object.assign(events, {
     stdin: new PassThrough(), stdout: new PassThrough(), kill: (signal: string): boolean => { kills.push(signal); return true; },
   });
-  return { child: child as unknown as ChildLike, kills };
+  return { child: child as unknown as ChildLike, kills, events };
 }
 
 describe('the time limit and the stop handle', () => {
