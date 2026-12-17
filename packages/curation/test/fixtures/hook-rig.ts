@@ -15,15 +15,14 @@ import { createTestProject } from './env.js';
 import type { TestProject } from './env.js';
 
 // A project, a launcher spy and two clocks for the tests of the loader and the hook handler. The archive is the real
-// one, so the project checks, the guard and the cursor read are the real checks.
+// one, so the guard, the anchor read and the cursor read are the real ones.
 
 export const INDEX_TEXT = `${CONTEXT_FRAME}lesson: Line one`;
 export const T0 = 1_700_000_000_000;
 
-/** The five archive functions that the hook path may call, and no more. */
+/** The three archive functions that the hook path may call, and no more. */
 export const hookArchive: HookArchive = {
-  checkActiveProject: archive.checkActiveProject, checkClaudeDir: archive.checkClaudeDir, currentCursor: archive.currentCursor,
-  guardPath: archive.guardPath, readAnchorSibling: archive.readAnchorSibling,
+  currentCursor: archive.currentCursor, guardPath: archive.guardPath, readAnchorSibling: archive.readAnchorSibling,
 };
 
 export type Outcome = Result<{ additionalContext?: string }>;

@@ -19,23 +19,7 @@ import type { Store } from '../src/shell/db.js';
 
 useHomeTrap();
 
-// The two project checks run git three or four times each. A test that does not look at them takes the result of the
-// first check of a folder for all later hooks of that folder. Tests of the checks and of the time use `realArchive`.
-const knownProjects = new Map<string, ReturnType<HookArchive['checkActiveProject']>>();
-const knownSettings = new Map<string, ReturnType<HookArchive['checkClaudeDir']>>();
-const hookArchive: HookArchive = {
-  ...realArchive,
-  checkActiveProject: root => {
-    const known = knownProjects.get(root) ?? realArchive.checkActiveProject(root);
-    knownProjects.set(root, known);
-    return known;
-  },
-  checkClaudeDir: root => {
-    const known = knownSettings.get(root) ?? realArchive.checkClaudeDir(root);
-    knownSettings.set(root, known);
-    return known;
-  },
-};
+const hookArchive: HookArchive = realArchive;
 const makeRig = (options: RigOptions = {}): Rig => makeFixtureRig({ archive: hookArchive, ...options });
 
 const opened: Store[] = [];
@@ -55,8 +39,6 @@ const HOOK_EVENTS_ALL: readonly HookEvent[] = ['SessionStart', 'Stop', 'StopFail
 function counting(): { readonly archive: HookArchive; readonly calls: string[] } {
   const calls: string[] = [];
   const wrapped: HookArchive = {
-    checkActiveProject: root => { calls.push('checkActiveProject'); return realArchive.checkActiveProject(root); },
-    checkClaudeDir: root => { calls.push('checkClaudeDir'); return realArchive.checkClaudeDir(root); },
     currentCursor: p => { calls.push('currentCursor'); return realArchive.currentCursor(p); },
     guardPath: (p, rel, mode) => { calls.push('guardPath'); return realArchive.guardPath(p, rel, mode); },
     readAnchorSibling: (p, name) => { calls.push('readAnchorSibling'); return realArchive.readAnchorSibling(p, name); },
@@ -530,32 +512,6 @@ describe('what a hook gives back', () => {
       expectQuiet(rig);
       expectQuiet(rig, 'Stop');
     });
-
-    it('does nothing when the full project check fails', () => {
-      const rig = ready(9, { archive: { ...hookArchive, checkActiveProject: () => err('NOT_ACTIVE') } });
-
-      expectQuiet(rig);
-      expect(folder(rig)).toEqual([INDEX_FILE]);
-    });
-
-    it('does nothing when the check names another project than the hook', () => {
-      const other = createTestProject({ projectId: '12345678-1234-4234-8234-123456789def' });
-      const rig = ready(9, { archive: { ...hookArchive, checkActiveProject: () => ok(other.project) } });
-
-      expectQuiet(rig);
-    });
-
-    it('does nothing when the settings folder check fails', () => {
-      const rig = ready(9, { archive: { ...hookArchive, checkClaudeDir: () => err('UNTRUSTED_FILE') } });
-
-      expectQuiet(rig);
-      expect(folder(rig)).toEqual([INDEX_FILE]);
-    });
-
-    it('starts no worker and writes nothing for any event when a check fails', () => {
-      const rig = ready(9, { archive: { ...hookArchive, checkActiveProject: () => err('NOT_ACTIVE') } });
-      for (const event of HOOK_EVENTS_ALL) expectQuiet(rig, event);
-    });
   });
 
   // TP-155
@@ -590,8 +546,6 @@ describe('the deadline of one hook', () => {
   function slow(rig: () => Rig, costs: Partial<Record<keyof HookArchive, number>>): HookArchive {
     const spend = (name: keyof HookArchive): void => { rig().time.monoMs += costs[name] ?? 0; };
     return {
-      checkActiveProject: root => { spend('checkActiveProject'); return hookArchive.checkActiveProject(root); },
-      checkClaudeDir: root => { spend('checkClaudeDir'); return hookArchive.checkClaudeDir(root); },
       currentCursor: p => { spend('currentCursor'); return hookArchive.currentCursor(p); },
       guardPath: (p, rel, mode) => { spend('guardPath'); return hookArchive.guardPath(p, rel, mode); },
       readAnchorSibling: (p, name) => { spend('readAnchorSibling'); return hookArchive.readAnchorSibling(p, name); },
@@ -620,12 +574,12 @@ describe('the deadline of one hook', () => {
   });
 
   // TP-156
-  it('TP-156 does the whole work when the checks leave time, and stops all optional work when they use all of it', () => {
-    const inTime = timed({ checkActiveProject: CURATION_HOOK_BUDGET_MS - 1 });
+  it('TP-156 does the whole work when the record read leaves time, and stops all optional work when it uses all of it', () => {
+    const inTime = timed({ readAnchorSibling: CURATION_HOOK_BUDGET_MS - 1 });
     expect(inTime.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: INDEX_TEXT }));
     expect(inTime.launches).toHaveLength(1);
 
-    const late = timed({ checkActiveProject: CURATION_HOOK_BUDGET_MS });
+    const late = timed({ readAnchorSibling: CURATION_HOOK_BUDGET_MS });
     expect(late.call('SessionStart', { source: 'startup' })).toEqual(ok({}));
     expect(late.launches).toEqual([]);
     expect(existsSync(hintPath(late))).toBe(false);
@@ -633,7 +587,7 @@ describe('the deadline of one hook', () => {
 
   // TP-156
   it('TP-156 takes the smaller of 60 ms and the budget of the caller', () => {
-    const rig = timed({ checkActiveProject: 25 });
+    const rig = timed({ readAnchorSibling: 25 });
 
     expect(rig.call('SessionStart', { source: 'startup', budgetMs: 20 })).toEqual(ok({}));
     expect(rig.launches).toEqual([]);
@@ -643,7 +597,7 @@ describe('the deadline of one hook', () => {
   });
 
   // TP-156
-  it('TP-156 counts the checks, the load and the hint reads in one deadline: a slow load skips the start but keeps the text', () => {
+  it('TP-156 counts the record read, the load and the hint reads in one deadline: a slow load skips the start but keeps the text', () => {
     const holder: { rig?: Rig } = {};
     const rig = makeRig({
       archive: {
@@ -716,16 +670,14 @@ describe('the files that a hook writes', () => {
   });
 
   // TP-158
-  it('TP-158 runs one full project check and one settings check for each hook, and calls only the verified checks of the archive', () => {
+  it('TP-158 trusts the ProjectRef of the cli, runs no project check of its own, and calls only the listed archive functions', () => {
     const { archive: watched, calls } = counting();
     const rig = ready(9, { archive: watched });
 
     rig.call('SessionStart', { source: 'startup' });
 
-    expect(calls.filter(name => name === 'checkActiveProject')).toHaveLength(1);
-    expect(calls.filter(name => name === 'checkClaudeDir')).toHaveLength(1);
-    expect(new Set(calls)).toEqual(new Set(['readAnchorSibling', 'checkActiveProject', 'checkClaudeDir', 'guardPath', 'currentCursor']));
-    expect(Object.keys(hookArchive).sort()).toEqual(['checkActiveProject', 'checkClaudeDir', 'currentCursor', 'guardPath', 'readAnchorSibling']);
+    expect(new Set(calls)).toEqual(new Set(['readAnchorSibling', 'guardPath', 'currentCursor']));
+    expect(Object.keys(hookArchive).sort()).toEqual(['currentCursor', 'guardPath', 'readAnchorSibling']);
     expect(Object.keys(hookArchive).every(name => name in archive)).toBe(true);
   });
 });
@@ -769,17 +721,6 @@ describe('the time of the curation handler', () => {
     rig.call('SessionEnd');
     measure('load', () => undefined, () => {
       expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: INDEX_TEXT }));
-    });
-  });
-
-  // TP-46
-  it('TP-46 measures the archive checks alone, which are most of the time of a hook', () => {
-    const rig = ready(0);
-    measure('archive project check', () => undefined, () => {
-      expect(realArchive.checkActiveProject(rig.project.root).ok).toBe(true);
-    });
-    measure('archive settings check', () => undefined, () => {
-      expect(realArchive.checkClaudeDir(rig.project.root).ok).toBe(true);
     });
   });
 

@@ -16,7 +16,6 @@ import { LOAD_SOURCES, isLoadSource, loadIndexText } from '../src/shell/loader.j
 import { archive, noStages } from '../src/shell/ports.js';
 import { failClosedChildren, prepareForget } from '../src/shell/purge.js';
 import { emptyRoot, OTHER_ID } from '../../../tests/helpers/archive-project.js';
-import { runGit } from '../../../tests/helpers/git.js';
 import { stoppedClock } from './fixtures/busy.js';
 import { closeAll, commitItems, good, itemId, openFixtureStore, put, sessionId, T0 as STORE_T0 } from './fixtures/curation-store.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
@@ -127,7 +126,9 @@ describe('the loader through the curation handler', () => {
   });
 
   // TP-37
-  describe('TP-37 fails closed when the project does not pass its checks', () => {
+  // The hook parent checks `project.json` and the trust anchor (contract 2.4). The handler trusts that ProjectRef and
+  // guards each file that it reads. Tracked data and missing ignore rules are checks of the worker, init and doctor.
+  describe('TP-37 fails closed for a project that is not this one and for a file of a git checkout', () => {
     function broken(change: (rig: Rig) => void): Rig {
       const rig = loadOnly();
       change(rig);
@@ -140,29 +141,14 @@ describe('the loader through the curation handler', () => {
       expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({}));
     });
 
-    it('gives no output for data that git tracks', () => {
-      const rig = broken(({ project }) => { runGit(project.root, ['add', '-f', '.archive/curation/index.json']); });
+    it('gives no output for an index file with the mode of a git checkout', () => {
+      const rig = broken(rig => { chmodSync(indexPath(rig), 0o644); });
 
-      expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({}));
-    });
-
-    it('gives no output when the ignore rules are missing', () => {
-      const rig = broken(({ project }) => { rmSync(join(project.root, NAMES.dataDir, NAMES.ignoreFile)); });
-
-      expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({}));
-    });
-
-    it('gives no output when the local settings folder is not safe', () => {
-      const rig = broken(({ project }) => {
-        const elsewhere = emptyRoot(false);
-        symlinkSync(elsewhere, join(project.root, '.claude'));
-      });
-
-      expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({}));
+      expect(rig.call('SessionStart', { source: 'startup' })).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
     });
 
     it('starts no worker and writes no file after a failed check', () => {
-      const rig = broken(({ project }) => { rmSync(join(project.root, NAMES.dataDir, NAMES.ignoreFile)); });
+      const rig = broken(({ project }) => { writeFileSync(join(project.root, NAMES.gitDir, NAMES.anchor), `${OTHER_ID}\n`, { mode: 0o600 }); });
       const before = curationNames(rig);
 
       rig.call('SessionStart', { source: 'startup' });
@@ -223,12 +209,12 @@ describe('the loader through the curation handler', () => {
   });
 
   // TP-39
-  it('TP-39 gives no output for an index file that git tracks, with its bytes unchanged', () => {
+  it('TP-39 gives no output for an index file that a clone wrote, with its bytes unchanged', () => {
     const rig = loadOnly();
     const before = readFileSync(indexPath(rig));
-    runGit(rig.project.root, ['add', '-f', '.archive/curation/index.json']);
+    chmodSync(indexPath(rig), 0o644);
 
-    expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({}));
+    expect(rig.call('SessionStart', { source: 'startup' })).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
 
     expect(readFileSync(indexPath(rig)).equals(before)).toBe(true);
   });
@@ -275,8 +261,8 @@ describe('the loader through the curation handler', () => {
   });
 
   // TP-41
-  describe('TP-41 calls the full project checks and the path guard, and writes nothing', () => {
-    it('checks the active project, the settings folder and the guard for the index path', () => {
+  describe('TP-41 trusts the ProjectRef of the cli, calls the path guard, and writes nothing', () => {
+    it('runs no project check of its own and guards the index path', () => {
       const rig = loadOnly();
       const calls: string[] = [];
       const watching = makeRig({
@@ -284,16 +270,13 @@ describe('the loader through the curation handler', () => {
         installed: false,
         archive: {
           ...hookArchive,
-          checkActiveProject: root => { calls.push('checkActiveProject'); return hookArchive.checkActiveProject(root); },
-          checkClaudeDir: root => { calls.push('checkClaudeDir'); return hookArchive.checkClaudeDir(root); },
           guardPath: (p, rel, mode) => { calls.push(`guardPath ${mode} ${rel}`); return hookArchive.guardPath(p, rel, mode); },
         },
       });
 
       expect(watching.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: INDEX_TEXT }));
 
-      expect(calls[0]).toBe('checkActiveProject');
-      expect(calls[1]).toBe('checkClaudeDir');
+      expect(calls.every(call => call.startsWith('guardPath '))).toBe(true);
       expect(calls).toContain('guardPath read .archive/curation/index.json');
     });
 

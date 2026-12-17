@@ -13,7 +13,10 @@ import { claimStart, forgetPending, readHint } from './spawn-hint.js';
 
 // The curation hook handler (amendment R-3). It reads small guarded files and starts the detached worker through an
 // injected launcher. It never opens the store, so this module and everything it imports load no SQLite and no worker
-// thread. Nothing here writes a file, writes a log or starts a process before the project passes its trust checks.
+// thread. Nothing here writes a file, writes a log or starts a process for a project with no install record.
+// The project is the ProjectRef of the cli: the hook parent checked `project.json` with the guard and the trust anchor
+// against `project_id` (contract 2.4). The handler runs no project check of its own and reads nothing under `.claude/`.
+// The detached worker runs all four checks of 2.4.
 
 /** All the curation work of one hook shares one deadline of at most this many milliseconds. */
 export const CURATION_HOOK_BUDGET_MS = 60;
@@ -26,9 +29,7 @@ const SERVED: ReadonlySet<HookEvent> = new Set<HookEvent>(['SessionStart', 'Stop
 const NEEDS_CURSOR: ReadonlySet<HookEvent> = new Set<HookEvent>(['Stop', 'PostCompact']);
 
 /** The archive calls of the hook path. The caller binds them to functions that load no SQLite. */
-export type HookArchive = Pick<
-  ArchivePort, 'checkActiveProject' | 'checkClaudeDir' | 'currentCursor' | 'guardPath' | 'readAnchorSibling'
->;
+export type HookArchive = Pick<ArchivePort, 'currentCursor' | 'guardPath' | 'readAnchorSibling'>;
 
 export type HookEnv = Readonly<Record<string, string | undefined>>;
 
@@ -144,11 +145,9 @@ function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs:
   const remaining = deadlineOf(budgetMs, deps.clock ?? (() => performance.now()));
   if (remaining === undefined) return nothing();
   const { archive } = deps;
-  // A project that never installed curation has no record: the hook ends here, before any git call.
+  // A project that never installed curation has no record: the hook ends here, before any other read.
   if (!archive.readAnchorSibling(p, INSTALL_RECORD_NAME).ok || remaining() <= 0) return nothing();
-  const checked = archive.checkActiveProject(p.root);
-  if (!checked.ok || checked.value.projectId !== p.projectId || !archive.checkClaudeDir(p.root).ok) return nothing();
-  const trusted: Trusted = { p: checked.value, archive };
+  const trusted: Trusted = { p, archive };
   // A project with no curation folder has no store, no index and nothing to start.
   const present = curationFolderExists(trusted.p, archive);
   if (!present.ok) return present;
@@ -161,11 +160,10 @@ function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs:
 }
 
 /**
- * The curation handlers of the hook path. One handler serves every event, so the project passes its trust checks
- * once per hook:
- * - Ahead of the checks, a hook with the recursion guard, an event that curation does not serve, or a project
- *   with no install record does nothing and writes nothing.
- * - Then the project must pass `checkActiveProject` and `checkClaudeDir`.
+ * The curation handlers of the hook path. One handler serves every event:
+ * - A hook with the recursion guard, an event that curation does not serve, or a project with no install record
+ *   does nothing and writes nothing.
+ * - The handler trusts the ProjectRef of the cli (contract 2.4) and guards each file that it reads.
  * - A `SessionStart` with source `startup`, `clear` or `compact` returns the index text of the guarded index file.
  * - `Stop`, `PostCompact`, `SessionStart` and `SessionEnd` may start the worker (see `trigger`).
  * An error after the checks is a code that the caller logs. A failed start does not hide the index text.
