@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { SessionId } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
@@ -110,7 +111,17 @@ function matchingItemIds(tx: WriteTx, scope: readonly SessionId[], named: readon
 }
 
 /**
- * Record one text-free purge operation for the item, then remove the item. A promoted item keeps a notice:
+ * The reference that stands for a purged item in the rows that the purge keeps. An item id holds words of
+ * the item title, so the kept rows hold `purged-` and the first 16 hex characters of its SHA-256 instead.
+ * The same item always gets the same reference, so the kept rows of one purge still link.
+ */
+function purgedReference(itemId: string): string {
+  return `purged-${createHash('sha256').update(itemId).digest('hex').slice(0, 16)}`;
+}
+
+/**
+ * Record one text-free purge operation for the item, then remove the item. The operation rows of the item,
+ * old and new, keep the purged reference and not the item id. A promoted item keeps a notice: the reference,
  * the skill path and the source ids. The skill file is never touched. An item with only history or graveyard
  * copies records its operation too; a purge that removes nothing rolls back with it.
  */
@@ -118,7 +129,9 @@ function noteAndRemoveItem(tx: WriteTx, identity: StoreIdentity, itemId: string,
   const stored = tx.get('SELECT state FROM items WHERE id = ?', itemId);
   const fromState = stored === undefined ? undefined : ITEM_STATES.find(known => known === stored.state);
   if (stored !== undefined && fromState === undefined) return damaged();
-  writeOp(tx, nowMs, identity.revision + 1, { op: 'purge', itemId, fromState });
+  const reference = purgedReference(itemId);
+  tx.run('UPDATE ops SET item_id = ? WHERE item_id = ?', reference, itemId);
+  writeOp(tx, nowMs, identity.revision + 1, { op: 'purge', itemId: reference, fromState });
   if (stored === undefined) return ok(0);
   let notices = 0;
   if (stored.state === 'promoted') {
@@ -126,7 +139,7 @@ function noteAndRemoveItem(tx: WriteTx, identity: StoreIdentity, itemId: string,
     if (!sessions.ok) return sessions;
     const slug = text(tx.get('SELECT slug FROM promotion_intents WHERE item_id = ?', itemId) ?? {}, 'slug');
     tx.run(`INSERT INTO notices (kind, item_id, skill_path, source_ids, created_ms) VALUES ('promoted', ?, ?, ?, ?)`,
-      itemId, skillPathOf(slug), sourceIdsText(sessions.value), nowMs);
+      reference, skillPathOf(slug), sourceIdsText(sessions.value), nowMs);
     notices = 1;
   }
   tx.run('DELETE FROM promotion_intents WHERE item_id = ?', itemId);

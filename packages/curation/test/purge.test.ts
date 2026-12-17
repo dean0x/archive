@@ -44,6 +44,9 @@ const KEEP = 'zq-keep-marker-52c0de';
 const S1 = 1;
 const S2 = 2;
 const S3 = 3;
+// `purged-` and the first 16 hex characters of the SHA-256 of `<slug>-abc123`, computed outside the code under test.
+const ALPHA_REF = 'purged-15893d639b5b91d4';
+const PROMO_REF = 'purged-13761b203e8ec08a';
 
 type Env = TestProject & { readonly dbPath: string; readonly store: Store };
 
@@ -216,9 +219,32 @@ describe('the delete transaction', () => {
     expect(count(env, 'parked_batches')).toBe(0);
     expect(count(env, 'promotion_intents')).toBe(0);
     expect(rows(env, 'SELECT kind, item_id, skill_path, source_ids FROM notices')).toEqual([{
-      kind: 'promoted', item_id: itemId('promo'), skill_path: '.claude/skills/my-skill/SKILL.md', source_ids: sid(S1),
+      kind: 'promoted', item_id: PROMO_REF, skill_path: '.claude/skills/my-skill/SKILL.md', source_ids: sid(S1),
     }]);
-    expect(rows(env, `SELECT op, item_id FROM ops WHERE op = 'purge' ORDER BY item_id`)).toHaveLength(2);
+    expect(rows(env, `SELECT op, item_id FROM ops WHERE op = 'purge' ORDER BY item_id`)).toEqual([
+      { op: 'purge', item_id: PROMO_REF }, { op: 'purge', item_id: ALPHA_REF },
+    ]);
+  });
+
+  // S-7
+  it('keeps no item id and no slug word in an operation row or a notice, old rows of the item included', () => {
+    const env = setup();
+    seedWorld(env);
+    commit(env, { ops: [
+      { op: 'curate', itemId: itemId('alpha') }, { op: 'curate', itemId: itemId('promo') }, { op: 'curate', itemId: itemId('keep') },
+    ] });
+
+    good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+    const purgedRows = JSON.stringify([
+      rows(env, `SELECT op, item_id FROM ops WHERE item_id IS NULL OR item_id != '${itemId('keep')}'`),
+      rows(env, 'SELECT item_id, skill_path, source_ids FROM notices'),
+    ]);
+    for (const word of ['alpha', 'promo', 'abc123']) expect(purgedRows).not.toContain(word);
+    expect(count(env, 'ops', `item_id = '${ALPHA_REF}'`)).toBe(2);
+    expect(count(env, 'ops', `item_id = '${PROMO_REF}'`)).toBe(2);
+    expect(count(env, 'ops', `item_id = '${itemId('keep')}'`)).toBe(1);
+    expect(rows(env, `SELECT skill_path FROM notices`)).toEqual([{ skill_path: '.claude/skills/my-skill/SKILL.md' }]);
   });
 
   it('keeps an item that cites no purged session and raises the store revision', () => {

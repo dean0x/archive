@@ -393,7 +393,7 @@ describe('the purge command', () => {
     expect(count(env, 'items')).toBe(2);
     expect(revisionOf(env)).toBeGreaterThan(revision);
     expect(rows(env, 'SELECT op, item_id, from_state, to_state FROM ops')).toEqual([
-      { op: 'purge', item_id: itemId('alpha'), from_state: 'active', to_state: null },
+      { op: 'purge', item_id: 'purged-15893d639b5b91d4', from_state: 'active', to_state: null },
     ]);
     expect(JSON.stringify(rows(env, 'SELECT * FROM ops'))).not.toContain(MARKER);
   });
@@ -408,7 +408,7 @@ describe('the purge command', () => {
     expect(report.removed).toEqual({ items: 0, history: 0, graveyard: 1, notices: 0 });
     expect(count(env, 'graveyard')).toBe(0);
     expect(rows(env, `SELECT op, item_id, from_state, to_state FROM ops WHERE op = 'purge'`)).toEqual([
-      { op: 'purge', item_id: itemId('keep'), from_state: null, to_state: null },
+      { op: 'purge', item_id: 'purged-6e36326915b3d2fb', from_state: null, to_state: null },
     ]);
     expect(JSON.stringify(rows(env, 'SELECT * FROM ops'))).not.toContain(MARKER);
   });
