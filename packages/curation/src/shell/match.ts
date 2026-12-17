@@ -171,7 +171,8 @@ function outcome(hits: ReadonlySet<string>, complete: boolean): Result<MatchResu
 
 /**
  * A project with no database can still hold stage text and a leftover `-journal` file. The stage scan runs.
- * The result is clean only when the scan reads all stage text, no stage text matches and no `-journal` is left.
+ * The scan is complete only when it reads all stage text and no `-journal` file is left. A stage text that
+ * matches is a hit, as on the path with a database, and does not change `complete`.
  */
 function matchWithoutStore(
   p: ProjectRef, request: MatchRequest, deadline: StoreDeadline, deps: MatchDeps,
@@ -182,7 +183,7 @@ function matchWithoutStore(
   if (!worker.ok) return outcome(hits, false);
   try {
     const staged = scanStages(deps.stages, p, worker.value, deadline, hits);
-    return outcome(hits, staged.ok && journal.ok && !journal.value && hits.size === 0);
+    return outcome(hits, staged.ok && journal.ok && !journal.value);
   } finally {
     worker.value.close();
   }
@@ -193,9 +194,10 @@ function matchWithoutStore(
  * stage files, under one deadline, and return item ids only. The regex runs in a bounded worker thread that is
  * terminated at the deadline. A bad regex, a bad deadline, a guard or store refusal, a worker error and an
  * expired deadline all return `complete: false` with the hits found so far: the caller reports not clean.
- * A project without a database still has its stage text scanned and its `-journal` file checked: it reports
- * clean only when no stage text matches and no `-journal` file is left. The scan reads the database in one read
- * transaction, whether or not the identity is enabled, and never reads or changes a published skill.
+ * A project without a database still has its stage text scanned and its `-journal` file checked: the scan is
+ * complete only when it read all stage text and no `-journal` file is left. Matching stage text is a hit.
+ * The scan reads the database in one read transaction, whether or not the identity is enabled, and never
+ * reads or changes a published skill.
  */
 export function matchCopies(p: ProjectRef, regex: unknown, deadlineMs: unknown, deps: MatchDeps): Result<MatchResult> {
   const request = parseMatchRequest(regex, deadlineMs);

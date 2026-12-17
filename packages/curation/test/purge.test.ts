@@ -1155,12 +1155,12 @@ describe('match', () => {
   });
 
   // TP-106
-  it('scans the stage text when the database is absent and reports the hit as not clean', () => {
+  it('scans the stage text when the database is absent and reports the hit with a complete scan', () => {
     const project = createTestProject();
     const stages = stagesOf({ itemId: itemId('staged'), text: `staged copy ${MARKER}` }, { itemId: itemId('other'), text: 'nothing' });
 
     expect(hitIds(matchCopies(project.project, new RegExp(MARKER), 5_000, matchDeps({ stages }))))
-      .toEqual({ ids: [itemId('staged')], complete: false });
+      .toEqual({ ids: [itemId('staged')], complete: true });
   });
 
   // TP-107
