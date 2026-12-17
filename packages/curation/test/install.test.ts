@@ -1313,6 +1313,19 @@ describe('the lifecycle at the contract boundary', () => {
     for (const code of codes) expect(ERROR_CODES).toContain(code);
   });
 
+  // TP-135, TP-155
+  it('leaves a project with no git anchor inactive: install and uninstall give ok and create nothing', () => {
+    const root = initializedRoot(false);
+    const project = unwrap(archive.checkActiveProject(root));
+    const lifecycle = lifecycleFor(tool().dir);
+
+    expect(lifecycle.install(project)).toEqual(ok(undefined));
+    expect(lifecycle.uninstall(project)).toEqual(ok(undefined));
+    expect(lifecycle.install(project)).toEqual(ok(undefined));
+
+    expect(existsSync(join(root, NAMES.dataDir, NAMES.curationDir))).toBe(false);
+  });
+
   it('maps a worker that cannot be stopped to LOCK_BUSY, and stops a live worker through the child port it was given', () => {
     const { env, claude } = installedProject();
     const store = good(openStore(env.project, { deadline: limit }));

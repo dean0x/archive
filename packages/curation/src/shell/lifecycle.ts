@@ -1,6 +1,7 @@
 import { ok } from '@internal/contract';
 import type { Doctor, ForgetParticipant, Install, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
 import { toContractResult } from '../core/errors.js';
+import type { ShellResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
 import { doctor as runDoctor } from './doctor.js';
 import type { DoctorDeps, DoctorReport } from './doctor.js';
@@ -54,6 +55,9 @@ export interface Lifecycle {
   readonly validateExecutable: (p: ProjectRef) => Result<InstallRecord>;
 }
 
+/** A project with no git anchor has no store: curation stays inactive there, so its install and uninstall are no failure. */
+const hasNoAnchor = (done: ShellResult<unknown>): boolean => !done.ok && done.error.code === 'NO_ANCHOR';
+
 export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
   const archive = options.archive ?? realArchive;
   const env = options.env ?? (() => process.env);
@@ -70,9 +74,12 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
   const lifecycle: Lifecycle = {
     install: p => {
       const done = installCuration(p, installDeps);
-      return toContractResult(done.ok ? ok(undefined) : done);
+      return toContractResult(done.ok || hasNoAnchor(done) ? ok(undefined) : done);
     },
-    uninstall: p => toContractResult(uninstallCuration(p, switchEnv)),
+    uninstall: p => {
+      const done = uninstallCuration(p, switchEnv);
+      return toContractResult(hasNoAnchor(done) ? ok(undefined) : done);
+    },
     doctor: p => runDoctor(p, doctorDeps),
     purgeParticipant: Object.freeze<PurgeParticipant>({ purge: p => toContractResult(purgeCuration(p, purgeDeps)) }),
     forgetParticipant: createForgetParticipant({
