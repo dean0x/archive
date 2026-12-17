@@ -1,30 +1,48 @@
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { NAMES, err, ok } from '@internal/contract';
-import type { ProjectRef } from '@internal/contract';
+import type { FeedbackInput, ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { captureSession, storedEvents } from '../../../tests/helpers/session-capture.js';
+import { spawnReadyChild } from '../../../tests/helpers/spawn.js';
 import { userEntry } from '../../../tests/helpers/transcript.js';
-import { writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { queue, queueNames, runWorker, runWorkerOk, turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { MAINTENANCE_HOLD_MS } from '../src/deadline.js';
+import { forgetSessions } from '../src/forget.js';
 import { archivePath } from '../src/guards.js';
+import { lockState } from '../src/lock.js';
 import { forget, reindex, rerunRedaction } from '../src/maintenance.js';
 import { checkActiveProject } from '../src/project.js';
 import { redactText } from '../src/redact/engine.js';
-import { REDACTION_DROP } from '../src/redact/runner.js';
+import { rerunRedaction as rerunSessions } from '../src/redact/rerun.js';
+import { REDACTION_DROP, createRedactionRunner } from '../src/redact/runner.js';
 import type { ThreadRunner } from '../src/redact/runner.js';
 import { findHeader, writeHeader } from '../src/store/headers.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { readState } from '../src/store/state.js';
-import { appendTombstone } from '../src/store/tombstones.js';
+import { createFeedbackWriter } from '../src/store/feedback.js';
+import { FEEDBACK_PATH } from '../src/store/paths.js';
+import { appendTombstone, readTombstones } from '../src/store/tombstones.js';
+
+// The children run the built package: run `npm run build` first.
+const interleaveChild = fileURLToPath(new URL('../../../tests/helpers/interleave-child.ts', import.meta.url));
+const redactionWorker = new URL('../dist/redact/worker-entry.js', import.meta.url);
+const NODE = ['--disable-warning=ExperimentalWarning'];
 
 let p: ProjectRef;
+const barriers: string[] = [];
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot())); });
-afterEach(() => rmSync(p.root, { recursive: true }));
+afterEach(() => {
+  rmSync(p.root, { recursive: true });
+  for (const dir of barriers.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 const state = () => unwrap(readState(p));
 const engine: ThreadRunner = { redact: (text, cap) => Promise.resolve(redactText(text, cap)), close: () => undefined, spent: () => false };
@@ -100,5 +118,106 @@ describe('rerun with the sources that an environment names', () => {
       expect(await rerunRedaction(p, bad, { makeRunner: () => engine }), String(bad)).toEqual(err('BAD_INPUT'));
     }
     expect(existsSync(join(p.root, archivePath(NAMES.state)))).toBe(false);
+  });
+});
+
+describe('maintenance beside capture and appendFeedback', () => {
+  const input: FeedbackInput = { kind: 'item_applied', item_id: 'fixture:1', session_id: null, citation: null, note: 'ok' };
+  const feedbackIds = (): string[] => readFileSync(join(p.root, FEEDBACK_PATH), 'utf8').trimEnd().split('\n')
+    .map(line => (JSON.parse(line) as { id: string }).id);
+
+  it('turns both away with LOCK_BUSY during its hold, keeps the queued item and the feedback log, and takes both after the release', async () => {
+    captureIndexed(p, SESSION, ['forgetword one']);
+    const append = createFeedbackWriter(() => createRedactionRunner(redactionWorker));
+    expect(await append(p, input)).toEqual(ok({ id: 'fb-1' }));
+    writeSession(p.root, OTHER_SESSION, turn(p.root, 1));
+    queue(p, 'Stop', OTHER_SESSION);
+
+    // A real forget holds maint.db and the main lock, with its record generation raised, at its first locked step.
+    const dir = makeBarrier();
+    barriers.push(dir);
+    const holder = spawnReadyChild(
+      process.execPath, [...NODE, interleaveChild, 'forget', 'tombstone', dir, SESSION], 'never printed', p.root, 15_000,
+    );
+    await waitForReach(dir, 'tombstone');
+
+    expect(await append(p, input)).toEqual(err('LOCK_BUSY'));
+    const blocked = await runWorker(p, { waitMs: 50 });
+    expect(blocked.ok ? 'ok' : blocked.error.code).toBe('LOCK_BUSY');
+    // Nothing was lost or half written during the hold: one feedback line, and the item is still queued.
+    expect(feedbackIds()).toEqual(['fb-1']);
+    expect(queueNames(p)).toHaveLength(1);
+    expect(findHeader(p, OTHER_SESSION)).toEqual(err('NOT_FOUND'));
+
+    release(dir, 'tombstone');
+    expect(await holder.exit).toBe(0);
+    expect(await append(p, input)).toEqual(ok({ id: 'fb-2' }));
+    await runWorkerOk(p);
+    expect(feedbackIds()).toEqual(['fb-1', 'fb-2']);
+    expect(storedEvents(p, OTHER_SESSION)).toHaveLength(2);
+    expect(queueNames(p)).toEqual([]);
+    // The forget that held the lock finished, and it did not touch the capture.
+    expect(findHeader(p, SESSION)).toEqual(err('NOT_FOUND'));
+    expect(unwrap(readTombstones(p)).map(tombstone => tombstone.session_id)).toEqual([SESSION]);
+  }, 20_000);
+});
+
+describe('the hold deadline of a maintenance run', () => {
+  /** A clock that the test moves. A slow step is a step that moves it past the hold deadline. */
+  function slowClock() {
+    let now = 0;
+    return { clock: () => now, slow: () => { now += MAINTENANCE_HOLD_MS + 1; } };
+  }
+
+  it.each([['tombstone', 0], ['delete', 1]] as const)(
+    'stops a forget at the next check after a slow %s step, releases the lock, and a retry finishes the delete',
+    (slowStep, tombstones) => {
+      captureIndexed(p, SESSION, ['forgetword one']);
+      captureIndexed(p, OTHER_SESSION, ['keepword two']);
+      const { clock, slow } = slowClock();
+      const steps: string[] = [];
+      const stopped = forgetSessions(p, [SESSION], {
+        clock, onStep: step => { steps.push(step); if (step === slowStep) slow(); },
+      });
+
+      expect(stopped).toEqual(err('LOCK_BUSY'));
+      // No step ran after the slow one: the deadline is checked between steps, so only that step overran.
+      expect(steps.at(-1)).toBe(slowStep);
+      expect(lockState(p)).toEqual(ok('free'));
+      expect(unwrap(readTombstones(p))).toHaveLength(tombstones);
+      // The step after the slow one did not run, so the session files are still there and the index is the old one.
+      expect(unwrap(findHeader(p, SESSION)).session_id).toBe(SESSION);
+      expect(hits('keepword')).toBe(1);
+
+      expect(unwrap(forget(p, [SESSION]))).toMatchObject({ sessions: 1 });
+      expect(findHeader(p, SESSION)).toEqual(err('NOT_FOUND'));
+      expect(unwrap(readTombstones(p))).toHaveLength(1);
+      expect(hits('forgetword')).toBe(0);
+      expect(hits('keepword')).toBe(1);
+    },
+  );
+
+  it('lets a rerun hold finish its one step after a slow step and releases the lock before the next step', async () => {
+    captureIndexed(p, SESSION, ['wordone']);
+    const { clock, slow } = slowClock();
+    const locks: string[] = [];
+    let slowed = false;
+    const report = unwrap(await rerunSessions(p, {
+      makeRunner: () => engine, ruleset: { rules: 'fixture', version: 9 }, clock,
+      onStep: step => {
+        // `lockState` takes the lock itself, so it is probed only at a step that runs outside the main lock.
+        if (slowed && (step === 'sampled' || step === 'headers')) locks.push(String(unwrap(lockState(p))));
+        if (step === 'events') {
+          slow();
+          slowed = true;
+        }
+      },
+    }));
+
+    expect(report).toMatchObject({ sessions: 1 });
+    expect(slowed).toBe(true);
+    expect(locks.length).toBeGreaterThan(0);
+    expect(locks.every(state => state === 'free')).toBe(true);
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['wordone']);
   });
 });
