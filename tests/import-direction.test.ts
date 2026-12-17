@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { NAMES } from '@internal/contract';
 import { preProcessFile } from 'typescript';
-import { expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 const packages = fileURLToPath(new URL('../packages/', import.meta.url));
 const dependencies = {
@@ -102,39 +102,103 @@ it('keeps the test seams out of the bin, the environment and the arguments', () 
 
 const dist = join(packages, 'cli', 'dist');
 
-it('keeps SQLite and the runner worker off the bundled hook path', () => {
-  const pending = [join(dist, 'bin.js')];
+interface ImportEdge {
+  readonly id: string;
+  /** The edge is a call `import(...)`, which loads its target at the first call, and not a static import. */
+  readonly dynamic: boolean;
+}
+
+/** The text before a specifier that makes its import a call `import(`: the call, then any space, then the quote. */
+const DYNAMIC_IMPORT_CALL = /\bimport\s*\(\s*["'`]?$/u;
+const DYNAMIC_LOOKBEHIND = 32;
+
+function importEdges(source: string): ImportEdge[] {
+  return preProcessFile(source, true, true).importedFiles.map(item => ({
+    id: item.fileName,
+    dynamic: DYNAMIC_IMPORT_CALL.test(source.slice(Math.max(0, item.pos - DYNAMIC_LOOKBEHIND), item.pos)),
+  }));
+}
+
+// The detached capture worker, the lifecycle steps (install lock, purge, data folder), the doctor, the recall
+// engine, the MCP command, the MCP server and the maintenance run (forget, reindex, rerun, match) may load the lock,
+// SQLite and the runner. A hook never runs them: each is a dynamic import that its own command takes at the first call
+// (the internal command, `init`, `uninstall`, `doctor`, `recall`, `mcp`, `forget`, `redact` and `reindex`). The
+// feedback writer and the secret scan load at their first call (`appendFeedback`, `loadSecretScan`). The curation
+// lifecycle, its commands and its worker load the same way. The name of a chunk does not make it lazy: a static import
+// of such a chunk loads it with its importer, so the walk follows that edge.
+const LAZY_CHUNK = /(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine|mcp|server|maintenance|feedback|public-scan|lifecycle|cli)-[A-Z0-9]{8}\.js$/u;
+const isLazyEdge = (edge: ImportEdge): boolean => edge.dynamic && LAZY_CHUNK.test(edge.id);
+
+/** Walk the chunks that a hook loads, from the entry, at most `limit` chunks. `read` gives the text of a chunk. */
+function walkHookPath(entry: string, limit: number, read: (file: string) => string) {
+  const pending = [entry];
   const visited = new Set<string>();
   const forbidden: string[] = [];
   const skipped: string[] = [];
-  const limit = readdirSync(dist).length;
   for (let i = 0; i < limit && pending.length > 0; i += 1) {
     const file = pending.shift();
     if (file === undefined) break;
     visited.add(file);
-    const source = readFileSync(file, 'utf8');
+    const source = read(file);
     const heavy = /^\/\/ .*archive\/src\/(?:redact\/|(?:sqlite|lock|index|mcp|recall)(?:[./-]|$)).*/gmu;
     forbidden.push(...(source.match(heavy) ?? []));
-    for (const id of importSpecifiers(source)) {
-      // The detached capture worker, the lifecycle steps (install lock, purge, data folder), the doctor, the recall
-      // engine, the MCP command, the MCP server and the maintenance run (forget, reindex, rerun, match) may load the lock,
-      // SQLite and the runner. A hook never runs them: each is a dynamic import that its own command takes at the first call
-      // (the internal command, `init`, `uninstall`, `doctor`, `recall`, `mcp`, `forget`, `redact` and `reindex`). The
-      // feedback writer and the secret scan load at their first call (`appendFeedback`, `loadSecretScan`). The curation
-      // lifecycle, its commands and its worker load the same way.
-      if (/(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine|mcp|server|maintenance|feedback|public-scan|lifecycle|cli)-[A-Z0-9]{8}\.js$/u.test(id)) {
-        skipped.push(id);
+    for (const edge of importEdges(source)) {
+      if (isLazyEdge(edge)) {
+        skipped.push(edge.id);
         continue;
       }
-      if (/node:(?:sqlite|worker_threads)|(?:^|\/)(?:worker-entry|lock|index|mcp|recall)(?:[.-]|$)/u.test(id)) {
-        forbidden.push(id);
+      if (/node:(?:sqlite|worker_threads)|(?:^|\/)(?:worker-entry|lock|index|mcp|recall)(?:[.-]|$)/u.test(edge.id)) {
+        forbidden.push(edge.id);
       }
-      if (id.startsWith('.')) {
-        const target = resolve(dirname(file), id);
+      if (edge.id.startsWith('.')) {
+        const target = resolve(dirname(file), edge.id);
         if (!visited.has(target) && !pending.includes(target)) pending.push(target);
       }
     }
   }
+  return { pending, visited, forbidden, skipped };
+}
+
+it('classifies an import as lazy only when it is a dynamic import of a lazy chunk', () => {
+  const source = [
+    'import { a } from "./feedback-AAAAAAAA.js";',
+    'const b = await import("./lifecycle-BBBBBBBB.js");',
+    'const c = await import( "./hook-CCCCCCCC.js" );',
+    'const d = await import(`./cli-DDDDDDDD.js`);',
+  ].join('\n');
+
+  expect(importEdges(source).map(edge => [edge.id, isLazyEdge(edge)])).toEqual([
+    ['./feedback-AAAAAAAA.js', false], ['./lifecycle-BBBBBBBB.js', true], ['./hook-CCCCCCCC.js', false], ['./cli-DDDDDDDD.js', true],
+  ]);
+});
+
+describe('the walk of the hook path', () => {
+  const entry = '/dist/bin.js';
+  const bundle = (lifecycleEdge: string): Readonly<Record<string, string>> => ({
+    '/dist/bin.js': 'const { runHook } = await import("./hook-AAAAAAAA.js");',
+    '/dist/hook-AAAAAAAA.js': lifecycleEdge,
+    '/dist/lifecycle-BBBBBBBB.js': '// ../archive/src/sqlite.ts\nimport "node:sqlite";',
+  });
+  const walk = (files: Readonly<Record<string, string>>) => walkHookPath(entry, Object.keys(files).length, file => files[file] ?? '');
+
+  it('finds SQLite behind a static import of a chunk that has the name of a lazy chunk', () => {
+    const walked = walk(bundle('import { stop } from "./lifecycle-BBBBBBBB.js";'));
+
+    expect(walked.skipped).toEqual([]);
+    expect(walked.forbidden).toEqual(['// ../archive/src/sqlite.ts', 'node:sqlite']);
+  });
+
+  it('does not enter a chunk that a dynamic import loads at its first call', () => {
+    const walked = walk(bundle('const { stop } = await import("./lifecycle-BBBBBBBB.js");'));
+
+    expect(walked.skipped).toEqual(['./lifecycle-BBBBBBBB.js']);
+    expect(walked.forbidden).toEqual([]);
+    expect(walked.visited.has('/dist/lifecycle-BBBBBBBB.js')).toBe(false);
+  });
+});
+
+it('keeps SQLite and the runner worker off the bundled hook path', () => {
+  const { pending, visited, forbidden, skipped } = walkHookPath(join(dist, 'bin.js'), readdirSync(dist).length, file => readFileSync(file, 'utf8'));
   expect(pending).toEqual([]);
   expect([...visited]).toEqual(expect.arrayContaining([expect.stringMatching(/\/hook-[^/]+\.js$/u)]));
   expect(forbidden).toEqual([]);
