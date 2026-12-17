@@ -63,6 +63,9 @@ Each call returns a `Result`. Check `ok` before you use `value`.
 - Use `scanSecrets` for text up to 64 KiB. Its `hits` use UTF-16 offsets. The end is exclusive.
   The synchronous scan omits the [worker-only rules](packages/archive/src/redact/rule-accounting.ts).
 - Use `await appendFeedback(project, input)` to add feedback. The worker checks the note before the archive takes the lock.
+- Use `await forgetSessions(project, sessionIds)` to forget sessions. It writes a tombstone for each session, deletes its files and builds a new index. It takes 1 to 1,000 session IDs.
+- Use `await reindexArchive(project)` to build a new index from the record. Use `await rerunRedaction(project, env)` to apply the current redaction rules again to every stored string. `env` names the Claude Code folder, so the run can read the original text of a session that still exists.
+- Set `retention_days` in `.archive/config.json` to expire sessions that are older than that many days. The capture worker checks once a day. A value of 0 or no value keeps every session.
 - If a call returns `LOCK_BUSY`, retry later. The capped error log can omit entries if two hooks write at once.
 
 ## Curation API
