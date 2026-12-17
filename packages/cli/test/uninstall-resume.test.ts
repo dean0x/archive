@@ -5,6 +5,7 @@ import { checkActiveProject } from '@internal/archive';
 import { NAMES } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { runDoctor } from '../src/commands/doctor.js';
@@ -16,6 +17,8 @@ const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const crashChild = fileURLToPath(new URL('../../../tests/helpers/install-crash-child.ts', import.meta.url));
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+// The curation install needs a trusted `claude` file on the search path. The tests use the fake one.
+useFakeClaude();
 
 const contextFor = (cwd: string) => ({ cwd, node: process.execPath, entry: bin, registry });
 const anchorPath = (root: string) => join(root, NAMES.gitDir, NAMES.anchor);

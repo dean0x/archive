@@ -7,6 +7,7 @@ import { loadLifecycle } from '@internal/archive';
 import { NAMES, ok } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { runInit } from '../src/commands/init.js';
@@ -22,6 +23,8 @@ const RACE_TIMEOUT_MS = 3 * HANG_LIMIT_MS;
 const KILL_WAIT_MS = 5_000;
 const roots: string[] = [];
 const live = new Set<ChildProcess>();
+// The curation install needs a trusted `claude` file on the search path. The tests use the fake one.
+useFakeClaude();
 
 /** End a child that still runs and wait, for a bounded time, until it has ended. */
 function stopChild(child: ChildProcess): Promise<void> {

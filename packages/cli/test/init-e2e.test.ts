@@ -6,6 +6,7 @@ import { hookEntries, install, preflightInit, loadLifecycle, settingsFile } from
 import { HOOK_EVENTS, NAMES, ok } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
@@ -15,6 +16,14 @@ import { registry } from '../src/registry.js';
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+// The curation install needs a trusted `claude` file on the search path. The tests use the fake one.
+useFakeClaude();
+
+/** The report of the archive in the output of `doctor`: the text between its name and the report of the next module. */
+function archiveReport(text: string): Record<string, unknown> {
+  const end = text.indexOf(`\n${NAMES.curationDir}: `);
+  return JSON.parse(text.slice(NAMES.archiveDir.length + 2, end === -1 ? undefined : end)) as Record<string, unknown>;
+}
 
 function fresh(git: boolean): string {
   const root = emptyRoot(git);
@@ -48,6 +57,8 @@ it.each([true, false])('writes the data folder, the settings keys, the install r
   expect(JSON.parse(readFileSync(dataPath(root, NAMES.project), 'utf8'))).toMatchObject({ schema: 1, remote: null });
   expect(existsSync(dataPath(root, NAMES.archiveDir, NAMES.install))).toBe(true);
   expect(existsSync(join(root, NAMES.gitDir, NAMES.anchor))).toBe(git);
+  // Curation installs its store only in a project with a git anchor; with none it stays inactive and init still succeeds.
+  expect(existsSync(dataPath(root, NAMES.curationDir))).toBe(git);
   const settings = readSettings(root);
   expect(settings).toMatchObject({ autoMemoryEnabled: false, autoDreamEnabled: false });
   const expected = unwrap(hookEntries(root, { node: process.execPath, entry: bin }));
@@ -216,7 +227,8 @@ it('prints the report of the doctor with the hook entries of this bin all presen
   expect(run).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   const text = run.kind === 'clean' ? run.stdout : '';
   expect(text.startsWith(`${NAMES.archiveDir}: {`)).toBe(true);
-  const report = JSON.parse(text.slice(NAMES.archiveDir.length + 2)) as Record<string, unknown>;
+  expect(text).toContain(`\n${NAMES.curationDir}: {`);
+  const report = archiveReport(text);
   expect(report).toMatchObject({ fts5: 'ok', lock: 'free', untrusted: [], hooks: { missing: [], foreign: [] } });
   expect(report).toMatchObject({ capture: { uncapturedBytes: { kind: 'exact', bytes: 0 } }, sizes: { archiveBytes: { kind: 'exact' } } });
   expect(text).not.toContain(root);
@@ -229,7 +241,7 @@ it('prints a size that it could not count as unknown and never as zero', () => {
     input: '', cwd: root, env: { ...process.env, HOME: '', [NAMES.claudeConfigDirEnv]: '' },
   });
   const text = run.kind === 'clean' ? run.stdout : '';
-  const report = JSON.parse(text.slice(NAMES.archiveDir.length + 2)) as { capture: { uncapturedBytes: unknown } };
+  const report = archiveReport(text) as { capture: { uncapturedBytes: unknown } };
   expect(report.capture.uncapturedBytes).toEqual({ kind: 'unknown' });
 });
 

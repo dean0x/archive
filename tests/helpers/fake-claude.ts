@@ -1,6 +1,7 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
+import { afterAll, beforeAll } from 'vitest';
 
 /** What the fake keeps for one server entry: the command, the arguments and the scope that `get` prints. */
 export interface FakeEntry {
@@ -41,7 +42,8 @@ export interface FakeClaude {
 
 // The fake stores entries the way Claude Code does: the local scope is keyed by the path of the main checkout, so a
 // linked worktree reads and writes the same key (probe TP-68). It knows only the three commands that the tool runs
-// and refuses any other shape of argv with exit 2, so a change of the route fails a test.
+// and refuses any other shape of argv with exit 2, so a change of the route fails a test. The one other call is the
+// version probe of the curation install: `--version` prints a supported version and goes into no call record.
 const SCRIPT = String.raw`const fs = require('node:fs');
 const path = require('node:path');
 const dir = __dirname;
@@ -49,6 +51,10 @@ const read = (name, fallback) => {
   try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { return fallback; }
 };
 const argv = process.argv.slice(2);
+if (argv.length === 1 && argv[0] === '--version') {
+  process.stdout.write('2.1.300 (Claude Code)\n', () => process.exit(0));
+  return;
+}
 const cwd = process.cwd();
 fs.appendFileSync(path.join(dir, 'calls.jsonl'), JSON.stringify({ argv, cwd, internal: process.env.ARCHIVE_INTERNAL ?? null }) + '\n');
 const mode = read('mode.json', {});
@@ -144,4 +150,28 @@ export function installFakeClaude(): FakeClaude {
 export function envWithoutClaude(): NodeJS.ProcessEnv {
   const folders = (process.env['PATH'] ?? '').split(delimiter).filter(folder => folder !== '' && !existsSync(join(folder, 'claude')));
   return { ...process.env, PATH: folders.join(delimiter) };
+}
+
+/**
+ * Put a fake `claude` first on the search path of this test file, so that `init` can install curation, whether the test
+ * calls the commands in this process or starts the built bin. The path holds the real folder of the fake, because the
+ * curation install refuses a `claude` behind a link. The old search path comes back after the last test.
+ */
+export function useFakeClaude(): () => FakeClaude {
+  let claude: FakeClaude | undefined;
+  let before: string | undefined;
+  beforeAll(() => {
+    before = process.env['PATH'];
+    claude = installFakeClaude();
+    process.env['PATH'] = [realpathSync(claude.dir), dirname(process.execPath), before ?? '/usr/bin:/bin'].join(delimiter);
+  });
+  afterAll(() => {
+    if (before === undefined) delete process.env['PATH'];
+    else process.env['PATH'] = before;
+    claude?.dispose();
+  });
+  return () => {
+    if (claude === undefined) throw new Error('The fake claude is not installed before the first test');
+    return claude;
+  };
 }
