@@ -3,7 +3,7 @@ feature: archive-foundation
 name: Archive foundation (contract, archive, cli)
 description: "Use when changing capture, the worker, the writer, init, uninstall, purge, doctor, hook dispatch, locks, redaction or contract names. Keywords: archive, ProjectRef, lock, queue, hook, purge, redaction."
 category: architecture
-directories: [packages/contract/src, packages/archive/src/capture, packages/archive/src/install, packages/archive/src/redact, packages/archive/src/parser, packages/archive/src/store, packages/archive/src (handlers.ts, fsx.ts, sqlite.ts), packages/cli/src, tests]
+directories: [packages/contract/src, packages/archive/src/capture, packages/archive/src/install, packages/archive/src/redact, packages/archive/src/parser, packages/archive/src/store, packages/archive/src/index, packages/archive/src (handlers.ts, fsx.ts, sqlite.ts), packages/cli/src, tests]
 created: 2026-12-14
 updated: 2026-12-16
 ---
@@ -15,7 +15,7 @@ updated: 2026-12-16
 - **KB-INV-1** The contract package does no I/O. It parses unknown input at the boundary and returns a `Result` with a fixed error code and a fixed message.
 - **KB-INV-2** Every file and folder name comes from contract `NAMES` and the id parsers. Pass a root-relative path to `guardPath` before any I/O.
 - **KB-INV-3** Only the archive project checks give the `ProjectRef` brand. Never build, copy or serialize a `ProjectRef` by hand.
-- **KB-INV-4** Each package has one SQLite owner file. In the archive it is `packages/archive/src/sqlite.ts`, and only `lock.ts` imports that wrapper. In curation it is `packages/curation/src/shell/db.ts`. `tests/import-direction.test.ts` enforces the owner list. SQLite never loads on the hook path (KB-INV-5).
+- **KB-INV-4** Each package has one SQLite owner file. In the archive it is `packages/archive/src/sqlite.ts`, and only `lock.ts` and `index/db.ts` import that wrapper. In curation it is `packages/curation/src/shell/db.ts`. `tests/import-direction.test.ts` enforces the owner list. SQLite never loads on the hook path (KB-INV-5).
 - **KB-INV-5** The built hook bundle never loads the lock, sqlite, the archive index or the redaction worker. A test walks the built chunk graph.
 - **KB-INV-6** After a holder gets `lock.db` or `maint.db`, it compares `fstat` of its handle with `lstat` of the path. If it cannot find the descriptor, it fails closed.
 - **KB-INV-7** Every hook path exits 0 and writes stdout at most once. Each handler runs under a time budget.
@@ -51,7 +51,7 @@ updated: 2026-12-16
 
 This area is the base of the session archive. It has three packages. `contract` holds types, parsers, error codes and names. `archive` holds project checks, guarded file access, the lock, the capture path (queue, worker, parser, writer), redaction, and the install, purge and doctor steps. `cli` holds the private `bin`, the hook dispatcher, the lifecycle commands (`init`, `uninstall`, `doctor`) and the registry of modules.
 
-Capture works in two processes. The hook parent writes one work item and may start a detached worker. The worker reads the Claude Code transcript, redacts it, and writes batches under the main lock. The search index and the curation module are not part of this area yet (the writer takes an injected `Indexer`, and the default one does nothing). The base must stay safe for a hook that runs on every Claude Code event, so most rules here limit what the hook path can load, touch or print.
+Capture works in two processes. The hook parent writes one work item and may start a detached worker. The worker reads the Claude Code transcript, redacts it, and writes batches under the main lock. The curation module is not part of this area yet. The search index (`index/*`) is written by the worker only; the writer takes an injected `Indexer`, and the worker supplies the real one. The base must stay safe for a hook that runs on every Claude Code event, so most rules here limit what the hook path can load, touch or print.
 
 ## System Context
 
@@ -129,7 +129,17 @@ Capture works in two processes. The hook parent writes one work item and may sta
 - `parseSession` takes no lock. It reads the new complete lines from the stored offsets (`source-reader.ts`), maps each line to a draft (`map.ts`), applies rule 7 to every block (also blocks that an earlier capture stored), redacts every stored string, and returns a `CaptureBatch`. It needs the HMAC key of `state.json` and never makes one. A batch is bounded by `MAX_BATCH_BYTES` and `MAX_BATCH_EVENTS`, and `done` is false when more is left.
 - `writeBatch` writes one batch in one hold of the main lock: tombstones check, generation raise, initial header, tail repair, append, offsets file, header, publish, index (`WRITE_STEPS`; `onStep` and `pause` are the test seams). After the append, the next steps run to the end, so a half-published capture waits only for the next repair.
 - The next seq comes from the last line of the events file, never from the header. Events whose `source_uid` is stored are not appended again.
-- The index step never undoes the earlier steps. If it does not finish, `indexed` is false and the next hold catches up. `repairAtStart` (once per worker run, under the lock) makes the state file, purges tombstoned sessions, gives headers to valid lines above `event_count`, raises `published`, and catches the index up. `cleanStaging` removes index leftovers only under `maint.db`.
+- The index step never undoes the earlier steps. If it does not finish, `indexed` is false and the next hold catches up. `repairAtStart` (once per worker run, under the lock) makes the state file, purges tombstoned sessions, gives headers to valid lines above `event_count`, raises `published`, and catches the index up. It reports `rebuild: true` when the index needs a new generation. `cleanStaging` removes index leftovers only under `maint.db`.
+
+### Index (`index/*`)
+
+- The index is `index-<gen>.db` in rollback journal mode, a cache of the record. `index/db.ts` opens it through `sqlite.ts` only after `guardPath` on the file and its journal, wal and shm names. `openDatabase` also compares the connection descriptor with the path, refuses a header in write-ahead log mode, and needs `journal_mode` `delete`. A failed guard is `UNTRUSTED_FILE`: nothing opens, repairs or replaces the file, search fails, and capture goes on.
+- `schema.ts` holds the tables: `meta` (schema version), `sessions` (per-session `indexed_seq`), `events` and the external-content `events_fts` (unicode61, `remove_diacritics 2`). A row leaves `events_fts` only through the FTS5 `delete` command with its stored text. A database with tables but no version row is another tool's file (`UNTRUSTED_FILE`); another version is `stale` and is replaced, never changed.
+- `writer.ts` (`createIndexer`) is the `Indexer`. It indexes the range above `indexed_seq` up to `event_count` from the record, in transactions of at most 1,000 rows, with a deadline check between them. A gap of 1,000 or less reads the end of the events file; a larger gap scans from the start. `rebuild: true` in an `IndexStep` asks for a new generation (stale schema, an index ahead of the record, or rows of a forgotten session). Rows of a retention tombstone are deleted in place with secure delete, then `optimize`.
+- `rebuild.ts` builds a staging file `index-<gen+1>.<pid>.<rand>.tmp` from the record outside the main lock. The `MaintenanceHold` argument is the proof that the caller holds `maint.db`; only `withMaintenance` makes it.
+- `generation.ts` publishes: sample `gen_record` and `index_gen` in a short main-lock hold, build, then under the lock check both again, rename the staging file to `index-<gen+1>.db`, write `index_gen`, unlink the old file and journal. A changed generation builds again, at most 3 times, then `LOCK_BUSY`. `replaceIndex` runs the end-of-run cleanup (`removeStaleIndexFiles`) while it still holds `maint.db`. `publishLocked` is the same publish for a caller that holds the main lock already (`forget`).
+- `openReader` reads `index_gen`, opens that file read only for one request and returns a handle that the caller closes. A missing file reads `index_gen` once more and tries once more, then `NOT_FOUND`. A busy wait that runs out is `LOCK_BUSY`, also for a hot journal that only a write open can roll back.
+- The worker supplies the real `Indexer` by default. At start, when repair reports `rebuild`, it runs `replaceIndex` after the repair lock is free; a busy `maint.db` or a failure leaves the old index for the next start, and only `NOT_ACTIVE` stops the worker.
 
 ### Install, uninstall, purge and doctor (`install/*`, `packages/cli/src/commands/*`)
 
@@ -205,6 +215,7 @@ Capture works in two processes. The hook parent writes one work item and may sta
 - `packages/archive/src/index.ts` — the public entry point of the archive package.
 - `packages/archive/src/project.ts`, `guards.ts`, `fsx.ts` — project checks, path guards, private file access, descriptor scan.
 - `packages/archive/src/lock.ts`, `sqlite.ts`, `deadline.ts` — lock, the only sqlite wrapper, hold deadline.
+- `packages/archive/src/index/*` — index database opener and reader, schema, writer, rebuild, generation publish.
 - `packages/archive/src/errlog.ts`, `hook-source.ts`, `handlers.ts` — capped error log, hook project source, the capture handler.
 - `packages/archive/src/capture/*` — queue, pid hint, spawn, worker, catch-up, backfill, source location.
 - `packages/archive/src/parser/*`, `store/writer.ts`, `store/repair.ts` — session parser, batch writer, start repair.

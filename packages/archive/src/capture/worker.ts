@@ -7,6 +7,8 @@ import { CAPTURE_HOLD_MS } from '../deadline.js';
 import { logError } from '../errlog.js';
 import { gitHead } from '../git.js';
 import { checkWriterFiles } from '../guards.js';
+import { replaceIndex } from '../index/generation.js';
+import { createIndexer } from '../index/writer.js';
 import { withLock } from '../lock.js';
 import { parseSession } from '../parser/session.js';
 import type { SessionSource } from '../parser/session.js';
@@ -542,10 +544,20 @@ function hasMoreWork(context: Context): Result<boolean> {
 }
 
 function repairStart(p: ProjectRef, options: WorkerOptions): Result<void> {
+  let rebuild = false;
   for (let run = 0; run < REPAIR_RUNS; run += 1) {
     const repaired = repairAtStart(p, options);
     if (!repaired.ok) return repaired;
+    rebuild = rebuild || repaired.value.rebuild;
     if (repaired.value.complete) break;
+  }
+  if (rebuild) {
+    // The lock of repair is free here: a new generation is built outside it, and its run cleans up. A busy
+    // maintenance run, or a failure, leaves the old index for the next start. A guard failure of the index never
+    // stops capture.
+    const replaced = replaceIndex(p);
+    if (replaced.ok) return ok(undefined);
+    if (replaced.error.code === 'NOT_ACTIVE') return replaced;
   }
   // The cleanup waits for nothing. A busy maintenance run, or a failure of one file, leaves it for the next start.
   const cleaned = cleanStaging(p);
@@ -598,10 +610,12 @@ function copyEnv(input: unknown): Result<NodeJS.ProcessEnv> {
 /**
  * The capture worker (contract 9.1b). It finds its project again from `CLAUDE_PROJECT_DIR`, runs all four project
  * checks, and writes nothing if they fail or if the root differs from `ARCHIVE_PROJECT_ROOT`. It checks the writer
- * files before it creates `worker.pid`. Then it repairs, drains the queue oldest first in rounds (at most 20), and
- * leaves what remains for the next hook. A failure is a result, never a throw.
+ * files before it creates `worker.pid`. Then it repairs, builds a new index generation if repair asks for one, drains
+ * the queue oldest first in rounds (at most 20), and leaves what remains for the next hook. A failure is a result,
+ * never a throw.
  */
-export async function runCaptureWorker(input: NodeJS.ProcessEnv, options: WorkerOptions = {}): Promise<Result<WorkerReport>> {
+export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOptions = {}): Promise<Result<WorkerReport>> {
+  const options: WorkerOptions = { ...given, indexer: given.indexer ?? createIndexer() };
   const copied = copyEnv(input);
   if (!copied.ok) return copied;
   const env = copied.value;
