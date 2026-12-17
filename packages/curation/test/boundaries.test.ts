@@ -193,8 +193,9 @@ describe('package boundaries', () => {
   });
 
   // TP-159
-  it('keeps the child process imports in git.ts, which runs git, and spawn.ts, which starts the claude command', () => {
-    expect(filesImporting(ref => !ref.typeOnly && ref.spec === 'node:child_process')).toEqual(['shell/git.ts', 'shell/spawn.ts']);
+  it('keeps the child process imports in git.ts, which runs git, launch.ts, which starts the worker, and spawn.ts, which starts the claude command', () => {
+    expect(filesImporting(ref => !ref.typeOnly && ref.spec === 'node:child_process'))
+      .toEqual(['shell/git.ts', 'shell/launch.ts', 'shell/spawn.ts']);
   });
 });
 
@@ -257,11 +258,11 @@ describe('the hook path imports', () => {
 
 describe('no second path guard', () => {
   // TP-159
-  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets ten files use it', () => {
+  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets eleven files use it', () => {
     expect([...new Set(specs('shell/fsguard.ts'))].sort()).toEqual(['@internal/contract', 'node:fs', 'node:path']);
     const users = filesImporting(ref => /(^|\/)fsguard\.js$/u.test(ref.spec));
     expect(users).toEqual([
-      'shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/executable.ts', 'shell/guarded-file.ts',
+      'shell/children.ts', 'shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/executable.ts', 'shell/guarded-file.ts',
       'shell/promote.ts', 'shell/purge-files.ts', 'shell/spawn-hint.ts', 'shell/spawn.ts', 'shell/store.ts',
     ]);
   });
@@ -552,7 +553,7 @@ describe('the PR 1 boundary: a library with no activation', () => {
   it('exports the library: the participants, the lifecycle, the worker, the command descriptors and their formatters', () => {
     expect(Object.keys(curation).sort()).toEqual([
       'WATCHDOG_MS', 'acceptCommand', 'commands', 'createForgetParticipant', 'createLifecycle', 'createVersionRunner',
-      'createWorkerDeps', 'doctor', 'forgetParticipant', 'formatMutation', 'formatPromote', 'formatPurge', 'formatShow',
+      'createWorkerDeps', 'doctor', 'formatMutation', 'formatPromote', 'formatPurge', 'formatShow',
       'formatStatus', 'install', 'pinCommand', 'promoteCommand', 'purgeCommand', 'purgeParticipant', 'restoreCommand',
       'retireCommand', 'runWorker', 'showCommand', 'statusCommand', 'uninstall', 'unpinCommand', 'validateExecutable',
     ]);

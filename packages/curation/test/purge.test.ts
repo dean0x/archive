@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, Citation, ForgetParticipant, Result, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { toContractResult } from '../src/core/errors.js';
+import { curationErr, toContractResult } from '../src/core/errors.js';
 import type { ShellResult } from '../src/core/errors.js';
 import { INDEX_FILE, MARKER_FILE, parseIndexFile } from '../src/core/hook-files.js';
 import { parseForgetSessions, parseMatchRequest, planDeletions } from '../src/core/purge.js';
@@ -19,7 +19,6 @@ import { refreshIndexFile } from '../src/shell/index-file.js';
 import { archive } from '../src/shell/ports.js';
 import { matchCopies } from '../src/shell/match.js';
 import type { MatchDeps } from '../src/shell/match.js';
-import { forgetParticipant } from '../src/index.js';
 import { completeForget, createForgetParticipant, drainDeletions, failClosedChildren, prepareForget } from '../src/shell/purge.js';
 import type { ChildControl, ForgetOptions, PurgeArchive, PurgeDeps } from '../src/shell/purge.js';
 import { purgeItems, purgeSessions, settlePurgeDebt } from '../src/shell/purge-tx.js';
@@ -483,14 +482,19 @@ const LIVE_EVENT = { kind: 'user' } as unknown as ArchiveEvent;
 
 interface ChildSpy extends ChildControl {
   readonly stopped: ClaimInfo[];
+  /** What `current` read at the moment of each call. */
+  readonly seen: Array<ShellResult<ClaimInfo | null>>;
 }
 
 function childSpy(result: ShellResult<void> = ok(undefined), during: () => void = () => undefined): ChildSpy {
   const stopped: ClaimInfo[] = [];
+  const seen: Array<ShellResult<ClaimInfo | null>> = [];
   return {
     stopped,
-    stopOwned: owner => {
+    seen,
+    stopOwned: (owner, current) => {
       stopped.push(owner);
+      seen.push(current());
       during();
       return result;
     },
@@ -613,7 +617,7 @@ describe('prepare', () => {
   });
 
   // TP-95
-  it('stops the child of a live claim before it writes the row', () => {
+  it('records the row first, so that the worker of a live claim sees it, and then waits for that child to exit', () => {
     const env = setup();
     seedWorld(env);
     claimAt(env, T0, 4242);
@@ -622,8 +626,10 @@ describe('prepare', () => {
 
     good(prepareForget(env.store, depsOf({ children, now: () => T0 + 10 }), [sid(S1)]));
 
-    expect(children.stopped).toEqual([{ generation: 1, pid: 4242, claimedMs: T0, heartbeatMs: T0 }]);
-    expect(rowsDuringStop).toBe(0);
+    const owner = { generation: 1, pid: 4242, claimedMs: T0, heartbeatMs: T0 };
+    expect(children.stopped).toEqual([owner]);
+    expect(children.seen).toEqual([ok(owner)]);
+    expect(rowsDuringStop).toBe(1);
     expect(count(env, 'pending_purges')).toBe(1);
   });
 
@@ -649,7 +655,8 @@ describe('prepare', () => {
 
     expect(result).toMatchObject({ ok: false, error: { code: 'IO_ERROR' } });
     expect(count(env, 'pending_purges')).toBe(0);
-    expect(revisionOf(env)).toBe(before);
+    // The rows were there for a moment: the commit of a child that began before the call is stale.
+    expect(revisionOf(env)).toBeGreaterThan(before);
   });
 
   it('fails closed by default when a live claim exists, because no child control is bound yet', () => {
@@ -1583,9 +1590,9 @@ describe('the forget participant', () => {
     expect(participant.match(project.project, /x/, 1_000)).toEqual(ok({ hits: [], complete: true }));
   });
 
-  it('exports the library participant bound to the real archive', () => {
+  it('builds the library participant bound to the real archive', () => {
     const project = createTestProject();
-    const typed: ForgetParticipant = forgetParticipant;
+    const typed: ForgetParticipant = createForgetParticipant();
 
     expect(Object.keys(typed).sort()).toEqual(['complete', 'match', 'prepare']);
     expect(typed.prepare(project.project, [sid(S1)])).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
@@ -1788,7 +1795,7 @@ describe('the time budget of one call', () => {
     expect(waits).toEqual([...waits].sort((a, b) => b - a));
   });
 
-  it('gives the write of a prepare only the time that is left after the child stopped', () => {
+  it('gives the write of a prepare the time of the call, and each read after the wait for the child a new budget', () => {
     const env = setup();
     claimAt(env, T0, 4242);
     const clock = fakeClock();
@@ -1797,9 +1804,11 @@ describe('the time budget of one call', () => {
 
     good(prepareForget(env.store, depsOf({ children, now: () => T0 + 10 }), [sid(S1)], deadlineIn(1_000, clock.now)));
 
-    expect(lockWaits(calls, 'BEGIN')).toEqual([1_000, 1_000]);
-    expect(lockWaits(calls, 'BEGIN IMMEDIATE')).toEqual([700]);
-    expect(lockWaits(calls, 'COMMIT').at(-1)).toBe(700);
+    // The two reads before the write run on the call deadline. The reads of the claim before and after the wait have
+    // the budget of one call (500 ms), because the wait for the child takes nothing from the deadline of the write.
+    expect(lockWaits(calls, 'BEGIN')).toEqual([1_000, 1_000, 500, 500]);
+    expect(lockWaits(calls, 'BEGIN IMMEDIATE')).toEqual([1_000]);
+    expect(lockWaits(calls, 'COMMIT')[0]).toBe(1_000);
   });
 
   it('stops a drain between pages when the deadline is spent, and a later call finishes from the cursor', () => {
@@ -1842,19 +1851,28 @@ describe('the time budget of one call', () => {
     expect(revisionOf(env)).toBe(before);
   });
 
-  it('writes no row when the deadline ends while the child stops, and a retry finds it', () => {
+  it('keeps the recorded row when the deadline of the call ends while the child stops: the wait has its own bound', () => {
     const env = setup();
     claimAt(env, T0, 4242);
     const clock = fakeClock();
     const children = childSpy(ok(undefined), () => clock.advance(600));
     const deps = depsOf({ children, now: () => T0 + 10 });
 
-    const result = prepareForget(env.store, deps, [sid(S1)], deadlineIn(500, clock.now));
+    const prepared = good(prepareForget(env.store, deps, [sid(S1)], deadlineIn(500, clock.now)));
 
-    expect(result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(pending(env)).toEqual([{ token: prepared.token, session_id: sid(S1), confirmed: 0 }]);
+  });
+
+  it('withdraws the rows and fails with CLAIM_HELD when the wait for the child gives up', () => {
+    const env = setup();
+    claimAt(env, T0, 4242);
+    const children = childSpy(curationErr('CURATION_CLAIM_HELD'));
+
+    const result = prepareForget(env.store, depsOf({ children, now: () => T0 + 10 }), [sid(S1)]);
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_CLAIM_HELD' } });
     expect(pending(env)).toEqual([]);
-    const retried = good(prepareForget(env.store, deps, [sid(S1)]));
-    expect(pending(env)).toEqual([{ token: retried.token, session_id: sid(S1), confirmed: 0 }]);
+    expect(good(prepareForget(env.store, depsOf({ children: childSpy(), now: () => T0 + 10 }), [sid(S1)]))).toHaveProperty('token');
   });
 
   it('refuses complete with LOCK_BUSY and changes nothing when the deadline is spent, and a retry finishes', () => {

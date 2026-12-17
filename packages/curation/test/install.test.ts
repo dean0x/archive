@@ -19,6 +19,7 @@ import {
 import { planPromotion } from '../src/core/promote.js';
 import type { Sha256 } from '../src/core/promote.js';
 import { claimStore, heartbeatClaim } from '../src/shell/claims.js';
+import { createReleaseWait } from '../src/shell/children.js';
 import { closeStore, createStore, openStore } from '../src/shell/db.js';
 import { MANUAL_DISABLE, disableDevflow } from '../src/shell/devflow-switch.js';
 import type { SwitchEnv } from '../src/shell/devflow-switch.js';
@@ -1323,6 +1324,41 @@ describe('the lifecycle at the contract boundary', () => {
 
     const children: ChildControl = { stopOwned: () => ok(undefined) };
     expect(lifecycleFor(claude.dir, { children }).purgeParticipant.purge(env.project)).toEqual(ok(undefined));
+  });
+
+  // TP-95
+  it('has a forget participant that waits for the worker of a live claim, and fails with LOCK_BUSY when the claim stays', () => {
+    const { env, claude } = installedProject();
+    const store = good(openStore(env.project, { deadline: limit }));
+    good(claimStore(store, { nowMs: T0, pid: 4242, generation: 1, reserveSlot: false, newToken: () => 'token-aaaaaaaaaaaaaaaa' }, limit));
+    closeStore(store);
+    let now = 0;
+    const pauses: number[] = [];
+    const held = createReleaseWait({ waitMs: 200, clock: () => now, pause: ms => { pauses.push(ms); now += ms; } });
+    const session = 'a1b2c3d4-e5f6-4a78-8b9c-0d1e2f3a4b5c';
+
+    const refused = lifecycleFor(claude.dir, { children: held }).forgetParticipant.prepare(env.project, [session]);
+
+    expect(refused).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(pauses.length).toBeGreaterThan(0);
+    expect(pauses.reduce((sum, ms) => sum + ms, 0)).toBeLessThanOrEqual(200);
+    const rows = new DatabaseSync(env.dbPath);
+    try {
+      expect(rows.prepare('SELECT COUNT(*) AS n FROM pending_purges').get()).toEqual({ n: 0 });
+    } finally {
+      rows.close();
+    }
+    const released = createReleaseWait({ pause: () => raw(env, db => { db.exec('DELETE FROM claims'); }) });
+    expect(lifecycleFor(claude.dir, { children: released }).forgetParticipant.prepare(env.project, [session]))
+      .toMatchObject({ ok: true, value: { token: expect.any(String) } });
+  });
+
+  it('forgets with no live claim and waits for nobody when it is built with no child control', () => {
+    const { env, claude } = installedProject();
+
+    const prepared = lifecycleFor(claude.dir).forgetParticipant.prepare(env.project, ['a1b2c3d4-e5f6-4a78-8b9c-0d1e2f3a4b5c']);
+
+    expect(prepared).toMatchObject({ ok: true, value: { token: expect.any(String) } });
   });
 
   it('reads the search path from the environment at the time of each call, not when the lifecycle is made', () => {

@@ -42,6 +42,10 @@ import type { ScanLimits } from './worker-scan.js';
 const PRIVATE_UMASK = 0o077;
 /** The watchdog ends the run after this time and leaves the claim to the takeover after 900 seconds. */
 export const WATCHDOG_MS = 300_000;
+/** While the model child runs, the worker looks for a pending purge this often. */
+export const PURGE_POLL_MS = 1_000;
+/** The looks of one child run: the watchdog ends the run first, so the count is a fixed bound and not a limit that bites. */
+export const MAX_PURGE_POLLS = Math.ceil(WATCHDOG_MS / PURGE_POLL_MS) + 1;
 
 /** The archive calls of a worker run. */
 export type WorkerArchive = Pick<ArchivePort,
@@ -126,6 +130,11 @@ interface Control {
   readonly until: <T>(work: Promise<T>) => Promise<T | undefined>;
   /** The child that a stop or the watchdog must end. */
   readonly track: (child: CuratorRun | undefined) => void;
+  /**
+   * Ask `pending` every `PURGE_POLL_MS`, at most `MAX_PURGE_POLLS` times. A `true` ends the run as a stop request
+   * does. It gives the function that ends the looks.
+   */
+  readonly watch: (pending: () => boolean) => () => void;
   readonly dispose: () => void;
 }
 
@@ -151,6 +160,25 @@ function createControl(deps: WorkerDeps): Control {
     track: next => {
       child = next;
       if (why !== undefined) void next?.stop();
+    },
+    watch: pending => {
+      let active = true;
+      let looks = 0;
+      let cancel: () => void = () => undefined;
+      const look = (): void => {
+        if (!active || why !== undefined) return;
+        if (pending()) {
+          end('stop');
+          return;
+        }
+        looks += 1;
+        if (looks < MAX_PURGE_POLLS) cancel = deps.timers.set(look, PURGE_POLL_MS);
+      };
+      cancel = deps.timers.set(look, PURGE_POLL_MS);
+      return () => {
+        active = false;
+        cancel();
+      };
     },
     dispose: () => {
       cancel();
@@ -276,6 +304,19 @@ function releaseSlot(held: Held): void {
 
 // ---- the model step ----
 
+/**
+ * True when a forget recorded its rows, or when the rows cannot be read: a worker that cannot tell must not keep a
+ * child that reads text a forget is about to remove. The code of a failed read goes to the log.
+ */
+function purgePending(run: Run): boolean {
+  const snapshot = readSnapshot(run.store, { deadline: run.deadline(), states: [] });
+  if (!snapshot.ok) {
+    logCode(run, snapshot.error.code);
+    return true;
+  }
+  return snapshot.value.pendingPurge;
+}
+
 async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
   const { run } = held;
   const { deps, control, store } = run;
@@ -286,7 +327,9 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   held.used = true;
   const child = deps.curator({ p: run.p, batch: job.batch });
   control.track(child);
+  const unwatch = control.watch(() => purgePending(run));
   const reply = await control.until(child.result);
+  unwatch();
   control.track(undefined);
   const ended = control.reason();
   if (reply === undefined || ended !== undefined) {

@@ -1,5 +1,5 @@
 import { ok } from '@internal/contract';
-import type { Doctor, Install, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
+import type { Doctor, ForgetParticipant, Install, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
 import { toContractResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
 import { doctor as runDoctor } from './doctor.js';
@@ -8,9 +8,10 @@ import { git as realGit } from './git.js';
 import type { GitPort } from './git.js';
 import { install as installCuration, uninstall as uninstallCuration, validateExecutable as validateRecord } from './install.js';
 import type { EnvMap, InstallDeps } from './install.js';
+import { createReleaseWait } from './children.js';
 import { archive as realArchive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
-import { DEFAULT_BUSY_MS, failClosedChildren } from './purge.js';
+import { DEFAULT_BUSY_MS, createForgetParticipant, failClosedChildren } from './purge.js';
 import type { ChildControl } from './purge.js';
 import { purgeCuration } from './purge-files.js';
 import type { PurgeFilesDeps } from './purge-files.js';
@@ -21,7 +22,11 @@ export interface LifecycleOptions {
   /** The archive calls. The default is the bound public export. */
   readonly archive?: ArchivePort;
   readonly stages?: StagePort;
-  /** The default fails closed: a live worker makes the purge refuse. */
+  /**
+   * Stops the model child of a live claim. The default of the purge participant fails closed: a live worker makes the
+   * purge refuse. The default of the forget participant waits, within a fixed bound, for the worker to release its
+   * claim after the forget recorded its rows.
+   */
   readonly children?: ChildControl;
   readonly git?: GitPort;
   /** The environment: the search path, the checkout folder and the recursion guard are read from it. The default is `process.env`. */
@@ -44,6 +49,7 @@ export interface Lifecycle {
   readonly uninstall: Uninstall;
   readonly doctor: Doctor<DoctorReport>;
   readonly purgeParticipant: PurgeParticipant;
+  readonly forgetParticipant: ForgetParticipant;
   /** The trusted-record check that runs before every version probe or launch of `claude`. */
   readonly validateExecutable: (p: ProjectRef) => Result<InstallRecord>;
 }
@@ -69,6 +75,10 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
     uninstall: p => toContractResult(uninstallCuration(p, switchEnv)),
     doctor: p => runDoctor(p, doctorDeps),
     purgeParticipant: Object.freeze<PurgeParticipant>({ purge: p => toContractResult(purgeCuration(p, purgeDeps)) }),
+    forgetParticipant: createForgetParticipant({
+      archive, children: options.children ?? createReleaseWait(), stages: base.stages, now: base.now, busyMs: base.busyMs,
+      ...(options.clock === undefined ? {} : { clock: options.clock }),
+    }),
     validateExecutable: p => validateRecord(p, { archive }),
   };
   return Object.freeze(lifecycle);
@@ -76,9 +86,10 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
 
 const bound = createLifecycle();
 
-/** The lifecycle that the package exports: the real archive, no child control yet, no stage files. */
+/** The lifecycle that the package binds: the real archive, the real child control of a forget, no stage files. */
 export const install: Install = bound.install;
 export const uninstall: Uninstall = bound.uninstall;
 export const doctor: Doctor<DoctorReport> = bound.doctor;
 export const purgeParticipant: PurgeParticipant = bound.purgeParticipant;
+export const forgetParticipant: ForgetParticipant = bound.forgetParticipant;
 export const validateExecutable = bound.validateExecutable;

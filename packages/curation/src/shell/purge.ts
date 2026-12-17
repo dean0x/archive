@@ -21,12 +21,14 @@ import { commitBuiltPlan, loadItems, purgeWrite, readClaim, readIdentity } from 
 import type { ClaimInfo, CommitPlan, ItemWrite, OpRecord, StoredItem, WriteGuard } from './store.js';
 
 /**
- * The port that stops a model child. The real one arrives with the worker. An implementation must check
- * that the claim owns the process before it sends any signal, and must confirm the exit before it returns ok.
- * It returns an error when it cannot stop the child or cannot confirm the exit.
+ * The port that waits for the model child of a live claim to end. The caller has already recorded the pending
+ * purge in the store, so the worker that holds the claim sees it, stops its child, confirms the exit and releases
+ * the claim. An implementation must send no signal to a process that the claim does not prove. It returns ok only
+ * when the claim of `owner` is no longer live (`current` reads the claim now), and an error when it cannot
+ * confirm that within its own bound.
  */
 export interface ChildControl {
-  stopOwned(owner: ClaimInfo): ShellResult<void>;
+  stopOwned(owner: ClaimInfo, current: () => ShellResult<ClaimInfo | null>): ShellResult<void>;
 }
 
 /** The default port: with no way to stop a child, a live claim makes a forget refuse. */
@@ -66,14 +68,15 @@ export function liveOwner(store: Store, nowMs: number, deadline: StoreDeadline):
 }
 
 /**
- * Step one of a forget, before the archive forget. It stops the child of a live claim and confirms the exit,
- * then records one pending row per session under a new token, in one writer transaction that raises the
- * store revision, and removes the index file of the hook path before it reports success. Loader reads, promotion
- * and new model dispatch refuse from then on, and a commit that
- * began before this call is stale. If the child cannot be stopped, or another worker claims the store while
- * it stops, or the index file stays, the call fails and leaves no row that could block for ever. All the store steps
- * share one deadline, which starts with the call. When it is spent before a step, the call stops with
- * `LOCK_BUSY` and writes nothing, and the caller retries.
+ * Step one of a forget, before the archive forget. It records one pending row per session under a new token, in one
+ * writer transaction that raises the store revision. Loader reads, promotion and new model dispatch refuse from then
+ * on, and a commit that began before this call is stale. The worker of a live claim sees the rows, stops its child
+ * and releases the claim; the call waits, outside any store write and within the bound of the child control, until
+ * the child is gone. Then it removes the index file of the hook path before it reports success. If the child cannot
+ * be stopped, or another worker claims the store while it stops, or the index file stays, the call fails and
+ * withdraws its rows, so that no row can block for ever. The store steps share one deadline, which starts with the
+ * call. When it is spent before the write, the call stops with `LOCK_BUSY` and writes nothing, and the caller
+ * retries. The wait for the child has its own bound and takes nothing from that deadline.
  */
 export function prepareForget(
   store: Store, deps: PurgeDeps, sessionIds: unknown, deadline: StoreDeadline = callDeadline(deps),
@@ -89,10 +92,6 @@ export function prepareForget(
   const nowMs = deps.now();
   const owner = withinTime(deadline, () => liveOwner(store, nowMs, deadline));
   if (!owner.ok) return owner;
-  if (owner.value !== null) {
-    const stopped = deps.children.stopOwned(owner.value);
-    if (!stopped.ok) return stopped;
-  }
   if (expired(deadline)) return err('LOCK_BUSY');
   const recorded = purgeWrite(store, deadline, (tx, identity) => {
     const claim = readClaim(tx);
@@ -108,7 +107,35 @@ export function prepareForget(
     }
     return ok({ token });
   });
-  return recorded.ok ? hideIndexOfForgotten(store, deps, token) : recorded;
+  if (!recorded.ok) return recorded;
+  const stopped = owner.value === null ? ok(undefined) : awaitWorkerExit(store, deps, owner.value);
+  if (!stopped.ok) {
+    withdrawRows(store, deps, token);
+    return stopped;
+  }
+  return hideIndexOfForgotten(store, deps, token);
+}
+
+/** Remove the rows of one token from a prepare that failed. Nothing is forgotten yet, so no block may stay. */
+function withdrawRows(store: Store, deps: PurgeDeps, token: string): void {
+  purgeWrite(store, callDeadline(deps), tx => {
+    tx.run('DELETE FROM pending_purges WHERE token = ?', token);
+    return ok(undefined);
+  });
+}
+
+/**
+ * Wait for the child of the claim that was live when the rows were recorded. The rows keep every new claim out, so
+ * a live claim of another owner after the wait is a worker that this call did not stop, and it fails the call. Each
+ * read of the claim has a fresh deadline of its own, and no read keeps a store write open.
+ */
+function awaitWorkerExit(store: Store, deps: PurgeDeps, owner: ClaimInfo): ShellResult<void> {
+  const current = (): ShellResult<ClaimInfo | null> => liveOwner(store, deps.now(), callDeadline(deps));
+  const stopped = deps.children.stopOwned(owner, current);
+  if (!stopped.ok) return stopped;
+  const left = current();
+  if (!left.ok) return left;
+  return left.value !== null && !sameOwner(left.value, owner) ? curationErr('CURATION_CLAIM_HELD') : ok(undefined);
 }
 
 /**
@@ -122,10 +149,7 @@ export function prepareForget(
 function hideIndexOfForgotten(store: Store, deps: PurgeDeps, token: string): ShellResult<{ readonly token: string }> {
   const removed = removeIndexFile(store.project, deps.archive);
   if (!removed.ok) {
-    purgeWrite(store, callDeadline(deps), tx => {
-      tx.run('DELETE FROM pending_purges WHERE token = ?', token);
-      return ok(undefined);
-    });
+    withdrawRows(store, deps, token);
     return removed;
   }
   writeMarker(store.project, deps);
@@ -457,6 +481,3 @@ export function createForgetParticipant(options: ForgetOptions = {}): ForgetPart
   };
   return Object.freeze(participant);
 }
-
-/** The participant that the package exports: real archive, no child control yet, no stage files. */
-export const forgetParticipant: ForgetParticipant = createForgetParticipant();

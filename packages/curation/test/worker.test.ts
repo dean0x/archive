@@ -14,7 +14,7 @@ import { archive, noStages } from '../src/shell/ports.js';
 import { realTimers } from '../src/shell/spawn.js';
 import { commitPlan } from '../src/shell/store.js';
 import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
-import { WATCHDOG_MS, createWorkerDeps } from '../src/shell/worker.js';
+import { MAX_PURGE_POLLS, PURGE_POLL_MS, WATCHDOG_MS, createWorkerDeps } from '../src/shell/worker.js';
 import type { WorkerArchive } from '../src/shell/worker.js';
 import { itemId, put, ruleItem } from './fixtures/curation-store.js';
 import { useHomeTrap } from './fixtures/env.js';
@@ -152,7 +152,7 @@ describe('the start of a run', () => {
     await rig.go();
 
     expect(rig.umasks).toEqual([0o077, 0o022]);
-    expect(rig.timers.delays).toEqual([300_000]);
+    expect(rig.timers.delays).toEqual([WATCHDOG_MS, PURGE_POLL_MS]);
     expect(rig.timers.pending()).toBe(0);
   });
 
@@ -519,8 +519,8 @@ describe('TP-83 the 300-second watchdog exits safely and a later worker takes ov
     rig.script(model.behaviour);
 
     const running = rig.go();
-    expect(rig.timers.delays).toEqual([300_000]);
-    rig.timers.fire();
+    expect(rig.timers.delays).toEqual([WATCHDOG_MS, PURGE_POLL_MS]);
+    rig.timers.fire(WATCHDOG_MS);
     const outcome = await running;
 
     expect(outcome).toMatchObject({ status: 'watchdog' });
@@ -611,6 +611,78 @@ describe('TP-96 a forget during model work makes its output stale without a batc
     expect(rig.snapshot().items).toHaveLength(0);
     expect(positions(rig, [sessionId(1), sessionId(2)])).toEqual([[3, 0, 3], [3, 0, 3]]);
     expect(countOf(rig, 'claims')).toBe(0);
+  });
+
+  // TP-95
+  it('stops the child, ends stale and releases the claim when a forget records its rows while the child runs', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    const model = hang();
+    rig.script(model.behaviour);
+
+    const running = rig.go();
+    expect(model.started()).toBe(true);
+    expect(rig.timers.delays).toEqual([WATCHDOG_MS, PURGE_POLL_MS]);
+    pendingPurge(rig, ids[0]!);
+    rig.timers.fire(PURGE_POLL_MS);
+    const outcome = await running;
+
+    expect(outcome).toMatchObject({ status: 'stale', reason: 'stopped' });
+    expect(model.stops()).toBeGreaterThanOrEqual(1);
+    expect(countOf(rig, 'claims')).toBe(0);
+    expect(failureOf(rig)).toEqual({ count: 0, key: null, backoffUntilMs: 0 });
+    expect(rig.snapshot().items).toHaveLength(0);
+  });
+
+  it('lets the child run while no purge is pending, looks again each second, and stops looking when the run ends', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const model = hang();
+    rig.script(model.behaviour);
+    const stop = stopper();
+
+    const running = rig.go({ onStop: stop.onStop });
+    rig.timers.fire(PURGE_POLL_MS);
+    expect(model.stops()).toBe(0);
+    expect(rig.timers.delays).toEqual([WATCHDOG_MS, PURGE_POLL_MS, PURGE_POLL_MS]);
+    stop.trigger();
+    await running;
+    const looks = rig.timers.delays.length;
+    rig.timers.fire(PURGE_POLL_MS);
+
+    expect(rig.timers.delays).toHaveLength(looks);
+  });
+
+  it('looks for a pending purge a fixed number of times and no more', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const model = hang();
+    rig.script(model.behaviour);
+    const stop = stopper();
+
+    const running = rig.go({ onStop: stop.onStop });
+    for (let round = 0; round < MAX_PURGE_POLLS + 5; round += 1) rig.timers.fire(PURGE_POLL_MS);
+    stop.trigger();
+    await running;
+
+    expect(rig.timers.delays.filter(ms => ms === PURGE_POLL_MS)).toHaveLength(MAX_PURGE_POLLS);
+    expect(model.stops()).toBeGreaterThanOrEqual(1);
+  });
+
+  it('stops the child when the pending purge cannot be read, because it cannot tell that no forget waits', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const model = hang();
+    rig.script(model.behaviour);
+
+    const running = rig.go();
+    expect(model.started()).toBe(true);
+    rig.raw(db => db.exec('DROP TABLE pending_purges'));
+    rig.timers.fire(PURGE_POLL_MS);
+    const outcome = await running;
+
+    expect(outcome).toMatchObject({ status: 'stale', reason: 'stopped' });
+    expect(model.stops()).toBeGreaterThanOrEqual(1);
   });
 
   it('commits nothing of a late reply when a purge is pending at the commit', async () => {

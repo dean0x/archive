@@ -183,24 +183,33 @@ export function tapArchive(over: Partial<WorkerArchive> = {}): Tap {
 export interface FakeTimers extends Timers {
   /** The waits that were set, in order. */
   readonly delays: number[];
-  /** Run every timer that is set and not cancelled. */
-  fire(): void;
+  /**
+   * Run every timer that is set and not cancelled, once. With a delay, run only the timers that were set with it.
+   * A timer that a callback sets runs at the next call.
+   */
+  fire(delayMs?: number): void;
   /** The number of timers that are set and not cancelled. */
   pending(): number;
 }
 
 export function fakeTimers(): FakeTimers {
-  const set: Array<{ readonly fn: () => void; cancelled: boolean }> = [];
+  const set: Array<{ readonly fn: () => void; readonly ms: number; cancelled: boolean }> = [];
   const delays: number[] = [];
   return {
     delays,
     set: (fn, ms) => {
-      const entry = { fn, cancelled: false };
+      const entry = { fn, ms, cancelled: false };
       set.push(entry);
       delays.push(ms);
       return () => { entry.cancelled = true; };
     },
-    fire: () => { for (const entry of set) if (!entry.cancelled) entry.fn(); },
+    fire: delayMs => {
+      for (const entry of [...set]) {
+        if (entry.cancelled || (delayMs !== undefined && entry.ms !== delayMs)) continue;
+        entry.cancelled = true;
+        entry.fn();
+      }
+    },
     pending: () => set.filter(entry => !entry.cancelled).length,
   };
 }

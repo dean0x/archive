@@ -15,6 +15,7 @@ import { revoke } from './install.js';
 import type { ArchivePort } from './ports.js';
 import { liveOwner, sameOwner, withStore } from './purge.js';
 import type { ChildControl } from './purge.js';
+import { callDeadline } from './purge-tx.js';
 import { purgeWrite, readClaim } from './store.js';
 
 export interface PurgeFilesDeps extends SwitchEnv {
@@ -57,7 +58,7 @@ function quiesce(store: Store, deps: PurgeFilesDeps, deadline: StoreDeadline): S
   const owner = liveOwner(store, deps.now(), deadline);
   if (!owner.ok) return owner;
   if (owner.value !== null) {
-    const stopped = deps.children.stopOwned(owner.value);
+    const stopped = deps.children.stopOwned(owner.value, () => liveOwner(store, deps.now(), callDeadline(deps)));
     if (!stopped.ok) return stopped;
   }
   return purgeWrite(store, deadline, (tx, identity) => {
