@@ -3,9 +3,14 @@ import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { checkActiveProject } from '@internal/archive';
 import { HOOK_EVENTS, NAMES } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
-import { PROJECT_ID, emptyRoot } from './helpers/archive-project.js';
+import { INDEX_FILE, encodeIndexFile } from '../packages/curation/src/core/hook-files.js';
+import { CONTEXT_FRAME } from '../packages/curation/src/core/render.js';
+import { writeGuarded } from '../packages/curation/src/shell/guarded-file.js';
+import { archive } from '../packages/curation/src/shell/ports.js';
+import { PROJECT_ID, emptyRoot, unwrap } from './helpers/archive-project.js';
 import { useFakeClaude } from './helpers/fake-claude.js';
 import { spawnWithStdin } from './helpers/spawn.js';
 import { snapshot } from './helpers/tree-snapshot.js';
@@ -85,6 +90,15 @@ function curationWorkerDone(root: string): boolean {
   }
 }
 
+const INDEX_TEXT = `${CONTEXT_FRAME}lesson: Line one`;
+
+/** The index file as a writer of curation makes it, for the project that `init` made. */
+function writeIndexFile(root: string): void {
+  const project = unwrap(checkActiveProject(root));
+  const bytes = unwrap(encodeIndexFile({ project: project.projectId, generation: 1, revision: 1, text: INDEX_TEXT }));
+  unwrap(writeGuarded(project, INDEX_FILE, bytes, { archive }));
+}
+
 /** A search path with no `claude` file: an empty folder, then the system folders that hold git. */
 function searchPathWithoutClaude(): string {
   const empty = realpathSync(mkdtempSync(join(homedir(), 'empty-')));
@@ -121,6 +135,31 @@ it('runs init, the hook, curation status and uninstall --purge through the bin, 
   expect(existsSync(curationPath(root))).toBe(false);
   expect(existsSync(dataPath(root))).toBe(false);
   expect(curationRecords(root)).toEqual([]);
+}, 60_000);
+
+// TP-33, TP-34
+it('gives the index file to a session start with the source startup and gives nothing to a resume, through the bin', async () => {
+  const root = fresh(true);
+  expect(run(root, ['init'])).toMatchObject({ kind: 'clean', status: 0, stdout: 'initialized\n', stderr: '' });
+  writeIndexFile(root);
+  expect(existsSync(curationPath(root, INDEX_FILE))).toBe(true);
+
+  const started = hook(root, 'SessionStart', { source: 'startup' });
+  expect(started).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+  const context = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: INDEX_TEXT } };
+  expect(started.stdout).toBe(`${JSON.stringify(context)}\n`);
+
+  // The worker that the start launched may refresh the index file. Let it finish, then write the file again.
+  expect(await waitFor(() => curationWorkerDone(root))).toBe(true);
+  expect(await waitFor(() => archiveIdle(root))).toBe(true);
+  writeIndexFile(root);
+  expect(existsSync(curationPath(root, INDEX_FILE))).toBe(true);
+
+  const resumed = hook(root, 'SessionStart', { source: 'resume' });
+  expect(resumed).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
+
+  expect(await waitFor(() => archiveIdle(root))).toBe(true);
+  expect(run(root, ['uninstall', '--purge'])).toMatchObject({ kind: 'clean', status: 0, stdout: 'uninstalled and purged\n', stderr: '' });
 }, 60_000);
 
 // TP-115
