@@ -69,7 +69,7 @@ export function refreshIndexFile(store: Store, deps: IndexFileDeps, deadline: St
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
     const pending = hasPendingPurge(tx);
-    // The marker only lets a hook skip its short window, so a failed marker never blocks the index.
+    // The marker only shortens the window of a hook, so a failed marker never blocks the index.
     if (pending) writeMarker(p, deps);
     else removeMarker(p, deps.archive);
     return !identity.value.enabled || pending ? removeIndex(p, deps) : renderIndex(tx, p, identity.value, deps);

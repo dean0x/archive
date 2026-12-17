@@ -143,7 +143,7 @@ function awaitWorkerExit(store: Store, deps: PurgeDeps, owner: ClaimInfo): Shell
  * sessions that the archive is about to forget. The index file goes, and a writer that starts later sees the
  * pending rows and writes none. A file that cannot be removed fails the call, and the archive forget does not run.
  * Nothing is forgotten yet in that case, so the rows of this token are withdrawn, and the failed call leaves no
- * block that nothing can clear. The marker only lets a hook start the worker outside its short window: a marker
+ * block that nothing can clear. The marker only shortens the window in which a hook starts no worker: a marker
  * that cannot be written costs a delay and fails nothing.
  */
 function hideIndexOfForgotten(store: Store, deps: PurgeDeps, token: string): ShellResult<{ readonly token: string }> {

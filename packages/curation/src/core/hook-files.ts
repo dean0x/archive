@@ -22,6 +22,12 @@ export const HINT_MAX_BYTES = 256;
 export const MARKER_MAX_BYTES = 256;
 /** A hook starts the worker at most once in this window. The worker applies the long window of AC-8 itself. */
 export const HINT_WINDOW_MS = 60_000;
+/**
+ * The window while the forget marker is present. A forget that cannot finish keeps the marker, and a worker cannot
+ * clear it. A short window lets a worker that can finish the forget start soon, and it caps the start rate of the
+ * hooks at one per window, whatever the number of events.
+ */
+export const MARKER_WINDOW_MS = 5_000;
 
 /** A file that this module writes through a temporary name. A crash can leave one behind, and the purge removes it. */
 const TRANSIENT_NAME = /^(?:index|spawn-hint|forget-pending)\.json\.[0-9a-f]{16}\.tmp$/;

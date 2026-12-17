@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { ERROR_CODES, NAMES, err, ok } from '@internal/contract';
 import type { HookEvent, ProjectRef, Result } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { HINT_FILE, HINT_WINDOW_MS, INDEX_FILE, MARKER_FILE, encodeHint, encodeMarker } from '../src/core/hook-files.js';
+import { HINT_FILE, HINT_WINDOW_MS, INDEX_FILE, MARKER_FILE, MARKER_WINDOW_MS, encodeHint, encodeMarker } from '../src/core/hook-files.js';
 import { TRIGGER_GAP } from '../src/core/schedule.js';
 import { CURATION_HOOK_BUDGET_MS, createCurationHandlers } from '../src/shell/hooks.js';
 import type { HookArchive, LaunchRequest } from '../src/shell/hooks.js';
@@ -366,15 +366,15 @@ describe('the worker start', () => {
   });
 
   // TP-77
-  describe('TP-77 lets a pending forget start the worker outside the hint window', () => {
+  describe('TP-77 lets a pending forget start the worker inside the hint window, at a bounded rate', () => {
     function markPending(rig: Rig): void {
       writeFileSync(markerPath(rig), Buffer.from(encodeMarker()), { mode: 0o600 });
     }
 
-    it('starts inside the window when the marker exists, and not without it', () => {
+    it('starts inside the hint window when the marker exists and its own window has passed, and not without it', () => {
       const rig = ready(0);
       rig.call('SessionEnd');
-      rig.time.wallMs = T0 + 1_000;
+      rig.time.wallMs = T0 + MARKER_WINDOW_MS;
       rig.call('SessionEnd');
       expect(rig.launches).toHaveLength(1);
 
@@ -382,6 +382,30 @@ describe('the worker start', () => {
       rig.call('SessionEnd');
 
       expect(rig.launches).toHaveLength(2);
+    });
+
+    it('starts at most one worker in the marker window, however many events come while the marker stays', () => {
+      const rig = ready(0);
+      markPending(rig);
+
+      for (let step = 0; step < 5; step += 1) {
+        rig.time.wallMs = T0 + step * 1_000;
+        rig.call('SessionEnd');
+      }
+
+      expect(rig.launches).toHaveLength(1);
+    });
+
+    it('starts a new worker for each marker window that passes while the marker stays', () => {
+      const rig = ready(0);
+      markPending(rig);
+
+      for (let step = 0; step < 3; step += 1) {
+        rig.time.wallMs = T0 + step * MARKER_WINDOW_MS;
+        rig.call('SessionEnd');
+      }
+
+      expect(rig.launches).toHaveLength(3);
     });
 
     it('keeps the event rules: a stop below the gap still starts nothing', () => {
@@ -410,7 +434,7 @@ describe('the worker start', () => {
 
     it('starts one worker for two hooks that run together, also with the marker', () => {
       const { first, second } = pair();
-      writeHint(first, T0 - 1_000, 0);
+      writeHint(first, T0 - MARKER_WINDOW_MS, 0);
       markPending(first);
 
       first.call('SessionEnd');

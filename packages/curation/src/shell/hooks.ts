@@ -3,7 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { NAMES, err, ok } from '@internal/contract';
 import type { HookEvent, HookHandler, HookPayload, ProjectRef, Result } from '@internal/contract';
 import { toContractResult } from '../core/errors.js';
-import { HINT_WINDOW_MS } from '../core/hook-files.js';
+import { HINT_WINDOW_MS, MARKER_WINDOW_MS } from '../core/hook-files.js';
 import { INSTALL_RECORD_NAME } from '../core/install.js';
 import { decideTrigger, within } from '../core/schedule.js';
 import { curationFolderExists } from './guarded-file.js';
@@ -107,10 +107,11 @@ function load(event: HookEvent, payload: HookPayload, trusted: Trusted): Result<
 }
 
 /**
- * Start the worker when the event and the hint allow it. The hint file limits starts to one per window, and a forget
- * marker lifts that limit. The claim lets one of several hooks that run together start the worker. Nothing here is
- * authority: the worker checks every rule again in its own claim, so a wrong hint costs one worker that finds
- * nothing to do.
+ * Start the worker when the event and the hint allow it. The hint file limits starts to one per window. A forget
+ * marker shortens that window to `MARKER_WINDOW_MS`, so a pending forget starts the worker soon. The window stays a
+ * fixed floor under the start rate, also when the forget cannot finish and the marker stays. The claim lets one of
+ * several hooks that run together start the worker. Nothing here is authority: the worker checks every rule again
+ * in its own claim, so a wrong hint costs one worker that finds nothing to do.
  */
 function trigger(event: HookEvent, trusted: Trusted, deps: HookDeps, env: HookEnv, remaining: Remaining): Result<void> {
   const { p, archive } = trusted;
@@ -120,7 +121,8 @@ function trigger(event: HookEvent, trusted: Trusted, deps: HookDeps, env: HookEn
   const pendingPurge = marker.ok && marker.value;
   const hint = seen.value.hint;
   const nowMs = (deps.now ?? Date.now)();
-  if (!pendingPurge && hint !== undefined && within(nowMs, hint.startedMs, HINT_WINDOW_MS)) return ok(undefined);
+  const windowMs = pendingPurge ? MARKER_WINDOW_MS : HINT_WINDOW_MS;
+  if (hint !== undefined && within(nowMs, hint.startedMs, windowMs)) return ok(undefined);
   if (remaining() <= 0) return ok(undefined);
   const cursor = archive.currentCursor(p);
   if (!cursor.ok && NEEDS_CURSOR.has(event)) return cursor;
