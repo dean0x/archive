@@ -215,18 +215,27 @@ describe('lock waits', () => {
     capture(SESSION, ['forgetword one']);
     const waits = recordExclusiveWaits();
     unwrap(forgetSessions(p, [SESSION]));
-    expect(waits[0]).toBe(0);
-    expect(waits.length).toBeGreaterThan(1);
-    expect(waits.slice(1).every(wait => wait === LOCK_WAIT_MS)).toBe(true);
+    // With no contention: maint.db, the sample, and the one publish that writes the tombstone, deletes the files and swaps the index.
+    expect(waits).toEqual([0, LOCK_WAIT_MS, LOCK_WAIT_MS]);
   });
 
   it('holds maint.db with no wait and waits at most two seconds on the main lock, in a rerun', async () => {
     capture(SESSION, ['first', RAW]);
     const waits = recordExclusiveWaits();
     unwrap(await rerun());
-    expect(waits[0]).toBe(0);
-    expect(waits.length).toBeGreaterThan(1);
-    expect(waits.slice(1).every(wait => wait === LOCK_WAIT_MS)).toBe(true);
+    // One session, no feedback log and no remote, with no contention: maint.db, then nine main lock waits.
+    expect(waits).toEqual([
+      0,
+      LOCK_WAIT_MS, // the sample at the start of the run
+      LOCK_WAIT_MS, // the sample before the events file is rewritten
+      LOCK_WAIT_MS, // the publish of the rewritten events file
+      LOCK_WAIT_MS, // the redacted strings of the header
+      LOCK_WAIT_MS, // the sample before the index is rebuilt
+      LOCK_WAIT_MS, // the publish of the new index generation
+      LOCK_WAIT_MS, // the redaction floor of the header
+      LOCK_WAIT_MS, // the sample before the feedback log is read; it has no log, so there is no publish
+      LOCK_WAIT_MS, // the strings floor in state.json
+    ]);
   });
 });
 
