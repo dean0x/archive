@@ -16,12 +16,12 @@ function write(stream: NodeJS.WriteStream, lines: readonly string[]): void {
 }
 
 const [, , command, event, extra] = process.argv;
-if (command === 'init' || command === 'uninstall' || command === 'doctor' || command === 'forget') {
-  // The lifecycle commands and `forget` run in a terminal. They print fixed text and ids, and set the exit code; they never throw.
+if (command === 'init' || command === 'uninstall' || command === 'doctor' || command === 'forget' || command === 'redact' || command === 'reindex') {
+  // The lifecycle and maintenance commands run in a terminal. They print fixed text and ids, and set the exit code; they never throw.
   try {
     const { runLifecycleCommand } = await import('./commands/run.js');
     const outcome = await runLifecycleCommand(command, process.argv.slice(3), {
-      cwd: process.cwd(), node: process.execPath, entry: process.argv[1],
+      cwd: process.cwd(), node: process.execPath, entry: process.argv[1], env: process.env,
     });
     write(process.stdout, outcome.stdout);
     write(process.stderr, outcome.stderr);

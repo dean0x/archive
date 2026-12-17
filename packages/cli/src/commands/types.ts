@@ -10,6 +10,8 @@ export interface CommandContext {
   /** The entry that node runs (`process.argv[1]`). */
   readonly entry: string | undefined;
   readonly registry: readonly Registration[];
+  /** The environment of the process, for the commands that locate the Claude Code folder. */
+  readonly env?: NodeJS.ProcessEnv;
   /** A test seam, injected only. It runs after the preflight and before the install lock. */
   readonly afterPreflight?: () => void;
 }

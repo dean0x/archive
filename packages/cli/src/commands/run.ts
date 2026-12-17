@@ -2,18 +2,20 @@ import { registry } from '../registry.js';
 import { runDoctor } from './doctor.js';
 import { runForget } from './forget.js';
 import { runInit } from './init.js';
+import { runRedact } from './redact.js';
+import { runReindex } from './reindex.js';
 import { failure } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
 import { runUninstall } from './uninstall.js';
 
-export const LIFECYCLE_COMMANDS = Object.freeze(['init', 'uninstall', 'doctor', 'forget'] as const);
+export const LIFECYCLE_COMMANDS = Object.freeze(['init', 'uninstall', 'doctor', 'forget', 'redact', 'reindex'] as const);
 export type LifecycleCommand = (typeof LIFECYCLE_COMMANDS)[number];
 
 export function isLifecycleCommand(value: string | undefined): value is LifecycleCommand {
   return LIFECYCLE_COMMANDS.some(name => name === value);
 }
 
-/** Run one lifecycle command or `forget`. An argument that the command does not know is refused before any work. */
+/** Run one lifecycle or maintenance command. An argument that the command does not know is refused before any work. */
 export function runLifecycleCommand(
   command: LifecycleCommand, args: readonly string[], context: Omit<CommandContext, 'registry'> & Partial<Pick<CommandContext, 'registry'>>,
 ): Promise<CommandResult> {
@@ -26,6 +28,8 @@ export function runLifecycleCommand(
       return runUninstall(full, { purge: args.length === 1 });
     }
     case 'forget': return runForget(args, full);
+    case 'redact': return runRedact(args, { cwd: full.cwd, env: full.env ?? {} });
+    case 'reindex': return runReindex(args, full);
     default: {
       const unreachable: never = command;
       void unreachable;
