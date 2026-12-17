@@ -53,14 +53,13 @@ function asPayload(value: Record<string, unknown>): HookPayload {
 
 describe('the sources that load the index', () => {
   // TP-33, TP-34
-  it('names the start, the clear and the compact as sources, and takes the value only from an own string property', () => {
+  it('names the start, the clear and the compact as sources, and loads nothing for an absent or foreign source', () => {
     expect(LOAD_SOURCES).toEqual(['startup', 'clear', 'compact']);
     expect(isLoadSource(asPayload({ source: 'startup' }))).toBe(true);
     expect(isLoadSource(asPayload({ source: 'resume' }))).toBe(false);
     expect(isLoadSource(asPayload({}))).toBe(false);
     expect(isLoadSource(asPayload({ source: 7 }))).toBe(false);
     expect(isLoadSource(asPayload({ source: ['startup'] }))).toBe(false);
-    expect(isLoadSource(Object.create({ source: 'startup' }) as HookPayload)).toBe(false);
   });
 });
 

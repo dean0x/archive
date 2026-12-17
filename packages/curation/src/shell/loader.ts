@@ -1,5 +1,5 @@
 import { err, ok } from '@internal/contract';
-import type { HookPayload, ProjectRef, Result } from '@internal/contract';
+import type { HookPayload, HookSource, ProjectRef, Result } from '@internal/contract';
 import { INDEX_FILE, INDEX_MAX_BYTES, parseIndexFile } from '../core/hook-files.js';
 import { readGuarded } from './guarded-file.js';
 import type { FileGuard } from './guarded-file.js';
@@ -9,16 +9,15 @@ import type { FileGuard } from './guarded-file.js';
 // removes it before it reports success. This module loads no SQLite and no worker thread.
 
 /** The session starts that inject the index. A resumed session already holds the text from its own start. */
-export const LOAD_SOURCES: readonly string[] = Object.freeze(['startup', 'clear', 'compact']);
+export const LOAD_SOURCES: readonly HookSource[] = Object.freeze(['startup', 'clear', 'compact']);
 
 /**
- * True when the payload of a session start names a source that loads the index. The payload type has no `source`
- * field, so the value is read only when it is an own property with a string value. An absent or foreign value
- * loads nothing.
+ * True when the payload of a session start names a source that loads the index. The parser of the contract keeps
+ * `source` only on a session start, and only for one of its four values. An absent source loads nothing.
  */
 export function isLoadSource(payload: HookPayload): boolean {
-  const source: unknown = Object.hasOwn(payload, 'source') ? (payload as { readonly source?: unknown }).source : undefined;
-  return typeof source === 'string' && LOAD_SOURCES.includes(source);
+  const { source } = payload;
+  return source !== undefined && LOAD_SOURCES.includes(source);
 }
 
 /**
