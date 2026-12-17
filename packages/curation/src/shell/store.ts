@@ -935,7 +935,7 @@ export function readOutbox(store: Store, deadline: StoreDeadline): ShellResult<r
   });
 }
 
-/** The review fields of the budgets table (D-563). */
+/** The review fields of the budgets table (plan amendment L-1). */
 export function readReviewState(store: Store, deadline: StoreDeadline): ShellResult<ReviewState> {
   return withTx(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);

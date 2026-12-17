@@ -19,6 +19,13 @@ export interface PurgeEnv {
   readonly now: () => number;
   /** The time budget of one call. All the store steps of the call share it, and it runs down from the first step to the last. */
   readonly busyMs: number;
+  /** The monotonic clock (milliseconds) of the time budget. The default is `performance.now`. */
+  readonly clock?: () => number;
+}
+
+/** The deadline of one call: `busyMs` from now, on the clock of the call. */
+export function callDeadline(env: Pick<PurgeEnv, 'busyMs' | 'clock'>): StoreDeadline {
+  return deadlineIn(env.busyMs, env.clock);
 }
 
 /** True when the call has no time left. */
@@ -221,7 +228,7 @@ export function purgeCopies(
  */
 export function purgeSessions(
   store: Store, env: PurgeEnv, sessions: readonly SessionId[], options: PurgeOptions = {},
-  deadline: StoreDeadline = deadlineIn(env.busyMs),
+  deadline: StoreDeadline = callDeadline(env),
 ): ShellResult<PurgeReport> {
   const nowMs = env.now();
   const purged = purgeWrite(store, deadline, (tx, identity) =>
@@ -239,7 +246,7 @@ export function purgeSessions(
  * left before the read or the write returns `LOCK_BUSY` and removes nothing.
  */
 export function purgeItems(
-  store: Store, env: PurgeEnv, itemIds: readonly unknown[], deadline: StoreDeadline = deadlineIn(env.busyMs),
+  store: Store, env: PurgeEnv, itemIds: readonly unknown[], deadline: StoreDeadline = callDeadline(env),
 ): ShellResult<PurgeReport> {
   const named: string[] = [];
   for (const value of itemIds) {
@@ -269,7 +276,7 @@ export function purgeItems(
  * same step with the ports that the store keeps, so any caller that meets debt can repeat it.
  */
 export function settlePurgeDebt(
-  store: Store, env: PurgeEnv, deadline: StoreDeadline = deadlineIn(env.busyMs),
+  store: Store, env: PurgeEnv, deadline: StoreDeadline = callDeadline(env),
 ): ShellResult<{ readonly settled: boolean }> {
   return settleDebt(store, deadline, env);
 }

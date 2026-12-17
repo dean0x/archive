@@ -27,6 +27,7 @@ import { unwrap } from '../../../tests/helpers/archive-project.js';
 import { createArchiveStub } from './fixtures/archive-stub.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
+import { stoppedClock } from './fixtures/busy.js';
 
 useHomeTrap();
 
@@ -106,10 +107,10 @@ function commit(env: Env, over: Partial<CommitPlan>): void {
 }
 
 function envOf(): PurgeEnv {
-  return { archive, stages: { cleanup: () => ok(undefined), readText: () => ok([]) }, now: () => T0 + 100, busyMs: 500 };
+  return { archive, stages: { cleanup: () => ok(undefined), readText: () => ok([]) }, now: () => T0 + 100, busyMs: 500, clock: stoppedClock };
 }
 
-const options: CommandOptions = { now: () => T0 + 100, busyMs: 500 };
+const options: CommandOptions = { now: () => T0 + 100, busyMs: 500, clock: stoppedClock };
 
 function runStatus(env: Env, over: CommandOptions = {}) {
   return commands.status.run(env.project, good(commands.status.parse([])), { ...options, ...over });
@@ -433,6 +434,18 @@ describe('the purge command', () => {
     expect(count(env, 'items')).toBe(3);
     expect(revisionOf(env)).toBe(revision);
     expect(good(runPurge(env, itemId('alpha'))).removed.items).toBe(1);
+  });
+
+  it('runs the time budget of the command on the injected clock', () => {
+    const env = setup();
+    seedItems(env);
+    // The first read starts the budget. Every later read is past it, so the command stops before its first step.
+    let reads = 0;
+    const jumping = (): number => (reads++ === 0 ? 0 : 10_000);
+
+    expect(runPurge(env, itemId('alpha'), { clock: jumping })).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+
+    expect(count(env, 'items')).toBe(3);
   });
 
   it('runs while the identity is disabled', () => {
