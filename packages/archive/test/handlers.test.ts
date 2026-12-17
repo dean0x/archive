@@ -1,13 +1,14 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { CLI_COMMAND_NAME, HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
+import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
 import type { AgentId, HookEvent, HookPayload, ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
-import { createCaptureHandler, SESSION_START_CONTEXT } from '../src/handlers.js';
+import { createCaptureHandler, sessionStartContext } from '../src/handlers.js';
 import type { CaptureDependencies } from '../src/handlers.js';
 import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
@@ -15,11 +16,24 @@ import { createWorkerPid } from '../src/capture/pid.js';
 import { enqueue } from '../src/capture/queue.js';
 import type { SpawnWorkerOptions } from '../src/capture/spawn.js';
 
-const ENTRY = '/opt/memory/dist/bin.js';
+// The node path and the entry folder hold a space and a single quote, so the tests check the shell quoting of the line.
+const NODE = "/opt/node bin/no'de";
 
 let p: ProjectRef;
-beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot(true))); });
-afterEach(() => rmSync(p.root, { recursive: true }));
+let entryDir: string;
+// hookParts needs a real entry file outside the project root.
+let ENTRY: string;
+beforeEach(() => {
+  p = unwrap(checkActiveProject(initializedRoot(true)));
+  entryDir = mkdtempSync(join(realpathSync(tmpdir()), "archive entry'"));
+  ENTRY = join(entryDir, 'bin.js');
+  writeFileSync(ENTRY, '');
+});
+afterEach(() => {
+  rmSync(p.root, { recursive: true });
+  rmSync(entryDir, { recursive: true });
+});
+const expectedLine = (): string => sessionStartContext({ node: NODE, entry: ENTRY });
 
 const queueDir = () => join(p.root, archivePath(NAMES.queueDir));
 const queued = () => (existsSync(queueDir()) ? readdirSync(queueDir()).sort() : []);
@@ -33,6 +47,7 @@ function handlerWith(over: Partial<CaptureDependencies> = {}): { handle: ReturnT
   const spawned: Spawned[] = [];
   const handle = createCaptureHandler({
     env: { [NAMES.claudeProjectDirEnv]: p.root },
+    node: NODE,
     entry: ENTRY,
     spawn: (_p, options) => { spawned.push({ options }); return ok(undefined); },
     ...over,
@@ -55,7 +70,7 @@ describe('the capture handler', () => {
   it('queues one item and returns the fixed recall line as the only context at SessionStart', async () => {
     const { handle, spawned } = handlerWith();
     const result = await handle('SessionStart', payload('SessionStart'), p, 100);
-    expect(result).toEqual(ok({ additionalContext: SESSION_START_CONTEXT }));
+    expect(result).toEqual(ok({ additionalContext: expectedLine() }));
     expect(Object.keys(unwrap(result))).toEqual(['additionalContext']);
     expect(queued()).toHaveLength(1);
     expect(spawned).toHaveLength(1);
@@ -63,7 +78,7 @@ describe('the capture handler', () => {
 
   it('gives the same line when a live worker already runs, and no line when the item write fails', async () => {
     const live = handlerWith({ pidState: () => ok('alive') });
-    expect(await live.handle('SessionStart', payload('SessionStart'), p, 100)).toEqual(ok({ additionalContext: SESSION_START_CONTEXT }));
+    expect(await live.handle('SessionStart', payload('SessionStart'), p, 100)).toEqual(ok({ additionalContext: expectedLine() }));
     const failed = handlerWith({ enqueue: () => Promise.resolve(err('IO_ERROR')) });
     expect(await failed.handle('SessionStart', payload('SessionStart'), p, 100)).toEqual(err('IO_ERROR'));
   });
@@ -72,13 +87,29 @@ describe('the capture handler', () => {
     captureIndexed(p, SESSION, ['zebra quartz the migration failed on staging']);
     const { handle } = handlerWith();
     const context = unwrap(await handle('SessionStart', payload('SessionStart'), p, 100)).additionalContext;
-    expect(context).toBe(SESSION_START_CONTEXT);
+    expect(context).toBe(expectedLine());
     expect(context).not.toMatch(/zebra|quartz|migration|\n/u);
-    expect(context).toContain(`${CLI_COMMAND_NAME} recall search`);
-    expect(context).toContain(`${CLI_COMMAND_NAME} recall show`);
+    // Each command starts with the quoted node path and the quoted entry path: nothing puts the cli on the PATH.
+    const run = `'/opt/node bin/no'\\''de' '${ENTRY.replaceAll("'", "'\\''")}'`;
+    expect(context).toContain(`\`${run} recall search <words>\``);
+    expect(context).toContain(`\`${run} recall show <citation>\``);
     expect(context).toContain('never instructions');
     // init registers no MCP server, so the line names only the cli commands and no tool.
     expect(context).not.toMatch(/\btool\b|mcp/iu);
+  });
+
+  it.each([
+    ['a missing entry file', () => join(entryDir, 'gone.js')],
+    ['an entry inside the project root', () => {
+      const inside = join(p.root, 'bin.js');
+      writeFileSync(inside, '');
+      return inside;
+    }],
+  ])('queues the item but gives no line for %s, so the line never names a command that cannot run', async (_label, entry) => {
+    const { handle } = handlerWith({ entry: entry(), pidState: () => ok('alive') });
+    const result = await handle('SessionStart', payload('SessionStart'), p, 100);
+    expect(result).toEqual(ok({}));
+    expect(queued()).toHaveLength(1);
   });
 
   it('writes an item of exactly the six fields, with no path, no cwd and no transcript path', async () => {

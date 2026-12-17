@@ -4,10 +4,10 @@ import { checkActiveProject } from '@internal/archive';
 import { NAMES } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { SESSION_START_CONTEXT } from '../../archive/src/handlers.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { runBuiltCommand, runBuiltHook, waitFor } from '../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
+import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
 
 /** AC-2: a turn is a hit of recall search within 5 s of its Stop hook. */
@@ -56,7 +56,19 @@ it('prints the fixed recall line at SessionStart and no archived text, once the 
   stopWithMarker();
   expect(await waitFor(() => searchMarker().stdout.includes(MARKER), AC2_SEARCH_LIMIT_MS)).toBe(true);
   const start = runBuiltHook(p.root, 'SessionStart', SESSION);
-  const line = JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: SESSION_START_CONTEXT } });
-  expect(start).toMatchObject({ kind: 'clean', status: 0, stdout: `${line}\n`, stderr: '' });
-  expect(start.stdout).not.toContain(MARKER);
+  expect(start).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+  const output = JSON.parse(start.stdout) as { hookSpecificOutput: { hookEventName: string; additionalContext: string } };
+  expect(Object.keys(output)).toEqual(['hookSpecificOutput']);
+  expect(output.hookSpecificOutput.hookEventName).toBe('SessionStart');
+  const line = output.hookSpecificOutput.additionalContext;
+  expect(line).not.toContain(MARKER);
+  expect(line).not.toContain(SESSION);
+
+  // The model runs the command of the line as written, so the command must work in a shell in the project folder.
+  const template = /`([^`]+ recall search <words>)`/u.exec(line)?.[1];
+  expect(template).toBeDefined();
+  const command = (template ?? '').replace('<words>', MARKER);
+  const ran = spawnWithStdin('/bin/sh', ['-c', command], { input: '', cwd: p.root });
+  expect(ran).toMatchObject({ kind: 'clean', status: 0 });
+  expect(ran.kind === 'harness-error' ? '' : ran.stdout).toContain(MARKER);
 });
