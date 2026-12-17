@@ -1,0 +1,178 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { HOOK_EVENTS, NAMES } from '@internal/contract';
+import { afterEach, expect, it } from 'vitest';
+import { PROJECT_ID, emptyRoot } from './helpers/archive-project.js';
+import { useFakeClaude } from './helpers/fake-claude.js';
+import { spawnWithStdin } from './helpers/spawn.js';
+import { snapshot } from './helpers/tree-snapshot.js';
+
+// The curation chain through the built bin, on temporary projects with a fake home and the fake `claude`: init, the
+// hook, the curation commands and the purge. Each step is a real process, as the settings of a project start it.
+
+const bin = fileURLToPath(new URL('../packages/cli/dist/bin.js', import.meta.url));
+const WAIT_STEP_MS = 50;
+const WAIT_STEPS = 200;
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+// The curation install needs a trusted `claude` file on the search path. The tests use the fake one.
+useFakeClaude();
+
+function fresh(git: boolean): string {
+  const root = emptyRoot(git);
+  roots.push(root);
+  return root;
+}
+
+interface RunOptions {
+  readonly input?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly flags?: readonly string[];
+}
+
+/** Run the built bin the way a terminal or a hook does. A harness error fails the test. */
+function run(cwd: string, args: readonly string[], options: RunOptions = {}) {
+  const verdict = spawnWithStdin(process.execPath, [...(options.flags ?? ['--disable-warning=ExperimentalWarning']), bin, ...args], {
+    input: options.input ?? '', cwd, env: options.env ?? process.env,
+  });
+  if (verdict.kind === 'harness-error') throw verdict.error;
+  return verdict;
+}
+
+/** A hook start of Claude Code: the event on stdin, the project folder in the environment, and no SQLite in the process. */
+function hook(root: string, event: string, extra: Record<string, unknown> = {}, env: NodeJS.ProcessEnv = {}) {
+  const input = JSON.stringify({ hook_event_name: event, session_id: PROJECT_ID, agent_id: null, ...extra });
+  return run(root, ['hook', event], {
+    input, flags: ['--no-experimental-sqlite'], env: { ...process.env, [NAMES.claudeProjectDirEnv]: root, ...env },
+  });
+}
+
+/** Poll a condition at a fixed step, at most `WAIT_STEPS` times. */
+async function waitFor(done: () => boolean): Promise<boolean> {
+  for (let step = 0; step < WAIT_STEPS; step += 1) {
+    if (done()) return true;
+    await new Promise(resolve => setTimeout(resolve, WAIT_STEP_MS));
+  }
+  return done();
+}
+
+const dataPath = (root: string, ...parts: string[]) => join(root, NAMES.dataDir, ...parts);
+const curationPath = (root: string, ...parts: string[]) => dataPath(root, NAMES.curationDir, ...parts);
+const settingsPath = (root: string) => join(root, NAMES.claudeDir, NAMES.settingsLocal);
+const curationRecords = (root: string) => readdirSync(join(root, NAMES.gitDir)).filter(name => name.startsWith(NAMES.anchorPrefix) && name.includes(NAMES.curationDir));
+
+/** The archive capture worker has gone: its pid file is absent and its queue is empty. */
+function archiveIdle(root: string): boolean {
+  const queue = dataPath(root, NAMES.archiveDir, NAMES.queueDir);
+  return !existsSync(dataPath(root, NAMES.archiveDir, NAMES.workerPid)) && (!existsSync(queue) || readdirSync(queue).length === 0);
+}
+
+/** The curation worker has run once and given its claim back: the spawn stamp moved and no claim row is left. */
+function curationWorkerDone(root: string): boolean {
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(curationPath(root, 'curation.db'), { readOnly: true });
+    const stamp = db.prepare('SELECT spawn_stamp_ms AS ms FROM budgets').get();
+    const claims = db.prepare('SELECT count(*) AS n FROM claims').get();
+    return Number(stamp?.['ms']) > 0 && Number(claims?.['n']) === 0;
+  } catch {
+    return false;
+  } finally {
+    db?.close();
+  }
+}
+
+/** A search path with no `claude` file: an empty folder, then the system folders that hold git. */
+function searchPathWithoutClaude(): string {
+  const empty = realpathSync(mkdtempSync(join(homedir(), 'empty-')));
+  return [empty, '/usr/bin', '/bin'].join(delimiter);
+}
+
+// TP-115, TP-133, TP-165
+it('runs init, the hook, curation status and uninstall --purge through the bin, and leaves no curation folder', async () => {
+  const root = fresh(true);
+  const init = run(root, ['init']);
+  expect(init).toMatchObject({ kind: 'clean', status: 0, stdout: 'initialized\n', stderr: '' });
+  expect(existsSync(curationPath(root, 'curation.db'))).toBe(true);
+  expect(curationRecords(root)).toHaveLength(1);
+
+  // A hook that carries the recursion guard does nothing: it starts no worker and writes no file.
+  const before = snapshot(root, [NAMES.gitDir]);
+  const guarded = hook(root, 'SessionStart', { source: 'startup' }, { [NAMES.internalEnv]: '1' });
+  expect(guarded).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
+  expect(snapshot(root, [NAMES.gitDir])).toEqual(before);
+
+  // A session start with no index file gives no context. The curation handler starts its worker, which finds nothing to do.
+  const started = hook(root, 'SessionStart', { source: 'startup' });
+  expect(started).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
+  expect(await waitFor(() => curationWorkerDone(root))).toBe(true);
+  expect(await waitFor(() => archiveIdle(root))).toBe(true);
+
+  const status = run(root, ['curation', 'status']);
+  expect(status).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+  expect(status.stdout).toMatch(/^curation: enabled, generation 1, revision \d+\nitems: 0\n/u);
+  expect(status.stdout).toContain('review due: no\n');
+
+  const purge = run(root, ['uninstall', '--purge']);
+  expect(purge).toMatchObject({ kind: 'clean', status: 0, stdout: 'uninstalled and purged\n', stderr: '' });
+  expect(existsSync(curationPath(root))).toBe(false);
+  expect(existsSync(dataPath(root))).toBe(false);
+  expect(curationRecords(root)).toEqual([]);
+}, 60_000);
+
+// TP-115
+it('reports a project with no store as not installed, and refuses an unknown subcommand and a project that is not active', () => {
+  const plain = fresh(false);
+  expect(run(plain, ['init'])).toMatchObject({ kind: 'clean', stdout: 'initialized\n' });
+  expect(existsSync(curationPath(plain))).toBe(false);
+
+  expect(run(plain, ['curation', 'status'])).toMatchObject({ kind: 'clean', status: 0, stdout: 'curation: not installed\n', stderr: '' });
+  const unknown = run(plain, ['curation', 'unknown']);
+  expect(unknown).toMatchObject({ kind: 'failed', status: 1, stdout: '' });
+  expect(unknown.stderr).toMatch(/^BAD_INPUT: [^\n]+\n$/u);
+  const none = run(fresh(true), ['curation', 'status']);
+  expect(none).toMatchObject({ kind: 'failed', status: 1, stdout: '' });
+  expect(none.stderr).toMatch(/^NOT_ACTIVE: [^\n]+\n$/u);
+});
+
+// TP-138
+it('stops init at a refusal of the archive before any curation file, and a later init installs curation', () => {
+  const root = fresh(true);
+  mkdirSync(join(root, NAMES.claudeDir));
+  writeFileSync(settingsPath(root), '{"broken":', { mode: 0o600 });
+  const before = snapshot(root, [NAMES.gitDir]);
+
+  const refused = run(root, ['init']);
+
+  expect(refused).toMatchObject({ kind: 'failed', status: 1, stdout: '' });
+  expect(refused.stderr).toMatch(/^SETTINGS_UNPARSABLE: /u);
+  expect(snapshot(root, [NAMES.gitDir])).toEqual(before);
+  expect(curationRecords(root)).toEqual([]);
+
+  rmSync(settingsPath(root));
+  expect(run(root, ['init'])).toMatchObject({ kind: 'clean', stdout: 'initialized\n' });
+  expect(existsSync(curationPath(root, 'curation.db'))).toBe(true);
+  expect(curationRecords(root)).toHaveLength(1);
+});
+
+// TP-138
+it('stops init at a refusal of the curation install before any hook entry, and a later init completes', () => {
+  const root = fresh(true);
+  const refused = run(root, ['init'], { env: { ...process.env, PATH: searchPathWithoutClaude() } });
+
+  expect(refused).toMatchObject({ kind: 'failed', status: 1, stdout: '' });
+  expect(refused.stderr).toMatch(/^NOT_FOUND: /u);
+  expect(existsSync(curationPath(root))).toBe(false);
+  expect(curationRecords(root)).toEqual([]);
+  const settings = existsSync(settingsPath(root)) ? (JSON.parse(readFileSync(settingsPath(root), 'utf8')) as Record<string, unknown>) : {};
+  expect(settings['hooks']).toBeUndefined();
+
+  expect(run(root, ['init'])).toMatchObject({ kind: 'clean', stdout: 'initialized\n' });
+  const hooks = (JSON.parse(readFileSync(settingsPath(root), 'utf8')) as { hooks: Record<string, unknown> }).hooks;
+  expect(Object.keys(hooks).sort()).toEqual([...HOOK_EVENTS].sort());
+  expect(existsSync(curationPath(root, 'curation.db'))).toBe(true);
+  expect(run(root, ['init'])).toMatchObject({ kind: 'clean', stdout: 'already initialized\n' });
+});
