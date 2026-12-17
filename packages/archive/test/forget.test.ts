@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { NAMES, err } from '@internal/contract';
@@ -259,5 +259,33 @@ describe('what a forget refuses', () => {
     expect(state().index_gen).toBe(before.index_gen);
     expect(indexFiles()).toEqual(['index-0.db']);
     expect(readFileSync(target, 'utf8')).toBe(targetBytes);
+  });
+
+  it.each([
+    ['is not private', (old: string) => chmodSync(old, 0o644)],
+    ['is a link', (old: string) => { renameSync(old, `${old}.copy`); symlinkSync(`${old}.copy`, old); }],
+  ])('hides the session but reports UNTRUSTED_FILE when an old index generation %s and stays', (_name, spoil) => {
+    twoSessions();
+    const old = join(archiveDir(), 'index-0.db');
+    spoil(old);
+    expect(forgetSessions(p, [SESSION])).toEqual(err('UNTRUSTED_FILE'));
+    expect(unwrap(readTombstones(p))).toHaveLength(1);
+    expect(state().index_gen).toBe(1);
+    expect(existsSync(old)).toBe(true);
+    expect(indexedWords(join(archiveDir(), 'index-1.db'), 'zebra')).toBe(0);
+  });
+
+  it('finishes the cleanup of the old index generation when a retry finds its file private again', () => {
+    twoSessions();
+    const old = join(archiveDir(), 'index-0.db');
+    chmodSync(old, 0o644);
+    expect(forgetSessions(p, [SESSION])).toEqual(err('UNTRUSTED_FILE'));
+    expect(wordsIn('zebra')).toEqual([old]);
+
+    chmodSync(old, 0o600);
+    expect(unwrap(forgetSessions(p, [SESSION]))).toMatchObject({ sessions: 1, tombstoned: 0 });
+    expect(indexFiles()).toEqual(['index-2.db']);
+    expect(wordsIn('zebra')).toEqual([]);
+    expect(unwrap(readTombstones(p))).toHaveLength(1);
   });
 });

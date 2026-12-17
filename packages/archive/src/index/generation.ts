@@ -6,6 +6,7 @@ import { removePrivate, renamePrivate } from '../fsx.js';
 import { withLock, withMaintLock, withMaintLockAsync } from '../lock.js';
 import { indexPath } from '../store/paths.js';
 import { removeStaleIndexFiles } from '../store/repair.js';
+import type { StagingCleanup } from '../store/repair.js';
 import { readState, readStateOrNew, writeState } from '../store/state.js';
 import { LOCK_WAIT_MS } from '../store/writer.js';
 import { guardIndexFiles } from './db.js';
@@ -45,15 +46,25 @@ export function withMaintenance<T>(p: ProjectRef, run: (hold: MaintenanceHold) =
 }
 
 /**
+ * The result of a run after its cleanup. The error of the run comes first, then an error of the cleanup. A stale index
+ * file that fails its guard stays on disk and can still hold removed text, so the run gives `UNTRUSTED_FILE` for it,
+ * as a forget does for a session file that stays.
+ */
+function afterCleanup<T>(result: Result<T>, cleaned: Result<StagingCleanup>): Result<T> {
+  if (!result.ok) return result;
+  if (!cleaned.ok) return cleaned;
+  return cleaned.value.untrusted > 0 ? err('UNTRUSTED_FILE') : result;
+}
+
+/**
  * A maintenance run (contract 2.5): `withMaintenance`, and at the end, while it still holds `maint.db`, the cleanup
- * of staging files, old generations and their journals. The result is ok only after the cleanup.
+ * of staging files, old generations and their journals. The result is ok only after the cleanup, and only if no stale
+ * index file stays.
  */
 export function runMaintenance<T>(p: ProjectRef, run: (hold: MaintenanceHold) => Result<T>): Result<T> {
   return withMaintenance(p, hold => {
     const result = run(hold);
-    const cleaned = removeStaleIndexFiles(p);
-    if (!result.ok) return result;
-    return cleaned.ok ? result : cleaned;
+    return afterCleanup(result, removeStaleIndexFiles(p));
   });
 }
 
@@ -64,9 +75,7 @@ export function runMaintenance<T>(p: ProjectRef, run: (hold: MaintenanceHold) =>
 export function runMaintenanceAsync<T>(p: ProjectRef, run: (hold: MaintenanceHold) => Promise<Result<T>>): Promise<Result<T>> {
   return withMaintLockAsync(p, async () => {
     const result = await run({} as MaintenanceHold);
-    const cleaned = removeStaleIndexFiles(p);
-    if (!result.ok) return result;
-    return cleaned.ok ? result : cleaned;
+    return afterCleanup(result, removeStaleIndexFiles(p));
   });
 }
 
@@ -144,7 +153,7 @@ export async function prepareAndPublishAsync<Prepared, Published>(
 function removeOldGeneration(p: ProjectRef, generation: number): void {
   const old = indexPath(generation);
   if (!old.ok) return;
-  // A file that fails its guard stays: the end-of-run cleanup counts it and the user removes it.
+  // A file that fails its guard stays: the end-of-run cleanup counts it and the run gives `UNTRUSTED_FILE`, so the user removes it.
   if (!guardIndexFiles(p, old.value, 'write').ok) return;
   for (const name of [old.value, old.value + NAMES.journalSuffix]) removePrivate(join(p.root, name));
 }
@@ -202,7 +211,8 @@ export function rebuildIndex(p: ProjectRef, hold: MaintenanceHold, options: Repl
 /**
  * A maintenance run that builds a new index generation from the record and publishes it (contract 5.4). It takes
  * `maint.db` with zero wait (else `LOCK_BUSY`) and holds it to the end. At the end, while it still holds `maint.db`,
- * it deletes the staging files, the other generations and their journals. The result is ok only after that cleanup.
+ * it deletes the staging files, the other generations and their journals. The result is ok only after that cleanup,
+ * and `UNTRUSTED_FILE` if a file that fails its guard stays.
  */
 export function replaceIndex(p: ProjectRef, options: ReplaceOptions = {}): Result<{ readonly generation: number }> {
   return runMaintenance(p, hold => rebuildIndex(p, hold, options));

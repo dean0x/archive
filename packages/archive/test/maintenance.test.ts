@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -68,6 +68,16 @@ describe('reindex', () => {
     expect(state().published).toBe(before.published);
     expect(hits('keepword')).toBe(1);
     expect(hits('goneword')).toBe(0);
+  });
+
+  it('publishes the new generation but reports UNTRUSTED_FILE when an old generation fails its guard and stays', () => {
+    captureIndexed(p, SESSION, [{ text: 'keepword one' }]);
+    const old = join(p.root, archivePath(`${NAMES.indexPrefix}0${NAMES.databaseSuffix}`));
+    chmodSync(old, 0o644);
+    expect(reindex(p)).toEqual(err('UNTRUSTED_FILE'));
+    expect(state().index_gen).toBe(1);
+    expect(hits('keepword')).toBe(1);
+    expect(existsSync(old)).toBe(true);
   });
 });
 

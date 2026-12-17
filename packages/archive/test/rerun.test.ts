@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { FeedbackEvent, ProjectRef, SessionId } from '@internal/contract';
@@ -100,6 +100,17 @@ describe('the stored text', () => {
     expect(state().index_gen).toBe(1);
     expect(readdirSync(archiveDir()).filter(name => name.startsWith(NAMES.indexPrefix))).toEqual(['index-1.db']);
     expect(leaks(SECRET)).toEqual([]);
+  });
+
+  it('reports UNTRUSTED_FILE when an old generation that holds the raw value fails its guard and stays', async () => {
+    oldSession();
+    const old = join(archiveDir(), 'index-0.db');
+    chmodSync(old, 0o644);
+    expect(await rerun()).toEqual(err('UNTRUSTED_FILE'));
+    // The run itself finished: the record and the new generation are clean, and only the old file holds the value.
+    expect(header().redaction_floor).toBe(RULESET_VERSION);
+    expect(state().index_gen).toBe(1);
+    expect(leaks(SECRET)).toEqual([old]);
   });
 
   it('keeps published, the cursor and the session list, and raises the record generation', async () => {
