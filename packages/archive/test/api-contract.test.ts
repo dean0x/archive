@@ -13,7 +13,7 @@ import { STATE_PATH, TOMBSTONES_PATH } from '../src/store/paths.js';
 const PUBLIC_API = [
   'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'forgetSessions', 'guardPath', 'handlers',
   'hookEntries', 'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'logHookError',
-  'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readEvents', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
+  'matchSessions', 'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readEvents', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
   'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'scanSecrets', 'searchRecall', 'settingsFile', 'showRecall',
   'uninstall', 'writeAnchorSibling',
@@ -51,6 +51,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
     listRecentSessions: [[p, proxy], 'BAD_INPUT'],
     listSessions: [[p, proxy], 'BAD_INPUT'],
     logHookError: [[p, proxy, NAMES.archiveDir], 'BAD_INPUT'],
+    matchSessions: [[p, proxy, 1_000], 'BAD_INPUT'],
     ownedHooks: [[proxy, proxy], 'NOT_ACTIVE'],
     preflightInit: [[proxy], 'BAD_INPUT'],
     readAnchorSibling: [[p, proxy], 'BAD_INPUT'],

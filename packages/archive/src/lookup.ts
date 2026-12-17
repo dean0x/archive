@@ -1,7 +1,7 @@
 import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import type { McpStreams } from './mcp/server.js';
-import type { ForgetReport, RerunReport, ReindexReport } from './maintenance.js';
+import type { ForgetReport, MatchReport, RerunReport, ReindexReport } from './maintenance.js';
 
 type Engine = typeof import('./recall/engine.js');
 type Maintenance = typeof import('./maintenance.js');
@@ -93,4 +93,13 @@ export async function reindexArchive(p: ProjectRef): Promise<Result<ReindexRepor
 export async function rerunRedaction(p: ProjectRef, env: unknown): Promise<Result<RerunReport>> {
   const loaded = await loadMaintenance();
   return loaded.ok ? loaded.value.rerunRedaction(p, env) : loaded;
+}
+
+/**
+ * List the sessions whose stored events match a regex (contract 7.5). The regex runs in a thread that ends at the
+ * time budget, so `complete: false` means that some text was not scanned. The report holds session ids only.
+ */
+export async function matchSessions(p: ProjectRef, regex: unknown, budgetMs: unknown): Promise<Result<MatchReport>> {
+  const loaded = await loadMaintenance();
+  return loaded.ok ? loaded.value.matchSessions(p, regex, budgetMs) : loaded;
 }

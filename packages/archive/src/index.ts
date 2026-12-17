@@ -20,8 +20,8 @@ export { preflightInit } from './install/preflight.js';
 export type { InitPlan } from './install/preflight.js';
 export { settingsFile } from './install/settings-file.js';
 export { logHookError } from './errlog.js';
-export { forgetSessions, reindexArchive, rerunRedaction, runMcpServer, searchRecall, showRecall } from './lookup.js';
-export type { ForgetReport, ReindexReport, RerunReport } from './maintenance.js';
+export { forgetSessions, matchSessions, reindexArchive, rerunRedaction, runMcpServer, searchRecall, showRecall } from './lookup.js';
+export type { ForgetReport, MatchReport, ReindexReport, RerunReport } from './maintenance.js';
 export { appendFeedback } from './store/feedback.js';
 
 export function checkClaudeDir(root: string): Result<void> {

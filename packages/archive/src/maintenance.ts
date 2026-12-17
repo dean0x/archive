@@ -49,3 +49,6 @@ export async function rerunRedaction(
   const parsed = parseEnv(env);
   return parsed.ok ? rerun(p, { ...options, sources: sourceLocator(p, parsed.value) }) : parsed;
 }
+
+export { matchSessions } from './match.js';
+export type { MatchReport } from './match.js';
