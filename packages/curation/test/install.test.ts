@@ -1,6 +1,6 @@
 import fs, {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync,
-  writeFileSync,
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync,
+  statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -19,10 +19,15 @@ import { closeStore, createStore, openStore } from '../src/shell/db.js';
 import { disableDevflow } from '../src/shell/devflow-switch.js';
 import type { SwitchEnv } from '../src/shell/devflow-switch.js';
 import { git } from '../src/shell/git.js';
+import { logCurationError } from '../src/shell/errlog.js';
 import { install, uninstall, validateExecutable } from '../src/shell/install.js';
 import type { InstallDeps } from '../src/shell/install.js';
 import { archive } from '../src/shell/ports.js';
 import type { StagePort } from '../src/shell/ports.js';
+import { failClosedChildren } from '../src/shell/purge.js';
+import type { ChildControl } from '../src/shell/purge.js';
+import { purgeCuration } from '../src/shell/purge-files.js';
+import type { PurgeFilesDeps } from '../src/shell/purge-files.js';
 import { OTHER_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { stoppedClock } from './fixtures/busy.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
@@ -598,5 +603,212 @@ describe('uninstall', () => {
 
     expect(rows(env, 'SELECT root FROM devflow_undo')).toHaveLength(1);
     expect(readFileSync(config, 'utf8')).toContain('"curation": false');
+  });
+});
+
+function purgeDeps(over: Partial<PurgeFilesDeps> = {}): PurgeFilesDeps {
+  return { ...switchEnv(), archive, children: failClosedChildren, ...over };
+}
+
+/** A project that curation is installed in, with an item, an error log and a rotated log. */
+function installedProject(): { readonly env: Env; readonly claude: ReturnType<typeof tool> } {
+  const env = setup();
+  const claude = tool();
+  good(install(env.project, depsFor(claude.dir)));
+  addItem(env);
+  expect(logCurationError(env.project, { code: 'CURATION_TEXT' }).ok).toBe(true);
+  writeFileSync(join(env.curationDir, `${NAMES.errorLog}.1`), 'rotated', { mode: 0o600 });
+  return { env, claude };
+}
+
+const dataFolderOf = (env: Env): readonly string[] => readdirSync(join(env.root, NAMES.dataDir)).sort();
+
+describe('purge participant', () => {
+  // TP-133
+  it('TP-133 removes the database, the logs, the stage files, the folder and the install record, and keeps project.json', () => {
+    const { env } = installedProject();
+    const cleanup = vi.fn(() => ok(undefined));
+    const others = dataFolderOf(env).filter(name => name !== NAMES.curationDir);
+
+    expect(codeOf(purgeCuration(env.project, purgeDeps({ stages: { cleanup, readText: () => ok([]) } })))).toBe('ok');
+
+    expect(existsSync(env.curationDir)).toBe(false);
+    expect(existsSync(env.recordPath)).toBe(false);
+    expect(cleanup).toHaveBeenCalledWith(env.project);
+    expect(dataFolderOf(env)).toEqual(others);
+    expect(existsSync(join(env.root, NAMES.dataDir, NAMES.project))).toBe(true);
+  });
+
+  // TP-133
+  it('TP-133 gives ok for a project with no store data, creates nothing and still removes the install record', () => {
+    const env = setup();
+    expect(codeOf(purgeCuration(env.project, purgeDeps()))).toBe('ok');
+    expect(existsSync(env.curationDir)).toBe(false);
+
+    expect(archive.writeAnchorSibling(env.project, INSTALL_RECORD_NAME, encodeInstallRecord({ path: '/a/b', dev: '1', ino: '2' })).ok).toBe(true);
+    expect(codeOf(purgeCuration(env.project, purgeDeps()))).toBe('ok');
+    expect(existsSync(env.recordPath)).toBe(false);
+  });
+
+  // TP-133
+  it('TP-133 gives ok for a project with no git anchor and no store', () => {
+    const project = unwrap(archive.checkActiveProject(initializedRoot(false)));
+
+    expect(codeOf(purgeCuration(project, purgeDeps()))).toBe('ok');
+  });
+
+  // TP-133
+  it('TP-133 stops a live worker through the child port before it removes any file, then removes everything', () => {
+    const { env } = installedProject();
+    const store = good(openStore(env.project, { deadline: limit }));
+    good(claimStore(store, { nowMs: T0, pid: 4242, generation: 1, reserveSlot: false, newToken: () => 'token-aaaaaaaaaaaaaaaa' }, limit));
+    closeStore(store);
+    const seen: { pid: number; dbPresent: boolean }[] = [];
+    const children: ChildControl = {
+      stopOwned: owner => {
+        seen.push({ pid: owner.pid, dbPresent: existsSync(env.dbPath) });
+        return ok(undefined);
+      },
+    };
+
+    expect(codeOf(purgeCuration(env.project, purgeDeps({ children })))).toBe('ok');
+
+    expect(seen).toEqual([{ pid: 4242, dbPresent: true }]);
+    expect(existsSync(env.curationDir)).toBe(false);
+  });
+
+  // TP-134
+  it('TP-134 fails closed on a live worker that cannot be stopped, and deletes nothing', () => {
+    const { env } = installedProject();
+    const store = good(openStore(env.project, { deadline: limit }));
+    good(claimStore(store, { nowMs: T0, pid: 4242, generation: 1, reserveSlot: false, newToken: () => 'token-aaaaaaaaaaaaaaaa' }, limit));
+    closeStore(store);
+    const before = snapshot(env);
+
+    expect(codeOf(purgeCuration(env.project, purgeDeps()))).toBe('CURATION_CLAIM_HELD');
+
+    expect(snapshot(env)).toEqual(before);
+    expect(identityOf(env)).toMatchObject({ enabled: 1, generation: 1 });
+    expect(readdirSync(env.curationDir).sort()).toEqual(['curation.db', 'errors.log', 'errors.log.1']);
+  });
+
+  // TP-134
+  it('TP-134 deletes nothing and fails when the store names another project than project.json', () => {
+    const { env } = installedProject();
+    raw(env, db => { db.prepare('UPDATE identity SET project = ?').run(OTHER_ID); });
+    const before = snapshot(env);
+
+    expect(codeOf(purgeCuration(env.project, purgeDeps()))).toBe('CURATION_STORE_FOREIGN');
+
+    expect(snapshot(env)).toEqual(before);
+    expect(readdirSync(env.curationDir).sort()).toEqual(['curation.db', 'errors.log', 'errors.log.1']);
+  });
+
+  // TP-134
+  it.each([
+    ['project.json alone', false],
+    ['project.json and the git anchor together', true],
+  ])('TP-134 deletes nothing and fails when %s names another project than the call', (_title, withAnchor) => {
+    const { env } = installedProject();
+    writeFileSync(join(env.root, NAMES.dataDir, NAMES.project), JSON.stringify({
+      schema: 1, project_id: OTHER_ID, created_at: '2026-12-14T00:00:00Z', remote: null,
+    }), { mode: 0o600 });
+    if (withAnchor) writeFileSync(join(env.root, NAMES.gitDir, NAMES.anchor), `${OTHER_ID}\n`, { mode: 0o600 });
+    const before = snapshot(env);
+
+    const result = purgeCuration(env.project, purgeDeps());
+
+    expect(result.ok).toBe(false);
+    if (withAnchor) expect(codeOf(result)).toBe('UNTRUSTED_FILE');
+    expect(snapshot(env)).toEqual(before);
+    expect(readdirSync(env.curationDir).sort()).toEqual(['curation.db', 'errors.log', 'errors.log.1']);
+  });
+
+  // TP-134
+  it.each([
+    ['a file that is not a database', (env: Env) => { writeFileSync(env.dbPath, 'not a database file', { mode: 0o600 }); }],
+    ['a write-ahead log file next to the database', (env: Env) => { writeFileSync(`${env.dbPath}-wal`, 'x', { mode: 0o600 }); }],
+  ])('TP-134 deletes nothing and fails for %s', (_title, arrange) => {
+    const { env } = installedProject();
+    arrange(env);
+    const before = readdirSync(env.curationDir).sort();
+    const bytes = readFileSync(env.dbPath);
+
+    expect(purgeCuration(env.project, purgeDeps()).ok).toBe(false);
+
+    expect(readdirSync(env.curationDir).sort()).toEqual(before);
+    expect(readFileSync(env.dbPath).equals(bytes)).toBe(true);
+    expect(existsSync(env.recordPath)).toBe(true);
+  });
+
+  // TP-134
+  it('TP-134 keeps and reports an unknown file, removes the files it knows, and finishes after the user removes the unknown file', () => {
+    const { env } = installedProject();
+    const unknown = join(env.curationDir, 'notes.txt');
+    writeFileSync(unknown, 'user note', { mode: 0o600 });
+
+    expect(codeOf(purgeCuration(env.project, purgeDeps()))).toBe('UNTRUSTED_FILE');
+
+    expect(readdirSync(env.curationDir)).toEqual(['notes.txt']);
+    expect(readFileSync(unknown, 'utf8')).toBe('user note');
+    expect(existsSync(env.recordPath)).toBe(true);
+
+    rmSync(unknown);
+    expect(codeOf(purgeCuration(env.project, purgeDeps()))).toBe('ok');
+    expect(existsSync(env.curationDir)).toBe(false);
+    expect(existsSync(env.recordPath)).toBe(false);
+  });
+
+  // TP-134
+  describe('TP-134 follows no link and removes no file that a guard refuses', () => {
+    const outside = (): string => {
+      const path = join(homedir(), `outside-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+      writeFileSync(path, 'outside bytes', { mode: 0o600 });
+      return path;
+    };
+
+    const ROTATED = `${NAMES.errorLog}.1`;
+
+    it.each([
+      ['a link as the error log', NAMES.errorLog, (env: Env, target: string) => {
+        rmSync(join(env.curationDir, NAMES.errorLog));
+        symlinkSync(target, join(env.curationDir, NAMES.errorLog));
+      }],
+      ['a second hard link to the rotated log', ROTATED, (env: Env, target: string) => {
+        rmSync(join(env.curationDir, ROTATED));
+        linkSync(target, join(env.curationDir, ROTATED));
+      }],
+      ['a folder in the place of the error log', NAMES.errorLog, (env: Env) => {
+        rmSync(join(env.curationDir, NAMES.errorLog));
+        mkdirSync(join(env.curationDir, NAMES.errorLog), { mode: 0o700 });
+      }],
+      ['an error log that other accounts can read', NAMES.errorLog, (env: Env) => {
+        chmodSync(join(env.curationDir, NAMES.errorLog), 0o644);
+      }],
+    ])('keeps %s and fails', (_title, kept, arrange) => {
+      const { env } = installedProject();
+      const target = outside();
+      arrange(env, target);
+
+      expect(codeOf(purgeCuration(env.project, purgeDeps()))).toBe('UNTRUSTED_FILE');
+
+      expect(readFileSync(target, 'utf8')).toBe('outside bytes');
+      expect(readdirSync(env.curationDir)).toContain(kept);
+      expect(existsSync(env.dbPath)).toBe(false);
+      expect(existsSync(env.recordPath)).toBe(true);
+    });
+  });
+
+  it('restores the devflow config while the undo rows still exist, then removes the store', () => {
+    const { env } = installedProject();
+    mkdirSync(join(env.root, '.devflow'), { mode: 0o755 });
+    const config = join(env.root, '.devflow', 'config.json');
+    writeFileSync(config, '{"a": 1}\n', { mode: 0o644 });
+    expect(good(disableDevflow(env.project, env.root, switchEnv())).kind).toBe('disabled');
+
+    expect(codeOf(purgeCuration(env.project, purgeDeps()))).toBe('ok');
+
+    expect(readFileSync(config, 'utf8')).not.toContain('curation');
+    expect(existsSync(env.curationDir)).toBe(false);
   });
 });
