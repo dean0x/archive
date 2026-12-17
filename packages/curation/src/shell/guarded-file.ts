@@ -30,6 +30,17 @@ export const randomSuffix = (): string => randomBytes(8).toString('hex');
 
 export const relativePath = (name: string): string => join(CURATION_DIR, name);
 
+/**
+ * True when the curation folder exists as a private folder, and false when it is absent: no store was made. The path
+ * passes the archive guard first. A folder that is not private is an error.
+ */
+export function curationFolderExists(p: ProjectRef, guard: FileGuard): Result<boolean> {
+  const guarded = guard.guardPath(p, CURATION_DIR, 'read');
+  if (!guarded.ok) return guarded;
+  const folder = inspectLeaf(join(p.root, CURATION_DIR), 'directory');
+  return folder.ok ? ok(folder.value !== undefined) : folder;
+}
+
 export interface GuardedFile {
   readonly bytes: Buffer;
   readonly stat: BigIntStats;
