@@ -3,6 +3,8 @@ import type { Result } from './result.js';
 
 // The published npm package and its command.
 export const PUBLISHED_PACKAGE_NAME = '@dean0x/archive';
+// The curation library, published as its own package. The CLI bundle holds its own copy and never loads this one.
+export const CURATION_PACKAGE_NAME = '@dean0x/curation';
 export const CLI_COMMAND_NAME = 'archive';
 
 export const NAMES = Object.freeze({

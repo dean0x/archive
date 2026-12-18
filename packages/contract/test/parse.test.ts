@@ -45,6 +45,7 @@ it('holds the final contract names and derives the index names', () => {
   expect(contract.indexName(3)).toEqual(contract.ok('index-3.db'));
   expect(contract.indexName(-1)).toEqual(contract.err('BAD_INPUT'));
   expect(contract.PUBLISHED_PACKAGE_NAME).toBe('@dean0x/archive');
+  expect(contract.CURATION_PACKAGE_NAME).toBe('@dean0x/curation');
   expect(contract.CLI_COMMAND_NAME).toBe('archive');
 });
 
