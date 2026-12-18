@@ -30,13 +30,16 @@ export function classifyStdinRun(outcome: SpawnOutcome): StdinRunVerdict {
   return { kind, status, signal, stdout, stderr, stdinEpipe };
 }
 
+/** A child that runs longer than this is killed, so a hung command fails its test. */
+export const CHILD_TIMEOUT_MS = 5_000;
+
 export function spawnWithStdin(file: string, args: readonly string[], options: StdinRunOptions): StdinRunVerdict {
   const result = spawnSync(file, args, {
     ...options,
     shell: false,
     encoding: 'utf8',
     stdio: ['pipe', 'pipe', 'pipe'],
-    timeout: 5_000,
+    timeout: CHILD_TIMEOUT_MS,
     killSignal: 'SIGKILL',
     maxBuffer: 1_048_576,
   });
@@ -55,7 +58,7 @@ export interface ReadyChild {
 }
 
 export function spawnReadyChild(
-  file: string, args: readonly string[], readyLine: string, cwd: string, timeoutMs = 5_000,
+  file: string, args: readonly string[], readyLine: string, cwd: string, timeoutMs = CHILD_TIMEOUT_MS,
 ): ReadyChild {
   const child = spawn(file, args, {
     cwd, shell: false, stdio: ['ignore', 'pipe', 'ignore'], timeout: timeoutMs, killSignal: 'SIGKILL',

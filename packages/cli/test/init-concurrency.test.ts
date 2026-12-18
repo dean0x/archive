@@ -8,7 +8,7 @@ import { NAMES, ok } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
-import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
+import { CHILD_TIMEOUT_MS, spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { runInit } from '../src/commands/init.js';
 import { registry } from '../src/registry.js';
@@ -21,6 +21,10 @@ const HANG_LIMIT_MS = 20_000;
 // reports the hung command by its own check, before Vitest stops the test and the clean-up starts.
 const RACE_TIMEOUT_MS = 3 * HANG_LIMIT_MS;
 const KILL_WAIT_MS = 5_000;
+// The LOCK_BUSY test runs three commands, one after the other. Two of them wait for the busy lock first, and on a slow
+// runner such a command takes about 3.5 s. The time limit covers each command up to its kill, plus one kill limit for
+// the setup and the snapshots. A hung command is then killed and reported by its own check, before Vitest stops the test.
+const LOCK_BUSY_TIMEOUT_MS = (3 + 1) * CHILD_TIMEOUT_MS;
 const roots: string[] = [];
 const live = new Set<ChildProcess>();
 // The curation install needs a trusted `claude` file on the search path. The tests use the fake one.
@@ -171,7 +175,7 @@ it('gives LOCK_BUSY to init and to purge when another process holds the install 
   // A command that gives LOCK_BUSY changes nothing else.
   expect(snapshot(root, skip)).toEqual(beforeInit);
   expect(snapshot(initialized, skip)).toEqual(beforePurge);
-});
+}, LOCK_BUSY_TIMEOUT_MS);
 
 it('never interleaves a purge and an init that start together: the project ends whole or purged', async () => {
   const root = fresh(false);
