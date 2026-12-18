@@ -27,7 +27,7 @@ function session(index: number): SessionId {
 }
 
 function itemId(slug: string): ItemId {
-  return value(parseItemId(`${slug}-abc123`));
+  return value(parseItemId(`${slug}-abc123def456`));
 }
 
 const SUB_AGENT = 'sub:agent-1' as ArchiveEvent['agent'];

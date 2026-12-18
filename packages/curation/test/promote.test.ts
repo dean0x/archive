@@ -301,7 +301,7 @@ function rawRows(env: Env, sql: string, ...params: SQLInputValue[]): readonly Re
 function setup(state: ItemState = 'active'): Env {
   const project = createTestProject();
   closeStore(good(createStore(project.project, { deadline: limit })));
-  const itemId = good(parseItemId(`${SLUG}-abc123`));
+  const itemId = good(parseItemId(`${SLUG}-abc123def456`));
   const env = { ...project, dbPath: join(project.curationDir, 'curation.db'), itemId };
   raw(env, db => {
     db.prepare(`INSERT INTO items (id, type, state, title, line, body, why, pinned, created_ms, active_since_ms,
@@ -445,7 +445,7 @@ describe('shell', () => {
         expect(intentRows(env)).toEqual([]);
       }
       const env = setup();
-      const missing = good(parseItemId('other-item-abc123'));
+      const missing = good(parseItemId('other-item-abc123def456'));
       expect(shellCode(promoteItem(env.project, missing, envOf()))).toBe('NOT_FOUND');
     });
 

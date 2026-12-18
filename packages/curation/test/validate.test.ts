@@ -89,7 +89,7 @@ describe('curation schema', () => {
   const fields = { type: 'decision', title: 'Café', line: 'Use local data.', body: 'Keep a copy.', why: 'It saves time.' };
   const citation = '00000000-0000-4000-8000-000000000001#1';
   const citations = [citation];
-  const itemId = 'local-data-a1b2c3';
+  const itemId = 'local-data-a1b2c3d4e5f6';
   const add = { kind: 'add', fields, citations };
 
   test.each([
@@ -164,18 +164,24 @@ describe('curation schema', () => {
     expect(parseDeltas([add, add, add, add])).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
   });
 
-  test('generates and parses a slug and six character suffix', () => {
-    expect(generateItemId('local-data', () => 'a1b2c3')).toEqual({ ok: true, value: itemId });
+  test('generates and parses a slug and 12 character suffix', () => {
+    expect(generateItemId('local-data', () => 'a1b2c3d4e5f6')).toEqual({ ok: true, value: itemId });
     expect(parseItemId(itemId)).toEqual({ ok: true, value: itemId });
+    const longest = `${'a'.repeat(64)}-a1b2c3d4e5f6`;
+    expect(longest).toHaveLength(77);
+    expect(parseItemId(longest)).toEqual({ ok: true, value: longest });
+    expect(parseItemId('a-a1b2c3d4e5f6')).toEqual({ ok: true, value: 'a-a1b2c3d4e5f6' });
   });
 
   test('refuses invalid item IDs, slugs and generated suffixes', () => {
-    for (const value of ['bad/path-a1b2c3', 'UPPER-a1b2c3', 'local-data', `${itemId}\n`, 'local-data-aa']) {
+    for (const value of ['bad/path-a1b2c3d4e5f6', 'UPPER-a1b2c3d4e5f6', 'local-data', `${itemId}\n`, 'local-data-aa',
+      'local-data-a1b2c3', 'local-data-a1b2c3d4e5f6a', `${'a'.repeat(65)}-a1b2c3d4e5f6`]) {
       expect(parseItemId(value)).toMatchObject(schemaError);
       expect(parseDeltas([{ kind: 'applied', itemId: value, citations }])).toMatchObject(schemaError);
     }
-    expect(generateItemId('bad/path', () => 'a1b2c3')).toMatchObject(schemaError);
-    expect(generateItemId('local-data', () => 'extra-a1b2c3')).toMatchObject(schemaError);
+    expect(generateItemId('bad/path', () => 'a1b2c3d4e5f6')).toMatchObject(schemaError);
+    expect(generateItemId('local-data', () => 'extra-a1b2c3d4e5f6')).toMatchObject(schemaError);
+    expect(generateItemId('local-data', () => 'a1b2c3')).toMatchObject(schemaError);
     expect(generateItemId('local-data', () => { throw new Error('No random sample'); })).toMatchObject(schemaError);
   });
 });
@@ -191,7 +197,7 @@ test.each([
 });
 
 test('refuses a retire delta that puts fields in place of a reason', () => {
-  expect(parseDeltas([{ kind: 'retire', itemId: 'local-data-a1b2c3', fields: {},
+  expect(parseDeltas([{ kind: 'retire', itemId: 'local-data-a1b2c3d4e5f6', fields: {},
     citations: ['00000000-0000-4000-8000-000000000001#1'] }]))
     .toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
 });

@@ -252,7 +252,7 @@ it('finds a curation item with forget --match through the bin, and the scan is c
   const root = fresh(true);
   expect(run(root, ['init'])).toMatchObject({ kind: 'clean', status: 0, stdout: 'initialized\n', stderr: '' });
   const marker = ['zq', 'match', 'marker', '41c7'].join('-');
-  const id = shellValue(parseItemId('match-item-abc123'));
+  const id = shellValue(parseItemId('match-item-abc123def456'));
   const session = unwrap(parseSessionId(PROJECT_ID));
   const project = unwrap(checkActiveProject(root));
   const deadline = { remainingMs: () => 2_000 };

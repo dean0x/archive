@@ -281,7 +281,7 @@ export function createRig(options: RigOptions = {}): Rig {
   const deps = (over: Partial<WorkerDeps> = {}): WorkerDeps => createWorkerDeps({
     archive: tap.archive, env: () => startEnv(project), now: () => time.now, clock: stoppedClock,
     busyMs: 500, timers, curator, git, stages: noStages, newToken: () => `token${(tokens += 1)}`.padEnd(24, 'x'),
-    itemSuffix: () => (suffixes += 1).toString(36).padStart(6, '0'), nameSuffix: () => 'testsuffix', pid: 4242,
+    itemSuffix: () => (suffixes += 1).toString(36).padStart(12, '0'), nameSuffix: () => 'testsuffix', pid: 4242,
     setUmask: mask => {
       umasks.push(mask);
       return 0o022;

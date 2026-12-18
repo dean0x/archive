@@ -48,7 +48,7 @@ function good<T>(result: ShellResult<T>): T {
 }
 
 function itemId(slug: string): ItemId {
-  return good(parseItemId(`${slug}-abc123`));
+  return good(parseItemId(`${slug}-abc123def456`));
 }
 
 function sid(index: number): SessionId {
@@ -145,7 +145,7 @@ describe('readSnapshot', () => {
     const snapshot = good(readSnapshot(env.store, { deadline: limit }));
 
     expect(snapshot.counts).toEqual({ active: { decision: 1, pitfall: 1, lesson: 0 }, candidates: 1 });
-    expect(snapshot.items.map(item => item.id).sort()).toEqual(['dec-a-abc123', 'les-a-abc123', 'les-b-abc123', 'pit-a-abc123']);
+    expect(snapshot.items.map(item => item.id).sort()).toEqual(['dec-a-abc123def456', 'les-a-abc123def456', 'les-b-abc123def456', 'pit-a-abc123def456']);
     const decision = snapshot.items.find(item => item.id === itemId('dec-a'));
     expect(decision).toEqual({
       id: itemId('dec-a'), state: 'active', pinned: false, createdAtMs: T0, activeSinceMs: T0 - 5,

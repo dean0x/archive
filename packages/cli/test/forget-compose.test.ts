@@ -218,11 +218,11 @@ describe('forget --match', () => {
   it('lists the sessions of the archive and the items of the participants by id, with the source notice', async () => {
     const log: string[] = [];
     const result = await run(['--match', 'quokka'], [
-      participant('one', log, { match: hit('note-b2c3d4', 'note-a1b2c3') }), participant('two', log, { match: hit('note-a1b2c3') }),
+      participant('one', log, { match: hit('note-b2c3d4e5f6a1', 'note-a1b2c3d4e5f6') }), participant('two', log, { match: hit('note-a1b2c3d4e5f6') }),
     ]);
     expect(result).toEqual({
       exitCode: 0,
-      stdout: [`session ${SESSION}`, 'item note-a1b2c3', 'item note-b2c3d4', SOURCE_NOTICE],
+      stdout: [`session ${SESSION}`, 'item note-a1b2c3d4e5f6', 'item note-b2c3d4e5f6a1', SOURCE_NOTICE],
       stderr: [],
     });
   });
@@ -255,10 +255,10 @@ describe('forget --match', () => {
   });
 
   it('keeps the hits that an incomplete participant found', async () => {
-    const partial = participant('one', [], { match: () => ok({ hits: [{ itemId: 'note-a1b2c3' }], complete: false }) });
+    const partial = participant('one', [], { match: () => ok({ hits: [{ itemId: 'note-a1b2c3d4e5f6' }], complete: false }) });
     const result = await run(['--match', 'quokka'], [partial]);
     expect(result.exitCode).toBe(1);
-    expect(result.stdout).toEqual([`session ${SESSION}`, 'item note-a1b2c3', SOURCE_NOTICE]);
+    expect(result.stdout).toEqual([`session ${SESSION}`, 'item note-a1b2c3d4e5f6', SOURCE_NOTICE]);
   });
 
   it.each([
@@ -272,11 +272,11 @@ describe('forget --match', () => {
   });
 
   it('never prints an item id that holds control characters or text, and reports not clean', async () => {
-    const hostile = participant('one', [], { match: hit('note-a1b2c3', 'x\u001b[31mred', 'a secret value here') });
+    const hostile = participant('one', [], { match: hit('note-a1b2c3d4e5f6', 'x\u001b[31mred', 'a secret value here') });
     const result = await run(['--match', 'zzz-no-match'], [hostile]);
     expect(result.exitCode).toBe(1);
     expect(result.stdout.join('\n')).not.toMatch(/\u001b|secret value/u);
-    expect(result.stdout).toContain('item note-a1b2c3');
+    expect(result.stdout).toContain('item note-a1b2c3d4e5f6');
   });
 
   it('prints ids and fixed lines only: no matched text', async () => {

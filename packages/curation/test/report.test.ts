@@ -51,14 +51,14 @@ describe('status report', () => {
       goneSources: 2,
       notices: { total: 1, shown: ['.claude/skills/a/SKILL.md'] },
       parked: { total: 1, shown: [{ sessionId: 's', fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, shown: ['a-abc123', 'b-abc123'] } },
+      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, shown: ['a-abc123def456', 'b-abc123def456'] } },
     }));
 
     expect(report).toMatchObject({
       installed: true, enabled: false, generation: 3, revision: 4, purgeIncomplete: true, sourcesGone: 2,
       promotedNotices: { total: 1, paths: ['.claude/skills/a/SKILL.md'] },
       parkedBatches: { total: 1, recent: [{ sessionId: 's', fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, ids: ['a-abc123', 'b-abc123'] } },
+      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, ids: ['a-abc123def456', 'b-abc123def456'] } },
     });
   });
 
@@ -74,7 +74,7 @@ describe('status report', () => {
       goneSources: 1,
       notices: { total: 1, shown: ['.claude/skills/a/SKILL.md'] },
       parked: { total: 1, shown: [{ sessionId: 's', fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, shown: ['a-abc123', 'b-abc123'] } },
+      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, shown: ['a-abc123def456', 'b-abc123def456'] } },
     })));
 
     expect(text).toContain('curation: enabled, generation 2, revision 9');
@@ -87,7 +87,7 @@ describe('status report', () => {
     expect(text).toContain('parked batches: 1');
     expect(text).toContain('last review: 2026-12-14T08:30:00.000Z');
     expect(text).toContain('review due: yes');
-    expect(text).toContain('items changed by the last review: 3 (a-abc123, b-abc123 and 1 more)');
+    expect(text).toContain('items changed by the last review: 3 (a-abc123def456, b-abc123def456 and 1 more)');
     expect(text).not.toContain(TOKEN);
   });
 
@@ -108,7 +108,7 @@ const EVENT = { seq: 1, head: HEAD_SHA, text: 'event text that must not reach th
 
 function stored(over: Partial<StoredItemInput> = {}): StoredItemInput {
   return {
-    id: 'alpha-abc123' as ItemId, state: 'active', pinned: true, createdAtMs: AT, activeSinceMs: AT + 1, revision: 3,
+    id: 'alpha-abc123def456' as ItemId, state: 'active', pinned: true, createdAtMs: AT, activeSinceMs: AT + 1, revision: 3,
     updatedAtMs: AT + 2, lastUsedAtMs: null,
     fields: { type: 'lesson', title: 'A title', line: 'A line', body: 'First line\nSecond line', why: 'A reason' },
     sources: [], ...over,
@@ -142,7 +142,7 @@ describe('show report', () => {
     const report = buildShow(stored(), citations);
 
     expect(report.item).toEqual({
-      id: 'alpha-abc123', state: 'active', type: 'lesson', pinned: true, title: 'A title', line: 'A line',
+      id: 'alpha-abc123def456', state: 'active', type: 'lesson', pinned: true, title: 'A title', line: 'A line',
       body: 'First line\nSecond line', why: 'A reason', revision: 3, createdAtMs: AT, activeSinceMs: AT + 1,
       updatedAtMs: AT + 2, lastUsedAtMs: null,
     });
@@ -160,7 +160,7 @@ describe('show report', () => {
       ],
     }));
 
-    expect(text).toContain('alpha-abc123 (lesson, active, pinned)');
+    expect(text).toContain('alpha-abc123def456 (lesson, active, pinned)');
     expect(text).toContain('title: A title');
     expect(text).toContain('why: A reason');
     expect(text).toContain('body:\n  First line\n  Second line');
@@ -199,15 +199,15 @@ describe('purge report', () => {
 
   it('names what the purge removed and says nothing more when no forget waits', () => {
     const text = formatPurge({
-      itemId: 'alpha-abc123', removed, forgets: { resumedSessions: 0, pending: { total: 0, unconfirmed: 0, sessions: 0 }, blockedBy: null },
+      itemId: 'alpha-abc123def456', removed, forgets: { resumedSessions: 0, pending: { total: 0, unconfirmed: 0, sessions: 0 }, blockedBy: null },
     });
 
-    expect(text).toBe('purged alpha-abc123: items 1, history 2, graveyard 0, promoted notices kept 1');
+    expect(text).toBe('purged alpha-abc123def456: items 1, history 2, graveyard 0, promoted notices kept 1');
   });
 
   it('reports the forgets that the purge finished and the retry that each waiting forget needs', () => {
     const text = formatPurge({
-      itemId: 'alpha-abc123', removed,
+      itemId: 'alpha-abc123def456', removed,
       forgets: { resumedSessions: 3, pending: { total: 2, unconfirmed: 1, sessions: 2 }, blockedBy: 'LOCK_BUSY' },
     });
 

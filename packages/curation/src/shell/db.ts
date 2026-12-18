@@ -29,7 +29,7 @@ const SIDECARS = [NAMES.walSuffix, NAMES.shmSuffix, NAMES.journalSuffix] as cons
 
 // STRICT tables with cheap CHECK limits. Retained history and graveyard copies own their source rows,
 // so deleting an item never removes the source links of a copy that still holds its text.
-const ID_CHECK = 'length(item_id) BETWEEN 8 AND 71';
+const ID_CHECK = 'length(item_id) BETWEEN 14 AND 77';
 const SESSION_CHECK = 'length(session_id) = 36';
 const TYPES = `('decision', 'pitfall', 'lesson')`;
 const STATES = `('candidate', 'active', 'deprecated', 'retired', 'promoted')`;
@@ -58,7 +58,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   value TEXT NOT NULL CHECK (length(value) <= 1024)
 ) STRICT, WITHOUT ROWID`,
   `CREATE TABLE items (
-  id TEXT PRIMARY KEY NOT NULL CHECK (length(id) BETWEEN 8 AND 71),
+  id TEXT PRIMARY KEY NOT NULL CHECK (length(id) BETWEEN 14 AND 77),
   type TEXT NOT NULL CHECK (type IN ${TYPES}),
   state TEXT NOT NULL CHECK (state IN ${STATES}),${FIELDS},
   pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),

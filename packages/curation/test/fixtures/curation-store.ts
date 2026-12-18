@@ -25,7 +25,7 @@ export function good<T>(result: ShellResult<T>): T {
 }
 
 export function itemId(slug: string): ItemId {
-  return good(parseItemId(`${slug}-abc123`));
+  return good(parseItemId(`${slug}-abc123def456`));
 }
 
 export function sessionId(index: number): SessionId {

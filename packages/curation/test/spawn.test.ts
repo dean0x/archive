@@ -269,7 +269,7 @@ describe('a valid reply', () => {
   });
 
   it('AC-3 refuses a reply that cites an event that was never sent', async () => {
-    const reply = JSON.stringify({ deltas: [{ kind: 'reinforce', itemId: 'use-real-abc123', citations: [`${SESSION}#9`] }] });
+    const reply = JSON.stringify({ deltas: [{ kind: 'reinforce', itemId: 'use-real-abc123def456', citations: [`${SESSION}#9`] }] });
     const r = rig({ mode: 'valid', reply });
 
     expect(codeOf(await finish(r))).toBe('CURATION_EVIDENCE');

@@ -87,7 +87,7 @@ export interface WorkerDeps {
   readonly watchdogMs?: number;
 }
 
-const randomItemSuffix = (): string => randomBytes(4).toString('hex').slice(0, 6);
+const randomItemSuffix = (): string => randomBytes(6).toString('hex');
 
 /** The deps of a production run, with the named parts replaced. */
 export function createWorkerDeps(overrides: Partial<WorkerDeps> = {}): WorkerDeps {

@@ -46,9 +46,9 @@ const KEEP = 'zq-keep-marker-52c0de';
 const S1 = 1;
 const S2 = 2;
 const S3 = 3;
-// `purged-` and the first 16 hex characters of the SHA-256 of `<slug>-abc123`, computed outside the code under test.
-const ALPHA_REF = 'purged-15893d639b5b91d4';
-const PROMO_REF = 'purged-13761b203e8ec08a';
+// `purged-` and the first 16 hex characters of the SHA-256 of `<slug>-abc123def456`, computed outside the code under test.
+const ALPHA_REF = 'purged-79708ccaa8482274';
+const PROMO_REF = 'purged-3ac1fc64bb34839f';
 
 type Env = TestProject & { readonly dbPath: string; readonly store: Store };
 
@@ -63,7 +63,7 @@ function good<T>(result: ShellResult<T>): T {
 }
 
 function itemId(slug: string): ItemId {
-  return good(parseItemId(`${slug}-abc123`));
+  return good(parseItemId(`${slug}-abc123def456`));
 }
 
 function sid(index: number): SessionId {

@@ -198,6 +198,14 @@ describe('the deps of a production run', () => {
     expect(deps.watchdogMs ?? WATCHDOG_MS).toBe(300_000);
     expect(createWorkerDeps({ pid: 7 }).pid).toBe(7);
   });
+
+  it('give new item IDs a 12-character hex suffix that differs between calls', () => {
+    const deps = createWorkerDeps();
+    const first = deps.itemSuffix();
+
+    expect(first).toMatch(/^[0-9a-f]{12}$/u);
+    expect(deps.itemSuffix()).not.toBe(first);
+  });
 });
 
 describe('the detached worker process', () => {
@@ -1224,7 +1232,7 @@ describe('the commit of a model reply', () => {
     expect(outcome).toMatchObject({ status: 'committed', mode: 'extract', deltas: 1 });
     const [item] = rig.snapshot().items;
     expect(item).toMatchObject({ state: 'active', fields: { type: 'lesson', title: 'Use the real store' } });
-    expect(item?.id).toMatch(/^use-the-real-store-[a-z0-9]{6}$/);
+    expect(item?.id).toMatch(/^use-the-real-store-[a-z0-9]{12}$/);
     expect(rows(rig, 'SELECT op, from_state, to_state FROM ops')).toEqual([{ op: 'add', from_state: null, to_state: 'active' }]);
     expect(rows(rig, 'SELECT session_id, seq FROM item_sources ORDER BY session_id')).toEqual([
       { session_id: ids[0], seq: 1 }, { session_id: ids[1], seq: 2 },
@@ -1262,7 +1270,7 @@ describe('the commit of a model reply', () => {
   it('refuses the whole set when one delta is refused, stores nothing and records a batch failure', async () => {
     const rig = createRig();
     const ids = rig.seed(2, 3);
-    const ghost = good(parseItemId('ghost-abc123'));
+    const ghost = good(parseItemId('ghost-abc123def456'));
     rig.script(answer(() => [
       addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)]),
       { kind: 'retire', itemId: ghost, citations: [cite(ids[0]!, 2)], reason: 'It is no longer true.' },

@@ -361,12 +361,12 @@ describe('rendered index', () => {
   const markerScan: SecretScan = text => ok({ hits: text.includes(MARKER) ? [{}] : [] });
 
   function note(slug: string, over: Partial<RenderItem> = {}): RenderItem {
-    const id = parseItemId(`${slug}-abc123`);
+    const id = parseItemId(`${slug}-abc123def456`);
     if (!id.ok) throw new Error(id.error.code);
     return { id: id.value, type: 'lesson', line: `Line of ${slug}.`, pinned: false, lastUsedAtMs: null, activeSinceMs: NOW, ...over };
   }
 
-  const slug = (id: string): string => id.slice(0, -7);
+  const slug = (id: string): string => id.slice(0, -'-abc123def456'.length);
 
   function indexLines(text: string | null): readonly string[] {
     return (text ?? '').split('\n').slice(1);

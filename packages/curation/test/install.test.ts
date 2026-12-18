@@ -122,7 +122,7 @@ function addItem(env: Env): void {
   raw(env, db => {
     db.prepare(`INSERT INTO items (id, type, state, title, line, body, why, pinned, created_ms, active_since_ms,
       last_used_ms, updated_ms) VALUES (?, 'lesson', 'active', 'Local data', 'Use local data.', 'Body.', 'Why.', 0, ?, ?, NULL, ?)`)
-      .run('local-data-abc123', T0, T0, T0);
+      .run('local-data-abc123def456', T0, T0, T0);
   });
 }
 
@@ -392,7 +392,7 @@ describe('install', () => {
 
       expect(outcome).toEqual({ store: 'reactivated', record: 'unchanged' });
       expect(identityOf(env)).toMatchObject({ enabled: 1, generation: 3 });
-      expect(rows(env, 'SELECT id FROM items')).toEqual([{ id: 'local-data-abc123' }]);
+      expect(rows(env, 'SELECT id FROM items')).toEqual([{ id: 'local-data-abc123def456' }]);
       expect(rows(env, 'SELECT op FROM ops ORDER BY id').map(row => row.op)).toEqual(['uninstall', 'reactivate']);
     });
 
@@ -587,7 +587,7 @@ describe('uninstall', () => {
     expect(identityOf(env)).toMatchObject({ enabled: 0, generation: 2 });
     expect(rows(env, 'SELECT id FROM claims')).toEqual([]);
     expect(rows(env, 'SELECT state FROM slots ORDER BY id').map(row => row.state)).toEqual(['freed', 'used']);
-    expect(rows(env, 'SELECT id FROM items')).toEqual([{ id: 'local-data-abc123' }]);
+    expect(rows(env, 'SELECT id FROM items')).toEqual([{ id: 'local-data-abc123def456' }]);
     expect(readFileSync(skill, 'utf8')).toBe('user skill text');
     expect(rows(env, 'SELECT op, item_id FROM ops')).toEqual([{ op: 'uninstall', item_id: null }]);
     expect(codeOf(heartbeatClaim(store, { ...grant, nowMs: T0 + 1 }, limit))).toBe('NOT_ACTIVE');
@@ -1078,7 +1078,7 @@ function strandIntent(env: Env): string {
   const stat = statSync(folder, { bigint: true });
   raw(env, db => {
     db.prepare(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation, content_sha,
-      created_ms) VALUES ('local-data-abc123', ?, ?, ?, 1, 1, ?, ?)`).run(plan.slug, stat.dev.toString(), stat.ino.toString(), plan.sha256, T0);
+      created_ms) VALUES ('local-data-abc123def456', ?, ?, ?, 1, 1, ?, ?)`).run(plan.slug, stat.dev.toString(), stat.ino.toString(), plan.sha256, T0);
   });
   return folder;
 }
