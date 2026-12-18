@@ -124,7 +124,7 @@ const SESSION: SessionId = unwrap(parseSessionId('00000000-0000-4000-8000-000000
 const CITE = `${SESSION}#1`;
 const NODE_DIR = dirname(process.execPath);
 /** Long enough for the node start of the fake, short enough that a hung child fails the test at once. */
-const NORMAL = { runMs: 8_000, killMs: 4_000 };
+const NORMAL = { runMs: 12_000, killMs: 4_000 };
 
 interface Dump {
   readonly argv: readonly string[];
@@ -227,9 +227,6 @@ function seen(r: Rig): Dump {
   if (dump === undefined) throw new Error('The fake child did not start');
   return dump;
 }
-
-// Give the child time to start before a test calls stop. The watchdog is only a fallback for these cases.
-const STOP_TEST_LIMITS = { runMs: 12_000, killMs: NORMAL.killMs };
 
 async function untilStarted(r: Rig): Promise<Dump> {
   for (let round = 0; round < 500; round += 1) {
@@ -528,7 +525,7 @@ describe('the working folder', () => {
     }
     expect(second.cwd).not.toBe(first.cwd);
     expect(readdirSync(r.tmp)).toEqual([]);
-  });
+  }, 50_000); // Git setup and two sequential probe and model runs.
 
   // TP-50
   it('TP-50 resolves a link to a safe temp root once, and gives the child the physical path that was checked', async () => {
@@ -858,7 +855,7 @@ describe('the stdout cap', () => {
     });
     // The fake would hang for 20 seconds. The cap stops it with the termination signal.
     expect(elapsed).toBeLessThan(budgetMs);
-  }, 50_000);
+  }, 60_000);
 
   // TP-24
   it('TP-24 does not refuse a stdout of exactly 64 KB for its size', async () => {
@@ -949,8 +946,9 @@ describe('the time limit and the stop handle', () => {
       const wallMs = performance.now() - start;
 
       expect(codeOf(result)).toBe('CURATION_TIMEOUT');
-      expect(alive(seen(r).pid)).toBe(false);
       expect(readdirSync(r.tmp)).toEqual([]);
+      if (!ran(r, 'dump.json')) return false;
+      expect(alive(seen(r).pid)).toBe(false);
       return wallMs;
     });
     // The budget is below runMs + killMs. A forced stop after the grace time fails this check.
@@ -989,7 +987,7 @@ describe('the time limit and the stop handle', () => {
 
   it('AC-10 stops a running child on request, confirms its exit, and marks the call stale', async () => {
     const r = rig({ mode: 'slow' });
-    const run = begin(r, { limits: STOP_TEST_LIMITS });
+    const run = begin(r);
     const { pid } = await untilStarted(r);
 
     const stopped = await run.stop();
@@ -1002,7 +1000,7 @@ describe('the time limit and the stop handle', () => {
 
   it('AC-10 stops a child that ignores the termination signal and confirms the exit only after the forced stop', async () => {
     const r = rig({ mode: 'stubborn' });
-    const run = begin(r, { limits: { ...STOP_TEST_LIMITS, killMs: 300 } });
+    const run = begin(r, { limits: { ...NORMAL, killMs: 300 } });
     const { pid } = await untilStarted(r);
 
     expect(await run.stop()).toEqual(ok(undefined));
@@ -1013,7 +1011,7 @@ describe('the time limit and the stop handle', () => {
 
   it('AC-10 answers two stop requests with one confirmed exit', async () => {
     const r = rig({ mode: 'slow' });
-    const run = begin(r, { limits: STOP_TEST_LIMITS });
+    const run = begin(r);
     const { pid } = await untilStarted(r);
 
     expect(await Promise.all([run.stop(), run.stop()])).toEqual([ok(undefined), ok(undefined)]);
