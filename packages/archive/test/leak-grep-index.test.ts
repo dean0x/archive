@@ -10,13 +10,11 @@ import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { queue, runWorkerOk, sourceFolderFor, turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
 import { checkActiveProject } from '../src/project.js';
 import { search } from '../src/recall/engine.js';
-import { createRedactionRunner } from '../src/redact/runner.js';
 import { readState } from '../src/store/state.js';
-import { brokenEntries, entriesFor, leaksIn, leaksOf } from './fixtures/leak-fixture.js';
+import { brokenEntries, entriesFor, leaksIn, leaksOf, warmLeakRunner } from './fixtures/leak-fixture.js';
 
-// The commands run from the built bin, and the worker thread runs from the built package: run `npm run build` first.
+// Run `npm run build` first to build the commands and redaction thread.
 const bin = fileURLToPath(new URL('../../cli/dist/bin.js', import.meta.url));
-const workerEntry = new URL('../dist/redact/worker-entry.js', import.meta.url);
 
 /** One word that only the second session holds. It is no secret: a search for it stands for any text of a forgotten session. */
 const MARKER = ['quokka', 'lantern', '7731'].join('');
@@ -60,8 +58,7 @@ beforeAll(async () => {
   writeSession(p.root, OTHER_SESSION, turn(p.root, OTHER_FIRST_ENTRY, `question ${MARKER}`, `answer ${MARKER}`), folder);
   queue(p, 'Stop', SESSION);
   queue(p, 'Stop', OTHER_SESSION);
-  // The real runner: its worker thread holds the rules that the synchronous scan leaves out.
-  const runner = createRedactionRunner(workerEntry);
+  const runner = await warmLeakRunner();
   try {
     await runWorkerOk(p, { runner });
   } finally {
