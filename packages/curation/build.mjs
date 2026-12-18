@@ -10,6 +10,7 @@ const result = await build({
   entryPoints: {
     index: 'src/index.ts',
     'curation-match-worker': 'src/shell/curation-match-worker.ts',
+    'match-worker': '../archive/src/match-worker.ts',
     'worker-entry': '../archive/src/redact/worker-entry.ts',
   },
   // The match and redaction runners resolve their worker entries beside the chunks.

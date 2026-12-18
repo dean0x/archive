@@ -32,6 +32,11 @@ it.each([['CLI', cli], ['curation', curation]] as const)('uses only built-in mod
         invalid.push(`${file} -> ${fileName}`);
       }
     }
+    for (const [, , path] of source.matchAll(/\bnew\s+URL\s*\(\s*(['"])(\.\/[^'"\r\n]+\.js)\1\s*,\s*import\.meta\.url\s*\)/g)) {
+      if (path === undefined) continue;
+      const target = new URL(path, url);
+      if (!target.href.startsWith(dist.href) || !existsSync(target)) invalid.push(`${file} -> ${path}`);
+    }
   }
   expect(invalid).toEqual([]);
 });
@@ -44,9 +49,9 @@ it('marks the library bundle but keeps it out of the CLI bundle', () => {
   }
 });
 
-it('ships the library entry and both of its worker entries', () => {
+it('ships the library entry and all three worker entries', () => {
   expect(readdirSync(new URL('dist/', curation))).toEqual(expect.arrayContaining([
-    'index.js', 'curation-match-worker.js', 'worker-entry.js',
+    'index.js', 'curation-match-worker.js', 'match-worker.js', 'worker-entry.js',
   ]));
 });
 
