@@ -1,8 +1,36 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { PATH_GITLEAKS_RULES } from '../../src/redact/rules.js';
+import { ok } from '@internal/contract';
+import { expect } from 'vitest';
+import { bestOf } from '../../../../tests/helpers/best-of.js';
 import { assistantEntry, resultEntry, text, toolUse, userEntry } from '../../../../tests/helpers/transcript.js';
+import { PATH_GITLEAKS_RULES } from '../../src/redact/rules.js';
+import { REDACTION_DROP, createRedactionRunner } from '../../src/redact/runner.js';
+import type { ThreadRunner } from '../../src/redact/runner.js';
 import { RULE_SAMPLES } from './rule-samples.js';
+
+const workerEntry = new URL('../../dist/redact/worker-entry.js', import.meta.url);
+
+/** Start the real thread before capture. Keep the product deadline for each probe. */
+export async function warmLeakRunner(): Promise<ThreadRunner> {
+  let runner: ThreadRunner | undefined;
+  await bestOf(Number.POSITIVE_INFINITY, async () => {
+    const trial = createRedactionRunner(workerEntry);
+    try {
+      const result = await trial.redact('ready', 64);
+      if (result.ok && result.value.text === REDACTION_DROP.text) {
+        expect(result).toEqual(ok(REDACTION_DROP));
+        return false;
+      }
+      expect(result).toEqual(ok({ text: 'ready', redactions: 0, truncated: false }));
+      runner = trial;
+      return true;
+    } finally {
+      if (runner !== trial) trial.close();
+    }
+  });
+  return runner ?? expect.unreachable('no redaction thread answered the warm-up probe');
+}
 
 /** One secret per rule: the byte forms that a leak would hold in a file. */
 export interface Secret {

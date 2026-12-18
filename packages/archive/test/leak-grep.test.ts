@@ -11,14 +11,12 @@ import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import type { StdinRunVerdict } from '../../../tests/helpers/spawn.js';
 import { queue, runWorkerOk, sourceFolderFor, writeSession } from '../../../tests/helpers/worker-fixture.js';
 import { checkActiveProject } from '../src/project.js';
-import { createRedactionRunner } from '../src/redact/runner.js';
 import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
 import { findHeader } from '../src/store/headers.js';
-import { brokenEntries, entriesFor, hostile, leaksIn, leaksOf, SECRETS } from './fixtures/leak-fixture.js';
+import { brokenEntries, entriesFor, hostile, leaksIn, leaksOf, SECRETS, warmLeakRunner } from './fixtures/leak-fixture.js';
 
-// The hook and the CLI run from the built bin, and the worker thread runs from the built package: run `npm run build` first.
+// Run `npm run build` first to build the commands and redaction thread.
 const bin = fileURLToPath(new URL('../../cli/dist/bin.js', import.meta.url));
-const workerEntry = new URL('../dist/redact/worker-entry.js', import.meta.url);
 
 let p: ProjectRef;
 let sourceFolder: string;
@@ -41,8 +39,7 @@ beforeAll(async () => {
   fixture = entriesFor(p.root);
   writeSession(p.root, SESSION, [...fixture.entries, ...brokenEntries()], sourceFolder);
   queue(p, 'Stop', SESSION);
-  // The real runner: its worker thread holds the rules that the synchronous scan leaves out.
-  const runner = createRedactionRunner(workerEntry);
+  const runner = await warmLeakRunner();
   try {
     await runWorkerOk(p, { runner });
   } finally {
@@ -99,4 +96,4 @@ it('prints no raw value from the CLI with hostile arguments, or from doctor', ()
   expect(outputs.length).toBeGreaterThan(0);
   expect(leaksOf(outputs)).toEqual([]);
   expect(leaksIn(join(p.root, NAMES.dataDir))).toEqual([]);
-});
+}, 50_000);

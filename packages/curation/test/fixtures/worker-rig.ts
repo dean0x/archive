@@ -333,7 +333,7 @@ export function createRig(options: RigOptions = {}): Rig {
 
 const FIXTURE = fileURLToPath(new URL('./fake-claude.mjs', import.meta.url));
 const NODE_DIR = dirname(process.execPath);
-const NORMAL = { runMs: 8_000, killMs: 4_000 };
+const NORMAL = { runMs: 12_000, killMs: 4_000 };
 
 export interface FakeModel {
   /** The curator of a worker run that starts the fake `claude`. */

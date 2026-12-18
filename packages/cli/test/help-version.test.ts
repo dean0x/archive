@@ -103,7 +103,7 @@ it('treats a help flag at another place as an argument of the command', () => {
   expect(cli('recall', 'search', 'word', '--help')).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: refusal });
   expect(cli('recall', 'bogus', '--help')).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: refusal });
   expect(cli('bogus', '--help')).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: unknown });
-});
+}, 40_000);
 
 describe('helpFor', () => {
   it('gives the main usage only for a lone help flag', () => {

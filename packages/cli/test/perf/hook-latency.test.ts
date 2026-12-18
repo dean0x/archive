@@ -9,7 +9,7 @@ import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
 import { MAX_HOOK_REPEATS, archiveErrorLog, internalLines, runBuiltHookKept } from '../../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../../tests/helpers/capture-batch.js';
-import { spawnWithStdin } from '../../../../tests/helpers/spawn.js';
+import { SPAWN_KILL_MS, spawnWithStdin } from '../../../../tests/helpers/spawn.js';
 import { appendSourceFile, jsonl } from '../../../../tests/helpers/transcript.js';
 import { turn, writeSession } from '../../../../tests/helpers/worker-fixture.js';
 
@@ -36,13 +36,11 @@ const SPAWN_P95_LIMIT_MS = STRICT ? SPAWN_TARGET_MS : HANG_BOUND_MS;
 const IDLE_STEP_MS = 20;
 const IDLE_STEPS = 500;
 const IDLE_LIMIT_MS = IDLE_STEPS * IDLE_STEP_MS;
-// `spawnWithStdin` kills a hook that runs longer than 5 s, so one run is at most this long.
-const HOOK_RUN_LIMIT_MS = 5_000;
-// The drain after a hook that spent its handler budget: at most 1 + MAX_HOOK_REPEATS hooks, then one wait for idle.
-const DRAIN_LIMIT_MS = (1 + MAX_HOOK_REPEATS) * HOOK_RUN_LIMIT_MS + IDLE_LIMIT_MS;
-// The worst case of a test that passes: every run takes its full limit. A run that goes over fails its own check first.
-const NOOP_TEST_TIMEOUT_MS = (WARM_RUNS + 1) * HOOK_RUN_LIMIT_MS;
-const SPAWN_TEST_TIMEOUT_MS = (WARM_RUNS + 1) * (IDLE_LIMIT_MS + HOOK_RUN_LIMIT_MS + DRAIN_LIMIT_MS) + IDLE_LIMIT_MS;
+// A drain starts at most 1 + MAX_HOOK_REPEATS hooks, then waits for idle.
+const DRAIN_LIMIT_MS = (1 + MAX_HOOK_REPEATS) * SPAWN_KILL_MS + IDLE_LIMIT_MS;
+// Let the child kill report a hang before the test limit. Keep one extra kill interval for setup.
+const NOOP_TEST_TIMEOUT_MS = (WARM_RUNS + 2) * SPAWN_KILL_MS;
+const SPAWN_TEST_TIMEOUT_MS = (WARM_RUNS + 1) * (IDLE_LIMIT_MS + SPAWN_KILL_MS + DRAIN_LIMIT_MS) + IDLE_LIMIT_MS + SPAWN_KILL_MS;
 
 const roots: string[] = [];
 afterEach(() => {

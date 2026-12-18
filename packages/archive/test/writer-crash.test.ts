@@ -5,7 +5,7 @@ import { err, ok } from '@internal/contract';
 import type { ProjectRef, SessionHeader } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
+import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
 import { SESSION, consumedEntries, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
 import { spawnReadyChild, spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { currentCursor, listRecentSessions, listSessions, readEvents } from '../src/api.js';
@@ -124,6 +124,7 @@ describe('a writer held at a named point', () => {
     barriers.push(dir);
     const child = spawnReadyChild(
       process.execPath, [...NODE, interleaveChild, 'write', point, dir, writeBatchFile(batch)], 'never printed', p.root,
+      BARRIER_CHILD_KILL_MS,
     );
     return { dir, child };
   }

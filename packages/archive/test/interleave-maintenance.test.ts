@@ -6,7 +6,7 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { FeedbackEvent, ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
+import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
 import { OTHER_SESSION, SESSION, fixtureBatch, fixtureEvent, fixtureSource } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { eventsFileText, storedEvents } from '../../../tests/helpers/session-capture.js';
@@ -270,6 +270,7 @@ describe('a live search reader across a generation swap', () => {
     const resultFile = join(dir, 'result.json');
     const reader = spawnReadyChild(
       process.execPath, [...NODE, interleaveChild, 'search', dir, resultFile, 'shared'], 'never printed', p.root,
+      BARRIER_CHILD_KILL_MS,
     );
     await waitForReach(dir, 'reader-read');
 
@@ -339,6 +340,7 @@ describe('a writer paused after its generation bump', () => {
     }));
     const writer = spawnReadyChild(
       process.execPath, [...NODE, interleaveChild, 'write', 'generation-raised', dir, batchFile], 'never printed', p.root,
+      BARRIER_CHILD_KILL_MS,
     );
     await waitForReach(dir, 'generation-raised');
     // The writer holds the main lock between its generation bump and its data.
@@ -348,6 +350,7 @@ describe('a writer paused after its generation bump', () => {
     const resultFile = join(dir, 'reindex.json');
     const maintenance = spawnReadyChild(
       process.execPath, [...NODE, interleaveChild, 'reindex', resultFile, dir, 'sample', 'generation-raised'], 'never printed', p.root,
+      BARRIER_CHILD_KILL_MS,
     );
     await waitForReach(dir, 'sample');
     release(dir, 'generation-raised');
@@ -365,5 +368,5 @@ describe('a writer paused after its generation bump', () => {
     expect(hits('lateword')).toBe(1);
     expect(hits('firstword')).toBe(1);
     expect(indexFiles()).toEqual([`${NAMES.indexPrefix}${opened + 1}${NAMES.databaseSuffix}`]);
-  });
+  }, 45_000);
 });

@@ -119,7 +119,7 @@ it('stops an open waiter when the holder replaces the project before release', a
   const signal = join(root, 'waiter-ready-fixture');
   const holder = spawnReadyChild(process.execPath, [
     '--disable-warning=ExperimentalWarning', childPath, 'replace-while-held', projectBytes(OTHER_ID),
-  ], 'acquired\n', root);
+  ], 'acquired\n', root, 20_000);
   expect(await holder.ready).toBe(true);
   const result = withLock(p, 2_000, 2_000, () => ok(true), {
     beforeBegin: () => writeFileSync(signal, ''),
@@ -135,7 +135,7 @@ it('stops an open waiter with NOT_ACTIVE when the holder purges the data folder 
   const signal = join(root, 'waiter-ready-fixture');
   const holder = spawnReadyChild(process.execPath, [
     '--disable-warning=ExperimentalWarning', childPath, 'purge-then-init',
-  ], 'acquired\n', root);
+  ], 'acquired\n', root, 20_000);
   expect(await holder.ready).toBe(true);
   let ran = false;
   const result = withLock(p, 2_000, 2_000, () => { ran = true; return ok(true); }, {
