@@ -10,12 +10,14 @@ import type { Lifecycle } from './shell/lifecycle.js';
 // The light entry of the package. The cli loads it on the hook path, so it loads no `node:sqlite`, no store and no
 // worker thread. Everything that needs them is a dynamic import, which only a command that needs it runs.
 
-/** The hook handlers, bound to the archive reads of the hook path and to the launcher of the detached worker. */
-export const handlers = createCurationHandlers({
-  archive: hookArchive,
-  launch: createLauncher({ entry: process.argv[1] }),
-  outside: [tmpdir(), homedir(), '/'],
-});
+/** Give the caller hook handlers that use its own worker entry. */
+export function createHandlers({ entry }: { readonly entry: string | undefined }) {
+  return createCurationHandlers({
+    archive: hookArchive,
+    launch: createLauncher({ entry }),
+    outside: [tmpdir(), homedir(), '/'],
+  });
+}
 
 let loaded: Lifecycle | undefined;
 

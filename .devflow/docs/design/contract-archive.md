@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 23
+contract_version: 24
 status: ACTIVE (plan approved; PR 1 in review)
 owner: archive module
 readers: curation module
@@ -25,10 +25,13 @@ Words in this file:
 - TypeScript, ESM, Node 22.22 or later. `engines` is `>=22.22.0`. Reason: Node 22.15.0 has `node:sqlite` but no FTS5; 22.22.3, 24.8.0, 25.9.0 and 26.14.0 have FTS5 (probes, 2026-12-13).
 - The SQLite engine is the built-in `node:sqlite`. No native module. `init` and `doctor` probe FTS5 in `:memory:` and report `FTS5_MISSING` if it is absent.
 - One npm workspace, four packages:
-  - `packages/contract`: types, schemas, parse functions, id helpers, the error code list (12). No I/O.
-  - `packages/archive`: capture, redaction, record, index, recall engine, the MCP server, the settings helper (9.2), the guards (2.4), and the read API (5).
-  - `packages/curation`: the curation module.
-  - `packages/cli`: the one bin. It depends on archive and curation, and composes `init`, `uninstall`, `doctor`, the recall commands and the hook entry. It holds no domain logic.
+  - `packages/contract` (`@internal/contract`, private): shared types, parsers, ID helpers and error codes (12). No I/O.
+  - `packages/archive` (`@internal/archive`, private): capture, redaction, records, recall, MCP, settings (9.2), guards (2.4) and the read API (5).
+  - `packages/curation` (`@dean0x/curation`): an ESM library bundle with its own copies of archive and contract. It has no TypeScript declarations in the first release.
+  - `packages/cli` (`@dean0x/archive`): the `archive` bin. It inlines curation, archive and contract from source. It never loads the published curation bundle. It holds no domain logic.
+- The published packages have no runtime dependencies. Each has its own version, changelog and release tag (`archive-vX.Y.Z` or `curation-vX.Y.Z`). Neither package needs a release of the other.
+- TypeScript and the esbuild jobs use the `@internal/source` export condition for curation source in the workspace. The default export target is `./dist/index.js`. The source target is not in the tarball.
+- The curation entry reads no process arguments on import. `createHandlers({ entry })` takes the worker entry from its caller. The CLI passes its own bin path.
 - Import direction: `cli` imports `archive` and `curation`; `curation` imports the read API of `archive`; all import `contract`. `archive` never imports `curation`. No cycle.
 - Curation never opens archive files or the SQLite file itself.
 - Every API in this contract returns a `Result` (`{ ok: true, value } | { ok: false, error: { code, message } }`). No API throws. `message` is fixed text: it never holds archived content, input text, or the message of a parser error.
@@ -364,7 +367,7 @@ Redaction runs before any write. Nothing unredacted reaches the `.archive/` fold
 Design rule: no manual user step except sign-in.
 
 ### 9.1 One `init`
-- `packages/cli` ships the one bin. Each of archive and curation exports `install(p)`, `uninstall(p)`, `doctor(p)` and a list of hook handlers. They never call each other for this.
+- `packages/cli` ships the one bin. Both archive and curation export `install(p)`, `uninstall(p)` and `doctor(p)`. Archive exports a list of hook handlers. Curation exports the `createHandlers({ entry })` factory.
 - `init` runs in the project folder and does these steps, in this order:
   1. **Preflight, read only:** probe FTS5 (1); resolve the root and refuse `/` and home (2.1); `checkClaudeDir` (2.4); parse `settings.local.json` (9.2); check any existing `.archive/` (2.2); for git, check that nothing under `.archive` is tracked. The first failure stops `init` with its code, and no file changes. Codes come in this order: `ROOT_REFUSED`, `NOT_A_PROJECT`, `FTS5_MISSING`, `SETTINGS_UNTRUSTED`, `SETTINGS_UNPARSABLE`, `UNTRUSTED_FILE`, `TRACKED_FILES`.
   2. `archive.install(p)`: resolve the root (2.1), write `project.json` and the trust anchor if absent (2.2), write `.archive/.gitignore` (2.3), write the settings of 9.3 and save the old values in `install.json`.
@@ -499,7 +502,15 @@ Plan lines 374 and 383 use the word "memory" in prose. Line 374 means the two se
 
 The change log keeps the earlier names in its released lines. They record old text. Do not change them.
 
+### 13.1 Publication scope
+
+The two-package layout in section 1 supersedes the publication scope in these approved plans:
+
+- `session-archive-recall.2026-12-14_0018.md`, lines 16 and 74: the CLI is not the only published package.
+- `curation-module.2026-12-13_2357.md`, line 522 (N-1): curation does not stay under `@internal/*`.
+
 ## Change log
+- v24 (2026-12-18): publish the CLI and curation as independent packages (1, 13.1). The CLI inlines curation source. The library has its own archive and contract code. Its hook factory takes the host entry from the caller.
 - v23 (2026-12-17): from the curation activation. What changed:
   - Added: `NAMES.curationWorkerCommand` (`curation-worker`) is the internal command of the detached curation worker, as `NAMES.captureWorkerCommand` is for the capture worker. The bin runs it with no output and always exits zero. The bin also routes `curation <sub>` to the curation package, which prints only contract error codes.
   - Changed (5, 7.4): the package index no longer exports `scanSecrets`. `loadSecretScan()` gives the same synchronous scan after one dynamic import, so the redaction rules stay off the hook path. Curation, the only caller, awaits it once before its first scan.

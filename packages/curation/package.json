@@ -1,19 +1,33 @@
 {
-  "name": "@internal/curation",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@dean0x/curation",
+  "version": "0.1.0",
+  "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dean0x/archive.git",
+    "directory": "packages/curation"
+  },
+  "engines": {
+    "node": ">=22.22.0"
+  },
+  "files": ["dist"],
   "exports": {
     ".": {
-      "types": "./src/index.ts",
+      "@internal/source": "./src/index.ts",
       "default": "./dist/index.js"
     }
   },
   "scripts": {
-    "build": "tsc --project tsconfig.json"
+    "build": "node build.mjs"
   },
-  "dependencies": {
+  "devDependencies": {
     "@internal/archive": "0.0.0",
-    "@internal/contract": "0.0.0"
+    "@internal/contract": "0.0.0",
+    "esbuild": "0.28.2"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   }
 }

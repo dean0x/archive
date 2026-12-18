@@ -39,12 +39,18 @@ it('keeps package imports in their allowed direction and uses public entry point
   const sqliteWrapper = join(archiveSources, 'sqlite');
   // The lock and the index database opener are the only files that use the wrapper.
   const sqliteClients = new Set(['lock.ts', join('index', 'db.ts')].map(file => join(archiveSources, file)));
+  const packageNames = new Map(Object.keys(dependencies).map(folder => {
+    const manifest: unknown = JSON.parse(readFileSync(join(packages, folder, 'package.json'), 'utf8'));
+    if (typeof manifest !== 'object' || manifest === null || !('name' in manifest) || typeof manifest.name !== 'string') {
+      throw new Error(`Missing package name for ${folder}`);
+    }
+    return [folder, manifest.name] as const;
+  }));
+  const workspaceEntries = new Set(packageNames.values());
   for (const [name, allowed] of Object.entries(dependencies)) {
-    const folder = join(packages, name);
-    if (name === NAMES.curationDir && !existsSync(folder)) continue;
-    const source = join(folder, 'src');
+    const source = join(packages, name, 'src');
     const files = readdirSync(source, { recursive: true, encoding: 'utf8' });
-    const publicEntries = new Set<string>(allowed.map(dep => `@internal/${dep}`));
+    const publicEntries = new Set(allowed.map(dep => packageNames.get(dep)));
     for (const file of files.filter(path => /\.[cm]?[jt]sx?$/u.test(path))) {
       for (const spec of importSpecifiers(readFileSync(join(source, file), 'utf8'))) {
         const target = resolve(source, dirname(file), spec);
@@ -54,7 +60,7 @@ it('keeps package imports in their allowed direction and uses public entry point
           forbidden.push(`${name}/${file} -> ${spec}`);
         }
         const external = !spec.startsWith('.') && !isAbsolute(spec) && !spec.startsWith('file:') &&
-          !spec.startsWith('@internal/') && name !== 'contract';
+          !spec.startsWith('@internal/') && !spec.startsWith('@dean0x/') && !workspaceEntries.has(spec) && name !== 'contract';
         const sqlite = spec === 'node:sqlite' || spec === 'sqlite';
         if ((!local && !external && !publicEntries.has(spec)) || (sqlite && !ownsSqlite(name, file))) {
           forbidden.push(`${name}/${file} -> ${spec}`);

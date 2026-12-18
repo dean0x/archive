@@ -23,8 +23,8 @@ const result = await build({
   format: 'esm',
   platform: 'node',
   target: 'node22',
-  // The workspace packages expose their TypeScript source under this condition.
-  conditions: ['types'],
+  // Resolve workspace source, not the published library bundle.
+  conditions: ['@internal/source', 'types'],
 });
 if (result.warnings.length > 0) process.exitCode = 1;
 await chmod(new URL('./bin.js', dist), 0o755);

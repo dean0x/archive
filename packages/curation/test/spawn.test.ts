@@ -933,10 +933,12 @@ describe('the time limit and the stop handle', () => {
     const r = rig({ mode: 'slow' });
     const started = Date.now();
 
-    const result = await finish(r, { limits: { runMs: 300, killMs: 3_000 } });
+    // The run limit leaves a slow runner time to start the fake child. The elapsed bound stays below runMs + killMs, so
+    // a forced stop after the grace time fails the test.
+    const result = await finish(r, { limits: { runMs: 1_500, killMs: 6_000 } });
 
     expect(codeOf(result)).toBe('CURATION_TIMEOUT');
-    expect(Date.now() - started).toBeLessThan(2_500);
+    expect(Date.now() - started).toBeLessThan(5_000);
     expect(alive(seen(r).pid)).toBe(false);
     expect(readdirSync(r.tmp)).toEqual([]);
   });

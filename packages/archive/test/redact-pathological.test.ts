@@ -9,19 +9,24 @@ import { scanSecrets } from '../src/redact/scan.js';
 // A non-drop reply proves the runner met its deadline. Allow for wall-clock overhead here.
 const RUNNER_WALL_MS = REDACTION_DEADLINE_MS + 200;
 const SIZE = 64 * 1024;
-// A slow pattern is slow on every run. A busy CI runner can stall one run. So a case meets its budget when one of a few
-// runs does, and a run stops the series as soon as it meets the budget.
+// A slow pattern is slow on every run. A busy CI runner can stall one run, and a stalled runner run gives a DROP reply.
+// So a case meets its budget when one of a few runs does, and a run stops the series as soon as it meets the budget.
 const ATTEMPTS = 3;
+const MISSED = 'no run met the budget: each run took too long or got a DROP reply';
 const workerEntry = new URL('../dist/redact/worker-entry.js', import.meta.url);
 const cases = GITLEAKS_RULES.map(rule => [rule.id, rule] as const);
 
-/** Run the check up to ATTEMPTS times and give the fastest wall time. Each run makes all its own checks. */
-async function fastestMs(budget: number, check: () => Promise<void> | void): Promise<number> {
+/**
+ * Run the check up to ATTEMPTS times and give the fastest wall time of a run that met its deadline. Each run makes all
+ * its own checks. A check gives false for a run that missed its deadline, and that run gives no time.
+ */
+async function fastestMs(budget: number, check: () => Promise<boolean> | boolean): Promise<number> {
   let fastest = Number.POSITIVE_INFINITY;
   for (let attempt = 0; attempt < ATTEMPTS && fastest >= budget; attempt += 1) {
     const start = performance.now();
-    await check();
-    fastest = Math.min(fastest, performance.now() - start);
+    const met = await check();
+    const elapsed = performance.now() - start;
+    if (met) fastest = Math.min(fastest, elapsed);
   }
   return fastest;
 }
@@ -36,24 +41,28 @@ it.each(cases)('%s stays in its budget on a 64 KiB incomplete sample', async (_i
       // Path rules require file context and do not run in the text scanner.
       const pattern = unwrap(compileGitleaksRule(rule));
       expect(pattern.exec(text)).toBeNull();
-    } else if (rule.disposition === 'runner-only') {
+      return true;
+    }
+    if (rule.disposition === 'runner-only') {
       const runner = createRedactionRunner(workerEntry);
       try {
-        expect(unwrap(await runner.redact(text, SIZE)).text).not.toBe(REDACTION_DROP.text);
+        // A DROP reply means that the runner did not meet its deadline in this run.
+        return unwrap(await runner.redact(text, SIZE)).text !== REDACTION_DROP.text;
       } finally {
         runner.close();
       }
-    } else {
-      expect(scanSecrets(text).ok).toBe(true);
     }
+    expect(scanSecrets(text).ok).toBe(true);
+    return true;
   });
-  expect(elapsed).toBeLessThan(budget);
+  expect(elapsed, MISSED).toBeLessThan(budget);
 });
 
 it.each(Object.entries(CUSTOM_PATHOLOGICAL_INPUTS))('%s scans 64 KiB in its budget', async (_id, text) => {
   expect(Buffer.byteLength(text)).toBe(SIZE);
   const elapsed = await fastestMs(REDACTION_DEADLINE_MS, () => {
     expect(scanSecrets(text).ok).toBe(true);
+    return true;
   });
-  expect(elapsed).toBeLessThan(REDACTION_DEADLINE_MS);
+  expect(elapsed, MISSED).toBeLessThan(REDACTION_DEADLINE_MS);
 });
