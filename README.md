@@ -133,7 +133,7 @@ Run `npm ci` and `npm run build` in the workspace. Run `node <workspace>/package
 
 ## Release
 
-Each package has its own version and changelog. This release sets both packages to `0.1.0`. You can release either package first.
+Each package has its own version and changelog. You can release either package first.
 
 1. Set the version in the package manifest and update `package-lock.json` in a release PR.
 2. Add a `## [X.Y.Z] - YYYY-MM-DD` section to that package's `CHANGELOG.md`. Keep `## [Unreleased]` empty.
