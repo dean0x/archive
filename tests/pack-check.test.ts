@@ -56,7 +56,8 @@ describe('checkPack', () => {
     'dist/tests/case.js', 'dist/.devflow/plan.md', 'dist/tsconfig.release.json',
     'dist/.env.local', 'dist/.npmrc', 'dist/cert.pem', 'dist/cert.key', 'dist/cert.p12',
     'dist/cert.pfx', 'dist/id_rsa', 'dist/id_ed25519', 'dist/id_ecdsa', 'dist/id_dsa',
-    'dist/bin.js.map', 'dist/../elsewhere.js', 'dist/sub\\item.js',
+    'dist/session.jsonl', 'dist/a.test.js', 'dist/__tests__/a.js', 'dist/a.js.map',
+    'dist/../elsewhere.js', 'dist/sub\\item.js',
   ])('rejects the path %s even when the required files are present', (path) => {
     expect(checkPack({ ...validPack, files: [...validPack.files, path] }).ok).toBe(false);
   });
@@ -69,9 +70,17 @@ describe('checkPack', () => {
   });
 
   it.each([
+    'preinstall', 'install', 'postinstall', 'prepare', 'prepublish', 'prepublishOnly', 'prepack', 'postpack',
+  ])('rejects the package script %s', (script) => {
+    const manifest = { ...validPack.manifest, scripts: { [script]: 'echo example' } };
+    expect(checkPack({ ...validPack, manifest }).ok).toBe(false);
+  });
+
+  it.each([
     ['another package name', { name: PUBLISHED_PACKAGE_NAME }],
     ['a private field', { private: false }],
     ['a different files list', { files: ['dist', 'src'] }],
+    ['a custom publish registry', { publishConfig: { access: 'public', registry: 'https://example.invalid' } }],
     ['a missing bin target', { bin: { sample: './dist/missing.js' } }],
     ['a missing conditional export target', { exports: { '.': { default: ['./dist/index.js', './dist/missing.js'] } } }],
     ['an invalid export target', { exports: { '.': false } }],

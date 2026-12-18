@@ -5,7 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { CURATION_PACKAGE_NAME, PUBLISHED_PACKAGE_NAME } from '@internal/contract';
 
 const requiredFiles = ['package.json', 'README.md', 'LICENSE'];
-const forbiddenSegment = /^(?:src|tests?|\.devflow|\.npmrc|id_(?:rsa|ed25519|ecdsa|dsa))$|^(?:tsconfig|\.env)|\.(?:pem|key|p12|pfx|map)$/i;
+const distFile = /^dist\/[A-Za-z0-9_-]+\.js$/;
+const forbiddenScripts = [
+  'preinstall', 'install', 'postinstall', 'prepare', 'prepublish', 'prepublishOnly', 'prepack', 'postpack',
+];
+const publishConfigKeys = new Set(['access', 'provenance']);
 const forbiddenFields = [
   'private', 'dependencies', 'optionalDependencies', 'peerDependencies', 'peerDependenciesMeta',
   'bundleDependencies', 'bundledDependencies', 'overrides', 'author', 'contributors', 'maintainers',
@@ -25,9 +29,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isAllowed(path: string): boolean {
-  if (requiredFiles.includes(path)) return true;
-  if (!path.startsWith('dist/') || /[\\\x00-\x1f\x7f]/.test(path)) return false;
-  return path.split('/').every((part) => part !== '' && part !== '.' && part !== '..' && !forbiddenSegment.test(part));
+  return requiredFiles.includes(path) || distFile.test(path);
 }
 
 function hasDistTarget(target: unknown, listed: ReadonlySet<string>): boolean {
@@ -64,6 +66,14 @@ export function checkPack({ dir, expectedName, files, manifest, license, rootLic
       forbiddenFields.some((field) => Object.hasOwn(manifest, field)) ||
       !Array.isArray(manifest.files) || manifest.files.length !== 1 || manifest.files[0] !== 'dist') {
     return { ok: false, error: 'Invalid package manifest.' };
+  }
+  const { scripts, publishConfig } = manifest;
+  if (scripts !== undefined && (!isRecord(scripts) || forbiddenScripts.some((script) => Object.hasOwn(scripts, script)))) {
+    return { ok: false, error: 'Invalid package scripts.' };
+  }
+  if (publishConfig !== undefined && (!isRecord(publishConfig) ||
+      Object.keys(publishConfig).some((key) => !publishConfigKeys.has(key)))) {
+    return { ok: false, error: 'Invalid package publish config.' };
   }
   const listed = new Set(files);
   if (!requiredFiles.every((path) => listed.has(path)) || !files.every(isAllowed)) {
