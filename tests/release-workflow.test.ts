@@ -5,6 +5,7 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CURATION_PACKAGE_NAME, PUBLISHED_PACKAGE_NAME } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
+import { SPAWN_KILL_MS } from './helpers/spawn.js';
 
 const workflowDir = fileURLToPath(new URL('../.github/workflows/', import.meta.url));
 const workflows = readdirSync(workflowDir)
@@ -104,7 +105,7 @@ function runStep(
       writeFileSync(join(pkg, 'CHANGELOG.md'), fixtures.changelog);
     }
     const result = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', script], {
-      cwd: dir, encoding: 'utf8', timeout: 5_000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
+      cwd: dir, encoding: 'utf8', timeout: SPAWN_KILL_MS, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
       env: { ...env, PATH: `${dir}${delimiter}${process.env.PATH ?? ''}`, GITHUB_OUTPUT: output, RUNNER_TEMP: dir },
     });
     expect(result.error).toBeUndefined();
