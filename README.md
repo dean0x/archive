@@ -20,7 +20,7 @@ Use Node.js 22.22.0 or later. Install the CLI globally. A local npm install is n
 npm i -g @dean0x/archive
 ```
 
-Run `archive --help` to see the commands. Run `archive --version` to see the installed version. An unknown command prints `BAD_INPUT` and a hint, and exits 1.
+Run `archive --help` to see the commands. Run `archive --version` to see the installed version. An unknown command prints `BAD_INPUT` and a hint, and exits 1. `archive` with no command prints the usage on stderr and exits 1.
 
 Open a terminal in the project folder that you want to archive. Run `archive init`.
 

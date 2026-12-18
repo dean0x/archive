@@ -18,6 +18,7 @@ export async function buildFixtureHook(): Promise<string> {
     target: 'node22',
     format: 'esm',
     conditions: ['types'],
+    define: { __CLI_VERSION__: '"0.0.0"' },
     plugins: [{
       name: 'fixture-registry',
       setup(plugin) {
