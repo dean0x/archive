@@ -64,7 +64,7 @@ jobs:
             exit 1
           fi
 
-      - name: Verify the package manifest and changelog
+      - name: Verify the package manifest
         env:
           DIR: ${{ steps.package.outputs.dir }}
           NAME: ${{ steps.package.outputs.name }}
@@ -75,8 +75,23 @@ jobs:
             echo '::error::The public package name and version must match the release tag'
             exit 1
           fi
-          if ! /usr/bin/grep -qF "## [${VERSION}] - " "${DIR}/CHANGELOG.md"; then
+
+      - name: Extract the release notes
+        env:
+          DIR: ${{ steps.package.outputs.dir }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: &release-notes |
+          if ! awk -v head="## [${VERSION}] - " '
+            found && index($0, "## [") == 1 { exit }
+            index($0, head) == 1 { found = 1; next }
+            found { print }
+            END { if (!found) exit 1 }
+          ' "${DIR}/CHANGELOG.md" > "${RUNNER_TEMP}/release-notes.md"; then
             echo '::error::The package changelog has no section for this version'
+            exit 1
+          fi
+          if ! /usr/bin/grep -q '[^[:space:]]' "${RUNNER_TEMP}/release-notes.md"; then
+            echo '::error::The package changelog has no notes for this version'
             exit 1
           fi
 
@@ -118,7 +133,7 @@ jobs:
           name: release-pack
           path: ${{ runner.temp }}/pack/${{ steps.pack.outputs.tarball }}
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   publish:
     name: Publish to npm
@@ -171,9 +186,9 @@ jobs:
             *-*)
               PRE="${VERSION#*-}"
               PRE="${PRE%%.*}"
-              # npm rejects a dist-tag that is a version range, such as 1.
-              # A pre-release never moves latest.
-              if ! [[ "${PRE}" =~ ^[A-Za-z][0-9A-Za-z]*$ ]] || [ "${PRE}" = latest ]; then
+              # npm rejects version ranges as dist-tags. A pre-release never moves latest.
+              if ! [[ "${PRE}" =~ ^[A-Za-z][0-9A-Za-z]*$ ]] ||
+                [[ "${PRE}" = latest || "${PRE}" =~ ^[vV]?([xX]|[0-9]+)$ ]]; then
                 PRE=next
               fi
               echo "tag=${PRE}" >> "${GITHUB_OUTPUT}"
@@ -189,6 +204,7 @@ jobs:
         env:
           NAME: ${{ needs.verify.outputs.name }}
           VERSION: ${{ needs.verify.outputs.version }}
+          NPM_DIST_TAG: ${{ steps.dist-tag.outputs.tag }}
         run: |
           if RESULT="$(npx -y npm@11.19.1 view "${NAME}@${VERSION}" version --json 2>/dev/null)"; then
             if ! jq -es --arg version "${VERSION}" 'length == 1 and .[0] == $version' <<< "${RESULT}" >/dev/null; then
@@ -197,12 +213,32 @@ jobs:
             fi
             echo 'This package version exists on npm. Skip publish.'
             echo 'skip=true' >> "${GITHUB_OUTPUT}"
-          elif jq -es 'length == 1 and .[0].error.code == "E404"' <<< "${RESULT}" >/dev/null; then
-            echo 'skip=false' >> "${GITHUB_OUTPUT}"
-          else
+            exit 0
+          elif ! jq -es 'length == 1 and .[0].error.code == "E404"' <<< "${RESULT}" >/dev/null; then
             echo '::error::Cannot verify the package version on npm'
             exit 1
           fi
+
+          if [ "${NPM_DIST_TAG}" = latest ]; then
+            if RESULT="$(npx -y npm@11.19.1 view "${NAME}" dist-tags.latest --json 2>/dev/null)"; then
+              if [ -n "${RESULT}" ]; then
+                if ! LATEST="$(jq -ers 'if length == 1 and (.[0] | type == "string") then .[0] else empty end' <<< "${RESULT}" 2>/dev/null)" ||
+                  ! [[ "${LATEST}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                  echo '::error::npm did not return a release version for latest'
+                  exit 1
+                fi
+                NEWEST="$(printf '%s\n' "${VERSION}" "${LATEST}" | sort -V | tail -n 1)"
+                if [[ "${VERSION}" = "${LATEST}" || "${VERSION}" != "${NEWEST}" ]]; then
+                  echo '::error::The release version is not newer than latest'
+                  exit 1
+                fi
+              fi
+            elif ! jq -es 'length == 1 and .[0].error.code == "E404"' <<< "${RESULT}" >/dev/null 2>&1; then
+              echo '::error::Cannot verify the latest version on npm'
+              exit 1
+            fi
+          fi
+          echo 'skip=false' >> "${GITHUB_OUTPUT}"
 
       - name: Publish
         if: steps.lookup.outputs.skip == 'false'
@@ -224,21 +260,11 @@ jobs:
         with:
           persist-credentials: false
 
-      # The notes start at the version section and end at the next version section.
       - name: Extract the release notes
         env:
           DIR: ${{ needs.verify.outputs.dir }}
           VERSION: ${{ needs.verify.outputs.version }}
-        run: |
-          awk -v head="## [${VERSION}] - " '
-            index($0, head) == 1 { found = 1; next }
-            found && index($0, "## [") == 1 { exit }
-            found { print }
-          ' "${DIR}/CHANGELOG.md" > "${RUNNER_TEMP}/release-notes.md"
-          if ! /usr/bin/grep -q '[^[:space:]]' "${RUNNER_TEMP}/release-notes.md"; then
-            echo '::error::The package changelog has no notes for this version'
-            exit 1
-          fi
+        run: *release-notes
 
       - name: Create the GitHub release
         env:
