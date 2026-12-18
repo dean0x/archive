@@ -24,8 +24,8 @@ updated: 2026-12-17
 - **KB-INV-10** `rules.generated.ts` must match the output of `npm run gen:rules` byte for byte. `npm run gen:rules:check` proves it.
 - **KB-INV-11** Other packages import only the package entry points. Do not rename or remove a public export without agreement from the packages that use it.
 - **KB-INV-12** `checkAdoptable` adopts an existing `.archive/` only if it holds this tool's valid `project.json`. An empty folder or the folder of another tool gives `UNTRUSTED_FILE`, and nothing changes. A purge removes the rest of the folder, so it must never reach files that this tool did not write.
-- **KB-AP-1** Do not run runtime tests before `npm run build`. The `exports` map resolves to `dist`, so the tests fail or use old code. `npm run check` needs no build.
-- **KB-AP-2** Do not write a name as a literal in code. Every name lives in `NAMES` in `packages/contract/src/names.ts`. The two published names are the constants `PUBLISHED_PACKAGE_NAME` and `CLI_COMMAND_NAME` in the same file.
+- **KB-AP-1** Run `npm run build` before runtime tests. The private archive and contract exports resolve to `dist`. Vitest maps the curation package name to its source entry so it uses the same archive module as the tests. `npm run check` needs no build.
+- **KB-AP-2** Take file and folder names from `NAMES` in `packages/contract/src/names.ts`. Use `PUBLISHED_PACKAGE_NAME`, `CLI_COMMAND_NAME` and `CURATION_PACKAGE_NAME` from the same file. Use the curation name as a literal only for an import specifier.
 - **KB-AP-3** Do not import `lock.ts` statically in a hook parent or a record reader. It loads sqlite. `store/feedback.ts` uses a dynamic import for this reason.
 - **KB-AP-4** Do not log input, exception text or paths. The error log keeps codes, session ids and seqs only.
 - **KB-AP-5** Do not add a lock to the error log. It can drop a line under a concurrent update. This is deliberate, because the hook must not take the lock.
