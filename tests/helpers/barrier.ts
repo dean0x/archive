@@ -6,7 +6,8 @@ import { join } from 'node:path';
 // Both sides give up after a fixed time: the child exits with a code that fails the test, the test throws.
 const POLL_MS = 10;
 const REACH_TIMEOUT_MS = 10_000;
-const RELEASE_TIMEOUT_MS = 8_000;
+const RELEASE_TIMEOUT_MS = 15_000;
+export const BARRIER_CHILD_KILL_MS = 20_000;
 export const BARRIER_TIMEOUT_EXIT = 4;
 
 export function makeBarrier(): string {

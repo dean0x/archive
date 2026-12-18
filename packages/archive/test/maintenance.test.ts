@@ -7,7 +7,7 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { FeedbackInput, ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
+import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { captureSession, storedEvents } from '../../../tests/helpers/session-capture.js';
@@ -147,7 +147,8 @@ describe('maintenance beside capture and appendFeedback', () => {
     const dir = makeBarrier();
     barriers.push(dir);
     const holder = spawnReadyChild(
-      process.execPath, [...NODE, interleaveChild, 'forget', 'tombstone', dir, SESSION], 'never printed', p.root, 15_000,
+      process.execPath, [...NODE, interleaveChild, 'forget', 'tombstone', dir, SESSION], 'never printed', p.root,
+      BARRIER_CHILD_KILL_MS,
     );
     await waitForReach(dir, 'tombstone');
 
