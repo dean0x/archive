@@ -17,7 +17,7 @@ The archive supports file locks on macOS and Linux. On other systems, an operati
 Use Node.js 22.22.0 or later. Install the CLI globally. A local npm install is not supported for the CLI.
 
 ```sh
-npm i -g @dean0x/archive@0.1.0
+npm i -g @dean0x/archive
 ```
 
 Open a terminal in the project folder that you want to archive. Run `archive init`.
@@ -108,32 +108,21 @@ Each call returns a `Result`. Check `ok` before you use `value`.
 
 ## Curation API
 
-Install the standalone library with `npm i @dean0x/curation@0.1.0`. Import its entry from `@dean0x/curation`. This release has no TypeScript declarations.
-The CLI uses curation from workspace source. It never loads the published library.
+Install the standalone library with `npm i @dean0x/curation`. Import its entry from `@dean0x/curation`. Version 0.1.0 has no TypeScript declarations.
 
 The library entry does not read host arguments or start a worker on import. It loads no SQLite or store until a call needs one.
 
-- `createHandlers({ entry })` gives a list of hook handlers. Pass the absolute path to the host entry. Route the `curation-worker` command to `runCurationWorker()`. One handler serves every event. It loads the index at a session start and can start the detached worker.
-- `await loadCuration()` loads the lifecycle once. The contract types `install`, `uninstall`, `purge` and `forget` as synchronous.
-  Await `loadCuration` before you call them. A second call changes nothing. A failed load returns `INTERNAL`.
-  A call to one of those functions before a successful load also returns `INTERNAL`.
-- `install` and `uninstall` are the lifecycle functions of the contract. `install` stores the trusted record of the `claude` file.
-  In a project with no git anchor, both return `ok` and write nothing.
-- `purge` is the purge participant. It removes all curation files before it returns, and it fails closed when a worker holds a claim.
-- `forget` is the forget participant. The caller runs `prepare`, then the archive forget, then `complete`.
-  `match` returns item IDs and a `complete` flag. The CLI uses this participant in `archive forget`.
-- `doctor` loads the lifecycle at its first call. It returns a report of fixed fields: codes, counts, flags and a version number, with no path and no text.
-- `runCurationCommand(argv, { cwd })` runs one `curation <sub>` command. `argv` holds the subcommand and its arguments.
-  It returns the exit code, the lines for stdout and the lines for stderr. A failed load throws, and the bin prints `INTERNAL`.
-- `runCurationWorker()` runs the detached worker. It prints nothing.
-- The store is `.archive/curation/curation.db`. It uses rollback-journal mode.
-  The library refuses a store with a `-wal` or `-shm` file next to it.
-- A participant returns contract error codes only. Curation codes stay inside the library.
+In version 0.1.0, these two entry points check the project and get its reference internally:
+
+- `runCurationCommand(argv, { cwd })` runs one `curation <sub>` command in an active archive project. `argv` holds the subcommand and its arguments. The result has the exit code and the lines for stdout and stderr.
+- `runCurationWorker()` is the entry point for the detached worker. It reads the worker environment and prints nothing.
+
+The hook handlers and lifecycle slots are for the archive CLI. The CLI has its own copy of curation and the archive code. It never loads the published library. The library does not export a function to make the project reference that these interfaces need.
 
 Main limits:
 
-- The standalone library has its own archive copy. Its lifecycle slots need a project reference from that copy. The library does not export a function to make one. Use `runCurationCommand` and `runCurationWorker` directly from the standalone library.
 - Curation does not start in a folder that is not a git project.
+- The store is `.archive/curation/curation.db`. It uses rollback-journal mode. The library refuses a store with a `-wal` or `-shm` file next to it.
 - After a purge, `status` shows "purge incomplete" until the cleanup is complete.
 
 ## Develop from this workspace

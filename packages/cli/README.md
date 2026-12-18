@@ -5,7 +5,7 @@ Archive keeps a local, redacted copy of Claude Code sessions. It provides recall
 Use Node.js 22.22.0 or later on macOS or Linux. Install the CLI globally:
 
 ```sh
-npm install --global @dean0x/archive@0.1.0
+npm i -g @dean0x/archive
 ```
 
 Run `archive init` in each project folder. Use `archive recall search <term>` to find past events. Use `archive doctor` to check the setup.

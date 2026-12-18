@@ -10,5 +10,5 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - Standalone JavaScript library for curation.
-- One entry with `createHandlers`, `loadCuration`, `install`, `uninstall`, `purge`, `forget`, `doctor`, `runCurationCommand` and `runCurationWorker`.
+- `runCurationCommand` and `runCurationWorker` for library hosts. The hook handlers and lifecycle slots are for the archive CLI.
 - This release has no TypeScript declarations.
