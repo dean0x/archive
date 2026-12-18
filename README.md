@@ -20,6 +20,8 @@ Use Node.js 22.22.0 or later. Install the CLI globally. A local npm install is n
 npm i -g @dean0x/archive
 ```
 
+Run `archive --help` to see the commands. Run `archive --version` to see the installed version. An unknown command prints `BAD_INPUT` and a hint, and exits 1.
+
 Open a terminal in the project folder that you want to archive. Run `archive init`.
 
 `init` writes `.archive/` and `.claude/settings.local.json` in the project folder. It sets `autoMemoryEnabled` and `autoDreamEnabled` to `false` in that file. Run `init` again at any time. A second run changes nothing.

@@ -33,8 +33,8 @@ it('checks identity but does not require the Git ignore check on the hook path',
   expect(readFileSync(errorLog(root), 'utf8')).toBe('{"code":"BAD_INPUT"}\n');
 });
 
-it('exits one for an unknown command', () => {
-  expect(run(['unknown'], '')).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: '' });
+it('exits one for an unknown command and prints no stdout', () => {
+  expect(run(['unknown'], '')).toMatchObject({ kind: 'failed', status: 1, stdout: '' });
 });
 
 it('exits zero for an invalid hook event', () => {

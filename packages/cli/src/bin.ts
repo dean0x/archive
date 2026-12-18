@@ -1,5 +1,9 @@
 #!/usr/bin/env node
 import { ERROR_MESSAGES, NAMES } from '@internal/contract';
+import { UNKNOWN_COMMAND_LINES, USAGE_LINES } from './usage.js';
+
+/** The version of the published package. The build replaces this name with the version in package.json. */
+declare const __CLI_VERSION__: string;
 
 process.umask(0o077);
 
@@ -95,6 +99,15 @@ if (command === 'init' || command === 'uninstall' || command === 'doctor' || com
     process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
     process.exitCode = 1;
   }
+} else if ((command === '--help' || command === '-h') && event === undefined) {
+  write(process.stdout, USAGE_LINES);
+} else if (command === '--version' && event === undefined) {
+  write(process.stdout, [__CLI_VERSION__]);
+} else if (command === undefined) {
+  write(process.stderr, USAGE_LINES);
+  process.exitCode = 1;
 } else {
+  // An unknown command, or an option with an extra argument. The text of the argument is not printed.
+  write(process.stderr, UNKNOWN_COMMAND_LINES);
   process.exitCode = 1;
 }

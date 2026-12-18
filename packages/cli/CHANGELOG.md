@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- `archive --help` prints the usage and the commands. `archive --version` prints the version.
+- An unknown command prints a short error and a usage hint. Before, it exited 1 with no output.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added
