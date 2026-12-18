@@ -4,6 +4,7 @@
     "target": "ES2023",
     "lib": ["ES2023"],
     "module": "NodeNext",
+    "customConditions": ["@internal/source"],
     "types": ["node"],
     "strict": true,
     "exactOptionalPropertyTypes": true,

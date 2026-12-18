@@ -1,6 +1,8 @@
+import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import * as loadedEntry from '../src/index.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 
@@ -82,11 +84,18 @@ describe('the light entry before the lifecycle is loaded', () => {
     expect(steps(entry, project)).toEqual(Array.from({ length: 6 }, () => err('INTERNAL')));
   });
 
-  it('holds one hook handler', async () => {
-    const entry = await freshEntry();
+  it('imports without access to host arguments or a worker start', async () => {
+    const fixture = fileURLToPath(new URL('./fixtures/import-entry.mjs', import.meta.url));
+    const result = spawnWithStdin(process.execPath, ['--no-experimental-sqlite', fixture], { input: '' });
 
-    expect(entry.handlers).toHaveLength(1);
-    expect(entry.handlers[0]).toBeTypeOf('function');
-    expect(Object.isFrozen(entry.handlers)).toBe(true);
+    expect(result).toMatchObject({ kind: 'clean', stdout: '', stderr: '' });
+  });
+
+  it('gives the caller one frozen hook handler list', async () => {
+    const entry = await freshEntry();
+    const handlers = entry.createHandlers({ entry: '/bin/host.js' });
+
+    expect(handlers).toEqual([expect.any(Function)]);
+    expect(Object.isFrozen(handlers)).toBe(true);
   });
 });

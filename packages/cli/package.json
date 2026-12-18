@@ -1,23 +1,31 @@
 {
-  "name": "@internal/cli",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@dean0x/archive",
+  "version": "0.1.0",
+  "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dean0x/archive.git",
+    "directory": "packages/cli"
+  },
+  "engines": {
+    "node": ">=22.22.0"
+  },
   "bin": {
     "archive": "./dist/bin.js"
   },
-  "files": [
-    "dist"
-  ],
+  "files": ["dist"],
   "scripts": {
     "build": "node build.mjs"
   },
-  "dependencies": {
+  "devDependencies": {
+    "@dean0x/curation": "*",
     "@internal/archive": "0.0.0",
     "@internal/contract": "0.0.0",
-    "@internal/curation": "0.0.0"
-  },
-  "devDependencies": {
     "esbuild": "0.28.2"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   }
 }

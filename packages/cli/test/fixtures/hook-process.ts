@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { NAMES } from '@internal/contract';
+import { CURATION_PACKAGE_NAME, NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
 import { build } from 'esbuild';
 import { PROJECT_ID } from '../../../../tests/helpers/archive-project.js';
@@ -27,7 +27,8 @@ export async function buildFixtureHook(): Promise<string> {
         // The lifecycle and maintenance commands (init, uninstall, doctor, forget, redact, reindex), recall and the MCP
         // server are outside this fixture for the same reason: they reach the index, which loads SQLite. So are the
         // curation command and the curation worker: they load the curation package, and with it SQLite.
-        plugin.onResolve({ filter: /^\.\/(?:capture-worker|commands\/(?:run|recall|mcp))\.js$|^@internal\/curation$/ }, args => ({ path: args.path, external: true }));
+        plugin.onResolve({ filter: /^\.\/(?:capture-worker|commands\/(?:run|recall|mcp))\.js$/ }, ({ path }) => ({ path, external: true }));
+        plugin.onResolve({ filter: /^@/ }, ({ path }) => path === CURATION_PACKAGE_NAME ? { path, external: true } : undefined);
       },
     }],
   });

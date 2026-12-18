@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ERROR_CODES, ERROR_MESSAGES, NAMES, err, ok } from '@internal/contract';
+import { CURATION_PACKAGE_NAME, ERROR_CODES, ERROR_MESSAGES, NAMES, err, ok } from '@internal/contract';
 import type { ForgetParticipant, Result } from '@internal/contract';
 import {
   createSourceFile, forEachChild, isCallExpression, isExportDeclaration, isExternalModuleReference, isFunctionDeclaration,
@@ -526,6 +526,7 @@ describe('the package boundary: the activation sits in the cli, and the package 
 
   interface Manifest {
     readonly dependencies?: Record<string, string>;
+    readonly devDependencies?: Record<string, string>;
     readonly scripts?: Record<string, string>;
   }
 
@@ -539,7 +540,8 @@ describe('the package boundary: the activation sits in the cli, and the package 
       const root = join(PACKAGES, name, 'src');
       const reaching = sourceFiles(root).filter(file => importsOf(join(root, file)).some(ref => /curation/iu.test(ref.spec)));
       expect(reaching, name).toEqual([]);
-      expect(Object.keys(manifest(name).dependencies ?? {}), name).not.toContain('@internal/curation');
+      const own = manifest(name);
+      expect(Object.keys({ ...own.dependencies, ...own.devDependencies }), name).not.toContain(CURATION_PACKAGE_NAME);
     }
   });
 
@@ -555,16 +557,17 @@ describe('the package boundary: the activation sits in the cli, and the package 
   // TP-163
   it('exports the light entry only: the hook handlers, the lifecycle slots and the two internal commands', () => {
     expect(Object.keys(curation).sort()).toEqual([
-      'doctor', 'forget', 'handlers', 'install', 'loadCuration', 'purge', 'runCurationCommand', 'runCurationWorker',
+      'createHandlers', 'doctor', 'forget', 'install', 'loadCuration', 'purge', 'runCurationCommand', 'runCurationWorker',
       'uninstall',
     ]);
   });
 
   // TP-163
-  it('ships no command line entry and no script beyond the build', () => {
+  it('ships no command line entry and has dependencies only for the build', () => {
     const own = manifest('curation');
     expect(own).not.toHaveProperty('bin');
+    expect(own).not.toHaveProperty('dependencies');
     expect(Object.keys(own.scripts ?? {})).toEqual(['build']);
-    expect(Object.keys(own.dependencies ?? {}).sort()).toEqual(['@internal/archive', '@internal/contract']);
+    expect(Object.keys(own.devDependencies ?? {}).sort()).toEqual(['@internal/archive', '@internal/contract', 'esbuild']);
   });
 });
