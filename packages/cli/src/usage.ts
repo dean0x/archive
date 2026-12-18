@@ -1,4 +1,7 @@
-import { CLI_COMMAND_NAME, ERROR_MESSAGES, NAMES } from '@internal/contract';
+import { CLI_COMMAND_NAME, ERROR_MESSAGES, EVENT_KINDS, NAMES } from '@internal/contract';
+
+/** The curation subcommands, in the order of the README. A test compares them with the curation package. */
+const CURATION_SUBS = Object.freeze(['status', 'show', 'pin', 'unpin', 'retire', 'accept', 'restore', 'promote', 'purge', 'doctor']);
 
 /** The help text. It names only the commands for a person; the hook and the worker commands are for Claude Code and the archive. */
 export const USAGE_LINES: readonly string[] = Object.freeze([
@@ -20,7 +23,7 @@ export const USAGE_LINES: readonly string[] = Object.freeze([
   '  redact --rerun            Apply the current redaction rules again.',
   '  reindex                   Build a new search index.',
   '  curation <sub>            Run a curation command. <sub> is one of:',
-  '        status, show, pin, unpin, retire, accept, restore, promote, purge, doctor',
+  `        ${CURATION_SUBS.join(', ')}`,
   '  mcp                       Start the MCP server. Claude Code runs this command.',
   '',
   'Options:',
@@ -41,13 +44,11 @@ function commandHelp(forms: readonly string[], text: readonly string[]): readonl
   ]);
 }
 
-/** The curation subcommands, in the order of the README. A test compares them with the curation package. */
-const CURATION_SUBS = Object.freeze(['status', 'show', 'pin', 'unpin', 'retire', 'accept', 'restore', 'promote', 'purge', 'doctor']);
-
 /** The help of each command for a person. The hook and the worker commands have none, so a help flag never changes them. */
 const COMMAND_HELP = Object.freeze({
   init: commandHelp(['init'], [
     `Set up the archive in this project. Write ${NAMES.dataDir}/ and the hook entries in .claude/settings.local.json.`,
+    'It sets autoMemoryEnabled and autoDreamEnabled to false in that file.',
     'Register the MCP server and install curation.',
     'Run it again at any time. A second run changes nothing.',
   ]),
@@ -63,7 +64,8 @@ const COMMAND_HELP = Object.freeze({
     'recall show <citation> [--context N]',
   ], [
     'search finds past events. Every term must occur in the event. Use -- before a term that starts with a dash.',
-    'show prints one event of a session. A citation is <session id>#<seq>.',
+    'show prints one event of a session. A citation is <session id>#<seq>,',
+    'or <first 8 characters of the session id>#<seq> as search prints it.',
     '',
     'Options:',
     '  --limit N     Give at most N results, up to 8 (default 5).',
@@ -71,6 +73,9 @@ const COMMAND_HELP = Object.freeze({
     '  --until DATE  Give only events up to DATE.',
     '  --kind KIND   Give only events of this kind. Repeat it to give more kinds.',
     '  --context N   Also show N events around the event, at most 20.',
+    '',
+    'DATE is YYYY-MM-DD or a UTC time such as 2026-12-18T10:00:00Z.',
+    `KIND is one of: ${EVENT_KINDS.join(', ')}.`,
   ]),
   forget: commandHelp(['forget <session id>...', 'forget --match <regex>'], [
     'Forget 1 to 1,000 sessions. A later capture of a forgotten session writes nothing.',

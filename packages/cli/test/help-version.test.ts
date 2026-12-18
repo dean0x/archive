@@ -125,5 +125,7 @@ describe('helpFor', () => {
     expect(helpFor(['recall', 'search', '--help', 'x'])).toBeUndefined();
     expect(helpFor(['toString', '--help'])).toBeUndefined();
     expect(helpFor(['constructor', '--help'])).toBeUndefined();
+    expect(helpFor(['__proto__', '--help'])).toBeUndefined();
+    expect(helpFor(['hasOwnProperty', '-h'])).toBeUndefined();
   });
 });
