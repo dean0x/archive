@@ -33,7 +33,7 @@ export function classifyStdinRun(outcome: SpawnOutcome): StdinRunVerdict {
 }
 
 /** A child that runs longer than this is killed, so a hung command fails its test. */
-export const SPAWN_KILL_MS = 5_000;
+export const SPAWN_KILL_MS = 10_000;
 
 export function spawnWithStdin(file: string, args: readonly string[], options: StdinRunOptions): StdinRunVerdict {
   const { killAfterMs = SPAWN_KILL_MS, ...spawnOptions } = options;

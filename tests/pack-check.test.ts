@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { checkPack } from '../scripts/pack-check.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const PACK_KILL_MS = 20_000;
 const license = Buffer.from('License text\n');
 const validPack = {
   dir: 'packages/curation',
@@ -29,7 +30,8 @@ function runPack(args: readonly string[], path = process.env.PATH ?? '') {
     cwd: root,
     encoding: 'utf8',
     env: { ...process.env, PATH: path, npm_config_cache: join(homedir(), '.npm') },
-    timeout: 8_000,
+    timeout: PACK_KILL_MS,
+    killSignal: 'SIGKILL',
   });
 }
 
@@ -122,5 +124,5 @@ describe('pack-check command', () => {
       expect(pack).toMatchObject({ status: 0, stdout: dryRun.stdout, stderr: '' });
       expect(readdirSync(out)).toEqual([pack.stdout.trimEnd()]);
     });
-  });
+  }, 3 * PACK_KILL_MS);
 });

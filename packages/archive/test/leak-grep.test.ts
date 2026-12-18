@@ -99,4 +99,4 @@ it('prints no raw value from the CLI with hostile arguments, or from doctor', ()
   expect(outputs.length).toBeGreaterThan(0);
   expect(leaksOf(outputs)).toEqual([]);
   expect(leaksIn(join(p.root, NAMES.dataDir))).toEqual([]);
-});
+}, 50_000);

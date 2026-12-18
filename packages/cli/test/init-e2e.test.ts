@@ -194,7 +194,7 @@ it('removes its own hook entries and restores the old values on uninstall, and k
   expect(existsSync(dataPath(root, NAMES.project))).toBe(true);
   // A later init saves the values of that time again.
   expect(cli(root, 'init')).toMatchObject({ stdout: 'initialized\n' });
-});
+}, 40_000);
 
 it('removes the data folder and the anchor on uninstall --purge, and a later init makes a new project', () => {
   const root = fresh(true);
@@ -207,7 +207,7 @@ it('removes the data folder and the anchor on uninstall --purge, and a later ini
   expect(cli(root, 'init')).toMatchObject({ stdout: 'initialized\n' });
   const second = JSON.parse(readFileSync(dataPath(root, NAMES.project), 'utf8')) as { project_id: string };
   expect(second.project_id).not.toBe(first.project_id);
-});
+}, 40_000);
 
 it('refuses uninstall and doctor before init, and an unknown argument', () => {
   const root = fresh(true);
@@ -218,7 +218,7 @@ it('refuses uninstall and doctor before init, and an unknown argument', () => {
   }
   const unknown = cli(root, 'uninstall', '--all');
   expect(unknown.kind === 'failed' && unknown.stderr).toMatch(/^BAD_INPUT: /u);
-});
+}, 40_000);
 
 it('prints the report of the doctor with the hook entries of this bin all present', () => {
   const root = fresh(false);

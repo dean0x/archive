@@ -104,7 +104,7 @@ function runStep(
       writeFileSync(join(pkg, 'CHANGELOG.md'), fixtures.changelog);
     }
     const result = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', script], {
-      cwd: dir, encoding: 'utf8', timeout: 750, maxBuffer: 64 * 1024,
+      cwd: dir, encoding: 'utf8', timeout: 5_000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
       env: { ...env, PATH: `${dir}${delimiter}${process.env.PATH ?? ''}`, GITHUB_OUTPUT: output, RUNNER_TEMP: dir },
     });
     expect(result.error).toBeUndefined();

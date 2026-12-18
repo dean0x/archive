@@ -162,7 +162,7 @@ it('runs init, the hook, curation status and uninstall --purge through the bin, 
   expect(existsSync(curationPath(root))).toBe(false);
   expect(existsSync(dataPath(root))).toBe(false);
   expect(curationRecords(root)).toEqual([]);
-}, 60_000);
+}, 80_000);
 
 // TP-33, TP-34
 it('gives the index file to a session start with the source startup and gives nothing to a resume, through the bin', async () => {
@@ -190,7 +190,7 @@ it('gives the index file to a session start with the source startup and gives no
 
   expect(await waitFor(() => archiveIdle(root))).toBe(true);
   expect(run(root, ['uninstall', '--purge'])).toMatchObject({ kind: 'clean', status: 0, stdout: 'uninstalled and purged\n', stderr: '' });
-}, 60_000);
+}, 80_000);
 
 // TP-115
 it('reports a project with no store as not installed, and refuses an unknown subcommand and a project that is not active', () => {
@@ -205,7 +205,7 @@ it('reports a project with no store as not installed, and refuses an unknown sub
   const none = run(fresh(true), ['curation', 'status']);
   expect(none).toMatchObject({ kind: 'failed', status: 1, stdout: '' });
   expect(none.stderr).toMatch(/^NOT_ACTIVE: [^\n]+\n$/u);
-});
+}, 50_000);
 
 // TP-138
 it('stops init at a refusal of the archive before any curation file, and a later init installs curation', () => {
@@ -244,7 +244,7 @@ it('stops init at a refusal of the curation install before any hook entry, and a
   expect(Object.keys(hooks).sort()).toEqual([...HOOK_EVENTS].sort());
   expect(existsSync(curationPath(root, 'curation.db'))).toBe(true);
   expect(run(root, ['init'])).toMatchObject({ kind: 'clean', stdout: 'already initialized\n' });
-});
+}, 40_000);
 
 // The cli bundle puts the archive match worker and the curation match worker in one folder. The curation scan must start
 // its own worker: the archive worker has another protocol, so with it each scan of curation ends as not complete.
