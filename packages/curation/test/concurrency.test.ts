@@ -4,9 +4,11 @@ import { existsSync, lstatSync, readdirSync, renameSync, writeFileSync } from 'n
 import { DatabaseSync } from 'node:sqlite';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { NAMES, err } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { describe, expect, it } from 'vitest';
+import { build } from 'esbuild';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { archive } from '../src/shell/ports.js';
 import { closeStore, createStore, openStore, openStoreReadOnly } from '../src/shell/db.js';
 import type { StoreArchive, StoreOptions } from '../src/shell/db.js';
@@ -16,6 +18,8 @@ import type { TestProject } from './fixtures/env.js';
 useHomeTrap();
 
 const CHILD = new URL('./fixtures/concurrency-child.mjs', import.meta.url).pathname;
+// The child loads one bundle of the store code, built from source in the isolated home before the first child starts.
+const BUNDLE = join(homedir(), 'concurrency-store.mjs');
 const DB = 'curation.db';
 const deadline = { remainingMs: () => 2_000 };
 const options: StoreOptions = { deadline };
@@ -35,7 +39,7 @@ interface Run {
 
 function run(args: readonly string[]): Run {
   const child = spawn(process.execPath, ['--no-warnings', CHILD, ...args], {
-    env: { PATH: process.env.PATH ?? '', HOME: homedir(), GIT_CONFIG_NOSYSTEM: '1' },
+    env: { PATH: process.env.PATH ?? '', HOME: homedir(), GIT_CONFIG_NOSYSTEM: '1', CONCURRENCY_BUNDLE: BUNDLE },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '';
@@ -71,6 +75,20 @@ function freshStore(): TestProject {
   closeStore(made.value);
   return project;
 }
+
+beforeAll(async () => {
+  const result = await build({
+    entryPoints: [fileURLToPath(new URL('./fixtures/concurrency-entry.ts', import.meta.url))],
+    outfile: BUNDLE,
+    bundle: true,
+    platform: 'node',
+    target: 'node22',
+    format: 'esm',
+    conditions: ['@internal/source', 'types'],
+    logLevel: 'silent',
+  });
+  expect(result.warnings).toEqual([]);
+});
 
 describe('stores that several processes use at once', () => {
   it('opens and commits in every process without an IO_ERROR or UNTRUSTED_FILE refusal', async () => {

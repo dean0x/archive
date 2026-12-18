@@ -1026,7 +1026,7 @@ describe('the index file after a command', () => {
 describe('the package exports', () => {
   it('exports the light entry only: the hook handlers, the lifecycle slots and the two internal commands', () => {
     expect(Object.keys(index).sort()).toEqual([
-      'doctor', 'forget', 'handlers', 'install', 'loadCuration', 'purge', 'runCurationCommand', 'runCurationWorker',
+      'createHandlers', 'doctor', 'forget', 'install', 'loadCuration', 'purge', 'runCurationCommand', 'runCurationWorker',
       'uninstall',
     ]);
   });
