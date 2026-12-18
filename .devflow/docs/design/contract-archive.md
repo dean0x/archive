@@ -367,7 +367,7 @@ Redaction runs before any write. Nothing unredacted reaches the `.archive/` fold
 Design rule: no manual user step except sign-in.
 
 ### 9.1 One `init`
-- `packages/cli` ships the one bin. Each of archive and curation exports `install(p)`, `uninstall(p)`, `doctor(p)` and a list of hook handlers. They never call each other for this.
+- `packages/cli` ships the one bin. Both archive and curation export `install(p)`, `uninstall(p)` and `doctor(p)`. Archive exports a list of hook handlers. Curation exports the `createHandlers({ entry })` factory.
 - `init` runs in the project folder and does these steps, in this order:
   1. **Preflight, read only:** probe FTS5 (1); resolve the root and refuse `/` and home (2.1); `checkClaudeDir` (2.4); parse `settings.local.json` (9.2); check any existing `.archive/` (2.2); for git, check that nothing under `.archive` is tracked. The first failure stops `init` with its code, and no file changes. Codes come in this order: `ROOT_REFUSED`, `NOT_A_PROJECT`, `FTS5_MISSING`, `SETTINGS_UNTRUSTED`, `SETTINGS_UNPARSABLE`, `UNTRUSTED_FILE`, `TRACKED_FILES`.
   2. `archive.install(p)`: resolve the root (2.1), write `project.json` and the trust anchor if absent (2.2), write `.archive/.gitignore` (2.3), write the settings of 9.3 and save the old values in `install.json`.
