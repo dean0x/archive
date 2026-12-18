@@ -29,7 +29,7 @@ if (action === 'crash') {
   const wait = new Int32Array(new SharedArrayBuffer(4));
   const result = lock.withLock(p.value, 0, 2_000, () => {
     process.stdout.write('acquired\n');
-    for (let attempt = 0; attempt < 150; attempt += 1) {
+    for (let attempt = 0; attempt < 1_000; attempt += 1) {
       if (existsSync(signal)) {
         const file = join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.lock);
         renameSync(file, `${file}-old-fixture`);

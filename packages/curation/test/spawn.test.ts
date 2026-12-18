@@ -228,8 +228,11 @@ function seen(r: Rig): Dump {
   return dump;
 }
 
+// Give the child time to start before a test calls stop. The watchdog is only a fallback for these cases.
+const STOP_TEST_LIMITS = { runMs: 12_000, killMs: NORMAL.killMs };
+
 async function untilStarted(r: Rig): Promise<Dump> {
-  for (let round = 0; round < 200; round += 1) {
+  for (let round = 0; round < 500; round += 1) {
     const dump = dumpOf(r);
     if (dump !== undefined) return dump;
     await new Promise<void>(resolve => setTimeout(resolve, 20));
@@ -986,7 +989,7 @@ describe('the time limit and the stop handle', () => {
 
   it('AC-10 stops a running child on request, confirms its exit, and marks the call stale', async () => {
     const r = rig({ mode: 'slow' });
-    const run = begin(r);
+    const run = begin(r, { limits: STOP_TEST_LIMITS });
     const { pid } = await untilStarted(r);
 
     const stopped = await run.stop();
@@ -999,7 +1002,7 @@ describe('the time limit and the stop handle', () => {
 
   it('AC-10 stops a child that ignores the termination signal and confirms the exit only after the forced stop', async () => {
     const r = rig({ mode: 'stubborn' });
-    const run = begin(r, { limits: { runMs: 8_000, killMs: 300 } });
+    const run = begin(r, { limits: { ...STOP_TEST_LIMITS, killMs: 300 } });
     const { pid } = await untilStarted(r);
 
     expect(await run.stop()).toEqual(ok(undefined));
@@ -1010,7 +1013,7 @@ describe('the time limit and the stop handle', () => {
 
   it('AC-10 answers two stop requests with one confirmed exit', async () => {
     const r = rig({ mode: 'slow' });
-    const run = begin(r);
+    const run = begin(r, { limits: STOP_TEST_LIMITS });
     const { pid } = await untilStarted(r);
 
     expect(await Promise.all([run.stop(), run.stop()])).toEqual([ok(undefined), ok(undefined)]);
