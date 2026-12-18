@@ -1,12 +1,13 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CLI_COMMAND_NAME, ERROR_MESSAGES, NAMES } from '@internal/contract';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { CURATION_SUBCOMMANDS } from '../../curation/src/shell/cli.js';
 import { LIFECYCLE_COMMANDS } from '../src/commands/run.js';
+import { helpFor, USAGE_LINES } from '../src/usage.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
@@ -66,4 +67,63 @@ it('never prints the text of an unknown argument', () => {
   const run = cli(word);
   expect(run.stderr).toBe(unknown);
   expect(run.stderr).not.toContain(word);
+});
+
+const PUBLIC = [...LIFECYCLE_COMMANDS, 'recall', 'curation', 'mcp'];
+const usageOf = (command: string) => `Usage: ${CLI_COMMAND_NAME} ${command}`;
+
+it.each(PUBLIC.flatMap(command => [[command, '--help'], [command, '-h']]))('%s %s prints the help of the command and exits zero', (command, flag) => {
+  const run = cli(command, flag);
+  expect(run).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+  expect(run.stdout.startsWith(usageOf(command))).toBe(true);
+  expect(run.stdout).toContain(`Run "${CLI_COMMAND_NAME} --help" to see all commands.\n`);
+});
+
+it('runs no command for a help request: init --help writes no project', () => {
+  expect(cli('init', '--help').kind).toBe('clean');
+  expect(readdirSync(cwd)).toEqual([]);
+});
+
+it.each([
+  ['recall', 'search', '--help'], ['recall', 'show', '-h'], ['curation', 'status', '--help'], ['curation', 'promote', '-h'],
+])('%s %s %s prints the help of the command', (command, sub, flag) => {
+  const run = cli(command, sub, flag);
+  expect(run).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+  expect(run.stdout).toBe(cli(command, '--help').stdout);
+});
+
+it('lists every curation subcommand in the curation help', () => {
+  const line = cli('curation', '--help').stdout.split('\n').find(text => text.trim().startsWith('status,'));
+  expect(line?.trim().split(/,\s*/u).sort()).toEqual([...CURATION_SUBCOMMANDS].sort());
+});
+
+it('treats a help flag at another place as an argument of the command', () => {
+  // Recall refuses an option that it does not know. The refusal has no usage hint.
+  const refusal = `BAD_INPUT: ${ERROR_MESSAGES.BAD_INPUT}\n`;
+  expect(cli('recall', 'search', 'word', '--help')).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: refusal });
+  expect(cli('recall', 'bogus', '--help')).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: refusal });
+  expect(cli('bogus', '--help')).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: unknown });
+});
+
+describe('helpFor', () => {
+  it('gives the main usage only for a lone help flag', () => {
+    expect(helpFor(['--help'])).toBe(USAGE_LINES);
+    expect(helpFor(['-h'])).toBe(USAGE_LINES);
+    expect(helpFor(['--help', 'init'])).toBeUndefined();
+    expect(helpFor([])).toBeUndefined();
+  });
+
+  it('gives no help to the hook and the worker commands', () => {
+    for (const command of ['hook', NAMES.captureWorkerCommand, NAMES.curationWorkerCommand]) {
+      expect(helpFor([command, '--help'])).toBeUndefined();
+    }
+  });
+
+  it('gives no help for a subcommand that the command does not have, or for extra arguments', () => {
+    expect(helpFor(['init', 'search', '--help'])).toBeUndefined();
+    expect(helpFor(['forget', '--match', '--help'])).toBeUndefined();
+    expect(helpFor(['recall', 'search', '--help', 'x'])).toBeUndefined();
+    expect(helpFor(['toString', '--help'])).toBeUndefined();
+    expect(helpFor(['constructor', '--help'])).toBeUndefined();
+  });
 });

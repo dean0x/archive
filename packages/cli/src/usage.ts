@@ -26,7 +26,96 @@ export const USAGE_LINES: readonly string[] = Object.freeze([
   'Options:',
   '  -h, --help                Print this help.',
   '  --version                 Print the version.',
+  '',
+  `Run "${CLI_COMMAND_NAME} <command> --help" to see the help of one command.`,
 ]);
+
+/** The help of one command: the forms of the command, then the text. */
+function commandHelp(forms: readonly string[], text: readonly string[]): readonly string[] {
+  return Object.freeze([
+    ...forms.map((form, i) => `${i === 0 ? 'Usage:' : '      '} ${CLI_COMMAND_NAME} ${form}`),
+    '',
+    ...text,
+    '',
+    `Run "${CLI_COMMAND_NAME} --help" to see all commands.`,
+  ]);
+}
+
+/** The curation subcommands, in the order of the README. A test compares them with the curation package. */
+const CURATION_SUBS = Object.freeze(['status', 'show', 'pin', 'unpin', 'retire', 'accept', 'restore', 'promote', 'purge', 'doctor']);
+
+/** The help of each command for a person. The hook and the worker commands have none, so a help flag never changes them. */
+const COMMAND_HELP = Object.freeze({
+  init: commandHelp(['init'], [
+    `Set up the archive in this project. Write ${NAMES.dataDir}/ and the hook entries in .claude/settings.local.json.`,
+    'Register the MCP server and install curation.',
+    'Run it again at any time. A second run changes nothing.',
+  ]),
+  doctor: commandHelp(['doctor'], ['Report the state of the install and the capture.']),
+  uninstall: commandHelp(['uninstall [--purge]'], [
+    `Remove the hook entries and restore the old settings. Keep ${NAMES.dataDir}/.`,
+    '',
+    'Options:',
+    `  --purge       Also remove ${NAMES.dataDir}/.`,
+  ]),
+  recall: commandHelp([
+    'recall search <term>... [--limit N] [--since DATE] [--until DATE] [--kind KIND]...',
+    'recall show <citation> [--context N]',
+  ], [
+    'search finds past events. Every term must occur in the event. Use -- before a term that starts with a dash.',
+    'show prints one event of a session. A citation is <session id>#<seq>.',
+    '',
+    'Options:',
+    '  --limit N     Give at most N results, up to 8 (default 5).',
+    '  --since DATE  Give only events from DATE.',
+    '  --until DATE  Give only events up to DATE.',
+    '  --kind KIND   Give only events of this kind. Repeat it to give more kinds.',
+    '  --context N   Also show N events around the event, at most 20.',
+  ]),
+  forget: commandHelp(['forget <session id>...', 'forget --match <regex>'], [
+    'Forget 1 to 1,000 sessions. A later capture of a forgotten session writes nothing.',
+    'With --match, list the stored sessions and items whose text matches the regex. It prints ids only.',
+  ]),
+  redact: commandHelp(['redact --rerun'], ['Apply the current redaction rules again to every stored string.']),
+  reindex: commandHelp(['reindex'], ['Build a new search index from the record. The cursor and every session stay.']),
+  curation: commandHelp(['curation <sub> [<item>]'], [
+    'Run one curation command. <sub> is one of:',
+    `  ${CURATION_SUBS.join(', ')}`,
+    'status and doctor take no item. Each other subcommand takes one item id.',
+  ]),
+  mcp: commandHelp(['mcp'], [
+    'Start the MCP server on stdin and stdout. Claude Code runs this command. init registers it.',
+  ]),
+} satisfies Record<string, readonly string[]>);
+
+/** The subcommands that may come before a help flag, as in `recall search --help`. */
+const SUBCOMMANDS: Readonly<Partial<Record<keyof typeof COMMAND_HELP, readonly string[]>>> = Object.freeze({
+  recall: Object.freeze(['search', 'show']),
+  curation: CURATION_SUBS,
+});
+
+function isHelpFlag(arg: string | undefined): boolean {
+  return arg === '--help' || arg === '-h';
+}
+
+function isPublicCommand(command: string): command is keyof typeof COMMAND_HELP {
+  return Object.hasOwn(COMMAND_HELP, command);
+}
+
+/**
+ * The help that the arguments ask for, or undefined. The forms are `--help`, `<command> --help` and
+ * `<command> <sub> --help`, each with `-h` too. A help flag at any other place stays an argument of the command.
+ */
+export function helpFor(argv: readonly string[]): readonly string[] | undefined {
+  const [command, first, second, ...more] = argv;
+  if (command === undefined || more.length > 0) return undefined;
+  if (isHelpFlag(command)) return first === undefined ? USAGE_LINES : undefined;
+  if (!isPublicCommand(command)) return undefined;
+  const asked = second === undefined
+    ? isHelpFlag(first)
+    : isHelpFlag(second) && first !== undefined && (SUBCOMMANDS[command]?.includes(first) ?? false);
+  return asked ? COMMAND_HELP[command] : undefined;
+}
 
 /** The refusal of an unknown command. It never repeats the argument, like every other refusal of the CLI. */
 export const UNKNOWN_COMMAND_LINES: readonly string[] = Object.freeze([

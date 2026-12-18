@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `archive --help` prints the usage and the commands. `archive --version` prints the version.
+- `archive <command> --help` and `archive <command> <subcommand> --help` print the help of that command.
 
 ### Fixed
 

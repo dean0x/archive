@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { ERROR_MESSAGES, NAMES } from '@internal/contract';
-import { UNKNOWN_COMMAND_LINES, USAGE_LINES } from './usage.js';
+import { helpFor, UNKNOWN_COMMAND_LINES, USAGE_LINES } from './usage.js';
 
 /** The version of the published package. The build replaces this name with the version in package.json. */
 declare const __CLI_VERSION__: string;
@@ -20,7 +20,11 @@ function write(stream: NodeJS.WriteStream, lines: readonly string[]): void {
 }
 
 const [, , command, event, extra] = process.argv;
-if (command === 'init' || command === 'uninstall' || command === 'doctor' || command === 'forget' || command === 'redact' || command === 'reindex') {
+// A help request runs no command. The hook and the worker commands have no help, so their path does not change.
+const help = helpFor(process.argv.slice(2));
+if (help !== undefined) {
+  write(process.stdout, help);
+} else if (command === 'init' || command === 'uninstall' || command === 'doctor' || command === 'forget' || command === 'redact' || command === 'reindex') {
   // The lifecycle and maintenance commands run in a terminal. They print fixed text and ids, and set the exit code; they never throw.
   try {
     const { runLifecycleCommand } = await import('./commands/run.js');
@@ -99,8 +103,6 @@ if (command === 'init' || command === 'uninstall' || command === 'doctor' || com
     process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
     process.exitCode = 1;
   }
-} else if ((command === '--help' || command === '-h') && event === undefined) {
-  write(process.stdout, USAGE_LINES);
 } else if (command === '--version' && event === undefined) {
   write(process.stdout, [__CLI_VERSION__]);
 } else if (command === undefined) {
