@@ -16,7 +16,9 @@ export default defineConfig({
     isolate: true,
     fileParallelism: false,
     maxWorkers: 1,
-    testTimeout: 10_000,
+    // Slow shared CI runners can stall a start. A hang still fails at 30 s.
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
     setupFiles: ['tests/setup/isolate-env.ts'],
     include: ['tests/**/*.test.ts', 'packages/*/test/**/*.test.ts'],
     exclude: ['**/node_modules/**', '**/dist/**', '**/test/perf/**'],

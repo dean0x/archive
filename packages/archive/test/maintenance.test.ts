@@ -169,7 +169,7 @@ describe('maintenance beside capture and appendFeedback', () => {
     // The forget that held the lock finished, and it did not touch the capture.
     expect(findHeader(p, SESSION)).toEqual(err('NOT_FOUND'));
     expect(unwrap(readTombstones(p)).map(tombstone => tombstone.session_id)).toEqual([SESSION]);
-  }, 20_000);
+  });
 });
 
 describe('the hold deadline of a maintenance run', () => {

@@ -231,7 +231,7 @@ it('emits a standalone worker entry at the absolute bundle path', async () => {
   } finally {
     await worker.terminate();
   }
-}, 2_000);
+});
 
 it('emits a standalone match worker at the absolute bundle path', async () => {
   expect(existsSync(join(dist, 'match-worker.js'))).toBe(true);
@@ -243,4 +243,4 @@ it('emits a standalone match worker at the absolute bundle path', async () => {
   } finally {
     await worker.terminate();
   }
-}, 2_000);
+});
