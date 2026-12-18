@@ -8,7 +8,7 @@ import { NAMES, ok } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
-import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
+import { SPAWN_KILL_MS, spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { runInit } from '../src/commands/init.js';
 import { registry } from '../src/registry.js';
@@ -21,6 +21,13 @@ const HANG_LIMIT_MS = 20_000;
 // reports the hung command by its own check, before Vitest stops the test and the clean-up starts.
 const RACE_TIMEOUT_MS = 3 * HANG_LIMIT_MS;
 const KILL_WAIT_MS = 5_000;
+// A command that meets a busy lock waits 2 s for it before it refuses. On a slow runner it takes about 3.5 s in total,
+// so its kill limit adds one normal kill limit to that wait.
+const LOCK_RUN_KILL_MS = 2 * SPAWN_KILL_MS;
+// The LOCK_BUSY test runs one normal command and two lock commands, one after the other. The time limit covers each
+// command up to its kill, plus one normal kill limit for the setup and the snapshots. A hung command is then killed and
+// reported by its own check, before Vitest stops the test.
+const LOCK_BUSY_TIMEOUT_MS = SPAWN_KILL_MS + 2 * LOCK_RUN_KILL_MS + SPAWN_KILL_MS;
 const roots: string[] = [];
 const live = new Set<ChildProcess>();
 // The curation install needs a trusted `claude` file on the search path. The tests use the fake one.
@@ -74,8 +81,8 @@ function start(cwd: string, args: readonly string[], env: NodeJS.ProcessEnv = pr
   });
 }
 
-const run = (cwd: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env) => {
-  const verdict = spawnWithStdin(process.execPath, [...NODE_FLAGS, ...args], { input: '', cwd, env });
+const run = (cwd: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env, killAfterMs = SPAWN_KILL_MS) => {
+  const verdict = spawnWithStdin(process.execPath, [...NODE_FLAGS, ...args], { input: '', cwd, env, killAfterMs });
   if (verdict.kind === 'harness-error') throw verdict.error;
   return verdict;
 };
@@ -151,14 +158,14 @@ it('gives LOCK_BUSY to init and to purge when another process holds the install 
   const beforePurge = snapshot(initialized, skip);
   // The test holds the lock of each project in turn and runs the other command while it does.
   const init = lifecycle.withInstallLock(root, () => {
-    const verdict = run(root, ['init'], { ...process.env, TMPDIR: tmpA });
+    const verdict = run(root, ['init'], { ...process.env, TMPDIR: tmpA }, LOCK_RUN_KILL_MS);
     expect(verdict).toMatchObject({ kind: 'failed', status: 1, stdout: '' });
     expect(verdict.kind === 'failed' && verdict.stderr).toMatch(/^LOCK_BUSY: /u);
     return ok(undefined);
   });
   expect(init).toEqual(ok(undefined));
   const purge = lifecycle.withInstallLock(initialized, () => {
-    const verdict = run(initialized, ['uninstall', '--purge'], { ...process.env, TMPDIR: tmpB });
+    const verdict = run(initialized, ['uninstall', '--purge'], { ...process.env, TMPDIR: tmpB }, LOCK_RUN_KILL_MS);
     expect(verdict).toMatchObject({ kind: 'failed', status: 1, stdout: '' });
     expect(verdict.kind === 'failed' && verdict.stderr).toMatch(/^LOCK_BUSY: /u);
     return ok(undefined);
@@ -171,7 +178,7 @@ it('gives LOCK_BUSY to init and to purge when another process holds the install 
   // A command that gives LOCK_BUSY changes nothing else.
   expect(snapshot(root, skip)).toEqual(beforeInit);
   expect(snapshot(initialized, skip)).toEqual(beforePurge);
-});
+}, LOCK_BUSY_TIMEOUT_MS);
 
 it('never interleaves a purge and an init that start together: the project ends whole or purged', async () => {
   const root = fresh(false);

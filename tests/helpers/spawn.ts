@@ -20,6 +20,8 @@ export interface StdinRunOptions {
   readonly input: string;
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
+  /** The kill limit of this run. The default is SPAWN_KILL_MS. */
+  readonly killAfterMs?: number;
 }
 
 export function classifyStdinRun(outcome: SpawnOutcome): StdinRunVerdict {
@@ -30,13 +32,17 @@ export function classifyStdinRun(outcome: SpawnOutcome): StdinRunVerdict {
   return { kind, status, signal, stdout, stderr, stdinEpipe };
 }
 
+/** A child that runs longer than this is killed, so a hung command fails its test. */
+export const SPAWN_KILL_MS = 5_000;
+
 export function spawnWithStdin(file: string, args: readonly string[], options: StdinRunOptions): StdinRunVerdict {
+  const { killAfterMs = SPAWN_KILL_MS, ...spawnOptions } = options;
   const result = spawnSync(file, args, {
-    ...options,
+    ...spawnOptions,
     shell: false,
     encoding: 'utf8',
     stdio: ['pipe', 'pipe', 'pipe'],
-    timeout: 5_000,
+    timeout: killAfterMs,
     killSignal: 'SIGKILL',
     maxBuffer: 1_048_576,
   });
@@ -55,7 +61,7 @@ export interface ReadyChild {
 }
 
 export function spawnReadyChild(
-  file: string, args: readonly string[], readyLine: string, cwd: string, timeoutMs = 5_000,
+  file: string, args: readonly string[], readyLine: string, cwd: string, timeoutMs = SPAWN_KILL_MS,
 ): ReadyChild {
   const child = spawn(file, args, {
     cwd, shell: false, stdio: ['ignore', 'pipe', 'ignore'], timeout: timeoutMs, killSignal: 'SIGKILL',
