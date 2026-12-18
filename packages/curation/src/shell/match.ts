@@ -6,7 +6,7 @@ import type { ShellResult } from '../core/errors.js';
 import { parseMatchRequest } from '../core/purge.js';
 import type { MatchRequest } from '../core/purge.js';
 import { parseItemId } from '../core/schema.js';
-import { closeStore, deadlineIn, openStoreReadOnly, withTx } from './db.js';
+import { closeStore, deadlineIn, hasLeftoverJournal, openStoreReadOnly, withTx } from './db.js';
 import type { ReadTx, StoreDeadline } from './db.js';
 import type { ArchivePort } from './ports.js';
 import type { StagePort } from './ports.js';
@@ -27,8 +27,9 @@ export interface MatchResult {
 }
 
 // Under Vitest this module runs from its `.ts` source and Node strips the types of the worker file.
-// After the build both files are `.js`. The worker file has no import of a local module.
-const WORKER_FILE = import.meta.url.endsWith('.ts') ? './match-worker.ts' : './match-worker.js';
+// After the build both files are `.js`. The worker file has no import of a local module. Its name differs from the
+// archive match worker, because the cli bundle puts both workers in the folder of its chunks.
+const WORKER_FILE = import.meta.url.endsWith('.ts') ? './curation-match-worker.ts' : './curation-match-worker.js';
 const DEFAULT_WORKER = new URL(WORKER_FILE, import.meta.url);
 const WORKER_LIMITS = Object.freeze({ maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16, stackSizeMb: 4 });
 const PAGE_ROWS = 100;
@@ -105,6 +106,8 @@ const TABLES: readonly Table[] = Object.freeze([
     fields: ['title', 'line', 'body', 'why'], start: 0 },
   { sql: `SELECT item_id AS owner, id AS key, title, line, body, why, reason FROM graveyard
     WHERE id > ? ORDER BY id LIMIT ?`, fields: ['title', 'line', 'body', 'why', 'reason'], start: 0 },
+  { sql: 'SELECT item_id AS owner, id AS key, note FROM outbox WHERE id > ? ORDER BY id LIMIT ?',
+    fields: ['note'], start: 0 },
 ]);
 
 function addHits(hits: Set<string>, owners: readonly string[], indexes: readonly number[]): void {
@@ -168,19 +171,43 @@ function outcome(hits: ReadonlySet<string>, complete: boolean): Result<MatchResu
 }
 
 /**
- * Match a regex against the text of items, history versions, graveyard entries and guarded stage files,
- * under one deadline, and return item ids only. The regex runs in a bounded worker thread that is
+ * A project with no database can still hold stage text and a leftover `-journal` file. The stage scan runs.
+ * The scan is complete only when it reads all stage text and no `-journal` file is left. A stage text that
+ * matches is a hit, as on the path with a database, and does not change `complete`.
+ */
+function matchWithoutStore(
+  p: ProjectRef, request: MatchRequest, deadline: StoreDeadline, deps: MatchDeps,
+): Result<MatchResult> {
+  const hits = new Set<string>();
+  const journal = hasLeftoverJournal(p, { deadline, archive: deps.archive });
+  const worker = startWorker(deps.workerUrl ?? DEFAULT_WORKER, request);
+  if (!worker.ok) return outcome(hits, false);
+  try {
+    const staged = scanStages(deps.stages, p, worker.value, deadline, hits);
+    return outcome(hits, staged.ok && journal.ok && !journal.value);
+  } finally {
+    worker.value.close();
+  }
+}
+
+/**
+ * Match a regex against the text of items, history versions, graveyard entries, outbox notes and guarded
+ * stage files, under one deadline, and return item ids only. The regex runs in a bounded worker thread that is
  * terminated at the deadline. A bad regex, a bad deadline, a guard or store refusal, a worker error and an
  * expired deadline all return `complete: false` with the hits found so far: the caller reports not clean.
- * A project without a store holds no text and reports clean. The scan reads the database in one read
- * transaction, whether or not the identity is enabled, and never reads or changes a published skill.
+ * A project without a database still has its stage text scanned and its `-journal` file checked: the scan is
+ * complete only when it read all stage text and no `-journal` file is left. Matching stage text is a hit.
+ * The scan reads the database in one read transaction, whether or not the identity is enabled, and never
+ * reads or changes a published skill.
  */
 export function matchCopies(p: ProjectRef, regex: unknown, deadlineMs: unknown, deps: MatchDeps): Result<MatchResult> {
   const request = parseMatchRequest(regex, deadlineMs);
   if (!request.ok) return outcome(new Set(), false);
   const deadline = deadlineIn(request.value.budgetMs);
   const opened = openStoreReadOnly(p, { deadline, archive: deps.archive });
-  if (!opened.ok) return outcome(new Set(), opened.error.code === 'NOT_FOUND');
+  if (!opened.ok) {
+    return opened.error.code === 'NOT_FOUND' ? matchWithoutStore(p, request.value, deadline, deps) : outcome(new Set(), false);
+  }
   const store = opened.value;
   const hits = new Set<string>();
   try {

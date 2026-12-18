@@ -1,13 +1,17 @@
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it } from 'vitest';
 import * as index from '../src/index.js';
-import { formatPurge, formatShow, formatStatus } from '../src/core/report.js';
-import type { PurgeCommandReport, ShowReport } from '../src/core/report.js';
+import { formatMutation, formatPromote, formatPurge, formatShow, formatStatus } from '../src/core/report.js';
+import type { MutationReport, PromoteReport, PurgeCommandReport, ShowReport } from '../src/core/report.js';
 import type { ShellResult } from '../src/core/errors.js';
+import { INDEX_FILE, parseIndexFile } from '../src/core/hook-files.js';
+import { planPromotion } from '../src/core/promote.js';
+import type { Sha256, SkillPlan } from '../src/core/promote.js';
 import type { RuleItem } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemId, ItemType } from '../src/core/schema.js';
@@ -15,6 +19,7 @@ import { commands } from '../src/shell/commands.js';
 import type { CommandOptions } from '../src/shell/commands.js';
 import { closeStore, createStore } from '../src/shell/db.js';
 import type { Store } from '../src/shell/db.js';
+import { refreshIndexFile } from '../src/shell/index-file.js';
 import { purgeItems } from '../src/shell/purge-tx.js';
 import type { PurgeEnv } from '../src/shell/purge-tx.js';
 import { archive } from '../src/shell/ports.js';
@@ -51,7 +56,7 @@ function good<T>(result: ShellResult<T>): T {
 }
 
 function itemId(slug: string): ItemId {
-  return good(parseItemId(`${slug}-abc123`));
+  return good(parseItemId(`${slug}-abc123def456`));
 }
 
 function sid(index: number): SessionId {
@@ -128,7 +133,13 @@ describe('the status command', () => {
         put('promo', 'lesson', [1], { state: 'promoted' }),
       ],
       parked: [{ sessionId: sid(1), fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }],
+      // Two items that the last review changed (one of them twice), one user operation, and one older review.
+      ops: [
+        { op: 'review-patch', itemId: itemId('alpha') }, { op: 'review-supersede', itemId: itemId('alpha') },
+        { op: 'review-retire', itemId: itemId('dec') }, { op: 'retire', itemId: itemId('cand') },
+      ],
     });
+    commit(env, { nowMs: T0 + 1, ops: [{ op: 'review-patch', itemId: itemId('old') }] });
     raw(env, db => {
       db.prepare(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation,
         content_sha, created_ms) VALUES (?, 'my-skill', '1', '2', 1, 1, ?, ?)`).run(itemId('promo'), 'a'.repeat(64), T0);
@@ -158,8 +169,9 @@ describe('the status command', () => {
       sourcesGone: 1,
       promotedNotices: { total: 1, paths: ['.claude/skills/my-skill/SKILL.md'] },
       parkedBatches: { total: 1, recent: [{ sessionId: sid(1), fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: T0 + 5, due: true },
+      review: { lastReviewMs: T0 + 5, due: true, changedItems: { total: 2, ids: [itemId('alpha'), itemId('dec')] } },
     });
+    expect(formatStatus(report)).toContain(`items changed by the last review: 2 (${itemId('alpha')}, ${itemId('dec')})`);
   });
 
   it('reports a project without a store as not installed, in the data and not as an error', () => {
@@ -393,7 +405,7 @@ describe('the purge command', () => {
     expect(count(env, 'items')).toBe(2);
     expect(revisionOf(env)).toBeGreaterThan(revision);
     expect(rows(env, 'SELECT op, item_id, from_state, to_state FROM ops')).toEqual([
-      { op: 'purge', item_id: itemId('alpha'), from_state: 'active', to_state: null },
+      { op: 'purge', item_id: 'purged-79708ccaa8482274', from_state: 'active', to_state: null },
     ]);
     expect(JSON.stringify(rows(env, 'SELECT * FROM ops'))).not.toContain(MARKER);
   });
@@ -408,7 +420,7 @@ describe('the purge command', () => {
     expect(report.removed).toEqual({ items: 0, history: 0, graveyard: 1, notices: 0 });
     expect(count(env, 'graveyard')).toBe(0);
     expect(rows(env, `SELECT op, item_id, from_state, to_state FROM ops WHERE op = 'purge'`)).toEqual([
-      { op: 'purge', item_id: itemId('keep'), from_state: null, to_state: null },
+      { op: 'purge', item_id: 'purged-1c3ab5674942c1ae', from_state: null, to_state: null },
     ]);
     expect(JSON.stringify(rows(env, 'SELECT * FROM ops'))).not.toContain(MARKER);
   });
@@ -565,26 +577,475 @@ describe('the purge command', () => {
   });
 });
 
+// ---- item mutations ----
+
+type MutationName = 'pin' | 'unpin' | 'retire' | 'accept' | 'restore';
+
+function runMutation(env: Env, name: MutationName, id: string, over: CommandOptions = {}): ShellResult<MutationReport> {
+  const descriptor = commands[name];
+  const args = descriptor.parse([id]);
+  return args.ok ? descriptor.run(env.project, args.value, { ...options, ...over }) : args;
+}
+
+function itemRow(env: Env, slug: string): Record<string, unknown> | undefined {
+  return rows(env, `SELECT state, pinned, title, revision FROM items WHERE id = '${itemId(slug)}'`)[0];
+}
+
+function opRows(env: Env): readonly Record<string, unknown>[] {
+  return rows(env, 'SELECT op, item_id, from_state, to_state FROM ops ORDER BY id');
+}
+
+describe('the item mutation commands', () => {
+  const FROM_TO = { from: 'active', to: 'active' } as const;
+  // TP-112
+  it.each([
+    { name: 'pin', slug: 'alpha', arrange: {}, expected: { state: 'active', pinned: true }, ...FROM_TO },
+    { name: 'unpin', slug: 'alpha', arrange: { pinned: true }, expected: { state: 'active', pinned: false }, ...FROM_TO },
+    { name: 'retire', slug: 'alpha', arrange: {}, expected: { state: 'retired', pinned: false }, from: 'active', to: 'retired' },
+    {
+      name: 'accept', slug: 'alpha', arrange: { state: 'candidate', activeSinceMs: null }, expected: { state: 'active', pinned: false },
+      from: 'candidate', to: 'active',
+    },
+    { name: 'restore', slug: 'alpha', arrange: { state: 'retired' }, expected: { state: 'active', pinned: false }, from: 'retired', to: 'active' },
+  ] as const)('$name commits one transaction and one text-free operation row', ({ name, slug, arrange, expected, from, to }) => {
+    const env = setup();
+    commit(env, { items: [put(slug, 'lesson', [1], arrange as Partial<RuleItem>), put('other', 'lesson', [2])] });
+    const revision = revisionOf(env);
+
+    const report = good(runMutation(env, name, itemId(slug)));
+
+    expect(report).toEqual({ itemId: itemId(slug), mutation: name, ...expected, changed: true, revision: revision + 1 });
+    expect(itemRow(env, slug)).toMatchObject({ state: expected.state, pinned: expected.pinned ? 1 : 0 });
+    expect(revisionOf(env)).toBe(revision + 1);
+    expect(opRows(env)).toEqual([{ op: name, item_id: itemId(slug), from_state: from, to_state: to }]);
+    expect(itemRow(env, 'other')).toMatchObject({ state: 'active', pinned: 0 });
+    const printed = `${JSON.stringify(report)}\n${formatMutation(report)}\n${JSON.stringify(rows(env, 'SELECT * FROM ops'))}`;
+    expect(printed).not.toContain(MARKER);
+  });
+
+  it('changes nothing and records no operation when a pin already holds or an unpin has nothing to do', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1], { pinned: true }), put('beta', 'lesson', [2])] });
+    const revision = revisionOf(env);
+    const before = readFileSync(env.dbPath);
+
+    expect(good(runMutation(env, 'pin', itemId('alpha')))).toMatchObject({ changed: false, revision });
+    expect(good(runMutation(env, 'unpin', itemId('beta')))).toMatchObject({ changed: false, revision });
+
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+    expect(opRows(env)).toEqual([]);
+    expect(formatMutation(good(runMutation(env, 'pin', itemId('alpha'))))).toContain('no change');
+  });
+
+  // TP-113
+  it('restores the last history version of an item that a patch changed, and keeps the patched text as a version', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    const patched = { ...ruleItem('alpha', 'lesson', [1]).fields, title: `Patched ${MARKER}`, body: 'Patched body' };
+    commit(env, { nowMs: T0 + 20, items: [{ kind: 'put', item: { ...ruleItem('alpha', 'lesson', [1]), fields: patched } }] });
+    expect(itemRow(env, 'alpha')).toMatchObject({ title: `Patched ${MARKER}` });
+
+    const report = good(runMutation(env, 'restore', itemId('alpha')));
+
+    expect(report).toMatchObject({ mutation: 'restore', state: 'active', changed: true });
+    expect(itemRow(env, 'alpha')).toMatchObject({ title: `Title ${MARKER}`, state: 'active' });
+    expect(rows(env, `SELECT version, title FROM history WHERE item_id = '${itemId('alpha')}' ORDER BY version`))
+      .toEqual([{ version: 1, title: `Title ${MARKER}` }, { version: 2, title: `Patched ${MARKER}` }]);
+    expect(opRows(env)).toEqual([{ op: 'restore', item_id: itemId('alpha'), from_state: 'active', to_state: 'active' }]);
+  });
+
+  // TP-113
+  it('restores a buried item from its graveyard copy with its source links, and removes the copy', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'decision', [1, 2])] });
+    commit(env, { items: [{ kind: 'bury', itemId: itemId('alpha'), reason: 'superseded' }] });
+    expect(count(env, 'items')).toBe(0);
+    expect(count(env, 'graveyard')).toBe(1);
+
+    const report = good(runMutation(env, 'restore', itemId('alpha')));
+
+    expect(report).toMatchObject({ itemId: itemId('alpha'), mutation: 'restore', state: 'active', pinned: false, changed: true });
+    expect(itemRow(env, 'alpha')).toMatchObject({ state: 'active', title: `Title ${MARKER}` });
+    expect(rows(env, `SELECT session_id FROM item_sources WHERE item_id = '${itemId('alpha')}' ORDER BY session_id`))
+      .toEqual([{ session_id: sid(1) }, { session_id: sid(2) }]);
+    expect(count(env, 'graveyard')).toBe(0);
+    expect(count(env, 'graveyard_sources')).toBe(0);
+    expect(opRows(env)).toEqual([{ op: 'restore', item_id: itemId('alpha'), from_state: null, to_state: 'active' }]);
+  });
+
+  it('refuses a graveyard restore at the active cap, without eviction and without a change', () => {
+    const env = setup();
+    const full = Array.from({ length: 10 }, (_, index) => put(`fill-${String.fromCharCode(97 + index)}`, 'decision', [1]));
+    commit(env, { items: [put('alpha', 'decision', [1])] });
+    commit(env, { items: [{ kind: 'bury', itemId: itemId('alpha'), reason: 'superseded' }] });
+    commit(env, { items: full });
+    const before = readFileSync(env.dbPath);
+
+    expect(runMutation(env, 'restore', itemId('alpha'))).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
+
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+  });
+
+  // TP-114
+  it.each(['pin', 'unpin', 'retire', 'accept', 'restore'] as const)('%s refuses an unknown item id and changes nothing', name => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    const before = readFileSync(env.dbPath);
+
+    expect(runMutation(env, name, itemId('missing'))).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+  });
+
+  it.each([
+    { name: 'accept', arrange: {}, code: 'CURATION_TRANSITION' },
+    { name: 'restore', arrange: { state: 'promoted' }, code: 'CURATION_TRANSITION' },
+    { name: 'restore', arrange: {}, code: 'CURATION_TRANSITION' },
+    { name: 'pin', arrange: { state: 'retired' }, code: 'CURATION_TRANSITION' },
+    { name: 'retire', arrange: { state: 'promoted' }, code: 'CURATION_TRANSITION' },
+  ] as const)('$name refuses an item that the state does not allow ($code) and changes nothing', ({ name, arrange, code }) => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1], arrange as Partial<RuleItem>)] });
+    const before = readFileSync(env.dbPath);
+
+    expect(runMutation(env, name, itemId('alpha'))).toMatchObject({ ok: false, error: { code } });
+
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+  });
+
+  it('refuses a disabled identity and changes nothing', () => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    raw(env, db => { db.exec('UPDATE identity SET enabled = 0'); });
+    const before = readFileSync(env.dbPath);
+
+    expect(runMutation(env, 'pin', itemId('alpha'))).toMatchObject({ ok: false, error: { code: 'NOT_ACTIVE' } });
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+  });
+
+  it('refuses a malformed id, a wrong argument count and an absent store, and echoes no argument', () => {
+    const empty = createTestProject();
+    const malformed = commands.pin.parse([`Not An Id ${MARKER}`]);
+
+    expect(malformed).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(JSON.stringify(malformed)).not.toContain(MARKER);
+    for (const name of ['pin', 'unpin', 'retire', 'accept', 'restore'] as const) {
+      expect(commands[name].parse([])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+      expect(commands[name].parse([itemId('a'), itemId('b')])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    }
+    expect(runMutation({ ...setup(), project: empty.project }, 'pin', itemId('alpha'))).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+  });
+});
+
+// ---- promote ----
+
+const sha256: Sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function runPromote(env: Env, id: string, over: CommandOptions = {}): ShellResult<PromoteReport> {
+  const args = commands.promote.parse([id]);
+  return args.ok ? commands.promote.run(env.project, args.value, { ...options, ...over }) : args;
+}
+
+/** The skill that the item `alpha` gives: its folder and its intended bytes. */
+function skillOfAlpha(env: Env): { readonly folder: string; readonly file: string; readonly plan: SkillPlan } {
+  const plan = good(planPromotion({ state: 'active', fields: ruleItem('alpha', 'lesson', [1]).fields }, archive.scanSecrets, sha256));
+  const folder = join(env.root, '.claude', 'skills', plan.slug);
+  return { folder, file: join(folder, 'SKILL.md'), plan };
+}
+
+/** A promotion that stopped after its first lock hold: the folder exists, it is empty, and its intent is recorded. */
+function strandPromotion(env: Env): ReturnType<typeof skillOfAlpha> {
+  const skill = skillOfAlpha(env);
+  mkdirSync(skill.folder, { recursive: true, mode: 0o755 });
+  const folder = statSync(skill.folder, { bigint: true });
+  const revision = Number(rows(env, `SELECT revision FROM items WHERE id = '${itemId('alpha')}'`)[0]?.revision);
+  raw(env, db => {
+    db.prepare(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation,
+      content_sha, created_ms) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`)
+      .run(itemId('alpha'), skill.plan.slug, folder.dev.toString(), folder.ino.toString(), revision, skill.plan.sha256, T0);
+  });
+  return skill;
+}
+
+function intents(env: Env): readonly Record<string, unknown>[] {
+  return rows(env, 'SELECT item_id, slug FROM promotion_intents');
+}
+
+describe('the promote command', () => {
+  function promotable(): Env {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    return env;
+  }
+
+  it('prints the full skill, creates the file, commits promoted and records one operation row', () => {
+    const env = promotable();
+    const skill = skillOfAlpha(env);
+
+    const report = good(runPromote(env, itemId('alpha')));
+
+    expect(report).toEqual({
+      kind: 'promoted', itemId: itemId('alpha'), slug: skill.plan.slug, path: `.claude/skills/${skill.plan.slug}/SKILL.md`,
+      text: skill.plan.text,
+    });
+    expect(readFileSync(skill.file, 'utf8')).toBe(skill.plan.text);
+    expect(formatPromote(report)).toContain(skill.plan.text);
+    expect(itemRow(env, 'alpha')).toMatchObject({ state: 'promoted' });
+    expect(opRows(env)).toEqual([{ op: 'promote', item_id: itemId('alpha'), from_state: 'active', to_state: 'promoted' }]);
+    expect(JSON.stringify(rows(env, 'SELECT * FROM ops'))).not.toContain(MARKER);
+  });
+
+  it('first finishes a recorded promotion that stopped after the folder was made', () => {
+    const env = promotable();
+    const skill = strandPromotion(env);
+    const folder = statSync(skill.folder, { bigint: true });
+
+    const report = good(runPromote(env, itemId('alpha')));
+
+    expect(report).toMatchObject({ kind: 'promoted', slug: skill.plan.slug });
+    expect(readFileSync(skill.file, 'utf8')).toBe(skill.plan.text);
+    expect(statSync(skill.folder, { bigint: true }).ino).toBe(folder.ino);
+    expect(itemRow(env, 'alpha')).toMatchObject({ state: 'promoted' });
+  });
+
+  it('drops a recorded intent whose folder is gone, reports it, touches no file, and a later promote publishes', () => {
+    const env = promotable();
+    const skill = strandPromotion(env);
+    rmSync(skill.folder, { recursive: true });
+    const skills = join(env.root, '.claude', 'skills');
+
+    const report = good(runPromote(env, itemId('alpha')));
+
+    expect(report).toEqual({ kind: 'intent-dropped', itemId: itemId('alpha'), path: `.claude/skills/${skill.plan.slug}/SKILL.md` });
+    expect(formatPromote(report)).toContain('promote again');
+    expect(intents(env)).toEqual([]);
+    expect(readdirSync(skills)).toEqual([]);
+    expect(itemRow(env, 'alpha')).toMatchObject({ state: 'active' });
+    expect(opRows(env)).toEqual([]);
+
+    expect(good(runPromote(env, itemId('alpha')))).toMatchObject({ kind: 'promoted' });
+    expect(readFileSync(skill.file, 'utf8')).toBe(skill.plan.text);
+  });
+
+  it('drops the intent of an absent folder also when the item changed after the intent', () => {
+    const env = promotable();
+    const skill = strandPromotion(env);
+    rmSync(skill.folder, { recursive: true });
+    good(runMutation(env, 'pin', itemId('alpha')));
+
+    expect(good(runPromote(env, itemId('alpha')))).toMatchObject({ kind: 'intent-dropped' });
+    expect(intents(env)).toEqual([]);
+  });
+
+  it.each([
+    {
+      reason: 'foreign',
+      arrange: (skill: ReturnType<typeof skillOfAlpha>) => { writeFileSync(join(skill.folder, 'other.txt'), 'user file', { mode: 0o644 }); },
+    },
+    {
+      reason: 'identity',
+      arrange: (skill: ReturnType<typeof skillOfAlpha>) => {
+        renameSync(skill.folder, `${skill.folder}-moved`);
+        mkdirSync(skill.folder, { mode: 0o755 });
+      },
+    },
+  ] as const)('keeps a $reason conflict as a report, changes no file and no row', ({ reason, arrange }) => {
+    const env = promotable();
+    const skill = strandPromotion(env);
+    arrange(skill);
+    const before = readFileSync(env.dbPath);
+    const tree = readdirSync(join(env.root, '.claude', 'skills')).sort();
+
+    const report = good(runPromote(env, itemId('alpha')));
+
+    expect(report).toEqual({
+      kind: 'conflict', itemId: itemId('alpha'), reason, path: `.claude/skills/${skill.plan.slug}/SKILL.md`,
+    });
+    expect(formatPromote(report)).toContain(reason);
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+    expect(readdirSync(join(env.root, '.claude', 'skills')).sort()).toEqual(tree);
+    expect(intents(env)).toHaveLength(1);
+  });
+
+  it('keeps a stale conflict as a report while the recorded folder still exists', () => {
+    const env = promotable();
+    strandPromotion(env);
+    good(runMutation(env, 'pin', itemId('alpha')));
+
+    expect(good(runPromote(env, itemId('alpha')))).toMatchObject({ kind: 'conflict', reason: 'stale' });
+    expect(intents(env)).toHaveLength(1);
+  });
+
+  it('never drops the intent of a promoted item, whose skill notice needs its slug', () => {
+    const env = promotable();
+    const skill = skillOfAlpha(env);
+    good(runPromote(env, itemId('alpha')));
+    rmSync(skill.folder, { recursive: true });
+
+    expect(runPromote(env, itemId('alpha'))).toMatchObject({ ok: false, error: { code: 'CURATION_TRANSITION' } });
+    expect(intents(env)).toHaveLength(1);
+  });
+
+  it.each([
+    { title: 'an unknown item', slug: 'missing', arrange: () => undefined, code: 'NOT_FOUND' },
+    { title: 'an item that is not active', slug: 'cand', arrange: () => undefined, code: 'CURATION_TRANSITION' },
+    { title: 'a pending purge', slug: 'alpha', arrange: (env: Env) => pendingRow(env, TOKEN_A, 1, 0), code: 'CURATION_PURGE_PENDING' },
+    {
+      title: 'a disabled identity', slug: 'alpha', arrange: (env: Env) => raw(env, db => { db.exec('UPDATE identity SET enabled = 0'); }),
+      code: 'NOT_ACTIVE',
+    },
+  ])('refuses $title and changes nothing', ({ slug, arrange, code }) => {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1]), put('cand', 'lesson', [2], { state: 'candidate', activeSinceMs: null })] });
+    arrange(env);
+    const before = readFileSync(env.dbPath);
+
+    expect(runPromote(env, itemId(slug))).toMatchObject({ ok: false, error: { code } });
+
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+    expect(existsSync(join(env.root, '.claude'))).toBe(false);
+  });
+
+  it('refuses a malformed id and a wrong argument count, and echoes no argument', () => {
+    const malformed = commands.promote.parse([`Not An Id ${MARKER}`]);
+
+    expect(malformed).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(JSON.stringify(malformed)).not.toContain(MARKER);
+    expect(commands.promote.parse([])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+  });
+});
+
+// ---- the index file that the hook path loads ----
+
+const indexPath = (env: Env): string => join(env.curationDir, INDEX_FILE);
+
+/** The index text that the loader would inject, or undefined when no index file exists. */
+function indexText(env: Env): string | undefined {
+  return existsSync(indexPath(env)) ? good(parseIndexFile(readFileSync(indexPath(env)))).text : undefined;
+}
+
+const indexLines = (env: Env): readonly string[] => (indexText(env) ?? '').split('\n').slice(1);
+
+describe('the index file after a command', () => {
+  function seedIndex(): Env {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1]), put('beta', 'lesson', [2]), put('cand', 'lesson', [2], { state: 'candidate', activeSinceMs: null })] });
+    good(refreshIndexFile(env.store, { archive }, limit));
+    return env;
+  }
+
+  // TP-45
+  it('shows a pin on the next session start: the pinned item comes first', () => {
+    const env = seedIndex();
+    expect(indexLines(env)).toEqual(['lesson: Line alpha', 'lesson: Line beta']);
+
+    good(runMutation(env, 'pin', itemId('beta')));
+
+    expect(indexLines(env)).toEqual(['lesson: Line beta', 'lesson: Line alpha']);
+  });
+
+  // TP-45
+  it('shows a retire, an accept and a restore on the next session start', () => {
+    const env = seedIndex();
+
+    good(runMutation(env, 'retire', itemId('alpha')));
+    expect(indexLines(env)).toEqual(['lesson: Line beta']);
+    good(runMutation(env, 'accept', itemId('cand')));
+    expect(indexLines(env)).toEqual(expect.arrayContaining(['lesson: Line beta', 'lesson: Line cand']));
+    expect(indexLines(env)).toHaveLength(2);
+    good(runMutation(env, 'restore', itemId('alpha')));
+    expect(indexLines(env)).toHaveLength(3);
+  });
+
+  // TP-45
+  it('shows a purge on the next session start: the purged text and, for the last item, the file are gone', () => {
+    const env = seedIndex();
+
+    good(runPurge(env, itemId('alpha')));
+    expect(indexLines(env)).toEqual(['lesson: Line beta']);
+    expect(readFileSync(indexPath(env), 'utf8')).not.toContain('Line alpha');
+    good(runPurge(env, itemId('beta')));
+    expect(existsSync(indexPath(env))).toBe(false);
+  });
+
+  it('removes a promoted item from the index', () => {
+    const env = seedIndex();
+
+    expect(good(runPromote(env, itemId('alpha'))).kind).toBe('promoted');
+
+    expect(indexLines(env)).toEqual(['lesson: Line beta']);
+  });
+
+  it('brings the file in line also when the mutation finds nothing to change, so that a retry repairs it', () => {
+    const env = seedIndex();
+    good(runMutation(env, 'pin', itemId('alpha')));
+    rmSync(indexPath(env));
+
+    expect(good(runMutation(env, 'pin', itemId('alpha')))).toMatchObject({ changed: false });
+
+    expect(indexLines(env)).toEqual(['lesson: Line alpha', 'lesson: Line beta']);
+  });
+
+  it('writes the identity, the generation and the revision of the store into the file', () => {
+    const env = seedIndex();
+
+    good(runMutation(env, 'pin', itemId('alpha')));
+
+    expect(good(parseIndexFile(readFileSync(indexPath(env))))).toMatchObject({
+      project: env.project.projectId, generation: 1, revision: revisionOf(env),
+    });
+  });
+
+  it('fails the command, and leaves no stale index, when the file cannot be written after the commit', () => {
+    const env = seedIndex();
+    const refusing = { ...archive, guardPath: (p: Parameters<typeof archive.guardPath>[0], rel: string, mode: 'read' | 'write') =>
+      rel.endsWith('.tmp') ? err('UNTRUSTED_FILE') : archive.guardPath(p, rel, mode) };
+
+    const result = runMutation(env, 'pin', itemId('beta'), { archive: refusing });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+    expect(itemRow(env, 'beta')).toMatchObject({ pinned: 1 });
+    expect(existsSync(indexPath(env))).toBe(false);
+    expect(good(runMutation(env, 'pin', itemId('beta')))).toMatchObject({ changed: false });
+    expect(indexLines(env)).toEqual(['lesson: Line beta', 'lesson: Line alpha']);
+  });
+
+  it('removes the file when the purge of an item reports an open cleanup, because the item is gone', () => {
+    const env = seedIndex();
+    const failing = { ...options, stages: { cleanup: () => err('IO_ERROR' as const), readText: () => ok([]) } };
+
+    const result = commands.purge.run(env.project, good(commands.purge.parse([itemId('alpha')])), failing);
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_PURGE_INCOMPLETE' } });
+    expect(readFileSync(indexPath(env), 'utf8')).not.toContain('Line alpha');
+  });
+});
+
 // ---- the library surface ----
 
 describe('the package exports', () => {
-  it('exports the command descriptors and their report text as a library, and no purge participant', () => {
+  it('exports the light entry only: the hook handlers, the lifecycle slots and the two internal commands', () => {
     expect(Object.keys(index).sort()).toEqual([
-      'commands', 'createForgetParticipant', 'forgetParticipant', 'formatPurge', 'formatShow', 'formatStatus',
-      'purgeCommand', 'showCommand', 'statusCommand',
+      'doctor', 'forget', 'handlers', 'install', 'loadCuration', 'purge', 'runCurationCommand', 'runCurationWorker',
+      'uninstall',
     ]);
-    expect(Object.keys(index.commands).sort()).toEqual(['purge', 'show', 'status']);
-    for (const [name, descriptor] of Object.entries(index.commands)) {
+  });
+
+  it('holds the command descriptors in their own module, each with a name, a parse step and a run step', () => {
+    expect(Object.keys(commands).sort()).toEqual([
+      'accept', 'pin', 'promote', 'purge', 'restore', 'retire', 'show', 'status', 'unpin',
+    ]);
+    for (const [name, descriptor] of Object.entries(commands)) {
       expect(descriptor.name).toBe(name);
       expect(Object.keys(descriptor).sort()).toEqual(['name', 'parse', 'run']);
     }
   });
 
-  it('runs a descriptor through the package index with a boundary parse', () => {
+  it('runs a descriptor with a boundary parse', () => {
     const project = createTestProject();
-    const args = index.statusCommand.parse([]);
+    const args = commands.status.parse([]);
 
-    expect(args.ok && index.statusCommand.run(project.project, args.value, options)).toEqual(ok({ installed: false }));
-    expect(index.showCommand.parse(['not an id'])).toMatchObject({ ok: false });
+    expect(args.ok && commands.status.run(project.project, args.value, options)).toEqual(ok({ installed: false }));
+    expect(commands.show.parse(['not an id'])).toMatchObject({ ok: false });
   });
 });

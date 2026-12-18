@@ -1,13 +1,87 @@
-export type { ArchivePort } from './shell/ports.js';
-export { createForgetParticipant, forgetParticipant } from './shell/purge.js';
-export type { ChildControl, ForgetOptions } from './shell/purge.js';
-export type { StagePort, StageText } from './shell/ports.js';
-export { commands, purgeCommand, showCommand, statusCommand } from './shell/commands.js';
-export type {
-  CommandArchive, CommandDescriptor, CommandName, CommandOptions, ItemCommandArgs, NoArgs,
-} from './shell/commands.js';
-export { formatPurge, formatShow, formatStatus } from './core/report.js';
-export type {
-  CitationView, ForgetResume, InstalledStatus, ItemView, ParkedView, PendingForgets, PurgeCommandReport,
-  PurgeRemoved, ShowReport, SourceView, StatusReport,
-} from './core/report.js';
+import { homedir, tmpdir } from 'node:os';
+import { err, ok } from '@internal/contract';
+import type { Doctor, ForgetParticipant, Install, PurgeParticipant, Result, Uninstall } from '@internal/contract';
+import type { CliContext, CliResult } from './shell/cli.js';
+import { hookArchive } from './shell/hook-archive.js';
+import { createCurationHandlers } from './shell/hooks.js';
+import { createLauncher } from './shell/launch.js';
+import type { Lifecycle } from './shell/lifecycle.js';
+
+// The light entry of the package. The cli loads it on the hook path, so it loads no `node:sqlite`, no store and no
+// worker thread. Everything that needs them is a dynamic import, which only a command that needs it runs.
+
+/** The hook handlers, bound to the archive reads of the hook path and to the launcher of the detached worker. */
+export const handlers = createCurationHandlers({
+  archive: hookArchive,
+  launch: createLauncher({ entry: process.argv[1] }),
+  outside: [tmpdir(), homedir(), '/'],
+});
+
+let loaded: Lifecycle | undefined;
+
+/** Node prints this one notice when `node:sqlite` loads. It is no news to the user of a command. */
+function isSqliteNotice(warning: unknown, rest: readonly unknown[]): boolean {
+  return typeof warning === 'string' && warning.startsWith('SQLite ') && rest[0] === 'ExperimentalWarning';
+}
+
+/** Run an import that loads SQLite, with that one notice hidden. Every other warning goes through. */
+async function quietImport<T>(load: () => Promise<T>): Promise<T> {
+  const emit = process.emitWarning;
+  process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
+    if (!isSqliteNotice(warning, rest)) Reflect.apply(emit, process, [warning, ...rest]);
+  }) as typeof process.emitWarning;
+  try {
+    return await load();
+  } finally {
+    process.emitWarning = emit;
+  }
+}
+
+/**
+ * Load the lifecycle (the store, the install lock waits, the devflow switch). The contract types `install`,
+ * `uninstall`, `purge` and `forget` as synchronous, so a caller awaits this once before it calls them. A failed load
+ * is a result, never a throw.
+ */
+export async function loadCuration(): Promise<Result<void>> {
+  if (loaded !== undefined) return ok(undefined);
+  try {
+    ({ lifecycle: loaded } = await quietImport(() => import('./shell/lifecycle.js')));
+    return ok(undefined);
+  } catch {
+    return err('INTERNAL');
+  }
+}
+
+/** Run a step of the loaded lifecycle. A call before the load, or after a failed load, is `INTERNAL`. */
+const step = <T>(run: (lifecycle: Lifecycle) => Result<T>): Result<T> => (loaded === undefined ? err('INTERNAL') : run(loaded));
+
+export const install: Install = p => step(lifecycle => lifecycle.install(p));
+export const uninstall: Uninstall = p => step(lifecycle => lifecycle.uninstall(p));
+
+export const purge: PurgeParticipant = Object.freeze<PurgeParticipant>({
+  purge: p => step(lifecycle => lifecycle.purgeParticipant.purge(p)),
+});
+
+export const forget: ForgetParticipant = Object.freeze<ForgetParticipant>({
+  prepare: (p, sessionIds) => step(lifecycle => lifecycle.forgetParticipant.prepare(p, sessionIds)),
+  complete: (p, token, outcome) => step(lifecycle => lifecycle.forgetParticipant.complete(p, token, outcome)),
+  match: (p, regex, deadlineMs) => step(lifecycle => lifecycle.forgetParticipant.match(p, regex, deadlineMs)),
+});
+
+/** The doctor probes the store, so its code loads at the first call. */
+export const doctor: Doctor = async p => {
+  await loadCuration();
+  return loaded === undefined ? err('INTERNAL') : loaded.doctor(p);
+};
+
+/** `curation <sub> [args]`: `argv` holds the subcommand and its arguments. A failed load throws, and the bin prints `INTERNAL`. */
+export async function runCurationCommand(argv: readonly string[], context: CliContext): Promise<CliResult> {
+  const { runCommand } = await quietImport(() => import('./shell/cli.js'));
+  return runCommand(argv, context);
+}
+
+/** The internal worker command: a detached process with no terminal. It prints nothing. */
+export async function runCurationWorker(): Promise<void> {
+  const { runWorkerProcess } = await import('./shell/worker.js');
+  await runWorkerProcess();
+}

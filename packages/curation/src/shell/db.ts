@@ -23,12 +23,13 @@ export const STORE_FILE = 'curation.db';
 
 const PRIVATE_UMASK = 0o077;
 const MAX_BUSY_MS = 600_000;
-const STORE_DIR = join(NAMES.dataDir, NAMES.curationDir);
+/** The curation folder, relative to the project root. */
+export const STORE_DIR = join(NAMES.dataDir, NAMES.curationDir);
 const SIDECARS = [NAMES.walSuffix, NAMES.shmSuffix, NAMES.journalSuffix] as const;
 
 // STRICT tables with cheap CHECK limits. Retained history and graveyard copies own their source rows,
 // so deleting an item never removes the source links of a copy that still holds its text.
-const ID_CHECK = 'length(item_id) BETWEEN 8 AND 71';
+const ID_CHECK = 'length(item_id) BETWEEN 14 AND 77';
 const SESSION_CHECK = 'length(session_id) = 36';
 const TYPES = `('decision', 'pitfall', 'lesson')`;
 const STATES = `('candidate', 'active', 'deprecated', 'retired', 'promoted')`;
@@ -57,7 +58,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   value TEXT NOT NULL CHECK (length(value) <= 1024)
 ) STRICT, WITHOUT ROWID`,
   `CREATE TABLE items (
-  id TEXT PRIMARY KEY NOT NULL CHECK (length(id) BETWEEN 8 AND 71),
+  id TEXT PRIMARY KEY NOT NULL CHECK (length(id) BETWEEN 14 AND 77),
   type TEXT NOT NULL CHECK (type IN ${TYPES}),
   state TEXT NOT NULL CHECK (state IN ${STATES}),${FIELDS},
   pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
@@ -194,9 +195,17 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   created_ms INTEGER NOT NULL CHECK (created_ms >= 0),
   attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0)
 ) STRICT`,
+  // One row for each checkout whose devflow config the switch changed or is about to change. The row holds the
+  // device and inode of the checkout folder and of its .devflow folder. The config pair is the file that the next
+  // step expects: the prior file while the state is intent, the file that the switch wrote once it is applied.
+  // A finished restore deletes the row.
   `CREATE TABLE devflow_undo (
-  root TEXT PRIMARY KEY NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('intent', 'applied', 'restored')),
+  root TEXT PRIMARY KEY NOT NULL CHECK (length(root) BETWEEN 1 AND 4096),
+  state TEXT NOT NULL CHECK (state IN ('intent', 'applied')),
+  root_dev TEXT NOT NULL,
+  root_ino TEXT NOT NULL,
+  dir_dev TEXT NOT NULL,
+  dir_ino TEXT NOT NULL,
   config_dev TEXT,
   config_ino TEXT,
   config_created INTEGER NOT NULL DEFAULT 0 CHECK (config_created IN (0, 1)),
@@ -619,6 +628,15 @@ export function openStore(p: ProjectRef, options: StoreOptions): ShellResult<Sto
 /** Open an existing store on a read-only connection. The open creates and changes no file. */
 export function openStoreReadOnly(p: ProjectRef, options: StoreOptions): ShellResult<Store> {
   return openExisting(p, options, 'read');
+}
+
+/**
+ * Whether a `-journal` file is left next to an absent database. Such a file holds page content of a store
+ * that is gone. The check runs the same guards as an open and creates and changes no file.
+ */
+export function hasLeftoverJournal(p: ProjectRef, options: StoreOptions): ShellResult<boolean> {
+  const files = guardStore(p, options.archive ?? archive, 'read', options.deadline);
+  return files.ok ? ok(files.value.journal) : files;
 }
 
 export function closeStore(store: Store): Result<void> {

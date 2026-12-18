@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 22
+contract_version: 23
 status: ACTIVE (plan approved; PR 1 in review)
 owner: archive module
 readers: curation module
@@ -228,7 +228,8 @@ resolveCitation(p: ProjectRef, citation: string): Result<ArchiveEvent | { delete
 appendFeedback(p: ProjectRef, e: FeedbackInput): Promise<Result<{ id: string }>>        // async: the note goes through the runner (6)
 listDeletions(p: ProjectRef, opts: { afterCursor?: number; limit?: number }):
   Result<{ deletions: { session_id: string; deleted_at: string; reason: "forget" | "retention" }[]; cursor: number }>
-scanSecrets(text: string): Result<{ hits: { ruleId: string; start: number; end: number }[] }>   // pure (7.4)
+loadSecretScan(): Promise<Result<(text: string) => Result<{ hits: { ruleId: string; start: number; end: number }[] }>>>
+  // async load once; the scan that it gives is pure and synchronous (7.4)
 ```
 
 ### 5.1 Limits
@@ -325,8 +326,9 @@ Redaction runs before any write. Nothing unredacted reaches the `.archive/` fold
 - It rewrites each events file by a temp file and a rename under the lock, keeps every seq, rebuilds the index (7.5), and sets the header `redaction` and `redaction_floor` last. It is resumable per session by `redaction_floor`: a session whose floor is lower than the current version gets the whole pass again (the pass is idempotent).
 - Strings outside sessions (feedback `note`, `project.json` `remote`) have their own floor `strings_redaction_floor` in `state.json`, raised only after they are all rewritten. A rewrite of `feedback.jsonl` publishes only if `gen_feedback` did not change (5.4).
 
-### 7.4 `scanSecrets` for curation
-- Same rule set as 7.2, rules 1 to 6 and 8 (rule 7 needs a tool context), without the runner-only rules (7.1), because it runs synchronously. Curation items come from archive text that the full rule set already redacted, so `scanSecrets` is a second check.
+### 7.4 The secret scan for curation (`loadSecretScan`)
+- `loadSecretScan()` gives the synchronous scan. The function itself stays synchronous. The package index does not export the scan directly: the async load keeps the redaction rules off the hook path. A caller awaits it once, before its first scan. A failed load is `INTERNAL`.
+- Same rule set as 7.2, rules 1 to 6 and 8 (rule 7 needs a tool context), without the runner-only rules (7.1), because it runs synchronously. Curation items come from archive text that the full rule set already redacted, so the scan is a second check.
 - Input over 64 KB gives `INPUT_TOO_LARGE`. Callers treat any error as a hit (fail closed).
 - A hit gives only `ruleId`, `start` and `end`. The result never carries the matched value or a part of it.
 - Curation calls it on every item write, at render and at promotion. Curation keeps no copy of the rules.
@@ -382,6 +384,7 @@ Design rule: no manual user step except sign-in.
 - Each handler is isolated: its failure is logged (9.5) and never stops the other handler. Each handler has a time budget. A handler that has given no answer when its budget is spent gets `INTERNAL`, and the cli logs that. An `ok` result that comes first is kept and is not logged, also when it comes late from a handler that held the thread. The budget timer acts on a wait that is asynchronous, such as the write, the `fsync` and the rename of the work item (9.1b). A stall in a synchronous open, stat, mkdir, listing or spawn is limited only by the Claude Code hook timeout. An unref'd watchdog exits the process with code 0 when the budget of all handlers, plus one more budget, is spent.
 - The tag for a package is its handler name in the registry (`archive`, `curation`).
 - `packages/contract` holds the shared lifecycle types: `HookHandler` (input: event, parsed payload, `ProjectRef`, time budget; output: `Result<{ additionalContext?: string }>` or a Promise of it), and the signatures of `install`, `uninstall` and `doctor`. `doctor` returns a `Result` or a Promise of it. The cli joins the `additionalContext` of both packages (archive first) into one stdout write.
+- `HookPayload` (the parsed payload; `parseHookPayload` makes it) has the optional field `source`: `startup`, `resume`, `clear` or `compact`. The parser keeps it only on a `SessionStart` payload and omits it in every other case. It never refuses a payload for `source`. Curation loads its index for `startup`, `clear` and `compact`, and for no other value or an absent one. The archive does not store `source`: the work item and the work files have no such field.
 - **Participant slots** (also in `packages/contract`; the cli composes them, the packages never call each other):
   - `ForgetParticipant`: `prepare(p, sessionIds): Result<{ token }>`, `complete(p, token, outcome: { ok: boolean }): Result<void>`, `match(p, regex, deadlineMs): Result<{ hits: { itemId }[]; complete: boolean }>`.
   - `forget` order: the cli calls `prepare` of every participant, then the archive forget (7.5), then `complete` of every participant (a participant whose `prepare` returned `NOT_FOUND` is the exception, below). If the archive forget fails, the cli still calls `complete` with `ok: false`, so the participant keeps its block until a retry.
@@ -497,6 +500,11 @@ Plan lines 374 and 383 use the word "memory" in prose. Line 374 means the two se
 The change log keeps the earlier names in its released lines. They record old text. Do not change them.
 
 ## Change log
+- v23 (2026-12-17): from the curation activation. What changed:
+  - Added: `NAMES.curationWorkerCommand` (`curation-worker`) is the internal command of the detached curation worker, as `NAMES.captureWorkerCommand` is for the capture worker. The bin runs it with no output and always exits zero. The bin also routes `curation <sub>` to the curation package, which prints only contract error codes.
+  - Changed (5, 7.4): the package index no longer exports `scanSecrets`. `loadSecretScan()` gives the same synchronous scan after one dynamic import, so the redaction rules stay off the hook path. Curation, the only caller, awaits it once before its first scan.
+  - Unchanged in signature: `appendFeedback` now loads its writer at the first call, so the writer, the redaction runner and the lock also stay off the hook path.
+  - Added: the optional `source` of a `SessionStart` payload (`startup`, `resume`, `clear` or `compact`). The parser keeps only these values on `SessionStart` and omits the field in every other case; it never refuses a payload for it. The archive does not store it.
 - v22 (2026-12-17): from the fix of an index residue after a retention expiry. What changed:
   - Retention (7.5 step 3, 10): a retention expiry builds a new index generation from the record, as `forget` does. The in-place delete with `PRAGMA secure_delete=ON` is gone, because SQLite keeps old copies of moved rows in the free space of live pages, and no pragma clears them. Cost: one index build per expiry pass, outside the main lock, with the retry limit of 2.5.
   - If the new generation of an expiry pass fails, its rows stay in the current generation until the next worker start (5.4, 7.5) builds one. Recall hides them meanwhile (3).

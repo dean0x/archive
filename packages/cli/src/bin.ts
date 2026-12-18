@@ -74,6 +74,27 @@ if (command === 'init' || command === 'uninstall' || command === 'doctor' || com
     // A failed worker leaves its items in the queue for the next hook.
   }
   process.exit(0);
+} else if (command === NAMES.curationWorkerCommand && event === undefined) {
+  // The curation worker is a detached process with no terminal. It never prints and it always exits zero.
+  try {
+    const { runCurationWorker } = await import('@internal/curation');
+    await runCurationWorker();
+  } catch {
+    // A failed worker leaves its work for the next run.
+  }
+  process.exit(0);
+} else if (command === 'curation') {
+  // The curation commands run in a terminal, like the lifecycle commands: fixed text, an exit code, never a throw.
+  try {
+    const { runCurationCommand } = await import('@internal/curation');
+    const outcome = await runCurationCommand(process.argv.slice(3), { cwd: process.cwd() });
+    write(process.stdout, outcome.stdout);
+    write(process.stderr, outcome.stderr);
+    process.exitCode = outcome.exitCode;
+  } catch {
+    process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
+    process.exitCode = 1;
+  }
 } else {
   process.exitCode = 1;
 }

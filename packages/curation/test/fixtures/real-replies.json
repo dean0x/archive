@@ -1,0 +1,35 @@
+{
+  "source": "claude -p --output-format json, claude-haiku-5-5, probe Set A at b5cab3b, 2026-12-17. The model text of each failed case, unchanged.",
+  "replies": [
+    {
+      "case": "pitfall-mock-store-en",
+      "run": "extract",
+      "reply": "```json\n{\"deltas\":[{\"kind\":\"add\",\"citations\":[\"00000000-0000-4000-8000-000000000001#2\",\"00000000-0000-4000-8000-000000000001#3\",\"00000000-0000-4000-8000-000000000002#1\",\"00000000-0000-4000-8000-000000000002#2\"],\"type\":\"decision\",\"title\":\"Integration tests use the real database and store\",\"line\":\"Run integration tests against the real store or database, never a mock.\",\"body\":\"Do not mock the store or database in integration tests. Use the real one in every integration test. Mocks passed in past runs while the real run failed.\",\"why\":\"In two sessions a mock store or database passed while the real one failed, so the mock hid the fault. The user asked for the real store in all integration tests.\"}]}\n```"
+    },
+    {
+      "case": "pitfall-mock-store-en",
+      "run": "review",
+      "reply": "```json\n{\"deltas\":[{\"kind\":\"add\",\"citations\":[\"00000000-0000-4000-8000-000000000001#2\",\"00000000-0000-4000-8000-000000000001#3\",\"00000000-0000-4000-8000-000000000002#1\",\"00000000-0000-4000-8000-000000000002#2\"],\"type\":\"decision\",\"title\":\"Integration tests use the real store or database, not a mock\",\"line\":\"Project rule: integration tests run against the real store or database, never a mock.\",\"body\":\"Integration tests in this project use the real store or database. Two separate sessions found that a mock passed while the real run failed, because the mock hid the fault. Mocks remain acceptable outside integration tests.\",\"why\":\"The user reported in two sessions that mock stores and databases passed while real runs failed. The mocks hid real faults, so the user asked for the real store in all integration tests.\"}]}\n```"
+    },
+    {
+      "case": "lesson-small-commits-de",
+      "run": "extract",
+      "reply": "```json\n{\"deltas\":[{\"kind\":\"add\",\"type\":\"decision\",\"title\":\"Ein Commit pro Änderung\",\"line\":\"Änderungen in kleine Commits aufteilen, jeweils mit kurzer Begründung.\",\"body\":\"Der Nutzer möchte kleine, einzeln prüfbare Commits: eine Änderung pro Commit, und die Commit-Nachricht nennt den Grund der Änderung.\",\"why\":\"Große Commits sind schwer zu prüfen. Mit einem Commit pro Änderung lässt sich ein Fehler später im Verlauf wiederfinden.\",\"citations\":[\"00000000-0000-4000-8000-000000000001#1\",\"00000000-0000-4000-8000-000000000001#2\",\"00000000-0000-4000-8000-000000000002#1\"]}]}\n```"
+    },
+    {
+      "case": "decision-result-type-ja",
+      "run": "extract",
+      "reply": "```json\n{\"deltas\":[{\"kind\":\"add\",\"citations\":[\"00000000-0000-4000-8000-000000000001#1\",\"00000000-0000-4000-8000-000000000002#1\"],\"type\":\"decision\",\"title\":\"失敗は例外ではなく結果の型で返す\",\"line\":\"この項目では例外を投げず、失敗を結果の型で呼び出し元に返す。\",\"body\":\"ユーザーは例外を投げず、結果の型で失敗を返す方針を指定し、後の依頼でもこの方針を守るよう求めた。関数を直す場合も、戻り値を結果の型にそろえる。\",\"why\":\"ユーザーが明示した方針である。イベントには理由が記録されていない。\"},{\"kind\":\"add\",\"citations\":[\"00000000-0000-4000-8000-000000000002#2\"],\"type\":\"decision\",\"title\":\"入力は境界で検証し、内部では信頼する\",\"line\":\"外部からの入力は境界で検証し、内部の処理では検証済みとして扱う。\",\"body\":\"入力の検証は公開の入口や境界の部分で行う。内部の関数は、検証済みの値を受け取る前提で書く。\",\"why\":\"ユーザーが境界での検証と内部での信頼を指定した。イベントには理由が記録されていない。\"}]}\n```"
+    },
+    {
+      "case": "pitfall-timezone-es",
+      "run": "extract",
+      "reply": "```json\n{\"deltas\":[{\"kind\":\"add\",\"citations\":[\"00000000-0000-4000-8000-000000000001#2\",\"00000000-0000-4000-8000-000000000002#1\"],\"type\":\"decision\",\"title\":\"Guardar fechas en UTC y convertir solo al mostrarlas\",\"line\":\"Las fechas se guardan en UTC; la conversión a hora local se hace solo en la presentación.\",\"body\":\"Al guardar, usar siempre UTC. Convertir a la zona local únicamente al mostrar la fecha al usuario.\",\"why\":\"Un informe salió con un día de diferencia por un problema de zona horaria. El usuario pidió esta regla dos veces.\"}]}\n```"
+    },
+    {
+      "case": "lesson-reason-in-comments-zh",
+      "run": "extract",
+      "reply": "```json\n{\"deltas\":[{\"kind\":\"add\",\"citations\":[\"00000000-0000-4000-8000-000000000001#1\",\"00000000-0000-4000-8000-000000000002#1\"],\"type\":\"lesson\",\"title\":\"注释应写明原因，而不是复述代码做了什么\",\"line\":\"写注释时说明为什么这样做，不要只重复代码的行为。\",\"body\":\"用户在两次会话中要求：注释应解释代码为何这样写，例如函数为何需要重试；不要只描述代码做了什么。\",\"why\":\"用户两次指出只写了做什么的注释不合要求。读代码的人能看懂代码做什么，但看不出为何这样做。\"}]}\n```"
+    }
+  ]
+}

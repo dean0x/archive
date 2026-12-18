@@ -2,6 +2,7 @@ import { checkActiveProject, loadLifecycle, ownedHooks, settingsFile } from '@in
 import type { HookSpec } from '@internal/archive';
 import { ok } from '@internal/contract';
 import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
+import { loadRegistrations } from './load.js';
 import { failure, success } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
 
@@ -49,9 +50,10 @@ async function finishStoppedPurge(context: CommandContext, code: ErrorCode): Pro
 }
 
 /**
- * `uninstall` (contract 9.1, 7.5): restore the old settings and remove the entries of the modules, under the install
- * lock. It removes the hook commands that `init` recorded and the ones that this process would write. It stops with an
- * error, and changes nothing, when it cannot tell which hook entries it owns. With `--purge` it first checks that the
+ * `uninstall` (contract 9.1, 7.5): load each registered module, then restore the old settings and remove the entries of
+ * the modules, under the install lock. It removes the hook commands that `init` recorded and the ones that this
+ * process would write. It stops with an error, and changes nothing, when it cannot tell which hook entries it owns.
+ * With `--purge` it first checks that the
  * purge accepts the project folder and the git folder, and changes nothing when it refuses. Then it holds `maint.db`
  * and the main lock, asks every purge participant to remove its data while `project.json` still exists, and only then
  * undoes the modules and removes the data folder. A participant that fails stops the run with its code, and nothing
@@ -68,6 +70,8 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
   const project = checkActiveProject(context.cwd);
   if (!project.ok) return options.purge ? finishStoppedPurge(context, project.error.code) : failure(project.error.code);
   const p = project.value;
+  const modules = await loadRegistrations(context.registry);
+  if (!modules.ok) return failure(modules.error.code);
   const loaded = await loadLifecycle();
   if (!loaded.ok) return failure(loaded.error.code);
   const lifecycle = loaded.value;

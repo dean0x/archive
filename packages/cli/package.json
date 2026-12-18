@@ -14,7 +14,8 @@
   },
   "dependencies": {
     "@internal/archive": "0.0.0",
-    "@internal/contract": "0.0.0"
+    "@internal/contract": "0.0.0",
+    "@internal/curation": "0.0.0"
   },
   "devDependencies": {
     "esbuild": "0.28.2"

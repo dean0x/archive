@@ -4,7 +4,7 @@ import {
 } from './ids.js';
 import { err, ok } from './result.js';
 import type { Result } from './result.js';
-import { EVENT_KINDS, FEEDBACK_KINDS, HOOK_EVENTS, INSTALL_HOOKS_MAX } from './types.js';
+import { EVENT_KINDS, FEEDBACK_KINDS, HOOK_EVENTS, HOOK_SOURCES, INSTALL_HOOKS_MAX } from './types.js';
 import type {
   ArchiveConfig, ArchiveEvent, ArchiveState, BackfillProgress, CursorOptions, EventKind, FeedbackEvent, FeedbackInput,
   HookPayload, InstallHook, InstallState, ProjectFile, QueueItem, ReadEventsOptions, RecentSessionOptions, SearchParams,
@@ -162,6 +162,7 @@ const nullableCommit = nullable(fromGuard(isCommitSha));
 const nullableText = nullable(text);
 const eventKind = oneOf(...EVENT_KINDS);
 const hookEvent = oneOf(...HOOK_EVENTS);
+const hookSource = oneOf(...HOOK_SOURCES);
 
 export const parseProject = parseWith(shape<ProjectFile>({
   schema: oneOf(1), project_id: projectId, created_at: utc, remote: nullableText,
@@ -327,13 +328,15 @@ export const parseQueueItem = parseWith(shape<QueueItem>({
 export const parseWorkerPid = parseWith(shape<WorkerPid>({ pid: positive, started_at: utc }));
 
 export const parseHookPayload = parseWith<HookPayload>((input) => {
-  const data = record(input, ['hook_event_name', 'session_id', 'agent_id', 'cwd', 'transcript_path'], false);
+  const data = record(input, ['hook_event_name', 'session_id', 'agent_id', 'cwd', 'transcript_path', 'source'], false);
   if (data === undefined) return undefined;
   const eventName = hookEvent(data.hook_event_name);
   const session = sessionId(data.session_id);
   const agent = data.agent_id ?? null;
   const cwd = pathText(data.cwd);
   const transcript = pathText(data.transcript_path);
+  // Only a session start has a source. A value that is not one of the four is left out and never refuses the payload.
+  const source = eventName === 'SessionStart' ? hookSource(data.source) : undefined;
   if (eventName === undefined || session === undefined || (agent !== null && !isAgentId(agent)) ||
     (eventName === 'SubagentStop' && agent === null) || (Object.hasOwn(data, 'cwd') && cwd === undefined) ||
     (Object.hasOwn(data, 'transcript_path') && transcript === undefined)) return undefined;
@@ -341,6 +344,7 @@ export const parseHookPayload = parseWith<HookPayload>((input) => {
     hook_event_name: eventName, session_id: session, agent_id: agent,
     ...(cwd === undefined ? {} : { cwd }),
     ...(transcript === undefined ? {} : { transcript_path: transcript }),
+    ...(source === undefined ? {} : { source }),
   };
 });
 

@@ -25,8 +25,9 @@ export async function buildFixtureHook(): Promise<string> {
         // The fixture is one file run with SQLite off. The capture worker command is not part of what it tests, so the
         // import stays outside the file and nothing loads it.
         // The lifecycle and maintenance commands (init, uninstall, doctor, forget, redact, reindex), recall and the MCP
-        // server are outside this fixture for the same reason: they reach the index, which loads SQLite.
-        plugin.onResolve({ filter: /^\.\/(?:capture-worker|commands\/(?:run|recall|mcp))\.js$/ }, args => ({ path: args.path, external: true }));
+        // server are outside this fixture for the same reason: they reach the index, which loads SQLite. So are the
+        // curation command and the curation worker: they load the curation package, and with it SQLite.
+        plugin.onResolve({ filter: /^\.\/(?:capture-worker|commands\/(?:run|recall|mcp))\.js$|^@internal\/curation$/ }, args => ({ path: args.path, external: true }));
       },
     }],
   });

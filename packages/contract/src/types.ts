@@ -129,6 +129,10 @@ export const HOOK_EVENTS = Object.freeze([
 ] as const);
 export type HookEvent = (typeof HOOK_EVENTS)[number];
 
+/** The values of the `source` of a `SessionStart` payload. */
+export const HOOK_SOURCES = Object.freeze(['startup', 'resume', 'clear', 'compact'] as const);
+export type HookSource = (typeof HOOK_SOURCES)[number];
+
 /** A hook entry that `init` wrote: its event and its exact command string. */
 export interface InstallHook {
   readonly event: HookEvent;
@@ -166,6 +170,8 @@ export interface HookPayload {
   readonly agent_id: AgentId | null;
   readonly cwd?: string;
   readonly transcript_path?: string;
+  /** Present only on a `SessionStart` payload that names one of the four sources. */
+  readonly source?: HookSource;
 }
 
 export interface CursorOptions {

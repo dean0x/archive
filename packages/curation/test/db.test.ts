@@ -92,15 +92,15 @@ describe('createStore', () => {
       db.exec('PRAGMA foreign_keys = ON');
       const session = '00000000-0000-4000-8000-000000000001';
       db.exec(`INSERT INTO items (id, type, state, title, line, body, why, created_ms, updated_ms)
-        VALUES ('a-lesson-abc123', 'lesson', 'active', 't', 'l', 'b', 'w', 1, 1)`);
-      db.exec(`INSERT INTO item_sources (item_id, session_id, seq) VALUES ('a-lesson-abc123', '${session}', 1)`);
+        VALUES ('a-lesson-abc123def456', 'lesson', 'active', 't', 'l', 'b', 'w', 1, 1)`);
+      db.exec(`INSERT INTO item_sources (item_id, session_id, seq) VALUES ('a-lesson-abc123def456', '${session}', 1)`);
       db.exec(`INSERT INTO history (id, item_id, version, type, title, line, body, why, saved_ms)
-        VALUES (1, 'a-lesson-abc123', 1, 'lesson', 't', 'l', 'b', 'w', 1)`);
+        VALUES (1, 'a-lesson-abc123def456', 1, 'lesson', 't', 'l', 'b', 'w', 1)`);
       db.exec(`INSERT INTO history_sources (history_id, session_id, seq) VALUES (1, '${session}', 1)`);
       db.exec(`INSERT INTO graveyard (id, item_id, type, title, line, body, why, removed_ms)
-        VALUES (1, 'a-lesson-abc123', 'lesson', 't', 'l', 'b', 'w', 1)`);
+        VALUES (1, 'a-lesson-abc123def456', 'lesson', 't', 'l', 'b', 'w', 1)`);
       db.exec(`INSERT INTO graveyard_sources (graveyard_id, session_id, seq) VALUES (1, '${session}', 1)`);
-      db.exec(`DELETE FROM items WHERE id = 'a-lesson-abc123'`);
+      db.exec(`DELETE FROM items WHERE id = 'a-lesson-abc123def456'`);
       expect(db.prepare('SELECT count(*) AS n FROM item_sources').get()).toEqual({ n: 0 });
       expect(db.prepare('SELECT count(*) AS n FROM history_sources').get()).toEqual({ n: 1 });
       expect(db.prepare('SELECT count(*) AS n FROM graveyard_sources').get()).toEqual({ n: 1 });
@@ -657,7 +657,7 @@ describe('withTx', () => {
     const result = writeTx(store, tx => {
       tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
       tx.run(`INSERT INTO items (id, type, state, title, line, body, why, created_ms, updated_ms)
-        VALUES ('bad-item-abc123', 'nope', 'active', 't', 'l', 'b', 'w', 1, 1)`);
+        VALUES ('bad-item-abc123def456', 'nope', 'active', 't', 'l', 'b', 'w', 1, 1)`);
       return ok(undefined);
     });
 
@@ -673,7 +673,7 @@ describe('withTx', () => {
       tx.exec('PRAGMA defer_foreign_keys = ON');
       tx.run(`INSERT INTO config (key, value) VALUES ('a', '1')`);
       tx.run(`INSERT INTO item_sources (item_id, session_id, seq)
-        VALUES ('missing-item-abc123', '00000000-0000-4000-8000-000000000001', 1)`);
+        VALUES ('missing-item-abc123def456', '00000000-0000-4000-8000-000000000001', 1)`);
       return ok(undefined);
     });
 

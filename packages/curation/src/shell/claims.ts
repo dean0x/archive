@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { err, ok } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
+import { MAX_SLOTS_PER_DAY, MAX_SLOTS_PER_WINDOW, SLOT_DAY_MS, SPAWN_WINDOW_MS, within } from '../core/schedule.js';
 import { withTx } from './db.js';
 import type { Row, Store, StoreDeadline, WriteTx } from './db.js';
 import { damaged, int } from './rows.js';
@@ -12,10 +13,6 @@ import type { ClaimInfo, WriteGuard } from './store.js';
 export const HEARTBEAT_INTERVAL_MS = 30_000;
 /** A claim whose last heartbeat is this old, or older, belongs to a dead owner. */
 export const CLAIM_STALE_MS = 900_000;
-/** The spawn window, and the interval between two model runs. */
-export const SPAWN_WINDOW_MS = 1_800_000;
-export const SLOT_DAY_MS = 86_400_000;
-export const MAX_SLOTS_PER_DAY = 10;
 
 const TOKEN = /^[A-Za-z0-9_-]{16,64}$/;
 
@@ -87,14 +84,6 @@ export function mintToken(newToken: () => string): ShellResult<string> {
   return isToken(token) ? ok(token) : err('BAD_INPUT');
 }
 
-/**
- * Two times are close when they are less than a window apart in either direction. A time far in the
- * future shows a clock that moved back, so it never holds a limit shut for longer than one window.
- */
-function within(nowMs: number, thenMs: number, windowMs: number): boolean {
-  return Math.abs(nowMs - thenMs) < windowMs;
-}
-
 /** A claim of an older install generation was revoked, whatever its heartbeat says. */
 export function claimIsLive(claim: Pick<ClaimInfo, 'generation' | 'heartbeatMs'>, generation: number, nowMs: number): boolean {
   return claim.generation === generation && within(nowMs, claim.heartbeatMs, CLAIM_STALE_MS);
@@ -118,7 +107,7 @@ function reserveModelSlot(tx: WriteTx, token: string, nowMs: number): ShellResul
   const recent = countSlots(tx, nowMs, SPAWN_WINDOW_MS);
   const day = countSlots(tx, nowMs, SLOT_DAY_MS);
   if (recent === undefined || day === undefined) return damaged();
-  if (recent >= 1 || day >= MAX_SLOTS_PER_DAY) return curationErr('CURATION_SLOT_LIMIT');
+  if (recent >= MAX_SLOTS_PER_WINDOW || day >= MAX_SLOTS_PER_DAY) return curationErr('CURATION_SLOT_LIMIT');
   const row = tx.get(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'reserved') RETURNING id`, nowMs, token);
   const id = row === undefined ? undefined : int(row, 'id');
   return id === undefined ? damaged() : ok(id);

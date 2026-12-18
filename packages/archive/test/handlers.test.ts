@@ -121,6 +121,20 @@ describe('the capture handler', () => {
     expect(readFileSync(join(queueDir(), name ?? ''), 'utf8')).not.toMatch(/secret|some\/where/u);
   });
 
+  it('writes the same item for a SessionStart with a source as for one with no source', async () => {
+    const { handle } = handlerWith();
+    const written = async (over: Partial<HookPayload>): Promise<Record<string, unknown>> => {
+      unwrap(await handle('SessionStart', payload('SessionStart', over), p, 100));
+      const [name] = queued();
+      const { at: _at, ...fields } = item(name ?? '');
+      rmSync(join(queueDir(), name ?? ''));
+      return fields;
+    };
+    const withSource = await written({ source: 'startup' });
+    expect(Object.keys(withSource).sort()).toEqual(['agent_id', 'checkout', 'event', 'session_id', 'v']);
+    expect(withSource).toEqual(await written({}));
+  });
+
   it('keeps the subagent id of a SubagentStop and no id for the main agent', async () => {
     const { handle } = handlerWith();
     const agent = 'a1b2c3' as AgentId;

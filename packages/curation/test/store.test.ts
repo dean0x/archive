@@ -4,18 +4,19 @@ import { ok, parseSessionId } from '@internal/contract';
 import type { Citation, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ShellResult } from '../src/core/errors.js';
-import { applyUserAction } from '../src/core/rules.js';
+import { MAX_OPS_ROWS, MAX_SIGNAL_KEYS, applyUserAction } from '../src/core/rules.js';
 import type { ItemState, RuleItem } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemId, ItemType } from '../src/core/schema.js';
 import { closeStore, createStore, deadlineIn, openStore, withTx } from '../src/shell/db.js';
 import type { Store, StoreOptions } from '../src/shell/db.js';
 import {
-  applyUserMutation, commitPlan, readActiveIndex, readOutbox, readReviewState, readSnapshot, setReviewState,
-  verifyGuard,
+  MAX_SNAPSHOT_ITEMS, MAX_SNAPSHOT_SESSIONS, applyUserMutation, commitPlan, readActiveIndex, readOutbox, readReviewSources,
+  readReviewState, readSnapshot, setReviewState, verifyGuard,
 } from '../src/shell/store.js';
+import { SLOT_DAY_MS, SPAWN_WINDOW_MS } from '../src/core/schedule.js';
 import {
-  CLAIM_STALE_MS, SLOT_DAY_MS, SPAWN_WINDOW_MS, advanceSpawnStamp, claimStore, freeSlot, heartbeatClaim, markSlotUsed,
+  CLAIM_STALE_MS, advanceSpawnStamp, claimStore, freeSlot, heartbeatClaim, markSlotUsed,
   randomToken, readSpawnGate, releaseClaim,
 } from '../src/shell/claims.js';
 import type { ClaimRequest } from '../src/shell/claims.js';
@@ -47,7 +48,7 @@ function good<T>(result: ShellResult<T>): T {
 }
 
 function itemId(slug: string): ItemId {
-  return good(parseItemId(`${slug}-abc123`));
+  return good(parseItemId(`${slug}-abc123def456`));
 }
 
 function sid(index: number): SessionId {
@@ -144,7 +145,7 @@ describe('readSnapshot', () => {
     const snapshot = good(readSnapshot(env.store, { deadline: limit }));
 
     expect(snapshot.counts).toEqual({ active: { decision: 1, pitfall: 1, lesson: 0 }, candidates: 1 });
-    expect(snapshot.items.map(item => item.id).sort()).toEqual(['dec-a-abc123', 'les-a-abc123', 'les-b-abc123', 'pit-a-abc123']);
+    expect(snapshot.items.map(item => item.id).sort()).toEqual(['dec-a-abc123def456', 'les-a-abc123def456', 'les-b-abc123def456', 'pit-a-abc123def456']);
     const decision = snapshot.items.find(item => item.id === itemId('dec-a'));
     expect(decision).toEqual({
       id: itemId('dec-a'), state: 'active', pinned: false, createdAtMs: T0, activeSinceMs: T0 - 5,
@@ -200,7 +201,7 @@ describe('readSnapshot', () => {
       db.exec(`INSERT INTO claims (id, token, generation, pid, claimed_ms, heartbeat_ms, revision)
         VALUES (1, 'claim-token-0123456789', 1, 4242, 21, 22, 0)`);
     });
-    const snapshot = good(readSnapshot(env.store, { deadline: limit }));
+    const snapshot = good(readSnapshot(env.store, { deadline: limit, sessions: [sid(1)] }));
 
     expect([...snapshot.cursors]).toEqual([['delivered', 40], ['published', 41]]);
     expect(snapshot.header).toEqual({ position: 7, upper: 9 });
@@ -211,6 +212,53 @@ describe('readSnapshot', () => {
     });
     expect(snapshot.claim).toEqual({ generation: 1, pid: 4242, claimedMs: 21, heartbeatMs: 22 });
     expect(JSON.stringify(snapshot)).not.toContain('claim-token');
+  });
+
+  describe('with more sessions than the snapshot cap', () => {
+    function scanSessions(env: Env, count: number): void {
+      raw(env, db => {
+        const insert = db.prepare(`INSERT INTO session_scan (session_id, scan_seq, deliver_seq, user_events, updated_ms)
+          VALUES (?, ?, ?, ?, ?)`);
+        db.exec('BEGIN');
+        for (let n = 1; n <= count; n++) insert.run(sid(n), n, n, 1, T0 + n);
+        db.exec('COMMIT');
+      });
+    }
+
+    it('still reads, and carries the positions of the named sessions only', () => {
+      const env = setup();
+      scanSessions(env, MAX_SNAPSHOT_SESSIONS + 1);
+
+      const snapshot = good(readSnapshot(env.store, {
+        deadline: limit, sessions: [sid(MAX_SNAPSHOT_SESSIONS + 1), sid(7), sid(7), sid(MAX_SNAPSHOT_SESSIONS + 2)],
+      }));
+
+      expect(snapshot.sessions).toEqual([
+        { sessionId: sid(7), scanSeq: 7, deliverSeq: 7, userEvents: 1, updatedAtMs: T0 + 7 },
+        { sessionId: sid(MAX_SNAPSHOT_SESSIONS + 1), scanSeq: MAX_SNAPSHOT_SESSIONS + 1,
+          deliverSeq: MAX_SNAPSHOT_SESSIONS + 1, userEvents: 1, updatedAtMs: T0 + MAX_SNAPSHOT_SESSIONS + 1 },
+      ]);
+      expect(good(readSnapshot(env.store, { deadline: limit })).sessions).toEqual([]);
+    });
+
+    it('changes no stored position when it reads', () => {
+      const env = setup();
+      scanSessions(env, MAX_SNAPSHOT_SESSIONS + 1);
+      const before = dump(env);
+
+      good(readSnapshot(env.store, { deadline: limit, sessions: [sid(1), sid(2)] }));
+
+      expect(dump(env)).toBe(before);
+    });
+
+    it('refuses a request for more sessions than the cap, and truncates nothing', () => {
+      const env = setup();
+      const many = Array.from({ length: MAX_SNAPSHOT_SESSIONS + 1 }, (_unused, n) => sid(n + 1));
+
+      expect(readSnapshot(env.store, { deadline: limit, sessions: many })).toMatchObject({
+        ok: false, error: { code: 'CURATION_LIMIT' },
+      });
+    });
   });
 
   it('reports a pending purge', () => {
@@ -414,7 +462,7 @@ describe('commitPlan', () => {
 
     expect(receipt).toEqual({ revision: 1, changed: true });
     expect(revision(env)).toBe(1);
-    const snapshot = good(readSnapshot(env.store, { deadline: limit }));
+    const snapshot = good(readSnapshot(env.store, { deadline: limit, sessions: [sid(SESSION_A)] }));
     expect(snapshot.items.map(item => item.id)).toEqual([itemId('les-a'), itemId('les-n')]);
     const patched = snapshot.items[0];
     expect(patched?.fields.title).toBe('Changed title');
@@ -675,6 +723,63 @@ describe('history and graveyard (TP-9)', () => {
     expect(rows(env, 'SELECT count(*) AS n FROM graveyard_sources')).toEqual([{ n: 200 }]);
   });
 
+  describe('when the graveyard prune removes the oldest copy', () => {
+    const slug = (n: number) => `les-${String(n).padStart(3, '0')}`;
+    const range = (from: number, to: number) => Array.from({ length: to - from }, (_unused, n) => from + n);
+    const bury = (n: number) => ({ kind: 'bury', itemId: itemId(slug(n)), reason: 'old' }) as const;
+    const retired = (n: number, title = `Title ${slug(n)}`) => put(slug(n), { state: 'retired', fields: fieldsOf(slug(n), title) });
+    const historyOf = (env: Env, n: number) => rows(env, `SELECT count(*) AS n FROM history WHERE item_id = '${itemId(slug(n))}'`);
+    const copiesOf = (env: Env, n: number) => rows(env, `SELECT count(*) AS n FROM graveyard WHERE item_id = '${itemId(slug(n))}'`);
+
+    /** Item 0 gets one history version. */
+    function withHistory(env: Env): void {
+      good(commit(env, { items: [retired(0)] }));
+      good(commit(env, { items: [retired(0, 'Newer title')] }));
+    }
+
+    it('deletes the history of the item, with its source links, when that was its last graveyard copy', () => {
+      const env = setup();
+      good(commit(env, { items: range(0, 201).map(n => retired(n)) }));
+      good(commit(env, { items: [retired(0, 'Newer title'), retired(1, 'Newer title')] }));
+
+      good(commit(env, { items: range(0, 201).map(bury) }));
+
+      expect(copiesOf(env, 0)).toEqual([{ n: 0 }]);
+      expect(historyOf(env, 0)).toEqual([{ n: 0 }]);
+      expect(historyOf(env, 1)).toEqual([{ n: 1 }]);
+      expect(rows(env, 'SELECT count(*) AS n FROM history_sources')).toEqual([{ n: 1 }]);
+    });
+
+    it('keeps the history of an item that still has a newer graveyard copy', () => {
+      const env = setup();
+      withHistory(env);
+      good(commit(env, { items: [bury(0)] }));
+      good(commit(env, { items: [retired(0, 'Back again')] }));
+      good(commit(env, { items: [bury(0)] }));
+      good(commit(env, { items: range(1, 200).map(n => retired(n)) }));
+
+      good(commit(env, { items: range(1, 200).map(bury) }));
+
+      expect(rows(env, 'SELECT count(*) AS n FROM graveyard')).toEqual([{ n: 200 }]);
+      expect(copiesOf(env, 0)).toEqual([{ n: 1 }]);
+      expect(historyOf(env, 0)).toEqual([{ n: 1 }]);
+    });
+
+    it('keeps the history of an item that a live row holds under the same id', () => {
+      const env = setup();
+      withHistory(env);
+      good(commit(env, { items: [bury(0)] }));
+      good(commit(env, { items: [retired(0, 'Back again')] }));
+      good(commit(env, { items: range(1, 201).map(n => retired(n)) }));
+
+      good(commit(env, { items: range(1, 201).map(bury) }));
+
+      expect(rows(env, 'SELECT count(*) AS n FROM graveyard')).toEqual([{ n: 200 }]);
+      expect(copiesOf(env, 0)).toEqual([{ n: 0 }]);
+      expect(historyOf(env, 0)).toEqual([{ n: 1 }]);
+    });
+  });
+
   it.each([
     ['a pinned item', { state: 'active', pinned: true } as const, 'CURATION_PINNED'],
     ['a promoted item', { state: 'promoted' } as const, 'CURATION_TRANSITION'],
@@ -788,6 +893,57 @@ describe('signals and the outbox', () => {
     expect(commit(env, { outbox: { acknowledge: many } })).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
     expect(commit(env, { outbox: { attempted: many } })).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
   });
+
+  describe('at the signal key cap', () => {
+    /** Keys of item `les-a` for sessions 1 to `count`. All are older than the commit time, and a smaller number is older. */
+    function fillKeys(env: Env, count: number): void {
+      raw(env, db => {
+        const insert = db.prepare(`INSERT INTO signal_keys (item_id, session_id, kind, created_ms)
+          VALUES (?, ?, 'item_applied', ?)`);
+        db.exec('BEGIN');
+        for (let n = 1; n <= count; n++) insert.run(itemId('les-a'), sid(n), T0 + n - count - 1);
+        db.exec('COMMIT');
+      });
+    }
+    const keySessions = (env: Env) => rows(env, 'SELECT session_id FROM signal_keys').map(row => row.session_id);
+
+    it('removes the oldest keys by creation time and keeps the key of the new signal', () => {
+      const env = withItem();
+      fillKeys(env, MAX_SIGNAL_KEYS);
+      const sent = [applied({ sessionId: sid(MAX_SIGNAL_KEYS + 1) }), applied({ sessionId: sid(MAX_SIGNAL_KEYS + 2) })];
+
+      good(commit(env, { signals: sent }));
+
+      const kept = keySessions(env);
+      expect(kept).toHaveLength(MAX_SIGNAL_KEYS);
+      expect(kept).not.toContain(sid(1));
+      expect(kept).not.toContain(sid(2));
+      expect(kept).toContain(sid(3));
+      expect(kept).toContain(sid(MAX_SIGNAL_KEYS + 1));
+      expect(kept).toContain(sid(MAX_SIGNAL_KEYS + 2));
+    });
+
+    it('removes nothing while the table is under the cap', () => {
+      const env = withItem();
+      fillKeys(env, MAX_SIGNAL_KEYS - 1);
+
+      good(commit(env, { signals: [applied({ sessionId: sid(MAX_SIGNAL_KEYS + 1) })] }));
+
+      expect(keySessions(env)).toHaveLength(MAX_SIGNAL_KEYS);
+      expect(keySessions(env)).toContain(sid(1));
+    });
+
+    it('queues the same signal again only after its key left the newest keys', () => {
+      const env = withItem();
+      fillKeys(env, MAX_SIGNAL_KEYS);
+      good(commit(env, { signals: [applied({ sessionId: sid(MAX_SIGNAL_KEYS + 1) })] }));
+      expect(rows(env, 'SELECT count(*) AS n FROM outbox')).toEqual([{ n: 1 }]);
+
+      good(commit(env, { signals: [applied({ sessionId: sid(1) })] }));
+
+      expect(rows(env, 'SELECT count(*) AS n FROM outbox')).toEqual([{ n: 2 }]);
+    });
+  });
 });
 
 describe('operation records (TP-10)', () => {
@@ -821,6 +977,45 @@ describe('operation records (TP-10)', () => {
 
     expect(commit(env, { items: [put('les-a')], ops: [{ op }] })).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
     expect(dump(env)).toBe(before);
+  });
+
+  describe('at the row cap', () => {
+    function fillOps(env: Env, count: number): void {
+      raw(env, db => {
+        const insert = db.prepare(`INSERT INTO ops (at_ms, op, item_id, revision) VALUES (?, 'curate', ?, 0)`);
+        db.exec('BEGIN');
+        for (let n = 1; n <= count; n++) insert.run(T0 + n, itemId('les-a'));
+        db.exec('COMMIT');
+      });
+    }
+
+    it('keeps the newest rows only: each op write removes the oldest rows by id', () => {
+      const env = setup();
+      fillOps(env, MAX_OPS_ROWS);
+
+      good(commit(env, { ops: [{ op: 'curate' }, { op: 'curate' }, { op: 'curate' }] }));
+
+      expect(rows(env, 'SELECT count(*) AS n, min(id) AS oldest, max(id) AS newest FROM ops'))
+        .toEqual([{ n: MAX_OPS_ROWS, oldest: 4, newest: MAX_OPS_ROWS + 3 }]);
+    });
+
+    it('removes nothing while the table is under the cap', () => {
+      const env = setup();
+      fillOps(env, MAX_OPS_ROWS - 1);
+
+      good(commit(env, { ops: [{ op: 'curate' }] }));
+
+      expect(rows(env, 'SELECT count(*) AS n, min(id) AS oldest FROM ops')).toEqual([{ n: MAX_OPS_ROWS, oldest: 1 }]);
+    });
+
+    it('shrinks a table that is above the cap back to the cap in one write', () => {
+      const env = setup();
+      fillOps(env, MAX_OPS_ROWS + 50);
+
+      good(commit(env, { ops: [{ op: 'curate' }] }));
+
+      expect(rows(env, 'SELECT count(*) AS n, min(id) AS oldest FROM ops')).toEqual([{ n: MAX_OPS_ROWS, oldest: 52 }]);
+    });
   });
 });
 
@@ -981,6 +1176,15 @@ describe('applyUserMutation', () => {
     expect(dump(env)).toBe(before);
   });
 
+  it('refuses a promotion at this entry, because only the promotion steps create the skill folder', () => {
+    const env = setup();
+    seed(env, [{ slug: 'les-a', state: 'active', sources: [[SESSION_A, false]] }]);
+    const before = dump(env);
+
+    expect(run(env, 'promote')).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    expect(dump(env)).toBe(before);
+  });
+
   it('refuses an accept at the active cap without eviction', () => {
     const env = setup();
     seed(env, [
@@ -1034,6 +1238,36 @@ describe('review state (amendment L-1)', () => {
       .toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
     expect(good(readReviewState(env.store, limit))).toEqual({ lastReviewMs: null, reviewDue: false });
     expect(revision(env)).toBe(0);
+  });
+});
+
+describe('review sources (AC-19)', () => {
+  it('reads at most the asked count of links for each item, live links first and then the highest event numbers', () => {
+    const env = setup();
+    seed(env, [{ slug: 'alpha' }, { slug: 'beta' }, { slug: 'empty' }]);
+    raw(env, db => {
+      const insert = db.prepare('INSERT INTO item_sources (item_id, session_id, seq, gone) VALUES (?, ?, ?, ?)');
+      insert.run(itemId('alpha'), sid(1), 50, 1);
+      insert.run(itemId('alpha'), sid(2), 3, 0);
+      insert.run(itemId('alpha'), sid(3), 9, 0);
+      insert.run(itemId('alpha'), sid(4), 9, 0);
+      insert.run(itemId('beta'), sid(1), 2, 1);
+    });
+
+    const found = good(readReviewSources(env.store, [itemId('alpha'), itemId('beta'), itemId('empty')], 2, limit));
+
+    expect(found.get(itemId('alpha'))).toEqual([
+      { sessionId: sid(4), seq: 9, gone: false }, { sessionId: sid(3), seq: 9, gone: false },
+    ]);
+    expect(found.get(itemId('beta'))).toEqual([{ sessionId: sid(1), seq: 2, gone: true }]);
+    expect(found.get(itemId('empty'))).toEqual([]);
+  });
+
+  it('refuses more items than a snapshot holds', () => {
+    const env = setup();
+    const many = Array.from({ length: MAX_SNAPSHOT_ITEMS + 1 }, (_, index) => itemId(`item${index}`));
+
+    expect(readReviewSources(env.store, many, 2, limit)).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
   });
 });
 

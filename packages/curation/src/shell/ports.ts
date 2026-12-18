@@ -1,15 +1,18 @@
-import { ok } from '@internal/contract';
+import { err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import type { ShellResult } from '../core/errors.js';
 import {
   appendFeedback, checkActiveProject, checkClaudeDir, currentCursor, guardPath, listDeletions,
-  listRecentSessions, listSessions, readAnchorSibling, readEvents, removeAnchorSibling,
-  resolveCitation, scanSecrets, writeAnchorSibling,
+  listRecentSessions, listSessions, loadSecretScan, readAnchorSibling, readEvents, removeAnchorSibling,
+  resolveCitation, writeAnchorSibling,
 } from '@internal/archive';
+
+/** The synchronous secret scan of the archive (contract 7.4), as `loadSecretScan` gives it. */
+export type ArchiveSecretScan = Extract<Awaited<ReturnType<typeof loadSecretScan>>, { readonly ok: true }>['value'];
 
 // Forget and retention never lower the published cursor.
 // A change to header status keeps capture_seq and does not appear as a new capture.
-export type ArchivePort = Readonly<Pick<typeof import('@internal/archive'),
+export type ArchivePort = Readonly<{ scanSecrets: ArchiveSecretScan } & Pick<typeof import('@internal/archive'),
   | 'appendFeedback'
   | 'checkActiveProject'
   | 'checkClaudeDir'
@@ -22,9 +25,14 @@ export type ArchivePort = Readonly<Pick<typeof import('@internal/archive'),
   | 'readEvents'
   | 'removeAnchorSibling'
   | 'resolveCitation'
-  | 'scanSecrets'
   | 'writeAnchorSibling'
 >>;
+
+// The archive loads its secret scan through an async door, so that the redaction rules stay off the hook path. This
+// module is never on the hook path, and every heavy entry loads it by dynamic import, so the load completes before
+// any scan. A failed load leaves no scan: each call is then `INTERNAL`, which every caller treats as a hit.
+const loadedScan = await loadSecretScan();
+const scanSecrets: ArchiveSecretScan = text => (loadedScan.ok ? loadedScan.value(text) : err('INTERNAL'));
 
 export const archive: ArchivePort = {
   appendFeedback, checkActiveProject, checkClaudeDir, currentCursor, guardPath, listDeletions,

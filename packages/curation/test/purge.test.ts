@@ -1,11 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, Citation, ForgetParticipant, Result, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { toContractResult } from '../src/core/errors.js';
+import { curationErr, toContractResult } from '../src/core/errors.js';
 import type { ShellResult } from '../src/core/errors.js';
+import { INDEX_FILE, MARKER_FILE, parseIndexFile } from '../src/core/hook-files.js';
 import { parseForgetSessions, parseMatchRequest, planDeletions } from '../src/core/purge.js';
 import type { RuleItem } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
@@ -14,16 +15,17 @@ import { CLAIM_STALE_MS, claimStore } from '../src/shell/claims.js';
 import type { ClaimGrant } from '../src/shell/claims.js';
 import { closeStore, createStore, deadlineIn, openStore, openStoreReadOnly } from '../src/shell/db.js';
 import type { Store, StoreOptions } from '../src/shell/db.js';
+import { refreshIndexFile } from '../src/shell/index-file.js';
 import { archive } from '../src/shell/ports.js';
 import { matchCopies } from '../src/shell/match.js';
 import type { MatchDeps } from '../src/shell/match.js';
-import { forgetParticipant } from '../src/index.js';
 import { completeForget, createForgetParticipant, drainDeletions, failClosedChildren, prepareForget } from '../src/shell/purge.js';
 import type { ChildControl, ForgetOptions, PurgeArchive, PurgeDeps } from '../src/shell/purge.js';
 import { purgeItems, purgeSessions, settlePurgeDebt } from '../src/shell/purge-tx.js';
 import type { StagePort, StageText } from '../src/shell/ports.js';
+import { forgetPending } from '../src/shell/spawn-hint.js';
 import type { PurgeEnv } from '../src/shell/purge-tx.js';
-import { commitPlan, readActiveIndex, readSnapshot, verifyGuard } from '../src/shell/store.js';
+import { MAX_SNAPSHOT_SESSIONS, commitPlan, readActiveIndex, readSnapshot, verifyGuard } from '../src/shell/store.js';
 import type { ClaimInfo, CommitPlan, ItemWrite } from '../src/shell/store.js';
 import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
 import { createArchiveStub } from './fixtures/archive-stub.js';
@@ -44,6 +46,9 @@ const KEEP = 'zq-keep-marker-52c0de';
 const S1 = 1;
 const S2 = 2;
 const S3 = 3;
+// `purged-` and the first 16 hex characters of the SHA-256 of `<slug>-abc123def456`, computed outside the code under test.
+const ALPHA_REF = 'purged-79708ccaa8482274';
+const PROMO_REF = 'purged-3ac1fc64bb34839f';
 
 type Env = TestProject & { readonly dbPath: string; readonly store: Store };
 
@@ -58,7 +63,7 @@ function good<T>(result: ShellResult<T>): T {
 }
 
 function itemId(slug: string): ItemId {
-  return good(parseItemId(`${slug}-abc123`));
+  return good(parseItemId(`${slug}-abc123def456`));
 }
 
 function sid(index: number): SessionId {
@@ -216,9 +221,110 @@ describe('the delete transaction', () => {
     expect(count(env, 'parked_batches')).toBe(0);
     expect(count(env, 'promotion_intents')).toBe(0);
     expect(rows(env, 'SELECT kind, item_id, skill_path, source_ids FROM notices')).toEqual([{
-      kind: 'promoted', item_id: itemId('promo'), skill_path: '.claude/skills/my-skill/SKILL.md', source_ids: sid(S1),
+      kind: 'promoted', item_id: PROMO_REF, skill_path: '.claude/skills/my-skill/SKILL.md', source_ids: sid(S1),
     }]);
-    expect(rows(env, `SELECT op, item_id FROM ops WHERE op = 'purge' ORDER BY item_id`)).toHaveLength(2);
+    expect(rows(env, `SELECT op, item_id FROM ops WHERE op = 'purge' ORDER BY item_id`)).toEqual([
+      { op: 'purge', item_id: PROMO_REF }, { op: 'purge', item_id: ALPHA_REF },
+    ]);
+  });
+
+  // S-7
+  it('keeps no item id and no slug word in an operation row or a notice, old rows of the item included', () => {
+    const env = setup();
+    seedWorld(env);
+    commit(env, { ops: [
+      { op: 'curate', itemId: itemId('alpha') }, { op: 'curate', itemId: itemId('promo') }, { op: 'curate', itemId: itemId('keep') },
+    ] });
+
+    good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+    const purgedRows = JSON.stringify([
+      rows(env, `SELECT op, item_id FROM ops WHERE item_id IS NULL OR item_id != '${itemId('keep')}'`),
+      rows(env, 'SELECT item_id, skill_path, source_ids FROM notices'),
+    ]);
+    for (const word of ['alpha', 'promo', 'abc123']) expect(purgedRows).not.toContain(word);
+    expect(count(env, 'ops', `item_id = '${ALPHA_REF}'`)).toBe(2);
+    expect(count(env, 'ops', `item_id = '${PROMO_REF}'`)).toBe(2);
+    expect(count(env, 'ops', `item_id = '${itemId('keep')}'`)).toBe(1);
+    expect(rows(env, `SELECT skill_path FROM notices`)).toEqual([{ skill_path: '.claude/skills/my-skill/SKILL.md' }]);
+  });
+
+  describe('an item whose last copy the purge removes (S-7)', () => {
+    /** The names of the tables that have a row with the text. */
+    function tablesHolding(env: Env, needle: string): readonly string[] {
+      return raw(env, db => db.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+        .all().map(table => String(table.name))
+        .filter(name => JSON.stringify(db.prepare(`SELECT * FROM "${name}"`).all()).includes(needle)));
+    }
+
+    const feedback = (slug: string) => ({
+      itemId: itemId(slug), sessionId: sid(S3), kind: 'applied', citation: null, note: 'note',
+    }) as const;
+
+    /** Item `gamma` has only a graveyard copy that cites S1. Its feedback and operation rows cite S3 and no item. */
+    function graveyardOnly(env: Env): string {
+      commit(env, { items: [put('gamma', MARKER, [S1]), put('keep', KEEP, [S3])] });
+      commit(env, { signals: [feedback('gamma')], ops: [{ op: 'curate', itemId: itemId('gamma') }, { op: 'curate', itemId: itemId('keep') }] });
+      commit(env, { items: [{ kind: 'bury', itemId: itemId('gamma'), reason: 'old' }] });
+      return 'gamma';
+    }
+
+    /** Item `ancient` has only a history copy that cites S1, and its item row is gone. */
+    function historyOnly(env: Env): string {
+      commit(env, { items: [put('ancient', MARKER, [S1]), put('keep', KEEP, [S3])] });
+      commit(env, { items: [put('ancient', MARKER, [S1], { fields: fieldsOf('ancient', MARKER, `Changed ${MARKER}`) })] });
+      commit(env, { signals: [feedback('ancient')], ops: [{ op: 'curate', itemId: itemId('ancient') }, { op: 'curate', itemId: itemId('keep') }] });
+      raw(env, db => { db.prepare('DELETE FROM items WHERE id = ?').run(itemId('ancient')); });
+      return 'ancient';
+    }
+
+    it.each([
+      ['a graveyard copy', graveyardOnly], ['a history copy', historyOnly],
+    ])('leaves no row with the id or a slug word after a purge by session removes %s', (_name, seedGone) => {
+      const env = setup();
+      const slug = seedGone(env);
+      expect(tablesHolding(env, slug)).toEqual(expect.arrayContaining(['ops', 'outbox', 'signal_keys']));
+
+      good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+      expect(tablesHolding(env, slug)).toEqual([]);
+      expect(count(env, 'ops', `item_id = '${itemId('keep')}'`)).toBe(1);
+      expect(count(env, 'outbox', `item_id = '${itemId('keep')}'`)).toBe(0);
+    });
+
+    it.each([
+      ['a graveyard copy', graveyardOnly], ['a history copy', historyOnly],
+    ])('leaves no row with the id or a slug word after an explicit item purge removes %s', (_name, seedGone) => {
+      const env = setup();
+      const slug = seedGone(env);
+
+      good(purgeItems(env.store, envOf(), [itemId(slug)]));
+
+      expect(tablesHolding(env, slug)).toEqual([]);
+      expect(count(env, 'ops', `item_id = '${itemId('keep')}'`)).toBe(1);
+    });
+
+    it('keeps the rows of an item that still has a copy after the purge', () => {
+      const env = setup();
+      raw(env, db => {
+        const twin = itemId('twin');
+        const history = db.prepare(`INSERT INTO history (item_id, version, type, title, line, body, why, saved_ms)
+          VALUES (?, 1, 'lesson', 'T', 'L', 'B', 'W', ?) RETURNING id`).get(twin, T0);
+        db.prepare('INSERT INTO history_sources (history_id, session_id, seq, gone) VALUES (?, ?, 1, 0)')
+          .run(Number(history?.id), sid(S3));
+        const grave = db.prepare(`INSERT INTO graveyard (item_id, type, title, line, body, why, reason, removed_ms)
+          VALUES (?, 'lesson', 'T', 'L', 'B', 'W', '', ?) RETURNING id`).get(twin, T0);
+        db.prepare('INSERT INTO graveyard_sources (graveyard_id, session_id, seq, gone) VALUES (?, ?, 1, 0)')
+          .run(Number(grave?.id), sid(S1));
+        db.prepare(`INSERT INTO ops (at_ms, op, item_id, revision) VALUES (?, 'curate', ?, 1)`).run(T0, twin);
+      });
+
+      good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+      expect(count(env, 'graveyard')).toBe(0);
+      expect(count(env, 'history', `item_id = '${itemId('twin')}'`)).toBe(1);
+      expect(count(env, 'ops', `item_id = '${itemId('twin')}'`)).toBe(1);
+    });
   });
 
   it('keeps an item that cites no purged session and raises the store revision', () => {
@@ -376,14 +482,19 @@ const LIVE_EVENT = { kind: 'user' } as unknown as ArchiveEvent;
 
 interface ChildSpy extends ChildControl {
   readonly stopped: ClaimInfo[];
+  /** What `current` read at the moment of each call. */
+  readonly seen: Array<ShellResult<ClaimInfo | null>>;
 }
 
 function childSpy(result: ShellResult<void> = ok(undefined), during: () => void = () => undefined): ChildSpy {
   const stopped: ClaimInfo[] = [];
+  const seen: Array<ShellResult<ClaimInfo | null>> = [];
   return {
     stopped,
-    stopOwned: owner => {
+    seen,
+    stopOwned: (owner, current) => {
       stopped.push(owner);
+      seen.push(current());
       during();
       return result;
     },
@@ -506,7 +617,7 @@ describe('prepare', () => {
   });
 
   // TP-95
-  it('stops the child of a live claim before it writes the row', () => {
+  it('records the row first, so that the worker of a live claim sees it, and then waits for that child to exit', () => {
     const env = setup();
     seedWorld(env);
     claimAt(env, T0, 4242);
@@ -515,8 +626,10 @@ describe('prepare', () => {
 
     good(prepareForget(env.store, depsOf({ children, now: () => T0 + 10 }), [sid(S1)]));
 
-    expect(children.stopped).toEqual([{ generation: 1, pid: 4242, claimedMs: T0, heartbeatMs: T0 }]);
-    expect(rowsDuringStop).toBe(0);
+    const owner = { generation: 1, pid: 4242, claimedMs: T0, heartbeatMs: T0 };
+    expect(children.stopped).toEqual([owner]);
+    expect(children.seen).toEqual([ok(owner)]);
+    expect(rowsDuringStop).toBe(1);
     expect(count(env, 'pending_purges')).toBe(1);
   });
 
@@ -542,7 +655,8 @@ describe('prepare', () => {
 
     expect(result).toMatchObject({ ok: false, error: { code: 'IO_ERROR' } });
     expect(count(env, 'pending_purges')).toBe(0);
-    expect(revisionOf(env)).toBe(before);
+    // The rows were there for a moment: the commit of a child that began before the call is stale.
+    expect(revisionOf(env)).toBeGreaterThan(before);
   });
 
   it('fails closed by default when a live claim exists, because no child control is bound yet', () => {
@@ -793,6 +907,148 @@ describe('complete', () => {
   });
 });
 
+// ---- the files of the hook path ----
+
+const hookFile = (env: Env, name: string): string => join(env.curationDir, name);
+const hasFile = (env: Env, name: string): boolean => existsSync(hookFile(env, name));
+
+/** The real archive, except that its guard refuses the write path of one file. */
+function refusingFile(name: string): PurgeArchive {
+  return {
+    ...archive,
+    guardPath: (p, rel, mode) => (mode === 'write' && rel.endsWith(name) ? err('UNTRUSTED_FILE') : archive.guardPath(p, rel, mode)),
+  };
+}
+
+describe('the files of the hook path during a forget', () => {
+  function withIndex(): Env {
+    const env = setup();
+    seedWorld(env);
+    good(refreshIndexFile(env.store, { archive }, limit));
+    expect(hasFile(env, INDEX_FILE)).toBe(true);
+    return env;
+  }
+
+  // TP-95
+  it('removes the index file and writes the marker before prepare reports success', () => {
+    const env = withIndex();
+
+    expect(good(prepareForget(env.store, depsOf(), [sid(S1)]))).toEqual({ token: TOKEN_A });
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+    expect(hasFile(env, MARKER_FILE)).toBe(true);
+    expect(good(forgetPending(env.project, archive))).toBe(true);
+  });
+
+  // TP-95
+  it('fails prepare, and withdraws its rows, when the index file cannot be removed', () => {
+    const env = withIndex();
+    const before = revisionOf(env);
+
+    const result = prepareForget(env.store, depsOf({ archive: refusingFile(INDEX_FILE) }), [sid(S1)]);
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+    expect(count(env, 'pending_purges')).toBe(0);
+    expect(revisionOf(env)).toBeGreaterThanOrEqual(before);
+    expect(hasFile(env, INDEX_FILE)).toBe(true);
+    expect(hasFile(env, MARKER_FILE)).toBe(false);
+    expect(good(prepareForget(env.store, depsOf(), [sid(S1)]))).toEqual({ token: TOKEN_A });
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+  });
+
+  it('still succeeds when only the marker cannot be written, and leaves no index file', () => {
+    const env = withIndex();
+
+    expect(good(prepareForget(env.store, depsOf({ archive: refusingFile(MARKER_FILE) }), [sid(S1)]))).toEqual({ token: TOKEN_A });
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+    expect(hasFile(env, MARKER_FILE)).toBe(false);
+    expect(count(env, 'pending_purges')).toBe(1);
+  });
+
+  // TP-95
+  it('prepares a forget when no index file exists', () => {
+    const env = setup();
+    seedWorld(env);
+
+    expect(good(prepareForget(env.store, depsOf(), [sid(S1)]))).toEqual({ token: TOKEN_A });
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+  });
+
+  it('keeps the marker and no index file after an unsuccessful outcome, because the rows still block', () => {
+    const env = withIndex();
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+
+    expect(completeForget(env.store, depsOf(), token, { ok: false })).toEqual(ok(undefined));
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+    expect(hasFile(env, MARKER_FILE)).toBe(true);
+  });
+
+  it('keeps the marker and no index file while a tombstone is missing', () => {
+    const env = withIndex();
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    const missing = scripted({ resolveCitation: [err('NOT_FOUND')] });
+
+    expect(completeForget(env.store, depsOf({ archive: missing.port }), token, { ok: true }))
+      .toMatchObject({ ok: false, error: { code: 'CURATION_PURGE_PENDING' } });
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+    expect(hasFile(env, MARKER_FILE)).toBe(true);
+  });
+
+  // TP-95
+  it('removes the marker and writes the index of the remaining items once the purge ran, without the purged text', () => {
+    const env = withIndex();
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    tombstone(env, 1, S1);
+
+    expect(completeForget(env.store, depsOf(), token, { ok: true })).toEqual(ok(undefined));
+
+    expect(hasFile(env, MARKER_FILE)).toBe(false);
+    const text = good(parseIndexFile(readFileSync(hookFile(env, INDEX_FILE)))).text;
+    expect(text).toContain('Line keep');
+    expect(text).not.toContain('Line alpha');
+  });
+
+  it('keeps the marker and no index file while another forget is still pending', () => {
+    const env = withIndex();
+    const first = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    good(prepareForget(env.store, depsOf({ newToken: tokens(TOKEN_B) }), [sid(S3)]));
+    tombstone(env, 1, S1);
+
+    expect(completeForget(env.store, depsOf(), first, { ok: true })).toEqual(ok(undefined));
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+    expect(hasFile(env, MARKER_FILE)).toBe(true);
+  });
+
+  it('removes the marker and writes the index when the purge ran but its cleanup is open', () => {
+    const env = withIndex();
+    const stages = failingStages(5);
+    const token = good(prepareForget(env.store, depsOf({ stages }), [sid(S1)])).token;
+    tombstone(env, 1, S1);
+
+    expect(completeForget(env.store, depsOf({ stages }), token, { ok: true }))
+      .toMatchObject({ ok: false, error: { code: 'CURATION_PURGE_INCOMPLETE' } });
+
+    expect(hasFile(env, MARKER_FILE)).toBe(false);
+    expect(readFileSync(hookFile(env, INDEX_FILE), 'utf8')).not.toContain('Line alpha');
+  });
+
+  it('does not turn a purge that ran into a failure when the index cannot be written afterwards', () => {
+    const env = withIndex();
+    const token = good(prepareForget(env.store, depsOf(), [sid(S1)])).token;
+    tombstone(env, 1, S1);
+
+    expect(completeForget(env.store, depsOf({ archive: refusingFile('.tmp') }), token, { ok: true })).toEqual(ok(undefined));
+
+    expect(hasFile(env, INDEX_FILE)).toBe(false);
+    expect(count(env, 'pending_purges')).toBe(0);
+  });
+});
+
 function rowsViaReader(db: DatabaseSync): readonly unknown[] {
   return db.prepare('SELECT id, title FROM items ORDER BY id').all();
 }
@@ -841,6 +1097,58 @@ describe('the deletion drain', () => {
     expect(count(env, 'signals', `kind = 'contradicted'`)).toBe(0);
     expect(count(env, 'history')).toBeGreaterThan(0);
     expect(deletionsCursor(env)).toBe(1);
+  });
+
+  it('drops the position, parked ranges and signal keys of a retention session, and those of no other session', () => {
+    const env = setup();
+    seedWorld(env);
+    tombstone(env, 1, S1, 'retention');
+    expect(count(env, 'session_scan')).toBe(2);
+    expect(count(env, 'parked_batches', `session_id = '${sid(S1)}'`)).toBe(1);
+    expect(count(env, 'signal_keys', `session_id = '${sid(S1)}'`)).toBe(1);
+    const signals = count(env, 'signals');
+    const outbox = count(env, 'outbox');
+
+    good(drainDeletions(env.store, depsOf()));
+
+    expect(count(env, 'session_scan', `session_id = '${sid(S1)}'`)).toBe(0);
+    expect(count(env, 'parked_batches', `session_id = '${sid(S1)}'`)).toBe(0);
+    expect(count(env, 'signal_keys', `session_id = '${sid(S1)}'`)).toBe(0);
+    expect(count(env, 'session_scan', `session_id = '${sid(S3)}'`)).toBe(1);
+    expect(count(env, 'signal_keys', `session_id = '${sid(S3)}'`)).toBe(1);
+    expect(count(env, 'signals')).toBe(signals);
+    expect(count(env, 'outbox')).toBe(outbox);
+    expect(rows(env, `SELECT gone FROM item_sources WHERE session_id = '${sid(S1)}'`).every(row => row.gone === 1)).toBe(true);
+  });
+
+  it('drops the rows of a retention session even when no item cites it', () => {
+    const env = setup();
+    raw(env, db => {
+      db.prepare('INSERT INTO session_scan (session_id, scan_seq, deliver_seq, user_events, updated_ms) VALUES (?, 3, 3, 1, 1)')
+        .run(sid(S2));
+    });
+    tombstone(env, 1, S2, 'retention');
+
+    good(drainDeletions(env.store, depsOf()));
+
+    expect(count(env, 'session_scan')).toBe(0);
+  });
+
+  it('keeps the snapshot readable when more sessions than the snapshot cap were scanned', () => {
+    const env = setup();
+    raw(env, db => {
+      const insert = db.prepare('INSERT INTO session_scan (session_id, scan_seq, deliver_seq, user_events, updated_ms) VALUES (?, 1, 1, 1, 1)');
+      db.exec('BEGIN');
+      for (let n = 1; n <= MAX_SNAPSHOT_SESSIONS + 2; n++) insert.run(sid(n));
+      db.exec('COMMIT');
+    });
+    tombstone(env, 1, 1, 'retention');
+    tombstone(env, 2, 2, 'retention');
+
+    good(drainDeletions(env.store, depsOf()));
+
+    expect(count(env, 'session_scan')).toBe(MAX_SNAPSHOT_SESSIONS);
+    expect(readSnapshot(env.store, { deadline: limit })).toMatchObject({ ok: true });
   });
 
   it('purges a forget tombstone that no pending token owns, and leaves one that a token owns to that token', () => {
@@ -1039,10 +1347,75 @@ describe('match', () => {
     expect(readFileSync(skill, 'utf8')).toBe(`skill text ${MARKER}`);
   });
 
+  it('scans the note of an outbox row and returns the item of a matching row only', () => {
+    const env = setup();
+    commit(env, { items: [put('live', KEEP, [S1]), put('plain', KEEP, [S3])] });
+    commit(env, {
+      signals: [
+        { itemId: itemId('live'), sessionId: sid(S1), kind: 'applied', citation: null, note: `note ${MARKER}` },
+        { itemId: itemId('plain'), sessionId: sid(S3), kind: 'applied', citation: null, note: 'a clean note' },
+      ],
+    });
+
+    expect(hitIds(matchCopies(env.project, new RegExp(MARKER), 5_000, matchDeps())))
+      .toEqual({ ids: [itemId('live')], complete: true });
+    expect(hitIds(matchCopies(env.project, /no such note/, 5_000, matchDeps())))
+      .toEqual({ ids: [], complete: true });
+  });
+
+  it('reads an outbox of more than one page under the one deadline', () => {
+    const env = setup();
+    commit(env, { items: [put('live', KEEP, [S1])] });
+    raw(env, db => {
+      const outbox = db.prepare(`INSERT INTO outbox (kind, item_id, session_id, note, created_ms)
+        VALUES ('item_applied', ?, ?, ?, ?)`);
+      for (let index = 0; index < 250; index += 1) {
+        outbox.run(itemId(index === 249 ? 'tail' : 'live'), sid(S1), index === 249 ? `tail ${MARKER}` : 'noise', T0);
+      }
+    });
+
+    expect(hitIds(matchCopies(env.project, new RegExp(MARKER), 5_000, matchDeps())))
+      .toEqual({ ids: [itemId('tail')], complete: true });
+  });
+
   it('reports a project without a store as clean, because it holds no text', () => {
     const project = createTestProject();
 
     expect(hitIds(matchCopies(project.project, /anything/, 5_000, matchDeps()))).toEqual({ ids: [], complete: true });
+  });
+
+  // TP-106
+  it('scans the stage text when the database is absent and reports the hit with a complete scan', () => {
+    const project = createTestProject();
+    const stages = stagesOf({ itemId: itemId('staged'), text: `staged copy ${MARKER}` }, { itemId: itemId('other'), text: 'nothing' });
+
+    expect(hitIds(matchCopies(project.project, new RegExp(MARKER), 5_000, matchDeps({ stages }))))
+      .toEqual({ ids: [itemId('staged')], complete: true });
+  });
+
+  // TP-107
+  it('reports incomplete when the database is absent and a -journal file is left', () => {
+    const project = createTestProject();
+    mkdirSync(project.curationDir, { mode: 0o700 });
+    writeFileSync(join(project.curationDir, 'curation.db-journal'), 'x', { mode: 0o600 });
+
+    expect(hitIds(matchCopies(project.project, /anything/, 5_000, matchDeps()))).toEqual({ ids: [], complete: false });
+  });
+
+  it('reports clean when the database is absent, no -journal file is left and no stage text matches', () => {
+    const project = createTestProject();
+    mkdirSync(project.curationDir, { mode: 0o700 });
+    const stages = stagesOf({ itemId: itemId('other'), text: 'nothing' });
+
+    expect(hitIds(matchCopies(project.project, new RegExp(MARKER), 5_000, matchDeps({ stages }))))
+      .toEqual({ ids: [], complete: true });
+  });
+
+  it('reports incomplete when the database is absent and the stage text cannot be read', () => {
+    const project = createTestProject();
+    const stages: StagePort = { cleanup: () => ok(undefined), readText: () => err('UNTRUSTED_FILE') };
+
+    expect(hitIds(matchCopies(project.project, /anything/, 5_000, matchDeps({ stages })))).toEqual({ ids: [], complete: false });
   });
 
   // TP-107
@@ -1217,9 +1590,9 @@ describe('the forget participant', () => {
     expect(participant.match(project.project, /x/, 1_000)).toEqual(ok({ hits: [], complete: true }));
   });
 
-  it('exports the library participant bound to the real archive', () => {
+  it('builds the library participant bound to the real archive', () => {
     const project = createTestProject();
-    const typed: ForgetParticipant = forgetParticipant;
+    const typed: ForgetParticipant = createForgetParticipant();
 
     expect(Object.keys(typed).sort()).toEqual(['complete', 'match', 'prepare']);
     expect(typed.prepare(project.project, [sid(S1)])).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
@@ -1422,7 +1795,7 @@ describe('the time budget of one call', () => {
     expect(waits).toEqual([...waits].sort((a, b) => b - a));
   });
 
-  it('gives the write of a prepare only the time that is left after the child stopped', () => {
+  it('gives the write of a prepare the time of the call, and each read after the wait for the child a new budget', () => {
     const env = setup();
     claimAt(env, T0, 4242);
     const clock = fakeClock();
@@ -1431,9 +1804,11 @@ describe('the time budget of one call', () => {
 
     good(prepareForget(env.store, depsOf({ children, now: () => T0 + 10 }), [sid(S1)], deadlineIn(1_000, clock.now)));
 
-    expect(lockWaits(calls, 'BEGIN')).toEqual([1_000, 1_000]);
-    expect(lockWaits(calls, 'BEGIN IMMEDIATE')).toEqual([700]);
-    expect(lockWaits(calls, 'COMMIT').at(-1)).toBe(700);
+    // The two reads before the write run on the call deadline. The reads of the claim before and after the wait have
+    // the budget of one call (500 ms), because the wait for the child takes nothing from the deadline of the write.
+    expect(lockWaits(calls, 'BEGIN')).toEqual([1_000, 1_000, 500, 500]);
+    expect(lockWaits(calls, 'BEGIN IMMEDIATE')).toEqual([1_000]);
+    expect(lockWaits(calls, 'COMMIT')[0]).toBe(1_000);
   });
 
   it('stops a drain between pages when the deadline is spent, and a later call finishes from the cursor', () => {
@@ -1476,19 +1851,28 @@ describe('the time budget of one call', () => {
     expect(revisionOf(env)).toBe(before);
   });
 
-  it('writes no row when the deadline ends while the child stops, and a retry finds it', () => {
+  it('keeps the recorded row when the deadline of the call ends while the child stops: the wait has its own bound', () => {
     const env = setup();
     claimAt(env, T0, 4242);
     const clock = fakeClock();
     const children = childSpy(ok(undefined), () => clock.advance(600));
     const deps = depsOf({ children, now: () => T0 + 10 });
 
-    const result = prepareForget(env.store, deps, [sid(S1)], deadlineIn(500, clock.now));
+    const prepared = good(prepareForget(env.store, deps, [sid(S1)], deadlineIn(500, clock.now)));
 
-    expect(result).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
+    expect(pending(env)).toEqual([{ token: prepared.token, session_id: sid(S1), confirmed: 0 }]);
+  });
+
+  it('withdraws the rows and fails with CLAIM_HELD when the wait for the child gives up', () => {
+    const env = setup();
+    claimAt(env, T0, 4242);
+    const children = childSpy(curationErr('CURATION_CLAIM_HELD'));
+
+    const result = prepareForget(env.store, depsOf({ children, now: () => T0 + 10 }), [sid(S1)]);
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_CLAIM_HELD' } });
     expect(pending(env)).toEqual([]);
-    const retried = good(prepareForget(env.store, deps, [sid(S1)]));
-    expect(pending(env)).toEqual([{ token: retried.token, session_id: sid(S1), confirmed: 0 }]);
+    expect(good(prepareForget(env.store, depsOf({ children: childSpy(), now: () => T0 + 10 }), [sid(S1)]))).toHaveProperty('token');
   });
 
   it('refuses complete with LOCK_BUSY and changes nothing when the deadline is spent, and a retry finishes', () => {
@@ -1574,5 +1958,40 @@ describe('the time budget of one call', () => {
     expect(participant.prepare(env.project, [sid(S1)])).toMatchObject({ ok: false, error: { code: 'LOCK_BUSY' } });
 
     expect(pending(env)).toEqual([]);
+  });
+});
+
+describe('purge residue in the database file', () => {
+  // Many rows of different length, so that the purge moves rows between pages. A moved row can leave an old copy in
+  // the free space of a live page, which secure delete alone does not clear.
+  function largeItem(n: number, mark: string, session: number, version: number): RuleItem {
+    const slug = `row-${String(n).padStart(3, '0')}`;
+    const pad = 'x'.repeat(100 + ((n * 37 + version * 101) % 700));
+    return ruleItem(slug, mark, [session], {
+      state: n % 4 === 0 ? 'active' : 'candidate',
+      fields: { type: (['decision', 'pitfall', 'lesson'] as const)[n % 3] ?? 'lesson', title: `Title ${mark} ${version}`, line: `Line ${slug}`, body: `Body ${mark}${n} ${pad}`, why: `Why ${mark}${n}` },
+    });
+  }
+
+  it('leaves no byte of the purged items in any file after a purge of many rows of mixed length', () => {
+    const env = setup();
+    // Within the caps of the store: 15 active items of three types and 45 candidates.
+    const ROWS = 60;
+    for (let version = 0; version < 4; version += 1) {
+      const items = Array.from({ length: ROWS }, (_, n) => {
+        const purged = n % 2 === 0;
+        const item = largeItem(n, purged ? MARKER : KEEP, purged ? S1 : S3, version);
+        return { kind: 'put' as const, item, evidence: [cite(purged ? S1 : S3, version + 1)] };
+      });
+      commit(env, { nowMs: T0 + 10 + version, items });
+    }
+    expect(readFileSync(env.dbPath).includes(MARKER)).toBe(true);
+
+    good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+    const files = readdirSync(env.curationDir).filter(name => name.startsWith('curation.db'));
+    expect(files).toEqual(['curation.db']);
+    for (const name of files) expect(readFileSync(join(env.curationDir, name)).includes(MARKER)).toBe(false);
+    expect(readFileSync(env.dbPath).includes(KEEP)).toBe(true);
   });
 });

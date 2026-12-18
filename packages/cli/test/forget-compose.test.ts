@@ -175,6 +175,26 @@ describe('forget', () => {
     expect(unwrap(readTombstones(p))).toEqual([]);
   });
 
+  it('loads every registration before the first prepare', async () => {
+    const log: string[] = [];
+    const loaded = { ...participant('one', log), load: () => { log.push('load:one'); return Promise.resolve(ok(undefined)); } };
+    const result = await run([SESSION], [loaded]);
+    expect(result).toMatchObject({ exitCode: 0, stderr: [] });
+    expect(log.slice(0, 2)).toEqual(['load:one', `prepare:one:${SESSION}:record=true`]);
+  });
+
+  it('stops at a failed load with its code: no participant runs, no tombstone and no file changes', async () => {
+    const log: string[] = [];
+    const failed = { ...participant('one', log), load: () => { log.push('load:one'); return Promise.resolve(err('INTERNAL')); } };
+    const before = snapshot(root);
+    const result = await run([SESSION], [participant('two', log), failed]);
+    expect(result).toEqual(refusal('INTERNAL'));
+    expect(log).toEqual(['load:one']);
+    expect(hasRecord(SESSION)).toBe(true);
+    expect(unwrap(readTombstones(p))).toEqual([]);
+    expect(snapshot(root)).toEqual(before);
+  });
+
   it('takes as many ids as the archive forget takes', () => {
     expect(MAX_FORGET_IDS).toBe(MAX_FORGET_SESSIONS);
   });
@@ -198,13 +218,21 @@ describe('forget --match', () => {
   it('lists the sessions of the archive and the items of the participants by id, with the source notice', async () => {
     const log: string[] = [];
     const result = await run(['--match', 'quokka'], [
-      participant('one', log, { match: hit('note-b2c3d4', 'note-a1b2c3') }), participant('two', log, { match: hit('note-a1b2c3') }),
+      participant('one', log, { match: hit('note-b2c3d4e5f6a1', 'note-a1b2c3d4e5f6') }), participant('two', log, { match: hit('note-a1b2c3d4e5f6') }),
     ]);
     expect(result).toEqual({
       exitCode: 0,
-      stdout: [`session ${SESSION}`, 'item note-a1b2c3', 'item note-b2c3d4', SOURCE_NOTICE],
+      stdout: [`session ${SESSION}`, 'item note-a1b2c3d4e5f6', 'item note-b2c3d4e5f6a1', SOURCE_NOTICE],
       stderr: [],
     });
+  });
+
+  it('stops at a failed load with its code before any scan', async () => {
+    const log: string[] = [];
+    const failed = { ...participant('one', log), load: () => { log.push('load:one'); return Promise.resolve(err('INTERNAL')); } };
+    const result = await run(['--match', 'quokka'], [failed, participant('two', log)]);
+    expect(result).toEqual(refusal('INTERNAL'));
+    expect(log).toEqual(['load:one']);
   });
 
   it('calls each participant with the same regex and the same deadline', async () => {
@@ -227,10 +255,10 @@ describe('forget --match', () => {
   });
 
   it('keeps the hits that an incomplete participant found', async () => {
-    const partial = participant('one', [], { match: () => ok({ hits: [{ itemId: 'note-a1b2c3' }], complete: false }) });
+    const partial = participant('one', [], { match: () => ok({ hits: [{ itemId: 'note-a1b2c3d4e5f6' }], complete: false }) });
     const result = await run(['--match', 'quokka'], [partial]);
     expect(result.exitCode).toBe(1);
-    expect(result.stdout).toEqual([`session ${SESSION}`, 'item note-a1b2c3', SOURCE_NOTICE]);
+    expect(result.stdout).toEqual([`session ${SESSION}`, 'item note-a1b2c3d4e5f6', SOURCE_NOTICE]);
   });
 
   it.each([
@@ -244,11 +272,11 @@ describe('forget --match', () => {
   });
 
   it('never prints an item id that holds control characters or text, and reports not clean', async () => {
-    const hostile = participant('one', [], { match: hit('note-a1b2c3', 'x\u001b[31mred', 'a secret value here') });
+    const hostile = participant('one', [], { match: hit('note-a1b2c3d4e5f6', 'x\u001b[31mred', 'a secret value here') });
     const result = await run(['--match', 'zzz-no-match'], [hostile]);
     expect(result.exitCode).toBe(1);
     expect(result.stdout.join('\n')).not.toMatch(/\u001b|secret value/u);
-    expect(result.stdout).toContain('item note-a1b2c3');
+    expect(result.stdout).toContain('item note-a1b2c3d4e5f6');
   });
 
   it('prints ids and fixed lines only: no matched text', async () => {

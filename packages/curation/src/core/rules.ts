@@ -49,10 +49,16 @@ export const MAX_ACTIVE = 30;
 export const MAX_ACTIVE_PER_TYPE = 10;
 export const MAX_CANDIDATES = 50;
 export const MAX_SOURCE_SESSIONS = 20;
-// Retention bounds of the store: versions per item, buried items and queued feedback rows.
+// Retention bounds of the store: versions per item, buried items, queued feedback rows, operation records
+// and the durable keys of sent signals.
 export const MAX_HISTORY_VERSIONS = 3;
 export const MAX_GRAVEYARD_ROWS = 200;
 export const MAX_OUTBOX_ROWS = 200;
+export const MAX_OPS_ROWS = 1_000;
+export const MAX_SIGNAL_KEYS = 20_000;
+// A review run writes one operation row for each item that it changes, named `review-` and the delta kind.
+// Status finds the items of the last review by this prefix.
+export const REVIEW_OP_PREFIX = 'review-';
 const DAY_MS = 86_400_000;
 const CANDIDATE_TTL_MS = 60 * DAY_MS;
 const INACTIVE_TTL_MS = 90 * DAY_MS;
@@ -121,8 +127,21 @@ function extendSources(
   return ok([...bySession.values()]);
 }
 
+/** The curator reads only main-agent user, assistant and summary events. */
+export function isEligible<E extends Pick<ArchiveEvent, 'kind' | 'agent'>>(
+  event: E,
+): event is E & { readonly kind: 'user' | 'assistant' | 'summary'; readonly agent: 'main' } {
+  const { agent, kind } = event;
+  return agent === 'main' && (kind === 'user' || kind === 'assistant' || kind === 'summary');
+}
+
+/** A main-agent user event is the only evidence of what the user wants. */
+export function isEligibleUser({ agent, kind }: Pick<ArchiveEvent, 'kind' | 'agent'>): boolean {
+  return agent === 'main' && kind === 'user';
+}
+
 function hasMainUser(evidence: readonly BoundCitation[]): boolean {
-  return evidence.some(({ agent, kind }) => agent === 'main' && kind === 'user');
+  return evidence.some(isEligibleUser);
 }
 
 function canActivate(sources: readonly ItemSource[], evidence: readonly BoundCitation[]): boolean {

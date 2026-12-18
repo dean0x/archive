@@ -1,6 +1,6 @@
 import { err } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
-import type { ArchivePort } from '../../src/index.js';
+import type { ArchivePort } from '../../src/shell/ports.js';
 
 export type ArchiveScript = {
   readonly [Name in keyof ArchivePort]?: readonly Awaited<ReturnType<ArchivePort[Name]>>[];

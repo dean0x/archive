@@ -40,14 +40,16 @@ const CONTENT = { title: parseTitle, line: parseLine, body: parseBody, why: pars
 const FIELD_KEYS = ['type', ...Object.keys(CONTENT)];
 const DELTA_KEYS = ['kind', 'itemId', 'fields', 'citations', 'reason'];
 const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
-const SUFFIX = /^[a-z0-9]{6}$/;
+const SUFFIX_LENGTH = 12;
+const SUFFIX = /^[a-z0-9]{12}$/;
 const MAX_DELTAS = 3;
 // No response within the stdout cap can hold more citations of the shortest archive form.
 export const MAX_DELTA_CITATIONS = Math.floor(65_536 / 40);
 
 function isItemId(input: unknown): input is ItemId {
-  return typeof input === 'string' && input.length >= 8 && input.length <= 71 &&
-    input.at(-7) === '-' && SLUG.test(input.slice(0, -7)) && SUFFIX.test(input.slice(-6));
+  return typeof input === 'string' && input.length >= 14 && input.length <= 77 &&
+    input.at(-SUFFIX_LENGTH - 1) === '-' && SLUG.test(input.slice(0, -SUFFIX_LENGTH - 1)) &&
+    SUFFIX.test(input.slice(-SUFFIX_LENGTH));
 }
 
 export function parseItemId(input: unknown): CurationResult<ItemId> {
@@ -205,6 +207,12 @@ function parseDelta(input: unknown): CurationResult<CuratorDelta> {
     default:
       return curationErr('CURATION_SCHEMA');
   }
+}
+
+/** The reply of the model: one object with the key `deltas` and no other key, so an error envelope never passes. */
+export function parseDeltaSet(input: unknown): CurationResult<readonly CuratorDelta[]> {
+  const record = readObject(input, ['deltas']);
+  return record?.size === 1 ? parseDeltas(record.get('deltas')) : curationErr('CURATION_SCHEMA');
 }
 
 export function parseDeltas(input: unknown): CurationResult<readonly CuratorDelta[]> {

@@ -6,6 +6,8 @@ export const CURATION_ERROR_CODES = Object.freeze([
   'CURATION_TRANSITION', 'CURATION_PINNED', 'CURATION_STORE_FOREIGN', 'CURATION_STORE_EXISTS',
   'CURATION_STORE_JOURNAL', 'CURATION_PURGE_PENDING', 'CURATION_STALE', 'CURATION_CURSOR',
   'CURATION_OUTBOX_FULL', 'CURATION_CLAIM_HELD', 'CURATION_SLOT_LIMIT', 'CURATION_PURGE_INCOMPLETE',
+  'CURATION_SIGNED_OUT', 'CURATION_USAGE_LIMIT', 'CURATION_REFUSED', 'CURATION_MAX_TURNS',
+  'CURATION_TIMEOUT', 'CURATION_VERSION',
 ] as const);
 
 export type CurationErrorCode = (typeof CURATION_ERROR_CODES)[number];
@@ -27,6 +29,12 @@ const MESSAGES = {
   CURATION_CLAIM_HELD: 'Another worker holds a live claim.',
   CURATION_SLOT_LIMIT: 'The model run limit is reached.',
   CURATION_PURGE_INCOMPLETE: 'The purge removed the data, but its cleanup is not finished.',
+  CURATION_SIGNED_OUT: 'The model command is not signed in.',
+  CURATION_USAGE_LIMIT: 'The model usage limit is reached.',
+  CURATION_REFUSED: 'The model refused the input.',
+  CURATION_MAX_TURNS: 'The model did not answer within one turn.',
+  CURATION_TIMEOUT: 'The model run took too long.',
+  CURATION_VERSION: 'The model command has an unsupported version.',
 } as const satisfies Record<CurationErrorCode, string>;
 
 type CurationFailure = {
@@ -62,6 +70,12 @@ const CONTRACT_CODES = {
   CURATION_CLAIM_HELD: 'LOCK_BUSY',
   CURATION_SLOT_LIMIT: 'LIMIT_TOO_LARGE',
   CURATION_PURGE_INCOMPLETE: 'IO_ERROR',
+  CURATION_SIGNED_OUT: 'IO_ERROR',
+  CURATION_USAGE_LIMIT: 'LIMIT_TOO_LARGE',
+  CURATION_REFUSED: 'BAD_INPUT',
+  CURATION_MAX_TURNS: 'IO_ERROR',
+  CURATION_TIMEOUT: 'IO_ERROR',
+  CURATION_VERSION: 'BAD_INPUT',
 } as const satisfies Record<CurationErrorCode, ErrorCode>;
 
 function isCurationCode(code: ErrorCode | CurationErrorCode): code is CurationErrorCode {

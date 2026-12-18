@@ -24,7 +24,7 @@ export const archiveApi: {
   appendFeedback(p: ProjectRef, input: FeedbackInput): Promise<Result<{ id: string }>>;
   listDeletions(p: ProjectRef, opts: CursorOptions):
     Result<{ deletions: { session_id: string; deleted_at: string; reason: 'forget' | 'retention' }[]; cursor: number }>;
-  scanSecrets(text: string): Result<{ hits: { ruleId: string; start: number; end: number }[] }>;
+  loadSecretScan(): Promise<Result<(text: string) => Result<{ hits: { ruleId: string; start: number; end: number }[] }>>>;
 } = archive;
 
 const handlers: HookHandler[] = [() => ok({ additionalContext: 'fixture' })];

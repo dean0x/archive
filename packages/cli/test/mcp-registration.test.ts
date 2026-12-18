@@ -39,11 +39,15 @@ const ours = { command: process.execPath, args: [realpathSync(bin), 'mcp'] };
 const verbs = () => fake.calls().map(call => call.argv[1]);
 const settingsPath = (root: string) => join(root, NAMES.claudeDir, NAMES.settingsLocal);
 
-/** The doctor takes the hook command from its own process, so it runs as the built bin does, with this PATH. */
+/**
+ * The doctor takes the hook command from its own process, so it runs as the built bin does, with this PATH. It prints
+ * one report per module; the archive report comes first and ends where the curation report starts.
+ */
 function doctorRecall(root: string): unknown {
   const run = runBuiltCommand(root, 'doctor');
   const text = run.kind === 'clean' ? run.stdout : '';
-  return (JSON.parse(text.slice(NAMES.archiveDir.length + 2)) as { recall: unknown }).recall;
+  const [archive = ''] = text.split(`\n${NAMES.curationDir}: `);
+  return (JSON.parse(archive.slice(NAMES.archiveDir.length + 2)) as { recall: unknown }).recall;
 }
 
 describe('init', () => {

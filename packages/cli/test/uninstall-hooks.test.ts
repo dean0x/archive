@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { HOOK_EVENTS, NAMES } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot } from '../../../tests/helpers/archive-project.js';
+import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { runInit } from '../src/commands/init.js';
 import { runUninstall } from '../src/commands/uninstall.js';
@@ -13,6 +14,8 @@ import { registry } from '../src/registry.js';
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const folders: string[] = [];
 afterEach(() => { for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true }); });
+// The curation install needs a trusted `claude` file on the search path. The tests use the fake one.
+useFakeClaude();
 
 /** A second path to the same node binary, as a version manager or a package manager leaves it after an upgrade. */
 function otherNodePath(): string {
@@ -51,14 +54,15 @@ it('removes the hook entries that init wrote after the node binary changed', asy
   const { root, context } = await initializedWith(otherNodePath());
   expect(hookCommands(root)).toHaveLength(HOOK_EVENTS.length);
   const run = await runUninstall({ ...context, node: process.execPath }, { purge: false });
-  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled'] });
+  // init registered the recall server with the other node path, so uninstall keeps that entry and says so.
+  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled', expect.stringContaining('not ours')] });
   expect(hookCommands(root)).toEqual([]);
 });
 
 it('removes the recorded hook entries of a purge after the node binary changed', async () => {
   const { root, context } = await initializedWith(otherNodePath());
   const run = await runUninstall({ ...context, node: process.execPath }, { purge: true });
-  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged'] });
+  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged', expect.stringContaining('not ours')] });
   expect(hookCommands(root)).toEqual([]);
   expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
 });

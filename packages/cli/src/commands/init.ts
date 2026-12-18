@@ -1,16 +1,17 @@
 import { hookEntries, loadLifecycle, preflightInit, recordHooks, settingsFile } from '@internal/archive';
 import { ok } from '@internal/contract';
+import { loadRegistrations } from './load.js';
 import { failure, success } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
 
 const MCP_FOREIGN = 'An MCP entry with the name of this tool exists and is not ours. It stays as it is. Recall works through the CLI only.';
 
 /**
- * `init` (contract 9.1): the read-only preflight, then, under the install lock, the data folder, the install step of
- * each registered module, the record of the hook commands, the hook entries, and the recall MCP registration (9.6). A
- * second run changes nothing and says so. The registration never fails `init`: with no `claude`, or with a failed
- * `claude` call, recall stays CLI only and `doctor` reports it. An entry with our name that is not ours stays, and
- * `init` says so.
+ * `init` (contract 9.1): the read-only preflight, the load of each registered module, then, under the install lock,
+ * the data folder, the install step of each module, the record of the hook commands, the hook entries, and the recall
+ * MCP registration (9.6). A second run changes nothing and says so. The registration never fails `init`: with no
+ * `claude`, or with a failed `claude` call, recall stays CLI only and `doctor` reports it. An entry with our name that
+ * is not ours stays, and `init` says so.
  */
 export async function runInit(context: CommandContext): Promise<CommandResult> {
   const plan = preflightInit(context.cwd, { node: context.node });
@@ -18,6 +19,8 @@ export async function runInit(context: CommandContext): Promise<CommandResult> {
   // The hook command must resolve before any write, so that a refusal leaves the tree as it was.
   const hooks = hookEntries(plan.value.root, { node: context.node, entry: context.entry });
   if (!hooks.ok) return failure(hooks.error.code);
+  const modules = await loadRegistrations(context.registry);
+  if (!modules.ok) return failure(modules.error.code);
   const loaded = await loadLifecycle();
   if (!loaded.ok) return failure(loaded.error.code);
   const lifecycle = loaded.value;

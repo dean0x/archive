@@ -8,6 +8,7 @@ import type { RuleItem } from '../core/rules.js';
 import { claimIsLive, isToken, mintToken, randomToken } from './claims.js';
 import { closeStore, openStore, openStoreReadOnly, withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
+import { refreshIndexFile, removeIndexFile } from './index-file.js';
 import { matchCopies } from './match.js';
 import type { MatchDeps } from './match.js';
 import { archive, noStages } from './ports.js';
@@ -15,16 +16,19 @@ import type { ArchivePort, StagePort } from './ports.js';
 import { callDeadline, expired, purgeSessions, readPendingRows, settlePurgeDebt, withinTime } from './purge-tx.js';
 import type { PendingRow, PurgeEnv } from './purge-tx.js';
 import { damaged, int } from './rows.js';
+import { writeMarker } from './spawn-hint.js';
 import { commitBuiltPlan, loadItems, purgeWrite, readClaim, readIdentity } from './store.js';
 import type { ClaimInfo, CommitPlan, ItemWrite, OpRecord, StoredItem, WriteGuard } from './store.js';
 
 /**
- * The port that stops a model child. The real one arrives with the worker. An implementation must check
- * that the claim owns the process before it sends any signal, and must confirm the exit before it returns ok.
- * It returns an error when it cannot stop the child or cannot confirm the exit.
+ * The port that waits for the model child of a live claim to end. The caller has already recorded the pending
+ * purge in the store, so the worker that holds the claim sees it, stops its child, confirms the exit and releases
+ * the claim. An implementation must send no signal to a process that the claim does not prove. It returns ok only
+ * when the claim of `owner` is no longer live (`current` reads the claim now), and an error when it cannot
+ * confirm that within its own bound.
  */
 export interface ChildControl {
-  stopOwned(owner: ClaimInfo): ShellResult<void>;
+  stopOwned(owner: ClaimInfo, current: () => ShellResult<ClaimInfo | null>): ShellResult<void>;
 }
 
 /** The default port: with no way to stop a child, a live claim makes a forget refuse. */
@@ -32,7 +36,7 @@ export const failClosedChildren: ChildControl = Object.freeze({
   stopOwned: () => curationErr('CURATION_CLAIM_HELD'),
 });
 
-export type PurgeArchive = Pick<ArchivePort, 'guardPath' | 'listDeletions' | 'resolveCitation'>;
+export type PurgeArchive = Pick<ArchivePort, 'guardPath' | 'listDeletions' | 'resolveCitation' | 'scanSecrets'>;
 
 /** The archive reads that finishing a recorded forget needs: the path guard and the tombstone proof. */
 export type FinishArchive = Pick<ArchivePort, 'guardPath' | 'resolveCitation'>;
@@ -48,12 +52,12 @@ export interface PurgeDeps extends FinishDeps {
   readonly newToken: () => string;
 }
 
-function sameOwner(a: ClaimInfo, b: ClaimInfo): boolean {
+export function sameOwner(a: ClaimInfo, b: ClaimInfo): boolean {
   return a.pid === b.pid && a.generation === b.generation && a.claimedMs === b.claimedMs;
 }
 
 /** The claim of a worker that still runs: the heartbeat is recent and the install generation is current. */
-function liveOwner(store: Store, nowMs: number, deadline: StoreDeadline): ShellResult<ClaimInfo | null> {
+export function liveOwner(store: Store, nowMs: number, deadline: StoreDeadline): ShellResult<ClaimInfo | null> {
   return withTx(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
@@ -64,13 +68,15 @@ function liveOwner(store: Store, nowMs: number, deadline: StoreDeadline): ShellR
 }
 
 /**
- * Step one of a forget, before the archive forget. It stops the child of a live claim and confirms the exit,
- * then records one pending row per session under a new token, in one writer transaction that raises the
- * store revision. Loader reads, promotion and new model dispatch refuse from then on, and a commit that
- * began before this call is stale. If the child cannot be stopped, or another worker claims the store while
- * it stops, the call fails and writes nothing: no row is left that could block for ever. All the store steps
- * share one deadline, which starts with the call. When it is spent before a step, the call stops with
- * `LOCK_BUSY` and writes nothing, and the caller retries.
+ * Step one of a forget, before the archive forget. It records one pending row per session under a new token, in one
+ * writer transaction that raises the store revision. Loader reads, promotion and new model dispatch refuse from then
+ * on, and a commit that began before this call is stale. The worker of a live claim sees the rows, stops its child
+ * and releases the claim; the call waits, outside any store write and within the bound of the child control, until
+ * the child is gone. Then it removes the index file of the hook path before it reports success. If the child cannot
+ * be stopped, or another worker claims the store while it stops, or the index file stays, the call fails and
+ * withdraws its rows, so that no row can block for ever. The store steps share one deadline, which starts with the
+ * call. When it is spent before the write, the call stops with `LOCK_BUSY` and writes nothing, and the caller
+ * retries. The wait for the child has its own bound and takes nothing from that deadline.
  */
 export function prepareForget(
   store: Store, deps: PurgeDeps, sessionIds: unknown, deadline: StoreDeadline = callDeadline(deps),
@@ -86,12 +92,8 @@ export function prepareForget(
   const nowMs = deps.now();
   const owner = withinTime(deadline, () => liveOwner(store, nowMs, deadline));
   if (!owner.ok) return owner;
-  if (owner.value !== null) {
-    const stopped = deps.children.stopOwned(owner.value);
-    if (!stopped.ok) return stopped;
-  }
   if (expired(deadline)) return err('LOCK_BUSY');
-  return purgeWrite(store, deadline, (tx, identity) => {
+  const recorded = purgeWrite(store, deadline, (tx, identity) => {
     const claim = readClaim(tx);
     if (!claim.ok) return claim;
     const live = claim.value !== null && claimIsLive(claim.value, identity.generation, nowMs) ? claim.value : null;
@@ -105,6 +107,53 @@ export function prepareForget(
     }
     return ok({ token });
   });
+  if (!recorded.ok) return recorded;
+  const stopped = owner.value === null ? ok(undefined) : awaitWorkerExit(store, deps, owner.value);
+  if (!stopped.ok) {
+    withdrawRows(store, deps, token);
+    return stopped;
+  }
+  return hideIndexOfForgotten(store, deps, token);
+}
+
+/** Remove the rows of one token from a prepare that failed. Nothing is forgotten yet, so no block may stay. */
+function withdrawRows(store: Store, deps: PurgeDeps, token: string): void {
+  purgeWrite(store, callDeadline(deps), tx => {
+    tx.run('DELETE FROM pending_purges WHERE token = ?', token);
+    return ok(undefined);
+  });
+}
+
+/**
+ * Wait for the child of the claim that was live when the rows were recorded. The rows keep every new claim out, so
+ * a live claim of another owner after the wait is a worker that this call did not stop, and it fails the call. Each
+ * read of the claim has a fresh deadline of its own, and no read keeps a store write open.
+ */
+function awaitWorkerExit(store: Store, deps: PurgeDeps, owner: ClaimInfo): ShellResult<void> {
+  const current = (): ShellResult<ClaimInfo | null> => liveOwner(store, deps.now(), callDeadline(deps));
+  const stopped = deps.children.stopOwned(owner, current);
+  if (!stopped.ok) return stopped;
+  const left = current();
+  if (!left.ok) return left;
+  return left.value !== null && !sameOwner(left.value, owner) ? curationErr('CURATION_CLAIM_HELD') : ok(undefined);
+}
+
+/**
+ * Close the hook path after the pending rows are committed: no hook may load an index that holds the text of the
+ * sessions that the archive is about to forget. The index file goes, and a writer that starts later sees the
+ * pending rows and writes none. A file that cannot be removed fails the call, and the archive forget does not run.
+ * Nothing is forgotten yet in that case, so the rows of this token are withdrawn, and the failed call leaves no
+ * block that nothing can clear. The marker only shortens the window in which a hook starts no worker: a marker
+ * that cannot be written costs a delay and fails nothing.
+ */
+function hideIndexOfForgotten(store: Store, deps: PurgeDeps, token: string): ShellResult<{ readonly token: string }> {
+  const removed = removeIndexFile(store.project, deps.archive);
+  if (!removed.ok) {
+    withdrawRows(store, deps, token);
+    return removed;
+  }
+  writeMarker(store.project, deps);
+  return ok({ token });
 }
 
 /**
@@ -182,7 +231,12 @@ export function completeForget(
   }
   const sessions = recordOutcome(store, deadline, token);
   if (!sessions.ok) return sessions;
-  return finishToken(store, deps, token, sessions.value, deadline);
+  const finished = finishToken(store, deps, token, sessions.value, deadline);
+  // The data is gone once the purge ran, also when its cleanup is open. The hook files follow the store: the marker
+  // goes and the index returns when no other forget is pending. A failed refresh leaves the index file absent, which
+  // is the safe state, and the next refresh restores it. It must not turn a purge that ran into a failure.
+  if (finished.ok || finished.error.code === 'CURATION_PURGE_INCOMPLETE') refreshIndexFile(store, deps, deadline);
+  return finished;
 }
 
 // ---- the deletion drain ----
@@ -284,16 +338,19 @@ function retentionPlan(
     items.push({ kind: 'put', item: after });
     if (after.state !== before.state) ops.push({ op: 'source-gone', itemId: before.id, fromState: before.state, toState: after.state });
   }
-  return ok({ nowMs, guard, items, ops, cursors: { named: [{ name: DELETIONS_CURSOR, position: cursor }] } });
+  return ok({
+    nowMs, guard, items, ops, expiredSessions: sessions, cursors: { named: [{ name: DELETIONS_CURSOR, position: cursor }] },
+  });
 }
 
 /**
  * Drain the archive deletion log before any budget check. First it finishes the recorded forgets that wait.
  * Then it reads at most 20 pages from the stored cursor until an empty page. A forget tombstone that no
  * pending token owns purges its sessions. A retention tombstone marks sources gone, keeps active items active
- * and expires a candidate whose sources are all gone; it never records a contradiction. Each page moves the
- * cursor in the transaction of its effects. A busy archive or store returns `LOCK_BUSY`, which is never a
- * batch failure. Run it again to continue.
+ * and expires a candidate whose sources are all gone; it never records a contradiction. In the same transaction
+ * it drops the position, parked ranges and signal keys of the session, which the archive never captures again.
+ * Each page moves the cursor in the transaction of its effects. A busy archive or store returns `LOCK_BUSY`,
+ * which is never a batch failure. Run it again to continue.
  *
  * All the store steps of one run share one deadline, which starts with the call. The run checks it before
  * each page and before each recorded forget. A spent deadline between pages ends the run with a report that
@@ -424,6 +481,3 @@ export function createForgetParticipant(options: ForgetOptions = {}): ForgetPart
   };
   return Object.freeze(participant);
 }
-
-/** The participant that the package exports: real archive, no child control yet, no stage files. */
-export const forgetParticipant: ForgetParticipant = createForgetParticipant();

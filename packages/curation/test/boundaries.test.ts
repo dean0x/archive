@@ -23,7 +23,6 @@ import { archive, noStages } from '../src/shell/ports.js';
 import { completeForget, createForgetParticipant, failClosedChildren, prepareForget } from '../src/shell/purge.js';
 import type { PurgeDeps } from '../src/shell/purge.js';
 import { settleDebt } from '../src/shell/store.js';
-import { registry } from '../../cli/src/registry.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import { sessionId } from './fixtures/real-archive.js';
 import { stoppedClock } from './fixtures/busy.js';
@@ -123,7 +122,7 @@ function filesImporting(match: (ref: ImportRef) => boolean): readonly string[] {
 
 // The node modules that the shell uses. A new module needs a reviewer's decision, so it is named here.
 const SHELL_NODE_MODULES: ReadonlySet<string> = new Set([
-  'node:crypto', 'node:fs', 'node:path', 'node:perf_hooks', 'node:sqlite', 'node:worker_threads',
+  'node:child_process', 'node:crypto', 'node:fs', 'node:os', 'node:path', 'node:perf_hooks', 'node:sqlite', 'node:worker_threads',
 ]);
 const ARCHIVE_ENTRY = '@internal/archive';
 const CONTRACT_ENTRY = '@internal/contract';
@@ -176,8 +175,8 @@ describe('package boundaries', () => {
   });
 
   // TP-159
-  it('binds the archive in one file, the narrow port', () => {
-    expect(filesImporting(ref => ref.spec === ARCHIVE_ENTRY)).toEqual(['shell/ports.ts']);
+  it('binds the archive in two files: the narrow port, and the three reads of the hook path', () => {
+    expect(filesImporting(ref => ref.spec === ARCHIVE_ENTRY)).toEqual(['shell/hook-archive.ts', 'shell/ports.ts']);
   });
 
   // TP-159
@@ -191,23 +190,125 @@ describe('package boundaries', () => {
     const valueImporters = filesImporting(ref => !ref.typeOnly && /^(node:)?fs(\/promises)?$/u.test(ref.spec));
     expect(valueImporters).toEqual(['shell/fsguard.ts']);
   });
+
+  // TP-159
+  it('keeps the child process imports in git.ts, which runs git, launch.ts, which starts the worker, and spawn.ts, which starts the claude command', () => {
+    expect(filesImporting(ref => !ref.typeOnly && ref.spec === 'node:child_process'))
+      .toEqual(['shell/git.ts', 'shell/launch.ts', 'shell/spawn.ts']);
+  });
+});
+
+// The hook path runs inside the hook process of the archive cli. It loads no SQLite, no thread and no child process
+// (amendment R-3, hook path without SQLite). The walk follows every run-time import that stays inside the package,
+// the dynamic ones too. A type-only import has no run-time effect and is not followed.
+describe('the hook path imports', () => {
+  const ROOTS = ['shell/loader.ts', 'shell/hooks.ts'];
+  const FORBIDDEN_FILES = ['shell/db.ts', 'shell/spawn.ts'];
+  const FORBIDDEN_MODULES = ['node:sqlite', 'node:worker_threads', 'node:child_process'];
+  const MAX_STEPS = 10_000;
+
+  /** Each file that the roots load at run time, with the specifiers that it names. */
+  function reachable(roots: readonly string[]): ReadonlyMap<string, readonly string[]> {
+    const reached = new Map<string, readonly string[]>();
+    const queue = [...roots];
+    for (let step = 0; step < MAX_STEPS && queue.length > 0; step += 1) {
+      const file = queue.shift();
+      if (file === undefined || reached.has(file)) continue;
+      const refs = importsOf(join(SRC, file)).filter(ref => !ref.typeOnly);
+      reached.set(file, refs.map(ref => ref.spec));
+      for (const { spec } of refs) {
+        if (!spec.startsWith('.')) continue;
+        const target = relative(SRC, resolve(SRC, dirname(file), spec.replace(/\.js$/u, '.ts')));
+        queue.push(target.split(sep).join('/'));
+      }
+    }
+    expect(queue, 'the walk ended before the queue was empty').toEqual([]);
+    return reached;
+  }
+
+  // TP-159
+  it('reaches no store file, no spawn file, no SQLite, no worker thread and no child process from the loader or the hook handler', () => {
+    const reached = reachable(ROOTS);
+
+    expect([...reached.keys()]).toEqual(expect.arrayContaining(['shell/loader.ts', 'shell/hooks.ts', 'shell/guarded-file.ts', 'shell/spawn-hint.ts']));
+    expect([...reached.keys()].filter(file => FORBIDDEN_FILES.includes(file))).toEqual([]);
+    for (const [file, specs] of reached) {
+      expect(specs.filter(spec => FORBIDDEN_MODULES.includes(spec)), file).toEqual([]);
+    }
+  });
+
+  // TP-159
+  it('lets the launcher start a process and nothing else that is forbidden', () => {
+    const reached = reachable(['shell/launch.ts']);
+
+    expect([...reached.keys()].filter(file => FORBIDDEN_FILES.includes(file))).toEqual([]);
+    for (const [file, specs] of reached) {
+      expect(specs.filter(spec => FORBIDDEN_MODULES.includes(spec) && spec !== 'node:child_process'), file).toEqual([]);
+    }
+  });
+
+  // TP-159
+  it('names the store, the command runner and the worker of the light entry only by dynamic import', () => {
+    const source = readFileSync(join(SRC, 'index.ts'), 'utf8');
+
+    const statics = [...source.matchAll(/^(?:import|export)\s(?!type\b)[^;]*?from\s'([^']+)';/gmu)].map(match => match[1]);
+    const dynamics = [...source.matchAll(/\bimport\('([^']+)'\)/gu)].map(match => match[1]);
+
+    expect(statics.sort()).toEqual(['./shell/hook-archive.js', './shell/hooks.js', './shell/launch.js', '@internal/contract', 'node:os']);
+    expect(dynamics.sort()).toEqual(['./shell/cli.js', './shell/lifecycle.js', './shell/worker.js']);
+  });
+
+  // TP-159
+  it('would notice a forbidden file: the same walk from the lifecycle reaches the store, the spawn file and its modules', () => {
+    const reached = reachable(['shell/lifecycle.ts']);
+    const modules = [...reached.values()].flat();
+
+    expect([...reached.keys()]).toEqual(expect.arrayContaining(FORBIDDEN_FILES));
+    expect(modules).toEqual(expect.arrayContaining(FORBIDDEN_MODULES.filter(module => module !== 'node:worker_threads')));
+  });
+
+  // TP-159
+  it('does not follow an import that is type-only, because it has no run-time effect', () => {
+    const typeOnly = importsOf(join(SRC, 'shell/hooks.ts')).filter(ref => ref.typeOnly).map(ref => ref.spec);
+
+    expect(typeOnly).toContain('./ports.js');
+    expect(reachable(['shell/hooks.ts']).has('shell/ports.ts')).toBe(false);
+  });
 });
 
 describe('no second path guard', () => {
   // TP-159
-  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets three files use it', () => {
+  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets eleven files use it', () => {
     expect([...new Set(specs('shell/fsguard.ts'))].sort()).toEqual(['@internal/contract', 'node:fs', 'node:path']);
     const users = filesImporting(ref => /(^|\/)fsguard\.js$/u.test(ref.spec));
-    expect(users).toEqual(['shell/db.ts', 'shell/errlog.ts', 'shell/store.ts']);
+    expect(users).toEqual([
+      'shell/children.ts', 'shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/executable.ts', 'shell/guarded-file.ts',
+      'shell/promote.ts', 'shell/purge-files.ts', 'shell/spawn-hint.ts', 'shell/spawn.ts', 'shell/store.ts',
+    ]);
   });
 
   // TP-159
-  it('calls the archive guardPath in every file that uses fsguard.ts, and declares no guard of its own', () => {
-    for (const file of ['shell/db.ts', 'shell/errlog.ts', 'shell/store.ts']) {
-      expect(readFileSync(join(SRC, file), 'utf8'), file).toMatch(/\.guardPath\(/u);
+  it('calls the archive guardPath or checkClaudeDir in every file that uses fsguard.ts for a project path, and declares no guard of its own', () => {
+    for (const file of [
+      'shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/guarded-file.ts', 'shell/promote.ts',
+      'shell/purge-files.ts', 'shell/spawn-hint.ts', 'shell/store.ts',
+    ]) {
+      expect(readFileSync(join(SRC, file), 'utf8'), file).toMatch(/\.(guardPath|checkClaudeDir)\(/u);
     }
     const copies = ALL.filter(file => ['guardPath', 'checkActiveProject', 'checkClaudeDir'].some(name => declaredNames(join(SRC, file)).has(name)));
     expect(copies).toEqual([]);
+  });
+
+  // TP-159
+  it('limits executable.ts to the checks of a file outside the project, which no project path guard covers', () => {
+    const used = importsOf(join(SRC, 'shell/executable.ts')).filter(ref => /(^|\/)fsguard\.js$/u.test(ref.spec)).flatMap(ref => ref.names);
+    expect([...used].sort()).toEqual(['findOnPath', 'inspectExecutable', 'physicalPath']);
+  });
+
+  // TP-159
+  it('limits spawn.ts to the working folder under the temp root, which no project path guard covers, and the umask', () => {
+    const used = importsOf(join(SRC, 'shell/spawn.ts')).filter(ref => !ref.typeOnly && /(^|\/)fsguard\.js$/u.test(ref.spec)).flatMap(ref => ref.names);
+    expect([...used].sort()).toEqual(['createWorkFolder', 'inspectTempRoot', 'removeWorkFolder', 'withUmask']);
   });
 
   // The archive decision is final: when the archive guard refuses a path, nothing is created or opened behind it.
@@ -420,12 +521,8 @@ describe('curation error codes', () => {
   });
 });
 
-describe('the PR 1 boundary: a library with no activation', () => {
-  const REGISTRATION_SLOTS = ['HookHandler', 'Install', 'Uninstall', 'Doctor', 'PurgeParticipant'];
-
-  function cliSources(): readonly string[] {
-    return sourceFiles(join(PACKAGES, 'cli', 'src'));
-  }
+describe('the package boundary: the activation sits in the cli, and the package exposes its light entry', () => {
+  const REGISTRATION_SLOTS = ['HookHandler'];
 
   interface Manifest {
     readonly dependencies?: Record<string, string>;
@@ -435,19 +532,6 @@ describe('the PR 1 boundary: a library with no activation', () => {
   function manifest(name: string): Manifest {
     return JSON.parse(readFileSync(join(PACKAGES, name, 'package.json'), 'utf8')) as Manifest;
   }
-
-  // TP-163
-  it('registers nothing in packages/cli: no curation import, no dependency and no registry entry', () => {
-    expect(cliSources().length).toBeGreaterThan(0);
-    const importers = cliSources().filter(file => importsOf(join(PACKAGES, 'cli', 'src', file)).some(ref => /curation/iu.test(ref.spec)));
-    expect(importers).toEqual([]);
-    expect(Object.keys(manifest('cli').dependencies ?? {}).sort()).toEqual(['@internal/archive', '@internal/contract']);
-    expect(registry.map(entry => entry.name)).toEqual([NAMES.archiveDir]);
-    for (const entry of registry) {
-      expect(entry).not.toHaveProperty('forget');
-      expect(entry).not.toHaveProperty('purge');
-    }
-  });
 
   // TP-163
   it('leaves the archive and the contract with no way to reach curation', () => {
@@ -460,19 +544,20 @@ describe('the PR 1 boundary: a library with no activation', () => {
   });
 
   // TP-163
-  it('uses no registration slot of the contract: no hook handler, install, uninstall, doctor or purge participant', () => {
-    const named = ALL.flatMap(file => importsOf(join(SRC, file)).filter(ref => ref.spec === CONTRACT_ENTRY).flatMap(ref => ref.names));
-    expect(named.filter(name => REGISTRATION_SLOTS.includes(name))).toEqual([]);
-    expect(named).toContain('ForgetParticipant');
+  it('types the lifecycle with the contract slots, and names the hook handler type in the hook module only', () => {
+    const namesIn = (files: readonly string[]): readonly string[] =>
+      files.flatMap(file => importsOf(join(SRC, file)).filter(ref => ref.spec === CONTRACT_ENTRY).flatMap(ref => ref.names));
+    expect(namesIn(ALL.filter(file => file !== 'shell/hooks.ts')).filter(name => REGISTRATION_SLOTS.includes(name))).toEqual([]);
+    expect(namesIn(['shell/hooks.ts'])).toEqual(expect.arrayContaining(REGISTRATION_SLOTS));
+    expect(namesIn(ALL)).toEqual(expect.arrayContaining(['ForgetParticipant', 'Install', 'Uninstall', 'Doctor', 'PurgeParticipant']));
   });
 
   // TP-163
-  it('exports only the library: the forget participant, the command descriptors and their formatters', () => {
+  it('exports the light entry only: the hook handlers, the lifecycle slots and the two internal commands', () => {
     expect(Object.keys(curation).sort()).toEqual([
-      'commands', 'createForgetParticipant', 'forgetParticipant', 'formatPurge', 'formatShow', 'formatStatus',
-      'purgeCommand', 'showCommand', 'statusCommand',
+      'doctor', 'forget', 'handlers', 'install', 'loadCuration', 'purge', 'runCurationCommand', 'runCurationWorker',
+      'uninstall',
     ]);
-    expect(Object.keys(curation.commands).sort()).toEqual(['purge', 'show', 'status']);
   });
 
   // TP-163

@@ -5,8 +5,14 @@ import { expect, it } from 'vitest';
 import * as ports from '../src/shell/ports.js';
 import { createArchiveStub, fixtureProjectRef } from './fixtures/archive-stub.js';
 
-it('binds only the required public archive functions', () => {
-  expect(ports).toHaveProperty('archive', {
+it('binds only the required public archive functions', async () => {
+  const loaded = await publicArchive.loadSecretScan();
+  if (!loaded.ok) return expect.unreachable();
+  const { scanSecrets, ...bound } = ports.archive;
+  expect(scanSecrets('ordinary text')).toEqual(loaded.value('ordinary text'));
+  expect(scanSecrets('x'.repeat(65_537))).toEqual(err('INPUT_TOO_LARGE'));
+  expect(Object.keys(ports.archive).sort()).toEqual([...Object.keys(bound), 'scanSecrets'].sort());
+  expect(bound).toEqual({
     checkActiveProject: publicArchive.checkActiveProject,
     checkClaudeDir: publicArchive.checkClaudeDir,
     guardPath: publicArchive.guardPath,
@@ -17,7 +23,6 @@ it('binds only the required public archive functions', () => {
     listDeletions: publicArchive.listDeletions,
     resolveCitation: publicArchive.resolveCitation,
     appendFeedback: publicArchive.appendFeedback,
-    scanSecrets: publicArchive.scanSecrets,
     writeAnchorSibling: publicArchive.writeAnchorSibling,
     readAnchorSibling: publicArchive.readAnchorSibling,
     removeAnchorSibling: publicArchive.removeAnchorSibling,

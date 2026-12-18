@@ -424,7 +424,7 @@ function itemIds(env: Env): readonly unknown[] {
 }
 
 function putItem(slug: string, mark: string, sessions: readonly SessionId[], over: Partial<RuleItem> = {}): ItemWrite {
-  const id = good(parseItemId(`${slug}-abc123`));
+  const id = good(parseItemId(`${slug}-abc123def456`));
   const item: RuleItem = {
     id, state: 'active', pinned: false, createdAtMs: T0, activeSinceMs: T0,
     fields: { type: 'lesson', title: `Title ${mark}`, line: `Line ${slug}`, body: `Body ${mark}`, why: `Why ${mark}` },

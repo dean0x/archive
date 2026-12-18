@@ -3,6 +3,7 @@ import { ERROR_CODES, err, ok, parseSessionId } from '@internal/contract';
 import type { ErrorCode, ForgetParticipant, ProjectRef, Result, SessionId } from '@internal/contract';
 import { registry as defaultRegistry } from '../registry.js';
 import type { Registration } from '../registry.js';
+import { loadRegistrations } from './load.js';
 import { counted, failure, success } from './types.js';
 import type { CommandResult } from './types.js';
 
@@ -95,8 +96,9 @@ function completeAll(p: ProjectRef, prepared: readonly Prepared[], outcome: { re
 
 /**
  * `forget <session_id>...` (contract 9.1a, 7.5). The order is the one of the contract: `prepare` of every participant,
- * then the archive forget, then `complete` of every prepared participant with the outcome of the archive. A retry
- * after any failure runs every step again; the archive finishes a delete that stopped.
+ * then the archive forget, then `complete` of every prepared participant with the outcome of the archive. Each module
+ * loads first, so a failed load stops the run before any participant or the archive acts. A retry after any failure
+ * runs every step again; the archive finishes a delete that stopped.
  */
 async function forgetIds(args: readonly string[], context: ForgetContext): Promise<CommandResult> {
   const ids = parseSessionIds(args);
@@ -104,7 +106,10 @@ async function forgetIds(args: readonly string[], context: ForgetContext): Promi
   const project = checkActiveProject(context.cwd);
   if (!project.ok) return failure(project.error.code);
   const p = project.value;
-  const prepared = prepareAll(p, forgetParticipants(context.registry ?? defaultRegistry), ids.value);
+  const registry = context.registry ?? defaultRegistry;
+  const modules = await loadRegistrations(registry);
+  if (!modules.ok) return failure(modules.error.code);
+  const prepared = prepareAll(p, forgetParticipants(registry), ids.value);
   if (!prepared.ok) return failure(prepared.error.code);
   const archived = await forgetSessions(p, ids.value);
   const completed = completeAll(p, prepared.value, { ok: archived.ok });
@@ -149,7 +154,8 @@ function parseHits(value: unknown): ItemHits | undefined {
  * `forget --match <regex>` (contract 7.5, 9.1a): list the sessions of the archive and the items of the participants
  * that still match. The archive scan runs first, then each participant with the same time budget. The output is session
  * ids and item ids, and never the matched text. A scan that did not finish, for any participant or the archive, is
- * reported as not clean, with the ids found so far, and the exit code is not zero. The run changes nothing.
+ * reported as not clean, with the ids found so far, and the exit code is not zero. Each module loads first, and a
+ * failed load stops the run before any scan. The run changes nothing.
  */
 async function matchIds(args: readonly string[], context: ForgetContext): Promise<CommandResult> {
   const regex = parseRegex(args);
@@ -157,11 +163,14 @@ async function matchIds(args: readonly string[], context: ForgetContext): Promis
   const project = checkActiveProject(context.cwd);
   if (!project.ok) return failure(project.error.code);
   const p = project.value;
+  const registry = context.registry ?? defaultRegistry;
+  const modules = await loadRegistrations(registry);
+  if (!modules.ok) return failure(modules.error.code);
   const archived = await matchSessions(p, regex.value, MATCH_BUDGET_MS);
   if (!archived.ok) return failure(archived.error.code);
   const items = new Set<string>();
   let complete = archived.value.complete;
-  for (const participant of forgetParticipants(context.registry ?? defaultRegistry)) {
+  for (const participant of forgetParticipants(registry)) {
     const result = callParticipant(() => participant.match(p, regex.value, MATCH_BUDGET_MS), parseHits);
     if (!result.ok) {
       complete = false;

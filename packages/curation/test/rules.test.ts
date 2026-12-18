@@ -40,8 +40,8 @@ function citation(index: number, seq = 1): Citation {
 
 const first = citation(1);
 const second = citation(2);
-const id = value(parseItemId('local-data-a1b2c3'));
-const newItemId = value(parseItemId('keep-data-s1t2u3'));
+const id = value(parseItemId('local-data-a1b2c3d4e5f6'));
+const newItemId = value(parseItemId('keep-data-s1t2u3v4w5x6'));
 const mainUser = { kind: 'user', agent: 'main' } as const;
 const assistant = { kind: 'assistant', agent: 'main' } as const;
 const subUser = { kind: 'user', agent: 'sub:fixture' as `sub:${AgentId}` } as const;

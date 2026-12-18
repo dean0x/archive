@@ -5,20 +5,25 @@ import {
   buildShow, buildStatus, citationOf, goneSource, notInstalled, summarizePending, viewSource,
 } from '../core/report.js';
 import type {
-  CitationView, ForgetResume, ItemCitation, Listing, PurgeCommandReport, ShowReport, StatusReport,
+  CitationView, ForgetResume, ItemCitation, Listing, MutationName, MutationReport, PromoteReport, PurgeCommandReport,
+  ShowReport, StatusReport,
 } from '../core/report.js';
 import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
 import { withTx } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
+import { refreshIndexFile } from './index-file.js';
 import { archive, noStages } from './ports.js';
 import type { StagePort } from './ports.js';
+import { dropAbsentIntent, promoteItem, recoverPromotion } from './promote.js';
+import type { PromoteEnv, PromotionOutcome, RecoveryOutcome } from './promote.js';
 import { DEFAULT_BUSY_MS, resumeRecorded, withStore } from './purge.js';
 import type { FinishArchive } from './purge.js';
 import { purgeItems, readPendingRows } from './purge-tx.js';
 import type { PendingRow } from './purge-tx.js';
 import {
-  countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked, readStateCounts,
+  applyUserMutation, countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked,
+  readReviewChanges, readStateCounts,
 } from './store.js';
 import type { StoredItem } from './store.js';
 
@@ -27,10 +32,10 @@ import type { StoredItem } from './store.js';
  * at the boundary and a run function that returns a result with a plain data report. The module registers
  * no route, no registry entry and no hook: the CLI composes these descriptors.
  */
-export type CommandName = 'status' | 'show' | 'purge';
+export type CommandName = 'status' | 'show' | 'purge' | 'promote' | MutationName;
 
-/** The archive reads that the commands use. The default is the bound public export. */
-export type CommandArchive = FinishArchive;
+/** The archive calls that the commands use. The default is the bound public export. */
+export type CommandArchive = FinishArchive & PromoteEnv['archive'];
 
 export interface CommandOptions {
   readonly archive?: CommandArchive;
@@ -101,10 +106,12 @@ function readStatus(store: Store, deadline: StoreDeadline): ShellResult<StatusRe
     if (!parked.ok) return parked;
     const budgets = readBudgets(tx);
     if (!budgets.ok) return budgets;
+    const changedItems = readReviewChanges(tx, budgets.value.lastReviewMs);
+    if (!changedItems.ok) return changedItems;
     return ok(buildStatus({
       identity: identity.value, counts: counts.value, pending: pending.value, goneSources: goneSources.value,
       notices: notices.value, parked: parked.value,
-      review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue },
+      review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue, changedItems: changedItems.value },
     }));
   });
 }
@@ -204,9 +211,15 @@ function resumeForgets(store: Store, deps: CommandDeps, deadline: StoreDeadline)
 
 function purgeItem(store: Store, itemId: ItemId, deps: CommandDeps, deadline: StoreDeadline): ShellResult<PurgeCommandReport> {
   const purged = purgeItems(store, deps, [itemId], deadline);
-  if (!purged.ok) return purged;
+  if (!purged.ok) {
+    // An open cleanup still removed the item, so the index file must follow the store. Any other refusal changed nothing.
+    if (purged.error.code === 'CURATION_PURGE_INCOMPLETE') refreshIndexFile(store, deps, deadline);
+    return purged;
+  }
   const forgets = resumeForgets(store, deps, deadline);
+  const refreshed = refreshIndexFile(store, deps, deadline);
   if (!forgets.ok) return forgets;
+  if (!refreshed.ok) return refreshed;
   const { items, history, graveyard, notices } = purged.value;
   return ok(Object.freeze({ itemId, removed: Object.freeze({ items, history, graveyard, notices }), forgets: forgets.value }));
 }
@@ -227,4 +240,103 @@ export const purgeCommand: CommandDescriptor<ItemCommandArgs, PurgeCommandReport
   },
 });
 
-export const commands = Object.freeze({ status: statusCommand, show: showCommand, purge: purgeCommand });
+function mutateItem(
+  store: Store, mutation: MutationName, itemId: ItemId, deps: CommandDeps, deadline: StoreDeadline,
+): ShellResult<MutationReport> {
+  const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
+  if (!state.ok) return state;
+  const outcome = applyUserMutation(store, { mutation, itemId, nowMs: deps.now(), generation: state.value.generation }, deadline);
+  if (!outcome.ok) return outcome;
+  // Also a mutation that found nothing to change brings the file in line, so a retry after a failed refresh repairs it.
+  const refreshed = refreshIndexFile(store, deps, deadline);
+  if (!refreshed.ok) return refreshed;
+  const { item, changed, revision } = outcome.value;
+  return ok(Object.freeze({ itemId, mutation, state: item.state, pinned: item.pinned, changed, revision }));
+}
+
+/**
+ * One command that changes one item through the common planner: one writer transaction, one text-free
+ * operation row, and one revision step. A mutation that finds the item already in the asked state writes
+ * nothing. An unknown item is `NOT_FOUND`, a state that the rules do not allow is `CURATION_TRANSITION`, and a
+ * disabled identity is `NOT_ACTIVE`: each changes nothing.
+ */
+function mutationCommand(name: MutationName): CommandDescriptor<ItemCommandArgs, MutationReport> {
+  return Object.freeze({
+    name,
+    parse: parseItemArgs,
+    run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<MutationReport> => {
+      const deps = depsOf(options);
+      return withStore(p, deps, (store, deadline) => mutateItem(store, name, args.itemId, deps, deadline));
+    },
+  });
+}
+
+/** Pin an item, so the curator cannot change it. A retired or promoted item cannot be pinned. */
+export const pinCommand = mutationCommand('pin');
+export const unpinCommand = mutationCommand('unpin');
+/** Retire an item on the word of the user. */
+export const retireCommand = mutationCommand('retire');
+/** Make a candidate active, as the user's explicit acceptance. */
+export const acceptCommand = mutationCommand('accept');
+/**
+ * Bring an item back. A retired or deprecated item becomes active again. A live item goes back to its last history
+ * version. An item that only exists as a graveyard copy returns from its newest copy, with its source links.
+ */
+export const restoreCommand = mutationCommand('restore');
+
+/**
+ * A conflict of a recorded promotion stays a report that changes nothing. The one exception is a recorded folder
+ * that is gone: no file is left to protect, so the stale intent goes and the user can promote again. A removal
+ * that fails leaves the conflict as it is.
+ */
+function conflictReport(
+  p: ProjectRef, itemId: ItemId, outcome: Extract<PromotionOutcome, { readonly kind: 'conflict' }>, deps: CommandDeps,
+): PromoteReport {
+  const dropped = dropAbsentIntent(p, itemId, deps);
+  return dropped.ok && dropped.value
+    ? Object.freeze({ kind: 'intent-dropped', itemId, path: outcome.path })
+    : Object.freeze({ kind: 'conflict', itemId, reason: outcome.reason, path: outcome.path });
+}
+
+function promoteReport(
+  p: ProjectRef, itemId: ItemId, outcome: PromotionOutcome, deps: CommandDeps,
+): PromoteReport {
+  return outcome.kind === 'conflict'
+    ? conflictReport(p, itemId, outcome, deps)
+    : Object.freeze({ kind: 'promoted', itemId, slug: outcome.slug, path: outcome.path, text: outcome.text });
+}
+
+function promoteOnce(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<PromoteReport> {
+  const recovered: ShellResult<RecoveryOutcome> = recoverPromotion(p, itemId, deps);
+  if (!recovered.ok) return recovered;
+  if (recovered.value.kind !== 'none') return ok(promoteReport(p, itemId, recovered.value, deps));
+  const promoted = promoteItem(p, itemId, deps);
+  return promoted.ok ? ok(promoteReport(p, itemId, promoted.value, deps)) : promoted;
+}
+
+/** A promoted item leaves the index: the file follows the store once the promotion or its recovery ends. */
+function promote(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<PromoteReport> {
+  const report = promoteOnce(p, itemId, deps);
+  if (!report.ok) return report;
+  const refreshed = withStore(p, deps, (store, deadline) => refreshIndexFile(store, deps, deadline));
+  return refreshed.ok ? report : refreshed;
+}
+
+/**
+ * Promote an active item to a skill, on the word of the user. It first finishes the recorded promotion of the item,
+ * if there is one; a recorded promotion that cannot finish is a conflict in the report, and a recorded folder
+ * that is gone is dropped (see `conflictReport`). Only an item with no recorded promotion starts a new one. The
+ * report carries the full skill text. Nothing is staged in git.
+ */
+export const promoteCommand: CommandDescriptor<ItemCommandArgs, PromoteReport> = Object.freeze({
+  name: 'promote',
+  parse: parseItemArgs,
+  run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<PromoteReport> =>
+    promote(p, args.itemId, depsOf(options)),
+});
+
+export const commands = Object.freeze({
+  status: statusCommand, show: showCommand, purge: purgeCommand,
+  pin: pinCommand, unpin: unpinCommand, retire: retireCommand, accept: acceptCommand, restore: restoreCommand,
+  promote: promoteCommand,
+});
