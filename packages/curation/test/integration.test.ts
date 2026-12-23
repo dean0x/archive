@@ -260,7 +260,7 @@ describe('the two project checks on a real archive', () => {
 
     const checked = unwrap(archive.checkActiveProject(env.root));
 
-    expect(checked).toEqual({ root: env.root, projectId: env.project.projectId });
+    expect(checked).toEqual({ root: env.root, projectId: env.project.projectId, storeDir: env.project.storeDir });
     expect(archive.checkClaudeDir(env.root)).toEqual(ok(undefined));
   });
 
