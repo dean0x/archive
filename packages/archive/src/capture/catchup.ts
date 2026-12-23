@@ -105,7 +105,7 @@ export async function runCatchUp(
   for (const known of pending.slice(0, limit)) {
     examined += 1;
     last = known.id;
-    const located = locateSession(context.p, context.root, context.folders, known.id, context.cache, { requireAll: context.managed === true });
+    const located = locateSession(context.p, context.root, context.folders, known.id, context.cache);
     if (!located.ok) continue;
     const sources = sourcesToRead(context, located.value, known.id, known);
     // A source that fails its checks, or that cannot be read, is not this run's work.

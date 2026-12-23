@@ -16,6 +16,7 @@ import type { SessionSource } from '../parser/session.js';
 import { checkActiveProject, recheckProject, standaloneWorkerProject } from '../project.js';
 import { createRedactionRunner } from '../redact/runner.js';
 import type { RedactionRunner, ThreadRunner } from '../redact/runner.js';
+import { findHeader } from '../store/headers.js';
 import { cleanStaging, repairAtStart } from '../store/repair.js';
 import { readState, writeState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
@@ -303,7 +304,8 @@ async function processGroup(context: Context, group: Group): Promise<Outcome> {
     return { kind: classify(code, 'source'), code };
   }
   const located = locateSession(context.p, context.root.value, folders.value, group.sessionId, context.cache, {
-    requireAll: context.consent !== undefined,
+    // The check before the first write covers every subagent file.
+    requireAll: context.consent !== undefined && !findHeader(context.p, group.sessionId).ok,
   });
   if (!located.ok) return { kind: classify(located.error.code, 'source'), code: located.error.code };
   return captureSources(context, {
@@ -342,7 +344,7 @@ function readChunk(context: Context, stray: readonly string[], names: readonly s
       entries.push({ name, item: read.value });
     } else if (context.consent?.isCurrent() === false) {
       return err('NOT_ACTIVE');
-    } else if (read.error.code === 'UNTRUSTED_FILE' || (context.consent !== undefined && read.error.code === 'IO_ERROR')) {
+    } else if (read.error.code === 'UNTRUSTED_FILE') {
       return read;
     } else if (read.error.code !== 'NOT_FOUND') {
       logCode(p, read.error.code);

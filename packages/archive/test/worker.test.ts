@@ -200,6 +200,17 @@ describe('managed capture', () => {
     expect(queueNames(p)).toEqual([]);
   });
 
+  it('continues a stored managed session that grows past the subagent limit', async () => {
+    const env = await marked();
+    const main = writeSession(p.root, SESSION, turn(p.root, 1));
+    expect(await capture(env)).toMatchObject({ done: 1 });
+    for (let i = 0; i <= 1_000; i += 1) writeSubagent(dirname(main), SESSION, `agent-${i}.jsonl`, []);
+    appendSourceFile(main, jsonl(turn(p.root, 2)));
+    expect(await capture(env)).toMatchObject({ done: 1 });
+    expect(storedEvents(p, SESSION)).toHaveLength(4);
+    expect(errorCodes(p)).toEqual([]);
+  });
+
   it('keeps the new item if the old worker cannot read it', async () => {
     const env = await marked();
     const next = sid(2);
