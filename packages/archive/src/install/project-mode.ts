@@ -51,6 +51,11 @@ export function writeProjectMode(p: ProjectRef, managed: boolean): Result<void> 
   return saved.ok ? syncDirectory(dirname(path)) : saved;
 }
 
+/** A prior init can stop after rename and before the directory flush. */
+export function flushProjectMode(p: ProjectRef): Result<void> {
+  return syncDirectory(p.storeDir);
+}
+
 export function withInitMainLock<T>(p: ProjectRef, run: () => Result<T>): Result<T> {
   return withLock(p, INIT_LOCK_WAIT_MS, INIT_WORKER_WAIT_MS, run);
 }

@@ -60,9 +60,16 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
     // A store that appears after preflight is handled by createProject's change check.
     if (!existing.ok && (managed || standAlone)) return existing;
     const current = existing.ok ? existing.value : undefined;
-    if (!managed && !standAlone && current !== undefined && isManagedProject(current)) {
-      managedRefusal = true;
-      return err('NOT_ACTIVE');
+    if (!managed && current !== undefined) {
+      if (!isManagedProject(current) && standAlone) return ok(true);
+      if (isManagedProject(current) && !standAlone) {
+        managedRefusal = true;
+        return err('NOT_ACTIVE');
+      }
+    }
+    if (managed && current !== undefined && isManagedProject(current)) {
+      const flushed = lifecycle.flushProjectMode(current);
+      if (!flushed.ok) return flushed;
     }
     const project = managed && current !== undefined && !isManagedProject(current)
       ? lifecycle.withInitMainLock(current, () => {

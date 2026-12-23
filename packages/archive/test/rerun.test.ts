@@ -179,7 +179,7 @@ describe('the strings outside sessions', () => {
   );
   const writeRemote = (remote: string) => writeFileSync(
     join(p.root, NAMES.dataDir, NAMES.project),
-    JSON.stringify({ schema: 1, project_id: PROJECT_ID, created_at: '2026-12-14T00:00:00Z', remote }) + '\n', { mode: 0o600 },
+    JSON.stringify({ schema: 1, project_id: PROJECT_ID, created_at: '2026-12-14T00:00:00Z', remote, managed: true }) + '\n', { mode: 0o600 },
   );
   const notes = () => readFileSync(join(archiveDir(), NAMES.feedback), 'utf8').trimEnd().split('\n').map(line => (JSON.parse(line) as FeedbackEvent).note);
   const projectFile = () => JSON.parse(readFileSync(join(p.root, NAMES.dataDir, NAMES.project), 'utf8')) as { project_id: string; remote: string | null };
@@ -192,7 +192,7 @@ describe('the strings outside sessions', () => {
     expect(report).toMatchObject({ sessions: 0, strings: true });
     expect(notes()[0]).toBe('clean note');
     expect(notes()[1]).toContain('[REDACTED:');
-    expect(projectFile().project_id).toBe(PROJECT_ID);
+    expect(projectFile()).toMatchObject({ project_id: PROJECT_ID, managed: true });
     expect(projectFile().remote).toContain('[REDACTED:');
     expect(leaks(SECRET)).toEqual([]);
     expect(state().strings_redaction_floor).toBe(RULESET_VERSION);

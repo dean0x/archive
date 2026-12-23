@@ -148,6 +148,21 @@ describe('TP-59 either failed project check stops the worker before a claim', ()
 });
 
 describe('managed worker commits', () => {
+  it('does not commit a stand-alone model result after the store becomes managed', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const path = join(rig.project.root, NAMES.dataDir, NAMES.project);
+    rig.script(request => {
+      writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), managed: true }));
+      return { result: Promise.resolve(ok([addLesson(userCitations(request, 2))])), stop: async () => ok(undefined) };
+    });
+    await rig.go();
+    expect(rig.requests).toHaveLength(1);
+    expect(rig.snapshot().items).toHaveLength(0);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'no-consent' });
+    expect(rig.requests).toHaveLength(1);
+  });
+
   it('does not start a model when the file changes between the progress commit and dispatch', async () => {
     const rig = createRig();
     const sessions = rig.seed(2, 3);

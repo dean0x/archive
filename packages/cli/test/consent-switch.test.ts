@@ -3,9 +3,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
-import { beforeEach, expect, it } from 'vitest';
+import { beforeEach, expect, it, vi } from 'vitest';
 import { claimOverflow, listQueue, raiseOverflow } from '../../archive/src/capture/queue.js';
 import { withLock } from '../../archive/src/lock.js';
+import { loadLifecycle } from '@internal/archive';
 import { runInit } from '../src/commands/init.js';
 import { runLifecycleCommand } from '../src/commands/run.js';
 import { registry } from '../src/registry.js';
@@ -176,4 +177,27 @@ it('requires a terminal and the flag to return a managed store to stand-alone mo
   const inode = statSync(recordPath(p)).ino;
   expect(await runLifecycleCommand('init', flag, { ...standAlone, terminal: true })).toMatchObject({ exitCode: 0, stdout: ['already initialized'] });
   expect(statSync(recordPath(p)).ino).toBe(inode);
+});
+
+it('waits for a live capture worker and leaves setup unchanged at the limit', async () => {
+  const env = managedEnv(p);
+  const lifecycle = unwrap(await loadLifecycle());
+  const fingerprint = unwrap(lifecycle.installFingerprint(p.root));
+  const files = [recordPath(p), settingsPath(p), join(p.root, NAMES.gitDir, NAMES.gitInfoDir, NAMES.gitExclude)];
+  const contents = files.map(path => readFileSync(path, 'utf8'));
+  writeFileSync(pidPath(p), JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }), { mode: 0o600 });
+  const began = signal();
+  const progress = vi.fn(began.send);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] });
+  try {
+    const result = runInit({ cwd: p.root, node: process.execPath, entry: bin, registry, env, progress });
+    await began.received;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await result).toMatchObject({ exitCode: 1, stderr: ['LOCK_BUSY: The archive is busy. Run init again in a moment.'] });
+    expect(progress).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(unwrap(lifecycle.installFingerprint(p.root))).toBe(fingerprint);
+  expect(files.map(path => readFileSync(path, 'utf8'))).toEqual(contents);
 });

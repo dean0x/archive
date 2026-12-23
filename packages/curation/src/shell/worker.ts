@@ -342,6 +342,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   const marked = markSlotUsed(store, held.handle, run.deadline());
   if (!marked.ok) return recordRunFailure(held, snapshot, marked.error.code, undefined);
   held.used = true;
+  if (!run.isCurrent()) return outcome('stale', 'NOT_ACTIVE');
   const child = deps.curator({
     p: run.p, batch: job.batch,
     checkLaunch: () => run.isCurrent() ? ok(undefined) : err('NOT_ACTIVE'),

@@ -5,11 +5,15 @@ import { HOOK_EVENTS, NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
 import { expect, it } from 'vitest';
 import { initializedRoot, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
+import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
-import { HINT_FILE } from '../../curation/src/core/hook-files.js';
+import { HINT_FILE, INDEX_FILE } from '../../curation/src/core/hook-files.js';
+import { CONTEXT_FRAME } from '../../curation/src/core/render.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const clean = { kind: 'clean', status: 0, stdout: '', stderr: '' };
+
+useFakeClaude();
 
 function setup(managed: boolean) {
   const root = initializedRoot(true);
@@ -68,4 +72,20 @@ it.each([false, true])('stops hooks and workers with a bad project record (manag
     expect(existsSync(join(archive, NAMES.queueDir))).toBe(false);
     expect(existsSync(join(archive, NAMES.workerPid))).toBe(false);
   }
+});
+
+it('loads curation notes without a mark and does not queue or start either worker', () => {
+  const { archive, env, store } = setup(true);
+  const root = env[NAMES.claudeProjectDirEnv];
+  const init = spawnWithStdin(process.execPath, ['--disable-warning=ExperimentalWarning', bin, 'init'], {
+    input: '', cwd: root ?? '', env,
+  });
+  expect(init).toMatchObject({ ...clean, stdout: 'initialized\n' });
+  const curation = join(store, NAMES.curationDir);
+  writeFileSync(join(curation, INDEX_FILE), JSON.stringify({
+    v: 1, project: PROJECT_ID, generation: 1, revision: 0, text: `${CONTEXT_FRAME}lesson: Keep the notes in view.`,
+  }), { mode: 0o600 });
+  expect(hook('SessionStart', env, 'compact')).toMatchObject({ ...clean, stdout: expect.stringContaining('Keep the notes in view.') });
+  expect(existsSync(join(curation, HINT_FILE))).toBe(false);
+  expect(existsSync(join(archive, NAMES.queueDir))).toBe(false);
 });
