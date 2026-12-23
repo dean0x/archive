@@ -36,6 +36,11 @@ it('refuses the entire file if another project has a bad time', () => {
   expect(readConsent(p, path)?.id).toBeNull();
 });
 
+it('applies the future time check only to the selected project', () => {
+  put(file({ [key]: row, '/other/.git': { ...row, at: '9999-01-01T00:00:00.000Z' } }));
+  expect(readConsent(p, path)).toMatchObject({ id: FIRST, at: AT });
+});
+
 it('does not accept duplicate at keys', () => {
   put(file().replace(`"at":"${AT}"`, `"at":"${AT}","at":"${AT}"`));
   expect(readConsent(p, path)?.id).toBeNull();

@@ -41,10 +41,10 @@ interface ConsentEntry {
   readonly at: string;
 }
 
-function utcTime(value: unknown): value is string {
-  if (typeof value !== 'string' || value.length !== 24) return false;
+function utcTime(value: string): number | undefined {
+  if (value.length !== 24) return undefined;
   const time = Date.parse(value);
-  return Number.isFinite(time) && new Date(time).toISOString() === value;
+  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : undefined;
 }
 
 /** A yes belongs to the real Git common folder, not to a checkout or the global switch. */
@@ -64,8 +64,10 @@ function consentEntry(p: ProjectRef, path: string): ConsentEntry | null {
   for (const [pathKey, row] of projects) {
     if (!absolute(pathKey) || !record(row) || !exactKeys(row, ['state', 'id', 'at']) ||
         (row.state !== 'on' && row.state !== 'off' && row.state !== 'no') ||
-        typeof row.id !== 'string' || !ID.test(row.id) || !utcTime(row.at)) return null;
-    if (pathKey === key && row.state === 'on' && Date.parse(row.at) <= Date.now()) active = { id: row.id, at: row.at };
+        typeof row.id !== 'string' || !ID.test(row.id) || typeof row.at !== 'string') return null;
+    const time = utcTime(row.at);
+    if (time === undefined) return null;
+    if (pathKey === key && row.state === 'on' && time <= Date.now()) active = { id: row.id, at: row.at };
   }
   return uniqueKeys(text, 4 + 4 * projects.length) ? active : null;
 }
