@@ -151,7 +151,7 @@ A cloned or pulled repo can carry files under `.archive/` and `.claude/` that th
 
 Stability rules:
 - A citation resolves after Claude Code deletes the source (`cleanupPeriodDays`: default 30, 90 on the development machine), because the archive has its own copy.
-- A forked session (`/branch`, `--fork-session`) gets a new session id and its own record. Its copied history becomes events of the new record too. The header field `forked_from` names the parent session id when the source shows it, else null. Recall shows a copied snippet once (11.3).
+- A forked session (`/branch`, `--fork-session`) gets a new session id. In managed mode, the archive does not store the fork (9.8). In stand-alone mode, the fork gets its own record. Its copied history becomes events of that record too. The header field `forked_from` names the parent session id when the source shows it, else null. Recall shows a copied snippet once (11.3).
 - A re-capture of the same source never renumbers. The archive finds entries that it already has by `source_uid` (4.2).
 - A delete (7.5) or a retention expiry (10) removes a session. Its citations then resolve to `{ deleted: true }`, never to other text. A deleted session is never captured again, even if its source still exists.
 - Tombstone line in `tombstones.jsonl`: `{ "n": <int from 1>, "session_id": "<uuid>", "deleted_at": "<ISO 8601 UTC>", "reason": "forget" | "retention" }`. `forget` means a user removed the session (for example because of a leaked secret): curation then purges every item and history entry that cites it. `retention` means an expiry: curation only marks the source as gone.
