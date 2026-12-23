@@ -206,27 +206,28 @@ function installed(git = false): ProjectRef {
 
 const readJson = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
 
-it('saves the old values before the first settings change and writes both keys', () => {
+it('leaves the user settings intact on install and uninstall, and saves no memory values', () => {
   const p = installed();
   mkdirSync(join(p.root, NAMES.claudeDir));
-  writeFileSync(settingsPath(p.root), JSON.stringify({ autoMemoryEnabled: true, keep: 1 }), { mode: 0o600 });
+  const settings = '{"autoMemoryEnabled":true,"autoDreamEnabled":false,"keep":1}';
+  writeFileSync(settingsPath(p.root), settings, { mode: 0o600 });
   expect(install(p)).toEqual(ok(undefined));
-  expect(readJson(dataPath(p.root, NAMES.archiveDir, NAMES.install))).toEqual({ autoMemoryEnabled: true });
-  expect(readJson(settingsPath(p.root))).toEqual({ autoMemoryEnabled: false, autoDreamEnabled: false, keep: 1 });
+  const record = readJson(dataPath(p.root, NAMES.archiveDir, NAMES.install));
+  expect(record).not.toHaveProperty('autoMemoryEnabled');
+  expect(record).not.toHaveProperty('autoDreamEnabled');
+  expect(readFileSync(settingsPath(p.root), 'utf8')).toBe(settings);
+  expect(uninstall(p)).toEqual(ok(undefined));
+  expect(readFileSync(settingsPath(p.root), 'utf8')).toBe(settings);
 });
 
-it('changes no byte on a second install and never overwrites the saved old values', () => {
+it('leaves older saved values and the current settings intact on install', () => {
   const p = installed();
   mkdirSync(join(p.root, NAMES.claudeDir));
-  writeFileSync(settingsPath(p.root), JSON.stringify({ autoMemoryEnabled: true }), { mode: 0o600 });
-  unwrap(install(p));
+  writeFileSync(settingsPath(p.root), '{"autoMemoryEnabled":true,"autoDreamEnabled":true}', { mode: 0o600 });
+  writeFileSync(dataPath(p.root, NAMES.archiveDir, NAMES.install), '{"autoMemoryEnabled":false}\n', { mode: 0o600 });
   const before = snapshot(p.root);
   expect(install(p)).toEqual(ok(undefined));
   expect(snapshot(p.root)).toEqual(before);
-  // A crash after the record and before the keys: the keys are back to the old values and the record stays.
-  writeFileSync(settingsPath(p.root), JSON.stringify({ autoMemoryEnabled: false, autoDreamEnabled: false }));
-  expect(install(p)).toEqual(ok(undefined));
-  expect(readJson(dataPath(p.root, NAMES.archiveDir, NAMES.install))).toEqual({ autoMemoryEnabled: true });
 });
 
 it('gives CONCURRENT_CHANGE when the install record fails its guard at the write step', () => {
@@ -240,8 +241,8 @@ it('restores old values, deletes keys that were absent and keeps every other key
   const p = installed();
   mkdirSync(join(p.root, NAMES.claudeDir));
   const foreign = { permissions: { allow: ['Bash(ls)'] }, hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] } };
-  writeFileSync(settingsPath(p.root), JSON.stringify({ ...foreign, autoMemoryEnabled: true }), { mode: 0o600 });
-  unwrap(install(p));
+  writeFileSync(settingsPath(p.root), JSON.stringify({ ...foreign, autoMemoryEnabled: false, autoDreamEnabled: false }), { mode: 0o600 });
+  writeFileSync(dataPath(p.root, NAMES.archiveDir, NAMES.install), '{"autoMemoryEnabled":true}\n', { mode: 0o600 });
   expect(uninstall(p)).toEqual(ok(undefined));
   expect(readJson(settingsPath(p.root))).toEqual({ ...foreign, autoMemoryEnabled: true });
   expect(existsSync(dataPath(p.root, NAMES.archiveDir, NAMES.install))).toBe(false);

@@ -1,5 +1,6 @@
 import { createProject } from './data-folder.js';
 import { withInstallLock, withPurgeLocks } from './install-lock.js';
+import { installHooks } from './install.js';
 import { registerMcp, removeMcp } from './mcp-register.js';
 import { installFingerprint } from './preflight.js';
 import { checkPurgeAllowed, finishPurge, findPurgeLeftover, purgeData } from './purge.js';
@@ -9,7 +10,7 @@ import { checkPurgeAllowed, finishPurge, findPurgeLeftover, purgeData } from './
  * process never loads this module: `launch.ts` imports it at the first call, so the hook path stays small (contract 9.5).
  */
 export const lifecycle = Object.freeze({
-  checkPurgeAllowed, createProject, finishPurge, findPurgeLeftover, installFingerprint, purgeData, registerMcp, removeMcp,
+  checkPurgeAllowed, createProject, finishPurge, findPurgeLeftover, installFingerprint, installHooks, purgeData, registerMcp, removeMcp,
   withInstallLock, withPurgeLocks,
 });
 

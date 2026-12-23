@@ -55,7 +55,7 @@ const readRecord = (root: string): unknown => JSON.parse(readFileSync(dataPath(r
 /** The hook entries that init of this bin records: the event and the exact command of each. */
 const ownHooks = (root: string) => unwrap(hookEntries(root, { node: process.execPath, entry: bin })).map(({ event, command }) => ({ event, command }));
 
-it.each([true, false])('writes the data folder, the settings keys, the install record and one hook entry per event (Git: %s)', git => {
+it.each([true, false])('writes the data folder, the install record and one hook entry per event (Git: %s)', git => {
   const root = fresh(git);
   const run = cli(root, 'init');
   expect(run).toMatchObject({ kind: 'clean', stdout: 'initialized\n', stderr: '' });
@@ -65,11 +65,12 @@ it.each([true, false])('writes the data folder, the settings keys, the install r
   // Curation installs its store only in a project with a git anchor; with none it stays inactive and init still succeeds.
   expect(existsSync(dataPath(root, NAMES.curationDir))).toBe(git);
   const settings = readSettings(root);
-  expect(settings).toMatchObject({ autoMemoryEnabled: false, autoDreamEnabled: false });
+  expect(settings).not.toHaveProperty('autoMemoryEnabled');
+  expect(settings).not.toHaveProperty('autoDreamEnabled');
   const expected = unwrap(hookEntries(root, { node: process.execPath, entry: bin }));
   expect(expected.map(spec => spec.event).sort()).toEqual([...HOOK_EVENTS].sort());
   for (const spec of expected) expect(hookCommands(settings, spec.event)).toEqual([spec.command]);
-  expect(readRecord(root)).toEqual({ hooks: ownHooks(root) });
+  expect(readRecord(root)).toEqual({ nativeMemoryUntouched: true, hooks: ownHooks(root) });
 });
 
 it('changes no byte on a second run and says so', () => {
@@ -80,16 +81,16 @@ it('changes no byte on a second run and says so', () => {
   expect(snapshot(root, ['.git'])).toEqual(before);
 });
 
-it('keeps the settings of the user and saves the old values that it changes', () => {
+it('keeps user settings without saving native memory values', () => {
   const root = fresh(false);
   mkdirSync(join(root, NAMES.claudeDir));
   const mine = { permissions: { allow: ['Bash(ls)'] }, autoMemoryEnabled: true, hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] } };
   writeFileSync(settingsPath(root), JSON.stringify(mine), { mode: 0o600 });
   expect(cli(root, 'init')).toMatchObject({ stdout: 'initialized\n' });
-  expect(readSettings(root)).toMatchObject({ permissions: mine.permissions, autoMemoryEnabled: false });
+  expect(readSettings(root)).toMatchObject({ permissions: mine.permissions, autoMemoryEnabled: true });
   expect(hookCommands(readSettings(root), 'Stop')).toHaveLength(2);
   expect(hookCommands(readSettings(root), 'Stop')).toContain('echo mine');
-  expect(readRecord(root)).toEqual({ autoMemoryEnabled: true, hooks: ownHooks(root) });
+  expect(readRecord(root)).toEqual({ nativeMemoryUntouched: true, hooks: ownHooks(root) });
 });
 
 it('prints the code of a refusal and leaves the tree and the settings byte-identical', () => {
@@ -162,11 +163,10 @@ it('refuses an empty data folder from another tool and changes nothing', () => {
 const STATES = [
   { name: 'only the data folder', steps: 1 },
   { name: 'the data folder and the install record', steps: 2 },
-  { name: 'the data folder, the install record and the keys', steps: 3 },
-  { name: 'every step but the last hook entries', steps: 4 },
+  { name: 'some of the hook entries', steps: 3 },
 ];
 
-it.each(STATES)('completes from $name and keeps the old values that the first run saved', async ({ steps }) => {
+it.each(STATES)('completes from $name and leaves native memory unchanged', async ({ steps }) => {
   const root = fresh(true);
   mkdirSync(join(root, NAMES.claudeDir));
   writeFileSync(settingsPath(root), JSON.stringify({ autoMemoryEnabled: true }), { mode: 0o600 });
@@ -174,20 +174,21 @@ it.each(STATES)('completes from $name and keeps the old values that the first ru
   const lifecycle = unwrap(await loadLifecycle());
   const p = unwrap(lifecycle.createProject(plan));
   if (steps >= 2) unwrap(install(p));
-  if (steps >= 4) {
+  if (steps >= 3) {
     const specs = unwrap(hookEntries(root, { node: process.execPath, entry: bin }));
     unwrap(settingsFile.merge(p, { hooks: specs.slice(0, 2) }));
   }
   const run = await runInit(context(root));
   expect(run).toMatchObject({ exitCode: 0, stderr: [] });
-  expect(readRecord(root)).toEqual({ autoMemoryEnabled: true, hooks: ownHooks(root) });
+  expect(readRecord(root)).toEqual({ nativeMemoryUntouched: true, hooks: ownHooks(root) });
   const settings = readSettings(root);
-  expect(settings).toMatchObject({ autoMemoryEnabled: false, autoDreamEnabled: false });
+  expect(settings).toMatchObject({ autoMemoryEnabled: true });
+  expect(settings).not.toHaveProperty('autoDreamEnabled');
   for (const event of HOOK_EVENTS) expect(hookCommands(settings, event)).toHaveLength(1);
   expect(await runInit(context(root))).toMatchObject({ stdout: ['already initialized'] });
 });
 
-it('removes its own hook entries and restores the old values on uninstall, and keeps the data', () => {
+it('preserves native memory across init and uninstall, and keeps the data', () => {
   const root = fresh(false);
   mkdirSync(join(root, NAMES.claudeDir));
   const mine = { permissions: { allow: ['Bash(ls)'] }, autoMemoryEnabled: true };
@@ -197,7 +198,7 @@ it('removes its own hook entries and restores the old values on uninstall, and k
   expect(readSettings(root)).toEqual(mine);
   expect(existsSync(dataPath(root, NAMES.archiveDir, NAMES.install))).toBe(false);
   expect(existsSync(dataPath(root, NAMES.project))).toBe(true);
-  // A later init saves the values of that time again.
+  // A later init can use the same data.
   expect(cli(root, 'init')).toMatchObject({ stdout: 'initialized\n' });
 }, 40_000);
 

@@ -9,6 +9,7 @@ import { unwrapEnvelope } from '../core/envelope.js';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { MIN_CLAUDE_VERSION, isInside, parseVersion, versionAtLeast } from '../core/install.js';
+import type { CuratorModel } from '../core/model.js';
 import type { CuratorDelta } from '../core/schema.js';
 import { createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
 import type { FileIdentity } from './fsguard.js';
@@ -16,6 +17,9 @@ import { randomSuffix } from './guarded-file.js';
 import { safeConfigDirectory, safeSearchPath } from './executable.js';
 import { validateExecutable } from './install.js';
 import type { EnvMap } from './install.js';
+import { readCuratorModel } from './model-config.js';
+import { archive as realArchive, noStages } from './ports.js';
+import { DEFAULT_BUSY_MS } from './purge.js';
 import type { ArchivePort } from './ports.js';
 
 // The one place that starts the `claude` command: the version probe and the model call. Every start passes the
@@ -224,10 +228,13 @@ interface Started {
   readonly folder: Folder;
 }
 
-function launch(path: string, folder: Folder, base: Readonly<Record<string, string>>, deps: Resolved): ShellResult<ChildLike> {
+function launch(
+  path: string, folder: Folder, base: Readonly<Record<string, string>>, model: CuratorModel | undefined, deps: Resolved,
+): ShellResult<ChildLike> {
   try {
     const env = { ...base, TMPDIR: folder.root, ...CONTEXT_OFF };
-    return ok(deps.spawn(path, CURATOR_ARGV, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] }));
+    const args = model === undefined ? CURATOR_ARGV : [...CURATOR_ARGV, '--model', model];
+    return ok(deps.spawn(path, args, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] }));
   } catch {
     return err('IO_ERROR');
   }
@@ -248,13 +255,15 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started> {
   if (version === undefined || !versionAtLeast(version, MIN_CLAUDE_VERSION)) return curationErr('CURATION_VERSION');
   const trusted = validateExecutable(request.p, deps);
   if (!trusted.ok) return trusted;
+  const model = readCuratorModel(request.p, { archive: realArchive, stages: noStages, busyMs: DEFAULT_BUSY_MS });
+  if (!model.ok) return model;
   const source = deps.env();
   const base = baseEnv(request.p, source);
   if (!base.ok) return base;
   return withUmask(PRIVATE_UMASK, () => {
     const folder = openFolder(request.p, source, deps);
     if (!folder.ok) return folder;
-    const child = launch(trusted.value.path, folder.value, base.value, deps);
+    const child = launch(trusted.value.path, folder.value, base.value, model.value, deps);
     if (child.ok) return ok({ child: child.value, folder: folder.value });
     removeWorkFolder(folder.value.path, folder.value.identity);
     return child;

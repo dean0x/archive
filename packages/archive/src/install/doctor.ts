@@ -24,10 +24,8 @@ import { listHookCommands, readSettingsFile } from './settings-file.js';
 import { listTempFolders } from './temp-folders.js';
 
 const MAX_ENTRIES = 100_000;
-const OWNED_KEYS = ['autoMemoryEnabled', 'autoDreamEnabled'] as const;
 const DEFAULT_CLEANUP_DAYS = 30;
 const LOW_CLEANUP_DAYS = 7;
-const AUTO_MEMORY_ENV = 'CLAUDE_CODE_DISABLE_AUTO_MEMORY';
 const LEGACY_STORE_NOTE = 'This store is in the project folder. To get the new place: archive uninstall --purge, then archive init. This deletes the stored sessions.';
 
 export interface DoctorOptions {
@@ -68,7 +66,6 @@ export interface DoctorReport {
   /** The index file that the user must remove, when one fails the guards. */
   readonly indexToRemove: string | null;
   readonly settings: {
-    readonly keysNotOff: readonly string[];
     readonly cleanupPeriodDays: { readonly value: number; readonly known: boolean; readonly low: boolean };
     readonly envProblems: readonly string[];
     readonly disableAllHooks: boolean;
@@ -127,13 +124,10 @@ function reportSettings(files: readonly Settings[], env: NodeJS.ProcessEnv): Doc
   for (const file of files) {
     const section = file['env'];
     if (!isObject(section)) continue;
-    if (section[AUTO_MEMORY_ENV] === '0') envProblems.push(`${AUTO_MEMORY_ENV}=0 in settings`);
     if (Object.hasOwn(section, NAMES.internalEnv)) envProblems.push(`${NAMES.internalEnv} in settings`);
   }
-  if (env[AUTO_MEMORY_ENV] === '0') envProblems.push(`${AUTO_MEMORY_ENV}=0 in environment`);
   if (env[NAMES.internalEnv] !== undefined) envProblems.push(`${NAMES.internalEnv} in environment`);
   return {
-    keysNotOff: OWNED_KEYS.filter(key => effective(key) !== false),
     cleanupPeriodDays: { value, known, low: value < LOW_CLEANUP_DAYS },
     envProblems: [...new Set(envProblems)],
     disableAllHooks: files.some(file => file['disableAllHooks'] === true),

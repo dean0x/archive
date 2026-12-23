@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NAMES } from '@internal/contract';
@@ -76,6 +76,29 @@ describe('init', () => {
     expect(await runInit(context(worktree))).toMatchObject({ exitCode: 0, stdout: ['initialized'] });
     expect(fake.calls().every(call => call.cwd === root)).toBe(true);
     expect(fake.entries(root)[NAME]).toMatchObject(ours);
+    expect(existsSync(settingsPath(root))).toBe(true);
+    expect(existsSync(settingsPath(worktree))).toBe(false);
+  });
+
+  it('replaces its hooks and MCP entry after the Node path changes', async () => {
+    const root = fresh();
+    const node = join(fake.dir, 'other-node');
+    symlinkSync(process.execPath, node);
+    await runInit(context(root));
+    const settings = JSON.parse(readFileSync(settingsPath(root), 'utf8')) as { hooks: Record<string, { hooks: { command: string; type: string }[] }[]> };
+    const foreign = `'${process.execPath}' '${bin}.other' hook Stop`;
+    settings.hooks['Stop']?.push({ hooks: [{ command: foreign, type: 'command' }] });
+    writeFileSync(settingsPath(root), JSON.stringify(settings));
+    const next = { ...context(root), node };
+    expect(await runInit(next)).toMatchObject({ exitCode: 0, stdout: ['initialized'] });
+    const hooks = (JSON.parse(readFileSync(settingsPath(root), 'utf8')) as typeof settings).hooks;
+    for (const [event, groups] of Object.entries(hooks)) {
+      const commands = groups.flatMap(group => group.hooks.map(hook => hook.command));
+      expect(commands).toEqual(event === 'Stop' ? [foreign, `'${node}' '${ours.args[0]}' hook Stop`] : [`'${node}' '${ours.args[0]}' hook ${event}`]);
+    }
+    expect(fake.entries(root)).toEqual({ [NAME]: expect.objectContaining({ command: node, args: ours.args }) });
+    expect(verbs()).toEqual(['get', 'add', 'get', 'remove', 'add']);
+    expect(await runInit(next)).toMatchObject({ exitCode: 0, stdout: ['already initialized'] });
   });
 
   it('keeps an entry with our name and another command, and reports it', async () => {
@@ -91,7 +114,7 @@ describe('init', () => {
   it('keeps the entry after its command was replaced since the first init', async () => {
     const root = fresh();
     await runInit(context(root));
-    fake.seed(root, NAME, { command: '/usr/bin/true', args: ours.args });
+    fake.seed(root, NAME, { command: '/usr/bin/true', args: [`${bin}.other`, 'mcp'] });
     const run = await runInit(context(root));
     expect(run).toMatchObject({ exitCode: 0, stdout: ['already initialized', expect.stringContaining('not ours')] });
     expect(fake.entries(root)[NAME]).toMatchObject({ command: '/usr/bin/true' });
@@ -136,7 +159,7 @@ describe('uninstall', () => {
   it.each([false, true])('keeps an entry whose command was replaced and says so (purge: %s)', async purge => {
     const root = fresh();
     await runInit(context(root));
-    fake.seed(root, NAME, { command: '/usr/bin/true', args: ours.args });
+    fake.seed(root, NAME, { command: '/usr/bin/true', args: [`${bin}.other`, 'mcp'] });
     const run = await runUninstall(context(root), { purge });
     expect(run).toMatchObject({ exitCode: 0, stdout: [expect.stringMatching(/^uninstalled/u), expect.stringContaining('not ours')] });
     expect(verbs().filter(verb => verb === 'remove')).toEqual([]);
@@ -159,7 +182,9 @@ describe('uninstall', () => {
     const root = fresh();
     await runInit(context(root));
     vi.stubEnv('PATH', envWithoutClaude()['PATH']);
-    expect(await runUninstall(context(root), { purge: false })).toMatchObject({ exitCode: 0, stdout: ['uninstalled'] });
+    expect(await runUninstall(context(root), { purge: false })).toMatchObject({ exitCode: 0, stdout: [
+      'uninstalled', `The MCP entry can still be there. To remove it, run in this project: claude mcp remove ${NAME} -s local`,
+    ] });
   });
 
   it.each([false, true])('gives IO_ERROR when claude cannot remove our own entry, keeps the entry and the data, and a new run finishes (purge: %s)', async purge => {

@@ -32,6 +32,7 @@ export interface SettingsMerge {
   /** Top-level keys to set. */
   readonly keys?: Readonly<Json>;
   readonly hooks?: readonly HookSpec[];
+  readonly replaceHooks?: readonly HookSpec[];
 }
 
 export interface SettingsRemoval {
@@ -226,6 +227,11 @@ function apply(p: ProjectRef, change: Change, options: SettingsOptions | undefin
 export function mergeSettings(p: ProjectRef, entries: SettingsMerge, options?: SettingsOptions): Result<SettingsWrite> {
   return apply(p, draft => {
     let changed = setKeys(draft, entries.keys);
+    for (const spec of entries.replaceHooks ?? []) {
+      const removed = removeHook(draft, spec);
+      if (!removed.ok) return removed;
+      changed ||= removed.value;
+    }
     for (const spec of entries.hooks ?? []) {
       const added = addHook(draft, spec);
       if (!added.ok) return added;

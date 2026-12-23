@@ -9,10 +9,8 @@ import { listHookCommands, mergeSettings, readSettings, removeSettings } from '.
 
 const INSTALL_BYTES = 64 * 1024;
 const INSTALL_PATH = archivePath(NAMES.install);
-// Design rule: no native auto memory or dreaming where the modules run (contract 9.3).
-const OWNED_KEYS = Object.freeze({ autoMemoryEnabled: false, autoDreamEnabled: false });
-type OwnedValues = Omit<InstallState, 'hooks'>;
-const KEY_NAMES = Object.freeze(Object.keys(OWNED_KEYS)) as readonly (keyof OwnedValues & string)[];
+const LEGACY_MEMORY_KEYS = ['autoMemoryEnabled', 'autoDreamEnabled'] as const;
+const FRESH_INSTALL = Object.freeze({ nativeMemoryUntouched: true } as const);
 
 /** A guard that failed at a write step passed in the preflight, so something changed in between. */
 function writeGuard(p: ProjectRef): Result<void> {
@@ -32,11 +30,7 @@ function readRecord(p: ProjectRef): Result<InstallState | undefined> {
   return record.ok ? record : err('UNTRUSTED_FILE');
 }
 
-/**
- * Step 2 of `init` after the data folder exists (contract 9.1): save the old values of the two settings keys in
- * `install.json`, then write the keys. The record comes first and an existing record is never overwritten, so a crash
- * at any point leaves the old values safe and a rerun finishes the work.
- */
+/** Write the install record before the hooks. An existing record stays intact. */
 export function install(p: ProjectRef): Result<void> {
   const active = recheckProject(p);
   if (!active.ok) return active;
@@ -44,18 +38,9 @@ export function install(p: ProjectRef): Result<void> {
   if (!guard.ok) return guard;
   const record = readRecord(p);
   if (!record.ok) return record;
-  if (record.value === undefined) {
-    const current = readSettings(p.root);
-    if (!current.ok) return current;
-    const old: Record<string, unknown> = {};
-    for (const key of KEY_NAMES) {
-      if (Object.hasOwn(current.value.settings, key)) old[key] = current.value.settings[key];
-    }
-    const saved = atomicWrite(storePath(p, INSTALL_PATH), `${JSON.stringify(old)}\n`);
-    if (!saved.ok) return saved.error.code === 'UNTRUSTED_FILE' ? err('CONCURRENT_CHANGE') : saved;
-  }
-  const written = mergeSettings(p, { keys: OWNED_KEYS });
-  return written.ok ? ok(undefined) : written;
+  if (record.value !== undefined) return ok(undefined);
+  const saved = atomicWrite(storePath(p, INSTALL_PATH), `${JSON.stringify(FRESH_INSTALL)}\n`);
+  return !saved.ok && saved.error.code === 'UNTRUSTED_FILE' ? err('CONCURRENT_CHANGE') : saved;
 }
 
 const sameHook = (a: InstallHook, b: InstallHook): boolean => a.event === b.event && a.command === b.command;
@@ -84,9 +69,30 @@ export function recordHooks(p: ProjectRef, specs: readonly HookSpec[]): Result<v
   if (hooks.length === known.length && hooks.every((hook, index) => known[index] !== undefined && sameHook(hook, known[index]))) {
     return ok(undefined);
   }
-  const saved = atomicWrite(storePath(p, INSTALL_PATH), `${JSON.stringify({ ...record.value, hooks })}\n`);
+  const saved = atomicWrite(storePath(p, INSTALL_PATH), `${JSON.stringify({ ...(record.value ?? FRESH_INSTALL), hooks })}\n`);
   if (!saved.ok) return saved.error.code === 'UNTRUSTED_FILE' ? err('CONCURRENT_CHANGE') : saved;
   return ok(undefined);
+}
+
+const recordedSpecs = (record: InstallState | undefined): readonly HookSpec[] =>
+  (record?.hooks ?? []).map(({ event, command }) => ({ event, command, timeout: HOOK_TIMEOUT_SECONDS }));
+
+/** Replace recorded commands in one settings write. Keep both sets in the record until the write completes. */
+export function installHooks(p: ProjectRef, specs: readonly HookSpec[]): Result<void> {
+  const active = recheckProject(p);
+  if (!active.ok) return active;
+  const record = readRecord(p);
+  if (!record.ok) return record;
+  const settings = readSettings(p.root);
+  if (!settings.ok) return settings;
+  const stale = recordedSpecs(record.value).filter(known => !specs.some(spec => sameHook(known, spec)));
+  const duplicates = specs.filter(spec =>
+    listHookCommands(settings.value.settings, spec.event).filter(command => command === spec.command).length > 1);
+  const saved = recordHooks(p, specs);
+  if (!saved.ok) return saved;
+  const merged = mergeSettings(p, { hooks: specs, replaceHooks: [...stale, ...duplicates] });
+  if (!merged.ok) return merged;
+  return stale.length === 0 ? ok(undefined) : recordHooks(p, specs);
 }
 
 /** True when no owned entry exists and a command looks like the hook command of this tool (the rule of `doctor`). */
@@ -112,7 +118,7 @@ export function ownedHooks(p: ProjectRef, source: HookCommandSource): Result<rea
   if (!active.ok) return active;
   const record = readRecord(p);
   if (!record.ok) return record;
-  const recorded = (record.value?.hooks ?? []).map(({ event, command }): HookSpec => ({ event, command, timeout: HOOK_TIMEOUT_SECONDS }));
+  const recorded = recordedSpecs(record.value);
   const parts = hookParts(p.root, source);
   if (!parts.ok && recorded.length === 0) return parts;
   const owned = [...recorded];
@@ -124,10 +130,7 @@ export function ownedHooks(p: ProjectRef, source: HookCommandSource): Result<rea
   return parts.ok && onlyLookAlikes(settings.value.settings, owned, parts.value) ? err('SETTINGS_UNTRUSTED') : ok(owned);
 }
 
-/**
- * Put the old values back from `install.json`: a saved value is restored and a key that was absent is deleted. Then
- * remove the record, so a later `init` saves the values of that day. Keys of the user and every other file stay.
- */
+/** Restore the native memory values of an older install, then remove the install record. */
 export function uninstall(p: ProjectRef): Result<void> {
   const active = recheckProject(p);
   if (!active.ok) return active;
@@ -137,9 +140,10 @@ export function uninstall(p: ProjectRef): Result<void> {
   if (!record.ok) return record;
   if (record.value === undefined) return ok(undefined);
   const saved = record.value;
+  if (saved.nativeMemoryUntouched) return removePrivate(storePath(p, INSTALL_PATH));
   const restore: Record<string, unknown> = {};
   const unset: string[] = [];
-  for (const key of KEY_NAMES) {
+  for (const key of LEGACY_MEMORY_KEYS) {
     if (Object.hasOwn(saved, key)) restore[key] = saved[key];
     else unset.push(key);
   }

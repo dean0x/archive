@@ -202,29 +202,30 @@ it('says unknown for the index size when the archive folder cannot be listed', (
   chmodSync(folder, 0o700);
 });
 
-it('reports a different value of the two keys, and a low or unknown cleanup period', () => {
+it('reports the cleanup period and leaves native memory settings out of the report', () => {
   const user = join(homedir(), 'claude-config');
   mkdirSync(user, { recursive: true });
   folders.push(user);
   expect(report().settings).toMatchObject({
-    keysNotOff: ['autoMemoryEnabled', 'autoDreamEnabled'], cleanupPeriodDays: { value: 30, known: false, low: false },
+    cleanupPeriodDays: { value: 30, known: false, low: false },
   });
   writeFileSync(join(user, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 3, autoMemoryEnabled: false }));
   const env = { HOME: homedir(), [NAMES.claudeConfigDirEnv]: user };
   expect(report({ env }).settings).toMatchObject({
-    keysNotOff: ['autoDreamEnabled'], cleanupPeriodDays: { value: 3, known: true, low: true },
+    cleanupPeriodDays: { value: 3, known: true, low: true },
   });
+  expect(report({ env }).settings).not.toHaveProperty('keysNotOff');
   unwrap(mergeSettings(p, { keys: { autoMemoryEnabled: false, autoDreamEnabled: false, cleanupPeriodDays: 30 } }));
-  expect(report({ env }).settings).toMatchObject({ keysNotOff: [], cleanupPeriodDays: { value: 30, known: true, low: false } });
+  expect(report({ env }).settings).toMatchObject({ cleanupPeriodDays: { value: 30, known: true, low: false } });
 });
 
-it('reports the settings env keys and the environment that break the recursion guard or native memory', () => {
+it('reports the settings env keys and the environment that break the recursion guard', () => {
   unwrap(mergeSettings(p, { keys: { disableAllHooks: true, env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0', [NAMES.internalEnv]: '1' } } }));
   const result = report({ env: { HOME: homedir(), [NAMES.internalEnv]: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0' } });
   expect(result.settings.disableAllHooks).toBe(true);
   expect(result.settings.envProblems).toEqual([
-    'CLAUDE_CODE_DISABLE_AUTO_MEMORY=0 in settings', `${NAMES.internalEnv} in settings`,
-    'CLAUDE_CODE_DISABLE_AUTO_MEMORY=0 in environment', `${NAMES.internalEnv} in environment`,
+    `${NAMES.internalEnv} in settings`,
+    `${NAMES.internalEnv} in environment`,
   ]);
 });
 

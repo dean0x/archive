@@ -3,6 +3,7 @@ import type { Doctor, ForgetParticipant, Install, ProjectRef, PurgeParticipant, 
 import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
+import type { CuratorModel } from '../core/model.js';
 import { doctor as runDoctor } from './doctor.js';
 import type { DoctorDeps, DoctorReport } from './doctor.js';
 import { git as realGit } from './git.js';
@@ -10,6 +11,7 @@ import type { GitPort } from './git.js';
 import { install as installCuration, uninstall as uninstallCuration, validateExecutable as validateRecord } from './install.js';
 import type { EnvMap, InstallDeps } from './install.js';
 import { createReleaseWait } from './children.js';
+import { setCuratorModel } from './model-config.js';
 import { archive as realArchive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
 import { DEFAULT_BUSY_MS, createForgetParticipant, failClosedChildren } from './purge.js';
@@ -47,6 +49,7 @@ export interface LifecycleOptions {
 /** The lifecycle of curation, typed with the contract. A curation error code is mapped to a contract code here, and only here. */
 export interface Lifecycle {
   readonly install: Install;
+  readonly setCuratorModel: (p: ProjectRef, model: CuratorModel) => Result<boolean>;
   readonly uninstall: Uninstall;
   readonly doctor: Doctor<DoctorReport>;
   readonly purgeParticipant: PurgeParticipant;
@@ -76,6 +79,7 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
       const done = installCuration(p, installDeps);
       return toContractResult(done.ok || hasNoAnchor(done) ? ok(undefined) : done);
     },
+    setCuratorModel: (p, model) => toContractResult(setCuratorModel(p, model, base)),
     uninstall: p => toContractResult(uninstallCuration(p, switchEnv)),
     doctor: p => runDoctor(p, doctorDeps),
     purgeParticipant: Object.freeze<PurgeParticipant>({ purge: p => toContractResult(purgeCuration(p, purgeDeps)) }),

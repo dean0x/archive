@@ -25,6 +25,8 @@ import { CURATOR_ARGV, createVersionRunner, runCurator } from '../src/shell/spaw
 import type { ChildLike, CuratorDeps, CuratorRun, VersionRunner } from '../src/shell/spawn.js';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
+import { builtBin } from '../../../tests/helpers/built-bin.js';
+import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { stoppedClock } from './fixtures/busy.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
@@ -282,6 +284,24 @@ describe('a valid reply', () => {
 });
 
 describe('the child arguments and input', () => {
+  it('passes the saved model as one argument after a repeat init', async () => {
+    const r = rig({ mode: 'valid' });
+    const cwd = r.project.project.root;
+    const env = { ...process.env, ...sourceEnv(r.tmp, { PATH: `${r.dir}:${NODE_DIR}:/usr/bin:/bin` }) };
+    const init = (...args: string[]) => spawnWithStdin(process.execPath, [builtBin, 'init', ...args], { input: '', cwd, env });
+    expect(init('--curator-model', 'claude-sonnet-4-6')).toMatchObject({ kind: 'clean' });
+    expect(init()).toMatchObject({ kind: 'clean' });
+    expect(await finish(r)).toMatchObject({ ok: true });
+    expect(after(seen(r).argv, '--model')).toBe('claude-sonnet-4-6');
+  }, 40_000);
+
+  it.each(['--other', 'name with space', 'x\n', 'x/y', 'x'.repeat(129)])('refuses a malformed model name: %j', model => {
+    const r = rig({}, { installed: false });
+    const run = spawnWithStdin(process.execPath, [builtBin, 'init', '--curator-model', model], {
+      input: '', cwd: r.project.project.root,
+    });
+    expect(run).toMatchObject({ kind: 'failed', stderr: expect.stringMatching(/^BAD_INPUT: /u) });
+  });
   // TP-49
   it('TP-49 starts the child with no tool, a strict empty MCP config, one turn, no hook, user settings only and no stored session', async () => {
     const r = rig({ mode: 'valid' });

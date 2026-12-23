@@ -26,7 +26,9 @@ Open a terminal in the project folder that you want to archive. Run `archive ini
 
 `init` puts a new store in `archive-store/` in the Git common folder. All linked worktrees share this store. A folder without Git uses `.archive/` in the project folder. An existing archive store in `.archive/` stays there.
 
-`init` writes `.claude/settings.local.json` in the project folder. It sets `autoMemoryEnabled` and `autoDreamEnabled` to `false` in that file. Run `init` again at any time. A second run changes nothing.
+`init` writes its hooks to `.claude/settings.local.json` in the main checkout. Linked worktrees use those hooks. If Git does not ignore the file, `init` adds a rule to `info/exclude` in the Git common folder. `init` stops if Git still does not ignore the file.
+
+`init` leaves Claude Code's `autoMemoryEnabled` and `autoDreamEnabled` settings unchanged. Run `init` again to update the hooks after a change to the Node path.
 
 Each hook event of Claude Code starts a capture. The first `SessionStart` after `init` also captures the earlier sessions of the project.
 
@@ -35,7 +37,7 @@ A `SessionStart` also adds one line of context. The line tells the model to use 
 The hook entries hold the absolute path of the Node binary and of `bin.js`. If one of them moves, the capture stops. Run `doctor` in the project folder to see the problem.
 
 - `archive doctor` reports the state of the install and the capture. In a Git project, it tells you if the store is still in `.archive/`.
-- `archive uninstall` removes the hook entries and restores the old settings. It keeps the store.
+- `archive uninstall` removes the archive hooks and keeps the store. Only installs from version 0.1.1 restore the saved Claude Code memory settings.
 - `archive uninstall --purge` also removes the store and the sessions it contains.
 
 ## Recall
@@ -62,12 +64,14 @@ Run these commands in the project folder, or in a subfolder of it. The project m
 
 Claude Code starts the `mcp` command with the Node and bin paths saved by `init`. The server reads JSON-RPC lines on stdin and writes them on stdout. It takes the project only from `CLAUDE_PROJECT_DIR` and refuses to start unless the project passes all four project checks. It has two read-only tools, `search` and `show`, with the same inputs, caps and output as the recall commands. No tool has a path or a project parameter. A line over 64 KB is refused. The server speaks the protocol versions 2025-11-25 and 2025-06-18. It exits 0 at the end of its input.
 
-`init` registers the server with `claude mcp add --scope local archive -- <node> <bin.js> mcp`. It runs `claude` by argv in the project folder. It never edits `~/.claude.json`, writes no `.mcp.json` and writes no approval key. Claude Code keys the local scope by the main checkout, so one entry serves the repo and all its linked worktrees. `uninstall` runs `claude mcp remove archive -s local` and removes the entry only when its command is exactly the one that `init` writes. An entry with the name `archive` and another command stays, and `init`, `uninstall` and `doctor` report it. If `claude` is missing or a `claude` call fails, `init` still succeeds, recall works through the CLI only, and `doctor` reports `recall.cliOnly`.
+`init` registers the server with `claude mcp add --scope local archive -- <node> <bin.js> mcp`. It runs `claude` by argv in the project folder. It never edits `~/.claude.json`, writes no `.mcp.json` and writes no approval key. Claude Code keys the local scope by the main checkout, so one entry serves the repo and all its linked worktrees. An entry belongs to the archive only if it uses the exact archive entry file and arguments, with no environment variables. `init` replaces that entry if its Node path changes. `uninstall` removes it with `claude mcp remove archive -s local`. An entry that does not belong to the archive stays. If `claude` cannot report the entry, `uninstall` shows the manual command. If `claude` is missing or a `claude` call fails, `init` still succeeds, recall works through the CLI only, and `doctor` reports `recall.cliOnly`.
 
 ## Curation commands
 
 `init` also installs curation. It needs a trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project. If `init` finds no file, it stops with `NOT_FOUND`. Install `claude`, then run `init` again.
-Curation does not start in a folder that is not a git project. `init` still succeeds there.
+Curation does not start in a folder without Git. `init` still succeeds there unless you give a curator model.
+
+In a Git project, use `archive init --curator-model <id>` to set the curator model. Use 1 to 128 ASCII letters, digits, periods, underscores or hyphens. Start with a letter or digit. A later `init` without the flag keeps the saved model.
 
 Run `archive curation <sub>` in the project folder. `<sub>` is one of these subcommands:
 

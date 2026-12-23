@@ -1,3 +1,4 @@
+import { parseCuratorModel } from '@dean0x/curation';
 import { registry } from '../registry.js';
 import { runDoctor } from './doctor.js';
 import { runForget } from './forget.js';
@@ -21,7 +22,12 @@ export function runLifecycleCommand(
 ): Promise<CommandResult> {
   const full: CommandContext = { ...context, registry: context.registry ?? registry };
   switch (command) {
-    case 'init': return Promise.resolve(args.length === 0 ? runInit(full) : failure('BAD_INPUT'));
+    case 'init': {
+      if (args.length === 0) return runInit(full);
+      if (args.length !== 2 || args[0] !== '--curator-model') return Promise.resolve(failure('BAD_INPUT'));
+      const model = parseCuratorModel(args[1]);
+      return model.ok ? runInit(full, model.value) : Promise.resolve(failure(model.error.code));
+    }
     case 'doctor': return Promise.resolve(args.length === 0 ? runDoctor(full) : failure('BAD_INPUT'));
     case 'uninstall': {
       if (args.length > 1 || (args.length === 1 && args[0] !== '--purge')) return Promise.resolve(failure('BAD_INPUT'));

@@ -302,9 +302,15 @@ function installHooks(input: unknown): readonly InstallHook[] | undefined {
 
 export const parseInstall = parseWith<InstallState>((input) => {
   const fields = ['autoMemoryEnabled', 'autoDreamEnabled'] as const;
-  const data = record(input, [...fields, 'hooks']);
+  const data = record(input, [...fields, 'hooks', 'nativeMemoryUntouched']);
   if (data === undefined) return undefined;
-  const snapshot: Partial<Record<(typeof fields)[number], unknown>> & { hooks?: readonly InstallHook[] } = {};
+  const snapshot: Partial<Record<(typeof fields)[number], unknown>> & {
+    hooks?: readonly InstallHook[]; nativeMemoryUntouched?: true;
+  } = {};
+  if (Object.hasOwn(data, 'nativeMemoryUntouched')) {
+    if (data['nativeMemoryUntouched'] !== true || fields.some(key => Object.hasOwn(data, key))) return undefined;
+    snapshot.nativeMemoryUntouched = true;
+  }
   const budget = { left: 65_536 };
   for (const key of fields) {
     if (!Object.hasOwn(data, key)) continue;

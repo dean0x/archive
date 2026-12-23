@@ -1,6 +1,6 @@
 import { checkActiveProject, loadLifecycle, ownedHooks, settingsFile } from '@internal/archive';
 import type { HookSpec } from '@internal/archive';
-import { ok } from '@internal/contract';
+import { NAMES, ok } from '@internal/contract';
 import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
 import { loadRegistrations } from './load.js';
 import { failure, success } from './types.js';
@@ -10,6 +10,7 @@ export interface UninstallOptions {
   readonly purge: boolean;
 }
 
+const MCP_UNAVAILABLE = `The MCP entry can still be there. To remove it, run in this project: claude mcp remove ${NAMES.mcpServer} -s local`;
 const MCP_FOREIGN = 'An MCP entry with the name of this tool exists and is not ours. It stays as it is.';
 
 /** Remove the owned hook entries first, so that no new hook starts a capture. Then undo each module. */
@@ -50,7 +51,7 @@ async function finishStoppedPurge(context: CommandContext, code: ErrorCode): Pro
 }
 
 /**
- * `uninstall` (contract 9.1, 7.5): load each registered module, then restore the old settings and remove the entries of
+ * `uninstall` (contract 9.1, 7.5): load each registered module, then restore saved settings and remove the entries of
  * the modules, under the install lock. It removes the hook commands that `init` recorded and the ones that this
  * process would write. It stops with an error, and changes nothing, when it cannot tell which hook entries it owns.
  * With `--purge` it first checks that the
@@ -62,7 +63,7 @@ async function finishStoppedPurge(context: CommandContext, code: ErrorCode): Pro
  *
  * The recall MCP entry (contract 9.6) is the last step before the data folder goes. Claude Code keys the local scope by
  * the main checkout, so one entry serves the repo and all its worktrees, and so does the project: `uninstall` from any
- * checkout removes the entry once, and only when its command equals the one that this node binary and entry write now.
+ * checkout removes the entry once, and only when its entry file and arguments match.
  * An entry with our name and another command stays, and the run says so. A failed removal of our own entry gives
  * `IO_ERROR` before the data folder goes, so a new run finishes the work.
  */
@@ -75,10 +76,11 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
   const loaded = await loadLifecycle();
   if (!loaded.ok) return failure(loaded.error.code);
   const lifecycle = loaded.value;
-  let foreignEntry = false;
+  let recallNote: string | undefined;
   const removeRecall = (): Result<void> => {
     const removed = lifecycle.removeMcp(p.root, { node: context.node, entry: context.entry }, { env: context.env ?? process.env });
-    if (removed.ok) foreignEntry = removed.value === 'foreign';
+    if (removed.ok && removed.value === 'foreign') recallNote = MCP_FOREIGN;
+    if (removed.ok && removed.value === 'unavailable') recallNote = MCP_UNAVAILABLE;
     return removed.ok ? ok(undefined) : removed;
   };
   const done = lifecycle.withInstallLock(p.root, () => {
@@ -102,5 +104,5 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
     });
   });
   if (!done.ok) return failure(done.error.code);
-  return success(options.purge ? 'uninstalled and purged' : 'uninstalled', ...(foreignEntry ? [MCP_FOREIGN] : []));
+  return success(options.purge ? 'uninstalled and purged' : 'uninstalled', ...(recallNote === undefined ? [] : [recallNote]));
 }

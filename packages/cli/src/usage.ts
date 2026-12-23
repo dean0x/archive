@@ -10,9 +10,9 @@ export const USAGE_LINES: readonly string[] = Object.freeze([
   'Run a command in the project folder.',
   '',
   'Commands:',
-  '  init                      Set up the archive in this project.',
+  '  init [--curator-model <id>]  Set up the archive in this project.',
   '  doctor                    Report the state of the install and the capture.',
-  '  uninstall [--purge]       Remove the hooks and restore the old settings.',
+  '  uninstall [--purge]       Remove the archive hooks.',
   '        --purge also removes the store.',
   '  recall search <term>...   Search the past sessions.',
   '        [--limit N] [--since DATE] [--until DATE] [--kind KIND]...',
@@ -46,17 +46,18 @@ function commandHelp(forms: readonly string[], text: readonly string[]): readonl
 
 /** The help of each command for a person. The hook and the worker commands have none, so a help flag never changes them. */
 const COMMAND_HELP = Object.freeze({
-  init: commandHelp(['init'], [
+  init: commandHelp(['init [--curator-model <id>]'], [
     `Use the Git common folder for a new ${NAMES.gitStoreDir}/ store.`,
     `Keep an existing archive store in ${NAMES.dataDir}/. Without Git, use ${NAMES.dataDir}/.`,
     'Write hook entries in .claude/settings.local.json.',
-    'It sets autoMemoryEnabled and autoDreamEnabled to false in that file.',
+    'It writes hooks in the main checkout and leaves Claude Code memory settings unchanged.',
+    'In a Git project, use --curator-model <id> to set the model. Omit the flag to keep it.',
     'Register the MCP server and install curation.',
     'Run it again at any time. A second run changes nothing.',
   ]),
   doctor: commandHelp(['doctor'], ['Report the state of the install and the capture.']),
   uninstall: commandHelp(['uninstall [--purge]'], [
-    'Remove the hook entries and restore the old settings. Keep the store.',
+    'Remove the hook entries. Restore memory settings only for an older install. Keep the store.',
     '',
     'Options:',
     '  --purge       Also remove the store.',

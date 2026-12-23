@@ -1,5 +1,7 @@
-import { hookEntries, loadLifecycle, preflightInit, recordHooks, settingsFile } from '@internal/archive';
+import { hookEntries, loadLifecycle, preflightInit } from '@internal/archive';
 import { ok } from '@internal/contract';
+import { setCuratorModel } from '@dean0x/curation';
+import type { CuratorModel } from '@dean0x/curation';
 import { loadRegistrations } from './load.js';
 import { failure, success } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
@@ -7,15 +9,16 @@ import type { CommandContext, CommandResult } from './types.js';
 const MCP_FOREIGN = 'An MCP entry with the name of this tool exists and is not ours. It stays as it is. Recall works through the CLI only.';
 
 /**
- * `init` (contract 9.1): the read-only preflight, the load of each registered module, then, under the install lock,
- * the data folder, the install step of each module, the record of the hook commands, the hook entries, and the recall
+ * `init` (contract 9.1): preflight, the load of each registered module, then, under the install lock,
+ * the data folder, the install step of each module, the record and replacement of the hook entries, and the recall
  * MCP registration (9.6). A second run changes nothing and says so. The registration never fails `init`: with no
  * `claude`, or with a failed `claude` call, recall stays CLI only and `doctor` reports it. An entry with our name that
  * is not ours stays, and `init` says so.
  */
-export async function runInit(context: CommandContext): Promise<CommandResult> {
+export async function runInit(context: CommandContext, model?: CuratorModel): Promise<CommandResult> {
   const plan = preflightInit(context.cwd, { node: context.node });
   if (!plan.ok) return failure(plan.error.code);
+  if (model !== undefined && plan.value.commonDir === null) return failure('NO_ANCHOR');
   // The hook command must resolve before any write, so that a refusal leaves the tree as it was.
   const hooks = hookEntries(plan.value.root, { node: context.node, entry: context.entry });
   if (!hooks.ok) return failure(hooks.error.code);
@@ -36,9 +39,13 @@ export async function runInit(context: CommandContext): Promise<CommandResult> {
       const installed = registration.install(project.value);
       if (!installed.ok) return installed;
     }
-    const recorded = recordHooks(project.value, hooks.value);
-    if (!recorded.ok) return recorded;
-    const merged = settingsFile.merge(project.value, { hooks: hooks.value });
+    let modelChanged = false;
+    if (model !== undefined) {
+      const configured = setCuratorModel(project.value, model);
+      if (!configured.ok) return configured;
+      modelChanged = configured.value;
+    }
+    const merged = lifecycle.installHooks(project.value, hooks.value);
     if (!merged.ok) return merged;
     // The registration is outside the project folder, so the fingerprint does not hold it.
     const registered = lifecycle.registerMcp(
@@ -46,7 +53,7 @@ export async function runInit(context: CommandContext): Promise<CommandResult> {
     );
     foreignEntry = registered === 'foreign';
     const after = lifecycle.installFingerprint(plan.value.root);
-    return after.ok ? ok(after.value === before.value) : after;
+    return after.ok ? ok(!modelChanged && after.value === before.value) : after;
   });
   if (!done.ok) return failure(done.error.code);
   return success(done.value ? 'already initialized' : 'initialized', ...(foreignEntry ? [MCP_FOREIGN] : []));

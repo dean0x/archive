@@ -12,6 +12,7 @@ import { runUninstall } from '../src/commands/uninstall.js';
 import { registry } from '../src/registry.js';
 import type { Registration } from '../src/registry.js';
 
+const RECALL_NOTE = `The MCP entry can still be there. To remove it, run in this project: claude mcp remove ${NAMES.mcpServer} -s local`;
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -55,7 +56,7 @@ it('calls the purge step of every participant first, while project.json still ex
   const second = participant(NAMES.curationDir, calls, () => ok(undefined));
   const { root, context, storeDir } = await initialized(true, [second]);
   const run = await runUninstall({ ...context, registry: [first, second] }, { purge: true });
-  expect(run).toEqual({ exitCode: 0, stdout: ['uninstalled and purged'], stderr: [] });
+  expect(run).toEqual({ exitCode: 0, stdout: ['uninstalled and purged', RECALL_NOTE], stderr: [] });
   expect(calls).toEqual([
     { name: NAMES.archiveDir, projectFile: true }, { name: NAMES.curationDir, projectFile: true },
   ]);
@@ -125,7 +126,7 @@ it('refuses a purge in a project folder that other users can write, before any p
   // Once the folder is private again, the same command completes with no manual step.
   chmodSync(root, 0o700);
   const again = await runUninstall({ ...context, registry: [archiveRegistration, stub] }, { purge: true });
-  expect(again).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged'] });
+  expect(again).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged', RECALL_NOTE] });
   expect(calls).toHaveLength(1);
   expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
 });
@@ -153,7 +154,7 @@ it.each([
   const { root, context, storeDir } = await initialized(true, [stub]);
   chmodSync(join(root, folder), parseInt(mode, 8));
   const run = await runUninstall({ ...context, registry: [archiveRegistration, stub] }, { purge: true });
-  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged'] });
+  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged', RECALL_NOTE] });
   expect(calls).toHaveLength(1);
   expect(existsSync(storeDir)).toBe(false);
 });
@@ -163,7 +164,7 @@ it('does not call a participant for an uninstall without --purge', async () => {
   const stub = participant(NAMES.curationDir, calls, () => ok(undefined));
   const { root, context } = await initialized(false, [stub]);
   const run = await runUninstall({ ...context, registry: [archiveRegistration, stub] }, { purge: false });
-  expect(run).toEqual({ exitCode: 0, stdout: ['uninstalled'], stderr: [] });
+  expect(run).toEqual({ exitCode: 0, stdout: ['uninstalled', RECALL_NOTE], stderr: [] });
   expect(calls).toEqual([]);
   expect(existsSync(join(root, NAMES.dataDir, NAMES.project))).toBe(true);
 });

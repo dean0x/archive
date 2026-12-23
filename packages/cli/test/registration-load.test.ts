@@ -73,7 +73,7 @@ it('loads before uninstall and before uninstall --purge, and a failed load chang
   }
   const trace: string[] = [];
   const done = await runUninstall(context(root, traced(trace, () => { trace.push('load'); return Promise.resolve(ok(undefined)); })), { purge: false });
-  expect(done).toMatchObject({ exitCode: 0, stdout: ['uninstalled'] });
+  expect(done).toMatchObject({ exitCode: 0, stdout: ['uninstalled', expect.stringContaining('The MCP entry can still be there.')] });
   expect(trace).toEqual(['load', 'uninstall']);
 });
 
