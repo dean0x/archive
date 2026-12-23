@@ -120,6 +120,15 @@ describe('rerun with the sources that an environment names', () => {
     expect(event?.text).not.toContain(secret);
   });
 
+  it('uses stored text if the project became managed after the command resolved it', async () => {
+    await capturedWithDrops();
+    const bytes = projectBytes().replace(/\}$/u, ',"managed":true}');
+    writeFileSync(join(p.root, NAMES.dataDir, NAMES.project), bytes, { mode: 0o600 });
+    const report = unwrap(await rerunRedaction(p, env(), { makeRunner: () => engine }));
+    expect(report.sourceMode).toBe('stored');
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([REDACTION_DROP.text]);
+  });
+
   it('redacts the stored text when the environment names no Claude Code folder', async () => {
     await capturedWithDrops();
     expect(unwrap(await rerunRedaction(p, {}, { makeRunner: () => engine }))).toMatchObject({ sessions: 1 });
@@ -193,6 +202,16 @@ describe('rerun in managed mode', () => {
     // The helper reads one page of the events.
     expect(events).toHaveLength(MAX_BATCH_EVENTS);
     expect(events.every(event => event.text === REDACTION_DROP.text)).toBe(true);
+  });
+
+  it('uses stored text if consent ends before the first replay read', async () => {
+    await store(SESSION, dropping);
+    const report = unwrap(await rerunRedaction(p, env(), { makeRunner: () => {
+      consent('off');
+      return engine;
+    } }));
+    expect(report.sourceMode).toBe('stored');
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([REDACTION_DROP.text]);
   });
 
   it('uses the source with consent on and does not add a skipped summary', async () => {

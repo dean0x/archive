@@ -4,7 +4,7 @@ import { readConsent } from './capture/consent.js';
 import { forgetSessions } from './forget.js';
 import type { ForgetReport } from './forget.js';
 import { replaceIndex } from './index/generation.js';
-import { isManagedProject } from './project.js';
+import { recheckProject, standaloneWorkerProject } from './project.js';
 import { rerunRedaction as rerun, sourceLocator } from './redact/rerun.js';
 import type { RerunOptions, RerunReport } from './redact/rerun.js';
 
@@ -56,10 +56,17 @@ export async function rerunRedaction(
   const parsed = parseEnv(env);
   if (!parsed.ok) return parsed;
   const consent = readConsent(p, parsed.value[NAMES.consentFileEnv]);
-  if (consent === undefined && isManagedProject(p) || consent?.id === null) return rerun(p, options);
+  if (consent?.id === null) return rerun(p, options);
+  if (consent === undefined) {
+    const standalone = standaloneWorkerProject(p);
+    if (!standalone.ok) return rerun(p, options);
+    return rerun(p, {
+      ...options, sources: sourceLocator(p, parsed.value),
+      sourceGuard: { managed: false, current: () => recheckProject(standalone.value).ok },
+    });
+  }
   return rerun(p, {
-    ...options, sources: sourceLocator(p, parsed.value),
-    ...(consent === undefined ? {} : { sourceConsent: consent.isCurrent }),
+    ...options, sources: sourceLocator(p, parsed.value), sourceGuard: { managed: true, current: consent.isCurrent },
   });
 }
 

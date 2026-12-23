@@ -45,7 +45,7 @@ export interface Ruleset {
 }
 
 /** The sources of a session as they are now. An error means that none exists, and the stored text stays the input. */
-export type SourceLocator = (sessionId: SessionId) => Result<readonly SessionSource[]>;
+export type SourceLocator = (sessionId: SessionId, canRead?: () => boolean) => Result<readonly SessionSource[]>;
 
 export interface RerunOptions {
   /** The rule set that the pass applies. The default is the current one. */
@@ -54,8 +54,8 @@ export interface RerunOptions {
   readonly makeRunner?: () => ThreadRunner;
   /** Where the uncut text is. Without it, the stored text is redacted again. */
   readonly sources?: SourceLocator;
-  /** If false, use stored text for the rest of the run. */
-  readonly sourceConsent?: () => boolean;
+  /** Check the current consent or stand-alone mode before a source read. */
+  readonly sourceGuard?: { readonly managed: boolean; readonly current: () => boolean };
   /** The clock of the hold deadline. */
   readonly clock?: () => number;
   /** Called before each step. */
@@ -80,11 +80,11 @@ export function sourceLocator(p: ProjectRef, env: NodeJS.ProcessEnv): SourceLoca
   const root = sourceRoot(env);
   const cache: RootCache = new Map();
   let folders: Result<readonly string[]> | undefined;
-  return sessionId => {
+  return (sessionId, canRead) => {
     if (!root.ok) return root;
     folders ??= acceptedSourceFolders(p, root.value);
     if (!folders.ok) return folders;
-    const located = locateSession(p, root.value, folders.value, sessionId, cache);
+    const located = locateSession(p, root.value, folders.value, sessionId, cache, { canRead });
     return located.ok ? ok([located.value.main, ...located.value.subagents]) : located;
   };
 }
@@ -130,7 +130,7 @@ interface Context {
 }
 
 function sourcesFor(context: Context): SourceLocator | undefined {
-  if (context.sources !== undefined && context.options.sourceConsent?.() === false) context.sources = undefined;
+  if (context.sources !== undefined && context.options.sourceGuard?.current() === false) context.sources = undefined;
   return context.sources;
 }
 
@@ -231,16 +231,16 @@ interface Replayed {
  * none, and the stored text is the input then. It also gives none if consent ends before the last part is read.
  */
 async function replaySources(context: Context, sessionId: SessionId): Promise<ReadonlyMap<string, Replayed> | undefined> {
-  const located = sourcesFor(context)?.(sessionId);
+  const canRead = () => sourcesFor(context) !== undefined;
+  const located = sourcesFor(context)?.(sessionId, canRead);
   if (located === undefined || !located.ok || located.value.length === 0) return undefined;
   const replayed = new Map<string, Replayed>();
   let chars = 0;
   let offsets: SourceOffsets | undefined;
   for (let batch = 0; batch < MAX_REPLAY_BATCHES; batch += 1) {
-    if (sourcesFor(context) === undefined) return undefined;
     const parsed = await parseSession({
       p: context.p, sessionId, sources: located.value, head: null, endedAt: null, runner: context.runners.next(),
-      replay: { offsets },
+      replay: { offsets, canRead },
     });
     if (!parsed.ok) return undefined;
     const { batch: parsedBatch, done } = parsed.value;
@@ -292,7 +292,7 @@ async function buildEvents(context: Context, header: SessionHeader): Promise<Res
   const freshOf = (event: ArchiveEvent): Fresh | undefined => {
     const found = replayed?.get(event.source_uid);
     // In managed mode, an entry with another time is not the entry that the archive stored.
-    return context.options.sourceConsent === undefined || found?.ts === event.ts ? found?.fresh : undefined;
+    return context.options.sourceGuard?.managed !== true || found?.ts === event.ts ? found?.fresh : undefined;
   };
   const redact = redactorOfPool(context.runners);
   let seq = 1;

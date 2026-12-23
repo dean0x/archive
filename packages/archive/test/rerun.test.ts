@@ -321,6 +321,16 @@ describe('from the source', () => {
     return path;
   }
 
+  it('matches by entry id alone in stand-alone mode', async () => {
+    const path = await capturedWithDrops();
+    writeSession(p.root, SESSION, [userEntry(1, 'source text', { timestamp: '2026-12-13T00:00:00Z' }, p.root)]);
+    unwrap(await rerun({
+      ruleset: { rules: RULESET_ID, version: NEXT }, sources: sourceOf(path),
+      sourceGuard: { managed: false, current: () => true },
+    }));
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['source text']);
+  });
+
   it('re-redacts from the uncut source text and keeps the secret out', async () => {
     const path = await capturedWithDrops();
     expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([REDACTION_DROP.text]);
