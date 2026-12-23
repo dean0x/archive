@@ -241,10 +241,7 @@ export interface StoreDeadline {
 
 export type StoreArchive = Pick<ArchivePort, 'guardPath'>;
 
-export type WriteGate = <T>(run: () => ShellResult<T>) => ShellResult<T>;
-
 export interface StoreOptions {
-  readonly writeGate?: WriteGate;
   readonly deadline: StoreDeadline;
   /** The archive guard. Tests can script it; production uses the bound public export. */
   readonly archive?: StoreArchive;
@@ -264,7 +261,7 @@ export interface Store extends StorePorts {
   readonly path: string;
 }
 
-type Handle = { readonly db: DatabaseSync; open: boolean; writeGate?: WriteGate };
+type Handle = { readonly db: DatabaseSync; open: boolean };
 const handles = new WeakMap<Store, Handle>();
 
 export function deadlineIn(durationMs: number, now: () => number = () => performance.now()): StoreDeadline {
@@ -621,10 +618,7 @@ function settle(
     discard(db);
     return pragmas;
   }
-  const store = register(p, path, mode, db, portsOf(options));
-  const handle = handles.get(store);
-  if (handle !== undefined && options.writeGate !== undefined) handle.writeGate = options.writeGate;
-  return ok(store);
+  return ok(register(p, path, mode, db, portsOf(options)));
 }
 
 /** Open an existing store for reading and writing after the schema, version, identity and mode checks. */
@@ -760,6 +754,5 @@ export function withTx<T>(
   const handle = handles.get(store);
   if (handle === undefined || !handle.open) return err('BAD_INPUT');
   if (options.mode === 'write' && store.mode !== 'write') return err('BAD_INPUT');
-  const transaction = () => withUmask(PRIVATE_UMASK, () => runTx(handle.db, store.mode === 'read', options, run));
-  return options.mode === 'write' && handle.writeGate !== undefined ? handle.writeGate(transaction) : transaction();
+  return withUmask(PRIVATE_UMASK, () => runTx(handle.db, store.mode === 'read', options, run));
 }

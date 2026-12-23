@@ -79,7 +79,7 @@ describe('managed feedback', () => {
     const store = good(openStore(rig.project.project, { deadline: LIMIT }));
     try {
       const commit = commitPlan(store, { nowMs: rig.time.now,
-        guard: { generation: 1, consent: { id: consentIdA, isCurrent: () => true } },
+        guard: { generation: 1, consentId: consentIdA, isCurrent: () => true },
         signals: [{ kind: 'applied', itemId: itemId('fixture'), sessionId: sessionId(999),
           citation: null, note: 'late note' }],
       }, LIMIT);

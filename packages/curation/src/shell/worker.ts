@@ -1,7 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import { loadLifecycle, readConsent, recheckProject, standaloneWorkerProject } from '@internal/archive';
-import type { Consent } from '@internal/archive';
+import { readConsent, recheckProject, standaloneWorkerProject } from '@internal/archive';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
@@ -16,7 +15,7 @@ import type { FailureKind, FailureState, SessionCursor } from '../core/schedule.
 import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, releaseClaim } from './claims.js';
 import type { ClaimHandle } from './claims.js';
 import { closeStore, deadlineIn, openStore } from './db.js';
-import type { Store, StoreDeadline, WriteGate } from './db.js';
+import type { Store, StoreDeadline } from './db.js';
 import { disableDevflow } from './devflow-switch.js';
 import { logCurationError } from './errlog.js';
 import { GIT_TIMEOUT_MS, git as realGit } from './git.js';
@@ -44,7 +43,6 @@ import type { ScanLimits } from './worker-scan.js';
 // the deletions, claim the store and reserve a model slot, then scan, pack, call the model child, commit its reply
 // and send feedback. Every step is bounded, every refusal ends the run with no model call, and no step throws.
 
-const archiveLifecycle = await loadLifecycle();
 const PRIVATE_UMASK = 0o077;
 /** The watchdog ends the run after this time and leaves the claim to the takeover after 900 seconds. */
 export const WATCHDOG_MS = 300_000;
@@ -201,9 +199,8 @@ function createControl(deps: WorkerDeps): Control {
 interface Run {
   readonly deps: WorkerDeps;
   readonly control: Control;
-  readonly consent: Consent | undefined;
+  readonly consentId: string | undefined;
   readonly isCurrent: () => boolean;
-  readonly writeGate: WriteGate;
   readonly p: ProjectRef;
   readonly store: Store;
   readonly limits: ScanLimits;
@@ -225,12 +222,12 @@ function purgeDepsOf(run: Run): PurgeDeps {
 
 /** The index file follows the store after a commit that changed items. A failed write logs a code and undoes nothing. */
 function refreshIndex(run: Run): void {
-  const { consent, deps } = run;
-  const done = run.writeGate(() => refreshIndexFile(run.store, {
+  const { deps } = run;
+  const done = refreshIndexFile(run.store, {
     archive: deps.archive,
     ...(deps.nameSuffix === undefined ? {} : { nameSuffix: deps.nameSuffix }),
-    ...(consent === undefined ? {} : { canWrite: run.isCurrent }),
-  }, run.deadline()));
+    canWrite: run.isCurrent,
+  }, run.deadline());
   if (!done.ok && run.isCurrent()) logCode(run, done.error.code);
 }
 
@@ -252,8 +249,8 @@ interface Held {
 }
 
 const guardOf = (held: Held, extra: Partial<WriteGuard> = {}): WriteGuard =>
-  ({ generation: held.handle.generation, claimToken: held.handle.token, ...extra,
-    ...(held.run.consent === undefined ? {} : { consent: held.run.consent }) });
+  ({ generation: held.handle.generation, claimToken: held.handle.token, ...extra, isCurrent: held.run.isCurrent,
+    ...(held.run.consentId === undefined ? {} : { consentId: held.run.consentId }) });
 
 const failureState = (snapshot: StoreSnapshot): FailureState => ({
   failureCount: snapshot.budgets.failureCount, failureKey: snapshot.budgets.failureKey, backoffUntilMs: snapshot.budgets.backoffUntilMs,
@@ -631,9 +628,9 @@ async function work(run: Run): Promise<ShellResult<WorkerOutcome>> {
 }
 
 /** Check the old ledger before the switch. Doctor reports a ledger error. */
-function switchDevflow(deps: WorkerDeps, p: ProjectRef, checkout: string, consent: Consent | undefined): void {
+function switchDevflow(deps: WorkerDeps, p: ProjectRef, checkout: string, isCurrent: () => boolean): void {
   const ledger = readLegacyLedger(p, checkout, { git: deps.git, timeoutMs: GIT_TIMEOUT_MS });
-  if (!ledger.ok || consent?.isCurrent() === false) return;
+  if (!ledger.ok || !isCurrent()) return;
   const done = disableDevflow(p, checkout, {
     archive: deps.archive, stages: deps.stages, now: deps.now, busyMs: deps.busyMs ?? DEFAULT_BUSY_MS, git: deps.git,
     ...(deps.clock === undefined ? {} : { clock: deps.clock }), ...(deps.nameSuffix === undefined ? {} : { nameSuffix: deps.nameSuffix }),
@@ -663,16 +660,7 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
   const p = worker.value;
   const isCurrent = consent?.isCurrent ?? (() => recheckProject(p).ok);
   const deadline = (): StoreDeadline => deadlineIn(deps.busyMs ?? DEFAULT_BUSY_MS, deps.clock);
-  let writeGate: WriteGate = run => run();
-  if (consent === undefined) {
-    if (!archiveLifecycle.ok) return archiveLifecycle;
-    const { withLock } = archiveLifecycle.value;
-    writeGate = run => {
-      const held = withLock(p, 0, deps.busyMs ?? DEFAULT_BUSY_MS, () => ok(run()));
-      return held.ok ? held.value : held;
-    };
-  }
-  const opened = writeGate(() => openStore(p, { deadline: deadline(), archive: deps.archive, stages: deps.stages, writeGate }));
+  const opened = openStore(p, { deadline: deadline(), archive: deps.archive, stages: deps.stages });
   if (!opened.ok) {
     if (opened.error.code === 'NO_ANCHOR') return ok(idle('no-anchor'));
     return opened.error.code === 'NOT_FOUND' ? ok(idle('no-store')) : opened;
@@ -683,13 +671,9 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
       const synced = syncFeedbackConsent(opened.value, consent, deadline());
       if (!synced.ok) return synced;
     }
-    const switched = writeGate(() => {
-      switchDevflow(deps, p, checkout, consent);
-      return ok(undefined);
-    });
-    if (!switched.ok) return switched;
+    switchDevflow(deps, p, checkout, isCurrent);
     if (!isCurrent()) return ok(idle('no-consent'));
-    return await work({ deps, control, consent, isCurrent, writeGate, p, store: opened.value, limits, deadline });
+    return await work({ deps, control, consentId: consent?.id, isCurrent, p, store: opened.value, limits, deadline });
   } finally {
     closeStore(opened.value);
   }

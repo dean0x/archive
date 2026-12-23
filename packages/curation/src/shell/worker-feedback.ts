@@ -62,10 +62,11 @@ export async function deliverFeedback(run: FeedbackRun): Promise<ShellResult<Fee
   const rows = readOutbox(run.store, run.deadline());
   if (!rows.ok) return rows;
   const { guard } = run;
+  const consent = guard.consentId === undefined ? undefined : guard.isCurrent;
   let sent = 0;
   for (const row of rows.value) {
-    if (guard.consent?.isCurrent() === false) return { ok: true, value: { stop: 'stale', sent } };
-    const result = await run.until(append(run.archive, run.p, row, guard.consent?.isCurrent));
+    if (consent?.() === false) return { ok: true, value: { stop: 'stale', sent } };
+    const result = await run.until(append(run.archive, run.p, row, consent));
     if (result === undefined) return { ok: true, value: { stop: 'aborted', sent } };
     if (!result.ok) {
       const { code } = result.error;

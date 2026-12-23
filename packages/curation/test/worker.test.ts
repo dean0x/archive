@@ -147,7 +147,23 @@ describe('TP-59 either failed project check stops the worker before a claim', ()
   });
 });
 
-describe('managed worker commits', () => {
+describe('worker commits during archive changes', () => {
+  it('commits a stand-alone model result while another connection holds the archive main lock', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const lock = new DatabaseSync(join(rig.project.project.storeDir, NAMES.archiveDir, NAMES.lock));
+    try {
+      rig.script(request => {
+        lock.exec('BEGIN EXCLUSIVE');
+        return { result: Promise.resolve(ok([addLesson(userCitations(request, 2))])), stop: async () => ok(undefined) };
+      });
+      expect(await rig.go()).toMatchObject({ status: 'committed' });
+      expect(rig.snapshot().items).toHaveLength(1);
+    } finally {
+      lock.close();
+    }
+  });
+
   it('does not commit a stand-alone model result after the store becomes managed', async () => {
     const rig = createRig();
     rig.seed(2, 3);

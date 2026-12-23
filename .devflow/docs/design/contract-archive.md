@@ -530,7 +530,7 @@ The probe measured the same command form for `claude -p "/compact"`. The parser 
 - If the hook did not see the start or a crash left an incomplete mark, that session is not stored in managed mode. A fork gets no mark. A resume or compact can use a mark only if it matches the current id.
 - On the first worker run for a consent id, curation discards notes still queued for feedback from before that consent. This also happens once on the first managed run of a store from version 0.1.0. The reset does not remove saved lessons or sessions. The curator can learn from sessions that the archive already holds.
 - Forget, purge, redaction and recall do not read consent.
-- A stand-alone hook or worker does no capture or curation work on a managed store. The main lock protects the mode change and the capture writes. New stand-alone curation workers check the mode at start, before model launch and under that lock for writes.
+- A stand-alone hook or worker does no capture or curation work on a managed store. The main lock protects the mode change and the capture writes. New stand-alone curation workers check the mode at start, before model launch, within the curation store transaction and before an index write.
 - A curation worker from 0.1.1 can finish its last run with lessons from data it read before the switch, but it adds no session or event.
 
 ### 9.9 Notes

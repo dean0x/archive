@@ -386,8 +386,10 @@ export interface WriteGuard {
   readonly generation: number;
   /** A worker passes its claim token. The claim must be live for the current generation. */
   readonly claimToken?: string;
-  /** A worker must still hold the consent it read at startup. */
-  readonly consent?: Consent;
+  /** A managed worker must still hold the consent it read at startup. */
+  readonly consentId?: string;
+  /** A worker checks its mode or consent again inside the transaction. */
+  readonly isCurrent?: () => boolean;
   /** The store revision that the batch was packed at. Any other revision makes the work stale. */
   readonly storeRevision?: number;
   /** Refuse while a purge is pending. A worker sets it before dispatch and at commit. */
@@ -551,7 +553,8 @@ function checkGuard(tx: ReadTx, store: Store, guard: WriteGuard): ShellResult<St
   }
   if (guard.noPendingPurge === true && hasPendingPurge(tx)) return curationErr('CURATION_PURGE_PENDING');
   if (guard.storeRevision !== undefined && state.revision !== guard.storeRevision) return stale();
-  if (guard.consent !== undefined && (savedConsent(tx) !== guard.consent.id || !guard.consent.isCurrent())) return stale();
+  if (guard.consentId !== undefined && savedConsent(tx) !== guard.consentId) return stale();
+  if (guard.isCurrent?.() === false) return stale();
   return identity;
 }
 
