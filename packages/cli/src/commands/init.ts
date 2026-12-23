@@ -58,17 +58,14 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
     if (!before.ok) return before;
     const prepare = () => {
       const ignored = lifecycle.ensureSettingsIgnored(plan.value);
-      return ignored.ok ? lifecycle.createProject(plan.value) : ignored;
+      return ignored.ok ? lifecycle.createProject(plan.value, { managed }) : ignored;
     };
     const existing = lifecycle.existingInitProject(plan.value);
     if (!existing.ok) return err('CONCURRENT_CHANGE');
     const current = existing.value;
-    if (!managed && current !== undefined) {
-      if (!isManagedProject(current) && standAlone) return ok(true);
-      if (isManagedProject(current) && !standAlone) {
-        managedRefusal = true;
-        return err('NOT_ACTIVE');
-      }
+    if (!managed && !standAlone && current !== undefined && isManagedProject(current)) {
+      managedRefusal = true;
+      return err('NOT_ACTIVE');
     }
     if (managed && current !== undefined && isManagedProject(current)) {
       const flushed = lifecycle.flushProjectMode(current);
@@ -83,10 +80,8 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
       })
       : prepare();
     if (!project.ok) return project;
-    if (managed && current === undefined) {
-      const signed = lifecycle.withInitMainLock(project.value, () => lifecycle.writeProjectMode(project.value, true));
-      if (!signed.ok) return signed;
-    }
+    // A store that another program made after the check above can lack the sign.
+    if (managed && current === undefined && !isManagedProject(project.value)) return err('CONCURRENT_CHANGE');
     for (const registration of context.registry) {
       const installed = registration.install(project.value);
       if (!installed.ok) return installed;

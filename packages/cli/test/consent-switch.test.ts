@@ -228,6 +228,15 @@ it('requires a terminal and the flag to return a managed store to stand-alone mo
   expect(statSync(recordPath(p)).ino).toBe(inode);
 });
 
+it('completes the setup of a stand-alone store with the flag', async () => {
+  const settings = readFileSync(settingsPath(p), 'utf8');
+  unlinkSync(settingsPath(p));
+  const env = { ...process.env, [NAMES.consentFileEnv]: undefined };
+  const context = { cwd: p.root, node: process.execPath, entry: bin, env, registry, terminal: true };
+  expect(await runLifecycleCommand('init', ['--stand-alone'], context)).toMatchObject({ exitCode: 0, stdout: ['initialized'] });
+  expect(readFileSync(settingsPath(p), 'utf8')).toBe(settings);
+});
+
 it('waits for a live capture worker and leaves setup unchanged at the limit', async () => {
   const env = managedEnv(p);
   const lifecycle = unwrap(await loadLifecycle());

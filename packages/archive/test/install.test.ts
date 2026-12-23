@@ -53,6 +53,15 @@ it.each([true, false])('creates the data folder whole and returns an active proj
   expect(leftovers(git ? join(root, NAMES.gitDir) : root)).toEqual([]);
 });
 
+it('publishes a new managed store with its sign', () => {
+  const root = fresh(true);
+  const seen: unknown[] = [];
+  unwrap(createProject(plan(root), { managed: true, reached: point => {
+    if (point === 'renamed') seen.push(JSON.parse(readFileSync(gitPath(root, NAMES.project), 'utf8')));
+  } }));
+  expect(seen).toEqual([expect.objectContaining({ managed: true })]);
+});
+
 it('adopts its own folder on a second run and changes no byte', () => {
   const root = fresh(true);
   const first = unwrap(createProject(plan(root)));
