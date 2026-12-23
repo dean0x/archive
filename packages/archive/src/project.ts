@@ -5,7 +5,8 @@ import { NAMES, err, ok, parseHookPayload } from '@internal/contract';
 import type { HookPayload, ProjectFile, ProjectRef, Result } from '@internal/contract';
 import { findDirectGit } from './direct-git.js';
 import { inspectPrivate, statPath } from './fsx.js';
-import { gitCommonDir, gitIgnored, gitTracked } from './git.js';
+import { HOOK_GIT_TIMEOUT_MS, gitCommonDir, gitIgnored, gitTracked } from './git.js';
+import type { GitCall } from './git.js';
 import { PROJECT_PATH, archivePath, checkCommonDir, guardPath, readAnchorId, readProjectId, readProjectRecord, storePath } from './guards.js';
 import type { ProjectLocation } from './guards.js';
 import { firstSourceCwd } from './hook-source.js';
@@ -73,10 +74,10 @@ function physicalDir(cwd: string): Result<string> {
   }
 }
 
-function resolve(cwd: string, fresh: boolean, selectGit?: () => string | undefined): Result<ProjectLocation> {
+function resolve(cwd: string, fresh: boolean, gitCall?: () => GitCall): Result<ProjectLocation> {
   const path = physicalDir(cwd);
   if (!path.ok) return path;
-  const git = gitCommonDir(path.value, selectGit?.());
+  const git = gitCommonDir(path.value, gitCall?.());
   if (!git.ok) return git;
   if (git.value !== null) {
     if (basename(git.value) !== NAMES.gitDir) return err('NOT_A_PROJECT');
@@ -162,7 +163,7 @@ export function resolveHookProject(dir: string | undefined, payload?: HookPayloa
   const cwd = dir === undefined ? parsed.value && firstSourceCwd(parsed.value, configDir) : ok(dir);
   if (cwd === undefined) return err('NOT_A_PROJECT');
   if (!cwd.ok) return cwd;
-  const location = resolve(cwd.value, false, findDirectGit);
+  const location = resolve(cwd.value, false, () => ({ directGit: findDirectGit(), timeoutMs: HOOK_GIT_TIMEOUT_MS }));
   return location.ok ? checkActiveProjectFast(location.value) : location;
 }
 

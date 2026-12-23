@@ -30,7 +30,7 @@ import { acquireWorkerPid, releaseWorkerPid, touchWorkerPid } from './pid.js';
 import type { PidOptions } from './pid.js';
 import {
   QUEUE_BOUND, claimOverflow, listQueue, raiseOverflow, readQueueItem, releaseOverflow, removeQueueEntries,
-  removeStaleTemps,
+  removeStaleTemps, timeOf,
 } from './queue.js';
 import type { QueueListing } from './queue.js';
 import { hasConsentMark, readConsent } from './consent.js';
@@ -49,6 +49,8 @@ const MAX_BATCHES = 50_000;
 const MAX_CONFLICTS = 5;
 /** One worker run makes at most this many redaction runners. Each runner starts at most four threads. */
 export const MAX_RUNNERS = 16;
+/** An item waits this long for an answer from Git. Claude Code keeps a transcript for 30 days by default. */
+const GIT_WAIT_MAX_MS = 30 * 24 * 60 * 60 * 1_000;
 const NEW_PASS: OverflowProgress = Object.freeze({ after_session_id: null, catchup_complete: false, backfill: {} });
 
 /** Every field is an injected option. A test passes the seams. The bin passes none. */
@@ -357,6 +359,13 @@ function readChunk(context: Context, stray: readonly string[], names: readonly s
 
 type Settled = { readonly remove: readonly string[] } | { readonly fatal: ErrorCode };
 
+/** The items that can still wait for Git, and those past the limit. A time that far in the future is past it too. */
+function splitByAge(names: readonly string[]): [waiting: string[], expired: string[]] {
+  const now = Date.now();
+  const isWaiting = (name: string): boolean => Math.abs(now - timeOf(name)) <= GIT_WAIT_MAX_MS;
+  return [names.filter(isWaiting), names.filter(name => !isWaiting(name))];
+}
+
 /** Count the outcome of one group and name the items that leave the queue. A fatal outcome stops the drain. */
 function settleGroup(context: Context, group: Group, outcome: Outcome): Settled {
   const { p, tally } = context;
@@ -384,6 +393,14 @@ function settleGroup(context: Context, group: Group, outcome: Outcome): Settled 
       return { remove: group.names };
     case 'retry': {
       logCode(p, outcome.code, group.sessionId);
+      if (outcome.code === 'GIT_FAILED') {
+        // The wait for Git can be long. Show that this worker is still alive.
+        touchWorkerPid(p, context.options.pid);
+        const [waiting, expired] = splitByAge(group.names);
+        for (const name of waiting) context.stuck.add(name);
+        tally.invalid += expired.length;
+        return { remove: expired };
+      }
       // A busy lock may be free next round. Any other failure would repeat.
       const target = outcome.code === 'LOCK_BUSY' || outcome.code === 'CONCURRENT_CHANGE' ? context.later : context.stuck;
       for (const name of group.names) target.add(name);

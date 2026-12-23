@@ -45,7 +45,8 @@ function subagentSources(folderPath: string, sessionId: SessionId, requireAll: b
 /**
  * Compute the sources of a session from its id alone (contract 9.1b), never from a queue item: the main source is
  * `<source root>/<folder>/<session_id>.jsonl` in one of the accepted folders, a regular file whose first entry `cwd`
- * resolves to this project. The subagent sources lie next to it. A session that no folder holds gives `NOT_FOUND`.
+ * resolves to this project. The subagent sources lie next to it. A session that no folder holds gives `NOT_FOUND`. If
+ * no folder is known to hold it and Git gave no answer for one, the result is `GIT_FAILED`.
  */
 export function locateSession(
   p: ProjectRef, root: string, folders: readonly string[], sessionId: SessionId, cache?: RootCache,
@@ -54,6 +55,7 @@ export function locateSession(
   const id = parseSessionId(sessionId);
   if (!id.ok) return id;
   let refusal: 'NOT_FOUND' | 'UNTRUSTED_FILE' | 'NOT_A_PROJECT' = 'NOT_FOUND';
+  let gitFailed = false;
   for (const folder of folders) {
     const folderPath = join(root, folder);
     const path = join(folderPath, `${id.value}${NAMES.jsonlSuffix}`);
@@ -66,6 +68,7 @@ export function locateSession(
     if (options.canRead?.() === false) return err('NOT_ACTIVE');
     const owned = belongsToProject(p, path, cache);
     if (!owned.ok) {
+      gitFailed = gitFailed || owned.error.code === 'GIT_FAILED';
       refusal = owned.error.code === 'UNTRUSTED_FILE' ? 'UNTRUSTED_FILE' : 'NOT_A_PROJECT';
       continue;
     }
@@ -77,5 +80,5 @@ export function locateSession(
     if (!subagents.ok) return subagents;
     return ok({ folder, main: { key: 'main', path }, subagents: subagents.value });
   }
-  return err(refusal);
+  return err(gitFailed ? 'GIT_FAILED' : refusal);
 }

@@ -9,8 +9,8 @@ const MAX_OUTPUT = 64 * 1024;
 const MAX_TIMEOUT_MS = 10_000;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
-/** The wait of a caller that is not a hook: one second. A hook passes the time that is left of its deadline. */
-export const GIT_TIMEOUT_MS = 1_000;
+/** The wait of a caller that is not a hook. A hook passes the time that is left of its deadline. */
+export const GIT_TIMEOUT_MS = MAX_TIMEOUT_MS;
 
 /** The work folder that holds a path, and the git directory that all work folders of the repository share. */
 export interface GitCheckout {

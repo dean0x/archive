@@ -5,10 +5,10 @@ const codes = [
   'NOT_A_PROJECT', 'ROOT_REFUSED', 'NOT_ACTIVE', 'UNTRUSTED_FILE', 'TRACKED_FILES',
   'NOT_IGNORED', 'SETTINGS_UNTRUSTED', 'SETTINGS_UNPARSABLE', 'FTS5_MISSING', 'NO_ANCHOR',
   'LOCK_BUSY', 'BAD_INPUT', 'LIMIT_TOO_LARGE', 'INPUT_TOO_LARGE', 'AMBIGUOUS_PREFIX',
-  'NOT_FOUND', 'IO_ERROR', 'CONCURRENT_CHANGE', 'INTERNAL',
+  'NOT_FOUND', 'IO_ERROR', 'CONCURRENT_CHANGE', 'INTERNAL', 'GIT_FAILED',
 ] as const;
 
-it('exposes exactly the 19 contract error codes', () => {
+it('exposes exactly the 20 contract error codes', () => {
   expect(contract).toHaveProperty('ERROR_CODES', codes);
 });
 

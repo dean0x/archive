@@ -4,17 +4,18 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { emptyRoot } from '../../../tests/helpers/archive-project.js';
+import { emptyRoot, initializedRoot } from '../../../tests/helpers/archive-project.js';
 import { initGitRepo, runGit } from '../../../tests/helpers/git.js';
 import { statPath } from '../src/fsx.js';
 import { gitCommonDir, gitIgnored, gitTracked } from '../src/git.js';
+import { resolveHookProject, resolveProject } from '../src/project.js';
 
 vi.mock('node:child_process', { spy: true });
 vi.mock('../src/fsx.js', { spy: true });
 
 const gitCalls = vi.mocked(execFileSync);
 const SUPERPROJECT = '--show-superproject-working-tree';
-beforeEach(() => { gitCalls.mockClear(); });
+beforeEach(() => { gitCalls.mockReset(); });
 
 it('runs one Git command without the superproject option for a plain project', () => {
   const root = emptyRoot(true);
@@ -124,7 +125,7 @@ it.each(['ENOENT', 'EACCES'])('retries once with PATH Git after direct start fai
   const root = emptyRoot(true);
   const direct = join(root, 'direct-git');
   if (code === 'EACCES') writeFileSync(direct, '', { mode: 0o600 });
-  expect(gitCommonDir(root, direct)).toEqual(ok(join(root, NAMES.gitDir)));
+  expect(gitCommonDir(root, { directGit: direct })).toEqual(ok(join(root, NAMES.gitDir)));
   expect(gitCalls.mock.calls.map(([program]) => program)).toEqual([direct, 'git']);
 });
 
@@ -133,19 +134,44 @@ it('does not retry if both starts fail', () => {
   const direct = join(root, 'direct-git');
   const fail = () => { throw Object.assign(new Error(), { code: 'ENOENT', status: null }); };
   gitCalls.mockImplementationOnce(fail).mockImplementationOnce(fail);
-  expect(gitCommonDir(root, direct)).toEqual(err('NOT_A_PROJECT'));
+  expect(gitCommonDir(root, { directGit: direct })).toEqual(err('GIT_FAILED'));
   expect(gitCalls.mock.calls.map(([program]) => program)).toEqual([direct, 'git']);
 });
 
 it.each([
-  { code: 'ETIMEDOUT', status: null },
-  { code: 'ENOENT', status: 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) },
-])('does not retry a direct call with %j', cause => {
+  { cause: { code: 'ETIMEDOUT', status: null }, code: 'GIT_FAILED' as const },
+  { cause: { code: 'ENOENT', status: 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }, code: 'NOT_A_PROJECT' as const },
+])('does not retry a direct call with $cause', ({ cause, code }) => {
   const root = emptyRoot();
   const direct = join(root, 'direct-git');
   gitCalls.mockImplementationOnce(() => { throw Object.assign(new Error(), cause); });
-  expect(gitCommonDir(root, direct)).toEqual(err('NOT_A_PROJECT'));
+  expect(gitCommonDir(root, { directGit: direct })).toEqual(err(code));
   expect(gitCalls.mock.calls.map(([program]) => program)).toEqual([direct]);
+});
+
+/** Git that needs `ms` for each answer, without the real wait: a caller with a shorter limit stops it. */
+async function gitAnswersAfter(ms: number): Promise<void> {
+  const actual = await vi.importActual<{ execFileSync: typeof execFileSync }>('node:child_process');
+  gitCalls.mockImplementation(((...call: Parameters<typeof execFileSync>) => {
+    const limit = (call[2] as { timeout?: number }).timeout ?? Number.POSITIVE_INFINITY;
+    if (limit < ms) throw Object.assign(new Error(), { code: 'ETIMEDOUT', status: null });
+    return actual.execFileSync(...call);
+  }) as typeof execFileSync);
+}
+
+it('waits for a late Git in a command, but not in a hook', async () => {
+  const root = initializedRoot(true);
+  await gitAnswersAfter(5_000);
+  expect(resolveProject(root)).toMatchObject({ ok: true, value: { root } });
+  expect(resolveHookProject(root)).toEqual(err('GIT_FAILED'));
+});
+
+it('says that Git gave no answer, not that the folder is no project', async () => {
+  const root = initializedRoot(true);
+  await gitAnswersAfter(60_000);
+  expect(resolveProject(root)).toEqual(err('GIT_FAILED'));
+  expect(gitTracked(root, 'file')).toEqual(err('GIT_FAILED'));
+  expect(gitIgnored(root, 'file')).toEqual(err('GIT_FAILED'));
 });
 
 it('refuses a path with control characters', () => {

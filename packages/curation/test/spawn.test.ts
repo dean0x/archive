@@ -302,7 +302,8 @@ describe('the child arguments and input', () => {
   it('passes the saved model as one argument after a repeat init', async () => {
     const r = rig({ mode: 'valid' });
     const cwd = r.project.project.root;
-    const env = { ...process.env, ...sourceEnv(r.tmp, { PATH: `${r.dir}:${NODE_DIR}:/usr/bin:/bin` }) };
+    // Use the Git of the test run. The Apple launcher in /usr/bin can start slowly with a new TMPDIR.
+    const env = { ...process.env, ...sourceEnv(r.tmp, { PATH: `${r.dir}:${NODE_DIR}:${process.env.PATH}` }) };
     const init = (...args: string[]) => spawnWithStdin(process.execPath, [builtBin, 'init', ...args], { input: '', cwd, env });
     expect(init('--curator-model', 'claude-sonnet-4-6')).toMatchObject({ kind: 'clean', stderr: '' });
     expect(init()).toMatchObject({ kind: 'clean', stderr: '' });

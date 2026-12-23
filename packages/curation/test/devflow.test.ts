@@ -491,7 +491,7 @@ describe('shell', () => {
 
       expect(good(disableDevflow(env.project, env.root, envOf({ git: watched }))).kind).toBe('disabled');
 
-      expect(GIT_TIMEOUT_MS).toBe(1_000);
+      expect(GIT_TIMEOUT_MS).toBe(10_000);
       expect(waits).toHaveLength(4);
       expect(new Set(waits)).toEqual(new Set([GIT_TIMEOUT_MS]));
     });

@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject, hookEntries, install, preflightInit, loadLifecycle, readEvents, settingsFile } from '@internal/archive';
-import { HOOK_EVENTS, NAMES, ok } from '@internal/contract';
+import { ERROR_MESSAGES, HOOK_EVENTS, NAMES, ok } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, initializedRoot, PROJECT_ID, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { runBuiltHook, waitFor } from '../../../tests/helpers/built-bin.js';
@@ -40,6 +40,16 @@ const cli = (cwd: string, ...args: string[]) => {
   if (run.kind === 'harness-error') throw run.error;
   return run;
 };
+
+it.each([true, false])('names Git when no Git program starts, and changes no file (Git project: %j)', git => {
+  const root = fresh(git);
+  const noPrograms = join(root, 'no-programs');
+  mkdirSync(noPrograms);
+  const before = snapshot(root);
+  const run = spawnWithStdin(process.execPath, [bin, 'init'], { input: '', cwd: root, env: { ...process.env, PATH: noPrograms } });
+  expect(run).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: `GIT_FAILED: ${ERROR_MESSAGES.GIT_FAILED}\n` });
+  expect(snapshot(root)).toEqual(before);
+});
 
 const commonStore = (root: string, ...parts: string[]) => join(root, NAMES.gitDir, NAMES.gitStoreDir, ...parts);
 const dataPath = (root: string, ...parts: string[]) => existsSync(join(root, NAMES.gitDir))

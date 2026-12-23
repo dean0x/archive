@@ -128,7 +128,7 @@ export async function runBackfill(
     return err('BAD_INPUT');
   }
   const progress: Record<string, BackfillFolderProgress> = { ...start };
-  const cache = context.cache ?? new Map<string, string | undefined>();
+  const cache: RootCache = context.cache ?? new Map();
   let files = 0;
   let bytes = 0;
   let captured = 0;
@@ -162,6 +162,8 @@ export async function runBackfill(
         tombstoned += 1;
       } else {
         const owned = belongsToProject(context.p, candidate.path, cache);
+        // A skipped file is never read again, so a file with no answer from Git stops the run before it.
+        if (!owned.ok && owned.error.code === 'GIT_FAILED') return owned;
         if (!owned.ok || !owned.value) {
           skipped += 1;
         } else {

@@ -5,15 +5,25 @@ import { NAMES, err, ok, parseCommitSha } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { statPath } from './fsx.js';
 
-const TIMEOUT_MS = 1_000;
+/** The wait of a command or a worker. A slow start of Git must not look like a folder without a project. */
+const GIT_TIMEOUT_MS = 10_000;
+/** The wait of a hook, which runs inside a session. */
+export const HOOK_GIT_TIMEOUT_MS = 1_000;
 const MAX_OUTPUT = 1024 * 1024;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const NO_REPO = Buffer.from(`fatal: not a git repository (or any of the parent directories): ${NAMES.gitDir}\n`);
 
 type GitExit = { readonly status: 0 | 1 | 128; readonly stdout: Buffer; readonly stderr: Buffer };
 
+/** How a hook calls Git: its direct program, if one is known, and its shorter wait. */
+export interface GitCall {
+  readonly directGit?: string | undefined;
+  readonly timeoutMs?: number;
+}
+
 // Use Git's argv and exit status. Do not inherit Git variables that redirect its searches.
-function runGit(cwd: string, args: readonly string[], directGit?: string): Result<GitExit> {
+// A Git that does not start, or that is stopped at the limit, gives GIT_FAILED: its answer is not known.
+function runGit(cwd: string, args: readonly string[], { directGit, timeoutMs = GIT_TIMEOUT_MS }: GitCall = {}): Result<GitExit> {
   if (!isAbsolute(cwd) || CONTROL.test(cwd)) return err('NOT_A_PROJECT');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   const programs = directGit === undefined ? ['git'] : [directGit, 'git'];
@@ -21,7 +31,7 @@ function runGit(cwd: string, args: readonly string[], directGit?: string): Resul
     try {
       const stdout = execFileSync(program, args, {
         cwd, env: { ...env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_DISCOVERY_ACROSS_FILESYSTEM: '1' },
-        shell: false, timeout: TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT,
+        shell: false, timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       return ok({ status: 0, stdout, stderr: Buffer.alloc(0) });
@@ -34,10 +44,10 @@ function runGit(cwd: string, args: readonly string[], directGit?: string): Resul
           return ok({ status: cause.status, stdout: cause.stdout, stderr: cause.stderr });
         }
       }
-      return err('IO_ERROR');
+      return err('GIT_FAILED');
     }
   }
-  return err('IO_ERROR');
+  return err('GIT_FAILED');
 }
 
 type GitLayout = { readonly common: string; readonly admin: string; readonly top: string };
@@ -78,24 +88,24 @@ function strictlyAbove(parent: string, path: string): boolean {
   return path !== parent && path.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
 }
 
-function gitLayout(cwd: string, directGit: string | undefined): Result<GitLayout | null> {
+function gitLayout(cwd: string, call: GitCall): Result<GitLayout | null> {
   const scan = scanMarkers(cwd);
-  if (scan === undefined) return probeLayout(cwd, true, directGit);
-  const short = probeLayout(cwd, false, directGit);
+  if (scan === undefined) return probeLayout(cwd, true, call);
+  const short = probeLayout(cwd, false, call);
   if (!short.ok || short.value === null) return short;
   const { top } = short.value;
   if ((top !== scan.physical && !strictlyAbove(top, scan.physical)) ||
-      (scan.marker !== null && strictlyAbove(scan.marker, top))) return probeLayout(cwd, true, directGit);
+      (scan.marker !== null && strictlyAbove(scan.marker, top))) return probeLayout(cwd, true, call);
   return short;
 }
 
-function probeLayout(cwd: string, checkSuperproject: boolean, directGit: string | undefined): Result<GitLayout | null> {
+function probeLayout(cwd: string, checkSuperproject: boolean, call: GitCall): Result<GitLayout | null> {
   const git = runGit(cwd, [
     'rev-parse', '--path-format=absolute', '--git-common-dir', '--absolute-git-dir', '--show-toplevel',
     '--is-inside-work-tree', '--is-bare-repository',
     ...(checkSuperproject ? ['--show-superproject-working-tree'] : []),
-  ], directGit);
-  if (!git.ok) return err('NOT_A_PROJECT');
+  ], call);
+  if (!git.ok) return git;
   const { status, stdout, stderr } = git.value;
   if (status === 128 && stdout.length === 0 && NO_REPO.equals(stderr)) return ok(null);
   if (status !== 0) return err('NOT_A_PROJECT');
@@ -106,8 +116,8 @@ function probeLayout(cwd: string, checkSuperproject: boolean, directGit: string 
   return ok({ common, admin, top });
 }
 
-export function gitCommonDir(cwd: string, directGit?: string): Result<string | null> {
-  const layout = gitLayout(cwd, directGit);
+export function gitCommonDir(cwd: string, call: GitCall = {}): Result<string | null> {
+  const layout = gitLayout(cwd, call);
   if (!layout.ok) return layout;
   if (layout.value === null) return ok(null);
   const { common, admin, top } = layout.value;
@@ -119,8 +129,9 @@ export function gitCommonDir(cwd: string, directGit?: string): Result<string | n
     const stat = statPath(dir);
     if (!stat.ok || !stat.value?.isDirectory()) return err('NOT_A_PROJECT');
   }
-  const main = gitLayout(dirname(common), directGit);
-  return main.ok && main.value?.admin === common && main.value.common === common &&
+  const main = gitLayout(dirname(common), call);
+  if (!main.ok) return main;
+  return main.value?.admin === common && main.value.common === common &&
     main.value.top === dirname(common) ? ok(common) : err('NOT_A_PROJECT');
 }
 
@@ -143,7 +154,8 @@ export function gitHead(gitDir: string): Result<string | null> {
 /** The work folders that `git worktree list --porcelain` reports, the main one first. A bare entry is left out. */
 export function gitWorktrees(root: string): Result<readonly string[]> {
   const git = runGit(root, ['worktree', 'list', '--porcelain']);
-  if (!git.ok || git.value.status !== 0) return err('IO_ERROR');
+  if (!git.ok) return git;
+  if (git.value.status !== 0) return err('IO_ERROR');
   const folders: string[] = [];
   let bare = false;
   let current: string | undefined;
@@ -168,7 +180,8 @@ export function gitWorktrees(root: string): Result<readonly string[]> {
 
 export function gitTracked(root: string, relativePath: string): Result<boolean> {
   const git = runGit(root, ['--literal-pathspecs', 'ls-files', '-z', '--', relativePath]);
-  if (!git.ok || git.value.status !== 0) return err('IO_ERROR');
+  if (!git.ok) return git;
+  if (git.value.status !== 0) return err('IO_ERROR');
   const { stdout } = git.value;
   if (stdout.length > 0 && stdout.at(-1) !== 0) return err('IO_ERROR');
   return ok(stdout.length > 0);
@@ -176,7 +189,8 @@ export function gitTracked(root: string, relativePath: string): Result<boolean> 
 
 export function gitIgnored(root: string, relativePath: string): Result<boolean> {
   const git = runGit(root, ['check-ignore', '-q', '--', relativePath]);
-  if (!git.ok || git.value.stdout.length !== 0 || git.value.stderr.length !== 0) return err('IO_ERROR');
+  if (!git.ok) return git;
+  if (git.value.stdout.length !== 0 || git.value.stderr.length !== 0) return err('IO_ERROR');
   if (git.value.status === 0) return ok(true);
   return git.value.status === 1 ? ok(false) : err('IO_ERROR');
 }
