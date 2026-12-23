@@ -14,6 +14,7 @@ export interface ProjectFile {
   readonly project_id: ProjectId;
   readonly created_at: string;
   readonly remote: string | null;
+  readonly managed?: true;
 }
 
 export interface SessionHeader {

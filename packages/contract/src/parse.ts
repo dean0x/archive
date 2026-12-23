@@ -164,9 +164,10 @@ const eventKind = oneOf(...EVENT_KINDS);
 const hookEvent = oneOf(...HOOK_EVENTS);
 const hookSource = oneOf(...HOOK_SOURCES);
 
-export const parseProject = parseWith(shape<ProjectFile>({
-  schema: oneOf(1), project_id: projectId, created_at: utc, remote: nullableText,
-}));
+const projectFields = { schema: oneOf(1), project_id: projectId, created_at: utc, remote: nullableText };
+const standAloneProject = shape<Omit<ProjectFile, 'managed'>>(projectFields);
+const managedProject = shape<Required<ProjectFile>>({ ...projectFields, managed: input => input === true ? true : undefined });
+export const parseProject = parseWith<ProjectFile>(input => standAloneProject(input) ?? managedProject(input));
 
 const backfill: Decoder<BackfillProgress> = dictionary(isFileComponent, shape({
   after: nullable(shape({ mtime_ms: mtime, session_id: sessionId })),
