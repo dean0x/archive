@@ -384,6 +384,7 @@ Design rule: no manual user step except sign-in.
   3. `curation.install(p)`. If `--curator-model <id>` is present, save the id in the curation `config` table. The id has 1 to 128 ASCII letters, digits, periods, underscores or hyphens. Its first character is a letter or digit. Without the flag, keep the saved model.
   4. Record the exact hook commands in `install.json` (`hooks`, 9.3), then replace the recorded hooks with one entry per event in one settings write (9.2). Keep foreign hooks.
   5. Register the recall MCP server (9.6).
+- In a folder without Git, managed `init` exits with `NO_ANCHOR` before it changes any files.
 - Before any lock, managed `init` waits up to 10 seconds for a live capture worker if the store has no sign. A refusal due to the wait or a busy main lock changes no setup files. The message tells the user to run `init` again.
 - Managed `init` sets `managed: true` under the main lock before it installs the registrations and hooks. It flushes the file and folder. A repeat keeps the sign. After a stop before the hooks, repeat `init` to complete setup.
 - Only a terminal call of `init --stand-alone` without the managed environment can remove the sign from a store it keeps. It removes the sign under the main lock. Read and cleanup commands do not change it.

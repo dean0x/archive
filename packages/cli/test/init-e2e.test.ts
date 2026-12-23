@@ -73,6 +73,15 @@ it.each([true, false])('writes the data folder, the install record and one hook 
   expect(readRecord(root)).toEqual({ nativeMemoryUntouched: true, hooks: ownHooks(root) });
 });
 
+it('refuses managed init without Git and changes nothing', () => {
+  const root = fresh(false);
+  const before = snapshot(root);
+  const env = { ...process.env, [NAMES.consentFileEnv]: join(root, 'fixture-consent.json') };
+  const run = spawnWithStdin(process.execPath, ['--disable-warning=ExperimentalWarning', bin, 'init'], { input: '', cwd: root, env });
+  expect(run).toMatchObject({ kind: 'failed', status: 1, stdout: '', stderr: expect.stringMatching(/^NO_ANCHOR: /u) });
+  expect(snapshot(root)).toEqual(before);
+});
+
 it('changes no byte on a second run and says so', () => {
   const root = fresh(true);
   expect(cli(root, 'init')).toMatchObject({ stdout: 'initialized\n' });
