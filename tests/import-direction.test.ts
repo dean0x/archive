@@ -199,7 +199,8 @@ function walkHookPath(entry: string, limit: number, read: (file: string) => stri
     visited.add(file);
     const source = read(file);
     const heavy = /^\/\/ .*archive\/src\/(?:redact\/|(?:sqlite|lock|index|mcp|recall)(?:[./-]|$)).*/gmu;
-    forbidden.push(...(source.match(heavy) ?? []));
+    const curationGit = /^\/\/ .*curation\/src\/shell\/git\.ts$/gmu;
+    forbidden.push(...(source.match(heavy) ?? []), ...(source.match(curationGit) ?? []));
     for (const edge of importEdges(source)) {
       if (isLazyEdge(edge)) {
         skipped.push(edge.id);

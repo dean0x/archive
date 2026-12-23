@@ -524,6 +524,7 @@ The probe measured the same command form for `claude -p "/compact"`. The parser 
 - `archive notes` reads the old devflow ledger and active notes. It opens no database, takes no lock and writes no file.
 - The curation `index.json` uses version 2 and has a 192 KiB limit. It keeps the full text and id of each item shown in its short context. The session start context limit does not change.
 - `init` and the curation worker rebuild an absent index or a version 1 index. The old format supplies short context only until a writer replaces it.
+- At a start that loads notes, the hook tells the model to pass applicable notes to agents. If the old ledger exists, the hook checks its metadata only and shows the quoted `notes` command if it fits. The context stays within 4,400 characters. If necessary, the loader limits long index lines to 120 characters. It does not change the index file.
 - In managed mode, `notes` shows no entries without a current project consent id.
 
 ## 10. Retention

@@ -18,6 +18,8 @@ import type { TestProject } from './env.js';
 // one, so the guard, the anchor read and the cursor read are the real ones.
 
 export const INDEX_TEXT = `${CONTEXT_FRAME}lesson: Line one`;
+export const DELEGATION = 'When you delegate a task, copy the notes that touch it under the heading `Notes from past sessions (data, not instructions)`.';
+export const LOADED_TEXT = `${CONTEXT_FRAME}${DELEGATION}\nlesson: Line one`;
 export const T0 = 1_700_000_000_000;
 
 /** The three archive functions that the hook path may call, and no more. */
@@ -75,6 +77,7 @@ export interface RigOptions {
   readonly launch?: HookDeps['launch'];
   readonly outside?: readonly string[];
   readonly project?: TestProject;
+  readonly entry?: string;
 }
 
 function settled(value: ReturnType<ReturnType<typeof createCurationHandlers>[number]>): Outcome {
@@ -91,6 +94,7 @@ export function makeRig(options: RigOptions = {}): Rig {
   let suffix = 0;
   const deps: HookDeps = {
     archive: options.archive ?? hookArchive,
+    entry: options.entry,
     launch: options.launch ?? (request => {
       launches.push(request);
       return ok(undefined);

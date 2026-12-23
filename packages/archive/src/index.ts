@@ -9,7 +9,7 @@ export { readConsent, writeConsentMark } from './capture/consent.js';
 export type { Consent } from './capture/consent.js';
 export { runCaptureWorker } from './capture/launch.js';
 export { handlers } from './handlers.js';
-export { hookEntries } from './install/hook-command.js';
+export { hookEntries, resolveInstallCommand } from './install/hook-command.js';
 export type { HookSpec } from './install/hook-command.js';
 export { install, ownedHooks, recordHooks, uninstall } from './install/install.js';
 export { doctor, loadLifecycle } from './install/launch.js';

@@ -13,7 +13,7 @@ import { emptyRoot } from '../../../tests/helpers/archive-project.js';
 import { closeAll, commitItems, openFixtureStore, put } from './fixtures/curation-store.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import { hookFs } from './fixtures/fs-spy.js';
-import { INDEX_TEXT, T0, hookArchive as realArchive, makeRig as makeFixtureRig, setPublished, writeIndex } from './fixtures/hook-rig.js';
+import { LOADED_TEXT, T0, hookArchive as realArchive, makeRig as makeFixtureRig, setPublished, writeIndex } from './fixtures/hook-rig.js';
 import type { Outcome, Rig, RigOptions } from './fixtures/hook-rig.js';
 import type { Store } from '../src/shell/db.js';
 
@@ -493,7 +493,7 @@ describe('what a hook gives back', () => {
           if (outcome.ok) {
             expect(Object.keys(outcome.value).every(key => key === 'additionalContext'), label).toBe(true);
             if (outcome.value.additionalContext !== undefined) {
-              expect(event === 'SessionStart' && source === 'startup' && outcome.value.additionalContext === INDEX_TEXT, label).toBe(true);
+              expect(event === 'SessionStart' && source === 'startup' && outcome.value.additionalContext === LOADED_TEXT, label).toBe(true);
             }
           } else {
             expect(ERROR_CODES, label).toContain(outcome.error.code);
@@ -606,7 +606,7 @@ describe('the deadline of one hook', () => {
   // TP-156
   it('TP-156 does the whole work when the record read leaves time, and stops all optional work when it uses all of it', () => {
     const inTime = timed({ readAnchorSibling: CURATION_HOOK_BUDGET_MS - 1 });
-    expect(inTime.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: INDEX_TEXT }));
+    expect(inTime.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
     expect(inTime.launches).toHaveLength(1);
 
     const late = timed({ readAnchorSibling: CURATION_HOOK_BUDGET_MS });
@@ -622,7 +622,7 @@ describe('the deadline of one hook', () => {
     expect(rig.call('SessionStart', { source: 'startup', budgetMs: 20 })).toEqual(ok({}));
     expect(rig.launches).toEqual([]);
 
-    expect(rig.call('SessionStart', { source: 'startup', budgetMs: 30 })).toEqual(ok({ additionalContext: INDEX_TEXT }));
+    expect(rig.call('SessionStart', { source: 'startup', budgetMs: 30 })).toEqual(ok({ additionalContext: LOADED_TEXT }));
     expect(rig.launches).toHaveLength(1);
   });
 
@@ -642,7 +642,7 @@ describe('the deadline of one hook', () => {
     writeIndex(rig.project);
     setPublished(rig.project, 9);
 
-    expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: INDEX_TEXT }));
+    expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
 
     expect(rig.launches).toEqual([]);
     expect(existsSync(hintPath(rig))).toBe(false);
@@ -750,7 +750,7 @@ describe('the time of the curation handler', () => {
     const rig = ready(0, { archive: realArchive });
     rig.call('SessionEnd');
     measure('load', () => undefined, () => {
-      expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: INDEX_TEXT }));
+      expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
     });
   });
 

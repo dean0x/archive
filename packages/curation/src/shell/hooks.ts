@@ -7,7 +7,7 @@ import { HINT_WINDOW_MS, MARKER_WINDOW_MS } from '../core/hook-files.js';
 import { INSTALL_RECORD_NAME } from '../core/install.js';
 import { decideTrigger, within } from '../core/schedule.js';
 import { curationFolderExists } from './guarded-file.js';
-import { isLoadSource, loadIndexText } from './loader.js';
+import { isLoadSource, loadSessionContext } from './loader.js';
 import type { ArchivePort } from './ports.js';
 import { claimStart, forgetPending, readHint } from './spawn-hint.js';
 
@@ -45,6 +45,8 @@ export type Launcher = (request: LaunchRequest) => Result<void>;
 export interface HookDeps {
   readonly archive: HookArchive;
   readonly launch: Launcher;
+  /** The entry file of this install, for the notes command. */
+  readonly entry?: string | undefined;
   /** Folders to try as the working directory of the worker, in order. The first one outside the project folder wins. */
   readonly outside: readonly string[];
   /** The environment of the hook. The default is `process.env`. */
@@ -108,8 +110,8 @@ interface Trusted {
  * The index text for a session start with a loading source, or undefined. A source that does not load, such as a
  * resumed session, reads nothing.
  */
-function load(event: HookEvent, payload: HookPayload, trusted: Trusted): Result<string | undefined> {
-  return event === 'SessionStart' && isLoadSource(payload) ? loadIndexText(trusted.p, trusted.archive) : ok(undefined);
+function load(event: HookEvent, payload: HookPayload, trusted: Trusted, entry: string | undefined): Result<string | undefined> {
+  return event === 'SessionStart' && isLoadSource(payload) ? loadSessionContext(trusted.p, trusted.archive, entry) : ok(undefined);
 }
 
 /**
@@ -160,7 +162,7 @@ function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs:
   const present = curationFolderExists(trusted.p, archive);
   if (!present.ok) return present;
   if (!present.value) return nothing();
-  const loaded = remaining() > 0 ? load(event, payload, trusted) : ok(undefined);
+  const loaded = remaining() > 0 ? load(event, payload, trusted, deps.entry) : ok(undefined);
   const started = remaining() > 0 ? trigger(event, trusted, deps, env, remaining) : ok(undefined);
   if (!loaded.ok) return loaded;
   if (loaded.value !== undefined) return ok({ additionalContext: loaded.value });

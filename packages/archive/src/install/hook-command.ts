@@ -8,6 +8,7 @@ import { statPath } from '../fsx.js';
 export const HOOK_TIMEOUT_SECONDS = 5;
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const UNSAFE_DISPLAY = /[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 // The cache folder of `npx`. A path in it can vanish at any time.
 const NPX_CACHE = '_npx';
 const HOOK_WORD = 'hook';
@@ -102,6 +103,15 @@ export function hookParts(root: string, source: HookCommandSource): Result<HookC
   } catch {
     return err('BAD_INPUT');
   }
+}
+
+/** The quoted node and entry paths, for display on one line. */
+export function resolveInstallCommand(root: string, source: HookCommandSource): Result<string> {
+  const parts = hookParts(root, source);
+  if (!parts.ok) return parts;
+  const { node, entry } = parts.value;
+  if (UNSAFE_DISPLAY.test(node) || UNSAFE_DISPLAY.test(entry)) return err('BAD_INPUT');
+  return ok(`${shellQuote(node)} ${shellQuote(entry)}`);
 }
 
 /** The entries of every event for this node binary and this entry. A failure is a code, never a throw. */

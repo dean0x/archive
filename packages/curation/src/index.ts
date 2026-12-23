@@ -20,6 +20,7 @@ export function createHandlers({ entry }: { readonly entry: string | undefined }
   return createCurationHandlers({
     archive: hookArchive,
     launch: createLauncher({ entry }),
+    entry,
     outside: [tmpdir(), homedir(), '/'],
   });
 }

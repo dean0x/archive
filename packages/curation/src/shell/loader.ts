@@ -1,9 +1,12 @@
+import { resolveInstallCommand } from '@internal/archive';
 import { err, ok } from '@internal/contract';
 import type { HookPayload, HookSource, ProjectRef, Result } from '@internal/contract';
 import { INDEX_FILE, INDEX_MAX_BYTES, INDEX_VERSION, parseIndexFile } from '../core/hook-files.js';
 import type { IndexFile } from '../core/hook-files.js';
+import { renderLoadedContext } from '../core/render.js';
 import { readGuarded } from './guarded-file.js';
 import type { FileGuard } from './guarded-file.js';
+import { legacyLedgerExists } from './legacy-ledger.js';
 
 // The loader of the hook path (amendment R-3). It reads one guarded file and never opens the store: the worker and
 // each user command that changes items write that file after their commit, and every command that makes it stale
@@ -40,6 +43,20 @@ export function loadIndexFile(p: ProjectRef, guard: FileGuard): Result<IndexFile
 export function loadIndexText(p: ProjectRef, guard: FileGuard): Result<string | undefined> {
   const file = loadIndexFile(p, guard);
   return file.ok ? ok(file.value?.text) : file;
+}
+
+function notesCommand(root: string, entry: string | undefined): string | undefined {
+  const command = resolveInstallCommand(root, { entry });
+  return command.ok ? `To search notes, run: ${command.value} notes` : undefined;
+}
+
+/** Load the start text. Check only the metadata of the old ledger. */
+export function loadSessionContext(p: ProjectRef, guard: FileGuard, entry: string | undefined): Result<string | undefined> {
+  const loaded = loadIndexText(p, guard);
+  if (!loaded.ok) return loaded;
+  const ledger = legacyLedgerExists(p.root);
+  if (loaded.value === undefined && !ledger) return loaded;
+  return ok(renderLoadedContext(loaded.value, ledger ? notesCommand(p.root, entry) : undefined));
 }
 
 /** Only a writer may replace a missing index or a valid index of the earlier format. */

@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { checkActiveProject } from '@internal/archive';
 import { HOOK_EVENTS, NAMES, parseSessionId } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
+import { DEVFLOW_DIR } from '../packages/curation/src/core/devflow-config.js';
 import { INDEX_FILE, encodeIndexFile } from '../packages/curation/src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../packages/curation/src/core/render.js';
 import type { ShellResult } from '../packages/curation/src/core/errors.js';
@@ -174,12 +175,18 @@ it('gives the index file to a session start with the source startup and gives no
   expect(run(root, ['init'])).toMatchObject({ kind: 'clean', status: 0, stdout: 'initialized\n', stderr: '' });
   writeIndexFile(root);
   expect(existsSync(curationPath(root, INDEX_FILE))).toBe(true);
+  const ledger = join(root, DEVFLOW_DIR, NAMES.curationDir);
+  mkdirSync(ledger, { recursive: true });
+  writeFileSync(join(ledger, 'decisions.md'), 'Example old note');
+
+  const unconsented = hook(root, 'SessionStart', { source: 'startup' }, { [NAMES.consentFileEnv]: join(root, 'absent.json') });
+  expect(unconsented).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
 
   const started = hook(root, 'SessionStart', { source: 'startup' });
   expect(started).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   expect(started.stdout).toMatch(/^\{"hookSpecificOutput":\{"hookEventName":"SessionStart",/u);
   const text = contextOf(started.stdout);
-  expect(text.slice(-INDEX_TEXT.length - 1)).toBe(`\n${INDEX_TEXT}`);
+  expect(text).toContain(`To search notes, run: '${process.execPath}' '${realpathSync(bin)}' notes\nlesson: Line one`);
   expect(text.split(CONTEXT_FRAME)).toHaveLength(2);
 
   // The worker that the start launched may refresh the index file. Let it finish, then write the file again.

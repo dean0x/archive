@@ -17,7 +17,7 @@ const PUBLIC_API = [
   'hookEntries', 'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
   'matchSessions', 'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
-  'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'settingsFile', 'showRecall',
+  'resolveHookProject', 'resolveInstallCommand', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'settingsFile', 'showRecall',
   'storePath', 'uninstall', 'writeAnchorSibling', 'writeConsentMark',
 ];
 
@@ -84,6 +84,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
     rerunRedaction: [[p, proxy], 'BAD_INPUT'],
     resolveCitation: [[p, proxy], 'BAD_INPUT'],
     resolveHookProject: [[undefined, proxy], 'BAD_INPUT'],
+    resolveInstallCommand: [[p.root, proxy], 'BAD_INPUT'],
     resolveProject: [[proxy], 'BAD_INPUT'],
     runCaptureWorker: [[proxy], 'BAD_INPUT'],
     runMcpServer: [[p, proxy], 'BAD_INPUT'],
