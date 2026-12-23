@@ -1,3 +1,4 @@
+import { isManagedProject } from '@internal/archive';
 import { isAbsolute, normalize, relative } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { NAMES, err, ok } from '@internal/contract';
@@ -149,9 +150,10 @@ function trigger(event: HookEvent, trusted: Trusted, deps: HookDeps, env: HookEn
   return deps.launch({ cwd, env: workerEnv(env, p.root) });
 }
 
-function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs: number, deps: HookDeps): Outcome {
+function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs: number, deps: HookDeps, readOnly: boolean): Outcome {
   const env = (deps.env ?? (() => process.env))();
   if (env[NAMES.internalEnv] !== undefined || !SERVED.has(event)) return nothing();
+  if (!readOnly && env[NAMES.consentFileEnv] === undefined && isManagedProject(p)) return nothing();
   const remaining = deadlineOf(budgetMs, deps.clock ?? (() => performance.now()));
   if (remaining === undefined) return nothing();
   const { archive } = deps;
@@ -163,7 +165,7 @@ function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs:
   if (!present.ok) return present;
   if (!present.value) return nothing();
   const loaded = remaining() > 0 ? load(event, payload, trusted, deps.entry) : ok(undefined);
-  const started = remaining() > 0 ? trigger(event, trusted, deps, env, remaining) : ok(undefined);
+  const started = !readOnly && remaining() > 0 ? trigger(event, trusted, deps, env, remaining) : ok(undefined);
   if (!loaded.ok) return loaded;
   if (loaded.value !== undefined) return ok({ additionalContext: loaded.value });
   return started.ok ? nothing() : started;
@@ -179,6 +181,6 @@ function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs:
  * An error after the checks is a code that the caller logs. A failed start does not hide the index text.
  */
 export function createCurationHandlers(deps: HookDeps): readonly HookHandler[] {
-  const handler: HookHandler = (event, payload, p, timeBudgetMs) => handle(event, payload, p, timeBudgetMs, deps);
+  const handler: HookHandler = (event, payload, p, timeBudgetMs, policy) => handle(event, payload, p, timeBudgetMs, deps, policy === 'read-only');
   return Object.freeze([handler]);
 }

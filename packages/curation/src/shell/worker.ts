@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import { readConsent } from '@internal/archive';
+import { loadLifecycle, readConsent, recheckProject, standaloneWorkerProject } from '@internal/archive';
 import type { Consent } from '@internal/archive';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
@@ -16,7 +16,7 @@ import type { FailureKind, FailureState, SessionCursor } from '../core/schedule.
 import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, releaseClaim } from './claims.js';
 import type { ClaimHandle } from './claims.js';
 import { closeStore, deadlineIn, openStore } from './db.js';
-import type { Store, StoreDeadline } from './db.js';
+import type { Store, StoreDeadline, WriteGate } from './db.js';
 import { disableDevflow } from './devflow-switch.js';
 import { logCurationError } from './errlog.js';
 import { GIT_TIMEOUT_MS, git as realGit } from './git.js';
@@ -44,6 +44,7 @@ import type { ScanLimits } from './worker-scan.js';
 // the deletions, claim the store and reserve a model slot, then scan, pack, call the model child, commit its reply
 // and send feedback. Every step is bounded, every refusal ends the run with no model call, and no step throws.
 
+const archiveLifecycle = await loadLifecycle();
 const PRIVATE_UMASK = 0o077;
 /** The watchdog ends the run after this time and leaves the claim to the takeover after 900 seconds. */
 export const WATCHDOG_MS = 300_000;
@@ -201,6 +202,8 @@ interface Run {
   readonly deps: WorkerDeps;
   readonly control: Control;
   readonly consent: Consent | undefined;
+  readonly isCurrent: () => boolean;
+  readonly writeGate: WriteGate;
   readonly p: ProjectRef;
   readonly store: Store;
   readonly limits: ScanLimits;
@@ -223,12 +226,12 @@ function purgeDepsOf(run: Run): PurgeDeps {
 /** The index file follows the store after a commit that changed items. A failed write logs a code and undoes nothing. */
 function refreshIndex(run: Run): void {
   const { consent, deps } = run;
-  const done = refreshIndexFile(run.store, {
+  const done = run.writeGate(() => refreshIndexFile(run.store, {
     archive: deps.archive,
     ...(deps.nameSuffix === undefined ? {} : { nameSuffix: deps.nameSuffix }),
-    ...(consent === undefined ? {} : { canWrite: consent.isCurrent }),
-  }, run.deadline());
-  if (!done.ok && consent?.isCurrent() !== false) logCode(run, done.error.code);
+    ...(consent === undefined ? {} : { canWrite: run.isCurrent }),
+  }, run.deadline()));
+  if (!done.ok && run.isCurrent()) logCode(run, done.error.code);
 }
 
 function positionsOf(run: Run, ids: readonly SessionId[]): ShellResult<ReadonlyMap<SessionId, SessionCursor>> {
@@ -341,8 +344,8 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   held.used = true;
   const child = deps.curator({
     p: run.p, batch: job.batch,
-    checkLaunch: () => run.consent?.isCurrent() === false ? err('NOT_ACTIVE') : ok(undefined),
-    canRecord: () => run.consent?.isCurrent() !== false,
+    checkLaunch: () => run.isCurrent() ? ok(undefined) : err('NOT_ACTIVE'),
+    canRecord: run.isCurrent,
   });
   control.track(child);
   const unwatch = control.watch(() => purgePending(run));
@@ -649,14 +652,26 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
   if (typeof claimed !== 'string' || !isAbsolute(claimed)) return err('BAD_INPUT');
   const active = deps.archive.checkActiveProject(checkout);
   if (!active.ok) return active.error.code === 'NO_ANCHOR' ? ok(idle('no-anchor')) : active;
-  const p = active.value;
-  if (p.root !== claimed) return err('NOT_ACTIVE');
-  const settings = deps.archive.checkClaudeDir(p.root);
+  if (active.value.root !== claimed) return err('NOT_ACTIVE');
+  const settings = deps.archive.checkClaudeDir(active.value.root);
   if (!settings.ok) return settings.error.code === 'NO_ANCHOR' ? ok(idle('no-anchor')) : settings;
-  const consent = readConsent(p, env[NAMES.consentFileEnv]);
+  const consent = readConsent(active.value, env[NAMES.consentFileEnv]);
   if (consent?.id === null) return ok(idle('no-consent'));
+  const worker = consent === undefined ? standaloneWorkerProject(active.value) : active;
+  if (!worker.ok) return ok(idle('no-consent'));
+  const p = worker.value;
+  const isCurrent = consent?.isCurrent ?? (() => recheckProject(p).ok);
   const deadline = (): StoreDeadline => deadlineIn(deps.busyMs ?? DEFAULT_BUSY_MS, deps.clock);
-  const opened = openStore(p, { deadline: deadline(), archive: deps.archive, stages: deps.stages });
+  let writeGate: WriteGate = run => run();
+  if (consent === undefined) {
+    if (!archiveLifecycle.ok) return archiveLifecycle;
+    const { withLock } = archiveLifecycle.value;
+    writeGate = run => {
+      const held = withLock(p, 0, deps.busyMs ?? DEFAULT_BUSY_MS, () => ok(run()));
+      return held.ok ? held.value : held;
+    };
+  }
+  const opened = writeGate(() => openStore(p, { deadline: deadline(), archive: deps.archive, stages: deps.stages, writeGate }));
   if (!opened.ok) {
     if (opened.error.code === 'NO_ANCHOR') return ok(idle('no-anchor'));
     return opened.error.code === 'NOT_FOUND' ? ok(idle('no-store')) : opened;
@@ -667,9 +682,13 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
       const synced = syncFeedbackConsent(opened.value, consent, deadline());
       if (!synced.ok) return synced;
     }
-    switchDevflow(deps, p, checkout, consent);
-    if (consent?.isCurrent() === false) return ok(idle('no-consent'));
-    return await work({ deps, control, consent, p, store: opened.value, limits, deadline });
+    const switched = writeGate(() => {
+      switchDevflow(deps, p, checkout, consent);
+      return ok(undefined);
+    });
+    if (!switched.ok) return switched;
+    if (!isCurrent()) return ok(idle('no-consent'));
+    return await work({ deps, control, consent, isCurrent, writeGate, p, store: opened.value, limits, deadline });
   } finally {
     closeStore(opened.value);
   }

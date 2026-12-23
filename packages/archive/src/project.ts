@@ -2,11 +2,11 @@ import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { NAMES, err, ok, parseHookPayload } from '@internal/contract';
-import type { HookPayload, ProjectId, ProjectRef, Result } from '@internal/contract';
+import type { HookPayload, ProjectFile, ProjectRef, Result } from '@internal/contract';
 import { findDirectGit } from './direct-git.js';
 import { inspectPrivate, statPath } from './fsx.js';
 import { gitCommonDir, gitIgnored, gitTracked } from './git.js';
-import { PROJECT_PATH, archivePath, checkCommonDir, guardPath, readAnchorId, readProjectId, storePath } from './guards.js';
+import { PROJECT_PATH, archivePath, checkCommonDir, guardPath, readAnchorId, readProjectId, readProjectRecord, storePath } from './guards.js';
 import type { ProjectLocation } from './guards.js';
 import { firstSourceCwd } from './hook-source.js';
 
@@ -15,6 +15,21 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 const resolvedProjects = new WeakSet<ProjectLocation>();
 const activeProjects = new WeakMap<ProjectRef, ProjectLocation>();
+const managedProjects = new WeakSet<ProjectRef>();
+const standaloneWorkers = new WeakSet<ProjectRef>();
+
+/** The mode from the identity check that gave the hook its project reference. */
+export const isManagedProject = (p: ProjectRef): boolean => managedProjects.has(p);
+
+/** Restrict later identity checks of this reference to a stand-alone store. */
+export function standaloneWorkerProject(p: ProjectRef): Result<ProjectRef> {
+  const location = activeProjects.get(p);
+  if (location === undefined || isManagedProject(p)) return err('NOT_ACTIVE');
+  const worker = Object.freeze({ ...p }) as ProjectRef;
+  activeProjects.set(worker, location);
+  standaloneWorkers.add(worker);
+  return ok(worker);
+}
 
 function selectGitStore(root: string, commonDir: string): Result<string> {
   const common = checkCommonDir({ root, commonDir });
@@ -115,21 +130,22 @@ export function resolveInstallProject(cwd: string): Result<ProjectLocation> {
   return root.ok ? location : root;
 }
 
-function checkIdentity(location: ProjectLocation): Result<ProjectId> {
-  const id = readProjectId(location);
-  if (!id.ok) return id;
+function checkIdentity(location: ProjectLocation): Result<ProjectFile> {
+  const record = readProjectRecord(location);
+  if (!record.ok) return record;
   if (location.commonDir === null) {
     const gitMarker = statPath(join(location.root, NAMES.gitDir));
-    return gitMarker.ok && gitMarker.value === undefined ? id : err('NOT_ACTIVE');
+    return gitMarker.ok && gitMarker.value === undefined ? record : err('NOT_ACTIVE');
   }
   const anchor = readAnchorId(location);
   if (!anchor.ok) return anchor;
-  return anchor.value === id.value ? id : err('NOT_ACTIVE');
+  return anchor.value === record.value.project_id ? record : err('NOT_ACTIVE');
 }
 
-function active(location: ProjectLocation, projectId: ProjectId): Result<ProjectRef> {
-  const ref = Object.freeze({ root: location.root, storeDir: location.storeDir, projectId }) as ProjectRef;
+function active(location: ProjectLocation, record: ProjectFile): Result<ProjectRef> {
+  const ref = Object.freeze({ root: location.root, storeDir: location.storeDir, projectId: record.project_id }) as ProjectRef;
   activeProjects.set(ref, location);
+  if (record.managed === true) managedProjects.add(ref);
   return ok(ref);
 }
 
@@ -184,5 +200,6 @@ export function recheckProject(p: ProjectRef): Result<ProjectLocation> {
   if (!physical.ok || physical.value !== location.root) return err('NOT_ACTIVE');
   const id = checkIdentity(location);
   if (!id.ok) return id;
-  return id.value === p.projectId ? ok(location) : err('NOT_ACTIVE');
+  if (id.value.project_id !== p.projectId || (standaloneWorkers.has(p) && id.value.managed === true)) return err('NOT_ACTIVE');
+  return ok(location);
 }

@@ -4,7 +4,7 @@ import { isAbsolute, join, normalize, sep } from 'node:path';
 import {
   NAMES, err, ok, parseAnchorSiblingName, parseIndexName, parseJson, parseProject, parseProjectId, parseSessionId, parseStagingName,
 } from '@internal/contract';
-import type { ProjectId, ProjectRef, Result } from '@internal/contract';
+import type { ProjectFile, ProjectId, ProjectRef, Result } from '@internal/contract';
 import { inspectPrivate, listPrivateDir, readPrivate, statPath } from './fsx.js';
 import type { PathKind, PathStat } from './fsx.js';
 import { gitCommonDir, gitTracked } from './git.js';
@@ -109,21 +109,30 @@ export function checkWriterFiles(p: ProjectRef, stat?: PathStat): Result<void> {
  * Read the project id from a `project.json` at a path that the caller has checked: a private file of this user. The
  * file is the only marker of this tool's data folder, wherever that folder is now.
  */
-export function readProjectFile(path: string): Result<ProjectId> {
+function readProjectRecordAt(path: string): Result<ProjectFile> {
   const bytes = readPrivate(path, PROJECT_MAX_BYTES);
   if (!bytes.ok) return bytes.error.code === 'UNTRUSTED_FILE' ? bytes : err('NOT_ACTIVE');
   if (!isUtf8(bytes.value)) return err('NOT_ACTIVE');
   const json = parseJson(bytes.value.toString('utf8'));
   if (!json.ok) return err('NOT_ACTIVE');
   const parsed = parseProject(json.value);
-  return parsed.ok ? ok(parsed.value.project_id) : err('NOT_ACTIVE');
+  return parsed.ok ? parsed : err('NOT_ACTIVE');
+}
+
+export function readProjectFile(path: string): Result<ProjectId> {
+  const record = readProjectRecordAt(path);
+  return record.ok ? ok(record.value.project_id) : record;
 }
 
 /** Read the project id from `project.json` after the path guard. */
-export function readProjectId(p: StoreInput): Result<ProjectId> {
-  const path = storePath(p, PROJECT_PATH);
+export function readProjectRecord(p: StoreInput): Result<ProjectFile> {
   const guard = guardPath(p, PROJECT_PATH, 'read');
-  return guard.ok ? readProjectFile(path) : guard;
+  return guard.ok ? readProjectRecordAt(storePath(p, PROJECT_PATH)) : guard;
+}
+
+export function readProjectId(p: StoreInput): Result<ProjectId> {
+  const record = readProjectRecord(p);
+  return record.ok ? ok(record.value.project_id) : record;
 }
 
 /**

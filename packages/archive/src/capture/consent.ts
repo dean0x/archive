@@ -75,7 +75,7 @@ export function readConsent(p: ProjectRef, path: string | undefined): Consent | 
 
 export function hasConsentMark(p: ProjectRef, sessionId: SessionId, id: string): boolean {
   const parsed = parseSessionId(sessionId);
-  if (!parsed.ok) return false;
+  if (!parsed.ok || commonDirOf(p) === null || typeof id !== 'string' || !ID.test(id)) return false;
   const relative = join(MARKS, parsed.value);
   if (!guardPath(p, relative, 'read').ok) return false;
   const mark = readPrivate(storePath(p, relative), MAX_ID_BYTES + 1);

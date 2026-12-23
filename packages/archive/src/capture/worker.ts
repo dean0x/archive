@@ -13,7 +13,7 @@ import { withLock } from '../lock.js';
 import { parseSession } from '../parser/session.js';
 import { expireSessions } from '../retention.js';
 import type { SessionSource } from '../parser/session.js';
-import { checkActiveProject, recheckProject } from '../project.js';
+import { checkActiveProject, recheckProject, standaloneWorkerProject } from '../project.js';
 import { createRedactionRunner } from '../redact/runner.js';
 import type { RedactionRunner, ThreadRunner } from '../redact/runner.js';
 import { cleanStaging, repairAtStart } from '../store/repair.js';
@@ -520,6 +520,7 @@ function readListing(context: Context): Result<QueueListing> {
 
 async function runRound(context: Context): Promise<Result<void>> {
   const { p } = context;
+  if (!recheckProject(p).ok) return err('NOT_ACTIVE');
   context.later.clear();
   const listing = readListing(context);
   if (!listing.ok) return listing;
@@ -661,10 +662,12 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
   if (claimed === undefined || !isAbsolute(claimed)) return err('BAD_INPUT');
   const active = checkActiveProject(env[NAMES.claudeProjectDirEnv] ?? claimed);
   if (!active.ok) return active;
-  const p = active.value;
-  if (p.root !== claimed) return err('NOT_ACTIVE');
-  const consent = readConsent(p, env[NAMES.consentFileEnv]);
+  if (active.value.root !== claimed) return err('NOT_ACTIVE');
+  const consent = readConsent(active.value, env[NAMES.consentFileEnv]);
   if (consent?.id === null) return err('NOT_ACTIVE');
+  const worker = consent === undefined ? standaloneWorkerProject(active.value) : active;
+  if (!worker.ok) return worker;
+  const p = worker.value;
   const files = checkWriterFiles(p);
   if (!files.ok) return files;
   const acquired = acquireWorkerPid(p, options.pid);

@@ -20,6 +20,7 @@ export interface InitPlan {
 }
 
 export interface PreflightOptions {
+  readonly deferSettingsIgnore?: boolean;
   /** The node binary that runs `init` and the hooks. */
   readonly node?: string;
   /** A test seam for the FTS5 probe, injected only. */
@@ -90,6 +91,7 @@ export function preflightInit(cwd: string, options: PreflightOptions = {}): Resu
   if (!settings.ok) return settings;
   const store = checkInstallStore(location);
   if (!store.ok) return store;
+  if (options.deferSettingsIgnore === true) return ok(location);
   const ignored = ensureSettingsIgnored(location);
   return ignored.ok ? ok(location) : ignored;
 }

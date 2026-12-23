@@ -50,7 +50,14 @@ export function createCaptureHandler(deps: CaptureDependencies): HookHandler {
   const pidState = deps.pidState ?? workerPidState;
   const spawn = deps.spawn ?? spawnWorker;
   const checkoutOf = deps.checkout ?? deriveCheckout;
-  return async (event, payload, p: ProjectRef): Promise<Result<{ additionalContext?: string }>> => {
+  return async (event, payload, p: ProjectRef, _budget, policy): Promise<Result<{ additionalContext?: string }>> => {
+    // When the hook parts do not resolve, the line would name a command that cannot run, so there is no line.
+    const source = deps.node === undefined ? { entry: deps.entry } : { node: deps.node, entry: deps.entry };
+    const parts = event === 'SessionStart' ? hookParts(p.root, source) : undefined;
+    const done: Result<{ additionalContext?: string }> = {
+      ok: true, value: parts?.ok ? { additionalContext: sessionStartContext(parts.value) } : {},
+    };
+    if (policy === 'read-only') return done;
     // The checkout comes from the project folder the hook runs in, never from the payload cwd.
     const queued = await put(p, {
       event, sessionId: payload.session_id, agentId: payload.agent_id,
@@ -59,12 +66,6 @@ export function createCaptureHandler(deps: CaptureDependencies): HookHandler {
     if (!queued.ok) return queued;
     const state = pidState(p);
     if (!state.ok) return state;
-    // When the hook parts do not resolve, the line would name a command that cannot run, so there is no line.
-    const source = deps.node === undefined ? { entry: deps.entry } : { node: deps.node, entry: deps.entry };
-    const parts = event === 'SessionStart' ? hookParts(p.root, source) : undefined;
-    const done: Result<{ additionalContext?: string }> = {
-      ok: true, value: parts?.ok ? { additionalContext: sessionStartContext(parts.value) } : {},
-    };
     if (state.value === 'alive') return done;
     if (deps.entry === undefined) return err('IO_ERROR');
     const started = spawn(p, { entry: deps.entry, env: deps.env });

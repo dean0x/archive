@@ -1,3 +1,6 @@
+import { withLock } from '../lock.js';
+import { ensureSettingsIgnored } from './exclude.js';
+import { existingInitProject, waitForCapture, withInitMainLock, writeProjectMode } from './project-mode.js';
 import { createProject } from './data-folder.js';
 import { withInstallLock, withPurgeLocks } from './install-lock.js';
 import { installHooks } from './install.js';
@@ -11,7 +14,8 @@ import { checkPurgeAllowed, finishPurge, findPurgeLeftover, purgeData } from './
  */
 export const lifecycle = Object.freeze({
   checkPurgeAllowed, createProject, finishPurge, findPurgeLeftover, installFingerprint, installHooks, purgeData, registerMcp, removeMcp,
-  withInstallLock, withPurgeLocks,
+  ensureSettingsIgnored, existingInitProject, waitForCapture, withInitMainLock, writeProjectMode,
+  withInstallLock, withLock, withPurgeLocks,
 });
 
 export type Lifecycle = typeof lifecycle;
