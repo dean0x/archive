@@ -1,5 +1,5 @@
 import { checkActiveProject, loadLifecycle } from '@internal/archive';
-import { ERROR_MESSAGES } from '@internal/contract';
+import { ERROR_MESSAGES, NAMES } from '@internal/contract';
 import type { ErrorCode } from '@internal/contract';
 import { failure } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
@@ -31,10 +31,22 @@ export async function runDoctor(context: CommandContext): Promise<CommandResult>
   if (!project.ok) return reportWithoutProject(context, project.error.code);
   const stdout: string[] = [];
   const stderr: string[] = [];
+  let note: string | undefined;
   for (const registration of context.registry) {
     const report = await registration.doctor(project.value);
-    if (report.ok) stdout.push(`${registration.name}: ${JSON.stringify(report.value, null, 2)}`);
-    else stderr.push(`${registration.name}: ${report.error.code}: ${ERROR_MESSAGES[report.error.code]}`);
+    if (!report.ok) {
+      stderr.push(`${registration.name}: ${report.error.code}: ${ERROR_MESSAGES[report.error.code]}`);
+      continue;
+    }
+    if (registration.name === NAMES.archiveDir && typeof report.value === 'object' && report.value !== null &&
+        'storeNote' in report.value && typeof report.value.storeNote === 'string') {
+      const { storeNote, ...fields } = report.value;
+      stdout.push(`${registration.name}: ${JSON.stringify(fields, null, 2)}`);
+      note = storeNote;
+    } else {
+      stdout.push(`${registration.name}: ${JSON.stringify(report.value, null, 2)}`);
+    }
   }
+  if (note !== undefined) stdout.push(note);
   return { exitCode: stderr.length === 0 ? 0 : 1, stdout, stderr };
 }

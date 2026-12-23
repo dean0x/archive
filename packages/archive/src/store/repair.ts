@@ -4,7 +4,7 @@ import type { ErrorCode, ProjectRef, Result, SessionHeader, SessionId } from '@i
 import { CAPTURE_HOLD_MS } from '../deadline.js';
 import type { Deadline } from '../deadline.js';
 import { listPrivateDir, removePrivate } from '../fsx.js';
-import { archivePath, guardPath } from '../guards.js';
+import { archivePath, guardPath, storePath } from '../guards.js';
 import { withLock, withMaintLock } from '../lock.js';
 import { listSessionFiles, scanAllHeaders, writeHeader } from './headers.js';
 import type { SessionFile } from './headers.js';
@@ -68,7 +68,7 @@ function tempBase(name: string): string | undefined {
 function removeFile(p: ProjectRef, relPath: string): Result<'removed' | 'untrusted'> {
   const guard = guardPath(p, relPath, 'write');
   if (!guard.ok) return guard.error.code === 'UNTRUSTED_FILE' ? ok('untrusted') : guard;
-  const removed = removePrivate(join(p.root, relPath));
+  const removed = removePrivate(storePath(p, relPath));
   if (removed.ok) return ok('removed');
   return removed.error.code === 'UNTRUSTED_FILE' ? ok('untrusted') : removed;
 }
@@ -180,7 +180,7 @@ function listArchive(p: ProjectRef): Result<readonly string[]> {
   const relPath = archivePath('');
   const guard = guardPath(p, relPath, 'read');
   if (!guard.ok) return guard;
-  const names = listPrivateDir(join(p.root, relPath), MAX_ARCHIVE_ENTRIES);
+  const names = listPrivateDir(storePath(p, relPath), MAX_ARCHIVE_ENTRIES);
   if (names.ok) return names;
   return names.error.code === 'NOT_FOUND' ? ok([]) : names;
 }

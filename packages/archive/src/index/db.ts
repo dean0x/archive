@@ -1,8 +1,7 @@
-import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { createPrivate, inspectPrivate } from '../fsx.js';
-import { guardPath } from '../guards.js';
+import { guardPath, storePath } from '../guards.js';
 import type { GuardMode } from '../guards.js';
 import { openDatabase } from '../sqlite.js';
 import type { Database } from '../sqlite.js';
@@ -43,7 +42,7 @@ export function guardIndexFiles(p: ProjectRef, relPath: string, mode: GuardMode)
 }
 
 function existingFile(p: ProjectRef, relPath: string, create: boolean) {
-  const path = join(p.root, relPath);
+  const path = storePath(p, relPath);
   const found = inspectPrivate(path, 'file');
   if (!found.ok || found.value !== undefined) return found;
   if (!create) return err('NOT_FOUND');
@@ -63,7 +62,7 @@ export function openIndexFile(p: ProjectRef, relPath: string, options: OpenFileO
   const file = existingFile(p, relPath, options.create);
   if (!file.ok) return file;
   if (file.value === undefined) return err('NOT_FOUND');
-  const opened = openDatabase(join(p.root, relPath), file.value, { readOnly: options.readOnly, waitMs: options.waitMs });
+  const opened = openDatabase(storePath(p, relPath), file.value, { readOnly: options.readOnly, waitMs: options.waitMs });
   if (!opened.ok) return opened;
   const { value: db } = opened;
   let state = inspectSchema(db);

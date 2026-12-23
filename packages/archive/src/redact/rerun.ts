@@ -8,7 +8,7 @@ import type { RootCache } from '../capture/source-root.js';
 import { MAX_RUNNERS } from '../capture/worker.js';
 import { MAINTENANCE_HOLD_MS } from '../deadline.js';
 import { appendPrivate, atomicWrite, createPrivate, removePrivate, renamePrivate, stagingName } from '../fsx.js';
-import { PROJECT_PATH, guardPath } from '../guards.js';
+import { PROJECT_PATH, guardPath, storePath } from '../guards.js';
 import { prepareAndPublishAsync, rebuildIndex, runMaintenanceAsync, sampleGenerations } from '../index/generation.js';
 import type { GenerationStep, Sample } from '../index/generation.js';
 import type { MaintenanceHold } from '../index/rebuild.js';
@@ -137,12 +137,12 @@ function newTemp(p: ProjectRef, target: string): Result<string> {
   const temp = join(dirname(target), name.value);
   const guard = guardPath(p, temp, 'write');
   if (!guard.ok) return guard;
-  const created = createPrivate(join(p.root, temp), '');
+  const created = createPrivate(storePath(p, temp), '');
   return created.ok ? ok(temp) : created;
 }
 
 function discardTemp(p: ProjectRef, temp: string): void {
-  if (guardPath(p, temp, 'write').ok) removePrivate(join(p.root, temp));
+  if (guardPath(p, temp, 'write').ok) removePrivate(storePath(p, temp));
 }
 
 interface Page<T> {
@@ -199,7 +199,7 @@ async function rewriteLog<T>(p: ProjectRef, target: string, log: LogRewrite<T>):
       if (!line.ok) return abandon(line);
       text += line.value;
     }
-    const appended = appendPrivate(join(p.root, temp), text);
+    const appended = appendPrivate(storePath(p, temp), text);
     if (!appended.ok) return abandon(appended);
     offset = end;
     if (items.length < RERUN_PAGE) return ok(temp);
@@ -302,7 +302,7 @@ function publishEvents(context: Context, built: Built, sample: Sample): Result<v
       const guard = guardPath(p, path, 'write');
       if (!guard.ok) return guard;
     }
-    return renamePrivate(join(p.root, built.temp), join(p.root, built.target));
+    return renamePrivate(storePath(p, built.temp), storePath(p, built.target));
   });
 }
 
@@ -378,7 +378,7 @@ function publishFeedback(context: Context, built: Built, sample: Sample): Result
       const guard = guardPath(p, path, 'write');
       if (!guard.ok) return guard;
     }
-    return renamePrivate(join(p.root, built.temp), join(p.root, built.target));
+    return renamePrivate(storePath(p, built.temp), storePath(p, built.target));
   });
 }
 
@@ -410,7 +410,7 @@ async function rewriteRemote(context: Context): Promise<Result<void>> {
     if (current.value.project_id !== p.projectId) return err('NOT_ACTIVE');
     const writable = guardPath(p, PROJECT_PATH, 'write');
     if (!writable.ok) return writable;
-    return atomicWrite(join(p.root, PROJECT_PATH), `${JSON.stringify({ ...current.value, remote: redacted.value.text })}\n`);
+    return atomicWrite(storePath(p, PROJECT_PATH), `${JSON.stringify({ ...current.value, remote: redacted.value.text })}\n`);
   });
 }
 

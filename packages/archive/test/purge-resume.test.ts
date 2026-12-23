@@ -88,15 +88,22 @@ it('finds the data and the anchor that a stopped purge left, and nothing after t
   expect(findPurgeLeftover(p.root)).toEqual(ok({ root: p.root, folders: 0, anchor: false, removalRefused: false }));
 });
 
-it('keeps an unrelated folder and the Git anchor when the purge target does not match', () => {
+it('finishes a common-store purge beside the store and leaves the unrelated project folder intact', () => {
   const root = fresh(true);
   const p = unwrap(createProject(plan(root)));
-  leftoverFolder(root, NAMES.dataDir, OTHER_ID);
-  const before = snapshot(root);
-  expect(checkPurgeAllowed(p)).toEqual(err('UNTRUSTED_FILE'));
-  expect(purgeData(p)).toEqual(err('UNTRUSTED_FILE'));
-  expect(finishPurge(root)).toEqual(ok(false));
-  expect(snapshot(root)).toEqual(before);
+  const legacy = leftoverFolder(root, NAMES.dataDir, OTHER_ID);
+  const before = snapshot(legacy);
+  expect(checkPurgeAllowed(p)).toEqual(ok(undefined));
+  expect(spawnWithStdin(process.execPath, [crashChild, 'purge', 'renamed'], { input: '', cwd: root }))
+    .toMatchObject({ kind: 'failed', signal: 'SIGKILL' });
+  expect(existsSync(p.storeDir)).toBe(false);
+  expect(tempNames(join(root, NAMES.gitDir))).toHaveLength(1);
+  expect(tempNames(root)).toHaveLength(0);
+  expect(findPurgeLeftover(root)).toEqual(ok({ root, folders: 1, anchor: true, removalRefused: false }));
+  expect(finishPurge(root)).toEqual(ok(true));
+  expect(tempNames(join(root, NAMES.gitDir))).toHaveLength(0);
+  expect(existsSync(anchorPath(root))).toBe(false);
+  expect(snapshot(legacy)).toEqual(before);
 });
 
 it('finds no leftover while the project has its data folder', () => {

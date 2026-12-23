@@ -57,6 +57,18 @@ it('reports a healthy project with a free lock and nothing to fix in the data fo
   expect(result.sizes.archiveBytes.kind === 'unknown' ? 0 : result.sizes.archiveBytes.bytes).toBeGreaterThan(0);
 });
 
+const LEGACY_NOTE = 'This store is in the project folder. To get the new place: archive uninstall --purge, then archive init. This deletes the stored sessions.';
+
+it('gives the store location note for an anchored legacy store', () => {
+  const root = initializedRoot(true);
+  folders.push(root);
+  expect(unwrap(doctor(unwrap(checkActiveProject(root)), options())).storeNote).toBe(LEGACY_NOTE);
+});
+
+it('gives no store location note for a folder without Git', () => {
+  expect(report().storeNote).toBeUndefined();
+});
+
 it('reports a failing FTS5 probe as FTS5_MISSING', () => {
   expect(report({ probe: () => err('FTS5_MISSING') }).fts5).toBe('FTS5_MISSING');
 });

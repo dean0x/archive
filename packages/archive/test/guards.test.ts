@@ -38,11 +38,11 @@ it('checks the owner of the selected common store', () => {
   const root = initializedRoot(true);
   const storeDir = join(root, NAMES.gitDir, NAMES.gitStoreDir);
   mkdirSync(storeDir, { mode: 0o700 });
-  expect(guardPath({ root, storeDir }, NAMES.dataDir, 'read', undefined, storeDir)).toEqual(ok(undefined));
+  expect(guardPath({ root, storeDir }, NAMES.dataDir, 'read')).toEqual(ok(undefined));
   const denied = guardPath({ root, storeDir }, NAMES.dataDir, 'read', path => {
     const stat = lstatSync(path, { bigint: true });
     return path === storeDir ? Object.assign(stat, { uid: stat.uid + 1n }) : stat;
-  }, storeDir);
+  });
   expect(denied).toEqual(err('UNTRUSTED_FILE'));
 });
 
@@ -50,7 +50,7 @@ it('refuses a guard for a path outside the selected store', () => {
   const root = initializedRoot(true);
   const storeDir = join(root, NAMES.gitDir, NAMES.gitStoreDir);
   mkdirSync(storeDir, { mode: 0o700 });
-  expect(guardPath({ root, storeDir }, NAMES.dataDir, 'write', undefined, join(root, NAMES.dataDir)))
+  expect(guardPath({ root, storeDir }, join(NAMES.gitDir, NAMES.gitStoreDir), 'write'))
     .toEqual(err('UNTRUSTED_FILE'));
 });
 

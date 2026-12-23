@@ -1,8 +1,7 @@
-import { join } from 'node:path';
 import { err, ok, parseEvent, parseSrc } from '@internal/contract';
 import type { ProjectRef, Result, SourceOffsets } from '@internal/contract';
 import { atomicWrite } from '../fsx.js';
-import { guardPath } from '../guards.js';
+import { guardPath, storePath } from '../guards.js';
 import { readJsonRecord, readTail, scanJsonl } from './jsonl.js';
 import type { SessionPaths } from './paths.js';
 
@@ -24,7 +23,7 @@ export function writeSource(p: ProjectRef, paths: SessionPaths, input: SourceOff
   if (!guard.ok) return guard;
   const bytes = `${JSON.stringify(source.value)}\n`;
   if (Buffer.byteLength(bytes) > MAX_SOURCE_BYTES) return err('INPUT_TOO_LARGE');
-  return atomicWrite(join(p.root, paths.source), bytes);
+  return atomicWrite(storePath(p, paths.source), bytes);
 }
 
 /**

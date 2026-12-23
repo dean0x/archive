@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { HOOK_EVENTS, NAMES, ok, parseIndexName } from '@internal/contract';
 import type { HookEvent, ProjectRef, Result } from '@internal/contract';
 import { acceptedSourceFolders } from '../capture/backfill.js';
@@ -9,7 +9,7 @@ import { locateSession } from '../capture/session-source.js';
 import { sourceRoot } from '../capture/source-root.js';
 import type { RootCache } from '../capture/source-root.js';
 import { listPrivateDir, listSourceDir, statPath } from '../fsx.js';
-import { archivePath, guardPath } from '../guards.js';
+import { archivePath, guardPath, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
 import { lockState } from '../lock.js';
 import { recheckProject } from '../project.js';
@@ -28,6 +28,7 @@ const OWNED_KEYS = ['autoMemoryEnabled', 'autoDreamEnabled'] as const;
 const DEFAULT_CLEANUP_DAYS = 30;
 const LOW_CLEANUP_DAYS = 7;
 const AUTO_MEMORY_ENV = 'CLAUDE_CODE_DISABLE_AUTO_MEMORY';
+const LEGACY_STORE_NOTE = 'This store is in the project folder. To get the new place: archive uninstall --purge, then archive init. This deletes the stored sessions.';
 
 export interface DoctorOptions {
   /** The environment to inspect, and the one that finds `claude`. It defaults to the environment of this process. */
@@ -61,8 +62,9 @@ export interface DoctorReport {
   readonly lock: 'held' | 'free' | null;
   /** The install lock file of a non-git project, by name, when it exists. */
   readonly installLockFile: string | null;
-  /** Names under `.archive/archive/` (or `archive`) that fail the guards. */
+  /** Names under `archive/` in the store that fail the guards. */
   readonly untrusted: readonly string[];
+  readonly storeNote?: typeof LEGACY_STORE_NOTE;
   /** The index file that the user must remove, when one fails the guards. */
   readonly indexToRemove: string | null;
   readonly settings: {
@@ -84,7 +86,7 @@ export interface DoctorReport {
   readonly recall: { readonly mcp: McpState; readonly cliOnly: boolean };
   readonly queue: { readonly backlog: number; readonly overflow: boolean };
   readonly cleanup: {
-    /** Folders under the project root with the temp name of this tool. `init` removes the ones that pass its checks. */
+    /** Folders next to the store with the temp name of this tool. `init` removes the ones that pass its checks. */
     readonly tempFolders: number;
     /** The project folder or the git folder is writable by other users (o+w), with no sticky bit. Purge and the `init` cleanup refuse. */
     readonly removalRefused: boolean;
@@ -191,8 +193,8 @@ function sumSizes(path: string, maxEntries: number): ByteCount {
 type FolderScan = Pick<DoctorReport, 'untrusted' | 'indexToRemove' | 'sizes'>;
 
 function scanArchiveFolder(p: ProjectRef, currentIndex: string | null, maxEntries: number): FolderScan {
-  const folder = join(p.root, archivePath(''));
-  const archiveBytes = sumSizes(join(p.root, NAMES.dataDir), maxEntries);
+  const folder = storePath(p, archivePath(''));
+  const archiveBytes = sumSizes(storePath(p, NAMES.dataDir), maxEntries);
   const names = listPrivateDir(folder, MAX_ENTRIES);
   if (!names.ok) {
     const absent = names.error.code === 'NOT_FOUND';
@@ -270,7 +272,7 @@ function reportQueue(p: ProjectRef): DoctorReport['queue'] {
 }
 
 function reportCleanup(location: ProjectLocation): DoctorReport['cleanup'] {
-  const folders = listTempFolders(location.root);
+  const folders = listTempFolders(dirname(storePath(location, NAMES.dataDir)));
   return { tempFolders: folders.ok ? folders.value.length : 0, removalRefused: !checkRemovalFolders(location).ok };
 }
 
@@ -292,13 +294,14 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const lock = lockState(p);
   const queue = reportQueue(p);
   const pid = workerPidState(p);
-  const stateStat = statPath(join(p.root, archivePath(NAMES.state)));
+  const stateStat = statPath(storePath(p, archivePath(NAMES.state)));
   const installFile = active.value.commonDir === null ? statPath(join(p.root, NAMES.nonGitInstallLock)) : undefined;
   return ok({
     fts5: (options.probe ?? probeFts5)(node).ok ? 'ok' : 'FTS5_MISSING',
     lock: lock.ok ? lock.value : null,
     installLockFile: installFile?.ok && installFile.value !== undefined ? NAMES.nonGitInstallLock : null,
     untrusted: folder.untrusted,
+    ...(active.value.commonDir !== null && dirname(p.storeDir) === p.root ? { storeNote: LEGACY_STORE_NOTE } : {}),
     indexToRemove: folder.indexToRemove,
     settings: reportSettings(settingsFiles(p, env), env),
     hooks: reportHooks(p, node, entry),

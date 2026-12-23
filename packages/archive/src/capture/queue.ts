@@ -8,7 +8,7 @@ import {
   createPrivate, createPrivateAsync, inspectPrivate, listPrivateDir, makePrivateDir, readPrivate, removePrivate, statPath,
   withSourceHandle,
 } from '../fsx.js';
-import { archivePath, checkWriterFiles, guardPath } from '../guards.js';
+import { archivePath, checkWriterFiles, guardPath, storePath } from '../guards.js';
 
 /** The queue holds about this many items. The bound is soft (contract 9.1b). */
 export const QUEUE_BOUND = 5_000;
@@ -43,7 +43,7 @@ const queuePath = (name: string): string => join(QUEUE_PATH, name);
 function guarded(p: Pick<ProjectRef, 'root'>, name: string, mode: 'read' | 'write'): Result<string> {
   const path = queuePath(name);
   const guard = guardPath(p, path, mode);
-  return guard.ok ? ok(join(p.root, path)) : guard;
+  return guard.ok ? ok(storePath(p, path)) : guard;
 }
 
 /** Create a flag file. A flag that exists already is the same flag. */
@@ -55,7 +55,7 @@ function raiseFlag(p: ProjectRef, name: string): Result<void> {
 }
 
 function queueIsFull(p: ProjectRef, bound: number): Result<boolean> {
-  const names = listPrivateDir(join(p.root, QUEUE_PATH), bound + LISTING_SLACK);
+  const names = listPrivateDir(storePath(p, QUEUE_PATH), bound + LISTING_SLACK);
   if (!names.ok) return names.error.code === 'INPUT_TOO_LARGE' ? ok(true) : names;
   return ok(names.value.filter(name => !name.startsWith('.')).length >= bound);
 }
@@ -194,7 +194,7 @@ function timeOf(name: string): number {
 export function listQueue(p: ProjectRef, bound: number = QUEUE_BOUND): Result<QueueListing> {
   const files = checkWriterFiles(p);
   if (!files.ok) return files;
-  const names = listPrivateDir(join(p.root, QUEUE_PATH), bound + LISTING_SLACK);
+  const names = listPrivateDir(storePath(p, QUEUE_PATH), bound + LISTING_SLACK);
   if (!names.ok) return names;
   const items: string[] = [];
   const stray: string[] = [];

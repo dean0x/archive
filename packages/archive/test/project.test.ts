@@ -56,12 +56,28 @@ it('keeps an anchored legacy store and its identity', () => {
   expect(existsSync(join(root, NAMES.gitDir, NAMES.gitStoreDir))).toBe(false);
 });
 
-it.each(['no anchor', 'other id', 'other tool'])('leaves a non-matching .archive intact: %s', form => {
+it.each(['store mode', 'marker mode', 'invalid marker', 'missing marker'])(
+  'refuses a legacy store with an anchor when the identity cannot be checked: %s', form => {
+    const root = initializedRoot(true);
+    const legacy = join(root, NAMES.dataDir);
+    const marker = join(legacy, NAMES.project);
+    if (form === 'store mode') chmodSync(legacy, 0o755);
+    if (form === 'marker mode') chmodSync(marker, 0o644);
+    if (form === 'invalid marker') writeFileSync(marker, '{}');
+    if (form === 'missing marker') unlinkSync(marker);
+    const before = snapshot(legacy);
+    expect(preflightInit(root, { probe })).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
+    expect(snapshot(legacy)).toEqual(before);
+    expect(existsSync(join(root, NAMES.gitDir, NAMES.gitStoreDir))).toBe(false);
+  },
+);
+
+it.each(['no anchor', 'other id', 'other tool without anchor'])('leaves a non-matching .archive intact: %s', form => {
   const root = emptyRoot(true);
   const legacy = join(root, NAMES.dataDir);
   mkdirSync(legacy, { mode: 0o700 });
-  writeFileSync(join(legacy, NAMES.project), form === 'other tool' ? '{}' : projectBytes(), { mode: 0o600 });
-  if (form !== 'no anchor') writeFileSync(join(root, NAMES.gitDir, NAMES.anchor), `${OTHER_ID}\n`, { mode: 0o600 });
+  writeFileSync(join(legacy, NAMES.project), form === 'other tool without anchor' ? '{}' : projectBytes(), { mode: 0o600 });
+  if (form === 'other id') writeFileSync(join(root, NAMES.gitDir, NAMES.anchor), `${OTHER_ID}\n`, { mode: 0o600 });
   runGit(root, ['add', '--', NAMES.dataDir]);
   const before = snapshot(legacy);
   expect(init(root)).toMatchObject({ value: { storeDir: join(root, NAMES.gitDir, NAMES.gitStoreDir) } });

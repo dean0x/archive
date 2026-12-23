@@ -16,13 +16,13 @@ const KEY_NAMES = Object.freeze(Object.keys(OWNED_KEYS)) as readonly (keyof Owne
 
 /** A guard that failed at a write step passed in the preflight, so something changed in between. */
 function writeGuard(p: ProjectRef): Result<void> {
-  const guard = guardPath(p, INSTALL_PATH, 'write', undefined, storePath(p, INSTALL_PATH));
+  const guard = guardPath(p, INSTALL_PATH, 'write');
   return guard.ok ? guard : err('CONCURRENT_CHANGE');
 }
 
 function readRecord(p: ProjectRef): Result<InstallState | undefined> {
   const path = storePath(p, INSTALL_PATH);
-  const safe = guardPath(p, INSTALL_PATH, 'read', undefined, path);
+  const safe = guardPath(p, INSTALL_PATH, 'read');
   if (!safe.ok) return safe;
   const bytes = readPrivate(path, INSTALL_BYTES);
   if (!bytes.ok) return bytes.error.code === 'NOT_FOUND' ? ok(undefined) : bytes;

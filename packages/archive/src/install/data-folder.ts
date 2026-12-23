@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { NAMES, err, ok, parseProjectId } from '@internal/contract';
 import type { ProjectId, ProjectRef, Result } from '@internal/contract';
 import { atomicWrite, createPrivate, inspectPrivate, makePrivateDir, statPath, syncDirectory } from '../fsx.js';
-import { gitOriginUrl } from '../git.js';
+import { gitCommonDir, gitOriginUrl } from '../git.js';
 import { checkCommonDirFile, guardPath, readAnchorId, readProjectFile, readProjectId, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
 import { checkActiveProject, checkLegacyGitStore, resolveInstallProject } from '../project.js';
@@ -95,7 +95,7 @@ function writeAnchor(location: ProjectLocation, id: ProjectId): Result<void> {
 
 /** Publish the complete store by renaming a temp folder in the same parent. */
 function buildDataFolder(
-  location: ProjectLocation, id: ProjectId, reached: (point: CreatePoint) => void,
+  location: ProjectLocation, id: ProjectId, newAnchor: boolean, reached: (point: CreatePoint) => void,
 ): Result<void> {
   const { root } = location;
   const data = storePath(location, NAMES.dataDir);
@@ -125,8 +125,15 @@ function buildDataFolder(
     // The target must still be absent.
     const target = statPath(data);
     if (!target.ok || target.value !== undefined) return err('CONCURRENT_CHANGE');
-    const current = resolveInstallProject(root);
-    if (!current.ok || current.value.root !== root || current.value.storeDir !== data) return err('CONCURRENT_CHANGE');
+    if (newAnchor) {
+      // This run chose the common store before it wrote the anchor. Keep that choice and check the new anchor.
+      const common = gitCommonDir(root);
+      const anchor = readAnchorId(location);
+      if (!common.ok || common.value !== location.commonDir || !anchor.ok || anchor.value !== id) return err('CONCURRENT_CHANGE');
+    } else {
+      const current = resolveInstallProject(root);
+      if (!current.ok || current.value.root !== root || current.value.storeDir !== data) return err('CONCURRENT_CHANGE');
+    }
     renameSync(temp, data);
     made = false;
     reached('renamed');
@@ -145,7 +152,7 @@ function buildDataFolder(
 function completeDataFolder(location: ProjectLocation): Result<void> {
   const ignore = join(NAMES.dataDir, NAMES.ignoreFile);
   const path = storePath(location, ignore);
-  const guarded = unchanged(guardPath(location, ignore, 'write', undefined, path));
+  const guarded = unchanged(guardPath(location, ignore, 'write'));
   if (!guarded.ok) return guarded;
   const current = statPath(path);
   if (!current.ok) return err('CONCURRENT_CHANGE');
@@ -155,7 +162,7 @@ function completeDataFolder(location: ProjectLocation): Result<void> {
   }
   const archive = join(NAMES.dataDir, NAMES.archiveDir);
   const archivePath = storePath(location, archive);
-  const safe = unchanged(guardPath(location, archive, 'write', undefined, archivePath));
+  const safe = unchanged(guardPath(location, archive, 'write'));
   return safe.ok ? unchanged(makePrivateDir(archivePath)) : safe;
 }
 
@@ -186,12 +193,13 @@ export function createProject(plan: InitPlan, options: CreateOptions = {}): Resu
   const legacy = unchanged(checkLegacyGitStore(location));
   if (!legacy.ok) return legacy;
   sweepLeftovers(location, anchor.value);
-  if (anchor.value === null) {
+  const newAnchor = anchor.value === null && location.commonDir !== null;
+  if (newAnchor) {
     const written = writeAnchor(location, parsed.value);
     if (!written.ok) return written;
     reached('anchor');
   }
-  const built = adopting ? completeDataFolder(location) : buildDataFolder(location, parsed.value, reached);
+  const built = adopting ? completeDataFolder(location) : buildDataFolder(location, parsed.value, newAnchor, reached);
   if (!built.ok) return built;
   return checkActiveProject(location.root);
 }

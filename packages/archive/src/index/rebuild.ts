@@ -1,8 +1,7 @@
-import { join } from 'node:path';
 import { NAMES, ok } from '@internal/contract';
 import type { ProjectRef, Result, SessionHeader } from '@internal/contract';
 import { removePrivate } from '../fsx.js';
-import { guardPath } from '../guards.js';
+import { guardPath, storePath } from '../guards.js';
 import { scanHeaders } from '../store/headers.js';
 import { indexStagingPath } from '../store/paths.js';
 import { readTombstones } from '../store/tombstones.js';
@@ -39,7 +38,7 @@ export interface BuildOptions {
 /** Remove a staging file that this process made, and its journal. A guard failure leaves the file in place. */
 export function discardStaging(p: ProjectRef, relPath: string): void {
   for (const name of [relPath, relPath + NAMES.journalSuffix]) {
-    if (guardPath(p, name, 'write').ok) removePrivate(join(p.root, name));
+    if (guardPath(p, name, 'write').ok) removePrivate(storePath(p, name));
   }
 }
 

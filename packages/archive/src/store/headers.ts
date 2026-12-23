@@ -1,8 +1,8 @@
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import { NAMES, err, ok, parseHeader, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result, SessionHeader, SessionId } from '@internal/contract';
 import { atomicWrite, listPrivateDir, makePrivateDir } from '../fsx.js';
-import { guardPath } from '../guards.js';
+import { guardPath, storePath } from '../guards.js';
 import { readJsonRecord } from './jsonl.js';
 import { SESSIONS_PATH, pathsForHeader, sessionMonthPath, sessionPaths, sessionYearPath } from './paths.js';
 import type { SessionPaths } from './paths.js';
@@ -54,7 +54,7 @@ function childLister(p: ProjectRef): Children {
   return relPath => {
     const guard = guardPath(p, relPath, 'read');
     if (!guard.ok) return guard;
-    const entries = listPrivateDir(join(p.root, relPath), remaining);
+    const entries = listPrivateDir(storePath(p, relPath), remaining);
     if (!entries.ok) return entries.error.code === 'NOT_FOUND' ? ok([]) : entries;
     remaining -= entries.value.length;
     return entries;
@@ -123,7 +123,7 @@ function ensureSessionDir(p: ProjectRef, paths: SessionPaths): Result<void> {
   for (const relPath of [SESSIONS_PATH, year, paths.dir]) {
     const guard = guardPath(p, relPath, 'write');
     if (!guard.ok) return guard;
-    const made = makePrivateDir(join(p.root, relPath));
+    const made = makePrivateDir(storePath(p, relPath));
     if (!made.ok) return made;
   }
   return ok(undefined);
@@ -142,5 +142,5 @@ export function writeHeader(p: ProjectRef, input: SessionHeader): Result<void> {
   if (!dir.ok) return dir;
   const guard = guardPath(p, paths.value.header, 'write');
   if (!guard.ok) return guard;
-  return atomicWrite(join(p.root, paths.value.header), bytes);
+  return atomicWrite(storePath(p, paths.value.header), bytes);
 }

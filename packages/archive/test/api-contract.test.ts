@@ -18,7 +18,7 @@ const PUBLIC_API = [
   'matchSessions', 'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readEvents', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
   'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'settingsFile', 'showRecall',
-  'uninstall', 'writeAnchorSibling',
+  'storePath', 'uninstall', 'writeAnchorSibling',
 ];
 
 const AT = '2026-12-14T00:00:00Z';
@@ -31,6 +31,7 @@ it('exports only the contract API', () => {
   expect(Object.keys(archive).sort()).toEqual(PUBLIC_API);
   expect(archive.resolveProject(p.root)).toEqual(ok(p));
   expect(archive.guardPath(p, STATE_PATH, 'read')).toEqual(ok(undefined));
+  expect(archive.storePath(p, STATE_PATH)).toBe(join(p.storeDir, NAMES.archiveDir, NAMES.state));
   expect(archive.readAnchorSibling(p, 'archive-fixture')).toEqual(err('NO_ANCHOR'));
 });
 
@@ -90,9 +91,11 @@ it('returns fixed errors for hostile input at every callable public entry point'
     showRecall: [[p, proxy], 'BAD_INPUT'],
     uninstall: [[proxy], 'NOT_ACTIVE'],
     writeAnchorSibling: [[p, 'archive-fixture', proxy], 'BAD_INPUT'],
-  } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'loadSecretScan' | 'settingsFile'>, [unknown[], ErrorCode]>;
+  } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'loadSecretScan' | 'settingsFile' | 'storePath'>, [unknown[], ErrorCode]>;
 
-  const { handlers, loadLifecycle, loadSecretScan, settingsFile, ...api } = archive;
+  const { handlers, loadLifecycle, loadSecretScan, settingsFile, storePath, ...api } = archive;
+  // The pure mapper receives only a checked project and a guarded logical name.
+  expect(storePath(p, STATE_PATH)).toBe(join(p.storeDir, NAMES.archiveDir, NAMES.state));
   expect(Object.keys(cases).sort()).toEqual(Object.keys(api).sort());
   // The one hook handler is the capture handler. Its behavior is in handlers.test.ts.
   expect(handlers).toHaveLength(1);

@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { ERROR_CODES, NAMES, err, ok, parseJson, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { atomicWrite, readPrivate } from './fsx.js';
-import { checkWriterFiles, guardPath } from './guards.js';
+import { checkWriterFiles, guardPath, storePath } from './guards.js';
 import { recheckProject } from './project.js';
 
 export const ERROR_LOG_CAP = 64 * 1024;
@@ -54,7 +54,7 @@ export function logHookError(p: ProjectRef, input: unknown, name: typeof NAMES.a
   const relative = join(NAMES.dataDir, name, NAMES.errorLog);
   const guarded = guardPath(p, relative, 'write');
   if (!guarded.ok) return guarded;
-  const path = join(p.root, relative);
+  const path = storePath(p, relative);
   const prior = readPrivate(path, ERROR_LOG_CAP);
   if (!prior.ok) {
     if (prior.error.code === 'INPUT_TOO_LARGE') return ok(undefined);

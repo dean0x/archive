@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { storePath } from '../guards.js';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { MAINTENANCE_HOLD_MS } from '../deadline.js';
@@ -155,7 +155,7 @@ function removeOldGeneration(p: ProjectRef, generation: number): void {
   if (!old.ok) return;
   // A file that fails its guard stays: the end-of-run cleanup counts it and the run gives `UNTRUSTED_FILE`, so the user removes it.
   if (!guardIndexFiles(p, old.value, 'write').ok) return;
-  for (const name of [old.value, old.value + NAMES.journalSuffix]) removePrivate(join(p.root, name));
+  for (const name of [old.value, old.value + NAMES.journalSuffix]) removePrivate(storePath(p, name));
 }
 
 /**
@@ -177,7 +177,7 @@ export function publishLocked(p: ProjectRef, staged: StagedIndex, sample: Sample
   const staging = guardIndexFiles(p, staged.relPath, 'write');
   if (!staging.ok) return staging;
   options.onStep?.('rename');
-  const moved = renamePrivate(join(p.root, staged.relPath), join(p.root, target.value));
+  const moved = renamePrivate(storePath(p, staged.relPath), storePath(p, target.value));
   if (!moved.ok) return moved;
   options.onStep?.('state');
   const written = writeState(p, { ...state.value, index_gen: staged.generation });

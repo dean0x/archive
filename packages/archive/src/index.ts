@@ -15,6 +15,7 @@ export { preflightInit } from './install/preflight.js';
 export type { InitPlan } from './install/preflight.js';
 export { settingsFile } from './install/settings-file.js';
 export { logHookError } from './errlog.js';
+export { storePath } from './guards.js';
 export {
   appendFeedback, forgetSessions, loadSecretScan, matchSessions, reindexArchive, rerunRedaction, runMcpServer,
   searchRecall, showRecall,

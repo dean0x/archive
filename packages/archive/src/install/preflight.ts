@@ -33,7 +33,7 @@ export function installFingerprint(root: string): Result<string> {
   const paths = [join(root, NAMES.claudeDir, NAMES.settingsLocal)];
   for (const rel of [PROJECT_PATH, join(NAMES.dataDir, NAMES.ignoreFile), archivePath(NAMES.install)]) {
     const path = storePath(location.value, rel);
-    const safe = guardPath(location.value, rel, 'read', undefined, path);
+    const safe = guardPath(location.value, rel, 'read');
     if (!safe.ok) return safe;
     paths.push(path);
   }

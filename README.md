@@ -24,7 +24,9 @@ Run `archive --help` to see the commands. Run `archive <command> --help` to see 
 
 Open a terminal in the project folder that you want to archive. Run `archive init`.
 
-`init` writes `.archive/` and `.claude/settings.local.json` in the project folder. It sets `autoMemoryEnabled` and `autoDreamEnabled` to `false` in that file. Run `init` again at any time. A second run changes nothing.
+`init` puts a new store in `archive-store/` in the Git common folder. All linked worktrees share this store. A folder without Git uses `.archive/` in the project folder. An existing archive store in `.archive/` stays there.
+
+`init` writes `.claude/settings.local.json` in the project folder. It sets `autoMemoryEnabled` and `autoDreamEnabled` to `false` in that file. Run `init` again at any time. A second run changes nothing.
 
 Each hook event of Claude Code starts a capture. The first `SessionStart` after `init` also captures the earlier sessions of the project.
 
@@ -32,9 +34,9 @@ A `SessionStart` also adds one line of context. The line tells the model to use 
 
 The hook entries hold the absolute path of the Node binary and of `bin.js`. If one of them moves, the capture stops. Run `doctor` in the project folder to see the problem.
 
-- `archive doctor` reports the state of the install and the capture.
-- `archive uninstall` removes the hook entries and restores the old settings. It keeps `.archive/`.
-- `archive uninstall --purge` also removes `.archive/`.
+- `archive doctor` reports the state of the install and the capture. In a Git project, it tells you if the store is still in `.archive/`.
+- `archive uninstall` removes the hook entries and restores the old settings. It keeps the store.
+- `archive uninstall --purge` also removes the store and the sessions it contains.
 
 ## Recall
 
@@ -83,12 +85,12 @@ Each command prints its result and sets the exit code. A failed command prints o
 
 ## Privacy
 
-- The archive keeps all data on this machine, in `.archive/` in the project folder. It sends nothing over a network.
+- The archive keeps its data on this machine. It sends nothing over a network.
 - The archive replaces a secret with `[REDACTED:<rule>]` before it writes any file. It replaces the result of a read of a secret file, such as `.env`, with `[DROPPED:secret-file]`.
 - Redaction cannot find every secret. Do not use it as your only control.
 - The archive does not keep thinking blocks, images, system prompts or tool definitions.
 - Claude Code keeps the original transcript until Claude Code deletes it. Backups and file snapshots can also keep a copy.
-- Git ignores `.archive/`.
+- Git does not list, add or clean data in the common store. `git clean -fdx` can remove a legacy `.archive/` store.
 
 ## Archive API
 
@@ -105,7 +107,7 @@ Each call returns a `Result`. Check `ok` before you use `value`.
 - Use `await forgetSessions(project, sessionIds)` to forget sessions. It writes a tombstone for each session, deletes its files and builds a new index. It takes 1 to 1,000 session IDs.
 - Use `await matchSessions(project, regex, budgetMs)` to list the sessions whose stored events match a `RegExp` of at most 1,024 characters. The regex runs in a thread that the call ends at `budgetMs` (at most 300,000). The result is `{ sessions, complete }`. `complete: false` means that some text was not scanned. It never holds matched text.
 - Use `await reindexArchive(project)` to build a new index from the record. Use `await rerunRedaction(project, env)` to apply the current redaction rules again to every stored string. `env` names the Claude Code folder, so the run can read the original text of a session that still exists.
-- Set `retention_days` in `.archive/config.json` to expire sessions that are older than that many days. The capture worker checks once a day. A value of 0 or no value keeps every session.
+- Set `retention_days` in `archive/config.json` inside the store to expire sessions older than that many days. The capture worker checks once a day. A value of 0 or no value keeps every session.
 - If a call returns `LOCK_BUSY`, retry later. The capped error log can omit entries if two hooks write at once.
 
 ## Curation API
@@ -124,7 +126,7 @@ The hook handlers and lifecycle slots are for the archive CLI. The CLI has its o
 Main limits:
 
 - Curation does not start in a folder that is not a git project.
-- The store is `.archive/curation/curation.db`. It uses rollback-journal mode. The library refuses a store with a `-wal` or `-shm` file next to it.
+- The database is `curation/curation.db` inside the archive store. It uses rollback-journal mode. The library refuses a database with a `-wal` or `-shm` file next to it.
 - After a purge, `status` shows "purge incomplete" until the cleanup is complete.
 
 ## Develop from this workspace

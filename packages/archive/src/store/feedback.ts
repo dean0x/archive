@@ -1,11 +1,10 @@
 import type { BigIntStats } from 'node:fs';
-import { join } from 'node:path';
 import { err, ok, parseFeedbackEvent, parseFeedbackInput } from '@internal/contract';
 import type { FeedbackEvent, FeedbackInput, ProjectRef, Result } from '@internal/contract';
 import { CAPTURE_HOLD_MS } from '../deadline.js';
 import type { Deadline } from '../deadline.js';
 import { appendPrivate, inspectPrivate, sameFile, truncateToLastNewline } from '../fsx.js';
-import { checkWriterFiles, guardPath } from '../guards.js';
+import { checkWriterFiles, guardPath, storePath } from '../guards.js';
 import { recheckProject } from '../project.js';
 import { REDACTION_DROP, createRedactionRunner } from '../redact/runner.js';
 import type { RedactionRunner } from '../redact/runner.js';
@@ -61,7 +60,7 @@ function sampleLog(p: ProjectRef): Result<Sample | undefined> {
   if (!files.ok) return files;
   const guard = guardPath(p, FEEDBACK_PATH, 'read');
   if (!guard.ok) return guard;
-  const stat = inspectPrivate(join(p.root, FEEDBACK_PATH), 'file');
+  const stat = inspectPrivate(storePath(p, FEEDBACK_PATH), 'file');
   if (!stat.ok) return stat;
   if (stat.value === undefined || stat.value.size <= MAX_LOCKED_SCAN) return ok(undefined);
   const count = countEvents(p);
@@ -69,7 +68,7 @@ function sampleLog(p: ProjectRef): Result<Sample | undefined> {
 }
 
 function nextId(p: ProjectRef, deadline: Deadline, sample?: Sample): Result<string> {
-  const current = inspectPrivate(join(p.root, FEEDBACK_PATH), 'file');
+  const current = inspectPrivate(storePath(p, FEEDBACK_PATH), 'file');
   if (!current.ok) return current;
   const file = current.value;
   if (sample !== undefined) {
@@ -100,7 +99,7 @@ function appendUnderLock(p: ProjectRef, input: FeedbackInput, deadline: Deadline
   if (!raised.ok) return raised;
   const repairedAt = timeLeft(deadline);
   if (!repairedAt.ok) return repairedAt;
-  const path = join(p.root, FEEDBACK_PATH);
+  const path = storePath(p, FEEDBACK_PATH);
   const repaired = truncateToLastNewline(path);
   if (!repaired.ok) return repaired;
   const appendedAt = timeLeft(deadline);

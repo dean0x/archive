@@ -25,8 +25,14 @@ function selectGitStore(root: string, commonDir: string): Result<string> {
   const anchor = readAnchorId({ root, commonDir });
   if (!anchor.ok) return anchor;
   if (anchor.value !== null) {
-    const legacy = readProjectId({ root });
-    if (legacy.ok && legacy.value === anchor.value) return ok(storePath({ root }, NAMES.dataDir));
+    const legacyDir = storePath({ root }, NAMES.dataDir);
+    const legacy = statPath(legacyDir);
+    if (!legacy.ok) return legacy;
+    if (legacy.value !== undefined) {
+      const id = readProjectId({ root });
+      if (!id.ok) return id.error.code === 'NOT_ACTIVE' ? err('UNTRUSTED_FILE') : id;
+      if (id.value === anchor.value) return ok(legacyDir);
+    }
   }
   return ok(storeDir);
 }

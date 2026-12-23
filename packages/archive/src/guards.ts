@@ -62,23 +62,22 @@ function leafKind(parts: readonly string[]): PathKind | undefined {
 
 /** Check a root-relative path. Absence is safe; the operation decides whether a file must exist. */
 export function guardPath(
-  p: StoreInput, relPath: string, mode: GuardMode, stat?: PathStat, expectedPath?: string,
+  p: StoreInput, relPath: string, mode: GuardMode, stat?: PathStat,
 ): Result<void> {
   const parts = relPath.split(sep);
   if ((mode !== 'read' && mode !== 'write') || !isAbsolute(p.root) || normalize(p.root) !== p.root ||
     parts.length > MAX_DEPTH || !parts.every(component)) return err('UNTRUSTED_FILE');
   if (parts.length === 1 && relPath === NAMES.nonGitInstallLock) {
-    const lock = inspectPrivate(join(p.root, relPath), 'file', stat);
+    const lock = inspectPrivate(join(p.root, NAMES.nonGitInstallLock), 'file', stat);
     return lock.ok ? ok(undefined) : lock;
   }
   if (parts[0] !== NAMES.dataDir) return err('UNTRUSTED_FILE');
   const data = storePath(p, NAMES.dataDir);
   const commonDir = join(p.root, NAMES.gitDir);
   if (data !== join(p.root, NAMES.dataDir)) {
-    // A caller must operate on the same path that passed the guard.
-    if (data !== join(commonDir, NAMES.gitStoreDir) || expectedPath !== storePath(p, relPath)) return err('UNTRUSTED_FILE');
-    const common = ownerPath(commonDir, 'directory', stat);
-    if (!common.ok || !common.value) return err('UNTRUSTED_FILE');
+    if (data !== join(commonDir, NAMES.gitStoreDir)) return err('UNTRUSTED_FILE');
+    const common = checkCommonDir({ root: p.root, commonDir }, stat);
+    if (!common.ok) return common;
   }
   let path = data;
   for (const [i, part] of parts.entries()) {
@@ -118,7 +117,7 @@ export function readProjectFile(path: string): Result<ProjectId> {
 /** Read the project id from `project.json` after the path guard. */
 export function readProjectId(p: StoreInput): Result<ProjectId> {
   const path = storePath(p, PROJECT_PATH);
-  const guard = guardPath(p, PROJECT_PATH, 'read', undefined, path);
+  const guard = guardPath(p, PROJECT_PATH, 'read');
   return guard.ok ? readProjectFile(path) : guard;
 }
 
@@ -129,7 +128,7 @@ export function readProjectId(p: StoreInput): Result<ProjectId> {
 export function checkAdoptable(input: string | StoreLocation, stat?: PathStat): Result<void> {
   const p = typeof input === 'string' ? { root: input } : input;
   const folder = storePath(p, NAMES.dataDir);
-  const safe = guardPath(p, NAMES.dataDir, 'read', stat, folder);
+  const safe = guardPath(p, NAMES.dataDir, 'read', stat);
   if (!safe.ok) return safe;
   const data = inspectPrivate(folder, 'directory', stat);
   if (!data.ok) return data;
@@ -140,7 +139,7 @@ export function checkAdoptable(input: string | StoreLocation, stat?: PathStat): 
     const relPath = paths.pop();
     if (relPath === undefined) return ok(undefined);
     const path = storePath(p, relPath);
-    const guarded = guardPath(p, relPath, 'read', stat, path);
+    const guarded = guardPath(p, relPath, 'read', stat);
     if (!guarded.ok) return guarded;
     const item = inspectPrivate(path, undefined, stat);
     if (!item.ok) return item;

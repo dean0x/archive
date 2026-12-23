@@ -1,4 +1,3 @@
-import { join } from 'node:path';
 import { err, ok, parseEvent, parseHeader, parseSessionId, parseSrc } from '@internal/contract';
 import type {
   ArchiveEvent, ErrorCode, ProjectRef, Result, SessionHeader, SessionId, SourceOffsets,
@@ -6,7 +5,7 @@ import type {
 import { CAPTURE_HOLD_MS } from '../deadline.js';
 import type { Deadline } from '../deadline.js';
 import { appendPrivate, truncateToLastNewline } from '../fsx.js';
-import { guardPath } from '../guards.js';
+import { guardPath, storePath } from '../guards.js';
 import { withLock } from '../lock.js';
 import type { LockOptions } from '../lock.js';
 import { findHeader, writeHeader } from './headers.js';
@@ -221,13 +220,13 @@ function planBatch(p: ProjectRef, batch: CaptureBatch): Result<Plan | undefined>
 
 function repairTail(p: ProjectRef, paths: SessionPaths): Result<void> {
   const guard = guardPath(p, paths.events, 'write');
-  return guard.ok ? truncateToLastNewline(join(p.root, paths.events)) : guard;
+  return guard.ok ? truncateToLastNewline(storePath(p, paths.events)) : guard;
 }
 
 function appendEvents(p: ProjectRef, paths: SessionPaths, bytes: string): Result<void> {
   if (bytes.length === 0) return ok(undefined);
   const guard = guardPath(p, paths.events, 'write');
-  return guard.ok ? appendPrivate(join(p.root, paths.events), bytes) : guard;
+  return guard.ok ? appendPrivate(storePath(p, paths.events), bytes) : guard;
 }
 
 /** An injected indexer may throw. Its failure is a result, so it never reaches the lock wrapper. */
