@@ -34,7 +34,7 @@ export function installFingerprint(root: string): Result<string> {
   for (const rel of [PROJECT_PATH, join(NAMES.dataDir, NAMES.ignoreFile), archivePath(NAMES.install)]) {
     const path = storePath(location.value, rel);
     const safe = guardPath(location.value, rel, 'read');
-    if (!safe.ok) return safe;
+    if (!safe.ok) return err('CONCURRENT_CHANGE');
     paths.push(path);
   }
   if (commonDir !== null) paths.push(join(commonDir, NAMES.anchor));
