@@ -7,6 +7,7 @@ import { beforeEach, expect, it } from 'vitest';
 import { claimOverflow, listQueue, raiseOverflow } from '../../archive/src/capture/queue.js';
 import { withLock } from '../../archive/src/lock.js';
 import { runInit } from '../src/commands/init.js';
+import { runLifecycleCommand } from '../src/commands/run.js';
 import { registry } from '../src/registry.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { findHeader } from '../../archive/src/store/headers.js';
@@ -152,4 +153,27 @@ it('drops an old queue item quietly when the managed worker runs', async () => {
   expect(unwrap(listQueue(p)).items).toHaveLength(0);
   expect(findHeader(p, fresh)).toEqual(err('NOT_FOUND'));
   expect(errorCodes(p)).toEqual([]);
+});
+
+it('requires a terminal and the flag to return a managed store to stand-alone mode', async () => {
+  const env = managedEnv(p);
+  const context = { cwd: p.root, node: process.execPath, entry: bin, env, registry };
+  expect(await runInit(context)).toMatchObject({ exitCode: 0 });
+  const record = readFileSync(recordPath(p), 'utf8');
+  const settings = readFileSync(settingsPath(p), 'utf8');
+  const flag = ['--stand-alone'];
+  expect(await runLifecycleCommand('init', flag, { ...context, terminal: true })).toMatchObject({ exitCode: 1 });
+  const standAlone = { ...context, env: { ...env, [NAMES.consentFileEnv]: undefined } };
+  expect(await runLifecycleCommand('init', [], { ...standAlone, terminal: true }))
+    .toMatchObject({ exitCode: 1, stderr: [expect.stringContaining('archive init --stand-alone')] });
+  expect(await runLifecycleCommand('init', flag, { ...standAlone, terminal: false }))
+    .toMatchObject({ exitCode: 1, stderr: [expect.stringContaining('terminal')] });
+  expect(readFileSync(recordPath(p), 'utf8')).toBe(record);
+  expect(readFileSync(settingsPath(p), 'utf8')).toBe(settings);
+  expect(await runLifecycleCommand('init', flag, { ...standAlone, terminal: true }))
+    .toMatchObject({ exitCode: 0, stdout: expect.arrayContaining(['The archive stores all new sessions from now on.']) });
+  expect(JSON.parse(readFileSync(recordPath(p), 'utf8'))).not.toHaveProperty('managed');
+  const inode = statSync(recordPath(p)).ino;
+  expect(await runLifecycleCommand('init', flag, { ...standAlone, terminal: true })).toMatchObject({ exitCode: 0, stdout: ['already initialized'] });
+  expect(statSync(recordPath(p)).ino).toBe(inode);
 });

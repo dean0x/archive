@@ -67,6 +67,7 @@ if (help !== undefined) {
     const outcome = await runLifecycleCommand(command, process.argv.slice(3), {
       cwd: process.cwd(), node: process.execPath, entry: process.argv[1], env: process.env,
       progress: line => write(process.stdout, [line]),
+      terminal: process.stdin.isTTY === true && process.stdout.isTTY === true,
     });
     write(process.stdout, outcome.stdout);
     write(process.stderr, outcome.stderr);

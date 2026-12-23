@@ -24,6 +24,7 @@ export function runLifecycleCommand(
   switch (command) {
     case 'init': {
       if (args.length === 0) return runInit(full);
+      if (args.length === 1 && args[0] === '--stand-alone') return runInit(full, undefined, true);
       if (args.length !== 2 || args[0] !== '--curator-model') return Promise.resolve(failure('BAD_INPUT'));
       const model = parseCuratorModel(args[1]);
       return model.ok ? runInit(full, model.value) : Promise.resolve(failure(model.error.code));

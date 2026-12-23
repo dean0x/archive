@@ -15,6 +15,7 @@ export interface CommandContext {
   /** A test seam, injected only. It runs after the preflight and before the install lock. */
   readonly afterPreflight?: () => void;
   readonly progress?: (line: string) => void;
+  readonly terminal?: boolean;
 }
 
 export interface CommandResult {

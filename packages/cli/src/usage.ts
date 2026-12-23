@@ -10,7 +10,7 @@ export const USAGE_LINES: readonly string[] = Object.freeze([
   'Run a command in the project folder.',
   '',
   'Commands:',
-  '  init [--curator-model <id>]  Set up the archive in this project.',
+  '  init [--curator-model <id> | --stand-alone]  Set up the archive in this project.',
   '  doctor                    Report the state of the install and the capture.',
   '  uninstall [--purge]       Remove the archive hooks.',
   '        --purge also removes the store.',
@@ -48,12 +48,13 @@ function commandHelp(forms: readonly string[], text: readonly string[]): readonl
 
 /** The help of each command for a person. The hook and the worker commands have none, so a help flag never changes them. */
 const COMMAND_HELP = Object.freeze({
-  init: commandHelp(['init [--curator-model <id>]'], [
+  init: commandHelp(['init [--curator-model <id> | --stand-alone]'], [
     `Use the Git common folder for a new ${NAMES.gitStoreDir}/ store.`,
     `Keep an existing archive store in ${NAMES.dataDir}/. Without Git, use ${NAMES.dataDir}/.`,
     'Write hook entries in .claude/settings.local.json.',
     'It writes hooks in the main checkout and leaves Claude Code memory settings unchanged.',
     'In a Git project, use --curator-model <id> to set the model. Omit the flag to keep it.',
+    'In a terminal, use --stand-alone to store all new sessions in a managed archive.',
     'Register the MCP server and install curation.',
     'Run it again at any time. A second run changes nothing.',
   ]),

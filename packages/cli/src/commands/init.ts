@@ -1,5 +1,5 @@
 import { hookEntries, isManagedProject, loadLifecycle, preflightInit } from '@internal/archive';
-import { NAMES, ok } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
 import { setCuratorModel } from '@dean0x/curation';
 import type { CuratorModel } from '@dean0x/curation';
 import { loadRegistrations } from './load.js';
@@ -15,9 +15,13 @@ const MCP_FOREIGN = 'An MCP entry with the name of this tool exists and is not o
  * `claude`, or with a failed `claude` call, recall stays CLI only and `doctor` reports it. An entry with our name that
  * is not ours stays, and `init` says so.
  */
-export async function runInit(context: CommandContext, model?: CuratorModel): Promise<CommandResult> {
+export async function runInit(context: CommandContext, model?: CuratorModel, standAlone = false): Promise<CommandResult> {
   const env = context.env ?? process.env;
   const managed = env[NAMES.consentFileEnv] !== undefined;
+  if (standAlone && managed) return failure('BAD_INPUT');
+  if (standAlone && context.terminal !== true) {
+    return { exitCode: 1, stdout: [], stderr: ['BAD_INPUT: Run archive init --stand-alone in a terminal.'] };
+  }
   const plan = preflightInit(context.cwd, { node: context.node, deferSettingsIgnore: true });
   if (!plan.ok) return failure(plan.error.code);
   if ((managed || model !== undefined) && plan.value.commonDir === null) return failure('NO_ANCHOR');
@@ -42,6 +46,8 @@ export async function runInit(context: CommandContext, model?: CuratorModel): Pr
   }
   context.afterPreflight?.();
   let foreignEntry = false;
+  let managedRefusal = false;
+  let modeChanged = false;
   // Both digests are taken under the lock, so that a run by another process cannot move one of them.
   const done = lifecycle.withInstallLock(plan.value.root, () => {
     const before = lifecycle.installFingerprint(plan.value.root);
@@ -50,10 +56,15 @@ export async function runInit(context: CommandContext, model?: CuratorModel): Pr
       const ignored = lifecycle.ensureSettingsIgnored(plan.value);
       return ignored.ok ? lifecycle.createProject(plan.value) : ignored;
     };
-    const existing = managed ? lifecycle.existingInitProject(plan.value) : ok(undefined);
-    if (!existing.ok) return existing;
-    const current = existing.value;
-    const project = current !== undefined && !isManagedProject(current)
+    const existing = lifecycle.existingInitProject(plan.value);
+    // A store that appears after preflight is handled by createProject's change check.
+    if (!existing.ok && (managed || standAlone)) return existing;
+    const current = existing.ok ? existing.value : undefined;
+    if (!managed && !standAlone && current !== undefined && isManagedProject(current)) {
+      managedRefusal = true;
+      return err('NOT_ACTIVE');
+    }
+    const project = managed && current !== undefined && !isManagedProject(current)
       ? lifecycle.withInitMainLock(current, () => {
         const prepared = prepare();
         if (!prepared.ok) return prepared;
@@ -83,9 +94,21 @@ export async function runInit(context: CommandContext, model?: CuratorModel): Pr
       project.value.root, { node: context.node, entry: context.entry }, { env },
     );
     foreignEntry = registered === 'foreign';
+    if (standAlone && current !== undefined && isManagedProject(current)) {
+      const switched = lifecycle.withInitMainLock(project.value, () => lifecycle.writeProjectMode(project.value, false));
+      if (!switched.ok) return switched;
+      modeChanged = true;
+    }
     const after = lifecycle.installFingerprint(plan.value.root);
     return after.ok ? ok(!modelChanged && after.value === before.value) : after;
   });
-  if (!done.ok) return managed ? waitFailure(done.error.code) : failure(done.error.code);
-  return success(done.value ? 'already initialized' : 'initialized', ...(foreignEntry ? [MCP_FOREIGN] : []));
+  if (managedRefusal) {
+    return { exitCode: 1, stdout: [], stderr: [
+      'This archive is managed. To use it alone and store all new sessions, run archive init --stand-alone.',
+    ] };
+  }
+  if (!done.ok) return managed || standAlone ? waitFailure(done.error.code) : failure(done.error.code);
+  return success(done.value ? 'already initialized' : 'initialized',
+    ...(modeChanged ? ['The archive stores all new sessions from now on.'] : []),
+    ...(foreignEntry ? [MCP_FOREIGN] : []));
 }
