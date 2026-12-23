@@ -89,11 +89,12 @@ Design rule: everything is scoped to a project folder; nothing is global by defa
   curation/                     # owned by the curation package
 ```
 
-- `init` writes `<store>/.gitignore` with the single line `*`. `init` never edits a tracked `.gitignore` or `.git/info/exclude`.
+- `init` writes `<store>/.gitignore` with the single line `*`. It does not edit a tracked `.gitignore`. It can add an exclude rule for local settings (9.1).
 - Files are mode 0600. Folders are mode 0700.
-- In a git project, use `<git common dir>/archive-store/` if it exists. If it does not exist, use `.archive/` only if its identity agrees with the anchor.
+- In a Git project, use `<git common dir>/archive-store/` if it exists. If it does not exist, use `.archive/` only if its identity agrees with the anchor.
 - If neither folder qualifies, create `archive-store/`. Leave any unrelated `.archive/` untouched. If an anchor exists and the identity of an existing `.archive/` cannot be checked, refuse it.
-- In a folder without git, keep `<root>/.archive/` and apply the adoption checks of 2.2.
+- All linked worktrees share the selected store and its locks. Git does not list, add or clean a store in its common folder. `git clean -fdx` can remove a legacy `.archive/` store. Deletion of the clone deletes its store.
+- In a folder without Git, keep `<root>/.archive/` and apply the adoption checks of 2.2.
 - `ProjectRef.storeDir` gives the absolute store path. `storePath` maps logical paths that start with `.archive` to this path. Use the same logical name with `guardPath` and `storePath` before file access.
 - The record is the truth. The index is a cache. Capture never depends on the index (5.4).
 
@@ -376,7 +377,7 @@ Design rule: no manual user step except sign-in.
 ### 9.1 One `init`
 - `packages/cli` ships the one bin. Both archive and curation export `install(p)`, `uninstall(p)` and `doctor(p)`. Archive exports a list of hook handlers. Curation exports the `createHandlers({ entry })` factory.
 - `init` runs in the project folder and does these steps, in this order:
-  1. **Preflight:** probe FTS5 (1); resolve the root and refuse `/` and home (2.1); `checkClaudeDir` (2.4); parse `settings.local.json` (9.2); check the selected store (2.2–2.4). The first failed check stops `init` with its code. Then Git must ignore the local settings. If necessary, add the local rule to the common `info/exclude` and ask Git again. If that check fails, restore the prior exclude and stop before the lock, store or settings writes. Codes come in this order: `ROOT_REFUSED`, `NOT_A_PROJECT`, `FTS5_MISSING`, `SETTINGS_UNTRUSTED`, `SETTINGS_UNPARSABLE`, `UNTRUSTED_FILE`, `TRACKED_FILES`.
+  1. **Preflight:** resolve the root and refuse `/` and home (2.1). Probe FTS5 (1). Check and parse `settings.local.json` (2.4, 9.2). Check the selected store (2.2–2.4). In a Git project, Git must ignore the local settings. If necessary, add the local rule to the common `info/exclude` and ask Git again. If Git still does not ignore the file, restore the prior exclude and stop before the install lock, store or settings writes.
   2. `archive.install(p)`: resolve the root (2.1), write `project.json` and the trust anchor if absent (2.2), write the store’s `.gitignore` (2.3), write the install record if absent (9.3).
   3. `curation.install(p)`. If `--curator-model <id>` is present, save the id in the curation `config` table. The id has 1 to 128 ASCII letters, digits, periods, underscores or hyphens. Its first character is a letter or digit. Without the flag, keep the saved model.
   4. Record the exact hook commands in `install.json` (`hooks`, 9.3), then replace the recorded hooks with one entry per event in one settings write (9.2). Keep foreign hooks.
@@ -436,12 +437,13 @@ Design rule: no manual user step except sign-in.
 - An entry is the module's only if it equals that canonical string exactly. `init` and `uninstall` also accept a command recorded in `install.json` (9.1), by exact equality too, so an older canonical string (from an earlier node binary or cli entry) still counts as owned. `doctor` reports a near match as foreign.
 
 ### 9.3 Install record and settings report
-- `init` leaves `autoMemoryEnabled` and `autoDreamEnabled` unchanged. New records have `nativeMemoryUntouched: true` and save no memory values. Older records keep those values. For an older record, `uninstall` restores a saved value or deletes a key that was absent before install.
+- `init` leaves Claude Code's `autoMemoryEnabled` and `autoDreamEnabled` unchanged. To turn off Claude Code's auto memory, set `autoMemoryEnabled` to `false` in Claude Code settings.
+- New install records have `nativeMemoryUntouched: true` and save no memory values. Older records keep their saved values. For an older record, `uninstall` restores a saved value or deletes a key that was absent before install.
 - `install.json` also holds `hooks`: a list of `{ event, command }` with the exact command of each hook entry that `init` wrote (9.1). `packages/contract` types it as `InstallHook`, and `InstallState.hooks` is optional. The list has at most 96 entries (`INSTALL_HOOKS_MAX`). A command has 1 to 4,096 chars and no control character. `init` drops a recorded command that the settings no longer hold, and writes nothing when the list does not change. A record with no `hooks` list is valid (an older `init` wrote it).
 - `doctor` reads the settings files and reports: the effective `cleanupPeriodDays` (default 30) when it is unknown or lower than 7; `ARCHIVE_INTERNAL` in any settings `env` key or in the environment; `disableAllHooks`; the last capture time; sources with bytes not yet captured; the archive and index sizes; the temp folders of this tool next to the store and whether removal is refused (`cleanup: { tempFolders, removalRefused }`).
-- The archive report gives `setup`: `ok` or the first code from the store, the owned project hooks, their Node and entry paths, or the curator launcher. It does not check native memory settings.
+- The CLI reports `setup` as `ok` or the first setup code. It checks the archive store and the owned hooks first. In a Git project, it also checks the curation store, the Claude executable and version, and access to old notes. It does not check native memory settings.
 - `HOOK_MISSING` means an event has no owned entry. `HOOK_NODE_INVALID` or `HOOK_ENTRY_INVALID` means an installed command has an unusable path. `CURATION_STORE_MISSING` means the curator store is absent in a Git project.
-- The curation report gives `curator`: the result code of the most recent recorded call, or `ok` if there is no call. `callLogCheck` gives the read result. `days` gives UTC dates, call counts, known input and output token totals, and counts of calls with unknown tokens in each direction.
+- The curation report gives `curator`: the result code of the most recent recorded call, or `ok` if there is no call. `callLogCheck` gives the read result. If the read fails, `curator` is `ok` and `days` is empty. `days` gives UTC dates, call counts, known input and output token totals, and counts of calls with unknown tokens in each direction.
 - Each curator process start can leave one JSON line in `curation/calls.log`. The line has only `at` (UTC start time), `inputTokens`, `outputTokens` and `code`. Input tokens include uncached input, cache creation and cache reads. An absent cache count adds zero. A missing required count or an invalid count or total gives `null`.
 - The log uses mode `0600`. At 256 KiB, the writer rotates it to `calls.log.1` and starts a new file. The report reads both files and skips invalid or incomplete lines. A log write failure does not fail the call.
 - The byte totals of the report (`capture.uncapturedBytes`, `sizes.archiveBytes`, `sizes.indexBytes`) are `ByteCount`: `{ kind: 'exact', bytes }`, `{ kind: 'at-least', bytes }` or `{ kind: 'unknown' }`. A scan limit, or a listing or read that failed, gives `at-least`. A count that cannot be made gives `unknown`. So a capped total never looks complete.
@@ -506,7 +508,7 @@ The parser accepts a queued command `prompt` as a string or a list of text block
 
 A typed command is the exception. It must have type `user`, no `origin`, no `isCompactSummary`, and no `isMeta` or `isMeta: false`. Its text must start with `<command-message>` or `<command-name>`, without a leading space or other text. Only the args give a `user` event (4.2).
 
-The probe measured the same command form for `claude -p "/compact"`. The parser reads it as a typed command. The probe did not check scheduled prompts. If they use the same form, the parser reads them as typed commands too.
+The probe measured the same command form for `claude -p "/compact"`. The parser reads it as a typed command. The author of a scheduled prompt was not checked. The parser uses the same rules for scheduled prompts as for other prompts.
 
 ### 9.8 Consent and session marks
 
@@ -517,17 +519,26 @@ The probe measured the same command form for `claude -p "/compact"`. The parser 
 - The hook reads consent once. With no valid id it exits zero and does not dispatch its handlers. On `SessionStart` with source `startup` or `clear`, it publishes a complete private mark at `archive/marks/<session_id>` in the selected store. A second start never replaces a mark. Other sources leave no mark. A failed write does not authorize capture.
 - The capture worker accepts a session only when its mark contains the current id. This also applies to every subagent source of that session. Queue, catch-up and overflow captures all use the same check. Managed backfill opens no transcript.
 - Each worker takes its consent id at start and checks it again before a capture, before a write or before a model launch, as applicable. The capture and feedback writers check under the archive lock. Curation checks within its store transaction and again after the version probe, directly before the model process starts.
-- When the consent id changes, the curation worker discards pending feedback from before the new consent. Previously stored sessions stay available. Forget, purge, redaction and recall do not read consent.
+- If the hook did not see the start or a crash left an incomplete mark, that session is not stored in managed mode. A fork gets no mark. A resume or compact can use a mark only if it matches the current id.
+- On the first worker run for a consent id, curation discards notes still queued for feedback from before that consent. This also happens once on the first managed run of a store from version 0.1.0. The reset does not remove saved lessons or sessions. The curator can learn from sessions that the archive already holds.
+- Forget, purge, redaction and recall do not read consent.
 
 ### 9.9 Notes
 
 - `archive notes` reads the old devflow ledger and active notes. It opens no database, takes no lock and writes no file.
-- The curation `index.json` uses version 2 and has a 192 KiB limit. It keeps the full text and id of each item shown in its short context. The session start context limit does not change.
-- `init` and the curation worker rebuild an absent index or a version 1 index. The old format supplies short context only until a writer replaces it.
-- At a start that loads notes, the hook tells the model to pass applicable notes to agents. If the old ledger exists, the hook checks its metadata only and shows the quoted `notes` command if it fits. The context stays within 4,400 characters. If necessary, the loader limits long index lines to 120 characters. It does not change the index file.
-- In managed mode, `notes` shows no entries without a current project consent id.
+- The reader tries the main checkout first. It checks the current linked checkout only if the main checkout has no ledger. It skips a ledger that Git tracks. A file over 1 MiB or a check that fails gives a read error. The reader uses level-two entry headings and does not change the old files.
+- The list shows id, title and scope, in at most 8,000 characters. Search ranks hits by the number of distinct terms, then by matches in titles or ids, then scopes. `--full` shows up to eight entries and names omitted ids. Its output uses at most 24,000 characters. Both forms start with the data frame and remove control characters.
+- With no hits, the command shows `(none)` and exits 0. On a read error, it shows `(none: the notes could not be read - run archive doctor)` and exits 0. In managed mode, it shows no entries without a current project consent id.
+- `curation/index.json` in the selected store uses version 2 and has a 192 KiB limit. It keeps the full text and id of each item in the short context. Version 1 supplies short context only. `init` and the worker update an absent or version 1 index if active items exist.
+- At a start that loads notes, the hook tells the model to pass applicable notes to agents. It checks only the old ledger metadata in the main checkout. If it finds a ledger file, it shows the quoted `notes` command if it fits, even without an index. The context stays within 4,400 characters. If necessary, the loader limits long index lines to 120 characters. It does not change the index file.
 - `init` and the curation worker switch off old devflow curation only if the ledger is readable, absent or tracked by Git. An unreadable ledger leaves the previous setting in place. `init` still succeeds. Doctor reports `CURATION_LEDGER_UNREADABLE` in `setup` when the other setup checks pass.
 - `uninstall` restores the changes that the switch made. If it keeps a config file instead, it reports that path and the `features.curation` key.
+
+### 9.10 Full curation lists
+
+- If the active list for an item type is full, the curator can keep a new item as a candidate. A candidate with more evidence stays a candidate until there is room.
+- If an addition needs a candidate place and none is free, the worker records `candidate-full` and continues with the rest of the reply. If a replacement needs that place, it skips the whole replacement and keeps the original item.
+- The source session cap is a separate limit. A user command that needs a full active place still returns an error.
 
 ## 10. Retention
 

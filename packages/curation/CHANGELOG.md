@@ -5,6 +5,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `runNotesCommand` searches active lessons and old devflow notes without a database or a write.
+- The curation report shows the last curator result and the call and token totals for each UTC day in the log.
+- The archive CLI can set the curator model for a Git project.
+
+### Changed
+
+- Curation uses the archive store that the project selected. Linked worktrees share the same store.
+- The notes index keeps the full text and id of each item in the short context. Install and worker runs replace an earlier index format.
+- The start context asks the model to pass relevant notes to agents. It shows the search command when it finds an old ledger and the command fits.
+- Old devflow curation keeps its setting if the ledger is unreadable. On uninstall, the host gets the file and key for any setting it must restore by hand.
+
+### Fixed
+
+- The worker follows the recorded Claude launcher after an update.
+- If the active list is full, a note can wait as a candidate. If the candidate list is full, skip that addition or replacement and keep the rest of the reply.
+
+### Removed
+
+- A managed worker discards pending feedback once when it first sees a consent grant. It does this again only when the grant changes.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added

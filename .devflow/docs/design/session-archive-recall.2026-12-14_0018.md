@@ -194,12 +194,12 @@ Each phase has at most about 5 files per Code agent hand-off. Phases run in orde
     - Callers and consumers: the user, curation `install`, `uninstall` and `purge`.
     - Must:
       - `init` and `uninstall` hold the install lock: `withFileLock` on `<git common dir>/memory-install.lock` (checked by `checkCommonDirFile`) for git, or `<root>/.memory-install.lock` for non-git (guardPath file rules: regular file, owner, 0600, `O_NOFOLLOW`; its folder is the root, checked by 2.1). Both paths depend only on the project, not on the env of the caller, and both are outside the folder that `--purge` deletes, so a waiter and a new `init` always lock the same file. `--purge` keeps the lock file. The lock file is created after the read-only preflight and before the first write, and it passes guardPath; 2 s wait, then `LOCK_BUSY`.
-      - A read-only preflight first (9.1): FTS5 probe with `process.execPath`, root, `checkClaudeDir`, settings parse, `checkAdoptable` or the anchor check, nothing tracked under `.memory`. Codes come in contract order: ROOT_REFUSED, NOT_A_PROJECT, FTS5_MISSING, SETTINGS_UNTRUSTED, SETTINGS_UNPARSABLE, UNTRUSTED_FILE, TRACKED_FILES. Every refusal leaves the tree and the settings byte-identical.
-      - `archive.install`: project.json and the anchor if absent, then `.gitignore`, then `install.json` before the first settings change, then the 9.3 keys.
-      - Then `curation.install` and the hook entries.
+      - Preflight checks the root, FTS5, local settings and selected store (contract 9.1). It checks whether Git ignores local settings. If necessary, it adds an exclude rule and checks again before store or settings writes.
+      - `archive.install` makes the selected store and writes `install.json` before the first settings change. New stores in Git projects use `archive-store/` in the Git common folder. Existing anchored `.archive/` stores and folders without Git retain their location.
+      - `curation.install` runs before `init` replaces the owned hook entries in one settings write. `init` keeps Claude Code memory settings as they are.
       - Each write step checks its target again at write time (guardPath, tracked state, settings bytes). A change since the preflight gives `CONCURRENT_CHANGE`, and the steps already done stay valid for a retry.
-      - A rerun after a crash at any step completes the missing steps and never overwrites the saved old values. A second full run is byte-identical.
-      - Never edit a tracked `.gitignore` or `info/exclude`.
+      - A retry completes any missing work. Keep any memory values that an older install saved.
+      - Do not edit a tracked `.gitignore`.
       - Uninstall and `--purge` as in plan-1.
       - `uninstall --purge` (contract 7.5, v17) first takes the install lock, then `maint.db` (zero wait, else `LOCK_BUSY`), then the main lock (2 s wait, else `LOCK_BUSY`), and keeps all three to the end. Under them, in this order: it calls `purge` of every registered `PurgeParticipant` while `project.json` still exists; a failure stops the purge with its code and nothing of `.memory/` is deleted. Then it deletes `project.json`, so a holder that waited stops by the lock identity check (6). Then guarded removal of the rest, as before.
       - A failed participant step gives a non-zero exit with its code. The `complete` failure rule and the forget retry rule are in step 25.
@@ -247,7 +247,7 @@ Each phase has at most about 5 files per Code agent hand-off. Phases run in orde
       - Run probe TP-68 and get the maintainer's confirmation first.
       - One route only: `claude mcp add --scope local <name> -- <node> <entry> mcp` by argv, plus get and remove. cwd at the root is allowed.
       - Never edit `~/.claude.json`. No `.mcp.json` write and no `enabledMcpjsonServers`.
-      - An entry with our name is ours only if its command matches exactly. Init keeps a foreign entry and reports it, uninstall keeps it, doctor reports it.
+      - An entry belongs to the archive if the archive entry path and arguments match and it sets no environment variables. `init` updates an owned entry if its Node path changed. `init` and `uninstall` keep a foreign entry. `doctor` reports it.
       - A missing `claude`, a failed probe or a failed add still lets init succeed, recall stays CLI only, and doctor reports it.
     - Rung: minimum new code.
 25. **forget, retention, redact --rerun, reindex.**
@@ -294,8 +294,9 @@ Paths that start with `devflow/` are in the devflow repo (`github.com/dean0x/dev
 | `tool-results/` spill files are not captured. | No accepted gap asks for it; the main transcript holds the capped result. |
 | Stop entries are not `async`. | A lost spawn at teardown in `-p` mode is the cost of async. |
 | gitleaks allowlists are ignored. | Over-redaction is the fail-safe side. |
-| The effect of `autoDreamEnabled` cannot be confirmed. | The key is not in the public docs. |
-| The hook pins one Node path; removing that Node version stops capture until `doctor` runs. | Contract 9.2 requires the probed Node. |
+| A managed session is not stored if the archive missed its start or a crash left an incomplete start record. | Managed capture requires a complete mark for the current consent. |
+| The author of a scheduled prompt was not checked. | The source author rules are in contract 9.7. |
+| The hook uses one Node path. If that path moves, capture stops until you run `init` again. | `doctor` reports the problem. |
 | `listSessions` reads every header on each call. | It is fine at v1 scale; a header index can come later. |
 | The source transcript, filesystem snapshots and backups keep removed text. | Out of scope per contract 7.5. |
 | A copied non-git project folder passes the guards. | No trust anchor is possible outside git (contract 2.2). |

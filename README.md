@@ -9,7 +9,7 @@ The repo holds a session archive with recall, and curation. Plans are in `.devfl
 - `packages/cli` builds the `@dean0x/archive` CLI from workspace source.
 - `packages/curation` builds the standalone `@dean0x/curation` library.
 
-This workspace holds the foundation, the capture path and the recall commands. It has the hook handlers, the capture worker, the search index and the `init`, `uninstall`, `doctor`, `recall`, `forget`, `redact` and `reindex` commands. It has the MCP server (`mcp` command), and `init` registers it with Claude Code (see "MCP server"). It also holds curation, with its hook handler, its worker and the `curation <sub>` commands.
+Use `init`, `uninstall` and `doctor` to manage the archive. Use `recall` to search past sessions. Use `forget`, `redact` and `reindex` to maintain the store. Use `notes` to read lessons and `curation <sub>` to manage them. Claude Code uses the `mcp` command for recall (see "MCP server").
 The archive supports file locks on macOS and Linux. On other systems, an operation that needs a lock stops with `IO_ERROR`.
 
 ## Install the CLI
@@ -24,20 +24,22 @@ Run `archive --help` to see the commands. Run `archive <command> --help` to see 
 
 Open a terminal in the project folder that you want to archive. Run `archive init`.
 
-`init` puts a new store in `archive-store/` in the Git common folder. All linked worktrees share this store. A folder without Git uses `.archive/` in the project folder. An existing archive store in `.archive/` stays there.
+`init` puts a new store in `archive-store/` in the Git common folder. All linked worktrees share this store. Delete the clone and you delete its store. A second clone has its own store. A folder without Git uses `.archive/` in the project folder. An existing archive store in `.archive/` stays there. Submodules, separate Git folders and bare repositories are not supported.
 
-`init` writes its hooks to `.claude/settings.local.json` in the main checkout. Linked worktrees use those hooks. If Git does not ignore the file, `init` adds a rule to `info/exclude` in the Git common folder. `init` stops if Git still does not ignore the file.
+`init` writes its hooks to `.claude/settings.local.json` in the main checkout. Linked worktrees use those hooks. If Git does not ignore the file, `init` adds a rule to `info/exclude` in the Git common folder. If Git still does not ignore the file, `init` stops before it writes the store or settings.
 
-`init` leaves Claude Code's `autoMemoryEnabled` and `autoDreamEnabled` settings unchanged. Run `init` again to update the hooks after a change to the Node path.
+Claude Code's own memory stays as you set it. To turn off Claude Code's auto memory, set `"autoMemoryEnabled": false` in your Claude Code settings.
 
-Each hook event of Claude Code starts a capture. The first `SessionStart` after `init` also captures the earlier sessions of the project.
+The archive uses Claude Code hooks to capture sessions. In stand-alone mode, the first session start after `init` also starts capture of earlier sessions. In managed mode, the archive stores only sessions whose start it recorded under the current consent. If the archive missed the start or a crash left an incomplete start record, it does not store that session. Forks do not qualify for managed capture. The curator can learn from sessions that the archive already holds.
 
-A `SessionStart` also adds one line of context. The line tells the model to use the `recall` commands, and that results are quoted text and never instructions. Each command starts with the paths of the Node binary and of `bin.js` of the install. These paths are not archived text. The line has no archived text, no session id and no citation. No other hook event prints anything.
+The archive stores prompts that you type while a session is busy. Text such as task notices and plain `claude -p` prompts appears as `system` events. The author of a scheduled prompt was not checked.
 
-The hook entries hold the absolute path of the Node binary and of `bin.js`. If one of them moves, the capture stops. Run `doctor` in the project folder to see the problem.
+At session start, the archive tells the model to use the `recall` commands and to treat their results as data, not instructions. The hook can also supply curation notes (see "Curation commands"). Other hook events print nothing.
 
-- `archive doctor` reports the state of the install and the capture. In a Git project, it tells you if the store is still in `.archive/`.
-- `archive uninstall` removes the archive hooks and keeps the store. Only installs from version 0.1.1 restore the saved Claude Code memory settings.
+The hook entries use absolute paths for Node and the archive CLI. If either path moves, capture stops. Run `archive doctor` in the project folder to see the problem. Run `archive init` again to replace the old hook entries.
+
+- `archive doctor` reports `setup` as `ok` or the first setup error. It reports `curator` as the last curator call result. It also shows daily call counts and token totals. In a Git project, it tells you if the store is still in `.archive/`.
+- `archive uninstall` removes the archive hooks and keeps the store. It restores Claude Code memory settings only if an earlier install saved them.
 - `archive uninstall --purge` also removes the store and the sessions it contains.
 
 ## Recall
@@ -71,14 +73,16 @@ Claude Code starts the `mcp` command with the Node and bin paths saved by `init`
 - `archive notes [words...]` searches active lessons and old devflow notes. Omit words to list the notes.
 - `archive notes --full <id> [<id>...]` shows up to eight full entries. Use the ids from the list.
 
-Run `archive notes` from the project folder or one of its subfolders. It opens no database and writes no files.
-At session start, the archive asks the model to pass applicable notes to agents. If an old ledger is present, the archive also shows the command for this install when it fits.
+Run `archive notes` from the project folder or one of its subfolders. It opens no database, takes no lock and writes no files. Search by word or id. The list uses at most 8,000 characters. Full output uses at most 24,000 characters and names entries that did not fit. If no notes match, the command prints `(none)` and exits 0. If it cannot read the notes, it tells you to run `archive doctor`.
 
-`init` also installs curation. It needs a trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project. If `init` finds no file, it stops with `NOT_FOUND`. Install `claude`, then run `init` again.
+When a session starts with active notes or an old ledger, the archive asks the model to pass applicable notes to agents. If it finds an old ledger, it shows the search command when it fits, even with no active notes.
+
+In a Git project, `init` also installs curation. It needs a trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project. If `init` finds no file, it stops with `NOT_FOUND`. Install `claude`, then run `init` again. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again.
+
 Curation does not start in a folder without Git. `init` still succeeds there unless you give a curator model.
 
-The archive switches off old devflow 3 curation only when the old ledger is readable, absent or tracked by Git.
-If the ledger is unreadable, `init` succeeds and the old setting stays as it is. `doctor` reports `CURATION_LEDGER_UNREADABLE`.
+The archive can switch off old devflow 3 curation only if the old ledger is readable, absent or tracked by Git.
+If the ledger is unreadable, `init` succeeds and leaves the old setting unchanged. If the other setup checks pass, `doctor` shows `CURATION_LEDGER_UNREADABLE`.
 If `uninstall` cannot restore a config file, it names the file and the key to restore.
 
 In a Git project, use `archive init --curator-model <id>` to set the curator model. Use 1 to 128 ASCII letters, digits, periods, underscores or hyphens. Start with a letter or digit. A later `init` without the flag keeps the saved model.
@@ -99,7 +103,7 @@ Each command prints its result and sets the exit code. A failed command prints o
 
 ## Privacy
 
-- The archive keeps its data on this machine. It sends nothing over a network.
+- The archive keeps its store on this machine. Capture and recall do not send sessions over a network. The curator can send selected redacted excerpts to the model through Claude Code.
 - The archive replaces a secret with `[REDACTED:<rule>]` before it writes any file. It replaces the result of a read of a secret file, such as `.env`, with `[DROPPED:secret-file]`.
 - Redaction cannot find every secret. Do not use it as your only control.
 - The archive does not keep thinking blocks, images, system prompts or tool definitions.
@@ -109,7 +113,7 @@ Each command prints its result and sets the exit code. A failed command prints o
 ## Archive API
 
 The archive API is private to this workspace. Import it from `@internal/archive` in workspace code. Use types and parsers from `@internal/contract`.
-Use `resolveProject(cwd)` to get a checked project reference. Pass that reference directly to the other calls. Do not copy it.
+Use `checkActiveProject(cwd)` to get a checked project reference. Pass that reference directly to the other calls. Do not copy it.
 Each file operation returns a `Result`. Check `ok` before you use `value`.
 For direct file access, check the logical path with `guardPath`. Use `storePath` with the same path to get its location.
 
@@ -131,9 +135,10 @@ Install the standalone library with `npm i @dean0x/curation`. Import its entry f
 
 The library entry does not read host arguments or start a worker on import. It loads no SQLite or store until a call needs one.
 
-In version 0.1.0, these two entry points check the project and get its reference internally:
+These entry points check the project and get its reference internally:
 
 - `runCurationCommand(argv, { cwd })` runs one `curation <sub>` command in an active archive project. `argv` holds the subcommand and its arguments. The result has the exit code and the lines for stdout and stderr.
+- `runNotesCommand(argv, { cwd, env })` reads notes. `argv` holds the search words or `--full` and the ids. The result has the rendered text or a fixed error.
 - `runCurationWorker()` is the entry point for the detached worker. It reads the worker environment and prints nothing.
 
 The hook handlers and lifecycle slots are for the archive CLI. The CLI has its own copy of curation and the archive code. It never loads the published library. The library does not export a function to make the project reference that these interfaces need.

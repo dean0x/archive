@@ -5,6 +5,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `archive notes` searches active lessons and old devflow notes. Use `--full` to read an entry.
+- `init --curator-model <id>` sets the model for a Git project.
+- `doctor` reports `setup`, the last curator result, and daily call and token totals.
+- The archive checks for project consent in managed mode. It stores only sessions whose start it recorded under the current consent.
+
+### Changed
+
+- A new Git store uses `archive-store/` in the Git common folder. All linked worktrees share it. An existing project store in `.archive/` stays in use.
+- `init` leaves Claude Code's own memory as it is. `uninstall` restores the values that an earlier install saved.
+- At session start, the archive asks the model to pass relevant notes to agents. It shows the search command when it finds an old ledger and the command fits.
+- Old devflow curation keeps its setting if `notes` cannot read the old ledger. `uninstall` names any setting it cannot restore.
+
+### Fixed
+
+- `init` checks that Git ignores local settings before it writes the store or hooks. A repeat run replaces the owned hooks and updates the recall entry after a Node path change.
+- The archive stores prompts that you type while a session is busy.
+- Text no person typed, such as a task notice or a plain `claude -p` prompt, is a system event.
+- The curator follows the recorded Claude launcher after an update.
+- If the active list is full, a note can wait as a candidate. If the candidate list is full, the curator skips an addition or replacement that needs a place. It keeps the rest of the reply.
+
+### Removed
+
+- On the first run with a new consent, the curator drops notes still queued for feedback from the earlier consent. This also happens once on the first managed run of a 0.1.0 store.
+
 ## [0.1.1] - 2026-12-18
 
 ### Added
