@@ -7,6 +7,9 @@ import { failure, success } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
 
 const MCP_FOREIGN = 'An MCP entry with the name of this tool exists and is not ours. It stays as it is. Recall works through the CLI only.';
+const managedInitRefusal = (): CommandResult => ({ exitCode: 1, stdout: [], stderr: [
+  'This archive is managed. To use it alone and store all new sessions, run archive init --stand-alone.',
+] });
 
 /**
  * `init` (contract 9.1): preflight, the load of each registered module, then, under the install lock,
@@ -36,11 +39,12 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
   const waitFailure = (code: Parameters<typeof failure>[0]): CommandResult => code === 'LOCK_BUSY'
     ? { exitCode: 1, stdout: [], stderr: ['LOCK_BUSY: The archive is busy. Run init again in a moment.'] }
     : failure(code);
-  if (managed) {
-    const existing = lifecycle.existingInitProject(plan.value);
-    if (!existing.ok) return failure(existing.error.code);
-    if (existing.value !== undefined) {
-      const waited = await lifecycle.waitForCapture(existing.value, () => context.progress?.('Wait for the archive capture worker to finish.'));
+  const initial = lifecycle.existingInitProject(plan.value);
+  if (!initial.ok) return failure(initial.error.code);
+  if (initial.value !== undefined) {
+    if (!managed && !standAlone && isManagedProject(initial.value)) return managedInitRefusal();
+    if (managed) {
+      const waited = await lifecycle.waitForCapture(initial.value, () => context.progress?.('Wait for the archive capture worker to finish.'));
       if (!waited.ok) return waitFailure(waited.error.code);
     }
   }
@@ -57,9 +61,8 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
       return ignored.ok ? lifecycle.createProject(plan.value) : ignored;
     };
     const existing = lifecycle.existingInitProject(plan.value);
-    // A store that appears after preflight is handled by createProject's change check.
-    if (!existing.ok && (managed || standAlone)) return existing;
-    const current = existing.ok ? existing.value : undefined;
+    if (!existing.ok) return err('CONCURRENT_CHANGE');
+    const current = existing.value;
     if (!managed && current !== undefined) {
       if (!isManagedProject(current) && standAlone) return ok(true);
       if (isManagedProject(current) && !standAlone) {
@@ -109,11 +112,7 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
     const after = lifecycle.installFingerprint(plan.value.root);
     return after.ok ? ok(!modelChanged && after.value === before.value) : after;
   });
-  if (managedRefusal) {
-    return { exitCode: 1, stdout: [], stderr: [
-      'This archive is managed. To use it alone and store all new sessions, run archive init --stand-alone.',
-    ] };
-  }
+  if (managedRefusal) return managedInitRefusal();
   if (!done.ok) return managed || standAlone ? waitFailure(done.error.code) : failure(done.error.code);
   return success(done.value ? 'already initialized' : 'initialized',
     ...(modeChanged ? ['The archive stores all new sessions from now on.'] : []),

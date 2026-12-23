@@ -166,13 +166,19 @@ export function resolveHookProject(dir: string | undefined, payload?: HookPayloa
   return location.ok ? checkActiveProjectFast(location.value) : location;
 }
 
-export function checkLegacyGitStore(location: ProjectLocation): Result<void> {
+export function checkLegacyGitStore(location: ProjectLocation, mode: 'active' | 'install' = 'active'): Result<void> {
   if (location.commonDir === null || location.storeDir !== storePath({ root: location.root }, NAMES.dataDir)) return ok(undefined);
   const tracked = gitTracked(location.root, NAMES.dataDir);
   if (!tracked.ok) return tracked;
   if (tracked.value) return err('TRACKED_FILES');
-  const ignoreFile = guardPath(location, join(NAMES.dataDir, NAMES.ignoreFile), 'read');
-  if (!ignoreFile.ok) return ignoreFile;
+  const relative = join(NAMES.dataDir, NAMES.ignoreFile);
+  const safe = guardPath(location, relative, 'read');
+  if (!safe.ok) return safe;
+  if (mode === 'install') {
+    const file = inspectPrivate(storePath(location, relative), 'file');
+    if (!file.ok) return file;
+    if (file.value === undefined) return ok(undefined);
+  }
   const ignored = gitIgnored(location.root, archivePath(''));
   if (!ignored.ok) return ignored;
   return ignored.value ? ok(undefined) : err('NOT_IGNORED');

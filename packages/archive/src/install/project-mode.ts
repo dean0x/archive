@@ -5,7 +5,7 @@ import { workerPidState } from '../capture/pid.js';
 import { atomicWrite, statPath, syncDirectory } from '../fsx.js';
 import { PROJECT_PATH, guardPath, readProjectRecord, storePath } from '../guards.js';
 import { withLock } from '../lock.js';
-import { checkActiveProject, isManagedProject } from '../project.js';
+import { checkActiveProjectFast, isManagedProject, resolveInstallProject } from '../project.js';
 import type { InitPlan } from './preflight.js';
 
 export const INIT_WORKER_WAIT_MS = 10_000;
@@ -13,12 +13,13 @@ const POLL_MS = 100;
 const INIT_LOCK_WAIT_MS = 2_000;
 
 export function existingInitProject(plan: InitPlan): Result<ProjectRef | undefined> {
+  const location = resolveInstallProject(plan.root);
+  if (!location.ok) return location;
+  if (location.value.storeDir !== plan.storeDir || location.value.commonDir !== plan.commonDir) return err('CONCURRENT_CHANGE');
   const existing = statPath(plan.storeDir);
   if (!existing.ok) return existing;
-  if (existing.value === undefined) return ok(undefined);
-  const active = checkActiveProject(plan.root);
-  if (!active.ok) return active;
-  return active.value.storeDir === plan.storeDir ? active : err('CONCURRENT_CHANGE');
+  // The install may still need to add the ignore file. Check the store identity without that file.
+  return existing.value === undefined ? ok(undefined) : checkActiveProjectFast(location.value);
 }
 
 export async function waitForCapture(p: ProjectRef, onWait: () => void): Promise<Result<void>> {

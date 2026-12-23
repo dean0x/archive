@@ -62,7 +62,7 @@ export function checkInstallStore(location: ProjectLocation): Result<void> {
       if (!id.ok || id.value !== anchor.value) return err('UNTRUSTED_FILE');
     }
   }
-  return checkLegacyGitStore(location);
+  return checkLegacyGitStore(location, 'install');
 }
 
 /**

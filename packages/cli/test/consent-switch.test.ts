@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok, parseSessionId } from '@internal/contract';
@@ -15,7 +15,8 @@ import { findHeader } from '../../archive/src/store/headers.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
-import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
+import { SPAWN_KILL_MS, spawnWithStdin } from '../../../tests/helpers/spawn.js';
+import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { appendSourceFile, inProcessRunner, jsonl, uuid } from '../../../tests/helpers/transcript.js';
 import { errorCodes, queue, runWorker, runWorkerOk, turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
 
@@ -154,6 +155,54 @@ it('drops an old queue item quietly when the managed worker runs', async () => {
   expect(unwrap(listQueue(p)).items).toHaveLength(0);
   expect(findHeader(p, fresh)).toEqual(err('NOT_FOUND'));
   expect(errorCodes(p)).toEqual([]);
+});
+
+it('completes a legacy store without its ignore file and sets managed mode before install', async () => {
+  const ignore = join(p.storeDir, NAMES.ignoreFile);
+  unlinkSync(ignore);
+  unlinkSync(settingsPath(p));
+  const env = managedEnv(p);
+  const install = vi.fn(() => {
+    expect(JSON.parse(readFileSync(recordPath(p), 'utf8'))).toMatchObject({ managed: true });
+    expect(existsSync(settingsPath(p))).toBe(false);
+    return ok(undefined);
+  });
+  const result = await runInit({ cwd: p.root, node: process.execPath, entry: bin, env,
+    registry: [{ ...registry[0]!, install }, ...registry] });
+  expect(result).toMatchObject({ exitCode: 0, stdout: ['initialized'] });
+  expect(install).toHaveBeenCalledOnce();
+  expect(readFileSync(ignore, 'utf8')).toBe('*\n');
+  expect(existsSync(settingsPath(p))).toBe(true);
+});
+
+it('leaves a legacy store without its ignore file unchanged if the main lock is busy', () => {
+  const env = managedEnv(p);
+  // Do not open a second file descriptor for the lock database in the lock holder.
+  const skip = [join(NAMES.dataDir, NAMES.archiveDir, NAMES.lock)];
+  const { result, before, after } = unwrap(withLock(p, 0, 1_000, () => {
+    unlinkSync(join(p.storeDir, NAMES.ignoreFile));
+    const before = snapshot(p.root, skip);
+    const result = spawnWithStdin(process.execPath, [...nodeArgs, 'init'], {
+      cwd: p.root, env, input: '', killAfterMs: 2 * SPAWN_KILL_MS,
+    });
+    return ok({ result, before, after: snapshot(p.root, skip) });
+  }));
+  expect(result).toMatchObject({ kind: 'failed', status: 1, stdout: '',
+    stderr: 'LOCK_BUSY: The archive is busy. Run init again in a moment.\n' });
+  expect(after).toEqual(before);
+}, 3 * SPAWN_KILL_MS);
+
+it('refuses plain init on a managed legacy store without its ignore file and changes nothing', async () => {
+  const env = managedEnv(p);
+  const context = { cwd: p.root, node: process.execPath, entry: bin, env, registry };
+  expect(await runInit(context)).toMatchObject({ exitCode: 0 });
+  unlinkSync(join(p.storeDir, NAMES.ignoreFile));
+  unlinkSync(settingsPath(p));
+  unlinkSync(join(p.root, NAMES.gitDir, NAMES.gitInstallLock));
+  const before = snapshot(p.root);
+  expect(await runInit({ ...context, env: { ...env, [NAMES.consentFileEnv]: undefined } }))
+    .toMatchObject({ exitCode: 1, stdout: [], stderr: [expect.stringContaining('archive init --stand-alone')] });
+  expect(snapshot(p.root)).toEqual(before);
 });
 
 it('requires a terminal and the flag to return a managed store to stand-alone mode', async () => {

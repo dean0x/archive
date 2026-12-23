@@ -190,7 +190,7 @@ export function createProject(plan: InitPlan, options: CreateOptions = {}): Resu
   // Keep the identity if an earlier install stopped after the anchor write.
   const parsed = parseProjectId(stored.value ?? randomUUID());
   if (!parsed.ok) return parsed;
-  const legacy = unchanged(checkLegacyGitStore(location));
+  const legacy = unchanged(checkLegacyGitStore(location, 'install'));
   if (!legacy.ok) return legacy;
   sweepLeftovers(location, anchor.value);
   const newAnchor = anchor.value === null && location.commonDir !== null;
