@@ -120,6 +120,34 @@ it('does not let inherited Git routing select another repository', () => {
   }
 });
 
+it.each(['ENOENT', 'EACCES'])('retries once with PATH Git after direct start fails with %s', code => {
+  const root = emptyRoot(true);
+  const direct = join(root, 'direct-git');
+  if (code === 'EACCES') writeFileSync(direct, '', { mode: 0o600 });
+  expect(gitCommonDir(root, direct)).toEqual(ok(join(root, NAMES.gitDir)));
+  expect(gitCalls.mock.calls.map(([program]) => program)).toEqual([direct, 'git']);
+});
+
+it('does not retry if both starts fail', () => {
+  const root = emptyRoot();
+  const direct = join(root, 'direct-git');
+  const fail = () => { throw Object.assign(new Error(), { code: 'ENOENT', status: null }); };
+  gitCalls.mockImplementationOnce(fail).mockImplementationOnce(fail);
+  expect(gitCommonDir(root, direct)).toEqual(err('NOT_A_PROJECT'));
+  expect(gitCalls.mock.calls.map(([program]) => program)).toEqual([direct, 'git']);
+});
+
+it.each([
+  { code: 'ETIMEDOUT', status: null },
+  { code: 'ENOENT', status: 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) },
+])('does not retry a direct call with %j', cause => {
+  const root = emptyRoot();
+  const direct = join(root, 'direct-git');
+  gitCalls.mockImplementationOnce(() => { throw Object.assign(new Error(), cause); });
+  expect(gitCommonDir(root, direct)).toEqual(err('NOT_A_PROJECT'));
+  expect(gitCalls.mock.calls.map(([program]) => program)).toEqual([direct]);
+});
+
 it('refuses a path with control characters', () => {
   expect(gitCommonDir('/example\n')).toMatchObject({ error: { code: 'NOT_A_PROJECT' } });
 });

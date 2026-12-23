@@ -13,24 +13,31 @@ const NO_REPO = Buffer.from(`fatal: not a git repository (or any of the parent d
 type GitExit = { readonly status: 0 | 1 | 128; readonly stdout: Buffer; readonly stderr: Buffer };
 
 // Use Git's argv and exit status. Do not inherit Git variables that redirect its searches.
-function runGit(cwd: string, args: readonly string[]): Result<GitExit> {
+function runGit(cwd: string, args: readonly string[], directGit?: string): Result<GitExit> {
   if (!isAbsolute(cwd) || CONTROL.test(cwd)) return err('NOT_A_PROJECT');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  try {
-    const stdout = execFileSync('git', args, {
-      cwd, env: { ...env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_DISCOVERY_ACROSS_FILESYSTEM: '1' },
-      shell: false, timeout: TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    return ok({ status: 0, stdout, stderr: Buffer.alloc(0) });
-  } catch (cause) {
-    if (typeof cause === 'object' && cause !== null && 'status' in cause &&
-      (cause.status === 1 || cause.status === 128) && 'stdout' in cause && 'stderr' in cause &&
-      Buffer.isBuffer(cause.stdout) && Buffer.isBuffer(cause.stderr)) {
-      return ok({ status: cause.status, stdout: cause.stdout, stderr: cause.stderr });
+  const programs = directGit === undefined ? ['git'] : [directGit, 'git'];
+  for (const program of programs) {
+    try {
+      const stdout = execFileSync(program, args, {
+        cwd, env: { ...env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_DISCOVERY_ACROSS_FILESYSTEM: '1' },
+        shell: false, timeout: TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return ok({ status: 0, stdout, stderr: Buffer.alloc(0) });
+    } catch (cause) {
+      if (typeof cause === 'object' && cause !== null && 'status' in cause) {
+        if (program !== 'git' && cause.status === null && 'code' in cause &&
+          (cause.code === 'ENOENT' || cause.code === 'EACCES')) continue;
+        if ((cause.status === 1 || cause.status === 128) && 'stdout' in cause && 'stderr' in cause &&
+          Buffer.isBuffer(cause.stdout) && Buffer.isBuffer(cause.stderr)) {
+          return ok({ status: cause.status, stdout: cause.stdout, stderr: cause.stderr });
+        }
+      }
+      return err('IO_ERROR');
     }
-    return err('IO_ERROR');
   }
+  return err('IO_ERROR');
 }
 
 type GitLayout = { readonly common: string; readonly admin: string; readonly top: string };
@@ -71,23 +78,23 @@ function strictlyAbove(parent: string, path: string): boolean {
   return path !== parent && path.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
 }
 
-function gitLayout(cwd: string): Result<GitLayout | null> {
+function gitLayout(cwd: string, directGit: string | undefined): Result<GitLayout | null> {
   const scan = scanMarkers(cwd);
-  if (scan === undefined) return probeLayout(cwd, true);
-  const short = probeLayout(cwd, false);
+  if (scan === undefined) return probeLayout(cwd, true, directGit);
+  const short = probeLayout(cwd, false, directGit);
   if (!short.ok || short.value === null) return short;
   const { top } = short.value;
   if ((top !== scan.physical && !strictlyAbove(top, scan.physical)) ||
-      (scan.marker !== null && strictlyAbove(scan.marker, top))) return probeLayout(cwd, true);
+      (scan.marker !== null && strictlyAbove(scan.marker, top))) return probeLayout(cwd, true, directGit);
   return short;
 }
 
-function probeLayout(cwd: string, checkSuperproject: boolean): Result<GitLayout | null> {
+function probeLayout(cwd: string, checkSuperproject: boolean, directGit: string | undefined): Result<GitLayout | null> {
   const git = runGit(cwd, [
     'rev-parse', '--path-format=absolute', '--git-common-dir', '--absolute-git-dir', '--show-toplevel',
     '--is-inside-work-tree', '--is-bare-repository',
     ...(checkSuperproject ? ['--show-superproject-working-tree'] : []),
-  ]);
+  ], directGit);
   if (!git.ok) return err('NOT_A_PROJECT');
   const { status, stdout, stderr } = git.value;
   if (status === 128 && stdout.length === 0 && NO_REPO.equals(stderr)) return ok(null);
@@ -99,8 +106,8 @@ function probeLayout(cwd: string, checkSuperproject: boolean): Result<GitLayout 
   return ok({ common, admin, top });
 }
 
-export function gitCommonDir(cwd: string): Result<string | null> {
-  const layout = gitLayout(cwd);
+export function gitCommonDir(cwd: string, directGit?: string): Result<string | null> {
+  const layout = gitLayout(cwd, directGit);
   if (!layout.ok) return layout;
   if (layout.value === null) return ok(null);
   const { common, admin, top } = layout.value;
@@ -112,7 +119,7 @@ export function gitCommonDir(cwd: string): Result<string | null> {
     const stat = statPath(dir);
     if (!stat.ok || !stat.value?.isDirectory()) return err('NOT_A_PROJECT');
   }
-  const main = gitLayout(dirname(common));
+  const main = gitLayout(dirname(common), directGit);
   return main.ok && main.value?.admin === common && main.value.common === common &&
     main.value.top === dirname(common) ? ok(common) : err('NOT_A_PROJECT');
 }

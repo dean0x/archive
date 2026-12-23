@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { NAMES, err, ok, parseHookPayload } from '@internal/contract';
 import type { HookPayload, ProjectId, ProjectRef, Result } from '@internal/contract';
+import { findDirectGit } from './direct-git.js';
 import { inspectPrivate, statPath } from './fsx.js';
 import { gitCommonDir, gitIgnored, gitTracked } from './git.js';
 import { PROJECT_PATH, archivePath, checkCommonDir, guardPath, readAnchorId, readProjectId, storePath } from './guards.js';
@@ -57,10 +58,10 @@ function physicalDir(cwd: string): Result<string> {
   }
 }
 
-function resolve(cwd: string, fresh: boolean): Result<ProjectLocation> {
+function resolve(cwd: string, fresh: boolean, selectGit?: () => string | undefined): Result<ProjectLocation> {
   const path = physicalDir(cwd);
   if (!path.ok) return path;
-  const git = gitCommonDir(path.value);
+  const git = gitCommonDir(path.value, selectGit?.());
   if (!git.ok) return git;
   if (git.value !== null) {
     if (basename(git.value) !== NAMES.gitDir) return err('NOT_A_PROJECT');
@@ -145,7 +146,7 @@ export function resolveHookProject(dir: string | undefined, payload?: HookPayloa
   const cwd = dir === undefined ? parsed.value && firstSourceCwd(parsed.value, configDir) : ok(dir);
   if (cwd === undefined) return err('NOT_A_PROJECT');
   if (!cwd.ok) return cwd;
-  const location = resolveProject(cwd.value);
+  const location = resolve(cwd.value, false, findDirectGit);
   return location.ok ? checkActiveProjectFast(location.value) : location;
 }
 

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { checkActiveProject } from '@internal/archive';
@@ -5,8 +6,15 @@ import { NAMES, err, ok, parseHookPayload } from '@internal/contract';
 import type { HookHandler } from '@internal/contract';
 import { expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { HANDLER_BUDGET_MS, dispatchHook } from '../src/hook.js';
+import { runGit } from '../../../tests/helpers/git.js';
+import { findDirectGit } from '../../archive/src/direct-git.js';
+import { runLifecycleCommand } from '../src/commands/run.js';
+import { HANDLER_BUDGET_MS, dispatchHook, runHook } from '../src/hook.js';
 import { buildFixtureHook, runFixtureHook } from './fixtures/hook-process.js';
+
+vi.mock('@internal/archive', () => import('../../archive/src/index.js'));
+vi.mock('../../archive/src/direct-git.js', () => ({ findDirectGit: vi.fn() }));
+vi.mock('node:child_process', { spy: true });
 
 const payload = unwrap(parseHookPayload({ hook_event_name: 'SessionStart', session_id: '12345678-1234-4234-8234-123456789abc' }));
 const project = unwrap(checkActiveProject(initializedRoot()));
@@ -32,6 +40,53 @@ it('resolves the session project once and joins context in registry order', asyn
   expect(archive).toHaveBeenCalledWith('SessionStart', payload, project, HANDLER_BUDGET_MS);
   expect(curation).toHaveBeenCalledWith('SessionStart', payload, project, HANDLER_BUDGET_MS);
   expect(output).toBe(`${JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'first\nsecond' } })}\n`);
+});
+
+it('uses direct Git for the hook and PATH Git for doctor on the same linked worktree', async () => {
+  const root = initializedRoot(true);
+  const linked = join(root, 'linked');
+  runGit(root, ['commit', '--allow-empty', '-m', 'fixture']);
+  runGit(root, ['worktree', 'add', '--detach', linked]);
+  const direct = join(root, 'fixture-direct-git');
+  const exec = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+  const calls = vi.mocked(execFileSync);
+  const lookup = vi.mocked(findDirectGit);
+  lookup.mockReturnValue(direct);
+  calls.mockClear();
+  calls.mockImplementation((program, ...args) => Reflect.apply(exec.execFileSync, undefined, [program === direct ? 'git' : program, ...args]));
+  vi.stubEnv(NAMES.claudeProjectDirEnv, linked);
+  vi.stubEnv(NAMES.consentFileEnv, join(root, 'absent-consent.json'));
+  try {
+    expect(await runHook('SessionStart', input)).toBeUndefined();
+    expect(calls.mock.calls.map(([program]) => program)).toEqual([direct, direct]);
+    expect(lookup).toHaveBeenCalledTimes(1);
+
+    calls.mockClear();
+    expect(await runLifecycleCommand('doctor', [], {
+      cwd: linked, node: process.execPath, entry: undefined, registry: [],
+    })).toMatchObject({ exitCode: 0 });
+    expect(calls.mock.calls.map(([program]) => program)).toEqual(['git', 'git', 'git', 'git']);
+    expect(lookup).toHaveBeenCalledTimes(1);
+  } finally {
+    calls.mockRestore();
+    lookup.mockReset();
+    vi.unstubAllEnvs();
+  }
+});
+
+it('does not look up or start Git for a hook with an absent project folder', async () => {
+  const calls = vi.mocked(execFileSync);
+  const lookup = vi.mocked(findDirectGit);
+  calls.mockClear();
+  lookup.mockClear();
+  vi.stubEnv(NAMES.claudeProjectDirEnv, join(project.root, 'absent'));
+  try {
+    expect(await runHook('SessionStart', input)).toBeUndefined();
+    expect(lookup).not.toHaveBeenCalled();
+    expect(calls).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it('writes both handler results to stdout once, with archive first', async () => {
