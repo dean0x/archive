@@ -5,7 +5,7 @@ import type { ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
-import { consentId, hasConsentMark, writeConsentMark } from '../src/capture/consent.js';
+import { consentId, hasConsentMark, readConsent, writeConsentMark } from '../src/capture/consent.js';
 import { archivePath, storePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
 
@@ -22,7 +22,32 @@ beforeEach(() => {
 afterEach(() => rmSync(p.root, { recursive: true }));
 
 const put = (text: string) => writeFileSync(path, text, { mode: 0o600 });
-const file = (projects: object = { [key]: { state: 'on', id: FIRST } }) => JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects });
+const AT = '2026-01-01T00:00:00.000Z';
+const row = { state: 'on', id: FIRST, at: AT };
+const file = (projects: object = { [key]: row }) => JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects });
+
+it.each([undefined, 'bad', '2026-01-01T00:00:00Z', '2026-01-01T01:00:00.000+01:00', '2026-02-30T00:00:00.000Z', '9999-01-01T00:00:00.000Z'])('refuses the project with at=%s', at => {
+  put(file({ [key]: { ...row, at } }));
+  expect(consentId(p, path)).toBeNull();
+});
+
+it('refuses the entire file if another project has a bad time', () => {
+  put(file({ [key]: row, '/other/.git': { ...row, state: 'off', at: 'bad' } }));
+  expect(consentId(p, path)).toBeNull();
+});
+
+it('does not accept duplicate at keys', () => {
+  put(file().replace(`"at":"${AT}"`, `"at":"${AT}","at":"${AT}"`));
+  expect(consentId(p, path)).toBeNull();
+});
+
+it('does not keep consent current when its time changes but its id does not', () => {
+  put(file());
+  const consent = readConsent(p, path);
+  expect(consent?.isCurrent()).toBe(true);
+  put(file({ [key]: { ...row, at: '2026-02-01T00:00:00.000Z' } }));
+  expect(consent?.isCurrent()).toBe(false);
+});
 
 it('requires the project entry, regardless of the global switch', () => {
   put(file({}));
@@ -32,19 +57,19 @@ it('requires the project entry, regardless of the global switch', () => {
 });
 
 it.each(['off', 'no', 'unknown'])('refuses a project with state %s', state => {
-  put(file({ [key]: { state, id: FIRST } }));
+  put(file({ [key]: { ...row, state } }));
   expect(consentId(p, path)).toBeNull();
 });
 
 it.each(['wrong version', 'unexpected key', 'duplicate project', 'duplicate state', 'bad id', 'large file'])('refuses %s', kind => {
-  const row = JSON.stringify({ state: 'on', id: FIRST });
+  const entry = JSON.stringify(row);
   const good = file();
   const variant = {
     'wrong version': good.replace('"v":1', '"v":2'),
-    'unexpected key': file({ [key]: { state: 'on', id: FIRST, other: true } }),
-    'duplicate project': good.replace(row, `${row},${JSON.stringify(key)}:${row}`),
+    'unexpected key': file({ [key]: { ...row, other: true } }),
+    'duplicate project': good.replace(entry, `${entry},${JSON.stringify(key)}:${entry}`),
     'duplicate state': good.replace('"state":"on"', '"state":"off","st\\u0061te":"on"'),
-    'bad id': file({ [key]: { state: 'on', id: `${FIRST}\n` } }),
+    'bad id': file({ [key]: { ...row, id: `${FIRST}\n` } }),
     'large file': good + ' '.repeat(256 * 1024),
   }[kind];
   if (variant === undefined) return expect.unreachable();
@@ -53,14 +78,14 @@ it.each(['wrong version', 'unexpected key', 'duplicate project', 'duplicate stat
 });
 
 it('refuses an absolute key that does not name the real Git common folder', () => {
-  put(file({ [p.root]: { state: 'on', id: FIRST } }));
+  put(file({ [p.root]: row }));
   expect(consentId(p, path)).toBeNull();
 });
 
 it('does not grant consent to a folder without Git', () => {
   const plain = unwrap(checkActiveProject(initializedRoot()));
   try {
-    put(file({ [plain.root]: { state: 'on', id: FIRST } }));
+    put(file({ [plain.root]: row }));
     expect(consentId(plain, path)).toBeNull();
   } finally {
     rmSync(plain.root, { recursive: true });

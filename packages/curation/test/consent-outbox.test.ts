@@ -22,7 +22,7 @@ const consentIdB = 'b'.repeat(32);
 function allow(rig: Rig, id: string, state = 'on') {
   const path = join(rig.project.root, 'fixture-consent.json');
   writeFileSync(path, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
-    [join(rig.project.root, NAMES.gitDir)]: { state, id },
+    [join(rig.project.root, NAMES.gitDir)]: { state, id, at: '2000-01-01T00:00:00.000Z' },
   } }), { mode: 0o600 });
   return { env: () => ({ ...startEnv(rig.project), ARCHIVE_CONSENT_FILE: path }) };
 }

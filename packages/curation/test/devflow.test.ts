@@ -442,7 +442,7 @@ describe('shell', () => {
       const config = seedDevflow(root, BASE);
       const path = join(root, 'fixture-consent.json');
       const grant = (state: 'on' | 'off') => writeFileSync(path, JSON.stringify({
-        v: 1, all: true, bundle: 'fixture', projects: { [join(root, NAMES.gitDir)]: { state, id: 'a'.repeat(32) } },
+        v: 1, all: true, bundle: 'fixture', projects: { [join(root, NAMES.gitDir)]: { state, id: 'a'.repeat(32), at: '2000-01-01T00:00:00.000Z' } },
       }), { mode: 0o600 });
       grant('on');
       let checks = 0;

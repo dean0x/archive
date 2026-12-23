@@ -76,7 +76,7 @@ export async function managedHookFixture(bin: string, roots: string[], withLedge
     [NAMES.claudeProjectDirEnv]: root, [NAMES.claudeConfigDirEnv]: join(homedir(), NAMES.claudeDir),
   };
   writeFileSync(consent, JSON.stringify({ v: 1, all: false, bundle: BUNDLE, projects: {
-    [join(root, NAMES.gitDir)]: { state: 'on', id: CONSENT_ID },
+    [join(root, NAMES.gitDir)]: { state: 'on', id: CONSENT_ID, at: '2000-01-01T00:00:00.000Z' },
   } }), PRIVATE);
   if (withLedger) {
     const folder = join(root, DEVFLOW_DIR, NAMES.curationDir);

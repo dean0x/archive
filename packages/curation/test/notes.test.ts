@@ -138,7 +138,7 @@ it('gives no notes when there is no store or no managed consent', () => {
   expect(notes(root, [], '')).toBe(NONE);
   const consent = join(root, 'consent.json');
   writeFileSync(consent, JSON.stringify({
-    v: 1, all: true, bundle: 'fixture', projects: { [join(root, NAMES.gitDir)]: { state: 'on', id: 'abcdefghijklmnop' } },
+    v: 1, all: true, bundle: 'fixture', projects: { [join(root, NAMES.gitDir)]: { state: 'on', id: 'abcdefghijklmnop', at: '2000-01-01T00:00:00.000Z' } },
   }), { mode: 0o600 });
   expect(notes(root, [], consent)).toContain('ADR-012');
 });

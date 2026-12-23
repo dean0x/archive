@@ -46,6 +46,7 @@ const MAX_TIME_CHARS = 64;
 const MAX_TOOL_NAME_CHARS = 128;
 const MAX_TOOL_USE_ID_CHARS = 200;
 const TIME_START = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T/;
+const ZONED_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})(?![\s\S])/u;
 const END_OF_YEAR_9999 = Date.UTC(10_000, 0, 1);
 
 function fieldsOf(value: unknown): Fields | undefined {
@@ -65,6 +66,22 @@ export function normalizeTime(value: unknown): string | undefined {
   if (typeof value !== 'string' || value.length > MAX_TIME_CHARS || !TIME_START.test(value)) return undefined;
   const ms = Date.parse(value);
   return Number.isFinite(ms) && ms >= 0 && ms < END_OF_YEAR_9999 ? new Date(ms).toISOString() : undefined;
+}
+
+/** Use only explicit UTC or offset times for managed capture. */
+export function entryConsent(value: unknown, entry: MappedEntry, at: string): 'allow' | 'refused' | 'skip-summary' {
+  const fields = fieldsOf(value);
+  const timestamp = fields?.['timestamp'];
+  if (timestamp === undefined) {
+    if (fields?.['type'] === 'summary') return 'skip-summary';
+    return entry.blocks.length === 0 ? 'allow' : 'refused';
+  }
+  if (typeof timestamp !== 'string' || entry.timestamp === undefined || !ZONED_TIME.test(timestamp)) return 'refused';
+  // Date.parse rolls some invalid calendar dates into the next month.
+  const day = `${timestamp.slice(0, 10)}T00:00:00.000Z`;
+  const ms = Date.parse(day);
+  if (!Number.isFinite(ms) || new Date(ms).toISOString() !== day) return 'refused';
+  return entry.timestamp < at ? 'refused' : 'allow';
 }
 
 function metaOf(entry: Fields): EntryMeta {

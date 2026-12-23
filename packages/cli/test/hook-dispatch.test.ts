@@ -47,7 +47,7 @@ it.each(['startup', 'clear', 'resume', 'compact', 'fork', undefined])('marks onl
   const path = join(root, 'fixture-consent.json');
   const id = 'a'.repeat(32);
   writeFileSync(path, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
-    [join(root, NAMES.gitDir)]: { state: 'on', id },
+    [join(root, NAMES.gitDir)]: { state: 'on', id, at: '2000-01-01T00:00:00.000Z' },
   } }), { mode: 0o600 });
   const env = { ...process.env, [NAMES.claudeProjectDirEnv]: root, [NAMES.consentFileEnv]: path };
   const input = JSON.stringify({ hook_event_name: 'SessionStart', session_id: PROJECT_ID, source });

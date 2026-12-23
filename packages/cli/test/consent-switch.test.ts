@@ -6,8 +6,9 @@ import type { ProjectRef } from '@internal/contract';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { claimOverflow, listQueue, raiseOverflow } from '../../archive/src/capture/queue.js';
 import { withLock } from '../../archive/src/lock.js';
-import { loadLifecycle } from '@internal/archive';
+import { checkActiveProject as packageProject, loadLifecycle } from '@internal/archive';
 import { runInit } from '../src/commands/init.js';
+import { dispatchHook } from '../src/hook.js';
 import { runLifecycleCommand } from '../src/commands/run.js';
 import { registry } from '../src/registry.js';
 import { checkActiveProject } from '../../archive/src/project.js';
@@ -18,7 +19,8 @@ import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { SPAWN_KILL_MS, spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { appendSourceFile, inProcessRunner, jsonl, uuid } from '../../../tests/helpers/transcript.js';
-import { errorCodes, queue, runWorker, runWorkerOk, turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { encodeFolderName } from '../../archive/src/capture/source-root.js';
+import { errorCodes, queue, runWorker, runWorkerOk, sourceFolderFor, turn, workerEnv, writeSession } from '../../../tests/helpers/worker-fixture.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const nodeArgs = ['--disable-warning=ExperimentalWarning', bin];
@@ -39,7 +41,7 @@ beforeEach(() => {
 function managedEnv(p: ProjectRef): NodeJS.ProcessEnv {
   const path = join(p.root, 'fixture-consent.json');
   writeFileSync(path, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
-    [join(p.root, NAMES.gitDir)]: { state: 'on', id: 'a'.repeat(32) },
+    [join(p.root, NAMES.gitDir)]: { state: 'on', id: 'a'.repeat(32), at: '2026-12-14T00:01:00.000Z' },
   } }), { mode: 0o600 });
   return { ...process.env, [NAMES.consentFileEnv]: path, [NAMES.claudeProjectDirEnv]: p.root };
 }
@@ -235,6 +237,24 @@ it('completes the setup of a stand-alone store with the flag', async () => {
   const context = { cwd: p.root, node: process.execPath, entry: bin, env, registry, terminal: true };
   expect(await runLifecycleCommand('init', ['--stand-alone'], context)).toMatchObject({ exitCode: 0, stdout: ['initialized'] });
   expect(readFileSync(settingsPath(p), 'utf8')).toBe(settings);
+});
+
+it.each(['another profile', 'another folder'])('does not store an older session when a new session in %s has its id', async place => {
+  const env = managedEnv(p);
+  expect(await runInit({ cwd: p.root, node: process.execPath, entry: bin, env, registry })).toMatchObject({ exitCode: 0 });
+  p = unwrap(checkActiveProject(p.root));
+  const oldFolder = place === 'another folder' ? sourceFolderFor(p.root)
+    : join(p.root, 'profile-a', NAMES.claudeProjectsDir, encodeFolderName(p.root));
+  writeSession(p.root, known, turn(p.root, 1), oldFolder);
+  const start = { registry: [], consentPath: env[NAMES.consentFileEnv], resolveProject: () => packageProject(p.root), logError: () => undefined };
+  await dispatchHook('SessionStart', ok(JSON.stringify({ hook_event_name: 'SessionStart', session_id: known, source: 'startup' })), p.root,
+    start as never);
+  expect(readFileSync(join(p.storeDir, NAMES.archiveDir, NAMES.marksDir, known), 'utf8')).toBe(`${'a'.repeat(32)}\n`);
+  queue(p, 'SessionStart', known);
+  const report = await runWorker(p, {}, { ...workerEnv(p), [NAMES.consentFileEnv]: env[NAMES.consentFileEnv],
+    ...(place === 'another profile' ? { [NAMES.claudeConfigDirEnv]: join(p.root, 'profile-a') } : {}) });
+  const found = findHeader(p, known);
+  expect({ report, codes: errorCodes(p), session: found.ok ? 'stored' : found.error.code }).toMatchObject({ report: { ok: true }, codes: [], session: 'NOT_FOUND' });
 });
 
 it('waits for a live capture worker and leaves setup unchanged at the limit', async () => {

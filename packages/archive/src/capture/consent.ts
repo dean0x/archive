@@ -36,8 +36,19 @@ function uniqueKeys(text: string, count: number): boolean {
   return count === 0;
 }
 
+interface ConsentEntry {
+  readonly id: string;
+  readonly at: string;
+}
+
+function utcTime(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length !== 24) return false;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value;
+}
+
 /** A yes belongs to the real Git common folder, not to a checkout or the global switch. */
-export function consentId(p: ProjectRef, path: string): string | null {
+function consentEntry(p: ProjectRef, path: string): ConsentEntry | null {
   const key = commonDirOf(p);
   if (key === null || typeof path !== 'string' || !absolute(path)) return null;
   const bytes = readPrivate(path, MAX_CONSENT_BYTES);
@@ -49,28 +60,33 @@ export function consentId(p: ProjectRef, path: string): string | null {
   if (!exactKeys(file, ['v', 'all', 'bundle', 'projects']) || file.v !== 1 || typeof file.all !== 'boolean' ||
       typeof file.bundle !== 'string' || file.bundle.length === 0 || CONTROL.test(file.bundle) || !record(file.projects)) return null;
   const projects = Object.entries(file.projects);
-  let keyCount = 4 + projects.length;
+  let active: ConsentEntry | null = null;
   for (const [pathKey, row] of projects) {
-    if (!absolute(pathKey) || !record(row) || !exactKeys(row, ['state', 'id']) ||
+    if (!absolute(pathKey) || !record(row) || !exactKeys(row, ['state', 'id', 'at']) ||
         (row.state !== 'on' && row.state !== 'off' && row.state !== 'no') ||
-        typeof row.id !== 'string' || !ID.test(row.id)) return null;
-    keyCount += 2;
+        typeof row.id !== 'string' || !ID.test(row.id) || !utcTime(row.at)) return null;
+    if (pathKey === key && row.state === 'on' && Date.parse(row.at) <= Date.now()) active = { id: row.id, at: row.at };
   }
-  if (!uniqueKeys(text, keyCount) || !Object.hasOwn(file.projects, key)) return null;
-  const row = file.projects[key];
-  return record(row) && row.state === 'on' && typeof row.id === 'string' && ID.test(row.id) ? row.id : null;
+  return uniqueKeys(text, 4 + 4 * projects.length) ? active : null;
 }
 
-export interface Consent {
-  readonly id: string | null;
-  readonly isCurrent: () => boolean;
+export function consentId(p: ProjectRef, path: string): string | null {
+  return consentEntry(p, path)?.id ?? null;
 }
+
+export type Consent = (ConsentEntry | { readonly id: null; readonly at: null }) & {
+  readonly isCurrent: () => boolean;
+};
 
 /** An absent path is stand-alone. A present path never falls back to stand-alone. */
 export function readConsent(p: ProjectRef, path: string | undefined): Consent | undefined {
   if (path === undefined) return undefined;
-  const id = consentId(p, path);
-  return { id, isCurrent: () => id !== null && consentId(p, path) === id };
+  const entry = consentEntry(p, path);
+  if (entry === null) return { id: null, at: null, isCurrent: () => false };
+  return { ...entry, isCurrent: () => {
+    const current = consentEntry(p, path);
+    return current?.id === entry.id && current.at === entry.at;
+  } };
 }
 
 export function hasConsentMark(p: ProjectRef, sessionId: SessionId, id: string): boolean {

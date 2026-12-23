@@ -184,7 +184,7 @@ describe('worker commits during archive changes', () => {
     const sessions = rig.seed(2, 3);
     const path = join(rig.project.root, 'fixture-consent.json');
     const put = (id: string, state = 'on') => writeFileSync(path, JSON.stringify({
-      v: 1, all: true, bundle: '1.0.0', projects: { [join(rig.project.root, NAMES.gitDir)]: { id, state } },
+      v: 1, all: true, bundle: '1.0.0', projects: { [join(rig.project.root, NAMES.gitDir)]: { id, state, at: '2000-01-01T00:00:00.000Z' } },
     }), { mode: 0o600 });
     put('a'.repeat(32));
     const base = rig.tap.archive;

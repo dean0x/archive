@@ -49,7 +49,7 @@ it('refuses a note when consent changes after its redaction', async () => {
     unwrap(writeFixtureState(project, fixtureState()));
     const path = join(project.root, 'fixture-consent.json');
     const allow = (id: string, state = 'on') => writeFileSync(path, JSON.stringify({
-      v: 1, all: true, bundle: '1.0.0', projects: { [join(project.root, NAMES.gitDir)]: { id, state } },
+      v: 1, all: true, bundle: '1.0.0', projects: { [join(project.root, NAMES.gitDir)]: { id, state, at: '2000-01-01T00:00:00.000Z' } },
     }), { mode: 0o600 });
     allow('a'.repeat(32));
     const append = createFeedbackWriter(() => ({

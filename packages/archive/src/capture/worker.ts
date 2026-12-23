@@ -79,6 +79,7 @@ export interface WorkerReport {
   readonly refused: number;
   readonly tombstoned: number;
   readonly invalid: number;
+  readonly skippedSummaries: number;
 }
 
 type Outcome =
@@ -112,7 +113,7 @@ interface Context {
   backfillDue: boolean;
   /** The last run of a catch-up or backfill failed. Another round would fail the same way. */
   passStuck: boolean;
-  readonly tally: { done: number; refused: number; tombstoned: number; invalid: number };
+  readonly tally: { done: number; refused: number; tombstoned: number; invalid: number; skippedSummaries: number };
 }
 
 const sleepFor = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
@@ -222,9 +223,11 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
     touchWorkerPid(p, options.pid);
     const parsed = await parseSession({
       p, sessionId, sources: request.sources, head: request.head, endedAt: request.endedAt, runner: runnerFor(context),
+      ...(consent?.at == null ? {} : { consentAt: consent.at }),
     });
     if (!parsed.ok) return { kind: classify(parsed.error.code, 'source'), code: parsed.error.code };
-    const { batch, done } = parsed.value;
+    const { batch, done, skippedSummaries } = parsed.value;
+    if (parsed.value.refused === true) return refusal(consent);
     if ((batch?.events.length ?? 0) === 0 && done && !wrote && rechecks < request.rechecks) {
       rechecks += 1;
       await wait(options.tailWaitMs ?? TAIL_WAIT_MS);
@@ -244,6 +247,8 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
       if (written.value.outcome === 'tombstoned') return { kind: 'tombstoned' };
       wrote = wrote || written.value.outcome !== 'nothing';
     }
+    if (batch === undefined && consent?.isCurrent() === false) return STALE_CONSENT;
+    context.tally.skippedSummaries += skippedSummaries;
     if (done) return { kind: 'done', wrote };
   }
   return { kind: 'retry', code: 'INPUT_TOO_LARGE' };
@@ -691,14 +696,15 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
   if (!files.ok) return files;
   const acquired = acquireWorkerPid(p, options.pid);
   if (!acquired.ok) return acquired;
-  if (acquired.value === 'busy') return ok({ outcome: 'busy', rounds: 0, done: 0, refused: 0, tombstoned: 0, invalid: 0 });
+  const tally = { done: 0, refused: 0, tombstoned: 0, invalid: 0, skippedSummaries: 0 };
+  if (acquired.value === 'busy') return ok({ outcome: 'busy', rounds: 0, ...tally });
 
   const context: Context = {
     p, options, consent, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
     root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
     folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, catchUpAfter: null, backfillDue: false,
     passStuck: false,
-    tally: { done: 0, refused: 0, tombstoned: 0, invalid: 0 },
+    tally,
   };
   try {
     return await work(context);

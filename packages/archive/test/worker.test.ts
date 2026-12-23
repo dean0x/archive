@@ -9,7 +9,7 @@ import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { storedEvents, storedFile } from '../../../tests/helpers/session-capture.js';
-import { appendSourceFile, assistantEntry, inProcessRunner, jsonl, text, userEntry, uuid } from '../../../tests/helpers/transcript.js';
+import { appendSourceFile, assistantEntry, inProcessRunner, jsonl, summaryEntry, text, userEntry, uuid } from '../../../tests/helpers/transcript.js';
 import {
   errorCodes, linkSession, queue, queueNames, runWorker, runWorkerOk, sourceFolderFor, testSourceRoot, turn,
   workerEnv, writeSession, writeSubagent,
@@ -27,6 +27,7 @@ import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js
 import { encodeFolderName } from '../src/capture/source-root.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { readTombstones } from '../src/store/tombstones.js';
+import { MAX_BATCH_EVENTS } from '../src/store/writer.js';
 
 let p: ProjectRef;
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot(true))); });
@@ -37,13 +38,102 @@ const header = (id: SessionId) => unwrap(findHeader(p, id));
 const pidFile = () => join(p.root, archivePath(NAMES.workerPid));
 
 describe('managed capture', () => {
-  function consent(state = 'on', id = 'a'.repeat(32)) {
+  const yes = '2026-12-14T00:00:00.000Z';
+  const old = '2026-12-13T23:59:59.999Z';
+  const markId = 'a'.repeat(32);
+  function consent(state = 'on', id = markId) {
     const path = join(p.root, 'fixture-consent.json');
     writeFileSync(path, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
-      [join(p.root, NAMES.gitDir)]: { state, id },
+      [join(p.root, NAMES.gitDir)]: { state, id, at: yes },
     } }), { mode: 0o600 });
     return { ...workerEnv(p), [NAMES.consentFileEnv]: path };
   }
+
+  async function marked() {
+    const env = consent();
+    expect(await writeConsentMark(p, SESSION, markId)).toBe(true);
+    return env;
+  }
+
+  async function capture(env: NodeJS.ProcessEnv) {
+    queue(p, 'Stop', SESSION);
+    return unwrap(await runWorker(p, {}, env));
+  }
+
+  async function expectRefused(env: NodeJS.ProcessEnv) {
+    expect(await capture(env)).toMatchObject({ refused: 1 });
+    expect(findHeader(p, SESSION)).toEqual(err('NOT_FOUND'));
+    expect(queueNames(p)).toEqual([]);
+    expect(errorCodes(p)).toEqual([]);
+  }
+
+  it('stores entries at and after the yes even when the mark comes later', async () => {
+    const env = await marked();
+    const source = writeSession(p.root, SESSION, [userEntry(1, 'first', { timestamp: yes }, p.root)]);
+    expect(await capture(env)).toMatchObject({ done: 1 });
+    appendSourceFile(source, jsonl([userEntry(2, 'resumed', { timestamp: '2026-12-14T02:00:01+02:00' }, p.root)]));
+    expect(await capture(env)).toMatchObject({ done: 1 });
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['first', 'resumed']);
+  });
+
+  it('refuses a marked copy with entries from before the yes', async () => {
+    const env = await marked();
+    writeSession(p.root, SESSION, [userEntry(1, 'copied', { timestamp: old, forkedFrom: { sessionId: sid(1) } }, p.root)]);
+    await expectRefused(env);
+  });
+
+  it('checks the whole transcript before it writes the first batch', async () => {
+    const env = await marked();
+    const fresh = Array.from({ length: MAX_BATCH_EVENTS }, (_, i) => userEntry(i + 1, 'fresh', { timestamp: yes }, p.root));
+    const stale = userEntry(MAX_BATCH_EVENTS + 1, 'old', { timestamp: old }, p.root);
+    writeSession(p.root, SESSION, [...fresh, stale]);
+    await expectRefused(env);
+  });
+
+  it('checks the subagent before it writes any part of a new session', async () => {
+    const env = await marked();
+    const main = Array.from({ length: MAX_BATCH_EVENTS + 1 }, (_, i) => userEntry(i + 1, 'fresh', { timestamp: yes }, p.root));
+    const source = writeSession(p.root, SESSION, main);
+    writeSubagent(dirname(source), SESSION, 'agent-fixture.jsonl', [userEntry(3_000, 'old', { timestamp: old }, p.root)]);
+    await expectRefused(env);
+  });
+
+  it('keeps the first capture and refuses a later batch with an old entry', async () => {
+    const env = await marked();
+    const source = writeSession(p.root, SESSION, turn(p.root, 1));
+    expect(await capture(env)).toMatchObject({ done: 1 });
+    const before = storedEvents(p, SESSION);
+    appendSourceFile(source, jsonl([...turn(p.root, 2), userEntry(5, 'old', { timestamp: old }, p.root)]));
+    expect(await capture(env)).toMatchObject({ refused: 1 });
+    expect(storedEvents(p, SESSION)).toEqual(before);
+  });
+
+  it.each([undefined, 'bad', '2026-12-14T00:00:02', '2026-12-14T00:00:02Z\n', '2026-12-32T00:00:02Z', '2026-02-30T00:00:02Z'])('refuses stored text with an invalid time: %s', async timestamp => {
+    const env = await marked();
+    writeSession(p.root, SESSION, [userEntry(1, 'question', { timestamp }, p.root)]);
+    await expectRefused(env);
+  });
+
+  it('refuses a broken time even on an entry that does not give text', async () => {
+    const env = await marked();
+    writeSession(p.root, SESSION, [...turn(p.root, 1), { type: 'file-history-snapshot', timestamp: null }]);
+    await expectRefused(env);
+  });
+
+  it('skips and counts untimed summaries but keeps a timed compact summary', async () => {
+    const env = await marked();
+    writeSession(p.root, SESSION, [...turn(p.root, 1), summaryEntry('untimed'),
+      userEntry(3, 'compact', { isCompactSummary: true }, p.root), { type: 'file-history-snapshot' }, '{']);
+    expect(await capture(env)).toMatchObject({ done: 1, skippedSummaries: 1 });
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['question 1', 'answer 1', 'compact']);
+  });
+
+  it('does not refuse an empty marked source', async () => {
+    const env = await marked();
+    writeSession(p.root, SESSION, []);
+    expect(await capture(env)).toMatchObject({ refused: 0 });
+    expect(findHeader(p, SESSION)).toEqual(err('NOT_FOUND'));
+  });
 
   it('drops an unmarked queue item and does not backfill either source', async () => {
     const env = consent();
@@ -172,6 +262,13 @@ describe('managed capture', () => {
 });
 
 describe('one session', () => {
+  it('stores an untimed summary in stand-alone capture', async () => {
+    writeSession(p.root, SESSION, [...turn(p.root, 1), summaryEntry('untimed')]);
+    queue(p, 'Stop', SESSION);
+    expect(await runWorkerOk(p)).toMatchObject({ done: 1, skippedSummaries: 0 });
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['question 1', 'answer 1', 'untimed']);
+  });
+
   it('captures a Stop item, removes it and leaves no pid file', async () => {
     writeSession(p.root, SESSION, turn(p.root, 1));
     queue(p, 'Stop', SESSION);
