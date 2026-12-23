@@ -109,7 +109,10 @@ function contextOf(stdout: string): string {
 /** The index file as a writer of curation makes it, for the project that `init` made. */
 function writeIndexFile(root: string): void {
   const project = unwrap(checkActiveProject(root));
-  const bytes = unwrap(encodeIndexFile({ project: project.projectId, generation: 1, revision: 1, text: INDEX_TEXT }));
+  const bytes = unwrap(encodeIndexFile({
+    project: project.projectId, generation: 1, revision: 1, text: INDEX_TEXT,
+    items: [{ id: shellValue(parseItemId('line-123456789abc')), title: 'Line title', body: 'Line body', why: 'Line reason' }],
+  }));
   unwrap(writeGuarded(project, INDEX_FILE, bytes, { archive }));
 }
 

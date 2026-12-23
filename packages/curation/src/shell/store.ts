@@ -90,12 +90,14 @@ export interface SnapshotOptions {
   readonly sessions?: readonly SessionId[];
 }
 
-/** The fields that the hook loader needs for one active item. It carries no body and no history. */
+/** The current fields of one active item. It carries no history. */
 export interface IndexItem {
   readonly id: ItemId;
   readonly type: ItemType;
   readonly title: string;
   readonly line: string;
+  readonly body: string;
+  readonly why: string;
   readonly pinned: boolean;
   readonly lastUsedAtMs: number | null;
   readonly activeSinceMs: number | null;
@@ -337,20 +339,22 @@ function parseIndexItem(row: Row): IndexItem | undefined {
   const type = ITEM_TYPES.find(known => known === row.type);
   const title = text(row, 'title');
   const line = text(row, 'line');
+  const body = text(row, 'body');
+  const why = text(row, 'why');
   const pinned = flag(row, 'pinned');
   const lastUsedAtMs = optionalInt(row, 'last_used_ms');
   const activeSinceMs = optionalInt(row, 'active_since_ms');
-  if (!id.ok || type === undefined || title === undefined || line === undefined || pinned === undefined ||
-    lastUsedAtMs === undefined || activeSinceMs === undefined) {
+  if (!id.ok || type === undefined || title === undefined || line === undefined || body === undefined || why === undefined ||
+    pinned === undefined || lastUsedAtMs === undefined || activeSinceMs === undefined) {
     return undefined;
   }
-  return Object.freeze({ id: id.value, type, title, line, pinned, lastUsedAtMs, activeSinceMs });
+  return Object.freeze({ id: id.value, type, title, line, body, why, pinned, lastUsedAtMs, activeSinceMs });
 }
 
-/** The active items, ranked, with the fields of one index line. The caller holds the read transaction. */
+/** The active items, ranked, with the fields of the notes index. The caller holds the read transaction. */
 export function readActiveItems(tx: ReadTx): ShellResult<readonly IndexItem[]> {
   const items: IndexItem[] = [];
-  for (const row of tx.all(`SELECT id, type, title, line, pinned, last_used_ms, active_since_ms FROM items
+  for (const row of tx.all(`SELECT id, type, title, line, body, why, pinned, last_used_ms, active_since_ms FROM items
     WHERE state = 'active'
     ORDER BY pinned DESC, CASE type WHEN 'decision' THEN 0 WHEN 'pitfall' THEN 1 ELSE 2 END,
       coalesce(last_used_ms, active_since_ms, created_ms) DESC, id LIMIT ?`, MAX_ACTIVE)) {

@@ -8,7 +8,8 @@ import type { Store, StoreDeadline, WriteTx } from './db.js';
 import { disableDevflow, restoreDevflow } from './devflow-switch.js';
 import type { SwitchEnv } from './devflow-switch.js';
 import { executableIdentity, locateClaude, resolveLauncher } from './executable.js';
-import { removeIndexFile } from './index-file.js';
+import { refreshIndexFile, removeIndexFile } from './index-file.js';
+import { needsIndexRefresh } from './loader.js';
 import type { ArchivePort } from './ports.js';
 import { withStore } from './purge.js';
 import { callDeadline } from './purge-tx.js';
@@ -19,7 +20,7 @@ import type { StoreIdentity } from './store.js';
 export type EnvMap = Readonly<Record<string, string | undefined>>;
 
 export interface InstallDeps extends SwitchEnv {
-  readonly archive: Pick<ArchivePort, 'guardPath' | 'readAnchorSibling' | 'writeAnchorSibling'>;
+  readonly archive: Pick<ArchivePort, 'guardPath' | 'readAnchorSibling' | 'scanSecrets' | 'writeAnchorSibling'>;
   /** Only the search path is read from it. */
   readonly env: () => EnvMap;
   /** The working folder of `init`. The devflow switch runs for the checkout that holds it. */
@@ -109,6 +110,10 @@ export function install(p: ProjectRef, deps: InstallDeps): ShellResult<InstallOu
   if (!matching) {
     const written = deps.archive.writeAnchorSibling(p, INSTALL_RECORD_NAME, bytes);
     if (!written.ok) return written;
+  }
+  if (needsIndexRefresh(p, deps.archive)) {
+    const refreshed = withStore(p, deps, (opened, deadline) => refreshIndexFile(opened, deps, deadline));
+    if (!refreshed.ok) return refreshed;
   }
   disableDevflow(p, deps.cwd(), deps);
   return ok({ store: store.value, record: matching ? 'unchanged' : 'written' });

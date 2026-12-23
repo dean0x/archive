@@ -22,6 +22,7 @@ import { logCurationError } from './errlog.js';
 import { git as realGit } from './git.js';
 import type { GitPort } from './git.js';
 import { refreshIndexFile } from './index-file.js';
+import { needsIndexRefresh } from './loader.js';
 import type { EnvMap } from './install.js';
 import { archive as realArchive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
@@ -220,9 +221,13 @@ function purgeDepsOf(run: Run): PurgeDeps {
 
 /** The index file follows the store after a commit that changed items. A failed write logs a code and undoes nothing. */
 function refreshIndex(run: Run): void {
-  const { deps } = run;
-  const done = refreshIndexFile(run.store, { archive: deps.archive, ...(deps.nameSuffix === undefined ? {} : { nameSuffix: deps.nameSuffix }) }, run.deadline());
-  if (!done.ok) logCode(run, done.error.code);
+  const { consent, deps } = run;
+  const done = refreshIndexFile(run.store, {
+    archive: deps.archive,
+    ...(deps.nameSuffix === undefined ? {} : { nameSuffix: deps.nameSuffix }),
+    ...(consent === undefined ? {} : { canWrite: consent.isCurrent }),
+  }, run.deadline());
+  if (!done.ok && consent?.isCurrent() !== false) logCode(run, done.error.code);
 }
 
 function positionsOf(run: Run, ids: readonly SessionId[]): ShellResult<ReadonlyMap<SessionId, SessionCursor>> {
@@ -614,6 +619,7 @@ async function work(run: Run): Promise<ShellResult<WorkerOutcome>> {
   }
   if (drained.value.purgedSessions > 0) refreshIndex(run);
   if (!drained.value.complete || drained.value.pending || drained.value.purgeDebt) return ok(idle('draining'));
+  if (drained.value.purgedSessions === 0 && needsIndexRefresh(run.p, run.deps.archive)) refreshIndex(run);
   const snapshot = readSnapshot(store, { deadline: run.deadline() });
   if (!snapshot.ok) return snapshot;
   return claimed(run, snapshot.value, run.deps.now());

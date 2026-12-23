@@ -16,6 +16,7 @@ import { HINT_FILE, INDEX_FILE, MARKER_FILE } from '../src/core/hook-files.js';
 import {
   INSTALL_RECORD_NAME, encodeInstallRecord, isInside, isPhysicalPath, parseInstallRecord, parseVersion, pathDirectories,
 } from '../src/core/install.js';
+import { CONTEXT_FRAME } from '../src/core/render.js';
 import { planPromotion } from '../src/core/promote.js';
 import type { Sha256 } from '../src/core/promote.js';
 import { claimStore, heartbeatClaim } from '../src/shell/claims.js';
@@ -778,6 +779,22 @@ function writeIndexFile(env: Env): void {
 function refusingWrite(name: string): SwitchEnv['archive'] {
   return { ...archive, guardPath: (p, rel, mode) => (mode === 'write' && rel.endsWith(name) ? err('UNTRUSTED_FILE') : archive.guardPath(p, rel, mode)) };
 }
+
+it.each(['absent', 'version 1'])('rebuilds the %s notes index at init', state => {
+  const env = setup();
+  const deps = depsFor(tool().dir);
+  good(install(env.project, deps));
+  addItem(env);
+  if (state === 'version 1') {
+    writeFileSync(indexPathOf(env), JSON.stringify({
+      v: 1, project: env.project.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}lesson: Earlier line`,
+    }), { mode: 0o600 });
+  }
+  good(install(env.project, deps));
+  expect(existsSync(indexPathOf(env)) && JSON.parse(readFileSync(indexPathOf(env), 'utf8'))).toMatchObject({
+    v: 2, items: [expect.objectContaining({ body: expect.any(String) })],
+  });
+});
 
 describe('uninstall and the index file', () => {
   // TP-95

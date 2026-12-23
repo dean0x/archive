@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { NAMES, err, ok } from '@internal/contract';
@@ -6,6 +6,7 @@ import type { ErrorCode, FeedbackInput, SessionId } from '@internal/contract';
 import { describe, expect, it, vi } from 'vitest';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js';
 import { INDEX_FILE } from '../src/core/hook-files.js';
+import { CONTEXT_FRAME } from '../src/core/render.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemId } from '../src/core/schema.js';
 import { claimStore } from '../src/shell/claims.js';
@@ -29,6 +30,20 @@ import type { Behaviour, Rig } from './fixtures/worker-rig.js';
 useHomeTrap();
 
 const STAMP_WINDOW = 31 * MINUTE;
+
+it.each(['absent', 'version 1'])('rebuilds the %s notes index without a model call', async state => {
+  const rig = createRig();
+  storeWrites(rig, { items: [put('window', 'lesson', 'Open the window.')] });
+  const path = join(rig.project.curationDir, INDEX_FILE);
+  if (state === 'version 1') {
+    writeFileSync(path, JSON.stringify({
+      v: 1, project: rig.project.project.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}lesson: Earlier line`,
+    }), { mode: 0o600 });
+  }
+  await rig.go();
+  expect(rig.requests).toHaveLength(0);
+  expect(existsSync(path) && JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ v: 2, items: [{ title: 'Title window' }] });
+});
 
 function rows(rig: Rig, text: string, ...params: Array<string | number>): Array<Record<string, unknown>> {
   return rig.raw(db => db.prepare(text).all(...params));

@@ -1,6 +1,7 @@
 import { err, ok } from '@internal/contract';
 import type { HookPayload, HookSource, ProjectRef, Result } from '@internal/contract';
-import { INDEX_FILE, INDEX_MAX_BYTES, parseIndexFile } from '../core/hook-files.js';
+import { INDEX_FILE, INDEX_MAX_BYTES, INDEX_VERSION, parseIndexFile } from '../core/hook-files.js';
+import type { IndexFile } from '../core/hook-files.js';
 import { readGuarded } from './guarded-file.js';
 import type { FileGuard } from './guarded-file.js';
 
@@ -27,11 +28,22 @@ export function isLoadSource(payload: HookPayload): boolean {
  * store, so a stale file is kept out by the writers that remove it, and a file with an unusable generation is refused.
  * A refusal is a code and never text of the file.
  */
-export function loadIndexText(p: ProjectRef, guard: FileGuard): Result<string | undefined> {
+export function loadIndexFile(p: ProjectRef, guard: FileGuard): Result<IndexFile | undefined> {
   const read = readGuarded(p, INDEX_FILE, INDEX_MAX_BYTES, guard);
   if (!read.ok) return read;
   if (read.value === undefined) return ok(undefined);
   const parsed = parseIndexFile(read.value.bytes);
   if (!parsed.ok) return parsed;
-  return parsed.value.project === p.projectId ? ok(parsed.value.text) : err('UNTRUSTED_FILE');
+  return parsed.value.project === p.projectId ? parsed : err('UNTRUSTED_FILE');
+}
+
+export function loadIndexText(p: ProjectRef, guard: FileGuard): Result<string | undefined> {
+  const file = loadIndexFile(p, guard);
+  return file.ok ? ok(file.value?.text) : file;
+}
+
+/** Only a writer may replace a missing index or a valid index of the earlier format. */
+export function needsIndexRefresh(p: ProjectRef, guard: FileGuard): boolean {
+  const file = loadIndexFile(p, guard);
+  return file.ok && file.value?.v !== INDEX_VERSION;
 }

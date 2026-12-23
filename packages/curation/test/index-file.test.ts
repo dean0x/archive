@@ -18,7 +18,7 @@ import type { IndexFileDeps } from '../src/shell/index-file.js';
 import { archive } from '../src/shell/ports.js';
 import { claimStart, forgetPending, readHint, removeMarker, writeMarker } from '../src/shell/spawn-hint.js';
 import { PROJECT_ID } from '../../../tests/helpers/archive-project.js';
-import { closeAll, commitItems, good, openFixtureStore, put, rawDb, sessionId, T0 } from './fixtures/curation-store.js';
+import { closeAll, commitItems, good, itemId, openFixtureStore, put, rawDb, sessionId, T0 } from './fixtures/curation-store.js';
 import type { StoreEnv } from './fixtures/curation-store.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import { hookFs } from './fixtures/fs-spy.js';
@@ -83,9 +83,11 @@ function indexJson(over: Record<string, unknown> = {}): Uint8Array {
 describe('the file formats of the hook path', () => {
   // TP-33
   it('encodes an index file that parses back to the same project, generation, revision and text', () => {
-    const bytes = good(encodeIndexFile({ project: PROJECT_ID as never, generation: 2, revision: 9, text: TEXT }));
-    expect(good(parseIndexFile(bytes))).toEqual({ project: PROJECT_ID, generation: 2, revision: 9, text: TEXT });
-    expect(JSON.parse(new TextDecoder().decode(bytes))).toEqual({ v: 1, project: PROJECT_ID, generation: 2, revision: 9, text: TEXT });
+    const items = [{ id: itemId('line'), title: 'Line title', body: 'Line body', why: 'Line reason' }];
+    const base = { project: PROJECT_ID as never, generation: 2, revision: 9, text: TEXT };
+    const bytes = good(encodeIndexFile({ ...base, items }));
+    expect(good(parseIndexFile(bytes))).toEqual({ ...base, v: 2, items: [{ ...items[0], type: 'lesson', line: 'Line one' }] });
+    expect(JSON.parse(new TextDecoder().decode(bytes))).toEqual({ ...base, v: 2, items });
   });
 
   // TP-37
@@ -119,7 +121,9 @@ describe('the file formats of the hook path', () => {
   it('accepts an index of 30 lines and the full context cap, and refuses to encode one over the cap', () => {
     const lines = Array.from({ length: 30 }, () => `lesson: ${'a'.repeat(100)}`).join('\n');
     expect(parseIndexFile(indexJson({ text: `${CONTEXT_FRAME}${lines}` })).ok).toBe(true);
-    const over = encodeIndexFile({ project: PROJECT_ID as never, generation: 1, revision: 1, text: `${TEXT}${'x'.repeat(MAX_CONTEXT_CHARS)}` });
+    const over = encodeIndexFile({
+      project: PROJECT_ID as never, generation: 1, revision: 1, text: `${TEXT}${'x'.repeat(MAX_CONTEXT_CHARS)}`, items: [],
+    });
     expect(over).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
   });
 
@@ -247,9 +251,10 @@ describe('the index file writer', () => {
     expect(good(refreshIndexFile(env.store, depsOf(), limit))).toBe('written');
 
     const file = good(parseIndexFile(readFileSync(pathIn(env, INDEX_FILE))));
-    expect(file).toEqual({
-      project: PROJECT_ID, generation: 1, revision,
+    expect(file).toMatchObject({
+      v: 2, project: PROJECT_ID, generation: 1, revision,
       text: `${CONTEXT_FRAME}decision: Keep the loader free of the store\nlesson: Run the check before a commit`,
+      items: [{ id: itemId('beta'), body: 'Body beta' }, { id: itemId('alpha'), body: 'Body alpha' }],
     });
     expect(modeOf(pathIn(env, INDEX_FILE))).toBe(0o600);
     expect(folderNames(env)).toEqual([INDEX_FILE]);
@@ -311,6 +316,20 @@ describe('the index file writer', () => {
     const text = good(parseIndexFile(readFileSync(pathIn(env, INDEX_FILE)))).text;
     expect(text).toContain('Keep this note');
     expect(text).not.toContain('zzsecret');
+  });
+
+  it('does not replace the index when consent ends during rendering', () => {
+    const env = setup();
+    seed(env);
+    good(refreshIndexFile(env.store, depsOf(), limit));
+    const path = pathIn(env, INDEX_FILE);
+    const before = readFileSync(path);
+    commitItems(env, [put('delta', 'lesson', 'A newer note')]);
+    let current = true;
+    const scanning = { ...archive, scanSecrets: () => { current = false; return ok({ hits: [] }); } };
+    const deps = { archive: scanning, canWrite: () => current };
+    good(refreshIndexFile(env.store, deps, limit));
+    expect(readFileSync(path).equals(before)).toBe(true);
   });
 
   it('removes the old file when the new one cannot be written, so that no stale index stays', () => {

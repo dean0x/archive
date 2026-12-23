@@ -10,7 +10,7 @@ import { createCurationHandlers } from '../../src/shell/hooks.js';
 import type { HookArchive, HookDeps, LaunchRequest } from '../../src/shell/hooks.js';
 import { archive } from '../../src/shell/ports.js';
 import { fixtureState, writeFixtureState } from '../../../../tests/helpers/record-fixture.js';
-import { sessionId } from './curation-store.js';
+import { itemId, sessionId } from './curation-store.js';
 import { createTestProject } from './env.js';
 import type { TestProject } from './env.js';
 
@@ -35,7 +35,8 @@ export function writeInstallRecord(project: TestProject): void {
 
 /** The index file as a writer makes it. */
 export function writeIndex(project: TestProject, text = INDEX_TEXT, over: Partial<Parameters<typeof encodeIndexFile>[0]> = {}): void {
-  const bytes = encodeIndexFile({ project: project.project.projectId, generation: 1, revision: 1, text, ...over });
+  const items = [{ id: itemId('line'), title: 'Line title', body: 'Line body', why: 'Line reason' }];
+  const bytes = encodeIndexFile({ project: project.project.projectId, generation: 1, revision: 1, text, items, ...over });
   if (!bytes.ok) throw new Error(bytes.error.code);
   const written = writeGuarded(project.project, 'index.json', bytes.value, { archive });
   if (!written.ok) throw new Error(written.error.code);
