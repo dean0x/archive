@@ -7,6 +7,7 @@ import { hookArchive } from './shell/hook-archive.js';
 import { createCurationHandlers } from './shell/hooks.js';
 import { createLauncher } from './shell/launch.js';
 import type { Lifecycle } from './shell/lifecycle.js';
+import type { NotesContext } from './shell/notes.js';
 
 export { parseCuratorModel } from './core/model.js';
 export type { CuratorModel } from './core/model.js';
@@ -86,6 +87,16 @@ export const doctor: Doctor = async p => {
 export async function runCurationCommand(argv: readonly string[], context: CliContext): Promise<CliResult> {
   const { runCommand } = await quietImport(() => import('./shell/cli.js'));
   return runCommand(argv, context);
+}
+
+/** Read notes without the lifecycle or the store. */
+export async function runNotesCommand(argv: readonly string[], context: NotesContext): Promise<Result<string>> {
+  try {
+    const { runNotes } = await import('./shell/notes.js');
+    return runNotes(argv, context);
+  } catch {
+    return err('INTERNAL');
+  }
 }
 
 /** The internal worker command: a detached process with no terminal. It prints nothing. */

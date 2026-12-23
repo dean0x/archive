@@ -184,7 +184,7 @@ function importEdges(source: string): ImportEdge[] {
 // feedback writer and the secret scan load at their first call (`appendFeedback`, `loadSecretScan`). The curation
 // lifecycle, its commands and its worker load the same way. The name of a chunk does not make it lazy: a static import
 // of such a chunk loads it with its importer, so the walk follows that edge.
-const LAZY_CHUNK = /(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine|mcp|server|maintenance|feedback|public-scan|lifecycle|cli)-[A-Z0-9]{8}\.js$/u;
+const LAZY_CHUNK = /(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine|mcp|server|maintenance|feedback|public-scan|lifecycle|cli|notes)-[A-Z0-9]{8}\.js$/u;
 const isLazyEdge = (edge: ImportEdge): boolean => edge.dynamic && LAZY_CHUNK.test(edge.id);
 
 /** Walk the chunks that a hook loads, from the entry, at most `limit` chunks. `read` gives the text of a chunk. */
@@ -260,11 +260,11 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
   expect(pending).toEqual([]);
   expect([...visited]).toEqual(expect.arrayContaining([expect.stringMatching(/\/hook-[^/]+\.js$/u)]));
   expect(forbidden).toEqual([]);
-  // The fourteen dynamic edges exist, each target is in the build, and no walk went into any of them. The two `./worker`
+  // Each dynamic target is in the build, and the walk did not enter it. The two `./worker`
   // edges are the runner worker of the archive and the curation worker.
   expect(skipped.map(id => id.replace(/-[A-Z0-9]{8}\.js$/u, '')).sort()).toEqual([
     './capture-worker', './cli', './doctor', './engine', './feedback', './lifecycle', './maintenance', './mcp',
-    './public-scan', './recall', './server', './service', './worker', './worker',
+    './notes', './public-scan', './recall', './server', './service', './worker', './worker',
   ]);
   const built = readdirSync(dist);
   for (const id of skipped) {

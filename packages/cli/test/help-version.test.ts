@@ -13,7 +13,7 @@ const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
 const hint = `Run "${CLI_COMMAND_NAME} --help" to see the commands.\n`;
 const unknown = `BAD_INPUT: ${ERROR_MESSAGES.BAD_INPUT}\n${hint}`;
-const COMMANDS = [...LIFECYCLE_COMMANDS, 'recall search', 'recall show', 'curation', 'mcp'];
+const COMMANDS = [...LIFECYCLE_COMMANDS, 'recall search', 'recall show', 'notes', 'curation', 'mcp'];
 
 // A folder with no project: the help, the version and a refusal must not need one, and must not write one.
 let cwd: string;
@@ -69,7 +69,7 @@ it('never prints the text of an unknown argument', () => {
   expect(run.stderr).not.toContain(word);
 });
 
-const PUBLIC = [...LIFECYCLE_COMMANDS, 'recall', 'curation', 'mcp'];
+const PUBLIC = [...LIFECYCLE_COMMANDS, 'recall', 'notes', 'curation', 'mcp'];
 const usageOf = (command: string) => `Usage: ${CLI_COMMAND_NAME} ${command}`;
 
 it.each(PUBLIC.flatMap(command => [[command, '--help'], [command, '-h']]))('%s %s prints the help of the command and exits zero', (command, flag) => {

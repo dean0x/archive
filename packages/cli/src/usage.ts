@@ -18,6 +18,8 @@ export const USAGE_LINES: readonly string[] = Object.freeze([
   '        [--limit N] [--since DATE] [--until DATE] [--kind KIND]...',
   '  recall show <citation>    Show one event of a session.',
   '        [--context N]',
+  '  notes [words...]          Search active lessons and old devflow notes.',
+  '        --full <id>...      Show full entries by id.',
   '  forget <session id>...    Forget 1 to 1,000 sessions.',
   '  forget --match <regex>    List the stored sessions and items that match.',
   '  redact --rerun            Apply the current redaction rules again.',
@@ -79,6 +81,11 @@ const COMMAND_HELP = Object.freeze({
     '',
     'DATE is YYYY-MM-DD or a UTC time such as 2026-12-18T10:00:00Z.',
     `KIND is one of: ${EVENT_KINDS.join(', ')}.`,
+  ]),
+  notes: commandHelp(['notes [words...]', 'notes --full <id> [<id>...]'], [
+    'Search active lessons and old devflow notes. Omit words to list all notes.',
+    'Use --full to show up to eight entries by id.',
+    'This command only reads files.',
   ]),
   forget: commandHelp(['forget <session id>...', 'forget --match <regex>'], [
     'Forget 1 to 1,000 sessions. A later capture of a forgotten session writes nothing.',

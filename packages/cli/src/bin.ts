@@ -61,6 +61,14 @@ if (help !== undefined) {
     process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
     process.exitCode = 1;
   }
+} else if (command === 'notes') {
+  const { runNotesCommand } = await import('@dean0x/curation');
+  const result = await runNotesCommand(process.argv.slice(3), { cwd: process.cwd(), env: process.env });
+  if (result.ok) process.stdout.write(result.value);
+  else {
+    process.stderr.write(`${result.error.code}: ${result.error.message}\n`);
+    process.exitCode = 1;
+  }
 } else if (command === 'mcp') {
   // Claude Code starts the server and talks to it over stdin and stdout. Its module loads here, so a hook process never
   // loads the MCP code. A refusal goes to stderr only: stdout carries protocol messages and nothing else.
