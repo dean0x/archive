@@ -6,15 +6,17 @@ import { readUserFile, statPath } from '../fsx.js';
 import { PROJECT_PATH, archivePath, checkAdoptable, guardPath, readAnchorId, readProjectId, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
 import { checkLegacyGitStore, resolveInstallProject } from '../project.js';
+import { ensureSettingsIgnored } from './exclude.js';
 import { probeFts5 } from './fts5.js';
 import { readSettings } from './settings-file.js';
 
 const FILE_BYTES = 4 * 1024 * 1024;
 
-/** The root and store that passed the read-only preflight. */
+/** The root and store that passed preflight. */
 export interface InitPlan {
   readonly root: string;
   readonly storeDir: string;
+  readonly commonDir: string | null;
 }
 
 export interface PreflightOptions {
@@ -63,7 +65,7 @@ export function checkInstallStore(location: ProjectLocation): Result<void> {
 }
 
 /**
- * The read-only first step of `init` (contract 9.1). It changes no file. The first failure stops with its code, in
+ * The preflight of `init` (contract 9.1). Check the store before Git excludes the local settings. Fail in
  * this order: ROOT_REFUSED, NOT_A_PROJECT, FTS5_MISSING, SETTINGS_UNTRUSTED, SETTINGS_UNPARSABLE, UNTRUSTED_FILE,
  * TRACKED_FILES.
  */
@@ -87,5 +89,7 @@ export function preflightInit(cwd: string, options: PreflightOptions = {}): Resu
   const settings = readSettings(location.root);
   if (!settings.ok) return settings;
   const store = checkInstallStore(location);
-  return store.ok ? ok({ root: location.root, storeDir: location.storeDir }) : store;
+  if (!store.ok) return store;
+  const ignored = ensureSettingsIgnored(location);
+  return ignored.ok ? ok(location) : ignored;
 }

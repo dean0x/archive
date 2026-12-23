@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
@@ -117,6 +117,49 @@ it('adopts an existing non-git data folder only when every file passes the guard
   rmSync(join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.state));
   symlinkSync(join(root, NAMES.dataDir, NAMES.project), join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.state));
   expect(preflightInit(root, { probe: probeOk })).toEqual(err('UNTRUSTED_FILE'));
+});
+
+const localSettings = join(NAMES.claudeDir, NAMES.settingsLocal);
+const excludePath = (root: string) => join(root, NAMES.gitDir, 'info', 'exclude');
+
+it.each([false, true])('adds the local exclude once and keeps its prior bytes (existing file: %s)', existing => {
+  const root = fresh(true);
+  const path = excludePath(root);
+  const prior = Buffer.from([0x23, 0x20, 0xff]);
+  if (existing) {
+    mkdirSync(join(root, NAMES.gitDir, 'info'), { recursive: true });
+    writeFileSync(path, prior);
+  } else {
+    rmSync(join(root, NAMES.gitDir, 'info'), { recursive: true, force: true });
+  }
+  settings(root, '{"autoMemoryEnabled":true}');
+  expect(preflightInit(root, { probe: probeOk }).ok).toBe(true);
+  expect(runGit(root, ['check-ignore', '--', localSettings]).trim()).toBe(localSettings);
+  const expected = Buffer.concat([existing ? Buffer.concat([prior, Buffer.from('\n')]) : Buffer.alloc(0), Buffer.from(`/${localSettings}\n`)]);
+  expect(readFileSync(path).equals(expected)).toBe(true);
+  expect(preflightInit(root, { probe: probeOk }).ok).toBe(true);
+  expect(readFileSync(path).equals(expected)).toBe(true);
+});
+
+it.each(['negated', 'file link', 'folder link'])('changes nothing when the local exclude is %s', kind => {
+  const root = fresh(true);
+  const info = join(root, NAMES.gitDir, 'info');
+  const path = excludePath(root);
+  settings(root, '{"autoMemoryEnabled":true,"autoDreamEnabled":false}');
+  rmSync(info, { recursive: true, force: true });
+  if (kind === 'negated') {
+    writeFileSync(join(root, NAMES.ignoreFile), `!/${localSettings}\n`);
+  } else if (kind === 'file link') {
+    mkdirSync(info);
+    writeFileSync(join(root, 'outside'), '# keep');
+    symlinkSync(join(root, 'outside'), path);
+  } else {
+    mkdirSync(join(root, 'outside'));
+    symlinkSync(join(root, 'outside'), info);
+  }
+  const before = snapshot(root);
+  expect(preflightInit(root, { probe: probeOk })).toEqual(err('SETTINGS_UNTRUSTED'));
+  expect(snapshot(root)).toEqual(before);
 });
 
 it('finds the project root from a subfolder', () => {

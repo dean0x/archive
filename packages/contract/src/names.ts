@@ -44,6 +44,8 @@ export const NAMES = Object.freeze({
   workerPid: 'worker.pid',
   errorLog: 'errors.log',
   gitDir: '.git',
+  gitInfoDir: 'info',
+  gitExclude: 'exclude',
   gitWorktreesDir: 'worktrees',
   claudeDir: '.claude',
   claudeProjectsDir: 'projects',
