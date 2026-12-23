@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, lstatSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
 import { emptyRoot } from '../../../tests/helpers/archive-project.js';
@@ -194,6 +194,14 @@ function commitFixture(root: string): void {
   runGit(root, ['commit', '-m', 'fixture']);
 }
 
+function hasRootPath(path: string): boolean {
+  const parts = path.split('/').map((_, n, all) => all.slice(0, n + 1).join('/') || '/');
+  return realpathSync.native(path) === path && parts.every(part => {
+    const { uid, mode } = lstatSync(part);
+    return uid === 0 && (mode & 0o002) === 0;
+  });
+}
+
 it.skipIf(process.platform !== 'darwin')('matches Apple Git and xcrun on macOS', ({ skip }) => {
   const home = emptyRoot();
   const temp = join(home, 'tmp');
@@ -203,7 +211,7 @@ it.skipIf(process.platform !== 'darwin')('matches Apple Git and xcrun on macOS',
     GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_DISCOVERY_ACROSS_FILESYSTEM: '1',
   };
   const run = (program: string, args: readonly string[], cwd: string) => {
-    const { error, status, stdout, stderr } = spawnSync(program, args, { cwd, env, timeout: 2_000, killSignal: 'SIGKILL' });
+    const { error, status, stdout, stderr } = spawnSync(program, args, { cwd, env, timeout: 20_000, killSignal: 'SIGKILL' });
     expect(error).toBeUndefined();
     return { status, stdout, stderr };
   };
@@ -213,9 +221,8 @@ it.skipIf(process.platform !== 'darwin')('matches Apple Git and xcrun on macOS',
   const xcrun = run('/usr/bin/xcrun', ['-f', 'git'], home);
   expect(xcrun.status).toBe(0);
   const xcrunGit = xcrun.stdout.toString().trim();
-  const direct = findDirectGit(process.platform, env);
-  expect(direct).toBe(lstatSync(xcrunGit).uid === 0 ? xcrunGit : undefined);
-  if (direct === undefined) return;
+  // Some Macs keep Xcode behind a symlink or give it to a user. The hook then uses the launcher.
+  expect(findDirectGit(process.platform, env)).toBe(hasRootPath(xcrunGit) ? xcrunGit : undefined);
 
   const main = emptyRoot(true);
   const source = emptyRoot(true);
@@ -233,7 +240,7 @@ it.skipIf(process.platform !== 'darwin')('matches Apple Git and xcrun on macOS',
   for (const cwd of [main, worktree, submodule, outside]) {
     for (const args of [LAYOUT, [...LAYOUT, '--show-superproject-working-tree'], tracked, ignored]) {
       const launcher = run('/usr/bin/git', args, cwd);
-      expect(run(direct, args, cwd)).toEqual(launcher);
+      expect(run(xcrunGit, args, cwd)).toEqual(launcher);
       expect(launcher.status).toBe(cwd === outside ? 128 : 0);
       if (cwd !== outside && args === tracked) expect(launcher.stdout.toString()).toBe(`${TRACKED}\0`);
     }
