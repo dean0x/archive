@@ -880,7 +880,7 @@ describe('the stdout cap', () => {
       const r = rig({ mode: 'oversize' });
       const scanSecrets = vi.fn(archive.scanSecrets);
       const start = performance.now();
-      const result = await finish(r, { archive: { readAnchorSibling: archive.readAnchorSibling, scanSecrets } });
+      const result = await finish(r, { archive: { ...archive, scanSecrets } });
       const wallMs = performance.now() - start;
 
       expect(codeOf(result)).toBe('CURATION_LIMIT');

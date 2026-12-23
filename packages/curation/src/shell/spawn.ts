@@ -5,7 +5,9 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { MAX_INPUT_CHARS, MAX_STDOUT_BYTES, SYSTEM_PROMPT, parseCuratorOutput } from '../core/curator-io.js';
 import type { PackedBatch } from '../core/curator-io.js';
-import { unwrapEnvelope } from '../core/envelope.js';
+import { UNKNOWN_USAGE, readEnvelope } from '../core/envelope.js';
+import type { TokenUsage } from '../core/envelope.js';
+import { logCuratorCall } from './errlog.js';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { MIN_CLAUDE_VERSION, isInside, parseVersion, versionAtLeast } from '../core/install.js';
@@ -25,7 +27,7 @@ import type { ArchivePort } from './ports.js';
 // The one place that starts the `claude` command: the version probe and the model call. Every start passes the
 // trusted-record check first, uses only the path of the validated record, and gets an environment of named
 // variables. The model child runs with no tool, no hook and no project setting, in a new private folder outside the
-// project. This module never logs and never returns stdout or stderr.
+// project. The call log holds only the start time, token counts and result code.
 
 /** The model call stops after this long: a termination signal first, then a forced stop after the grace time. */
 export const CHILD_TIMEOUT_MS = 180_000;
@@ -143,7 +145,7 @@ export interface CuratorLimits {
 }
 
 export interface CuratorDeps {
-  readonly archive: Pick<ArchivePort, 'readAnchorSibling' | 'scanSecrets'>;
+  readonly archive: Pick<ArchivePort, 'readAnchorSibling' | 'scanSecrets' | 'guardPath'>;
   /** The environment of the call. The default is `process.env`. `TMPDIR` is the temp root of the working folder, `/tmp` when unset. */
   readonly env?: () => EnvMap;
   readonly version?: VersionRunner;
@@ -158,6 +160,8 @@ export interface CuratorDeps {
 export interface CuratorRequest {
   readonly p: ProjectRef;
   readonly checkLaunch: () => ShellResult<void>;
+  /** Check the grant again just before the call log write. */
+  readonly canRecord?: () => boolean;
   readonly batch: Pick<PackedBatch, 'mode' | 'stdin' | 'batch' | 'sentItemIds'>;
 }
 
@@ -353,22 +357,29 @@ function decode(stdout: Buffer): ShellResult<string> {
   }
 }
 
-function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Resolved): ShellResult<readonly CuratorDelta[]> {
-  if (done.kind === 'unconfirmed') return err('IO_ERROR');
-  const { stdout, reason } = watched.output();
+type Reply = ShellResult<readonly CuratorDelta[]>;
+
+function stoppedReply(reason: StopReason | undefined): Reply | undefined {
   switch (reason) {
     case 'stopped': return curationErr('CURATION_STALE');
     case 'timeout': return curationErr('CURATION_TIMEOUT');
     case 'oversize': return curationErr('CURATION_LIMIT');
-    case undefined: break;
+    case undefined: return undefined;
     default: return reason satisfies never;
   }
+}
+
+function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Resolved): { reply: Reply; usage: TokenUsage } {
+  if (done.kind === 'unconfirmed') return { reply: err('IO_ERROR'), usage: UNKNOWN_USAGE };
+  const { stdout, reason } = watched.output();
+  const stopped = stoppedReply(reason);
   const text = decode(stdout);
-  if (!text.ok) return text;
-  const unwrapped = unwrapEnvelope(text.value, done.code);
-  if (!unwrapped.ok) return unwrapped;
+  if (!text.ok) return { reply: stopped ?? text, usage: UNKNOWN_USAGE };
+  const { result, usage } = readEnvelope(text.value, done.code);
+  if (stopped !== undefined) return { reply: stopped, usage };
+  if (!result.ok) return { reply: result, usage };
   const { mode, batch, sentItemIds } = request.batch;
-  return parseCuratorOutput(unwrapped.value, { mode, batch, sentItemIds, scanSecrets: deps.archive.scanSecrets });
+  return { reply: parseCuratorOutput(result.value, { mode, batch, sentItemIds, scanSecrets: deps.archive.scanSecrets }), usage };
 }
 
 /**
@@ -383,10 +394,15 @@ export function runCurator(request: CuratorRequest, deps: CuratorDeps): CuratorR
   const started = start(request, resolved);
   if (!started.ok) return { result: Promise.resolve(started), stop: () => Promise.resolve(ok(undefined)) };
   const { child, folder } = started.value;
+  let at: string | undefined;
+  child.on('spawn', () => { at = new Date().toISOString(); });
   const watched = watch(child, request.batch.stdin, resolved);
   const result = watched.exit.then(done => {
-    const reply = replyOf(done, watched, request, resolved);
+    const { reply, usage } = replyOf(done, watched, request, resolved);
     const removed = removeWorkFolder(folder.path, folder.identity);
+    if (at !== undefined && request.canRecord?.() !== false) {
+      logCuratorCall(request.p, { at, ...usage, code: reply.ok ? 'ok' : reply.error.code }, resolved.archive);
+    }
     return reply.ok && !removed.ok ? removed : reply;
   });
   return { result, stop: watched.stop };

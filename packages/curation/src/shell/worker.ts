@@ -336,6 +336,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   const child = deps.curator({
     p: run.p, batch: job.batch,
     checkLaunch: () => run.consent?.isCurrent() === false ? err('NOT_ACTIVE') : ok(undefined),
+    canRecord: () => run.consent?.isCurrent() !== false,
   });
   control.track(child);
   const unwatch = control.watch(() => purgePending(run));

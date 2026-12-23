@@ -1189,7 +1189,9 @@ describe('doctor', () => {
   it('TP-136 reports a healthy install in fixed fields', () => {
     const { env, claude } = installedProject();
 
-    expect(reportOf(env, doctorDeps(claude.dir))).toEqual({
+    const version = () => ok('2.1.300');
+    expect(reportOf(env, doctorDeps(claude.dir, { version }))).toEqual({
+      setup: 'ok', callLogCheck: 'ok', curator: 'ok', days: [],
       anchor: 'present',
       guards: { project: 'ok', curationFolder: 'ok', database: 'ok', journal: 'ok', claudeFolder: 'ok' },
       store: { state: 'open', check: 'ok' },
@@ -1198,7 +1200,7 @@ describe('doctor', () => {
       parkedBatches: 0,
       strayFiles: 0,
       strayRecursionGuard: false,
-      executable: { check: 'ok', version: '2.1.7', versionCheck: 'ok' },
+      executable: { check: 'ok', version: '2.1.300', versionCheck: 'ok' },
       devflowSwitch: { state: 'no-devflow', refusal: null, manual: null, undoRows: 0 },
       promotions: { check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS },
     });
@@ -1211,7 +1213,9 @@ describe('doctor', () => {
     const found = reportOf(env, doctorDeps(claude.dir));
 
     expect(JSON.parse(JSON.stringify(found))).toEqual(found);
-    const allowed = new Set<string>([...ERROR_CODES, 'ok', 'present', 'open', 'absent', 'refused', 'skipped', 'unavailable', MANUAL_DISABLE]);
+    const allowed = new Set<string>([
+      ...ERROR_CODES, 'CURATION_VERSION', 'ok', 'present', 'open', 'absent', 'refused', 'skipped', 'unavailable', MANUAL_DISABLE,
+    ]);
     for (const text of stringsOf(found)) {
       expect(allowed.has(text) || /^[a-z-]{1,16}$/u.test(text) || /^[0-9.]{1,16}$/u.test(text), text).toBe(true);
     }

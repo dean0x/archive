@@ -44,6 +44,7 @@ export const NAMES = Object.freeze({
   stagingSuffix: '.tmp',
   workerPid: 'worker.pid',
   errorLog: 'errors.log',
+  curatorCallLog: 'calls.log',
   gitDir: '.git',
   gitInfoDir: 'info',
   gitExclude: 'exclude',

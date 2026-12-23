@@ -27,6 +27,7 @@ export interface PurgeFilesDeps extends SwitchEnv {
 /** The store files that curation writes in its folder, in the order that the purge removes them: the journal goes before the database. */
 const STORE_FILES: readonly string[] = [
   `${STORE_FILE}${NAMES.journalSuffix}`, STORE_FILE, NAMES.errorLog, `${NAMES.errorLog}.1`,
+  NAMES.curatorCallLog, `${NAMES.curatorCallLog}.1`,
 ];
 
 /** True for a file that curation wrote: a store file, a file of the hook path, or a temporary file that a crash left. */

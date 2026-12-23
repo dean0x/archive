@@ -3,7 +3,9 @@ import { NAMES, ok } from '@internal/contract';
 import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
 import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { INSTALL_RECORD_NAME, parseVersion } from '../core/install.js';
+import { INSTALL_RECORD_NAME, MIN_CLAUDE_VERSION, parseVersion, versionAtLeast } from '../core/install.js';
+import { readCuratorCalls } from './errlog.js';
+import type { CallSummary } from './errlog.js';
 import type { ConflictReason } from '../core/promote.js';
 import { STORE_DIR, STORE_FILE, withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline } from './db.js';
@@ -35,7 +37,9 @@ export type SwitchState = 'no-devflow' | 'decided' | 'ready' | 'refused' | 'unav
  * What doctor reports. Every field is a number, a flag, a fixed word, a contract error code or a version number:
  * the report holds no path, no item text and no message, so the cli can print it as JSON.
  */
-export interface DoctorReport {
+export interface DoctorReport extends CallSummary {
+  readonly setup: Check | 'CURATION_STORE_MISSING' | 'CURATION_VERSION';
+  readonly callLogCheck: Check;
   /** `NO_ANCHOR`: the project has no git anchor. Curation stays inactive there: install, the hooks and the worker do nothing. */
   readonly anchor: 'present' | 'NO_ANCHOR';
   readonly guards: Readonly<Record<'project' | 'curationFolder' | 'database' | 'journal' | 'claudeFolder', Check>>;
@@ -133,6 +137,13 @@ function executableOf(p: ProjectRef, deps: DoctorDeps): DoctorReport['executable
     : { check: 'ok', version, versionCheck: 'ok' };
 }
 
+function setupOf(store: ShellResult<StoreFacts>, executable: DoctorReport['executable']): DoctorReport['setup'] {
+  if (!store.ok) return store.error.code === 'NOT_FOUND' ? 'CURATION_STORE_MISSING' : checkOf(store);
+  if (executable.check !== 'ok') return executable.check;
+  if (executable.versionCheck !== 'ok' && executable.versionCheck !== 'skipped') return executable.versionCheck;
+  return executable.version !== null && versionAtLeast(executable.version, MIN_CLAUDE_VERSION) ? 'ok' : 'CURATION_VERSION';
+}
+
 /**
  * The doctor of curation. It reads and reports; it writes no file and no store row, and it writes no hook
  * setting. The call always returns a report: a check that fails is a code in the report. The version probe runs
@@ -151,8 +162,15 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
   const opened = withStore(p, deps, (store, deadline) => readFacts(store, p, deps, deadline), 'read');
   const facts = opened.ok ? opened.value : undefined;
   const stray = strayEntries(p, deps.archive);
+  const executable = executableOf(p, deps);
+  const noAnchor = !anchor.ok && anchor.error.code === 'NO_ANCHOR';
+  const calls = readCuratorCalls(p, deps.archive);
   return ok(Object.freeze({
-    anchor: !anchor.ok && anchor.error.code === 'NO_ANCHOR' ? 'NO_ANCHOR' : 'present',
+    setup: noAnchor ? 'ok' : setupOf(opened, executable),
+    callLogCheck: checkOf(calls),
+    curator: calls.ok ? calls.value.curator : 'ok',
+    days: calls.ok ? calls.value.days : [],
+    anchor: noAnchor ? 'NO_ANCHOR' : 'present',
     guards: Object.freeze(guards),
     store: {
       state: opened.ok ? 'open' : opened.error.code === 'NOT_FOUND' ? 'absent' : 'refused',
@@ -163,7 +181,7 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
     parkedBatches: facts?.parkedBatches ?? 0,
     strayFiles: stray.ok ? stray.value : 0,
     strayRecursionGuard: deps.env()[NAMES.internalEnv] !== undefined,
-    executable: executableOf(p, deps),
+    executable,
     devflowSwitch: switchOf(p, deps, facts?.undoRows ?? 0),
     promotions: facts?.promotions ?? { check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS },
   } satisfies DoctorReport));

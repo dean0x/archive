@@ -1,6 +1,7 @@
+import { accessSync, constants, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { HOOK_EVENTS, NAMES, ok, parseIndexName } from '@internal/contract';
-import type { HookEvent, ProjectRef, Result } from '@internal/contract';
+import type { ErrorCode, HookEvent, ProjectRef, Result } from '@internal/contract';
 import { acceptedSourceFolders } from '../capture/backfill.js';
 import { CATCHUP_SESSIONS, knownSessions } from '../capture/catchup.js';
 import { workerPidState } from '../capture/pid.js';
@@ -16,11 +17,12 @@ import { recheckProject } from '../project.js';
 import { readState } from '../store/state.js';
 import { readSource } from '../store/sources.js';
 import { probeFts5 } from './fts5.js';
-import { hookCommand, isNearMatch, resolveHookParts } from './hook-command.js';
+import { hookCommand, insideRoot, isNearMatch, resolveHookParts, storedHookParts } from './hook-command.js';
+import { ownedHooks } from './install.js';
 import { mcpState } from './mcp-register.js';
 import type { McpState } from './mcp-register.js';
 import { checkRemovalFolders } from './purge.js';
-import { listHookCommands, readSettingsFile } from './settings-file.js';
+import { listHookCommands, readSettings, readSettingsFile } from './settings-file.js';
 import { listTempFolders } from './temp-folders.js';
 
 const MAX_ENTRIES = 100_000;
@@ -55,6 +57,7 @@ const counted = (bytes: number, complete: boolean): ByteCount => ({ kind: comple
 
 /** Fixed fields only: counts, flags, codes and names under the data folder. No text of a session, no absolute path. */
 export interface DoctorReport {
+  readonly setup: 'ok' | ErrorCode | 'HOOK_MISSING' | 'HOOK_NODE_INVALID' | 'HOOK_ENTRY_INVALID';
   readonly fts5: 'ok' | 'FTS5_MISSING';
   /** The lock as `held` or `free` and nothing more. Null when it cannot be probed. */
   readonly lock: 'held' | 'free' | null;
@@ -147,6 +150,42 @@ function reportHooks(p: ProjectRef, node: string, entry: string | undefined): Do
     if (commands.some(command => isNearMatch(command, parts.value, event))) foreign.push(event);
   }
   return { missing, foreign, unresolvable: false };
+}
+
+function usableNode(root: string, node: string): boolean {
+  try {
+    const path = realpathSync(node);
+    const file = statPath(path);
+    if (insideRoot(root, path) || !file.ok || !file.value?.isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function reportSetup(p: ProjectRef, node: string, entry: string | undefined): DoctorReport['setup'] {
+  const store = guardPath(p, archivePath(''), 'read');
+  if (!store.ok) return store.error.code;
+  const folder = statPath(storePath(p, archivePath('')));
+  if (!folder.ok) return folder.error.code;
+  if (folder.value === undefined) return 'NOT_FOUND';
+  const settings = readSettings(p.root);
+  if (!settings.ok) return settings.error.code;
+  const owned = ownedHooks(p, { node, entry });
+  if (!owned.ok) return owned.error.code;
+  const installed = HOOK_EVENTS.flatMap(event => {
+    const commands = listHookCommands(settings.value.settings, event);
+    return owned.value.filter(hook => hook.event === event && commands.includes(hook.command));
+  });
+  if (HOOK_EVENTS.some(event => !installed.some(hook => hook.event === event))) return 'HOOK_MISSING';
+  for (const { command, event } of installed) {
+    const parts = storedHookParts(command, event);
+    if (parts === undefined) return 'SETTINGS_UNTRUSTED';
+    if (!usableNode(p.root, parts.node)) return 'HOOK_NODE_INVALID';
+    if (!resolveHookParts(p.root, parts).ok) return 'HOOK_ENTRY_INVALID';
+  }
+  return 'ok';
 }
 
 function reportRecall(root: string, node: string, entry: string | undefined, env: NodeJS.ProcessEnv): DoctorReport['recall'] {
@@ -291,6 +330,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const stateStat = statPath(storePath(p, archivePath(NAMES.state)));
   const installFile = active.value.commonDir === null ? statPath(join(p.root, NAMES.nonGitInstallLock)) : undefined;
   return ok({
+    setup: reportSetup(p, node, entry),
     fts5: (options.probe ?? probeFts5)(node).ok ? 'ok' : 'FTS5_MISSING',
     lock: lock.ok ? lock.value : null,
     installLockFile: installFile?.ok && installFile.value !== undefined ? NAMES.nonGitInstallLock : null,

@@ -69,6 +69,18 @@ export function hookCommand(parts: HookCommandParts, event: HookEvent): string {
   return `${shellQuote(parts.node)} ${shellQuote(parts.entry)} ${HOOK_WORD} ${event}`;
 }
 
+const QUOTED_PATH = String.raw`'((?:[^']|'\\'')*)'`;
+const HOOK_PARTS = new RegExp(`^${QUOTED_PATH} ${QUOTED_PATH} ${HOOK_WORD} [A-Za-z]+$`, 'u');
+
+/** Read the paths of an owned command in the exact format that init writes. */
+export function storedHookParts(command: string, event: HookEvent): HookCommandParts | undefined {
+  const parts = HOOK_PARTS.exec(command);
+  const node = parts?.[1]?.replaceAll("'\\''", "'");
+  const entry = parts?.[2]?.replaceAll("'\\''", "'");
+  if (!absolutePath(node) || !absolutePath(entry)) return undefined;
+  return hookCommand({ node, entry }, event) === command ? { node, entry } : undefined;
+}
+
 /** The entries for the union of the events that the handler lists need. Every handler runs for every event. */
 export function hookSpecs(parts: HookCommandParts): readonly HookSpec[] {
   return HOOK_EVENTS.map(event => ({ event, command: hookCommand(parts, event), timeout: HOOK_TIMEOUT_SECONDS }));

@@ -31,6 +31,8 @@ export async function runDoctor(context: CommandContext): Promise<CommandResult>
   if (!project.ok) return reportWithoutProject(context, project.error.code);
   const stdout: string[] = [];
   const stderr: string[] = [];
+  const reports: { name: string; value: unknown }[] = [];
+  let curationSetup: string | undefined;
   let note: string | undefined;
   for (const registration of context.registry) {
     const report = await registration.doctor(project.value);
@@ -38,14 +40,26 @@ export async function runDoctor(context: CommandContext): Promise<CommandResult>
       stderr.push(`${registration.name}: ${report.error.code}: ${ERROR_MESSAGES[report.error.code]}`);
       continue;
     }
-    if (registration.name === NAMES.archiveDir && typeof report.value === 'object' && report.value !== null &&
-        'storeNote' in report.value && typeof report.value.storeNote === 'string') {
-      const { storeNote, ...fields } = report.value;
-      stdout.push(`${registration.name}: ${JSON.stringify(fields, null, 2)}`);
-      note = storeNote;
+    const { name } = registration;
+    const { value } = report;
+    if (name === NAMES.curationDir && typeof value === 'object' && value !== null &&
+        'setup' in value && typeof value.setup === 'string') {
+      const { setup, ...fields } = value;
+      curationSetup = setup;
+      reports.push({ name, value: fields });
     } else {
-      stdout.push(`${registration.name}: ${JSON.stringify(report.value, null, 2)}`);
+      reports.push({ name, value });
     }
+  }
+  for (const { name, value } of reports) {
+    if (name !== NAMES.archiveDir || typeof value !== 'object' || value === null) {
+      stdout.push(`${name}: ${JSON.stringify(value, null, 2)}`);
+      continue;
+    }
+    const { storeNote, ...fields } = value as Record<string, unknown>;
+    if (typeof storeNote === 'string') note = storeNote;
+    const summary = fields.setup === 'ok' && curationSetup !== undefined ? { ...fields, setup: curationSetup } : fields;
+    stdout.push(`${name}: ${JSON.stringify(summary, null, 2)}`);
   }
   if (note !== undefined) stdout.push(note);
   return { exitCode: stderr.length === 0 ? 0 : 1, stdout, stderr };

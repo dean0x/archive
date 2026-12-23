@@ -15,7 +15,10 @@ import { knownSessions } from '../src/capture/catchup.js';
 import { archivePath } from '../src/guards.js';
 import { doctor } from '../src/install/doctor.js';
 import type { DoctorOptions } from '../src/install/doctor.js';
-import { hookCommand } from '../src/install/hook-command.js';
+import { hookCommand, hookSpecs } from '../src/install/hook-command.js';
+import { installHooks } from '../src/install/install.js';
+import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
+import { fileURLToPath } from 'node:url';
 import { registerMcp } from '../src/install/mcp-register.js';
 import { mergeSettings } from '../src/install/settings-file.js';
 import { withLock } from '../src/lock.js';
@@ -240,6 +243,61 @@ it('reports missing hook entries, a near match as foreign, and an unresolvable h
   expect(unwrap(doctor(p, own)).hooks).toMatchObject({ missing: [], foreign: ['Stop'] });
   expect(unwrap(doctor(p, options({ entry: undefined }))).hooks).toMatchObject({ unresolvable: true });
 });
+
+it('reports the first hook setup fault and ignores memory settings', () => {
+  const script = realpathSync(entry());
+  const node = join(script, '..', 'node');
+  const current = options({ node: process.execPath, entry: script });
+  writeFileSync(node, '', { mode: 0o700 });
+  expect(doctor(p, current)).toMatchObject({ ok: true, value: { setup: 'HOOK_MISSING' } });
+  unwrap(installHooks(p, hookSpecs({ node, entry: script })));
+  unwrap(mergeSettings(p, { keys: { autoMemoryEnabled: true, autoDreamEnabled: true } }));
+  expect(doctor(p, current)).toMatchObject({ ok: true, value: { setup: 'ok' } });
+
+  rmSync(node);
+  expect(doctor(p, current)).toMatchObject({ ok: true, value: { setup: 'HOOK_NODE_INVALID' } });
+  writeFileSync(node, '', { mode: 0o700 });
+  rmSync(script);
+  expect(doctor(p, current)).toMatchObject({ ok: true, value: { setup: 'HOOK_ENTRY_INVALID' } });
+});
+
+it('combines setup checks and reports the last curator code and daily totals', () => {
+  const root = initializedRoot(true);
+  folders.push(root);
+  const fake = installFakeClaude();
+  const bin = fileURLToPath(new URL('../../cli/dist/bin.js', import.meta.url));
+  const cli = (command: string) => spawnWithStdin(process.execPath, [bin, command], { cwd: root, env: fake.env, input: '' });
+  try {
+    expect(cli('init')).toMatchObject({ kind: 'clean' });
+    const active = unwrap(checkActiveProject(root));
+    const folder = join(active.storeDir, NAMES.curationDir);
+    const log = join(folder, 'calls.log');
+    writeFileSync(`${log}.1`, '{"at":"2026-12-21T23:59:59.000Z","inputTokens":3,"outputTokens":2,"code":"ok"}\n', { mode: 0o600 });
+    writeFileSync(log, [
+      '{"at":"2026-12-21T23:59:59.000Z","inputTokens":7,"outputTokens":4,"code":"ok"}',
+      '{"at":"2026-12-22T00:00:00.000Z","inputTokens":null,"outputTokens":0,"code":"CURATION_TIMEOUT"}',
+      '{"at":"2026-12-22T00:00:01.000Z","inputTokens":999,"outputTokens":999,"code":"ok","text":"extra"}',
+      '{"at":',
+    ].join('\n'), { mode: 0o600 });
+    rmSync(join(fake.dir, 'claude'));
+
+    const found = cli('doctor');
+    expect(found).toMatchObject({ kind: 'clean' });
+    if (found.kind !== 'clean') return;
+    const reports = Array.from(found.stdout.matchAll(/^(?:archive|curation): (\{[\s\S]*?^\})/gmu), ([, text]) => JSON.parse(text ?? '') as unknown);
+    expect(reports).toMatchObject([
+      { setup: 'NOT_FOUND' },
+      { curator: 'CURATION_TIMEOUT', days: [
+        { day: '2026-12-21', calls: 2, inputTokens: 10, outputTokens: 6, unknownInput: 0, unknownOutput: 0 },
+        { day: '2026-12-22', calls: 1, inputTokens: 0, outputTokens: 0, unknownInput: 1, unknownOutput: 0 },
+      ] },
+    ]);
+    rmSync(join(folder, `${NAMES.curationDir}${NAMES.databaseSuffix}`));
+    expect(cli('doctor')).toMatchObject({ kind: 'clean', stdout: expect.stringContaining('"setup": "CURATION_STORE_MISSING"') });
+  } finally {
+    fake.dispose();
+  }
+}, 60_000);
 
 it('names the install lock file of a non-git project when it exists', () => {
   expect(report().installLockFile).toBeNull();
