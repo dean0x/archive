@@ -15,7 +15,7 @@ const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const folders: string[] = [];
 afterEach(() => { for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true }); });
 // The curation install needs a trusted `claude` file on the search path. The tests use the fake one.
-useFakeClaude();
+const fake = useFakeClaude();
 
 /** A second path to the same node binary, as a version manager or a package manager leaves it after an upgrade. */
 function otherNodePath(): string {
@@ -54,15 +54,16 @@ it('removes the hook entries that init wrote after the node binary changed', asy
   const { root, context } = await initializedWith(otherNodePath());
   expect(hookCommands(root)).toHaveLength(HOOK_EVENTS.length);
   const run = await runUninstall({ ...context, node: process.execPath }, { purge: false });
-  // init registered the recall server with the other node path, so uninstall keeps that entry and says so.
-  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled', expect.stringContaining('not ours')] });
+  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled'] });
+  expect(fake().entries(root)).toEqual({});
   expect(hookCommands(root)).toEqual([]);
 });
 
 it('removes the recorded hook entries of a purge after the node binary changed', async () => {
   const { root, context } = await initializedWith(otherNodePath());
   const run = await runUninstall({ ...context, node: process.execPath }, { purge: true });
-  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged', expect.stringContaining('not ours')] });
+  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged'] });
+  expect(fake().entries(root)).toEqual({});
   expect(hookCommands(root)).toEqual([]);
   expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
 });
@@ -70,7 +71,7 @@ it('removes the recorded hook entries of a purge after the node binary changed',
 it('removes the recorded hook entries when this process cannot resolve its own hook command', async () => {
   const { root, context } = await initializedWith(process.execPath);
   const run = await runUninstall({ ...context, entry: undefined }, { purge: false });
-  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled'] });
+  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled', expect.stringContaining('The MCP entry can still be there.')] });
   expect(hookCommands(root)).toEqual([]);
 });
 
