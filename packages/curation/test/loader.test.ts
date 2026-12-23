@@ -96,6 +96,18 @@ describe('the loader through the curation handler', () => {
       expect(opens).toEqual([]);
     });
 
+    it('names the notes command with lessons and no old ledger', () => {
+      const entry = join(emptyRoot(false), 'entry.js');
+      writeFileSync(entry, '');
+      const rig = makeRig({ entry });
+      writeIndex(rig.project);
+
+      const text = good(rig.call('SessionStart', { source: 'startup' })).additionalContext ?? '';
+
+      expect(text).toContain(`\nTo search notes, run: '${process.execPath}' '${entry}' notes\n`);
+      expect(text.endsWith(INDEX_TEXT.slice(CONTEXT_FRAME.length))).toBe(true);
+    });
+
     it('leaves out the command when the entry path has a line break', () => {
       const { rig } = ledgerOnly('entry\nname.js');
 

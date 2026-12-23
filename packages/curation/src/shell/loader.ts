@@ -56,13 +56,12 @@ function notesCommand(root: string, entry: string | undefined): string | undefin
   return command.ok ? `To search notes, run: ${command.value} notes` : undefined;
 }
 
-/** Load the start text. Check only the metadata of the old ledger. */
+/** Load the start text. Without an index, check only the metadata of the old ledger. */
 export function loadSessionContext(p: ProjectRef, guard: FileGuard, entry: string | undefined): Result<string | undefined> {
   const loaded = loadIndexText(p, guard);
   if (!loaded.ok) return loaded;
-  const ledger = legacyLedgerExists(p.root);
-  if (loaded.value === undefined && !ledger) return loaded;
-  return ok(renderLoadedContext(loaded.value, ledger ? notesCommand(p.root, entry) : undefined));
+  if (loaded.value === undefined && !legacyLedgerExists(p.root)) return loaded;
+  return ok(renderLoadedContext(loaded.value, notesCommand(p.root, entry)));
 }
 
 /** Only a writer may replace a missing index or a valid index of the earlier format. */
