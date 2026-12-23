@@ -231,7 +231,9 @@ describe('curator call log', () => {
   }
 
   it.each([
-    [0, { result: '{"deltas":[]}', usage: { input_tokens: 17, output_tokens: 5 }, model: 'extra' }, 'ok', 17, 5],
+    [0, { result: '{"deltas":[]}', usage: {
+      input_tokens: 17, cache_creation_input_tokens: 4, cache_read_input_tokens: 90, output_tokens: 5,
+    }, model: 'extra' }, 'ok', 111, 5],
     [1, { result: 'please run /login', usage: { input_tokens: 3, output_tokens: -1 } }, 'CURATION_SIGNED_OUT', 3, null],
   ])('writes only the time, token counts and result for exit %s', async (exit, envelope, code, inputTokens, outputTokens) => {
     const { child, run, log } = callRig();

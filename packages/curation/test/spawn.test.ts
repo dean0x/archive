@@ -13,7 +13,7 @@ import type { ArchiveEvent, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SYSTEM_PROMPT, packBatch } from '../src/core/curator-io.js';
 import type { PackedBatch } from '../src/core/curator-io.js';
-import { unwrapEnvelope } from '../src/core/envelope.js';
+import { readEnvelope } from '../src/core/envelope.js';
 import type { ShellResult } from '../src/core/errors.js';
 import { INSTALL_RECORD_NAME, MIN_CLAUDE_VERSION, encodeInstallRecord, parseInstallRecord, versionAtLeast } from '../src/core/install.js';
 import { logCurationError } from '../src/shell/errlog.js';
@@ -41,14 +41,29 @@ const envelope = (fields: Record<string, unknown>): string =>
 
 describe('the CLI envelope', () => {
   it('returns the model text of a successful envelope and ignores the other fields', () => {
-    expect(unwrapEnvelope(envelope({ result: '{"deltas":[]}', usage: { input_tokens: 3 } }), 0))
+    expect(readEnvelope(envelope({ result: '{"deltas":[]}', usage: { input_tokens: 3 } }), 0).result)
       .toEqual({ ok: true, value: '{"deltas":[]}' });
+  });
+
+  it.each([
+    ['no cache fields', { input_tokens: 3 }, 3],
+    ['cache creation only', { input_tokens: 3, cache_creation_input_tokens: 4 }, 7],
+    ['cache reads only', { input_tokens: 3, cache_read_input_tokens: 5 }, 8],
+    ['no uncached input count', { cache_read_input_tokens: 5 }, null],
+    ['invalid uncached input count', { input_tokens: -1, cache_read_input_tokens: 5 }, null],
+    ['invalid cache creation count', { input_tokens: 3, cache_creation_input_tokens: null }, null],
+    ['invalid cache read count', { input_tokens: 3, cache_read_input_tokens: '5' }, null],
+    ['a total at the limit', { input_tokens: 1, cache_read_input_tokens: 0x7ffffffe }, 0x7fffffff],
+    ['a total above the limit', { input_tokens: 1, cache_read_input_tokens: 0x7fffffff }, null],
+  ])('reports the input total for %s', (_title, usage, inputTokens) => {
+    const stdout = envelope({ result: '{"deltas":[]}', usage: { ...usage, output_tokens: 2 } });
+    expect(readEnvelope(stdout, 0).usage).toEqual({ inputTokens, outputTokens: 2 });
   });
 
   it('does not read a success text as a failure, whatever words it holds', () => {
     const text = 'Invalid API key. Usage limit reached. Please run /login.';
 
-    expect(unwrapEnvelope(envelope({ result: text }), 0)).toEqual({ ok: true, value: text });
+    expect(readEnvelope(envelope({ result: text }), 0).result).toEqual({ ok: true, value: text });
   });
 
   it.each([
@@ -59,7 +74,7 @@ describe('the CLI envelope', () => {
     ['an envelope whose result is not text', envelope({ result: 7 }), 0, 'CURATION_SCHEMA'],
     ['an empty stdout', '', 0, 'CURATION_SCHEMA'],
   ])('refuses %s as invalid output', (_title, stdout, exit, code) => {
-    expect(codeOf(unwrapEnvelope(stdout, exit))).toBe(code);
+    expect(codeOf(readEnvelope(stdout, exit).result)).toBe(code);
   });
 
   it.each([
@@ -78,15 +93,15 @@ describe('the CLI envelope', () => {
     ['a success envelope with no exit code', envelope({ result: '{"deltas":[]}' }), null, 'IO_ERROR'],
     ['unknown text with a failing exit', 'unknown words', 2, 'IO_ERROR'],
   ])('maps %s to one safe code', (_title, stdout, exit, code) => {
-    expect(codeOf(unwrapEnvelope(stdout, exit))).toBe(code);
+    expect(codeOf(readEnvelope(stdout, exit).result)).toBe(code);
   });
 
   it('never carries the stdout text in the error it returns', () => {
     const marker = 'zq-synthetic-marker';
     const failures = [
-      unwrapEnvelope(envelope({ is_error: true, result: `Invalid API key ${marker}` }), 1),
-      unwrapEnvelope(`not json ${marker}`, 0),
-      unwrapEnvelope(`other ${marker}`, 1),
+      readEnvelope(envelope({ is_error: true, result: `Invalid API key ${marker}` }), 1).result,
+      readEnvelope(`not json ${marker}`, 0).result,
+      readEnvelope(`other ${marker}`, 1).result,
     ];
 
     for (const failure of failures) expect(JSON.stringify(failure)).not.toContain(marker);
