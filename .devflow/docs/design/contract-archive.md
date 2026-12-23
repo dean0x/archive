@@ -487,9 +487,9 @@ Measured with Claude Code 2.1.357 on macOS (2026-12-23), in a throwaway reposito
 | Task notification | `user`, `origin.kind: task-notification`, `promptSource: system` | measured |
 | Prompt of `claude -p` | `user`, no `origin`, `promptSource: sdk`, `entrypoint: sdk-cli` | measured |
 | Peer message | `user`, `origin.kind: peer`, `isMeta: true`, `promptSource: system` | read in a real log, not in the probe |
-| Queued message or prompt | `attachment`, `attachment.type: queued_command`, `attachment.origin.kind: peer`, `human` or `task-notification` | read in a real log, not in the probe |
+| Queued message or prompt | `attachment`, `attachment.type: queued_command`, `attachment.origin.kind: peer`, `human` or `task-notification` | `human` measured: the text is in `attachment.prompt`, and no `user` entry repeats it. The other kinds: read in a real log, not in the probe |
 | Idle notice or image size note | `user`, no `origin`, `isMeta: true` | read in a real log, not in the probe |
-| Compact summary | `user`, no `origin` or `isMeta`, `isCompactSummary: true` | read in a real log, not in the probe |
+| Compact summary | `user`, no `origin` or `isMeta`, `isCompactSummary: true` | measured; also read in a real log, not in the probe |
 | Input or output of a `!` command | `user`, no `origin` or `isMeta` | read in a real log, not in the probe |
 | Typed slash command | `user`, no `origin`, `isMeta`, `promptSource` or `isCompactSummary`. Text starts with `<command-message>` or `<command-name>`. The args are in `<command-args>`. | measured; also read in a real log, not in the probe |
 | Some local commands | `system`, `subtype: local_command` | read in a real log, not in the probe |
