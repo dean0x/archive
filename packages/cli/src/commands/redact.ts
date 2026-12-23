@@ -1,4 +1,5 @@
 import { checkActiveProject, rerunRedaction } from '@internal/archive';
+import { NAMES } from '@internal/contract';
 import { counted, failure, success } from './types.js';
 import type { CommandResult } from './types.js';
 
@@ -18,7 +19,7 @@ export async function runRedact(args: readonly string[], context: RedactContext)
   if (!project.ok) return failure(project.error.code);
   const done = await rerunRedaction(project.value, context.env);
   if (!done.ok) return failure(done.error.code);
-  const mode = done.value.sourceMode === 'source' ? 'Uses source transcripts when available.'
-    : 'Stored text only. This can miss a secret cut at the text limit.';
-  return success(`redacted ${counted(done.value.sessions, 'session')}, ${done.value.current} already current`, mode);
+  const counts = `redacted ${counted(done.value.sessions, 'session')}, ${done.value.current} already current`;
+  if (done.value.sourceMode === 'stored') return success(counts, 'Stored text only. This can miss a secret cut at the text limit.');
+  return context.env[NAMES.consentFileEnv] === undefined ? success(counts) : success(counts, 'Uses source transcripts when available.');
 }

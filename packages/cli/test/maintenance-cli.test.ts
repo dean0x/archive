@@ -72,11 +72,11 @@ it('redact --rerun removes the raw value and reports stored-text mode without co
   expect(run.stdout + run.stderr).not.toContain(SECRET);
 });
 
-it('redact --rerun reports source mode in a stand-alone project', () => {
+it('redact --rerun reports only counts in a stand-alone project', () => {
   oldSession();
   const env = { ...process.env, [NAMES.consentFileEnv]: undefined };
   const run = spawnWithStdin(process.execPath, [bin, 'redact', '--rerun'], { input: '', cwd: root, env });
-  expect(run).toMatchObject({ kind: 'clean', stdout: 'redacted 1 session, 0 already current\nUses source transcripts when available.\n' });
+  expect(run).toMatchObject({ kind: 'clean', stdout: 'redacted 1 session, 0 already current\n', stderr: '' });
 });
 
 it('redact --rerun a second time finds every session current and changes no file', () => {
