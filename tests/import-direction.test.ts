@@ -82,14 +82,15 @@ const sourceJoins: Readonly<Record<string, string>> = {
 function storeJoins(file: string, text: string): string[] {
   const source = createSourceFile(file, text, ScriptTarget.Latest, true);
   const violations: string[] = [];
+  let mapperJoin = file === 'guards.ts';
   const visit = (node: Node): void => {
     if (isCallExpression(node) && /(?:^|\.)(?:join|resolve)$/u.test(node.expression.getText(source))) {
       const [base, path] = node.arguments.map(arg => arg.getText(source));
       const call = node.getText(source);
       const projectRoot = base !== undefined && /(?:^|\.)root$/u.test(base);
       const store = path !== undefined && /^(?:NAMES\.dataDir\b|['"`]\.archive(?:[/\\'"`]|$))/u.test(path);
-      if (path !== undefined && (store || (projectRoot && !projectPaths.has(path))) &&
-          call !== sourceJoins[file] && !(file === 'guards.ts' && call === 'join(p.root, NAMES.dataDir)')) {
+      if (mapperJoin && call === 'join(p.root, NAMES.dataDir)') mapperJoin = false;
+      else if (path !== undefined && (store || (projectRoot && !projectPaths.has(path))) && call !== sourceJoins[file]) {
         violations.push(call);
       }
     }

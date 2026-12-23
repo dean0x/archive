@@ -96,7 +96,8 @@ Each command prints its result and sets the exit code. A failed command prints o
 
 The archive API is private to this workspace. Import it from `@internal/archive` in workspace code. Use types and parsers from `@internal/contract`.
 Use `resolveProject(cwd)` to get a checked project reference. Pass that reference directly to the other calls. Do not copy it.
-Each call returns a `Result`. Check `ok` before you use `value`.
+Each file operation returns a `Result`. Check `ok` before you use `value`.
+For direct file access, check the logical path with `guardPath`. Use `storePath` with the same path to get its location.
 
 - Use `listSessions` and `listDeletions` with separate cursors. Pass each page cursor as `afterCursor` until the page is empty.
 - Use `listRecentSessions` for a snapshot, newest first. Use `readEvents` with `afterSeq` for one session.

@@ -74,7 +74,7 @@ export function guardPath(
   if (parts[0] !== NAMES.dataDir) return err('UNTRUSTED_FILE');
   const data = storePath(p, NAMES.dataDir);
   const commonDir = join(p.root, NAMES.gitDir);
-  if (data !== join(p.root, NAMES.dataDir)) {
+  if (data !== storePath({ root: p.root }, NAMES.dataDir)) {
     if (data !== join(commonDir, NAMES.gitStoreDir)) return err('UNTRUSTED_FILE');
     const common = checkCommonDir({ root: p.root, commonDir }, stat);
     if (!common.ok) return common;
