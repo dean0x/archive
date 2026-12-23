@@ -81,6 +81,16 @@ function archiveIdle(root: string): boolean {
   return !existsSync(dataPath(root, NAMES.archiveDir, NAMES.workerPid)) && (!existsSync(queue) || readdirSync(queue).length === 0);
 }
 
+/** What keeps the archive from idle, for a failed wait: the pid file, the names in the queue and the error log. */
+function archiveLeftovers(root: string): string {
+  const path = (name: string): string => dataPath(root, NAMES.archiveDir, name);
+  return JSON.stringify({
+    worker: existsSync(path(NAMES.workerPid)),
+    queue: existsSync(path(NAMES.queueDir)) ? readdirSync(path(NAMES.queueDir)) : [],
+    errors: existsSync(path(NAMES.errorLog)) ? readFileSync(path(NAMES.errorLog), 'utf8') : '',
+  });
+}
+
 /** The curation worker has run once and given its claim back: the spawn stamp moved and no claim row is left. */
 function curationWorkerDone(root: string): boolean {
   let db: DatabaseSync | undefined;
@@ -155,7 +165,7 @@ it('runs init, the hook, curation status and uninstall --purge through the bin, 
   expect(started).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   expect(contextOf(started.stdout)).not.toContain(CONTEXT_FRAME);
   expect(await waitFor(() => curationWorkerDone(root))).toBe(true);
-  expect(await waitFor(() => archiveIdle(root))).toBe(true);
+  expect(await waitFor(() => archiveIdle(root)) || archiveLeftovers(root)).toBe(true);
 
   const status = run(root, ['curation', 'status']);
   expect(status).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
@@ -191,7 +201,7 @@ it('gives the index file to a session start with the source startup and gives no
 
   // The worker that the start launched may refresh the index file. Let it finish, then write the file again.
   expect(await waitFor(() => curationWorkerDone(root))).toBe(true);
-  expect(await waitFor(() => archiveIdle(root))).toBe(true);
+  expect(await waitFor(() => archiveIdle(root)) || archiveLeftovers(root)).toBe(true);
   writeIndexFile(root);
   expect(existsSync(curationPath(root, INDEX_FILE))).toBe(true);
 
@@ -199,7 +209,7 @@ it('gives the index file to a session start with the source startup and gives no
   expect(resumed).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   expect(contextOf(resumed.stdout)).not.toContain(CONTEXT_FRAME);
 
-  expect(await waitFor(() => archiveIdle(root))).toBe(true);
+  expect(await waitFor(() => archiveIdle(root)) || archiveLeftovers(root)).toBe(true);
   expect(run(root, ['uninstall', '--purge'])).toMatchObject({ kind: 'clean', status: 0, stdout: 'uninstalled and purged\n', stderr: '' });
 }, 80_000);
 

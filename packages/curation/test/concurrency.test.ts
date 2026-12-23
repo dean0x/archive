@@ -98,10 +98,7 @@ describe('stores that several processes use at once', () => {
 
     expect(finished.map(item => item.status), finished.map(item => item.stderr).join('\n')).toEqual([0, 0, 0, 0, 0]);
     const counts = total(finished.map(item => item.counts));
-    expect(forbidden(counts)).toEqual({});
-    expect(counts['read:OK']).toBe(400);
-    expect(counts['write:OK']).toBe(400);
-    expect(counts['commit:OK']).toBe(400);
+    expect(counts).toEqual({ 'read:OK': 400, 'write:OK': 400, 'commit:OK': 400 });
   }, STRESS_MS);
 
   it('creates exactly one store from concurrent first creates and never leaves an empty file', async () => {
