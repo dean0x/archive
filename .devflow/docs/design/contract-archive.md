@@ -196,12 +196,14 @@ The archive rewrites the header, `<session_id>.src.json` and `state.json` by a t
 | `text` | string | redacted text. At most 8,000 chars for `user`, `assistant` and `summary`; at most 2,000 for the other kinds. |
 | `truncated` | boolean | true if the archive cut `text` |
 | `redactions` | integer | count of spans that redaction replaced in this event |
-| `source_uid` | string | `<entry key>:<block index>`. The entry key is the `uuid` of the source entry, or `h:` + the first 32 hex chars of HMAC-SHA-256 (key in `state.json`) over `<relative source file>\n<line number>\n<raw line>`. The block index is the 0-based position of the content block in the entry. |
+| `source_uid` | string | `<entry key>:<block index>`. The entry key is the `uuid` of the source entry, or `h:` + the first 32 hex chars of HMAC-SHA-256 (key in `state.json`) over `<relative source file>\n<line number>\n<raw line>`. The block index is the 0-based position of the content block in the entry. Command args use the first index after the last content block. |
 
 Rules:
 - The archive does not keep thinking blocks, system prompts, tool definitions or images. It writes `[DROPPED:image]` in place of an image.
 - `text` of a `tool_use` is the tool input as compact JSON.
-- A `compact_summary` (PostCompact) becomes a `summary` event.
+- A compact summary becomes a `summary` event. The parser does not change stored events.
+- `system` means text that no person is known to have typed. See 9.7 for the source rules.
+- For a typed command, the parser takes the text from the first `<command-args>` to the last `</command-args>`. Non-empty args give a `user` event. The rest stays `system`.
 - The source format is internal to Claude Code and changes. One parser module maps it. An unknown entry becomes no event and increments `unknown_entries` in `<session_id>.src.json`. A capture never fails because of one unknown entry.
 - A source line over 8 MB gives no event. The parser skips it without a full buffer and increments `oversize_entries`.
 
@@ -478,15 +480,27 @@ Measured with Claude Code 2.1.357 on macOS (2026-12-23), in a throwaway reposito
 
 **Who wrote a `user` entry.**
 
-| Text | `origin.kind` | `promptSource` |
+| Text | Form and fields | Source |
 |---|---|---|
-| Typed prompt | `human` | `typed` |
-| Task notification | `task-notification` | `system` |
-| Prompt of `claude -p` | absent | `sdk` |
-| Compact summary, local command text | absent | absent |
-| Message from another session | not measured | not measured |
+| Typed prompt | `user`, `origin.kind: human`, `promptSource: typed` | measured |
+| Queued prompt or accepted suggestion | `user`, `origin.kind: human`, `promptSource: queued` or `suggestion_accepted` | read in a real log, not in the probe |
+| Task notification | `user`, `origin.kind: task-notification`, `promptSource: system` | measured |
+| Prompt of `claude -p` | `user`, no `origin`, `promptSource: sdk`, `entrypoint: sdk-cli` | measured |
+| Peer message | `user`, `origin.kind: peer`, `isMeta: true`, `promptSource: system` | read in a real log, not in the probe |
+| Queued message or prompt | `attachment`, `attachment.type: queued_command`, `attachment.origin.kind: peer`, `human` or `task-notification` | read in a real log, not in the probe |
+| Idle notice or image size note | `user`, no `origin`, `isMeta: true` | read in a real log, not in the probe |
+| Compact summary | `user`, no `origin` or `isMeta`, `isCompactSummary: true` | read in a real log, not in the probe |
+| Input or output of a `!` command | `user`, no `origin` or `isMeta` | read in a real log, not in the probe |
+| Typed slash command | `user`, no `origin`, `isMeta`, `promptSource` or `isCompactSummary`. Text starts with `<command-message>` or `<command-name>`. The args are in `<command-args>`. | measured; also read in a real log, not in the probe |
+| Some local commands | `system`, `subtype: local_command` | read in a real log, not in the probe |
 
-`origin.kind` is a clear field. The parser maps a `user` entry with an `origin.kind` other than `human` to `system`. An entry with no `origin.kind` maps as before, because older versions and `claude -p` do not write it.
+For `user` text and queued commands, only `origin.kind: human` gives a `user` event. For queued commands, read `origin` from the attachment. A missing or malformed `origin`, any other kind, or `isMeta: true` gives `system`. `isCompactSummary: true` gives `summary`.
+
+The parser accepts a queued command `prompt` as a string or a list of text blocks. It counts other forms as unknown.
+
+A typed command is the exception. It must have type `user`, no `origin`, no `isCompactSummary`, and no `isMeta` or `isMeta: false`. Its text must start with `<command-message>` or `<command-name>`, without a leading space or other text. Only the args give a `user` event (4.2).
+
+The probe measured the same command form for `claude -p "/compact"`. The parser reads it as a typed command. The probe did not check scheduled prompts. If they use the same form, the parser reads them as typed commands too.
 
 ## 10. Retention
 
@@ -547,7 +561,7 @@ The two-package layout in section 1 supersedes the publication scope in these ap
 - `curation-module.2026-12-13_2357.md`, line 522 (N-1): curation does not stay under `@internal/*`.
 
 ## Change log
-- v25 (2026-12-23): measured platform facts of Claude Code 2.1.357 (9.7): hooks in a linked worktree, `source` of each start, and the author of a `user` entry.
+- v25 (2026-12-23): measured platform facts of Claude Code 2.1.357 (9.7): hooks in a linked worktree, `source` of each start, and the author of a `user` entry. The parser uses the source rules in 4.2 and 9.7.
 - v24 (2026-12-18): publish the CLI and curation as independent packages (1, 13.1). The CLI inlines curation source. The library has its own archive and contract code. Its hook factory takes the host entry from the caller.
 - v23 (2026-12-17): from the curation activation. What changed:
   - Added: `NAMES.curationWorkerCommand` (`curation-worker`) is the internal command of the detached curation worker, as `NAMES.captureWorkerCommand` is for the capture worker. The bin runs it with no output and always exits zero. The bin also routes `curation <sub>` to the curation package, which prints only contract error codes.

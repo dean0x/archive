@@ -10,7 +10,7 @@ export const IMAGE_DROP = '[DROPPED:image]';
 
 export type TextKind = 'user' | 'assistant' | 'summary' | 'system';
 
-/** One content block that gives one event. `index` is the 0-based position of the block in its entry. */
+/** One event at its content block index, or after the last block for command args. */
 export type MappedBlock =
   | { readonly type: 'text'; readonly index: number; readonly kind: TextKind; readonly text: string }
   | { readonly type: 'tool_use'; readonly index: number; readonly id: string; readonly name: string; readonly input: unknown }
@@ -74,10 +74,10 @@ function metaOf(entry: Fields): EntryMeta {
   };
 }
 
-function textKind(entry: Fields, type: 'user' | 'assistant'): TextKind {
-  if (type === 'user' && entry['isCompactSummary'] === true) return 'summary';
-  if (type === 'user' && entry['isMeta'] === true) return 'system';
-  return type;
+function userTextKind(entry: Fields, origin: unknown): TextKind {
+  if (entry['isCompactSummary'] === true) return 'summary';
+  if (entry['isMeta'] === true) return 'system';
+  return fieldsOf(origin)?.['kind'] === 'human' ? 'user' : 'system';
 }
 
 /** The text of a tool result. An image becomes its marker. A form that is not known gives `undefined`. */
@@ -128,9 +128,7 @@ function mapBlock(raw: unknown, index: number, kind: TextKind): MappedBlock | 's
   }
 }
 
-function mapMessage(entry: Fields, type: 'user' | 'assistant'): Mapping {
-  const content = fieldsOf(entry['message'])?.['content'];
-  const kind = textKind(entry, type);
+function mapContent(content: unknown, kind: TextKind): Mapping {
   if (typeof content === 'string') {
     return { blocks: content.trim() === '' ? [] : [{ type: 'text', index: 0, kind, text: content }], unknown: false };
   }
@@ -145,6 +143,69 @@ function mapMessage(entry: Fields, type: 'user' | 'assistant'): Mapping {
   return { blocks, unknown };
 }
 
+const ARGS_OPEN = '<command-args>';
+const ARGS_CLOSE = '</command-args>';
+
+function withCommandArgs(blocks: readonly MappedBlock[], content: string | readonly unknown[]): readonly MappedBlock[] {
+  const isText = (block: MappedBlock | undefined): block is Extract<MappedBlock, { type: 'text' }> =>
+    block?.type === 'text' && (typeof content === 'string' || fieldsOf(content[block.index])?.['type'] === 'text');
+  const first = blocks[0];
+  if (!isText(first) || first.index !== 0 ||
+    (!first.text.startsWith('<command-message>') && !first.text.startsWith('<command-name>'))) return blocks;
+
+  let start: { block: number; offset: number } | undefined;
+  let end: { block: number; offset: number } | undefined;
+  for (const [index, block] of blocks.entries()) {
+    if (!isText(block)) continue;
+    if (start === undefined) {
+      const offset = block.text.indexOf(ARGS_OPEN);
+      if (offset >= 0) start = { block: index, offset };
+    }
+    const offset = block.text.lastIndexOf(ARGS_CLOSE);
+    if (offset >= 0) end = { block: index, offset };
+  }
+  if (start === undefined || end === undefined || end.block < start.block ||
+    (end.block === start.block && end.offset < start.offset + ARGS_OPEN.length)) return blocks;
+
+  const args: string[] = [];
+  const rest: MappedBlock[] = [];
+  for (const [index, block] of blocks.entries()) {
+    if (!isText(block) || index < start.block || index > end.block) {
+      rest.push(block);
+      continue;
+    }
+    const atStart = index === start.block;
+    const atEnd = index === end.block;
+    args.push(block.text.slice(atStart ? start.offset + ARGS_OPEN.length : 0, atEnd ? end.offset : undefined));
+    const text = (atStart ? block.text.slice(0, start.offset) : '') +
+      (atEnd ? block.text.slice(end.offset + ARGS_CLOSE.length) : '');
+    if (text.trim() !== '') rest.push({ ...block, text });
+  }
+  const text = args.join('\n');
+  const nextIndex = typeof content === 'string' ? 1 : content.length;
+  if (text.trim() !== '') rest.push({ type: 'text', index: nextIndex, kind: 'user', text });
+  return rest;
+}
+
+function mapUser(entry: Fields): Mapping {
+  const content = fieldsOf(entry['message'])?.['content'];
+  const mapped = mapContent(content, userTextKind(entry, entry['origin']));
+  if ((typeof content !== 'string' && !Array.isArray(content)) || Object.hasOwn(entry, 'origin') ||
+    Object.hasOwn(entry, 'isCompactSummary') || (Object.hasOwn(entry, 'isMeta') && entry['isMeta'] !== false)) return mapped;
+  return { ...mapped, blocks: withCommandArgs(mapped.blocks, content) };
+}
+
+function mapAttachment(entry: Fields): Mapping {
+  const attachment = fieldsOf(entry['attachment']);
+  if (attachment?.['type'] !== 'queued_command') return { blocks: [], unknown: true };
+  const prompt = attachment['prompt'];
+  if (Array.isArray(prompt) && !prompt.every((part: unknown) => {
+    const block = fieldsOf(part);
+    return block?.['type'] === 'text' && typeof block['text'] === 'string';
+  })) return { blocks: [], unknown: true };
+  return mapContent(prompt, userTextKind(entry, attachment['origin']));
+}
+
 /** A line of text at the top of an entry: a summary entry holds `summary`, a system entry holds `content`. */
 function mapPlain(entry: Fields, field: string, kind: TextKind): Mapping {
   const text = textOf(entry[field]);
@@ -155,8 +216,11 @@ function mapPlain(entry: Fields, field: string, kind: TextKind): Mapping {
 function mapBody(entry: Fields, type: string): Mapping {
   switch (type) {
     case 'user':
+      return mapUser(entry);
     case 'assistant':
-      return mapMessage(entry, type);
+      return mapContent(fieldsOf(entry['message'])?.['content'], 'assistant');
+    case 'attachment':
+      return mapAttachment(entry);
     case 'summary':
       return mapPlain(entry, 'summary', 'summary');
     case 'system':

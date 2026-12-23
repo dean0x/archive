@@ -28,7 +28,7 @@ function entry(type: 'user' | 'assistant', n: number, content: unknown, extra: F
 }
 
 export const userEntry = (n: number, content: string | readonly Fields[], extra: Fields = {}, cwd = '/work/project'): Fields =>
-  entry('user', n, content, extra, cwd);
+  entry('user', n, content, { origin: { kind: 'human' }, ...extra }, cwd);
 
 export const assistantEntry = (n: number, content: readonly Fields[], extra: Fields = {}, cwd = '/work/project'): Fields =>
   entry('assistant', n, content, extra, cwd);

@@ -98,6 +98,11 @@ describe('item transitions and evidence', () => {
     expect(apply(delta, item('active'))).toMatchObject({ ok: true });
   });
 
+  test('refuses a change to an active item when the only evidence is a summary', () => {
+    expect(apply(changes[1], item('active'), batch([first, { kind: 'summary', agent: 'main' }])))
+      .toMatchObject(error('CURATION_EVIDENCE'));
+  });
+
   test('reinforcement activates a candidate with a second live session', () => {
     const pending = value(apply({ ...add, citations: [second] }, null)).item;
     expect(apply({ kind: 'reinforce', itemId: pending.id, citations: [first] }, pending))
