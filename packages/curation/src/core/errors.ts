@@ -2,7 +2,7 @@ import { err } from '@internal/contract';
 import type { ErrorCode, Result } from '@internal/contract';
 
 export const CURATION_ERROR_CODES = Object.freeze([
-  'CURATION_TEXT', 'CURATION_SCHEMA', 'CURATION_LIMIT', 'CURATION_EVIDENCE',
+  'CURATION_TEXT', 'CURATION_SCHEMA', 'CURATION_LIMIT', 'CURATION_CANDIDATE_FULL', 'CURATION_EVIDENCE',
   'CURATION_TRANSITION', 'CURATION_PINNED', 'CURATION_STORE_FOREIGN', 'CURATION_STORE_EXISTS',
   'CURATION_STORE_JOURNAL', 'CURATION_PURGE_PENDING', 'CURATION_STALE', 'CURATION_CURSOR',
   'CURATION_OUTBOX_FULL', 'CURATION_CLAIM_HELD', 'CURATION_SLOT_LIMIT', 'CURATION_PURGE_INCOMPLETE',
@@ -16,6 +16,7 @@ const MESSAGES = {
   CURATION_TEXT: 'The text does not pass its checks.',
   CURATION_SCHEMA: 'The input does not match the curation schema.',
   CURATION_LIMIT: 'The input or operation exceeds a curation limit.',
+  CURATION_CANDIDATE_FULL: 'There is no place for a new candidate.',
   CURATION_EVIDENCE: 'The evidence does not meet the requirements.',
   CURATION_TRANSITION: 'The item state does not permit this operation.',
   CURATION_PINNED: 'The item is pinned.',
@@ -57,6 +58,7 @@ const CONTRACT_CODES = {
   CURATION_TEXT: 'BAD_INPUT',
   CURATION_SCHEMA: 'INTERNAL',
   CURATION_LIMIT: 'LIMIT_TOO_LARGE',
+  CURATION_CANDIDATE_FULL: 'LIMIT_TOO_LARGE',
   CURATION_EVIDENCE: 'BAD_INPUT',
   CURATION_TRANSITION: 'BAD_INPUT',
   CURATION_PINNED: 'BAD_INPUT',

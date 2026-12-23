@@ -101,10 +101,9 @@ export function withinCaps(counts: ItemCounts): boolean {
     ITEM_TYPES.reduce((sum, type) => sum + counts.active[type], 0) <= MAX_ACTIVE;
 }
 
-function admit(state: 'active' | 'candidate', type: ItemType, counts: ItemCounts): CurationResult<void> {
-  if (state === 'candidate') return counts.candidates < MAX_CANDIDATES ? ok(undefined) : curationErr('CURATION_LIMIT');
+function hasActivePlace(type: ItemType, counts: ItemCounts): boolean {
   const total = ITEM_TYPES.reduce((sum, type) => sum + counts.active[type], 0);
-  return total < MAX_ACTIVE && counts.active[type] < MAX_ACTIVE_PER_TYPE ? ok(undefined) : curationErr('CURATION_LIMIT');
+  return total < MAX_ACTIVE && counts.active[type] < MAX_ACTIVE_PER_TYPE;
 }
 
 function move(item: RuleItem, to: ItemState, nowMs: number): CurationResult<RuleItem> {
@@ -153,9 +152,8 @@ function createItem(
 ): CurationResult<RuleItem> {
   const sources = extendSources([], evidence);
   if (!sources.ok) return sources;
-  const state = canActivate(sources.value, evidence) ? 'active' : 'candidate';
-  const capacity = admit(state, fields.type, counts);
-  if (!capacity.ok) return capacity;
+  const state = canActivate(sources.value, evidence) && hasActivePlace(fields.type, counts) ? 'active' : 'candidate';
+  if (state === 'candidate' && counts.candidates >= MAX_CANDIDATES) return curationErr('CURATION_CANDIDATE_FULL');
   return ok({ id, fields: { ...fields }, sources: sources.value, state, pinned: false,
     createdAtMs: nowMs, activeSinceMs: state === 'active' ? nowMs : null });
 }
@@ -205,8 +203,9 @@ function applyToItem(
     case 'patch':
       return ok({ item: { ...updated, fields: { ...item.fields, ...delta.fields } }, evidence });
     case 'reinforce': {
-      if (item.state === 'active' || !canActivate(sources.value, evidence)) return ok({ item: updated, evidence });
-      const activated = activate(updated, context.counts, context.nowMs);
+      if (item.state === 'active' || !canActivate(sources.value, evidence) ||
+        !hasActivePlace(item.fields.type, context.counts)) return ok({ item: updated, evidence });
+      const activated = move(updated, 'active', context.nowMs);
       return activated.ok ? ok({ item: activated.value, evidence }) : activated;
     }
     case 'applied':
@@ -236,8 +235,7 @@ export function applyCuratorDelta(
 }
 
 function activate(item: RuleItem, counts: ItemCounts, nowMs: number): CurationResult<RuleItem> {
-  const capacity = admit('active', item.fields.type, counts);
-  return capacity.ok ? move(item, 'active', nowMs) : capacity;
+  return hasActivePlace(item.fields.type, counts) ? move(item, 'active', nowMs) : curationErr('CURATION_LIMIT');
 }
 
 export function applyUserAction(

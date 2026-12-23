@@ -134,18 +134,30 @@ describe('item caps', () => {
   test.each([
     { active: { decision: 10, pitfall: 10, lesson: 10 }, candidates: 0 },
     { active: { decision: 10, pitfall: 0, lesson: 0 }, candidates: 0 },
-  ])('refuses activation at active counts $active without eviction', inventory => {
-    const pending = item('candidate');
-    expect(apply(add, null, undefined, inventory)).toMatchObject(error('CURATION_LIMIT'));
-    expect(applyUserAction(pending, 'accept', inventory, day)).toMatchObject(error('CURATION_LIMIT'));
-    expect(pending.state).toBe('candidate');
-    expect(inventory.active.decision).toBe(10);
+  ])('keeps an automatic addition a candidate at active counts $active', inventory => {
+    expect(apply(add, null, undefined, inventory)).toMatchObject({
+      ok: true, value: { item: { state: 'candidate', activeSinceMs: null } },
+    });
   });
 
-  test('refuses the fifty-first candidate without eviction', () => {
+  test('keeps new evidence on a candidate when automatic activation has no place', () => {
+    const pending = value(apply({ ...add, citations: [second] }, null)).item;
+    const inventory = { ...counts, active: { decision: 10, pitfall: 0, lesson: 0 }, candidates: 50 };
+    expect(apply({ kind: 'reinforce', itemId: pending.id, citations: [first] }, pending, undefined, inventory)).toMatchObject({
+      ok: true, value: { item: { state: 'candidate', sources: [expect.objectContaining({ sessionId: second.sessionId }),
+        expect.objectContaining({ sessionId: first.sessionId })] } },
+    });
+  });
+
+  test('refuses user accept and restore when the active places are full', () => {
+    const inventory = { ...counts, active: { decision: 10, pitfall: 0, lesson: 0 } };
+    expect(applyUserAction(item('candidate'), 'accept', inventory, day)).toMatchObject(error('CURATION_LIMIT'));
+    expect(applyUserAction(item('retired'), 'restore', inventory, day)).toMatchObject(error('CURATION_LIMIT'));
+  });
+
+  test('refuses a new candidate with its own code when the candidate places are full', () => {
     const inventory = { ...counts, candidates: 50 };
-    expect(apply({ ...add, citations: [first] }, null, undefined, inventory)).toMatchObject(error('CURATION_LIMIT'));
-    expect(inventory.candidates).toBe(50);
+    expect(apply({ ...add, citations: [first] }, null, undefined, inventory)).toMatchObject(error('CURATION_CANDIDATE_FULL'));
   });
 
   test('refuses a new session at twenty source sessions but accepts a repeat', () => {

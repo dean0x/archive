@@ -1250,6 +1250,51 @@ describe('the commit of a model reply', () => {
     expect(rig.snapshot().items[0]?.state).toBe('candidate');
   });
 
+  it('stores an automatic addition as a candidate when its active places are full', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    storeWrites(rig, {
+      items: Array.from({ length: 10 }, (_, index) => put(`lesson${index}`, 'lesson', `Line ${index}.`)),
+      budget: { maintenanceMs: T0, lastReviewMs: T0 },
+    });
+    rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Wait for space')]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.snapshot().items.find(item => item.fields.title === 'Wait for space')?.state).toBe('candidate');
+  });
+
+  it.each(['add', 'supersede'] as const)('skips a full candidate %s and commits the rest of the reply', async kind => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    const original = put('original', 'lesson', 'Keep the original.');
+    storeWrites(rig, {
+      items: [original, ...Array.from({ length: 50 }, (_, index) => put(`pending${index}`, 'lesson', `Line ${index}.`,
+        { state: 'candidate', activeSinceMs: null }))],
+      budget: { maintenanceMs: T0, lastReviewMs: T0 },
+    });
+    const skipped = addLesson([cite(ids[1]!, 1)], 'No candidate place');
+    if (skipped.kind !== 'add') throw new Error('The helper makes an add delta');
+    rig.script(answer(() => [
+      kind === 'add' ? skipped : { ...skipped, kind, itemId: itemId('original') },
+      addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Still store this'),
+    ]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed', reason: 'committed' });
+    const { items } = rig.snapshot();
+    expect(items).toHaveLength(52);
+    expect(items.find(item => item.id === itemId('original'))).toMatchObject({
+      state: 'active', sources: [{ sessionId: ids[0], gone: false }],
+    });
+    expect(items.find(item => item.fields.title === 'No candidate place')).toBeUndefined();
+    expect(items.find(item => item.fields.title === 'Still store this')?.state).toBe('active');
+    expect(rows(rig, 'SELECT op, item_id, to_state FROM ops ORDER BY id')).toEqual([
+      { op: 'candidate-full', item_id: null, to_state: null },
+      { op: 'add', item_id: expect.any(String), to_state: 'active' },
+    ]);
+    expect(positions(rig, ids).map(([, delivered]) => delivered)).toEqual([3, 3]);
+    expect(failureOf(rig).count).toBe(0);
+  });
+
   it('supersedes an active item with a replacement and records one op', async () => {
     const rig = createRig();
     const { ids, itemId } = await withLesson(rig);
