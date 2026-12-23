@@ -4,6 +4,7 @@ import type { AgentId, Checkout, ProjectId, SessionId } from './ids.js';
 declare const checkedProject: unique symbol;
 export interface ProjectRef {
   readonly root: string;
+  readonly storeDir: string;
   readonly projectId: ProjectId;
   readonly [checkedProject]: true;
 }

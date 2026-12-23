@@ -1,8 +1,7 @@
-import { join } from 'node:path';
 import { HOOK_EVENTS, INSTALL_HOOKS_MAX, NAMES, err, ok, parseInstall, parseJson } from '@internal/contract';
 import type { InstallHook, InstallState, ProjectRef, Result } from '@internal/contract';
 import { atomicWrite, readPrivate, removePrivate } from '../fsx.js';
-import { archivePath, guardPath } from '../guards.js';
+import { archivePath, guardPath, storePath } from '../guards.js';
 import { recheckProject } from '../project.js';
 import { HOOK_TIMEOUT_SECONDS, hookParts, hookSpecs, isNearMatch } from './hook-command.js';
 import type { HookCommandParts, HookCommandSource, HookSpec } from './hook-command.js';
@@ -17,12 +16,15 @@ const KEY_NAMES = Object.freeze(Object.keys(OWNED_KEYS)) as readonly (keyof Owne
 
 /** A guard that failed at a write step passed in the preflight, so something changed in between. */
 function writeGuard(p: ProjectRef): Result<void> {
-  const guard = guardPath(p, INSTALL_PATH, 'write');
+  const guard = guardPath(p, INSTALL_PATH, 'write', undefined, storePath(p, INSTALL_PATH));
   return guard.ok ? guard : err('CONCURRENT_CHANGE');
 }
 
 function readRecord(p: ProjectRef): Result<InstallState | undefined> {
-  const bytes = readPrivate(join(p.root, INSTALL_PATH), INSTALL_BYTES);
+  const path = storePath(p, INSTALL_PATH);
+  const safe = guardPath(p, INSTALL_PATH, 'read', undefined, path);
+  if (!safe.ok) return safe;
+  const bytes = readPrivate(path, INSTALL_BYTES);
   if (!bytes.ok) return bytes.error.code === 'NOT_FOUND' ? ok(undefined) : bytes;
   const json = parseJson(bytes.value.toString('utf8'));
   if (!json.ok) return err('UNTRUSTED_FILE');
@@ -49,7 +51,7 @@ export function install(p: ProjectRef): Result<void> {
     for (const key of KEY_NAMES) {
       if (Object.hasOwn(current.value.settings, key)) old[key] = current.value.settings[key];
     }
-    const saved = atomicWrite(join(p.root, INSTALL_PATH), `${JSON.stringify(old)}\n`);
+    const saved = atomicWrite(storePath(p, INSTALL_PATH), `${JSON.stringify(old)}\n`);
     if (!saved.ok) return saved.error.code === 'UNTRUSTED_FILE' ? err('CONCURRENT_CHANGE') : saved;
   }
   const written = mergeSettings(p, { keys: OWNED_KEYS });
@@ -82,7 +84,7 @@ export function recordHooks(p: ProjectRef, specs: readonly HookSpec[]): Result<v
   if (hooks.length === known.length && hooks.every((hook, index) => known[index] !== undefined && sameHook(hook, known[index]))) {
     return ok(undefined);
   }
-  const saved = atomicWrite(join(p.root, INSTALL_PATH), `${JSON.stringify({ ...record.value, hooks })}\n`);
+  const saved = atomicWrite(storePath(p, INSTALL_PATH), `${JSON.stringify({ ...record.value, hooks })}\n`);
   if (!saved.ok) return saved.error.code === 'UNTRUSTED_FILE' ? err('CONCURRENT_CHANGE') : saved;
   return ok(undefined);
 }
@@ -143,5 +145,5 @@ export function uninstall(p: ProjectRef): Result<void> {
   }
   const restored = removeSettings(p, { restore, unset });
   if (!restored.ok) return restored;
-  return removePrivate(join(p.root, INSTALL_PATH));
+  return removePrivate(storePath(p, INSTALL_PATH));
 }

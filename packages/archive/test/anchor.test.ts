@@ -42,6 +42,14 @@ it('refuses the reserved anchor name on read, write and remove', () => {
   expect(readFileSync(path)).toEqual(before);
 });
 
+it('reserves the store folder name even when it does not exist', () => {
+  const p = unwrap(checkActiveProject(initializedRoot(true)));
+  const name = NAMES.gitStoreDir;
+  expect(readAnchorSibling(p, name)).toEqual(err('BAD_INPUT'));
+  expect(writeAnchorSibling(p, name, Buffer.alloc(0))).toEqual(err('BAD_INPUT'));
+  expect(removeAnchorSibling(p, name)).toEqual(err('BAD_INPUT'));
+});
+
 it('refuses a linked sibling on write and remove', () => {
   const root = initializedRoot(true);
   const p = unwrap(checkActiveProject(root));

@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
-import { emptyRoot, initializedRoot, OTHER_ID, PROJECT_ID, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
+import { emptyRoot, initializedRoot, PROJECT_ID, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { preflightInit } from '../src/install/preflight.js';
@@ -70,21 +70,6 @@ const REFUSALS = [
     arrange: (root: string) => mkdirSync(join(root, NAMES.dataDir), { mode: 0o700 }),
   },
   {
-    code: 'UNTRUSTED_FILE', git: true, probe: probeOk,
-    arrange: (root: string) => {
-      mkdirSync(join(root, NAMES.dataDir), { mode: 0o700 });
-      writeFileSync(join(root, NAMES.dataDir, 'other-tool.txt'), 'x', { mode: 0o600 });
-    },
-  },
-  {
-    code: 'UNTRUSTED_FILE', git: true, probe: probeOk,
-    arrange: (root: string) => {
-      mkdirSync(join(root, NAMES.dataDir), { mode: 0o700 });
-      writeFileSync(join(root, NAMES.dataDir, NAMES.project), projectBytes(), { mode: 0o600 });
-      writeFileSync(join(root, NAMES.gitDir, NAMES.anchor), `${OTHER_ID}\n`, { mode: 0o600 });
-    },
-  },
-  {
     code: 'TRACKED_FILES', git: true, probe: probeOk,
     arrange: (root: string) => {
       mkdirSync(join(root, NAMES.dataDir), { mode: 0o700 });
@@ -107,7 +92,7 @@ it.each(REFUSALS)('refuses with $code and leaves the tree and the settings byte-
 it('reports the first failure in the order of the contract when several fail', () => {
   const root = fresh(true);
   settings(root, '{"a":');
-  mkdirSync(join(root, NAMES.dataDir), { mode: 0o700 });
+  mkdirSync(join(root, NAMES.gitDir, NAMES.gitStoreDir), { mode: 0o700 });
   expect(preflightInit(root, { probe: probeMissing })).toEqual(err('FTS5_MISSING'));
   expect(preflightInit(root, { probe: probeOk })).toEqual(err('SETTINGS_UNPARSABLE'));
   settings(root, '{}');

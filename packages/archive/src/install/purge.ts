@@ -3,10 +3,9 @@ import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectId, ProjectRef, Result } from '@internal/contract';
 import { inspectPrivate, removePrivate, statPath, syncDirectory } from '../fsx.js';
-import { checkCommonDirFile, readProjectFile } from '../guards.js';
+import { checkCommonDirFile, readAnchorId, readProjectFile, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
 import { recheckProject, resolveInstallProject } from '../project.js';
-import { readAnchorId } from './preflight.js';
 import { checkUntracked, listTempFolders, newTempPath } from './temp-folders.js';
 import { checkRemovalFolder, collectTree, removeTree } from './tree.js';
 
@@ -43,7 +42,12 @@ export function checkRemovalFolders(location: ProjectLocation): Result<void> {
  */
 export function checkPurgeAllowed(p: ProjectRef): Result<void> {
   const location = recheckProject(p);
-  return location.ok ? checkRemovalFolders(location.value) : location;
+  return location.ok ? checkPurgeTarget(location.value) : location;
+}
+
+function checkPurgeTarget(location: ProjectLocation): Result<void> {
+  if (location.storeDir !== storePath({ root: location.root }, NAMES.dataDir)) return err('UNTRUSTED_FILE');
+  return checkRemovalFolders(location);
 }
 
 /** The anchor belongs to the project that is gone. A later `init` writes a new one. */
@@ -66,7 +70,7 @@ export function purgeData(p: ProjectRef, options: PurgeOptions = {}): Result<voi
   const reached = options.reached ?? (() => undefined);
   const location = recheckProject(p);
   if (!location.ok) return location;
-  const safe = checkRemovalFolders(location.value);
+  const safe = checkPurgeTarget(location.value);
   if (!safe.ok) return safe;
   const data = join(p.root, NAMES.dataDir);
   const tree = collectTree(data);
@@ -124,9 +128,11 @@ export function finishPurge(root: string): Result<boolean> {
   if (!located.ok) return located;
   const location = located.value;
   if (location.root !== root) return err('CONCURRENT_CHANGE');
+  const selected = statPath(location.storeDir);
+  if (!selected.ok) return selected;
+  if (selected.value !== undefined) return ok(false);
   const data = statPath(join(root, NAMES.dataDir));
   if (!data.ok) return data;
-  // A data folder means that no purge stopped halfway. `init` and the normal purge own that state.
   if (data.value !== undefined) return ok(false);
   const safe = checkRemovalFolders(location);
   if (!safe.ok) return safe;
@@ -151,7 +157,7 @@ export function findPurgeLeftover(cwd: string): Result<PurgeLeftover> {
   if (!located.ok) return located;
   const location = located.value;
   const removalRefused = !checkRemovalFolders(location).ok;
-  const data = statPath(join(location.root, NAMES.dataDir));
+  const data = statPath(location.storeDir);
   if (!data.ok) return data;
   if (data.value !== undefined) return ok({ root: location.root, folders: 0, anchor: false, removalRefused });
   const names = listTempFolders(location.root);

@@ -1,21 +1,20 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { NAMES, err, ok, parseProjectId } from '@internal/contract';
-import type { ProjectId, Result } from '@internal/contract';
-import { readPrivate, readUserFile, statPath } from '../fsx.js';
-import { gitCommonDir, gitTracked } from '../git.js';
-import { PROJECT_PATH, archivePath, checkAdoptable, checkCommonDirFile, readProjectId } from '../guards.js';
+import { NAMES, err, ok } from '@internal/contract';
+import type { Result } from '@internal/contract';
+import { readUserFile, statPath } from '../fsx.js';
+import { PROJECT_PATH, archivePath, checkAdoptable, guardPath, readAnchorId, readProjectId, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
-import { resolveInstallProject } from '../project.js';
+import { checkLegacyGitStore, resolveInstallProject } from '../project.js';
 import { probeFts5 } from './fts5.js';
 import { readSettings } from './settings-file.js';
 
-const ID_BYTES = 64;
 const FILE_BYTES = 4 * 1024 * 1024;
 
-/** What the read-only preflight found. `createProject` checks the same facts again at its write step. */
+/** The root and store that passed the read-only preflight. */
 export interface InitPlan {
   readonly root: string;
+  readonly storeDir: string;
 }
 
 export interface PreflightOptions {
@@ -25,29 +24,20 @@ export interface PreflightOptions {
   readonly probe?: (node: string) => Result<void>;
 }
 
-/** The id that the git anchor holds, or null when there is no anchor. An anchor that fails its checks gives `UNTRUSTED_FILE`. */
-export function readAnchorId(location: ProjectLocation): Result<ProjectId | null> {
-  if (location.commonDir === null) return ok(null);
-  const guard = checkCommonDirFile(location, NAMES.anchor);
-  if (!guard.ok) return guard;
-  const bytes = readPrivate(join(location.commonDir, NAMES.anchor), ID_BYTES);
-  if (!bytes.ok) return bytes.error.code === 'NOT_FOUND' ? ok(null) : bytes;
-  const text = bytes.value.toString('utf8');
-  const id = parseProjectId(text.endsWith('\n') ? text.slice(0, -1) : text);
-  return id.ok ? id : err('UNTRUSTED_FILE');
-}
-
 /** A digest of the files that `init` writes. A run that changes nothing leaves it equal. */
 export function installFingerprint(root: string): Result<string> {
-  const git = gitCommonDir(root);
-  if (!git.ok) return git;
-  const commonDir = git.value;
+  const location = resolveInstallProject(root);
+  if (!location.ok) return location;
+  const { commonDir } = location.value;
   const hash = createHash('sha256');
-  const paths = [
-    join(root, NAMES.claudeDir, NAMES.settingsLocal), join(root, PROJECT_PATH),
-    join(root, NAMES.dataDir, NAMES.ignoreFile), join(root, archivePath(NAMES.install)),
-    ...(commonDir === null ? [] : [join(commonDir, NAMES.anchor)]),
-  ];
+  const paths = [join(root, NAMES.claudeDir, NAMES.settingsLocal)];
+  for (const rel of [PROJECT_PATH, join(NAMES.dataDir, NAMES.ignoreFile), archivePath(NAMES.install)]) {
+    const path = storePath(location.value, rel);
+    const safe = guardPath(location.value, rel, 'read', undefined, path);
+    if (!safe.ok) return safe;
+    paths.push(path);
+  }
+  if (commonDir !== null) paths.push(join(commonDir, NAMES.anchor));
   for (const path of paths) {
     const file = readUserFile(path, FILE_BYTES);
     hash.update(path).update(file.ok && file.value !== undefined ? file.value.bytes : '-');
@@ -55,12 +45,21 @@ export function installFingerprint(root: string): Result<string> {
   return ok(hash.digest('hex'));
 }
 
-function checkAnchor(location: ProjectLocation, data: 'absent' | 'adopt'): Result<void> {
+/** Check the selected store before the install writes any file. */
+export function checkInstallStore(location: ProjectLocation): Result<void> {
+  const adoptable = checkAdoptable(location);
+  if (!adoptable.ok) return adoptable;
   const anchor = readAnchorId(location);
   if (!anchor.ok) return anchor;
-  if (data === 'absent' || anchor.value === null) return ok(undefined);
-  const id = readProjectId(location);
-  return id.ok && id.value === anchor.value ? ok(undefined) : err('UNTRUSTED_FILE');
+  if (location.commonDir !== null) {
+    const folder = statPath(location.storeDir);
+    if (!folder.ok) return folder;
+    if (folder.value !== undefined) {
+      const id = readProjectId(location);
+      if (!id.ok || id.value !== anchor.value) return err('UNTRUSTED_FILE');
+    }
+  }
+  return checkLegacyGitStore(location);
 }
 
 /**
@@ -77,26 +76,16 @@ export function preflightInit(cwd: string, options: PreflightOptions = {}): Resu
     if (located.error.code === 'UNTRUSTED_FILE') {
       const fts5 = probe(node);
       if (!fts5.ok) return fts5;
+      const settings = readSettings(cwd);
+      if (!settings.ok) return settings;
     }
     return located;
   }
   const location = located.value;
   const fts5 = probe(node);
   if (!fts5.ok) return fts5;
-  // The read checks the claude folder first, then parses the settings.
   const settings = readSettings(location.root);
   if (!settings.ok) return settings;
-  const adoptable = checkAdoptable(location.root);
-  if (!adoptable.ok) return adoptable;
-  const folder = statPath(join(location.root, NAMES.dataDir));
-  if (!folder.ok) return err('UNTRUSTED_FILE');
-  const data = folder.value === undefined ? 'absent' : 'adopt';
-  const anchor = checkAnchor(location, data);
-  if (!anchor.ok) return anchor;
-  if (location.commonDir !== null) {
-    const tracked = gitTracked(location.root, NAMES.dataDir);
-    if (!tracked.ok) return tracked;
-    if (tracked.value) return err('TRACKED_FILES');
-  }
-  return ok({ root: location.root });
+  const store = checkInstallStore(location);
+  return store.ok ? ok({ root: location.root, storeDir: location.storeDir }) : store;
 }

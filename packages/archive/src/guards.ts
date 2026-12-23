@@ -2,7 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, join, normalize, sep } from 'node:path';
 import {
-  NAMES, err, ok, parseAnchorSiblingName, parseIndexName, parseJson, parseProject, parseStagingName,
+  NAMES, err, ok, parseAnchorSiblingName, parseIndexName, parseJson, parseProject, parseProjectId, parseStagingName,
 } from '@internal/contract';
 import type { ProjectId, ProjectRef, Result } from '@internal/contract';
 import { inspectPrivate, listPrivateDir, readPrivate, statPath } from './fsx.js';
@@ -20,7 +20,14 @@ const ARCHIVE_FILES: ReadonlySet<string> = new Set([
 const SIDECARS = [NAMES.journalSuffix, NAMES.walSuffix, NAMES.shmSuffix];
 
 export type GuardMode = 'read' | 'write';
-export type ProjectLocation = { readonly root: string; readonly commonDir: string | null };
+type StoreLocation = Pick<ProjectRef, 'root' | 'storeDir'>;
+export type ProjectLocation = StoreLocation & { readonly commonDir: string | null };
+type StoreInput = Pick<ProjectRef, 'root'> & Partial<Pick<ProjectRef, 'storeDir'>>;
+
+/** Map a guarded logical store path to its location on disk. */
+export function storePath(p: StoreInput, relPath: string): string {
+  return join(p.storeDir ?? join(p.root, NAMES.dataDir), relPath.slice(NAMES.dataDir.length + 1));
+}
 
 export const PROJECT_PATH = join(NAMES.dataDir, NAMES.project);
 
@@ -54,7 +61,9 @@ function leafKind(parts: readonly string[]): PathKind | undefined {
 }
 
 /** Check a root-relative path. Absence is safe; the operation decides whether a file must exist. */
-export function guardPath(p: Pick<ProjectRef, 'root'>, relPath: string, mode: GuardMode, stat?: PathStat): Result<void> {
+export function guardPath(
+  p: StoreInput, relPath: string, mode: GuardMode, stat?: PathStat, expectedPath?: string,
+): Result<void> {
   const parts = relPath.split(sep);
   if ((mode !== 'read' && mode !== 'write') || !isAbsolute(p.root) || normalize(p.root) !== p.root ||
     parts.length > MAX_DEPTH || !parts.every(component)) return err('UNTRUSTED_FILE');
@@ -63,9 +72,17 @@ export function guardPath(p: Pick<ProjectRef, 'root'>, relPath: string, mode: Gu
     return lock.ok ? ok(undefined) : lock;
   }
   if (parts[0] !== NAMES.dataDir) return err('UNTRUSTED_FILE');
-  let path = p.root;
+  const data = storePath(p, NAMES.dataDir);
+  const commonDir = join(p.root, NAMES.gitDir);
+  if (data !== join(p.root, NAMES.dataDir)) {
+    // A caller must operate on the same path that passed the guard.
+    if (data !== join(commonDir, NAMES.gitStoreDir) || expectedPath !== storePath(p, relPath)) return err('UNTRUSTED_FILE');
+    const common = ownerPath(commonDir, 'directory', stat);
+    if (!common.ok || !common.value) return err('UNTRUSTED_FILE');
+  }
+  let path = data;
   for (const [i, part] of parts.entries()) {
-    path = join(path, part);
+    if (i > 0) path = join(path, part);
     const prefixKind = leafKind(parts.slice(0, i + 1));
     if (i < parts.length - 1 && prefixKind === 'file') return err('UNTRUSTED_FILE');
     const kind = i === parts.length - 1 ? prefixKind : 'directory';
@@ -99,27 +116,32 @@ export function readProjectFile(path: string): Result<ProjectId> {
 }
 
 /** Read the project id from `project.json` after the path guard. */
-export function readProjectId(p: Pick<ProjectRef, 'root'>): Result<ProjectId> {
-  const guard = guardPath(p, PROJECT_PATH, 'read');
-  return guard.ok ? readProjectFile(join(p.root, PROJECT_PATH)) : guard;
+export function readProjectId(p: StoreInput): Result<ProjectId> {
+  const path = storePath(p, PROJECT_PATH);
+  const guard = guardPath(p, PROJECT_PATH, 'read', undefined, path);
+  return guard.ok ? readProjectFile(path) : guard;
 }
 
 /**
  * Check an existing data folder before `init` adopts it. A folder that has no valid `project.json` belongs to
  * another tool or to nobody, so it is refused; a later purge must never remove files that this tool did not write.
  */
-export function checkAdoptable(root: string, stat?: PathStat): Result<void> {
-  const data = inspectPrivate(join(root, NAMES.dataDir), 'directory', stat);
+export function checkAdoptable(input: string | StoreLocation, stat?: PathStat): Result<void> {
+  const p = typeof input === 'string' ? { root: input } : input;
+  const folder = storePath(p, NAMES.dataDir);
+  const safe = guardPath(p, NAMES.dataDir, 'read', stat, folder);
+  if (!safe.ok) return safe;
+  const data = inspectPrivate(folder, 'directory', stat);
   if (!data.ok) return data;
   if (data.value === undefined) return ok(undefined);
-  if (!readProjectId({ root }).ok) return err('UNTRUSTED_FILE');
+  if (!readProjectId(p).ok) return err('UNTRUSTED_FILE');
   const paths: string[] = [NAMES.dataDir];
   for (let scanned = 0; scanned < MAX_ADOPT_ENTRIES; scanned += 1) {
     const relPath = paths.pop();
     if (relPath === undefined) return ok(undefined);
-    const guarded = guardPath({ root }, relPath, 'read', stat);
+    const path = storePath(p, relPath);
+    const guarded = guardPath(p, relPath, 'read', stat, path);
     if (!guarded.ok) return guarded;
-    const path = join(root, relPath);
     const item = inspectPrivate(path, undefined, stat);
     if (!item.ok) return item;
     if (item.value === undefined && relPath !== NAMES.dataDir) return err('UNTRUSTED_FILE');
@@ -142,14 +164,32 @@ function ownerPath(path: string, kind: PathKind, stat?: PathStat): Result<boolea
   return rightType && item.value.uid === BigInt(process.getuid?.() ?? -1) ? ok(true) : err('UNTRUSTED_FILE');
 }
 
-export function checkCommonDirFile(p: ProjectLocation, name: string, stat?: PathStat): Result<void> {
+type CommonLocation = Pick<ProjectLocation, 'root' | 'commonDir'>;
+
+export function checkCommonDir(p: CommonLocation, stat?: PathStat): Result<string> {
   if (p.commonDir === null) return err('NO_ANCHOR');
-  if (name !== NAMES.anchor && name !== NAMES.gitInstallLock && !parseAnchorSiblingName(name).ok) return err('BAD_INPUT');
   if (p.commonDir !== join(p.root, NAMES.gitDir)) return err('UNTRUSTED_FILE');
   const dir = ownerPath(p.commonDir, 'directory', stat);
-  if (!dir.ok || !dir.value) return err('UNTRUSTED_FILE');
-  const file = inspectPrivate(join(p.commonDir, name), 'file', stat);
+  return dir.ok && dir.value ? ok(p.commonDir) : err('UNTRUSTED_FILE');
+}
+
+export function checkCommonDirFile(p: CommonLocation, name: string, stat?: PathStat): Result<void> {
+  if (name !== NAMES.anchor && name !== NAMES.gitInstallLock && !parseAnchorSiblingName(name).ok) return err('BAD_INPUT');
+  const dir = checkCommonDir(p, stat);
+  if (!dir.ok) return dir;
+  const file = inspectPrivate(join(dir.value, name), 'file', stat);
   return file.ok ? ok(undefined) : file;
+}
+
+export function readAnchorId(p: CommonLocation): Result<ProjectId | null> {
+  if (p.commonDir === null) return ok(null);
+  const guard = checkCommonDirFile(p, NAMES.anchor);
+  if (!guard.ok) return guard;
+  const bytes = readPrivate(join(p.commonDir, NAMES.anchor), 64);
+  if (!bytes.ok) return bytes.error.code === 'NOT_FOUND' ? ok(null) : bytes;
+  const text = bytes.value.toString('utf8');
+  const id = parseProjectId(text.endsWith('\n') ? text.slice(0, -1) : text);
+  return id.ok ? id : err('UNTRUSTED_FILE');
 }
 
 export function checkClaudeDir(root: string, stat?: PathStat): Result<void> {

@@ -25,6 +25,35 @@ it('refuses wrong modes, links, foreign owners and traversal', () => {
   expect(guardPath(p, `${NAMES.dataDir}/../other`, 'write')).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
 });
 
+it.each(['file', 'link', 'open mode'])('refuses an invalid common store: %s', form => {
+  const root = initializedRoot(true);
+  const store = join(root, NAMES.gitDir, NAMES.gitStoreDir);
+  if (form === 'file') writeFileSync(store, '', { mode: 0o600 });
+  else if (form === 'link') symlinkSync(join(root, NAMES.dataDir), store);
+  else { mkdirSync(store); chmodSync(store, 0o755); }
+  expect(checkActiveProject(root)).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
+});
+
+it('checks the owner of the selected common store', () => {
+  const root = initializedRoot(true);
+  const storeDir = join(root, NAMES.gitDir, NAMES.gitStoreDir);
+  mkdirSync(storeDir, { mode: 0o700 });
+  expect(guardPath({ root, storeDir }, NAMES.dataDir, 'read', undefined, storeDir)).toEqual(ok(undefined));
+  const denied = guardPath({ root, storeDir }, NAMES.dataDir, 'read', path => {
+    const stat = lstatSync(path, { bigint: true });
+    return path === storeDir ? Object.assign(stat, { uid: stat.uid + 1n }) : stat;
+  }, storeDir);
+  expect(denied).toEqual(err('UNTRUSTED_FILE'));
+});
+
+it('refuses a guard for a path outside the selected store', () => {
+  const root = initializedRoot(true);
+  const storeDir = join(root, NAMES.gitDir, NAMES.gitStoreDir);
+  mkdirSync(storeDir, { mode: 0o700 });
+  expect(guardPath({ root, storeDir }, NAMES.dataDir, 'write', undefined, join(root, NAMES.dataDir)))
+    .toEqual(err('UNTRUSTED_FILE'));
+});
+
 it('blocks all writers on an untrusted writer file but not an index file', () => {
   const root = initializedRoot();
   const p = unwrap(checkActiveProject(root));
@@ -131,7 +160,7 @@ it('stops the non-Git parent walk at a data folder that the tool did not create'
   expect(snapshot(root)).toEqual(before);
 });
 
-it('refuses a tracked data folder that a clone created with loose modes', () => {
+it('does not adopt a tracked data folder that a clone created with loose modes', () => {
   const root = emptyRoot(true);
   const data = join(root, NAMES.dataDir);
   mkdirSync(data);
@@ -140,7 +169,7 @@ it('refuses a tracked data folder that a clone created with loose modes', () => 
   runGit(root, ['add', '-f', '--', join(NAMES.dataDir, NAMES.project)]);
   const tree = () => snapshot(root).filter(entry => entry.name !== NAMES.gitDir && !entry.name.startsWith(`${NAMES.gitDir}/`));
   const before = tree();
-  expect(checkActiveProject(root)).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
+  expect(checkActiveProject(root)).toMatchObject({ error: { code: 'NOT_ACTIVE' } });
   expect(tree()).toEqual(before);
 });
 

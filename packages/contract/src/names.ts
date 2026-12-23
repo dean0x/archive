@@ -9,6 +9,7 @@ export const CLI_COMMAND_NAME = 'archive';
 
 export const NAMES = Object.freeze({
   dataDir: '.archive',
+  gitStoreDir: 'archive-store',
   // `init` builds the data folder under this prefix and renames it. A crash can leave one behind.
   dataTempPrefix: '.archive-tmp-',
   ignoreFile: '.gitignore',

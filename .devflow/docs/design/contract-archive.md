@@ -46,7 +46,7 @@ Design rule: everything is scoped to a project folder; nothing is global by defa
 `resolveProject(cwd)` finds the project root in this order:
 1. If `cwd` is inside a git work tree, the root is the top level of the **main** worktree. Find it with `git rev-parse --path-format=absolute --git-common-dir` (argv, no shell, a time limit, control characters refused). If that path ends in `/.git`, the root is its parent folder. Linked worktrees thus map to the root of their main worktree.
 2. If `cwd` is not inside a git work tree, the root is the nearest ancestor folder (or `cwd`) that holds `.archive/project.json`.
-3. Bare repos and a `--git-common-dir` that does not end in `/.git` give `NOT_A_PROJECT`.
+3. Submodules, separate git folders and bare repositories give `NOT_A_PROJECT`. A linked worktree must point to the main checkout’s `.git` folder.
 4. `init` refuses a root that is `/` or the home folder (`ROOT_REFUSED`).
 
 - A hook resolves the root from `CLAUDE_PROJECT_DIR` (the folder where the session started), not from the payload `cwd`. The payload `cwd` follows `cd` and worktree entry. If `CLAUDE_PROJECT_DIR` is absent, the hook uses the `cwd` of the first source entry (9.1b).
@@ -63,12 +63,12 @@ Design rule: everything is scoped to a project folder; nothing is global by defa
 - `remote` is information only: the origin URL with no userinfo, no query and no fragment, then redacted (7.2).
 - **Trust anchor (git projects).** `init` also writes the `project_id` to `<git common dir>/archive-anchor`, mode 0600. A clone or a pull cannot write this file. A git project is active only if the anchor equals `project.json`.
 - **Non-git projects.** No anchor is possible. `init` adopts an existing `.archive/` only if it holds this tool's own marker, a `project.json` that passes `guardPath` and parses as above, and every file in it passes `guardPath`; else it reports `UNTRUSTED_FILE` and stops, and it changes nothing. An empty `.archive/` and a `.archive/` of another tool have no marker, so both are refused. A second `init` is thus `already initialized`. A copied or extracted folder of the same user passes the guards: a known limit.
-- **Anchor siblings.** Only the archive touches the git common dir. It exports `writeAnchorSibling(p, name, bytes)`, `readAnchorSibling(p, name)` and `removeAnchorSibling(p, name)` (an absent file is ok). `name` must match `^archive-[a-z0-9-]{1,40}$` and is not `archive-anchor`. Content is at most 4 KB. The file is mode 0600, owned by the current user, and never a link. Writes use a temp file and a rename. In a non-git project both calls return `NO_ANCHOR`: the guards of 2.4 are then the only trust check, and a copied folder is a known limit.
+- **Anchor siblings.** Only the archive touches the git common dir. It exports `writeAnchorSibling(p, name, bytes)`, `readAnchorSibling(p, name)` and `removeAnchorSibling(p, name)` (an absent file is ok). `name` must match `^archive-[a-z0-9-]{1,40}$` and is not `archive-anchor` or `archive-store`. Content is at most 4 KB. The file is mode 0600, owned by the current user, and never a link. Writes use a temp file and a rename. In a non-git project both calls return `NO_ANCHOR`: the guards of 2.4 are then the only trust check, and a copied folder is a known limit.
 
 ### 2.3 Data folder
 
 ```
-<root>/.archive/                # the name follows the package name
+<store>/
   .gitignore                    # one line: *
   project.json
   archive/
@@ -88,17 +88,20 @@ Design rule: everything is scoped to a project folder; nothing is global by defa
   curation/                     # owned by the curation package
 ```
 
-- `init` writes `<root>/.archive/.gitignore` with the single line `*`. `init` never edits a tracked `.gitignore` or `.git/info/exclude`.
+- `init` writes `<store>/.gitignore` with the single line `*`. `init` never edits a tracked `.gitignore` or `.git/info/exclude`.
 - Files are mode 0600. Folders are mode 0700.
-- `.archive` is a common folder name. The archive owns an existing `.archive/` only if it holds this tool's `project.json` (2.2). It never adopts, writes into or purges (7.5) any other `.archive/`.
+- In a git project, use `<git common dir>/archive-store/` if it exists. If it does not exist, use `.archive/` only if its identity agrees with the anchor.
+- If neither folder qualifies, create `archive-store/`. Leave any unrelated `.archive/` untouched.
+- In a folder without git, keep `<root>/.archive/` and apply the adoption checks of 2.2.
+- `ProjectRef.storeDir` gives the absolute store path. `storePath` maps logical paths that start with `.archive` to this path.
 - The record is the truth. The index is a cache. Capture never depends on the index (5.4).
 
 ### 2.4 Guards
 
 A cloned or pulled repo can carry files under `.archive/` and `.claude/` that this module did not write. The archive exports three guards. Each returns a `Result` and fails closed on any error or time-out.
 
-- `guardPath(p, relPath, mode: "read" | "write"): Result<void>`. For every path under `.archive/` that the archive reads, opens, creates, appends, renames or deletes (index files, lock, logs and `.gitignore` included):
-  - no path part from `<root>/.archive` down is a symbolic link (`lstat`);
+- `guardPath(p, relPath, mode: "read" | "write"): Result<void>`. For every path under the store that the archive reads, opens, creates, appends, renames or deletes (index files, lock, logs and `.gitignore` included):
+  - no path part from the store folder down is a symbolic link (`lstat`);
   - the current user owns each part;
   - each file has mode 0600 and each folder mode 0700;
   - creates use `O_CREAT|O_EXCL|O_NOFOLLOW` (temp files too); appends use `O_NOFOLLOW`, then `fstat` checks owner and mode.
@@ -110,8 +113,8 @@ A cloned or pulled repo can carry files under `.archive/` and `.claude/` that th
 - `checkActiveProject(root): Result<ProjectRef>`. The project is active only if all hold:
   - `project.json` parses and passes `guardPath`;
   - for a git project, the trust anchor (2.2) equals `project_id`;
-  - for a git project, `git ls-files -z -- .archive` lists no path (`TRACKED_FILES`); a tracked `.claude/settings.local.json` is a `checkClaudeDir` matter only;
-  - for a git project, `git check-ignore -q .archive/archive` succeeds (`NOT_IGNORED`).
+  - for a legacy git store, `git ls-files -z -- .archive` lists no path (`TRACKED_FILES`); a tracked `.claude/settings.local.json` is a `checkClaudeDir` matter only;
+  - for a legacy git store, `git check-ignore -q .archive/archive` succeeds (`NOT_IGNORED`).
   The hook parent checks only the first two (no git call). The capture worker, `init`, `doctor` and the MCP server at start check all four.
 - `checkClaudeDir(root): Result<void>`. `SETTINGS_UNTRUSTED` when:
   - `.claude`, `.claude/skills` or `.claude/settings.local.json` is a symbolic link or has another owner; or
@@ -369,14 +372,15 @@ Design rule: no manual user step except sign-in.
 ### 9.1 One `init`
 - `packages/cli` ships the one bin. Both archive and curation export `install(p)`, `uninstall(p)` and `doctor(p)`. Archive exports a list of hook handlers. Curation exports the `createHandlers({ entry })` factory.
 - `init` runs in the project folder and does these steps, in this order:
-  1. **Preflight, read only:** probe FTS5 (1); resolve the root and refuse `/` and home (2.1); `checkClaudeDir` (2.4); parse `settings.local.json` (9.2); check any existing `.archive/` (2.2); for git, check that nothing under `.archive` is tracked. The first failure stops `init` with its code, and no file changes. Codes come in this order: `ROOT_REFUSED`, `NOT_A_PROJECT`, `FTS5_MISSING`, `SETTINGS_UNTRUSTED`, `SETTINGS_UNPARSABLE`, `UNTRUSTED_FILE`, `TRACKED_FILES`.
-  2. `archive.install(p)`: resolve the root (2.1), write `project.json` and the trust anchor if absent (2.2), write `.archive/.gitignore` (2.3), write the settings of 9.3 and save the old values in `install.json`.
+  1. **Preflight, read only:** probe FTS5 (1); resolve the root and refuse `/` and home (2.1); `checkClaudeDir` (2.4); parse `settings.local.json` (9.2); check the selected store (2.2–2.4). The first failure stops `init` with its code, and no file changes. Codes come in this order: `ROOT_REFUSED`, `NOT_A_PROJECT`, `FTS5_MISSING`, `SETTINGS_UNTRUSTED`, `SETTINGS_UNPARSABLE`, `UNTRUSTED_FILE`, `TRACKED_FILES`.
+  2. `archive.install(p)`: resolve the root (2.1), write `project.json` and the trust anchor if absent (2.2), write the store’s `.gitignore` (2.3), write the settings of 9.3 and save the old values in `install.json`.
   3. `curation.install(p)`.
   4. Record the exact hook commands in `install.json` (`hooks`, 9.3), then write the hook entries (9.2) for the union of the events that the handler lists need.
   5. Register the recall MCP server (9.6).
 - `init` is idempotent. A second run changes nothing and reports `already initialized`. After a partial run (a crash between steps), a new run completes the missing steps; `install.json` is written before the first settings change, and the hook commands are recorded before their entries are written, so the old values and the commands that `uninstall` must remove are never lost.
-- `init` makes `.archive/` in one safe step. It builds the folder under the temp name `.archive-tmp-<12 hex digits>` (the prefix is `NAMES.dataTempPrefix`) with `project.json`, `.gitignore` and `archive/`. It flushes the files, then renames the folder to `.archive/`. A crash never leaves an empty `.archive/`, or one without a valid `project.json`.
-- The next `init` sweeps the temp folders. A purge that stopped after its rename leaves one too (7.5). The sweep and a purge do not call `guardPath`. They apply these checks to each entry that they walk: owner is the current user, mode 0700 for a folder and 0600 for a file, one hard link for a file, no symbolic link, depth at most 64, at most 100,000 entries. The sweep and the finish of a stopped purge remove a temp folder only if every entry passes and, in a git project, git tracks no path in it. Else the finish stops with `TRACKED_FILES` (or the code of the failed entry), and the `init` sweep leaves the folder and goes on. Both apply the removal policy of 7.5. They never follow a link and never touch the folder of another tool. The name shape, the private modes and the untracked check show that. A name alone is never proof.
+- `init` builds a new store beside its target under `.archive-tmp-<12 hex digits>`. It writes `project.json`, `.gitignore` and `archive/`. It flushes the files and then renames the folder to the target. A crash cannot publish an incomplete store.
+- The next `init` checks temp folders beside the store. In a git project, it requires a project file with the same identity as the anchor. It checks that git tracks nothing in a temp folder in the worktree.
+- The sweep and purge require the current user as owner, mode 0700 for folders, and mode 0600 and one hard link for files. They refuse symbolic links. They process at most 64 levels and 100,000 entries. Both apply the removal policy of 7.5. A name alone is not proof.
 - `init` and `uninstall` run one at a time per project: each holds an install lock through an exclusive SQLite transaction, as in 2.5. For git it is `<git common dir>/archive-install.lock`; for non-git it is `<root>/.archive-install.lock`. Both paths depend only on the project, not on the env of the caller, and both are outside the folder that `--purge` deletes, so a waiter and a new `init` always lock the same file. The non-git lock file gets the `guardPath` file rules (regular file, owner, 0600, `O_NOFOLLOW`; its folder is the root, checked by 2.1). `--purge` keeps it; `doctor` names it. The lock file is created after the read-only preflight and before the first write, and it passes `guardPath`. A second run waits at most 2 s, then gives `LOCK_BUSY`. Each step checks its target again at write time (`guardPath`, tracked state, settings bytes); a change since the preflight gives `CONCURRENT_CHANGE`, and the steps already done stay valid for a retry.
 - `uninstall` first finds the hook entries that it owns, under the install lock and before any participant or settings change. A hook entry is owned if its command equals, exactly, a command that `init` recorded in `install.json` or the command that this node binary and cli entry write now (9.2). If nothing is recorded and the hook command does not resolve, it gives `BAD_INPUT`. If no owned entry exists and a near match exists, it gives `SETTINGS_UNTRUSTED`. So a refusal changes nothing. Then it removes the hook entries, calls both `uninstall(p)` functions, which restore the old values from `install.json`, and removes the MCP registration. It keeps `.archive/` unless the user adds `--purge`.
 - `uninstall --purge` removes the data by the steps of 7.5. It does not call `guardPath` itself. It applies the walk checks of the temp-folder sweep above to each entry and never follows a link. It refuses with `UNTRUSTED_FILE` when the project root, the git folder, or the folder that holds the tree is writable by others (o+w) without the sticky bit (7.5, removal policy). With no active project, it finishes a purge that stopped after its rename (7.5).

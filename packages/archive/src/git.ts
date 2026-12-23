@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { isAbsolute, normalize } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { NAMES, err, ok, parseCommitSha } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { statPath } from './fsx.js';
@@ -32,18 +32,44 @@ function runGit(cwd: string, args: readonly string[]): Result<GitExit> {
   }
 }
 
-export function gitCommonDir(cwd: string): Result<string | null> {
-  const git = runGit(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--is-inside-work-tree', '--is-bare-repository']);
+type GitLayout = { readonly common: string; readonly admin: string; readonly top: string };
+
+function absoluteGitPath(path: string | undefined): path is string {
+  return path !== undefined && isAbsolute(path) && normalize(path) === path && !CONTROL.test(path);
+}
+
+function gitLayout(cwd: string): Result<GitLayout | null> {
+  const git = runGit(cwd, [
+    'rev-parse', '--path-format=absolute', '--git-common-dir', '--absolute-git-dir', '--show-toplevel',
+    '--is-inside-work-tree', '--is-bare-repository', '--show-superproject-working-tree',
+  ]);
   if (!git.ok) return err('NOT_A_PROJECT');
   const { status, stdout, stderr } = git.value;
   if (status === 128 && stdout.length === 0 && NO_REPO.equals(stderr)) return ok(null);
   if (status !== 0) return err('NOT_A_PROJECT');
-  const [dir, inside, bare, end, extra] = stdout.toString('utf8').split('\n', 5);
-  if (dir === undefined || !Buffer.from(`${dir}\n${inside}\n${bare}\n`).equals(stdout) || !isAbsolute(dir) ||
-    normalize(dir) !== dir || CONTROL.test(dir) || inside !== 'true' || bare !== 'false' || end !== '' || extra !== undefined) {
-    return err('NOT_A_PROJECT');
+  const [common, admin, top] = stdout.toString('utf8').split('\n', 4);
+  // A bare repository has no top level. A submodule adds a line for its superproject.
+  if (!absoluteGitPath(common) || !absoluteGitPath(admin) || !absoluteGitPath(top) ||
+    !Buffer.from(`${common}\n${admin}\n${top}\ntrue\nfalse\n`).equals(stdout)) return err('NOT_A_PROJECT');
+  return ok({ common, admin, top });
+}
+
+export function gitCommonDir(cwd: string): Result<string | null> {
+  const layout = gitLayout(cwd);
+  if (!layout.ok) return layout;
+  if (layout.value === null) return ok(null);
+  const { common, admin, top } = layout.value;
+  if (basename(common) !== NAMES.gitDir) return err('NOT_A_PROJECT');
+  if (admin === common) return common === join(top, NAMES.gitDir) ? ok(common) : err('NOT_A_PROJECT');
+  const worktrees = join(common, NAMES.gitWorktreesDir);
+  if (dirname(admin) !== worktrees) return err('NOT_A_PROJECT');
+  for (const dir of [worktrees, admin]) {
+    const stat = statPath(dir);
+    if (!stat.ok || !stat.value?.isDirectory()) return err('NOT_A_PROJECT');
   }
-  return ok(dir);
+  const main = gitLayout(dirname(common));
+  return main.ok && main.value?.admin === common && main.value.common === common &&
+    main.value.top === dirname(common) ? ok(common) : err('NOT_A_PROJECT');
 }
 
 const MAX_WORKTREES = 256;
