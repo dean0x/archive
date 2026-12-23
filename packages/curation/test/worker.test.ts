@@ -135,7 +135,7 @@ describe('TP-59 either failed project check stops the worker before a claim', ()
 describe('managed worker commits', () => {
   it('does not start a model when the file changes between the progress commit and dispatch', async () => {
     const rig = createRig();
-    rig.seed(2, 3);
+    const sessions = rig.seed(2, 3);
     const path = join(rig.project.root, 'fixture-consent.json');
     const put = (id: string, state = 'on') => writeFileSync(path, JSON.stringify({
       v: 1, all: true, bundle: '1.0.0', projects: { [join(rig.project.root, NAMES.gitDir)]: { id, state } },
@@ -146,7 +146,7 @@ describe('managed worker commits', () => {
       env: () => ({ ...startEnv(rig.project), [NAMES.consentFileEnv]: path }),
       archive: { ...base, readEvents: (p, id, read) => {
         const eventPage = base.readEvents(p, id, read);
-        if (rig.snapshot([id]).sessions.some(session => session.scanSeq > 0)) {
+        if (rig.snapshot(sessions).sessions.some(session => session.scanSeq > 0)) {
           put('a'.repeat(32), 'off');
           put('b'.repeat(32));
         }
