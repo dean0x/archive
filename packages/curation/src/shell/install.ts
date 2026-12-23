@@ -6,7 +6,7 @@ import type { InstallRecord } from '../core/install.js';
 import { closeStore, createStore, withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
 import { disableDevflow, restoreDevflow } from './devflow-switch.js';
-import type { RestoreOutcome, SwitchEnv } from './devflow-switch.js';
+import type { SwitchEnv } from './devflow-switch.js';
 import { executableIdentity, locateClaude, resolveLauncher } from './executable.js';
 import { GIT_TIMEOUT_MS } from './git.js';
 import { refreshIndexFile, removeIndexFile } from './index-file.js';
@@ -172,10 +172,11 @@ function disable(store: Store, deadline: StoreDeadline, nowMs: number): ShellRes
  * refuse keeps its undo row and does not fail the uninstall. A worker that still runs is not stopped: its claim is
  * gone and its commit is stale.
  */
-export function uninstall(p: ProjectRef, deps: SwitchEnv): ShellResult<readonly RestoreOutcome[]> {
+export function uninstall(p: ProjectRef, deps: SwitchEnv): ShellResult<void> {
   const disabled = withStore(p, deps, (store, deadline) => disable(store, deadline, deps.now()));
   if (!disabled.ok && disabled.error.code !== 'NOT_FOUND') return disabled;
   const removed = removeIndexFile(p, deps.archive);
-  if (!removed.ok) return removed;
-  return disabled.ok ? restoreDevflow(p, deps) : ok([]);
+  if (!removed.ok || !disabled.ok) return removed;
+  const restored = restoreDevflow(p, deps);
+  return restored.ok ? ok(undefined) : restored;
 }

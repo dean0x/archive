@@ -208,8 +208,8 @@ interface Run {
 }
 
 /** The code goes to the error log with no text. A log that fails changes nothing. */
-function logCode(run: Pick<Run, 'deps' | 'p'>, code: string): void {
-  logCurationError(run.p, { code }, { archive: run.deps.archive });
+function logCode(run: Run, code: string): void {
+  if (run.isCurrent()) logCurationError(run.p, { code }, { archive: run.deps.archive });
 }
 
 function purgeDepsOf(run: Run): PurgeDeps {
@@ -228,7 +228,7 @@ function refreshIndex(run: Run): void {
     ...(deps.nameSuffix === undefined ? {} : { nameSuffix: deps.nameSuffix }),
     canWrite: run.isCurrent,
   }, run.deadline());
-  if (!done.ok && run.isCurrent()) logCode(run, done.error.code);
+  if (!done.ok) logCode(run, done.error.code);
 }
 
 function positionsOf(run: Run, ids: readonly SessionId[]): ShellResult<ReadonlyMap<SessionId, SessionCursor>> {
@@ -632,9 +632,10 @@ function switchDevflow(deps: WorkerDeps, p: ProjectRef, checkout: string, isCurr
   const ledger = readLegacyLedger(p, checkout, { git: deps.git, timeoutMs: GIT_TIMEOUT_MS });
   if (!ledger.ok || !isCurrent()) return;
   const done = disableDevflow(p, checkout, {
-    archive: deps.archive, stages: deps.stages, now: deps.now, busyMs: deps.busyMs ?? DEFAULT_BUSY_MS, git: deps.git,
+    archive: deps.archive, stages: deps.stages, now: deps.now, busyMs: deps.busyMs ?? DEFAULT_BUSY_MS, git: deps.git, isCurrent,
     ...(deps.clock === undefined ? {} : { clock: deps.clock }), ...(deps.nameSuffix === undefined ? {} : { nameSuffix: deps.nameSuffix }),
   });
+  if (!isCurrent()) return;
   if (!done.ok) logCurationError(p, { code: done.error.code }, { archive: deps.archive });
   else if (done.value.kind === 'refused') logCurationError(p, { code: 'UNTRUSTED_FILE' }, { archive: deps.archive });
 }

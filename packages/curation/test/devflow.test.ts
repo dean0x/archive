@@ -28,7 +28,7 @@ import { stoppedClock } from './fixtures/busy.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
 import { hookFs, systemError } from './fixtures/fs-spy.js';
-import { createRig } from './fixtures/worker-rig.js';
+import { createRig, startEnv } from './fixtures/worker-rig.js';
 
 const encode = (text: string): Uint8Array => new TextEncoder().encode(text);
 const decode = (bytes: Uint8Array): string => new TextDecoder().decode(bytes);
@@ -436,13 +436,36 @@ describe('shell', () => {
       expect(readFileSync(config, 'utf8')).toBe(BASE);
     });
 
-    test('names the kept config and its key on uninstall, without file text', () => {
+    test('keeps the old config when consent ends at the final checkout check', async () => {
+      const rig = createRig();
+      const root = rig.project.root;
+      const config = seedDevflow(root, BASE);
+      const path = join(root, 'fixture-consent.json');
+      const grant = (state: 'on' | 'off') => writeFileSync(path, JSON.stringify({
+        v: 1, all: true, bundle: 'fixture', projects: { [join(root, NAMES.gitDir)]: { state, id: 'a'.repeat(32) } },
+      }), { mode: 0o600 });
+      grant('on');
+      let checks = 0;
+      const checkedGit: GitPort = { ...git, isTracked: (cwd, rel, timeout) => {
+        if (rel === join(DEVFLOW_DIR, DEVFLOW_CONFIG_FILE) && ++checks === 2) grant('off');
+        return git.isTracked(cwd, rel, timeout);
+      } };
+      const env = () => ({ ...startEnv(rig.project), [NAMES.consentFileEnv]: path });
+
+      expect(await rig.go({ git: checkedGit, env })).toMatchObject({ status: 'idle', reason: 'no-consent' });
+      expect(checks).toBe(2);
+      expect(readFileSync(config, 'utf8')).toBe(BASE);
+      expect(existsSync(join(rig.project.curationDir, NAMES.errorLog))).toBe(false);
+    });
+
+    test.each(['uninstall', 'purge'])('names the kept config and its key on %s, without file text', action => {
       const { env, config, lifecycle } = setupSwitch();
       expect(lifecycle.install(env.project)).toEqual(ok(undefined));
       replaceWithCopy(config);
       const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
-      expect(lifecycle.uninstall(env.project)).toEqual(ok(undefined));
+      const run = action === 'purge' ? lifecycle.purgeParticipant.purge : lifecycle.uninstall;
+      expect(run(env.project)).toEqual(ok(undefined));
 
       expect(stderr.mock.calls.map(([line]) => line)).toEqual([
         'Restore features.curation manually. Path: .devflow/config.json\n',

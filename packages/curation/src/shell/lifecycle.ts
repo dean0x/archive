@@ -79,27 +79,23 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
     archive, stages: options.stages ?? noStages, now: options.now ?? Date.now, busyMs: options.busyMs ?? DEFAULT_BUSY_MS,
     ...(options.clock === undefined ? {} : { clock: options.clock }),
   };
+  const warn = options.warn ?? (line => { process.stderr.write(line); });
   const switchEnv = {
     ...base, git: options.git ?? realGit, ...(options.nameSuffix === undefined ? {} : { nameSuffix: options.nameSuffix }),
+    onKept: (p: ProjectRef, checkout: string) => {
+      warn(`Restore features.curation manually. Path: ${configDisplayPath(p.root, checkout)}\n`);
+    },
   };
   const installDeps: InstallDeps = { ...switchEnv, env, cwd: options.cwd ?? (() => process.cwd()) };
   const purgeDeps: PurgeFilesDeps = { ...switchEnv, children: options.children ?? failClosedChildren };
   const doctorDeps: DoctorDeps = { ...switchEnv, env, cwd: installDeps.cwd, version: options.version ?? createVersionRunner({ archive, env }) };
-  const warn = options.warn ?? (line => { process.stderr.write(line); });
   const lifecycle: Lifecycle = {
     install: p => {
       const done = installCuration(p, installDeps);
       return toContractResult(done.ok || hasNoAnchor(done) ? ok(undefined) : done);
     },
     setCuratorModel: (p, model) => toContractResult(setCuratorModel(p, model, base)),
-    uninstall: p => {
-      const restored = uninstallCuration(p, switchEnv);
-      if (!restored.ok) return toContractResult(restored);
-      for (const outcome of restored.value) {
-        if (outcome.kind === 'kept') warn(`Restore features.curation manually. Path: ${configDisplayPath(p.root, outcome.root)}\n`);
-      }
-      return ok(undefined);
-    },
+    uninstall: p => toContractResult(uninstallCuration(p, switchEnv)),
     doctor: p => runDoctor(p, doctorDeps),
     purgeParticipant: Object.freeze<PurgeParticipant>({ purge: p => toContractResult(purgeCuration(p, purgeDeps)) }),
     forgetParticipant: createForgetParticipant({
