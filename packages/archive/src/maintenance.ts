@@ -1,8 +1,10 @@
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
+import { readConsent } from './capture/consent.js';
 import { forgetSessions } from './forget.js';
 import type { ForgetReport } from './forget.js';
 import { replaceIndex } from './index/generation.js';
+import { isManagedProject } from './project.js';
 import { rerunRedaction as rerun, sourceLocator } from './redact/rerun.js';
 import type { RerunOptions, RerunReport } from './redact/rerun.js';
 
@@ -13,18 +15,23 @@ export interface ReindexReport {
   readonly generation: number;
 }
 
-/** The variables that the source lookup reads. The caller passes its whole environment, and nothing else is used. */
-const ENV_KEYS = [NAMES.claudeConfigDirEnv, 'HOME'] as const;
+/** The variables for source lookup and consent. */
+const ENV_KEYS = [NAMES.claudeConfigDirEnv, 'HOME', NAMES.consentFileEnv] as const;
 
-/** Parse an environment at the boundary: an object whose two relevant values are strings or absent. */
+/** Take only the values that the rerun reads. */
 function parseEnv(input: unknown): Result<NodeJS.ProcessEnv> {
   try {
     if (typeof input !== 'object' || input === null) return err('BAD_INPUT');
     const env: NodeJS.ProcessEnv = {};
     for (const key of ENV_KEYS) {
       const value: unknown = Reflect.get(input, key);
-      if (value !== undefined && typeof value !== 'string') return err('BAD_INPUT');
-      if (value !== undefined) env[key] = value;
+      if (value === undefined) continue;
+      if (key === NAMES.consentFileEnv) {
+        env[key] = typeof value === 'string' && !value.includes('\0') ? value : '';
+      } else {
+        if (typeof value !== 'string') return err('BAD_INPUT');
+        env[key] = value;
+      }
     }
     return ok(env);
   } catch {
@@ -47,7 +54,13 @@ export async function rerunRedaction(
   p: ProjectRef, env: unknown, options: Pick<RerunOptions, 'makeRunner'> = {},
 ): Promise<Result<RerunReport>> {
   const parsed = parseEnv(env);
-  return parsed.ok ? rerun(p, { ...options, sources: sourceLocator(p, parsed.value) }) : parsed;
+  if (!parsed.ok) return parsed;
+  const consent = readConsent(p, parsed.value[NAMES.consentFileEnv]);
+  if (consent === undefined && isManagedProject(p) || consent?.id === null) return rerun(p, options);
+  return rerun(p, {
+    ...options, sources: sourceLocator(p, parsed.value),
+    ...(consent === undefined ? {} : { sourceConsent: consent.isCurrent }),
+  });
 }
 
 export { matchSessions } from './match.js';

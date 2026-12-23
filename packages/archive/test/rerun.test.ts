@@ -128,7 +128,7 @@ describe('the stored text', () => {
     const bytes = eventsFileText(p, SESSION);
     const generation = state().index_gen;
     const again = unwrap(await rerun());
-    expect(again).toEqual({ sessions: 0, current: 1, strings: false, generation: null });
+    expect(again).toEqual({ sessions: 0, current: 1, strings: false, generation: null, sourceMode: 'stored' });
     expect(eventsFileText(p, SESSION)).toBe(bytes);
     expect(state().index_gen).toBe(generation);
   });

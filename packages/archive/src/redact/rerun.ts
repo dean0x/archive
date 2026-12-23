@@ -54,6 +54,8 @@ export interface RerunOptions {
   readonly makeRunner?: () => ThreadRunner;
   /** Where the uncut text is. Without it, the stored text is redacted again. */
   readonly sources?: SourceLocator;
+  /** If false, use stored text for the rest of the run. */
+  readonly sourceConsent?: () => boolean;
   /** The clock of the hold deadline. */
   readonly clock?: () => number;
   /** Called before each step. */
@@ -69,6 +71,8 @@ export interface RerunReport {
   readonly strings: boolean;
   /** The index generation that the pass published, or null if it needed none. */
   readonly generation: number | null;
+  /** Whether the run can still use source transcripts. */
+  readonly sourceMode: 'source' | 'stored';
 }
 
 /** The sources of a session from the environment of the caller: the Claude Code folder that its variables name. */
@@ -121,8 +125,13 @@ interface Context {
   readonly hold: MaintenanceHold;
   readonly ruleset: Ruleset;
   readonly runners: Runners;
-  readonly sources: SourceLocator | undefined;
+  sources: SourceLocator | undefined;
   readonly options: RerunOptions;
+}
+
+function sourcesFor(context: Context): SourceLocator | undefined {
+  if (context.sources !== undefined && context.options.sourceConsent?.() === false) context.sources = undefined;
+  return context.sources;
 }
 
 const step = (context: Context, name: RerunStep): void => context.options.onStep?.(name);
@@ -217,7 +226,7 @@ type Fresh = Pick<RedactedText, 'text' | 'truncated' | 'redactions'>;
  * none, and the stored text is the input then.
  */
 async function replaySources(context: Context, sessionId: SessionId): Promise<ReadonlyMap<string, Fresh> | undefined> {
-  const located = context.sources?.(sessionId);
+  const located = sourcesFor(context)?.(sessionId);
   if (located === undefined || !located.ok || located.value.length === 0) return undefined;
   const fresh = new Map<string, Fresh>();
   let chars = 0;
@@ -478,7 +487,8 @@ async function run(context: Context): Promise<Result<RerunReport>> {
     const done = await rewriteStrings(context);
     if (!done.ok) return done;
   }
-  return ok({ sessions: todo.length, current: live.length - todo.length, strings, generation });
+  const sourceMode = sourcesFor(context) === undefined ? 'stored' : 'source';
+  return ok({ sessions: todo.length, current: live.length - todo.length, strings, generation, sourceMode });
 }
 
 function parseRuleset(input: Ruleset | undefined): Result<Ruleset> {

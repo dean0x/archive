@@ -61,20 +61,29 @@ it('reindex builds the next index generation from the built bin and keeps the cu
   expect(after.published).toBe(before.published);
 });
 
-it('redact --rerun removes the raw value from every file, from the built bin, and reports only counts', () => {
+const storedMode = 'Stored text only. This can miss a secret cut at the text limit.\n';
+
+it('redact --rerun removes the raw value and reports stored-text mode without consent', () => {
   oldSession();
   expect(filesHolding(SECRET).length).toBeGreaterThan(0);
   const run = cli(root, 'redact', '--rerun');
-  expect(run).toMatchObject({ kind: 'clean', stdout: 'redacted 1 session, 0 already current\n', stderr: '' });
+  expect(run).toMatchObject({ kind: 'clean', stdout: `redacted 1 session, 0 already current\n${storedMode}`, stderr: '' });
   expect(filesHolding(SECRET)).toEqual([]);
   expect(run.stdout + run.stderr).not.toContain(SECRET);
+});
+
+it('redact --rerun reports source mode in a stand-alone project', () => {
+  oldSession();
+  const env = { ...process.env, [NAMES.consentFileEnv]: undefined };
+  const run = spawnWithStdin(process.execPath, [bin, 'redact', '--rerun'], { input: '', cwd: root, env });
+  expect(run).toMatchObject({ kind: 'clean', stdout: 'redacted 1 session, 0 already current\nUses source transcripts when available.\n' });
 });
 
 it('redact --rerun a second time finds every session current and changes no file', () => {
   oldSession();
   cli(root, 'redact', '--rerun');
   const before = snapshot(root);
-  expect(cli(root, 'redact', '--rerun')).toMatchObject({ kind: 'clean', stdout: 'redacted 0 sessions, 1 already current\n' });
+  expect(cli(root, 'redact', '--rerun')).toMatchObject({ kind: 'clean', stdout: `redacted 0 sessions, 1 already current\n${storedMode}` });
   expect(snapshot(root)).toEqual(before);
 });
 

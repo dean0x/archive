@@ -1,19 +1,21 @@
-import { chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import fs, { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { NAMES, err, ok } from '@internal/contract';
 import type { FeedbackInput, ProjectRef } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { captureSession, storedEvents } from '../../../tests/helpers/session-capture.js';
 import { spawnReadyChild } from '../../../tests/helpers/spawn.js';
-import { userEntry } from '../../../tests/helpers/transcript.js';
-import { queue, queueNames, runWorker, runWorkerOk, turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { summaryEntry, userEntry } from '../../../tests/helpers/transcript.js';
+import { queue, queueNames, runWorker, runWorkerOk, turn, workerEnv, writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { writeConsentMark } from '../src/capture/consent.js';
 import { MAINTENANCE_HOLD_MS } from '../src/deadline.js';
 import { forgetSessions } from '../src/forget.js';
 import { archivePath } from '../src/guards.js';
@@ -128,6 +130,95 @@ describe('rerun with the sources that an environment names', () => {
       expect(await rerunRedaction(p, bad, { makeRunner: () => engine }), String(bad)).toEqual(err('BAD_INPUT'));
     }
     expect(existsSync(join(p.root, archivePath(NAMES.state)))).toBe(false);
+  });
+});
+
+describe('rerun in managed mode', () => {
+  const consentId = 'a'.repeat(32);
+  const at = '2026-12-14T00:00:00.000Z';
+  const consentPath = () => join(p.root, 'fixture-consent.json');
+  const env = () => ({ ...workerEnv(p), [NAMES.consentFileEnv]: consentPath() });
+  const consent = (state: string, time = at) => writeFileSync(consentPath(), JSON.stringify({
+    v: 1, all: true, bundle: '1.0.0', projects: { [join(p.root, NAMES.gitDir)]: { state, id: consentId, at: time } },
+  }), { mode: 0o600 });
+
+  beforeEach(() => {
+    rmSync(p.root, { recursive: true });
+    const root = initializedRoot(true);
+    const bytes = projectBytes().replace(/\}$/u, ',"managed":true}');
+    writeFileSync(join(root, NAMES.dataDir, NAMES.project), bytes, { mode: 0o600 });
+    p = unwrap(checkActiveProject(root));
+    consent('on');
+  });
+
+  async function store(id = SESSION, runner = engine) {
+    expect(await writeConsentMark(p, id, consentId)).toBe(true);
+    const path = writeSession(p.root, id, [userEntry(1, `source text for ${id}`, {}, p.root), summaryEntry('untimed')]);
+    queue(p, 'Stop', id);
+    expect(unwrap(await runWorker(p, { runner }, env()))).toMatchObject({ done: 1, skippedSummaries: 1 });
+    const header = unwrap(findHeader(p, id));
+    unwrap(writeHeader(p, { ...header, redaction: { rules: 'fixture', version: 0 }, redaction_floor: 0 }));
+    return path;
+  }
+
+  it('keeps stored text and event count when an older transcript has the same session id', async () => {
+    await store();
+    const before = storedEvents(p, SESSION).map(event => event.text);
+    writeSession(p.root, SESSION, [userEntry(99, 'other text', { timestamp: '2026-12-13T00:00:00Z' }, p.root)]);
+    const report = unwrap(await rerunRedaction(p, env(), { makeRunner: () => engine }));
+    expect(report).toMatchObject({ sessions: 1 });
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(before);
+  });
+
+  it('uses the source with consent on and does not add a skipped summary', async () => {
+    await store(SESSION, dropping);
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([REDACTION_DROP.text]);
+    const report = unwrap(await rerunRedaction(p, env(), { makeRunner: () => engine }));
+    expect(report).toMatchObject({ sessions: 1, sourceMode: 'source' });
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([`source text for ${SESSION}`]);
+  });
+
+  it.each(['off', 'invalid', 'future', 'no entry', 'unreadable', 'no variable', 'null byte'] as const)('uses only stored text with %s', async mode => {
+    const path = await store(SESSION, dropping);
+    const rerunEnv = env();
+    if (mode === 'off') consent('off');
+    if (mode === 'invalid') consent('unknown');
+    if (mode === 'future') consent('on', '9999-01-01T00:00:00.000Z');
+    if (mode === 'no entry') writeFileSync(consentPath(), '{"v":1,"all":true,"bundle":"1.0.0","projects":{}}');
+    if (mode === 'unreadable') chmodSync(consentPath(), 0o644);
+    if (mode === 'no variable') delete (rerunEnv as NodeJS.ProcessEnv)[NAMES.consentFileEnv];
+    if (mode === 'null byte') rerunEnv[NAMES.consentFileEnv] += '\0';
+    const opened = vi.spyOn(fs, 'openSync');
+    syncBuiltinESMExports();
+    try {
+      const redacted = vi.fn(engine.redact);
+      const report = unwrap(await rerunRedaction(p, rerunEnv, { makeRunner: () => ({ ...engine, redact: redacted }) }));
+      expect(report).toMatchObject({ sessions: 1, sourceMode: 'stored' });
+      expect(opened.mock.calls.some(([file]) => file === path)).toBe(false);
+      expect(redacted).toHaveBeenCalledWith(REDACTION_DROP.text, expect.any(Number));
+      expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([REDACTION_DROP.text]);
+    } finally {
+      opened.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('uses only stored text for later sessions after consent ends', async () => {
+    await store(SESSION, dropping);
+    await store(OTHER_SESSION, dropping);
+    const seen: string[] = [];
+    const redact: ThreadRunner['redact'] = (text, cap) => {
+      if (text.startsWith('source text for ')) {
+        seen.push(text);
+        consent('off');
+      }
+      return engine.redact(text, cap);
+    };
+    const report = unwrap(await rerunRedaction(p, env(), { makeRunner: () => ({ ...engine, redact }) }));
+    expect(report).toMatchObject({ sessions: 2, sourceMode: 'stored' });
+    expect(seen).toHaveLength(1);
+    const texts = [SESSION, OTHER_SESSION].flatMap(id => storedEvents(p, id).map(event => event.text));
+    expect(texts).toEqual(expect.arrayContaining([seen[0], REDACTION_DROP.text]));
   });
 });
 
