@@ -64,8 +64,8 @@ export async function deliverFeedback(run: FeedbackRun): Promise<ShellResult<Fee
   const { guard } = run;
   let sent = 0;
   for (const row of rows.value) {
-    if (guard.consent?.() === false) return { ok: true, value: { stop: 'stale', sent } };
-    const result = await run.until(append(run.archive, run.p, row, guard.consent));
+    if (guard.consent?.isCurrent() === false) return { ok: true, value: { stop: 'stale', sent } };
+    const result = await run.until(append(run.archive, run.p, row, guard.consent?.isCurrent));
     if (result === undefined) return { ok: true, value: { stop: 'aborted', sent } };
     if (!result.ok) {
       const { code } = result.error;

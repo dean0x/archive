@@ -29,7 +29,7 @@ import { DEFAULT_BUSY_MS, drainDeletions, failClosedChildren } from './purge.js'
 import type { PurgeDeps } from './purge.js';
 import { realTimers, runCurator } from './spawn.js';
 import type { CuratorRequest, CuratorRun, Timers } from './spawn.js';
-import { commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, verifyGuard } from './store.js';
+import { commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, syncFeedbackConsent, verifyGuard } from './store.js';
 import type {
   BudgetPatch, CommitPlan, CursorMoves, ItemWrite, SessionMove, StoreSnapshot, StoredItem, WriteGuard,
 } from './store.js';
@@ -244,7 +244,7 @@ interface Held {
 
 const guardOf = (held: Held, extra: Partial<WriteGuard> = {}): WriteGuard =>
   ({ generation: held.handle.generation, claimToken: held.handle.token, ...extra,
-    ...(held.run.consent === undefined ? {} : { consent: held.run.consent.isCurrent }) });
+    ...(held.run.consent === undefined ? {} : { consent: held.run.consent }) });
 
 const failureState = (snapshot: StoreSnapshot): FailureState => ({
   failureCount: snapshot.budgets.failureCount, failureKey: snapshot.budgets.failureKey, backoffUntilMs: snapshot.budgets.backoffUntilMs,
@@ -653,6 +653,10 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
   }
   const limits: ScanLimits = { ...DEFAULT_SCAN_LIMITS, ...deps.limits };
   try {
+    if (consent !== undefined) {
+      const synced = syncFeedbackConsent(opened.value, consent, deadline());
+      if (!synced.ok) return synced;
+    }
     switchDevflow(deps, p, checkout);
     return await work({ deps, control, consent, p, store: opened.value, limits, deadline });
   } finally {

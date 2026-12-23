@@ -1,4 +1,5 @@
 import { storePath } from '@internal/archive';
+import type { Consent } from '@internal/archive';
 import { join } from 'node:path';
 import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, ProjectId, SessionId } from '@internal/contract';
@@ -382,7 +383,7 @@ export interface WriteGuard {
   /** A worker passes its claim token. The claim must be live for the current generation. */
   readonly claimToken?: string;
   /** A worker must still hold the consent it read at startup. */
-  readonly consent?: () => boolean;
+  readonly consent?: Consent;
   /** The store revision that the batch was packed at. Any other revision makes the work stale. */
   readonly storeRevision?: number;
   /** Refuse while a purge is pending. A worker sets it before dispatch and at commit. */
@@ -521,6 +522,12 @@ const OP_NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const CURSOR_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 const FEEDBACK_KIND = { applied: 'item_applied', contradicted: 'item_contradicted' } as const;
 
+const CONSENT_KEY = 'archive_consent_id';
+
+function savedConsent(tx: ReadTx): unknown {
+  return tx.get('SELECT value FROM config WHERE key = ?', CONSENT_KEY)?.value;
+}
+
 const stale = () => curationErr('CURATION_STALE');
 const schema = () => curationErr('CURATION_SCHEMA');
 
@@ -540,8 +547,22 @@ function checkGuard(tx: ReadTx, store: Store, guard: WriteGuard): ShellResult<St
   }
   if (guard.noPendingPurge === true && hasPendingPurge(tx)) return curationErr('CURATION_PURGE_PENDING');
   if (guard.storeRevision !== undefined && state.revision !== guard.storeRevision) return stale();
-  if (guard.consent !== undefined && !guard.consent()) return stale();
+  if (guard.consent !== undefined && (savedConsent(tx) !== guard.consent.id || !guard.consent.isCurrent())) return stale();
   return identity;
+}
+
+/** Remove pending notes from an earlier yes in the same transaction that records the new yes. */
+export function syncFeedbackConsent(store: Store, consent: Consent, deadline: StoreDeadline): ShellResult<void> {
+  return withTx(store, { mode: 'write', deadline }, tx => {
+    const identity = readIdentity(tx, store);
+    if (!identity.ok) return identity;
+    if (consent.id === null || !consent.isCurrent()) return stale();
+    if (savedConsent(tx) === consent.id) return ok(undefined);
+    tx.run('DELETE FROM outbox');
+    tx.run('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+      CONSENT_KEY, consent.id);
+    return ok(undefined);
+  });
 }
 
 /**
