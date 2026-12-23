@@ -304,8 +304,8 @@ describe('the child arguments and input', () => {
     const cwd = r.project.project.root;
     const env = { ...process.env, ...sourceEnv(r.tmp, { PATH: `${r.dir}:${NODE_DIR}:/usr/bin:/bin` }) };
     const init = (...args: string[]) => spawnWithStdin(process.execPath, [builtBin, 'init', ...args], { input: '', cwd, env });
-    expect(init('--curator-model', 'claude-sonnet-4-6')).toMatchObject({ kind: 'clean' });
-    expect(init()).toMatchObject({ kind: 'clean' });
+    expect(init('--curator-model', 'claude-sonnet-4-6')).toMatchObject({ kind: 'clean', stderr: '' });
+    expect(init()).toMatchObject({ kind: 'clean', stderr: '' });
     expect(await finish(r)).toMatchObject({ ok: true });
     expect(after(seen(r).argv, '--model')).toBe('claude-sonnet-4-6');
   }, 40_000);
