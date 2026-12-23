@@ -107,6 +107,8 @@ Each command prints its result and sets the exit code. A failed command prints o
 - The archive replaces a secret with `[REDACTED:<rule>]` before it writes any file. It replaces the result of a read of a secret file, such as `.env`, with `[DROPPED:secret-file]`.
 - Redaction cannot find every secret. Do not use it as your only control.
 - The archive does not keep thinking blocks, images, system prompts or tool definitions.
+- A managed store records `managed: true` in `project.json`. The archive stores a managed session only after a start with the current consent. Version 0.1.x sees a managed archive as not active. Use 0.2.0 or later.
+- To return to stand-alone capture, run `archive init --stand-alone` in a terminal without the managed environment. This permits storage of all new sessions.
 - Claude Code keeps the original transcript until Claude Code deletes it. Backups and file snapshots can also keep a copy.
 - Git does not list, add or clean data in the common store. `git clean -fdx` can remove a legacy `.archive/` store.
 

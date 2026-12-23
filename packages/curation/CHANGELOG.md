@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - Curation uses the archive store that the project selected. Linked worktrees share the same store.
+- Managed stores record `managed: true` in `project.json`. Version 0.1.x sees a managed archive as not active. Use 0.2.0 or later.
 - The notes index keeps the full text and id of each item in the short context. Install and worker runs replace an earlier index format.
 - The start context asks the model to pass relevant notes to agents. It shows the search command when it finds an old ledger and the command fits.
 - Old devflow curation keeps its setting if the ledger is unreadable. On uninstall, the host gets the file and key for any setting it must restore by hand.
