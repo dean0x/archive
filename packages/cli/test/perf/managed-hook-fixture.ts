@@ -34,7 +34,7 @@ if (typeof version !== 'string' || !/^\\d+\\.\\d+\\.\\d+$/u.test(version)) {
 }
 `;
 
-function installEntry(bin: string, roots: string[]): { entry: string; consent: string } {
+function installEntry(bin: string, roots: string[]): { entry: string; consent: string; home: string } {
   const home = mkdtempSync(join(realpathSync(homedir()), 'entry-'));
   roots.push(home);
   const devflow = join(home, DEVFLOW_DIR);
@@ -43,7 +43,7 @@ function installEntry(bin: string, roots: string[]): { entry: string; consent: s
   mkdirSync(dirname(entry), { recursive: true, mode: 0o700 });
   cpSync(dirname(bin), join(archive, BUNDLE), { recursive: true });
   writeFileSync(entry, ENTRY_SCRIPT, PRIVATE);
-  return { entry, consent: join(archive, 'consent.json') };
+  return { entry, consent: join(archive, 'consent.json'), home };
 }
 
 export const INDEX_LINES = Array.from({ length: MAX_INDEX_LINES }, (_, n) =>
@@ -67,11 +67,14 @@ const projectAt = (root: string) => unwrap(checkActiveProject(root));
 export async function managedHookFixture(bin: string, roots: string[], withLedger: boolean) {
   const root = emptyRoot(true);
   roots.push(root);
-  const { entry, consent } = installEntry(bin, roots);
+  const { entry, consent, home } = installEntry(bin, roots);
   const fake = installFakeClaude();
   const fakeDir = realpathSync(fake.dir);
   const path = [fakeDir, envWithoutClaude()['PATH']].filter(Boolean).join(delimiter);
-  const env = { ...fake.env, PATH: path, [NAMES.claudeProjectDirEnv]: root };
+  const env = {
+    ...fake.env, HOME: home, PATH: path,
+    [NAMES.claudeProjectDirEnv]: root, [NAMES.claudeConfigDirEnv]: join(homedir(), NAMES.claudeDir),
+  };
   writeFileSync(consent, JSON.stringify({ v: 1, all: false, bundle: BUNDLE, projects: {
     [join(root, NAMES.gitDir)]: { state: 'on', id: CONSENT_ID },
   } }), PRIVATE);
