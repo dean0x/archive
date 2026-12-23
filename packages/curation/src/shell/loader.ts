@@ -4,12 +4,13 @@ import type { HookPayload, HookSource, ProjectRef, Result } from '@internal/cont
 import { INDEX_FILE, INDEX_MAX_BYTES, INDEX_VERSION, parseIndexFile, parseIndexText } from '../core/hook-files.js';
 import type { IndexFile } from '../core/hook-files.js';
 import { renderLoadedContext } from '../core/render.js';
-import { curatorNotice } from './call-history.js';
 import { readGuarded } from './guarded-file.js';
 import type { FileGuard } from './guarded-file.js';
 import { legacyLedgerExists } from './legacy-ledger.js';
 
-// Read the guarded index and curator call result without SQLite or a worker thread.
+// The loader of the hook path (amendment R-3). It reads one guarded file and never opens the store: the worker and
+// each user command that changes items write that file after their commit, and every command that makes it stale
+// removes it before it reports success. This module loads no SQLite and no worker thread.
 
 /** The session starts that inject the index. A resumed session already holds the text from its own start. */
 export const LOAD_SOURCES: readonly HookSource[] = Object.freeze(['startup', 'clear', 'compact']);
@@ -60,9 +61,8 @@ export function loadSessionContext(p: ProjectRef, guard: FileGuard, entry: strin
   const loaded = loadIndexText(p, guard);
   if (!loaded.ok) return loaded;
   const ledger = legacyLedgerExists(p.root);
-  const notice = curatorNotice(p, guard);
-  if (loaded.value === undefined && !ledger) return ok(notice);
-  return ok(renderLoadedContext(loaded.value, ledger ? notesCommand(p.root, entry) : undefined, notice));
+  if (loaded.value === undefined && !ledger) return loaded;
+  return ok(renderLoadedContext(loaded.value, ledger ? notesCommand(p.root, entry) : undefined));
 }
 
 /** Only a writer may replace a missing index or a valid index of the earlier format. */

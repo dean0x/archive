@@ -37,7 +37,7 @@ export function callLine(value: unknown): CallLine | undefined {
   return { at, inputTokens, outputTokens, code };
 }
 
-/** Read complete lines only. The hook reads the last result without the store or the log writer. */
+/** Read complete lines only. */
 export function scanCalls(p: ProjectRef, guard: FileGuard, visit?: (call: CallLine) => void): Result<CallCode> {
   let latest: CallLine | undefined;
   for (const name of [`${NAMES.curatorCallLog}.1`, NAMES.curatorCallLog]) {
