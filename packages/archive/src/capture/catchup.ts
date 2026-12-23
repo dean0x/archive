@@ -42,6 +42,7 @@ export interface CatchUpContext {
   /** The HMAC key of `state.json`, as bytes. */
   readonly key: Buffer;
   readonly cache?: RootCache;
+  readonly managed?: boolean;
   /** Capture the listed sources of one session. */
   readonly capture: (id: SessionId, sources: readonly SessionSource[]) => Promise<Result<CaptureVerdict>>;
 }
@@ -78,7 +79,8 @@ function sourcesToRead(
     }
     const changed = sourceDiffers(live.path, context.key, previous);
     if (!changed.ok) return changed;
-    differs = differs || changed.value;
+    // Consent can lapse after a batch. The file can still have unread lines at the same size and mtime.
+    differs = differs || changed.value || (context.managed === true && previous.offset < previous.size);
   }
   // A source file that the offsets do not name yet has bytes to capture.
   differs = differs || sources.some(source => files[source.key] === undefined);
@@ -103,7 +105,7 @@ export async function runCatchUp(
   for (const known of pending.slice(0, limit)) {
     examined += 1;
     last = known.id;
-    const located = locateSession(context.p, context.root, context.folders, known.id, context.cache);
+    const located = locateSession(context.p, context.root, context.folders, known.id, context.cache, { requireAll: context.managed === true });
     if (!located.ok) continue;
     const sources = sourcesToRead(context, located.value, known.id, known);
     // A source that fails its checks, or that cannot be read, is not this run's work.

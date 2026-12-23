@@ -302,7 +302,9 @@ async function processGroup(context: Context, group: Group): Promise<Outcome> {
     const code = folders.ok ? 'NOT_FOUND' : folders.error.code;
     return { kind: classify(code, 'source'), code };
   }
-  const located = locateSession(context.p, context.root.value, folders.value, group.sessionId, context.cache);
+  const located = locateSession(context.p, context.root.value, folders.value, group.sessionId, context.cache, {
+    requireAll: context.consent !== undefined,
+  });
   if (!located.ok) return { kind: classify(located.error.code, 'source'), code: located.error.code };
   return captureSources(context, {
     sessionId: group.sessionId, sources: [located.value.main, ...located.value.subagents],
@@ -338,7 +340,9 @@ function readChunk(context: Context, stray: readonly string[], names: readonly s
     const read = readQueueItem(p, name);
     if (read.ok) {
       entries.push({ name, item: read.value });
-    } else if (read.error.code === 'UNTRUSTED_FILE') {
+    } else if (context.consent?.isCurrent() === false) {
+      return err('NOT_ACTIVE');
+    } else if (read.error.code === 'UNTRUSTED_FILE' || (context.consent !== undefined && read.error.code === 'IO_ERROR')) {
       return read;
     } else if (read.error.code !== 'NOT_FOUND') {
       logCode(p, read.error.code);
@@ -429,12 +433,12 @@ function scanContexts(context: Context, tombstoned: ReadonlySet<string>): Result
   if (!context.root.ok) return context.root;
   const state = readState(context.p);
   if (!state.ok) return state;
-  const shared = { p: context.p, root: context.root.value, folders: folders.value, cache: context.cache };
+  const shared = { p: context.p, root: context.root.value, folders: folders.value, cache: context.cache, managed: context.consent !== undefined };
   const capture = (sessionId: SessionId, sources: readonly SessionSource[]) => captureForScan(context, sessionId, sources);
   return ok({
     catchUp: { ...shared, key: Buffer.from(state.value.hmac_key, 'hex'), capture },
     backfill: {
-      ...shared, tombstoned, managed: context.consent !== undefined,
+      ...shared, tombstoned,
       capture: candidate => locateForScan(context, candidate.sessionId, capture),
     },
   });

@@ -4,7 +4,8 @@ import {
 import { dirname, join } from 'node:path';
 import { NAMES, err } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as queueFiles from '../src/capture/queue.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { runGit } from '../../../tests/helpers/git.js';
@@ -16,7 +17,6 @@ import {
 } from '../../../tests/helpers/worker-fixture.js';
 import { archivePath } from '../src/guards.js';
 import { writeConsentMark } from '../src/capture/consent.js';
-import { raiseOverflow } from '../src/capture/queue.js';
 import { checkActiveProject } from '../src/project.js';
 import { findHeader } from '../src/store/headers.js';
 import { readState } from '../src/store/state.js';
@@ -96,6 +96,16 @@ describe('managed capture', () => {
     const source = writeSession(p.root, SESSION, main);
     writeSubagent(dirname(source), SESSION, 'agent-fixture.jsonl', [userEntry(3_000, 'old', { timestamp: old }, p.root)]);
     await expectRefused(env);
+  });
+
+  it('writes nothing if the managed session exceeds the subagent limit', async () => {
+    const env = await marked();
+    const main = writeSession(p.root, SESSION, turn(p.root, 1));
+    for (let i = 0; i < 1_000; i += 1) writeSubagent(dirname(main), SESSION, `agent-${i}.jsonl`, []);
+    writeSubagent(dirname(main), SESSION, 'agent-last.jsonl', [userEntry(3, 'old', { timestamp: old }, p.root)]);
+    expect(await capture(env)).toMatchObject({ invalid: 1 });
+    expect(errorCodes(p)).toEqual(['INPUT_TOO_LARGE']);
+    expect(findHeader(p, SESSION)).toEqual(err('NOT_FOUND'));
   });
 
   it('keeps the first capture and refuses a later batch with an old entry', async () => {
@@ -190,6 +200,32 @@ describe('managed capture', () => {
     expect(queueNames(p)).toEqual([]);
   });
 
+  it('keeps the new item if the old worker cannot read it', async () => {
+    const env = await marked();
+    const next = sid(2);
+    const nextId = 'b'.repeat(32);
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'Stop', SESSION);
+    expect(await writeConsentMark(p, next, nextId)).toBe(true);
+    writeSession(p.root, next, turn(p.root, 2));
+    const read = vi.spyOn(queueFiles, 'readQueueItem');
+    try {
+      const result = await runWorker(p, { pause: step => {
+        if (step !== 'published') return;
+        consent('on', nextId);
+        queue(p, 'Stop', next);
+        read.mockReturnValueOnce(err('IO_ERROR'));
+      } }, env);
+      expect(result).toEqual(err('NOT_ACTIVE'));
+      expect(queueNames(p)).toHaveLength(1);
+      expect(errorCodes(p)).toEqual([]);
+    } finally {
+      read.mockRestore();
+    }
+    expect(unwrap(await runWorker(p, {}, env)).done).toBe(1);
+    expect(storedEvents(p, next)).toHaveLength(2);
+  });
+
   it('keeps the second queued item when both items have the old mark', async () => {
     const env = consent();
     const next = sid(2);
@@ -231,7 +267,7 @@ describe('managed capture', () => {
     queue(p, 'Stop', SESSION);
     expect(unwrap(await runWorker(p, {}, env)).done).toBe(1);
     appendSourceFile(source, jsonl(turn(p.root, 2)));
-    unwrap(raiseOverflow(p));
+    unwrap(queueFiles.raiseOverflow(p));
     const result = await runWorker(p, { runner: { ...inProcessRunner, redact: (text, cap) => {
       consent('on', 'b'.repeat(32));
       return inProcessRunner.redact(text, cap);
@@ -240,6 +276,24 @@ describe('managed capture', () => {
     expect(unwrap(readState(p)).overflow).toMatchObject({ after_session_id: null, catchup_complete: false });
     expect(storedEvents(p, SESSION)).toHaveLength(2);
     expect(errorCodes(p)).toEqual([]);
+  });
+
+  it('resumes an overflow scan after the consent file was unreadable between batches', async () => {
+    const env = await marked();
+    const source = writeSession(p.root, SESSION, turn(p.root, 1));
+    expect(await capture(env)).toMatchObject({ done: 1 });
+    const more = Array.from({ length: MAX_BATCH_EVENTS + 1 }, (_, i) => userEntry(i + 3, 'text', { timestamp: yes }, p.root));
+    appendSourceFile(source, jsonl(more));
+    unwrap(queueFiles.raiseOverflow(p));
+    const result = await runWorker(p, { pause: step => {
+      if (step === 'published') chmodSync(env[NAMES.consentFileEnv], 0o644);
+    } }, env);
+    expect(result).toEqual(err('NOT_ACTIVE'));
+    expect(header(SESSION).event_count).toBe(2 + MAX_BATCH_EVENTS);
+    chmodSync(env[NAMES.consentFileEnv], 0o600);
+    expect(unwrap(await runWorker(p, {}, env)).outcome).toBe('ran');
+    expect(header(SESSION).event_count).toBe(2 + more.length);
+    expect(unwrap(readState(p)).overflow).toBeNull();
   });
 
   it('keeps the item when consent changes immediately before the first write', async () => {
