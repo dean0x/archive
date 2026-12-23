@@ -241,11 +241,14 @@ it('reports setup as ok after managed init replaces the hooks of an older stand-
   writeFileSync(oldEntry, '');
   expect(await runInit({ ...context(root), entry: oldEntry })).toMatchObject({ exitCode: 0 });
   const env = { ...process.env, [NAMES.consentFileEnv]: '' };
-  const doctor = () => spawnWithStdin(process.execPath, ['--disable-warning=ExperimentalWarning', bin, 'doctor'],
-    { input: '', cwd: root, env });
-  expect(archiveReport(doctor().stdout).setup).toBe('NOT_ACTIVE');
+  const setup = () => {
+    const run = spawnWithStdin(process.execPath, ['--disable-warning=ExperimentalWarning', bin, 'doctor'],
+      { input: '', cwd: root, env });
+    return run.kind === 'clean' ? archiveReport(run.stdout).setup : undefined;
+  };
+  expect(setup()).toBe('NOT_ACTIVE');
   expect(await runInit({ ...context(root), env })).toMatchObject({ exitCode: 0 });
-  expect(archiveReport(doctor().stdout).setup).toBe('ok');
+  expect(setup()).toBe('ok');
 });
 
 it('prints the report of the doctor with the hook entries of this bin all present', () => {

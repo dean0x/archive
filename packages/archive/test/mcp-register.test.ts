@@ -52,7 +52,7 @@ describe('registerMcp', () => {
   });
 
   it.each([
-    ['another command', { command: '/usr/bin/true', args: [ENTRY, 'mcp'] }],
+    ['a command that is not an absolute path', { command: 'node', args: [ENTRY, 'mcp'] }],
     ['another entry', { command: process.execPath, args: ['/other/bin.js', 'mcp'] }],
     ['an extra argument', { command: process.execPath, args: [ENTRY, 'mcp', '--debug'] }],
     ['an environment variable', { ...OURS, env: { NODE_OPTIONS: '--require /tmp/x.js' } }],
@@ -73,12 +73,18 @@ describe('removeMcp', () => {
     expect(fake.entries(root)).toEqual({});
   });
 
-  it('keeps an entry whose command was replaced and says it is foreign', () => {
+  it('keeps an entry whose entry file was replaced and says it is foreign', () => {
     registerMcp(root, source, options());
-    fake.seed(root, NAME, { command: '/usr/bin/true', args: [ENTRY, 'mcp'] });
+    fake.seed(root, NAME, { command: process.execPath, args: ['/other/bin.js', 'mcp'] });
     expect(removeMcp(root, source, options())).toEqual(ok('foreign'));
     expect(verbs().filter(verb => verb === 'mcp remove')).toEqual([]);
-    expect(fake.entries(root)[NAME]).toMatchObject({ command: '/usr/bin/true' });
+    expect(fake.entries(root)[NAME]).toMatchObject({ args: ['/other/bin.js', 'mcp'] });
+  });
+
+  it('removes the entry that names our entry file with an older Node path', () => {
+    fake.seed(root, NAME, { command: '/older/bin/node', args: [ENTRY, 'mcp'] });
+    expect(removeMcp(root, source, options())).toEqual(ok('absent'));
+    expect(fake.entries(root)).toEqual({});
   });
 
   it('removes nothing when no entry exists', () => {
