@@ -68,6 +68,11 @@ Claude Code starts the `mcp` command with the Node and bin paths saved by `init`
 
 ## Curation commands
 
+- `archive notes [words...]` searches active lessons and old devflow notes. Omit words to list the notes.
+- `archive notes --full <id> [<id>...]` shows up to eight full entries. Use the ids from the list.
+
+Run `archive notes` from the project folder or one of its subfolders. It opens no database and writes no files.
+
 `init` also installs curation. It needs a trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project. If `init` finds no file, it stops with `NOT_FOUND`. Install `claude`, then run `init` again.
 Curation does not start in a folder without Git. `init` still succeeds there unless you give a curator model.
 
