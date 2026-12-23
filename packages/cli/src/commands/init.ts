@@ -7,8 +7,9 @@ import { failure, success } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
 
 const MCP_FOREIGN = 'An MCP entry with the name of this tool exists and is not ours. It stays as it is. Recall works through the CLI only.';
+const STAND_ALONE_SCOPE = 'the archive stores all sessions of this project, also earlier ones that Claude Code still keeps, and also those from a time when storage was off.';
 const managedInitRefusal = (): CommandResult => ({ exitCode: 1, stdout: [], stderr: [
-  'This archive is managed. To use it alone and store all new sessions, run archive init --stand-alone.',
+  `This archive is managed. To use it alone, run archive init --stand-alone. From then on ${STAND_ALONE_SCOPE}`,
 ] });
 
 /**
@@ -110,6 +111,6 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
   if (managedRefusal) return managedInitRefusal();
   if (!done.ok) return managed || standAlone ? waitFailure(done.error.code) : failure(done.error.code);
   return success(done.value ? 'already initialized' : 'initialized',
-    ...(modeChanged ? ['The archive stores all new sessions from now on.'] : []),
+    ...(modeChanged ? [`From now on ${STAND_ALONE_SCOPE}`] : []),
     ...(foreignEntry ? [MCP_FOREIGN] : []));
 }

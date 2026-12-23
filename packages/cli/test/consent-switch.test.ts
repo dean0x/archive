@@ -217,17 +217,44 @@ it('requires a terminal and the flag to return a managed store to stand-alone mo
   expect(await runLifecycleCommand('init', flag, { ...context, terminal: true })).toMatchObject({ exitCode: 1 });
   const standAlone = { ...context, env: { ...env, [NAMES.consentFileEnv]: undefined } };
   expect(await runLifecycleCommand('init', [], { ...standAlone, terminal: true }))
-    .toMatchObject({ exitCode: 1, stderr: [expect.stringContaining('archive init --stand-alone')] });
+    .toMatchObject({ exitCode: 1, stderr: [expect.stringMatching(/archive init --stand-alone\. .* also earlier ones .* when storage was off\.$/u)] });
   expect(await runLifecycleCommand('init', flag, { ...standAlone, terminal: false }))
     .toMatchObject({ exitCode: 1, stderr: [expect.stringContaining('terminal')] });
   expect(readFileSync(recordPath(p), 'utf8')).toBe(record);
   expect(readFileSync(settingsPath(p), 'utf8')).toBe(settings);
   expect(await runLifecycleCommand('init', flag, { ...standAlone, terminal: true }))
-    .toMatchObject({ exitCode: 0, stdout: expect.arrayContaining(['The archive stores all new sessions from now on.']) });
+    .toMatchObject({ exitCode: 0, stdout: expect.arrayContaining([expect.stringMatching(/^From now on .* also earlier ones .* when storage was off\.$/u)]) });
   expect(JSON.parse(readFileSync(recordPath(p), 'utf8'))).not.toHaveProperty('managed');
   const inode = statSync(recordPath(p)).ino;
   expect(await runLifecycleCommand('init', flag, { ...standAlone, terminal: true })).toMatchObject({ exitCode: 0, stdout: ['already initialized'] });
   expect(statSync(recordPath(p)).ino).toBe(inode);
+});
+
+it('stores an earlier session after the return to stand-alone mode and none before', async () => {
+  const env = managedEnv(p);
+  const context = { cwd: p.root, node: process.execPath, entry: bin, env, registry, terminal: true };
+  const standAlone = { ...context, env: { ...env, [NAMES.consentFileEnv]: undefined } };
+  const earlier = () => { const found = findHeader(p, known); return found.ok ? 'stored' : found.error.code; };
+  expect(await runInit(context)).toMatchObject({ exitCode: 0 });
+  p = unwrap(checkActiveProject(p.root));
+  writeSession(p.root, known, turn(p.root, 1));
+  writeSession(p.root, fresh, turn(p.root, 2));
+
+  queue(p, 'SessionStart', fresh);
+  expect(await runWorker(p, {}, { ...workerEnv(p), [NAMES.consentFileEnv]: env[NAMES.consentFileEnv] })).toMatchObject({ ok: true });
+  expect(unwrap(listQueue(p)).items).toEqual([]);
+  expect(earlier()).toBe('NOT_FOUND');
+
+  expect(await runLifecycleCommand('init', [], standAlone)).toMatchObject({ exitCode: 1 });
+  queue(p, 'SessionStart', fresh);
+  expect(await runWorker(p)).toEqual(err('NOT_ACTIVE'));
+  expect(earlier()).toBe('NOT_FOUND');
+
+  expect(await runLifecycleCommand('init', ['--stand-alone'], standAlone)).toMatchObject({ exitCode: 0 });
+  p = unwrap(checkActiveProject(p.root));
+  await runWorkerOk(p);
+  expect(earlier()).toBe('stored');
+  expect(storedEvents(p, known)).toHaveLength(2);
 });
 
 it('completes the setup of a stand-alone store with the flag', async () => {

@@ -16,11 +16,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - A new Git store uses `archive-store/` in the Git common folder. All linked worktrees share it. An existing project store in `.archive/` stays in use.
 - `init` leaves Claude Code's own memory as it is. `uninstall` restores the values that an earlier install saved.
+- `init --stand-alone` ends managed mode. It works only in a terminal. From then on the archive stores all sessions of the project, also earlier ones that Claude Code still keeps, and also those from a time when storage was off.
 - Managed stores record `managed: true` in `project.json`. Version 0.1.x sees a managed archive as not active. Use 0.2.0 or later.
 - A curation worker from 0.1.1 that runs at the switch to managed mode can finish its last run (at most 300 seconds) with lessons from sessions it read before.
 - In managed mode, `redact --rerun` reads source transcripts only with current consent. The command reports when it uses only stored text.
-- At session start, the archive asks the model to pass relevant notes to agents. It shows the search command when it finds an old ledger and the command fits.
-- Old devflow curation keeps its setting if `notes` cannot read the old ledger. `uninstall` names any setting it cannot restore.
+- At session start, the archive asks the model to pass relevant notes to agents. It also shows the search command when it fits.
+- Old devflow curation keeps its setting if `notes` cannot read the old ledger. `uninstall` names any setting it cannot restore. An old ledger that Git tracks stays readable in Git, and `notes` does not show it.
 
 ### Fixed
 

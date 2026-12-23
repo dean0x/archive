@@ -75,7 +75,9 @@ Claude Code starts the `mcp` command with the Node and bin paths saved by `init`
 
 Run `archive notes` from the project folder or one of its subfolders. It opens no database, takes no lock and writes no files. Search by word or id. The list uses at most 8,000 characters. Full output uses at most 24,000 characters and names entries that did not fit. If no notes match, the command prints `(none)` and exits 0. If it cannot read the notes, it tells you to run `archive doctor`.
 
-When a session starts with active notes or an old ledger, the archive asks the model to pass applicable notes to agents. If it finds an old ledger, it shows the search command when it fits, even with no active notes.
+When a session starts with active notes or an old ledger, the archive asks the model to pass applicable notes to agents. It also shows the search command when it fits.
+
+Known limit: an old ledger that Git tracks stays readable in Git, and `notes` does not show it.
 
 In a Git project, `init` also installs curation. It needs a trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project. If `init` finds no file, it stops with `NOT_FOUND`. Install `claude`, then run `init` again. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again.
 
@@ -108,7 +110,7 @@ Each command prints its result and sets the exit code. A failed command prints o
 - Redaction cannot find every secret. Do not use it as your only control.
 - The archive does not keep thinking blocks, images, system prompts or tool definitions.
 - A managed store records `managed: true` in `project.json`. The archive stores a managed session only after a start with the current consent. Version 0.1.x sees a managed archive as not active. Use 0.2.0 or later.
-- To return to stand-alone capture, run `archive init --stand-alone` in a terminal without the managed environment. This permits storage of all new sessions.
+- To return to stand-alone capture, run `archive init --stand-alone` in a terminal without the managed environment. From then on the archive stores all sessions of this project, also earlier ones that Claude Code still keeps, and also those from a time when storage was off.
 - Claude Code keeps the original transcript until Claude Code deletes it. Backups and file snapshots can also keep a copy.
 - Git does not list, add or clean data in the common store. `git clean -fdx` can remove a legacy `.archive/` store.
 
