@@ -14,12 +14,14 @@ const DECIMAL = /^(0|[1-9][0-9]{0,19})$/u;
 const VERSION = /^[0-9]{1,4}(\.[0-9]{1,4}){1,3}$/u;
 const RECORD_VERSION = 1;
 const RECORD_KEYS = ['dev', 'ino', 'path', 'v'] as const;
+const LAUNCHER_RECORD_KEYS = ['dev', 'ino', 'launcher', 'path', 'v'] as const;
 
-/** The trusted identity of the executable: its physical path and the device and inode of the file. */
+/** The executable's physical path, device and inode, and the launcher path if it differs from the target. */
 export interface InstallRecord {
   readonly path: string;
   readonly dev: string;
   readonly ino: string;
+  readonly launcher?: string;
 }
 
 /** True for a physical absolute path: no empty, `.` or `..` part, no control character and a bounded length. */
@@ -30,10 +32,11 @@ export function isPhysicalPath(path: unknown): path is string {
 }
 
 export function encodeInstallRecord(record: InstallRecord): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify({ v: RECORD_VERSION, path: record.path, dev: record.dev, ino: record.ino }));
+  const { path, dev, ino, launcher } = record;
+  return new TextEncoder().encode(JSON.stringify({ v: RECORD_VERSION, path, dev, ino, launcher }));
 }
 
-/** Parse the record strictly: the exact keys, a physical path and decimal identity text. Anything else is untrusted. */
+/** Parse the exact keys, absolute paths in normal form and decimal identity text. */
 export function parseInstallRecord(bytes: Uint8Array): Result<InstallRecord> {
   let value: unknown;
   try {
@@ -43,14 +46,17 @@ export function parseInstallRecord(bytes: Uint8Array): Result<InstallRecord> {
   }
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return err('UNTRUSTED_FILE');
   const keys = Object.keys(value).sort();
-  if (keys.length !== RECORD_KEYS.length || keys.some((key, index) => key !== RECORD_KEYS[index])) return err('UNTRUSTED_FILE');
-  const { v, path, dev, ino } = value as Record<(typeof RECORD_KEYS)[number], unknown>;
+  const hasLauncher = keys.includes('launcher');
+  const expected = hasLauncher ? LAUNCHER_RECORD_KEYS : RECORD_KEYS;
+  if (keys.length !== expected.length || keys.some((key, index) => key !== expected[index])) return err('UNTRUSTED_FILE');
+  const { v, path, dev, ino, launcher } = value as Record<(typeof LAUNCHER_RECORD_KEYS)[number], unknown>;
   if (v !== RECORD_VERSION || !isPhysicalPath(path)) return err('UNTRUSTED_FILE');
   if (typeof dev !== 'string' || !DECIMAL.test(dev) || typeof ino !== 'string' || !DECIMAL.test(ino)) return err('UNTRUSTED_FILE');
-  return ok({ path, dev, ino });
+  if (!hasLauncher) return ok({ path, dev, ino });
+  return isPhysicalPath(launcher) ? ok({ path, dev, ino, launcher }) : err('UNTRUSTED_FILE');
 }
 
-export function sameRecord(a: InstallRecord, b: InstallRecord): boolean {
+export function sameExecutable(a: InstallRecord, b: InstallRecord): boolean {
   return a.path === b.path && a.dev === b.dev && a.ino === b.ino;
 }
 

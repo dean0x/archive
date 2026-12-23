@@ -515,25 +515,45 @@ export function physicalPath(path: string): Result<string> {
 }
 
 /**
- * Look for a file called `name` in the folders, in the order given. The first folder that holds an entry of that
- * name decides, as in a shell, and the result is the physical path of that entry. An entry that cannot be
- * resolved is untrusted. The caller bounds the list.
+ * Select the first entry named `name`. Resolve its parent but keep the name of a symbolic link.
+ * The caller bounds the list.
  */
-export function findOnPath(dirs: readonly string[], name: string): Result<string> {
+export function findOnPath(dirs: readonly string[], name: string): Result<{ readonly path: string; readonly link: boolean }> {
   for (const dir of dirs) {
     const candidate = join(dir, name);
+    let link: boolean;
     try {
-      lstatSync(candidate);
+      link = lstatSync(candidate).isSymbolicLink();
     } catch {
       continue;
     }
     try {
-      return ok(realpathSync(candidate));
+      const path = link ? join(realpathSync(dirname(candidate)), name) : realpathSync(candidate);
+      return ok({ path, link });
     } catch {
       return err('UNTRUSTED_FILE');
     }
   }
   return err('NOT_FOUND');
+}
+
+const ownsExecutable = (stat: BigIntStats): boolean => stat.uid === BigInt(currentUid()) || stat.uid === ROOT_UID;
+
+/** Resolve a symbolic link that this user or root owns. Its parent must be a physical path. */
+export function launcherTarget(path: string): Result<string> {
+  const parent = dirname(path);
+  try {
+    if (realpathSync(parent) !== parent) return err('UNTRUSTED_FILE');
+    const before = lstatSync(path, { bigint: true });
+    if (!before.isSymbolicLink() || !ownsExecutable(before)) return err('UNTRUSTED_FILE');
+    const target = physicalPath(path);
+    if (!target.ok) return target;
+    const after = lstatSync(path, { bigint: true });
+    const stable = sameFile(before, after) && after.isSymbolicLink() && ownsExecutable(after) && realpathSync(parent) === parent;
+    return stable ? target : err('UNTRUSTED_FILE');
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? err('NOT_FOUND') : err('UNTRUSTED_FILE');
+  }
 }
 
 /**
@@ -550,8 +570,7 @@ export function inspectExecutable(path: string): Result<BigIntStats> {
   } catch (cause) {
     return errorCode(cause) === 'ENOENT' ? err('NOT_FOUND') : err('UNTRUSTED_FILE');
   }
-  const owned = stat.uid === BigInt(currentUid()) || stat.uid === ROOT_UID;
-  const safe = stat.isFile() && owned && (stat.mode & GROUP_OTHER_WRITE) === 0n && (stat.mode & EXECUTE_BITS) !== 0n;
+  const safe = stat.isFile() && ownsExecutable(stat) && (stat.mode & GROUP_OTHER_WRITE) === 0n && (stat.mode & EXECUTE_BITS) !== 0n;
   return safe ? ok(stat) : err('UNTRUSTED_FILE');
 }
 

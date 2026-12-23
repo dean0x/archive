@@ -1,13 +1,13 @@
 import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import type { ShellResult } from '../core/errors.js';
-import { INSTALL_RECORD_NAME, encodeInstallRecord, parseInstallRecord, sameRecord } from '../core/install.js';
+import { INSTALL_RECORD_NAME, encodeInstallRecord, parseInstallRecord, sameExecutable } from '../core/install.js';
 import type { InstallRecord } from '../core/install.js';
 import { closeStore, createStore, withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
 import { disableDevflow, restoreDevflow } from './devflow-switch.js';
 import type { SwitchEnv } from './devflow-switch.js';
-import { executableIdentity, locateClaude } from './executable.js';
+import { executableIdentity, locateClaude, resolveLauncher } from './executable.js';
 import { removeIndexFile } from './index-file.js';
 import type { ArchivePort } from './ports.js';
 import { withStore } from './purge.js';
@@ -115,12 +115,9 @@ export function install(p: ProjectRef, deps: InstallDeps): ShellResult<InstallOu
 }
 
 /**
- * The trusted-record check that runs before every version probe or launch. The record in the git common directory
- * must exist and parse, and the file at its path must still be the recorded file: its own physical path, the
- * recorded device and inode, outside the project, with the owner and mode rules of install. A missing record is
- * `NOT_FOUND`; a malformed, copied, replaced or unsafe executable is `UNTRUSTED_FILE`; a project with no anchor is `NO_ANCHOR`.
- * On some file systems a new file at the same path can take the device and inode of a file that was deleted. The check
- * does not detect that case. The owner and mode rules still apply to the new file.
+ * Check the install record before every version probe or launch. If it names a launcher, check its current target.
+ * Otherwise, the executable must match the stored path, device and inode. A file system can reuse a deleted inode.
+ * The type, owner and mode checks still apply in both cases.
  */
 export function validateExecutable(p: ProjectRef, deps: RecordDeps): Result<InstallRecord> {
   const bytes = readRecord(p, deps);
@@ -128,9 +125,11 @@ export function validateExecutable(p: ProjectRef, deps: RecordDeps): Result<Inst
   if (bytes.value === undefined) return err('NOT_FOUND');
   const recorded = parseInstallRecord(bytes.value);
   if (!recorded.ok) return recorded;
-  const current = executableIdentity(p, recorded.value.path);
+  const { launcher, path } = recorded.value;
+  if (launcher !== undefined) return resolveLauncher(p, launcher);
+  const current = executableIdentity(p, path);
   if (!current.ok) return current;
-  return sameRecord(recorded.value, current.value) ? ok(recorded.value) : err('UNTRUSTED_FILE');
+  return sameExecutable(recorded.value, current.value) ? recorded : err('UNTRUSTED_FILE');
 }
 
 /**

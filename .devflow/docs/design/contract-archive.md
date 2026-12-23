@@ -446,6 +446,7 @@ Design rule: no manual user step except sign-in.
 ### 9.4 Recursion guard
 - Every hook of both packages first checks the env `ARCHIVE_INTERNAL`. If it is `1`, the hook exits 0 with no output, and captures, loads and triggers nothing.
 - Each child process that a module starts gets `ARCHIVE_INTERNAL=1`, and starts in a folder outside the project. So its transcript never lands in the source folder of the project, and the backfill never sees it.
+- Curation `init` records the physical Claude executable path, device and inode. If `init` finds a symbolic link, it also records the absolute launcher path outside the project. Before each curation probe or launch, resolve only that launcher and check the new target. Use the checked physical target to start the child. A record without a launcher still needs the same executable path, device and inode.
 
 ### 9.5 Hook rules for both packages
 - A hook never blocks the session: it exits 0 on every error, writes no stdout except a planned `additionalContext`, and writes error codes to `<package>/errors.log` in the store (codes, session ids and seqs only; capped).
@@ -560,7 +561,7 @@ The two-package layout in section 1 supersedes the publication scope in these ap
 - `curation-module.2026-12-13_2357.md`, line 522 (N-1): curation does not stay under `@internal/*`.
 
 ## Change log
-- v25 (2026-12-23): measured platform facts of Claude Code 2.1.357 (9.7): hooks in a linked worktree, `source` of each start, and the author of a `user` entry. The parser uses the source rules in 4.2 and 9.7.
+- v25 (2026-12-23): measured platform facts of Claude Code 2.1.357 (9.7): hooks in a linked worktree, `source` of each start, and the author of a `user` entry. The parser uses the source rules in 4.2 and 9.7. Curation follows the recorded Claude launcher after an update (9.4).
 - v24 (2026-12-18): publish the CLI and curation as independent packages (1, 13.1). The CLI inlines curation source. The library has its own archive and contract code. Its hook factory takes the host entry from the caller.
 - v23 (2026-12-17): from the curation activation. What changed:
   - Added: `NAMES.curationWorkerCommand` (`curation-worker`) is the internal command of the detached curation worker, as `NAMES.captureWorkerCommand` is for the capture worker. The bin runs it with no output and always exits zero. The bin also routes `curation <sub>` to the curation package, which prints only contract error codes.
