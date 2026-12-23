@@ -86,6 +86,23 @@ describe('the loader through the curation handler', () => {
       return { rig, entry, ledger };
     }
 
+    it('shows the latest curator failure even without notes, then clears it after success', () => {
+      const rig = makeRig();
+      const log = join(rig.project.curationDir, NAMES.curatorCallLog);
+      const call = (at: string, code: string) => `${JSON.stringify({ at, inputTokens: null, outputTokens: null, code })}\n`;
+      writeFileSync(`${log}.1`, call('2026-12-01T00:00:00.000Z', 'CURATION_TIMEOUT'), { mode: 0o600 });
+      writeFileSync(log, `${call('2026-12-02T00:00:00.000Z', 'unknown text')}{`, { mode: 0o600 });
+      const start = () => good(rig.call('SessionStart', { source: 'startup' })).additionalContext;
+      expect(start()).toBe('The last curator call failed: CURATION_TIMEOUT. Run archive doctor.');
+      writeIndex(rig.project);
+      expect(start()).toContain('CURATION_TIMEOUT');
+      expect(start()).toContain('lesson: Line one');
+      writeFileSync(log, call('2026-12-03T00:00:00.000Z', 'ok'));
+      expect(start()).toBe(LOADED_TEXT);
+      chmodSync(log, 0o644);
+      expect(start()).toBe(LOADED_TEXT);
+    });
+
     it('shows the frame and exact notes command with only an old ledger', () => {
       const { rig, entry, ledger } = ledgerOnly();
       const opens: unknown[] = [];

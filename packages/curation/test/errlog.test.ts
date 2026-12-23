@@ -14,7 +14,7 @@ import { createLifecycle } from '../src/shell/lifecycle.js';
 import { runCurator } from '../src/shell/spawn.js';
 import type { CuratorRequest } from '../src/shell/spawn.js';
 import { OTHER_ID, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
-import { ERROR_LOG_CAP, logCurationError } from '../src/shell/errlog.js';
+import { ERROR_LOG_CAP, logCurationError, logCuratorCall, readCuratorCalls } from '../src/shell/errlog.js';
 import type { ErrorLogArchive } from '../src/shell/errlog.js';
 import { appendWithin } from '../src/shell/fsguard.js';
 import { archive } from '../src/shell/ports.js';
@@ -292,6 +292,16 @@ describe('curator call log', () => {
     child.emit('close', 0);
     expect(await active.result).toEqual(ok([]));
     expect(existsSync(log)).toBe(false);
+  });
+
+  it('keeps the first complete result after a partial call log write', () => {
+    const { project, curationDir } = setup();
+    const call = { at: '2026-12-01T00:00:00.000Z', inputTokens: 1, outputTokens: 2, code: 'ok' } as const;
+    writeFileSync(join(curationDir, NAMES.curatorCallLog), `${JSON.stringify(call)}\n{"at":`, { mode: 0o600 });
+    expect(logCuratorCall(project, { ...call, code: 'CURATION_TIMEOUT' }, archive)).toEqual(ok(undefined));
+    expect(readCuratorCalls(project, archive)).toMatchObject({ ok: true, value: {
+      curator: 'CURATION_TIMEOUT', days: [{ calls: 2, inputTokens: 2, outputTokens: 4 }],
+    } });
   });
 
   it('does not count a launch that the guard refused', async () => {

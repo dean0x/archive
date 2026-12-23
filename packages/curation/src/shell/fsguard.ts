@@ -192,11 +192,12 @@ export function newFileMatches(
 
 /** Append to a leaf that must still be the inspected file. Report 'full' without writing past the cap. */
 export function appendWithin(
-  path: string, expected: FileIdentity, bytes: Uint8Array, cap: number,
+  path: string, expected: FileIdentity, bytes: Uint8Array, cap: number, format: 'bytes' | 'line' = 'bytes',
 ): Result<'appended' | 'full'> {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | NO_FOLLOW);
+    const access = format === 'line' ? constants.O_RDWR : constants.O_WRONLY;
+    fd = openSync(path, access | constants.O_APPEND | NO_FOLLOW);
   } catch (cause) {
     return errorCode(cause) === 'ELOOP' ? err('UNTRUSTED_FILE') : err('IO_ERROR');
   }
@@ -204,6 +205,12 @@ export function appendWithin(
     const stat = fstatSync(fd, { bigint: true });
     if (!sameFile(stat, expected) || !isPrivateStat(stat, process.getuid?.() ?? -1, 'file')) return err('UNTRUSTED_FILE');
     if (stat.size + BigInt(bytes.length) > BigInt(cap)) return ok('full');
+    if (format === 'line' && stat.size > 0n) {
+      // Rotate a partial last line so it cannot hide the next complete result.
+      const last = Buffer.alloc(1);
+      if (readSync(fd, last, 0, 1, stat.size - 1n) !== 1) return err('IO_ERROR');
+      if (last[0] !== 0x0a) return ok('full');
+    }
     return writeSync(fd, bytes) === bytes.length ? ok('appended') : err('IO_ERROR');
   } catch {
     return err('IO_ERROR');

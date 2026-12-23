@@ -1,26 +1,20 @@
 import { storePath } from '@internal/archive';
 import type { BigIntStats } from 'node:fs';
 import { join } from 'node:path';
-import { ERROR_CODES, NAMES, err, ok, parseJson, parseSessionId } from '@internal/contract';
-import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
-import { isTokenCount } from '../core/envelope.js';
-import type { TokenUsage } from '../core/envelope.js';
-import { CURATION_ERROR_CODES } from '../core/errors.js';
-import type { CurationErrorCode } from '../core/errors.js';
+import { NAMES, err, ok, parseSessionId } from '@internal/contract';
+import type { ProjectRef, Result } from '@internal/contract';
+import { ERROR_LOG_CAP, LOG_CODES, callLine, scanCalls } from './call-history.js';
+import type { CallCode, CallLine } from './call-history.js';
 import { appendWithin, createEmptyFile, inspectLeaf, renameLeaf, withUmask } from './fsguard.js';
-import { readGuarded } from './guarded-file.js';
 import type { FileGuard } from './guarded-file.js';
 import { archive } from './ports.js';
 import type { ArchivePort } from './ports.js';
 
-export const ERROR_LOG_CAP = 256 * 1024;
+export { ERROR_LOG_CAP };
 
 const PRIVATE_UMASK = 0o077;
 const MAX_LENGTH = 0x7fffffff;
 const DIR = join(NAMES.dataDir, NAMES.curationDir);
-const CODES: ReadonlySet<unknown> = new Set<unknown>([...ERROR_CODES, ...CURATION_ERROR_CODES]);
-const ROTATED_CALL_LOG = `${NAMES.curatorCallLog}.1`;
-const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 
 /** The names of the fields a refusal can point at. A name is never a value. */
 export const SAFE_FIELDS = Object.freeze([
@@ -41,7 +35,7 @@ function count(value: unknown, max: number): boolean {
 function encode(input: unknown): Result<Buffer> {
   if (typeof input !== 'object' || input === null) return err('BAD_INPUT');
   const { code, field, length, sessionId, seq } = input as Record<string, unknown>;
-  if (!CODES.has(code)) return err('BAD_INPUT');
+  if (!LOG_CODES.has(code)) return err('BAD_INPUT');
   if (field !== undefined && !FIELDS.has(field)) return err('BAD_INPUT');
   if (length !== undefined && !count(length, MAX_LENGTH)) return err('BAD_INPUT');
   if (seq !== undefined && !count(seq, Number.MAX_SAFE_INTEGER)) return err('BAD_INPUT');
@@ -56,7 +50,7 @@ function guardedLeaf(p: ProjectRef, guard: FileGuard, relative: string): Result<
 }
 
 function append(path: string, existing: BigIntStats, line: Buffer): Result<'appended' | 'full'> {
-  return appendWithin(path, existing, line, ERROR_LOG_CAP);
+  return appendWithin(path, existing, line, ERROR_LOG_CAP, 'line');
 }
 
 function startLog(path: string, line: Buffer): Result<void> {
@@ -110,31 +104,6 @@ function appendRotating(
   });
 }
 
-export type CallCode = 'ok' | ErrorCode | CurationErrorCode;
-
-interface CallLine extends TokenUsage {
-  readonly at: string;
-  readonly code: CallCode;
-}
-
-function isCallCode(value: unknown): value is CallCode {
-  return value === 'ok' || CODES.has(value);
-}
-
-function isCallTime(value: unknown): value is string {
-  if (typeof value !== 'string' || !ISO_TIME.test(value)) return false;
-  const date = new Date(value);
-  return Number.isFinite(date.getTime()) && date.toISOString() === value;
-}
-
-function callLine(value: unknown): CallLine | undefined {
-  if (typeof value !== 'object' || value === null || Object.keys(value).length !== 4) return undefined;
-  const { at, inputTokens, outputTokens, code } = value as Record<string, unknown>;
-  if (!isCallTime(at) || !isCallCode(code)) return undefined;
-  if ((inputTokens !== null && !isTokenCount(inputTokens)) || (outputTokens !== null && !isTokenCount(outputTokens))) return undefined;
-  return { at, inputTokens, outputTokens, code };
-}
-
 /** Write one line of fixed fields. None can contain model text. */
 export function logCuratorCall(p: ProjectRef, line: CallLine, guard: FileGuard): Result<void> {
   const record = callLine(line);
@@ -159,27 +128,17 @@ export interface CallSummary {
 /** Read only complete, validated lines from the two bounded private files. */
 export function readCuratorCalls(p: ProjectRef, guard: FileGuard): Result<CallSummary> {
   const days = new Map<string, CallDay>();
-  let latest: CallLine | undefined;
-  for (const name of [ROTATED_CALL_LOG, NAMES.curatorCallLog]) {
-    const read = readGuarded(p, name, ERROR_LOG_CAP, guard);
-    if (!read.ok) return read;
-    if (read.value === undefined) continue;
-    const lines = read.value.bytes.toString('utf8').split('\n');
-    for (const line of lines.slice(0, -1)) {
-      const parsed = parseJson(line);
-      const record = parsed.ok ? callLine(parsed.value) : undefined;
-      if (record === undefined) continue;
-      if (latest === undefined || latest.at <= record.at) latest = record;
-      const day = record.at.slice(0, 10);
-      const total = days.get(day);
-      days.set(day, {
-        day, calls: (total?.calls ?? 0) + 1,
-        inputTokens: (total?.inputTokens ?? 0) + (record.inputTokens ?? 0),
-        outputTokens: (total?.outputTokens ?? 0) + (record.outputTokens ?? 0),
-        unknownInput: (total?.unknownInput ?? 0) + Number(record.inputTokens === null),
-        unknownOutput: (total?.unknownOutput ?? 0) + Number(record.outputTokens === null),
-      });
-    }
-  }
-  return ok({ curator: latest?.code ?? 'ok', days: [...days.keys()].sort().flatMap(day => days.get(day) ?? []) });
+  const latest = scanCalls(p, guard, record => {
+    const day = record.at.slice(0, 10);
+    const total = days.get(day);
+    days.set(day, {
+      day, calls: (total?.calls ?? 0) + 1,
+      inputTokens: (total?.inputTokens ?? 0) + (record.inputTokens ?? 0),
+      outputTokens: (total?.outputTokens ?? 0) + (record.outputTokens ?? 0),
+      unknownInput: (total?.unknownInput ?? 0) + Number(record.inputTokens === null),
+      unknownOutput: (total?.unknownOutput ?? 0) + Number(record.outputTokens === null),
+    });
+  });
+  if (!latest.ok) return latest;
+  return ok({ curator: latest.value, days: [...days.keys()].sort().flatMap(day => days.get(day) ?? []) });
 }

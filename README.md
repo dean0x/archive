@@ -89,7 +89,7 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 
 Run `archive curation <sub>` in the project folder. `<sub>` is one of these subcommands:
 
-- `status` shows the state of the store, the item counts and the review. It prints `curation: not installed` when the project has no store.
+- `status` shows the state of the store, the item counts and the review. It prints `curation: not installed` when the project has no store. If the last recorded curator call failed, `status` and the next session start context show its code.
 - `show <item>` shows one item and its sources.
 - `pin <item>` keeps the item as it is, so the curator cannot change it. `unpin <item>` removes that protection.
 - `retire <item>` retires an item.

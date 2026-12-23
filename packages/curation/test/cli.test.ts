@@ -55,6 +55,17 @@ describe('the curation subcommands: parser and routes', () => {
     expect(text(result.stdout)).toContain('curation: enabled');
   });
 
+  it('shows the latest curator failure in status without any log text', async () => {
+    const env = withItems();
+    const log = join(env.curationDir, NAMES.curatorCallLog);
+    const call = { at: '2026-12-01T00:00:00.000Z', inputTokens: null, outputTokens: null, code: 'CURATION_SIGNED_OUT' };
+    writeFileSync(log, `${JSON.stringify(call)}\nunknown text\n`, { mode: 0o600 });
+    const result = await run(env.root, 'status');
+    expect(result.exitCode).toBe(0);
+    expect(text(result.stdout)).toContain('The last curator call failed: CURATION_SIGNED_OUT. Run archive doctor.');
+    expect(text(result.stdout)).not.toContain('unknown text');
+  });
+
   // TP-115
   it('reports an absent store as not installed and exits zero', async () => {
     const project = createTestProject();
