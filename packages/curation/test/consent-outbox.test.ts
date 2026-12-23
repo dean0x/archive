@@ -32,6 +32,34 @@ function pendingNote(rig: Rig): void {
     VALUES ('item_applied', ?, ?, 'old note', 1)`).run(itemId('fixture'), sessionId(999)));
 }
 
+describe('managed worker writes', () => {
+  it('does not reserve a slot or advance the spawn window after consent changes before the claim', async () => {
+    const rig = createRig();
+    const env = allow(rig, consentIdA);
+    const before = rig.snapshot().budgets.spawnStampMs;
+    const result = await rig.run({ ...env, newToken: () => {
+      allow(rig, consentIdB);
+      return 't'.repeat(24);
+    } });
+    expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+    expect(rig.snapshot().budgets.spawnStampMs).toBe(before);
+    expect(rig.raw(db => db.prepare('SELECT state FROM slots').all())).toEqual([]);
+    expect(rig.requests).toHaveLength(0);
+  });
+
+  it('discards the model reply and does not log a new error after consent ends', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    rig.script(() => {
+      allow(rig, consentIdA, 'off');
+      return { result: Promise.resolve(ok([])), stop: async () => ok(undefined) };
+    });
+    expect(await rig.go(allow(rig, consentIdA))).toMatchObject({ status: 'stale' });
+    expect(rig.requests).toHaveLength(1);
+    expect(rig.errorCodes()).toEqual([]);
+  });
+});
+
 describe('managed feedback', () => {
   it('discards pending work of an earlier yes without sending it', async () => {
     const calls: string[] = [];

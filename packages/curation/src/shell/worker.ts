@@ -336,7 +336,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   const { deps, control, store } = run;
   const verified = verifyGuard(store, guardOf(held, { noPendingPurge: true, storeRevision: job.revision }), run.deadline());
   if (!verified.ok) return recordRunFailure(held, snapshot, verified.error.code, undefined);
-  const marked = markSlotUsed(store, held.handle, run.deadline());
+  const marked = markSlotUsed(store, { ...held.handle, isCurrent: run.isCurrent }, run.deadline());
   if (!marked.ok) return recordRunFailure(held, snapshot, marked.error.code, undefined);
   held.used = true;
   if (!run.isCurrent()) return outcome('stale', 'NOT_ACTIVE');
@@ -578,7 +578,7 @@ async function claimed(run: Run, snapshot: StoreSnapshot, nowMs: number): Promis
   const refused = refusal(snapshot, nowMs);
   if (!refused.ok) return refused;
   let reason = refused.value;
-  const request = (reserveSlot: boolean) => ({ nowMs, pid: deps.pid, generation, reserveSlot, newToken: deps.newToken });
+  const request = (reserveSlot: boolean) => ({ nowMs, pid: deps.pid, generation, reserveSlot, newToken: deps.newToken, isCurrent: run.isCurrent });
   let grant = claimStore(store, request(reason === undefined), run.deadline());
   if (!grant.ok && grant.error.code === 'CURATION_SLOT_LIMIT') {
     reason = 'slot-limit';
@@ -594,7 +594,7 @@ async function claimed(run: Run, snapshot: StoreSnapshot, nowMs: number): Promis
   if (reason === undefined) {
     // The stamp moves only for the owner of the claim, so a refused claim never closes the window.
     const stamped = advanceSpawnStamp(store, {
-      nowMs, generation, expectedStampMs: snapshot.budgets.spawnStampMs, bypassWindow: false,
+      nowMs, generation, expectedStampMs: snapshot.budgets.spawnStampMs, bypassWindow: false, isCurrent: run.isCurrent,
     }, run.deadline());
     if (!stamped.ok) logCode(run, stamped.error.code);
     if (!stamped.ok || !stamped.value.advanced) reason = 'window';

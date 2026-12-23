@@ -16,11 +16,15 @@ export const CLAIM_STALE_MS = 900_000;
 
 const TOKEN = /^[A-Za-z0-9_-]{16,64}$/;
 
-export interface ClaimRequest {
+type WorkerGuard = Pick<WriteGuard, 'generation' | 'isCurrent'>;
+
+function workerGuard({ generation, isCurrent }: WorkerGuard): WorkerGuard {
+  return isCurrent === undefined ? { generation } : { generation, isCurrent };
+}
+
+export interface ClaimRequest extends WorkerGuard {
   readonly nowMs: number;
   readonly pid: number;
-  /** The install generation that the caller read. */
-  readonly generation: number;
   /** Reserve one model-run slot in the same transaction. A drain-only worker passes false. */
   readonly reserveSlot: boolean;
   /** The injected random source. It returns a token of 16 to 64 characters from `A-Za-z0-9_-`. */
@@ -37,9 +41,8 @@ export interface ClaimGrant {
 }
 
 /** What the owner of a claim presents to prove that it still holds the claim. */
-export interface ClaimHandle {
+export interface ClaimHandle extends WorkerGuard {
   readonly token: string;
-  readonly generation: number;
 }
 
 export interface SpawnGate {
@@ -50,9 +53,8 @@ export interface SpawnGate {
   readonly stampMs: number;
 }
 
-export interface SpawnStampRequest {
+export interface SpawnStampRequest extends WorkerGuard {
   readonly nowMs: number;
-  readonly generation: number;
   /** The stamp that the hook read from the gate. */
   readonly expectedStampMs: number;
   /** A pending purge starts work outside the spawn window. */
@@ -120,12 +122,12 @@ function reserveModelSlot(tx: WriteTx, token: string, nowMs: number): ShellResul
  * A claim never raises the store revision. A slot reservation needs no pending purge.
  */
 export function claimStore(store: Store, request: ClaimRequest, deadline: StoreDeadline): ShellResult<ClaimGrant> {
-  const { nowMs, pid, generation, reserveSlot } = request;
+  const { nowMs, pid, reserveSlot } = request;
   if (!Number.isSafeInteger(nowMs) || nowMs < 0 || !Number.isSafeInteger(pid) || pid < 1) return err('BAD_INPUT');
   const minted = mintToken(request.newToken);
   if (!minted.ok) return minted;
   const token = minted.value;
-  const guard: WriteGuard = { generation, noPendingPurge: reserveSlot };
+  const guard: WriteGuard = { ...workerGuard(request), noPendingPurge: reserveSlot };
   return guardedWrite<ClaimGrant>(store, { deadline, guard, revision: 'keep' }, (tx, identity) => {
     const held = tx.get('SELECT generation, heartbeat_ms FROM claims WHERE id = 1');
     if (held !== undefined) {
@@ -149,7 +151,7 @@ export function claimStore(store: Store, request: ClaimRequest, deadline: StoreD
 function asOwner<T>(
   store: Store, handle: ClaimHandle, deadline: StoreDeadline, run: (tx: WriteTx) => ShellResult<T>,
 ): ShellResult<T> {
-  const guard: WriteGuard = { generation: handle.generation, claimToken: handle.token };
+  const guard: WriteGuard = { ...workerGuard(handle), claimToken: handle.token };
   return guardedWrite(store, { deadline, guard, revision: 'keep' }, tx => run(tx));
 }
 
@@ -210,7 +212,7 @@ export function readSpawnGate(store: Store, deadline: StoreDeadline): ShellResul
 export function advanceSpawnStamp(
   store: Store, request: SpawnStampRequest, deadline: StoreDeadline,
 ): ShellResult<SpawnStampResult> {
-  const guard: WriteGuard = { generation: request.generation };
+  const guard = workerGuard(request);
   return guardedWrite<SpawnStampResult>(store, { deadline, guard, revision: 'keep' }, tx => {
     const budgets = readBudgets(tx);
     if (!budgets.ok) return budgets;
