@@ -14,6 +14,7 @@ import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
 import { MAX_HOOK_REPEATS, internalLines, runBuiltHookKept } from '../../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../../tests/helpers/capture-batch.js';
+import { installFakeClaude } from '../../../../tests/helpers/fake-claude.js';
 import { SPAWN_KILL_MS, spawnWithStdin } from '../../../../tests/helpers/spawn.js';
 import { appendSourceFile, jsonl } from '../../../../tests/helpers/transcript.js';
 import { turn, writeSession } from '../../../../tests/helpers/worker-fixture.js';
@@ -253,9 +254,14 @@ it.each(HOOK_EVENTS)('measures managed %s only when the hook does its work', asy
   expect(p95(warm), 'p95 latency').toBeLessThanOrEqual(MANAGED_P95_LIMIT_MS);
 }, (WARM_RUNS + 1) * (SPAWN_KILL_MS + IDLE_LIMIT_MS) + SPAWN_KILL_MS);
 
-it.skipIf(!STRICT)('reads a ledger of 104 entries within 300 ms at p95', () => {
-  const root = initializedRoot(true);
-  roots.push(root);
+it('reads a notes ledger of 104 entries from a project with a common store', () => {
+  // Use the Git common store from a new install, not a legacy store.
+  const root = emptyRoot(true);
+  const fake = installFakeClaude();
+  roots.push(root, fake.dir);
+  expect(spawnWithStdin(process.execPath, [bin, 'init'], { input: '', cwd: root, env: fake.env }))
+    .toMatchObject({ kind: 'clean', status: 0, stdout: 'initialized\n', stderr: '' });
+  expect(unwrap(checkActiveProject(root)).storeDir).toBe(join(root, NAMES.gitDir, NAMES.gitStoreDir));
   const dir = join(root, DEVFLOW_DIR, NAMES.curationDir);
   mkdirSync(dir, { recursive: true });
   const rows = Array.from({ length: 104 }, (_, n) =>
@@ -269,6 +275,8 @@ it.skipIf(!STRICT)('reads a ledger of 104 entries within 300 ms at p95', () => {
     expect(run.kind === 'clean' && run.stdout.includes('ADR-104')).toBe(true);
     return elapsed;
   });
-  console.info(`Notes latency: p95=${p95(warm).toFixed(1)} ms (${WARM_RUNS} runs)`);
-  expect(p95(warm)).toBeLessThanOrEqual(300);
+  if (STRICT) {
+    console.info(`Notes latency: p95=${p95(warm).toFixed(1)} ms (${WARM_RUNS} runs)`);
+    expect(p95(warm)).toBeLessThanOrEqual(300);
+  }
 }, NOOP_TEST_TIMEOUT_MS);
