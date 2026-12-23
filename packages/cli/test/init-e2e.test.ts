@@ -235,6 +235,19 @@ it('refuses uninstall and doctor before init, and an unknown argument', () => {
   expect(unknown.kind === 'failed' && unknown.stderr).toMatch(/^BAD_INPUT: /u);
 }, 40_000);
 
+it('reports setup as ok after managed init replaces the hooks of an older stand-alone entry', async () => {
+  const root = fresh(true);
+  const oldEntry = join(fresh(false), 'old-bin.js');
+  writeFileSync(oldEntry, '');
+  expect(await runInit({ ...context(root), entry: oldEntry })).toMatchObject({ exitCode: 0 });
+  const env = { ...process.env, [NAMES.consentFileEnv]: '' };
+  const doctor = () => spawnWithStdin(process.execPath, ['--disable-warning=ExperimentalWarning', bin, 'doctor'],
+    { input: '', cwd: root, env });
+  expect(archiveReport(doctor().stdout).setup).toBe('NOT_ACTIVE');
+  expect(await runInit({ ...context(root), env })).toMatchObject({ exitCode: 0 });
+  expect(archiveReport(doctor().stdout).setup).toBe('ok');
+});
+
 it('prints the report of the doctor with the hook entries of this bin all present', () => {
   const root = fresh(false);
   cli(root, 'init');

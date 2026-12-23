@@ -20,6 +20,7 @@ import { installHooks } from '../src/install/install.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { fileURLToPath } from 'node:url';
 import { registerMcp } from '../src/install/mcp-register.js';
+import { writeProjectMode } from '../src/install/project-mode.js';
 import { mergeSettings } from '../src/install/settings-file.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
@@ -259,6 +260,26 @@ it('reports the first hook setup fault and ignores memory settings', () => {
   writeFileSync(node, '', { mode: 0o700 });
   rmSync(script);
   expect(doctor(p, current)).toMatchObject({ ok: true, value: { setup: 'HOOK_ENTRY_INVALID' } });
+});
+
+it.each(['', '/fixture-consent.json'])('reports an unsigned store as not active in managed mode (%j)', consent => {
+  const parts = { node: process.execPath, entry: realpathSync(entry()) };
+  unwrap(installHooks(p, hookSpecs(parts)));
+  expect(report(parts).setup).toBe('ok');
+  expect(report({ ...parts, env: { HOME: homedir(), [NAMES.consentFileEnv]: consent } }).setup).toBe('NOT_ACTIVE');
+});
+
+it('requires the current entry in managed mode but accepts the node of init', () => {
+  const script = realpathSync(entry());
+  const node = join(script, '..', 'node');
+  writeFileSync(node, '', { mode: 0o700 });
+  const current = options({ node: process.execPath, entry: script, env: { HOME: homedir(), [NAMES.consentFileEnv]: '' } });
+  unwrap(withLock(p, 0, 2_000, () => writeProjectMode(p, true)));
+  p = unwrap(checkActiveProject(p.root));
+  unwrap(installHooks(p, hookSpecs({ node, entry: realpathSync(entry()) })));
+  expect(unwrap(doctor(p, current)).setup).toBe('HOOK_MISSING');
+  unwrap(installHooks(p, hookSpecs({ node, entry: script })));
+  expect(unwrap(doctor(p, current)).setup).toBe('ok');
 });
 
 it('combines setup checks and reports the last curator code and daily totals', () => {

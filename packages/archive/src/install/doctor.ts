@@ -10,7 +10,7 @@ import { locateSession } from '../capture/session-source.js';
 import { sourceRoot } from '../capture/source-root.js';
 import type { RootCache } from '../capture/source-root.js';
 import { listPrivateDir, listSourceDir, statPath } from '../fsx.js';
-import { archivePath, guardPath, storePath } from '../guards.js';
+import { archivePath, guardPath, readProjectRecord, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
 import { lockState } from '../lock.js';
 import { recheckProject } from '../project.js';
@@ -164,12 +164,17 @@ function usableNode(root: string, node: string): boolean {
   }
 }
 
-function reportSetup(p: ProjectRef, node: string, entry: string | undefined): DoctorReport['setup'] {
+function reportSetup(p: ProjectRef, node: string, entry: string | undefined, managed: boolean): DoctorReport['setup'] {
   const store = guardPath(p, archivePath(''), 'read');
   if (!store.ok) return store.error.code;
   const folder = statPath(storePath(p, archivePath('')));
   if (!folder.ok) return folder.error.code;
   if (folder.value === undefined) return 'NOT_FOUND';
+  if (managed) {
+    const record = readProjectRecord(p);
+    if (!record.ok) return record.error.code;
+    if (record.value.project_id !== p.projectId || record.value.managed !== true) return 'NOT_ACTIVE';
+  }
   const settings = readSettings(p.root);
   if (!settings.ok) return settings.error.code;
   const owned = ownedHooks(p, { node, entry });
@@ -179,13 +184,18 @@ function reportSetup(p: ProjectRef, node: string, entry: string | undefined): Do
     return owned.value.filter(hook => hook.event === event && commands.includes(hook.command));
   });
   if (HOOK_EVENTS.some(event => !installed.some(hook => hook.event === event))) return 'HOOK_MISSING';
+  const expected = managed ? resolveHookParts(p.root, { node, entry }) : undefined;
+  if (expected?.ok === false) return 'HOOK_ENTRY_INVALID';
+  const matching = new Set<HookEvent>();
   for (const { command, event } of installed) {
     const parts = storedHookParts(command, event);
     if (parts === undefined) return 'SETTINGS_UNTRUSTED';
+    if (expected !== undefined && parts.entry !== expected.value.entry) continue;
     if (!usableNode(p.root, parts.node)) return 'HOOK_NODE_INVALID';
     if (!resolveHookParts(p.root, parts).ok) return 'HOOK_ENTRY_INVALID';
+    matching.add(event);
   }
-  return 'ok';
+  return matching.size === HOOK_EVENTS.length ? 'ok' : 'HOOK_MISSING';
 }
 
 function reportRecall(root: string, node: string, entry: string | undefined, env: NodeJS.ProcessEnv): DoctorReport['recall'] {
@@ -330,7 +340,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const stateStat = statPath(storePath(p, archivePath(NAMES.state)));
   const installFile = active.value.commonDir === null ? statPath(join(p.root, NAMES.nonGitInstallLock)) : undefined;
   return ok({
-    setup: reportSetup(p, node, entry),
+    setup: reportSetup(p, node, entry, env[NAMES.consentFileEnv] !== undefined),
     fts5: (options.probe ?? probeFts5)(node).ok ? 'ok' : 'FTS5_MISSING',
     lock: lock.ok ? lock.value : null,
     installLockFile: installFile?.ok && installFile.value !== undefined ? NAMES.nonGitInstallLock : null,
