@@ -243,7 +243,8 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
         }
         return { kind: classify(written.error.code, 'write'), code: written.error.code };
       }
-      if (written.value.outcome === 'refused') return refusal(consent);
+      // The writer refuses only when the consent is no longer current.
+      if (written.value.outcome === 'refused') return STALE_CONSENT;
       if (written.value.outcome === 'tombstoned') return { kind: 'tombstoned' };
       wrote = wrote || written.value.outcome !== 'nothing';
     }
