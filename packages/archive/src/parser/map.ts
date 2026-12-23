@@ -24,14 +24,11 @@ export interface EntryMeta {
   readonly forkedFrom: string | undefined;
 }
 
-export interface MappedEntry {
+export interface MappedEntry extends Mapping {
   /** The `uuid` of the entry if it is a valid one. Else the caller uses the hash key of the line. */
   readonly uuid: string | undefined;
   /** The entry time in UTC, if the entry has a valid one. */
   readonly timestamp: string | undefined;
-  readonly blocks: readonly MappedBlock[];
-  /** True if the entry, or a block of it, has a form that this module does not know. */
-  readonly unknown: boolean;
   readonly meta: EntryMeta;
 }
 
@@ -113,7 +110,10 @@ function resultText(content: unknown): string | undefined {
 
 interface Mapping {
   readonly blocks: readonly MappedBlock[];
+  /** True if the entry, or a block of it, has a form that this module does not know. */
   readonly unknown: boolean;
+  /** The new args index and the retained blocks from which it took text. */
+  readonly commandArgs?: { readonly index: number; readonly movedFrom: ReadonlySet<number> };
 }
 
 function mapBlock(raw: unknown, index: number, kind: TextKind): MappedBlock | 'skip' | 'unknown' {
@@ -163,12 +163,13 @@ function mapContent(content: unknown, kind: TextKind): Mapping {
 const ARGS_OPEN = '<command-args>';
 const ARGS_CLOSE = '</command-args>';
 
-function withCommandArgs(blocks: readonly MappedBlock[], content: string | readonly unknown[]): readonly MappedBlock[] {
+function withCommandArgs(mapped: Mapping, content: string | readonly unknown[]): Mapping {
+  const { blocks } = mapped;
   const isText = (block: MappedBlock | undefined): block is Extract<MappedBlock, { type: 'text' }> =>
     block?.type === 'text' && (typeof content === 'string' || fieldsOf(content[block.index])?.['type'] === 'text');
   const first = blocks[0];
   if (!isText(first) || first.index !== 0 ||
-    (!first.text.startsWith('<command-message>') && !first.text.startsWith('<command-name>'))) return blocks;
+    (!first.text.startsWith('<command-message>') && !first.text.startsWith('<command-name>'))) return mapped;
 
   let start: { block: number; offset: number } | undefined;
   let end: { block: number; offset: number } | undefined;
@@ -182,10 +183,11 @@ function withCommandArgs(blocks: readonly MappedBlock[], content: string | reado
     if (offset >= 0) end = { block: index, offset };
   }
   if (start === undefined || end === undefined || end.block < start.block ||
-    (end.block === start.block && end.offset < start.offset + ARGS_OPEN.length)) return blocks;
+    (end.block === start.block && end.offset < start.offset + ARGS_OPEN.length)) return mapped;
 
   const args: string[] = [];
   const rest: MappedBlock[] = [];
+  const movedFrom = new Set<number>();
   for (const [index, block] of blocks.entries()) {
     if (!isText(block) || index < start.block || index > end.block) {
       rest.push(block);
@@ -196,12 +198,16 @@ function withCommandArgs(blocks: readonly MappedBlock[], content: string | reado
     args.push(block.text.slice(atStart ? start.offset + ARGS_OPEN.length : 0, atEnd ? end.offset : undefined));
     const text = (atStart ? block.text.slice(0, start.offset) : '') +
       (atEnd ? block.text.slice(end.offset + ARGS_CLOSE.length) : '');
-    if (text.trim() !== '') rest.push({ ...block, text });
+    if (text.trim() !== '') {
+      rest.push({ ...block, text });
+      movedFrom.add(block.index);
+    }
   }
   const text = args.join('\n');
-  const nextIndex = typeof content === 'string' ? 1 : content.length;
-  if (text.trim() !== '') rest.push({ type: 'text', index: nextIndex, kind: 'user', text });
-  return rest;
+  if (text.trim() === '') return { ...mapped, blocks: rest };
+  const index = typeof content === 'string' ? 1 : content.length;
+  rest.push({ type: 'text', index, kind: 'user', text });
+  return { ...mapped, blocks: rest, commandArgs: { index, movedFrom } };
 }
 
 function mapUser(entry: Fields): Mapping {
@@ -209,7 +215,7 @@ function mapUser(entry: Fields): Mapping {
   const mapped = mapContent(content, userTextKind(entry, entry['origin']));
   if ((typeof content !== 'string' && !Array.isArray(content)) || Object.hasOwn(entry, 'origin') ||
     Object.hasOwn(entry, 'isCompactSummary') || (Object.hasOwn(entry, 'isMeta') && entry['isMeta'] !== false)) return mapped;
-  return { ...mapped, blocks: withCommandArgs(mapped.blocks, content) };
+  return withCommandArgs(mapped, content);
 }
 
 function mapAttachment(entry: Fields): Mapping {

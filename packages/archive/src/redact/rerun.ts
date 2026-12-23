@@ -17,7 +17,7 @@ import { withLock } from '../lock.js';
 import { BRANCH_CAP, CONTROL, CWD_CAP, TITLE_CHARS, capFor, parseSession, redactorOf } from '../parser/session.js';
 import type { Redact, SessionSource } from '../parser/session.js';
 import { findHeader, scanAllHeaders, writeHeader } from '../store/headers.js';
-import { readJsonRecord, scanEventsFrom, scanJsonl } from '../store/jsonl.js';
+import { readJsonRecord, scanEventsFile, scanEventsFrom, scanJsonl } from '../store/jsonl.js';
 import { FEEDBACK_PATH, pathsForHeader } from '../store/paths.js';
 import { removeMaintenanceTemps } from '../store/repair.js';
 import { raiseRecordGeneration, readState, writeState } from '../store/state.js';
@@ -223,7 +223,10 @@ type Fresh = Pick<RedactedText, 'text' | 'truncated' | 'redactions'>;
 interface Replayed {
   readonly ts: string;
   readonly fresh: Fresh;
+  readonly argsKey: string | undefined;
 }
+
+const replayKey = (uid: string, ts: string, managed: boolean): string => managed ? `${uid}\0${ts}` : uid;
 
 /**
  * Replay the sources of a session with the current rules (contract 7.3): the source has the uncut text. The result maps
@@ -235,12 +238,15 @@ async function replaySources(context: Context, sessionId: SessionId): Promise<Re
   const located = sourcesFor(context)?.(sessionId, canRead);
   if (located === undefined || !located.ok || located.value.length === 0) return undefined;
   const replayed = new Map<string, Replayed>();
+  const managed = context.options.sourceGuard?.managed === true;
+  const splits = new Map<string, string>();
   let chars = 0;
   let offsets: SourceOffsets | undefined;
   for (let batch = 0; batch < MAX_REPLAY_BATCHES; batch += 1) {
+    splits.clear();
     const parsed = await parseSession({
       p: context.p, sessionId, sources: located.value, head: null, endedAt: null, runner: context.runners.next(),
-      replay: { offsets, canRead },
+      replay: { offsets, canRead, onCommandSplit: (uid, argsUid) => splits.set(uid, argsUid) },
     });
     if (!parsed.ok) return undefined;
     const { batch: parsedBatch, done } = parsed.value;
@@ -249,8 +255,10 @@ async function replaySources(context: Context, sessionId: SessionId): Promise<Re
       if (chars > MAX_REPLAY_CHARS) return undefined;
       // The parse gives the marker to a text that no thread tried, too. Such a text keeps its stored text, redacted again.
       if (event.text === REDACTION_DROP.text) continue;
-      const { text, truncated, redactions } = event;
-      replayed.set(event.source_uid, { ts: event.ts, fresh: { text, truncated, redactions } });
+      const { text, truncated, redactions, source_uid, ts } = event;
+      const argsUid = splits.get(source_uid);
+      const argsKey = argsUid === undefined ? undefined : replayKey(argsUid, ts, managed);
+      replayed.set(source_uid, { ts, fresh: { text, truncated, redactions }, argsKey });
     }
     if (done) return replayed;
     // A batch that is not the last must move the offsets on, else the loop would not end.
@@ -282,6 +290,22 @@ interface Built {
   readonly target: string;
 }
 
+/** Find split args with no stored event. Keep only the keys of args that the replay moved. */
+function missingCommandArgs(
+  p: ProjectRef, target: string, replayed: ReadonlyMap<string, Replayed> | undefined, managed: boolean,
+): Result<ReadonlySet<string>> {
+  const missing = new Set<string>();
+  for (const { argsKey } of replayed?.values() ?? []) {
+    if (argsKey !== undefined) missing.add(argsKey);
+  }
+  if (missing.size === 0) return ok(missing);
+  const scanned = scanEventsFile(p, target, event => {
+    missing.delete(replayKey(event.source_uid, event.ts, managed));
+    return ok(missing.size > 0);
+  });
+  return scanned.ok || scanned.error.code === 'NOT_FOUND' ? ok(missing) : scanned;
+}
+
 /** The new events file of a session, in a temp file. A session with no events file has none. */
 async function buildEvents(context: Context, header: SessionHeader): Promise<Result<Built | undefined>> {
   const { p } = context;
@@ -289,10 +313,15 @@ async function buildEvents(context: Context, header: SessionHeader): Promise<Res
   if (!paths.ok) return paths;
   const target = paths.value.events;
   const replayed = await replaySources(context, header.session_id);
+  const managed = context.options.sourceGuard?.managed === true;
+  const missing = missingCommandArgs(p, target, replayed, managed);
+  if (!missing.ok) return missing;
   const freshOf = (event: ArchiveEvent): Fresh | undefined => {
     const found = replayed?.get(event.source_uid);
     // In managed mode, an entry with another time is not the entry that the archive stored.
-    return context.options.sourceGuard?.managed !== true || found?.ts === event.ts ? found?.fresh : undefined;
+    if (found === undefined || (managed && found.ts !== event.ts)) return undefined;
+    // The older parser stored the args in the original blocks. Keep their text if there is no separate args event.
+    return found.argsKey !== undefined && missing.value.has(found.argsKey) ? undefined : found.fresh;
   };
   const redact = redactorOfPool(context.runners);
   let seq = 1;

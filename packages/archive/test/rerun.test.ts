@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PROJECT_ID, initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
 import { captureSession, eventsFileText, storedEvents, headerFileText } from '../../../tests/helpers/session-capture.js';
-import { userEntry } from '../../../tests/helpers/transcript.js';
+import { text, time, userEntry, uuid } from '../../../tests/helpers/transcript.js';
 import { writeSession } from '../../../tests/helpers/worker-fixture.js';
 import { archivePath } from '../src/guards.js';
 import { createIndexer } from '../src/index/writer.js';
@@ -329,6 +329,56 @@ describe('from the source', () => {
       sourceGuard: { managed: false, current: () => true },
     }));
     expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['source text']);
+  });
+
+  const COMMAND = '<command-name>review</command-name>';
+  const RAW_COMMAND = `${COMMAND}<command-args>${RAW}</command-args>`;
+  const BLOCK_COMMAND = [`${COMMAND}<command-args>check the list`, `${RAW}</command-args>\nend`];
+  const commandSource = (content: Parameters<typeof userEntry>[1]) =>
+    userEntry(1, content, { origin: undefined }, p.root);
+  const managedReplay = (path: string) => ({
+    ruleset: { rules: RULESET_ID, version: NEXT }, sources: sourceOf(path),
+    sourceGuard: { managed: true, current: () => true },
+  });
+
+  it.each([
+    { form: 'string', content: RAW_COMMAND, stored: [RAW_COMMAND] },
+    { form: 'blocks', content: BLOCK_COMMAND.map(text), stored: BLOCK_COMMAND },
+  ])('redacts and keeps old command text in $form form if the split args were not stored', async ({ content, stored }) => {
+    const base = fixtureBatch(SESSION, 0, stored.length, { redactionVersion: RULESET_VERSION });
+    const events = stored.map((value, i) => ({ ...fixtureEvent(i, value), source_uid: `${uuid(1)}:${i}`, ts: time(1) }));
+    unwrap(writeBatch(p, { ...base, events }));
+    const path = writeSession(p.root, SESSION, [commandSource(content)]);
+    unwrap(await rerun(managedReplay(path)));
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(stored.map(value => unwrap(redactText(value, 8_000)).text));
+    expect(header().redaction_floor).toBe(NEXT);
+  });
+
+  it.each(['string', 'blocks'] as const)('replays both command events if the %s form was stored with split args', async form => {
+    const input = (name: string, args: string) => {
+      const wrapper = `<command-name>${name}</command-name>`;
+      const raw = `${wrapper}<command-args>${args}</command-args>`;
+      return form === 'string' ? raw : [text(raw), text('tail')];
+    };
+    unwrap(repairAtStart(p));
+    const path = writeSession(p.root, SESSION, [commandSource(input('review', 'old args'))]);
+    await captureSession(p, SESSION, { sources: [{ key: 'main', path }], runner: engine });
+    writeSession(p.root, SESSION, [commandSource(input('check', 'fresh args'))]);
+    unwrap(await rerun(managedReplay(path)));
+    const expected = ['<command-name>check</command-name>', ...(form === 'blocks' ? ['tail'] : []), 'fresh args'];
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(expected);
+  });
+
+  it('keeps the stored wrapper in managed replay if the args id matches but its time does not', async () => {
+    const base = fixtureBatch(SESSION, 0, 2, { redactionVersion: RULESET_VERSION });
+    const events = [
+      { ...fixtureEvent(0, RAW_COMMAND), source_uid: `${uuid(1)}:0`, ts: time(1) },
+      { ...fixtureEvent(1, 'other input'), source_uid: `${uuid(1)}:1`, ts: time(2) },
+    ];
+    unwrap(writeBatch(p, { ...base, events }));
+    const path = writeSession(p.root, SESSION, [commandSource(RAW_COMMAND)]);
+    unwrap(await rerun(managedReplay(path)));
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([unwrap(redactText(RAW_COMMAND, 8_000)).text, 'other input']);
   });
 
   it('re-redacts from the uncut source text and keeps the secret out', async () => {

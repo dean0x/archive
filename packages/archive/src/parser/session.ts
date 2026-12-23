@@ -56,7 +56,11 @@ export interface ParseRequest {
    * result is a replay: the caller writes nothing of it. `offsets` are the ones of the batch that the last call
    * returned, or undefined for the first call; call again while `done` is false.
    */
-  readonly replay?: { readonly offsets: SourceOffsets | undefined; readonly canRead?: () => boolean };
+  readonly replay?: {
+    readonly offsets: SourceOffsets | undefined;
+    readonly canRead?: () => boolean;
+    readonly onCommandSplit?: (sourceUid: string, argsUid: string) => void;
+  };
 }
 
 export interface ParsedSession {
@@ -104,6 +108,7 @@ interface Collected {
 interface FileContext {
   readonly acc: Collected;
   readonly consentAt: string | undefined;
+  readonly onCommandSplit: NonNullable<ParseRequest['replay']>['onCommandSplit'];
   readonly agent: ArchiveEvent['agent'];
   readonly now: string;
   readonly open: Set<string>;
@@ -239,6 +244,8 @@ function visitLine(ctx: FileContext, line: SourceLine): Result<boolean> {
     if (!stored) {
       acc.seen.add(uid);
       acc.drafts.push(draft);
+      const args = entry.commandArgs;
+      if (args?.movedFrom.has(block.index) === true) ctx.onCommandSplit?.(uid, `${key}:${args.index}`);
     }
   }
   if (fresh > 0) acc.bytes += line.bytes.length;
@@ -258,7 +265,9 @@ function collectFile(
   const agent = agentOf(source.key);
   if (!agent.ok) return agent;
   const previous = acc.files[source.key];
-  const ctx: FileContext = { acc, consentAt, agent: agent.value, now, open: new Set(), names: new Map() };
+  const ctx: FileContext = {
+    acc, consentAt, onCommandSplit: request.replay?.onCommandSplit, agent: agent.value, now, open: new Set(), names: new Map(),
+  };
   // A new session cannot save offsets until its first event. Pass skipped lines up to the file size at open.
   // visitLine still bounds the bytes and event count of the batch.
   const maxBytes = consentAt !== undefined && stored.header === undefined ? Number.MAX_SAFE_INTEGER : MAX_BATCH_BYTES;
