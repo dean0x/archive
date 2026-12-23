@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { arch, platform, release } from 'node:os';
 import { join } from 'node:path';
@@ -188,27 +189,22 @@ function startOutput(entry: string): string {
   return `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } })}\n`;
 }
 
-function verifyQueuedTurn(store: string, event: HookEvent, agentId: string | null): void {
+function verifyQueuedTurn(store: string, event: HookEvent, sessionId: string, agentId: string | null): void {
   const names = queueNames(store).filter(name => !name.startsWith(NAMES.queueTempPrefix));
   expect(names).toHaveLength(1);
   const [name] = names;
   if (name === undefined) throw new Error('No queue item');
   const item = join(queueFolder(store), name);
   const data = unwrap(parseQueueItem(unwrap(parseJson(readFileSync(item, 'utf8')))));
-  expect(data).toMatchObject({ event, session_id: SESSION, agent_id: agentId });
+  expect(data).toMatchObject({ event, session_id: sessionId, agent_id: agentId });
   rmSync(item);
 }
 
 // SessionStart returns all 30 lines, the guidance sentence and the notes command. It queues work, as do
 // SubagentStop, StopFailure and PostCompact. Stop starts a worker and stores the turn. SessionEnd also sets the end time.
 it.each(HOOK_EVENTS)('measures managed %s only when the hook does its work', async event => {
-  const { root, project, entry, env } = await managedHookFixture(bin, roots, event === 'SessionStart');
-  const input = JSON.stringify({
-    hook_event_name: event,
-    session_id: SESSION,
-    source: event === 'SessionStart' ? 'startup' : undefined,
-    agent_id: event === 'SubagentStop' ? AGENT_ID : null,
-  });
+  const { root, project, entry, env, consentId } = await managedHookFixture(bin, roots, event === 'SessionStart');
+  const agentId = event === 'SubagentStop' ? AGENT_ID : null;
   const output = event === 'SessionStart' ? startOutput(entry) : '';
   const store = project.storeDir;
   const source = event === 'Stop' || event === 'SessionEnd' ? writeSession(root, SESSION, turn(root, 1)) : undefined;
@@ -223,13 +219,21 @@ it.each(HOOK_EVENTS)('measures managed %s only when the hook does its work', asy
     } else if (run > 0) {
       appendSourceFile(source, jsonl(turn(root, run + 1)));
     }
+    const sessionId = event === 'SessionStart' ? randomUUID() : SESSION;
+    const mark = join(store, NAMES.archiveDir, NAMES.marksDir, sessionId);
+    if (event === 'SessionStart') expect(existsSync(mark)).toBe(false);
+    const input = JSON.stringify({
+      hook_event_name: event, session_id: sessionId, agent_id: agentId,
+      source: event === 'SessionStart' ? 'startup' : undefined,
+    });
     const start = performance.now();
     const result = spawnWithStdin(process.execPath, [entry, 'hook', event], { input, cwd: root, env });
     const elapsed = performance.now() - start;
     expect(result).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
     expect(result.kind === 'clean' && result.stdout === output, `${event} hook output`).toBe(true);
     if (source === undefined) {
-      verifyQueuedTurn(store, event, event === 'SubagentStop' ? AGENT_ID : null);
+      verifyQueuedTurn(store, event, sessionId, agentId);
+      if (event === 'SessionStart') expect(readFileSync(mark, 'utf8')).toBe(`${consentId}\n`);
     } else {
       expect(await waitForIdle(store)).toBe('idle');
       const header = unwrap(listSessions(project, {})).sessions.find(row => row.session_id === SESSION);

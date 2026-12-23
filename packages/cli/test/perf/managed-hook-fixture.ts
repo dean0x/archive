@@ -86,7 +86,7 @@ export async function managedHookFixture(bin: string, roots: string[], withLedge
   const project = projectAt(root);
   const recorded = parseInstallRecord(unwrap(readAnchorSibling(project, INSTALL_RECORD_NAME)));
   expect(recorded).toMatchObject({ ok: true, value: { path: join(fakeDir, 'claude') } });
-  expect(await writeConsentMark(project, SESSION, CONSENT_ID)).toBe(true);
+  if (!withLedger) expect(await writeConsentMark(project, SESSION, CONSENT_ID)).toBe(true);
   writeFullIndex(project);
-  return { root, project, entry, env };
+  return { root, project, entry, env, consentId: CONSENT_ID };
 }
