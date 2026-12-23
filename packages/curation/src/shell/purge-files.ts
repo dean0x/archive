@@ -1,3 +1,4 @@
+import { storePath } from '@internal/archive';
 import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
@@ -76,7 +77,7 @@ function listFolder(
   p: ProjectRef, archive: Pick<ArchivePort, 'guardPath'>, mode: 'read' | 'write',
 ): ShellResult<readonly string[] | undefined> {
   const guarded = archive.guardPath(p, STORE_DIR, mode);
-  return guarded.ok ? listPrivateDirectory(join(p.root, STORE_DIR), MAX_FOLDER_ENTRIES) : guarded;
+  return guarded.ok ? listPrivateDirectory(storePath(p, STORE_DIR), MAX_FOLDER_ENTRIES) : guarded;
 }
 
 /** How many entries of the curation folder are not files that curation wrote. A purge keeps them and fails. */
@@ -99,7 +100,7 @@ function removeFiles(p: ProjectRef, deps: PurgeFilesDeps): ShellResult<void> {
   for (const name of removalOrder(listed.value)) {
     const rel = join(STORE_DIR, name);
     const allowed = deps.archive.guardPath(p, rel, 'write');
-    const removed = allowed.ok ? removePrivateFile(join(p.root, rel)) : allowed;
+    const removed = allowed.ok ? removePrivateFile(storePath(p, rel)) : allowed;
     if (!removed.ok) failure ??= removed;
   }
   return failure ?? ok(undefined);
@@ -127,7 +128,7 @@ export function purgeCuration(p: ProjectRef, deps: PurgeFilesDeps): ShellResult<
   if (!removed.ok) return removed;
   const stages = deps.stages.cleanup(p);
   if (!stages.ok) return stages;
-  const folder = removeEmptyPrivateDirectory(join(p.root, STORE_DIR));
+  const folder = removeEmptyPrivateDirectory(storePath(p, STORE_DIR));
   if (!folder.ok) return folder;
   const record = deps.archive.removeAnchorSibling(p, INSTALL_RECORD_NAME);
   return record.ok || record.error.code === 'NO_ANCHOR' ? ok(undefined) : record;

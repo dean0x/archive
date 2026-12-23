@@ -2,10 +2,13 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, wr
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hookEntries, install, preflightInit, loadLifecycle, settingsFile } from '@internal/archive';
+import { checkActiveProject, hookEntries, install, preflightInit, loadLifecycle, readEvents, settingsFile } from '@internal/archive';
 import { HOOK_EVENTS, NAMES, ok } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
-import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { emptyRoot, initializedRoot, PROJECT_ID, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
+import { runBuiltHook, waitFor } from '../../../tests/helpers/built-bin.js';
+import { SESSION } from '../../../tests/helpers/capture-batch.js';
+import { turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
@@ -38,7 +41,9 @@ const cli = (cwd: string, ...args: string[]) => {
   return run;
 };
 
-const dataPath = (root: string, ...parts: string[]) => join(root, NAMES.dataDir, ...parts);
+const commonStore = (root: string, ...parts: string[]) => join(root, NAMES.gitDir, NAMES.gitStoreDir, ...parts);
+const dataPath = (root: string, ...parts: string[]) => existsSync(join(root, NAMES.gitDir))
+  ? commonStore(root, ...parts) : join(root, NAMES.dataDir, ...parts);
 const settingsPath = (root: string) => join(root, NAMES.claudeDir, NAMES.settingsLocal);
 const readSettings = (root: string) => JSON.parse(readFileSync(settingsPath(root), 'utf8')) as Record<string, unknown>;
 const context = (cwd: string) => ({ cwd, node: process.execPath, entry: bin, registry });
@@ -107,8 +112,8 @@ it('prints the code of a refusal and leaves the tree and the settings byte-ident
 });
 
 it('gives TRACKED_FILES for a data folder with a tracked file and writes nothing', () => {
-  const root = fresh(true);
-  cli(root, 'init');
+  const root = initializedRoot(true);
+  roots.push(root);
   runGit(root, ['add', '-f', join(NAMES.dataDir, NAMES.project)]);
   const before = snapshot(root, ['.git']);
   const run = cli(root, 'init');
@@ -134,14 +139,14 @@ it('refuses an argument that it does not know before it does any work', () => {
 
 it('finishes after a crash that left a temp data folder or an anchor with no data folder', () => {
   const root = fresh(true);
-  const leftover = dataPath(root, '..', `${NAMES.dataTempPrefix}0123456789ab`);
+  const common = join(root, NAMES.gitDir);
+  const leftover = join(common, `${NAMES.dataTempPrefix}0123456789ab`);
   mkdirSync(leftover, { mode: 0o700 });
-  writeFileSync(join(leftover, NAMES.project), '{"partial', { mode: 0o600 });
-  const anchorId = '12345678-1234-4234-8234-123456789abc';
-  writeFileSync(join(root, NAMES.gitDir, NAMES.anchor), `${anchorId}\n`, { mode: 0o600 });
+  writeFileSync(join(leftover, NAMES.project), projectBytes(), { mode: 0o600 });
+  writeFileSync(join(common, NAMES.anchor), `${PROJECT_ID}\n`, { mode: 0o600 });
   expect(cli(root, 'init')).toMatchObject({ kind: 'clean', stdout: 'initialized\n' });
-  expect(readdirSync(root).filter(name => name.startsWith(NAMES.dataTempPrefix))).toEqual([]);
-  expect(JSON.parse(readFileSync(dataPath(root, NAMES.project), 'utf8'))).toMatchObject({ project_id: anchorId });
+  expect(readdirSync(common).filter(name => name.startsWith(NAMES.dataTempPrefix))).toEqual([]);
+  expect(JSON.parse(readFileSync(dataPath(root, NAMES.project), 'utf8'))).toMatchObject({ project_id: PROJECT_ID });
 });
 
 it('refuses an empty data folder from another tool and changes nothing', () => {
@@ -233,6 +238,50 @@ it('prints the report of the doctor with the hook entries of this bin all presen
   expect(report).toMatchObject({ capture: { uncapturedBytes: { kind: 'exact', bytes: 0 } }, sizes: { archiveBytes: { kind: 'exact' } } });
   expect(text).not.toContain(root);
 });
+
+const LEGACY_NOTE = 'This store is in the project folder. To get the new place: archive uninstall --purge, then archive init. This deletes the stored sessions.';
+
+it.each([true, false])('prints the legacy store note only for Git (Git: %s)', git => {
+  const root = initializedRoot(git);
+  roots.push(root);
+  expect(cli(root, 'init')).toMatchObject({ kind: 'clean' });
+  const run = cli(root, 'doctor');
+  expect(run.kind).toBe('clean');
+  expect(run.stdout.split('\n').filter(line => line === LEGACY_NOTE)).toHaveLength(git ? 1 : 0);
+});
+
+it.each([false, true])('uses the common store for the full CLI lifecycle (linked worktree: %s)', async linked => {
+  const root = fresh(true);
+  const cwd = linked ? fresh(false) : root;
+  if (linked) {
+    runGit(root, ['commit', '--allow-empty', '-m', 'fixture']);
+    runGit(root, ['worktree', 'add', '--detach', cwd]);
+  }
+  expect(cli(cwd, 'init')).toMatchObject({ kind: 'clean', stdout: 'initialized\n' });
+  const p = unwrap(checkActiveProject(cwd));
+  expect(p.storeDir).toBe(join(root, NAMES.gitDir, NAMES.gitStoreDir));
+  expect(existsSync(join(p.storeDir, NAMES.curationDir, `curation${NAMES.databaseSuffix}`))).toBe(true);
+  writeSession(cwd, SESSION, turn(cwd, 1));
+  expect(runBuiltHook(cwd, 'Stop', SESSION)).toMatchObject({ kind: 'clean', stdout: '' });
+  expect(await waitFor(() => {
+    const page = readEvents(p, SESSION, { limit: 10 });
+    return page.ok && page.value.lastSeq === 2 && !existsSync(join(p.storeDir, NAMES.archiveDir, NAMES.workerPid));
+  }, 10_000)).toBe(true);
+  expect(cli(cwd, 'recall', 'search', 'question')).toMatchObject({
+    kind: 'clean', stdout: expect.stringContaining(`${SESSION.slice(0, 8)}#1`),
+  });
+  const report = cli(cwd, 'doctor');
+  expect(report).toMatchObject({ kind: 'clean', stderr: '' });
+  expect(archiveReport(report.stdout)).toMatchObject({ fts5: 'ok', untrusted: [], hooks: { missing: [], foreign: [] } });
+  expect(report.stdout).not.toContain(LEGACY_NOTE);
+  expect(cli(cwd, 'uninstall')).toMatchObject({ kind: 'clean', stdout: 'uninstalled\n' });
+  expect(existsSync(join(p.storeDir, NAMES.project))).toBe(true);
+  expect(readSettings(root)['hooks']).toBeUndefined();
+  expect(cli(cwd, 'uninstall', '--purge')).toMatchObject({ kind: 'clean', stdout: 'uninstalled and purged\n' });
+  expect(existsSync(p.storeDir)).toBe(false);
+  expect(existsSync(join(root, NAMES.gitDir, NAMES.anchor))).toBe(false);
+  expect(existsSync(join(cwd, NAMES.dataDir))).toBe(false);
+}, 100_000);
 
 it('prints a size that it could not count as unknown and never as zero', () => {
   const root = fresh(false);

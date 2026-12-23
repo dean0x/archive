@@ -68,7 +68,8 @@ async function waitFor(done: () => boolean): Promise<boolean> {
   return done();
 }
 
-const dataPath = (root: string, ...parts: string[]) => join(root, NAMES.dataDir, ...parts);
+const dataPath = (root: string, ...parts: string[]) => existsSync(join(root, NAMES.gitDir))
+  ? join(root, NAMES.gitDir, NAMES.gitStoreDir, ...parts) : join(root, NAMES.dataDir, ...parts);
 const curationPath = (root: string, ...parts: string[]) => dataPath(root, NAMES.curationDir, ...parts);
 const settingsPath = (root: string) => join(root, NAMES.claudeDir, NAMES.settingsLocal);
 const curationRecords = (root: string) => readdirSync(join(root, NAMES.gitDir)).filter(name => name.startsWith(NAMES.anchorPrefix) && name.includes(NAMES.curationDir));

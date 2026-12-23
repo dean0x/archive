@@ -1,3 +1,4 @@
+import { storePath } from '@internal/archive';
 import { join } from 'node:path';
 import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, ProjectId, SessionId } from '@internal/contract';
@@ -566,7 +567,7 @@ export function purgeWrite<T>(
 function journalGone(store: Store, ports: StorePorts): ShellResult<boolean> {
   const guarded = ports.archive.guardPath(store.project, JOURNAL_PATH, 'write');
   if (!guarded.ok) return guarded;
-  const leaf = inspectLeaf(join(store.project.root, JOURNAL_PATH), 'file');
+  const leaf = inspectLeaf(storePath(store.project, JOURNAL_PATH), 'file');
   return leaf.ok ? ok(leaf.value === undefined) : leaf;
 }
 

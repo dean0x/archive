@@ -1,3 +1,4 @@
+import { storePath } from '@internal/archive';
 import type { BigIntStats } from 'node:fs';
 import { join } from 'node:path';
 import { ERROR_CODES, NAMES, err, ok, parseSessionId } from '@internal/contract';
@@ -46,7 +47,7 @@ function encode(input: unknown): Result<Buffer> {
 
 function guardedLeaf(p: ProjectRef, guard: ErrorLogArchive, relative: string): Result<BigIntStats | undefined> {
   const guarded = guard.guardPath(p, relative, 'write');
-  return guarded.ok ? inspectLeaf(join(p.root, relative), 'file') : guarded;
+  return guarded.ok ? inspectLeaf(storePath(p, relative), 'file') : guarded;
 }
 
 function append(path: string, existing: BigIntStats, line: Buffer): Result<'appended' | 'full'> {
@@ -72,7 +73,7 @@ export function logCurationError(p: ProjectRef, input: unknown, options: ErrorLo
   return withUmask(PRIVATE_UMASK, () => {
     const dirGuard = guard.guardPath(p, DIR, 'write');
     if (!dirGuard.ok) return dirGuard;
-    const dir = inspectLeaf(join(p.root, DIR), 'directory');
+    const dir = inspectLeaf(storePath(p, DIR), 'directory');
     if (!dir.ok) return dir;
     if (dir.value === undefined) return err('NOT_FOUND');
     const log = guardedLeaf(p, guard, LOG);
@@ -84,12 +85,12 @@ export function logCurationError(p: ProjectRef, input: unknown, options: ErrorLo
     if (!scan.ok || scan.value.hits.length > 0) return ok(undefined);
 
     const line = Buffer.concat([encoded.value, Buffer.from('\n')]);
-    const path = join(p.root, LOG);
+    const path = storePath(p, LOG);
     if (log.value === undefined) return startLog(path, line);
     const written = append(path, log.value, line);
     if (!written.ok) return written;
     if (written.value === 'appended') return ok(undefined);
-    const moved = renameLeaf(path, log.value, join(p.root, ROTATED));
+    const moved = renameLeaf(path, log.value, storePath(p, ROTATED));
     return moved.ok ? startLog(path, line) : moved;
   });
 }

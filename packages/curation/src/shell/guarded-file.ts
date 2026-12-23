@@ -1,3 +1,4 @@
+import { storePath } from '@internal/archive';
 import { randomBytes } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
 import { join } from 'node:path';
@@ -37,7 +38,7 @@ export const relativePath = (name: string): string => join(CURATION_DIR, name);
 export function curationFolderExists(p: ProjectRef, guard: FileGuard): Result<boolean> {
   const guarded = guard.guardPath(p, CURATION_DIR, 'read');
   if (!guarded.ok) return guarded;
-  const folder = inspectLeaf(join(p.root, CURATION_DIR), 'directory');
+  const folder = inspectLeaf(storePath(p, CURATION_DIR), 'directory');
   return folder.ok ? ok(folder.value !== undefined) : folder;
 }
 
@@ -55,7 +56,7 @@ export function readGuarded(p: ProjectRef, name: string, maxBytes: number, guard
   const rel = relativePath(name);
   const guarded = guard.guardPath(p, rel, 'read');
   if (!guarded.ok) return guarded;
-  const path = join(p.root, rel);
+  const path = storePath(p, rel);
   const leaf = inspectLeaf(path, 'file');
   if (!leaf.ok) return leaf;
   if (leaf.value === undefined) return ok(undefined);
@@ -68,7 +69,7 @@ export function readGuarded(p: ProjectRef, name: string, maxBytes: number, guard
 /** One attempt: a new private temporary file, then a rename over the file that was seen, or a link when it was absent. */
 function replaceOnce(p: ProjectRef, name: string, bytes: Uint8Array, deps: FileDeps): Result<void> {
   const rel = relativePath(name);
-  const target = join(p.root, rel);
+  const target = storePath(p, rel);
   const guarded = deps.archive.guardPath(p, rel, 'write');
   if (!guarded.ok) return guarded;
   const current = inspectLeaf(target, 'file');
@@ -76,7 +77,7 @@ function replaceOnce(p: ProjectRef, name: string, bytes: Uint8Array, deps: FileD
   const tempRel = relativePath(`${name}.${(deps.nameSuffix ?? randomSuffix)()}.tmp`);
   const tempGuard = deps.archive.guardPath(p, tempRel, 'write');
   if (!tempGuard.ok) return tempGuard;
-  const temp = join(p.root, tempRel);
+  const temp = storePath(p, tempRel);
   const made = createUserFile(temp, bytes, FILE_MODE, 'discard');
   if (!made.ok) return made;
   if (!isPrivateStat(made.value, process.getuid?.() ?? -1, 'file')) {
@@ -103,7 +104,7 @@ export function writeGuarded(p: ProjectRef, name: string, bytes: Uint8Array, dep
     }
     if (!outcome.ok) return outcome;
     // The new name is in place. A failed folder sync cannot undo it.
-    syncDirectory(join(p.root, CURATION_DIR));
+    syncDirectory(storePath(p, CURATION_DIR));
     return outcome;
   });
 }
@@ -116,5 +117,5 @@ export function writeGuarded(p: ProjectRef, name: string, bytes: Uint8Array, dep
 export function removeGuarded(p: ProjectRef, name: string, guard: FileGuard): Result<boolean> {
   const rel = relativePath(name);
   const guarded = guard.guardPath(p, rel, 'write');
-  return guarded.ok ? removePrivateFile(join(p.root, rel)) : guarded;
+  return guarded.ok ? removePrivateFile(storePath(p, rel)) : guarded;
 }

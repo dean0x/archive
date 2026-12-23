@@ -1,5 +1,5 @@
+import { storePath } from '@internal/archive';
 import type { BigIntStats } from 'node:fs';
-import { join } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import {
@@ -73,14 +73,14 @@ export function claimStart(p: ProjectRef, seen: SeenHint, next: SpawnHint, deps:
     const hintRel = relativePath(HINT_FILE);
     const hintGuard = deps.archive.guardPath(p, hintRel, 'write');
     if (!hintGuard.ok) return hintGuard;
-    const hintPath = join(p.root, hintRel);
+    const hintPath = storePath(p, hintRel);
 
     let away: { readonly path: string; readonly stat: BigIntStats } | undefined;
     if (seen.stat !== undefined) {
       const awayRel = relativePath(`${HINT_FILE}.${suffix()}.tmp`);
       const awayGuard = deps.archive.guardPath(p, awayRel, 'write');
       if (!awayGuard.ok) return awayGuard;
-      const awayPath = join(p.root, awayRel);
+      const awayPath = storePath(p, awayRel);
       const taken = takeAway(hintPath, seen.stat, awayPath);
       if (!taken.ok) return taken;
       if (taken.value === 'lost') return ok('lost');
@@ -100,7 +100,7 @@ function publish(
   const tempRel = relativePath(`${HINT_FILE}.${suffix()}.tmp`);
   const tempGuard = deps.archive.guardPath(p, tempRel, 'write');
   if (!tempGuard.ok) return tempGuard;
-  const temp = join(p.root, tempRel);
+  const temp = storePath(p, tempRel);
   const made = createUserFile(temp, bytes, FILE_MODE, 'discard');
   if (!made.ok) return made;
   if (!isPrivateStat(made.value, process.getuid?.() ?? -1, 'file')) {

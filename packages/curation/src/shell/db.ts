@@ -1,3 +1,4 @@
+import { storePath } from '@internal/archive';
 import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -325,7 +326,7 @@ function checkSidecar(
 ): ShellResult<BigIntStats | undefined> {
   const once = (): ShellResult<BigIntStats | undefined> => {
     const guarded = guard.guardPath(p, rel, mode);
-    return guarded.ok ? inspectLeaf(join(p.root, rel), 'file') : guarded;
+    return guarded.ok ? inspectLeaf(storePath(p, rel), 'file') : guarded;
   };
   const retry = rel.endsWith(NAMES.journalSuffix);
   let checked = once();
@@ -349,7 +350,7 @@ function guardStore(
 ): ShellResult<StoreFiles> {
   const dirGuard = guard.guardPath(p, STORE_DIR, mode);
   if (!dirGuard.ok) return dirGuard;
-  const dir = inspectLeaf(join(p.root, STORE_DIR), 'directory');
+  const dir = inspectLeaf(storePath(p, STORE_DIR), 'directory');
   if (!dir.ok) return dir;
   if (dir.value === undefined) return ok({ dirExists: false, db: undefined, walOrShm: false, journal: false });
   let db: BigIntStats | undefined;
@@ -546,14 +547,14 @@ export function createStore(p: ProjectRef, options: StoreOptions): ShellResult<S
     let files = guardStore(p, guard, 'write', options.deadline);
     if (!files.ok) return files;
     if (!files.value.dirExists) {
-      const made = makeDirectory(join(p.root, STORE_DIR));
+      const made = makeDirectory(storePath(p, STORE_DIR));
       if (!made.ok) return made;
       files = guardStore(p, guard, 'write', options.deadline);
       if (!files.ok) return files;
     }
     if (files.value.db !== undefined) return curationErr('CURATION_STORE_EXISTS');
     if (files.value.walOrShm || files.value.journal) return curationErr('CURATION_STORE_FOREIGN');
-    const path = join(p.root, STORE_DIR, STORE_FILE);
+    const path = storePath(p, join(STORE_DIR, STORE_FILE));
     const created = createEmptyFile(path);
     if (!created.ok) return created.error.code === 'CONCURRENT_CHANGE' ? curationErr('CURATION_STORE_EXISTS') : created;
     const initialized = initialize(p, path, created.value, options);
@@ -571,7 +572,7 @@ function discardCreated(p: ProjectRef, guard: StoreArchive, created: BigIntStats
   const files = guardStore(p, guard, 'write', deadline);
   if (!files.ok || files.value.walOrShm || files.value.journal) return;
   if (!sameFile(files.value.db, created) || files.value.db?.size !== 0n) return;
-  removeCreatedEmptyFile(join(p.root, STORE_DIR, STORE_FILE), created);
+  removeCreatedEmptyFile(storePath(p, join(STORE_DIR, STORE_FILE)), created);
 }
 
 /**
@@ -585,7 +586,7 @@ function openExisting(p: ProjectRef, options: StoreOptions, mode: 'read' | 'writ
     if (!files.ok) return files;
     if (files.value.walOrShm) return curationErr('CURATION_STORE_FOREIGN');
     if (files.value.db === undefined) return err('NOT_FOUND');
-    const path = join(p.root, STORE_DIR, STORE_FILE);
+    const path = storePath(p, join(STORE_DIR, STORE_FILE));
     const header = checkHeader(path, files.value.db);
     if (!header.ok) return header;
 
