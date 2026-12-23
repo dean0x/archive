@@ -28,6 +28,7 @@ import { REDACTION_DROP, createRedactionRunner } from '../src/redact/runner.js';
 import type { ThreadRunner } from '../src/redact/runner.js';
 import { findHeader, writeHeader } from '../src/store/headers.js';
 import { repairAtStart } from '../src/store/repair.js';
+import { MAX_BATCH_EVENTS } from '../src/store/writer.js';
 import { readState } from '../src/store/state.js';
 import { createFeedbackWriter } from '../src/store/feedback.js';
 import { FEEDBACK_PATH } from '../src/store/paths.js';
@@ -151,9 +152,9 @@ describe('rerun in managed mode', () => {
     consent('on');
   });
 
-  async function store(id = SESSION, runner = engine) {
+  async function store(id = SESSION, runner = engine, entries = [userEntry(1, `source text for ${id}`, {}, p.root)]) {
     expect(await writeConsentMark(p, id, consentId)).toBe(true);
-    const path = writeSession(p.root, id, [userEntry(1, `source text for ${id}`, {}, p.root), summaryEntry('untimed')]);
+    const path = writeSession(p.root, id, [...entries, summaryEntry('untimed')]);
     queue(p, 'Stop', id);
     expect(unwrap(await runWorker(p, { runner }, env()))).toMatchObject({ done: 1, skippedSummaries: 1 });
     const header = unwrap(findHeader(p, id));
@@ -168,6 +169,30 @@ describe('rerun in managed mode', () => {
     const report = unwrap(await rerunRedaction(p, env(), { makeRunner: () => engine }));
     expect(report).toMatchObject({ sessions: 1 });
     expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(before);
+  });
+
+  it('keeps stored text when an entry has the same id but another time', async () => {
+    await store();
+    const before = storedEvents(p, SESSION).map(event => event.text);
+    writeSession(p.root, SESSION, [userEntry(1, 'other text', { timestamp: '2026-12-13T00:00:00Z' }, p.root)]);
+    const report = unwrap(await rerunRedaction(p, env(), { makeRunner: () => engine }));
+    expect(report).toMatchObject({ sessions: 1, sourceMode: 'source' });
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(before);
+  });
+
+  it('uses only stored text when consent ends before the last part of a transcript is read', async () => {
+    const count = MAX_BATCH_EVENTS + 1;
+    await store(SESSION, dropping, Array.from({ length: count }, (_, i) => userEntry(i + 1, `part ${i + 1}`, {}, p.root)));
+    const redact: ThreadRunner['redact'] = (text, cap) => {
+      if (text.startsWith('part ')) consent('off');
+      return engine.redact(text, cap);
+    };
+    const report = unwrap(await rerunRedaction(p, env(), { makeRunner: () => ({ ...engine, redact }) }));
+    expect(report).toMatchObject({ sessions: 1, sourceMode: 'stored' });
+    const events = storedEvents(p, SESSION);
+    // The helper reads one page of the events.
+    expect(events).toHaveLength(MAX_BATCH_EVENTS);
+    expect(events.every(event => event.text === REDACTION_DROP.text)).toBe(true);
   });
 
   it('uses the source with consent on and does not add a skipped summary', async () => {

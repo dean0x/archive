@@ -5,7 +5,7 @@ import type { ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
-import { consentId, hasConsentMark, readConsent, writeConsentMark } from '../src/capture/consent.js';
+import { hasConsentMark, readConsent, writeConsentMark } from '../src/capture/consent.js';
 import { archivePath, storePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
 
@@ -28,17 +28,17 @@ const file = (projects: object = { [key]: row }) => JSON.stringify({ v: 1, all: 
 
 it.each([undefined, 'bad', '2026-01-01T00:00:00Z', '2026-01-01T01:00:00.000+01:00', '2026-02-30T00:00:00.000Z', '9999-01-01T00:00:00.000Z'])('refuses the project with at=%s', at => {
   put(file({ [key]: { ...row, at } }));
-  expect(consentId(p, path)).toBeNull();
+  expect(readConsent(p, path)?.id).toBeNull();
 });
 
 it('refuses the entire file if another project has a bad time', () => {
   put(file({ [key]: row, '/other/.git': { ...row, state: 'off', at: 'bad' } }));
-  expect(consentId(p, path)).toBeNull();
+  expect(readConsent(p, path)?.id).toBeNull();
 });
 
 it('does not accept duplicate at keys', () => {
   put(file().replace(`"at":"${AT}"`, `"at":"${AT}","at":"${AT}"`));
-  expect(consentId(p, path)).toBeNull();
+  expect(readConsent(p, path)?.id).toBeNull();
 });
 
 it('does not keep consent current when its time changes but its id does not', () => {
@@ -51,14 +51,14 @@ it('does not keep consent current when its time changes but its id does not', ()
 
 it('requires the project entry, regardless of the global switch', () => {
   put(file({}));
-  expect(consentId(p, path)).toBeNull();
+  expect(readConsent(p, path)?.id).toBeNull();
   put(file().replace('"all":true', '"all":false'));
-  expect(consentId(p, path)).toBe(FIRST);
+  expect(readConsent(p, path)?.id).toBe(FIRST);
 });
 
 it.each(['off', 'no', 'unknown'])('refuses a project with state %s', state => {
   put(file({ [key]: { ...row, state } }));
-  expect(consentId(p, path)).toBeNull();
+  expect(readConsent(p, path)?.id).toBeNull();
 });
 
 it.each(['wrong version', 'unexpected key', 'duplicate project', 'duplicate state', 'bad id', 'large file'])('refuses %s', kind => {
@@ -74,19 +74,19 @@ it.each(['wrong version', 'unexpected key', 'duplicate project', 'duplicate stat
   }[kind];
   if (variant === undefined) return expect.unreachable();
   put(variant);
-  expect(consentId(p, path)).toBeNull();
+  expect(readConsent(p, path)?.id).toBeNull();
 });
 
 it('refuses an absolute key that does not name the real Git common folder', () => {
   put(file({ [p.root]: row }));
-  expect(consentId(p, path)).toBeNull();
+  expect(readConsent(p, path)?.id).toBeNull();
 });
 
 it('does not grant consent to a folder without Git', () => {
   const plain = unwrap(checkActiveProject(initializedRoot()));
   try {
     put(file({ [plain.root]: row }));
-    expect(consentId(plain, path)).toBeNull();
+    expect(readConsent(plain, path)?.id).toBeNull();
   } finally {
     rmSync(plain.root, { recursive: true });
   }
@@ -105,7 +105,7 @@ it.each(['mode', 'hard link', 'symbolic link', 'directory'])('refuses a consent 
     rmSync(path);
     mkdirSync(path, { mode: 0o700 });
   }
-  expect(consentId(p, path)).toBeNull();
+  expect(readConsent(p, path)?.id).toBeNull();
 });
 
 it('writes a complete private mark and never replaces it', async () => {

@@ -220,18 +220,24 @@ async function rewriteLog<T>(p: ProjectRef, target: string, log: LogRewrite<T>):
 /** The text of an event as the pass leaves it, with the flags that go with it. */
 type Fresh = Pick<RedactedText, 'text' | 'truncated' | 'redactions'>;
 
+interface Replayed {
+  readonly ts: string;
+  readonly fresh: Fresh;
+}
+
 /**
  * Replay the sources of a session with the current rules (contract 7.3): the source has the uncut text. The result maps
  * each `source_uid` to its new text. A source that is gone, cannot be read, or is too large for the replay gives
- * none, and the stored text is the input then.
+ * none, and the stored text is the input then. It also gives none if consent ends before the last part is read.
  */
-async function replaySources(context: Context, sessionId: SessionId): Promise<ReadonlyMap<string, Fresh> | undefined> {
+async function replaySources(context: Context, sessionId: SessionId): Promise<ReadonlyMap<string, Replayed> | undefined> {
   const located = sourcesFor(context)?.(sessionId);
   if (located === undefined || !located.ok || located.value.length === 0) return undefined;
-  const fresh = new Map<string, Fresh>();
+  const replayed = new Map<string, Replayed>();
   let chars = 0;
   let offsets: SourceOffsets | undefined;
   for (let batch = 0; batch < MAX_REPLAY_BATCHES; batch += 1) {
+    if (sourcesFor(context) === undefined) return undefined;
     const parsed = await parseSession({
       p: context.p, sessionId, sources: located.value, head: null, endedAt: null, runner: context.runners.next(),
       replay: { offsets },
@@ -243,9 +249,10 @@ async function replaySources(context: Context, sessionId: SessionId): Promise<Re
       if (chars > MAX_REPLAY_CHARS) return undefined;
       // The parse gives the marker to a text that no thread tried, too. Such a text keeps its stored text, redacted again.
       if (event.text === REDACTION_DROP.text) continue;
-      fresh.set(event.source_uid, { text: event.text, truncated: event.truncated, redactions: event.redactions });
+      const { text, truncated, redactions } = event;
+      replayed.set(event.source_uid, { ts: event.ts, fresh: { text, truncated, redactions } });
     }
-    if (done) return fresh;
+    if (done) return replayed;
     // A batch that is not the last must move the offsets on, else the loop would not end.
     if (parsedBatch === undefined) return undefined;
     offsets = parsedBatch.source;
@@ -254,11 +261,10 @@ async function replaySources(context: Context, sessionId: SessionId): Promise<Re
 }
 
 /** One event with its text as the replay or the stored text, redacted again, gives it. Seq, time and links stay. */
-async function rewriteEvent(redact: Redact, event: ArchiveEvent, fresh: ReadonlyMap<string, Fresh> | undefined): Promise<Result<string>> {
+async function rewriteEvent(redact: Redact, event: ArchiveEvent, fresh: Fresh | undefined): Promise<Result<string>> {
   let next: Fresh;
-  const replayed = fresh?.get(event.source_uid);
-  if (replayed !== undefined) {
-    next = replayed;
+  if (fresh !== undefined) {
+    next = fresh;
   } else {
     const redacted = await redact(event.text, capFor(event.kind));
     if (!redacted.ok) return redacted;
@@ -282,7 +288,12 @@ async function buildEvents(context: Context, header: SessionHeader): Promise<Res
   const paths = pathsForHeader(header);
   if (!paths.ok) return paths;
   const target = paths.value.events;
-  const fresh = await replaySources(context, header.session_id);
+  const replayed = await replaySources(context, header.session_id);
+  const freshOf = (event: ArchiveEvent): Fresh | undefined => {
+    const found = replayed?.get(event.source_uid);
+    // In managed mode, an entry with another time is not the entry that the archive stored.
+    return context.options.sourceConsent === undefined || found?.ts === event.ts ? found?.fresh : undefined;
+  };
   const redact = redactorOfPool(context.runners);
   let seq = 1;
   const temp = await rewriteLog<ArchiveEvent>(p, target, {
@@ -291,7 +302,7 @@ async function buildEvents(context: Context, header: SessionHeader): Promise<Res
       if (page.ok) seq += page.value.items.length;
       return page;
     },
-    line: event => rewriteEvent(redact, event, fresh),
+    line: event => rewriteEvent(redact, event, freshOf(event)),
   });
   if (!temp.ok) return temp;
   return ok(temp.value === undefined ? undefined : { temp: temp.value, target });

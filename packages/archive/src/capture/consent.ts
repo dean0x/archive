@@ -70,10 +70,6 @@ function consentEntry(p: ProjectRef, path: string): ConsentEntry | null {
   return uniqueKeys(text, 4 + 4 * projects.length) ? active : null;
 }
 
-export function consentId(p: ProjectRef, path: string): string | null {
-  return consentEntry(p, path)?.id ?? null;
-}
-
 export type Consent = (ConsentEntry | { readonly id: null; readonly at: null }) & {
   readonly isCurrent: () => boolean;
 };
