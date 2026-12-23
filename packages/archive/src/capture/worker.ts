@@ -32,6 +32,8 @@ import {
   removeStaleTemps,
 } from './queue.js';
 import type { QueueListing } from './queue.js';
+import { hasConsentMark, readConsent } from './consent.js';
+import type { Consent } from './consent.js';
 import { locateSession } from './session-source.js';
 import { sourceRoot } from './source-root.js';
 import type { RootCache } from './source-root.js';
@@ -74,16 +76,18 @@ export interface WorkerReport {
   readonly rounds: number;
   /** Items that left the queue with outcome `done`. */
   readonly done: number;
+  readonly refused: number;
   readonly tombstoned: number;
   readonly invalid: number;
 }
 
 type Outcome =
   | { readonly kind: 'done'; readonly wrote: boolean }
-  | { readonly kind: 'tombstoned' }
+  | { readonly kind: 'tombstoned' | 'refused' }
   | { readonly kind: 'invalid' | 'retry' | 'fatal'; readonly code: ErrorCode };
 
 interface Context {
+  readonly consent: Consent | undefined;
   readonly p: ProjectRef;
   readonly options: WorkerOptions;
   /** The runner of the caller. The worker never replaces it. */
@@ -108,7 +112,7 @@ interface Context {
   backfillDue: boolean;
   /** The last run of a catch-up or backfill failed. Another round would fail the same way. */
   passStuck: boolean;
-  readonly tally: { done: number; tombstoned: number; invalid: number };
+  readonly tally: { done: number; refused: number; tombstoned: number; invalid: number };
 }
 
 const sleepFor = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
@@ -186,6 +190,8 @@ interface CaptureRequest {
 async function captureSources(context: Context, request: CaptureRequest): Promise<Outcome> {
   const { p, options } = context;
   const { sessionId } = request;
+  const { consent } = context;
+  if (consent !== undefined && (consent.id === null || !hasConsentMark(p, sessionId, consent.id))) return { kind: 'refused' };
   const files = checkWriterFiles(p);
   if (!files.ok) return { kind: 'fatal', code: files.error.code };
   const tombstones = readTombstones(p);
@@ -197,6 +203,7 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
   let conflicts = 0;
   let wrote = false;
   for (let batches = 0; batches < MAX_BATCHES; batches += 1) {
+    if (consent !== undefined && !consent.isCurrent()) return { kind: 'refused' };
     // The pid file is a hint. A failed touch costs at most one extra worker, which the lock makes safe.
     touchWorkerPid(p, options.pid);
     const parsed = await parseSession({
@@ -210,7 +217,7 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
       continue;
     }
     if (batch !== undefined) {
-      const written = writeBatch(p, batch, options);
+      const written = writeBatch(p, batch, options, consent?.isCurrent);
       if (!written.ok) {
         // Another writer changed the offsets since the parse. Parse again from the new offsets.
         if (written.error.code === 'CONCURRENT_CHANGE' && conflicts < MAX_CONFLICTS) {
@@ -219,6 +226,7 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
         }
         return { kind: classify(written.error.code, 'write'), code: written.error.code };
       }
+      if (written.value.outcome === 'refused') return { kind: 'refused' };
       if (written.value.outcome === 'tombstoned') return { kind: 'tombstoned' };
       wrote = wrote || written.value.outcome !== 'nothing';
     }
@@ -234,7 +242,7 @@ async function captureForScan(
   const outcome = await captureSources(context, { sessionId, sources, head: null, endedAt: null, rechecks: 0 });
   switch (outcome.kind) {
     case 'done': return ok(outcome.wrote ? 'captured' : 'skipped');
-    case 'tombstoned': return ok('skipped');
+    case 'refused': case 'tombstoned': return ok('skipped');
     case 'invalid':
       logCode(context.p, outcome.code, sessionId);
       return ok('skipped');
@@ -332,6 +340,9 @@ function settleGroup(context: Context, group: Group, outcome: Outcome): Settled 
     case 'done':
       tally.done += group.names.length;
       return { remove: group.names };
+    case 'refused':
+      tally.refused += group.names.length;
+      return { remove: group.names };
     case 'tombstoned':
       tally.tombstoned += group.names.length;
       return { remove: group.names };
@@ -399,7 +410,7 @@ function scanContexts(context: Context, tombstoned: ReadonlySet<string>): Result
   return ok({
     catchUp: { ...shared, key: Buffer.from(state.value.hmac_key, 'hex'), capture },
     backfill: {
-      ...shared, tombstoned,
+      ...shared, tombstoned, managed: context.consent !== undefined,
       capture: candidate => locateForScan(context, candidate.sessionId, capture),
     },
   });
@@ -615,9 +626,9 @@ async function work(context: Context): Promise<Result<WorkerReport>> {
   return ok({ outcome: 'ran', rounds, ...context.tally });
 }
 
-const ENV_KEYS = ['HOME', NAMES.claudeConfigDirEnv, NAMES.claudeProjectDirEnv, NAMES.internalEnv, NAMES.projectRootEnv] as const;
+const ENV_KEYS = ['HOME', NAMES.claudeConfigDirEnv, NAMES.claudeProjectDirEnv, NAMES.internalEnv, NAMES.projectRootEnv, NAMES.consentFileEnv] as const;
 
-/** Copy the five settings the worker reads. Anything else in the environment is never looked at. */
+/** Copy the six settings the worker reads. Anything else in the environment is never looked at. */
 function copyEnv(input: unknown): Result<NodeJS.ProcessEnv> {
   try {
     if (typeof input !== 'object' || input === null) return err('BAD_INPUT');
@@ -625,6 +636,7 @@ function copyEnv(input: unknown): Result<NodeJS.ProcessEnv> {
     for (const key of ENV_KEYS) {
       const value: unknown = Reflect.get(input, key);
       if (typeof value === 'string') copy[key] = value;
+      else if (key === NAMES.consentFileEnv && value !== undefined) copy[key] = '';
     }
     return ok(Object.freeze(copy));
   } catch {
@@ -651,18 +663,20 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
   if (!active.ok) return active;
   const p = active.value;
   if (p.root !== claimed) return err('NOT_ACTIVE');
+  const consent = readConsent(p, env[NAMES.consentFileEnv]);
+  if (consent?.id === null) return err('NOT_ACTIVE');
   const files = checkWriterFiles(p);
   if (!files.ok) return files;
   const acquired = acquireWorkerPid(p, options.pid);
   if (!acquired.ok) return acquired;
-  if (acquired.value === 'busy') return ok({ outcome: 'busy', rounds: 0, done: 0, tombstoned: 0, invalid: 0 });
+  if (acquired.value === 'busy') return ok({ outcome: 'busy', rounds: 0, done: 0, refused: 0, tombstoned: 0, invalid: 0 });
 
   const context: Context = {
-    p, options, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
+    p, options, consent, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
     root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
     folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, catchUpAfter: null, backfillDue: false,
     passStuck: false,
-    tally: { done: 0, tombstoned: 0, invalid: 0 },
+    tally: { done: 0, refused: 0, tombstoned: 0, invalid: 0 },
   };
   try {
     return await work(context);

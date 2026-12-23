@@ -2,7 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, join, normalize, sep } from 'node:path';
 import {
-  NAMES, err, ok, parseAnchorSiblingName, parseIndexName, parseJson, parseProject, parseProjectId, parseStagingName,
+  NAMES, err, ok, parseAnchorSiblingName, parseIndexName, parseJson, parseProject, parseProjectId, parseSessionId, parseStagingName,
 } from '@internal/contract';
 import type { ProjectId, ProjectRef, Result } from '@internal/contract';
 import { inspectPrivate, listPrivateDir, readPrivate, statPath } from './fsx.js';
@@ -42,6 +42,11 @@ function component(part: string): boolean {
 function archiveKind(parts: readonly string[]): PathKind | undefined {
   const name = parts[2];
   if (name === undefined) return 'directory';
+  if (name === NAMES.marksDir) {
+    if (parts.length === 3) return 'directory';
+    if (parts.length === 4 && (parseSessionId(parts[3]).ok || parseStagingName(parts[3]).ok)) return 'file';
+    return undefined;
+  }
   if (name === NAMES.queueDir) return parts.length === 3 ? 'directory' : 'file';
   if (name === NAMES.sessionsDir) return parts.length <= 5 ? 'directory' : 'file';
   const suffix = SIDECARS.find(s => name.endsWith(s));

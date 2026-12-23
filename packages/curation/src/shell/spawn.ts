@@ -157,6 +157,7 @@ export interface CuratorDeps {
 /** The batch that the packer made: the stdin text, and what the reply is bound to. */
 export interface CuratorRequest {
   readonly p: ProjectRef;
+  readonly checkLaunch: () => ShellResult<void>;
   readonly batch: Pick<PackedBatch, 'mode' | 'stdin' | 'batch' | 'sentItemIds'>;
 }
 
@@ -230,10 +231,13 @@ interface Started {
 
 function launch(
   path: string, folder: Folder, base: Readonly<Record<string, string>>, model: CuratorModel | undefined, deps: Resolved,
+  check: CuratorRequest['checkLaunch'],
 ): ShellResult<ChildLike> {
   try {
     const env = { ...base, TMPDIR: folder.root, ...CONTEXT_OFF };
     const args = model === undefined ? CURATOR_ARGV : [...CURATOR_ARGV, '--model', model];
+    const allowed = check();
+    if (!allowed.ok) return allowed;
     return ok(deps.spawn(path, args, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] }));
   } catch {
     return err('IO_ERROR');
@@ -263,7 +267,7 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started> {
   return withUmask(PRIVATE_UMASK, () => {
     const folder = openFolder(request.p, source, deps);
     if (!folder.ok) return folder;
-    const child = launch(trusted.value.path, folder.value, base.value, model.value, deps);
+    const child = launch(trusted.value.path, folder.value, base.value, model.value, deps, request.checkLaunch);
     if (child.ok) return ok({ child: child.value, folder: folder.value });
     removeWorkFolder(folder.value.path, folder.value.identity);
     return child;

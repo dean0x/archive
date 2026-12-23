@@ -100,7 +100,7 @@ export interface CaptureBatch {
 }
 
 export interface BatchResult {
-  readonly outcome: 'published' | 'status' | 'tombstoned' | 'nothing';
+  readonly outcome: 'published' | 'status' | 'tombstoned' | 'nothing' | 'refused';
   readonly appended: number;
   /** The capture_seq of the header after the batch, or 0 if the batch wrote nothing. */
   readonly captureSeq: number;
@@ -120,7 +120,7 @@ interface Plan {
   readonly publishing: boolean;
 }
 
-const NO_WRITE = (outcome: 'tombstoned' | 'nothing'): BatchResult =>
+const NO_WRITE = (outcome: 'tombstoned' | 'nothing' | 'refused'): BatchResult =>
   ({ outcome, appended: 0, captureSeq: 0, eventCount: 0, indexed: true, indexError: null });
 
 export function lockOptions(options: CaptureOptions): LockOptions | undefined {
@@ -252,7 +252,7 @@ function indexPublished(p: ProjectRef, header: SessionHeader, deadline: Deadline
   return result.ok ? { indexed: result.value.complete, indexError: null } : { indexed: false, indexError: result.error.code };
 }
 
-function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options: CaptureOptions): Result<BatchResult> {
+function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options: CaptureOptions, consent?: () => boolean): Result<BatchResult> {
   const step = (name: WriteStep): void => options.onStep?.(name);
   step('tombstones');
   const tombstones = readTombstones(p);
@@ -267,6 +267,7 @@ function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options
   if (!start.ok) return start;
   // The generation goes up first, so a crash never leaves changed data under an old generation.
   step('generation');
+  if (consent !== undefined && !consent()) return ok(NO_WRITE('refused'));
   const raised = raiseRecordGeneration(p);
   if (!raised.ok) return raised;
   options.pause?.('generation-raised');
@@ -313,9 +314,11 @@ function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options
  * `repairAtStart` once before its first batch, so every `capture_seq` value is new.
  * Call it again for a batch that holds only a status change: it writes the header with the same `capture_seq`.
  */
-export function writeBatch(p: ProjectRef, batch: CaptureBatch, options: CaptureOptions = {}): Result<BatchResult> {
+export function writeBatch(
+  p: ProjectRef, batch: CaptureBatch, options: CaptureOptions = {}, consent?: () => boolean,
+): Result<BatchResult> {
   const id = parseSessionId(batch.sessionId);
   if (!id.ok) return id;
   if (batch.events.length > MAX_BATCH_EVENTS) return err('INPUT_TOO_LARGE');
-  return withLock(p, options.waitMs ?? LOCK_WAIT_MS, CAPTURE_HOLD_MS, deadline => capture(p, batch, deadline, options), lockOptions(options));
+  return withLock(p, options.waitMs ?? LOCK_WAIT_MS, CAPTURE_HOLD_MS, deadline => capture(p, batch, deadline, options, consent), lockOptions(options));
 }

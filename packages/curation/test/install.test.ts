@@ -558,7 +558,7 @@ describe('validateExecutable', () => {
 
     const report = good(await createLifecycle({ env: source }).doctor(env.project));
     const run = runCurator({
-      p: env.project, batch: { mode: 'extract', stdin: '{}', batch: new Map(), sentItemIds: new Set() },
+      p: env.project, checkLaunch: () => ({ ok: true, value: undefined }), batch: { mode: 'extract', stdin: '{}', batch: new Map(), sentItemIds: new Set() },
     }, { archive, env: source, limits: { runMs: 12_000, killMs: 4_000 } });
 
     expect(report.executable).toEqual({ check: 'ok', version: '2.1.301', versionCheck: 'ok' });

@@ -198,7 +198,7 @@ function batchOf(text = 'Never mock the store.'): PackedBatch {
 }
 
 function begin(r: Rig, over: Partial<CuratorDeps> = {}, batch: PackedBatch = batchOf()): CuratorRun {
-  return runCurator({ p: r.project.project, batch }, { archive, env: () => sourceEnv(r.tmp), limits: NORMAL, ...over });
+  return runCurator({ p: r.project.project, batch, checkLaunch: () => ok(undefined) }, { archive, env: () => sourceEnv(r.tmp), limits: NORMAL, ...over });
 }
 
 const finish = (r: Rig, over: Partial<CuratorDeps> = {}, batch?: PackedBatch): Promise<ShellResult<unknown>> =>
@@ -302,6 +302,22 @@ describe('the child arguments and input', () => {
     });
     expect(run).toMatchObject({ kind: 'failed', stderr: expect.stringMatching(/^BAD_INPUT: /u) });
   });
+
+  it('does not start the model when consent ends during the version probe', async () => {
+    const r = rig({ mode: 'valid' });
+    const probe = createVersionRunner({ archive, env: () => sourceEnv(r.tmp) });
+    let allowed = true;
+    const request = { p: r.project.project, batch: batchOf(), checkLaunch: () => allowed ? ok(undefined) : err('NOT_ACTIVE') };
+    const run = runCurator(request, { archive, env: () => sourceEnv(r.tmp), limits: NORMAL, version: p => {
+      const result = probe(p);
+      allowed = false;
+      return result;
+    } });
+    expect(await run.result).toEqual(err('NOT_ACTIVE'));
+    expect(ran(r, 'probe.json')).toBe(true);
+    expect(ran(r, 'dump.json')).toBe(false);
+  });
+
   // TP-49
   it('TP-49 starts the child with no tool, a strict empty MCP config, one turn, no hook, user settings only and no stored session', async () => {
     const r = rig({ mode: 'valid' });

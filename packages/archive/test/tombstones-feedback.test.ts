@@ -10,6 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { fixtureState, writeFixtureState } from '../../../tests/helpers/record-fixture.js';
 import { spawnReadyChild } from '../../../tests/helpers/spawn.js';
+import { readConsent } from '../src/capture/consent.js';
 import * as fsx from '../src/fsx.js';
 import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
@@ -41,6 +42,28 @@ function writer(worker: string | URL = entry) {
 function storedFeedback() {
   return readFileSync(log, 'utf8').trimEnd().split('\n').map(line => unwrap(parseFeedbackEvent(JSON.parse(line))));
 }
+
+it('refuses a note when consent changes after its redaction', async () => {
+  const project = unwrap(checkActiveProject(initializedRoot(true)));
+  try {
+    unwrap(writeFixtureState(project, fixtureState()));
+    const path = join(project.root, 'fixture-consent.json');
+    const allow = (id: string, state = 'on') => writeFileSync(path, JSON.stringify({
+      v: 1, all: true, bundle: '1.0.0', projects: { [join(project.root, NAMES.gitDir)]: { id, state } },
+    }), { mode: 0o600 });
+    allow('a'.repeat(32));
+    const append = createFeedbackWriter(() => ({
+      redact: async () => ok({ text: 'safe note', redactions: 0, truncated: false }),
+      close: () => { allow('a'.repeat(32), 'off'); allow('b'.repeat(32)); },
+    }));
+    const consent = readConsent(project, path);
+    expect(consent?.id).toBe('a'.repeat(32));
+    expect(await append(project, input, consent?.isCurrent)).toEqual(err('NOT_ACTIVE'));
+    expect(existsSync(join(project.root, FEEDBACK_PATH))).toBe(false);
+  } finally {
+    rmSync(project.root, { recursive: true });
+  }
+});
 
 it('rejects bad feedback before it can open a lock', async () => {
   const append = writer();

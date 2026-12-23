@@ -36,6 +36,7 @@ export const NAMES = Object.freeze({
   nonGitInstallLock: '.archive-install.lock',
   anchorPrefix: 'archive-',
   anchor: 'archive-anchor',
+  marksDir: 'marks',
   queueDir: 'queue',
   queueOverflow: '.overflow',
   queueOverflowClaimed: '.overflow-claimed',
@@ -58,6 +59,7 @@ export const NAMES = Object.freeze({
   claudeProjectDirEnv: 'CLAUDE_PROJECT_DIR',
   claudeConfigDirEnv: 'CLAUDE_CONFIG_DIR',
   projectRootEnv: 'ARCHIVE_PROJECT_ROOT',
+  consentFileEnv: 'ARCHIVE_CONSENT_FILE',
   internalEnv: 'ARCHIVE_INTERNAL',
   // The name of the recall MCP server in the local scope of Claude Code, and the name that its tools carry.
   mcpServer: CLI_COMMAND_NAME,

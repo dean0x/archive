@@ -1,5 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { isAbsolute } from 'node:path';
+import { readConsent } from '@internal/archive';
+import type { Consent } from '@internal/archive';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
@@ -196,6 +198,7 @@ function createControl(deps: WorkerDeps): Control {
 interface Run {
   readonly deps: WorkerDeps;
   readonly control: Control;
+  readonly consent: Consent | undefined;
   readonly p: ProjectRef;
   readonly store: Store;
   readonly limits: ScanLimits;
@@ -240,7 +243,8 @@ interface Held {
 }
 
 const guardOf = (held: Held, extra: Partial<WriteGuard> = {}): WriteGuard =>
-  ({ generation: held.handle.generation, claimToken: held.handle.token, ...extra });
+  ({ generation: held.handle.generation, claimToken: held.handle.token, ...extra,
+    ...(held.run.consent === undefined ? {} : { consent: held.run.consent.isCurrent }) });
 
 const failureState = (snapshot: StoreSnapshot): FailureState => ({
   failureCount: snapshot.budgets.failureCount, failureKey: snapshot.budgets.failureKey, backoffUntilMs: snapshot.budgets.backoffUntilMs,
@@ -329,7 +333,10 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   const marked = markSlotUsed(store, held.handle, run.deadline());
   if (!marked.ok) return recordRunFailure(held, snapshot, marked.error.code, undefined);
   held.used = true;
-  const child = deps.curator({ p: run.p, batch: job.batch });
+  const child = deps.curator({
+    p: run.p, batch: job.batch,
+    checkLaunch: () => run.consent?.isCurrent() === false ? err('NOT_ACTIVE') : ok(undefined),
+  });
   control.track(child);
   const unwatch = control.watch(() => purgePending(run));
   const reply = await control.until(child.result);
@@ -510,8 +517,8 @@ async function sendFeedback(held: Held, work: WorkerOutcome): Promise<WorkerOutc
   if (work.status === 'stale' || work.status === 'watchdog') return work;
   const { run } = held;
   const sent = await deliverFeedback({
-    store: run.store, p: run.p, archive: run.deps.archive, claim: held.handle, nowMs: run.deps.now(),
-    deadline: run.deadline, until: run.control.until,
+    store: run.store, p: run.p, archive: run.deps.archive, nowMs: run.deps.now(),
+    deadline: run.deadline, until: run.control.until, guard: guardOf(held),
   });
   if (!sent.ok) {
     logCode(run, sent.error.code);
@@ -636,6 +643,8 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
   if (p.root !== claimed) return err('NOT_ACTIVE');
   const settings = deps.archive.checkClaudeDir(p.root);
   if (!settings.ok) return settings.error.code === 'NO_ANCHOR' ? ok(idle('no-anchor')) : settings;
+  const consent = readConsent(p, env[NAMES.consentFileEnv]);
+  if (consent?.id === null) return ok(idle('no-consent'));
   const deadline = (): StoreDeadline => deadlineIn(deps.busyMs ?? DEFAULT_BUSY_MS, deps.clock);
   const opened = openStore(p, { deadline: deadline(), archive: deps.archive, stages: deps.stages });
   if (!opened.ok) {
@@ -645,7 +654,7 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
   const limits: ScanLimits = { ...DEFAULT_SCAN_LIMITS, ...deps.limits };
   try {
     switchDevflow(deps, p, checkout);
-    return await work({ deps, control, p, store: opened.value, limits, deadline });
+    return await work({ deps, control, consent, p, store: opened.value, limits, deadline });
   } finally {
     closeStore(opened.value);
   }

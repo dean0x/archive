@@ -132,6 +132,32 @@ describe('TP-59 either failed project check stops the worker before a claim', ()
   });
 });
 
+describe('managed worker commits', () => {
+  it('does not start a model when the file changes between the progress commit and dispatch', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const path = join(rig.project.root, 'fixture-consent.json');
+    const put = (id: string, state = 'on') => writeFileSync(path, JSON.stringify({
+      v: 1, all: true, bundle: '1.0.0', projects: { [join(rig.project.root, NAMES.gitDir)]: { id, state } },
+    }), { mode: 0o600 });
+    put('a'.repeat(32));
+    const base = rig.tap.archive;
+    const result = await rig.go({
+      env: () => ({ ...startEnv(rig.project), [NAMES.consentFileEnv]: path }),
+      archive: { ...base, readEvents: (p, id, read) => {
+        const eventPage = base.readEvents(p, id, read);
+        if (rig.snapshot([id]).sessions.some(session => session.scanSeq > 0)) {
+          put('a'.repeat(32), 'off');
+          put('b'.repeat(32));
+        }
+        return eventPage;
+      } },
+    });
+    expect(result).toMatchObject({ status: 'stale' });
+    expect(rig.requests).toHaveLength(0);
+  });
+});
+
 describe('the worker runs only from the start of a hook', () => {
   it('does nothing when the internal marker is missing or is not 1', async () => {
     for (const marker of [undefined, '', '0', 'true']) {

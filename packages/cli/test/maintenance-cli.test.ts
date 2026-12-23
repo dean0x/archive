@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ERROR_MESSAGES, NAMES } from '@internal/contract';
@@ -29,7 +29,7 @@ const RAW = `deploy with MY_API_KEY=${SECRET} today`;
 
 /** Run the built bin in the project folder. The bin is the only place where the default redaction runner and the thread file exist. */
 function cli(cwd: string, ...args: string[]) {
-  const run = spawnWithStdin(process.execPath, [bin, ...args], { input: '', cwd });
+  const run = spawnWithStdin(process.execPath, [bin, ...args], { input: '', cwd, env: { ...process.env, [NAMES.consentFileEnv]: join(cwd, 'fixture-consent.json') } });
   if (run.kind === 'harness-error') throw run.error;
   return run;
 }
@@ -115,4 +115,14 @@ it('forget --match from the built bin lists the session id and never the matched
   expect(run).toMatchObject({
     kind: 'clean', stdout: `session ${SESSION}\nThe source transcript keeps the text until Claude Code deletes it.\n`, stderr: '',
   });
+});
+
+it('keeps recall, redaction, forget and purge available with consent off', () => {
+  writeFileSync(join(root, 'fixture-consent.json'), '{"v":1,"all":false,"bundle":"1.0.0","projects":{}}', { mode: 0o600 });
+  oldSession();
+  expect(cli(root, 'recall', 'show', `${SESSION}#1`)).toMatchObject({ kind: 'clean' });
+  expect(cli(root, 'redact', '--rerun')).toMatchObject({ kind: 'clean' });
+  expect(cli(root, 'forget', SESSION)).toMatchObject({ kind: 'clean' });
+  expect(cli(root, 'uninstall', '--purge')).toMatchObject({ kind: 'clean' });
+  expect(existsSync(p.storeDir)).toBe(false);
 });

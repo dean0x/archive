@@ -170,6 +170,11 @@ export function checkActiveProject(root: string): Result<ProjectRef> {
   return legacy.ok ? active(location.value, id.value) : legacy;
 }
 
+/** The real Git common folder of a checked project. */
+export function commonDirOf(p: ProjectRef): string | null {
+  return activeProjects.get(p)?.commonDir ?? null;
+}
+
 /** Recheck the identity on disk without invoking Git. */
 export function recheckProject(p: ProjectRef): Result<ProjectLocation> {
   const location = activeProjects.get(p);

@@ -83,6 +83,8 @@ function workerEnv(source: HookEnv, root: string): Readonly<Record<string, strin
   const checkout = source[NAMES.claudeProjectDirEnv];
   const plain = typeof checkout === 'string' && isAbsolute(checkout) && normalize(checkout) === checkout && !CONTROL.test(checkout);
   env[NAMES.claudeProjectDirEnv] = plain ? checkout : root;
+  const consentPath = source[NAMES.consentFileEnv];
+  if (consentPath !== undefined) env[NAMES.consentFileEnv] = consentPath.includes('\0') ? '' : consentPath;
   env[NAMES.internalEnv] = '1';
   env[NAMES.projectRootEnv] = root;
   return Object.freeze(env);

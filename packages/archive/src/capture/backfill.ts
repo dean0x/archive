@@ -57,6 +57,7 @@ export interface Candidate {
 export type CaptureVerdict = 'captured' | 'skipped';
 
 export interface BackfillContext {
+  readonly managed?: boolean;
   readonly p: ProjectRef;
   readonly root: string;
   readonly folders: readonly string[];
@@ -122,6 +123,7 @@ function isAfter(candidate: Candidate, after: BackfillFolderProgress['after']): 
 export async function runBackfill(
   context: BackfillContext, start: BackfillProgress, limits: BackfillLimits = BACKFILL_LIMITS,
 ): Promise<Result<BackfillStep>> {
+  if (context.managed === true) return ok({ progress: start, complete: true, counts: { captured: 0, skipped: 0, tombstoned: 0 } });
   if (!Number.isSafeInteger(limits.files) || limits.files < 1 || !Number.isSafeInteger(limits.bytes) || limits.bytes < 1) {
     return err('BAD_INPUT');
   }

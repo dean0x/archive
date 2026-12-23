@@ -42,6 +42,29 @@ it('exits zero for an invalid hook event', () => {
   expect(run(['hook', 'unknown'], payload)).toMatchObject(clean);
 });
 
+it.each(['startup', 'clear', 'resume', 'compact', 'fork', undefined])('marks only a new session: %j', source => {
+  const root = initializedRoot(true);
+  const path = join(root, 'fixture-consent.json');
+  const id = 'a'.repeat(32);
+  writeFileSync(path, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
+    [join(root, NAMES.gitDir)]: { state: 'on', id },
+  } }), { mode: 0o600 });
+  const env = { ...process.env, [NAMES.claudeProjectDirEnv]: root, [NAMES.consentFileEnv]: path };
+  const input = JSON.stringify({ hook_event_name: 'SessionStart', session_id: PROJECT_ID, source });
+  const run = spawnWithStdin(process.execPath, [bin, 'hook', 'SessionStart'], { input, env });
+  expect(run).toMatchObject({ status: 0 });
+  const mark = join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.marksDir, PROJECT_ID);
+  if (source === 'startup' || source === 'clear') expect(readFileSync(mark, 'utf8')).toBe(`${id}\n`);
+  else expect(existsSync(mark)).toBe(false);
+});
+
+it.each(['', 'relative/consent.json', '/missing-consent.json'])('does not queue when managed consent is unavailable: %j', consent => {
+  const root = initializedRoot(true);
+  const env = { ...process.env, [NAMES.claudeProjectDirEnv]: root, ARCHIVE_CONSENT_FILE: consent };
+  expect(spawnWithStdin(process.execPath, [bin, 'hook', 'Stop'], { input: payload, env })).toMatchObject(clean);
+  expect(readdirSync(join(root, NAMES.dataDir, NAMES.archiveDir))).toEqual([]);
+});
+
 let fixtureBin: string;
 beforeAll(async () => { fixtureBin = await buildFixtureHook(); });
 

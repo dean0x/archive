@@ -15,10 +15,10 @@ import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 const PUBLIC_API = [
   'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'forgetSessions', 'guardPath', 'handlers',
   'hookEntries', 'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
-  'matchSessions', 'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readEvents', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
+  'matchSessions', 'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
   'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'settingsFile', 'showRecall',
-  'storePath', 'uninstall', 'writeAnchorSibling',
+  'storePath', 'uninstall', 'writeAnchorSibling', 'writeConsentMark',
 ];
 
 const AT = '2026-12-14T00:00:00Z';
@@ -91,12 +91,14 @@ it('returns fixed errors for hostile input at every callable public entry point'
     showRecall: [[p, proxy], 'BAD_INPUT'],
     uninstall: [[proxy], 'NOT_ACTIVE'],
     writeAnchorSibling: [[p, 'archive-fixture', proxy], 'BAD_INPUT'],
-  } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'loadSecretScan' | 'settingsFile' | 'storePath'>, [unknown[], ErrorCode]>;
+  } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'loadSecretScan' | 'settingsFile' | 'storePath' | 'readConsent' | 'writeConsentMark'>, [unknown[], ErrorCode]>;
 
-  const { handlers, loadLifecycle, loadSecretScan, settingsFile, storePath, ...api } = archive;
+  const { handlers, loadLifecycle, loadSecretScan, settingsFile, storePath, readConsent, writeConsentMark, ...api } = archive;
   // The pure mapper receives only a checked project and a guarded logical name.
   expect(storePath(p, STATE_PATH)).toBe(join(p.storeDir, NAMES.archiveDir, NAMES.state));
   expect(Object.keys(cases).sort()).toEqual(Object.keys(api).sort());
+  expect(Reflect.apply(readConsent, undefined, [p, proxy])?.id).toBeNull();
+  expect(await Reflect.apply(writeConsentMark, undefined, [p, proxy, 'a'.repeat(32)])).toBe(false);
   // The one hook handler is the capture handler. Its behavior is in handlers.test.ts.
   expect(handlers).toHaveLength(1);
   // The settings writer and the two loaders take no hostile value of their own: the writer takes a checked project,

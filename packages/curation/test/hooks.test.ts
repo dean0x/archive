@@ -131,6 +131,12 @@ describe('the worker start', () => {
       expect(request.cwd.startsWith(rig.project.root)).toBe(false);
     });
 
+    it.each(['/managed/consent.json', '', 'relative/consent.json'])('keeps the managed path for curation: %j', value => {
+      const rig = ready(0, { env: { [NAMES.consentFileEnv]: value } });
+      rig.call('SessionEnd');
+      expect(rig.launches[0]?.env[NAMES.consentFileEnv]).toBe(value);
+    });
+
     it('keeps the checkout folder of the hook when it is an absolute plain path, so that the worker finds its checkout', () => {
       const sub = join(emptyRoot(false), 'sub');
       const rig = ready(0, { env: { [NAMES.claudeProjectDirEnv]: sub } });

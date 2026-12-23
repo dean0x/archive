@@ -2,7 +2,7 @@ import {
   chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { NAMES } from '@internal/contract';
+import { NAMES, err } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -15,6 +15,7 @@ import {
   workerEnv, writeSession, writeSubagent,
 } from '../../../tests/helpers/worker-fixture.js';
 import { archivePath } from '../src/guards.js';
+import { writeConsentMark } from '../src/capture/consent.js';
 import { checkActiveProject } from '../src/project.js';
 import { findHeader } from '../src/store/headers.js';
 import { readState } from '../src/store/state.js';
@@ -33,6 +34,95 @@ afterEach(() => rmSync(p.root, { recursive: true }));
 const sid = (n: number): SessionId => uuid(1_000 + n) as SessionId;
 const header = (id: SessionId) => unwrap(findHeader(p, id));
 const pidFile = () => join(p.root, archivePath(NAMES.workerPid));
+
+describe('managed capture', () => {
+  function consent(state = 'on', id = 'a'.repeat(32)) {
+    const path = join(p.root, 'fixture-consent.json');
+    writeFileSync(path, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
+      [join(p.root, NAMES.gitDir)]: { state, id },
+    } }), { mode: 0o600 });
+    return { ...workerEnv(p), [NAMES.consentFileEnv]: path };
+  }
+
+  it('drops an unmarked queue item and does not backfill either source', async () => {
+    const env = consent();
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    writeSession(p.root, sid(1), turn(p.root, 2));
+    queue(p, 'SessionStart', SESSION);
+
+    expect((await runWorker(p, {}, env)).ok).toBe(true);
+    expect(queueNames(p)).toEqual([]);
+    expect(findHeader(p, SESSION)).toEqual(err('NOT_FOUND'));
+    expect(findHeader(p, sid(1))).toEqual(err('NOT_FOUND'));
+  });
+
+  it('accepts a resumed marked session, including a subagent, only under the same yes', async () => {
+    const env = consent();
+    expect(await writeConsentMark(p, SESSION, 'a'.repeat(32))).toBe(true);
+    const path = writeSession(p.root, SESSION, turn(p.root, 1));
+    writeSubagent(dirname(path), SESSION, 'agent-fixture.jsonl', turn(p.root, 2));
+    queue(p, 'Stop', SESSION);
+    await runWorker(p, {}, env);
+    expect(storedEvents(p, SESSION).some(event => String(event.agent) === 'sub:fixture')).toBe(true);
+
+    appendSourceFile(path, jsonl(turn(p.root, 3)));
+    const before = storedEvents(p, SESSION).length;
+    consent('off');
+    consent('on', 'b'.repeat(32));
+    queue(p, 'Stop', SESSION);
+    expect((await runWorker(p, {}, env))).toMatchObject({ ok: true, value: { refused: 1 } });
+    expect(storedEvents(p, SESSION)).toHaveLength(before);
+  });
+
+  it('does not start the next capture after consent changes between batches', async () => {
+    const env = consent();
+    const sessions = [SESSION, sid(2)];
+    for (const [i, id] of sessions.entries()) {
+      expect(await writeConsentMark(p, id, 'a'.repeat(32))).toBe(true);
+      writeSession(p.root, id, turn(p.root, i + 1));
+      queue(p, 'Stop', id);
+    }
+    const result = await runWorker(p, { pause: step => {
+      if (step === 'published') { consent('off'); consent('on', 'b'.repeat(32)); }
+    } }, env);
+    expect(result).toMatchObject({ ok: true, value: { done: 1, refused: 1 } });
+    expect(sessions.filter(id => findHeader(p, id).ok)).toHaveLength(1);
+  });
+
+  it('does not add text from an old session during caught-up overflow work', async () => {
+    const old = writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'Stop', SESSION);
+    await runWorkerOk(p);
+    appendSourceFile(old, jsonl(turn(p.root, 2)));
+    writeSubagent(dirname(old), SESSION, 'agent-fixture.jsonl', turn(p.root, 3));
+    const env = consent();
+    const fresh = sid(3);
+    expect(await writeConsentMark(p, fresh, 'a'.repeat(32))).toBe(true);
+    writeSession(p.root, fresh, turn(p.root, 4));
+    queue(p, 'SessionStart', fresh);
+    queue(p, 'SubagentStop', SESSION, { bound: 1 });
+    const result = await runWorker(p, {}, env);
+    expect(result.ok).toBe(true);
+    expect(storedEvents(p, SESSION)).toHaveLength(2);
+    expect(queueNames(p)).toEqual([]);
+  });
+
+  it('refuses a batch when consent changes immediately before the first write', async () => {
+    const env = consent();
+    expect(await writeConsentMark(p, SESSION, 'a'.repeat(32))).toBe(true);
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'Stop', SESSION);
+    const result = await runWorker(p, { onStep: step => {
+      if (step === 'generation') {
+        consent('off');
+        consent('on', 'b'.repeat(32));
+      }
+    } }, env);
+    expect(result).toMatchObject({ ok: true, value: { refused: 1 } });
+    expect(findHeader(p, SESSION)).toEqual(err('NOT_FOUND'));
+  });
+
+});
 
 describe('one session', () => {
   it('captures a Stop item, removes it and leaves no pid file', async () => {

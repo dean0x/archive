@@ -1,4 +1,4 @@
-import { logHookError, resolveHookProject } from '@internal/archive';
+import { logHookError, readConsent, resolveHookProject, writeConsentMark } from '@internal/archive';
 import { ERROR_CODES, HOOK_EVENTS, NAMES, err, ok, parseHookPayload, parseJson } from '@internal/contract';
 import type { ErrorCode, HookEvent, HookHandler, HookPayload, ProjectRef, Result } from '@internal/contract';
 import { registry } from './registry.js';
@@ -7,6 +7,7 @@ import type { Registration } from './registry.js';
 export const HANDLER_BUDGET_MS = 100;
 
 interface HookDependencies {
+  readonly consentPath?: string | undefined;
   readonly registry: readonly Pick<Registration, 'name' | 'handlers'>[];
   readonly resolveProject: (dir: string | undefined, payload?: HookPayload) => Result<ProjectRef>;
   readonly logError: (p: ProjectRef, entry: { code: ErrorCode; sessionId?: string }, name: Registration['name']) => unknown;
@@ -63,12 +64,16 @@ export async function dispatchHook(
   const payload = decode(input);
   const project = payload.ok ? deps.resolveProject(dir, payload.value) : deps.resolveProject(dir);
   if (!project.ok) return undefined;
+  const consent = readConsent(project.value, deps.consentPath);
+  if (consent?.id === null) return undefined;
   if (!payload.ok || payload.value.hook_event_name !== event) {
     report(deps, project.value, NAMES.archiveDir, payload.ok ? 'BAD_INPUT' : payload.error.code);
     return undefined;
   }
 
   const data = Object.freeze(payload.value);
+  if (consent !== undefined && event === 'SessionStart' && (data.source === 'startup' || data.source === 'clear') &&
+      !(await writeConsentMark(project.value, data.session_id, consent.id))) return undefined;
   const context: string[] = [];
   for (const { name, handlers } of deps.registry) {
     for (const handler of handlers) {
@@ -83,7 +88,7 @@ export async function dispatchHook(
 
 export function runHook(event: string | undefined, input: Result<string>): Promise<string | undefined> {
   const output = dispatchHook(event, input, process.env[NAMES.claudeProjectDirEnv], {
-    registry,
+    registry, consentPath: process.env[NAMES.consentFileEnv],
     resolveProject: (dir, payload) => resolveHookProject(dir, payload, process.env[NAMES.claudeConfigDirEnv]),
     logError: logHookError,
   });

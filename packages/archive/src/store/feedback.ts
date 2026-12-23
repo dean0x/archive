@@ -1,6 +1,7 @@
 import type { BigIntStats } from 'node:fs';
-import { err, ok, parseFeedbackEvent, parseFeedbackInput } from '@internal/contract';
+import { NAMES, err, ok, parseFeedbackEvent, parseFeedbackInput } from '@internal/contract';
 import type { FeedbackEvent, FeedbackInput, ProjectRef, Result } from '@internal/contract';
+import { readConsent } from '../capture/consent.js';
 import { CAPTURE_HOLD_MS } from '../deadline.js';
 import type { Deadline } from '../deadline.js';
 import { appendPrivate, inspectPrivate, sameFile, truncateToLastNewline } from '../fsx.js';
@@ -83,7 +84,9 @@ function nextId(p: ProjectRef, deadline: Deadline, sample?: Sample): Result<stri
   return count.ok ? ok(`fb-${count.value + 1}`) : count;
 }
 
-function appendUnderLock(p: ProjectRef, input: FeedbackInput, deadline: Deadline, sample?: Sample): Result<{ id: string }> {
+function appendUnderLock(
+  p: ProjectRef, input: FeedbackInput, deadline: Deadline, sample: Sample | undefined, consent: (() => boolean) | undefined,
+): Result<{ id: string }> {
   const guard = guardPath(p, FEEDBACK_PATH, 'write');
   if (!guard.ok) return guard;
   const state = readState(p);
@@ -95,6 +98,7 @@ function appendUnderLock(p: ProjectRef, input: FeedbackInput, deadline: Deadline
   const time = timeLeft(deadline);
   if (!time.ok) return time;
   // Tail repair changes the file too. Raise the generation before either change.
+  if (consent !== undefined && !consent()) return err('NOT_ACTIVE');
   const raised = writeState(p, { ...state.value, gen_feedback });
   if (!raised.ok) return raised;
   const repairedAt = timeLeft(deadline);
@@ -111,16 +115,20 @@ function appendUnderLock(p: ProjectRef, input: FeedbackInput, deadline: Deadline
 
 /** Use one runner per call. The factory stays internal to the archive. */
 export function createFeedbackWriter(makeRunner: () => RedactionRunner) {
-  return async (p: ProjectRef, e: FeedbackInput): Promise<Result<{ id: string }>> => {
+  return async (p: ProjectRef, e: FeedbackInput, check?: () => boolean): Promise<Result<{ id: string }>> => {
     const input = parseFeedbackInput(e);
     if (!input.ok) return input;
+    if (check !== undefined && typeof check !== 'function') return err('BAD_INPUT');
+    const snapshot = check === undefined ? readConsent(p, process.env[NAMES.consentFileEnv]) : undefined;
+    if (snapshot?.id === null) return err('NOT_ACTIVE');
+    const consent = check ?? snapshot?.isCurrent;
     const note = await redactNote(input.value.note, makeRunner);
     // The read entry points do not load SQLite.
     try {
       const sample = sampleLog(p);
       if (!sample.ok) return sample;
       const { withLock } = await import('../lock.js');
-      return withLock(p, WAIT_MS, CAPTURE_HOLD_MS, deadline => appendUnderLock(p, { ...input.value, note }, deadline, sample.value));
+      return withLock(p, WAIT_MS, CAPTURE_HOLD_MS, deadline => appendUnderLock(p, { ...input.value, note }, deadline, sample.value, consent));
     } catch {
       return err('INTERNAL');
     }
