@@ -97,6 +97,20 @@ it('refuses a list of recorded entries that goes over its limit', () => {
   expect(readRecord()).toEqual({ nativeMemoryUntouched: true });
 });
 
+it('keeps the previous record and hooks if the replacement cannot be read back', () => {
+  const first = specsFor(NODE, entry());
+  unwrap(install(p));
+  unwrap(installHooks(p, first));
+  const before = readFileSync(recordPath());
+  const large = Array.from({ length: 20 }, (_, index): HookSpec => ({
+    event: 'Stop', command: `'/n/${index}' '/${'x'.repeat(3_500)}' hook Stop`, timeout: 5,
+  }));
+  expect(installHooks(p, large)).toEqual(err('INPUT_TOO_LARGE'));
+  expect(installHooks(p, specsFor(`/${'n'.repeat(4_096)}`, entry()))).toEqual(err('BAD_INPUT'));
+  expect(readFileSync(recordPath()).equals(before)).toBe(true);
+  expect(settingsHooks().sort()).toEqual(first.map(spec => spec.command).sort());
+});
+
 it('gives the recorded entries even when the hook command of this process does not resolve', () => {
   const specs = specsFor(NODE, entry());
   unwrap(install(p));

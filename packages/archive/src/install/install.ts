@@ -69,7 +69,11 @@ export function recordHooks(p: ProjectRef, specs: readonly HookSpec[]): Result<v
   if (hooks.length === known.length && hooks.every((hook, index) => known[index] !== undefined && sameHook(hook, known[index]))) {
     return ok(undefined);
   }
-  const saved = atomicWrite(storePath(p, INSTALL_PATH), `${JSON.stringify({ ...(record.value ?? FRESH_INSTALL), hooks })}\n`);
+  const next = parseInstall({ ...(record.value ?? FRESH_INSTALL), hooks });
+  if (!next.ok) return next;
+  const bytes = `${JSON.stringify(next.value)}\n`;
+  if (Buffer.byteLength(bytes) > INSTALL_BYTES) return err('INPUT_TOO_LARGE');
+  const saved = atomicWrite(storePath(p, INSTALL_PATH), bytes);
   if (!saved.ok) return saved.error.code === 'UNTRUSTED_FILE' ? err('CONCURRENT_CHANGE') : saved;
   return ok(undefined);
 }
