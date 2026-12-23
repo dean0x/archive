@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 24
+contract_version: 25
 status: ACTIVE (plan approved; PR 1 in review)
 owner: archive module
 readers: curation module
@@ -451,6 +451,37 @@ Design rule: no manual user step except sign-in.
 - No `.mcp.json` route and no name-only approval (`enabledMcpjsonServers`): a later change of the entry could inherit the approval.
 - If the probe fails or `claude` is missing, recall stays CLI only; `init` still succeeds and `doctor` reports it. `uninstall` removes only an entry whose command equals the module command; `doctor` checks it.
 
+### 9.7 Measured platform facts
+
+Measured with Claude Code 2.1.357 on macOS (2026-12-23), in a throwaway repository with its own configuration folder and a local test server. A new Claude Code version can change them.
+
+**Hooks in a linked worktree.** A session in a linked worktree runs the hooks of `.claude/settings.local.json` in the main checkout. This holds in headless and interactive sessions, and with no settings file in the linked checkout. If the linked checkout has its own file, the hooks of both files run. So `init` writes the entries only in the main checkout. A second copy in the linked checkout would run each hook two times. `CLAUDE_PROJECT_DIR` and `cwd` name the linked checkout.
+
+**`source` and session id of `SessionStart`.**
+
+| Start | `source` | Session id | Messages in the transcript at that time |
+|---|---|---|---|
+| New session | `startup` | new | no file |
+| `--resume` | `resume` | the same | the earlier messages |
+| `/clear` | `clear` | new | no file |
+| `/compact` | `compact` | the same | the earlier messages |
+| `--resume` with `--fork-session` | `fork` | new | no file yet, then a copy of the earlier messages |
+| `/branch` | `fork` | new | a copy of the earlier messages |
+
+`fork` is not one of the four values that `parseHookPayload` keeps (9.1a), so it reads as an absent source.
+
+**Who wrote a `user` entry.**
+
+| Text | `origin.kind` | `promptSource` |
+|---|---|---|
+| Typed prompt | `human` | `typed` |
+| Task notification | `task-notification` | `system` |
+| Prompt of `claude -p` | absent | `sdk` |
+| Compact summary, local command text | absent | absent |
+| Message from another session | not measured | not measured |
+
+`origin.kind` is a clear field. The parser maps a `user` entry with an `origin.kind` other than `human` to `system`. An entry with no `origin.kind` maps as before, because older versions and `claude -p` do not write it.
+
 ## 10. Retention
 
 - Default: the archive keeps every session with no time limit. The reason: recall past the Claude Code cleanup is the purpose of the archive.
@@ -510,6 +541,7 @@ The two-package layout in section 1 supersedes the publication scope in these ap
 - `curation-module.2026-12-13_2357.md`, line 522 (N-1): curation does not stay under `@internal/*`.
 
 ## Change log
+- v25 (2026-12-23): measured platform facts of Claude Code 2.1.357 (9.7): hooks in a linked worktree, `source` of each start, and the author of a `user` entry.
 - v24 (2026-12-18): publish the CLI and curation as independent packages (1, 13.1). The CLI inlines curation source. The library has its own archive and contract code. Its hook factory takes the host entry from the caller.
 - v23 (2026-12-17): from the curation activation. What changed:
   - Added: `NAMES.curationWorkerCommand` (`curation-worker`) is the internal command of the detached curation worker, as `NAMES.captureWorkerCommand` is for the capture worker. The bin runs it with no output and always exits zero. The bin also routes `curation <sub>` to the curation package, which prints only contract error codes.
