@@ -1,5 +1,7 @@
+import { join, relative } from 'node:path';
 import { ok } from '@internal/contract';
 import type { Doctor, ForgetParticipant, Install, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
+import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../core/devflow-config.js';
 import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
@@ -44,6 +46,8 @@ export interface LifecycleOptions {
   readonly clock?: () => number;
   /** The hex text in the name of a temporary file of the devflow switch. */
   readonly nameSuffix?: () => string;
+  /** Reports a config that needs a manual restore. Defaults to standard error. */
+  readonly warn?: (line: string) => void;
 }
 
 /** The lifecycle of curation, typed with the contract. A curation error code is mapped to a contract code here, and only here. */
@@ -61,6 +65,13 @@ export interface Lifecycle {
 /** A project with no git anchor has no store: curation stays inactive there, so its install is no failure. */
 const hasNoAnchor = (done: ShellResult<unknown>): boolean => !done.ok && done.error.code === 'NO_ANCHOR';
 
+/** Display a project-relative path on one terminal line. */
+function configDisplayPath(projectRoot: string, checkout: string): string {
+  const path = relative(projectRoot, join(checkout, DEVFLOW_DIR, DEVFLOW_CONFIG_FILE));
+  return JSON.stringify(path).slice(1, -1).replace(/[\u007f-\u009f\p{Cf}\p{Zl}\p{Zp}]/gu,
+    char => `\\u{${char.codePointAt(0)?.toString(16)}}`);
+}
+
 export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
   const archive = options.archive ?? realArchive;
   const env = options.env ?? (() => process.env);
@@ -73,14 +84,22 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
   };
   const installDeps: InstallDeps = { ...switchEnv, env, cwd: options.cwd ?? (() => process.cwd()) };
   const purgeDeps: PurgeFilesDeps = { ...switchEnv, children: options.children ?? failClosedChildren };
-  const doctorDeps: DoctorDeps = { ...switchEnv, env, version: options.version ?? createVersionRunner({ archive, env }) };
+  const doctorDeps: DoctorDeps = { ...switchEnv, env, cwd: installDeps.cwd, version: options.version ?? createVersionRunner({ archive, env }) };
+  const warn = options.warn ?? (line => { process.stderr.write(line); });
   const lifecycle: Lifecycle = {
     install: p => {
       const done = installCuration(p, installDeps);
       return toContractResult(done.ok || hasNoAnchor(done) ? ok(undefined) : done);
     },
     setCuratorModel: (p, model) => toContractResult(setCuratorModel(p, model, base)),
-    uninstall: p => toContractResult(uninstallCuration(p, switchEnv)),
+    uninstall: p => {
+      const restored = uninstallCuration(p, switchEnv);
+      if (!restored.ok) return toContractResult(restored);
+      for (const outcome of restored.value) {
+        if (outcome.kind === 'kept') warn(`Restore features.curation manually. Path: ${configDisplayPath(p.root, outcome.root)}\n`);
+      }
+      return ok(undefined);
+    },
     doctor: p => runDoctor(p, doctorDeps),
     purgeParticipant: Object.freeze<PurgeParticipant>({ purge: p => toContractResult(purgeCuration(p, purgeDeps)) }),
     forgetParticipant: createForgetParticipant({

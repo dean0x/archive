@@ -11,8 +11,10 @@ import { STORE_DIR, STORE_FILE, withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline } from './db.js';
 import { MANUAL_DISABLE, checkDevflow } from './devflow-switch.js';
 import type { Refusal, SwitchEnv } from './devflow-switch.js';
+import { GIT_TIMEOUT_MS } from './git.js';
 import { validateExecutable } from './install.js';
 import type { EnvMap } from './install.js';
+import { readLegacyLedger } from './legacy-ledger.js';
 import type { ArchivePort } from './ports.js';
 import { diagnosePromotions } from './promote.js';
 import { withStore } from './purge.js';
@@ -28,6 +30,7 @@ export interface DoctorDeps extends SwitchEnv {
   readonly archive: Pick<ArchivePort, 'guardPath' | 'checkClaudeDir' | 'scanSecrets' | 'readAnchorSibling'>;
   /** The environment of the call: the checkout folder and the recursion guard are read from it. */
   readonly env: () => EnvMap;
+  readonly cwd?: () => string;
   readonly version: VersionRunner;
 }
 
@@ -38,7 +41,7 @@ export type SwitchState = 'no-devflow' | 'decided' | 'ready' | 'refused' | 'unav
  * the report holds no path, no item text and no message, so the cli can print it as JSON.
  */
 export interface DoctorReport extends CallSummary {
-  readonly setup: Check | 'CURATION_STORE_MISSING' | 'CURATION_VERSION';
+  readonly setup: Check | 'CURATION_STORE_MISSING' | 'CURATION_VERSION' | 'CURATION_LEDGER_UNREADABLE';
   readonly callLogCheck: Check;
   /** `NO_ANCHOR`: the project has no git anchor. Curation stays inactive there: install, the hooks and the worker do nothing. */
   readonly anchor: 'present' | 'NO_ANCHOR';
@@ -110,8 +113,7 @@ function readFacts(store: Store, p: ProjectRef, deps: DoctorDeps, deadline: Stor
   return ok({ ...counted.value, promotions });
 }
 
-function switchOf(p: ProjectRef, deps: DoctorDeps, undoRows: number): DoctorReport['devflowSwitch'] {
-  const startDir = deps.env()[NAMES.claudeProjectDirEnv] ?? p.root;
+function switchOf(p: ProjectRef, startDir: string, deps: DoctorDeps, undoRows: number): DoctorReport['devflowSwitch'] {
   const checked = checkDevflow(p, startDir, deps);
   if (!checked.ok) return { state: 'unavailable', refusal: null, manual: MANUAL_DISABLE, undoRows };
   const { value } = checked;
@@ -137,11 +139,14 @@ function executableOf(p: ProjectRef, deps: DoctorDeps): DoctorReport['executable
     : { check: 'ok', version, versionCheck: 'ok' };
 }
 
-function setupOf(store: ShellResult<StoreFacts>, executable: DoctorReport['executable']): DoctorReport['setup'] {
+function setupOf(
+  store: ShellResult<StoreFacts>, executable: DoctorReport['executable'], ledgerReadable: () => boolean,
+): DoctorReport['setup'] {
   if (!store.ok) return store.error.code === 'NOT_FOUND' ? 'CURATION_STORE_MISSING' : checkOf(store);
   if (executable.check !== 'ok') return executable.check;
   if (executable.versionCheck !== 'ok' && executable.versionCheck !== 'skipped') return executable.versionCheck;
-  return executable.version !== null && versionAtLeast(executable.version, MIN_CLAUDE_VERSION) ? 'ok' : 'CURATION_VERSION';
+  if (executable.version === null || !versionAtLeast(executable.version, MIN_CLAUDE_VERSION)) return 'CURATION_VERSION';
+  return ledgerReadable() ? 'ok' : 'CURATION_LEDGER_UNREADABLE';
 }
 
 /**
@@ -165,8 +170,11 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
   const executable = executableOf(p, deps);
   const noAnchor = !anchor.ok && anchor.error.code === 'NO_ANCHOR';
   const calls = readCuratorCalls(p, deps.archive);
+  const env = deps.env();
+  const startDir = env[NAMES.claudeProjectDirEnv] ?? deps.cwd?.() ?? p.root;
+  const ledgerReadable = () => readLegacyLedger(p, startDir, { git: deps.git, timeoutMs: GIT_TIMEOUT_MS }).ok;
   return ok(Object.freeze({
-    setup: noAnchor ? 'ok' : setupOf(opened, executable),
+    setup: noAnchor ? 'ok' : setupOf(opened, executable, ledgerReadable),
     callLogCheck: checkOf(calls),
     curator: calls.ok ? calls.value.curator : 'ok',
     days: calls.ok ? calls.value.days : [],
@@ -180,9 +188,9 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
     pending: { forgetRows: facts?.forgetRows ?? 0, purgeDebt: facts?.purgeDebt ?? false },
     parkedBatches: facts?.parkedBatches ?? 0,
     strayFiles: stray.ok ? stray.value : 0,
-    strayRecursionGuard: deps.env()[NAMES.internalEnv] !== undefined,
+    strayRecursionGuard: env[NAMES.internalEnv] !== undefined,
     executable,
-    devflowSwitch: switchOf(p, deps, facts?.undoRows ?? 0),
+    devflowSwitch: switchOf(p, startDir, deps, facts?.undoRows ?? 0),
     promotions: facts?.promotions ?? { check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS },
   } satisfies DoctorReport));
 }

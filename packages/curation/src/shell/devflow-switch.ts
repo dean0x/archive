@@ -22,7 +22,7 @@ import type { WriteGuard } from './store.js';
 /** The store keeps at most this many undo rows: one for each checkout that the switch changed. */
 export const MAX_UNDO_ROWS = 50;
 /** The command that a user runs by hand when the switch refuses. Doctor offers it. */
-export const MANUAL_DISABLE = 'devflow curation --disable';
+export const MANUAL_DISABLE = 'In devflow 3, run `devflow curation --disable`.';
 
 const CONFIG_REL = `${DEVFLOW_DIR}/${DEVFLOW_CONFIG_FILE}`;
 const CHAIN: readonly ChainPart[] = [

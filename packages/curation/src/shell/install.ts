@@ -6,9 +6,11 @@ import type { InstallRecord } from '../core/install.js';
 import { closeStore, createStore, withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
 import { disableDevflow, restoreDevflow } from './devflow-switch.js';
-import type { SwitchEnv } from './devflow-switch.js';
+import type { RestoreOutcome, SwitchEnv } from './devflow-switch.js';
 import { executableIdentity, locateClaude, resolveLauncher } from './executable.js';
+import { GIT_TIMEOUT_MS } from './git.js';
 import { refreshIndexFile, removeIndexFile } from './index-file.js';
+import { readLegacyLedger } from './legacy-ledger.js';
 import { needsIndexRefresh } from './loader.js';
 import type { ArchivePort } from './ports.js';
 import { withStore } from './purge.js';
@@ -93,8 +95,8 @@ function applyStore(p: ProjectRef, step: StoreStep, deps: InstallDeps): ShellRes
  * refuses and stays as it is. Then the store is created, or reactivated with a higher generation, or kept; an enabled
  * store of this project is not touched. The record of the executable is written last and only when its bytes
  * differ, so a later call finishes an install that stopped before the record. No credential file is read.
- * When the install is complete, the devflow switch runs for the checkout of `init` (amendment R-3). A switch that
- * refuses or fails never fails the install: it leaves the config as it was, and doctor offers the manual command.
+ * When the install is complete, check the old ledger before the devflow switch. A ledger error leaves the config
+ * as it was. Doctor reports the error. A switch that refuses or fails does not fail the install.
  */
 export function install(p: ProjectRef, deps: InstallDeps): ShellResult<InstallOutcome> {
   const existing = readRecord(p, deps);
@@ -115,7 +117,8 @@ export function install(p: ProjectRef, deps: InstallDeps): ShellResult<InstallOu
     const refreshed = withStore(p, deps, (opened, deadline) => refreshIndexFile(opened, deps, deadline));
     if (!refreshed.ok) return refreshed;
   }
-  disableDevflow(p, deps.cwd(), deps);
+  const cwd = deps.cwd();
+  if (readLegacyLedger(p, cwd, { git: deps.git, timeoutMs: GIT_TIMEOUT_MS }).ok) disableDevflow(p, cwd, deps);
   return ok({ store: store.value, record: matching ? 'unchanged' : 'written' });
 }
 
@@ -169,12 +172,10 @@ function disable(store: Store, deadline: StoreDeadline, nowMs: number): ShellRes
  * refuse keeps its undo row and does not fail the uninstall. A worker that still runs is not stopped: its claim is
  * gone and its commit is stale.
  */
-export function uninstall(p: ProjectRef, deps: SwitchEnv): ShellResult<void> {
+export function uninstall(p: ProjectRef, deps: SwitchEnv): ShellResult<readonly RestoreOutcome[]> {
   const disabled = withStore(p, deps, (store, deadline) => disable(store, deadline, deps.now()));
   if (!disabled.ok && disabled.error.code !== 'NOT_FOUND') return disabled;
   const removed = removeIndexFile(p, deps.archive);
   if (!removed.ok) return removed;
-  if (!disabled.ok) return ok(undefined);
-  const restored = restoreDevflow(p, deps);
-  return restored.ok ? ok(undefined) : restored;
+  return disabled.ok ? restoreDevflow(p, deps) : ok([]);
 }

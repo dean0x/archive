@@ -526,6 +526,8 @@ The probe measured the same command form for `claude -p "/compact"`. The parser 
 - `init` and the curation worker rebuild an absent index or a version 1 index. The old format supplies short context only until a writer replaces it.
 - At a start that loads notes, the hook tells the model to pass applicable notes to agents. If the old ledger exists, the hook checks its metadata only and shows the quoted `notes` command if it fits. The context stays within 4,400 characters. If necessary, the loader limits long index lines to 120 characters. It does not change the index file.
 - In managed mode, `notes` shows no entries without a current project consent id.
+- `init` and the curation worker switch off old devflow curation only if the ledger is readable, absent or tracked by Git. An unreadable ledger leaves the previous setting in place. `init` still succeeds. Doctor reports `CURATION_LEDGER_UNREADABLE` in `setup` when the other setup checks pass.
+- `uninstall` restores the changes that the switch made. If it keeps a config file instead, it reports that path and the `features.curation` key.
 
 ## 10. Retention
 
@@ -586,7 +588,7 @@ The two-package layout in section 1 supersedes the publication scope in these ap
 - `curation-module.2026-12-13_2357.md`, line 522 (N-1): curation does not stay under `@internal/*`.
 
 ## Change log
-- v25 (2026-12-23): measured platform facts of Claude Code 2.1.357 (9.7): hooks in a linked worktree, `source` of each start, and the author of a `user` entry. The parser uses the source rules in 4.2 and 9.7. Curation follows the recorded Claude launcher after an update (9.4). Managed capture uses project consent and session marks (9.8). Doctor reports setup, the latest curator result and daily token totals (9.3). Notes use index version 2 (9.9).
+- v25 (2026-12-23): measured platform facts of Claude Code 2.1.357 (9.7): hooks in a linked worktree, `source` of each start, and the author of a `user` entry. The parser uses the source rules in 4.2 and 9.7. Curation follows the recorded Claude launcher after an update (9.4). Managed capture uses project consent and session marks (9.8). Doctor reports setup, the latest curator result and daily token totals (9.3). Notes use index version 2 (9.9). Session starts guide note use, and ledger access gates the old switch (9.9).
 - v24 (2026-12-18): publish the CLI and curation as independent packages (1, 13.1). The CLI inlines curation source. The library has its own archive and contract code. Its hook factory takes the host entry from the caller.
 - v23 (2026-12-17): from the curation activation. What changed:
   - Added: `NAMES.curationWorkerCommand` (`curation-worker`) is the internal command of the detached curation worker, as `NAMES.captureWorkerCommand` is for the capture worker. The bin runs it with no output and always exits zero. The bin also routes `curation <sub>` to the curation package, which prints only contract error codes.

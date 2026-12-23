@@ -77,6 +77,10 @@ At session start, the archive asks the model to pass applicable notes to agents.
 `init` also installs curation. It needs a trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project. If `init` finds no file, it stops with `NOT_FOUND`. Install `claude`, then run `init` again.
 Curation does not start in a folder without Git. `init` still succeeds there unless you give a curator model.
 
+The archive switches off old devflow 3 curation only when the old ledger is readable, absent or tracked by Git.
+If the ledger is unreadable, `init` succeeds and the old setting stays as it is. `doctor` reports `CURATION_LEDGER_UNREADABLE`.
+If `uninstall` cannot restore a config file, it names the file and the key to restore.
+
 In a Git project, use `archive init --curator-model <id>` to set the curator model. Use 1 to 128 ASCII letters, digits, periods, underscores or hyphens. Start with a letter or digit. A later `init` without the flag keeps the saved model.
 
 Run `archive curation <sub>` in the project folder. `<sub>` is one of these subcommands:

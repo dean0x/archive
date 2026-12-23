@@ -19,9 +19,10 @@ import { closeStore, deadlineIn, openStore } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import { disableDevflow } from './devflow-switch.js';
 import { logCurationError } from './errlog.js';
-import { git as realGit } from './git.js';
+import { GIT_TIMEOUT_MS, git as realGit } from './git.js';
 import type { GitPort } from './git.js';
 import { refreshIndexFile } from './index-file.js';
+import { readLegacyLedger } from './legacy-ledger.js';
 import { needsIndexRefresh } from './loader.js';
 import type { EnvMap } from './install.js';
 import { archive as realArchive, noStages } from './ports.js';
@@ -625,8 +626,10 @@ async function work(run: Run): Promise<ShellResult<WorkerOutcome>> {
   return claimed(run, snapshot.value, run.deps.now());
 }
 
-/** Turn devflow curation off for the checkout of `CLAUDE_PROJECT_DIR`. A refusal or an error logs a code and goes on. */
-function switchDevflow(deps: WorkerDeps, p: ProjectRef, checkout: string): void {
+/** Check the old ledger before the switch. Doctor reports a ledger error. */
+function switchDevflow(deps: WorkerDeps, p: ProjectRef, checkout: string, consent: Consent | undefined): void {
+  const ledger = readLegacyLedger(p, checkout, { git: deps.git, timeoutMs: GIT_TIMEOUT_MS });
+  if (!ledger.ok || consent?.isCurrent() === false) return;
   const done = disableDevflow(p, checkout, {
     archive: deps.archive, stages: deps.stages, now: deps.now, busyMs: deps.busyMs ?? DEFAULT_BUSY_MS, git: deps.git,
     ...(deps.clock === undefined ? {} : { clock: deps.clock }), ...(deps.nameSuffix === undefined ? {} : { nameSuffix: deps.nameSuffix }),
@@ -664,7 +667,8 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
       const synced = syncFeedbackConsent(opened.value, consent, deadline());
       if (!synced.ok) return synced;
     }
-    switchDevflow(deps, p, checkout);
+    switchDevflow(deps, p, checkout, consent);
+    if (consent?.isCurrent() === false) return ok(idle('no-consent'));
     return await work({ deps, control, consent, p, store: opened.value, limits, deadline });
   } finally {
     closeStore(opened.value);
