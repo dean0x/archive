@@ -13,7 +13,7 @@ import type { CommandOptions } from '../src/shell/commands.js';
 import { git } from '../src/shell/git.js';
 import { uninstall } from '../src/shell/install.js';
 import { refreshIndexFile } from '../src/shell/index-file.js';
-import { LOAD_SOURCES, isLoadSource, loadIndexText } from '../src/shell/loader.js';
+import { LOAD_SOURCES, isLoadSource, loadIndexFile, loadIndexText, needsIndexRefresh } from '../src/shell/loader.js';
 import { archive, noStages } from '../src/shell/ports.js';
 import { failClosedChildren, prepareForget } from '../src/shell/purge.js';
 import { emptyRoot, OTHER_ID } from '../../../tests/helpers/archive-project.js';
@@ -115,6 +115,26 @@ describe('the loader through the curation handler', () => {
       expect([...text].length).toBeLessThanOrEqual(MAX_CONTEXT_CHARS);
       expect(text.includes(DELEGATION) && text.includes("' notes\n")).toBe(true);
       expect(text.endsWith(lines.join('\n'))).toBe(true);
+    });
+
+    it('reads the short text at hook start but rejects bad details on the full read', () => {
+      const rig = loadOnly();
+      const snapshot = JSON.parse(readFileSync(indexPath(rig), 'utf8'));
+      snapshot.items[0].body = 42;
+      writeFileSync(indexPath(rig), JSON.stringify(snapshot));
+
+      expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
+      expect(loadIndexFile(rig.project.project, archive)).toEqual(err('UNTRUSTED_FILE'));
+      expect(needsIndexRefresh(rig.project.project, archive)).toBe(false);
+    });
+
+    it('refuses a version 2 short line that fails its text rules', () => {
+      const rig = loadOnly();
+      const snapshot = JSON.parse(readFileSync(indexPath(rig), 'utf8'));
+      snapshot.text = `${CONTEXT_FRAME}lesson: \`shell\``;
+      writeFileSync(indexPath(rig), JSON.stringify(snapshot));
+
+      expect(rig.call('SessionStart', { source: 'startup' })).toEqual(err('UNTRUSTED_FILE'));
     });
 
     it('keeps the command and every lesson when an older index fills the context limit', () => {

@@ -1,7 +1,7 @@
 import { resolveInstallCommand } from '@internal/archive';
 import { err, ok } from '@internal/contract';
 import type { HookPayload, HookSource, ProjectRef, Result } from '@internal/contract';
-import { INDEX_FILE, INDEX_MAX_BYTES, INDEX_VERSION, parseIndexFile } from '../core/hook-files.js';
+import { INDEX_FILE, INDEX_MAX_BYTES, INDEX_VERSION, parseIndexFile, parseIndexText } from '../core/hook-files.js';
 import type { IndexFile } from '../core/hook-files.js';
 import { renderLoadedContext } from '../core/render.js';
 import { readGuarded } from './guarded-file.js';
@@ -31,17 +31,23 @@ export function isLoadSource(payload: HookPayload): boolean {
  * store, so a stale file is kept out by the writers that remove it, and a file with an unusable generation is refused.
  * A refusal is a code and never text of the file.
  */
-export function loadIndexFile(p: ProjectRef, guard: FileGuard): Result<IndexFile | undefined> {
+function loadIndex<T extends { readonly project: ProjectRef['projectId'] }>(
+  p: ProjectRef, guard: FileGuard, parse: (bytes: Uint8Array) => Result<T>,
+): Result<T | undefined> {
   const read = readGuarded(p, INDEX_FILE, INDEX_MAX_BYTES, guard);
   if (!read.ok) return read;
   if (read.value === undefined) return ok(undefined);
-  const parsed = parseIndexFile(read.value.bytes);
+  const parsed = parse(read.value.bytes);
   if (!parsed.ok) return parsed;
   return parsed.value.project === p.projectId ? parsed : err('UNTRUSTED_FILE');
 }
 
+export function loadIndexFile(p: ProjectRef, guard: FileGuard): Result<IndexFile | undefined> {
+  return loadIndex(p, guard, parseIndexFile);
+}
+
 export function loadIndexText(p: ProjectRef, guard: FileGuard): Result<string | undefined> {
-  const file = loadIndexFile(p, guard);
+  const file = loadIndex(p, guard, parseIndexText);
   return file.ok ? ok(file.value?.text) : file;
 }
 

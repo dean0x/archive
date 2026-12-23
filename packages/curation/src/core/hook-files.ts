@@ -121,21 +121,21 @@ export function encodeIndexFile(file: IndexBase & { readonly items: readonly Ind
   return parseIndexFile(bytes).ok ? ok(bytes) : untrusted;
 }
 
-function parseIndexItem(raw: unknown, contextLine: string): ActiveNote | undefined {
-  const row = fields(raw);
-  if (row === undefined || !exactKeys(row, ITEM_KEYS)) return undefined;
-  const id = parseItemId(row.id);
-  const title = parseTitle(row.title);
-  const body = parseBody(row.body);
-  const why = parseWhy(row.why);
-  const type = ITEM_TYPES.find(name => contextLine.startsWith(`${name}: `));
-  if (type === undefined || !id.ok || !title.ok || !body.ok || !why.ok) return undefined;
-  const line = parseLine(contextLine.slice(type.length + 2));
-  return line.ok ? { id: id.value, title: title.value, body: body.value, why: why.value, type, line: line.value } : undefined;
+type IndexLine = Pick<ActiveNote, 'type' | 'line'>;
+type IndexEnvelope = (IndexBase & { readonly v: 1 }) | (IndexBase & {
+  readonly v: typeof INDEX_VERSION;
+  readonly lines: readonly IndexLine[];
+  readonly details: readonly unknown[];
+});
+
+function parseIndexLine(text: string): IndexLine | undefined {
+  const type = ITEM_TYPES.find(name => text.startsWith(`${name}: `));
+  if (type === undefined) return undefined;
+  const line = parseLine(text.slice(type.length + 2));
+  return line.ok ? { type, line: line.value } : undefined;
 }
 
-/** Parse both formats. Version 1 has short context but no full notes. */
-export function parseIndexFile(bytes: Uint8Array): Result<IndexFile> {
+function parseIndexEnvelope(bytes: Uint8Array): Result<IndexEnvelope> {
   const data = parseObject(bytes, INDEX_MAX_BYTES);
   if (data === undefined || (data.v !== 1 && data.v !== INDEX_VERSION) ||
       !exactKeys(data, data.v === 1 ? INDEX_KEYS : INDEX_ITEMS_KEYS)) return untrusted;
@@ -144,17 +144,49 @@ export function parseIndexFile(bytes: Uint8Array): Result<IndexFile> {
   if (!project.ok || !isCount(data.generation) || !isCount(data.revision) || !isContext(data.text)) return untrusted;
   const base = { project: project.value, generation: data.generation, revision: data.revision, text: data.text };
   if (data.v === 1) return ok({ ...base, v: 1 });
-  const lines = data.text.slice(CONTEXT_FRAME.length).split('\n');
-  if (!Array.isArray(data.items) || data.items.length !== lines.length) return untrusted;
+  const textLines = data.text.slice(CONTEXT_FRAME.length).split('\n');
+  if (!Array.isArray(data.items) || data.items.length !== textLines.length) return untrusted;
+  const lines: IndexLine[] = [];
+  for (const text of textLines) {
+    const line = parseIndexLine(text);
+    if (line === undefined) return untrusted;
+    lines.push(line);
+  }
+  return ok({ ...base, v: INDEX_VERSION, lines, details: data.items });
+}
+
+/** Check the index envelope and short text. The hook does not use the full notes. */
+export function parseIndexText(bytes: Uint8Array): Result<Pick<IndexBase, 'project' | 'text'>> {
+  const parsed = parseIndexEnvelope(bytes);
+  return parsed.ok ? ok({ project: parsed.value.project, text: parsed.value.text }) : parsed;
+}
+
+function parseIndexItem(raw: unknown, line: IndexLine): ActiveNote | undefined {
+  const row = fields(raw);
+  if (row === undefined || !exactKeys(row, ITEM_KEYS)) return undefined;
+  const id = parseItemId(row.id);
+  const title = parseTitle(row.title);
+  const body = parseBody(row.body);
+  const why = parseWhy(row.why);
+  if (!id.ok || !title.ok || !body.ok || !why.ok) return undefined;
+  return { ...line, id: id.value, title: title.value, body: body.value, why: why.value };
+}
+
+/** Parse both formats. Version 1 has short context but no full notes. */
+export function parseIndexFile(bytes: Uint8Array): Result<IndexFile> {
+  const parsed = parseIndexEnvelope(bytes);
+  if (!parsed.ok) return parsed;
+  if (parsed.value.v === 1) return ok(parsed.value);
+  const { lines, details, ...base } = parsed.value;
   const items: ActiveNote[] = [];
   const seen = new Set<string>();
   for (const [index, line] of lines.entries()) {
-    const item = parseIndexItem(data.items[index], line);
+    const item = parseIndexItem(details[index], line);
     if (item === undefined || seen.has(item.id)) return untrusted;
     seen.add(item.id);
     items.push(item);
   }
-  return ok({ ...base, v: INDEX_VERSION, items });
+  return ok({ ...base, items });
 }
 
 const HINT_KEYS = ['cursor', 'startedMs', 'v'] as const;
