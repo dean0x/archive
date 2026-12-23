@@ -143,6 +143,18 @@ it('gives no notes when there is no store or no managed consent', () => {
   expect(notes(root, [], consent)).toContain('ADR-012');
 });
 
+it('shows no notes from a folder without Git or its subfolder', () => {
+  const root = initializedRoot(false);
+  const sub = join(root, 'sub');
+  try {
+    mkdirSync(sub);
+    expect(notes(root)).toBe(NONE);
+    expect(notes(sub)).toBe(NONE);
+  } finally {
+    rmSync(root, { recursive: true });
+  }
+});
+
 it('does not read into a tracked ledger folder', () => {
   const root = project();
   ledger(root, '## ADR-012: A sample note\n');

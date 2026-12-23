@@ -1,4 +1,4 @@
-import { checkActiveProject, guardPath, readConsent } from '@internal/archive';
+import { checkActiveProject, guardPath, readConsent, recheckProject } from '@internal/archive';
 import { NAMES, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { NO_NOTES, UNREADABLE_NOTES, activeNote, parseLedger, parseNotesQuery, renderNotes } from '../core/notes.js';
@@ -24,6 +24,9 @@ export function runNotes(args: readonly string[], { cwd, env }: NotesContext): R
   const p = project.value;
   const consent = readConsent(p, consentPath);
   if (consent?.id === null) return ok(NO_NOTES);
+  const location = recheckProject(p);
+  if (!location.ok) return ok(UNREADABLE_NOTES);
+  if (location.value.commonDir === null) return ok(NO_NOTES);
   const index = loadIndexFile(p, { guardPath });
   if (!index.ok) return ok(UNREADABLE_NOTES);
   const ledger = readLegacyLedger(p, cwd, { git, timeoutMs: GIT_TIMEOUT_MS });
