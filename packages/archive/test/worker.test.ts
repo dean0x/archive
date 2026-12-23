@@ -6,6 +6,7 @@ import { NAMES, err } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as queueFiles from '../src/capture/queue.js';
+import * as sessionSource from '../src/capture/session-source.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { runGit } from '../../../tests/helpers/git.js';
@@ -251,6 +252,108 @@ describe('managed capture', () => {
       result: err('NOT_ACTIVE'), queued: 1, codes: [],
     });
     expect(findHeader(p, next)).toEqual(err('NOT_FOUND'));
+  });
+
+  it.each(['NOT_FOUND', 'IO_ERROR'] as const)('keeps the group and writes no log if consent ends before a %s outcome', async code => {
+    const env = await marked();
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'Stop', SESSION);
+    const names = queueNames(p);
+    const locate = vi.spyOn(sessionSource, 'locateSession').mockImplementationOnce(() => {
+      consent('off');
+      return err(code);
+    });
+    try {
+      const result = await runWorker(p, {}, env);
+      expect({ result, names: queueNames(p), codes: errorCodes(p) }).toEqual({ result: err('NOT_ACTIVE'), names, codes: [] });
+    } finally {
+      locate.mockRestore();
+    }
+  });
+
+  const stateBytes = () => readFileSync(join(p.root, archivePath(NAMES.state)));
+
+  it.each(['raised', 'over bound', 'claimed'] as const)('leaves the %s queue and state alone if consent ends at the claim lock', async kind => {
+    await runWorkerOk(p);
+    const env = consent();
+    queue(p, 'Stop', SESSION);
+    if (kind === 'over bound') queue(p, 'Stop', sid(2));
+    else unwrap(queueFiles.raiseOverflow(p));
+    if (kind === 'claimed') unwrap(withLock(p, 0, 2_000, () => queueFiles.claimOverflow(p)));
+    const names = queueNames(p);
+    const before = stateBytes();
+    const listing = vi.spyOn(queueFiles, 'listQueue');
+    let ended = false;
+    try {
+      const result = await runWorker(p, { queueBound: 1, clock: () => {
+        if (!ended && listing.mock.calls.length > 0) {
+          ended = true;
+          consent('off');
+        }
+        return 0;
+      } }, env);
+      expect({ ended, result, names: queueNames(p), sameState: stateBytes().equals(before), codes: errorCodes(p) }).toEqual({
+        ended: true, result: err('NOT_ACTIVE'), names, sameState: true, codes: [],
+      });
+    } finally {
+      listing.mockRestore();
+    }
+  });
+
+  it('leaves the raised flag if consent ends before the claim', async () => {
+    await runWorkerOk(p);
+    const env = consent();
+    queue(p, 'Stop', SESSION);
+    queue(p, 'Stop', sid(2));
+    const raise = queueFiles.raiseOverflow;
+    const raised = vi.spyOn(queueFiles, 'raiseOverflow').mockImplementationOnce(project => {
+      const result = raise(project);
+      consent('off');
+      return result;
+    });
+    try {
+      expect(await runWorker(p, { queueBound: 1 }, env)).toEqual(err('NOT_ACTIVE'));
+      expect(unwrap(queueFiles.listQueue(p))).toMatchObject({ overflow: true, claimed: false });
+      expect(unwrap(readState(p)).overflow).toBeNull();
+    } finally {
+      raised.mockRestore();
+    }
+  });
+
+  it('does not start overflow state if consent ends after the claim', async () => {
+    await runWorkerOk(p);
+    const env = consent();
+    queue(p, 'Stop', SESSION);
+    unwrap(queueFiles.raiseOverflow(p));
+    const claim = queueFiles.claimOverflow;
+    const claimed = vi.spyOn(queueFiles, 'claimOverflow').mockImplementationOnce(project => {
+      const result = claim(project);
+      consent('off');
+      return result;
+    });
+    try {
+      const result = await runWorker(p, {}, env);
+      expect({ result, overflow: unwrap(readState(p)).overflow }).toEqual({ result: err('NOT_ACTIVE'), overflow: null });
+    } finally {
+      claimed.mockRestore();
+    }
+  });
+
+  it('writes no log or state if a scan fails after consent ends', async () => {
+    const env = await marked();
+    const path = writeSession(p.root, SESSION, turn(p.root, 1));
+    expect(await capture(env)).toMatchObject({ done: 1 });
+    appendSourceFile(path, jsonl(turn(p.root, 2)));
+    unwrap(queueFiles.raiseOverflow(p));
+    let before: Buffer | undefined;
+    const result = await runWorker(p, { runner: { ...inProcessRunner, redact: () => {
+      before = stateBytes();
+      consent('off');
+      return Promise.resolve(err('IO_ERROR'));
+    } } }, env);
+    expect({ result, sameState: before?.equals(stateBytes()), codes: errorCodes(p) }).toEqual({
+      result: err('NOT_ACTIVE'), sameState: true, codes: [],
+    });
   });
 
   it('does not add text from an old session during caught-up overflow work', async () => {

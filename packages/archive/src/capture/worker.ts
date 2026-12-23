@@ -360,6 +360,9 @@ type Settled = { readonly remove: readonly string[] } | { readonly fatal: ErrorC
 /** Count the outcome of one group and name the items that leave the queue. A fatal outcome stops the drain. */
 function settleGroup(context: Context, group: Group, outcome: Outcome): Settled {
   const { p, tally } = context;
+  if ((outcome.kind === 'invalid' || outcome.kind === 'retry') && context.consent?.isCurrent() === false) {
+    return { fatal: STALE_CONSENT.code };
+  }
   // The scans do not need the session of the item. The first SessionStart of a project may find no transcript yet.
   if (outcome.kind !== 'fatal' && group.items.some(item => item.event === 'SessionStart')) {
     context.catchUpDue = true;
@@ -467,9 +470,11 @@ function claimPass(context: Context, listing: QueueListing): Result<boolean> {
   const over = listing.items.length > context.bound;
   if (!listing.overflow && !listing.claimed && !over) return ok(false);
   return held(context, () => {
+    if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
     if (over && !listing.overflow && !listing.claimed) {
       const raised = raiseOverflow(context.p);
       if (!raised.ok) return raised;
+      if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
     }
     const claim = claimOverflow(context.p);
     if (!claim.ok) return claim;
@@ -477,6 +482,7 @@ function claimPass(context: Context, listing: QueueListing): Result<boolean> {
     const state = readState(context.p);
     if (!state.ok) return state;
     if (state.value.overflow === null) {
+      if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
       const started = writeState(context.p, { ...state.value, overflow: NEW_PASS });
       if (!started.ok) return started;
     }
@@ -569,6 +575,7 @@ async function runRound(context: Context): Promise<Result<void>> {
   const scan = pass.value ? await overflowRun(context) : await startupRun(context);
   if (!scan.ok) {
     if (isFatal(scan.error.code)) return scan;
+    if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
     logCode(p, scan.error.code);
     context.passStuck = true;
     context.catchUpDue = false;
