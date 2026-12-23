@@ -8,11 +8,14 @@ import { spawnWithStdin } from './spawn.js';
 /** The built bin that a hook and the recall command run: run `npm run build` first. */
 export const builtBin = fileURLToPath(new URL('../../packages/cli/dist/bin.js', import.meta.url));
 
+/** The preload that stalls every asynchronous `fsync` of a hook. */
+export const stallFsync = new URL('./stall-fsync.mjs', import.meta.url).href;
+
 const WAIT_STEP_MS = 50;
 
 /** Run one hook the way Claude Code does, with SQLite off: the hook path must never need it. */
-export function runBuiltHook(root: string, event: HookEvent, sessionId: string) {
-  const run = spawnWithStdin(process.execPath, ['--no-experimental-sqlite', builtBin, 'hook', event], {
+export function runBuiltHook(root: string, event: HookEvent, sessionId: string, nodeArgs: readonly string[] = []) {
+  const run = spawnWithStdin(process.execPath, ['--no-experimental-sqlite', ...nodeArgs, builtBin, 'hook', event], {
     input: JSON.stringify({ hook_event_name: event, session_id: sessionId, agent_id: null }),
     env: { ...process.env, [NAMES.claudeProjectDirEnv]: root },
   });

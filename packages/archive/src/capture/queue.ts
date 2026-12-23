@@ -6,7 +6,7 @@ import { NAMES, err, ok, parseCheckout, parseJson, parseQueueItem, parseQueueNam
 import type { AgentId, Checkout, HookEvent, ProjectRef, QueueItem, Result, SessionId } from '@internal/contract';
 import {
   createPrivate, createPrivateAsync, inspectPrivate, listPrivateDir, makePrivateDir, readPrivate, removePrivate, statPath,
-  withSourceHandle,
+  withSourceHandle, writePrivateAsync,
 } from '../fsx.js';
 import { archivePath, checkWriterFiles, guardPath, storePath } from '../guards.js';
 
@@ -34,6 +34,8 @@ export interface EnqueueOptions {
   /** The soft bound. A test passes a small one. */
   readonly bound?: number;
   readonly clock?: () => number;
+  /** Runs once the item or the flag has its final name, before the `fsync` of the item. Its failure is the result. */
+  readonly published?: () => Result<void>;
 }
 
 export type Enqueued = 'queued' | 'overflow';
@@ -107,28 +109,36 @@ export function planEnqueue(p: ProjectRef, input: WorkInput, options: EnqueueOpt
 
 /**
  * The hook parent writes one work item (contract 9.1b): ids only, no path, no cwd, no text. The checks and the folder
- * come first (`planEnqueue`). The item goes to a temp name, is synced, then is renamed, so the worker never sees a
- * partial item. The write, the sync and the rename are asynchronous: a stalled disk leaves a temp name that the
- * worker removes after one hour, and it cannot block the budget timer of the hook. The parent never takes the lock.
+ * come first (`planEnqueue`). The item goes to a temp name, then is renamed, so the worker never sees a partial item.
+ * The sync comes last: if it stalls, the item is in the queue and its worker runs. The write, the rename and the sync
+ * are asynchronous, so they cannot block the budget timer of the hook. A stalled write or rename leaves a temp name
+ * that the worker removes after one hour. The parent never takes the lock.
  */
 export async function enqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions = {}): Promise<Result<Enqueued>> {
   const plan = planEnqueue(p, input, options);
   if (!plan.ok) return plan;
+  const published = options.published ?? (() => ok(undefined));
   if (plan.value.kind === 'overflow') {
     const made = await createPrivateAsync(plan.value.flag, '');
     // A flag that exists already is the same flag.
-    return made.ok || made.error.code === 'CONCURRENT_CHANGE' ? ok('overflow') : made;
+    if (!made.ok && made.error.code !== 'CONCURRENT_CHANGE') return made;
+    const next = published();
+    return next.ok ? ok('overflow') : next;
   }
   const { bytes, temp, target } = plan.value;
-  const written = await createPrivateAsync(temp, bytes);
+  const written = await writePrivateAsync(temp, bytes);
   if (!written.ok) return written;
   try {
     await rename(temp, target);
   } catch {
     removePrivate(temp);
+    await written.value.sync();
     return err('IO_ERROR');
   }
-  return ok('queued');
+  const next = published();
+  const synced = await written.value.sync();
+  if (!next.ok) return next;
+  return synced.ok ? ok('queued') : synced;
 }
 
 function gitEntry(folder: string): Result<'directory' | 'file' | undefined> {
@@ -186,7 +196,8 @@ export interface QueueListing {
   readonly claimed: boolean;
 }
 
-function timeOf(name: string): number {
+/** The time in the name of an item: when its hook queued it. */
+export function timeOf(name: string): number {
   return Number(name.slice(0, name.indexOf('-')));
 }
 

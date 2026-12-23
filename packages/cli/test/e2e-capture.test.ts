@@ -1,12 +1,12 @@
 import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { checkActiveProject, readEvents } from '@internal/archive';
+import { checkActiveProject, listSessions, readEvents } from '@internal/archive';
 import { NAMES } from '@internal/contract';
 import type { HookEvent, ProjectRef } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
-import { runBuiltHookKept, waitFor } from '../../../tests/helpers/built-bin.js';
+import { internalLines, runBuiltHook, runBuiltHookKept, stallFsync, waitFor } from '../../../tests/helpers/built-bin.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
 
@@ -60,6 +60,19 @@ it('captures the session of a Stop hook through the detached worker, and the hoo
   });
   expect(elapsed).toBeLessThan(AC2_READ_LIMIT_MS);
 }, 200_000); // Three attempts: each allows Git, up to four hooks, capture, and worker exit.
+
+it('stores the last turn and the end of a session when the fsync of the hook never ends', async () => {
+  const p = newProject();
+  writeSession(p.root, SESSION, turn(p.root, 1));
+  const run = runBuiltHook(p.root, 'SessionEnd', SESSION, ['--import', stallFsync]);
+  expect(run).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
+  // The hook has spent its budget in the fsync, so this run really had the stall.
+  expect(internalLines(p.root)).toBe(1);
+  expect(await waitFor(() => stored(p, SESSION) === 2, START_WAIT_MS)).toBe(true);
+  expect(await waitFor(() => workerGone(p.root), WORKER_EXIT_LIMIT_MS)).toBe(true);
+  expect(unwrap(listSessions(p, {})).sessions).toMatchObject([{ session_id: SESSION, status: 'ended' }]);
+  expect(readdirSync(join(p.root, NAMES.dataDir, NAMES.archiveDir, NAMES.queueDir))).toEqual([]);
+}, 60_000);
 
 it('captures a second session with a second hook after the first worker has gone', async () => {
   const p = newProject();

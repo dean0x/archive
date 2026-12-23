@@ -3,7 +3,7 @@ import { link, unlink } from 'node:fs/promises';
 import { isAbsolute, join, normalize } from 'node:path';
 import { NAMES, parseJson, parseSessionId } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
-import { createPrivateAsync, makePrivateDir, readPrivate, stagingName } from '../fsx.js';
+import { makePrivateDir, readPrivate, stagingName, writePrivateAsync } from '../fsx.js';
 import { archivePath, guardPath, storePath } from '../guards.js';
 import { commonDirOf } from '../project.js';
 
@@ -96,7 +96,10 @@ export function hasConsentMark(p: ProjectRef, sessionId: SessionId, id: string):
   return mark.ok && mark.value.equals(Buffer.from(`${id}\n`));
 }
 
-/** Publish complete bytes without replacing an existing mark. A two-link file cannot pass the read guard. */
+/**
+ * Publish complete bytes without replacing an existing mark. A two-link file cannot pass the read guard. The `fsync`
+ * comes after the mark is published, so a stalled one cannot lose the session. A power cut before it can lose the mark.
+ */
 export async function writeConsentMark(p: ProjectRef, sessionId: SessionId, id: string): Promise<boolean> {
   const parsed = parseSessionId(sessionId);
   if (!parsed.ok || typeof id !== 'string' || !ID.test(id) || commonDirOf(p) === null) return false;
@@ -106,13 +109,15 @@ export async function writeConsentMark(p: ProjectRef, sessionId: SessionId, id: 
   const staged = join(MARKS, name.value);
   if (!guardPath(p, staged, 'write').ok) return false;
   const temp = storePath(p, staged);
-  const written = await createPrivateAsync(temp, `${id}\n`);
+  const written = await writePrivateAsync(temp, `${id}\n`);
   if (!written.ok) return false;
   try {
     if (guardPath(p, target, 'write').ok) await link(temp, storePath(p, target));
   } catch {
     // An earlier start can own the mark. Never replace it.
   }
-  try { await unlink(temp); } catch { return false; }
-  return hasConsentMark(p, parsed.value, id);
+  let removed = true;
+  try { await unlink(temp); } catch { removed = false; }
+  await written.value.sync();
+  return removed && hasConsentMark(p, parsed.value, id);
 }

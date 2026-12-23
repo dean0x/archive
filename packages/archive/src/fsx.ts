@@ -221,18 +221,34 @@ export function createPrivate(path: string, bytes: string | Uint8Array): Result<
  * the disk, so they run off the main thread and a timer can still fire while they wait.
  */
 export async function createPrivateAsync(path: string, bytes: string | Uint8Array): Promise<Result<void>> {
+  const written = await writePrivateAsync(path, bytes);
+  return written.ok ? written.value.sync() : written;
+}
+
+/** A new private file that holds all its bytes, but that is not yet synced to the disk. */
+export interface WrittenFile {
+  /** Sync and close the file. Call it once, also after a rename or a removal of the name. */
+  readonly sync: () => Promise<Result<void>>;
+}
+
+/** `createPrivateAsync` in two steps, so that a caller can publish the name before a slow `fsync`. */
+export async function writePrivateAsync(path: string, bytes: string | Uint8Array): Promise<Result<WrittenFile>> {
   const opened = openPrivate(path, 'exclusive');
   if (!opened.ok) return opened;
   const { fd } = opened.value;
-  let result: Result<void> = ok(undefined);
+  const finish = async (step: (fd: number) => Promise<void>): Promise<Result<void>> => {
+    let result: Result<void> = ok(undefined);
+    try { await step(fd); } catch { result = err('IO_ERROR'); }
+    try { await closeFd(fd); } catch { result = err('IO_ERROR'); }
+    return result;
+  };
   try {
     await writeFd(fd, bytes);
-    await syncFd(fd);
   } catch {
-    result = err('IO_ERROR');
+    await finish(() => Promise.resolve());
+    return err('IO_ERROR');
   }
-  try { await closeFd(fd); } catch { result = err('IO_ERROR'); }
-  return result;
+  return ok({ sync: () => finish(syncFd) });
 }
 
 export function appendPrivate(path: string, bytes: string | Uint8Array): Result<void> {

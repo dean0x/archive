@@ -1,4 +1,4 @@
-import { NAMES, err } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
 import type { Checkout, HookHandler, ProjectRef, Result } from '@internal/contract';
 import { hookParts, shellQuote } from './install/hook-command.js';
 import type { HookCommandParts } from './install/hook-command.js';
@@ -41,15 +41,21 @@ export function sessionStartContext(parts: HookCommandParts): string {
 /**
  * The capture handler for all six events (contract 9.1b): write one work item with ids only, then start the detached
  * worker when no live worker holds the pid hint. The handler takes no lock and reads no source. It returns no context,
- * except the fixed line at a SessionStart. An untrusted queue gives its error and starts nothing. The item write waits
- * on the disk, so the handler is asynchronous: the budget timer of the hook can end a write that stalls, and the hook
- * still exits with code 0.
+ * except the fixed line at a SessionStart. An untrusted queue gives its error and starts nothing. The worker starts when
+ * the item has its name, before the `fsync` of the item. These waits are asynchronous, so the budget timer of the hook
+ * can end a stalled one, and the hook still exits with code 0.
  */
 export function createCaptureHandler(deps: CaptureDependencies): HookHandler {
   const put = deps.enqueue ?? enqueue;
   const pidState = deps.pidState ?? workerPidState;
   const spawn = deps.spawn ?? spawnWorker;
   const checkoutOf = deps.checkout ?? deriveCheckout;
+  const wakeWorker = (p: ProjectRef): Result<void> => {
+    const state = pidState(p);
+    if (!state.ok) return state;
+    if (state.value === 'alive') return ok(undefined);
+    return deps.entry === undefined ? err('IO_ERROR') : spawn(p, { entry: deps.entry, env: deps.env });
+  };
   return async (event, payload, p: ProjectRef, _budget, policy): Promise<Result<{ additionalContext?: string }>> => {
     // When the hook parts do not resolve, the line would name a command that cannot run, so there is no line.
     const source = deps.node === undefined ? { entry: deps.entry } : { node: deps.node, entry: deps.entry };
@@ -62,14 +68,8 @@ export function createCaptureHandler(deps: CaptureDependencies): HookHandler {
     const queued = await put(p, {
       event, sessionId: payload.session_id, agentId: payload.agent_id,
       checkout: checkoutOf(deps.env[NAMES.claudeProjectDirEnv] ?? p.root),
-    });
-    if (!queued.ok) return queued;
-    const state = pidState(p);
-    if (!state.ok) return state;
-    if (state.value === 'alive') return done;
-    if (deps.entry === undefined) return err('IO_ERROR');
-    const started = spawn(p, { entry: deps.entry, env: deps.env });
-    return started.ok ? done : started;
+    }, { published: () => wakeWorker(p) });
+    return queued.ok ? done : queued;
   };
 }
 
