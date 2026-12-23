@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { NAMES, err, ok, parseCommitSha } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { statPath } from './fsx.js';
@@ -38,10 +39,54 @@ function absoluteGitPath(path: string | undefined): path is string {
   return path !== undefined && isAbsolute(path) && normalize(path) === path && !CONTROL.test(path);
 }
 
+const MAX_MARKER_ANCESTORS = 256;
+
+type MarkerScan = { readonly physical: string; readonly marker: string | null };
+
+/** Find at most one Git marker. An uncertain result needs the full Git probe. */
+function scanMarkers(cwd: string): MarkerScan | undefined {
+  if (!isAbsolute(cwd) || CONTROL.test(cwd)) return undefined;
+  let physical: string;
+  try { physical = realpathSync.native(cwd); } catch { return undefined; }
+  let marker: string | null = null;
+  let folder = physical;
+  for (let depth = 0; depth < MAX_MARKER_ANCESTORS; depth += 1) {
+    const dotGit = statPath(join(folder, NAMES.gitDir));
+    if (!dotGit.ok) return undefined;
+    // A bare repository has no .git entry, but Git still needs HEAD.
+    const found = dotGit.value === undefined ? statPath(join(folder, 'HEAD')) : dotGit;
+    if (!found.ok) return undefined;
+    if (found.value !== undefined) {
+      if (marker !== null) return undefined;
+      marker = folder;
+    }
+    const parent = dirname(folder);
+    if (parent === folder) return { physical, marker };
+    folder = parent;
+  }
+  return undefined;
+}
+
+function strictlyAbove(parent: string, path: string): boolean {
+  return path !== parent && path.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
+}
+
 function gitLayout(cwd: string): Result<GitLayout | null> {
+  const scan = scanMarkers(cwd);
+  if (scan === undefined) return probeLayout(cwd, true);
+  const short = probeLayout(cwd, false);
+  if (!short.ok || short.value === null) return short;
+  const { top } = short.value;
+  if ((top !== scan.physical && !strictlyAbove(top, scan.physical)) ||
+      (scan.marker !== null && strictlyAbove(scan.marker, top))) return probeLayout(cwd, true);
+  return short;
+}
+
+function probeLayout(cwd: string, checkSuperproject: boolean): Result<GitLayout | null> {
   const git = runGit(cwd, [
     'rev-parse', '--path-format=absolute', '--git-common-dir', '--absolute-git-dir', '--show-toplevel',
-    '--is-inside-work-tree', '--is-bare-repository', '--show-superproject-working-tree',
+    '--is-inside-work-tree', '--is-bare-repository',
+    ...(checkSuperproject ? ['--show-superproject-working-tree'] : []),
   ]);
   if (!git.ok) return err('NOT_A_PROJECT');
   const { status, stdout, stderr } = git.value;

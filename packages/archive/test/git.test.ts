@@ -1,10 +1,100 @@
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { NAMES, ok } from '@internal/contract';
-import { expect, it, vi } from 'vitest';
+import { NAMES, err, ok } from '@internal/contract';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { emptyRoot } from '../../../tests/helpers/archive-project.js';
 import { initGitRepo, runGit } from '../../../tests/helpers/git.js';
+import { statPath } from '../src/fsx.js';
 import { gitCommonDir, gitIgnored, gitTracked } from '../src/git.js';
+
+vi.mock('node:child_process', { spy: true });
+vi.mock('../src/fsx.js', { spy: true });
+
+const gitCalls = vi.mocked(execFileSync);
+const SUPERPROJECT = '--show-superproject-working-tree';
+beforeEach(() => { gitCalls.mockClear(); });
+
+it('runs one Git command without the superproject option for a plain project', () => {
+  const root = emptyRoot(true);
+  expect(gitCommonDir(root)).toEqual(ok(join(root, NAMES.gitDir)));
+  expect(gitCalls).toHaveBeenCalledTimes(1);
+  expect(gitCalls.mock.calls[0]?.[1]).not.toContain(SUPERPROJECT);
+});
+
+it('uses the superproject option when a marker stat fails', () => {
+  const root = emptyRoot(true);
+  vi.mocked(statPath).mockReturnValueOnce(err('UNTRUSTED_FILE'));
+  expect(gitCommonDir(root)).toEqual(ok(join(root, NAMES.gitDir)));
+  expect(gitCalls).toHaveBeenCalledTimes(1);
+  expect(gitCalls.mock.calls[0]?.[1]).toContain(SUPERPROJECT);
+});
+
+it('counts a dangling ancestor marker as a second marker', () => {
+  const parent = emptyRoot();
+  symlinkSync(join(parent, 'absent'), join(parent, 'HEAD'));
+  const root = join(parent, 'project');
+  mkdirSync(root);
+  initGitRepo(root);
+  expect(gitCommonDir(root)).toEqual(ok(join(root, NAMES.gitDir)));
+  expect(gitCalls).toHaveBeenCalledTimes(1);
+  expect(gitCalls.mock.calls[0]?.[1]).toContain(SUPERPROJECT);
+});
+
+it('resolves a symlink to a subfolder of a plain project', () => {
+  const root = emptyRoot(true);
+  const subfolder = join(root, 'subfolder');
+  const link = join(emptyRoot(), 'link');
+  mkdirSync(subfolder);
+  symlinkSync(subfolder, link, 'dir');
+  expect(gitCommonDir(link)).toEqual(ok(join(root, NAMES.gitDir)));
+  expect(gitCalls).toHaveBeenCalledTimes(1);
+  expect(gitCalls.mock.calls[0]?.[1]).not.toContain(SUPERPROJECT);
+});
+
+it.each(['normal', 'embedded', 'bare-ancestor'])('refuses a %s submodule that Git reports', form => {
+  const root = emptyRoot(form !== 'bare-ancestor');
+  if (form === 'bare-ancestor') runGit(root, ['init', '--bare', '--template=']);
+  const submodule = join(root, 'submodule');
+  if (form === 'normal') {
+    const source = emptyRoot(true);
+    runGit(source, ['commit', '--allow-empty', '-m', 'fixture']);
+    runGit(root, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '--', source, 'submodule']);
+  } else {
+    mkdirSync(submodule);
+    initGitRepo(submodule);
+    runGit(submodule, ['commit', '--allow-empty', '-m', 'fixture']);
+    const head = runGit(submodule, ['rev-parse', 'HEAD']).trim();
+    runGit(root, ['update-index', '--add', '--cacheinfo', `160000,${head},submodule`]);
+  }
+  expect(runGit(submodule, ['rev-parse', SUPERPROJECT]).trim()).toBe(root);
+  expect(gitCommonDir(submodule)).toEqual(err('NOT_A_PROJECT'));
+  expect(gitCalls).toHaveBeenCalledTimes(1);
+  expect(gitCalls.mock.calls[0]?.[1]).toContain(SUPERPROJECT);
+});
+
+it('repeats the Git command when the only marker is above the reported top', () => {
+  const root = emptyRoot(true);
+  const top = join(root, 'work');
+  mkdirSync(top);
+  runGit(root, ['config', 'core.worktree', top]);
+  expect(runGit(top, ['rev-parse', '--show-toplevel']).trim()).toBe(top);
+  expect(gitCommonDir(top)).toEqual(err('NOT_A_PROJECT'));
+  expect(gitCalls).toHaveBeenCalledTimes(2);
+  expect(gitCalls.mock.calls[0]?.[1]).not.toContain(SUPERPROJECT);
+  expect(gitCalls.mock.calls[1]?.[1]).toContain(SUPERPROJECT);
+});
+
+it('resolves a linked worktree within its main checkout', () => {
+  const main = emptyRoot(true);
+  const linked = join(main, 'linked');
+  runGit(main, ['commit', '--allow-empty', '-m', 'fixture']);
+  runGit(main, ['worktree', 'add', '--detach', linked]);
+  expect(gitCommonDir(linked)).toEqual(ok(join(main, NAMES.gitDir)));
+  expect(gitCalls).toHaveBeenCalledTimes(2);
+  expect(gitCalls.mock.calls[0]?.[1]).toContain(SUPERPROJECT);
+});
 
 it('distinguishes no repository, an empty tracked set and a tracked path', () => {
   const root = realpathSync(mkdtempSync(join(homedir(), 'git ; ')));
