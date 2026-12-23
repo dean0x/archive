@@ -9,13 +9,14 @@ import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { storedEvents, storedFile } from '../../../tests/helpers/session-capture.js';
-import { appendSourceFile, assistantEntry, jsonl, text, userEntry, uuid } from '../../../tests/helpers/transcript.js';
+import { appendSourceFile, assistantEntry, inProcessRunner, jsonl, text, userEntry, uuid } from '../../../tests/helpers/transcript.js';
 import {
   errorCodes, linkSession, queue, queueNames, runWorker, runWorkerOk, sourceFolderFor, testSourceRoot, turn,
   workerEnv, writeSession, writeSubagent,
 } from '../../../tests/helpers/worker-fixture.js';
 import { archivePath } from '../src/guards.js';
 import { writeConsentMark } from '../src/capture/consent.js';
+import { raiseOverflow } from '../src/capture/queue.js';
 import { checkActiveProject } from '../src/project.js';
 import { findHeader } from '../src/store/headers.js';
 import { readState } from '../src/store/state.js';
@@ -50,8 +51,9 @@ describe('managed capture', () => {
     writeSession(p.root, sid(1), turn(p.root, 2));
     queue(p, 'SessionStart', SESSION);
 
-    expect((await runWorker(p, {}, env)).ok).toBe(true);
+    expect(await runWorker(p, {}, env)).toMatchObject({ ok: true, value: { refused: 1 } });
     expect(queueNames(p)).toEqual([]);
+    expect(errorCodes(p)).toEqual([]);
     expect(findHeader(p, SESSION)).toEqual(err('NOT_FOUND'));
     expect(findHeader(p, sid(1))).toEqual(err('NOT_FOUND'));
   });
@@ -74,19 +76,44 @@ describe('managed capture', () => {
     expect(storedEvents(p, SESSION)).toHaveLength(before);
   });
 
-  it('does not start the next capture after consent changes between batches', async () => {
+  it('keeps the next item after consent changes and lets the new worker store it', async () => {
     const env = consent();
-    const sessions = [SESSION, sid(2)];
-    for (const [i, id] of sessions.entries()) {
+    const next = sid(2);
+    const nextId = 'b'.repeat(32);
+    expect(await writeConsentMark(p, SESSION, 'a'.repeat(32))).toBe(true);
+    expect(await writeConsentMark(p, next, nextId)).toBe(true);
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    writeSession(p.root, next, turn(p.root, 2));
+    queue(p, 'Stop', SESSION);
+    const result = await runWorker(p, { pause: step => {
+      if (step !== 'published') return;
+      consent('off');
+      consent('on', nextId);
+      queue(p, 'Stop', next);
+    } }, env);
+    expect({ result, queued: queueNames(p).length, codes: errorCodes(p) }).toEqual({
+      result: err('NOT_ACTIVE'), queued: 1, codes: [],
+    });
+    expect(findHeader(p, next)).toEqual(err('NOT_FOUND'));
+    expect(await runWorker(p, {}, env)).toMatchObject({ ok: true, value: { done: 1, refused: 0 } });
+    expect(storedEvents(p, next)).toHaveLength(2);
+    expect(queueNames(p)).toEqual([]);
+  });
+
+  it('keeps the second queued item when both items have the old mark', async () => {
+    const env = consent();
+    const next = sid(2);
+    for (const [i, id] of [SESSION, next].entries()) {
       expect(await writeConsentMark(p, id, 'a'.repeat(32))).toBe(true);
       writeSession(p.root, id, turn(p.root, i + 1));
       queue(p, 'Stop', id);
     }
-    const result = await runWorker(p, { pause: step => {
-      if (step === 'published') { consent('off'); consent('on', 'b'.repeat(32)); }
-    } }, env);
-    expect(result).toMatchObject({ ok: true, value: { done: 1, refused: 1 } });
-    expect(sessions.filter(id => findHeader(p, id).ok)).toHaveLength(1);
+    const changed = () => consent('on', 'b'.repeat(32));
+    const result = await runWorker(p, { pause: step => { if (step === 'published') changed(); } }, env);
+    expect({ result, queued: queueNames(p).length, codes: errorCodes(p) }).toEqual({
+      result: err('NOT_ACTIVE'), queued: 1, codes: [],
+    });
+    expect(findHeader(p, next)).toEqual(err('NOT_FOUND'));
   });
 
   it('does not add text from an old session during caught-up overflow work', async () => {
@@ -107,7 +134,25 @@ describe('managed capture', () => {
     expect(queueNames(p)).toEqual([]);
   });
 
-  it('refuses a batch when consent changes immediately before the first write', async () => {
+  it('stops an overflow scan without advancing its position when consent changes', async () => {
+    const env = consent();
+    expect(await writeConsentMark(p, SESSION, 'a'.repeat(32))).toBe(true);
+    const source = writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'Stop', SESSION);
+    expect(unwrap(await runWorker(p, {}, env)).done).toBe(1);
+    appendSourceFile(source, jsonl(turn(p.root, 2)));
+    unwrap(raiseOverflow(p));
+    const result = await runWorker(p, { runner: { ...inProcessRunner, redact: (text, cap) => {
+      consent('on', 'b'.repeat(32));
+      return inProcessRunner.redact(text, cap);
+    } } }, env);
+    expect(result).toEqual(err('NOT_ACTIVE'));
+    expect(unwrap(readState(p)).overflow).toMatchObject({ after_session_id: null, catchup_complete: false });
+    expect(storedEvents(p, SESSION)).toHaveLength(2);
+    expect(errorCodes(p)).toEqual([]);
+  });
+
+  it('keeps the item when consent changes immediately before the first write', async () => {
     const env = consent();
     expect(await writeConsentMark(p, SESSION, 'a'.repeat(32))).toBe(true);
     writeSession(p.root, SESSION, turn(p.root, 1));
@@ -118,7 +163,9 @@ describe('managed capture', () => {
         consent('on', 'b'.repeat(32));
       }
     } }, env);
-    expect(result).toMatchObject({ ok: true, value: { refused: 1 } });
+    expect({ result, queued: queueNames(p).length, codes: errorCodes(p) }).toEqual({
+      result: err('NOT_ACTIVE'), queued: 1, codes: [],
+    });
     expect(findHeader(p, SESSION)).toEqual(err('NOT_FOUND'));
   });
 

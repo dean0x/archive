@@ -175,6 +175,21 @@ function runnerFor(context: Context): RedactionRunner {
   return next;
 }
 
+const STALE_CONSENT = { kind: 'fatal', code: 'NOT_ACTIVE' } as const;
+
+/** Refuse the session only while this worker's consent is still current. */
+function refusal(consent: Consent | undefined): Outcome {
+  return consent?.isCurrent() === false ? STALE_CONSENT : { kind: 'refused' };
+}
+
+function checkSessionConsent(context: Context, sessionId: SessionId): Outcome | undefined {
+  const { consent, p } = context;
+  if (consent === undefined) return undefined;
+  const marked = consent.id !== null && hasConsentMark(p, sessionId, consent.id);
+  if (!marked) return refusal(consent);
+  return consent.isCurrent() ? undefined : STALE_CONSENT;
+}
+
 interface CaptureRequest {
   readonly sessionId: SessionId;
   readonly sources: readonly SessionSource[];
@@ -191,7 +206,6 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
   const { p, options } = context;
   const { sessionId } = request;
   const { consent } = context;
-  if (consent !== undefined && (consent.id === null || !hasConsentMark(p, sessionId, consent.id))) return { kind: 'refused' };
   const files = checkWriterFiles(p);
   if (!files.ok) return { kind: 'fatal', code: files.error.code };
   const tombstones = readTombstones(p);
@@ -203,7 +217,7 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
   let conflicts = 0;
   let wrote = false;
   for (let batches = 0; batches < MAX_BATCHES; batches += 1) {
-    if (consent !== undefined && !consent.isCurrent()) return { kind: 'refused' };
+    if (consent?.isCurrent() === false) return STALE_CONSENT;
     // The pid file is a hint. A failed touch costs at most one extra worker, which the lock makes safe.
     touchWorkerPid(p, options.pid);
     const parsed = await parseSession({
@@ -226,7 +240,7 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
         }
         return { kind: classify(written.error.code, 'write'), code: written.error.code };
       }
-      if (written.value.outcome === 'refused') return { kind: 'refused' };
+      if (written.value.outcome === 'refused') return refusal(consent);
       if (written.value.outcome === 'tombstoned') return { kind: 'tombstoned' };
       wrote = wrote || written.value.outcome !== 'nothing';
     }
@@ -239,7 +253,8 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
 async function captureForScan(
   context: Context, sessionId: SessionId, sources: readonly SessionSource[],
 ): Promise<Result<CaptureVerdict>> {
-  const outcome = await captureSources(context, { sessionId, sources, head: null, endedAt: null, rechecks: 0 });
+  const outcome = checkSessionConsent(context, sessionId) ??
+    await captureSources(context, { sessionId, sources, head: null, endedAt: null, rechecks: 0 });
   switch (outcome.kind) {
     case 'done': return ok(outcome.wrote ? 'captured' : 'skipped');
     case 'refused': case 'tombstoned': return ok('skipped');
@@ -274,6 +289,8 @@ function groupItems(entries: readonly { readonly name: string; readonly item: Qu
 async function processGroup(context: Context, group: Group): Promise<Outcome> {
   const last = group.items.at(-1);
   if (last === undefined) return { kind: 'invalid', code: 'BAD_INPUT' };
+  const blocked = checkSessionConsent(context, group.sessionId);
+  if (blocked !== undefined) return blocked;
   const folders = sourceFolders(context);
   if (!folders.ok || !context.root.ok) {
     const code = folders.ok ? 'NOT_FOUND' : folders.error.code;
@@ -358,7 +375,7 @@ function settleGroup(context: Context, group: Group, outcome: Outcome): Settled 
       return { remove: [] };
     }
     case 'fatal':
-      logCode(p, outcome.code, group.sessionId);
+      if (outcome !== STALE_CONSENT) logCode(p, outcome.code, group.sessionId);
       return { fatal: outcome.code };
     default: {
       const unreachable: never = outcome;
@@ -393,6 +410,7 @@ async function drainQueue(context: Context): Promise<Result<void>> {
 
 function saveState(context: Context, change: (state: ArchiveState) => ArchiveState): Result<void> {
   const saved = held(context, () => {
+    if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
     const state = readState(context.p);
     return state.ok ? writeState(context.p, change(state.value)) : state;
   });
@@ -478,6 +496,7 @@ async function overflowRun(context: Context): Promise<Result<void>> {
   progress = { ...progress, backfill: step.value.progress };
   if (!step.value.complete) return saveState(context, current => ({ ...current, overflow: progress }));
   const finished = held(context, () => {
+    if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
     const current = readState(context.p);
     if (!current.ok) return current;
     const cleared = writeState(context.p, { ...current.value, overflow: null });
