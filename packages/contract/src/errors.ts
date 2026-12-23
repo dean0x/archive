@@ -27,7 +27,7 @@ export const ERROR_MESSAGES = Object.freeze({
   IO_ERROR: 'The operation could not read or write its data.',
   CONCURRENT_CHANGE: 'The project changed during the operation. Try again.',
   INTERNAL: 'The operation could not finish.',
-  GIT_FAILED: 'Git did not run or did not answer in time. Check that Git works in this folder, then try again.',
+  GIT_FAILED: 'Git is not installed, did not run or did not answer in time. Check that Git works in this folder, then try again.',
 } as const satisfies Record<ErrorCode, string>);
 
 export type ArchiveError = {

@@ -126,7 +126,7 @@ function sampledHook(root: string): { readonly elapsed: number; readonly overran
 }
 
 /**
- * A hook whose handler spends its time budget (for example a slow `fsync` on a shared CI runner) gets `INTERNAL` and
+ * A hook whose handler spends its time budget (for example a slow write on a shared CI runner) gets `INTERNAL` and
  * exits (contract 9.1a). It may exit before it spawns the worker, and a cut write leaves only a temp name. Its turn
  * then waits for the next hook. Run that next hook outside the samples until one keeps its budget, and wait for idle.
  */

@@ -37,7 +37,7 @@ export const MAX_HOOK_REPEATS = 3;
 
 /**
  * Run one hook, then run it again while its handler spends the time budget, at most `MAX_HOOK_REPEATS` times. A hook
- * past its budget (for example a slow `fsync` on a shared CI runner) gets `INTERNAL` and exits, maybe before it
+ * past its budget (for example a slow write on a shared CI runner) gets `INTERNAL` and exits, maybe before it
  * spawns the worker, and its turn waits for the next hook (contract 9.1a, 9.1b). The repeat is that next hook.
  * Limit: the log has one code, `INTERNAL`, for a spent budget, a throw and a bad result of a handler. A worker can
  * also log `INTERNAL` while the hook runs. Each of these gives one more hook that finds no new turn. A queue item that

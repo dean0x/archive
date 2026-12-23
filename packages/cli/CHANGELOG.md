@@ -30,6 +30,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Text no person typed, such as a task notice or a plain `claude -p` prompt, is a system event.
 - The curator follows the recorded Claude launcher after an update.
 - If the active list is full, a note can wait as a candidate. If the candidate list is full, the curator skips an addition or replacement that needs a place. It keeps the rest of the reply.
+- A slow disk sync no longer makes a hook lose its queue entry or the start record of a session.
+- If Git is not installed, does not run or does not answer in time, commands give the new error `GIT_FAILED`. Before, they said that the folder is not a project. The time limit is now 10 seconds for commands and background work. A queued capture waits up to 30 days for Git.
+- The archive needs Git on the computer, also for a folder without Git. This was already so, and the error now names Git.
 
 ### Removed
 

@@ -14,7 +14,7 @@ The archive supports file locks on macOS and Linux. On other systems, an operati
 
 ## Install the CLI
 
-Use Node.js 22.22.0 or later. Install the CLI globally. A local npm install is not supported for the CLI.
+Use Node.js 22.22.0 or later. The archive needs Git, also for a folder without Git. Install the CLI globally. A local npm install is not supported for the CLI.
 
 ```sh
 npm i -g @dean0x/archive
@@ -30,7 +30,7 @@ Open a terminal in the project folder that you want to archive. Run `archive ini
 
 Claude Code's own memory stays as you set it. To turn off Claude Code's auto memory, set `"autoMemoryEnabled": false` in your Claude Code settings.
 
-The archive uses Claude Code hooks to capture sessions. In stand-alone mode, the first session start after `init` also starts capture of earlier sessions. In a folder without Git, managed `init` reports `NO_ANCHOR` and changes no files. In managed mode, the archive stores only sessions with a start it recorded under the current consent. An entry from before the yes stops capture. The archive keeps any earlier batches. Known limit: in managed mode, a summary without a time is not stored. Known limit: a hook has 100 ms to queue its work. If the disk stalls longer, the next hook of that session captures the text. If no later hook comes and the archive holds no part of the session, managed mode does not store it. If the archive missed the start or a crash left an incomplete start record, it does not store that session. Forks do not qualify for managed capture. The curator can learn from sessions that the archive already holds.
+The archive uses Claude Code hooks to capture sessions. In stand-alone mode, the first session start after `init` also starts capture of earlier sessions. In a folder without Git, managed `init` reports `NO_ANCHOR` and changes no files. In managed mode, the archive stores only sessions with a start it recorded under the current consent. An entry from before the yes stops capture. The archive keeps any earlier batches. Known limit: in managed mode, a summary without a time is not stored. Known limit: a hook has 100 ms to queue its work. If the write of the queue entry takes longer, or the power fails directly after it, the entry can be lost. The next hook of that session then captures the text. If no later hook comes and the archive holds no part of the session, managed mode does not store it. If the archive missed the start or a crash left an incomplete start record, it does not store that session. Forks do not qualify for managed capture. The curator can learn from sessions that the archive already holds.
 
 The archive stores prompts that you type while a session is busy. Text such as task notices and plain `claude -p` prompts appears as `system` events. The author of a scheduled prompt was not checked.
 
