@@ -275,6 +275,27 @@ it('prints the report of the doctor with the hook entries of this bin all presen
   expect(text).not.toContain(root);
 });
 
+it('reports the session error when a managed start cannot write its mark', () => {
+  const root = fresh(true);
+  const consent = join(root, 'fixture-consent.json');
+  writeFileSync(consent, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
+    [join(root, NAMES.gitDir)]: { state: 'on', id: 'a'.repeat(32), at: '2000-01-01T00:00:00.000Z' },
+  } }), { mode: 0o600 });
+  const env = { ...process.env, [NAMES.consentFileEnv]: consent, [NAMES.claudeProjectDirEnv]: root };
+  const run = (args: string[], input = '') => spawnWithStdin(process.execPath, [bin, ...args], { cwd: root, env, input });
+  expect(run(['init'])).toMatchObject({ kind: 'clean' });
+  const marks = commonStore(root, NAMES.archiveDir, NAMES.marksDir);
+  mkdirSync(marks, { recursive: true });
+  chmodSync(marks, 0o755);
+  const input = JSON.stringify({ hook_event_name: 'SessionStart', session_id: SESSION, source: 'startup' });
+  expect(run(['hook', 'SessionStart'], input)).toMatchObject({ kind: 'clean' });
+  const doctor = run(['doctor']);
+  expect(doctor).toMatchObject({ kind: 'clean' });
+  expect(doctor.kind === 'clean' && archiveReport(doctor.stdout).errorLog).toEqual({
+    lines: 1, last: { code: 'UNTRUSTED_FILE', sessionId: SESSION },
+  });
+});
+
 const UNUSED_NOTE = 'An older store in .archive/ is not in use. Its sessions stay on disk.';
 const PARTIAL_PURGE = 'Uninstalled and removed the active store. The older store in .archive/ stays on disk.';
 

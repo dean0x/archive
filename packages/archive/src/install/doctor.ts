@@ -9,6 +9,8 @@ import { listQueue } from '../capture/queue.js';
 import { locateSession } from '../capture/session-source.js';
 import { sourceRoot } from '../capture/source-root.js';
 import type { RootCache } from '../capture/source-root.js';
+import { readErrorLog } from '../errlog.js';
+import type { ErrorLogReport } from '../errlog.js';
 import { listPrivateDir, listSourceDir, statPath } from '../fsx.js';
 import { archivePath, guardPath, readProjectRecord, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
@@ -85,6 +87,7 @@ export interface DoctorReport {
    */
   readonly recall: { readonly mcp: McpState; readonly cliOnly: boolean };
   readonly queue: { readonly backlog: number; readonly overflow: boolean };
+  readonly errorLog: ErrorLogReport;
   readonly cleanup: {
     /** Folders next to the store with the temp name of this tool. `init` removes the ones that pass its checks. */
     readonly tempFolders: number;
@@ -352,6 +355,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     hooks: reportHooks(p, node, entry),
     recall: reportRecall(p.root, node, entry, env),
     queue,
+    errorLog: readErrorLog(p),
     cleanup: reportCleanup(active.value),
     capture: {
       lastAt: stateStat.ok && stateStat.value !== undefined ? new Date(Number(stateStat.value.mtimeMs)).toISOString() : null,
