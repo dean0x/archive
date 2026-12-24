@@ -1,6 +1,8 @@
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { basename, dirname } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { NAMES } from '@internal/contract';
 
 function report(name, original) {
@@ -39,6 +41,19 @@ if (process.env.FIXTURE_FAIL_MARK_WRITE === '1') {
   };
   fs.close = (fd, ...args) => { markFds.delete(fd); return close(fd, ...args); };
   fs.closeSync = fd => { markFds.delete(fd); return closeSync(fd); };
+}
+
+if (process.env.FIXTURE_REPORT_CURATION_START === '1') {
+  // Keep the start within its deadline without a wall-clock assertion.
+  Object.defineProperty(performance, 'now', { value: () => 0 });
+  const { spawn } = childProcess;
+  childProcess.spawn = (command, args, options) => {
+    const child = spawn(command, args, options);
+    if (args?.at(-1) === NAMES.curationWorkerCommand && child.pid !== undefined) {
+      process.stderr.write('curation worker started\n');
+    }
+    return child;
+  };
 }
 
 syncBuiltinESMExports();

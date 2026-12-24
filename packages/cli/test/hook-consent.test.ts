@@ -4,12 +4,12 @@ import { fileURLToPath } from 'node:url';
 import { HOOK_EVENTS, NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
 import { expect, it } from 'vitest';
-import { initializedRoot, OTHER_ID, PROJECT_ID, unwrap } from '../../../tests/helpers/archive-project.js';
+import { initializedRoot, OTHER_ID, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
 import { reportSync } from '../../../tests/helpers/built-bin.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
-import { HINT_FILE, INDEX_FILE, encodeHint } from '../../curation/src/core/hook-files.js';
+import { HINT_FILE, INDEX_FILE, parseHint } from '../../curation/src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../../curation/src/core/render.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
@@ -102,10 +102,12 @@ function keepQueue(archive: string): void {
 it('writes a mark and queues all six managed hook events without a disk sync', () => {
   const { archive, env, curation } = setupWithNote();
   keepQueue(archive);
-  writeFileSync(join(curation, HINT_FILE), unwrap(encodeHint({ startedMs: Date.now(), cursor: 0 })), { mode: 0o600 });
-  const start = hook('SessionStart', env, 'startup', syncReport);
-  expect(start).toMatchObject({ ...clean, stdout: expect.stringContaining('recall search') });
+  const hint = join(curation, HINT_FILE);
+  expect(existsSync(hint)).toBe(false);
+  const start = hook('SessionStart', { ...env, FIXTURE_REPORT_CURATION_START: '1' }, 'startup', syncReport);
+  expect(start).toMatchObject({ ...clean, stdout: expect.stringContaining('recall search'), stderr: 'curation worker started\n' });
   expect(start).toMatchObject({ stdout: expect.stringContaining('Keep the notes in view.') });
+  expect(parseHint(readFileSync(hint))).toMatchObject({ ok: true, value: { cursor: 0 } });
   expect(readFileSync(join(archive, NAMES.marksDir, PROJECT_ID), 'utf8')).toBe(`${'a'.repeat(32)}\n`);
   for (const event of HOOK_EVENTS) if (event !== 'SessionStart') expect(hook(event, env, undefined, syncReport)).toMatchObject(clean);
   expect(readdirSync(join(archive, NAMES.queueDir))).toHaveLength(HOOK_EVENTS.length);

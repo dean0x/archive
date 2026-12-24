@@ -361,12 +361,12 @@ function discardCreated(path: string, created: FileIdentity): void {
 }
 
 /**
- * Create a new file with exclusive, no-follow creation and give it exactly `mode`. The bytes and the file are
- * synced before the call returns. An existing path is `CONCURRENT_CHANGE` and is never adopted. After a failed
- * write the file stays with `keep`; with `discard` it goes, if the path still names the file that this call made.
+ * Create a new file with exclusive, no-follow creation and give it exactly `mode`. With `sync`, sync the file
+ * before the call returns. An existing path is `CONCURRENT_CHANGE` and is never adopted. After a failed write,
+ * keep the file with `keep`. With `discard`, remove it if the path still names the file that this call made.
  */
 export function createUserFile(
-  path: string, bytes: Uint8Array, mode: number, onFailure: 'keep' | 'discard',
+  path: string, bytes: Uint8Array, mode: number, onFailure: 'keep' | 'discard', durability: 'sync' | 'no-sync',
 ): Result<BigIntStats> {
   if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
   let fd: number;
@@ -381,7 +381,7 @@ export function createUserFile(
     created = fstatSync(fd, { bigint: true });
     fchmodSync(fd, mode);
     if (writeAll(fd, bytes)) {
-      fsyncSync(fd);
+      if (durability === 'sync') fsyncSync(fd);
       const stat = fstatSync(fd, { bigint: true });
       outcome = isUserStat(stat, currentUid(), 'file') ? ok(stat) : err('UNTRUSTED_FILE');
     }

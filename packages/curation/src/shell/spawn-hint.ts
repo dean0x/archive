@@ -101,7 +101,8 @@ function publish(
   const tempGuard = deps.archive.guardPath(p, tempRel, 'write');
   if (!tempGuard.ok) return tempGuard;
   const temp = storePath(p, tempRel);
-  const made = createUserFile(temp, bytes, FILE_MODE, 'discard');
+  // A lost hint can allow one more start. The hook does not wait for a disk sync.
+  const made = createUserFile(temp, bytes, FILE_MODE, 'discard', 'no-sync');
   if (!made.ok) return made;
   if (!isPrivateStat(made.value, process.getuid?.() ?? -1, 'file')) {
     removeUserFile(temp, made.value);

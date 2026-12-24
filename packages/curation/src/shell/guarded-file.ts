@@ -78,7 +78,7 @@ function replaceOnce(p: ProjectRef, name: string, bytes: Uint8Array, deps: FileD
   const tempGuard = deps.archive.guardPath(p, tempRel, 'write');
   if (!tempGuard.ok) return tempGuard;
   const temp = storePath(p, tempRel);
-  const made = createUserFile(temp, bytes, FILE_MODE, 'discard');
+  const made = createUserFile(temp, bytes, FILE_MODE, 'discard', 'sync');
   if (!made.ok) return made;
   if (!isPrivateStat(made.value, process.getuid?.() ?? -1, 'file')) {
     removeUserFile(temp, made.value);

@@ -142,7 +142,7 @@ function writeConfig(
   const target = join(dir, DEVFLOW_CONFIG_FILE);
   const temp = join(dir, `${DEVFLOW_CONFIG_FILE}.${(env.nameSuffix ?? randomSuffix)()}.tmp`);
   const mode = current === undefined ? CREATED_MODE : Number(current.stat.mode & 0o777n);
-  const made = createUserFile(temp, bytes, mode, 'discard');
+  const made = createUserFile(temp, bytes, mode, 'discard', 'sync');
   if (!made.ok) return { reason: refusalOf(made.error.code) };
   const placed = replaceUserFile(temp, made.value, target, current?.stat);
   if (!placed.ok) {

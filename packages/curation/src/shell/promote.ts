@@ -255,7 +255,7 @@ function finishPromotion(
     const { plan, names } = examined.value;
     if (names.length === 0) {
       const created = createUserFile(
-        join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir, row.slug, SKILL_FILE), plan.bytes, FILE_MODE, 'keep',
+        join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir, row.slug, SKILL_FILE), plan.bytes, FILE_MODE, 'keep', 'sync',
       );
       if (!created.ok) return created.error.code === 'CONCURRENT_CHANGE' ? conflict('foreign') : created;
     }
