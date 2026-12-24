@@ -5,7 +5,7 @@ import { HOOK_EVENTS, NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
 import { expect, it } from 'vitest';
 import { initializedRoot, PROJECT_ID, unwrap } from '../../../tests/helpers/archive-project.js';
-import { stallFsync } from '../../../tests/helpers/built-bin.js';
+import { slowFsyncSync, stallFsync } from '../../../tests/helpers/built-bin.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { HINT_FILE, INDEX_FILE, encodeHint } from '../../curation/src/core/hook-files.js';
@@ -90,14 +90,17 @@ function setupWithNote() {
   return { ...project, curation };
 }
 
-it('gives a new session its text, its mark and its queue item when no fsync of the hook ends', () => {
+it.each([
+  ['the log is fast', [stallFsync]],
+  ['each log line is slow too', [stallFsync, slowFsyncSync]],
+])('gives a new session its text, its mark and its queue item when no fsync of the hook ends and %s', (_log, preloads) => {
   const { archive, env, curation } = setupWithNote();
   // The live pid and the fresh hint keep both workers out of this test.
   const pid = JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() });
   writeFileSync(join(archive, NAMES.workerPid), pid, { mode: 0o600 });
   writeFileSync(join(curation, HINT_FILE), unwrap(encodeHint({ startedMs: Date.now(), cursor: 0 })), { mode: 0o600 });
 
-  const start = hook('SessionStart', env, 'startup', ['--import', stallFsync]);
+  const start = hook('SessionStart', env, 'startup', preloads.flatMap(url => ['--import', url]));
   expect(start).toMatchObject({ ...clean, stdout: expect.stringContaining('recall search') });
   expect(start).toMatchObject({ stdout: expect.stringContaining('Keep the notes in view.') });
   expect(readFileSync(join(archive, NAMES.marksDir, PROJECT_ID), 'utf8')).toBe(`${'a'.repeat(32)}\n`);

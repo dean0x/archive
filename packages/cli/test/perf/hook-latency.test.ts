@@ -193,7 +193,7 @@ function startOutput(entry: string): string {
 
 /**
  * What a start left out of its output. A hook that spends its budget in a stalled write must still give both parts and
- * logs `INTERNAL`. Notes that are absent without that line mean that curation passed its own deadline before the load.
+ * logs `INTERNAL`.
  */
 function outputState(stdout: string, overran: boolean, elapsed: number, store: string): string {
   return `recall line=${stdout.includes('recall search')} notes=${INDEX_LINES.every(line => stdout.includes(line))} ` +

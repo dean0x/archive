@@ -11,6 +11,9 @@ export const builtBin = fileURLToPath(new URL('../../packages/cli/dist/bin.js', 
 /** The preload that stalls every asynchronous `fsync` of a hook. */
 export const stallFsync = new URL('./stall-fsync.mjs', import.meta.url).href;
 
+/** The preload that makes every `fsyncSync` of a hook slow, such as the one of an error log line. */
+export const slowFsyncSync = new URL('./slow-fsync-sync.mjs', import.meta.url).href;
+
 const WAIT_STEP_MS = 50;
 
 /** Run one hook the way Claude Code does, with SQLite off: the hook path must never need it. */

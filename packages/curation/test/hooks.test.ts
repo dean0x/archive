@@ -604,13 +604,13 @@ describe('the deadline of one hook', () => {
   });
 
   // TP-156
-  it('TP-156 does the whole work when the record read leaves time, and stops all optional work when it uses all of it', () => {
+  it('TP-156 does the whole work when the record read leaves time, and only loads the notes when it uses all of it', () => {
     const inTime = timed({ readAnchorSibling: CURATION_HOOK_BUDGET_MS - 1 });
     expect(inTime.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
     expect(inTime.launches).toHaveLength(1);
 
     const late = timed({ readAnchorSibling: CURATION_HOOK_BUDGET_MS });
-    expect(late.call('SessionStart', { source: 'startup' })).toEqual(ok({}));
+    expect(late.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
     expect(late.launches).toEqual([]);
     expect(existsSync(hintPath(late))).toBe(false);
   });
@@ -619,7 +619,7 @@ describe('the deadline of one hook', () => {
   it('TP-156 takes the smaller of 60 ms and the budget of the caller', () => {
     const rig = timed({ readAnchorSibling: 25 });
 
-    expect(rig.call('SessionStart', { source: 'startup', budgetMs: 20 })).toEqual(ok({}));
+    expect(rig.call('SessionStart', { source: 'startup', budgetMs: 20 })).toEqual(ok({ additionalContext: LOADED_TEXT }));
     expect(rig.launches).toEqual([]);
 
     expect(rig.call('SessionStart', { source: 'startup', budgetMs: 30 })).toEqual(ok({ additionalContext: LOADED_TEXT }));

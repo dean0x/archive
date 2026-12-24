@@ -19,7 +19,7 @@ import { claimStart, forgetPending, readHint } from './spawn-hint.js';
 // against `project_id` (contract 2.4). The handler runs no project check of its own and reads nothing under `.claude/`.
 // The detached worker runs all four checks of 2.4.
 
-/** All the curation work of one hook shares one deadline of at most this many milliseconds. */
+/** The worker start of one hook has one deadline of at most this many milliseconds. The clock starts with the handler. */
 export const CURATION_HOOK_BUDGET_MS = 60;
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -93,7 +93,7 @@ function workerEnv(source: HookEnv, root: string): Readonly<Record<string, strin
   return Object.freeze(env);
 }
 
-/** The time that is left of the one deadline. Every step asks before it starts, and no step waits. */
+/** The time that is left of the one deadline. Every step of a worker start asks before it starts, and no step waits. */
 type Remaining = () => number;
 
 function deadlineOf(budgetMs: number, clock: () => number): Remaining | undefined {
@@ -158,13 +158,14 @@ function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs:
   if (remaining === undefined) return nothing();
   const { archive } = deps;
   // A project that never installed curation has no record: the hook ends here, before any other read.
-  if (!archive.readAnchorSibling(p, INSTALL_RECORD_NAME).ok || remaining() <= 0) return nothing();
+  if (!archive.readAnchorSibling(p, INSTALL_RECORD_NAME).ok) return nothing();
   const trusted: Trusted = { p, archive };
   // A project with no curation folder has no store, no index and nothing to start.
   const present = curationFolderExists(trusted.p, archive);
   if (!present.ok) return present;
   if (!present.value) return nothing();
-  const loaded = remaining() > 0 ? load(event, payload, trusted, deps.entry) : ok(undefined);
+  // The load is a small bounded read, so a slow step before it never costs a session its notes.
+  const loaded = load(event, payload, trusted, deps.entry);
   const started = !readOnly && remaining() > 0 ? trigger(event, trusted, deps, env, remaining) : ok(undefined);
   if (!loaded.ok) return loaded;
   if (loaded.value !== undefined) return ok({ additionalContext: loaded.value });

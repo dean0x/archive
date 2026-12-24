@@ -117,8 +117,9 @@ export function runHook(event: string | undefined, input: Result<string>): Promi
     resolveProject: (dir, payload) => resolveHookProject(dir, payload, process.env[NAMES.claudeConfigDirEnv]),
     logError: logHookError,
   });
-  const count = registry.reduce((sum, entry) => sum + entry.handlers.length, 0);
-  // Allow one extra budget for logs and dispatch. A stalled hook must still exit zero.
-  const watchdog = setTimeout(() => process.exit(0), (count + 1) * HANDLER_BUDGET_MS).unref();
+  const handlerCount = registry.reduce((sum, entry) => sum + entry.handlers.length, 0);
+  // The write of the session mark is one more step. Allow one extra budget for logs and dispatch.
+  // A stalled hook must still exit zero.
+  const watchdog = setTimeout(() => process.exit(0), (1 + handlerCount + 1) * HANDLER_BUDGET_MS).unref();
   return output.finally(() => clearTimeout(watchdog));
 }

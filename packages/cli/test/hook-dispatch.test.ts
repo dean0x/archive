@@ -102,7 +102,7 @@ it('lets the watchdog exit zero after archive runs and curation hangs', async ()
 }, 4 * SPAWN_KILL_MS);
 
 it('lets the budget timer end a capture write that never finishes, and exits zero with a fixed log line', async () => {
-  // The elapsed time is a hang limit. The handler budget is 100 ms and the watchdog stops the process at 200 ms.
+  // The elapsed time is a hang limit. The handler budget is 100 ms, and the watchdog waits longer than all the steps.
   const budgetMs = 2_000;
   const elapsed = await bestOf(budgetMs, () => {
     const root = initializedRoot(true);
