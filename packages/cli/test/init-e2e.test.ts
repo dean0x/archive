@@ -275,6 +275,34 @@ it('prints the report of the doctor with the hook entries of this bin all presen
   expect(text).not.toContain(root);
 });
 
+const UNUSED_NOTE = 'An older store in .archive/ is not in use. Its sessions stay on disk.';
+const PARTIAL_PURGE = 'Uninstalled and removed the active store. The older store in .archive/ stays on disk.';
+
+it.each(['older', 'same id', 'foreign'])('reports what stays after a purge (store: %s)', kind => {
+  const root = fresh(false);
+  const legacy = dataPath(root);
+  mkdirSync(legacy, { mode: 0o700 });
+  const record = join(legacy, NAMES.project);
+  writeFileSync(record, kind === 'older' ? projectBytes() : '{"tool":"other"}', { mode: 0o600 });
+  runGit(root, ['init']);
+  const init = cli(root, 'init');
+  if (kind === 'same id') writeFileSync(record, readFileSync(commonStore(root, NAMES.project)));
+  const before = snapshot(legacy);
+  const repeated = cli(root, 'init');
+  const doctor = cli(root, 'doctor');
+  const plain = cli(root, 'uninstall');
+  const purge = cli(root, 'uninstall', '--purge');
+  const note = kind === 'foreign' ? '' : `${UNUSED_NOTE}\n`;
+  expect.soft(init).toMatchObject({ kind: 'clean', stdout: `initialized\n${kind === 'older' ? note : ''}`, stderr: '' });
+  expect.soft(repeated).toMatchObject({ kind: 'clean', stdout: `already initialized\n${note}`, stderr: '' });
+  expect(doctor).toMatchObject({ kind: 'clean', stderr: '' });
+  expect.soft(doctor.stdout.split('\n').filter(line => line === UNUSED_NOTE)).toEqual(note === '' ? [] : [UNUSED_NOTE]);
+  expect(plain).toMatchObject({ kind: 'clean', stdout: 'uninstalled\n', stderr: '' });
+  expect.soft(purge).toMatchObject({ kind: 'clean', stdout: `${note === '' ? 'uninstalled and purged' : PARTIAL_PURGE}\n`, stderr: '' });
+  expect(existsSync(commonStore(root))).toBe(false);
+  expect(snapshot(legacy)).toEqual(before);
+}, 40_000);
+
 const LEGACY_NOTE = 'This store is in the project folder. To get the new place: archive uninstall --purge, then archive init. This deletes the stored sessions.';
 
 it.each([true, false])('prints the legacy store note only for Git (Git: %s)', git => {

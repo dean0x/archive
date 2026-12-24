@@ -106,11 +106,14 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
       modeChanged = true;
     }
     const after = lifecycle.installFingerprint(plan.value.root);
-    return after.ok ? ok(!modelChanged && after.value === before.value) : after;
+    if (!after.ok) return after;
+    return ok({ unchanged: !modelChanged && after.value === before.value, storeNote: lifecycle.unusedLegacyStoreNote(project.value) });
   });
   if (managedRefusal) return managedInitRefusal();
   if (!done.ok) return managed || standAlone ? waitFailure(done.error.code) : failure(done.error.code);
-  return success(done.value ? 'already initialized' : 'initialized',
+  const { unchanged, storeNote } = done.value;
+  return success(unchanged ? 'already initialized' : 'initialized',
+    ...(storeNote === undefined ? [] : [storeNote]),
     ...(modeChanged ? [`From now on ${STAND_ALONE_SCOPE}`] : []),
     ...(foreignEntry ? [MCP_FOREIGN] : []));
 }

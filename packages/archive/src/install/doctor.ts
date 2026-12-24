@@ -13,7 +13,7 @@ import { listPrivateDir, listSourceDir, statPath } from '../fsx.js';
 import { archivePath, guardPath, readProjectRecord, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
 import { lockState } from '../lock.js';
-import { recheckProject } from '../project.js';
+import { recheckProject, unusedLegacyStoreNote } from '../project.js';
 import { readState } from '../store/state.js';
 import { readSource } from '../store/sources.js';
 import { probeFts5 } from './fts5.js';
@@ -65,7 +65,7 @@ export interface DoctorReport {
   readonly installLockFile: string | null;
   /** Names under `archive/` in the store that fail the guards. */
   readonly untrusted: readonly string[];
-  readonly storeNote?: typeof LEGACY_STORE_NOTE;
+  readonly storeNote?: typeof LEGACY_STORE_NOTE | NonNullable<ReturnType<typeof unusedLegacyStoreNote>>;
   /** The index file that the user must remove, when one fails the guards. */
   readonly indexToRemove: string | null;
   readonly settings: {
@@ -339,13 +339,14 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const pid = workerPidState(p);
   const stateStat = statPath(storePath(p, archivePath(NAMES.state)));
   const installFile = active.value.commonDir === null ? statPath(join(p.root, NAMES.nonGitInstallLock)) : undefined;
+  const storeNote = active.value.commonDir !== null && dirname(p.storeDir) === p.root ? LEGACY_STORE_NOTE : unusedLegacyStoreNote(p);
   return ok({
     setup: reportSetup(p, node, entry, env[NAMES.consentFileEnv] !== undefined),
     fts5: (options.probe ?? probeFts5)(node).ok ? 'ok' : 'FTS5_MISSING',
     lock: lock.ok ? lock.value : null,
     installLockFile: installFile?.ok && installFile.value !== undefined ? NAMES.nonGitInstallLock : null,
     untrusted: folder.untrusted,
-    ...(active.value.commonDir !== null && dirname(p.storeDir) === p.root ? { storeNote: LEGACY_STORE_NOTE } : {}),
+    ...(storeNote === undefined ? {} : { storeNote }),
     indexToRemove: folder.indexToRemove,
     settings: reportSettings(settingsFiles(p, env), env),
     hooks: reportHooks(p, node, entry),

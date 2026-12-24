@@ -104,5 +104,9 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
     });
   });
   if (!done.ok) return failure(done.error.code);
-  return success(options.purge ? 'uninstalled and purged' : 'uninstalled', ...(recallNote === undefined ? [] : [recallNote]));
+  const notes = recallNote === undefined ? [] : [recallNote];
+  if (!options.purge) return success('uninstalled', ...notes);
+  const summary = lifecycle.unusedLegacyStoreNote(p) === undefined ? 'uninstalled and purged'
+    : `Uninstalled and removed the active store. The older store in ${NAMES.dataDir}/ stays on disk.`;
+  return success(summary, ...notes);
 }

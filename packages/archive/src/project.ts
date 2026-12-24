@@ -54,6 +54,12 @@ function selectGitStore(root: string, commonDir: string): Result<string> {
   return ok(storeDir);
 }
 
+/** Report a valid legacy store that the Git project did not select. Read it without any change. */
+export function unusedLegacyStoreNote(p: Pick<ProjectRef, 'root' | 'storeDir'>) {
+  if (p.storeDir !== join(p.root, NAMES.gitDir, NAMES.gitStoreDir) || !readProjectRecord({ root: p.root }).ok) return undefined;
+  return `An older store in ${NAMES.dataDir}/ is not in use. Its sessions stay on disk.` as const;
+}
+
 function resolved(root: string, commonDir: string | null): Result<ProjectLocation> {
   const storeDir = commonDir === null ? ok(storePath({ root }, NAMES.dataDir)) : selectGitStore(root, commonDir);
   if (!storeDir.ok) return storeDir;

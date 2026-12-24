@@ -27,7 +27,7 @@ Run `archive --help` to see the commands. Run `archive <command> --help` to see 
 
 Open a terminal in the project folder that you want to archive. Run `archive init`.
 
-`init` puts a new store in `archive-store/` in the Git common folder. All linked worktrees share this store. Delete the clone and you delete its store. A second clone has its own store. A folder without Git uses `.archive/` in the project folder. An existing archive store in `.archive/` stays there. Submodules, separate Git folders and bare repositories are not supported.
+`init` puts a new store in `archive-store/` in the Git common folder. All linked worktrees share this store. Delete the clone and you delete its store. A second clone has its own store. A folder without Git uses `.archive/` in the project folder. A Git project uses a store in `.archive/` only if the store matches its Git anchor and no common store exists. If the project uses the common store, `init` and `doctor` report a valid older store in `.archive/`. Its sessions stay on disk. Submodules, separate Git folders and bare repositories are not supported.
 
 `init` writes its hooks to `.claude/settings.local.json` in the main checkout. Linked worktrees use those hooks. If Git does not ignore the file, `init` adds a rule to `info/exclude` in the Git common folder. If Git still does not ignore the file, `init` stops before it writes the store or settings.
 

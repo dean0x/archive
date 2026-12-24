@@ -14,7 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- A new Git store uses `archive-store/` in the Git common folder. All linked worktrees share it. An existing project store in `.archive/` stays in use.
+- A new Git store uses `archive-store/` in the Git common folder. All linked worktrees share it. A Git project uses an existing `.archive/` store only if it matches the Git anchor and no common store exists. `init` and `doctor` report a valid older store that stays in `.archive/` but is not in use. `uninstall --purge` also reports that it keeps that store.
 - `init` leaves Claude Code's own memory as it is. `uninstall` restores the values that an earlier install saved.
 - `init --stand-alone` ends managed mode. It works only in a terminal. From then on the archive stores all sessions of the project, also earlier ones that Claude Code still keeps, and also those from a time when storage was off.
 - Managed stores record `managed: true` in `project.json`. Version 0.1.x sees a managed archive as not active. Use 0.2.0 or later.
