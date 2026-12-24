@@ -247,7 +247,9 @@ it('removes the data folder and the anchor on uninstall --purge, and a later ini
   const root = fresh(true);
   cli(root, 'init');
   const first = JSON.parse(readFileSync(dataPath(root, NAMES.project), 'utf8')) as { project_id: string };
-  expect(cli(root, 'uninstall', '--purge')).toMatchObject({ kind: 'clean', stdout: 'uninstalled and purged\n' });
+  expect(cli(root, 'uninstall', '--purge')).toMatchObject({
+    kind: 'clean', stdout: `Remove the store ${commonStore(root)}\nuninstalled and purged\n`,
+  });
   expect(existsSync(dataPath(root))).toBe(false);
   expect(existsSync(join(root, NAMES.gitDir, NAMES.anchor))).toBe(false);
   expect(readdirSync(root).filter(name => name.startsWith(NAMES.dataTempPrefix))).toEqual([]);
@@ -341,7 +343,7 @@ it.each(['older', 'same id', 'foreign'])('reports what stays after a purge (stor
   expect(doctor).toMatchObject({ kind: 'clean', stderr: '' });
   expect.soft(doctor.stdout.split('\n').filter(line => line === UNUSED_NOTE)).toEqual(note === '' ? [] : [UNUSED_NOTE]);
   expect(plain).toMatchObject({ kind: 'clean', stdout: 'uninstalled\n', stderr: '' });
-  expect.soft(purge).toMatchObject({ kind: 'clean', stdout: `${note === '' ? 'uninstalled and purged' : PARTIAL_PURGE}\n`, stderr: '' });
+  expect.soft(purge).toMatchObject({ kind: 'clean', stdout: `Remove the store ${commonStore(root)}\n${note === '' ? 'uninstalled and purged' : PARTIAL_PURGE}\n`, stderr: '' });
   expect(existsSync(commonStore(root))).toBe(false);
   expect(snapshot(legacy)).toEqual(before);
 }, 40_000);
@@ -384,7 +386,9 @@ it.each([false, true])('uses the common store for the full CLI lifecycle (linked
   expect(cli(cwd, 'uninstall')).toMatchObject({ kind: 'clean', stdout: 'uninstalled\n' });
   expect(existsSync(join(p.storeDir, NAMES.project))).toBe(true);
   expect(readSettings(root)['hooks']).toBeUndefined();
-  expect(cli(cwd, 'uninstall', '--purge')).toMatchObject({ kind: 'clean', stdout: 'uninstalled and purged\n' });
+  expect(cli(cwd, 'uninstall', '--purge')).toMatchObject({
+    kind: 'clean', stdout: `Remove the store ${p.storeDir}\nuninstalled and purged\n`,
+  });
   expect(existsSync(p.storeDir)).toBe(false);
   expect(existsSync(join(root, NAMES.gitDir, NAMES.anchor))).toBe(false);
   expect(existsSync(join(cwd, NAMES.dataDir))).toBe(false);

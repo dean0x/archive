@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject } from '@internal/archive';
@@ -62,6 +62,20 @@ it('calls the purge step of every participant first, while project.json still ex
   ]);
   expect(existsSync(storeDir)).toBe(false);
   expect(existsSync(join(root, NAMES.gitDir, NAMES.anchor))).toBe(false);
+});
+
+it.each([false, true])('names the full path of the store before it removes it (older store in use: %s)', async older => {
+  const { root, context, storeDir } = await initialized(true);
+  const legacy = join(root, NAMES.dataDir);
+  // The common store is gone. The store in the project folder has the id of the Git anchor, so it becomes the active one.
+  if (older) renameSync(storeDir, legacy);
+  const active = older ? legacy : storeDir;
+  expect(unwrap(checkActiveProject(root)).storeDir).toBe(active);
+  const seen: { readonly line: string; readonly present: boolean }[] = [];
+  const progress = (line: string) => { seen.push({ line, present: existsSync(join(active, NAMES.project)) }); };
+  expect(await runUninstall({ ...context, progress }, { purge: true })).toMatchObject({ exitCode: 0 });
+  expect(seen).toEqual([{ line: `Remove the store ${active}`, present: true }]);
+  expect(existsSync(active)).toBe(false);
 });
 
 it('goes on to the next participant after the archive step returns ok, in a project with no Git', async () => {

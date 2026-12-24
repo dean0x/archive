@@ -93,7 +93,7 @@ function uninstallWithoutStore(context: CommandContext, purge: boolean, code: Er
  * process would write. It stops with an error, and changes nothing, when it cannot tell which hook entries it owns.
  * With `--purge` it first checks that the
  * purge accepts the project folder and the git folder, and changes nothing when it refuses. Then it holds `maint.db`
- * and the main lock, asks every purge participant to remove its data while `project.json` still exists, and only then
+ * and the main lock, prints the full path of the store, asks every purge participant to remove its data while `project.json` still exists, and only then
  * undoes the modules and removes the data folder. A participant that fails stops the run with its code, and nothing
  * in the data folder or the settings has changed. With a missing store, it removes only entries it can identify.
  * With `--purge` it also finishes a purge that stopped after the data folder moved.
@@ -132,6 +132,8 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
     const allowed = lifecycle.checkPurgeAllowed(p);
     if (!allowed.ok) return allowed;
     return lifecycle.withPurgeLocks(p, () => {
+      // The active store can be the older one in the project folder. Name the exact folder before any data goes.
+      context.progress?.(`Remove the store ${p.storeDir}`);
       const purged = purgeParticipants(p, context);
       if (!purged.ok) return purged;
       const modules = uninstallModules(p, context, hooks.value);

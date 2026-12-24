@@ -173,7 +173,7 @@ it('runs init, the hook, curation status and uninstall --purge through the bin, 
   expect(status.stdout).toContain('review due: no\n');
 
   const purge = run(root, ['uninstall', '--purge']);
-  expect(purge).toMatchObject({ kind: 'clean', status: 0, stdout: 'uninstalled and purged\n', stderr: '' });
+  expect(purge).toMatchObject({ kind: 'clean', status: 0, stdout: `Remove the store ${dataPath(root)}\nuninstalled and purged\n`, stderr: '' });
   expect(existsSync(curationPath(root))).toBe(false);
   expect(existsSync(dataPath(root))).toBe(false);
   expect(curationRecords(root)).toEqual([]);
@@ -210,7 +210,7 @@ it('gives the index file to a session start with the source startup and gives no
   expect(contextOf(resumed.stdout)).not.toContain(CONTEXT_FRAME);
 
   expect(await waitFor(() => archiveIdle(root)) || archiveLeftovers(root)).toBe(true);
-  expect(run(root, ['uninstall', '--purge'])).toMatchObject({ kind: 'clean', status: 0, stdout: 'uninstalled and purged\n', stderr: '' });
+  expect(run(root, ['uninstall', '--purge'])).toMatchObject({ kind: 'clean', status: 0, stdout: `Remove the store ${dataPath(root)}\nuninstalled and purged\n`, stderr: '' });
 }, 80_000);
 
 // TP-115

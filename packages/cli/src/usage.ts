@@ -64,7 +64,7 @@ const COMMAND_HELP = Object.freeze({
     'Remove the hook entries. Restore memory settings only for an older install. Keep the store.',
     '',
     'Options:',
-    '  --purge       Also remove the store.',
+    '  --purge       Also remove the store. Print its full path first. It does not ask.',
   ]),
   recall: commandHelp([
     'recall search <term>... [--limit N] [--since DATE] [--until DATE] [--kind KIND]...',
