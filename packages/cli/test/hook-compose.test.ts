@@ -135,9 +135,41 @@ it('keeps prior context after a handler exceeds its budget', async () => {
     const hanging = (() => new Promise(() => undefined)) as unknown as HookHandler;
     const deps = setup(() => ok({ additionalContext: 'first' }), hanging);
     const output = dispatchHook('SessionStart', input, project.root, deps);
-    await vi.advanceTimersByTimeAsync(HANDLER_BUDGET_MS);
+    // This handler also hangs when the hook asks for its text only. That question ends one timer step after the budget.
+    await vi.advanceTimersByTimeAsync(HANDLER_BUDGET_MS + 1);
     expect(await output).toContain('first');
     expect(deps.logError).toHaveBeenCalledWith(project, { code: 'INTERNAL', sessionId: payload.session_id }, NAMES.curationDir);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('asks a start handler that spent its budget for its text only, once and without its work', async () => {
+  vi.useFakeTimers();
+  try {
+    const stalled = vi.fn<HookHandler>((_event, _data, _project, _budget, policy) =>
+      policy === 'read-only' ? ok({ additionalContext: 'text' }) : new Promise<never>(() => undefined));
+    const deps = setup(stalled, () => ok({ additionalContext: 'second' }));
+    const output = dispatchHook('SessionStart', input, project.root, deps);
+    await vi.advanceTimersByTimeAsync(HANDLER_BUDGET_MS);
+    expect(await output).toContain('text\\nsecond');
+    expect(stalled.mock.calls.map(call => call[4])).toEqual([undefined, 'read-only']);
+    expect(deps.logError.mock.calls).toEqual([[project, { code: 'INTERNAL', sessionId: payload.session_id }, NAMES.archiveDir]]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('does not ask again for the text of any other event', async () => {
+  vi.useFakeTimers();
+  try {
+    const stalled = vi.fn<HookHandler>(() => new Promise<never>(() => undefined));
+    const deps = setup(stalled, () => ok({}));
+    const stop = ok(JSON.stringify({ hook_event_name: 'Stop', session_id: payload.session_id }));
+    const output = dispatchHook('Stop', stop, project.root, deps);
+    await vi.advanceTimersByTimeAsync(HANDLER_BUDGET_MS);
+    expect(await output).toBeUndefined();
+    expect(stalled).toHaveBeenCalledTimes(1);
   } finally {
     vi.useRealTimers();
   }

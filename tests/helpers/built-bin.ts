@@ -26,11 +26,14 @@ export function runBuiltHook(root: string, event: HookEvent, sessionId: string, 
 /** The error log of the archive in a project. */
 export const archiveErrorLog = (root: string): string => join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.errorLog);
 
-/** The lines of the archive error log with the code `INTERNAL`. The cli logs one when a handler spends its time budget. */
-export function internalLines(root: string): number {
-  if (!existsSync(archiveErrorLog(root))) return 0;
-  return readFileSync(archiveErrorLog(root), 'utf8').split('\n').filter(line => line.includes('"code":"INTERNAL"')).length;
+/** The lines of an error log with the code `INTERNAL`. The cli logs one when a handler spends its time budget. */
+export function internalLinesIn(log: string): number {
+  if (!existsSync(log)) return 0;
+  return readFileSync(log, 'utf8').split('\n').filter(line => line.includes('"code":"INTERNAL"')).length;
 }
+
+/** The `INTERNAL` lines of the archive error log in a project. */
+export const internalLines = (root: string): number => internalLinesIn(archiveErrorLog(root));
 
 /** The hooks that `runBuiltHookKept` runs after the first one. */
 export const MAX_HOOK_REPEATS = 3;

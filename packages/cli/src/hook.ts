@@ -23,20 +23,29 @@ function decode(input: Result<string>): Result<HookPayload> {
   return json.ok ? parseHookPayload(json.value) : json;
 }
 
-async function runHandler(
-  handler: HookHandler, event: HookEvent, payload: HookPayload, project: ProjectRef, readOnly: boolean,
-): Promise<Result<{ additionalContext?: string }>> {
+/** The answer of a step, or undefined when it has none at the limit. An answer that arrives first is kept, also a late one. */
+async function within<T>(limitMs: number, step: () => T | Promise<T>): Promise<T | undefined> {
   let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<Result<{ additionalContext?: string }>>(resolve => {
-    // Keep the event loop alive until the next handler can run, even for an idle promise.
-    timer = setTimeout(() => resolve(err('INTERNAL')), HANDLER_BUDGET_MS);
+  const timeout = new Promise<undefined>(resolve => {
+    // Keep the event loop alive until the next step can run, even for an idle promise.
+    timer = setTimeout(() => resolve(undefined), limitMs);
   });
   try {
-    // A handler that has no answer at the budget gets INTERNAL. An ok answer that arrives first is kept, also a late one.
-    const answer = readOnly
+    return await Promise.race([timeout, step()]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The answer of a handler, or undefined when it spends the limit. */
+async function runHandler(
+  handler: HookHandler, event: HookEvent, payload: HookPayload, project: ProjectRef, readOnly: boolean, limitMs = HANDLER_BUDGET_MS,
+): Promise<Result<{ additionalContext?: string }> | undefined> {
+  try {
+    const result = await within(limitMs, () => readOnly
       ? handler(event, payload, project, HANDLER_BUDGET_MS, 'read-only')
-      : handler(event, payload, project, HANDLER_BUDGET_MS);
-    const result = await Promise.race([timeout, answer]);
+      : handler(event, payload, project, HANDLER_BUDGET_MS));
+    if (result === undefined) return undefined;
     // Copy only known fields inside the handler boundary. A bad result cannot stop the next handler.
     if (!result.ok) {
       const code = result.error.code;
@@ -47,8 +56,6 @@ async function runHandler(
     return typeof additionalContext === 'string' ? ok({ additionalContext }) : err('INTERNAL');
   } catch {
     return err('INTERNAL');
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -78,18 +85,26 @@ export async function dispatchHook(
   let readOnly = false;
   if (consent !== undefined) {
     const newSession = event === 'SessionStart' && (data.source === 'startup' || data.source === 'clear');
-    const marked = newSession
-      ? await writeConsentMark(project.value, data.session_id, consent.id)
-      : hasConsentMark(project.value, data.session_id, consent.id);
+    const written = newSession
+      ? await within(HANDLER_BUDGET_MS, () => writeConsentMark(project.value, data.session_id, consent.id))
+      : undefined;
+    if (newSession && written === undefined) report(deps, project.value, NAMES.archiveDir, 'INTERNAL', data.session_id);
+    // The mark has its name before its sync. So a write that spent the budget can have left a complete mark.
+    const marked = written ?? hasConsentMark(project.value, data.session_id, consent.id);
     if (!marked && event !== 'SessionStart') return undefined;
     readOnly = !marked;
   }
   const context: string[] = [];
   for (const { name, handlers } of deps.registry) {
     for (const handler of handlers) {
-      const result = await runHandler(handler, event, data, project.value, readOnly);
-      if (!result.ok) report(deps, project.value, name, result.error.code, data.session_id);
-      else if (result.value.additionalContext) context.push(result.value.additionalContext);
+      let result = await runHandler(handler, event, data, project.value, readOnly);
+      if (result === undefined) {
+        report(deps, project.value, name, 'INTERNAL', data.session_id);
+        // The text of a start does not need the stalled work. A read-only answer waits on nothing, so it gets no new budget.
+        if (event === 'SessionStart' && !readOnly) result = await runHandler(handler, event, data, project.value, true, 0);
+      }
+      if (result?.ok === false) report(deps, project.value, name, result.error.code, data.session_id);
+      else if (result?.value.additionalContext) context.push(result.value.additionalContext);
     }
   }
   if (context.length === 0) return undefined;

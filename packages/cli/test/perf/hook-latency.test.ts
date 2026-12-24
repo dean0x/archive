@@ -12,7 +12,7 @@ import { DEVFLOW_DIR } from '../../../curation/src/core/devflow-config.js';
 import { CONTEXT_FRAME } from '../../../curation/src/core/render.js';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
-import { MAX_HOOK_REPEATS, internalLines, runBuiltHookKept } from '../../../../tests/helpers/built-bin.js';
+import { MAX_HOOK_REPEATS, internalLines, internalLinesIn, runBuiltHookKept } from '../../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../../tests/helpers/capture-batch.js';
 import { installFakeClaude } from '../../../../tests/helpers/fake-claude.js';
 import { SPAWN_KILL_MS, spawnWithStdin } from '../../../../tests/helpers/spawn.js';
@@ -98,10 +98,11 @@ function storedEvents(p: ProjectRef): number {
 }
 
 const ERROR_LOG_SHOWN = 2_000;
+const errorLogOf = (store: string): string => join(store, NAMES.archiveDir, NAMES.errorLog);
 
 /** The state that a failed wait shows: the pid file, the queue and the end of the error log. */
 function busyState(store: string): string {
-  const errorLog = join(store, NAMES.archiveDir, NAMES.errorLog);
+  const errorLog = errorLogOf(store);
   const log = existsSync(errorLog) ? readFileSync(errorLog, 'utf8').slice(-ERROR_LOG_SHOWN) : '(none)';
   return `worker.pid=${existsSync(workerPid(store))} queued=${queuedItems(store)} temps=${queuedTemps(store)} errors.log=${log}`;
 }
@@ -190,9 +191,18 @@ function startOutput(entry: string): string {
   return `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } })}\n`;
 }
 
+/**
+ * What a start left out of its output. A hook that spends its budget in a stalled write must still give both parts and
+ * logs `INTERNAL`. Notes that are absent without that line mean that curation passed its own deadline before the load.
+ */
+function outputState(stdout: string, overran: boolean, elapsed: number, store: string): string {
+  return `recall line=${stdout.includes('recall search')} notes=${INDEX_LINES.every(line => stdout.includes(line))} ` +
+    `bytes=${stdout.length} budget spent=${overran} time=${elapsed.toFixed(1)} ms ${busyState(store)}`;
+}
+
 function verifyQueuedTurn(store: string, event: HookEvent, sessionId: string, agentId: string | null): void {
   const names = queueNames(store).filter(name => !name.startsWith(NAMES.queueTempPrefix));
-  expect(names).toHaveLength(1);
+  expect(names, busyState(store)).toHaveLength(1);
   const [name] = names;
   if (name === undefined) throw new Error('No queue item');
   const item = join(queueFolder(store), name);
@@ -211,6 +221,7 @@ it.each(HOOK_EVENTS)('measures managed %s only when the hook does its work', asy
   const source = event === 'Stop' || event === 'SessionEnd' ? writeSession(root, SESSION, turn(root, 1)) : undefined;
   const samples: number[] = [];
   let endedAt: string | null = null;
+  let overruns = 0;
 
   for (let run = 0; run <= WARM_RUNS; run += 1) {
     if (source === undefined) {
@@ -227,11 +238,15 @@ it.each(HOOK_EVENTS)('measures managed %s only when the hook does its work', asy
       hook_event_name: event, session_id: sessionId, agent_id: agentId,
       source: event === 'SessionStart' ? 'startup' : undefined,
     });
+    const logged = internalLinesIn(errorLogOf(store));
     const start = performance.now();
     const result = spawnWithStdin(process.execPath, [entry, 'hook', event], { input, cwd: root, env });
     const elapsed = performance.now() - start;
+    const overran = internalLinesIn(errorLogOf(store)) > logged;
+    if (overran) overruns += 1;
     expect(result).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
-    expect(result.kind === 'clean' && result.stdout === output, `${event} hook output`).toBe(true);
+    const stdout = result.kind === 'clean' ? result.stdout : '';
+    expect(stdout === output, `${event} hook output: ${outputState(stdout, overran, elapsed, store)}`).toBe(true);
     if (source === undefined) {
       verifyQueuedTurn(store, event, sessionId, agentId);
       if (event === 'SessionStart') expect(readFileSync(mark, 'utf8')).toBe(`${consentId}\n`);
@@ -249,7 +264,7 @@ it.each(HOOK_EVENTS)('measures managed %s only when the hook does its work', asy
   }
 
   const [cold = Number.POSITIVE_INFINITY, ...warm] = samples;
-  report(`managed ${event}`, cold, warm, MANAGED_P95_LIMIT_MS, 0, STRICT ? MANAGED_P50_TARGET_MS : undefined);
+  report(`managed ${event}`, cold, warm, MANAGED_P95_LIMIT_MS, overruns, STRICT ? MANAGED_P50_TARGET_MS : undefined);
   if (STRICT) expect.soft(rank(ordered(warm), 0.5), 'p50 latency').toBeLessThanOrEqual(MANAGED_P50_TARGET_MS);
   expect(p95(warm), 'p95 latency').toBeLessThanOrEqual(MANAGED_P95_LIMIT_MS);
 }, (WARM_RUNS + 1) * (SPAWN_KILL_MS + IDLE_LIMIT_MS) + SPAWN_KILL_MS);

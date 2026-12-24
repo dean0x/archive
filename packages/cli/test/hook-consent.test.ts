@@ -1,13 +1,14 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOOK_EVENTS, NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
 import { expect, it } from 'vitest';
-import { initializedRoot, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
+import { initializedRoot, PROJECT_ID, unwrap } from '../../../tests/helpers/archive-project.js';
+import { stallFsync } from '../../../tests/helpers/built-bin.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
-import { HINT_FILE, INDEX_FILE } from '../../curation/src/core/hook-files.js';
+import { HINT_FILE, INDEX_FILE, encodeHint } from '../../curation/src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../../curation/src/core/render.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
@@ -28,9 +29,9 @@ function setup(managed: boolean) {
   return { store, archive, marker, env };
 }
 
-function hook(event: HookEvent, env: NodeJS.ProcessEnv, source?: string) {
+function hook(event: HookEvent, env: NodeJS.ProcessEnv, source?: string, nodeArgs: readonly string[] = []) {
   const input = JSON.stringify({ hook_event_name: event, session_id: PROJECT_ID, source });
-  return spawnWithStdin(process.execPath, ['--no-experimental-sqlite', bin, 'hook', event], { input, env });
+  return spawnWithStdin(process.execPath, ['--no-experimental-sqlite', ...nodeArgs, bin, 'hook', event], { input, env });
 }
 
 it.each(HOOK_EVENTS)('queues no work on an unmarked managed %s', event => {
@@ -74,17 +75,40 @@ it.each([false, true])('stops hooks and workers with a bad project record (manag
   }
 });
 
-it('loads curation notes without a mark and does not queue or start either worker', () => {
-  const { archive, env, store } = setup(true);
-  const root = env[NAMES.claudeProjectDirEnv];
+/** A managed project with curation and one note in its index. */
+function setupWithNote() {
+  const project = setup(true);
+  const { env, store } = project;
   const init = spawnWithStdin(process.execPath, ['--disable-warning=ExperimentalWarning', bin, 'init'], {
-    input: '', cwd: root ?? '', env,
+    input: '', cwd: env[NAMES.claudeProjectDirEnv] ?? '', env,
   });
   expect(init).toMatchObject({ ...clean, stdout: 'initialized\n' });
   const curation = join(store, NAMES.curationDir);
   writeFileSync(join(curation, INDEX_FILE), JSON.stringify({
     v: 1, project: PROJECT_ID, generation: 1, revision: 0, text: `${CONTEXT_FRAME}lesson: Keep the notes in view.`,
   }), { mode: 0o600 });
+  return { ...project, curation };
+}
+
+it('gives a new session its text, its mark and its queue item when no fsync of the hook ends', () => {
+  const { archive, env, curation } = setupWithNote();
+  // The live pid and the fresh hint keep both workers out of this test.
+  const pid = JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() });
+  writeFileSync(join(archive, NAMES.workerPid), pid, { mode: 0o600 });
+  writeFileSync(join(curation, HINT_FILE), unwrap(encodeHint({ startedMs: Date.now(), cursor: 0 })), { mode: 0o600 });
+
+  const start = hook('SessionStart', env, 'startup', ['--import', stallFsync]);
+  expect(start).toMatchObject({ ...clean, stdout: expect.stringContaining('recall search') });
+  expect(start).toMatchObject({ stdout: expect.stringContaining('Keep the notes in view.') });
+  expect(readFileSync(join(archive, NAMES.marksDir, PROJECT_ID), 'utf8')).toBe(`${'a'.repeat(32)}\n`);
+  expect(readdirSync(join(archive, NAMES.queueDir))).toEqual([expect.stringMatching(/^\d+-.*\.json$/u)]);
+  // The mark and the item each spent one budget, so this run really had the stall.
+  const line = `${JSON.stringify({ code: 'INTERNAL', sessionId: PROJECT_ID })}\n`;
+  expect(readFileSync(join(archive, NAMES.errorLog), 'utf8')).toBe(line.repeat(2));
+});
+
+it('loads curation notes without a mark and does not queue or start either worker', () => {
+  const { archive, env, curation } = setupWithNote();
   expect(hook('SessionStart', env, 'compact')).toMatchObject({ ...clean, stdout: expect.stringContaining('Keep the notes in view.') });
   expect(existsSync(join(curation, HINT_FILE))).toBe(false);
   expect(existsSync(join(archive, NAMES.queueDir))).toBe(false);
