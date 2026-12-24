@@ -8,7 +8,7 @@ import type { RootCache } from '../capture/source-root.js';
 import { MAX_RUNNERS } from '../capture/worker.js';
 import { MAINTENANCE_HOLD_MS } from '../deadline.js';
 import { appendPrivate, atomicWrite, createPrivate, removePrivate, renamePrivate, stagingName } from '../fsx.js';
-import { PROJECT_PATH, guardPath } from '../guards.js';
+import { PROJECT_PATH, guardPath, storePath } from '../guards.js';
 import { prepareAndPublishAsync, rebuildIndex, runMaintenanceAsync, sampleGenerations } from '../index/generation.js';
 import type { GenerationStep, Sample } from '../index/generation.js';
 import type { MaintenanceHold } from '../index/rebuild.js';
@@ -17,7 +17,7 @@ import { withLock } from '../lock.js';
 import { BRANCH_CAP, CONTROL, CWD_CAP, TITLE_CHARS, capFor, parseSession, redactorOf } from '../parser/session.js';
 import type { Redact, SessionSource } from '../parser/session.js';
 import { findHeader, scanAllHeaders, writeHeader } from '../store/headers.js';
-import { readJsonRecord, scanEventsFrom, scanJsonl } from '../store/jsonl.js';
+import { readJsonRecord, scanEventsFile, scanEventsFrom, scanJsonl } from '../store/jsonl.js';
 import { FEEDBACK_PATH, pathsForHeader } from '../store/paths.js';
 import { removeMaintenanceTemps } from '../store/repair.js';
 import { raiseRecordGeneration, readState, writeState } from '../store/state.js';
@@ -45,7 +45,7 @@ export interface Ruleset {
 }
 
 /** The sources of a session as they are now. An error means that none exists, and the stored text stays the input. */
-export type SourceLocator = (sessionId: SessionId) => Result<readonly SessionSource[]>;
+export type SourceLocator = (sessionId: SessionId, canRead?: () => boolean) => Result<readonly SessionSource[]>;
 
 export interface RerunOptions {
   /** The rule set that the pass applies. The default is the current one. */
@@ -54,6 +54,8 @@ export interface RerunOptions {
   readonly makeRunner?: () => ThreadRunner;
   /** Where the uncut text is. Without it, the stored text is redacted again. */
   readonly sources?: SourceLocator;
+  /** Check the current consent or stand-alone mode before a source read. */
+  readonly sourceGuard?: { readonly managed: boolean; readonly current: () => boolean };
   /** The clock of the hold deadline. */
   readonly clock?: () => number;
   /** Called before each step. */
@@ -69,6 +71,8 @@ export interface RerunReport {
   readonly strings: boolean;
   /** The index generation that the pass published, or null if it needed none. */
   readonly generation: number | null;
+  /** Whether the run can still use source transcripts. */
+  readonly sourceMode: 'source' | 'stored';
 }
 
 /** The sources of a session from the environment of the caller: the Claude Code folder that its variables name. */
@@ -76,11 +80,11 @@ export function sourceLocator(p: ProjectRef, env: NodeJS.ProcessEnv): SourceLoca
   const root = sourceRoot(env);
   const cache: RootCache = new Map();
   let folders: Result<readonly string[]> | undefined;
-  return sessionId => {
+  return (sessionId, canRead) => {
     if (!root.ok) return root;
     folders ??= acceptedSourceFolders(p, root.value);
     if (!folders.ok) return folders;
-    const located = locateSession(p, root.value, folders.value, sessionId, cache);
+    const located = locateSession(p, root.value, folders.value, sessionId, cache, { canRead });
     return located.ok ? ok([located.value.main, ...located.value.subagents]) : located;
   };
 }
@@ -121,8 +125,13 @@ interface Context {
   readonly hold: MaintenanceHold;
   readonly ruleset: Ruleset;
   readonly runners: Runners;
-  readonly sources: SourceLocator | undefined;
+  sources: SourceLocator | undefined;
   readonly options: RerunOptions;
+}
+
+function sourcesFor(context: Context): SourceLocator | undefined {
+  if (context.sources !== undefined && context.options.sourceGuard?.current() === false) context.sources = undefined;
+  return context.sources;
 }
 
 const step = (context: Context, name: RerunStep): void => context.options.onStep?.(name);
@@ -137,12 +146,12 @@ function newTemp(p: ProjectRef, target: string): Result<string> {
   const temp = join(dirname(target), name.value);
   const guard = guardPath(p, temp, 'write');
   if (!guard.ok) return guard;
-  const created = createPrivate(join(p.root, temp), '');
+  const created = createPrivate(storePath(p, temp), '');
   return created.ok ? ok(temp) : created;
 }
 
 function discardTemp(p: ProjectRef, temp: string): void {
-  if (guardPath(p, temp, 'write').ok) removePrivate(join(p.root, temp));
+  if (guardPath(p, temp, 'write').ok) removePrivate(storePath(p, temp));
 }
 
 interface Page<T> {
@@ -199,7 +208,7 @@ async function rewriteLog<T>(p: ProjectRef, target: string, log: LogRewrite<T>):
       if (!line.ok) return abandon(line);
       text += line.value;
     }
-    const appended = appendPrivate(join(p.root, temp), text);
+    const appended = appendPrivate(storePath(p, temp), text);
     if (!appended.ok) return abandon(appended);
     offset = end;
     if (items.length < RERUN_PAGE) return ok(temp);
@@ -211,21 +220,33 @@ async function rewriteLog<T>(p: ProjectRef, target: string, log: LogRewrite<T>):
 /** The text of an event as the pass leaves it, with the flags that go with it. */
 type Fresh = Pick<RedactedText, 'text' | 'truncated' | 'redactions'>;
 
+interface Replayed {
+  readonly ts: string;
+  readonly fresh: Fresh;
+  readonly argsKey: string | undefined;
+}
+
+const replayKey = (uid: string, ts: string, managed: boolean): string => managed ? `${uid}\0${ts}` : uid;
+
 /**
  * Replay the sources of a session with the current rules (contract 7.3): the source has the uncut text. The result maps
  * each `source_uid` to its new text. A source that is gone, cannot be read, or is too large for the replay gives
- * none, and the stored text is the input then.
+ * none, and the stored text is the input then. It also gives none if consent ends before the last part is read.
  */
-async function replaySources(context: Context, sessionId: SessionId): Promise<ReadonlyMap<string, Fresh> | undefined> {
-  const located = context.sources?.(sessionId);
+async function replaySources(context: Context, sessionId: SessionId): Promise<ReadonlyMap<string, Replayed> | undefined> {
+  const canRead = () => sourcesFor(context) !== undefined;
+  const located = sourcesFor(context)?.(sessionId, canRead);
   if (located === undefined || !located.ok || located.value.length === 0) return undefined;
-  const fresh = new Map<string, Fresh>();
+  const replayed = new Map<string, Replayed>();
+  const managed = context.options.sourceGuard?.managed === true;
+  const splits = new Map<string, string>();
   let chars = 0;
   let offsets: SourceOffsets | undefined;
   for (let batch = 0; batch < MAX_REPLAY_BATCHES; batch += 1) {
+    splits.clear();
     const parsed = await parseSession({
       p: context.p, sessionId, sources: located.value, head: null, endedAt: null, runner: context.runners.next(),
-      replay: { offsets },
+      replay: { offsets, canRead, onCommandSplit: (uid, argsUid) => splits.set(uid, argsUid) },
     });
     if (!parsed.ok) return undefined;
     const { batch: parsedBatch, done } = parsed.value;
@@ -234,9 +255,12 @@ async function replaySources(context: Context, sessionId: SessionId): Promise<Re
       if (chars > MAX_REPLAY_CHARS) return undefined;
       // The parse gives the marker to a text that no thread tried, too. Such a text keeps its stored text, redacted again.
       if (event.text === REDACTION_DROP.text) continue;
-      fresh.set(event.source_uid, { text: event.text, truncated: event.truncated, redactions: event.redactions });
+      const { text, truncated, redactions, source_uid, ts } = event;
+      const argsUid = splits.get(source_uid);
+      const argsKey = argsUid === undefined ? undefined : replayKey(argsUid, ts, managed);
+      replayed.set(source_uid, { ts, fresh: { text, truncated, redactions }, argsKey });
     }
-    if (done) return fresh;
+    if (done) return replayed;
     // A batch that is not the last must move the offsets on, else the loop would not end.
     if (parsedBatch === undefined) return undefined;
     offsets = parsedBatch.source;
@@ -245,11 +269,10 @@ async function replaySources(context: Context, sessionId: SessionId): Promise<Re
 }
 
 /** One event with its text as the replay or the stored text, redacted again, gives it. Seq, time and links stay. */
-async function rewriteEvent(redact: Redact, event: ArchiveEvent, fresh: ReadonlyMap<string, Fresh> | undefined): Promise<Result<string>> {
+async function rewriteEvent(redact: Redact, event: ArchiveEvent, fresh: Fresh | undefined): Promise<Result<string>> {
   let next: Fresh;
-  const replayed = fresh?.get(event.source_uid);
-  if (replayed !== undefined) {
-    next = replayed;
+  if (fresh !== undefined) {
+    next = fresh;
   } else {
     const redacted = await redact(event.text, capFor(event.kind));
     if (!redacted.ok) return redacted;
@@ -267,13 +290,39 @@ interface Built {
   readonly target: string;
 }
 
+/** Find split args with no stored event. Keep only the keys of args that the replay moved. */
+function missingCommandArgs(
+  p: ProjectRef, target: string, replayed: ReadonlyMap<string, Replayed> | undefined, managed: boolean,
+): Result<ReadonlySet<string>> {
+  const missing = new Set<string>();
+  for (const { argsKey } of replayed?.values() ?? []) {
+    if (argsKey !== undefined) missing.add(argsKey);
+  }
+  if (missing.size === 0) return ok(missing);
+  const scanned = scanEventsFile(p, target, event => {
+    missing.delete(replayKey(event.source_uid, event.ts, managed));
+    return ok(missing.size > 0);
+  });
+  return scanned.ok || scanned.error.code === 'NOT_FOUND' ? ok(missing) : scanned;
+}
+
 /** The new events file of a session, in a temp file. A session with no events file has none. */
 async function buildEvents(context: Context, header: SessionHeader): Promise<Result<Built | undefined>> {
   const { p } = context;
   const paths = pathsForHeader(header);
   if (!paths.ok) return paths;
   const target = paths.value.events;
-  const fresh = await replaySources(context, header.session_id);
+  const replayed = await replaySources(context, header.session_id);
+  const managed = context.options.sourceGuard?.managed === true;
+  const missing = missingCommandArgs(p, target, replayed, managed);
+  if (!missing.ok) return missing;
+  const freshOf = (event: ArchiveEvent): Fresh | undefined => {
+    const found = replayed?.get(event.source_uid);
+    // In managed mode, an entry with another time is not the entry that the archive stored.
+    if (found === undefined || (managed && found.ts !== event.ts)) return undefined;
+    // The older parser stored the args in the original blocks. Keep their text if there is no separate args event.
+    return found.argsKey !== undefined && missing.value.has(found.argsKey) ? undefined : found.fresh;
+  };
   const redact = redactorOfPool(context.runners);
   let seq = 1;
   const temp = await rewriteLog<ArchiveEvent>(p, target, {
@@ -282,7 +331,7 @@ async function buildEvents(context: Context, header: SessionHeader): Promise<Res
       if (page.ok) seq += page.value.items.length;
       return page;
     },
-    line: event => rewriteEvent(redact, event, fresh),
+    line: event => rewriteEvent(redact, event, freshOf(event)),
   });
   if (!temp.ok) return temp;
   return ok(temp.value === undefined ? undefined : { temp: temp.value, target });
@@ -302,7 +351,7 @@ function publishEvents(context: Context, built: Built, sample: Sample): Result<v
       const guard = guardPath(p, path, 'write');
       if (!guard.ok) return guard;
     }
-    return renamePrivate(join(p.root, built.temp), join(p.root, built.target));
+    return renamePrivate(storePath(p, built.temp), storePath(p, built.target));
   });
 }
 
@@ -378,7 +427,7 @@ function publishFeedback(context: Context, built: Built, sample: Sample): Result
       const guard = guardPath(p, path, 'write');
       if (!guard.ok) return guard;
     }
-    return renamePrivate(join(p.root, built.temp), join(p.root, built.target));
+    return renamePrivate(storePath(p, built.temp), storePath(p, built.target));
   });
 }
 
@@ -410,7 +459,7 @@ async function rewriteRemote(context: Context): Promise<Result<void>> {
     if (current.value.project_id !== p.projectId) return err('NOT_ACTIVE');
     const writable = guardPath(p, PROJECT_PATH, 'write');
     if (!writable.ok) return writable;
-    return atomicWrite(join(p.root, PROJECT_PATH), `${JSON.stringify({ ...current.value, remote: redacted.value.text })}\n`);
+    return atomicWrite(storePath(p, PROJECT_PATH), `${JSON.stringify({ ...current.value, remote: redacted.value.text })}\n`);
   });
 }
 
@@ -478,7 +527,8 @@ async function run(context: Context): Promise<Result<RerunReport>> {
     const done = await rewriteStrings(context);
     if (!done.ok) return done;
   }
-  return ok({ sessions: todo.length, current: live.length - todo.length, strings, generation });
+  const sourceMode = sourcesFor(context) === undefined ? 'stored' : 'source';
+  return ok({ sessions: todo.length, current: live.length - todo.length, strings, generation, sourceMode });
 }
 
 function parseRuleset(input: Ruleset | undefined): Result<Ruleset> {

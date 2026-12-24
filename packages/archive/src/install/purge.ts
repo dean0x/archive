@@ -1,12 +1,12 @@
 import { renameSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectId, ProjectRef, Result } from '@internal/contract';
 import { inspectPrivate, removePrivate, statPath, syncDirectory } from '../fsx.js';
-import { checkCommonDirFile, readProjectFile } from '../guards.js';
+import { checkCommonDirFile, guardPath, readAnchorId, readProjectFile, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
 import { recheckProject, resolveInstallProject } from '../project.js';
-import { readAnchorId } from './preflight.js';
+import { installLockPath } from './install-lock.js';
 import { checkUntracked, listTempFolders, newTempPath } from './temp-folders.js';
 import { checkRemovalFolder, collectTree, removeTree } from './tree.js';
 
@@ -68,17 +68,18 @@ export function purgeData(p: ProjectRef, options: PurgeOptions = {}): Result<voi
   if (!location.ok) return location;
   const safe = checkRemovalFolders(location.value);
   if (!safe.ok) return safe;
-  const data = join(p.root, NAMES.dataDir);
+  const data = storePath(p, NAMES.dataDir);
   const tree = collectTree(data);
   if (!tree.ok) return tree;
-  const gone = newTempPath(p.root);
+  const parent = dirname(data);
+  const gone = newTempPath(parent);
   try {
     renameSync(data, gone);
   } catch {
     return err('IO_ERROR');
   }
   reached('renamed');
-  const synced = syncDirectory(p.root);
+  const synced = syncDirectory(parent);
   if (!synced.ok) return synced;
   reached('synced');
   const removed = removeTree(gone, join(gone, NAMES.project));
@@ -95,8 +96,8 @@ export function purgeData(p: ProjectRef, options: PurgeOptions = {}): Result<voi
  * anchor (no anchor, no match needed), or a tree with no file at all. A name that fits the shape is never proof. A
  * folder that is not ours stays and gives `false`. A folder that is ours but fails a check gives its code and stays.
  */
-function finishFolder(location: ProjectLocation, name: string, anchor: ProjectId | null): Result<boolean> {
-  const folder = join(location.root, name);
+function finishFolder(location: ProjectLocation, parent: string, name: string, anchor: ProjectId | null): Result<boolean> {
+  const folder = join(parent, name);
   const own = inspectPrivate(folder, 'directory');
   if (!own.ok || own.value === undefined) return ok(false);
   const tree = collectTree(folder);
@@ -106,11 +107,43 @@ function finishFolder(location: ProjectLocation, name: string, anchor: ProjectId
   } else if (!tree.ok || tree.value.files.length > 0) {
     return ok(false);
   }
-  const untracked = checkUntracked(location, name);
+  const untracked = checkUntracked(location, name, parent);
   if (!untracked.ok) return untracked;
   if (!tree.ok) return tree;
   const removed = removeTree(folder, join(folder, NAMES.project));
   return removed.ok ? ok(true) : removed;
+}
+
+function storeAbsent(location: ProjectLocation): Result<boolean> {
+  const safe = guardPath(location, NAMES.dataDir, 'read');
+  if (!safe.ok) return safe;
+  const data = statPath(storePath(location, NAMES.dataDir));
+  return data.ok ? ok(data.value === undefined) : data;
+}
+
+/** Find the old install lock and prove that the selected store does not exist. */
+export function findMissingInstall(cwd: string): Result<ProjectLocation | undefined> {
+  const located = resolveInstallProject(cwd);
+  if (!located.ok) return located;
+  const location = located.value;
+  const absent = storeAbsent(location);
+  if (!absent.ok) return absent;
+  if (!absent.value) return ok(undefined);
+  const anchor = readAnchorId(location);
+  if (!anchor.ok) return anchor;
+  const path = installLockPath(location.root);
+  if (!path.ok) return path;
+  const lock = inspectPrivate(path.value, 'file');
+  if (!lock.ok) return lock;
+  return ok(lock.value === undefined ? undefined : location);
+}
+
+function recoveryParents(location: ProjectLocation): Result<readonly string[]> {
+  const legacy = statPath(storePath({ root: location.root }, NAMES.dataDir));
+  if (!legacy.ok) return legacy;
+  const parents = location.commonDir === null ? [] : [location.commonDir];
+  if (legacy.value === undefined) parents.push(location.root);
+  return ok(parents);
 }
 
 /**
@@ -124,21 +157,24 @@ export function finishPurge(root: string): Result<boolean> {
   if (!located.ok) return located;
   const location = located.value;
   if (location.root !== root) return err('CONCURRENT_CHANGE');
-  const data = statPath(join(root, NAMES.dataDir));
-  if (!data.ok) return data;
-  // A data folder means that no purge stopped halfway. `init` and the normal purge own that state.
-  if (data.value !== undefined) return ok(false);
+  const absent = storeAbsent(location);
+  if (!absent.ok) return absent;
+  if (!absent.value) return ok(false);
   const safe = checkRemovalFolders(location);
   if (!safe.ok) return safe;
   const anchor = readAnchorId(location);
   if (!anchor.ok) return anchor;
-  const names = listTempFolders(root);
-  if (!names.ok) return names;
+  const parents = recoveryParents(location);
+  if (!parents.ok) return parents;
   let finished = false;
-  for (const name of names.value) {
-    const done = finishFolder(location, name, anchor.value);
-    if (!done.ok) return done;
-    finished = finished || done.value;
+  for (const parent of parents.value) {
+    const names = listTempFolders(parent);
+    if (!names.ok) return names;
+    for (const name of names.value) {
+      const done = finishFolder(location, parent, name, anchor.value);
+      if (!done.ok) return done;
+      finished = finished || done.value;
+    }
   }
   if (anchor.value === null) return ok(finished);
   const removed = removeAnchor(location);
@@ -151,12 +187,16 @@ export function findPurgeLeftover(cwd: string): Result<PurgeLeftover> {
   if (!located.ok) return located;
   const location = located.value;
   const removalRefused = !checkRemovalFolders(location).ok;
-  const data = statPath(join(location.root, NAMES.dataDir));
-  if (!data.ok) return data;
-  if (data.value !== undefined) return ok({ root: location.root, folders: 0, anchor: false, removalRefused });
-  const names = listTempFolders(location.root);
+  const absent = storeAbsent(location);
+  if (!absent.ok) return absent;
+  if (!absent.value) return ok({ root: location.root, folders: 0, anchor: false, removalRefused });
+  const parents = recoveryParents(location);
+  if (!parents.ok) return parents;
+  let folders = 0;
+  for (const parent of parents.value) {
+    const names = listTempFolders(parent);
+    if (names.ok) folders += names.value.length;
+  }
   const anchor = readAnchorId(location);
-  return ok({
-    root: location.root, folders: names.ok ? names.value.length : 0, anchor: anchor.ok && anchor.value !== null, removalRefused,
-  });
+  return ok({ root: location.root, folders, anchor: anchor.ok && anchor.value !== null, removalRefused });
 }

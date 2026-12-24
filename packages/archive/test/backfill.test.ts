@@ -67,6 +67,13 @@ function context(folders: readonly string[], captured: string[], over: Partial<B
 }
 
 describe('runBackfill', () => {
+  it('completes a managed pass without opening any source folder', async () => {
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    const scan = context([], [], { managed: true });
+    const result = await runBackfill({ ...scan, get folders(): readonly string[] { throw new Error('Source access'); } }, {});
+    expect(result).toMatchObject({ ok: true, value: { complete: true, counts: { captured: 0 } } });
+  });
+
   it('takes the oldest file first', async () => {
     const folder = sourceFolderFor(p.root);
     const files = [1, 2, 3].map(n => writeSession(p.root, sid(n), turn(p.root, n), folder));

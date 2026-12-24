@@ -1,11 +1,11 @@
 import { realpathSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
-import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
+import { basename, dirname, isAbsolute, normalize } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { Deadline, MAINTENANCE_HOLD_MS } from './deadline.js';
 import { createPrivate, inspectPrivate } from './fsx.js';
-import { archivePath, checkCommonDirFile, checkWriterFiles, guardPath } from './guards.js';
+import { archivePath, checkCommonDirFile, checkWriterFiles, guardPath, storePath } from './guards.js';
 import { recheckProject } from './project.js';
 import { exclusiveTransaction, exclusiveTransactionAsync } from './sqlite.js';
 
@@ -76,7 +76,7 @@ function projectLockPath(p: ProjectRef, name: string): Result<string> {
     const safe = guardPath(p, archivePath(name + suffix), 'write');
     if (!safe.ok) return safe;
   }
-  return ok(join(p.root, archivePath(name)));
+  return ok(storePath(p, archivePath(name)));
 }
 
 function underProjectLock<T>(

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { err, NAMES, ok, parseStagingName } from '@internal/contract';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
-  appendPrivate, atomicWrite, createPrivate, createPrivateAsync, makePrivateDir, openFileDescriptors, pidAlive, readPrivate,
+  appendPrivate, atomicWrite, createPrivate, createPrivateUnsynced, makePrivateDir, openFileDescriptors, pidAlive, readPrivate,
   readPrivateHead, renamePrivate, stagingName,
   truncateToLastNewline,
 } from '../src/fsx.js';
@@ -29,18 +29,18 @@ it('creates private directories and never clobbers an exclusive file', () => {
   expect(readFileSync(file, 'utf8')).toBe('first');
 });
 
-it('creates a private file on the asynchronous path with the same checks as the synchronous one', async () => {
+it('creates a private file without sync with the same checks as the synced path', () => {
   const file = join(root, NAMES.feedback);
-  expect(await createPrivateAsync(file, 'first')).toEqual(ok(undefined));
+  expect(createPrivateUnsynced(file, 'first')).toEqual(ok(undefined));
   expect(statSync(file).mode & 0o777).toBe(0o600);
   expect(readFileSync(file, 'utf8')).toBe('first');
-  expect(await createPrivateAsync(file, 'second')).toEqual(err('CONCURRENT_CHANGE'));
+  expect(createPrivateUnsynced(file, 'second')).toEqual(err('CONCURRENT_CHANGE'));
   expect(readFileSync(file, 'utf8')).toBe('first');
   // A link is refused, and the file it points to is not created.
   const target = join(root, 'target');
   const link = join(root, NAMES.tombstones);
   symlinkSync(target, link);
-  expect(await createPrivateAsync(link, 'third')).toEqual(err('UNTRUSTED_FILE'));
+  expect(createPrivateUnsynced(link, 'third')).toEqual(err('UNTRUSTED_FILE'));
   expect(existsSync(target)).toBe(false);
 });
 

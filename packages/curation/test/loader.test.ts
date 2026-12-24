@@ -4,15 +4,16 @@ import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { HookPayload, ProjectRef } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DEVFLOW_DIR } from '../src/core/devflow-config.js';
 import { INDEX_FILE, INDEX_MAX_BYTES } from '../src/core/hook-files.js';
-import { CONTEXT_FRAME, MAX_CONTEXT_CHARS } from '../src/core/render.js';
+import { CONTEXT_FRAME, MAX_CONTEXT_CHARS, MAX_INDEX_LINES } from '../src/core/render.js';
 import type { Store } from '../src/shell/db.js';
 import { commands } from '../src/shell/commands.js';
 import type { CommandOptions } from '../src/shell/commands.js';
 import { git } from '../src/shell/git.js';
 import { uninstall } from '../src/shell/install.js';
 import { refreshIndexFile } from '../src/shell/index-file.js';
-import { LOAD_SOURCES, isLoadSource, loadIndexText } from '../src/shell/loader.js';
+import { LOAD_SOURCES, isLoadSource, loadIndexFile, loadIndexText, needsIndexRefresh } from '../src/shell/loader.js';
 import { archive, noStages } from '../src/shell/ports.js';
 import { failClosedChildren, prepareForget } from '../src/shell/purge.js';
 import { emptyRoot, OTHER_ID } from '../../../tests/helpers/archive-project.js';
@@ -20,7 +21,7 @@ import { stoppedClock } from './fixtures/busy.js';
 import { closeAll, commitItems, good, itemId, openFixtureStore, put, sessionId, T0 as STORE_T0 } from './fixtures/curation-store.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import { hookFs } from './fixtures/fs-spy.js';
-import { INDEX_TEXT, hookArchive, makeRig, setPublished, writeIndex } from './fixtures/hook-rig.js';
+import { DELEGATION, INDEX_TEXT, LOADED_TEXT, hookArchive, makeRig, setPublished, writeIndex } from './fixtures/hook-rig.js';
 import type { Rig } from './fixtures/hook-rig.js';
 
 useHomeTrap();
@@ -70,9 +71,98 @@ describe('the loader through the curation handler', () => {
 
     const result = rig.call('SessionStart', { source });
 
-    expect(result).toEqual(ok({ additionalContext: INDEX_TEXT }));
-    expect(INDEX_TEXT.startsWith(CONTEXT_FRAME)).toBe(true);
-    expect([...INDEX_TEXT].length).toBeLessThanOrEqual(MAX_CONTEXT_CHARS);
+    expect(result).toEqual(ok({ additionalContext: LOADED_TEXT }));
+  });
+
+  describe('session-start notes', () => {
+    function ledgerOnly(name = "archive's notes' entry.js"): { rig: Rig; entry: string; ledger: string } {
+      const entry = join(emptyRoot(false), name);
+      writeFileSync(entry, '');
+      const rig = makeRig({ entry });
+      const dir = join(rig.project.root, DEVFLOW_DIR, NAMES.curationDir);
+      mkdirSync(dir, { recursive: true });
+      const ledger = join(dir, 'decisions.md');
+      writeFileSync(ledger, 'Example old note');
+      return { rig, entry, ledger };
+    }
+
+    it('shows the frame and exact notes command with only an old ledger', () => {
+      const { rig, entry, ledger } = ledgerOnly();
+      const opens: unknown[] = [];
+      hookFs('openSync', args => { if (args[0] === ledger) opens.push(args[0]); });
+      const command = `To search notes, run: '${process.execPath}' '${entry.replaceAll("'", "'\\''")}' notes`;
+
+      expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: `${CONTEXT_FRAME}${DELEGATION}\n${command}` }));
+      expect(opens).toEqual([]);
+    });
+
+    it('names the notes command with lessons and no old ledger', () => {
+      const entry = join(emptyRoot(false), 'entry.js');
+      writeFileSync(entry, '');
+      const rig = makeRig({ entry });
+      writeIndex(rig.project);
+
+      const text = good(rig.call('SessionStart', { source: 'startup' })).additionalContext ?? '';
+
+      expect(text).toContain(`\nTo search notes, run: '${process.execPath}' '${entry}' notes\n`);
+      expect(text.endsWith(INDEX_TEXT.slice(CONTEXT_FRAME.length))).toBe(true);
+    });
+
+    it('leaves out the command when the entry path has a line break', () => {
+      const { rig } = ledgerOnly('entry\nname.js');
+
+      expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: `${CONTEXT_FRAME}${DELEGATION}` }));
+    });
+
+    it('keeps 30 full lessons and both lines of guidance within the context limit', () => {
+      const { rig } = ledgerOnly();
+      const items = Array.from({ length: MAX_INDEX_LINES }, (_, n) => ({
+        id: itemId(`note-${n}`), title: 'Lesson title', body: 'A'.repeat(1_000), why: 'B'.repeat(300),
+      }));
+      const lines = items.map((_, n) => `lesson: Note ${String(n).padStart(2, '0')} ${'x'.repeat(102)}`);
+      writeIndex(rig.project, `${CONTEXT_FRAME}${lines.join('\n')}`, { items });
+
+      const text = good(rig.call('SessionStart', { source: 'startup' })).additionalContext ?? '';
+
+      expect([...text].length).toBeLessThanOrEqual(MAX_CONTEXT_CHARS);
+      expect(text.includes(DELEGATION) && text.includes("' notes\n")).toBe(true);
+      expect(text.endsWith(lines.join('\n'))).toBe(true);
+    });
+
+    it('reads the short text at hook start but rejects bad details on the full read', () => {
+      const rig = loadOnly();
+      const snapshot = JSON.parse(readFileSync(indexPath(rig), 'utf8'));
+      snapshot.items[0].body = 42;
+      writeFileSync(indexPath(rig), JSON.stringify(snapshot));
+
+      expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
+      expect(loadIndexFile(rig.project.project, archive)).toEqual(err('UNTRUSTED_FILE'));
+      expect(needsIndexRefresh(rig.project.project, archive)).toBe(false);
+    });
+
+    it('refuses a version 2 short line that fails its text rules', () => {
+      const rig = loadOnly();
+      const snapshot = JSON.parse(readFileSync(indexPath(rig), 'utf8'));
+      snapshot.text = `${CONTEXT_FRAME}lesson: \`shell\``;
+      writeFileSync(indexPath(rig), JSON.stringify(snapshot));
+
+      expect(rig.call('SessionStart', { source: 'startup' })).toEqual(err('UNTRUSTED_FILE'));
+    });
+
+    it('keeps the command and every lesson when an older index fills the context limit', () => {
+      const { rig } = ledgerOnly();
+      const otherLines = Array.from({ length: MAX_INDEX_LINES - 1 }, (_, n) => `lesson: Note ${n}`);
+      const tail = `\n${otherLines.join('\n')}`;
+      const head = `${CONTEXT_FRAME}lesson: `;
+      const text = `${head}${'x'.repeat(MAX_CONTEXT_CHARS - head.length - tail.length)}${tail}`;
+      writeFileSync(indexPath(rig), JSON.stringify({ v: 1, project: rig.project.project.projectId, generation: 1, revision: 1, text }), { mode: 0o600 });
+
+      const context = good(rig.call('SessionStart', { source: 'startup' })).additionalContext ?? '';
+
+      expect([...context].length).toBeLessThanOrEqual(MAX_CONTEXT_CHARS);
+      expect(context.includes(DELEGATION) && context.includes("' notes\nlesson: x")).toBe(true);
+      expect(context.endsWith(tail)).toBe(true);
+    });
   });
 
   // TP-34
@@ -273,7 +363,7 @@ describe('the loader through the curation handler', () => {
         },
       });
 
-      expect(watching.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: INDEX_TEXT }));
+      expect(watching.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
 
       expect(calls.every(call => call.startsWith('guardPath '))).toBe(true);
       expect(calls).toContain('guardPath read .archive/curation/index.json');
@@ -304,7 +394,7 @@ describe('the loader through the curation handler', () => {
 
     const result = rig.call('SessionStart', { source: 'startup', payload: { cwd: other.project.root } });
 
-    expect(result).toEqual(ok({ additionalContext: INDEX_TEXT }));
+    expect(result).toEqual(ok({ additionalContext: LOADED_TEXT }));
   });
 
   // TP-44
@@ -332,7 +422,7 @@ describe('the loader through the curation handler', () => {
     };
     const lines = (): readonly string[] => {
       const result = rig.call('SessionStart', { source: 'startup' });
-      return result.ok ? (result.value.additionalContext ?? '').split('\n').slice(1) : [];
+      return result.ok ? (result.value.additionalContext ?? '').split('\n').filter(line => line.startsWith('lesson: ')) : [];
     };
     expect(lines()).toEqual(['lesson: Line alpha', 'lesson: Line beta']);
 

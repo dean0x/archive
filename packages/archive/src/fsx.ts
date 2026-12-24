@@ -1,11 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import {
-  close, closeSync, constants, fchmodSync, fstatSync, fsync, fsyncSync, ftruncateSync, futimesSync, lstatSync, mkdirSync,
-  opendirSync, openSync, readdirSync, readSync, renameSync, rmdirSync, unlinkSync, writeFile, writeFileSync,
+  closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, futimesSync, lstatSync, mkdirSync,
+  opendirSync, openSync, readdirSync, readSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { promisify } from 'node:util';
 import { NAMES, err, ok, parseStagingName } from '@internal/contract';
 import type { Result } from '@internal/contract';
 
@@ -16,9 +15,6 @@ const CREATE = constants.O_CREAT | constants.O_EXCL | NO_FOLLOW;
 const BLOCK_BYTES = 64 * 1024;
 const REPAIR_BLOCKS = 256;
 const INVALID_PATH = /[\u0000-\u001f\u007f]/;
-const writeFd = promisify(writeFile);
-const syncFd = promisify(fsync);
-const closeFd = promisify(close);
 
 process.umask(0o077);
 
@@ -216,23 +212,19 @@ export function createPrivate(path: string, bytes: string | Uint8Array): Result<
   return withPrivateHandle(path, 'exclusive', fd => persist(fd, bytes));
 }
 
-/**
- * `createPrivate` for the hook path. The checks and the open are the same. The write, the sync and the close wait on
- * the disk, so they run off the main thread and a timer can still fire while they wait.
- */
-export async function createPrivateAsync(path: string, bytes: string | Uint8Array): Promise<Result<void>> {
-  const opened = openPrivate(path, 'exclusive');
-  if (!opened.ok) return opened;
-  const { fd } = opened.value;
-  let result: Result<void> = ok(undefined);
-  try {
-    await writeFd(fd, bytes);
-    await syncFd(fd);
-  } catch {
-    result = err('IO_ERROR');
-  }
-  try { await closeFd(fd); } catch { result = err('IO_ERROR'); }
-  return result;
+/** Create a complete private file for the hook. The worker syncs published files. */
+export function createPrivateUnsynced(path: string, bytes: string | Uint8Array): Result<void> {
+  return withPrivateHandle(path, 'exclusive', fd => {
+    writeFileSync(fd, bytes);
+    return ok(undefined);
+  });
+}
+
+export function syncPrivate(path: string): Result<void> {
+  return withPrivateHandle(path, 'read', fd => {
+    fsyncSync(fd);
+    return ok(undefined);
+  });
 }
 
 export function appendPrivate(path: string, bytes: string | Uint8Array): Result<void> {
@@ -260,7 +252,7 @@ export function removePrivate(path: string): Result<void> {
 }
 
 export function atomicWrite(
-  path: string, bytes: string | Uint8Array, nameFor: (base: string) => Result<string> = stagingName,
+  path: string, bytes: string | Uint8Array, nameFor: (base: string) => Result<string> = stagingName, sync = true,
 ): Result<void> {
   const before = inspectPrivate(path, 'file');
   if (!before.ok) return before;
@@ -279,7 +271,9 @@ export function atomicWrite(
   try {
     const write = withPrivateHandle(temp, 'exclusive', (fd, stat) => {
       created = stat;
-      return persist(fd, bytes);
+      writeFileSync(fd, bytes);
+      if (sync) fsyncSync(fd);
+      return ok(undefined);
     });
     if (!write.ok) return write;
     const after = inspectPrivate(path, 'file');

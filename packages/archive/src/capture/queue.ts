@@ -1,14 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { readSync, renameSync } from 'node:fs';
-import { rename } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { NAMES, err, ok, parseCheckout, parseJson, parseQueueItem, parseQueueName } from '@internal/contract';
 import type { AgentId, Checkout, HookEvent, ProjectRef, QueueItem, Result, SessionId } from '@internal/contract';
 import {
-  createPrivate, createPrivateAsync, inspectPrivate, listPrivateDir, makePrivateDir, readPrivate, removePrivate, statPath,
+  createPrivate, createPrivateUnsynced, inspectPrivate, listPrivateDir, makePrivateDir, readPrivate, removePrivate, statPath,
   withSourceHandle,
 } from '../fsx.js';
-import { archivePath, checkWriterFiles, guardPath } from '../guards.js';
+import { archivePath, checkWriterFiles, guardPath, storePath } from '../guards.js';
 
 /** The queue holds about this many items. The bound is soft (contract 9.1b). */
 export const QUEUE_BOUND = 5_000;
@@ -43,7 +42,7 @@ const queuePath = (name: string): string => join(QUEUE_PATH, name);
 function guarded(p: Pick<ProjectRef, 'root'>, name: string, mode: 'read' | 'write'): Result<string> {
   const path = queuePath(name);
   const guard = guardPath(p, path, mode);
-  return guard.ok ? ok(join(p.root, path)) : guard;
+  return guard.ok ? ok(storePath(p, path)) : guard;
 }
 
 /** Create a flag file. A flag that exists already is the same flag. */
@@ -55,7 +54,7 @@ function raiseFlag(p: ProjectRef, name: string): Result<void> {
 }
 
 function queueIsFull(p: ProjectRef, bound: number): Result<boolean> {
-  const names = listPrivateDir(join(p.root, QUEUE_PATH), bound + LISTING_SLACK);
+  const names = listPrivateDir(storePath(p, QUEUE_PATH), bound + LISTING_SLACK);
   if (!names.ok) return names.error.code === 'INPUT_TOO_LARGE' ? ok(true) : names;
   return ok(names.value.filter(name => !name.startsWith('.')).length >= bound);
 }
@@ -65,7 +64,7 @@ function itemName(clock: number, random: string): string {
 }
 
 /** The write that `enqueue` still has to do after its checks: the overflow flag, or one item through a temp name. */
-export type EnqueuePlan =
+type EnqueuePlan =
   | { readonly kind: 'overflow'; readonly flag: string }
   | { readonly kind: 'item'; readonly bytes: string; readonly temp: string; readonly target: string };
 
@@ -73,7 +72,7 @@ export type EnqueuePlan =
  * The checks and the names of one enqueue, with no write to a queue item. The writer files are checked first. A full
  * queue gets no item: the plan is to raise the overflow flag instead.
  */
-export function planEnqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions = {}): Result<EnqueuePlan> {
+function planEnqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions = {}): Result<EnqueuePlan> {
   const bound = options.bound ?? QUEUE_BOUND;
   if (!Number.isSafeInteger(bound) || bound < 1) return err('BAD_INPUT');
   const files = checkWriterFiles(p);
@@ -107,28 +106,26 @@ export function planEnqueue(p: ProjectRef, input: WorkInput, options: EnqueueOpt
 
 /**
  * The hook parent writes one work item (contract 9.1b): ids only, no path, no cwd, no text. The checks and the folder
- * come first (`planEnqueue`). The item goes to a temp name, is synced, then is renamed, so the worker never sees a
- * partial item. The write, the sync and the rename are asynchronous: a stalled disk leaves a temp name that the
- * worker removes after one hour, and it cannot block the budget timer of the hook. The parent never takes the lock.
+ * come first (`planEnqueue`). The item goes to a temp name, then is renamed, so the worker never sees a partial item.
+ * The worker syncs the item and its folder. The parent never takes the lock.
  */
-export async function enqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions = {}): Promise<Result<Enqueued>> {
+export function enqueue(p: ProjectRef, input: WorkInput, options: EnqueueOptions = {}): Result<Enqueued> {
   const plan = planEnqueue(p, input, options);
   if (!plan.ok) return plan;
   if (plan.value.kind === 'overflow') {
-    const made = await createPrivateAsync(plan.value.flag, '');
-    // A flag that exists already is the same flag.
+    const made = createPrivateUnsynced(plan.value.flag, '');
     return made.ok || made.error.code === 'CONCURRENT_CHANGE' ? ok('overflow') : made;
   }
   const { bytes, temp, target } = plan.value;
-  const written = await createPrivateAsync(temp, bytes);
+  const written = createPrivateUnsynced(temp, bytes);
   if (!written.ok) return written;
   try {
-    await rename(temp, target);
+    renameSync(temp, target);
+    return ok('queued');
   } catch {
     removePrivate(temp);
     return err('IO_ERROR');
   }
-  return ok('queued');
 }
 
 function gitEntry(folder: string): Result<'directory' | 'file' | undefined> {
@@ -186,7 +183,8 @@ export interface QueueListing {
   readonly claimed: boolean;
 }
 
-function timeOf(name: string): number {
+/** The time in the name of an item: when its hook queued it. */
+export function timeOf(name: string): number {
   return Number(name.slice(0, name.indexOf('-')));
 }
 
@@ -194,7 +192,7 @@ function timeOf(name: string): number {
 export function listQueue(p: ProjectRef, bound: number = QUEUE_BOUND): Result<QueueListing> {
   const files = checkWriterFiles(p);
   if (!files.ok) return files;
-  const names = listPrivateDir(join(p.root, QUEUE_PATH), bound + LISTING_SLACK);
+  const names = listPrivateDir(storePath(p, QUEUE_PATH), bound + LISTING_SLACK);
   if (!names.ok) return names;
   const items: string[] = [];
   const stray: string[] = [];

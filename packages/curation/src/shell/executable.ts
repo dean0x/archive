@@ -2,7 +2,7 @@ import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { CLAUDE_COMMAND, isInside, isPhysicalPath, pathDirectories } from '../core/install.js';
 import type { InstallRecord } from '../core/install.js';
-import { findOnPath, inspectExecutable, physicalPath } from './fsguard.js';
+import { findOnPath, inspectExecutable, launcherTarget, physicalPath } from './fsguard.js';
 
 // This file looks at files outside the project, so the project path guards of the archive do not apply to them.
 // The checks are the owner, the type, the mode and the identity of one file, never its content.
@@ -56,12 +56,19 @@ export function executableIdentity(p: ProjectRef, path: string): Result<InstallR
   return stat.ok ? ok({ path, dev: stat.value.dev.toString(), ino: stat.value.ino.toString() }) : stat;
 }
 
-/**
- * The `claude` file that a shell would run for this search path value, read through `safeSearchDirectories`: the
- * first safe folder that holds an entry of that name decides, and the entry must pass `executableIdentity`. No entry
- * is `NOT_FOUND`.
- */
+/** Check an absolute launcher outside the project. Apply the executable mode and type checks to its target. */
+export function resolveLauncher(p: ProjectRef, launcher: string): Result<InstallRecord> {
+  if (!isPhysicalPath(launcher) || isInside(p.root, launcher)) return err('UNTRUSTED_FILE');
+  const target = launcherTarget(launcher);
+  if (!target.ok) return target;
+  const current = executableIdentity(p, target.value);
+  return current.ok ? ok({ ...current.value, launcher }) : current;
+}
+
+/** Find the first `claude` entry on the safe search path. Keep a symbolic link next to its checked target. */
 export function locateClaude(p: ProjectRef, searchPath: string | undefined): Result<InstallRecord> {
   const found = findOnPath(safeSearchDirectories(p, searchPath), CLAUDE_COMMAND);
-  return found.ok ? executableIdentity(p, found.value) : found;
+  if (!found.ok) return found;
+  const { path, link } = found.value;
+  return link ? resolveLauncher(p, path) : executableIdentity(p, path);
 }

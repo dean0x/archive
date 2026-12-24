@@ -74,6 +74,91 @@ it('maps a summary entry, a compact summary and a meta entry to their kinds', ()
   ]);
 });
 
+const rawUser = (content: string | readonly Record<string, unknown>[], flags: Record<string, unknown> = {}) =>
+  ({ type: 'user', message: { content }, ...flags });
+
+const commandText = '<command-message>review</command-message>\n<command-args>check the list</command-args>';
+
+it.each([
+  ['typed', { origin: { kind: 'human' }, promptSource: 'typed' }, 'user'],
+  ['queued', { origin: { kind: 'human' }, promptSource: 'queued' }, 'user'],
+  ['suggestion', { origin: { kind: 'human' }, promptSource: 'suggestion_accepted' }, 'user'],
+  ['notice', { origin: { kind: 'task-notification' }, promptSource: 'system' }, 'system'],
+  ['headless', { promptSource: 'sdk', entrypoint: 'sdk-cli' }, 'system'],
+  ['peer', { origin: { kind: 'peer' }, isMeta: true, promptSource: 'system' }, 'system'],
+  ['idle notice', { isMeta: true }, 'system'],
+  ['image size note', { isMeta: true }, 'system'],
+  ['compact summary', { isCompactSummary: true }, 'summary'],
+  ['shell input', {}, 'system'],
+  ['shell output', {}, 'system'],
+  ['malformed origin', { origin: 'human' }, 'system'],
+  ['marked human', { origin: { kind: 'human' }, isMeta: true }, 'system'],
+] as const)('classifies %s text by its source', (_label, flags, kind) => {
+  expect(mapEntry(rawUser('check the list', flags)).blocks).toMatchObject([{ kind, text: 'check the list' }]);
+});
+
+it.each(['command-message', 'command-name'])('keeps the command args and the rest of a %s entry apart', tag => {
+  const prefix = `<${tag}>review</${tag}>\n`;
+  const content = `${prefix}<command-args>first\n</command-args>second</command-args>\nlast`;
+  expect(mapEntry(rawUser(content, { isMeta: false })).blocks).toEqual([
+    { type: 'text', index: 0, kind: 'system', text: `${prefix}\nlast` },
+    { type: 'text', index: 1, kind: 'user', text: 'first\n</command-args>second' },
+  ]);
+});
+
+it.each(['<command-message>compact</command-message>', '<command-name>review</command-name><command-args> </command-args>']) (
+  'keeps a command with no args as system text', content => {
+    expect(mapEntry(rawUser(content)).blocks).toMatchObject([{ kind: 'system' }]);
+  },
+);
+
+it.each([
+  [commandText, { origin: { kind: 'peer' } }],
+  [commandText, { origin: { kind: 'task-notification' } }],
+  [commandText, { origin: null }],
+  [commandText, { isMeta: true }],
+  [commandText, { isCompactSummary: false }],
+  [`\n${commandText}`, {}],
+  [`Shell output: ${commandText}`, {}],
+] as const)('does not take user args from %s with flags %j', (content, flags) => {
+  expect(mapEntry(rawUser(content, flags)).blocks).toMatchObject([{ kind: 'system', text: content }]);
+});
+
+it('keeps a system local command as system text', () => {
+  expect(mapEntry({ type: 'system', subtype: 'local_command', content: commandText }).blocks)
+    .toMatchObject([{ kind: 'system', text: commandText }]);
+});
+
+const queued = (kind: string, prompt: unknown) => ({
+  type: 'attachment', attachment: { type: 'queued_command', origin: { kind }, prompt },
+});
+
+it.each([
+  ['human', 'check the list', 'user'],
+  ['task-notification', [text('check the list')], 'system'],
+  ['peer', commandText, 'system'],
+] as const)('classifies a queued %s prompt', (origin, prompt, kind) => {
+  expect(mapEntry(queued(origin, prompt))).toMatchObject({ unknown: false, blocks: [{ kind }] });
+});
+
+it('counts unknown queued prompt forms and other attachment types as unknown', () => {
+  for (const entry of [queued('human', { text: 'check the list' }), queued('human', [text('check'), { type: 'image' }]),
+    { type: 'attachment', attachment: { type: 'other', prompt: 'check the list' } }]) {
+    expect(mapEntry(entry)).toMatchObject({ unknown: true, blocks: [] });
+  }
+});
+
+it('gives command args a stable source uid after all content blocks', async () => {
+  const content = [text('<command-name>review</command-name><command-args>check'), text('the list</command-args>'), thinking('skip')];
+  const path = writeSourceFile(folder, 'a.jsonl', jsonl([rawUser(content, { uuid: uuid(1) })]));
+  await captureSession(p, SESSION, { sources: sources(path) });
+  await captureSession(p, SESSION, { sources: sources(path) });
+  expect(storedEvents(p, SESSION).map(event => [event.kind, event.text, event.source_uid])).toEqual([
+    ['system', '<command-name>review</command-name>', `${uuid(1)}:0`],
+    ['user', 'check\nthe list', `${uuid(1)}:3`],
+  ]);
+});
+
 it('counts a form that it does not know, and keeps the blocks that it knows', () => {
   expect(mapEntry({ type: 'mystery' })).toMatchObject({ unknown: true, blocks: [] });
   expect(mapEntry('text')).toMatchObject({ unknown: true, blocks: [] });

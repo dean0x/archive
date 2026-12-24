@@ -192,11 +192,12 @@ export function newFileMatches(
 
 /** Append to a leaf that must still be the inspected file. Report 'full' without writing past the cap. */
 export function appendWithin(
-  path: string, expected: FileIdentity, bytes: Uint8Array, cap: number,
+  path: string, expected: FileIdentity, bytes: Uint8Array, cap: number, format: 'bytes' | 'line' = 'bytes',
 ): Result<'appended' | 'full'> {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | NO_FOLLOW);
+    const access = format === 'line' ? constants.O_RDWR : constants.O_WRONLY;
+    fd = openSync(path, access | constants.O_APPEND | NO_FOLLOW);
   } catch (cause) {
     return errorCode(cause) === 'ELOOP' ? err('UNTRUSTED_FILE') : err('IO_ERROR');
   }
@@ -204,6 +205,12 @@ export function appendWithin(
     const stat = fstatSync(fd, { bigint: true });
     if (!sameFile(stat, expected) || !isPrivateStat(stat, process.getuid?.() ?? -1, 'file')) return err('UNTRUSTED_FILE');
     if (stat.size + BigInt(bytes.length) > BigInt(cap)) return ok('full');
+    if (format === 'line' && stat.size > 0n) {
+      // Rotate a partial last line so it cannot hide the next complete result.
+      const last = Buffer.alloc(1);
+      if (readSync(fd, last, 0, 1, stat.size - 1n) !== 1) return err('IO_ERROR');
+      if (last[0] !== 0x0a) return ok('full');
+    }
     return writeSync(fd, bytes) === bytes.length ? ok('appended') : err('IO_ERROR');
   } catch {
     return err('IO_ERROR');
@@ -354,12 +361,12 @@ function discardCreated(path: string, created: FileIdentity): void {
 }
 
 /**
- * Create a new file with exclusive, no-follow creation and give it exactly `mode`. The bytes and the file are
- * synced before the call returns. An existing path is `CONCURRENT_CHANGE` and is never adopted. After a failed
- * write the file stays with `keep`; with `discard` it goes, if the path still names the file that this call made.
+ * Create a new file with exclusive, no-follow creation and give it exactly `mode`. With `sync`, sync the file
+ * before the call returns. An existing path is `CONCURRENT_CHANGE` and is never adopted. After a failed write,
+ * keep the file with `keep`. With `discard`, remove it if the path still names the file that this call made.
  */
 export function createUserFile(
-  path: string, bytes: Uint8Array, mode: number, onFailure: 'keep' | 'discard',
+  path: string, bytes: Uint8Array, mode: number, onFailure: 'keep' | 'discard', durability: 'sync' | 'no-sync',
 ): Result<BigIntStats> {
   if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
   let fd: number;
@@ -374,7 +381,7 @@ export function createUserFile(
     created = fstatSync(fd, { bigint: true });
     fchmodSync(fd, mode);
     if (writeAll(fd, bytes)) {
-      fsyncSync(fd);
+      if (durability === 'sync') fsyncSync(fd);
       const stat = fstatSync(fd, { bigint: true });
       outcome = isUserStat(stat, currentUid(), 'file') ? ok(stat) : err('UNTRUSTED_FILE');
     }
@@ -515,25 +522,45 @@ export function physicalPath(path: string): Result<string> {
 }
 
 /**
- * Look for a file called `name` in the folders, in the order given. The first folder that holds an entry of that
- * name decides, as in a shell, and the result is the physical path of that entry. An entry that cannot be
- * resolved is untrusted. The caller bounds the list.
+ * Select the first entry named `name`. Resolve its parent but keep the name of a symbolic link.
+ * The caller bounds the list.
  */
-export function findOnPath(dirs: readonly string[], name: string): Result<string> {
+export function findOnPath(dirs: readonly string[], name: string): Result<{ readonly path: string; readonly link: boolean }> {
   for (const dir of dirs) {
     const candidate = join(dir, name);
+    let link: boolean;
     try {
-      lstatSync(candidate);
+      link = lstatSync(candidate).isSymbolicLink();
     } catch {
       continue;
     }
     try {
-      return ok(realpathSync(candidate));
+      const path = link ? join(realpathSync(dirname(candidate)), name) : realpathSync(candidate);
+      return ok({ path, link });
     } catch {
       return err('UNTRUSTED_FILE');
     }
   }
   return err('NOT_FOUND');
+}
+
+const ownsExecutable = (stat: BigIntStats): boolean => stat.uid === BigInt(currentUid()) || stat.uid === ROOT_UID;
+
+/** Resolve a symbolic link that this user or root owns. Its parent must be a physical path. */
+export function launcherTarget(path: string): Result<string> {
+  const parent = dirname(path);
+  try {
+    if (realpathSync(parent) !== parent) return err('UNTRUSTED_FILE');
+    const before = lstatSync(path, { bigint: true });
+    if (!before.isSymbolicLink() || !ownsExecutable(before)) return err('UNTRUSTED_FILE');
+    const target = physicalPath(path);
+    if (!target.ok) return target;
+    const after = lstatSync(path, { bigint: true });
+    const stable = sameFile(before, after) && after.isSymbolicLink() && ownsExecutable(after) && realpathSync(parent) === parent;
+    return stable ? target : err('UNTRUSTED_FILE');
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? err('NOT_FOUND') : err('UNTRUSTED_FILE');
+  }
 }
 
 /**
@@ -550,8 +577,7 @@ export function inspectExecutable(path: string): Result<BigIntStats> {
   } catch (cause) {
     return errorCode(cause) === 'ENOENT' ? err('NOT_FOUND') : err('UNTRUSTED_FILE');
   }
-  const owned = stat.uid === BigInt(currentUid()) || stat.uid === ROOT_UID;
-  const safe = stat.isFile() && owned && (stat.mode & GROUP_OTHER_WRITE) === 0n && (stat.mode & EXECUTE_BITS) !== 0n;
+  const safe = stat.isFile() && ownsExecutable(stat) && (stat.mode & GROUP_OTHER_WRITE) === 0n && (stat.mode & EXECUTE_BITS) !== 0n;
   return safe ? ok(stat) : err('UNTRUSTED_FILE');
 }
 

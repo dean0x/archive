@@ -125,9 +125,9 @@ export function parseFeedbackId(input: unknown): Result<string> {
 }
 
 export function parseAnchorSiblingName(input: unknown): Result<string> {
-  const { anchor, anchorPrefix } = NAMES;
+  const { anchor, anchorPrefix, gitStoreDir } = NAMES;
   if (typeof input !== 'string' || input.length > anchorPrefix.length + 40 ||
-    input === anchor || !input.startsWith(anchorPrefix) || !ANCHOR_SUFFIX.test(input.slice(anchorPrefix.length))) {
+    input === anchor || input === gitStoreDir || !input.startsWith(anchorPrefix) || !ANCHOR_SUFFIX.test(input.slice(anchorPrefix.length))) {
     return err('BAD_INPUT');
   }
   return ok(input);

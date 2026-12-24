@@ -1,18 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, renameSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { NAMES, err, ok, parseProjectId } from '@internal/contract';
 import type { ProjectId, ProjectRef, Result } from '@internal/contract';
-import { atomicWrite, createPrivate, makePrivateDir, statPath, syncDirectory } from '../fsx.js';
-import { gitOriginUrl, gitTracked } from '../git.js';
-import { checkAdoptable, checkCommonDirFile, guardPath, readProjectId } from '../guards.js';
+import { atomicWrite, createPrivate, inspectPrivate, makePrivateDir, statPath, syncDirectory } from '../fsx.js';
+import { gitCommonDir, gitOriginUrl } from '../git.js';
+import { checkCommonDirFile, guardPath, readAnchorId, readProjectFile, readProjectId, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
-import { checkActiveProject, resolveInstallProject } from '../project.js';
+import { checkActiveProject, checkLegacyGitStore, resolveInstallProject } from '../project.js';
 import { redactText } from '../redact/engine.js';
-import { readAnchorId } from './preflight.js';
+import { checkInstallStore } from './preflight.js';
 import type { InitPlan } from './preflight.js';
 import { checkUntracked, listTempFolders, newTempPath } from './temp-folders.js';
-import { removeTree } from './tree.js';
+import { checkRemovalFolder, removeTree } from './tree.js';
 
 const IGNORE_ALL = '*\n';
 export const REMOTE_CAP = 2048;
@@ -22,6 +22,9 @@ const URL_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 export type CreatePoint = 'anchor' | 'made' | 'project' | 'ignore' | 'archive-dir' | 'synced' | 'renamed' | 'parent-synced';
 
 export interface CreateOptions {
+  /** Give a new store the sign of managed mode. An adopted store keeps its mode. */
+  readonly managed?: boolean;
+  readonly consentFile?: string | undefined;
   /** A test seam, injected only. */
   readonly reached?: (point: CreatePoint) => void;
 }
@@ -58,21 +61,28 @@ function projectRemote(root: string, git: boolean): string | null {
   return redacted.ok && !redacted.value.truncated ? redacted.value.text : null;
 }
 
-function projectFile(id: ProjectId, remote: string | null): string {
-  return `${JSON.stringify({ schema: 1, project_id: id, created_at: new Date().toISOString(), remote })}\n`;
+function projectFile(id: ProjectId, remote: string | null, { managed, consentFile }: CreateOptions): string {
+  return `${JSON.stringify({
+    schema: 1, project_id: id, created_at: new Date().toISOString(), remote, ...(managed === true ? { managed, consent_file: consentFile } : {}),
+  })}\n`;
 }
 
-/**
- * Remove the folders that a crashed `init` left behind. Only a private folder with our name shape goes, and only when
- * Git tracks no path in it and no other user can write the folder that holds it. A folder that fails a check stays
- * whole: the next `init` tries again and never blocks on it. A purge that stopped halfway is finished by
- * `uninstall --purge`, which also removes the anchor.
- */
-function sweepLeftovers(location: ProjectLocation): void {
-  const names = listTempFolders(location.root);
+/** Remove private temp folders. In Git, the identity must also match the anchor. */
+function sweepLeftovers(location: ProjectLocation, anchor: ProjectId | null): void {
+  const parent = dirname(location.storeDir);
+  if (!checkRemovalFolder(parent).ok) return;
+  const names = listTempFolders(parent);
   if (!names.ok) return;
   for (const name of names.value) {
-    if (checkUntracked(location, name).ok) removeTree(join(location.root, name));
+    const folder = join(parent, name);
+    if (location.commonDir !== null) {
+      if (anchor === null) continue;
+      const entry = inspectPrivate(folder, 'directory');
+      if (!entry.ok || entry.value === undefined) continue;
+      const marker = readProjectFile(join(folder, NAMES.project));
+      if (!marker.ok || marker.value !== anchor) continue;
+    }
+    if (checkUntracked(location, name, parent).ok) removeTree(folder);
   }
 }
 
@@ -88,30 +98,21 @@ function writeAnchor(location: ProjectLocation, id: ProjectId): Result<void> {
   return atomicWrite(join(location.commonDir, NAMES.anchor), `${id}\n`);
 }
 
-function notTracked(location: ProjectLocation): Result<void> {
-  if (location.commonDir === null) return ok(undefined);
-  const tracked = gitTracked(location.root, NAMES.dataDir);
-  return tracked.ok && !tracked.value ? ok(undefined) : err('CONCURRENT_CHANGE');
-}
-
-/**
- * Build the whole data folder under a temp name, flush it, and rename it to `.archive`. A crash at any point leaves
- * no `.archive` that lacks a valid `project.json`: the folder appears complete or not at all. A leftover temp folder
- * is removed by the next run.
- */
+/** Publish the complete store by renaming a temp folder in the same parent. */
 function buildDataFolder(
-  location: ProjectLocation, id: ProjectId, reached: (point: CreatePoint) => void,
+  location: ProjectLocation, id: ProjectId, newAnchor: boolean, options: CreateOptions, reached: (point: CreatePoint) => void,
 ): Result<void> {
   const { root } = location;
-  const data = join(root, NAMES.dataDir);
-  const temp = newTempPath(root);
+  const data = storePath(location, NAMES.dataDir);
+  const parent = dirname(data);
+  const temp = newTempPath(parent);
   let made = false;
   try {
     mkdirSync(temp, 0o700);
     made = true;
     reached('made');
     for (const [name, bytes, point] of [
-      [NAMES.project, projectFile(id, projectRemote(root, location.commonDir !== null)), 'project'],
+      [NAMES.project, projectFile(id, projectRemote(root, location.commonDir !== null), options), 'project'],
       [NAMES.ignoreFile, IGNORE_ALL, 'ignore'],
     ] as const) {
       const written = createPrivate(join(temp, name), bytes);
@@ -126,16 +127,23 @@ function buildDataFolder(
       if (!synced.ok) return synced;
     }
     reached('synced');
-    // The target must still be absent, and Git must still track nothing there.
+    // The target must still be absent.
     const target = statPath(data);
     if (!target.ok || target.value !== undefined) return err('CONCURRENT_CHANGE');
-    const tracked = notTracked(location);
-    if (!tracked.ok) return tracked;
+    if (newAnchor) {
+      // This run chose the common store before it wrote the anchor. Keep that choice and check the new anchor.
+      const common = gitCommonDir(root);
+      const anchor = readAnchorId(location);
+      if (!common.ok || common.value !== location.commonDir || !anchor.ok || anchor.value !== id) return err('CONCURRENT_CHANGE');
+    } else {
+      const current = resolveInstallProject(root);
+      if (!current.ok || current.value.root !== root || current.value.storeDir !== data) return err('CONCURRENT_CHANGE');
+    }
     renameSync(temp, data);
     made = false;
     reached('renamed');
-    const parent = syncDirectory(root);
-    if (!parent.ok) return parent;
+    const flushed = syncDirectory(parent);
+    if (!flushed.ok) return flushed;
     reached('parent-synced');
     return ok(undefined);
   } catch {
@@ -147,17 +155,20 @@ function buildDataFolder(
 
 /** An adopted folder from an earlier run can lack a part. Add the missing part under the guards. */
 function completeDataFolder(location: ProjectLocation): Result<void> {
-  const { root } = location;
   const ignore = join(NAMES.dataDir, NAMES.ignoreFile);
-  const guarded = unchanged(guardPath({ root }, ignore, 'write'));
+  const path = storePath(location, ignore);
+  const guarded = unchanged(guardPath(location, ignore, 'write'));
   if (!guarded.ok) return guarded;
-  const current = statPath(join(root, ignore));
+  const current = statPath(path);
   if (!current.ok) return err('CONCURRENT_CHANGE');
   if (current.value === undefined) {
-    const written = createPrivate(join(root, ignore), IGNORE_ALL);
+    const written = createPrivate(path, IGNORE_ALL);
     if (!written.ok) return written;
   }
-  return unchanged(makePrivateDir(join(root, NAMES.dataDir, NAMES.archiveDir)));
+  const archive = join(NAMES.dataDir, NAMES.archiveDir);
+  const archivePath = storePath(location, archive);
+  const safe = unchanged(guardPath(location, archive, 'write'));
+  return safe.ok ? unchanged(makePrivateDir(archivePath)) : safe;
 }
 
 /**
@@ -170,31 +181,31 @@ export function createProject(plan: InitPlan, options: CreateOptions = {}): Resu
   const located = resolveInstallProject(plan.root);
   if (!located.ok) return located;
   const location = located.value;
-  if (location.root !== plan.root) return err('CONCURRENT_CHANGE');
-  sweepLeftovers(location);
-  const folder = statPath(join(location.root, NAMES.dataDir));
+  if (location.root !== plan.root || location.storeDir !== plan.storeDir) return err('CONCURRENT_CHANGE');
+  const adoptable = unchanged(checkInstallStore(location));
+  if (!adoptable.ok) return adoptable;
+  const folder = statPath(location.storeDir);
   if (!folder.ok) return err('CONCURRENT_CHANGE');
   const adopting = folder.value !== undefined;
-  if (adopting) {
-    const adoptable = unchanged(checkAdoptable(location.root));
-    if (!adoptable.ok) return adoptable;
-  }
   const anchor = readAnchorId(location);
   if (!anchor.ok) return err('CONCURRENT_CHANGE');
   const stored = adopting ? readProjectId(location) : ok(anchor.value ?? undefined);
   if (!stored.ok) return err('CONCURRENT_CHANGE');
-  if (adopting && anchor.value !== null && stored.value !== anchor.value) return err('CONCURRENT_CHANGE');
-  // A new project keeps the id of an anchor that an earlier, interrupted run wrote.
+  if (adopting && location.commonDir !== null && stored.value !== anchor.value) return err('CONCURRENT_CHANGE');
+  // Keep the identity if an earlier install stopped after the anchor write.
   const parsed = parseProjectId(stored.value ?? randomUUID());
   if (!parsed.ok) return parsed;
-  const tracked = notTracked(location);
-  if (!tracked.ok) return tracked;
-  if (anchor.value === null) {
+  const legacy = unchanged(checkLegacyGitStore(location, 'install'));
+  if (!legacy.ok) return legacy;
+  sweepLeftovers(location, anchor.value);
+  const newAnchor = anchor.value === null && location.commonDir !== null;
+  if (newAnchor) {
     const written = writeAnchor(location, parsed.value);
     if (!written.ok) return written;
     reached('anchor');
   }
-  const built = adopting ? completeDataFolder(location) : buildDataFolder(location, parsed.value, reached);
+  const built = adopting ? completeDataFolder(location)
+    : buildDataFolder(location, parsed.value, newAnchor, options, reached);
   if (!built.ok) return built;
   return checkActiveProject(location.root);
 }

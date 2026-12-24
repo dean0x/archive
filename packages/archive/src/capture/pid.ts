@@ -1,8 +1,7 @@
-import { join } from 'node:path';
 import { NAMES, ok, parseJson, parseWorkerPid } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { createPrivate, inspectPrivate, pidAlive, readPrivate, removePrivate, touchPrivate } from '../fsx.js';
-import { archivePath, guardPath } from '../guards.js';
+import { archivePath, guardPath, storePath } from '../guards.js';
 
 /** A pid file that nobody touched for this long counts as not alive (contract 9.1b). */
 export const PID_STALE_MS = 60_000;
@@ -19,7 +18,7 @@ export interface PidOptions {
 
 function pidFile(p: ProjectRef, mode: 'read' | 'write'): Result<string> {
   const guard = guardPath(p, PID_PATH, mode);
-  return guard.ok ? ok(join(p.root, PID_PATH)) : guard;
+  return guard.ok ? ok(storePath(p, PID_PATH)) : guard;
 }
 
 /**

@@ -1,10 +1,9 @@
-import { mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NAMES } from '@internal/contract';
 import type { HookEvent, ProjectRef, SessionId } from '@internal/contract';
-import { createPrivate } from '../../packages/archive/src/fsx.js';
-import { planEnqueue, raiseOverflow } from '../../packages/archive/src/capture/queue.js';
+import { enqueue } from '../../packages/archive/src/capture/queue.js';
 import type { Enqueued } from '../../packages/archive/src/capture/queue.js';
 import { encodeFolderName } from '../../packages/archive/src/capture/source-root.js';
 import { runCaptureWorker } from '../../packages/archive/src/capture/worker.js';
@@ -68,25 +67,18 @@ export async function runWorkerOk(p: ProjectRef, options: WorkerOptions = {}): P
   return unwrap(await runWorker(p, options));
 }
 
-/**
- * Seed the queue with the same checks and names as `enqueue`. The write is synchronous, so a test can queue items
- * in a plain function. `enqueue` has its own tests for the asynchronous write.
- */
+/** Queue an item with the same checks and writes as a hook. */
 export function queue(
-  p: ProjectRef, event: HookEvent, sessionId: SessionId | string, extra: { checkout?: 'p' | `l:${string}` | null; agentId?: string | null; bound?: number } = {},
+  p: ProjectRef, event: HookEvent, sessionId: SessionId | string, extra: { checkout?: 'p' | `l:${string}` | null; agentId?: string | null; bound?: number; queuedAt?: number } = {},
 ): Enqueued {
-  const plan = unwrap(planEnqueue(p, {
+  return unwrap(enqueue(p, {
     event, sessionId: sessionId as SessionId, agentId: (extra.agentId ?? null) as never,
     // A null checkout is a value of its own, so `??` would turn it into the default.
     checkout: 'checkout' in extra ? (extra.checkout ?? null) : 'p',
-  }, extra.bound === undefined ? {} : { bound: extra.bound }));
-  if (plan.kind === 'overflow') {
-    unwrap(raiseOverflow(p));
-    return 'overflow';
-  }
-  unwrap(createPrivate(plan.temp, plan.bytes));
-  renameSync(plan.temp, plan.target);
-  return 'queued';
+  }, {
+    ...(extra.bound === undefined ? {} : { bound: extra.bound }),
+    clock: () => extra.queuedAt ?? Date.now(),
+  }));
 }
 
 export function queueNames(p: ProjectRef): string[] {

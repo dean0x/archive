@@ -1,8 +1,7 @@
-import { join } from 'node:path';
 import { err, ok, parseTombstone } from '@internal/contract';
 import type { ProjectRef, Result, SessionId, Tombstone } from '@internal/contract';
 import { appendPrivate, truncateToLastNewline } from '../fsx.js';
-import { guardPath } from '../guards.js';
+import { guardPath, storePath } from '../guards.js';
 import { scanJsonl } from './jsonl.js';
 import { TOMBSTONES_PATH } from './paths.js';
 
@@ -42,7 +41,7 @@ export function appendTombstone(p: ProjectRef, input: TombstoneInput): Result<To
   if (!Number.isSafeInteger(n)) return err('IO_ERROR');
   const tombstone = parseTombstone({ n, session_id: input.sessionId, deleted_at: input.deletedAt, reason: input.reason });
   if (!tombstone.ok) return tombstone;
-  const path = join(p.root, TOMBSTONES_PATH);
+  const path = storePath(p, TOMBSTONES_PATH);
   const repaired = truncateToLastNewline(path);
   if (!repaired.ok) return repaired;
   const appended = appendPrivate(path, `${JSON.stringify(tombstone.value)}\n`);

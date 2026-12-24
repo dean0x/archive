@@ -1,6 +1,6 @@
 import type { BigIntStats } from 'node:fs';
 import { join } from 'node:path';
-import { NAMES, ok } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
 import type { ErrorCode, ProjectRef } from '@internal/contract';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR, MAX_CONFIG_BYTES, planDisable, planRestore } from '../core/devflow-config.js';
 import type { CurationErrorCode, ShellResult } from '../core/errors.js';
@@ -22,7 +22,7 @@ import type { WriteGuard } from './store.js';
 /** The store keeps at most this many undo rows: one for each checkout that the switch changed. */
 export const MAX_UNDO_ROWS = 50;
 /** The command that a user runs by hand when the switch refuses. Doctor offers it. */
-export const MANUAL_DISABLE = 'devflow curation --disable';
+export const MANUAL_DISABLE = 'In devflow 3, run `devflow curation --disable`.';
 
 const CONFIG_REL = `${DEVFLOW_DIR}/${DEVFLOW_CONFIG_FILE}`;
 const CHAIN: readonly ChainPart[] = [
@@ -36,6 +36,10 @@ export type Refusal = 'not-in-project' | 'unsafe-path' | 'tracked' | 'too-large'
 
 export interface SwitchEnv extends PurgeEnv {
   readonly git: GitPort;
+  /** A worker checks its grant before it changes a checkout. */
+  readonly isCurrent?: () => boolean;
+  /** Report a manual restore before a purge removes the undo table. */
+  readonly onKept?: (project: ProjectRef, checkout: string) => void;
   /** The hex text in the name of a temporary file. The default is 8 random bytes. */
   readonly nameSuffix?: () => string;
 }
@@ -138,7 +142,7 @@ function writeConfig(
   const target = join(dir, DEVFLOW_CONFIG_FILE);
   const temp = join(dir, `${DEVFLOW_CONFIG_FILE}.${(env.nameSuffix ?? randomSuffix)()}.tmp`);
   const mode = current === undefined ? CREATED_MODE : Number(current.stat.mode & 0o777n);
-  const made = createUserFile(temp, bytes, mode, 'discard');
+  const made = createUserFile(temp, bytes, mode, 'discard', 'sync');
   if (!made.ok) return { reason: refusalOf(made.error.code) };
   const placed = replaceUserFile(temp, made.value, target, current?.stat);
   if (!placed.ok) {
@@ -171,7 +175,7 @@ function applyDisable(
 ): ShellResult<DisableOutcome> {
   const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
   if (!state.ok) return state;
-  const guard: WriteGuard = { generation: state.value.generation };
+  const guard: WriteGuard = { generation: state.value.generation, ...(env.isCurrent && { isCurrent: env.isCurrent }) };
   // Hold 1: the undo intent is durable before the config changes.
   const recorded = guardedWrite(store, { deadline, guard }, tx => recordIntent(tx, root, seen, dir, write.created, env.now()));
   if (!recorded.ok) return recorded;
@@ -183,6 +187,7 @@ function applyDisable(
       return ok(refused(reason));
     };
     const again = recheck(p, root, env, seen);
+    if (env.isCurrent?.() === false) return err('NOT_ACTIVE');
     if ('reason' in again) return refuse(again.reason);
     const written = writeConfig(root, write.bytes, again.seen.config, env);
     if ('reason' in written) return refuse(written.reason);
@@ -333,6 +338,7 @@ export function restoreDevflow(p: ProjectRef, env: SwitchEnv): ShellResult<reado
     for (const root of state.value.roots) {
       const done = guardedWrite(store, { deadline, guard }, tx => restoreRow(tx, p, root, env));
       if (!done.ok) return done;
+      if (done.value.kind === 'kept') env.onKept?.(p, root);
       outcomes.push(done.value);
     }
     return ok(outcomes);

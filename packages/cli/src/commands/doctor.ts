@@ -1,5 +1,5 @@
 import { checkActiveProject, loadLifecycle } from '@internal/archive';
-import { ERROR_MESSAGES } from '@internal/contract';
+import { ERROR_MESSAGES, NAMES } from '@internal/contract';
 import type { ErrorCode } from '@internal/contract';
 import { failure } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
@@ -31,10 +31,36 @@ export async function runDoctor(context: CommandContext): Promise<CommandResult>
   if (!project.ok) return reportWithoutProject(context, project.error.code);
   const stdout: string[] = [];
   const stderr: string[] = [];
+  const reports: { name: string; value: unknown }[] = [];
+  let curationSetup: string | undefined;
+  let note: string | undefined;
   for (const registration of context.registry) {
     const report = await registration.doctor(project.value);
-    if (report.ok) stdout.push(`${registration.name}: ${JSON.stringify(report.value, null, 2)}`);
-    else stderr.push(`${registration.name}: ${report.error.code}: ${ERROR_MESSAGES[report.error.code]}`);
+    if (!report.ok) {
+      stderr.push(`${registration.name}: ${report.error.code}: ${ERROR_MESSAGES[report.error.code]}`);
+      continue;
+    }
+    const { name } = registration;
+    const { value } = report;
+    if (name === NAMES.curationDir && typeof value === 'object' && value !== null &&
+        'setup' in value && typeof value.setup === 'string') {
+      const { setup, ...fields } = value;
+      curationSetup = setup;
+      reports.push({ name, value: fields });
+    } else {
+      reports.push({ name, value });
+    }
   }
+  for (const { name, value } of reports) {
+    if (name !== NAMES.archiveDir || typeof value !== 'object' || value === null) {
+      stdout.push(`${name}: ${JSON.stringify(value, null, 2)}`);
+      continue;
+    }
+    const { storeNote, ...fields } = value as Record<string, unknown>;
+    if (typeof storeNote === 'string') note = storeNote;
+    const summary = fields.setup === 'ok' && curationSetup !== undefined ? { ...fields, setup: curationSetup } : fields;
+    stdout.push(`${name}: ${JSON.stringify(summary, null, 2)}`);
+  }
+  if (note !== undefined) stdout.push(note);
   return { exitCode: stderr.length === 0 ? 0 : 1, stdout, stderr };
 }

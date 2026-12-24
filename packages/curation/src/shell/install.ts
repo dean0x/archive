@@ -1,14 +1,17 @@
 import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import type { ShellResult } from '../core/errors.js';
-import { INSTALL_RECORD_NAME, encodeInstallRecord, parseInstallRecord, sameRecord } from '../core/install.js';
+import { INSTALL_RECORD_NAME, encodeInstallRecord, parseInstallRecord, sameExecutable } from '../core/install.js';
 import type { InstallRecord } from '../core/install.js';
 import { closeStore, createStore, withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
 import { disableDevflow, restoreDevflow } from './devflow-switch.js';
 import type { SwitchEnv } from './devflow-switch.js';
-import { executableIdentity, locateClaude } from './executable.js';
-import { removeIndexFile } from './index-file.js';
+import { executableIdentity, locateClaude, resolveLauncher } from './executable.js';
+import { GIT_TIMEOUT_MS } from './git.js';
+import { refreshIndexFile, removeIndexFile } from './index-file.js';
+import { readLegacyLedger } from './legacy-ledger.js';
+import { needsIndexRefresh } from './loader.js';
 import type { ArchivePort } from './ports.js';
 import { withStore } from './purge.js';
 import { callDeadline } from './purge-tx.js';
@@ -19,7 +22,7 @@ import type { StoreIdentity } from './store.js';
 export type EnvMap = Readonly<Record<string, string | undefined>>;
 
 export interface InstallDeps extends SwitchEnv {
-  readonly archive: Pick<ArchivePort, 'guardPath' | 'readAnchorSibling' | 'writeAnchorSibling'>;
+  readonly archive: Pick<ArchivePort, 'guardPath' | 'readAnchorSibling' | 'scanSecrets' | 'writeAnchorSibling'>;
   /** Only the search path is read from it. */
   readonly env: () => EnvMap;
   /** The working folder of `init`. The devflow switch runs for the checkout that holds it. */
@@ -92,8 +95,8 @@ function applyStore(p: ProjectRef, step: StoreStep, deps: InstallDeps): ShellRes
  * refuses and stays as it is. Then the store is created, or reactivated with a higher generation, or kept; an enabled
  * store of this project is not touched. The record of the executable is written last and only when its bytes
  * differ, so a later call finishes an install that stopped before the record. No credential file is read.
- * When the install is complete, the devflow switch runs for the checkout of `init` (amendment R-3). A switch that
- * refuses or fails never fails the install: it leaves the config as it was, and doctor offers the manual command.
+ * When the install is complete, check the old ledger before the devflow switch. A ledger error leaves the config
+ * as it was. Doctor reports the error. A switch that refuses or fails does not fail the install.
  */
 export function install(p: ProjectRef, deps: InstallDeps): ShellResult<InstallOutcome> {
   const existing = readRecord(p, deps);
@@ -110,17 +113,19 @@ export function install(p: ProjectRef, deps: InstallDeps): ShellResult<InstallOu
     const written = deps.archive.writeAnchorSibling(p, INSTALL_RECORD_NAME, bytes);
     if (!written.ok) return written;
   }
-  disableDevflow(p, deps.cwd(), deps);
+  if (needsIndexRefresh(p, deps.archive)) {
+    const refreshed = withStore(p, deps, (opened, deadline) => refreshIndexFile(opened, deps, deadline));
+    if (!refreshed.ok) return refreshed;
+  }
+  const cwd = deps.cwd();
+  if (readLegacyLedger(p, cwd, { git: deps.git, timeoutMs: GIT_TIMEOUT_MS }).ok) disableDevflow(p, cwd, deps);
   return ok({ store: store.value, record: matching ? 'unchanged' : 'written' });
 }
 
 /**
- * The trusted-record check that runs before every version probe or launch. The record in the git common directory
- * must exist and parse, and the file at its path must still be the recorded file: its own physical path, the
- * recorded device and inode, outside the project, with the owner and mode rules of install. A missing record is
- * `NOT_FOUND`; a malformed, copied, replaced or unsafe executable is `UNTRUSTED_FILE`; a project with no anchor is `NO_ANCHOR`.
- * On some file systems a new file at the same path can take the device and inode of a file that was deleted. The check
- * does not detect that case. The owner and mode rules still apply to the new file.
+ * Check the install record before every version probe or launch. If it names a launcher, check its current target.
+ * Otherwise, the executable must match the stored path, device and inode. A file system can reuse a deleted inode.
+ * The type, owner and mode checks still apply in both cases.
  */
 export function validateExecutable(p: ProjectRef, deps: RecordDeps): Result<InstallRecord> {
   const bytes = readRecord(p, deps);
@@ -128,9 +133,11 @@ export function validateExecutable(p: ProjectRef, deps: RecordDeps): Result<Inst
   if (bytes.value === undefined) return err('NOT_FOUND');
   const recorded = parseInstallRecord(bytes.value);
   if (!recorded.ok) return recorded;
-  const current = executableIdentity(p, recorded.value.path);
+  const { launcher, path } = recorded.value;
+  if (launcher !== undefined) return resolveLauncher(p, launcher);
+  const current = executableIdentity(p, path);
   if (!current.ok) return current;
-  return sameRecord(recorded.value, current.value) ? ok(recorded.value) : err('UNTRUSTED_FILE');
+  return sameExecutable(recorded.value, current.value) ? recorded : err('UNTRUSTED_FILE');
 }
 
 /**
@@ -169,8 +176,7 @@ export function uninstall(p: ProjectRef, deps: SwitchEnv): ShellResult<void> {
   const disabled = withStore(p, deps, (store, deadline) => disable(store, deadline, deps.now()));
   if (!disabled.ok && disabled.error.code !== 'NOT_FOUND') return disabled;
   const removed = removeIndexFile(p, deps.archive);
-  if (!removed.ok) return removed;
-  if (!disabled.ok) return ok(undefined);
+  if (!removed.ok || !disabled.ok) return removed;
   const restored = restoreDevflow(p, deps);
   return restored.ok ? ok(undefined) : restored;
 }

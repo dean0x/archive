@@ -29,6 +29,8 @@ export function workerEnv(source: NodeJS.ProcessEnv, root: string): Record<strin
     const value = source[key];
     if (typeof value === 'string' && value !== '' && !value.includes('\0')) env[key] = value;
   }
+  const consentPath = source[NAMES.consentFileEnv];
+  if (consentPath !== undefined) env[NAMES.consentFileEnv] = consentPath.includes('\0') ? '' : consentPath;
   env[NAMES.internalEnv] = '1';
   env[NAMES.projectRootEnv] = root;
   return env;

@@ -13,9 +13,10 @@ import { withLock } from '../lock.js';
 import { parseSession } from '../parser/session.js';
 import { expireSessions } from '../retention.js';
 import type { SessionSource } from '../parser/session.js';
-import { checkActiveProject, recheckProject } from '../project.js';
+import { checkActiveProject, recheckProject, standaloneWorkerProject } from '../project.js';
 import { createRedactionRunner } from '../redact/runner.js';
 import type { RedactionRunner, ThreadRunner } from '../redact/runner.js';
+import { findHeader } from '../store/headers.js';
 import { cleanStaging, repairAtStart } from '../store/repair.js';
 import { readState, writeState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
@@ -29,12 +30,16 @@ import { acquireWorkerPid, releaseWorkerPid, touchWorkerPid } from './pid.js';
 import type { PidOptions } from './pid.js';
 import {
   QUEUE_BOUND, claimOverflow, listQueue, raiseOverflow, readQueueItem, releaseOverflow, removeQueueEntries,
-  removeStaleTemps,
+  removeStaleTemps, timeOf,
 } from './queue.js';
 import type { QueueListing } from './queue.js';
+import { hasConsentMark, readConsent } from './consent.js';
+import type { Consent } from './consent.js';
 import { locateSession } from './session-source.js';
 import { sourceRoot } from './source-root.js';
 import type { RootCache } from './source-root.js';
+import { hookFileSync } from './sync-hook.js';
+import type { HookPathSync } from './sync-hook.js';
 
 export const MAX_ROUNDS = 20;
 export const TAIL_RECHECKS = 3;
@@ -46,6 +51,8 @@ const MAX_BATCHES = 50_000;
 const MAX_CONFLICTS = 5;
 /** One worker run makes at most this many redaction runners. Each runner starts at most four threads. */
 export const MAX_RUNNERS = 16;
+/** An item waits this long for an answer from Git. Claude Code keeps a transcript for 30 days by default. */
+const GIT_WAIT_MAX_MS = 30 * 24 * 60 * 60 * 1_000;
 const NEW_PASS: OverflowProgress = Object.freeze({ after_session_id: null, catchup_complete: false, backfill: {} });
 
 /** Every field is an injected option. A test passes the seams. The bin passes none. */
@@ -63,6 +70,7 @@ export interface WorkerOptions extends CaptureOptions {
   readonly catchUpSessions?: number;
   readonly folders?: FolderOptions;
   readonly pid?: PidOptions;
+  readonly syncHookPath?: HookPathSync;
   /** The wall clock of the retention pass, in milliseconds since the epoch. */
   readonly now?: () => number;
   /** Called around the removal of the pid file at the end of a round. A test queues an item here. */
@@ -74,16 +82,19 @@ export interface WorkerReport {
   readonly rounds: number;
   /** Items that left the queue with outcome `done`. */
   readonly done: number;
+  readonly refused: number;
   readonly tombstoned: number;
   readonly invalid: number;
+  readonly skippedSummaries: number;
 }
 
 type Outcome =
   | { readonly kind: 'done'; readonly wrote: boolean }
-  | { readonly kind: 'tombstoned' }
+  | { readonly kind: 'tombstoned' | 'refused' }
   | { readonly kind: 'invalid' | 'retry' | 'fatal'; readonly code: ErrorCode };
 
 interface Context {
+  readonly consent: Consent | undefined;
   readonly p: ProjectRef;
   readonly options: WorkerOptions;
   /** The runner of the caller. The worker never replaces it. */
@@ -95,6 +106,7 @@ interface Context {
   readonly root: Result<string>;
   readonly cache: RootCache;
   readonly bound: number;
+  readonly sync: ReturnType<typeof hookFileSync>;
   folders: Result<readonly string[]> | undefined;
   /** Items that failed for a reason that a retry does not change. They stay queued. */
   readonly stuck: Set<string>;
@@ -108,7 +120,7 @@ interface Context {
   backfillDue: boolean;
   /** The last run of a catch-up or backfill failed. Another round would fail the same way. */
   passStuck: boolean;
-  readonly tally: { done: number; tombstoned: number; invalid: number };
+  readonly tally: { done: number; refused: number; tombstoned: number; invalid: number; skippedSummaries: number };
 }
 
 const sleepFor = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
@@ -171,6 +183,21 @@ function runnerFor(context: Context): RedactionRunner {
   return next;
 }
 
+const STALE_CONSENT = { kind: 'fatal', code: 'NOT_ACTIVE' } as const;
+
+/** Refuse the session only while this worker's consent is still current. */
+function refusal(consent: Consent | undefined): Outcome {
+  return consent?.isCurrent() === false ? STALE_CONSENT : { kind: 'refused' };
+}
+
+function checkSessionConsent(context: Context, sessionId: SessionId): Outcome | undefined {
+  const { consent, p } = context;
+  if (consent === undefined) return undefined;
+  const marked = consent.id !== null && hasConsentMark(p, sessionId, consent.id);
+  if (!marked) return refusal(consent);
+  return consent.isCurrent() ? undefined : STALE_CONSENT;
+}
+
 interface CaptureRequest {
   readonly sessionId: SessionId;
   readonly sources: readonly SessionSource[];
@@ -186,6 +213,7 @@ interface CaptureRequest {
 async function captureSources(context: Context, request: CaptureRequest): Promise<Outcome> {
   const { p, options } = context;
   const { sessionId } = request;
+  const { consent } = context;
   const files = checkWriterFiles(p);
   if (!files.ok) return { kind: 'fatal', code: files.error.code };
   const tombstones = readTombstones(p);
@@ -197,20 +225,23 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
   let conflicts = 0;
   let wrote = false;
   for (let batches = 0; batches < MAX_BATCHES; batches += 1) {
+    if (consent?.isCurrent() === false) return STALE_CONSENT;
     // The pid file is a hint. A failed touch costs at most one extra worker, which the lock makes safe.
     touchWorkerPid(p, options.pid);
     const parsed = await parseSession({
       p, sessionId, sources: request.sources, head: request.head, endedAt: request.endedAt, runner: runnerFor(context),
+      ...(consent?.at == null ? {} : { consentAt: consent.at }),
     });
     if (!parsed.ok) return { kind: classify(parsed.error.code, 'source'), code: parsed.error.code };
-    const { batch, done } = parsed.value;
+    const { batch, done, skippedSummaries } = parsed.value;
+    if (parsed.value.refused === true) return refusal(consent);
     if ((batch?.events.length ?? 0) === 0 && done && !wrote && rechecks < request.rechecks) {
       rechecks += 1;
       await wait(options.tailWaitMs ?? TAIL_WAIT_MS);
       continue;
     }
     if (batch !== undefined) {
-      const written = writeBatch(p, batch, options);
+      const written = writeBatch(p, batch, options, consent?.isCurrent);
       if (!written.ok) {
         // Another writer changed the offsets since the parse. Parse again from the new offsets.
         if (written.error.code === 'CONCURRENT_CHANGE' && conflicts < MAX_CONFLICTS) {
@@ -219,9 +250,13 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
         }
         return { kind: classify(written.error.code, 'write'), code: written.error.code };
       }
+      // The writer refuses only when the consent is no longer current.
+      if (written.value.outcome === 'refused') return STALE_CONSENT;
       if (written.value.outcome === 'tombstoned') return { kind: 'tombstoned' };
       wrote = wrote || written.value.outcome !== 'nothing';
     }
+    if (batch === undefined && consent?.isCurrent() === false) return STALE_CONSENT;
+    context.tally.skippedSummaries += skippedSummaries;
     if (done) return { kind: 'done', wrote };
   }
   return { kind: 'retry', code: 'INPUT_TOO_LARGE' };
@@ -231,10 +266,11 @@ async function captureSources(context: Context, request: CaptureRequest): Promis
 async function captureForScan(
   context: Context, sessionId: SessionId, sources: readonly SessionSource[],
 ): Promise<Result<CaptureVerdict>> {
-  const outcome = await captureSources(context, { sessionId, sources, head: null, endedAt: null, rechecks: 0 });
+  const outcome = checkSessionConsent(context, sessionId) ??
+    await captureSources(context, { sessionId, sources, head: null, endedAt: null, rechecks: 0 });
   switch (outcome.kind) {
     case 'done': return ok(outcome.wrote ? 'captured' : 'skipped');
-    case 'tombstoned': return ok('skipped');
+    case 'refused': case 'tombstoned': return ok('skipped');
     case 'invalid':
       logCode(context.p, outcome.code, sessionId);
       return ok('skipped');
@@ -266,12 +302,17 @@ function groupItems(entries: readonly { readonly name: string; readonly item: Qu
 async function processGroup(context: Context, group: Group): Promise<Outcome> {
   const last = group.items.at(-1);
   if (last === undefined) return { kind: 'invalid', code: 'BAD_INPUT' };
+  const blocked = checkSessionConsent(context, group.sessionId);
+  if (blocked !== undefined) return blocked;
   const folders = sourceFolders(context);
   if (!folders.ok || !context.root.ok) {
     const code = folders.ok ? 'NOT_FOUND' : folders.error.code;
     return { kind: classify(code, 'source'), code };
   }
-  const located = locateSession(context.p, context.root.value, folders.value, group.sessionId, context.cache);
+  const located = locateSession(context.p, context.root.value, folders.value, group.sessionId, context.cache, {
+    // The check before the first write covers every subagent file.
+    requireAll: context.consent !== undefined && !findHeader(context.p, group.sessionId).ok,
+  });
   if (!located.ok) return { kind: classify(located.error.code, 'source'), code: located.error.code };
   return captureSources(context, {
     sessionId: group.sessionId, sources: [located.value.main, ...located.value.subagents],
@@ -307,6 +348,8 @@ function readChunk(context: Context, stray: readonly string[], names: readonly s
     const read = readQueueItem(p, name);
     if (read.ok) {
       entries.push({ name, item: read.value });
+    } else if (context.consent?.isCurrent() === false) {
+      return err('NOT_ACTIVE');
     } else if (read.error.code === 'UNTRUSTED_FILE') {
       return read;
     } else if (read.error.code !== 'NOT_FOUND') {
@@ -320,17 +363,30 @@ function readChunk(context: Context, stray: readonly string[], names: readonly s
 
 type Settled = { readonly remove: readonly string[] } | { readonly fatal: ErrorCode };
 
+/** The items that can still wait for Git, and those past the limit. A time that far in the future is past it too. */
+function splitByAge(names: readonly string[]): [waiting: string[], expired: string[]] {
+  const now = Date.now();
+  const isWaiting = (name: string): boolean => Math.abs(now - timeOf(name)) <= GIT_WAIT_MAX_MS;
+  return [names.filter(isWaiting), names.filter(name => !isWaiting(name))];
+}
+
 /** Count the outcome of one group and name the items that leave the queue. A fatal outcome stops the drain. */
 function settleGroup(context: Context, group: Group, outcome: Outcome): Settled {
   const { p, tally } = context;
+  if ((outcome.kind === 'invalid' || outcome.kind === 'retry') && context.consent?.isCurrent() === false) {
+    return { fatal: STALE_CONSENT.code };
+  }
   // The scans do not need the session of the item. The first SessionStart of a project may find no transcript yet.
   if (outcome.kind !== 'fatal' && group.items.some(item => item.event === 'SessionStart')) {
     context.catchUpDue = true;
-    context.backfillDue = true;
+    context.backfillDue = context.consent === undefined;
   }
   switch (outcome.kind) {
     case 'done':
       tally.done += group.names.length;
+      return { remove: group.names };
+    case 'refused':
+      tally.refused += group.names.length;
       return { remove: group.names };
     case 'tombstoned':
       tally.tombstoned += group.names.length;
@@ -341,13 +397,21 @@ function settleGroup(context: Context, group: Group, outcome: Outcome): Settled 
       return { remove: group.names };
     case 'retry': {
       logCode(p, outcome.code, group.sessionId);
+      if (outcome.code === 'GIT_FAILED') {
+        // The wait for Git can be long. Show that this worker is still alive.
+        touchWorkerPid(p, context.options.pid);
+        const [waiting, expired] = splitByAge(group.names);
+        for (const name of waiting) context.stuck.add(name);
+        tally.invalid += expired.length;
+        return { remove: expired };
+      }
       // A busy lock may be free next round. Any other failure would repeat.
       const target = outcome.code === 'LOCK_BUSY' || outcome.code === 'CONCURRENT_CHANGE' ? context.later : context.stuck;
       for (const name of group.names) target.add(name);
       return { remove: [] };
     }
     case 'fatal':
-      logCode(p, outcome.code, group.sessionId);
+      if (outcome !== STALE_CONSENT) logCode(p, outcome.code, group.sessionId);
       return { fatal: outcome.code };
     default: {
       const unreachable: never = outcome;
@@ -365,6 +429,8 @@ async function drainQueue(context: Context): Promise<Result<void>> {
     if (names.length === 0 && stray.length === 0) return ok(undefined);
     const read = readChunk(context, stray, names);
     if (!read.ok) return read;
+    for (const { name, item } of read.value.entries) context.sync.item(name, item);
+    context.sync.directories();
     const removable = [...read.value.dropped];
     for (const group of groupItems(read.value.entries)) {
       const settled = settleGroup(context, group, await processGroup(context, group));
@@ -382,6 +448,7 @@ async function drainQueue(context: Context): Promise<Result<void>> {
 
 function saveState(context: Context, change: (state: ArchiveState) => ArchiveState): Result<void> {
   const saved = held(context, () => {
+    if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
     const state = readState(context.p);
     return state.ok ? writeState(context.p, change(state.value)) : state;
   });
@@ -394,10 +461,13 @@ function scanContexts(context: Context, tombstoned: ReadonlySet<string>): Result
   if (!context.root.ok) return context.root;
   const state = readState(context.p);
   if (!state.ok) return state;
-  const shared = { p: context.p, root: context.root.value, folders: folders.value, cache: context.cache };
+  const shared = { p: context.p, root: context.root.value, folders: folders.value, cache: context.cache, managed: context.consent !== undefined };
   const capture = (sessionId: SessionId, sources: readonly SessionSource[]) => captureForScan(context, sessionId, sources);
   return ok({
-    catchUp: { ...shared, key: Buffer.from(state.value.hmac_key, 'hex'), capture },
+    catchUp: {
+      ...shared, key: Buffer.from(state.value.hmac_key, 'hex'), capture,
+      eligible: id => tombstoned.has(id) ? ok(false) : eligibleForScan(context, id),
+    },
     backfill: {
       ...shared, tombstoned,
       capture: candidate => locateForScan(context, candidate.sessionId, capture),
@@ -405,15 +475,31 @@ function scanContexts(context: Context, tombstoned: ReadonlySet<string>): Result
   });
 }
 
+function eligibleForScan(context: Context, id: SessionId): Result<boolean> {
+  const blocked = checkSessionConsent(context, id);
+  return blocked?.kind === 'fatal' ? err(blocked.code) : ok(blocked === undefined);
+}
+
 /** A backfill candidate gets the same sources as a queue item: its main file and its subagent files. */
 async function locateForScan(
   context: Context, sessionId: SessionId,
   capture: (id: SessionId, sources: readonly SessionSource[]) => Promise<Result<CaptureVerdict>>,
 ): Promise<Result<CaptureVerdict>> {
+  const managed = context.consent !== undefined;
+  if (managed) {
+    const eligible = eligibleForScan(context, sessionId);
+    if (!eligible.ok) return eligible;
+    if (!eligible.value) return ok('skipped');
+    const header = findHeader(context.p, sessionId);
+    if (header.ok) return ok('skipped');
+    if (header.error.code !== 'NOT_FOUND') return header;
+  }
   const folders = sourceFolders(context);
-  if (!folders.ok || !context.root.ok) return ok('skipped');
-  const located = locateSession(context.p, context.root.value, folders.value, sessionId, context.cache);
-  return located.ok ? capture(sessionId, [located.value.main, ...located.value.subagents]) : ok('skipped');
+  if (!folders.ok) return folders;
+  if (!context.root.ok) return ok('skipped');
+  const located = locateSession(context.p, context.root.value, folders.value, sessionId, context.cache, { requireAll: managed });
+  if (!located.ok) return located.error.code === 'GIT_FAILED' ? located : ok('skipped');
+  return capture(sessionId, [located.value.main, ...located.value.subagents]);
 }
 
 function tombstonedIds(context: Context): Result<ReadonlySet<string>> {
@@ -426,9 +512,11 @@ function claimPass(context: Context, listing: QueueListing): Result<boolean> {
   const over = listing.items.length > context.bound;
   if (!listing.overflow && !listing.claimed && !over) return ok(false);
   return held(context, () => {
+    if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
     if (over && !listing.overflow && !listing.claimed) {
       const raised = raiseOverflow(context.p);
       if (!raised.ok) return raised;
+      if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
     }
     const claim = claimOverflow(context.p);
     if (!claim.ok) return claim;
@@ -436,6 +524,7 @@ function claimPass(context: Context, listing: QueueListing): Result<boolean> {
     const state = readState(context.p);
     if (!state.ok) return state;
     if (state.value.overflow === null) {
+      if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
       const started = writeState(context.p, { ...state.value, overflow: NEW_PASS });
       if (!started.ok) return started;
     }
@@ -467,6 +556,7 @@ async function overflowRun(context: Context): Promise<Result<void>> {
   progress = { ...progress, backfill: step.value.progress };
   if (!step.value.complete) return saveState(context, current => ({ ...current, overflow: progress }));
   const finished = held(context, () => {
+    if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
     const current = readState(context.p);
     if (!current.ok) return current;
     const cleared = writeState(context.p, { ...current.value, overflow: null });
@@ -507,13 +597,26 @@ function readListing(context: Context): Result<QueueListing> {
   return listing.error.code === 'NOT_FOUND' ? ok(emptyListing()) : listing;
 }
 
+function syncBeforeRound(context: Context, listing: QueueListing): void {
+  for (const name of listing.items) {
+    if (context.sync.seen(name)) continue;
+    const item = readQueueItem(context.p, name);
+    if (item.ok) context.sync.item(name, item.value);
+  }
+  context.sync.directories();
+  context.sync.logs();
+}
+
 async function runRound(context: Context): Promise<Result<void>> {
   const { p } = context;
+  if (!recheckProject(p).ok) return err('NOT_ACTIVE');
   context.later.clear();
   const listing = readListing(context);
   if (!listing.ok) return listing;
+  syncBeforeRound(context, listing.value);
   if (listing.value.temps.length > 0) {
-    const cleaned = held(context, () => removeStaleTemps(p, listing.value.temps, Date.now()));
+    const cleaned = held(context, () => context.consent?.isCurrent() === false
+      ? err('NOT_ACTIVE') : removeStaleTemps(p, listing.value.temps, Date.now()));
     if (!cleaned.ok) return cleaned;
   }
   const pass = claimPass(context, listing.value);
@@ -526,6 +629,7 @@ async function runRound(context: Context): Promise<Result<void>> {
   const scan = pass.value ? await overflowRun(context) : await startupRun(context);
   if (!scan.ok) {
     if (isFatal(scan.error.code)) return scan;
+    if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
     logCode(p, scan.error.code);
     context.passStuck = true;
     context.catchUpDue = false;
@@ -546,10 +650,11 @@ function hasMoreWork(context: Context): Result<boolean> {
   return ok(fresh || stray.length > 0 || overflow || (claimed && !context.passStuck) || context.catchUpDue || context.backfillDue);
 }
 
-function repairStart(p: ProjectRef, options: WorkerOptions): Result<void> {
+function repairStart(context: Context): Result<void> {
+  const { p, options, consent } = context;
   let rebuild = false;
   for (let run = 0; run < REPAIR_RUNS; run += 1) {
-    const repaired = repairAtStart(p, options);
+    const repaired = repairAtStart(p, options, consent?.isCurrent);
     if (!repaired.ok) return repaired;
     rebuild = rebuild || repaired.value.rebuild;
     if (repaired.value.complete) break;
@@ -558,12 +663,13 @@ function repairStart(p: ProjectRef, options: WorkerOptions): Result<void> {
     // The lock of repair is free here: a new generation is built outside it, and its run cleans up. A busy
     // maintenance run, or a failure, leaves the old index for the next start. A guard failure of the index never
     // stops capture.
+    if (consent?.isCurrent() === false) return err('NOT_ACTIVE');
     const replaced = replaceIndex(p);
     if (replaced.ok) return ok(undefined);
     if (replaced.error.code === 'NOT_ACTIVE') return replaced;
   }
   // The cleanup waits for nothing. A busy maintenance run, or a failure of one file, leaves it for the next start.
-  const cleaned = cleanStaging(p);
+  const cleaned = cleanStaging(p, consent?.isCurrent);
   if (!cleaned.ok && isFatal(cleaned.error.code)) return cleaned;
   return ok(undefined);
 }
@@ -575,8 +681,10 @@ function repairStart(p: ProjectRef, options: WorkerOptions): Result<void> {
  */
 function expireAfterCapture(context: Context): Result<void> {
   const { p, options } = context;
+  if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
   if (context.tally.done === 0) return ok(undefined);
   const expired = expireSessions(p, {
+    ...(context.consent === undefined ? {} : { isCurrent: context.consent.isCurrent }),
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.clock === undefined ? {} : { clock: options.clock }),
     ...(options.indexer === undefined ? {} : { indexer: options.indexer }),
@@ -589,7 +697,10 @@ function expireAfterCapture(context: Context): Result<void> {
 
 async function work(context: Context): Promise<Result<WorkerReport>> {
   const { p, options } = context;
-  const started = repairStart(p, options);
+  const first = readListing(context);
+  if (first.ok) syncBeforeRound(context, first.value);
+  else context.sync.logs();
+  const started = repairStart(context);
   if (!started.ok) return started;
   const maxRounds = options.maxRounds ?? MAX_ROUNDS;
   let rounds = 0;
@@ -615,9 +726,9 @@ async function work(context: Context): Promise<Result<WorkerReport>> {
   return ok({ outcome: 'ran', rounds, ...context.tally });
 }
 
-const ENV_KEYS = ['HOME', NAMES.claudeConfigDirEnv, NAMES.claudeProjectDirEnv, NAMES.internalEnv, NAMES.projectRootEnv] as const;
+const ENV_KEYS = ['HOME', NAMES.claudeConfigDirEnv, NAMES.claudeProjectDirEnv, NAMES.internalEnv, NAMES.projectRootEnv, NAMES.consentFileEnv] as const;
 
-/** Copy the five settings the worker reads. Anything else in the environment is never looked at. */
+/** Copy the six settings the worker reads. Anything else in the environment is never looked at. */
 function copyEnv(input: unknown): Result<NodeJS.ProcessEnv> {
   try {
     if (typeof input !== 'object' || input === null) return err('BAD_INPUT');
@@ -625,6 +736,7 @@ function copyEnv(input: unknown): Result<NodeJS.ProcessEnv> {
     for (const key of ENV_KEYS) {
       const value: unknown = Reflect.get(input, key);
       if (typeof value === 'string') copy[key] = value;
+      else if (key === NAMES.consentFileEnv && value !== undefined) copy[key] = '';
     }
     return ok(Object.freeze(copy));
   } catch {
@@ -635,7 +747,7 @@ function copyEnv(input: unknown): Result<NodeJS.ProcessEnv> {
 /**
  * The capture worker (contract 9.1b). It finds its project again from `CLAUDE_PROJECT_DIR`, runs all four project
  * checks, and writes nothing if they fail or if the root differs from `ARCHIVE_PROJECT_ROOT`. It checks the writer
- * files before it creates `worker.pid`. Then it repairs, builds a new index generation if repair asks for one, drains
+ * files before it creates `worker.pid`. Then it syncs the hook files, repairs and drains
  * the queue oldest first in rounds (at most 20), and leaves what remains for the next hook. A failure is a result,
  * never a throw.
  */
@@ -649,20 +761,25 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
   if (claimed === undefined || !isAbsolute(claimed)) return err('BAD_INPUT');
   const active = checkActiveProject(env[NAMES.claudeProjectDirEnv] ?? claimed);
   if (!active.ok) return active;
-  const p = active.value;
-  if (p.root !== claimed) return err('NOT_ACTIVE');
+  if (active.value.root !== claimed) return err('NOT_ACTIVE');
+  const consent = readConsent(active.value, env[NAMES.consentFileEnv]);
+  if (consent?.id === null) return err('NOT_ACTIVE');
+  const worker = consent === undefined ? standaloneWorkerProject(active.value) : active;
+  if (!worker.ok) return worker;
+  const p = worker.value;
   const files = checkWriterFiles(p);
   if (!files.ok) return files;
   const acquired = acquireWorkerPid(p, options.pid);
   if (!acquired.ok) return acquired;
-  if (acquired.value === 'busy') return ok({ outcome: 'busy', rounds: 0, done: 0, tombstoned: 0, invalid: 0 });
+  const tally = { done: 0, refused: 0, tombstoned: 0, invalid: 0, skippedSummaries: 0 };
+  if (acquired.value === 'busy') return ok({ outcome: 'busy', rounds: 0, ...tally });
 
   const context: Context = {
-    p, options, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
+    p, options, consent, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
     root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
     folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, catchUpAfter: null, backfillDue: false,
-    passStuck: false,
-    tally: { done: 0, tombstoned: 0, invalid: 0 },
+    passStuck: false, sync: hookFileSync(p, code => logCode(p, code), options.syncHookPath),
+    tally,
   };
   try {
     return await work(context);

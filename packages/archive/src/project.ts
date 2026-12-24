@@ -1,11 +1,13 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { NAMES, err, ok, parseHookPayload, parseProjectId } from '@internal/contract';
-import type { HookPayload, ProjectId, ProjectRef, Result } from '@internal/contract';
-import { inspectPrivate, readPrivate, statPath } from './fsx.js';
-import { gitCommonDir, gitIgnored, gitTracked } from './git.js';
-import { PROJECT_PATH, archivePath, checkCommonDirFile, guardPath, readProjectId } from './guards.js';
+import { NAMES, err, ok, parseHookPayload } from '@internal/contract';
+import type { HookPayload, ProjectFile, ProjectRef, Result } from '@internal/contract';
+import { findDirectGit } from './direct-git.js';
+import { inspectPrivate, statPath } from './fsx.js';
+import { HOOK_GIT_TIMEOUT_MS, gitCommonDir, gitIgnored, gitTracked } from './git.js';
+import type { GitCall } from './git.js';
+import { PROJECT_PATH, archivePath, checkCommonDir, guardPath, readAnchorId, readProjectId, readProjectRecord, storePath } from './guards.js';
 import type { ProjectLocation } from './guards.js';
 import { firstSourceCwd } from './hook-source.js';
 
@@ -14,9 +16,54 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 const resolvedProjects = new WeakSet<ProjectLocation>();
 const activeProjects = new WeakMap<ProjectRef, ProjectLocation>();
+const managedProjects = new WeakSet<ProjectRef>();
+const standaloneWorkers = new WeakSet<ProjectRef>();
+
+/** The mode from the identity check that gave the hook its project reference. */
+export const isManagedProject = (p: ProjectRef): boolean => managedProjects.has(p);
+
+/** Restrict later identity checks of this reference to a stand-alone store. */
+export function standaloneWorkerProject(p: ProjectRef): Result<ProjectRef> {
+  const location = activeProjects.get(p);
+  if (location === undefined || isManagedProject(p)) return err('NOT_ACTIVE');
+  const worker = Object.freeze({ ...p }) as ProjectRef;
+  activeProjects.set(worker, location);
+  standaloneWorkers.add(worker);
+  return ok(worker);
+}
+
+function selectGitStore(root: string, commonDir: string): Result<string> {
+  const common = checkCommonDir({ root, commonDir });
+  if (!common.ok) return common;
+  const storeDir = join(common.value, NAMES.gitStoreDir);
+  const existing = inspectPrivate(storeDir, 'directory');
+  if (!existing.ok) return existing;
+  if (existing.value !== undefined) return ok(storeDir);
+  const anchor = readAnchorId({ root, commonDir });
+  if (!anchor.ok) return anchor;
+  if (anchor.value !== null) {
+    const legacyDir = storePath({ root }, NAMES.dataDir);
+    const legacy = statPath(legacyDir);
+    if (!legacy.ok) return legacy;
+    if (legacy.value !== undefined) {
+      const id = readProjectId({ root });
+      if (!id.ok) return id.error.code === 'NOT_ACTIVE' ? err('UNTRUSTED_FILE') : id;
+      if (id.value === anchor.value) return ok(legacyDir);
+    }
+  }
+  return ok(storeDir);
+}
+
+/** Report a valid legacy store that the Git project did not select. Read it without any change. */
+export function unusedLegacyStoreNote(p: Pick<ProjectRef, 'root' | 'storeDir'>) {
+  if (p.storeDir !== join(p.root, NAMES.gitDir, NAMES.gitStoreDir) || !readProjectRecord({ root: p.root }).ok) return undefined;
+  return `An older store in ${NAMES.dataDir}/ is not in use. Its sessions stay on disk.` as const;
+}
 
 function resolved(root: string, commonDir: string | null): Result<ProjectLocation> {
-  const value = Object.freeze({ root, commonDir });
+  const storeDir = commonDir === null ? ok(storePath({ root }, NAMES.dataDir)) : selectGitStore(root, commonDir);
+  if (!storeDir.ok) return storeDir;
+  const value = Object.freeze({ root, commonDir, storeDir: storeDir.value });
   resolvedProjects.add(value);
   return ok(value);
 }
@@ -33,10 +80,10 @@ function physicalDir(cwd: string): Result<string> {
   }
 }
 
-function resolve(cwd: string, fresh: boolean): Result<ProjectLocation> {
+function resolve(cwd: string, fresh: boolean, gitCall?: () => GitCall): Result<ProjectLocation> {
   const path = physicalDir(cwd);
   if (!path.ok) return path;
-  const git = gitCommonDir(path.value);
+  const git = gitCommonDir(path.value, gitCall?.());
   if (!git.ok) return git;
   if (git.value !== null) {
     if (basename(git.value) !== NAMES.gitDir) return err('NOT_A_PROJECT');
@@ -55,7 +102,7 @@ function resolve(cwd: string, fresh: boolean): Result<ProjectLocation> {
     if (nearest === undefined) {
       const guard = guardPath({ root: ancestor }, PROJECT_PATH, 'read');
       if (!guard.ok) return guard;
-      const file = inspectPrivate(join(ancestor, PROJECT_PATH), 'file');
+      const file = inspectPrivate(storePath({ root: ancestor }, PROJECT_PATH), 'file');
       if (!file.ok) return file;
       if (file.value !== undefined) nearest = ancestor;
     }
@@ -90,25 +137,22 @@ export function resolveInstallProject(cwd: string): Result<ProjectLocation> {
   return root.ok ? location : root;
 }
 
-function checkIdentity(location: ProjectLocation): Result<ProjectId> {
-  const id = readProjectId(location);
-  if (!id.ok) return id;
+function checkIdentity(location: ProjectLocation): Result<ProjectFile> {
+  const record = readProjectRecord(location);
+  if (!record.ok) return record;
   if (location.commonDir === null) {
     const gitMarker = statPath(join(location.root, NAMES.gitDir));
-    return gitMarker.ok && gitMarker.value === undefined ? id : err('NOT_ACTIVE');
+    return gitMarker.ok && gitMarker.value === undefined ? record : err('NOT_ACTIVE');
   }
-  const guard = checkCommonDirFile(location, NAMES.anchor);
-  if (!guard.ok) return guard;
-  const bytes = readPrivate(join(location.commonDir, NAMES.anchor), 64);
-  if (!bytes.ok) return bytes.error.code === 'UNTRUSTED_FILE' ? bytes : err('NOT_ACTIVE');
-  const text = bytes.value.toString('utf8');
-  const parsed = parseProjectId(text.endsWith('\n') ? text.slice(0, -1) : text);
-  return parsed.ok && parsed.value === id.value ? id : err('NOT_ACTIVE');
+  const anchor = readAnchorId(location);
+  if (!anchor.ok) return anchor;
+  return anchor.value === record.value.project_id ? record : err('NOT_ACTIVE');
 }
 
-function active(location: ProjectLocation, projectId: ProjectId): Result<ProjectRef> {
-  const ref = Object.freeze({ root: location.root, projectId }) as ProjectRef;
+function active(location: ProjectLocation, record: ProjectFile): Result<ProjectRef> {
+  const ref = Object.freeze({ root: location.root, storeDir: location.storeDir, projectId: record.project_id }) as ProjectRef;
   activeProjects.set(ref, location);
+  if (record.managed === true) managedProjects.add(ref);
   return ok(ref);
 }
 
@@ -125,26 +169,50 @@ export function resolveHookProject(dir: string | undefined, payload?: HookPayloa
   const cwd = dir === undefined ? parsed.value && firstSourceCwd(parsed.value, configDir) : ok(dir);
   if (cwd === undefined) return err('NOT_A_PROJECT');
   if (!cwd.ok) return cwd;
-  const location = resolveProject(cwd.value);
+  const location = resolve(cwd.value, false, () => ({ directGit: findDirectGit(), timeoutMs: HOOK_GIT_TIMEOUT_MS }));
   return location.ok ? checkActiveProjectFast(location.value) : location;
 }
 
-export function checkActiveProject(root: string): Result<ProjectRef> {
+export function checkLegacyGitStore(location: ProjectLocation, mode: 'active' | 'install' = 'active'): Result<void> {
+  if (location.commonDir === null || location.storeDir !== storePath({ root: location.root }, NAMES.dataDir)) return ok(undefined);
+  const tracked = gitTracked(location.root, NAMES.dataDir);
+  if (!tracked.ok) return tracked;
+  if (tracked.value) return err('TRACKED_FILES');
+  const relative = join(NAMES.dataDir, NAMES.ignoreFile);
+  const safe = guardPath(location, relative, 'read');
+  if (!safe.ok) return safe;
+  if (mode === 'install') {
+    const file = inspectPrivate(storePath(location, relative), 'file');
+    if (!file.ok) return file;
+    if (file.value === undefined) return ok(undefined);
+  }
+  const ignored = gitIgnored(location.root, archivePath(''));
+  if (!ignored.ok) return ignored;
+  return ignored.value ? ok(undefined) : err('NOT_IGNORED');
+}
+
+type NotesProject = { readonly project: ProjectRef; readonly consentPath: string | undefined };
+export function checkActiveProject(root: string, purpose: 'notes'): Result<NotesProject>;
+export function checkActiveProject(root: string): Result<ProjectRef>;
+export function checkActiveProject(root: string, purpose?: 'notes'): Result<ProjectRef | NotesProject> {
   const location = resolveProject(root);
   if (!location.ok) return location;
   const id = checkIdentity(location.value);
-  if (!id.ok) return id;
-  if (location.value.commonDir !== null) {
-    const tracked = gitTracked(location.value.root, NAMES.dataDir);
-    if (!tracked.ok) return tracked;
-    if (tracked.value) return err('TRACKED_FILES');
-    const ignoreFile = guardPath(location.value, join(NAMES.dataDir, NAMES.ignoreFile), 'read');
-    if (!ignoreFile.ok) return ignoreFile;
-    const ignored = gitIgnored(location.value.root, archivePath(''));
-    if (!ignored.ok) return ignored;
-    if (!ignored.value) return err('NOT_IGNORED');
+  if (!id.ok && purpose === 'notes' && id.error.code === 'NOT_ACTIVE') {
+    const safe = guardPath(location.value, PROJECT_PATH, 'read');
+    const file = safe.ok ? statPath(storePath(location.value, PROJECT_PATH)) : safe;
+    if (!file.ok || file.value !== undefined) return err('BAD_INPUT');
   }
-  return active(location.value, id.value);
+  if (!id.ok) return id;
+  const legacy = checkLegacyGitStore(location.value);
+  const project = legacy.ok ? active(location.value, id.value) : legacy;
+  if (!project.ok || purpose !== 'notes') return project;
+  return ok({ project: project.value, consentPath: id.value.managed ? id.value.consent_file ?? '' : undefined });
+}
+
+/** The real Git common folder of a checked project. */
+export function commonDirOf(p: ProjectRef): string | null {
+  return activeProjects.get(p)?.commonDir ?? null;
 }
 
 /** Recheck the identity on disk without invoking Git. */
@@ -155,5 +223,6 @@ export function recheckProject(p: ProjectRef): Result<ProjectLocation> {
   if (!physical.ok || physical.value !== location.root) return err('NOT_ACTIVE');
   const id = checkIdentity(location);
   if (!id.ok) return id;
-  return id.value === p.projectId ? ok(location) : err('NOT_ACTIVE');
+  if (id.value.project_id !== p.projectId || (standaloneWorkers.has(p) && id.value.managed === true)) return err('NOT_ACTIVE');
+  return ok(location);
 }

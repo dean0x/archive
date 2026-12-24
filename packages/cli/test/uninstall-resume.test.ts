@@ -29,7 +29,8 @@ async function initialized(git: boolean) {
   roots.push(root);
   const context = contextFor(root);
   expect(await runInit(context)).toMatchObject({ exitCode: 0, stdout: ['initialized'] });
-  return { root, context, firstId: unwrap(checkActiveProject(root)).projectId };
+  const { storeDir, projectId: firstId } = unwrap(checkActiveProject(root));
+  return { root, context, storeDir, firstId };
 }
 
 /** Stop a purge of the initialized project right after one step, as a crash does. */
@@ -42,15 +43,16 @@ const POINTS = ['renamed', 'synced', 'removed', 'anchor-removed'] as const;
 const STOPS = POINTS.flatMap(point => [true, false].map(git => [point, git] as const));
 
 it.each(STOPS)('finishes a purge that was killed after the step %s (Git: %s), and a later init makes a new project', async (point, git) => {
-  const { root, context, firstId } = await initialized(git);
+  const { root, context, storeDir, firstId } = await initialized(git);
+  expect(await runUninstall(context, { purge: false })).toMatchObject({ exitCode: 0 });
   killPurgeAfter(root, point);
   const second = await runUninstall(context, { purge: true });
   // A stop before the anchor goes leaves work for the command. A stop after the last step leaves none.
   const workLeft = point === 'renamed' || point === 'synced' || (git && point === 'removed');
   if (workLeft) expect(second).toEqual({ exitCode: 0, stdout: ['purge finished'], stderr: [] });
-  else expect(second).toMatchObject({ exitCode: 1, stdout: [], stderr: [expect.stringMatching(git ? /^NOT_ACTIVE: / : /^NOT_A_PROJECT: /)] });
-  expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
-  expect(tempNames(root)).toEqual([]);
+  else expect(second).toEqual({ exitCode: 0, stdout: ['No store was found. No owned hook entries were found.'], stderr: [] });
+  expect(existsSync(storeDir)).toBe(false);
+  expect(tempNames(git ? join(root, NAMES.gitDir) : root)).toEqual([]);
   expect(existsSync(anchorPath(root))).toBe(false);
   expect(await runInit(context)).toMatchObject({ exitCode: 0, stdout: ['initialized'] });
   expect(unwrap(checkActiveProject(root)).projectId).not.toBe(firstId);
@@ -58,6 +60,7 @@ it.each(STOPS)('finishes a purge that was killed after the step %s (Git: %s), an
 
 it('reports the data of a stopped purge in doctor, and reports nothing more after the finish', async () => {
   const { root, context } = await initialized(true);
+  expect(await runUninstall(context, { purge: false })).toMatchObject({ exitCode: 0 });
   killPurgeAfter(root, 'renamed');
   const stopped = await runDoctor(context);
   expect(stopped.exitCode).toBe(1);
@@ -71,6 +74,7 @@ it('reports the data of a stopped purge in doctor, and reports nothing more afte
 
 it('refuses to finish a purge in a project folder that other users can write, explains it in doctor, and finishes after the mode is fixed', async () => {
   const { root, context } = await initialized(true);
+  expect(await runUninstall(context, { purge: false })).toMatchObject({ exitCode: 0 });
   killPurgeAfter(root, 'renamed');
   chmodSync(root, 0o777);
   const before = snapshot(root);

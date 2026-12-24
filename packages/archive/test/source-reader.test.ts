@@ -7,9 +7,9 @@ import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { captureSession, eventsFileText, storedEvents, storedFile } from '../../../tests/helpers/session-capture.js';
 import {
-  appendSourceFile, assistantEntry, jsonl, sourceFolder, summaryEntry, text, userEntry, writeSourceFile,
+  appendSourceFile, assistantEntry, inProcessRunner, jsonl, sourceFolder, summaryEntry, text, userEntry, writeSourceFile,
 } from '../../../tests/helpers/transcript.js';
-import { parseSession } from '../src/parser/session.js';
+import { MAX_BATCH_BYTES, parseSession } from '../src/parser/session.js';
 import { FINGERPRINT_BYTES, MAX_LINE_BYTES, readSourceLines } from '../src/parser/source-reader.js';
 import type { ReadOptions, ReadOutcome } from '../src/parser/source-reader.js';
 import { checkActiveProject } from '../src/project.js';
@@ -216,6 +216,16 @@ it('skips the events that a capture appended before it stopped at the offsets wr
   const rerun = await captureSession(p, SESSION, { sources: sources(path) });
   expect(rerun.written).toMatchObject({ outcome: 'published', appended: 2, eventCount: 5 });
   expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['turn 1', 'turn 2', 'turn 3', 'turn 4', 'turn 5']);
+});
+
+it('gets past a full batch of skipped lines before the first managed event', async () => {
+  const path = writeSourceFile(folder, 'a.jsonl', jsonl([summaryEntry('untimed'), 'x'.repeat(MAX_BATCH_BYTES), ...entries(1, 2)]));
+  const parsed = unwrap(await parseSession({
+    p, sessionId: SESSION, sources: sources(path), head: null, endedAt: null, runner: inProcessRunner,
+    consentAt: '2000-01-01T00:00:00.000Z',
+  }));
+  expect(parsed.skippedSummaries).toBe(1);
+  expect(parsed.batch?.events.map(event => event.text)).toEqual(['turn 1']);
 });
 
 it('takes a source of many entries in batches of at most 1,000 events', async () => {

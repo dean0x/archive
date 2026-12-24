@@ -1,11 +1,10 @@
 import { err } from '@internal/contract';
 import type { FeedbackInput, ProjectRef, Result } from '@internal/contract';
 import type { ShellResult } from '../core/errors.js';
-import type { ClaimHandle } from './claims.js';
 import type { Store, StoreDeadline } from './db.js';
 import type { ArchivePort } from './ports.js';
 import { commitPlan, readOutbox } from './store.js';
-import type { OutboxRow } from './store.js';
+import type { OutboxRow, WriteGuard } from './store.js';
 
 // The feedback of a worker run (AC-9): at most 20 outbox rows, each one awaited. A row leaves the outbox only after
 // the archive acknowledged it, and a crash between the two repeats one row at most (the archive has no idempotency key).
@@ -32,7 +31,7 @@ export interface FeedbackRun {
   readonly store: Store;
   readonly p: ProjectRef;
   readonly archive: FeedbackArchive;
-  readonly claim: ClaimHandle;
+  readonly guard: WriteGuard;
   readonly nowMs: number;
   readonly deadline: () => StoreDeadline;
   /** Waits for a promise unless the run is ended. It gives `undefined` when the run ended first. */
@@ -45,9 +44,9 @@ function inputOf(row: OutboxRow): FeedbackInput {
   return { kind: row.kind, item_id: row.itemId, session_id: row.sessionId, citation: row.citation, note: row.note };
 }
 
-async function append(archive: FeedbackArchive, p: ProjectRef, row: OutboxRow): Promise<Result<{ readonly id: string }>> {
+async function append(archive: FeedbackArchive, p: ProjectRef, row: OutboxRow, consent?: () => boolean): Promise<Result<{ readonly id: string }>> {
   try {
-    return await archive.appendFeedback(p, inputOf(row));
+    return await archive.appendFeedback(p, inputOf(row), consent);
   } catch {
     return err('INTERNAL');
   }
@@ -62,10 +61,12 @@ function stopOn(code: string): FeedbackStop {
 export async function deliverFeedback(run: FeedbackRun): Promise<ShellResult<FeedbackReport>> {
   const rows = readOutbox(run.store, run.deadline());
   if (!rows.ok) return rows;
-  const guard = { generation: run.claim.generation, claimToken: run.claim.token };
+  const { guard } = run;
+  const consent = guard.consentId === undefined ? undefined : guard.isCurrent;
   let sent = 0;
   for (const row of rows.value) {
-    const result = await run.until(append(run.archive, run.p, row));
+    if (consent?.() === false) return { ok: true, value: { stop: 'stale', sent } };
+    const result = await run.until(append(run.archive, run.p, row, consent));
     if (result === undefined) return { ok: true, value: { stop: 'aborted', sent } };
     if (!result.ok) {
       const { code } = result.error;

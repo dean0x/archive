@@ -1,20 +1,20 @@
+import { storePath } from '@internal/archive';
 import type { BigIntStats } from 'node:fs';
 import { join } from 'node:path';
-import { ERROR_CODES, NAMES, err, ok, parseSessionId } from '@internal/contract';
+import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
-import { CURATION_ERROR_CODES } from '../core/errors.js';
+import { ERROR_LOG_CAP, LOG_CODES, callLine, scanCalls } from './call-history.js';
+import type { CallCode, CallLine } from './call-history.js';
 import { appendWithin, createEmptyFile, inspectLeaf, renameLeaf, withUmask } from './fsguard.js';
+import type { FileGuard } from './guarded-file.js';
 import { archive } from './ports.js';
 import type { ArchivePort } from './ports.js';
 
-export const ERROR_LOG_CAP = 256 * 1024;
+export { ERROR_LOG_CAP };
 
 const PRIVATE_UMASK = 0o077;
 const MAX_LENGTH = 0x7fffffff;
 const DIR = join(NAMES.dataDir, NAMES.curationDir);
-const LOG = join(DIR, NAMES.errorLog);
-const ROTATED = join(DIR, `${NAMES.errorLog}.1`);
-const CODES: ReadonlySet<unknown> = new Set<unknown>([...ERROR_CODES, ...CURATION_ERROR_CODES]);
 
 /** The names of the fields a refusal can point at. A name is never a value. */
 export const SAFE_FIELDS = Object.freeze([
@@ -35,7 +35,7 @@ function count(value: unknown, max: number): boolean {
 function encode(input: unknown): Result<Buffer> {
   if (typeof input !== 'object' || input === null) return err('BAD_INPUT');
   const { code, field, length, sessionId, seq } = input as Record<string, unknown>;
-  if (!CODES.has(code)) return err('BAD_INPUT');
+  if (!LOG_CODES.has(code)) return err('BAD_INPUT');
   if (field !== undefined && !FIELDS.has(field)) return err('BAD_INPUT');
   if (length !== undefined && !count(length, MAX_LENGTH)) return err('BAD_INPUT');
   if (seq !== undefined && !count(seq, Number.MAX_SAFE_INTEGER)) return err('BAD_INPUT');
@@ -44,13 +44,13 @@ function encode(input: unknown): Result<Buffer> {
   return ok(Buffer.from(JSON.stringify({ code, field, length, sessionId: session.value, seq })));
 }
 
-function guardedLeaf(p: ProjectRef, guard: ErrorLogArchive, relative: string): Result<BigIntStats | undefined> {
+function guardedLeaf(p: ProjectRef, guard: FileGuard, relative: string): Result<BigIntStats | undefined> {
   const guarded = guard.guardPath(p, relative, 'write');
-  return guarded.ok ? inspectLeaf(join(p.root, relative), 'file') : guarded;
+  return guarded.ok ? inspectLeaf(storePath(p, relative), 'file') : guarded;
 }
 
 function append(path: string, existing: BigIntStats, line: Buffer): Result<'appended' | 'full'> {
-  return appendWithin(path, existing, line, ERROR_LOG_CAP);
+  return appendWithin(path, existing, line, ERROR_LOG_CAP, 'line');
 }
 
 function startLog(path: string, line: Buffer): Result<void> {
@@ -69,27 +69,76 @@ export function logCurationError(p: ProjectRef, input: unknown, options: ErrorLo
   const guard = options.archive ?? archive;
   const encoded = encode(input);
   if (!encoded.ok) return encoded;
+  return appendRotating(p, guard, NAMES.errorLog, encoded.value, guard.scanSecrets);
+}
+
+function appendRotating(
+  p: ProjectRef, guard: FileGuard, name: string, bytes: Buffer, scanSecrets?: ErrorLogArchive['scanSecrets'],
+): Result<void> {
+  const logName = join(DIR, name);
+  const rotatedName = `${logName}.1`;
   return withUmask(PRIVATE_UMASK, () => {
     const dirGuard = guard.guardPath(p, DIR, 'write');
     if (!dirGuard.ok) return dirGuard;
-    const dir = inspectLeaf(join(p.root, DIR), 'directory');
+    const dir = inspectLeaf(storePath(p, DIR), 'directory');
     if (!dir.ok) return dir;
     if (dir.value === undefined) return err('NOT_FOUND');
-    const log = guardedLeaf(p, guard, LOG);
+    const log = guardedLeaf(p, guard, logName);
     if (!log.ok) return log;
-    const rotated = guardedLeaf(p, guard, ROTATED);
+    const rotated = guardedLeaf(p, guard, rotatedName);
     if (!rotated.ok) return rotated;
 
-    const scan = guard.scanSecrets(encoded.value.toString('utf8'));
-    if (!scan.ok || scan.value.hits.length > 0) return ok(undefined);
+    if (scanSecrets !== undefined) {
+      const scan = scanSecrets(bytes.toString('utf8'));
+      if (!scan.ok || scan.value.hits.length > 0) return ok(undefined);
+    }
 
-    const line = Buffer.concat([encoded.value, Buffer.from('\n')]);
-    const path = join(p.root, LOG);
+    const line = Buffer.concat([bytes, Buffer.from('\n')]);
+    const path = storePath(p, logName);
     if (log.value === undefined) return startLog(path, line);
     const written = append(path, log.value, line);
     if (!written.ok) return written;
     if (written.value === 'appended') return ok(undefined);
-    const moved = renameLeaf(path, log.value, join(p.root, ROTATED));
+    const moved = renameLeaf(path, log.value, storePath(p, rotatedName));
     return moved.ok ? startLog(path, line) : moved;
   });
+}
+
+/** Write one line of fixed fields. None can contain model text. */
+export function logCuratorCall(p: ProjectRef, line: CallLine, guard: FileGuard): Result<void> {
+  const record = callLine(line);
+  if (record === undefined) return err('BAD_INPUT');
+  return appendRotating(p, guard, NAMES.curatorCallLog, Buffer.from(JSON.stringify(record)));
+}
+
+interface CallDay {
+  readonly day: string;
+  readonly calls: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly unknownInput: number;
+  readonly unknownOutput: number;
+}
+
+export interface CallSummary {
+  readonly curator: CallCode;
+  readonly days: readonly CallDay[];
+}
+
+/** Read only complete, validated lines from the two bounded private files. */
+export function readCuratorCalls(p: ProjectRef, guard: FileGuard): Result<CallSummary> {
+  const days = new Map<string, CallDay>();
+  const latest = scanCalls(p, guard, record => {
+    const day = record.at.slice(0, 10);
+    const total = days.get(day);
+    days.set(day, {
+      day, calls: (total?.calls ?? 0) + 1,
+      inputTokens: (total?.inputTokens ?? 0) + (record.inputTokens ?? 0),
+      outputTokens: (total?.outputTokens ?? 0) + (record.outputTokens ?? 0),
+      unknownInput: (total?.unknownInput ?? 0) + Number(record.inputTokens === null),
+      unknownOutput: (total?.unknownOutput ?? 0) + Number(record.outputTokens === null),
+    });
+  });
+  if (!latest.ok) return latest;
+  return ok({ curator: latest.value, days: [...days.keys()].sort().flatMap(day => days.get(day) ?? []) });
 }

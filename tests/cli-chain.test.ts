@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { checkActiveProject } from '@internal/archive';
 import { HOOK_EVENTS, NAMES, parseSessionId } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
+import { DEVFLOW_DIR } from '../packages/curation/src/core/devflow-config.js';
 import { INDEX_FILE, encodeIndexFile } from '../packages/curation/src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../packages/curation/src/core/render.js';
 import type { ShellResult } from '../packages/curation/src/core/errors.js';
@@ -68,7 +69,8 @@ async function waitFor(done: () => boolean): Promise<boolean> {
   return done();
 }
 
-const dataPath = (root: string, ...parts: string[]) => join(root, NAMES.dataDir, ...parts);
+const dataPath = (root: string, ...parts: string[]) => existsSync(join(root, NAMES.gitDir))
+  ? join(root, NAMES.gitDir, NAMES.gitStoreDir, ...parts) : join(root, NAMES.dataDir, ...parts);
 const curationPath = (root: string, ...parts: string[]) => dataPath(root, NAMES.curationDir, ...parts);
 const settingsPath = (root: string) => join(root, NAMES.claudeDir, NAMES.settingsLocal);
 const curationRecords = (root: string) => readdirSync(join(root, NAMES.gitDir)).filter(name => name.startsWith(NAMES.anchorPrefix) && name.includes(NAMES.curationDir));
@@ -77,6 +79,16 @@ const curationRecords = (root: string) => readdirSync(join(root, NAMES.gitDir)).
 function archiveIdle(root: string): boolean {
   const queue = dataPath(root, NAMES.archiveDir, NAMES.queueDir);
   return !existsSync(dataPath(root, NAMES.archiveDir, NAMES.workerPid)) && (!existsSync(queue) || readdirSync(queue).length === 0);
+}
+
+/** What keeps the archive from idle, for a failed wait: the pid file, the names in the queue and the error log. */
+function archiveLeftovers(root: string): string {
+  const path = (name: string): string => dataPath(root, NAMES.archiveDir, name);
+  return JSON.stringify({
+    worker: existsSync(path(NAMES.workerPid)),
+    queue: existsSync(path(NAMES.queueDir)) ? readdirSync(path(NAMES.queueDir)) : [],
+    errors: existsSync(path(NAMES.errorLog)) ? readFileSync(path(NAMES.errorLog), 'utf8') : '',
+  });
 }
 
 /** The curation worker has run once and given its claim back: the spawn stamp moved and no claim row is left. */
@@ -108,7 +120,10 @@ function contextOf(stdout: string): string {
 /** The index file as a writer of curation makes it, for the project that `init` made. */
 function writeIndexFile(root: string): void {
   const project = unwrap(checkActiveProject(root));
-  const bytes = unwrap(encodeIndexFile({ project: project.projectId, generation: 1, revision: 1, text: INDEX_TEXT }));
+  const bytes = unwrap(encodeIndexFile({
+    project: project.projectId, generation: 1, revision: 1, text: INDEX_TEXT,
+    items: [{ id: shellValue(parseItemId('line-123456789abc')), title: 'Line title', body: 'Line body', why: 'Line reason' }],
+  }));
   unwrap(writeGuarded(project, INDEX_FILE, bytes, { archive }));
 }
 
@@ -150,7 +165,7 @@ it('runs init, the hook, curation status and uninstall --purge through the bin, 
   expect(started).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   expect(contextOf(started.stdout)).not.toContain(CONTEXT_FRAME);
   expect(await waitFor(() => curationWorkerDone(root))).toBe(true);
-  expect(await waitFor(() => archiveIdle(root))).toBe(true);
+  expect(await waitFor(() => archiveIdle(root)) || archiveLeftovers(root)).toBe(true);
 
   const status = run(root, ['curation', 'status']);
   expect(status).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
@@ -158,7 +173,7 @@ it('runs init, the hook, curation status and uninstall --purge through the bin, 
   expect(status.stdout).toContain('review due: no\n');
 
   const purge = run(root, ['uninstall', '--purge']);
-  expect(purge).toMatchObject({ kind: 'clean', status: 0, stdout: 'uninstalled and purged\n', stderr: '' });
+  expect(purge).toMatchObject({ kind: 'clean', status: 0, stdout: `Remove the store ${dataPath(root)}\nuninstalled and purged\n`, stderr: '' });
   expect(existsSync(curationPath(root))).toBe(false);
   expect(existsSync(dataPath(root))).toBe(false);
   expect(curationRecords(root)).toEqual([]);
@@ -170,17 +185,23 @@ it('gives the index file to a session start with the source startup and gives no
   expect(run(root, ['init'])).toMatchObject({ kind: 'clean', status: 0, stdout: 'initialized\n', stderr: '' });
   writeIndexFile(root);
   expect(existsSync(curationPath(root, INDEX_FILE))).toBe(true);
+  const ledger = join(root, DEVFLOW_DIR, NAMES.curationDir);
+  mkdirSync(ledger, { recursive: true });
+  writeFileSync(join(ledger, 'decisions.md'), 'Example old note');
+
+  const unconsented = hook(root, 'SessionStart', { source: 'startup' }, { [NAMES.consentFileEnv]: join(root, 'absent.json') });
+  expect(unconsented).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
 
   const started = hook(root, 'SessionStart', { source: 'startup' });
   expect(started).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   expect(started.stdout).toMatch(/^\{"hookSpecificOutput":\{"hookEventName":"SessionStart",/u);
   const text = contextOf(started.stdout);
-  expect(text.slice(-INDEX_TEXT.length - 1)).toBe(`\n${INDEX_TEXT}`);
+  expect(text).toContain(`To search notes, run: '${process.execPath}' '${realpathSync(bin)}' notes\nlesson: Line one`);
   expect(text.split(CONTEXT_FRAME)).toHaveLength(2);
 
   // The worker that the start launched may refresh the index file. Let it finish, then write the file again.
   expect(await waitFor(() => curationWorkerDone(root))).toBe(true);
-  expect(await waitFor(() => archiveIdle(root))).toBe(true);
+  expect(await waitFor(() => archiveIdle(root)) || archiveLeftovers(root)).toBe(true);
   writeIndexFile(root);
   expect(existsSync(curationPath(root, INDEX_FILE))).toBe(true);
 
@@ -188,8 +209,8 @@ it('gives the index file to a session start with the source startup and gives no
   expect(resumed).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   expect(contextOf(resumed.stdout)).not.toContain(CONTEXT_FRAME);
 
-  expect(await waitFor(() => archiveIdle(root))).toBe(true);
-  expect(run(root, ['uninstall', '--purge'])).toMatchObject({ kind: 'clean', status: 0, stdout: 'uninstalled and purged\n', stderr: '' });
+  expect(await waitFor(() => archiveIdle(root)) || archiveLeftovers(root)).toBe(true);
+  expect(run(root, ['uninstall', '--purge'])).toMatchObject({ kind: 'clean', status: 0, stdout: `Remove the store ${dataPath(root)}\nuninstalled and purged\n`, stderr: '' });
 }, 80_000);
 
 // TP-115

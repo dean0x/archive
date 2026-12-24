@@ -24,7 +24,7 @@ function isRegularFile(path: string): Result<boolean> {
   return stat.value.isFile() ? ok(true) : err('UNTRUSTED_FILE');
 }
 
-function subagentSources(folderPath: string, sessionId: SessionId): Result<readonly SessionSource[]> {
+function subagentSources(folderPath: string, sessionId: SessionId, requireAll: boolean): Result<readonly SessionSource[]> {
   const dir = join(folderPath, sessionId, NAMES.subagentsDir);
   const names = listSourceDir(dir, MAX_SUBAGENT_NAMES);
   if (!names.ok) return names.error.code === 'NOT_FOUND' ? ok([]) : names;
@@ -35,8 +35,9 @@ function subagentSources(folderPath: string, sessionId: SessionId): Result<reado
     const regular = isRegularFile(path);
     // A link or another type of entry is not a source. Nothing reads it.
     if (!regular.ok || !regular.value) continue;
+    if (sources.length === MAX_SUBAGENT_SOURCES) return err('INPUT_TOO_LARGE');
     sources.push({ key: name, path });
-    if (sources.length >= MAX_SUBAGENT_SOURCES) break;
+    if (!requireAll && sources.length === MAX_SUBAGENT_SOURCES) break;
   }
   return ok(sources);
 }
@@ -44,14 +45,17 @@ function subagentSources(folderPath: string, sessionId: SessionId): Result<reado
 /**
  * Compute the sources of a session from its id alone (contract 9.1b), never from a queue item: the main source is
  * `<source root>/<folder>/<session_id>.jsonl` in one of the accepted folders, a regular file whose first entry `cwd`
- * resolves to this project. The subagent sources lie next to it. A session that no folder holds gives `NOT_FOUND`.
+ * resolves to this project. The subagent sources lie next to it. A session that no folder holds gives `NOT_FOUND`. If
+ * no folder is known to hold it and Git gave no answer for one, the result is `GIT_FAILED`.
  */
 export function locateSession(
   p: ProjectRef, root: string, folders: readonly string[], sessionId: SessionId, cache?: RootCache,
+  options: { readonly requireAll?: boolean; readonly canRead?: (() => boolean) | undefined } = {},
 ): Result<LocatedSession> {
   const id = parseSessionId(sessionId);
   if (!id.ok) return id;
   let refusal: 'NOT_FOUND' | 'UNTRUSTED_FILE' | 'NOT_A_PROJECT' = 'NOT_FOUND';
+  let gitFailed = false;
   for (const folder of folders) {
     const folderPath = join(root, folder);
     const path = join(folderPath, `${id.value}${NAMES.jsonlSuffix}`);
@@ -61,8 +65,10 @@ export function locateSession(
       continue;
     }
     if (!regular.value) continue;
+    if (options.canRead?.() === false) return err('NOT_ACTIVE');
     const owned = belongsToProject(p, path, cache);
     if (!owned.ok) {
+      gitFailed = gitFailed || owned.error.code === 'GIT_FAILED';
       refusal = owned.error.code === 'UNTRUSTED_FILE' ? 'UNTRUSTED_FILE' : 'NOT_A_PROJECT';
       continue;
     }
@@ -70,9 +76,9 @@ export function locateSession(
       refusal = 'NOT_A_PROJECT';
       continue;
     }
-    const subagents = subagentSources(folderPath, id.value);
+    const subagents = subagentSources(folderPath, id.value, options.requireAll === true);
     if (!subagents.ok) return subagents;
     return ok({ folder, main: { key: 'main', path }, subagents: subagents.value });
   }
-  return err(refusal);
+  return err(gitFailed ? 'GIT_FAILED' : refusal);
 }

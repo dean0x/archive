@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { checkActiveProject } from '../src/project.js';
 import { belongsToProject, encodeFolderName, sourceCwd, sourceRoot } from '../src/capture/source-root.js';
+import type { RootCache } from '../src/capture/source-root.js';
 
 let base: string;
 beforeEach(() => { base = realpathSync(mkdtempSync(join(homedir(), 'source-root-'))); });
@@ -140,7 +141,7 @@ describe('sourceCwd and belongsToProject', () => {
     const mine = file('c.jsonl', `${JSON.stringify({ type: 'user', cwd: p.root })}\n`);
     const theirs = file('d.jsonl', `${JSON.stringify({ type: 'user', cwd: other.root })}\n`);
     const gone = file('e.jsonl', `${JSON.stringify({ type: 'user', cwd: join(p.root, 'gone') })}\n`);
-    const cache = new Map<string, string | undefined>();
+    const cache: RootCache = new Map();
     expect(unwrap(belongsToProject(p, mine, cache))).toBe(true);
     expect(unwrap(belongsToProject(p, theirs, cache))).toBe(false);
     expect(unwrap(belongsToProject(p, gone, cache))).toBe(false);

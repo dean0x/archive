@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+import { lstatSync, realpathSync } from 'node:fs';
+import { enableCompileCache } from 'node:module';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, normalize } from 'node:path';
 import { ERROR_MESSAGES, NAMES } from '@internal/contract';
 import { helpFor, UNKNOWN_COMMAND_LINES, USAGE_LINES } from './usage.js';
 
@@ -6,6 +10,38 @@ import { helpFor, UNKNOWN_COMMAND_LINES, USAGE_LINES } from './usage.js';
 declare const __CLI_VERSION__: string;
 
 process.umask(0o077);
+
+const MAX_SETUP_ANCESTORS = 256;
+const PATH_CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
+const IF_ABSENT = { throwIfNoEntry: false } as const;
+
+function outsideProject(setup: string): boolean {
+  let folder = setup;
+  for (let depth = 0; depth < MAX_SETUP_ANCESTORS; depth += 1) {
+    if (lstatSync(join(folder, NAMES.gitDir), IF_ABSENT) || lstatSync(join(folder, NAMES.dataDir), IF_ABSENT)) return false;
+    const parent = dirname(folder);
+    if (parent === folder) return true;
+    folder = parent;
+  }
+  return false;
+}
+
+function enableHookCache(consent: string | undefined): void {
+  if (consent === undefined || !isAbsolute(consent) || normalize(consent) !== consent || PATH_CONTROL.test(consent)) return;
+  try {
+    const setup = dirname(consent);
+    // Use the managed setup folder. Do not use a project or a bundle version folder.
+    if (setup !== join(realpathSync.native(homedir()), '.devflow', NAMES.archiveDir) ||
+        !lstatSync(consent, IF_ABSENT)?.isFile() || realpathSync.native(setup) !== setup || !outsideProject(setup)) return;
+    const cache = join(setup, NAMES.compileCacheDir);
+    const stat = lstatSync(cache, IF_ABSENT);
+    if (stat !== undefined && (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0 ||
+        (stat.mode & 0o200) === 0)) return;
+    enableCompileCache(cache);
+  } catch {
+    // A cache failure must not change the hook result.
+  }
+}
 
 function exitHook(output?: string): void {
   if (output === undefined) process.exit(0);
@@ -30,6 +66,8 @@ if (help !== undefined) {
     const { runLifecycleCommand } = await import('./commands/run.js');
     const outcome = await runLifecycleCommand(command, process.argv.slice(3), {
       cwd: process.cwd(), node: process.execPath, entry: process.argv[1], env: process.env,
+      progress: line => write(process.stdout, [line]),
+      terminal: process.stdin.isTTY === true && process.stdout.isTTY === true,
     });
     write(process.stdout, outcome.stdout);
     write(process.stderr, outcome.stderr);
@@ -40,6 +78,7 @@ if (help !== undefined) {
   }
 } else if (command === 'hook') {
   try {
+    if (process.env[NAMES.internalEnv] !== '1' && extra === undefined) enableHookCache(process.env[NAMES.consentFileEnv]);
     const { readStdin } = await import('./stdin.js');
     const input = await readStdin(process.stdin);
     if (process.env[NAMES.internalEnv] === '1' || extra !== undefined) process.exit(0);
@@ -59,6 +98,15 @@ if (help !== undefined) {
     process.exitCode = outcome.exitCode;
   } catch {
     process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
+    process.exitCode = 1;
+  }
+} else if (command === 'notes') {
+  const { runNotesCommand } = await import('@dean0x/curation');
+  const report = (message: string) => process.stderr.write(`${message}\n`);
+  const result = await runNotesCommand(process.argv.slice(3), { cwd: process.cwd(), env: process.env, report });
+  if (result.ok) process.stdout.write(result.value);
+  else {
+    process.stderr.write(`${result.error.code}: ${result.error.message}\n`);
     process.exitCode = 1;
   }
 } else if (command === 'mcp') {

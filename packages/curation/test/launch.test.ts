@@ -57,6 +57,18 @@ describe('the launcher of the detached curation worker', () => {
     expect(calls[0]?.options.env).toEqual(REQUEST.env);
   });
 
+  it('starts and restarts the managed entry without dropping an empty consent path', () => {
+    const { calls, spawn } = recorder();
+    const entry = '/managed/archive.mjs';
+    const launch = createLauncher({ entry, spawn });
+    const request = { ...REQUEST, env: { ...REQUEST.env, [NAMES.consentFileEnv]: '' } };
+    launch(request);
+    launch(request);
+    expect(calls.map(call => [call.args, call.options.env])).toEqual(
+      Array(2).fill([['--disable-warning=ExperimentalWarning', entry, NAMES.curationWorkerCommand], request.env]),
+    );
+  });
+
   it('uses the node binary of the hook process by default', () => {
     const { calls, spawn } = recorder();
 

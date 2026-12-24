@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { NAMES, err, ok } from '@internal/contract';
@@ -6,6 +6,7 @@ import type { ErrorCode, FeedbackInput, SessionId } from '@internal/contract';
 import { describe, expect, it, vi } from 'vitest';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js';
 import { INDEX_FILE } from '../src/core/hook-files.js';
+import { CONTEXT_FRAME } from '../src/core/render.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemId } from '../src/core/schema.js';
 import { claimStore } from '../src/shell/claims.js';
@@ -29,6 +30,20 @@ import type { Behaviour, Rig } from './fixtures/worker-rig.js';
 useHomeTrap();
 
 const STAMP_WINDOW = 31 * MINUTE;
+
+it.each(['absent', 'version 1'])('rebuilds the %s notes index without a model call', async state => {
+  const rig = createRig();
+  storeWrites(rig, { items: [put('window', 'lesson', 'Open the window.')] });
+  const path = join(rig.project.curationDir, INDEX_FILE);
+  if (state === 'version 1') {
+    writeFileSync(path, JSON.stringify({
+      v: 1, project: rig.project.project.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}lesson: Earlier line`,
+    }), { mode: 0o600 });
+  }
+  await rig.go();
+  expect(rig.requests).toHaveLength(0);
+  expect(existsSync(path) && JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ v: 2, items: [{ title: 'Title window' }] });
+});
 
 function rows(rig: Rig, text: string, ...params: Array<string | number>): Array<Record<string, unknown>> {
   return rig.raw(db => db.prepare(text).all(...params));
@@ -128,6 +143,63 @@ describe('TP-59 either failed project check stops the worker before a claim', ()
     expect(outcome).toMatchObject({ status: 'idle', reason: 'no-anchor' });
     expect(countOf(rig, 'claims')).toBe(0);
     expect(rig.tap.calls.listRecentSessions).toBe(0);
+    expect(rig.requests).toHaveLength(0);
+  });
+});
+
+describe('worker commits during archive changes', () => {
+  it('commits a stand-alone model result while another connection holds the archive main lock', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const lock = new DatabaseSync(join(rig.project.project.storeDir, NAMES.archiveDir, NAMES.lock));
+    try {
+      rig.script(request => {
+        lock.exec('BEGIN EXCLUSIVE');
+        return { result: Promise.resolve(ok([addLesson(userCitations(request, 2))])), stop: async () => ok(undefined) };
+      });
+      expect(await rig.go()).toMatchObject({ status: 'committed' });
+      expect(rig.snapshot().items).toHaveLength(1);
+    } finally {
+      lock.close();
+    }
+  });
+
+  it('does not commit a stand-alone model result after the store becomes managed', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    const path = join(rig.project.root, NAMES.dataDir, NAMES.project);
+    rig.script(request => {
+      writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), managed: true }));
+      return { result: Promise.resolve(ok([addLesson(userCitations(request, 2))])), stop: async () => ok(undefined) };
+    });
+    await rig.go();
+    expect(rig.requests).toHaveLength(1);
+    expect(rig.snapshot().items).toHaveLength(0);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'no-consent' });
+    expect(rig.requests).toHaveLength(1);
+  });
+
+  it('does not start a model when the file changes between the progress commit and dispatch', async () => {
+    const rig = createRig();
+    const sessions = rig.seed(2, 3);
+    const path = join(rig.project.root, 'fixture-consent.json');
+    const put = (id: string, state = 'on') => writeFileSync(path, JSON.stringify({
+      v: 1, all: true, bundle: '1.0.0', projects: { [join(rig.project.root, NAMES.gitDir)]: { id, state, at: '2000-01-01T00:00:00.000Z' } },
+    }), { mode: 0o600 });
+    put('a'.repeat(32));
+    const base = rig.tap.archive;
+    const result = await rig.go({
+      env: () => ({ ...startEnv(rig.project), [NAMES.consentFileEnv]: path }),
+      archive: { ...base, readEvents: (p, id, read) => {
+        const eventPage = base.readEvents(p, id, read);
+        if (rig.snapshot(sessions).sessions.some(session => session.scanSeq > 0)) {
+          put('a'.repeat(32), 'off');
+          put('b'.repeat(32));
+        }
+        return eventPage;
+      } },
+    });
+    expect(result).toMatchObject({ status: 'stale' });
     expect(rig.requests).toHaveLength(0);
   });
 });
@@ -1248,6 +1320,51 @@ describe('the commit of a model reply', () => {
     await rig.go();
 
     expect(rig.snapshot().items[0]?.state).toBe('candidate');
+  });
+
+  it('stores an automatic addition as a candidate when its active places are full', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    storeWrites(rig, {
+      items: Array.from({ length: 10 }, (_, index) => put(`lesson${index}`, 'lesson', `Line ${index}.`)),
+      budget: { maintenanceMs: T0, lastReviewMs: T0 },
+    });
+    rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Wait for space')]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.snapshot().items.find(item => item.fields.title === 'Wait for space')?.state).toBe('candidate');
+  });
+
+  it.each(['add', 'supersede'] as const)('skips a full candidate %s and commits the rest of the reply', async kind => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    const original = put('original', 'lesson', 'Keep the original.');
+    storeWrites(rig, {
+      items: [original, ...Array.from({ length: 50 }, (_, index) => put(`pending${index}`, 'lesson', `Line ${index}.`,
+        { state: 'candidate', activeSinceMs: null }))],
+      budget: { maintenanceMs: T0, lastReviewMs: T0 },
+    });
+    const skipped = addLesson([cite(ids[1]!, 1)], 'No candidate place');
+    if (skipped.kind !== 'add') throw new Error('The helper makes an add delta');
+    rig.script(answer(() => [
+      kind === 'add' ? skipped : { ...skipped, kind, itemId: itemId('original') },
+      addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Still store this'),
+    ]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed', reason: 'committed' });
+    const { items } = rig.snapshot();
+    expect(items).toHaveLength(52);
+    expect(items.find(item => item.id === itemId('original'))).toMatchObject({
+      state: 'active', sources: [{ sessionId: ids[0], gone: false }],
+    });
+    expect(items.find(item => item.fields.title === 'No candidate place')).toBeUndefined();
+    expect(items.find(item => item.fields.title === 'Still store this')?.state).toBe('active');
+    expect(rows(rig, 'SELECT op, item_id, to_state FROM ops ORDER BY id')).toEqual([
+      { op: 'candidate-full', item_id: null, to_state: null },
+      { op: 'add', item_id: expect.any(String), to_state: 'active' },
+    ]);
+    expect(positions(rig, ids).map(([, delivered]) => delivered)).toEqual([3, 3]);
+    expect(failureOf(rig).count).toBe(0);
   });
 
   it('supersedes an active item with a replacement and records one op', async () => {

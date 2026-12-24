@@ -3,7 +3,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { NAMES } from '@internal/contract';
-import { preProcessFile } from 'typescript';
+import { createSourceFile, forEachChild, isCallExpression, preProcessFile, ScriptTarget } from 'typescript';
+import type { Node } from 'typescript';
 import { describe, expect, it } from 'vitest';
 
 const packages = fileURLToPath(new URL('../packages/', import.meta.url));
@@ -71,6 +72,57 @@ it('keeps package imports in their allowed direction and uses public entry point
   expect(forbidden).toEqual([]);
 });
 
+const projectPaths = new Set(['NAMES.claudeDir', 'NAMES.gitDir', 'NAMES.nonGitInstallLock', 'DEVFLOW_DIR']);
+const sourceJoins: Readonly<Record<string, string>> = {
+  'capture/backfill.ts': 'join(root, folder)',
+  'capture/catchup.ts': 'join(context.root, located.folder, id, NAMES.subagentsDir, key)',
+  'capture/session-source.ts': 'join(root, folder)',
+};
+
+function storeJoins(file: string, text: string): string[] {
+  const source = createSourceFile(file, text, ScriptTarget.Latest, true);
+  const violations: string[] = [];
+  let mapperJoin = file === 'guards.ts';
+  const visit = (node: Node): void => {
+    if (isCallExpression(node) && /(?:^|\.)(?:join|resolve)$/u.test(node.expression.getText(source))) {
+      const [base, path] = node.arguments.map(arg => arg.getText(source));
+      const call = node.getText(source);
+      const projectRoot = base !== undefined && /(?:^|\.)root$/u.test(base);
+      const store = path !== undefined && /^(?:NAMES\.dataDir\b|['"`]\.archive(?:[/\\'"`]|$))/u.test(path);
+      if (mapperJoin && call === 'join(p.root, NAMES.dataDir)') mapperJoin = false;
+      else if (path !== undefined && (store || (projectRoot && !projectPaths.has(path))) && call !== sourceJoins[file]) {
+        violations.push(call);
+      }
+    }
+    forEachChild(node, visit);
+  };
+  forEachChild(source, visit);
+  return violations;
+}
+
+it('finds a planted project-root join, but permits logical store names and project settings', () => {
+  const planted = 'path.join(project.root, logicalName)';
+  expect(storeJoins('example.ts', `
+    const logicalName = join(NAMES.dataDir, NAMES.state);
+    const wrong = ${planted};
+    const right = storePath(project, logicalName);
+    const settings = join(project.root, NAMES.claudeDir, NAMES.settingsLocal);
+  `)).toEqual([planted]);
+});
+
+it('builds store paths through storePath instead of joining them to the project root', () => {
+  const violations: string[] = [];
+  for (const name of [NAMES.archiveDir, NAMES.curationDir]) {
+    const source = join(packages, name, 'src');
+    for (const file of readdirSync(source, { recursive: true, encoding: 'utf8' }).filter(path => path.endsWith('.ts'))) {
+      for (const call of storeJoins(file, readFileSync(join(source, file), 'utf8'))) {
+        violations.push(`${name}/${file}: ${call}`);
+      }
+    }
+  }
+  expect(violations).toEqual([]);
+});
+
 it('allows SQLite in exactly one owner file per package', () => {
   expect(ownsSqlite(NAMES.archiveDir, 'sqlite.ts')).toBe(true);
   expect(ownsSqlite(NAMES.curationDir, join('shell', 'db.ts'))).toBe(true);
@@ -132,7 +184,7 @@ function importEdges(source: string): ImportEdge[] {
 // feedback writer and the secret scan load at their first call (`appendFeedback`, `loadSecretScan`). The curation
 // lifecycle, its commands and its worker load the same way. The name of a chunk does not make it lazy: a static import
 // of such a chunk loads it with its importer, so the walk follows that edge.
-const LAZY_CHUNK = /(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine|mcp|server|maintenance|feedback|public-scan|lifecycle|cli)-[A-Z0-9]{8}\.js$/u;
+const LAZY_CHUNK = /(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine|mcp|server|maintenance|feedback|public-scan|lifecycle|cli|notes)-[A-Z0-9]{8}\.js$/u;
 const isLazyEdge = (edge: ImportEdge): boolean => edge.dynamic && LAZY_CHUNK.test(edge.id);
 
 /** Walk the chunks that a hook loads, from the entry, at most `limit` chunks. `read` gives the text of a chunk. */
@@ -147,7 +199,8 @@ function walkHookPath(entry: string, limit: number, read: (file: string) => stri
     visited.add(file);
     const source = read(file);
     const heavy = /^\/\/ .*archive\/src\/(?:redact\/|(?:sqlite|lock|index|mcp|recall)(?:[./-]|$)).*/gmu;
-    forbidden.push(...(source.match(heavy) ?? []));
+    const curationGit = /^\/\/ .*curation\/src\/shell\/git\.ts$/gmu;
+    forbidden.push(...(source.match(heavy) ?? []), ...(source.match(curationGit) ?? []));
     for (const edge of importEdges(source)) {
       if (isLazyEdge(edge)) {
         skipped.push(edge.id);
@@ -208,11 +261,11 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
   expect(pending).toEqual([]);
   expect([...visited]).toEqual(expect.arrayContaining([expect.stringMatching(/\/hook-[^/]+\.js$/u)]));
   expect(forbidden).toEqual([]);
-  // The fourteen dynamic edges exist, each target is in the build, and no walk went into any of them. The two `./worker`
+  // Each dynamic target is in the build, and the walk did not enter it. The two `./worker`
   // edges are the runner worker of the archive and the curation worker.
   expect(skipped.map(id => id.replace(/-[A-Z0-9]{8}\.js$/u, '')).sort()).toEqual([
     './capture-worker', './cli', './doctor', './engine', './feedback', './lifecycle', './maintenance', './mcp',
-    './public-scan', './recall', './server', './service', './worker', './worker',
+    './notes', './public-scan', './recall', './server', './service', './worker', './worker',
   ]);
   const built = readdirSync(dist);
   for (const id of skipped) {

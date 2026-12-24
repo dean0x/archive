@@ -9,8 +9,8 @@ const MAX_OUTPUT = 64 * 1024;
 const MAX_TIMEOUT_MS = 10_000;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
-/** The wait of a caller that is not a hook: one second. A hook passes the time that is left of its deadline. */
-export const GIT_TIMEOUT_MS = 1_000;
+/** The wait of a caller that is not a hook. A hook passes the time that is left of its deadline. */
+export const GIT_TIMEOUT_MS = MAX_TIMEOUT_MS;
 
 /** The work folder that holds a path, and the git directory that all work folders of the repository share. */
 export interface GitCheckout {
@@ -59,7 +59,8 @@ function checkout(cwd: string, timeoutMs: number): Result<GitCheckout> {
 }
 
 function isTracked(root: string, relPath: string, timeoutMs: number): Result<boolean> {
-  const git = runGit(root, ['--literal-pathspecs', 'ls-files', '-z', '--', relPath], timeoutMs);
+  // The disk can resolve a tracked path under a different spelling.
+  const git = runGit(root, ['ls-files', '-z', '--', `:(icase,literal)${relPath}`], timeoutMs);
   if (!git.ok) return git;
   const stdout = git.value;
   if (stdout.length > 0 && stdout.at(-1) !== 0) return err('IO_ERROR');

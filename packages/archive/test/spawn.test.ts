@@ -57,6 +57,16 @@ describe('spawnWorker', () => {
     });
   });
 
+  it.each(['/managed/consent.json', '', 'relative/consent.json'])('keeps a managed environment across capture starts: %j', value => {
+    const { calls, spawn } = recorder();
+    const options = { entry: '/managed/archive.mjs', env: { [NAMES.consentFileEnv]: value }, spawn };
+    unwrap(spawnWorker(p, options));
+    unwrap(spawnWorker(p, options));
+    expect(calls.map(call => [call.args, call.options.env?.[NAMES.consentFileEnv]])).toEqual(
+      Array(2).fill([['--disable-warning=ExperimentalWarning', options.entry, NAMES.captureWorkerCommand], value]),
+    );
+  });
+
   it('leaves a variable out that the parent does not have', () => {
     expect(Object.keys(workerEnv({ PATH: '/usr/bin' }, p.root)).sort()).toEqual(
       ['PATH', NAMES.internalEnv, NAMES.projectRootEnv].sort(),

@@ -1,49 +1,138 @@
 import { execFileSync } from 'node:child_process';
-import { isAbsolute, normalize } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { NAMES, err, ok, parseCommitSha } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { statPath } from './fsx.js';
 
-const TIMEOUT_MS = 1_000;
+/** The wait of a command or a worker. A slow start of Git must not look like a folder without a project. */
+const GIT_TIMEOUT_MS = 10_000;
+/** The wait of a hook, which runs inside a session. */
+export const HOOK_GIT_TIMEOUT_MS = 1_000;
 const MAX_OUTPUT = 1024 * 1024;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const NO_REPO = Buffer.from(`fatal: not a git repository (or any of the parent directories): ${NAMES.gitDir}\n`);
 
 type GitExit = { readonly status: 0 | 1 | 128; readonly stdout: Buffer; readonly stderr: Buffer };
 
-// Use Git's argv and exit status. Do not inherit Git variables that redirect its searches.
-function runGit(cwd: string, args: readonly string[]): Result<GitExit> {
-  if (!isAbsolute(cwd) || CONTROL.test(cwd)) return err('NOT_A_PROJECT');
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  try {
-    const stdout = execFileSync('git', args, {
-      cwd, env: { ...env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_DISCOVERY_ACROSS_FILESYSTEM: '1' },
-      shell: false, timeout: TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    return ok({ status: 0, stdout, stderr: Buffer.alloc(0) });
-  } catch (cause) {
-    if (typeof cause === 'object' && cause !== null && 'status' in cause &&
-      (cause.status === 1 || cause.status === 128) && 'stdout' in cause && 'stderr' in cause &&
-      Buffer.isBuffer(cause.stdout) && Buffer.isBuffer(cause.stderr)) {
-      return ok({ status: cause.status, stdout: cause.stdout, stderr: cause.stderr });
-    }
-    return err('IO_ERROR');
-  }
+/** How a hook calls Git: its direct program, if one is known, and its shorter wait. */
+export interface GitCall {
+  readonly directGit?: string | undefined;
+  readonly timeoutMs?: number;
 }
 
-export function gitCommonDir(cwd: string): Result<string | null> {
-  const git = runGit(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--is-inside-work-tree', '--is-bare-repository']);
-  if (!git.ok) return err('NOT_A_PROJECT');
+// Use Git's argv and exit status. Do not inherit Git variables that redirect its searches.
+// A Git that does not start, or that is stopped at the limit, gives GIT_FAILED: its answer is not known.
+function runGit(cwd: string, args: readonly string[], { directGit, timeoutMs = GIT_TIMEOUT_MS }: GitCall = {}): Result<GitExit> {
+  if (!isAbsolute(cwd) || CONTROL.test(cwd)) return err('NOT_A_PROJECT');
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const programs = directGit === undefined ? ['git'] : [directGit, 'git'];
+  for (const program of programs) {
+    try {
+      const stdout = execFileSync(program, args, {
+        cwd, env: { ...env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_DISCOVERY_ACROSS_FILESYSTEM: '1' },
+        shell: false, timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return ok({ status: 0, stdout, stderr: Buffer.alloc(0) });
+    } catch (cause) {
+      if (typeof cause === 'object' && cause !== null && 'status' in cause) {
+        if (program !== 'git' && cause.status === null && 'code' in cause &&
+          (cause.code === 'ENOENT' || cause.code === 'EACCES')) continue;
+        if ((cause.status === 1 || cause.status === 128) && 'stdout' in cause && 'stderr' in cause &&
+          Buffer.isBuffer(cause.stdout) && Buffer.isBuffer(cause.stderr)) {
+          return ok({ status: cause.status, stdout: cause.stdout, stderr: cause.stderr });
+        }
+      }
+      return err('GIT_FAILED');
+    }
+  }
+  return err('GIT_FAILED');
+}
+
+type GitLayout = { readonly common: string; readonly admin: string; readonly top: string };
+
+function absoluteGitPath(path: string | undefined): path is string {
+  return path !== undefined && isAbsolute(path) && normalize(path) === path && !CONTROL.test(path);
+}
+
+const MAX_MARKER_ANCESTORS = 256;
+
+type MarkerScan = { readonly physical: string; readonly marker: string | null };
+
+/** Find at most one Git marker. An uncertain result needs the full Git probe. */
+function scanMarkers(cwd: string): MarkerScan | undefined {
+  if (!isAbsolute(cwd) || CONTROL.test(cwd)) return undefined;
+  let physical: string;
+  try { physical = realpathSync.native(cwd); } catch { return undefined; }
+  let marker: string | null = null;
+  let folder = physical;
+  for (let depth = 0; depth < MAX_MARKER_ANCESTORS; depth += 1) {
+    const dotGit = statPath(join(folder, NAMES.gitDir));
+    if (!dotGit.ok) return undefined;
+    // A bare repository has no .git entry, but Git still needs HEAD.
+    const found = dotGit.value === undefined ? statPath(join(folder, 'HEAD')) : dotGit;
+    if (!found.ok) return undefined;
+    if (found.value !== undefined) {
+      if (marker !== null) return undefined;
+      marker = folder;
+    }
+    const parent = dirname(folder);
+    if (parent === folder) return { physical, marker };
+    folder = parent;
+  }
+  return undefined;
+}
+
+function strictlyAbove(parent: string, path: string): boolean {
+  return path !== parent && path.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
+}
+
+function gitLayout(cwd: string, call: GitCall): Result<GitLayout | null> {
+  const scan = scanMarkers(cwd);
+  if (scan === undefined) return probeLayout(cwd, true, call);
+  const short = probeLayout(cwd, false, call);
+  if (!short.ok || short.value === null) return short;
+  const { top } = short.value;
+  if ((top !== scan.physical && !strictlyAbove(top, scan.physical)) ||
+      (scan.marker !== null && strictlyAbove(scan.marker, top))) return probeLayout(cwd, true, call);
+  return short;
+}
+
+function probeLayout(cwd: string, checkSuperproject: boolean, call: GitCall): Result<GitLayout | null> {
+  const git = runGit(cwd, [
+    'rev-parse', '--path-format=absolute', '--git-common-dir', '--absolute-git-dir', '--show-toplevel',
+    '--is-inside-work-tree', '--is-bare-repository',
+    ...(checkSuperproject ? ['--show-superproject-working-tree'] : []),
+  ], call);
+  if (!git.ok) return git;
   const { status, stdout, stderr } = git.value;
   if (status === 128 && stdout.length === 0 && NO_REPO.equals(stderr)) return ok(null);
   if (status !== 0) return err('NOT_A_PROJECT');
-  const [dir, inside, bare, end, extra] = stdout.toString('utf8').split('\n', 5);
-  if (dir === undefined || !Buffer.from(`${dir}\n${inside}\n${bare}\n`).equals(stdout) || !isAbsolute(dir) ||
-    normalize(dir) !== dir || CONTROL.test(dir) || inside !== 'true' || bare !== 'false' || end !== '' || extra !== undefined) {
-    return err('NOT_A_PROJECT');
+  const [common, admin, top] = stdout.toString('utf8').split('\n', 4);
+  // A bare repository has no top level. A submodule adds a line for its superproject.
+  if (!absoluteGitPath(common) || !absoluteGitPath(admin) || !absoluteGitPath(top) ||
+    !Buffer.from(`${common}\n${admin}\n${top}\ntrue\nfalse\n`).equals(stdout)) return err('NOT_A_PROJECT');
+  return ok({ common, admin, top });
+}
+
+export function gitCommonDir(cwd: string, call: GitCall = {}): Result<string | null> {
+  const layout = gitLayout(cwd, call);
+  if (!layout.ok) return layout;
+  if (layout.value === null) return ok(null);
+  const { common, admin, top } = layout.value;
+  if (basename(common) !== NAMES.gitDir) return err('NOT_A_PROJECT');
+  if (admin === common) return common === join(top, NAMES.gitDir) ? ok(common) : err('NOT_A_PROJECT');
+  const worktrees = join(common, NAMES.gitWorktreesDir);
+  if (dirname(admin) !== worktrees) return err('NOT_A_PROJECT');
+  for (const dir of [worktrees, admin]) {
+    const stat = statPath(dir);
+    if (!stat.ok || !stat.value?.isDirectory()) return err('NOT_A_PROJECT');
   }
-  return ok(dir);
+  const main = gitLayout(dirname(common), call);
+  if (!main.ok) return main;
+  return main.value?.admin === common && main.value.common === common &&
+    main.value.top === dirname(common) ? ok(common) : err('NOT_A_PROJECT');
 }
 
 const MAX_WORKTREES = 256;
@@ -65,7 +154,8 @@ export function gitHead(gitDir: string): Result<string | null> {
 /** The work folders that `git worktree list --porcelain` reports, the main one first. A bare entry is left out. */
 export function gitWorktrees(root: string): Result<readonly string[]> {
   const git = runGit(root, ['worktree', 'list', '--porcelain']);
-  if (!git.ok || git.value.status !== 0) return err('IO_ERROR');
+  if (!git.ok) return git;
+  if (git.value.status !== 0) return err('IO_ERROR');
   const folders: string[] = [];
   let bare = false;
   let current: string | undefined;
@@ -90,7 +180,8 @@ export function gitWorktrees(root: string): Result<readonly string[]> {
 
 export function gitTracked(root: string, relativePath: string): Result<boolean> {
   const git = runGit(root, ['--literal-pathspecs', 'ls-files', '-z', '--', relativePath]);
-  if (!git.ok || git.value.status !== 0) return err('IO_ERROR');
+  if (!git.ok) return git;
+  if (git.value.status !== 0) return err('IO_ERROR');
   const { stdout } = git.value;
   if (stdout.length > 0 && stdout.at(-1) !== 0) return err('IO_ERROR');
   return ok(stdout.length > 0);
@@ -98,7 +189,8 @@ export function gitTracked(root: string, relativePath: string): Result<boolean> 
 
 export function gitIgnored(root: string, relativePath: string): Result<boolean> {
   const git = runGit(root, ['check-ignore', '-q', '--', relativePath]);
-  if (!git.ok || git.value.stdout.length !== 0 || git.value.stderr.length !== 0) return err('IO_ERROR');
+  if (!git.ok) return git;
+  if (git.value.stdout.length !== 0 || git.value.stderr.length !== 0) return err('IO_ERROR');
   if (git.value.status === 0) return ok(true);
   return git.value.status === 1 ? ok(false) : err('IO_ERROR');
 }

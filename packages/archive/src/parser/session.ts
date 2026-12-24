@@ -14,7 +14,7 @@ import { coveredSeq, knownSourceUids, readSource, sourceDigest } from '../store/
 import { readState } from '../store/state.js';
 import { MAX_BATCH_EVENTS } from '../store/writer.js';
 import type { CaptureBatch, NewEvent, SessionMeta } from '../store/writer.js';
-import { mapEntry, normalizeTime } from './map.js';
+import { entryConsent, mapEntry, normalizeTime } from './map.js';
 import type { EntryMeta, MappedBlock } from './map.js';
 import { readSourceLines } from './source-reader.js';
 import type { SourceLine } from './source-reader.js';
@@ -49,12 +49,18 @@ export interface ParseRequest {
   readonly endedAt: string | null;
   readonly runner: RedactionRunner;
   readonly clock?: () => number;
+  /** The UTC cutoff for managed capture. Replay does not apply the capture cutoff. */
+  readonly consentAt?: string;
   /**
    * Read the sources from their start and ignore the stored events and offsets (contract 7.3, `redact --rerun`). The
    * result is a replay: the caller writes nothing of it. `offsets` are the ones of the batch that the last call
    * returned, or undefined for the first call; call again while `done` is false.
    */
-  readonly replay?: { readonly offsets: SourceOffsets | undefined };
+  readonly replay?: {
+    readonly offsets: SourceOffsets | undefined;
+    readonly canRead?: () => boolean;
+    readonly onCommandSplit?: (sourceUid: string, argsUid: string) => void;
+  };
 }
 
 export interface ParsedSession {
@@ -62,6 +68,8 @@ export interface ParsedSession {
   readonly batch: CaptureBatch | undefined;
   /** False if the batch stopped at a size bound. Call again for the rest. */
   readonly done: boolean;
+  readonly refused?: true;
+  readonly skippedSummaries: number;
 }
 
 interface Draft {
@@ -89,14 +97,18 @@ interface Collected {
   readonly seen: Set<string>;
   unknown: number;
   oversize: number;
+  skippedSummaries: number;
   bytes: number;
   done: boolean;
+  refused: boolean;
   firstTime: string | undefined;
   meta: EntryMeta;
 }
 
 interface FileContext {
   readonly acc: Collected;
+  readonly consentAt: string | undefined;
+  readonly onCommandSplit: NonNullable<ParseRequest['replay']>['onCommandSplit'];
   readonly agent: ArchiveEvent['agent'];
   readonly now: string;
   readonly open: Set<string>;
@@ -170,13 +182,46 @@ function blockDraft(ctx: FileContext, block: MappedBlock, uid: string, ts: strin
   }
 }
 
-/** Take one source line. Return ok(false) before any change if the batch is full. */
+function lineEntry(text: string): unknown {
+  const parsed = parseJson(text);
+  return parsed.ok ? parsed.value : undefined;
+}
+
+function checkSourceTimes(
+  sessionId: SessionId, sources: readonly SessionSource[], key: Buffer, at: string,
+): Result<boolean> {
+  for (const source of sources) {
+    // The reader bounds each line and stops at the file size at open.
+    const read = readSourceLines(source.path, {
+      key, name: sourceName(sessionId, source.key), previous: undefined, maxBytes: Number.MAX_SAFE_INTEGER,
+    }, () => ok(line => {
+      const value = lineEntry(line.bytes.toString('utf8'));
+      return ok(entryConsent(value, mapEntry(value), at) !== 'refused');
+    }));
+    if (!read.ok) return read;
+    if (!read.value.complete) return ok(false);
+  }
+  return ok(true);
+}
+
+/** Take one source line. Return ok(false) if the batch is full or the entry is refused. */
 function visitLine(ctx: FileContext, line: SourceLine): Result<boolean> {
-  const { acc } = ctx;
+  const { acc, consentAt } = ctx;
   const text = line.bytes.toString('utf8');
   if (text.trim() === '') return ok(true);
-  const parsed = parseJson(text);
-  const entry = mapEntry(parsed.ok ? parsed.value : undefined);
+  const value = lineEntry(text);
+  const entry = mapEntry(value);
+  if (consentAt !== undefined) {
+    const verdict = entryConsent(value, entry, consentAt);
+    if (verdict === 'refused') {
+      acc.refused = true;
+      return ok(false);
+    }
+    if (verdict === 'skip-summary') {
+      acc.skippedSummaries += 1;
+      return ok(true);
+    }
+  }
   let key = '';
   if (entry.blocks.length > 0) {
     const found = entry.uuid === undefined ? line.hashKey() : ok(entry.uuid);
@@ -191,7 +236,7 @@ function visitLine(ctx: FileContext, line: SourceLine): Result<boolean> {
   if (fresh > MAX_BATCH_EVENTS) return err('INPUT_TOO_LARGE');
 
   if (entry.unknown) acc.unknown += 1;
-  takeMeta(acc, entry.timestamp, entry.meta);
+  if (consentAt === undefined || entry.timestamp !== undefined) takeMeta(acc, entry.timestamp, entry.meta);
   for (const block of entry.blocks) {
     const uid = `${key}:${block.index}`;
     const stored = acc.seen.has(uid);
@@ -199,6 +244,8 @@ function visitLine(ctx: FileContext, line: SourceLine): Result<boolean> {
     if (!stored) {
       acc.seen.add(uid);
       acc.drafts.push(draft);
+      const args = entry.commandArgs;
+      if (args?.movedFrom.has(block.index) === true) ctx.onCommandSplit?.(uid, `${key}:${args.index}`);
     }
   }
   if (fresh > 0) acc.bytes += line.bytes.length;
@@ -213,14 +260,20 @@ function loadKnown(p: ProjectRef, stored: Stored, rescanned: boolean): Result<Re
 
 function collectFile(
   request: ParseRequest, key: Buffer, stored: Stored, source: SessionSource, acc: Collected, now: string,
+  consentAt: string | undefined,
 ): Result<void> {
   const agent = agentOf(source.key);
   if (!agent.ok) return agent;
   const previous = acc.files[source.key];
-  const ctx: FileContext = { acc, agent: agent.value, now, open: new Set(), names: new Map() };
+  const ctx: FileContext = {
+    acc, consentAt, onCommandSplit: request.replay?.onCommandSplit, agent: agent.value, now, open: new Set(), names: new Map(),
+  };
+  // A new session cannot save offsets until its first event. Pass skipped lines up to the file size at open.
+  // visitLine still bounds the bytes and event count of the batch.
+  const maxBytes = consentAt !== undefined && stored.header === undefined ? Number.MAX_SAFE_INTEGER : MAX_BATCH_BYTES;
   const outcome = readSourceLines(
     source.path,
-    { key, name: sourceName(request.sessionId, source.key), previous, maxBytes: MAX_BATCH_BYTES },
+    { key, name: sourceName(request.sessionId, source.key), previous, maxBytes },
     rescanned => {
       const known = loadKnown(request.p, stored, rescanned);
       if (!known.ok) return known;
@@ -379,15 +432,25 @@ export async function parseSession(request: ParseRequest): Promise<Result<Parsed
     : { header: loaded.value.header, paths: undefined, offsets: request.replay.offsets };
 
   const key = Buffer.from(state.value.hmac_key, 'hex');
+  const consentAt = request.replay === undefined ? request.consentAt : undefined;
+  const refused: ParsedSession = { refused: true, batch: undefined, done: true, skippedSummaries: 0 };
+  if (consentAt !== undefined && stored.header === undefined) {
+    const checked = checkSourceTimes(request.sessionId, sources.value, key, consentAt);
+    if (!checked.ok) return checked;
+    if (!checked.value) return ok(refused);
+  }
   const acc: Collected = {
     drafts: [], files: { ...stored.offsets?.files }, seen: new Set(), unknown: 0, oversize: 0, bytes: 0,
-    done: true, firstTime: undefined, meta: { cwd: undefined, gitBranch: undefined, version: undefined, forkedFrom: undefined },
+    skippedSummaries: 0, refused: false, done: true, firstTime: undefined,
+    meta: { cwd: undefined, gitBranch: undefined, version: undefined, forkedFrom: undefined },
   };
   for (const source of sources.value) {
     // A source after a full batch waits for the next call.
     if (!acc.done) break;
-    const read = collectFile(request, key, stored, source, acc, now.value);
+    if (request.replay?.canRead?.() === false) return err('NOT_ACTIVE');
+    const read = collectFile(request, key, stored, source, acc, now.value, consentAt);
     if (!read.ok) return read;
+    if (acc.refused) return ok(refused);
   }
 
   const redact = redactorOf(request.runner);
@@ -405,7 +468,7 @@ export async function parseSession(request: ParseRequest): Promise<Result<Parsed
   const sourceBase = sourceDigest(offsets);
   const unchanged = offsets !== undefined && sourceBase === sourceDigest(next);
   if (noEvents && (header === undefined || (request.endedAt === null && unchanged))) {
-    return ok({ batch: undefined, done: acc.done });
+    return ok({ batch: undefined, done: acc.done, skippedSummaries: acc.skippedSummaries });
   }
 
   const meta = header === undefined ? await newSessionMeta(request, redact, acc, events, now.value) : ok(metaOfHeader(header));
@@ -416,5 +479,6 @@ export async function parseSession(request: ParseRequest): Promise<Result<Parsed
       redaction: { rules: RULESET_ID, version: RULESET_VERSION }, headEnd: request.head, endedAt: request.endedAt,
     },
     done: acc.done,
+    skippedSummaries: acc.skippedSummaries,
   });
 }

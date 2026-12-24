@@ -14,11 +14,11 @@ import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 
 const PUBLIC_API = [
   'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'forgetSessions', 'guardPath', 'handlers',
-  'hookEntries', 'install', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
-  'matchSessions', 'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readEvents', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
+  'hasConsentMark', 'hookEntries', 'install', 'isManagedProject', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
+  'matchSessions', 'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
-  'resolveHookProject', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'settingsFile', 'showRecall',
-  'uninstall', 'writeAnchorSibling',
+  'resolveHookProject', 'resolveInstallCommand', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'settingsFile', 'showRecall',
+  'standaloneWorkerProject', 'storePath', 'uninstall', 'writeAnchorSibling', 'writeConsentMark',
 ];
 
 const AT = '2026-12-14T00:00:00Z';
@@ -31,6 +31,7 @@ it('exports only the contract API', () => {
   expect(Object.keys(archive).sort()).toEqual(PUBLIC_API);
   expect(archive.resolveProject(p.root)).toEqual(ok(p));
   expect(archive.guardPath(p, STATE_PATH, 'read')).toEqual(ok(undefined));
+  expect(archive.storePath(p, STATE_PATH)).toBe(join(p.storeDir, NAMES.archiveDir, NAMES.state));
   expect(archive.readAnchorSibling(p, 'archive-fixture')).toEqual(err('NO_ANCHOR'));
 });
 
@@ -77,23 +78,32 @@ it('returns fixed errors for hostile input at every callable public entry point'
     preflightInit: [[proxy], 'BAD_INPUT'],
     readAnchorSibling: [[p, proxy], 'BAD_INPUT'],
     readEvents: [[p, sid(1), proxy], 'BAD_INPUT'],
+    recheckProject: [[proxy], 'NOT_ACTIVE'],
     recordHooks: [[proxy, proxy], 'NOT_ACTIVE'],
     reindexArchive: [[proxy], 'NOT_ACTIVE'],
     removeAnchorSibling: [[p, proxy], 'BAD_INPUT'],
     rerunRedaction: [[p, proxy], 'BAD_INPUT'],
     resolveCitation: [[p, proxy], 'BAD_INPUT'],
     resolveHookProject: [[undefined, proxy], 'BAD_INPUT'],
+    resolveInstallCommand: [[p.root, proxy], 'BAD_INPUT'],
     resolveProject: [[proxy], 'BAD_INPUT'],
     runCaptureWorker: [[proxy], 'BAD_INPUT'],
     runMcpServer: [[p, proxy], 'BAD_INPUT'],
     searchRecall: [[p, proxy], 'BAD_INPUT'],
     showRecall: [[p, proxy], 'BAD_INPUT'],
+    standaloneWorkerProject: [[proxy], 'NOT_ACTIVE'],
     uninstall: [[proxy], 'NOT_ACTIVE'],
     writeAnchorSibling: [[p, 'archive-fixture', proxy], 'BAD_INPUT'],
-  } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'loadSecretScan' | 'settingsFile'>, [unknown[], ErrorCode]>;
+  } satisfies Record<Exclude<keyof typeof archive, 'handlers' | 'loadLifecycle' | 'loadSecretScan' | 'settingsFile' | 'storePath' | 'readConsent' | 'writeConsentMark' | 'hasConsentMark' | 'isManagedProject'>, [unknown[], ErrorCode]>;
 
-  const { handlers, loadLifecycle, loadSecretScan, settingsFile, ...api } = archive;
+  const { handlers, loadLifecycle, loadSecretScan, settingsFile, storePath, readConsent, writeConsentMark, hasConsentMark, isManagedProject, ...api } = archive;
+  // The pure mapper receives only a checked project and a guarded logical name.
+  expect(storePath(p, STATE_PATH)).toBe(join(p.storeDir, NAMES.archiveDir, NAMES.state));
   expect(Object.keys(cases).sort()).toEqual(Object.keys(api).sort());
+  expect(Reflect.apply(isManagedProject, undefined, [proxy])).toBe(false);
+  expect(Reflect.apply(hasConsentMark, undefined, [proxy, sid(1), 'a'.repeat(32)])).toBe(false);
+  expect(Reflect.apply(readConsent, undefined, [p, proxy])?.id).toBeNull();
+  expect(Reflect.apply(writeConsentMark, undefined, [p, proxy, 'a'.repeat(32)])).toEqual(err('BAD_INPUT'));
   // The one hook handler is the capture handler. Its behavior is in handlers.test.ts.
   expect(handlers).toHaveLength(1);
   // The settings writer and the two loaders take no hostile value of their own: the writer takes a checked project,

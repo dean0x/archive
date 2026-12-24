@@ -12,9 +12,8 @@ export type ArchiveSecretScan = Extract<Awaited<ReturnType<typeof loadSecretScan
 
 // Forget and retention never lower the published cursor.
 // A change to header status keeps capture_seq and does not appear as a new capture.
-export type ArchivePort = Readonly<{ scanSecrets: ArchiveSecretScan } & Pick<typeof import('@internal/archive'),
+export type ArchivePort = Readonly<{ scanSecrets: ArchiveSecretScan; checkActiveProject: (root: string) => ReturnType<typeof checkActiveProject> } & Pick<typeof import('@internal/archive'),
   | 'appendFeedback'
-  | 'checkActiveProject'
   | 'checkClaudeDir'
   | 'currentCursor'
   | 'guardPath'

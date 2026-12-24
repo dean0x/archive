@@ -27,7 +27,7 @@ const LOCAL_SCOPE_TEXT = 'Local config';
 
 /**
  * What a call finds:
- * - `registered`: an entry with our name whose command is exactly the module command.
+ * - `registered`: an entry with our name and the module entry file.
  * - `foreign`: an entry with our name that is anything else. It stays as it is.
  * - `absent`: `claude` ran and holds no entry with our name.
  * - `unavailable`: `claude` is missing, did not answer in time or failed, so nothing is known.
@@ -95,10 +95,10 @@ function moduleCommand(root: string, source: HookCommandSource): ModuleCommand |
 }
 
 /**
- * True when the text of `claude mcp get` describes an entry of the local scope with exactly the module command, the
- * same arguments, no URL and no environment variable. Any other shape is not ours.
+ * Read the Node path of a local entry when `claude mcp get` shows the exact module entry file and
+ * arguments, no URL and no environment variable. Any other shape is not ours.
  */
-function isModuleEntry(output: string, expected: ModuleCommand): boolean {
+function moduleNode(output: string, expected: ModuleCommand): string | undefined {
   const seen = new Map<string, string>();
   let duplicate = false;
   let inEnvironment = false;
@@ -114,19 +114,27 @@ function isModuleEntry(output: string, expected: ModuleCommand): boolean {
     else if (/^ {4}\S/u.test(line) && inEnvironment) variables += 1;
     else inEnvironment = false;
   }
-  return !duplicate && variables === 0 && !seen.has('URL') && seen.get('Scope')?.startsWith(LOCAL_SCOPE_TEXT) === true &&
-    seen.get('Command') === expected.command && seen.get('Args') === expected.args.join(' ');
+  const node = seen.get('Command');
+  if (duplicate || variables > 0 || seen.has('URL') || seen.get('Scope')?.startsWith(LOCAL_SCOPE_TEXT) !== true ||
+      seen.get('Args') !== expected.args.join(' ') || node === undefined || !isAbsolute(node) ||
+      /[\u0000-\u001f\u007f-\u009f]/u.test(node)) return undefined;
+  return node;
 }
 
-function inspect(root: string, expected: ModuleCommand, options: McpOptions): McpState {
+type Inspection = Exclude<McpState, 'registered'> | { readonly node: string };
+
+function inspect(root: string, expected: ModuleCommand, options: McpOptions): Inspection {
   const run = runClaude(root, [MCP_WORD, 'get', NAMES.mcpServer], options);
   if (run.kind === 'none') return 'unavailable';
-  if (run.status === 0) return isModuleEntry(run.output, expected) ? 'registered' : 'foreign';
+  if (run.status === 0) {
+    const node = moduleNode(run.output, expected);
+    return node === undefined ? 'foreign' : { node };
+  }
   return NOT_FOUND.test(run.output) ? 'absent' : 'unavailable';
 }
 
 /**
- * Step 5 of `init` (contract 9.1): add the server if no entry has our name. An entry that is ours stays, and a foreign
+ * Step 5 of `init` (contract 9.1): add the server if no entry has our name. Replace an older Node path. A foreign
  * entry stays and is reported. A missing `claude`, a failed `get` or a failed `add` never fails `init`: recall stays
  * CLI only and `doctor` reports it. `add` refuses an existing name, so a `get` that failed cannot lead to an overwrite.
  */
@@ -134,30 +142,41 @@ export function registerMcp(root: string, source: HookCommandSource, options: Mc
   const expected = moduleCommand(root, source);
   if (expected === undefined) return 'unavailable';
   const found = inspect(root, expected, options);
-  if (found === 'registered' || found === 'foreign') return found;
+  if (found === 'foreign') return found;
+  if (typeof found !== 'string') {
+    if (found.node === expected.command) return 'registered';
+    if (!removeLocal(root, options)) return 'unavailable';
+  }
   const added = runClaude(
     root, [MCP_WORD, 'add', '--scope', LOCAL_SCOPE, NAMES.mcpServer, '--', expected.command, ...expected.args], options,
   );
-  return added.kind === 'ran' && added.status === 0 ? 'registered' : found;
+  if (added.kind === 'ran' && added.status === 0) return 'registered';
+  return typeof found === 'string' ? found : 'unavailable';
+}
+
+function removeLocal(root: string, options: McpOptions): boolean {
+  const removed = runClaude(root, [MCP_WORD, 'remove', NAMES.mcpServer, '-s', LOCAL_SCOPE], options);
+  return removed.kind === 'ran' && removed.status === 0;
 }
 
 /**
- * The removal of `uninstall` (contract 9.1, 9.6). It removes the entry only when it is ours by exact command, and
+ * The removal of `uninstall` (contract 9.1, 9.6). It removes the entry only when its entry file and arguments are ours, and
  * keeps every other entry with the name. The entry is shared by the repo and all its worktrees, and so is the project,
  * so the project removes it once. When `claude` cannot tell, nothing is removed. An entry that is ours and that
  * `claude` cannot remove gives `IO_ERROR`, so a new `uninstall` tries again.
  */
-export function removeMcp(root: string, source: HookCommandSource, options: McpOptions): Result<McpState> {
+export function removeMcp(root: string, source: HookCommandSource, options: McpOptions): Result<Exclude<McpState, 'registered'> | 'removed'> {
   const expected = moduleCommand(root, source);
   if (expected === undefined) return ok('unavailable');
   const found = inspect(root, expected, options);
-  if (found !== 'registered') return ok(found);
-  const removed = runClaude(root, [MCP_WORD, 'remove', NAMES.mcpServer, '-s', LOCAL_SCOPE], options);
-  return removed.kind === 'ran' && removed.status === 0 ? ok('absent') : err('IO_ERROR');
+  if (typeof found === 'string') return ok(found);
+  return removeLocal(root, options) ? ok('removed') : err('IO_ERROR');
 }
 
 /** The state that `doctor` reports. It changes nothing. */
 export function mcpState(root: string, source: HookCommandSource, options: McpOptions): McpState {
   const expected = moduleCommand(root, source);
-  return expected === undefined ? 'unavailable' : inspect(root, expected, options);
+  if (expected === undefined) return 'unavailable';
+  const found = inspect(root, expected, options);
+  return typeof found === 'string' ? found : 'registered';
 }

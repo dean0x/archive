@@ -1,12 +1,12 @@
 import fs, {
-  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync,
-  statSync, symlinkSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+  renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import { ERROR_CODES, NAMES, err, ok } from '@internal/contract';
@@ -16,6 +16,7 @@ import { HINT_FILE, INDEX_FILE, MARKER_FILE } from '../src/core/hook-files.js';
 import {
   INSTALL_RECORD_NAME, encodeInstallRecord, isInside, isPhysicalPath, parseInstallRecord, parseVersion, pathDirectories,
 } from '../src/core/install.js';
+import { CONTEXT_FRAME } from '../src/core/render.js';
 import { planPromotion } from '../src/core/promote.js';
 import type { Sha256 } from '../src/core/promote.js';
 import { claimStore, heartbeatClaim } from '../src/shell/claims.js';
@@ -38,6 +39,7 @@ import { failClosedChildren } from '../src/shell/purge.js';
 import type { ChildControl } from '../src/shell/purge.js';
 import { purgeCuration } from '../src/shell/purge-files.js';
 import type { PurgeFilesDeps } from '../src/shell/purge-files.js';
+import { runCurator } from '../src/shell/spawn.js';
 import { OTHER_ID, emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { stoppedClock } from './fixtures/busy.js';
@@ -80,6 +82,30 @@ function tool(mode = 0o755, name = 'claude'): { readonly dir: string; readonly p
   writeFileSync(path, SCRIPT);
   chmodSync(path, mode);
   return { dir, path };
+}
+
+function launcherFor(target: string): { readonly dir: string; readonly path: string } {
+  const dir = realpathSync(mkdtempSync(join(homedir(), 'links-')));
+  const path = join(dir, 'claude');
+  symlinkSync(target, path);
+  return { dir, path };
+}
+
+function retarget(launcher: string, target: string): void {
+  const next = `${launcher}-next`;
+  symlinkSync(target, next);
+  renameSync(next, launcher);
+}
+
+function simulateOtherOwner(path: string): void {
+  const real = fs.lstatSync as unknown as (...args: unknown[]) => unknown;
+  vi.spyOn(fs, 'lstatSync').mockImplementation(((...args: unknown[]) => {
+    const stat = real(...args) as BigIntStats;
+    if (args[0] !== path) return stat;
+    const other = typeof stat.uid === 'bigint' ? stat.uid + 1n : stat.uid + 1;
+    return Object.create(stat, { uid: { value: other } }) as BigIntStats;
+  }) as never);
+  syncBuiltinESMExports();
 }
 
 function depsFor(pathValue: string, over: Partial<InstallDeps> = {}): InstallDeps {
@@ -150,6 +176,8 @@ describe('core', () => {
     ['a missing key', '{"v":1,"path":"/a/b","dev":"1"}'],
     ['another version', '{"v":2,"path":"/a/b","dev":"1","ino":"2"}'],
     ['a relative path', '{"v":1,"path":"a/b","dev":"1","ino":"2"}'],
+    ['a relative launcher', '{"v":1,"path":"/a/b","dev":"1","ino":"2","launcher":"bin/claude"}'],
+    ['a null launcher', '{"v":1,"path":"/a/b","dev":"1","ino":"2","launcher":null}'],
     ['a dot part in the path', '{"v":1,"path":"/a/../b","dev":"1","ino":"2"}'],
     ['a number for the device', '{"v":1,"path":"/a/b","dev":1,"ino":"2"}'],
     ['a signed inode', '{"v":1,"path":"/a/b","dev":"1","ino":"-2"}'],
@@ -195,15 +223,17 @@ describe('install', () => {
   });
 
   // TP-129
-  it('TP-129 records the physical path when the search path holds a link to the file', () => {
+  it('records the launcher and the physical target when the search path holds a link', () => {
     const env = setup();
     const claude = tool(0o755, 'claude-real');
-    const links = realpathSync(mkdtempSync(join(homedir(), 'links-')));
-    symlinkSync(claude.path, join(links, 'claude'));
+    const launcher = launcherFor(claude.path);
+    const stat = statSync(claude.path, { bigint: true });
 
-    good(install(env.project, depsFor(links)));
+    good(install(env.project, depsFor(launcher.dir)));
 
-    expect(recordOf(env).path).toBe(claude.path);
+    expect(recordOf(env)).toEqual({
+      v: 1, launcher: launcher.path, path: claude.path, dev: stat.dev.toString(), ino: stat.ino.toString(),
+    });
   });
 
   // TP-129
@@ -263,13 +293,7 @@ describe('install', () => {
     it('refuses a file that another account owns', () => {
       const env = setup();
       const claude = tool();
-      const real = fs.lstatSync as unknown as (...args: unknown[]) => unknown;
-      vi.spyOn(fs, 'lstatSync').mockImplementation(((...args: unknown[]) => {
-        const stat = real(...args) as BigIntStats;
-        const other = typeof stat.uid === 'bigint' ? stat.uid + 1n : stat.uid + 1;
-        return args[0] === claude.path ? Object.create(stat, { uid: { value: other } }) : stat;
-      }) as never);
-      syncBuiltinESMExports();
+      simulateOtherOwner(claude.path);
 
       expect(codeOf(install(env.project, depsFor(claude.dir)))).toBe('UNTRUSTED_FILE');
       expect(existsSync(env.curationDir)).toBe(false);
@@ -518,8 +542,86 @@ describe('validateExecutable', () => {
     expect(codeOf(validateExecutable(env.project, depsFor('/nonexistent')))).toBe('NOT_FOUND');
   });
 
-  // TP-54
-  it('TP-54 refuses a copy of the file at the same path, a file moved in its place and a removed file', () => {
+  it('TP-8 probes and starts the new target after the old file is removed', async () => {
+    const env = setup();
+    const old = tool(0o755, 'claude-2.1.300');
+    const next = tool(0o755, 'claude-2.1.301.mjs');
+    const launcher = launcherFor(old.path);
+    const decoy = tool();
+    const source = () => ({ PATH: `${decoy.dir}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: homedir(), TMPDIR: old.dir });
+    copyFileSync(new URL('./fixtures/fake-claude.mjs', import.meta.url), next.path);
+    chmodSync(next.path, 0o755);
+    writeFileSync(join(next.dir, 'mode.json'), JSON.stringify({ mode: 'valid', version: '2.1.301' }));
+    good(install(env.project, depsFor(launcher.dir)));
+    const before = readFileSync(env.recordPath, 'utf8');
+    retarget(launcher.path, next.path);
+    rmSync(old.path);
+
+    const report = good(await createLifecycle({ env: source }).doctor(env.project));
+    const run = runCurator({
+      p: env.project, checkLaunch: () => ({ ok: true, value: undefined }), batch: { mode: 'extract', stdin: '{}', batch: new Map(), sentItemIds: new Set() },
+    }, { archive, env: source, limits: { runMs: 12_000, killMs: 4_000 } });
+
+    expect(report.executable).toEqual({ check: 'ok', version: '2.1.301', versionCheck: 'ok' });
+    expect(await run.result).toEqual(ok([]));
+    expect(existsSync(join(next.dir, 'dump.json'))).toBe(true);
+    expect(readFileSync(env.recordPath, 'utf8')).toBe(before);
+  });
+
+  it.each([
+    ['inside the project', (env: Env) => {
+      const path = join(env.root, 'claude');
+      writeFileSync(path, SCRIPT, { mode: 0o755 });
+      return path;
+    }],
+    ['owned by another account', () => {
+      const next = tool();
+      simulateOtherOwner(next.path);
+      return next.path;
+    }],
+    ['writable by the group', () => tool(0o775).path],
+    ['writable by other accounts', () => tool(0o757).path],
+    ['not executable', () => tool(0o644).path],
+    ['not a regular file', () => tool().dir],
+  ])('TP-9 refuses a new target that is %s', (_title, target) => {
+    const env = setup();
+    const launcher = launcherFor(tool().path);
+    good(install(env.project, depsFor(launcher.dir)));
+    retarget(launcher.path, target(env));
+
+    expect(codeOf(validateExecutable(env.project, depsFor(tool().dir)))).toBe('UNTRUSTED_FILE');
+  });
+
+  it('refuses a launcher inside the project even when its target is outside', () => {
+    const { env, claude, deps } = installed();
+    const launcher = join(env.root, 'claude');
+    symlinkSync(claude.path, launcher);
+    const bytes = new TextEncoder().encode(JSON.stringify({ ...recordOf(env), launcher }));
+    good(archive.writeAnchorSibling(env.project, INSTALL_RECORD_NAME, bytes));
+
+    expect(codeOf(validateExecutable(env.project, deps))).toBe('UNTRUSTED_FILE');
+  });
+
+  it('refuses a launcher that now belongs to another account', () => {
+    const env = setup();
+    const launcher = launcherFor(tool().path);
+    const deps = depsFor(launcher.dir);
+    good(install(env.project, deps));
+    simulateOtherOwner(launcher.path);
+
+    expect(codeOf(validateExecutable(env.project, deps))).toBe('UNTRUSTED_FILE');
+  });
+
+  it('does not fall back to the original target or the search path when the launcher is gone', () => {
+    const env = setup();
+    const launcher = launcherFor(tool().path);
+    good(install(env.project, depsFor(launcher.dir)));
+    rmSync(launcher.path);
+
+    expect(codeOf(validateExecutable(env.project, depsFor(tool().dir)))).toBe('NOT_FOUND');
+  });
+
+  it('TP-9 keeps the file identity check for a record without a launcher', () => {
     const { env, claude, deps } = installed();
     const copy = readFileSync(claude.path);
     // The recorded file moves aside and stays there: its inode is in use for the whole test, so no new file can take it.
@@ -677,6 +779,22 @@ function writeIndexFile(env: Env): void {
 function refusingWrite(name: string): SwitchEnv['archive'] {
   return { ...archive, guardPath: (p, rel, mode) => (mode === 'write' && rel.endsWith(name) ? err('UNTRUSTED_FILE') : archive.guardPath(p, rel, mode)) };
 }
+
+it.each(['absent', 'version 1'])('rebuilds the %s notes index at init', state => {
+  const env = setup();
+  const deps = depsFor(tool().dir);
+  good(install(env.project, deps));
+  addItem(env);
+  if (state === 'version 1') {
+    writeFileSync(indexPathOf(env), JSON.stringify({
+      v: 1, project: env.project.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}lesson: Earlier line`,
+    }), { mode: 0o600 });
+  }
+  good(install(env.project, deps));
+  expect(existsSync(indexPathOf(env)) && JSON.parse(readFileSync(indexPathOf(env), 'utf8'))).toMatchObject({
+    v: 2, items: [expect.objectContaining({ body: expect.any(String) })],
+  });
+});
 
 describe('uninstall and the index file', () => {
   // TP-95
@@ -1088,7 +1206,9 @@ describe('doctor', () => {
   it('TP-136 reports a healthy install in fixed fields', () => {
     const { env, claude } = installedProject();
 
-    expect(reportOf(env, doctorDeps(claude.dir))).toEqual({
+    const version = () => ok('2.1.300');
+    expect(reportOf(env, doctorDeps(claude.dir, { version }))).toEqual({
+      setup: 'ok', callLogCheck: 'ok', curator: 'ok', days: [],
       anchor: 'present',
       guards: { project: 'ok', curationFolder: 'ok', database: 'ok', journal: 'ok', claudeFolder: 'ok' },
       store: { state: 'open', check: 'ok' },
@@ -1097,7 +1217,7 @@ describe('doctor', () => {
       parkedBatches: 0,
       strayFiles: 0,
       strayRecursionGuard: false,
-      executable: { check: 'ok', version: '2.1.7', versionCheck: 'ok' },
+      executable: { check: 'ok', version: '2.1.300', versionCheck: 'ok' },
       devflowSwitch: { state: 'no-devflow', refusal: null, manual: null, undoRows: 0 },
       promotions: { check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS },
     });
@@ -1110,7 +1230,9 @@ describe('doctor', () => {
     const found = reportOf(env, doctorDeps(claude.dir));
 
     expect(JSON.parse(JSON.stringify(found))).toEqual(found);
-    const allowed = new Set<string>([...ERROR_CODES, 'ok', 'present', 'open', 'absent', 'refused', 'skipped', 'unavailable', MANUAL_DISABLE]);
+    const allowed = new Set<string>([
+      ...ERROR_CODES, 'CURATION_VERSION', 'ok', 'present', 'open', 'absent', 'refused', 'skipped', 'unavailable', MANUAL_DISABLE,
+    ]);
     for (const text of stringsOf(found)) {
       expect(allowed.has(text) || /^[a-z-]{1,16}$/u.test(text) || /^[0-9.]{1,16}$/u.test(text), text).toBe(true);
     }

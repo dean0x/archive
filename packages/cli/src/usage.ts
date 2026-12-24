@@ -10,14 +10,16 @@ export const USAGE_LINES: readonly string[] = Object.freeze([
   'Run a command in the project folder.',
   '',
   'Commands:',
-  '  init                      Set up the archive in this project.',
+  '  init [--curator-model <id> | --stand-alone]  Set up the archive in this project.',
   '  doctor                    Report the state of the install and the capture.',
-  '  uninstall [--purge]       Remove the hooks and restore the old settings.',
-  `        --purge also removes ${NAMES.dataDir}/.`,
+  '  uninstall [--purge]       Remove the archive hooks.',
+  '        --purge also removes the store.',
   '  recall search <term>...   Search the past sessions.',
   '        [--limit N] [--since DATE] [--until DATE] [--kind KIND]...',
   '  recall show <citation>    Show one event of a session.',
   '        [--context N]',
+  '  notes [words...]          Search active lessons and old devflow notes.',
+  '        --full <id>...      Show full entries by id.',
   '  forget <session id>...    Forget 1 to 1,000 sessions.',
   '  forget --match <regex>    List the stored sessions and items that match.',
   '  redact --rerun            Apply the current redaction rules again.',
@@ -46,18 +48,23 @@ function commandHelp(forms: readonly string[], text: readonly string[]): readonl
 
 /** The help of each command for a person. The hook and the worker commands have none, so a help flag never changes them. */
 const COMMAND_HELP = Object.freeze({
-  init: commandHelp(['init'], [
-    `Set up the archive in this project. Write ${NAMES.dataDir}/ and the hook entries in .claude/settings.local.json.`,
-    'It sets autoMemoryEnabled and autoDreamEnabled to false in that file.',
+  init: commandHelp(['init [--curator-model <id> | --stand-alone]'], [
+    `Use the Git common folder for a new ${NAMES.gitStoreDir}/ store.`,
+    `Keep an existing archive store in ${NAMES.dataDir}/. Without Git, use ${NAMES.dataDir}/.`,
+    'Write hook entries in .claude/settings.local.json.',
+    'It writes hooks in the main checkout and leaves Claude Code memory settings unchanged.',
+    'In a Git project, use --curator-model <id> to set the model. Omit the flag to keep it.',
+    'In a terminal, use --stand-alone to end managed mode. From then on the archive stores all sessions of',
+    'this project, also earlier ones that Claude Code still keeps, and also those from a time when storage was off.',
     'Register the MCP server and install curation.',
     'Run it again at any time. A second run changes nothing.',
   ]),
   doctor: commandHelp(['doctor'], ['Report the state of the install and the capture.']),
   uninstall: commandHelp(['uninstall [--purge]'], [
-    `Remove the hook entries and restore the old settings. Keep ${NAMES.dataDir}/.`,
+    'Remove the hook entries. Restore memory settings only for an older install. Keep the store.',
     '',
     'Options:',
-    `  --purge       Also remove ${NAMES.dataDir}/.`,
+    '  --purge       Also remove the store. Print its full path first. It does not ask.',
   ]),
   recall: commandHelp([
     'recall search <term>... [--limit N] [--since DATE] [--until DATE] [--kind KIND]...',
@@ -76,6 +83,11 @@ const COMMAND_HELP = Object.freeze({
     '',
     'DATE is YYYY-MM-DD or a UTC time such as 2026-12-18T10:00:00Z.',
     `KIND is one of: ${EVENT_KINDS.join(', ')}.`,
+  ]),
+  notes: commandHelp(['notes [words...]', 'notes --full <id> [<id>...]'], [
+    'Search active lessons and old devflow notes. Omit words to list all notes.',
+    'Use --full to show up to eight entries by id.',
+    'This command only reads files.',
   ]),
   forget: commandHelp(['forget <session id>...', 'forget --match <regex>'], [
     'Forget 1 to 1,000 sessions. A later capture of a forgotten session writes nothing.',

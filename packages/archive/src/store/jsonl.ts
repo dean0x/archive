@@ -1,10 +1,9 @@
 import { isUtf8 } from 'node:buffer';
 import { readSync } from 'node:fs';
-import { join } from 'node:path';
 import { err, ok, parseEvent, parseJson } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, Result } from '@internal/contract';
 import { readPrivate, withPrivateHandle } from '../fsx.js';
-import { guardPath } from '../guards.js';
+import { guardPath, storePath } from '../guards.js';
 import { sessionPaths } from './paths.js';
 
 const BLOCK_BYTES = 64 * 1024;
@@ -28,7 +27,7 @@ function decode<T>(bytes: Buffer, parse: Parser<T>): Result<T> {
 export function readJsonRecord<T>(p: ProjectRef, relPath: string, maxBytes: number, parse: Parser<T>): Result<T> {
   const guard = guardPath(p, relPath, 'read');
   if (!guard.ok) return guard;
-  const bytes = readPrivate(join(p.root, relPath), maxBytes);
+  const bytes = readPrivate(storePath(p, relPath), maxBytes);
   return bytes.ok ? decode(bytes.value, parse) : bytes;
 }
 
@@ -67,7 +66,7 @@ export function scanJsonl<T>(p: ProjectRef, relPath: string, parse: Parser<T>, v
   const guard = guardPath(p, relPath, 'read');
   if (!guard.ok) return guard;
   if (!Number.isSafeInteger(start) || start < 0) return err('BAD_INPUT');
-  return withPrivateHandle(join(p.root, relPath), 'read', (fd, stat) => scan(fd, stat.size, parse, visit, start));
+  return withPrivateHandle(storePath(p, relPath), 'read', (fd, stat) => scan(fd, stat.size, parse, visit, start));
 }
 
 /**
@@ -146,7 +145,7 @@ export function readTail(p: ProjectRef, relPath: string, stopSeq: number): Resul
   if (!Number.isSafeInteger(stopSeq) || stopSeq < 0) return err('BAD_INPUT');
   const guard = guardPath(p, relPath, 'read');
   if (!guard.ok) return guard;
-  const tail = withPrivateHandle(join(p.root, relPath), 'read', (fd, stat) => {
+  const tail = withPrivateHandle(storePath(p, relPath), 'read', (fd, stat) => {
     const size = Number(stat.size);
     if (!Number.isSafeInteger(size)) return err('INPUT_TOO_LARGE');
     // The window doubles up to a fixed cap, so the loop has a fixed bound.

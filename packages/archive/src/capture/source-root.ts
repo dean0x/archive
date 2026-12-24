@@ -64,16 +64,26 @@ export function sourceCwd(path: string): Result<string> {
   return err('BAD_INPUT');
 }
 
-/** Cache of `cwd` to project root for one run. A backfill meets the same folder in many files. */
-export type RootCache = Map<string, string | undefined>;
+function rootOf(cwd: string): Result<string | undefined> {
+  const location = resolveProject(cwd);
+  if (location.ok) return ok(location.value.root);
+  return location.error.code === 'GIT_FAILED' ? location : ok(undefined);
+}
 
-/** True if the first entry `cwd` of the source resolves to the root of this project (contract 2.1). */
+/**
+ * Cache of `cwd` to project root for one run. A backfill meets the same folder in many files. A `GIT_FAILED` stays in
+ * the cache too, so one run waits for a folder with a slow Git only once.
+ */
+export type RootCache = Map<string, Result<string | undefined>>;
+
+/**
+ * True if the first entry `cwd` of the source resolves to the root of this project (contract 2.1). When Git gives no
+ * answer, the owner is not known: that is `GIT_FAILED`, never `false`.
+ */
 export function belongsToProject(p: ProjectRef, path: string, cache: RootCache = new Map()): Result<boolean> {
   const cwd = sourceCwd(path);
   if (!cwd.ok) return cwd;
-  if (!cache.has(cwd.value)) {
-    const location = resolveProject(cwd.value);
-    cache.set(cwd.value, location.ok ? location.value.root : undefined);
-  }
-  return ok(cache.get(cwd.value) === p.root);
+  const known = cache.get(cwd.value) ?? rootOf(cwd.value);
+  cache.set(cwd.value, known);
+  return known.ok ? ok(known.value === p.root) : known;
 }

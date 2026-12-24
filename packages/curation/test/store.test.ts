@@ -313,7 +313,7 @@ describe('readActiveIndex', () => {
     ]);
   });
 
-  it('carries only the ranked fields and no body, reason or history', () => {
+  it('carries the current text and no history', () => {
     const env = setup();
     seed(env, [{ slug: 'dec-a', type: 'decision', activeSinceMs: T0 - 1, lastUsedMs: T0 }]);
     raw(env, db => {
@@ -325,9 +325,9 @@ describe('readActiveIndex', () => {
     expect(rest).toEqual([]);
     expect(entry).toEqual({
       id: itemId('dec-a'), type: 'decision', title: 'Title dec-a', line: 'Line dec-a', pinned: false,
-      lastUsedAtMs: T0, activeSinceMs: T0 - 1,
+      body: 'Body text', why: 'Why text', lastUsedAtMs: T0, activeSinceMs: T0 - 1,
     });
-    expect(JSON.stringify(entry)).not.toMatch(/Body|Why|Old/);
+    expect(JSON.stringify(entry)).not.toMatch(/Old/);
   });
 
   it('returns an empty index for a store without active items', () => {

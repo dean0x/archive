@@ -8,6 +8,7 @@ import { statPath } from '../fsx.js';
 export const HOOK_TIMEOUT_SECONDS = 5;
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const UNSAFE_DISPLAY = /[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 // The cache folder of `npx`. A path in it can vanish at any time.
 const NPX_CACHE = '_npx';
 const HOOK_WORD = 'hook';
@@ -69,6 +70,18 @@ export function hookCommand(parts: HookCommandParts, event: HookEvent): string {
   return `${shellQuote(parts.node)} ${shellQuote(parts.entry)} ${HOOK_WORD} ${event}`;
 }
 
+const QUOTED_PATH = String.raw`'((?:[^']|'\\'')*)'`;
+const HOOK_PARTS = new RegExp(`^${QUOTED_PATH} ${QUOTED_PATH} ${HOOK_WORD} [A-Za-z]+$`, 'u');
+
+/** Read the paths of an owned command in the exact format that init writes. */
+export function storedHookParts(command: string, event: HookEvent): HookCommandParts | undefined {
+  const parts = HOOK_PARTS.exec(command);
+  const node = parts?.[1]?.replaceAll("'\\''", "'");
+  const entry = parts?.[2]?.replaceAll("'\\''", "'");
+  if (!absolutePath(node) || !absolutePath(entry)) return undefined;
+  return hookCommand({ node, entry }, event) === command ? { node, entry } : undefined;
+}
+
 /** The entries for the union of the events that the handler lists need. Every handler runs for every event. */
 export function hookSpecs(parts: HookCommandParts): readonly HookSpec[] {
   return HOOK_EVENTS.map(event => ({ event, command: hookCommand(parts, event), timeout: HOOK_TIMEOUT_SECONDS }));
@@ -90,6 +103,15 @@ export function hookParts(root: string, source: HookCommandSource): Result<HookC
   } catch {
     return err('BAD_INPUT');
   }
+}
+
+/** The quoted node and entry paths, for display on one line. */
+export function resolveInstallCommand(root: string, source: HookCommandSource): Result<string> {
+  const parts = hookParts(root, source);
+  if (!parts.ok) return parts;
+  const { node, entry } = parts.value;
+  if (UNSAFE_DISPLAY.test(node) || UNSAFE_DISPLAY.test(entry)) return err('BAD_INPUT');
+  return ok(`${shellQuote(node)} ${shellQuote(entry)}`);
 }
 
 /** The entries of every event for this node binary and this entry. A failure is a code, never a throw. */

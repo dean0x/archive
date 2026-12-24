@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ok } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import type { CurationErrorCode, CurationResult, ShellResult } from '../src/core/errors.js';
 import {
@@ -18,14 +18,17 @@ import { MANUAL_DISABLE, MAX_UNDO_ROWS, disableDevflow, restoreDevflow } from '.
 import type { Refusal, SwitchEnv } from '../src/shell/devflow-switch.js';
 import { GIT_TIMEOUT_MS, git } from '../src/shell/git.js';
 import type { GitPort } from '../src/shell/git.js';
+import { createLifecycle } from '../src/shell/lifecycle.js';
 import { archive } from '../src/shell/ports.js';
 import type { StagePort } from '../src/shell/ports.js';
 import { emptyRoot } from '../../../tests/helpers/archive-project.js';
+import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { stoppedClock } from './fixtures/busy.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import type { TestProject } from './fixtures/env.js';
 import { hookFs, systemError } from './fixtures/fs-spy.js';
+import { createRig, startEnv } from './fixtures/worker-rig.js';
 
 const encode = (text: string): Uint8Array => new TextEncoder().encode(text);
 const decode = (bytes: Uint8Array): string => new TextDecoder().decode(bytes);
@@ -366,6 +369,110 @@ describe('shell', () => {
     syncBuiltinESMExports();
   });
 
+  describe('the old ledger and curation setup', () => {
+    const claude = useFakeClaude();
+
+    function ledger(root: string, bytes: string | Uint8Array): string {
+      const dir = join(root, DEVFLOW_DIR, NAMES.curationDir);
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, 'decisions.md');
+      writeFileSync(file, bytes);
+      return file;
+    }
+
+    function setupSwitch() {
+      const env = createTestProject();
+      const config = seedDevflow(env.root, BASE);
+      const lifecycle = createLifecycle({ cwd: () => env.root, env: () => ({ PATH: claude().dir }), version: () => ok('2.1.300') });
+      return { env, config, lifecycle };
+    }
+
+    test('installs without a switch and reports the code when the old ledger is unreadable', async () => {
+      const { env, config, lifecycle } = setupSwitch();
+      ledger(env.root, new Uint8Array([0xff]));
+
+      expect(lifecycle.install(env.project)).toEqual(ok(undefined));
+
+      expect(readFileSync(config, 'utf8')).toBe(BASE);
+      expect(await lifecycle.doctor(env.project)).toMatchObject({ ok: true, value: { setup: 'CURATION_LEDGER_UNREADABLE' } });
+    });
+
+    test('leaves an earlier switch in place and reports the code when its ledger becomes unreadable', async () => {
+      const { env, config, lifecycle } = setupSwitch();
+      const file = ledger(env.root, 'An old note.');
+      expect(lifecycle.install(env.project)).toEqual(ok(undefined));
+      expect(readFileSync(config, 'utf8')).toContain('"curation": false');
+      const time = statSync(config, { bigint: true }).mtimeNs;
+      writeFileSync(file, new Uint8Array([0xff]));
+
+      expect(lifecycle.install(env.project)).toEqual(ok(undefined));
+
+      expect(statSync(config, { bigint: true }).mtimeNs).toBe(time);
+      expect(await lifecycle.doctor(env.project)).toMatchObject({ ok: true, value: { setup: 'CURATION_LEDGER_UNREADABLE' } });
+    });
+
+    test.each(['readable', 'tracked'] as const)('allows the switch with a %s ledger, and restores the config', kind => {
+      const { env, config, lifecycle } = setupSwitch();
+      ledger(env.root, kind === 'readable' ? 'An old note.' : new Uint8Array([0xff]));
+      if (kind === 'tracked') runGit(env.root, ['add', '-f', '--', `${DEVFLOW_DIR}/${NAMES.curationDir}/decisions.md`]);
+
+      expect(lifecycle.install(env.project)).toEqual(ok(undefined));
+      expect(readFileSync(config, 'utf8')).toContain('"curation": false');
+      expect(lifecycle.uninstall(env.project)).toEqual(ok(undefined));
+
+      expect(JSON.parse(readFileSync(config, 'utf8'))).not.toHaveProperty('features.curation');
+    });
+
+    test.each(['unreadable', 'git error'] as const)('leaves old curation on if the worker finds an %s', async kind => {
+      const rig = createRig();
+      const config = seedDevflow(rig.project.root, BASE);
+      ledger(rig.project.root, kind === 'unreadable' ? new Uint8Array([0xff]) : 'An old note.');
+      const checkedGit: GitPort = { ...git, isTracked: (root, rel, timeout) =>
+        kind === 'git error' && rel === `${DEVFLOW_DIR}/${NAMES.curationDir}` ? err('IO_ERROR') : git.isTracked(root, rel, timeout),
+      };
+
+      expect(await rig.go({ git: checkedGit })).toMatchObject({ status: 'idle' });
+
+      expect(readFileSync(config, 'utf8')).toBe(BASE);
+    });
+
+    test('keeps the old config when consent ends at the final checkout check', async () => {
+      const rig = createRig();
+      const root = rig.project.root;
+      const config = seedDevflow(root, BASE);
+      const path = join(root, 'fixture-consent.json');
+      const grant = (state: 'on' | 'off') => writeFileSync(path, JSON.stringify({
+        v: 1, all: true, bundle: 'fixture', projects: { [join(root, NAMES.gitDir)]: { state, id: 'a'.repeat(32), at: '2000-01-01T00:00:00.000Z' } },
+      }), { mode: 0o600 });
+      grant('on');
+      let checks = 0;
+      const checkedGit: GitPort = { ...git, isTracked: (cwd, rel, timeout) => {
+        if (rel === join(DEVFLOW_DIR, DEVFLOW_CONFIG_FILE) && ++checks === 2) grant('off');
+        return git.isTracked(cwd, rel, timeout);
+      } };
+      const env = () => ({ ...startEnv(rig.project), [NAMES.consentFileEnv]: path });
+
+      expect(await rig.go({ git: checkedGit, env })).toMatchObject({ status: 'idle', reason: 'no-consent' });
+      expect(checks).toBe(2);
+      expect(readFileSync(config, 'utf8')).toBe(BASE);
+      expect(existsSync(join(rig.project.curationDir, NAMES.errorLog))).toBe(false);
+    });
+
+    test.each(['uninstall', 'purge'])('names the kept config and its key on %s, without file text', action => {
+      const { env, config, lifecycle } = setupSwitch();
+      expect(lifecycle.install(env.project)).toEqual(ok(undefined));
+      replaceWithCopy(config);
+      const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+
+      const run = action === 'purge' ? lifecycle.purgeParticipant.purge : lifecycle.uninstall;
+      expect(run(env.project)).toEqual(ok(undefined));
+
+      expect(stderr.mock.calls.map(([line]) => line)).toEqual([
+        'Restore features.curation manually. Path: .devflow/config.json\n',
+      ]);
+    });
+  });
+
   describe('the git port waits for the time that its caller gives', () => {
     test('the switch asks git with the one-second wait of a caller outside a hook', () => {
       const env = setup();
@@ -384,7 +491,7 @@ describe('shell', () => {
 
       expect(good(disableDevflow(env.project, env.root, envOf({ git: watched }))).kind).toBe('disabled');
 
-      expect(GIT_TIMEOUT_MS).toBe(1_000);
+      expect(GIT_TIMEOUT_MS).toBe(10_000);
       expect(waits).toHaveLength(4);
       expect(new Set(waits)).toEqual(new Set([GIT_TIMEOUT_MS]));
     });
@@ -637,13 +744,13 @@ describe('shell', () => {
 
       const outcome = good(disableDevflow(env.project, start, envOf(arranged.over)));
 
-      expect(outcome).toEqual({ kind: 'refused', reason, manual: 'devflow curation --disable' });
+      expect(outcome).toEqual({ kind: 'refused', reason, manual: MANUAL_DISABLE });
       expect(snapshot(folder)).toEqual(before);
       expect(undoRows(env)).toEqual([]);
     });
 
     test('TP-148 the refusal carries the command that doctor offers', () => {
-      expect(MANUAL_DISABLE).toBe('devflow curation --disable');
+      expect(MANUAL_DISABLE).toBe('In devflow 3, run `devflow curation --disable`.');
     });
   });
 

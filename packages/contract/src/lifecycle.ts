@@ -7,6 +7,7 @@ export type HookHandler = (
   payload: HookPayload,
   p: ProjectRef,
   timeBudgetMs: number,
+  policy?: 'read-only',
 ) => Result<{ additionalContext?: string }> | Promise<Result<{ additionalContext?: string }>>;
 
 export type Install = (p: ProjectRef) => Result<void>;

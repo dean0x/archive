@@ -175,8 +175,11 @@ describe('package boundaries', () => {
   });
 
   // TP-159
-  it('binds the archive in two files: the narrow port, and the three reads of the hook path', () => {
-    expect(filesImporting(ref => ref.spec === ARCHIVE_ENTRY)).toEqual(['shell/hook-archive.ts', 'shell/ports.ts']);
+  it('limits archive imports to the reviewed callers of the package entry', () => {
+    expect(filesImporting(ref => ref.spec === ARCHIVE_ENTRY)).toEqual([
+      'shell/db.ts', 'shell/errlog.ts', 'shell/guarded-file.ts', 'shell/hook-archive.ts', 'shell/hooks.ts', 'shell/loader.ts',
+      'shell/notes.ts', 'shell/ports.ts', 'shell/purge-files.ts', 'shell/spawn-hint.ts', 'shell/store.ts', 'shell/worker.ts',
+    ]);
   });
 
   // TP-159
@@ -254,8 +257,8 @@ describe('the hook path imports', () => {
     const statics = [...source.matchAll(/^(?:import|export)\s(?!type\b)[^;]*?from\s'([^']+)';/gmu)].map(match => match[1]);
     const dynamics = [...source.matchAll(/\bimport\('([^']+)'\)/gu)].map(match => match[1]);
 
-    expect(statics.sort()).toEqual(['./shell/hook-archive.js', './shell/hooks.js', './shell/launch.js', '@internal/contract', 'node:os']);
-    expect(dynamics.sort()).toEqual(['./shell/cli.js', './shell/lifecycle.js', './shell/worker.js']);
+    expect(statics.sort()).toEqual(['./core/model.js', './shell/hook-archive.js', './shell/hooks.js', './shell/launch.js', '@internal/contract', 'node:os']);
+    expect(dynamics.sort()).toEqual(['./shell/cli.js', './shell/lifecycle.js', './shell/notes.js', './shell/worker.js']);
   });
 
   // TP-159
@@ -278,12 +281,12 @@ describe('the hook path imports', () => {
 
 describe('no second path guard', () => {
   // TP-159
-  it('keeps fsguard.ts a leaf that imports no archive and no local file, and lets eleven files use it', () => {
+  it('keeps fsguard.ts a leaf that imports no archive and no local file, and limits its callers', () => {
     expect([...new Set(specs('shell/fsguard.ts'))].sort()).toEqual(['@internal/contract', 'node:fs', 'node:path']);
     const users = filesImporting(ref => /(^|\/)fsguard\.js$/u.test(ref.spec));
     expect(users).toEqual([
       'shell/children.ts', 'shell/db.ts', 'shell/devflow-switch.ts', 'shell/errlog.ts', 'shell/executable.ts', 'shell/guarded-file.ts',
-      'shell/promote.ts', 'shell/purge-files.ts', 'shell/spawn-hint.ts', 'shell/spawn.ts', 'shell/store.ts',
+      'shell/legacy-ledger.ts', 'shell/promote.ts', 'shell/purge-files.ts', 'shell/spawn-hint.ts', 'shell/spawn.ts', 'shell/store.ts',
     ]);
   });
 
@@ -302,7 +305,7 @@ describe('no second path guard', () => {
   // TP-159
   it('limits executable.ts to the checks of a file outside the project, which no project path guard covers', () => {
     const used = importsOf(join(SRC, 'shell/executable.ts')).filter(ref => /(^|\/)fsguard\.js$/u.test(ref.spec)).flatMap(ref => ref.names);
-    expect([...used].sort()).toEqual(['findOnPath', 'inspectExecutable', 'physicalPath']);
+    expect([...used].sort()).toEqual(['findOnPath', 'inspectExecutable', 'launcherTarget', 'physicalPath']);
   });
 
   // TP-159
@@ -555,10 +558,10 @@ describe('the package boundary: the activation sits in the cli, and the package 
   });
 
   // TP-163
-  it('exports the light entry only: the hook handlers, the lifecycle slots and the two internal commands', () => {
+  it('exports the light entry, the lifecycle slots and the command doors', () => {
     expect(Object.keys(curation).sort()).toEqual([
-      'createHandlers', 'doctor', 'forget', 'install', 'loadCuration', 'purge', 'runCurationCommand', 'runCurationWorker',
-      'uninstall',
+      'createHandlers', 'doctor', 'forget', 'install', 'loadCuration', 'parseCuratorModel', 'purge', 'runCurationCommand',
+      'runCurationWorker', 'runNotesCommand', 'setCuratorModel', 'uninstall',
     ]);
   });
 

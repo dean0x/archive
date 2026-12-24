@@ -26,12 +26,7 @@ function failureOf(words: string): ShellResult<never> {
   return err('IO_ERROR');
 }
 
-/**
- * The model text inside the stdout of the CLI, or one safe code. An exit code of `null` means the child ended by a
- * signal. The result holds no part of the stdout: the caller never logs or returns it.
- */
-export function unwrapEnvelope(stdout: string, exitCode: number | null): ShellResult<string> {
-  const body = parseObject(stdout);
+function resultOf(body: Readonly<Record<string, unknown>> | undefined, stdout: string, exitCode: number | null): ShellResult<string> {
   if (body === undefined) return exitCode === 0 ? curationErr('CURATION_SCHEMA') : failureOf(stdout);
   const { subtype, stop_reason: stopReason, is_error: isError, result } = body;
   if (stopReason === REFUSAL_STOP) return curationErr('CURATION_REFUSED');
@@ -40,4 +35,40 @@ export function unwrapEnvelope(stdout: string, exitCode: number | null): ShellRe
   const failed = isError === true || exitCode !== 0 || (typeof subtype === 'string' && subtype.startsWith('error'));
   if (failed) return failureOf(text ?? '');
   return text === undefined ? curationErr('CURATION_SCHEMA') : ok(text);
+}
+
+export interface TokenUsage {
+  readonly inputTokens: number | null;
+  readonly outputTokens: number | null;
+}
+
+export const UNKNOWN_USAGE: TokenUsage = Object.freeze({ inputTokens: null, outputTokens: null });
+
+export function isTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0x7fffffff;
+}
+
+function totalInputTokens(usage: Readonly<Record<string, unknown>>): number | null {
+  const { input_tokens: input, cache_creation_input_tokens: created = 0, cache_read_input_tokens: read = 0 } = usage;
+  if (!isTokenCount(input) || !isTokenCount(created) || !isTokenCount(read)) return null;
+  const total = input + created + read;
+  return isTokenCount(total) ? total : null;
+}
+
+/**
+ * Read the model text or a fixed error code. A null exit code means a signal stopped the child.
+ * A failure holds no raw stdout. The envelope can report usage even when the model call fails.
+ */
+export function readEnvelope(stdout: string, exitCode: number | null): { readonly usage: TokenUsage; readonly result: ShellResult<string> } {
+  const body = parseObject(stdout);
+  const usage = body?.usage;
+  if (typeof usage !== 'object' || usage === null || Array.isArray(usage)) {
+    return { usage: UNKNOWN_USAGE, result: resultOf(body, stdout, exitCode) };
+  }
+  const counts = usage as Readonly<Record<string, unknown>>;
+  const output = counts.output_tokens;
+  return {
+    usage: { inputTokens: totalInputTokens(counts), outputTokens: isTokenCount(output) ? output : null },
+    result: resultOf(body, stdout, exitCode),
+  };
 }

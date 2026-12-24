@@ -4,6 +4,7 @@ import type { AgentId, Checkout, ProjectId, SessionId } from './ids.js';
 declare const checkedProject: unique symbol;
 export interface ProjectRef {
   readonly root: string;
+  readonly storeDir: string;
   readonly projectId: ProjectId;
   readonly [checkedProject]: true;
 }
@@ -13,6 +14,8 @@ export interface ProjectFile {
   readonly project_id: ProjectId;
   readonly created_at: string;
   readonly remote: string | null;
+  readonly managed?: true;
+  readonly consent_file?: string;
 }
 
 export interface SessionHeader {
@@ -142,9 +145,10 @@ export interface InstallHook {
 /** The most hook entries that the install record holds. */
 export const INSTALL_HOOKS_MAX = 96;
 
-// For the two keys, the absence of a key means that its old value was absent.
+// In an older record, a missing memory key means the old value was absent.
 // `hooks` lists the entries that `init` wrote, so that `uninstall` removes exactly those.
 export interface InstallState {
+  readonly nativeMemoryUntouched?: true;
   readonly autoMemoryEnabled?: unknown;
   readonly autoDreamEnabled?: unknown;
   readonly hooks?: readonly InstallHook[];

@@ -1,11 +1,16 @@
 import { homedir, tmpdir } from 'node:os';
 import { err, ok } from '@internal/contract';
-import type { Doctor, ForgetParticipant, Install, PurgeParticipant, Result, Uninstall } from '@internal/contract';
+import type { Doctor, ForgetParticipant, Install, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
+import type { CuratorModel } from './core/model.js';
 import type { CliContext, CliResult } from './shell/cli.js';
 import { hookArchive } from './shell/hook-archive.js';
 import { createCurationHandlers } from './shell/hooks.js';
 import { createLauncher } from './shell/launch.js';
 import type { Lifecycle } from './shell/lifecycle.js';
+import type { NotesContext } from './shell/notes.js';
+
+export { parseCuratorModel } from './core/model.js';
+export type { CuratorModel } from './core/model.js';
 
 // The light entry of the package. The cli loads it on the hook path, so it loads no `node:sqlite`, no store and no
 // worker thread. Everything that needs them is a dynamic import, which only a command that needs it runs.
@@ -15,6 +20,7 @@ export function createHandlers({ entry }: { readonly entry: string | undefined }
   return createCurationHandlers({
     archive: hookArchive,
     launch: createLauncher({ entry }),
+    entry,
     outside: [tmpdir(), homedir(), '/'],
   });
 }
@@ -58,6 +64,8 @@ export async function loadCuration(): Promise<Result<void>> {
 const step = <T>(run: (lifecycle: Lifecycle) => Result<T>): Result<T> => (loaded === undefined ? err('INTERNAL') : run(loaded));
 
 export const install: Install = p => step(lifecycle => lifecycle.install(p));
+export const setCuratorModel = (p: ProjectRef, model: CuratorModel): Result<boolean> =>
+  step(lifecycle => lifecycle.setCuratorModel(p, model));
 export const uninstall: Uninstall = p => step(lifecycle => lifecycle.uninstall(p));
 
 export const purge: PurgeParticipant = Object.freeze<PurgeParticipant>({
@@ -80,6 +88,16 @@ export const doctor: Doctor = async p => {
 export async function runCurationCommand(argv: readonly string[], context: CliContext): Promise<CliResult> {
   const { runCommand } = await quietImport(() => import('./shell/cli.js'));
   return runCommand(argv, context);
+}
+
+/** Read notes without the lifecycle or the store. */
+export async function runNotesCommand(argv: readonly string[], context: NotesContext): Promise<Result<string>> {
+  try {
+    const { runNotes } = await import('./shell/notes.js');
+    return runNotes(argv, context);
+  } catch {
+    return err('INTERNAL');
+  }
 }
 
 /** The internal worker command: a detached process with no terminal. It prints nothing. */

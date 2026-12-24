@@ -42,6 +42,29 @@ it('exits zero for an invalid hook event', () => {
   expect(run(['hook', 'unknown'], payload)).toMatchObject(clean);
 });
 
+it.each(['startup', 'clear', 'resume', 'compact', 'fork', undefined])('marks only a new session: %j', source => {
+  const root = initializedRoot(true);
+  const path = join(root, 'fixture-consent.json');
+  const id = 'a'.repeat(32);
+  writeFileSync(path, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
+    [join(root, NAMES.gitDir)]: { state: 'on', id, at: '2000-01-01T00:00:00.000Z' },
+  } }), { mode: 0o600 });
+  const env = { ...process.env, [NAMES.claudeProjectDirEnv]: root, [NAMES.consentFileEnv]: path };
+  const input = JSON.stringify({ hook_event_name: 'SessionStart', session_id: PROJECT_ID, source });
+  const run = spawnWithStdin(process.execPath, [bin, 'hook', 'SessionStart'], { input, env });
+  expect(run).toMatchObject({ status: 0 });
+  const mark = join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.marksDir, PROJECT_ID);
+  if (source === 'startup' || source === 'clear') expect(readFileSync(mark, 'utf8')).toBe(`${id}\n`);
+  else expect(existsSync(mark)).toBe(false);
+});
+
+it.each(['', 'relative/consent.json', '/missing-consent.json'])('does not queue when managed consent is unavailable: %j', consent => {
+  const root = initializedRoot(true);
+  const env = { ...process.env, [NAMES.claudeProjectDirEnv]: root, ARCHIVE_CONSENT_FILE: consent };
+  expect(spawnWithStdin(process.execPath, [bin, 'hook', 'Stop'], { input: payload, env })).toMatchObject(clean);
+  expect(readdirSync(join(root, NAMES.dataDir, NAMES.archiveDir))).toEqual([]);
+});
+
 let fixtureBin: string;
 beforeAll(async () => { fixtureBin = await buildFixtureHook(); });
 
@@ -70,22 +93,25 @@ it('lets the watchdog exit zero after archive runs and curation hangs', async ()
   const elapsed = await bestOf(budgetMs, () => {
     const root = initializedRoot();
     const start = performance.now();
-    expect(runFixtureHook(fixtureBin, root, 'SessionStart', 'hang')).toMatchObject(clean);
+    const run = runFixtureHook(fixtureBin, root, 'SessionStart', 'hang');
     const wallMs = performance.now() - start;
+    if (wallMs >= budgetMs) return wallMs;
+    expect(run).toMatchObject(clean);
     expect(readFileSync(join(root, 'fixture-handlers'), 'utf8')).toBe(`${NAMES.archiveDir}\n${NAMES.curationDir}\n`);
     return wallMs;
   });
   expect(elapsed).toBeLessThan(budgetMs);
 }, 4 * SPAWN_KILL_MS);
 
-it('lets the budget timer end a capture write that never finishes, and exits zero with a fixed log line', async () => {
-  // The elapsed time is a hang limit. The handler budget is 100 ms and the watchdog stops the process at 200 ms.
+it('lets the budget timer end a handler that never returns', async () => {
   const budgetMs = 2_000;
   const elapsed = await bestOf(budgetMs, () => {
     const root = initializedRoot(true);
     const start = performance.now();
-    expect(runFixtureHook(fixtureBin, root, 'Stop', 'stall')).toMatchObject(clean);
+    const run = runFixtureHook(fixtureBin, root, 'Stop', 'stall');
     const wallMs = performance.now() - start;
+    if (wallMs >= budgetMs) return wallMs;
+    expect(run).toMatchObject(clean);
     // Only the handler timer logs. The watchdog exits with no log line.
     expect(readFileSync(errorLog(root), 'utf8')).toBe(`${JSON.stringify({ code: 'INTERNAL', sessionId: PROJECT_ID })}\n`);
     expect(existsSync(join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.queueDir))).toBe(false);

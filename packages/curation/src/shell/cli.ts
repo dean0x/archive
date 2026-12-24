@@ -3,6 +3,7 @@ import type { Doctor, ErrorCode, ProjectRef } from '@internal/contract';
 import { CURATION_ERROR_CODES, toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { formatMutation, formatPromote, formatPurge, formatShow, formatStatus } from '../core/report.js';
+import { curatorNotice } from './call-history.js';
 import { commands } from './commands.js';
 import type { CommandDescriptor, CommandOptions } from './commands.js';
 import type { DoctorReport } from './doctor.js';
@@ -73,7 +74,10 @@ function execute<Args, Report>(
 async function dispatch(sub: CurationSubcommand, rest: readonly string[], p: ProjectRef, deps: CliDeps): Promise<ShellResult<Printed>> {
   const options = deps.command;
   switch (sub) {
-    case 'status': return execute(commands.status, rest, p, options, report => printed(formatStatus(report)));
+    case 'status': return execute(commands.status, rest, p, options, report => {
+      const notice = report.installed ? curatorNotice(p, deps.archive ?? realArchive) : undefined;
+      return printed([formatStatus(report), notice].filter(Boolean).join('\n'));
+    });
     case 'show': return execute(commands.show, rest, p, options, report => printed(formatShow(report)));
     case 'purge': return execute(commands.purge, rest, p, options, report => printed(formatPurge(report)));
     case 'pin': return execute(commands.pin, rest, p, options, report => printed(formatMutation(report)));

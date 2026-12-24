@@ -32,6 +32,7 @@ export interface SettingsMerge {
   /** Top-level keys to set. */
   readonly keys?: Readonly<Json>;
   readonly hooks?: readonly HookSpec[];
+  readonly replaceHooks?: readonly HookSpec[];
 }
 
 export interface SettingsRemoval {
@@ -197,26 +198,24 @@ function ensureClaudeDir(root: string): Result<void> {
   return checkClaudeDir(root);
 }
 
-function apply(p: ProjectRef, change: Change, options: SettingsOptions | undefined): Result<SettingsWrite> {
-  const active = recheckProject(p);
-  if (!active.ok) return active;
-  const read = readSettings(p.root);
+function apply(root: string, change: Change, options: SettingsOptions | undefined): Result<SettingsWrite> {
+  const read = readSettings(root);
   if (!read.ok) return read;
   const next = pending(read.value, change);
   if (!next.ok) return next;
   if (!next.value.changed) return ok({ changed: false, bytes: read.value.bytes });
   const bytes = Buffer.from(`${JSON.stringify(next.value.draft, null, 2)}\n`);
   if (bytes.length > MAX_BYTES) return err('INPUT_TOO_LARGE');
-  const dir = ensureClaudeDir(p.root);
+  const dir = ensureClaudeDir(root);
   if (!dir.ok) return dir;
   const mode = read.value.stat === undefined ? NEW_FILE_MODE : Number(read.value.stat.mode & 0o777n);
-  const written = replaceUserFile(settingsPath(p.root), bytes, mode, () => {
+  const written = replaceUserFile(settingsPath(root), bytes, mode, () => {
     options?.afterParse?.();
-    return recheck(p.root, read.value);
+    return recheck(root, read.value);
   });
   if (!written.ok) return written;
   // Parse the result again. A file that does not read back as intended is an error, never a silent success.
-  const after = readSettings(p.root);
+  const after = readSettings(root);
   return after.ok && sameJson(after.value.settings, next.value.draft) && after.value.bytes?.equals(bytes) === true
     ? ok({ changed: true, bytes })
     : err('IO_ERROR');
@@ -224,8 +223,15 @@ function apply(p: ProjectRef, change: Change, options: SettingsOptions | undefin
 
 /** Set keys and add hook entries. Every other key and hook entry stays. Nothing is written when nothing changes. */
 export function mergeSettings(p: ProjectRef, entries: SettingsMerge, options?: SettingsOptions): Result<SettingsWrite> {
-  return apply(p, draft => {
+  const active = recheckProject(p);
+  if (!active.ok) return active;
+  return apply(p.root, draft => {
     let changed = setKeys(draft, entries.keys);
+    for (const spec of entries.replaceHooks ?? []) {
+      const removed = removeHook(draft, spec);
+      if (!removed.ok) return removed;
+      changed ||= removed.value;
+    }
     for (const spec of entries.hooks ?? []) {
       const added = addHook(draft, spec);
       if (!added.ok) return added;
@@ -235,9 +241,8 @@ export function mergeSettings(p: ProjectRef, entries: SettingsMerge, options?: S
   }, options);
 }
 
-/** Restore or delete keys, and remove the hook entries that equal an entry exactly. Foreign entries stay. */
-export function removeSettings(p: ProjectRef, entries: SettingsRemoval, options?: SettingsOptions): Result<SettingsWrite> {
-  return apply(p, draft => {
+function removeEntries(root: string, entries: SettingsRemoval, options?: SettingsOptions): Result<SettingsWrite> {
+  return apply(root, draft => {
     let changed = setKeys(draft, entries.restore);
     for (const key of entries.unset ?? []) {
       if (!Object.hasOwn(draft, key)) continue;
@@ -251,6 +256,17 @@ export function removeSettings(p: ProjectRef, entries: SettingsRemoval, options?
     }
     return ok(changed);
   }, options);
+}
+
+/** Restore or delete keys, and remove the hook entries that equal an entry exactly. Foreign entries stay. */
+export function removeSettings(p: ProjectRef, entries: SettingsRemoval, options?: SettingsOptions): Result<SettingsWrite> {
+  const active = recheckProject(p);
+  return active.ok ? removeEntries(p.root, entries, options) : active;
+}
+
+/** The caller proves store absence under the install lock. Remove exact commands only. */
+export function removeUnstoredHooks(root: string, hooks: readonly HookSpec[]): Result<SettingsWrite> {
+  return removeEntries(root, { hooks });
 }
 
 /** The only writer of the settings file (contract 9.2). */

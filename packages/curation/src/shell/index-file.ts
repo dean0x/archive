@@ -3,6 +3,8 @@ import type { ProjectRef } from '@internal/contract';
 import type { ShellResult } from '../core/errors.js';
 import { INDEX_FILE, encodeIndexFile } from '../core/hook-files.js';
 import { renderContext } from '../core/render.js';
+import { parseItemFields } from '../core/schema.js';
+import { containsSecret } from '../core/text.js';
 import { withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline } from './db.js';
 import { removeGuarded, writeGuarded } from './guarded-file.js';
@@ -17,10 +19,12 @@ import type { StoreIdentity } from './store.js';
 
 export interface IndexFileDeps extends FileDeps {
   readonly archive: Pick<ArchivePort, 'guardPath' | 'scanSecrets'>;
+  /** A managed worker checks its current grant before it changes a file. */
+  readonly canWrite?: () => boolean;
 }
 
-/** What a refresh left in the folder: a written index, or no index file. */
-export type IndexOutcome = 'written' | 'removed';
+/** What the refresh did to the index file. */
+export type IndexOutcome = 'written' | 'removed' | 'skipped';
 
 /**
  * Remove the index file before an operation reports success: a forget `prepare`, `uninstall` and a purge. An absent
@@ -40,12 +44,21 @@ function removeIndex(p: ProjectRef, deps: IndexFileDeps): ShellResult<IndexOutco
 function renderIndex(tx: ReadTx, p: ProjectRef, identity: StoreIdentity, deps: IndexFileDeps): ShellResult<IndexOutcome> {
   const items = readActiveItems(tx);
   if (!items.ok) return items;
-  const rendered = renderContext(items.value, deps.archive.scanSecrets);
-  if (rendered.text === null) return removeIndex(p, deps);
+  const checked = items.value.flatMap(item => {
+    const { type, title, line, body, why } = item;
+    const fields = parseItemFields({ type, title, line, body, why });
+    return !fields.ok || containsSecret(deps.archive.scanSecrets, `${title}\n${body}\n${why}`)
+      ? [] : [{ ...item, ...fields.value }];
+  });
+  const rendered = renderContext(checked, deps.archive.scanSecrets);
+  if (rendered.text === null) return deps.canWrite?.() === false ? ok('skipped') : removeIndex(p, deps);
+  const byId = new Map(checked.map(item => [item.id, item]));
+  const details = rendered.shown.flatMap(id => byId.get(id) ?? []);
   const bytes = encodeIndexFile({
-    project: identity.project, generation: identity.generation, revision: identity.revision, text: rendered.text,
+    project: identity.project, generation: identity.generation, revision: identity.revision, text: rendered.text, items: details,
   });
   if (!bytes.ok) return bytes;
+  if (deps.canWrite?.() === false) return ok('skipped');
   const put = writeGuarded(p, INDEX_FILE, bytes.value, deps);
   return put.ok ? ok('written') : put;
 }
@@ -61,7 +74,7 @@ function renderIndex(tx: ReadTx, p: ProjectRef, identity: StoreIdentity, deps: I
  *   with the project, the generation and the revision of the store.
  * - A pending forget leaves the marker, and no pending forget removes it.
  *
- * A failed refresh removes the old file, so that the loader never shows an index that the store no longer holds.
+ * A failed refresh removes the old file if the writer still has consent.
  */
 export function refreshIndexFile(store: Store, deps: IndexFileDeps, deadline: StoreDeadline): ShellResult<IndexOutcome> {
   const p = store.project;
@@ -69,11 +82,12 @@ export function refreshIndexFile(store: Store, deps: IndexFileDeps, deadline: St
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
     const pending = hasPendingPurge(tx);
+    if (deps.canWrite?.() === false) return ok('skipped');
     // The marker only shortens the window of a hook, so a failed marker never blocks the index.
     if (pending) writeMarker(p, deps);
     else removeMarker(p, deps.archive);
     return !identity.value.enabled || pending ? removeIndex(p, deps) : renderIndex(tx, p, identity.value, deps);
   });
-  if (!refreshed.ok) removeIndexFile(p, deps.archive);
+  if (!refreshed.ok && deps.canWrite?.() !== false) removeIndexFile(p, deps.archive);
   return refreshed;
 }

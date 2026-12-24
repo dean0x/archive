@@ -9,7 +9,7 @@ import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { archivePath } from '../src/guards.js';
 import { hookEntries } from '../src/install/hook-command.js';
 import type { HookSpec } from '../src/install/hook-command.js';
-import { install, ownedHooks, recordHooks } from '../src/install/install.js';
+import { install, installHooks, ownedHooks, recordHooks } from '../src/install/install.js';
 import { mergeSettings, readSettings, removeSettings } from '../src/install/settings-file.js';
 import { checkActiveProject } from '../src/project.js';
 
@@ -50,7 +50,7 @@ function settingsHooks(): string[] {
 it('records the exact hook commands next to the old values, and a second record changes no byte', () => {
   const specs = specsFor(NODE, entry());
   mkdirSync(join(p.root, NAMES.claudeDir));
-  writeFileSync(join(p.root, NAMES.claudeDir, NAMES.settingsLocal), JSON.stringify({ autoMemoryEnabled: true }), { mode: 0o600 });
+  writeFileSync(recordPath(), '{"autoMemoryEnabled":true}\n', { mode: 0o600 });
   unwrap(install(p));
   expect(recordHooks(p, specs)).toEqual(ok(undefined));
   expect(readRecord()).toEqual({ autoMemoryEnabled: true, hooks: commandsOf(specs) });
@@ -67,12 +67,25 @@ it('keeps the commands of an earlier node binary while the settings hold them, a
   unwrap(recordHooks(p, first));
   mergeOnly(first);
   unwrap(recordHooks(p, second));
-  expect(readRecord()).toEqual({ hooks: [...commandsOf(first), ...commandsOf(second)] });
+  expect(readRecord()).toEqual({ nativeMemoryUntouched: true, hooks: [...commandsOf(first), ...commandsOf(second)] });
   mergeOnly(second);
   // The user removes the entries of the first run. The next record keeps only the entries that still exist.
   unwrap(removeSettings(p, { hooks: first }));
   unwrap(recordHooks(p, second));
-  expect(readRecord()).toEqual({ hooks: commandsOf(second) });
+  expect(readRecord()).toEqual({ nativeMemoryUntouched: true, hooks: commandsOf(second) });
+});
+
+it('replaces recorded commands, keeps foreign commands and preserves the native memory snapshot', () => {
+  const file = entry();
+  const first = specsFor(NODE, file);
+  const next = specsFor(NEW_NODE, file);
+  const foreign: HookSpec = { event: 'Stop', command: `'${NODE}' '${file}.other' hook Stop`, timeout: 5 };
+  writeFileSync(recordPath(), '{"autoMemoryEnabled":true}\n', { mode: 0o600 });
+  unwrap(recordHooks(p, first));
+  mergeOnly([...first, foreign]);
+  unwrap(installHooks(p, next));
+  expect(settingsHooks().sort()).toEqual([...next.map(spec => spec.command), foreign.command].sort());
+  expect(readRecord()).toEqual({ autoMemoryEnabled: true, hooks: commandsOf(next) });
 });
 
 it('refuses a list of recorded entries that goes over its limit', () => {
@@ -81,7 +94,21 @@ it('refuses a list of recorded entries that goes over its limit', () => {
     event: 'Stop', command: `'/n/${index}' '/e' hook Stop`, timeout: 5,
   }));
   expect(recordHooks(p, specs)).toEqual(err('INPUT_TOO_LARGE'));
-  expect(readRecord()).toEqual({});
+  expect(readRecord()).toEqual({ nativeMemoryUntouched: true });
+});
+
+it('keeps the previous record and hooks if the replacement cannot be read back', () => {
+  const first = specsFor(NODE, entry());
+  unwrap(install(p));
+  unwrap(installHooks(p, first));
+  const before = readFileSync(recordPath());
+  const large = Array.from({ length: 20 }, (_, index): HookSpec => ({
+    event: 'Stop', command: `'/n/${index}' '/${'x'.repeat(3_500)}' hook Stop`, timeout: 5,
+  }));
+  expect(installHooks(p, large)).toEqual(err('INPUT_TOO_LARGE'));
+  expect(installHooks(p, specsFor(`/${'n'.repeat(4_096)}`, entry()))).toEqual(err('BAD_INPUT'));
+  expect(readFileSync(recordPath()).equals(before)).toBe(true);
+  expect(settingsHooks().sort()).toEqual(first.map(spec => spec.command).sort());
 });
 
 it('gives the recorded entries even when the hook command of this process does not resolve', () => {

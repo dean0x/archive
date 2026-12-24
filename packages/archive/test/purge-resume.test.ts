@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
-import { OTHER_ID, PROJECT_ID, emptyRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
+import { OTHER_ID, PROJECT_ID, emptyRoot, initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
@@ -31,7 +31,8 @@ function fresh(git: boolean): string {
 
 /** A project with captured data in the archive folder. */
 function installed(git: boolean): ProjectRef {
-  const root = fresh(git);
+  const root = initializedRoot(git);
+  roots.push(root);
   const p = unwrap(createProject(plan(root)));
   mkdirSync(dataPath(root, NAMES.archiveDir, NAMES.sessionsDir, '2026'), { recursive: true, mode: 0o700 });
   writeFileSync(dataPath(root, NAMES.archiveDir, NAMES.sessionsDir, '2026', 'record.jsonl'), 'captured text', { mode: 0o600 });
@@ -85,6 +86,24 @@ it('finds the data and the anchor that a stopped purge left, and nothing after t
   expect(findPurgeLeftover(p.root)).toEqual(ok({ root: p.root, folders: 1, anchor: true, removalRefused: false }));
   expect(finishPurge(p.root)).toEqual(ok(true));
   expect(findPurgeLeftover(p.root)).toEqual(ok({ root: p.root, folders: 0, anchor: false, removalRefused: false }));
+});
+
+it('finishes a common-store purge beside the store and leaves the unrelated project folder intact', () => {
+  const root = fresh(true);
+  const p = unwrap(createProject(plan(root)));
+  const legacy = leftoverFolder(root, NAMES.dataDir, OTHER_ID);
+  const before = snapshot(legacy);
+  expect(checkPurgeAllowed(p)).toEqual(ok(undefined));
+  expect(spawnWithStdin(process.execPath, [crashChild, 'purge', 'renamed'], { input: '', cwd: root }))
+    .toMatchObject({ kind: 'failed', signal: 'SIGKILL' });
+  expect(existsSync(p.storeDir)).toBe(false);
+  expect(tempNames(join(root, NAMES.gitDir))).toHaveLength(1);
+  expect(tempNames(root)).toHaveLength(0);
+  expect(findPurgeLeftover(root)).toEqual(ok({ root, folders: 1, anchor: true, removalRefused: false }));
+  expect(finishPurge(root)).toEqual(ok(true));
+  expect(tempNames(join(root, NAMES.gitDir))).toHaveLength(0);
+  expect(existsSync(anchorPath(root))).toBe(false);
+  expect(snapshot(legacy)).toEqual(before);
 });
 
 it('finds no leftover while the project has its data folder', () => {
@@ -145,9 +164,8 @@ it('refuses a folder in which Git tracks a path, in the finish of a purge and in
   const before = snapshot(tracked);
   expect(finishPurge(root)).toEqual(err('TRACKED_FILES'));
   expect(snapshot(tracked)).toEqual(before);
-  // The cleanup of init removes a folder that Git does not track, and leaves this one whole.
-  const sibling = join(root, `${NAMES.dataTempPrefix}ba9876543210`);
-  mkdirSync(sibling, { mode: 0o700 });
+  // Init removes its temp folder from the common folder and leaves the tracked folder whole.
+  const sibling = leftoverFolder(join(root, NAMES.gitDir), `${NAMES.dataTempPrefix}ba9876543210`);
   unwrap(createProject(plan(root)));
   expect(existsSync(sibling)).toBe(false);
   expect(snapshot(tracked)).toEqual(before);

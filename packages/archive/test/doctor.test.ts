@@ -15,8 +15,12 @@ import { knownSessions } from '../src/capture/catchup.js';
 import { archivePath } from '../src/guards.js';
 import { doctor } from '../src/install/doctor.js';
 import type { DoctorOptions } from '../src/install/doctor.js';
-import { hookCommand } from '../src/install/hook-command.js';
+import { hookCommand, hookSpecs } from '../src/install/hook-command.js';
+import { installHooks } from '../src/install/install.js';
+import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
+import { fileURLToPath } from 'node:url';
 import { registerMcp } from '../src/install/mcp-register.js';
+import { writeProjectMode } from '../src/install/project-mode.js';
 import { mergeSettings } from '../src/install/settings-file.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
@@ -55,6 +59,18 @@ it('reports a healthy project with a free lock and nothing to fix in the data fo
   });
   expect(result.sizes.archiveBytes).toMatchObject({ kind: 'exact' });
   expect(result.sizes.archiveBytes.kind === 'unknown' ? 0 : result.sizes.archiveBytes.bytes).toBeGreaterThan(0);
+});
+
+const LEGACY_NOTE = 'This store is in the project folder. To get the new place: archive uninstall --purge, then archive init. This deletes the stored sessions.';
+
+it('gives the store location note for an anchored legacy store', () => {
+  const root = initializedRoot(true);
+  folders.push(root);
+  expect(unwrap(doctor(unwrap(checkActiveProject(root)), options())).storeNote).toBe(LEGACY_NOTE);
+});
+
+it('gives no store location note for a folder without Git', () => {
+  expect(report().storeNote).toBeUndefined();
 });
 
 it('reports a failing FTS5 probe as FTS5_MISSING', () => {
@@ -190,29 +206,30 @@ it('says unknown for the index size when the archive folder cannot be listed', (
   chmodSync(folder, 0o700);
 });
 
-it('reports a different value of the two keys, and a low or unknown cleanup period', () => {
+it('reports the cleanup period and leaves native memory settings out of the report', () => {
   const user = join(homedir(), 'claude-config');
   mkdirSync(user, { recursive: true });
   folders.push(user);
   expect(report().settings).toMatchObject({
-    keysNotOff: ['autoMemoryEnabled', 'autoDreamEnabled'], cleanupPeriodDays: { value: 30, known: false, low: false },
+    cleanupPeriodDays: { value: 30, known: false, low: false },
   });
   writeFileSync(join(user, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 3, autoMemoryEnabled: false }));
   const env = { HOME: homedir(), [NAMES.claudeConfigDirEnv]: user };
   expect(report({ env }).settings).toMatchObject({
-    keysNotOff: ['autoDreamEnabled'], cleanupPeriodDays: { value: 3, known: true, low: true },
+    cleanupPeriodDays: { value: 3, known: true, low: true },
   });
+  expect(report({ env }).settings).not.toHaveProperty('keysNotOff');
   unwrap(mergeSettings(p, { keys: { autoMemoryEnabled: false, autoDreamEnabled: false, cleanupPeriodDays: 30 } }));
-  expect(report({ env }).settings).toMatchObject({ keysNotOff: [], cleanupPeriodDays: { value: 30, known: true, low: false } });
+  expect(report({ env }).settings).toMatchObject({ cleanupPeriodDays: { value: 30, known: true, low: false } });
 });
 
-it('reports the settings env keys and the environment that break the recursion guard or native memory', () => {
+it('reports the settings env keys and the environment that break the recursion guard', () => {
   unwrap(mergeSettings(p, { keys: { disableAllHooks: true, env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0', [NAMES.internalEnv]: '1' } } }));
   const result = report({ env: { HOME: homedir(), [NAMES.internalEnv]: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '0' } });
   expect(result.settings.disableAllHooks).toBe(true);
   expect(result.settings.envProblems).toEqual([
-    'CLAUDE_CODE_DISABLE_AUTO_MEMORY=0 in settings', `${NAMES.internalEnv} in settings`,
-    'CLAUDE_CODE_DISABLE_AUTO_MEMORY=0 in environment', `${NAMES.internalEnv} in environment`,
+    `${NAMES.internalEnv} in settings`,
+    `${NAMES.internalEnv} in environment`,
   ]);
 });
 
@@ -227,6 +244,81 @@ it('reports missing hook entries, a near match as foreign, and an unresolvable h
   expect(unwrap(doctor(p, own)).hooks).toMatchObject({ missing: [], foreign: ['Stop'] });
   expect(unwrap(doctor(p, options({ entry: undefined }))).hooks).toMatchObject({ unresolvable: true });
 });
+
+it('reports the first hook setup fault and ignores memory settings', () => {
+  const script = realpathSync(entry());
+  const node = join(script, '..', 'node');
+  const current = options({ node: process.execPath, entry: script });
+  writeFileSync(node, '', { mode: 0o700 });
+  expect(doctor(p, current)).toMatchObject({ ok: true, value: { setup: 'HOOK_MISSING' } });
+  unwrap(installHooks(p, hookSpecs({ node, entry: script })));
+  unwrap(mergeSettings(p, { keys: { autoMemoryEnabled: true, autoDreamEnabled: true } }));
+  expect(doctor(p, current)).toMatchObject({ ok: true, value: { setup: 'ok' } });
+
+  rmSync(node);
+  expect(doctor(p, current)).toMatchObject({ ok: true, value: { setup: 'HOOK_NODE_INVALID' } });
+  writeFileSync(node, '', { mode: 0o700 });
+  rmSync(script);
+  expect(doctor(p, current)).toMatchObject({ ok: true, value: { setup: 'HOOK_ENTRY_INVALID' } });
+});
+
+it.each(['', '/fixture-consent.json'])('reports an unsigned store as not active in managed mode (%j)', consent => {
+  const parts = { node: process.execPath, entry: realpathSync(entry()) };
+  unwrap(installHooks(p, hookSpecs(parts)));
+  expect(report(parts).setup).toBe('ok');
+  expect(report({ ...parts, env: { HOME: homedir(), [NAMES.consentFileEnv]: consent } }).setup).toBe('NOT_ACTIVE');
+});
+
+it('requires the current entry in managed mode but accepts the node of init', () => {
+  const script = realpathSync(entry());
+  const node = join(script, '..', 'node');
+  writeFileSync(node, '', { mode: 0o700 });
+  const current = options({ node: process.execPath, entry: script, env: { HOME: homedir(), [NAMES.consentFileEnv]: '' } });
+  unwrap(withLock(p, 0, 2_000, () => writeProjectMode(p, true)));
+  p = unwrap(checkActiveProject(p.root));
+  unwrap(installHooks(p, hookSpecs({ node, entry: realpathSync(entry()) })));
+  expect(unwrap(doctor(p, current)).setup).toBe('HOOK_MISSING');
+  unwrap(installHooks(p, hookSpecs({ node, entry: script })));
+  expect(unwrap(doctor(p, current)).setup).toBe('ok');
+});
+
+it('combines setup checks and reports the last curator code and daily totals', () => {
+  const root = initializedRoot(true);
+  folders.push(root);
+  const fake = installFakeClaude();
+  const bin = fileURLToPath(new URL('../../cli/dist/bin.js', import.meta.url));
+  const cli = (command: string) => spawnWithStdin(process.execPath, [bin, command], { cwd: root, env: fake.env, input: '' });
+  try {
+    expect(cli('init')).toMatchObject({ kind: 'clean' });
+    const active = unwrap(checkActiveProject(root));
+    const folder = join(active.storeDir, NAMES.curationDir);
+    const log = join(folder, 'calls.log');
+    writeFileSync(`${log}.1`, '{"at":"2026-12-21T23:59:59.000Z","inputTokens":3,"outputTokens":2,"code":"ok"}\n', { mode: 0o600 });
+    writeFileSync(log, [
+      '{"at":"2026-12-21T23:59:59.000Z","inputTokens":7,"outputTokens":4,"code":"ok"}',
+      '{"at":"2026-12-22T00:00:00.000Z","inputTokens":null,"outputTokens":0,"code":"CURATION_TIMEOUT"}',
+      '{"at":"2026-12-22T00:00:01.000Z","inputTokens":999,"outputTokens":999,"code":"ok","text":"extra"}',
+      '{"at":',
+    ].join('\n'), { mode: 0o600 });
+    rmSync(join(fake.dir, 'claude'));
+
+    const found = cli('doctor');
+    expect(found).toMatchObject({ kind: 'clean' });
+    if (found.kind !== 'clean') return;
+    const reports = Array.from(found.stdout.matchAll(/^(?:archive|curation): (\{[\s\S]*?^\})/gmu), ([, text]) => JSON.parse(text ?? '') as unknown);
+    expect(reports).toMatchObject([
+      { setup: 'NOT_FOUND' },
+      { curator: 'CURATION_TIMEOUT', days: [
+        { day: '2026-12-21', calls: 2, inputTokens: 10, outputTokens: 6, unknownInput: 0, unknownOutput: 0 },
+        { day: '2026-12-22', calls: 1, inputTokens: 0, outputTokens: 0, unknownInput: 1, unknownOutput: 0 },
+      ] },
+    ]);
+    rmSync(join(folder, `${NAMES.curationDir}${NAMES.databaseSuffix}`));
+    expect(cli('doctor')).toMatchObject({ kind: 'clean', stdout: expect.stringContaining('"setup": "CURATION_STORE_MISSING"') });
+  } finally {
+    fake.dispose();
+  }
+}, 60_000);
 
 it('names the install lock file of a non-git project when it exists', () => {
   expect(report().installLockFile).toBeNull();

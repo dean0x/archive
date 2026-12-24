@@ -1,3 +1,5 @@
+import { storePath } from '@internal/archive';
+import type { Consent } from '@internal/archive';
 import { join } from 'node:path';
 import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, ProjectId, SessionId } from '@internal/contract';
@@ -88,12 +90,14 @@ export interface SnapshotOptions {
   readonly sessions?: readonly SessionId[];
 }
 
-/** The fields that the hook loader needs for one active item. It carries no body and no history. */
+/** The current fields of one active item. It carries no history. */
 export interface IndexItem {
   readonly id: ItemId;
   readonly type: ItemType;
   readonly title: string;
   readonly line: string;
+  readonly body: string;
+  readonly why: string;
   readonly pinned: boolean;
   readonly lastUsedAtMs: number | null;
   readonly activeSinceMs: number | null;
@@ -335,20 +339,22 @@ function parseIndexItem(row: Row): IndexItem | undefined {
   const type = ITEM_TYPES.find(known => known === row.type);
   const title = text(row, 'title');
   const line = text(row, 'line');
+  const body = text(row, 'body');
+  const why = text(row, 'why');
   const pinned = flag(row, 'pinned');
   const lastUsedAtMs = optionalInt(row, 'last_used_ms');
   const activeSinceMs = optionalInt(row, 'active_since_ms');
-  if (!id.ok || type === undefined || title === undefined || line === undefined || pinned === undefined ||
-    lastUsedAtMs === undefined || activeSinceMs === undefined) {
+  if (!id.ok || type === undefined || title === undefined || line === undefined || body === undefined || why === undefined ||
+    pinned === undefined || lastUsedAtMs === undefined || activeSinceMs === undefined) {
     return undefined;
   }
-  return Object.freeze({ id: id.value, type, title, line, pinned, lastUsedAtMs, activeSinceMs });
+  return Object.freeze({ id: id.value, type, title, line, body, why, pinned, lastUsedAtMs, activeSinceMs });
 }
 
-/** The active items, ranked, with the fields of one index line. The caller holds the read transaction. */
+/** The active items, ranked, with the fields of the notes index. The caller holds the read transaction. */
 export function readActiveItems(tx: ReadTx): ShellResult<readonly IndexItem[]> {
   const items: IndexItem[] = [];
-  for (const row of tx.all(`SELECT id, type, title, line, pinned, last_used_ms, active_since_ms FROM items
+  for (const row of tx.all(`SELECT id, type, title, line, body, why, pinned, last_used_ms, active_since_ms FROM items
     WHERE state = 'active'
     ORDER BY pinned DESC, CASE type WHEN 'decision' THEN 0 WHEN 'pitfall' THEN 1 ELSE 2 END,
       coalesce(last_used_ms, active_since_ms, created_ms) DESC, id LIMIT ?`, MAX_ACTIVE)) {
@@ -380,6 +386,10 @@ export interface WriteGuard {
   readonly generation: number;
   /** A worker passes its claim token. The claim must be live for the current generation. */
   readonly claimToken?: string;
+  /** A managed worker must still hold the consent it read at startup. */
+  readonly consentId?: string;
+  /** A worker checks its mode or consent again inside the transaction. */
+  readonly isCurrent?: () => boolean;
   /** The store revision that the batch was packed at. Any other revision makes the work stale. */
   readonly storeRevision?: number;
   /** Refuse while a purge is pending. A worker sets it before dispatch and at commit. */
@@ -518,6 +528,12 @@ const OP_NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const CURSOR_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 const FEEDBACK_KIND = { applied: 'item_applied', contradicted: 'item_contradicted' } as const;
 
+const CONSENT_KEY = 'archive_consent_id';
+
+function savedConsent(tx: ReadTx): unknown {
+  return tx.get('SELECT value FROM config WHERE key = ?', CONSENT_KEY)?.value;
+}
+
 const stale = () => curationErr('CURATION_STALE');
 const schema = () => curationErr('CURATION_SCHEMA');
 
@@ -537,7 +553,23 @@ function checkGuard(tx: ReadTx, store: Store, guard: WriteGuard): ShellResult<St
   }
   if (guard.noPendingPurge === true && hasPendingPurge(tx)) return curationErr('CURATION_PURGE_PENDING');
   if (guard.storeRevision !== undefined && state.revision !== guard.storeRevision) return stale();
+  if (guard.consentId !== undefined && savedConsent(tx) !== guard.consentId) return stale();
+  if (guard.isCurrent?.() === false) return stale();
   return identity;
+}
+
+/** Remove pending notes from an earlier yes in the same transaction that records the new yes. */
+export function syncFeedbackConsent(store: Store, consent: Consent, deadline: StoreDeadline): ShellResult<void> {
+  return withTx(store, { mode: 'write', deadline }, tx => {
+    const identity = readIdentity(tx, store);
+    if (!identity.ok) return identity;
+    if (consent.id === null || !consent.isCurrent()) return stale();
+    if (savedConsent(tx) === consent.id) return ok(undefined);
+    tx.run('DELETE FROM outbox');
+    tx.run('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+      CONSENT_KEY, consent.id);
+    return ok(undefined);
+  });
 }
 
 /**
@@ -566,7 +598,7 @@ export function purgeWrite<T>(
 function journalGone(store: Store, ports: StorePorts): ShellResult<boolean> {
   const guarded = ports.archive.guardPath(store.project, JOURNAL_PATH, 'write');
   if (!guarded.ok) return guarded;
-  const leaf = inspectLeaf(join(store.project.root, JOURNAL_PATH), 'file');
+  const leaf = inspectLeaf(storePath(store.project, JOURNAL_PATH), 'file');
   return leaf.ok ? ok(leaf.value === undefined) : leaf;
 }
 

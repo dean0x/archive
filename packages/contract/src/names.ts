@@ -9,6 +9,7 @@ export const CLI_COMMAND_NAME = 'archive';
 
 export const NAMES = Object.freeze({
   dataDir: '.archive',
+  gitStoreDir: 'archive-store',
   // `init` builds the data folder under this prefix and renames it. A crash can leave one behind.
   dataTempPrefix: '.archive-tmp-',
   ignoreFile: '.gitignore',
@@ -35,6 +36,7 @@ export const NAMES = Object.freeze({
   nonGitInstallLock: '.archive-install.lock',
   anchorPrefix: 'archive-',
   anchor: 'archive-anchor',
+  marksDir: 'marks',
   queueDir: 'queue',
   queueOverflow: '.overflow',
   queueOverflowClaimed: '.overflow-claimed',
@@ -42,7 +44,10 @@ export const NAMES = Object.freeze({
   stagingSuffix: '.tmp',
   workerPid: 'worker.pid',
   errorLog: 'errors.log',
+  curatorCallLog: 'calls.log',
   gitDir: '.git',
+  gitInfoDir: 'info',
+  gitExclude: 'exclude',
   gitWorktreesDir: 'worktrees',
   claudeDir: '.claude',
   claudeProjectsDir: 'projects',
@@ -55,6 +60,8 @@ export const NAMES = Object.freeze({
   claudeProjectDirEnv: 'CLAUDE_PROJECT_DIR',
   claudeConfigDirEnv: 'CLAUDE_CONFIG_DIR',
   projectRootEnv: 'ARCHIVE_PROJECT_ROOT',
+  consentFileEnv: 'ARCHIVE_CONSENT_FILE',
+  compileCacheDir: 'compile-cache',
   internalEnv: 'ARCHIVE_INTERNAL',
   // The name of the recall MCP server in the local scope of Claude Code, and the name that its tools carry.
   mcpServer: CLI_COMMAND_NAME,

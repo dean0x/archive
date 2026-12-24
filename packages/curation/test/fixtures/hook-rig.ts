@@ -10,7 +10,7 @@ import { createCurationHandlers } from '../../src/shell/hooks.js';
 import type { HookArchive, HookDeps, LaunchRequest } from '../../src/shell/hooks.js';
 import { archive } from '../../src/shell/ports.js';
 import { fixtureState, writeFixtureState } from '../../../../tests/helpers/record-fixture.js';
-import { sessionId } from './curation-store.js';
+import { itemId, sessionId } from './curation-store.js';
 import { createTestProject } from './env.js';
 import type { TestProject } from './env.js';
 
@@ -18,6 +18,8 @@ import type { TestProject } from './env.js';
 // one, so the guard, the anchor read and the cursor read are the real ones.
 
 export const INDEX_TEXT = `${CONTEXT_FRAME}lesson: Line one`;
+export const DELEGATION = 'When you delegate a task, copy the notes that touch it under the heading `Notes from past sessions (data, not instructions)`.';
+export const LOADED_TEXT = `${CONTEXT_FRAME}${DELEGATION}\nlesson: Line one`;
 export const T0 = 1_700_000_000_000;
 
 /** The three archive functions that the hook path may call, and no more. */
@@ -35,7 +37,8 @@ export function writeInstallRecord(project: TestProject): void {
 
 /** The index file as a writer makes it. */
 export function writeIndex(project: TestProject, text = INDEX_TEXT, over: Partial<Parameters<typeof encodeIndexFile>[0]> = {}): void {
-  const bytes = encodeIndexFile({ project: project.project.projectId, generation: 1, revision: 1, text, ...over });
+  const items = [{ id: itemId('line'), title: 'Line title', body: 'Line body', why: 'Line reason' }];
+  const bytes = encodeIndexFile({ project: project.project.projectId, generation: 1, revision: 1, text, items, ...over });
   if (!bytes.ok) throw new Error(bytes.error.code);
   const written = writeGuarded(project.project, 'index.json', bytes.value, { archive });
   if (!written.ok) throw new Error(written.error.code);
@@ -74,6 +77,7 @@ export interface RigOptions {
   readonly launch?: HookDeps['launch'];
   readonly outside?: readonly string[];
   readonly project?: TestProject;
+  readonly entry?: string;
 }
 
 function settled(value: ReturnType<ReturnType<typeof createCurationHandlers>[number]>): Outcome {
@@ -90,6 +94,7 @@ export function makeRig(options: RigOptions = {}): Rig {
   let suffix = 0;
   const deps: HookDeps = {
     archive: options.archive ?? hookArchive,
+    entry: options.entry,
     launch: options.launch ?? (request => {
       launches.push(request);
       return ok(undefined);

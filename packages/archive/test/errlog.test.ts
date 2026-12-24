@@ -4,7 +4,7 @@ import { NAMES, ok, parseProject } from '@internal/contract';
 import { expect, it } from 'vitest';
 import { initializedRoot, OTHER_ID, PROJECT_ID, unwrap } from '../../../tests/helpers/archive-project.js';
 import { archivePath } from '../src/guards.js';
-import { ERROR_LOG_CAP, logError } from '../src/errlog.js';
+import { ERROR_LOG_CAP, logError, readErrorLog } from '../src/errlog.js';
 import { checkActiveProject } from '../src/project.js';
 
 it('stores only a known code and parsed metadata, never extra values', () => {
@@ -44,6 +44,38 @@ it('keeps prior code lines but does not copy unknown data into a replacement log
   expect(logError(p, { code: 'IO_ERROR' })).toMatchObject({ error: { code: 'IO_ERROR' } });
   expect(readFileSync(log, 'utf8')).toBe(unexpected);
 });
+
+it('keeps the newest complete lines when the next line would exceed the cap', () => {
+  const root = initializedRoot();
+  const p = unwrap(checkActiveProject(root));
+  const log = join(root, archivePath(NAMES.errorLog));
+  const old = '{"code":"GIT_FAILED"}\n';
+  const next = `${JSON.stringify({ code: 'NOT_ACTIVE', sessionId: PROJECT_ID })}\n`;
+  writeFileSync(log, old.repeat(Math.floor(ERROR_LOG_CAP / old.length)), { mode: 0o600 });
+  expect(logError(p, { code: 'NOT_ACTIVE', sessionId: PROJECT_ID })).toEqual(ok(undefined));
+  expect(readFileSync(log, 'utf8') === old.repeat(Math.floor((ERROR_LOG_CAP - next.length) / old.length)) + next).toBe(true);
+});
+
+it('counts known lines and reports the last code and session, not its seq', () => {
+  const root = initializedRoot();
+  const p = unwrap(checkActiveProject(root));
+  expect(readErrorLog(p)).toEqual({ lines: 0, last: null });
+  expect(logError(p, { code: 'IO_ERROR' })).toEqual(ok(undefined));
+  expect(logError(p, { code: 'NOT_ACTIVE', sessionId: PROJECT_ID, seq: 2 })).toEqual(ok(undefined));
+  expect(readErrorLog(p)).toEqual({ lines: 2, last: { code: 'NOT_ACTIVE', sessionId: PROJECT_ID } });
+});
+
+it.each(['{"code":"IO_ERROR","extra":"fixture"}\n', '{"code":"BAD_INPUT"}', 'x'.repeat(ERROR_LOG_CAP + 1)])(
+  'reports an unreadable log without repair (case %#)', text => {
+    const root = initializedRoot();
+    const p = unwrap(checkActiveProject(root));
+    const log = join(root, archivePath(NAMES.errorLog));
+    const bytes = `{"code":"IO_ERROR"}\n${text}`;
+    writeFileSync(log, bytes, { mode: 0o600 });
+    expect(readErrorLog(p)).toBe('unreadable');
+    expect(readFileSync(log, 'utf8') === bytes).toBe(true);
+  },
+);
 
 it('does not grow a capped log', () => {
   const root = initializedRoot();

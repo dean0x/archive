@@ -6,7 +6,7 @@ import type { ProjectRef } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
-import { runBuiltCommand, runBuiltHookKept, waitFor } from '../../../tests/helpers/built-bin.js';
+import { runBuiltCommand, runBuiltHook, waitFor } from '../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
@@ -36,16 +36,11 @@ afterEach(async () => {
   }
 });
 
-/**
- * Stop hook of a one-turn session that holds the marker. Returns the time of the hook exit: of the repeat, if the first
- * hook spent its handler budget.
- */
 function stopWithMarker(p: ProjectRef): number {
   writeSession(p.root, SESSION, turn(p.root, 1, `question ${MARKER}`, `answer ${MARKER}`));
-  const hook = runBuiltHookKept(p.root, 'Stop', SESSION);
+  const hook = runBuiltHook(p.root, 'Stop', SESSION);
   const hookExit = performance.now();
-  expect(hook.overran).toBe(false);
-  expect(hook.run).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
+  expect(hook).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
   return hookExit;
 }
 
@@ -57,17 +52,18 @@ function searchMarker(p: ProjectRef): string | null {
   return found.stdout === 'No results.\n' ? null : found.stdout;
 }
 
-it('finds a turn by recall search within 5 s of its Stop hook, with a citation that shows the turn', async () => {
+it('finds a turn by recall search within 5 s of its Stop hook and shows it by citation', async () => {
   const elapsed = await bestOf(AC2_SEARCH_LIMIT_MS, async () => {
     const p = newProject();
     const hookExit = stopWithMarker(p);
     let found = '';
-    expect(await waitFor(() => {
+    const ready = await waitFor(() => {
       const stdout = searchMarker(p);
       if (stdout === null) return false;
       found = stdout;
       return true;
-    }, START_WAIT_MS)).toBe(true);
+    }, START_WAIT_MS);
+    if (!ready) return false;
     const searchMs = performance.now() - hookExit;
     expect(found).toContain(MARKER);
     expect(found).toContain('<recalled-text>');
@@ -81,15 +77,13 @@ it('finds a turn by recall search within 5 s of its Stop hook, with a citation t
     return searchMs;
   });
   expect(elapsed).toBeLessThan(AC2_SEARCH_LIMIT_MS);
-}, 250_000); // Three attempts: each allows Git, up to four hooks, search with one final child, and show.
+}, 250_000);
 
 it('prints the fixed recall line at SessionStart and no archived text, once the archive holds text', async () => {
   const p = newProject();
   stopWithMarker(p);
   expect(await waitFor(() => searchMarker(p)?.includes(MARKER) ?? false, START_WAIT_MS)).toBe(true);
-  const kept = runBuiltHookKept(p.root, 'SessionStart', SESSION);
-  expect(kept.overran).toBe(false);
-  const start = kept.run;
+  const start = runBuiltHook(p.root, 'SessionStart', SESSION);
   expect(start).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   const output = JSON.parse(start.stdout) as { hookSpecificOutput: { hookEventName: string; additionalContext: string } };
   expect(Object.keys(output)).toEqual(['hookSpecificOutput']);

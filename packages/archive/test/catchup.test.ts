@@ -1,6 +1,6 @@
 import { readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ok } from '@internal/contract';
+import { err, ok } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -45,6 +45,18 @@ describe('runCatchUp', () => {
     const step = unwrap(await runCatchUp(catchUpContext(captured), null));
     expect(captured).toEqual([]);
     expect(step).toMatchObject({ examined: 1, captured: 0, complete: true, after: sid(1) });
+  });
+
+  it('leaves the cursor before a managed session that stopped on an error', async () => {
+    const path = writeSession(p.root, sid(1), turn(p.root, 1));
+    await captureNow(sid(1));
+    appendSourceFile(path, jsonl(turn(p.root, 2)));
+    const captured: SessionId[] = [];
+    const context = { ...catchUpContext(captured), managed: true };
+    const stopped = await runCatchUp({ ...context, capture: async () => err('NOT_ACTIVE') }, null);
+    expect(stopped).toEqual(err('NOT_ACTIVE'));
+    unwrap(await runCatchUp(context, null));
+    expect(captured).toEqual([sid(1)]);
   });
 
   it('finds bytes that were added after the last capture by the size', async () => {

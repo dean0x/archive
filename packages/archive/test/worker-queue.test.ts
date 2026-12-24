@@ -9,7 +9,8 @@ import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.
 import { spawnReadyChild } from '../../../tests/helpers/spawn.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { uuid } from '../../../tests/helpers/transcript.js';
-import { queue, queueNames, runWorker, runWorkerOk, turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { errorCodes, queue, queueNames, runWorker, runWorkerOk, turn, workerEnv, writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { writeConsentMark } from '../src/capture/consent.js';
 import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
 
@@ -44,6 +45,37 @@ describe('one worker run', () => {
     const report = await runWorkerOk(p);
     expect(report.done).toBe(3);
     expect(capturedTurns(id)).toBe(2);
+    expect(queueNames(p)).toEqual([]);
+  });
+});
+
+describe('a file that a power cut left empty or cut off', () => {
+  it.each(['', '{"v":1,"event":"St'])('drops an item with the bytes %j and captures the next one', async bytes => {
+    const id = session(1);
+    queue(p, 'Stop', id, { queuedAt: Date.now() - 1_000 });
+    const [damaged = ''] = queueNames(p);
+    writeFileSync(join(p.root, archivePath(NAMES.queueDir), damaged), bytes);
+    queue(p, 'Stop', id);
+    expect(await runWorkerOk(p)).toMatchObject({ done: 1, invalid: 1, rounds: 1 });
+    expect(errorCodes(p)).toEqual(['BAD_INPUT']);
+    expect(capturedTurns(id)).toBe(2);
+    expect(queueNames(p)).toEqual([]);
+  });
+
+  it.each(['', 'aaaa'])('refuses the session of a mark with the bytes %j and captures the next one', async bytes => {
+    const id = 'a'.repeat(32);
+    const consent = join(p.root, 'fixture-consent.json');
+    writeFileSync(consent, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
+      [join(p.root, NAMES.gitDir)]: { state: 'on', id, at: '2000-01-01T00:00:00.000Z' },
+    } }), { mode: 0o600 });
+    for (const n of [1, 2]) {
+      unwrap(writeConsentMark(p, session(n), id));
+      queue(p, 'Stop', sid(n));
+    }
+    writeFileSync(join(p.root, archivePath(NAMES.marksDir), sid(1)), bytes);
+    const report = unwrap(await runWorker(p, {}, { ...workerEnv(p), [NAMES.consentFileEnv]: consent }));
+    expect(report).toMatchObject({ done: 1, refused: 1, rounds: 1 });
+    expect(capturedTurns(sid(2))).toBe(2);
     expect(queueNames(p)).toEqual([]);
   });
 });

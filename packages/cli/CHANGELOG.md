@@ -5,6 +5,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `archive notes` searches active lessons and old devflow notes. Use `--full` to read an entry. A managed store without current consent shows no entries and prints the reason to stderr.
+- `init --curator-model <id>` sets the model for a Git project.
+- `doctor` reports `setup`, the last curator result, and daily call and token totals.
+- The archive checks for project consent in managed mode. It stores only sessions with a recorded start and no entry from before the current consent.
+
+### Changed
+
+- A new Git store uses `archive-store/` in the Git common folder. All linked worktrees share it. A Git project uses an existing `.archive/` store only if it matches the Git anchor and no common store exists. `init` and `doctor` report a valid older store that stays in `.archive/` but is not in use. `uninstall --purge` also reports that it keeps that store. It prints the full path of the active store before it removes it.
+- `init` leaves Claude Code's own memory as it is. `uninstall` restores the values that an earlier install saved.
+- `init --stand-alone` ends managed mode. It works only in a terminal. From then on the archive stores all sessions of the project, also earlier ones that Claude Code still keeps, and also those from a time when storage was off.
+- Managed stores record `managed: true` in `project.json`. Version 0.1.x sees a managed archive as not active. Use 0.2.0 or later.
+- A curation worker from 0.1.1 that runs at the switch to managed mode can finish its last run (at most 300 seconds) with lessons from sessions it read before.
+- In managed mode, `redact --rerun` reads source transcripts only with current consent. The command reports when it uses only stored text.
+- At session start, the archive asks the model to pass relevant notes to agents. It also shows the search command when it fits.
+- Old devflow curation keeps its setting if `notes` cannot read the old ledger. `uninstall` names any setting it cannot restore. `notes` omits tracked ledgers in any letter case and old entries with private text.
+
+### Fixed
+
+- `uninstall` can remove the current hooks and the archive MCP entry if you deleted the store first.
+- `init` checks that Git ignores local settings before it writes the store or hooks. A repeat run replaces the owned hooks and updates the recall entry after a Node path change.
+- The archive stores prompts that you type while a session is busy.
+- Text no person typed, such as a task notice or a plain `claude -p` prompt, is a system event.
+- The curator follows the recorded Claude launcher after an update.
+- If the active list is full, a note can wait as a candidate. If the candidate list is full, the curator skips an addition or replacement that needs a place. It keeps the rest of the reply.
+- The background worker syncs queue items and session marks. The hook does not wait for a disk sync before it prints.
+- If the queue fills in managed mode, the worker finds marked sessions that it did not store.
+- If Git is not installed, does not run or does not answer in time, commands give the new error `GIT_FAILED`. Before, they said that the folder is not a project. The time limit is now 10 seconds for commands and background work. A queued capture waits up to 30 days for Git.
+- The archive needs Git on the computer, also for a folder without Git. This was already so, and the error now names Git.
+
+### Removed
+
+- On the first run with a new consent, the curator drops notes still queued for feedback from the earlier consent. This also happens once on the first managed run of a 0.1.0 store.
+
 ## [0.1.1] - 2026-12-18
 
 ### Added

@@ -13,8 +13,8 @@ import type { ReadTx, WriteTx } from './db.js';
 import { loadItems } from './store.js';
 import type { ItemWrite, OpRecord, SignalWrite } from './store.js';
 
-// The plan of a model reply and of the weekly maintenance. Both run inside the writer transaction of the commit, so
-// they read the rows that they change. A delta set applies in full or not at all: the first refused delta refuses all.
+// Both plans read inside the writer transaction. If a delta needs a candidate place and none is free, skip it.
+// Any other refusal stops the whole reply.
 
 const LIVE: readonly string[] = ['candidate', 'active'];
 const MAINTAINED: readonly string[] = ['candidate', 'active', 'deprecated'];
@@ -107,7 +107,11 @@ export function planDeltas(tx: WriteTx, input: DeltaPlanInput): ShellResult<Delt
       batch: input.batch, counts: countsOf(known.values()), nowMs: input.nowMs,
       ...(newItemId === undefined ? {} : { newItemId }),
     });
-    if (!change.ok) return change;
+    if (!change.ok) {
+      if (change.error.code !== 'CURATION_CANDIDATE_FULL') return change;
+      ops.push({ op: 'candidate-full' });
+      continue;
+    }
     const evidence = change.value.evidence.map(({ sessionId, seq }) => ({ sessionId, seq }));
     for (const item of [change.value.item, change.value.replacement]) {
       if (item === undefined) continue;

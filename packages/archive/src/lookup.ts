@@ -124,9 +124,9 @@ function loadFeedback(): Promise<Result<Feedback>> {
 }
 
 /** Append one feedback event (contract section 6). A failed load of the writer is `INTERNAL`, never a throw. */
-export async function appendFeedback(p: ProjectRef, e: FeedbackInput): Promise<Result<{ id: string }>> {
+export async function appendFeedback(p: ProjectRef, e: FeedbackInput, consent?: () => boolean): Promise<Result<{ id: string }>> {
   const loaded = await loadFeedback();
-  return loaded.ok ? loaded.value.appendFeedback(p, e) : loaded;
+  return loaded.ok ? loaded.value.appendFeedback(p, e, consent) : loaded;
 }
 
 /**

@@ -1,9 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
 import { err, ok, parseState } from '@internal/contract';
 import type { ArchiveState, ProjectRef, Result } from '@internal/contract';
 import { atomicWrite } from '../fsx.js';
-import { guardPath } from '../guards.js';
+import { guardPath, storePath } from '../guards.js';
 import { readJsonRecord } from './jsonl.js';
 import { STATE_PATH } from './paths.js';
 
@@ -21,7 +20,7 @@ export function writeState(p: ProjectRef, state: ArchiveState): Result<void> {
   if (!parsed.ok) return parsed;
   const bytes = `${JSON.stringify(parsed.value)}\n`;
   if (Buffer.byteLength(bytes) > MAX_STATE_BYTES) return err('INPUT_TOO_LARGE');
-  return atomicWrite(join(p.root, STATE_PATH), bytes);
+  return atomicWrite(storePath(p, STATE_PATH), bytes);
 }
 
 export function readPublished(p: ProjectRef): Result<number> {

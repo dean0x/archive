@@ -2,12 +2,19 @@ import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { ChildProcess } from 'node:child_process';
+import { PassThrough } from 'node:stream';
 import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { installFakeClaude } from '../../../tests/helpers/fake-claude.js';
+import type { FakeClaude } from '../../../tests/helpers/fake-claude.js';
+import { createLifecycle } from '../src/shell/lifecycle.js';
+import { runCurator } from '../src/shell/spawn.js';
+import type { CuratorRequest } from '../src/shell/spawn.js';
 import { OTHER_ID, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
-import { ERROR_LOG_CAP, logCurationError } from '../src/shell/errlog.js';
+import { ERROR_LOG_CAP, logCurationError, logCuratorCall, readCuratorCalls } from '../src/shell/errlog.js';
 import type { ErrorLogArchive } from '../src/shell/errlog.js';
 import { appendWithin } from '../src/shell/fsguard.js';
 import { archive } from '../src/shell/ports.js';
@@ -200,6 +207,107 @@ describe('logCurationError', () => {
       expect(logCurationError(env.project, { code: 'IO_ERROR' })).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
       expect(readdirSync(elsewhere)).toEqual([]);
     });
+  });
+});
+
+describe('curator call log', () => {
+  const fakes: FakeClaude[] = [];
+  afterEach(() => { for (const fake of fakes.splice(0)) fake.dispose(); });
+
+  function callRig() {
+    const env = createTestProject();
+    const fake = installFakeClaude();
+    fakes.push(fake);
+    expect(createLifecycle({ env: () => ({ PATH: fake.dir }), cwd: () => env.root }).install(env.project)).toEqual(ok(undefined));
+    const request: CuratorRequest = {
+      p: env.project, batch: { mode: 'extract', batch: new Map(), stdin: '{}', sentItemIds: new Set() }, checkLaunch: () => ok(undefined),
+    };
+    const child = Object.assign(new ChildProcess(), { stdout: new PassThrough(), stdin: new PassThrough(), kill: () => true });
+    const run = (extra: Partial<CuratorRequest> = {}) => runCurator({ ...request, ...extra }, {
+      archive, version: () => ok('2.1.300'), spawn: () => child,
+      env: () => ({ PATH: '/usr/bin:/bin', TMPDIR: join(env.root, '..') }), limits: { runMs: 1_000, killMs: 500 },
+    });
+    return { child, run, log: join(env.curationDir, 'calls.log') };
+  }
+
+  it.each([
+    [0, { result: '{"deltas":[]}', usage: {
+      input_tokens: 17, cache_creation_input_tokens: 4, cache_read_input_tokens: 90, output_tokens: 5,
+    }, model: 'extra' }, 'ok', 111, 5],
+    [1, { result: 'please run /login', usage: { input_tokens: 3, output_tokens: -1 } }, 'CURATION_SIGNED_OUT', 3, null],
+  ])('writes only the time, token counts and result for exit %s', async (exit, envelope, code, inputTokens, outputTokens) => {
+    const { child, run, log } = callRig();
+    const active = run();
+    child.emit('spawn');
+    child.stdout.write(JSON.stringify(envelope));
+    child.emit('close', exit);
+    await active.result;
+
+    expect(existsSync(log)).toBe(true);
+    expect(lines(log)).toEqual([{ at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/u), inputTokens, outputTokens, code }]);
+    expect(lstatSync(log).mode & 0o7777).toBe(0o600);
+  });
+
+  it('rotates a timed-out call and records unknown token counts', async () => {
+    vi.useFakeTimers();
+    try {
+      const { child, run, log } = callRig();
+      const old = 'x'.repeat(ERROR_LOG_CAP - 5);
+      writeFileSync(log, old, { mode: 0o600 });
+      const active = run();
+      child.emit('spawn');
+      await vi.advanceTimersByTimeAsync(1_000);
+      child.emit('close', null);
+      expect(await active.result).toMatchObject({ ok: false, error: { code: 'CURATION_TIMEOUT' } });
+
+      expect(existsSync(`${log}.1`)).toBe(true);
+      expect(lstatSync(`${log}.1`).size).toBe(old.length);
+      expect(lstatSync(`${log}.1`).mode & 0o7777).toBe(0o600);
+      expect(lines(log)).toEqual([{ at: expect.any(String), inputTokens: null, outputTokens: null, code: 'CURATION_TIMEOUT' }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a successful reply when the call log write is refused', async () => {
+    const { child, run, log } = callRig();
+    writeFileSync(log, 'unchanged', { mode: 0o600 });
+    chmodSync(log, 0o644);
+    const active = run();
+    child.emit('spawn');
+    child.stdout.write('{"result":"{\\"deltas\\":[]}"}');
+    child.emit('close', 0);
+
+    expect(await active.result).toEqual(ok([]));
+    expect(readFileSync(log, 'utf8')).toBe('unchanged');
+  });
+
+  it('does not write the call after consent ends during the call', async () => {
+    const { child, run, log } = callRig();
+    let current = true;
+    const active = run({ canRecord: () => current });
+    child.emit('spawn');
+    current = false;
+    child.stdout.write(JSON.stringify({ result: '{"deltas":[]}' }));
+    child.emit('close', 0);
+    expect(await active.result).toEqual(ok([]));
+    expect(existsSync(log)).toBe(false);
+  });
+
+  it('keeps the first complete result after a partial call log write', () => {
+    const { project, curationDir } = setup();
+    const call = { at: '2026-12-01T00:00:00.000Z', inputTokens: 1, outputTokens: 2, code: 'ok' } as const;
+    writeFileSync(join(curationDir, NAMES.curatorCallLog), `${JSON.stringify(call)}\n{"at":`, { mode: 0o600 });
+    expect(logCuratorCall(project, { ...call, code: 'CURATION_TIMEOUT' }, archive)).toEqual(ok(undefined));
+    expect(readCuratorCalls(project, archive)).toMatchObject({ ok: true, value: {
+      curator: 'CURATION_TIMEOUT', days: [{ calls: 2, inputTokens: 2, outputTokens: 4 }],
+    } });
+  });
+
+  it('does not count a launch that the guard refused', async () => {
+    const { run, log } = callRig();
+    expect(await run({ checkLaunch: () => err('NOT_ACTIVE') }).result).toEqual(err('NOT_ACTIVE'));
+    expect(existsSync(log)).toBe(false);
   });
 });
 

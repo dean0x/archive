@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject } from '@internal/archive';
@@ -12,6 +12,7 @@ import { runUninstall } from '../src/commands/uninstall.js';
 import { registry } from '../src/registry.js';
 import type { Registration } from '../src/registry.js';
 
+const RECALL_NOTE = `The MCP entry can still be there. To remove it, run in this project: claude mcp remove ${NAMES.mcpServer} -s local`;
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -34,7 +35,7 @@ function participant(
     handlers: [],
     purge: {
       purge: (p: ProjectRef) => {
-        calls.push({ name, projectFile: existsSync(join(p.root, NAMES.dataDir, NAMES.project)) });
+        calls.push({ name, projectFile: existsSync(join(p.storeDir, NAMES.project)) });
         return outcome();
       },
     },
@@ -46,21 +47,35 @@ async function initialized(git: boolean, extra: readonly Registration[] = []) {
   roots.push(root);
   const context = { cwd: root, node: process.execPath, entry: bin, registry: [archiveRegistration, ...extra] };
   expect(await runInit(context)).toMatchObject({ exitCode: 0, stdout: ['initialized'] });
-  return { root, context };
+  return { root, context, storeDir: unwrap(checkActiveProject(root)).storeDir };
 }
 
 it('calls the purge step of every participant first, while project.json still exists, then removes the data folder', async () => {
   const calls: Call[] = [];
   const first = participant(NAMES.archiveDir, calls, () => ok(undefined));
   const second = participant(NAMES.curationDir, calls, () => ok(undefined));
-  const { root, context } = await initialized(true, [second]);
+  const { root, context, storeDir } = await initialized(true, [second]);
   const run = await runUninstall({ ...context, registry: [first, second] }, { purge: true });
-  expect(run).toEqual({ exitCode: 0, stdout: ['uninstalled and purged'], stderr: [] });
+  expect(run).toEqual({ exitCode: 0, stdout: ['uninstalled and purged', RECALL_NOTE], stderr: [] });
   expect(calls).toEqual([
     { name: NAMES.archiveDir, projectFile: true }, { name: NAMES.curationDir, projectFile: true },
   ]);
-  expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
+  expect(existsSync(storeDir)).toBe(false);
   expect(existsSync(join(root, NAMES.gitDir, NAMES.anchor))).toBe(false);
+});
+
+it.each([false, true])('names the full path of the store before it removes it (older store in use: %s)', async older => {
+  const { root, context, storeDir } = await initialized(true);
+  const legacy = join(root, NAMES.dataDir);
+  // The common store is gone. The store in the project folder has the id of the Git anchor, so it becomes the active one.
+  if (older) renameSync(storeDir, legacy);
+  const active = older ? legacy : storeDir;
+  expect(unwrap(checkActiveProject(root)).storeDir).toBe(active);
+  const seen: { readonly line: string; readonly present: boolean }[] = [];
+  const progress = (line: string) => { seen.push({ line, present: existsSync(join(active, NAMES.project)) }); };
+  expect(await runUninstall({ ...context, progress }, { purge: true })).toMatchObject({ exitCode: 0 });
+  expect(seen).toEqual([{ line: `Remove the store ${active}`, present: true }]);
+  expect(existsSync(active)).toBe(false);
 });
 
 it('goes on to the next participant after the archive step returns ok, in a project with no Git', async () => {
@@ -77,22 +92,24 @@ it('stops at the first participant that cannot remove its data, reports its code
   const calls: Call[] = [];
   const failing = participant(NAMES.curationDir, calls, () => err('IO_ERROR'));
   const after = participant(NAMES.archiveDir, calls, () => ok(undefined));
-  const { root, context } = await initialized(true, [failing]);
+  const { root, context, storeDir } = await initialized(true, [failing]);
   // The purge locks create two empty lock files before any participant runs. Nothing else may change.
-  const skip = ['.git', join(NAMES.dataDir, NAMES.archiveDir, NAMES.lock), join(NAMES.dataDir, NAMES.archiveDir, NAMES.maintenanceLock)];
-  const before = snapshot(root, skip);
+  const skip = [join(NAMES.archiveDir, NAMES.lock), join(NAMES.archiveDir, NAMES.maintenanceLock)];
+  const before = snapshot(root, [NAMES.gitDir]);
+  const storeBefore = snapshot(storeDir, skip);
   const run = await runUninstall({ ...context, registry: [failing, after] }, { purge: true });
   expect(run).toMatchObject({ exitCode: 1, stdout: [], stderr: [expect.stringMatching(/^IO_ERROR: [^\n]+$/u)] });
   // The participant after the failing one never ran. The data folder, the anchor and the settings are as they were.
   expect(calls.map(call => call.name)).toEqual([NAMES.curationDir]);
-  expect(snapshot(root, skip)).toEqual(before);
+  expect(snapshot(root, [NAMES.gitDir])).toEqual(before);
+  expect(snapshot(storeDir, skip)).toEqual(storeBefore);
   expect(existsSync(join(root, NAMES.gitDir, NAMES.anchor))).toBe(true);
   expect(unwrap(checkActiveProject(root)).root).toBe(root);
   // Once the participant can remove its data, the same command completes with no manual step.
   const fixed = participant(NAMES.curationDir, calls, () => ok(undefined));
   const again = await runUninstall({ ...context, registry: [fixed, after] }, { purge: true });
   expect(again).toMatchObject({ exitCode: 0 });
-  expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
+  expect(existsSync(storeDir)).toBe(false);
 });
 
 it('gives the code of a participant that fails with a code of its own and leaves the hook entries in place', async () => {
@@ -123,7 +140,7 @@ it('refuses a purge in a project folder that other users can write, before any p
   // Once the folder is private again, the same command completes with no manual step.
   chmodSync(root, 0o700);
   const again = await runUninstall({ ...context, registry: [archiveRegistration, stub] }, { purge: true });
-  expect(again).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged'] });
+  expect(again).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged', RECALL_NOTE] });
   expect(calls).toHaveLength(1);
   expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
 });
@@ -148,12 +165,12 @@ it.each([
 ])('completes a purge when %s has the mode %s', async (_label, mode, folder) => {
   const calls: Call[] = [];
   const stub = participant(NAMES.curationDir, calls, () => ok(undefined));
-  const { root, context } = await initialized(true, [stub]);
+  const { root, context, storeDir } = await initialized(true, [stub]);
   chmodSync(join(root, folder), parseInt(mode, 8));
   const run = await runUninstall({ ...context, registry: [archiveRegistration, stub] }, { purge: true });
-  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged'] });
+  expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged', RECALL_NOTE] });
   expect(calls).toHaveLength(1);
-  expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
+  expect(existsSync(storeDir)).toBe(false);
 });
 
 it('does not call a participant for an uninstall without --purge', async () => {
@@ -161,7 +178,7 @@ it('does not call a participant for an uninstall without --purge', async () => {
   const stub = participant(NAMES.curationDir, calls, () => ok(undefined));
   const { root, context } = await initialized(false, [stub]);
   const run = await runUninstall({ ...context, registry: [archiveRegistration, stub] }, { purge: false });
-  expect(run).toEqual({ exitCode: 0, stdout: ['uninstalled'], stderr: [] });
+  expect(run).toEqual({ exitCode: 0, stdout: ['uninstalled', RECALL_NOTE], stderr: [] });
   expect(calls).toEqual([]);
   expect(existsSync(join(root, NAMES.dataDir, NAMES.project))).toBe(true);
 });

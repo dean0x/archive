@@ -1,6 +1,7 @@
-import { join } from 'node:path';
+import { accessSync, constants, realpathSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { HOOK_EVENTS, NAMES, ok, parseIndexName } from '@internal/contract';
-import type { HookEvent, ProjectRef, Result } from '@internal/contract';
+import type { ErrorCode, HookEvent, ProjectRef, Result } from '@internal/contract';
 import { acceptedSourceFolders } from '../capture/backfill.js';
 import { CATCHUP_SESSIONS, knownSessions } from '../capture/catchup.js';
 import { workerPidState } from '../capture/pid.js';
@@ -8,26 +9,28 @@ import { listQueue } from '../capture/queue.js';
 import { locateSession } from '../capture/session-source.js';
 import { sourceRoot } from '../capture/source-root.js';
 import type { RootCache } from '../capture/source-root.js';
+import { readErrorLog } from '../errlog.js';
+import type { ErrorLogReport } from '../errlog.js';
 import { listPrivateDir, listSourceDir, statPath } from '../fsx.js';
-import { archivePath, guardPath } from '../guards.js';
+import { archivePath, guardPath, readProjectRecord, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
 import { lockState } from '../lock.js';
-import { recheckProject } from '../project.js';
+import { recheckProject, unusedLegacyStoreNote } from '../project.js';
 import { readState } from '../store/state.js';
 import { readSource } from '../store/sources.js';
 import { probeFts5 } from './fts5.js';
-import { hookCommand, isNearMatch, resolveHookParts } from './hook-command.js';
+import { hookCommand, insideRoot, isNearMatch, resolveHookParts, storedHookParts } from './hook-command.js';
+import { ownedHooks } from './install.js';
 import { mcpState } from './mcp-register.js';
 import type { McpState } from './mcp-register.js';
 import { checkRemovalFolders } from './purge.js';
-import { listHookCommands, readSettingsFile } from './settings-file.js';
+import { listHookCommands, readSettings, readSettingsFile } from './settings-file.js';
 import { listTempFolders } from './temp-folders.js';
 
 const MAX_ENTRIES = 100_000;
-const OWNED_KEYS = ['autoMemoryEnabled', 'autoDreamEnabled'] as const;
 const DEFAULT_CLEANUP_DAYS = 30;
 const LOW_CLEANUP_DAYS = 7;
-const AUTO_MEMORY_ENV = 'CLAUDE_CODE_DISABLE_AUTO_MEMORY';
+const LEGACY_STORE_NOTE = 'This store is in the project folder. To get the new place: archive uninstall --purge, then archive init. This deletes the stored sessions.';
 
 export interface DoctorOptions {
   /** The environment to inspect, and the one that finds `claude`. It defaults to the environment of this process. */
@@ -56,17 +59,18 @@ const counted = (bytes: number, complete: boolean): ByteCount => ({ kind: comple
 
 /** Fixed fields only: counts, flags, codes and names under the data folder. No text of a session, no absolute path. */
 export interface DoctorReport {
+  readonly setup: 'ok' | ErrorCode | 'HOOK_MISSING' | 'HOOK_NODE_INVALID' | 'HOOK_ENTRY_INVALID';
   readonly fts5: 'ok' | 'FTS5_MISSING';
   /** The lock as `held` or `free` and nothing more. Null when it cannot be probed. */
   readonly lock: 'held' | 'free' | null;
   /** The install lock file of a non-git project, by name, when it exists. */
   readonly installLockFile: string | null;
-  /** Names under `.archive/archive/` (or `archive`) that fail the guards. */
+  /** Names under `archive/` in the store that fail the guards. */
   readonly untrusted: readonly string[];
+  readonly storeNote?: typeof LEGACY_STORE_NOTE | NonNullable<ReturnType<typeof unusedLegacyStoreNote>>;
   /** The index file that the user must remove, when one fails the guards. */
   readonly indexToRemove: string | null;
   readonly settings: {
-    readonly keysNotOff: readonly string[];
     readonly cleanupPeriodDays: { readonly value: number; readonly known: boolean; readonly low: boolean };
     readonly envProblems: readonly string[];
     readonly disableAllHooks: boolean;
@@ -83,8 +87,9 @@ export interface DoctorReport {
    */
   readonly recall: { readonly mcp: McpState; readonly cliOnly: boolean };
   readonly queue: { readonly backlog: number; readonly overflow: boolean };
+  readonly errorLog: ErrorLogReport;
   readonly cleanup: {
-    /** Folders under the project root with the temp name of this tool. `init` removes the ones that pass its checks. */
+    /** Folders next to the store with the temp name of this tool. `init` removes the ones that pass its checks. */
     readonly tempFolders: number;
     /** The project folder or the git folder is writable by other users (o+w), with no sticky bit. Purge and the `init` cleanup refuse. */
     readonly removalRefused: boolean;
@@ -125,13 +130,10 @@ function reportSettings(files: readonly Settings[], env: NodeJS.ProcessEnv): Doc
   for (const file of files) {
     const section = file['env'];
     if (!isObject(section)) continue;
-    if (section[AUTO_MEMORY_ENV] === '0') envProblems.push(`${AUTO_MEMORY_ENV}=0 in settings`);
     if (Object.hasOwn(section, NAMES.internalEnv)) envProblems.push(`${NAMES.internalEnv} in settings`);
   }
-  if (env[AUTO_MEMORY_ENV] === '0') envProblems.push(`${AUTO_MEMORY_ENV}=0 in environment`);
   if (env[NAMES.internalEnv] !== undefined) envProblems.push(`${NAMES.internalEnv} in environment`);
   return {
-    keysNotOff: OWNED_KEYS.filter(key => effective(key) !== false),
     cleanupPeriodDays: { value, known, low: value < LOW_CLEANUP_DAYS },
     envProblems: [...new Set(envProblems)],
     disableAllHooks: files.some(file => file['disableAllHooks'] === true),
@@ -151,6 +153,52 @@ function reportHooks(p: ProjectRef, node: string, entry: string | undefined): Do
     if (commands.some(command => isNearMatch(command, parts.value, event))) foreign.push(event);
   }
   return { missing, foreign, unresolvable: false };
+}
+
+function usableNode(root: string, node: string): boolean {
+  try {
+    const path = realpathSync(node);
+    const file = statPath(path);
+    if (insideRoot(root, path) || !file.ok || !file.value?.isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function reportSetup(p: ProjectRef, node: string, entry: string | undefined, managed: boolean): DoctorReport['setup'] {
+  const store = guardPath(p, archivePath(''), 'read');
+  if (!store.ok) return store.error.code;
+  const folder = statPath(storePath(p, archivePath('')));
+  if (!folder.ok) return folder.error.code;
+  if (folder.value === undefined) return 'NOT_FOUND';
+  if (managed) {
+    const record = readProjectRecord(p);
+    if (!record.ok) return record.error.code;
+    if (record.value.project_id !== p.projectId || record.value.managed !== true) return 'NOT_ACTIVE';
+  }
+  const settings = readSettings(p.root);
+  if (!settings.ok) return settings.error.code;
+  const owned = ownedHooks(p, { node, entry });
+  if (!owned.ok) return owned.error.code;
+  const installed = HOOK_EVENTS.flatMap(event => {
+    const commands = listHookCommands(settings.value.settings, event);
+    return owned.value.filter(hook => hook.event === event && commands.includes(hook.command));
+  });
+  if (HOOK_EVENTS.some(event => !installed.some(hook => hook.event === event))) return 'HOOK_MISSING';
+  const expected = managed ? resolveHookParts(p.root, { node, entry }) : undefined;
+  if (expected?.ok === false) return 'HOOK_ENTRY_INVALID';
+  const matching = new Set<HookEvent>();
+  for (const { command, event } of installed) {
+    const parts = storedHookParts(command, event);
+    if (parts === undefined) return 'SETTINGS_UNTRUSTED';
+    if (expected !== undefined && parts.entry !== expected.value.entry) continue;
+    if (!usableNode(p.root, parts.node)) return 'HOOK_NODE_INVALID';
+    if (!resolveHookParts(p.root, parts).ok) return 'HOOK_ENTRY_INVALID';
+    matching.add(event);
+  }
+  return matching.size === HOOK_EVENTS.length ? 'ok' : 'HOOK_MISSING';
 }
 
 function reportRecall(root: string, node: string, entry: string | undefined, env: NodeJS.ProcessEnv): DoctorReport['recall'] {
@@ -191,8 +239,8 @@ function sumSizes(path: string, maxEntries: number): ByteCount {
 type FolderScan = Pick<DoctorReport, 'untrusted' | 'indexToRemove' | 'sizes'>;
 
 function scanArchiveFolder(p: ProjectRef, currentIndex: string | null, maxEntries: number): FolderScan {
-  const folder = join(p.root, archivePath(''));
-  const archiveBytes = sumSizes(join(p.root, NAMES.dataDir), maxEntries);
+  const folder = storePath(p, archivePath(''));
+  const archiveBytes = sumSizes(storePath(p, NAMES.dataDir), maxEntries);
   const names = listPrivateDir(folder, MAX_ENTRIES);
   if (!names.ok) {
     const absent = names.error.code === 'NOT_FOUND';
@@ -270,7 +318,7 @@ function reportQueue(p: ProjectRef): DoctorReport['queue'] {
 }
 
 function reportCleanup(location: ProjectLocation): DoctorReport['cleanup'] {
-  const folders = listTempFolders(location.root);
+  const folders = listTempFolders(dirname(storePath(location, NAMES.dataDir)));
   return { tempFolders: folders.ok ? folders.value.length : 0, removalRefused: !checkRemovalFolders(location).ok };
 }
 
@@ -292,18 +340,22 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const lock = lockState(p);
   const queue = reportQueue(p);
   const pid = workerPidState(p);
-  const stateStat = statPath(join(p.root, archivePath(NAMES.state)));
+  const stateStat = statPath(storePath(p, archivePath(NAMES.state)));
   const installFile = active.value.commonDir === null ? statPath(join(p.root, NAMES.nonGitInstallLock)) : undefined;
+  const storeNote = active.value.commonDir !== null && dirname(p.storeDir) === p.root ? LEGACY_STORE_NOTE : unusedLegacyStoreNote(p);
   return ok({
+    setup: reportSetup(p, node, entry, env[NAMES.consentFileEnv] !== undefined),
     fts5: (options.probe ?? probeFts5)(node).ok ? 'ok' : 'FTS5_MISSING',
     lock: lock.ok ? lock.value : null,
     installLockFile: installFile?.ok && installFile.value !== undefined ? NAMES.nonGitInstallLock : null,
     untrusted: folder.untrusted,
+    ...(storeNote === undefined ? {} : { storeNote }),
     indexToRemove: folder.indexToRemove,
     settings: reportSettings(settingsFiles(p, env), env),
     hooks: reportHooks(p, node, entry),
     recall: reportRecall(p.root, node, entry, env),
     queue,
+    errorLog: readErrorLog(p),
     cleanup: reportCleanup(active.value),
     capture: {
       lastAt: stateStat.ok && stateStat.value !== undefined ? new Date(Number(stateStat.value.mtimeMs)).toISOString() : null,

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { isAbsolute } from 'node:path';
+import { readConsent, recheckProject, standaloneWorkerProject } from '@internal/archive';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
@@ -17,9 +18,11 @@ import { closeStore, deadlineIn, openStore } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import { disableDevflow } from './devflow-switch.js';
 import { logCurationError } from './errlog.js';
-import { git as realGit } from './git.js';
+import { GIT_TIMEOUT_MS, git as realGit } from './git.js';
 import type { GitPort } from './git.js';
 import { refreshIndexFile } from './index-file.js';
+import { readLegacyLedger } from './legacy-ledger.js';
+import { needsIndexRefresh } from './loader.js';
 import type { EnvMap } from './install.js';
 import { archive as realArchive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
@@ -27,7 +30,7 @@ import { DEFAULT_BUSY_MS, drainDeletions, failClosedChildren } from './purge.js'
 import type { PurgeDeps } from './purge.js';
 import { realTimers, runCurator } from './spawn.js';
 import type { CuratorRequest, CuratorRun, Timers } from './spawn.js';
-import { commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, verifyGuard } from './store.js';
+import { commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, syncFeedbackConsent, verifyGuard } from './store.js';
 import type {
   BudgetPatch, CommitPlan, CursorMoves, ItemWrite, SessionMove, StoreSnapshot, StoredItem, WriteGuard,
 } from './store.js';
@@ -196,6 +199,8 @@ function createControl(deps: WorkerDeps): Control {
 interface Run {
   readonly deps: WorkerDeps;
   readonly control: Control;
+  readonly consentId: string | undefined;
+  readonly isCurrent: () => boolean;
   readonly p: ProjectRef;
   readonly store: Store;
   readonly limits: ScanLimits;
@@ -203,8 +208,8 @@ interface Run {
 }
 
 /** The code goes to the error log with no text. A log that fails changes nothing. */
-function logCode(run: Pick<Run, 'deps' | 'p'>, code: string): void {
-  logCurationError(run.p, { code }, { archive: run.deps.archive });
+function logCode(run: Run, code: string): void {
+  if (run.isCurrent()) logCurationError(run.p, { code }, { archive: run.deps.archive });
 }
 
 function purgeDepsOf(run: Run): PurgeDeps {
@@ -218,7 +223,11 @@ function purgeDepsOf(run: Run): PurgeDeps {
 /** The index file follows the store after a commit that changed items. A failed write logs a code and undoes nothing. */
 function refreshIndex(run: Run): void {
   const { deps } = run;
-  const done = refreshIndexFile(run.store, { archive: deps.archive, ...(deps.nameSuffix === undefined ? {} : { nameSuffix: deps.nameSuffix }) }, run.deadline());
+  const done = refreshIndexFile(run.store, {
+    archive: deps.archive,
+    ...(deps.nameSuffix === undefined ? {} : { nameSuffix: deps.nameSuffix }),
+    canWrite: run.isCurrent,
+  }, run.deadline());
   if (!done.ok) logCode(run, done.error.code);
 }
 
@@ -240,7 +249,8 @@ interface Held {
 }
 
 const guardOf = (held: Held, extra: Partial<WriteGuard> = {}): WriteGuard =>
-  ({ generation: held.handle.generation, claimToken: held.handle.token, ...extra });
+  ({ generation: held.handle.generation, claimToken: held.handle.token, ...extra, isCurrent: held.run.isCurrent,
+    ...(held.run.consentId === undefined ? {} : { consentId: held.run.consentId }) });
 
 const failureState = (snapshot: StoreSnapshot): FailureState => ({
   failureCount: snapshot.budgets.failureCount, failureKey: snapshot.budgets.failureKey, backoffUntilMs: snapshot.budgets.backoffUntilMs,
@@ -326,10 +336,15 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   const { deps, control, store } = run;
   const verified = verifyGuard(store, guardOf(held, { noPendingPurge: true, storeRevision: job.revision }), run.deadline());
   if (!verified.ok) return recordRunFailure(held, snapshot, verified.error.code, undefined);
-  const marked = markSlotUsed(store, held.handle, run.deadline());
+  const marked = markSlotUsed(store, { ...held.handle, isCurrent: run.isCurrent }, run.deadline());
   if (!marked.ok) return recordRunFailure(held, snapshot, marked.error.code, undefined);
   held.used = true;
-  const child = deps.curator({ p: run.p, batch: job.batch });
+  if (!run.isCurrent()) return outcome('stale', 'NOT_ACTIVE');
+  const child = deps.curator({
+    p: run.p, batch: job.batch,
+    checkLaunch: () => run.isCurrent() ? ok(undefined) : err('NOT_ACTIVE'),
+    canRecord: run.isCurrent,
+  });
   control.track(child);
   const unwatch = control.watch(() => purgePending(run));
   const reply = await control.until(child.result);
@@ -510,8 +525,8 @@ async function sendFeedback(held: Held, work: WorkerOutcome): Promise<WorkerOutc
   if (work.status === 'stale' || work.status === 'watchdog') return work;
   const { run } = held;
   const sent = await deliverFeedback({
-    store: run.store, p: run.p, archive: run.deps.archive, claim: held.handle, nowMs: run.deps.now(),
-    deadline: run.deadline, until: run.control.until,
+    store: run.store, p: run.p, archive: run.deps.archive, nowMs: run.deps.now(),
+    deadline: run.deadline, until: run.control.until, guard: guardOf(held),
   });
   if (!sent.ok) {
     logCode(run, sent.error.code);
@@ -563,7 +578,7 @@ async function claimed(run: Run, snapshot: StoreSnapshot, nowMs: number): Promis
   const refused = refusal(snapshot, nowMs);
   if (!refused.ok) return refused;
   let reason = refused.value;
-  const request = (reserveSlot: boolean) => ({ nowMs, pid: deps.pid, generation, reserveSlot, newToken: deps.newToken });
+  const request = (reserveSlot: boolean) => ({ nowMs, pid: deps.pid, generation, reserveSlot, newToken: deps.newToken, isCurrent: run.isCurrent });
   let grant = claimStore(store, request(reason === undefined), run.deadline());
   if (!grant.ok && grant.error.code === 'CURATION_SLOT_LIMIT') {
     reason = 'slot-limit';
@@ -579,7 +594,7 @@ async function claimed(run: Run, snapshot: StoreSnapshot, nowMs: number): Promis
   if (reason === undefined) {
     // The stamp moves only for the owner of the claim, so a refused claim never closes the window.
     const stamped = advanceSpawnStamp(store, {
-      nowMs, generation, expectedStampMs: snapshot.budgets.spawnStampMs, bypassWindow: false,
+      nowMs, generation, expectedStampMs: snapshot.budgets.spawnStampMs, bypassWindow: false, isCurrent: run.isCurrent,
     }, run.deadline());
     if (!stamped.ok) logCode(run, stamped.error.code);
     if (!stamped.ok || !stamped.value.advanced) reason = 'window';
@@ -606,17 +621,21 @@ async function work(run: Run): Promise<ShellResult<WorkerOutcome>> {
   }
   if (drained.value.purgedSessions > 0) refreshIndex(run);
   if (!drained.value.complete || drained.value.pending || drained.value.purgeDebt) return ok(idle('draining'));
+  if (drained.value.purgedSessions === 0 && needsIndexRefresh(run.p, run.deps.archive)) refreshIndex(run);
   const snapshot = readSnapshot(store, { deadline: run.deadline() });
   if (!snapshot.ok) return snapshot;
   return claimed(run, snapshot.value, run.deps.now());
 }
 
-/** Turn devflow curation off for the checkout of `CLAUDE_PROJECT_DIR`. A refusal or an error logs a code and goes on. */
-function switchDevflow(deps: WorkerDeps, p: ProjectRef, checkout: string): void {
+/** Check the old ledger before the switch. Doctor reports a ledger error. */
+function switchDevflow(deps: WorkerDeps, p: ProjectRef, checkout: string, isCurrent: () => boolean): void {
+  const ledger = readLegacyLedger(p, checkout, { git: deps.git, timeoutMs: GIT_TIMEOUT_MS });
+  if (!ledger.ok || !isCurrent()) return;
   const done = disableDevflow(p, checkout, {
-    archive: deps.archive, stages: deps.stages, now: deps.now, busyMs: deps.busyMs ?? DEFAULT_BUSY_MS, git: deps.git,
+    archive: deps.archive, stages: deps.stages, now: deps.now, busyMs: deps.busyMs ?? DEFAULT_BUSY_MS, git: deps.git, isCurrent,
     ...(deps.clock === undefined ? {} : { clock: deps.clock }), ...(deps.nameSuffix === undefined ? {} : { nameSuffix: deps.nameSuffix }),
   });
+  if (!isCurrent()) return;
   if (!done.ok) logCurationError(p, { code: done.error.code }, { archive: deps.archive });
   else if (done.value.kind === 'refused') logCurationError(p, { code: 'UNTRUSTED_FILE' }, { archive: deps.archive });
 }
@@ -632,10 +651,15 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
   if (typeof claimed !== 'string' || !isAbsolute(claimed)) return err('BAD_INPUT');
   const active = deps.archive.checkActiveProject(checkout);
   if (!active.ok) return active.error.code === 'NO_ANCHOR' ? ok(idle('no-anchor')) : active;
-  const p = active.value;
-  if (p.root !== claimed) return err('NOT_ACTIVE');
-  const settings = deps.archive.checkClaudeDir(p.root);
+  if (active.value.root !== claimed) return err('NOT_ACTIVE');
+  const settings = deps.archive.checkClaudeDir(active.value.root);
   if (!settings.ok) return settings.error.code === 'NO_ANCHOR' ? ok(idle('no-anchor')) : settings;
+  const consent = readConsent(active.value, env[NAMES.consentFileEnv]);
+  if (consent?.id === null) return ok(idle('no-consent'));
+  const worker = consent === undefined ? standaloneWorkerProject(active.value) : active;
+  if (!worker.ok) return ok(idle('no-consent'));
+  const p = worker.value;
+  const isCurrent = consent?.isCurrent ?? (() => recheckProject(p).ok);
   const deadline = (): StoreDeadline => deadlineIn(deps.busyMs ?? DEFAULT_BUSY_MS, deps.clock);
   const opened = openStore(p, { deadline: deadline(), archive: deps.archive, stages: deps.stages });
   if (!opened.ok) {
@@ -644,8 +668,13 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
   }
   const limits: ScanLimits = { ...DEFAULT_SCAN_LIMITS, ...deps.limits };
   try {
-    switchDevflow(deps, p, checkout);
-    return await work({ deps, control, p, store: opened.value, limits, deadline });
+    if (consent !== undefined) {
+      const synced = syncFeedbackConsent(opened.value, consent, deadline());
+      if (!synced.ok) return synced;
+    }
+    switchDevflow(deps, p, checkout, isCurrent);
+    if (!isCurrent()) return ok(idle('no-consent'));
+    return await work({ deps, control, consentId: consent?.id, isCurrent, p, store: opened.value, limits, deadline });
   } finally {
     closeStore(opened.value);
   }

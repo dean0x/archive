@@ -79,6 +79,29 @@ it('parses project version 1 with a UUID v4 and valid UTC dates', () => {
   expect(contract.parseProject({ ...project, created_at: '2026-02-30T00:00:00Z' })).toEqual(contract.err('BAD_INPUT'));
 });
 
+it('accepts only true for the optional managed field and refuses extra keys', () => {
+  const managed = { ...project, managed: true };
+  expect(contract.parseProject(managed)).toEqual(contract.ok(managed));
+  for (const value of [false, null, undefined, 1, 'true']) {
+    expect(contract.parseProject({ ...project, managed: value })).toEqual(contract.err('BAD_INPUT'));
+  }
+  expect(contract.parseProject({ ...managed, extra: true })).toEqual(contract.err('BAD_INPUT'));
+});
+
+it('accepts a valid consent path only on a managed record', () => {
+  const consent_file = '/example/consent.json';
+  const managed = { ...project, managed: true, consent_file };
+  expect(contract.parseProject(managed)).toEqual(contract.ok(managed));
+  expect(contract.parseProject({ ...project, consent_file })).toEqual(contract.err('BAD_INPUT'));
+  expect(contract.parseProject({ ...managed, extra: true })).toEqual(contract.err('BAD_INPUT'));
+});
+
+it('refuses invalid consent paths on a managed record', () => {
+  for (const consent_file of ['', 'relative.json', '/control\n.json', `/${'x'.repeat(4096)}`, 1, null, undefined]) {
+    expect(contract.parseProject({ ...project, managed: true, consent_file })).toEqual(contract.err('BAD_INPUT'));
+  }
+});
+
 it('keeps durable cursors, generations, and progress but refuses malformed state and offsets', () => {
   expect(contract).toHaveProperty('parseState');
   expect(contract.parseState(state)).toEqual(contract.ok(state));

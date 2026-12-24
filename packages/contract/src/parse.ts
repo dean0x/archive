@@ -164,9 +164,16 @@ const eventKind = oneOf(...EVENT_KINDS);
 const hookEvent = oneOf(...HOOK_EVENTS);
 const hookSource = oneOf(...HOOK_SOURCES);
 
-export const parseProject = parseWith(shape<ProjectFile>({
-  schema: oneOf(1), project_id: projectId, created_at: utc, remote: nullableText,
-}));
+// A text check only. `readConsent` checks the path again before it reads the file.
+const consentPath: Decoder<string> = input =>
+  typeof input === 'string' && input.length <= 4096 && input.startsWith('/') && !CONTROL.test(input) ? input : undefined;
+export const parseConsentPath = parseWith(consentPath);
+const projectFields = { schema: oneOf(1), project_id: projectId, created_at: utc, remote: nullableText };
+const managedFields = { ...projectFields, managed: (input: unknown) => input === true ? true as const : undefined };
+const standAloneProject = shape<Omit<ProjectFile, 'managed' | 'consent_file'>>(projectFields);
+const managedProject = shape(managedFields);
+const projectWithConsent = shape({ ...managedFields, consent_file: consentPath });
+export const parseProject = parseWith<ProjectFile>(input => standAloneProject(input) ?? managedProject(input) ?? projectWithConsent(input));
 
 const backfill: Decoder<BackfillProgress> = dictionary(isFileComponent, shape({
   after: nullable(shape({ mtime_ms: mtime, session_id: sessionId })),
@@ -302,9 +309,15 @@ function installHooks(input: unknown): readonly InstallHook[] | undefined {
 
 export const parseInstall = parseWith<InstallState>((input) => {
   const fields = ['autoMemoryEnabled', 'autoDreamEnabled'] as const;
-  const data = record(input, [...fields, 'hooks']);
+  const data = record(input, [...fields, 'hooks', 'nativeMemoryUntouched']);
   if (data === undefined) return undefined;
-  const snapshot: Partial<Record<(typeof fields)[number], unknown>> & { hooks?: readonly InstallHook[] } = {};
+  const snapshot: Partial<Record<(typeof fields)[number], unknown>> & {
+    hooks?: readonly InstallHook[]; nativeMemoryUntouched?: true;
+  } = {};
+  if (Object.hasOwn(data, 'nativeMemoryUntouched')) {
+    if (data['nativeMemoryUntouched'] !== true || fields.some(key => Object.hasOwn(data, key))) return undefined;
+    snapshot.nativeMemoryUntouched = true;
+  }
   const budget = { left: 65_536 };
   for (const key of fields) {
     if (!Object.hasOwn(data, key)) continue;

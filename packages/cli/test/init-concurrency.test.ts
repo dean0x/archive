@@ -89,6 +89,7 @@ const run = (cwd: string, args: readonly string[], env: NodeJS.ProcessEnv = proc
 
 const settingsPath = (root: string) => join(root, NAMES.claudeDir, NAMES.settingsLocal);
 const projectFile = (root: string) => join(root, NAMES.dataDir, NAMES.project);
+const commonStore = (root: string, ...parts: string[]) => join(root, NAMES.gitDir, NAMES.gitStoreDir, ...parts);
 
 /** A command succeeds with status 0 and no stderr, or refuses with status 1 and one code of its own set. A signal or any other status fails. */
 function expectSuccessOrRefusal(outcome: Outcome, refusal: RegExp): void {
@@ -112,9 +113,9 @@ it('serializes two concurrent inits: one initializes, the other waits or reports
   expect(texts.filter(text => text === 'initialized')).toHaveLength(1);
   expect(texts.filter(text => text !== 'initialized').every(text => text === 'already initialized' || text === 'LOCK_BUSY')).toBe(true);
   expect(readFileSync(settingsPath(root), 'utf8')).toBe(readFileSync(settingsPath(single), 'utf8'));
-  expect(readFileSync(join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.install), 'utf8'))
-    .toBe(readFileSync(join(single, NAMES.dataDir, NAMES.archiveDir, NAMES.install), 'utf8'));
-  expect(readdirSync(root).filter(name => name.startsWith(NAMES.dataTempPrefix))).toEqual([]);
+  expect(readFileSync(commonStore(root, NAMES.archiveDir, NAMES.install), 'utf8'))
+    .toBe(readFileSync(commonStore(single, NAMES.archiveDir, NAMES.install), 'utf8'));
+  expect(readdirSync(join(root, NAMES.gitDir)).filter(name => name.startsWith(NAMES.dataTempPrefix))).toEqual([]);
   expect(run(root, ['init'])).toMatchObject({ stdout: 'already initialized\n' });
 }, RACE_TIMEOUT_MS);
 
@@ -122,11 +123,11 @@ const context = (cwd: string) => ({ cwd, node: process.execPath, entry: bin, reg
 
 it('gives CONCURRENT_CHANGE when a data folder appears after the preflight, writes nothing else, and a rerun completes', async () => {
   const root = fresh(true);
-  const result = await runInit({ ...context(root), afterPreflight: () => mkdirSync(join(root, NAMES.dataDir), { mode: 0o700 }) });
+  const result = await runInit({ ...context(root), afterPreflight: () => mkdirSync(commonStore(root), { mode: 0o700 }) });
   expect(result).toMatchObject({ exitCode: 1, stderr: [expect.stringMatching(/^CONCURRENT_CHANGE: /u)] });
   expect(existsSync(settingsPath(root))).toBe(false);
-  expect(existsSync(projectFile(root))).toBe(false);
-  rmSync(join(root, NAMES.dataDir), { recursive: true });
+  expect(existsSync(commonStore(root, NAMES.project))).toBe(false);
+  rmSync(commonStore(root), { recursive: true });
   expect(await runInit(context(root))).toMatchObject({ exitCode: 0, stdout: ['initialized'] });
 });
 
