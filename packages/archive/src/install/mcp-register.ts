@@ -165,12 +165,12 @@ function removeLocal(root: string, options: McpOptions): boolean {
  * so the project removes it once. When `claude` cannot tell, nothing is removed. An entry that is ours and that
  * `claude` cannot remove gives `IO_ERROR`, so a new `uninstall` tries again.
  */
-export function removeMcp(root: string, source: HookCommandSource, options: McpOptions): Result<McpState> {
+export function removeMcp(root: string, source: HookCommandSource, options: McpOptions): Result<Exclude<McpState, 'registered'> | 'removed'> {
   const expected = moduleCommand(root, source);
   if (expected === undefined) return ok('unavailable');
   const found = inspect(root, expected, options);
   if (typeof found === 'string') return ok(found);
-  return removeLocal(root, options) ? ok('absent') : err('IO_ERROR');
+  return removeLocal(root, options) ? ok('removed') : err('IO_ERROR');
 }
 
 /** The state that `doctor` reports. It changes nothing. */

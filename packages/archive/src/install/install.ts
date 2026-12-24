@@ -5,7 +5,7 @@ import { archivePath, guardPath, storePath } from '../guards.js';
 import { recheckProject } from '../project.js';
 import { HOOK_TIMEOUT_SECONDS, hookParts, hookSpecs, isNearMatch } from './hook-command.js';
 import type { HookCommandParts, HookCommandSource, HookSpec } from './hook-command.js';
-import { listHookCommands, mergeSettings, readSettings, removeSettings } from './settings-file.js';
+import { listHookCommands, mergeSettings, readSettings, removeSettings, removeUnstoredHooks } from './settings-file.js';
 
 const INSTALL_BYTES = 64 * 1024;
 const INSTALL_PATH = archivePath(NAMES.install);
@@ -100,15 +100,29 @@ export function installHooks(p: ProjectRef, specs: readonly HookSpec[]): Result<
 }
 
 /** True when no owned entry exists and a command looks like the hook command of this tool (the rule of `doctor`). */
-function onlyLookAlikes(settings: Readonly<Record<string, unknown>>, owned: readonly HookSpec[], parts: HookCommandParts): boolean {
+function hookPresence(settings: Readonly<Record<string, unknown>>, owned: readonly HookSpec[], parts: HookCommandParts) {
+  let exact = false;
   let lookAlike = false;
   for (const event of HOOK_EVENTS) {
     for (const command of listHookCommands(settings, event)) {
-      if (owned.some(spec => spec.event === event && spec.command === command)) return false;
-      lookAlike ||= isNearMatch(command, parts, event);
+      if (owned.some(spec => spec.event === event && spec.command === command)) exact = true;
+      else lookAlike ||= isNearMatch(command, parts, event);
     }
   }
-  return lookAlike;
+  return { exact, lookAlike };
+}
+
+/** With no store, the caller holds the install lock. Only commands from this binary count. */
+export function cleanUnstoredHooks(root: string, source: HookCommandSource): Result<{ removed: boolean; lookAlike: boolean }> {
+  const parts = hookParts(root, source);
+  if (!parts.ok) return parts;
+  const owned = hookSpecs(parts.value);
+  const settings = readSettings(root);
+  if (!settings.ok) return settings;
+  const { exact, lookAlike } = hookPresence(settings.value.settings, owned, parts.value);
+  if (!exact && lookAlike) return ok({ removed: false, lookAlike });
+  const removed = removeUnstoredHooks(root, owned);
+  return removed.ok ? ok({ removed: removed.value.changed, lookAlike }) : removed;
 }
 
 /**
@@ -131,7 +145,11 @@ export function ownedHooks(p: ProjectRef, source: HookCommandSource): Result<rea
   }
   const settings = readSettings(p.root);
   if (!settings.ok) return settings;
-  return parts.ok && onlyLookAlikes(settings.value.settings, owned, parts.value) ? err('SETTINGS_UNTRUSTED') : ok(owned);
+  if (parts.ok) {
+    const { exact, lookAlike } = hookPresence(settings.value.settings, owned, parts.value);
+    if (!exact && lookAlike) return err('SETTINGS_UNTRUSTED');
+  }
+  return ok(owned);
 }
 
 /** Restore the native memory values of an older install, then remove the install record. */

@@ -43,7 +43,8 @@ The hook entries use absolute paths for Node and the archive CLI. If either path
 
 - `archive doctor` reports `setup` as `ok` or the first setup error. It reports `curator` as the last curator call result. It also shows daily call counts and token totals. In a Git project, it tells you if the store is still in `.archive/`.
 - `archive uninstall` removes the archive hooks and keeps the store. It restores Claude Code memory settings only if an earlier install saved them.
-- `archive uninstall --purge` also removes the store and the sessions it contains.
+- `archive uninstall --purge` also removes the active store and the sessions it contains. It reports a valid older store that stays in `.archive/`.
+- If you deleted the store, `uninstall` and `uninstall --purge` can still remove the exact current hook entries and this tool's MCP entry. They cannot restore settings saved in the deleted store.
 
 ## Recall
 

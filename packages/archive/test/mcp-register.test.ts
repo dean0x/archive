@@ -68,7 +68,7 @@ describe('registerMcp', () => {
 describe('removeMcp', () => {
   it('removes the entry that is ours, from the local scope and by argv', () => {
     registerMcp(root, source, options());
-    expect(removeMcp(root, source, options())).toEqual(ok('absent'));
+    expect(removeMcp(root, source, options())).toEqual(ok('removed'));
     expect(fake.calls().at(-1)).toMatchObject({ argv: ['mcp', 'remove', NAME, '-s', 'local'], cwd: root });
     expect(fake.entries(root)).toEqual({});
   });
@@ -83,7 +83,7 @@ describe('removeMcp', () => {
 
   it('removes the entry that names our entry file with an older Node path', () => {
     fake.seed(root, NAME, { command: '/older/bin/node', args: [ENTRY, 'mcp'] });
-    expect(removeMcp(root, source, options())).toEqual(ok('absent'));
+    expect(removeMcp(root, source, options())).toEqual(ok('removed'));
     expect(fake.entries(root)).toEqual({});
   });
 

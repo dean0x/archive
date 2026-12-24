@@ -3,9 +3,10 @@ import { dirname, join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectId, ProjectRef, Result } from '@internal/contract';
 import { inspectPrivate, removePrivate, statPath, syncDirectory } from '../fsx.js';
-import { checkCommonDirFile, readAnchorId, readProjectFile, storePath } from '../guards.js';
+import { checkCommonDirFile, guardPath, readAnchorId, readProjectFile, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
 import { recheckProject, resolveInstallProject } from '../project.js';
+import { installLockPath } from './install-lock.js';
 import { checkUntracked, listTempFolders, newTempPath } from './temp-folders.js';
 import { checkRemovalFolder, collectTree, removeTree } from './tree.js';
 
@@ -113,6 +114,30 @@ function finishFolder(location: ProjectLocation, parent: string, name: string, a
   return removed.ok ? ok(true) : removed;
 }
 
+function storeAbsent(location: ProjectLocation): Result<boolean> {
+  const safe = guardPath(location, NAMES.dataDir, 'read');
+  if (!safe.ok) return safe;
+  const data = statPath(storePath(location, NAMES.dataDir));
+  return data.ok ? ok(data.value === undefined) : data;
+}
+
+/** Find the old install lock and prove that the selected store does not exist. */
+export function findMissingInstall(cwd: string): Result<ProjectLocation | undefined> {
+  const located = resolveInstallProject(cwd);
+  if (!located.ok) return located;
+  const location = located.value;
+  const absent = storeAbsent(location);
+  if (!absent.ok) return absent;
+  if (!absent.value) return ok(undefined);
+  const anchor = readAnchorId(location);
+  if (!anchor.ok) return anchor;
+  const path = installLockPath(location.root);
+  if (!path.ok) return path;
+  const lock = inspectPrivate(path.value, 'file');
+  if (!lock.ok) return lock;
+  return ok(lock.value === undefined ? undefined : location);
+}
+
 function recoveryParents(location: ProjectLocation): Result<readonly string[]> {
   const legacy = statPath(storePath({ root: location.root }, NAMES.dataDir));
   if (!legacy.ok) return legacy;
@@ -132,9 +157,9 @@ export function finishPurge(root: string): Result<boolean> {
   if (!located.ok) return located;
   const location = located.value;
   if (location.root !== root) return err('CONCURRENT_CHANGE');
-  const data = statPath(storePath(location, NAMES.dataDir));
-  if (!data.ok) return data;
-  if (data.value !== undefined) return ok(false);
+  const absent = storeAbsent(location);
+  if (!absent.ok) return absent;
+  if (!absent.value) return ok(false);
   const safe = checkRemovalFolders(location);
   if (!safe.ok) return safe;
   const anchor = readAnchorId(location);
@@ -162,9 +187,9 @@ export function findPurgeLeftover(cwd: string): Result<PurgeLeftover> {
   if (!located.ok) return located;
   const location = located.value;
   const removalRefused = !checkRemovalFolders(location).ok;
-  const data = statPath(storePath(location, NAMES.dataDir));
-  if (!data.ok) return data;
-  if (data.value !== undefined) return ok({ root: location.root, folders: 0, anchor: false, removalRefused });
+  const absent = storeAbsent(location);
+  if (!absent.ok) return absent;
+  if (!absent.value) return ok({ root: location.root, folders: 0, anchor: false, removalRefused });
   const parents = recoveryParents(location);
   if (!parents.ok) return parents;
   let folders = 0;

@@ -25,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `uninstall` can remove the current hooks and the archive MCP entry if you deleted the store first.
 - `init` checks that Git ignores local settings before it writes the store or hooks. A repeat run replaces the owned hooks and updates the recall entry after a Node path change.
 - The archive stores prompts that you type while a session is busy.
 - Text no person typed, such as a task notice or a plain `claude -p` prompt, is a system event.
