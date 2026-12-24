@@ -1,4 +1,3 @@
-import { isAbsolute } from 'node:path';
 import {
   isAgentId, isCheckout, isCitation, isCommitSha, isEventAgent, isFileComponent, isHash,
   isItemId, isProjectId, isRecallCitation, isSessionId, isSourceUid, parseFeedbackId, subagentFileId,
@@ -165,8 +164,9 @@ const eventKind = oneOf(...EVENT_KINDS);
 const hookEvent = oneOf(...HOOK_EVENTS);
 const hookSource = oneOf(...HOOK_SOURCES);
 
+// A text check only. `readConsent` checks the path again before it reads the file.
 const consentPath: Decoder<string> = input =>
-  typeof input === 'string' && input.length <= 4096 && isAbsolute(input) && !CONTROL.test(input) ? input : undefined;
+  typeof input === 'string' && input.length <= 4096 && input.startsWith('/') && !CONTROL.test(input) ? input : undefined;
 export const parseConsentPath = parseWith(consentPath);
 const projectFields = { schema: oneOf(1), project_id: projectId, created_at: utc, remote: nullableText };
 const managedFields = { ...projectFields, managed: (input: unknown) => input === true ? true as const : undefined };
