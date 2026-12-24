@@ -1,13 +1,15 @@
-import {
+import fs, {
   chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { NAMES } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { runGit } from '../../../tests/helpers/git.js';
+import { createPrivate } from '../src/fsx.js';
 import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
 import {
@@ -39,13 +41,23 @@ describe('enqueue', () => {
     expect(readFileSync(path).length).toBeLessThanOrEqual(ITEM_MAX_BYTES);
   });
 
-  it('returns before the item is final, so a stalled disk cannot hold the caller', async () => {
-    const pending = enqueue(p, input());
-    // The write, its sync and the rename run off the main thread. Right after the call no final item exists.
-    expect(names().filter(name => !name.startsWith('.'))).toEqual([]);
-    expect(unwrap(await pending)).toBe('queued');
-    expect(names().filter(name => !name.startsWith('.'))).toHaveLength(1);
-    expect(names().filter(name => name.startsWith(NAMES.queueTempPrefix))).toEqual([]);
+  it('makes no sync call, and the item is complete when the call returns', () => {
+    const syncs = (['fsync', 'fsyncSync', 'fdatasync', 'fdatasyncSync'] as const).map(name => vi.spyOn(fs, name));
+    const calls = () => syncs.reduce((total, spy) => total + spy.mock.calls.length, 0);
+    syncBuiltinESMExports();
+    try {
+      expect(unwrap(enqueue(p, input()))).toBe('queued');
+      expect(calls()).toBe(0);
+      const [name = '', ...rest] = names();
+      expect(rest).toEqual([]);
+      expect(unwrap(readQueueItem(p, name))).toMatchObject({ event: 'Stop', session_id: SESSION });
+      // A synced write shows that the count sees the calls of the archive.
+      unwrap(createPrivate(join(p.root, 'control'), ''));
+      expect(calls()).toBeGreaterThan(0);
+    } finally {
+      for (const spy of syncs) spy.mockRestore();
+      syncBuiltinESMExports();
+    }
   });
 
   it('writes no item and raises the overflow flag once the queue holds its bound', async () => {

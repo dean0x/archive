@@ -56,10 +56,14 @@ it('does not enable the cache for a stand-alone hook', () => {
   expect(existsSync(cache)).toBe(false);
 });
 
-it.each([['notes'], [NAMES.captureWorkerCommand], [NAMES.curationWorkerCommand]])('does not enable the cache for %s', command => {
+// The consent file has no yes for this project, so `notes` gives the reason.
+const NO_CONSENT = 'Notes need a readable consent file with current project consent.\n';
+it.each([
+  ['notes', NO_CONSENT], [NAMES.captureWorkerCommand, ''], [NAMES.curationWorkerCommand, ''],
+])('does not enable the cache for %s', (command, stderr) => {
   const { invoke, writeConsent, cache } = setup();
   writeConsent();
-  expect(invoke([command])).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+  expect(invoke([command])).toMatchObject({ kind: 'clean', status: 0, stderr });
   expect(existsSync(cache)).toBe(false);
 });
 
