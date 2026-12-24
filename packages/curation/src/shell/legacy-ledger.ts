@@ -36,7 +36,6 @@ function readFolder(root: string, dir: string, { git, timeoutMs }: LedgerGit): R
   const folder = inspectUserChain(root, chain);
   if (!folder.ok) return folder;
   if (folder.value[2] === undefined) return ok({ kind: 'absent' });
-  // The Git port runs `git --literal-pathspecs ls-files -z -- <folder>` with a one-second limit.
   const tracked = git.isTracked(root, join(DEVFLOW_DIR, dir), timeoutMs);
   if (!tracked.ok) return tracked;
   if (tracked.value) return ok({ kind: 'tracked' });

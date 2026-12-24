@@ -163,6 +163,17 @@ it('does not read into a tracked ledger folder', () => {
   expect(notes(root)).toBe(NONE);
 });
 
+it('does not show a ledger when Git tracks its folder under another case', () => {
+  const root = project();
+  const text = '## ADR-012: A sample note\n';
+  mkdirSync(join(root, '.Devflow', 'curation'), { recursive: true });
+  writeFileSync(join(root, '.Devflow', 'curation', 'decisions.md'), text);
+  runGit(root, ['add', '--force', '.Devflow/curation/decisions.md']);
+  // Give the reader the same path on disks that keep the two spellings apart.
+  ledger(root, text);
+  expect(notes(root)).toBe(NONE);
+});
+
 it.each(['link', 'folder link', 'hard link', 'unreadable', 'oversize', 'invalid UTF-8'])('refuses a ledger with %s', kind => {
   const root = project();
   const path = ledger(root, '## ADR-042: A sample note\n');

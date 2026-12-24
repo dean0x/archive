@@ -59,7 +59,8 @@ function checkout(cwd: string, timeoutMs: number): Result<GitCheckout> {
 }
 
 function isTracked(root: string, relPath: string, timeoutMs: number): Result<boolean> {
-  const git = runGit(root, ['--literal-pathspecs', 'ls-files', '-z', '--', relPath], timeoutMs);
+  // The disk can resolve a tracked path under a different spelling.
+  const git = runGit(root, ['ls-files', '-z', '--', `:(icase,literal)${relPath}`], timeoutMs);
   if (!git.ok) return git;
   const stdout = git.value;
   if (stdout.length > 0 && stdout.at(-1) !== 0) return err('IO_ERROR');
