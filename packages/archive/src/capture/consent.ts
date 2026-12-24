@@ -1,9 +1,9 @@
 import { isUtf8 } from 'node:buffer';
-import { link, unlink } from 'node:fs/promises';
+import { linkSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join, normalize } from 'node:path';
-import { NAMES, parseJson, parseSessionId } from '@internal/contract';
-import type { ProjectRef, SessionId } from '@internal/contract';
-import { makePrivateDir, readPrivate, stagingName, writePrivateAsync } from '../fsx.js';
+import { NAMES, err, ok, parseJson, parseSessionId } from '@internal/contract';
+import type { ProjectRef, Result, SessionId } from '@internal/contract';
+import { createPrivateUnsynced, makePrivateDir, readPrivate, stagingName } from '../fsx.js';
 import { archivePath, guardPath, storePath } from '../guards.js';
 import { commonDirOf } from '../project.js';
 
@@ -96,28 +96,40 @@ export function hasConsentMark(p: ProjectRef, sessionId: SessionId, id: string):
   return mark.ok && mark.value.equals(Buffer.from(`${id}\n`));
 }
 
-/**
- * Publish complete bytes without replacing an existing mark. A two-link file cannot pass the read guard. The `fsync`
- * comes after the mark is published, so a stalled one cannot lose the session. A power cut before it can lose the mark.
- */
-export async function writeConsentMark(p: ProjectRef, sessionId: SessionId, id: string): Promise<boolean> {
+/** Publish a complete mark without replacing an existing mark. The worker syncs it. */
+export function writeConsentMark(p: ProjectRef, sessionId: SessionId, id: string): Result<void> {
   const parsed = parseSessionId(sessionId);
-  if (!parsed.ok || typeof id !== 'string' || !ID.test(id) || commonDirOf(p) === null) return false;
+  if (!parsed.ok) return parsed;
+  if (typeof id !== 'string' || !ID.test(id) || commonDirOf(p) === null) return err('BAD_INPUT');
   const target = join(MARKS, parsed.value);
+  const guard = guardPath(p, target, 'write');
+  if (!guard.ok) return guard;
+  if (hasConsentMark(p, parsed.value, id)) return ok(undefined);
+  const made = makePrivateDir(storePath(p, MARKS));
+  if (!made.ok) return made;
   const name = stagingName(parsed.value);
-  if (!name.ok || !guardPath(p, target, 'write').ok || !makePrivateDir(storePath(p, MARKS)).ok) return false;
+  if (!name.ok) return name;
   const staged = join(MARKS, name.value);
-  if (!guardPath(p, staged, 'write').ok) return false;
+  const checked = guardPath(p, staged, 'write');
+  if (!checked.ok) return checked;
   const temp = storePath(p, staged);
-  const written = await writePrivateAsync(temp, `${id}\n`);
-  if (!written.ok) return false;
+  const written = createPrivateUnsynced(temp, `${id}\n`);
+  if (!written.ok) return written;
+  const published = linkMark(p, temp, target);
+  // A mark with two links does not pass the read guard.
+  try { unlinkSync(temp); } catch { return err('IO_ERROR'); }
+  if (!published.ok) return published;
+  return hasConsentMark(p, parsed.value, id) ? ok(undefined) : err('UNTRUSTED_FILE');
+}
+
+function linkMark(p: ProjectRef, temp: string, target: string): Result<void> {
+  const guard = guardPath(p, target, 'write');
+  if (!guard.ok) return guard;
   try {
-    if (guardPath(p, target, 'write').ok) await link(temp, storePath(p, target));
-  } catch {
-    // An earlier start can own the mark. Never replace it.
+    linkSync(temp, storePath(p, target));
+    return ok(undefined);
+  } catch (cause) {
+    if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'EEXIST') return ok(undefined);
+    return err('IO_ERROR');
   }
-  let removed = true;
-  try { await unlink(temp); } catch { removed = false; }
-  await written.value.sync();
-  return removed && hasConsentMark(p, parsed.value, id);
 }

@@ -25,6 +25,7 @@ export interface RetentionOptions {
   /** The clock of the hold deadline. */
   readonly clock?: () => number;
   readonly indexer?: Indexer;
+  readonly isCurrent?: () => boolean;
   /** Called before each step. A test changes the record at `selected`, outside the main lock. */
   readonly onStep?: (step: 'selected') => void;
 }
@@ -124,6 +125,7 @@ function runPass(p: ProjectRef, hold: MaintenanceHold, days: number, options: Re
 
   const lockOptions = options.clock === undefined ? undefined : { clock: options.clock };
   const locked = withLock(p, LOCK_WAIT_MS, MAINTENANCE_HOLD_MS, deadline => {
+    if (options.isCurrent?.() === false) return err('NOT_ACTIVE');
     const done = expireLocked(pass, candidates, deadline);
     if (!done.ok) return done;
     // A pass that did not reach every expired session leaves the day mark, so the next capture goes on.
@@ -135,6 +137,7 @@ function runPass(p: ProjectRef, hold: MaintenanceHold, days: number, options: Re
   if (!locked.ok) return locked;
   // The main lock is free here: a new index generation is built outside it.
   if (locked.value.rebuild) {
+    if (options.isCurrent?.() === false) return err('NOT_ACTIVE');
     const rebuilt = rebuildIndex(p, hold);
     if (!rebuilt.ok) return rebuilt;
   }
@@ -155,5 +158,5 @@ export function expireSessions(p: ProjectRef, options: RetentionOptions = {}): R
   if (!config.ok) return config;
   const days = config.value.retention_days ?? 0;
   if (days === 0) return ok(NONE('disabled'));
-  return runMaintenance(p, hold => runPass(p, hold, days, options));
+  return runMaintenance(p, hold => runPass(p, hold, days, options), options.isCurrent);
 }

@@ -103,7 +103,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
   expect(Reflect.apply(isManagedProject, undefined, [proxy])).toBe(false);
   expect(Reflect.apply(hasConsentMark, undefined, [proxy, sid(1), 'a'.repeat(32)])).toBe(false);
   expect(Reflect.apply(readConsent, undefined, [p, proxy])?.id).toBeNull();
-  expect(await Reflect.apply(writeConsentMark, undefined, [p, proxy, 'a'.repeat(32)])).toBe(false);
+  expect(Reflect.apply(writeConsentMark, undefined, [p, proxy, 'a'.repeat(32)])).toEqual(err('BAD_INPUT'));
   // The one hook handler is the capture handler. Its behavior is in handlers.test.ts.
   expect(handlers).toHaveLength(1);
   // The settings writer and the two loaders take no hostile value of their own: the writer takes a checked project,

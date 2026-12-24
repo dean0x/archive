@@ -40,10 +40,14 @@ function knownLines(bytes: Buffer): boolean {
 }
 
 export function logError(p: ProjectRef, input: unknown): Result<void> {
-  return logHookError(p, input, NAMES.archiveDir);
+  return log(p, input, NAMES.archiveDir, true);
 }
 
 export function logHookError(p: ProjectRef, input: unknown, name: typeof NAMES.archiveDir | typeof NAMES.curationDir): Result<void> {
+  return log(p, input, name, false);
+}
+
+function log(p: ProjectRef, input: unknown, name: string, sync: boolean): Result<void> {
   if (name !== NAMES.archiveDir && name !== NAMES.curationDir) return err('BAD_INPUT');
   const line = encode(input);
   if (!line.ok) return line;
@@ -58,9 +62,10 @@ export function logHookError(p: ProjectRef, input: unknown, name: typeof NAMES.a
   const prior = readPrivate(path, ERROR_LOG_CAP);
   if (!prior.ok) {
     if (prior.error.code === 'INPUT_TOO_LARGE') return ok(undefined);
-    return prior.error.code === 'NOT_FOUND' ? atomicWrite(path, line.value) : prior;
+    return prior.error.code === 'NOT_FOUND' ? atomicWrite(path, line.value, undefined, sync) : prior;
   }
-  if (prior.value.length + line.value.length > ERROR_LOG_CAP) return ok(undefined);
-  if (!knownLines(prior.value)) return err('IO_ERROR');
-  return atomicWrite(path, Buffer.concat([prior.value, line.value]));
+  const excess = prior.value.length + line.value.length - ERROR_LOG_CAP;
+  if (!knownLines(prior.value)) return excess > 0 ? ok(undefined) : err('IO_ERROR');
+  const start = excess > 0 ? prior.value.indexOf(0x0a, excess - 1) + 1 : 0;
+  return atomicWrite(path, Buffer.concat([prior.value.subarray(start), line.value]), undefined, sync);
 }

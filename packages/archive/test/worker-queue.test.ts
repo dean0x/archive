@@ -69,7 +69,7 @@ describe('a file that a power cut left empty or cut off', () => {
       [join(p.root, NAMES.gitDir)]: { state: 'on', id, at: '2000-01-01T00:00:00.000Z' },
     } }), { mode: 0o600 });
     for (const n of [1, 2]) {
-      expect(await writeConsentMark(p, session(n), id)).toBe(true);
+      unwrap(writeConsentMark(p, session(n), id));
       queue(p, 'Stop', sid(n));
     }
     writeFileSync(join(p.root, archivePath(NAMES.marksDir), sid(1)), bytes);

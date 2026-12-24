@@ -12,7 +12,6 @@ import { DEVFLOW_DIR } from '../../../curation/src/core/devflow-config.js';
 import { CONTEXT_FRAME } from '../../../curation/src/core/render.js';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
-import { MAX_HOOK_REPEATS, internalLines, internalLinesIn, runBuiltHookKept } from '../../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../../tests/helpers/capture-batch.js';
 import { installFakeClaude } from '../../../../tests/helpers/fake-claude.js';
 import { SPAWN_KILL_MS, spawnWithStdin } from '../../../../tests/helpers/spawn.js';
@@ -43,11 +42,9 @@ const MANAGED_P95_LIMIT_MS = STRICT ? 150 : HANG_BOUND_MS;
 const IDLE_STEP_MS = 20;
 const IDLE_STEPS = 500;
 const IDLE_LIMIT_MS = IDLE_STEPS * IDLE_STEP_MS;
-// A drain starts at most 1 + MAX_HOOK_REPEATS hooks, then waits for idle.
-const DRAIN_LIMIT_MS = (1 + MAX_HOOK_REPEATS) * SPAWN_KILL_MS + IDLE_LIMIT_MS;
 // Let the child kill report a hang before the test limit. Keep one extra kill interval for setup.
 const NOOP_TEST_TIMEOUT_MS = (WARM_RUNS + 2) * SPAWN_KILL_MS;
-const SPAWN_TEST_TIMEOUT_MS = (WARM_RUNS + 1) * (IDLE_LIMIT_MS + SPAWN_KILL_MS + DRAIN_LIMIT_MS) + IDLE_LIMIT_MS + SPAWN_KILL_MS;
+const SPAWN_TEST_TIMEOUT_MS = (WARM_RUNS + 1) * (IDLE_LIMIT_MS + SPAWN_KILL_MS) + IDLE_LIMIT_MS + SPAWN_KILL_MS;
 
 const roots: string[] = [];
 afterEach(() => {
@@ -73,13 +70,13 @@ const rank = (sorted: readonly number[], fraction: number): number =>
 const ordered = (samples: readonly number[]): number[] => samples.toSorted((left, right) => left - right);
 const p95 = (samples: readonly number[]): number => rank(ordered(samples), 0.95);
 
-function report(path: string, cold: number, warm: readonly number[], limit: number, overruns = 0, p50Limit?: number): void {
+function report(path: string, cold: number, warm: readonly number[], limit: number, p50Limit?: number): void {
   const sorted = ordered(warm);
   const limits = `${p50Limit === undefined ? '' : `p50 limit ${p50Limit} ms, `}p95 limit ${limit} ms`;
   process.stdout.write(
     `Hook latency, ${path} path: cold=${cold.toFixed(1)} ms, ` +
     `p50=${rank(sorted, 0.5).toFixed(1)} ms, p95=${rank(sorted, 0.95).toFixed(1)} ms, max=${(sorted.at(-1) ?? 0).toFixed(1)} ms ` +
-    `(${warm.length} warm runs, ${limits}, ${STRICT ? 'strict' : 'hang bound'}, ${overruns} handler budget overruns), ` +
+    `(${warm.length} warm runs, ${limits}, ${STRICT ? 'strict' : 'hang bound'}), ` +
     `${platform()} ${release()} ${arch()}, node ${process.version}\n`,
   );
 }
@@ -119,25 +116,6 @@ async function waitForIdle(store: string): Promise<string> {
   return idle() ? 'idle' : busyState(store);
 }
 
-/** Run one hook on the spawn path. Gives its time, and true if its handler spent the time budget. */
-function sampledHook(root: string): { readonly elapsed: number; readonly overran: boolean } {
-  const before = internalLines(root);
-  const elapsed = hookRun(root, 'Stop', false);
-  return { elapsed, overran: internalLines(root) > before };
-}
-
-/**
- * A hook whose handler spends its time budget (for example a slow write on a shared CI runner) gets `INTERNAL` and
- * exits (contract 9.1a). It may exit before it spawns the worker, and a cut write leaves only a temp name. Its turn
- * then waits for the next hook. Run that next hook outside the samples until one keeps its budget, and wait for idle.
- */
-async function drainAfterOverrun(project: ProjectRef): Promise<string> {
-  const drain = runBuiltHookKept(project.root, 'Stop', SESSION);
-  expect(drain.run).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
-  expect(drain.overran).toBe(false);
-  return waitForIdle(project.storeDir);
-}
-
 it(`exits the no-op hook path within ${NOOP_P95_LIMIT_MS} ms at p95 over ${WARM_RUNS} warm runs`, () => {
   const root = emptyRoot();
   roots.push(root);
@@ -153,30 +131,21 @@ it(`exits the spawn hook path within ${SPAWN_P95_LIMIT_MS} ms at p95 over ${WARM
   const project = unwrap(checkActiveProject(root));
   const session = writeSession(root, SESSION, turn(root, 1));
   const samples: number[] = [];
-  let overruns = 0;
   // Each run starts when the last worker has gone, and a new turn is waiting in the source file. So each run queues one
   // item and spawns one worker, and that worker stores two new events.
   for (let run = 0; run <= WARM_RUNS; run += 1) {
     expect(await waitForIdle(project.storeDir)).toBe('idle');
     if (run > 0) appendSourceFile(session, jsonl(turn(root, run + 1)));
-    const { elapsed, overran } = sampledHook(root);
-    samples.push(elapsed);
-    if (overran) {
-      overruns += 1;
-      expect(await drainAfterOverrun(project)).toBe('idle');
-      expect(storedEvents(project)).toBe(2 * (run + 1));
-      continue;
-    }
+    samples.push(hookRun(root, 'Stop', false));
     // A hook that took the no-op path leaves nothing. The worker may already have stored its turn when this check runs.
     const left = existsSync(workerPid(project.storeDir)) || queuedItems(project.storeDir) > 0 || storedEvents(project) === 2 * (run + 1);
     expect(left).toBe(true);
   }
-  // The last worker must also finish its item. Every turn is then stored: by the worker of its own run, or after a
-  // handler budget overrun by the worker of a drain hook.
+  // The last worker must finish its item.
   expect(await waitForIdle(project.storeDir)).toBe('idle');
   expect(storedEvents(project)).toBe(2 * (WARM_RUNS + 1));
   const [cold = Number.POSITIVE_INFINITY, ...warm] = samples;
-  report('spawn', cold, warm, SPAWN_P95_LIMIT_MS, overruns);
+  report('spawn', cold, warm, SPAWN_P95_LIMIT_MS);
   expect(p95(warm)).toBeLessThanOrEqual(SPAWN_P95_LIMIT_MS);
 }, SPAWN_TEST_TIMEOUT_MS);
 
@@ -191,13 +160,9 @@ function startOutput(entry: string): string {
   return `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } })}\n`;
 }
 
-/**
- * What a start left out of its output. A hook that spends its budget in a stalled write must still give both parts and
- * logs `INTERNAL`.
- */
-function outputState(stdout: string, overran: boolean, elapsed: number, store: string): string {
+function outputState(stdout: string, elapsed: number, store: string): string {
   return `recall line=${stdout.includes('recall search')} notes=${INDEX_LINES.every(line => stdout.includes(line))} ` +
-    `bytes=${stdout.length} budget spent=${overran} time=${elapsed.toFixed(1)} ms ${busyState(store)}`;
+    `bytes=${stdout.length} time=${elapsed.toFixed(1)} ms ${busyState(store)}`;
 }
 
 function verifyQueuedTurn(store: string, event: HookEvent, sessionId: string, agentId: string | null): void {
@@ -221,7 +186,6 @@ it.each(HOOK_EVENTS)('measures managed %s only when the hook does its work', asy
   const source = event === 'Stop' || event === 'SessionEnd' ? writeSession(root, SESSION, turn(root, 1)) : undefined;
   const samples: number[] = [];
   let endedAt: string | null = null;
-  let overruns = 0;
 
   for (let run = 0; run <= WARM_RUNS; run += 1) {
     if (source === undefined) {
@@ -238,15 +202,12 @@ it.each(HOOK_EVENTS)('measures managed %s only when the hook does its work', asy
       hook_event_name: event, session_id: sessionId, agent_id: agentId,
       source: event === 'SessionStart' ? 'startup' : undefined,
     });
-    const logged = internalLinesIn(errorLogOf(store));
     const start = performance.now();
     const result = spawnWithStdin(process.execPath, [entry, 'hook', event], { input, cwd: root, env });
     const elapsed = performance.now() - start;
-    const overran = internalLinesIn(errorLogOf(store)) > logged;
-    if (overran) overruns += 1;
     expect(result).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
     const stdout = result.kind === 'clean' ? result.stdout : '';
-    expect(stdout === output, `${event} hook output: ${outputState(stdout, overran, elapsed, store)}`).toBe(true);
+    expect(stdout === output, `${event} hook output: ${outputState(stdout, elapsed, store)}`).toBe(true);
     if (source === undefined) {
       verifyQueuedTurn(store, event, sessionId, agentId);
       if (event === 'SessionStart') expect(readFileSync(mark, 'utf8')).toBe(`${consentId}\n`);
@@ -264,7 +225,7 @@ it.each(HOOK_EVENTS)('measures managed %s only when the hook does its work', asy
   }
 
   const [cold = Number.POSITIVE_INFINITY, ...warm] = samples;
-  report(`managed ${event}`, cold, warm, MANAGED_P95_LIMIT_MS, overruns, STRICT ? MANAGED_P50_TARGET_MS : undefined);
+  report(`managed ${event}`, cold, warm, MANAGED_P95_LIMIT_MS, STRICT ? MANAGED_P50_TARGET_MS : undefined);
   if (STRICT) expect.soft(rank(ordered(warm), 0.5), 'p50 latency').toBeLessThanOrEqual(MANAGED_P50_TARGET_MS);
   expect(p95(warm), 'p95 latency').toBeLessThanOrEqual(MANAGED_P95_LIMIT_MS);
 }, (WARM_RUNS + 1) * (SPAWN_KILL_MS + IDLE_LIMIT_MS) + SPAWN_KILL_MS);

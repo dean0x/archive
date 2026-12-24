@@ -38,6 +38,8 @@ import type { Consent } from './consent.js';
 import { locateSession } from './session-source.js';
 import { sourceRoot } from './source-root.js';
 import type { RootCache } from './source-root.js';
+import { hookFileSync } from './sync-hook.js';
+import type { HookPathSync } from './sync-hook.js';
 
 export const MAX_ROUNDS = 20;
 export const TAIL_RECHECKS = 3;
@@ -68,6 +70,7 @@ export interface WorkerOptions extends CaptureOptions {
   readonly catchUpSessions?: number;
   readonly folders?: FolderOptions;
   readonly pid?: PidOptions;
+  readonly syncHookPath?: HookPathSync;
   /** The wall clock of the retention pass, in milliseconds since the epoch. */
   readonly now?: () => number;
   /** Called around the removal of the pid file at the end of a round. A test queues an item here. */
@@ -103,6 +106,7 @@ interface Context {
   readonly root: Result<string>;
   readonly cache: RootCache;
   readonly bound: number;
+  readonly sync: ReturnType<typeof hookFileSync>;
   folders: Result<readonly string[]> | undefined;
   /** Items that failed for a reason that a retry does not change. They stay queued. */
   readonly stuck: Set<string>;
@@ -375,7 +379,7 @@ function settleGroup(context: Context, group: Group, outcome: Outcome): Settled 
   // The scans do not need the session of the item. The first SessionStart of a project may find no transcript yet.
   if (outcome.kind !== 'fatal' && group.items.some(item => item.event === 'SessionStart')) {
     context.catchUpDue = true;
-    context.backfillDue = true;
+    context.backfillDue = context.consent === undefined;
   }
   switch (outcome.kind) {
     case 'done':
@@ -425,6 +429,8 @@ async function drainQueue(context: Context): Promise<Result<void>> {
     if (names.length === 0 && stray.length === 0) return ok(undefined);
     const read = readChunk(context, stray, names);
     if (!read.ok) return read;
+    for (const { name, item } of read.value.entries) context.sync.item(name, item);
+    context.sync.directories();
     const removable = [...read.value.dropped];
     for (const group of groupItems(read.value.entries)) {
       const settled = settleGroup(context, group, await processGroup(context, group));
@@ -458,7 +464,10 @@ function scanContexts(context: Context, tombstoned: ReadonlySet<string>): Result
   const shared = { p: context.p, root: context.root.value, folders: folders.value, cache: context.cache, managed: context.consent !== undefined };
   const capture = (sessionId: SessionId, sources: readonly SessionSource[]) => captureForScan(context, sessionId, sources);
   return ok({
-    catchUp: { ...shared, key: Buffer.from(state.value.hmac_key, 'hex'), capture },
+    catchUp: {
+      ...shared, key: Buffer.from(state.value.hmac_key, 'hex'), capture,
+      eligible: id => tombstoned.has(id) ? ok(false) : eligibleForScan(context, id),
+    },
     backfill: {
       ...shared, tombstoned,
       capture: candidate => locateForScan(context, candidate.sessionId, capture),
@@ -466,15 +475,31 @@ function scanContexts(context: Context, tombstoned: ReadonlySet<string>): Result
   });
 }
 
+function eligibleForScan(context: Context, id: SessionId): Result<boolean> {
+  const blocked = checkSessionConsent(context, id);
+  return blocked?.kind === 'fatal' ? err(blocked.code) : ok(blocked === undefined);
+}
+
 /** A backfill candidate gets the same sources as a queue item: its main file and its subagent files. */
 async function locateForScan(
   context: Context, sessionId: SessionId,
   capture: (id: SessionId, sources: readonly SessionSource[]) => Promise<Result<CaptureVerdict>>,
 ): Promise<Result<CaptureVerdict>> {
+  const managed = context.consent !== undefined;
+  if (managed) {
+    const eligible = eligibleForScan(context, sessionId);
+    if (!eligible.ok) return eligible;
+    if (!eligible.value) return ok('skipped');
+    const header = findHeader(context.p, sessionId);
+    if (header.ok) return ok('skipped');
+    if (header.error.code !== 'NOT_FOUND') return header;
+  }
   const folders = sourceFolders(context);
-  if (!folders.ok || !context.root.ok) return ok('skipped');
-  const located = locateSession(context.p, context.root.value, folders.value, sessionId, context.cache);
-  return located.ok ? capture(sessionId, [located.value.main, ...located.value.subagents]) : ok('skipped');
+  if (!folders.ok) return folders;
+  if (!context.root.ok) return ok('skipped');
+  const located = locateSession(context.p, context.root.value, folders.value, sessionId, context.cache, { requireAll: managed });
+  if (!located.ok) return located.error.code === 'GIT_FAILED' ? located : ok('skipped');
+  return capture(sessionId, [located.value.main, ...located.value.subagents]);
 }
 
 function tombstonedIds(context: Context): Result<ReadonlySet<string>> {
@@ -572,14 +597,26 @@ function readListing(context: Context): Result<QueueListing> {
   return listing.error.code === 'NOT_FOUND' ? ok(emptyListing()) : listing;
 }
 
+function syncBeforeRound(context: Context, listing: QueueListing): void {
+  for (const name of listing.items) {
+    if (context.sync.seen(name)) continue;
+    const item = readQueueItem(context.p, name);
+    if (item.ok) context.sync.item(name, item.value);
+  }
+  context.sync.directories();
+  context.sync.logs();
+}
+
 async function runRound(context: Context): Promise<Result<void>> {
   const { p } = context;
   if (!recheckProject(p).ok) return err('NOT_ACTIVE');
   context.later.clear();
   const listing = readListing(context);
   if (!listing.ok) return listing;
+  syncBeforeRound(context, listing.value);
   if (listing.value.temps.length > 0) {
-    const cleaned = held(context, () => removeStaleTemps(p, listing.value.temps, Date.now()));
+    const cleaned = held(context, () => context.consent?.isCurrent() === false
+      ? err('NOT_ACTIVE') : removeStaleTemps(p, listing.value.temps, Date.now()));
     if (!cleaned.ok) return cleaned;
   }
   const pass = claimPass(context, listing.value);
@@ -613,10 +650,11 @@ function hasMoreWork(context: Context): Result<boolean> {
   return ok(fresh || stray.length > 0 || overflow || (claimed && !context.passStuck) || context.catchUpDue || context.backfillDue);
 }
 
-function repairStart(p: ProjectRef, options: WorkerOptions): Result<void> {
+function repairStart(context: Context): Result<void> {
+  const { p, options, consent } = context;
   let rebuild = false;
   for (let run = 0; run < REPAIR_RUNS; run += 1) {
-    const repaired = repairAtStart(p, options);
+    const repaired = repairAtStart(p, options, consent?.isCurrent);
     if (!repaired.ok) return repaired;
     rebuild = rebuild || repaired.value.rebuild;
     if (repaired.value.complete) break;
@@ -625,12 +663,13 @@ function repairStart(p: ProjectRef, options: WorkerOptions): Result<void> {
     // The lock of repair is free here: a new generation is built outside it, and its run cleans up. A busy
     // maintenance run, or a failure, leaves the old index for the next start. A guard failure of the index never
     // stops capture.
+    if (consent?.isCurrent() === false) return err('NOT_ACTIVE');
     const replaced = replaceIndex(p);
     if (replaced.ok) return ok(undefined);
     if (replaced.error.code === 'NOT_ACTIVE') return replaced;
   }
   // The cleanup waits for nothing. A busy maintenance run, or a failure of one file, leaves it for the next start.
-  const cleaned = cleanStaging(p);
+  const cleaned = cleanStaging(p, consent?.isCurrent);
   if (!cleaned.ok && isFatal(cleaned.error.code)) return cleaned;
   return ok(undefined);
 }
@@ -642,8 +681,10 @@ function repairStart(p: ProjectRef, options: WorkerOptions): Result<void> {
  */
 function expireAfterCapture(context: Context): Result<void> {
   const { p, options } = context;
+  if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
   if (context.tally.done === 0) return ok(undefined);
   const expired = expireSessions(p, {
+    ...(context.consent === undefined ? {} : { isCurrent: context.consent.isCurrent }),
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.clock === undefined ? {} : { clock: options.clock }),
     ...(options.indexer === undefined ? {} : { indexer: options.indexer }),
@@ -656,7 +697,10 @@ function expireAfterCapture(context: Context): Result<void> {
 
 async function work(context: Context): Promise<Result<WorkerReport>> {
   const { p, options } = context;
-  const started = repairStart(p, options);
+  const first = readListing(context);
+  if (first.ok) syncBeforeRound(context, first.value);
+  else context.sync.logs();
+  const started = repairStart(context);
   if (!started.ok) return started;
   const maxRounds = options.maxRounds ?? MAX_ROUNDS;
   let rounds = 0;
@@ -703,7 +747,7 @@ function copyEnv(input: unknown): Result<NodeJS.ProcessEnv> {
 /**
  * The capture worker (contract 9.1b). It finds its project again from `CLAUDE_PROJECT_DIR`, runs all four project
  * checks, and writes nothing if they fail or if the root differs from `ARCHIVE_PROJECT_ROOT`. It checks the writer
- * files before it creates `worker.pid`. Then it repairs, builds a new index generation if repair asks for one, drains
+ * files before it creates `worker.pid`. Then it syncs the hook files, repairs and drains
  * the queue oldest first in rounds (at most 20), and leaves what remains for the next hook. A failure is a result,
  * never a throw.
  */
@@ -734,7 +778,7 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
     p, options, consent, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
     root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
     folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, catchUpAfter: null, backfillDue: false,
-    passStuck: false,
+    passStuck: false, sync: hookFileSync(p, code => logCode(p, code), options.syncHookPath),
     tally,
   };
   try {

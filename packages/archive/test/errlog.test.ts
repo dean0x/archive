@@ -45,6 +45,17 @@ it('keeps prior code lines but does not copy unknown data into a replacement log
   expect(readFileSync(log, 'utf8')).toBe(unexpected);
 });
 
+it('keeps the newest complete lines when the next line would exceed the cap', () => {
+  const root = initializedRoot();
+  const p = unwrap(checkActiveProject(root));
+  const log = join(root, archivePath(NAMES.errorLog));
+  const old = '{"code":"GIT_FAILED"}\n';
+  const next = `${JSON.stringify({ code: 'NOT_ACTIVE', sessionId: PROJECT_ID })}\n`;
+  writeFileSync(log, old.repeat(Math.floor(ERROR_LOG_CAP / old.length)), { mode: 0o600 });
+  expect(logError(p, { code: 'NOT_ACTIVE', sessionId: PROJECT_ID })).toEqual(ok(undefined));
+  expect(readFileSync(log, 'utf8') === old.repeat(Math.floor((ERROR_LOG_CAP - next.length) / old.length)) + next).toBe(true);
+});
+
 it('does not grow a capped log', () => {
   const root = initializedRoot();
   const p = unwrap(checkActiveProject(root));

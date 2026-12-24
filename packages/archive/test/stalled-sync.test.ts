@@ -1,70 +1,61 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import type * as Fs from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { NAMES, ok } from '@internal/contract';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { SESSION } from '../../../tests/helpers/capture-batch.js';
-import { queueNames } from '../../../tests/helpers/worker-fixture.js';
-import { hasConsentMark, writeConsentMark } from '../src/capture/consent.js';
-import { readQueueItem } from '../src/capture/queue.js';
-import { archivePath, storePath } from '../src/guards.js';
-import { createCaptureHandler } from '../src/handlers.js';
+import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
+import { storedEvents } from '../../../tests/helpers/session-capture.js';
+import { inProcessRunner } from '../../../tests/helpers/transcript.js';
+import { errorCodes, queue, queueNames, runWorker, turn, workerEnv, writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { writeConsentMark } from '../src/capture/consent.js';
+import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
+import { readState } from '../src/store/state.js';
 
-// Each asynchronous `fsync` waits here until the test lets it go on.
-const stalled = vi.hoisted(() => [] as (() => void)[]);
-vi.mock('node:fs', async importOriginal => {
-  const actual = await importOriginal<typeof Fs>();
-  const fsync = (fd: number, done: (cause: Error | null) => void): void => { stalled.push(() => actual.fsync(fd, done)); };
-  return { ...actual, fsync, default: { ...actual, fsync } };
-});
-
-const ID = 'a'.repeat(32);
-let p: ProjectRef;
-beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot(true))); });
-afterEach(() => {
-  stalled.length = 0;
-  rmSync(p.root, { recursive: true });
-});
-
-const release = (): void => { for (const go of stalled.splice(0)) go(); };
-
-it('gives the item its name and starts the worker while the fsync of the item still waits', async () => {
-  const folder = mkdtempSync(join(homedir(), 'entry-'));
-  const entry = join(folder, 'bin.js');
-  writeFileSync(entry, '');
-  const seen: string[][] = [];
-  const handle = createCaptureHandler({
-    env: { [NAMES.claudeProjectDirEnv]: p.root }, entry,
-    spawn: () => { seen.push(queueNames(p)); return ok(undefined); },
-  });
-  let answered = false;
-  const pending = Promise.resolve(handle('SessionEnd', { hook_event_name: 'SessionEnd', session_id: SESSION, agent_id: null }, p, 100))
-    .finally(() => { answered = true; });
-  await vi.waitFor(() => expect(stalled).toHaveLength(1));
-
-  const names = queueNames(p);
-  expect(names).toHaveLength(1);
-  expect(unwrap(readQueueItem(p, names[0] ?? ''))).toMatchObject({ event: 'SessionEnd', session_id: SESSION });
-  expect(seen).toEqual([names]);
-  expect(answered).toBe(false);
-
-  release();
-  expect(await pending).toEqual(ok({}));
-});
-
-it('publishes the complete session mark while its fsync still waits', async () => {
-  const pending = writeConsentMark(p, SESSION, ID);
-  await vi.waitFor(() => expect(stalled).toHaveLength(1));
-
-  expect(hasConsentMark(p, SESSION, ID)).toBe(true);
-  const marks = storePath(p, archivePath(NAMES.marksDir));
-  expect(readdirSync(marks)).toEqual([SESSION]);
-  expect(readFileSync(join(marks, SESSION), 'utf8')).toBe(`${ID}\n`);
-
-  release();
-  expect(await pending).toBe(true);
+it('syncs hook files before repair and capture, and syncs new items in a later round', async () => {
+  const p = unwrap(checkActiveProject(initializedRoot(true)));
+  const consent = join(p.root, 'fixture-consent.json');
+  const id = 'a'.repeat(32);
+  writeFileSync(consent, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
+    [join(p.root, NAMES.gitDir)]: { state: 'on', id, at: '2000-01-01T00:00:00.000Z' },
+  } }), { mode: 0o600 });
+  for (const session of [SESSION, OTHER_SESSION]) {
+    writeSession(p.root, session, turn(p.root, 1));
+    unwrap(writeConsentMark(p, session, id));
+  }
+  const log = join(NAMES.dataDir, NAMES.curationDir, NAMES.errorLog);
+  mkdirSync(dirname(join(p.root, log)), { mode: 0o700 });
+  writeFileSync(join(p.root, log), '{"code":"BAD_INPUT"}\n', { mode: 0o600 });
+  queue(p, 'Stop', SESSION);
+  const [first = ''] = queueNames(p);
+  let second = '';
+  const seen: string[] = [];
+  const captures: string[][] = [];
+  const options = {
+    syncHookPath: (project: ProjectRef, path: string) => {
+      if (path === join(archivePath(NAMES.queueDir), first)) expect(readState(project)).toEqual(err('NOT_FOUND'));
+      seen.push(path);
+      return path === join(archivePath(NAMES.marksDir), SESSION) ? err('IO_ERROR') : ok(undefined);
+    },
+    runner: { ...inProcessRunner, redact: (input: string, cap: number) => {
+      captures.push([...seen]);
+      return inProcessRunner.redact(input, cap);
+    } },
+    between: (point: string) => {
+      if (point !== 'before-pid-release' || second !== '') return;
+      queue(p, 'Stop', OTHER_SESSION);
+      [second = ''] = queueNames(p);
+    },
+  };
+  const report = unwrap(await runWorker(p, options, { ...workerEnv(p), [NAMES.consentFileEnv]: consent }));
+  expect(report).toMatchObject({ done: 2, rounds: 2 });
+  expect(captures[0]).toEqual(expect.arrayContaining([
+    join(archivePath(NAMES.queueDir), first), join(archivePath(NAMES.marksDir), SESSION), archivePath(NAMES.queueDir),
+    archivePath(NAMES.marksDir), log,
+  ]));
+  expect(captures.at(-1)).toContain(join(archivePath(NAMES.queueDir), second));
+  expect(seen.filter(path => path === join(archivePath(NAMES.queueDir), first))).toHaveLength(1);
+  expect(errorCodes(p)).toEqual(['IO_ERROR']);
+  expect(storedEvents(p, SESSION)).toHaveLength(2);
 });

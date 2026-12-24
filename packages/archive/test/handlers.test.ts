@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
 import type { AgentId, HookEvent, HookPayload, ProjectRef, SessionId } from '@internal/contract';
+import { enqueue } from '../src/capture/queue.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
@@ -13,7 +14,6 @@ import type { CaptureDependencies } from '../src/handlers.js';
 import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
 import { createWorkerPid } from '../src/capture/pid.js';
-import { enqueue } from '../src/capture/queue.js';
 import type { SpawnWorkerOptions } from '../src/capture/spawn.js';
 
 // The node path and the entry folder hold a space and a single quote, so the tests check the shell quoting of the line.
@@ -79,7 +79,7 @@ describe('the capture handler', () => {
   it('gives the same line when a live worker already runs, and no line when the item write fails', async () => {
     const live = handlerWith({ pidState: () => ok('alive') });
     expect(await live.handle('SessionStart', payload('SessionStart'), p, 100)).toEqual(ok({ additionalContext: expectedLine() }));
-    const failed = handlerWith({ enqueue: () => Promise.resolve(err('IO_ERROR')) });
+    const failed = handlerWith({ enqueue: () => err('IO_ERROR') });
     expect(await failed.handle('SessionStart', payload('SessionStart'), p, 100)).toEqual(err('IO_ERROR'));
   });
 
@@ -171,18 +171,14 @@ describe('the capture handler', () => {
     expect(spawned[0]?.options.env).toBe(env);
   });
 
-  it('answers and starts the worker only after the item write has finished', async () => {
-    let release: () => void = () => undefined;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const { handle, spawned } = handlerWith({ enqueue: async (...args) => { await gate; return enqueue(...args); } });
-    const pending = handle('Stop', payload('Stop'), p, 100);
-    // While the write stalls, the handler has not answered, and it has started no worker.
-    expect(await Promise.race([pending, new Promise(resolve => setTimeout(resolve, 20, 'waiting'))])).toBe('waiting');
-    expect(spawned).toEqual([]);
-    release();
-    expect(await pending).toEqual(ok({}));
-    expect(queued()).toHaveLength(1);
-    expect(spawned).toHaveLength(1);
+  it('starts the worker only after the complete item has its final name', async () => {
+    const { handle } = handlerWith({ spawn: () => {
+      const names = queued();
+      expect(names).toHaveLength(1);
+      expect(item(names[0] ?? '')).toMatchObject({ event: 'Stop' });
+      return ok(undefined);
+    } });
+    expect(await handle('Stop', payload('Stop'), p, 100)).toEqual(ok({}));
   });
 });
 

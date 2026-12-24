@@ -162,7 +162,7 @@ describe('rerun in managed mode', () => {
   });
 
   async function store(id = SESSION, runner = engine, entries = [userEntry(1, `source text for ${id}`, {}, p.root)]) {
-    expect(await writeConsentMark(p, id, consentId)).toBe(true);
+    unwrap(writeConsentMark(p, id, consentId));
     const path = writeSession(p.root, id, [...entries, summaryEntry('untimed')]);
     queue(p, 'Stop', id);
     expect(unwrap(await runWorker(p, { runner }, env()))).toMatchObject({ done: 1, skippedSummaries: 1 });

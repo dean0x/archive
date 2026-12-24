@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { NAMES, ok, parseIndexName, parseSessionId, parseStagingName } from '@internal/contract';
+import { NAMES, err, ok, parseIndexName, parseSessionId, parseStagingName } from '@internal/contract';
 import type { ErrorCode, ProjectRef, Result, SessionHeader, SessionId } from '@internal/contract';
 import { CAPTURE_HOLD_MS } from '../deadline.js';
 import type { Deadline } from '../deadline.js';
@@ -331,9 +331,10 @@ function catchUpIndex(p: ProjectRef, headers: readonly SessionHeader[], deadline
  * tombstoned sessions, give headers to valid lines above `event_count`, raise `published` to the highest header
  * value and catch the index up. Call it again while `complete` is false, up to a fixed number of rounds.
  */
-export function repairAtStart(p: ProjectRef, options: CaptureOptions = {}): Result<RepairResult> {
+export function repairAtStart(p: ProjectRef, options: CaptureOptions = {}, isCurrent?: () => boolean): Result<RepairResult> {
   return withLock(
-    p, options.waitMs ?? LOCK_WAIT_MS, CAPTURE_HOLD_MS, deadline => repairLocked(p, options, deadline), lockOptions(options),
+    p, options.waitMs ?? LOCK_WAIT_MS, CAPTURE_HOLD_MS, deadline =>
+      isCurrent?.() === false ? err('NOT_ACTIVE') : repairLocked(p, options, deadline), lockOptions(options),
   );
 }
 
@@ -368,8 +369,8 @@ export function removeStaleIndexFiles(p: ProjectRef): Result<StagingCleanup> {
  * current generation, and their journals. It runs only while this process holds `maint.db` with zero wait, so no
  * live maintenance run owns a file that it deletes. No pid decides. The journal of the current index stays.
  */
-export function cleanStaging(p: ProjectRef): Result<StagingCleanup> {
-  const run = withMaintLock(p, () => removeStaleIndexFiles(p));
+export function cleanStaging(p: ProjectRef, isCurrent?: () => boolean): Result<StagingCleanup> {
+  const run = withMaintLock(p, () => isCurrent?.() === false ? err('NOT_ACTIVE') : removeStaleIndexFiles(p));
   if (run.ok) return run;
   return run.error.code === 'LOCK_BUSY' ? ok({ removed: 0, untrusted: 0, busy: true }) : run;
 }

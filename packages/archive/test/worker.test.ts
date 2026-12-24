@@ -1,5 +1,5 @@
 import {
-  chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { NAMES, err } from '@internal/contract';
@@ -50,9 +50,9 @@ describe('managed capture', () => {
     return { ...workerEnv(p), [NAMES.consentFileEnv]: path };
   }
 
-  async function marked() {
+  function marked() {
     const env = consent();
-    expect(await writeConsentMark(p, SESSION, markId)).toBe(true);
+    unwrap(writeConsentMark(p, SESSION, markId));
     return env;
   }
 
@@ -69,7 +69,7 @@ describe('managed capture', () => {
   }
 
   it('stores entries at and after the yes even when the mark comes later', async () => {
-    const env = await marked();
+    const env = marked();
     const source = writeSession(p.root, SESSION, [userEntry(1, 'first', { timestamp: yes }, p.root)]);
     expect(await capture(env)).toMatchObject({ done: 1 });
     appendSourceFile(source, jsonl([userEntry(2, 'resumed', { timestamp: '2026-12-14T02:00:01+02:00' }, p.root)]));
@@ -78,13 +78,13 @@ describe('managed capture', () => {
   });
 
   it('refuses a marked copy with entries from before the yes', async () => {
-    const env = await marked();
+    const env = marked();
     writeSession(p.root, SESSION, [userEntry(1, 'copied', { timestamp: old, forkedFrom: { sessionId: sid(1) } }, p.root)]);
     await expectRefused(env);
   });
 
   it('checks the whole transcript before it writes the first batch', async () => {
-    const env = await marked();
+    const env = marked();
     const fresh = Array.from({ length: MAX_BATCH_EVENTS }, (_, i) => userEntry(i + 1, 'fresh', { timestamp: yes }, p.root));
     const stale = userEntry(MAX_BATCH_EVENTS + 1, 'old', { timestamp: old }, p.root);
     writeSession(p.root, SESSION, [...fresh, stale]);
@@ -92,7 +92,7 @@ describe('managed capture', () => {
   });
 
   it('checks the subagent before it writes any part of a new session', async () => {
-    const env = await marked();
+    const env = marked();
     const main = Array.from({ length: MAX_BATCH_EVENTS + 1 }, (_, i) => userEntry(i + 1, 'fresh', { timestamp: yes }, p.root));
     const source = writeSession(p.root, SESSION, main);
     writeSubagent(dirname(source), SESSION, 'agent-fixture.jsonl', [userEntry(3_000, 'old', { timestamp: old }, p.root)]);
@@ -100,7 +100,7 @@ describe('managed capture', () => {
   });
 
   it('writes nothing if the managed session exceeds the subagent limit', async () => {
-    const env = await marked();
+    const env = marked();
     const main = writeSession(p.root, SESSION, turn(p.root, 1));
     for (let i = 0; i < 1_000; i += 1) writeSubagent(dirname(main), SESSION, `agent-${i}.jsonl`, []);
     writeSubagent(dirname(main), SESSION, 'agent-last.jsonl', [userEntry(3, 'old', { timestamp: old }, p.root)]);
@@ -110,7 +110,7 @@ describe('managed capture', () => {
   });
 
   it('keeps the first capture and refuses a later batch with an old entry', async () => {
-    const env = await marked();
+    const env = marked();
     const source = writeSession(p.root, SESSION, turn(p.root, 1));
     expect(await capture(env)).toMatchObject({ done: 1 });
     const before = storedEvents(p, SESSION);
@@ -120,19 +120,19 @@ describe('managed capture', () => {
   });
 
   it.each([undefined, 'bad', '2026-12-14T00:00:02', '2026-12-14T00:00:02Z\n', '2026-12-32T00:00:02Z', '2026-02-30T00:00:02Z'])('refuses stored text with an invalid time: %s', async timestamp => {
-    const env = await marked();
+    const env = marked();
     writeSession(p.root, SESSION, [userEntry(1, 'question', { timestamp }, p.root)]);
     await expectRefused(env);
   });
 
   it('refuses a broken time even on an entry that does not give text', async () => {
-    const env = await marked();
+    const env = marked();
     writeSession(p.root, SESSION, [...turn(p.root, 1), { type: 'file-history-snapshot', timestamp: null }]);
     await expectRefused(env);
   });
 
   it('skips and counts untimed summaries but keeps a timed compact summary', async () => {
-    const env = await marked();
+    const env = marked();
     writeSession(p.root, SESSION, [...turn(p.root, 1), summaryEntry('untimed'),
       userEntry(3, 'compact', { isCompactSummary: true }, p.root), { type: 'file-history-snapshot' }, '{']);
     expect(await capture(env)).toMatchObject({ done: 1, skippedSummaries: 1 });
@@ -140,7 +140,7 @@ describe('managed capture', () => {
   });
 
   it('does not refuse an empty marked source', async () => {
-    const env = await marked();
+    const env = marked();
     writeSession(p.root, SESSION, []);
     expect(await capture(env)).toMatchObject({ refused: 0 });
     expect(findHeader(p, SESSION)).toEqual(err('NOT_FOUND'));
@@ -161,7 +161,7 @@ describe('managed capture', () => {
 
   it('accepts a resumed marked session, including a subagent, only under the same yes', async () => {
     const env = consent();
-    expect(await writeConsentMark(p, SESSION, 'a'.repeat(32))).toBe(true);
+    unwrap(writeConsentMark(p, SESSION, 'a'.repeat(32)));
     const path = writeSession(p.root, SESSION, turn(p.root, 1));
     writeSubagent(dirname(path), SESSION, 'agent-fixture.jsonl', turn(p.root, 2));
     queue(p, 'Stop', SESSION);
@@ -181,8 +181,8 @@ describe('managed capture', () => {
     const env = consent();
     const next = sid(2);
     const nextId = 'b'.repeat(32);
-    expect(await writeConsentMark(p, SESSION, 'a'.repeat(32))).toBe(true);
-    expect(await writeConsentMark(p, next, nextId)).toBe(true);
+    unwrap(writeConsentMark(p, SESSION, 'a'.repeat(32)));
+    unwrap(writeConsentMark(p, next, nextId));
     writeSession(p.root, SESSION, turn(p.root, 1));
     writeSession(p.root, next, turn(p.root, 2));
     queue(p, 'Stop', SESSION);
@@ -202,7 +202,7 @@ describe('managed capture', () => {
   });
 
   it('continues a stored managed session that grows past the subagent limit', async () => {
-    const env = await marked();
+    const env = marked();
     const main = writeSession(p.root, SESSION, turn(p.root, 1));
     expect(await capture(env)).toMatchObject({ done: 1 });
     for (let i = 0; i <= 1_000; i += 1) writeSubagent(dirname(main), SESSION, `agent-${i}.jsonl`, []);
@@ -213,12 +213,12 @@ describe('managed capture', () => {
   });
 
   it('keeps the new item if the old worker cannot read it', async () => {
-    const env = await marked();
+    const env = marked();
     const next = sid(2);
     const nextId = 'b'.repeat(32);
     writeSession(p.root, SESSION, turn(p.root, 1));
     queue(p, 'Stop', SESSION);
-    expect(await writeConsentMark(p, next, nextId)).toBe(true);
+    unwrap(writeConsentMark(p, next, nextId));
     writeSession(p.root, next, turn(p.root, 2));
     const read = vi.spyOn(queueFiles, 'readQueueItem');
     try {
@@ -242,7 +242,7 @@ describe('managed capture', () => {
     const env = consent();
     const next = sid(2);
     for (const [i, id] of [SESSION, next].entries()) {
-      expect(await writeConsentMark(p, id, 'a'.repeat(32))).toBe(true);
+      unwrap(writeConsentMark(p, id, 'a'.repeat(32)));
       writeSession(p.root, id, turn(p.root, i + 1));
       queue(p, 'Stop', id);
     }
@@ -255,7 +255,7 @@ describe('managed capture', () => {
   });
 
   it.each(['NOT_FOUND', 'IO_ERROR'] as const)('keeps the group and writes no log if consent ends before a %s outcome', async code => {
-    const env = await marked();
+    const env = marked();
     writeSession(p.root, SESSION, turn(p.root, 1));
     queue(p, 'Stop', SESSION);
     const names = queueNames(p);
@@ -340,7 +340,7 @@ describe('managed capture', () => {
   });
 
   it('writes no log or state if a scan fails after consent ends', async () => {
-    const env = await marked();
+    const env = marked();
     const path = writeSession(p.root, SESSION, turn(p.root, 1));
     expect(await capture(env)).toMatchObject({ done: 1 });
     appendSourceFile(path, jsonl(turn(p.root, 2)));
@@ -364,7 +364,7 @@ describe('managed capture', () => {
     writeSubagent(dirname(old), SESSION, 'agent-fixture.jsonl', turn(p.root, 3));
     const env = consent();
     const fresh = sid(3);
-    expect(await writeConsentMark(p, fresh, 'a'.repeat(32))).toBe(true);
+    unwrap(writeConsentMark(p, fresh, 'a'.repeat(32)));
     writeSession(p.root, fresh, turn(p.root, 4));
     queue(p, 'SessionStart', fresh);
     queue(p, 'SubagentStop', SESSION, { bound: 1 });
@@ -374,9 +374,127 @@ describe('managed capture', () => {
     expect(queueNames(p)).toEqual([]);
   });
 
+  it('does not repair the store if consent ends at the pid claim', async () => {
+    const env = consent();
+    queue(p, 'Stop', SESSION);
+    const options = { pid: { clock: () => { consent('off'); return Date.now(); } } };
+    expect(await runWorker(p, options, env)).toEqual(err('NOT_ACTIVE'));
+    expect(readState(p)).toEqual(err('NOT_FOUND'));
+    expect(queueNames(p)).toHaveLength(1);
+    expect(existsSync(pidFile())).toBe(false);
+  });
+
+  it('keeps stale queue temp files if consent ends after the queue listing', async () => {
+    const env = consent();
+    queue(p, 'Stop', SESSION);
+    const temp = join(p.root, archivePath(NAMES.queueDir), `${NAMES.queueTempPrefix}fixture`);
+    writeFileSync(temp, '', { mode: 0o600 });
+    utimesSync(temp, 1, 1);
+    const list = queueFiles.listQueue;
+    let listings = 0;
+    const listed = vi.spyOn(queueFiles, 'listQueue').mockImplementation((...args) => {
+      const result = list(...args);
+      listings += 1;
+      if (listings === 2) consent('off');
+      return result;
+    });
+    try {
+      expect(await runWorker(p, {}, env)).toEqual(err('NOT_ACTIVE'));
+      expect(existsSync(temp)).toBe(true);
+      expect(queueNames(p)).toHaveLength(2);
+      expect(existsSync(pidFile())).toBe(false);
+    } finally {
+      listed.mockRestore();
+    }
+  });
+
+  it('does not expire a stored session if consent ends after the queue outcome', async () => {
+    writeFileSync(join(p.root, archivePath(NAMES.config)), '{"retention_days":30}', { mode: 0o600 });
+    captureIndexed(p, sid(9), [{ text: 'old turn', ts: '2026-01-01T00:00:00Z' }]);
+    const env = marked();
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'Stop', SESSION);
+    const remove = queueFiles.removeQueueEntries;
+    const removed = vi.spyOn(queueFiles, 'removeQueueEntries').mockImplementationOnce((...args) => {
+      const result = remove(...args);
+      consent('off');
+      return result;
+    });
+    try {
+      expect(await runWorker(p, { now: () => Date.UTC(2026, 11, 15) }, env)).toEqual(err('NOT_ACTIVE'));
+      expect(unwrap(readTombstones(p))).toEqual([]);
+      expect(existsSync(pidFile())).toBe(false);
+    } finally {
+      removed.mockRestore();
+    }
+  });
+
+  it('leaves stale index files alone when consent ends inside the retention pass', async () => {
+    writeFileSync(join(p.root, archivePath(NAMES.config)), '{"retention_days":30}', { mode: 0o600 });
+    const env = marked();
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'Stop', SESSION);
+    const stale = join(p.root, archivePath(`${NAMES.indexPrefix}9${NAMES.databaseSuffix}`));
+    const now = () => {
+      writeFileSync(stale, '', { mode: 0o600 });
+      consent('off');
+      return Date.UTC(2026, 11, 15);
+    };
+    expect(await runWorker(p, { now }, env)).toEqual(err('NOT_ACTIVE'));
+    expect(existsSync(stale)).toBe(true);
+    expect(existsSync(pidFile())).toBe(false);
+  });
+
+  it('stores only current marked sessions that lost their items at a full queue, one page per run', async () => {
+    const env = consent();
+    const ids = [sid(1), sid(2), sid(3), sid(4), sid(5)];
+    for (const [i, id] of ids.entries()) {
+      writeSession(p.root, id, turn(p.root, i + 1));
+      if (i < 4) unwrap(writeConsentMark(p, id, i === 2 ? 'b'.repeat(32) : markId));
+    }
+    unwrap(appendFixtureTombstone(p, { n: 1, session_id: sid(4), deleted_at: yes, reason: 'forget' }));
+    queue(p, 'Stop', SESSION);
+    expect(queue(p, 'SessionStart', sid(1), { bound: 1 })).toBe('overflow');
+    const options = { maxRounds: 1, backfillLimits: { files: 1, bytes: 1_024 } };
+    const locate = vi.spyOn(sessionSource, 'locateSession');
+    try {
+      expect((await runWorker(p, options, env)).ok).toBe(true);
+      expect(unwrap(readState(p)).overflow?.backfill[NAMES.marksDir]).toMatchObject({ complete: false });
+      expect(locate.mock.calls).toHaveLength(1);
+      expect(await runWorker(p, options, consent('off'))).toEqual(err('NOT_ACTIVE'));
+      expect(locate.mock.calls).toHaveLength(1);
+      const resumed = consent();
+      for (let page = 0; page < 3; page += 1) unwrap(await runWorker(p, options, resumed));
+      expect(locate.mock.calls.map(call => call[3]).toSorted()).toEqual([sid(1), sid(2)]);
+      expect(ids.map(id => findHeader(p, id).ok)).toEqual([true, true, false, false, false]);
+      expect(unwrap(readState(p)).overflow).toBeNull();
+    } finally {
+      locate.mockRestore();
+    }
+  });
+
+  it('keeps the managed mark cursor before a session when Git gives no answer', async () => {
+    const env = marked();
+    writeSession(p.root, SESSION, turn(p.root, 1));
+    queue(p, 'Stop', sid(1));
+    unwrap(queueFiles.raiseOverflow(p));
+    const locate = vi.spyOn(sessionSource, 'locateSession').mockReturnValueOnce(err('GIT_FAILED'));
+    try {
+      expect((await runWorker(p, {}, env)).ok).toBe(true);
+      expect(errorCodes(p)).toEqual(['GIT_FAILED']);
+      expect(locate.mock.calls[0]?.[5]).toEqual({ requireAll: true });
+      expect(findHeader(p, SESSION)).toEqual(err('NOT_FOUND'));
+      expect(unwrap(readState(p)).overflow?.backfill).toEqual({});
+      expect((await runWorker(p, {}, env)).ok).toBe(true);
+      expect(findHeader(p, SESSION).ok).toBe(true);
+    } finally {
+      locate.mockRestore();
+    }
+  });
+
   it('stops an overflow scan without advancing its position when consent changes', async () => {
     const env = consent();
-    expect(await writeConsentMark(p, SESSION, 'a'.repeat(32))).toBe(true);
+    unwrap(writeConsentMark(p, SESSION, 'a'.repeat(32)));
     const source = writeSession(p.root, SESSION, turn(p.root, 1));
     queue(p, 'Stop', SESSION);
     expect(unwrap(await runWorker(p, {}, env)).done).toBe(1);
@@ -393,7 +511,7 @@ describe('managed capture', () => {
   });
 
   it('resumes an overflow scan after the consent file was unreadable between batches', async () => {
-    const env = await marked();
+    const env = marked();
     const source = writeSession(p.root, SESSION, turn(p.root, 1));
     expect(await capture(env)).toMatchObject({ done: 1 });
     const more = Array.from({ length: MAX_BATCH_EVENTS + 1 }, (_, i) => userEntry(i + 3, 'text', { timestamp: yes }, p.root));
@@ -412,7 +530,7 @@ describe('managed capture', () => {
 
   it('keeps the item when consent changes immediately before the first write', async () => {
     const env = consent();
-    expect(await writeConsentMark(p, SESSION, 'a'.repeat(32))).toBe(true);
+    unwrap(writeConsentMark(p, SESSION, 'a'.repeat(32)));
     writeSession(p.root, SESSION, turn(p.root, 1));
     queue(p, 'Stop', SESSION);
     const result = await runWorker(p, { onStep: step => {

@@ -1,36 +1,41 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOOK_EVENTS, NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
 import { expect, it } from 'vitest';
-import { initializedRoot, PROJECT_ID, unwrap } from '../../../tests/helpers/archive-project.js';
-import { slowFsyncSync, stallFsync } from '../../../tests/helpers/built-bin.js';
+import { initializedRoot, OTHER_ID, PROJECT_ID, unwrap } from '../../../tests/helpers/archive-project.js';
+import { reportSync } from '../../../tests/helpers/built-bin.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
+import { runGit } from '../../../tests/helpers/git.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { HINT_FILE, INDEX_FILE, encodeHint } from '../../curation/src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../../curation/src/core/render.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const clean = { kind: 'clean', status: 0, stdout: '', stderr: '' };
+const syncReport = ['--import', reportSync];
 
 useFakeClaude();
 
-function setup(managed: boolean) {
+function setup(managed: boolean, commonStore = false) {
   const root = initializedRoot(true);
-  const store = join(root, NAMES.dataDir);
+  const legacy = join(root, NAMES.dataDir);
+  const store = commonStore ? join(root, NAMES.gitDir, NAMES.gitStoreDir) : legacy;
+  if (commonStore) renameSync(legacy, store);
   const archive = join(store, NAMES.archiveDir);
   const marker = join(store, NAMES.project);
   const path = join(root, 'fixture-consent.json');
-  writeFileSync(path, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
-    [join(root, NAMES.gitDir)]: { state: 'on', id: 'a'.repeat(32), at: '2000-01-01T00:00:00.000Z' },
+  const consent = (state: 'on' | 'off') => writeFileSync(path, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
+    [join(root, NAMES.gitDir)]: { state, id: 'a'.repeat(32), at: '2000-01-01T00:00:00.000Z' },
   } }), { mode: 0o600 });
+  consent('on');
   const env = { ...process.env, [NAMES.claudeProjectDirEnv]: root, [NAMES.consentFileEnv]: managed ? path : undefined };
-  return { store, archive, marker, env };
+  return { root, store, archive, marker, env, consent };
 }
 
-function hook(event: HookEvent, env: NodeJS.ProcessEnv, source?: string, nodeArgs: readonly string[] = []) {
-  const input = JSON.stringify({ hook_event_name: event, session_id: PROJECT_ID, source });
+function hook(event: HookEvent, env: NodeJS.ProcessEnv, source?: string, nodeArgs: readonly string[] = [], sessionId = PROJECT_ID) {
+  const input = JSON.stringify({ hook_event_name: event, session_id: sessionId, source, agent_id: event === 'SubagentStop' ? 'a1' : null });
   return spawnWithStdin(process.execPath, ['--no-experimental-sqlite', ...nodeArgs, bin, 'hook', event], { input, env });
 }
 
@@ -90,24 +95,67 @@ function setupWithNote() {
   return { ...project, curation };
 }
 
-it.each([
-  ['the log is fast', [stallFsync]],
-  ['each log line is slow too', [stallFsync, slowFsyncSync]],
-])('gives a new session its text, its mark and its queue item when no fsync of the hook ends and %s', (_log, preloads) => {
-  const { archive, env, curation } = setupWithNote();
-  // The live pid and the fresh hint keep both workers out of this test.
-  const pid = JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() });
-  writeFileSync(join(archive, NAMES.workerPid), pid, { mode: 0o600 });
-  writeFileSync(join(curation, HINT_FILE), unwrap(encodeHint({ startedMs: Date.now(), cursor: 0 })), { mode: 0o600 });
+function keepQueue(archive: string): void {
+  writeFileSync(join(archive, NAMES.workerPid), JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }), { mode: 0o600 });
+}
 
-  const start = hook('SessionStart', env, 'startup', preloads.flatMap(url => ['--import', url]));
+it('writes a mark and queues all six managed hook events without a disk sync', () => {
+  const { archive, env, curation } = setupWithNote();
+  keepQueue(archive);
+  writeFileSync(join(curation, HINT_FILE), unwrap(encodeHint({ startedMs: Date.now(), cursor: 0 })), { mode: 0o600 });
+  const start = hook('SessionStart', env, 'startup', syncReport);
   expect(start).toMatchObject({ ...clean, stdout: expect.stringContaining('recall search') });
   expect(start).toMatchObject({ stdout: expect.stringContaining('Keep the notes in view.') });
   expect(readFileSync(join(archive, NAMES.marksDir, PROJECT_ID), 'utf8')).toBe(`${'a'.repeat(32)}\n`);
-  expect(readdirSync(join(archive, NAMES.queueDir))).toEqual([expect.stringMatching(/^\d+-.*\.json$/u)]);
-  // The mark and the item each spent one budget, so this run really had the stall.
-  const line = `${JSON.stringify({ code: 'INTERNAL', sessionId: PROJECT_ID })}\n`;
-  expect(readFileSync(join(archive, NAMES.errorLog), 'utf8')).toBe(line.repeat(2));
+  for (const event of HOOK_EVENTS) if (event !== 'SessionStart') expect(hook(event, env, undefined, syncReport)).toMatchObject(clean);
+  expect(readdirSync(join(archive, NAMES.queueDir))).toHaveLength(HOOK_EVENTS.length);
+  expect(existsSync(join(archive, NAMES.errorLog))).toBe(false);
+});
+
+it('raises a full queue flag without a disk sync', () => {
+  const { archive, env } = setup(true);
+  keepQueue(archive);
+  const queue = join(archive, NAMES.queueDir);
+  mkdirSync(queue, { mode: 0o700 });
+  for (let i = 0; i < 5_000; i += 1) writeFileSync(join(queue, `${String(i).padStart(16, '0')}-fixture12345.json`), '', { mode: 0o600 });
+  expect(hook('SessionStart', env, 'startup', syncReport)).toMatchObject({ ...clean, stdout: expect.stringContaining('recall search') });
+  expect(existsSync(join(queue, NAMES.queueOverflow))).toBe(true);
+  expect(readdirSync(queue)).toHaveLength(5_001);
+});
+
+it.each(['untrusted folder', 'failed write'])('prints and logs one code when a mark has a failure: %s', kind => {
+  const { archive, env } = setup(true);
+  if (kind === 'untrusted folder') {
+    const marks = join(archive, NAMES.marksDir);
+    mkdirSync(marks);
+    chmodSync(marks, 0o755);
+  }
+  const faulty = { ...env, FIXTURE_FAIL_MARK_WRITE: kind === 'failed write' ? '1' : undefined };
+  expect(hook('SessionStart', faulty, 'startup', syncReport)).toMatchObject({ ...clean, stdout: expect.stringContaining('recall search') });
+  expect(existsSync(join(archive, NAMES.queueDir))).toBe(false);
+  const code = kind === 'failed write' ? 'IO_ERROR' : 'UNTRUSTED_FILE';
+  const log = join(archive, NAMES.errorLog);
+  expect(existsSync(log)).toBe(true);
+  expect(readFileSync(log, 'utf8')).toBe(`${JSON.stringify({ code, sessionId: PROJECT_ID })}\n`);
+});
+
+it('queues in the common store from a linked worktree and does nothing after off', () => {
+  const { root, archive, env, consent } = setup(true, true);
+  runGit(root, ['commit', '--allow-empty', '-m', 'fixture']);
+  const linked = join(root, 'linked');
+  runGit(root, ['worktree', 'add', '--detach', linked]);
+  const worktree = { ...env, [NAMES.claudeProjectDirEnv]: linked };
+  keepQueue(archive);
+  expect(hook('SessionStart', worktree, 'startup')).toMatchObject({ ...clean, stdout: expect.stringContaining('recall search') });
+  expect(hook('Stop', worktree)).toMatchObject(clean);
+  const queue = join(archive, NAMES.queueDir);
+  const items = readdirSync(queue).sort();
+  expect(items).toHaveLength(2);
+  consent('off');
+  expect(hook('Stop', worktree)).toMatchObject(clean);
+  expect(hook('SessionStart', worktree, 'startup', [], OTHER_ID)).toMatchObject(clean);
+  expect(readdirSync(queue).sort()).toEqual(items);
+  expect(readdirSync(join(archive, NAMES.marksDir))).toEqual([PROJECT_ID]);
 });
 
 it('loads curation notes without a mark and does not queue or start either worker', () => {

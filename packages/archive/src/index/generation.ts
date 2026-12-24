@@ -61,9 +61,11 @@ function afterCleanup<T>(result: Result<T>, cleaned: Result<StagingCleanup>): Re
  * of staging files, old generations and their journals. The result is ok only after the cleanup, and only if no stale
  * index file stays.
  */
-export function runMaintenance<T>(p: ProjectRef, run: (hold: MaintenanceHold) => Result<T>): Result<T> {
+export function runMaintenance<T>(p: ProjectRef, run: (hold: MaintenanceHold) => Result<T>, isCurrent?: () => boolean): Result<T> {
   return withMaintenance(p, hold => {
+    if (isCurrent?.() === false) return err('NOT_ACTIVE');
     const result = run(hold);
+    if (isCurrent?.() === false) return err('NOT_ACTIVE');
     return afterCleanup(result, removeStaleIndexFiles(p));
   });
 }

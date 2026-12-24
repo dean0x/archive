@@ -1,6 +1,6 @@
 import { chmodSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { NAMES } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -113,18 +113,18 @@ it.each(['mode', 'hard link', 'symbolic link', 'directory'])('refuses a consent 
   expect(readConsent(p, path)?.id).toBeNull();
 });
 
-it('writes a complete private mark and never replaces it', async () => {
-  expect(await writeConsentMark(p, SESSION, FIRST)).toBe(true);
+it('writes a complete private mark and never replaces it', () => {
+  expect(writeConsentMark(p, SESSION, FIRST)).toEqual(ok(undefined));
   const mark = storePath(p, join(archivePath(NAMES.marksDir), SESSION));
   const before = statSync(mark);
-  expect(await writeConsentMark(p, SESSION, NEXT)).toBe(false);
+  expect(writeConsentMark(p, SESSION, NEXT)).toEqual(err('UNTRUSTED_FILE'));
   expect(readFileSync(mark, 'utf8')).toBe(`${FIRST}\n`);
   expect(statSync(mark)).toMatchObject({ ino: before.ino, nlink: 1 });
   expect(before.mode & 0o777).toBe(0o600);
 });
 
-it('does not read an incomplete or linked mark as valid', async () => {
-  expect(await writeConsentMark(p, SESSION, FIRST)).toBe(true);
+it('does not read an incomplete or linked mark as valid', () => {
+  expect(writeConsentMark(p, SESSION, FIRST)).toEqual(ok(undefined));
   const mark = storePath(p, join(archivePath(NAMES.marksDir), SESSION));
   linkSync(mark, join(p.root, 'fixture-other'));
   expect(hasConsentMark(p, SESSION, FIRST)).toBe(false);

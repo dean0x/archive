@@ -43,6 +43,8 @@ export interface CatchUpContext {
   readonly key: Buffer;
   readonly cache?: RootCache;
   readonly managed?: boolean;
+  /** Check a known session before any source read. */
+  readonly eligible?: (id: SessionId) => Result<boolean>;
   /** Capture the listed sources of one session. */
   readonly capture: (id: SessionId, sources: readonly SessionSource[]) => Promise<Result<CaptureVerdict>>;
 }
@@ -105,6 +107,9 @@ export async function runCatchUp(
   for (const known of pending.slice(0, limit)) {
     examined += 1;
     last = known.id;
+    const eligible = context.eligible?.(known.id);
+    if (eligible?.ok === false) return eligible;
+    if (eligible?.value === false) continue;
     const located = locateSession(context.p, context.root, context.folders, known.id, context.cache);
     if (!located.ok) continue;
     const sources = sourcesToRead(context, located.value, known.id, known);

@@ -1,7 +1,8 @@
 import { join } from 'node:path';
 import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { BackfillFolderProgress, BackfillProgress, ProjectRef, Result, SessionId } from '@internal/contract';
-import { listSourceDir, statPath } from '../fsx.js';
+import { listPrivateDir, listSourceDir, statPath } from '../fsx.js';
+import { archivePath, guardPath, storePath } from '../guards.js';
 import { gitWorktrees } from '../git.js';
 import { recheckProject } from '../project.js';
 import { belongsToProject, encodeFolderName } from './source-root.js';
@@ -86,16 +87,23 @@ interface Listing {
   readonly skipped: number;
 }
 
-/** The main transcripts of one folder. A link or another type that has a session name is counted and left out. */
-function listFolder(root: string, folder: string): Result<Listing> {
-  const folderPath = join(root, folder);
-  const names = listSourceDir(folderPath, MAX_FOLDER_ENTRIES);
+/** List the transcripts of one source folder or the marks of a managed store. */
+function listFolder(context: BackfillContext, folder: string): Result<Listing> {
+  const managed = context.managed === true;
+  const relative = archivePath(NAMES.marksDir);
+  if (managed) {
+    const guard = guardPath(context.p, relative, 'read');
+    if (!guard.ok) return guard;
+  }
+  const { root: sourceRoot } = context;
+  const folderPath = managed ? storePath(context.p, relative) : join(sourceRoot, folder);
+  const names = (managed ? listPrivateDir : listSourceDir)(folderPath, MAX_FOLDER_ENTRIES);
   if (!names.ok) return names;
   const candidates: Candidate[] = [];
   let skipped = 0;
   for (const name of names.value) {
-    if (!name.endsWith(NAMES.jsonlSuffix)) continue;
-    const id = parseSessionId(name.slice(0, -NAMES.jsonlSuffix.length));
+    if (!managed && !name.endsWith(NAMES.jsonlSuffix)) continue;
+    const id = parseSessionId(managed ? name : name.slice(0, -NAMES.jsonlSuffix.length));
     if (!id.ok) continue;
     const path = join(folderPath, name);
     const stat = statPath(path);
@@ -118,12 +126,14 @@ function isAfter(candidate: Candidate, after: BackfillFolderProgress['after']): 
 /**
  * One bounded run of the backfill scan. It goes through the folders in order, oldest file first, and stops at the file
  * or byte bound. It returns the new progress per folder. The caller stores the progress after the run, so a restart
- * goes on from there. A file is taken only if it is a regular file whose first entry `cwd` resolves to this project.
+ * goes on from there. Managed mode takes candidates from the marks folder. Stand-alone mode takes only transcripts of this project.
  */
 export async function runBackfill(
   context: BackfillContext, start: BackfillProgress, limits: BackfillLimits = BACKFILL_LIMITS,
 ): Promise<Result<BackfillStep>> {
-  if (context.managed === true) return ok({ progress: start, complete: true, counts: { captured: 0, skipped: 0, tombstoned: 0 } });
+  const managed = context.managed === true;
+  // Encoded source folders start with a hyphen. This cursor has its own name.
+  const folders = managed ? [NAMES.marksDir] : context.folders;
   if (!Number.isSafeInteger(limits.files) || limits.files < 1 || !Number.isSafeInteger(limits.bytes) || limits.bytes < 1) {
     return err('BAD_INPUT');
   }
@@ -136,9 +146,9 @@ export async function runBackfill(
   let tombstoned = 0;
   const counts = (): BackfillCounts => ({ captured, skipped, tombstoned });
 
-  for (const folder of context.folders) {
+  for (const folder of folders) {
     if (progress[folder]?.complete === true) continue;
-    const listing = listFolder(context.root, folder);
+    const listing = listFolder(context, folder);
     if (!listing.ok) {
       // A folder that is absent has nothing to scan. A link or a foreign owner is counted and left alone.
       if (listing.error.code === 'NOT_FOUND' || listing.error.code === 'UNTRUSTED_FILE') {
@@ -161,7 +171,7 @@ export async function runBackfill(
       if (context.tombstoned.has(candidate.sessionId)) {
         tombstoned += 1;
       } else {
-        const owned = belongsToProject(context.p, candidate.path, cache);
+        const owned = managed ? ok(true) : belongsToProject(context.p, candidate.path, cache);
         // A skipped file is never read again, so a file with no answer from Git stops the run before it.
         if (!owned.ok && owned.error.code === 'GIT_FAILED') return owned;
         if (!owned.ok || !owned.value) {
@@ -169,10 +179,7 @@ export async function runBackfill(
         } else {
           bytes += candidate.size;
           const verdict = await context.capture(candidate);
-          if (!verdict.ok) {
-            progress[folder] = { after, complete: false };
-            return err(verdict.error.code);
-          }
+          if (!verdict.ok) return verdict;
           if (verdict.value === 'captured') captured += 1;
           else skipped += 1;
         }
@@ -182,5 +189,5 @@ export async function runBackfill(
     progress[folder] = { after, complete: exhausted };
     if (!exhausted) return ok({ progress, complete: false, counts: counts() });
   }
-  return ok({ progress, complete: context.folders.every(folder => progress[folder]?.complete === true), counts: counts() });
+  return ok({ progress, complete: folders.every(folder => progress[folder]?.complete === true), counts: counts() });
 }
