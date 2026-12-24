@@ -75,7 +75,7 @@ describe('the loader through the curation handler', () => {
   });
 
   describe('session-start notes', () => {
-    function ledgerOnly(name = "archive's entry.js"): { rig: Rig; entry: string; ledger: string } {
+    function ledgerOnly(name = "archive's notes' entry.js"): { rig: Rig; entry: string; ledger: string } {
       const entry = join(emptyRoot(false), name);
       writeFileSync(entry, '');
       const rig = makeRig({ entry });
@@ -90,7 +90,7 @@ describe('the loader through the curation handler', () => {
       const { rig, entry, ledger } = ledgerOnly();
       const opens: unknown[] = [];
       hookFs('openSync', args => { if (args[0] === ledger) opens.push(args[0]); });
-      const command = `To search notes, run: '${process.execPath}' '${entry.replace("'", "'\\''")}' notes`;
+      const command = `To search notes, run: '${process.execPath}' '${entry.replaceAll("'", "'\\''")}' notes`;
 
       expect(rig.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: `${CONTEXT_FRAME}${DELEGATION}\n${command}` }));
       expect(opens).toEqual([]);

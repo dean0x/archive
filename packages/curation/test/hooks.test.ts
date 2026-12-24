@@ -573,19 +573,23 @@ describe('what a hook gives back', () => {
 
 describe('the deadline of one hook', () => {
   /** An archive whose calls take time on the monotonic clock of the rig. */
-  function slow(rig: () => Rig, costs: Partial<Record<keyof HookArchive, number>>): HookArchive {
+  function slow(rig: () => Rig, costs: Partial<Record<keyof HookArchive, number>>, paths?: string[]): HookArchive {
     const spend = (name: keyof HookArchive): void => { rig().time.monoMs += costs[name] ?? 0; };
     return {
       currentCursor: p => { spend('currentCursor'); return hookArchive.currentCursor(p); },
-      guardPath: (p, rel, mode) => { spend('guardPath'); return hookArchive.guardPath(p, rel, mode); },
+      guardPath: (p, rel, mode) => {
+        paths?.push(rel);
+        spend('guardPath');
+        return hookArchive.guardPath(p, rel, mode);
+      },
       readAnchorSibling: (p, name) => { spend('readAnchorSibling'); return hookArchive.readAnchorSibling(p, name); },
     };
   }
 
-  function timed(costs: Partial<Record<keyof HookArchive, number>>): Rig {
+  function timed(costs: Partial<Record<keyof HookArchive, number>>, paths?: string[]): Rig {
     const holder: { rig?: Rig } = {};
     const project = createTestProject();
-    const rig = makeRig({ project, archive: slow(() => holder.rig as Rig, costs) });
+    const rig = makeRig({ project, archive: slow(() => holder.rig as Rig, costs, paths) });
     holder.rig = rig;
     writeIndex(project);
     setPublished(project, 9);
@@ -609,8 +613,10 @@ describe('the deadline of one hook', () => {
     expect(inTime.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
     expect(inTime.launches).toHaveLength(1);
 
-    const late = timed({ readAnchorSibling: CURATION_HOOK_BUDGET_MS });
+    const paths: string[] = [];
+    const late = timed({ readAnchorSibling: CURATION_HOOK_BUDGET_MS }, paths);
     expect(late.call('SessionStart', { source: 'startup' })).toEqual(ok({ additionalContext: LOADED_TEXT }));
+    expect(paths.filter(path => path.endsWith(HINT_FILE) || path.endsWith(MARKER_FILE))).toEqual([]);
     expect(late.launches).toEqual([]);
     expect(existsSync(hintPath(late))).toBe(false);
   });
