@@ -21,7 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A curation worker from 0.1.1 that runs at the switch to managed mode can finish its last run (at most 300 seconds) with lessons from sessions it read before.
 - In managed mode, `redact --rerun` reads source transcripts only with current consent. The command reports when it uses only stored text.
 - At session start, the archive asks the model to pass relevant notes to agents. It also shows the search command when it fits.
-- Old devflow curation keeps its setting if `notes` cannot read the old ledger. `uninstall` names any setting it cannot restore. An old ledger that Git tracks stays readable in Git, and `notes` does not show it.
+- Old devflow curation keeps its setting if `notes` cannot read the old ledger. `uninstall` names any setting it cannot restore. `notes` omits tracked ledgers in any letter case and old entries with private text.
 
 ### Fixed
 

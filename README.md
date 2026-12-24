@@ -80,7 +80,7 @@ Run `archive notes` from the project folder or one of its subfolders. It opens n
 
 When a session starts with active notes or an old ledger, the archive asks the model to pass applicable notes to agents. It also shows the search command when it fits.
 
-Known limit: an old ledger that Git tracks stays readable in Git, and `notes` does not show it.
+An old ledger that Git tracks stays readable in Git. `notes` skips it even if the letter case differs. Old entries with private text or more than 64 KiB do not appear.
 
 In a Git project, `init` also installs curation. It needs a trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project. If `init` finds no file, it stops with `NOT_FOUND`. Install `claude`, then run `init` again. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again.
 

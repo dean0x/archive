@@ -546,7 +546,8 @@ The probe measured the same command form for `claude -p "/compact"`. The parser 
 ### 9.9 Notes
 
 - `archive notes` reads the old devflow ledger and active notes. It opens no database, takes no lock and writes no file.
-- The reader tries the main checkout first. It checks the current linked checkout only if the main checkout has no ledger. It skips a ledger that Git tracks: that ledger stays readable in Git, and `notes` does not show it. A file over 1 MiB or a check that fails gives a read error. The reader uses level-two entry headings and does not change the old files.
+- The reader tries the main checkout first. It checks the current linked checkout only if the main checkout has no ledger. It skips a ledger that Git tracks, even if the letter case differs. That ledger stays readable in Git. A file over 1 MiB or a file check that fails gives a read error. The reader uses level-two entry headings and does not change the old files.
+- Old entries with private text or more than 64 KiB do not appear. If the entry check is unavailable, the command shows only active notes.
 - The list shows id, title and scope, in at most 8,000 characters. Search ranks hits by the number of distinct terms, then by matches in titles or ids, then scopes. `--full` shows up to eight entries and names omitted ids. Its output uses at most 24,000 characters. Both forms start with the data frame and remove control characters.
 - With no hits, the command shows `(none)` and exits 0. On a read error, it shows `(none: the notes could not be read - run archive doctor)` and exits 0. In managed mode, it shows no entries without a current project consent id.
 - `curation/index.json` in the selected store uses version 2 and has a 192 KiB limit. It keeps the full text and id of each item in the short context. Version 1 supplies short context only. `init` and the worker update an absent or version 1 index if active items exist.

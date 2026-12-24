@@ -1,12 +1,16 @@
 import { chmodSync, linkSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { NAMES } from '@internal/contract';
-import { afterEach, expect, it } from 'vitest';
+import * as archive from '@internal/archive';
+import { NAMES, err } from '@internal/contract';
+import { afterEach, expect, it, vi } from 'vitest';
 import { emptyRoot, initializedRoot, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
+import { runNotes } from '../src/shell/notes.js';
+
+vi.mock('@internal/archive', { spy: true });
 
 const bin = fileURLToPath(new URL('../../cli/dist/bin.js', import.meta.url));
 const NONE = '(none)';
@@ -172,6 +176,35 @@ it('does not show a ledger when Git tracks its folder under another case', () =>
   // Give the reader the same path on disks that keep the two spellings apart.
   ledger(root, text);
   expect(notes(root)).toBe(NONE);
+});
+
+it('leaves out old entries that the scan cannot clear', () => {
+  const root = project();
+  const fixture = ['SERVICE_', 'TOKEN=', 'abc123', 'def456'].join('');
+  ledger(root, [
+    '## ADR-042: A clean note',
+    '## ADR-043: A private note', fixture,
+    '## ADR-044: A long note', 'x'.repeat(64 * 1024),
+  ].join('\n'));
+  renderIndex(root);
+  const list = notes(root);
+  expect(list).toContain('ADR-042');
+  expect(list).toContain(NOTE_ID);
+  expect.soft(list).not.toContain('ADR-043');
+  expect.soft(list).not.toContain('ADR-044');
+  expect(notes(root, ['--full', 'ADR-043']).startsWith('(none)\n')).toBe(true);
+});
+
+it('shows only active notes when the scan does not load', async () => {
+  const root = project();
+  ledger(root, '## ADR-042: A sample note\n');
+  renderIndex(root);
+  vi.mocked(archive.loadSecretScan).mockResolvedValueOnce(err('INTERNAL'));
+
+  const result = await runNotes([], { cwd: root, env: {} });
+
+  expect(result).toMatchObject({ ok: true, value: expect.stringContaining(NOTE_ID) });
+  expect(result).toMatchObject({ ok: true, value: expect.not.stringContaining('ADR-042') });
 });
 
 it.each(['link', 'folder link', 'hard link', 'unreadable', 'oversize', 'invalid UTF-8'])('refuses a ledger with %s', kind => {
