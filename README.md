@@ -12,6 +12,9 @@ The repo holds a session archive with recall, and curation. Plans are in `.devfl
 Use `init`, `uninstall` and `doctor` to manage the archive. Use `recall` to search past sessions. Use `forget`, `redact` and `reindex` to maintain the store. Use `notes` to read lessons and `curation <sub>` to manage them. Claude Code uses the `mcp` command for recall (see "MCP server").
 The archive supports file locks on macOS and Linux. On other systems, an operation that needs a lock stops with `IO_ERROR`.
 
+A power cut before the background worker syncs the queue can lose the last queue item or session mark.
+If Git gives no answer within one second at a managed start, the archive writes no mark or log and stores no session.
+
 ## Install the CLI
 
 Use Node.js 22.22.0 or later. The archive needs Git, also for a folder without Git. Install the CLI globally. A local npm install is not supported for the CLI.
