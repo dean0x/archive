@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
 ### Added
 
 - `archive notes` searches active lessons and old devflow notes. Use `--full` to read an entry. A managed store without current consent shows no entries and prints the reason to stderr.
