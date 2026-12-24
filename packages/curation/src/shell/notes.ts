@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import { checkActiveProject, guardPath, loadSecretScan, readConsent, recheckProject } from '@internal/archive';
 import { NAMES, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
@@ -11,6 +12,7 @@ import { loadIndexFile } from './loader.js';
 export interface NotesContext {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
+  readonly report?: (message: string) => void;
 }
 
 async function checkedLedgerNotes(files: readonly string[]): Promise<readonly Note[]> {
@@ -20,18 +22,26 @@ async function checkedLedgerNotes(files: readonly string[]): Promise<readonly No
 }
 
 /** The command reads a guarded snapshot and the old ledger. It does not load the curation store. */
-export async function runNotes(args: readonly string[], { cwd, env }: NotesContext): Promise<Result<string>> {
+export async function runNotes(args: readonly string[], { cwd, env, report }: NotesContext): Promise<Result<string>> {
   const query = parseNotesQuery(args);
   if (!query.ok) return query;
   const consentPath = env[NAMES.consentFileEnv];
-  const project = checkActiveProject(cwd);
+  const project = checkActiveProject(cwd, 'notes');
   if (!project.ok) {
     const code = project.error.code;
-    return ok(consentPath !== undefined || code === 'NOT_A_PROJECT' || code === 'NOT_ACTIVE' ? NO_NOTES : UNREADABLE_NOTES);
+    if (code === 'BAD_INPUT' || code === 'UNTRUSTED_FILE') report?.('The project record could not be read.');
+    return ok(consentPath !== undefined || ['NOT_A_PROJECT', 'NOT_ACTIVE', 'BAD_INPUT'].includes(code) ? NO_NOTES : UNREADABLE_NOTES);
   }
-  const p = project.value;
-  const consent = readConsent(p, consentPath);
-  if (consent?.id === null) return ok(NO_NOTES);
+  const { project: p, consentPath: saved } = project.value;
+  const path = consentPath ?? saved;
+  const refuse = (reason = 'Notes need a readable consent file with current project consent.') => {
+    report?.(reason);
+    return ok(NO_NOTES);
+  };
+  if (path === '') return refuse('The consent file path is not known.');
+  if (path !== undefined && !isAbsolute(path)) return refuse('The consent file path is not absolute.');
+  const consent = readConsent(p, path);
+  if (consent?.id === null) return refuse();
   const location = recheckProject(p);
   if (!location.ok) return ok(UNREADABLE_NOTES);
   if (location.value.commonDir === null) return ok(NO_NOTES);
@@ -42,5 +52,5 @@ export async function runNotes(args: readonly string[], { cwd, env }: NotesConte
   const old = ledger.value.kind === 'readable' ? await checkedLedgerNotes(ledger.value.files) : [];
   const active = index.value?.v === 2 ? index.value.items.map(activeNote) : [];
   const text = renderNotes([...old, ...active], query.value);
-  return ok(consent?.isCurrent() === false ? NO_NOTES : text);
+  return consent?.isCurrent() === false ? refuse() : ok(text);
 }

@@ -53,13 +53,15 @@ it.each([true, false])('creates the data folder whole and returns an active proj
   expect(leftovers(git ? join(root, NAMES.gitDir) : root)).toEqual([]);
 });
 
-it('publishes a new managed store with its sign', () => {
+it('publishes a new managed store with its sign and consent path', () => {
   const root = fresh(true);
+  const consentFile = join(root, 'fixture-consent.json');
   const seen: unknown[] = [];
-  unwrap(createProject(plan(root), { managed: true, reached: point => {
+  const options = { managed: true, consentFile, reached: (point: CreatePoint) => {
     if (point === 'renamed') seen.push(JSON.parse(readFileSync(gitPath(root, NAMES.project), 'utf8')));
-  } }));
-  expect(seen).toEqual([expect.objectContaining({ managed: true })]);
+  } };
+  unwrap(createProject(plan(root), options));
+  expect(seen).toEqual([expect.objectContaining({ managed: true, consent_file: consentFile })]);
 });
 
 it('adopts its own folder on a second run and changes no byte', () => {

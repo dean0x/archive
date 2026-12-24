@@ -191,13 +191,23 @@ export function checkLegacyGitStore(location: ProjectLocation, mode: 'active' | 
   return ignored.value ? ok(undefined) : err('NOT_IGNORED');
 }
 
-export function checkActiveProject(root: string): Result<ProjectRef> {
+type NotesProject = { readonly project: ProjectRef; readonly consentPath: string | undefined };
+export function checkActiveProject(root: string, purpose: 'notes'): Result<NotesProject>;
+export function checkActiveProject(root: string): Result<ProjectRef>;
+export function checkActiveProject(root: string, purpose?: 'notes'): Result<ProjectRef | NotesProject> {
   const location = resolveProject(root);
   if (!location.ok) return location;
   const id = checkIdentity(location.value);
+  if (!id.ok && purpose === 'notes' && id.error.code === 'NOT_ACTIVE') {
+    const safe = guardPath(location.value, PROJECT_PATH, 'read');
+    const file = safe.ok ? statPath(storePath(location.value, PROJECT_PATH)) : safe;
+    if (!file.ok || file.value !== undefined) return err('BAD_INPUT');
+  }
   if (!id.ok) return id;
   const legacy = checkLegacyGitStore(location.value);
-  return legacy.ok ? active(location.value, id.value) : legacy;
+  const project = legacy.ok ? active(location.value, id.value) : legacy;
+  if (!project.ok || purpose !== 'notes') return project;
+  return ok({ project: project.value, consentPath: id.value.managed ? id.value.consent_file ?? '' : undefined });
 }
 
 /** The real Git common folder of a checked project. */

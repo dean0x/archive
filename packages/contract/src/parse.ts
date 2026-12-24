@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import {
   isAgentId, isCheckout, isCitation, isCommitSha, isEventAgent, isFileComponent, isHash,
   isItemId, isProjectId, isRecallCitation, isSessionId, isSourceUid, parseFeedbackId, subagentFileId,
@@ -164,10 +165,15 @@ const eventKind = oneOf(...EVENT_KINDS);
 const hookEvent = oneOf(...HOOK_EVENTS);
 const hookSource = oneOf(...HOOK_SOURCES);
 
+const consentPath: Decoder<string> = input =>
+  typeof input === 'string' && input.length <= 4096 && isAbsolute(input) && !CONTROL.test(input) ? input : undefined;
+export const parseConsentPath = parseWith(consentPath);
 const projectFields = { schema: oneOf(1), project_id: projectId, created_at: utc, remote: nullableText };
-const standAloneProject = shape<Omit<ProjectFile, 'managed'>>(projectFields);
-const managedProject = shape<Required<ProjectFile>>({ ...projectFields, managed: input => input === true ? true : undefined });
-export const parseProject = parseWith<ProjectFile>(input => standAloneProject(input) ?? managedProject(input));
+const managedFields = { ...projectFields, managed: (input: unknown) => input === true ? true as const : undefined };
+const standAloneProject = shape<Omit<ProjectFile, 'managed' | 'consent_file'>>(projectFields);
+const managedProject = shape(managedFields);
+const projectWithConsent = shape({ ...managedFields, consent_file: consentPath });
+export const parseProject = parseWith<ProjectFile>(input => standAloneProject(input) ?? managedProject(input) ?? projectWithConsent(input));
 
 const backfill: Decoder<BackfillProgress> = dictionary(isFileComponent, shape({
   after: nullable(shape({ mtime_ms: mtime, session_id: sessionId })),

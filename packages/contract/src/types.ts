@@ -15,6 +15,7 @@ export interface ProjectFile {
   readonly created_at: string;
   readonly remote: string | null;
   readonly managed?: true;
+  readonly consent_file?: string;
 }
 
 export interface SessionHeader {

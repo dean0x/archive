@@ -24,6 +24,7 @@ export type CreatePoint = 'anchor' | 'made' | 'project' | 'ignore' | 'archive-di
 export interface CreateOptions {
   /** Give a new store the sign of managed mode. An adopted store keeps its mode. */
   readonly managed?: boolean;
+  readonly consentFile?: string | undefined;
   /** A test seam, injected only. */
   readonly reached?: (point: CreatePoint) => void;
 }
@@ -60,9 +61,9 @@ function projectRemote(root: string, git: boolean): string | null {
   return redacted.ok && !redacted.value.truncated ? redacted.value.text : null;
 }
 
-function projectFile(id: ProjectId, remote: string | null, managed: boolean): string {
+function projectFile(id: ProjectId, remote: string | null, { managed, consentFile }: CreateOptions): string {
   return `${JSON.stringify({
-    schema: 1, project_id: id, created_at: new Date().toISOString(), remote, ...(managed ? { managed } : {}),
+    schema: 1, project_id: id, created_at: new Date().toISOString(), remote, ...(managed === true ? { managed, consent_file: consentFile } : {}),
   })}\n`;
 }
 
@@ -99,7 +100,7 @@ function writeAnchor(location: ProjectLocation, id: ProjectId): Result<void> {
 
 /** Publish the complete store by renaming a temp folder in the same parent. */
 function buildDataFolder(
-  location: ProjectLocation, id: ProjectId, newAnchor: boolean, managed: boolean, reached: (point: CreatePoint) => void,
+  location: ProjectLocation, id: ProjectId, newAnchor: boolean, options: CreateOptions, reached: (point: CreatePoint) => void,
 ): Result<void> {
   const { root } = location;
   const data = storePath(location, NAMES.dataDir);
@@ -111,7 +112,7 @@ function buildDataFolder(
     made = true;
     reached('made');
     for (const [name, bytes, point] of [
-      [NAMES.project, projectFile(id, projectRemote(root, location.commonDir !== null), managed), 'project'],
+      [NAMES.project, projectFile(id, projectRemote(root, location.commonDir !== null), options), 'project'],
       [NAMES.ignoreFile, IGNORE_ALL, 'ignore'],
     ] as const) {
       const written = createPrivate(join(temp, name), bytes);
@@ -204,7 +205,7 @@ export function createProject(plan: InitPlan, options: CreateOptions = {}): Resu
     reached('anchor');
   }
   const built = adopting ? completeDataFolder(location)
-    : buildDataFolder(location, parsed.value, newAnchor, options.managed === true, reached);
+    : buildDataFolder(location, parsed.value, newAnchor, options, reached);
   if (!built.ok) return built;
   return checkActiveProject(location.root);
 }

@@ -1,4 +1,4 @@
-import { chmodSync, linkSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as archive from '@internal/archive';
@@ -49,10 +49,14 @@ function renderIndex(root: string): void {
   }), { mode: 0o600 });
 }
 
-function notes(root: string, args: readonly string[] = [], consent?: string): string {
-  const result = spawnWithStdin(process.execPath, ['--no-experimental-sqlite', bin, 'notes', ...args], {
+function invokeNotes(root: string, args: readonly string[], consent?: string) {
+  return spawnWithStdin(process.execPath, ['--no-experimental-sqlite', bin, 'notes', ...args], {
     input: '', cwd: root, env: { ...process.env, [NAMES.consentFileEnv]: consent },
   });
+}
+
+function notes(root: string, args: readonly string[] = [], consent?: string): string {
+  const result = invokeNotes(root, args, consent);
   if (result.kind !== 'clean') throw new Error(result.kind);
   expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' });
   expect(result.stdout.startsWith(CONTEXT_FRAME)).toBe(true);
@@ -139,12 +143,61 @@ it('gives no notes when there is no store or no managed consent', () => {
   const root = project();
   ledger(root, '## ADR-012: A sample note\n');
   renderIndex(root);
-  expect(notes(root, [], '')).toBe(NONE);
+  expect(invokeNotes(root, [], '')).toMatchObject({ kind: 'clean', stdout: `${CONTEXT_FRAME}${NONE}\n`, stderr: UNKNOWN_PATH });
   const consent = join(root, 'consent.json');
-  writeFileSync(consent, JSON.stringify({
-    v: 1, all: true, bundle: 'fixture', projects: { [join(root, NAMES.gitDir)]: { state: 'on', id: 'abcdefghijklmnop', at: '2000-01-01T00:00:00.000Z' } },
-  }), { mode: 0o600 });
+  writeConsent(root, consent, 'on');
   expect(notes(root, [], consent)).toContain('ADR-012');
+});
+
+function writeConsent(root: string, path: string, state: 'on' | 'off'): void {
+  writeFileSync(path, JSON.stringify({
+    v: 1, all: true, bundle: 'fixture', projects: {
+      [join(root, NAMES.gitDir)]: { state, id: 'abcdefghijklmnop', at: '2000-01-01T00:00:00.000Z' },
+    },
+  }), { mode: 0o600 });
+}
+
+const NO_CONSENT = 'Notes need a readable consent file with current project consent.\n';
+const UNKNOWN_PATH = 'The consent file path is not known.\n';
+const INVALID_PATH = 'The consent file path is not absolute.\n';
+const BAD_RECORD = 'The project record could not be read.\n';
+const SAMPLE_NOTE = '## ADR-012: A sample note\n';
+
+it.each([
+  ['recorded yes', 'on', 'absent', SAMPLE_NOTE, ''],
+  ['recorded off', 'off', 'absent', `${NONE}\n`, NO_CONSENT],
+  ['no path', 'no path', 'absent', `${NONE}\n`, UNKNOWN_PATH],
+  ['relative recorded path', 'relative', 'absent', `${REFUSED}\n`, BAD_RECORD],
+  ['missing file', 'missing file', 'absent', `${NONE}\n`, NO_CONSENT],
+  ['empty variable', 'on', 'empty', `${NONE}\n`, UNKNOWN_PATH],
+  ['relative variable', 'on', 'relative', `${NONE}\n`, INVALID_PATH],
+  ['variable yes overrides recorded off', 'off', 'on', SAMPLE_NOTE, ''],
+  ['variable off overrides recorded yes', 'on', 'off', `${NONE}\n`, NO_CONSENT],
+  ['damaged common record', 'damaged', 'absent', `${NONE}\n`, BAD_RECORD],
+  ['untrusted record', 'untrusted', 'absent', `${REFUSED}\n`, BAD_RECORD],
+] as const)('checks managed consent with %s', (_name, saved, override, stdout, stderr) => {
+  const root = project();
+  ledger(root, SAMPLE_NOTE);
+  const legacy = join(root, NAMES.dataDir);
+  const store = saved === 'damaged' ? join(root, NAMES.gitDir, NAMES.gitStoreDir) : legacy;
+  if (store !== legacy) renameSync(legacy, store);
+  const marker = join(store, NAMES.project);
+  const consent_file = saved === 'relative' ? 'relative.json' : join(root, 'consent.json');
+  writeFileSync(marker, saved === 'damaged' ? '{' : JSON.stringify({ ...JSON.parse(readFileSync(marker, 'utf8')), managed: true,
+    ...(saved === 'no path' ? {} : { consent_file }) }));
+  if (saved === 'untrusted') chmodSync(marker, 0o644);
+  if (saved === 'on' || saved === 'off') writeConsent(root, consent_file, saved);
+  let env: string | undefined;
+  if (override === 'empty') env = '';
+  if (override === 'relative') env = 'relative.json';
+  if (override === 'on' || override === 'off') {
+    env = join(root, 'other-consent.json');
+    writeConsent(root, env, override);
+  }
+
+  expect(invokeNotes(root, ['--full', 'ADR-012'], env)).toMatchObject({
+    kind: 'clean', status: 0, stdout: `${CONTEXT_FRAME}${stdout}`, stderr,
+  });
 });
 
 it('shows no notes from a folder without Git or its subfolder', () => {

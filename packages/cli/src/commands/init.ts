@@ -1,5 +1,5 @@
 import { hookEntries, isManagedProject, loadLifecycle, preflightInit } from '@internal/archive';
-import { NAMES, err, ok } from '@internal/contract';
+import { NAMES, err, ok, parseConsentPath } from '@internal/contract';
 import { setCuratorModel } from '@dean0x/curation';
 import type { CuratorModel } from '@dean0x/curation';
 import { loadRegistrations } from './load.js';
@@ -22,6 +22,8 @@ const managedInitRefusal = (): CommandResult => ({ exitCode: 1, stdout: [], stde
 export async function runInit(context: CommandContext, model?: CuratorModel, standAlone = false): Promise<CommandResult> {
   const env = context.env ?? process.env;
   const managed = env[NAMES.consentFileEnv] !== undefined;
+  const path = parseConsentPath(env[NAMES.consentFileEnv]);
+  const consentFile = path.ok ? path.value : undefined;
   if (standAlone && managed) return failure('BAD_INPUT');
   if (standAlone && context.terminal !== true) {
     return { exitCode: 1, stdout: [], stderr: ['BAD_INPUT: Run archive init --stand-alone in a terminal.'] };
@@ -59,7 +61,7 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
     if (!before.ok) return before;
     const prepare = () => {
       const ignored = lifecycle.ensureSettingsIgnored(plan.value);
-      return ignored.ok ? lifecycle.createProject(plan.value, { managed }) : ignored;
+      return ignored.ok ? lifecycle.createProject(plan.value, { managed, consentFile }) : ignored;
     };
     const existing = lifecycle.existingInitProject(plan.value);
     if (!existing.ok) return err('CONCURRENT_CHANGE');
@@ -72,11 +74,11 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
       const flushed = lifecycle.flushProjectMode(current);
       if (!flushed.ok) return flushed;
     }
-    const project = managed && current !== undefined && !isManagedProject(current)
+    const project = managed && current !== undefined
       ? lifecycle.withInitMainLock(current, () => {
         const prepared = prepare();
         if (!prepared.ok) return prepared;
-        const signed = lifecycle.writeProjectMode(prepared.value, true);
+        const signed = lifecycle.writeProjectMode(prepared.value, true, consentFile);
         return signed.ok ? prepared : signed;
       })
       : prepare();

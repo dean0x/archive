@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- `archive notes` searches active lessons and old devflow notes. Use `--full` to read an entry.
+- `archive notes` searches active lessons and old devflow notes. Use `--full` to read an entry. A managed store without current consent shows no entries and prints the reason to stderr.
 - `init --curator-model <id>` sets the model for a Git project.
 - `doctor` reports `setup`, the last curator result, and daily call and token totals.
 - The archive checks for project consent in managed mode. It stores only sessions with a recorded start and no entry from before the current consent.

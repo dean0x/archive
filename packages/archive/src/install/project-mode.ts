@@ -37,17 +37,17 @@ export async function waitForCapture(p: ProjectRef, onWait: () => void): Promise
   return err('LOCK_BUSY');
 }
 
-/** Call with the main lock held. The marker keeps its inode when its mode does not change. */
-export function writeProjectMode(p: ProjectRef, managed: boolean): Result<void> {
+/** Call with the main lock held. Keep the inode when the mode and path match. */
+export function writeProjectMode(p: ProjectRef, managed: boolean, consentFile?: string): Result<void> {
   const record = readProjectRecord(p);
   if (!record.ok) return record;
   if (record.value.project_id !== p.projectId) return err('NOT_ACTIVE');
-  const { managed: old, ...fields } = record.value;
-  if ((old === true) === managed) return ok(undefined);
+  const { managed: old, consent_file: oldPath, ...fields } = record.value;
+  if ((old === true) === managed && oldPath === consentFile) return ok(undefined);
   const safe = guardPath(p, PROJECT_PATH, 'write');
   if (!safe.ok) return safe;
   const path = storePath(p, PROJECT_PATH);
-  const value = managed ? { ...fields, managed: true } : fields;
+  const value = managed ? { ...fields, managed: true, consent_file: consentFile } : fields;
   const saved = atomicWrite(path, `${JSON.stringify(value)}\n`);
   return saved.ok ? syncDirectory(dirname(path)) : saved;
 }

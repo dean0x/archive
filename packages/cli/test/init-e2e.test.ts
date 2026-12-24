@@ -92,6 +92,28 @@ it('refuses managed init without Git and changes nothing', () => {
   expect(snapshot(root)).toEqual(before);
 });
 
+it('saves, updates and clears the consent path on managed init', async () => {
+  const root = fresh(true);
+  const path = join(root, 'fixture-consent.json');
+  const next = join(root, 'next-consent.json');
+  const init = (value: string) => runInit({ ...context(root), env: { ...process.env, [NAMES.consentFileEnv]: value } });
+  const record = () => JSON.parse(readFileSync(dataPath(root, NAMES.project), 'utf8')) as Record<string, unknown>;
+
+  expect(await init(path)).toMatchObject({ exitCode: 0, stdout: ['initialized'], stderr: [] });
+  expect.soft(record()).toMatchObject({ managed: true, consent_file: path });
+  expect(await init(path)).toMatchObject({ exitCode: 0, stdout: ['already initialized'], stderr: [] });
+  expect.soft(await init(next)).toMatchObject({ exitCode: 0, stdout: ['initialized'], stderr: [] });
+  expect.soft(record()).toMatchObject({ managed: true, consent_file: next });
+  const report = cli(root, 'doctor');
+  expect(report).toMatchObject({ kind: 'clean', stderr: '' });
+  expect(report.stdout).not.toContain(next);
+  expect.soft(await init('')).toMatchObject({ exitCode: 0, stdout: ['initialized'], stderr: [] });
+  expect(record()).toHaveProperty('managed', true);
+  expect(record()).not.toHaveProperty('consent_file');
+  expect.soft(await init(path)).toMatchObject({ exitCode: 0, stdout: ['initialized'], stderr: [] });
+  expect(record()).toMatchObject({ managed: true, consent_file: path });
+});
+
 it('changes no byte on a second run and says so', () => {
   const root = fresh(true);
   expect(cli(root, 'init')).toMatchObject({ stdout: 'initialized\n' });

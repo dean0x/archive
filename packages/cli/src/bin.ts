@@ -102,7 +102,8 @@ if (help !== undefined) {
   }
 } else if (command === 'notes') {
   const { runNotesCommand } = await import('@dean0x/curation');
-  const result = await runNotesCommand(process.argv.slice(3), { cwd: process.cwd(), env: process.env });
+  const report = (message: string) => process.stderr.write(`${message}\n`);
+  const result = await runNotesCommand(process.argv.slice(3), { cwd: process.cwd(), env: process.env, report });
   if (result.ok) process.stdout.write(result.value);
   else {
     process.stderr.write(`${result.error.code}: ${result.error.message}\n`);

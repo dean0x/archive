@@ -132,7 +132,7 @@ it('keeps capture off if setup fails after the sign and completes on retry', asy
   const context = { cwd: p.root, node: process.execPath, entry: bin, env, registry };
   const refused = await runInit({ ...context, registry: registry.map(entry => ({ ...entry, install: () => err('IO_ERROR') })) });
   expect(refused).toMatchObject({ exitCode: 1, stderr: [expect.stringMatching(/^IO_ERROR:/u)] });
-  expect(JSON.parse(readFileSync(recordPath(p), 'utf8'))).toMatchObject({ managed: true });
+  expect.soft(JSON.parse(readFileSync(recordPath(p), 'utf8'))).toMatchObject({ managed: true, consent_file: env[NAMES.consentFileEnv] });
   const inode = statSync(recordPath(p)).ino;
   expect(readFileSync(settingsPath(p), 'utf8')).toBe(settings);
   writeSession(p.root, fresh, turn(p.root, 1));
@@ -212,6 +212,7 @@ it('requires a terminal and the flag to return a managed store to stand-alone mo
   const context = { cwd: p.root, node: process.execPath, entry: bin, env, registry };
   expect(await runInit(context)).toMatchObject({ exitCode: 0 });
   const record = readFileSync(recordPath(p), 'utf8');
+  expect.soft(JSON.parse(record)).toHaveProperty('consent_file', env[NAMES.consentFileEnv]);
   const settings = readFileSync(settingsPath(p), 'utf8');
   const flag = ['--stand-alone'];
   expect(await runLifecycleCommand('init', flag, { ...context, terminal: true })).toMatchObject({ exitCode: 1 });
@@ -224,7 +225,9 @@ it('requires a terminal and the flag to return a managed store to stand-alone mo
   expect(readFileSync(settingsPath(p), 'utf8')).toBe(settings);
   expect(await runLifecycleCommand('init', flag, { ...standAlone, terminal: true }))
     .toMatchObject({ exitCode: 0, stdout: expect.arrayContaining([expect.stringMatching(/^From now on .* also earlier ones .* when storage was off\.$/u)]) });
-  expect(JSON.parse(readFileSync(recordPath(p), 'utf8'))).not.toHaveProperty('managed');
+  const standaloneRecord: unknown = JSON.parse(readFileSync(recordPath(p), 'utf8'));
+  expect(standaloneRecord).not.toHaveProperty('managed');
+  expect(standaloneRecord).not.toHaveProperty('consent_file');
   const inode = statSync(recordPath(p)).ino;
   expect(await runLifecycleCommand('init', flag, { ...standAlone, terminal: true })).toMatchObject({ exitCode: 0, stdout: ['already initialized'] });
   expect(statSync(recordPath(p)).ino).toBe(inode);

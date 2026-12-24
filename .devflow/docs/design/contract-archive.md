@@ -61,7 +61,8 @@ Design rule: everything is scoped to a project folder; nothing is global by defa
 ```
 
 - `init` writes the record. Nothing rewrites `project_id` after that. Curation uses the same project key.
-- The optional field `managed` must be `true` if present. If absent, the store is stand-alone. No other field is optional or unknown.
+- The optional field `managed` must be `true` if present. If absent, the store is stand-alone.
+- Only a managed record can contain `consent_file`. It holds an absolute path with no control characters and at most 4,096 UTF-16 code units. A managed record is valid without it. The reader refuses unknown fields.
 - A broken, incomplete, empty or unreadable record stops the hooks and workers. Version 0.1.x sees a managed archive as not active. Use 0.2.0 or later.
 - `remote` is information only: the origin URL with no userinfo, no query and no fragment, then redacted (7.2).
 - **Trust anchor (git projects).** `init` also writes the `project_id` to `<git common dir>/archive-anchor`, mode 0600. A clone or a pull cannot write this file. A git project is active only if the anchor equals `project.json`.
@@ -532,7 +533,8 @@ The probe measured the same command form for `claude -p "/compact"`. The parser 
 
 ### 9.8 Consent and session marks
 
-- `ARCHIVE_CONSENT_FILE` selects managed mode. If it is absent, capture works in stand-alone mode. An empty or invalid value does not select stand-alone mode.
+- `ARCHIVE_CONSENT_FILE` selects managed mode. An empty or invalid value does not give consent. Without the variable, a stand-alone store uses stand-alone capture and a managed store does no capture.
+- Each managed `init` saves the current absolute consent file path in the project record (2.2). If the path is empty or invalid, `init` saves only the managed sign. `init --stand-alone` removes the sign and path. Only `notes` uses the recorded path (9.9).
 - The archive only reads the consent file. It accepts at most 256 KiB of UTF-8 JSON in a private, regular file with one link. It refuses a symbolic link.
 - The file has `v: 1`, boolean `all`, a nonempty `bundle` string and `projects`. Each project key is the real path of its Git common folder. Each entry requires `state`, `id` and `at`. The state is `on`, `off` or `no`. The id has 16 to 128 ASCII letters, digits, hyphens or underscores. The time `at` is when the writer set the state. It must use the 24-character UTC form from `Date.prototype.toISOString()`, with `Z`. The archive refuses the file if any entry is invalid or any key is duplicate or unexpected.
 - Only a project's own `on` entry gives consent, and only if `at` is not later than now. The `all` field does not give consent. A folder without Git has no project key.
@@ -554,7 +556,9 @@ The probe measured the same command form for `claude -p "/compact"`. The parser 
 - The reader tries the main checkout first. It checks the current linked checkout only if the main checkout has no ledger. It skips a ledger that Git tracks, even if the letter case differs. That ledger stays readable in Git. A file over 1 MiB or a file check that fails gives a read error. The reader uses level-two entry headings and does not change the old files.
 - Old entries with private text or more than 64 KiB do not appear. If the entry check is unavailable, the command shows only active notes.
 - The list shows id, title and scope, in at most 8,000 characters. Search ranks hits by the number of distinct terms, then by matches in titles or ids, then scopes. `--full` shows up to eight entries and names omitted ids. Its output uses at most 24,000 characters. Both forms start with the data frame and remove control characters.
-- With no hits, the command shows `(none)` and exits 0. On a read error, it shows `(none: the notes could not be read - run archive doctor)` and exits 0. In managed mode, it shows no entries without a current project consent id.
+- With no hits, the command shows `(none)` and exits 0. On a read error, it shows `(none: the notes could not be read - run archive doctor)` and exits 0.
+- For a managed store, `notes` uses `ARCHIVE_CONSENT_FILE` first. If the variable is absent, it uses the recorded path (9.8). An empty or invalid variable does not use the recorded path.
+- With no path or no current project consent, the command shows `(none)`, gives the reason on stderr and exits 0. A damaged project record also gives one line on stderr and shows no entries. These lines do not include paths.
 - `curation/index.json` in the selected store uses version 2 and has a 192 KiB limit. It keeps the full text and id of each item in the short context. Version 1 supplies short context only. `init` and the worker update an absent or version 1 index if active items exist.
 - At a start that loads notes, the hook tells the model to pass applicable notes to agents. It also shows the quoted `notes` command if it fits. Without an index, it checks only the old ledger metadata in the main checkout, and a ledger file gives the same guidance. The context stays within 4,400 characters. If necessary, the loader limits long index lines to 120 characters. It does not change the index file.
 - `init` and the curation worker switch off old devflow curation only if the ledger is readable, absent or tracked by Git. An unreadable ledger leaves the previous setting in place. `init` still succeeds. Doctor reports `CURATION_LEDGER_UNREADABLE` in `setup` when the other setup checks pass.
