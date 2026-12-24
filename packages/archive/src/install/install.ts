@@ -99,7 +99,7 @@ export function installHooks(p: ProjectRef, specs: readonly HookSpec[]): Result<
   return stale.length === 0 ? ok(undefined) : recordHooks(p, specs);
 }
 
-/** True when no owned entry exists and a command looks like the hook command of this tool (the rule of `doctor`). */
+/** Tell if the settings hold an owned command, and if another command looks like a hook command of this tool (the rule of `doctor`). */
 function hookPresence(settings: Readonly<Record<string, unknown>>, owned: readonly HookSpec[], parts: HookCommandParts) {
   let exact = false;
   let lookAlike = false;
