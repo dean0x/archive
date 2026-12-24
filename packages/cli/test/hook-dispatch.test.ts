@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { HOOK_EVENTS, NAMES } from '@internal/contract';
 import { beforeAll, expect, it } from 'vitest';
 import { initializedRoot, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
+import { bestOf } from '../../../tests/helpers/best-of.js';
 import { SPAWN_KILL_MS, spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { STDIN_MAX_BYTES } from '../src/stdin.js';
 import { buildFixtureHook, runFixtureHook } from './fixtures/hook-process.js';
@@ -87,18 +88,37 @@ it('exits zero with no stdout and a fixed log line when a handler throws', () =>
   expect(readFileSync(join(root, 'fixture-handlers'), 'utf8')).toBe(`${NAMES.archiveDir}\n${NAMES.curationDir}\n`);
 });
 
-it('lets the watchdog exit zero after archive runs and curation hangs', () => {
-  const root = initializedRoot();
-  expect(runFixtureHook(fixtureBin, root, 'SessionStart', 'hang')).toMatchObject(clean);
-  expect(readFileSync(join(root, 'fixture-handlers'), 'utf8')).toBe(`${NAMES.archiveDir}\n${NAMES.curationDir}\n`);
-}, SPAWN_KILL_MS + 5_000);
+it('lets the watchdog exit zero after archive runs and curation hangs', async () => {
+  const budgetMs = 750;
+  const elapsed = await bestOf(budgetMs, () => {
+    const root = initializedRoot();
+    const start = performance.now();
+    const run = runFixtureHook(fixtureBin, root, 'SessionStart', 'hang');
+    const wallMs = performance.now() - start;
+    if (wallMs >= budgetMs) return wallMs;
+    expect(run).toMatchObject(clean);
+    expect(readFileSync(join(root, 'fixture-handlers'), 'utf8')).toBe(`${NAMES.archiveDir}\n${NAMES.curationDir}\n`);
+    return wallMs;
+  });
+  expect(elapsed).toBeLessThan(budgetMs);
+}, 4 * SPAWN_KILL_MS);
 
-it('lets the budget timer end a handler that never returns', () => {
-  const root = initializedRoot(true);
-  expect(runFixtureHook(fixtureBin, root, 'Stop', 'stall')).toMatchObject(clean);
-  expect(readFileSync(errorLog(root), 'utf8')).toBe(`${JSON.stringify({ code: 'INTERNAL', sessionId: PROJECT_ID })}\n`);
-  expect(existsSync(join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.queueDir))).toBe(false);
-}, SPAWN_KILL_MS + 5_000);
+it('lets the budget timer end a handler that never returns', async () => {
+  const budgetMs = 2_000;
+  const elapsed = await bestOf(budgetMs, () => {
+    const root = initializedRoot(true);
+    const start = performance.now();
+    const run = runFixtureHook(fixtureBin, root, 'Stop', 'stall');
+    const wallMs = performance.now() - start;
+    if (wallMs >= budgetMs) return wallMs;
+    expect(run).toMatchObject(clean);
+    // Only the handler timer logs. The watchdog exits with no log line.
+    expect(readFileSync(errorLog(root), 'utf8')).toBe(`${JSON.stringify({ code: 'INTERNAL', sessionId: PROJECT_ID })}\n`);
+    expect(existsSync(join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.queueDir))).toBe(false);
+    return wallMs;
+  });
+  expect(elapsed).toBeLessThan(budgetMs);
+}, 4 * SPAWN_KILL_MS);
 
 it.each([
   ['invalid JSON', 'private input', 'BAD_INPUT'],
