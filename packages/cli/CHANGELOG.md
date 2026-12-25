@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-25
+
 ### Fixed
 
 - The archive no longer records a `NOT_A_PROJECT` error for a session that has just started. The start waits in the queue until Claude Code writes the folder of the session, for one day at most. A session that ends without a folder, or that belongs to another folder, is still an error.
