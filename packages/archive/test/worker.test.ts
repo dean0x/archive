@@ -241,10 +241,11 @@ describe('managed capture', () => {
   it('keeps the second queued item when both items have the old mark', async () => {
     const env = consent();
     const next = sid(2);
+    const queuedAt = Date.now();
     for (const [i, id] of [SESSION, next].entries()) {
       unwrap(writeConsentMark(p, id, 'a'.repeat(32)));
       writeSession(p.root, id, turn(p.root, i + 1));
-      queue(p, 'Stop', id);
+      queue(p, 'Stop', id, { queuedAt: queuedAt + i });
     }
     const changed = () => consent('on', 'b'.repeat(32));
     const result = await runWorker(p, { pause: step => { if (step === 'published') changed(); } }, env);
