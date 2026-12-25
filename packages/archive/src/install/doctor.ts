@@ -5,8 +5,8 @@ import type { ErrorCode, HookEvent, ProjectRef, Result } from '@internal/contrac
 import { acceptedSourceFolders } from '../capture/backfill.js';
 import { CATCHUP_SESSIONS, knownSessions } from '../capture/catchup.js';
 import { workerPidState } from '../capture/pid.js';
-import { listQueue } from '../capture/queue.js';
-import { locateSession } from '../capture/session-source.js';
+import { listQueue, readQueueItem } from '../capture/queue.js';
+import { findSession, locateSession } from '../capture/session-source.js';
 import { sourceRoot } from '../capture/source-root.js';
 import type { RootCache } from '../capture/source-root.js';
 import { readErrorLog } from '../errlog.js';
@@ -30,6 +30,8 @@ import { listTempFolders } from './temp-folders.js';
 const MAX_ENTRIES = 100_000;
 const DEFAULT_CLEANUP_DAYS = 30;
 const LOW_CLEANUP_DAYS = 7;
+/** With more items than this, the queue is a backlog and not a few idle sessions. */
+const MAX_WAITING_STARTS = 50;
 const LEGACY_STORE_NOTE = 'This store is in the project folder. To get the new place: archive uninstall --purge, then archive init. This deletes the stored sessions.';
 
 export interface DoctorOptions {
@@ -317,6 +319,26 @@ function reportQueue(p: ProjectRef): DoctorReport['queue'] {
   return { backlog: items.length + stray.length, overflow: overflow || claimed };
 }
 
+/**
+ * True if every item is the start of a session with no `cwd` yet. The worker keeps such an item for the next capture,
+ * so the queue is not stale.
+ */
+function onlyWaitingStarts(p: ProjectRef, env: NodeJS.ProcessEnv): boolean {
+  const listing = listQueue(p);
+  if (!listing.ok || listing.value.stray.length > 0 || listing.value.items.length > MAX_WAITING_STARTS) return false;
+  const root = sourceRoot(env);
+  if (!root.ok) return false;
+  const folders = acceptedSourceFolders(p, root.value);
+  if (!folders.ok) return false;
+  const cache: RootCache = new Map();
+  return listing.value.items.every(name => {
+    const item = readQueueItem(p, name);
+    if (!item.ok || item.value.event !== 'SessionStart') return false;
+    const found = findSession(p, root.value, folders.value, item.value.session_id, cache);
+    return found.ok && found.value === 'no-cwd-yet';
+  });
+}
+
 function reportCleanup(location: ProjectLocation): DoctorReport['cleanup'] {
   const folders = listTempFolders(dirname(storePath(location, NAMES.dataDir)));
   return { tempFolders: folders.ok ? folders.value.length : 0, removalRefused: !checkRemovalFolders(location).ok };
@@ -359,7 +381,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     cleanup: reportCleanup(active.value),
     capture: {
       lastAt: stateStat.ok && stateStat.value !== undefined ? new Date(Number(stateStat.value.mtimeMs)).toISOString() : null,
-      stale: queue.backlog > 0 && !(pid.ok && pid.value === 'alive'),
+      stale: queue.backlog > 0 && !(pid.ok && pid.value === 'alive') && !onlyWaitingStarts(p, env),
       uncapturedBytes: uncapturedBytes(p, env, options.limits?.sessions ?? CATCHUP_SESSIONS),
     },
     sizes: folder.sizes,

@@ -46,7 +46,7 @@ async function initialized(git: boolean, extra: readonly Registration[] = []) {
   const root = emptyRoot(git);
   roots.push(root);
   const context = { cwd: root, node: process.execPath, entry: bin, registry: [archiveRegistration, ...extra] };
-  expect(await runInit(context)).toMatchObject({ exitCode: 0, stdout: ['initialized'] });
+  expect(await runInit(context)).toMatchObject({ exitCode: 0, stdout: ['initialized', expect.stringContaining('Recall works through the CLI only')] });
   return { root, context, storeDir: unwrap(checkActiveProject(root)).storeDir };
 }
 

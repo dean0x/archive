@@ -749,6 +749,74 @@ describe('invalid items', () => {
     expect(errorCodes(p)).toEqual(['NOT_A_PROJECT']);
   });
 
+  describe('a session that starts before its file has a cwd', () => {
+    const early = { type: 'mode', mode: 'normal', sessionId: SESSION };
+    const DAY_MS = 24 * 60 * 60 * 1_000;
+
+    it.each([
+      ['an entry with no cwd', [early]],
+      ['no entry', []],
+    ])('is no error with %s, and the next capture takes it', async (_label, entries) => {
+      const source = writeSession(p.root, SESSION, entries);
+      queue(p, 'SessionStart', SESSION);
+      expect(await runWorkerOk(p)).toMatchObject({ done: 0, invalid: 0 });
+      expect(errorCodes(p)).toEqual([]);
+      expect(queueNames(p)).toHaveLength(1);
+
+      appendSourceFile(source, jsonl(turn(p.root, 1)));
+      queue(p, 'Stop', SESSION);
+      expect(await runWorkerOk(p)).toMatchObject({ done: 2, invalid: 0 });
+      expect(storedEvents(p, SESSION)).toHaveLength(2);
+      expect(errorCodes(p)).toEqual([]);
+      expect(queueNames(p)).toEqual([]);
+    });
+
+    it('is taken by the capture of another session when it has no later event of its own', async () => {
+      const source = writeSession(p.root, SESSION, [early]);
+      queue(p, 'SessionStart', SESSION);
+      await runWorkerOk(p);
+      appendSourceFile(source, jsonl(turn(p.root, 1)));
+      writeSession(p.root, sid(1), turn(p.root, 2));
+      queue(p, 'Stop', sid(1));
+      expect(await runWorkerOk(p)).toMatchObject({ done: 2 });
+      expect(storedEvents(p, SESSION)).toHaveLength(2);
+    });
+
+    it.each(['Stop', 'SessionEnd'] as const)('is an error when it has no cwd at its %s', async event => {
+      writeSession(p.root, SESSION, [early]);
+      queue(p, 'SessionStart', SESSION);
+      await runWorkerOk(p);
+      queue(p, event, SESSION);
+      expect(await runWorkerOk(p)).toMatchObject({ done: 0, invalid: 2 });
+      expect(errorCodes(p)).toEqual(['NOT_A_PROJECT']);
+      expect(queueNames(p)).toEqual([]);
+    });
+
+    it('is an error when it has no cwd a day after its start', async () => {
+      writeSession(p.root, SESSION, [early]);
+      queue(p, 'SessionStart', SESSION, { queuedAt: Date.now() - DAY_MS - 60_000 });
+      expect(await runWorkerOk(p)).toMatchObject({ invalid: 1 });
+      expect(errorCodes(p)).toEqual(['NOT_A_PROJECT']);
+      expect(queueNames(p)).toEqual([]);
+    });
+
+    it('is an error at once when its first lines can no longer give a cwd', async () => {
+      writeSession(p.root, SESSION, Array<Record<string, unknown>>(16).fill(early));
+      queue(p, 'SessionStart', SESSION);
+      expect(await runWorkerOk(p)).toMatchObject({ invalid: 1 });
+      expect(errorCodes(p)).toEqual(['NOT_A_PROJECT']);
+    });
+
+    it('is an error at once when it has the cwd of another folder', async () => {
+      const other = unwrap(checkActiveProject(initializedRoot(true)));
+      writeSession(other.root, SESSION, turn(other.root, 1), sourceFolderFor(p.root));
+      queue(p, 'SessionStart', SESSION);
+      expect(await runWorkerOk(p)).toMatchObject({ invalid: 1 });
+      expect(errorCodes(p)).toEqual(['NOT_A_PROJECT']);
+      rmSync(other.root, { recursive: true });
+    });
+  });
+
   it('takes the cwd of a later entry when the first entries are summaries', async () => {
     writeSession(p.root, SESSION, [{ type: 'summary', summary: 'earlier work', leafUuid: uuid(0) }, ...turn(p.root, 1)]);
     queue(p, 'Stop', SESSION);

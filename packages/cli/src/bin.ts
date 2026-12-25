@@ -55,7 +55,22 @@ function write(stream: NodeJS.WriteStream, lines: readonly string[]): void {
   for (const line of lines) stream.write(`${line}\n`);
 }
 
+/**
+ * A reader such as `head` can close the pipe early. The rest of the output is then dropped, and a command that still
+ * works finishes its work. Any other write error stays an error.
+ */
+function ignoreClosedPipe(stream: NodeJS.WriteStream): void {
+  stream.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EPIPE') throw error;
+  });
+}
+
 const [, , command, event, extra] = process.argv;
+// The hook handles its own output, and the workers print nothing.
+if (command !== 'hook' && command !== NAMES.captureWorkerCommand && command !== NAMES.curationWorkerCommand) {
+  ignoreClosedPipe(process.stdout);
+  ignoreClosedPipe(process.stderr);
+}
 // A help request runs no command. The hook and the worker commands have no help, so their path does not change.
 const help = helpFor(process.argv.slice(2));
 if (help !== undefined) {

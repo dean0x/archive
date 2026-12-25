@@ -35,7 +35,7 @@ import {
 import type { QueueListing } from './queue.js';
 import { hasConsentMark, readConsent } from './consent.js';
 import type { Consent } from './consent.js';
-import { locateSession } from './session-source.js';
+import { findSession, locateSession } from './session-source.js';
 import { sourceRoot } from './source-root.js';
 import type { RootCache } from './source-root.js';
 import { hookFileSync } from './sync-hook.js';
@@ -53,6 +53,8 @@ const MAX_CONFLICTS = 5;
 export const MAX_RUNNERS = 16;
 /** An item waits this long for an answer from Git. Claude Code keeps a transcript for 30 days by default. */
 const GIT_WAIT_MAX_MS = 30 * 24 * 60 * 60 * 1_000;
+/** A SessionStart item waits this long for the first `cwd` of its session. After that, the item is invalid. */
+const CWD_WAIT_MAX_MS = 24 * 60 * 60 * 1_000;
 const NEW_PASS: OverflowProgress = Object.freeze({ after_session_id: null, catchup_complete: false, backfill: {} });
 
 /** Every field is an injected option. A test passes the seams. The bin passes none. */
@@ -92,6 +94,9 @@ type Outcome =
   | { readonly kind: 'done'; readonly wrote: boolean }
   | { readonly kind: 'tombstoned' | 'refused' }
   | { readonly kind: 'invalid' | 'retry' | 'fatal'; readonly code: ErrorCode };
+
+/** The session has started, and its file has no `cwd` yet. That is no error. */
+type GroupOutcome = Outcome | { readonly kind: 'waiting' };
 
 interface Context {
   readonly consent: Consent | undefined;
@@ -299,7 +304,7 @@ function groupItems(entries: readonly { readonly name: string; readonly item: Qu
   return [...groups.values()];
 }
 
-async function processGroup(context: Context, group: Group): Promise<Outcome> {
+async function processGroup(context: Context, group: Group): Promise<GroupOutcome> {
   const last = group.items.at(-1);
   if (last === undefined) return { kind: 'invalid', code: 'BAD_INPUT' };
   const blocked = checkSessionConsent(context, group.sessionId);
@@ -309,11 +314,15 @@ async function processGroup(context: Context, group: Group): Promise<Outcome> {
     const code = folders.ok ? 'NOT_FOUND' : folders.error.code;
     return { kind: classify(code, 'source'), code };
   }
-  const located = locateSession(context.p, context.root.value, folders.value, group.sessionId, context.cache, {
+  const located = findSession(context.p, context.root.value, folders.value, group.sessionId, context.cache, {
     // The check before the first write covers every subagent file.
     requireAll: context.consent !== undefined && !findHeader(context.p, group.sessionId).ok,
   });
   if (!located.ok) return { kind: classify(located.error.code, 'source'), code: located.error.code };
+  if (located.value === 'no-cwd-yet') {
+    // Any later event comes after an entry that has a cwd, so only a start can wait.
+    return group.items.every(item => item.event === 'SessionStart') ? { kind: 'waiting' } : { kind: 'invalid', code: 'NOT_A_PROJECT' };
+  }
   return captureSources(context, {
     sessionId: group.sessionId, sources: [located.value.main, ...located.value.subagents],
     head: headOf(context.p, last.checkout), endedAt: last.event === 'SessionEnd' ? last.at : null,
@@ -363,17 +372,17 @@ function readChunk(context: Context, stray: readonly string[], names: readonly s
 
 type Settled = { readonly remove: readonly string[] } | { readonly fatal: ErrorCode };
 
-/** The items that can still wait for Git, and those past the limit. A time that far in the future is past it too. */
-function splitByAge(names: readonly string[]): [waiting: string[], expired: string[]] {
+/** The items that can still wait, and those past the limit. A time that far in the future is past it too. */
+function splitByAge(names: readonly string[], limitMs: number): [waiting: string[], expired: string[]] {
   const now = Date.now();
-  const isWaiting = (name: string): boolean => Math.abs(now - timeOf(name)) <= GIT_WAIT_MAX_MS;
+  const isWaiting = (name: string): boolean => Math.abs(now - timeOf(name)) <= limitMs;
   return [names.filter(isWaiting), names.filter(name => !isWaiting(name))];
 }
 
 /** Count the outcome of one group and name the items that leave the queue. A fatal outcome stops the drain. */
-function settleGroup(context: Context, group: Group, outcome: Outcome): Settled {
+function settleGroup(context: Context, group: Group, outcome: GroupOutcome): Settled {
   const { p, tally } = context;
-  if ((outcome.kind === 'invalid' || outcome.kind === 'retry') && context.consent?.isCurrent() === false) {
+  if ((outcome.kind === 'invalid' || outcome.kind === 'retry' || outcome.kind === 'waiting') && context.consent?.isCurrent() === false) {
     return { fatal: STALE_CONSENT.code };
   }
   // The scans do not need the session of the item. The first SessionStart of a project may find no transcript yet.
@@ -395,12 +404,19 @@ function settleGroup(context: Context, group: Group, outcome: Outcome): Settled 
       logCode(p, outcome.code, group.sessionId);
       tally.invalid += group.names.length;
       return { remove: group.names };
+    case 'waiting': {
+      const [waiting, expired] = splitByAge(group.names, CWD_WAIT_MAX_MS);
+      for (const name of waiting) context.stuck.add(name);
+      if (expired.length > 0) logCode(p, 'NOT_A_PROJECT', group.sessionId);
+      tally.invalid += expired.length;
+      return { remove: expired };
+    }
     case 'retry': {
       logCode(p, outcome.code, group.sessionId);
       if (outcome.code === 'GIT_FAILED') {
         // The wait for Git can be long. Show that this worker is still alive.
         touchWorkerPid(p, context.options.pid);
-        const [waiting, expired] = splitByAge(group.names);
+        const [waiting, expired] = splitByAge(group.names, GIT_WAIT_MAX_MS);
         for (const name of waiting) context.stuck.add(name);
         tally.invalid += expired.length;
         return { remove: expired };

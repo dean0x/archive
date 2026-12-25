@@ -42,7 +42,7 @@ it('loads each registration once before init writes anything, and installs after
 
   const run = await runInit(context(fresh(), traced(trace, load)));
 
-  expect(run).toMatchObject({ exitCode: 0, stdout: ['initialized'] });
+  expect(run).toMatchObject({ exitCode: 0, stdout: ['initialized', expect.stringContaining('Recall works through the CLI only')] });
   expect(trace).toEqual(['load', 'install']);
 });
 

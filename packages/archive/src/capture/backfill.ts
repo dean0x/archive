@@ -5,7 +5,7 @@ import { listPrivateDir, listSourceDir, statPath } from '../fsx.js';
 import { archivePath, guardPath, storePath } from '../guards.js';
 import { gitWorktrees } from '../git.js';
 import { recheckProject } from '../project.js';
-import { belongsToProject, encodeFolderName } from './source-root.js';
+import { encodeFolderName, sourceOwner } from './source-root.js';
 import type { RootCache } from './source-root.js';
 
 /** One run takes at most this many files and bytes. The progress keeps the rest for the next run. */
@@ -171,10 +171,10 @@ export async function runBackfill(
       if (context.tombstoned.has(candidate.sessionId)) {
         tombstoned += 1;
       } else {
-        const owned = managed ? ok(true) : belongsToProject(context.p, candidate.path, cache);
+        const owned = managed ? ok('this-project') : sourceOwner(context.p, candidate.path, cache);
         // A skipped file is never read again, so a file with no answer from Git stops the run before it.
         if (!owned.ok && owned.error.code === 'GIT_FAILED') return owned;
-        if (!owned.ok || !owned.value) {
+        if (!owned.ok || owned.value !== 'this-project') {
           skipped += 1;
         } else {
           bytes += candidate.size;

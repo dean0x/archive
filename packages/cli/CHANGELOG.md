@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- The archive no longer records a `NOT_A_PROJECT` error for a session that has just started. The start waits in the queue until Claude Code writes the folder of the session, for one day at most. A session that ends without a folder, or that belongs to another folder, is still an error.
+- A command ends with no error text if the reader closes the pipe early, as in `archive recall search --help | head`.
+- If `init` finds no `claude` command in a Git project, it says so and tells you what to do. In a folder without Git, `init` still succeeds. It now tells you if it could not register the MCP server because `claude` did not run.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added
