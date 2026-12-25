@@ -133,6 +133,23 @@ it('counts the queue backlog and reports a capture as stale when nobody drains i
   expect(report()).toMatchObject({ queue: { backlog: 0 }, capture: { stale: false } });
 });
 
+it('does not report a capture as stale while the only item waits for the first cwd of its session', async () => {
+  mkdirSync(archiveFile(NAMES.queueDir), { mode: 0o700 });
+  writeSession(p.root, SESSION, [{ type: 'mode', mode: 'normal' }]);
+  queue(p, 'SessionStart', SESSION);
+  await runWorkerOk(p);
+  expect(report()).toMatchObject({ queue: { backlog: 1 }, capture: { stale: false }, errorLog: { lines: 0 } });
+  queue(p, 'Stop', SESSION);
+  expect(report()).toMatchObject({ queue: { backlog: 2 }, capture: { stale: true } });
+});
+
+it('reports a capture as stale when a session has waited more than a day for its first cwd', () => {
+  mkdirSync(archiveFile(NAMES.queueDir), { mode: 0o700 });
+  writeSession(p.root, SESSION, [{ type: 'mode', mode: 'normal' }]);
+  queue(p, 'SessionStart', SESSION, { queuedAt: Date.now() - 25 * 60 * 60 * 1_000 });
+  expect(report()).toMatchObject({ queue: { backlog: 1 }, capture: { stale: true } });
+});
+
 it('reports the bytes of a known source that the archive has not captured yet', async () => {
   const path = writeSession(p.root, SESSION, turn(p.root, 1));
   queue(p, 'Stop', SESSION);

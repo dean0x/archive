@@ -3,11 +3,13 @@ import { NAMES, err, ok, parseSessionId, parseSubagentFileName } from '@internal
 import type { ProjectRef, Result, SessionId } from '@internal/contract';
 import { listSourceDir, statPath } from '../fsx.js';
 import type { SessionSource } from '../parser/session.js';
-import { belongsToProject } from './source-root.js';
+import { sourceOwner } from './source-root.js';
 import type { RootCache } from './source-root.js';
 
 const MAX_SUBAGENT_NAMES = 10_000;
 const MAX_SUBAGENT_SOURCES = 1_000;
+/** A SessionStart item waits this long for the first `cwd` of its session. After that, the item is invalid. */
+export const CWD_WAIT_MAX_MS = 24 * 60 * 60 * 1_000;
 
 export interface LocatedSession {
   /** The folder of the main source, as a name under the source root. */
@@ -15,6 +17,11 @@ export interface LocatedSession {
   readonly main: SessionSource;
   /** Every subagent file of the session that is a regular file, in name order. */
   readonly subagents: readonly SessionSource[];
+}
+
+interface LocateOptions {
+  readonly requireAll?: boolean;
+  readonly canRead?: (() => boolean) | undefined;
 }
 
 function isRegularFile(path: string): Result<boolean> {
@@ -46,16 +53,17 @@ function subagentSources(folderPath: string, sessionId: SessionId, requireAll: b
  * Compute the sources of a session from its id alone (contract 9.1b), never from a queue item: the main source is
  * `<source root>/<folder>/<session_id>.jsonl` in one of the accepted folders, a regular file whose first entry `cwd`
  * resolves to this project. The subagent sources lie next to it. A session that no folder holds gives `NOT_FOUND`. If
- * no folder is known to hold it and Git gave no answer for one, the result is `GIT_FAILED`.
+ * no folder is known to hold it and Git gave no answer for one, the result is `GIT_FAILED`. If the only file of the
+ * session has no `cwd` yet, the result is `no-cwd-yet`: Claude Code can still write it.
  */
-export function locateSession(
-  p: ProjectRef, root: string, folders: readonly string[], sessionId: SessionId, cache?: RootCache,
-  options: { readonly requireAll?: boolean; readonly canRead?: (() => boolean) | undefined } = {},
-): Result<LocatedSession> {
+export function findSession(
+  p: ProjectRef, root: string, folders: readonly string[], sessionId: SessionId, cache?: RootCache, options: LocateOptions = {},
+): Result<LocatedSession | 'no-cwd-yet'> {
   const id = parseSessionId(sessionId);
   if (!id.ok) return id;
   let refusal: 'NOT_FOUND' | 'UNTRUSTED_FILE' | 'NOT_A_PROJECT' = 'NOT_FOUND';
   let gitFailed = false;
+  let noCwdYet = false;
   for (const folder of folders) {
     const folderPath = join(root, folder);
     const path = join(folderPath, `${id.value}${NAMES.jsonlSuffix}`);
@@ -66,13 +74,17 @@ export function locateSession(
     }
     if (!regular.value) continue;
     if (options.canRead?.() === false) return err('NOT_ACTIVE');
-    const owned = belongsToProject(p, path, cache);
+    const owned = sourceOwner(p, path, cache);
     if (!owned.ok) {
       gitFailed = gitFailed || owned.error.code === 'GIT_FAILED';
       refusal = owned.error.code === 'UNTRUSTED_FILE' ? 'UNTRUSTED_FILE' : 'NOT_A_PROJECT';
       continue;
     }
-    if (!owned.value) {
+    if (owned.value === 'unknown') {
+      noCwdYet = true;
+      continue;
+    }
+    if (owned.value === 'other') {
       refusal = 'NOT_A_PROJECT';
       continue;
     }
@@ -80,5 +92,13 @@ export function locateSession(
     if (!subagents.ok) return subagents;
     return ok({ folder, main: { key: 'main', path }, subagents: subagents.value });
   }
-  return err(gitFailed ? 'GIT_FAILED' : refusal);
+  if (gitFailed) return err('GIT_FAILED');
+  return noCwdYet && refusal === 'NOT_FOUND' ? ok('no-cwd-yet') : err(refusal);
+}
+
+/** `findSession` for a caller that needs the sources now: a session with no `cwd` yet is `NOT_A_PROJECT`. */
+export function locateSession(...args: Parameters<typeof findSession>): Result<LocatedSession> {
+  const found = findSession(...args);
+  if (!found.ok) return found;
+  return found.value === 'no-cwd-yet' ? err('NOT_A_PROJECT') : ok(found.value);
 }

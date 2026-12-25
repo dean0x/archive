@@ -51,15 +51,17 @@ function cwdInHead(head: Buffer): { readonly cwd: string | undefined; readonly l
  * The `cwd` of the first entry of a source that has one, within the first lines. A transcript of a resumed session may
  * begin with entries that carry no `cwd`, so the read goes on for a bounded number of lines. A head that ends inside
  * a long entry is read again with the larger size, so a long first prompt does not hide the session.
+ * `undefined` means that the file is still short: a later line can bring the `cwd`. A source whose lead has no `cwd`
+ * never gets one, and that is `BAD_INPUT`.
  */
-export function sourceCwd(path: string): Result<string> {
+export function sourceCwd(path: string): Result<string | undefined> {
   for (const size of HEAD_STEPS) {
     const head = readSourceHead(path, size);
     if (!head.ok) return head;
     const found = cwdInHead(head.value);
     if (found.cwd !== undefined) return ok(found.cwd);
-    // The whole file, or all the lead lines, without a cwd decides.
-    if (head.value.length < size || found.lines >= LEAD_LINES) break;
+    if (found.lines >= LEAD_LINES) break;
+    if (head.value.length < size) return ok(undefined);
   }
   return err('BAD_INPUT');
 }
@@ -76,14 +78,18 @@ function rootOf(cwd: string): Result<string | undefined> {
  */
 export type RootCache = Map<string, Result<string | undefined>>;
 
+/** `unknown` is a source with no `cwd` yet. */
+export type SourceOwner = 'this-project' | 'other' | 'unknown';
+
 /**
- * True if the first entry `cwd` of the source resolves to the root of this project (contract 2.1). When Git gives no
- * answer, the owner is not known: that is `GIT_FAILED`, never `false`.
+ * The owner of a source: this project if the first entry `cwd` resolves to its root (contract 2.1). When Git gives no
+ * answer, the result is `GIT_FAILED`, never `other`.
  */
-export function belongsToProject(p: ProjectRef, path: string, cache: RootCache = new Map()): Result<boolean> {
+export function sourceOwner(p: ProjectRef, path: string, cache: RootCache = new Map()): Result<SourceOwner> {
   const cwd = sourceCwd(path);
   if (!cwd.ok) return cwd;
+  if (cwd.value === undefined) return ok('unknown');
   const known = cache.get(cwd.value) ?? rootOf(cwd.value);
   cache.set(cwd.value, known);
-  return known.ok ? ok(known.value === p.root) : known;
+  return known.ok ? ok(known.value === p.root ? 'this-project' : 'other') : known;
 }

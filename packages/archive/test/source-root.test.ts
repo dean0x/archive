@@ -1,11 +1,11 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { NAMES } from '@internal/contract';
+import { NAMES, ok } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { checkActiveProject } from '../src/project.js';
-import { belongsToProject, encodeFolderName, sourceCwd, sourceRoot } from '../src/capture/source-root.js';
+import { encodeFolderName, sourceCwd, sourceOwner, sourceRoot } from '../src/capture/source-root.js';
 import type { RootCache } from '../src/capture/source-root.js';
 
 let base: string;
@@ -76,7 +76,7 @@ describe('encodeFolderName', () => {
   });
 });
 
-describe('sourceCwd and belongsToProject', () => {
+describe('sourceCwd and sourceOwner', () => {
   const file = (name: string, content: string): string => {
     const path = join(base, name);
     writeFileSync(path, content, { mode: 0o644 });
@@ -130,21 +130,23 @@ describe('sourceCwd and belongsToProject', () => {
     ['a file with no cwd', '{"type":"user"}\n'],
     ['a cwd that is not text', '{"type":"user","cwd":7}\n'],
     ['a file that is not JSON', 'not json\n'],
-  ])('refuses %s', (_label, content) => {
-    const result = sourceCwd(file('b.jsonl', content));
-    expect(result.ok ? 'ok' : result.error.code).toBe('BAD_INPUT');
+    ['an empty file', ''],
+  ])('finds no cwd yet in %s', (_label, content) => {
+    expect(sourceCwd(file('b.jsonl', content))).toEqual(ok(undefined));
   });
 
-  it('is true for a source whose cwd resolves to the project, and false for another project', () => {
+  it('names the owner of a source from its cwd: this project, another one, or not known yet', () => {
     const p = unwrap(checkActiveProject(initializedRoot(true)));
     const other = unwrap(checkActiveProject(initializedRoot(true)));
     const mine = file('c.jsonl', `${JSON.stringify({ type: 'user', cwd: p.root })}\n`);
     const theirs = file('d.jsonl', `${JSON.stringify({ type: 'user', cwd: other.root })}\n`);
     const gone = file('e.jsonl', `${JSON.stringify({ type: 'user', cwd: join(p.root, 'gone') })}\n`);
+    const early = file('f.jsonl', '{"type":"mode"}\n');
     const cache: RootCache = new Map();
-    expect(unwrap(belongsToProject(p, mine, cache))).toBe(true);
-    expect(unwrap(belongsToProject(p, theirs, cache))).toBe(false);
-    expect(unwrap(belongsToProject(p, gone, cache))).toBe(false);
+    expect(sourceOwner(p, mine, cache)).toEqual(ok('this-project'));
+    expect(sourceOwner(p, theirs, cache)).toEqual(ok('other'));
+    expect(sourceOwner(p, gone, cache)).toEqual(ok('other'));
+    expect(sourceOwner(p, early, cache)).toEqual(ok('unknown'));
     expect(cache.size).toBe(3);
     rmSync(p.root, { recursive: true });
     rmSync(other.root, { recursive: true });
