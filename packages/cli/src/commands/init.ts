@@ -7,10 +7,10 @@ import { failure, success } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
 
 const MCP_FOREIGN = 'An MCP entry with the name of this tool exists and is not ours. It stays as it is. Recall works through the CLI only.';
-const MCP_UNAVAILABLE = 'The MCP entry is not confirmed: the claude command is not on PATH, or it failed. Recall works through the CLI only. Check that claude runs, then run archive init again.';
+const MCP_UNAVAILABLE = 'The MCP entry is not confirmed: the claude command is not on PATH, or it failed. Recall works through the CLI only. Check that claude runs, then run the same command again.';
 const claudeMissing = (): CommandResult => ({ exitCode: 1, stdout: [], stderr: [
   'NOT_FOUND: The claude command is not on PATH. The archive needs it in a Git project.',
-  'Install Claude Code, or add the folder of claude to PATH. A folder inside the project does not count. Then run archive init again.',
+  'Install Claude Code, or add the folder of claude to PATH. A folder inside the project does not count. Then run the same command again.',
 ] });
 const STAND_ALONE_SCOPE = 'the archive stores all sessions of this project, also earlier ones that Claude Code still keeps, and also those from a time when storage was off.';
 const managedInitRefusal = (): CommandResult => ({ exitCode: 1, stdout: [], stderr: [
@@ -22,8 +22,8 @@ const managedInitRefusal = (): CommandResult => ({ exitCode: 1, stdout: [], stde
  * the data folder, the install step of each module, the record and replacement of the hook entries, and the recall
  * MCP registration (9.6). A second run changes nothing and says so. In a Git project, the curation install needs
  * `claude`, and `init` stops without it. The registration never fails `init`: with no `claude`, or with a failed
- * `claude` call, recall stays CLI only, and `init` and `doctor` report it. An entry with our name that is not ours
- * stays, and `init` says so.
+ * `claude` call, recall stays CLI only and `doctor` reports it. `init` also says so when `claude` gave no answer. An
+ * entry with our name that is not ours stays, and `init` says so.
  */
 export async function runInit(context: CommandContext, model?: CuratorModel, standAlone = false): Promise<CommandResult> {
   const env = context.env ?? process.env;

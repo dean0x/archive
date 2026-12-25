@@ -30,12 +30,12 @@ import { acquireWorkerPid, releaseWorkerPid, touchWorkerPid } from './pid.js';
 import type { PidOptions } from './pid.js';
 import {
   QUEUE_BOUND, claimOverflow, listQueue, raiseOverflow, readQueueItem, releaseOverflow, removeQueueEntries,
-  removeStaleTemps, timeOf,
+  isYoungerThan, removeStaleTemps,
 } from './queue.js';
 import type { QueueListing } from './queue.js';
 import { hasConsentMark, readConsent } from './consent.js';
 import type { Consent } from './consent.js';
-import { findSession, locateSession } from './session-source.js';
+import { CWD_WAIT_MAX_MS, findSession, locateSession } from './session-source.js';
 import { sourceRoot } from './source-root.js';
 import type { RootCache } from './source-root.js';
 import { hookFileSync } from './sync-hook.js';
@@ -53,8 +53,8 @@ const MAX_CONFLICTS = 5;
 export const MAX_RUNNERS = 16;
 /** An item waits this long for an answer from Git. Claude Code keeps a transcript for 30 days by default. */
 const GIT_WAIT_MAX_MS = 30 * 24 * 60 * 60 * 1_000;
-/** A SessionStart item waits this long for the first `cwd` of its session. After that, the item is invalid. */
-const CWD_WAIT_MAX_MS = 24 * 60 * 60 * 1_000;
+/** A SessionStart item that waits for a `cwd` starts the scans only while it is this new, not in each later run. */
+const NEW_START_MS = 60 * 1_000;
 const NEW_PASS: OverflowProgress = Object.freeze({ after_session_id: null, catchup_complete: false, backfill: {} });
 
 /** Every field is an injected option. A test passes the seams. The bin passes none. */
@@ -372,11 +372,20 @@ function readChunk(context: Context, stray: readonly string[], names: readonly s
 
 type Settled = { readonly remove: readonly string[] } | { readonly fatal: ErrorCode };
 
-/** The items that can still wait, and those past the limit. A time that far in the future is past it too. */
+/** The items that can still wait, and those past the limit. */
 function splitByAge(names: readonly string[], limitMs: number): [waiting: string[], expired: string[]] {
-  const now = Date.now();
-  const isWaiting = (name: string): boolean => Math.abs(now - timeOf(name)) <= limitMs;
-  return [names.filter(isWaiting), names.filter(name => !isWaiting(name))];
+  const waiting = names.filter(name => isYoungerThan(name, limitMs));
+  return [waiting, names.filter(name => !waiting.includes(name))];
+}
+
+/**
+ * The scans do not need the session of the item. The first SessionStart of a project may find no transcript yet. A
+ * start that waits stays in the queue, so it is due when it is new and again when it leaves, but not in between.
+ */
+function startsScans(group: Group, outcome: GroupOutcome): boolean {
+  if (outcome.kind === 'fatal' || !group.items.some(item => item.event === 'SessionStart')) return false;
+  return outcome.kind !== 'waiting' ||
+    group.names.some(name => isYoungerThan(name, NEW_START_MS) || !isYoungerThan(name, CWD_WAIT_MAX_MS));
 }
 
 /** Count the outcome of one group and name the items that leave the queue. A fatal outcome stops the drain. */
@@ -385,8 +394,7 @@ function settleGroup(context: Context, group: Group, outcome: GroupOutcome): Set
   if ((outcome.kind === 'invalid' || outcome.kind === 'retry' || outcome.kind === 'waiting') && context.consent?.isCurrent() === false) {
     return { fatal: STALE_CONSENT.code };
   }
-  // The scans do not need the session of the item. The first SessionStart of a project may find no transcript yet.
-  if (outcome.kind !== 'fatal' && group.items.some(item => item.event === 'SessionStart')) {
+  if (startsScans(group, outcome)) {
     context.catchUpDue = true;
     context.backfillDue = context.consent === undefined;
   }

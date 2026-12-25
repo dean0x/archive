@@ -5,8 +5,8 @@ import type { ErrorCode, HookEvent, ProjectRef, Result } from '@internal/contrac
 import { acceptedSourceFolders } from '../capture/backfill.js';
 import { CATCHUP_SESSIONS, knownSessions } from '../capture/catchup.js';
 import { workerPidState } from '../capture/pid.js';
-import { listQueue, readQueueItem } from '../capture/queue.js';
-import { findSession, locateSession } from '../capture/session-source.js';
+import { isYoungerThan, listQueue, readQueueItem } from '../capture/queue.js';
+import { CWD_WAIT_MAX_MS, findSession, locateSession } from '../capture/session-source.js';
 import { sourceRoot } from '../capture/source-root.js';
 import type { RootCache } from '../capture/source-root.js';
 import { readErrorLog } from '../errlog.js';
@@ -320,8 +320,8 @@ function reportQueue(p: ProjectRef): DoctorReport['queue'] {
 }
 
 /**
- * True if every item is the start of a session with no `cwd` yet. The worker keeps such an item for the next capture,
- * so the queue is not stale.
+ * True if every item is the start of a session with no `cwd` yet, within the time that the worker keeps such an item
+ * for the next capture. The queue is then not stale.
  */
 function onlyWaitingStarts(p: ProjectRef, env: NodeJS.ProcessEnv): boolean {
   const listing = listQueue(p);
@@ -332,6 +332,7 @@ function onlyWaitingStarts(p: ProjectRef, env: NodeJS.ProcessEnv): boolean {
   if (!folders.ok) return false;
   const cache: RootCache = new Map();
   return listing.value.items.every(name => {
+    if (!isYoungerThan(name, CWD_WAIT_MAX_MS)) return false;
     const item = readQueueItem(p, name);
     if (!item.ok || item.value.event !== 'SessionStart') return false;
     const found = findSession(p, root.value, folders.value, item.value.session_id, cache);

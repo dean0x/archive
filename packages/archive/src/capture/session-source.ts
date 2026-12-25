@@ -8,6 +8,8 @@ import type { RootCache } from './source-root.js';
 
 const MAX_SUBAGENT_NAMES = 10_000;
 const MAX_SUBAGENT_SOURCES = 1_000;
+/** A SessionStart item waits this long for the first `cwd` of its session. After that, the item is invalid. */
+export const CWD_WAIT_MAX_MS = 24 * 60 * 60 * 1_000;
 
 export interface LocatedSession {
   /** The folder of the main source, as a name under the source root. */

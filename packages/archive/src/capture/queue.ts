@@ -188,6 +188,11 @@ export function timeOf(name: string): number {
   return Number(name.slice(0, name.indexOf('-')));
 }
 
+/** True if the item is at most this old. A time that far in the future is past the limit too. */
+export function isYoungerThan(name: string, limitMs: number): boolean {
+  return Math.abs(Date.now() - timeOf(name)) <= limitMs;
+}
+
 /** One readdir. The worker lists only names that do not start with a dot, plus the dot names that it owns. */
 export function listQueue(p: ProjectRef, bound: number = QUEUE_BOUND): Result<QueueListing> {
   const files = checkWriterFiles(p);

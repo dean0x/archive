@@ -259,7 +259,7 @@ describe('managed capture', () => {
     writeSession(p.root, SESSION, turn(p.root, 1));
     queue(p, 'Stop', SESSION);
     const names = queueNames(p);
-    const locate = vi.spyOn(sessionSource, 'locateSession').mockImplementationOnce(() => {
+    const locate = vi.spyOn(sessionSource, 'findSession').mockImplementationOnce(() => {
       consent('off');
       return err(code);
     });
@@ -780,6 +780,20 @@ describe('invalid items', () => {
       queue(p, 'Stop', sid(1));
       expect(await runWorkerOk(p)).toMatchObject({ done: 2 });
       expect(storedEvents(p, SESSION)).toHaveLength(2);
+    });
+
+    it.each([
+      ['starts the catch-up when it is new', 0, 4],
+      ['does not repeat the catch-up while it waits', 2 * 60 * 60 * 1_000, 2],
+    ])('%s', async (_label, ageMs, events) => {
+      const known = writeSession(p.root, sid(1), turn(p.root, 2));
+      queue(p, 'Stop', sid(1));
+      await runWorkerOk(p);
+      appendSourceFile(known, jsonl(turn(p.root, 3)));
+      writeSession(p.root, SESSION, [early]);
+      queue(p, 'SessionStart', SESSION, { queuedAt: Date.now() - ageMs });
+      expect(await runWorkerOk(p)).toMatchObject({ done: 0, invalid: 0 });
+      expect(storedEvents(p, sid(1))).toHaveLength(events);
     });
 
     it.each(['Stop', 'SessionEnd'] as const)('is an error when it has no cwd at its %s', async event => {

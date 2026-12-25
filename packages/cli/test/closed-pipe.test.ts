@@ -21,7 +21,7 @@ function fresh(git = false): string {
 /** Run the built bin with one output that its reader closed before the first write, as `head` can do. */
 function runClosed(cwd: string, closed: 'stdout' | 'stderr', ...args: string[]) {
   return new Promise<{ status: number | null; signal: NodeJS.Signals | null; other: string }>((resolve, reject) => {
-    const child = spawn(process.execPath, [builtBin, ...args], {
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', builtBin, ...args], {
       cwd, shell: false, stdio: ['ignore', 'pipe', 'pipe'], timeout: SPAWN_KILL_MS, killSignal: 'SIGKILL',
     });
     child[closed].destroy();

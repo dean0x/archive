@@ -124,7 +124,7 @@ describe('init', () => {
     const root = fresh();
     vi.stubEnv('PATH', envWithoutClaude()['PATH']);
     expect(await runInit(context(root))).toMatchObject({
-      exitCode: 0, stdout: ['initialized', expect.stringMatching(/claude command is not on PATH.*run archive init again/u)], stderr: [],
+      exitCode: 0, stdout: ['initialized', expect.stringMatching(/claude command is not on PATH.*run the same command again/u)], stderr: [],
     });
     expect(existsSync(join(root, '.mcp.json'))).toBe(false);
     expect(readFileSync(settingsPath(root), 'utf8')).not.toContain('enabledMcpjsonServers');
@@ -138,7 +138,7 @@ describe('init', () => {
     expect(run).toMatchObject({ exitCode: 1, stdout: [] });
     expect(run.stderr).toEqual([
       'NOT_FOUND: The claude command is not on PATH. The archive needs it in a Git project.',
-      expect.stringMatching(/^Install Claude Code, or add the folder of claude to PATH\..*run archive init again\.$/u),
+      expect.stringMatching(/^Install Claude Code, or add the folder of claude to PATH\..*run the same command again\.$/u),
     ]);
     expect(existsSync(settingsPath(root))).toBe(false);
     vi.stubEnv('PATH', fake.env['PATH']);
