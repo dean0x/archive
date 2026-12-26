@@ -16,9 +16,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - A new session no longer logs an error before its transcript exists.
-- The curator keeps a note with a normal sentence such as "Make sure the lock is held". It refused such a note before, because `make` is also a command.
 - One bad note no longer loses the other notes of the same answer. A note that depends on the bad note stays out too.
-- The curator now reads an answer with a code fence or text around its one JSON object.
+- The curator now reads an answer with a code fence around its one JSON object, or with text on other lines.
 - A run that saves no note because all notes are refused no longer looks like a good call.
 
 ## [0.2.1] - 2026-12-25

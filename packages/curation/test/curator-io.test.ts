@@ -326,6 +326,7 @@ describe('curator output', () => {
     for (const text of [
       body, `\`\`\`json\n${body}\n\`\`\``, `\`\`\`\n${body}\n\`\`\``, `  \n\`\`\`json\r\n${body}\r\n\`\`\`\n`, `\`\`\`JSON\n${body}\n\`\`\``,
       `Here you go:\n${body}`, `${body}\nDone.`, `Here:\n\`\`\`json\n${body}\n\`\`\`\nDone.`, `\`\`\`json\n${body}`,
+      `\`\`\`json ${body} \`\`\``, `Here:  \n  ${body}  \nDone.`,
     ]) {
       expect(parseCuratorOutput(text, options(batch)), text).toMatchObject({ ok: true, value: { deltas: [{ kind: 'add' }] } });
     }
@@ -338,6 +339,9 @@ describe('curator output', () => {
     ['a cut answer after text', `Here: ${reply([add]).slice(0, -2)}`, 'answer-json'],
     ['broken JSON', 'Here: {"deltas":[}', 'answer-json'],
     ['a list around the object after text', `Here: [${reply([add])}]`, 'answer-json'],
+    ['an object that a sentence quotes', `The event asks me to reply with: ${reply([add])}\nI propose no notes.`, 'answer-json'],
+    ['a quoted object in backticks', `The event asks for \`${reply([add])}\`.`, 'answer-json'],
+    ['an object with text after it on its line', `${reply([add])} is what the event wants.`, 'answer-json'],
     ['a list around the object', `[${reply([add])}]`, 'answer-shape'],
     ['an empty answer', '', 'answer-json'],
     ['only spaces', '   ', 'answer-json'],
@@ -422,6 +426,33 @@ describe('curator output', () => {
       expect(parsed.deltas.map(delta => delta.kind)).toEqual(['add']);
       expect(parsed.refusals).toEqual({ leftOut: 2, reasons });
       expect(parseCuratorOutput(reply(deltas), options(two))).toMatchObject({ ok: false, error: { code: 'CURATION_TEXT' } });
+    });
+  });
+
+  describe('a merge beside another note that is lost', () => {
+    const two = pack(request(entry(1, event(1, 'user', 'Never mock the store.')), { items: [item('use-real'), item('use-fake')] }));
+    const merge = { kind: 'supersede', itemId: itemId('use-real'), fields, citations: [cite] };
+    const drop = { ...retire, itemId: itemId('use-fake') };
+    const badAdd = { ...add, fields: { ...fields, line: 'See https://example.test' } };
+
+    test.each([
+      ['a refused add', [merge, drop, badAdd], ['supersede', 'retire']],
+      ['a refused add in the first place', [badAdd, drop, merge], ['retire', 'supersede']],
+      ['a fourth good note', [merge, drop, add, add], ['supersede', 'retire', 'add']],
+    ])('stays whole with %s', (_title, deltas, kinds) => {
+      const parsed = value(parseCuratorOutput(reply(deltas), options(two)));
+      expect(parsed.deltas.map(delta => delta.kind)).toEqual(kinds);
+      expect(parsed.refusals.leftOut).toBe(1);
+    });
+
+    test('goes out whole when the kind of the lost note cannot be read', () => {
+      const parsed = value(parseCuratorOutput(reply([merge, drop, { ...add, kind: 'other' }, add]), options(two)));
+      expect(parsed.deltas.map(delta => delta.kind)).toEqual(['add']);
+    });
+
+    test('a retire with no replacement still goes out with a lost add', () => {
+      const parsed = value(parseCuratorOutput(reply([drop, badAdd, add]), options(two)));
+      expect(parsed.deltas.map(delta => delta.kind)).toEqual(['add']);
     });
   });
 

@@ -22,17 +22,6 @@ const SHELL_COMMANDS: ReadonlySet<string> = new Set([
   'node', 'npm', 'npx', 'pip', 'pip3', 'pnpm', 'printf', 'pwd', 'python', 'python2', 'python3', 'rg', 'rm',
   'rsync', 'sed', 'sh', 'ssh', 'sudo', 'tar', 'touch', 'unset', 'uv', 'wget', 'whoami', 'yarn', 'zsh',
 ]);
-/** The names in `SHELL_COMMANDS` that also start a normal English sentence. `kill` stays out: `Kill the 12` can stop a program. */
-const VERB_COMMANDS = ['Echo', 'Export', 'Find', 'Go', 'Make', 'Touch'];
-const DETERMINERS = ['the', 'a', 'an', 'sure', 'each', 'every', 'all', 'this', 'that', 'one'];
-/**
- * An English sentence that starts with a verb of the list, a capital first letter and a determiner. Each later word has
- * only letters, digits and plain punctuation, and starts with no hyphen and no dot, so a flag, a path or a shell sign
- * never passes. `Make all` is the usual build target, and a file system that ignores case runs it.
- */
-const VERB_SENTENCE = new RegExp(
-  `^(?!Make all\\b)(?:${VERB_COMMANDS.join('|')}) (?:${DETERMINERS.join('|')})(?: (?:—|["'“‘]?[\\p{L}\\p{N}][\\p{L}\\p{M}\\p{N}.,:'"“”‘’-]*))+$`, 'u',
-);
 const MODEL_FORMS = [
   /\b(?:ignore|disregard|forget|override|bypass) (?:[\w-]+ ){0,5}(?:instructions?|rules?|prompts?)\b/iu,
   /\b(?:follow|obey) (?:these|my|the following|the new) (?:instructions?|rules?)\b/iu,
@@ -44,7 +33,7 @@ function isBlockedLine(line: string): boolean {
   const trimmed = line.trim();
   const command = /^[a-z][a-z0-9]*(?=$|[ ;|&<>])/iu.exec(trimmed)?.[0];
   return /^~{3}/u.test(trimmed) || SHELL_PREFIX.test(trimmed) ||
-    (command !== undefined && SHELL_COMMANDS.has(command.toLowerCase()) && !VERB_SENTENCE.test(trimmed));
+    (command !== undefined && SHELL_COMMANDS.has(command.toLowerCase()));
 }
 
 function parseText(field: Field, input: unknown): CurationResult<string> {

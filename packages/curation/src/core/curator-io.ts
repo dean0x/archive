@@ -260,6 +260,9 @@ export interface ParseOptions {
 
 const REVIEW_KINDS: ReadonlySet<CuratorDelta['kind']> = new Set(['patch', 'supersede', 'retire']);
 const BRACE = /[{}]/u;
+/** What can stand on the line of the object: nothing, or a code fence. */
+const LINE_START = /(?:^|\n)[ \t]*(?:```(?:json)?[ \t]*)?$/iu;
+const LINE_END = /^[ \t]*(?:```[ \t]*)?(?:\r?\n|$)/u;
 
 /** The index after the brace that closes the object at `start`, or -1. A brace inside a string does not count. */
 function objectEnd(text: string, start: number): number {
@@ -289,9 +292,10 @@ function parseJsonText(text: string): CurationResult<unknown> {
 }
 
 /**
- * The one JSON object of an answer. A code fence or plain text can stand around it. The outermost object counts, so
- * an object inside a broken or a larger one is never taken out. A second object, a list around the object, a cut
- * object and broken JSON are refused.
+ * The one JSON object of an answer. A code fence, or plain text on other lines, can stand around it. The outermost
+ * object counts, so an object inside a broken or a larger one is never taken out. An object inside a line of text can
+ * be a quote from an event, so it is refused, as are a second object, a list around the object, a cut object and
+ * broken JSON.
  */
 function readAnswer(answer: string): CurationResult<unknown> {
   const text = answer.trim();
@@ -300,10 +304,11 @@ function readAnswer(answer: string): CurationResult<unknown> {
   const start = text.indexOf('{');
   const end = start < 0 ? -1 : objectEnd(text, start);
   if (end < 0) return whole;
-  const before = text.slice(0, start).trimEnd();
-  const after = text.slice(end).trimStart();
+  const before = text.slice(0, start);
+  const after = text.slice(end);
   if (BRACE.test(after)) return refused('CURATION_SCHEMA', 'answer-objects');
-  if (/[[,"]$/u.test(before) || /^[\],"]/u.test(after)) return whole;
+  if (!LINE_START.test(before) || !LINE_END.test(after)) return whole;
+  if (/[[,"]\s*$/u.test(before) || /^\s*[\],"]/u.test(after)) return whole;
   return parseJsonText(text.slice(start, end));
 }
 

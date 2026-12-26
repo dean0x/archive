@@ -25,9 +25,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - The worker follows the recorded Claude launcher after an update.
 - If the active list is full, a note can wait as a candidate. If the candidate list is full, skip that addition or replacement and keep the rest of the reply.
-- The curator keeps a note with a normal sentence such as "Make sure the lock is held". It refused such a note before, because `make` is also a command.
 - One bad note no longer loses the other notes of the same answer. A note that depends on the bad note stays out too.
-- The curator now reads an answer with a code fence or text around its one JSON object.
+- The curator now reads an answer with a code fence around its one JSON object, or with text on other lines.
 - A run that saves no note because all notes are refused no longer looks like a good call.
 
 ### Removed

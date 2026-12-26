@@ -1574,6 +1574,22 @@ describe('a note that the commit step refuses', () => {
     expect(callLog(rig)).toEqual([commitLine(2, 'rule-evidence', 'note-linked')]);
   });
 
+  it('saves a merge beside an add that finds no candidate place', async () => {
+    const { rig, ids } = rigWith([...candidates(50), active('first'), active('other')]);
+    const merge = kept(ids);
+    if (merge.kind !== 'add') throw new Error('The helper makes an add delta');
+    rig.script(answer(() => [
+      { kind: 'supersede', itemId: itemId('first'), citations: merge.citations, fields: merge.fields },
+      retire('other', ids), oneSession(ids, 'No candidate place'),
+    ]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    expect([stateOf(rig, 'first'), stateOf(rig, 'other')]).toEqual(['deprecated', 'retired']);
+    expect(rows(rig, "SELECT state FROM items WHERE title = 'Keep this one'")).toEqual([{ state: 'active' }]);
+    expect(callLog(rig)).toEqual([commitLine(1, 'rule-full')]);
+  });
+
   it('plans again from the start, so a note fits the candidate place of a note that was left out', async () => {
     const { rig, ids } = rigWith([...candidates(49), active('first'), active('fixed', { pinned: true })]);
     rig.script(answer(() => [replace('first', ids), retire('fixed', ids), oneSession(ids, 'Fits now')]));

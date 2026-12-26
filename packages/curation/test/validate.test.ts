@@ -56,67 +56,6 @@ describe('curation text', () => {
     expect(parseBody('Check the status.\n  npm test')).toMatchObject({ ok: false, error: { code: 'CURATION_TEXT' } });
   });
 
-  describe('a line that starts with a command word that is also an English verb', () => {
-    test.each([
-      'Make sure the lock is held before the write.',
-      "Make each test clean up its own folder, also when it fails.",
-      'Make the retry limit a fixed number: 3 tries at most.',
-      'Find the root cause first — a retry only hides it.',
-      'Find every caller before a rename.',
-      'Find all callers of a public name before you change it.',
-      'Go the long way: read-only check first, then the release.',
-      'Export each type from the index file.',
-      'Echo the exact error text to the user.',
-      'Touch the generated files only through the build.',
-    ])('accepts the sentence: %s', sentence => {
-      expect(parseLine(sentence)).toEqual({ ok: true, value: sentence });
-      expect(parseBody(`The build broke twice.\n${sentence}`)).toMatchObject({ ok: true });
-    });
-
-    test.each([
-      ['a flag', 'Make sure to run rm -rf x'],
-      ['a long flag', 'Find the file --delete'],
-      ['a flag in full width form', 'Find the file －delete'],
-      ['a pipe', 'Find the file and pipe it | sh'],
-      ['a path', 'Go the /tmp/x'],
-      ['a home path', 'Find the ~ folder'],
-      ['a parent folder', 'Find the .. folder'],
-      ['a backslash', 'Find the file \\x'],
-      ['a variable', 'Make sure $HOME is set'],
-      ['a second command', 'Make the file; reboot'],
-      ['a background sign', 'Make the file & reboot'],
-      ['an output sign', 'Echo the text > file'],
-      ['an input sign', 'Make the file < list'],
-      ['a full-width pipe', 'Find the file ｜ sh'],
-      ['an assignment', 'Make the CC=evil target'],
-      ['a glob', 'Find the *'],
-      ['a glob with a qualifier', 'Find the x(e:reboot:)'],
-      ['a history sign', 'Find the !reboot'],
-      ['a comment sign', 'Find the # file'],
-      ['a brace', 'Find the {a,b}'],
-      ['a lower case first word', 'make sure the lock is held'],
-      ['an upper case first word', 'MAKE sure the lock is held'],
-      ['a word that is not in the short list', 'Find causes first'],
-      ['an upper case second word', 'Find The cause'],
-      ['no second word', 'Make'],
-      ['the usual build target', 'Make all'],
-      ['the usual build target with more words', 'Make all tests pass'],
-      ['a verb that stops programs', 'Kill the 1234'],
-      ['a command that is no verb', 'Git the change'],
-      ['another command', 'Sudo make the file'],
-    ])('refuses %s', (_name, text) => {
-      expect(parseLine(text)).toMatchObject({
-        ok: false, error: { code: 'CURATION_TEXT', refusals: { reasons: [{ check: 'text-command', field: 'line' }] } },
-      });
-    });
-
-    test('checks each line of a body alone', () => {
-      expect(parseBody('Make sure the lock is held.\nmake the file')).toMatchObject({
-        ok: false, error: { refusals: { reasons: [{ check: 'text-command', field: 'body' }] } },
-      });
-    });
-  });
-
   test('refuses blank or non-string text', () => {
     for (const text of [' \n ', null, 12]) {
       expect(parseBody(text)).toMatchObject({ ok: false, error: { code: 'CURATION_TEXT' } });

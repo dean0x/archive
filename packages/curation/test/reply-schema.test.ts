@@ -128,7 +128,7 @@ describe('the form of the answer and the strict check agree', () => {
   // A form that is refused can lose the whole answer. These limits belong to the check of each note.
   it.each([
     ['a long title', { ...NOTES.add, fields: { ...fields, title: 't'.repeat(81) } }],
-    ['a line that starts with a command word', { ...NOTES.add, fields: { ...fields, line: 'Find causes first.' } }],
+    ['a line that starts with a command word', { ...NOTES.add, fields: { ...fields, line: 'Find the cause first.' } }],
     ['a body with a file name', { ...NOTES.add, fields: { ...fields, body: 'The port is in config.json now.' } }],
     ['a citation of the wrong form', { ...NOTES.add, citations: ['x'] }],
     ['an empty list of citations', { ...NOTES.add, citations: [] }],
