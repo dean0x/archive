@@ -6,6 +6,7 @@ import type { ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
 import type { ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
 import type { ShellResult } from '../core/errors.js';
+import type { Refusals } from '../core/refusal.js';
 import type { CuratorDelta } from '../core/schema.js';
 import {
   MAX_REVIEW_RESOLVES, MIN_USER_EVENTS, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, maintenanceDue, modelGate,
@@ -17,7 +18,7 @@ import type { ClaimHandle } from './claims.js';
 import { closeStore, deadlineIn, openStore } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import { disableDevflow } from './devflow-switch.js';
-import { logCurationError } from './errlog.js';
+import { logCurationError, logCuratorCommit } from './errlog.js';
 import { GIT_TIMEOUT_MS, git as realGit } from './git.js';
 import type { GitPort } from './git.js';
 import { refreshIndexFile } from './index-file.js';
@@ -212,6 +213,13 @@ function logCode(run: Run, code: string): void {
   if (run.isCurrent()) logCurationError(run.p, { code }, { archive: run.deps.archive });
 }
 
+/** A second line of the call log names the notes that a commit left out. A failed write logs a code and undoes nothing. */
+function logLeftOut(run: Run, { leftOut, reasons }: Refusals, nowMs: number): void {
+  if (leftOut === 0 || !run.isCurrent()) return;
+  const done = logCuratorCommit(run.p, { at: new Date(nowMs).toISOString(), leftOut, reasons }, run.deps.archive);
+  if (!done.ok) logCode(run, done.error.code);
+}
+
 function purgeDepsOf(run: Run): PurgeDeps {
   const { deps } = run;
   return {
@@ -371,10 +379,12 @@ function commitReply(held: Held, snapshot: StoreSnapshot, job: Job, deltas: read
   const nowMs = run.deps.now();
   const guard = guardOf(held, { noPendingPurge: true, storeRevision: job.revision });
   const review = job.mode === 'review';
+  let refusals: Refusals = { leftOut: 0, reasons: [] };
   const committed = commitBuiltPlan(run.store, { deadline: run.deadline(), guard }, tx => {
     const planned = planDeltas(tx, { mode: job.mode, deltas, batch: job.batch.batch, nowMs, suffix: run.deps.itemSuffix });
     if (!planned.ok) return planned;
     const { items, signals, ops, reviewCrossed } = planned.value;
+    refusals = planned.value.refusals;
     return ok<CommitPlan>({
       nowMs, guard, items, signals, ops, cursors: cursorsOf(job),
       budget: {
@@ -384,6 +394,7 @@ function commitReply(held: Held, snapshot: StoreSnapshot, job: Job, deltas: read
     });
   });
   if (!committed.ok) return recordRunFailure(held, snapshot, committed.error.code, job);
+  logLeftOut(run, refusals, nowMs);
   if (deltas.length > 0) refreshIndex(run);
   return outcome('committed', 'committed', { mode: job.mode, deltas: deltas.length });
 }

@@ -8,7 +8,7 @@ import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js'
 import { INDEX_FILE } from '../src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
 import { parseItemId } from '../src/core/schema.js';
-import type { ItemId } from '../src/core/schema.js';
+import type { CuratorDelta, ItemId } from '../src/core/schema.js';
 import { claimStore } from '../src/shell/claims.js';
 import { closeStore, openStore } from '../src/shell/db.js';
 import { archive, noStages } from '../src/shell/ports.js';
@@ -1405,7 +1405,7 @@ describe('the commit of a model reply', () => {
     ]);
   });
 
-  it('refuses the whole set when the commit step refuses one delta, stores nothing and records a batch failure', async () => {
+  it('stops the whole step on a note for an item that is not in the store, and records a batch failure', async () => {
     const rig = createRig();
     const ids = rig.seed(2, 3);
     const ghost = good(parseItemId('ghost-abc123def456'));
@@ -1458,6 +1458,218 @@ describe('the commit of a model reply', () => {
     await rig.go();
 
     expect(rig.snapshot().budgets.reviewDue).toBe(true);
+  });
+});
+
+describe('a note that the commit step refuses', () => {
+  const RECENT = { maintenanceMs: T0, lastReviewMs: T0 };
+  const BAD_SEQ = 99;
+  const commitLine = (leftOut: number, ...checks: string[]): unknown =>
+    ({ at: new Date(T0).toISOString(), step: 'commit', code: 'ok', leftOut, reasons: checks.map(check => ({ check })) });
+  const callLog = (rig: Rig): unknown[] => {
+    const path = join(rig.project.curationDir, NAMES.curatorCallLog);
+    return existsSync(path) ? readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line) as unknown) : [];
+  };
+  /** One string for each stored item, so that a change of any of them shows. */
+  const itemRows = (rig: Rig): string[] => rows(rig, 'SELECT id, state, revision FROM items ORDER BY id')
+    .map(row => `${row.id} ${row.state} ${row.revision}`);
+  const stateOf = (rig: Rig, slug: string): unknown => rows(rig, 'SELECT state FROM items WHERE id = ?', itemId(slug))[0]?.state;
+  const opNames = (rig: Rig): unknown[] => rows(rig, 'SELECT op FROM ops ORDER BY id').map(row => row.op);
+  const kept = (ids: readonly SessionId[]): CuratorDelta => addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Keep this one');
+  const unsent = (ids: readonly SessionId[]): CuratorDelta => addLesson([cite(ids[0]!, BAD_SEQ)], 'Cites nothing sent');
+  const oneSession = (ids: readonly SessionId[], label: string): CuratorDelta => addLesson([cite(ids[0]!, 1)], label);
+  const retire = (slug: string, ids: readonly SessionId[]): CuratorDelta =>
+    ({ kind: 'retire', itemId: itemId(slug), citations: [cite(ids[0]!, 1)], reason: 'It is no longer true.' });
+  const replace = (slug: string, ids: readonly SessionId[]): CuratorDelta => {
+    const added = oneSession(ids, `Instead of ${slug}`);
+    if (added.kind !== 'add') throw new Error('The helper makes an add delta');
+    return { kind: 'supersede', itemId: itemId(slug), citations: added.citations, fields: added.fields };
+  };
+  const candidates = (count: number): ItemWrite[] => Array.from({ length: count }, (_, index) =>
+    put(`pending${index}`, 'lesson', `Line ${index}.`, { state: 'candidate', activeSinceMs: null }));
+  const active = (slug: string, over: Parameters<typeof put>[3] = {}): ItemWrite => put(slug, 'lesson', `Keep ${slug}.`, over);
+
+  /** An item with 20 source sessions. It has room for the first session of the rig, but not for the second. */
+  const wide = (): ItemWrite => {
+    const sources = [1, ...Array.from({ length: 19 }, (_, index) => index + 10)].map(index => ({ sessionId: sessionId(index), gone: false }));
+    return { kind: 'put', item: ruleItem('wide', 'lesson', 'Keep wide.', { sources }),
+      evidence: sources.map(source => ({ sessionId: source.sessionId, seq: 1 })) };
+  };
+
+  /** A rig with two sessions and these items, and no maintenance or review due. */
+  function rigWith(items: readonly ItemWrite[]): { readonly rig: Rig; readonly ids: readonly SessionId[] } {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    storeWrites(rig, { items, budget: RECENT });
+    return { rig, ids };
+  }
+
+  type Case = readonly [code: string, check: string, items: () => ItemWrite[], note: (ids: readonly SessionId[]) => CuratorDelta];
+  const CASES: readonly Case[] = [
+    ['CURATION_EVIDENCE', 'rule-evidence', () => [], unsent],
+    ['CURATION_TRANSITION', 'rule-state', () => [active('waiting', { state: 'candidate', activeSinceMs: null })],
+      ids => applied(itemId('waiting'), [cite(ids[0]!, 1)])],
+    ['CURATION_PINNED', 'rule-pinned', () => [active('fixed', { pinned: true })], ids => retire('fixed', ids)],
+    ['CURATION_LIMIT', 'rule-limit', () => [wide()], ids => applied(itemId('wide'), [cite(ids[1]!, 1)])],
+    ['CURATION_CANDIDATE_FULL', 'rule-full', () => candidates(50), ids => oneSession(ids, 'No candidate place')],
+  ];
+
+  it.each(CASES)('saves the good note beside a note with %s and logs %s', async (code, check, items, note) => {
+    const { rig, ids } = rigWith(items());
+    const before = itemRows(rig);
+    rig.script(answer(() => [note(ids), kept(ids)]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    const after = itemRows(rig);
+    expect(after).toHaveLength(before.length + 1);
+    expect(after.filter(row => !row.startsWith('keep-this-one-')).join()).toBe(before.join());
+    expect(opNames(rig)).toEqual(code === 'CURATION_CANDIDATE_FULL' ? ['candidate-full', 'add'] : ['add']);
+    expect(callLog(rig)).toEqual([commitLine(1, check)]);
+    expect(positions(rig, ids).map(([, delivered]) => delivered)).toEqual([3, 3]);
+    expect(failureOf(rig).count).toBe(0);
+  });
+
+  it('does not send a partly saved batch to the model again', async () => {
+    const { rig, ids } = rigWith([]);
+    rig.script(answer(() => [kept(ids), unsent(ids)]));
+    await rig.go();
+    rig.advance(DAY);
+
+    await rig.go();
+
+    expect(rig.requests).toHaveLength(1);
+  });
+
+  it('leaves out the retire of a merge whose replacement is refused, so a later note still fits the item', async () => {
+    const { rig, ids } = rigWith([active('first'), active('fixed', { pinned: true })]);
+    rig.script(answer(() => [retire('first', ids), replace('fixed', ids), applied(itemId('first'), [cite(ids[0]!, 2)])]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    expect(countOf(rig, 'items')).toBe(2);
+    expect([stateOf(rig, 'first'), stateOf(rig, 'fixed')]).toEqual(['active', 'active']);
+    expect(opNames(rig)).toEqual(['applied']);
+    expect(callLog(rig)).toEqual([commitLine(2, 'note-linked', 'rule-pinned')]);
+  });
+
+  it('leaves out the replacement of a merge whose retire is refused', async () => {
+    const { rig, ids } = rigWith([active('first'), active('other')]);
+    const badRetire = { ...retire('first', ids), citations: [cite(ids[0]!, BAD_SEQ)] };
+    rig.script(answer(() => [badRetire, replace('other', ids), kept(ids)]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    expect(countOf(rig, 'items')).toBe(3);
+    expect([stateOf(rig, 'first'), stateOf(rig, 'other')]).toEqual(['active', 'active']);
+    expect(opNames(rig)).toEqual(['add']);
+    expect(callLog(rig)).toEqual([commitLine(2, 'rule-evidence', 'note-linked')]);
+  });
+
+  it('plans again from the start, so a note fits the candidate place of a note that was left out', async () => {
+    const { rig, ids } = rigWith([...candidates(49), active('first'), active('fixed', { pinned: true })]);
+    rig.script(answer(() => [replace('first', ids), retire('fixed', ids), oneSession(ids, 'Fits now')]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    expect(stateOf(rig, 'first')).toBe('active');
+    expect(rows(rig, "SELECT state FROM items WHERE title = 'Fits now'")).toEqual([{ state: 'candidate' }]);
+    expect(countOf(rig, 'items')).toBe(52);
+    expect(opNames(rig)).toEqual(['add']);
+    expect(callLog(rig)).toEqual([commitLine(2, 'note-linked', 'rule-pinned')]);
+  });
+
+  type Refused = readonly [title: string, code: string, items: () => ItemWrite[], notes: (ids: readonly SessionId[]) => CuratorDelta[]];
+  const ALL_REFUSED: readonly Refused[] = [
+    ['with the code of the first note', 'CURATION_PINNED', () => [active('fixed', { pinned: true })],
+      ids => [retire('fixed', ids), unsent(ids)]],
+    ['with the code of the first note that needed no place', 'CURATION_EVIDENCE', () => candidates(50),
+      ids => [oneSession(ids, 'No candidate place'), unsent(ids)]],
+  ];
+
+  it.each(ALL_REFUSED)('fails the step when no note is left, %s', async (_title, code, items, notes) => {
+    const { rig, ids } = rigWith(items());
+    const before = itemRows(rig);
+    rig.script(answer(() => notes(ids)));
+
+    expect(await rig.go()).toMatchObject({ status: 'failed', reason: code });
+
+    expect(itemRows(rig).join()).toBe(before.join());
+    expect(countOf(rig, 'ops')).toBe(0);
+    expect(positions(rig, ids)).toEqual([[3, 0, 3], [3, 0, 3]]);
+    expect(failureOf(rig).count).toBe(1);
+    expect(callLog(rig)).toEqual([]);
+  });
+
+  it('commits and logs when every note only needed a candidate place', async () => {
+    const { rig, ids } = rigWith(candidates(50));
+    rig.script(answer(() => [oneSession(ids, 'No place one'), oneSession(ids, 'No place two')]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    expect(opNames(rig)).toEqual(['candidate-full', 'candidate-full']);
+    expect(callLog(rig)).toEqual([commitLine(2, 'rule-full', 'rule-full')]);
+  });
+
+  type Damaged = readonly [title: string, items: () => ItemWrite[], notes: (ids: readonly SessionId[]) => CuratorDelta[]];
+  const DAMAGED: readonly Damaged[] = [
+    ['after a good note', () => [], ids => [kept(ids), applied(itemId('broken'), [cite(ids[0]!, 1)])]],
+    ['after a refused note', () => [active('fixed', { pinned: true })],
+      ids => [retire('fixed', ids), applied(itemId('broken'), [cite(ids[0]!, 1)])]],
+  ];
+
+  it.each(DAMAGED)('stops the whole step on a store error %s', async (_title, items, notes) => {
+    const { rig, ids } = rigWith([...items(), active('broken', { state: 'retired', activeSinceMs: null })]);
+    const stored = countOf(rig, 'items');
+    rig.script(() => {
+      // The row is damaged after the run read the store, so the commit step is the first to meet it.
+      rig.raw(db => {
+        db.exec('PRAGMA ignore_check_constraints = ON');
+        db.prepare("UPDATE item_sources SET session_id = 'damaged' WHERE item_id = ?").run(itemId('broken'));
+      });
+      return { result: Promise.resolve(ok(notes(ids))), stop: async () => ok(undefined) };
+    });
+
+    expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'CURATION_STORE_FOREIGN' });
+
+    expect(countOf(rig, 'items')).toBe(stored);
+    expect(countOf(rig, 'ops')).toBe(0);
+    expect(callLog(rig)).toEqual([]);
+  });
+
+  it('writes no second line when the run lost its lock', async () => {
+    const { rig, ids } = rigWith([]);
+    const path = join(rig.project.root, 'fixture-consent.json');
+    const consent = (state: string): void => writeFileSync(path, JSON.stringify({
+      v: 1, all: true, bundle: '1.0.0',
+      projects: { [join(rig.project.root, NAMES.gitDir)]: { id: 'a'.repeat(32), state, at: '2000-01-01T00:00:00.000Z' } },
+    }), { mode: 0o600 });
+    consent('on');
+    rig.script(answer(() => [kept(ids), unsent(ids)]));
+
+    // A new id is made inside the commit, after its guard. The run is not current from then on.
+    const outcome = await rig.go({
+      env: () => ({ ...startEnv(rig.project), [NAMES.consentFileEnv]: path }),
+      itemSuffix: () => {
+        consent('off');
+        return 'a'.repeat(12);
+      },
+    });
+
+    expect(outcome).toMatchObject({ status: 'committed' });
+    expect(countOf(rig, 'items')).toBe(1);
+    expect(callLog(rig)).toEqual([]);
+  });
+
+  it('keeps the commit and logs a code when the second line cannot be written', async () => {
+    const { rig, ids } = rigWith([]);
+    mkdirSync(join(rig.project.curationDir, NAMES.curatorCallLog));
+    rig.script(answer(() => [kept(ids), unsent(ids)]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    expect(countOf(rig, 'items')).toBe(1);
+    expect(rig.errorCodes()).toHaveLength(1);
   });
 });
 
