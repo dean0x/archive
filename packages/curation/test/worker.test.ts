@@ -10,13 +10,18 @@ import { CONTEXT_FRAME } from '../src/core/render.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { CuratorDelta, ItemId } from '../src/core/schema.js';
 import { claimStore } from '../src/shell/claims.js';
+import { curatorNotice } from '../src/shell/call-history.js';
 import { closeStore, openStore } from '../src/shell/db.js';
+import { doctor } from '../src/shell/doctor.js';
+import { readCuratorCalls } from '../src/shell/errlog.js';
+import { git } from '../src/shell/git.js';
 import { archive, noStages } from '../src/shell/ports.js';
 import { realTimers } from '../src/shell/spawn.js';
 import { commitPlan } from '../src/shell/store.js';
 import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
 import { MAX_PURGE_POLLS, PURGE_POLL_MS, WATCHDOG_MS, createWorkerDeps, runWorkerProcess, stopOnSigterm } from '../src/shell/worker.js';
 import type { WorkerArchive } from '../src/shell/worker.js';
+import { stoppedClock } from './fixtures/busy.js';
 import { itemId, put, ruleItem } from './fixtures/curation-store.js';
 import { useHomeTrap } from './fixtures/env.js';
 import { makeRig as makeHookRig } from './fixtures/hook-rig.js';
@@ -1464,8 +1469,11 @@ describe('the commit of a model reply', () => {
 describe('a note that the commit step refuses', () => {
   const RECENT = { maintenanceMs: T0, lastReviewMs: T0 };
   const BAD_SEQ = 99;
-  const commitLine = (leftOut: number, ...checks: string[]): unknown =>
-    ({ at: new Date(T0).toISOString(), step: 'commit', code: 'ok', leftOut, reasons: checks.map(check => ({ check })) });
+  /** The evidence rule names the citations. The other rules name no field. */
+  const reasonOf = (check: string): unknown => (check === 'rule-evidence' ? { check, field: 'citations' } : { check });
+  const secondLine = (code: string, leftOut: number, checks: readonly string[]): unknown =>
+    ({ at: new Date(T0).toISOString(), step: 'commit', code, leftOut, reasons: checks.map(reasonOf) });
+  const commitLine = (leftOut: number, ...checks: string[]): unknown => secondLine('ok', leftOut, checks);
   const callLog = (rig: Rig): unknown[] => {
     const path = join(rig.project.curationDir, NAMES.curatorCallLog);
     return existsSync(path) ? readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line) as unknown) : [];
@@ -1579,15 +1587,17 @@ describe('a note that the commit step refuses', () => {
     expect(callLog(rig)).toEqual([commitLine(2, 'note-linked', 'rule-pinned')]);
   });
 
-  type Refused = readonly [title: string, code: string, items: () => ItemWrite[], notes: (ids: readonly SessionId[]) => CuratorDelta[]];
+  type Refused = readonly [
+    title: string, code: string, checks: readonly string[], items: () => ItemWrite[], notes: (ids: readonly SessionId[]) => CuratorDelta[],
+  ];
   const ALL_REFUSED: readonly Refused[] = [
-    ['with the code of the first note', 'CURATION_PINNED', () => [active('fixed', { pinned: true })],
+    ['with the code of the first note', 'CURATION_PINNED', ['rule-pinned', 'rule-evidence'], () => [active('fixed', { pinned: true })],
       ids => [retire('fixed', ids), unsent(ids)]],
-    ['with the code of the first note that needed no place', 'CURATION_EVIDENCE', () => candidates(50),
+    ['with the code of the first note that needed no place', 'CURATION_EVIDENCE', ['rule-full', 'rule-evidence'], () => candidates(50),
       ids => [oneSession(ids, 'No candidate place'), unsent(ids)]],
   ];
 
-  it.each(ALL_REFUSED)('fails the step when no note is left, %s', async (_title, code, items, notes) => {
+  it.each(ALL_REFUSED)('fails the step when no note is left, %s', async (_title, code, checks, items, notes) => {
     const { rig, ids } = rigWith(items());
     const before = itemRows(rig);
     rig.script(answer(() => notes(ids)));
@@ -1598,7 +1608,64 @@ describe('a note that the commit step refuses', () => {
     expect(countOf(rig, 'ops')).toBe(0);
     expect(positions(rig, ids)).toEqual([[3, 0, 3], [3, 0, 3]]);
     expect(failureOf(rig).count).toBe(1);
-    expect(callLog(rig)).toEqual([]);
+    expect(callLog(rig)).toEqual([secondLine(code, 2, checks)]);
+  });
+
+  it.each(['2.1.353', '2.1.354'])('says in the log, status and doctor why no note of an answer was saved (%s)', async version => {
+    const { rig, ids } = rigWith([active('fixed', { pinned: true })]);
+    const model = installFakeModel(rig, { mode: 'valid', version: `${version} (Claude Code)`, reply: JSON.stringify({ deltas: [
+      { kind: 'retire', itemId: itemId('fixed'), citations: [`${ids[0]}#1`], reason: 'It is no longer true.' },
+    ] }) });
+
+    expect(await rig.go({ curator: model.curator })).toMatchObject({ status: 'failed', reason: 'CURATION_PINNED' });
+
+    expect(callLog(rig)).toMatchObject([
+      { code: 'ok' }, { step: 'commit', code: 'CURATION_PINNED', leftOut: 1, reasons: [{ check: 'rule-pinned' }] },
+    ]);
+    expect(curatorNotice(rig.project.project, archive))
+      .toBe('The last curator call failed: CURATION_PINNED. The answer was refused: the item is pinned. Run archive doctor.');
+    expect(readCuratorCalls(rig.project.project, archive)).toMatchObject({
+      ok: true, value: { curator: 'CURATION_PINNED', lastAnswer: 'refused: the item is pinned', days: [{ calls: 1 }] },
+    });
+    expect(failureOf(rig).count).toBe(1);
+  });
+
+  /** An active item, one more event that the assistant wrote, and a fake model whose answer holds `notes` of them. */
+  function assistantCase(notes: (ids: readonly SessionId[], reinforce: unknown) => readonly unknown[]) {
+    const { rig, ids } = rigWith([active('first')]);
+    rig.writer.capture(ids[0]!, [{ text: 'The rule held in this run.', kind: 'assistant' }]);
+    const reinforce = { kind: 'reinforce', itemId: itemId('first'), citations: [`${ids[0]}#4`] };
+    const model = installFakeModel(rig, { mode: 'valid', reply: JSON.stringify({ deltas: notes(ids, reinforce) }) });
+    return { rig, curator: model.curator };
+  }
+
+  it('saves an add beside a reinforce that cites only an assistant event', async () => {
+    const { rig, curator } = assistantCase((ids, reinforce) => [{
+      kind: 'add', citations: [`${ids[0]}#1`, `${ids[1]}#1`],
+      fields: { type: 'lesson', title: 'Keep this one', line: 'Keep it.', body: 'The user asked for it.', why: 'It came up twice.' },
+    }, reinforce]);
+
+    expect(await rig.go({ curator })).toMatchObject({ status: 'committed' });
+
+    expect(countOf(rig, 'items')).toBe(2);
+    expect(opNames(rig)).toEqual(['add']);
+    expect(callLog(rig)).toMatchObject([{ code: 'ok' }, commitLine(1, 'rule-evidence') as object]);
+  });
+
+  it('shows a failure in the log, status and doctor when the answer is only that reinforce', async () => {
+    const { rig, curator } = assistantCase((_ids, reinforce) => [reinforce]);
+    const why = 'citations: the evidence is too weak for this change';
+
+    expect(await rig.go({ curator })).toMatchObject({ status: 'failed', reason: 'CURATION_EVIDENCE' });
+
+    expect(callLog(rig)).toMatchObject([{ code: 'ok' }, secondLine('CURATION_EVIDENCE', 1, ['rule-evidence']) as object]);
+    expect(curatorNotice(rig.project.project, archive))
+      .toBe(`The last curator call failed: CURATION_EVIDENCE. The answer was refused: ${why}. Run archive doctor.`);
+    expect(good(doctor(rig.project.project, {
+      archive, stages: noStages, git, now: () => T0, busyMs: 500, clock: stoppedClock,
+      env: () => startEnv(rig.project), version: () => ok('2.1.300'),
+    }))).toMatchObject({ curator: 'CURATION_EVIDENCE', lastAnswer: `refused: ${why}` });
+    expect(failureOf(rig).count).toBe(1);
   });
 
   it('commits and logs when every note only needed a candidate place', async () => {
@@ -1637,7 +1704,10 @@ describe('a note that the commit step refuses', () => {
     expect(callLog(rig)).toEqual([]);
   });
 
-  it('writes no second line when the run lost its lock', async () => {
+  it.each([
+    ['a part of the notes is saved', true],
+    ['no note is saved', false],
+  ])('writes no second line when the run lost its lock and %s', async (_title, saved) => {
     const { rig, ids } = rigWith([]);
     const path = join(rig.project.root, 'fixture-consent.json');
     const consent = (state: string): void => writeFileSync(path, JSON.stringify({
@@ -1645,7 +1715,7 @@ describe('a note that the commit step refuses', () => {
       projects: { [join(rig.project.root, NAMES.gitDir)]: { id: 'a'.repeat(32), state, at: '2000-01-01T00:00:00.000Z' } },
     }), { mode: 0o600 });
     consent('on');
-    rig.script(answer(() => [kept(ids), unsent(ids)]));
+    rig.script(answer(() => saved ? [kept(ids), unsent(ids)] : [unsent(ids)]));
 
     // A new id is made inside the commit, after its guard. The run is not current from then on.
     const outcome = await rig.go({
@@ -1656,8 +1726,8 @@ describe('a note that the commit step refuses', () => {
       },
     });
 
-    expect(outcome).toMatchObject({ status: 'committed' });
-    expect(countOf(rig, 'items')).toBe(1);
+    expect(outcome.status === 'committed').toBe(saved);
+    expect(countOf(rig, 'items')).toBe(saved ? 1 : 0);
     expect(callLog(rig)).toEqual([]);
   });
 

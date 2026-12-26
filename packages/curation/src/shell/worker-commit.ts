@@ -7,7 +7,7 @@ import { linkedTo } from '../core/links.js';
 import type { LinkFacts } from '../core/links.js';
 import { deriveSlug } from '../core/promote.js';
 import { MAX_REASONS, refusal } from '../core/refusal.js';
-import type { Check, Refusal, Refusals } from '../core/refusal.js';
+import type { Refusal, Refusals } from '../core/refusal.js';
 import { REVIEW_OP_PREFIX, applyCuratorDelta, maintainItem } from '../core/rules.js';
 import type { BatchEvidence, BoundCitation, ItemCounts, RuleItem } from '../core/rules.js';
 import { crossedReviewThreshold } from '../core/schedule.js';
@@ -24,17 +24,17 @@ const LIVE: readonly string[] = ['candidate', 'active'];
 const MAINTAINED: readonly string[] = ['candidate', 'active', 'deprecated'];
 const MAX_ID_ATTEMPTS = 5;
 
-/** The codes of a rule that refuses one note, and the check that names each. */
-const RULE_CHECKS = {
-  CURATION_EVIDENCE: 'rule-evidence',
-  CURATION_TRANSITION: 'rule-state',
-  CURATION_PINNED: 'rule-pinned',
-  CURATION_LIMIT: 'rule-limit',
-  CURATION_CANDIDATE_FULL: 'rule-full',
-} as const satisfies Partial<Record<CurationErrorCode, Check>>;
-type RuleCode = keyof typeof RULE_CHECKS;
+/** The codes of a rule that refuses one note, and the reason that names each. The evidence rule is about the citations. */
+const RULE_REASONS = {
+  CURATION_EVIDENCE: refusal('rule-evidence', 'citations'),
+  CURATION_TRANSITION: refusal('rule-state'),
+  CURATION_PINNED: refusal('rule-pinned'),
+  CURATION_LIMIT: refusal('rule-limit'),
+  CURATION_CANDIDATE_FULL: refusal('rule-full'),
+} as const satisfies Partial<Record<CurationErrorCode, Refusal>>;
+type RuleCode = keyof typeof RULE_REASONS;
 
-const isRuleCode = (code: string): code is RuleCode => Object.hasOwn(RULE_CHECKS, code);
+const isRuleCode = (code: string): code is RuleCode => Object.hasOwn(RULE_REASONS, code);
 
 export interface DeltaPlanInput {
   readonly mode: RunMode;
@@ -157,7 +157,7 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
 function refusalsOf(count: number, out: LeftOut): Refusals {
   const reasons = Array.from({ length: count }, (_, index): readonly Refusal[] => {
     const code = out.refused.get(index);
-    if (code !== undefined) return [refusal(RULE_CHECKS[code])];
+    if (code !== undefined) return [RULE_REASONS[code]];
     return out.linked.has(index) ? [refusal('note-linked')] : [];
   }).flat();
   return { leftOut: reasons.length, reasons: reasons.slice(0, MAX_REASONS) };
@@ -166,7 +166,7 @@ function refusalsOf(count: number, out: LeftOut): Refusals {
 /**
  * Plan the deltas against the live items and the items that they name. A note that a rule refuses stays out with its
  * linked notes, and the plan starts again. When no note stays, and a note was refused for more than a missing
- * candidate place, the whole step fails with the code of the first such note.
+ * candidate place, the whole step fails with the code of the first such note, and the failure names why each note is out.
  */
 export function planDeltas(tx: WriteTx, input: DeltaPlanInput): ShellResult<DeltaPlan> {
   const live = loadItems(tx, 'i.state IN (?, ?)', LIVE);
@@ -183,9 +183,10 @@ export function planDeltas(tx: WriteTx, input: DeltaPlanInput): ShellResult<Delt
       continue;
     }
     const failure = [...refused.values()].find(code => code !== 'CURATION_CANDIDATE_FULL');
-    if (failure !== undefined && refused.size + out.linked.size === input.deltas.length) return curationErr(failure);
+    const refusals = refusalsOf(input.deltas.length, out);
+    if (failure !== undefined && refused.size + out.linked.size === input.deltas.length) return curationErr(failure, refusals);
     const { items, signals, ops, reviewCrossed } = planned.value;
-    return ok({ items, signals, ops, reviewCrossed, refusals: refusalsOf(input.deltas.length, out) });
+    return ok({ items, signals, ops, reviewCrossed, refusals });
   }
   // A pass refused a note that was already out.
   return curationErr('CURATION_SCHEMA');

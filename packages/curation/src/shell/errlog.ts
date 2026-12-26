@@ -111,11 +111,11 @@ export function logCuratorCall(p: ProjectRef, line: CallLine, guard: FileGuard):
   return appendRotating(p, guard, NAMES.curatorCallLog, Buffer.from(JSON.stringify(record)));
 }
 
-/** Write the second line of a call: the notes that the commit left out of its answer. */
+/** Write the second line of a call: the notes that the commit left out of its answer, and its code. */
 export function logCuratorCommit(
-  p: ProjectRef, line: Pick<CallLine, 'at' | 'leftOut' | 'reasons'>, guard: FileGuard,
+  p: ProjectRef, line: Pick<CallLine, 'at' | 'code' | 'leftOut' | 'reasons'>, guard: FileGuard,
 ): Result<void> {
-  const record = commitLine({ ...line, step: 'commit', code: 'ok' });
+  const record = commitLine({ ...line, step: 'commit' });
   if (record === undefined) return err('BAD_INPUT');
   return appendRotating(p, guard, NAMES.curatorCallLog, Buffer.from(JSON.stringify(record)));
 }

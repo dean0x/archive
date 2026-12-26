@@ -32,10 +32,12 @@ export interface CallLine extends TokenUsage {
   readonly reasons?: readonly Refusal[];
 }
 
-/** A second line of a call: the notes that the commit left out of its answer. It is not a call. */
-export interface CommitLine extends Pick<CallLine, 'at' | 'leftOut' | 'reasons'> {
+/**
+ * A second line of a call: the notes that the commit left out of its answer. Its code is `ok`, or why the commit saved
+ * no note. It is not a call.
+ */
+export interface CommitLine extends Pick<CallLine, 'at' | 'code' | 'leftOut' | 'reasons'> {
   readonly step: 'commit';
-  readonly code: 'ok';
 }
 
 function isCallCode(value: unknown): value is CallCode {
@@ -69,15 +71,16 @@ export function callLine(value: unknown): CallLine | undefined {
 export function commitLine(value: unknown): CommitLine | undefined {
   if (!hasOnly(value, COMMIT_KEYS)) return undefined;
   const { at, step, code, leftOut, reasons } = value;
-  if (!isCallTime(at) || step !== 'commit' || code !== 'ok') return undefined;
+  if (!isCallTime(at) || step !== 'commit' || !isCallCode(code)) return undefined;
   return { at, step, code, ...lossOf(leftOut, reasons) };
 }
 
-/** The call with what the commit of its answer left out too. */
+/** The call with what the commit of its answer left out too. A commit that saved no note gives the call its code. */
 function withCommit(call: CallLine, commit: CommitLine): CallLine {
+  const code = commit.code === 'ok' ? call.code : commit.code;
   const leftOut = (call.leftOut ?? 0) + (commit.leftOut ?? 0);
   const reasons = [...call.reasons ?? [], ...commit.reasons ?? []].slice(0, MAX_REASONS);
-  return { ...call, ...(leftOut > 0 ? { leftOut } : {}), ...(reasons.length > 0 ? { reasons } : {}) };
+  return { ...call, code, ...(leftOut > 0 ? { leftOut } : {}), ...(reasons.length > 0 ? { reasons } : {}) };
 }
 
 /** Read complete lines only. It gives the latest call, with its commit line. `visit` gets each call once. */

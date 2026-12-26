@@ -5,6 +5,7 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
 import type { ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
+import { refusalsIn } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { Refusals } from '../core/refusal.js';
 import type { CuratorDelta } from '../core/schema.js';
@@ -13,6 +14,7 @@ import {
   recordFailure, reviewDue,
 } from '../core/schedule.js';
 import type { FailureKind, FailureState, SessionCursor } from '../core/schedule.js';
+import type { CallCode } from './call-history.js';
 import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, releaseClaim } from './claims.js';
 import type { ClaimHandle } from './claims.js';
 import { closeStore, deadlineIn, openStore } from './db.js';
@@ -213,10 +215,13 @@ function logCode(run: Run, code: string): void {
   if (run.isCurrent()) logCurationError(run.p, { code }, { archive: run.deps.archive });
 }
 
-/** A second line of the call log names the notes that a commit left out. A failed write logs a code and undoes nothing. */
-function logLeftOut(run: Run, { leftOut, reasons }: Refusals, nowMs: number): void {
+/**
+ * A second line of the call log names the notes that the commit step left out, with the failure code when it saved
+ * none. A failed write logs a code and undoes nothing.
+ */
+function logCommit(run: Run, code: CallCode, { leftOut, reasons }: Refusals, nowMs: number): void {
   if (leftOut === 0 || !run.isCurrent()) return;
-  const done = logCuratorCommit(run.p, { at: new Date(nowMs).toISOString(), leftOut, reasons }, run.deps.archive);
+  const done = logCuratorCommit(run.p, { at: new Date(nowMs).toISOString(), code, leftOut, reasons }, run.deps.archive);
   if (!done.ok) logCode(run, done.error.code);
 }
 
@@ -393,8 +398,13 @@ function commitReply(held: Held, snapshot: StoreSnapshot, job: Job, deltas: read
       },
     });
   });
-  if (!committed.ok) return recordRunFailure(held, snapshot, committed.error.code, job);
-  logLeftOut(run, refusals, nowMs);
+  if (!committed.ok) {
+    // Only a plan that left out every note names its reasons. A store error has none.
+    const refusedAll = refusalsIn(committed);
+    if (refusedAll !== undefined) logCommit(run, committed.error.code, refusedAll, nowMs);
+    return recordRunFailure(held, snapshot, committed.error.code, job);
+  }
+  logCommit(run, 'ok', refusals, nowMs);
   if (deltas.length > 0) refreshIndex(run);
   return outcome('committed', 'committed', { mode: job.mode, deltas: deltas.length });
 }

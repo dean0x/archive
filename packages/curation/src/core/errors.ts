@@ -35,7 +35,7 @@ const MESSAGES = {
   CURATION_SIGNED_OUT: 'The model command is not signed in.',
   CURATION_USAGE_LIMIT: 'The model usage limit is reached.',
   CURATION_REFUSED: 'The model refused the input.',
-  CURATION_MAX_TURNS: 'The model did not answer within one turn.',
+  CURATION_MAX_TURNS: 'The model did not answer within its turn limit.',
   CURATION_TIMEOUT: 'The model run took too long.',
   CURATION_VERSION: 'The model command has an unsupported version.',
 } as const satisfies Record<CurationErrorCode, string>;
@@ -58,6 +58,10 @@ export type ShellResult<T> = Result<T> | CurationResult<T>;
 export function curationErr(code: CurationErrorCode, refusals?: Refusals): CurationFailure {
   return { ok: false, error: { code, message: MESSAGES[code], ...(refusals === undefined ? {} : { refusals }) } };
 }
+
+/** The names of the checks that refused, when the failure has them. */
+export const refusalsIn = (result: ShellResult<unknown>): Refusals | undefined =>
+  !result.ok && 'refusals' in result.error ? result.error.refusals : undefined;
 
 /** A failure of one named check. */
 export function refused(code: CurationErrorCode, check: Check, field?: RefusalField): CurationFailure {

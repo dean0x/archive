@@ -486,8 +486,25 @@ describe('what an answer lost, in the call log and the reports', () => {
     expect(notice).toBeUndefined();
   });
 
+  it('gives the call the failure of a commit that saved no note, with its reasons', () => {
+    const { summary, notice } = reports(line({}) + commit({ code: 'CURATION_PINNED' }));
+
+    expect(summary).toEqual({ curator: 'CURATION_PINNED', lastAnswer: 'refused: the item is pinned', days: [oneCall] });
+    expect(notice).toBe('The last curator call failed: CURATION_PINNED. The answer was refused: the item is pinned. Run archive doctor.');
+  });
+
+  it('keeps the reasons of both steps when the commit saves no note of an answer', () => {
+    const { summary } = reports(
+      line({ leftOut: 1, reasons: [{ check: 'text-secret' }] }) +
+      commit({ code: 'CURATION_TRANSITION', reasons: [{ check: 'rule-state' }] }),
+    );
+
+    expect(summary).toMatchObject({ curator: 'CURATION_TRANSITION',
+      lastAnswer: 'refused: the text holds a possible secret; the state of the item does not permit this change' });
+  });
+
   it.each([
-    ['a failure code', { code: 'CURATION_PINNED' }],
+    ['an unknown code', { code: 'NOT_A_CODE' }],
     ['another step', { step: 'spawn' }],
     ['a key that the line does not have', { inputTokens: 1 }],
     ['a time that is not valid', { at: 'yesterday' }],
@@ -501,7 +518,7 @@ describe('what an answer lost, in the call log and the reports', () => {
     const call = line({});
     writeFileSync(log, `${'x'.repeat(ERROR_LOG_CAP - call.length - 2)}\n${call}`, { mode: 0o600 });
 
-    expect(logCuratorCommit(project, { at: LATER, leftOut: 1, reasons: [{ check: 'rule-pinned' }] }, archive)).toEqual(ok(undefined));
+    expect(logCuratorCommit(project, { at: LATER, code: 'ok', leftOut: 1, reasons: [{ check: 'rule-pinned' }] }, archive)).toEqual(ok(undefined));
 
     expect(lines(log)).toEqual([{ at: LATER, step: 'commit', code: 'ok', leftOut: 1, reasons: PINNED }]);
     const summary = readCuratorCalls(project, archive);
