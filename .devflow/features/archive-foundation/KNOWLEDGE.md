@@ -64,7 +64,7 @@ updated: 2026-12-17
 
 This area is the base of the session archive. It has three packages. `contract` holds types, parsers, error codes and names. `archive` holds project checks, guarded file access, the lock, the capture path (queue, worker, parser, writer), redaction, and the install, purge and doctor steps. `cli` holds the private `bin`, the hook dispatcher, the lifecycle commands (`init`, `uninstall`, `doctor`), the maintenance commands (`forget`, `redact --rerun`, `reindex`) and the registry of modules.
 
-Capture works in two processes. The hook parent writes one work item and may start a detached worker. The worker reads the Claude Code transcript, redacts it, and writes batches under the main lock. The curation module is not part of this area yet. The search index (`index/*`) is written by the worker only; the writer takes an injected `Indexer`, and the worker supplies the real one. The base must stay safe for a hook that runs on every Claude Code event, so most rules here limit what the hook path can load, touch or print.
+Capture works in two processes. The hook parent writes one work item and may start a detached worker. The worker reads the Claude Code transcript, redacts it, and writes batches under the main lock. The curation module is a separate package, `packages/curation`, and is not part of this area. The search index (`index/*`) is written by the worker only; the writer takes an injected `Indexer`, and the worker supplies the real one. The base must stay safe for a hook that runs on every Claude Code event, so most rules here limit what the hook path can load, touch or print.
 
 ## System Context
 
@@ -196,7 +196,7 @@ Capture works in two processes. The hook parent writes one work item and may sta
 - `dispatchHook` ignores an unknown event. It resolves the project once. If `CLAUDE_PROJECT_DIR` is absent, it uses the `cwd` in the first line of the checked session source file. That file must be in the Claude projects folder and named by the session id.
 - If the payload event name differs from the argv event, it logs `BAD_INPUT` and prints nothing. Otherwise it freezes the payload and runs each handler in registry order. A handler may be asynchronous. It has `HANDLER_BUDGET_MS`, a timer and a result check: no answer at the budget gives `INTERNAL`, and an ok answer that arrives first is kept. It copies only the known `additionalContext` field.
 - It logs fixed error codes only, and only after the project checks pass. It joins context text with newlines and writes one JSON line with `hookSpecificOutput`. An unref'd watchdog exits 0 if the hook stalls.
-- `registry.ts` is the ordered list of modules. A `Registration` has a name, handlers and the lifecycle slots. The curation module will add one entry after the archive entry. `esbuild` in `build.mjs` splits the bundle and writes `worker-entry.js` beside the chunks, because the runner finds it by a sibling file URL.
+- `registry.ts` is the ordered list of modules. A `Registration` has a name, handlers and the lifecycle slots. The curation module has the entry after the archive entry. `esbuild` in `build.mjs` splits the bundle and writes `worker-entry.js` beside the chunks, because the runner finds it by a sibling file URL.
 
 ## Constraints
 

@@ -11,11 +11,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- From Claude Code 2.1.354, the curator asks for its answer in a fixed JSON form, with up to three turns for corrections. Older versions work as before.
+- From Claude Code 2.1.354, the curator asks for its answer in a fixed JSON form, with up to three turns. Most calls use two turns and about 2,000 more input tokens than before. A call with a correction uses about twice the input tokens. Older versions work as before.
 
 ### Fixed
 
 - A new session no longer logs an error before its transcript exists.
+- The curator keeps a note with a normal sentence such as "Make sure the lock is held". It refused such a note before, because `make` is also a command.
 - One bad note no longer loses the other notes of the same answer. A note that depends on the bad note stays out too.
 - The curator now reads an answer with a code fence or text around its one JSON object.
 - A run that saves no note because all notes are refused no longer looks like a good call.

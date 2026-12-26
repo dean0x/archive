@@ -19,12 +19,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The notes index keeps the full text and id of each item in the short context. Install and worker runs replace an earlier index format.
 - The start context asks the model to pass relevant notes to agents. It shows the search command when it finds an old ledger and the command fits.
 - Old devflow curation keeps its setting if the ledger is unreadable. On uninstall, the host gets the file and key for any setting it must restore by hand.
-- From Claude Code 2.1.354, the curator asks for its answer in a fixed JSON form, with up to three turns for corrections. Older versions work as before.
+- From Claude Code 2.1.354, the curator asks for its answer in a fixed JSON form, with up to three turns. Most calls use two turns and about 2,000 more input tokens than before. A call with a correction uses about twice the input tokens. Older versions work as before.
 
 ### Fixed
 
 - The worker follows the recorded Claude launcher after an update.
 - If the active list is full, a note can wait as a candidate. If the candidate list is full, skip that addition or replacement and keep the rest of the reply.
+- The curator keeps a note with a normal sentence such as "Make sure the lock is held". It refused such a note before, because `make` is also a command.
 - One bad note no longer loses the other notes of the same answer. A note that depends on the bad note stays out too.
 - The curator now reads an answer with a code fence or text around its one JSON object.
 - A run that saves no note because all notes are refused no longer looks like a good call.

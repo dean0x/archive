@@ -78,7 +78,8 @@ export const CURATOR_ARGV: readonly string[] = Object.freeze(argvOf('1'));
 
 /**
  * The arguments of each way. The `structured` way adds the form of the answer and allows three turns, so that `claude`
- * can ask the model to correct a refused form. There is no tool, so another turn can only be such a correction.
+ * can ask the model to correct a refused form. There is no tool, so another turn can only be such a correction. A good
+ * answer uses two turns. With a limit of two, one refused form fails the call, and the next call costs the same again.
  */
 const ARGV: Readonly<Record<AnswerForm, readonly string[]>> = Object.freeze({
   text: CURATOR_ARGV,
