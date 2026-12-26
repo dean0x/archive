@@ -266,7 +266,7 @@ Capture works in two processes. The hook parent writes one work item and may sta
 - `packages/cli/src/bin.ts`, `hook.ts`, `stdin.ts`, `registry.ts`, `build.mjs` — dispatch, hook, input cap, registry, bundle.
 - `tests/import-direction.test.ts` — import direction, sqlite allowlist, hook chunk graph, worker entry.
 - `tests/setup/isolate-env.ts`, `tests/setup/inherited-env.ts`, `tests/helpers/*`, `tests/consumer-fixture/*` — test isolation, the list of inherited env names and prefixes that the setup clears, fixtures, consumer check.
-- `README.md` — module layout, build and test commands.
+- `CONTRIBUTING.md` — module layout, build and test commands.
 
 ## Related
 

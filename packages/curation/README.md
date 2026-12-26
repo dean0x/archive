@@ -12,4 +12,4 @@ In version 0.1.0, use `runCurationCommand(argv, { cwd })` to run a curation subc
 
 The hook handlers and lifecycle slots are for the archive CLI. The CLI has its own copy of curation and the archive code. The library does not export a function to make the project reference that these interfaces need. Version 0.1.0 has no TypeScript declarations.
 
-For the `archive` command, install `@dean0x/archive` instead. It already includes curation. See the [project guide](https://github.com/dean0x/archive#curation-api) for the full API and limits.
+For the `archive` command, install `@dean0x/archive` instead. It already includes curation. See the [API page](https://github.com/dean0x/archive/blob/main/docs/api.md#curation-api) for the full API and limits.

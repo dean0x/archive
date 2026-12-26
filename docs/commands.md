@@ -1,0 +1,63 @@
+# Commands
+
+## Install the CLI
+
+Use Node.js 22.22.0 or later on macOS or Linux. The archive needs Git, also for a folder without Git. Install the CLI globally. A local npm install is not supported for the CLI.
+
+```sh
+npm i -g @dean0x/archive
+```
+
+The package includes curation. You do not need to install the separate curation library.
+
+The archive supports file locks on macOS and Linux. On other systems, an operation that needs a lock stops with `IO_ERROR`.
+
+Open a terminal in the project folder that you want to archive. Run `archive init`. [Your data](privacy.md) tells you where the store is and which settings `init` writes. Submodules, separate Git folders and bare repositories are not supported.
+
+## Help and version
+
+Run `archive --help` to see the commands. Run `archive <command> --help` to see the help of one command, for example `archive recall --help` or `archive recall search --help`. Run `archive --version` to see the installed version. An unknown command prints `BAD_INPUT` and a hint, and exits 1. `archive` with no command prints the usage on stderr and exits 1.
+
+## All commands
+
+| Command | What it does |
+|---|---|
+| `archive init [--curator-model <id> \| --stand-alone]` | Sets up the archive in this project. A second run changes nothing |
+| `archive doctor` | Reports the state of the install and the capture |
+| `archive uninstall [--purge]` | Removes the archive hooks. `--purge` also removes the store. See [Uninstall](privacy.md#uninstall) |
+| `archive recall search <term>...` | Searches the past sessions. See [Recall](recall.md) |
+| `archive recall show <citation>` | Shows one event of a session. See [Recall](recall.md) |
+| `archive notes [words...]` | Searches active lessons and old devflow notes. See [Read the notes](curation.md#read-the-notes) |
+| `archive curation <sub>` | Runs a curation command. See [Manage the notes](curation.md#manage-the-notes) |
+| `archive forget <session id>...` | Forgets 1 to 1,000 sessions. See [Maintenance](#maintenance) |
+| `archive forget --match <regex>` | Lists the stored sessions and items that match. See [Maintenance](#maintenance) |
+| `archive redact --rerun` | Applies the current redaction rules again. See [Maintenance](#maintenance) |
+| `archive reindex` | Builds a new search index. See [Maintenance](#maintenance) |
+| `archive mcp` | Starts the MCP server. Claude Code runs this command. See [MCP server](recall.md#mcp-server) |
+
+A command that succeeds exits 0. A command that fails prints an error code and a fixed message, and exits 1.
+
+If a reader closes the pipe early, as in `archive recall search --help | head`, the command ends with no error text.
+
+## Doctor
+
+`archive doctor` reports `setup` as `ok` or the first setup error. It reports `curator` as the last curator call result. `lastAnswer` says why the curator refused the last answer, or how many notes it left out. It is `null` if there is nothing to say. `answerForm` is `structured` for Claude Code 2.1.354 or later and `text` for an older version. It is `null` if the version is not known. `doctor` also shows daily call counts and token totals. In a Git project, it tells you if the store is still in `.archive/`.
+
+The hook entries use absolute paths for Node and the archive CLI. If either path moves, capture stops. Run `archive doctor` in the project folder to see the problem. Run `archive init` again to replace the old hook entries.
+
+## Maintenance
+
+Run these commands in the project folder, or in a subfolder of it. The project must pass all four project checks.
+
+- `archive forget <session id>...` forgets 1 to 1,000 sessions. It asks each module with a forget step to prepare, then it forgets the sessions in the archive, then it tells each module the result. If a module fails to prepare, nothing is forgotten. If a module fails after the archive forget, the command prints the code and exits 1. Run the same command again to finish. An id that has no record gets a tombstone too, so a later capture of it writes nothing. The command also removes each complete lesson that cites the session. A skill file that you made with `promote` stays.
+- `archive forget --match <regex>` lists the sessions and the module items whose stored text still matches. It prints session ids and item ids, never the matched text. The regex has at most 1,024 characters and runs in a thread with a time limit of 30 seconds for each scan. If a scan does not finish, the command prints `not clean` on stderr and exits 1. It prints `clean` only if nothing matches and every scan finished.
+- Both `forget` commands tell you that the source transcript of Claude Code keeps the text until Claude Code deletes it. Snapshots and backups are out of scope.
+- `archive redact --rerun` applies the current redaction rules again to every stored string. It uses source transcripts when available. In managed mode it reads a transcript only with current consent. If consent ends, it uses only stored text for the rest of the run. Stored text can miss a secret cut at the text limit. In managed mode the command reports which text it can use. A second run changes nothing.
+- `archive reindex` builds a new search index from the record. The cursor and every session stay.
+- A maintenance command that finds another one at work stops with `LOCK_BUSY`. Run it again later.
+
+## Upgrade notes
+
+- Version 0.1.x sees a managed archive as not active. Use 0.2.0 or later.
+- Versions 0.1.x put the store of a Git project in `.archive/` in the project folder. A Git project uses a store in `.archive/` only if the store matches its Git anchor and no common store exists. If the project uses the common store, `init` and `doctor` report a valid older store in `.archive/`. Its sessions stay on disk.
+- `uninstall` restores Claude Code memory settings only if an earlier install saved them.
