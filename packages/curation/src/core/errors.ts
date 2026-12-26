@@ -1,5 +1,7 @@
 import { err } from '@internal/contract';
 import type { ErrorCode, Result } from '@internal/contract';
+import { refusal } from './refusal.js';
+import type { Check, RefusalField, Refusals } from './refusal.js';
 
 export const CURATION_ERROR_CODES = Object.freeze([
   'CURATION_TEXT', 'CURATION_SCHEMA', 'CURATION_LIMIT', 'CURATION_CANDIDATE_FULL', 'CURATION_EVIDENCE',
@@ -40,7 +42,12 @@ const MESSAGES = {
 
 type CurationFailure = {
   readonly ok: false;
-  readonly error: { readonly code: CurationErrorCode; readonly message: string };
+  readonly error: {
+    readonly code: CurationErrorCode;
+    readonly message: string;
+    /** Set when a check of the curator answer refused it. It holds fixed names only. */
+    readonly refusals?: Refusals;
+  };
 };
 
 export type CurationResult<T> = Extract<Result<T>, { readonly ok: true }> | CurationFailure;
@@ -48,8 +55,13 @@ export type CurationResult<T> = Extract<Result<T>, { readonly ok: true }> | Cura
 /** A shell operation can fail with an archive code or a curation code. */
 export type ShellResult<T> = Result<T> | CurationResult<T>;
 
-export function curationErr(code: CurationErrorCode): CurationFailure {
-  return { ok: false, error: { code, message: MESSAGES[code] } };
+export function curationErr(code: CurationErrorCode, refusals?: Refusals): CurationFailure {
+  return { ok: false, error: { code, message: MESSAGES[code], ...(refusals === undefined ? {} : { refusals }) } };
+}
+
+/** A failure of one named check. */
+export function refused(code: CurationErrorCode, check: Check, field?: RefusalField): CurationFailure {
+  return curationErr(code, { leftOut: 0, reasons: [refusal(check, field)] });
 }
 
 // A participant crosses the contract, which names archive codes only. Each curation code maps to the

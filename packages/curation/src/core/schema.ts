@@ -1,7 +1,8 @@
 import { ok, parseCitation } from '@internal/contract';
 import type { Citation } from '@internal/contract';
-import { curationErr } from './errors.js';
+import { curationErr, refused } from './errors.js';
 import type { CurationResult } from './errors.js';
+import type { LinkFacts } from './links.js';
 import { parseBody, parseLine, parseReason, parseTitle, parseWhy } from './text.js';
 
 export const ITEM_TYPES = Object.freeze(['decision', 'pitfall', 'lesson'] as const);
@@ -37,12 +38,19 @@ const TRUSTED_KEYS: ReadonlySet<string> = new Set([
 ]);
 const PROTOTYPE_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 const CONTENT = { title: parseTitle, line: parseLine, body: parseBody, why: parseWhy } as const;
-const FIELD_KEYS = ['type', ...Object.keys(CONTENT)];
+const CONTENT_KEYS = ['title', 'line', 'body', 'why'] as const;
+const FIELD_KEYS = ['type', ...CONTENT_KEYS];
+const DELTA_KINDS: ReadonlySet<unknown> = new Set([
+  'add', 'reinforce', 'patch', 'supersede', 'retire', 'applied', 'contradicted',
+] satisfies readonly CuratorDelta['kind'][]);
 const DELTA_KEYS = ['kind', 'itemId', 'fields', 'citations', 'reason'];
 const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const SUFFIX_LENGTH = 12;
 const SUFFIX = /^[a-z0-9]{12}$/;
-const MAX_DELTAS = 3;
+/** The notes of one reply that can pass. A later note is left out. */
+export const MAX_DELTAS = 3;
+// A reply with more notes than this is not a list of notes.
+const MAX_REPLY_NOTES = 100;
 // No response within the stdout cap can hold more citations of the shortest archive form.
 export const MAX_DELTA_CITATIONS = Math.floor(65_536 / 40);
 
@@ -118,7 +126,7 @@ function readArray(input: unknown, cap: number): CurationResult<readonly unknown
 
 function parseContent(input: ReadonlyMap<string, unknown>): CurationResult<ItemPatch> {
   const content: { -readonly [Key in keyof ItemPatch]: ItemPatch[Key] } = {};
-  for (const key of ['title', 'line', 'body', 'why'] as const) {
+  for (const key of CONTENT_KEYS) {
     if (!input.has(key)) continue;
     const checked = CONTENT[key](input.get(key));
     if (!checked.ok) return checked;
@@ -127,45 +135,51 @@ function parseContent(input: ReadonlyMap<string, unknown>): CurationResult<ItemP
   return ok(content);
 }
 
+function isDeltaKind(input: unknown): input is CuratorDelta['kind'] {
+  return DELTA_KINDS.has(input);
+}
+
 function isItemType(input: unknown): input is ItemType {
   return ITEM_TYPES.some(type => type === input);
 }
 
 export function parseItemFields(input: unknown): CurationResult<ItemFields> {
   const record = readObject(input, FIELD_KEYS);
-  if (!record) return curationErr('CURATION_SCHEMA');
+  if (!record) return refused('CURATION_SCHEMA', 'note-shape', 'fields');
   const type = record.get('type');
-  if (!isItemType(type) || record.size !== FIELD_KEYS.length) return curationErr('CURATION_SCHEMA');
+  if (!isItemType(type)) return refused('CURATION_SCHEMA', 'note-shape', 'type');
+  const missing = CONTENT_KEYS.find(key => !record.has(key));
+  if (missing !== undefined) return refused('CURATION_SCHEMA', 'note-shape', missing);
   const content = parseContent(record);
   if (!content.ok) return content;
   const { title, line, body, why } = content.value;
   if (title === undefined || line === undefined || body === undefined || why === undefined) {
-    return curationErr('CURATION_SCHEMA');
+    return refused('CURATION_SCHEMA', 'note-shape', 'fields');
   }
   return ok({ type, title, line, body, why });
 }
 
 export function parseItemPatch(input: unknown): CurationResult<ItemPatch> {
-  const record = readObject(input, Object.keys(CONTENT));
-  return record?.size ? parseContent(record) : curationErr('CURATION_SCHEMA');
+  const record = readObject(input, CONTENT_KEYS);
+  return record?.size ? parseContent(record) : refused('CURATION_SCHEMA', 'note-shape', 'fields');
 }
 
 function parseCitations(input: unknown): CurationResult<readonly Citation[]> {
   const list = readArray(input, MAX_DELTA_CITATIONS);
-  if (!list.ok) return list;
-  if (list.value.length === 0) return curationErr('CURATION_SCHEMA');
+  if (!list.ok || list.value.length === 0) return refused('CURATION_SCHEMA', 'citation-form', 'citations');
   const citations: Citation[] = [];
   for (const value of list.value) {
     const parsed = parseCitation(value);
-    if (!parsed.ok) return curationErr('CURATION_SCHEMA');
+    if (!parsed.ok) return refused('CURATION_SCHEMA', 'citation-form', 'citations');
     citations.push(parsed.value);
   }
   return ok(citations);
 }
 
-function parseDelta(input: unknown): CurationResult<CuratorDelta> {
+/** One note of a reply, through every check of its shape and its text. */
+export function parseDelta(input: unknown): CurationResult<CuratorDelta> {
   const record = readObject(input, DELTA_KEYS);
-  if (!record) return curationErr('CURATION_SCHEMA');
+  if (!record) return refused('CURATION_SCHEMA', 'note-shape');
   const kind = record.get('kind');
   const rawFields = record.get('fields');
   const rawReason = record.get('reason');
@@ -177,52 +191,52 @@ function parseDelta(input: unknown): CurationResult<CuratorDelta> {
     return fields.ok ? ok({ kind, fields: fields.value, ...sources }) : fields;
   }
   const id = parseItemId(record.get('itemId'));
-  if (!id.ok) return id;
+  if (!id.ok) return refused('CURATION_SCHEMA', 'note-shape', isDeltaKind(kind) ? 'itemId' : 'kind');
   const target = { itemId: id.value, ...sources };
   switch (kind) {
     case 'reinforce':
-      return record.size === 3 ? ok({ kind, ...target }) : curationErr('CURATION_SCHEMA');
+      return record.size === 3 ? ok({ kind, ...target }) : refused('CURATION_SCHEMA', 'note-shape');
     case 'patch': {
-      if (record.size !== 4 || !record.has('fields')) return curationErr('CURATION_SCHEMA');
+      if (record.size !== 4 || !record.has('fields')) return refused('CURATION_SCHEMA', 'note-shape', 'fields');
       const fields = parseItemPatch(rawFields);
       return fields.ok ? ok({ kind, fields: fields.value, ...target }) : fields;
     }
     case 'supersede': {
-      if (record.size !== 4 || !record.has('fields')) return curationErr('CURATION_SCHEMA');
+      if (record.size !== 4 || !record.has('fields')) return refused('CURATION_SCHEMA', 'note-shape', 'fields');
       const fields = parseItemFields(rawFields);
       return fields.ok ? ok({ kind, fields: fields.value, ...target }) : fields;
     }
     case 'retire': {
-      if (record.size !== 4 || !record.has('reason')) return curationErr('CURATION_SCHEMA');
+      if (record.size !== 4 || !record.has('reason')) return refused('CURATION_SCHEMA', 'note-shape', 'reason');
       const reason = parseReason(rawReason);
       return reason.ok ? ok({ kind, reason: reason.value, ...target }) : reason;
     }
     case 'applied':
     case 'contradicted': {
-      if (record.has('fields')) return curationErr('CURATION_SCHEMA');
+      if (record.has('fields')) return refused('CURATION_SCHEMA', 'note-shape', 'fields');
       if (!record.has('reason')) return ok({ kind, ...target });
       const reason = parseReason(rawReason);
       return reason.ok ? ok({ kind, reason: reason.value, ...target }) : reason;
     }
     default:
-      return curationErr('CURATION_SCHEMA');
+      return refused('CURATION_SCHEMA', 'note-shape', 'kind');
   }
 }
 
-/** The reply of the model: one object with the key `deltas` and no other key, so an error envelope never passes. */
-export function parseDeltaSet(input: unknown): CurationResult<readonly CuratorDelta[]> {
+/**
+ * The notes of a reply, not checked yet: one object with the key `deltas` and no other key, so an error envelope never
+ * passes. Each note then goes through `parseDelta` alone.
+ */
+export function readReplyNotes(input: unknown): CurationResult<readonly unknown[]> {
   const record = readObject(input, ['deltas']);
-  return record?.size === 1 ? parseDeltas(record.get('deltas')) : curationErr('CURATION_SCHEMA');
+  const notes = record?.size === 1 ? readArray(record.get('deltas'), MAX_REPLY_NOTES) : undefined;
+  return notes?.ok ? notes : refused('CURATION_SCHEMA', 'answer-shape');
 }
 
-export function parseDeltas(input: unknown): CurationResult<readonly CuratorDelta[]> {
-  const list = readArray(input, MAX_DELTAS);
-  if (!list.ok) return list;
-  const deltas: CuratorDelta[] = [];
-  for (const value of list.value) {
-    const delta = parseDelta(value);
-    if (!delta.ok) return delta;
-    deltas.push(delta.value);
-  }
-  return ok(deltas);
+/** The kind and the item of a note that did not pass its checks. Only plain text is read. */
+export function linkFactsOf(input: unknown): LinkFacts {
+  if (typeof input !== 'object' || input === null) return { kind: undefined, itemId: undefined };
+  const kind: unknown = ownData(input, 'kind')?.value;
+  const itemId: unknown = ownData(input, 'itemId')?.value;
+  return { kind: isDeltaKind(kind) ? kind : undefined, itemId: typeof itemId === 'string' ? itemId : undefined };
 }
