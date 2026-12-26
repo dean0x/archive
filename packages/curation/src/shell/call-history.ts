@@ -12,8 +12,12 @@ import type { FileGuard } from './guarded-file.js';
 export const ERROR_LOG_CAP = 256 * 1024;
 export const LOG_CODES: ReadonlySet<unknown> = new Set<unknown>([...ERROR_CODES, ...CURATION_ERROR_CODES]);
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
-const MIN_CALL_CHARS = '{"at":"0000-01-01T00:00:00.000Z","inputTokens":0,"outputTokens":0,"code":"ok"}'.length;
+const MIN_LINE_CHARS = Math.min(
+  '{"at":"0000-01-01T00:00:00.000Z","inputTokens":0,"outputTokens":0,"code":"ok"}'.length,
+  '{"at":"0000-01-01T00:00:00.000Z","step":"commit","code":"ok"}'.length,
+);
 const CALL_KEYS: ReadonlySet<string> = new Set(['at', 'inputTokens', 'outputTokens', 'code', 'leftOut', 'reasons']);
+const COMMIT_KEYS: ReadonlySet<string> = new Set(['at', 'step', 'code', 'leftOut', 'reasons']);
 /** The status notice stays short. Doctor shows every reason. */
 const NOTICE_REASONS = 3;
 
@@ -26,6 +30,12 @@ export interface CallLine extends TokenUsage {
   readonly leftOut?: number;
   /** Why the answer or its notes were refused, in fixed names. Absent when there is no reason. */
   readonly reasons?: readonly Refusal[];
+}
+
+/** A second line of a call: the notes that the commit left out of its answer. It is not a call. */
+export interface CommitLine extends Pick<CallLine, 'at' | 'leftOut' | 'reasons'> {
+  readonly step: 'commit';
+  readonly code: 'ok';
 }
 
 function isCallCode(value: unknown): value is CallCode {
@@ -44,29 +54,58 @@ function lossOf(leftOut: unknown, reasons: unknown): Pick<CallLine, 'leftOut' | 
   return { ...(isTokenCount(leftOut) && leftOut > 0 ? { leftOut } : {}), ...(known.length > 0 ? { reasons: known } : {}) };
 }
 
+function hasOnly(value: unknown, keys: ReadonlySet<string>): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && Object.keys(value).every(key => keys.has(key));
+}
+
 export function callLine(value: unknown): CallLine | undefined {
-  if (typeof value !== 'object' || value === null || Object.keys(value).some(key => !CALL_KEYS.has(key))) return undefined;
-  const { at, inputTokens, outputTokens, code, leftOut, reasons } = value as Record<string, unknown>;
+  if (!hasOnly(value, CALL_KEYS)) return undefined;
+  const { at, inputTokens, outputTokens, code, leftOut, reasons } = value;
   if (!isCallTime(at) || !isCallCode(code)) return undefined;
   if ((inputTokens !== null && !isTokenCount(inputTokens)) || (outputTokens !== null && !isTokenCount(outputTokens))) return undefined;
   return { at, inputTokens, outputTokens, code, ...lossOf(leftOut, reasons) };
 }
 
-/** Read complete lines only. It gives the latest call. */
+export function commitLine(value: unknown): CommitLine | undefined {
+  if (!hasOnly(value, COMMIT_KEYS)) return undefined;
+  const { at, step, code, leftOut, reasons } = value;
+  if (!isCallTime(at) || step !== 'commit' || code !== 'ok') return undefined;
+  return { at, step, code, ...lossOf(leftOut, reasons) };
+}
+
+/** The call with what the commit of its answer left out too. */
+function withCommit(call: CallLine, commit: CommitLine): CallLine {
+  const leftOut = (call.leftOut ?? 0) + (commit.leftOut ?? 0);
+  const reasons = [...call.reasons ?? [], ...commit.reasons ?? []].slice(0, MAX_REASONS);
+  return { ...call, ...(leftOut > 0 ? { leftOut } : {}), ...(reasons.length > 0 ? { reasons } : {}) };
+}
+
+/** Read complete lines only. It gives the latest call, with its commit line. `visit` gets each call once. */
 export function scanCalls(p: ProjectRef, guard: FileGuard, visit?: (call: CallLine) => void): Result<CallLine | undefined> {
   let latest: CallLine | undefined;
+  /** The call that a commit line belongs to: the last one before it, across both files. */
+  let last: CallLine | undefined;
   for (const name of [`${NAMES.curatorCallLog}.1`, NAMES.curatorCallLog]) {
     const read = readGuarded(p, name, ERROR_LOG_CAP, guard);
     if (!read.ok) return read;
     if (read.value === undefined) continue;
     const lines = read.value.bytes.toString('utf8').split('\n');
     for (const line of lines.slice(0, -1)) {
-      if (line.length < MIN_CALL_CHARS || !line.includes('{') || !line.includes('}')) continue;
+      if (line.length < MIN_LINE_CHARS || !line.includes('{') || !line.includes('}')) continue;
       const parsed = parseJson(line);
-      const record = parsed.ok ? callLine(parsed.value) : undefined;
-      if (record === undefined) continue;
-      if (latest === undefined || latest.at <= record.at) latest = record;
-      visit?.(record);
+      if (!parsed.ok) continue;
+      const record = callLine(parsed.value);
+      if (record !== undefined) {
+        if (latest === undefined || latest.at <= record.at) latest = record;
+        last = record;
+        visit?.(record);
+        continue;
+      }
+      const commit = commitLine(parsed.value);
+      if (commit === undefined || last === undefined) continue;
+      const merged = withCommit(last, commit);
+      if (latest === last) latest = merged;
+      last = merged;
     }
   }
   return ok(latest);

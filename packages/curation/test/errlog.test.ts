@@ -15,7 +15,7 @@ import { createLifecycle } from '../src/shell/lifecycle.js';
 import { runCurator } from '../src/shell/spawn.js';
 import type { CuratorRequest } from '../src/shell/spawn.js';
 import { OTHER_ID, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
-import { ERROR_LOG_CAP, logCurationError, logCuratorCall, readCuratorCalls } from '../src/shell/errlog.js';
+import { ERROR_LOG_CAP, logCurationError, logCuratorCall, logCuratorCommit, readCuratorCalls } from '../src/shell/errlog.js';
 import type { ErrorLogArchive } from '../src/shell/errlog.js';
 import { appendWithin } from '../src/shell/fsguard.js';
 import { archive } from '../src/shell/ports.js';
@@ -441,6 +441,71 @@ describe('what an answer lost, in the call log and the reports', () => {
 
     expect(summary.lastAnswer).toContain('a web address');
     expect(notice).not.toContain('a web address');
+  });
+
+  const PINNED = [{ check: 'rule-pinned' }];
+  const LATER = '2026-12-02T00:00:00.000Z';
+  const commit = (over: Readonly<Record<string, unknown>> = {}): string =>
+    `${JSON.stringify({ at: LATER, step: 'commit', code: 'ok', leftOut: 1, reasons: PINNED, ...over })}\n`;
+  const oneCall = { day: '2026-12-01', calls: 1, inputTokens: 1, outputTokens: 2, unknownInput: 0, unknownOutput: 0 };
+
+  it('adds a commit line to the call before it, and counts no call, token or day for it', () => {
+    const { summary, notice } = reports(line({}) + commit());
+
+    expect(summary).toEqual({ curator: 'ok', lastAnswer: 'left out 1 note: the item is pinned', days: [oneCall] });
+    expect(notice).toBe('The last curator call left out 1 note: the item is pinned.');
+  });
+
+  it('shows the sum of the notes that both steps left out of one call', () => {
+    const { summary } = reports(
+      line({ leftOut: 1, reasons: [{ check: 'text-secret' }] }) +
+      commit({ leftOut: 2, reasons: [{ check: 'note-linked' }, { check: 'rule-state' }] }),
+    );
+
+    expect(summary.lastAnswer).toBe('left out 3 notes: the text holds a possible secret; ' +
+      'the note belongs to a note that was left out; the state of the item does not permit this change');
+  });
+
+  it('adds a commit line to the last call before it only', () => {
+    expect(reports(line({}) + line({}) + commit()).summary)
+      .toMatchObject({ lastAnswer: 'left out 1 note: the item is pinned', days: [{ calls: 2 }] });
+    expect(reports(line({}) + commit() + line({})).summary).toMatchObject({ lastAnswer: null, days: [{ calls: 2 }] });
+  });
+
+  it('keeps the latest call by its own time: the time of a commit line makes no call later', () => {
+    const { summary, notice } = reports(line({ at: LATER, code: 'CURATION_TIMEOUT' }) + line({}) + commit({ at: '2026-12-03T00:00:00.000Z' }));
+
+    expect(summary).toMatchObject({ curator: 'CURATION_TIMEOUT', lastAnswer: null });
+    expect(notice).toBe('The last curator call failed: CURATION_TIMEOUT. Run archive doctor.');
+  });
+
+  it('ignores a commit line with no call before it', () => {
+    const { summary, notice } = reports(commit());
+
+    expect(summary).toEqual({ curator: 'ok', lastAnswer: null, days: [] });
+    expect(notice).toBeUndefined();
+  });
+
+  it.each([
+    ['a failure code', { code: 'CURATION_PINNED' }],
+    ['another step', { step: 'spawn' }],
+    ['a key that the line does not have', { inputTokens: 1 }],
+    ['a time that is not valid', { at: 'yesterday' }],
+  ])('skips a damaged commit line with %s', (_title, over) => {
+    expect(reports(line({}) + commit(over)).summary).toEqual({ curator: 'ok', lastAnswer: null, days: [oneCall] });
+  });
+
+  it('keeps a commit line with its call when the log is full between the two', () => {
+    const { project, curationDir } = setup();
+    const log = join(curationDir, NAMES.curatorCallLog);
+    const call = line({});
+    writeFileSync(log, `${'x'.repeat(ERROR_LOG_CAP - call.length - 2)}\n${call}`, { mode: 0o600 });
+
+    expect(logCuratorCommit(project, { at: LATER, leftOut: 1, reasons: [{ check: 'rule-pinned' }] }, archive)).toEqual(ok(undefined));
+
+    expect(lines(log)).toEqual([{ at: LATER, step: 'commit', code: 'ok', leftOut: 1, reasons: PINNED }]);
+    const summary = readCuratorCalls(project, archive);
+    expect(summary).toMatchObject({ ok: true, value: { lastAnswer: 'left out 1 note: the item is pinned', days: [oneCall] } });
   });
 });
 
