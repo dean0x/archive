@@ -15,7 +15,10 @@ import { SYSTEM_PROMPT, packBatch } from '../src/core/curator-io.js';
 import type { PackedBatch } from '../src/core/curator-io.js';
 import { readEnvelope } from '../src/core/envelope.js';
 import type { ShellResult } from '../src/core/errors.js';
-import { INSTALL_RECORD_NAME, MIN_CLAUDE_VERSION, encodeInstallRecord, parseInstallRecord, versionAtLeast } from '../src/core/install.js';
+import {
+  INSTALL_RECORD_NAME, MIN_CLAUDE_VERSION, MIN_FORM_VERSION, answerFormOf, encodeInstallRecord, parseInstallRecord, versionAtLeast,
+} from '../src/core/install.js';
+import { REPLY_SCHEMA } from '../src/core/reply-schema.js';
 import { logCurationError } from '../src/shell/errlog.js';
 import { git } from '../src/shell/git.js';
 import { install } from '../src/shell/install.js';
@@ -97,6 +100,46 @@ describe('the CLI envelope', () => {
     expect(codeOf(readEnvelope(stdout, exit).result)).toBe(code);
   });
 
+  it('takes the object of a fixed answer form before the answer text', () => {
+    expect(readEnvelope(envelope({ structured_output: { deltas: [] }, result: 'other words' }), 0).result)
+      .toEqual({ ok: true, value: '{"deltas":[]}' });
+  });
+
+  it('takes the object of a fixed answer form when the envelope has no answer text', () => {
+    expect(readEnvelope(envelope({ structured_output: { deltas: [] } }), 0).result).toEqual({ ok: true, value: '{"deltas":[]}' });
+  });
+
+  it.each([['an array', []], ['a text', '{"deltas":[]}'], ['a number', 7], ['null', null]])(
+    'takes the answer text when the fixed form holds %s', (_title, form) => {
+      expect(readEnvelope(envelope({ structured_output: form, result: 'the text' }), 0).result).toEqual({ ok: true, value: 'the text' });
+    },
+  );
+
+  it('gives an object of a wrong shape to the strict check, not the answer text', () => {
+    expect(readEnvelope(envelope({ structured_output: { notes: [] }, result: '{"deltas":[]}' }), 0).result)
+      .toEqual({ ok: true, value: '{"notes":[]}' });
+  });
+
+  it.each([0, 1])('says that the model gave no answer in the form after its retries, with exit %i', exit => {
+    const stdout = envelope({ is_error: true, subtype: 'error_max_structured_output_retries' });
+
+    expect(readEnvelope(stdout, exit).result).toMatchObject({
+      ok: false, error: { code: 'CURATION_SCHEMA', refusals: { leftOut: 0, reasons: [{ check: 'answer-retries' }] } },
+    });
+  });
+
+  it.each([
+    ['a refusal stop reason', { stop_reason: 'refusal' }, 0, 'CURATION_REFUSED'],
+    ['the max-turns subtype', { subtype: 'error_max_turns' }, 0, 'CURATION_MAX_TURNS'],
+    ['the retries subtype', { subtype: 'error_max_structured_output_retries' }, 0, 'CURATION_SCHEMA'],
+    ['an error flag', { is_error: true }, 0, 'IO_ERROR'],
+    ['an error subtype', { subtype: 'error_during_execution' }, 0, 'IO_ERROR'],
+    ['a failing exit', {}, 1, 'IO_ERROR'],
+    ['no exit code', {}, null, 'IO_ERROR'],
+  ])('never uses the object of an envelope with %s', (_title, over, exit, code) => {
+    expect(codeOf(readEnvelope(envelope({ ...over, structured_output: { deltas: [] } }), exit).result)).toBe(code);
+  });
+
   it('never carries the stdout text in the error it returns', () => {
     const marker = 'zq-synthetic-marker';
     const failures = [
@@ -131,6 +174,22 @@ describe('the version floor', () => {
   it('refuses a text that is not a version number', () => {
     expect(versionAtLeast('abc', MIN_CLAUDE_VERSION)).toBe(false);
     expect(versionAtLeast('', MIN_CLAUDE_VERSION)).toBe(false);
+  });
+});
+
+describe('the answer form of a version', () => {
+  it('names the first version that gets a fixed answer form', () => {
+    expect(MIN_FORM_VERSION).toBe('2.1.354');
+  });
+
+  it.each([
+    ['2.1.286', 'text'],
+    ['2.1.353', 'text'],
+    ['2.1.354', 'structured'],
+    ['2.1.358', 'structured'],
+    ['2.2.0', 'structured'],
+  ])('gives %s the %s way', (version, form) => {
+    expect(answerFormOf(version)).toBe(form);
   });
 });
 
@@ -299,6 +358,33 @@ describe('a valid reply', () => {
   });
 });
 
+describe('both answer ways', () => {
+  const note = {
+    kind: 'add', citations: [CITE],
+    fields: { type: 'lesson', title: 'Use real stores', line: 'Use a real store in tests.', body: 'A mock hides faults.', why: 'A mock passed.' },
+  };
+  const bad = { kind: 'retire', itemId: 'never-sent-abc123def456', citations: [CITE], reason: 'It is no longer true.' };
+  const VERSIONS = [['text', '2.1.353 (Claude Code)'], ['structured', '2.1.354 (Claude Code)']] as const;
+
+  it.each(VERSIONS)('keeps the good note of an answer on the %s way', async (_way, version) => {
+    const r = rig({ mode: 'valid', version, reply: JSON.stringify({ deltas: [bad, note] }) });
+
+    expect(await finish(r)).toMatchObject({ ok: true, value: [{ kind: 'add', fields: { title: 'Use real stores' } }] });
+  });
+
+  it('reads the object and not the model text on the structured way', async () => {
+    const r = rig({ mode: 'valid', version: VERSIONS[1][1], text: 'Done.', reply: JSON.stringify({ deltas: [note] }) });
+
+    expect(await finish(r)).toMatchObject({ ok: true, value: [{ kind: 'add' }] });
+  });
+
+  it('refuses an object of a wrong shape with the check of the strict parser', async () => {
+    const r = rig({ mode: 'valid', version: VERSIONS[1][1], reply: '{"notes":[]}' });
+
+    expect(await finish(r)).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA', refusals: { reasons: [{ check: 'answer-shape' }] } } });
+  });
+});
+
 describe('the child arguments and input', () => {
   it('passes the saved model as one argument after a repeat init', async () => {
     const r = rig({ mode: 'valid' });
@@ -358,6 +444,25 @@ describe('the child arguments and input', () => {
     expect(argv).toContain('--disable-slash-commands');
     expect(argv).toContain('--no-session-persistence');
     expect(after(argv, '--output-format')).toBe('json');
+  });
+
+  it('keeps the arguments of the text way for the last version before the answer form', async () => {
+    const r = rig({ mode: 'valid', version: '2.1.353 (Claude Code)' });
+
+    await finish(r);
+
+    expect(seen(r).argv).toEqual(CURATOR_ARGV);
+  });
+
+  it.each(['2.1.354', '2.1.358', '2.2.0'])('asks %s for a fixed answer form, with three turns and no other change', async version => {
+    const r = rig({ mode: 'valid', version: `${version} (Claude Code)` });
+
+    await finish(r);
+
+    const { argv } = seen(r);
+    expect(argv.slice(0, -2)).toEqual(CURATOR_ARGV.with(CURATOR_ARGV.indexOf('--max-turns') + 1, '3'));
+    expect(argv.at(-2)).toBe('--json-schema');
+    expect(JSON.parse(argv.at(-1) ?? '')).toEqual(REPLY_SCHEMA);
   });
 
   // TP-49
@@ -924,6 +1029,7 @@ describe('failures of the child map to one safe code', () => {
     ['sign-out', 'CURATION_SIGNED_OUT'],
     ['usage-limit', 'CURATION_USAGE_LIMIT'],
     ['max-turns', 'CURATION_MAX_TURNS'],
+    ['retries', 'CURATION_SCHEMA'],
     ['refusal', 'CURATION_REFUSED'],
     ['error-envelope', 'IO_ERROR'],
     ['invalid-json', 'CURATION_SCHEMA'],

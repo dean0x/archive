@@ -8,11 +8,12 @@ import type { PackedBatch } from '../core/curator-io.js';
 import { UNKNOWN_USAGE, readEnvelope } from '../core/envelope.js';
 import type { TokenUsage } from '../core/envelope.js';
 import { logCuratorCall } from './errlog.js';
-import { curationErr, refused } from '../core/errors.js';
+import { curationErr, refusalsIn, refused } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { MIN_CLAUDE_VERSION, isInside, parseVersion, versionAtLeast } from '../core/install.js';
-import type { CuratorModel } from '../core/model.js';
+import { MIN_CLAUDE_VERSION, answerFormOf, isInside, parseVersion, versionAtLeast } from '../core/install.js';
+import type { AnswerForm } from '../core/install.js';
 import type { Refusals } from '../core/refusal.js';
+import { REPLY_SCHEMA } from '../core/reply-schema.js';
 import type { CuratorDelta } from '../core/schema.js';
 import { createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
 import type { FileIdentity } from './fsguard.js';
@@ -52,17 +53,12 @@ const CONTEXT_OFF: Readonly<Record<string, string>> = Object.freeze({
   CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
 });
 
-/**
- * The arguments of the model call. The fixed instructions are the system prompt; the events of the archive reach the
- * model only as JSON on stdin. No tool, a strict empty MCP config, one turn, no hook, user settings only, every
- * permission prompt denied, no slash command and no stored session. `--bare` is not used.
- */
-export const CURATOR_ARGV: readonly string[] = Object.freeze([
+const argvOf = (maxTurns: string): readonly string[] => [
   '-p',
   '--system-prompt', SYSTEM_PROMPT,
   '--tools', '',
   '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-  '--max-turns', '1',
+  '--max-turns', maxTurns,
   '--settings', '{"disableAllHooks":true}',
   '--setting-sources', 'user',
   '--safe-mode',
@@ -71,7 +67,23 @@ export const CURATOR_ARGV: readonly string[] = Object.freeze([
   '--disable-slash-commands',
   '--no-session-persistence',
   '--output-format', 'json',
-]);
+];
+
+/**
+ * The arguments of the model call on the `text` way. The fixed instructions are the system prompt; the events of the
+ * archive reach the model only as JSON on stdin. No tool, a strict empty MCP config, one turn, no hook, user settings
+ * only, every permission prompt denied, no slash command and no stored session. `--bare` is not used.
+ */
+export const CURATOR_ARGV: readonly string[] = Object.freeze(argvOf('1'));
+
+/**
+ * The arguments of each way. The `structured` way adds the form of the answer and allows three turns, so that `claude`
+ * can ask the model to correct a refused form. There is no tool, so another turn can only be such a correction.
+ */
+const ARGV: Readonly<Record<AnswerForm, readonly string[]>> = Object.freeze({
+  text: CURATOR_ARGV,
+  structured: Object.freeze([...argvOf('3'), '--json-schema', JSON.stringify(REPLY_SCHEMA)]),
+});
 
 /**
  * The environment of a `claude` child. `PATH` keeps only the safe folders of the source (absolute, resolved, outside
@@ -235,12 +247,11 @@ interface Started {
 }
 
 function launch(
-  path: string, folder: Folder, base: Readonly<Record<string, string>>, model: CuratorModel | undefined, deps: Resolved,
+  path: string, args: readonly string[], folder: Folder, base: Readonly<Record<string, string>>, deps: Resolved,
   check: CuratorRequest['checkLaunch'],
 ): ShellResult<ChildLike> {
   try {
     const env = { ...base, TMPDIR: folder.root, ...CONTEXT_OFF };
-    const args = model === undefined ? CURATOR_ARGV : [...CURATOR_ARGV, '--model', model];
     const allowed = check();
     if (!allowed.ok) return allowed;
     return ok(deps.spawn(path, args, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] }));
@@ -269,10 +280,12 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started> {
   const source = deps.env();
   const base = baseEnv(request.p, source);
   if (!base.ok) return base;
+  const argv = ARGV[answerFormOf(version)];
+  const args = model.value === undefined ? argv : [...argv, '--model', model.value];
   return withUmask(PRIVATE_UMASK, () => {
     const folder = openFolder(request.p, source, deps);
     if (!folder.ok) return folder;
-    const child = launch(trusted.value.path, folder.value, base.value, model.value, deps, request.checkLaunch);
+    const child = launch(trusted.value.path, args, folder.value, base.value, deps, request.checkLaunch);
     if (child.ok) return ok({ child: child.value, folder: folder.value });
     removeWorkFolder(folder.value.path, folder.value.identity);
     return child;
@@ -367,9 +380,6 @@ interface Answer {
   readonly refusals?: Refusals;
 }
 
-/** The names of the checks that refused a reply. */
-const refusalsOf = (reply: Reply): Refusals | undefined => (!reply.ok && 'refusals' in reply.error ? reply.error.refusals : undefined);
-
 function stoppedReply(reason: StopReason | undefined): Reply | undefined {
   switch (reason) {
     case 'stopped': return curationErr('CURATION_STALE');
@@ -410,7 +420,7 @@ export function runCurator(request: CuratorRequest, deps: CuratorDeps): CuratorR
   child.on('spawn', () => { at = new Date().toISOString(); });
   const watched = watch(child, request.batch.stdin, resolved);
   const result = watched.exit.then(done => {
-    const { reply, usage, refusals = refusalsOf(reply) } = replyOf(done, watched, request, resolved);
+    const { reply, usage, refusals = refusalsIn(reply) } = replyOf(done, watched, request, resolved);
     const removed = removeWorkFolder(folder.path, folder.identity);
     if (at !== undefined && request.canRecord?.() !== false) {
       logCuratorCall(request.p, { at, ...usage, code: reply.ok ? 'ok' : reply.error.code, ...refusals }, resolved.archive);

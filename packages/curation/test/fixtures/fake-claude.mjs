@@ -3,7 +3,9 @@
 // A test copies this file into its own folder under the name `claude`, next to a `mode.json` file. The folder holds
 // the mode, so no environment variable is needed: the child environment drops them.
 //
-// mode.json: { "mode": <name>, "version": <text>, "reply": <text>, "target": <path> }
+// mode.json: { "mode": <name>, "version": <text>, "reply": <text>, "text": <text>, "target": <path> }
+// A call with `--json-schema` gets the reply as an object in `structured_output` too, as Claude Code does. `text`
+// stands for the model text beside that object.
 // `claude --version` prints `version` and writes `probe.json`. The version `fail` exits with a failure code and the
 // version `hang` stays alive until a signal ends it. Any other call writes `dump.json` first, then acts.
 import { mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -39,8 +41,16 @@ function run() {
   }));
 
   switch (config.mode) {
-    case 'valid':
-      process.stdout.write(envelope({ result: config.reply ?? '{"deltas":[]}' }));
+    case 'valid': {
+      const reply = config.reply ?? '{"deltas":[]}';
+      process.stdout.write(envelope(argv.includes('--json-schema')
+        ? { stop_reason: 'tool_use', num_turns: 2, result: config.text ?? reply, structured_output: JSON.parse(reply) }
+        : { result: reply }));
+      break;
+    }
+    case 'retries':
+      process.stdout.write(envelope({ is_error: true, subtype: 'error_max_structured_output_retries' }));
+      process.exitCode = 1;
       break;
     case 'invalid-json':
       process.stdout.write('this is not json');

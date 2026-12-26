@@ -38,12 +38,13 @@ const TRUSTED_KEYS: ReadonlySet<string> = new Set([
 ]);
 const PROTOTYPE_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 const CONTENT = { title: parseTitle, line: parseLine, body: parseBody, why: parseWhy } as const;
-const CONTENT_KEYS = ['title', 'line', 'body', 'why'] as const;
+export const CONTENT_KEYS = Object.freeze(['title', 'line', 'body', 'why'] as const);
 const FIELD_KEYS = ['type', ...CONTENT_KEYS];
-const DELTA_KINDS: ReadonlySet<unknown> = new Set([
+export const DELTA_KINDS = Object.freeze([
   'add', 'reinforce', 'patch', 'supersede', 'retire', 'applied', 'contradicted',
-] satisfies readonly CuratorDelta['kind'][]);
-const DELTA_KEYS = ['kind', 'itemId', 'fields', 'citations', 'reason'];
+] as const satisfies readonly CuratorDelta['kind'][]);
+export const DELTA_KEYS = Object.freeze(['kind', 'itemId', 'fields', 'citations', 'reason'] as const);
+export type DeltaKey = (typeof DELTA_KEYS)[number];
 const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const SUFFIX_LENGTH = 12;
 const SUFFIX = /^[a-z0-9]{12}$/;
@@ -136,7 +137,7 @@ function parseContent(input: ReadonlyMap<string, unknown>): CurationResult<ItemP
 }
 
 function isDeltaKind(input: unknown): input is CuratorDelta['kind'] {
-  return DELTA_KINDS.has(input);
+  return DELTA_KINDS.some(kind => kind === input);
 }
 
 function isItemType(input: unknown): input is ItemType {

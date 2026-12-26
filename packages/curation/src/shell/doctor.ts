@@ -3,7 +3,8 @@ import { NAMES, ok } from '@internal/contract';
 import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
 import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { INSTALL_RECORD_NAME, MIN_CLAUDE_VERSION, parseVersion, versionAtLeast } from '../core/install.js';
+import { INSTALL_RECORD_NAME, MIN_CLAUDE_VERSION, answerFormOf, parseVersion, versionAtLeast } from '../core/install.js';
+import type { AnswerForm } from '../core/install.js';
 import { readCuratorCalls } from './errlog.js';
 import type { CallSummary } from './errlog.js';
 import type { ConflictReason } from '../core/promote.js';
@@ -38,8 +39,9 @@ export type SwitchState = 'no-devflow' | 'decided' | 'ready' | 'refused' | 'unav
 
 /**
  * What doctor reports. Every field is a number, a flag, a fixed word, a contract error code or a version number, and
- * `lastAnswer` is made of fixed plain words only. The report holds no path, no item text, no answer text and no error
- * message, so the cli can print it as JSON.
+ * `lastAnswer` is made of fixed plain words only. `answerForm` says how this `claude` version gives its answer:
+ * `structured` in a fixed JSON form, `text` as model text, or null when the version is not known. The report holds no
+ * path, no item text, no answer text and no error message, so the cli can print it as JSON.
  */
 export interface DoctorReport extends CallSummary {
   readonly setup: Check | 'CURATION_STORE_MISSING' | 'CURATION_VERSION' | 'CURATION_LEDGER_UNREADABLE';
@@ -56,6 +58,7 @@ export interface DoctorReport extends CallSummary {
   /** True when the recursion guard variable is set in this process: every curation hook then does nothing. */
   readonly strayRecursionGuard: boolean;
   readonly executable: { readonly check: Check; readonly version: string | null; readonly versionCheck: Check | 'skipped' };
+  readonly answerForm: AnswerForm | null;
   readonly devflowSwitch: {
     readonly state: SwitchState;
     readonly refusal: Refusal | null;
@@ -192,6 +195,7 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
     strayFiles: stray.ok ? stray.value : 0,
     strayRecursionGuard: env[NAMES.internalEnv] !== undefined,
     executable,
+    answerForm: executable.version === null ? null : answerFormOf(executable.version),
     devflowSwitch: switchOf(p, startDir, deps, facts?.undoRows ?? 0),
     promotions: facts?.promotions ?? { check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS },
   } satisfies DoctorReport));
