@@ -320,23 +320,24 @@ function reportQueue(p: ProjectRef): DoctorReport['queue'] {
 }
 
 /**
- * True if every item is the start of a session with no `cwd` yet, within the time that the worker keeps such an item
- * for the next capture. The queue is then not stale.
+ * True if every item is the start of a session with no transcript or no `cwd` yet, within the time that the worker
+ * keeps such an item for the next capture. The queue is then not stale.
  */
 function onlyWaitingStarts(p: ProjectRef, env: NodeJS.ProcessEnv): boolean {
   const listing = listQueue(p);
   if (!listing.ok || listing.value.stray.length > 0 || listing.value.items.length > MAX_WAITING_STARTS) return false;
   const root = sourceRoot(env);
-  if (!root.ok) return false;
-  const folders = acceptedSourceFolders(p, root.value);
-  if (!folders.ok) return false;
+  const folders = root.ok ? acceptedSourceFolders(p, root.value) : root;
+  // With no transcript folder, no session has a transcript yet.
+  if (!folders.ok && folders.error.code !== 'NOT_FOUND') return false;
   const cache: RootCache = new Map();
   return listing.value.items.every(name => {
     if (!isYoungerThan(name, CWD_WAIT_MAX_MS)) return false;
     const item = readQueueItem(p, name);
     if (!item.ok || item.value.event !== 'SessionStart') return false;
+    if (!root.ok || !folders.ok) return true;
     const found = findSession(p, root.value, folders.value, item.value.session_id, cache);
-    return found.ok && found.value === 'no-cwd-yet';
+    return found.ok ? found.value === 'no-cwd-yet' : found.error.code === 'NOT_FOUND';
   });
 }
 
