@@ -73,8 +73,9 @@ describe('the CLI envelope', () => {
     ['an envelope with no result', envelope({}), 0, 'CURATION_SCHEMA'],
     ['an envelope whose result is not text', envelope({ result: 7 }), 0, 'CURATION_SCHEMA'],
     ['an empty stdout', '', 0, 'CURATION_SCHEMA'],
-  ])('refuses %s as invalid output', (_title, stdout, exit, code) => {
-    expect(codeOf(readEnvelope(stdout, exit).result)).toBe(code);
+  ])('refuses %s as invalid output and names the check', (_title, stdout, exit, code) => {
+    expect(readEnvelope(stdout, exit).result)
+      .toMatchObject({ ok: false, error: { code, refusals: { leftOut: 0, reasons: [{ check: 'answer-envelope' }] } } });
   });
 
   it.each([

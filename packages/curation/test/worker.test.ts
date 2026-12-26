@@ -1384,7 +1384,28 @@ describe('the commit of a model reply', () => {
       .toEqual({ op: 'supersede', from_state: 'active', to_state: 'deprecated' });
   });
 
-  it('refuses the whole set when one delta is refused, stores nothing and records a batch failure', async () => {
+  it('leaves out a note that the spawn step refuses, commits the others and logs the check', async () => {
+    const rig = createRig();
+    const ids = rig.seed(2, 3);
+    const fields = {
+      type: 'lesson', title: 'Use real stores', line: 'Use a real store in tests.', body: 'A mock hides faults.', why: 'A mock passed.',
+    };
+    const model = installFakeModel(rig, { mode: 'valid', reply: JSON.stringify({ deltas: [
+      { kind: 'add', citations: [`${ids[0]}#1`, `${ids[1]}#1`], fields },
+      { kind: 'retire', itemId: 'ghost-abc123def456', citations: [`${ids[0]}#2`], reason: 'It is no longer true.' },
+    ] }) });
+
+    const outcome = await rig.go({ curator: model.curator });
+
+    expect(outcome).toMatchObject({ status: 'committed', deltas: 1 });
+    expect(rig.snapshot().items).toHaveLength(1);
+    const calls = readFileSync(join(rig.project.curationDir, NAMES.curatorCallLog), 'utf8').trimEnd().split('\n');
+    expect(calls.map(line => JSON.parse(line) as unknown)).toMatchObject([
+      { code: 'ok', leftOut: 1, reasons: [{ check: 'note-unknown', field: 'itemId' }] },
+    ]);
+  });
+
+  it('refuses the whole set when the commit step refuses one delta, stores nothing and records a batch failure', async () => {
     const rig = createRig();
     const ids = rig.seed(2, 3);
     const ghost = good(parseItemId('ghost-abc123def456'));

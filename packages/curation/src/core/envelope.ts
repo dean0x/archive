@@ -1,5 +1,5 @@
 import { err, ok } from '@internal/contract';
-import { curationErr } from './errors.js';
+import { curationErr, refused } from './errors.js';
 import type { ShellResult } from './errors.js';
 
 // `claude -p --output-format json` prints one JSON object. The model text is its `result` field. A failure shows as
@@ -26,15 +26,17 @@ function failureOf(words: string): ShellResult<never> {
   return err('IO_ERROR');
 }
 
+const noAnswerText = (): ShellResult<never> => refused('CURATION_SCHEMA', 'answer-envelope');
+
 function resultOf(body: Readonly<Record<string, unknown>> | undefined, stdout: string, exitCode: number | null): ShellResult<string> {
-  if (body === undefined) return exitCode === 0 ? curationErr('CURATION_SCHEMA') : failureOf(stdout);
+  if (body === undefined) return exitCode === 0 ? noAnswerText() : failureOf(stdout);
   const { subtype, stop_reason: stopReason, is_error: isError, result } = body;
   if (stopReason === REFUSAL_STOP) return curationErr('CURATION_REFUSED');
   if (subtype === MAX_TURNS_SUBTYPE) return curationErr('CURATION_MAX_TURNS');
   const text = typeof result === 'string' ? result : undefined;
   const failed = isError === true || exitCode !== 0 || (typeof subtype === 'string' && subtype.startsWith('error'));
   if (failed) return failureOf(text ?? '');
-  return text === undefined ? curationErr('CURATION_SCHEMA') : ok(text);
+  return text === undefined ? noAnswerText() : ok(text);
 }
 
 export interface TokenUsage {

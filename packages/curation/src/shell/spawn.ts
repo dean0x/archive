@@ -8,10 +8,11 @@ import type { PackedBatch } from '../core/curator-io.js';
 import { UNKNOWN_USAGE, readEnvelope } from '../core/envelope.js';
 import type { TokenUsage } from '../core/envelope.js';
 import { logCuratorCall } from './errlog.js';
-import { curationErr } from '../core/errors.js';
+import { curationErr, refused } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { MIN_CLAUDE_VERSION, isInside, parseVersion, versionAtLeast } from '../core/install.js';
 import type { CuratorModel } from '../core/model.js';
+import type { Refusals } from '../core/refusal.js';
 import type { CuratorDelta } from '../core/schema.js';
 import { createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
 import type { FileIdentity } from './fsguard.js';
@@ -27,7 +28,7 @@ import type { ArchivePort } from './ports.js';
 // The one place that starts the `claude` command: the version probe and the model call. Every start passes the
 // trusted-record check first, uses only the path of the validated record, and gets an environment of named
 // variables. The model child runs with no tool, no hook and no project setting, in a new private folder outside the
-// project. The call log holds only the start time, token counts and result code.
+// project. The call log holds only the start time, token counts, result code and the fixed names of failed checks.
 
 /** The model call stops after this long: a termination signal first, then a forced stop after the grace time. */
 export const CHILD_TIMEOUT_MS = 180_000;
@@ -353,23 +354,33 @@ function decode(stdout: Buffer): ShellResult<string> {
   try {
     return ok(new TextDecoder('utf-8', { fatal: true }).decode(stdout));
   } catch {
-    return curationErr('CURATION_SCHEMA');
+    return refused('CURATION_SCHEMA', 'answer-encoding');
   }
 }
 
 type Reply = ShellResult<readonly CuratorDelta[]>;
 
+interface Answer {
+  readonly reply: Reply;
+  readonly usage: TokenUsage;
+  /** The notes that a good answer left out. A refused answer names its checks in the error of the reply. */
+  readonly refusals?: Refusals;
+}
+
+/** The names of the checks that refused a reply. */
+const refusalsOf = (reply: Reply): Refusals | undefined => (!reply.ok && 'refusals' in reply.error ? reply.error.refusals : undefined);
+
 function stoppedReply(reason: StopReason | undefined): Reply | undefined {
   switch (reason) {
     case 'stopped': return curationErr('CURATION_STALE');
     case 'timeout': return curationErr('CURATION_TIMEOUT');
-    case 'oversize': return curationErr('CURATION_LIMIT');
+    case 'oversize': return refused('CURATION_LIMIT', 'answer-size');
     case undefined: return undefined;
     default: return reason satisfies never;
   }
 }
 
-function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Resolved): { reply: Reply; usage: TokenUsage } {
+function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Resolved): Answer {
   if (done.kind === 'unconfirmed') return { reply: err('IO_ERROR'), usage: UNKNOWN_USAGE };
   const { stdout, reason } = watched.output();
   const stopped = stoppedReply(reason);
@@ -379,7 +390,8 @@ function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Re
   if (stopped !== undefined) return { reply: stopped, usage };
   if (!result.ok) return { reply: result, usage };
   const { mode, batch, sentItemIds } = request.batch;
-  return { reply: parseCuratorOutput(result.value, { mode, batch, sentItemIds, scanSecrets: deps.archive.scanSecrets }), usage };
+  const parsed = parseCuratorOutput(result.value, { mode, batch, sentItemIds, scanSecrets: deps.archive.scanSecrets });
+  return parsed.ok ? { reply: ok(parsed.value.deltas), usage, refusals: parsed.value.refusals } : { reply: parsed, usage };
 }
 
 /**
@@ -398,10 +410,10 @@ export function runCurator(request: CuratorRequest, deps: CuratorDeps): CuratorR
   child.on('spawn', () => { at = new Date().toISOString(); });
   const watched = watch(child, request.batch.stdin, resolved);
   const result = watched.exit.then(done => {
-    const { reply, usage } = replyOf(done, watched, request, resolved);
+    const { reply, usage, refusals = refusalsOf(reply) } = replyOf(done, watched, request, resolved);
     const removed = removeWorkFolder(folder.path, folder.identity);
     if (at !== undefined && request.canRecord?.() !== false) {
-      logCuratorCall(request.p, { at, ...usage, code: reply.ok ? 'ok' : reply.error.code }, resolved.archive);
+      logCuratorCall(request.p, { at, ...usage, code: reply.ok ? 'ok' : reply.error.code, ...refusals }, resolved.archive);
     }
     return reply.ok && !removed.ok ? removed : reply;
   });
