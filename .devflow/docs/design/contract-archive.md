@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 30
+contract_version: 31
 status: ACTIVE (plan approved; PR 1 in review)
 owner: archive module
 readers: curation module
@@ -463,10 +463,12 @@ Design rule: no manual user step except sign-in.
 - If `ARCHIVE_CONSENT_FILE` is present, `NOT_ACTIVE` means the store does not have the managed sign. This check also applies if the value is empty.
 - `HOOK_MISSING` means an event has no owned hook. In managed mode, each event must have an owned hook that names the current CLI entry. The hook can use the node from `init`.
 - `HOOK_NODE_INVALID` or `HOOK_ENTRY_INVALID` means a required hook path is not usable. `CURATION_STORE_MISSING` means the curator store is absent in a Git project.
-- The curation report gives `curator`: the result code of the most recent recorded call, or `ok` if there is no call. `callLogCheck` gives the read result. If the read fails, `curator` is `ok` and `days` is empty. `days` gives UTC dates, call counts, known input and output token totals, and counts of calls with unknown tokens in each direction.
-- Each curator process start can leave one JSON line in `curation/calls.log`. The line has only `at` (UTC start time), `inputTokens`, `outputTokens` and `code`. Input tokens include uncached input, cache creation and cache reads. An absent cache count adds zero. A missing required count or an invalid count or total gives `null`.
+- The curation report gives `curator`: the result code of the most recent recorded call, or `ok` if there is no call. `callLogCheck` gives the read result. If the read fails, `curator` is `ok` and `days` is empty. `days` gives UTC dates, call counts, known input and output token totals, and counts of calls with unknown tokens in each direction. `lastAnswer` says in fixed words why the answer of that call was refused, or how many notes it left out. Else it is `null`. `answerForm` is `structured` for Claude Code 2.1.354 or later, `text` for an older version, or `null` if the version is not known.
+- Each curator process start can leave one JSON line in `curation/calls.log`. The line has `at` (UTC start time), `inputTokens`, `outputTokens` and `code`. It can also have `leftOut` (a note count) and `reasons` (at most 10). A reason holds a fixed check name and at most one fixed field name. The line never holds answer text.
+- If the save step leaves out a note, it adds a second line. That line has only `at`, `step` (`commit`), `code`, `leftOut` and `reasons`. It is not a call. Its `code` is `ok`, or why the step saved no note. In the second case, the report gives this code for the call.
+- Input tokens include uncached input, cache creation and cache reads. An absent cache count adds zero. A missing required count or an invalid count or total gives `null`.
 - The log uses mode `0600`. At 256 KiB or after a partial line, the writer rotates it to `calls.log.1` and starts a new file. The report reads both files and skips invalid or incomplete lines. A log write failure does not fail the call.
-- If the last recorded call failed, `curation status` shows its code.
+- If the last recorded call failed, `curation status` shows its code, and at most three reasons if the call has them. If a good call left out notes, `status` shows how many, and at most three reasons.
 - The byte totals of the report (`capture.uncapturedBytes`, `sizes.archiveBytes`, `sizes.indexBytes`) are `ByteCount`: `{ kind: 'exact', bytes }`, `{ kind: 'at-least', bytes }` or `{ kind: 'unknown' }`. A scan limit, or a listing or read that failed, gives `at-least`. A count that cannot be made gives `unknown`. So a capped total never looks complete.
 - `cleanup.removalRefused` is true when the removal check of 7.5 fails for the project root or the git folder, for example when others can write it (o+w) and it has no sticky bit. Group write alone does not set it. A purge then refuses (7.5, removal policy). The report holds the flag only. The explanation is the second note below, for a project that is not active.
 - For a legacy store in a Git project, `doctor` prints: `This store is in the project folder. To get the new place: archive uninstall --purge, then archive init. This deletes the stored sessions.`
@@ -567,7 +569,7 @@ The probe measured the same command form for `claude -p "/compact"`. The parser 
 ### 9.10 Full curation lists
 
 - If the active list for an item type is full, the curator can keep a new item as a candidate. A candidate with more evidence stays a candidate until there is room.
-- If an addition needs a candidate place and none is free, the worker records `candidate-full` and continues with the rest of the reply. If a replacement needs that place, it skips the whole replacement and keeps the original item.
+- If an addition needs a candidate place and none is free, the worker records `candidate-full` and continues with the rest of the reply. A note that belongs to the skipped one stays out too. If a replacement needs that place, it skips the whole replacement and keeps the original item.
 - The source session cap is a separate limit. A user command that needs a full active place still returns an error.
 
 ## 10. Retention
@@ -630,6 +632,7 @@ The two-package layout in section 1 supersedes the publication scope in these ap
 - `curation-module.2026-12-13_2357.md`, line 522 (N-1): curation does not stay under `@internal/*`.
 
 ## Change log
+- v31 (2026-12-26): the curation report adds `lastAnswer` and `answerForm`. A call line can hold `leftOut` and `reasons`, and the save step can add a second line (9.3). `curation status` shows reasons (9.3). A note that belongs to a skipped note stays out too (9.10).
 - v30 (2026-12-26): a session start with no transcript file or folder also has the outcome `waiting` (9.1b).
 - v29 (2026-12-25): new item outcome `waiting` for a session start with no `cwd` yet, at most 24 hours (9.1b). `init` says what to do if it finds no `claude` (9.6).
 - v28 (2026-12-24): the archive hook publishes queue items and marks without a disk sync. The worker syncs them before repair and capture (9.1a, 9.1b, 9.8). Managed overflow finds marked sessions that have no header. Curation loads its notes after a slow step within the hook. `init`, `doctor` and `uninstall --purge` name a valid older store that is not in use (2.3, 7.5, 9.1). `uninstall --purge` prints the full path of the store before it removes it (7.5). `uninstall` removes its exact entries if the selected store is absent (9.1). `doctor` reports `errorLog` (9.3). A managed record can hold `consent_file`, which only `notes` uses (2.2, 9.8, 9.9).

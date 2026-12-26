@@ -41,7 +41,7 @@ At session start, the archive tells the model to use the `recall` commands and t
 
 The hook entries use absolute paths for Node and the archive CLI. If either path moves, capture stops. Run `archive doctor` in the project folder to see the problem. Run `archive init` again to replace the old hook entries.
 
-- `archive doctor` reports `setup` as `ok` or the first setup error. It reports `curator` as the last curator call result. It also shows daily call counts and token totals. In a Git project, it tells you if the store is still in `.archive/`.
+- `archive doctor` reports `setup` as `ok` or the first setup error. It reports `curator` as the last curator call result. `lastAnswer` says why the curator refused the last answer, or how many notes it left out. It is `null` if there is nothing to say. `answerForm` is `structured` for Claude Code 2.1.354 or later and `text` for an older version. It is `null` if the version is not known. `doctor` also shows daily call counts and token totals. In a Git project, it tells you if the store is still in `.archive/`.
 - `archive uninstall` removes the archive hooks and keeps the store. It restores Claude Code memory settings only if an earlier install saved them.
 - `archive uninstall --purge` also removes the active store and the sessions it contains. It prints the full path of the store first, and it does not ask. It reports a valid older store that stays in `.archive/`.
 - If you deleted the store, `uninstall` and `uninstall --purge` can still remove the exact current hook entries and this tool's MCP entry. They cannot restore settings saved in the deleted store.
@@ -97,7 +97,7 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 
 Run `archive curation <sub>` in the project folder. `<sub>` is one of these subcommands:
 
-- `status` shows the state of the store, the item counts and the review. It prints `curation: not installed` when the project has no store. If the last recorded curator call failed, `status` shows its code.
+- `status` shows the state of the store, the item counts and the review. It prints `curation: not installed` when the project has no store. If the last recorded curator call failed, `status` shows its code. If the curator refused the answer, `status` also says why. If a good call left out notes, `status` says how many and why.
 - `show <item>` shows one item and its sources.
 - `pin <item>` keeps the item as it is, so the curator cannot change it. `unpin <item>` removes that protection.
 - `retire <item>` retires an item.
