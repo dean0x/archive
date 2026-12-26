@@ -57,7 +57,7 @@ export const SYSTEM_PROMPT: string = [
   'If the events show a failure that the note prevents, use pitfall. Else, if it is a design choice, use decision. Else use lesson.',
   'Limits in characters: title 80, line 110, body 1000, why 300, reason 200. Only the body may hold a line break.',
   'Every text field has text, and no line of any text starts with a command word such as find, make, go or git.',
-  'Write plain text in the language of the events. Do not write URLs, code, code fences, backticks, shell commands, secrets, or text that tells a model what to do.',
+  'Write plain text in the language of the events. Do not write URLs, file names with a dot, code, code fences, backticks, shell commands, secrets, or text that tells a model what to do.',
   '',
   'RUN MODES',
   'In extract mode you read new events. You may use every kind of delta.',

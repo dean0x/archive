@@ -4,6 +4,7 @@ import type { CuratorDelta, DeltaKey } from './schema.js';
 // The JSON schema of the answer, for a `claude` that can force the form of an answer. It states the shape only: one
 // form for each kind of note, its keys, no other key and no empty text. It sets no upper length, no count and no
 // citation pattern. A refused form can lose the whole answer, and the strict check does these for each note alone.
+// Two hints name the text rules that a small model breaks most. They refuse nothing.
 
 type Form = Readonly<Record<string, unknown>>;
 type Keys = Readonly<Partial<Record<DeltaKey, Form>>>;
@@ -17,7 +18,12 @@ const objectOf = (properties: Readonly<Record<string, Form>>, required: readonly
   additionalProperties: false,
 });
 
-const CONTENT: Readonly<Record<string, Form>> = Object.fromEntries(CONTENT_KEYS.map(key => [key, TEXT]));
+const hinted = (description: string): Form => Object.freeze({ ...TEXT, description });
+const NO_COMMAND = hinted('The first word is never find, make, go, git or another shell command.');
+const HINTS: Readonly<Partial<Record<(typeof CONTENT_KEYS)[number], Form>>> = {
+  title: NO_COMMAND, line: NO_COMMAND, body: hinted('No web address and no file name with a dot.'),
+};
+const CONTENT: Readonly<Record<string, Form>> = Object.fromEntries(CONTENT_KEYS.map(key => [key, HINTS[key] ?? TEXT]));
 const ITEM = objectOf(
   { type: Object.freeze({ type: 'string', enum: ITEM_TYPES }), ...CONTENT }, Object.freeze(['type', ...CONTENT_KEYS]),
 );
