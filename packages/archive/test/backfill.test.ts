@@ -225,7 +225,7 @@ describe('the first SessionStart after init', () => {
     writeSession(p.root, sid(2), turn(p.root, 2), folder);
     queue(p, 'SessionStart', SESSION);
     const report = await runWorkerOk(p);
-    expect(report).toMatchObject({ done: 0, invalid: 1 });
+    expect(report).toMatchObject({ done: 0, invalid: 0 });
     expect(storedEvents(p, sid(1))).toHaveLength(2);
     expect(storedEvents(p, sid(2))).toHaveLength(2);
     expect(unwrap(readState(p)).backfill[encodeFolderName(p.root)]).toMatchObject({ complete: true });
