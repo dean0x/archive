@@ -1,6 +1,6 @@
 import { CLI_COMMAND_NAME, ERROR_MESSAGES, EVENT_KINDS, NAMES } from '@internal/contract';
 
-/** The curation subcommands, in the order of the README. A test compares them with the curation package. */
+/** The curation subcommands, in the order of docs/curation.md. A test compares them with the curation package. */
 const CURATION_SUBS = Object.freeze(['status', 'show', 'pin', 'unpin', 'retire', 'accept', 'restore', 'promote', 'purge', 'doctor']);
 
 /** The help text. It names only the commands for a person; the hook and the worker commands are for Claude Code and the archive. */

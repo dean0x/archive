@@ -1,0 +1,115 @@
+# Lessons and curation
+
+The curator reads your past sessions in the background. It keeps a short list of notes for the project: decisions, pitfalls and lessons. A new session starts with the active notes.
+
+## What curation needs
+
+- A Git project. Curation does not start in a folder without Git. `init` still succeeds there unless you give a curator model.
+- Claude Code 2.1.286 or later. With an older version, `doctor` shows `CURATION_VERSION`.
+- A Claude Code that is signed in. The curator passes no API key or token from your environment to Claude Code. With only an API key, the archive writes no lessons. Recall works without the curator.
+- A trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project.
+
+In a Git project, `init` also installs curation. If `init` finds no `claude` file, it stops with `NOT_FOUND` and tells you what to do. Install `claude` or correct your `PATH`, then run `init` again. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again.
+
+In a Git project, use `archive init --curator-model <id>` to set the curator model. Use 1 to 128 ASCII letters, digits, periods, underscores or hyphens. Start with a letter or digit. A later `init` without the flag keeps the saved model. Without a saved model, the curator starts Claude Code with no model option.
+
+## How a correction becomes a lesson
+
+1. A hook starts the worker at the start or end of a session, after a compact, or during a session after five captures.
+2. The worker calls the model when it has at least five of your messages that the curator did not read. It makes at most one call in 30 minutes and ten calls in 24 hours for each project.
+3. The model proposes at most three changes. The curator checks each one alone.
+4. A note becomes active when it has evidence from two different sessions, and the change that activates it cites a message that you typed. Until then, it waits as a candidate.
+5. A later session starts with the active notes.
+
+The model decides if a message holds a rule. It leaves out a wish for one task, a guess and the status of a task. So not each correction becomes a note. To make a candidate active yourself, run `archive curation accept <item>`.
+
+The first run reads only the ten newest sessions in the archive.
+
+| Limit | Value |
+|---|---|
+| Active notes | 30, and 10 of each type |
+| Candidates | 50 |
+| Notes at a session start | 30 lines and 4,000 characters |
+| Candidate that never becomes active | Retired after 60 days |
+| Active note with no use | Retired after 90 days |
+
+If the active list is full, a note can wait as a candidate. If the candidate list is full, the curator leaves out a note that needs a place. A note that two of its sessions contradict is retired. The curator never retires a pinned active note.
+
+The notes load when a session starts, after `/clear` and after a compact. A resumed session does not load them again.
+
+A review of the active notes runs at most once in seven days, and also when the list is almost full. A review can only correct, merge or retire notes.
+
+## Why the curator refuses a note
+
+Each note of an answer passes the checks alone. A bad note stays out, and the good notes stay. A note that depends on a bad note, such as one part of a merge, stays out too.
+
+The curator refuses a note for one of these reasons:
+
+- The form is wrong: a field is missing, wrong or extra, or the answer has more than three notes.
+- The evidence is wrong: a citation or an item was not in the input, or the evidence is too weak for the change.
+- The text is too long, is empty, or holds a character that is not permitted.
+- The text holds code marks, a web address, a file name with a dot or a possible secret.
+- A line starts like a shell command. This also stops a normal sentence that starts with "Find" or "Make".
+- The text looks like an instruction to a model.
+- The item is pinned, its state does not permit the change, or the list is full.
+
+From Claude Code 2.1.354, the curator asks for its answer in a fixed JSON form, with up to three turns. With an older version, it reads the answer as text. It then accepts one JSON object, also in a code fence or with text on other lines.
+
+If all notes of an answer are refused, the call counts as failed. The curator tries that part of the session again after one hour, and then after six hours. After the third refused answer in a row, it skips that part.
+
+To see the reason, run one of these commands:
+
+- `archive curation status` says why the curator refused the last answer, or how many notes it left out and why.
+- `archive doctor` gives the same text in `lastAnswer`. `answerForm` is `structured` or `text`.
+
+The call log holds the time, the token counts, a result code and the names of the failed checks. It never holds text of the answer.
+
+## What the calls cost
+
+The calls use your Claude Code account. `archive doctor` shows the calls and the tokens of each UTC day.
+
+| Limit or measurement | Value |
+|---|---|
+| Calls | One in 30 minutes, ten in 24 hours for each project |
+| Input from your sessions and notes | 40,000 characters for each call |
+| Measured input for each call in the JSON form | 15,994 to 18,565 tokens |
+| Measured input for one call with a corrected form | 34,413 tokens |
+
+The measurements come from [pull request 25](https://github.com/dean0x/archive/pull/25), with `claude-haiku-5-5` and made-up sessions. The JSON form uses about 2,000 more input tokens than the text form, because most calls use two turns.
+
+## Read the notes
+
+- `archive notes [words...]` searches active lessons and old devflow notes. Omit words to list the notes.
+- `archive notes --full <id> [<id>...]` shows up to eight full entries. Use the ids from the list.
+
+Run `archive notes` from the project folder or one of its subfolders. It opens no database, takes no lock and writes no files. Search by word or id. The list uses at most 8,000 characters. Full output uses at most 24,000 characters and names entries that did not fit. If no notes match, the command prints `(none)` and exits 0. If it cannot read the notes, it tells you to run `archive doctor`.
+
+For a managed store, `archive notes` needs current project consent. It uses the file from `ARCHIVE_CONSENT_FILE`, or the file that `init` recorded if the variable is absent. Without current consent, it prints `(none)` and writes one line to stderr. It exits 0.
+
+When a session starts with active notes or an old ledger, the archive asks the model to pass applicable notes to agents. It also shows the search command when it fits.
+
+## Manage the notes
+
+Run `archive curation <sub>` in the project folder. `<sub>` is one of these subcommands:
+
+- `status` shows the state of the store, the item counts and the review. It prints `curation: not installed` when the project has no store. If the last recorded curator call failed, `status` shows its code. If the curator refused the answer, `status` also says why. If a good call left out notes, `status` says how many and why.
+- `show <item>` shows one item and its sources.
+- `pin <item>` keeps the item as it is, so the curator cannot change it. `unpin <item>` removes that protection.
+- `retire <item>` retires an item.
+- `accept <item>` makes a candidate active.
+- `restore <item>` brings back a retired item.
+- `promote <item>` makes an active item a skill in `.claude/skills`.
+- `purge <item>` removes an item and every copy of it.
+- `doctor` reports the state of the curation install in fixed fields.
+
+Each command prints its result and sets the exit code. A failed command prints one error code and one fixed message. It never prints the text of an argument.
+
+## Devflow
+
+Devflow offers this archive as an option: `npx devflow-kit archive --enable`. See the [Devflow page on the session archive](https://github.com/dean0x/devflow/blob/main/docs/cli-reference.md#session-archive).
+
+`archive init` can turn off the own curation of devflow 3 in the project. It then sets `features.curation` to `false` in `.devflow/config.json`. It changes nothing if the project has no `.devflow` folder, if the file already has that key, or if Git tracks the file.
+
+The archive can switch off old devflow 3 curation only if the old ledger is readable, absent or tracked by Git. If the ledger is unreadable, `init` succeeds and leaves the old setting unchanged. If the other setup checks pass, `doctor` shows `CURATION_LEDGER_UNREADABLE`. If `uninstall` cannot restore a config file, it names the file and the key to restore.
+
+An old ledger that Git tracks stays readable in Git. `notes` skips it even if the letter case differs. Old entries with private text or more than 64 KiB do not appear.

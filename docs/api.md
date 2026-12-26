@@ -1,0 +1,46 @@
+# API
+
+This page is for developers. To use the archive, you need only the [commands](commands.md).
+
+- The [archive API](#archive-api) is for code in this workspace. It is not on npm.
+- The [curation API](#curation-api) is the public library `@dean0x/curation`.
+
+## Archive API
+
+The archive API is private to this workspace. Import it from `@internal/archive` in workspace code. Use types and parsers from `@internal/contract`.
+Use `checkActiveProject(cwd)` to get a checked project reference. Pass that reference directly to the other calls. Do not copy it.
+Each file operation returns a `Result`. Check `ok` before you use `value`.
+For direct file access, check the logical path with `guardPath`. Use `storePath` with the same path to get its location.
+
+- Use `listSessions` and `listDeletions` with separate cursors. Pass each page cursor as `afterCursor` until the page is empty.
+- Use `listRecentSessions` for a snapshot, newest first. Use `readEvents` with `afterSeq` for one session.
+- Use `resolveCitation` to get an event or `{ deleted: true }`.
+- Use `await loadSecretScan()` once to get the synchronous secret scan. Scan text up to 64 KiB. Its `hits` use UTF-16 offsets. The end is exclusive.
+  The synchronous scan omits the [worker-only rules](../packages/archive/src/redact/rule-accounting.ts).
+- Use `await appendFeedback(project, input)` to add feedback. The worker checks the note before the archive takes the lock.
+- Use `await forgetSessions(project, sessionIds)` to forget sessions. It writes a tombstone for each session, deletes its files and builds a new index. It takes 1 to 1,000 session IDs.
+- Use `await matchSessions(project, regex, budgetMs)` to list the sessions whose stored events match a `RegExp` of at most 1,024 characters. The regex runs in a thread that the call ends at `budgetMs` (at most 300,000). The result is `{ sessions, complete }`. `complete: false` means that some text was not scanned. It never holds matched text.
+- Use `await reindexArchive(project)` to build a new index from the record. Use `await rerunRedaction(project, env)` to apply the current redaction rules again to every stored string. `env` names the Claude Code folder, so the run can read the original text of a session that still exists.
+- Set `retention_days` in `archive/config.json` inside the store to expire sessions older than that many days. The capture worker checks once a day. A value of 0 or no value keeps every session.
+- If a call returns `LOCK_BUSY`, retry later. The capped error log can omit entries if two hooks write at once.
+
+## Curation API
+
+Install the standalone library with `npm i @dean0x/curation`. Import its entry from `@dean0x/curation`. Version 0.1.0 has no TypeScript declarations.
+
+The library entry does not read host arguments or start a worker on import. It loads no SQLite or store until a call needs one.
+
+These entry points check the project and get its reference internally:
+
+- `runCurationCommand(argv, { cwd })` runs one `curation <sub>` command in an active archive project. `argv` holds the subcommand and its arguments. The result has the exit code and the lines for stdout and stderr.
+- `runNotesCommand(argv, { cwd, env })` reads notes. `argv` holds the search words or `--full` and the ids. The result has the rendered text or a fixed error. The published version 0.1.0 does not have this function.
+- `runCurationWorker()` is the entry point for the detached worker. It reads the worker environment and prints nothing.
+
+The hook handlers and lifecycle slots are for the archive CLI. The CLI has its own copy of curation and the archive code. It never loads the published library. The library does not export a function to make the project reference that these interfaces need.
+
+Main limits:
+
+- Curation does not start in a folder that is not a git project.
+- The database is `curation/curation.db` inside the archive store. It uses rollback-journal mode. The library refuses a database with a `-wal` or `-shm` file next to it.
+- After a purge, `status` shows "purge incomplete" until the cleanup is complete.
+
