@@ -11,7 +11,7 @@ The numbers come from local runs on development machines. Pull request 3 ran on 
 
 ## What each number means
 
-**Search.** The search code in 0.2.2 is the same as in the measured version. The index holds one million made-up events in 1,000 sessions. The search uses a word that almost every event holds, and asks for 8 hits. The median is of 15 warm runs. The time is for a search in a process that runs, as in the MCP server. A terminal command also needs the start time of Node.js.
+**Search.** The code that runs the query has not changed since this measurement. The index holds one million made-up events in 1,000 sessions. The search uses a word that almost every event holds, and asks for 8 hits. The median is of 15 warm runs. The time is for a search in a process that runs, as in the MCP server. A terminal command also needs the start time of Node.js.
 
 **Hooks.** Each value is from 50 warm runs in managed mode. The time is from the start of the hook process to its end.
 

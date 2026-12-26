@@ -99,7 +99,7 @@ Run `archive curation <sub>` in the project folder. `<sub>` is one of these subc
 - `accept <item>` makes a candidate active.
 - `restore <item>` brings back a retired item.
 - `promote <item>` makes an active item a skill in `.claude/skills`.
-- `purge <item>` removes an item and every copy of it.
+- `purge <item>` removes an item and every copy of it in the archive. A skill file that you made with `promote` stays.
 - `doctor` reports the state of the curation install in fixed fields.
 
 Each command prints its result and sets the exit code. A failed command prints one error code and one fixed message. It never prints the text of an argument.

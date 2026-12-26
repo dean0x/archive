@@ -48,7 +48,7 @@ Those two corrections came from two different sessions. Here's the lesson from o
 pitfall: Run integration tests against the real store, not a mock.
 ```
 
-You wrote no rule and edited no `CLAUDE.md`. A curator reads your sessions in the background, on the Claude Code you already have, and sorts what it learns: **what you decided, what went wrong and how you like to work**. It makes at most ten calls a day for a project, and `archive doctor` shows the tokens of each day.
+You wrote no rule and edited no `CLAUDE.md`. A curator reads your sessions in the background. It sends redacted excerpts to Claude through the Claude Code you already have, and sorts what it learns: **what you decided, what went wrong and how you like to work**. It makes at most ten calls a day for a project, and `archive doctor` shows the tokens of each day.
 
 - **It knows a rule from a one-off.** Say it in one session, and at most it waits as a candidate. Say it in two, and it can become a lesson.
 - **It cleans up after itself.** Once a week it reviews its own notes.
@@ -62,11 +62,11 @@ You wrote no rule and edited no `CLAUDE.md`. A curator reads your sessions in th
 
 ## Built to keep secrets out
 
-Archive swaps secrets for a placeholder before it writes a single file. It has **222 detection rules** from [Gitleaks](https://github.com/gitleaks/gitleaks), and when Claude reads a file such as `.env`, Archive drops the content.
+Archive swaps every secret that its rules find for a placeholder, before it writes a single file. It has **222 detection rules** from [Gitleaks](https://github.com/gitleaks/gitleaks), and when Claude reads a file such as `.env`, Archive drops the content.
 
 One of our tests feeds it a session full of sample secrets, more than 200 of them, then searches every stored file. Secrets found: **zero**.
 
-Want a session gone? `archive forget <session id>` removes it from the archive and the search, together with every lesson that cites it.
+Want a session gone? `archive forget <session id>` removes it from the archive and the search, together with every lesson that cites it. A skill that you made with `promote` is your own file, so it stays. `archive forget --match <regex>` lists the full ids of the sessions that hold a text.
 
 ## You won't notice it's running
 
@@ -88,9 +88,9 @@ No account, no cloud service, no API key to set up. All your worktrees share one
 |---|---|
 | `archive init` | The archive, the search tools and the curator, in one step |
 | `archive recall search <term>` | The moments in your past sessions that match |
-| `archive recall show <citation>` | One moment, with what came before and after |
+| `archive recall show <citation> --context 5` | One moment, with what came before and after |
 | `archive notes [words]` | The lessons of this project |
-| `archive curation status` | What the curator learned, and what waits for you |
+| `archive curation status` | How many lessons are active, and how many candidates wait |
 | `archive forget <session id>` | A session removed for good from the archive |
 | `archive doctor` | One check of the whole setup |
 | `archive uninstall` | The hooks removed, your archive kept |
@@ -101,6 +101,6 @@ You need [Claude Code](https://claude.ai/download) 2.1.286 or later, Node.js 22.
 
 [Recall](https://github.com/dean0x/archive/blob/main/docs/recall.md) · [Lessons and curation](https://github.com/dean0x/archive/blob/main/docs/curation.md) · [Commands](https://github.com/dean0x/archive/blob/main/docs/commands.md) · [Your data, model calls and uninstall](https://github.com/dean0x/archive/blob/main/docs/privacy.md) · [Library API](https://github.com/dean0x/archive/blob/main/docs/api.md) · [Contributing](https://github.com/dean0x/archive/blob/main/CONTRIBUTING.md) · [Changelog](https://github.com/dean0x/archive/blob/main/packages/cli/CHANGELOG.md)
 
-Archive is the engine of the session archive in [Devflow](https://github.com/dean0x/devflow). Turn it on for each Git project that you open with `npx devflow-kit archive --enable`.
+Archive is the engine of the session archive in [Devflow](https://github.com/dean0x/devflow). `npx devflow-kit archive --enable` turns it on for each Git project that you open.
 
 Built by [Dean Sharon](https://github.com/dean0x). MIT license.
