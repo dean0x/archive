@@ -1208,7 +1208,7 @@ describe('doctor', () => {
 
     const version = () => ok('2.1.300');
     expect(reportOf(env, doctorDeps(claude.dir, { version }))).toEqual({
-      setup: 'ok', callLogCheck: 'ok', curator: 'ok', days: [],
+      setup: 'ok', callLogCheck: 'ok', curator: 'ok', lastAnswer: null, days: [],
       anchor: 'present',
       guards: { project: 'ok', curationFolder: 'ok', database: 'ok', journal: 'ok', claudeFolder: 'ok' },
       store: { state: 'open', check: 'ok' },
@@ -1237,6 +1237,15 @@ describe('doctor', () => {
       expect(allowed.has(text) || /^[a-z-]{1,16}$/u.test(text) || /^[0-9.]{1,16}$/u.test(text), text).toBe(true);
     }
     expect(JSON.stringify(found)).not.toMatch(/marker|tools-|project-|\//iu);
+  });
+
+  it('says in plain words why the last answer of the curator was refused', () => {
+    const { env, claude } = installedProject();
+    const call = { at: '2026-12-01T00:00:00.000Z', inputTokens: 1, outputTokens: 1, code: 'CURATION_SCHEMA', reasons: [{ check: 'answer-json' }] };
+    writeFileSync(join(env.curationDir, NAMES.curatorCallLog), `${JSON.stringify(call)}\n`, { mode: 0o600 });
+
+    expect(reportOf(env, doctorDeps(claude.dir)))
+      .toMatchObject({ curator: 'CURATION_SCHEMA', lastAnswer: 'refused: the answer holds no complete JSON object' });
   });
 
   // TP-136 TP-155

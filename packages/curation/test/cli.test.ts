@@ -66,6 +66,15 @@ describe('the curation subcommands: parser and routes', () => {
     expect(text(result.stdout)).not.toContain('unknown text');
   });
 
+  it('says in status how many notes the last good call left out, in fixed words', async () => {
+    const env = withItems();
+    const call = { at: '2026-12-01T00:00:00.000Z', inputTokens: 1, outputTokens: 1, code: 'ok', leftOut: 1, reasons: [{ check: 'text-secret' }] };
+    writeFileSync(join(env.curationDir, NAMES.curatorCallLog), `${JSON.stringify(call)}\n`, { mode: 0o600 });
+    const result = await run(env.root, 'status');
+    expect(result.exitCode).toBe(0);
+    expect(text(result.stdout)).toContain('The last curator call left out 1 note: the text holds a possible secret.');
+  });
+
   // TP-115
   it('reports an absent store as not installed and exits zero', async () => {
     const project = createTestProject();

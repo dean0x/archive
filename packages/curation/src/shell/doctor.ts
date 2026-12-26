@@ -37,8 +37,9 @@ export interface DoctorDeps extends SwitchEnv {
 export type SwitchState = 'no-devflow' | 'decided' | 'ready' | 'refused' | 'unavailable';
 
 /**
- * What doctor reports. Every field is a number, a flag, a fixed word, a contract error code or a version number:
- * the report holds no path, no item text and no message, so the cli can print it as JSON.
+ * What doctor reports. Every field is a number, a flag, a fixed word, a contract error code or a version number, and
+ * `lastAnswer` is made of fixed plain words only. The report holds no path, no item text, no answer text and no error
+ * message, so the cli can print it as JSON.
  */
 export interface DoctorReport extends CallSummary {
   readonly setup: Check | 'CURATION_STORE_MISSING' | 'CURATION_VERSION' | 'CURATION_LEDGER_UNREADABLE';
@@ -177,6 +178,7 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
     setup: noAnchor ? 'ok' : setupOf(opened, executable, ledgerReadable),
     callLogCheck: checkOf(calls),
     curator: calls.ok ? calls.value.curator : 'ok',
+    lastAnswer: calls.ok ? calls.value.lastAnswer : null,
     days: calls.ok ? calls.value.days : [],
     anchor: noAnchor ? 'NO_ANCHOR' : 'present',
     guards: Object.freeze(guards),
