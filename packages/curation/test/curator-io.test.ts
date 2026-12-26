@@ -498,6 +498,17 @@ describe('prompt and bounds', () => {
     expect(SYSTEM_PROMPT).toMatch(/at most three deltas/iu);
   });
 
+  test('the prompt asks for text in every field and for no command word at the start of a line', () => {
+    expect(SYSTEM_PROMPT).toContain('Every text field has text, and no line of any text starts with a command word such as find, make, go or git.');
+    expect(SYSTEM_PROMPT).toContain('A delta with another key is left out.');
+    expect(SYSTEM_PROMPT).not.toContain('makes the whole reply invalid');
+  });
+
+  test('the prompt asks for a cited user event for every reinforce and for each change of an active note', () => {
+    expect(SYSTEM_PROMPT).toContain('Every reinforce, and every patch, supersede or retire of an active note, needs a cited user event. ' +
+      'Without one, send no such delta.');
+  });
+
   // AC-20
   test('AC-20 the prompt states the quality rubric of both run modes', () => {
     for (const word of ['actionable', 'beyond one task', 'why', 'does not repeat another item', 'one-off']) {

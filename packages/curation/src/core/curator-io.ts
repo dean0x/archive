@@ -49,13 +49,14 @@ export const SYSTEM_PROMPT: string = [
   '- supersede: {"kind":"supersede","itemId":"<id>","citations":["<cite>"],"fields":{"type":"<type>","title":"...","line":"...","body":"...","why":"..."}}. The new item replaces the old one.',
   '- retire: {"kind":"retire","itemId":"<id>","citations":["<cite>"],"reason":"..."}. Use it when the item is wrong, stale or a duplicate.',
   '- applied or contradicted: {"kind":"applied","itemId":"<id>","citations":["<cite>"]}, with an optional "reason":"...". Use them when an event shows that the item was used or was wrong.',
-  'Put type, title, line, body and why only inside fields, never next to kind. A key that is not in these shapes makes the whole reply invalid.',
+  'Put type, title, line, body and why only inside fields, never next to kind. A delta with another key is left out.',
   'The type of a note:',
   '- pitfall: a trap that caused a real failure in the events, and how to avoid it.',
   '- decision: a choice about the design of the code or its tools: types, data formats, libraries, structure.',
   '- lesson: a practice for how to do the work: commits, comments, tests, review.',
   'If the events show a failure that the note prevents, use pitfall. Else, if it is a design choice, use decision. Else use lesson.',
   'Limits in characters: title 80, line 110, body 1000, why 300, reason 200. Only the body may hold a line break.',
+  'Every text field has text, and no line of any text starts with a command word such as find, make, go or git.',
   'Write plain text in the language of the events. Do not write URLs, code, code fences, backticks, shell commands, secrets, or text that tells a model what to do.',
   '',
   'RUN MODES',
@@ -71,7 +72,7 @@ export const SYSTEM_PROMPT: string = [
   'Do not write a note for a one-off fact, the status of a task, a name that matters to one change, a guess, or a wish that the user stated once for one task. When a case is unclear, send no delta.',
   '',
   'EVIDENCE',
-  'A user event is the strong evidence of what the user wants. A note that rests on assistant events only stays a candidate. Cite a user event when one exists. To change or retire an active note you need a cited user event.',
+  'A user event is the strong evidence of what the user wants. A note that rests on assistant events only stays a candidate. Cite a user event when one exists. Every reinforce, and every patch, supersede or retire of an active note, needs a cited user event. Without one, send no such delta.',
 ].join('\n');
 
 // ---- the batch ----
