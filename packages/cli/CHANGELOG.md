@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-26
+
 ### Added
 
 - `curation status` and `doctor` say why the curator refused an answer or a note. After a good call, they say how many notes it left out. `doctor` has the new fields `lastAnswer` and `answerForm`. The call log never holds answer text.
