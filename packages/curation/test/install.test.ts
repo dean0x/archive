@@ -1208,7 +1208,7 @@ describe('doctor', () => {
 
     const version = () => ok('2.1.300');
     expect(reportOf(env, doctorDeps(claude.dir, { version }))).toEqual({
-      setup: 'ok', callLogCheck: 'ok', curator: 'ok', days: [],
+      setup: 'ok', callLogCheck: 'ok', curator: 'ok', lastAnswer: null, days: [],
       anchor: 'present',
       guards: { project: 'ok', curationFolder: 'ok', database: 'ok', journal: 'ok', claudeFolder: 'ok' },
       store: { state: 'open', check: 'ok' },
@@ -1218,6 +1218,7 @@ describe('doctor', () => {
       strayFiles: 0,
       strayRecursionGuard: false,
       executable: { check: 'ok', version: '2.1.300', versionCheck: 'ok' },
+      answerForm: 'text',
       devflowSwitch: { state: 'no-devflow', refusal: null, manual: null, undoRows: 0 },
       promotions: { check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS },
     });
@@ -1237,6 +1238,39 @@ describe('doctor', () => {
       expect(allowed.has(text) || /^[a-z-]{1,16}$/u.test(text) || /^[0-9.]{1,16}$/u.test(text), text).toBe(true);
     }
     expect(JSON.stringify(found)).not.toMatch(/marker|tools-|project-|\//iu);
+  });
+
+  it('says in plain words why the last answer of the curator was refused', () => {
+    const { env, claude } = installedProject();
+    const call = { at: '2026-12-01T00:00:00.000Z', inputTokens: 1, outputTokens: 1, code: 'CURATION_SCHEMA', reasons: [{ check: 'answer-json' }] };
+    writeFileSync(join(env.curationDir, NAMES.curatorCallLog), `${JSON.stringify(call)}\n`, { mode: 0o600 });
+
+    expect(reportOf(env, doctorDeps(claude.dir)))
+      .toMatchObject({ curator: 'CURATION_SCHEMA', lastAnswer: 'refused: the answer holds no complete JSON object' });
+  });
+
+  it.each([['2.1.353', 'text'], ['2.1.354', 'structured']])('says that %s gets its answer the %s way', (number, answerForm) => {
+    const { env, claude } = installedProject();
+
+    expect(reportOf(env, doctorDeps(claude.dir, { version: () => ok(number) }))).toMatchObject({ answerForm });
+  });
+
+  it('names no answer way when the version is not known', () => {
+    const { env, claude } = installedProject();
+
+    for (const version of [() => err('IO_ERROR'), () => ok('no version')]) {
+      expect(reportOf(env, doctorDeps(claude.dir, { version }))).toMatchObject({ answerForm: null });
+    }
+  });
+
+  it('says why no note of the last answer was saved', () => {
+    const { env, claude } = installedProject();
+    const call = { at: '2026-12-01T00:00:00.000Z', inputTokens: 1, outputTokens: 1, code: 'ok' };
+    const commit = { at: '2026-12-01T00:00:01.000Z', step: 'commit', code: 'CURATION_PINNED', leftOut: 1, reasons: [{ check: 'rule-pinned' }] };
+    writeFileSync(join(env.curationDir, NAMES.curatorCallLog), `${JSON.stringify(call)}\n${JSON.stringify(commit)}\n`, { mode: 0o600 });
+
+    expect(reportOf(env, doctorDeps(claude.dir)))
+      .toMatchObject({ curator: 'CURATION_PINNED', lastAnswer: 'refused: the item is pinned' });
   });
 
   // TP-136 TP-155

@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { REVIEW_INTERVAL_MS } from '../../src/core/schedule.js';
-import { parseDeltaSet } from '../../src/core/schema.js';
+import { parseDelta, readReplyNotes } from '../../src/core/schema.js';
 import { git } from '../../src/shell/git.js';
 import { install } from '../../src/shell/install.js';
 import type { EnvMap } from '../../src/shell/install.js';
@@ -81,7 +81,8 @@ function stepOf(text: string): string {
   } catch {
     return 'json';
   }
-  return parseDeltaSet(reply).ok ? 'binding' : 'shape';
+  const notes = readReplyNotes(reply);
+  return notes.ok && notes.value.every(note => parseDelta(note).ok) ? 'binding' : 'shape';
 }
 
 /** The envelope fields of the child's stdout, the model text with a cap, and the parse step that the text fails. */

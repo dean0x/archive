@@ -1,7 +1,8 @@
 import { ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { curationErr } from './errors.js';
+import { refused } from './errors.js';
 import type { CurationResult } from './errors.js';
+import type { Check } from './refusal.js';
 
 const CAPS = { title: 80, line: 110, body: 1_000, why: 300, reason: 200 } as const;
 type Field = keyof typeof CAPS;
@@ -36,26 +37,28 @@ function isBlockedLine(line: string): boolean {
 }
 
 function parseText(field: Field, input: unknown): CurationResult<string> {
-  if (typeof input !== 'string') return curationErr('CURATION_TEXT');
+  const bad = (check: Check) => refused(check === 'text-length' ? 'CURATION_LIMIT' : 'CURATION_TEXT', check, field);
+  if (typeof input !== 'string') return bad('text-empty');
   const cap = CAPS[field];
   // Canonical decomposition has at most four code points per NFC code point.
-  if (input.length > cap * 8) return curationErr('CURATION_LIMIT');
+  if (input.length > cap * 8) return bad('text-length');
   const text = input.normalize('NFC');
   let length = 0;
   for (const point of text) {
-    if (++length > cap) return curationErr('CURATION_LIMIT');
+    if (++length > cap) return bad('text-length');
     if (point === '\n' && field === 'body') continue;
-    if (!ALLOWED.test(point) || IGNORABLE.test(point)) return curationErr('CURATION_TEXT');
+    if (!ALLOWED.test(point) || IGNORABLE.test(point)) return bad('text-characters');
   }
 
   // Inspect compatibility forms without changing the NFC text that callers store.
   const check = text.normalize('NFKC').replace(/ +/gu, ' ');
   // A mark after each letter can survive NFKC, so the model phrases also run on text without marks.
   const unmarked = text.normalize('NFKD').replace(/\p{M}/gu, '').replace(/ +/gu, ' ');
-  if (!check.trim() || check.includes('`') || URL_FORMS.some(form => form.test(check)) ||
-    MODEL_FORMS.some(form => form.test(check) || form.test(unmarked)) || check.split('\n').some(isBlockedLine)) {
-    return curationErr('CURATION_TEXT');
-  }
+  if (!check.trim()) return bad('text-empty');
+  if (check.includes('`')) return bad('text-code');
+  if (URL_FORMS.some(form => form.test(check))) return bad('text-link');
+  if (MODEL_FORMS.some(form => form.test(check) || form.test(unmarked))) return bad('text-instruction');
+  if (check.split('\n').some(isBlockedLine)) return bad('text-command');
   return ok(text);
 }
 

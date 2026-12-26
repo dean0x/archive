@@ -9,7 +9,7 @@ import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js'
 import { installFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import type { FakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { appendSourceFile, jsonl, userEntry } from '../../../tests/helpers/transcript.js';
-import { queue, runWorkerOk, turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { queue, runWorker, runWorkerOk, testSourceRoot, turn, workerEnv, writeSession } from '../../../tests/helpers/worker-fixture.js';
 import { fixtureState, writeFixtureState } from '../../../tests/helpers/record-fixture.js';
 import { knownSessions } from '../src/capture/catchup.js';
 import { archivePath } from '../src/guards.js';
@@ -147,6 +147,39 @@ it('reports a capture as stale when a session has waited more than a day for its
   mkdirSync(archiveFile(NAMES.queueDir), { mode: 0o700 });
   writeSession(p.root, SESSION, [{ type: 'mode', mode: 'normal' }]);
   queue(p, 'SessionStart', SESSION, { queuedAt: Date.now() - 25 * 60 * 60 * 1_000 });
+  expect(report()).toMatchObject({ queue: { backlog: 1 }, capture: { stale: true } });
+});
+
+it.each([
+  ['no file', (): string => { testSourceRoot(); return homedir(); }],
+  ['no transcript folder', (): string => join(p.root, 'no-home')],
+])('does not report a capture as stale while a new session start has %s', async (_label, makeHome) => {
+  mkdirSync(archiveFile(NAMES.queueDir), { mode: 0o700 });
+  const home = makeHome();
+  queue(p, 'SessionStart', SESSION);
+  await runWorker(p, {}, { ...workerEnv(p), HOME: home });
+  expect(report({ env: { HOME: home } })).toMatchObject({ queue: { backlog: 1 }, capture: { stale: false }, errorLog: { lines: 0 } });
+});
+
+it('reports a capture as stale when a Stop waits next to a start with no file', () => {
+  mkdirSync(archiveFile(NAMES.queueDir), { mode: 0o700 });
+  testSourceRoot();
+  queue(p, 'SessionStart', SESSION);
+  queue(p, 'Stop', SESSION);
+  expect(report()).toMatchObject({ queue: { backlog: 2 }, capture: { stale: true } });
+});
+
+it('reports a capture as stale when a session start has had no file for more than a day', () => {
+  mkdirSync(archiveFile(NAMES.queueDir), { mode: 0o700 });
+  testSourceRoot();
+  queue(p, 'SessionStart', SESSION, { queuedAt: Date.now() - 25 * 60 * 60 * 1_000 });
+  expect(report()).toMatchObject({ queue: { backlog: 1 }, capture: { stale: true } });
+});
+
+it('reports a capture as stale when the file of a new session start belongs to another folder', () => {
+  mkdirSync(archiveFile(NAMES.queueDir), { mode: 0o700 });
+  writeSession(p.root, SESSION, turn(homedir(), 1));
+  queue(p, 'SessionStart', SESSION);
   expect(report()).toMatchObject({ queue: { backlog: 1 }, capture: { stale: true } });
 });
 

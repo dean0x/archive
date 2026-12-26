@@ -1,5 +1,7 @@
 import { err } from '@internal/contract';
 import type { ErrorCode, Result } from '@internal/contract';
+import { refusal } from './refusal.js';
+import type { Check, RefusalField, Refusals } from './refusal.js';
 
 export const CURATION_ERROR_CODES = Object.freeze([
   'CURATION_TEXT', 'CURATION_SCHEMA', 'CURATION_LIMIT', 'CURATION_CANDIDATE_FULL', 'CURATION_EVIDENCE',
@@ -33,14 +35,19 @@ const MESSAGES = {
   CURATION_SIGNED_OUT: 'The model command is not signed in.',
   CURATION_USAGE_LIMIT: 'The model usage limit is reached.',
   CURATION_REFUSED: 'The model refused the input.',
-  CURATION_MAX_TURNS: 'The model did not answer within one turn.',
+  CURATION_MAX_TURNS: 'The model did not answer within its turn limit.',
   CURATION_TIMEOUT: 'The model run took too long.',
   CURATION_VERSION: 'The model command has an unsupported version.',
 } as const satisfies Record<CurationErrorCode, string>;
 
 type CurationFailure = {
   readonly ok: false;
-  readonly error: { readonly code: CurationErrorCode; readonly message: string };
+  readonly error: {
+    readonly code: CurationErrorCode;
+    readonly message: string;
+    /** Set when a check of the curator answer refused it. It holds fixed names only. */
+    readonly refusals?: Refusals;
+  };
 };
 
 export type CurationResult<T> = Extract<Result<T>, { readonly ok: true }> | CurationFailure;
@@ -48,8 +55,17 @@ export type CurationResult<T> = Extract<Result<T>, { readonly ok: true }> | Cura
 /** A shell operation can fail with an archive code or a curation code. */
 export type ShellResult<T> = Result<T> | CurationResult<T>;
 
-export function curationErr(code: CurationErrorCode): CurationFailure {
-  return { ok: false, error: { code, message: MESSAGES[code] } };
+export function curationErr(code: CurationErrorCode, refusals?: Refusals): CurationFailure {
+  return { ok: false, error: { code, message: MESSAGES[code], ...(refusals === undefined ? {} : { refusals }) } };
+}
+
+/** The names of the checks that refused, when the failure has them. */
+export const refusalsIn = (result: ShellResult<unknown>): Refusals | undefined =>
+  !result.ok && 'refusals' in result.error ? result.error.refusals : undefined;
+
+/** A failure of one named check. */
+export function refused(code: CurationErrorCode, check: Check, field?: RefusalField): CurationFailure {
+  return curationErr(code, { leftOut: 0, reasons: [refusal(check, field)] });
 }
 
 // A participant crosses the contract, which names archive codes only. Each curation code maps to the

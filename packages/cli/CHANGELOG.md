@@ -5,6 +5,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `curation status` and `doctor` say why the curator refused an answer or a note. After a good call, they say how many notes it left out. `doctor` has the new fields `lastAnswer` and `answerForm`. The call log never holds answer text.
+
+### Changed
+
+- From Claude Code 2.1.354, the curator asks for its answer in a fixed JSON form, with up to three turns. Most calls use two turns and about 2,000 more input tokens than before. A call with a correction uses about twice the input tokens. Older versions work as before.
+
+### Fixed
+
+- A new session no longer logs an error before its transcript exists.
+- One bad note no longer loses the other notes of the same answer. A note that depends on the bad note stays out too.
+- The curator now reads an answer with a code fence around its one JSON object, or with text on other lines.
+- A run that saves no note because all notes are refused no longer looks like a good call.
+
 ## [0.2.1] - 2026-12-25
 
 ### Fixed

@@ -815,6 +815,44 @@ describe('invalid items', () => {
       expect(queueNames(p)).toEqual([]);
     });
 
+    const beforeTheFile = [
+      ['no file', () => { testSourceRoot(); return workerEnv(p); }],
+      ['no source root', () => ({ ...workerEnv(p), HOME: join(p.root, 'no-home') })],
+    ] as const;
+
+    it.each(beforeTheFile)('is no error with %s, and a later Stop takes the file that came', async (_label, envBefore) => {
+      queue(p, 'SessionStart', SESSION);
+      expect(await runWorker(p, {}, envBefore())).toMatchObject({ ok: true, value: { done: 0, invalid: 0 } });
+      expect(errorCodes(p)).toEqual([]);
+      expect(queueNames(p)).toHaveLength(1);
+
+      writeSession(p.root, SESSION, turn(p.root, 1));
+      queue(p, 'Stop', SESSION);
+      expect(await runWorkerOk(p)).toMatchObject({ done: 2, invalid: 0 });
+      expect(storedEvents(p, SESSION)).toHaveLength(2);
+      expect(errorCodes(p)).toEqual([]);
+      expect(queueNames(p)).toEqual([]);
+    });
+
+    it.each(beforeTheFile)('is one error a day after its start with %s', async (_label, envBefore) => {
+      const env = envBefore();
+      queue(p, 'SessionStart', SESSION, { queuedAt: Date.now() - DAY_MS - 60_000 });
+      expect(await runWorker(p, {}, env)).toMatchObject({ ok: true, value: { invalid: 1 } });
+      await runWorker(p, {}, env);
+      expect(errorCodes(p)).toEqual(['NOT_FOUND']);
+      expect(queueNames(p)).toEqual([]);
+    });
+
+    it.each(['Stop', 'SessionEnd'] as const)('is an error when it has no file at its %s', async event => {
+      testSourceRoot();
+      queue(p, 'SessionStart', SESSION);
+      await runWorkerOk(p);
+      queue(p, event, SESSION);
+      expect(await runWorkerOk(p)).toMatchObject({ done: 0, invalid: 2 });
+      expect(errorCodes(p)).toEqual(['NOT_FOUND']);
+      expect(queueNames(p)).toEqual([]);
+    });
+
     it('is an error at once when its first lines can no longer give a cwd', async () => {
       writeSession(p.root, SESSION, Array<Record<string, unknown>>(16).fill(early));
       queue(p, 'SessionStart', SESSION);

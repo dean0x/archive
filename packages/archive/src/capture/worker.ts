@@ -95,8 +95,8 @@ type Outcome =
   | { readonly kind: 'tombstoned' | 'refused' }
   | { readonly kind: 'invalid' | 'retry' | 'fatal'; readonly code: ErrorCode };
 
-/** The session has started, and its file has no `cwd` yet. That is no error. */
-type GroupOutcome = Outcome | { readonly kind: 'waiting' };
+/** A new session may have no transcript yet, or no `cwd` in it. The log names that only after a day. */
+type GroupOutcome = Outcome | { readonly kind: 'waiting'; readonly code: 'NOT_FOUND' | 'NOT_A_PROJECT' };
 
 interface Context {
   readonly consent: Consent | undefined;
@@ -304,24 +304,30 @@ function groupItems(entries: readonly { readonly name: string; readonly item: Qu
   return [...groups.values()];
 }
 
+/** Only a session start can come before its transcript. */
+function onlyStarts(group: Group): boolean {
+  return group.items.every(item => item.event === 'SessionStart');
+}
+
+/** A start that finds no transcript waits for it. */
+function noSource(group: Group, code: ErrorCode): GroupOutcome {
+  return code === 'NOT_FOUND' && onlyStarts(group) ? { kind: 'waiting', code } : { kind: classify(code, 'source'), code };
+}
+
 async function processGroup(context: Context, group: Group): Promise<GroupOutcome> {
   const last = group.items.at(-1);
   if (last === undefined) return { kind: 'invalid', code: 'BAD_INPUT' };
   const blocked = checkSessionConsent(context, group.sessionId);
   if (blocked !== undefined) return blocked;
   const folders = sourceFolders(context);
-  if (!folders.ok || !context.root.ok) {
-    const code = folders.ok ? 'NOT_FOUND' : folders.error.code;
-    return { kind: classify(code, 'source'), code };
-  }
+  if (!folders.ok || !context.root.ok) return noSource(group, folders.ok ? 'NOT_FOUND' : folders.error.code);
   const located = findSession(context.p, context.root.value, folders.value, group.sessionId, context.cache, {
     // The check before the first write covers every subagent file.
     requireAll: context.consent !== undefined && !findHeader(context.p, group.sessionId).ok,
   });
-  if (!located.ok) return { kind: classify(located.error.code, 'source'), code: located.error.code };
+  if (!located.ok) return noSource(group, located.error.code);
   if (located.value === 'no-cwd-yet') {
-    // Any later event comes after an entry that has a cwd, so only a start can wait.
-    return group.items.every(item => item.event === 'SessionStart') ? { kind: 'waiting' } : { kind: 'invalid', code: 'NOT_A_PROJECT' };
+    return { kind: onlyStarts(group) ? 'waiting' : 'invalid', code: 'NOT_A_PROJECT' };
   }
   return captureSources(context, {
     sessionId: group.sessionId, sources: [located.value.main, ...located.value.subagents],
@@ -415,7 +421,7 @@ function settleGroup(context: Context, group: Group, outcome: GroupOutcome): Set
     case 'waiting': {
       const [waiting, expired] = splitByAge(group.names, CWD_WAIT_MAX_MS);
       for (const name of waiting) context.stuck.add(name);
-      if (expired.length > 0) logCode(p, 'NOT_A_PROJECT', group.sessionId);
+      if (expired.length > 0) logCode(p, outcome.code, group.sessionId);
       tally.invalid += expired.length;
       return { remove: expired };
     }
@@ -591,6 +597,12 @@ async function overflowRun(context: Context): Promise<Result<void>> {
 
 /** The work that a SessionStart adds: the catch-up of the known sources, and a bounded run of the backfill. */
 async function startupRun(context: Context): Promise<Result<void>> {
+  // With no transcript folder there is nothing to scan, and no error to log.
+  if (!context.root.ok && context.root.error.code === 'NOT_FOUND') {
+    context.catchUpDue = false;
+    context.backfillDue = false;
+    return ok(undefined);
+  }
   const tombstoned = tombstonedIds(context);
   if (!tombstoned.ok) return tombstoned;
   const scan = scanContexts(context, tombstoned.value);

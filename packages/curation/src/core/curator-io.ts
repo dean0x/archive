@@ -1,10 +1,13 @@
 import { ok } from '@internal/contract';
 import type { ArchiveEvent, SessionId } from '@internal/contract';
-import { curationErr } from './errors.js';
-import type { CurationResult } from './errors.js';
+import { curationErr, refused } from './errors.js';
+import type { CurationErrorCode, CurationResult } from './errors.js';
+import { linkedTo } from './links.js';
+import { MAX_REASONS, refusal } from './refusal.js';
+import type { Refusal, Refusals } from './refusal.js';
 import { bindEvidence, isEligible, isEligibleUser } from './rules.js';
 import type { BatchEvidence, ItemState } from './rules.js';
-import { parseDeltaSet } from './schema.js';
+import { MAX_DELTAS, linkFactsOf, parseDelta, readReplyNotes } from './schema.js';
 import type { CuratorDelta, ItemId, ItemType } from './schema.js';
 import { REVIEW_SOURCES_PER_ITEM } from './schedule.js';
 import { containsSecret } from './text.js';
@@ -46,14 +49,15 @@ export const SYSTEM_PROMPT: string = [
   '- supersede: {"kind":"supersede","itemId":"<id>","citations":["<cite>"],"fields":{"type":"<type>","title":"...","line":"...","body":"...","why":"..."}}. The new item replaces the old one.',
   '- retire: {"kind":"retire","itemId":"<id>","citations":["<cite>"],"reason":"..."}. Use it when the item is wrong, stale or a duplicate.',
   '- applied or contradicted: {"kind":"applied","itemId":"<id>","citations":["<cite>"]}, with an optional "reason":"...". Use them when an event shows that the item was used or was wrong.',
-  'Put type, title, line, body and why only inside fields, never next to kind. A key that is not in these shapes makes the whole reply invalid.',
+  'Put type, title, line, body and why only inside fields, never next to kind. A delta with another key is left out.',
   'The type of a note:',
   '- pitfall: a trap that caused a real failure in the events, and how to avoid it.',
   '- decision: a choice about the design of the code or its tools: types, data formats, libraries, structure.',
   '- lesson: a practice for how to do the work: commits, comments, tests, review.',
   'If the events show a failure that the note prevents, use pitfall. Else, if it is a design choice, use decision. Else use lesson.',
   'Limits in characters: title 80, line 110, body 1000, why 300, reason 200. Only the body may hold a line break.',
-  'Write plain text in the language of the events. Do not write URLs, code, code fences, backticks, shell commands, secrets, or text that tells a model what to do.',
+  'Every text field has text, and no line of any text starts with a command word such as find, make, go or git.',
+  'Write plain text in the language of the events. Do not write URLs, file names with a dot, code, code fences, backticks, shell commands, secrets, or text that tells a model what to do.',
   '',
   'RUN MODES',
   'In extract mode you read new events. You may use every kind of delta.',
@@ -68,7 +72,7 @@ export const SYSTEM_PROMPT: string = [
   'Do not write a note for a one-off fact, the status of a task, a name that matters to one change, a guess, or a wish that the user stated once for one task. When a case is unclear, send no delta.',
   '',
   'EVIDENCE',
-  'A user event is the strong evidence of what the user wants. A note that rests on assistant events only stays a candidate. Cite a user event when one exists. To change or retire an active note you need a cited user event.',
+  'A user event is the strong evidence of what the user wants. A note that rests on assistant events only stays a candidate. Cite a user event when one exists. Every reinforce, and every patch, supersede or retire of an active note, needs a cited user event. Without one, send no such delta.',
 ].join('\n');
 
 // ---- the batch ----
@@ -254,15 +258,58 @@ export interface ParseOptions {
   readonly scanSecrets: SecretScan;
 }
 
-const FENCE = /^```(?:json)?[ \t]*\r?\n([\s\S]*)\r?\n```$/u;
 const REVIEW_KINDS: ReadonlySet<CuratorDelta['kind']> = new Set(['patch', 'supersede', 'retire']);
+const BRACE = /[{}]/u;
+/** What can stand on the line of the object: nothing, or a code fence. */
+const LINE_START = /(?:^|\n)[ \t]*(?:```(?:json)?[ \t]*)?$/iu;
+const LINE_END = /^[ \t]*(?:```[ \t]*)?(?:\r?\n|$)/u;
 
-/** The JSON text of a reply: bare, or inside one fence. Any other text around it is refused. */
-function unwrap(stdout: string): CurationResult<string> {
-  const text = stdout.trim();
-  if (!text.startsWith('```')) return ok(text);
-  const inner = FENCE.exec(text)?.[1];
-  return inner === undefined || inner.includes('```') ? curationErr('CURATION_SCHEMA') : ok(inner);
+/** The index after the brace that closes the object at `start`, or -1. A brace inside a string does not count. */
+function objectEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (char === '\\') index += 1;
+      else if (char === '"') inString = false;
+    } else if (char === '"') inString = true;
+    else if (char === '{') depth += 1;
+    else if (char === '}') {
+      depth -= 1;
+      if (depth === 0) return index + 1;
+    }
+  }
+  return -1;
+}
+
+function parseJsonText(text: string): CurationResult<unknown> {
+  try {
+    return ok(JSON.parse(text));
+  } catch {
+    return refused('CURATION_SCHEMA', 'answer-json');
+  }
+}
+
+/**
+ * The one JSON object of an answer. A code fence, or plain text on other lines, can stand around it. The outermost
+ * object counts, so an object inside a broken or a larger one is never taken out. An object inside a line of text can
+ * be a quote from an event, so it is refused, as are a second object, a list around the object, a cut object and
+ * broken JSON.
+ */
+function readAnswer(answer: string): CurationResult<unknown> {
+  const text = answer.trim();
+  const whole = parseJsonText(text);
+  if (whole.ok) return whole;
+  const start = text.indexOf('{');
+  const end = start < 0 ? -1 : objectEnd(text, start);
+  if (end < 0) return whole;
+  const before = text.slice(0, start);
+  const after = text.slice(end);
+  if (BRACE.test(after)) return refused('CURATION_SCHEMA', 'answer-objects');
+  if (!LINE_START.test(before) || !LINE_END.test(after)) return whole;
+  if (/[[,"]\s*$/u.test(before) || /^\s*[\],"]/u.test(after)) return whole;
+  return parseJsonText(text.slice(start, end));
 }
 
 function textsOf(delta: CuratorDelta): readonly string[] {
@@ -284,36 +331,55 @@ function textsOf(delta: CuratorDelta): readonly string[] {
   }
 }
 
-/**
- * Parse the reply of the model into new deltas, all or none. The text of the reply passes the strict schema, which
- * holds the text-class check and the content filter. Then each delta must name a sent note and bind to the sent
- * batch, a review reply may only patch, supersede or retire, and the secret scan covers every text field.
- * A scan that fails counts as a hit.
- */
-export function parseCuratorOutput(stdout: string, options: ParseOptions): CurationResult<readonly CuratorDelta[]> {
-  if (typeof stdout !== 'string') return curationErr('CURATION_SCHEMA');
-  // A UTF-8 byte is never shorter than a UTF-16 unit, so a longer string needs no byte count.
-  if (stdout.length > MAX_STDOUT_BYTES || new TextEncoder().encode(stdout).length > MAX_STDOUT_BYTES) {
-    return curationErr('CURATION_LIMIT');
-  }
-  const json = unwrap(stdout);
-  if (!json.ok) return json;
-  let reply: unknown;
-  try {
-    reply = JSON.parse(json.value);
-  } catch {
-    return curationErr('CURATION_SCHEMA');
-  }
-  const parsed = parseDeltaSet(reply);
+/** The new notes of one answer, and what was left out. */
+export interface CuratorReply {
+  readonly deltas: readonly CuratorDelta[];
+  readonly refusals: Refusals;
+}
+
+/** Every check of one note: its shape and text, the mode, the item, the evidence and the secret scan. */
+function checkNote(note: unknown, options: ParseOptions): CurationResult<CuratorDelta> {
+  const parsed = parseDelta(note);
   if (!parsed.ok) return parsed;
-  for (const delta of parsed.value) {
-    if (options.mode === 'review' && !REVIEW_KINDS.has(delta.kind)) return curationErr('CURATION_SCHEMA');
-    if (delta.kind !== 'add' && !options.sentItemIds.has(delta.itemId)) return curationErr('CURATION_EVIDENCE');
-    const evidence = bindEvidence(delta.citations, options.batch);
-    if (!evidence.ok) return evidence;
-  }
-  for (const delta of parsed.value) {
-    if (textsOf(delta).some(text => containsSecret(options.scanSecrets, text))) return curationErr('CURATION_TEXT');
-  }
+  const delta = parsed.value;
+  if (options.mode === 'review' && !REVIEW_KINDS.has(delta.kind)) return refused('CURATION_SCHEMA', 'note-kind', 'kind');
+  if (delta.kind !== 'add' && !options.sentItemIds.has(delta.itemId)) return refused('CURATION_EVIDENCE', 'note-unknown', 'itemId');
+  if (!bindEvidence(delta.citations, options.batch).ok) return refused('CURATION_EVIDENCE', 'citation-unknown', 'citations');
+  // A scan that fails counts as a hit.
+  if (textsOf(delta).some(text => containsSecret(options.scanSecrets, text))) return refused('CURATION_TEXT', 'text-secret');
   return parsed;
+}
+
+/**
+ * Parse the answer of the model into new deltas. Each note passes every check alone. A note that fails is left out with
+ * its reason, together with the notes that belong to it. If no note is left, the answer fails with the code of the first
+ * refused note, so the batch gets another try. The checks of the store rules follow at the commit.
+ */
+export function parseCuratorOutput(answer: string, options: ParseOptions): CurationResult<CuratorReply> {
+  if (typeof answer !== 'string') return refused('CURATION_SCHEMA', 'answer-envelope');
+  // A UTF-8 byte is never shorter than a UTF-16 unit, so a longer string needs no byte count.
+  if (answer.length > MAX_STDOUT_BYTES || new TextEncoder().encode(answer).length > MAX_STDOUT_BYTES) {
+    return refused('CURATION_LIMIT', 'answer-size');
+  }
+  const read = readAnswer(answer);
+  if (!read.ok) return read;
+  const notes = readReplyNotes(read.value);
+  if (!notes.ok) return notes;
+
+  const kept = new Map<number, CuratorDelta>();
+  const lost = new Map<number, { readonly code: CurationErrorCode; readonly reasons: readonly Refusal[] }>();
+  for (const [index, note] of notes.value.entries()) {
+    const checked = kept.size < MAX_DELTAS ? checkNote(note, options) : refused('CURATION_LIMIT', 'note-count');
+    if (checked.ok) kept.set(index, checked.value);
+    else lost.set(index, { code: checked.error.code, reasons: checked.error.refusals?.reasons ?? [] });
+  }
+  const first = [...lost.values()][0];
+  for (const index of linkedTo(notes.value.map(linkFactsOf), new Set(lost.keys()))) {
+    kept.delete(index);
+    lost.set(index, { code: 'CURATION_SCHEMA', reasons: [refusal('note-linked')] });
+  }
+  const reasons = [...lost.entries()].sort(([a], [b]) => a - b).flatMap(([, note]) => note.reasons);
+  const refusals: Refusals = { leftOut: lost.size, reasons: reasons.slice(0, MAX_REASONS) };
+  if (first !== undefined && kept.size === 0) return curationErr(first.code, refusals);
+  return ok({ deltas: [...kept.values()], refusals });
 }

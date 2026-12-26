@@ -3,7 +3,7 @@ import type { BigIntStats } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
-import { ERROR_LOG_CAP, LOG_CODES, callLine, scanCalls } from './call-history.js';
+import { ERROR_LOG_CAP, LOG_CODES, callLine, commitLine, describeAnswer, scanCalls } from './call-history.js';
 import type { CallCode, CallLine } from './call-history.js';
 import { appendWithin, createEmptyFile, inspectLeaf, renameLeaf, withUmask } from './fsguard.js';
 import type { FileGuard } from './guarded-file.js';
@@ -104,9 +104,18 @@ function appendRotating(
   });
 }
 
-/** Write one line of fixed fields. None can contain model text. */
+/** Write one line of fixed fields and fixed check names. None can contain model text. */
 export function logCuratorCall(p: ProjectRef, line: CallLine, guard: FileGuard): Result<void> {
   const record = callLine(line);
+  if (record === undefined) return err('BAD_INPUT');
+  return appendRotating(p, guard, NAMES.curatorCallLog, Buffer.from(JSON.stringify(record)));
+}
+
+/** Write the second line of a call: the notes that the commit left out of its answer, and its code. */
+export function logCuratorCommit(
+  p: ProjectRef, line: Pick<CallLine, 'at' | 'code' | 'leftOut' | 'reasons'>, guard: FileGuard,
+): Result<void> {
+  const record = commitLine({ ...line, step: 'commit' });
   if (record === undefined) return err('BAD_INPUT');
   return appendRotating(p, guard, NAMES.curatorCallLog, Buffer.from(JSON.stringify(record)));
 }
@@ -122,6 +131,8 @@ interface CallDay {
 
 export interface CallSummary {
   readonly curator: CallCode;
+  /** Why the latest answer was refused, or how many notes it left out, in plain words. Null when neither happened. */
+  readonly lastAnswer: string | null;
   readonly days: readonly CallDay[];
 }
 
@@ -140,5 +151,9 @@ export function readCuratorCalls(p: ProjectRef, guard: FileGuard): Result<CallSu
     });
   });
   if (!latest.ok) return latest;
-  return ok({ curator: latest.value, days: [...days.keys()].sort().flatMap(day => days.get(day) ?? []) });
+  const last = latest.value;
+  return ok({
+    curator: last?.code ?? 'ok', lastAnswer: (last === undefined ? undefined : describeAnswer(last)) ?? null,
+    days: [...days.keys()].sort().flatMap(day => days.get(day) ?? []),
+  });
 }

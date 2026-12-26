@@ -578,3 +578,13 @@ Archive PR 3 (session capture, init, uninstall and doctor) merged on main as 113
   - Tracked data, missing ignore rules and an unsafe `.claude/` are checks of the worker, `init` and `doctor`, not of the hook.
   - Reason: the two checks took about 65 ms and 39 ms at p95, over the 60 ms curation deadline. Without them, the load takes about 1 ms and the trigger about 13 ms at p95.
 - **Install in a folder with no git (AC-13, Step 15).** `init` calls every registered install. In a folder with no git anchor, the contract-facing curation install returns ok and makes nothing: curation stays inactive, and the archive install still completes. The shell install keeps `NO_ANCHOR` for its own callers. Read the Step 12 rule "Refuse curation install on `NO_ANCHOR`" as "make no store and no record on `NO_ANCHOR`".
+
+## Amendment R-4: rules for a curator answer (2026-12-26)
+
+The code now handles a curator answer in a different way. This amendment records that change. The plan text above is unchanged; the public file before this amendment has a sha256 that starts with ebe5dc5d. Where this amendment and the text above differ, this amendment wins.
+
+- **Each note alone (AC-3, AC-4, AC-19, Step 9, TP-27, TP-29).** Each note passes the checks alone. A note that fails is left out, together with the notes that belong to it. The other notes stay. A rule at the commit works in the same way. A fourth good note is left out. One transaction commits the notes that stay. If no note stays, the run fails. A missing candidate place alone does not fail the run.
+- **Notes that belong together.** Two changes of one item belong together. A retire goes out with a lost supersede. If the answer has no supersede, it goes out with a lost add or patch too. A supersede goes out with a lost retire. Thus a merge stays whole.
+- **Answer text (Step 9, TP-27).** The answer can have a code fence, or plain text on other lines, around its one JSON object. The curator refuses an object inside a line of text, a second object, a list around the object, a cut object and broken JSON.
+- **Fixed form (AC-6, Step 14, TP-49, TP-167).** From Claude Code 2.1.354, the call adds `--json-schema` and `--max-turns 3`. The child has no tool, so a further turn only corrects the form. An older version keeps `--max-turns 1`.
+- **Reasons (AC-4).** The call log, `status` and `doctor` name each failed check with fixed words. They never hold answer text. The commit adds a second line to the call log when it leaves out a note.
