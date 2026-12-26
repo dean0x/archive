@@ -19,6 +19,7 @@ import { PROJECT_ID, emptyRoot, unwrap } from './helpers/archive-project.js';
 import { envWithoutClaude, useFakeClaude } from './helpers/fake-claude.js';
 import { spawnWithStdin } from './helpers/spawn.js';
 import { snapshot } from './helpers/tree-snapshot.js';
+import { turn, writeSession } from './helpers/worker-fixture.js';
 
 // The curation chain through the built bin, on temporary projects with a fake home and the fake `claude`: init, the
 // hook, the curation commands and the purge. Each step is a real process, as the settings of a project start it.
@@ -74,6 +75,9 @@ const dataPath = (root: string, ...parts: string[]) => existsSync(join(root, NAM
 const curationPath = (root: string, ...parts: string[]) => dataPath(root, NAMES.curationDir, ...parts);
 const settingsPath = (root: string) => join(root, NAMES.claudeDir, NAMES.settingsLocal);
 const curationRecords = (root: string) => readdirSync(join(root, NAMES.gitDir)).filter(name => name.startsWith(NAMES.anchorPrefix) && name.includes(NAMES.curationDir));
+
+/** Without a transcript, the archive keeps a session start in its queue for a later capture. */
+const writeTranscript = (root: string): string => writeSession(root, PROJECT_ID, turn(root, 1));
 
 /** The archive capture worker has gone: its pid file is absent and its queue is empty. */
 function archiveIdle(root: string): boolean {
@@ -161,6 +165,7 @@ it('runs init, the hook, curation status and uninstall --purge through the bin, 
 
   // A session start with no index file gives no curation context. The curation handler starts its worker, which finds
   // nothing to do.
+  writeTranscript(root);
   const started = hook(root, 'SessionStart', { source: 'startup' });
   expect(started).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   expect(contextOf(started.stdout)).not.toContain(CONTEXT_FRAME);
@@ -192,6 +197,7 @@ it('gives the index file to a session start with the source startup and gives no
   const unconsented = hook(root, 'SessionStart', { source: 'startup' }, { [NAMES.consentFileEnv]: join(root, 'absent.json') });
   expect(unconsented).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
 
+  writeTranscript(root);
   const started = hook(root, 'SessionStart', { source: 'startup' });
   expect(started).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   expect(started.stdout).toMatch(/^\{"hookSpecificOutput":\{"hookEventName":"SessionStart",/u);
