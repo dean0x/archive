@@ -9,6 +9,7 @@ import { curationErr } from '../../src/core/errors.js';
 import type { CurationErrorCode, ShellResult } from '../../src/core/errors.js';
 import type { CuratorDelta, ItemId } from '../../src/core/schema.js';
 import { closeStore, createStore, openStore } from '../../src/shell/db.js';
+import { logCuratorCall } from '../../src/shell/errlog.js';
 import { git } from '../../src/shell/git.js';
 import { install } from '../../src/shell/install.js';
 import type { EnvMap } from '../../src/shell/install.js';
@@ -222,6 +223,7 @@ export function fakeTimers(): FakeTimers {
 }
 
 export interface RigOptions {
+  readonly recordUsage?: false;
   readonly archive?: Partial<WorkerArchive>;
   readonly limits?: Partial<ScanLimits>;
 }
@@ -275,8 +277,18 @@ export function createRig(options: RigOptions = {}): Rig {
   let suffixes = 0;
 
   const curator = (request: CuratorRequest): CuratorRun => {
+    const allowed = request.checkLaunch('structured');
+    if (!allowed.ok) return { result: Promise.resolve(allowed), stop: stopped };
     requests.push(request);
-    return (queue.shift() ?? answer(() => []))(request);
+    const child = (queue.shift() ?? answer(() => []))(request);
+    const result = child.result.then(reply => {
+      if (options.recordUsage !== false && allowed.value !== undefined && request.canRecord?.() !== false &&
+          (reply.ok || reply.error.code !== 'CURATION_STALE')) {
+        good(logCuratorCall(request.p, { at: allowed.value, code: 'ok', inputTokens: 0, outputTokens: 0 }, tap.archive));
+      }
+      return reply;
+    });
+    return { ...child, result };
   };
   const deps = (over: Partial<WorkerDeps> = {}): WorkerDeps => createWorkerDeps({
     archive: tap.archive, env: () => startEnv(project), now: () => time.now, clock: stoppedClock,

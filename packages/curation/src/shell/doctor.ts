@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { NAMES, ok } from '@internal/contract';
 import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
+import type { DailyUsage } from '../core/daily-budget.js';
 import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { INSTALL_RECORD_NAME, MIN_CLAUDE_VERSION, answerFormOf, parseVersion, versionAtLeast } from '../core/install.js';
@@ -8,6 +9,7 @@ import type { AnswerForm } from '../core/install.js';
 import { readCuratorCalls } from './errlog.js';
 import type { CallSummary } from './errlog.js';
 import type { ConflictReason } from '../core/promote.js';
+import { readDailyUsage } from './daily-budget.js';
 import { STORE_DIR, STORE_FILE, withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline } from './db.js';
 import { MANUAL_DISABLE, checkDevflow } from './devflow-switch.js';
@@ -46,6 +48,7 @@ export type SwitchState = 'no-devflow' | 'decided' | 'ready' | 'refused' | 'unav
 export interface DoctorReport extends CallSummary {
   readonly setup: Check | 'CURATION_STORE_MISSING' | 'CURATION_VERSION' | 'CURATION_LEDGER_UNREADABLE';
   readonly callLogCheck: Check;
+  readonly dailyUsage: DailyUsage | null;
   /** `NO_ANCHOR`: the project has no git anchor. Curation stays inactive there: install, the hooks and the worker do nothing. */
   readonly anchor: 'present' | 'NO_ANCHOR';
   readonly guards: Readonly<Record<'project' | 'curationFolder' | 'database' | 'journal' | 'claudeFolder', Check>>;
@@ -89,6 +92,7 @@ interface StoreFacts {
   readonly parkedBatches: number;
   readonly undoRows: number;
   readonly promotions: DoctorReport['promotions'];
+  readonly dailyUsage: DailyUsage | null;
 }
 
 type CountedTable = 'pending_purges' | 'parked_batches' | 'devflow_undo';
@@ -106,7 +110,9 @@ function readFacts(store: Store, p: ProjectRef, deps: DoctorDeps, deadline: Stor
     const undoRows = countRows(tx, 'devflow_undo');
     if (forgetRows === undefined || parkedBatches === undefined || undoRows === undefined) return damaged();
     const { enabled, generation, revision, purgeDebt } = identity.value;
-    return ok({ identity: { enabled, generation, revision }, forgetRows, purgeDebt, parkedBatches, undoRows });
+    const usage = readDailyUsage(store, tx, deps.now());
+    return ok({ identity: { enabled, generation, revision }, forgetRows, purgeDebt, parkedBatches, undoRows,
+      dailyUsage: usage.ok ? usage.value : null });
   });
   if (!counted.ok) return counted;
   // A promotion check that fails does not hide the rest of the report.
@@ -180,6 +186,7 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
   return ok(Object.freeze({
     setup: noAnchor ? 'ok' : setupOf(opened, executable, ledgerReadable),
     callLogCheck: checkOf(calls),
+    dailyUsage: facts?.dailyUsage ?? null,
     curator: calls.ok ? calls.value.curator : 'ok',
     lastAnswer: calls.ok ? calls.value.lastAnswer : null,
     days: calls.ok ? calls.value.days : [],

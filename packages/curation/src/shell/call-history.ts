@@ -1,4 +1,4 @@
-import { CLI_COMMAND_NAME, ERROR_CODES, NAMES, ok, parseJson } from '@internal/contract';
+import { CLI_COMMAND_NAME, ERROR_CODES, NAMES, err, ok, parseJson } from '@internal/contract';
 import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
 import { isTokenCount } from '../core/envelope.js';
 import type { TokenUsage } from '../core/envelope.js';
@@ -84,7 +84,9 @@ function withCommit(call: CallLine, commit: CommitLine): CallLine {
 }
 
 /** Read complete lines only. It gives the latest call, with its commit line. `visit` gets each call once. */
-export function scanCalls(p: ProjectRef, guard: FileGuard, visit?: (call: CallLine) => void): Result<CallLine | undefined> {
+export function scanCalls(
+  p: ProjectRef, guard: FileGuard, visit?: (call: CallLine) => void, strict = false,
+): Result<CallLine | undefined> {
   let latest: CallLine | undefined;
   /** The call that a commit line belongs to: the last one before it, across both files. */
   let last: CallLine | undefined;
@@ -93,10 +95,13 @@ export function scanCalls(p: ProjectRef, guard: FileGuard, visit?: (call: CallLi
     if (!read.ok) return read;
     if (read.value === undefined) continue;
     const lines = read.value.bytes.toString('utf8').split('\n');
+    if (strict && lines.at(-1) !== '') return err('UNTRUSTED_FILE');
     for (const line of lines.slice(0, -1)) {
-      if (line.length < MIN_LINE_CHARS || !line.includes('{') || !line.includes('}')) continue;
-      const parsed = parseJson(line);
-      if (!parsed.ok) continue;
+      const parsed = line.length >= MIN_LINE_CHARS ? parseJson(line) : undefined;
+      if (!parsed?.ok) {
+        if (strict) return err('UNTRUSTED_FILE');
+        continue;
+      }
       const record = callLine(parsed.value);
       if (record !== undefined) {
         if (latest === undefined || latest.at <= record.at) latest = record;
@@ -105,6 +110,7 @@ export function scanCalls(p: ProjectRef, guard: FileGuard, visit?: (call: CallLi
         continue;
       }
       const commit = commitLine(parsed.value);
+      if (commit === undefined && strict) return err('UNTRUSTED_FILE');
       if (commit === undefined || last === undefined) continue;
       const merged = withCommit(last, commit);
       if (latest === last) latest = merged;

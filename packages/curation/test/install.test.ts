@@ -1209,6 +1209,7 @@ describe('doctor', () => {
     const version = () => ok('2.1.300');
     expect(reportOf(env, doctorDeps(claude.dir, { version }))).toEqual({
       setup: 'ok', callLogCheck: 'ok', curator: 'ok', lastAnswer: null, days: [],
+      dailyUsage: { calls: 0, tokens: 0, callLimit: 10, tokenLimit: 150_000, waiting: false, notice: null },
       anchor: 'present',
       guards: { project: 'ok', curationFolder: 'ok', database: 'ok', journal: 'ok', claudeFolder: 'ok' },
       store: { state: 'open', check: 'ok' },

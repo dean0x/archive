@@ -173,7 +173,8 @@ export interface CuratorDeps {
 /** The batch that the packer made: the stdin text, and what the reply is bound to. */
 export interface CuratorRequest {
   readonly p: ProjectRef;
-  readonly checkLaunch: () => ShellResult<void>;
+  /** Admit the call before spawn. A worker gives the same timestamp to the slot and the call log. */
+  readonly checkLaunch: (form: AnswerForm) => ShellResult<string | void>;
   /** Check the grant again just before the call log write. */
   readonly canRecord?: () => boolean;
   readonly batch: Pick<PackedBatch, 'mode' | 'stdin' | 'batch' | 'sentItemIds'>;
@@ -245,17 +246,19 @@ function openFolder(p: ProjectRef, source: EnvMap, deps: Resolved): ShellResult<
 interface Started {
   readonly child: ChildLike;
   readonly folder: Folder;
+  readonly dispatchAt: string | void;
 }
 
 function launch(
   path: string, args: readonly string[], folder: Folder, base: Readonly<Record<string, string>>, deps: Resolved,
-  check: CuratorRequest['checkLaunch'],
-): ShellResult<ChildLike> {
+  check: () => ReturnType<CuratorRequest['checkLaunch']>,
+): ShellResult<Started> {
   try {
     const env = { ...base, TMPDIR: folder.root, ...CONTEXT_OFF };
     const allowed = check();
     if (!allowed.ok) return allowed;
-    return ok(deps.spawn(path, args, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] }));
+    const child = deps.spawn(path, args, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] });
+    return ok({ child, folder, dispatchAt: allowed.value });
   } catch {
     return err('IO_ERROR');
   }
@@ -281,15 +284,15 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started> {
   const source = deps.env();
   const base = baseEnv(request.p, source);
   if (!base.ok) return base;
-  const argv = ARGV[answerFormOf(version)];
+  const form = answerFormOf(version);
+  const argv = ARGV[form];
   const args = model.value === undefined ? argv : [...argv, '--model', model.value];
   return withUmask(PRIVATE_UMASK, () => {
     const folder = openFolder(request.p, source, deps);
     if (!folder.ok) return folder;
-    const child = launch(trusted.value.path, args, folder.value, base.value, deps, request.checkLaunch);
-    if (child.ok) return ok({ child: child.value, folder: folder.value });
-    removeWorkFolder(folder.value.path, folder.value.identity);
-    return child;
+    const started = launch(trusted.value.path, args, folder.value, base.value, deps, () => request.checkLaunch(form));
+    if (!started.ok) removeWorkFolder(folder.value.path, folder.value.identity);
+    return started;
   });
 }
 
@@ -416,9 +419,9 @@ export function runCurator(request: CuratorRequest, deps: CuratorDeps): CuratorR
   const resolved = withDefaults(deps);
   const started = start(request, resolved);
   if (!started.ok) return { result: Promise.resolve(started), stop: () => Promise.resolve(ok(undefined)) };
-  const { child, folder } = started.value;
+  const { child, folder, dispatchAt } = started.value;
   let at: string | undefined;
-  child.on('spawn', () => { at = new Date().toISOString(); });
+  child.on('spawn', () => { at = dispatchAt ?? new Date().toISOString(); });
   const watched = watch(child, request.batch.stdin, resolved);
   const result = watched.exit.then(done => {
     const { reply, usage, refusals = refusalsIn(reply) } = replyOf(done, watched, request, resolved);

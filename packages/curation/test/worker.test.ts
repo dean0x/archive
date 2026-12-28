@@ -13,7 +13,8 @@ import { claimStore } from '../src/shell/claims.js';
 import { curatorNotice } from '../src/shell/call-history.js';
 import { closeStore, openStore } from '../src/shell/db.js';
 import { doctor } from '../src/shell/doctor.js';
-import { readCuratorCalls } from '../src/shell/errlog.js';
+import { runCommand } from '../src/shell/cli.js';
+import { logCuratorCall, readCuratorCalls } from '../src/shell/errlog.js';
 import { git } from '../src/shell/git.js';
 import { archive, noStages } from '../src/shell/ports.js';
 import { realTimers } from '../src/shell/spawn.js';
@@ -619,6 +620,101 @@ const failureOf = (rig: Rig): { readonly count: number; readonly key: string | n
   const { failureCount, failureKey, backoffUntilMs } = rig.snapshot().budgets;
   return { count: failureCount, key: failureKey, backoffUntilMs };
 };
+
+describe('daily curator allowance', () => {
+  const midnight = Math.ceil(T0 / DAY) * DAY;
+  function atEndOfDay(): Rig {
+    const rig = createRig();
+    rig.time.now = midnight - HOUR;
+    rig.seed(2, 3);
+    return rig;
+  }
+  function priorCall(rig: Rig, offset: number, inputTokens: number | null, outputTokens: number | null = 0): void {
+    good(logCuratorCall(rig.project.project, {
+      at: new Date(rig.time.now + offset).toISOString(), code: 'ok', inputTokens, outputTokens,
+    }, archive));
+  }
+  it('waits when the next pack exceeds the allowance and sends the same events next UTC day', async () => {
+    const rig = atEndOfDay();
+    priorCall(rig, -HOUR, 131_000, 9_000);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    expect(rig.requests).toHaveLength(0);
+    expect(failureOf(rig).count).toBe(0);
+    expect(countOf(rig, 'parked_batches')).toBe(0);
+    expect(rows(rig, 'SELECT state FROM slots')).toEqual([{ state: 'freed' }]);
+    rig.advance(HOUR);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(sentSessions(rig.requests[0]!)).toEqual([sessionId(1), sessionId(2)]);
+  });
+  it('keeps charges after a clock rollback across midnight but ignores a date far ahead', async () => {
+    const rig = atEndOfDay();
+    priorCall(rig, 2 * HOUR, 140_000);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    rig.advance(-2 * DAY);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+  });
+  it('keeps a missing charge if the clock jumps far ahead and back', async () => {
+    const rig = createRig();
+    rig.time.now = midnight - HOUR;
+    priorCall(rig, -3 * HOUR, 95_000);
+    rig.raw(db => db.prepare(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'used')`)
+      .run(rig.time.now - HOUR, 'usedslot'.padEnd(24, 'x')));
+    rig.advance(2 * DAY);
+    expect(await rig.go()).toMatchObject({ reason: 'few-events' });
+    rig.advance(-2 * DAY);
+    rig.seed(2, 3);
+    expect(await rig.go()).toMatchObject({ reason: 'daily-limit' });
+  });
+  it('does not count a damaged log as zero or fail the batch', async () => {
+    const rig = atEndOfDay();
+    writeFileSync(join(rig.project.curationDir, NAMES.curatorCallLog), '{broken\n', { mode: 0o600 });
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-usage-unavailable' });
+    expect(rig.requests).toHaveLength(0);
+    expect(failureOf(rig).count).toBe(0);
+  });
+  it.each(['unknown usage', 'missing log line'])('charges a full pack for %s', async kind => {
+    const rig = atEndOfDay();
+    priorCall(rig, -3 * HOUR, 95_000);
+    if (kind === 'unknown usage') priorCall(rig, -HOUR, null, null);
+    rig.raw(db => db.prepare(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'used')`)
+      .run(rig.time.now - HOUR, 'usedslot'.padEnd(24, 'x')));
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    expect(rig.requests).toHaveLength(0);
+  });
+  it('holds the dispatch charge if a competing worker runs after a crash', async () => {
+    const rig = atEndOfDay();
+    priorCall(rig, -HOUR, 118_000);
+    const model = hang();
+    rig.script(model.behaviour);
+    const stop = stopper();
+    const first = rig.go({ onStop: stop.onStop });
+    expect(await rig.go()).toMatchObject({ reason: 'claim-held' });
+    stop.trigger();
+    await first;
+    rig.advance(31 * MINUTE);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    expect(rig.requests).toHaveLength(1);
+  });
+  it('does not clear a due review when its pack exceeds the remaining allowance', async () => {
+    const rig = atEndOfDay();
+    priorCall(rig, -HOUR, 140_000);
+    storeWrites(rig, { items: [put('review', 'lesson', 'Review this note.')], budget: { reviewDue: true } });
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    expect(rig.snapshot().budgets.reviewDue).toBe(true);
+  });
+  it('prints today’s counts, limits, and wait in status and doctor', async () => {
+    const rig = atEndOfDay();
+    priorCall(rig, -HOUR, 135_000, 5_000);
+    await rig.go();
+    const status = await runCommand(['status'], { cwd: rig.project.root }, { command: { now: () => rig.time.now } });
+    expect(status.stdout.join('\n')).toContain('UTC today: 1/10 calls, 140000/150000 tokens');
+    expect(status.stdout.join('\n')).toContain('The daily limit is reached. The curator goes on tomorrow (UTC).');
+    const report = doctor(rig.project.project, {
+      archive, stages: noStages, git, now: () => rig.time.now, busyMs: 500, env: () => ({}), version: () => ok('2.1.358'),
+    });
+    expect(report).toMatchObject({ ok: true, value: { dailyUsage: { calls: 1, tokens: 140_000, waiting: true } } });
+  });
+});
 
 describe('TP-76 the claim rechecks the slot limits and unused slots are released', () => {
   it('refuses at the slot limit with no model call, no new slot and no claim left', async () => {
@@ -1506,7 +1602,7 @@ describe('a note that the commit step refuses', () => {
 
   /** A rig with two sessions and these items, and no maintenance or review due. */
   function rigWith(items: readonly ItemWrite[]): { readonly rig: Rig; readonly ids: readonly SessionId[] } {
-    const rig = createRig();
+    const rig = createRig({ recordUsage: false });
     const ids = rig.seed(2, 3);
     storeWrites(rig, { items, budget: RECENT });
     return { rig, ids };
@@ -1749,8 +1845,10 @@ describe('a note that the commit step refuses', () => {
 
   it('keeps the commit and logs a code when the second line cannot be written', async () => {
     const { rig, ids } = rigWith([]);
-    mkdirSync(join(rig.project.curationDir, NAMES.curatorCallLog));
-    rig.script(answer(() => [kept(ids), unsent(ids)]));
+    rig.script(answer(() => {
+      mkdirSync(join(rig.project.curationDir, NAMES.curatorCallLog));
+      return [kept(ids), unsent(ids)];
+    }));
 
     expect(await rig.go()).toMatchObject({ status: 'committed' });
 
