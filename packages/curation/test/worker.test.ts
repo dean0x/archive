@@ -828,6 +828,17 @@ describe('daily curator allowance', () => {
     expect(rig.snapshot().budgets.reviewDue).toBe(false);
   });
 
+  it('says that the 10 calls of the last 24 hours block, when the day itself has room', async () => {
+    const rig = createRig();
+    rig.time.now = midnight + HOUR;
+    for (let n = 0; n < 10; n += 1) usedSlot(rig, rig.time.now - 2 * HOUR - n * MINUTE, `slot${n}`);
+    const notice = 'The curator made 10 calls in the last 24 hours. It waits until the oldest of these calls is 24 hours old.';
+    expect(await statusOf(rig)).toContain(notice);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 0, waiting: true, notice } } });
+    rig.advance(22 * HOUR);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false, notice: null } } });
+  });
+
 });
 
 describe('TP-76 the claim rechecks the slot limits and unused slots are released', () => {

@@ -12,6 +12,8 @@ const MAX_SLOT_ROWS = 1_000;
 // Before 0.2.3 the log had the child start time, up to one worker run after the slot time.
 const LEGACY_START_MS = 300_000;
 const WAIT_NOTICE = 'The daily limit is reached. The curator goes on tomorrow (UTC).';
+const ROLLING_NOTICE = `The curator made ${MAX_SLOTS_PER_DAY} calls in the last 24 hours. ` +
+  'It waits until the oldest of these calls is 24 hours old.';
 
 const dayOf = (ms: number): number => Math.floor(ms / SLOT_DAY_MS);
 
@@ -81,9 +83,13 @@ function readUsage(store: Store, tx: ReadTx, nowMs: number): ShellResult<DailyUs
   const lost = Math.max(unmatched.filter(stamp => countsToday(nowMs, stamp)).length, damagedToday);
   calls += lost;
   tokens += lost * FULL_PACK_TOKEN_ESTIMATE;
-  const waiting = waited.value || calls >= MAX_SLOTS_PER_DAY || tokens >= DAILY_TOKEN_LIMIT;
+  const recent = int(tx.get(`SELECT count(*) AS n FROM slots WHERE state != 'freed' AND abs(? - reserved_ms) < ?`,
+    nowMs, SLOT_DAY_MS) ?? {}, 'n');
+  if (recent === undefined) return damaged();
+  const daily = waited.value || calls >= MAX_SLOTS_PER_DAY || tokens >= DAILY_TOKEN_LIMIT;
+  const notice = daily ? WAIT_NOTICE : recent >= MAX_SLOTS_PER_DAY ? ROLLING_NOTICE : null;
   return ok(Object.freeze({
-    calls, tokens, callLimit: MAX_SLOTS_PER_DAY, tokenLimit: DAILY_TOKEN_LIMIT, waiting, notice: waiting ? WAIT_NOTICE : null,
+    calls, tokens, callLimit: MAX_SLOTS_PER_DAY, tokenLimit: DAILY_TOKEN_LIMIT, waiting: notice !== null, notice,
   }));
 }
 
