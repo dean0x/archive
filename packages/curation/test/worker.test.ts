@@ -839,6 +839,48 @@ describe('daily curator allowance', () => {
     expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false, notice: null } } });
   });
 
+  it('makes no 11th call of the day when the log holds 10', async () => {
+    const rig = atEndOfDay();
+    for (let n = 0; n < 10; n += 1) priorCall(rig, -HOUR - n * MINUTE, 100);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    expect(rig.requests).toHaveLength(0);
+  });
+
+  it('checks the 10 calls of 24 hours again at dispatch', async () => {
+    let armed = true;
+    const holder: { rig?: Rig } = {};
+    const rig = createRig({ archive: { readEvents: (p, id, options) => {
+      if (armed) {
+        armed = false;
+        // Ten calls of the day before arrive after the claim. Only the check of 24 hours can see them.
+        for (let n = 0; n < 10; n += 1) usedSlot(holder.rig!, holder.rig!.time.now - 2 * HOUR - n * MINUTE, `late${n}`);
+      }
+      return archive.readEvents(p, id, options);
+    } } });
+    holder.rig = rig;
+    rig.time.now = midnight + HOUR;
+    rig.seed(2, 3);
+    expect(await rig.go()).toMatchObject({ reason: 'CURATION_SLOT_LIMIT' });
+    expect(rig.requests).toHaveLength(0);
+  });
+
+  it.each([[3, 1], [6, 2]])('matches a line %s minutes after its slot as %s call(s)', (minutes, calls) => {
+    const rig = atEndOfDay();
+    usedSlot(rig, rig.time.now - HOUR, 'oldform');
+    priorCall(rig, -HOUR + minutes * MINUTE, 100);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls } } });
+  });
+
+  it('clears the wait when a later pack of the same day is sent', async () => {
+    const rig = atEndOfDay();
+    rig.time.now = midnight - 3 * HOUR;
+    priorCall(rig, -HOUR, 140_000);
+    expect(await rig.go()).toMatchObject({ reason: 'daily-limit' });
+    rmSync(logPath(rig));
+    rig.advance(31 * MINUTE);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false, notice: null } } });
+  });
 });
 
 describe('TP-76 the claim rechecks the slot limits and unused slots are released', () => {
