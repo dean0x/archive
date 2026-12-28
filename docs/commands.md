@@ -41,7 +41,7 @@ If a reader closes the pipe early, as in `archive recall search --help | head`, 
 
 ## Doctor
 
-`archive doctor` reports `setup` as `ok` or the first setup error. It reports `curator` as the last curator call result. `lastAnswer` says why the curator refused the last answer, or how many notes it left out. It is `null` if there is nothing to say. `answerForm` is `structured` for Claude Code 2.1.354 or later and `text` for an older version. It is `null` if the version is not known. `doctor` also shows daily call counts and token totals. Its `dailyUsage` field shows the current UTC day, the limits and any wait. In a Git project, it tells you if the store is still in `.archive/`.
+`archive doctor` reports `setup` as `ok` or the first setup error. It reports `curator` as the last curator call result. `lastAnswer` says why the curator refused the last answer, or how many notes it left out. It is `null` if there is nothing to say. `answerForm` is `structured` for Claude Code 2.1.354 or later and `text` for an older version. It is `null` if the version is not known. `doctor` also shows daily call counts and token totals. Its `dailyUsage` field shows the current UTC day, the limits and any wait. If that field is `null` for a fault, `dailyUsageFault` names the file and says what to do. `damagedLogLines` counts the damaged lines of the curator call log. In a Git project, it tells you if the store is still in `.archive/`.
 
 The hook entries use absolute paths for Node and the archive CLI. If either path moves, capture stops. Run `archive doctor` in the project folder to see the problem. Run `archive init` again to replace the old hook entries.
 

@@ -11,7 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `runNotesCommand` searches active lessons and old devflow notes without a database or a write.
 - The curation report shows the last curator result and the call and token totals for each UTC day in the log.
-- The worker checks the next call's estimated token use against a 150,000-token allowance for each UTC day. `status` and `doctor` show the allowance and any wait.
+- The worker checks the next call's estimated token use against a 150,000-token allowance for each UTC day. `status` and `doctor` show the allowance and any wait. A damaged line in the call log does not stop the curator. `doctor` counts such lines.
 - `curation status` and `doctor` say why the curator refused an answer or a note. After a good call, they say how many notes it left out. `doctor` has the new fields `lastAnswer` and `answerForm`. The call log never holds answer text.
 
 ### Changed
