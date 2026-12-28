@@ -21,13 +21,12 @@ function countsToday(now: number, at: number): boolean {
   return dayOf(at) === dayOf(now) || (at > now && within(now, at, SLOT_DAY_MS));
 }
 
-function waitOf(tx: ReadTx, nowMs: number): ShellResult<boolean> {
-  const row = tx.get('SELECT value FROM config WHERE key = ?', WAIT_KEY);
-  if (row === undefined) return ok(false);
-  const raw = row['value'];
-  if (typeof raw !== 'string' || !/^\d{1,16}$/u.test(raw)) return damaged();
+/** The stored wait is only for the notice. The check before a call does not use it, so a damaged value means no wait. */
+function waitedToday(tx: ReadTx, nowMs: number): boolean {
+  const raw = tx.get('SELECT value FROM config WHERE key = ?', WAIT_KEY)?.['value'];
+  if (typeof raw !== 'string' || !/^\d{1,16}$/u.test(raw)) return false;
   const at = Number(raw);
-  return Number.isSafeInteger(at) ? ok(countsToday(nowMs, at)) : damaged();
+  return Number.isSafeInteger(at) && countsToday(nowMs, at);
 }
 
 /** Why today’s usage is unknown, and what the user can do: the log file that refuses the read, else the database. */
@@ -50,8 +49,6 @@ export function readDailyUsage(store: Store, tx: ReadTx, nowMs: number): ShellRe
 }
 
 function readUsage(store: Store, tx: ReadTx, nowMs: number): ShellResult<DailyUsage> {
-  const waited = waitOf(tx, nowMs);
-  if (!waited.ok) return waited;
   const slots = tx.all(`SELECT reserved_ms FROM slots WHERE state = 'used' AND reserved_ms >= ? AND reserved_ms < ?
     ORDER BY reserved_ms LIMIT ?`, dayOf(nowMs) * SLOT_DAY_MS - LEGACY_START_MS, nowMs + SLOT_DAY_MS, MAX_SLOT_ROWS + 1);
   if (slots.length > MAX_SLOT_ROWS) return damaged();
@@ -86,7 +83,7 @@ function readUsage(store: Store, tx: ReadTx, nowMs: number): ShellResult<DailyUs
   const recent = int(tx.get(`SELECT count(*) AS n FROM slots WHERE state != 'freed' AND abs(? - reserved_ms) < ?`,
     nowMs, SLOT_DAY_MS) ?? {}, 'n');
   if (recent === undefined) return damaged();
-  const daily = waited.value || calls >= MAX_SLOTS_PER_DAY || tokens >= DAILY_TOKEN_LIMIT;
+  const daily = waitedToday(tx, nowMs) || calls >= MAX_SLOTS_PER_DAY || tokens >= DAILY_TOKEN_LIMIT;
   const notice = daily ? WAIT_NOTICE : recent >= MAX_SLOTS_PER_DAY ? ROLLING_NOTICE : null;
   return ok(Object.freeze({
     calls, tokens, callLimit: MAX_SLOTS_PER_DAY, tokenLimit: DAILY_TOKEN_LIMIT, waiting: notice !== null, notice,

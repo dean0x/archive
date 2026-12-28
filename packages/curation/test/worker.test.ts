@@ -800,9 +800,18 @@ describe('daily curator allowance', () => {
     expect(await rig.go()).toMatchObject({ status: 'committed' });
   });
 
-  it('shows the fault of the database in doctor when the log is not the cause', async () => {
+  it('goes on after a damaged wait value, because the value is only a notice', async () => {
     const rig = atEndOfDay();
     rig.raw(db => db.exec(`INSERT INTO config (key, value) VALUES ('curator_daily_wait_ms', 'x')`));
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false }, dailyUsageFault: null } });
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+  });
+
+  it('shows the fault of the database in doctor when the log is not the cause', async () => {
+    const rig = atEndOfDay();
+    // More used slots than a reader accepts.
+    rig.raw(db => db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1001)
+      INSERT INTO slots (reserved_ms, token, state) SELECT ?, printf('many-used-slots-%04d', i), 'used' FROM n`).run(rig.time.now - HOUR));
     const fault = 'The curator makes no call, because it cannot read today’s usage from curation/curation.db ' +
       'in the archive store. Try again later. If this text stays, report it as a fault of the archive.';
     expect(await statusOf(rig)).toContain(fault);
