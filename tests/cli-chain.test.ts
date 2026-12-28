@@ -174,7 +174,7 @@ it('runs init, the hook, curation status and uninstall --purge through the bin, 
 
   const status = run(root, ['curation', 'status']);
   expect(status).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
-  expect(status.stdout).toMatch(/^curation: enabled, generation 1, revision \d+\nitems: 0\n/u);
+  expect(status.stdout).toMatch(/^curation: enabled, generation 1, revision \d+\nUTC today: 0\/10 calls, 0\/150000 tokens\nitems: 0\n/u);
   expect(status.stdout).toContain('review due: no\n');
 
   const purge = run(root, ['uninstall', '--purge']);
