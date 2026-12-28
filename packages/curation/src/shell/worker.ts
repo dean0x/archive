@@ -345,6 +345,13 @@ function purgePending(run: Run): boolean {
   return snapshot.value.pendingPurge;
 }
 
+/** A review that made no call stays due. Its maintenance time is stored already, so it would wait a week more. */
+function keepReviewDue(held: Held): void {
+  const { run } = held;
+  const kept = commitPlan(run.store, { nowMs: run.deps.now(), guard: guardOf(held), budget: { reviewDue: true } }, run.deadline());
+  if (!kept.ok) logCode(run, kept.error.code);
+}
+
 async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
   const { run } = held;
   const { deps, control, store } = run;
@@ -382,9 +389,12 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
     return ended === 'watchdog' ? outcome('watchdog', 'watchdog') : outcome('stale', 'stopped');
   }
   if (!reply.ok) {
-    if (reply.error.code === 'CURATION_DAILY_LIMIT') return idle('daily-limit');
-    if (reply.error.code === 'CURATION_DAILY_UNAVAILABLE') return idle('daily-usage-unavailable');
-    return recordRunFailure(held, snapshot, reply.error.code, job);
+    const { code } = reply.error;
+    if (code !== 'CURATION_DAILY_LIMIT' && code !== 'CURATION_DAILY_UNAVAILABLE') {
+      return recordRunFailure(held, snapshot, code, job);
+    }
+    if (job.mode === 'review') keepReviewDue(held);
+    return idle(code === 'CURATION_DAILY_LIMIT' ? 'daily-limit' : 'daily-usage-unavailable');
   }
   return commitReply(held, snapshot, job, reply.value);
 }

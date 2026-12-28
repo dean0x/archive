@@ -809,6 +809,25 @@ describe('daily curator allowance', () => {
     expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: null, dailyUsageFault: fault } });
   });
 
+  it.each(['the wait', 'an unreadable count'])('keeps the weekly review due after %s', async kind => {
+    const rig = atEndOfDay();
+    storeWrites(rig, { items: [put('review', 'lesson', 'Review this note.')] });
+    expect(rig.snapshot().budgets).toMatchObject({ reviewDue: false, maintenanceMs: null });
+    if (kind === 'the wait') priorCall(rig, -HOUR, 140_000);
+    else {
+      writeLog(rig, logLine(rig.time.now - HOUR));
+      chmodSync(logPath(rig), 0o644);
+    }
+    expect(await rig.go()).toMatchObject({ status: 'idle' });
+    expect(rig.requests).toHaveLength(0);
+    expect(rig.snapshot().budgets.reviewDue).toBe(true);
+    if (kind !== 'the wait') rmSync(logPath(rig));
+    rig.advance(DAY);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.requests.map(request => request.batch.mode)).toEqual(['review']);
+    expect(rig.snapshot().budgets.reviewDue).toBe(false);
+  });
+
 });
 
 describe('TP-76 the claim rechecks the slot limits and unused slots are released', () => {
