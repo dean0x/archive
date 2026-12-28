@@ -17,7 +17,7 @@ Curation 0.2.0 passed `status` and notes checks with projects from these archive
 
 Curation 0.1.0 looks for `.archive/` and cannot find new Git stores under `.git/archive-store/`. It does not export `runNotesCommand`.
 
-A project record does not name its archive version. If the library reports `UNSUPPORTED_PROJECT_RECORD`, use curation from the archive that made the store. This error does not mean the project is off.
+A project record does not hold its archive version. If the library reports `UNSUPPORTED_PROJECT_RECORD`, update to the latest version of `@dean0x/curation`. This error does not mean the project is off.
 
 The hook handlers and lifecycle slots are for the archive CLI. The CLI has its own copy of curation and the archive code. The library does not export a function to make the project reference that these interfaces need. It has no TypeScript declarations.
 

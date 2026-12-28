@@ -38,7 +38,7 @@ These entry points check the project and get its reference internally:
 - `runNotesCommand(argv, { cwd, env })` reads notes. `argv` holds the search words or `--full` and the ids. The result has the rendered text or an error. This function first appears in 0.2.0.
 - `runCurationWorker()` is the entry point for the detached worker. It reads the worker environment and prints nothing.
 
-If the reader finds an unsupported `project.json` form, `status` reports `UNSUPPORTED_PROJECT_RECORD`. The notes call returns the same error code and gives the advice to the optional `report` callback. The record does not identify its archive version.
+If the reader finds an unsupported `project.json` form, `status` reports `UNSUPPORTED_PROJECT_RECORD`. The notes call returns the same error code and gives the advice to the optional `report` callback. The record does not hold its archive version. The advice is to update to the latest version of the package that you use.
 
 The hook handlers and lifecycle slots are for the archive CLI. The CLI has its own copy of curation and the archive code. It never loads the published library. The library does not export a function to make the project reference that these interfaces need.
 

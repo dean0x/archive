@@ -31,6 +31,7 @@ const result = await build({
   define: {
     __CLI_VERSION__: JSON.stringify(version),
     __CURATION_READER__: JSON.stringify(`Curation in @dean0x/archive ${version}`),
+    __CURATION_PACKAGE__: JSON.stringify('@dean0x/archive'),
   },
 });
 if (result.warnings.length > 0) process.exitCode = 1;

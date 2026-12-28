@@ -23,7 +23,10 @@ const result = await build({
   platform: 'node',
   target: 'node22',
   conditions: ['@internal/source', 'types'],
-  define: { __CURATION_READER__: JSON.stringify(`${manifest.name} ${manifest.version}`) },
+  define: {
+    __CURATION_READER__: JSON.stringify(`${manifest.name} ${manifest.version}`),
+    __CURATION_PACKAGE__: JSON.stringify(manifest.name),
+  },
   banner: { js: '/*! curation-library-bundle */' },
 });
 if (result.warnings.length > 0) process.exitCode = 1;

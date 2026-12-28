@@ -199,15 +199,14 @@ it('reports an unknown project record form without calling an inactive project i
       [{ future: true }, 1, 'schema 1 with unsupported fields'],
     ] as const) {
       writeFileSync(path, JSON.stringify({ ...JSON.parse(record), ...field }));
-      const diagnosis = `does not support project.json (${form}). The record does not name its archive version.`;
-      const advice = 'For archive 0.2.3 projects, install @dean0x/curation@0.2.0. For this record, use curation from the archive that made it.';
-      const libraryMessage = `${CURATION_PACKAGE_NAME} ${curationPackage.version} ${diagnosis} ${advice}`;
+      const diagnosis = `does not support project.json (${form}). The record does not hold its archive version.`;
+      const libraryMessage = `${CURATION_PACKAGE_NAME} ${curationPackage.version} ${diagnosis} Update to the latest version of ${CURATION_PACKAGE_NAME}.`;
       expect.soft(packedResult(out, cwd)).toMatchObject({
         status: { exitCode: 1, stdout: [], stderr: [`UNSUPPORTED_PROJECT_RECORD: ${libraryMessage}`] },
         notes: { ok: false, error: { code: 'UNSUPPORTED_PROJECT_RECORD', schema } },
         reports: [libraryMessage],
       });
-      const cliMessage = `Curation in ${PUBLISHED_PACKAGE_NAME} ${archivePackage.version} ${diagnosis} ${advice}`;
+      const cliMessage = `Curation in ${PUBLISHED_PACKAGE_NAME} ${archivePackage.version} ${diagnosis} Update to the latest version of ${PUBLISHED_PACKAGE_NAME}.`;
       expect.soft(spawnWithStdin(process.execPath, [bin, 'curation', 'status'], { cwd, input: '' })).toMatchObject({
         kind: 'failed', status: 1, stdout: '', stderr: `UNSUPPORTED_PROJECT_RECORD: ${cliMessage}\n`,
       });
