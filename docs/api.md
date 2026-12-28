@@ -43,4 +43,6 @@ Main limits:
 - Curation does not start in a folder that is not a git project.
 - The database is `curation/curation.db` inside the archive store. It uses rollback-journal mode. The library refuses a database with a `-wal` or `-shm` file next to it.
 - After a purge, `status` shows "purge incomplete" until the cleanup is complete.
+- Before either extract or review, the worker checks the pack's estimated tokens against the daily allowance. If it must wait, it leaves the delivery position and failure count unchanged.
+- The curation doctor report adds `dailyUsage`. It gives the current UTC day's `calls`, `tokens`, `callLimit`, `tokenLimit`, `waiting` and `notice`. A `null` value means that the store is absent or its usage is unavailable. The historical `days` field is unchanged.
 

@@ -67,13 +67,19 @@ The call log holds the time, the token counts, a result code and the names of th
 ## What the calls cost
 
 The calls use your Claude Code account. `archive doctor` shows the calls and the tokens of each UTC day.
+`archive curation status` and `archive doctor` show the current UTC day and say when the curator must wait.
 
 | Limit or measurement | Value |
 |---|---|
 | Calls | One in 30 minutes, ten in 24 hours for each project |
+| Daily allowance | 150,000 input and output tokens per project per UTC day |
 | Input from your sessions and notes | 40,000 characters for each call |
 | Measured input for each call in the JSON form | 15,994 to 18,565 tokens |
 | Measured input for one call with a corrected form | 34,413 tokens |
+
+Before extract or review, the worker adds the estimate for the prepared pack to the day's token total. If the sum exceeds the allowance, the pack waits for the next UTC day. The wait does not count as a failure and leaves the events available. If usage is unknown or a used slot has no log entry, the worker counts the estimate for a full pack. If the worker cannot read the usage, it makes no call.
+
+The estimate counts one token per two characters of input, the system prompt and the reply schema, when applicable. It adds 6,000 output tokens per request. It counts two requests for a fixed JSON form and one for text. This is an estimate, not a cap on the model's actual output or turns.
 
 The measurements come from [pull request 25](https://github.com/dean0x/archive/pull/25), with `claude-haiku-5-5` and made-up sessions. The JSON form uses about 2,000 more input tokens than the text form, because most calls use two turns.
 
