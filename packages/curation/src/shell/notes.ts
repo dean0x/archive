@@ -8,6 +8,7 @@ import { containsSecret } from '../core/text.js';
 import { GIT_TIMEOUT_MS, git } from './git.js';
 import { readLegacyLedger } from './legacy-ledger.js';
 import { loadIndexFile } from './loader.js';
+import { unsupportedRecordMessage } from './project-record.js';
 
 export interface NotesContext {
   readonly cwd: string;
@@ -28,7 +29,12 @@ export async function runNotes(args: readonly string[], { cwd, env, report }: No
   const consentPath = env[NAMES.consentFileEnv];
   const project = checkActiveProject(cwd, 'notes');
   if (!project.ok) {
-    const code = project.error.code;
+    const { error } = project;
+    const { code } = error;
+    if (code === 'UNSUPPORTED_PROJECT_RECORD') {
+      report?.(unsupportedRecordMessage(error.schema));
+      return project;
+    }
     if (code === 'BAD_INPUT' || code === 'UNTRUSTED_FILE') report?.('The project record could not be read.');
     return ok(consentPath !== undefined || ['NOT_A_PROJECT', 'NOT_ACTIVE', 'BAD_INPUT'].includes(code) ? NO_NOTES : UNREADABLE_NOTES);
   }

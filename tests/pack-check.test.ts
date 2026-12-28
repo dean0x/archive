@@ -1,11 +1,16 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CURATION_PACKAGE_NAME, PUBLISHED_PACKAGE_NAME } from '@internal/contract';
+import { CURATION_PACKAGE_NAME, NAMES, PUBLISHED_PACKAGE_NAME } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
+import archivePackage from '../packages/cli/package.json' with { type: 'json' };
+import curationPackage from '../packages/curation/package.json' with { type: 'json' };
 import { checkPack } from '../scripts/pack-check.ts';
+import { emptyRoot } from './helpers/archive-project.js';
+import { useFakeClaude } from './helpers/fake-claude.js';
+import { spawnWithStdin } from './helpers/spawn.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const PACK_KILL_MS = 20_000;
@@ -126,3 +131,88 @@ describe('pack-check command', () => {
     });
   }, 3 * PACK_KILL_MS);
 });
+
+const useClaude = useFakeClaude();
+const consumer = fileURLToPath(new URL('./consumer-fixture/packed.mjs', import.meta.url));
+
+function installPacks(out: string): string {
+  const packs = ['packages/cli', 'packages/curation'].map(dir => {
+    const pack = runPack([dir, '--out', out]);
+    expect(pack).toMatchObject({ status: 0, stderr: '' });
+    return join(out, pack.stdout.trimEnd());
+  });
+  const install = spawnWithStdin('npm', ['install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', ...packs], {
+    cwd: out, input: '', env: { ...process.env, npm_config_cache: join(homedir(), '.npm') },
+  });
+  expect(install).toMatchObject({ kind: 'clean' });
+  copyFileSync(consumer, join(out, 'packed.mjs'));
+  return join(out, 'node_modules', PUBLISHED_PACKAGE_NAME, 'dist', 'bin.js');
+}
+
+function initPacked(bin: string, cwd: string, managed: boolean): void {
+  const env = { ...useClaude().env };
+  if (managed) {
+    const consent = join(cwd, 'consent.json');
+    writeFileSync(consent, JSON.stringify({ v: 1, all: true, bundle: 'fixture', projects: {
+      [join(cwd, NAMES.gitDir)]: { state: 'on', id: 'abcdefghijklmnop', at: '2000-01-01T00:00:00.000Z' },
+    } }), { mode: 0o600 });
+    env[NAMES.consentFileEnv] = consent;
+  }
+  expect(spawnWithStdin(process.execPath, [bin, 'init'], { cwd, env, input: '' })).toMatchObject({
+    kind: 'clean', stdout: 'initialized\n', stderr: '',
+  });
+}
+
+function packedResult(out: string, cwd: string): unknown {
+  const result = spawnWithStdin(process.execPath, [join(out, 'packed.mjs')], { cwd, input: '' });
+  if (result.kind !== 'clean') throw new Error(result.kind === 'harness-error' ? result.error.message : result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+it('uses the packed curation API in stand-alone and managed projects from the packed archive', () => {
+  withTempDir(out => {
+    const bin = installPacks(out);
+    for (const managed of [false, true]) {
+      const cwd = emptyRoot(true);
+      initPacked(bin, cwd, managed);
+      mkdirSync(join(cwd, '.devflow', 'curation'), { recursive: true });
+      writeFileSync(join(cwd, '.devflow', 'curation', 'decisions.md'), '## ADR-001: Inspect seedlings\n');
+      expect.soft(packedResult(out, cwd), `managed: ${managed}`).toMatchObject({
+        status: { exitCode: 0, stdout: [expect.stringContaining('curation: enabled')], stderr: [] },
+        notes: { ok: true, value: expect.stringContaining('ADR-001') },
+        reports: [],
+      });
+    }
+  });
+}, 4 * PACK_KILL_MS);
+
+it('reports an unknown project record form without calling an inactive project incompatible', () => {
+  withTempDir(out => {
+    const bin = installPacks(out);
+    const cwd = emptyRoot(true);
+    expect(packedResult(out, cwd)).toMatchObject({ status: { exitCode: 1, stderr: ['NOT_ACTIVE: The project is not active.'] } });
+    initPacked(bin, cwd, false);
+    const path = join(cwd, NAMES.gitDir, NAMES.gitStoreDir, NAMES.project);
+    const record = readFileSync(path, 'utf8');
+    for (const [field, schema, form] of [
+      [{ schema: 99 }, 99, 'schema 99'],
+      [{ future: true }, 1, 'schema 1 with unsupported fields'],
+    ] as const) {
+      writeFileSync(path, JSON.stringify({ ...JSON.parse(record), ...field }));
+      const diagnosis = `does not support project.json (${form}). The record does not name its archive version.`;
+      const advice = 'For archive 0.2.3 projects, install @dean0x/curation@0.2.0. For this record, use curation from the archive that made it.';
+      const libraryMessage = `${CURATION_PACKAGE_NAME} ${curationPackage.version} ${diagnosis} ${advice}`;
+      expect.soft(packedResult(out, cwd)).toMatchObject({
+        status: { exitCode: 1, stdout: [], stderr: [`UNSUPPORTED_PROJECT_RECORD: ${libraryMessage}`] },
+        notes: { ok: false, error: { code: 'UNSUPPORTED_PROJECT_RECORD', schema } },
+        reports: [libraryMessage],
+      });
+      const cliMessage = `Curation in ${PUBLISHED_PACKAGE_NAME} ${archivePackage.version} ${diagnosis} ${advice}`;
+      expect.soft(spawnWithStdin(process.execPath, [bin, 'curation', 'status'], { cwd, input: '' })).toMatchObject({
+        kind: 'failed', status: 1, stdout: '', stderr: `UNSUPPORTED_PROJECT_RECORD: ${cliMessage}\n`,
+      });
+    }
+    writeFileSync(join(cwd, NAMES.gitDir, NAMES.anchor), '12345678-1234-4234-8234-123456789abc\n');
+    expect(packedResult(out, cwd)).toMatchObject({ status: { exitCode: 1, stderr: ['NOT_ACTIVE: The project is not active.'] } });
+  });
+}, 4 * PACK_KILL_MS);

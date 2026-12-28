@@ -18,7 +18,7 @@ export type {
 export {
   parseConfig, parseConsentPath, parseCursorOptions, parseEvent, parseFeedbackEvent, parseFeedbackInput, parseHeader, parseHookPayload,
   parseInstall,
-  parseJson, parseProject, parseQueueItem, parseReadEventsOptions, parseRecentSessionOptions,
+  parseJson, parseProject, parseProjectRecordForm, parseQueueItem, parseReadEventsOptions, parseRecentSessionOptions,
   parseSearchParams, parseShowParams, parseSrc, parseState, parseTombstone, parseWorkerPid,
 } from './parse.js';
 export type { Doctor, ForgetParticipant, HookHandler, Install, PurgeParticipant, Uninstall } from './lifecycle.js';

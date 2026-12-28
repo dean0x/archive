@@ -1,6 +1,7 @@
 import { rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import manifest from './package.json' with { type: 'json' };
 
 const packageDir = fileURLToPath(new URL('.', import.meta.url));
 await rm(new URL('./dist/', import.meta.url), { recursive: true, force: true });
@@ -22,6 +23,7 @@ const result = await build({
   platform: 'node',
   target: 'node22',
   conditions: ['@internal/source', 'types'],
+  define: { __CURATION_READER__: JSON.stringify(`${manifest.name} ${manifest.version}`) },
   banner: { js: '/*! curation-library-bundle */' },
 });
 if (result.warnings.length > 0) process.exitCode = 1;

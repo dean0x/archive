@@ -173,7 +173,20 @@ const managedFields = { ...projectFields, managed: (input: unknown) => input ===
 const standAloneProject = shape<Omit<ProjectFile, 'managed' | 'consent_file'>>(projectFields);
 const managedProject = shape(managedFields);
 const projectWithConsent = shape({ ...managedFields, consent_file: consentPath });
-export const parseProject = parseWith<ProjectFile>(input => standAloneProject(input) ?? managedProject(input) ?? projectWithConsent(input));
+const decodeProject: Decoder<ProjectFile> = input => standAloneProject(input) ?? managedProject(input) ?? projectWithConsent(input);
+export const parseProject = parseWith(decodeProject);
+
+const projectKeys = [...Object.keys(projectFields), 'managed', 'consent_file'];
+
+/** Identify a rejected record without accepting any unknown field or schema. */
+export const parseProjectRecordForm = parseWith(input => {
+  const data = record(input, projectKeys, false);
+  if (data === undefined) return undefined;
+  const schema = positive(data.schema);
+  if (schema === undefined) return undefined;
+  const known = decodeProject({ ...data, schema: 1 });
+  return known === undefined ? undefined : { schema, projectId: known.project_id };
+});
 
 const backfill: Decoder<BackfillProgress> = dictionary(isFileComponent, shape({
   after: nullable(shape({ mtime_ms: mtime, session_id: sessionId })),

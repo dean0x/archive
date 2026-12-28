@@ -11,6 +11,7 @@ import { logCurationError } from './errlog.js';
 import { lifecycle } from './lifecycle.js';
 import { archive as realArchive } from './ports.js';
 import type { ArchivePort } from './ports.js';
+import { unsupportedRecordMessage } from './project-record.js';
 
 // The `curation <sub>` commands of the command line. The cli prints contract error codes only: a curation code is
 // mapped here, at the boundary, and the curation errors log keeps the curation code.
@@ -109,7 +110,13 @@ export async function runCommand(argv: readonly string[], context: CliContext, d
   const sub = CURATION_SUBCOMMANDS.find(name => name === argv[0]);
   if (sub === undefined) return failure('BAD_INPUT');
   const project = (deps.archive ?? realArchive).checkActiveProject(context.cwd);
-  if (!project.ok) return failure(project.error.code);
+  if (!project.ok) {
+    const { error } = project;
+    if (error.code === 'UNSUPPORTED_PROJECT_RECORD') {
+      return { exitCode: 1, stdout: [], stderr: [`${error.code}: ${unsupportedRecordMessage(error.schema)}`] };
+    }
+    return failure(error.code);
+  }
   const done = await dispatch(sub, argv.slice(1), project.value, deps);
   if (!done.ok) return refuse(project.value, done, deps);
   return { exitCode: done.value.exitCode, stdout: [done.value.text], stderr: [] };

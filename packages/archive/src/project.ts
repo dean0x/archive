@@ -7,7 +7,7 @@ import { findDirectGit } from './direct-git.js';
 import { inspectPrivate, statPath } from './fsx.js';
 import { HOOK_GIT_TIMEOUT_MS, gitCommonDir, gitIgnored, gitTracked } from './git.js';
 import type { GitCall } from './git.js';
-import { PROJECT_PATH, archivePath, checkCommonDir, guardPath, readAnchorId, readProjectId, readProjectRecord, storePath } from './guards.js';
+import { PROJECT_PATH, archivePath, checkCommonDir, guardPath, readAnchorId, readProjectRecord, storePath } from './guards.js';
 import type { ProjectLocation } from './guards.js';
 import { firstSourceCwd } from './hook-source.js';
 
@@ -46,9 +46,9 @@ function selectGitStore(root: string, commonDir: string): Result<string> {
     const legacy = statPath(legacyDir);
     if (!legacy.ok) return legacy;
     if (legacy.value !== undefined) {
-      const id = readProjectId({ root });
-      if (!id.ok) return id.error.code === 'NOT_ACTIVE' ? err('UNTRUSTED_FILE') : id;
-      if (id.value === anchor.value) return ok(legacyDir);
+      const record = readProjectRecord({ root }, anchor.value);
+      if (!record.ok) return record.error.code === 'NOT_ACTIVE' ? err('UNTRUSTED_FILE') : record;
+      if (record.value.project_id === anchor.value) return ok(legacyDir);
     }
   }
   return ok(storeDir);
@@ -138,14 +138,16 @@ export function resolveInstallProject(cwd: string): Result<ProjectLocation> {
 }
 
 function checkIdentity(location: ProjectLocation): Result<ProjectFile> {
-  const record = readProjectRecord(location);
-  if (!record.ok) return record;
   if (location.commonDir === null) {
+    const record = readProjectRecord(location);
+    if (!record.ok) return record;
     const gitMarker = statPath(join(location.root, NAMES.gitDir));
     return gitMarker.ok && gitMarker.value === undefined ? record : err('NOT_ACTIVE');
   }
   const anchor = readAnchorId(location);
   if (!anchor.ok) return anchor;
+  const record = readProjectRecord(location, anchor.value ?? undefined);
+  if (!record.ok) return record;
   return anchor.value === record.value.project_id ? record : err('NOT_ACTIVE');
 }
 

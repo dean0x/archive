@@ -28,7 +28,10 @@ const result = await build({
   // Resolve workspace source, not the published library bundle.
   conditions: ['@internal/source', 'types'],
   // `archive --version` prints the version of this package.
-  define: { __CLI_VERSION__: JSON.stringify(version) },
+  define: {
+    __CLI_VERSION__: JSON.stringify(version),
+    __CURATION_READER__: JSON.stringify(`Curation in @dean0x/archive ${version}`),
+  },
 });
 if (result.warnings.length > 0) process.exitCode = 1;
 await chmod(new URL('./bin.js', dist), 0o755);
