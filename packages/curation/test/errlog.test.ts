@@ -452,7 +452,7 @@ describe('what an answer lost, in the call log and the reports', () => {
   it('adds a commit line to the call before it, and counts no call, token or day for it', () => {
     const { summary, notice } = reports(line({}) + commit());
 
-    expect(summary).toEqual({ curator: 'ok', lastAnswer: 'left out 1 note: the item is pinned', days: [oneCall] });
+    expect(summary).toEqual({ curator: 'ok', lastAnswer: 'left out 1 note: the item is pinned', days: [oneCall], damagedLogLines: 0 });
     expect(notice).toBe('The last curator call left out 1 note: the item is pinned.');
   });
 
@@ -482,14 +482,14 @@ describe('what an answer lost, in the call log and the reports', () => {
   it('ignores a commit line with no call before it', () => {
     const { summary, notice } = reports(commit());
 
-    expect(summary).toEqual({ curator: 'ok', lastAnswer: null, days: [] });
+    expect(summary).toEqual({ curator: 'ok', lastAnswer: null, days: [], damagedLogLines: 0 });
     expect(notice).toBeUndefined();
   });
 
   it('gives the call the failure of a commit that saved no note, with its reasons', () => {
     const { summary, notice } = reports(line({}) + commit({ code: 'CURATION_PINNED' }));
 
-    expect(summary).toEqual({ curator: 'CURATION_PINNED', lastAnswer: 'refused: the item is pinned', days: [oneCall] });
+    expect(summary).toEqual({ curator: 'CURATION_PINNED', lastAnswer: 'refused: the item is pinned', days: [oneCall], damagedLogLines: 0 });
     expect(notice).toBe('The last curator call failed: CURATION_PINNED. The answer was refused: the item is pinned. Run archive doctor.');
   });
 
@@ -509,7 +509,8 @@ describe('what an answer lost, in the call log and the reports', () => {
     ['a key that the line does not have', { inputTokens: 1 }],
     ['a time that is not valid', { at: 'yesterday' }],
   ])('skips a damaged commit line with %s', (_title, over) => {
-    expect(reports(line({}) + commit(over)).summary).toEqual({ curator: 'ok', lastAnswer: null, days: [oneCall] });
+    expect(reports(line({}) + commit(over)).summary)
+      .toEqual({ curator: 'ok', lastAnswer: null, days: [oneCall], damagedLogLines: 1 });
   });
 
   it('keeps a commit line with its call when the log is full between the two', () => {

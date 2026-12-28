@@ -18,7 +18,9 @@ export function estimateCallTokens(packChars: number, form: AnswerForm): number 
 
 export const FULL_PACK_TOKEN_ESTIMATE = estimateCallTokens(MAX_INPUT_CHARS, 'structured');
 
-export const DAILY_USAGE_UNAVAILABLE = 'The curator cannot read today’s usage. Run archive doctor.';
+/** The text for a database that gives no usage. A log file that gives none has a text with its name. */
+export const DAILY_USAGE_UNAVAILABLE = 'The curator makes no call, because it cannot read today’s usage from ' +
+  'curation/curation.db in the archive store. Try again later. If this text stays, report it as a fault of the archive.';
 
 export interface DailyUsage {
   readonly calls: number;

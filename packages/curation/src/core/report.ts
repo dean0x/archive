@@ -63,6 +63,8 @@ export interface PendingForgets {
 export interface InstalledStatus {
   readonly installed: true;
   readonly dailyUsage?: DailyUsage | null;
+  /** Why today’s usage is unknown. Present only when `dailyUsage` is null. */
+  readonly dailyUsageFault?: string;
   readonly enabled: boolean;
   readonly generation: number;
   readonly revision: number;
@@ -157,7 +159,7 @@ export function formatStatus(report: StatusReport): string {
   if (!report.installed) return 'curation: not installed';
   const lines = [`curation: ${report.enabled ? 'enabled' : 'disabled'}, generation ${report.generation}, revision ${report.revision}`];
   const daily = report.dailyUsage;
-  if (daily === null) lines.push(DAILY_USAGE_UNAVAILABLE);
+  if (daily === null) lines.push(report.dailyUsageFault ?? DAILY_USAGE_UNAVAILABLE);
   if (daily !== undefined && daily !== null) {
     lines.push(`UTC today: ${daily.calls}/${daily.callLimit} calls, ${daily.tokens}/${daily.tokenLimit} tokens`);
     if (daily.notice !== null) lines.push(daily.notice);

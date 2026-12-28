@@ -10,7 +10,7 @@ import type {
 } from '../core/report.js';
 import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
-import { readDailyUsage } from './daily-budget.js';
+import { dailyUsageFault, readDailyUsage } from './daily-budget.js';
 import { withTx } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import { refreshIndexFile } from './index-file.js';
@@ -114,7 +114,7 @@ function readStatus(store: Store, deadline: StoreDeadline, nowMs: number): Shell
       identity: identity.value, counts: counts.value, pending: pending.value, goneSources: goneSources.value,
       notices: notices.value, parked: parked.value,
       review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue, changedItems: changedItems.value },
-    }), dailyUsage: daily.ok ? daily.value : null }));
+    }), ...(daily.ok ? { dailyUsage: daily.value } : { dailyUsage: null, dailyUsageFault: dailyUsageFault(store) }) }));
   });
 }
 

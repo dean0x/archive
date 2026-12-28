@@ -1,9 +1,9 @@
-import { err, ok } from '@internal/contract';
-import { DAILY_TOKEN_LIMIT, FULL_PACK_TOKEN_ESTIMATE } from '../core/daily-budget.js';
+import { NAMES, err, ok } from '@internal/contract';
+import { DAILY_TOKEN_LIMIT, DAILY_USAGE_UNAVAILABLE, FULL_PACK_TOKEN_ESTIMATE } from '../core/daily-budget.js';
 import type { DailyUsage } from '../core/daily-budget.js';
 import type { ShellResult } from '../core/errors.js';
 import { MAX_SLOTS_PER_DAY, SLOT_DAY_MS, within } from '../core/schedule.js';
-import { scanCalls } from './call-history.js';
+import { scanCalls, unreadableCallLog } from './call-history.js';
 import type { ReadTx, Store, WriteTx } from './db.js';
 import { damaged, int } from './rows.js';
 
@@ -26,6 +26,14 @@ function waitOf(tx: ReadTx, nowMs: number): ShellResult<boolean> {
   if (typeof raw !== 'string' || !/^\d{1,16}$/u.test(raw)) return damaged();
   const at = Number(raw);
   return Number.isSafeInteger(at) ? ok(countsToday(nowMs, at)) : damaged();
+}
+
+/** Why today’s usage is unknown, and what the user can do: the log file that refuses the read, else the database. */
+export function dailyUsageFault(store: Store): string {
+  const name = unreadableCallLog(store.project, store.archive);
+  if (name === undefined) return DAILY_USAGE_UNAVAILABLE;
+  return `The curator makes no call, because it cannot read ${NAMES.curationDir}/${name} in the archive store. ` +
+    'Delete that file. The curator then starts a new one.';
 }
 
 /** Count actual usage once. A used slot with no complete usage still costs a full pack. */
@@ -53,6 +61,7 @@ function readUsage(store: Store, tx: ReadTx, nowMs: number): ShellResult<DailyUs
   }
   let calls = 0;
   let tokens = 0;
+  let damagedToday = 0;
   const scanned = scanCalls(store.project, store.archive, ({ at, inputTokens, outputTokens }) => {
     const stamp = Date.parse(at);
     // New rows match exactly. Match each old row at most once, within the old worker run time.
@@ -61,11 +70,17 @@ function readUsage(store: Store, tx: ReadTx, nowMs: number): ShellResult<DailyUs
     if (!countsToday(nowMs, stamp) && (matched === undefined || !countsToday(nowMs, matched))) return;
     calls += 1;
     tokens += inputTokens === null || outputTokens === null ? FULL_PACK_TOKEN_ESTIMATE : inputTokens + outputTokens;
-  }, true);
+  }, {
+    // A good line of an earlier day shows that each damaged line before it is of an earlier day too.
+    good: at => { if (dayOf(Date.parse(at)) < dayOf(nowMs)) damagedToday = 0; },
+    // A file that was last changed on another day holds no line of today.
+    damaged: changedMs => { if (countsToday(nowMs, changedMs)) damagedToday += 1; },
+  });
   if (!scanned.ok) return scanned;
-  const missing = unmatched.filter(stamp => countsToday(nowMs, stamp)).length;
-  calls += missing;
-  tokens += missing * FULL_PACK_TOKEN_ESTIMATE;
+  // A damaged line and a used slot with no line can be the same call. Count the larger number, not the sum.
+  const lost = Math.max(unmatched.filter(stamp => countsToday(nowMs, stamp)).length, damagedToday);
+  calls += lost;
+  tokens += lost * FULL_PACK_TOKEN_ESTIMATE;
   const waiting = waited.value || calls >= MAX_SLOTS_PER_DAY || tokens >= DAILY_TOKEN_LIMIT;
   return ok(Object.freeze({
     calls, tokens, callLimit: MAX_SLOTS_PER_DAY, tokenLimit: DAILY_TOKEN_LIMIT, waiting, notice: waiting ? WAIT_NOTICE : null,

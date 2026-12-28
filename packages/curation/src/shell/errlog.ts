@@ -134,11 +134,14 @@ export interface CallSummary {
   /** Why the latest answer was refused, or how many notes it left out, in plain words. Null when neither happened. */
   readonly lastAnswer: string | null;
   readonly days: readonly CallDay[];
+  /** The lines of the two files that are no call and no commit. */
+  readonly damagedLogLines: number;
 }
 
-/** Read only complete, validated lines from the two bounded private files. */
+/** Read the validated lines from the two bounded private files, and count the damaged ones. */
 export function readCuratorCalls(p: ProjectRef, guard: FileGuard): Result<CallSummary> {
   const days = new Map<string, CallDay>();
+  let damagedLogLines = 0;
   const latest = scanCalls(p, guard, record => {
     const day = record.at.slice(0, 10);
     const total = days.get(day);
@@ -149,11 +152,12 @@ export function readCuratorCalls(p: ProjectRef, guard: FileGuard): Result<CallSu
       unknownInput: (total?.unknownInput ?? 0) + Number(record.inputTokens === null),
       unknownOutput: (total?.unknownOutput ?? 0) + Number(record.outputTokens === null),
     });
-  });
+  }, { damaged: () => { damagedLogLines += 1; } });
   if (!latest.ok) return latest;
   const last = latest.value;
   return ok({
     curator: last?.code ?? 'ok', lastAnswer: (last === undefined ? undefined : describeAnswer(last)) ?? null,
     days: [...days.keys()].sort().flatMap(day => days.get(day) ?? []),
+    damagedLogLines,
   });
 }

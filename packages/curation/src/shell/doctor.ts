@@ -9,7 +9,7 @@ import type { AnswerForm } from '../core/install.js';
 import { readCuratorCalls } from './errlog.js';
 import type { CallSummary } from './errlog.js';
 import type { ConflictReason } from '../core/promote.js';
-import { readDailyUsage } from './daily-budget.js';
+import { dailyUsageFault, readDailyUsage } from './daily-budget.js';
 import { STORE_DIR, STORE_FILE, withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline } from './db.js';
 import { MANUAL_DISABLE, checkDevflow } from './devflow-switch.js';
@@ -43,12 +43,14 @@ export type SwitchState = 'no-devflow' | 'decided' | 'ready' | 'refused' | 'unav
  * What doctor reports. Every field is a number, a flag, a fixed word, a contract error code or a version number, and
  * `lastAnswer` is made of fixed plain words only. `answerForm` says how this `claude` version gives its answer:
  * `structured` in a fixed JSON form, `text` as model text, or null when the version is not known. The report holds no
- * path, no item text, no answer text and no error message, so the cli can print it as JSON.
+ * path of the machine, no item text, no answer text and no error message, so the cli can print it as JSON.
+ * `dailyUsageFault` is fixed words that name the file in the store that gives no usage.
  */
 export interface DoctorReport extends CallSummary {
   readonly setup: Check | 'CURATION_STORE_MISSING' | 'CURATION_VERSION' | 'CURATION_LEDGER_UNREADABLE';
   readonly callLogCheck: Check;
   readonly dailyUsage: DailyUsage | null;
+  readonly dailyUsageFault: string | null;
   /** `NO_ANCHOR`: the project has no git anchor. Curation stays inactive there: install, the hooks and the worker do nothing. */
   readonly anchor: 'present' | 'NO_ANCHOR';
   readonly guards: Readonly<Record<'project' | 'curationFolder' | 'database' | 'journal' | 'claudeFolder', Check>>;
@@ -93,6 +95,7 @@ interface StoreFacts {
   readonly undoRows: number;
   readonly promotions: DoctorReport['promotions'];
   readonly dailyUsage: DailyUsage | null;
+  readonly dailyUsageFault: string | null;
 }
 
 type CountedTable = 'pending_purges' | 'parked_batches' | 'devflow_undo';
@@ -112,7 +115,7 @@ function readFacts(store: Store, p: ProjectRef, deps: DoctorDeps, deadline: Stor
     const { enabled, generation, revision, purgeDebt } = identity.value;
     const usage = readDailyUsage(store, tx, deps.now());
     return ok({ identity: { enabled, generation, revision }, forgetRows, purgeDebt, parkedBatches, undoRows,
-      dailyUsage: usage.ok ? usage.value : null });
+      dailyUsage: usage.ok ? usage.value : null, dailyUsageFault: usage.ok ? null : dailyUsageFault(store) });
   });
   if (!counted.ok) return counted;
   // A promotion check that fails does not hide the rest of the report.
@@ -187,9 +190,11 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
     setup: noAnchor ? 'ok' : setupOf(opened, executable, ledgerReadable),
     callLogCheck: checkOf(calls),
     dailyUsage: facts?.dailyUsage ?? null,
+    dailyUsageFault: facts?.dailyUsageFault ?? null,
     curator: calls.ok ? calls.value.curator : 'ok',
     lastAnswer: calls.ok ? calls.value.lastAnswer : null,
     days: calls.ok ? calls.value.days : [],
+    damagedLogLines: calls.ok ? calls.value.damagedLogLines : 0,
     anchor: noAnchor ? 'NO_ANCHOR' : 'present',
     guards: Object.freeze(guards),
     store: {

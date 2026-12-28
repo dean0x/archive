@@ -1,10 +1,11 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ErrorCode, FeedbackInput, SessionId } from '@internal/contract';
 import { describe, expect, it, vi } from 'vitest';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js';
+import { FULL_PACK_TOKEN_ESTIMATE as FULL } from '../src/core/daily-budget.js';
 import { INDEX_FILE } from '../src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
 import { parseItemId } from '../src/core/schema.js';
@@ -665,13 +666,6 @@ describe('daily curator allowance', () => {
     rig.seed(2, 3);
     expect(await rig.go()).toMatchObject({ reason: 'daily-limit' });
   });
-  it('does not count a damaged log as zero or fail the batch', async () => {
-    const rig = atEndOfDay();
-    writeFileSync(join(rig.project.curationDir, NAMES.curatorCallLog), '{broken\n', { mode: 0o600 });
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-usage-unavailable' });
-    expect(rig.requests).toHaveLength(0);
-    expect(failureOf(rig).count).toBe(0);
-  });
   it.each(['unknown usage', 'missing log line'])('charges a full pack for %s', async kind => {
     const rig = atEndOfDay();
     priorCall(rig, -3 * HOUR, 95_000);
@@ -714,6 +708,107 @@ describe('daily curator allowance', () => {
     });
     expect(report).toMatchObject({ ok: true, value: { dailyUsage: { calls: 1, tokens: 140_000, waiting: true } } });
   });
+
+  const logPath = (rig: Rig, suffix = ''): string => join(rig.project.curationDir, `${NAMES.curatorCallLog}${suffix}`);
+  /** Set the time of the last change of a log on the clock of the rig. */
+  const changedAt = (rig: Rig, atMs: number, suffix = ''): void => utimesSync(logPath(rig, suffix), atMs / 1_000, atMs / 1_000);
+  function writeLog(rig: Rig, content: string, changedMs = rig.time.now, suffix = ''): void {
+    writeFileSync(logPath(rig, suffix), content, { mode: 0o600 });
+    changedAt(rig, changedMs, suffix);
+  }
+  const logLine = (atMs: number, extra: Record<string, unknown> = {}): string =>
+    `${JSON.stringify({ at: new Date(atMs).toISOString(), code: 'ok', inputTokens: 100, outputTokens: 0, ...extra })}\n`;
+  const doctorOf = (rig: Rig) => doctor(rig.project.project, {
+    archive, stages: noStages, git, now: () => rig.time.now, busyMs: 500, env: () => ({}), version: () => ok('2.1.358'),
+  });
+  const statusOf = async (rig: Rig): Promise<string> =>
+    (await runCommand(['status'], { cwd: rig.project.root }, { command: { now: () => rig.time.now } })).stdout.join('\n');
+  const usedSlot = (rig: Rig, atMs: number, name: string): void => {
+    rig.raw(db => db.prepare(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'used')`).run(atMs, name.padEnd(24, 'x')));
+  };
+  async function runsNextDay(rig: Rig): Promise<void> {
+    rig.advance(DAY);
+    rig.seed(2, 3, 'A later rule');
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+  }
+
+  it.each<[string, (rig: Rig) => void, { calls: number; tokens: number }]>([
+    ['a cut last line of an old day', rig => {
+      const old = rig.time.now - DAY;
+      writeLog(rig, logLine(old - HOUR) + logLine(old).slice(0, -20), old);
+    }, { calls: 0, tokens: 0 }],
+    ['a bad line of today', rig => writeLog(rig, '{broken\n'), { calls: 1, tokens: FULL }],
+    ['a bad line in the rotated file', rig => {
+      writeLog(rig, '{broken\n', rig.time.now, '.1');
+      writeLog(rig, logLine(rig.time.now - HOUR));
+    }, { calls: 2, tokens: FULL + 100 }],
+    ['a line with an unknown key', rig => writeLog(rig, logLine(rig.time.now - HOUR, { turns: 2 })), { calls: 1, tokens: FULL }],
+  ])('goes on after %s, today and the next day', async (_, damage, today) => {
+    const rig = atEndOfDay();
+    damage(rig);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: today, damagedLogLines: 1, dailyUsageFault: null } });
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    changedAt(rig, rig.time.now);
+    await runsNextDay(rig);
+  });
+
+  it('waits one day when the damaged lines of today can fill the allowance', async () => {
+    const rig = atEndOfDay();
+    writeLog(rig, '{one\n{two\n{three\n');
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    await runsNextDay(rig);
+  });
+
+  it.each<[string, (rig: Rig) => void]>([
+    ['a later line of an earlier day in the same file', rig => writeLog(rig, `{broken\n${logLine(rig.time.now - DAY)}`)],
+    ['a line of an earlier day in the newer file', rig => {
+      writeLog(rig, '{broken\n', rig.time.now, '.1');
+      writeLog(rig, logLine(rig.time.now - DAY));
+    }],
+    ['a file that was last changed yesterday', rig => writeLog(rig, '{broken\n', rig.time.now - DAY)],
+    ['a file with a time of change far ahead', rig => writeLog(rig, '{broken\n', rig.time.now + 30 * DAY)],
+  ])('does not count a damaged line for today with %s', (_, damage) => {
+    const rig = atEndOfDay();
+    damage(rig);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 0, tokens: 0 }, damagedLogLines: 1 } });
+  });
+
+  it('counts a damaged line and a used slot with no line as one lost call', () => {
+    const rig = atEndOfDay();
+    writeLog(rig, '{broken\n');
+    usedSlot(rig, rig.time.now - HOUR, 'first');
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 1, tokens: FULL } } });
+    usedSlot(rig, rig.time.now - 2 * HOUR, 'second');
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 2, tokens: 2 * FULL } } });
+  });
+
+  it.each(['', '.1'])('names the call log that it cannot trust (suffix "%s") and goes on without it', async suffix => {
+    const rig = atEndOfDay();
+    writeLog(rig, logLine(rig.time.now - HOUR), rig.time.now, suffix);
+    chmodSync(logPath(rig, suffix), 0o644);
+    const fault = `The curator makes no call, because it cannot read curation/calls.log${suffix} in the archive store. ` +
+      'Delete that file. The curator then starts a new one.';
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-usage-unavailable' });
+    expect(rig.requests).toHaveLength(0);
+    expect(failureOf(rig).count).toBe(0);
+    expect(await statusOf(rig)).toContain(fault);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: {
+      callLogCheck: 'UNTRUSTED_FILE', dailyUsage: null, dailyUsageFault: fault,
+    } });
+    rmSync(logPath(rig, suffix));
+    rig.advance(31 * MINUTE);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+  });
+
+  it('shows the fault of the database in doctor when the log is not the cause', async () => {
+    const rig = atEndOfDay();
+    rig.raw(db => db.exec(`INSERT INTO config (key, value) VALUES ('curator_daily_wait_ms', 'x')`));
+    const fault = 'The curator makes no call, because it cannot read today’s usage from curation/curation.db ' +
+      'in the archive store. Try again later. If this text stays, report it as a fault of the archive.';
+    expect(await statusOf(rig)).toContain(fault);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: null, dailyUsageFault: fault } });
+  });
+
 });
 
 describe('TP-76 the claim rechecks the slot limits and unused slots are released', () => {
