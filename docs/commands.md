@@ -58,6 +58,6 @@ Run these commands in the project folder, or in a subfolder of it. The project m
 
 ## Upgrade notes
 
-- Version 0.1.x sees a managed archive as not active. Use 0.2.0 or later.
+- Curation library 0.1.0 cannot find new Git stores under `.git/archive-store/`. See the [tested archive versions](api.md#curation-api) for curation 0.2.0.
 - Versions 0.1.x put the store of a Git project in `.archive/` in the project folder. A Git project uses a store in `.archive/` only if the store matches its Git anchor and no common store exists. If the project uses the common store, `init` and `doctor` report a valid older store in `.archive/`. Its sessions stay on disk.
 - `uninstall` restores Claude Code memory settings only if an earlier install saved them.

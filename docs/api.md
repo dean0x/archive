@@ -26,15 +26,19 @@ For direct file access, check the logical path with `guardPath`. Use `storePath`
 
 ## Curation API
 
-Install the standalone library with `npm i @dean0x/curation`. Import its entry from `@dean0x/curation`. Version 0.1.0 has no TypeScript declarations.
+Install the standalone library with `npm i @dean0x/curation`. Import its entry from `@dean0x/curation`. The library has no TypeScript declarations.
+
+Curation 0.2.0 passed `status` and notes checks with archive 0.1.1 stand-alone projects. It also passed with archive 0.2.2 and 0.2.3 stand-alone and managed projects. Curation 0.1.0 cannot find the Git store that those newer versions create.
 
 The library entry does not read host arguments or start a worker on import. It loads no SQLite or store until a call needs one.
 
 These entry points check the project and get its reference internally:
 
 - `runCurationCommand(argv, { cwd })` runs one `curation <sub>` command in an active archive project. `argv` holds the subcommand and its arguments. The result has the exit code and the lines for stdout and stderr.
-- `runNotesCommand(argv, { cwd, env })` reads notes. `argv` holds the search words or `--full` and the ids. The result has the rendered text or a fixed error. The published version 0.1.0 does not have this function.
+- `runNotesCommand(argv, { cwd, env })` reads notes. `argv` holds the search words or `--full` and the ids. The result has the rendered text or an error. This function first appears in 0.2.0.
 - `runCurationWorker()` is the entry point for the detached worker. It reads the worker environment and prints nothing.
+
+If the reader finds an unsupported `project.json` form, `status` reports `UNSUPPORTED_PROJECT_RECORD`. The notes call returns the same error code and gives the advice to the optional `report` callback. The record does not identify its archive version.
 
 The hook handlers and lifecycle slots are for the archive CLI. The CLI has its own copy of curation and the archive code. It never loads the published library. The library does not export a function to make the project reference that these interfaces need.
 
