@@ -310,7 +310,7 @@ it('names the new files and the variable of the start reason', () => {
 
 const sideFile = {
   v: 1, agent: 'codex', way: 'reader', native_id: '0199a213-81c0-7800-8aa1-bbab2a035a53',
-  product_version: '0.180.0', reader: '1', tools: '1', copy_of: null,
+  product_version: '0.180.0', reader: '1', tools: '1', copy_of: null, parent: null,
   imported: [[1, 4]], prompts: [[5, 1, 'typed'], [7, 4, 'later']], estimated: [[2, 2]], replaced: [[9, 3]], undone: [[8, 9]],
   unknown: [{ type: 'event_msg/new_row', count: 2, first: 0, bytes: 120 }],
   dropped: { pictures: 1, encoded: 0, reasoning: 2, results_without_call: 0 }, notes: 'yes',
@@ -320,7 +320,7 @@ it('parses a side file of a reader and of archive add', () => {
   expect(contract.parseSideFile(sideFile)).toEqual(contract.ok(sideFile));
   const added = {
     ...sideFile, agent: 'my-agent', way: 'add', native_id: `h:${hex32}`, product_version: null, reader: null, tools: null,
-    copy_of: sid, imported: [], prompts: [[1, 1, 'claimed'], [2, 1, 'first'], [3, 1, 'no']], estimated: [], replaced: [],
+    copy_of: sid, parent: sid, imported: [], prompts: [[1, 1, 'claimed'], [2, 1, 'first'], [3, 1, 'no']], estimated: [], replaced: [],
     undone: [], unknown: [{ type: `h:${hex32}`, count: 1, first: 3, bytes: 0 }], notes: 'skip',
   };
   expect(contract.parseSideFile(added)).toEqual(contract.ok(added));
@@ -344,7 +344,7 @@ it('refuses a side file of another version, with a missing field or with damaged
 });
 
 it.each([
-  ['agent', 'Codex'], ['agent', ''], ['way', 'hook'], ['notes', 'no'], ['copy_of', 'run-42'],
+  ['agent', 'Codex'], ['agent', ''], ['way', 'hook'], ['notes', 'no'], ['copy_of', 'run-42'], ['parent', 'run-42'],
   ['native_id', ''], ['native_id', 'two words'], ['native_id', 'a\nb'], ['native_id', '../up'], ['native_id', 'a'.repeat(201)],
   ['native_id', `h:${'b'.repeat(31)}`],
   ['product_version', ''], ['product_version', 'a\u0007'], ['product_version', '1'.repeat(41)], ['reader', 1],

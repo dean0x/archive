@@ -17,7 +17,7 @@ import { pathsForHeader } from './paths.js';
 import type { SessionPaths } from './paths.js';
 import { coveredSeq, readSource, sourceDigest, writeSource } from './sources.js';
 import { publishCapture, raiseRecordGeneration, readStateOrNew, writeState } from './state.js';
-import { readTombstones } from './tombstones.js';
+import { appendTombstone, readTombstones } from './tombstones.js';
 
 export const LOCK_WAIT_MS = 2_000;
 export const MAX_BATCH_EVENTS = 1_000;
@@ -376,4 +376,25 @@ export function writeBatch(
   if (!id.ok) return id;
   if (batch.events.length > MAX_BATCH_EVENTS) return err('INPUT_TOO_LARGE');
   return withLock(p, options.waitMs ?? LOCK_WAIT_MS, CAPTURE_HOLD_MS, deadline => capture(p, batch, deadline, options, consent), lockOptions(options));
+}
+
+/**
+ * Refuse a session for good, under the main lock: a tombstone with the reason `forget`. A session with stored events
+ * keeps its record and gets none, because the next start would delete its files.
+ */
+export function refuseSession(
+  p: ProjectRef, sessionId: SessionId, deletedAt: string, options: CaptureOptions = {},
+): Result<void> {
+  return withLock(p, options.waitMs ?? LOCK_WAIT_MS, CAPTURE_HOLD_MS, () => {
+    const tombstones = readTombstones(p);
+    if (!tombstones.ok) return tombstones;
+    if (tombstones.value.some(tombstone => tombstone.session_id === sessionId)) return ok(undefined);
+    const header = findHeader(p, sessionId);
+    if (!header.ok && header.error.code !== 'NOT_FOUND') return header;
+    if (header.ok && header.value.event_count > 0) return ok(undefined);
+    const raised = raiseRecordGeneration(p);
+    if (!raised.ok) return raised;
+    const added = appendTombstone(p, { sessionId, reason: 'forget', deletedAt });
+    return added.ok ? ok(undefined) : added;
+  }, lockOptions(options));
 }

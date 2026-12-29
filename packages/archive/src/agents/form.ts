@@ -23,6 +23,8 @@ export interface FormSession {
   readonly productVersion: string | null;
   readonly gitBranch: string | null;
   readonly copyOf: { readonly agent: AgentKey; readonly nativeId: string } | null;
+  /** The native id of the session of the same agent that started this one as a subagent. */
+  readonly parent: string | null;
 }
 
 /** A row that another row names: by its native id, or by its position in the read, from 0. */

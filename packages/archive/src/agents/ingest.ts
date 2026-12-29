@@ -29,7 +29,7 @@ import { coveredSeq, readSource, sourceDigest, storedSourceKeys } from '../store
 import type { StoredKeys } from '../store/sources.js';
 import { readState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
-import { MAX_BATCH_EVENTS, writeBatch } from '../store/writer.js';
+import { MAX_BATCH_EVENTS, refuseSession, writeBatch } from '../store/writer.js';
 import type { CaptureBatch, CaptureOptions, NewEvent, SessionMeta } from '../store/writer.js';
 import { holdsForgotten } from './copies.js';
 import type { FormChunk, FormRead, FormRow, FormSource } from './form.js';
@@ -114,6 +114,8 @@ interface Context {
   readonly key: Buffer;
   readonly startedAt: string;
   readonly copyOf: SessionId | null;
+  /** The session that started this one as a subagent. */
+  readonly parent: SessionId | null;
   /** True if the original holds the imported rows, or was forgotten: the copy does not store them. */
   skipImported: boolean;
   readonly maxKeys: number;
@@ -699,7 +701,7 @@ function sideBatch(context: Context, run: Run, read: 'resume' | 'part' | 'last')
   const facts = {
     knownSeq, agent: session.agent, way: session.way, native_id: run.nativeId ?? storedId(context, session.nativeId),
     product_version: session.productVersion, reader: readerIsLate(context, run) ? storedReader(stored) : source.reader,
-    tools, copy_of: context.copyOf,
+    tools, copy_of: context.copyOf, parent: context.parent,
     notes: stored.side.state === 'known' ? stored.side.side.notes : options.notes ?? 'yes',
     imported: pending.imported.map(listed), estimated: pending.estimated.map(listed),
     prompts: pending.prompts.map(([first, pieces, mark]) => [listed(first), pieces, mark] as const),
@@ -766,15 +768,23 @@ async function flush(context: Context, run: Run, read: 'resume' | 'part' | 'last
     sessionId, meta: run.meta, events: pending.events, source: source.value, sourceBase: run.sourceBase, side,
     redaction: { rules: RULESET_ID, version: RULESET_VERSION }, headEnd: null, endedAt: null,
   };
-  // A forget can end after the hold test. The first write of a session asks again, under the lock of the write.
-  const check: { held?: Result<boolean> } = {};
+  // A forget can end after the tests at the start. Each write asks again for the parent, and the first write of a
+  // session also for the hold, under the lock of the write.
+  const check: { below?: Result<boolean>; held?: Result<boolean> } = {};
   const allowed = (): boolean => {
     if (options.consent?.() === false) return false;
+    check.below = isBelowForgotten(context);
+    if (!check.below.ok || check.below.value) return false;
+    if (run.knownSeq > 0) return true;
     check.held = isHeld(context, run.tested ?? run.heads);
     return check.held.ok && !check.held.value;
   };
-  const written = writeBatch(p, batch, options, run.knownSeq === 0 ? allowed : options.consent);
+  const written = writeBatch(p, batch, options, allowed);
   if (!written.ok) return written;
+  if (check.below !== undefined) {
+    if (!check.below.ok) return check.below;
+    if (check.below.value) return refuse(context);
+  }
   if (check.held !== undefined) {
     if (!check.held.ok) return check.held;
     if (check.held.value) return ok('held');
@@ -968,13 +978,40 @@ function contextOf(p: ProjectRef, source: FormSource, options: IngestOptions): R
   if (startedAt === undefined) return err('BAD_INPUT');
   const state = readState(p);
   if (!state.ok) return state;
-  const { copyOf } = session;
+  const { copyOf, parent } = session;
   const original = copyOf === null ? undefined : sessionIdFor('reader', copyOf.agent, copyOf.nativeId);
+  const starter = parent === null ? undefined : sessionIdFor(session.way, session.agent, parent);
   return ok({
     p, source, options, sessionId: sessionId.value, key: Buffer.from(state.value.hmac_key, 'hex'), startedAt,
     copyOf: original?.ok === true && original.value !== sessionId.value ? original.value : null,
+    parent: starter?.ok === true && starter.value !== sessionId.value ? starter.value : null,
     skipImported: false, maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(), clean: new Map(),
   });
+}
+
+const wasForgotten = (tombstones: readonly Tombstone[], id: SessionId): boolean =>
+  tombstones.some(tombstone => tombstone.session_id === id && tombstone.reason === 'forget');
+
+function isNotLetIn(context: Context): Result<boolean> {
+  const held = readHeld(context.p);
+  return held.ok ? ok(!held.value.letIn.has(context.sessionId)) : held;
+}
+
+/** True if the parent of this session was forgotten and the session is not let in. */
+function isBelowForgotten(context: Context): Result<boolean> {
+  const { p, parent } = context;
+  if (parent === null) return ok(false);
+  const tombstones = readTombstones(p);
+  if (!tombstones.ok) return tombstones;
+  return wasForgotten(tombstones.value, parent) ? isNotLetIn(context) : ok(false);
+}
+
+/** The session does not come into the store. Its own tombstone refuses the sessions below it too. */
+function refuse(context: Context): Result<Stop> {
+  const { p, sessionId, options } = context;
+  if (options.consent?.() === false) return ok('refused');
+  const written = refuseSession(p, sessionId, new Date().toISOString(), options);
+  return written.ok ? ok('tombstoned') : written;
 }
 
 /**
@@ -984,10 +1021,7 @@ function contextOf(p: ProjectRef, source: FormSource, options: IngestOptions): R
 function originalHasThem(context: Context, tombstones: readonly Tombstone[]): Result<boolean> {
   const { p, copyOf, source } = context;
   if (copyOf === null || source.session.way === 'add') return ok(false);
-  if (tombstones.some(tombstone => tombstone.session_id === copyOf && tombstone.reason === 'forget')) {
-    const held = readHeld(p);
-    return held.ok ? ok(!held.value.letIn.has(context.sessionId)) : held;
-  }
+  if (wasForgotten(tombstones, copyOf)) return isNotLetIn(context);
   const header = findHeader(p, copyOf);
   if (header.ok) return ok(true);
   return header.error.code === 'NOT_FOUND' ? ok(false) : header;
@@ -1008,6 +1042,12 @@ export async function ingestSession(p: ProjectRef, source: FormSource, options: 
   const tombstones = readTombstones(p);
   if (!tombstones.ok) return tombstones;
   if (tombstones.value.some(tombstone => tombstone.session_id === context.sessionId)) return result('tombstoned');
+  const below = isBelowForgotten(context);
+  if (!below.ok) return below;
+  if (below.value) {
+    const stop = refuse(context);
+    return stop.ok ? result(stop.value) : stop;
+  }
   const skip = originalHasThem(context, tombstones.value);
   if (!skip.ok) return skip;
   context.skipImported = skip.value;

@@ -94,7 +94,7 @@ const undone = (from: Extract<FormRow, { type: 'undone' }>['from']): FormRow =>
 
 const session = (over: Partial<FormSession> = {}): FormSession => ({
   agent: CODEX, way: 'reader', nativeId: NATIVE, folder: p.root, startedAt: { at: AT, exact: true },
-  productVersion: '0.180.0', gitBranch: 'main', copyOf: null, ...over,
+  productVersion: '0.180.0', gitBranch: 'main', copyOf: null, parent: null, ...over,
 });
 
 const spec = (rows: readonly FormRow[], over: Partial<FormSpec> = {}): FormSpec =>
@@ -292,7 +292,7 @@ describe('new rows and equal rows', () => {
       onOpen: () => { opened += 1; },
       onNext: () => {
         const side = { knownSeq: events().length, agent: 'codex', way: 'reader' as const, native_id: NATIVE,
-          product_version: null, reader: '1', tools: '1', copy_of: null, notes: 'yes' as const, imported: [], estimated: [],
+          product_version: null, reader: '1', tools: '1', copy_of: null, parent: null, notes: 'yes' as const, imported: [], estimated: [],
           prompts: [], unknown: [], dropped: { pictures: 0, encoded: 0, reasoning: 0, results_without_call: 0 },
           read: 'part' as const };
         other += 1;

@@ -49,7 +49,7 @@ export interface SideMarks {
  */
 export type SideBatch = Pick<
   SideFile,
-  'agent' | 'way' | 'native_id' | 'product_version' | 'reader' | 'tools' | 'copy_of' | 'notes' | 'unknown' | 'dropped'
+  'agent' | 'way' | 'native_id' | 'product_version' | 'reader' | 'tools' | 'copy_of' | 'parent' | 'notes' | 'unknown' | 'dropped'
 > & SideRead & {
   /** The last seq that the key set of the reader knows. A newer line in the store refuses the batch. */
   readonly knownSeq: number;
@@ -266,6 +266,7 @@ export function nextSideFile(
     product_version: storedVersion(batch.product_version) ?? kept?.product_version ?? null,
     ...versions,
     copy_of: batch.copy_of ?? kept?.copy_of ?? null,
+    parent: batch.parent ?? kept?.parent ?? null,
     imported: joined(kept?.imported ?? [], batch.imported.map(seqOfListed), SIDE_LIST_MAX.imported),
     prompts: [...prompts.values()].sort((a, b) => a[0] - b[0]).slice(0, SIDE_LIST_MAX.prompts),
     estimated: joined(kept?.estimated ?? [], batch.estimated.map(seqOfListed), SIDE_LIST_MAX.estimated),

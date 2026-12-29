@@ -60,6 +60,8 @@ export interface CodexThread {
   readonly productVersion: string | null;
   readonly gitBranch: string | null;
   readonly forkedFrom: string | null;
+  /** The id of the thread that started this one as a subagent. */
+  readonly parentId: string | null;
   readonly paginated: boolean;
   /** True for `codex exec` and for a subagent: no prompt of such a session is from a person. */
   readonly headless: boolean;
@@ -93,11 +95,14 @@ function threadOf(line: Fields | undefined): CodexThread | undefined {
   const source = meta['source'];
   const base = fieldsOf(meta['history_base']);
   const end = base?.['thread_id'] === nativeId ? base['end_ordinal_exclusive'] : undefined;
+  const spawn = fieldsOf(fieldsOf(fieldsOf(source)?.['subagent'])?.['thread_spawn']);
+  const parentId = textOf(meta['parent_thread_id']) ?? textOf(spawn?.['parent_thread_id']);
   return {
     nativeId, cwd, startedAt,
     productVersion: version !== undefined && VERSION.test(version) ? version : null,
     gitBranch: textOf(fieldsOf(meta['git'])?.['branch']) ?? null,
     forkedFrom: textOf(meta['forked_from_id']) ?? null,
+    parentId: parentId !== undefined && parentId.length <= MAX_ID_CHARS ? parentId : null,
     paginated: meta['history_mode'] === 'paginated',
     headless: source === 'exec' || textOf(meta['parent_thread_id']) !== undefined || fieldsOf(source)?.['subagent'] !== undefined,
     revertsFrom: typeof end === 'number' && Number.isSafeInteger(end) && end >= 0 ? end : null,
@@ -487,11 +492,12 @@ export function codexSource(options: CodexOptions): Result<FormSource> {
   const agent: Result<AgentKey> = parseAgentKey('codex');
   if (!agent.ok) return agent;
   const [{ thread }] = files.value as [ThreadFile, ...ThreadFile[]];
-  const { nativeId, cwd, startedAt, productVersion, gitBranch, forkedFrom } = thread;
+  const { nativeId, cwd, startedAt, productVersion, gitBranch, forkedFrom, parentId } = thread;
   const session: FormSession = {
     agent: agent.value, way: 'reader', nativeId, folder: cwd, startedAt: { at: startedAt, exact: true }, productVersion,
     gitBranch,
     copyOf: forkedFrom !== null && isStoredNativeId(forkedFrom) ? { agent: agent.value, nativeId: forkedFrom } : null,
+    parent: parentId,
   };
   return ok({ session, reader: CODEX_READER, open: offsets => openThread(files.value, options, offsets) });
 }

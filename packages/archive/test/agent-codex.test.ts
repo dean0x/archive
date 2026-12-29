@@ -288,8 +288,20 @@ describe('the session of a thread', () => {
 
     expect(source([path]).session).toMatchObject({
       agent: 'codex', way: 'reader', nativeId: THREAD, folder: p.root, productVersion: '0.180.0', gitBranch: 'main',
-      startedAt: { at: AT, exact: true }, copyOf: null,
+      startedAt: { at: AT, exact: true }, copyOf: null, parent: PARENT,
     });
+  });
+
+  const spawned = { subagent: { thread_spawn: { parent_thread_id: PARENT, depth: 1 } } };
+
+  it.each([
+    ['its first row', { parent_thread_id: PARENT }, PARENT],
+    ['its source, with no field of its own', { source: spawned }, PARENT],
+    ['its first row before its source', { parent_thread_id: OLD_TURN, source: spawned }, OLD_TURN],
+    ['no row, for a thread that no other one started', { source: 'cli' }, null],
+    ['no row, for a parent id that is no text', { parent_thread_id: 7 }, null],
+  ])('gives the parent of a subagent from %s', (_name, over, parent) => {
+    expect(source([write(MAIN, [meta(over)])]).session.parent).toBe(parent);
   });
 
   it('gives the facts of its first row, so that the caller can test the folder before it reads more', () => {

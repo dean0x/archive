@@ -174,6 +174,8 @@ export interface SideFile {
   readonly reader: string | null;
   readonly tools: string | null;
   readonly copy_of: SessionId | null;
+  /** The session of the same agent that started this one as a subagent. */
+  readonly parent: SessionId | null;
   readonly imported: readonly SeqRange[];
   readonly prompts: readonly PromptEntry[];
   readonly estimated: readonly SeqRange[];

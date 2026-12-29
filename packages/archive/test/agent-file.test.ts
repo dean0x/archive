@@ -76,7 +76,7 @@ type Facts = Partial<SideBatch>;
 function side(count: number, knownSeq: number, over: Facts = {}): SideBatch {
   return {
     knownSeq, agent: 'codex', way: 'reader', native_id: 'rollout-0001', product_version: '1.2.3', reader: '1', tools: '1',
-    copy_of: null, notes: 'yes', imported: [], estimated: [], unknown: [], dropped: ZERO,
+    copy_of: null, parent: null, notes: 'yes', imported: [], estimated: [], unknown: [], dropped: ZERO,
     prompts: Array.from({ length: count }, (_, i) => [i, 1, 'typed'] as const),
     read: 'resume',
     ...over,
@@ -111,7 +111,7 @@ describe('a batch with a side file', () => {
     expect(statSync(fileOf(paths().side)).mode & 0o777).toBe(0o600);
     expect(known()).toEqual({
       v: 1, agent: 'codex', way: 'reader', native_id: 'rollout-0001', product_version: '1.2.3', reader: '1', tools: '1',
-      copy_of: null, imported: [[1, 2]], prompts: [[3, 1, 'typed']], estimated: [[3, 3]], replaced: [], undone: [],
+      copy_of: null, parent: null, imported: [[1, 2]], prompts: [[3, 1, 'typed']], estimated: [[3, 3]], replaced: [], undone: [],
       unknown: [], dropped: ZERO, notes: 'yes',
     });
   });

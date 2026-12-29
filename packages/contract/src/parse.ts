@@ -419,6 +419,7 @@ const versionText = nullable(lineText(40));
 export const parseSideFile = parseWith(shape<SideFile>({
   v: oneOf(1), agent: agentName, way: oneOf(...AGENT_WAYS), native_id: fromGuard(isStoredNativeId),
   product_version: versionText, reader: versionText, tools: versionText, copy_of: nullable(sessionId),
+  parent: nullable(sessionId),
   imported: list(seqRange, SIDE_LIST_MAX.imported),
   prompts: list(promptEntry, SIDE_LIST_MAX.prompts),
   estimated: list(seqRange, SIDE_LIST_MAX.estimated),

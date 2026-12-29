@@ -62,18 +62,20 @@ export interface AgentSpec {
   readonly rows: readonly FormRow[];
   readonly way?: FormSession['way'];
   readonly copyOf?: { readonly agent: string; readonly nativeId: string };
+  /** The native id of the session that started this one as a subagent. */
+  readonly parent?: string;
   readonly startedAt?: string;
   /** The most rows of one chunk. */
   readonly chunk?: number;
 }
 
 export function agentSource(folder: string, spec: AgentSpec): ReturnType<typeof formSource> {
-  const { agent, nativeId, rows, way = 'reader', copyOf, startedAt = AGENT_TIME, chunk } = spec;
+  const { agent, nativeId, rows, way = 'reader', copyOf, parent = null, startedAt = AGENT_TIME, chunk } = spec;
   return formSource({
     session: {
       agent: way === 'add' ? unwrap(parseAddedAgent(agent)) : unwrap(parseAgentKey(agent)), way, nativeId, folder,
       startedAt: { at: startedAt, exact: true },
-      productVersion: null, gitBranch: null,
+      productVersion: null, gitBranch: null, parent,
       copyOf: copyOf === undefined ? null : { agent: unwrap(parseAgentKey(copyOf.agent)), nativeId: copyOf.nativeId },
     },
     reader: way === 'add' ? null : '1', files: { main: rows }, ...(chunk === undefined ? {} : { chunk }),
