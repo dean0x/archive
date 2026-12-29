@@ -16,6 +16,7 @@ import { checkWriterFiles } from '../guards.js';
 import { replaceIndex } from '../index/generation.js';
 import { createIndexer } from '../index/writer.js';
 import { homeOf, setUpEntries } from '../install/agent-entries.js';
+import { isInstalled } from '../install/install.js';
 import { listProject, unlistProject } from '../install/machine-file.js';
 import { withLock } from '../lock.js';
 import { parseSession } from '../parser/session.js';
@@ -783,8 +784,9 @@ function mayTryEntries(context: Context): boolean {
 function reachOtherAgents(context: Context, home: string, table: AgentTable): void {
   const { p, options, env, reason } = context;
   const rights = startRights(reason);
-  // Each such worker makes sure of the row, so a stop between the two writes is repaired.
-  if (rights.writesDecision && readDecision(p).state === 'valid') {
+  // Each such worker makes sure of the row, so a stop between the two writes is repaired. A command can start a worker
+  // after `uninstall`, and that one must not bring the project back.
+  if (rights.writesDecision && isInstalled(p) && readDecision(p).state === 'valid') {
     const listed = listProject(p, home);
     if (!listed.ok) logCode(p, listed.error.code);
   }

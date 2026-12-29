@@ -152,6 +152,12 @@ export function ownedHooks(p: ProjectRef, source: HookCommandSource): Result<rea
   return ok(owned);
 }
 
+/** Is the tool installed in this project? `init` writes the record and `uninstall` removes it, also when the store stays. */
+export function isInstalled(p: ProjectRef): boolean {
+  const record = readRecord(p);
+  return record.ok && record.value !== undefined;
+}
+
 /** Restore the native memory values of an older install, then remove the install record. */
 export function uninstall(p: ProjectRef): Result<void> {
   const active = recheckProject(p);

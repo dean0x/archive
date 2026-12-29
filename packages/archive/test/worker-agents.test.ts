@@ -45,6 +45,7 @@ import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import * as pidModule from '../src/capture/pid.js';
 import * as entriesModule from '../src/install/agent-entries.js';
+import { install, uninstall } from '../src/install/install.js';
 import { listProject, readMachineFile } from '../src/install/machine-file.js';
 import * as textModule from '../src/install/text-insert.js';
 
@@ -680,6 +681,7 @@ describe('the machine list and the entries of other agents', () => {
   beforeEach(() => {
     fakes = installFakeAgents(['codex']);
     kimiHome = join(homedir(), '.kimi-code');
+    unwrap(install(p));
     tool = join(realpathSync(homedir()), 'tool-entry.js');
     writeFileSync(tool, '');
   });
@@ -755,6 +757,15 @@ describe('the machine list and the entries of other agents', () => {
 
     expect(machine().projects).toEqual([]);
     expect([machine().entries, fakes.calls()]).toEqual([[], []]);
+  });
+
+  it.each(['hook', 'command'])('does not list a project again after its uninstall, for the reason %s', async reason => {
+    init();
+    unwrap(uninstall(p));
+
+    unwrap(await work(reason));
+
+    expect([existsSync(machineFolder()), fakes.calls(), existsSync(settings())]).toEqual([false, [], false]);
   });
 
   it('gives a copy of a listed project no entry', async () => {
