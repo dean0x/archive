@@ -737,6 +737,24 @@ describe('unknown rows and new reader versions', () => {
     expect(offsets()?.unknown_entries).toBe(1);
   });
 
+  it('goes on from the offsets when the side file is of a later version, and leaves the file', async () => {
+    await ingest(spec([prompt('a')]));
+    const file = storePath(p, paths().side);
+    writeFileSync(file, `${JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')) as object, v: 2 })}\n`);
+    const before = readFileSync(file, 'utf8');
+    const starts: Array<number | undefined> = [];
+    const onOpen: FormHooks['onOpen'] = given => starts.push(given?.files.main?.offset);
+    const newer = spec([prompt('a'), prompt('b')], { reader: '2' });
+
+    const first = await ingest(newer, {}, { onOpen });
+    const second = await ingest(newer, {}, { onOpen });
+
+    expect(starts).toEqual([1, 2]);
+    expect([first, second].map(result => [result.fromStart, result.added])).toEqual([[false, 1], [false, 0]]);
+    expect(texts()).toEqual(['a', 'b']);
+    expect(readFileSync(file, 'utf8') === before).toBe(true);
+  });
+
   it('stores it with a newer reader, also after a stop between two batches of the full read', async () => {
     await ingest(spec(old));
     const newer = spec(now, { reader: '2', chunk: 1 });
