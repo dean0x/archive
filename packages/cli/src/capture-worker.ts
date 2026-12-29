@@ -5,5 +5,7 @@ import { runCaptureWorker } from '@internal/archive';
  * environment. The result is for the caller of the function: the process never prints, and its exit code is zero.
  */
 export async function runCaptureWorkerCommand(): Promise<void> {
-  await runCaptureWorker(process.env);
+  // The path of this bin, so that a worker with more to do can start the next one.
+  const entry = process.argv[1];
+  await runCaptureWorker(process.env, entry === undefined ? {} : { entry });
 }

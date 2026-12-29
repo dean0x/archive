@@ -48,6 +48,7 @@ export interface SpawnWorkerOptions {
   readonly reason: StartReason;
   readonly execPath?: string;
   readonly spawn?: SpawnFunction;
+  readonly table?: AgentTable;
   /** Folders to try as the working directory, in order. The first one outside the project folder wins. */
   readonly outside?: readonly string[];
 }
@@ -106,7 +107,7 @@ export function spawnWorker(p: ProjectRef, options: SpawnWorkerOptions): Result<
     const child = run(
       options.execPath ?? process.execPath,
       ['--disable-warning=ExperimentalWarning', entry, NAMES.captureWorkerCommand],
-      { shell: false, detached: true, stdio: 'ignore', cwd, env: workerEnv(options.env, p.root, options.reason) },
+      { shell: false, detached: true, stdio: 'ignore', cwd, env: workerEnv(options.env, p.root, options.reason, options.table) },
     );
     // A start that fails later must not raise an unhandled error in the hook parent.
     child.on('error', () => undefined);

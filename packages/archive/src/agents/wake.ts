@@ -13,7 +13,7 @@ import { readPublished } from '../store/state.js';
 
 /** A full scan runs at most one time in this interval. */
 export const SCAN_INTERVAL_MS = 60_000;
-export const SEARCH_WAIT_MS = 500;
+const SEARCH_WAIT_MS = 500;
 const SEARCH_POLL_MS = 25;
 const SEARCH_POLLS = SEARCH_WAIT_MS / SEARCH_POLL_MS;
 

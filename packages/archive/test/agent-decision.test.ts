@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DECISION_LIST_MAX, NAMES, SOURCE_KEYS } from '@internal/contract';
+import { DECISION_LIST_MAX, NAMES, SOURCE_KEYS, ok } from '@internal/contract';
 import type { AgentDecision, DecisionFile, ProjectRef, Result } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PROJECT_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -9,6 +9,7 @@ import type { SessionStart } from '../src/agents/decision.js';
 import { AGENT_TABLE, activeVariables, sessionPlaces } from '../src/agents/table.js';
 import type { AgentRow } from '../src/agents/table.js';
 import { archivePath } from '../src/guards.js';
+import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
 
 let p: ProjectRef;
@@ -272,6 +273,15 @@ describe('the decision writers', () => {
     const after = statSync(file).ino;
     expect(coverAllAgents(p, { table: TWO, clock })).toEqual({ ok: true, value: 'unchanged' });
     expect(statSync(file).ino).toBe(after);
+  });
+
+  it('does not wait for the main lock when the file names each active agent', () => {
+    unwrap(firstWorker());
+
+    // A second hold of the lock would give LOCK_BUSY.
+    const inside = unwrap(withLock(p, 100, 5_000, () => ok(firstWorker())));
+
+    expect(inside).toEqual({ ok: true, value: 'unchanged' });
   });
 
   it.each(['server', 'tool'] as const)('writes no file for a worker that a %s started', reason => {

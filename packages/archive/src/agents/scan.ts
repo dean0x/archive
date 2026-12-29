@@ -69,6 +69,10 @@ export interface ScanOptions extends CaptureOptions {
   readonly worktrees?: (root: string) => Result<readonly string[]>;
   /** The wall clock, in milliseconds since the epoch. */
   readonly now?: () => number;
+  /** Read only the known sessions whose files changed. No new session is checked, and the stamp stays. */
+  readonly knownOnly?: boolean;
+  /** Asked between two sessions. True ends the round early, and `more` is true. */
+  readonly interrupted?: () => boolean;
 }
 
 export interface AgentCounts {
@@ -93,6 +97,8 @@ export interface ScanReport {
   readonly more: boolean;
   /** The end of the last full pass. */
   readonly stamp: string | null;
+  /** True if this round kept a new fact about a session. With none, a next round would do the same. */
+  readonly progress: boolean;
   /** Each limit that was reached. */
   readonly limits: readonly ScanLimit[];
 }
@@ -138,7 +144,7 @@ interface Round {
 type Origin = 'stored' | 'unknown' | SessionHead;
 
 const nothing = (outcome: ScanReport['outcome']): Result<ScanReport> =>
-  ok({ outcome, agents: {}, added: 0, more: false, stamp: null, limits: [] });
+  ok({ outcome, agents: {}, added: 0, more: false, stamp: null, progress: false, limits: [] });
 
 function set(round: Round, key: string, entry: CacheEntry): void {
   round.entries.set(key, entry);
@@ -150,8 +156,16 @@ function log(round: Round, code: ErrorCode, entry?: Ours): void {
   logError(round.p, entry === undefined ? { code } : { code, sessionId: entry.id });
 }
 
+type AgentChoice = Pick<ScanOptions, 'env' | 'table' | 'readers'>;
+
+/** True if a scan could read a session: a stand-alone project with a decision that covers an agent to read. */
+export function canScan(p: ProjectRef, options: AgentChoice): boolean {
+  const decision = readDecision(p);
+  return decision.state === 'valid' && readableAgents(options, decision.decision).length > 0;
+}
+
 /** The active agents that the decision file names and does not turn off, with a reader and a known place. */
-function readableAgents(options: ScanOptions, decision: DecisionFile): readonly Agent[] {
+function readableAgents(options: AgentChoice, decision: DecisionFile): readonly Agent[] {
   const table = options.table ?? AGENT_TABLE;
   return (options.readers ?? AGENT_READERS).flatMap(reader => {
     const row = table.find(found => found.key === reader.agent);
@@ -533,10 +547,13 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   if (list(round, agents, limits.list)) reached.add('listing');
   if (work.value.limited) reached.add('folders');
 
+  const knownOnly = options.knownOnly === true;
+  // A round that keeps nothing yet goes on, so each round has progress.
+  const stopped = (): boolean => round.changed.size > 0 && options.interrupted?.() === true;
   let checks = 0;
   for (const found of round.listed.values()) {
-    if (!needsCheck(round, found)) continue;
-    if (checks >= limits.checks) {
+    if (knownOnly || !needsCheck(round, found)) continue;
+    if (checks >= limits.checks || stopped()) {
       reached.add('checks');
       break;
     }
@@ -549,8 +566,11 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     const entry = round.entries.get(found.key);
     return entry?.kind === 'ours' ? [{ found, entry }] : [];
   });
+  const changedSinceRead = (entry: Ours, sig: string): boolean => entry.sig !== '' && entry.sig !== sig;
+  const wanted = mine.filter(({ found, entry }) =>
+    (!knownOnly || changedSinceRead(entry, found.sig)) && needsRead(round, entry, found.sig, letIn));
   // With a session that is not checked yet, the order and the notes are not known, so the round reads none.
-  const queue = reached.has('checks') ? [] : inOrder(mine.filter(({ found, entry }) => needsRead(round, entry, found.sig, letIn)));
+  const queue = reached.has('checks') ? [] : inOrder(wanted);
   const notes = withNotes(agents, mine);
   const blocked = new Set<string>();
   const isHeld = (key: string): boolean => {
@@ -572,7 +592,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
       continue;
     }
     const size = found.session.files.reduce((sum, file) => sum + file.size, 0);
-    if (files > 0 && (files >= limits.files || bytes + size > limits.bytes)) {
+    if (files > 0 && (files >= limits.files || bytes + size > limits.bytes || stopped())) {
       reached.add('round');
       break;
     }
@@ -587,8 +607,9 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
 
   if (!current()) return err('NOT_ACTIVE');
   const more = reached.has('checks') || reached.has('round');
-  const stamp = more ? null : new Date(now()).toISOString();
-  const written = writeCache(p, {
+  const stamp = more || knownOnly ? null : new Date(now()).toISOString();
+  // A look that read nothing has nothing to keep.
+  const written = knownOnly && round.changed.size === 0 ? ok({ limited: false }) : writeCache(p, {
     sessions: round.changed, folders: round.folders, stamp, listed: new Set(round.listed.keys()),
   }, options);
   if (!written.ok) return written;
@@ -598,5 +619,6 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   return ok({
     outcome: 'ran', agents: Object.fromEntries(totals.map(one => [one.agent.reader.agent, one.counts])),
     added, more, stamp: stamp ?? cache.value.stamp, limits: [...reached],
+    progress: round.changed.size > 0 && !reached.has('cache'),
   });
 }

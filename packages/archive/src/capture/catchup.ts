@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { NAMES, err, ok, parseSessionId, parseSubagentFileName } from '@internal/contract';
 import type { ProjectRef, Result, SessionId } from '@internal/contract';
+import { isOtherAgent } from '../agents/copies.js';
 import { sourceDiffers } from '../parser/source-reader.js';
 import type { SessionSource } from '../parser/session.js';
 import { listSessionFiles } from '../store/headers.js';
@@ -20,7 +21,10 @@ export interface KnownSession {
   readonly paths: SessionPaths;
 }
 
-/** Every session that has a header, in id order. The header is the first file that a capture writes. */
+/**
+ * Every session of Claude Code that has a header, in id order. The header is the first file that a capture writes.
+ * A session of another agent has no source of Claude Code, so it takes no place in a run.
+ */
 export function knownSessions(p: ProjectRef): Result<readonly KnownSession[]> {
   const files = listSessionFiles(p);
   if (!files.ok) return files;
@@ -28,7 +32,7 @@ export function knownSessions(p: ProjectRef): Result<readonly KnownSession[]> {
   for (const { year, month, name } of files.value) {
     if (!name.endsWith(NAMES.jsonSuffix) || name.endsWith(NAMES.sourceSuffix)) continue;
     const id = parseSessionId(name.slice(0, -NAMES.jsonSuffix.length));
-    if (!id.ok) continue;
+    if (!id.ok || isOtherAgent(id.value)) continue;
     const paths = sessionPaths(id.value, year, month);
     if (paths.ok) known.push({ id: id.value, paths: paths.value });
   }

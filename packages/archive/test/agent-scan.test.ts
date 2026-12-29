@@ -4,12 +4,15 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { constants, zstdCompressSync } from 'node:zlib';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { AgentKey, ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSession, linearRunner, said } from '../../../tests/helpers/agent-session.js';
 import { PROJECT_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import {
+  rolloutLine as line, rolloutName as fileName, rolloutText as textOf, thread, writeRollout,
+} from '../../../tests/helpers/codex-rollout.js';
+import type { Rollout } from '../../../tests/helpers/codex-rollout.js';
 import { formSource } from '../../../tests/helpers/form-source.js';
 import { initGitRepo, runGit } from '../../../tests/helpers/git.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
@@ -60,49 +63,7 @@ afterEach(() => {
   rmSync(outside, { recursive: true, force: true });
 });
 
-type Raw = Record<string, unknown>;
-
-/** An id in the form of Codex, one for each number. */
-const thread = (n: number): string => `01a2c23b-2c5c-7af0-8aa7-${n.toString(16).padStart(12, '0')}`;
-
-interface Rollout {
-  readonly cwd?: string;
-  readonly at?: string;
-  readonly prompts?: readonly string[];
-  readonly parent?: string;
-  readonly fork?: string;
-  /** For a revert file. */
-  readonly revert?: string;
-  readonly zst?: boolean;
-  /** The folder of the file below the Codex home. */
-  readonly below?: string;
-}
-
-const line = (at: string, type: string, payload: Raw): string => `${JSON.stringify({ timestamp: at, type, payload })}\n`;
-
-function textOf(id: string, { cwd = '/invented', at = AT, prompts = ['Invented request.'], parent, fork, revert }: Rollout): string {
-  const meta = line(at, 'session_meta', {
-    id, session_id: id, timestamp: at, cwd, originator: 'archive_probe', source: 'vscode', history_mode: 'legacy',
-    cli_version: '0.180.0', git: { branch: 'main' },
-    ...(parent === undefined ? {} : { parent_thread_id: parent }),
-    ...(fork === undefined ? {} : { forked_from_id: fork }),
-    ...(revert === undefined ? {} : { history_base: { thread_id: id, end_ordinal_exclusive: 1 } }),
-  });
-  return meta + prompts.map(message => line(at, 'event_msg', { type: 'user_message', message })).join('');
-}
-
-const fileName = (id: string, spec: Rollout): string =>
-  `rollout-2026-12-29T09-00-00-${id}${spec.revert === undefined ? '' : `_${spec.revert}`}.jsonl${spec.zst ? '.zst' : ''}`;
-
-const packed = (text: string): Buffer => zstdCompressSync(text, { params: { [constants.ZSTD_c_checksumFlag]: 1 } });
-
-function rollout(id: string, spec: Rollout = {}): string {
-  const path = join(codexHome, spec.below ?? 'sessions/2026/12/29', fileName(id, spec));
-  mkdirSync(dirname(path), { recursive: true });
-  const text = textOf(id, spec);
-  writeFileSync(path, spec.zst ? packed(text) : text);
-  return path;
-}
+const rollout = (id: string, spec: Rollout = {}): string => writeRollout(codexHome, id, spec);
 
 const places = (): readonly string[] => [join(codexHome, 'sessions'), join(codexHome, 'archived_sessions')];
 const listed = (limits: ListLimits = LIST_LIMITS) => unwrap(codex.list(places(), limits));
@@ -897,6 +858,52 @@ describe('the scan', () => {
       const second = await run();
 
       expect([first.added > 0, second.added, stored(1, 2, 3)]).toEqual([true, first.added / 2, [true, true, true]]);
+    });
+  });
+
+  describe('a look at the known sessions', () => {
+    const say = (path: string, message: string): void =>
+      appendFileSync(path, line(AFTER, 'event_msg', { type: 'user_message', message }));
+
+    it('reads a session that changed, checks no new one and keeps the stamp', async () => {
+      const path = mine(1);
+      init();
+      const first = await run();
+      say(path, 'Invented next request.');
+      mine(2);
+      const { calls, readers } = spied();
+
+      const look = await run({ readers, knownOnly: true });
+
+      expect([look.added > 0, calls.head, calls.source]).toEqual([true, [], [thread(1)]]);
+      expect([look.stamp, cache().stamp, stored(2)]).toEqual([first.stamp, first.stamp, [false]]);
+    });
+
+    it('writes nothing when no known session changed', async () => {
+      mine(1);
+      init();
+      await run();
+      const before = statSync(storePath(p, AGENTS_CACHE_PATH)).ino;
+
+      const look = await run({ knownOnly: true });
+
+      expect([look.progress, statSync(storePath(p, AGENTS_CACHE_PATH)).ino]).toEqual([false, before]);
+    });
+  });
+
+  describe('a queue item during a scan', () => {
+    it('ends the round between two sessions, and the next round reads the rest', async () => {
+      for (const n of [1, 2, 3]) mine(n);
+      init();
+      const { calls, readers } = spied();
+
+      const first = await run({ readers, interrupted: () => true });
+      expect([first.more, first.progress, calls.source.length]).toEqual([true, true, 0]);
+      const second = await run({ readers, interrupted: () => true });
+      expect([second.more, calls.source.length]).toEqual([true, 0]);
+      const rest = await run({ readers, interrupted: () => calls.source.length === 1 });
+
+      expect([rest.more, calls.source.length, rest.stamp]).toEqual([true, 1, null]);
     });
   });
 

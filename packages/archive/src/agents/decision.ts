@@ -145,7 +145,11 @@ function write(p: ProjectRef, options: DecisionWriteOptions, cover: Cover): Resu
  */
 export function coverNewAgents(p: ProjectRef, reason: StartReason, options: DecisionWriteOptions = {}): Result<DecisionWrite> {
   if (!startRights(reason).writesDecision) return ok('no-right');
-  return write(p, options, (present, now) => present === undefined ? { since: now, scope: 'from-update' } : undefined);
+  // Each worker calls this. A file that names each active agent needs no lock and no write.
+  const present = readDecision(p);
+  if (present.state === 'valid' && (options.table ?? AGENT_TABLE)
+    .every(row => !row.active || Object.hasOwn(present.decision.agents, row.key))) return ok('unchanged');
+  return write(p, options, (entry, now) => entry === undefined ? { since: now, scope: 'from-update' } : undefined);
 }
 
 /** The write of `init`: all sessions of each active agent join. A present moment stays. */
