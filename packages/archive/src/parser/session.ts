@@ -256,10 +256,9 @@ function visitLine(ctx: FileContext, line: SourceLine): Result<boolean> {
   return ok(true);
 }
 
-function loadKnown(p: ProjectRef, stored: Stored, rescanned: boolean): Result<ReadonlySet<string>> {
+function loadKnown(p: ProjectRef, stored: Stored, rescanning: boolean): Result<ReadonlySet<string>> {
   if (stored.paths === undefined) return ok(new Set());
-  // Without stored offsets, every stored event may belong to this source.
-  return knownSourceUids(p, stored.paths, coveredSeq(stored.offsets), rescanned || stored.offsets === undefined);
+  return knownSourceUids(p, stored.paths, coveredSeq(stored.offsets), rescanning);
 }
 
 function collectFile(
@@ -275,11 +274,15 @@ function collectFile(
   // A new session cannot save offsets until its first event. Pass skipped lines up to the file size at open.
   // visitLine still bounds the bytes and event count of the batch.
   const maxBytes = consentAt !== undefined && stored.header === undefined ? Number.MAX_SAFE_INTEGER : MAX_BATCH_BYTES;
+  // A rescan that stopped at a batch bound goes on here: the lines after the offset can be stored already.
+  let rescanning = previous !== undefined && previous.fingerprint !== null;
   const outcome = readSourceLines(
     source.path,
     { key, name: sourceName(request.sessionId, source.key), previous, maxBytes },
     rescanned => {
-      const known = loadKnown(request.p, stored, rescanned);
+      // Without stored offsets, every stored event may belong to this source.
+      rescanning ||= rescanned || (stored.header !== undefined && stored.offsets === undefined);
+      const known = loadKnown(request.p, stored, rescanning);
       if (!known.ok) return known;
       for (const uid of known.value) acc.seen.add(uid);
       // A source that started over rebuilds its pairs from its first line.
@@ -295,9 +298,11 @@ function collectFile(
   }
   const pairs = snapshotOpenPairs(ctx.open);
   if (!pairs.ok) return pairs;
-  acc.files[source.key] = { ...outcome.value.offsets, last_seq: previous?.last_seq ?? 0, open_tool_pairs: pairs.value };
+  const { offsets, complete } = outcome.value;
+  const fingerprint = rescanning && !complete && offsets.offset < offsets.size ? offsets.head_fingerprint : null;
+  acc.files[source.key] = { ...offsets, fingerprint, last_seq: previous?.last_seq ?? 0, open_tool_pairs: pairs.value };
   acc.oversize += outcome.value.oversize;
-  acc.done = acc.done && outcome.value.complete;
+  acc.done = acc.done && complete;
   return ok(undefined);
 }
 

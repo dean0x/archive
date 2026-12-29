@@ -217,7 +217,7 @@ Rules:
 ### 4.3 Source offsets (`<session_id>.src.json`)
 
 - For each source file of the session (main and each subagent file): the byte offset after the last complete line read, and an HMAC fingerprint of the line before that offset.
-- The parser reads only complete lines (up to the last newline). If the fingerprint does not match, it rescans that file and skips entries by `source_uid`.
+- The parser reads only complete lines (up to the last newline). If the fingerprint does not match, it rescans that file and skips entries by `source_uid`. A rescan that needs more than one batch keeps a value in `fingerprint` until its end, so each batch skips the stored entries.
 - Offsets of gone or tombstoned sources are dropped.
 
 ## 5. The read API for curation

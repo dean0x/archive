@@ -109,6 +109,7 @@ export interface SourceFileOffset {
   readonly offset: number;
   readonly size: number;
   readonly mtime_ms: number;
+  // Not null while a rescan of the source is not at its end. The next batch then skips every stored event.
   readonly fingerprint: string | null;
   readonly head_fingerprint: string;
   readonly tail_fingerprint: string;

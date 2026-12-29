@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - Archive now drops the content of files such as `.env` also when a tool of a connected server reads them.
+- Archive no longer stores lines a second time when it reads a changed session file again in more than one part.
 
 ## [0.2.3] - 2026-12-28
 

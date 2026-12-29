@@ -16,6 +16,7 @@ import { checkActiveProject } from '../src/project.js';
 import { STATE_PATH } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { readState } from '../src/store/state.js';
+import { MAX_BATCH_EVENTS } from '../src/store/writer.js';
 
 let p: ProjectRef;
 let folder: string;
@@ -184,6 +185,30 @@ it('rescans a trimmed or rewritten source with no duplicate and no lost event', 
   const texts = storedEvents(p, SESSION).map(event => event.text);
   expect(texts).toEqual(['turn 1', 'turn 2', 'turn 3', 'turn 4', 'turn 5', 'turn 6', 'inserted', 'changed']);
   expect(new Set(storedEvents(p, SESSION).map(event => event.source_uid)).size).toBe(8);
+});
+
+/** Capture until the parser has read the whole source. Return the number of batches. */
+async function captureAll(path: string): Promise<number> {
+  for (let batches = 1; batches <= 10; batches += 1) {
+    if ((await captureSession(p, SESSION, { sources: sources(path) })).parsed.done) return batches;
+  }
+  throw new Error('The capture did not end.');
+}
+
+it.each([
+  { bound: 'bytes', added: [userEntry(2_000, 'inserted', {}, '/work')], filler: ['x'.repeat(MAX_BATCH_BYTES)] },
+  { bound: 'events', added: Array.from({ length: MAX_BATCH_EVENTS + 1 }, (_, i) => userEntry(2_000 + i, 'inserted', {}, '/work')), filler: [] },
+])('rescans a source in several batches with no duplicate at the bound of $bound', async ({ added, filler }) => {
+  const old = [...entries(1, 3), ...filler, ...entries(3, 6)];
+  const path = writeSourceFile(folder, 'a.jsonl', jsonl(old));
+  await captureAll(path);
+  writeFileSync(path, jsonl([...added, ...old]));
+  expect(await captureAll(path)).toBeGreaterThan(1);
+
+  const lines = eventsFileText(p, SESSION).trim().split('\n').map(line => JSON.parse(line) as { source_uid: string });
+  expect(lines).toHaveLength(5 + added.length);
+  expect(new Set(lines.map(line => line.source_uid)).size).toBe(lines.length);
+  expect(storedFile(p, SESSION)?.fingerprint).toBeNull();
 });
 
 it('does not capture a same-length rewrite of a middle line again (the accepted limit)', async () => {
