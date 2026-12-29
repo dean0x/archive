@@ -188,6 +188,18 @@ describe.runIf(ACTIVE)(`codex exec ${VERSION}`, () => {
     expect(of('response_item', 'reasoning')).toHaveLength(1);
   });
 
+  it('gives the reader a headless prompt with the mark "no", no unknown row and no value of .env', async () => {
+    const project = newStore();
+    try {
+      const read = await readInto(project, [file]);
+      expect(marksOf(read)).toEqual(['no']);
+      expect(read.side.unknown).toEqual([]);
+      expect(textsOf(read, 'system')).toContain(PROMPT);
+      expect(read.events.filter(event => event.text.includes(ENV_VALUE))).toEqual([]);
+    } finally {
+      rmSync(project.root, { recursive: true });
+    }
+  });
 });
 
 /** A new project store of this repository, for what the reader takes from the files of a run. */
