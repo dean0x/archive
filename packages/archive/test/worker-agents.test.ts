@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
@@ -378,6 +378,25 @@ describe('the wait', () => {
     await run();
 
     expect([ages.length, Math.max(...ages) <= 1_000]).toEqual([240, true]);
+  });
+
+  it('keeps the pid file young during the read of a long session', async () => {
+    init();
+    const path = mine(1);
+    for (let n = 0; n < 4_500; n += 1) say(path, `message ${n}`);
+    const ages: number[] = [];
+
+    await run({
+      onStep: step => {
+        if (step !== 'generation') return;
+        if (ages.length === 0) utimesSync(pidFile(), clock / 1_000, clock / 1_000);
+        clock += 25_000;
+        ages.push(clock - statSync(pidFile()).mtimeMs);
+      },
+    });
+
+    expect(stored(1)).toEqual([true]);
+    expect([ages.length > 3, Math.max(...ages) < 60_000]).toEqual([true, true]);
   });
 
   it('stores a queue item that comes in less than one second, and then goes on', async () => {

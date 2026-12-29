@@ -724,6 +724,11 @@ function agentHost(context: Context): AgentHost {
     captureClaude: () => runRound(context),
     scan: {
       env, runner: () => runnerFor(context),
+      // Asked before each write, so the pid file stays young during a long session. A managed project is never scanned.
+      consent: () => {
+        touchWorkerPid(p, pid);
+        return true;
+      },
       interrupted: () => {
         touchWorkerPid(p, pid);
         return newItem(context);
