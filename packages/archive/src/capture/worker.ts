@@ -19,8 +19,8 @@ import { parseSession } from '../parser/session.js';
 import { expireSessions } from '../retention.js';
 import type { SessionSource } from '../parser/session.js';
 import { checkActiveProject, recheckProject, standaloneWorkerProject } from '../project.js';
-import { MAX_RUNNERS, createRedactionRunner } from '../redact/runner.js';
-import type { RedactionRunner, ThreadRunner } from '../redact/runner.js';
+import { MAX_RUNNERS, createRedactionRunner, runnerPool } from '../redact/runner.js';
+import type { RedactionRunner, Runners, ThreadRunner } from '../redact/runner.js';
 import { findHeader } from '../store/headers.js';
 import { cleanStaging, repairAtStart } from '../store/repair.js';
 import { readState, writeState } from '../store/state.js';
@@ -127,6 +127,8 @@ interface Context {
   made: ThreadRunner | undefined;
   /** Runners that this run may still make. */
   runnersLeft: number;
+  /** The runners of the scan for other agents, so that their texts use up none of those above. */
+  readonly scanRunners: Runners;
   readonly root: Result<string>;
   readonly cache: RootCache;
   readonly bound: number;
@@ -721,7 +723,8 @@ function agentHost(context: Context): AgentHost {
     claudeScanDue: () => context.catchUpDue || context.backfillDue,
     captureClaude: () => runRound(context),
     scan: {
-      env, runner: () => runnerFor(context),
+      env,
+      runner: () => context.given ?? (context.scanRunners.spent() ? undefined : context.scanRunners.next()),
       // Asked before each write, so the pid file stays young during a long session. A managed project is never scanned.
       consent: () => {
         touchWorkerPid(p, pid);
@@ -905,6 +908,7 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
 
   const context: Context = {
     p, options, consent, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
+    scanRunners: runnerPool(options.makeRunner ?? (() => createRedactionRunner())),
     env, input, reason: parseStartReason(env[NAMES.startReasonEnv]), agents: newAgentRounds(),
     root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
     folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, catchUpAfter: null, backfillDue: false,
@@ -918,5 +922,6 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
   } finally {
     releaseWorkerPid(p);
     context.made?.close();
+    context.scanRunners.close();
   }
 }

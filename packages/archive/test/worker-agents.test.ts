@@ -28,6 +28,9 @@ import type { WorkerOptions } from '../src/capture/worker.js';
 import { archivePath, storePath } from '../src/guards.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
+import { redactText } from '../src/redact/engine.js';
+import { REDACTION_DROP } from '../src/redact/runner.js';
+import type { ThreadRunner } from '../src/redact/runner.js';
 import { findHeader } from '../src/store/headers.js';
 import { AGENTS_CACHE_PATH, AGENTS_PATH } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
@@ -439,6 +442,75 @@ describe('the wait', () => {
     });
 
     expect((storedAt as number) - (queuedAt as number)).toBeLessThan(1_000);
+  });
+});
+
+describe('the redaction runners of the scan', () => {
+  /** Runners with the start limit of the real one: each slow text costs a thread, and no fifth thread starts. */
+  function startLimited() {
+    const counts = { made: 0, closed: 0 };
+    const makeRunner = (): ThreadRunner => {
+      counts.made += 1;
+      let failures = 0;
+      return {
+        redact: (value, cap) => {
+          if (failures >= 4) return Promise.resolve(err('IO_ERROR'));
+          if (!value.includes('slow')) return Promise.resolve(redactText(value, cap));
+          failures += 1;
+          return Promise.resolve(ok(REDACTION_DROP));
+        },
+        spent: () => failures > 0,
+        close: () => { counts.closed += 1; },
+      };
+    };
+    return { counts, makeRunner };
+  }
+  const slow = (sessions: number, texts: number): readonly number[] => {
+    const numbers = Array.from({ length: sessions }, (_value, at) => at + 1);
+    const prompts = ['Invented request.', ...Array.from({ length: texts }, (_value, at) => `Invented slow request ${at}.`)];
+    for (const n of numbers) mine(n, { prompts });
+    return numbers;
+  };
+
+  it('are not those of Claude Code, so slow texts do not stop an item that comes in', async () => {
+    init();
+    slow(24, 3);
+    const { makeRunner } = startLimited();
+    let reads = 0;
+    const readers = reading(() => {
+      reads += 1;
+      if (reads !== 16) return;
+      writeSession(p.root, sid(1), turn(p.root, 1, 'slow question'));
+      queue(p, 'Stop', sid(1));
+    });
+
+    await run({ makeRunner, readers });
+
+    const kept = findHeader(p, sid(1)).ok && JSON.stringify(storedEvents(p, sid(1))).includes('answer 1');
+    expect([kept, queueNames(p), errorCodes(p)]).toEqual([true, [], []]);
+  });
+
+  it('end the round when they are spent, with no mark on the sessions that are left, and are closed', async () => {
+    init();
+    const numbers = slow(24, 1);
+    const count = (): number => stored(...numbers).filter(Boolean).length;
+    const { counts, makeRunner } = startLimited();
+
+    await run({ makeRunner });
+
+    expect([count(), errorCodes(p), counts.closed === counts.made, counts.made]).toEqual([16, [], true, 16]);
+    await run({ makeRunner });
+    expect(count()).toBe(24);
+  });
+
+  it('are closed after a worker that ends with an error', async () => {
+    init();
+    slow(1, 1);
+    const { counts, makeRunner } = startLimited();
+
+    const result = await worked({ makeRunner, between: () => { throw new Error('invented'); } });
+
+    expect([result.ok, counts.made, counts.closed]).toEqual([false, 1, 1]);
   });
 });
 

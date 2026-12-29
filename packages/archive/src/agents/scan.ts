@@ -57,8 +57,8 @@ const PASSING: ReadonlySet<ErrorCode> = new Set<ErrorCode>(['LOCK_BUSY', 'IO_ERR
 
 export interface ScanOptions extends CaptureOptions {
   readonly env: NodeJS.ProcessEnv;
-  /** The runner for the next session. The caller owns it and closes it, as for a backfill. */
-  readonly runner: () => RedactionRunner;
+  /** The runner for the next session, or none, which ends the round. The caller owns it and closes it. */
+  readonly runner: () => RedactionRunner | undefined;
   /** False ends the round, as for a capture. */
   readonly consent?: () => boolean;
   readonly table?: AgentTable;
@@ -491,7 +491,9 @@ function failed(
   return without.kind === 'large' ? without : { ...entry, state: 'failed', sig: found.sig, pass: round.pass };
 }
 
-async function readSession(round: Round, found: Found, entry: Ours, notes: 'yes' | 'skip'): Promise<Result<Read>> {
+async function readSession(
+  round: Round, found: Found, entry: Ours, notes: 'yes' | 'skip', runner: RedactionRunner,
+): Promise<Result<Read>> {
   const { p, options } = round;
   const source = found.agent.reader.source(found.session, round.hmac);
   if (!source.ok) return ok({ entry: failed(round, found, entry, source.error.code), added: 0, bytes: 0 });
@@ -510,7 +512,7 @@ async function readSession(round: Round, found: Found, entry: Ours, notes: 'yes'
     return covered === 'yes';
   };
   const result = await ingestSession(p, read.source, {
-    runner: options.runner(), notes, consent,
+    runner, notes, consent,
     ...(waitMs === undefined ? {} : { waitMs }), ...(clock === undefined ? {} : { clock }),
     ...(indexer === undefined ? {} : { indexer }), ...(onStep === undefined ? {} : { onStep }),
     ...(pause === undefined ? {} : { pause }), ...(maxKeys === undefined ? {} : { maxKeys }),
@@ -533,9 +535,11 @@ async function readSession(round: Round, found: Found, entry: Ours, notes: 'yes'
 }
 
 /** `readSession`, where a throw is a fault of that session. */
-async function readOne(round: Round, found: Found, entry: Ours, notes: 'yes' | 'skip'): Promise<Result<Read>> {
+async function readOne(
+  round: Round, found: Found, entry: Ours, notes: 'yes' | 'skip', runner: RedactionRunner,
+): Promise<Result<Read>> {
   try {
-    return await readSession(round, found, entry, notes);
+    return await readSession(round, found, entry, notes, runner);
   } catch {
     return ok({ entry: failed(round, found, entry, 'INTERNAL'), added: 0, bytes: 0, faulty: true });
   }
@@ -683,7 +687,12 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
       break;
     }
     if (mayRead(round, found.session) !== 'yes') continue;
-    const read = await readOne(round, found, entry, notes.has(found.key) ? 'yes' : 'skip');
+    const runner = options.runner();
+    if (runner === undefined) {
+      reached.add('round');
+      break;
+    }
+    const read = await readOne(round, found, entry, notes.has(found.key) ? 'yes' : 'skip', runner);
     if (!read.ok) return read;
     if (read.value.entry !== undefined) set(round, found.key, read.value.entry);
     if (read.value.faulty === true) faulty += 1;
