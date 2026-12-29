@@ -14,6 +14,7 @@ import { assistantEntry, inProcessRunner, resultEntry, text, time, toolUse, user
 import { writeSession } from '../../../tests/helpers/worker-fixture.js';
 import type { FormRow } from '../src/agents/form.js';
 import { sessionIdFor } from '../src/agents/identity.js';
+import { replayForm } from '../src/agents/ingest.js';
 import { toolUseOf } from '../src/agents/tools.js';
 import { archivePath, storePath } from '../src/guards.js';
 import { createIndexer } from '../src/index/writer.js';
@@ -890,6 +891,29 @@ describe('a session of another agent', () => {
 
       expect(texts()).toEqual(['look at [DROPPED:encoded] here']);
       expect(leaks(run.slice(0, 64))).toEqual([]);
+    });
+
+    it('keeps the stored text when a thread fails on the text of the source', async () => {
+      const rows = [said('please keep this line')];
+      await store(rows);
+      let made = 0;
+      const makeRunner = () => (made++ === 0 ? spentAfterOne() : engine);
+
+      const report = unwrap(await rerun({ ruleset: NEXT, formSources: from(rows), makeRunner }));
+
+      expect([report.sourceMode, texts()]).toEqual(['source', ['please keep this line']]);
+    });
+
+    it('takes no text of a source that holds more characters than the limit', async () => {
+      const rows = [said('please keep this line'), said('and this one')];
+      await store(rows);
+      const chars = 'please keep this line'.length + 'and this one'.length;
+      const replayed = async (maxChars: number) => (await replayForm(p, {
+        paths: paths(), sessionId: ID, source: agentSource(p.root, spec(rows)), skipImported: false,
+        redact: engine.redact, canRead: () => true, maxChars, maxChunks: 1,
+      }))?.rows.size;
+
+      expect([await replayed(chars), await replayed(chars - 1)]).toEqual([2, undefined]);
     });
 
     it('counts equal calls of a copy as the ingest did, without the imported rows that it skipped', async () => {
