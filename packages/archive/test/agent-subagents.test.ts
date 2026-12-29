@@ -1,9 +1,9 @@
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ok } from '@internal/contract';
+import { err, ok } from '@internal/contract';
 import type { ProjectRef, SessionId, SideFile } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { agentSession, agentSource, linearRunner, replied, said } from '../../../tests/helpers/agent-session.js';
+import { agentSession, agentSessionLater, agentSource, linearRunner, replied, said } from '../../../tests/helpers/agent-session.js';
 import type { AgentSpec } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { selectForget } from '../src/agents/copies.js';
@@ -356,5 +356,69 @@ describe('a subagent that is read after its parent was forgotten', () => {
 
     expect([result.outcome, result.added, hasRecord('one'), tombstoned()]).toEqual(['tombstoned', 0, true, [idOf('lead')]]);
     expect(unwrap(findHeader(p, idOf('one'))).event_count).toBe(1);
+  });
+});
+
+describe('a store that changes between the plan and the lock', () => {
+  const turns = [said('move the deploy script to the tools folder'), said('then run it against the staging copy')];
+  const origin = { agent: 'codex', nativeId: 'orig' };
+  const imports = turns.map(row => ({ ...row, imported: true }) as typeof row);
+  const copy = (): Promise<{ sessionId: SessionId; put: () => void }> =>
+    agentSessionLater(p, { agent: 'pi', nativeId: 'copy', rows: imports, copyOf: origin });
+  const subagent = (nativeId: string): Promise<{ sessionId: SessionId; put: () => void }> =>
+    agentSessionLater(p, spec(nativeId, 'lead'));
+  const forgetPlanned = (names: string[], seen: ReturnType<typeof plan>, onStep?: (step: ForgetStep) => void) =>
+    forgetSessions(p, seen.sessions, { planned: { names, plan: seen }, ...(onStep === undefined ? {} : { onStep }) });
+
+  it('deletes nothing when a copy was stored after the plan', async () => {
+    // A copy that is read before its original holds the imported turns.
+    const later = await copy();
+    await store('orig', undefined, { rows: turns });
+    const seen = plan('orig');
+    later.put();
+
+    const result = forgetPlanned(['orig'], seen);
+
+    expect([result, tombstoned(), records('orig')]).toEqual([err('CONCURRENT_CHANGE'), [], [true]]);
+    expect(plan('orig').sessions).toContain(later.sessionId);
+  });
+
+  it('finds under the lock a subagent session that was stored after the sample', async () => {
+    await store('lead');
+    const later = await subagent('one');
+    const seen = plan('lead');
+    const steps: ForgetStep[] = [];
+
+    const result = forgetPlanned(['lead'], seen, step => {
+      if (steps.push(step) === 2) later.put();
+    });
+
+    expect([result, steps, tombstoned()])
+      .toEqual([err('CONCURRENT_CHANGE'), ['sampled', 'built', 'sampled'], []]);
+    expect([records('lead', 'one'), plan('lead').subagents]).toEqual([[true, true], [later.sessionId]]);
+  });
+
+  it('forgets on the first try when the record moves and the plan stays', async () => {
+    await store('lead');
+    const other = await agentSessionLater(p, spec('other'));
+    const seen = plan('lead');
+    const steps: ForgetStep[] = [];
+
+    const result = forgetPlanned(['lead'], seen, step => {
+      if (steps.push(step) === 2) other.put();
+    });
+
+    expect([result.ok, steps.slice(0, 5), records('lead', 'other')])
+      .toEqual([true, ['sampled', 'built', 'sampled', 'built', 'tombstone'], [false, true]]);
+  });
+
+  it('refuses a list of sessions that is not the list of the plan', async () => {
+    await store('lead');
+    await store('other');
+    const seen = plan('lead');
+
+    const result = forgetSessions(p, [...seen.sessions, idOf('other')], { planned: { names: ['lead'], plan: seen } });
+
+    expect([result, records('lead', 'other')]).toEqual([err('CONCURRENT_CHANGE'), [true, true]]);
   });
 });

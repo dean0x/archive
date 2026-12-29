@@ -5,7 +5,9 @@
 import { err, ok } from '@internal/contract';
 import type { FeedbackInput, ProjectRef, Result } from '@internal/contract';
 import type { McpStreams } from './mcp/server.js';
-import type { ForgetReport, ForgetSelection, MatchReport, RerunReport, ReindexReport } from './maintenance.js';
+import type {
+  ForgetPlanned, ForgetReport, ForgetSelection, MatchReport, RerunReport, ReindexReport,
+} from './maintenance.js';
 
 type Engine = typeof import('./recall/engine.js');
 type Maintenance = typeof import('./maintenance.js');
@@ -89,10 +91,15 @@ export async function planForget(p: ProjectRef, names: unknown): Promise<Result<
   return loaded.ok ? loaded.value.planForget(p, names) : loaded;
 }
 
-/** Forget sessions (contract 7.5): tombstones first, then the files, then a new index generation. */
-export async function forgetSessions(p: ProjectRef, sessionIds: unknown): Promise<Result<ForgetReport>> {
+/**
+ * Forget sessions (contract 7.5): tombstones first, then the files, then a new index generation. With `planned`, a store
+ * that no longer gives that plan is `CONCURRENT_CHANGE`, with nothing deleted.
+ */
+export async function forgetSessions(
+  p: ProjectRef, sessionIds: unknown, planned?: ForgetPlanned,
+): Promise<Result<ForgetReport>> {
   const loaded = await loadMaintenance();
-  return loaded.ok ? loaded.value.forget(p, sessionIds) : loaded;
+  return loaded.ok ? loaded.value.forget(p, sessionIds, planned) : loaded;
 }
 
 /** Build a new index generation from the record (contract 5.4). The cursor and every record stay. */

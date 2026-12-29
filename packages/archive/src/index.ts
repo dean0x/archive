@@ -22,5 +22,5 @@ export {
   appendFeedback, forgetSessions, loadSecretScan, matchSessions, planForget, reindexArchive, rerunRedaction, runMcpServer,
   searchRecall, showRecall,
 } from './lookup.js';
-export type { ForgetReport, ForgetSelection, MatchReport, ReindexReport, RerunReport } from './maintenance.js';
+export type { ForgetPlanned, ForgetReport, ForgetSelection, MatchReport, ReindexReport, RerunReport } from './maintenance.js';
 export { checkClaudeDir, guardPath, readAnchorSibling } from './public-guards.js';
