@@ -1,7 +1,7 @@
 import { basename, dirname, join } from 'node:path';
 import { err, ok, parseEvent, parseFeedbackEvent, parseProject } from '@internal/contract';
 import type {
-  ArchiveEvent, FeedbackEvent, ProjectRef, Result, SessionHeader, SessionId, SideFile, SourceOffsets,
+  ArchiveEvent, ErrorCode, FeedbackEvent, ProjectRef, Result, SessionHeader, SessionId, SideFile, SourceOffsets,
 } from '@internal/contract';
 import { isOtherAgent } from '../agents/copies.js';
 import type { FormSource } from '../agents/form.js';
@@ -97,6 +97,11 @@ export interface RerunReport {
    * The results of those calls stay. Absent if there is none.
    */
   readonly cut?: readonly CutCalls[];
+  /**
+   * The sessions whose events the pass left as they are, because their offsets file can not be read. Their floor stays,
+   * so a later run does them. Absent if there is none.
+   */
+  readonly unreadable?: readonly SessionId[];
 }
 
 export interface CutCalls {
@@ -630,26 +635,34 @@ async function buildEvents(context: Context, header: SessionHeader): Promise<Res
   return ok({ temp: temp.value, target, paths: paths.value, dropped, cut: cut() });
 }
 
+/** The codes of an offsets file whose own content or bytes can not be read. It concerns one session only. */
+const UNREADABLE_OFFSETS: readonly ErrorCode[] = ['IO_ERROR', 'INPUT_TOO_LARGE'];
+
 /**
  * Mark each open call in `dropped` as a hit in the stored offsets, so that a result that is read later goes too. The
- * caller holds the main lock.
+ * caller holds the main lock. False if the offsets file of the session can not be read, with nothing written.
  */
-function closeOpenCalls(p: ProjectRef, paths: SessionPaths, dropped: ReadonlySet<string>): Result<void> {
-  if (dropped.size === 0) return ok(undefined);
+function closeOpenCalls(p: ProjectRef, paths: SessionPaths, dropped: ReadonlySet<string>): Result<boolean> {
+  if (dropped.size === 0) return ok(true);
   const offsets = readSource(p, paths);
-  if (!offsets.ok || offsets.value === undefined) return offsets.ok ? ok(undefined) : offsets;
+  if (!offsets.ok) return UNREADABLE_OFFSETS.includes(offsets.error.code) ? ok(false) : offsets;
+  if (offsets.value === undefined) return ok(true);
   const files = Object.entries(offsets.value.files);
   const opened = ([id, hit]: readonly [string, boolean]): boolean => !hit && dropped.has(id);
-  if (!files.some(([, file]) => Object.entries(file.open_tool_pairs).some(opened))) return ok(undefined);
+  if (!files.some(([, file]) => Object.entries(file.open_tool_pairs).some(opened))) return ok(true);
   const close = (pairs: Readonly<Record<string, boolean>>): Record<string, boolean> =>
     Object.fromEntries(Object.entries(pairs).map(([id, hit]) => [id, hit || dropped.has(id)]));
   const closed = Object.fromEntries(files.map(([name, file]) =>
     [name, { ...file, open_tool_pairs: close(file.open_tool_pairs) }]));
-  return writeSource(p, paths, { ...offsets.value, files: closed });
+  const written = writeSource(p, paths, { ...offsets.value, files: closed });
+  return written.ok ? ok(true) : written;
 }
 
-/** Replace the events file under the main lock if the record is the sampled one. Seqs stay: only the text changed. */
-function publishEvents(context: Context, built: BuiltEvents, sample: Sample): Result<void> {
+/**
+ * Replace the events file under the main lock if the record is the sampled one. Seqs stay: only the text changed.
+ * False if the session has to stay as it is, because its offsets file can not be read.
+ */
+function publishEvents(context: Context, built: BuiltEvents, sample: Sample): Result<boolean> {
   const { p } = context;
   return lockedBy(context, () => {
     const state = readState(p);
@@ -663,19 +676,26 @@ function publishEvents(context: Context, built: BuiltEvents, sample: Sample): Re
       if (!guard.ok) return guard;
     }
     const closed = closeOpenCalls(p, built.paths, built.dropped);
-    if (!closed.ok) return closed;
-    return renamePrivate(storePath(p, built.temp), storePath(p, built.target));
+    if (!closed.ok || !closed.value) return closed;
+    const renamed = renamePrivate(storePath(p, built.temp), storePath(p, built.target));
+    return renamed.ok ? ok(true) : renamed;
   });
 }
 
-/** Rewrite the events of a session. The result is the count of the calls that could not be judged. */
-async function rewriteEvents(context: Context, header: SessionHeader): Promise<Result<number>> {
-  return prepareAndPublishAsync<BuiltEvents | undefined, number>(context.p, {
+/**
+ * Rewrite the events of a session. The result is the count of the calls that could not be judged, or nothing for a
+ * session whose events stay as they are.
+ */
+async function rewriteEvents(context: Context, header: SessionHeader): Promise<Result<number | undefined>> {
+  return prepareAndPublishAsync<BuiltEvents | undefined, number | undefined>(context.p, {
     prepare: () => buildEvents(context, header),
     publish: (built, sample) => {
       if (built === undefined) return ok(0);
       const published = publishEvents(context, built, sample);
-      return published.ok ? ok(built.cut) : published;
+      if (!published.ok) return published;
+      if (published.value) return ok(built.cut);
+      discardTemp(context.p, built.temp);
+      return ok(undefined);
     },
     discard: built => { if (built !== undefined) discardTemp(context.p, built.temp); },
     onStep: name => step(context, name),
@@ -860,10 +880,12 @@ async function run(context: Context): Promise<Result<RerunReport>> {
 
   const redact = redactorOfPool(context.runners);
   const cut: CutCalls[] = [];
+  const unreadable: SessionId[] = [];
   for (const { header } of todo) {
     const rewritten = await rewriteEvents(context, header);
     if (!rewritten.ok) return rewritten;
-    if (rewritten.value > 0) cut.push({ sessionId: header.session_id, calls: rewritten.value });
+    if (rewritten.value === undefined) unreadable.push(header.session_id);
+    else if (rewritten.value > 0) cut.push({ sessionId: header.session_id, calls: rewritten.value });
     // The new index takes the branch from the header, so the strings of the header are rewritten before it is built.
     const strings = await redactHeader(redact, header);
     if (!strings.ok) return strings;
@@ -880,7 +902,9 @@ async function run(context: Context): Promise<Result<RerunReport>> {
   // The tool table version of the side file, `redaction` and `redaction_floor` go up last, per session, after its
   // events, its header strings and the index are done.
   step(context, 'headers');
-  for (const { header, tools } of todo) {
+  // A session whose events stayed keeps its floor and its tool table version, so a later run does it.
+  const finished = todo.filter(({ header }) => !unreadable.includes(header.session_id));
+  for (const { header, tools } of finished) {
     const stored = tools === undefined ? ok(undefined) : storeTools(context, header, tools);
     if (!stored.ok) return stored;
     const raised = updateHeader(context, header.session_id, found => ({
@@ -899,8 +923,8 @@ async function run(context: Context): Promise<Result<RerunReport>> {
   checkConsent(context);
   const sourceMode = context.sources === undefined && context.formSources === undefined ? 'stored' : 'source';
   return ok({
-    sessions: todo.length, current: live.length - todo.length, strings, generation, sourceMode,
-    ...(cut.length === 0 ? {} : { cut }),
+    sessions: finished.length, current: live.length - todo.length, strings, generation, sourceMode,
+    ...(cut.length === 0 ? {} : { cut }), ...(unreadable.length === 0 ? {} : { unreadable }),
   });
 }
 

@@ -1,6 +1,7 @@
 import { checkActiveProject, rerunRedaction } from '@internal/archive';
+import type { RerunReport } from '@internal/archive';
 import { NAMES } from '@internal/contract';
-import { counted, failure, success } from './types.js';
+import { counted, failure } from './types.js';
 import type { CommandResult } from './types.js';
 
 export interface RedactContext {
@@ -24,8 +25,15 @@ export async function runRedact(args: readonly string[], context: RedactContext)
   const cut = (done.value.cut ?? []).map(({ sessionId, calls }) =>
     `session ${sessionId}: cut tool calls that could not be judged: ${calls}. Their results stay.`);
   if (done.value.sourceMode === 'stored') {
-    return success(counts, 'Stored text only. This can miss a secret cut at the text limit.', ...cut);
+    return report(done.value, counts, 'Stored text only. This can miss a secret cut at the text limit.', ...cut);
   }
   const uses = context.env[NAMES.consentFileEnv] === undefined ? [] : ['Uses source transcripts when available.'];
-  return success(counts, ...uses, ...cut);
+  return report(done.value, counts, ...uses, ...cut);
+}
+
+/** The lines of a run. A run that had to leave a session as it is exits with 1. */
+function report(done: RerunReport, ...lines: readonly string[]): CommandResult {
+  const unreadable = (done.unreadable ?? []).map(sessionId =>
+    `session ${sessionId}: not redacted. Its .src.json file cannot be read. Repair the file, then run the command again.`);
+  return { exitCode: unreadable.length === 0 ? 0 : 1, stdout: [...lines, ...unreadable], stderr: [] };
 }

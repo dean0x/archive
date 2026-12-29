@@ -7,11 +7,12 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { checkAdoptable, storePath } from '../../archive/src/guards.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { createIndexer } from '../../archive/src/index/writer.js';
-import { HELD_PATH } from '../../archive/src/store/paths.js';
+import { findHeader } from '../../archive/src/store/headers.js';
+import { HELD_PATH, pathsForHeader } from '../../archive/src/store/paths.js';
 import { readState } from '../../archive/src/store/state.js';
 import { writeBatch } from '../../archive/src/store/writer.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
+import { OTHER_SESSION, SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
@@ -87,6 +88,23 @@ it('redact --rerun names a session of another agent with a cut call that it can 
 
   const named = `session ${other}: cut tool calls that could not be judged: 1. Their results stay.\n`;
   expect(run).toMatchObject({ kind: 'clean', stdout: `redacted 1 session, 0 already current\n${storedMode}${named}`, stderr: '' });
+});
+
+it('redact --rerun names a session with a damaged offsets file, does the others and exits with 1', () => {
+  // The two sessions start at the same time, so the one with the lower id comes first.
+  const base = fixtureBatch(OTHER_SESSION, 0, 1, { redactionVersion: 1 });
+  const call = { ...fixtureEvent(0, '{"file_path":".env"}'), kind: 'tool_use' as const, tool: 'Read', tool_use_id: 'tu_a' };
+  unwrap(writeBatch(p, { ...base, events: [call] }, { indexer: createIndexer() }));
+  oldSession();
+  const header = unwrap(findHeader(p, OTHER_SESSION));
+  writeFileSync(storePath(p, unwrap(pathsForHeader(header)).source), '{');
+
+  const run = cli(root, 'redact', '--rerun');
+
+  const named = `session ${OTHER_SESSION}: not redacted. Its .src.json file cannot be read. Repair the file, ` +
+    'then run the command again.\n';
+  expect(run).toMatchObject({ kind: 'failed', stdout: `redacted 1 session, 0 already current\n${storedMode}${named}`, stderr: '' });
+  expect(filesHolding(SECRET)).toEqual([]);
 });
 
 it('redact --rerun reports only counts in a stand-alone project', () => {

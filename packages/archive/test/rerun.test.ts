@@ -8,7 +8,7 @@ import {
 } from '../../../tests/helpers/agent-session.js';
 import type { AgentSpec } from '../../../tests/helpers/agent-session.js';
 import { PROJECT_ID, initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
-import { SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
+import { OTHER_SESSION, SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
 import { captureSession, eventsFileText, storedEvents, headerFileText } from '../../../tests/helpers/session-capture.js';
 import { assistantEntry, inProcessRunner, resultEntry, text, time, toolUse, userEntry, uuid } from '../../../tests/helpers/transcript.js';
 import { writeSession } from '../../../tests/helpers/worker-fixture.js';
@@ -80,8 +80,8 @@ it('has a fixture that the current rules redact', () => {
 });
 
 /** A session that the first rule set stored: one call of a server tool and its result. */
-function storedCall(text: string, tool = 'mcp__desk__open_document') {
-  const base = fixtureBatch(SESSION, 0, 2, { redactionVersion: 1 });
+function storedCall(text: string, tool = 'mcp__desk__open_document', sessionId = SESSION) {
+  const base = fixtureBatch(sessionId, 0, 2, { redactionVersion: 1 });
   const link = { tool, tool_use_id: 'tu_a' };
   unwrap(writeBatch(p, {
     ...base,
@@ -362,6 +362,33 @@ describe('fail closed', () => {
     expect(await rerun()).toEqual(err('UNTRUSTED_FILE'));
     expect(header().redaction_floor).toBe(0);
     expect(readFileSync(moved, 'utf8')).toContain(SECRET);
+  });
+
+  it('keeps the events and the floor of a session with a damaged offsets file, and goes on', async () => {
+    // The two sessions start at the same time, so the one with the lower id comes first.
+    storedCall('{"file_path":".env"}', 'Read', OTHER_SESSION);
+    oldSession();
+    const file = storePath(p, unwrap(pathsForHeader(header(OTHER_SESSION))).source);
+    const good = readFileSync(file);
+    writeFileSync(file, '{');
+    const before = eventsFileText(p, OTHER_SESSION);
+
+    const report = unwrap(await rerun());
+
+    expect(report).toMatchObject({ sessions: 1, current: 0, strings: true, unreadable: [OTHER_SESSION] });
+    expect(eventsFileText(p, OTHER_SESSION)).toBe(before);
+    expect([header(OTHER_SESSION).redaction_floor, header().redaction_floor]).toEqual([1, RULESET_VERSION]);
+    expect(state().strings_redaction_floor).toBe(RULESET_VERSION);
+    expect(leaks(SECRET)).toEqual([]);
+    const dir = unwrap(pathsForHeader(header(OTHER_SESSION))).dir;
+    expect(readdirSync(join(p.root, dir)).filter(name => name.endsWith(NAMES.stagingSuffix))).toEqual([]);
+
+    writeFileSync(file, good);
+    const again = unwrap(await rerun());
+    expect(again).toMatchObject({ sessions: 1, current: 1 });
+    expect(again.unreadable).toBeUndefined();
+    expect(header(OTHER_SESSION).redaction_floor).toBe(RULESET_VERSION);
+    expect(storedEvents(p, OTHER_SESSION)[1]?.text).toBe(LISTED_FILE_DROP);
   });
 
   it('rejects a rule set that is not a name and a version', async () => {
@@ -727,6 +754,26 @@ describe('a session of another agent', () => {
 
     expect(texts()[1]).toBe(LISTED_FILE_DROP);
     expect(leaks('opaque')).toEqual([]);
+  });
+
+  it('leaves a session with a damaged offsets file as it is, and finishes it after the file is repaired', async () => {
+    await store([older(called('c1', 'cat .env')), resulted('c1', 'opaque text')]);
+    setSide({ tools: '0' });
+    oldSession(undefined, { started_at: '2027-01-01T00:00:00Z' });
+    const file = storePath(p, paths().source);
+    const good = readFileSync(file);
+    writeFileSync(file, '{');
+    const before = eventsFileText(p, ID);
+
+    expect(unwrap(await rerun())).toMatchObject({ sessions: 1, current: 0, unreadable: [ID] });
+
+    expect([eventsFileText(p, ID), side()['tools']]).toEqual([before, '0']);
+    expect(header().redaction_floor).toBe(RULESET_VERSION);
+    expect(leaks(SECRET)).toEqual([]);
+
+    writeFileSync(file, good);
+    expect(unwrap(await rerun())).toMatchObject({ sessions: 1, current: 1 });
+    expect([texts()[1], side()['tools']]).toEqual([LISTED_FILE_DROP, '1']);
   });
 
   describe('with a command that still runs', () => {
