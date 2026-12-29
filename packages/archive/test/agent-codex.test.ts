@@ -4,7 +4,7 @@ import { constants, zstdCompressSync } from 'node:zlib';
 import { err, ok, parseAgentKey, parseSrc } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId, SideFile, SourceOffsets } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { linearRunner, running } from '../../../tests/helpers/agent-session.js';
+import { linearRunner, running, storedFiles, writtenSince } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { sourceFolder } from '../../../tests/helpers/transcript.js';
@@ -767,4 +767,39 @@ describe('the store of a session', () => {
 
     expect(results()).toEqual([LISTED_FILE_DROP]);
   });
+});
+
+describe('a read from the start of a session that did not change', () => {
+  /** The Codex reader, with a read from the start. */
+  const whole = async (path: string): Promise<IngestResult> => {
+    const reader = source([path]);
+    const again: FormSource = { session: reader.session, reader: reader.reader, open: () => reader.open(undefined) };
+    return unwrap(await ingestSession(p, again, { runner: linearRunner }));
+  };
+
+  it.each(['legacy', 'paginated'] as const)('writes no file for a %s session', async mode => {
+    const path = write(MAIN, conversation(mode));
+    const { sessionId } = await ingest([path]);
+    const before = storedFiles(p, sessionId);
+
+    const result = await whole(path);
+
+    expect(result).toMatchObject({ outcome: 'done', added: 0, fromStart: true });
+    expect(writtenSince(p, sessionId, before)).toEqual([]);
+  });
+
+  it.each([['a normal read', false], ['a read from the start', true]])(
+    'writes the offsets alone when only the time of the file changed, in %s', async (_name, fromStart) => {
+      const path = write(MAIN, conversation('paginated'));
+      const { sessionId } = await ingest([path]);
+      const before = storedFiles(p, sessionId);
+      const moved = new Date('2026-12-30T00:00:00.000Z');
+      utimesSync(path, moved, moved);
+
+      await (fromStart ? whole(path) : ingest([path]));
+
+      expect(writtenSince(p, sessionId, before)).toEqual(['source', 'state']);
+      expect(offsets().files['main']?.mtime_ms).toBe(moved.getTime());
+    },
+  );
 });

@@ -1,4 +1,5 @@
-import { err, ok, parseEvent, parseHeader, parseSessionId, parseSrc } from '@internal/contract';
+import { isDeepStrictEqual } from 'node:util';
+import { err, ok, parseEvent, parseHeader, parseJson, parseSessionId, parseSrc } from '@internal/contract';
 import type {
   ArchiveEvent, ArchiveState, ErrorCode, ProjectRef, Result, SessionHeader, SessionId, SourceOffsets,
 } from '@internal/contract';
@@ -128,6 +129,10 @@ interface Plan {
   readonly paths: SessionPaths;
   readonly bytes: string;
   readonly appended: number;
+  /** True if the header and the side file hold their content already, so neither is written. */
+  readonly quiet: boolean;
+  /** True if the offsets file does too: the batch writes no file at all. */
+  readonly unchanged: boolean;
   /** The bytes of the side file, or nothing to write. */
   readonly side: string | undefined;
   /** A new state whose key made a hash in `side`: it is stored before anything else. */
@@ -195,14 +200,24 @@ function knownTail(p: ProjectRef, paths: SessionPaths, knownSeq: number): Result
   return end.value.lastSeq === knownSeq ? readTail(p, paths.events, Math.max(0, knownSeq - 1)) : err('CONCURRENT_CHANGE');
 }
 
-/** The new bytes of the side file. A file of a later version stays as it is. */
-function planSide(p: ProjectRef, paths: SessionPaths, batch: CaptureBatch, state: ArchiveState): Result<string | undefined> {
-  if (batch.side === undefined) return ok(undefined);
+interface NextSide {
+  /** The new bytes of the side file, or nothing to write. */
+  readonly bytes: string | undefined;
+  /** True if the stored file says all that the new bytes say. */
+  readonly same: boolean;
+}
+
+/** The new side file. A file of a later version stays as it is. */
+function planSide(p: ProjectRef, paths: SessionPaths, batch: CaptureBatch, state: ArchiveState): Result<NextSide> {
+  if (batch.side === undefined) return ok({ bytes: undefined, same: true });
   const record = readSideFile(p, paths);
   if (!record.ok) return record;
-  if (record.value.state === 'later') return ok(undefined);
+  if (record.value.state === 'later') return ok({ bytes: undefined, same: true });
   const stored = record.value.state === 'known' ? record.value : undefined;
-  return nextSideFile(stored, batch.side, batch.events.length, Buffer.from(state.hmac_key, 'hex'));
+  const bytes = nextSideFile(stored, batch.side, batch.events.length, Buffer.from(state.hmac_key, 'hex'));
+  if (!bytes.ok) return bytes;
+  const next = parseJson(bytes.value);
+  return next.ok ? ok({ bytes: bytes.value, same: isDeepStrictEqual(next.value, stored?.raw) }) : next;
 }
 
 /**
@@ -254,11 +269,17 @@ function planBatch(p: ProjectRef, batch: CaptureBatch): Result<Plan | undefined>
   if (!source.ok) return source;
   const side = planSide(p, paths.value, batch, loaded.value.state);
   if (!side.ok) return side;
+  // A batch of another agent with no new event compares by content, so a read that found nothing new writes nothing.
+  const quiet = batch.side !== undefined && written.length === 0 && side.value.same
+    && isDeepStrictEqual(updated.value, stored);
+  const nextSource = batch.side?.read === 'part' ? undefined : source.value;
+  const sideBytes = quiet ? undefined : side.value.bytes;
   return ok({
     initial: stored === undefined ? base : undefined, updated: updated.value, paths: paths.value, bytes,
-    appended: written.length, side: side.value,
-    seed: side.value === undefined || loaded.value.stored ? undefined : loaded.value.state,
-    source: batch.side?.read === 'part' ? undefined : source.value, publishing,
+    appended: written.length, quiet,
+    unchanged: quiet && (nextSource === undefined || isDeepStrictEqual(nextSource, offsets.value)), side: sideBytes,
+    seed: sideBytes === undefined || loaded.value.stored ? undefined : loaded.value.state,
+    source: nextSource, publishing,
   });
 }
 
@@ -312,6 +333,8 @@ function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options
   // The generation goes up first, so a crash never leaves changed data under an old generation.
   step('generation');
   if (consent !== undefined && !consent()) return ok(NO_WRITE('refused'));
+  // The generation stays too. The caller goes on from the event count.
+  if (plan.unchanged) return ok({ ...NO_WRITE('nothing'), eventCount: plan.updated.event_count });
   if (plan.seed !== undefined) {
     const seeded = writeState(p, plan.seed);
     if (!seeded.ok) return seeded;
@@ -345,8 +368,10 @@ function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options
     if (!source.ok) return source;
   }
   step('header');
-  const header = writeHeader(p, plan.updated);
-  if (!header.ok) return header;
+  if (!plan.quiet) {
+    const header = writeHeader(p, plan.updated);
+    if (!header.ok) return header;
+  }
   step('publish');
   if (plan.publishing) {
     const published = publishCapture(p, plan.updated.capture_seq);

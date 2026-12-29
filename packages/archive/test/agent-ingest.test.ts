@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
 import { fixtureEvent } from '../../../tests/helpers/capture-batch.js';
-import { called, polled, resulted, running } from '../../../tests/helpers/agent-session.js';
+import { called, polled, resulted, running, storedFiles, writtenSince } from '../../../tests/helpers/agent-session.js';
 import { formSource } from '../../../tests/helpers/form-source.js';
 import type { FormHooks, FormSpec } from '../../../tests/helpers/form-source.js';
 import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
@@ -1096,5 +1096,66 @@ describe('a crash at each write step and a second run', () => {
     expect(side().prompts).toEqual(expected().prompts);
     expect(openPairs()).toEqual({ h1: true });
     expect(offsets()?.files.main).toMatchObject({ offset: rows.length, last_seq: expected().uids.length });
+  });
+});
+
+describe('a read from the start of a session that did not change', () => {
+  const ALL = ['side', 'source', 'header', 'state'];
+  // An open call, an imported row, an unknown row and a dropped row: each gives a fact or a count.
+  const rows = (mark: PromptMark = 'typed', bytes = 120): FormRow[] => [
+    prompt('start', { mark }), call('c1', { cmd: 'ls' }), answer('done', { imported: true, time: null }),
+    unknownRow('new_row', 3, bytes), { ...common(), type: 'dropped', what: 'picture', imported: false },
+  ];
+  /** A source that reads each time from the start, like a database. */
+  const whole = (given: readonly FormRow[], over: Partial<FormSpec> = {}): FormSpec => spec(given, { always: true, ...over });
+
+  it.each([['one batch', {}], ['many batches', { chunk: 1 }]])('writes no file, over %s', async (_name, over) => {
+    await ingest(whole(rows(), over));
+    const before = storedFiles(p, SESSION);
+
+    const result = await ingest(whole(rows(), over));
+
+    expect(result).toMatchObject({ outcome: 'done', added: 0, fromStart: true });
+    expect(writtenSince(p, SESSION, before)).toEqual([]);
+  });
+
+  it('writes the files when only a mark changed', async () => {
+    await ingest(whole(rows()));
+    const before = storedFiles(p, SESSION);
+
+    await ingest(whole(rows('later')));
+
+    expect(writtenSince(p, SESSION, before)).toEqual(ALL);
+    expect(side().prompts).toEqual([[1, 1, 'later']]);
+  });
+
+  it('writes the files when only a count changed', async () => {
+    await ingest(whole(rows()));
+    const before = storedFiles(p, SESSION);
+
+    await ingest(whole(rows('typed', 121)));
+
+    expect(writtenSince(p, SESSION, before)).toEqual(ALL);
+    expect(side().unknown).toEqual([{ type: 'new_row', count: 1, first: 3, bytes: 121 }]);
+  });
+
+  it('stores a new reader version in one write after the last batch', async () => {
+    await ingest(whole(rows()));
+    const before = storedFiles(p, SESSION);
+    const steps: WriteStep[] = [];
+
+    await ingest(whole(rows(), { reader: '2' }), { onStep: step => steps.push(step) });
+
+    expect(writtenSince(p, SESSION, before)).toEqual(ALL);
+    expect([side().reader, steps.filter(step => step === 'side').length]).toEqual(['2', 1]);
+  });
+
+  it('is refused with no consent, and writes no file', async () => {
+    await ingest(whole(rows()));
+    const before = storedFiles(p, SESSION);
+
+    const result = await ingest(whole(rows()), { consent: () => false });
+
+    expect([result.outcome, writtenSince(p, SESSION, before)]).toEqual(['refused', []]);
   });
 });

@@ -1,5 +1,6 @@
 // Sessions of other agents with invented text, stored through the ingest. For the tests of copies and of forget.
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { parseAddedAgent, parseAgentKey } from '@internal/contract';
 import type { PromptMark, ProjectRef, SessionId } from '@internal/contract';
 import type { FormRow, FormSession } from '../../packages/archive/src/agents/form.js';
@@ -11,7 +12,7 @@ import { createIndexer } from '../../packages/archive/src/index/writer.js';
 import { redactText } from '../../packages/archive/src/redact/engine.js';
 import type { RedactionRunner } from '../../packages/archive/src/redact/runner.js';
 import { findHeader } from '../../packages/archive/src/store/headers.js';
-import { pathsForHeader } from '../../packages/archive/src/store/paths.js';
+import { STATE_PATH, pathsForHeader } from '../../packages/archive/src/store/paths.js';
 import { raiseRecordGeneration } from '../../packages/archive/src/store/state.js';
 import { unwrap } from './archive-project.js';
 import { formSource } from './form-source.js';
@@ -90,6 +91,26 @@ export function agentSource(folder: string, spec: AgentSpec): ReturnType<typeof 
 
 export async function agentSession(p: ProjectRef, spec: AgentSpec, options: Partial<IngestOptions> = {}): Promise<IngestResult> {
   return unwrap(await ingestSession(p, agentSource(p.root, spec), { runner: linearRunner, ...options }));
+}
+
+/** Each stored file that a write of the session can touch: its inode, its time and its text. */
+export function storedFiles(p: ProjectRef, sessionId: SessionId): Readonly<Record<string, readonly [number, number, string]>> {
+  const paths = unwrap(pathsForHeader(unwrap(findHeader(p, sessionId))));
+  const { events, side, source, header } = paths;
+  return Object.fromEntries(Object.entries({ events, side, source, header, state: STATE_PATH }).map(([name, path]) => {
+    const file = storePath(p, path);
+    const { ino, mtimeMs } = statSync(file);
+    return [name, [ino, mtimeMs, readFileSync(file, 'utf8')] as const];
+  }));
+}
+
+/** The names of the files of `storedFiles` that were written since `before`. */
+export function writtenSince(
+  p: ProjectRef, sessionId: SessionId, before: ReturnType<typeof storedFiles>,
+): readonly string[] {
+  return Object.entries(storedFiles(p, sessionId))
+    .filter(([name, now]) => !isDeepStrictEqual(before[name], now))
+    .map(([name]) => name);
 }
 
 /**
