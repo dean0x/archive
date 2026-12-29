@@ -525,6 +525,14 @@ describe('tool calls and results', () => {
     expect(allFiles().some(bytes => bytes.includes(password))).toBe(false);
   });
 
+  it('drops the result of a call in the Docker folder that the session runs in', async () => {
+    const read = call('d1', { cmd: 'cat config.json' });
+    await ingest(spec([read, resultOf('d1', listed)], { session: session({ folder: '/home/me/.docker' }) }));
+
+    expect(texts().slice(1)).toEqual(['[DROPPED:secret-file]']);
+    expect(allFiles().some(bytes => bytes.includes(password))).toBe(false);
+  });
+
   it('drops and counts a result with no call', async () => {
     await ingest(spec([prompt('go'), resultOf('lost', listed)]));
 

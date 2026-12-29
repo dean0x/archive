@@ -199,6 +199,30 @@ describe('the judgement of a call of another agent', () => {
   });
 });
 
+describe('the listed file of the Docker folder', () => {
+  it.each([
+    [CODEX, 'exec_command', '{"cmd": "cat config.json", "workdir": "/home/me/.docker"}'],
+    [CODEX, 'exec_command', '{"cmd": "true\\ncat config.json", "workdir": "/home/me/.docker"}'],
+    [OPENCODE, 'bash', { command: 'cd ~/.docker && cat config.json' }],
+    [CLINE, 'run_commands', { commands: ['cd ~/.docker', 'cat config.json'] }],
+    [PI, 'open_file', { dir: '/home/me/.docker', name: 'config.json' }],
+  ])('hits for %s and its tool %s, also if the folder and the name stand apart', (from, tool, args) => {
+    expect(ruled(from, tool, args)).toMatchObject({ hit: true, results: [LISTED_FILE_DROP] });
+  });
+
+  it('hits if the folder is the current one', () => {
+    const args = { command: 'cat config.json' };
+    const use = toolUseOf(OPENCODE, 'bash', args);
+    expect(judgeAgentUse(use, args, '/home/me/.docker').hit).toBe(true);
+    expect(judgeAgentUse(use, args, '/home/me/app').hit).toBe(false);
+  });
+
+  it('does not judge the lines of a patch', () => {
+    const args = patch('*** Update File: notes.md', '@@', '+cd .docker; cat config.json');
+    expect(ruled(CODEX, 'apply_patch', args).hit).toBe(false);
+  });
+});
+
 describe('a file that the person attaches in Cline', () => {
   // The reader gives the block as a call of class `read` with the path, and the content as its result.
   const attached = (path: string, content: string) => {

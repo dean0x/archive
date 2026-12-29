@@ -17,7 +17,7 @@ export interface FormSession {
   readonly agent: AgentKey | AddedAgent;
   readonly way: AgentWay;
   readonly nativeId: string;
-  /** For the project check of the caller. It is never stored. */
+  /** For the project check of the caller and for the rule for secret files. It is never stored. */
   readonly folder: string;
   readonly startedAt: FormTime;
   readonly productVersion: string | null;

@@ -298,14 +298,22 @@ function namesListedUse({ class: toolClass, paths, commands }: ToolUse, input: u
 /**
  * Judge one tool call of an agent other than Claude Code, by the use that its table reads. `input` is the argument as
  * the agent stored it. A hit keeps only the paths and the commands of the use. A hit on a use of the class `unknown`
- * keeps nothing of the input.
+ * keeps nothing of the input. `cwd` is the current folder of the call, if it is known.
  */
-export function judgeAgentUse(use: ToolUse, input: unknown): ToolUseJudgement {
+export function judgeAgentUse(use: ToolUse, input: unknown, cwd = ''): ToolUseJudgement {
+  const inDockerDir = () => namesDockerParts(placesText(agentPlacesOf(use, input), cwd));
   if (use.class === 'unknown') {
-    return namesListedInEachText(input) ? { hit: true, input: LISTED_FILE_DROP } : { hit: false, input };
+    return namesListedInEachText(input) || inDockerDir() ? { hit: true, input: LISTED_FILE_DROP } : { hit: false, input };
   }
-  const hit = namesListedUse(use, input);
+  const hit = namesListedUse(use, input) || inDockerDir();
   return { hit, input: hit ? { paths: use.paths, commands: use.commands } : input };
+}
+
+/** The values of a call that can name a file. A shell call can also name its folder in a field of its own. */
+function agentPlacesOf(use: ToolUse, input: unknown): unknown {
+  const decoded = typeof input === 'string' ? decodedJson(input) ?? input : input;
+  if (use.class === 'shell' || use.class === 'unknown') return decoded;
+  return [use.paths, pathOnly(fieldsOf(decoded) ?? {})];
 }
 
 /** The form that `judgeAgentUse` keeps of a dropped call: the marker, or only the paths and the commands. */

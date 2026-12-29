@@ -294,7 +294,7 @@ export function refitPieces(
 }
 
 /** Only `typed` becomes `user`. The caller of `archive add` proves nothing, and neither does a subagent or our text. */
-function markOf(context: Pick<Context, 'source'>,row: Extract<FormRow, { type: 'prompt' }>): PromptMark {
+function markOf(context: Pick<Context, 'source'>, row:Extract<FormRow, { type: 'prompt' }>): PromptMark {
   if (row.sub !== null || OWN_FRAMES.some(frame => row.text.includes(frame))) return 'no';
   return context.source.session.way === 'add' && row.mark === 'typed' ? 'claimed' : row.mark;
 }
@@ -375,7 +375,7 @@ function draftOf(
     case 'tool_call': {
       const callId = storedCallId(context, row.callId);
       const use = context.source.session.way === 'add' ? UNKNOWN_USE : row.use;
-      const verdict = judgeAgentUse(use, row.input);
+      const verdict = judgeAgentUse(use, row.input, context.source.session.folder);
       openAgentCall(run.open, callId, verdict.hit);
       run.tools.set(callId, row.tool);
       // The key of a dropped text holds the call id and the marker, never the text.

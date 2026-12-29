@@ -19,6 +19,7 @@ import { storePath } from '../src/guards.js';
 import { createIndexer } from '../src/index/writer.js';
 import { checkActiveProject } from '../src/project.js';
 import { search, show } from '../src/recall/engine.js';
+import { isTaskKey } from '../src/redact/late-output.js';
 import {
   fullSideLists, nextSideFile, readSideFile, sideFileUpTo, storedNativeId, storedRowType,
 } from '../src/store/agent-file.js';
@@ -411,6 +412,12 @@ describe('text from another agent', () => {
     expect(storedNativeId(KEY, 'ses_0123abcd')).toBe('ses_0123abcd');
     expect(storedNativeId(KEY, 'a'.repeat(201))).toMatch(HASHED);
     expect(storedNativeId(KEY, 'a'.repeat(201))).not.toBe(storedNativeId(KEY, 'a'.repeat(202)));
+  });
+
+  it('never gives an id the form of a background task in the open pairs', () => {
+    expect(isTaskKey('task:b1a2b3c4d')).toBe(true);
+    expect(storedNativeId(KEY, 'task:b1a2b3c4d')).toMatch(HASHED);
+    expect(isTaskKey(storedNativeId(KEY, 'task:b1a2b3c4d'))).toBe(false);
   });
 
   it('keeps a stored hash as it is', () => {
