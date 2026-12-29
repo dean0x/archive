@@ -176,6 +176,110 @@ describe.runIf(ACTIVE)(`codex exec ${VERSION}`, () => {
 
 });
 
+// A command that still runs when its first result comes. A later call of `write_stdin` brings back its output.
+const SLOW_COMMAND = 'sleep 3; echo Invented late line.';
+const SLOW_ARGUMENTS = JSON.stringify({ cmd: SLOW_COMMAND, yield_time_ms: 250 });
+const RUNNING = /Process running with session ID (\d+)/u;
+
+describe.runIf(ACTIVE)(`codex app-server ${VERSION}, a command that goes on`, () => {
+  let scratch: Scratch;
+  let model: FakeModel;
+  let rows: Row[] = [];
+  let sessionId = '';
+  let writeStdin: Readonly<Record<string, any>> | undefined;
+  const asked: unknown[] = [];
+  const declined: Message[] = [];
+
+  beforeAll(async () => {
+    scratch = createScratch('codex-late');
+    model = await startFakeModel();
+    const installed = await scratch.install('codex', '@openai/codex', VERSION);
+    const binary = join(installed, '..', 'codex-darwin-arm64', 'vendor', 'aarch64-apple-darwin', 'bin', 'codex');
+    const codexHome = scratch.folder('home', '.codex');
+    writeFileSync(join(codexHome, 'config.toml'), [
+      'model = "gpt-5.5"', 'model_provider = "fake"', 'check_for_update_on_startup = false',
+      '[model_providers.fake]', 'name = "fake"', `base_url = "${model.url}"`, 'wire_api = "responses"',
+      'request_max_retries = 0', 'stream_max_retries = 0', '[analytics]', 'enabled = false', '',
+    ].join('\n'));
+    const env = scratch.env({ CODEX_HOME: codexHome });
+    const server = await connectAppServer(
+      scratch.start(binary, ['app-server'], { env, cwd: scratch.work, timeoutMs: 120_000 }),
+      question => {
+        if (question.method !== 'item/commandExecution/requestApproval') {
+          declined.push(question);
+          return undefined;
+        }
+        asked.push(question.params?.command);
+        if (question.params?.command === `/bin/zsh -lc '${SLOW_COMMAND}'`) return { decision: 'accept' };
+        declined.push(question);
+        return { decision: 'decline' };
+      },
+    );
+    const thread = await server.call('thread/start', { cwd: scratch.work, approvalPolicy: 'untrusted', sandbox: 'workspace-write' });
+    // The arguments of the second call are known only when the first result names the session.
+    const poll = { id: 'call_poll', name: 'write_stdin', args: '' };
+    model.next(
+      { calls: [{ id: 'call_slow', name: 'exec_command', args: SLOW_ARGUMENTS }] },
+      {
+        calls: [poll],
+        when: body => {
+          sessionId = RUNNING.exec(inputOf(body))?.[1] ?? '';
+          poll.args = JSON.stringify({ session_id: Number(sessionId), chars: '', yield_time_ms: 10_000 });
+          return sessionId !== '';
+        },
+      },
+      { text: 'Invented answer after the command.' },
+    );
+    const started = await server.call('turn/start', { threadId: thread.thread.id, input: [{ type: 'text', text: PROMPT }] });
+    await server.notice('turn/completed', params => params.turn.id === started.turn.id);
+    await server.close();
+    rows = readFileSync(thread.thread.path, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Row);
+    const listed = (model.requests.find(request => Array.isArray(request.body.tools))?.body.tools ?? []) as any[];
+    writeStdin = listed.find(tool => tool.name === 'write_stdin');
+  }, 600_000);
+
+  afterAll(async () => {
+    scratch?.close();
+    await model?.close();
+    await pause(300);
+    expect(scratch?.leftPrograms() ?? []).toEqual([]);
+  });
+
+  const responses = (id: string): Row['payload'][] =>
+    rows.filter(row => row.type === 'response_item' && row.payload.call_id === id).map(row => row.payload);
+
+  it('asks only for the invented command, and the script accepts it', () => {
+    expect(asked).toEqual([`/bin/zsh -lc '${SLOW_COMMAND}'`]);
+    expect(declined).toEqual([]);
+    expect(model.waiting()).toBe(0);
+  });
+
+  it('offers write_stdin with a session id that is a number', () => {
+    expect(writeStdin?.parameters.properties.session_id.type).toBe('number');
+    expect(Object.keys(writeStdin?.parameters.properties).sort())
+      .toEqual(['chars', 'max_output_tokens', 'session_id', 'yield_time_ms']);
+  });
+
+  it('names the session of a command that still runs in the header of its first result', () => {
+    const [call, result] = responses('call_slow');
+    expect(call).toMatchObject({ type: 'function_call', name: 'exec_command', arguments: SLOW_ARGUMENTS });
+    expect(sessionId).toMatch(/^\d+$/u);
+    expect(result?.output).toMatch(new RegExp(
+      `^Chunk ID: \\w+\\nWall time: [\\d.]+ seconds\\nProcess running with session ID ${sessionId}\\nOriginal token count: 0\\nOutput:\\n$`, 'u',
+    ));
+  });
+
+  it('brings the later output as the result of write_stdin, with the same header and an exit code', () => {
+    const [call, result] = responses('call_poll');
+    expect(call).toMatchObject({ type: 'function_call', name: 'write_stdin' });
+    expect(JSON.parse(call?.arguments)).toEqual({ session_id: Number(sessionId), chars: '', yield_time_ms: 10_000 });
+    expect(result?.type).toBe('function_call_output');
+    expect(result?.output).toMatch(
+      /^Chunk ID: \w+\nWall time: [\d.]+ seconds\nProcess exited with code 0\nOriginal token count: \d+\nOutput:\nInvented late line\.\n$/u,
+    );
+  });
+});
+
 // The second probe drives `codex app-server`. It runs the same invented session once in each history mode, then resumes,
 // compacts and reverts it, and at the end it migrates the legacy file.
 
