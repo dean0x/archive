@@ -1,10 +1,11 @@
-import { checkActiveProject, forgetSessions, matchSessions } from '@internal/archive';
-import { ERROR_CODES, err, ok, parseSessionId } from '@internal/contract';
+import { checkActiveProject, forgetSessions, matchSessions, planForget } from '@internal/archive';
+import type { ForgetSelection } from '@internal/archive';
+import { ERROR_CODES, err, isAddedAgent, ok } from '@internal/contract';
 import type { ErrorCode, ForgetParticipant, ProjectRef, Result, SessionId } from '@internal/contract';
 import { registry as defaultRegistry } from '../registry.js';
 import type { Registration } from '../registry.js';
 import { loadRegistrations } from './load.js';
-import { counted, failure, success } from './types.js';
+import { counted, failure } from './types.js';
 import type { CommandResult } from './types.js';
 
 /** The most sessions that one forget takes. It equals the bound of the archive forget, so a list is refused before any participant runs. */
@@ -16,6 +17,24 @@ const MAX_HITS = 10_000;
 const ITEM_ID = /^[a-z0-9][a-z0-9-]{0,127}$/u;
 export const SOURCE_NOTICE = 'The source transcript keeps the text until Claude Code deletes it.';
 const NOT_CLEAN = 'not clean: the search did not finish';
+const AMBIGUOUS = 'not done: the native id fits more than one session. Use a full session id.';
+const AGENT_LABELS: ReadonlyMap<string, string> = new Map([
+  ['codex', 'Codex'], ['opencode', 'OpenCode'], ['goose', 'Goose'], ['pi', 'Pi'], ['kimi-code', 'Kimi Code'],
+  ['qwen-code', 'Qwen Code'], ['gemini-cli', 'Gemini CLI'], ['crush', 'Crush'], ['cline', 'Cline'], ['aider', 'Aider'],
+  ['copilot-cli', 'Copilot CLI'],
+]);
+
+/** The line that says who still has the text of a session of this agent. */
+function sourceNotice(agent: string): string {
+  if (agent === 'claude-code') return SOURCE_NOTICE;
+  const label = AGENT_LABELS.get(agent) ?? (isAddedAgent(agent) ? agent : 'another agent');
+  const line = `The source files of ${label} keep the text until ${label} deletes them.`;
+  return agent === 'copilot-cli' ? `${line} The Copilot server also keeps a copy.` : line;
+}
+
+// With no agent of a record, the line is the one of Claude Code.
+const sourceNotices = (agents: readonly string[]): readonly string[] =>
+  (agents.length === 0 ? [SOURCE_NOTICE] : [...new Set(agents.map(sourceNotice))]);
 
 export interface ForgetContext {
   readonly cwd: string;
@@ -48,17 +67,11 @@ function forgetParticipants(registrations: readonly Registration[]): readonly Fo
   return registrations.flatMap(registration => (registration.forget === undefined ? [] : [registration.forget]));
 }
 
-/** A list of session ids, checked once, so that every participant and the archive get the same list: no repeat, in order. */
-function parseSessionIds(args: readonly string[]): Result<readonly SessionId[]> {
+/** The names that the person gave: session ids or native ids, no repeat, in order. An option is no name. */
+function parseSessionIds(args: readonly string[]): Result<readonly string[]> {
   if (args.length === 0) return err('BAD_INPUT');
   if (args.length > MAX_FORGET_IDS) return err('INPUT_TOO_LARGE');
-  const ids = new Set<SessionId>();
-  for (const arg of args) {
-    const id = parseSessionId(arg);
-    if (!id.ok) return id;
-    ids.add(id.value);
-  }
-  return ok([...ids]);
+  return args.some(arg => arg.startsWith('-')) ? err('BAD_INPUT') : ok([...new Set(args)]);
 }
 
 interface Prepared {
@@ -94,29 +107,53 @@ function completeAll(p: ProjectRef, prepared: readonly Prepared[], outcome: { re
   return first;
 }
 
+/** One line for each copy that stays, with the command that forgets it. */
+function copyLines(plan: Extract<ForgetSelection, { kind: 'plan' }>): readonly string[] {
+  const lines = (label: string, ids: readonly SessionId[]): readonly string[] =>
+    ids.map(id => `${label}: ${id}. To forget it: archive forget ${id}`);
+  return [
+    ...lines('copy with its own turns, not deleted', plan.kept),
+    ...lines('likely copy, not deleted', plan.likely),
+    ...lines('possible copy, not deleted', plan.possible),
+  ];
+}
+
 /**
- * `forget <session_id>...` (contract 9.1a, 7.5). The order is the one of the contract: `prepare` of every participant,
- * then the archive forget, then `complete` of every prepared participant with the outcome of the archive. Each module
- * loads first, so a failed load stops the run before any participant or the archive acts. A retry after any failure
- * runs every step again; the archive finishes a delete that stopped.
+ * `forget <name>...` (contract 9.1a, 7.5). A name is a session id or a native id. The plan adds each certain copy that
+ * holds imported turns only; a copy that stays is named, and the exit code is then 1. The order is the one of the
+ * contract: `prepare` of every participant with the final ids, then the archive forget, then `complete` of every
+ * prepared participant with the outcome of the archive. Each module loads first, so a failed load stops the run before
+ * any participant or the archive acts. A retry after any failure runs every step again; the archive finishes a delete
+ * that stopped.
  */
 async function forgetIds(args: readonly string[], context: ForgetContext): Promise<CommandResult> {
-  const ids = parseSessionIds(args);
-  if (!ids.ok) return failure(ids.error.code);
+  const names = parseSessionIds(args);
+  if (!names.ok) return failure(names.error.code);
   const project = checkActiveProject(context.cwd);
   if (!project.ok) return failure(project.error.code);
   const p = project.value;
   const registry = context.registry ?? defaultRegistry;
   const modules = await loadRegistrations(registry);
   if (!modules.ok) return failure(modules.error.code);
-  const prepared = prepareAll(p, forgetParticipants(registry), ids.value);
+  const planned = await planForget(p, names.value);
+  if (!planned.ok) return failure(planned.error.code);
+  const plan = planned.value;
+  if (plan.kind === 'ambiguous') {
+    return { exitCode: 1, stdout: [], stderr: [AMBIGUOUS, ...plan.fits.map(id => `session ${id}#1`)] };
+  }
+  if (plan.sessions.length > MAX_FORGET_IDS) return failure('INPUT_TOO_LARGE');
+  const prepared = prepareAll(p, forgetParticipants(registry), plan.sessions);
   if (!prepared.ok) return failure(prepared.error.code);
-  const archived = await forgetSessions(p, ids.value);
+  const archived = await forgetSessions(p, plan.sessions);
   const completed = completeAll(p, prepared.value, { ok: archived.ok });
   if (!archived.ok) return failure(archived.error.code);
   if (!completed.ok) return failure(completed.error.code);
-  const { sessions } = archived.value;
-  return success(`forgot ${counted(sessions, 'session')}`, SOURCE_NOTICE);
+  const copies = copyLines(plan);
+  return {
+    exitCode: copies.length === 0 ? 0 : 1,
+    stdout: [`forgot ${counted(archived.value.sessions, 'session')}`, ...copies, ...sourceNotices(plan.agents)],
+    stderr: [],
+  };
 }
 
 function parseRegex(args: readonly string[]): Result<RegExp> {
@@ -187,7 +224,7 @@ async function matchIds(args: readonly string[], context: ForgetContext): Promis
   const clean = complete && found.length === 0;
   return {
     exitCode: complete ? 0 : 1,
-    stdout: [...(clean ? ['clean'] : found), SOURCE_NOTICE],
+    stdout: [...(clean ? ['clean'] : found), ...sourceNotices(archived.value.agents ?? [])],
     stderr: complete ? [] : [NOT_CLEAN],
   };
 }

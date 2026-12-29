@@ -9,6 +9,7 @@ import { withMaintLockAsync } from '../../archive/src/lock.js';
 import { findHeader } from '../../archive/src/store/headers.js';
 import { pathsForHeader } from '../../archive/src/store/paths.js';
 import { readTombstones } from '../../archive/src/store/tombstones.js';
+import { agentSession, replied, said } from '../../../tests/helpers/agent-session.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
@@ -209,6 +210,84 @@ describe('forget', () => {
     } finally {
       rmSync(bare, { recursive: true, force: true });
     }
+  });
+});
+
+describe('forget in a store with sessions of other agents', () => {
+  const FIRST = 'move the deploy script to the tools folder';
+  const SECOND = 'then run it once against the staging copy';
+  const messages = [said(FIRST), replied('done'), said(SECOND)];
+  const origin = { agent: 'codex', nativeId: 'orig-1' };
+  const otherNotice = (label: string): string => `The source files of ${label} keep the text until ${label} deletes them.`;
+  const named = (label: string, id: string): string => `${label}: ${id}. To forget it: archive forget ${id}`;
+
+  it('deletes the named session and a copy of imported turns only, names the others and exits with 1', async () => {
+    // The first copy is read before its original, so it holds the imported turns.
+    const imports = messages.map(row => ({ ...row, imported: true }) as typeof row);
+    const onlyImported = await agentSession(p, { agent: 'pi', nativeId: 'copy-1', rows: imports, copyOf: origin });
+    const original = await agentSession(p, { ...origin, rows: messages });
+    const ownTurns = await agentSession(p, {
+      agent: 'pi', nativeId: 'copy-2', rows: [...imports, said('now write the release notes for it')], copyOf: origin,
+    });
+    const likely = await agentSession(p, { agent: 'qwen-code', nativeId: 'likely-1', rows: messages });
+    const log: string[] = [];
+
+    const result = await run(['orig-1'], [participant('one', log)]);
+
+    expect(result).toEqual({
+      exitCode: 1,
+      stdout: [
+        'forgot 2 sessions',
+        named('copy with its own turns, not deleted', ownTurns.sessionId),
+        named('likely copy, not deleted', likely.sessionId),
+        otherNotice('Codex'), otherNotice('Pi'),
+      ],
+      stderr: [],
+    });
+    expect(log[0]).toBe(`prepare:one:${original.sessionId},${onlyImported.sessionId}:record=true`);
+    expect([original, onlyImported, ownTurns, likely].map(one => hasRecord(one.sessionId))).toEqual([false, false, true, true]);
+  });
+
+  it('refuses a native id that fits two sessions with both citations, and changes nothing', async () => {
+    const one = await agentSession(p, { agent: 'codex', nativeId: 'shared-7', rows: messages });
+    const two = await agentSession(p, { agent: 'pi', nativeId: 'shared-7', rows: [said('a different message of some length')] });
+    const before = snapshot(root);
+    const log: string[] = [];
+
+    const result = await run(['shared-7'], [participant('one', log)]);
+
+    expect(result).toMatchObject({ exitCode: 1, stdout: [] });
+    expect(result.stderr[0]).toBe('not done: the native id fits more than one session. Use a full session id.');
+    expect(result.stderr.slice(1).sort()).toEqual([`session ${one.sessionId}#1`, `session ${two.sessionId}#1`].sort());
+    expect(log).toEqual([]);
+    expect(snapshot(root)).toEqual(before);
+  });
+
+  it('names the server copy of Copilot CLI', async () => {
+    const session = await agentSession(p, { agent: 'copilot-cli', nativeId: 'cop-1', rows: messages });
+
+    const result = await run([session.sessionId]);
+
+    expect(result.stdout).toEqual([
+      'forgot 1 session', `${otherNotice('Copilot CLI')} The Copilot server also keeps a copy.`,
+    ]);
+    expect(result.exitCode).toBe(0);
+  });
+
+  it('keeps the notice of Claude Code for a session of Claude Code next to one of another agent', async () => {
+    await agentSession(p, { agent: 'codex', nativeId: 'orig-1', rows: messages });
+
+    const result = await run([SESSION, 'orig-1']);
+
+    expect(result.stdout).toEqual(['forgot 2 sessions', SOURCE_NOTICE, otherNotice('Codex')]);
+  });
+
+  it('names the agent of a session that --match lists', async () => {
+    const session = await agentSession(p, { agent: 'codex', nativeId: 'orig-1', rows: [said('the numbat line of the notes')] });
+
+    const result = await run(['--match', 'numbat']);
+
+    expect(result.stdout).toEqual([`session ${session.sessionId}`, otherNotice('Codex')]);
   });
 });
 
