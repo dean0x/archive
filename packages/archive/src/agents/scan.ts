@@ -459,8 +459,21 @@ function checkOne(round: Round, found: Found): Result<{ readonly faulty: boolean
   }
 }
 
+/**
+ * The decision is read again before each session and each write of it. `yes` means that the file is valid, `off` does
+ * not name the agent, and the entry of the agent is the one of the start of the round.
+ */
+function coverNow(p: ProjectRef, { reader, cover }: Agent): 'yes' | 'no' | 'managed' {
+  const now = readDecision(p);
+  if (now.state !== 'valid') return now.state === 'managed' ? 'managed' : 'no';
+  const { off, agents } = now.decision;
+  const entry = Object.hasOwn(agents, reader.agent) ? agents[reader.agent] : undefined;
+  return !off.includes(reader.agent) && JSON.stringify(entry) === cover ? 'yes' : 'no';
+}
+
 interface Read {
-  readonly entry: CacheEntry;
+  /** None for a session whose agent the decision no longer covers. Its present entry stays, to be read later. */
+  readonly entry?: CacheEntry;
   readonly added: number;
   readonly bytes: number;
   readonly faulty?: boolean;
@@ -488,9 +501,16 @@ async function readSession(round: Round, found: Found, entry: Ours, notes: 'yes'
     return ok({ entry: notOurs(round, found.key, owner), added: 0, bytes: 0 });
   }
   const read = counted(withoutOtherProjects(round, found.agent, source.value));
-  const { consent, waitMs, clock, indexer, onStep, pause, maxKeys } = options;
+  const { waitMs, clock, indexer, onStep, pause, maxKeys } = options;
+  let uncovered = false;
+  const consent = (): boolean => {
+    if (options.consent?.() === false) return false;
+    const covered = coverNow(p, found.agent);
+    uncovered ||= covered === 'no';
+    return covered === 'yes';
+  };
   const result = await ingestSession(p, read.source, {
-    runner: options.runner(), notes, ...(consent === undefined ? {} : { consent }),
+    runner: options.runner(), notes, consent,
     ...(waitMs === undefined ? {} : { waitMs }), ...(clock === undefined ? {} : { clock }),
     ...(indexer === undefined ? {} : { indexer }), ...(onStep === undefined ? {} : { onStep }),
     ...(pause === undefined ? {} : { pause }), ...(maxKeys === undefined ? {} : { maxKeys }),
@@ -505,7 +525,8 @@ async function readSession(round: Round, found: Found, entry: Ours, notes: 'yes'
     return ok({ entry: failed(round, found, entry, code, again), added: 0, bytes: read.bytes(), faulty: stored });
   }
   const { outcome, added } = result.value;
-  if (outcome === 'refused') return err('NOT_ACTIVE');
+  // A change of the decision ends the sessions of that agent only. Each other refusal ends the worker.
+  if (outcome === 'refused') return uncovered ? ok({ added, bytes: read.bytes() }) : err('NOT_ACTIVE');
   // Only a send of `add` gives these two, so a reader never does.
   const state = outcome === 'unsafe' || outcome === 'not-admitted' ? 'failed' : outcome;
   return ok({ entry: { ...entry, state, sig: found.sig, pass: round.pass }, added, bytes: read.bytes() });
@@ -644,6 +665,9 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   for (const { found, entry } of queue) {
     if (tooFaulty()) break;
     if (!current()) return err('NOT_ACTIVE');
+    const covered = coverNow(round.p, found.agent);
+    if (covered === 'managed') return err('NOT_ACTIVE');
+    if (covered === 'no') continue;
     if (tombstoned.has(entry.id)) {
       set(round, found.key, { ...entry, state: 'tombstoned', sig: found.sig });
       continue;
@@ -661,7 +685,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     if (mayRead(round, found.session) !== 'yes') continue;
     const read = await readOne(round, found, entry, notes.has(found.key) ? 'yes' : 'skip');
     if (!read.ok) return read;
-    set(round, found.key, read.value.entry);
+    if (read.value.entry !== undefined) set(round, found.key, read.value.entry);
     if (read.value.faulty === true) faulty += 1;
     files += found.session.files.length;
     bytes += read.value.bytes;

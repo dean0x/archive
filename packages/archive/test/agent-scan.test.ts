@@ -31,6 +31,7 @@ import { AGENT_TABLE } from '../src/agents/table.js';
 import type { AgentTable } from '../src/agents/table.js';
 import { forgetSessions } from '../src/forget.js';
 import { guardPath, storePath } from '../src/guards.js';
+import { writeProjectMode } from '../src/install/project-mode.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
 import { readSideFile } from '../src/store/agent-file.js';
@@ -1046,6 +1047,96 @@ describe('the scan', () => {
       expect(JSON.parse(readFileSync(storePath(p, AGENTS_CACHE_PATH), 'utf8')).held)
         .toEqual([unwrap(sessionIdFor('add', 'my-agent' as AgentKey, 'held-run'))]);
       expect([counts(report)?.stored, counts(report)?.held]).toEqual([1, 0]);
+    });
+  });
+
+  describe('a change of the decision during a round', () => {
+    const table = activeIn('codex', 'opencode');
+    const decisionText = (): string => readFileSync(storePath(p, AGENTS_PATH), 'utf8');
+    const putDecision = (text: string): void => writeFileSync(storePath(p, AGENTS_PATH), text, { mode: 0o600 });
+    const edited = (change: (file: { agents: Record<string, object>; off: string[] }) => void): void => {
+      const file = JSON.parse(decisionText()) as { agents: Record<string, object>; off: string[] };
+      change(file);
+      putDecision(JSON.stringify(file));
+    };
+
+    /** A reader that runs `change` when the rows of its first read are asked for. */
+    function changing(reader: AgentReader, change: () => void): AgentReader {
+      let changed = false;
+      return {
+        ...reader,
+        source: (session, key) => {
+          const made = reader.source(session, key);
+          if (!made.ok) return made;
+          return ok({
+            ...made.value,
+            open: offsets => {
+              const read = made.value.open(offsets);
+              if (!read.ok) return read;
+              return ok({
+                ...read.value,
+                next: () => {
+                  if (!changed) change();
+                  changed = true;
+                  return read.value.next();
+                },
+              });
+            },
+          });
+        },
+      };
+    }
+
+    /** Two new sessions of Codex, and an older one of a second agent. */
+    function twoAgents(change: () => void) {
+      for (const n of [1, 2]) mine(n, { at: day(25 + n) });
+      init(table);
+      const { calls, readers } = spied();
+      const second = invented('opencode', [{ id: 'o1', start: day(22) }]);
+      const reader = changing(readers[0] as AgentReader, change);
+      const secondStored = (): boolean => findHeader(p, idOf('o1', unwrap(parseAgentKey('opencode')))).ok;
+      return { calls, readers: [reader, second], secondStored };
+    }
+
+    it.each([
+      ['off names the agent', () => edited(file => { file.off = ['codex']; })],
+      ['the entry of the agent is another one', () => edited(file => {
+        file.agents['codex'] = { since: day(28), scope: 'from-update' };
+      })],
+    ])('stores nothing more of an agent once %s, and goes on with another agent', async (_name, change) => {
+      const { calls, readers, secondStored } = twoAgents(change);
+
+      const report = await run({ table, readers });
+
+      expect([report.added > 0, stored(1, 2), secondStored(), calls.source.length]).toEqual([true, [false, false], true, 1]);
+      expect(entries().filter(entry => entry.kind === 'ours').map(entry => entry.state).toSorted())
+        .toEqual(['done', 'todo', 'todo']);
+      expect(log()).toBe('');
+    });
+
+    it('stores the sessions when the agent comes back', async () => {
+      const { readers } = twoAgents(() => edited(file => { file.off = ['codex']; }));
+      await run({ table, readers });
+      edited(file => { file.off = []; });
+
+      await run({ table, readers });
+
+      expect(stored(1, 2)).toEqual([true, true]);
+    });
+
+    it('stores nothing more with a damaged file, and gives no error', async () => {
+      const { calls, readers, secondStored } = twoAgents(() => putDecision('{'));
+
+      const report = await run({ table, readers });
+
+      expect([report.added, stored(1, 2), secondStored(), calls.source.length]).toEqual([0, [false, false], false, 1]);
+      expect(entries().filter(entry => entry.kind === 'ours').map(entry => entry.state)).toEqual(['todo', 'todo', 'todo']);
+    });
+
+    it('ends with NOT_ACTIVE when the project turned managed', async () => {
+      const { readers } = twoAgents(() => unwrap(withLock(p, 0, 2_000, () => writeProjectMode(p, true))));
+
+      expect(await scanned({ table, readers })).toEqual({ ok: false, error: expect.objectContaining({ code: 'NOT_ACTIVE' }) });
     });
   });
 
