@@ -80,11 +80,17 @@ function readUsage(store: Store, tx: ReadTx, nowMs: number): ShellResult<DailyUs
   const lost = Math.max(unmatched.filter(stamp => countsToday(nowMs, stamp)).length, damagedToday);
   calls += lost;
   tokens += lost * FULL_PACK_TOKEN_ESTIMATE;
-  const recent = int(tx.get(`SELECT count(*) AS n FROM slots WHERE state != 'freed' AND abs(? - reserved_ms) < ?`,
-    nowMs, SLOT_DAY_MS) ?? {}, 'n');
-  if (recent === undefined) return damaged();
+  const slotsAfter = (ms: number) => int(tx.get(`SELECT count(*) AS n FROM slots WHERE state != 'freed'
+    AND abs(? - reserved_ms) < ? AND reserved_ms > ?`, nowMs, SLOT_DAY_MS, ms) ?? {}, 'n');
+  const recent = slotsAfter(nowMs - SLOT_DAY_MS);
+  // The slots of today are still younger than 24 hours when the next UTC day starts.
+  const today = slotsAfter(dayOf(nowMs) * SLOT_DAY_MS);
+  if (recent === undefined || today === undefined) return damaged();
   const daily = waitedToday(tx, nowMs) || calls >= MAX_SLOTS_PER_DAY || tokens >= DAILY_TOKEN_LIMIT;
-  const notice = daily ? WAIT_NOTICE : recent >= MAX_SLOTS_PER_DAY ? ROLLING_NOTICE : null;
+  // Name the limit that ends last.
+  const rolling = (daily ? today : recent) >= MAX_SLOTS_PER_DAY;
+  const dailyNotice = daily ? WAIT_NOTICE : null;
+  const notice = rolling ? ROLLING_NOTICE : dailyNotice;
   return ok(Object.freeze({
     calls, tokens, callLimit: MAX_SLOTS_PER_DAY, tokenLimit: DAILY_TOKEN_LIMIT, waiting: notice !== null, notice,
   }));

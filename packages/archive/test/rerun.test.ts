@@ -100,6 +100,27 @@ describe('the stored text', () => {
     expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([text, 'opaque text']);
   });
 
+  it('drops the stored later output of a background command that is a hit or that is not known', async () => {
+    const started = (id: string) => `Command running in background with ID: ${id}. Output is being written to: /x/tasks/${id}.output`;
+    const calls: readonly [string, string, string][] = [
+      ['Bash', '{"command":"cat .env"}', started('b1hit0001')], ['Bash', '{"command":"npm test"}', started('b2cleaned')],
+      ['BashOutput', '{"bash_id":"b1hit0001"}', 'opaque one'], ['BashOutput', '{"bash_id":"b2cleaned"}', 'tests pass'],
+      ['TaskOutput', '{"task_id":"b3unknown"}', 'opaque two'],
+    ];
+    const events = calls.flatMap(([tool, input, result], n) => [
+      { ...fixtureEvent(2 * n, input), tool, tool_use_id: `tu_${n}`, kind: 'tool_use' as const },
+      { ...fixtureEvent(2 * n + 1, result), tool, tool_use_id: `tu_${n}`, kind: 'tool_result' as const },
+    ]);
+    const note = '<task-notification><task-id>b1hit0001</task-id><event>opaque three</event></task-notification>';
+    const base = fixtureBatch(SESSION, 0, 11, { redactionVersion: 2 });
+    unwrap(writeBatch(p, { ...base, events: [...events, { ...fixtureEvent(10, note), kind: 'system' }] }, { indexer: createIndexer() }));
+    expect(unwrap(await rerun())).toMatchObject({ sessions: 1, current: 0 });
+    expect(storedEvents(p, SESSION).filter(event => event.kind !== 'tool_use').map(event => event.text)).toEqual([
+      LISTED_FILE_DROP, started('b2cleaned'), LISTED_FILE_DROP, 'tests pass', LISTED_FILE_DROP, LISTED_FILE_DROP,
+    ]);
+    expect(leaks('opaque')).toEqual([]);
+  });
+
   it('redacts every event, keeps every seq and raises redaction and the floor last', async () => {
     oldSession();
     expect(leaks(SECRET).length).toBeGreaterThan(0);

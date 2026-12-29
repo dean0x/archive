@@ -14,7 +14,7 @@ export type TextKind = 'user' | 'assistant' | 'summary' | 'system';
 export type MappedBlock =
   | { readonly type: 'text'; readonly index: number; readonly kind: TextKind; readonly text: string }
   | { readonly type: 'tool_use'; readonly index: number; readonly id: string; readonly name: string; readonly input: unknown }
-  | { readonly type: 'tool_result'; readonly index: number; readonly id: string; readonly text: string };
+  | { readonly type: 'tool_result'; readonly index: number; readonly id: string; readonly text: string; readonly taskId?: string };
 
 /** Session facts that the first entries carry. The values are raw: the caller checks and redacts them. */
 export interface EntryMeta {
@@ -210,9 +210,16 @@ function withCommandArgs(mapped: Mapping, content: string | readonly unknown[]):
   return { ...mapped, blocks: rest, commandArgs: { index, movedFrom } };
 }
 
+/** The entry of a result holds the id of the background task that the call started. Such an entry has one result. */
+function withTaskId(mapped: Mapping, entry: Fields): Mapping {
+  const taskId = textOf(fieldsOf(entry['toolUseResult'])?.['backgroundTaskId']);
+  if (!usable(taskId, MAX_TOOL_USE_ID_CHARS)) return mapped;
+  return { ...mapped, blocks: mapped.blocks.map(block => block.type === 'tool_result' ? { ...block, taskId } : block) };
+}
+
 function mapUser(entry: Fields): Mapping {
   const content = fieldsOf(entry['message'])?.['content'];
-  const mapped = mapContent(content, userTextKind(entry, entry['origin']));
+  const mapped = withTaskId(mapContent(content, userTextKind(entry, entry['origin'])), entry);
   if ((typeof content !== 'string' && !Array.isArray(content)) || Object.hasOwn(entry, 'origin') ||
     Object.hasOwn(entry, 'isCompactSummary') || (Object.hasOwn(entry, 'isMeta') && entry['isMeta'] !== false)) return mapped;
   return withCommandArgs(mapped, content);

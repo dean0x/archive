@@ -94,7 +94,8 @@ export async function runCurationCommand(argv: readonly string[], context: CliCo
 export async function runNotesCommand(argv: readonly string[], context: NotesContext): Promise<Result<string>> {
   try {
     const { runNotes } = await import('./shell/notes.js');
-    return runNotes(argv, context);
+    // Without `await`, a rejection would pass the catch.
+    return await runNotes(argv, context);
   } catch {
     return err('INTERNAL');
   }

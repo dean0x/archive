@@ -848,6 +848,18 @@ describe('daily curator allowance', () => {
     expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false, notice: null } } });
   });
 
+  it('names the 24 hours, not the next day, when 10 calls of today block longer', async () => {
+    const rig = atEndOfDay();
+    for (let n = 0; n < 10; n += 1) {
+      usedSlot(rig, rig.time.now - HOUR - n * MINUTE, `today${n}`);
+      priorCall(rig, -HOUR - n * MINUTE, 100);
+    }
+    expect(await rig.go()).toMatchObject({ status: 'idle' });
+    const status = await statusOf(rig);
+    expect(status).toContain('It waits until the oldest of these calls is 24 hours old.');
+    expect(status).not.toContain('tomorrow');
+  });
+
   it('makes no 11th call of the day when the log holds 10', async () => {
     const rig = atEndOfDay();
     for (let n = 0; n < 10; n += 1) priorCall(rig, -HOUR - n * MINUTE, 100);

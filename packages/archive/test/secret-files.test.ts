@@ -22,14 +22,16 @@ describe('the list of secret files', () => {
     'store.jks', 'app.keystore', '~/.ssh/id_rsa', 'id_rsa.pub', 'id_ed25519', 'keys/id_ecdsa', 'credentials',
     'credentials.json', '.npmrc', '.netrc', '.pgpass', '.git-credentials', '.pypirc', '.htpasswd',
     '.docker/config.json', '/home/me/.docker/config.json', 'kubeconfig', 'main.tfvars', 'terraform.tfstate',
-    'C:\\keys\\SERVER.PEM', ' .env ',
+    'C:\\keys\\SERVER.PEM', ' .env ', '.docker/./config.json', '~/.docker//config.json', '.docker/x/../config.json',
+    '/work/.env/', '/work/./.env/.', 'certs//server.key',
   ])('names %j', path => {
     expect(isSecretFilePath(path)).toBe(true);
   });
 
   it.each([
     '.environment', 'env', 'envrc', 'README.md', 'src/keyboard.ts', 'docker/config.json', 'config.json', 'my.env.sh', 'pem',
-    'monkey', 'src/index.ts', '.docker/config.jsonx', '',
+    'monkey', 'src/index.ts', '.docker/config.jsonx', '', '.', '..', '/',
+    '.docker/config.json/../a.json', '.docker/a/config.json',
   ])('does not name %j', path => {
     expect(isSecretFilePath(path)).toBe(false);
   });
@@ -40,12 +42,16 @@ describe('a shell command that names a secret file', () => {
     'cat .env', 'cat "./config/.env"', "source '.env.local'", 'grep KEY ~/.aws/credentials', 'X=$(cat .env)',
     'cat .env; rm x', 'cat < .env', 'docker --config ~/.docker/config.json ps', 'openssl x509 -in server.pem',
     'cp id_rsa /tmp', 'tar cf a.tar *.pem', 'cat a.txt && cat .npmrc', 'node run --env-file=.env',
-    'ssh -i ~/.ssh/id_ed25519 host',
+    'ssh -i ~/.ssh/id_ed25519 host', 'cat ~/.docker/./config.json', 'cat .docker//config.json',
+    'cd .docker && cat config.json', 'cd ~/.docker/; cat ./config.json', 'cd .docker/contexts && cat ../config.json',
+    'D=~/.docker; cat $D/config.json', 'cd .docker && cat *.json', 'cd ~/.dock* && cat config.json', 'cat .docker/./conf*',
   ])('names a file in %j', command => {
     expect(namesSecretFile(command)).toBe(true);
   });
 
-  it.each(['ls -la', 'echo hello', 'cat README.md', 'git status', 'npm test', 'grep -r TODO src', ''])(
+  it.each(['ls -la', 'echo hello', 'cat README.md', 'git status', 'npm test', 'grep -r TODO src', '',
+    'cat config.json', 'cat .dockerignore config.json', 'cat docker/config.json', 'ls .docker', 'cd .docker && cat README.md',
+    'ls src/* && cat config.json', 'ls *.* && cat config.json'])(
     'names no file in %j', command => {
       expect(namesSecretFile(command)).toBe(false);
     },
@@ -73,6 +79,7 @@ describe('a shell command or a path with a glob that can name a secret file', ()
     'ls .[ab]', 'git log --oneline -n 10 -- "src/*.ts"', 'npm run build 2>&1 | tail -n 15', "awk '{print $1}' a.txt",
     'grep -rn "foo" src/ --include="*.ts"', 'find . -name "*.test.ts" -not -path "./node_modules/*"', "sed -n '1,40p' a.ts",
     'ls -la packages/*/src', "jq -r '.[] | .name' a.json", 'echo "a [b] c"', 'for f in *.ts; do wc -l "$f"; done',
+    "sed 's/a.*//' a.txt", 'ls -d src/*/', 'cat [a-z]* && ls config.json',
     'cp -r src/ dist/ && rm -rf dist/*.map', 'tar czf out.tgz --exclude="*.log" .', "python3 -m pytest tests/ -k 'a or b' -x",
   ])('names no file in %j', command => {
     expect(namesSecretFile(command)).toBe(false);
@@ -112,6 +119,14 @@ describe('the judgement of a tool use', () => {
     expect(judgeToolUse('Grep', { pattern: 'x', glob: '*.tfstate' }).hit).toBe(true);
     expect(judgeToolUse('Grep', { pattern: 'x' }).hit).toBe(false);
     expect(judgeToolUse('Grep', { pattern: '.env', path: 'src' }).hit).toBe(false);
+  });
+
+  it('hits a call whose folder and file stand in two fields, or whose folder is the current one', () => {
+    expect(judgeToolUse('Grep', { pattern: 'x', path: '~/.docker', glob: 'config.json' }).hit).toBe(true);
+    expect(judgeToolUse('mcp__shell__run', { cwd: '/home/me/.docker', command: 'cat config.json' }).hit).toBe(true);
+    expect(judgeToolUse('Bash', { command: 'cat config.json' }, '/home/me/.docker').hit).toBe(true);
+    expect(judgeToolUse('Bash', { command: 'cat config.json' }, '/home/me/app').hit).toBe(false);
+    expect(judgeToolUse('Write', { file_path: 'a.md', content: 'cd .docker; cat config.json' }).hit).toBe(false);
   });
 
   it.each(['.env*', '*.{pem,key}', '.en?', '.[e]nv', '.e*', '**/.env.*', 'config/id_*'])(
@@ -386,6 +401,15 @@ describe('a capture of a session with tool pairs', () => {
     expect(results().map(event => event.text)).toEqual([LISTED_FILE_DROP]);
     expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({});
     expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('drops the result of a call in the Docker folder that an earlier call went to', async () => {
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      assistantEntry(1, [toolUse('tu_a', 'Bash', { command: 'cat config.json' })], {}, `${p.root}/.docker`),
+      resultEntry(2, 'tu_a', CONTENT, p.root),
+    ]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(results().map(event => event.text)).toEqual([LISTED_FILE_DROP]);
   });
 
   it('keeps a hit when a later tool use has the same id', async () => {

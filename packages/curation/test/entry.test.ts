@@ -59,6 +59,7 @@ describe('the light entry with the lifecycle loaded', () => {
 describe('the light entry before the lifecycle is loaded', () => {
   afterEach(() => {
     vi.doUnmock('../src/shell/lifecycle.js');
+    vi.doUnmock('../src/shell/notes.js');
     vi.resetModules();
   });
 
@@ -82,6 +83,13 @@ describe('the light entry before the lifecycle is loaded', () => {
     expect(await entry.loadCuration()).toEqual(err('INTERNAL'));
     expect(await entry.doctor(project)).toEqual(err('INTERNAL'));
     expect(steps(entry, project)).toEqual(Array.from({ length: 6 }, () => err('INTERNAL')));
+  });
+
+  it('turns a failure while the notes are read into INTERNAL', async () => {
+    vi.doMock('../src/shell/notes.js', () => ({ runNotes: () => Promise.reject(new Error('the read failed')) }));
+    const entry = await freshEntry();
+
+    expect(await entry.runNotesCommand([], { cwd: '/', env: {} })).toEqual(err('INTERNAL'));
   });
 
   it('imports without access to host arguments or a worker start', async () => {

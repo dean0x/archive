@@ -23,6 +23,8 @@ import { removeMaintenanceTemps } from '../store/repair.js';
 import { raiseRecordGeneration, readState, writeState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
 import { LOCK_WAIT_MS } from '../store/writer.js';
+import { createLateOutput } from './late-output.js';
+import type { LateOutput } from './late-output.js';
 import { RULESET_ID, RULESET_VERSION } from './rules.js';
 import { REDACTION_DROP, createRedactionRunner } from './runner.js';
 import type { RedactedText, RedactionRunner, ThreadRunner } from './runner.js';
@@ -269,18 +271,30 @@ async function replaySources(context: Context, sessionId: SessionId): Promise<Re
   return undefined;
 }
 
+/** What the stored events before this one say: the judged calls by agent and id, and the background tasks by agent. */
+interface StoredRule {
+  readonly calls: Map<string, boolean>;
+  readonly tasks: Map<ArchiveEvent['agent'], LateOutput>;
+}
+
 /** Apply rule 7 to a stored event. The events come in their order, so a tool use comes before its result. */
-function judgeStored(hits: Set<string>, event: ArchiveEvent): ArchiveEvent {
+function judgeStored({ calls, tasks }: StoredRule, event: ArchiveEvent): ArchiveEvent {
+  const late = tasks.get(event.agent) ?? createLateOutput({});
+  tasks.set(event.agent, late);
+  const dropped: ArchiveEvent = { ...event, text: LISTED_FILE_DROP, truncated: false };
+  if (event.kind === 'system') return late.isDroppedNotice(event.text) ? dropped : event;
   if (event.tool_use_id === null) return event;
   const key = `${event.agent}:${event.tool_use_id}`;
   if (event.kind === 'tool_use' && event.tool !== null) {
     const verdict = judgeStoredToolUse(event.tool, event.text);
-    if (!verdict.hit) return event;
-    hits.add(key);
-    return { ...event, text: JSON.stringify(verdict.input) };
+    calls.set(key, verdict.hit || late.isDropped(event.tool, event.text) || calls.get(key) === true);
+    return verdict.hit ? { ...event, text: JSON.stringify(verdict.input) } : event;
   }
-  // The hit stays, because an older store can hold a result two times.
-  return event.kind === 'tool_result' && hits.has(key) ? { ...event, text: LISTED_FILE_DROP, truncated: false } : event;
+  if (event.kind !== 'tool_result') return event;
+  // The judgement stays, because an older store can hold a result two times.
+  const hit = calls.get(key);
+  if (hit !== undefined) late.learn(event.text, undefined, hit);
+  return hit === true ? dropped : event;
 }
 
 /** One event with its text as the replay or the stored text, redacted again, gives it. Seq, time and links stay. */
@@ -339,7 +353,7 @@ async function buildEvents(context: Context, header: SessionHeader): Promise<Res
     return found.argsKey !== undefined && missing.value.has(found.argsKey) ? undefined : found.fresh;
   };
   const redact = redactorOfPool(context.runners);
-  const hits = new Set<string>();
+  const rule: StoredRule = { calls: new Map(), tasks: new Map() };
   let seq = 1;
   const temp = await rewriteLog<ArchiveEvent>(p, target, {
     page: offset => {
@@ -347,7 +361,7 @@ async function buildEvents(context: Context, header: SessionHeader): Promise<Res
       if (page.ok) seq += page.value.items.length;
       return page;
     },
-    line: event => rewriteEvent(redact, judgeStored(hits, event), freshOf(event)),
+    line: event => rewriteEvent(redact, judgeStored(rule, event), freshOf(event)),
   });
   if (!temp.ok) return temp;
   return ok(temp.value === undefined ? undefined : { temp: temp.value, target });

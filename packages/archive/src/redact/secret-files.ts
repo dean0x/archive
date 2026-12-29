@@ -1,6 +1,6 @@
 import { err, ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { createGlobTest } from './secret-glob.js';
+import { createGlobTest, normalPath } from './secret-glob.js';
 
 /**
  * Rule 7 of contract 7.2: secret files. The rule works on tool pairs, never on text, so it runs before the
@@ -26,6 +26,7 @@ const EXACT_NAMES: readonly string[] = [
 const NAME_PREFIXES: readonly string[] = ['.env.', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'credentials'];
 const NAME_SUFFIXES: readonly string[] = ['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.tfvars', '.tfstate'];
 const DOCKER_CONFIG = '.docker/config.json';
+const [DOCKER_DIR = '', DOCKER_FILE = ''] = DOCKER_CONFIG.split('/');
 
 const READ_TOOLS: ReadonlySet<string> = new Set(['Read', 'NotebookRead', 'Grep']);
 const WRITE_TOOLS: ReadonlySet<string> = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
@@ -57,7 +58,7 @@ const GLOB_CHARACTER = /[*?[\]{}]/u;
 
 /** True if the path names a file of the list: by its last component, or `.docker/config.json` by its last two. */
 export function isSecretFilePath(path: string): boolean {
-  const normal = path.trim().replaceAll('\\', '/').toLowerCase();
+  const normal = normalPath(path);
   if (normal === DOCKER_CONFIG || normal.endsWith(`/${DOCKER_CONFIG}`)) return true;
   const name = normal.slice(normal.lastIndexOf('/') + 1);
   return EXACT_NAMES.includes(name) ||
@@ -71,12 +72,36 @@ const globNamesListedFile = createGlobTest(
 );
 
 /**
+ * True if one word names the Docker folder and another one its listed file, as in a command that goes to the folder
+ * first. One of the two can be a glob.
+ */
+function namesDockerParts(text: string): boolean {
+  let dir = false;
+  let file = false;
+  const globs: string[] = [];
+  for (const word of text.split(WORD_SEPARATORS)) {
+    if (GLOB_CHARACTER.test(word)) globs.push(word);
+    const parts = normalPath(word).split('/');
+    dir ||= parts.includes(DOCKER_DIR);
+    file ||= parts.at(-1) === DOCKER_FILE;
+  }
+  if (dir && file) return true;
+  if (dir) return globs.some(glob => globNamesListedFile(`${DOCKER_DIR}/${glob.slice(glob.lastIndexOf('/') + 1)}`));
+  // A folder glob such as `*` can be any folder, so its last part must hold a letter outside a class.
+  return file && globs.some(glob => {
+    const name = glob.slice(glob.lastIndexOf('/') + 1).replaceAll(/\[[^\]]*\]/gu, '');
+    return /[a-z]/iu.test(name) && globNamesListedFile(`${glob}/${DOCKER_FILE}`);
+  });
+}
+
+/**
  * True if a shell command, or a path field, names a file of the list, or holds a glob that can name one. Only a name
  * or a glob that stands in the text counts.
  */
 export function namesSecretFile(command: string): boolean {
   return command.split(COMMAND_SEPARATORS).some(token => token !== '' && isSecretFilePath(token)) ||
-    command.split(WORD_SEPARATORS).some(word => GLOB_CHARACTER.test(word) && globNamesListedFile(word));
+    command.split(WORD_SEPARATORS).some(word => GLOB_CHARACTER.test(word) && globNamesListedFile(word)) ||
+    namesDockerParts(command);
 }
 
 export interface ToolUseJudgement {
@@ -168,6 +193,14 @@ function namesListedAnywhere(value: unknown, exact: boolean, depth: number): boo
     namesListedText(key) || namesListedAnywhere(item, exact || isPathField(key) || isCommandField(key), depth + 1));
 }
 
+/** The texts of the input that can name a file, and the current folder, as one text. */
+function placesText(name: string, input: unknown, cwd: string): string {
+  const fields = fieldsOf(input) ?? {};
+  if (COMMAND_TOOLS.has(name)) return JSON.stringify([cwd, fields['command']]);
+  const pathsOnly = READ_TOOLS.has(name) || WRITE_TOOLS.has(name) || PATH_FIELD_TOOLS.has(name);
+  return JSON.stringify([cwd, pathsOnly ? pathOnly(fields) : input]);
+}
+
 function pathOnly(input: Fields): Fields {
   return Object.fromEntries(Object.entries(input).filter(([key, value]) => isPathField(key) && isPathValue(value)));
 }
@@ -178,17 +211,19 @@ function pathOnly(input: Fields): Fields {
  * A tool that is not in the lists above, such as a tool of an MCP server, hits on any text of its input that names a
  * listed file. A hit on a tool that is not a read tool or Bash keeps only the path fields, and its result is dropped
  * too, because the other fields and the result can echo lines of the file. An input that is not an object cannot be
- * judged, so a read or write tool fails closed on it.
+ * judged, so a read or write tool fails closed on it. `cwd` is the current folder of the call, if it is known.
  */
-export function judgeToolUse(name: string, input: unknown): ToolUseJudgement {
+export function judgeToolUse(name: string, input: unknown, cwd = ''): ToolUseJudgement {
   const fields = fieldsOf(input);
-  if (READ_TOOLS.has(name)) return { hit: fields === undefined || namesListedPath(fields), input };
+  const inDockerDir = () => namesDockerParts(placesText(name, input, cwd));
+  if (READ_TOOLS.has(name)) return { hit: fields === undefined || namesListedPath(fields) || inDockerDir(), input };
   if (COMMAND_TOOLS.has(name)) {
     const command = fields?.['command'];
-    return { hit: typeof command !== 'string' || namesSecretFile(command), input };
+    return { hit: typeof command !== 'string' || namesSecretFile(command) || inDockerDir(), input };
   }
   const hit = (fields === undefined ? WRITE_TOOLS.has(name) : namesListedPath(fields)) ||
-    (!WRITE_TOOLS.has(name) && !PATH_FIELD_TOOLS.has(name) && namesListedAnywhere(input, false, 0));
+    (!WRITE_TOOLS.has(name) && !PATH_FIELD_TOOLS.has(name) && namesListedAnywhere(input, false, 0)) ||
+    inDockerDir();
   return hit ? { hit, input: pathOnly(fields ?? {}) } : { hit, input };
 }
 
