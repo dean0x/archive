@@ -954,6 +954,24 @@ describe('the start and the end of an ingest', () => {
     expect(findHeader(p, SESSION).ok).toBe(false);
   });
 
+  it('writes no new row of a stored session when the consent is not current', async () => {
+    await ingest(spec([prompt('a')]));
+
+    const result = await ingest(spec([prompt('a'), prompt('b')]), { consent: () => false });
+
+    expect([result.outcome, result.added, texts()]).toEqual(['refused', 0, ['a']]);
+  });
+
+  it('stops when the session is forgotten during the read', async () => {
+    const forgotten = { n: 1, session_id: SESSION, deleted_at: '2026-12-15T00:00:00Z', reason: 'forget' as const };
+    const forget = (): void => { unwrap(appendFixtureTombstone(p, forgotten)); };
+
+    const result = await ingest(spec([prompt('a')]), {}, { onNext: forget });
+
+    expect(result).toMatchObject({ outcome: 'tombstoned', added: 0 });
+    expect(findHeader(p, SESSION).ok).toBe(false);
+  });
+
   it('counts a row whose input no key can hold, and stores nothing of it', async () => {
     // A number that JSON can not hold gives no key. A deep input is a hit of the tool rule, so it has a key.
     await ingest(spec([prompt('a'), call('c1', { cmd: 'ls', timeout: Number.NaN })]));
