@@ -109,16 +109,18 @@ export interface SourceFileOffset {
   readonly offset: number;
   readonly size: number;
   readonly mtime_ms: number;
+  // Not null while a rescan of the source is not at its end. The next batch then skips every stored event.
   readonly fingerprint: string | null;
   readonly head_fingerprint: string;
   readonly tail_fingerprint: string;
   readonly last_seq: number;
-  // A true entry names an open tool use that needs rule 7 on its result.
+  // Each entry names a tool use with no result yet. A true entry needs rule 7 on its result.
   readonly open_tool_pairs: Readonly<Record<string, boolean>>;
 }
 
 export interface SourceOffsets {
   readonly files: Readonly<Record<string, SourceFileOffset>>;
+  // Entries that give no event, and tool results whose tool use is not known.
   readonly unknown_entries: number;
   readonly oversize_entries: number;
 }

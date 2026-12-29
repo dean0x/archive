@@ -24,6 +24,8 @@ export type ListedPathTest = (path: string) => boolean;
 export const MAX_GLOB_WORD_LENGTH = 1_024;
 /** A word that expands to more names than this is not judged name by name. It counts as a hit. */
 export const MAX_GLOB_VARIANTS = 64;
+/** A word that opens more brace groups than this is not judged. It counts as a hit. */
+export const MAX_GLOB_GROUPS = 64;
 // A class that lists more members than this, or holds a range or a negation, stands for any one character.
 const MAX_CLASS_MEMBERS = 4;
 const MAX_EXPANSION_PASSES = 128;
@@ -233,7 +235,7 @@ export function createGlobTest(listed: ListedNames, isListed: ListedPathTest): (
   }
 
   return word => {
-    if (word.length > MAX_GLOB_WORD_LENGTH) return true;
+    if (word.length > MAX_GLOB_WORD_LENGTH || word.split('{').length - 1 > MAX_GLOB_GROUPS) return true;
     return splitTopLevel(word).some(part => {
       const variants = variantsOf(part);
       return variants === undefined || variants.some(variantNamesFile);

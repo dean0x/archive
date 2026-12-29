@@ -49,7 +49,7 @@ export function coveredSeq(source: SourceOffsets | undefined): number {
 
 /**
  * The `source_uid` values that a capture must not store again. After a normal resume these are the events above
- * the covered seq. After a rescan (the source changed) these are all stored events of the session.
+ * the covered seq. In each batch of a rescan (the source changed) these are all stored events of the session.
  */
 export function knownSourceUids(
   p: ProjectRef, paths: SessionPaths, covered: number, rescan: boolean,

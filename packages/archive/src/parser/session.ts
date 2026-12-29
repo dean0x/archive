@@ -7,6 +7,7 @@ import { RULESET_ID, RULESET_VERSION } from '../redact/rules.js';
 import { REDACTION_DROP } from '../redact/runner.js';
 import type { RedactedText, RedactionRunner } from '../redact/runner.js';
 import { LISTED_FILE_DROP, judgeToolUse, restoreOpenPairs, snapshotOpenPairs } from '../redact/secret-files.js';
+import type { OpenPairs } from '../redact/secret-files.js';
 import { findHeader } from '../store/headers.js';
 import { pathsForHeader } from '../store/paths.js';
 import type { SessionPaths } from '../store/paths.js';
@@ -111,7 +112,7 @@ interface FileContext {
   readonly onCommandSplit: NonNullable<ParseRequest['replay']>['onCommandSplit'];
   readonly agent: ArchiveEvent['agent'];
   readonly now: string;
-  readonly open: Set<string>;
+  readonly open: OpenPairs;
   readonly names: Map<string, string>;
 }
 
@@ -160,7 +161,7 @@ function blockDraft(ctx: FileContext, block: MappedBlock, uid: string, ts: strin
       return { ...base, kind: block.kind, tool: null, toolUseId: null, text: block.text, fixed: false };
     case 'tool_use': {
       const verdict = judgeToolUse(block.name, block.input);
-      if (verdict.hit) open.add(block.id);
+      open.set(block.id, verdict.hit || open.get(block.id) === true);
       names.set(block.id, block.name);
       const json = compactJson(verdict.input);
       return {
@@ -169,7 +170,8 @@ function blockDraft(ctx: FileContext, block: MappedBlock, uid: string, ts: strin
       };
     }
     case 'tool_result': {
-      const dropped = open.delete(block.id);
+      const dropped = open.get(block.id) === true;
+      open.delete(block.id);
       return {
         ...base, kind: 'tool_result', tool: names.get(block.id) ?? null, toolUseId: block.id,
         text: dropped ? LISTED_FILE_DROP : block.text, fixed: dropped,
@@ -240,6 +242,8 @@ function visitLine(ctx: FileContext, line: SourceLine): Result<boolean> {
   for (const block of entry.blocks) {
     const uid = `${key}:${block.index}`;
     const stored = acc.seen.has(uid);
+    // No judged call has this id, so only the pattern rules protect the text of this result.
+    if (!stored && block.type === 'tool_result' && !ctx.open.has(block.id)) acc.unknown += 1;
     const draft = blockDraft(ctx, block, uid, entry.timestamp ?? ctx.now);
     if (!stored) {
       acc.seen.add(uid);
@@ -252,10 +256,9 @@ function visitLine(ctx: FileContext, line: SourceLine): Result<boolean> {
   return ok(true);
 }
 
-function loadKnown(p: ProjectRef, stored: Stored, rescanned: boolean): Result<ReadonlySet<string>> {
+function loadKnown(p: ProjectRef, stored: Stored, rescanning: boolean): Result<ReadonlySet<string>> {
   if (stored.paths === undefined) return ok(new Set());
-  // Without stored offsets, every stored event may belong to this source.
-  return knownSourceUids(p, stored.paths, coveredSeq(stored.offsets), rescanned || stored.offsets === undefined);
+  return knownSourceUids(p, stored.paths, coveredSeq(stored.offsets), rescanning);
 }
 
 function collectFile(
@@ -266,20 +269,24 @@ function collectFile(
   if (!agent.ok) return agent;
   const previous = acc.files[source.key];
   const ctx: FileContext = {
-    acc, consentAt, onCommandSplit: request.replay?.onCommandSplit, agent: agent.value, now, open: new Set(), names: new Map(),
+    acc, consentAt, onCommandSplit: request.replay?.onCommandSplit, agent: agent.value, now, open: new Map(), names: new Map(),
   };
   // A new session cannot save offsets until its first event. Pass skipped lines up to the file size at open.
   // visitLine still bounds the bytes and event count of the batch.
   const maxBytes = consentAt !== undefined && stored.header === undefined ? Number.MAX_SAFE_INTEGER : MAX_BATCH_BYTES;
+  // A rescan that stopped at a batch bound goes on here: the lines after the offset can be stored already.
+  let rescanning = previous !== undefined && previous.fingerprint !== null;
   const outcome = readSourceLines(
     source.path,
     { key, name: sourceName(request.sessionId, source.key), previous, maxBytes },
     rescanned => {
-      const known = loadKnown(request.p, stored, rescanned);
+      // Without stored offsets, every stored event may belong to this source.
+      rescanning ||= rescanned || (stored.header !== undefined && stored.offsets === undefined);
+      const known = loadKnown(request.p, stored, rescanning);
       if (!known.ok) return known;
       for (const uid of known.value) acc.seen.add(uid);
       // A source that started over rebuilds its pairs from its first line.
-      for (const id of rescanned ? [] : restoreOpenPairs(previous?.open_tool_pairs ?? {})) ctx.open.add(id);
+      for (const [id, hit] of rescanned ? [] : restoreOpenPairs(previous?.open_tool_pairs ?? {})) ctx.open.set(id, hit);
       return ok(line => visitLine(ctx, line));
     },
   );
@@ -291,9 +298,11 @@ function collectFile(
   }
   const pairs = snapshotOpenPairs(ctx.open);
   if (!pairs.ok) return pairs;
-  acc.files[source.key] = { ...outcome.value.offsets, last_seq: previous?.last_seq ?? 0, open_tool_pairs: pairs.value };
+  const { offsets, complete } = outcome.value;
+  const fingerprint = rescanning && !complete && offsets.offset < offsets.size ? offsets.head_fingerprint : null;
+  acc.files[source.key] = { ...offsets, fingerprint, last_seq: previous?.last_seq ?? 0, open_tool_pairs: pairs.value };
   acc.oversize += outcome.value.oversize;
-  acc.done = acc.done && outcome.value.complete;
+  acc.done = acc.done && complete;
   return ok(undefined);
 }
 

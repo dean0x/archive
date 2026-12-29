@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PROJECT_ID, initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
 import { captureSession, eventsFileText, storedEvents, headerFileText } from '../../../tests/helpers/session-capture.js';
-import { text, time, userEntry, uuid } from '../../../tests/helpers/transcript.js';
+import { assistantEntry, resultEntry, text, time, toolUse, userEntry, uuid } from '../../../tests/helpers/transcript.js';
 import { writeSession } from '../../../tests/helpers/worker-fixture.js';
 import { archivePath } from '../src/guards.js';
 import { createIndexer } from '../src/index/writer.js';
@@ -15,6 +15,7 @@ import { redactText } from '../src/redact/engine.js';
 import { RULESET_ID, RULESET_VERSION } from '../src/redact/rules.js';
 import { REDACTION_DROP } from '../src/redact/runner.js';
 import type { ThreadRunner } from '../src/redact/runner.js';
+import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
 import { RERUN_PAGE, rerunRedaction } from '../src/redact/rerun.js';
 import type { RerunOptions, RerunStep } from '../src/redact/rerun.js';
 import { findHeader } from '../src/store/headers.js';
@@ -68,7 +69,37 @@ it('has a fixture that the current rules redact', () => {
   expect(unwrap(redactText(RAW, 8_000)).text).not.toContain(SECRET);
 });
 
+/** A session that the first rule set stored: one call of a server tool and its result. */
+function storedCall(text: string, tool = 'mcp__desk__open_document') {
+  const base = fixtureBatch(SESSION, 0, 2, { redactionVersion: 1 });
+  const link = { tool, tool_use_id: 'tu_a' };
+  unwrap(writeBatch(p, {
+    ...base,
+    events: [
+      { ...fixtureEvent(0, text), ...link, kind: 'tool_use' }, { ...fixtureEvent(1, 'opaque text'), ...link, kind: 'tool_result' },
+    ],
+  }, { indexer: createIndexer() }));
+}
+
 describe('the stored text', () => {
+  it.each(['{"uri":"/work/.env"}', '{"uri":"/work/.env","note":"cut he'])(
+    'drops the stored result of a call that the current rules hit in %j', async text => {
+      storedCall(text);
+      expect(unwrap(await rerun())).toMatchObject({ sessions: 1, current: 0 });
+      expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['{}', LISTED_FILE_DROP]);
+      expect(leaks('opaque')).toEqual([]);
+      expect(header().redaction_floor).toBe(RULESET_VERSION);
+    },
+  );
+
+  it.each([
+    ['mcp__desk__open_document', '{"uri":"/work/a.ts"}'], ['Write', '{"file_path":"/work/a.md","content":"copy .env'],
+  ])('keeps the stored result of a %s call that the current rules do not hit', async (tool, text) => {
+    storedCall(text, tool);
+    unwrap(await rerun());
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([text, 'opaque text']);
+  });
+
   it('redacts every event, keeps every seq and raises redaction and the floor last', async () => {
     oldSession();
     expect(leaks(SECRET).length).toBeGreaterThan(0);
@@ -329,6 +360,20 @@ describe('from the source', () => {
       sourceGuard: { managed: false, current: () => true },
     }));
     expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['source text']);
+  });
+
+  it('drops a result that the current rules drop and that the archive stored before', async () => {
+    unwrap(repairAtStart(p));
+    const call = (uri: string) => [
+      assistantEntry(1, [toolUse('tu_a', 'mcp__desk__open_document', { uri })], {}, p.root),
+      resultEntry(2, 'tu_a', 'opaque text', p.root),
+    ];
+    const path = writeSession(p.root, SESSION, call('/work/a.ts'));
+    await captureSession(p, SESSION, { sources: [{ key: 'main', path }] });
+    expect(storedEvents(p, SESSION)[1]?.text).toBe('opaque text');
+    writeSession(p.root, SESSION, call('/work/.env'));
+    unwrap(await rerun({ ruleset: { rules: RULESET_ID, version: NEXT }, sources: sourceOf(path) }));
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['{}', LISTED_FILE_DROP]);
   });
 
   const COMMAND = '<command-name>review</command-name>';
