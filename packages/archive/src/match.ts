@@ -1,8 +1,8 @@
 import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
-import { err, ok } from '@internal/contract';
-import type { ArchiveEvent, ProjectRef, Result, SessionHeader, SessionId } from '@internal/contract';
-import { agentsOf, isOtherAgent } from './agents/copies.js';
+import { PROMPT_PIECES_MAX, err, ok } from '@internal/contract';
+import type { ArchiveEvent, ProjectRef, Result, SessionHeader, SessionId, SideFile } from '@internal/contract';
+import { agentsOf, isNextPiece, isOtherAgent, pieceSizes, sideOf } from './agents/copies.js';
 import { recheckProject } from './project.js';
 import { scanAllHeaders } from './store/headers.js';
 import { scanEventsFrom } from './store/jsonl.js';
@@ -142,8 +142,35 @@ interface Page {
   readonly more: boolean;
 }
 
-/** The texts of the next events of a file, up to a bounded size. */
-function readPage(p: ProjectRef, path: string, from: { readonly offset: number; readonly seq: number }): Result<Page> {
+/** The joined text of the pieces of a prompt that ends at this event, or nothing. It takes each event in order. */
+type Joiner = (event: ArchiveEvent) => string | undefined;
+
+/**
+ * A joiner for one session of another agent, whose long prompts are stored in pieces. With a side file, it joins the
+ * pieces of each prompt that the file lists. With a lost one, it joins adjacent events that can be pieces, the last
+ * `PROMPT_PIECES_MAX` at most. It keeps the pieces across pages, so the end of a page parts no prompt.
+ */
+function promptJoiner(side: SideFile | undefined): Joiner {
+  const sizes = side === undefined ? undefined : pieceSizes(side);
+  let held: readonly ArchiveEvent[] = [];
+  let size = 0;
+  return event => {
+    const last = held.at(-1);
+    if (last !== undefined && isNextPiece(last, event) && (sizes === undefined || held.length < size)) {
+      held = [...held, event].slice(-PROMPT_PIECES_MAX);
+      return held.map(piece => piece.text).join('');
+    }
+    const declared = sizes === undefined ? PROMPT_PIECES_MAX : sizes.get(event.seq);
+    held = event.kind === 'system' && declared !== undefined ? [event] : [];
+    size = declared ?? 0;
+    return undefined;
+  };
+}
+
+/** The texts of the next events of a file, up to a bounded size, and each joined prompt that ends among them. */
+function readPage(
+  p: ProjectRef, path: string, from: { readonly offset: number; readonly seq: number }, join: Joiner,
+): Result<Page> {
   const texts: string[] = [];
   let end = from.offset;
   let events = 0;
@@ -151,6 +178,8 @@ function readPage(p: ProjectRef, path: string, from: { readonly offset: number; 
   let more = false;
   const scanned = scanEventsFrom(p, path, from, (event: ArchiveEvent, after: number) => {
     texts.push(event.text);
+    const joined = join(event);
+    if (joined !== undefined) texts.push(joined);
     chars += event.text.length;
     events += 1;
     end = after;
@@ -166,9 +195,11 @@ type Verdict = 'hit' | 'clean' | 'unread' | 'stopped';
 async function scanSession(p: ProjectRef, header: SessionHeader, matcher: Matcher, endsAt: number): Promise<Verdict> {
   const paths = pathsForHeader(header);
   if (!paths.ok) return 'unread';
+  // A session of Claude Code stores each prompt whole, so it has nothing to join.
+  const join = isOtherAgent(header.session_id) ? promptJoiner(sideOf(p, header)) : () => undefined;
   let from = { offset: 0, seq: 1 };
   for (let page = 0; page < MAX_PAGES; page += 1) {
-    const read = readPage(p, paths.value.events, from);
+    const read = readPage(p, paths.value.events, from, join);
     if (!read.ok) return read.error.code === 'NOT_FOUND' ? 'clean' : 'unread';
     if (read.value.texts.length > 0) {
       const tested = await matcher.test(read.value.texts, endsAt - performance.now());
@@ -183,7 +214,8 @@ async function scanSession(p: ProjectRef, header: SessionHeader, matcher: Matche
 
 /**
  * List the sessions whose stored events still match a regex (contract 7.5). The text of every event is tested, also
- * of a session that is not published or that has a tombstone and leftover files. The regex runs in a thread that the
+ * of a session that is not published or that has a tombstone and leftover files. The joined pieces of a prompt are
+ * tested too, so `^` and `$` hold at the ends of each event and of a joined text. The regex runs in a thread that the
  * run ends at the deadline, so a regex that never returns costs the budget and nothing more. A deadline that passes,
  * a thread that fails and a file that cannot be read give `complete: false` with the hits found so far: the caller
  * reports not clean. The result holds session ids only. The run reads the record and changes nothing.

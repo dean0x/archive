@@ -1,5 +1,5 @@
 import { err, ok, parseSessionId } from '@internal/contract';
-import type { ProjectRef, Result, SeqRange, SessionHeader, SessionId, SideFile } from '@internal/contract';
+import type { ArchiveEvent, ProjectRef, Result, SeqRange, SessionHeader, SessionId, SideFile } from '@internal/contract';
 import { fullSideLists, readSideFile, storedNativeId } from '../store/agent-file.js';
 import { scanAllHeaders } from '../store/headers.js';
 import { scanEventsFile } from '../store/jsonl.js';
@@ -42,8 +42,18 @@ export const isOtherAgent = (id: SessionId): boolean => id.charAt(14) === '8';
 const within = (ranges: readonly SeqRange[], seq: number): boolean =>
   ranges.some(([first, last]) => seq >= first && seq <= last);
 
+/** True if an event is the next piece of the prompt that `last` is a piece of. */
+export const isNextPiece = (last: ArchiveEvent, event: ArchiveEvent): boolean =>
+  event.seq === last.seq + 1 && event.kind === 'system' && event.tool_use_id === null && event.agent === last.agent &&
+  event.ts === last.ts;
+
+/** For each prompt that is stored in pieces, the count of its pieces, by the seq of the first one. */
+export const pieceSizes = (side: SideFile | undefined): ReadonlyMap<number, number> =>
+  new Map((side?.prompts ?? []).flatMap(([first, size]) => (size > 1 ? [[first, size] as const] : [])));
+
+/** The side file of a session of another agent. A session of Claude Code has none. */
 // A side file that can not be read says nothing: the agent is not known, and the session joins no family by it.
-function sideOf(p: ProjectRef, header: SessionHeader): SideFile | undefined {
+export function sideOf(p: ProjectRef, header: SessionHeader): SideFile | undefined {
   if (!isOtherAgent(header.session_id)) return undefined;
   const paths = pathsForHeader(header);
   if (!paths.ok) return undefined;

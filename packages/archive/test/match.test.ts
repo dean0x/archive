@@ -1,17 +1,21 @@
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { ProjectRef } from '@internal/contract';
+import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { agentSession, replied, said } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
+import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import type { FormRow } from '../src/agents/form.js';
 import { forget, matchSessions } from '../src/maintenance.js';
 import { checkActiveProject } from '../src/project.js';
 import { findHeader } from '../src/store/headers.js';
 import { pathsForHeader } from '../src/store/paths.js';
+import { repairAtStart } from '../src/store/repair.js';
 
 let p: ProjectRef;
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot())); });
@@ -19,6 +23,59 @@ afterEach(() => rmSync(p.root, { recursive: true }));
 
 const BUDGET = 5_000;
 const header = (id: string) => unwrap(findHeader(p, id));
+
+describe('a prompt that is stored in pieces', () => {
+  /** The first piece ends after `Project `, so the second one starts with `Nightingale`. */
+  const PROMPT = `${'x '.repeat(996)}Project Nightingale stays private. ${'y '.repeat(600)}`;
+  const PHRASE = /Project Nightingale/u;
+
+  beforeEach(() => { unwrap(repairAtStart(p)); });
+
+  async function stored(rows: readonly FormRow[]): Promise<SessionId> {
+    return (await agentSession(p, { agent: 'codex', nativeId: 'pieces-1', rows })).sessionId;
+  }
+  const texts = (id: SessionId): string[] => storedEvents(p, id).map(event => event.text);
+  const loseSide = (id: SessionId): void => rmSync(join(p.root, unwrap(pathsForHeader(header(id))).side));
+  const hits = async (regex: RegExp) => unwrap(await matchSessions(p, regex, BUDGET)).sessions;
+
+  it.each([['with its side file', false], ['with a lost side file', true]])(
+    'matches a phrase over a border, %s', async (_name, lost) => {
+      const id = await stored([said(PROMPT)]);
+      expect(texts(id).map(text => text.slice(-8))[0]).toBe('Project ');
+      if (lost) loseSide(id);
+
+      expect(await hits(PHRASE)).toEqual([id]);
+    });
+
+  it.each([['with its side file', false], ['with a lost side file', true]])(
+    'matches a phrase over a border at the end of a page, %s', async (_name, lost) => {
+      // The first piece is the 500th event, so the second one starts the next page.
+      const id = await stored([...Array.from({ length: 499 }, () => replied('done')), said(PROMPT)]);
+      expect(texts(id)).toHaveLength(501);
+      if (lost) loseSide(id);
+
+      expect(await hits(PHRASE)).toEqual([id]);
+    });
+
+  it('matches a text of one piece, and ^ and $ still hold at the ends of each piece', async () => {
+    const id = await stored([said(PROMPT)]);
+
+    for (const regex of [/private/u, /^Nightingale/u, /Project $/u]) expect(await hits(regex)).toEqual([id]);
+    expect(await hits(/^stays/u)).toEqual([]);
+  });
+
+  it('does not join two prompts that the side file holds apart', async () => {
+    await stored([said('the plan is called Project '), said('Nightingale is a bird of the night')]);
+
+    expect(await hits(PHRASE)).toEqual([]);
+  });
+
+  it('does not join the events of a session of Claude Code', async () => {
+    captureIndexed(p, SESSION, [{ text: 'Project ' }, { text: 'Nightingale' }]);
+
+    expect(await hits(PHRASE)).toEqual([]);
+  });
+});
 
 describe('matchSessions', () => {
   it('lists the sessions whose events match, in id order, and says the scan is complete', async () => {

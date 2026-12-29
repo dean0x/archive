@@ -3,7 +3,7 @@ import { err, ok, parseEvent, parseFeedbackEvent, parseProject } from '@internal
 import type {
   ArchiveEvent, ErrorCode, FeedbackEvent, ProjectRef, Result, SessionHeader, SessionId, SideFile, SourceOffsets,
 } from '@internal/contract';
-import { isOtherAgent } from '../agents/copies.js';
+import { isNextPiece, isOtherAgent, pieceSizes } from '../agents/copies.js';
 import type { FormSource } from '../agents/form.js';
 import { refitPieces, replayForm } from '../agents/ingest.js';
 import type { Replay, ReplayedRow } from '../agents/ingest.js';
@@ -547,11 +547,6 @@ async function rewritePieces(
   return ok(lines);
 }
 
-/** True if an event is the next piece of the prompt that `last` is a piece of. */
-const isNextPiece = (last: ArchiveEvent, event: ArchiveEvent): boolean =>
-  event.seq === last.seq + 1 && event.kind === 'system' && event.tool_use_id === null && event.agent === last.agent &&
-  event.ts === last.ts;
-
 /** The pieces of one prompt that were read so far. */
 interface Held {
   readonly size: number;
@@ -567,8 +562,7 @@ async function agentPass(context: Context, sessionId: SessionId, paths: SessionP
   // With no known agent, and for `archive add`, each call is in the strict class.
   const useOf = (tool: string, input: unknown): ToolUse =>
     (side === undefined || side.way === 'add' ? UNKNOWN_USE : toolUseOf(side.agent, tool, input));
-  // For each prompt that is stored in pieces, the count of its pieces, by the seq of the first one.
-  const sizes = new Map((side?.prompts ?? []).flatMap(([first, size]) => (size > 1 ? [[first, size] as const] : [])));
+  const sizes = pieceSizes(side);
   const redact = redactorOfPool(context.runners);
   const hits = new Set(replayed?.dropped);
   // With no known agent, the rule for the later output of a command holds too.
