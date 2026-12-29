@@ -299,18 +299,16 @@ async function vet(context: Context, run: Run, values: readonly string[]): Promi
 
 /** The tool rule sees each row, also a stored one, so that the open calls stay right. */
 function draftOf(context: Context, run: Run, row: ContentRow): Draft {
-  const plain = { fixed: false, callId: '', tool: undefined, mark: undefined, imported: false, drop: undefined } as const;
+  const { imported } = row;
+  const plain = { fixed: false, callId: '', tool: undefined, mark: undefined, imported, drop: undefined } as const;
   switch (row.type) {
     case 'prompt': {
       const mark = markOf(context, row);
-      return {
-        ...plain, rowType: 'prompt', kind: mark === 'typed' ? 'user' : 'system', input: row.text, value: row.text, mark,
-        imported: row.imported,
-      };
+      return { ...plain, rowType: 'prompt', kind: mark === 'typed' ? 'user' : 'system', input: row.text, value: row.text, mark };
     }
     case 'answer': case 'summary': case 'note': {
       const kind = row.type === 'answer' ? 'assistant' : row.type === 'summary' ? 'summary' : 'system';
-      return { ...plain, rowType: row.type, kind, input: row.text, value: row.text, imported: row.imported };
+      return { ...plain, rowType: row.type, kind, input: row.text, value: row.text };
     }
     case 'tool_call': {
       const callId = storedCallId(context, row.callId);

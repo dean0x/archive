@@ -1,6 +1,6 @@
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result, SeqRange, SessionHeader, SessionId, SideFile } from '@internal/contract';
-import { readSideFile, storedNativeId } from '../store/agent-file.js';
+import { fullSideLists, readSideFile, storedNativeId } from '../store/agent-file.js';
 import { scanAllHeaders } from '../store/headers.js';
 import { scanEventsFile } from '../store/jsonl.js';
 import { pathsForHeader } from '../store/paths.js';
@@ -165,20 +165,19 @@ function familyOf(sessions: ReadonlyMap<SessionId, Session>, named: ReadonlySet<
 
 /**
  * True if the session holds imported turns and no turn of its own. A message of a person, an answer, a summary and a
- * tool row after the last imported turn are its own. A session that can not be read counts as one with its own turns.
+ * tool row that is not imported is its own. A session that can not be read, or whose list of imported turns or prompts
+ * is full, counts as one with its own turns.
  */
 function onlyImported(p: ProjectRef, session: Session): boolean {
   const { side } = session;
   const paths = pathsForHeader(session.header);
-  const last = side?.imported.at(-1)?.[1];
-  if (side === undefined || last === undefined || !paths.ok) return false;
+  if (side === undefined || side.imported.length === 0 || !paths.ok) return false;
+  if (fullSideLists(side).some(list => list === 'imported' || list === 'prompts')) return false;
   const messages = new Set(side.prompts.filter(([, , mark]) => mark !== 'no')
     .flatMap(([first, pieces]) => Array.from({ length: pieces }, (_, i) => first + i)));
   let own = false;
   const scanned = scanEventsFile(p, paths.value.events, event => {
-    const tool = event.kind === 'tool_use' || event.kind === 'tool_result';
-    own = !within(side.imported, event.seq)
-      && (event.kind !== 'system' && !tool || messages.has(event.seq) || tool && event.seq > last);
+    own = !within(side.imported, event.seq) && (event.kind !== 'system' || messages.has(event.seq));
     return ok(!own);
   });
   return scanned.ok && !own;

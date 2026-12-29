@@ -4,6 +4,7 @@ import type { PromptMark, ProjectRef } from '@internal/contract';
 import type { FormRow, FormSession } from '../../packages/archive/src/agents/form.js';
 import { ingestSession } from '../../packages/archive/src/agents/ingest.js';
 import type { IngestOptions, IngestResult } from '../../packages/archive/src/agents/ingest.js';
+import { toolUseOf } from '../../packages/archive/src/agents/tools.js';
 import { redactText } from '../../packages/archive/src/redact/engine.js';
 import type { RedactionRunner } from '../../packages/archive/src/redact/runner.js';
 import { unwrap } from './archive-project.js';
@@ -30,6 +31,18 @@ export const said = (text: string, { mark = 'later', imported = false, sub }: Sa
 
 export const replied = (text: string, { imported = false, sub }: Said = {}): FormRow =>
   ({ ...common(sub), type: 'answer', text, imported });
+
+export const called = (callId: string, command: string, { imported = false, sub }: Said = {}): FormRow => {
+  const input = { cmd: command };
+  const use = toolUseOf(unwrap(parseAgentKey('codex')), 'exec_command', input);
+  return { ...common(sub), type: 'tool_call', callId, tool: 'exec_command', use, input, imported };
+};
+
+export const resulted = (callId: string, text: string, { imported = false, sub }: Said = {}): FormRow =>
+  ({ ...common(sub), type: 'tool_result', callId, text, imported });
+
+export const gone = ({ imported = false, sub }: Said = {}): FormRow =>
+  ({ ...common(sub), type: 'dropped', what: 'picture', imported });
 
 export interface AgentSpec {
   /** A source key, or an added name for `way: 'add'`. */

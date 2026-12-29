@@ -41,9 +41,12 @@ export type FormRow = {
 } & (
   | { readonly type: 'prompt'; readonly text: string; readonly mark: PromptMark; readonly imported: boolean }
   | { readonly type: 'answer' | 'summary' | 'note'; readonly text: string; readonly imported: boolean }
-  | { readonly type: 'tool_call'; readonly callId: string; readonly tool: string; readonly use: ToolUse; readonly input: unknown }
-  | { readonly type: 'tool_result'; readonly callId: string; readonly text: string }
-  | { readonly type: 'dropped'; readonly what: 'picture' | 'encoded' | 'reasoning' }
+  | {
+    readonly type: 'tool_call'; readonly callId: string; readonly tool: string; readonly use: ToolUse; readonly input: unknown;
+    readonly imported: boolean;
+  }
+  | { readonly type: 'tool_result'; readonly callId: string; readonly text: string; readonly imported: boolean }
+  | { readonly type: 'dropped'; readonly what: 'picture' | 'encoded' | 'reasoning'; readonly imported: boolean }
   /** The rows from `from` up to this row are not on the present branch. */
   | { readonly type: 'undone'; readonly from: FormPlace }
   | { readonly type: 'unknown'; readonly name: string; readonly position: number; readonly bytes: number }

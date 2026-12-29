@@ -1,10 +1,12 @@
-import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ok } from '@internal/contract';
-import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
+import { SIDE_LIST_MAX, ok } from '@internal/contract';
+import type { ArchiveEvent, ProjectRef, SessionId, SideFile } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { agentSession, agentSource, linearRunner, replied, said } from '../../../tests/helpers/agent-session.js';
-import type { AgentSpec } from '../../../tests/helpers/agent-session.js';
+import {
+  agentSession, agentSource, called, gone, linearRunner, replied, resulted, said,
+} from '../../../tests/helpers/agent-session.js';
+import type { AgentSpec, Said } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
@@ -15,6 +17,7 @@ import type { FormRow } from '../src/agents/form.js';
 import { forgetSessions, planForget } from '../src/forget.js';
 import { storePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
+import { readSideFile } from '../src/store/agent-file.js';
 import { appendHeld, readHeld } from '../src/store/held.js';
 import { findHeader } from '../src/store/headers.js';
 import { HELD_PATH, pathsForHeader } from '../src/store/paths.js';
@@ -158,6 +161,76 @@ describe('a certain copy', () => {
   });
 });
 
+describe('the imported tool rows of a copy', () => {
+  const OUTPUT = 'the listing of the copied tools folder';
+  const toolRows = (callId: string, over: Said = {}): FormRow[] =>
+    [called(callId, 'ls tools', over), resulted(callId, OUTPUT, over)];
+
+  it('are not stored when the store has the original', async () => {
+    await stored(codex('a', [...typed(FIRST), ...toolRows('c1')]));
+    const rows = [...imported(FIRST), ...toolRows('c1', { imported: true }), gone({ imported: true }), ...typed(SECOND)];
+
+    const copy = await stored(pi('b', rows, { copyOf: of('a') }));
+
+    expect([texts(copy), filesWith(OUTPUT)]).toEqual([[SECOND], 1]);
+  });
+
+  it('go with the original when the copy was read before it and has no other turn', async () => {
+    const rows = [...imported(FIRST), replied('done', { imported: true }), ...toolRows('c1', { imported: true })];
+    const copy = await stored(pi('b', rows, { copyOf: of('a') }));
+    const original = await stored(codex('a', [...typed(FIRST), ...toolRows('c1')]));
+
+    expect(plan('a')).toMatchObject({ sessions: [original, copy], kept: [] });
+  });
+
+  it('keep a copy that has one tool call of its own, also between imported turns', async () => {
+    const rows = [...imported(FIRST), called('own', 'ls docs'), replied('done', { imported: true })];
+    const copy = await stored(pi('b', rows, { copyOf: of('a') }));
+    const original = await stored(codex('a', typed(FIRST)));
+
+    expect(plan('a')).toMatchObject({ sessions: [original], kept: [copy] });
+  });
+
+  it('still give their call to a result of the copy in a later row', async () => {
+    await stored(codex('a', typed(FIRST)));
+    const rows = [called('c1', 'ls tools', { imported: true }), resulted('c1', OUTPUT), ...typed(SECOND)];
+
+    const copy = await stored(pi('b', rows, { copyOf: of('a') }));
+
+    expect(texts(copy)).toEqual([OUTPUT, SECOND]);
+  });
+
+  it('still give their call to a result of the copy in a later read', async () => {
+    await stored(codex('a', typed(FIRST)));
+    const rows = [...typed(SECOND), called('c1', 'ls tools', { imported: true })];
+    const copy = await stored(pi('b', rows, { copyOf: of('a') }));
+
+    await agentSession(p, pi('b', [...rows, resulted('c1', OUTPUT)], { copyOf: of('a') }));
+
+    expect(texts(copy)).toEqual([SECOND, OUTPUT]);
+  });
+});
+
+describe('a copy whose side file list is full', () => {
+  function fill(id: SessionId, list: 'imported' | 'prompts'): void {
+    const paths = unwrap(pathsForHeader(unwrap(findHeader(p, id))));
+    const file = storePath(p, paths.side);
+    const side = JSON.parse(readFileSync(file, 'utf8')) as SideFile;
+    const more = Array.from({ length: SIDE_LIST_MAX[list] - side[list].length }, (_, i) => 1_000 + 2 * i);
+    const added = list === 'imported' ? more.map(seq => [seq, seq]) : more.map(seq => [seq, 1, 'later']);
+    writeFileSync(file, `${JSON.stringify({ ...side, [list]: [...side[list], ...added] })}\n`);
+    expect(unwrap(readSideFile(p, paths))).toMatchObject({ state: 'known' });
+  }
+
+  it.each(['imported', 'prompts'] as const)('stays, and is named, with a full list of %s', async list => {
+    const copy = await stored(pi('b', imported(FIRST), { copyOf: of('a') }));
+    const original = await stored(codex('a', typed(FIRST)));
+    fill(copy, list);
+
+    expect(plan('a')).toMatchObject({ sessions: [original], kept: [copy] });
+  });
+});
+
 describe('a possible copy', () => {
   it('is a newer session with imported text', async () => {
     await stored(codex('a', typed(FIRST), { startedAt: '2026-12-20T09:00:00.000Z' }));
@@ -165,6 +238,36 @@ describe('a possible copy', () => {
     await stored(pi('c', imported('an older chat in one message'), { startedAt: '2026-12-19T09:00:00.000Z' }));
 
     expect(plan('a').possible).toEqual([newer]);
+  });
+});
+
+describe('the names of a forget', () => {
+  it('walks a chain of 200 parents to its end', { timeout: 120_000 }, async () => {
+    for (let i = 0; i < 200; i += 1) {
+      await stored(codex(`n${i}`, typed(SHORT), i === 0 ? {} : { copyOf: of(`n${i - 1}`) }));
+    }
+
+    const selected = plan('n0');
+
+    expect([selected.sessions, selected.kept.length]).toEqual([[idOf('codex', 'n0')], 199]);
+  });
+
+  it('take the plain native id of a session that stores its hash', async () => {
+    const native = 'threads/2026 12/first';
+    const id = await stored(codex(native, typed(FIRST)));
+    const paths = unwrap(pathsForHeader(unwrap(findHeader(p, id))));
+    expect(unwrap(readSideFile(p, paths))).toMatchObject({ side: { native_id: expect.stringMatching(/^h:/u) } });
+
+    expect(plan(native).sessions).toEqual([id]);
+  });
+
+  it('give a tombstone to an unknown session id next to another agent', async () => {
+    await stored(codex('a', typed(FIRST)));
+    const unknown = [SESSION, idOf('codex', 'never-read')];
+
+    forget(...unknown);
+
+    expect(unwrap(readTombstones(p)).map(tombstone => tombstone.session_id).sort()).toEqual([...unknown].sort());
   });
 });
 

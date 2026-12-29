@@ -82,9 +82,9 @@ const prompt = (text: string, over: Said = {}): FormRow =>
   ({ ...common(), type: 'prompt', text, mark: 'typed', imported: false, ...over });
 const answer = (text: string, over: Said = {}): FormRow => ({ ...common(), type: 'answer', text, imported: false, ...over });
 const call = (callId: string, input: unknown, tool = 'exec_command'): FormRow =>
-  ({ ...common({ nativeId: callId }), type: 'tool_call', callId, tool, use: toolUseOf(CODEX, tool, input), input });
+  ({ ...common({ nativeId: callId }), type: 'tool_call', callId, tool, use: toolUseOf(CODEX, tool, input), input, imported: false });
 const resultOf = (callId: string, text: string, over: Partial<Common> = {}): FormRow =>
-  ({ ...common({ nativeId: callId, ...over }), type: 'tool_result', callId, text });
+  ({ ...common({ nativeId: callId, ...over }), type: 'tool_result', callId, text, imported: false });
 const unknownRow = (name: string, position: number, bytes: number): FormRow =>
   ({ ...common(), type: 'unknown', name, position, bytes });
 const undone = (from: Extract<FormRow, { type: 'undone' }>['from']): FormRow =>
@@ -642,7 +642,7 @@ describe('text that is not stored', () => {
   const url = `data:image/png;base64,${'iVBOR'.repeat(20)}`;
 
   it('leaves only a marker for a picture, a data URL, a long base64 run and reasoning', async () => {
-    const drop = (what: 'picture' | 'encoded' | 'reasoning'): FormRow => ({ ...common(), type: 'dropped', what });
+    const drop = (what: 'picture' | 'encoded' | 'reasoning'): FormRow => ({ ...common(), type: 'dropped', what, imported: false });
 
     await ingest(spec([
       drop('picture'), drop('reasoning'), drop('encoded'), drop('reasoning'),
