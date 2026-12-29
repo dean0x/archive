@@ -464,6 +464,20 @@ describe('a compressed file', () => {
     expect(later.flatMap(chunk => told(chunk.rows))).toEqual(['prompt||Use tabs.', 'answer||Done.']);
   });
 
+  it('holds its plain bytes only until its last line was read', () => {
+    const lines: string[] = [];
+    const take = () => ok((line: SourceLine) => {
+      lines.push(line.bytes.toString('utf8'));
+      return ok(true);
+    });
+    const file = openLineFile(writeZst('two.jsonl', 'one\n'), key(), 'main');
+    unwrap(file.read(undefined, 1_000, take));
+    writeZst('two.jsonl', 'two\n');
+    unwrap(file.read(undefined, 1_000, take));
+
+    expect(lines).toEqual(['one', 'two']);
+  });
+
   it('goes on after a plain file that was not read to its end, also when the compressed file has its time', () => {
     const when = new Date('2026-12-30T00:00:00.000Z');
     const lines: string[] = [];

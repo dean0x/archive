@@ -10,8 +10,8 @@ import type { FormFile } from './form.js';
 /**
  * The complete lines of a session file of another agent, plain or `.zst`, with a place that `.src.json` can hold. For a
  * `.zst` file, `offset` and `size` are plain bytes and the fingerprints are over plain bytes. Its plain bytes are held
- * in memory only. One opened file is decompressed at most one time, and not at all while the time of the file is the
- * stored one.
+ * in memory only, until its last line was read. All chunks of one read need one decompression, and a file whose time is
+ * the stored one needs none.
  */
 
 /** A `.zst` file with more plain bytes, or more compressed bytes, is refused. */
@@ -85,6 +85,8 @@ function compressedFile(path: string, key: Buffer, name: string, maxPlain: numbe
       const read = readHeldLines(bytes, mtimeMs, { key, name, previous: place, maxBytes }, begin);
       if (!read.ok) return read;
       const { offsets, complete } = read.value;
+      // A thread can have many files, so the bytes of a file go after its last line.
+      if (complete) held = undefined;
       // `size` is the plain bytes that were read until now, and the time counts only after the last line.
       return ok({ ...read.value, offsets: { ...offsets, size: offsets.offset, mtime_ms: complete ? mtimeMs : 0 } });
     },
