@@ -1,4 +1,4 @@
-import { normalPath } from './secret-glob.js';
+import { normalPath, withoutJsonEscapes } from './secret-glob.js';
 
 /**
  * Rule 7 for a command that goes on in the background. Its first result names a task, and its output comes back later:
@@ -13,14 +13,20 @@ export const MAX_TASKS = 500;
 const TASK_PREFIX = 'task:';
 const OUTPUT_TOOLS: ReadonlySet<string> = new Set(['BashOutput', 'TaskOutput', 'AgentOutputTool']);
 const ID_FIELD = /"(?:bash_id|shell_id|task_id|agent_?id)":"([^"\\]*)"/giu;
-// The messages in which Claude Code names a new task. Any text can quote one, so it counts only at the start of a result.
+// The messages in which Claude Code names a new task. Any text can quote one, so only the start and the end of a result count.
 const TASK_MESSAGE = /^\s*(?:Command [^\n]{0,200}?\bID: |Monitor started \(task |Async agent [\s\S]{0,600}?\bagentId: )([\w-]+)/u;
+const FOLDER_NOTE = 'Session cwd ';
+const MESSAGE_CHARS = 2_000;
 const NOTICE_ID = /<task-id>([^<]*)<\/task-id>/gu;
 const OUTPUT_SUFFIX = '.output';
-const GENERATED_ID = /^(?=.*\d)(?:[a-z0-9]{9}|[a-z0-9]{17})$/u;
+// The ids that Claude Code makes for a command, a monitor, a workflow and an agent.
+const GENERATED_ID = /^(?:[abmw][a-z0-9]{8}|a[a-z0-9]{16})$/u;
+// The folder of Claude Code for temporary files. It holds the folder with the output files.
+const TEMP_FOLDER = /^claude(?:-\d+)?$/u;
+const TASKS_FOLDER = 'tasks';
 // `$`, `{` and `*` stay in the word, so that a name that the shell completes is not a known task.
 const WORD_SEPARATORS = /[\s;&|<>()`"'=\\]+/u;
-const GLOB_CHARACTER = /[*?[{]/u;
+const COMPLETED_NAME = /[^\w-]/u;
 
 export interface LateOutput {
   /** Take the task that a tool result starts. `taskId` is the id that the entry holds apart from the text. */
@@ -31,6 +37,13 @@ export interface LateOutput {
   isDroppedNotice(text: string): boolean;
   /** The entries for `open_tool_pairs`: each hit first, then the newest other tasks. */
   snapshot(): Readonly<Record<string, boolean>>;
+}
+
+/** The id of the task that a result starts. The message can stand after the first output of the command. */
+function startedTask(text: string): string | undefined {
+  const lines = text.slice(-MESSAGE_CHARS).split('\n').filter(line => line.trim() !== '');
+  if (lines.at(-1)?.startsWith(FOLDER_NOTE) === true) lines.pop();
+  return (TASK_MESSAGE.exec(text) ?? TASK_MESSAGE.exec(lines.at(-1) ?? ''))?.[1];
 }
 
 export const isTaskKey = (key: string): boolean => key.startsWith(TASK_PREFIX);
@@ -47,20 +60,24 @@ export function createLateOutput(stored: Readonly<Record<string, boolean>>): Lat
     tasks.set(key, hit || tasks.get(key) === true);
   }
 
-  /** The word, in lower case, names the output file of a task that is a hit or is not known. */
-  function namesOutputFile(word: string): boolean {
-    if (!word.includes(OUTPUT_SUFFIX) && !word.includes('tasks')) return false;
+  /** The word, in lower case, names the output file of a task that is a hit or is not known, or the folder of these files. */
+  function namesOutput(word: string): boolean {
+    if (!word.includes(OUTPUT_SUFFIX) && !word.includes(TASKS_FOLDER)) return false;
     const parts = normalPath(word).split('/');
     const name = parts.at(-1) ?? '';
-    const inTasks = parts.at(-2) === 'tasks';
-    if (!name.endsWith(OUTPUT_SUFFIX)) return inTasks && GLOB_CHARACTER.test(name) && word.includes('claude');
+    const inTasks = parts.at(-2) === TASKS_FOLDER;
+    const inTemp = parts.some(part => TEMP_FOLDER.test(part));
+    // A call can read every file of the folder.
+    if (inTemp && name === TASKS_FOLDER) return true;
+    if (!name.endsWith(OUTPUT_SUFFIX)) return inTemp && inTasks && COMPLETED_NAME.test(name);
     const id = name.slice(0, -OUTPUT_SUFFIX.length);
-    return (inTasks || GENERATED_ID.test(id)) && !isClean(id);
+    if (inTasks && (inTemp || COMPLETED_NAME.test(id))) return !isClean(id);
+    return GENERATED_ID.test(id) && (inTasks || /\d/u.test(id)) && !isClean(id);
   }
 
   return {
     learn(text, taskId, hit) {
-      const id = taskId ?? TASK_MESSAGE.exec(text)?.[1];
+      const id = taskId ?? startedTask(text);
       if (id !== undefined) add(id, hit);
     },
     isDropped(name, input) {
@@ -69,8 +86,8 @@ export function createLateOutput(stored: Readonly<Record<string, boolean>>): Lat
         const ids = Array.from(input.matchAll(ID_FIELD), ([, id = '']) => id);
         if (ids.length === 0 || !ids.every(isClean)) return true;
       }
-      return input.toLowerCase().split(/[^\w-]+/u).some(word => tasks.get(word) === true) ||
-        input.toLowerCase().split(WORD_SEPARATORS).some(namesOutputFile);
+      const text = withoutJsonEscapes(input).toLowerCase();
+      return text.split(/[^\w-]+/u).some(word => tasks.get(word) === true) || text.split(WORD_SEPARATORS).some(namesOutput);
     },
     isDroppedNotice(text) {
       if (!text.includes('<task-notification>')) return false;

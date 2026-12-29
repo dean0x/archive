@@ -42,6 +42,9 @@ describe('the judgement of a call for the output of a background command', () =>
     ['Bash', { command: 'cat /tmp/claude-1/x/tasks/*.output' }], ['Bash', { command: 'cat /tmp/claude-1/x/tasks/b3*' }],
     ['Bash', { command: 'cd /tmp/x && cat b3unknown.output' }], ['Bash', { command: 'for i in a b; do cat /x/tasks/$i.output; done' }],
     ['Bash', { command: `cat /x/tasks/${CLEAN}.output /x/tasks/b3unknown.output` }],
+    ['Bash', { command: 'cd /tmp/claude-1/x/tasks && cat *.output' }], ['Bash', { command: 'cat "/tmp/claude-1/x/tasks"/b3*' }],
+    ['Bash', { command: 'grep -r KEY /tmp/claude-1/x/tasks/' }], ['Grep', { pattern: 'a', path: '/tmp/claude/x/tasks', glob: '*.output' }],
+    ['Bash', { command: 'cat \\\nb3unknown.output' }],
   ])('drops %s %j, because the command is not known', (name, input) => {
     expect(judge(name, input)).toBe(true);
   });
@@ -50,7 +53,8 @@ describe('the judgement of a call for the output of a background command', () =>
     ['BashOutput', { bash_id: CLEAN }], ['TaskOutput', { task_id: CLEAN, block: true }],
     ['Read', { file_path: `/tmp/claude-1/x/tasks/${CLEAN}.output` }], ['Bash', { command: `tail -n 5 /tmp/claude-1/x/tasks/${CLEAN}.output` }],
     ['Bash', { command: 'npm test' }], ['Bash', { command: 'ls src/tasks/*.ts && cat build.output terraform.output' }],
-    ['TaskStop', { task_id: 'b3unknown' }], ['Read', { file_path: '/work/src/tasks/list.ts' }], ['Agent', { prompt: 'Read tasks/plan.md' }],
+    ['Bash', { command: 'cat results01.output; ls .claude/tasks/*.md; cat /work/claude-app/src/tasks/*.ts' }],
+    ['Read', { file_path: '/work/src/tasks/build.output' }], ['TaskStop', { task_id: 'b3unknown' }], ['Read', { file_path: '/work/src/tasks/list.ts' }], ['Agent', { prompt: 'Read tasks/plan.md' }],
   ])('keeps %s %j', (name, input) => {
     expect(judge(name, input)).toBe(false);
   });
@@ -65,6 +69,8 @@ describe('the judgement of a call for the output of a background command', () =>
     ['Monitor started (task b4task001, expires in 15m unless the source ends first).', undefined],
     ['Async agent launched successfully. (Internal metadata.)\nagentId: b4task001 (internal ID)', undefined],
     ['first lines of the output', 'b4task001'],
+    ['first lines\n\nCommand did not complete within its 120s timeout and was moved to the background (ID: b4task001). Output', undefined],
+    ['first lines\nCommand was moved to the background (ID: b4task001).\nSession cwd remains /work; more text', undefined],
   ])('learns the task of the result %j', (text, id) => {
     for (const hit of [true, false]) {
       const late = createLateOutput({});
@@ -73,9 +79,9 @@ describe('the judgement of a call for the output of a background command', () =>
     }
   });
 
-  it.each([true, false])('does not take an id that stands later in a text, where the hit is %s', hit => {
+  it.each([true, false])('does not take an id that stands inside a text, where the hit is %s', hit => {
     const late = createLateOutput({});
-    late.learn(`notes\n${started('b4task001')}`, undefined, hit);
+    late.learn(`notes\n${started('b4task001')}\nmore notes`, undefined, hit);
     expect(late.snapshot()).toEqual({});
     expect(late.isDropped('BashOutput', '{"bash_id":"b4task001"}')).toBe(true);
   });
@@ -144,6 +150,33 @@ describe('a capture of a session with background commands', () => {
     await capture(path);
     expect(texts().slice(2)).toEqual([LISTED_FILE_DROP, 'all tests pass']);
     expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('rebuilds the tasks when the source file starts over', async () => {
+    const calls = [
+      call(1, 'tu_a', 'Bash', { command: 'cat .env' }), resultEntry(2, 'tu_a', started(HIT), p.root),
+      call(3, 'tu_b', 'Bash', { command: 'npm test' }), resultEntry(4, 'tu_b', started(CLEAN), p.root),
+    ];
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl(calls));
+    await capture(path);
+    writeSourceFile(folder, 'a.jsonl', jsonl([
+      userEntry(9, 'new head', {}, p.root), ...calls,
+      call(5, 'tu_c', 'BashOutput', { bash_id: HIT }), resultEntry(6, 'tu_c', CONTENT, p.root),
+      call(7, 'tu_d', 'BashOutput', { bash_id: CLEAN }), resultEntry(8, 'tu_d', 'all tests pass', p.root),
+    ]));
+    await capture(path);
+    expect(texts()).toEqual([LISTED_FILE_DROP, started(CLEAN), 'new head', LISTED_FILE_DROP, 'all tests pass']);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('drops a notice of a hit that waited in the queue', async () => {
+    const prompt = `<task-notification><task-id>${HIT}</task-id><event>${CONTENT}</event></task-notification>`;
+    const queued = { ...userEntry(3, '', {}, p.root), type: 'attachment', attachment: { type: 'queued_command', prompt } };
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      call(1, 'tu_a', 'Monitor', { command: 'tail -f .env' }), resultEntry(2, 'tu_a', `Monitor started (task ${HIT}, x)`, p.root), queued,
+    ]));
+    await capture(path);
+    expect(texts()).toEqual([LISTED_FILE_DROP, LISTED_FILE_DROP]);
   });
 
   it('follows a command that reads the output of a hit in the background', async () => {

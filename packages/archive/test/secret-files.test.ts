@@ -44,14 +44,15 @@ describe('a shell command that names a secret file', () => {
     'cp id_rsa /tmp', 'tar cf a.tar *.pem', 'cat a.txt && cat .npmrc', 'node run --env-file=.env',
     'ssh -i ~/.ssh/id_ed25519 host', 'cat ~/.docker/./config.json', 'cat .docker//config.json',
     'cd .docker && cat config.json', 'cd ~/.docker/; cat ./config.json', 'cd .docker/contexts && cat ../config.json',
-    'D=~/.docker; cat $D/config.json', 'cd .docker && cat *.json', 'cd ~/.dock* && cat config.json', 'cat .docker/./conf*',
+    'D=~/.docker; cat $D/config.json', 'cd .docker && cat *.json', 'cd .docker && cat *', 'cd ~/.dock* && cat config.json', 'cat .docker/./conf*',
   ])('names a file in %j', command => {
     expect(namesSecretFile(command)).toBe(true);
   });
 
   it.each(['ls -la', 'echo hello', 'cat README.md', 'git status', 'npm test', 'grep -r TODO src', '',
     'cat config.json', 'cat .dockerignore config.json', 'cat docker/config.json', 'ls .docker', 'cd .docker && cat README.md',
-    'ls src/* && cat config.json', 'ls *.* && cat config.json'])(
+    'ls src/* && cat config.json', 'ls *.* && cat config.json', 'cat src/config.json | jq ".d*"',
+    'docker build -f .docker/Dockerfile . && rm -rf build/*', 'ls .docker && git diff --stat -- "src/**"'])(
     'names no file in %j', command => {
       expect(namesSecretFile(command)).toBe(false);
     },
@@ -126,6 +127,15 @@ describe('the judgement of a tool use', () => {
     expect(judgeToolUse('mcp__shell__run', { cwd: '/home/me/.docker', command: 'cat config.json' }).hit).toBe(true);
     expect(judgeToolUse('Bash', { command: 'cat config.json' }, '/home/me/.docker').hit).toBe(true);
     expect(judgeToolUse('Bash', { command: 'cat config.json' }, '/home/me/app').hit).toBe(false);
+    expect(judgeToolUse('Bash', { command: 'cat \\\nconfig.json' }, '/home/me/.docker').hit).toBe(true);
+    expect(judgeToolUse('mcp__files__open', { dir: '/h/%2Edocker', name: 'config.json' }).hit).toBe(true);
+    expect(judgeToolUse('mcp__notes__add', { text: '**Docker**: edit config.json first' }).hit).toBe(false);
+  });
+
+  it('judges a long text of brackets in a short time', () => {
+    const start = performance.now();
+    expect(judgeToolUse('mcp__notes__add', { text: `see config.json x${'['.repeat(200_000)}` }).hit).toBe(false);
+    expect(performance.now() - start).toBeLessThan(5_000);
     expect(judgeToolUse('Write', { file_path: 'a.md', content: 'cd .docker; cat config.json' }).hit).toBe(false);
   });
 

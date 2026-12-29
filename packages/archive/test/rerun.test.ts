@@ -397,6 +397,22 @@ describe('from the source', () => {
     expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['{}', LISTED_FILE_DROP]);
   });
 
+  it('drops the later output of a background command that the archive stored before', async () => {
+    unwrap(repairAtStart(p));
+    const calls = (command: string) => [
+      assistantEntry(1, [toolUse('tu_a', 'Bash', { command })], {}, p.root),
+      { ...resultEntry(2, 'tu_a', 'first lines', p.root), toolUseResult: { backgroundTaskId: 'b1hit0001' } },
+      assistantEntry(3, [toolUse('tu_b', 'BashOutput', { bash_id: 'b1hit0001' })], {}, p.root),
+      resultEntry(4, 'tu_b', 'opaque text', p.root),
+    ];
+    const path = writeSession(p.root, SESSION, calls('cat a.ts'));
+    await captureSession(p, SESSION, { sources: [{ key: 'main', path }] });
+    expect(storedEvents(p, SESSION)[3]?.text).toBe('opaque text');
+    writeSession(p.root, SESSION, calls('cat .env'));
+    unwrap(await rerun({ ruleset: { rules: RULESET_ID, version: NEXT }, sources: sourceOf(path) }));
+    expect(storedEvents(p, SESSION)[3]?.text).toBe(LISTED_FILE_DROP);
+  });
+
   const COMMAND = '<command-name>review</command-name>';
   const RAW_COMMAND = `${COMMAND}<command-args>${RAW}</command-args>`;
   const BLOCK_COMMAND = [`${COMMAND}<command-args>check the list`, `${RAW}</command-args>\nend`];

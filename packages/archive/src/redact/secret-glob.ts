@@ -18,6 +18,9 @@ export function normalPath(path: string): string {
   return parts.join('/');
 }
 
+/** The JSON form of a text with a space for each line break, tab and backslash. So a word does not start with their letter. */
+export const withoutJsonEscapes = (json: string): string => json.replaceAll(/\\[nrt\\]/gu, ' ');
+
 export interface ListedNames {
   /** Names that stand alone, such as `.npmrc`. */
   readonly exact: readonly string[];
