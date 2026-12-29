@@ -4,9 +4,9 @@ title: "Sessions of other agents (form, ingest, side file, Codex reader)"
 description: "Use when writing a reader for another agent, connecting readers to a scan, or changing ingest, the side file, the tool rule, held sessions or agent rerun. Keywords: agent, reader, ingest, scan, archive add, Codex, side file, event key."
 tags: [architecture]
 feature: "agent-sessions"
-directories: ["packages/archive/src/agents", "packages/archive/src/store", "packages/archive/src/redact", "packages/archive/test", "tests/helpers"]
+directories: ["packages/archive/src/agents", "packages/archive/src/store", "packages/archive/src/redact", "packages/archive/src/mcp", "packages/archive/src/install", "packages/archive/test", "tests/helpers"]
 created: 2026-12-29
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Sessions of other agents
@@ -27,6 +27,8 @@ updated: 2026-12-29
 - **KB-AP-13** Do not store a session of a missing folder because its parent is in the project: the folder can have been its own repository. Only a missing listed work folder, or a session that is stored already, proves the project.
 - **KB-AP-14** Do not end a scan for a fault of one session, and do not end it before the cache is written; else each worker repeats the same work and the sessions behind it are never read.
 - **KB-AP-15** Do not give the scan the redaction runners of the Claude Code captures: slow texts would use them up.
+- **KB-AP-16** Do not trust the end of the input as the end of an agent: Codex stops its servers with SIGTERM and does not close their input. The server with `--agent` treats a stop signal as the end of the input.
+- **KB-AP-17** Do not import the lock or SQLite statically from `mcp/server.ts`: the entry of Claude Code must stay without them. `mcp/agent.ts` loads them.
 - **KB-INV-1** Every text is redacted before the first write of its batch; dropped text never enters an event key.
 - **KB-INV-2** A result with no judged call is dropped; a call that was a hit stays a hit for every later copy of its output.
 - **KB-INV-3** Event key, session id, side file, `held.jsonl`, `agents.json` and `machine.json` are frozen forms: change them only with a new version.
@@ -36,7 +38,7 @@ updated: 2026-12-29
 ## Overview
 The archive stores sessions of agents other than Claude Code. A **reader** (or `archive add`) turns an agent's session into an internal **form**; `ingestSession` writes it to the store. Claude Code has its own parser, and the ingest refuses `claude-code`.
 
-`archive add` and the scan of the capture worker call the ingest. No agent but Claude Code is active in `AGENT_TABLE`, so the scan reads nothing yet. `redact --rerun` accepts a `formSources` locator that nothing passes yet. No command calls `machine-file.ts` or `text-insert.ts` yet.
+`archive add` and the scan of the capture worker call the ingest. No agent but Claude Code is active in `AGENT_TABLE`, so the scan reads nothing yet. `redact --rerun` accepts a `formSources` locator that nothing passes yet. The worker, `uninstall` and `doctor` call the entries in other agents; with no active agent they write nothing into the home folder.
 
 ## System Context: from a row to the store
 Paths are under `packages/archive/src`.
@@ -143,9 +145,10 @@ They install one pinned program version from the package registry into a scratch
 ```
 # Codex only; build first
 ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/archive/test/probe/codex.probe.ts
+ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test/probe/codex-server.probe.ts
 ```
 
-`ARCHIVE_PROOF_DIR=<folder>` keeps the run and its session files. `forms.probe.ts` holds the OpenCode and Cline facts. One Codex probe test (injected messages) failed once in two runs because a sub-agent report came late.
+`ARCHIVE_PROOF_DIR=<folder>` keeps the run and its session files. `forms.probe.ts` holds the OpenCode and Cline facts. `codex-server.probe.ts` runs a copy of the built bin with Codex active (`tests/helpers/active-bin.ts`), about 70 seconds. One Codex probe test (injected messages) failed once in two runs because a sub-agent report came late.
 
 **Not observed for 0.180.0**: `.zst` files, a terminal session (`source: "cli"`), import marks, `forked_from_id` and turn ids of a fork, `wait` and agent result tools, an undo row (`thread_rolled_back` would give `unknown`).
 
@@ -158,6 +161,15 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/archive/
 - **Worker** (`capture/agent-rounds.ts`): Claude Code goes first, also during the wait of up to 60 seconds. `agents/wake.ts` holds the flag for an early look.
 - **`archive add`** (`agents/public-form.ts`, `agents/add.ts`): refusals are data, not errors. Its consent reads the mode and the `off` list before each batch. It refuses a missing folder by the same rule as the scan.
 - **Inserts** (`install/text-insert.ts`): only add bytes. A change of identity, mode or bytes before the rename gives `changed`. `exists` says only if the value is equal, never its text.
+
+## Entries in other agents and their server
+- **Entries** (`install/agent-entries.ts`): `setUpEntries` adds, `leaveMachine` removes what is still exactly ours, `entryNotes` and `offNotes` give the lines of `doctor`. A worker with the right reason calls it, never a tool call. A worker lists a project only if its install record is there.
+- **`off` means off**: no entry from this project, no stored sessions, and the server gives nothing.
+- **Server** (`mcp --agent <key>`, `mcp/agent.ts`): the project comes only from the process folder. In each case that it may not serve it is quiet: handshake, no tools, no text, exit 0. Each call checks again.
+- **Roots** (`mcp/roots.ts`): tool messages wait at most 5 seconds. No root of this project makes the server quiet for good, also in a late answer. No answer or an error serves.
+- **Wake** (`mcp/work.ts`): at the start, at a tool call, at a change of the sources each 180 seconds, and at the end. The full scan runs at most one time in 60 seconds, so the last turn of a run can reach the store that much later.
+- **Lessons**: by exactly one way, `wayOut` of the row. `null` counts as `first-search`.
+- **Seen with Codex 0.180.0**: at the start the model sees about 250 characters of the first line of `instructions`; the whole text comes with the result of its tool search. So the first line asks for a search, and the lessons come with the first `search` reply. Codex starts one server for each thread in the folder of the thread, declares no roots, and gives the server only HOME, LANG, PATH and TMPDIR, so not `CODEX_HOME`.
 
 ## Anti-Patterns
 - **KB-AP-1, KB-AP-2**: both fail silently. Rerun matches keys, so a reader that changes ids or order keeps old stored text without an error.
@@ -179,6 +191,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/archive/
 - `packages/archive/src/agents/scan.ts`, `cache.ts`, `decision.ts`, `table.ts`, `readers.ts`, `wake.ts`, `capture/agent-rounds.ts`, `capture/source-root.ts` - the scan
 - `packages/archive/src/agents/add.ts`, `agents/public-form.ts` - `archive add`
 - `packages/archive/src/install/machine-file.ts`, `install/text-insert.ts` - the list of projects and the inserts
+- `packages/archive/src/install/agent-entries.ts`, `mcp/agent.ts`, `mcp/roots.ts`, `mcp/work.ts`, `packages/cli/src/commands/mcp.ts` - the entries and the server for other agents
 - `packages/archive/src/agents/tools.ts`, `redact/secret-files.ts`, `redact/late-output.ts` - tool tables and the rule
 - `packages/archive/src/store/agent-file.ts`, `store/writer.ts`, `store/held.ts` - side file, write order, held list
 - `packages/contract/src/types.ts`, `parse.ts`, `names.ts` - frozen forms

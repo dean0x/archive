@@ -13,6 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A stand-alone project gets the file `agents.json` in its archive store. The file names the agents whose sessions the project takes. If its `off` list names an agent, `archive add` refuses the sessions of that agent.
 - The capture worker can find and read session files of other agents. No other agent is active in this version, so the worker still reads only the sessions of Claude Code.
 - `archive doctor` gives the number of sessions of other agents that are not stored because their folder is gone and its project is not known.
+- `archive doctor` names each agent that the `off` list of `agents.json` turns off. The archive stores no sessions of such an agent, makes no entry in it, and gives it nothing, also no search.
+- `archive doctor` says in one line when the store can not be written.
+- `archive mcp --agent <name>` is the MCP server for another agent. No other agent is active in this version, so it completes the handshake and offers no tools.
 
 ### Changed
 
