@@ -15,12 +15,18 @@ export interface ModelCall {
   readonly name: string;
   /** The arguments as the text that the model sends. */
   readonly args: string;
+  /** `custom` sends the arguments as the free text of a custom tool. Only the Responses form has it. */
+  readonly kind?: 'function' | 'custom';
+  /** The group of the tool. Only the Responses form has it. */
+  readonly namespace?: string;
 }
 
 export interface Reply {
   readonly text?: string;
   readonly reasoning?: string;
   readonly calls?: readonly ModelCall[];
+  /** The reply waits for a request that this accepts, for example one of a subagent. Without it, each request fits. */
+  readonly when?: (body: ModelRequest['body']) => boolean;
   /** Runs after the first half of the reply went out, so that a test can look at files in the middle of a stream. */
   readonly midway?: () => Promise<void>;
 }
@@ -43,7 +49,7 @@ export interface FakeModel {
 
 /**
  * A request with no tool list is a side request of an agent (a title, a summary), so it gets `sideText` and takes no
- * reply from the queue. An empty queue also gives `sideText`.
+ * reply from the queue. Each other request takes the first reply that fits it. If no reply fits, it gets `sideText`.
  */
 export async function startFakeModel(sideText = 'Invented side answer.'): Promise<FakeModel> {
   const requests: ModelRequest[] = [];
@@ -56,7 +62,10 @@ export async function startFakeModel(sideText = 'Invented side answer.'): Promis
       const path = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
       if (requests.length < REQUEST_CAP) requests.push({ method: request.method ?? '', path, body });
       const tools = Array.isArray(body.tools) && body.tools.length > 0;
-      const reply = (): Reply => (tools ? queue.shift() : undefined) ?? { text: sideText };
+      const reply = (): Reply => {
+        const at = tools ? queue.findIndex(waiting => waiting.when?.(body) ?? true) : -1;
+        return (at < 0 ? undefined : queue.splice(at, 1)[0]) ?? { text: sideText };
+      };
       if (request.method === 'POST' && path.endsWith('/responses') && requests.length <= REQUEST_CAP) {
         await sendResponses(response, reply(), ++count);
       } else if (request.method === 'POST' && path.endsWith('/chat/completions') && requests.length <= REQUEST_CAP) {
@@ -134,8 +143,11 @@ async function sendResponses(response: ServerResponse, reply: Reply, count: numb
     send('response.output_item.done', { output_index: 0, item: { ...item, content: [{ type: 'output_text', text: reply.text }] } });
   }
   for (const call of reply.calls ?? []) {
+    const named = { call_id: call.id, name: call.name, ...(call.namespace === undefined ? {} : { namespace: call.namespace }) };
     send('response.output_item.done', {
-      item: { type: 'function_call', id: `fc_${call.id}`, call_id: call.id, name: call.name, arguments: call.args },
+      item: call.kind === 'custom'
+        ? { type: 'custom_tool_call', id: `ctc_${call.id}`, ...named, input: call.args }
+        : { type: 'function_call', id: `fc_${call.id}`, ...named, arguments: call.args },
     });
   }
   send('response.completed', {
