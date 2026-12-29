@@ -105,7 +105,7 @@ const COMMAND_HELP = Object.freeze({
     'and 200 sessions and 64 MiB for a project in one UTC day.',
     '',
     'Options:',
-    '  --held <session id>  Let one held session in. It reads no input. Send the session again after it.',
+    '  --held <session id>  Let one held session in. It reads no input. If the session came from add, send it again.',
   ]),
   forget: commandHelp(['forget <session id>...', 'forget --match <regex>'], [
     'Forget 1 to 1,000 sessions. A later capture of a forgotten session writes nothing.',
