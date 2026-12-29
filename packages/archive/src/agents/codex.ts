@@ -4,6 +4,7 @@ import type { AgentKey, Result, SourceOffsets } from '@internal/contract';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
 import type { SourceLine } from '../parser/source-reader.js';
 import type { FormChunk, FormFile, FormRead, FormRow, FormSession, FormSource, FormTime } from './form.js';
+import { fitsKeyDepth } from './identity.js';
 import { openLineFile } from './lines.js';
 import type { LineFile } from './lines.js';
 import { fieldsOf, toolUseOf } from './tools.js';
@@ -281,6 +282,10 @@ function callRows(line: Line, callId: string, payload: Fields, input: unknown): 
 
 function resultRows(line: Line, callId: string, output: unknown): readonly FormRow[] {
   if (output === undefined) return unknown(line, 'damaged');
+  // A value that is too deep to write as JSON has no text to store. It counts as an input that no key can hold.
+  if (typeof output === 'object' && !Array.isArray(output) && !fitsKeyDepth(output)) {
+    return unknown(line, 'unwritable-input');
+  }
   const blocks = Array.isArray(output) ? contentOf(output) : undefined;
   const text = blocks === undefined ? (typeof output === 'string' ? output : JSON.stringify(output)) : blocks.text ?? '';
   return [

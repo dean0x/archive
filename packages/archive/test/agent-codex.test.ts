@@ -663,6 +663,19 @@ describe('the store of a session', () => {
     expect(stored('opaque output')).toBe(false);
   });
 
+  it('counts a tool result that is too deep to store, and stores the row after it', async () => {
+    // The test can not write such a value with `JSON.stringify`, so it puts the value into the line as text.
+    const nested = `${'['.repeat(10_000)}${']'.repeat(10_000)}`;
+    const deep = text([output('c1', { value: 'DEEP' })]).replace('"DEEP"', () => nested);
+    const path = write(MAIN, [
+      text([meta(), call('c1', command('ls'))]), deep, text([prompt('paginated', ['Use tabs.'])]),
+    ].join(''));
+    await ingest([path]);
+
+    expect(texts()).toEqual([command('ls'), 'Use tabs.']);
+    expect(side().unknown).toMatchObject([{ type: 'unwritable-input', count: 1 }]);
+  });
+
   it.each(['wait', 'multi_agent_v1.wait_agent', 'multi_agent_v1.close_agent', 'multi_agent_v1.resume_agent'])(
     'drops the result of %s, whose later output no argument binds to a command', async name => {
       const [namespace, tool] = name.includes('.') ? name.split('.') : [undefined, name];

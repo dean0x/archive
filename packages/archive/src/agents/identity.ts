@@ -48,6 +48,12 @@ export function sessionIdFor(way: AgentWay, agent: AgentKey | AddedAgent, native
   return parseSessionId(`${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`);
 }
 
+/** True if a value nests no deeper than the key of a row can hold, so a recursive call can take it. */
+export function fitsKeyDepth(value: unknown, depth = 0): boolean {
+  if (value === null || typeof value !== 'object') return true;
+  return depth < MAX_INPUT_DEPTH && Object.values(value).every(item => fitsKeyDepth(item, depth + 1));
+}
+
 // JSON with sorted keys at each depth and no spaces. A value that JSON can not hold gives nothing.
 function sortedJson(value: unknown, depth: number): string | undefined {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
