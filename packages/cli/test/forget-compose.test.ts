@@ -276,6 +276,124 @@ describe('forget in a store with sessions of other agents', () => {
     expect([result.exitCode, result.stderr, hasRecord(session.sessionId)]).toEqual([1, [], false]);
   });
 
+  const alone = [said('a task for one subagent', { mark: 'no' })];
+  const subagent = async (nativeId: string, parent?: string): Promise<string> => (await agentSession(p, {
+    agent: 'codex', nativeId, rows: alone, ...(parent === undefined ? {} : { parent }),
+  })).sessionId;
+  const below = (id: string): string => `subagent session in this forget: ${id}`;
+
+  it('names each subagent session that it deletes, and gives the participants the same ids', async () => {
+    const lead = await subagent('lead');
+    const one = await subagent('one', 'lead');
+    const two = await subagent('two', 'one');
+    const log: string[] = [];
+
+    const result = await run(['lead'], [participant('one', log)]);
+
+    expect(result).toEqual({
+      exitCode: 0, stderr: [], stdout: ['forgot 3 sessions', below(two), below(one), otherNotice('Codex')],
+    });
+    expect(log[0]).toBe(`prepare:one:${two},${one},${lead}:record=true`);
+  });
+
+  it.each([
+    ['prepare', { prepare: () => err('IO_ERROR') }],
+    ['complete', { complete: () => err('IO_ERROR') }],
+  ] as const)('names the subagent sessions also when the %s of a module fails', async (_step, script) => {
+    await subagent('lead');
+    const one = await subagent('one', 'lead');
+
+    const result = await run(['lead'], [participant('one', [], script)]);
+
+    expect(result).toEqual({ ...refusal('IO_ERROR'), stdout: [below(one)] });
+  });
+
+  it('names the subagent sessions also when the archive forget fails', async () => {
+    await subagent('lead');
+    const one = await subagent('one', 'lead');
+
+    const held = await withMaintLockAsync(p, async () => ok(await run(['lead'])));
+
+    expect(unwrap(held)).toEqual({ ...refusal('LOCK_BUSY'), stdout: [below(one)] });
+  });
+
+  it('says that the parent can still hold text of a deleted subagent, and exits with 1', async () => {
+    const lead = await subagent('lead');
+    const one = await subagent('one', 'lead');
+
+    const result = await run([one]);
+
+    expect(result).toEqual({
+      exitCode: 1, stderr: [], stdout: [
+        'forgot 1 session',
+        `the parent session can still hold text of the subagent, for example its result: ${lead}. ` +
+          `To forget it: archive forget ${lead}`,
+        otherNotice('Codex'),
+      ],
+    });
+  });
+
+  it('names each subagent session that stays below the depth limit, and exits with 1', async () => {
+    const ids: string[] = [];
+    for (let depth = 0; depth < 19; depth += 1) {
+      ids.push(await subagent(`level-${depth}`, depth === 0 ? undefined : `level-${depth - 1}`));
+    }
+
+    const result = await run(['level-0']);
+
+    const highest = ids[17] as string;
+    expect([result.exitCode, result.stdout[0], result.stdout.at(-2)]).toEqual([
+      1, 'forgot 17 sessions',
+      `subagent session, not deleted: ${highest} (sessions below it: 1). To forget it: archive forget ${highest}`,
+    ]);
+  });
+
+  const lose = (id: string): void => rmSync(join(root, unwrap(pathsForHeader(unwrap(findHeader(p, id)))).side));
+
+  it.each([
+    [1, 'it is not known if 1 session belongs to this forget, because its .agent.json file can not be read: ', ''],
+    [12, 'it is not known if 12 sessions belong to this forget, because their .agent.json files can not be read: ',
+      ' and 2 more'],
+  ])('counts %i sessions with a lost side file, names at most 10 and exits with 1', async (count, start, end) => {
+    await subagent('lead');
+    const lost: string[] = [];
+    for (let at = 0; at < count; at += 1) lost.push(await subagent(`lost-${at}`, 'lead'));
+    lost.forEach(lose);
+
+    const result = await run(['lead']);
+
+    const line = result.stdout[1] ?? '';
+    const listed = line.slice(start.length, line.length - end.length).split(', ');
+    expect([result.exitCode, result.stdout.length, line.startsWith(start), line.endsWith(end)]).toEqual([1, 3, true, true]);
+    expect([listed.length, listed.every(id => lost.includes(id))]).toEqual([Math.min(count, 10), true]);
+  });
+
+  it('names a newer session with imported text as a possible copy, and exits with 1', async () => {
+    const original = await agentSession(p, { ...origin, rows: messages });
+    const possible = await agentSession(p, {
+      agent: 'pi', nativeId: 'pasted-1', startedAt: '2026-12-21T09:00:00.000Z',
+      rows: [said('the old chat as one long pasted message', { imported: true })],
+    });
+
+    const result = await run([original.sessionId]);
+
+    expect(result).toEqual({
+      exitCode: 1, stderr: [], stdout: [
+        'forgot 1 session', named('possible copy, not deleted', possible.sessionId), otherNotice('Codex'),
+      ],
+    });
+    expect(hasRecord(possible.sessionId)).toBe(true);
+  });
+
+  it('names another agent for a session whose side file is lost', async () => {
+    const id = await subagent('lead');
+    lose(id);
+
+    const result = await run([id]);
+
+    expect(result.stdout.at(-1)).toBe(otherNotice('another agent'));
+  });
+
   it('names the server copy of Copilot CLI', async () => {
     const session = await agentSession(p, { agent: 'copilot-cli', nativeId: 'cop-1', rows: messages });
 
