@@ -1,16 +1,19 @@
-import { isUtf8 } from 'node:buffer';
-import { DECISION_LIST_MAX, err, ok, parseDecisionFile, parseJson } from '@internal/contract';
+import { DECISION_LIST_MAX, err, ok, parseDecisionFile } from '@internal/contract';
 import type { AgentDecision, DecisionFile, ProjectRef, Result } from '@internal/contract';
 import { startRights } from '../capture/spawn.js';
 import type { StartReason } from '../capture/spawn.js';
 import { CAPTURE_HOLD_MS } from '../deadline.js';
-import { atomicWrite, readPrivate } from '../fsx.js';
+import { atomicWrite } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { withLock } from '../lock.js';
 import { isManagedOnDisk } from '../project.js';
 import { AGENTS_PATH } from '../store/paths.js';
+import { decodeDecision, readDecision, readDecisionBytes } from './decision-read.js';
 import { AGENT_TABLE } from './table.js';
 import type { AgentRow, AgentTable } from './table.js';
+
+export { readDecision };
+export type { DecisionRead } from './decision-read.js';
 
 /**
  * The decision file `agents.json` of a project store: from which moment the sessions of each agent join. Only `init`
@@ -18,14 +21,9 @@ import type { AgentRow, AgentTable } from './table.js';
  * does not parse, also one with a field that this version does not know, is left as it is.
  */
 
-const MAX_BYTES = 64 * 1024;
 const LOCK_WAIT_MS = 2_000;
 const MOMENT = /^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})$/;
 const EMPTY: DecisionFile = Object.freeze({ v: 1, agents: Object.freeze({}), off: Object.freeze([]) });
-
-export type DecisionRead =
-  | { readonly state: 'managed' | 'absent' | 'damaged' }
-  | { readonly state: 'valid'; readonly decision: DecisionFile };
 
 export interface SessionStart {
   readonly agent: string;
@@ -48,32 +46,6 @@ export interface DecisionWriteOptions {
 
 /** The entry to store for an active agent, or `undefined` when its present entry stays. */
 type Cover = (present: AgentDecision | undefined, now: string) => AgentDecision | undefined;
-
-/** The bytes of the file, or `null` when there is no file. */
-function readBytes(p: ProjectRef): Result<Buffer | null> {
-  const safe = guardPath(p, AGENTS_PATH, 'read');
-  if (!safe.ok) return safe;
-  const bytes = readPrivate(storePath(p, AGENTS_PATH), MAX_BYTES);
-  return !bytes.ok && bytes.error.code === 'NOT_FOUND' ? ok(null) : bytes;
-}
-
-function decodeFile(bytes: Buffer): Result<DecisionFile> {
-  if (!isUtf8(bytes)) return err('UNTRUSTED_FILE');
-  const json = parseJson(bytes.toString('utf8'));
-  const file = json.ok ? parseDecisionFile(json.value) : json;
-  return file.ok ? file : err('UNTRUSTED_FILE');
-}
-
-export function readDecision(p: ProjectRef): DecisionRead {
-  const managed = isManagedOnDisk(p);
-  if (!managed.ok) return { state: 'damaged' };
-  if (managed.value) return { state: 'managed' };
-  const bytes = readBytes(p);
-  if (!bytes.ok) return { state: 'damaged' };
-  if (bytes.value === null) return { state: 'absent' };
-  const file = decodeFile(bytes.value);
-  return file.ok ? { state: 'valid', decision: file.value } : { state: 'damaged' };
-}
 
 /** The moment of a time text, else `NaN`, which is after no moment. A day that does not exist is no moment. */
 function moment(time: string): number {
@@ -111,9 +83,9 @@ function writeUnderLock(p: ProjectRef, options: DecisionWriteOptions, cover: Cov
   const managed = isManagedOnDisk(p);
   if (!managed.ok) return managed;
   if (managed.value) return ok('managed');
-  const before = readBytes(p);
+  const before = readDecisionBytes(p);
   if (!before.ok) return before;
-  const file = before.value === null ? ok(EMPTY) : decodeFile(before.value);
+  const file = before.value === null ? ok(EMPTY) : decodeDecision(before.value);
   if (!file.ok) return file;
   const { agents } = file.value;
   const now = new Date((options.clock ?? Date.now)()).toISOString();
@@ -128,7 +100,7 @@ function writeUnderLock(p: ProjectRef, options: DecisionWriteOptions, cover: Cov
   if (!next.ok) return next;
   options.onStep?.('read');
   // The person edits this file with no lock. A change after the read above must not be lost.
-  const again = readBytes(p);
+  const again = readDecisionBytes(p);
   if (!again.ok) return again;
   if (!sameBytes(before.value, again.value)) return err('CONCURRENT_CHANGE');
   const safe = guardPath(p, AGENTS_PATH, 'write');

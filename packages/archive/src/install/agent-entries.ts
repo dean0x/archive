@@ -1,9 +1,10 @@
-import { realpathSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { NAMES, err, ok, parseJson } from '@internal/contract';
 import type { ErrorCode, MachineEntry, ProjectRef, Result } from '@internal/contract';
 import { readDecision } from '../agents/decision.js';
+import { homeOf, realFolder } from '../agents/served.js';
 import { AGENT_TABLE, isHomePath } from '../agents/table.js';
 import type { AgentRow, AgentTable } from '../agents/table.js';
 import { statPath } from '../fsx.js';
@@ -183,25 +184,6 @@ function flatEntry(value: unknown): unknown {
   if (!isFields(value) || !isFields(value['transport'])) return value;
   const { name: _name, transport, ...rest } = value;
   return { ...transport as Fields, ...Object.fromEntries(Object.entries(rest).filter(([, field]) => !isEmpty(field))) };
-}
-
-/**
- * HOME of the environment, or `undefined` if it is missing, no folder or the root folder: then there is no work on
- * this machine.
- */
-export function homeOf(env: NodeJS.ProcessEnv): string | undefined {
-  const home = env['HOME'];
-  const real = home !== undefined && isHomePath(home) ? realFolder(home) : undefined;
-  return real === undefined || real === dirname(real) ? undefined : real;
-}
-
-function realFolder(path: string): string | undefined {
-  try {
-    const real = realpathSync(path);
-    return statSync(real).isDirectory() ? real : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 const follow = (path: string) => statPath(path, target => statSync(target, { bigint: true }));
