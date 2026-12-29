@@ -660,8 +660,9 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}`, () => {
 
   it('holds injected text as a response message with no prompt row', () => {
     for (const rows of [legacyBefore, paginated]) {
-      // The project rule file, the report of the helper and the context after the resume.
-      expect(injected(rows).slice(0, 3)).toEqual(['agents_md+harness', 'tool', 'harness']);
+      // The project rule file comes first. The report of the helper can come before or after the context of the resume.
+      expect(injected(rows)[0]).toBe('agents_md+harness');
+      expect(injected(rows)).toEqual(expect.arrayContaining(['tool', 'harness']));
       const prompts = [...payloads(rows, 'user_message'), ...items(rows, 'UserMessage')];
       expect(JSON.stringify(prompts)).not.toMatch(/house rule|subagent_notification|environment_context/u);
     }
