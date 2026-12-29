@@ -1,0 +1,328 @@
+import { readFileSync, readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { SOURCE_KEYS, parseAddedAgent, parseAgentKey } from '@internal/contract';
+import type { AddedAgent, AgentKey, ProjectRef } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { SESSION } from '../../../tests/helpers/capture-batch.js';
+import { captureSession, storedEvents } from '../../../tests/helpers/session-capture.js';
+import {
+  assistantEntry, jsonl, resultEntry, sourceFolder, toolUse, userEntry, writeSourceFile,
+} from '../../../tests/helpers/transcript.js';
+import { toolTableOf, toolUseOf } from '../src/agents/tools.js';
+import { checkActiveProject } from '../src/project.js';
+import {
+  LISTED_FILE_DROP, MAX_OPEN_SECRET_PAIRS, MAX_PATH_VALUES, MAX_UNKNOWN_DEPTH, MAX_UNKNOWN_TEXTS, NO_CALL_DROP,
+  agentResultDrop, judgeAgentUse, openAgentCall, restoreOpenPairs, snapshotOpenPairs,
+} from '../src/redact/secret-files.js';
+import type { OpenPairs } from '../src/redact/secret-files.js';
+import { repairAtStart } from '../src/store/repair.js';
+
+const agent = (name: string): AgentKey => unwrap(parseAgentKey(name));
+const CODEX = agent('codex');
+const OPENCODE = agent('opencode');
+const PI = agent('pi');
+const CLINE = agent('cline');
+const CLAUDE = agent('claude-code');
+
+// An invented value. No rule of the redaction knows it, so only the tool rule can keep it out.
+const VALUE = ['opaque-', 'marker-', '4417'].join('');
+
+const patch = (...lines: readonly string[]): string => ['*** Begin Patch', ...lines, '*** End Patch', ''].join('\n');
+
+/** What the rule keeps of one call and of each copy of its result. */
+function ruled(
+  from: AgentKey | AddedAgent, tool: string, args: unknown, results: readonly string[] = [VALUE],
+  open: OpenPairs = new Map(), callId = 'call_1',
+) {
+  const use = toolUseOf(from, tool, args);
+  const call = judgeAgentUse(use, args);
+  openAgentCall(open, callId, call.hit);
+  return { use, hit: call.hit, input: call.input, results: results.map(result => agentResultDrop(open, callId) ?? result) };
+}
+
+/** The pairs as the next batch gets them. */
+const nextBatch = (open: OpenPairs): OpenPairs => restoreOpenPairs(unwrap(snapshotOpenPairs(open)));
+
+/** For each agent, a read of the env file with each of its tools. */
+const ENV_READS: ReadonlyArray<readonly [AgentKey, Readonly<Record<string, readonly unknown[]>>]> = [
+  [CODEX, {
+    exec_command: [
+      '{"cmd": "cat .env"}', '{"cmd": ["bash", "-lc", "cat .env"], "workdir": "/work"}', { cmd: 'head -n 1 .env' },
+    ],
+    apply_patch: [
+      patch('*** Add File: .env', `+KEY=${VALUE}`), patch('*** Update File: app/.env', '@@', `-KEY=${VALUE}`, '+KEY=x'),
+      patch('*** Delete File: .env'), patch('*** Update File: notes.txt', '*** Move to: .env', '@@', ` KEY=${VALUE}`),
+    ],
+  }],
+  [OPENCODE, { bash: [{ command: 'cat .env', description: 'Show the file' }], read: [{ filePath: '/work/.env' }] }],
+  [PI, { bash: [{ command: 'cat .env' }] }],
+  [CLINE, {
+    read_files: [{ files: [{ path: '/work/a.ts' }, { path: '/work/.env' }] }],
+    run_commands: [{ commands: ['ls', 'cat .env'] }],
+    file: [{ type: 'file', path: '/work/.env', content: `KEY=${VALUE}` }],
+  }],
+];
+
+describe('the tool tables', () => {
+  it('gives each agent a table with a version of 1 to 40 characters with no control character', () => {
+    for (const key of SOURCE_KEYS) expect(toolTableOf(agent(key)).version).toMatch(/^[\x20-\x7e]{1,40}$/u);
+  });
+
+  it('holds rows only for tools that are observed or named', () => {
+    const rows = SOURCE_KEYS.filter(key => key !== 'claude-code')
+      .map(key => [key, [...toolTableOf(agent(key)).tools.keys()]] as const)
+      .filter(([, tools]) => tools.length > 0);
+    expect(Object.fromEntries(rows)).toEqual({
+      codex: ['exec_command', 'apply_patch'], opencode: ['bash', 'read'], pi: ['bash'],
+      cline: ['read_files', 'run_commands', 'file'],
+    });
+  });
+
+  it.each(ENV_READS)('leaves no value of the env file for each tool of %s', (from, samples) => {
+    expect(Object.keys(samples)).toEqual([...toolTableOf(from).tools.keys()]);
+    for (const [tool, forms] of Object.entries(samples)) {
+      for (const args of forms) {
+        const kept = ruled(from, tool, args);
+        expect(kept, `${tool} ${JSON.stringify(args)}`).toMatchObject({ hit: true, results: [LISTED_FILE_DROP] });
+        expect(kept.use.class, tool).not.toBe('unknown');
+        expect(JSON.stringify([kept.input, kept.results]), tool).not.toContain(VALUE);
+      }
+    }
+  });
+
+  it.each<readonly [AgentKey, string, unknown, ReturnType<typeof toolUseOf>]>([
+    [CODEX, 'exec_command', '{"cmd": "npm test"}', { class: 'shell', paths: [], commands: ['npm test'] }],
+    [CODEX, 'exec_command', '{"cmd": ["ls", "-l"]}', { class: 'shell', paths: [], commands: ['ls', '-l'] }],
+    [CODEX, 'apply_patch', patch('*** Add File: a.ts', '+x', '*** Delete File: b.ts'),
+      { class: 'write', paths: ['a.ts', 'b.ts'], commands: [] }],
+    [OPENCODE, 'read', { filePath: '/work/a.ts' }, { class: 'read', paths: ['/work/a.ts'], commands: [] }],
+    [PI, 'bash', { command: 'ls' }, { class: 'shell', paths: [], commands: ['ls'] }],
+    [CLINE, 'read_files', { files: [{ path: 'a.ts' }, { path: 'b.ts' }] }, { class: 'read', paths: ['a.ts', 'b.ts'], commands: [] }],
+    [CLINE, 'run_commands', '{"commands": ["ls"]}', { class: 'shell', paths: [], commands: ['ls'] }],
+  ])('maps a call of %s to %s with %j', (from, tool, args, use) => {
+    expect(toolUseOf(from, tool, args)).toEqual(use);
+    expect(judgeAgentUse(use, args)).toEqual({ hit: false, input: args });
+  });
+
+  it.each<readonly [AgentKey | AddedAgent, string, unknown]>([
+    [CODEX, 'exec_command', 'cat notes.txt'], [CODEX, 'exec_command', '{"cmd": "ls"'],
+    [CODEX, 'exec_command', '"ls"'], [CODEX, 'exec_command', '{"command": "ls"}'], [CODEX, 'exec_command', '{"cmd": 7}'],
+    [CODEX, 'exec_command', '{"cmd": []}'], [CODEX, 'exec_command', '{"cmd": ["ls", 7]}'], [CODEX, 'exec_command', null],
+    [CLINE, 'read_files', { files: [] }], [CLINE, 'read_files', { files: [{ name: 'a.ts' }] }],
+    [CLINE, 'read_files', { files: 'a.ts' }], [OPENCODE, 'read', {}], [CODEX, 'view_image', { path: 'a.png' }],
+    [CODEX, 'constructor', {}], [agent('crush'), 'bash', '{"command": "ls"}'], [unwrap(parseAddedAgent('my-agent')), 'bash', {}],
+  ])('gives the class unknown to a call that the table of %s can not read: %s %j', (from, tool, args) => {
+    expect(toolUseOf(from, tool, args)).toEqual({ class: 'unknown', paths: [], commands: [] });
+  });
+
+  it('tests an argument that is no JSON as a text', () => {
+    expect(ruled(CODEX, 'exec_command', 'cat .env')).toMatchObject({ hit: true, input: LISTED_FILE_DROP });
+  });
+});
+
+describe('the file names of a patch', () => {
+  it.each([
+    patch('*** Add File: a.ts', '+x', '*** Update File: b.ts', '*** Move to: c.ts', '@@ fn', ' x', '-y', '+z', '*** End of File'),
+    `<<'EOF'\n${patch('  *** Add File: a.ts  ', '+*** Add File: .env')}EOF\n`,
+    patch('*** Environment ID: remote', '*** Add File: a.ts', '+x').replaceAll('\n', '\r\n'),
+  ])('are read from %j', text => {
+    const use = toolUseOf(CODEX, 'apply_patch', text);
+    expect(use.class).toBe('write');
+    expect(use.paths[0]).toBe('a.ts');
+    expect(use.paths).not.toContain('.env');
+  });
+
+  it.each([
+    '', 'change the notes', patch(), patch('@@', '+x'), patch('*** Add File: '), patch('*** Add File:a.ts'),
+    patch('*** Add File: a.ts', '*** Copy File: b.ts'), '*** Add File: a.ts\n+x\n', '*** Begin Patch\n*** Add File: a.ts\n+x\n',
+  ])('can not be read from %j, so the class is unknown', text => {
+    expect(toolUseOf(CODEX, 'apply_patch', text).class).toBe('unknown');
+  });
+
+  it('are not decoded from JSON, and the other form is tested as text', () => {
+    const args = JSON.stringify({ input: patch('*** Add File: .env', `+KEY=${VALUE}`) });
+    expect(ruled(CODEX, 'apply_patch', args)).toMatchObject({ hit: true, input: LISTED_FILE_DROP, results: [LISTED_FILE_DROP] });
+  });
+
+  it('that are too many to judge are a hit', () => {
+    const many = (count: number) => patch(...Array.from({ length: count }, (_, at) => `*** Delete File: a${at}.ts`));
+    expect(ruled(CODEX, 'apply_patch', many(MAX_PATH_VALUES)).hit).toBe(false);
+    expect(ruled(CODEX, 'apply_patch', many(MAX_PATH_VALUES + 1)).hit).toBe(true);
+  });
+});
+
+describe('the judgement of a call of another agent', () => {
+  it.each([
+    { a: [{ b: { path: '/work/.env' } }] }, { steps: [['cat', '.env']] }, { commands: ['ls', 'cat .env'] },
+    { path: '/work/src/../.env' }, { path: '..\\keys\\ID_RSA' }, { target: '/Work/.ENV' }, { line: 'CAT .Env' },
+    { uri: 'file:///work/%2Eenv' }, { note: 'Read @.env now' }, { glob: '*.{pem,key}' }, { '/work/.env': 1 },
+    { payload: '{"cmd":"cat \\u002eenv"}' }, 'cat .env', ['.env'],
+  ])('drops input and result of an unknown tool with %j', args => {
+    expect(ruled(CODEX, 'some_tool', args)).toMatchObject({ hit: true, input: LISTED_FILE_DROP, results: [LISTED_FILE_DROP] });
+  });
+
+  it.each([
+    { query: 'x' }, { path: '/work/src/../a.ts' }, { steps: [['ls']], count: 3, all: true, after: null }, {}, null, 7, '',
+  ])('keeps input and result of an unknown tool with %j', args => {
+    expect(ruled(CODEX, 'some_tool', args)).toMatchObject({ hit: false, input: args, results: [VALUE] });
+  });
+
+  it('drops an unknown call with more texts than the limit', () => {
+    const texts = (count: number) => ({ list: Array.from({ length: count }, () => 'a') });
+    expect(ruled(CODEX, 'some_tool', texts(MAX_UNKNOWN_TEXTS)).hit).toBe(false);
+    expect(ruled(CODEX, 'some_tool', texts(MAX_UNKNOWN_TEXTS + 1))).toMatchObject({ hit: true, input: LISTED_FILE_DROP });
+    expect(MAX_UNKNOWN_TEXTS).toBe(256);
+  });
+
+  it('drops an unknown call that nests deeper than the limit, also inside a JSON text', () => {
+    const nested = (depth: number, leaf: unknown) =>
+      Array.from({ length: depth }).reduce<unknown>(value => ({ a: value }), leaf);
+    expect(ruled(CODEX, 'some_tool', nested(MAX_UNKNOWN_DEPTH, 'x')).hit).toBe(false);
+    expect(ruled(CODEX, 'some_tool', nested(MAX_UNKNOWN_DEPTH + 1, 'x')).hit).toBe(true);
+    expect(ruled(CODEX, 'some_tool', nested(8, JSON.stringify(nested(9, 'x')))).hit).toBe(true);
+    expect(MAX_UNKNOWN_DEPTH).toBe(16);
+  });
+
+  it('keeps of a hit only the paths and the commands that the rule read', () => {
+    const args = { files: [{ path: '/work/.env', content: VALUE }], note: VALUE };
+    expect(ruled(CLINE, 'read_files', args).input).toEqual({ paths: ['/work/.env'], commands: [] });
+    expect(ruled(CODEX, 'exec_command', '{"cmd": "cat .env"}').input).toEqual({ paths: [], commands: ['cat .env'] });
+  });
+
+  it('judges a path field that the table does not read', () => {
+    expect(ruled(CLINE, 'read_files', { files: [{ path: 'a.ts' }], paths: ['.env'] }).hit).toBe(true);
+  });
+
+  it.each(['read', 'write', 'shell'] as const)('counts a %s use with nothing to judge as a hit', toolClass => {
+    expect(judgeAgentUse({ class: toolClass, paths: [], commands: [] }, {}).hit).toBe(true);
+  });
+});
+
+describe('a file that the person attaches in Cline', () => {
+  // The reader gives the block as a call of class `read` with the path, and the content as its result.
+  const attached = (path: string, content: string) => {
+    const block = { type: 'file', path, content };
+    return ruled(CLINE, 'file', { path: block.path }, [block.content]);
+  };
+
+  it('leaves no value of the env file in the output of the rule', () => {
+    const kept = attached('/work/.env', `KEY=${VALUE}\n`);
+    expect(kept.use).toEqual({ class: 'read', paths: ['/work/.env'], commands: [] });
+    expect(kept.results).toEqual([LISTED_FILE_DROP]);
+    expect(JSON.stringify(kept)).not.toContain(VALUE);
+  });
+
+  it('keeps a normal file', () => {
+    expect(attached('/work/notes.md', 'Invented notes.')).toMatchObject({
+      hit: false, input: { path: '/work/notes.md' }, results: ['Invented notes.'],
+    });
+  });
+});
+
+describe('the results of the calls of another agent', () => {
+  const clean = (open: OpenPairs, callId: string) => openAgentCall(open, callId, false);
+
+  it('keeps a result that comes in the batch after its clean call', () => {
+    const open: OpenPairs = new Map();
+    clean(open, 'call_a');
+    expect(unwrap(snapshotOpenPairs(open))).toEqual({ call_a: false });
+    const next = nextBatch(open);
+    expect(agentResultDrop(next, 'call_a')).toBeUndefined();
+    expect(unwrap(snapshotOpenPairs(next))).toEqual({});
+  });
+
+  it('drops a result that has no judged call', () => {
+    expect(agentResultDrop(new Map(), 'call_a')).toBe(NO_CALL_DROP);
+  });
+
+  it('drops a second result of a clean call, because its call is closed', () => {
+    const open: OpenPairs = new Map();
+    clean(open, 'call_a');
+    expect([agentResultDrop(open, 'call_a'), agentResultDrop(open, 'call_a')]).toEqual([undefined, NO_CALL_DROP]);
+  });
+
+  it('drops each copy of the output of a hit, also in a later batch', () => {
+    const open: OpenPairs = new Map();
+    openAgentCall(open, 'call_a', true);
+    expect(agentResultDrop(open, 'call_a')).toBe(LISTED_FILE_DROP);
+    expect(agentResultDrop(nextBatch(open), 'call_a')).toBe(LISTED_FILE_DROP);
+  });
+
+  it('keeps a hit if a second call with the same id is clean', () => {
+    const open: OpenPairs = new Map();
+    openAgentCall(open, 'call_a', true);
+    clean(open, 'call_a');
+    expect(agentResultDrop(open, 'call_a')).toBe(LISTED_FILE_DROP);
+  });
+
+  it('keeps no pair for a call with no id, so its result is dropped', () => {
+    const open: OpenPairs = new Map();
+    openAgentCall(open, '', false);
+    expect(open.size).toBe(0);
+    expect(agentResultDrop(open, '')).toBe(NO_CALL_DROP);
+  });
+
+  it('keeps at most the limit of open calls, and the oldest goes, also a hit', () => {
+    const open: OpenPairs = new Map();
+    openAgentCall(open, 'call_env', true);
+    clean(open, 'call_old');
+    for (let at = 2; at < MAX_OPEN_SECRET_PAIRS; at += 1) clean(open, `call_${at}`);
+    expect(open.size).toBe(MAX_OPEN_SECRET_PAIRS);
+    clean(open, 'call_new');
+    expect(open.size).toBe(MAX_OPEN_SECRET_PAIRS);
+    expect(agentResultDrop(open, 'call_env')).toBe(NO_CALL_DROP);
+    expect(agentResultDrop(open, 'call_old')).toBeUndefined();
+  });
+
+  it('drops the oldest open call also after a batch, and keeps the order of the calls', () => {
+    const open: OpenPairs = new Map();
+    clean(open, 'call_old');
+    openAgentCall(open, 'call_env', true);
+    for (let at = 2; at < MAX_OPEN_SECRET_PAIRS; at += 1) clean(open, `call_${at}`);
+    const next = nextBatch(open);
+    clean(next, 'call_new');
+    expect(agentResultDrop(next, 'call_old')).toBe(NO_CALL_DROP);
+    expect(agentResultDrop(next, 'call_env')).toBe(LISTED_FILE_DROP);
+    expect(agentResultDrop(next, 'call_2')).toBeUndefined();
+  });
+});
+
+describe('a read of the env file with each tool of Claude Code', () => {
+  let p: ProjectRef;
+  let folder: string;
+  beforeEach(() => {
+    p = unwrap(checkActiveProject(initializedRoot()));
+    unwrap(repairAtStart(p));
+    folder = sourceFolder();
+  });
+  afterEach(() => {
+    rmSync(p.root, { recursive: true });
+    rmSync(folder, { recursive: true });
+  });
+
+  const storeText = (): string => readdirSync(p.root, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => readFileSync(join(entry.parentPath, entry.name), 'utf8'))
+    .join('\n');
+
+  it('leaves no value in any store file', async () => {
+    const path = `${p.root}/.env`;
+    const inputs = [...toolTableOf(CLAUDE).tools].map(([tool, entry]) => {
+      if (entry.class === 'shell') return [tool, { command: 'cat .env' }] as const;
+      return [tool, entry.class === 'write' ? { file_path: path, content: VALUE } : { path }] as const;
+    });
+    expect(inputs.length).toBeGreaterThan(30);
+    const entries = inputs.flatMap(([tool, input], at) => [
+      assistantEntry(2 * at + 2, [toolUse(`tu_${at}`, tool, input)], {}, p.root),
+      resultEntry(2 * at + 3, `tu_${at}`, VALUE, p.root),
+    ]);
+    const source = writeSourceFile(folder, 'a.jsonl', jsonl([userEntry(1, 'look around', {}, p.root), ...entries]));
+    await captureSession(p, SESSION, { sources: [{ key: 'main', path: source }] });
+    const results = storedEvents(p, SESSION).filter(event => event.kind === 'tool_result');
+    expect(results).toHaveLength(inputs.length);
+    expect(new Set(results.map(event => event.text))).toEqual(new Set([LISTED_FILE_DROP]));
+    expect(storeText()).toContain('look around');
+    expect(storeText()).not.toContain(VALUE);
+  });
+});
