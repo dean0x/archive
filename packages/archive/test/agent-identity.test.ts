@@ -3,7 +3,7 @@ import { err, ok, parseAddedAgent, parseAgentKey, parseSessionId } from '@intern
 import type { AddedAgent, AgentKey, SessionId } from '@internal/contract';
 import { expect, it } from 'vitest';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
-import { eventHash, eventKey, promptDigest, sessionIdFor } from '../src/agents/identity.js';
+import { ENCODED_DROP, eventHash, eventKey, promptDigest, sessionIdFor, stripEncoded } from '../src/agents/identity.js';
 import type { EventRow } from '../src/agents/identity.js';
 
 const codex: AgentKey = unwrap(parseAgentKey('codex'));
@@ -127,6 +127,42 @@ it('refuses an input that is deeper than the limit', () => {
 it('refuses a key of another length than 32 bytes', () => {
   for (const bytes of [0, 31, 33]) expect(eventHash(Buffer.alloc(bytes), row)).toEqual(refused);
 });
+
+it.each([
+  'data:image/png;base64,iVBORw0KGgo=',
+  'data:text/plain;charset=utf-8,invented%20text',
+  'data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;name=invented-report.docx;base64,UEsDBA==',
+  'data:;base64,SW52ZW50ZWQ=',
+])('replaces the data URL %s with a marker', url => {
+  expect(stripEncoded(`see "${url}" here`)).toEqual({ text: `see "${ENCODED_DROP}" here`, count: 1 });
+});
+
+// Each start reads a bounded part of the text, so the time grows with the length and not with its square.
+it.each<[string, string]>([
+  ['parameters and no comma', 'data:a/b;a='],
+  ['the base64 mark and no comma', 'data:a/b;base64'],
+  ['the base64 mark with no type', 'data:;base64'],
+  ['a type and no end', 'data:a/'],
+  ['the letters of a type', 'data:aaaaaaaa'],
+])('takes a short time for 1 MB of data URL starts with %s', (_name, start) => {
+  const input = start.repeat(Math.ceil((1 << 20) / start.length));
+  const from = performance.now();
+  const stripped = stripEncoded(input);
+
+  expect(performance.now() - from).toBeLessThan(10_000);
+  expect(stripped.count === 0 && stripped.text === input).toBe(true);
+}, 30_000);
+
+it.each<[string, string]>([
+  ['type', `data:${'a'.repeat(1 << 20)}`],
+  ['subtype', `data:a/${'b'.repeat(1 << 20)}`],
+  ['list of parameters', `data:a/b${';a=b'.repeat(1 << 18)}`],
+])('takes a short time for a data URL start with a %s of 1 MB', (_name, input) => {
+  const from = performance.now();
+  stripEncoded(input);
+
+  expect(performance.now() - from).toBeLessThan(10_000);
+}, 30_000);
 
 it('pins the digest of a prompt, which stays in the list of forgotten sessions', () => {
   expect(promptDigest(hmacKey, 'Invented prompt with ünicode.'))

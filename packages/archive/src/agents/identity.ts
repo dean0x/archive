@@ -84,8 +84,10 @@ export function eventHash(key: Buffer, row: EventRow): Result<string> {
 }
 
 export const ENCODED_DROP = '[DROPPED:encoded]';
-// A media type, or `;base64` alone, then a comma. The data ends at the first space, quote or bracket.
-const DATA_URL = /data:(?:[a-z]+\/[a-z0-9.+-]+(?:;[a-z0-9-]+=[^;,\s"']*)*(?:;base64)?|;base64),[^\s"'<>)\]]*/giu;
+// A media type, or `;base64` alone, then a comma. The data ends at the first space, quote or bracket. Each repeat
+// before the comma has a bound, so that a long text with many starts and no comma does not take a long time.
+const DATA_URL =
+  /data:(?:[a-z]{1,64}\/[a-z0-9.+-]{1,128}(?:;[a-z0-9-]{1,64}=[^;,\s"']{0,256}){0,8}(?:;base64)?|;base64),[^\s"'<>)\]]*/giu;
 const BASE64_RUN = /[A-Za-z0-9+/_-]+={0,2}/gu;
 const BASE64_MAX = 1_000;
 
