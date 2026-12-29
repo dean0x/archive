@@ -421,7 +421,8 @@ function openThread(
     const lines = openLineFile(file.path, options.key, file.name);
     const previous = offsets?.files[file.name];
     if (!fromStart) {
-      const rewritten = previous === undefined ? ok(true) : lines.rewritten(previous);
+      // The files are read in their order, so the first one is read next.
+      const rewritten = previous === undefined ? ok(true) : lines.rewritten(previous, opened.length === 0);
       if (!rewritten.ok) return rewritten;
       fromStart = rewritten.value;
     }

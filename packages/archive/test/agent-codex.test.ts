@@ -572,6 +572,23 @@ describe('a thread that was reverted', () => {
     expect(undone()).toEqual(['Invented taken back.', 'Invented answer to it.', 'Invented lost.']);
   });
 
+  it('holds the plain bytes of only the first compressed file after it tested each file for a rewrite', async () => {
+    const start = numbered([meta(), prompt('paginated', ['Invented kept.'])]);
+    const later = next(2, 'Invented new.');
+    const first = writeZst(MAIN, start);
+    const revert = writeZst(revertName(ROLLOUT), later);
+    await ingest([first, revert]);
+    // A new row in the first file, and a new time of each file, so that the test for a rewrite decompresses both.
+    writeZst(MAIN, [...start, ...numbered([prompt('paginated', ['Invented late.'])], 2)]);
+    for (const path of [first, revert]) utimesSync(path, new Date(1_000), new Date(1_000));
+    const opened = unwrap(source([first, revert]).open(offsets()));
+    writeFileSync(first, 'no compressed data');
+    writeZst(revertName(ROLLOUT), [...later, ...numbered([prompt('paginated', ['Invented after.'])], 4)]);
+
+    // The first file is read from its held bytes. The second one is decompressed again.
+    expect(told(unwrap(opened.next()).rows)).toEqual(['prompt||Invented late.', 'prompt||Invented after.']);
+  });
+
   it('takes a file whose base is another thread as the first file', () => {
     const path = write(MAIN, [meta({ history_base: { thread_id: PARENT, end_ordinal_exclusive: 3 } })]);
 

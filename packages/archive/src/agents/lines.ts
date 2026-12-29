@@ -11,15 +11,18 @@ import type { FormFile } from './form.js';
  * The complete lines of a session file of another agent, plain or `.zst`, with a place that `.src.json` can hold. For a
  * `.zst` file, `offset` and `size` are plain bytes and the fingerprints are over plain bytes. Its plain bytes are held
  * in memory only, until its last line was read. All chunks of one read need one decompression, and a file whose time is
- * the stored one needs none.
+ * the stored one needs none. A file that is tested for a rewrite and is not read next needs one more.
  */
 
 /** A `.zst` file with more plain bytes, or more compressed bytes, is refused. */
 export const MAX_PLAIN_BYTES = 256 * 1024 * 1024;
 
 export interface LineFile {
-  /** True if the file no longer holds the bytes that the offsets describe, so it is read from its start. */
-  rewritten(previous: FormFile): Result<boolean>;
+  /**
+   * True if the file no longer holds the bytes that the offsets describe, so it is read from its start. `readNext` is
+   * true for the file that is read next: only its plain bytes stay in memory.
+   */
+  rewritten(previous: FormFile, readNext: boolean): Result<boolean>;
   /** The next complete lines after `previous`, or from the start, as `readSourceLines` gives them. */
   read(previous: FormFile | undefined, maxBytes: number, begin: (rescanned: boolean) => Result<LineVisitor>): Result<ReadOutcome>;
 }
@@ -66,11 +69,15 @@ function compressedFile(path: string, key: Buffer, name: string, maxPlain: numbe
     return time.ok ? ok(time.value === previous.mtime_ms) : time;
   };
   return {
-    rewritten(previous) {
+    rewritten(previous, readNext) {
       const same = unchanged(previous);
       if (!same.ok || same.value) return same.ok ? ok(false) : same;
       const plain = load();
-      return plain.ok ? heldRewritten(plain.value.bytes, key, previous) : plain;
+      if (!plain.ok) return plain;
+      const found = heldRewritten(plain.value.bytes, key, previous);
+      // A thread can have many files, and each one can be large.
+      if (!readNext) held = undefined;
+      return found;
     },
     read(previous, maxBytes, begin) {
       const same = previous === undefined ? ok(false) : unchanged(previous);
