@@ -3,7 +3,7 @@ import { err, ok, parseEvent, parseHeader, parseJson, parseSessionId, parseSrc }
 import type {
   ArchiveEvent, ArchiveState, ErrorCode, ProjectRef, Result, SessionHeader, SessionId, SourceOffsets,
 } from '@internal/contract';
-import { CAPTURE_HOLD_MS } from '../deadline.js';
+import { CAPTURE_HOLD_MS, LOCK_WAIT_MS } from '../deadline.js';
 import type { Deadline } from '../deadline.js';
 import { appendPrivate, truncateToLastNewline } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
@@ -20,7 +20,7 @@ import { coveredSeq, readSource, sourceDigest, writeSource } from './sources.js'
 import { publishCapture, raiseRecordGeneration, readStateOrNew, writeState } from './state.js';
 import { appendTombstone, readTombstones } from './tombstones.js';
 
-export const LOCK_WAIT_MS = 2_000;
+export { LOCK_WAIT_MS };
 
 /** A code of the store that the next session would give too: a run stops at it. */
 export function isFatal(code: ErrorCode): boolean {

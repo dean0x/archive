@@ -10,7 +10,7 @@ import { withLock } from '../lock.js';
 import { isManagedOnDisk } from '../project.js';
 import { AGENTS_PATH } from '../store/paths.js';
 import { AGENT_TABLE } from './table.js';
-import type { AgentTable } from './table.js';
+import type { AgentRow, AgentTable } from './table.js';
 
 /**
  * The decision file `agents.json` of a project store: from which moment the sessions of each agent join. Only `init`
@@ -81,6 +81,15 @@ function moment(time: string): number {
   if (wall === undefined) return Number.NaN;
   const day = Date.parse(`${wall}Z`);
   return Number.isFinite(day) && new Date(day).toISOString().startsWith(wall) ? Date.parse(time) : Number.NaN;
+}
+
+/**
+ * The entry that covers an agent whose sessions a scan reads: the agent is active, the file names it and does not turn
+ * it off. Claude Code has its own capture.
+ */
+export function coveredAgent(decision: DecisionFile, row: AgentRow): AgentDecision | undefined {
+  if (!row.active || row.key === 'claude-code' || decision.off.includes(row.key)) return undefined;
+  return Object.hasOwn(decision.agents, row.key) ? decision.agents[row.key] : undefined;
 }
 
 /** Does a session join, or does it wait for `init`? */

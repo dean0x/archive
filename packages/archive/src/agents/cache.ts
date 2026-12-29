@@ -1,12 +1,11 @@
 import { isUtf8 } from 'node:buffer';
 import { err, isAddedAgent, ok, parseJson, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result, SessionId } from '@internal/contract';
-import { CAPTURE_HOLD_MS } from '../deadline.js';
+import { CAPTURE_HOLD_MS, LOCK_WAIT_MS } from '../deadline.js';
 import { atomicWrite, readPrivate } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { withLock } from '../lock.js';
 import { AGENTS_CACHE_PATH } from '../store/paths.js';
-import { LOCK_WAIT_MS } from '../store/writer.js';
 import { isHomePath } from './table.js';
 
 /**

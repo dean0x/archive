@@ -9,6 +9,8 @@ import { checkActiveProject } from '../../archive/src/project.js';
 import { search, show } from '../../archive/src/recall/engine.js';
 import { SUPPORTED_PROTOCOL_VERSIONS } from '../../archive/src/mcp/server.js';
 import { MAX_LINE_BYTES } from '../../archive/src/mcp/frames.js';
+import { writeCache } from '../../archive/src/agents/cache.js';
+import { coverAllAgents } from '../../archive/src/agents/decision.js';
 import { createIndexer } from '../../archive/src/index/writer.js';
 import { writeProjectMode } from '../../archive/src/install/project-mode.js';
 import { repairAtStart } from '../../archive/src/store/repair.js';
@@ -342,4 +344,17 @@ it('gives Claude Code a sentence of another agent, with the agent in the header 
   const [, header, , body] = toolResult(lines(run.stdout)[1]).text.split('\n');
   expect(header).toMatch(/^\[2026-12-20 \| [0-9a-f]{8}#1 \| - \| - \| assistant \| codex\]$/u);
   expect(body).toBe('the lantern harbor closes at dusk');
+});
+
+it('waits for a reader in the server for another agent, by the table of that server', async () => {
+  const served = listed();
+  unwrap(coverAllAgents(served.p, { table: activeTable() }));
+  unwrap(writeCache(served.p, { sessions: new Map(), folders: [], stamp: null, unread: 2, listed: new Set() }));
+  // The server raises the wake flag at the call. No worker starts, so the wait ends at its limit.
+  const { context } = workers();
+
+  const { replies } = await agentCommand({ ...context, env: { HOME: served.home }, cwd: () => served.root }, [hello, search2]);
+
+  const today = unwrap(search(served.p, { query: 'migration staging' }));
+  expect(toolResult(replies[1]).text).toBe(`${today}\n2 sessions wait to be read.`);
 });

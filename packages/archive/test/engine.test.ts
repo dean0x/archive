@@ -1,24 +1,31 @@
-import { chmodSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { NAMES } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { activeTable } from '../../../tests/helpers/agent-server.js';
 import { AGENT_TIME, agentSession, called, replied, said } from '../../../tests/helpers/agent-session.js';
 import type { AgentSpec } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
+import { writeCache } from '../src/agents/cache.js';
+import { coverAllAgents } from '../src/agents/decision.js';
 import type { FormRow } from '../src/agents/form.js';
+import { raiseWake, wakeRaised } from '../src/agents/wake.js';
+import { createWorkerPid } from '../src/capture/pid.js';
 import { readPrivate } from '../src/fsx.js';
 import { archivePath, storePath } from '../src/guards.js';
 import { createIndexer } from '../src/index/writer.js';
 import { checkActiveProject } from '../src/project.js';
-import { search, show } from '../src/recall/engine.js';
+import { search, searchAfterWait, show } from '../src/recall/engine.js';
 import { DELETED, NOTICE, NO_RESULTS } from '../src/recall/render.js';
 import { findHeader } from '../src/store/headers.js';
-import { pathsForHeader } from '../src/store/paths.js';
+import { AGENTS_CACHE_PATH, AGENTS_PATH, pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
+import { publishCapture } from '../src/store/state.js';
 
 // The reads of private files are counted, and each one still reads.
 vi.mock('../src/fsx.js', async importOriginal => {
@@ -430,4 +437,143 @@ it('loads no redaction rules, no scan and no reader', () => {
 
   expect(loaded).toContain(join('store', 'side-file.ts'));
   expect(loaded.filter(file => /^redact\/|^agents\/(?:scan|ingest|codex|readers|form|lines|tools|identity)\.ts$/u.test(file))).toEqual([]);
+});
+
+// The wait of a search for a reader at work. Only a sleep moves the clock.
+describe('the wait of a search', () => {
+  let clock: number;
+  let slept: number;
+  beforeEach(() => {
+    clock = Date.now();
+    slept = 0;
+    captureIndexed(p, SESSION, ['harbor of Claude Code']);
+  });
+
+  const choice = (during: () => void = () => undefined, table = activeTable()) => ({
+    table, now: () => clock,
+    sleep: (ms: number) => {
+      clock += ms;
+      slept += ms;
+      during();
+      return Promise.resolve();
+    },
+  });
+  const answer = async (query = 'harbor', during?: () => void) =>
+    unwrap(await searchAfterWait(p, { query }, choice(during)));
+  const today = (query = 'harbor') => unwrap(search(p, { query }));
+  const covered = () => unwrap(coverAllAgents(p, { table: activeTable(), clock: () => clock }));
+  const decided = (content: string) => writeFileSync(storePath(p, AGENTS_PATH), content, { mode: 0o600 });
+  const counted = (unread: number, stamp: string | null = null) =>
+    unwrap(writeCache(p, { sessions: new Map(), folders: [], stamp, unread, listed: new Set() }));
+  /** A project that another agent is covered in, with sessions that wait and a reader to wake. */
+  const readerDue = (unread = 2) => {
+    covered();
+    counted(unread);
+    unwrap(raiseWake(p));
+  };
+
+  it.each([
+    ['the wake flag is up', () => unwrap(raiseWake(p))],
+    ['the worker is alive', () => unwrap(createWorkerPid(p))],
+  ])('waits 500 ms for a reader that does not end, when %s, and says what waits', async (_name, wake) => {
+    covered();
+    counted(2);
+    wake();
+
+    const text = await answer();
+
+    expect(slept).toBe(500);
+    expect(text).toBe(`${today()}\n2 sessions wait to be read.`);
+  });
+
+  it('says it for one session, also with no hit', async () => {
+    readerDue(1);
+
+    expect(await answer('zebra')).toBe(`${NO_RESULTS}\n1 session waits to be read.`);
+  });
+
+  it('ends at a new published value, and reads the count again', async () => {
+    readerDue(2);
+
+    const text = await answer('harbor', () => {
+      counted(0);
+      unwrap(publishCapture(p, 1_000));
+    });
+
+    expect([text, slept]).toEqual([today(), 25]);
+  });
+
+  it('does not raise the flag', async () => {
+    covered();
+    counted(2);
+    unwrap(createWorkerPid(p));
+
+    await answer();
+
+    expect(unwrap(wakeRaised(p))).toBe(false);
+  });
+
+  it.each([
+    ['there is no decision file', () => { counted(2); unwrap(raiseWake(p)); }],
+    ['the decision file is damaged', () => { readerDue(); decided('{'); }],
+    ['the only covered agent is off', () => {
+      readerDue();
+      decided('{"v":1,"agents":{"codex":{"since":"2026-12-20T00:00:00.000Z","scope":"all"}},"off":["codex"]}\n');
+    }],
+    ['only Claude Code is covered', () => {
+      readerDue();
+      decided('{"v":1,"agents":{"claude-code":{"since":"2026-12-20T00:00:00.000Z","scope":"all"}},"off":[]}\n');
+    }],
+    ['no wake flag is up and no worker is alive', () => { covered(); counted(2); }],
+    ['the pid file of the worker is stale', () => {
+      covered();
+      counted(2);
+      unwrap(createWorkerPid(p));
+      const old = new Date(Date.now() - 120_000);
+      utimesSync(join(p.root, archivePath(NAMES.workerPid)), old, old);
+    }],
+    ['the last scan is new', () => {
+      covered();
+      counted(2, new Date(clock - 30_000).toISOString());
+      unwrap(raiseWake(p));
+    }],
+  ])('gives the answer of today with no wait when %s', async (_name, arrange) => {
+    arrange();
+
+    const text = await answer();
+
+    expect([text, slept]).toEqual([today(), 0]);
+  });
+
+  it('gives the answer of today with no wait for the agents of the released table', async () => {
+    readerDue();
+
+    const text = unwrap(await searchAfterWait(p, { query: 'harbor' }, { now: () => clock, sleep: choice().sleep }));
+
+    expect([text, slept]).toEqual([today(), 0]);
+  });
+
+  it('checks the input and the project before it waits', async () => {
+    readerDue();
+
+    expect(await searchAfterWait(p, { query: '' }, choice())).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+    rmSync(join(p.root, NAMES.dataDir, NAMES.project));
+    expect(await searchAfterWait(p, { query: 'harbor' }, choice())).toMatchObject({ ok: false });
+    expect(slept).toBe(0);
+  });
+
+  const unsafeCache = () => chmodSync(storePath(p, AGENTS_CACHE_PATH), 0o644);
+
+  it.each([
+    ['the cache is not safe to read', unsafeCache, () => undefined],
+    ['the count can not be read after the wait', () => undefined, unsafeCache],
+    ['the wait itself fails', () => undefined, () => { throw new Error('sleep'); }],
+  ])('searches with no line when %s', async (_name, before, during) => {
+    readerDue();
+    before();
+
+    const result = await searchAfterWait(p, { query: 'harbor' }, choice(during));
+
+    expect(result).toEqual({ ok: true, value: today() });
+  });
 });

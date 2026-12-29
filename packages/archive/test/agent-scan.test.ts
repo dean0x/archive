@@ -39,7 +39,11 @@ import { checkActiveProject } from '../src/project.js';
 import { readSideFile } from '../src/store/agent-file.js';
 import { findHeader } from '../src/store/headers.js';
 import { appendHeld } from '../src/store/held.js';
+import { createWorkerPid } from '../src/capture/pid.js';
+import { searchAfterWait } from '../src/recall/engine.js';
 import { AGENTS_CACHE_PATH, AGENTS_PATH, HELD_PATH, pathsForHeader } from '../src/store/paths.js';
+import { SESSION as CLAUDE_SESSION } from '../../../tests/helpers/capture-batch.js';
+import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { repairAtStart } from '../src/store/repair.js';
 
 /** Each path that was opened. */
@@ -1041,6 +1045,26 @@ describe('the scan', () => {
       const look = await run({ readers: hooked(() => seen.push(unread())), knownOnly: true });
 
       expect([look.added > 0, seen, unread()]).toEqual([true, [6], 5]);
+    });
+
+    it('gives a search the count while a read does not end', async () => {
+      captureIndexed(p, CLAUDE_SESSION, ['harbor of Claude Code']);
+      for (const n of [1, 2]) mine(n);
+      init();
+      let reading = (): void => undefined;
+      const started = new Promise<void>(resolve => { reading = resolve; });
+      const endless = () => new Promise<never>(() => undefined);
+      void scanned({ runner: () => ({ redact: () => { reading(); return endless(); }, close: () => undefined }) });
+      await started;
+      unwrap(createWorkerPid(p));
+      const start = clock;
+      let at = start;
+
+      const text = unwrap(await searchAfterWait(p, { query: 'harbor' }, {
+        table: TABLE, now: () => at, sleep: ms => { at += ms; return Promise.resolve(); },
+      }));
+
+      expect([at - start, text.split('\n').at(-1)]).toEqual([500, '2 sessions wait to be read.']);
     });
 
     it('does not read when the early write fails', async () => {

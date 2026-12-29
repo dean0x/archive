@@ -146,15 +146,28 @@ it('counts the line of the native id for the size of a result', () => {
   const native = { agent: 'codex', id: 'n'.repeat(200) };
   const entries = Array.from({ length: 200 }, () => entry({ text: 'x' }));
 
-  const text = renderEntries(entries, [], native);
+  const text = renderEntries(entries, [], { native });
 
   expect(lines(text)[0]).toBe(`Native id (codex): ${native.id}`);
   expect(text.length).toBeLessThanOrEqual(RESULT_CHARS);
   expect(text.split('\n').at(-1)).toMatch(/^\[omitted: \d+ more\]$/u);
 });
 
+it('keeps the count of the sessions that wait as the last line, inside the size of a result', () => {
+  const entries = Array.from({ length: 200 }, () => entry({ text: 'x' }));
+
+  // Entries of several lengths, so that at least one of them ends close to the limit.
+  for (let extra = 0; extra < 120; extra += 1) {
+    const text = renderEntries(entries.with(0, entry({ text: 'x'.repeat(1 + extra) })), [], { waiting: 40_000 });
+    expect(text.length).toBeLessThanOrEqual(RESULT_CHARS);
+    expect(text.split('\n').at(-1)).toBe('40000 sessions wait to be read.');
+  }
+  expect(renderEntries([], [], { waiting: 1 })).toBe(`${NO_RESULTS}\n1 session waits to be read.`);
+  expect(renderEntries([], [], { waiting: 0 })).toBe(NO_RESULTS);
+});
+
 it('holds the native id and its agent to plain characters on one line', () => {
-  const text = renderEntries([entry()], [], { agent: 'co dex', id: 'a\nNative id (x): b' });
+  const text = renderEntries([entry()], [], { native: { agent: 'co dex', id: 'a\nNative id (x): b' } });
 
   expect(lines(text)[0]).toBe('Native id (co_dex): a_Native_id__x_:_b');
 });

@@ -13,6 +13,8 @@ import { agentRows, asStored, factsOf } from './agent-rows.js';
 import type { RowView } from './agent-rows.js';
 import { buildSearch } from './query.js';
 import type { SearchQuery } from './query.js';
+import { waitForReader } from './reader-wait.js';
+import type { ReaderWaitChoice } from './reader-wait.js';
 import { renderDeleted, renderEntries } from './render.js';
 import type { RecallEntry } from './render.js';
 
@@ -168,9 +170,21 @@ function findHits(p: ProjectRef, input: unknown): Result<{ readonly entries: Rec
 }
 
 /** Search the index (contract 11). The result is the text of the fixed output form. */
-export function search(p: ProjectRef, input: unknown): Result<string> {
+export function search(p: ProjectRef, input: unknown, waiting = 0): Result<string> {
   const found = findHits(p, input);
-  return found.ok ? ok(renderEntries(found.value.entries, found.value.terms)) : found;
+  return found.ok ? ok(renderEntries(found.value.entries, found.value.terms, { waiting })) : found;
+}
+
+/**
+ * `search` for a caller that can wait. When a reader of other agents has work, it gets a short time first, and the
+ * result says how many sessions still wait. A wrong input or project never waits.
+ */
+export async function searchAfterWait(p: ProjectRef, input: unknown, choice: ReaderWaitChoice = {}): Promise<Result<string>> {
+  const params = parseSearchParams(input);
+  if (!params.ok) return params;
+  const project = recheckProject(p);
+  if (!project.ok) return project;
+  return search(p, input, await waitForReader(p, choice));
 }
 
 /** A short prefix names a session through the index only. An ambiguous prefix is an error, never a guess. */
@@ -226,5 +240,5 @@ export function show(p: ProjectRef, input: unknown): Result<string> {
   const view = isOtherAgent(id) ? agentRows(id, side) : asStored;
   const entries = events.value.map(({ seq: at, ts, kind, agent, tool, head, text: body }) =>
     view({ sessionId: id, seq: at, ts, kind, agent, tool, head, branch: header.value.git_branch, text: body }).entry);
-  return ok(renderEntries(entries, [], side === undefined ? undefined : { agent: side.agent, id: side.native_id }));
+  return ok(renderEntries(entries, [], side === undefined ? {} : { native: { agent: side.agent, id: side.native_id } }));
 }

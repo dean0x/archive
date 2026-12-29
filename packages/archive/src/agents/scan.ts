@@ -19,7 +19,7 @@ import { isFatal } from '../store/writer.js';
 import type { CaptureOptions } from '../store/writer.js';
 import { MAX_CACHE_FOLDERS, readCache, writeCache } from './cache.js';
 import type { CacheEntry } from './cache.js';
-import { decide, readDecision } from './decision.js';
+import { coveredAgent, decide, readDecision } from './decision.js';
 import type { FormSource } from './form.js';
 import { cacheDigest, sessionIdFor } from './identity.js';
 import { ingestSession } from './ingest.js';
@@ -171,11 +171,10 @@ function readableAgents(options: AgentChoice, decision: DecisionFile): readonly 
   const table = options.table ?? AGENT_TABLE;
   return (options.readers ?? AGENT_READERS).flatMap(reader => {
     const row = table.find(found => found.key === reader.agent);
-    // Claude Code has its own capture.
-    if (row === undefined || !row.active || row.key === 'claude-code' || decision.off.includes(row.key)) return [];
-    const covered = Object.hasOwn(decision.agents, row.key) ? decision.agents[row.key] : undefined;
+    const covered = row === undefined ? undefined : coveredAgent(decision, row);
+    if (row === undefined || covered === undefined) return [];
     const places = sessionPlaces(row, options.env);
-    if (covered === undefined || !places.ok || places.value === null) return [];
+    if (!places.ok || places.value === null) return [];
     return [{ reader, places: places.value, cover: JSON.stringify(covered), since: Date.parse(covered.since) }];
   });
 }

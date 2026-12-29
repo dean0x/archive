@@ -4,9 +4,13 @@ import { fileURLToPath } from 'node:url';
 import { ERROR_MESSAGES, NAMES } from '@internal/contract';
 import type { ErrorCode, ProjectRef } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
+import { writeCache } from '../../archive/src/agents/cache.js';
+import { coverAllAgents } from '../../archive/src/agents/decision.js';
+import { raiseWake } from '../../archive/src/agents/wake.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { search, show } from '../../archive/src/recall/engine.js';
 import { DELETED } from '../../archive/src/recall/render.js';
+import { activeTable } from '../../../tests/helpers/agent-server.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { runGit } from '../../../tests/helpers/git.js';
@@ -152,4 +156,15 @@ it('takes a query that starts with a dash after a double dash', async () => {
   const result = await runRecallCommand(['search', '--', '-verbose'], { cwd: root });
   expect(result.exitCode).toBe(0);
   expect(result.stdout.join('\n')).toContain('the flag -verbose is set');
+});
+
+it('waits for no reader, as the released table turns no other agent on', () => {
+  const { root, p } = captured();
+  unwrap(coverAllAgents(p, { table: activeTable() }));
+  unwrap(writeCache(p, { sessions: new Map(), folders: [], stamp: null, unread: 2, listed: new Set() }));
+  unwrap(raiseWake(p));
+
+  const run = cli(root, 'recall', 'search', 'rollback');
+
+  expect(run).toMatchObject({ kind: 'clean', stdout: `${unwrap(search(p, { query: 'rollback' }))}\n`, stderr: '' });
 });

@@ -5,11 +5,12 @@
 import { err, ok } from '@internal/contract';
 import type { FeedbackInput, ProjectRef, Result } from '@internal/contract';
 import type { AgentServerOptions } from './mcp/agent.js';
-import type { McpStreams } from './mcp/server.js';
+import type { McpStreams, RecallTools } from './mcp/server.js';
 import type {
   AddOptions, AddReport, ForgetPlanned, ForgetReport, ForgetSelection, LetInOptions, LetInReport, MatchReport, RerunReport,
   ReindexReport,
 } from './maintenance.js';
+import type { ReaderWaitChoice } from './recall/reader-wait.js';
 
 type Engine = typeof import('./recall/engine.js');
 type Maintenance = typeof import('./maintenance.js');
@@ -55,9 +56,13 @@ function loadMaintenance(): Promise<Result<Maintenance>> {
   return maintenance;
 }
 
-export async function searchRecall(p: ProjectRef, input: unknown): Promise<Result<string>> {
+/**
+ * A search can wait a short time for a reader of the sessions of other agents. `choice` gives the table of agents and
+ * the clock of that wait, for a caller that has its own.
+ */
+export async function searchRecall(p: ProjectRef, input: unknown, choice?: ReaderWaitChoice): Promise<Result<string>> {
   const loaded = await loadEngine();
-  return loaded.ok ? loaded.value.search(p, input) : loaded;
+  return loaded.ok ? loaded.value.searchAfterWait(p, input, choice) : loaded;
 }
 
 export async function showRecall(p: ProjectRef, input: unknown): Promise<Result<string>> {
@@ -98,9 +103,13 @@ export async function runAgentMcpServer(
   if (!server.ok) return server;
   const loaded = await quietImport(server.value.loadAgent);
   if (!loaded.ok) return loaded;
-  return server.value.startAgentMcpServer(dispatcher => loaded.value.openAgentSession(
-    agent, options, p => ({ search: input => searchRecall(p, input), show: input => showRecall(p, input) }), dispatcher,
-  ), streams);
+  // The search of this server waits by the table that the server has.
+  const tools = (p: ProjectRef): RecallTools => ({
+    search: input => searchRecall(p, input, options.table === undefined ? {} : { table: options.table }),
+    show: input => showRecall(p, input),
+  });
+  return server.value.startAgentMcpServer(
+    dispatcher => loaded.value.openAgentSession(agent, options, tools, dispatcher), streams);
 }
 
 /** The sessions that a forget of these session ids or native ids deletes, and the copies that it only names. */
