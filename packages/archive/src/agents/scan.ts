@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { basename, dirname, sep } from 'node:path';
 import { err, ok } from '@internal/contract';
-import type { DecisionFile, ErrorCode, ProjectRef, Result } from '@internal/contract';
+import type { DecisionFile, ErrorCode, ProjectRef, Result, SessionId } from '@internal/contract';
 import { BACKFILL_LIMITS } from '../capture/backfill.js';
 import { sessionFolderOwner } from '../capture/source-root.js';
 import type { RootCache, SessionFolderOwner } from '../capture/source-root.js';
@@ -50,6 +50,8 @@ export const MAX_GIT_TRIES = 20;
 /** Of the sessions that started before the moment of their agent, this many of the newest ones reach the notes. */
 const NEWEST_WITH_NOTES = 10;
 const MAX_NAMES = 100;
+/** A round ends at this many sessions with a fault of their own, so that a fault of the whole store still ends it. */
+const MAX_FAULTY_SESSIONS = 3;
 /** A read that failed with one of these is tried again in the next pass, also with no change of its files. */
 const PASSING: ReadonlySet<ErrorCode> = new Set<ErrorCode>(['LOCK_BUSY', 'IO_ERROR', 'CONCURRENT_CHANGE']);
 
@@ -151,9 +153,9 @@ function set(round: Round, key: string, entry: CacheEntry): void {
   round.changed.set(key, entry);
 }
 
-function log(round: Round, code: ErrorCode, entry?: Ours): void {
+function log(round: Round, code: ErrorCode, sessionId?: SessionId): void {
   // Only a session of this project is named. A failed log never stops the scan.
-  logError(round.p, entry === undefined ? { code } : { code, sessionId: entry.id });
+  logError(round.p, sessionId === undefined ? { code } : { code, sessionId });
 }
 
 type AgentChoice = Pick<ScanOptions, 'env' | 'table' | 'readers'>;
@@ -233,6 +235,8 @@ function originOf(round: Round, agent: Agent, nativeId: string): Result<Origin> 
   if (id.ok) {
     const header = findHeader(round.p, id.value);
     if (header.ok) return keep('stored');
+    // The id of the origin names the stored file that the person has to repair.
+    if (header.error.code === 'UNTRUSTED_FILE') log(round, header.error.code, id.value);
     if (isFatal(header.error.code)) return header;
   }
   const listed = round.listed.get(key);
@@ -269,7 +273,7 @@ function verdict(round: Round, agent: Agent, head: SessionHead): Result<'todo' |
 /** The entry of a session that could not be read. A file name is kept only for a session of this project. */
 function unread(round: Round, found: Found, code: ErrorCode, known?: Ours): CacheEntry {
   const { agent, session, key, sig } = found;
-  log(round, code, known);
+  log(round, code, known?.id);
   const name = code === 'INPUT_TOO_LARGE' ? agent.reader.tooLarge(session, round.hmac) : undefined;
   if (name === undefined) return { kind: 'bad', sig };
   const before = round.entries.get(key);
@@ -313,7 +317,14 @@ function checkSession(round: Round, found: Found): Result<void> {
     return ok(undefined);
   }
   const state = verdict(round, agent, head.value);
-  if (!state.ok) return state;
+  if (!state.ok) {
+    if (state.error.code === 'UNTRUSTED_FILE') {
+      log(round, state.error.code, id.value);
+      // Checked again in each later pass, with no count of tries, until the stored file is repaired.
+      set(round, key, { kind: 'open', tries: 1, pass: round.pass });
+    }
+    return state;
+  }
   set(round, key, {
     kind: 'ours', id: id.value, start: normalizeTime(startedAt) ?? '',
     from: parents.map(parent => digestOf(round, agent, parent)), state: state.value, sig: '', cover: agent.cover, pass: '',
@@ -432,16 +443,35 @@ function counted(source: FormSource) {
   return { source: wrapped, bytes: () => bytes, failure: () => failure };
 }
 
+/**
+ * `checkSession`, where `faulty` marks a session with a fault of its own: a stored file that can not be trusted, or a
+ * throw. Its entry is kept, and the scan goes on.
+ */
+function checkOne(round: Round, found: Found): Result<{ readonly faulty: boolean }> {
+  try {
+    const checked = checkSession(round, found);
+    if (checked.ok) return ok({ faulty: false });
+    return checked.error.code === 'UNTRUSTED_FILE' ? ok({ faulty: true }) : checked;
+  } catch {
+    const before = round.entries.get(found.key);
+    set(round, found.key, unread(round, found, 'INTERNAL', before?.kind === 'ours' ? before : undefined));
+    return ok({ faulty: true });
+  }
+}
+
 interface Read {
   readonly entry: CacheEntry;
   readonly added: number;
   readonly bytes: number;
+  readonly faulty?: boolean;
 }
 
-/** The entry of a session of this project after a read that failed. */
-function failed(round: Round, found: Found, entry: Ours, code: ErrorCode): CacheEntry {
-  if (PASSING.has(code)) {
-    log(round, code, entry);
+/** The entry of a session of this project after a read that failed. With `again`, a later pass reads it with no change. */
+function failed(
+  round: Round, found: Found, entry: Ours, code: ErrorCode, again: boolean = PASSING.has(code),
+): CacheEntry {
+  if (again) {
+    log(round, code, entry.id);
     return { ...entry, state: 'next-wake', sig: found.sig, pass: round.pass };
   }
   const without = unread(round, found, code, entry);
@@ -467,15 +497,27 @@ async function readSession(round: Round, found: Found, entry: Ours, notes: 'yes'
   });
   if (!result.ok) {
     const { code } = result.error;
-    // A source that can not be read is one bad session. The same code from the store stops the round.
-    if (code === 'NOT_ACTIVE' || (isFatal(code) && read.failure() !== code)) return result;
-    return ok({ entry: failed(round, found, entry, code), added: 0, bytes: read.bytes() });
+    if (code === 'NOT_ACTIVE') return result;
+    // From the source, this code is a bad file of the agent, which a change of it can repair. From the store, it is a
+    // stored file of this session, which the person repairs.
+    const stored = code === 'UNTRUSTED_FILE' && read.failure() !== code;
+    const again = stored || PASSING.has(code);
+    return ok({ entry: failed(round, found, entry, code, again), added: 0, bytes: read.bytes(), faulty: stored });
   }
   const { outcome, added } = result.value;
   if (outcome === 'refused') return err('NOT_ACTIVE');
   // Only a send of `add` gives these two, so a reader never does.
   const state = outcome === 'unsafe' || outcome === 'not-admitted' ? 'failed' : outcome;
   return ok({ entry: { ...entry, state, sig: found.sig, pass: round.pass }, added, bytes: read.bytes() });
+}
+
+/** `readSession`, where a throw is a fault of that session. */
+async function readOne(round: Round, found: Found, entry: Ours, notes: 'yes' | 'skip'): Promise<Result<Read>> {
+  try {
+    return await readSession(round, found, entry, notes);
+  } catch {
+    return ok({ entry: failed(round, found, entry, 'INTERNAL'), added: 0, bytes: 0, faulty: true });
+  }
 }
 
 function countsOf(
@@ -566,15 +608,19 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     return asked && round.changed.size > 0;
   };
   let checks = 0;
+  let faulty = 0;
+  const tooFaulty = (): boolean => faulty >= MAX_FAULTY_SESSIONS;
   for (const found of round.listed.values()) {
+    if (tooFaulty()) break;
     if (knownOnly || !needsCheck(round, found)) continue;
     if (checks >= limits.checks || stopped()) {
       reached.add('checks');
       break;
     }
     checks += 1;
-    const checked = checkSession(round, found);
+    const checked = checkOne(round, found);
     if (!checked.ok) return checked;
+    if (checked.value.faulty) faulty += 1;
   }
 
   const mine = [...round.listed.values()].flatMap(found => {
@@ -585,7 +631,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   const wanted = mine.filter(({ found, entry }) =>
     (!knownOnly || changedSinceRead(entry, found.sig)) && needsRead(round, entry, found.sig, letIn));
   // With a session that is not checked yet, the order and the notes are not known, so the round reads none.
-  const queue = reached.has('checks') ? [] : inOrder(wanted);
+  const queue = reached.has('checks') || tooFaulty() ? [] : inOrder(wanted);
   const notes = withNotes(agents, mine);
   const blocked = new Set<string>();
   const isHeld = (key: string): boolean => {
@@ -596,6 +642,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   let bytes = 0;
   let added = 0;
   for (const { found, entry } of queue) {
+    if (tooFaulty()) break;
     if (!current()) return err('NOT_ACTIVE');
     if (tombstoned.has(entry.id)) {
       set(round, found.key, { ...entry, state: 'tombstoned', sig: found.sig });
@@ -612,9 +659,10 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
       break;
     }
     if (mayRead(round, found.session) !== 'yes') continue;
-    const read = await readSession(round, found, entry, notes.has(found.key) ? 'yes' : 'skip');
+    const read = await readOne(round, found, entry, notes.has(found.key) ? 'yes' : 'skip');
     if (!read.ok) return read;
     set(round, found.key, read.value.entry);
+    if (read.value.faulty === true) faulty += 1;
     files += found.session.files.length;
     bytes += read.value.bytes;
     added += read.value.added;
@@ -622,12 +670,14 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
 
   if (!current()) return err('NOT_ACTIVE');
   const more = reached.has('checks') || reached.has('round');
-  const stamp = more || knownOnly ? null : new Date(now()).toISOString();
+  const stamp = more || knownOnly || tooFaulty() ? null : new Date(now()).toISOString();
   // A look that read nothing has nothing to keep.
   const written = knownOnly && round.changed.size === 0 ? ok({ limited: false }) : writeCache(p, {
     sessions: round.changed, folders: round.folders, stamp, listed: new Set(round.listed.keys()),
   }, options);
   if (!written.ok) return written;
+  // The marks are kept first, so that the next worker goes past these sessions.
+  if (tooFaulty()) return err('UNTRUSTED_FILE');
   if (written.value.limited) reached.add('cache');
   const totals = agents.map(agent => ({ agent, ...countsOf(round, agent, blocked, tombstoned) }));
   if (totals.some(one => one.limited)) reached.add('names');

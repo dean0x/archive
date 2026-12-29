@@ -1,6 +1,6 @@
 import {
-  appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync,
-  truncateSync, writeFileSync,
+  appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync,
+  symlinkSync, truncateSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -229,6 +229,8 @@ describe('the scan', () => {
     unwrap(coverAllAgents(p, { table, clock: () => Date.parse(SINCE) }));
   };
   const mine = (n: number, spec: Rollout = {}): string => rollout(thread(n), { cwd: p.root, at: AFTER, ...spec });
+  const say = (path: string, message: string): void =>
+    appendFileSync(path, line(AFTER, 'event_msg', { type: 'user_message', message }));
   const idOf = (nativeId: string, agent: AgentKey = CODEX): SessionId => unwrap(sessionIdFor('reader', agent, nativeId));
   const header = (n: number) => findHeader(p, idOf(thread(n)));
   const stored = (...numbers: readonly number[]): boolean[] => numbers.map(n => header(n).ok);
@@ -986,9 +988,6 @@ describe('the scan', () => {
   });
 
   describe('a look at the known sessions', () => {
-    const say = (path: string, message: string): void =>
-      appendFileSync(path, line(AFTER, 'event_msg', { type: 'user_message', message }));
-
     it('reads a session that changed, checks no new one and keeps the stamp', async () => {
       const path = mine(1);
       init();
@@ -1274,14 +1273,117 @@ describe('the scan', () => {
       expect(log().length).toBe(length);
     });
 
-    it('stops the round at a fatal code of the store', async () => {
-      mine(1);
+    it('ends the round at a fault of the whole store', async () => {
+      for (const n of [1, 2, 3]) mine(n);
       const sessions = join(p.root, NAMES.dataDir, NAMES.archiveDir, NAMES.sessionsDir);
       mkdirSync(sessions, { recursive: true, mode: 0o700 });
       symlinkSync(outside, join(sessions, '2026'));
       init();
 
       expect(await scanned()).toEqual({ ok: false, error: expect.objectContaining({ code: 'UNTRUSTED_FILE' }) });
+    });
+  });
+
+  describe('a session whose stored file can not be trusted', () => {
+    const storedFile = (n: number, kind: 'events' | 'header'): string =>
+      storePath(p, unwrap(pathsForHeader(unwrap(header(n))))[kind]);
+    const UNTRUSTED = { ok: false, error: expect.objectContaining({ code: 'UNTRUSTED_FILE' }) };
+
+    /** Four stored sessions whose events file has a wrong mode and whose source grew, and an older new one. */
+    async function fourBad() {
+      const paths = [1, 2, 3, 4].map(n => mine(n, { at: day(22 + n) }));
+      init();
+      await run();
+      const files = [1, 2, 3, 4].map(n => storedFile(n, 'events'));
+      for (const file of files) chmodSync(file, 0o644);
+      for (const path of paths) say(path, 'Invented next request.');
+      mine(5);
+      return files;
+    }
+
+    it('marks each one and logs its id, ends the round at the third, and lets a later worker pass them', async () => {
+      await fourBad();
+
+      const first = await scanned();
+
+      expect([first, stored(5)]).toEqual([UNTRUSTED, [false]]);
+      expect([4, 3, 2, 1].map(n => log().includes(idOf(thread(n))))).toEqual([true, true, true, false]);
+      const second = await run();
+      expect([second.added > 0, stored(5), log().includes(idOf(thread(1)))]).toEqual([true, [true], true]);
+    });
+
+    it('reads it again in a later pass after the mode is repaired, with no change of its source', async () => {
+      const files = await fourBad();
+      await scanned();
+      await run();
+      for (const file of files) chmodSync(file, 0o600);
+      const { calls, readers } = spied();
+
+      const later = await run({ readers });
+
+      expect([later.added, calls.source.toSorted()]).toEqual([4, [1, 2, 3, 4].map(n => thread(n))]);
+    });
+
+    it('marks only the session whose origin has such a header, and decides about it after the repair', async () => {
+      mine(1);
+      firstWorker();
+      await run();
+      expect(stored(1)).toEqual([true]);
+      const file = storedFile(1, 'header');
+      chmodSync(file, 0o644);
+      mine(2, { fork: thread(1) });
+      mine(3);
+
+      await run();
+
+      chmodSync(file, 0o600);
+      expect([stored(2, 3), log().includes(idOf(thread(1))), log().includes(idOf(thread(2)))])
+        .toEqual([[false, true], true, true]);
+      await run();
+      expect(stored(2)).toEqual([true]);
+    });
+
+    /** Codex, with a throw at the start of the sessions of `heads` and at the source of those of `sources`. */
+    const throwing = (heads: readonly number[], sources: readonly number[] = []): readonly AgentReader[] => {
+      const bad = (numbers: readonly number[], id: string): void => {
+        if (numbers.some(n => thread(n) === id)) throw new Error('invented');
+      };
+      return [{
+        ...codex,
+        head: (session, key) => {
+          bad(heads, session.id);
+          return codex.head(session, key);
+        },
+        source: (session, key) => {
+          bad(sources, session.id);
+          return codex.source(session, key);
+        },
+      }];
+    };
+
+    it('counts a throw in the check or in the read of one session as a fault of that session', async () => {
+      for (const n of [1, 2, 3]) mine(n);
+      init();
+
+      await run({ readers: throwing([1], [2]) });
+
+      expect([stored(1, 2, 3), log().includes('INTERNAL'), log().includes(idOf(thread(2)))])
+        .toEqual([[false, false, true], true, true]);
+      expect(entries().map(entry => (entry.kind === 'ours' ? entry.state : entry.kind)).toSorted())
+        .toEqual(['bad', 'done', 'failed']);
+    });
+
+    it.each([
+      ['checks', [1, 2, 3, 4], [], ['bad', 'bad', 'bad']],
+      ['checks and reads', [1], [2, 3], ['bad', 'failed', 'failed', 'todo']],
+    ])('ends the round at the third throw of %s, with the marks written and no stamp', async (_name, heads, sources, kept) => {
+      for (const n of [1, 2, 3, 4]) mine(n, { at: day(27 - n) });
+      init();
+
+      expect(await scanned({ readers: throwing(heads, sources) })).toEqual(UNTRUSTED);
+
+      expect([entries().map(entry => (entry.kind === 'ours' ? entry.state : entry.kind)).toSorted(), cache().stamp])
+        .toEqual([kept, null]);
     });
   });
 });
