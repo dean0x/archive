@@ -47,7 +47,7 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
   },
   {
     key: 'codex', product: 'Codex', variables: [at('CODEX_HOME', 'sessions', 'archived_sessions')],
-    place: ['.codex/sessions', '.codex/archived_sessions'], class: 2, wayOut: null, mcp: 'command', hook: 'none',
+    place: ['.codex/sessions', '.codex/archived_sessions'], class: 2, wayOut: 'first-search', mcp: 'command', hook: 'none',
     active: false,
   },
   {

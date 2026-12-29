@@ -15,8 +15,11 @@ export interface ModelCall {
   readonly name: string;
   /** The arguments as the text that the model sends. */
   readonly args: string;
-  /** `custom` sends the arguments as the free text of a custom tool. Only the Responses form has it. */
-  readonly kind?: 'function' | 'custom';
+  /**
+   * `custom` sends the arguments as the free text of a custom tool, and `tool-search` looks for tools that the agent did
+   * not list. Only the Responses form has them.
+   */
+  readonly kind?: 'function' | 'custom' | 'tool-search';
   /** The group of the tool. Only the Responses form has it. */
   readonly namespace?: string;
 }
@@ -143,6 +146,12 @@ async function sendResponses(response: ServerResponse, reply: Reply, count: numb
     send('response.output_item.done', { output_index: 0, item: { ...item, content: [{ type: 'output_text', text: reply.text }] } });
   }
   for (const call of reply.calls ?? []) {
+    if (call.kind === 'tool-search') {
+      send('response.output_item.done', {
+        item: { type: 'tool_search_call', call_id: call.id, execution: 'client', arguments: JSON.parse(call.args) as unknown },
+      });
+      continue;
+    }
     const named = { call_id: call.id, name: call.name, ...(call.namespace === undefined ? {} : { namespace: call.namespace }) };
     send('response.output_item.done', {
       item: call.kind === 'custom'

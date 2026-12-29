@@ -20,9 +20,13 @@ export interface McpContext {
   readonly entry?: string | undefined;
   /** How a worker starts. A test passes its own, so that no process starts. */
   readonly spawn?: AgentServerOptions['spawn'];
+  /** Ends the input. The server for another agent calls it at a stop signal. */
+  readonly stop?: () => void;
 }
 
 const AGENT_OPTION = '--agent';
+/** An agent can stop its servers with a signal and never close their input. Codex does so at its end. */
+const STOP_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'] as const;
 
 /**
  * `mcp` serves recall search and show over stdio (contract 11). Claude Code starts it. The project comes only from the
@@ -47,9 +51,12 @@ export async function runMcpCommand(args: readonly string[], context: McpContext
 
 /** The server joins the two packages: the archive serves, and curation gives the lessons and the note job. */
 async function serveAgent(agent: string, context: McpContext): Promise<CommandResult> {
-  const { input, output, table, after, entry, spawn } = context;
+  const { input, output, table, after, entry, spawn, stop } = context;
   // The project comes from the folder of the process only, so no other folder name goes on.
   const { [NAMES.claudeProjectDirEnv]: _ignored, ...env } = context.env;
+  // The first signal ends the input, so the server still wakes the reader for the last turn. The same signal again
+  // stops the process.
+  if (stop !== undefined) for (const signal of STOP_SIGNALS) process.once(signal, stop);
   const served = await runAgentMcpServer(agent, { input, output }, {
     env,
     cwd: context.cwd ?? (() => process.cwd()),
@@ -60,5 +67,6 @@ async function serveAgent(agent: string, context: McpContext): Promise<CommandRe
     ...(table === undefined ? {} : { table }),
     ...(after === undefined ? {} : { after }),
   });
+  if (stop !== undefined) for (const signal of STOP_SIGNALS) process.off(signal, stop);
   return served.ok ? success() : failure(served.error.code);
 }

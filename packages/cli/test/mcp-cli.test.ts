@@ -291,6 +291,25 @@ it('starts no note job worker and changes no settings file for one hundred searc
   expect(readdirSync(served.home)).toEqual([NAMES.machineDir]);
 });
 
+it.each(['SIGTERM', 'SIGINT', 'SIGHUP'] as const)('ends as at the end of the input when the agent stops it with %s', async signal => {
+  const served = listed();
+  const made = workers();
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const before = process.listenerCount(signal);
+  output.once('data', () => {
+    if (process.listenerCount(signal) === before) input.end();
+    else process.emit(signal);
+  });
+  input.write(line(hello));
+  const outcome = await runMcpCommand(['--agent', 'codex'], {
+    ...made.context, env: { HOME: served.home }, cwd: () => served.root, table: activeTable(), input, output, stop: () => input.destroy(),
+  });
+  expect([outcome, input.writableEnded]).toEqual([quietDone, false]);
+  expect(made.started).toEqual(['capture server', 'capture server']);
+  expect(process.listenerCount(signal)).toBe(before);
+});
+
 it('starts no worker at all in an internal run', async () => {
   const { started, replies } = await commandWithWorkers([hello, search2], { [NAMES.internalEnv]: '1' });
   expect(started).toEqual([]);

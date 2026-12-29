@@ -425,7 +425,10 @@ it('gives a short text of its own that starts with the whole data warning', asyn
   const { instructions } = await withLessons('none');
   expect(instructions.length).toBeLessThan(2_000);
   expect(instructions.slice(0, 120)).toContain(WARNING);
-  expect(instructions).toContain('Before you start work on');
+  // Codex shows its model only the start of the first line, so that line also asks for a search.
+  const [first = ''] = instructions.split('\n');
+  expect(first.length).toBeLessThan(240);
+  expect(first).toMatch(/ call search first\.$/u);
   expect(instructions).not.toBe(INSTRUCTIONS);
 });
 

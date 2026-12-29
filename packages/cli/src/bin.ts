@@ -145,6 +145,7 @@ if (help !== undefined) {
     const { runMcpCommand } = await import('./commands/mcp.js');
     const outcome = await runMcpCommand(process.argv.slice(3), {
       env: process.env, input: process.stdin, output: process.stdout, entry: process.argv[1],
+      stop: () => process.stdin.destroy(),
     });
     write(process.stderr, outcome.stderr);
     process.exitCode = outcome.exitCode;
