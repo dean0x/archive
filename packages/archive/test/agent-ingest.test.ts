@@ -494,6 +494,26 @@ describe('a long prompt', () => {
     expect(texts().join('') === whole.join('')).toBe(true);
     expect(side().prompts).toEqual([[1, whole.length, 'later']]);
   });
+
+  it('keeps the facts of the pieces that a normal read adds after a torn append', async () => {
+    const first = prompt('start');
+    const rows = [first, prompt(words(5_000), { mark: 'later', time: null, imported: true })];
+    await ingest(spec([first]));
+    const before = { header: header(), source: readFileSync(storePath(p, paths().source)) };
+    await ingest(spec(rows));
+    const whole = side();
+    const file = storePath(p, paths().events);
+    const lines = readFileSync(file, 'utf8').split('\n');
+    writeFileSync(file, `${lines[0]}\n${lines[1]}\n`, { mode: 0o600 });
+    writeFileSync(storePath(p, paths().header), `${JSON.stringify(before.header)}\n`, { mode: 0o600 });
+    writeFileSync(storePath(p, paths().source), before.source, { mode: 0o600 });
+    unwrap(repairAtStart(p));
+
+    expect(await ingest(spec(rows))).toMatchObject({ fromStart: false, added: lines.length - 3 });
+
+    expect(side().imported).toEqual([[2, lines.length - 1]]);
+    expect(side()).toEqual(whole);
+  });
 });
 
 describe('the later output of a running Codex command', () => {
@@ -704,6 +724,21 @@ describe('unknown rows and new reader versions', () => {
     expect(texts()).toEqual(['start', 'my password=[REDACTED:secret-assignment]']);
     expect(side()).toMatchObject({ reader: '2', unknown: [] });
     expect(allFiles().some(bytes => bytes.includes(value))).toBe(false);
+  });
+
+  it.each([
+    ['side', 1], ['append', 1], ['source', 1], ['header', 1], ['publish', 1], ['side', 2], ['source', 2], ['header', 2],
+  ] as const)('stores it after a stop before the step %s of batch %i of the last write', async (step, batch) => {
+    await ingest(spec([...old, prompt('go on')]));
+    const newer = spec([...now, prompt('go on')], { reader: '2' });
+
+    expect(killed(newer, step, batch)).toMatchObject({ signal: 'SIGKILL' });
+    unwrap(repairAtStart(p));
+    await ingest(newer);
+
+    expect(texts()).toEqual(['start', 'go on', 'my password=[REDACTED:secret-assignment]']);
+    expect(side()).toMatchObject({ reader: '2', unknown: [], prompts: [[1, 1, 'typed'], [2, 1, 'typed'], [3, 1, 'typed']] });
+    expect(offsets()?.unknown_entries).toBe(0);
   });
 
   it.each([

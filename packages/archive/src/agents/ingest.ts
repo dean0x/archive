@@ -559,9 +559,11 @@ async function storedRow(context: Context, run: Run, keyed: Keyed, first: number
   if (missing.length > 0 && draft.kind === 'system') {
     const made = await prepare(run.pending.redact, draft, run.redacted);
     if (!made.ok) return made;
-    for (const [piece, uid] of missing) {
-      if (piece < made.value.texts.length) seqs.push(addEvent(context, run, keyed, made.value, piece, uid));
-    }
+    const added = missing.filter(([piece]) => piece < made.value.texts.length)
+      .map(([piece, uid]) => addEvent(context, run, keyed, made.value, piece, uid));
+    seqs.push(...added);
+    // The writer cuts the facts of the side file at the last stored event, so the added pieces need theirs again.
+    if (!run.full) listFacts(run, keyed, added);
   }
   // A read from the start states the facts again, so that a lost side file gets them back.
   if (run.full) {
@@ -658,6 +660,31 @@ function marksOf(run: Run, ref: (seq: number) => RowRef): SideMarks {
   return { replaced, undone: [...undone].map(ref) };
 }
 
+const storedReader = ({ side }: Stored): string | null => (side.state === 'known' ? side.side.reader : null);
+
+/**
+ * True if the version of the reader is stored only after the last batch. The side file is written before the events and
+ * the offsets. So a stop between them must leave the old version, else the next read goes on from the old offsets and
+ * never gives the new rows before them.
+ */
+const readerIsLate = ({ source }: Context, { stored }: Run): boolean =>
+  stored.offsets !== undefined && stored.side.state !== 'later' && storedReader(stored) !== source.reader;
+
+/** Store the version of the reader, after a read from the start wrote all its events and its offsets. */
+function writeReader(context: Context, run: Run, last: CaptureBatch, side: SideBatch): Result<Stop | undefined> {
+  const { p, source, options } = context;
+  const written = writeBatch(p, {
+    ...last, events: [], sourceBase: run.sourceBase,
+    side: {
+      ...side, read: 'resume', reader: source.reader, knownSeq: run.knownSeq, imported: [], estimated: [], prompts: [],
+      unknown: [], dropped: emptyCounts().dropped,
+    },
+  }, options, options.consent);
+  if (!written.ok) return written;
+  const { outcome } = written.value;
+  return ok(outcome === 'refused' || outcome === 'tombstoned' ? outcome : undefined);
+}
+
 function sideBatch(context: Context, run: Run, read: 'resume' | 'part' | 'last'): SideBatch {
   const { source, options } = context;
   const { session } = source;
@@ -671,7 +698,8 @@ function sideBatch(context: Context, run: Run, read: 'resume' | 'part' | 'last')
     : stored.side.state === 'known' ? stored.side.side.tools : null;
   const facts = {
     knownSeq, agent: session.agent, way: session.way, native_id: run.nativeId ?? storedId(context, session.nativeId),
-    product_version: session.productVersion, reader: source.reader, tools, copy_of: context.copyOf,
+    product_version: session.productVersion, reader: readerIsLate(context, run) ? storedReader(stored) : source.reader,
+    tools, copy_of: context.copyOf,
     notes: stored.side.state === 'known' ? stored.side.side.notes : options.notes ?? 'yes',
     imported: pending.imported.map(listed), estimated: pending.estimated.map(listed),
     prompts: pending.prompts.map(([first, pieces, mark]) => [listed(first), pieces, mark] as const),
@@ -733,10 +761,10 @@ async function flush(context: Context, run: Run, read: 'resume' | 'part' | 'last
     if (!meta.ok) return meta;
     run.meta = meta.value;
   }
+  const side = sideBatch(context, run, read);
   const batch: CaptureBatch = {
-    sessionId, meta: run.meta, events: pending.events, source: source.value, sourceBase: run.sourceBase,
-    side: sideBatch(context, run, read), redaction: { rules: RULESET_ID, version: RULESET_VERSION }, headEnd: null,
-    endedAt: null,
+    sessionId, meta: run.meta, events: pending.events, source: source.value, sourceBase: run.sourceBase, side,
+    redaction: { rules: RULESET_ID, version: RULESET_VERSION }, headEnd: null, endedAt: null,
   };
   // A forget can end after the hold test. The first write of a session asks again, under the lock of the write.
   const check: { held?: Result<boolean> } = {};
@@ -762,7 +790,7 @@ async function flush(context: Context, run: Run, read: 'resume' | 'part' | 'last
     run.entries = { unknown: source.value.unknown_entries, oversize: source.value.oversize_entries };
     run.counts = emptyCounts();
   }
-  return ok(undefined);
+  return read === 'last' && readerIsLate(context, run) ? writeReader(context, run, batch, side) : ok(undefined);
 }
 
 async function takeChunk(context: Context, run: Run, chunk: FormChunk): Promise<Result<Stop | undefined>> {
