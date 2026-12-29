@@ -545,6 +545,22 @@ describe('the scan', () => {
       expect(stored(1)).toEqual([true]);
     });
 
+    it('stores the new lines of a stored session whose folder is gone later', async () => {
+      const folder = join(p.root, 'later');
+      mkdirSync(folder);
+      const path = mine(1, { cwd: folder });
+      init();
+      await run();
+      expect(stored(1)).toEqual([true]);
+      rmSync(folder, { recursive: true });
+      appendFileSync(path, line(AFTER, 'event_msg', { type: 'user_message', message: 'Invented next request.' }));
+      clock += 24 * 60 * 60 * 1_000;
+
+      const report = await run();
+
+      expect([report.added, counts(report)?.folderGone, counts(report)?.stored]).toEqual([1, 0, 1]);
+    });
+
     it('counts a missing folder in another project inside the project as another project', async () => {
       const nested = join(p.root, 'nested');
       mkdirSync(nested);

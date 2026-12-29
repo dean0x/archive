@@ -499,7 +499,9 @@ async function readSession(
   if (!source.ok) return ok({ entry: failed(round, found, entry, source.error.code), added: 0, bytes: 0 });
   // The files were checked by their start. The folder is checked again directly before the read of their rows.
   const owner = ownerOf(round, source.value.session.folder);
-  if (!owner.ok || owner.value !== 'this-project') {
+  // The folder of a stored session was in this project when it was there, so its new lines still belong here.
+  const known = owner.ok && owner.value === 'gone' && findHeader(p, entry.id).ok;
+  if (!known && (!owner.ok || owner.value !== 'this-project')) {
     return ok({ entry: notOurs(round, found.key, owner), added: 0, bytes: 0 });
   }
   const read = counted(withoutOtherProjects(round, found.agent, source.value));
