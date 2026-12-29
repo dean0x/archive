@@ -307,6 +307,39 @@ describe('the imported turns of a copy', () => {
   });
 });
 
+describe('a forget of a session whose side file is lost', () => {
+  const sideFile = (id: SessionId): string => storePath(p, unwrap(pathsForHeader(unwrap(findHeader(p, id)))).side);
+  const report = (id: SessionId) => unwrap(forgetSessions(p, [id]));
+
+  it.each([
+    ['is missing', (file: string) => rmSync(file)],
+    ['is damaged', (file: string) => writeFileSync(file, '{')],
+    ['is of a later version', (file: string) => writeFileSync(file, '{"v":2}\n')],
+  ])('names the session when the file %s', async (_name, lose) => {
+    const id = await stored(codex('a', typed(FIRST, SECOND)));
+    lose(sideFile(id));
+
+    expect(report(id)).toMatchObject({ sessions: 1, tombstoned: 1, unrecognized: [id] });
+    expect([hasRecord(id), unwrap(readHeld(p)).forgotten]).toEqual([false, []]);
+  });
+
+  it.each([
+    ['prompts that are too short', [said(SHORT)]],
+    ['no message of a person', [replied('done')]],
+  ])('names no session with a good side file and %s', async (_name, rows) => {
+    const id = await stored(codex('a', rows));
+
+    expect(report(id).unrecognized).toBeUndefined();
+  });
+
+  it('names no session of Claude Code and no id without a record', () => {
+    captureIndexed(p, SESSION, [{ text: SHORT }]);
+
+    expect(report(SESSION).unrecognized).toBeUndefined();
+    expect(report(idOf('codex', 'none')).unrecognized).toBeUndefined();
+  });
+});
+
 describe('a later copy of a forgotten session', () => {
   const [one, two] = [long('first'), long('second')];
   /** A session of an agent with no proven mark: its long prompts are stored in pieces. */

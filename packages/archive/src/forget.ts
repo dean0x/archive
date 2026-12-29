@@ -37,6 +37,11 @@ export interface ForgetReport {
   readonly tombstoned: number;
   /** The index generation that no longer holds the sessions. */
   readonly generation: number;
+  /**
+   * The sessions of other agents that left no digest, because their side file could not be read. A later copy of one is
+   * not recognized. Absent if there is none.
+   */
+  readonly unrecognized?: readonly SessionId[];
 }
 
 /** A list of session ids, parsed at the boundary: at least one, at most `MAX_FORGET_SESSIONS`, lower case UUIDs. */
@@ -114,6 +119,7 @@ function appendTombstones({ p, ids, stamp }: Locked, deadline: Deadline): Result
 interface Prepared {
   readonly staged: StagedIndex;
   readonly held: readonly HeldLine[];
+  readonly unrecognized: readonly SessionId[];
 }
 
 /**
@@ -177,13 +183,17 @@ export function forgetSessions(p: ProjectRef, input: unknown, options: ForgetOpt
     prepare: sample => {
       const staged = buildStagingIndex(p, hold, { generation: sample.index_gen + 1, exclude: new Set<string>(ids) });
       if (!staged.ok) return staged;
-      const held = firstDigests(p, ids, HELD_DIGESTS_MAX)
-        .map(({ sessionId, digests }): HeldLine => ({ v: 1, session_id: sessionId, digests }));
-      return ok({ staged: staged.value, held });
+      const found = firstDigests(p, ids, HELD_DIGESTS_MAX);
+      const held = found.held.map(({ sessionId, digests }): HeldLine => ({ v: 1, session_id: sessionId, digests }));
+      return ok({ staged: staged.value, held, unrecognized: found.unrecognized });
     },
-    publish: (prepared, sample) => withLock(
-      p, LOCK_WAIT_MS, MAINTENANCE_HOLD_MS, deadline => forgetLocked(context, prepared, sample, deadline), lockOptions,
-    ),
+    publish: (prepared, sample) => {
+      const done = withLock(
+        p, LOCK_WAIT_MS, MAINTENANCE_HOLD_MS, deadline => forgetLocked(context, prepared, sample, deadline), lockOptions,
+      );
+      const { unrecognized } = prepared;
+      return done.ok ? ok({ ...done.value, ...(unrecognized.length === 0 ? {} : { unrecognized }) }) : done;
+    },
     discard: ({ staged }) => discardStaging(p, staged.relPath),
     ...(options.onStep === undefined ? {} : { onStep: options.onStep }),
   }));

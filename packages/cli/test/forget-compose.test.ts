@@ -263,6 +263,19 @@ describe('forget in a store with sessions of other agents', () => {
     expect(snapshot(root)).toEqual(before);
   });
 
+  it('says that a later copy of a session with a lost side file is not recognized, and exits with 1', async () => {
+    const session = await agentSession(p, { agent: 'codex', nativeId: 'orig-1', rows: messages });
+    rmSync(join(root, unwrap(pathsForHeader(unwrap(findHeader(p, session.sessionId)))).side));
+
+    const result = await run([session.sessionId]);
+
+    expect(result.stdout.slice(0, 2)).toEqual([
+      'forgot 1 session',
+      `a later copy is not recognized: ${session.sessionId}. Its .agent.json file could not be read.`,
+    ]);
+    expect([result.exitCode, result.stderr, hasRecord(session.sessionId)]).toEqual([1, [], false]);
+  });
+
   it('names the server copy of Copilot CLI', async () => {
     const session = await agentSession(p, { agent: 'copilot-cli', nativeId: 'cop-1', rows: messages });
 

@@ -93,24 +93,35 @@ export function agentsOf(p: ProjectRef, headers: readonly SessionHeader[]): read
   return [...new Set(headers.map(header => agentOf({ id: header.session_id, side: sideOf(p, header) })))];
 }
 
+export interface FirstDigests {
+  readonly held: readonly { readonly sessionId: SessionId; readonly digests: readonly string[] }[];
+  /**
+   * The sessions of another agent that give no digest and whose side file can not be read, so the messages of a person
+   * in them are not known.
+   */
+  readonly unrecognized: readonly SessionId[];
+}
+
 /**
  * The first `max` digests of each session that has a record, for `held.jsonl`. A session that can not be read gives
  * the digests up to that point, so that damaged text can still be forgotten.
  */
-export function firstDigests(
-  p: ProjectRef, ids: readonly SessionId[], max: number,
-): readonly { readonly sessionId: SessionId; readonly digests: readonly string[] }[] {
+export function firstDigests(p: ProjectRef, ids: readonly SessionId[], max: number): FirstDigests {
   const headers = scanAllHeaders(p);
   const state = readState(p);
-  if (!headers.ok || !state.ok) return [];
+  if (!headers.ok || !state.ok) return { held: [], unrecognized: [] };
   const key = Buffer.from(state.value.hmac_key, 'hex');
   const wanted = new Set(ids);
-  return headers.value.filter(header => wanted.has(header.session_id)).flatMap(header => {
+  const held: FirstDigests['held'][number][] = [];
+  const unrecognized: SessionId[] = [];
+  for (const header of headers.value.filter(one => wanted.has(one.session_id))) {
     const digests: string[] = [];
     const session = { id: header.session_id, header, side: sideOf(p, header) };
     walkDigests(p, session, key, digest => digests.push(digest) < max);
-    return digests.length === 0 ? [] : [{ sessionId: header.session_id, digests }];
-  });
+    if (digests.length > 0) held.push({ sessionId: session.id, digests });
+    else if (isOtherAgent(session.id) && session.side === undefined) unrecognized.push(session.id);
+  }
+  return { held, unrecognized };
 }
 
 /** True if two digests in a row are both digests of one forgotten session. */

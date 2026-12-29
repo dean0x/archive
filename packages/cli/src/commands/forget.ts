@@ -120,8 +120,8 @@ function copyLines(plan: Extract<ForgetSelection, { kind: 'plan' }>): readonly s
 
 /**
  * `forget <name>...` (contract 9.1a, 7.5). A name is a session id or a native id. The plan adds each certain copy that
- * holds imported turns only; a copy that stays is named, and the exit code is then 1. The order is the one of the
- * contract: `prepare` of every participant with the final ids, then the archive forget, then `complete` of every
+ * holds imported turns only. A copy that stays is named, and so is a deleted session whose later copy is not
+ * recognized; the exit code is then 1. The order is the one of the contract: `prepare` of every participant with the final ids, then the archive forget, then `complete` of every
  * prepared participant with the outcome of the archive. Each module loads first, so a failed load stops the run before
  * any participant or the archive acts. A retry after any failure runs every step again; the archive finishes a delete
  * that stopped.
@@ -148,10 +148,12 @@ async function forgetIds(args: readonly string[], context: ForgetContext): Promi
   const completed = completeAll(p, prepared.value, { ok: archived.ok });
   if (!archived.ok) return failure(archived.error.code);
   if (!completed.ok) return failure(completed.error.code);
-  const copies = copyLines(plan);
+  const unrecognized = (archived.value.unrecognized ?? []).map(id =>
+    `a later copy is not recognized: ${id}. Its .agent.json file could not be read.`);
+  const warnings = [...unrecognized, ...copyLines(plan)];
   return {
-    exitCode: copies.length === 0 ? 0 : 1,
-    stdout: [`forgot ${counted(archived.value.sessions, 'session')}`, ...copies, ...sourceNotices(plan.agents)],
+    exitCode: warnings.length === 0 ? 0 : 1,
+    stdout: [`forgot ${counted(archived.value.sessions, 'session')}`, ...warnings, ...sourceNotices(plan.agents)],
     stderr: [],
   };
 }
