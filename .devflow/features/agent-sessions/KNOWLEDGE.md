@@ -65,7 +65,7 @@ Paths are under `packages/archive/src`.
 Contract tests read `packages/contract/dist`: build the contract package after a change there.
 
 ### Side file
-Holds agent, way, stored native id, versions (`reader`, `tools`), `copy_of`, ranges `imported`/`estimated`/`undone` (`[first,last]`, inclusive), `replaced` (`[old, present]`), `prompts` (`[seq of first piece, pieces, mark]`), `unknown`, `dropped`, `notes`.
+Holds agent, way, stored native id, versions (`reader`, `tools`), `copy_of`, `parent` (the session that started a subagent, or null), ranges `imported`/`estimated`/`undone` (`[first,last]`, inclusive), `replaced` (`[old, present]`), `prompts` (`[seq of first piece, pieces, mark]`), `unknown`, `dropped`, `notes`.
 
 - Read with `readSideFile`: `unknown` and `later` both mean agent not known (a later version is never overwritten). Then cut with `sideFileUpTo(side, event_count)`: a stop can leave entries above the event count.
 - `fullSideLists` on the **uncut** file names lists at their limit (`SIDE_LIST_MAX`); such a list can lack entries.
@@ -75,6 +75,13 @@ Holds agent, way, stored native id, versions (`reader`, `tools`), `copy_of`, ran
 
 ### Held and copied sessions (`agents/copies.ts`, `store/held.ts`)
 `forget` writes the digests of the first messages before the tombstones; a new session that matches is `held`. A copy (`copy_of`) does not store its `imported` rows when the original is stored, or was forgotten and the session is not let in; a session from `add` stores all rows. A damaged `held.jsonl` line lets no new session in (fail closed).
+
+### Subagent sessions (`agents/subagents.ts`)
+A reader gives `FormSession.parent`, the native id of the direct parent (Codex: first row, `parent_thread_id`, else `source.subagent.thread_spawn`). The side file holds its session id.
+
+- `forget` goes down only: all sessions below each deleted one, at most `MAX_FORGET_DEPTH` levels and `MAX_FORGET_SESSIONS` in all. A copy link from a subagent to its own parent joins no family, so no parent or sibling is taken.
+- `plan.sessions` is the order of the delete, deepest first. Keep it: `removeSessionFiles` works one session at a time in that order, so a stop leaves the way down to each session that is left.
+- The ingest adds nothing below a parent with a `forget` tombstone (unless `let_in`), and asks again under the write lock. A session with no stored event gets its own tombstone (`refuseSession`), so its subagents are refused too.
 
 ## Component Interactions: writing a reader
 
