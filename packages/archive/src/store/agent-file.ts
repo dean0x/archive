@@ -41,7 +41,8 @@ export interface SideMarks {
 
 /**
  * What a batch says for the side file. The writer gives the seqs, so the batch names its new rows by their index in
- * `events`, and a stored event by its seq. `native_id` and each `unknown[].type` are the text of the agent: the writer makes their stored forms.
+ * `events`, and a stored event by its seq. `native_id` and each `unknown[].type` are the text of the agent, or its
+ * stored form: the writer makes the stored forms, with the rules that run with no thread.
  * `unknown` and `dropped` are added to the stored counts for `resume`, and are the totals of the whole read for
  * `last`. A `part` batch changes neither.
  */
@@ -111,14 +112,20 @@ function keyedHash(key: Buffer, value: string): string {
   return `h:${digest.slice(0, HASH_CHARS)}`;
 }
 
-/** A native id as the file holds it: the plain text if it has the strict form and no secret, else its keyed hash. */
-export function storedNativeId(key: Buffer, value: string): string {
-  return isStoredNativeId(value) && !holdsSecret(value) ? value : keyedHash(key, value);
+// The rules read a keyed hash as a secret, so a stored hash is known by its form.
+const isKeyedHash = (value: string): boolean => value.startsWith('h:') && isStoredNativeId(value);
+
+/**
+ * A native id as the store holds it: the plain text if it has the strict form and no secret, else its keyed hash.
+ * `clean` is false if a rule of the runner found a secret, or could not test the value. A stored form stays as it is.
+ */
+export function storedNativeId(key: Buffer, value: string, clean = true): string {
+  return clean && (isKeyedHash(value) || (isStoredNativeId(value) && !holdsSecret(value))) ? value : keyedHash(key, value);
 }
 
-/** The name of a row type as the file holds it, by the same rule. */
-export function storedRowType(key: Buffer, value: string): string {
-  return isRowTypeName(value) && !holdsSecret(value) ? value : keyedHash(key, value);
+/** The name of a row type as the store holds it, by the same rule. */
+export function storedRowType(key: Buffer, value: string, clean = true): string {
+  return clean && (isKeyedHash(value) || (isRowTypeName(value) && !holdsSecret(value))) ? value : keyedHash(key, value);
 }
 
 /** A version text as the file holds it. Text that has not its form, or that holds a secret, gives null. */

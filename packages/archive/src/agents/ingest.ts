@@ -1,4 +1,7 @@
-import { PROMPT_PIECES_MAX, HELD_DIGESTS_MAX, err, isAddedAgent, isAgentKey, ok, parseAgentId } from '@internal/contract';
+import {
+  PROMPT_PIECES_MAX, HELD_DIGESTS_MAX, SIDE_LIST_MAX, err, isAddedAgent, isAgentKey, isRowTypeName, isStoredNativeId, ok,
+  parseAgentId, parseSubagentFileName,
+} from '@internal/contract';
 import type {
   ArchiveEvent, DroppedCounts, EventKind, ProjectRef, PromptMark, Result, SessionHeader, SessionId, SideFile,
   SourceFileOffset, SourceOffsets, UnknownRows,
@@ -13,7 +16,7 @@ import {
   LISTED_FILE_DROP, NO_CALL_DROP, agentResultDrop, judgeAgentUse, openAgentCall, restoreOpenPairs, snapshotOpenPairs,
 } from '../redact/secret-files.js';
 import type { OpenPairs } from '../redact/secret-files.js';
-import { readSideFile, storedNativeId, storedVersion } from '../store/agent-file.js';
+import { readSideFile, storedNativeId, storedRowType, storedVersion } from '../store/agent-file.js';
 import type { ListedRow, RowRef, SideBatch, SideMarks, SideRecord } from '../store/agent-file.js';
 import { findHeader } from '../store/headers.js';
 import { pathsForHeader } from '../store/paths.js';
@@ -44,6 +47,12 @@ const MAX_ROWS = 2_000_000;
 /** The stored name of a tool. */
 const TOOL_CHARS = 256;
 const PIECE_CHARS = capFor('system');
+/** The runner tests the ids of many rows in one call, of at most this many characters. */
+const VET_CHARS = capFor('user');
+/** The most values whose answer of the runner is kept for one call of the ingest. */
+const MAX_VETTED = 100_000;
+/** A subagent file whose id is stored as its hash. The reader can not match it, so each read starts at the start. */
+const HASHED_SUB_FILE = /^agent-h_[0-9a-f]{32}\.jsonl$/u;
 
 /**
  * Text that only our results and our notes hold. A release can change what it writes, and an old session still holds
@@ -105,6 +114,8 @@ interface Context {
   added: number;
   fromStart: boolean;
   readonly digests: Set<string>;
+  /** For each id and type name that the runner saw: true if it found nothing in it. */
+  readonly clean: Map<string, boolean>;
 }
 
 interface Stored {
@@ -165,6 +176,8 @@ interface Run {
   pending: Pending;
   meta: SessionMeta | undefined;
   title: string | undefined;
+  /** The native id as the side file holds it. A stored one stays. */
+  nativeId: string | undefined;
 }
 
 /** One row of the form as an event, before its key is tested. */
@@ -237,8 +250,59 @@ function markOf(context: Context, row: Extract<FormRow, { type: 'prompt' }>): Pr
   return context.source.session.way === 'add' && row.mark === 'typed' ? 'claimed' : row.mark;
 }
 
-const storedCallId = (context: Context, callId: string): string =>
-  (callId === '' ? '' : storedNativeId(context.key, callId));
+/** An id that the runner did not pass is stored as its keyed hash. */
+const storedId = (context: Context, id: string): string => storedNativeId(context.key, id, context.clean.get(id) === true);
+
+const storedCallId = (context: Context, callId: string): string => (callId === '' ? '' : storedId(context, callId));
+
+/** The ids and the type name of a row, as the agent gives them. */
+function namesIn(row: FormRow): readonly string[] {
+  const names = row.sub === null ? [] : [row.sub];
+  if (row.type === 'tool_call' || row.type === 'tool_result') names.push(row.callId);
+  if (row.type === 'unknown') names.push(row.name);
+  return names;
+}
+
+/** The id in a subagent file name. */
+function subOf(fileName: string): string | undefined {
+  const id = parseSubagentFileName(fileName);
+  return id.ok ? id.value : undefined;
+}
+
+/**
+ * The runner rules for each id and type name that is not known yet. Many values go in one call, one on each line: a
+ * text that comes back as it is holds no secret. Else each of its values is tested alone. A runner that can not run
+ * gives its error, as for a text.
+ */
+async function vet(context: Context, run: Run, values: readonly string[]): Promise<Result<void>> {
+  if (context.clean.size > MAX_VETTED) context.clean.clear();
+  const groups: string[][] = [];
+  let room = 0;
+  // A value with neither form is stored as its hash without a test.
+  for (const value of new Set(values)) {
+    if (context.clean.has(value) || !(isStoredNativeId(value) || isRowTypeName(value))) continue;
+    if (value.length >= room) {
+      groups.push([]);
+      room = VET_CHARS;
+    }
+    (groups.at(-1) as string[]).push(value);
+    room -= value.length + 1;
+  }
+  const unchanged = async (text: string): Promise<Result<boolean>> => {
+    const redacted = await run.pending.redact(text, VET_CHARS);
+    return redacted.ok ? ok(redacted.value.text === text) : redacted;
+  };
+  for (const group of groups) {
+    const all = await unchanged(group.join('\n'));
+    if (!all.ok) return all;
+    for (const value of group) {
+      const alone = all.value || group.length === 1 ? all : await unchanged(value);
+      if (!alone.ok) return alone;
+      context.clean.set(value, alone.value);
+    }
+  }
+  return ok(undefined);
+}
 
 /** The tool rule sees each row, also a stored one, so that the open calls stay right. */
 function draftOf(context: Context, run: Run, row: ContentRow): Draft {
@@ -290,7 +354,7 @@ function countUnknown(run: Run, name: string, position: number, bytes: number): 
   const whole = (value: number): number => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
   run.counts.unknownEntries += 1;
   const old = run.counts.unknown.get(name);
-  if (old === undefined && run.counts.unknown.size >= 100) return;
+  if (old === undefined && run.counts.unknown.size >= SIDE_LIST_MAX.unknown) return;
   run.counts.unknown.set(name, {
     type: name, count: (old?.count ?? 0) + 1, first: old?.first ?? whole(position), bytes: (old?.bytes ?? 0) + whole(bytes),
   });
@@ -305,9 +369,18 @@ function timeOf(run: Run, row: FormRow): { readonly ts: string; readonly estimat
 
 function agentOf(context: Context, sub: string | null): ArchiveEvent['agent'] {
   if (sub === null) return 'main';
-  // An id with another form, or with a secret, is stored as a keyed hash in the characters of an agent id.
-  const id = parseAgentId(storedNativeId(context.key, sub).replace(/[^A-Za-z0-9_-]/gu, '_').slice(0, 64));
+  const id = parseAgentId(agentIdOf(context, sub));
   return id.ok ? `sub:${id.value}` : 'main';
+}
+
+/** An id with another form, or with a secret, is stored as a keyed hash in the characters of an agent id. */
+const agentIdOf = (context: Context, sub: string): string =>
+  storedId(context, sub).replace(/[^A-Za-z0-9_-]/gu, '_').slice(0, 64);
+
+/** The stored name of a source file. The id of a subagent file follows the same rule as the id in its events. */
+function storedFileName(context: Context, name: string): string {
+  const sub = subOf(name);
+  return sub === undefined || context.clean.get(sub) === true ? name : `agent-${agentIdOf(context, sub)}.jsonl`;
 }
 
 interface Prepared {
@@ -460,8 +533,10 @@ async function takeRow(context: Context, run: Run, row: FormRow): Promise<Result
   let seqs: readonly number[] = [];
   let group: string | undefined;
   if (row.type === 'undone') markUndone(run, row);
-  else if (row.type === 'unknown') countUnknown(run, row.name, row.position, row.bytes);
-  else {
+  else if (row.type === 'unknown') {
+    const name = storedRowType(context.key, row.name, context.clean.get(row.name) === true);
+    countUnknown(run, name, row.position, row.bytes);
+  } else {
     const draft = draftOf(context, run, row);
     const keys = keyOf(context, run, row, draft);
     if (keys === undefined) countUnknown(run, 'unwritable-input', run.rows.length, 0);
@@ -511,7 +586,7 @@ function sideBatch(context: Context, run: Run, read: 'resume' | 'part' | 'last')
   const listed = (seq: number): ListedRow => (seq > knownSeq ? seq - knownSeq - 1 : { seq });
   const ref = (seq: number): RowRef => (seq > knownSeq ? { index: seq - knownSeq - 1 } : { seq });
   const facts = {
-    knownSeq, agent: session.agent, way: session.way, native_id: session.nativeId,
+    knownSeq, agent: session.agent, way: session.way, native_id: run.nativeId ?? storedId(context, session.nativeId),
     product_version: session.productVersion, reader: source.reader, tools: toolTableOf(session.agent).version,
     copy_of: context.copyOf,
     notes: stored.side.state === 'known' ? stored.side.side.notes : options.notes ?? 'yes',
@@ -596,7 +671,13 @@ async function flush(context: Context, run: Run, read: 'resume' | 'part' | 'last
 }
 
 async function takeChunk(context: Context, run: Run, chunk: FormChunk): Promise<Result<Stop | undefined>> {
-  for (const [name, file] of Object.entries(chunk.files)) {
+  const { nativeId } = context.source.session;
+  const names = [...Object.keys(chunk.files).flatMap(name => subOf(name) ?? []), ...chunk.rows.flatMap(namesIn)];
+  const vetted = await vet(context, run, run.nativeId === undefined ? [nativeId, ...names] : names);
+  if (!vetted.ok) return vetted;
+  run.nativeId ??= storedId(context, nativeId);
+  for (const [given, file] of Object.entries(chunk.files)) {
+    const name = storedFileName(context, given);
     run.files[name] = { ...file, fingerprint: null, last_seq: run.files[name]?.last_seq ?? 0, open_tool_pairs: {} };
   }
   run.counts.oversize += chunk.oversize;
@@ -636,9 +717,12 @@ function loadStored(context: Context): Result<Stored | 'over'> {
   return side.ok ? ok({ header: header.value, offsets: offsets.value, side: side.value, known: known.value }) : side;
 }
 
-/** A lost side file and another reader version need all rows again, so the offsets are not used. */
+/**
+ * A lost side file, another reader version and a file that is stored under a hash need all rows again, so the offsets
+ * are not used.
+ */
 function needsAllRows(context: Context, { offsets, side, known }: Stored): boolean {
-  if (offsets === undefined) return true;
+  if (offsets === undefined || Object.keys(offsets.files).some(name => HASHED_SUB_FILE.test(name))) return true;
   if (side.state === 'unknown') return known.lastSeq > 0;
   return side.state === 'known' && side.side.reader !== context.source.reader;
 }
@@ -663,6 +747,7 @@ function newRun(context: Context, stored: Stored, full: boolean): Run {
     sourceBase: sourceDigest(stored.offsets),
     entries: { unknown: offsets?.unknown_entries ?? 0, oversize: offsets?.oversize_entries ?? 0 },
     counts: emptyCounts(), pending: emptyPending(context.options.runner), meta: undefined, title: undefined,
+    nativeId: side?.native_id,
   };
 }
 
@@ -709,7 +794,7 @@ function contextOf(p: ProjectRef, source: FormSource, options: IngestOptions): R
   return ok({
     p, source, options, sessionId: sessionId.value, key: Buffer.from(state.value.hmac_key, 'hex'), startedAt,
     copyOf: original?.ok === true && original.value !== sessionId.value ? original.value : null,
-    maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(),
+    maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(), clean: new Map(),
   });
 }
 

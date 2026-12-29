@@ -20,7 +20,7 @@ import { createIndexer } from '../src/index/writer.js';
 import { checkActiveProject } from '../src/project.js';
 import { search, show } from '../src/recall/engine.js';
 import {
-  fullSideLists, nextSideFile, readSideFile, sideFileUpTo, storedNativeId,
+  fullSideLists, nextSideFile, readSideFile, sideFileUpTo, storedNativeId, storedRowType,
 } from '../src/store/agent-file.js';
 import type { SideBatch } from '../src/store/agent-file.js';
 import { findHeader } from '../src/store/headers.js';
@@ -411,6 +411,12 @@ describe('text from another agent', () => {
     expect(storedNativeId(KEY, 'ses_0123abcd')).toBe('ses_0123abcd');
     expect(storedNativeId(KEY, 'a'.repeat(201))).toMatch(HASHED);
     expect(storedNativeId(KEY, 'a'.repeat(201))).not.toBe(storedNativeId(KEY, 'a'.repeat(202)));
+  });
+
+  it('keeps a stored hash as it is', () => {
+    const hashes = Array.from({ length: 200 }, (_, i) => storedNativeId(KEY, `no plain form ${i}`));
+
+    expect(hashes.filter(hash => storedNativeId(KEY, hash) !== hash || storedRowType(KEY, hash) !== hash)).toHaveLength(0);
   });
 });
 

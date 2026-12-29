@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseAddedAgent, parseAgentKey } from '@internal/contract';
+import { SIDE_LIST_MAX, err, ok, parseAddedAgent, parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, PromptMark, ProjectRef, SessionId, SideFile } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -24,7 +24,9 @@ import { storePath } from '../src/guards.js';
 import { createIndexer } from '../src/index/writer.js';
 import { checkActiveProject } from '../src/project.js';
 import { renderEntries } from '../src/recall/render.js';
-import { redactText } from '../src/redact/engine.js';
+import { createSpanFinder, makeRedactionWindow, redactText, redactWindow } from '../src/redact/engine.js';
+import { RUNNER_ONLY_GITLEAKS_RULES } from '../src/redact/rules.js';
+import { REDACTION_DROP } from '../src/redact/runner.js';
 import type { RedactionRunner } from '../src/redact/runner.js';
 import { readSideFile } from '../src/store/agent-file.js';
 import { findHeader } from '../src/store/headers.js';
@@ -679,6 +681,119 @@ describe('text that is not stored', () => {
     expect(result.added).toBeGreaterThan(6);
     expect(files.length).toBeGreaterThan(5);
     expect(tags.filter((_, i) => files.some(bytes => bytes.includes(token(tags[i]!))))).toEqual([]);
+  });
+});
+
+describe('an id that only a rule of the runner finds', () => {
+  // The finder of the worker thread: the linear rules and the rules that need the time-bounded runner.
+  const find = unwrap(createSpanFinder(RUNNER_ONLY_GITLEAKS_RULES));
+  const asked: string[] = [];
+  const worker: RedactionRunner = {
+    redact: (text, cap) => {
+      asked.push(text);
+      const window = makeRedactionWindow(text, cap);
+      return Promise.resolve(window.ok ? redactWindow(window.value, find) : window);
+    },
+    close: () => undefined,
+  };
+  beforeEach(() => asked.splice(0));
+
+  /** A token of the Slack bot form, which only a rule of the runner knows. */
+  const slack = (tag: string): string => ['xo', 'xb-', '1234567890-1234567890-', made(tag, 20)].join('');
+  const [native, callId, sub, type] = ['native', 'call', 'sub', 'type'].map(slack) as [string, string, string, string];
+  const rows: FormRow[] = [
+    prompt('start'), call(callId, { cmd: 'ls' }), resultOf(callId, 'index.ts'), unknownRow(type, 1, 9),
+  ];
+  const inSub: FormRow[] = [answer('from a subagent', { sub })];
+  const flagged = (over: Partial<FormSpec> = {}): FormSpec => spec([], {
+    session: session({ nativeId: native }), files: { main: rows, [`agent-${sub}.jsonl`]: inSub }, ...over,
+  });
+  const HASH = /^h:[0-9a-f]{32}$/u;
+  const stored = (id: SessionId) => {
+    const at = unwrap(pathsForHeader(unwrap(findHeader(p, id))));
+    const record = unwrap(readSideFile(p, at));
+    if (record.state !== 'known') throw new Error(`side file is ${record.state}`);
+    const lines = readFileSync(storePath(p, at.events), 'utf8').split('\n').slice(0, -1);
+    return {
+      side: record.side, events: lines.map(line => JSON.parse(line) as ArchiveEvent),
+      files: Object.keys(unwrap(readSource(p, at))!.files),
+    };
+  };
+  const inFiles = (...values: string[]): boolean[] => {
+    const files = allFiles();
+    return values.map(value => files.some(bytes => bytes.includes(value)));
+  };
+
+  it('stores the keyed hash of a native id, a call id, a subagent id and a row type, and no value', async () => {
+    expect([native, callId, sub, type].map(value => unwrap(redactText(value, 8_000)).redactions)).toEqual([0, 0, 0, 0]);
+
+    const result = await ingest(flagged(), { runner: worker, indexer: createIndexer() });
+
+    const { side: kept, events: written, files } = stored(result.sessionId);
+    expect(inFiles(native, callId, sub, type)).toEqual([false, false, false, false]);
+    expect(kept.native_id).toMatch(HASH);
+    expect(kept.unknown.map(item => HASH.test(item.type))).toEqual([true]);
+    expect(written.map(event => event.text)).toEqual(['start', '{"cmd":"ls"}', 'index.ts', 'from a subagent']);
+    expect(written[1]!.tool_use_id).toMatch(HASH);
+    expect(written[2]!.tool_use_id).toBe(written[1]!.tool_use_id);
+    expect(written[3]!.agent).toMatch(/^sub:h_[0-9a-f]{32}$/u);
+    expect(files.filter(name => /^agent-h_[0-9a-f]{32}\.jsonl$/u.test(name))).toHaveLength(1);
+  });
+
+  it('gives each value the same stored form at the next read, and adds no row again', async () => {
+    const first = await ingest(flagged(), { runner: worker });
+    const before = stored(first.sessionId);
+
+    const more = { main: [...rows, answer('one more')], [`agent-${sub}.jsonl`]: [...inSub, answer('again', { sub })] };
+    const second = await ingest(flagged({ files: more }), { runner: worker });
+
+    const after = stored(first.sessionId);
+    expect(second.added).toBe(2);
+    expect(after.side.native_id).toBe(before.side.native_id);
+    expect(after.events.at(-1)!.agent).toBe(before.events[3]!.agent);
+    expect(after.files.sort()).toEqual(before.files.sort());
+    expect(inFiles(native, callId, sub, type)).toEqual([false, false, false, false]);
+  });
+
+  it('fails, and writes no value, when the runner can not run', async () => {
+    const off: RedactionRunner = { redact: () => Promise.resolve(err('IO_ERROR')), close: () => undefined };
+
+    const result = await ingestSession(p, formSource(flagged()), { runner: off });
+
+    expect(result).toEqual(err('IO_ERROR'));
+    expect(inFiles(native, callId, sub, type)).toEqual([false, false, false, false]);
+  });
+
+  it('stores the hash of an id that the runner dropped', async () => {
+    const dropping: RedactionRunner = {
+      redact: (text, cap) => (text.includes('call_1') ? Promise.resolve(ok(REDACTION_DROP)) : worker.redact(text, cap)),
+      close: () => undefined,
+    };
+
+    await ingest(spec([call('call_1', { cmd: 'ls' })]), { runner: dropping });
+
+    expect(events()[0]!.tool_use_id).toMatch(HASH);
+  });
+
+  it('asks about the ids of many rows in one call, and keeps the plain ones next to a flagged one', async () => {
+    const plain = Array.from({ length: 20 }, (_, i) => `c${i}`);
+
+    await ingest(spec(plain.map(id => call(id, { cmd: 'ls' }))), { runner: worker });
+
+    expect(asked.filter(text => text.split('\n').includes('c7'))).toHaveLength(1);
+
+    await ingest(spec([...plain, callId].map(id => call(id, { cmd: 'ls' }))), { runner: worker });
+
+    expect(events().map(event => event.tool_use_id!).slice(0, 20)).toEqual(plain);
+    expect(events()[20]!.tool_use_id).toMatch(HASH);
+  });
+
+  it('keeps at most as many types of unknown rows as the side file holds', async () => {
+    const many = Array.from({ length: SIDE_LIST_MAX.unknown + 5 }, (_, i) => unknownRow(`type_${i}`, i, 1));
+
+    await ingest(spec([prompt('start'), ...many]));
+
+    expect(side().unknown).toHaveLength(SIDE_LIST_MAX.unknown);
   });
 });
 
