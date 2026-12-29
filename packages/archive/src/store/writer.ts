@@ -21,6 +21,11 @@ import { publishCapture, raiseRecordGeneration, readStateOrNew, writeState } fro
 import { appendTombstone, readTombstones } from './tombstones.js';
 
 export const LOCK_WAIT_MS = 2_000;
+
+/** A code of the store that the next session would give too: a run stops at it. */
+export function isFatal(code: ErrorCode): boolean {
+  return code === 'UNTRUSTED_FILE' || code === 'NOT_ACTIVE';
+}
 export const MAX_BATCH_EVENTS = 1_000;
 
 /**

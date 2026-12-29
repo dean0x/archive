@@ -20,7 +20,7 @@ import { findHeader } from '../store/headers.js';
 import { cleanStaging, repairAtStart } from '../store/repair.js';
 import { readState, writeState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
-import { LOCK_WAIT_MS, lockOptions, writeBatch } from '../store/writer.js';
+import { LOCK_WAIT_MS, isFatal, lockOptions, writeBatch } from '../store/writer.js';
 import type { CaptureOptions } from '../store/writer.js';
 import { BACKFILL_LIMITS, acceptedSourceFolders, runBackfill } from './backfill.js';
 import type { BackfillContext, BackfillLimits, CaptureVerdict, FolderOptions } from './backfill.js';
@@ -156,10 +156,6 @@ function classify(code: ErrorCode, phase: 'source' | 'write'): 'invalid' | 'retr
     case 'NOT_ACTIVE': return 'fatal';
     default: return 'retry';
   }
-}
-
-function isFatal(code: ErrorCode): boolean {
-  return code === 'UNTRUSTED_FILE' || code === 'NOT_ACTIVE';
 }
 
 function headOf(p: ProjectRef, checkout: Checkout): string | null {

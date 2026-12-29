@@ -1,24 +1,49 @@
 import {
-  mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync,
+  appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync,
+  truncateSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { constants, zstdCompressSync } from 'node:zlib';
-import { ok, parseAgentKey } from '@internal/contract';
-import type { ProjectRef } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
+import type { AgentKey, ProjectRef, SessionId } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { agentSession, linearRunner, said } from '../../../tests/helpers/agent-session.js';
+import { PROJECT_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { formSource } from '../../../tests/helpers/form-source.js';
+import { initGitRepo, runGit } from '../../../tests/helpers/git.js';
+import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { MAX_CACHE_BYTES, MAX_CACHE_FOLDERS, MAX_CACHE_SESSIONS, readCache, writeCache } from '../src/agents/cache.js';
 import type { AgentsCache, CacheChange, CacheEntry, SessionState } from '../src/agents/cache.js';
+import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { MAX_PLAIN_BYTES } from '../src/agents/lines.js';
 import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
 import type { AgentReader, ListLimits, ListedSession } from '../src/agents/readers.js';
+import { MAX_GIT_TRIES, scanAgents } from '../src/agents/scan.js';
+import type { ScanOptions, ScanReport } from '../src/agents/scan.js';
+import { AGENT_TABLE } from '../src/agents/table.js';
+import type { AgentTable } from '../src/agents/table.js';
+import { forgetSessions } from '../src/forget.js';
 import { guardPath, storePath } from '../src/guards.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
-import { AGENTS_CACHE_PATH } from '../src/store/paths.js';
+import { readSideFile } from '../src/store/agent-file.js';
+import { findHeader } from '../src/store/headers.js';
+import { appendHeld } from '../src/store/held.js';
+import { AGENTS_CACHE_PATH, AGENTS_PATH, HELD_PATH, pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
+
+/** Each path that was opened. */
+const opened = vi.hoisted(() => [] as string[]);
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const openSync: typeof actual.openSync = (path, flags, mode) => {
+    opened.push(String(path));
+    return actual.openSync(path, flags, mode);
+  };
+  return { ...actual, default: { ...actual, openSync }, openSync };
+});
 
 const codex = AGENT_READERS.find(reader => reader.agent === 'codex') as AgentReader;
 const KEY = Buffer.alloc(32, 7);
@@ -197,6 +222,839 @@ describe('the cache of the scan', () => {
 
     expect(readCache(p)).toEqual({ ok: false, error: expect.objectContaining({ code: 'UNTRUSTED_FILE' }) });
     expect(writeCache(p, change())).toEqual({ ok: false, error: expect.objectContaining({ code: 'UNTRUSTED_FILE' }) });
+  });
+});
+
+const CODEX = unwrap(parseAgentKey('codex'));
+const activeIn = (...keys: readonly string[]): AgentTable =>
+  AGENT_TABLE.map(row => (keys.includes(row.key) ? { ...row, active: true } : row));
+const TABLE = activeIn('codex');
+const SINCE = '2026-12-20T00:00:00.000Z';
+const BEFORE = '2026-12-19T09:00:00.000Z';
+const AFTER = '2026-12-21T09:00:00.000Z';
+const day = (n: number): string => `2026-12-${String(n).padStart(2, '0')}T09:00:00.000Z`;
+
+/** Two messages that are long enough to give a digest each. */
+const LONG = [
+  'Invented request about the parser of the order file. '.repeat(100),
+  'Invented request about the tests of the order file. '.repeat(100),
+];
+
+describe('the scan', () => {
+  let p: ProjectRef;
+  let clock: number;
+  beforeEach(() => {
+    p = unwrap(checkActiveProject(initializedRoot(true)));
+    unwrap(repairAtStart(p));
+    runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
+    clock = Date.parse('2026-12-29T12:00:00.000Z');
+    opened.length = 0;
+  });
+  afterEach(() => {
+    rmSync(p.root, { recursive: true, force: true });
+  });
+
+  const env = (): NodeJS.ProcessEnv => ({ HOME: homedir(), CODEX_HOME: codexHome });
+  const scanned = (over: Partial<ScanOptions> = {}): ReturnType<typeof scanAgents> => scanAgents(p, {
+    env: env(), runner: () => linearRunner, table: TABLE, now: () => (clock += 1_000), ...over,
+  });
+  const run = async (over: Partial<ScanOptions> = {}): Promise<ScanReport> => unwrap(await scanned(over));
+  const firstWorker = (table: AgentTable = TABLE): void => {
+    unwrap(coverNewAgents(p, 'hook', { table, clock: () => Date.parse(SINCE) }));
+  };
+  const init = (table: AgentTable = TABLE): void => {
+    unwrap(coverAllAgents(p, { table, clock: () => Date.parse(SINCE) }));
+  };
+  const mine = (n: number, spec: Rollout = {}): string => rollout(thread(n), { cwd: p.root, at: AFTER, ...spec });
+  const idOf = (nativeId: string, agent: AgentKey = CODEX): SessionId => unwrap(sessionIdFor('reader', agent, nativeId));
+  const header = (n: number) => findHeader(p, idOf(thread(n)));
+  const stored = (...numbers: readonly number[]): boolean[] => numbers.map(n => header(n).ok);
+  const notesOf = (n: number): string | undefined => {
+    const record = unwrap(readSideFile(p, unwrap(pathsForHeader(unwrap(header(n))))));
+    return record.state === 'known' ? record.side.notes : undefined;
+  };
+  const cache = (): AgentsCache => unwrap(readCache(p));
+  const entries = (): readonly CacheEntry[] => [...cache().sessions.values()];
+  const counts = (report: ScanReport, agent = 'codex') => report.agents[agent];
+  const log = (): string => {
+    const path = join(p.root, NAMES.dataDir, NAMES.archiveDir, NAMES.errorLog);
+    return existsSync(path) ? readFileSync(path, 'utf8') : '';
+  };
+  /** Every name and byte of the data folder. */
+  const everything = (): string => Object.entries(snapshot(join(p.root, NAMES.dataDir)))
+    .map(([name, value]) => `${name}\n${value.startsWith('file ')
+      ? Buffer.from(value.split(' ')[2] as string, 'base64').toString('latin1') : value}`)
+    .join('\n');
+
+  /** A reader that records each call. */
+  function spied(reader: AgentReader = codex) {
+    const calls = { list: 0, head: [] as string[], source: [] as string[] };
+    const spy: AgentReader = {
+      agent: reader.agent,
+      list: (places, limits) => {
+        calls.list += 1;
+        return reader.list(places, limits);
+      },
+      head: (session, key) => {
+        calls.head.push(session.id);
+        return reader.head(session, key);
+      },
+      source: (session, key) => {
+        calls.source.push(session.id);
+        return reader.source(session, key);
+      },
+      tooLarge: (session, key) => reader.tooLarge(session, key),
+    };
+    return { calls, readers: [spy] };
+  }
+
+  interface Invented {
+    readonly id: string;
+    readonly start: string;
+    readonly folder?: string;
+    readonly parent?: string;
+  }
+
+  /** A reader of invented sessions for an agent that has none. */
+  function invented(name: string, sessions: readonly Invented[], events: string[] = []): AgentReader {
+    const agent = unwrap(parseAgentKey(name));
+    const of = (id: string): Invented => sessions.find(session => session.id === id) as Invented;
+    return {
+      agent,
+      list: () => ok({
+        sessions: sessions.map(({ id }) => {
+          const path = join(outside, `${name}-${id}`);
+          writeFileSync(path, id);
+          return { id, files: [{ path, name: id, size: 1, mtimeMs: 1 }] };
+        }),
+        limited: false,
+      }),
+      head: ({ id }) => {
+        const { start, folder = p.root, parent } = of(id);
+        return ok({ nativeId: id, folder, startedAt: start, parents: parent === undefined ? [] : [parent] });
+      },
+      source: ({ id }) => {
+        const { start, folder = p.root, parent = null } = of(id);
+        events.push(`make ${id}`);
+        return ok(formSource({
+          session: {
+            agent, way: 'reader', nativeId: id, folder, startedAt: { at: start, exact: true }, productVersion: null,
+            gitBranch: null, copyOf: null, parent,
+          },
+          reader: '1', files: { main: [said(`Invented request of ${name} ${id}.`)] },
+        }, { onNext: () => events.push(`read ${id}`) }));
+      },
+      tooLarge: () => undefined,
+    };
+  }
+
+  describe('who is read', () => {
+    it.each([['before', false], ['after', true]])(
+      'lists, opens and writes nothing in a managed project, %s consent', async (_name, consent) => {
+        mine(1);
+        firstWorker();
+        writeFileSync(join(p.root, NAMES.dataDir, NAMES.project), `${JSON.stringify({
+          schema: 1, project_id: PROJECT_ID, created_at: '2026-12-14T00:00:00Z', remote: null, managed: true,
+        })}\n`);
+        const { calls, readers } = spied();
+        const before = everything();
+        opened.length = 0;
+
+        const report = await run({ readers, consent: () => consent });
+
+        expect([report.outcome, calls.list, opened.filter(path => path.startsWith(codexHome)).length]).toEqual(['managed', 0, 0]);
+        expect(everything() === before).toBe(true);
+      });
+
+    it.each([
+      ['no decision file', () => undefined],
+      ['a damaged decision file', () => writeFileSync(storePath(p, AGENTS_PATH), '{', { mode: 0o600 })],
+    ])('reads nothing with %s', async (_name, arrange) => {
+      mine(1);
+      arrange();
+      const { calls, readers } = spied();
+
+      const report = await run({ readers });
+
+      expect([report.outcome, calls.list, existsSync(storePath(p, AGENTS_CACHE_PATH))]).toEqual(['no-decision', 0, false]);
+    });
+
+    it.each([
+      ['off', () => writeFileSync(storePath(p, AGENTS_PATH), JSON.stringify({
+        v: 1, agents: { codex: { since: SINCE, scope: 'all' } }, off: ['codex'],
+      }), { mode: 0o600 }), TABLE],
+      ['not named by the file', () => init(activeIn('gemini-cli')), TABLE],
+      ['not active', () => init(), AGENT_TABLE],
+    ])('does not read an agent that is %s', async (_name, arrange, table) => {
+      mine(1);
+      arrange();
+      const { calls, readers } = spied();
+
+      const report = await run({ readers, table });
+
+      expect([report.outcome, calls.list, stored(1)]).toEqual(['no-agent', 0, [false]]);
+    });
+
+    it('never reads Claude Code', async () => {
+      init();
+      const { calls, readers } = spied(invented('claude-code', [{ id: thread(1), start: AFTER }]));
+
+      await run({ readers });
+
+      expect(calls.list).toBe(0);
+    });
+
+    it('uses the real table and readers by default', async () => {
+      mine(1);
+      init();
+
+      const report = unwrap(await scanAgents(p, { env: env(), runner: () => linearRunner }));
+
+      expect([report.outcome, stored(1)]).toEqual(['no-agent', [false]]);
+    });
+
+    const both = activeIn('codex', 'gemini-cli');
+    it.each([
+      ['a home variable that is not absolute', { CODEX_HOME: 'codex' }, both],
+      ['a place that the table does not have', {},
+        both.map(row => (row.key === 'codex' ? { ...row, variables: [{ name: 'CODEX_HOME', below: null }] } : row))],
+    ])('does not read an agent with %s, and reads the others', async (_name, over, table) => {
+      mine(1);
+      init(both);
+      const gemini = invented('gemini-cli', [{ id: 'g1', start: AFTER }]);
+
+      const report = await run({ env: { ...env(), ...over }, table, readers: [codex, gemini] });
+
+      expect(Object.keys(report.agents)).toEqual(['gemini-cli']);
+      expect(stored(1)).toEqual([false]);
+      expect(report.added).toBeGreaterThan(0);
+    });
+
+    it('asks the caller for the runner, and stops when the consent is not current', async () => {
+      mine(1);
+      init();
+      let asked = 0;
+
+      expect(await scanned({ consent: () => false })).toEqual({ ok: false, error: expect.objectContaining({ code: 'NOT_ACTIVE' }) });
+      expect([stored(1), existsSync(storePath(p, AGENTS_CACHE_PATH))]).toEqual([[false], false]);
+      await run({ runner: () => { asked += 1; return linearRunner; }, consent: () => true });
+
+      expect([asked, stored(1)]).toEqual([1, [true]]);
+    });
+  });
+
+  describe('the project of a session', () => {
+    let second: string;
+    beforeEach(() => {
+      second = join(outside, 'zebraquartz-second');
+      mkdirSync(second);
+      initGitRepo(second);
+    });
+
+    it('keeps nothing of a session of another project but a keyed digest', async () => {
+      mine(1);
+      const otherStart = '2026-12-27T03:14:15.926Z';
+      rollout(thread(2), { cwd: second, at: otherStart, prompts: ['Invented marmalade request.'] });
+      init();
+      const { calls, readers } = spied();
+
+      const report = await run({ readers });
+
+      expect([stored(1, 2), calls.source]).toEqual([[true, false], [thread(1)]]);
+      const seen = `${everything()}\n${log()}\n${JSON.stringify(report)}`;
+      for (const part of ['zebraquartz', second, thread(2), idOf(thread(2)), otherStart, 'marmalade', outside]) {
+        expect([part, seen.includes(part)]).toEqual([part, false]);
+      }
+      expect(entries().filter(entry => entry.kind === 'other')).toEqual([{ kind: 'other' }]);
+    });
+
+    it.each([['a fork', { fork: thread(2) }], ['a subagent', { parent: thread(2) }]])(
+      'names no session of another project as the origin of %s', async (_name, origin) => {
+        mine(1, origin);
+        rollout(thread(2), { cwd: second, at: AFTER });
+        init();
+
+        await run();
+
+        expect(stored(1)).toEqual([true]);
+        const seen = everything();
+        expect([seen.includes(thread(2)), seen.includes(idOf(thread(2)))]).toEqual([false, false]);
+      });
+
+    it('takes the first folder of a session, also when it moves later', async () => {
+      const moved = (path: string, cwd: string): void => appendFileSync(path, line(AFTER, 'turn_context', { cwd }));
+      moved(mine(1), second);
+      moved(rollout(thread(2), { cwd: second, at: AFTER }), p.root);
+      init();
+
+      await run();
+
+      expect(stored(1, 2)).toEqual([true, false]);
+    });
+
+    it('leaves a session with no answer of Git open, and stops after 20 tries', async () => {
+      const slow = join(outside, 'slow');
+      mkdirSync(slow);
+      rollout(thread(1), { cwd: slow, at: AFTER });
+      init();
+      const { calls, readers } = spied();
+      const results: ScanReport[] = [];
+
+      for (let pass = 0; pass < MAX_GIT_TRIES + 3; pass += 1) {
+        results.push(await run({ readers, roots: new Map([[slow, err('GIT_FAILED')]]) }));
+      }
+
+      expect([calls.head.length, calls.source.length]).toEqual([MAX_GIT_TRIES, 0]);
+      expect([counts(results[0] as ScanReport)?.noAnswer, counts(results.at(-1) as ScanReport)?.noAnswer]).toEqual([1, 1]);
+    });
+
+    it('reads a session of a removed worktree of the project, and counts another missing folder', async () => {
+      const worktree = join(outside, 'worktree');
+      runGit(p.root, ['worktree', 'add', worktree, '-b', 'feature']);
+      mine(1);
+      init();
+      await run();
+      expect(cache().folders).toContain(worktree);
+      rmSync(worktree, { recursive: true });
+      runGit(p.root, ['worktree', 'prune']);
+      mine(2, { cwd: worktree });
+      mine(3, { cwd: join(worktree, 'below') });
+      mine(4, { cwd: join(outside, 'never-known') });
+      mine(5, { cwd: `${worktree}-next` });
+
+      const report = await run();
+
+      expect(stored(2, 3, 4, 5)).toEqual([true, true, false, false]);
+      expect(counts(report)?.folderGone).toBe(2);
+      expect(cache().folders).toEqual([p.root, worktree]);
+    });
+
+    it('reads a session of a missing folder below the project root', async () => {
+      mine(1, { cwd: join(p.root, 'removed', 'deeper') });
+      init();
+
+      await run();
+
+      expect(stored(1)).toEqual([true]);
+    });
+
+    it('counts a missing folder in another project inside the project as another project', async () => {
+      const nested = join(p.root, 'nested');
+      mkdirSync(nested);
+      initGitRepo(nested);
+      mine(1, { cwd: join(nested, 'removed') });
+      init();
+
+      await run();
+
+      expect([stored(1), entries().map(entry => entry.kind)]).toEqual([[false], ['other']]);
+    });
+
+    it('tries a session with a gone folder again when the list grew, or one time a day', async () => {
+      const worktree = join(outside, 'later-worktree');
+      mine(1, { cwd: worktree });
+      init();
+      const { calls, readers } = spied();
+      await run({ readers });
+      await run({ readers });
+      expect(calls.head.length).toBe(1);
+      clock += 24 * 60 * 60 * 1_000;
+      await run({ readers });
+      expect(calls.head.length).toBe(2);
+
+      runGit(p.root, ['worktree', 'add', worktree, '-b', 'feature']);
+      rmSync(worktree, { recursive: true });
+      await run({ readers });
+
+      expect([calls.head.length, stored(1)]).toEqual([3, [true]]);
+    });
+
+    it('keeps at most the limit of work folders, and says so', async () => {
+      mine(1);
+      init();
+      const many = Array.from({ length: MAX_CACHE_FOLDERS + 1 }, (_value, at) => `/invented/${at}`);
+
+      const report = await run({ worktrees: () => ok(many) });
+
+      expect([cache().folders.length, report.limits.includes('folders')]).toEqual([MAX_CACHE_FOLDERS, true]);
+    });
+
+    it('reads a file inside the project only if Git says that it is not tracked', async () => {
+      codexHome = join(p.root, 'agent-home');
+      const tracked = mine(1);
+      mine(2);
+      runGit(p.root, ['add', '--', tracked]);
+      init();
+      const { calls, readers } = spied();
+
+      await run({ readers });
+
+      expect([stored(1, 2), calls.head]).toEqual([[false, true], [thread(2)]]);
+    });
+
+    it('reads no file inside a project where Git gives no answer', async () => {
+      const root = p.root;
+      p = unwrap(checkActiveProject(initializedRoot()));
+      unwrap(repairAtStart(p));
+      codexHome = join(p.root, 'agent-home');
+      mine(1);
+      init();
+
+      await run();
+
+      expect(stored(1)).toEqual([false]);
+      rmSync(root, { recursive: true });
+    });
+  });
+
+  describe('who joins', () => {
+    it('stores a new session after an update, lets an older one wait, and init adds it', async () => {
+      mine(1, { at: AFTER });
+      mine(2, { at: BEFORE });
+      firstWorker();
+
+      const first = await run();
+      expect([stored(1, 2), counts(first)?.waiting, counts(first)?.stored]).toEqual([[true, false], 1, 1]);
+      init();
+      const second = await run();
+
+      expect([stored(1, 2), counts(second)?.waiting, counts(second)?.stored]).toEqual([[true, true], 0, 2]);
+    });
+
+    it('lets a fork of today wait for init with a parent of last month or an unknown one', async () => {
+      mine(1, { at: '2026-11-20T09:00:00.000Z' });
+      mine(2, { fork: thread(1) });
+      mine(3, { fork: thread(99) });
+      mine(4, { parent: thread(1) });
+      mine(5, { at: AFTER });
+      mine(6, { parent: thread(5) });
+      firstWorker();
+
+      const report = await run();
+
+      expect([stored(2, 3, 4, 5, 6), counts(report)?.waiting]).toEqual([[false, false, false, true, true], 4]);
+      init();
+      await run();
+      expect(stored(1, 2, 3, 4)).toEqual([true, true, true, true]);
+    });
+
+    it('takes the start of a parent from the store when its file is gone', async () => {
+      const parent = mine(1);
+      firstWorker();
+      await run();
+      rmSync(parent);
+      mine(2, { fork: thread(1) });
+
+      await run();
+
+      expect(stored(2)).toEqual([true]);
+    });
+
+    it('decides about a waiting session again only when the entry of its agent changed', async () => {
+      const path = mine(1, { at: BEFORE });
+      firstWorker();
+      const { calls, readers } = spied();
+      await run({ readers });
+      appendFileSync(path, line(BEFORE, 'event_msg', { type: 'user_message', message: 'Invented next request.' }));
+      await run({ readers });
+      expect(calls.head.length).toBe(1);
+
+      init();
+      await run({ readers });
+
+      expect([calls.head.length, stored(1)]).toEqual([2, [true]]);
+    });
+  });
+
+  describe('order and notes', () => {
+    it('takes Gemini CLI first, then the newest sessions, and each parent before its subagents', async () => {
+      const table = activeIn('codex', 'gemini-cli', 'opencode');
+      init(table);
+      const events: string[] = [];
+      const sessions = (prefix: string, days: readonly number[]): Invented[] =>
+        days.map(n => ({ id: `${prefix}${n}`, start: day(n) }));
+      const gemini = sessions('g', [1, 4, 7, 10, 13, 16, 19]);
+      const other = sessions('o', [2, 5, 8, 11, 14, 17, 20]);
+      // A subagent that is newer than its parent, and one below it.
+      other.push({ id: 'o21', start: day(21), parent: 'o2' }, { id: 'o22', start: day(22), parent: 'o21' });
+      const third = [3, 6, 9, 12].map(n => ({ id: thread(n), start: day(n) }));
+
+      await run({
+        table, readers: [invented('codex', third, events), invented('opencode', other, events), invented('gemini-cli', gemini, events)],
+        limits: { files: 100 },
+      });
+
+      expect(events.filter(event => event.startsWith('make ')).map(event => event.slice(5))).toEqual([
+        'g19', 'g16', 'g13', 'g10', 'g7', 'g4', 'g1',
+        'o2', 'o21', 'o22', 'o20', 'o17', 'o14', thread(12), 'o11', thread(9), 'o8', thread(6), 'o5', thread(3),
+      ]);
+      // One source is made and read before the next one.
+      expect(events.every((event, at) => at % 2 === 0
+        ? event.startsWith('make ') : event === `read ${(events[at - 1] as string).slice(5)}`)).toBe(true);
+    });
+
+    it('ends with a circle of parents', async () => {
+      init(activeIn('codex'));
+      const reader = invented('codex', [
+        { id: thread(1), start: day(1), parent: thread(2) }, { id: thread(2), start: day(2), parent: thread(1) },
+      ]);
+
+      await run({ readers: [reader] });
+
+      expect(stored(1, 2)).toEqual([true, true]);
+    });
+
+    it('gives notes to the new sessions and to the ten newest older ones, over many rounds and with no cache', async () => {
+      const older = Array.from({ length: 12 }, (_value, at) => at + 1);
+      for (const n of older) mine(n, { at: day(n) });
+      mine(21, { at: day(21) });
+      mine(22, { at: day(22) });
+      init();
+
+      await run({ limits: { files: 5 } });
+      rmSync(storePath(p, AGENTS_CACHE_PATH));
+      let more = true;
+      for (let round = 0; round < 10 && more; round += 1) more = (await run({ limits: { files: 5 } })).more;
+
+      expect(more).toBe(false);
+      expect([21, 22, ...older].map(notesOf)).toEqual(['yes', 'yes', 'skip', 'skip', ...Array<string>(10).fill('yes')]);
+    });
+  });
+
+  describe('rounds', () => {
+    it('goes on where the last round stopped, and changes the stamp only at the end of a pass', async () => {
+      for (const n of [1, 2, 3, 4, 5]) mine(n, { at: day(20 + n) });
+      init();
+      const { calls, readers } = spied();
+
+      const first = await run({ readers, limits: { files: 2 } });
+      expect([first.more, first.stamp, cache().stamp]).toEqual([true, null, null]);
+      const second = await run({ readers, limits: { files: 2 } });
+      const third = await run({ readers, limits: { files: 2 } });
+
+      expect([second.more, third.more, first.limits]).toEqual([true, false, ['round']]);
+      expect(third.stamp).toBe(new Date(clock).toISOString());
+      expect(cache().stamp).toBe(third.stamp);
+      expect(calls.source).toEqual([5, 4, 3, 2, 1].map(thread));
+    });
+
+    it('stops at the limit of plain bytes, and takes at least one session', async () => {
+      for (const n of [1, 2, 3]) mine(n);
+      init();
+
+      const report = await run({ limits: { bytes: 1 } });
+
+      expect([report.more, stored(1, 2, 3).filter(Boolean).length]).toEqual([true, 1]);
+    });
+
+    it('counts the plain bytes of a compressed file', async () => {
+      for (const n of [1, 2, 3]) mine(n, { zst: true, prompts: ['Invented line. '.repeat(2_000)] });
+      init();
+
+      const report = await run({ limits: { bytes: 20_000 } });
+
+      expect([report.more, stored(1, 2, 3).filter(Boolean).length]).toEqual([true, 1]);
+    });
+
+    it('stores nothing while the sessions are not all checked, and says so', async () => {
+      for (const n of [1, 2, 3]) mine(n);
+      init();
+
+      const first = await run({ limits: { checks: 2 } });
+      expect([first.more, first.limits, first.added]).toEqual([true, ['checks'], 0]);
+      const second = await run({ limits: { checks: 2 } });
+
+      expect([second.more, stored(1, 2, 3)]).toEqual([false, [true, true, true]]);
+    });
+
+    it('says that the listing stopped at a limit', async () => {
+      mine(1);
+      mine(2);
+      init();
+
+      const report = await run({ limits: { list: { ...LIST_LIMITS, files: 1 } } });
+
+      expect(report.limits).toEqual(['listing']);
+    });
+  });
+
+  describe('a second scan', () => {
+    it('opens no session file and writes nothing but the stamp', async () => {
+      mine(1);
+      mine(2, { zst: true });
+      mine(3, { at: BEFORE });
+      rollout(thread(4), { cwd: outside, at: AFTER });
+      firstWorker();
+      const first = await run();
+      // The time of each file but the lock and the cache.
+      const written = (): Record<string, number> => Object.fromEntries(Object.entries(snapshot(join(p.root, NAMES.dataDir)))
+        .filter(([name, value]) => value.startsWith('file ') && !name.endsWith(NAMES.lock) && !name.endsWith(NAMES.agentsCache))
+        .map(([name]) => [name, statSync(join(p.root, NAMES.dataDir, name)).mtimeMs]));
+      const [times, bytes, cached] = [written(), snapshot(join(p.root, NAMES.dataDir)), cache()];
+      opened.length = 0;
+
+      const second = await run();
+
+      expect(opened.filter(path => path.startsWith(codexHome))).toEqual([]);
+      expect(written()).toEqual(times);
+      const after = snapshot(join(p.root, NAMES.dataDir));
+      const cacheName = join(NAMES.archiveDir, NAMES.agentsCache);
+      expect(Object.keys(after)).toEqual(Object.keys(bytes));
+      expect(Object.keys(after).filter(name => after[name] !== bytes[name])).toEqual([cacheName]);
+      expect(cache()).toEqual({ ...cached, stamp: second.stamp });
+      expect([first.stamp === second.stamp, second.added, second.more]).toEqual([false, 0, false]);
+    });
+
+    it('reads a session again only when a file of it changed, came or went', async () => {
+      const path = mine(1);
+      mine(2, { zst: true });
+      init();
+      const { calls, readers } = spied();
+      const sources = async (): Promise<number> => {
+        calls.source.length = 0;
+        await run({ readers });
+        return calls.source.length;
+      };
+      expect([await sources(), await sources()]).toEqual([2, 0]);
+
+      appendFileSync(path, line(AFTER, 'event_msg', { type: 'user_message', message: 'Invented next request.' }));
+      expect([await sources(), calls.source]).toEqual([1, [thread(1)]]);
+      const revert = mine(1, { revert: thread(9) });
+      expect(await sources()).toBe(1);
+      rmSync(revert);
+
+      expect([await sources(), await sources()]).toEqual([1, 0]);
+    });
+
+    it('stores no row two times when the cache was deleted', async () => {
+      for (const n of [1, 2, 3]) mine(n, { at: day(20 + n) });
+      init();
+      const first = await run({ limits: { files: 2 } });
+      rmSync(storePath(p, AGENTS_CACHE_PATH));
+
+      const second = await run();
+
+      expect([first.added > 0, second.added, stored(1, 2, 3)]).toEqual([true, first.added / 2, [true, true, true]]);
+    });
+  });
+
+  describe('sessions that are not done', () => {
+    const forgotten = async (...messages: readonly string[]): Promise<void> => {
+      const spec = { agent: 'pi', nativeId: 'original', rows: messages.map(message => said(message)) };
+      const original = await agentSession(p, spec);
+      unwrap(forgetSessions(p, [original.sessionId]));
+    };
+
+    it('holds back a copy of a forgotten session until it is let in', async () => {
+      await forgotten(...LONG);
+      const path = mine(1, { prompts: LONG });
+      init();
+      const { calls, readers } = spied();
+
+      const first = await run({ readers });
+      expect([stored(1), counts(first)?.held, counts(first)?.stored]).toEqual([[false], 1, 0]);
+      expect(JSON.parse(readFileSync(storePath(p, AGENTS_CACHE_PATH), 'utf8'))).toEqual(
+        expect.objectContaining({ held: [idOf(thread(1))] }));
+      appendFileSync(path, line(AFTER, 'event_msg', { type: 'user_message', message: 'Invented next request.' }));
+      await run({ readers });
+      expect(calls.source.length).toBe(1);
+
+      unwrap(appendHeld(p, [{ v: 1, let_in: idOf(thread(1)) }]));
+      const last = await run({ readers });
+
+      expect([calls.source.length, stored(1), counts(last)?.held]).toEqual([2, [true], 0]);
+    });
+
+    it.each([
+      ['two short messages', ['Do it.', 'Go on.'], ['Do it.', 'Go on.']],
+    ])('does not hold back a copy with %s', async (_name, original, copy) => {
+      await forgotten(...original);
+      mine(1, { prompts: copy });
+      init();
+
+      await run();
+
+      expect(stored(1)).toEqual([true]);
+    });
+
+    it('does not hold back a session that has stored events', async () => {
+      const path = mine(1, { prompts: LONG });
+      init();
+      await run();
+      await forgotten(...LONG);
+      appendFileSync(path, line(AFTER, 'event_msg', { type: 'user_message', message: 'Invented next request.' }));
+
+      const report = await run();
+
+      expect([report.added, counts(report)?.held]).toEqual([1, 0]);
+    });
+
+    it('lets no new session in with a damaged held list, and reads it when the list is whole', async () => {
+      const list = storePath(p, HELD_PATH);
+      writeFileSync(list, 'damaged\n', { mode: 0o600 });
+      mine(1);
+      init();
+
+      await run();
+      expect([stored(1), entries().map(entry => entry.kind === 'ours' && entry.state)]).toEqual([[false], ['next-wake']]);
+      rmSync(list);
+      await run();
+
+      expect(stored(1)).toEqual([true]);
+    });
+
+    it('does not read a subagent of a held session', async () => {
+      await forgotten(...LONG);
+      mine(1, { prompts: LONG });
+      mine(2, { parent: thread(1) });
+      init();
+      const { calls, readers } = spied();
+
+      const report = await run({ readers });
+
+      expect([stored(1, 2), calls.source, counts(report)?.held]).toEqual([[false, false], [thread(1)], 2]);
+    });
+
+    it('does not store a new subagent of a forgotten session', async () => {
+      mine(1);
+      init();
+      await run();
+      unwrap(forgetSessions(p, [idOf(thread(1))]));
+      mine(2, { parent: thread(1) });
+
+      const report = await run();
+
+      expect([stored(1, 2), report.added, counts(report)?.stored]).toEqual([[false, false], 0, 0]);
+    });
+
+    it('does not read a forgotten session again', async () => {
+      const path = mine(1);
+      init();
+      await run();
+      unwrap(forgetSessions(p, [idOf(thread(1))]));
+      appendFileSync(path, line(AFTER, 'event_msg', { type: 'user_message', message: 'Invented next request.' }));
+      const { calls, readers } = spied();
+
+      await run({ readers });
+
+      expect([calls.source.length, stored(1)]).toEqual([0, [false]]);
+    });
+
+    it('takes an old session with a limit of days, as the backfill does', async () => {
+      writeFileSync(join(p.root, NAMES.dataDir, NAMES.archiveDir, NAMES.config), '{"retention_days":1}', { mode: 0o600 });
+      mine(1, { at: '2025-01-01T09:00:00.000Z' });
+      init();
+
+      await run();
+
+      expect(stored(1)).toEqual([true]);
+    });
+
+    it('reads a session that changed at each read in the next pass', async () => {
+      init();
+      const reader = invented('codex', [{ id: thread(1), start: AFTER }]);
+      let reads = 0;
+      const changing: AgentReader = {
+        ...reader,
+        source: (session, key) => {
+          reads += 1;
+          const made = unwrap(reader.source(session, key));
+          return ok({ ...made, open: () => ok({ fromStart: true, next: () => err('CONCURRENT_CHANGE') }) });
+        },
+      };
+
+      await run({ readers: [changing] });
+      await run({ readers: [changing] });
+
+      expect([reads, entries().map(entry => entry.kind === 'ours' && entry.state)]).toEqual([2, ['next-wake']]);
+    });
+
+    it('keeps the count of a session with too many events, and reads it again only after a change', async () => {
+      const path = mine(1, { prompts: ['Invented one.', 'Invented two.', 'Invented three.'] });
+      init();
+      const { calls, readers } = spied();
+
+      const first = await run({ readers, maxKeys: 2 });
+      const second = await run({ readers, maxKeys: 2 });
+      expect([counts(first)?.overLimit, counts(second)?.overLimit, counts(second)?.stored, calls.source.length]).toEqual([1, 1, 0, 1]);
+      appendFileSync(path, line(AFTER, 'event_msg', { type: 'user_message', message: 'Invented next request.' }));
+      await run({ readers, maxKeys: 2 });
+
+      expect(calls.source.length).toBe(2);
+    });
+  });
+
+  describe('a bad or large file', () => {
+    /** A compressed file of more bytes than the limit, with no bytes on the disk. */
+    const tooLarge = (path: string): void => truncateSync(path, MAX_PLAIN_BYTES + 1);
+
+    it('keeps the name of a large file of a session of this project', async () => {
+      mine(1);
+      tooLarge(mine(1, { revert: thread(9), zst: true }));
+      init();
+      const { calls, readers } = spied();
+
+      const first = await run({ readers });
+      const second = await run({ readers });
+
+      const name = fileName(thread(1), { revert: thread(9), zst: true });
+      expect([counts(first)?.tooLarge, counts(second)?.tooLarge]).toEqual([
+        { count: 1, names: [name] }, { count: 1, names: [name] },
+      ]);
+      expect([calls.source.length, stored(1)]).toEqual([1, [false]]);
+    });
+
+    it('keeps the name when the first file of a waiting session got too large', async () => {
+      const path = mine(1, { at: BEFORE, zst: true });
+      firstWorker();
+      await run();
+      tooLarge(path);
+      init();
+
+      const report = await run();
+
+      expect(counts(report)?.tooLarge).toEqual({ count: 1, names: [fileName(thread(1), { zst: true })] });
+    });
+
+    it('keeps only a digest and a count of a large file of an unknown project', async () => {
+      tooLarge(mine(1, { zst: true }));
+      init();
+
+      const report = await run();
+
+      expect(counts(report)?.tooLarge).toEqual({ count: 1, names: [] });
+      const seen = `${everything()}\n${log()}\n${JSON.stringify(report)}`;
+      expect([seen.includes(thread(1)), seen.includes('rollout-'), log().includes('INPUT_TOO_LARGE')]).toEqual([false, false, true]);
+    });
+
+    it('logs the code of a bad session with no text, and reads the next one', async () => {
+      const bad = join(codexHome, 'sessions', fileName(thread(1), {}));
+      mkdirSync(dirname(bad), { recursive: true });
+      writeFileSync(bad, 'invented marmalade, not a row\n');
+      const linked = mine(2);
+      linkSync(linked, join(outside, 'second-name'));
+      mine(3, { at: BEFORE });
+      init();
+
+      await run();
+      const length = log().length;
+      await run();
+
+      expect(stored(2, 3)).toEqual([false, true]);
+      expect([log().includes('BAD_INPUT'), log().includes('UNTRUSTED_FILE')]).toEqual([true, true]);
+      expect([log().includes('marmalade'), log().includes(thread(1)), log().includes(codexHome)]).toEqual([false, false, false]);
+      expect(log().length).toBe(length);
+    });
+
+    it('stops the round at a fatal code of the store', async () => {
+      mine(1);
+      const sessions = join(p.root, NAMES.dataDir, NAMES.archiveDir, NAMES.sessionsDir);
+      mkdirSync(sessions, { recursive: true, mode: 0o700 });
+      symlinkSync(outside, join(sessions, '2026'));
+      init();
+
+      expect(await scanned()).toEqual({ ok: false, error: expect.objectContaining({ code: 'UNTRUSTED_FILE' }) });
+    });
   });
 });
 

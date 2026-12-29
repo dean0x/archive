@@ -1,5 +1,5 @@
-import { realpathSync } from 'node:fs';
-import { isAbsolute, join, normalize } from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { NAMES, err, ok, parseJson } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { readSourceHead } from '../fsx.js';
@@ -88,8 +88,54 @@ export type SourceOwner = 'this-project' | 'other' | 'unknown';
 export function sourceOwner(p: ProjectRef, path: string, cache: RootCache = new Map()): Result<SourceOwner> {
   const cwd = sourceCwd(path);
   if (!cwd.ok) return cwd;
-  if (cwd.value === undefined) return ok('unknown');
-  const known = cache.get(cwd.value) ?? rootOf(cwd.value);
-  cache.set(cwd.value, known);
+  return cwd.value === undefined ? ok('unknown') : folderOwner(p, cwd.value, cache);
+}
+
+function folderOwner(p: ProjectRef, cwd: string, cache: RootCache): Result<'this-project' | 'other'> {
+  const known = cache.get(cwd) ?? rootOf(cwd);
+  cache.set(cwd, known);
   return known.ok ? ok(known.value === p.root ? 'this-project' : 'other') : known;
+}
+
+/** `gone` is a folder that is not there and that is no work folder of the project. */
+export type SessionFolderOwner = 'this-project' | 'other' | 'gone';
+
+const MAX_ANCESTORS = 256;
+
+const isWithin = (path: string, folder: string): boolean => path === folder || path.startsWith(`${folder}${sep}`);
+
+/** The nearest folder of a path that is there, by its real path, and the rest of the path below it. */
+function nearestFolder(path: string): { readonly real: string; readonly rest: string } | undefined {
+  let at = path;
+  for (let depth = 0; depth < MAX_ANCESTORS; depth += 1) {
+    try {
+      const real = realpathSync(at);
+      if (statSync(real).isDirectory()) return { real, rest: relative(at, path) };
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return undefined;
+    }
+    if (at === dirname(at)) return undefined;
+    at = dirname(at);
+  }
+  return undefined;
+}
+
+/**
+ * The owner of the first folder of a session of another agent. A missing folder that is a work folder of the project,
+ * or is below one, belongs to the project, unless it was inside a work folder in another project that is still there.
+ * `folders` are the work folders that Git named. No answer of Git is `GIT_FAILED`.
+ */
+export function sessionFolderOwner(
+  p: ProjectRef, cwd: string, folders: readonly string[], cache: RootCache,
+): Result<SessionFolderOwner> {
+  if (!isAbsolute(cwd) || normalize(cwd) !== cwd || CONTROL.test(cwd)) return ok('other');
+  const found = nearestFolder(cwd);
+  if (found === undefined) return ok('gone');
+  const { real, rest } = found;
+  if (rest === '') return folderOwner(p, real, cache);
+  const path = join(real, rest);
+  const within = folders.filter(folder => isWithin(path, folder));
+  if (within.length === 0) return ok('gone');
+  return within.some(folder => isWithin(real, folder)) ? folderOwner(p, real, cache) : ok('this-project');
 }
