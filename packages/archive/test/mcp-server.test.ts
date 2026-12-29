@@ -1,19 +1,28 @@
-import { rmSync, writeFileSync } from 'node:fs';
+import { cpSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { pathToFileURL } from 'node:url';
 import { ERROR_MESSAGES, NAMES, err, ok } from '@internal/contract';
 import type { ErrorCode, ProjectRef } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
+import {
+  activeTable, initialized, listTools, manualTimers, newHome, rootsChanged, rootsClient, rootsReply, rootsRequest, servedProject,
+} from '../../../tests/helpers/agent-server.js';
+import type { ServedProject } from '../../../tests/helpers/agent-server.js';
 import { OTHER_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
-import { MARKER, call, chunked, collect, converse, initialize, line, toolResult, until } from '../../../tests/helpers/mcp-wire.js';
+import { MARKER, call, chunked, collect, converse, initialize, line, ping, toolResult, until } from '../../../tests/helpers/mcp-wire.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { AGENT_TABLE } from '../src/agents/table.js';
+import { listProject, unlistProject } from '../src/install/machine-file.js';
+import { writeProjectMode } from '../src/install/project-mode.js';
+import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
 import { search, show } from '../src/recall/engine.js';
 import { RESULT_CHARS } from '../src/recall/render.js';
 import { INSTRUCTIONS, TOOLS } from '../src/mcp/instructions.js';
-import { runMcpServer } from '../src/lookup.js';
+import { runAgentMcpServer, runMcpServer } from '../src/lookup.js';
 import { SUPPORTED_PROTOCOL_VERSIONS } from '../src/mcp/server.js';
 
 const roots: string[] = [];
@@ -153,4 +162,233 @@ it('does not start for a project that is not active, and writes nothing', async 
   const result = await runMcpServer(p, { input: chunked([line(initialize(SUPPORTED_PROTOCOL_VERSIONS[0]))]), output });
   expect(result).toEqual(err('NOT_ACTIVE'));
   expect(replies()).toEqual([]);
+});
+
+// The server for another agent: `mcp --agent <key>`.
+
+/** A project with a little history that the server for another agent serves. */
+function servedHistory(): ServedProject {
+  const { root } = captured();
+  const served = servedProject(root);
+  roots.push(served.home);
+  return served;
+}
+
+type Options = Parameters<typeof runAgentMcpServer>[2];
+
+const agentOptions = ({ root, home }: ServedProject, over: Partial<Options> = {}): Options => ({
+  cwd: () => root, env: { HOME: home, PATH: process.env['PATH'] }, table: activeTable(), ...over,
+});
+
+/** The replies of one session with the server for Codex, the reply to the handshake first. */
+const agentReplies = (served: ServedProject, requests: readonly unknown[], over: Partial<Options> = {}, first: unknown = hello) =>
+  converse(streams => runAgentMcpServer('codex', streams, agentOptions(served, over)), [line(first), ...requests.map(line)]);
+
+const hello = initialize(SUPPORTED_PROTOCOL_VERSIONS[0]);
+const withRoots = rootsClient(SUPPORTED_PROTOCOL_VERSIONS[0]);
+const search2 = call(2, 'search', { query: 'migration step', limit: 1 });
+const invalidParams = (id: number) => ({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid params' } });
+const noTools = (id: number) => ({ jsonrpc: '2.0', id, result: { tools: [] } });
+const allTools = (id: number) => ({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+const found = (served: ServedProject) => unwrap(search(served.p, { query: 'migration step', limit: 1 }));
+const offInProject = ({ root }: ServedProject, ...off: string[]) =>
+  writeFileSync(join(root, NAMES.dataDir, NAMES.archiveDir, 'agents.json'), JSON.stringify({ v: 1, agents: {}, off }), { mode: 0o600 });
+const makeManaged = ({ p }: ServedProject) => unwrap(withLock(p, 0, 2_000, () => writeProjectMode(p, true)));
+
+it.each(['no-such-agent', '__proto__', ''])('refuses the agent key %j that the table does not know', async agent => {
+  const served = servedHistory();
+  const output = new PassThrough();
+  const written = collect(output);
+  const outcome = await runAgentMcpServer(agent, { input: chunked([line(ping(1))]), output }, agentOptions(served));
+  expect(outcome).toEqual(err('BAD_INPUT'));
+  expect(written()).toEqual([]);
+});
+
+it('serves the project of the process folder to an active agent', async () => {
+  const served = servedHistory();
+  const [first, listed, searched] = await agentReplies(served, [listTools(3), search2]);
+  expect(first).toMatchObject({ result: { capabilities: { tools: {} } } });
+  expect(listed).toEqual(allTools(3));
+  expect(toolResult(searched)).toEqual({ text: found(served), isError: false });
+});
+
+it.each([
+  ['an agent that is not active', (served: ServedProject) => agentOptions(served, { table: AGENT_TABLE })],
+  ['a project that is not on the machine list', (served: ServedProject) => {
+    const home = newHome();
+    roots.push(home);
+    return agentOptions(served, { env: { HOME: home } });
+  }],
+  ['a copy of the store at another path', (served: ServedProject) => {
+    const copy = `${served.root}-copy`;
+    roots.push(copy);
+    cpSync(served.root, copy, { recursive: true });
+    return agentOptions(served, { cwd: () => copy });
+  }],
+  ['a managed project', (served: ServedProject) => {
+    makeManaged(served);
+    return agentOptions(served);
+  }],
+  ['a project that names the agent as off', (served: ServedProject) => {
+    offInProject(served, 'codex');
+    return agentOptions(served);
+  }],
+  ['a damaged decision file', (served: ServedProject) => {
+    writeFileSync(join(served.root, NAMES.dataDir, NAMES.archiveDir, 'agents.json'), '{', { mode: 0o600 });
+    return agentOptions(served);
+  }],
+  ['a project that is the home folder', (served: ServedProject) => {
+    unwrap(listProject(served.p, served.root));
+    return agentOptions(served, { env: { HOME: served.root } });
+  }],
+  ['the root folder', (served: ServedProject) => agentOptions(served, { cwd: () => '/' })],
+  ['a folder that is no project', (served: ServedProject) => agentOptions(served, { cwd: () => served.home })],
+  ['a folder that is gone', (served: ServedProject) => agentOptions(served, { cwd: () => { throw new Error('gone'); } })],
+] as const)('is quiet for %s: no tools, no text, and nothing changes', async (_name, make) => {
+  const served = servedHistory();
+  const options = make(served);
+  const before = snapshot(served.root, [NAMES.gitDir]);
+  const replies = await converse(streams => runAgentMcpServer('codex', streams, options), [
+    line(withRoots), line(initialized), line(listTools(3)), line(search2), line(ping(4)),
+  ]);
+  expect(replies).toEqual([
+    { jsonrpc: '2.0', id: 1, result: { protocolVersion: SUPPORTED_PROTOCOL_VERSIONS[0], capabilities: {}, serverInfo: expect.any(Object) } },
+    noTools(3),
+    invalidParams(2),
+    { jsonrpc: '2.0', id: 4, result: {} },
+  ]);
+  expect(snapshot(served.root, [NAMES.gitDir])).toEqual(before);
+});
+
+it.each([
+  ['is taken off the machine list', (served: ServedProject) => unwrap(unlistProject({ root: served.root }, served.home))],
+  ['turns managed', makeManaged],
+  ['names the agent as off', (served: ServedProject) => offInProject(served, 'codex')],
+  ['stops being active', (served: ServedProject) => rmSync(join(served.root, NAMES.gitDir, NAMES.anchor))],
+] as const)('gives NOT_ACTIVE for a call after the project %s', async (_name, change) => {
+  const served = servedHistory();
+  const live = liveServer(served);
+  await live.say(hello);
+  change(served);
+  await live.say(search2);
+  await live.end();
+  expect(toolResult(live.replies()[1])).toEqual(refusal('NOT_ACTIVE'));
+});
+
+/** A server for Codex that a test talks to one message at a time. Each timer of the server waits for the test. */
+function liveServer(served: ServedProject, over: Partial<Options> = {}) {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const replies = collect(output);
+  const timers = manualTimers();
+  const done = runAgentMcpServer('codex', { input, output }, agentOptions(served, { after: timers.after, ...over }));
+  let pings = 0;
+  return {
+    timers,
+    replies: () => replies().filter(reply => !String((reply as { id?: unknown }).id).startsWith('ping-')),
+    /** Send the messages and wait until the server has read them all. */
+    async say(...messages: readonly unknown[]) {
+      const id = `ping-${pings += 1}`;
+      input.write([...messages, { jsonrpc: '2.0', id, method: 'ping' }].map(line).join(''));
+      await until(() => replies().some(reply => (reply as { id?: unknown }).id === id));
+    },
+    async end() {
+      input.end();
+      unwrap(await done);
+    },
+  };
+}
+
+it('asks for the roots after the handshake, and tool messages wait for the answer in their order', async () => {
+  const served = servedHistory();
+  const live = liveServer(served);
+  await live.say(withRoots);
+  await live.say(initialized);
+  await live.say(listTools(3), search2);
+  expect(live.replies()).toEqual([expect.objectContaining({ id: 1 }), rootsRequest(1)]);
+  await live.say(rootsReply(1, served.root));
+  await live.end();
+  const [, , listed, searched] = live.replies();
+  expect(listed).toEqual(allTools(3));
+  expect(toolResult(searched).text).toBe(found(served));
+});
+
+it.each([
+  ['an empty list', () => rootsReply(1)],
+  ['an error', () => ({ jsonrpc: '2.0', id: 'roots-1', error: { code: -32601, message: 'no roots' } })],
+  ['one root of this project among others', ({ root, home }: ServedProject) => rootsReply(1, home, join(root, NAMES.dataDir))],
+] as const)('serves a client that answers the roots request with %s', async (_name, answer) => {
+  const served = servedHistory();
+  const replies = await agentReplies(served, [initialized, listTools(3), answer(served)], {}, withRoots);
+  expect(replies.slice(1)).toEqual([rootsRequest(1), allTools(3)]);
+});
+
+const uriOf = (folder: string) => pathToFileURL(folder).href;
+const rootsAnswer = (result: unknown) => ({ jsonrpc: '2.0', id: 'roots-1', result });
+
+it.each([
+  ['only another folder', ({ home }: ServedProject) => rootsReply(1, home)],
+  ['another project', () => rootsReply(1, captured().root)],
+  ['an address that is no file', () => rootsAnswer({ roots: [{ uri: 'https://example.com/project' }] })],
+  ['roots that are no list', () => rootsAnswer({ roots: {} })],
+  ['a root with no address', ({ root }: ServedProject) => rootsAnswer({ roots: [{ uri: uriOf(root) }, { name: 'x' }] })],
+  ['101 roots', ({ root }: ServedProject) => rootsReply(1, ...Array.from({ length: 101 }, () => root))],
+  ['an address of more than 4,096 characters', ({ root }: ServedProject) =>
+    rootsAnswer({ roots: [{ uri: uriOf(root) }, { uri: `${uriOf(root)}/${'x'.repeat(4_096)}` }] })],
+  ['a result and an error', ({ root }: ServedProject) => ({ ...rootsReply(1, root), error: { code: 1, message: 'x' } })],
+] as const)('turns quiet for a client that answers the roots request with %s', async (_name, answer) => {
+  const served = servedHistory();
+  const replies = await agentReplies(served, [initialized, listTools(3), search2, answer(served), listTools(4)], {}, withRoots);
+  expect(replies.slice(1)).toEqual([rootsRequest(1), noTools(3), invalidParams(2), noTools(4)]);
+});
+
+it('serves after 5 seconds with no answer, and turns quiet for a late answer that names no root of the project', async () => {
+  const served = servedHistory();
+  const live = liveServer(served);
+  await live.say(withRoots, initialized, listTools(3));
+  expect(live.timers.armed(5_000)).toBe(1);
+  live.timers.fire(5_000);
+  await live.say(listTools(4));
+  await live.say(rootsReply(1, served.home), listTools(5));
+  await live.end();
+  expect(live.replies().slice(2)).toEqual([allTools(3), allTools(4), noTools(5)]);
+});
+
+it('asks again when the roots change, and tool messages wait again', async () => {
+  const served = servedHistory();
+  const live = liveServer(served);
+  await live.say(withRoots, initialized, rootsReply(1, served.root));
+  await live.say(rootsChanged, listTools(3));
+  expect(live.replies().slice(1)).toEqual([rootsRequest(1), rootsRequest(2)]);
+  await live.say(rootsReply(2, served.home));
+  await live.end();
+  expect(live.replies().slice(3)).toEqual([noTools(3)]);
+});
+
+it('asks for the roots when a tool message comes before the initialized notice', async () => {
+  const served = servedHistory();
+  const replies = await agentReplies(served, [listTools(3), initialized, rootsReply(1, served.root)], {}, withRoots);
+  expect(replies.slice(1)).toEqual([rootsRequest(1), allTools(3)]);
+});
+
+it('holds at most 64 tool messages and refuses the next one', async () => {
+  const served = servedHistory();
+  const many = Array.from({ length: 65 }, (_, i) => listTools(100 + i));
+  const replies = await agentReplies(served, [initialized, ...many, rootsReply(1, served.root)], {}, withRoots);
+  expect(replies).toHaveLength(2 + 65);
+  expect(replies[2]).toEqual({ jsonrpc: '2.0', id: 164, error: { code: -32600, message: 'Invalid Request' } });
+  expect(replies.slice(3)).toEqual(many.slice(0, 64).map(message => allTools(message.id)));
+});
+
+it('gives no data to tool messages that still wait at the end of the input', async () => {
+  const served = servedHistory();
+  const replies = await agentReplies(served, [initialized, listTools(3), search2], {}, withRoots);
+  expect(replies.slice(1)).toEqual([rootsRequest(1), noTools(3), invalidParams(2)]);
+});
+
+it('keeps server/discover unanswered', async () => {
+  const served = servedHistory();
+  const [reply] = await converse(streams => runAgentMcpServer('codex', streams, agentOptions(served)),
+    [line({ jsonrpc: '2.0', id: 9, method: 'server/discover' })]);
+  expect(reply).toEqual({ jsonrpc: '2.0', id: 9, error: { code: -32601, message: 'Method not found' } });
 });

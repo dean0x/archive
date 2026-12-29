@@ -1,4 +1,4 @@
-import { rmSync, writeFileSync } from 'node:fs';
+import { cpSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,12 @@ import { checkActiveProject } from '../../archive/src/project.js';
 import { search, show } from '../../archive/src/recall/engine.js';
 import { SUPPORTED_PROTOCOL_VERSIONS } from '../../archive/src/mcp/server.js';
 import { MAX_LINE_BYTES } from '../../archive/src/mcp/frames.js';
+import { writeProjectMode } from '../../archive/src/install/project-mode.js';
+import { withLock } from '../../archive/src/lock.js';
+import {
+  activeTable, initialized, listTools, rootsClient, rootsReply, rootsRequest, servedProject,
+} from '../../../tests/helpers/agent-server.js';
+import type { ServedProject } from '../../../tests/helpers/agent-server.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { runGit } from '../../../tests/helpers/git.js';
@@ -17,6 +23,7 @@ import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { runMcpCommand } from '../src/commands/mcp.js';
+import type { McpContext } from '../src/commands/mcp.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const roots: string[] = [];
@@ -127,3 +134,100 @@ it.each([
   expect(outcome).toEqual(refusal(code));
 });
 
+
+// `mcp --agent <key>`: the server for another agent.
+
+/** A project with a little history that the server for another agent serves. */
+function listed(): ServedProject {
+  const served = servedProject(captured().root);
+  roots.push(served.home);
+  return served;
+}
+
+/** Run the command for Codex in this process and give its outcome and its replies. */
+async function agentCommand(context: Partial<McpContext> & Pick<McpContext, 'env' | 'cwd'>, requests: readonly unknown[]) {
+  const output = new PassThrough();
+  const written = collect(output);
+  const outcome = await runMcpCommand(['--agent', 'codex'], {
+    input: chunked(requests.map(line)), output, table: activeTable(), ...context,
+  });
+  return { outcome, replies: written() };
+}
+
+const hello = initialize(SUPPORTED_PROTOCOL_VERSIONS[0]);
+const search2 = call(2, 'search', { query: 'migration staging' });
+const quietReplies = [
+  expect.objectContaining({ id: 1, result: { protocolVersion: SUPPORTED_PROTOCOL_VERSIONS[0], capabilities: {}, serverInfo: expect.any(Object) } }),
+  { jsonrpc: '2.0', id: 3, result: { tools: [] } },
+  { jsonrpc: '2.0', id: 2, error: { code: -32602, message: 'Invalid params' } },
+];
+const asking = [line(hello), line({ jsonrpc: '2.0', method: 'notifications/initialized' }), line(listTools(3)), line(search2)];
+const quietDone = { exitCode: 0, stdout: [], stderr: [] };
+
+it.each([
+  [['--agent']],
+  [['--agent', 'no-such-agent']],
+  [['--agent', 'codex', 'extra']],
+  [['--agent=codex']],
+  [['codex', '--agent']],
+] as const)('refuses the arguments %j', async args => {
+  const served = listed();
+  const output = new PassThrough();
+  const outcome = await runMcpCommand(args, {
+    env: { HOME: served.home }, cwd: () => served.root, table: activeTable(), input: chunked([]), output,
+  });
+  expect(outcome).toEqual(refusal('BAD_INPUT'));
+});
+
+it('serves the project of the process folder to another agent, whatever CLAUDE_PROJECT_DIR names', async () => {
+  const served = listed();
+  const elsewhere = emptyRoot(false);
+  roots.push(elsewhere);
+  const env = { HOME: served.home, PATH: process.env['PATH'], [NAMES.claudeProjectDirEnv]: elsewhere };
+  const { outcome, replies } = await agentCommand({ env, cwd: () => served.root }, [hello, search2]);
+  expect(outcome).toEqual(quietDone);
+  expect(toolResult(replies[1]).text).toBe(unwrap(search(served.p, { query: 'migration staging' })));
+
+  const other = await agentCommand(
+    { env: { ...env, [NAMES.claudeProjectDirEnv]: served.root }, cwd: () => elsewhere }, [hello, listTools(3), search2],
+  );
+  expect(other).toEqual({ outcome: quietDone, replies: quietReplies });
+});
+
+it('gives no tools and no text to a client whose roots name another folder', async () => {
+  const served = listed();
+  const { replies } = await agentCommand({ env: { HOME: served.home }, cwd: () => served.root }, [
+    rootsClient(SUPPORTED_PROTOCOL_VERSIONS[0]), initialized, listTools(3), search2, rootsReply(1, served.home),
+  ]);
+  expect(replies.slice(1)).toEqual([rootsRequest(1), ...quietReplies.slice(1)]);
+});
+
+it('gives a managed project nothing for another agent, also when it is on the machine list', async () => {
+  const served = listed();
+  unwrap(withLock(served.p, 0, 2_000, () => writeProjectMode(served.p, true)));
+  const before = snapshot(served.root, [NAMES.gitDir]);
+  const { outcome, replies } = await agentCommand({ env: { HOME: served.home }, cwd: () => served.root }, [hello, listTools(3), search2]);
+  expect({ outcome, replies }).toEqual({ outcome: quietDone, replies: quietReplies });
+  expect(snapshot(served.root, [NAMES.gitDir])).toEqual(before);
+});
+
+it.each([
+  ['a folder that is not on the machine list', (served: ServedProject) => served.root],
+  ['a copy of the store at another path', (served: ServedProject) => {
+    const copy = `${served.root}-copy`;
+    roots.push(copy);
+    cpSync(served.root, copy, { recursive: true });
+    return copy;
+  }],
+] as const)('the built bin is quiet in %s: exit 0, nothing on stderr, nothing changes', (_name, folder) => {
+  const served = listed();
+  const cwd = folder(served);
+  const before = snapshot(cwd, [NAMES.gitDir]);
+  const run = spawnWithStdin(process.execPath, [bin, 'mcp', '--agent', 'codex'], {
+    input: asking.join(''), cwd, env: { PATH: process.env['PATH'], HOME: served.home },
+  });
+  if (run.kind === 'harness-error') throw run.error;
+  expect(run).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+  expect(lines(run.stdout)).toEqual(quietReplies);
+  expect(snapshot(cwd, [NAMES.gitDir])).toEqual(before);
+});

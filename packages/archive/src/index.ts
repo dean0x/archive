@@ -20,8 +20,10 @@ export { logHookError } from './errlog.js';
 export { storePath } from './guards.js';
 export {
   addSession, appendFeedback, forgetSessions, letInSession, loadSecretScan, matchSessions, planForget, reindexArchive,
-  rerunRedaction, runMcpServer, searchRecall, showRecall,
+  rerunRedaction, runAgentMcpServer, runMcpServer, searchRecall, showRecall,
 } from './lookup.js';
+export type { AgentServerOptions } from './mcp/agent.js';
+export type { AgentTable } from './agents/table.js';
 export type {
   AddReport, ForgetPlanned, ForgetReport, ForgetSelection, LetInReport, MatchReport, ReindexReport, RerunReport,
 } from './maintenance.js';

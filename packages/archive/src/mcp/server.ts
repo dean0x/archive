@@ -4,6 +4,8 @@ import type { ProjectRef, Result } from '@internal/contract';
 import { recheckProject } from '../project.js';
 import { createFrameReader } from './frames.js';
 import { INSTRUCTIONS, SEARCH_TOOL, SHOW_TOOL, TOOLS } from './instructions.js';
+import { RPC, failed, isId, isObject, succeeded } from './rpc.js';
+import type { Dispatch, Id, Json, McpOffer, McpSession } from './rpc.js';
 
 /**
  * The protocol versions of the `initialize` handshake that the server speaks, newest first. Claude Code 2.1.x opens a
@@ -18,21 +20,6 @@ export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18'] as const
 
 const SERVER_INFO = { name: NAMES.mcpServer, title: 'Session archive recall', version: '1.0.0' } as const;
 
-type Id = string | number;
-type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
-type Message = Readonly<Record<string, unknown>>;
-
-/** The standard JSON-RPC errors. The texts are fixed: an error never repeats a word of the input. */
-const RPC = {
-  parse: { code: -32700, message: 'Parse error' },
-  invalidRequest: { code: -32600, message: 'Invalid Request' },
-  methodNotFound: { code: -32601, message: 'Method not found' },
-  invalidParams: { code: -32602, message: 'Invalid params' },
-  internal: { code: -32603, message: 'Internal error' },
-} as const;
-
-type RpcError = (typeof RPC)[keyof typeof RPC];
-
 export interface RecallTools {
   readonly search: (input: unknown) => Promise<Result<string>>;
   readonly show: (input: unknown) => Promise<Result<string>>;
@@ -42,11 +29,6 @@ export interface McpStreams {
   readonly input: AsyncIterable<Uint8Array | string>;
   readonly output: Writable;
 }
-
-const failed = (id: Id | null, error: RpcError): Json => ({ jsonrpc: '2.0', id, error });
-const succeeded = (id: Id, result: Json): Json => ({ jsonrpc: '2.0', id, result });
-const isObject = (value: unknown): value is Message => typeof value === 'object' && value !== null && !Array.isArray(value);
-const isId = (value: unknown): value is Id => typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value));
 
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
@@ -77,7 +59,7 @@ function toolReply(id: Id, outcome: Result<string>): Json {
  * One session of the legacy handshake. The server holds one fact: whether `initialize` came. A request other than
  * `initialize` and `ping` waits for it, so a client of a newer era that skips the handshake fails the same way every time.
  */
-function createDispatcher(tools: RecallTools): (message: unknown) => Promise<Json | undefined> {
+function createDispatcher(offer: McpOffer): Dispatch {
   let initialized = false;
 
   function initialize(id: Id, params: unknown): Json {
@@ -86,7 +68,10 @@ function createDispatcher(tools: RecallTools): (message: unknown) => Promise<Jso
     initialized = true;
     const requested = params['protocolVersion'];
     const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.find(version => version === requested) ?? SUPPORTED_PROTOCOL_VERSIONS[0];
-    return succeeded(id, { protocolVersion, capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: INSTRUCTIONS });
+    const { capabilities, instructions } = offer.hello(params['capabilities']);
+    return succeeded(id, {
+      protocolVersion, capabilities, serverInfo: SERVER_INFO, ...(instructions === undefined ? {} : { instructions }),
+    });
   }
 
   async function callTool(id: Id, params: unknown): Promise<Json> {
@@ -95,7 +80,8 @@ function createDispatcher(tools: RecallTools): (message: unknown) => Promise<Jso
     const args = params['arguments'] ?? {};
     if ((name !== SEARCH_TOOL && name !== SHOW_TOOL) || !isObject(args)) return failed(id, RPC.invalidParams);
     try {
-      return toolReply(id, await (name === SEARCH_TOOL ? tools.search(args) : tools.show(args)));
+      const called = offer.call(name, args);
+      return called === undefined ? failed(id, RPC.invalidParams) : toolReply(id, await called);
     } catch {
       return failed(id, RPC.internal);
     }
@@ -106,7 +92,7 @@ function createDispatcher(tools: RecallTools): (message: unknown) => Promise<Jso
     const { id, method, params } = message;
     if (message['jsonrpc'] !== '2.0') return failed(isId(id) ? id : null, RPC.invalidRequest);
     if (typeof method !== 'string') {
-      // A response to a request of the server. The server sends no request, so nothing waits for it.
+      // A response to a request of the server. The session takes each one that it waits for before this step.
       const response = isId(id) && (Object.hasOwn(message, 'result') || Object.hasOwn(message, 'error'));
       return response ? undefined : failed(isId(id) ? id : null, RPC.invalidRequest);
     }
@@ -120,7 +106,7 @@ function createDispatcher(tools: RecallTools): (message: unknown) => Promise<Jso
         return succeeded(id, {});
       case 'tools/list':
         if (!initialized) return failed(id, RPC.invalidRequest);
-        return params === undefined || isObject(params) ? succeeded(id, { tools: TOOLS }) : failed(id, RPC.invalidParams);
+        return params === undefined || isObject(params) ? succeeded(id, { tools: offer.tools() }) : failed(id, RPC.invalidParams);
       case 'tools/call':
         return initialized ? callTool(id, params) : failed(id, RPC.invalidRequest);
       default:
@@ -129,12 +115,31 @@ function createDispatcher(tools: RecallTools): (message: unknown) => Promise<Jso
   };
 }
 
-async function handleLine(dispatch: (message: unknown) => Promise<Json | undefined>, bytes: Buffer): Promise<Json | undefined> {
+/** The session of the entry of Claude Code: both tools, the fixed instructions, no request of its own and no wait. */
+function recallSession(tools: RecallTools): McpSession {
+  const dispatch = createDispatcher({
+    hello: () => ({ capabilities: { tools: {} }, instructions: INSTRUCTIONS }),
+    tools: () => TOOLS,
+    call: (name, args) => (name === SEARCH_TOOL ? tools.search(args) : tools.show(args)),
+  });
+  return {
+    async receive(message) {
+      const reply = await dispatch(message);
+      return reply === undefined ? [] : [reply];
+    },
+    wait: () => undefined,
+    expired: async () => [],
+    written: () => undefined,
+    close: async () => [],
+  };
+}
+
+async function handleLine(session: McpSession, bytes: Buffer): Promise<readonly Json[]> {
   const text = decode(bytes);
-  if (!text.ok) return failed(null, RPC.parse);
-  if (text.value.trim() === '') return undefined;
+  if (!text.ok) return [failed(null, RPC.parse)];
+  if (text.value.trim() === '') return [];
   const parsed = parseJson(text.value);
-  return parsed.ok ? dispatch(parsed.value) : failed(null, RPC.parse);
+  return parsed.ok ? session.receive(parsed.value) : [failed(null, RPC.parse)];
 }
 
 /** Write one message and wait for it to flush. A closed output gives `false`. */
@@ -144,28 +149,67 @@ function send(output: Writable, message: Json): Promise<boolean> {
   });
 }
 
+const TIME_UP = Symbol('time-up');
+
 /**
- * Serve the two recall tools over newline-delimited JSON-RPC (contract 11). Messages are handled one at a time, in
- * order. Nothing but protocol messages goes to the output. The returned promise ends at the end of the input, when the
- * input breaks, or when the output closes. It never rejects.
+ * Serve one session over newline-delimited JSON-RPC (contract 11). Messages are handled one at a time, in order.
+ * Nothing but protocol messages goes to the output. The returned promise ends at the end of the input, when the input
+ * breaks, or when the output closes. It never rejects.
  */
-export async function serveMcp(tools: RecallTools, streams: McpStreams): Promise<void> {
+async function serve(session: McpSession, streams: McpStreams): Promise<void> {
   const reader = createFrameReader();
-  const dispatch = createDispatcher(tools);
   const ignore = (): void => undefined;
   streams.output.on('error', ignore);
+  const write = async (replies: readonly Json[]): Promise<boolean> => {
+    for (const reply of replies) {
+      if (!(await send(streams.output, reply))) return false;
+    }
+    session.written();
+    return true;
+  };
+  let input: AsyncIterator<Uint8Array | string> | undefined;
+  let ended = false;
   try {
-    for await (const chunk of streams.input) {
+    input = streams.input[Symbol.asyncIterator]();
+    let next: Promise<IteratorResult<Uint8Array | string>> | undefined;
+    // One turn for each chunk of the input and each wait that ends.
+    for (let open = true; open;) {
+      next ??= input.next();
+      const wait = session.wait();
+      const step = wait === undefined ? await next
+        : wait.due ? TIME_UP : await Promise.race([next, wait.over.then((): typeof TIME_UP => TIME_UP)]);
+      if (step === TIME_UP) {
+        open = await write(await session.expired());
+        continue;
+      }
+      next = undefined;
+      if (step.done === true) {
+        ended = true;
+        break;
+      }
+      const chunk = step.value;
       for (const frame of reader.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)) {
-        const reply = frame.kind === 'too-long' ? failed(null, RPC.invalidRequest) : await handleLine(dispatch, frame.bytes);
-        if (reply !== undefined && !(await send(streams.output, reply))) return;
+        open = await write(frame.kind === 'too-long' ? [failed(null, RPC.invalidRequest)] : await handleLine(session, frame.bytes));
+        if (!open) break;
       }
     }
   } catch {
     // A broken input ends the session the way the end of input does.
   } finally {
+    try {
+      await write(await session.close());
+    } catch {
+      // The end of a session never fails the server.
+    }
+    // Let go of an input that did not end. A read that still waits holds this back, so nothing waits for it.
+    if (!ended) void input?.return?.().catch(ignore);
     streams.output.off('error', ignore);
   }
+}
+
+/** Serve the two recall tools of one project (contract 11). */
+export async function serveMcp(tools: RecallTools, streams: McpStreams): Promise<void> {
+  await serve(recallSession(tools), streams);
 }
 
 /** The shape of the streams, read once at the public entry. A value that throws when read is not a stream. */
@@ -189,5 +233,25 @@ export async function startMcpServer(p: ProjectRef, tools: RecallTools, streams:
   const project = recheckProject(p);
   if (!project.ok) return project;
   await serveMcp(tools, streams);
+  return ok(undefined);
+}
+
+/**
+ * The module of the server for another agent. It loads SQLite for the lock of the files that it reads, so only that
+ * server loads it: the entry of Claude Code stays as light as it is.
+ */
+export const loadAgent = (): Promise<typeof import('./agent.js')> => import('./agent.js');
+
+/**
+ * Serve another agent. `open` gives its session over the dispatcher of the server. A project that may not be served is
+ * no failure: that session is quiet.
+ */
+export async function startAgentMcpServer(
+  open: (dispatcher: (offer: McpOffer) => Dispatch) => Result<McpSession>, streams: McpStreams,
+): Promise<Result<void>> {
+  if (!isStreams(streams)) return err('BAD_INPUT');
+  const session = open(createDispatcher);
+  if (!session.ok) return session;
+  await serve(session.value, streams);
   return ok(undefined);
 }

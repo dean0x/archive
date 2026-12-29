@@ -4,6 +4,7 @@
 // feedback writer (appendFeedback) and the secret scan (loadSecretScan).
 import { err, ok } from '@internal/contract';
 import type { FeedbackInput, ProjectRef, Result } from '@internal/contract';
+import type { AgentServerOptions } from './mcp/agent.js';
 import type { McpStreams } from './mcp/server.js';
 import type {
   AddOptions, AddReport, ForgetPlanned, ForgetReport, ForgetSelection, LetInOptions, LetInReport, MatchReport, RerunReport,
@@ -84,6 +85,22 @@ export async function runMcpServer(p: ProjectRef, streams: McpStreams): Promise<
   return loaded.ok
     ? loaded.value.startMcpServer(p, { search: input => searchRecall(p, input), show: input => showRecall(p, input) }, streams)
     : loaded;
+}
+
+/**
+ * Serve the recall tools to another agent from the folder of the process. A project that may not be served gives a
+ * quiet server, which loads no engine. A key that the table does not know is `BAD_INPUT`.
+ */
+export async function runAgentMcpServer(
+  agent: string, streams: McpStreams, options: AgentServerOptions,
+): Promise<Result<void>> {
+  const server = await loadServer();
+  if (!server.ok) return server;
+  const loaded = await quietImport(server.value.loadAgent);
+  if (!loaded.ok) return loaded;
+  return server.value.startAgentMcpServer(dispatcher => loaded.value.openAgentSession(
+    agent, options, p => ({ search: input => searchRecall(p, input), show: input => showRecall(p, input) }), dispatcher,
+  ), streams);
 }
 
 /** The sessions that a forget of these session ids or native ids deletes, and the copies that it only names. */
