@@ -583,10 +583,13 @@ function sideBatch(context: Context, run: Run, read: 'resume' | 'part' | 'last')
   // A seq above the last one of the record is a row of this batch.
   const listed = (seq: number): ListedRow => (seq > knownSeq ? seq - knownSeq - 1 : { seq });
   const ref = (seq: number): RowRef => (seq > knownSeq ? { index: seq - knownSeq - 1 } : { seq });
+  // A read does not judge a stored row again. So the version of the table goes up only for a session with no stored
+  // row. Else the stored one stays, and `redact --rerun` judges the rows again.
+  const tools = stored.known.lastSeq === 0 ? toolTableOf(session.agent).version
+    : stored.side.state === 'known' ? stored.side.side.tools : null;
   const facts = {
     knownSeq, agent: session.agent, way: session.way, native_id: run.nativeId ?? storedId(context, session.nativeId),
-    product_version: session.productVersion, reader: source.reader, tools: toolTableOf(session.agent).version,
-    copy_of: context.copyOf,
+    product_version: session.productVersion, reader: source.reader, tools, copy_of: context.copyOf,
     notes: stored.side.state === 'known' ? stored.side.side.notes : options.notes ?? 'yes',
     imported: pending.imported.map(listed), estimated: pending.estimated.map(listed),
     prompts: pending.prompts.map(([first, pieces, mark]) => [listed(first), pieces, mark] as const),

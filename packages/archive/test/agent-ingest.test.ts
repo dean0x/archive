@@ -342,6 +342,18 @@ describe('marks', () => {
     expect(side()).toMatchObject({ agent: 'codex', way: 'reader', native_id: NATIVE, product_version: '0.180.0', tools: '1' });
   });
 
+  // A read does not judge a stored row again, so it must not say that the present table judged it.
+  it.each([
+    ['a normal read', { reader: '1' }], ['a read from the start', { reader: '2' }],
+  ])('keeps the tool table version of the stored rows in %s that adds a row', async (_name, over) => {
+    await ingest(spec([prompt('a')]));
+    writeFileSync(storePath(p, paths().side), `${JSON.stringify({ ...side(), tools: '0' })}\n`);
+
+    const result = await ingest(spec([prompt('a'), answer('b')], over));
+
+    expect([result.added, side().tools]).toEqual([1, '0']);
+  });
+
   it('never stores user for archive add, and judges its tools as unknown', async () => {
     const added = session({ agent: unwrap(parseAddedAgent('my-agent')), way: 'add', nativeId: 'run-42' });
     const result = await ingest(spec(
