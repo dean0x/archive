@@ -20,20 +20,28 @@ import type { SessionPaths } from './paths.js';
 export type RowRef = { readonly index: number } | { readonly seq: number };
 
 /**
+ * A row of a list of facts: the index of a row of this batch, or a stored event by its seq. A read from the start
+ * states the facts of stored events again, so that a lost side file gets them back.
+ */
+export type ListedRow = number | { readonly seq: number };
+
+/**
  * How the batch was read. `resume` goes on from the stored offsets. `part` is a batch of a read from the start that
  * is not the last one. `last` is the last batch of such a read, and only it states the marks.
  */
 export type SideRead =
   | { readonly read: 'resume' | 'part' }
-  | {
-    readonly read: 'last';
-    readonly replaced: readonly (readonly [old: RowRef, present: RowRef])[];
-    readonly undone: readonly RowRef[];
-  };
+  | (SideMarks & { readonly read: 'last' });
+
+/** Which rows are replaced, each with the row that is present, and which rows are not on the present branch. */
+export interface SideMarks {
+  readonly replaced: readonly (readonly [old: RowRef, present: RowRef])[];
+  readonly undone: readonly RowRef[];
+}
 
 /**
  * What a batch says for the side file. The writer gives the seqs, so the batch names its new rows by their index in
- * `events`. `native_id` and each `unknown[].type` are the text of the agent: the writer makes their stored forms.
+ * `events`, and a stored event by its seq. `native_id` and each `unknown[].type` are the text of the agent: the writer makes their stored forms.
  * `unknown` and `dropped` are added to the stored counts for `resume`, and are the totals of the whole read for
  * `last`. A `part` batch changes neither.
  */
@@ -43,9 +51,9 @@ export type SideBatch = Pick<
 > & SideRead & {
   /** The last seq that the key set of the reader knows. A newer line in the store refuses the batch. */
   readonly knownSeq: number;
-  readonly imported: readonly number[];
-  readonly estimated: readonly number[];
-  readonly prompts: readonly (readonly [index: number, pieces: number, mark: PromptEntry[2]])[];
+  readonly imported: readonly ListedRow[];
+  readonly estimated: readonly ListedRow[];
+  readonly prompts: readonly (readonly [first: ListedRow, pieces: number, mark: PromptEntry[2]])[];
 };
 
 export interface StoredSideFile {
@@ -217,9 +225,10 @@ export function nextSideFile(
     bad ||= !Number.isSafeInteger(ref.seq) || ref.seq < 1 || ref.seq > before;
     return ref.seq;
   };
+  const seqOfListed = (row: ListedRow): number => (typeof row === 'number' ? seqOf(row) : seqOfRef(row));
   const kept = stored === undefined ? undefined : sideFileUpTo(stored.side, before);
   const prompts = new Map((kept?.prompts ?? []).map(entry => [entry[0], entry]));
-  for (const [index, pieces, mark] of batch.prompts) prompts.set(seqOf(index), [seqOf(index), pieces, mark]);
+  for (const [first, pieces, mark] of batch.prompts) prompts.set(seqOfListed(first), [seqOfListed(first), pieces, mark]);
   const marks = batch.read === 'last'
     ? {
       replaced: batch.replaced
@@ -238,9 +247,9 @@ export function nextSideFile(
     product_version: storedVersion(batch.product_version) ?? kept?.product_version ?? null,
     ...versions,
     copy_of: batch.copy_of ?? kept?.copy_of ?? null,
-    imported: joined(kept?.imported ?? [], batch.imported.map(seqOf), SIDE_LIST_MAX.imported),
+    imported: joined(kept?.imported ?? [], batch.imported.map(seqOfListed), SIDE_LIST_MAX.imported),
     prompts: [...prompts.values()].sort((a, b) => a[0] - b[0]).slice(0, SIDE_LIST_MAX.prompts),
-    estimated: joined(kept?.estimated ?? [], batch.estimated.map(seqOf), SIDE_LIST_MAX.estimated),
+    estimated: joined(kept?.estimated ?? [], batch.estimated.map(seqOfListed), SIDE_LIST_MAX.estimated),
     ...marks,
     ...counts(kept, batch, key),
     notes: batch.notes,
