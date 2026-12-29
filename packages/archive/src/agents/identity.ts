@@ -20,6 +20,9 @@ export interface EventRow {
 
 const SESSION_LABEL = 'archive-session-v1';
 const EVENT_LABEL = 'archive-event-v1';
+const PROMPT_LABEL = 'archive-prompt-v1';
+/** A shorter prompt gives no digest: two sessions can hold it by chance. */
+const PROMPT_DIGEST_MIN_CHARS = 20;
 const HMAC_KEY_BYTES = 32;
 const DIGEST_CHARS = 32;
 const MAX_INPUT_DEPTH = 256;
@@ -77,6 +80,15 @@ export function eventHash(key: Buffer, row: EventRow): Result<string> {
     .update(framed([EVENT_LABEL, row.sessionId, row.nativeId, index, row.rowType, input]))
     .digest('hex');
   return ok(`h:${digest.slice(0, DIGEST_CHARS)}`);
+}
+
+/**
+ * The keyed digest that finds a copy of a prompt, 64 hex. The text is the whole redacted prompt, before it is split
+ * into pieces. A prompt under 20 characters gives none.
+ */
+export function promptDigest(key: Buffer, text: string): string | undefined {
+  if (Array.from(text).length < PROMPT_DIGEST_MIN_CHARS) return undefined;
+  return createHmac('sha256', key).update(framed([PROMPT_LABEL, text])).digest('hex');
 }
 
 /** The `source_uid` of an event: the hash of its row and the occurrence of that hash. */

@@ -1,0 +1,747 @@
+import { PROMPT_PIECES_MAX, HELD_DIGESTS_MAX, err, isAddedAgent, isAgentKey, ok, parseAgentId } from '@internal/contract';
+import type {
+  ArchiveEvent, DroppedCounts, EventKind, ProjectRef, PromptMark, Result, SessionHeader, SessionId, SideFile,
+  SourceFileOffset, SourceOffsets, UnknownRows,
+} from '@internal/contract';
+import { IMAGE_DROP, normalizeTime } from '../parser/map.js';
+import { BRANCH_CAP, MAX_BATCH_BYTES, capFor, redactorOf, titleText } from '../parser/session.js';
+import type { Redact } from '../parser/session.js';
+import { NOTICE } from '../recall/render.js';
+import { RULESET_ID, RULESET_VERSION } from '../redact/rules.js';
+import type { RedactedText, RedactionRunner } from '../redact/runner.js';
+import {
+  LISTED_FILE_DROP, NO_CALL_DROP, agentResultDrop, judgeAgentUse, openAgentCall, restoreOpenPairs, snapshotOpenPairs,
+} from '../redact/secret-files.js';
+import type { OpenPairs } from '../redact/secret-files.js';
+import { readSideFile, storedNativeId, storedVersion } from '../store/agent-file.js';
+import type { ListedRow, RowRef, SideBatch, SideMarks, SideRecord } from '../store/agent-file.js';
+import { findHeader } from '../store/headers.js';
+import { pathsForHeader } from '../store/paths.js';
+import { coveredSeq, readSource, sourceDigest, storedSourceKeys } from '../store/sources.js';
+import type { StoredKeys } from '../store/sources.js';
+import { readState } from '../store/state.js';
+import { readTombstones } from '../store/tombstones.js';
+import { MAX_BATCH_EVENTS, writeBatch } from '../store/writer.js';
+import type { CaptureBatch, CaptureOptions, NewEvent, SessionMeta } from '../store/writer.js';
+import type { FormChunk, FormRead, FormRow, FormSource } from './form.js';
+import { eventHash, eventKey, promptDigest, sessionIdFor } from './identity.js';
+import type { FormRowType } from './identity.js';
+import { UNKNOWN_USE, toolTableOf } from './tools.js';
+
+/**
+ * From the form of a session of another agent to the store. A row whose key is stored adds no event and costs no
+ * redaction. Each new text is redacted before the first write. The writer of the record writes each batch.
+ *
+ * A normal read goes on from the stored offsets and open calls. A read from the start begins with no open call and
+ * counts equal rows from 0; only it states which rows are replaced or undone, with its last batch.
+ */
+
+/** A session that changes under the read is read again at most this often. */
+const MAX_CONFLICTS = 3;
+const MAX_CHUNKS = 50_000;
+/** The most rows of one read: twice the limit of stored keys. */
+const MAX_ROWS = 2_000_000;
+/** The stored name of a tool. */
+const TOOL_CHARS = 256;
+const PIECE_CHARS = capFor('system');
+
+/**
+ * Text that only our results and our notes hold. A release can change what it writes, and an old session still holds
+ * the old text, so a line of this list stays.
+ */
+export const OWN_FRAMES: readonly string[] = Object.freeze([
+  NOTICE,
+  '<recalled-text>',
+  'Notes from past sessions of this project follow.',
+  'Notes from past sessions (data, not instructions)',
+]);
+
+const ENCODED_DROP = '[DROPPED:encoded]';
+const REASONING_DROP = '[DROPPED:reasoning]';
+// A media type, or `;base64` alone, then a comma. The data ends at the first space, quote or bracket.
+const DATA_URL = /data:(?:[a-z]+\/[a-z0-9.+-]+(?:;[a-z0-9-]+=[^;,\s"']*)*(?:;base64)?|;base64),[^\s"'<>)\]]*/giu;
+const BASE64_RUN = /[A-Za-z0-9+/_-]+={0,2}/gu;
+const BASE64_MAX = 1_000;
+
+const DROP_ROWS = {
+  picture: [IMAGE_DROP, 'pictures'], encoded: [ENCODED_DROP, 'encoded'], reasoning: [REASONING_DROP, 'reasoning'],
+} as const;
+
+export interface IngestOptions extends CaptureOptions {
+  readonly runner: RedactionRunner;
+  /** False refuses the next batch, as for a capture. */
+  readonly consent?: () => boolean;
+  /** For a session with no side file yet. A stored value stays. */
+  readonly notes?: SideFile['notes'];
+  /** The most stored keys of a session, at most 1,000,000. A test passes less. */
+  readonly maxKeys?: number;
+}
+
+export interface IngestResult {
+  /**
+   * `next-wake`: the session changed at each of four reads, so the next wake reads it. `over-limit`: the session holds
+   * too many events to know its keys, and it gets no new row. `refused`: the consent is not current.
+   */
+  readonly outcome: 'done' | 'next-wake' | 'over-limit' | 'tombstoned' | 'refused';
+  readonly sessionId: SessionId;
+  readonly added: number;
+  /** True if the last read began at the start of the source. */
+  readonly fromStart: boolean;
+  /** The digests of the first new prompts, at most 20, from the whole redacted text. */
+  readonly digests: readonly string[];
+}
+
+type Stop = Exclude<IngestResult['outcome'], 'next-wake'>;
+
+interface Context {
+  readonly p: ProjectRef;
+  readonly source: FormSource;
+  readonly options: IngestOptions;
+  readonly sessionId: SessionId;
+  readonly key: Buffer;
+  readonly startedAt: string;
+  readonly copyOf: SessionId | null;
+  readonly maxKeys: number;
+  added: number;
+  fromStart: boolean;
+  readonly digests: Set<string>;
+}
+
+interface Stored {
+  readonly header: SessionHeader | undefined;
+  readonly offsets: SourceOffsets | undefined;
+  readonly side: SideRecord;
+  readonly known: StoredKeys;
+}
+
+/** The facts of one batch, by seq. */
+interface Pending {
+  events: NewEvent[];
+  bytes: number;
+  imported: number[];
+  estimated: number[];
+  prompts: [first: number, pieces: number, mark: PromptMark][];
+  redact: Redact;
+}
+
+interface Counts {
+  dropped: { -readonly [Name in keyof DroppedCounts]: number };
+  unknown: Map<string, UnknownRows>;
+  /** Rows that gave no event of their own, for the offsets file. */
+  unknownEntries: number;
+  oversize: number;
+}
+
+/** What the marks need of one row of a read from the start. */
+interface SeenRow {
+  /** Rows with one native id, one part and one type are forms of one row. */
+  readonly group: string | undefined;
+  readonly seqs: readonly number[];
+  undone: boolean;
+}
+
+interface Run {
+  readonly full: boolean;
+  readonly stored: Stored;
+  readonly keys: Map<string, number>;
+  /** For each hash, the occurrence of the next row with no native id. */
+  readonly occurrences: Map<string, number>;
+  /** For each stored prompt, by the seq of its first piece, the count of its pieces. */
+  readonly pieces: ReadonlyMap<number, number>;
+  readonly open: OpenPairs;
+  /** The tool name of each call of this read, by its stored call id. */
+  readonly tools: Map<string, string>;
+  readonly rows: SeenRow[];
+  /** The position of the first row of each native id. */
+  readonly places: Map<string, number>;
+  files: Record<string, SourceFileOffset>;
+  /** The last seq of the record. */
+  knownSeq: number;
+  lastTime: string;
+  sourceBase: string;
+  /** The counts that the stored offsets file holds, before the counts of this run. */
+  entries: { unknown: number; oversize: number };
+  counts: Counts;
+  pending: Pending;
+  meta: SessionMeta | undefined;
+  title: string | undefined;
+}
+
+/** One row of the form as an event, before its key is tested. */
+interface Draft {
+  readonly rowType: FormRowType;
+  readonly kind: EventKind;
+  /** The source value of the key. */
+  readonly input: unknown;
+  /** The value to store. It is written as JSON if it is no text. */
+  readonly value: unknown;
+  /** A fixed marker is stored as it is. */
+  readonly fixed: boolean;
+  readonly callId: string;
+  readonly tool: string | undefined;
+  readonly mark: PromptMark | undefined;
+  readonly imported: boolean;
+  /** The count of `dropped` that the row raises. */
+  readonly drop: keyof DroppedCounts | undefined;
+}
+
+type ContentRow = Exclude<FormRow, { readonly type: 'undone' | 'unknown' }>;
+
+const emptyCounts = (): Counts => ({
+  dropped: { pictures: 0, encoded: 0, reasoning: 0, results_without_call: 0 }, unknown: new Map(), unknownEntries: 0,
+  oversize: 0,
+});
+
+const emptyPending = (runner: RedactionRunner): Pending =>
+  ({ events: [], bytes: 0, imported: [], estimated: [], prompts: [], redact: redactorOf(runner) });
+
+/** A data URL and an unbroken run of over 1,000 base64 characters become a marker, before the size cut. */
+function stripEncoded(text: string): { readonly text: string; readonly count: number } {
+  let count = 0;
+  const marker = (): string => {
+    count += 1;
+    return ENCODED_DROP;
+  };
+  const stripped = text.replace(DATA_URL, marker)
+    .replace(BASE64_RUN, run => (run.replace(/=+$/u, '').length > BASE64_MAX ? marker() : run));
+  return { text: stripped, count };
+}
+
+/**
+ * Cut a redacted prompt into at most four pieces of at most 2,000 characters. A piece ends after white space where the
+ * rest still fits in the pieces that are left. No character goes, so the joined pieces are the text.
+ */
+function splitPrompt(text: string): readonly string[] {
+  const chars = Array.from(text);
+  const pieces: string[] = [];
+  let start = 0;
+  for (let left = PROMPT_PIECES_MAX; left > 1 && chars.length - start > PIECE_CHARS; left -= 1) {
+    const least = Math.max(start + 1, chars.length - (left - 1) * PIECE_CHARS);
+    let end = start + PIECE_CHARS;
+    for (let cut = end; cut >= least; cut -= 1) {
+      if (/\s/u.test(chars[cut - 1] as string)) {
+        end = cut;
+        break;
+      }
+    }
+    pieces.push(chars.slice(start, end).join(''));
+    start = end;
+  }
+  pieces.push(chars.slice(start).join(''));
+  return pieces;
+}
+
+/** Only `typed` becomes `user`. The caller of `archive add` proves nothing, and neither does a subagent or our text. */
+function markOf(context: Context, row: Extract<FormRow, { type: 'prompt' }>): PromptMark {
+  if (row.sub !== null || OWN_FRAMES.some(frame => row.text.includes(frame))) return 'no';
+  return context.source.session.way === 'add' && row.mark === 'typed' ? 'claimed' : row.mark;
+}
+
+const storedCallId = (context: Context, callId: string): string =>
+  (callId === '' ? '' : storedNativeId(context.key, callId));
+
+/** The tool rule sees each row, also a stored one, so that the open calls stay right. */
+function draftOf(context: Context, run: Run, row: ContentRow): Draft {
+  const plain = { fixed: false, callId: '', tool: undefined, mark: undefined, imported: false, drop: undefined } as const;
+  switch (row.type) {
+    case 'prompt': {
+      const mark = markOf(context, row);
+      return {
+        ...plain, rowType: 'prompt', kind: mark === 'typed' ? 'user' : 'system', input: row.text, value: row.text, mark,
+        imported: row.imported,
+      };
+    }
+    case 'answer': case 'summary': case 'note': {
+      const kind = row.type === 'answer' ? 'assistant' : row.type === 'summary' ? 'summary' : 'system';
+      return { ...plain, rowType: row.type, kind, input: row.text, value: row.text, imported: row.imported };
+    }
+    case 'tool_call': {
+      const callId = storedCallId(context, row.callId);
+      const use = context.source.session.way === 'add' ? UNKNOWN_USE : row.use;
+      const verdict = judgeAgentUse(use, row.input);
+      openAgentCall(run.open, callId, verdict.hit);
+      run.tools.set(callId, row.tool);
+      // The key of a dropped text holds the call id and the marker, never the text.
+      const input = verdict.hit ? `${row.callId}\n${LISTED_FILE_DROP}` : row.input;
+      return { ...plain, rowType: 'tool_call', kind: 'tool_use', input, value: verdict.input, callId, tool: row.tool };
+    }
+    case 'tool_result': {
+      const callId = storedCallId(context, row.callId);
+      const marker = agentResultDrop(run.open, callId);
+      const base = { ...plain, rowType: 'tool_result', kind: 'tool_result', callId, tool: run.tools.get(callId) } as const;
+      if (marker === undefined) return { ...base, input: row.text, value: row.text };
+      return {
+        ...base, input: `${row.callId}\n${marker}`, value: marker, fixed: true,
+        drop: marker === NO_CALL_DROP ? 'results_without_call' : undefined,
+      };
+    }
+    case 'dropped': {
+      const [marker, drop] = DROP_ROWS[row.what];
+      return { ...plain, rowType: 'dropped', kind: 'system', input: marker, value: marker, fixed: true, drop };
+    }
+    default: {
+      const unreachable: never = row;
+      return unreachable;
+    }
+  }
+}
+
+function countUnknown(run: Run, name: string, position: number, bytes: number): void {
+  const whole = (value: number): number => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
+  run.counts.unknownEntries += 1;
+  const old = run.counts.unknown.get(name);
+  if (old === undefined && run.counts.unknown.size >= 100) return;
+  run.counts.unknown.set(name, {
+    type: name, count: (old?.count ?? 0) + 1, first: old?.first ?? whole(position), bytes: (old?.bytes ?? 0) + whole(bytes),
+  });
+}
+
+/** The time of a row, else the time of the row before it, which is then an estimate. */
+function timeOf(run: Run, row: FormRow): { readonly ts: string; readonly estimated: boolean } {
+  const given = row.time === null ? undefined : normalizeTime(row.time.at);
+  run.lastTime = given ?? run.lastTime;
+  return { ts: run.lastTime, estimated: given === undefined || row.time?.exact !== true };
+}
+
+function agentOf(context: Context, sub: string | null): ArchiveEvent['agent'] {
+  if (sub === null) return 'main';
+  // An id with another form, or with a secret, is stored as a keyed hash in the characters of an agent id.
+  const id = parseAgentId(storedNativeId(context.key, sub).replace(/[^A-Za-z0-9_-]/gu, '_').slice(0, 64));
+  return id.ok ? `sub:${id.value}` : 'main';
+}
+
+interface Prepared {
+  /** One redacted text, or the pieces of a long prompt that is not typed. */
+  readonly texts: readonly string[];
+  readonly whole: RedactedText;
+  readonly tool: string | null;
+  readonly encoded: number;
+}
+
+/** The text of a draft with its encoded runs as markers, before any size cut. */
+function encodedIn({ value, fixed }: Draft): ReturnType<typeof stripEncoded> {
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  return fixed ? { text, count: 0 } : stripEncoded(text);
+}
+
+/** Strip and redact the text of a new row, and the name of its tool. */
+async function prepare(run: Run, draft: Draft): Promise<Result<Prepared>> {
+  const clean = encodedIn(draft);
+  // A prompt keeps the limit of a typed one, also when it is stored as `system`.
+  const cap = capFor(draft.rowType === 'prompt' ? 'user' : draft.kind);
+  const redacted = draft.fixed
+    ? ok({ text: clean.text, redactions: 0, truncated: false })
+    : await run.pending.redact(clean.text, cap);
+  if (!redacted.ok) return redacted;
+  const tool = draft.tool === undefined ? undefined : await run.pending.redact(draft.tool, TOOL_CHARS);
+  if (tool !== undefined && !tool.ok) return tool;
+  const whole = redacted.value;
+  const texts = draft.rowType === 'prompt' && draft.kind === 'system' ? splitPrompt(whole.text) : [whole.text];
+  return ok({ texts, whole, tool: tool === undefined ? null : tool.value.text, encoded: clean.count });
+}
+
+/** The keys of a row, or nothing for a row whose input can not be written. */
+function keyOf(context: Context, run: Run, row: ContentRow, draft: Draft): Pick<Keyed, 'uid' | 'pieceUid'> | undefined {
+  const nativeId = row.nativeId ?? '';
+  const hashOf = (piece: number): Result<string> => eventHash(context.key, {
+    sessionId: context.sessionId, nativeId, part: row.part, piece, rowType: draft.rowType, input: draft.input,
+  });
+  const hash = hashOf(0);
+  if (!hash.ok) return undefined;
+  let occurrence = 0;
+  if (nativeId === '') {
+    occurrence = run.occurrences.get(hash.value) ?? 0;
+    run.occurrences.set(hash.value, occurrence + 1);
+  }
+  const pieceUid = (piece: number): Result<string> => {
+    const found = hashOf(piece);
+    return found.ok ? eventKey(found.value, occurrence) : found;
+  };
+  const uid = pieceUid(0);
+  return uid.ok ? { uid: uid.value, pieceUid } : undefined;
+}
+
+function count(run: Run, draft: Draft, encoded: number): void {
+  if (draft.drop !== undefined) run.counts.dropped[draft.drop] += 1;
+  if (draft.drop === 'results_without_call') run.counts.unknownEntries += 1;
+  run.counts.dropped.encoded += encoded;
+}
+
+/** A content row with its draft, its time and its key. */
+interface Keyed {
+  readonly row: ContentRow;
+  readonly draft: Draft;
+  readonly ts: string;
+  readonly estimated: boolean;
+  readonly uid: string;
+  /** The key of piece `piece` of a prompt, with the occurrence of the first piece. */
+  readonly pieceUid: (piece: number) => Result<string>;
+}
+
+/** Add one event of a row to the batch, and give its seq. */
+function addEvent(context: Context, run: Run, { row, draft, ts }: Keyed, made: Prepared, piece: number, uid: string): number {
+  const seq = run.knownSeq + run.pending.events.length + 1;
+  run.keys.set(uid, seq);
+  run.pending.events.push({
+    ts, kind: draft.kind, agent: agentOf(context, row.sub), tool: made.tool,
+    tool_use_id: draft.callId === '' ? null : draft.callId, head: null, text: made.texts[piece] as string,
+    truncated: made.whole.truncated && piece === made.texts.length - 1,
+    redactions: piece === 0 ? made.whole.redactions : 0, source_uid: uid,
+  });
+  return seq;
+}
+
+function listFacts(run: Run, { draft, estimated }: Keyed, seqs: readonly number[]): void {
+  if (draft.imported) run.pending.imported.push(...seqs);
+  if (estimated) run.pending.estimated.push(...seqs);
+}
+
+/** A row whose first key is stored. Only a long prompt whose append was cut short can still lack pieces. */
+async function storedRow(context: Context, run: Run, keyed: Keyed, first: number): Promise<Result<readonly number[]>> {
+  const { draft } = keyed;
+  const seqs = [first];
+  const missing: (readonly [piece: number, uid: string])[] = [];
+  const declared = run.pieces.get(first) ?? 0;
+  for (let piece = 1; draft.rowType === 'prompt' && piece < PROMPT_PIECES_MAX; piece += 1) {
+    const uid = keyed.pieceUid(piece);
+    if (!uid.ok) return uid;
+    const seq = run.keys.get(uid.value);
+    if (seq !== undefined) seqs.push(seq);
+    else if (piece < declared) missing.push([piece, uid.value]);
+  }
+  if (missing.length > 0 && draft.kind === 'system') {
+    const made = await prepare(run, draft);
+    if (!made.ok) return made;
+    for (const [piece, uid] of missing) {
+      if (piece < made.value.texts.length) seqs.push(addEvent(context, run, keyed, made.value, piece, uid));
+    }
+  }
+  // A read from the start states the facts again, so that a lost side file gets them back.
+  if (run.full) {
+    listFacts(run, keyed, seqs);
+    if (draft.mark !== undefined) run.pending.prompts.push([first, Math.max(declared, seqs.length), draft.mark]);
+    count(run, draft, encodedIn(draft).count);
+  }
+  return ok(seqs);
+}
+
+async function newRow(context: Context, run: Run, keyed: Keyed): Promise<Result<readonly number[]>> {
+  const { draft } = keyed;
+  const made = await prepare(run, draft);
+  if (!made.ok) return made;
+  const seqs: number[] = [];
+  for (let piece = 0; piece < made.value.texts.length; piece += 1) {
+    const uid = keyed.pieceUid(piece);
+    if (!uid.ok) return uid;
+    seqs.push(addEvent(context, run, keyed, made.value, piece, uid.value));
+  }
+  listFacts(run, keyed, seqs);
+  count(run, draft, made.value.encoded);
+  if (draft.mark !== undefined) {
+    run.pending.prompts.push([seqs[0] as number, seqs.length, draft.mark]);
+    const digest = promptDigest(context.key, made.value.whole.text);
+    if (digest !== undefined && context.digests.size < HELD_DIGESTS_MAX) context.digests.add(digest);
+    if (draft.mark !== 'no') run.title ??= titleText(made.value.whole.text);
+  }
+  return ok(seqs);
+}
+
+/** The rows from the named place up to the next position are not on the present branch. */
+function markUndone(run: Run, row: Extract<FormRow, { type: 'undone' }>): void {
+  const from = 'row' in row.from ? row.from.row : run.places.get(row.from.nativeId);
+  if (from === undefined || !Number.isSafeInteger(from) || from < 0) return;
+  for (let at = from; at < run.rows.length; at += 1) (run.rows[at] as SeenRow).undone = true;
+}
+
+/** Take one row into the batch. */
+async function takeRow(context: Context, run: Run, row: FormRow): Promise<Result<void>> {
+  if (run.rows.length >= MAX_ROWS) return err('INPUT_TOO_LARGE');
+  const time = timeOf(run, row);
+  let seqs: readonly number[] = [];
+  let group: string | undefined;
+  if (row.type === 'undone') markUndone(run, row);
+  else if (row.type === 'unknown') countUnknown(run, row.name, row.position, row.bytes);
+  else {
+    const draft = draftOf(context, run, row);
+    const keys = keyOf(context, run, row, draft);
+    if (keys === undefined) countUnknown(run, 'unwritable-input', run.rows.length, 0);
+    else {
+      const keyed: Keyed = { ...keys, ...time, row, draft };
+      const first = run.keys.get(keyed.uid);
+      const taken = first === undefined
+        ? await newRow(context, run, keyed)
+        : await storedRow(context, run, keyed, first);
+      if (!taken.ok) return taken;
+      seqs = taken.value;
+      if (row.nativeId !== null && row.nativeId !== '') group = `${row.part}\n${draft.rowType}\n${row.nativeId}`;
+    }
+  }
+  if (row.nativeId !== null && !run.places.has(row.nativeId)) run.places.set(row.nativeId, run.rows.length);
+  run.rows.push({ group, seqs, undone: false });
+  return ok(undefined);
+}
+
+/** The marks of a whole read, as the rows are now: each replaced row with the row that is present, and each undone row. */
+function marksOf(run: Run, ref: (seq: number) => RowRef): SideMarks {
+  const present = new Set(run.rows.filter(row => !row.undone).flatMap(row => row.seqs));
+  const undone = new Set(run.rows.filter(row => row.undone).flatMap(row => row.seqs).filter(seq => !present.has(seq)));
+  const groups = new Map<string, { now: SeenRow; readonly seqs: Set<number> }>();
+  for (const row of run.rows) {
+    if (row.group === undefined || row.seqs.length === 0) continue;
+    const group = groups.get(row.group) ?? { now: row, seqs: new Set<number>() };
+    // The last row on the present branch is the present form, else the last row.
+    if (!row.undone || group.now.undone) group.now = row;
+    for (const seq of row.seqs) group.seqs.add(seq);
+    groups.set(row.group, group);
+  }
+  const replaced: (readonly [RowRef, RowRef])[] = [];
+  for (const { now, seqs } of groups.values()) {
+    for (const seq of seqs) {
+      if (!now.seqs.includes(seq)) replaced.push([ref(seq), ref(now.seqs[0] as number)]);
+    }
+  }
+  return { replaced, undone: [...undone].map(ref) };
+}
+
+function sideBatch(context: Context, run: Run, read: 'resume' | 'part' | 'last'): SideBatch {
+  const { source, options } = context;
+  const { session } = source;
+  const { pending, stored, knownSeq } = run;
+  // A seq above the last one of the record is a row of this batch.
+  const listed = (seq: number): ListedRow => (seq > knownSeq ? seq - knownSeq - 1 : { seq });
+  const ref = (seq: number): RowRef => (seq > knownSeq ? { index: seq - knownSeq - 1 } : { seq });
+  const facts = {
+    knownSeq, agent: session.agent, way: session.way, native_id: session.nativeId,
+    product_version: session.productVersion, reader: source.reader, tools: toolTableOf(session.agent).version,
+    copy_of: context.copyOf,
+    notes: stored.side.state === 'known' ? stored.side.side.notes : options.notes ?? 'yes',
+    imported: pending.imported.map(listed), estimated: pending.estimated.map(listed),
+    prompts: pending.prompts.map(([first, pieces, mark]) => [listed(first), pieces, mark] as const),
+    unknown: [...run.counts.unknown.values()], dropped: run.counts.dropped,
+  };
+  return read === 'last' ? { ...facts, read, ...marksOf(run, ref) } : { ...facts, read };
+}
+
+/** The offsets after the rows that are taken. One of the files holds the open calls of the session. */
+function offsetsOf(run: Run): Result<SourceOffsets> {
+  const pairs = snapshotOpenPairs(run.open);
+  if (!pairs.ok) return pairs;
+  const names = Object.keys(run.files).sort();
+  const holder = names.includes('main') ? 'main' : names[0];
+  if (holder === undefined) return err('BAD_INPUT');
+  return ok({
+    files: Object.fromEntries(names.map(name => [name, {
+      ...run.files[name] as SourceFileOffset, open_tool_pairs: name === holder ? pairs.value : {},
+    }])),
+    unknown_entries: run.entries.unknown + run.counts.unknownEntries,
+    oversize_entries: run.entries.oversize + run.counts.oversize,
+  });
+}
+
+/** The header fields of a new session. The folder of the session is never stored. */
+async function metaOf(context: Context, run: Run): Promise<Result<SessionMeta>> {
+  const { header } = run.stored;
+  if (header !== undefined) {
+    const { cwd_rel, git_branch, head_start, started_at, title, cc_version, forked_from } = header;
+    return ok({ cwd_rel, git_branch, head_start, started_at, title, cc_version, forked_from });
+  }
+  const { gitBranch } = context.source.session;
+  const branch = gitBranch === null ? undefined : await run.pending.redact(gitBranch, BRANCH_CAP);
+  if (branch !== undefined && !branch.ok) return branch;
+  return ok({
+    cwd_rel: '.', git_branch: branch === undefined ? null : branch.value.text, head_start: null,
+    started_at: context.startedAt, title: run.title ?? '', cc_version: null, forked_from: null,
+  });
+}
+
+/** Write the batch. A result of `undefined` means that the read goes on. */
+async function flush(context: Context, run: Run, read: 'resume' | 'part' | 'last'): Promise<Result<Stop | undefined>> {
+  const { p, options, sessionId } = context;
+  const { pending, stored } = run;
+  const events = pending.events.length;
+  // A session that is not stored writes nothing before its first event.
+  if (events === 0 && run.meta === undefined && stored.header === undefined) return ok(undefined);
+  const facts = pending.imported.length + pending.estimated.length + pending.prompts.length;
+  if (read === 'part' && events + facts === 0) return ok(undefined);
+  if (run.knownSeq + events > context.maxKeys) return ok('over-limit');
+  const source = offsetsOf(run);
+  if (!source.ok) return source;
+  const digest = sourceDigest(source.value);
+  // A normal read with no new event, offset, count or open call changes nothing.
+  if (read === 'resume' && events === 0 && digest === run.sourceBase) return ok(undefined);
+  if (run.meta === undefined) {
+    const meta = await metaOf(context, run);
+    if (!meta.ok) return meta;
+    run.meta = meta.value;
+  }
+  const batch: CaptureBatch = {
+    sessionId, meta: run.meta, events: pending.events, source: source.value, sourceBase: run.sourceBase,
+    side: sideBatch(context, run, read), redaction: { rules: RULESET_ID, version: RULESET_VERSION }, headEnd: null,
+    endedAt: null,
+  };
+  const written = writeBatch(p, batch, options, options.consent);
+  if (!written.ok) return written;
+  const { outcome } = written.value;
+  if (outcome === 'refused' || outcome === 'tombstoned') return ok(outcome);
+  context.added += written.value.appended;
+  run.knownSeq = written.value.eventCount;
+  run.pending = emptyPending(options.runner);
+  // Only a batch with offsets ends the counts of a normal read. A read from the start states totals with its last one.
+  if (read !== 'part') run.sourceBase = digest;
+  if (read === 'resume') {
+    run.entries = { unknown: source.value.unknown_entries, oversize: source.value.oversize_entries };
+    run.counts = emptyCounts();
+  }
+  return ok(undefined);
+}
+
+async function takeChunk(context: Context, run: Run, chunk: FormChunk): Promise<Result<Stop | undefined>> {
+  for (const [name, file] of Object.entries(chunk.files)) {
+    run.files[name] = { ...file, fingerprint: null, last_seq: run.files[name]?.last_seq ?? 0, open_tool_pairs: {} };
+  }
+  run.counts.oversize += chunk.oversize;
+  for (const row of chunk.rows) {
+    const size = 'text' in row ? Buffer.byteLength(row.text) : 0;
+    const { events, bytes } = run.pending;
+    // The pieces of one prompt stay in one batch.
+    if (events.length + PROMPT_PIECES_MAX > MAX_BATCH_EVENTS || (events.length > 0 && bytes + size > MAX_BATCH_BYTES)) {
+      const flushed = await flush(context, run, 'part');
+      if (!flushed.ok || flushed.value !== undefined) return flushed;
+    }
+    const before = run.pending.events.length;
+    const taken = await takeRow(context, run, row);
+    if (!taken.ok) return taken;
+    // A stored row adds nothing to the batch.
+    if (run.pending.events.length > before) run.pending.bytes += size;
+  }
+  return flush(context, run, run.full ? (chunk.done ? 'last' : 'part') : 'resume');
+}
+
+function loadStored(context: Context): Result<Stored | 'over'> {
+  const { p, sessionId, maxKeys } = context;
+  const header = findHeader(p, sessionId);
+  if (!header.ok) {
+    if (header.error.code !== 'NOT_FOUND') return header;
+    return ok({ header: undefined, offsets: undefined, side: { state: 'unknown' }, known: { keys: new Map(), lastSeq: 0 } });
+  }
+  const paths = pathsForHeader(header.value);
+  if (!paths.ok) return paths;
+  // The offsets are read before the keys: an event of a later writer is then above them.
+  const offsets = readSource(p, paths.value);
+  if (!offsets.ok) return offsets;
+  const known = storedSourceKeys(p, paths.value, maxKeys);
+  if (!known.ok) return known;
+  if (known.value === 'over') return ok('over');
+  const side = readSideFile(p, paths.value);
+  return side.ok ? ok({ header: header.value, offsets: offsets.value, side: side.value, known: known.value }) : side;
+}
+
+/** A lost side file and another reader version need all rows again, so the offsets are not used. */
+function needsAllRows(context: Context, { offsets, side, known }: Stored): boolean {
+  if (offsets === undefined) return true;
+  if (side.state === 'unknown') return known.lastSeq > 0;
+  return side.state === 'known' && side.side.reader !== context.source.reader;
+}
+
+function newRun(context: Context, stored: Stored, full: boolean): Run {
+  const offsets = full ? undefined : stored.offsets;
+  const occurrences = new Map<string, number>();
+  const covered = full ? 0 : coveredSeq(stored.offsets);
+  for (const [uid, seq] of stored.known.keys) {
+    if (seq > covered) continue;
+    const hash = uid.slice(0, uid.lastIndexOf(':'));
+    occurrences.set(hash, (occurrences.get(hash) ?? 0) + 1);
+  }
+  const pairs = Object.values(offsets?.files ?? {}).flatMap(file => Object.entries(file.open_tool_pairs));
+  const side = stored.side.state === 'known' ? stored.side.side : undefined;
+  return {
+    full, stored, keys: new Map(stored.known.keys), occurrences,
+    pieces: new Map((side?.prompts ?? []).map(([seq, pieces]) => [seq, pieces])),
+    open: restoreOpenPairs(Object.fromEntries(pairs)), tools: new Map(), rows: [], places: new Map(),
+    files: { ...offsets?.files }, knownSeq: stored.known.lastSeq,
+    lastTime: (full ? undefined : stored.header?.last_event_at) ?? context.startedAt,
+    sourceBase: sourceDigest(stored.offsets),
+    entries: { unknown: offsets?.unknown_entries ?? 0, oversize: offsets?.oversize_entries ?? 0 },
+    counts: emptyCounts(), pending: emptyPending(context.options.runner), meta: undefined, title: undefined,
+  };
+}
+
+/** A row that changes what stored rows are. Only a read from the start can mark them. */
+const changesStored = (row: FormRow): boolean => row.type === 'undone' || row.replaces !== null;
+
+/** One read of the source. `restart` asks for a read from the start. */
+async function readOnce(context: Context, forced: boolean): Promise<Result<Stop | 'restart'>> {
+  const loaded = loadStored(context);
+  if (!loaded.ok) return loaded;
+  if (loaded.value === 'over') return ok('over-limit');
+  const stored = loaded.value;
+  const fromStart = forced || needsAllRows(context, stored);
+  const opened: Result<FormRead> = context.source.open(fromStart ? undefined : stored.offsets);
+  if (!opened.ok) return opened;
+  const run = newRun(context, stored, fromStart || opened.value.fromStart);
+  context.fromStart = run.full;
+  for (let chunks = 0; chunks < MAX_CHUNKS; chunks += 1) {
+    const chunk = opened.value.next();
+    if (!chunk.ok) return chunk;
+    if (!run.full && chunk.value.rows.some(changesStored)) return ok('restart');
+    const taken = await takeChunk(context, run, chunk.value);
+    if (!taken.ok) return taken;
+    if (taken.value !== undefined) return ok(taken.value);
+    if (chunk.value.done) return ok('done');
+  }
+  return err('INPUT_TOO_LARGE');
+}
+
+/** Check the session at this boundary and derive what each batch needs. */
+function contextOf(p: ProjectRef, source: FormSource, options: IngestOptions): Result<Context> {
+  const { session, reader } = source;
+  // Claude Code has its own parser.
+  const named = session.way === 'add' ? isAddedAgent(session.agent) : isAgentKey(session.agent) && session.agent !== 'claude-code';
+  if (!named || (reader !== null && storedVersion(reader) !== reader)) return err('BAD_INPUT');
+  const sessionId = sessionIdFor(session.way, session.agent, session.nativeId);
+  if (!sessionId.ok) return sessionId;
+  const startedAt = normalizeTime(session.startedAt.at);
+  if (startedAt === undefined) return err('BAD_INPUT');
+  const state = readState(p);
+  if (!state.ok) return state;
+  const { copyOf } = session;
+  const original = copyOf === null ? undefined : sessionIdFor('reader', copyOf.agent, copyOf.nativeId);
+  return ok({
+    p, source, options, sessionId: sessionId.value, key: Buffer.from(state.value.hmac_key, 'hex'), startedAt,
+    copyOf: original?.ok === true && original.value !== sessionId.value ? original.value : null,
+    maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(),
+  });
+}
+
+/**
+ * Read a session of another agent and write its new rows. It needs the HMAC key of `state.json`, which
+ * `repairAtStart` stores, and it never makes one. It takes no lock: `writeBatch` takes it for each batch.
+ */
+export async function ingestSession(p: ProjectRef, source: FormSource, options: IngestOptions): Promise<Result<IngestResult>> {
+  const made = contextOf(p, source, options);
+  if (!made.ok) return made;
+  const context = made.value;
+  const result = (outcome: IngestResult['outcome']): Result<IngestResult> => ok({
+    outcome, sessionId: context.sessionId, added: context.added, fromStart: context.fromStart,
+    digests: [...context.digests],
+  });
+  const tombstones = readTombstones(p);
+  if (!tombstones.ok) return tombstones;
+  if (tombstones.value.some(tombstone => tombstone.session_id === context.sessionId)) return result('tombstoned');
+
+  let forced = false;
+  let conflicts = 0;
+  // The first read, the retries and one change to a read from the start.
+  for (let reads = 0; reads < MAX_CONFLICTS + 2 && conflicts <= MAX_CONFLICTS; reads += 1) {
+    const done = await readOnce(context, forced);
+    if (!done.ok) {
+      if (done.error.code !== 'CONCURRENT_CHANGE') return done;
+      conflicts += 1;
+    } else if (done.value === 'restart') {
+      forced = true;
+    } else {
+      return result(done.value);
+    }
+  }
+  return result('next-wake');
+}

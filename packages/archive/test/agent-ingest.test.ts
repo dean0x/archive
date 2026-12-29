@@ -1,0 +1,796 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseAddedAgent, parseAgentKey } from '@internal/contract';
+import type { ArchiveEvent, PromptMark, ProjectRef, SessionId, SideFile } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
+import { fixtureEvent } from '../../../tests/helpers/capture-batch.js';
+import { formSource } from '../../../tests/helpers/form-source.js';
+import type { FormHooks, FormSpec } from '../../../tests/helpers/form-source.js';
+import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
+import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
+import { CONTEXT_FRAME } from '../../curation/src/core/render.js';
+import type { FormRow, FormSession } from '../src/agents/form.js';
+import { eventHash, promptDigest } from '../src/agents/identity.js';
+import type { EventRow } from '../src/agents/identity.js';
+import { OWN_FRAMES, ingestSession } from '../src/agents/ingest.js';
+import type { IngestOptions, IngestResult } from '../src/agents/ingest.js';
+import { toolUseOf } from '../src/agents/tools.js';
+import { storePath } from '../src/guards.js';
+import { createIndexer } from '../src/index/writer.js';
+import { checkActiveProject } from '../src/project.js';
+import { renderEntries } from '../src/recall/render.js';
+import { redactText } from '../src/redact/engine.js';
+import type { RedactionRunner } from '../src/redact/runner.js';
+import { readSideFile } from '../src/store/agent-file.js';
+import { findHeader } from '../src/store/headers.js';
+import { pathsForHeader } from '../src/store/paths.js';
+import type { SessionPaths } from '../src/store/paths.js';
+import { repairAtStart } from '../src/store/repair.js';
+import { readSource } from '../src/store/sources.js';
+import { readState, writeState } from '../src/store/state.js';
+import { WRITE_STEPS, writeBatch } from '../src/store/writer.js';
+import type { WriteStep } from '../src/store/writer.js';
+
+// The children run the built package: run `npm run build` first.
+const ingestChild = fileURLToPath(new URL('../../../tests/helpers/ingest-child.ts', import.meta.url));
+const NODE = ['--disable-warning=ExperimentalWarning'];
+
+const CODEX = unwrap(parseAgentKey('codex'));
+const NATIVE = '0199a213-81c0-7800-8aa1-bbab2a035a53';
+const SESSION = 'f1b86540-9621-8645-8409-8b4c57e2bc82' as SessionId;
+const KEY = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
+const AT = '2026-12-29T09:00:00.000Z';
+
+let p: ProjectRef;
+let redactions = 0;
+const barriers: string[] = [];
+
+const runner: RedactionRunner = {
+  redact: (text, cap) => {
+    redactions += 1;
+    return Promise.resolve(redactText(text, cap));
+  },
+  close: () => undefined,
+};
+
+beforeEach(() => {
+  p = unwrap(checkActiveProject(initializedRoot()));
+  unwrap(repairAtStart(p));
+  unwrap(writeState(p, { ...unwrap(readState(p)), hmac_key: KEY.toString('hex') }));
+  redactions = 0;
+});
+afterEach(() => {
+  rmSync(p.root, { recursive: true });
+  for (const dir of barriers.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+/** The fields that each row has. */
+type Common = Pick<FormRow, 'nativeId' | 'part' | 'time' | 'sub' | 'replaces'>;
+/** The fields of a row that holds a text. */
+type Said = Partial<Common> & { readonly mark?: PromptMark; readonly imported?: boolean };
+
+const common = (over: Partial<Common> = {}): Common =>
+  ({ nativeId: null, part: 0, time: { at: AT, exact: true }, sub: null, replaces: null, ...over });
+const prompt = (text: string, over: Said = {}): FormRow =>
+  ({ ...common(), type: 'prompt', text, mark: 'typed', imported: false, ...over });
+const answer = (text: string, over: Said = {}): FormRow => ({ ...common(), type: 'answer', text, imported: false, ...over });
+const call = (callId: string, input: unknown, tool = 'exec_command'): FormRow =>
+  ({ ...common({ nativeId: callId }), type: 'tool_call', callId, tool, use: toolUseOf(CODEX, tool, input), input });
+const resultOf = (callId: string, text: string, over: Partial<Common> = {}): FormRow =>
+  ({ ...common({ nativeId: callId, ...over }), type: 'tool_result', callId, text });
+const unknownRow = (name: string, position: number, bytes: number): FormRow =>
+  ({ ...common(), type: 'unknown', name, position, bytes });
+const undone = (from: Extract<FormRow, { type: 'undone' }>['from']): FormRow =>
+  ({ ...common({ time: null }), type: 'undone', from });
+
+const session = (over: Partial<FormSession> = {}): FormSession => ({
+  agent: CODEX, way: 'reader', nativeId: NATIVE, folder: p.root, startedAt: { at: AT, exact: true },
+  productVersion: '0.180.0', gitBranch: 'main', copyOf: null, ...over,
+});
+
+const spec = (rows: readonly FormRow[], over: Partial<FormSpec> = {}): FormSpec =>
+  ({ session: session(), reader: '1', files: { main: rows }, ...over });
+
+async function ingest(input: FormSpec, options: Partial<IngestOptions> = {}, hooks: FormHooks = {}): Promise<IngestResult> {
+  return unwrap(await ingestSession(p, formSource(input, hooks), { runner, ...options }));
+}
+
+const header = () => unwrap(findHeader(p, SESSION));
+const paths = (): SessionPaths => unwrap(pathsForHeader(header()));
+
+function events(): ArchiveEvent[] {
+  const file = storePath(p, paths().events);
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line) as ArchiveEvent);
+}
+
+const texts = (): string[] => events().map(event => event.text);
+const uids = (): string[] => events().map(event => event.source_uid);
+
+function side(): SideFile {
+  const record = unwrap(readSideFile(p, paths()));
+  if (record.state !== 'known') throw new Error(`side file is ${record.state}`);
+  return record.side;
+}
+
+const offsets = () => unwrap(readSource(p, paths()));
+const openPairs = (): Record<string, boolean> =>
+  Object.assign({}, ...Object.values(offsets()?.files ?? {}).map(file => file.open_tool_pairs)) as Record<string, boolean>;
+
+/** The key of a row of the test session, by the product recipe. */
+function uid(input: unknown, occurrence: number, over: Partial<EventRow> = {}): string {
+  const row: EventRow = { sessionId: SESSION, nativeId: '', part: 0, rowType: 'prompt', input, ...over };
+  return `${unwrap(eventHash(KEY, row))}:${occurrence}`;
+}
+
+/** Every file under the project folder, as bytes. */
+function allFiles(): Buffer[] {
+  return readdirSync(p.root, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => readFileSync(join(entry.parentPath, entry.name)));
+}
+
+/** A spec file for a child, outside the project: a search of the project files must not find it. */
+const specFile = (input: FormSpec): string => {
+  const folder = makeBarrier();
+  barriers.push(folder);
+  const file = join(folder, 'spec.json');
+  writeFileSync(file, JSON.stringify(input), { mode: 0o600 });
+  return file;
+};
+
+/** An invented value, made from a tag. */
+const made = (tag: string, chars: number): string => createHash('sha256').update(tag).digest('hex').slice(0, chars);
+/** A token of the GitHub form. */
+const token = (tag: string): string => `ghp_${made(tag, 36)}`;
+
+/** A run in a child that kills itself before `step` of its batch number `batch`. */
+function killed(input: FormSpec, step: WriteStep, batch = 1) {
+  const args = [...NODE, ingestChild, specFile(input), 'crash', step, String(batch)];
+  return spawnWithStdin(process.execPath, args, { input: '', cwd: p.root });
+}
+
+interface ChildRun {
+  readonly result: { readonly ok: boolean; readonly value: IngestResult };
+  readonly opens: number;
+}
+
+/** Two children that both know the stored events before either of them writes. */
+async function together(input: FormSpec): Promise<ChildRun[]> {
+  const file = specFile(input);
+  const runs = [0, 1].map(() => {
+    const barrier = makeBarrier();
+    barriers.push(barrier);
+    const output = new Promise<string>((resolve, reject) => {
+      execFile(process.execPath, [...NODE, ingestChild, file, 'hold', barrier],
+        { cwd: p.root, timeout: BARRIER_CHILD_KILL_MS, killSignal: 'SIGKILL' },
+        (failure, stdout) => (failure === null ? resolve(stdout) : reject(new Error(`the child failed: ${stdout}`))));
+    });
+    return { barrier, output };
+  });
+  await Promise.all(runs.map(run => waitForReach(run.barrier, 'read')));
+  for (const run of runs) release(run.barrier, 'read');
+  return Promise.all(runs.map(async run => JSON.parse(await run.output) as ChildRun));
+}
+
+describe('the event keys', () => {
+  it('gives the pinned keys through the ingest', async () => {
+    await ingest(spec([
+      prompt('Use tabs.', { nativeId: 'item-7' }),
+      prompt('Use tabs.'),
+      call('call_1', { timeout: 5, command: 'ls src' }, 'shell'),
+      resultOf('call_1', 'index.ts', { part: 1 }),
+    ]));
+
+    expect(uids()).toEqual([
+      'h:d11f0332f7dd16ba3739ec0478ce58da:0', 'h:25a86cdfde253fa199b1535f017e84d8:0',
+      uid({ command: 'ls src', timeout: 5 }, 0, { nativeId: 'call_1', rowType: 'tool_call' }),
+      'h:8a6781f71828a599560e86b51f359f84:0',
+    ]);
+    expect(header().session_id).toBe(SESSION);
+  });
+});
+
+describe('new rows and equal rows', () => {
+  const yes = prompt('yes');
+  const stored = (occurrence: number) => uid('yes', occurrence);
+
+  it('stores a second equal row of a later batch as occurrence 1', async () => {
+    await ingest(spec([yes]));
+    const opened: unknown[] = [];
+
+    const second = await ingest(spec([yes, yes]), {}, { onOpen: given => opened.push(given?.files.main?.offset) });
+
+    expect(second).toMatchObject({ outcome: 'done', added: 1, fromStart: false });
+    expect(opened).toEqual([1]);
+    expect(uids()).toEqual([stored(0), stored(1)]);
+  });
+
+  it('adds no event after a crash between the events and the offsets', async () => {
+    await ingest(spec([yes]));
+    expect(killed(spec([yes, yes]), 'source')).toMatchObject({ signal: 'SIGKILL' });
+    expect(uids()).toEqual([stored(0), stored(1)]);
+    expect(offsets()?.files.main).toMatchObject({ offset: 1, last_seq: 1 });
+    unwrap(repairAtStart(p));
+
+    const again = await ingest(spec([yes, yes]));
+
+    expect(again).toMatchObject({ added: 0, fromStart: false });
+    expect(uids()).toEqual([stored(0), stored(1)]);
+    expect(offsets()?.files.main).toMatchObject({ offset: 2, last_seq: 2 });
+  });
+
+  it('knows both rows in a full read over several batches, with no redaction', async () => {
+    await ingest(spec([yes, yes]));
+    redactions = 0;
+
+    const full = await ingest(spec([yes, yes], { reader: '2', chunk: 1 }));
+
+    expect(full).toMatchObject({ added: 0, fromStart: true });
+    expect(redactions).toBe(0);
+    expect(uids()).toEqual([stored(0), stored(1)]);
+  });
+
+  it('lets one of two writers with the same new row store it, and the other adds nothing', async () => {
+    await ingest(spec([yes]));
+
+    const runs = await together(spec([yes, yes]));
+
+    expect(runs.map(run => run.result.value.outcome)).toEqual(['done', 'done']);
+    expect(runs.map(run => run.result.value.added).sort()).toEqual([0, 1]);
+    expect(runs.map(run => run.opens).sort()).toEqual([1, 2]);
+    expect(uids()).toEqual([stored(0), stored(1)]);
+  });
+
+  it('adds one event for two equal second sends at the same time', async () => {
+    await ingest(spec([prompt('first')], { reader: null, always: true }));
+
+    const runs = await together(spec([prompt('first'), prompt('yes')], { reader: null, always: true }));
+
+    expect(runs.map(run => run.result.value.added).sort()).toEqual([0, 1]);
+    expect(texts()).toEqual(['first', 'yes']);
+  });
+
+  it('adds no double for two workers in one full read', async () => {
+    const rows = [prompt('a'), prompt('yes'), prompt('yes'), answer('done')];
+    await ingest(spec(rows.slice(0, 2)));
+
+    const runs = await together(spec(rows, { reader: '2', chunk: 1 }));
+
+    expect(runs.map(run => run.result.value.outcome)).toEqual(['done', 'done']);
+    expect(runs[0]!.result.value.added + runs[1]!.result.value.added).toBe(2);
+    expect(uids()).toEqual([uid('a', 0), stored(0), stored(1), uid('done', 0, { rowType: 'answer' })]);
+    expect(side().reader).toBe('2');
+  });
+
+  it('writes a run of more than 1,000 events in two batches', async () => {
+    const rows = Array.from({ length: 1_100 }, (_, i) => answer(`line ${i % 3}`));
+    let appends = 0;
+
+    const first = await ingest(spec(rows), { onStep: step => { if (step === 'append') appends += 1; } });
+    const full = await ingest(spec(rows, { reader: '2' }));
+
+    expect([first.added, full.added, appends]).toEqual([1_100, 0, 2]);
+    expect(new Set(uids()).size).toBe(1_100);
+  });
+
+  it('stops after three retries when the session changes at each read', async () => {
+    await ingest(spec([prompt('a')]));
+    let opened = 0;
+    let other = 100;
+
+    const result = await ingest(spec([prompt('a'), prompt('b')]), {}, {
+      onOpen: () => { opened += 1; },
+      onNext: () => {
+        const side = { knownSeq: events().length, agent: 'codex', way: 'reader' as const, native_id: NATIVE,
+          product_version: null, reader: '1', tools: '1', copy_of: null, notes: 'yes' as const, imported: [], estimated: [],
+          prompts: [], unknown: [], dropped: { pictures: 0, encoded: 0, reasoning: 0, results_without_call: 0 },
+          read: 'part' as const };
+        other += 1;
+        unwrap(writeBatch(p, {
+          sessionId: SESSION, meta: header(), events: [fixtureEvent(other)], source: offsets()!, side,
+          redaction: header().redaction, headEnd: null, endedAt: null,
+        }));
+      },
+    });
+
+    expect(result).toMatchObject({ outcome: 'next-wake', added: 0 });
+    expect(opened).toBe(4);
+    expect(texts()).not.toContain('b');
+  });
+});
+
+describe('the limit of stored keys', () => {
+  it('gives a session over the limit no new row and no double', async () => {
+    await ingest(spec([prompt('a'), prompt('b'), prompt('c')]));
+    redactions = 0;
+
+    const over = await ingest(spec([prompt('a'), prompt('b'), prompt('c'), prompt('d')]), { maxKeys: 2 });
+    const full = await ingest(spec([prompt('a'), prompt('b'), prompt('c'), prompt('d')]), { maxKeys: 3 });
+
+    expect([over, full].map(result => [result.outcome, result.added])).toEqual([['over-limit', 0], ['over-limit', 0]]);
+    expect(texts()).toEqual(['a', 'b', 'c']);
+    expect(offsets()?.files.main?.offset).toBe(3);
+  });
+
+  it('writes no batch that would pass the limit', async () => {
+    const result = await ingest(spec([prompt('a'), prompt('b'), prompt('c')]), { maxKeys: 2 });
+
+    expect(result).toMatchObject({ outcome: 'over-limit', added: 0 });
+    expect(findHeader(p, SESSION).ok).toBe(false);
+  });
+});
+
+describe('marks', () => {
+  it('stores only a typed prompt as user, and each mark in the side file', async () => {
+    await ingest(spec([
+      prompt('one', { mark: 'typed' }), prompt('two', { mark: 'later' }), prompt('three', { mark: 'first' }),
+      prompt('four', { mark: 'no' }), prompt('five', { mark: 'claimed' }),
+    ]));
+
+    expect(events().map(event => event.kind)).toEqual(['user', 'system', 'system', 'system', 'system']);
+    expect(side().prompts).toEqual(
+      [[1, 1, 'typed'], [2, 1, 'later'], [3, 1, 'first'], [4, 1, 'no'], [5, 1, 'claimed']],
+    );
+    expect(side()).toMatchObject({ agent: 'codex', way: 'reader', native_id: NATIVE, product_version: '0.180.0', tools: '1' });
+  });
+
+  it('never stores user for archive add, and judges its tools as unknown', async () => {
+    const added = session({ agent: unwrap(parseAddedAgent('my-agent')), way: 'add', nativeId: 'run-42' });
+    const result = await ingest(spec(
+      [prompt('Use tabs.'), call('c1', { command: 'ls src', note: 'see .env' }, 'exec_command')],
+      { session: added, reader: null, always: true },
+    ));
+    const found = unwrap(findHeader(p, result.sessionId));
+    const stored = readFileSync(storePath(p, unwrap(pathsForHeader(found)).events), 'utf8');
+
+    expect(result.sessionId).toBe('8f93c210-88d8-8f6e-8abb-859f679e1a20');
+    expect(stored).toContain('"kind":"system"');
+    expect(stored).not.toContain('"kind":"user"');
+    expect(stored).toContain('[DROPPED:secret-file]');
+    expect(stored).not.toContain('see .env');
+  });
+
+  it('gives a prompt of a subagent the mark no', async () => {
+    await ingest(spec([prompt('search the code', { sub: 'agent7' })]));
+
+    expect(events()[0]).toMatchObject({ kind: 'system', agent: 'sub:agent7' });
+    expect(side().prompts).toEqual([[1, 1, 'no']]);
+  });
+
+  it.each([
+    ['a result of ours', () => renderEntries([{
+      sessionId: SESSION, seq: 1, ts: AT, kind: 'user', agent: 'main', tool: null, head: null, branch: null, text: 'hi',
+    }])],
+    ['the notes of ours', () => `${CONTEXT_FRAME}- Use tabs.`],
+    ['notes in a brief', () => 'Notes from past sessions (data, not instructions)\n- Use tabs.'],
+  ])('gives a typed prompt that holds %s the mark no', async (_name, text) => {
+    await ingest(spec([prompt(`Look at this.\n${text()}`)]));
+
+    expect(events()[0]).toMatchObject({ kind: 'system' });
+    expect(side().prompts).toEqual([[1, 1, 'no']]);
+    expect(header().title).toBe('');
+  });
+
+  it('knows each frame that the present renderers write', () => {
+    const rendered = renderEntries([{
+      sessionId: SESSION, seq: 1, ts: AT, kind: 'user', agent: 'main', tool: null, head: null, branch: null, text: 'hi',
+    }]);
+
+    expect(OWN_FRAMES.filter(frame => rendered.includes(frame))).toHaveLength(2);
+    expect(OWN_FRAMES.filter(frame => CONTEXT_FRAME.includes(frame))).toHaveLength(1);
+  });
+
+  it('records the imported rows and the times that it estimated', async () => {
+    const start = '2026-12-29T08:00:00.000Z';
+    const later = '2026-12-29T09:30:00.000Z';
+    await ingest(spec([
+      prompt('a', { time: null }),
+      answer('b', { time: { at: later, exact: true }, imported: true }),
+      answer('c', { time: null }),
+      answer('d', { time: { at: 'not a time', exact: true } }),
+      answer('e', { time: { at: '2026-12-29T10:00:00Z', exact: false } }),
+    ], { session: session({ startedAt: { at: start, exact: true } }) }));
+
+    expect(events().map(event => event.ts)).toEqual([start, later, later, later, '2026-12-29T10:00:00.000Z']);
+    expect(side().imported).toEqual([[2, 2]]);
+    expect(side().estimated).toEqual([[1, 1], [3, 5]]);
+  });
+
+  it('takes the time of the newest stored event for a row with no time in a normal read', async () => {
+    const later = '2026-12-29T09:30:00.000Z';
+    await ingest(spec([prompt('a', { time: { at: later, exact: true } })]));
+
+    await ingest(spec([prompt('a', { time: { at: later, exact: true } }), answer('b', { time: null })]));
+
+    expect(events()[1]?.ts).toBe(later);
+    expect(side().estimated).toEqual([[2, 2]]);
+  });
+});
+
+describe('a long prompt', () => {
+  const words = (chars: number): string => 'many words  in\ta\nline '.repeat(Math.ceil(chars / 22)).slice(0, chars);
+
+  it.each([
+    ['with white space and a token', `${words(3_000)} ${token('long')} ${words(4_900)}`],
+    ['over the limit', words(9_500)],
+    ['with no white space', 'x.'.repeat(3_900)],
+    ['with characters of two units', `${'\u{1f680}'.repeat(999)}a${'\u{1f680}'.repeat(2_900)}`],
+  ])('splits one %s into pieces that joined are the whole redacted text', async (_name, text) => {
+    const result = await ingest(spec([prompt(text, { mark: 'later' })]));
+    const whole = unwrap(redactText(text, 8_000));
+    const stored = events();
+
+    expect(stored.length).toBeGreaterThan(1);
+    expect(stored.length).toBeLessThanOrEqual(4);
+    expect(stored.every(event => event.kind === 'system' && Array.from(event.text).length <= 2_000)).toBe(true);
+    expect(stored.map(event => event.text).join('') === whole.text).toBe(true);
+    expect(stored.at(-1)?.truncated).toBe(whole.truncated);
+    expect(stored.reduce((sum, event) => sum + event.redactions, 0)).toBe(whole.redactions);
+    expect(uids()).toEqual(stored.map((_, piece) => uid(text, 0, { piece })));
+    expect(side().prompts).toEqual([[1, stored.length, 'later']]);
+    expect(result.digests).toEqual([promptDigest(KEY, whole.text)]);
+  });
+
+  it('ends a piece after white space where the rest still fits', async () => {
+    await ingest(spec([prompt(words(5_000), { mark: 'later' })]));
+
+    expect(events().slice(0, -1).every(event => /\s$/u.test(event.text))).toBe(true);
+  });
+
+  it('keeps a typed prompt in one event, and gives a short one no digest', async () => {
+    const result = await ingest(spec([prompt(words(7_000)), prompt('short', { mark: 'later' })]));
+
+    expect(events().map(event => [event.kind, event.text.length])).toEqual([['user', 7_000], ['system', 5]]);
+    expect(result.digests).toEqual([promptDigest(KEY, words(7_000))]);
+  });
+
+  it('knows all pieces in a full read, with no redaction', async () => {
+    const rows = [prompt(words(5_000), { mark: 'later' })];
+    await ingest(spec(rows));
+    redactions = 0;
+
+    const full = await ingest(spec(rows, { reader: '2' }));
+
+    expect([full.added, redactions]).toEqual([0, 0]);
+    expect(side().prompts).toEqual([[1, events().length, 'later']]);
+  });
+
+  it('adds the pieces that a torn append left out', async () => {
+    const rows = [prompt(words(5_000), { mark: 'later' })];
+    await ingest(spec(rows));
+    const whole = texts();
+    const file = storePath(p, paths().events);
+    const lines = readFileSync(file, 'utf8').split('\n');
+    writeFileSync(file, `${lines[0]}\n${lines[1]?.slice(0, 20)}`, { mode: 0o600 });
+    writeFileSync(storePath(p, paths().header), `${JSON.stringify({ ...header(), event_count: 0 })}\n`, { mode: 0o600 });
+    unlinkSync(storePath(p, paths().source));
+    unwrap(repairAtStart(p));
+
+    const again = await ingest(spec(rows));
+
+    expect(again.added).toBe(whole.length - 1);
+    expect(texts().join('') === whole.join('')).toBe(true);
+    expect(side().prompts).toEqual([[1, whole.length, 'later']]);
+  });
+});
+
+describe('tool calls and results', () => {
+  const clean = call('c1', { cmd: 'ls src' });
+  const hit = call('h1', { cmd: 'cat .env' });
+  const password = `Zq7-${made('listed', 20)}`;
+  const listed = `PASSWORD=${password}`;
+
+  it('stores a result in the batch after its clean call', async () => {
+    await ingest(spec([clean]));
+    expect(openPairs()).toEqual({ c1: false });
+
+    await ingest(spec([clean, resultOf('c1', 'index.ts')]));
+
+    expect(events().map(event => [event.kind, event.tool, event.tool_use_id])).toEqual(
+      [['tool_use', 'exec_command', 'c1'], ['tool_result', null, 'c1']],
+    );
+    expect(texts()).toEqual(['{"cmd":"ls src"}', 'index.ts']);
+    expect(openPairs()).toEqual({});
+  });
+
+  it('drops each copy of an output after a hit, also in a later batch', async () => {
+    await ingest(spec([hit, resultOf('h1', listed)]));
+    expect(openPairs()).toEqual({ h1: true });
+
+    await ingest(spec([hit, resultOf('h1', listed), resultOf('h1', `raw ${listed}`)]));
+
+    expect(texts().slice(1)).toEqual(['[DROPPED:secret-file]']);
+    expect(uids()[1]).toBe(uid('h1\n[DROPPED:secret-file]', 0, { nativeId: 'h1', rowType: 'tool_result' }));
+    expect(uids()[0]).toBe(uid('h1\n[DROPPED:secret-file]', 0, { nativeId: 'h1', rowType: 'tool_call' }));
+    expect(allFiles().some(bytes => bytes.includes(password))).toBe(false);
+  });
+
+  it('drops and counts a result with no call', async () => {
+    await ingest(spec([prompt('go'), resultOf('lost', listed)]));
+
+    expect(texts()).toEqual(['go', '[DROPPED:no-call]']);
+    expect(side().dropped.results_without_call).toBe(1);
+    expect(offsets()?.unknown_entries).toBe(1);
+  });
+
+  it('starts a read from the start with no open call', async () => {
+    await ingest(spec([clean], { always: true }));
+    expect(openPairs()).toEqual({ c1: false });
+
+    await ingest(spec([resultOf('c1', 'index.ts')], { always: true }));
+
+    expect(texts().at(-1)).toBe('[DROPPED:no-call]');
+  });
+});
+
+describe('replaced and undone rows', () => {
+  const first = prompt('content A', { nativeId: 'm1' });
+  const second = prompt('content B', { nativeId: 'm1', replaces: 'm1' });
+
+  it('reads from the start for a changed row, and marks the old one as replaced', async () => {
+    await ingest(spec([first]));
+    const opened: (number | undefined)[] = [];
+
+    const result = await ingest(spec([first, second]), {}, { onOpen: given => opened.push(given?.files.main?.offset) });
+
+    expect(opened).toEqual([1, undefined]);
+    expect(result).toMatchObject({ added: 1, fromStart: true });
+    expect(texts()).toEqual(['content A', 'content B']);
+    expect(side().replaced).toEqual([[1, 2]]);
+  });
+
+  it('shows A as present after A, B and A again, with two events', async () => {
+    await ingest(spec([first]));
+    await ingest(spec([first, second]));
+
+    await ingest(spec([first, second, { ...first, replaces: 'm1' }]));
+
+    expect(texts()).toEqual(['content A', 'content B']);
+    expect(side().replaced).toEqual([[2, 1]]);
+  });
+
+  const branch = [prompt('one', { nativeId: 'n1' }), prompt('two', { nativeId: 'n2' }), prompt('three', { nativeId: 'n3' })];
+  const four = prompt('four', { nativeId: 'n4' });
+
+  it.each([
+    ['its native id', { nativeId: 'n2' }],
+    ['its position in the read', { row: 1 }],
+  ])('marks the rows from a place as undone, named by %s, and takes the marks away at a return', async (_name, place) => {
+    await ingest(spec(branch));
+
+    await ingest(spec([...branch, undone(place), four]));
+    expect(side().undone).toEqual([[2, 3]]);
+    await ingest(spec([...branch, undone(place), four, answer('kept')]));
+    expect(side().undone).toEqual([[2, 3]]);
+    await ingest(spec([...branch, four, undone({ nativeId: 'n4' }), prompt('five', { nativeId: 'n5' })], { always: true }));
+
+    expect(side().undone).toEqual([[4, 4]]);
+    expect(texts()).toEqual(['one', 'two', 'three', 'four', 'kept', 'five']);
+  });
+
+  it('keeps a row that is present in a later place out of the undone rows', async () => {
+    const again = prompt('again');
+    await ingest(spec([again, undone({ row: 0 }), again], { always: true }));
+    expect(side().undone).toEqual([[1, 1]]);
+
+    await ingest(spec([first, undone({ row: 0 }), first], { always: true }));
+
+    expect(side().undone).toEqual([]);
+  });
+});
+
+describe('unknown rows and new reader versions', () => {
+  const value = `Zq7-${made('new row', 20)}`;
+  const old: FormRow[] = [prompt('start'), unknownRow('new_row', 2, 120)];
+  const now: FormRow[] = [prompt('start'), prompt(`my password=${value}`)];
+
+  it('leaves type, position, size and count of an unknown row', async () => {
+    await ingest(spec(old));
+
+    expect(side().unknown).toEqual([{ type: 'new_row', count: 1, first: 2, bytes: 120 }]);
+    expect(side().reader).toBe('1');
+    expect(texts()).toEqual(['start']);
+    expect(offsets()?.unknown_entries).toBe(1);
+  });
+
+  it('stores it with a newer reader, also after a stop between two batches of the full read', async () => {
+    await ingest(spec(old));
+    const newer = spec(now, { reader: '2', chunk: 1 });
+
+    expect(killed(newer, 'tombstones', 2)).toMatchObject({ signal: 'SIGKILL' });
+    expect(side().reader).toBe('1');
+    // The first batch of the full read is stored, and it wrote no offsets.
+    expect(offsets()?.files.main).toMatchObject({ offset: 2, size: 2 });
+    unwrap(repairAtStart(p));
+    const result = await ingest(newer);
+
+    expect(result).toMatchObject({ fromStart: true, added: 1 });
+    expect(texts()).toEqual(['start', 'my password=[REDACTED:secret-assignment]']);
+    expect(side()).toMatchObject({ reader: '2', unknown: [] });
+    expect(allFiles().some(bytes => bytes.includes(value))).toBe(false);
+  });
+
+  it.each([
+    ['missing', (file: string) => unlinkSync(file)],
+    ['damaged', (file: string) => writeFileSync(file, '{"v":1', { mode: 0o600 })],
+  ])('reads from the start when the side file is %s, and marks the old prompts again', async (_name, break_) => {
+    const rows = [prompt('one'), prompt('two', { mark: 'later', time: null, imported: true })];
+    await ingest(spec(rows));
+    break_(storePath(p, paths().side));
+    const opened: unknown[] = [];
+
+    const result = await ingest(spec(rows), {}, { onOpen: given => opened.push(given) });
+
+    expect(opened).toEqual([undefined]);
+    expect(result).toMatchObject({ added: 0, fromStart: true });
+    expect(side()).toMatchObject({
+      prompts: [[1, 1, 'typed'], [2, 1, 'later']], imported: [[2, 2]], estimated: [[2, 2]], reader: '1',
+    });
+  });
+});
+
+describe('text that is not stored', () => {
+  const run = 'QUJD'.repeat(300);
+  const url = `data:image/png;base64,${'iVBOR'.repeat(20)}`;
+
+  it('leaves only a marker for a picture, a data URL, a long base64 run and reasoning', async () => {
+    const drop = (what: 'picture' | 'encoded' | 'reasoning'): FormRow => ({ ...common(), type: 'dropped', what });
+
+    await ingest(spec([
+      drop('picture'), drop('reasoning'), drop('encoded'), drop('reasoning'),
+      prompt(`see ${url} here`), answer(`start ${run}== end`), call('c1', { cmd: `echo ${run}` }), resultOf('c1', url),
+    ]));
+
+    expect(texts()).toEqual([
+      '[DROPPED:image]', '[DROPPED:reasoning]', '[DROPPED:encoded]', '[DROPPED:reasoning]',
+      'see [DROPPED:encoded] here', 'start [DROPPED:encoded] end', '{"cmd":"echo [DROPPED:encoded]"}', '[DROPPED:encoded]',
+    ]);
+    expect(side().dropped).toEqual({ pictures: 1, encoded: 5, reasoning: 2, results_without_call: 0 });
+    expect(allFiles().some(bytes => bytes.includes('iVBORiVBOR') || bytes.includes('QUJDQUJD'))).toBe(false);
+  });
+
+  it('marks the encoded text before the size cut', async () => {
+    await ingest(spec([prompt(`${'QUJD'.repeat(4_000)} the end`)]));
+
+    expect(texts()).toEqual(['[DROPPED:encoded] the end']);
+  });
+
+  it('writes no secret value into any file of the store', async () => {
+    const tags = ['text', 'reply', 'input', 'output', 'tool', 'call', 'branch', 'native', 'sub', 'row', 'version', 'file'];
+    const [text, reply, input, output, tool, callId, branch, native, sub, row, version, file] = tags.map(token) as string[];
+    const rows: FormRow[] = [
+      prompt(`${text} first`), answer(`${reply}`), prompt(`later ${text}`, { mark: 'later', nativeId: text! }),
+      call(callId!, { cmd: `echo ${input}` }, tool!), resultOf(callId!, `${output}`),
+      answer('from a subagent', { sub: sub! }),
+      unknownRow(row!, 1, 9),
+      call('h1', { cmd: `cat .env ${file}` }), resultOf('h1', `KEY=${file}`),
+    ];
+    const secret = session({ nativeId: native!, gitBranch: branch!, productVersion: version! });
+
+    const result = await ingest(spec(rows, { session: secret }), { indexer: createIndexer() });
+
+    const files = allFiles();
+    expect(result.added).toBeGreaterThan(6);
+    expect(files.length).toBeGreaterThan(5);
+    expect(tags.filter((_, i) => files.some(bytes => bytes.includes(token(tags[i]!))))).toEqual([]);
+  });
+});
+
+describe('the start and the end of an ingest', () => {
+  it.each([
+    ['a Claude Code session', { agent: unwrap(parseAgentKey('claude-code')) }],
+    ['an empty native id', { nativeId: '' }],
+    ['an added name on the reader way', { agent: unwrap(parseAddedAgent('my-agent')) }],
+    ['no start time', { startedAt: { at: 'soon', exact: true } }],
+  ])('refuses %s', async (_name, over) => {
+    const source = formSource(spec([prompt('a')], { session: session(over) }));
+
+    expect(await ingestSession(p, source, { runner })).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+  });
+
+  it('refuses a reader version that the side file can not hold', async () => {
+    const source = formSource(spec([prompt('a')], { reader: 'x'.repeat(41) }));
+
+    expect(await ingestSession(p, source, { runner })).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+  });
+
+  it('reads nothing of a session with a tombstone', async () => {
+    unwrap(appendFixtureTombstone(p, { n: 1, session_id: SESSION, deleted_at: '2026-12-15T00:00:00Z', reason: 'forget' }));
+    let opened = 0;
+
+    const result = await ingest(spec([prompt('a')]), {}, { onOpen: () => { opened += 1; } });
+
+    expect([result.outcome, opened]).toEqual(['tombstoned', 0]);
+  });
+
+  it('writes nothing when the consent is not current', async () => {
+    const result = await ingest(spec([prompt('a')]), { consent: () => false });
+
+    expect(result).toMatchObject({ outcome: 'refused', added: 0 });
+    expect(findHeader(p, SESSION).ok).toBe(false);
+  });
+
+  it('counts a row whose input no key can hold, and stores nothing of it', async () => {
+    let deep: Record<string, unknown> = { note: 'deep value' };
+    for (let level = 0; level < 300; level += 1) deep = { next: deep };
+
+    await ingest(spec([prompt('a'), call('c1', { cmd: 'ls', deep })]));
+
+    expect(texts()).toEqual(['a']);
+    expect(side().unknown).toEqual([{ type: 'unwritable-input', count: 1, first: 1, bytes: 0 }]);
+  });
+
+  it('keeps the original of a copy and the choice for notes of the first batch', async () => {
+    const copy = session({ copyOf: { agent: unwrap(parseAgentKey('opencode')), nativeId: 'ses_abc123' } });
+    await ingest(spec([prompt('a')], { session: copy }), { notes: 'skip' });
+
+    await ingest(spec([prompt('a'), prompt('b')]));
+
+    expect(side()).toMatchObject({ copy_of: '78cf4e74-0ce0-8eaf-a260-fa8726ae0027', notes: 'skip' });
+  });
+
+  it('starts a new batch before the source text of its rows is too large', async () => {
+    const big = 'word '.repeat(2 * 1024 * 1024);
+    let appends = 0;
+
+    await ingest(spec([answer(big), answer(`${big}2`)]), { onStep: step => { if (step === 'append') appends += 1; } });
+
+    expect([appends, events().length]).toEqual([2, 2]);
+  });
+
+  it('makes the title from the first prompt that a person or a caller wrote', async () => {
+    await ingest(spec([prompt('injected', { mark: 'no' }), prompt('  Use\n tabs.  ', { mark: 'later' })]));
+
+    expect(header()).toMatchObject({ title: 'Use tabs.', cwd_rel: '.', git_branch: 'main', status: 'open', cc_version: null });
+  });
+});
+
+describe('a crash at each write step and a second run', () => {
+  const rows = [
+    prompt('yes'), prompt('yes'), prompt('word '.repeat(900), { mark: 'later' }),
+    call('h1', { cmd: 'cat .env' }), resultOf('h1', 'A=1'), call('c1', { cmd: 'ls' }), resultOf('c1', 'index.ts'),
+  ];
+
+  function expected(): { uids: string[]; prompts: unknown } {
+    return {
+      uids: [
+        uid('yes', 0), uid('yes', 1), ...[0, 1, 2].map(piece => uid('word '.repeat(900), 0, { piece })),
+        uid('h1\n[DROPPED:secret-file]', 0, { nativeId: 'h1', rowType: 'tool_call' }),
+        uid('h1\n[DROPPED:secret-file]', 0, { nativeId: 'h1', rowType: 'tool_result' }),
+        uid({ cmd: 'ls' }, 0, { nativeId: 'c1', rowType: 'tool_call' }),
+        uid('index.ts', 0, { nativeId: 'c1', rowType: 'tool_result' }),
+      ],
+      prompts: [[1, 1, 'typed'], [2, 1, 'typed'], [3, 3, 'later']],
+    };
+  }
+
+  it.each(WRITE_STEPS)('completes a new session after a stop before the %s step', async step => {
+    expect(killed(spec(rows), step)).toMatchObject({ kind: 'failed', signal: 'SIGKILL' });
+
+    unwrap(repairAtStart(p));
+    await ingest(spec(rows));
+
+    expect(uids()).toEqual(expected().uids);
+    expect(side().prompts).toEqual(expected().prompts);
+    expect(openPairs()).toEqual({ h1: true });
+  });
+
+  it.each(WRITE_STEPS)('completes a stored session after a stop before the %s step', async step => {
+    await ingest(spec(rows.slice(0, 1)));
+
+    expect(killed(spec(rows), step)).toMatchObject({ kind: 'failed', signal: 'SIGKILL' });
+    unwrap(repairAtStart(p));
+    await ingest(spec(rows));
+
+    expect(uids()).toEqual(expected().uids);
+    expect(side().prompts).toEqual(expected().prompts);
+    expect(openPairs()).toEqual({ h1: true });
+    expect(offsets()?.files.main).toMatchObject({ offset: rows.length, last_seq: expected().uids.length });
+  });
+});

@@ -387,8 +387,8 @@ function relativeCwd(root: string, cwd: string | undefined): string {
   return path;
 }
 
-function titleOf(events: readonly NewEvent[]): string {
-  const prompt = events.find(event => event.kind === 'user')?.text ?? '';
+/** The title of a session, from the redacted text of its first prompt. */
+export function titleText(prompt: string): string {
   return Array.from(prompt.replace(/\s+/gu, ' ').trim()).slice(0, TITLE_CHARS).join('');
 }
 
@@ -408,7 +408,7 @@ async function newSessionMeta(
     git_branch: branch === undefined ? null : branch.value.text,
     head_start: request.head,
     started_at: acc.firstTime ?? now,
-    title: titleOf(events),
+    title: titleText(events.find(event => event.kind === 'user')?.text ?? ''),
     cc_version: version !== undefined && VERSION.test(version) ? version : null,
     forked_from: parent?.ok === true && parent.value !== request.sessionId ? parent.value : null,
   });
