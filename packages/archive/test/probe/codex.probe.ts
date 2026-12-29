@@ -518,10 +518,12 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}`, () => {
         { text: 'Invented helper answer.', when: body => inputOf(body).includes(SUB_PROMPT) && !inputOf(body).includes('call_spawn') },
         { text: 'Invented answer six.', when: body => inputOf(body).includes('call_spawn') },
       ]);
-      // The helper runs on its own, so wait until it took its reply and each file has the end of a turn.
+      // The helper runs on its own, so wait until it took its reply, each file has the end of a turn, and the file of
+      // the parent has the report of the helper. That report comes after the last turn of the helper.
       for (let at = 0; at < 100; at += 1) {
         const ended = rolloutFiles().every(name => readFileSync(join(codexHome, name), 'utf8').includes('"task_complete"'));
-        if (model.waiting() === 0 && ended) break;
+        const reported = readFileSync(session.file, 'utf8').includes('subagent_notification');
+        if (model.waiting() === 0 && ended && reported) break;
         await pause(200);
       }
     }
