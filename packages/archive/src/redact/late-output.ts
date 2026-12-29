@@ -7,7 +7,8 @@ import { normalPath, withoutJsonEscapes } from './secret-glob.js';
  * to the command by the task id. The output of a task that is not known is dropped, because its command can not be judged.
  *
  * Codex has the same case: the first result of `exec_command` names the session of a command that still runs, and
- * `write_stdin` takes that session id and brings back the later output.
+ * `write_stdin` takes that session id and brings back the later output. Its other tools that bring later output name
+ * no command, so their output is always dropped.
  */
 
 /** The tasks that a source file keeps between captures. The output of an older task is then dropped as not known. */
@@ -33,6 +34,8 @@ const WORD_SEPARATORS = /[\s;&|<>()`"'=\\]+/u;
 const COMPLETED_NAME = /[^\w-]/u;
 // The tool of Codex that brings back the later output of a command, and the forms of the session id.
 const SESSION_OUTPUT_TOOL = 'write_stdin';
+// Its tools that bring the output of a script or the report of a subagent, which no argument binds to a command.
+const UNBOUND_OUTPUT_TOOL = /(?:^|\.)(?:wait|wait_agent|close_agent|resume_agent)$/u;
 const SESSION_ID = /^\d{1,19}$/u;
 const RUNNING_SESSION = /^Process running with session ID (\d{1,19})$/mu;
 const OUTPUT_MARK = '\nOutput:\n';
@@ -150,6 +153,7 @@ export function createRunningSessions(agent: string, stored: Readonly<Record<str
   const applies = agent === 'codex';
   return {
     drops(tool, input, hit) {
+      if (applies && UNBOUND_OUTPUT_TOOL.test(tool)) return true;
       if (!applies || tool !== SESSION_OUTPUT_TOOL) return hit;
       const id = sessionOf(input);
       if (id === undefined) return true;
