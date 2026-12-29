@@ -192,24 +192,29 @@ function workFolders(
   return ok({ folders: all.slice(0, MAX_CACHE_FOLDERS), limited: all.length > MAX_CACHE_FOLDERS });
 }
 
+/** `unknown` is a file of which there is no answer now. */
+type Access = 'yes' | 'tracked' | 'unknown';
+
 /**
- * True if each file of the session may be read. A file inside the project folder, or inside a work folder, is read
+ * Whether the files of the session may be read. A file inside the project folder, or inside a work folder, is read
  * only if Git says that it is not tracked, so that no file of the project stands for a session. Git is asked in the
  * folder of the file, so the nearest repository answers.
  */
-function mayRead(round: Round, session: ListedSession): boolean {
+function mayRead(round: Round, session: ListedSession): Access {
   const holders = [round.p.root, ...round.folders];
-  return session.files.every(({ path }) => {
+  for (const { path } of session.files) {
     let real: string;
     try {
       real = realpathSync(path);
     } catch {
-      return false;
+      return 'unknown';
     }
-    if (!holders.some(folder => real.startsWith(`${folder}${sep}`))) return true;
+    if (!holders.some(folder => real.startsWith(`${folder}${sep}`))) continue;
     const tracked = gitTracked(dirname(real), basename(real));
-    return tracked.ok && !tracked.value;
-  });
+    if (!tracked.ok) return 'unknown';
+    if (tracked.value) return 'tracked';
+  }
+  return 'yes';
 }
 
 const digestOf = (round: Round, agent: Agent, nativeId: string): string =>
@@ -231,7 +236,7 @@ function originOf(round: Round, agent: Agent, nativeId: string): Result<Origin> 
     if (isFatal(header.error.code)) return header;
   }
   const listed = round.listed.get(key);
-  if (listed === undefined || !mayRead(round, listed.session)) return keep('unknown');
+  if (listed === undefined || mayRead(round, listed.session) !== 'yes') return keep('unknown');
   const head = agent.reader.head(listed.session, round.hmac);
   return keep(head.ok && head.value.nativeId === nativeId ? head.value : 'unknown');
 }
@@ -285,7 +290,12 @@ const ownerOf = (round: Round, folder: string): Result<SessionFolderOwner> =>
 /** Read the start of a session, check its project and decide. Nothing else of the file is read. */
 function checkSession(round: Round, found: Found): Result<void> {
   const { agent, session, key } = found;
-  if (!mayRead(round, session)) return ok(undefined);
+  const access = mayRead(round, session);
+  if (access !== 'yes') {
+    // The mark keeps such a session from the front of the next rounds.
+    set(round, key, access === 'tracked' ? { kind: 'bad', sig: found.sig } : notOurs(round, key, err('GIT_FAILED')));
+    return ok(undefined);
+  }
   const head = agent.reader.head(session, round.hmac);
   if (!head.ok) {
     set(round, key, unread(round, found, head.error.code));
@@ -550,8 +560,11 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   if (work.value.limited) reached.add('folders');
 
   const knownOnly = options.knownOnly === true;
-  // A round that keeps nothing yet goes on, so each round has progress.
-  const stopped = (): boolean => round.changed.size > 0 && options.interrupted?.() === true;
+  // Asked each time. A round that keeps nothing yet goes on, so each round has progress.
+  const stopped = (): boolean => {
+    const asked = options.interrupted?.() === true;
+    return asked && round.changed.size > 0;
+  };
   let checks = 0;
   for (const found of round.listed.values()) {
     if (knownOnly || !needsCheck(round, found)) continue;
@@ -598,7 +611,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
       reached.add('round');
       break;
     }
-    if (!mayRead(round, found.session)) continue;
+    if (mayRead(round, found.session) !== 'yes') continue;
     const read = await readSession(round, found, entry, notes.has(found.key) ? 'yes' : 'skip');
     if (!read.ok) return read;
     set(round, found.key, read.value.entry);

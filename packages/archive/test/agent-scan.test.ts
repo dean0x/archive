@@ -634,7 +634,7 @@ describe('the scan', () => {
       expect([stored(1, 2), calls.head, existsSync(marker)]).toEqual([[false, true], [thread(2)], false]);
     });
 
-    it('reads no file inside a project where Git gives no answer', async () => {
+    it('reads no file inside a project where Git gives no answer, and keeps that it had none', async () => {
       const root = p.root;
       p = unwrap(checkActiveProject(initializedRoot()));
       unwrap(repairAtStart(p));
@@ -642,10 +642,71 @@ describe('the scan', () => {
       mine(1);
       init();
 
-      await run();
+      const report = await run();
 
-      expect(stored(1)).toEqual([false]);
+      expect([stored(1), entries(), counts(report)?.noAnswer])
+        .toEqual([[false], [{ kind: 'open', tries: 1, pass: '' }], 1]);
       rmSync(root, { recursive: true });
+    });
+
+    it('keeps that a file whose path can not be resolved had no answer', async () => {
+      mine(1);
+      init();
+      const gone: AgentReader = {
+        ...codex,
+        list: (at, limits) => {
+          const listing = codex.list(at, limits);
+          for (const file of listing.ok ? listing.value.sessions.flatMap(session => session.files) : []) rmSync(file.path);
+          return listing;
+        },
+      };
+
+      await run({ readers: [gone] });
+
+      expect(entries().map(entry => entry.kind)).toEqual(['open']);
+    });
+
+    it('marks tracked files, so that they do not stay in front of a session that may be read', async () => {
+      codexHome = join(p.root, 'agent-home');
+      const tracked = [1, 2, 3].map(n => mine(n));
+      runGit(p.root, ['add', '--', ...tracked]);
+      codexHome = outside;
+      mine(4);
+      codexHome = join(p.root, 'agent-home');
+      const both: AgentReader = {
+        ...codex,
+        list: (at, limits) => {
+          const inside = unwrap(codex.list(at, limits));
+          const free = unwrap(codex.list([join(outside, 'sessions')], limits));
+          return ok({ sessions: [...inside.sessions, ...free.sessions], limited: false });
+        },
+      };
+      init();
+      const scan = () => run({ readers: [both], limits: { checks: 3 } });
+
+      await scan();
+      expect([stored(4), entries().map(entry => entry.kind)]).toEqual([[false], ['bad', 'bad', 'bad']]);
+      await scan();
+
+      expect(stored(1, 4)).toEqual([false, true]);
+    });
+
+    it('asks at each check whether to stop', async () => {
+      for (const n of [1, 2, 3]) mine(n);
+      init();
+      let asked = 0;
+      const askedAt: number[] = [];
+      const readers: readonly AgentReader[] = [{
+        ...codex,
+        head: (session, key) => {
+          askedAt.push(asked);
+          return codex.head(session, key);
+        },
+      }];
+
+      await run({ readers, interrupted: () => { asked += 1; return false; } });
+
+      expect(askedAt).toEqual([1, 2, 3]);
     });
   });
 
