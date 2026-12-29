@@ -1,11 +1,13 @@
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ERROR_MESSAGES, NAMES } from '@internal/contract';
+import { ERROR_MESSAGES, NAMES, ok } from '@internal/contract';
 import type { ErrorCode, ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { checkAdoptable, storePath } from '../../archive/src/guards.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { createIndexer } from '../../archive/src/index/writer.js';
+import { HELD_PATH } from '../../archive/src/store/paths.js';
 import { readState } from '../../archive/src/store/state.js';
 import { writeBatch } from '../../archive/src/store/writer.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -134,4 +136,16 @@ it('keeps recall, redaction, forget and purge available with consent off', () =>
   expect(cli(root, 'forget', SESSION)).toMatchObject({ kind: 'clean' });
   expect(cli(root, 'uninstall', '--purge')).toMatchObject({ kind: 'clean' });
   expect(existsSync(p.storeDir)).toBe(false);
+});
+
+it('keeps a store with a held list adoptable, and a purge removes the list', () => {
+  captureIndexed(p, SESSION, [{ text: 'a line that is long enough to leave a digest' }]);
+  expect(cli(root, 'forget', SESSION)).toMatchObject({ kind: 'clean' });
+  const held = storePath(p, HELD_PATH);
+  expect(existsSync(held)).toBe(true);
+  expect(checkAdoptable(p)).toEqual(ok(undefined));
+
+  expect(cli(root, 'uninstall', '--purge')).toMatchObject({ kind: 'clean' });
+
+  expect([existsSync(held), existsSync(p.storeDir)]).toEqual([false, false]);
 });
