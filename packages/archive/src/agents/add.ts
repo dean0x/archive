@@ -1,16 +1,24 @@
-import { NAMES, ok } from '@internal/contract';
-import type { ErrorCode, ProjectRef, Result, SessionId } from '@internal/contract';
+import { NAMES, ok, parseSessionId } from '@internal/contract';
+import type { AgentWay, ErrorCode, ProjectRef, Result, SessionId } from '@internal/contract';
 import { sessionFolderOwner } from '../capture/source-root.js';
 import type { RootCache } from '../capture/source-root.js';
+import { spawnWorker } from '../capture/spawn.js';
+import type { SpawnFunction } from '../capture/spawn.js';
+import { CAPTURE_HOLD_MS } from '../deadline.js';
 import { createIndexer } from '../index/writer.js';
+import { withLock } from '../lock.js';
 import { createRedactionRunner, runnerPool } from '../redact/runner.js';
 import type { RedactionRunner, ThreadRunner } from '../redact/runner.js';
+import { findHeader } from '../store/headers.js';
+import { appendHeld, readHeld } from '../store/held.js';
 import { repairAtStart } from '../store/repair.js';
 import { readState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
+import { LOCK_WAIT_MS } from '../store/writer.js';
 import type { Indexer, WriteStep } from '../store/writer.js';
 import { readCache, updateCache, writeCache } from './cache.js';
 import type { AddCount } from './cache.js';
+import { isOtherAgent } from './copies.js';
 import { readDecision } from './decision.js';
 import type { FormSource } from './form.js';
 import { cacheDigest, sessionIdFor } from './identity.js';
@@ -18,6 +26,7 @@ import { ingestSession } from './ingest.js';
 import type { IngestOptions, IngestResult } from './ingest.js';
 import { FORM_REASONS, parsePublicForm } from './public-form.js';
 import type { FormRefusal, PublicSession } from './public-form.js';
+import { raiseWake } from './wake.js';
 
 /**
  * `archive add`: one send of one session in the public form. The tests run in this order: the caller, the form, the
@@ -303,4 +312,85 @@ export async function addSession(p: ProjectRef, bytes: Uint8Array, options: AddO
 
   const sent = await send(p, sourceOf(session, (options.clock ?? Date.now)()), bytes.length, options);
   return reportOf(p, session, sent, options);
+}
+
+/** The line that says why a session is not let in. */
+export const HELD_REFUSALS = Object.freeze({
+  id: 'add --held takes one full session id of another agent',
+  notHeld: 'the session is not held',
+  stored: 'the session has stored events',
+});
+
+export interface LetInOptions {
+  readonly env: NodeJS.ProcessEnv;
+  /** The absolute path of the bin that the worker runs. */
+  readonly entry: string;
+  readonly spawn?: SpawnFunction;
+  readonly waitMs?: number;
+  readonly clock?: () => number;
+}
+
+export type LetInReport =
+  | {
+    readonly outcome: 'let-in';
+    readonly sessionId: SessionId;
+    /** A held session of `add` has no source that the worker can read, so it is sent again. */
+    readonly way: AgentWay;
+    /** False if the worker did not start. The line stays, and the next worker sees it. */
+    readonly started: boolean;
+  }
+  | { readonly outcome: 'refused'; readonly code: ErrorCode; readonly detail: string | null };
+
+type Barred = Refusal | { readonly way: AgentWay };
+
+/** Each test that can change, and the one write. The caller holds the main lock. */
+function writeLetIn(p: ProjectRef, sessionId: SessionId): Result<Barred> {
+  const cache = readCache(p);
+  if (!cache.ok) return cache;
+  const entry = [...cache.value.sessions.values()].find(
+    found => found.kind === 'ours' && found.state === 'held' && found.id === sessionId,
+  );
+  const agent = entry?.kind === 'ours' ? entry.agent : undefined;
+  const barred = decisionRefusal(p, agent);
+  if (barred !== null) return ok(barred);
+  if (entry === undefined) return ok({ code: 'NOT_FOUND', detail: HELD_REFUSALS.notHeld });
+  const header = findHeader(p, sessionId);
+  if (!header.ok && header.error.code !== 'NOT_FOUND') return header;
+  if (header.ok && header.value.event_count > 0) return ok({ code: 'BAD_INPUT', detail: HELD_REFUSALS.stored });
+  const tombstones = readTombstones(p);
+  if (!tombstones.ok) return tombstones;
+  if (tombstones.value.some(tombstone => tombstone.session_id === sessionId)) {
+    return ok({ code: 'BAD_INPUT', detail: ADD_REFUSALS.forgotten });
+  }
+  const held = readHeld(p);
+  if (!held.ok) return held;
+  if (!held.value.letIn.has(sessionId)) {
+    const written = appendHeld(p, [{ v: 1, let_in: sessionId }]);
+    if (!written.ok) return written;
+  }
+  return ok({ way: agent === undefined ? 'reader' : 'add' });
+}
+
+/** `add --held`: let one held session in and start the worker. It reads no input. */
+export function letInSession(p: ProjectRef, id: unknown, options: LetInOptions): LetInReport {
+  const no = (code: ErrorCode, detail: string | null = null): LetInReport => ({ outcome: 'refused', code, detail });
+  if (options.env[NAMES.internalEnv] === '1') return no('NOT_ACTIVE', ADD_REFUSALS.internal);
+  const parsed = parseSessionId(id);
+  if (!parsed.ok || !isOtherAgent(parsed.value)) return no('BAD_INPUT', HELD_REFUSALS.id);
+  const sessionId = parsed.value;
+  // A test that refuses takes no lock first.
+  const early = decisionRefusal(p, undefined);
+  if (early !== null) return no(early.code, early.detail);
+  const { waitMs = LOCK_WAIT_MS, clock } = options;
+  const done = withLock(
+    p, waitMs, CAPTURE_HOLD_MS, () => writeLetIn(p, sessionId), clock === undefined ? undefined : { clock },
+  );
+  if (!done.ok) return no(done.error.code);
+  if ('code' in done.value) return no(done.value.code, done.value.detail);
+  const { way } = done.value;
+  // The scan reads a session of a reader when a full scan is due, and the flag makes the worker wait for it.
+  if (way === 'reader') raiseWake(p);
+  const { entry, env, spawn } = options;
+  const started = spawnWorker(p, { entry, env, reason: 'command', ...(spawn === undefined ? {} : { spawn }) });
+  return { outcome: 'let-in', sessionId, way, started: started.ok };
 }

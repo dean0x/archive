@@ -1,7 +1,7 @@
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
-import { addSession as send } from './agents/add.js';
-import type { AddOptions, AddReport } from './agents/add.js';
+import { addSession as send, letInSession as letIn } from './agents/add.js';
+import type { AddOptions, AddReport, LetInOptions, LetInReport } from './agents/add.js';
 import { readConsent } from './capture/consent.js';
 import { forgetSessions } from './forget.js';
 import type { ForgetPlanned, ForgetReport } from './forget.js';
@@ -85,6 +85,19 @@ export async function addSession(p: ProjectRef, bytes: unknown, options: unknown
   return ok(await send(p, bytes, options as AddOptions));
 }
 
-export type { AddOptions, AddReport };
+/** `archive add --held`. */
+export function letInSession(p: ProjectRef, sessionId: unknown, options: unknown): Result<LetInReport> {
+  try {
+    if (typeof sessionId !== 'string' || typeof options !== 'object' || options === null) return err('BAD_INPUT');
+    if (typeof Reflect.get(options, 'env') !== 'object' || typeof Reflect.get(options, 'entry') !== 'string') {
+      return err('BAD_INPUT');
+    }
+  } catch {
+    return err('BAD_INPUT');
+  }
+  return ok(letIn(p, sessionId, options as LetInOptions));
+}
+
+export type { AddOptions, AddReport, LetInOptions, LetInReport };
 export { matchSessions } from './match.js';
 export type { MatchReport } from './match.js';

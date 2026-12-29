@@ -10,12 +10,14 @@ import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import type { FormSpec } from '../../../tests/helpers/form-source.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
-import { ADD_DAY_BYTES, ADD_DAY_SESSIONS, ADD_REFUSALS, addSession } from '../src/agents/add.js';
-import type { AddOptions, AddReport } from '../src/agents/add.js';
+import { ADD_DAY_BYTES, ADD_DAY_SESSIONS, ADD_REFUSALS, HELD_REFUSALS, addSession, letInSession } from '../src/agents/add.js';
+import type { AddOptions, AddReport, LetInOptions, LetInReport } from '../src/agents/add.js';
 import { readCache, writeCache } from '../src/agents/cache.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { parsePublicForm } from '../src/agents/public-form.js';
 import type { RootCache } from '../src/capture/source-root.js';
+import type { SpawnFunction } from '../src/capture/spawn.js';
+import { wakeRaised } from '../src/agents/wake.js';
 import { forgetSessions } from '../src/forget.js';
 import { storePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
@@ -24,7 +26,7 @@ import { LISTED_FILE_DROP, NO_CALL_DROP } from '../src/redact/secret-files.js';
 import { readSideFile } from '../src/store/agent-file.js';
 import { findHeader } from '../src/store/headers.js';
 import { appendHeld } from '../src/store/held.js';
-import { AGENTS_CACHE_PATH, AGENTS_PATH, pathsForHeader } from '../src/store/paths.js';
+import { AGENTS_CACHE_PATH, AGENTS_PATH, HELD_PATH, pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { readState, writeState } from '../src/store/state.js';
 import { appendTombstone } from '../src/store/tombstones.js';
@@ -486,6 +488,120 @@ describe('a held session', () => {
 
     expect(await add(OLD)).toMatchObject(stored(2, 0));
     expect(heldIds()).toEqual([]);
+  });
+});
+
+describe('a session that is let in', () => {
+  const OLD: readonly Line[] = [
+    prompt('please never deploy on a friday evening'), prompt('and keep the two release notes short'),
+  ];
+  const starts: (readonly string[])[] = [];
+  const spawn: SpawnFunction = (_command, args, options) => {
+    starts.push([...args.slice(1), String(options.env?.[NAMES.startReasonEnv])]);
+    return { on: () => undefined, unref: () => undefined } as unknown as ReturnType<SpawnFunction>;
+  };
+  const entry = '/invented/bin.js';
+  const letIn = (id: unknown = idOf(), options: Partial<LetInOptions> = {}): LetInReport =>
+    letInSession(p, id as string, { env: {}, entry, spawn, ...options });
+  const lines = (): string[] => {
+    const path = storePath(p, HELD_PATH);
+    return readFileSync(path, 'utf8').trimEnd().split('\n').filter(line => line.includes('let_in'));
+  };
+  const no = (code: string, detail: string) => ({ outcome: 'refused', code, detail });
+
+  beforeEach(async () => {
+    starts.length = 0;
+    await add(OLD, { session: 'old-run' });
+    unwrap(forgetSessions(p, [idOf('old-run')]));
+    expect((await add(OLD)).outcome).toBe('held');
+  });
+
+  it('gets one line and starts the worker with the reason command', () => {
+    expect(letIn()).toEqual({ outcome: 'let-in', sessionId: idOf(), way: 'add', started: true });
+
+    expect(lines()).toEqual([JSON.stringify({ v: 1, let_in: idOf() })]);
+    expect(starts).toEqual([[entry, NAMES.captureWorkerCommand, 'command']]);
+    expect(unwrap(wakeRaised(p))).toBe(false);
+  });
+
+  it('gets no second line at a second call, and starts the worker again', () => {
+    letIn();
+
+    expect(letIn()).toMatchObject({ outcome: 'let-in', started: true });
+    expect([lines().length, starts.length]).toEqual([1, 2]);
+  });
+
+  it('keeps its line if the worker does not start', () => {
+    const failed: SpawnFunction = () => {
+      throw new Error('no start');
+    };
+
+    expect(letIn(idOf(), { spawn: failed })).toMatchObject({ outcome: 'let-in', started: false });
+    expect(lines()).toHaveLength(1);
+  });
+
+  it('raises the wake flag for a held session of a reader, so that the next scan reads it', () => {
+    const id = unwrap(sessionIdFor('reader', 'codex' as Parameters<typeof sessionIdFor>[1], 'thread-1'));
+    unwrap(writeCache(p, {
+      sessions: new Map([['b'.repeat(32), {
+        kind: 'ours', id, start: AT, from: [], state: 'held', sig: '', cover: '', pass: '',
+      }]]),
+      folders: [], stamp: null, listed: new Set(),
+    }));
+
+    expect(letIn(id)).toMatchObject({ outcome: 'let-in', way: 'reader' });
+    expect(unwrap(wakeRaised(p))).toBe(true);
+  });
+
+  /** The report, and true if the whole project stayed as it was and no worker started. */
+  function unchanged(run: () => LetInReport): [LetInReport, boolean] {
+    const before = everything();
+    const report = run();
+    return [report, JSON.stringify(everything()) === JSON.stringify(before) && starts.length === 0];
+  }
+
+  it.each<[string, () => unknown]>([
+    ['a prefix', () => idOf().slice(0, 8)],
+    ['a native id', () => 'run-42'],
+    ['a citation', () => `${idOf()}#1`],
+    ['an id of Claude Code', () => '11111111-1111-4111-8111-111111111111'],
+    ['a list', () => [idOf()]],
+  ])('is refused for %s', (_name, id) => {
+    expect(unchanged(() => letIn(id()))).toEqual([no('BAD_INPUT', HELD_REFUSALS.id), true]);
+  });
+
+  it('is refused for an id that is not held', () => {
+    expect(unchanged(() => letIn(idOf('unknown-run')))).toEqual([no('NOT_FOUND', HELD_REFUSALS.notHeld), true]);
+  });
+
+  it('is refused for a session with stored events', async () => {
+    const older = readFileSync(storePath(p, AGENTS_CACHE_PATH), 'utf8');
+    letIn();
+    await add(OLD);
+    starts.length = 0;
+    // An older cache can still name the session as held.
+    writeFileSync(storePath(p, AGENTS_CACHE_PATH), older);
+
+    expect(unchanged(() => letIn())).toEqual([no('BAD_INPUT', HELD_REFUSALS.stored), true]);
+  });
+
+  it('is refused for a session with a tombstone', () => {
+    unwrap(appendTombstone(p, { sessionId: idOf(), reason: 'forget', deletedAt: AT }));
+
+    expect(unchanged(() => letIn())).toEqual([no('BAD_INPUT', ADD_REFUSALS.forgotten), true]);
+  });
+
+  it.each<[string, () => void, string, string, NodeJS.ProcessEnv]>([
+    ['inside the archive', () => undefined, 'NOT_ACTIVE', ADD_REFUSALS.internal, { [NAMES.internalEnv]: '1' }],
+    ['in a damaged decision', () => decision('{'), 'UNTRUSTED_FILE', ADD_REFUSALS.damaged, {}],
+    ['for an agent that is off', () => decision('{"v":1,"agents":{},"off":["my-agent"]}\n'), 'NOT_ACTIVE', ADD_REFUSALS.off, {}],
+    ['in a managed project', () => writeFileSync(join(p.root, NAMES.dataDir, NAMES.project), `${JSON.stringify({
+      schema: 1, project_id: PROJECT_ID, created_at: '2026-12-14T00:00:00Z', remote: null, managed: true,
+    })}\n`), 'NOT_ACTIVE', ADD_REFUSALS.managed, {}],
+  ])('is refused %s', (_name, arrange, code, detail, env) => {
+    arrange();
+
+    expect(unchanged(() => letIn(idOf(), { env }))).toEqual([no(code, detail), true]);
   });
 });
 

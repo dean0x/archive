@@ -1,12 +1,13 @@
 // The doors of the package: each heavy module loads by a dynamic import at its first call, so a hook process never
 // loads it. The doors are the recall engine (searchRecall, showRecall), the MCP server (runMcpServer), the maintenance
-// run (planForget, forgetSessions, reindexArchive, rerunRedaction, matchSessions, addSession), the feedback writer
-// (appendFeedback) and the secret scan (loadSecretScan).
+// run (planForget, forgetSessions, reindexArchive, rerunRedaction, matchSessions, addSession, letInSession), the
+// feedback writer (appendFeedback) and the secret scan (loadSecretScan).
 import { err, ok } from '@internal/contract';
 import type { FeedbackInput, ProjectRef, Result } from '@internal/contract';
 import type { McpStreams } from './mcp/server.js';
 import type {
-  AddOptions, AddReport, ForgetPlanned, ForgetReport, ForgetSelection, MatchReport, RerunReport, ReindexReport,
+  AddOptions, AddReport, ForgetPlanned, ForgetReport, ForgetSelection, LetInOptions, LetInReport, MatchReport, RerunReport,
+  ReindexReport,
 } from './maintenance.js';
 
 type Engine = typeof import('./recall/engine.js');
@@ -106,6 +107,12 @@ export async function forgetSessions(
 export async function addSession(p: ProjectRef, bytes: Uint8Array, options: AddOptions): Promise<Result<AddReport>> {
   const loaded = await loadMaintenance();
   return loaded.ok ? loaded.value.addSession(p, bytes, options) : loaded;
+}
+
+/** Let one held session in and start the worker. It takes one full session id. */
+export async function letInSession(p: ProjectRef, sessionId: string, options: LetInOptions): Promise<Result<LetInReport>> {
+  const loaded = await loadMaintenance();
+  return loaded.ok ? loaded.value.letInSession(p, sessionId, options) : loaded;
 }
 
 /** Build a new index generation from the record (contract 5.4). The cursor and every record stay. */

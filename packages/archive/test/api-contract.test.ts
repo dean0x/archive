@@ -14,7 +14,7 @@ import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 
 const PUBLIC_API = [
   'addSession', 'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'forgetSessions', 'guardPath', 'handlers',
-  'hasConsentMark', 'hookEntries', 'install', 'isManagedProject', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
+  'hasConsentMark', 'hookEntries', 'install', 'isManagedProject', 'letInSession', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
   'matchSessions', 'ownedHooks', 'planForget', 'preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
   'resolveHookProject', 'resolveInstallCommand', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'settingsFile', 'showRecall',
@@ -61,6 +61,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
   revoke();
   const cases = {
     addSession: [[p, proxy], 'BAD_INPUT'],
+    letInSession: [[p, proxy], 'BAD_INPUT'],
     appendFeedback: [[p, proxy], 'BAD_INPUT'],
     checkActiveProject: [[proxy], 'BAD_INPUT'],
     checkClaudeDir: [[proxy], 'BAD_INPUT'],
