@@ -7,6 +7,7 @@ import { RULESET_ID, RULESET_VERSION } from '../redact/rules.js';
 import { REDACTION_DROP } from '../redact/runner.js';
 import type { RedactedText, RedactionRunner } from '../redact/runner.js';
 import { LISTED_FILE_DROP, judgeToolUse, restoreOpenPairs, snapshotOpenPairs } from '../redact/secret-files.js';
+import type { OpenPairs } from '../redact/secret-files.js';
 import { findHeader } from '../store/headers.js';
 import { pathsForHeader } from '../store/paths.js';
 import type { SessionPaths } from '../store/paths.js';
@@ -111,7 +112,7 @@ interface FileContext {
   readonly onCommandSplit: NonNullable<ParseRequest['replay']>['onCommandSplit'];
   readonly agent: ArchiveEvent['agent'];
   readonly now: string;
-  readonly open: Set<string>;
+  readonly open: OpenPairs;
   readonly names: Map<string, string>;
 }
 
@@ -160,7 +161,7 @@ function blockDraft(ctx: FileContext, block: MappedBlock, uid: string, ts: strin
       return { ...base, kind: block.kind, tool: null, toolUseId: null, text: block.text, fixed: false };
     case 'tool_use': {
       const verdict = judgeToolUse(block.name, block.input);
-      if (verdict.hit) open.add(block.id);
+      open.set(block.id, verdict.hit);
       names.set(block.id, block.name);
       const json = compactJson(verdict.input);
       return {
@@ -169,7 +170,8 @@ function blockDraft(ctx: FileContext, block: MappedBlock, uid: string, ts: strin
       };
     }
     case 'tool_result': {
-      const dropped = open.delete(block.id);
+      const dropped = open.get(block.id) === true;
+      open.delete(block.id);
       return {
         ...base, kind: 'tool_result', tool: names.get(block.id) ?? null, toolUseId: block.id,
         text: dropped ? LISTED_FILE_DROP : block.text, fixed: dropped,
@@ -240,6 +242,8 @@ function visitLine(ctx: FileContext, line: SourceLine): Result<boolean> {
   for (const block of entry.blocks) {
     const uid = `${key}:${block.index}`;
     const stored = acc.seen.has(uid);
+    // No judged call has this id, so only the pattern rules protect the text of this result.
+    if (!stored && block.type === 'tool_result' && !ctx.open.has(block.id)) acc.unknown += 1;
     const draft = blockDraft(ctx, block, uid, entry.timestamp ?? ctx.now);
     if (!stored) {
       acc.seen.add(uid);
@@ -266,7 +270,7 @@ function collectFile(
   if (!agent.ok) return agent;
   const previous = acc.files[source.key];
   const ctx: FileContext = {
-    acc, consentAt, onCommandSplit: request.replay?.onCommandSplit, agent: agent.value, now, open: new Set(), names: new Map(),
+    acc, consentAt, onCommandSplit: request.replay?.onCommandSplit, agent: agent.value, now, open: new Map(), names: new Map(),
   };
   // A new session cannot save offsets until its first event. Pass skipped lines up to the file size at open.
   // visitLine still bounds the bytes and event count of the batch.
@@ -279,7 +283,7 @@ function collectFile(
       if (!known.ok) return known;
       for (const uid of known.value) acc.seen.add(uid);
       // A source that started over rebuilds its pairs from its first line.
-      for (const id of rescanned ? [] : restoreOpenPairs(previous?.open_tool_pairs ?? {})) ctx.open.add(id);
+      for (const [id, hit] of rescanned ? [] : restoreOpenPairs(previous?.open_tool_pairs ?? {})) ctx.open.set(id, hit);
       return ok(line => visitLine(ctx, line));
     },
   );

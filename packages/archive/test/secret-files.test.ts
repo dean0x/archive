@@ -4,14 +4,14 @@ import type { ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
-import { captureSession, eventsFileText, storedEvents, storedFile } from '../../../tests/helpers/session-capture.js';
+import { captureSession, eventsFileText, storedEvents, storedFile, storedOffsets } from '../../../tests/helpers/session-capture.js';
 import {
   appendSourceFile, assistantEntry, jsonl, resultEntry, sourceFolder, toolUse, userEntry, writeSourceFile,
 } from '../../../tests/helpers/transcript.js';
 import { checkActiveProject } from '../src/project.js';
 import {
-  MAX_OPEN_SECRET_PAIRS, MAX_PATH_VALUES, LISTED_FILE_DROP, isSecretFilePath, judgeToolUse, namesSecretFile,
-  restoreOpenPairs, snapshotOpenPairs,
+  LISTED_FILE_DROP, MAX_INPUT_DEPTH, MAX_OPEN_SECRET_PAIRS, MAX_PATH_VALUES, isSecretFilePath, judgeToolUse,
+  namesSecretFile, restoreOpenPairs, snapshotOpenPairs,
 } from '../src/redact/secret-files.js';
 import { MAX_GLOB_WORD_LENGTH } from '../src/redact/secret-glob.js';
 import { repairAtStart } from '../src/store/repair.js';
@@ -158,9 +158,10 @@ describe('the judgement of a tool use', () => {
     expect(judgeToolUse('Write', { file_path: 42, content: 'x' })).toEqual({ hit: true, input: {} });
   });
 
-  it('does not judge a field that is not a path field', () => {
+  it('judges only the path fields of a tool of Claude Code that takes prose or a web address', () => {
     expect(judgeToolUse('WebFetch', { url: 'https://example.test/.env' }).hit).toBe(false);
-    expect(judgeToolUse('mcp__notes__find', { query: '.env', title: 'id_rsa' }).hit).toBe(false);
+    expect(judgeToolUse('Agent', { prompt: 'Do not open .env' }).hit).toBe(false);
+    expect(judgeToolUse('Glob', { pattern: '*', path: '/work/.env' }).hit).toBe(true);
   });
 });
 
@@ -180,6 +181,37 @@ describe('the judgement of a tool that the rule does not name', () => {
     { query: 'x' }, {}, null, 'text', [], 7,
   ])('does not hit a normal path or an input with no path field in %j', input => {
     expect(judgeToolUse(MCP, input).hit).toBe(false);
+  });
+
+  it.each([
+    { uri: 'file:///work/.env' }, { target: '/work/server.key' }, { relative_path: 'config/.env.local' },
+    { document: '/my files/id_rsa' }, { pattern: '*.{pem,key}' }, { requests: [{ target: { location: '/work/.npmrc' } }] },
+    { targets: { '/work/.env': { lines: 10 } } }, { folder: '~/.aws', name: 'credentials' }, { code: 'print(open(".env").read())' },
+    { text: 'cat .env\n' }, { command: 'cat .env' }, { command: 'cat credentials' }, { command: 'cat .en?' },
+    { command: 'cat', args: ['.env'] }, { cmd: ['bash', '-lc', 'cat credentials'] },
+    { payload: '{"steps":[{"run":"cat ~/.netrc"}]}' }, { arguments: '{"cmd":"cat \\u002eenv"}' },
+    { payload: JSON.stringify(JSON.stringify({ file: '\\u002eenv', cmd: 'cat id_rsa' })) }, '{"command":"cat .env"}', ['.env'],
+  ])('hits any other argument that names a listed file in %j', input => {
+    expect(judgeToolUse(MCP, input).hit).toBe(true);
+  });
+
+  it.each([
+    { command: 'npm test' }, { cmd: ['bash', '-lc', 'npm run build'] }, { arguments: '{"cmd":"npm test"}' },
+    { uri: 'file:///work/src/a.ts' }, { selector: 'button[type=submit]' }, { sql: 'SELECT count(*) FROM events' },
+    { text: 'Who has the staging credentials?' }, { body: 'Ask ops for new credentials.' },
+    { body: '- [x] Add the **key** map\n- [ ] Is `items[0].name` *right*?' }, { payload: '{not json' }, { limit: 5, all: true, after: null },
+  ])('does not hit an argument that names no listed file in %j', input => {
+    expect(judgeToolUse(MCP, input)).toEqual({ hit: false, input });
+  });
+
+  it('fails closed on an input that nests too deep', () => {
+    const nested = (depth: number) => Array.from({ length: depth }).reduce<unknown>(value => ({ a: value }), 'x');
+    expect(judgeToolUse(MCP, nested(MAX_INPUT_DEPTH)).hit).toBe(false);
+    expect(judgeToolUse(MCP, nested(MAX_INPUT_DEPTH + 1)).hit).toBe(true);
+  });
+
+  it('keeps no argument of a hit that is not a path field', () => {
+    expect(judgeToolUse(MCP, { uri: '/work/.env', content: 'A=1' })).toEqual({ hit: true, input: {} });
   });
 
   it('fails closed on a path field that it cannot judge', () => {
@@ -202,15 +234,25 @@ describe('the judgement of a tool that the rule does not name', () => {
 });
 
 describe('the open pairs of a source', () => {
-  it('restores only the hits and snapshots them as true flags', () => {
-    expect([...restoreOpenPairs({ a: true, b: false, c: true })]).toEqual(['a', 'c']);
-    expect(snapshotOpenPairs(new Set(['a', 'c']))).toEqual({ ok: true, value: { a: true, c: true } });
+  const pairs = (count: number, hit: boolean) =>
+    Array.from({ length: count }, (_, i): [string, boolean] => [`${hit ? 'hit' : 'other'}_${i}`, hit]);
+
+  it('gives back the pairs that it stored', () => {
+    const stored = { a: true, b: false, c: true };
+    expect(snapshotOpenPairs(restoreOpenPairs(stored))).toEqual({ ok: true, value: stored });
   });
 
-  it('refuses a set over the bound and does not cut it', () => {
-    const open = new Set(Array.from({ length: MAX_OPEN_SECRET_PAIRS + 1 }, (_, i) => `tu_${i}`));
-    expect(snapshotOpenPairs(open)).toEqual(err('INPUT_TOO_LARGE'));
-    expect(snapshotOpenPairs(new Set([...open].slice(1))).ok).toBe(true);
+  it('refuses more hits than the bound and does not cut them', () => {
+    expect(snapshotOpenPairs(new Map(pairs(MAX_OPEN_SECRET_PAIRS + 1, true)))).toEqual(err('INPUT_TOO_LARGE'));
+    expect(snapshotOpenPairs(new Map(pairs(MAX_OPEN_SECRET_PAIRS, true))).ok).toBe(true);
+  });
+
+  it('keeps every hit and only the newest other pairs at the bound', () => {
+    const open = new Map([...pairs(MAX_OPEN_SECRET_PAIRS, false), ...pairs(2, true)]);
+    const kept = Object.keys(unwrap(snapshotOpenPairs(open)));
+    expect(kept).toHaveLength(MAX_OPEN_SECRET_PAIRS);
+    expect(kept).toEqual(expect.arrayContaining(['hit_0', 'hit_1', `other_${MAX_OPEN_SECRET_PAIRS - 1}`]));
+    expect(kept).not.toContain('other_1');
   });
 });
 
@@ -310,6 +352,24 @@ describe('a capture of a session with tool pairs', () => {
     expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({});
   });
 
+  it('drops the result of a server tool that names a listed file in any argument, and keeps its other results', async () => {
+    const file = 'mcp__desk__open_document';
+    const shell = 'mcp__desk__run';
+    const call = (n: number, id: string, tool: string, input: object) => assistantEntry(n, [toolUse(id, tool, input)], {}, p.root);
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      userEntry(1, 'read them', {}, p.root),
+      call(2, 'tu_uri', file, { uri: `file://${p.root}/.env` }), resultEntry(3, 'tu_uri', CONTENT, p.root),
+      call(4, 'tu_cmd', shell, { command: 'cat .env' }), resultEntry(5, 'tu_cmd', CONTENT, p.root),
+      call(6, 'tu_json', shell, { arguments: '{"cmd":"cat \\u002eenv"}' }), resultEntry(7, 'tu_json', CONTENT, p.root),
+      call(8, 'tu_ok', shell, { command: 'npm test' }), resultEntry(9, 'tu_ok', 'all tests pass', p.root),
+    ]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(results().map(event => [event.tool_use_id, event.text])).toEqual([
+      ['tu_uri', LISTED_FILE_DROP], ['tu_cmd', LISTED_FILE_DROP], ['tu_json', LISTED_FILE_DROP], ['tu_ok', 'all tests pass'],
+    ]);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
   it('drops the result of a listed read in a later capture and clears the pair once it is answered', async () => {
     const path = writeSourceFile(folder, 'a.jsonl', jsonl([userEntry(1, 'go', {}, p.root), read(2, 'tu_env', `${p.root}/.env`)]));
     await captureSession(p, SESSION, { sources: sources(path) });
@@ -320,6 +380,22 @@ describe('a capture of a session with tool pairs', () => {
     expect(results().map(event => event.text)).toEqual([LISTED_FILE_DROP]);
     expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({});
     expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('counts a result with no known tool use, and not a result whose tool use came in an earlier capture', async () => {
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      userEntry(1, 'go', {}, p.root), read(2, 'tu_ok', `${p.root}/README.md`),
+    ]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({ tu_ok: false });
+
+    appendSourceFile(path, jsonl([
+      resultEntry(3, 'tu_ok', 'readme text', p.root), resultEntry(4, 'tu_none', 'no tool use here', p.root),
+    ]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(results().map(event => event.text)).toEqual(['readme text', 'no tool use here']);
+    expect(storedOffsets(p, SESSION)).toMatchObject({ unknown_entries: 1 });
+    expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({});
   });
 
   it('still drops the result after a kill between the events append and the offsets write', async () => {

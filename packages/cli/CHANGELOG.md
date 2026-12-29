@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-29
+
+### Fixed
+
+- Archive now drops the content of files such as `.env` also when a tool of a connected server reads them.
+
 ## [0.2.3] - 2026-12-28
 
 ### Added

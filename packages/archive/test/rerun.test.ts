@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PROJECT_ID, initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
 import { captureSession, eventsFileText, storedEvents, headerFileText } from '../../../tests/helpers/session-capture.js';
-import { text, time, userEntry, uuid } from '../../../tests/helpers/transcript.js';
+import { assistantEntry, resultEntry, text, time, toolUse, userEntry, uuid } from '../../../tests/helpers/transcript.js';
 import { writeSession } from '../../../tests/helpers/worker-fixture.js';
 import { archivePath } from '../src/guards.js';
 import { createIndexer } from '../src/index/writer.js';
@@ -15,6 +15,7 @@ import { redactText } from '../src/redact/engine.js';
 import { RULESET_ID, RULESET_VERSION } from '../src/redact/rules.js';
 import { REDACTION_DROP } from '../src/redact/runner.js';
 import type { ThreadRunner } from '../src/redact/runner.js';
+import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
 import { RERUN_PAGE, rerunRedaction } from '../src/redact/rerun.js';
 import type { RerunOptions, RerunStep } from '../src/redact/rerun.js';
 import { findHeader } from '../src/store/headers.js';
@@ -329,6 +330,20 @@ describe('from the source', () => {
       sourceGuard: { managed: false, current: () => true },
     }));
     expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['source text']);
+  });
+
+  it('drops a result that the current rules drop and that the archive stored before', async () => {
+    unwrap(repairAtStart(p));
+    const call = (uri: string) => [
+      assistantEntry(1, [toolUse('tu_a', 'mcp__desk__open_document', { uri })], {}, p.root),
+      resultEntry(2, 'tu_a', 'opaque text', p.root),
+    ];
+    const path = writeSession(p.root, SESSION, call('/work/a.ts'));
+    await captureSession(p, SESSION, { sources: [{ key: 'main', path }] });
+    expect(storedEvents(p, SESSION)[1]?.text).toBe('opaque text');
+    writeSession(p.root, SESSION, call('/work/.env'));
+    unwrap(await rerun({ ruleset: { rules: RULESET_ID, version: NEXT }, sources: sourceOf(path) }));
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['{}', LISTED_FILE_DROP]);
   });
 
   const COMMAND = '<command-name>review</command-name>';
