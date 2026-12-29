@@ -506,6 +506,15 @@ describe('a compressed file', () => {
     expect(whole(path, 1 << 20).ok).toBe(true);
   });
 
+  it('is refused if the frame is complete and its checksum is wrong', () => {
+    const frame = zstdCompressSync(Buffer.from('one\ntwo\n'), { params: { [constants.ZSTD_c_checksumFlag]: 1 } });
+    frame.writeUInt8(frame.readUInt8(frame.length - 1) ^ 0xff, frame.length - 1);
+    const path = join(folder, 'wrong.jsonl.zst');
+    writeFileSync(path, frame);
+
+    expect(openLineFile(path, key(), 'main').read(undefined, 1_000, () => ok(() => ok(true)))).toEqual(err('IO_ERROR'));
+  });
+
   it('gives the lines that are complete in a frame that has no end', () => {
     const full = zstdCompressSync(Buffer.from('one\ntwo\n'), { params: { [constants.ZSTD_c_checksumFlag]: 1 } });
     const path = join(folder, 'cut.jsonl.zst');

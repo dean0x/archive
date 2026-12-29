@@ -1,5 +1,5 @@
 import { readSync } from 'node:fs';
-import { zstdDecompressSync } from 'node:zlib';
+import { constants, zstdDecompressSync } from 'node:zlib';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { withSourceHandle } from '../fsx.js';
@@ -37,7 +37,9 @@ function decompressed(path: string, maxPlain: number): Result<Plain> {
     const packed = Buffer.allocUnsafe(size);
     if (readSync(fd, packed, 0, size, 0) !== size) return err('CONCURRENT_CHANGE');
     try {
-      return ok({ bytes: zstdDecompressSync(packed, { maxOutputLength: maxPlain }), mtimeMs: Number(stat.mtimeMs) });
+      // A frame that has no end gives the bytes that it has. Without this flush mode, newer Node versions refuse it.
+      const options = { maxOutputLength: maxPlain, finishFlush: constants.ZSTD_e_flush };
+      return ok({ bytes: zstdDecompressSync(packed, options), mtimeMs: Number(stat.mtimeMs) });
     } catch (error) {
       return err((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE' ? 'INPUT_TOO_LARGE' : 'IO_ERROR');
     }
