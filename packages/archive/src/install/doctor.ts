@@ -2,6 +2,7 @@ import { accessSync, constants, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { HOOK_EVENTS, NAMES, ok, parseIndexName } from '@internal/contract';
 import type { ErrorCode, HookEvent, ProjectRef, Result } from '@internal/contract';
+import { readCache } from '../agents/cache.js';
 import { acceptedSourceFolders } from '../capture/backfill.js';
 import { CATCHUP_SESSIONS, knownSessions } from '../capture/catchup.js';
 import { workerPidState } from '../capture/pid.js';
@@ -15,7 +16,7 @@ import { listPrivateDir, listSourceDir, statPath } from '../fsx.js';
 import { archivePath, guardPath, readProjectRecord, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
 import { lockState } from '../lock.js';
-import { recheckProject, unusedLegacyStoreNote } from '../project.js';
+import { isManagedOnDisk, recheckProject, unusedLegacyStoreNote } from '../project.js';
 import { readState } from '../store/state.js';
 import { readSource } from '../store/sources.js';
 import { probeFts5 } from './fts5.js';
@@ -70,6 +71,8 @@ export interface DoctorReport {
   /** Names under `archive/` in the store that fail the guards. */
   readonly untrusted: readonly string[];
   readonly storeNote?: typeof LEGACY_STORE_NOTE | NonNullable<ReturnType<typeof unusedLegacyStoreNote>>;
+  /** The sessions of other agents that are not stored because their folder is gone, as a count in one line. */
+  readonly otherAgentsNote?: string;
   /** The index file that the user must remove, when one fails the guards. */
   readonly indexToRemove: string | null;
   readonly settings: {
@@ -346,6 +349,17 @@ function reportCleanup(location: ProjectLocation): DoctorReport['cleanup'] {
   return { tempFolders: folders.ok ? folders.value.length : 0, removalRefused: !checkRemovalFolders(location).ok };
 }
 
+/** A managed project has no line, and so has a cache that can not be read. */
+function goneNote(p: ProjectRef): string | undefined {
+  const managed = isManagedOnDisk(p);
+  if (!managed.ok || managed.value) return undefined;
+  const cache = readCache(p);
+  const count = cache.ok ? [...cache.value.sessions.values()].filter(entry => entry.kind === 'gone').length : 0;
+  if (count === 0) return undefined;
+  const sessions = count === 1 ? 'session is' : 'sessions are';
+  return `Other agents: ${count} ${sessions} not stored, because ${count === 1 ? 'its' : 'their'} folder is gone and its project is not known.`;
+}
+
 /**
  * Report every item of contract 9.3 and the install state, for a project that passed its checks. The report holds only
  * fixed fields. A finding is a value in the report, not a failure of the call.
@@ -367,6 +381,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const stateStat = statPath(storePath(p, archivePath(NAMES.state)));
   const installFile = active.value.commonDir === null ? statPath(join(p.root, NAMES.nonGitInstallLock)) : undefined;
   const storeNote = active.value.commonDir !== null && dirname(p.storeDir) === p.root ? LEGACY_STORE_NOTE : unusedLegacyStoreNote(p);
+  const otherAgentsNote = goneNote(p);
   return ok({
     setup: reportSetup(p, node, entry, env[NAMES.consentFileEnv] !== undefined),
     fts5: (options.probe ?? probeFts5)(node).ok ? 'ok' : 'FTS5_MISSING',
@@ -374,6 +389,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     installLockFile: installFile?.ok && installFile.value !== undefined ? NAMES.nonGitInstallLock : null,
     untrusted: folder.untrusted,
     ...(storeNote === undefined ? {} : { storeNote }),
+    ...(otherAgentsNote === undefined ? {} : { otherAgentsNote }),
     indexToRemove: folder.indexToRemove,
     settings: reportSettings(settingsFiles(p, env), env),
     hooks: reportHooks(p, node, entry),

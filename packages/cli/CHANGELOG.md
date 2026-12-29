@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `archive forget` also takes the name that another agent gave to its session. It holds back a later session of another agent with two messages in a row of the forgotten one.
 - A stand-alone project gets the file `agents.json` in its archive store. The file names the agents whose sessions the project takes. If its `off` list names an agent, `archive add` refuses the sessions of that agent.
 - The capture worker can find and read session files of other agents. No other agent is active in this version, so the worker still reads only the sessions of Claude Code.
+- `archive doctor` gives the number of sessions of other agents that are not stored because their folder is gone and its project is not known.
 
 ### Changed
 

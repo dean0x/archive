@@ -25,6 +25,9 @@ import { mergeSettings } from '../src/install/settings-file.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
 import * as launched from '../src/install/launch.js';
+import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { writeCache } from '../src/agents/cache.js';
+import type { CacheEntry } from '../src/agents/cache.js';
 
 let p: ProjectRef;
 const folders: string[] = [];
@@ -418,5 +421,47 @@ describe('the recall registration', () => {
     expect(unwrap(doctor(p, own)).recall).toEqual({ mcp: 'foreign', cliOnly: true });
     expect(fake.calls().map(call => call.argv[1])).toEqual(['get']);
     expect(fake.entries(p.root)[NAMES.mcpServer]).toMatchObject({ command: '/usr/bin/true' });
+  });
+});
+
+describe('the sessions of other agents whose folder is gone', () => {
+  const cachePath = (): string => join(p.root, archivePath(NAMES.agentsCache));
+  const gone = { kind: 'gone', day: '2026-12-29', folders: 1 } as const;
+  const seeded = (count: number): void => {
+    const sessions = new Map<string, CacheEntry>([['f'.repeat(32), { kind: 'other' }]]);
+    for (let at = 0; at < count; at += 1) sessions.set(String(at).repeat(32), gone);
+    unwrap(writeCache(p, { sessions, folders: ['/invented/work'], stamp: null, listed: new Set() }));
+  };
+
+  it.each([
+    [1, 'Other agents: 1 session is not stored, because its folder is gone and its project is not known.'],
+    [3, 'Other agents: 3 sessions are not stored, because their folder is gone and its project is not known.'],
+  ])('names %i of them in one line, and writes nothing', (count, line) => {
+    seeded(count);
+    const before = snapshot(join(p.root, NAMES.dataDir));
+
+    expect(report().otherAgentsNote).toBe(line);
+    expect(snapshot(join(p.root, NAMES.dataDir))).toEqual(before);
+  });
+
+  it('gives no line with none of them', () => {
+    expect(report().otherAgentsNote).toBeUndefined();
+    seeded(0);
+    expect(report().otherAgentsNote).toBeUndefined();
+  });
+
+  it('gives no line, and does not fail, with a cache that can not be read', () => {
+    seeded(2);
+    chmodSync(cachePath(), 0o644);
+
+    expect(report().otherAgentsNote).toBeUndefined();
+  });
+
+  it('gives no line in a managed project', () => {
+    seeded(2);
+    unwrap(withLock(p, 0, 2_000, () => writeProjectMode(p, true)));
+    p = unwrap(checkActiveProject(p.root));
+
+    expect(report().otherAgentsNote).toBeUndefined();
   });
 });

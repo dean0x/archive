@@ -97,7 +97,7 @@ function folderOwner(p: ProjectRef, cwd: string, cache: RootCache): Result<'this
   return known.ok ? ok(known.value === p.root ? 'this-project' : 'other') : known;
 }
 
-/** `gone` is a folder that is not there and that is no work folder of the project. */
+/** `gone` is a folder that is not there and whose project is not known. */
 export type SessionFolderOwner = 'this-project' | 'other' | 'gone';
 
 const MAX_ANCESTORS = 256;
@@ -122,9 +122,13 @@ function nearestFolder(path: string): { readonly real: string; readonly rest: st
 }
 
 /**
- * The owner of the first folder of a session of another agent. A missing folder that is a work folder of the project,
- * or is below one, belongs to the project, unless it was inside a work folder in another project that is still there.
- * `folders` are the work folders that Git named. No answer of Git is `GIT_FAILED`.
+ * The owner of the first folder of a session of another agent. `folders` are the work folders that Git named. No answer
+ * of Git is `GIT_FAILED`.
+ *
+ * A missing folder belongs to the project only if the deepest work folder that holds it is gone too. With that work
+ * folder still there, the missing folder can have been its own repository, so the answer is `gone`, or `other` if the
+ * nearest folder that is there is in another project. A work folder that is gone leaves the decision to the nearest
+ * folder that is there, if a work folder holds that one.
  */
 export function sessionFolderOwner(
   p: ProjectRef, cwd: string, folders: readonly string[], cache: RootCache,
@@ -136,6 +140,11 @@ export function sessionFolderOwner(
   if (rest === '') return folderOwner(p, real, cache);
   const path = join(real, rest);
   const within = folders.filter(folder => isWithin(path, folder));
-  if (within.length === 0) return ok('gone');
+  const [deepest] = within.toSorted((a, b) => b.length - a.length);
+  if (deepest === undefined) return ok('gone');
+  if (isWithin(real, deepest)) {
+    const owner = folderOwner(p, real, cache);
+    return owner.ok && owner.value === 'this-project' ? ok('gone') : owner;
+  }
   return within.some(folder => isWithin(real, folder)) ? folderOwner(p, real, cache) : ok('this-project');
 }

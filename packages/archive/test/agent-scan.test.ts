@@ -492,9 +492,50 @@ describe('the scan', () => {
       expect(cache().folders).toEqual([p.root, worktree]);
     });
 
-    it('reads a session of a missing folder below the project root', async () => {
-      mine(1, { cwd: join(p.root, 'removed', 'deeper') });
+    it('counts a missing folder below the project root, which can have been its own repository', async () => {
+      const client = join(p.root, 'client');
+      mkdirSync(client);
+      initGitRepo(client);
+      rmSync(client, { recursive: true });
+      mine(1, { cwd: client });
+      mine(2, { cwd: join(p.root, 'removed', 'deeper') });
       init();
+
+      const report = await run();
+
+      expect([stored(1, 2), counts(report)?.folderGone]).toEqual([[false, false], 2]);
+    });
+
+    it('reads a session of a removed worktree inside the project root, and counts a missing folder of one that is there',
+      async () => {
+        const removed = join(p.root, 'inside-removed');
+        const kept = join(p.root, 'inside-kept');
+        runGit(p.root, ['worktree', 'add', removed, '-b', 'inside-removed']);
+        runGit(p.root, ['worktree', 'add', kept, '-b', 'inside-kept']);
+        mine(1);
+        init();
+        await run();
+        rmSync(removed, { recursive: true });
+        runGit(p.root, ['worktree', 'prune']);
+        mine(2, { cwd: removed });
+        mine(3, { cwd: join(removed, 'below') });
+        mine(4, { cwd: join(kept, 'missing') });
+
+        const report = await run();
+
+        expect([stored(2, 3, 4), counts(report)?.folderGone]).toEqual([[true, true, false], 1]);
+      });
+
+    it('stores a session with a gone folder the day after the folder is made again', async () => {
+      const folder = join(p.root, 'later');
+      mine(1, { cwd: folder });
+      init();
+      await run();
+      expect(stored(1)).toEqual([false]);
+      mkdirSync(folder);
+      await run();
+      expect(stored(1)).toEqual([false]);
+      clock += 24 * 60 * 60 * 1_000;
 
       await run();
 
@@ -513,7 +554,7 @@ describe('the scan', () => {
       expect([stored(1), entries().map(entry => entry.kind)]).toEqual([[false], ['other']]);
     });
 
-    it('reads a session of a missing folder below the root of a project with no Git', async () => {
+    it('counts a missing folder below the root of a project with no Git', async () => {
       rmSync(p.root, { recursive: true, force: true });
       p = unwrap(checkActiveProject(initializedRoot()));
       unwrap(repairAtStart(p));
@@ -528,7 +569,7 @@ describe('the scan', () => {
 
       const report = await run();
 
-      expect([stored(1, 2, 3, 4), counts(report)?.folderGone]).toEqual([[true, false, false, false], 2]);
+      expect([stored(1, 2, 3, 4), counts(report)?.folderGone]).toEqual([[false, false, false, false], 3]);
     });
 
     it('tries a session with a gone folder again when the list grew, or one time a day', async () => {
