@@ -97,7 +97,10 @@ export function findHeader(p: ProjectRef, id: unknown): Result<SessionHeader> {
   return header === undefined ? err('NOT_FOUND') : ok(header);
 }
 
-/** Return every header, initial headers included. Only a writer under the main lock uses this. */
+/**
+ * Return every header, initial headers included. A writer under the main lock uses this, and so does a forget, which
+ * must also see a session in its first write.
+ */
 export function scanAllHeaders(p: ProjectRef): Result<readonly SessionHeader[]> {
   return collectHeaders(p, undefined, true);
 }
