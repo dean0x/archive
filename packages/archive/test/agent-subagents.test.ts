@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'no
 import { join } from 'node:path';
 import { ok } from '@internal/contract';
 import type { ProjectRef, SessionId, SideFile } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSession, agentSource, linearRunner, replied, said } from '../../../tests/helpers/agent-session.js';
 import type { AgentSpec } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -21,6 +21,7 @@ import { rerunRedaction } from '../src/redact/rerun.js';
 import type { ThreadRunner } from '../src/redact/runner.js';
 import { readSideFile } from '../src/store/agent-file.js';
 import { appendHeld } from '../src/store/held.js';
+import * as headers from '../src/store/headers.js';
 import { findHeader } from '../src/store/headers.js';
 import { pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
@@ -31,7 +32,10 @@ beforeEach(() => {
   p = unwrap(checkActiveProject(initializedRoot()));
   unwrap(repairAtStart(p));
 });
-afterEach(() => rmSync(p.root, { recursive: true }));
+afterEach(() => {
+  vi.restoreAllMocks();
+  rmSync(p.root, { recursive: true });
+});
 
 const idOf = (nativeId: string): SessionId => unwrap(sessionIdFor('reader', 'codex' as never, nativeId));
 // A subagent has no message of a person, so its prompt has the mark `no`.
@@ -120,6 +124,20 @@ describe('forget of a session with subagents', () => {
     });
     forget('lead');
     expect(records('lead', 'one', 'two', 'three')).toEqual([false, false, false, false]);
+  });
+
+  it('gives the same plan for each order in which the file system lists the sessions', async () => {
+    await family();
+    const listed = unwrap(headers.scanAllHeaders(p));
+    const scan = vi.spyOn(headers, 'scanAllHeaders');
+
+    const plans = [listed, listed.toReversed()].map(order => {
+      scan.mockReturnValue(ok(order));
+      return [plan('lead'), unwrap(selectForget(p, ['lead'], 3))];
+    });
+
+    expect(scan).toHaveBeenCalledTimes(4);
+    expect(plans[1]).toEqual(plans[0]);
   });
 
   it('never deletes the parent or a sibling, and names the parent that stays', async () => {

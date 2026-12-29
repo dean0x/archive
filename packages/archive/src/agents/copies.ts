@@ -365,7 +365,9 @@ export function selectForget(p: ProjectRef, names: readonly string[], maxSession
   const tombstones = readTombstones(p);
   if (!tombstones.ok) return tombstones;
   const key = Buffer.from(state.value.hmac_key, 'hex');
-  const sessions = new Map(headers.value.map(header =>
+  // The scan gives the order of the file system. A plan has one order on each machine, also when a limit cuts it.
+  const ordered = headers.value.toSorted((a, b) => (a.session_id < b.session_id ? -1 : 1));
+  const sessions = new Map(ordered.map(header =>
     [header.session_id, { id: header.session_id, header, side: sideOf(p, header) }] as const));
   const ours = new Set<string>([...sessions.keys(), ...tombstones.value.map(tombstone => tombstone.session_id)]);
   const named = new Set<SessionId>();
