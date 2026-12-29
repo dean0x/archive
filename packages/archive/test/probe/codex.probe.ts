@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { basename, join, relative } from 'node:path';
@@ -31,6 +32,34 @@ describe.runIf(ACTIVE)('the proof harness', () => {
       expect(() => assertScratchPath(folder)).not.toThrow();
     } finally {
       rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it('stops a service that a program left outside the group of its parent', async () => {
+    const scratch = createScratch('harness');
+    const program = join(scratch.folder('tmp', 'service'), 'sleep');
+    symlinkSync('/bin/sleep', program);
+    const service = spawn(program, ['30'], { detached: true, stdio: 'ignore' });
+    service.unref();
+    try {
+      await new Promise(done => setTimeout(done, 300));
+      expect(scratch.leftPrograms()).toHaveLength(1);
+      scratch.close();
+      await new Promise(done => setTimeout(done, 300));
+      expect(scratch.leftPrograms()).toEqual([]);
+    } finally {
+      service.kill('SIGKILL');
+    }
+  });
+
+  it('gives a child no variable that names the real home folder', () => {
+    const scratch = createScratch('harness');
+    try {
+      expect(() => scratch.env({ CODEX_HOME: join(userInfo().homedir, 'agent') })).toThrow(/real home/u);
+      expect(Object.keys(scratch.env({ CODEX_HOME: scratch.home })).filter(name => !/proxy/iu.test(name)).sort())
+        .toEqual(['CODEX_HOME', 'HOME', 'LANG', 'PATH', 'TMPDIR', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME']);
+    } finally {
+      scratch.close();
     }
   });
 });
@@ -77,10 +106,10 @@ describe.runIf(ACTIVE)(`codex exec ${VERSION}`, () => {
   }, 600_000);
 
   afterAll(async () => {
-    const left = scratch?.leftPrograms() ?? [];
     scratch?.close();
     await model?.close();
-    expect(left).toEqual([]);
+    await new Promise(done => setTimeout(done, 300));
+    expect(scratch?.leftPrograms() ?? []).toEqual([]);
   });
 
   it('ends normally after both replies of the model server', () => {

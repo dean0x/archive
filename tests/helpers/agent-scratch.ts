@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { basename, delimiter, dirname, join, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, sep } from 'node:path';
 
 /**
  * A scratch machine for a run of a real coding agent: an empty home, a project folder, one folder for each program and
@@ -107,7 +107,7 @@ export function createScratch(label: string): Scratch {
       XDG_STATE_HOME: folder('home', '.local', 'state'),
       XDG_CACHE_HOME: folder('home', '.cache'),
     };
-    for (const path of Object.values(scratchPaths)) assertScratchPath(path);
+    for (const path of [...Object.values(scratchPaths), ...Object.values(extra).filter(isAbsolute)]) assertScratchPath(path);
     return {
       PATH: SYSTEM_PATH.join(delimiter),
       LANG: 'en_US.UTF-8',
@@ -190,13 +190,21 @@ export function createScratch(label: string): Scratch {
   const leftPrograms = (): string[] => {
     const listed = spawnSync('/bin/ps', ['-axo', 'pid=,etime=,comm='], { encoding: 'utf8', timeout: 10_000 });
     if (listed.status !== 0) throw new Error('ps gave no list');
-    return listed.stdout.split('\n').filter(line => line.includes(root));
+    return listed.stdout.split('\n').filter(line => line.includes(root + sep));
   };
 
   return {
     root, home, work, folder, env, install, start, run, leftPrograms,
     close: () => {
       for (const entry of running) entry.kill();
+      // A program can start a service that leaves its group. Its program file lies below the root, so it is ours.
+      for (const line of leftPrograms()) {
+        try {
+          process.kill(Number.parseInt(line, 10), 'SIGKILL');
+        } catch {
+          // The process ended already.
+        }
+      }
       if (keep === undefined || keep === '') rmSync(base, { recursive: true, force: true });
     },
   };
