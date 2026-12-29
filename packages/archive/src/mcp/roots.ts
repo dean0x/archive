@@ -26,8 +26,6 @@ export interface RootsGateOptions {
 export interface RootsGate extends Omit<McpSession, 'written'> {
   /** The client declared the capability `roots`. */
   declare(): void;
-  /** True while tool messages wait for the roots. */
-  waiting(): boolean;
 }
 
 interface Wait {
@@ -119,7 +117,6 @@ export function createRootsGate(options: RootsGateOptions): RootsGate {
       declared = true;
       wait = { held: [], due: false };
     },
-    waiting: () => wait !== undefined,
     async receive(message) {
       if (!declared || refused) return one(message);
       const number = answered(message);
