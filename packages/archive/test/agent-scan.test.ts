@@ -550,6 +550,24 @@ describe('the scan', () => {
       expect([stored(1), entries().map(entry => entry.kind)]).toEqual([[false], ['other']]);
     });
 
+    it('reads a session of a missing folder below the root of a project with no Git', async () => {
+      rmSync(p.root, { recursive: true, force: true });
+      p = unwrap(checkActiveProject(initializedRoot()));
+      unwrap(repairAtStart(p));
+      const nested = join(p.root, 'nested');
+      mkdirSync(nested);
+      initGitRepo(nested);
+      mine(1, { cwd: join(p.root, 'removed', 'deeper') });
+      mine(2, { cwd: join(nested, 'removed') });
+      mine(3, { cwd: join(outside, 'never-known') });
+      mine(4, { cwd: `${p.root}-next` });
+      init();
+
+      const report = await run();
+
+      expect([stored(1, 2, 3, 4), counts(report)?.folderGone]).toEqual([[true, false, false, false], 2]);
+    });
+
     it('tries a session with a gone folder again when the list grew, or one time a day', async () => {
       const worktree = join(outside, 'later-worktree');
       mine(1, { cwd: worktree });
@@ -636,6 +654,50 @@ describe('the scan', () => {
       init();
       await run();
       expect(stored(1, 2, 3, 4)).toEqual([true, true, true, true]);
+    });
+
+    it('lets a fork of a fork wait while an older origin waits', async () => {
+      mine(1, { at: BEFORE });
+      mine(2, { fork: thread(1) });
+      mine(3, { fork: thread(2) });
+      mine(4, { parent: thread(3) });
+      firstWorker();
+
+      const report = await run();
+
+      expect([stored(2, 3, 4), counts(report)?.waiting]).toEqual([[false, false, false], 4]);
+    });
+
+    it('lets a line of 16 origins join, and lets a longer one wait', async () => {
+      for (let n = 1; n <= 18; n += 1) mine(n, n === 1 ? {} : { fork: thread(n - 1) });
+      firstWorker();
+
+      const report = await run({ limits: { files: 100 } });
+
+      expect([stored(17, 18), counts(report)?.waiting]).toEqual([[true, false], 1]);
+    });
+
+    it('lets a circle of origins wait after an update', async () => {
+      mine(1, { fork: thread(2) });
+      mine(2, { fork: thread(1) });
+      mine(3, { fork: thread(1) });
+      firstWorker();
+
+      const report = await run();
+
+      expect([stored(1, 2, 3), counts(report)?.waiting]).toEqual([[false, false, false], 3]);
+    });
+
+    it('takes a stored origin as joined, with no look at what it comes from', async () => {
+      await agentSession(p, { agent: 'codex', nativeId: thread(2), rows: [said('Invented request.')], startedAt: BEFORE });
+      mine(1, { at: BEFORE });
+      mine(2, { at: BEFORE, fork: thread(1) });
+      mine(3, { fork: thread(2) });
+      firstWorker();
+
+      await run();
+
+      expect(stored(1, 3)).toEqual([false, true]);
     });
 
     it('takes the start of a parent from the store when its file is gone', async () => {

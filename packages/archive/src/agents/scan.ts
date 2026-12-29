@@ -130,7 +130,12 @@ interface Round {
   readonly listed: Map<string, Found>;
   readonly entries: Map<string, CacheEntry>;
   readonly changed: Map<string, CacheEntry>;
+  /** The origins that this round looked at, so that a long line is read once. */
+  readonly origins: Map<string, Origin>;
 }
+
+/** A session that another one comes from. A stored one has joined already. */
+type Origin = 'stored' | 'unknown' | SessionHead;
 
 const nothing = (outcome: ScanReport['outcome']): Result<ScanReport> =>
   ok({ outcome, agents: {}, added: 0, more: false, stamp: null, limits: [] });
@@ -165,7 +170,8 @@ function workFolders(
 ): Result<{ readonly folders: readonly string[]; readonly limited: boolean }> {
   const location = recheckProject(p);
   if (!location.ok) return location;
-  if (location.value.commonDir === null) return ok({ folders: known, limited: false });
+  // With no Git there is no list of work folders. The project folder is the one.
+  if (location.value.commonDir === null) return ok({ folders: [...new Set([...known, p.root])], limited: false });
   const listed = (options.worktrees ?? gitWorktrees)(p.root);
   if (!listed.ok) return ok({ folders: known, limited: listed.error.code === 'INPUT_TOO_LARGE' });
   const all = [...new Set([...known, ...listed.value])];
@@ -195,30 +201,50 @@ function mayRead(round: Round, session: ListedSession): boolean {
 const digestOf = (round: Round, agent: Agent, nativeId: string): string =>
   cacheDigest(round.hmac, [agent.reader.agent, nativeId]);
 
-/** The start of a parent, from the store or from its own first row, or `undefined` for a parent that is not found. */
-function startOfParent(round: Round, agent: Agent, nativeId: string): Result<string | undefined> {
+/** An origin from the store, or else from its own first row. */
+function originOf(round: Round, agent: Agent, nativeId: string): Result<Origin> {
+  const key = digestOf(round, agent, nativeId);
+  const known = round.origins.get(key);
+  if (known !== undefined) return ok(known);
+  const keep = (origin: Origin): Result<Origin> => {
+    round.origins.set(key, origin);
+    return ok(origin);
+  };
   const id = sessionIdFor('reader', agent.reader.agent, nativeId);
   if (id.ok) {
     const header = findHeader(round.p, id.value);
-    if (header.ok) return ok(header.value.started_at);
+    if (header.ok) return keep('stored');
     if (isFatal(header.error.code)) return header;
   }
-  const listed = round.listed.get(digestOf(round, agent, nativeId));
-  if (listed === undefined || !mayRead(round, listed.session)) return ok(undefined);
+  const listed = round.listed.get(key);
+  if (listed === undefined || !mayRead(round, listed.session)) return keep('unknown');
   const head = agent.reader.head(listed.session, round.hmac);
-  return ok(head.ok && head.value.nativeId === nativeId ? head.value.startedAt : undefined);
+  return keep(head.ok && head.value.nativeId === nativeId ? head.value : 'unknown');
 }
 
-/** A session joins only if each session that it comes from would let it join. */
+/**
+ * A session joins only if its whole line of origins joins. The line is followed level by level, at most
+ * `MAX_FORGET_DEPTH` levels. A longer line waits, and so does a circle, as it has no end.
+ */
 function verdict(round: Round, agent: Agent, head: SessionHead): Result<'todo' | 'waiting'> {
-  const parents: ('none' | 'unknown' | { readonly start: string })[] = head.parents.length === 0 ? ['none'] : [];
-  for (const nativeId of head.parents) {
-    const start = startOfParent(round, agent, nativeId);
-    if (!start.ok) return start;
-    parents.push(start.value === undefined ? 'unknown' : { start: start.value });
+  const joins = (start: string, parent: 'none' | 'unknown'): boolean =>
+    decide(round.decision, { agent: agent.reader.agent, start, estimated: false, parent }) === 'join';
+  // A session that joins with an unknown origin needs no look at its origins.
+  if (joins(head.startedAt, 'unknown')) return ok('todo');
+  if (!joins(head.startedAt, 'none')) return ok('waiting');
+  let level = head.parents;
+  for (let depth = 0; depth < MAX_FORGET_DEPTH && level.length > 0; depth += 1) {
+    const next = new Set<string>();
+    for (const nativeId of level) {
+      const origin = originOf(round, agent, nativeId);
+      if (!origin.ok) return origin;
+      if (origin.value === 'stored') continue;
+      if (origin.value === 'unknown' || !joins(origin.value.startedAt, 'none')) return ok('waiting');
+      for (const from of origin.value.parents) next.add(from);
+    }
+    level = [...next];
   }
-  const session = { agent: agent.reader.agent, start: head.startedAt, estimated: false };
-  return ok(parents.every(parent => decide(round.decision, { ...session, parent }) === 'join') ? 'todo' : 'waiting');
+  return ok(level.length === 0 ? 'todo' : 'waiting');
 }
 
 /** The entry of a session that could not be read. A file name is kept only for a session of this project. */
@@ -501,7 +527,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     p, options: { ...options, indexer: options.indexer ?? createIndexer() }, hmac: Buffer.from(state.value.hmac_key, 'hex'),
     decision: decision.decision, folders: work.value.folders, roots: options.roots ?? new Map(),
     pass: cache.value.stamp ?? '', day: new Date(now()).toISOString().slice(0, 10),
-    listed: new Map(), entries: new Map(cache.value.sessions), changed: new Map(),
+    listed: new Map(), entries: new Map(cache.value.sessions), changed: new Map(), origins: new Map(),
   };
   const reached = new Set<ScanLimit>();
   if (list(round, agents, limits.list)) reached.add('listing');
