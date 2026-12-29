@@ -29,6 +29,8 @@ Run `archive --help` to see the commands. Run `archive <command> --help` to see 
 | `archive recall show <citation>` | Shows one event of a session. See [Recall](recall.md) |
 | `archive notes [words...]` | Searches active lessons and old devflow notes. See [Read the notes](curation.md#read-the-notes) |
 | `archive curation <sub>` | Runs a curation command. See [Manage the notes](curation.md#manage-the-notes) |
+| `archive add` | Stores one session of another agent from stdin. `archive add --help` names the fields and the limits |
+| `archive add --held <session id>` | Lets one held session in |
 | `archive forget <session id>...` | Forgets 1 to 1,000 sessions. See [Maintenance](#maintenance) |
 | `archive forget --match <regex>` | Lists the stored sessions and items that match. See [Maintenance](#maintenance) |
 | `archive redact --rerun` | Applies the current redaction rules again. See [Maintenance](#maintenance) |

@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `archive add` stores one session of another agent from stdin: one JSON object for each line, with a limit of 16 MiB and 5,000 lines for a send, and of 200 sessions and 64 MiB for a project in one day. A second send adds only the new lines.
+- `archive add --held <session id>` lets one held session in. Send the session again after it.
+
 ### Fixed
 
 - `archive redact --rerun` now finishes the other sessions when the `.src.json` file of one session cannot be read. It names that session, keeps its events for a later run and exits with code 1.

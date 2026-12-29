@@ -124,6 +124,20 @@ if (help !== undefined) {
     process.stderr.write(`${result.error.code}: ${result.error.message}\n`);
     process.exitCode = 1;
   }
+} else if (command === 'add') {
+  // `add` reads one session from stdin. Its module loads here, so a hook process never loads it.
+  try {
+    const { runAdd } = await import('./commands/add.js');
+    const outcome = await runAdd(process.argv.slice(3), {
+      cwd: process.cwd(), env: process.env, entry: process.argv[1], input: process.stdin,
+    });
+    write(process.stdout, outcome.stdout);
+    write(process.stderr, outcome.stderr);
+    process.exitCode = outcome.exitCode;
+  } catch {
+    process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
+    process.exitCode = 1;
+  }
 } else if (command === 'mcp') {
   // Claude Code starts the server and talks to it over stdin and stdout. Its module loads here, so a hook process never
   // loads the MCP code. A refusal goes to stderr only: stdout carries protocol messages and nothing else.

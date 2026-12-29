@@ -1,9 +1,13 @@
-import { existsSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { NAMES, err, ok, parseSessionId } from '@internal/contract';
+import { ERROR_MESSAGES, NAMES, err, ok, parseAgentKey, parseSessionId } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { beforeEach, expect, it, vi } from 'vitest';
+import { sessionIdFor } from '../../archive/src/agents/identity.js';
+import { AGENT_TABLE } from '../../archive/src/agents/table.js';
+import { raiseWake } from '../../archive/src/agents/wake.js';
 import { claimOverflow, listQueue, raiseOverflow } from '../../archive/src/capture/queue.js';
 import { withLock } from '../../archive/src/lock.js';
 import { checkActiveProject as packageProject, loadLifecycle } from '@internal/archive';
@@ -14,6 +18,7 @@ import { registry } from '../src/registry.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { findHeader } from '../../archive/src/store/headers.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { SPAWN_KILL_MS, spawnWithStdin } from '../../../tests/helpers/spawn.js';
@@ -145,6 +150,35 @@ it('keeps capture off if setup fails after the sign and completes on retry', asy
   expect(await runInit(context)).toMatchObject({ exitCode: 0 });
   expect(statSync(recordPath(p)).ino).toBe(inode);
   expect(await runInit(context)).toMatchObject({ exitCode: 0, stdout: ['already initialized'] });
+});
+
+it('A managed project with Codex sessions stores none, before and after consent, and refuses add', async () => {
+  const codexHome = realpathSync(mkdtempSync(join(homedir(), 'codex-home-')));
+  writeRollout(codexHome, thread(1), { cwd: p.root, at: '2026-12-29T13:00:00.000Z' });
+  const consented = managedEnv(p);
+  expect(spawnWithStdin(process.execPath, [...nodeArgs, 'init'], { cwd: p.root, env: consented, input: '' }))
+    .toMatchObject(clean);
+  const noConsent = join(p.root, 'fixture-no-consent.json');
+  writeFileSync(noConsent, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {} }), { mode: 0o600 });
+  const codex = parseAgentKey('codex');
+  const stored = unwrap(sessionIdFor('reader', unwrap(codex), thread(1)));
+  const table = AGENT_TABLE.map(row => (row.key === 'codex' ? { ...row, active: true } : row));
+  const send = `${JSON.stringify({ archive: 1, agent: 'my-agent', session: 'run-42', folder: p.root })}\n` +
+    `${JSON.stringify({ kind: 'prompt', text: 'one line' })}\n`;
+
+  for (const env of [{ ...consented, [NAMES.consentFileEnv]: noConsent }, consented]) {
+    unwrap(raiseWake(p));
+    await runWorker(p, { table }, {
+      ...env, CODEX_HOME: codexHome, [NAMES.startReasonEnv]: 'command', [NAMES.projectRootEnv]: p.root,
+    });
+    const refused = spawnWithStdin(process.execPath, [...nodeArgs, 'add'], { cwd: p.root, env, input: send });
+
+    expect(findHeader(p, stored)).toEqual(err('NOT_FOUND'));
+    expect(refused).toMatchObject({
+      kind: 'failed', status: 1, stdout: '',
+      stderr: `NOT_ACTIVE: ${ERROR_MESSAGES.NOT_ACTIVE}\na managed project takes no add\n`,
+    });
+  }
 });
 
 it('drops an old queue item quietly when the managed worker runs', async () => {
