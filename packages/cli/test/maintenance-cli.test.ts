@@ -1,15 +1,18 @@
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ERROR_MESSAGES, NAMES } from '@internal/contract';
+import { ERROR_MESSAGES, NAMES, ok, parseSessionId } from '@internal/contract';
 import type { ErrorCode, ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { checkAdoptable, storePath } from '../../archive/src/guards.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { createIndexer } from '../../archive/src/index/writer.js';
+import { findHeader } from '../../archive/src/store/headers.js';
+import { HELD_PATH, pathsForHeader } from '../../archive/src/store/paths.js';
 import { readState } from '../../archive/src/store/state.js';
 import { writeBatch } from '../../archive/src/store/writer.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
+import { OTHER_SESSION, SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
@@ -70,6 +73,38 @@ it('redact --rerun removes the raw value and reports stored-text mode without co
   expect(run).toMatchObject({ kind: 'clean', stdout: `redacted 1 session, 0 already current\n${storedMode}`, stderr: '' });
   expect(filesHolding(SECRET)).toEqual([]);
   expect(run.stdout + run.stderr).not.toContain(SECRET);
+});
+
+it('redact --rerun names a session of another agent with a cut call that it can not judge', () => {
+  // Ids of other agents have UUID version 8.
+  const other = unwrap(parseSessionId('f1b86540-9621-8645-8409-8b4c57e2bc82'));
+  const base = fixtureBatch(other, 0, 1, { redactionVersion: 0 });
+  const call = {
+    ...fixtureEvent(0, '{"cmd":"ls src'), kind: 'tool_use' as const, tool: 'exec_command', tool_use_id: 'c1', truncated: true,
+  };
+  unwrap(writeBatch(p, { ...base, events: [call] }, { indexer: createIndexer() }));
+
+  const run = cli(root, 'redact', '--rerun');
+
+  const named = `session ${other}: cut tool calls that could not be judged: 1. Their results stay.\n`;
+  expect(run).toMatchObject({ kind: 'clean', stdout: `redacted 1 session, 0 already current\n${storedMode}${named}`, stderr: '' });
+});
+
+it('redact --rerun names a session with a damaged offsets file, does the others and exits with 1', () => {
+  // The two sessions start at the same time, so the one with the lower id comes first.
+  const base = fixtureBatch(OTHER_SESSION, 0, 1, { redactionVersion: 1 });
+  const call = { ...fixtureEvent(0, '{"file_path":".env"}'), kind: 'tool_use' as const, tool: 'Read', tool_use_id: 'tu_a' };
+  unwrap(writeBatch(p, { ...base, events: [call] }, { indexer: createIndexer() }));
+  oldSession();
+  const header = unwrap(findHeader(p, OTHER_SESSION));
+  writeFileSync(storePath(p, unwrap(pathsForHeader(header)).source), '{');
+
+  const run = cli(root, 'redact', '--rerun');
+
+  const named = `session ${OTHER_SESSION}: not redacted. Its .src.json file cannot be read. Repair the file, ` +
+    'then run the command again.\n';
+  expect(run).toMatchObject({ kind: 'failed', stdout: `redacted 1 session, 0 already current\n${storedMode}${named}`, stderr: '' });
+  expect(filesHolding(SECRET)).toEqual([]);
 });
 
 it('redact --rerun reports only counts in a stand-alone project', () => {
@@ -134,4 +169,16 @@ it('keeps recall, redaction, forget and purge available with consent off', () =>
   expect(cli(root, 'forget', SESSION)).toMatchObject({ kind: 'clean' });
   expect(cli(root, 'uninstall', '--purge')).toMatchObject({ kind: 'clean' });
   expect(existsSync(p.storeDir)).toBe(false);
+});
+
+it('keeps a store with a held list adoptable, and a purge removes the list', () => {
+  captureIndexed(p, SESSION, [{ text: 'a line that is long enough to leave a digest' }]);
+  expect(cli(root, 'forget', SESSION)).toMatchObject({ kind: 'clean' });
+  const held = storePath(p, HELD_PATH);
+  expect(existsSync(held)).toBe(true);
+  expect(checkAdoptable(p)).toEqual(ok(undefined));
+
+  expect(cli(root, 'uninstall', '--purge')).toMatchObject({ kind: 'clean' });
+
+  expect([existsSync(held), existsSync(p.storeDir)]).toEqual([false, false]);
 });

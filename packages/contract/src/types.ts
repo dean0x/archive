@@ -130,6 +130,114 @@ export interface ArchiveConfig {
   readonly retention_days?: number;
 }
 
+/** How a session of another agent came: a reader of its files, or `archive add`. */
+export const AGENT_WAYS = Object.freeze(['reader', 'add'] as const);
+export type AgentWay = (typeof AGENT_WAYS)[number];
+
+/** What proves that a person typed a prompt. Only `typed` is a proof. */
+export const PROMPT_MARKS = Object.freeze(['typed', 'later', 'first', 'no', 'claimed'] as const);
+export type PromptMark = (typeof PROMPT_MARKS)[number];
+
+/** The most pieces that one stored prompt has. */
+export const PROMPT_PIECES_MAX = 4;
+
+/** The first and the last seq of a run of events. */
+export type SeqRange = readonly [first: number, last: number];
+export type PromptEntry = readonly [seq: number, pieces: number, mark: PromptMark];
+/** An event that a later row replaced, and the event of the row that is present now. */
+export type ReplacedPair = readonly [old: number, present: number];
+
+export interface UnknownRows {
+  readonly type: string;
+  readonly count: number;
+  /** The position of the first row of this type in its source. */
+  readonly first: number;
+  readonly bytes: number;
+}
+
+export interface DroppedCounts {
+  readonly pictures: number;
+  readonly encoded: number;
+  readonly reasoning: number;
+  readonly results_without_call: number;
+}
+
+/** The side file of a session of another agent. A new meaning of a field needs a new `v`. */
+export interface SideFile {
+  readonly v: 1;
+  /** A source key or an added name. A later version can have a key that this version does not know. */
+  readonly agent: string;
+  readonly way: AgentWay;
+  /** Plain text of a strict form, else a keyed hash. */
+  readonly native_id: string;
+  readonly product_version: string | null;
+  readonly reader: string | null;
+  readonly tools: string | null;
+  readonly copy_of: SessionId | null;
+  /** The session of the same agent that started this one as a subagent. */
+  readonly parent: SessionId | null;
+  readonly imported: readonly SeqRange[];
+  readonly prompts: readonly PromptEntry[];
+  readonly estimated: readonly SeqRange[];
+  readonly replaced: readonly ReplacedPair[];
+  readonly undone: readonly SeqRange[];
+  readonly unknown: readonly UnknownRows[];
+  readonly dropped: DroppedCounts;
+  readonly notes: 'yes' | 'skip';
+}
+
+export const SIDE_FILE_MAX_BYTES = 4 * 1024 * 1024;
+export const SIDE_LIST_MAX = Object.freeze({
+  imported: 1_000, prompts: 20_000, estimated: 1_000, replaced: 10_000, undone: 1_000, unknown: 100,
+});
+
+export interface AgentDecision {
+  readonly since: string;
+  readonly scope: 'from-update' | 'all';
+}
+
+/** The file `agents.json`. A source key that a version does not know stays in it. */
+export interface DecisionFile {
+  readonly v: 1;
+  readonly agents: Readonly<Record<string, AgentDecision>>;
+  readonly off: readonly string[];
+}
+
+/** The most agents, and the most `off` entries, of a decision file. */
+export const DECISION_LIST_MAX = 100;
+
+export interface MachineProject {
+  readonly id: ProjectId;
+  readonly root: string;
+  readonly store: string;
+}
+
+export interface MachineEntry {
+  readonly agent: string;
+  readonly kind: 'mcp' | 'hook';
+  readonly way: 'command' | 'insert' | 'file';
+  readonly file: string;
+  /** The exact entry that we wrote. */
+  readonly text: string;
+  readonly backup: string | null;
+}
+
+export interface MachineFile {
+  readonly v: 1;
+  readonly projects: readonly MachineProject[];
+  readonly entries: readonly MachineEntry[];
+}
+
+export const MACHINE_FILE_MAX_BYTES = 1024 * 1024;
+export const MACHINE_LIST_MAX = Object.freeze({ projects: 1_000, entries: 100 });
+
+/** A line of `held.jsonl`: the keyed digests of a forgotten session, or one held session that is let in. */
+export type HeldLine =
+  | { readonly v: 1; readonly session_id: SessionId; readonly digests: readonly string[] }
+  | { readonly v: 1; readonly let_in: SessionId };
+
+export const HELD_DIGESTS_MAX = 20;
+
 export const HOOK_EVENTS = Object.freeze([
   'SessionStart', 'Stop', 'StopFailure', 'SubagentStop', 'PostCompact', 'SessionEnd',
 ] as const);

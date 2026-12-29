@@ -9,12 +9,15 @@ export const STATE_PATH = archivePath(NAMES.state);
 export const TOMBSTONES_PATH = archivePath(NAMES.tombstones);
 export const FEEDBACK_PATH = archivePath(NAMES.feedback);
 export const CONFIG_PATH = archivePath(NAMES.config);
+export const HELD_PATH = archivePath(NAMES.heldFile);
 
 export interface SessionPaths {
   readonly dir: string;
   readonly header: string;
   readonly events: string;
   readonly source: string;
+  /** The side file of a session of another agent. A Claude Code session has none. */
+  readonly side: string;
 }
 
 export function sessionYearPath(year: number): Result<string> {
@@ -38,6 +41,7 @@ export function sessionPaths(id: unknown, year: number, month: number): Result<S
     header: join(dir.value, `${session.value}${NAMES.jsonSuffix}`),
     events: join(dir.value, `${session.value}${NAMES.jsonlSuffix}`),
     source: join(dir.value, `${session.value}${NAMES.sourceSuffix}`),
+    side: join(dir.value, `${session.value}${NAMES.agentSuffix}`),
   });
 }
 

@@ -1,10 +1,13 @@
 import { err, ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
+import { CLAUDE_CODE_TOOLS, UNKNOWN_USE, fieldsOf } from '../agents/tools.js';
+import type { Fields, ToolClass, ToolUse } from '../agents/tools.js';
 import { createGlobTest, normalPath, withoutJsonEscapes } from './secret-glob.js';
 
 /**
  * Rule 7 of contract 7.2: secret files. The rule works on tool pairs, never on text, so it runs before the
- * redaction runner. It reads the tool name and the input of a `tool_use`, and judges its `tool_result` by id.
+ * redaction runner. It judges the input of a tool call, and judges its result by id. Claude Code gives the tool name
+ * and the input. Another agent gives the use that its table in `agents/tools.ts` reads from the input.
  */
 
 /** The text of a `tool_result` that rule 7 drops. */
@@ -30,17 +33,6 @@ const [DOCKER_DIR = '', DOCKER_FILE = ''] = DOCKER_CONFIG.split('/');
 // A shell does not match the dot of a name with a glob, so a glob for the Docker folder starts with a part of its name.
 const DOCKER_DIR_GLOB = /^\.do/u;
 
-const READ_TOOLS: ReadonlySet<string> = new Set(['Read', 'NotebookRead', 'Grep']);
-const WRITE_TOOLS: ReadonlySet<string> = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-const COMMAND_TOOLS: ReadonlySet<string> = new Set(['Bash']);
-// Tools of Claude Code that take prose, ids or a web address. Only their path fields can name a file that they read.
-const PATH_FIELD_TOOLS: ReadonlySet<string> = new Set([
-  'Agent', 'AskUserQuestion', 'BashOutput', 'CronCreate', 'CronDelete', 'CronList', 'EnterPlanMode', 'EnterWorktree',
-  'ExitPlanMode', 'ExitWorktree', 'Glob', 'KillBash', 'KillShell', 'LS', 'ListAgents', 'PushNotification',
-  'RemoteTrigger', 'ReportFindings', 'ScheduleWakeup', 'SendMessage', 'Skill', 'SlashCommand', 'StructuredOutput',
-  'SubagentHandback', 'Task', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskOutput', 'TaskStop', 'TaskUpdate', 'TodoRead', 'TodoWrite',
-  'ToolSearch', 'WebFetch', 'WebSearch', 'Workflow',
-]);
 // The fields that name a file or a glob of files, in any tool. A field name is compared in lower case, without `_` and `-`.
 const PATH_FIELDS: ReadonlySet<string> = new Set(['filepath', 'notebookpath', 'path', 'paths', 'filename', 'file', 'glob']);
 // The fields that hold a command or its arguments, compared in the same way. A name that holds `command` is one too.
@@ -113,11 +105,7 @@ export interface ToolUseJudgement {
   readonly input: unknown;
 }
 
-type Fields = Readonly<Record<string, unknown>>;
-
-function fieldsOf(value: unknown): Fields | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Fields : undefined;
-}
+const claudeClassOf = (name: string): ToolClass => CLAUDE_CODE_TOOLS.tools.get(name)?.class ?? 'unknown';
 
 const fieldName = (key: string): string => key.toLowerCase().replaceAll(/[_-]/gu, '');
 
@@ -198,13 +186,15 @@ function namesListedAnywhere(value: unknown, exact: boolean, depth: number): boo
     namesListedText(key) || namesListedAnywhere(item, exact || isPathField(key) || isCommandField(key), depth + 1));
 }
 
-/** The texts of the input that can name a file, and the current folder, as one text. */
-function placesText(name: string, input: unknown, cwd: string): string {
+/** The values of an input that can name a file, and the current folder, as one text. */
+const placesText = (places: unknown, cwd: string): string =>
+  withoutPercentForms(withoutJsonEscapes(JSON.stringify([cwd, places])));
+
+/** The values of an input of Claude Code that can name a file. */
+function placesOf(toolClass: ToolClass, input: unknown): unknown {
+  if (toolClass === 'unknown') return input;
   const fields = fieldsOf(input) ?? {};
-  const pathsOnly = READ_TOOLS.has(name) || WRITE_TOOLS.has(name) || PATH_FIELD_TOOLS.has(name);
-  const places = pathsOnly ? pathOnly(fields) : input;
-  const json = JSON.stringify([cwd, COMMAND_TOOLS.has(name) ? fields['command'] : places]);
-  return withoutPercentForms(withoutJsonEscapes(json));
+  return toolClass === 'shell' ? fields['command'] : pathOnly(fields);
 }
 
 function pathOnly(input: Fields): Fields {
@@ -221,15 +211,15 @@ function pathOnly(input: Fields): Fields {
  */
 export function judgeToolUse(name: string, input: unknown, cwd = ''): ToolUseJudgement {
   const fields = fieldsOf(input);
-  const inDockerDir = () => namesDockerParts(placesText(name, input, cwd));
-  if (READ_TOOLS.has(name)) return { hit: fields === undefined || namesListedPath(fields) || inDockerDir(), input };
-  if (COMMAND_TOOLS.has(name)) {
+  const toolClass = claudeClassOf(name);
+  const inDockerDir = () => namesDockerParts(placesText(placesOf(toolClass, input), cwd));
+  if (toolClass === 'read') return { hit: fields === undefined || namesListedPath(fields) || inDockerDir(), input };
+  if (toolClass === 'shell') {
     const command = fields?.['command'];
     return { hit: typeof command !== 'string' || namesSecretFile(command) || inDockerDir(), input };
   }
-  const hit = (fields === undefined ? WRITE_TOOLS.has(name) : namesListedPath(fields)) ||
-    (!WRITE_TOOLS.has(name) && !PATH_FIELD_TOOLS.has(name) && namesListedAnywhere(input, false, 0)) ||
-    inDockerDir();
+  const hit = (fields === undefined ? toolClass === 'write' : namesListedPath(fields)) ||
+    (toolClass === 'unknown' && namesListedAnywhere(input, false, 0)) || inDockerDir();
   return hit ? { hit, input: pathOnly(fields ?? {}) } : { hit, input };
 }
 
@@ -240,8 +230,7 @@ export function judgeToolUse(name: string, input: unknown, cwd = ''): ToolUseJud
 export function judgeStoredToolUse(name: string, text: string): ToolUseJudgement {
   const parsed = parseJson(text);
   if (parsed.ok) return judgeToolUse(name, parsed.value);
-  const listed = [READ_TOOLS, WRITE_TOOLS, COMMAND_TOOLS, PATH_FIELD_TOOLS].some(tools => tools.has(name));
-  return listed ? { hit: false, input: text } : judgeToolUse(name, text);
+  return claudeClassOf(name) === 'unknown' ? judgeToolUse(name, text) : { hit: false, input: text };
 }
 
 /** The judged tool uses that wait for their result, by id. The value is true if the result must be dropped. */
@@ -253,12 +242,135 @@ export function restoreOpenPairs(stored: Readonly<Record<string, boolean>>): Ope
 
 /**
  * The pairs for `open_tool_pairs`. More hits than the bound are refused, never cut. The other pairs only keep the count
- * of unjudged results right, so the newest of them fill the room that is left.
+ * of unjudged results right, so the newest of them fill the room that is left. The pairs keep their order, so the
+ * oldest stays first in the next batch.
  */
 export function snapshotOpenPairs(open: ReadonlyMap<string, boolean>): Result<Readonly<Record<string, boolean>>> {
-  const hits = [...open].filter(([, hit]) => hit);
-  const room = MAX_OPEN_SECRET_PAIRS - hits.length;
-  if (room < 0) return err('INPUT_TOO_LARGE');
   const others = [...open].filter(([, hit]) => !hit);
-  return ok(Object.fromEntries([...hits, ...others.slice(Math.max(0, others.length - room))]));
+  const room = MAX_OPEN_SECRET_PAIRS - (open.size - others.length);
+  if (room < 0) return err('INPUT_TOO_LARGE');
+  const cut = new Set(others.slice(0, Math.max(0, others.length - room)).map(([id]) => id));
+  return ok(Object.fromEntries([...open].filter(([id]) => !cut.has(id))));
+}
+
+/** The text of a result that has no judged call, for an agent other than Claude Code. */
+export const NO_CALL_DROP = '[DROPPED:no-call]';
+
+/** A tool of the class `unknown` with more texts than this is not judged. It counts as a hit. */
+export const MAX_UNKNOWN_TEXTS = 256;
+
+/** A tool of the class `unknown` or `shell` that nests deeper than this is not judged. It counts as a hit. */
+export const MAX_UNKNOWN_DEPTH = 16;
+
+/** True if a value nests deeper than `MAX_UNKNOWN_DEPTH`. It looks no deeper than that. */
+function nestsTooDeep(value: unknown, depth = 0): boolean {
+  if (depth > MAX_UNKNOWN_DEPTH) return true;
+  const items = Array.isArray(value) ? value : Object.values(fieldsOf(value) ?? {});
+  return items.some(item => nestsTooDeep(item, depth + 1));
+}
+
+/** True if a text names a listed file as a path or as a command. */
+const namesListedEitherWay = (text: string): boolean => namesListedText(text) || namesListedValue(text);
+
+/** True if a text of an input at any depth names a listed file, or if the input is over a limit. */
+function namesListedInEachText(input: unknown): boolean {
+  let texts = 0;
+  const judge = (value: unknown, depth: number): boolean => {
+    if (depth > MAX_UNKNOWN_DEPTH) return true;
+    if (typeof value === 'string') {
+      texts += 1;
+      if (texts > MAX_UNKNOWN_TEXTS || namesListedEitherWay(value)) return true;
+      const decoded = decodedJson(value);
+      return decoded !== undefined && judge(decoded, depth + 1);
+    }
+    if (Array.isArray(value)) return value.some(item => judge(item, depth + 1));
+    const fields = fieldsOf(value);
+    return fields !== undefined &&
+      Object.entries(fields).some(([key, item]) => namesListedEitherWay(key) || judge(item, depth + 1));
+  };
+  return judge(input, 0);
+}
+
+/** A use with nothing to judge, or with too much of it, counts as a hit. */
+function namesListedUse({ class: toolClass, paths, commands }: ToolUse, input: unknown): boolean {
+  const needed = toolClass === 'shell' ? commands : paths;
+  if (toolClass !== 'other' && needed.length === 0) return true;
+  if (paths.length > MAX_PATH_VALUES || commands.length > MAX_PATH_VALUES) return true;
+  // The path fields count also where the table reads no path from them.
+  const fields = fieldsOf(typeof input === 'string' ? decodedJson(input) : input);
+  return paths.some(namesListedValue) || commands.some(namesSecretFile) ||
+    (fields !== undefined && namesListedPath(fields));
+}
+
+/**
+ * Judge one tool call of an agent other than Claude Code, by the use that its table reads. `input` is the argument as
+ * the agent stored it. A hit keeps only the paths and the commands of the use. A hit on a use of the class `unknown`
+ * keeps nothing of the input. `cwd` is the current folder of the call, if it is known.
+ */
+export function judgeAgentUse(use: ToolUse, input: unknown, cwd = ''): ToolUseJudgement {
+  // The text of the places is made by a recursive call, so a deep value is a hit before that call.
+  const inDockerDir = () => {
+    const places = agentPlacesOf(use, input);
+    return nestsTooDeep(places) || namesDockerParts(placesText(places, cwd));
+  };
+  if (use.class === 'unknown') {
+    return namesListedInEachText(input) || inDockerDir() ? { hit: true, input: LISTED_FILE_DROP } : { hit: false, input };
+  }
+  const hit = namesListedUse(use, input) || inDockerDir();
+  return { hit, input: hit ? { paths: use.paths, commands: use.commands } : input };
+}
+
+/** The values of a call that can name a file. A shell call can also name its folder in a field of its own. */
+function agentPlacesOf(use: ToolUse, input: unknown): unknown {
+  const decoded = typeof input === 'string' ? decodedJson(input) ?? input : input;
+  if (use.class === 'shell' || use.class === 'unknown') return decoded;
+  return [use.paths, pathOnly(fieldsOf(decoded) ?? {})];
+}
+
+/** The form that `judgeAgentUse` keeps of a dropped call: the marker, or only the paths and the commands. */
+function isKeptHit(input: unknown): boolean {
+  const fields = fieldsOf(input);
+  return input === LISTED_FILE_DROP ||
+    (fields !== undefined && Object.keys(fields).sort().join() === 'commands,paths');
+}
+
+/**
+ * Judge the stored text of a call of an agent other than Claude Code again, with the use that `useOf` reads now. A
+ * text that was cut is no JSON, so the table reads no use from it, and the rule tests the text itself. The kept form
+ * of a dropped call stays as it is.
+ */
+export function judgeStoredAgentUse(useOf: (input: unknown) => ToolUse, text: string): ToolUseJudgement {
+  const parsed = parseJson(text);
+  const input = parsed.ok ? parsed.value : text;
+  const kept = isKeptHit(input);
+  const verdict = judgeAgentUse(kept ? UNKNOWN_USE : useOf(input), input);
+  return kept && verdict.hit ? { hit: true, input } : verdict;
+}
+
+/**
+ * Keep a judged call of an agent other than Claude Code for its result. At most `MAX_OPEN_SECRET_PAIRS` calls stay:
+ * the oldest goes, so its result has no judged call. A call with no id is not kept.
+ */
+export function openAgentCall(open: OpenPairs, callId: string, hit: boolean): void {
+  if (callId === '') return;
+  const held = hit || open.get(callId) === true;
+  open.delete(callId);
+  open.set(callId, held);
+  for (const oldest of open.keys()) {
+    if (open.size <= MAX_OPEN_SECRET_PAIRS) break;
+    open.delete(oldest);
+  }
+}
+
+/**
+ * The marker that replaces the text of a result of an agent other than Claude Code, or undefined if the text stays. A
+ * result with no judged call can hold anything, so it goes. A clean call ends with its result. A hit stays, so each
+ * copy of its output goes.
+ */
+export function agentResultDrop(open: OpenPairs, callId: string): string | undefined {
+  const hit = open.get(callId);
+  if (hit === undefined) return NO_CALL_DROP;
+  if (hit) return LISTED_FILE_DROP;
+  open.delete(callId);
+  return undefined;
 }

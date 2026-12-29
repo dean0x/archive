@@ -22,6 +22,8 @@ const ANCHOR_SUFFIX = /^[a-z0-9-]{1,40}$/;
 const QUEUE_STEM = /^([0-9]{1,16})-[A-Za-z0-9_-]+$/;
 const STAGING_STEM = /^(.+)\.([1-9][0-9]{0,15})\.[A-Za-z0-9_-]+$/;
 const NO_PATH_PARTS = /[/\\\u0000-\u001f\u007f]/;
+const PLAIN_NATIVE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
+const ROW_TYPE_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/;
 
 export function isSessionId(input: unknown): input is SessionId {
   return typeof input === 'string' && SESSION_ID.test(input);
@@ -57,6 +59,16 @@ export function isEventAgent(input: unknown): input is 'main' | `sub:${AgentId}`
 
 export function isHash(input: unknown): input is string {
   return typeof input === 'string' && HASH.test(input);
+}
+
+/** A native id of another agent as the store holds it: plain text of this form, else its keyed hash. */
+export function isStoredNativeId(input: unknown): input is string {
+  return typeof input === 'string' && (PLAIN_NATIVE_ID.test(input) || SOURCE_HASH.test(input));
+}
+
+/** The name of a row type as the store holds it. A keyed hash has this form too. */
+export function isRowTypeName(input: unknown): input is string {
+  return typeof input === 'string' && ROW_TYPE_NAME.test(input);
 }
 
 export function isFileComponent(input: string): boolean {

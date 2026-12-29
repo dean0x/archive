@@ -15,7 +15,7 @@ import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 const PUBLIC_API = [
   'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'forgetSessions', 'guardPath', 'handlers',
   'hasConsentMark', 'hookEntries', 'install', 'isManagedProject', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
-  'matchSessions', 'ownedHooks', 'preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
+  'matchSessions', 'ownedHooks', 'planForget', 'preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
   'resolveHookProject', 'resolveInstallCommand', 'resolveProject', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'settingsFile', 'showRecall',
   'standaloneWorkerProject', 'storePath', 'uninstall', 'writeAnchorSibling', 'writeConsentMark',
@@ -75,6 +75,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
     logHookError: [[p, proxy, NAMES.archiveDir], 'BAD_INPUT'],
     matchSessions: [[p, proxy, 1_000], 'BAD_INPUT'],
     ownedHooks: [[proxy, proxy], 'NOT_ACTIVE'],
+    planForget: [[p, proxy], 'BAD_INPUT'],
     preflightInit: [[proxy], 'BAD_INPUT'],
     readAnchorSibling: [[p, proxy], 'BAD_INPUT'],
     readEvents: [[p, sid(1), proxy], 'BAD_INPUT'],

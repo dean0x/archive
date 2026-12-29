@@ -51,7 +51,7 @@ it('writes a new session in the order of the write steps and then publishes it',
   const steps: WriteStep[] = [];
   const result = capture(0, 3, { onStep: step => steps.push(step) });
 
-  expect(steps).toEqual([...WRITE_STEPS]);
+  expect(steps).toEqual(WRITE_STEPS.filter(step => step !== 'side'));
   expect(result).toEqual({
     outcome: 'published', appended: 3, captureSeq: 1, eventCount: 3, indexed: true, indexError: null,
   });

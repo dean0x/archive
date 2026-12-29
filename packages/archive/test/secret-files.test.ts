@@ -192,6 +192,40 @@ describe('the judgement of a tool use', () => {
   });
 });
 
+describe('the judgement of each tool of Claude Code', () => {
+  const PATH_FIELD_NAMES = [
+    'Agent', 'AskUserQuestion', 'BashOutput', 'CronCreate', 'CronDelete', 'CronList', 'EnterPlanMode', 'EnterWorktree',
+    'ExitPlanMode', 'ExitWorktree', 'Glob', 'KillBash', 'KillShell', 'LS', 'ListAgents', 'PushNotification',
+    'RemoteTrigger', 'ReportFindings', 'ScheduleWakeup', 'SendMessage', 'Skill', 'SlashCommand', 'StructuredOutput',
+    'SubagentHandback', 'Task', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskOutput', 'TaskStop', 'TaskUpdate', 'TodoRead',
+    'TodoWrite', 'ToolSearch', 'WebFetch', 'WebSearch', 'Workflow',
+  ];
+
+  it.each(['Read', 'NotebookRead', 'Grep'])('keeps the input of a hit of %s and fails closed with no object', name => {
+    const input = { path: '/work/.env', note: 'x' };
+    expect(judgeToolUse(name, input)).toEqual({ hit: true, input });
+    expect(judgeToolUse(name, { note: 'cat .env' }).hit).toBe(false);
+    expect(judgeToolUse(name, 'x').hit).toBe(true);
+  });
+
+  it.each(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])('keeps only the path of a hit of %s and fails closed with no object', name => {
+    expect(judgeToolUse(name, { file_path: '/work/.env', content: 'A=1' })).toEqual({ hit: true, input: { file_path: '/work/.env' } });
+    expect(judgeToolUse(name, { content: 'cat .env' }).hit).toBe(false);
+    expect(judgeToolUse(name, 'x')).toEqual({ hit: true, input: {} });
+  });
+
+  it('judges only the command of Bash', () => {
+    expect(judgeToolUse('Bash', { command: 'ls', path: '/work/.env' }).hit).toBe(false);
+    expect(judgeToolUse('Bash', { command: 'cat .env' })).toEqual({ hit: true, input: { command: 'cat .env' } });
+  });
+
+  it.each(PATH_FIELD_NAMES)('judges only the path fields of %s', name => {
+    expect(judgeToolUse(name, { note: 'cat .env' }).hit).toBe(false);
+    expect(judgeToolUse(name, 'cat .env').hit).toBe(false);
+    expect(judgeToolUse(name, { path: '/work/.env', note: 'x' })).toEqual({ hit: true, input: { path: '/work/.env' } });
+  });
+});
+
 describe('the judgement of a tool that the rule does not name', () => {
   const MCP = 'mcp__files__read_text';
 

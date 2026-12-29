@@ -1,8 +1,9 @@
 ---
+type: Feature Knowledge
 feature: archive-foundation
-name: Archive foundation (contract, archive, cli)
+title: Archive foundation (contract, archive, cli)
 description: "Use when changing capture, the worker, the writer, init, uninstall, purge, doctor, hook dispatch, locks, redaction or contract names. Keywords: archive, ProjectRef, lock, queue, hook, purge, redaction."
-category: architecture
+tags: [architecture]
 directories: [packages/contract/src, packages/archive/src/capture, packages/archive/src/install, packages/archive/src/redact, packages/archive/src/parser, packages/archive/src/store, packages/archive/src/index, packages/archive/src/recall, packages/archive/src/mcp, packages/archive/src (handlers.ts, lookup.ts, fsx.ts, sqlite.ts), packages/cli/src, tests]
 created: 2026-12-14
 updated: 2026-12-17

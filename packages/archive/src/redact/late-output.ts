@@ -1,9 +1,14 @@
+import { parseJson } from '@internal/contract';
 import { normalPath, withoutJsonEscapes } from './secret-glob.js';
 
 /**
  * Rule 7 for a command that goes on in the background. Its first result names a task, and its output comes back later:
  * by a tool that takes the task id, by the output file of the task, or in a notice. This module binds that later text
  * to the command by the task id. The output of a task that is not known is dropped, because its command can not be judged.
+ *
+ * Codex has the same case: the first result of `exec_command` names the session of a command that still runs, and
+ * `write_stdin` takes that session id and brings back the later output. Its other tools that bring later output name
+ * no command, so their output is always dropped.
  */
 
 /** The tasks that a source file keeps between captures. The output of an older task is then dropped as not known. */
@@ -27,6 +32,13 @@ const TASKS_FOLDER = 'tasks';
 // `$`, `{` and `*` stay in the word, so that a name that the shell completes is not a known task.
 const WORD_SEPARATORS = /[\s;&|<>()`"'=\\]+/u;
 const COMPLETED_NAME = /[^\w-]/u;
+// The tool of Codex that brings back the later output of a command, and the forms of the session id.
+const SESSION_OUTPUT_TOOL = 'write_stdin';
+// Its tools that bring the output of a script or the report of a subagent, which no argument binds to a command.
+const UNBOUND_OUTPUT_TOOL = /(?:^|\.)(?:wait|wait_agent|close_agent|resume_agent)$/u;
+const SESSION_ID = /^\d{1,19}$/u;
+const RUNNING_SESSION = /^Process running with session ID (\d{1,19})$/mu;
+const OUTPUT_MARK = '\nOutput:\n';
 
 export interface LateOutput {
   /** Take the task that a tool result starts. `taskId` is the id that the entry holds apart from the text. */
@@ -48,17 +60,33 @@ function startedTask(text: string): string | undefined {
 
 export const isTaskKey = (key: string): boolean => key.startsWith(TASK_PREFIX);
 
-/** `stored` is the `open_tool_pairs` of the last capture. */
-export function createLateOutput(stored: Readonly<Record<string, boolean>>): LateOutput {
-  // By task id in lower case. The value is true if the output of the task must be dropped.
+/** The tasks of `open_tool_pairs`, by id in lower case. The value is true if the output of the task must be dropped. */
+function taskVerdicts(stored: Readonly<Record<string, boolean>>) {
   const tasks = new Map(Object.entries(stored).filter(([key]) => isTaskKey(key))
     .map(([key, hit]): [string, boolean] => [key.slice(TASK_PREFIX.length), hit]));
-  const isClean = (id: string): boolean => tasks.get(id.toLowerCase()) === false;
+  return {
+    isClean: (id: string): boolean => tasks.get(id.toLowerCase()) === false,
+    isHit: (id: string): boolean => tasks.get(id.toLowerCase()) === true,
+    /** A hit stays, also when the id is used again. */
+    add(id: string, hit: boolean): void {
+      const key = id.toLowerCase();
+      tasks.set(key, hit || tasks.get(key) === true);
+    },
+    /** The entries for `open_tool_pairs`: each hit first, then the newest other tasks. */
+    snapshot(): Readonly<Record<string, boolean>> {
+      const all = [...tasks];
+      const hits = all.filter(([, hit]) => hit).slice(-MAX_TASKS);
+      const room = MAX_TASKS - hits.length;
+      const others = all.filter(([, hit]) => !hit);
+      const kept = [...hits, ...others.slice(Math.max(0, others.length - room))];
+      return Object.fromEntries(kept.map(([id, hit]) => [`${TASK_PREFIX}${id}`, hit]));
+    },
+  };
+}
 
-  function add(id: string, hit: boolean): void {
-    const key = id.toLowerCase();
-    tasks.set(key, hit || tasks.get(key) === true);
-  }
+/** `stored` is the `open_tool_pairs` of the last capture. */
+export function createLateOutput(stored: Readonly<Record<string, boolean>>): LateOutput {
+  const { isClean, isHit, add, snapshot } = taskVerdicts(stored);
 
   /** The word, in lower case, names the output file of a task that is a hit or is not known, or the folder of these files. */
   function namesOutput(word: string): boolean {
@@ -87,20 +115,58 @@ export function createLateOutput(stored: Readonly<Record<string, boolean>>): Lat
         if (ids.length === 0 || !ids.every(isClean)) return true;
       }
       const text = withoutJsonEscapes(input).toLowerCase();
-      return text.split(/[^\w-]+/u).some(word => tasks.get(word) === true) || text.split(WORD_SEPARATORS).some(namesOutput);
+      return text.split(/[^\w-]+/u).some(isHit) || text.split(WORD_SEPARATORS).some(namesOutput);
     },
     isDroppedNotice(text) {
       if (!text.includes('<task-notification>')) return false;
       const ids = Array.from(text.matchAll(NOTICE_ID), ([, id = '']) => id.trim().toLowerCase());
-      return ids.some(id => tasks.get(id) === true) || (text.includes('<event>') && !(ids.length > 0 && ids.every(isClean)));
+      return ids.some(isHit) || (text.includes('<event>') && !(ids.length > 0 && ids.every(isClean)));
     },
-    snapshot() {
-      const all = [...tasks];
-      const hits = all.filter(([, hit]) => hit).slice(-MAX_TASKS);
-      const room = MAX_TASKS - hits.length;
-      const others = all.filter(([, hit]) => !hit);
-      const kept = [...hits, ...others.slice(Math.max(0, others.length - room))];
-      return Object.fromEntries(kept.map(([id, hit]) => [`${TASK_PREFIX}${id}`, hit]));
+    snapshot,
+  };
+}
+
+export interface RunningSessions {
+  /** True if the output of this call must be dropped. `hit` is the verdict of the rule on its own arguments. */
+  drops(tool: string, input: unknown, hit: boolean): boolean;
+  /** Bind the session that the header of a result names to the verdict of the call of that result. */
+  learn(text: string, hit: boolean): void;
+  /** The entries for `open_tool_pairs`: each hit first, then the newest other sessions. */
+  snapshot(): Readonly<Record<string, boolean>>;
+}
+
+/** The session id in the arguments of `write_stdin`, or undefined if they hold none that can be read. */
+function sessionOf(input: unknown): string | undefined {
+  const decoded = typeof input === 'string' ? parseJson(input) : undefined;
+  const args: unknown = decoded === undefined ? input : decoded.ok ? decoded.value : undefined;
+  const id: unknown = args !== null && typeof args === 'object' ? (args as Record<string, unknown>)['session_id'] : undefined;
+  const text = typeof id === 'number' || typeof id === 'string' ? String(id) : '';
+  return SESSION_ID.test(text) ? text : undefined;
+}
+
+/**
+ * The running sessions of a session of another agent. `stored` is its `open_tool_pairs`. Only Codex has a tool that
+ * brings back later output, so for another agent no call is judged and no session is kept.
+ */
+export function createRunningSessions(agent: string, stored: Readonly<Record<string, boolean>>): RunningSessions {
+  const tasks = taskVerdicts(stored);
+  const applies = agent === 'codex';
+  return {
+    drops(tool, input, hit) {
+      if (applies && UNBOUND_OUTPUT_TOOL.test(tool)) return true;
+      if (!applies || tool !== SESSION_OUTPUT_TOOL) return hit;
+      const id = sessionOf(input);
+      if (id === undefined) return true;
+      // A command that was typed into the session marks all later output of that session.
+      if (hit) tasks.add(id, true);
+      return !tasks.isClean(id);
     },
+    learn(text, hit) {
+      // Only the header counts: the output of a command can print the same line.
+      const end = text.indexOf(OUTPUT_MARK);
+      const id = !applies || end < 0 ? undefined : RUNNING_SESSION.exec(text.slice(0, end))?.[1];
+      if (id !== undefined) tasks.add(id, hit);
+    },
+    snapshot: tasks.snapshot,
   };
 }

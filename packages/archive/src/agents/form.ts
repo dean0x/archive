@@ -1,0 +1,89 @@
+import type { AddedAgent, AgentKey, AgentWay, PromptMark, Result, SourceFileOffset, SourceOffsets } from '@internal/contract';
+import type { ToolUse } from './tools.js';
+
+/**
+ * The internal form of a session of another agent. A reader, or `archive add`, gives its rows in this form, and
+ * `ingest.ts` writes them. No file holds the form, so it is free to change.
+ */
+
+export interface FormTime {
+  /** A UTC time, or a time with its offset. */
+  readonly at: string;
+  /** False for a time that the reader estimated. */
+  readonly exact: boolean;
+}
+
+export interface FormSession {
+  readonly agent: AgentKey | AddedAgent;
+  readonly way: AgentWay;
+  readonly nativeId: string;
+  /** For the project check of the caller and for the rule for secret files. It is never stored. */
+  readonly folder: string;
+  readonly startedAt: FormTime;
+  readonly productVersion: string | null;
+  readonly gitBranch: string | null;
+  readonly copyOf: { readonly agent: AgentKey; readonly nativeId: string } | null;
+  /** The native id of the session of the same agent that started this one as a subagent. */
+  readonly parent: string | null;
+}
+
+/** A row that another row names: by its native id, or by its position in the read, from 0. */
+export type FormPlace = { readonly nativeId: string } | { readonly row: number };
+
+export type FormRow = {
+  readonly nativeId: string | null;
+  /** The index of the text in its source row, from 0. */
+  readonly part: number;
+  /** Null for a row with no time. */
+  readonly time: FormTime | null;
+  /** The id of a subagent. */
+  readonly sub: string | null;
+  /** The native id of an older row that this row replaces. It asks for a read from the start. */
+  readonly replaces: string | null;
+} & (
+  | { readonly type: 'prompt'; readonly text: string; readonly mark: PromptMark; readonly imported: boolean }
+  | { readonly type: 'answer' | 'summary' | 'note'; readonly text: string; readonly imported: boolean }
+  | {
+    readonly type: 'tool_call'; readonly callId: string; readonly tool: string; readonly use: ToolUse; readonly input: unknown;
+    readonly imported: boolean;
+    /** The current folder of the call for the rule for secret files, else the folder of the session. It is never stored. */
+    readonly folder?: string;
+  }
+  | { readonly type: 'tool_result'; readonly callId: string; readonly text: string; readonly imported: boolean }
+  | { readonly type: 'dropped'; readonly what: 'picture' | 'encoded' | 'reasoning'; readonly imported: boolean }
+  /** The rows from `from` up to this row are not on the present branch. */
+  | { readonly type: 'undone'; readonly from: FormPlace }
+  | { readonly type: 'unknown'; readonly name: string; readonly position: number; readonly bytes: number }
+);
+
+/** Where one file of a session stands after the rows that were given. A database reader gives offset and size 0. */
+export type FormFile = Pick<SourceFileOffset, 'offset' | 'size' | 'mtime_ms' | 'head_fingerprint' | 'tail_fingerprint'>;
+
+/**
+ * The next rows of a read, at most `MAX_BATCH_BYTES` of source. A file name is `main` or `agent-<id>.jsonl`. `files`
+ * holds each file that these rows come from, and the first chunk of a read has at least one file.
+ */
+export interface FormChunk {
+  readonly rows: readonly FormRow[];
+  readonly files: Readonly<Record<string, FormFile>>;
+  /** The rows of the source that were too large to read. */
+  readonly oversize: number;
+  readonly done: boolean;
+}
+
+export interface FormRead {
+  /** True for a read from the start of each file: the reader decided it, or no offsets were given. */
+  readonly fromStart: boolean;
+  next(): Result<FormChunk>;
+}
+
+export interface FormSource {
+  readonly session: FormSession;
+  /** The version of the reader, or null for `archive add`. A change of it gives a read from the start. */
+  readonly reader: string | null;
+  /**
+   * `offsets` are the stored ones for a normal read, or undefined for a read from the start. A read from the start
+   * gives all files of the session, in the order of their start time.
+   */
+  open(offsets: SourceOffsets | undefined): Result<FormRead>;
+}

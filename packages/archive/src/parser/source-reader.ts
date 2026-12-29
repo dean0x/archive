@@ -15,9 +15,14 @@ const KEY_CHARS = 32;
 /** The offsets that the reader owns. The writer sets `last_seq`, and rule 7 sets `open_tool_pairs`. */
 export type ReadOffsets = Omit<SourceFileOffset, 'last_seq' | 'open_tool_pairs'>;
 
+/** What the change test and the read take from the offsets of the last run. */
+export type LinePlace = Pick<SourceFileOffset, 'offset' | 'size' | 'head_fingerprint' | 'tail_fingerprint'>;
+
 export interface SourceLine {
   /** The line without its newline. It is valid during the visit only. */
   readonly bytes: Buffer;
+  /** The offset of the first byte of the line in the source. */
+  readonly start: number;
   /**
    * The entry key of a line that has no uuid: `h:` and the first 32 hex chars of the HMAC over
    * `<name>\n<line number>\n<raw line>`. The line number counts from the file start. It is counted on first use.
@@ -33,7 +38,7 @@ export interface ReadOptions {
   readonly key: Buffer;
   /** The name of the file relative to its session. It is part of the `h:` key. */
   readonly name: string;
-  readonly previous: SourceFileOffset | undefined;
+  readonly previous: LinePlace | undefined;
   /** The run stops at a line boundary once it took this many bytes. */
   readonly maxBytes: number;
 }
@@ -48,27 +53,42 @@ export interface ReadOutcome {
   readonly complete: boolean;
 }
 
-function fingerprint(fd: number, key: Buffer, label: 'head' | 'tail', start: number, end: number): Result<string> {
+/** Copy `length` bytes from `position` of a source into the start of `target`. It gives the count of bytes copied. */
+type ReadAt = (target: Buffer, length: number, position: number) => number;
+
+const fileBytes = (fd: number): ReadAt => (target, length, position) => readSync(fd, target, 0, length, position);
+const heldBytes = (bytes: Buffer): ReadAt => (target, length, position) => bytes.copy(target, 0, position, position + length);
+
+function fingerprint(read: ReadAt, key: Buffer, label: 'head' | 'tail', start: number, end: number): Result<string> {
   const bytes = Buffer.allocUnsafe(end - start);
-  if (readSync(fd, bytes, 0, bytes.length, start) !== bytes.length) return err('CONCURRENT_CHANGE');
+  if (read(bytes, bytes.length, start) !== bytes.length) return err('CONCURRENT_CHANGE');
   return ok(createHmac('sha256', key).update(label).update('\n').update(bytes).digest('hex'));
 }
 
-const headFingerprint = (fd: number, key: Buffer, offset: number) =>
-  fingerprint(fd, key, 'head', 0, Math.min(FINGERPRINT_BYTES, offset));
-const tailFingerprint = (fd: number, key: Buffer, offset: number) =>
-  fingerprint(fd, key, 'tail', Math.max(0, offset - FINGERPRINT_BYTES), offset);
+const headFingerprint = (read: ReadAt, key: Buffer, offset: number) =>
+  fingerprint(read, key, 'head', 0, Math.min(FINGERPRINT_BYTES, offset));
+const tailFingerprint = (read: ReadAt, key: Buffer, offset: number) =>
+  fingerprint(read, key, 'tail', Math.max(0, offset - FINGERPRINT_BYTES), offset);
 
 /** A source that shrank, or whose head or tail fingerprint changed, is read again from its start. */
-function changed(fd: number, size: number, key: Buffer, previous: SourceFileOffset | undefined): Result<boolean> {
+function changed(read: ReadAt, size: number, key: Buffer, previous: LinePlace | undefined): Result<boolean> {
   if (previous === undefined) return ok(false);
   if (size < previous.size || size < previous.offset) return ok(true);
-  const head = headFingerprint(fd, key, previous.offset);
+  const head = headFingerprint(read, key, previous.offset);
   if (!head.ok) return head;
   if (head.value !== previous.head_fingerprint) return ok(true);
-  const tail = tailFingerprint(fd, key, previous.offset);
+  const tail = tailFingerprint(read, key, previous.offset);
   return tail.ok ? ok(tail.value !== previous.tail_fingerprint) : tail;
 }
+
+/** True if a file no longer holds the bytes that the offsets describe. A file that only grew does. */
+export function sourceRewritten(path: string, key: Buffer, previous: LinePlace): Result<boolean> {
+  return withSourceHandle(path, (fd, stat) => changed(fileBytes(fd), Number(stat.size), key, previous));
+}
+
+/** `sourceRewritten` for a source that is held in memory, such as a decompressed file. */
+export const heldRewritten = (bytes: Buffer, key: Buffer, previous: LinePlace): Result<boolean> =>
+  changed(heldBytes(bytes), bytes.length, key, previous);
 
 /**
  * True if the file is not what the stored offsets describe: another size, another mtime, or another head or tail
@@ -79,16 +99,16 @@ export function sourceDiffers(path: string, key: Buffer, previous: SourceFileOff
     const size = Number(stat.size);
     if (!Number.isSafeInteger(size)) return err('INPUT_TOO_LARGE');
     if (size !== previous.size || Number(stat.mtimeMs) !== previous.mtime_ms) return ok(true);
-    return changed(fd, size, key, previous);
+    return changed(fileBytes(fd), size, key, previous);
   });
 }
 
-function countLines(fd: number, end: number): Result<number> {
+function countLines(read: ReadAt, end: number): Result<number> {
   const block = Buffer.allocUnsafe(BLOCK_BYTES);
   let lines = 0;
   for (let position = 0; position < end; position += BLOCK_BYTES) {
     const length = Math.min(BLOCK_BYTES, end - position);
-    if (readSync(fd, block, 0, length, position) !== length) return err('CONCURRENT_CHANGE');
+    if (read(block, length, position) !== length) return err('CONCURRENT_CHANGE');
     const view = block.subarray(0, length);
     for (let at = view.indexOf(LF); at >= 0; at = view.indexOf(LF, at + 1)) lines += 1;
   }
@@ -113,7 +133,8 @@ interface Walk {
  * `maxBytes`. It never holds more than one line, and never more than the line cap of it.
  */
 function walkLines(
-  fd: number, first: number, size: number, maxBytes: number, visit: (bytes: Buffer, index: number) => Result<boolean>,
+  read: ReadAt, first: number, size: number, maxBytes: number,
+  visit: (bytes: Buffer, index: number, start: number) => Result<boolean>,
 ): Result<Walk> {
   const block = Buffer.allocUnsafe(BLOCK_BYTES);
   let parts: Buffer[] = [];
@@ -125,7 +146,7 @@ function walkLines(
   // The block loop is bounded by the file size at open. A line that grows later is left for the next run.
   for (let position = first; position < size; position += BLOCK_BYTES) {
     const length = Math.min(BLOCK_BYTES, size - position);
-    if (readSync(fd, block, 0, length, position) !== length) return err('CONCURRENT_CHANGE');
+    if (read(block, length, position) !== length) return err('CONCURRENT_CHANGE');
     const chunk = block.subarray(0, length);
     for (let start = 0; start < length;) {
       const newline = chunk.indexOf(LF, start);
@@ -145,7 +166,7 @@ function walkLines(
         oversize += 1;
         skipping = false;
       } else {
-        const taken = visit(Buffer.concat(parts, used), passed);
+        const taken = visit(Buffer.concat(parts, used), passed, offset);
         if (!taken.ok) return taken;
         if (!taken.value) return ok({ offset, oversize, complete: false });
       }
@@ -159,6 +180,42 @@ function walkLines(
   return ok({ offset, oversize, complete: true });
 }
 
+function readLines(
+  read: ReadAt, size: number, mtimeMs: number, options: ReadOptions,
+  begin: (rescanned: boolean) => Result<LineVisitor>,
+): Result<ReadOutcome> {
+  const { key, name, previous, maxBytes } = options;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) return err('BAD_INPUT');
+  if (!Number.isSafeInteger(size)) return err('INPUT_TOO_LARGE');
+  const rescan = changed(read, size, key, previous);
+  if (!rescan.ok) return rescan;
+  const first = rescan.value || previous === undefined ? 0 : previous.offset;
+  const visitor = begin(rescan.value);
+  if (!visitor.ok) return visitor;
+  let base: Result<number> | undefined;
+  const walk = walkLines(read, first, size, maxBytes, (bytes, index, start) => visitor.value({
+    bytes,
+    start,
+    hashKey: () => {
+      base ??= countLines(read, first);
+      return base.ok ? ok(hashKey(key, name, base.value + index + 1, bytes)) : base;
+    },
+  }));
+  if (!walk.ok) return walk;
+  const { offset, oversize, complete } = walk.value;
+
+  const head = headFingerprint(read, key, offset);
+  if (!head.ok) return head;
+  const tail = tailFingerprint(read, key, offset);
+  if (!tail.ok) return tail;
+  return ok({
+    offsets: {
+      offset, size, mtime_ms: mtimeMs, fingerprint: null, head_fingerprint: head.value, tail_fingerprint: tail.value,
+    },
+    rescanned: rescan.value, oversize, complete,
+  });
+}
+
 /**
  * Read the complete lines of a source file from its stored offset, or from the start if the file changed.
  * `begin` runs once, before the first line, and says whether the run started over: its visitor then takes the lines.
@@ -166,37 +223,13 @@ function walkLines(
 export function readSourceLines(
   path: string, options: ReadOptions, begin: (rescanned: boolean) => Result<LineVisitor>,
 ): Result<ReadOutcome> {
-  const { key, name, previous, maxBytes } = options;
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) return err('BAD_INPUT');
-  return withSourceHandle(path, (fd, stat) => {
-    const size = Number(stat.size);
-    if (!Number.isSafeInteger(size)) return err('INPUT_TOO_LARGE');
-    const rescan = changed(fd, size, key, previous);
-    if (!rescan.ok) return rescan;
-    const first = rescan.value || previous === undefined ? 0 : previous.offset;
-    const visitor = begin(rescan.value);
-    if (!visitor.ok) return visitor;
-    let base: Result<number> | undefined;
-    const walk = walkLines(fd, first, size, maxBytes, (bytes, index) => visitor.value({
-      bytes,
-      hashKey: () => {
-        base ??= countLines(fd, first);
-        return base.ok ? ok(hashKey(key, name, base.value + index + 1, bytes)) : base;
-      },
-    }));
-    if (!walk.ok) return walk;
-    const { offset, oversize, complete } = walk.value;
+  return withSourceHandle(path, (fd, stat) =>
+    readLines(fileBytes(fd), Number(stat.size), Number(stat.mtimeMs), options, begin));
+}
 
-    const head = headFingerprint(fd, key, offset);
-    if (!head.ok) return head;
-    const tail = tailFingerprint(fd, key, offset);
-    if (!tail.ok) return tail;
-    return ok({
-      offsets: {
-        offset, size, mtime_ms: Number(stat.mtimeMs), fingerprint: null,
-        head_fingerprint: head.value, tail_fingerprint: tail.value,
-      },
-      rescanned: rescan.value, oversize, complete,
-    });
-  });
+/** `readSourceLines` for a source that is held in memory, such as a decompressed file. */
+export function readHeldLines(
+  bytes: Buffer, mtimeMs: number, options: ReadOptions, begin: (rescanned: boolean) => Result<LineVisitor>,
+): Result<ReadOutcome> {
+  return readLines(heldBytes(bytes), bytes.length, mtimeMs, options, begin);
 }
