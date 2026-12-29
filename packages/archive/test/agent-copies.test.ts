@@ -418,6 +418,30 @@ describe('a later copy of a forgotten session', () => {
     expect([result.outcome, texts(result.sessionId)]).toEqual(['done', messages]);
   });
 
+  it('is held back when the two stand in another order in the forgotten session', async () => {
+    forgetClaude(FIRST, SECOND);
+
+    const result = await agentSession(p, pi('copy', typed(SECOND, FIRST)));
+
+    expect([result.outcome, hasRecord(result.sessionId)]).toEqual(['held', false]);
+  });
+
+  it('is not held back with a repeated message that the forgotten session has one time', async () => {
+    forgetClaude(FIRST, THIRD);
+
+    const result = await agentSession(p, pi('copy', typed(FIRST, FIRST)));
+
+    expect([result.outcome, texts(result.sessionId)]).toEqual(['done', [FIRST, FIRST]]);
+  });
+
+  it('is held back with a repeated message that the forgotten session has two times', async () => {
+    forgetClaude(FIRST, FIRST);
+
+    const result = await agentSession(p, pi('copy', typed(FIRST, FIRST)));
+
+    expect([result.outcome, hasRecord(result.sessionId)]).toEqual(['held', false]);
+  });
+
   it('stores the text that the hold test redacted, and redacts it one time', async () => {
     forgetClaude(FIRST, SECOND);
     const asked: string[] = [];
