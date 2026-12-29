@@ -10,7 +10,9 @@ import {
   appendSourceFile, assistantEntry, inProcessRunner, jsonl, sourceFolder, summaryEntry, text, userEntry, writeSourceFile,
 } from '../../../tests/helpers/transcript.js';
 import { MAX_BATCH_BYTES, parseSession } from '../src/parser/session.js';
-import { FINGERPRINT_BYTES, MAX_LINE_BYTES, readSourceLines } from '../src/parser/source-reader.js';
+import {
+  FINGERPRINT_BYTES, MAX_LINE_BYTES, heldRewritten, readHeldLines, readSourceLines, sourceRewritten,
+} from '../src/parser/source-reader.js';
 import type { ReadOptions, ReadOutcome } from '../src/parser/source-reader.js';
 import { checkActiveProject } from '../src/project.js';
 import { STATE_PATH } from '../src/store/paths.js';
@@ -61,6 +63,29 @@ it('takes complete lines only and takes a partial last line once it is complete'
   const next = read(path, stored(first.outcome));
   expect(next.lines).toEqual(['partial', 'three']);
   expect(next.outcome.offsets).toMatchObject({ offset: 22, size: 22 });
+});
+
+it('reads the lines of bytes in memory with the offsets and fingerprints of a file, and gives each line its start', () => {
+  const content = 'one\ntwo\npart';
+  const starts: number[] = [];
+  const memory = unwrap(readHeldLines(Buffer.from(content), 5, { key: key(), name: 'x.jsonl', previous: undefined, maxBytes: 1 << 20 },
+    () => ({ ok: true, value: line => { starts.push(line.start); return { ok: true, value: true }; } })));
+
+  expect(starts).toEqual([0, 4]);
+  const file = read(writeSourceFile(folder, 'a.jsonl', content)).outcome;
+  expect(memory).toEqual({ ...file, offsets: { ...file.offsets, mtime_ms: 5 } });
+});
+
+it('tells a rewritten source from a source that only grew, for a file and for bytes in memory', () => {
+  const path = writeSourceFile(folder, 'a.jsonl', 'one\ntwo\n');
+  const previous = stored(read(path).outcome);
+  const grown = 'one\ntwo\nthree\n';
+  const rewritten = 'uno\ndos\ntres\n';
+
+  expect([grown, rewritten].map(text => unwrap(heldRewritten(Buffer.from(text), key(), previous)))).toEqual([false, true]);
+  appendSourceFile(path, 'three\n');
+  expect(unwrap(sourceRewritten(path, key(), previous))).toBe(false);
+  expect(unwrap(sourceRewritten(writeSourceFile(folder, 'a.jsonl', rewritten), key(), previous))).toBe(true);
 });
 
 it('skips a line over 8 MB, counts it, and goes on with the next line', () => {
