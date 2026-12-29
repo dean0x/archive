@@ -1,4 +1,7 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
@@ -38,6 +41,12 @@ import { repairAtStart } from '../src/store/repair.js';
 import { readState } from '../src/store/state.js';
 import { readTombstones } from '../src/store/tombstones.js';
 import { runGit } from '../../../tests/helpers/git.js';
+import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
+import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
+import * as pidModule from '../src/capture/pid.js';
+import * as entriesModule from '../src/install/agent-entries.js';
+import { listProject, readMachineFile } from '../src/install/machine-file.js';
+import * as textModule from '../src/install/text-insert.js';
 
 const CODEX = unwrap(parseAgentKey('codex'));
 const codex = AGENT_READERS.find(reader => reader.agent === 'codex') as AgentReader;
@@ -659,5 +668,156 @@ describe('the real table', () => {
 
     expect([report.done, findHeader(p, id).ok, stored(1), count.all()]).toEqual([1, true, [false], 0]);
     expect([existsSync(file(AGENTS_PATH)), existsSync(file(AGENTS_CACHE_PATH))]).toEqual([true, false]);
+  });
+});
+
+describe('the machine list and the entries of other agents', () => {
+  const machineFolder = (): string => join(homedir(), NAMES.machineDir);
+  const settings = (): string => join(codexHome, 'config.toml');
+  let fakes: FakeAgents;
+  let tool: string;
+  let kimiHome: string;
+  beforeEach(() => {
+    fakes = installFakeAgents(['codex']);
+    kimiHome = join(homedir(), '.kimi-code');
+    tool = join(realpathSync(homedir()), 'tool-entry.js');
+    writeFileSync(tool, '');
+  });
+  afterEach(() => {
+    fakes.dispose();
+    for (const path of [machineFolder(), kimiHome, join(homedir(), '.codex'), tool]) rmSync(path, { recursive: true, force: true });
+  });
+
+  const WITH_KIMI = TABLE.map(row => (row.key === 'kimi-code' ? { ...row, active: true } : row));
+  const environment = (reason = 'hook'): NodeJS.ProcessEnv => ({ ...env(reason), PATH: fakes.dir });
+  /** A worker whose bin is a file, so that its entries can name it. */
+  const work = (reason = 'hook', over: Partial<WorkerOptions> = {}) =>
+    worked({ entry: tool, spawn: spawned().spawn, ...over }, environment(reason));
+  const machine = () => {
+    const read = unwrap(readMachineFile(homedir()));
+    return read.state === 'valid' ? read.file : { v: 1, projects: [], entries: [] };
+  };
+  const tried = (): number | undefined => unwrap(readCache(p)).tried;
+  const manage = (): void => {
+    const path = join(p.root, NAMES.dataDir, NAMES.project);
+    const record = JSON.parse(readFileSync(path, 'utf8')) as object;
+    writeFileSync(path, JSON.stringify({ ...record, managed: true, consent_file: join(p.root, 'consent.json') }));
+  };
+
+  it('lists the project and adds the entry of an agent after the capture of Claude Code', async () => {
+    const id = claude(1);
+    const pid = vi.spyOn(pidModule, 'touchWorkerPid');
+    const real = entriesModule.setUpEntries;
+    let seen: unknown;
+    let touched = 0;
+    vi.spyOn(entriesModule, 'setUpEntries').mockImplementation((project, given) => {
+      seen = [findHeader(p, id).ok, queueNames(p)];
+      const before = pid.mock.calls.length;
+      const result = real(project, given);
+      touched = pid.mock.calls.length - before;
+      return result;
+    });
+
+    unwrap(await work());
+
+    expect(seen).toEqual([true, []]);
+    expect(machine().projects).toEqual([{ id: p.projectId, root: p.root, store: p.storeDir }]);
+    expect(machine().entries.map(entry => [entry.agent, entry.file])).toEqual([['codex', settings()]]);
+    expect(readFileSync(settings(), 'utf8')).toContain(JSON.stringify(tool));
+    expect([fakes.calls().length, touched]).toEqual([3, 3]);
+    expect(tried()).toBe(clock);
+  });
+
+  it.each([
+    ['hook', true, true], ['command', true, true], ['server', false, false], ['tool', false, false],
+  ])('lists and changes settings for the reason %s as the reason allows', async (reason, lists, changes) => {
+    init();
+    unwrap(await work(reason));
+    expect([machine().projects.length === 1, existsSync(settings())]).toEqual([lists, changes]);
+  });
+
+  it('changes settings for the reason server only for a project that is listed', async () => {
+    init();
+    unwrap(listProject(p, homedir()));
+    unwrap(await work('server'));
+    expect(existsSync(settings())).toBe(true);
+    rmSync(settings());
+    unwrap(await work('tool'));
+    expect(existsSync(settings())).toBe(false);
+  });
+
+  it.each(['hook', 'command', 'server', 'tool'])('takes a project that is managed now off the list, for the reason %s', async reason => {
+    init();
+    unwrap(listProject(p, homedir()));
+    manage();
+
+    await work(reason);
+
+    expect(machine().projects).toEqual([]);
+    expect([machine().entries, fakes.calls()]).toEqual([[], []]);
+  });
+
+  it('gives a copy of a listed project no entry', async () => {
+    const original = unwrap(checkActiveProject(initializedRoot(true)));
+    unwrap(listProject(original, homedir()));
+    init();
+
+    unwrap(await work());
+
+    expect(machine().projects).toEqual([{ id: original.projectId, root: original.root, store: original.storeDir }]);
+    expect([machine().entries, fakes.calls(), existsSync(settings())]).toEqual([[], [], false]);
+    rmSync(original.root, { recursive: true, force: true });
+  });
+
+  it('tries an agent with no row one time in an hour, and repairs a dead path at each run', async () => {
+    const run = (over: Partial<WorkerOptions> = {}) => work('hook', { table: WITH_KIMI, ...over });
+    const old = join(homedir(), 'old-entry.js');
+    writeFileSync(old, '');
+    unwrap(await run({ entry: old }));
+    expect(tried()).toBe(clock);
+    mkdirSync(kimiHome, { mode: 0o755 });
+    rmSync(old);
+    const first = clock;
+
+    clock += 59 * 60 * 1_000;
+    // The quiet time of a settings file is counted from the clock of the run.
+    utimesSync(settings(), new Date(first - 3_600_000), new Date(first - 3_600_000));
+    unwrap(await run());
+    expect(readFileSync(settings(), 'utf8')).toContain(JSON.stringify(tool));
+    expect([existsSync(join(kimiHome, 'mcp.json')), tried()]).toEqual([false, first]);
+
+    clock += 2 * 60 * 1_000;
+    unwrap(await run());
+    expect([existsSync(join(kimiHome, 'mcp.json')), tried()]).toEqual([true, clock]);
+  });
+
+  it('logs a code for a failure and still captures', async () => {
+    mkdirSync(machineFolder(), { mode: 0o755 });
+    chmodSync(machineFolder(), 0o755);
+    const id = claude(1);
+
+    const report = unwrap(await work());
+
+    expect([report.done, findHeader(p, id).ok, fakes.calls()]).toEqual([1, true, []]);
+    expect(errorCodes(p)).toContain('UNTRUSTED_FILE');
+  });
+
+  it.each([['a relative HOME', 'home'], ['no HOME', undefined]])('does no machine work with %s', async (_name, value) => {
+    const { HOME: _home, ...rest } = environment();
+    await worked({ entry: tool, spawn: spawned().spawn }, { ...rest, ...(value === undefined ? {} : { HOME: value }) });
+    expect([existsSync(machineFolder()), existsSync(settings()), fakes.calls()]).toEqual([false, false, []]);
+  });
+
+  it('writes nothing into the home folder and reads no settings file with the real table', async () => {
+    mkdirSync(join(homedir(), '.codex'), { mode: 0o755 });
+    mkdirSync(kimiHome, { mode: 0o755 });
+    writeFileSync(join(kimiHome, 'mcp.json'), 'not JSON');
+    const read = vi.spyOn(textModule, 'readGuarded');
+    const count = vi.spyOn(entriesModule, 'setUpEntries');
+
+    unwrap(await runWorker(p, { entry: tool, spawn: spawned().spawn, now: () => clock, sleep }, environment()));
+
+    expect([existsSync(machineFolder()), fakes.calls(), read.mock.calls, count.mock.calls]).toEqual([false, [], [], []]);
+    expect(readdirSync(join(homedir(), '.codex'))).toEqual([]);
   });
 });

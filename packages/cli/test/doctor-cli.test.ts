@@ -19,11 +19,15 @@ function doctorWith(report: Readonly<Record<string, unknown>>) {
 
 const LINE = 'Other agents: 3 sessions are not stored, because their folder is gone and its project is not known.';
 
+const SECOND = 'Invented line about an entry in another agent.';
+
 it('prints the notes of the archive report as lines after it', async () => {
-  const result = await doctorWith({ setup: 'ok', storeNote: 'Invented note about the store.', otherAgentsNote: LINE });
+  const result = await doctorWith({
+    setup: 'ok', storeNote: 'Invented note about the store.', otherAgentsNotes: [LINE, SECOND],
+  });
 
   expect(result.stdout).toEqual([
-    `${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, 'Invented note about the store.', LINE,
+    `${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, 'Invented note about the store.', LINE, SECOND,
   ]);
 });
 

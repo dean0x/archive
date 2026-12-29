@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
@@ -28,6 +28,7 @@ import * as launched from '../src/install/launch.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { writeCache } from '../src/agents/cache.js';
 import type { CacheEntry } from '../src/agents/cache.js';
+import { AGENT_TABLE } from '../src/agents/table.js';
 
 let p: ProjectRef;
 const folders: string[] = [];
@@ -440,21 +441,21 @@ describe('the sessions of other agents whose folder is gone', () => {
     seeded(count);
     const before = snapshot(join(p.root, NAMES.dataDir));
 
-    expect(report().otherAgentsNote).toBe(line);
+    expect(report().otherAgentsNotes).toEqual([line]);
     expect(snapshot(join(p.root, NAMES.dataDir))).toEqual(before);
   });
 
   it('gives no line with none of them', () => {
-    expect(report().otherAgentsNote).toBeUndefined();
+    expect(report().otherAgentsNotes).toBeUndefined();
     seeded(0);
-    expect(report().otherAgentsNote).toBeUndefined();
+    expect(report().otherAgentsNotes).toBeUndefined();
   });
 
   it('gives no line, and does not fail, with a cache that can not be read', () => {
     seeded(2);
     chmodSync(cachePath(), 0o644);
 
-    expect(report().otherAgentsNote).toBeUndefined();
+    expect(report().otherAgentsNotes).toBeUndefined();
   });
 
   it('gives no line in a managed project', () => {
@@ -462,6 +463,23 @@ describe('the sessions of other agents whose folder is gone', () => {
     unwrap(withLock(p, 0, 2_000, () => writeProjectMode(p, true)));
     p = unwrap(checkActiveProject(p.root));
 
-    expect(report().otherAgentsNote).toBeUndefined();
+    expect(report().otherAgentsNotes).toBeUndefined();
+  });
+
+  it('adds one line for each finding about an entry in an active agent, after that line', () => {
+    seeded(1);
+    const home = realpathSync(mkdtempSync(join(homedir(), 'agent-home-')));
+    folders.push(home);
+    mkdirSync(join(home, '.kimi-code'), { mode: 0o755 });
+    writeFileSync(join(home, '.kimi-code', 'mcp.json'), '{"mcpServers":{"archive":{"command":"other"}}}');
+    writeFileSync(join(home, '.kimi-code', 'mcp.json.archive-backup'), '{}', { mode: 0o600 });
+    const table = AGENT_TABLE.map(row => (row.key === 'kimi-code' ? { ...row, active: true } : row));
+
+    expect(report({ env: { HOME: home }, table }).otherAgentsNotes).toEqual([
+      'Other agents: 1 session is not stored, because its folder is gone and its project is not known.',
+      'Kimi Code has an MCP entry named archive that is not ours. It stays as it is.',
+      `A backup that no entry names stays: ${join(home, '.kimi-code', 'mcp.json.archive-backup')}`,
+    ]);
+    expect(report({ env: { HOME: home } }).otherAgentsNotes).toHaveLength(1);
   });
 });

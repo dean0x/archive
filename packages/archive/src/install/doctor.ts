@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { HOOK_EVENTS, NAMES, ok, parseIndexName } from '@internal/contract';
 import type { ErrorCode, HookEvent, ProjectRef, Result } from '@internal/contract';
 import { readCache } from '../agents/cache.js';
+import type { AgentTable } from '../agents/table.js';
 import { acceptedSourceFolders } from '../capture/backfill.js';
 import { CATCHUP_SESSIONS, knownSessions } from '../capture/catchup.js';
 import { workerPidState } from '../capture/pid.js';
@@ -19,6 +20,7 @@ import { lockState } from '../lock.js';
 import { isManagedOnDisk, recheckProject, unusedLegacyStoreNote } from '../project.js';
 import { readState } from '../store/state.js';
 import { readSource } from '../store/sources.js';
+import { entryNotes } from './agent-entries.js';
 import { probeFts5 } from './fts5.js';
 import { hookCommand, insideRoot, isNearMatch, resolveHookParts, storedHookParts } from './hook-command.js';
 import { ownedHooks } from './install.js';
@@ -45,6 +47,8 @@ export interface DoctorOptions {
   readonly probe?: (node: string) => Result<void>;
   /** A test seam, injected only: the most entries that the size walk visits and the most sessions that the scan reads. */
   readonly limits?: { readonly entries?: number; readonly sessions?: number };
+  /** A test seam, injected only: the agents of this run. */
+  readonly table?: AgentTable;
 }
 
 /**
@@ -71,8 +75,11 @@ export interface DoctorReport {
   /** Names under `archive/` in the store that fail the guards. */
   readonly untrusted: readonly string[];
   readonly storeNote?: typeof LEGACY_STORE_NOTE | NonNullable<ReturnType<typeof unusedLegacyStoreNote>>;
-  /** The sessions of other agents that are not stored because their folder is gone, as a count in one line. */
-  readonly otherAgentsNote?: string;
+  /**
+   * One line for each finding about other agents: the count of the sessions that are not stored because their folder
+   * is gone, and each entry of theirs that a person has to know about.
+   */
+  readonly otherAgentsNotes?: readonly string[];
   /** The index file that the user must remove, when one fails the guards. */
   readonly indexToRemove: string | null;
   readonly settings: {
@@ -381,7 +388,11 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const stateStat = statPath(storePath(p, archivePath(NAMES.state)));
   const installFile = active.value.commonDir === null ? statPath(join(p.root, NAMES.nonGitInstallLock)) : undefined;
   const storeNote = active.value.commonDir !== null && dirname(p.storeDir) === p.root ? LEGACY_STORE_NOTE : unusedLegacyStoreNote(p);
-  const otherAgentsNote = goneNote(p);
+  const gone = goneNote(p);
+  const otherAgentsNotes = [
+    ...(gone === undefined ? [] : [gone]),
+    ...entryNotes(p, { env, source: { node, entry }, ...(options.table === undefined ? {} : { table: options.table }) }),
+  ];
   return ok({
     setup: reportSetup(p, node, entry, env[NAMES.consentFileEnv] !== undefined),
     fts5: (options.probe ?? probeFts5)(node).ok ? 'ok' : 'FTS5_MISSING',
@@ -389,7 +400,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     installLockFile: installFile?.ok && installFile.value !== undefined ? NAMES.nonGitInstallLock : null,
     untrusted: folder.untrusted,
     ...(storeNote === undefined ? {} : { storeNote }),
-    ...(otherAgentsNote === undefined ? {} : { otherAgentsNote }),
+    ...(otherAgentsNotes.length === 0 ? {} : { otherAgentsNotes }),
     indexToRemove: folder.indexToRemove,
     settings: reportSettings(settingsFiles(p, env), env),
     hooks: reportHooks(p, node, entry),

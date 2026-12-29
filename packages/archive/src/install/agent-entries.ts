@@ -189,7 +189,7 @@ function flatEntry(value: unknown): unknown {
  * HOME of the environment, or `undefined` if it is missing, no folder or the root folder: then there is no work on
  * this machine.
  */
-function homeOf(env: NodeJS.ProcessEnv): string | undefined {
+export function homeOf(env: NodeJS.ProcessEnv): string | undefined {
   const home = env['HOME'];
   const real = home !== undefined && isHomePath(home) ? realFolder(home) : undefined;
   return real === undefined || real === dirname(real) ? undefined : real;
@@ -443,7 +443,8 @@ export function setUpEntries(p: ProjectRef, options: SetupOptions): Result<reado
   if (!allowed.ok) return allowed;
   if (allowed.value === null || !allowed.value.listed) return ok([]);
   const parts = hookParts(p.root, options.source);
-  if (!parts.ok) return parts;
+  // A bin in the project or in an npx cache can not be named in an entry, so there is none, as for Claude Code.
+  if (!parts.ok) return ok([]);
 
   const times = new Map<string, boolean>();
   const now = options.now ?? Date.now;

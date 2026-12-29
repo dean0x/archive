@@ -399,10 +399,9 @@ describe('the conditions of a set up', () => {
     );
   });
 
-  it('refuses a tool that is inside the project', () => {
+  it('names no tool that is inside the project', () => {
     const inside = file(join(project.root, 'tool.js'));
-    expect(setUpEntries(project, options({ source: { node, entry: inside } }))).toEqual(err('BAD_INPUT'));
-    expect(fakes.calls()).toEqual([]);
+    nothing({ source: { node, entry: inside } });
   });
 
   it('asks one time before it tries an agent with no row, and not when there is none', () => {
