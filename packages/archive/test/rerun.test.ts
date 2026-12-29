@@ -69,7 +69,37 @@ it('has a fixture that the current rules redact', () => {
   expect(unwrap(redactText(RAW, 8_000)).text).not.toContain(SECRET);
 });
 
+/** A session that the first rule set stored: one call of a server tool and its result. */
+function storedCall(text: string, tool = 'mcp__desk__open_document') {
+  const base = fixtureBatch(SESSION, 0, 2, { redactionVersion: 1 });
+  const link = { tool, tool_use_id: 'tu_a' };
+  unwrap(writeBatch(p, {
+    ...base,
+    events: [
+      { ...fixtureEvent(0, text), ...link, kind: 'tool_use' }, { ...fixtureEvent(1, 'opaque text'), ...link, kind: 'tool_result' },
+    ],
+  }, { indexer: createIndexer() }));
+}
+
 describe('the stored text', () => {
+  it.each(['{"uri":"/work/.env"}', '{"uri":"/work/.env","note":"cut he'])(
+    'drops the stored result of a call that the current rules hit in %j', async text => {
+      storedCall(text);
+      expect(unwrap(await rerun())).toMatchObject({ sessions: 1, current: 0 });
+      expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['{}', LISTED_FILE_DROP]);
+      expect(leaks('opaque')).toEqual([]);
+      expect(header().redaction_floor).toBe(RULESET_VERSION);
+    },
+  );
+
+  it.each([
+    ['mcp__desk__open_document', '{"uri":"/work/a.ts"}'], ['Write', '{"file_path":"/work/a.md","content":"copy .env'],
+  ])('keeps the stored result of a %s call that the current rules do not hit', async (tool, text) => {
+    storedCall(text, tool);
+    unwrap(await rerun());
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([text, 'opaque text']);
+  });
+
   it('redacts every event, keeps every seq and raises redaction and the floor last', async () => {
     oldSession();
     expect(leaks(SECRET).length).toBeGreaterThan(0);

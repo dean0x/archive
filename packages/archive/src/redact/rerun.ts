@@ -26,6 +26,8 @@ import { LOCK_WAIT_MS } from '../store/writer.js';
 import { RULESET_ID, RULESET_VERSION } from './rules.js';
 import { REDACTION_DROP, createRedactionRunner } from './runner.js';
 import type { RedactedText, RedactionRunner, ThreadRunner } from './runner.js';
+import { LISTED_FILE_DROP, judgeStoredToolUse } from './secret-files.js';
+import type { OpenPairs } from './secret-files.js';
 
 /** Events or feedback lines that are read, redacted and written in one step. */
 export const RERUN_PAGE = 500;
@@ -268,6 +270,19 @@ async function replaySources(context: Context, sessionId: SessionId): Promise<Re
   return undefined;
 }
 
+/** Apply rule 7 to a stored event. The events come in their order, so a tool use comes before its result. */
+function judgeStored(open: OpenPairs, event: ArchiveEvent): ArchiveEvent {
+  if (event.tool_use_id === null) return event;
+  const key = `${event.agent}:${event.tool_use_id}`;
+  if (event.kind === 'tool_use' && event.tool !== null) {
+    const verdict = judgeStoredToolUse(event.tool, event.text);
+    if (!verdict.hit) return event;
+    open.set(key, true);
+    return { ...event, text: JSON.stringify(verdict.input) };
+  }
+  return event.kind === 'tool_result' && open.delete(key) ? { ...event, text: LISTED_FILE_DROP, truncated: false } : event;
+}
+
 /** One event with its text as the replay or the stored text, redacted again, gives it. Seq, time and links stay. */
 async function rewriteEvent(redact: Redact, event: ArchiveEvent, fresh: Fresh | undefined): Promise<Result<string>> {
   let next: Fresh;
@@ -324,6 +339,7 @@ async function buildEvents(context: Context, header: SessionHeader): Promise<Res
     return found.argsKey !== undefined && missing.value.has(found.argsKey) ? undefined : found.fresh;
   };
   const redact = redactorOfPool(context.runners);
+  const open: OpenPairs = new Map();
   let seq = 1;
   const temp = await rewriteLog<ArchiveEvent>(p, target, {
     page: offset => {
@@ -331,7 +347,7 @@ async function buildEvents(context: Context, header: SessionHeader): Promise<Res
       if (page.ok) seq += page.value.items.length;
       return page;
     },
-    line: event => rewriteEvent(redact, event, freshOf(event)),
+    line: event => rewriteEvent(redact, judgeStored(open, event), freshOf(event)),
   });
   if (!temp.ok) return temp;
   return ok(temp.value === undefined ? undefined : { temp: temp.value, target });

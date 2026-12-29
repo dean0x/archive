@@ -13,7 +13,7 @@ import {
   LISTED_FILE_DROP, MAX_INPUT_DEPTH, MAX_OPEN_SECRET_PAIRS, MAX_PATH_VALUES, isSecretFilePath, judgeToolUse,
   namesSecretFile, restoreOpenPairs, snapshotOpenPairs,
 } from '../src/redact/secret-files.js';
-import { MAX_GLOB_WORD_LENGTH } from '../src/redact/secret-glob.js';
+import { MAX_GLOB_GROUPS, MAX_GLOB_WORD_LENGTH } from '../src/redact/secret-glob.js';
 import { repairAtStart } from '../src/store/repair.js';
 
 describe('the list of secret files', () => {
@@ -94,6 +94,8 @@ describe('a shell command or a path with a glob that can name a secret file', ()
     expect(namesSecretFile(`cat ${group.repeat(7)}`)).toBe(true);
     expect(namesSecretFile(`cat ${'[a]'.repeat(300)}`)).toBe(true);
     expect(namesSecretFile(`cat ${'[a]'.repeat(100)}`)).toBe(false);
+    expect(namesSecretFile(`cat ${'{'.repeat(MAX_GLOB_GROUPS)}`)).toBe(false);
+    expect(namesSecretFile(`cat ${'{'.repeat(MAX_GLOB_GROUPS + 1)}`)).toBe(true);
   });
 });
 
@@ -190,6 +192,9 @@ describe('the judgement of a tool that the rule does not name', () => {
     { text: 'cat .env\n' }, { command: 'cat .env' }, { command: 'cat credentials' }, { command: 'cat .en?' },
     { command: 'cat', args: ['.env'] }, { cmd: ['bash', '-lc', 'cat credentials'] },
     { payload: '{"steps":[{"run":"cat ~/.netrc"}]}' }, { arguments: '{"cmd":"cat \\u002eenv"}' },
+    { prompt: 'Print the file /work/.npmrc.' }, { prompt: 'Show \u201c.env\u201d now' }, { prompt: 'Read @.env and stop' },
+    { uri: 'file:///work/%2Eenv' }, { target: 'config%2F.env' }, { input: 'cat .en*' }, { shell_command: 'cat credentials' },
+    { arguments: '{"path":".env","path":"a.ts"}' },
     { payload: JSON.stringify(JSON.stringify({ file: '\\u002eenv', cmd: 'cat id_rsa' })) }, '{"command":"cat .env"}', ['.env'],
   ])('hits any other argument that names a listed file in %j', input => {
     expect(judgeToolUse(MCP, input).hit).toBe(true);
@@ -199,6 +204,7 @@ describe('the judgement of a tool that the rule does not name', () => {
     { command: 'npm test' }, { cmd: ['bash', '-lc', 'npm run build'] }, { arguments: '{"cmd":"npm test"}' },
     { uri: 'file:///work/src/a.ts' }, { selector: 'button[type=submit]' }, { sql: 'SELECT count(*) FROM events' },
     { text: 'Who has the staging credentials?' }, { body: 'Ask ops for new credentials.' },
+    { url: 'https://maps.example.test/api/js?key=abc&v=3' }, { credentialsId: 4, note: 'credentials-based login' },
     { body: '- [x] Add the **key** map\n- [ ] Is `items[0].name` *right*?' }, { payload: '{not json' }, { limit: 5, all: true, after: null },
   ])('does not hit an argument that names no listed file in %j', input => {
     expect(judgeToolUse(MCP, input)).toEqual({ hit: false, input });
@@ -380,6 +386,14 @@ describe('a capture of a session with tool pairs', () => {
     expect(results().map(event => event.text)).toEqual([LISTED_FILE_DROP]);
     expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({});
     expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('keeps a hit when a later tool use has the same id', async () => {
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      read(1, 'tu_a', `${p.root}/.env`), read(2, 'tu_a', `${p.root}/a.ts`), resultEntry(3, 'tu_a', CONTENT, p.root),
+    ]));
+    await captureSession(p, SESSION, { sources: sources(path) });
+    expect(results().map(event => event.text)).toEqual([LISTED_FILE_DROP]);
   });
 
   it('counts a result with no known tool use, and not a result whose tool use came in an earlier capture', async () => {

@@ -35,17 +35,20 @@ const PATH_FIELD_TOOLS: ReadonlySet<string> = new Set([
   'Agent', 'AskUserQuestion', 'BashOutput', 'CronCreate', 'CronDelete', 'CronList', 'EnterPlanMode', 'EnterWorktree',
   'ExitPlanMode', 'ExitWorktree', 'Glob', 'KillBash', 'KillShell', 'LS', 'ListAgents', 'PushNotification',
   'RemoteTrigger', 'ReportFindings', 'ScheduleWakeup', 'SendMessage', 'Skill', 'SlashCommand', 'StructuredOutput',
-  'Task', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskOutput', 'TaskStop', 'TaskUpdate', 'TodoRead', 'TodoWrite',
+  'SubagentHandback', 'Task', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskOutput', 'TaskStop', 'TaskUpdate', 'TodoRead', 'TodoWrite',
   'ToolSearch', 'WebFetch', 'WebSearch', 'Workflow',
 ]);
 // The fields that name a file or a glob of files, in any tool. A field name is compared in lower case, without `_` and `-`.
 const PATH_FIELDS: ReadonlySet<string> = new Set(['filepath', 'notebookpath', 'path', 'paths', 'filename', 'file', 'glob']);
-// The fields that hold a command or its arguments, compared in the same way.
+// The fields that hold a command or its arguments, compared in the same way. A name that holds `command` is one too.
 const COMMAND_FIELDS: ReadonlySet<string> = new Set([
-  'command', 'commands', 'commandline', 'cmd', 'script', 'shell', 'args', 'argv', 'arguments',
+  'cmd', 'script', 'shell', 'run', 'input', 'keys', 'args', 'argv', 'arguments',
 ]);
-// The one name of the list that is also a common word. Alone in a sentence, it names no file.
-const PROSE_WORD = /^credentials\.*$/iu;
+// The one name of the list that also starts common words. With no dot or folder, in a sentence, it names no file.
+const PROSE_WORD = /^credentials[\w-]*$/iu;
+const WEB_ADDRESS = /^\s*https?:\/\//iu;
+// Marks that can touch a name in a sentence.
+const EDGE_MARKS = '.@\u2018\u2019\u201c\u201d';
 // Each separator ends a name in a shell command. A glob character ends it too, so `*.pem` still names `.pem`.
 const COMMAND_SEPARATORS = /[\s;&|<>()`"'$={}[\],:*?!#~\\]+/u;
 // A word keeps its glob characters, its commas and its `!`, so that the glob test sees a whole glob such as `[!x]*.{pem,key}`.
@@ -115,10 +118,27 @@ function namesListedPath(input: Fields): boolean {
   });
 }
 
-/** A sentence hits on a listed name in it. The glob test is only for a command or one word: prose holds `*`, `?` and `[`. */
+function isCommandField(key: string): boolean {
+  const name = fieldName(key);
+  return name.includes('command') || COMMAND_FIELDS.has(name);
+}
+
+/** The word without the marks at its end, and without the marks at its start other than the dot of a name. */
+function withoutEdgeMarks(word: string): string {
+  let from = 0;
+  let to = word.length;
+  while (from < to && word[from] !== '.' && EDGE_MARKS.includes(word[from] ?? '')) from += 1;
+  while (to > from && EDGE_MARKS.includes(word[to - 1] ?? '')) to -= 1;
+  return word.slice(from, to);
+}
+
+/** True if a listed name stands in a text, also with the `%2E` form of a character. A glob is not judged here. */
 function namesListedText(text: string): boolean {
-  if (!/\s/u.test(text.trim())) return namesListedValue(text);
-  return text.split(COMMAND_SEPARATORS).some(token => isSecretFilePath(token) && !PROSE_WORD.test(token));
+  const plain = text.replaceAll(/%([2-7][0-9a-f])/giu, (_, code: string) => String.fromCharCode(Number.parseInt(code, 16)));
+  return plain.split(COMMAND_SEPARATORS).some(token => {
+    const word = withoutEdgeMarks(token);
+    return isSecretFilePath(word) && !PROSE_WORD.test(word);
+  });
 }
 
 /** The value inside a text that is a JSON object, list or string, else undefined. */
@@ -129,21 +149,23 @@ function decodedJson(text: string): unknown {
 }
 
 /**
- * True if any text of an input names a listed file, at every depth and inside JSON texts. `exact` is true below a path
- * field or a command field: there, each word can be a file name.
+ * True if any text of an input names a listed file, at every depth and inside JSON texts. A glob, and a common word
+ * that is also a listed name, count only in a text of one word that is no web address, and where `exact` is true:
+ * below a path field or a command field.
  */
 function namesListedAnywhere(value: unknown, exact: boolean, depth: number): boolean {
   if (depth > MAX_INPUT_DEPTH) return true;
   if (typeof value === 'string') {
+    if (namesListedText(value)) return true;
     const decoded = decodedJson(value);
     if (decoded !== undefined) return namesListedAnywhere(decoded, exact, depth + 1);
-    return exact ? namesListedValue(value) : namesListedText(value);
+    const oneWord = !/\s/u.test(value.trim()) && !WEB_ADDRESS.test(value);
+    return (exact || oneWord) && namesListedValue(value);
   }
   if (Array.isArray(value)) return value.some(item => namesListedAnywhere(item, exact, depth + 1));
   const fields = fieldsOf(value);
   return fields !== undefined && Object.entries(fields).some(([key, item]) =>
-    (isSecretFilePath(key) && !PROSE_WORD.test(key)) ||
-    namesListedAnywhere(item, exact || isPathField(key) || COMMAND_FIELDS.has(fieldName(key)), depth + 1));
+    namesListedText(key) || namesListedAnywhere(item, exact || isPathField(key) || isCommandField(key), depth + 1));
 }
 
 function pathOnly(input: Fields): Fields {
@@ -168,6 +190,17 @@ export function judgeToolUse(name: string, input: unknown): ToolUseJudgement {
   const hit = (fields === undefined ? WRITE_TOOLS.has(name) : namesListedPath(fields)) ||
     (!WRITE_TOOLS.has(name) && !PATH_FIELD_TOOLS.has(name) && namesListedAnywhere(input, false, 0));
   return hit ? { hit, input: pathOnly(fields ?? {}) } : { hit, input };
+}
+
+/**
+ * Judge the stored text of a tool use again. A text that was cut is no JSON. For a tool of the lists above, the capture
+ * judged the whole input with the same rules, so a cut text gives no hit. For any other tool, the text itself is judged.
+ */
+export function judgeStoredToolUse(name: string, text: string): ToolUseJudgement {
+  const parsed = parseJson(text);
+  if (parsed.ok) return judgeToolUse(name, parsed.value);
+  const listed = [READ_TOOLS, WRITE_TOOLS, COMMAND_TOOLS, PATH_FIELD_TOOLS].some(tools => tools.has(name));
+  return listed ? { hit: false, input: text } : judgeToolUse(name, text);
 }
 
 /** The judged tool uses that wait for their result, by id. The value is true if the result must be dropped. */

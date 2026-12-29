@@ -161,7 +161,7 @@ function blockDraft(ctx: FileContext, block: MappedBlock, uid: string, ts: strin
       return { ...base, kind: block.kind, tool: null, toolUseId: null, text: block.text, fixed: false };
     case 'tool_use': {
       const verdict = judgeToolUse(block.name, block.input);
-      open.set(block.id, verdict.hit);
+      open.set(block.id, verdict.hit || open.get(block.id) === true);
       names.set(block.id, block.name);
       const json = compactJson(verdict.input);
       return {
