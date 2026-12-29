@@ -1,0 +1,166 @@
+---
+type: Feature Knowledge
+title: "Sessions of other agents (form, ingest, side file, Codex reader)"
+description: "Use when writing a reader for another agent, connecting readers to a scan, or changing ingest, the side file, the tool rule, held sessions or agent rerun. Keywords: agent, reader, ingest, Codex, side file, event key."
+tags: [architecture]
+feature: "agent-sessions"
+directories: ["packages/archive/src/agents", "packages/archive/src/store", "packages/archive/src/redact", "packages/archive/test", "tests/helpers"]
+created: 2026-12-29
+updated: 2026-12-29
+---
+
+# Sessions of other agents
+
+## Rules
+- **KB-AP-1** A new reader with a tool that brings later output must extend `createRunningSessions`, or always drop that output; else output of a secret command can be stored.
+- **KB-AP-2** A reader must give the same rows in a read from the start as before (`callId`, `nativeId`, `part`, `imported`, order); else event keys change and rerun finds nothing.
+- **KB-AP-3** Give only complete rows: a half-written row gets a key, and its finished form becomes a second event.
+- **KB-AP-4** Never read a second copy of a call (Codex event and item rows); calls and results come from one row family only.
+- **KB-AP-5** Never give a row you do not understand as text: emit `unknown` with its type name and size, and never throw for it.
+- **KB-AP-6** Do not store a reader version before the last batch of a read from the start: a stop would hide the new rows before the old offsets.
+- **KB-AP-7** The ingest does not test the project folder; the caller must test `session.folder` before it reads a session.
+- **KB-AP-8** A `.zst` costs a whole decompression when opened or read; test for a change first. Over the limit it gives `INPUT_TOO_LARGE`.
+- **KB-AP-9** A lost or damaged side file means "agent unknown"; a link, mode or read error is an error. Never treat the two alike.
+- **KB-AP-10** Changing a tool table without raising its `version` leaves stored rows unjudged by `redact --rerun`.
+- **KB-AP-11** A `last` batch with no new event can change marks without moving `capture_seq`; a cursor on it misses the change.
+- **KB-AP-12** Do not treat ingest outcome `held` as done: a later `let_in` line must lead to a new read.
+- **KB-INV-1** Every text is redacted before the first write of its batch; dropped text never enters an event key.
+- **KB-INV-2** A result with no judged call is dropped; a call that was a hit stays a hit for every later copy of its output.
+- **KB-INV-3** Event key, session id, side file, `held.jsonl`, `agents.json` and `machine.json` are frozen forms: change them only with a new version.
+- **KB-INV-4** The writer appends every event of a side batch or refuses the whole batch (`knownSeq`).
+- **KB-INV-5** A security or fail-closed rule here is not weakened to make a reader simpler.
+
+## Overview
+The archive stores sessions of agents other than Claude Code. A **reader** (or a later `archive add`) turns an agent's session into an internal **form**; `ingestSession` writes it to the store. Claude Code has its own parser, and the ingest refuses `claude-code`.
+
+At the time of writing, no product code calls the ingest or the Codex reader, and they are not exported from the package index; only tests and the probe do. `redact --rerun` accepts a `formSources` locator that nothing passes yet. `agents.json` (`parseDecisionFile`) and `machine.json` (`parseMachineFile`) exist only as parsed contract forms: nothing reads or writes them. Capture catch-up and `doctor` were not checked against a session of another agent.
+
+## System Context: from a row to the store
+Paths are under `packages/archive/src`.
+
+1. **Form** (`agents/form.ts`). `FormSource {session, reader, open(offsets)}`; `open` gives `{fromStart, next()}`; each `next()` gives `{rows, files, oversize, done}`. No file holds the form, so it may change.
+2. **Start** (`ingestSession`). Session id, then the HMAC key from `state.json` (never created here; run `repairAtStart` first). A tombstoned session stops. No lock is taken by the ingest.
+3. **Load** header, offsets, stored event keys and side file. Offsets are read before keys.
+4. **Hold test**, only for a session with no stored event and a non-empty forgotten list: the source is read once more, and nothing is written.
+5. **Tool rule** (`draftOf`): runs on every row, stored ones too, so open calls stay right. `judgeAgentUse` judges the call; a hit keeps only paths and commands (class `unknown` keeps a marker); its result becomes a marker.
+6. **Event key** (`agents/identity.ts`): keyed hash over session id, native id, part (and piece), row type and the **source value** (before strip, split or redaction), plus `:occurrence`. A stored key adds no event and costs no redaction. A dropped tool text uses call id, line feed, marker as input.
+7. **Redaction** (`prepare`): encoded runs become markers, then the runner redacts, then the size cap. A long prompt that is not `typed` is split into pieces (`splitPrompt`); all pieces stay in one batch.
+8. **Batch** (`flush`, `writeBatch`). Only this part runs **under the main lock**: tombstone test, `knownSeq` and offsets-digest tests, consent (and for a first write the hold test again), then side file, events, offsets, header, publish, index. The order is `WRITE_STEPS` in `store/writer.ts`: the side file comes before the events that it describes.
+
+`CONCURRENT_CHANGE` makes the ingest load and read again a bounded number of times, then gives `next-wake`. Outcomes: `done`, `next-wake`, `over-limit`, `tombstoned`, `refused` (consent), `held`. Errors include `BAD_INPUT`, `NOT_FOUND` (no `state.json`), `LOCK_BUSY`, `IO_ERROR`, `INPUT_TOO_LARGE`; a damaged `held.jsonl` errors every session with no stored event.
+
+## Component Architecture
+
+### Frozen forms and what pins them
+| Form | Made by | Pinned by |
+|---|---|---|
+| Session id (UUID v8 from way, agent key, native id; Claude Code keeps its own) | `sessionIdFor` | literal ids in `packages/archive/test/agent-identity.test.ts` |
+| Event key `h:<32 hex>:<occurrence>` | `eventHash`, `eventKey` | literal keys and the written-out recipe in the same test |
+| Side file `<session id>.agent.json` | `store/agent-file.ts` | `parseSideFile` cases in `packages/contract/test/parse.test.ts` |
+| `held.jsonl` line `{v:1,session_id,digests}` or `{v:1,let_in}` | `store/held.ts` | `parseHeldLine` cases, same file |
+| `agents.json`, `machine.json` | no writer yet | `parseDecisionFile`, `parseMachineFile` cases, same file |
+
+`promptDigest` (used in `held.jsonl`) has no literal vector: tests compare it with itself, so a recipe change would pass them while stored digests stop matching.
+
+Contract tests read `packages/contract/dist`: build the contract package after a change there.
+
+### Side file
+Holds agent, way, stored native id, versions (`reader`, `tools`), `copy_of`, ranges `imported`/`estimated`/`undone` (`[first,last]`, inclusive), `replaced` (`[old, present]`), `prompts` (`[seq of first piece, pieces, mark]`), `unknown`, `dropped`, `notes`.
+
+- Read with `readSideFile`: `unknown` and `later` both mean agent not known (a later version is never overwritten). Then cut with `sideFileUpTo(side, event_count)`: a stop can leave entries above the event count.
+- `fullSideLists` on the **uncut** file names lists at their limit (`SIDE_LIST_MAX`); such a list can lack entries.
+- The writer keeps fields that this version does not know.
+- `native_id` and unknown type names go through `storedNativeId` / `storedRowType` (plain only with the strict form and no secret, else keyed hash). The batch passes them raw.
+- Batch `read`: `resume` adds counts; `last` replaces counts and states `replaced`/`undone`; `part` changes neither counts nor offsets.
+
+### Held and copied sessions (`agents/copies.ts`, `store/held.ts`)
+`forget` writes the digests of the first messages before the tombstones; a new session that matches is `held`. A copy (`copy_of`) does not store its `imported` rows when the original is stored, or was forgotten and the session is not let in; a session from `add` stores all rows. A damaged `held.jsonl` line lets no new session in (fail closed).
+
+## Component Interactions: writing a reader
+
+A reader gives a `FormSource`. `agents/codex.ts` is the model.
+
+- **Rows**: `prompt` (with `mark`), `answer`, `summary`, `note`, `tool_call` (`callId`, `tool`, `use: toolUseOf(agent, tool, args)`, `input: args` as stored), `tool_result`, `dropped` (`picture`, `encoded`, `reasoning`), `undone`, `unknown`. Content rows carry `imported`.
+- **Ids**: `nativeId` or null (equal rows are then counted). Two rows of one type from one source row need their own `part`.
+- **Time**: `{at, exact}` or null. A row with no time or `exact: false` is listed `estimated`; a null time takes the row before.
+- **`imported: true`** on every row copied from an original (prompts, answers, summaries, notes, calls, results, dropped), and set `session.copyOf`. A fork format that copies history must do this for all copied rows.
+- **Marks**: only `typed` becomes event kind `user`. Sub-agent rows and text with a line of `OWN_FRAMES` become `no`. From `add`, `typed` becomes `claimed`, and each tool is `unknown`.
+- **Chunks**: at most `MAX_BATCH_BYTES` of source; the first chunk names at least one file (`main`, `agent-<id>.jsonl`). A database reader gives offset and size 0 and sets `fromStart` every time.
+- **Changes**: a normal read goes on from the offsets. An `undone` row or a non-null `replaces` makes the ingest reopen from the start; a reader that sees a rewritten file or a branch must do one of these or set `fromStart`. In a read from the start give all files in start-time order and only the present undo markers.
+- **One result row per call**: a second result of a clean call becomes a no-call marker.
+- **Session facts**: `folder` is used for the project test and the secret-file rule and is never stored.
+
+For plain or `.zst` JSONL, use `openLineFile` (`agents/lines.ts`): complete lines only, fingerprints, rewrite detection. For a database, take only finished records.
+
+### Tool tables (`agents/tools.ts`)
+A table lists only tools seen in session files or documented; anything else, or unreadable arguments, is class `unknown`, and every text in the input is tested. Each new agent adds its rows and versions its table. Tools with a namespace are stored as `<namespace>.<name>`, so another tool's table never reads them.
+
+### Later output of a running command (`redact/late-output.ts`)
+The verdict on a command must also cover output that arrives later. Running commands are `task:<id>` entries of `open_tool_pairs` in the offsets, apart from open calls, hits kept first. For Codex: the header of an `exec_command` result names the session, `write_stdin` takes that id; an unknown or unreadable id drops the output; `wait`, `wait_agent`, `close_agent`, `resume_agent` are always dropped. `createRunningSessions` applies this to `codex` only. **Each new reader must name its tools that bring later output, or have their results dropped.**
+
+### The reader version and the second write
+The side file is written before events and offsets. When offsets exist and the reader version differs, batches keep the **old** version and, after the `last` batch, `writeReader` stores the new one in a second write with no events (`readerIsLate`). A stop before it repeats the read from the start. A different version, a lost side file or a sub-agent file stored under a hashed name forces a read from the start (`needsAllRows`). Such a read re-states marks of stored rows, but a stored event never changes kind.
+
+### Rerun
+`redact --rerun` (`redact/rerun.ts`, `agentPass`) judges stored events again. With a source from `formSources`, `replayForm` reads from the start and matches by event key, so the source verdict counts; no match keeps the stored text. A session is due when the rule set is newer or `side.tools` is not the present version. Open calls that are newly dropped are closed in the same lock hold that publishes.
+
+## Integration Patterns
+
+### The Codex reader
+One thread is one session: the first file plus one per revert. `history_mode` picks the prompt and answer rows: `user_message`/`agent_message` events (legacy) or `item_completed` items (paginated). Calls, results and reasoning come from `response_item` rows, which both modes write; `CommandExecution`, `patch_apply_end` and `FileChange` are second copies. `response_item` messages are skipped (they include text that Codex adds itself). `compacted` gives only its summary. **No Codex prompt is `typed`**: headless is `no`, others `first` or `later`. A copied row is one with an `external-import-turn-` turn id or, with `forked_from_id`, a turn id older than the thread id.
+
+Use it as: `readCodexThread(path, key)` (first row only), test `cwd`, then `codexSource({files, key})` with every file of the thread. Threads live in `sessions/` and `archived_sessions/`. Raise `CODEX_READER` when the rows change.
+
+### Observed session formats (invented text)
+**Codex 0.180.0, OBSERVED**: `sessions/YYYY/MM/DD/rollout-<local time>-<thread id>.jsonl`, rows `{timestamp, ordinal, type, payload}` (legacy has no `ordinal`). `function_call.arguments` is a string; `apply_patch` is `custom_tool_call` with `input`. Big outputs are already cut by Codex. A sub-agent has its own file. Resume and compact only append; a revert (paginated only) writes a new file `..._<uuid>.jsonl` with `history_base`. `migrate-rollout` rewrites in place.
+
+**OpenCode 1.19.6, OBSERVED**: `$XDG_DATA_HOME/opencode/opencode.db`, tables `session`, `message`, `part`; a sub-agent session has `parent_id`. Call and result are one `tool` part with `state.input` and `state.output`. Mid-stream a part is `pending` with empty content, or a text part has no `time.end`.
+
+**Cline 3.0.77, OBSERVED**: `~/.cline/data/sessions/<id>/<id>.json` and `<id>.messages.json`. Prompt text is wrapped in `<user_input mode="..">`; an attached file is a `file` block (give it as a `file` call and its result); `tool_result` sits in a message of role `user`. A message is written only when complete.
+
+## Constraints
+
+| Limit | Effect |
+|---|---|
+| `.zst` file over 256 MiB, compressed or plain (`MAX_PLAIN_BYTES`) | `INPUT_TOO_LARGE`; decompressed whole, not streamed |
+| Open calls per session: 1,000 (`MAX_OPEN_SECRET_PAIRS`) | the oldest goes; its result is dropped |
+| Running commands: 500 (`MAX_TASKS`) | hits kept first; unknown id drops output |
+| Stored keys: 1,000,000 (`MAX_KNOWN_UIDS`, `maxKeys`) | `over-limit`, no new row |
+
+### Probes
+They install one pinned program version from the package registry into a scratch folder and use a local fake model server. They are not in the normal suite.
+
+```
+# Codex only; build first
+ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/archive/test/probe/codex.probe.ts
+```
+
+`ARCHIVE_PROOF_DIR=<folder>` keeps the run and its session files. `forms.probe.ts` holds the OpenCode and Cline facts. One Codex probe test (injected messages) failed once in two runs because a sub-agent report came late.
+
+**Not observed for 0.180.0**: `.zst` files, a terminal session (`source: "cli"`), import marks, `forked_from_id` and turn ids of a fork, `wait` and agent result tools, an undo row (`thread_rolled_back` would give `unknown`).
+
+## Anti-Patterns
+- **KB-AP-1, KB-AP-2**: both fail silently. Rerun matches keys, so a reader that changes ids or order keeps old stored text without an error.
+- **KB-AP-4**: a second copy has no judged call of its own and would bypass the rule or double events.
+
+## Gotchas
+- **KB-AP-6**: a lost side file in a first read can leave `tools` null; that costs one extra rerun pass, by design.
+- **KB-AP-9**: with no known agent, rerun treats every call strictly and still applies the later-output rule.
+- **KB-AP-12**: an ingest error can also come from a damaged `held.jsonl`. `status` should count `held` and `over-limit`; `doctor` should name a damaged file and stored sessions that are likely copies (`planForget` gives `likely`).
+- For `add --held`: append `{v:1, let_in}` with `appendHeld` under the main lock, then read again.
+- For a scan: pass `runner` (replace a spent one), `consent`, `notes`, `indexer`; for rerun, pass `formSources` in `maintenance.ts` under `sourceGuard`; the source must yield the same session id.
+- The docs do not yet tell of native ids, copy lines, the judgement of tool pairs, cut lines, or that Codex prompts are never `typed` and some outputs are always dropped.
+
+## Key Files
+- `packages/archive/src/agents/form.ts` - the reader interface
+- `packages/archive/src/agents/ingest.ts` - `ingestSession`, `replayForm`
+- `packages/archive/src/agents/identity.ts` - ids, keys, digests
+- `packages/archive/src/agents/codex.ts`, `agents/lines.ts` - the model reader and line source
+- `packages/archive/src/agents/tools.ts`, `redact/secret-files.ts`, `redact/late-output.ts` - tool tables and the rule
+- `packages/archive/src/store/agent-file.ts`, `store/writer.ts`, `store/held.ts` - side file, write order, held list
+- `packages/contract/src/types.ts`, `parse.ts`, `names.ts` - frozen forms
+- `tests/helpers/form-source.ts`, `tests/helpers/agent-session.ts` - form sources and row builders for tests
+- `packages/archive/test/agent-ingest.test.ts`, `agent-codex.test.ts`, `agent-copies.test.ts`, `rerun.test.ts`
+
+## Related
+- `.devflow/features/archive-foundation/KNOWLEDGE.md` - the store, locks, redaction and the Claude Code capture path
