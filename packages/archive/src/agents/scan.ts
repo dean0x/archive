@@ -384,6 +384,27 @@ function inOrder(candidates: readonly Candidate[]): readonly Candidate[] {
   return ordered;
 }
 
+/**
+ * The count of the sessions of `open` that are not settled. A session behind a held one waits for a person, so it does
+ * not count. `open` holds each session after the ones that it comes from.
+ */
+function waitingCount(round: Round, open: readonly Candidate[], settled: ReadonlySet<string>): number {
+  // A session that was let in is still marked as held until its read.
+  const unsettled = new Set(open.map(({ found }) => found.key).filter(key => !settled.has(key)));
+  const behind = new Set<string>();
+  const stops = (key: string): boolean => {
+    const entry = round.entries.get(key);
+    return behind.has(key) || (entry?.kind === 'ours' && entry.state === 'held' && !unsettled.has(key));
+  };
+  let count = 0;
+  for (const { found, entry } of open) {
+    if (settled.has(found.key)) continue;
+    if (entry.from.some(stops)) behind.add(found.key);
+    else count += 1;
+  }
+  return count;
+}
+
 /** The sessions that reach the notes. The rule looks at start times only, so each round gives the same answer. */
 function withNotes(agents: readonly Agent[], mine: readonly Candidate[]): ReadonlySet<string> {
   return new Set(agents.flatMap(agent => {
@@ -665,6 +686,22 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     const entry = round.entries.get(key);
     return blocked.has(key) || (entry?.kind === 'ours' && entry.state === 'held');
   };
+  // Every known session that waits for a read, also one that this round does not want: a look at the known sessions
+  // reads only the changed ones, and a read that has to be tried again waits for the next pass.
+  const open = inOrder(mine.filter(({ found, entry }) =>
+    entry.state === 'next-wake' || needsRead(round, entry, found.sig, letIn)));
+  // The sessions of `open` that wait no longer.
+  const settled = new Set(open.filter(({ entry }) => tombstoned.has(entry.id)).map(({ found }) => found.key));
+  const keep = (stamp: string | null, unread: number) => writeCache(p, {
+    sessions: round.changed, folders: round.folders, stamp, unread, listed: new Set(round.listed.keys()),
+  }, options);
+  // A search that waits while this round reads needs the count now. The stamp stays until the pass ends.
+  const early = queue.length === 0 ? 0 : waitingCount(round, open, settled);
+  if (early > 0) {
+    if (!current()) return err('NOT_ACTIVE');
+    const saved = keep(null, early);
+    if (!saved.ok) return saved;
+  }
   let files = 0;
   let bytes = 0;
   let added = 0;
@@ -696,7 +733,11 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     }
     const read = await readOne(round, found, entry, notes.has(found.key) ? 'yes' : 'skip', runner);
     if (!read.ok) return read;
-    if (read.value.entry !== undefined) set(round, found.key, read.value.entry);
+    const after = read.value.entry;
+    if (after !== undefined) {
+      set(round, found.key, after);
+      if (after.kind !== 'ours' || (after.state !== 'todo' && after.state !== 'next-wake')) settled.add(found.key);
+    }
     if (read.value.faulty === true) faulty += 1;
     files += found.session.files.length;
     bytes += read.value.bytes;
@@ -706,10 +747,10 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   if (!current()) return err('NOT_ACTIVE');
   const more = reached.has('checks') || reached.has('round');
   const stamp = more || knownOnly || tooFaulty() ? null : new Date(now()).toISOString();
-  // A look that read nothing has nothing to keep.
-  const written = knownOnly && round.changed.size === 0 ? ok({ limited: false }) : writeCache(p, {
-    sessions: round.changed, folders: round.folders, stamp, listed: new Set(round.listed.keys()),
-  }, options);
+  const unread = waitingCount(round, open, settled);
+  // A look that read nothing and counts as the cache does has nothing to keep.
+  const idle = knownOnly && round.changed.size === 0 && unread === (cache.value.unread ?? 0);
+  const written = idle ? ok({ limited: false }) : keep(stamp, unread);
   if (!written.ok) return written;
   // The marks are kept first, so that the next worker goes past these sessions.
   if (tooFaulty()) return err('UNTRUSTED_FILE');

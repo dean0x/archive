@@ -71,6 +71,8 @@ export interface AgentsCache {
   readonly folders: readonly string[];
   /** The end of the last full pass. */
   readonly stamp: string | null;
+  /** The sessions of this project that the last scan knew and that wait to be read. None is 0. */
+  readonly unread?: number;
   /** The count of `add` for its last day. */
   readonly add?: AddCount;
   /** The time of the last try to add an entry in the settings of an agent, in milliseconds since the epoch. */
@@ -153,16 +155,19 @@ function decode(bytes: Buffer): AgentsCache | undefined {
     folders: listOf(folder, MAX_CACHE_FOLDERS),
     sessions: isSessions,
     held: listOf(sessionId, MAX_CACHE_SESSIONS),
+    'unread?': count,
     'add?': isAddCount,
     'tried?': count,
   })) return undefined;
   const file = json.value;
+  const unread = file['unread'] as number | undefined;
   const add = file['add'] as AddCount | undefined;
   const tried = file['tried'] as number | undefined;
   return {
     sessions: new Map(Object.entries(file['sessions'] as Readonly<Record<string, CacheEntry>>)),
     folders: file['folders'] as readonly string[],
     stamp: file['stamp'] as string | null,
+    ...(unread === undefined ? {} : { unread }),
     ...(add === undefined ? {} : { add }),
     ...(tried === undefined ? {} : { tried }),
   };
@@ -171,9 +176,9 @@ function decode(bytes: Buffer): AgentsCache | undefined {
 const isHeldEntry = (entry: CacheEntry | undefined): boolean => entry?.kind === 'ours' && entry.state === 'held';
 
 /** The held list is the sessions of this project that wait for `add --held`. */
-function encode({ sessions, folders, stamp, add, tried }: AgentsCache): string {
+function encode({ sessions, folders, stamp, unread, add, tried }: AgentsCache): string {
   const held = [...sessions.values()].flatMap(entry => entry.kind === 'ours' && entry.state === 'held' ? [entry.id] : []);
-  return `${JSON.stringify({ v: 1, stamp, folders, sessions: Object.fromEntries(sessions), held, add, tried })}\n`;
+  return `${JSON.stringify({ v: 1, stamp, folders, sessions: Object.fromEntries(sessions), held, unread, add, tried })}\n`;
 }
 
 export function readCache(p: ProjectRef): Result<AgentsCache> {
@@ -202,9 +207,12 @@ function merge(present: AgentsCache, change: CacheChange): { readonly cache: Age
     if (over <= 0) break;
     if (sessions.delete(key)) over -= 1;
   }
+  const unread = change.unread ?? present.unread;
   return {
     cache: {
       sessions, folders: folders.slice(0, MAX_CACHE_FOLDERS), stamp: change.stamp ?? present.stamp,
+      // Only a scan gives the count of the sessions that wait.
+      ...(unread === undefined ? {} : { unread }),
       // Only `add` changes its count, and only the worker the time of a try for an entry.
       ...(present.add === undefined ? {} : { add: present.add }),
       ...(present.tried === undefined ? {} : { tried: present.tried }),

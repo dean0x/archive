@@ -18,7 +18,9 @@ import type { Rollout } from '../../../tests/helpers/codex-rollout.js';
 import { formSource } from '../../../tests/helpers/form-source.js';
 import { initGitRepo, runGit } from '../../../tests/helpers/git.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
-import { MAX_CACHE_BYTES, MAX_CACHE_FOLDERS, MAX_CACHE_SESSIONS, readCache, writeCache } from '../src/agents/cache.js';
+import {
+  MAX_CACHE_BYTES, MAX_CACHE_FOLDERS, MAX_CACHE_SESSIONS, readCache, updateCache, writeCache,
+} from '../src/agents/cache.js';
 import type { AgentsCache, CacheChange, CacheEntry, SessionState } from '../src/agents/cache.js';
 import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import { sessionIdFor } from '../src/agents/identity.js';
@@ -120,7 +122,19 @@ describe('the cache of the scan', () => {
 
   const good = { v: 1, stamp: null, folders: [], sessions: {}, held: [] };
 
+  it('keeps the count of the sessions that wait until a writer gives a new one', () => {
+    unwrap(writeCache(p, change({ unread: 3 })));
+
+    unwrap(writeCache(p, change({ folders: ['/invented/one'] })));
+    unwrap(updateCache(p, present => ({ cache: { ...present, tried: 1 }, value: undefined })));
+    expect(stored().unread).toBe(3);
+
+    unwrap(writeCache(p, change({ unread: 0 })));
+    expect(stored().unread).toBe(0);
+  });
+
   it.each([
+    ['a count of waiting sessions that is no count', { ...good, unread: -1 }],
     ['bytes that are not JSON', '{'],
     ['another version', { ...good, v: 2 }],
     ['a field that it does not know', { ...good, more: 1 }],
@@ -941,6 +955,116 @@ describe('the scan', () => {
       const report = await run({ limits: { list: { ...LIST_LIMITS, files: 1 } } });
 
       expect(report.limits).toEqual(['listing']);
+    });
+  });
+
+  describe('the count of the sessions that wait', () => {
+    const unread = (): number => cache().unread ?? 0;
+    /** A reader that calls `before` at each check of a new session and `during` at each read of one. */
+    function hooked(during: () => void, before: () => void = () => undefined) {
+      const { readers: [spy] } = spied();
+      return [{
+        ...spy!,
+        head: (...args: Parameters<AgentReader['head']>) => {
+          before();
+          return spy!.head(...args);
+        },
+        source: (...args: Parameters<AgentReader['source']>) => {
+          during();
+          return spy!.source(...args);
+        },
+      }];
+    }
+    const five = (): void => {
+      for (const n of [1, 2, 3, 4, 5]) mine(n, { at: day(20 + n) });
+      init();
+    };
+
+    it('holds what a round left, and 0 after a full pass with nothing left', async () => {
+      five();
+
+      const counted: number[] = [];
+      for (let round = 0; round < 3; round += 1) {
+        await run({ limits: { files: 2 } });
+        counted.push(unread());
+      }
+
+      expect(counted).toEqual([3, 1, 0]);
+    });
+
+    it('is written with the checks before the first read, with no new stamp', async () => {
+      five();
+      const seen: unknown[] = [];
+
+      await run({ readers: hooked(() => seen.push([unread(), entries().length, cache().stamp])) });
+
+      expect([seen[0], seen.length, unread()]).toEqual([[5, 5, null], 5, 0]);
+    });
+
+    it('leaves out other projects, sessions that wait for init, held ones with their subagents, and forgotten ones', async () => {
+      const original = await agentSession(p, { agent: 'pi', nativeId: 'original', rows: LONG.map(message => said(message)) });
+      unwrap(forgetSessions(p, [original.sessionId]));
+      mine(1, { prompts: LONG });
+      mine(2, { parent: thread(1) });
+      rollout(thread(3), { cwd: outside, at: AFTER });
+      mine(4, { at: BEFORE });
+      const changed = mine(5);
+      firstWorker();
+      await run();
+      unwrap(forgetSessions(p, [idOf(thread(5))]));
+      say(changed, 'Invented next request.');
+      const seen: number[] = [];
+
+      await run({ readers: hooked(() => seen.push(unread())) });
+
+      expect([unread(), seen, stored(1, 2, 3, 4, 5)]).toEqual([0, [], [false, false, false, false, false]]);
+    });
+
+    it('counts a session whose read has to be tried again', async () => {
+      writeFileSync(storePath(p, HELD_PATH), 'damaged\n', { mode: 0o600 });
+      mine(1);
+      init();
+
+      await run();
+
+      expect([stored(1), unread()]).toEqual([[false], 1]);
+    });
+
+    it('is set by a look at the known sessions, and holds the sessions that no round has read yet', async () => {
+      const path = mine(9, { at: day(29) });
+      five();
+      await run({ limits: { files: 1 } });
+      expect(unread()).toBe(5);
+      say(path, 'Invented next request.');
+      const seen: number[] = [];
+
+      const look = await run({ readers: hooked(() => seen.push(unread())), knownOnly: true });
+
+      expect([look.added > 0, seen, unread()]).toEqual([true, [6], 5]);
+    });
+
+    it('does not read when the early write fails', async () => {
+      mine(1);
+      init();
+      await run();
+      mine(2);
+      const calls: string[] = [];
+
+      const result = await scanned({
+        readers: hooked(() => calls.push('read'), () => chmodSync(storePath(p, AGENTS_CACHE_PATH), 0o644)),
+      });
+
+      expect([result.ok ? 'ran' : result.error.code, calls]).toEqual(['UNTRUSTED_FILE', []]);
+    });
+
+    it('writes nothing when the consent is taken away during the checks', async () => {
+      mine(1);
+      init();
+      let consent = true;
+
+      const result = await scanned({ readers: hooked(() => undefined, () => { consent = false; }), consent: () => consent });
+
+      expect([result.ok ? 'ran' : result.error.code, existsSync(storePath(p, AGENTS_CACHE_PATH))]).toEqual(['NOT_ACTIVE', false]);
     });
   });
 
