@@ -297,6 +297,24 @@ describe('the imported turns of a copy', () => {
     expect(texts(copy)).toEqual([SECOND]);
   });
 
+  it('are stored in a session from add, also when the store has the original', async () => {
+    await stored(codex('a', typed(FIRST)));
+
+    const added = await stored({ agent: 'my-agent', way: 'add', nativeId: 'b', rows: imported(FIRST), copyOf: of('a') });
+
+    expect(texts(added)).toEqual([FIRST]);
+  });
+
+  it('are stored in a copy that was let in, also when the original was forgotten', async () => {
+    await stored(codex('a', typed(FIRST)));
+    forget('a');
+    unwrap(appendHeld(p, [{ v: 1, let_in: idOf('pi', 'b') }]));
+
+    const copy = await stored(pi('b', [...imported(FIRST), ...typed(SECOND)], { copyOf: of('a') }));
+
+    expect(texts(copy)).toEqual([FIRST, SECOND]);
+  });
+
   it('leave the equal rows of the copy in their places at the next read', async () => {
     await stored(codex('a', typed(FIRST)));
     const rows = [...imported('yes'), ...typed('yes')];
