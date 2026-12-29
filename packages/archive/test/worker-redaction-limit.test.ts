@@ -11,10 +11,9 @@ import { assistantEntry, inProcessRunner, text, userEntry, uuid } from '../../..
 import {
   errorCodes, queue, queueNames, runWorkerOk, turn, writeSession,
 } from '../../../tests/helpers/worker-fixture.js';
-import { MAX_RUNNERS } from '../src/capture/worker.js';
 import { encodeFolderName } from '../src/capture/source-root.js';
 import { checkActiveProject } from '../src/project.js';
-import { createRedactionRunner, REDACTION_DROP } from '../src/redact/runner.js';
+import { MAX_RUNNERS, createRedactionRunner, REDACTION_DROP } from '../src/redact/runner.js';
 import type { ThreadRunner } from '../src/redact/runner.js';
 import { readState } from '../src/store/state.js';
 

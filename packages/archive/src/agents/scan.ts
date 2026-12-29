@@ -463,7 +463,9 @@ async function readSession(round: Round, found: Found, entry: Ours, notes: 'yes'
   }
   const { outcome, added } = result.value;
   if (outcome === 'refused') return err('NOT_ACTIVE');
-  return ok({ entry: { ...entry, state: outcome, sig: found.sig, pass: round.pass }, added, bytes: read.bytes() });
+  // Only a send of `add` gives these two, so a reader never does.
+  const state = outcome === 'unsafe' || outcome === 'not-admitted' ? 'failed' : outcome;
+  return ok({ entry: { ...entry, state, sig: found.sig, pass: round.pass }, added, bytes: read.bytes() });
 }
 
 function countsOf(

@@ -13,7 +13,7 @@ import { scanSecrets as scanSpans } from '../src/redact/scan.js';
 import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 
 const PUBLIC_API = [
-  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'forgetSessions', 'guardPath', 'handlers',
+  'addSession', 'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'forgetSessions', 'guardPath', 'handlers',
   'hasConsentMark', 'hookEntries', 'install', 'isManagedProject', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
   'matchSessions', 'ownedHooks', 'planForget', 'preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
@@ -60,6 +60,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
   const { proxy, revoke } = Proxy.revocable(new Uint8Array(0), {});
   revoke();
   const cases = {
+    addSession: [[p, proxy], 'BAD_INPUT'],
     appendFeedback: [[p, proxy], 'BAD_INPUT'],
     checkActiveProject: [[proxy], 'BAD_INPUT'],
     checkClaudeDir: [[proxy], 'BAD_INPUT'],

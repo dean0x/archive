@@ -19,7 +19,7 @@ import { parseSession } from '../parser/session.js';
 import { expireSessions } from '../retention.js';
 import type { SessionSource } from '../parser/session.js';
 import { checkActiveProject, recheckProject, standaloneWorkerProject } from '../project.js';
-import { createRedactionRunner } from '../redact/runner.js';
+import { MAX_RUNNERS, createRedactionRunner } from '../redact/runner.js';
 import type { RedactionRunner, ThreadRunner } from '../redact/runner.js';
 import { findHeader } from '../store/headers.js';
 import { cleanStaging, repairAtStart } from '../store/repair.js';
@@ -58,8 +58,6 @@ const CHUNK_ITEMS = 50;
 const MAX_CHUNKS = 200;
 const MAX_BATCHES = 50_000;
 const MAX_CONFLICTS = 5;
-/** One worker run makes at most this many redaction runners. Each runner starts at most four threads. */
-export const MAX_RUNNERS = 16;
 /** An item waits this long for an answer from Git. Claude Code keeps a transcript for 30 days by default. */
 const GIT_WAIT_MAX_MS = 30 * 24 * 60 * 60 * 1_000;
 /** A SessionStart item that waits for a `cwd` starts the scans only while it is this new, not in each later run. */

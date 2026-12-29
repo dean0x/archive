@@ -8,6 +8,8 @@ import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { AgentKey, ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSession, linearRunner, said } from '../../../tests/helpers/agent-session.js';
+import { addSession } from '../src/agents/add.js';
+import type { RedactionRunner } from '../src/redact/runner.js';
 import { PROJECT_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import {
   rolloutLine as line, rolloutName as fileName, rolloutText as textOf, thread, writeRollout,
@@ -888,6 +890,41 @@ describe('the scan', () => {
       const look = await run({ knownOnly: true });
 
       expect([look.progress, statSync(storePath(p, AGENTS_CACHE_PATH)).ino]).toEqual([false, before]);
+    });
+  });
+
+  describe('an add during a scan', () => {
+    const send = (session: string, texts: readonly string[]) => addSession(p, Buffer.from([
+      { archive: 1, agent: 'my-agent', session, folder: p.root }, ...texts.map(text => ({ kind: 'prompt', text })),
+    ].map(line => `${JSON.stringify(line)}\n`).join('')), {
+      env: {}, clock: () => clock, makeRunner: () => ({ ...linearRunner, spent: () => false }),
+    });
+
+    it('keeps the count of the day and the held session, and counts neither', async () => {
+      const old = ['please never deploy on a friday evening', 'and keep the two release notes short'];
+      await send('old-run', old);
+      unwrap(forgetSessions(p, [unwrap(sessionIdFor('add', 'my-agent' as AgentKey, 'old-run'))]));
+      mine(1);
+      init();
+      const sent: string[] = [];
+      const runner: RedactionRunner = {
+        redact: async (text, cap) => {
+          if (sent.length === 0) {
+            sent.push('');
+            sent.push((await send('held-run', old)).outcome, (await send('new-run', ['a new word'])).outcome);
+          }
+          return linearRunner.redact(text, cap);
+        },
+        close: () => undefined,
+      };
+
+      const report = await run({ runner: () => runner });
+
+      expect(sent.slice(1)).toEqual(['held', 'stored']);
+      expect(cache().add).toMatchObject({ sessions: 2 });
+      expect(JSON.parse(readFileSync(storePath(p, AGENTS_CACHE_PATH), 'utf8')).held)
+        .toEqual([unwrap(sessionIdFor('add', 'my-agent' as AgentKey, 'held-run'))]);
+      expect([counts(report)?.stored, counts(report)?.held]).toEqual([1, 0]);
     });
   });
 

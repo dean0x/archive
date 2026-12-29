@@ -1,12 +1,12 @@
 // The doors of the package: each heavy module loads by a dynamic import at its first call, so a hook process never
 // loads it. The doors are the recall engine (searchRecall, showRecall), the MCP server (runMcpServer), the maintenance
-// run (planForget, forgetSessions, reindexArchive, rerunRedaction, matchSessions), the feedback writer
+// run (planForget, forgetSessions, reindexArchive, rerunRedaction, matchSessions, addSession), the feedback writer
 // (appendFeedback) and the secret scan (loadSecretScan).
 import { err, ok } from '@internal/contract';
 import type { FeedbackInput, ProjectRef, Result } from '@internal/contract';
 import type { McpStreams } from './mcp/server.js';
 import type {
-  ForgetPlanned, ForgetReport, ForgetSelection, MatchReport, RerunReport, ReindexReport,
+  AddOptions, AddReport, ForgetPlanned, ForgetReport, ForgetSelection, MatchReport, RerunReport, ReindexReport,
 } from './maintenance.js';
 
 type Engine = typeof import('./recall/engine.js');
@@ -100,6 +100,12 @@ export async function forgetSessions(
 ): Promise<Result<ForgetReport>> {
   const loaded = await loadMaintenance();
   return loaded.ok ? loaded.value.forget(p, sessionIds, planned) : loaded;
+}
+
+/** Store one send of one session in the public form. `p` is the project of the process folder. */
+export async function addSession(p: ProjectRef, bytes: Uint8Array, options: AddOptions): Promise<Result<AddReport>> {
+  const loaded = await loadMaintenance();
+  return loaded.ok ? loaded.value.addSession(p, bytes, options) : loaded;
 }
 
 /** Build a new index generation from the record (contract 5.4). The cursor and every record stay. */

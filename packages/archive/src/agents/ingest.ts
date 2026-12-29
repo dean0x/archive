@@ -87,6 +87,13 @@ export interface IngestOptions extends CaptureOptions {
   readonly notes?: SideFile['notes'];
   /** The most stored keys of a session, at most 1,000,000. A test passes less. */
   readonly maxKeys?: number;
+  /**
+   * For `add`: asked at each read, after the tests that refuse and before the first write. `newRows` is false for a
+   * send that adds nothing, and `newSession` is true for a session with no stored event. False stops the send.
+   */
+  readonly admit?: (send: { readonly newRows: boolean; readonly newSession: boolean }) => Result<boolean>;
+  /** Called after each written batch with the count of its rows that had no event. `first` for the first events. */
+  readonly wrote?: (rows: number, first: boolean) => void;
 }
 
 export interface IngestResult {
@@ -94,8 +101,10 @@ export interface IngestResult {
    * `next-wake`: the session changed at each of four reads, so the next wake reads it. `over-limit`: the session holds
    * too many events to know its keys, and it gets no new row. `refused`: the consent is not current. `held`: the first
    * messages of a session with no stored event are those of a forgotten session, and nothing of it is stored.
+   * `unsafe`: a send of `add` whose new rows could not be told from stored ones. `not-admitted`: `admit` said no.
    */
-  readonly outcome: 'done' | 'next-wake' | 'over-limit' | 'tombstoned' | 'refused' | 'held';
+  readonly outcome:
+    'done' | 'next-wake' | 'over-limit' | 'tombstoned' | 'refused' | 'held' | 'unsafe' | 'not-admitted';
   readonly sessionId: SessionId;
   readonly added: number;
   /** True if the last read began at the start of the source. */
@@ -140,6 +149,8 @@ interface Pending {
   imported: number[];
   estimated: number[];
   prompts: [first: number, pieces: number, mark: PromptMark][];
+  /** The rows of the batch that had no event. */
+  rows: number;
   redact: Redact;
 }
 
@@ -183,6 +194,13 @@ interface Run {
   /** The counts that the stored offsets file holds, before the counts of this run. */
   entries: { unknown: number; oversize: number };
   counts: Counts;
+  /**
+   * The counts of stored rows that a read from the start reads again. For `add` they are apart, because they count only
+   * for a send that holds each stored event. Else they are `counts`.
+   */
+  readonly again: Counts;
+  /** The seqs of the stored events that the rows of this read gave. */
+  readonly matched: Set<number>;
   pending: Pending;
   meta: SessionMeta | undefined;
   title: string | undefined;
@@ -225,7 +243,7 @@ const emptyCounts = (): Counts => ({
 });
 
 const emptyPending = (runner: RedactionRunner): Pending =>
-  ({ events: [], bytes: 0, imported: [], estimated: [], prompts: [], redact: redactorOf(runner) });
+  ({ events: [], bytes: 0, imported: [], estimated: [], prompts: [], rows: 0, redact: redactorOf(runner) });
 
 /**
  * Cut a redacted prompt into at most four pieces of at most 2,000 characters. A piece ends after white space where the
@@ -397,9 +415,12 @@ function draftOf(
     }
     case 'tool_result': {
       const callId = storedCallId(context, row.callId);
+      // A result before its call in one `add` has no call, also when an earlier send of the session left the call open.
+      const early = context.source.calls?.has(row.callId) === true && !run.tools.has(callId);
+      const open = early ? restoreOpenPairs({}) : run.open;
       // A result with no judged call can hold anything, so a session that it names is a hit.
-      run.running.learn(row.text, run.open.get(callId) !== false);
-      const marker = agentResultDrop(run.open, callId);
+      run.running.learn(row.text, open.get(callId) !== false);
+      const marker = agentResultDrop(open, callId);
       const base = { ...plain, rowType: 'tool_result', kind: 'tool_result', callId, tool: run.tools.get(callId) } as const;
       if (marker === undefined) return { ...base, input: row.text, value: row.text };
       return {
@@ -510,10 +531,10 @@ function keyOf(
   return uid.ok ? { uid: uid.value, pieceUid } : undefined;
 }
 
-function count(run: Run, draft: Draft, encoded: number): void {
-  if (draft.drop !== undefined) run.counts.dropped[draft.drop] += 1;
-  if (draft.drop === 'results_without_call') run.counts.unknownEntries += 1;
-  run.counts.dropped.encoded += encoded;
+function count(counts: Counts, draft: Draft, encoded: number): void {
+  if (draft.drop !== undefined) counts.dropped[draft.drop] += 1;
+  if (draft.drop === 'results_without_call') counts.unknownEntries += 1;
+  counts.dropped.encoded += encoded;
 }
 
 /** A content row with its draft, its time and its key. */
@@ -571,7 +592,10 @@ async function storedRow(context: Context, run: Run, keyed: Keyed, first: number
   if (run.full) {
     listFacts(run, keyed, seqs);
     if (draft.mark !== undefined) run.pending.prompts.push([first, Math.max(declared, seqs.length), draft.mark]);
-    count(run, draft, encodedIn(draft).count);
+    count(run.again, draft, encodedIn(draft).count);
+  }
+  for (const seq of seqs) {
+    if (seq <= run.stored.known.lastSeq) run.matched.add(seq);
   }
   return ok(seqs);
 }
@@ -587,7 +611,8 @@ async function newRow(context: Context, run: Run, keyed: Keyed): Promise<Result<
     seqs.push(addEvent(context, run, keyed, made.value, piece, uid.value));
   }
   listFacts(run, keyed, seqs);
-  count(run, draft, made.value.encoded);
+  count(run.counts, draft, made.value.encoded);
+  run.pending.rows += 1;
   if (draft.mark !== undefined) {
     run.pending.prompts.push([seqs[0] as number, seqs.length, draft.mark]);
     const digest = promptDigest(context.key, made.value.whole.text);
@@ -792,6 +817,7 @@ async function flush(context: Context, run: Run, read: 'resume' | 'part' | 'last
   const { outcome } = written.value;
   if (outcome === 'refused' || outcome === 'tombstoned') return ok(outcome);
   context.added += written.value.appended;
+  if (written.value.appended > 0) options.wrote?.(pending.rows, run.knownSeq === 0);
   run.knownSeq = written.value.eventCount;
   run.pending = emptyPending(options.runner);
   // Only a batch with offsets ends the counts of a normal read. A read from the start states totals with its last one.
@@ -828,7 +854,24 @@ async function takeChunk(context: Context, run: Run, chunk: FormChunk): Promise<
     // A stored row adds nothing to the batch.
     if (run.pending.events.length > before) run.pending.bytes += size;
   }
-  return flush(context, run, run.full ? (chunk.done ? 'last' : 'part') : 'resume');
+  return flush(context, run, !run.full ? 'resume' : chunk.done ? lastRead(run) : 'part');
+}
+
+/**
+ * The kind of the last batch of a read from the start. A send of `add` can lack stored rows. Its counts then add to the
+ * stored ones, else they are the counts of the whole session.
+ */
+function lastRead(run: Run): 'resume' | 'last' {
+  if (run.again === run.counts) return 'last';
+  if (run.matched.size < run.stored.known.keys.size) {
+    const { offsets } = run.stored;
+    run.entries = { unknown: offsets?.unknown_entries ?? 0, oversize: offsets?.oversize_entries ?? 0 };
+    return 'resume';
+  }
+  const { dropped } = run.counts;
+  for (const name of Object.keys(dropped) as (keyof typeof dropped)[]) dropped[name] += run.again.dropped[name];
+  run.counts.unknownEntries += run.again.unknownEntries;
+  return 'last';
 }
 
 function loadStored(context: Context): Result<Stored | 'over'> {
@@ -869,10 +912,14 @@ function newRun(context: Context, stored: Stored, full: boolean): Run {
     const hash = uid.slice(0, uid.lastIndexOf(':'));
     occurrences.set(hash, (occurrences.get(hash) ?? 0) + 1);
   }
-  const pairs = Object.values(offsets?.files ?? {}).flatMap(file => Object.entries(file.open_tool_pairs));
+  // `add` reads from the start each time, but a send can hold only new lines: the open calls of the session stay.
+  const adds = context.source.session.way === 'add';
+  const pairs = Object.values((adds ? stored.offsets : offsets)?.files ?? {})
+    .flatMap(file => Object.entries(file.open_tool_pairs));
   // The open calls, without the entries of running sessions: each has its own limit.
   const calls = pairs.filter(([key]) => !isTaskKey(key));
   const side = stored.side.state === 'known' ? stored.side.side : undefined;
+  const counts = emptyCounts();
   return {
     full, stored, keys: new Map(stored.known.keys), occurrences,
     pieces: new Map((side?.prompts ?? []).map(([seq, pieces]) => [seq, pieces])),
@@ -880,10 +927,11 @@ function newRun(context: Context, stored: Stored, full: boolean): Run {
     running: createRunningSessions(context.source.session.agent, Object.fromEntries(pairs)),
     tools: new Map(), rows: [], places: new Map(),
     files: { ...offsets?.files }, knownSeq: stored.known.lastSeq,
-    lastTime: (full ? undefined : stored.header?.last_event_at) ?? context.startedAt,
+    lastTime: (full && !adds ? undefined : stored.header?.last_event_at) ?? context.startedAt,
     sourceBase: sourceDigest(stored.offsets),
     entries: { unknown: offsets?.unknown_entries ?? 0, oversize: offsets?.oversize_entries ?? 0 },
-    counts: emptyCounts(), pending: emptyPending(context.options.runner), meta: undefined, title: undefined,
+    counts, again: adds ? emptyCounts() : counts, matched: new Set(),
+    pending: emptyPending(context.options.runner), meta: undefined, title: undefined,
     nativeId: side?.native_id, tested: undefined, heads: [], redacted: new Map(),
   };
 }
@@ -926,6 +974,38 @@ async function testedDigests(context: Context, run: Run, read: FormRead): Promis
   return err('INPUT_TOO_LARGE');
 }
 
+/**
+ * What a send of `add` would do, from the keys of its rows. It writes nothing. A row with no native id is known by its
+ * text and the count of equal rows before it, so new rows with such a row need the first stored row at the start.
+ */
+async function keysOfSend(
+  context: Context, stored: Stored, read: FormRead,
+): Promise<Result<{ readonly newRows: boolean; readonly unsafe: boolean }>> {
+  const run = newRun(context, stored, true);
+  let newRows = false;
+  let unnamed = false;
+  let first: boolean | undefined;
+  for (let chunks = 0; chunks < MAX_CHUNKS; chunks += 1) {
+    const chunk = read.next();
+    if (!chunk.ok) return chunk;
+    const vetted = await vet(context, run, chunk.value.rows.flatMap(namesIn));
+    if (!vetted.ok) return vetted;
+    for (const row of chunk.value.rows) {
+      if (row.type === 'undone' || row.type === 'unknown') continue;
+      const uid = keyOf(context, run, row, draftOf(context, run, row))?.uid;
+      if (uid === undefined) continue;
+      const seq = stored.known.keys.get(uid);
+      first ??= seq === 1;
+      newRows ||= seq === undefined;
+      unnamed ||= row.nativeId === null || row.nativeId === '';
+    }
+    if (chunk.value.done) {
+      return ok({ newRows, unsafe: stored.known.lastSeq > 0 && newRows && unnamed && first !== true });
+    }
+  }
+  return err('INPUT_TOO_LARGE');
+}
+
 /** A row that changes what stored rows are. Only a read from the start can mark them. */
 const changesStored = (row: FormRow): boolean => row.type === 'undone' || row.replaces !== null;
 
@@ -953,6 +1033,18 @@ async function readOnce(context: Context, forced: boolean): Promise<Result<Stop 
       opened = open();
       if (!opened.ok) return opened;
     }
+  }
+  if (context.source.session.way === 'add') {
+    // These tests run at each read, also after a conflict, so no send passes them with an old view of the store.
+    const send = await keysOfSend(context, stored, opened.value);
+    if (!send.ok) return send;
+    if (send.value.unsafe) return ok('unsafe');
+    const { newRows } = send.value;
+    const admitted = context.options.admit?.({ newRows, newSession: stored.known.lastSeq === 0 }) ?? ok(true);
+    if (!admitted.ok) return admitted;
+    if (!admitted.value) return ok('not-admitted');
+    opened = open();
+    if (!opened.ok) return opened;
   }
   for (let chunks = 0; chunks < MAX_CHUNKS; chunks += 1) {
     const chunk = opened.value.next();

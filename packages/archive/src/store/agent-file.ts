@@ -257,9 +257,12 @@ export function nextSideFile(
       undone: joined([], batch.undone.map(seqOfRef), SIDE_LIST_MAX.undone),
     }
     : { replaced: kept?.replaced ?? [], undone: kept?.undone ?? [] };
-  // A part of a read from the start does not say yet which reader and which tool table made the whole session.
+  // A part of a read from the start does not say yet which reader and which tool table made the whole session. The
+  // first batch of a session of `add` can name its table, because each of its rows is judged by it, so a stop after it
+  // does not lose the version.
+  const first = batch.way === 'add' && before === 0;
   const versions = batch.read === 'part'
-    ? { reader: kept?.reader ?? null, tools: kept?.tools ?? null }
+    ? { reader: kept?.reader ?? null, tools: kept?.tools ?? (first ? storedVersion(batch.tools) : null) }
     : { reader: storedVersion(batch.reader), tools: storedVersion(batch.tools) };
   const next = parseSideFile({
     v: 1, agent: batch.agent, way: batch.way, native_id: storedNativeId(key, batch.native_id),

@@ -1,5 +1,7 @@
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
+import { addSession as send } from './agents/add.js';
+import type { AddOptions, AddReport } from './agents/add.js';
 import { readConsent } from './capture/consent.js';
 import { forgetSessions } from './forget.js';
 import type { ForgetPlanned, ForgetReport } from './forget.js';
@@ -72,5 +74,17 @@ export async function rerunRedaction(
   });
 }
 
+/** `archive add`. The arguments come from the caller of the package, so their shape is checked first. */
+export async function addSession(p: ProjectRef, bytes: unknown, options: unknown): Promise<Result<AddReport>> {
+  try {
+    if (!(bytes instanceof Uint8Array) || typeof options !== 'object' || options === null) return err('BAD_INPUT');
+    if (typeof Reflect.get(options, 'env') !== 'object') return err('BAD_INPUT');
+  } catch {
+    return err('BAD_INPUT');
+  }
+  return ok(await send(p, bytes, options as AddOptions));
+}
+
+export type { AddOptions, AddReport };
 export { matchSessions } from './match.js';
 export type { MatchReport } from './match.js';

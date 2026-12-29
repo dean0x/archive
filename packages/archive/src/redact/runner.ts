@@ -31,6 +31,30 @@ export interface ThreadRunner extends RedactionRunner {
   spent(): boolean;
 }
 
+/** One run makes at most this many redaction runners. Each runner starts at most four threads. */
+export const MAX_RUNNERS = 16;
+
+export interface Runners {
+  /** The runner for the next text. A spent runner is replaced until the budget of runners is used up. */
+  next(): RedactionRunner;
+  close(): void;
+}
+
+export function runnerPool(make: () => ThreadRunner): Runners {
+  let current: ThreadRunner | undefined;
+  let left = MAX_RUNNERS;
+  return {
+    next: () => {
+      if (current !== undefined && (!current.spent() || left <= 0)) return current;
+      current?.close();
+      left -= 1;
+      current = make();
+      return current;
+    },
+    close: () => current?.close(),
+  };
+}
+
 interface Job {
   readonly id: number;
   readonly window: RedactionWindow;

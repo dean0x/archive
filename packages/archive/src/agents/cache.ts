@@ -1,5 +1,5 @@
 import { isUtf8 } from 'node:buffer';
-import { err, ok, parseJson, parseSessionId } from '@internal/contract';
+import { err, isAddedAgent, ok, parseJson, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result, SessionId } from '@internal/contract';
 import { CAPTURE_HOLD_MS } from '../deadline.js';
 import { atomicWrite, readPrivate } from '../fsx.js';
@@ -54,7 +54,16 @@ export type CacheEntry =
     readonly cover: string;
     /** The stamp of the pass of the last read. */
     readonly pass: string;
+    /** The added agent of a held session of `add`. No reader has such a session. */
+    readonly agent?: string;
   };
+
+/** What `add` stored in one UTC day: the new sessions and the bytes of the inputs. */
+export interface AddCount {
+  readonly day: string;
+  readonly sessions: number;
+  readonly bytes: number;
+}
 
 export interface AgentsCache {
   readonly sessions: ReadonlyMap<string, CacheEntry>;
@@ -62,6 +71,8 @@ export interface AgentsCache {
   readonly folders: readonly string[];
   /** The end of the last full pass. */
   readonly stamp: string | null;
+  /** The count of `add` for its last day. */
+  readonly add?: AddCount;
 }
 
 export interface CacheChange extends AgentsCache {
@@ -113,9 +124,11 @@ const ENTRIES: Readonly<Record<CacheEntry['kind'], Readonly<Record<string, Check
   ours: {
     id: sessionId, start: text(MAX_TEXT_CHARS), from: listOf(digest, MAX_FROM),
     state: value => STATES.some(state => state === value), sig: optionalDigest, cover: text(MAX_TEXT_CHARS),
-    pass: text(MAX_TEXT_CHARS),
+    pass: text(MAX_TEXT_CHARS), 'agent?': isAddedAgent,
   },
 };
+
+const isAddCount: Check = value => exact(value, { day: matching(DAY), sessions: count, bytes: count });
 
 function isEntry(value: unknown): value is CacheEntry {
   const kind = fieldsOf(value)?.['kind'];
@@ -138,19 +151,24 @@ function decode(bytes: Buffer): AgentsCache | undefined {
     folders: listOf(folder, MAX_CACHE_FOLDERS),
     sessions: isSessions,
     held: listOf(sessionId, MAX_CACHE_SESSIONS),
+    'add?': isAddCount,
   })) return undefined;
   const file = json.value;
+  const add = file['add'] as AddCount | undefined;
   return {
     sessions: new Map(Object.entries(file['sessions'] as Readonly<Record<string, CacheEntry>>)),
     folders: file['folders'] as readonly string[],
     stamp: file['stamp'] as string | null,
+    ...(add === undefined ? {} : { add }),
   };
 }
 
+const isHeldEntry = (entry: CacheEntry | undefined): boolean => entry?.kind === 'ours' && entry.state === 'held';
+
 /** The held list is the sessions of this project that wait for `add --held`. */
-function encode({ sessions, folders, stamp }: AgentsCache): string {
+function encode({ sessions, folders, stamp, add }: AgentsCache): string {
   const held = [...sessions.values()].flatMap(entry => entry.kind === 'ours' && entry.state === 'held' ? [entry.id] : []);
-  return `${JSON.stringify({ v: 1, stamp, folders, sessions: Object.fromEntries(sessions), held })}\n`;
+  return `${JSON.stringify({ v: 1, stamp, folders, sessions: Object.fromEntries(sessions), held, add })}\n`;
 }
 
 export function readCache(p: ProjectRef): Result<AgentsCache> {
@@ -169,32 +187,55 @@ function merge(present: AgentsCache, change: CacheChange): { readonly cache: Age
   const sessions = new Map([...present.sessions, ...change.sessions]);
   let over = sessions.size - MAX_CACHE_SESSIONS;
   const limited = over > 0 || folders.length > MAX_CACHE_FOLDERS;
-  // Sessions with no file go first, then the last ones.
+  // Sessions with no file go first, then the last ones. A held session has no other place, so it goes last.
   const keys = [...sessions.keys()];
-  for (const key of [...keys.filter(key => !change.listed.has(key)), ...keys.toReversed()]) {
+  const free = (key: string): boolean => !isHeldEntry(sessions.get(key));
+  const order = [
+    ...keys.filter(key => !change.listed.has(key) && free(key)), ...keys.toReversed().filter(free), ...keys.toReversed(),
+  ];
+  for (const key of order) {
     if (over <= 0) break;
     if (sessions.delete(key)) over -= 1;
   }
   return {
-    cache: { sessions, folders: folders.slice(0, MAX_CACHE_FOLDERS), stamp: change.stamp ?? present.stamp },
+    cache: {
+      sessions, folders: folders.slice(0, MAX_CACHE_FOLDERS), stamp: change.stamp ?? present.stamp,
+      // Only `add` changes its count.
+      ...(present.add === undefined ? {} : { add: present.add }),
+    },
     limited,
   };
+}
+
+/**
+ * Under the main lock: read the cache again and write what `change` makes of it, so one hold holds a test and its
+ * write. With no `cache` in the answer nothing is written.
+ */
+export function updateCache<T>(
+  p: ProjectRef, change: (present: AgentsCache) => { readonly cache?: AgentsCache; readonly value: T },
+  options: CacheWriteOptions = {},
+): Result<T> {
+  const { waitMs = LOCK_WAIT_MS, clock } = options;
+  return withLock(p, waitMs, CAPTURE_HOLD_MS, () => {
+    const present = readCache(p);
+    if (!present.ok) return present;
+    const { cache, value } = change(present.value);
+    if (cache === undefined) return ok(value);
+    const bytes = encode(cache);
+    if (Buffer.byteLength(bytes) > MAX_CACHE_BYTES) return err('INPUT_TOO_LARGE');
+    const safe = guardPath(p, AGENTS_CACHE_PATH, 'write');
+    if (!safe.ok) return safe;
+    const saved = atomicWrite(storePath(p, AGENTS_CACHE_PATH), bytes);
+    return saved.ok ? ok(value) : saved;
+  }, clock === undefined ? undefined : { clock });
 }
 
 /** Under the main lock: read the cache again, add the change and write it. */
 export function writeCache(
   p: ProjectRef, change: CacheChange, options: CacheWriteOptions = {},
 ): Result<{ readonly limited: boolean }> {
-  const { waitMs = LOCK_WAIT_MS, clock } = options;
-  return withLock(p, waitMs, CAPTURE_HOLD_MS, () => {
-    const present = readCache(p);
-    if (!present.ok) return present;
-    const merged = merge(present.value, change);
-    const bytes = encode(merged.cache);
-    if (Buffer.byteLength(bytes) > MAX_CACHE_BYTES) return err('INPUT_TOO_LARGE');
-    const safe = guardPath(p, AGENTS_CACHE_PATH, 'write');
-    if (!safe.ok) return safe;
-    const saved = atomicWrite(storePath(p, AGENTS_CACHE_PATH), bytes);
-    return saved.ok ? ok({ limited: merged.limited }) : saved;
-  }, clock === undefined ? undefined : { clock });
+  return updateCache(p, present => {
+    const { cache, limited } = merge(present, change);
+    return { cache, value: { limited } };
+  }, options);
 }
