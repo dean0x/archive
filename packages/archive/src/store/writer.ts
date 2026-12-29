@@ -1,6 +1,6 @@
 import { err, ok, parseEvent, parseHeader, parseSessionId, parseSrc } from '@internal/contract';
 import type {
-  ArchiveEvent, ErrorCode, ProjectRef, Result, SessionHeader, SessionId, SourceOffsets,
+  ArchiveEvent, ArchiveState, ErrorCode, ProjectRef, Result, SessionHeader, SessionId, SourceOffsets,
 } from '@internal/contract';
 import { CAPTURE_HOLD_MS } from '../deadline.js';
 import type { Deadline } from '../deadline.js';
@@ -8,20 +8,26 @@ import { appendPrivate, truncateToLastNewline } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { withLock } from '../lock.js';
 import type { LockOptions } from '../lock.js';
+import { nextSideFile, readSideFile, writeSideFile } from './agent-file.js';
+import type { SideBatch } from './agent-file.js';
 import { findHeader, writeHeader } from './headers.js';
 import { readTail } from './jsonl.js';
+import type { EventTail } from './jsonl.js';
 import { pathsForHeader } from './paths.js';
 import type { SessionPaths } from './paths.js';
 import { coveredSeq, readSource, sourceDigest, writeSource } from './sources.js';
-import { publishCapture, raiseRecordGeneration, readStateOrNew } from './state.js';
+import { publishCapture, raiseRecordGeneration, readStateOrNew, writeState } from './state.js';
 import { readTombstones } from './tombstones.js';
 
 export const LOCK_WAIT_MS = 2_000;
 export const MAX_BATCH_EVENTS = 1_000;
 
-/** The write steps of contract 5.4 in order. `generation` is the record generation raise that comes before step 2. */
+/**
+ * The write steps of contract 5.4 in order. `generation` is the record generation raise that comes before step 2.
+ * `side` comes only for a batch with a side file, so that no event is stored before the file that names it.
+ */
 export const WRITE_STEPS = [
-  'tombstones', 'generation', 'initial-header', 'repair-tail', 'append', 'source', 'header', 'publish', 'index',
+  'tombstones', 'generation', 'initial-header', 'repair-tail', 'side', 'append', 'source', 'header', 'publish', 'index',
 ] as const;
 export type WriteStep = (typeof WRITE_STEPS)[number];
 
@@ -92,6 +98,12 @@ export interface CaptureBatch {
    * nothing. The caller parses again. Absent means no check.
    */
   readonly sourceBase?: string;
+  /**
+   * Only for a session of another agent. The reader of such a batch holds the keys of all stored events up to
+   * `side.knownSeq`, so the writer appends each event of the batch or refuses the whole batch. A `part` batch writes
+   * no offsets file. A Claude Code batch has no `side`.
+   */
+  readonly side?: SideBatch;
   /** The rule set that redacted the events of this batch. */
   readonly redaction: SessionHeader['redaction'];
   readonly headEnd: string | null;
@@ -116,7 +128,11 @@ interface Plan {
   readonly paths: SessionPaths;
   readonly bytes: string;
   readonly appended: number;
-  readonly source: SourceOffsets;
+  /** The bytes of the side file, or nothing to write. */
+  readonly side: string | undefined;
+  /** A new state whose key made a hash in `side`: it is stored before anything else. */
+  readonly seed: ArchiveState | undefined;
+  readonly source: SourceOffsets | undefined;
   readonly publishing: boolean;
 }
 
@@ -169,6 +185,27 @@ function nextHeader(
 }
 
 /**
+ * The tail for a batch with a side file. Its reader already left out each row that it knows, so a line above
+ * `knownSeq` is a row that it did not see, and the batch is refused. The tail holds the newest line at most.
+ */
+function knownTail(p: ProjectRef, paths: SessionPaths, knownSeq: number): Result<EventTail> {
+  // Only the end of the file: many lines can lie above the offsets while a read from the start runs.
+  const end = readTail(p, paths.events, Number.MAX_SAFE_INTEGER);
+  if (!end.ok) return end;
+  return end.value.lastSeq === knownSeq ? readTail(p, paths.events, Math.max(0, knownSeq - 1)) : err('CONCURRENT_CHANGE');
+}
+
+/** The new bytes of the side file. A file of a later version stays as it is. */
+function planSide(p: ProjectRef, paths: SessionPaths, batch: CaptureBatch, state: ArchiveState): Result<string | undefined> {
+  if (batch.side === undefined) return ok(undefined);
+  const record = readSideFile(p, paths);
+  if (!record.ok) return record;
+  if (record.value.state === 'later') return ok(undefined);
+  const stored = record.value.state === 'known' ? record.value : undefined;
+  return nextSideFile(stored, batch.side, batch.events.length, Buffer.from(state.hmac_key, 'hex'));
+}
+
+/**
  * Read everything that the write needs and check it, before the first write. An events file that holds lines
  * above the header (an earlier crash) counts: the next seq comes from the last line, never from the header.
  * Events above the offsets file are the ones that an earlier crash left before step 4. They are not appended again.
@@ -186,12 +223,15 @@ function planBatch(p: ProjectRef, batch: CaptureBatch): Result<Plan | undefined>
   const offsets = readSource(p, paths.value);
   if (!offsets.ok) return offsets;
   if (batch.sourceBase !== undefined && batch.sourceBase !== sourceDigest(offsets.value)) return err('CONCURRENT_CHANGE');
-  const tail = readTail(p, paths.value.events, coveredSeq(offsets.value));
+  const tail = batch.side === undefined
+    ? readTail(p, paths.value.events, coveredSeq(offsets.value))
+    : knownTail(p, paths.value, batch.side.knownSeq);
   if (!tail.ok) return tail;
   const { lastSeq } = tail.value;
   if (lastSeq < base.event_count) return err('IO_ERROR');
 
-  const seen = new Set(tail.value.events.map(event => event.source_uid));
+  // A batch with a side file names its rows by index, so the writer leaves none of them out.
+  const seen = new Set(batch.side === undefined ? tail.value.events.map(event => event.source_uid) : []);
   const written: ArchiveEvent[] = [];
   let bytes = '';
   for (const input of batch.events) {
@@ -212,9 +252,13 @@ function planBatch(p: ProjectRef, batch: CaptureBatch): Result<Plan | undefined>
   if (!updated.ok) return updated;
   const source = stampSource(batch.source, eventCount);
   if (!source.ok) return source;
+  const side = planSide(p, paths.value, batch, loaded.value.state);
+  if (!side.ok) return side;
   return ok({
     initial: stored === undefined ? base : undefined, updated: updated.value, paths: paths.value, bytes,
-    appended: written.length, source: source.value, publishing,
+    appended: written.length, side: side.value,
+    seed: side.value === undefined || loaded.value.stored ? undefined : loaded.value.state,
+    source: batch.side?.read === 'part' ? undefined : source.value, publishing,
   });
 }
 
@@ -268,6 +312,10 @@ function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options
   // The generation goes up first, so a crash never leaves changed data under an old generation.
   step('generation');
   if (consent !== undefined && !consent()) return ok(NO_WRITE('refused'));
+  if (plan.seed !== undefined) {
+    const seeded = writeState(p, plan.seed);
+    if (!seeded.ok) return seeded;
+  }
   const raised = raiseRecordGeneration(p);
   if (!raised.ok) return raised;
   options.pause?.('generation-raised');
@@ -283,12 +331,19 @@ function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options
   // After the append, steps 4 to 6 run to the end: a half-published capture would wait for the next repair.
   const append = timeLeft(deadline);
   if (!append.ok) return append;
+  if (plan.side !== undefined) {
+    step('side');
+    const side = writeSideFile(p, plan.paths, plan.side);
+    if (!side.ok) return side;
+  }
   step('append');
   const appended = appendEvents(p, plan.paths, plan.bytes);
   if (!appended.ok) return appended;
   step('source');
-  const source = writeSource(p, plan.paths, plan.source);
-  if (!source.ok) return source;
+  if (plan.source !== undefined) {
+    const source = writeSource(p, plan.paths, plan.source);
+    if (!source.ok) return source;
+  }
   step('header');
   const header = writeHeader(p, plan.updated);
   if (!header.ok) return header;

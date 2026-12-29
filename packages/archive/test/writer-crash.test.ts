@@ -78,7 +78,8 @@ describe.each([['a new session', false], ['a session with earlier captures', tru
   const base = existing ? FIRST : 0;
   const before = existing ? 1 : 0;
 
-  it.each(WRITE_STEPS)('before the %s step leaves a record that a restart completes', step => {
+  // A Claude Code batch has no side file, so it has no `side` step.
+  it.each(WRITE_STEPS.filter(step => step !== 'side'))('before the %s step leaves a record that a restart completes', step => {
     if (existing) unwrap(writeBatch(p, fixtureBatch(SESSION, 0, FIRST)));
 
     expect(killBefore(step, fixtureBatch(SESSION, base, TOTAL))).toMatchObject({ kind: 'failed', signal: 'SIGKILL' });

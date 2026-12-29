@@ -39,12 +39,13 @@ export interface StagingCleanup {
   readonly busy: boolean;
 }
 
-type FileKind = 'events' | 'source' | 'header';
-// The order is the order of deletion. The header goes last, so a crash leaves what the next start purges.
+type FileKind = 'events' | 'source' | 'side' | 'header';
+// The first suffix that fits names the kind, so each suffix that ends in `.json` stands before `.json`.
 const FILE_KINDS: readonly (readonly [string, FileKind])[] = [
-  [NAMES.sourceSuffix, 'source'], [NAMES.jsonlSuffix, 'events'], [NAMES.jsonSuffix, 'header'],
+  [NAMES.sourceSuffix, 'source'], [NAMES.agentSuffix, 'side'], [NAMES.jsonlSuffix, 'events'], [NAMES.jsonSuffix, 'header'],
 ];
-const DELETE_ORDER: readonly FileKind[] = ['events', 'source', 'header'];
+// The header goes last, so a crash leaves what the next start purges.
+const DELETE_ORDER: readonly FileKind[] = ['events', 'source', 'side', 'header'];
 
 function sessionFile(name: string): { readonly id: SessionId; readonly kind: FileKind } | undefined {
   for (const [suffix, kind] of FILE_KINDS) {
@@ -159,7 +160,7 @@ function removeLeftoverTemps(p: ProjectRef, files: readonly SessionFile[]): Resu
   for (const file of files) {
     const base = tempBase(file.name);
     const kind = base === undefined ? undefined : sessionFile(base)?.kind;
-    if (kind !== 'header' && kind !== 'source') continue;
+    if (kind !== 'header' && kind !== 'source' && kind !== 'side') continue;
     const path = sessionFilePath(file);
     if (!path.ok) return path;
     const removal = removeFile(p, path.value);
