@@ -31,7 +31,10 @@ export function readJsonRecord<T>(p: ProjectRef, relPath: string, maxBytes: numb
   return bytes.ok ? decode(bytes.value, parse) : bytes;
 }
 
-function scan<T>(fd: number, size: bigint, parse: Parser<T>, visit: Visitor<T>, start: number): Result<void> {
+/** The visitor gets the bytes of each complete line, valid only during the call, and the byte offset after it. */
+type LineVisitor = (line: Buffer, end: number) => Result<boolean>;
+
+function scan(fd: number, size: bigint, visit: LineVisitor, start: number): Result<void> {
   const block = Buffer.alloc(BLOCK_BYTES);
   const line = Buffer.alloc(LINE_BYTES);
   const end = size > BigInt(MAX_SCAN_BYTES) ? MAX_SCAN_BYTES : Number(size);
@@ -49,9 +52,7 @@ function scan<T>(fd: number, size: bigint, parse: Parser<T>, visit: Visitor<T>, 
       start = stop + 1;
       if (newline === -1) break;
       if (used > LINE_BYTES) return err('INPUT_TOO_LARGE');
-      const record = decode(line.subarray(0, used), parse);
-      if (!record.ok) return record;
-      const result = visit(record.value, position + stop + 1);
+      const result = visit(line.subarray(0, used), position + stop + 1);
       if (!result.ok) return result;
       if (!result.value) return ok(undefined);
       used = 0;
@@ -62,11 +63,19 @@ function scan<T>(fd: number, size: bigint, parse: Parser<T>, visit: Visitor<T>, 
 }
 
 /** Pass a path from paths.ts. Returning ok(false) stops the scan. `start` is the offset of the first line to read. */
-export function scanJsonl<T>(p: ProjectRef, relPath: string, parse: Parser<T>, visit: Visitor<T>, start = 0): Result<void> {
+export function scanLines(p: ProjectRef, relPath: string, visit: LineVisitor, start = 0): Result<void> {
   const guard = guardPath(p, relPath, 'read');
   if (!guard.ok) return guard;
   if (!Number.isSafeInteger(start) || start < 0) return err('BAD_INPUT');
-  return withPrivateHandle(storePath(p, relPath), 'read', (fd, stat) => scan(fd, stat.size, parse, visit, start));
+  return withPrivateHandle(storePath(p, relPath), 'read', (fd, stat) => scan(fd, stat.size, visit, start));
+}
+
+/** `scanLines` with each line parsed as one record. */
+export function scanJsonl<T>(p: ProjectRef, relPath: string, parse: Parser<T>, visit: Visitor<T>, start = 0): Result<void> {
+  return scanLines(p, relPath, (line, end) => {
+    const record = decode(line, parse);
+    return record.ok ? visit(record.value, end) : record;
+  }, start);
 }
 
 /**

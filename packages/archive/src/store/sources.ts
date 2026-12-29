@@ -1,8 +1,8 @@
-import { err, ok, parseEvent, parseSrc } from '@internal/contract';
+import { err, isSourceUid, ok, parseEvent, parseSrc } from '@internal/contract';
 import type { ProjectRef, Result, SourceOffsets } from '@internal/contract';
 import { atomicWrite } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
-import { readJsonRecord, readTail, scanJsonl } from './jsonl.js';
+import { readJsonRecord, readTail, scanJsonl, scanLines } from './jsonl.js';
 import type { SessionPaths } from './paths.js';
 
 const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
@@ -45,6 +45,43 @@ export function sourceDigest(source: SourceOffsets | undefined): string {
 /** The highest seq that the stored offsets cover. An event above it comes from a capture that stopped before step 4. */
 export function coveredSeq(source: SourceOffsets | undefined): number {
   return Object.values(source?.files ?? {}).reduce((most, file) => Math.max(most, file.last_seq), 0);
+}
+
+/** The keys of all stored events of a session, with their seq numbers. */
+export interface StoredKeys {
+  readonly keys: ReadonlyMap<string, number>;
+  /** The count of complete lines, which is the seq of the newest event. */
+  readonly lastSeq: number;
+}
+
+// Text in an event can not hold these bytes, because its quotes are escaped.
+const UID_FIELD = Buffer.from('"source_uid":"');
+const QUOTE = 0x22;
+
+/**
+ * One pass over the events file of a session of another agent. It takes the key of each line and parses no text. An
+ * absent file has no key. A session with more lines than `max` gives `over`: a part of the keys would let a row be
+ * stored two times. `max` is at most 1,000,000.
+ */
+export function storedSourceKeys(p: ProjectRef, paths: SessionPaths, max: number = MAX_KNOWN_UIDS): Result<StoredKeys | 'over'> {
+  const limit = Math.min(max, MAX_KNOWN_UIDS);
+  const keys = new Map<string, number>();
+  let lastSeq = 0;
+  let over = false;
+  const scanned = scanLines(p, paths.events, line => {
+    lastSeq += 1;
+    over = lastSeq > limit;
+    if (over) return ok(false);
+    const found = line.indexOf(UID_FIELD);
+    const from = found + UID_FIELD.length;
+    const end = found < 0 ? -1 : line.indexOf(QUOTE, from);
+    const uid = end < 0 ? '' : line.toString('latin1', from, end);
+    if (!isSourceUid(uid)) return err('IO_ERROR');
+    keys.set(uid, lastSeq);
+    return ok(true);
+  });
+  if (!scanned.ok && scanned.error.code !== 'NOT_FOUND') return scanned;
+  return ok(over ? 'over' : { keys, lastSeq });
 }
 
 /**

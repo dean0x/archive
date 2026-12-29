@@ -8,7 +8,7 @@ export {
 } from './names.js';
 export type { AddedAgent, AgentKey } from './names.js';
 export {
-  isRowTypeName, isStoredNativeId, parseAgentId, parseAnchorSiblingName, parseCheckout, parseCitation, parseCommitSha,
+  isRowTypeName, isSourceUid, isStoredNativeId, parseAgentId, parseAnchorSiblingName, parseCheckout, parseCitation, parseCommitSha,
   parseFeedbackId, parseIndexName, parseProjectId, parseQueueName, parseSessionId, parseStagingName, parseSubagentFileName,
 } from './ids.js';
 export type { AgentId, Checkout, Citation, ProjectId, SessionId } from './ids.js';
