@@ -1,0 +1,219 @@
+import { rmSync } from 'node:fs';
+import type { ProjectRef } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { SESSION } from '../../../tests/helpers/capture-batch.js';
+import { captureSession, eventsFileText, storedEvents, storedFile } from '../../../tests/helpers/session-capture.js';
+import {
+  appendSourceFile, assistantEntry, jsonl, resultEntry, sourceFolder, toolUse, userEntry, writeSourceFile,
+} from '../../../tests/helpers/transcript.js';
+import { checkActiveProject } from '../src/project.js';
+import { MAX_TASKS, createLateOutput } from '../src/redact/late-output.js';
+import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
+import { repairAtStart } from '../src/store/repair.js';
+
+const CONTENT = ['opaque-', 'marker-', '78'].join('');
+const started = (id: string) =>
+  `Command running in background with ID: ${id}. Output is being written to: /tmp/claude-1/x/tasks/${id}.output. You will be notified.`;
+const HIT = 'b1hit0001';
+const CLEAN = 'b2cleaned';
+
+describe('the judgement of a call for the output of a background command', () => {
+  function known() {
+    const late = createLateOutput({});
+    late.learn(started(HIT), undefined, true);
+    late.learn(started(CLEAN), undefined, false);
+    return late;
+  }
+  const judge = (name: string, input: unknown) => known().isDropped(name, JSON.stringify(input));
+
+  it.each([
+    ['BashOutput', { bash_id: HIT }], ['TaskOutput', { task_id: HIT, block: true }],
+    ['Read', { file_path: `/tmp/claude-1/x/tasks/${HIT}.output` }], ['Bash', { command: `cd /tmp/x && tail -n 5 ${HIT}.output` }],
+    ['Bash', { command: `D=/tmp/x; cat "$D/${HIT}.output"` }], ['Grep', { pattern: 'a', path: `/tmp/claude-1/x/tasks/${HIT}.output` }],
+    ['mcp__files__open', { uri: `file:///tmp/claude-1/x/tasks/${HIT}.output` }],
+  ])('drops %s %j of a command that is a hit', (name, input) => {
+    expect(judge(name, input)).toBe(true);
+  });
+
+  it.each([
+    ['BashOutput', { bash_id: 'b3unknown' }], ['BashOutput', {}], ['TaskOutput', { task_id: 7 }],
+    ['Read', { file_path: '/tmp/claude-1/x/tasks/b3unknown.output' }], ['Bash', { command: 'cat /tmp/claude-1/x/tasks/./b3unknown.output' }],
+    ['Bash', { command: 'cat /tmp/claude-1/x/tasks/*.output' }], ['Bash', { command: 'cat /tmp/claude-1/x/tasks/b3*' }],
+    ['Bash', { command: 'cd /tmp/x && cat b3unknown.output' }], ['Bash', { command: 'for i in a b; do cat /x/tasks/$i.output; done' }],
+    ['Bash', { command: `cat /x/tasks/${CLEAN}.output /x/tasks/b3unknown.output` }],
+    ['Bash', { command: 'cd /tmp/claude-1/x/tasks && cat *.output' }], ['Bash', { command: 'cat "/tmp/claude-1/x/tasks"/b3*' }],
+    ['Bash', { command: 'grep -r KEY /tmp/claude-1/x/tasks/' }], ['Grep', { pattern: 'a', path: '/tmp/claude/x/tasks', glob: '*.output' }],
+    ['Bash', { command: 'cat \\\nb3unknown.output' }],
+  ])('drops %s %j, because the command is not known', (name, input) => {
+    expect(judge(name, input)).toBe(true);
+  });
+
+  it.each([
+    ['BashOutput', { bash_id: CLEAN }], ['TaskOutput', { task_id: CLEAN, block: true }],
+    ['Read', { file_path: `/tmp/claude-1/x/tasks/${CLEAN}.output` }], ['Bash', { command: `tail -n 5 /tmp/claude-1/x/tasks/${CLEAN}.output` }],
+    ['Bash', { command: 'npm test' }], ['Bash', { command: 'ls src/tasks/*.ts && cat build.output terraform.output' }],
+    ['Bash', { command: 'cat results01.output; ls .claude/tasks/*.md; cat /work/claude-app/src/tasks/*.ts' }],
+    ['Read', { file_path: '/work/src/tasks/build.output' }], ['TaskStop', { task_id: 'b3unknown' }], ['Read', { file_path: '/work/src/tasks/list.ts' }], ['Agent', { prompt: 'Read tasks/plan.md' }],
+  ])('keeps %s %j', (name, input) => {
+    expect(judge(name, input)).toBe(false);
+  });
+
+  it('drops a call that has no text to judge', () => {
+    expect(known().isDropped('Bash', undefined)).toBe(true);
+  });
+
+  it.each([
+    ['Command was moved to the background (ID: b4task001) so that a message can reach you.', undefined],
+    ['Command did not complete within its 120s timeout and was moved to the background (ID: b4task001). Output', undefined],
+    ['Monitor started (task b4task001, expires in 15m unless the source ends first).', undefined],
+    ['Async agent launched successfully. (Internal metadata.)\nagentId: b4task001 (internal ID)', undefined],
+    ['first lines of the output', 'b4task001'],
+    ['first lines\n\nCommand did not complete within its 120s timeout and was moved to the background (ID: b4task001). Output', undefined],
+    ['first lines\nCommand was moved to the background (ID: b4task001).\nSession cwd remains /work; more text', undefined],
+  ])('learns the task of the result %j', (text, id) => {
+    for (const hit of [true, false]) {
+      const late = createLateOutput({});
+      late.learn(text, id, hit);
+      expect(late.snapshot()).toEqual({ 'task:b4task001': hit });
+    }
+  });
+
+  it.each([true, false])('does not take an id that stands inside a text, where the hit is %s', hit => {
+    const late = createLateOutput({});
+    late.learn(`notes\n${started('b4task001')}\nmore notes`, undefined, hit);
+    expect(late.snapshot()).toEqual({});
+    expect(late.isDropped('BashOutput', '{"bash_id":"b4task001"}')).toBe(true);
+  });
+
+  it('keeps a hit when a later clean result has the same id', () => {
+    const late = known();
+    late.learn(started(HIT), HIT, false);
+    expect(late.isDropped('BashOutput', JSON.stringify({ bash_id: HIT }))).toBe(true);
+  });
+
+  it('keeps the hits and the newest other tasks at the bound, and drops the output of a task that it forgot', () => {
+    const late = createLateOutput({});
+    late.learn(started(HIT), undefined, true);
+    for (let n = 0; n < MAX_TASKS; n += 1) late.learn('', `b5n${n}`, false);
+    const stored = late.snapshot();
+    expect(Object.keys(stored)).toHaveLength(MAX_TASKS);
+    const next = createLateOutput(stored);
+    const dropped = (id: string) => next.isDropped('BashOutput', JSON.stringify({ bash_id: id }));
+    expect([dropped(HIT), dropped('b5n0'), dropped(`b5n${MAX_TASKS - 1}`)]).toEqual([true, true, false]);
+  });
+});
+
+describe('a capture of a session with background commands', () => {
+  let p: ProjectRef;
+  let folder: string;
+  beforeEach(() => {
+    p = unwrap(checkActiveProject(initializedRoot()));
+    unwrap(repairAtStart(p));
+    folder = sourceFolder();
+  });
+  afterEach(() => {
+    rmSync(p.root, { recursive: true });
+    rmSync(folder, { recursive: true });
+  });
+
+  const call = (n: number, id: string, name: string, input: object) => assistantEntry(n, [toolUse(id, name, input)], {}, p.root);
+  const notice = (n: number, id: string, body: string) => userEntry(
+    n, `<task-notification>\n<task-id>${id}</task-id>\n${body}\n</task-notification>`, { origin: { kind: 'task-notification' } }, p.root,
+  );
+  const capture = (path: string) => captureSession(p, SESSION, { sources: [{ key: 'main', path }] });
+  const texts = () => storedEvents(p, SESSION).filter(event => event.kind !== 'tool_use').map(event => event.text);
+
+  it('drops the later output of a command that reads a listed file, and keeps the output of another one', async () => {
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      call(1, 'tu_a', 'Bash', { command: 'cat .env', run_in_background: true }), resultEntry(2, 'tu_a', started(HIT), p.root),
+      call(3, 'tu_b', 'Bash', { command: 'npm test', run_in_background: true }), resultEntry(4, 'tu_b', started(CLEAN), p.root),
+      call(5, 'tu_c', 'BashOutput', { bash_id: HIT }), resultEntry(6, 'tu_c', CONTENT, p.root),
+      call(7, 'tu_d', 'BashOutput', { bash_id: CLEAN }), resultEntry(8, 'tu_d', 'all tests pass', p.root),
+    ]));
+    await capture(path);
+    expect(texts()).toEqual([LISTED_FILE_DROP, started(CLEAN), LISTED_FILE_DROP, 'all tests pass']);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('drops the later output in a later capture', async () => {
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      call(1, 'tu_a', 'Bash', { command: 'cat .env' }), resultEntry(2, 'tu_a', started(HIT), p.root),
+      call(3, 'tu_b', 'Bash', { command: 'npm test' }), resultEntry(4, 'tu_b', started(CLEAN), p.root),
+    ]));
+    await capture(path);
+    expect(storedFile(p, SESSION)?.open_tool_pairs).toEqual({ [`task:${HIT}`]: true, [`task:${CLEAN}`]: false });
+    appendSourceFile(path, jsonl([
+      call(5, 'tu_c', 'TaskOutput', { task_id: HIT }), resultEntry(6, 'tu_c', CONTENT, p.root),
+      call(7, 'tu_d', 'Read', { file_path: `/tmp/claude-1/x/tasks/${CLEAN}.output` }), resultEntry(8, 'tu_d', 'all tests pass', p.root),
+    ]));
+    await capture(path);
+    expect(texts().slice(2)).toEqual([LISTED_FILE_DROP, 'all tests pass']);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('rebuilds the tasks when the source file starts over', async () => {
+    const calls = [
+      call(1, 'tu_a', 'Bash', { command: 'cat .env' }), resultEntry(2, 'tu_a', started(HIT), p.root),
+      call(3, 'tu_b', 'Bash', { command: 'npm test' }), resultEntry(4, 'tu_b', started(CLEAN), p.root),
+    ];
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl(calls));
+    await capture(path);
+    writeSourceFile(folder, 'a.jsonl', jsonl([
+      userEntry(9, 'new head', {}, p.root), ...calls,
+      call(5, 'tu_c', 'BashOutput', { bash_id: HIT }), resultEntry(6, 'tu_c', CONTENT, p.root),
+      call(7, 'tu_d', 'BashOutput', { bash_id: CLEAN }), resultEntry(8, 'tu_d', 'all tests pass', p.root),
+    ]));
+    await capture(path);
+    expect(texts()).toEqual([LISTED_FILE_DROP, started(CLEAN), 'new head', LISTED_FILE_DROP, 'all tests pass']);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+
+  it('drops a notice of a hit that waited in the queue', async () => {
+    const prompt = `<task-notification><task-id>${HIT}</task-id><event>${CONTENT}</event></task-notification>`;
+    const queued = { ...userEntry(3, '', {}, p.root), type: 'attachment', attachment: { type: 'queued_command', prompt } };
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      call(1, 'tu_a', 'Monitor', { command: 'tail -f .env' }), resultEntry(2, 'tu_a', `Monitor started (task ${HIT}, x)`, p.root), queued,
+    ]));
+    await capture(path);
+    expect(texts()).toEqual([LISTED_FILE_DROP, LISTED_FILE_DROP]);
+  });
+
+  it('follows a command that reads the output of a hit in the background', async () => {
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      call(1, 'tu_a', 'Bash', { command: 'cat .env' }), resultEntry(2, 'tu_a', started(HIT), p.root),
+      call(3, 'tu_b', 'Bash', { command: `tail -f ${HIT}.output` }), resultEntry(4, 'tu_b', started('b6second1'), p.root),
+      call(5, 'tu_c', 'BashOutput', { bash_id: 'b6second1' }), resultEntry(6, 'tu_c', CONTENT, p.root),
+    ]));
+    await capture(path);
+    expect(texts()).toEqual([LISTED_FILE_DROP, LISTED_FILE_DROP, LISTED_FILE_DROP]);
+  });
+
+  it('uses the task id of the entry when the text starts with output', async () => {
+    const moved = { ...resultEntry(2, 'tu_a', 'first lines', p.root), toolUseResult: { backgroundTaskId: CLEAN } };
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      call(1, 'tu_a', 'Bash', { command: 'npm test' }), moved,
+      call(3, 'tu_b', 'BashOutput', { bash_id: CLEAN }), resultEntry(4, 'tu_b', 'all tests pass', p.root),
+    ]));
+    await capture(path);
+    expect(texts()).toEqual(['first lines', 'all tests pass']);
+  });
+
+  it('drops a notice with lines of a monitor that reads a listed file, and keeps the other notices', async () => {
+    const monitor = (id: string) => `Monitor started (task ${id}, expires in 15m).`;
+    const path = writeSourceFile(folder, 'a.jsonl', jsonl([
+      call(1, 'tu_a', 'Monitor', { command: 'tail -f .env' }), resultEntry(2, 'tu_a', monitor(HIT), p.root),
+      call(3, 'tu_b', 'Monitor', { command: 'tail -f build.log' }), resultEntry(4, 'tu_b', monitor(CLEAN), p.root),
+      notice(5, HIT, `<event>${CONTENT}</event>`), notice(6, CLEAN, '<event>build done</event>'),
+      notice(7, 'b7unknown', `<event>${CONTENT}</event>`), notice(8, 'b7unknown', '<status>completed</status>'),
+      userEntry(9, 'What is <task-notification><task-id>b7unknown</task-id><event>?', {}, p.root),
+    ]));
+    await capture(path);
+    const [, , ...rest] = texts();
+    expect(rest).toEqual([
+      LISTED_FILE_DROP, expect.stringContaining('build done'), LISTED_FILE_DROP, expect.stringContaining('completed'),
+      expect.stringContaining('What is'),
+    ]);
+    expect(eventsFileText(p, SESSION)).not.toContain(CONTENT);
+  });
+});

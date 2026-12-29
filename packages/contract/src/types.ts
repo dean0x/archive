@@ -114,7 +114,8 @@ export interface SourceFileOffset {
   readonly head_fingerprint: string;
   readonly tail_fingerprint: string;
   readonly last_seq: number;
-  // Each entry names a tool use with no result yet. A true entry needs rule 7 on its result.
+  // Each entry names a tool use with no result yet, or, after `task:`, a background task. A true entry needs rule 7 on
+  // its result or on its later output.
   readonly open_tool_pairs: Readonly<Record<string, boolean>>;
 }
 

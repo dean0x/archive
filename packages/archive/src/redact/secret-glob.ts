@@ -7,6 +7,20 @@
  * last path component, in lower case. A component with no literal character, such as `*` or `????`, names no file.
  */
 
+/** The path in lower case with `/` separators, without empty and `.` parts, and with each `..` applied. */
+export function normalPath(path: string): string {
+  const parts: string[] = [];
+  for (const part of path.trim().replaceAll('\\', '/').toLowerCase().split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..' && parts.length > 0 && parts.at(-1) !== '..') parts.pop();
+    else parts.push(part);
+  }
+  return parts.join('/');
+}
+
+/** The JSON form of a text with a space for each line break, tab and backslash. So a word does not start with their letter. */
+export const withoutJsonEscapes = (json: string): string => json.replaceAll(/\\[nrt\\]/gu, ' ');
+
 export interface ListedNames {
   /** Names that stand alone, such as `.npmrc`. */
   readonly exact: readonly string[];
@@ -223,7 +237,9 @@ export function createGlobTest(listed: ListedNames, isListed: ListedPathTest): (
   }
 
   function variantNamesFile(variant: string): boolean {
-    const components = variant.toLowerCase().split('/');
+    // A glob with a `/` at its end names folders. Many patterns of `sed` have this form too.
+    if (variant.endsWith('/')) return false;
+    const components = normalPath(variant).split('/');
     const name = components.at(-1) ?? '';
     if (name === '') return false;
     if (namesDockerConfig(components)) return true;

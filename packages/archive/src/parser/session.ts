@@ -3,6 +3,8 @@ import { NAMES, err, ok, parseJson, parseSessionId, parseSubagentFileName } from
 import type {
   ArchiveEvent, EventKind, ProjectRef, Result, SessionHeader, SessionId, SourceFileOffset, SourceOffsets,
 } from '@internal/contract';
+import { createLateOutput, isTaskKey } from '../redact/late-output.js';
+import type { LateOutput } from '../redact/late-output.js';
 import { RULESET_ID, RULESET_VERSION } from '../redact/rules.js';
 import { REDACTION_DROP } from '../redact/runner.js';
 import type { RedactedText, RedactionRunner } from '../redact/runner.js';
@@ -113,6 +115,7 @@ interface FileContext {
   readonly agent: ArchiveEvent['agent'];
   readonly now: string;
   readonly open: OpenPairs;
+  late: LateOutput;
   readonly names: Map<string, string>;
 }
 
@@ -153,15 +156,20 @@ function takeMeta(acc: Collected, time: string | undefined, meta: EntryMeta): vo
 }
 
 /** Rule 7 sees every block, also the ones that an earlier capture stored. Only a new block gives a draft. */
-function blockDraft(ctx: FileContext, block: MappedBlock, uid: string, ts: string): Draft {
-  const { agent, open, names } = ctx;
+function blockDraft(ctx: FileContext, block: MappedBlock, uid: string, ts: string, cwd: string | undefined): Draft {
+  const { agent, open, late, names } = ctx;
   const base = { ts, agent, sourceUid: uid };
   switch (block.type) {
-    case 'text':
-      return { ...base, kind: block.kind, tool: null, toolUseId: null, text: block.text, fixed: false };
+    case 'text': {
+      const dropped = block.kind === 'system' && late.isDroppedNotice(block.text);
+      return {
+        ...base, kind: block.kind, tool: null, toolUseId: null, text: dropped ? LISTED_FILE_DROP : block.text, fixed: dropped,
+      };
+    }
     case 'tool_use': {
-      const verdict = judgeToolUse(block.name, block.input);
-      open.set(block.id, verdict.hit || open.get(block.id) === true);
+      const verdict = judgeToolUse(block.name, block.input, cwd);
+      const hit = verdict.hit || late.isDropped(block.name, compactJson(block.input));
+      open.set(block.id, hit || open.get(block.id) === true);
       names.set(block.id, block.name);
       const json = compactJson(verdict.input);
       return {
@@ -170,7 +178,9 @@ function blockDraft(ctx: FileContext, block: MappedBlock, uid: string, ts: strin
       };
     }
     case 'tool_result': {
-      const dropped = open.get(block.id) === true;
+      const verdict = open.get(block.id);
+      const dropped = verdict === true;
+      if (verdict !== undefined) late.learn(block.text, block.taskId, dropped);
       open.delete(block.id);
       return {
         ...base, kind: 'tool_result', tool: names.get(block.id) ?? null, toolUseId: block.id,
@@ -244,7 +254,7 @@ function visitLine(ctx: FileContext, line: SourceLine): Result<boolean> {
     const stored = acc.seen.has(uid);
     // No judged call has this id, so only the pattern rules protect the text of this result.
     if (!stored && block.type === 'tool_result' && !ctx.open.has(block.id)) acc.unknown += 1;
-    const draft = blockDraft(ctx, block, uid, entry.timestamp ?? ctx.now);
+    const draft = blockDraft(ctx, block, uid, entry.timestamp ?? ctx.now, entry.meta.cwd);
     if (!stored) {
       acc.seen.add(uid);
       acc.drafts.push(draft);
@@ -269,7 +279,8 @@ function collectFile(
   if (!agent.ok) return agent;
   const previous = acc.files[source.key];
   const ctx: FileContext = {
-    acc, consentAt, onCommandSplit: request.replay?.onCommandSplit, agent: agent.value, now, open: new Map(), names: new Map(),
+    acc, consentAt, onCommandSplit: request.replay?.onCommandSplit, agent: agent.value, now, open: new Map(),
+    late: createLateOutput({}), names: new Map(),
   };
   // A new session cannot save offsets until its first event. Pass skipped lines up to the file size at open.
   // visitLine still bounds the bytes and event count of the batch.
@@ -286,7 +297,9 @@ function collectFile(
       if (!known.ok) return known;
       for (const uid of known.value) acc.seen.add(uid);
       // A source that started over rebuilds its pairs from its first line.
-      for (const [id, hit] of rescanned ? [] : restoreOpenPairs(previous?.open_tool_pairs ?? {})) ctx.open.set(id, hit);
+      const pairs = rescanned ? {} : previous?.open_tool_pairs ?? {};
+      for (const [id, hit] of restoreOpenPairs(pairs)) if (!isTaskKey(id)) ctx.open.set(id, hit);
+      ctx.late = createLateOutput(pairs);
       return ok(line => visitLine(ctx, line));
     },
   );
@@ -300,7 +313,9 @@ function collectFile(
   if (!pairs.ok) return pairs;
   const { offsets, complete } = outcome.value;
   const fingerprint = rescanning && !complete && offsets.offset < offsets.size ? offsets.head_fingerprint : null;
-  acc.files[source.key] = { ...offsets, fingerprint, last_seq: previous?.last_seq ?? 0, open_tool_pairs: pairs.value };
+  acc.files[source.key] = {
+    ...offsets, fingerprint, last_seq: previous?.last_seq ?? 0, open_tool_pairs: { ...pairs.value, ...ctx.late.snapshot() },
+  };
   acc.oversize += outcome.value.oversize;
   acc.done = acc.done && complete;
   return ok(undefined);
