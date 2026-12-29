@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - `archive redact --rerun` now finishes the other sessions when the `.src.json` file of one session cannot be read. It names that session, keeps its events for a later run and exits with code 1.
+- The rules that `archive redact --rerun` applies now also cover a tool result that Archive reads after the run.
 
 ## [0.2.5] - 2026-12-29
 
