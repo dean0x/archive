@@ -1,10 +1,11 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ErrorCode, FeedbackInput, SessionId } from '@internal/contract';
 import { describe, expect, it, vi } from 'vitest';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js';
+import { FULL_PACK_TOKEN_ESTIMATE as FULL } from '../src/core/daily-budget.js';
 import { INDEX_FILE } from '../src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
 import { parseItemId } from '../src/core/schema.js';
@@ -13,7 +14,8 @@ import { claimStore } from '../src/shell/claims.js';
 import { curatorNotice } from '../src/shell/call-history.js';
 import { closeStore, openStore } from '../src/shell/db.js';
 import { doctor } from '../src/shell/doctor.js';
-import { readCuratorCalls } from '../src/shell/errlog.js';
+import { runCommand } from '../src/shell/cli.js';
+import { logCuratorCall, readCuratorCalls } from '../src/shell/errlog.js';
 import { git } from '../src/shell/git.js';
 import { archive, noStages } from '../src/shell/ports.js';
 import { realTimers } from '../src/shell/spawn.js';
@@ -619,6 +621,276 @@ const failureOf = (rig: Rig): { readonly count: number; readonly key: string | n
   const { failureCount, failureKey, backoffUntilMs } = rig.snapshot().budgets;
   return { count: failureCount, key: failureKey, backoffUntilMs };
 };
+
+describe('daily curator allowance', () => {
+  const midnight = Math.ceil(T0 / DAY) * DAY;
+  function atEndOfDay(): Rig {
+    const rig = createRig();
+    rig.time.now = midnight - HOUR;
+    rig.seed(2, 3);
+    return rig;
+  }
+  function priorCall(rig: Rig, offset: number, inputTokens: number | null, outputTokens: number | null = 0): void {
+    good(logCuratorCall(rig.project.project, {
+      at: new Date(rig.time.now + offset).toISOString(), code: 'ok', inputTokens, outputTokens,
+    }, archive));
+  }
+  it('waits when the next pack exceeds the allowance and sends the same events next UTC day', async () => {
+    const rig = atEndOfDay();
+    priorCall(rig, -HOUR, 131_000, 9_000);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    expect(rig.requests).toHaveLength(0);
+    expect(failureOf(rig).count).toBe(0);
+    expect(countOf(rig, 'parked_batches')).toBe(0);
+    expect(rows(rig, 'SELECT state FROM slots')).toEqual([{ state: 'freed' }]);
+    rig.advance(HOUR);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(sentSessions(rig.requests[0]!)).toEqual([sessionId(1), sessionId(2)]);
+  });
+  it('keeps charges after a clock rollback across midnight but ignores a date far ahead', async () => {
+    const rig = atEndOfDay();
+    priorCall(rig, 2 * HOUR, 140_000);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    rig.advance(-2 * DAY);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+  });
+  it('keeps a missing charge if the clock jumps far ahead and back', async () => {
+    const rig = createRig();
+    rig.time.now = midnight - HOUR;
+    priorCall(rig, -3 * HOUR, 95_000);
+    rig.raw(db => db.prepare(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'used')`)
+      .run(rig.time.now - HOUR, 'usedslot'.padEnd(24, 'x')));
+    rig.advance(2 * DAY);
+    expect(await rig.go()).toMatchObject({ reason: 'few-events' });
+    rig.advance(-2 * DAY);
+    rig.seed(2, 3);
+    expect(await rig.go()).toMatchObject({ reason: 'daily-limit' });
+  });
+  it.each(['unknown usage', 'missing log line'])('charges a full pack for %s', async kind => {
+    const rig = atEndOfDay();
+    priorCall(rig, -3 * HOUR, 95_000);
+    if (kind === 'unknown usage') priorCall(rig, -HOUR, null, null);
+    rig.raw(db => db.prepare(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'used')`)
+      .run(rig.time.now - HOUR, 'usedslot'.padEnd(24, 'x')));
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    expect(rig.requests).toHaveLength(0);
+  });
+  it('holds the dispatch charge if a competing worker runs after a crash', async () => {
+    const rig = atEndOfDay();
+    priorCall(rig, -HOUR, 118_000);
+    const model = hang();
+    rig.script(model.behaviour);
+    const stop = stopper();
+    const first = rig.go({ onStop: stop.onStop });
+    expect(await rig.go()).toMatchObject({ reason: 'claim-held' });
+    stop.trigger();
+    await first;
+    rig.advance(31 * MINUTE);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    expect(rig.requests).toHaveLength(1);
+  });
+  it('does not clear a due review when its pack exceeds the remaining allowance', async () => {
+    const rig = atEndOfDay();
+    priorCall(rig, -HOUR, 140_000);
+    storeWrites(rig, { items: [put('review', 'lesson', 'Review this note.')], budget: { reviewDue: true } });
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    expect(rig.snapshot().budgets.reviewDue).toBe(true);
+  });
+  it('prints today’s counts, limits, and wait in status and doctor', async () => {
+    const rig = atEndOfDay();
+    priorCall(rig, -HOUR, 135_000, 5_000);
+    await rig.go();
+    const status = await runCommand(['status'], { cwd: rig.project.root }, { command: { now: () => rig.time.now } });
+    expect(status.stdout.join('\n')).toContain('UTC today: 1/10 calls, 140000/150000 tokens');
+    expect(status.stdout.join('\n')).toContain('The daily limit is reached. The curator goes on tomorrow (UTC).');
+    const report = doctor(rig.project.project, {
+      archive, stages: noStages, git, now: () => rig.time.now, busyMs: 500, env: () => ({}), version: () => ok('2.1.358'),
+    });
+    expect(report).toMatchObject({ ok: true, value: { dailyUsage: { calls: 1, tokens: 140_000, waiting: true } } });
+  });
+
+  const logPath = (rig: Rig, suffix = ''): string => join(rig.project.curationDir, `${NAMES.curatorCallLog}${suffix}`);
+  /** Set the time of the last change of a log on the clock of the rig. */
+  const changedAt = (rig: Rig, atMs: number, suffix = ''): void => utimesSync(logPath(rig, suffix), atMs / 1_000, atMs / 1_000);
+  function writeLog(rig: Rig, content: string, changedMs = rig.time.now, suffix = ''): void {
+    writeFileSync(logPath(rig, suffix), content, { mode: 0o600 });
+    changedAt(rig, changedMs, suffix);
+  }
+  const logLine = (atMs: number, extra: Record<string, unknown> = {}): string =>
+    `${JSON.stringify({ at: new Date(atMs).toISOString(), code: 'ok', inputTokens: 100, outputTokens: 0, ...extra })}\n`;
+  const doctorOf = (rig: Rig) => doctor(rig.project.project, {
+    archive, stages: noStages, git, now: () => rig.time.now, busyMs: 500, env: () => ({}), version: () => ok('2.1.358'),
+  });
+  const statusOf = async (rig: Rig): Promise<string> =>
+    (await runCommand(['status'], { cwd: rig.project.root }, { command: { now: () => rig.time.now } })).stdout.join('\n');
+  const usedSlot = (rig: Rig, atMs: number, name: string): void => {
+    rig.raw(db => db.prepare(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'used')`).run(atMs, name.padEnd(24, 'x')));
+  };
+  async function runsNextDay(rig: Rig): Promise<void> {
+    rig.advance(DAY);
+    rig.seed(2, 3, 'A later rule');
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+  }
+
+  it.each<[string, (rig: Rig) => void, { calls: number; tokens: number }]>([
+    ['a cut last line of an old day', rig => {
+      const old = rig.time.now - DAY;
+      writeLog(rig, logLine(old - HOUR) + logLine(old).slice(0, -20), old);
+    }, { calls: 0, tokens: 0 }],
+    ['a bad line of today', rig => writeLog(rig, '{broken\n'), { calls: 1, tokens: FULL }],
+    ['a bad line in the rotated file', rig => {
+      writeLog(rig, '{broken\n', rig.time.now, '.1');
+      writeLog(rig, logLine(rig.time.now - HOUR));
+    }, { calls: 2, tokens: FULL + 100 }],
+    ['a line with an unknown key', rig => writeLog(rig, logLine(rig.time.now - HOUR, { turns: 2 })), { calls: 1, tokens: FULL }],
+  ])('goes on after %s, today and the next day', async (_, damage, today) => {
+    const rig = atEndOfDay();
+    damage(rig);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: today, damagedLogLines: 1, dailyUsageFault: null } });
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    changedAt(rig, rig.time.now);
+    await runsNextDay(rig);
+  });
+
+  it('waits one day when the damaged lines of today can fill the allowance', async () => {
+    const rig = atEndOfDay();
+    writeLog(rig, '{one\n{two\n{three\n');
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    await runsNextDay(rig);
+  });
+
+  it.each<[string, (rig: Rig) => void]>([
+    ['a later line of an earlier day in the same file', rig => writeLog(rig, `{broken\n${logLine(rig.time.now - DAY)}`)],
+    ['a line of an earlier day in the newer file', rig => {
+      writeLog(rig, '{broken\n', rig.time.now, '.1');
+      writeLog(rig, logLine(rig.time.now - DAY));
+    }],
+    ['a file that was last changed yesterday', rig => writeLog(rig, '{broken\n', rig.time.now - DAY)],
+    ['a file with a time of change far ahead', rig => writeLog(rig, '{broken\n', rig.time.now + 30 * DAY)],
+  ])('does not count a damaged line for today with %s', (_, damage) => {
+    const rig = atEndOfDay();
+    damage(rig);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 0, tokens: 0 }, damagedLogLines: 1 } });
+  });
+
+  it('counts a damaged line and a used slot with no line as one lost call', () => {
+    const rig = atEndOfDay();
+    writeLog(rig, '{broken\n');
+    usedSlot(rig, rig.time.now - HOUR, 'first');
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 1, tokens: FULL } } });
+    usedSlot(rig, rig.time.now - 2 * HOUR, 'second');
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 2, tokens: 2 * FULL } } });
+  });
+
+  it.each(['', '.1'])('names the call log that it cannot trust (suffix "%s") and goes on without it', async suffix => {
+    const rig = atEndOfDay();
+    writeLog(rig, logLine(rig.time.now - HOUR), rig.time.now, suffix);
+    chmodSync(logPath(rig, suffix), 0o644);
+    const fault = `The curator makes no call, because it cannot read curation/calls.log${suffix} in the archive store. ` +
+      'Delete that file. The curator then starts a new one.';
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-usage-unavailable' });
+    expect(rig.requests).toHaveLength(0);
+    expect(failureOf(rig).count).toBe(0);
+    expect(await statusOf(rig)).toContain(fault);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: {
+      callLogCheck: 'UNTRUSTED_FILE', dailyUsage: null, dailyUsageFault: fault,
+    } });
+    rmSync(logPath(rig, suffix));
+    rig.advance(31 * MINUTE);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+  });
+
+  it('goes on after a damaged wait value, because the value is only a notice', async () => {
+    const rig = atEndOfDay();
+    rig.raw(db => db.exec(`INSERT INTO config (key, value) VALUES ('curator_daily_wait_ms', 'x')`));
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false }, dailyUsageFault: null } });
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+  });
+
+  it('shows the fault of the database in doctor when the log is not the cause', async () => {
+    const rig = atEndOfDay();
+    // More used slots than a reader accepts.
+    rig.raw(db => db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1001)
+      INSERT INTO slots (reserved_ms, token, state) SELECT ?, printf('many-used-slots-%04d', i), 'used' FROM n`).run(rig.time.now - HOUR));
+    const fault = 'The curator makes no call, because it cannot read today’s usage from curation/curation.db ' +
+      'in the archive store. Try again later. If this text stays, report it as a fault of the archive.';
+    expect(await statusOf(rig)).toContain(fault);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: null, dailyUsageFault: fault } });
+  });
+
+  it.each(['the wait', 'an unreadable count'])('keeps the weekly review due after %s', async kind => {
+    const rig = atEndOfDay();
+    storeWrites(rig, { items: [put('review', 'lesson', 'Review this note.')] });
+    expect(rig.snapshot().budgets).toMatchObject({ reviewDue: false, maintenanceMs: null });
+    if (kind === 'the wait') priorCall(rig, -HOUR, 140_000);
+    else {
+      writeLog(rig, logLine(rig.time.now - HOUR));
+      chmodSync(logPath(rig), 0o644);
+    }
+    expect(await rig.go()).toMatchObject({ status: 'idle' });
+    expect(rig.requests).toHaveLength(0);
+    expect(rig.snapshot().budgets.reviewDue).toBe(true);
+    if (kind !== 'the wait') rmSync(logPath(rig));
+    rig.advance(DAY);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.requests.map(request => request.batch.mode)).toEqual(['review']);
+    expect(rig.snapshot().budgets.reviewDue).toBe(false);
+  });
+
+  it('says that the 10 calls of the last 24 hours block, when the day itself has room', async () => {
+    const rig = createRig();
+    rig.time.now = midnight + HOUR;
+    for (let n = 0; n < 10; n += 1) usedSlot(rig, rig.time.now - 2 * HOUR - n * MINUTE, `slot${n}`);
+    const notice = 'The curator made 10 calls in the last 24 hours. It waits until the oldest of these calls is 24 hours old.';
+    expect(await statusOf(rig)).toContain(notice);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 0, waiting: true, notice } } });
+    rig.advance(22 * HOUR);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false, notice: null } } });
+  });
+
+  it('makes no 11th call of the day when the log holds 10', async () => {
+    const rig = atEndOfDay();
+    for (let n = 0; n < 10; n += 1) priorCall(rig, -HOUR - n * MINUTE, 100);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
+    expect(rig.requests).toHaveLength(0);
+  });
+
+  it('checks the 10 calls of 24 hours again at dispatch', async () => {
+    let armed = true;
+    const holder: { rig?: Rig } = {};
+    const rig = createRig({ archive: { readEvents: (p, id, options) => {
+      if (armed) {
+        armed = false;
+        // Ten calls of the day before arrive after the claim. Only the check of 24 hours can see them.
+        for (let n = 0; n < 10; n += 1) usedSlot(holder.rig!, holder.rig!.time.now - 2 * HOUR - n * MINUTE, `late${n}`);
+      }
+      return archive.readEvents(p, id, options);
+    } } });
+    holder.rig = rig;
+    rig.time.now = midnight + HOUR;
+    rig.seed(2, 3);
+    expect(await rig.go()).toMatchObject({ reason: 'CURATION_SLOT_LIMIT' });
+    expect(rig.requests).toHaveLength(0);
+  });
+
+  it.each([[3, 1], [6, 2]])('matches a line %s minutes after its slot as %s call(s)', (minutes, calls) => {
+    const rig = atEndOfDay();
+    usedSlot(rig, rig.time.now - HOUR, 'oldform');
+    priorCall(rig, -HOUR + minutes * MINUTE, 100);
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls } } });
+  });
+
+  it('clears the wait when a later pack of the same day is sent', async () => {
+    const rig = atEndOfDay();
+    rig.time.now = midnight - 3 * HOUR;
+    priorCall(rig, -HOUR, 140_000);
+    expect(await rig.go()).toMatchObject({ reason: 'daily-limit' });
+    rmSync(logPath(rig));
+    rig.advance(31 * MINUTE);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false, notice: null } } });
+  });
+});
 
 describe('TP-76 the claim rechecks the slot limits and unused slots are released', () => {
   it('refuses at the slot limit with no model call, no new slot and no claim left', async () => {
@@ -1506,7 +1778,7 @@ describe('a note that the commit step refuses', () => {
 
   /** A rig with two sessions and these items, and no maintenance or review due. */
   function rigWith(items: readonly ItemWrite[]): { readonly rig: Rig; readonly ids: readonly SessionId[] } {
-    const rig = createRig();
+    const rig = createRig({ recordUsage: false });
     const ids = rig.seed(2, 3);
     storeWrites(rig, { items, budget: RECENT });
     return { rig, ids };
@@ -1749,8 +2021,10 @@ describe('a note that the commit step refuses', () => {
 
   it('keeps the commit and logs a code when the second line cannot be written', async () => {
     const { rig, ids } = rigWith([]);
-    mkdirSync(join(rig.project.curationDir, NAMES.curatorCallLog));
-    rig.script(answer(() => [kept(ids), unsent(ids)]));
+    rig.script(answer(() => {
+      mkdirSync(join(rig.project.curationDir, NAMES.curatorCallLog));
+      return [kept(ids), unsent(ids)];
+    }));
 
     expect(await rig.go()).toMatchObject({ status: 'committed' });
 

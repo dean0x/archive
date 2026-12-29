@@ -41,7 +41,7 @@ If a reader closes the pipe early, as in `archive recall search --help | head`, 
 
 ## Doctor
 
-`archive doctor` reports `setup` as `ok` or the first setup error. It reports `curator` as the last curator call result. `lastAnswer` says why the curator refused the last answer, or how many notes it left out. It is `null` if there is nothing to say. `answerForm` is `structured` for Claude Code 2.1.354 or later and `text` for an older version. It is `null` if the version is not known. `doctor` also shows daily call counts and token totals. In a Git project, it tells you if the store is still in `.archive/`.
+`archive doctor` reports `setup` as `ok` or the first setup error. It reports `curator` as the last curator call result. `lastAnswer` says why the curator refused the last answer, or how many notes it left out. It is `null` if there is nothing to say. `answerForm` is `structured` for Claude Code 2.1.354 or later and `text` for an older version. It is `null` if the version is not known. `doctor` also shows daily call counts and token totals. Its `dailyUsage` field shows the current UTC day, the limits and any wait. If that field is `null` for a fault, `dailyUsageFault` names the file and says what to do. `damagedLogLines` counts the damaged lines of the curator call log. In a Git project, it tells you if the store is still in `.archive/`.
 
 The hook entries use absolute paths for Node and the archive CLI. If either path moves, capture stops. Run `archive doctor` in the project folder to see the problem. Run `archive init` again to replace the old hook entries.
 
@@ -58,6 +58,6 @@ Run these commands in the project folder, or in a subfolder of it. The project m
 
 ## Upgrade notes
 
-- Version 0.1.x sees a managed archive as not active. Use 0.2.0 or later.
+- Curation library 0.1.0 cannot find new Git stores under `.git/archive-store/`. See the [tested archive versions](api.md#curation-api) for curation 0.2.0.
 - Versions 0.1.x put the store of a Git project in `.archive/` in the project folder. A Git project uses a store in `.archive/` only if the store matches its Git anchor and no common store exists. If the project uses the common store, `init` and `doctor` report a valid older store in `.archive/`. Its sessions stay on disk.
 - `uninstall` restores Claude Code memory settings only if an earlier install saved them.

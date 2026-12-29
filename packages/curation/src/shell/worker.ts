@@ -5,7 +5,8 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
 import type { ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
-import { refusalsIn } from '../core/errors.js';
+import { estimateCallTokens } from '../core/daily-budget.js';
+import { curationErr, refusalsIn } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { Refusals } from '../core/refusal.js';
 import type { CuratorDelta } from '../core/schema.js';
@@ -33,7 +34,7 @@ import { DEFAULT_BUSY_MS, drainDeletions, failClosedChildren } from './purge.js'
 import type { PurgeDeps } from './purge.js';
 import { realTimers, runCurator } from './spawn.js';
 import type { CuratorRequest, CuratorRun, Timers } from './spawn.js';
-import { commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, syncFeedbackConsent, verifyGuard } from './store.js';
+import { commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, syncFeedbackConsent } from './store.js';
 import type {
   BudgetPatch, CommitPlan, CursorMoves, ItemWrite, SessionMove, StoreSnapshot, StoredItem, WriteGuard,
 } from './store.js';
@@ -344,18 +345,30 @@ function purgePending(run: Run): boolean {
   return snapshot.value.pendingPurge;
 }
 
+/** A review that made no call stays due. Its maintenance time is stored already, so it would wait a week more. */
+function keepReviewDue(held: Held): void {
+  const { run } = held;
+  const kept = commitPlan(run.store, { nowMs: run.deps.now(), guard: guardOf(held), budget: { reviewDue: true } }, run.deadline());
+  if (!kept.ok) logCode(run, kept.error.code);
+}
+
 async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
   const { run } = held;
   const { deps, control, store } = run;
-  const verified = verifyGuard(store, guardOf(held, { noPendingPurge: true, storeRevision: job.revision }), run.deadline());
-  if (!verified.ok) return recordRunFailure(held, snapshot, verified.error.code, undefined);
-  const marked = markSlotUsed(store, { ...held.handle, isCurrent: run.isCurrent }, run.deadline());
-  if (!marked.ok) return recordRunFailure(held, snapshot, marked.error.code, undefined);
-  held.used = true;
-  if (!run.isCurrent()) return outcome('stale', 'NOT_ACTIVE');
   const child = deps.curator({
     p: run.p, batch: job.batch,
-    checkLaunch: () => run.isCurrent() ? ok(undefined) : err('NOT_ACTIVE'),
+    checkLaunch: form => {
+      const nowMs = deps.now();
+      const marked = markSlotUsed(store, { ...held.handle, isCurrent: run.isCurrent }, run.deadline(), {
+        nowMs, estimate: estimateCallTokens(job.batch.stdin.length, form), storeRevision: job.revision,
+        ...(run.consentId === undefined ? {} : { consentId: run.consentId }),
+      });
+      if (!marked.ok) return marked;
+      if (marked.value.waiting === true) return curationErr('CURATION_DAILY_LIMIT');
+      if (!marked.value.used) return curationErr('CURATION_STALE');
+      held.used = true;
+      return run.isCurrent() ? ok(new Date(nowMs).toISOString()) : err('NOT_ACTIVE');
+    },
     canRecord: run.isCurrent,
   });
   control.track(child);
@@ -375,7 +388,14 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
     }
     return ended === 'watchdog' ? outcome('watchdog', 'watchdog') : outcome('stale', 'stopped');
   }
-  if (!reply.ok) return recordRunFailure(held, snapshot, reply.error.code, job);
+  if (!reply.ok) {
+    const { code } = reply.error;
+    if (code !== 'CURATION_DAILY_LIMIT' && code !== 'CURATION_DAILY_UNAVAILABLE') {
+      return recordRunFailure(held, snapshot, code, job);
+    }
+    if (job.mode === 'review') keepReviewDue(held);
+    return idle(code === 'CURATION_DAILY_LIMIT' ? 'daily-limit' : 'daily-usage-unavailable');
+  }
   return commitReply(held, snapshot, job, reply.value);
 }
 

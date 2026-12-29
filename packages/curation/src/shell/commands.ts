@@ -10,6 +10,7 @@ import type {
 } from '../core/report.js';
 import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
+import { dailyUsageFault, readDailyUsage } from './daily-budget.js';
 import { withTx } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import { refreshIndexFile } from './index-file.js';
@@ -90,7 +91,7 @@ const parseNoArgs = (input: unknown): ShellResult<NoArgs> => {
   return args.ok ? ok(Object.freeze({})) : args;
 };
 
-function readStatus(store: Store, deadline: StoreDeadline): ShellResult<StatusReport> {
+function readStatus(store: Store, deadline: StoreDeadline, nowMs: number): ShellResult<StatusReport> {
   return withTx(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
@@ -108,11 +109,12 @@ function readStatus(store: Store, deadline: StoreDeadline): ShellResult<StatusRe
     if (!budgets.ok) return budgets;
     const changedItems = readReviewChanges(tx, budgets.value.lastReviewMs);
     if (!changedItems.ok) return changedItems;
-    return ok(buildStatus({
+    const daily = readDailyUsage(store, tx, nowMs);
+    return ok(Object.freeze({ ...buildStatus({
       identity: identity.value, counts: counts.value, pending: pending.value, goneSources: goneSources.value,
       notices: notices.value, parked: parked.value,
       review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue, changedItems: changedItems.value },
-    }));
+    }), ...(daily.ok ? { dailyUsage: daily.value } : { dailyUsage: null, dailyUsageFault: dailyUsageFault(store) }) }));
   });
 }
 
@@ -126,7 +128,7 @@ export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.fre
   parse: parseNoArgs,
   run: (p: ProjectRef, _args: NoArgs, options?: CommandOptions): ShellResult<StatusReport> => {
     const deps = depsOf(options);
-    const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline), 'read');
+    const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline, deps.now()), 'read');
     return !report.ok && report.error.code === 'NOT_FOUND' ? ok(notInstalled) : report;
   },
 });

@@ -1,7 +1,7 @@
 ---
 type: contract
 title: "Archive contract: what the archive gives to curation"
-contract_version: 31
+contract_version: 33
 status: ACTIVE (plan approved; PR 1 in review)
 owner: archive module
 readers: curation module
@@ -63,7 +63,7 @@ Design rule: everything is scoped to a project folder; nothing is global by defa
 - `init` writes the record. Nothing rewrites `project_id` after that. Curation uses the same project key.
 - The optional field `managed` must be `true` if present. If absent, the store is stand-alone.
 - Only a managed record can contain `consent_file`. It holds an absolute path with no control characters and at most 4,096 UTF-16 code units. A managed record is valid without it. The reader refuses unknown fields.
-- A broken, incomplete, empty or unreadable record stops the hooks and workers. Version 0.1.x sees a managed archive as not active. Use 0.2.0 or later.
+- A broken, incomplete, empty or unreadable record stops the hooks and workers. If a record matches the Git anchor but uses an unsupported form, the active-project check returns `UNSUPPORTED_PROJECT_RECORD` with the observed `schema`. It does not accept the record or infer an archive version.
 - `remote` is information only: the origin URL with no userinfo, no query and no fragment, then redacted (7.2).
 - **Trust anchor (git projects).** `init` also writes the `project_id` to `<git common dir>/archive-anchor`, mode 0600. A clone or a pull cannot write this file. A git project is active only if the anchor equals `project.json`.
 - **Non-git projects.** No anchor is possible. `init` adopts an existing `.archive/` only if it holds this tool's own marker, a `project.json` that passes `guardPath` and parses as above, and every file in it passes `guardPath`; else it reports `UNTRUSTED_FILE` and stops, and it changes nothing. An empty `.archive/` and a `.archive/` of another tool have no marker, so both are refused. A second `init` is thus `already initialized`. A copied or extracted folder of the same user passes the guards: a known limit.
@@ -464,6 +464,9 @@ Design rule: no manual user step except sign-in.
 - `HOOK_MISSING` means an event has no owned hook. In managed mode, each event must have an owned hook that names the current CLI entry. The hook can use the node from `init`.
 - `HOOK_NODE_INVALID` or `HOOK_ENTRY_INVALID` means a required hook path is not usable. `CURATION_STORE_MISSING` means the curator store is absent in a Git project.
 - The curation report gives `curator`: the result code of the most recent recorded call, or `ok` if there is no call. `callLogCheck` gives the read result. If the read fails, `curator` is `ok` and `days` is empty. `days` gives UTC dates, call counts, known input and output token totals, and counts of calls with unknown tokens in each direction. `lastAnswer` says in fixed words why the answer of that call was refused, or how many notes it left out. Else it is `null`. `answerForm` is `structured` for Claude Code 2.1.354 or later, `text` for an older version, or `null` if the version is not known.
+- The curation report gives `dailyUsage`: `calls` and `tokens` of the current UTC day, `callLimit` (10), `tokenLimit` (150,000), `waiting` and `notice`. It is `null` if the store is absent or the usage is unknown. In the second case `dailyUsageFault` says which file gives no usage and what to do. `damagedLogLines` counts the damaged lines of the call log. `curation status` shows the same day, and the wait or the fault.
+- Daily limit: before each extract or review call, the worker adds an estimate of that call to the tokens of the UTC day. It makes no call if the sum is more than 150,000 or if the day has 10 calls. The batch or the review waits, and the wait is not a failure. A call with unknown tokens counts as a full pack. So does a used slot with no line in the log.
+- A damaged line in `calls.log` or `calls.log.1` does not refuse the log. It counts as one full pack for today only if it can be from today. It can not be from today if a later good line in the same file or in the newer file has an earlier UTC day, or if the file was last changed on another day. A damaged line and a used slot with no line can be the same call, so the larger of the two numbers counts. If a log file cannot be read or is not trusted, the worker makes no call.
 - Each curator process start can leave one JSON line in `curation/calls.log`. The line has `at` (UTC start time), `inputTokens`, `outputTokens` and `code`. It can also have `leftOut` (a note count) and `reasons` (at most 10). A reason holds a fixed check name and at most one fixed field name. The line never holds answer text.
 - If the save step leaves out a note, it adds a second line. That line has only `at`, `step` (`commit`), `code`, `leftOut` and `reasons`. It is not a call. Its `code` is `ok`, or why the step saved no note. In the second case, the report gives this code for the call.
 - Input tokens include uncached input, cache creation and cache reads. An absent cache count adds zero. A missing required count or an invalid count or total gives `null`.
@@ -601,7 +604,7 @@ The probe measured the same command form for `claude -p "/compact"`. The parser 
 
 ## 12. Error codes
 
-`NOT_A_PROJECT`, `ROOT_REFUSED`, `NOT_ACTIVE`, `UNTRUSTED_FILE`, `TRACKED_FILES`, `NOT_IGNORED`, `SETTINGS_UNTRUSTED`, `SETTINGS_UNPARSABLE`, `FTS5_MISSING`, `NO_ANCHOR`, `LOCK_BUSY`, `BAD_INPUT`, `LIMIT_TOO_LARGE`, `INPUT_TOO_LARGE`, `AMBIGUOUS_PREFIX`, `NOT_FOUND`, `IO_ERROR`, `CONCURRENT_CHANGE`, `INTERNAL`, `GIT_FAILED`.
+`NOT_A_PROJECT`, `ROOT_REFUSED`, `NOT_ACTIVE`, `UNTRUSTED_FILE`, `TRACKED_FILES`, `NOT_IGNORED`, `SETTINGS_UNTRUSTED`, `SETTINGS_UNPARSABLE`, `FTS5_MISSING`, `NO_ANCHOR`, `LOCK_BUSY`, `BAD_INPUT`, `UNSUPPORTED_PROJECT_RECORD`, `LIMIT_TOO_LARGE`, `INPUT_TOO_LARGE`, `AMBIGUOUS_PREFIX`, `NOT_FOUND`, `IO_ERROR`, `CONCURRENT_CHANGE`, `INTERNAL`, `GIT_FAILED`.
 The text of `GIT_FAILED` is: "Git is not installed, did not run or did not answer in time. Check that Git works in this folder, then try again."
 A new code needs a contract version.
 
@@ -632,6 +635,8 @@ The two-package layout in section 1 supersedes the publication scope in these ap
 - `curation-module.2026-12-13_2357.md`, line 522 (N-1): curation does not stay under `@internal/*`.
 
 ## Change log
+- v33 (2026-12-29): the curator has a daily limit of estimated tokens. The curation report adds `dailyUsage`, `dailyUsageFault` and `damagedLogLines`. A damaged line of the call log no longer blocks a call (9.3).
+- v32 (2026-12-28): the active-project check reports `UNSUPPORTED_PROJECT_RECORD` for a recognized project with an unsupported record form (2.2, 12).
 - v31 (2026-12-26): the curation report adds `lastAnswer` and `answerForm`. A call line can hold `leftOut` and `reasons`, and the save step can add a second line (9.3). `curation status` shows reasons (9.3). A note that belongs to a skipped note stays out too (9.10).
 - v30 (2026-12-26): a session start with no transcript file or folder also has the outcome `waiting` (9.1b).
 - v29 (2026-12-25): new item outcome `waiting` for a session start with no `cwd` yet, at most 24 hours (9.1b). `init` says what to do if it finds no `claude` (9.6).

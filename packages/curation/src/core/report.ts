@@ -1,4 +1,6 @@
 import type { ArchiveEvent, Result } from '@internal/contract';
+import { DAILY_USAGE_UNAVAILABLE } from './daily-budget.js';
+import type { DailyUsage } from './daily-budget.js';
 import type { ConflictReason } from './promote.js';
 import { ITEM_STATES } from './rules.js';
 import type { ItemState, RuleItem } from './rules.js';
@@ -60,6 +62,9 @@ export interface PendingForgets {
 
 export interface InstalledStatus {
   readonly installed: true;
+  readonly dailyUsage?: DailyUsage | null;
+  /** Why today’s usage is unknown. Present only when `dailyUsage` is null. */
+  readonly dailyUsageFault?: string;
   readonly enabled: boolean;
   readonly generation: number;
   readonly revision: number;
@@ -153,6 +158,12 @@ function isoOrNever(ms: number | null, never: string): string {
 export function formatStatus(report: StatusReport): string {
   if (!report.installed) return 'curation: not installed';
   const lines = [`curation: ${report.enabled ? 'enabled' : 'disabled'}, generation ${report.generation}, revision ${report.revision}`];
+  const daily = report.dailyUsage;
+  if (daily === null) lines.push(report.dailyUsageFault ?? DAILY_USAGE_UNAVAILABLE);
+  if (daily !== undefined && daily !== null) {
+    lines.push(`UTC today: ${daily.calls}/${daily.callLimit} calls, ${daily.tokens}/${daily.tokenLimit} tokens`);
+    if (daily.notice !== null) lines.push(daily.notice);
+  }
   lines.push(`items: ${report.items.total}`);
   for (const state of ITEM_STATES) {
     const counts = report.items.byState[state];

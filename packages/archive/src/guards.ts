@@ -2,7 +2,8 @@ import { isUtf8 } from 'node:buffer';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, join, normalize, sep } from 'node:path';
 import {
-  NAMES, err, ok, parseAnchorSiblingName, parseIndexName, parseJson, parseProject, parseProjectId, parseSessionId, parseStagingName,
+  ERROR_MESSAGES, NAMES, err, ok, parseAnchorSiblingName, parseIndexName, parseJson, parseProject,
+  parseProjectId, parseProjectRecordForm, parseSessionId, parseStagingName,
 } from '@internal/contract';
 import type { ProjectFile, ProjectId, ProjectRef, Result } from '@internal/contract';
 import { inspectPrivate, listPrivateDir, readPrivate, statPath } from './fsx.js';
@@ -109,14 +110,23 @@ export function checkWriterFiles(p: ProjectRef, stat?: PathStat): Result<void> {
  * Read the project id from a `project.json` at a path that the caller has checked: a private file of this user. The
  * file is the only marker of this tool's data folder, wherever that folder is now.
  */
-function readProjectRecordAt(path: string): Result<ProjectFile> {
+function readProjectRecordAt(path: string, anchor?: ProjectId): Result<ProjectFile> {
   const bytes = readPrivate(path, PROJECT_MAX_BYTES);
   if (!bytes.ok) return bytes.error.code === 'UNTRUSTED_FILE' ? bytes : err('NOT_ACTIVE');
   if (!isUtf8(bytes.value)) return err('NOT_ACTIVE');
   const json = parseJson(bytes.value.toString('utf8'));
   if (!json.ok) return err('NOT_ACTIVE');
   const parsed = parseProject(json.value);
-  return parsed.ok ? parsed : err('NOT_ACTIVE');
+  if (parsed.ok) return parsed;
+  if (anchor !== undefined) {
+    const form = parseProjectRecordForm(json.value);
+    if (form.ok && form.value.projectId === anchor) {
+      return { ok: false, error: {
+        code: 'UNSUPPORTED_PROJECT_RECORD', message: ERROR_MESSAGES.UNSUPPORTED_PROJECT_RECORD, schema: form.value.schema,
+      } };
+    }
+  }
+  return err('NOT_ACTIVE');
 }
 
 export function readProjectFile(path: string): Result<ProjectId> {
@@ -125,9 +135,9 @@ export function readProjectFile(path: string): Result<ProjectId> {
 }
 
 /** Read the project id from `project.json` after the path guard. */
-export function readProjectRecord(p: StoreInput): Result<ProjectFile> {
+export function readProjectRecord(p: StoreInput, anchor?: ProjectId): Result<ProjectFile> {
   const guard = guardPath(p, PROJECT_PATH, 'read');
-  return guard.ok ? readProjectRecordAt(storePath(p, PROJECT_PATH)) : guard;
+  return guard.ok ? readProjectRecordAt(storePath(p, PROJECT_PATH), anchor) : guard;
 }
 
 export function readProjectId(p: StoreInput): Result<ProjectId> {

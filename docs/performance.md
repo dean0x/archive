@@ -28,6 +28,10 @@ The numbers come from local runs on development machines. Pull request 3 ran on 
 
 **Large session.** The worker used at most 191 MB of memory. The longest hold of the lock was 47 ms.
 
+## Curator use
+
+Each project can make ten calls in a rolling 24 hours. The worker checks an estimate of the next call against 150,000 tokens per UTC day. A full pack currently gives an estimate of 60,146 tokens with a fixed JSON form. A smaller pack can fit when a full pack cannot. See [Curator costs](curation.md#what-the-calls-cost).
+
 ## Run the tests
 
 Run `npm ci` and `npm run build` first. Then name one file:

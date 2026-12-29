@@ -1462,6 +1462,16 @@ describe('model slots (TP-76)', () => {
     expect(rows(env, 'SELECT min(reserved_ms) AS first FROM slots')).toEqual([{ first: T0 + 31 * MIN }]);
   });
 
+  it('does not use a reservation if the dispatch time falls inside a closed window', () => {
+    const env = setup();
+    const first = good(withSlot(env, T0));
+    good(markSlotUsed(env.store, first, limit, { nowMs: T0, estimate: 1 }));
+    good(releaseClaim(env.store, first, limit));
+    const next = good(withSlot(env, T0 + SPAWN_WINDOW_MS, OWNER_B));
+    expect(markSlotUsed(env.store, next, limit, { nowMs: T0 + MIN, estimate: 1 }))
+      .toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
+  });
+
   it('frees an unused slot so that it no longer counts', () => {
     const env = setup();
     const grant = good(withSlot(env, T0));
@@ -1476,7 +1486,7 @@ describe('model slots (TP-76)', () => {
     const env = setup();
     const grant = good(withSlot(env, T0));
 
-    expect(good(markSlotUsed(env.store, grant, limit))).toEqual({ used: true });
+    expect(good(markSlotUsed(env.store, grant, limit, { nowMs: T0, estimate: 1 }))).toEqual({ used: true });
     expect(good(freeSlot(env.store, grant, limit))).toEqual({ freed: false });
     good(releaseClaim(env.store, grant, limit));
     expect(withSlot(env, T0 + MIN, OWNER_B)).toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
@@ -1487,7 +1497,7 @@ describe('model slots (TP-76)', () => {
     good(withSlot(env, T0));
 
     expect(freeSlot(env.store, { token: OWNER_B, generation: 1 }, limit)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
-    expect(markSlotUsed(env.store, { token: OWNER_B, generation: 1 }, limit)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+    expect(markSlotUsed(env.store, { token: OWNER_B, generation: 1 }, limit, { nowMs: T0, estimate: 1 })).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
     expect(rows(env, 'SELECT state FROM slots')).toEqual([{ state: 'reserved' }]);
   });
 
@@ -1562,7 +1572,7 @@ describe('claim bookkeeping and the revision fence (TP-71)', () => {
     const grant = good(claim(env, { reserveSlot: true }));
     const packedAt = good(readSnapshot(env.store, { deadline: limit })).identity.revision;
     for (const step of [1, 2, 3]) good(beat(env, grant.token, T0 + step * 30_000));
-    good(markSlotUsed(env.store, grant, limit));
+    good(markSlotUsed(env.store, grant, limit, { nowMs: T0, estimate: 1 }));
     good(advanceSpawnStamp(second(env), { nowMs: T0 + 5, generation: 1, expectedStampMs: 0, bypassWindow: false }, limit));
     const guard: WriteGuard = { generation: 1, claimToken: grant.token, storeRevision: packedAt, noPendingPurge: true };
 

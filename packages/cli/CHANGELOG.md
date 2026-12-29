@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-28
+
+### Added
+
+- The curator checks the next call's estimated tokens against a daily allowance of 150,000 tokens per project. If the pack does not fit, it waits for the next UTC day without loss of events. `curation status` and `doctor` report the limits and any wait. A damaged line in the call log does not stop the curator. `doctor` counts such lines.
+
+### Changed
+
+- A matching project with an unsupported form of `project.json` now gives the code `UNSUPPORTED_PROJECT_RECORD`, not `NOT_ACTIVE`. The commands that check the project print this code, for example `archive doctor`, `archive recall`, `archive mcp`, `archive notes` and `archive curation`. `archive notes` and `archive curation` also tell you to update the package.
+
 ## [0.2.2] - 2026-12-26
 
 ### Added

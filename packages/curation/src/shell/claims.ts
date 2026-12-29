@@ -3,6 +3,7 @@ import { err, ok } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { MAX_SLOTS_PER_DAY, MAX_SLOTS_PER_WINDOW, SLOT_DAY_MS, SPAWN_WINDOW_MS, within } from '../core/schedule.js';
+import { readDailyUsage, setDailyWait } from './daily-budget.js';
 import { withTx } from './db.js';
 import type { Row, Store, StoreDeadline, WriteTx } from './db.js';
 import { damaged, int } from './rows.js';
@@ -98,18 +99,25 @@ function isLive(claim: Row, generation: number, nowMs: number): boolean | undefi
   return claimIsLive({ generation: claimGeneration, heartbeatMs }, generation, nowMs);
 }
 
-function countSlots(tx: WriteTx, nowMs: number, windowMs: number): number | undefined {
-  const row = tx.get(`SELECT count(*) AS n FROM slots WHERE state != 'freed' AND abs(? - reserved_ms) < ?`, nowMs, windowMs);
-  return row === undefined ? undefined : int(row, 'n');
+function checkSlotWindows(tx: WriteTx, nowMs: number, ownReservation: number | null): ShellResult<void> {
+  const count = (window: number) => int(tx.get(`SELECT count(*) AS n FROM slots
+    WHERE state != 'freed' AND id IS NOT ? AND abs(? - reserved_ms) < ?`, ownReservation, nowMs, window) ?? {}, 'n');
+  const recent = count(SPAWN_WINDOW_MS);
+  const day = count(SLOT_DAY_MS);
+  if (recent === undefined || day === undefined) return damaged();
+  return recent >= MAX_SLOTS_PER_WINDOW || day >= MAX_SLOTS_PER_DAY ? curationErr('CURATION_SLOT_LIMIT') : ok(undefined);
 }
+
+// Keep recent dispatches even if the clock jumps ahead. A used slot can be the only record of a call.
+const RETAIN_USED_SLOTS = 100;
 
 /** Recheck both limits against the rows that this transaction holds, then reserve. */
 function reserveModelSlot(tx: WriteTx, token: string, nowMs: number): ShellResult<number> {
-  tx.run('DELETE FROM slots WHERE ? - reserved_ms >= ?', nowMs, SLOT_DAY_MS);
-  const recent = countSlots(tx, nowMs, SPAWN_WINDOW_MS);
-  const day = countSlots(tx, nowMs, SLOT_DAY_MS);
-  if (recent === undefined || day === undefined) return damaged();
-  if (recent >= MAX_SLOTS_PER_WINDOW || day >= MAX_SLOTS_PER_DAY) return curationErr('CURATION_SLOT_LIMIT');
+  tx.run(`DELETE FROM slots WHERE ? - reserved_ms >= ? AND (state != 'used' OR id < (
+    SELECT id FROM slots WHERE state = 'used' ORDER BY id DESC LIMIT 1 OFFSET ?
+  ))`, nowMs, SLOT_DAY_MS, RETAIN_USED_SLOTS - 1);
+  const windows = checkSlotWindows(tx, nowMs, null);
+  if (!windows.ok) return windows;
   const row = tx.get(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'reserved') RETURNING id`, nowMs, token);
   const id = row === undefined ? undefined : int(row, 'id');
   return id === undefined ? damaged() : ok(id);
@@ -181,13 +189,42 @@ export function freeSlot(
   }));
 }
 
-/** Mark the reserved slot as used, at the moment of the model dispatch. */
+export interface DispatchBudget {
+  readonly nowMs: number;
+  readonly estimate: number;
+  readonly storeRevision?: number;
+  readonly consentId?: string;
+}
+
+/** Check the allowance and charge the slot in one writer transaction. */
 export function markSlotUsed(
-  store: Store, handle: ClaimHandle, deadline: StoreDeadline,
-): ShellResult<{ readonly used: boolean }> {
-  return asOwner(store, handle, deadline, tx => ok({
-    used: tx.run(`UPDATE slots SET state = 'used' WHERE token = ? AND state = 'reserved'`, handle.token).changes > 0,
-  }));
+  store: Store, handle: ClaimHandle, deadline: StoreDeadline, { nowMs, estimate, storeRevision, consentId }: DispatchBudget,
+): ShellResult<{ readonly used: boolean; readonly waiting?: true }> {
+  if (!Number.isSafeInteger(estimate) || estimate <= 0) return err('BAD_INPUT');
+  const guard: WriteGuard = {
+    ...workerGuard(handle), claimToken: handle.token, noPendingPurge: true,
+    ...(storeRevision === undefined ? {} : { storeRevision }),
+    ...(consentId === undefined ? {} : { consentId }),
+  };
+  return guardedWrite(store, { deadline, guard, revision: 'keep' }, tx => {
+    const reservation = tx.get(`SELECT id FROM slots WHERE token = ? AND state = 'reserved'`, handle.token);
+    if (reservation === undefined) return ok({ used: false });
+    const id = int(reservation, 'id');
+    if (id === undefined) return damaged();
+    const windows = checkSlotWindows(tx, nowMs, id);
+    if (!windows.ok) return windows;
+    const usage = readDailyUsage(store, tx, nowMs);
+    if (!usage.ok) return curationErr('CURATION_DAILY_UNAVAILABLE');
+    const { calls, callLimit, tokens, tokenLimit } = usage.value;
+    if (calls >= callLimit || tokens + estimate > tokenLimit) {
+      setDailyWait(tx, nowMs, true);
+      return ok({ used: false, waiting: true as const });
+    }
+    const used = tx.run(`UPDATE slots SET state = 'used', reserved_ms = ? WHERE token = ? AND state = 'reserved'`,
+      nowMs, handle.token).changes === 1;
+    if (used) setDailyWait(tx, nowMs, false);
+    return ok({ used });
+  });
 }
 
 /** The narrow read of a hook that decides whether to spawn. It loads no item. */

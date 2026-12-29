@@ -83,29 +83,60 @@ function withCommit(call: CallLine, commit: CommitLine): CallLine {
   return { ...call, code, ...(leftOut > 0 ? { leftOut } : {}), ...(reasons.length > 0 ? { reasons } : {}) };
 }
 
-/** Read complete lines only. It gives the latest call, with its commit line. `visit` gets each call once. */
-export function scanCalls(p: ProjectRef, guard: FileGuard, visit?: (call: CallLine) => void): Result<CallLine | undefined> {
+/** The two files of the call log, the older one first. */
+const CALL_LOGS: readonly string[] = [`${NAMES.curatorCallLog}.1`, NAMES.curatorCallLog];
+
+/** What a reader learns about each line, in the order in which the lines were written. */
+export interface LineWatch {
+  /** The time of a good line: a call or a commit. */
+  readonly good?: (at: string) => void;
+  /** A damaged line, with the time of the last change of its file. */
+  readonly damaged?: (changedMs: number) => void;
+}
+
+/** The first file of the call log that cannot be read or is not trusted. */
+export function unreadableCallLog(p: ProjectRef, guard: FileGuard): string | undefined {
+  return CALL_LOGS.find(name => !readGuarded(p, name, ERROR_LOG_CAP, guard).ok);
+}
+
+/**
+ * Read both files of the log. It gives the latest call, with its commit line. `visit` gets each call once. A damaged
+ * line gives no call and never refuses the log.
+ */
+export function scanCalls(
+  p: ProjectRef, guard: FileGuard, visit?: (call: CallLine) => void, watch: LineWatch = {},
+): Result<CallLine | undefined> {
   let latest: CallLine | undefined;
   /** The call that a commit line belongs to: the last one before it, across both files. */
   let last: CallLine | undefined;
-  for (const name of [`${NAMES.curatorCallLog}.1`, NAMES.curatorCallLog]) {
+  for (const name of CALL_LOGS) {
     const read = readGuarded(p, name, ERROR_LOG_CAP, guard);
     if (!read.ok) return read;
     if (read.value === undefined) continue;
+    const changedMs = Number(read.value.stat.mtimeMs);
     const lines = read.value.bytes.toString('utf8').split('\n');
-    for (const line of lines.slice(0, -1)) {
-      if (line.length < MIN_LINE_CHARS || !line.includes('{') || !line.includes('}')) continue;
-      const parsed = parseJson(line);
-      if (!parsed.ok) continue;
-      const record = callLine(parsed.value);
+    // The part after the last newline is empty, or a line that was cut.
+    for (const [index, line] of lines.entries()) {
+      if (index === lines.length - 1) {
+        if (line !== '') watch.damaged?.(changedMs);
+        continue;
+      }
+      const parsed = line.length >= MIN_LINE_CHARS ? parseJson(line) : undefined;
+      const record = parsed?.ok ? callLine(parsed.value) : undefined;
       if (record !== undefined) {
+        watch.good?.(record.at);
         if (latest === undefined || latest.at <= record.at) latest = record;
         last = record;
         visit?.(record);
         continue;
       }
-      const commit = commitLine(parsed.value);
-      if (commit === undefined || last === undefined) continue;
+      const commit = parsed?.ok ? commitLine(parsed.value) : undefined;
+      if (commit === undefined) {
+        watch.damaged?.(changedMs);
+        continue;
+      }
+      watch.good?.(commit.at);
+      if (last === undefined) continue;
       const merged = withCommit(last, commit);
       if (latest === last) latest = merged;
       last = merged;

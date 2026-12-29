@@ -1,7 +1,7 @@
 export const ERROR_CODES = Object.freeze([
   'NOT_A_PROJECT', 'ROOT_REFUSED', 'NOT_ACTIVE', 'UNTRUSTED_FILE', 'TRACKED_FILES',
   'NOT_IGNORED', 'SETTINGS_UNTRUSTED', 'SETTINGS_UNPARSABLE', 'FTS5_MISSING', 'NO_ANCHOR',
-  'LOCK_BUSY', 'BAD_INPUT', 'LIMIT_TOO_LARGE', 'INPUT_TOO_LARGE', 'AMBIGUOUS_PREFIX',
+  'LOCK_BUSY', 'BAD_INPUT', 'UNSUPPORTED_PROJECT_RECORD', 'LIMIT_TOO_LARGE', 'INPUT_TOO_LARGE', 'AMBIGUOUS_PREFIX',
   'NOT_FOUND', 'IO_ERROR', 'CONCURRENT_CHANGE', 'INTERNAL', 'GIT_FAILED',
 ] as const);
 
@@ -20,6 +20,7 @@ export const ERROR_MESSAGES = Object.freeze({
   NO_ANCHOR: 'The project has no Git anchor.',
   LOCK_BUSY: 'The project lock is busy. Try again.',
   BAD_INPUT: 'The input is not valid.',
+  UNSUPPORTED_PROJECT_RECORD: 'The archive project record has an unsupported form.',
   LIMIT_TOO_LARGE: 'The requested limit is too large.',
   INPUT_TOO_LARGE: 'The input is too large.',
   AMBIGUOUS_PREFIX: 'The prefix matches more than one session.',
@@ -31,5 +32,6 @@ export const ERROR_MESSAGES = Object.freeze({
 } as const satisfies Record<ErrorCode, string>);
 
 export type ArchiveError = {
-  [Code in ErrorCode]: { readonly code: Code; readonly message: (typeof ERROR_MESSAGES)[Code] };
+  [Code in ErrorCode]: { readonly code: Code; readonly message: (typeof ERROR_MESSAGES)[Code] } &
+    (Code extends 'UNSUPPORTED_PROJECT_RECORD' ? { readonly schema?: number } : object);
 }[ErrorCode];
