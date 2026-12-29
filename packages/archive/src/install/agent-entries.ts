@@ -650,6 +650,19 @@ function agentNotes(
 }
 
 /**
+ * The lines of `doctor` about the agents that are off in the project, one for each agent of the table, active or not.
+ * A managed project and an absent or damaged decision file give none. Claude Code has no such line.
+ */
+export function offNotes(p: ProjectRef, table: AgentTable = AGENT_TABLE): readonly string[] {
+  const decision = readDecision(p);
+  if (decision.state !== 'valid') return [];
+  const { off } = decision.decision;
+  return table.filter(row => row.key !== 'claude-code' && off.includes(row.key)).map(row =>
+    `${row.product} is off in this project: the archive stores no sessions of it, makes no entry in it, ` +
+    'and gives it nothing, also no search.');
+}
+
+/**
  * The lines of `doctor` about our entries in other agents, one for each finding, for active agents with a folder. It
  * changes nothing. A managed project has none, and no line names a path of a project.
  */

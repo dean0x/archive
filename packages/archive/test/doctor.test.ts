@@ -494,3 +494,39 @@ describe('the sessions of other agents whose folder is gone', () => {
     expect(report({ env: { HOME: home } }).otherAgentsNotes).toHaveLength(1);
   });
 });
+
+describe('the agents that are off in the project', () => {
+  const decisionFile = (): string => join(p.root, archivePath('agents.json'));
+  const decide = (...off: string[]): void =>
+    writeFileSync(decisionFile(), JSON.stringify({ v: 1, agents: {}, off }), { mode: 0o600 });
+  const offLine = (product: string): string =>
+    `${product} is off in this project: the archive stores no sessions of it, makes no entry in it, and gives it nothing, also no search.`;
+
+  it('gives one line for each agent of the table that is off, also for an inactive one', () => {
+    decide('pi', 'codex');
+
+    expect(report().otherAgentsNotes).toEqual([offLine('Codex'), offLine('Pi')]);
+  });
+
+  it('gives no line for Claude Code and none for a key that the table does not know', () => {
+    decide('claude-code', 'no-such-agent');
+
+    expect(report().otherAgentsNotes).toBeUndefined();
+  });
+
+  it('gives no line with no agent off, with no file and with a damaged file', () => {
+    expect(report().otherAgentsNotes).toBeUndefined();
+    decide();
+    expect(report().otherAgentsNotes).toBeUndefined();
+    writeFileSync(decisionFile(), '{"off":["codex"]', { mode: 0o600 });
+    expect(report().otherAgentsNotes).toBeUndefined();
+  });
+
+  it('gives no line in a managed project', () => {
+    decide('codex');
+    unwrap(withLock(p, 0, 2_000, () => writeProjectMode(p, true)));
+    p = unwrap(checkActiveProject(p.root));
+
+    expect(report().otherAgentsNotes).toBeUndefined();
+  });
+});

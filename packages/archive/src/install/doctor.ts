@@ -20,7 +20,7 @@ import { lockState } from '../lock.js';
 import { isManagedOnDisk, recheckProject, unusedLegacyStoreNote } from '../project.js';
 import { readState } from '../store/state.js';
 import { readSource } from '../store/sources.js';
-import { entryNotes } from './agent-entries.js';
+import { entryNotes, offNotes } from './agent-entries.js';
 import { probeFts5 } from './fts5.js';
 import { hookCommand, insideRoot, isNearMatch, resolveHookParts, storedHookParts } from './hook-command.js';
 import { ownedHooks } from './install.js';
@@ -404,6 +404,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const writeNote = storeWriteNote(p);
   const otherAgentsNotes = [
     ...(gone === undefined ? [] : [gone]),
+    ...offNotes(p, options.table),
     ...entryNotes(p, { env, source: { node, entry }, ...(options.table === undefined ? {} : { table: options.table }) }),
   ];
   return ok({
