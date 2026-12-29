@@ -141,10 +141,12 @@ export function isListed(file: MachineFile, p: ProjectRef): boolean {
   return file.projects.some(listed => isRow(listed, row));
 }
 
-/** A listed project is gone when its root is gone, or when its store has another id now. */
+/** A listed project is gone when its root or its store is gone, or when its store has another id now. */
 function isGone(listed: MachineProject): boolean {
-  const root = statPath(listed.root);
-  if (root.ok && root.value === undefined) return true;
+  for (const path of [listed.root, listed.store]) {
+    const stat = statPath(path);
+    if (stat.ok && stat.value === undefined) return true;
+  }
   const id = readProjectFile(storePath({ root: listed.root, storeDir: listed.store }, PROJECT_PATH));
   return id.ok && id.value !== listed.id;
 }

@@ -274,6 +274,13 @@ describe('the project list', () => {
     expect(stored().projects).toEqual([rowOf(copy)]);
   });
 
+  it('gives the root of a row whose store is gone to the new project there', () => {
+    const p = project();
+    plant({ ...EMPTY, projects: [{ id: OTHER_ID, root: p.root, store: join(p.root, 'old-store') } as MachineProject] });
+    expect(listProject(p, home)).toEqual(ok('written'));
+    expect(stored().projects).toEqual([rowOf(p)]);
+  });
+
   it('does not take the root of a row whose own store still has its id', () => {
     const p = project();
     const kept = scratch('kept-');
