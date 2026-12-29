@@ -5,6 +5,9 @@ import type { Result } from '@internal/contract';
 export const CAPTURE_HOLD_MS = 2_000;
 export const MAINTENANCE_HOLD_MS = 10_000;
 
+/** The default of an injected sleep. */
+export const sleepFor = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
 export class Deadline {
   private constructor(
     private readonly startMs: number,
