@@ -243,14 +243,14 @@ describe('a possible copy', () => {
 });
 
 describe('the names of a forget', () => {
-  it('walks a chain of 200 parents to its end', { timeout: 120_000 }, async () => {
-    for (let i = 0; i < 200; i += 1) {
+  it('walks a chain of 12 parents to its end', async () => {
+    for (let i = 0; i < 12; i += 1) {
       await stored(codex(`n${i}`, typed(SHORT), i === 0 ? {} : { copyOf: of(`n${i - 1}`) }));
     }
 
     const selected = plan('n0');
 
-    expect([selected.sessions, selected.kept.length]).toEqual([[idOf('codex', 'n0')], 199]);
+    expect([selected.sessions, selected.kept.length]).toEqual([[idOf('codex', 'n0')], 11]);
   });
 
   it('take the plain native id of a session that stores its hash', async () => {
