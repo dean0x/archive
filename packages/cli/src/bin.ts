@@ -143,7 +143,9 @@ if (help !== undefined) {
   // loads the MCP code. A refusal goes to stderr only: stdout carries protocol messages and nothing else.
   try {
     const { runMcpCommand } = await import('./commands/mcp.js');
-    const outcome = await runMcpCommand(process.argv.slice(3), { env: process.env, input: process.stdin, output: process.stdout });
+    const outcome = await runMcpCommand(process.argv.slice(3), {
+      env: process.env, input: process.stdin, output: process.stdout, entry: process.argv[1],
+    });
     write(process.stderr, outcome.stderr);
     process.exitCode = outcome.exitCode;
   } catch {

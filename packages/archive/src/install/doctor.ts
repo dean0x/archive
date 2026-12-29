@@ -75,6 +75,8 @@ export interface DoctorReport {
   /** Names under `archive/` in the store that fail the guards. */
   readonly untrusted: readonly string[];
   readonly storeNote?: typeof LEGACY_STORE_NOTE | NonNullable<ReturnType<typeof unusedLegacyStoreNote>>;
+  /** One line when no file can be made in the store: reads still work, but nothing new is kept. */
+  readonly storeWriteNote?: string;
   /**
    * One line for each finding about other agents: the count of the sessions that are not stored because their folder
    * is gone, and each entry of theirs that a person has to know about.
@@ -367,6 +369,16 @@ function goneNote(p: ProjectRef): string | undefined {
   return `Other agents: ${count} ${sessions} not stored, because ${count === 1 ? 'its' : 'their'} folder is gone and its project is not known.`;
 }
 
+/** A disk that is read-only, or a folder mode that refuses a write. A store that is not there gives no line. */
+function storeWriteNote(p: ProjectRef): string | undefined {
+  try {
+    accessSync(storePath(p, archivePath('')), constants.W_OK);
+    return undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : 'The store can not be written, so no new text is stored.';
+  }
+}
+
 /**
  * Report every item of contract 9.3 and the install state, for a project that passed its checks. The report holds only
  * fixed fields. A finding is a value in the report, not a failure of the call.
@@ -389,6 +401,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const installFile = active.value.commonDir === null ? statPath(join(p.root, NAMES.nonGitInstallLock)) : undefined;
   const storeNote = active.value.commonDir !== null && dirname(p.storeDir) === p.root ? LEGACY_STORE_NOTE : unusedLegacyStoreNote(p);
   const gone = goneNote(p);
+  const writeNote = storeWriteNote(p);
   const otherAgentsNotes = [
     ...(gone === undefined ? [] : [gone]),
     ...entryNotes(p, { env, source: { node, entry }, ...(options.table === undefined ? {} : { table: options.table }) }),
@@ -400,6 +413,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     installLockFile: installFile?.ok && installFile.value !== undefined ? NAMES.nonGitInstallLock : null,
     untrusted: folder.untrusted,
     ...(storeNote === undefined ? {} : { storeNote }),
+    ...(writeNote === undefined ? {} : { storeWriteNote: writeNote }),
     ...(otherAgentsNotes.length === 0 ? {} : { otherAgentsNotes }),
     indexToRemove: folder.indexToRemove,
     settings: reportSettings(settingsFiles(p, env), env),

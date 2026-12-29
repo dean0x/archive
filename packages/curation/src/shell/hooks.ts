@@ -181,6 +181,17 @@ export function lessonsText(p: ProjectRef, deps: Pick<HookDeps, 'archive' | 'env
   return entered.value === undefined ? ok(undefined) : loadIndexText(p, deps.archive);
 }
 
+/**
+ * The start of the note job by the server of another agent, at its start and at its end: the checks and the trigger of
+ * a hook of that event. It loads no note.
+ */
+export function startNoteJob(event: 'SessionStart' | 'SessionEnd', p: ProjectRef, deps: HookDeps): Result<void> {
+  const env = envOf(deps);
+  const entered = enter(p, env, CURATION_HOOK_BUDGET_MS, deps, false);
+  if (!entered.ok) return entered;
+  return entered.value === undefined ? ok(undefined) : trigger(event, entered.value.trusted, deps, env, entered.value.remaining);
+}
+
 function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs: number, deps: HookDeps, readOnly: boolean): Outcome {
   if (!SERVED.has(event)) return nothing();
   const env = envOf(deps);

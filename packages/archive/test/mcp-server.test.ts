@@ -1,8 +1,8 @@
-import { cpSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { ERROR_MESSAGES, NAMES, err, ok } from '@internal/contract';
+import { ERROR_MESSAGES, NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { ErrorCode, ProjectRef } from '@internal/contract';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
@@ -12,9 +12,17 @@ import type { ServedProject } from '../../../tests/helpers/agent-server.js';
 import { OTHER_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { MARKER, call, chunked, collect, converse, initialize, line, ping, toolResult, until } from '../../../tests/helpers/mcp-wire.js';
+import { thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
+import { formSource } from '../../../tests/helpers/form-source.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { ingestSession } from '../src/agents/ingest.js';
 import { AGENT_TABLE } from '../src/agents/table.js';
+import { clearWake, wakeRaised } from '../src/agents/wake.js';
+import { createWorkerPid } from '../src/capture/pid.js';
+import type { SpawnFunction } from '../src/capture/spawn.js';
+import { redactText } from '../src/redact/engine.js';
+import { repairAtStart } from '../src/store/repair.js';
 import { listProject, unlistProject } from '../src/install/machine-file.js';
 import { writeProjectMode } from '../src/install/project-mode.js';
 import { withLock } from '../src/lock.js';
@@ -493,4 +501,194 @@ it('asks for no lesson while it is quiet', async () => {
   const lessons = vi.fn(() => LESSONS);
   await agentReplies(served, [search2], { table: activeTable('instructions'), lessons });
   expect(lessons).not.toHaveBeenCalled();
+});
+
+// The wake of the worker and the start of the note job.
+
+const START = '2026-12-29T08:00:00.000Z';
+const LOOK_MS = 180_000;
+
+/** The starts that a server makes: each worker with its environment, and each call of the note job. */
+function starts(spawnFails = false) {
+  const workers: NodeJS.ProcessEnv[] = [];
+  const jobs: string[] = [];
+  const spawn: SpawnFunction = (_command, _args, options) => {
+    if (spawnFails) throw new Error('no process');
+    workers.push(options.env ?? {});
+    return { on: () => undefined, unref: () => undefined } as unknown as ReturnType<SpawnFunction>;
+  };
+  const over: Partial<Options> = {
+    entry: '/opt/archive/bin.js', spawn, noteJob: (_p, event) => { jobs.push(event); }, now: () => Date.parse(START),
+  };
+  return { workers, jobs, over, reasons: () => workers.map(env => env[NAMES.startReasonEnv]) };
+}
+
+const flag = ({ p }: ServedProject) => unwrap(wakeRaised(p));
+
+/** Forget the flag and the starts so far. */
+function reset(served: ServedProject, made: ReturnType<typeof starts>): void {
+  unwrap(clearWake(served.p));
+  made.workers.length = 0;
+  made.jobs.length = 0;
+}
+
+/** Store a session of Codex with this number that began at this time. */
+async function knownSession({ p }: ServedProject, number: number, at: string): Promise<void> {
+  unwrap(repairAtStart(p));
+  const session = {
+    agent: unwrap(parseAgentKey('codex')), way: 'reader' as const, nativeId: thread(number), folder: p.root,
+    startedAt: { at, exact: true }, productVersion: '0.180.0', gitBranch: 'main', copyOf: null, parent: null,
+  };
+  const row = {
+    nativeId: null, part: 0, time: { at, exact: true }, sub: null, replaces: null,
+    type: 'prompt' as const, text: 'an invented request', mark: 'typed' as const, imported: false,
+  };
+  const runner = { redact: (text: string, cap: number) => Promise.resolve(redactText(text, cap)), close: () => undefined };
+  unwrap(await ingestSession(p, formSource({ session, reader: '1', files: { main: [row] } }), { runner }));
+}
+
+it('raises the flag and starts the worker after initialize and at the end of the input, with the reason server', async () => {
+  const served = servedHistory();
+  const made = starts();
+  const env = { HOME: served.home, PATH: process.env['PATH'], [NAMES.claudeProjectDirEnv]: served.home };
+  const live = liveServer(served, { ...made.over, env });
+  await live.say();
+  expect([made.reasons(), made.jobs, flag(served)]).toEqual([[], [], false]);
+  await live.say(hello);
+  expect([made.reasons(), made.jobs, flag(served)]).toEqual([['server'], ['SessionStart'], true]);
+  expect(made.workers[0]).toMatchObject({ [NAMES.projectRootEnv]: served.root, [NAMES.internalEnv]: '1' });
+  expect(made.workers[0]).not.toHaveProperty(NAMES.claudeProjectDirEnv);
+  reset(served, made);
+  await live.end();
+  expect([made.reasons(), made.jobs, flag(served)]).toEqual([['server'], ['SessionEnd'], true]);
+  expect(live.timers.armed(LOOK_MS)).toBe(0);
+});
+
+it.each([
+  ['a search', search2],
+  ['a search that fails', call(2, 'search', { query: '' })],
+  ['a show', call(2, 'show', { citation: `${SESSION}#1` })],
+] as const)('wakes the reader with the reason tool for %s', async (_name, request) => {
+  const served = servedHistory();
+  const made = starts();
+  const live = liveServer(served, made.over);
+  await live.say(hello);
+  reset(served, made);
+  await live.say(request);
+  expect([made.reasons(), made.jobs, flag(served)]).toEqual([['tool'], [], true]);
+  await live.end();
+});
+
+it('starts no note job for a tool call, also after one hundred searches', async () => {
+  const served = servedHistory();
+  const made = starts();
+  await agentReplies(served, Array.from({ length: 100 }, (_, i) => call(10 + i, 'search', { query: 'migration' })), made.over);
+  expect(made.jobs).toEqual(['SessionStart', 'SessionEnd']);
+  expect(made.reasons()).toEqual(['server', ...Array.from({ length: 100 }, () => 'tool'), 'server']);
+});
+
+it('raises the flag and starts no worker while one runs', async () => {
+  const served = servedHistory();
+  unwrap(createWorkerPid(served.p));
+  const made = starts();
+  await agentReplies(served, [search2], made.over);
+  expect([made.reasons(), flag(served)]).toEqual([[], true]);
+});
+
+it.each(['', '1'])('wakes nothing in an internal run (%j), and reads work', async value => {
+  const served = servedHistory();
+  const made = starts();
+  const live = liveServer(served, { ...made.over, env: { HOME: served.home, [NAMES.internalEnv]: value } });
+  await live.say(hello, search2);
+  expect(live.timers.armed(LOOK_MS)).toBe(0);
+  await live.end();
+  expect([made.reasons(), made.jobs, flag(served)]).toEqual([[], [], false]);
+  expect(toolResult(live.replies()[1]).text).toBe(found(served));
+});
+
+it('looks at the sources each 180 seconds, and wakes for a change and while no new session is known', async () => {
+  const served = servedHistory();
+  const codex = join(served.home, '.codex');
+  const made = starts();
+  const live = liveServer(served, made.over);
+  await live.say(hello);
+  const look = () => {
+    reset(served, made);
+    expect(live.timers.armed(LOOK_MS)).toBe(1);
+    live.timers.fire(LOOK_MS);
+    return [made.reasons(), flag(served)];
+  };
+  const woken = [['server'], true];
+  const asleep = [[], false];
+  // No session of this agent began after the start of the server, also with an older one in the store.
+  expect(look()).toEqual(woken);
+  await knownSession(served, 8, '2026-12-29T07:00:00.000Z');
+  expect(look()).toEqual(woken);
+  // A session file that is made after the start.
+  const file = writeRollout(codex, thread(1), { cwd: served.root });
+  expect(look()).toEqual(woken);
+  rmSync(codex, { recursive: true });
+  expect(look()).toEqual(woken);
+  await knownSession(served, 9, '2026-12-29T09:00:00.000Z');
+  expect(look()).toEqual(asleep);
+  writeRollout(codex, thread(1), { cwd: served.root });
+  expect(look()).toEqual(woken);
+  expect(look()).toEqual(asleep);
+  appendFileSync(file, '{}\n');
+  expect(look()).toEqual(woken);
+  await live.end();
+  expect(live.timers.armed(LOOK_MS)).toBe(0);
+});
+
+it('wakes nothing for a project that stops being served', async () => {
+  const served = servedHistory();
+  const made = starts();
+  const live = liveServer(served, made.over);
+  await live.say(hello);
+  offInProject(served, 'codex');
+  reset(served, made);
+  live.timers.fire(LOOK_MS);
+  await live.end();
+  expect([made.reasons(), made.jobs, flag(served)]).toEqual([[], [], false]);
+});
+
+it('starts nothing before the roots of a client are known', async () => {
+  const served = servedHistory();
+  const made = starts();
+  const live = liveServer(served, made.over);
+  await live.say(withRoots, initialized);
+  expect([made.reasons(), made.jobs, flag(served)]).toEqual([[], [], false]);
+  await live.say(rootsReply(1, served.root));
+  expect([made.reasons(), made.jobs]).toEqual([['server'], ['SessionStart']]);
+  await live.end();
+});
+
+it.each([
+  ['name no folder of the project', (served: ServedProject) => [rootsReply(1, served.home)]],
+  ['never come', () => []],
+] as const)('starts nothing at all for a client whose roots %s', async (_name, answer) => {
+  const served = servedHistory();
+  const made = starts();
+  await agentReplies(served, [initialized, ...answer(served), search2], made.over, withRoots);
+  expect([made.reasons(), made.jobs, flag(served)]).toEqual([[], [], false]);
+});
+
+/** A folder where the server writes a file, so that the write and the read of it fail. */
+const blocked = (name: string) => ({ root }: ServedProject) => {
+  mkdirSync(join(root, NAMES.dataDir, NAMES.archiveDir, name), { mode: 0o700 });
+  return starts();
+};
+
+it.each([
+  ['a flag that can not be raised', blocked(NAMES.wakeFlag)],
+  ['a worker file that can not be read', blocked(NAMES.workerPid)],
+  ['a worker that does not start', () => starts(true)],
+  ['a note job that fails', () => {
+    const made = starts();
+    return { ...made, over: { ...made.over, noteJob: () => { throw new Error('no job'); } } };
+  }],
+] as const)('still serves reads with %s', async (_name, make) => {
+  const served = servedHistory();
+  const [searched] = (await agentReplies(served, [search2], make(served).over)).slice(1);
+  expect(toolResult(searched)).toEqual({ text: found(served), isError: false });
 });

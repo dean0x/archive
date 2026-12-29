@@ -1,0 +1,142 @@
+import { NAMES } from '@internal/contract';
+import type { ProjectRef } from '@internal/contract';
+import { sideOf } from '../agents/copies.js';
+import { AGENT_READERS, LIST_LIMITS } from '../agents/readers.js';
+import type { AgentReader } from '../agents/readers.js';
+import { sessionPlaces } from '../agents/table.js';
+import type { AgentRow, AgentTable } from '../agents/table.js';
+import { raiseWake } from '../agents/wake.js';
+import { workerPidState } from '../capture/pid.js';
+import { spawnWorker } from '../capture/spawn.js';
+import type { SpawnFunction, StartReason } from '../capture/spawn.js';
+import { scanAllHeaders } from '../store/headers.js';
+import type { Timer } from './rpc.js';
+
+/**
+ * What the server for another agent starts: the wake flag and the capture worker, so that new sessions of the agent
+ * are read, and the note job of the project. Nothing here fails a read: a flag or a start that fails is left to the
+ * next one. A process with the recursion guard starts nothing.
+ */
+
+/** The server looks at the sources of its agent in this interval. */
+const LOOK_MS = 180_000;
+/** One look compares at most this many of the newest source files. */
+const LOOK_FILES = 1_000;
+
+export type NoteEvent = 'SessionStart' | 'SessionEnd';
+
+export interface WorkOptions {
+  readonly env: NodeJS.ProcessEnv;
+  /** The bin that the worker runs. With none, only the flag is raised. */
+  readonly entry?: string;
+  readonly readers?: readonly AgentReader[];
+  readonly spawn?: SpawnFunction;
+  /** The start of the note job of the project. The caller gives it: this package does not know the job. */
+  readonly noteJob?: (p: ProjectRef, event: NoteEvent) => void;
+  readonly now?: () => number;
+}
+
+export interface WorkContext {
+  readonly p: ProjectRef;
+  readonly row: AgentRow;
+  readonly table: AgentTable;
+  /** Asked again at each start of the server, so a project that stops being served gets none. */
+  readonly served: () => boolean;
+  readonly after: Timer;
+}
+
+export interface AgentWork {
+  /** One time, when the server knows that it serves. */
+  start(): void;
+  /** Before a tool call: a wake with the fewest rights, and never the note job. */
+  toolCall(): void;
+  /** At the end of the input. It waits for no worker. */
+  end(): void;
+}
+
+export function createAgentWork(context: WorkContext, options: WorkOptions): AgentWork {
+  const { p, row, table, served, after } = context;
+  const internal = options.env[NAMES.internalEnv] !== undefined;
+  const began = (options.now ?? Date.now)();
+  let started = false;
+  let ended = false;
+  let stopLook: (() => void) | undefined;
+  let seen = '';
+  let knowsNewSession = false;
+
+  function wake(reason: StartReason): void {
+    raiseWake(p);
+    const worker = workerPidState(p);
+    // A worker that runs finds the flag.
+    if ((worker.ok && worker.value === 'alive') || options.entry === undefined) return;
+    // The project of the server comes from its folder only, so no other folder name goes to the worker.
+    const { [NAMES.claudeProjectDirEnv]: _ignored, ...env } = options.env;
+    spawnWorker(p, {
+      entry: options.entry, env, reason, table, ...(options.spawn === undefined ? {} : { spawn: options.spawn }),
+    });
+  }
+
+  /** Size and time of the newest source files of the agent. No content is read. */
+  function sources(): string {
+    const reader = (options.readers ?? AGENT_READERS).find(one => one.agent === row.key);
+    const places = sessionPlaces(row, options.env);
+    if (reader === undefined || !places.ok || places.value === null) return '';
+    const listed = reader.list(places.value, LIST_LIMITS);
+    if (!listed.ok) return '';
+    return listed.value.sessions.flatMap(session => session.files)
+      .toSorted((a, b) => b.mtimeMs - a.mtimeMs)
+      .slice(0, LOOK_FILES)
+      .map(file => `${file.path}\0${file.size}\0${file.mtimeMs}`)
+      .join('\0');
+  }
+
+  /** True when the store holds a session of the agent that began after the server. */
+  function newSessionKnown(): boolean {
+    if (knowsNewSession) return true;
+    const headers = scanAllHeaders(p);
+    knowsNewSession = headers.ok &&
+      headers.value.some(header => Date.parse(header.started_at) > began && sideOf(p, header)?.agent === row.key);
+    return knowsNewSession;
+  }
+
+  function look(): void {
+    if (served()) {
+      const now = sources();
+      const changed = now !== seen;
+      seen = now;
+      // An agent can make its session file after the start of the server, where no look has seen it yet.
+      if (changed || !newSessionKnown()) wake('server');
+    }
+    stopLook = after(LOOK_MS, look);
+  }
+
+  function note(event: NoteEvent): void {
+    try {
+      options.noteJob?.(p, event);
+    } catch {
+      // A note job that does not start is left to the next start.
+    }
+  }
+
+  return {
+    start() {
+      if (internal || started || ended || !served()) return;
+      started = true;
+      seen = sources();
+      wake('server');
+      note('SessionStart');
+      stopLook = after(LOOK_MS, look);
+    },
+    toolCall() {
+      if (!internal) wake('tool');
+    },
+    end() {
+      if (ended) return;
+      ended = true;
+      stopLook?.();
+      if (internal || !served()) return;
+      wake('server');
+      note('SessionEnd');
+    },
+  };
+}

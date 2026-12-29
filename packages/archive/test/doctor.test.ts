@@ -104,6 +104,17 @@ it('reports an untrusted lock.db, state.json and queue folder and a present over
   expect(report()).toMatchObject({ untrusted: [], queue: { backlog: 0, overflow: true } });
 });
 
+it('says in one line that the store can not be written', () => {
+  const folder = join(p.root, archivePath(''));
+  expect(report().storeWriteNote).toBeUndefined();
+  chmodSync(folder, 0o500);
+  try {
+    expect(report().storeWriteNote).toBe('The store can not be written, so no new text is stored.');
+  } finally {
+    chmodSync(folder, 0o700);
+  }
+});
+
 it('counts the folders with the temp name of this tool and says when other users can write the folder, so a purge would refuse', () => {
   expect(report().cleanup).toEqual({ tempFolders: 0, removalRefused: false });
   mkdirSync(join(p.root, `${NAMES.dataTempPrefix}0123456789ab`), { mode: 0o700 });

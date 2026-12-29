@@ -23,11 +23,13 @@ const SECOND = 'Invented line about an entry in another agent.';
 
 it('prints the notes of the archive report as lines after it', async () => {
   const result = await doctorWith({
-    setup: 'ok', storeNote: 'Invented note about the store.', otherAgentsNotes: [LINE, SECOND],
+    setup: 'ok', storeNote: 'Invented note about the store.', storeWriteNote: 'Invented note about a write.',
+    otherAgentsNotes: [LINE, SECOND],
   });
 
   expect(result.stdout).toEqual([
-    `${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, 'Invented note about the store.', LINE, SECOND,
+    `${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, 'Invented note about the store.',
+    'Invented note about a write.', LINE, SECOND,
   ]);
 });
 

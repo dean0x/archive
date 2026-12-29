@@ -12,16 +12,17 @@ import { SEARCH_TOOL, TOOLS, agentInstructions } from './instructions.js';
 import { createRootsGate } from './roots.js';
 import type { Dispatch, McpOffer, McpSession, Message, Timer } from './rpc.js';
 import type { RecallTools } from './server.js';
+import { createAgentWork } from './work.js';
+import type { WorkOptions } from './work.js';
 
 /**
  * The server for another agent: `mcp --agent <key>`. Its project is the one of the process folder, found one time at
  * the start. In every case that it may not serve, it is quiet: it completes the handshake with no tools and no text.
  */
 
-export interface AgentServerOptions {
+export interface AgentServerOptions extends WorkOptions {
   /** The folder of the process. No other value names the project. */
   readonly cwd: () => string;
-  readonly env: NodeJS.ProcessEnv;
   readonly table?: AgentTable;
   /** The lessons of the project, their data frame first. The caller reads them: this package does not. */
   readonly lessons?: (p: ProjectRef) => string | undefined;
@@ -89,7 +90,8 @@ function sameProject(uri: string, p: ProjectRef): boolean {
 export function openAgentSession(
   agent: string, options: AgentServerOptions, toolsOf: (p: ProjectRef) => RecallTools, dispatcher: (offer: McpOffer) => Dispatch,
 ): Result<McpSession> {
-  const row = (options.table ?? AGENT_TABLE).find(one => one.key === agent);
+  const table = options.table ?? AGENT_TABLE;
+  const row = table.find(one => one.key === agent);
   if (row === undefined) return err('BAD_INPUT');
   const served = servedProject(row, options);
   let quiet = served === undefined;
@@ -106,8 +108,16 @@ export function openAgentSession(
     }
   }
 
+  const after = options.after ?? realTimer;
+  const work = served === undefined ? undefined : createAgentWork(
+    { p: served.p, row, table, served: () => !quiet && stillServed(served, agent), after }, options,
+  );
+  /** True from the step where the server knows that it serves: the handshake, or the answer about the roots. */
+  let startDue = false;
+
   async function call(to: Served, name: string, args: Message): Promise<Result<string>> {
     if (!stillServed(to, agent)) return err('NOT_ACTIVE');
+    work?.toolCall();
     const tools = toolsOf(to.p);
     if (name !== SEARCH_TOOL) return tools.show(args);
     const found = await tools.search(args);
@@ -122,6 +132,7 @@ export function openAgentSession(
       if (quiet || served === undefined) return { capabilities: {} };
       const roots = Object.hasOwn(client, 'roots');
       if (roots) gate.declare();
+      else startDue = true;
       // A client with roots gets no lesson before they are known.
       const way = roots && row.wayOut === 'instructions' ? 'first-search' : row.wayOut;
       owedToSearch ??= way === 'first-search' || way === null;
@@ -136,15 +147,21 @@ export function openAgentSession(
     dispatch: dispatcher(offer),
     agrees: uri => served !== undefined && sameProject(uri, served.p),
     refuse: () => { quiet = true; },
-    settled: () => undefined,
-    after: options.after ?? realTimer,
+    settled: () => { startDue = true; },
+    after,
   });
 
   return ok({
     receive: message => gate.receive(message),
     wait: () => gate.wait(),
     expired: () => gate.expired(),
-    written: () => undefined,
-    close: () => gate.close(),
+    written: () => {
+      if (startDue) work?.start();
+    },
+    async close() {
+      const replies = await gate.close();
+      work?.end();
+      return replies;
+    },
   });
 }

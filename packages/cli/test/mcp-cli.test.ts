@@ -1,10 +1,10 @@
-import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { ERROR_MESSAGES, NAMES } from '@internal/contract';
 import type { ErrorCode, ProjectRef } from '@internal/contract';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { search, show } from '../../archive/src/recall/engine.js';
 import { SUPPORTED_PROTOCOL_VERSIONS } from '../../archive/src/mcp/server.js';
@@ -33,7 +33,10 @@ import type { McpContext } from '../src/commands/mcp.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
 
 function captured(): { readonly root: string; readonly p: ProjectRef } {
   const root = initializedRoot(true);
@@ -253,6 +256,46 @@ function withNotes({ root }: ServedProject): void {
   const written = writeGuarded(p, 'index.json', bytes.value, { archive });
   if (!written.ok) throw new Error(written.error.code);
 }
+
+/** A process that records each worker start instead of one. A start of the capture worker names its reason. */
+function workers() {
+  const started: string[] = [];
+  const spawn: NonNullable<McpContext['spawn']> = (_command, args, options) => {
+    started.push(args.includes(NAMES.captureWorkerCommand) ? `capture ${options.env?.[NAMES.startReasonEnv]}` : 'curation');
+    return { on: () => undefined, unref: () => undefined } as unknown as ReturnType<NonNullable<McpContext['spawn']>>;
+  };
+  return { started, context: { spawn, entry: '/opt/archive/bin.js' } };
+}
+
+/** Run the command for a project with notes. The clock of the hook budget stands still, so a slow machine starts too. */
+async function commandWithWorkers(requests: readonly unknown[], env: Record<string, string> = {}) {
+  const served = listed();
+  withNotes(served);
+  vi.spyOn(performance, 'now').mockReturnValue(1_000);
+  const made = workers();
+  const done = await agentCommand({ ...made.context, env: { HOME: served.home, ...env }, cwd: () => served.root }, requests);
+  return { served, started: made.started, ...done };
+}
+
+it('wakes the reader and triggers the note job at the start and at the end of the input', async () => {
+  const { outcome, started } = await commandWithWorkers([hello]);
+  expect(outcome).toEqual(quietDone);
+  // The second trigger of the note job is inside the hint window of the first one.
+  expect(started).toEqual(['capture server', 'curation', 'capture server']);
+});
+
+it('starts no note job worker and changes no settings file for one hundred searches', async () => {
+  const searches = Array.from({ length: 100 }, (_, i) => call(10 + i, 'search', { query: 'migration' }));
+  const { started, served } = await commandWithWorkers([hello, ...searches]);
+  expect(started).toEqual(['capture server', 'curation', ...Array.from({ length: 100 }, () => 'capture tool'), 'capture server']);
+  expect(readdirSync(served.home)).toEqual([NAMES.machineDir]);
+});
+
+it('starts no worker at all in an internal run', async () => {
+  const { started, replies } = await commandWithWorkers([hello, search2], { [NAMES.internalEnv]: '1' });
+  expect(started).toEqual([]);
+  expect(toolResult(replies[1]).isError).toBe(false);
+});
 
 it.each([
   ['instructions', 1], ['first-search', 1], [null, 1], ['start-hook', 0], ['none', 0],

@@ -6,7 +6,7 @@ import type { HookEvent, ProjectRef, Result } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HINT_FILE, HINT_WINDOW_MS, INDEX_FILE, MARKER_FILE, MARKER_WINDOW_MS, encodeHint, encodeMarker } from '../src/core/hook-files.js';
 import { TRIGGER_GAP } from '../src/core/schedule.js';
-import { CURATION_HOOK_BUDGET_MS, createCurationHandlers } from '../src/shell/hooks.js';
+import { CURATION_HOOK_BUDGET_MS, createCurationHandlers, startNoteJob } from '../src/shell/hooks.js';
 import type { HookArchive, LaunchRequest } from '../src/shell/hooks.js';
 import { archive } from '../src/shell/ports.js';
 import { emptyRoot } from '../../../tests/helpers/archive-project.js';
@@ -773,5 +773,43 @@ describe('the time of the curation handler', () => {
       expect(rig.call('Stop')).toEqual(ok({}));
       expect(rig.launches.length).toBe(before + 1);
     });
+  });
+});
+
+describe('the start of the note job by the server of another agent', () => {
+  it.each(['SessionStart', 'SessionEnd'] as const)('starts the worker as the hook of a %s does, and loads no note', event => {
+    const rig = makeRig();
+    writeIndex(rig.project);
+    const opens: unknown[] = [];
+    hookFs('openSync', args => { if (args[0] === join(rig.project.curationDir, INDEX_FILE)) opens.push(args[0]); });
+
+    expect(startNoteJob(event, rig.project.project, rig.deps)).toEqual(ok(undefined));
+
+    expect(rig.launches).toHaveLength(1);
+    expect(rig.launches[0]?.env).toMatchObject({ [NAMES.internalEnv]: '1' });
+    expect(hintOf(rig)).toMatchObject({ startedMs: T0 });
+    expect(opens).toEqual([]);
+  });
+
+  it('starts at most one worker in the hint window', () => {
+    const rig = makeRig();
+
+    startNoteJob('SessionStart', rig.project.project, rig.deps);
+    startNoteJob('SessionEnd', rig.project.project, rig.deps);
+
+    expect(rig.launches).toHaveLength(1);
+  });
+
+  it.each([
+    ['a process with the recursion guard', { env: { [NAMES.internalEnv]: '1' } }],
+    ['a project with no install record', { installed: false }],
+    ['a project with no curation folder', { store: false }],
+  ] as const)('starts and writes nothing for %s', (_name, options) => {
+    const rig = makeRig(options);
+
+    expect(startNoteJob('SessionStart', rig.project.project, rig.deps)).toEqual(ok(undefined));
+
+    expect(rig.launches).toEqual([]);
+    expect(existsSync(hintPath(rig))).toBe(false);
   });
 });

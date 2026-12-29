@@ -1,7 +1,7 @@
 import type { Writable } from 'node:stream';
 import { checkActiveProject, runAgentMcpServer, runMcpServer } from '@internal/archive';
 import type { AgentServerOptions, AgentTable } from '@internal/archive';
-import { sessionLessons } from '@dean0x/curation';
+import { sessionLessons, triggerNoteJob } from '@dean0x/curation';
 import { NAMES } from '@internal/contract';
 import { failure, success } from './types.js';
 import type { CommandResult } from './types.js';
@@ -16,6 +16,10 @@ export interface McpContext {
   /** The agents of the server for another agent. A test passes its own table. */
   readonly table?: AgentTable;
   readonly after?: AgentServerOptions['after'];
+  /** The bin that runs. The server for another agent starts its workers from it. */
+  readonly entry?: string | undefined;
+  /** How a worker starts. A test passes its own, so that no process starts. */
+  readonly spawn?: AgentServerOptions['spawn'];
 }
 
 const AGENT_OPTION = '--agent';
@@ -41,12 +45,18 @@ export async function runMcpCommand(args: readonly string[], context: McpContext
   return served.ok ? success() : failure(served.error.code);
 }
 
+/** The server joins the two packages: the archive serves, and curation gives the lessons and the note job. */
 async function serveAgent(agent: string, context: McpContext): Promise<CommandResult> {
-  const { env, input, output, table, after } = context;
+  const { input, output, table, after, entry, spawn } = context;
+  // The project comes from the folder of the process only, so no other folder name goes on.
+  const { [NAMES.claudeProjectDirEnv]: _ignored, ...env } = context.env;
   const served = await runAgentMcpServer(agent, { input, output }, {
     env,
     cwd: context.cwd ?? (() => process.cwd()),
     lessons: p => sessionLessons(p, env),
+    noteJob: (p, event) => triggerNoteJob(p, event, { entry, env, ...(spawn === undefined ? {} : { spawn }) }),
+    ...(entry === undefined ? {} : { entry }),
+    ...(spawn === undefined ? {} : { spawn }),
     ...(table === undefined ? {} : { table }),
     ...(after === undefined ? {} : { after }),
   });
