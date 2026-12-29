@@ -16,6 +16,7 @@ import { ingestSession } from '../src/agents/ingest.js';
 import type { IngestResult } from '../src/agents/ingest.js';
 import { openLineFile } from '../src/agents/lines.js';
 import { storePath } from '../src/guards.js';
+import { MAX_LINE_BYTES } from '../src/parser/source-reader.js';
 import type { SourceLine } from '../src/parser/source-reader.js';
 import { checkActiveProject } from '../src/project.js';
 import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
@@ -629,6 +630,17 @@ describe('the store of a session', () => {
     expect(stored('Invented second copy')).toBe(false);
     expect(side().dropped).toMatchObject({ pictures: 1, reasoning: 1 });
     expect(side().unknown).toEqual([]);
+  });
+
+  it('counts a line that is too long, stores the row after it and counts it one time', async () => {
+    const long = 'x'.repeat(MAX_LINE_BYTES + 1);
+    const path = write(MAIN, `${text([meta()])}${long}\n${text([prompt('paginated', ['Use tabs.'])])}`);
+    await ingest([path]);
+
+    expect(texts()).toEqual(['Use tabs.']);
+    expect(offsets().oversize_entries).toBe(1);
+    expect(await ingest([path])).toMatchObject({ added: 0, fromStart: false });
+    expect(offsets().oversize_entries).toBe(1);
   });
 
   it('drops the later output of a command that read a listed file', async () => {
