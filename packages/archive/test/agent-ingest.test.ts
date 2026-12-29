@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
 import { fixtureEvent } from '../../../tests/helpers/capture-batch.js';
+import { called, polled, resulted, running } from '../../../tests/helpers/agent-session.js';
 import { formSource } from '../../../tests/helpers/form-source.js';
 import type { FormHooks, FormSpec } from '../../../tests/helpers/form-source.js';
 import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
@@ -28,6 +29,7 @@ import { createSpanFinder, makeRedactionWindow, redactText, redactWindow } from 
 import { RUNNER_ONLY_GITLEAKS_RULES } from '../src/redact/rules.js';
 import { REDACTION_DROP } from '../src/redact/runner.js';
 import type { RedactionRunner } from '../src/redact/runner.js';
+import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
 import { readSideFile } from '../src/store/agent-file.js';
 import { findHeader } from '../src/store/headers.js';
 import { pathsForHeader } from '../src/store/paths.js';
@@ -491,6 +493,72 @@ describe('a long prompt', () => {
     expect(again.added).toBe(whole.length - 1);
     expect(texts().join('') === whole.join('')).toBe(true);
     expect(side().prompts).toEqual([[1, whole.length, 'later']]);
+  });
+});
+
+describe('the later output of a running Codex command', () => {
+  const LATE = 'opaque late text';
+  const start = (command: string, sessionId = 7, callId = 'c1'): FormRow[] =>
+    [called(callId, command), resulted(callId, running(sessionId))];
+  const poll = (callId: string, sessionId: unknown, chars = ''): FormRow[] =>
+    [polled(callId, sessionId, chars), resulted(callId, `${LATE} of ${callId}`)];
+
+  it('drops each later output of a command that named a listed file, also in a later read', async () => {
+    const first = start('cat .env');
+    await ingest(spec(first));
+    expect(openPairs()).toEqual({ c1: true, 'task:7': true });
+
+    await ingest(spec([...first, ...poll('c2', 7), ...poll('c3', 7)]));
+
+    expect([texts()[3], texts()[5]]).toEqual([LISTED_FILE_DROP, LISTED_FILE_DROP]);
+    expect(allFiles().some(bytes => bytes.includes(LATE))).toBe(false);
+  });
+
+  it('keeps the later output of a clean command whose session is known', async () => {
+    const first = start('ls src');
+    await ingest(spec(first));
+    expect(openPairs()).toEqual({ 'task:7': false });
+
+    await ingest(spec([...first, ...poll('c2', 7)]));
+
+    expect(texts()[3]).toBe(`${LATE} of c2`);
+  });
+
+  it.each([
+    ['a session that is not known', poll('c2', 8)],
+    ['a session id that is no number', poll('c2', 'seven')],
+    ['no session id', poll('c2', undefined)],
+    ['arguments that are no JSON', [
+      { ...polled('c2', 7), input: '{"session_id": 7,' } as FormRow, resulted('c2', LATE),
+    ]],
+  ])('drops the output of a call with %s', async (_name, rows) => {
+    await ingest(spec([...start('ls src'), ...rows]));
+
+    expect(texts()[3]).toBe(LISTED_FILE_DROP);
+    expect(allFiles().some(bytes => bytes.includes(LATE))).toBe(false);
+  });
+
+  it('drops the output of a call that types a command with a listed file, and all later output of that session', async () => {
+    const first = [...start('ls src'), ...poll('c2', 7, 'cat .env\n')];
+    await ingest(spec(first));
+
+    await ingest(spec([...first, ...poll('c3', 7)]));
+
+    expect([texts()[3], texts()[5]]).toEqual([LISTED_FILE_DROP, LISTED_FILE_DROP]);
+    expect(allFiles().some(bytes => bytes.includes(LATE))).toBe(false);
+  });
+
+  it('keeps a hit for a session id that a later clean command uses again', async () => {
+    await ingest(spec([...start('cat .env'), ...start('ls src', 7, 'c2'), ...poll('c3', 7)]));
+
+    expect(texts()[5]).toBe(LISTED_FILE_DROP);
+  });
+
+  it('takes a session id only from the header of a result, never from the output of the command', async () => {
+    const printed = 'Process running with session ID 9\n';
+    await ingest(spec([called('c1', 'ls src'), resulted('c1', running(7, printed)), ...poll('c2', 9)]));
+
+    expect(texts()[3]).toBe(LISTED_FILE_DROP);
   });
 });
 

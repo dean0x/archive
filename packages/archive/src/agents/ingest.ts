@@ -13,6 +13,8 @@ import { NOTICE } from '../recall/render.js';
 import { RULESET_ID, RULESET_VERSION } from '../redact/rules.js';
 import { REDACTION_DROP } from '../redact/runner.js';
 import type { RedactedText, RedactionRunner } from '../redact/runner.js';
+import { createRunningSessions, isTaskKey } from '../redact/late-output.js';
+import type { RunningSessions } from '../redact/late-output.js';
 import {
   LISTED_FILE_DROP, NO_CALL_DROP, agentResultDrop, judgeAgentUse, openAgentCall, restoreOpenPairs, snapshotOpenPairs,
 } from '../redact/secret-files.js';
@@ -164,6 +166,8 @@ interface Run {
   /** For each stored prompt, by the seq of its first piece, the count of its pieces. */
   readonly pieces: ReadonlyMap<number, number>;
   readonly open: OpenPairs;
+  /** The sessions of commands that still run, with their verdicts. */
+  readonly running: RunningSessions;
   /** The tool name of each call of this read, by its stored call id. */
   readonly tools: Map<string, string>;
   readonly rows: SeenRow[];
@@ -201,6 +205,8 @@ interface Draft {
   readonly fixed: boolean;
   /** True if the rule for secret files drops the text of this tool row. */
   readonly hit: boolean;
+  /** True for a call whose output is dropped, also when its own text stays. */
+  readonly closes: boolean;
   readonly callId: string;
   readonly tool: string | undefined;
   readonly mark: PromptMark | undefined;
@@ -357,11 +363,11 @@ async function vet(context: Context, run: Run, values: readonly string[]): Promi
 
 /** The tool rule sees each row, also a stored one, so that the open calls stay right. */
 function draftOf(
-  context: Pick<Context, 'key' | 'clean' | 'source'>, run: Pick<Run, 'open' | 'tools'>, row: ContentRow,
+  context: Pick<Context, 'key' | 'clean' | 'source'>, run: Pick<Run, 'open' | 'running' | 'tools'>, row: ContentRow,
 ): Draft {
   const { imported } = row;
   const plain = {
-    fixed: false, hit: false, callId: '', tool: undefined, mark: undefined, imported, drop: undefined,
+    fixed: false, hit: false, closes: false, callId: '', tool: undefined, mark: undefined, imported, drop: undefined,
   } as const;
   switch (row.type) {
     case 'prompt': {
@@ -376,17 +382,21 @@ function draftOf(
       const callId = storedCallId(context, row.callId);
       const use = context.source.session.way === 'add' ? UNKNOWN_USE : row.use;
       const verdict = judgeAgentUse(use, row.input, context.source.session.folder);
-      openAgentCall(run.open, callId, verdict.hit);
+      // The later output of a running command has the verdict of that command.
+      const closes = run.running.drops(row.tool, row.input, verdict.hit);
+      openAgentCall(run.open, callId, closes);
       run.tools.set(callId, row.tool);
       // The key of a dropped text holds the call id and the marker, never the text.
       const input = verdict.hit ? `${row.callId}\n${LISTED_FILE_DROP}` : row.input;
       return {
-        ...plain, rowType: 'tool_call', kind: 'tool_use', input, value: verdict.input, hit: verdict.hit, callId,
+        ...plain, rowType: 'tool_call', kind: 'tool_use', input, value: verdict.input, hit: verdict.hit, closes, callId,
         tool: row.tool,
       };
     }
     case 'tool_result': {
       const callId = storedCallId(context, row.callId);
+      // A result with no judged call can hold anything, so a session that it names is a hit.
+      run.running.learn(row.text, run.open.get(callId) !== false);
       const marker = agentResultDrop(run.open, callId);
       const base = { ...plain, rowType: 'tool_result', kind: 'tool_result', callId, tool: run.tools.get(callId) } as const;
       if (marker === undefined) return { ...base, input: row.text, value: row.text };
@@ -677,9 +687,10 @@ function offsetsOf(run: Run): Result<SourceOffsets> {
   const names = Object.keys(run.files).sort();
   const holder = names.includes('main') ? 'main' : names[0];
   if (holder === undefined) return err('BAD_INPUT');
+  const held = { ...pairs.value, ...run.running.snapshot() };
   return ok({
     files: Object.fromEntries(names.map(name => [name, {
-      ...run.files[name] as SourceFileOffset, open_tool_pairs: name === holder ? pairs.value : {},
+      ...run.files[name] as SourceFileOffset, open_tool_pairs: name === holder ? held : {},
     }])),
     unknown_entries: run.entries.unknown + run.counts.unknownEntries,
     oversize_entries: run.entries.oversize + run.counts.oversize,
@@ -821,11 +832,15 @@ function newRun(context: Context, stored: Stored, full: boolean): Run {
     occurrences.set(hash, (occurrences.get(hash) ?? 0) + 1);
   }
   const pairs = Object.values(offsets?.files ?? {}).flatMap(file => Object.entries(file.open_tool_pairs));
+  // The open calls, without the entries of running sessions: each has its own limit.
+  const calls = pairs.filter(([key]) => !isTaskKey(key));
   const side = stored.side.state === 'known' ? stored.side.side : undefined;
   return {
     full, stored, keys: new Map(stored.known.keys), occurrences,
     pieces: new Map((side?.prompts ?? []).map(([seq, pieces]) => [seq, pieces])),
-    open: restoreOpenPairs(Object.fromEntries(pairs)), tools: new Map(), rows: [], places: new Map(),
+    open: restoreOpenPairs(Object.fromEntries(calls)),
+    running: createRunningSessions(context.source.session.agent, Object.fromEntries(pairs)),
+    tools: new Map(), rows: [], places: new Map(),
     files: { ...offsets?.files }, knownSeq: stored.known.lastSeq,
     lastTime: (full ? undefined : stored.header?.last_event_at) ?? context.startedAt,
     sourceBase: sourceDigest(stored.offsets),
@@ -992,8 +1007,15 @@ export interface ReplayedRow {
   readonly fresh: RedactedText;
   /** True if the ingest splits the row into pieces, so the whole text is not the text of one event. */
   readonly split: boolean;
-  /** True if the rule for secret files drops the text of this tool row. */
+  /** True if the rule for secret files drops the text of this tool row, or the output of this call. */
   readonly hit: boolean;
+}
+
+export interface Replay {
+  /** The stored events as the source gives them now, by their key. */
+  readonly rows: ReadonlyMap<string, ReplayedRow>;
+  /** The entries of running sessions in `open_tool_pairs` whose later output the rule drops. */
+  readonly dropped: ReadonlySet<string>;
 }
 
 export interface ReplayRequest {
@@ -1015,9 +1037,7 @@ export interface ReplayRequest {
  * markers and the split of the ingest. A row counts only if its event key is equal to a stored one. A source of
  * another session, a source that can not be read or is over a limit, and the end of the consent give nothing.
  */
-export async function replayForm(
-  p: ProjectRef, request: ReplayRequest,
-): Promise<ReadonlyMap<string, ReplayedRow> | undefined> {
+export async function replayForm(p: ProjectRef, request: ReplayRequest): Promise<Replay | undefined> {
   const { source, sessionId, canRead } = request;
   const { way, agent, nativeId } = source.session;
   const own = sessionIdFor(way, agent, nativeId);
@@ -1030,7 +1050,10 @@ export async function replayForm(
   if (!read.ok) return undefined;
   const key = Buffer.from(state.value.hmac_key, 'hex');
   const context = { key, sessionId, source, clean: new Map<string, boolean>() };
-  const run = { open: restoreOpenPairs({}), tools: new Map<string, string>(), occurrences: new Map<string, number>() };
+  const run = {
+    open: restoreOpenPairs({}), running: createRunningSessions(agent, {}), tools: new Map<string, string>(),
+    occurrences: new Map<string, number>(),
+  };
   const rows = new Map<string, ReplayedRow>();
   let chars = 0;
   for (let chunks = 0; chunks < request.maxChunks; chunks += 1) {
@@ -1053,9 +1076,12 @@ export async function replayForm(
       if (!draft.hit && whole.text === REDACTION_DROP.text) continue;
       chars += whole.text.length;
       if (chars > request.maxChars) return undefined;
-      for (const uid of stored) rows.set(uid, { fresh: whole, split: texts.length > 1, hit: draft.hit });
+      for (const uid of stored) rows.set(uid, { fresh: whole, split: texts.length > 1, hit: draft.hit || draft.closes });
     }
-    if (chunk.value.done) return rows;
+    if (chunk.value.done) {
+      const dropped = Object.entries(run.running.snapshot()).flatMap(([key, hit]) => (hit ? [key] : []));
+      return { rows, dropped: new Set(dropped) };
+    }
   }
   return undefined;
 }

@@ -4,7 +4,7 @@ import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { FeedbackEvent, ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  agentSession, agentSource, called, replied, resulted, said,
+  agentSession, agentSource, called, polled, replied, resulted, running, said,
 } from '../../../tests/helpers/agent-session.js';
 import type { AgentSpec } from '../../../tests/helpers/agent-session.js';
 import { PROJECT_ID, initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -727,6 +727,71 @@ describe('a session of another agent', () => {
 
     expect(texts()[1]).toBe(LISTED_FILE_DROP);
     expect(leaks('opaque')).toEqual([]);
+  });
+
+  describe('with a command that still runs', () => {
+    const later = [polled('c2', 7), resulted('c2', 'opaque late text')];
+    const openPairs = () => unwrap(readSource(p, paths()))?.files['main']?.open_tool_pairs;
+
+    it('drops the stored later output of a command that it now judges as a hit', async () => {
+      await store([older(called('c1', 'cat .env')), resulted('c1', running(7, 'opaque first text')), ...later]);
+      setSide({ tools: '0' });
+      expect(texts()[3]).toBe('opaque late text');
+
+      unwrap(await rerun());
+
+      expect([texts()[1], texts()[3]]).toEqual([LISTED_FILE_DROP, LISTED_FILE_DROP]);
+      expect(leaks('opaque')).toEqual([]);
+    });
+
+    it('keeps the stored later output of a clean command', async () => {
+      await store([called('c1', 'ls src'), resulted('c1', running(7)), ...later]);
+      setSide({ tools: '0' });
+
+      unwrap(await rerun());
+
+      expect(texts()[3]).toBe('opaque late text');
+    });
+
+    it('drops the later output that it judges by the uncut call of the source', async () => {
+      const rows = [called('c1', HIDDEN), resulted('c1', running(7)), ...later];
+      await store([older(rows[0] as FormRow), ...rows.slice(1)]);
+      setSide({ tools: '0' });
+
+      unwrap(await rerun({ formSources: from(rows) }));
+
+      expect(texts()[3]).toBe(LISTED_FILE_DROP);
+      expect(leaks('opaque')).toEqual([]);
+    });
+
+    it.each([
+      ['the stored text', 'cat .env', () => ({})],
+      ['the source', HIDDEN, () => ({ formSources: from([called('c1', HIDDEN), resulted('c1', running(7))]) })],
+    ])('marks a session that it newly drops in the stored offsets, judged by %s', async (_kind, command, options) => {
+      const first = [older(called('c1', command)), resulted('c1', running(7))];
+      await store(first);
+      setSide({ tools: '0' });
+      expect(openPairs()).toEqual({ 'task:7': false });
+
+      unwrap(await rerun(options()));
+      expect(openPairs()).toEqual({ 'task:7': true });
+      await store([...first, ...later]);
+
+      expect(texts()[3]).toBe(LISTED_FILE_DROP);
+      expect(leaks('opaque')).toEqual([]);
+    });
+
+    it('drops the result of an open write_stdin call of a session that it newly drops', async () => {
+      const first = [older(called('c1', 'cat .env')), resulted('c1', running(7)), polled('c2', 7)];
+      await store(first);
+      setSide({ tools: '0' });
+
+      unwrap(await rerun());
+      await store([...first, resulted('c2', 'opaque late text')]);
+
+      expect(texts()[3]).toBe(LISTED_FILE_DROP);
+      expect(leaks('opaque')).toEqual([]);
+    });
   });
 
   describe('with a source', () => {

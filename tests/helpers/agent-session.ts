@@ -32,11 +32,22 @@ export const said = (text: string, { mark = 'later', imported = false, sub }: Sa
 export const replied = (text: string, { imported = false, sub }: Said = {}): FormRow =>
   ({ ...common(sub), type: 'answer', text, imported });
 
-export const called = (callId: string, command: string, { imported = false, sub }: Said = {}): FormRow => {
-  const input = { cmd: command };
-  const use = toolUseOf(unwrap(parseAgentKey('codex')), 'exec_command', input);
-  return { ...common(sub), type: 'tool_call', callId, tool: 'exec_command', use, input, imported };
+const toolCalled = (callId: string, tool: string, input: unknown, { imported = false, sub }: Said): FormRow => {
+  const use = toolUseOf(unwrap(parseAgentKey('codex')), tool, input);
+  return { ...common(sub), type: 'tool_call', callId, tool, use, input, imported };
 };
+
+export const called = (callId: string, command: string, said: Said = {}): FormRow =>
+  toolCalled(callId, 'exec_command', { cmd: command }, said);
+
+/** A call of Codex `write_stdin`, with its arguments as the text that Codex stores. */
+export const polled = (callId: string, sessionId: unknown, chars = '', said: Said = {}): FormRow =>
+  toolCalled(callId, 'write_stdin', JSON.stringify({ session_id: sessionId, chars, yield_time_ms: 10_000 }), said);
+
+/** The result of a Codex command that still runs: its header names the session. */
+export const running = (sessionId: number, output = ''): string =>
+  `Chunk ID: 00ab12\nWall time: 0.2500 seconds\nProcess running with session ID ${sessionId}\n` +
+  `Original token count: 0\nOutput:\n${output}`;
 
 export const resulted = (callId: string, text: string, { imported = false, sub }: Said = {}): FormRow =>
   ({ ...common(sub), type: 'tool_result', callId, text, imported });

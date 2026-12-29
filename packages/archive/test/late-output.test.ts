@@ -8,7 +8,7 @@ import {
   appendSourceFile, assistantEntry, jsonl, resultEntry, sourceFolder, toolUse, userEntry, writeSourceFile,
 } from '../../../tests/helpers/transcript.js';
 import { checkActiveProject } from '../src/project.js';
-import { MAX_TASKS, createLateOutput } from '../src/redact/late-output.js';
+import { MAX_TASKS, createLateOutput, createRunningSessions } from '../src/redact/late-output.js';
 import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
 import { repairAtStart } from '../src/store/repair.js';
 
@@ -101,6 +101,29 @@ describe('the judgement of a call for the output of a background command', () =>
     const next = createLateOutput(stored);
     const dropped = (id: string) => next.isDropped('BashOutput', JSON.stringify({ bash_id: id }));
     expect([dropped(HIT), dropped('b5n0'), dropped(`b5n${MAX_TASKS - 1}`)]).toEqual([true, true, false]);
+  });
+});
+
+describe('the running sessions of a Codex command', () => {
+  const header = (id: number) => `Process running with session ID ${id}\nOutput:\n`;
+  const poll = (id: number) => JSON.stringify({ session_id: id, chars: '' });
+
+  it('keeps the hits and the newest other sessions at the bound, and drops the output of one that it forgot', () => {
+    const running = createRunningSessions('codex', {});
+    running.learn(header(1), true);
+    for (let n = 0; n < MAX_TASKS; n += 1) running.learn(header(100 + n), false);
+    const stored = running.snapshot();
+    expect(Object.keys(stored)).toHaveLength(MAX_TASKS);
+    const next = createRunningSessions('codex', stored);
+    const dropped = (id: number) => next.drops('write_stdin', poll(id), false);
+    expect([dropped(1), dropped(100), dropped(99 + MAX_TASKS)]).toEqual([true, true, false]);
+  });
+
+  it('judges no call and keeps no session of an agent with no such tool', () => {
+    const running = createRunningSessions('pi', {});
+    running.learn(header(1), true);
+
+    expect([running.drops('write_stdin', poll(2), false), running.snapshot()]).toEqual([false, {}]);
   });
 });
 

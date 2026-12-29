@@ -6,7 +6,7 @@ import type {
 import { isOtherAgent } from '../agents/copies.js';
 import type { FormSource } from '../agents/form.js';
 import { refitPieces, replayForm } from '../agents/ingest.js';
-import type { ReplayedRow } from '../agents/ingest.js';
+import type { Replay, ReplayedRow } from '../agents/ingest.js';
 import { UNKNOWN_USE, toolTableOf, toolUseOf } from '../agents/tools.js';
 import type { ToolUse } from '../agents/tools.js';
 import { acceptedSourceFolders } from '../capture/backfill.js';
@@ -34,8 +34,8 @@ import { readSource, writeSource } from '../store/sources.js';
 import { raiseRecordGeneration, readState, writeState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
 import { LOCK_WAIT_MS } from '../store/writer.js';
-import { createLateOutput } from './late-output.js';
-import type { LateOutput } from './late-output.js';
+import { createLateOutput, createRunningSessions } from './late-output.js';
+import type { LateOutput, RunningSessions } from './late-output.js';
 import { RULESET_ID, RULESET_VERSION } from './rules.js';
 import { REDACTION_DROP, createRedactionRunner } from './runner.js';
 import type { RedactedText, RedactionRunner, ThreadRunner } from './runner.js';
@@ -451,7 +451,7 @@ function sideOfSession(p: ProjectRef, paths: SessionPaths): Result<SideFile | un
 /** The stored events of a session of another agent as its source gives them now, or nothing. */
 async function replaySource(
   context: Context, sessionId: SessionId, paths: SessionPaths, side: SideFile,
-): Promise<ReadonlyMap<string, ReplayedRow> | undefined> {
+): Promise<Replay | undefined> {
   const canRead = () => formSourcesFor(context) !== undefined;
   const located = formSourcesFor(context)?.(sessionId, canRead);
   if (located === undefined || !located.ok) return undefined;
@@ -470,27 +470,43 @@ interface Judged {
   readonly cut: boolean;
 }
 
+/** How the pass judges a stored call of one session, with what its earlier events said. */
+interface AgentRule {
+  readonly useOf: (tool: string, input: unknown) => ToolUse;
+  readonly running: RunningSessions;
+  /** The calls and the running sessions whose output goes, by their key in `open_tool_pairs`. */
+  readonly hits: Set<string>;
+}
+
 /**
  * Apply the rule for secret files to a stored event of another agent. The verdict on a call that the source gives
- * counts, because the source has the whole input. A hit on a call id drops each copy of its output.
+ * counts, because the source has the whole input. A hit on a call id drops each copy of its output, and each later
+ * output of a command that it left running.
  */
 function judgeAgentStored(
-  useOf: (tool: string, input: unknown) => ToolUse, hits: Set<string>, event: ArchiveEvent,
-  row: ReplayedRow | undefined,
+  { useOf, running, hits }: AgentRule, event: ArchiveEvent, row: ReplayedRow | undefined,
 ): Judged {
   const id = event.tool_use_id;
   const fresh = row === undefined || row.split ? undefined : row.fresh;
   const kept = { event, fresh, cut: false };
   if (row?.hit === true && id !== null) hits.add(id);
   if (event.kind === 'tool_result') {
-    if (id === null || !hits.has(id)) return kept;
+    if (id === null) return kept;
+    // The header of a stored result names the session of its command.
+    running.learn(event.text, hits.has(id));
+    if (!hits.has(id)) return kept;
     return { event: { ...event, text: LISTED_FILE_DROP, truncated: false }, fresh: undefined, cut: false };
   }
   const { tool } = event;
-  if (event.kind !== 'tool_use' || tool === null || row !== undefined) return kept;
+  if (event.kind !== 'tool_use' || tool === null) return kept;
+  if (row !== undefined) {
+    running.drops(tool, event.text, row.hit);
+    return kept;
+  }
   const verdict = judgeStoredAgentUse(input => useOf(tool, input), event.text);
-  if (!verdict.hit) return { event, fresh: undefined, cut: event.truncated };
-  if (id !== null) hits.add(id);
+  const closes = running.drops(tool, event.text, verdict.hit);
+  if (closes && id !== null) hits.add(id);
+  if (!verdict.hit) return { event, fresh: undefined, cut: !closes && event.truncated };
   const text = typeof verdict.input === 'string' ? verdict.input : JSON.stringify(verdict.input);
   return { event: { ...event, text }, fresh: undefined, cut: false };
 }
@@ -549,7 +565,9 @@ async function agentPass(context: Context, sessionId: SessionId, paths: SessionP
   // For each prompt that is stored in pieces, the count of its pieces, by the seq of the first one.
   const sizes = new Map((side?.prompts ?? []).flatMap(([first, size]) => (size > 1 ? [[first, size] as const] : [])));
   const redact = redactorOfPool(context.runners);
-  const hits = new Set<string>();
+  const hits = new Set(replayed?.dropped);
+  // With no known agent, the rule for the later output of a command holds too.
+  const rule: AgentRule = { useOf, hits, running: createRunningSessions(side?.agent ?? 'codex', {}) };
   let cut = 0;
   let held: Held | undefined;
   const release = async (): Promise<Result<string>> => {
@@ -557,7 +575,7 @@ async function agentPass(context: Context, sessionId: SessionId, paths: SessionP
     const { size, pieces } = held;
     held = undefined;
     // The whole text of the source goes into the pieces only if all of them are here.
-    const whole = pieces.length === size ? replayed?.get(pieces[0].source_uid)?.fresh : undefined;
+    const whole = pieces.length === size ? replayed?.rows.get(pieces[0].source_uid)?.fresh : undefined;
     return rewritePieces(redact, pieces, whole);
   };
   const line = async (event: ArchiveEvent): Promise<Result<string>> => {
@@ -572,12 +590,18 @@ async function agentPass(context: Context, sessionId: SessionId, paths: SessionP
       held = { size, pieces: [event] };
       return released;
     }
-    const judged = judgeAgentStored(useOf, hits, event, replayed?.get(event.source_uid));
+    const judged = judgeAgentStored(rule, event, replayed?.rows.get(event.source_uid));
     if (judged.cut) cut += 1;
     const rewritten = await rewriteEvent(redact, judged.event, judged.fresh);
     return rewritten.ok ? ok(released.value + rewritten.value) : rewritten;
   };
-  return ok({ line, end: release, dropped: hits, cut: () => cut });
+  const end = async (): Promise<Result<string>> => {
+    for (const [key, hit] of Object.entries(rule.running.snapshot())) {
+      if (hit) hits.add(key);
+    }
+    return release();
+  };
+  return ok({ line, end, dropped: hits, cut: () => cut });
 }
 
 /** The new events file of a session, in a temp file. A session with no events file has none. */
