@@ -420,6 +420,13 @@ describe('text from another agent', () => {
     expect(isTaskKey(storedNativeId(KEY, 'task:b1a2b3c4d'))).toBe(false);
   });
 
+  // The hash is a stored form, so it must not change. Each value is from OpenSSL: HMAC-SHA256 with the key, of the
+  // label `archive-side-v1`, a newline and the value, cut to 32 hex characters.
+  it('gives a fixed keyed hash for a native id and for a row type', () => {
+    expect(storedNativeId(KEY, 'two words')).toBe('h:57805c8968493094d0e3cc20b8b47a55');
+    expect(storedRowType(KEY, 'a new row')).toBe('h:3899e11c19267ae709bfe513d65bcd71');
+  });
+
   it('keeps a stored hash as it is', () => {
     const hashes = Array.from({ length: 200 }, (_, i) => storedNativeId(KEY, `no plain form ${i}`));
 
