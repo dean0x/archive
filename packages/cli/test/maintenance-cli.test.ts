@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ERROR_MESSAGES, NAMES, ok } from '@internal/contract';
+import { ERROR_MESSAGES, NAMES, ok, parseSessionId } from '@internal/contract';
 import type { ErrorCode, ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { checkAdoptable, storePath } from '../../archive/src/guards.js';
@@ -72,6 +72,21 @@ it('redact --rerun removes the raw value and reports stored-text mode without co
   expect(run).toMatchObject({ kind: 'clean', stdout: `redacted 1 session, 0 already current\n${storedMode}`, stderr: '' });
   expect(filesHolding(SECRET)).toEqual([]);
   expect(run.stdout + run.stderr).not.toContain(SECRET);
+});
+
+it('redact --rerun names a session of another agent with a cut call that it can not judge', () => {
+  // Ids of other agents have UUID version 8.
+  const other = unwrap(parseSessionId('f1b86540-9621-8645-8409-8b4c57e2bc82'));
+  const base = fixtureBatch(other, 0, 1, { redactionVersion: 0 });
+  const call = {
+    ...fixtureEvent(0, '{"cmd":"ls src'), kind: 'tool_use' as const, tool: 'exec_command', tool_use_id: 'c1', truncated: true,
+  };
+  unwrap(writeBatch(p, { ...base, events: [call] }, { indexer: createIndexer() }));
+
+  const run = cli(root, 'redact', '--rerun');
+
+  const named = `session ${other}: cut tool calls that could not be judged: 1. Their results stay.\n`;
+  expect(run).toMatchObject({ kind: 'clean', stdout: `redacted 1 session, 0 already current\n${storedMode}${named}`, stderr: '' });
 });
 
 it('redact --rerun reports only counts in a stand-alone project', () => {

@@ -20,6 +20,12 @@ export async function runRedact(args: readonly string[], context: RedactContext)
   const done = await rerunRedaction(project.value, context.env);
   if (!done.ok) return failure(done.error.code);
   const counts = `redacted ${counted(done.value.sessions, 'session')}, ${done.value.current} already current`;
-  if (done.value.sourceMode === 'stored') return success(counts, 'Stored text only. This can miss a secret cut at the text limit.');
-  return context.env[NAMES.consentFileEnv] === undefined ? success(counts) : success(counts, 'Uses source transcripts when available.');
+  // The user can delete such a session: the run could not tell if a result of it has to go.
+  const cut = (done.value.cut ?? []).map(({ sessionId, calls }) =>
+    `session ${sessionId}: cut tool calls that could not be judged: ${calls}. Their results stay.`);
+  if (done.value.sourceMode === 'stored') {
+    return success(counts, 'Stored text only. This can miss a secret cut at the text limit.', ...cut);
+  }
+  const uses = context.env[NAMES.consentFileEnv] === undefined ? [] : ['Uses source transcripts when available.'];
+  return success(counts, ...uses, ...cut);
 }
