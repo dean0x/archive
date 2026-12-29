@@ -98,20 +98,27 @@ function doomOf(file: SessionFile, dead: ReadonlySet<string>, temps: boolean): S
   return owner !== undefined && dead.has(owner.id) ? { file, id: owner.id, kind: 'temp' } : undefined;
 }
 
+/** `between` is called before the files of each session after the first one. */
 function purgeTombstoned(
   p: ProjectRef, files: readonly SessionFile[], dead: ReadonlySet<string>, progress: Progress, temps = false,
+  between?: () => void,
 ): Result<{ readonly purged: number; readonly untrusted: number }> {
-  // The temp files go first and the header goes last, so a crash leaves what the next start purges.
+  // One session at a time, in the order of `dead`: a forget lists a subagent session before its parent. In a session
+  // the temp files go first and the header goes last, so a crash leaves what the next start purges.
+  const rank = new Map([...dead].map((id, at) => [id, at] as const));
   const order = (doom: SessionDoom): number => (doom.kind === 'temp' ? -1 : DELETE_ORDER.indexOf(doom.kind));
   const doomed = files.flatMap(file => {
     const doom = doomOf(file, dead, temps);
     return doom === undefined ? [] : [doom];
-  }).sort((a, b) => order(a) - order(b));
+  }).sort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0) || order(a) - order(b));
   if (doomed.length === 0) return ok({ purged: 0, untrusted: 0 });
   const raised = progress.raise();
   if (!raised.ok) return raised;
   let untrusted = 0;
+  let session = doomed[0]?.id;
   for (const item of doomed) {
+    if (item.id !== session) between?.();
+    session = item.id;
     const path = sessionFilePath(item.file);
     if (!path.ok) return path;
     const removal = removeFile(p, path.value);
@@ -122,12 +129,15 @@ function purgeTombstoned(
 }
 
 /**
- * Delete the files of the listed sessions and every leftover temp file of theirs (contract 7.5, steps 2 and 4). The
- * caller holds the main lock and `maint.db`, so no live run owns a temp file of these sessions.
+ * Delete the files of the listed sessions and every leftover temp file of theirs (contract 7.5, steps 2 and 4), one
+ * session after another in the order of `ids`. The caller holds the main lock and `maint.db`, so no live run owns a
+ * temp file of these sessions.
  */
-export function removeSessionFiles(p: ProjectRef, ids: ReadonlySet<string>): Result<{ readonly purged: number; readonly untrusted: number }> {
+export function removeSessionFiles(
+  p: ProjectRef, ids: ReadonlySet<string>, between?: () => void,
+): Result<{ readonly purged: number; readonly untrusted: number }> {
   const files = listSessionFiles(p);
-  return files.ok ? purgeTombstoned(p, files.value, ids, { raise: () => ok(undefined) }, true) : files;
+  return files.ok ? purgeTombstoned(p, files.value, ids, { raise: () => ok(undefined) }, true, between) : files;
 }
 
 /**

@@ -26,7 +26,7 @@ export interface ForgetOptions {
   readonly now?: () => number;
   /** The clock of the hold deadline. */
   readonly clock?: () => number;
-  /** Called before each step. */
+  /** Called before each step. `tombstone` comes before each tombstone, and `delete` before the files of each session. */
   readonly onStep?: (step: ForgetStep) => void;
 }
 
@@ -78,12 +78,12 @@ function parseNames(input: unknown): Result<readonly string[]> {
 }
 
 /**
- * The sessions that a forget of these names has to delete, and the copies that it only names. A caller gives the
- * `sessions` of the plan to `forgetSessions`. It reads the store and changes nothing.
+ * The sessions that a forget of these names has to delete, and those that it only names. A caller gives the
+ * `sessions` of the plan to `forgetSessions`, in their order. It reads the store and changes nothing.
  */
 export function planForget(p: ProjectRef, input: unknown): Result<ForgetSelection> {
   const names = parseNames(input);
-  return names.ok ? selectForget(p, names.value) : names;
+  return names.ok ? selectForget(p, names.value, MAX_FORGET_SESSIONS) : names;
 }
 
 function deletedAt(now: () => number): Result<string> {
@@ -99,7 +99,7 @@ interface Locked {
 }
 
 /** Step 1 of contract 7.5 for every session that has no tombstone yet. The count is what this call appended. */
-function appendTombstones({ p, ids, stamp }: Locked, deadline: Deadline): Result<number> {
+function appendTombstones({ p, ids, options, stamp }: Locked, deadline: Deadline): Result<number> {
   const existing = readTombstones(p);
   if (!existing.ok) return existing;
   const known = new Set<string>(existing.value.map(tombstone => tombstone.session_id));
@@ -108,6 +108,7 @@ function appendTombstones({ p, ids, stamp }: Locked, deadline: Deadline): Result
     if (known.has(sessionId)) continue;
     const time = timeLeft(deadline);
     if (!time.ok) return time;
+    if (appended > 0) options.onStep?.('tombstone');
     const added = appendTombstone(p, { sessionId, reason: 'forget', deletedAt: stamp });
     if (!added.ok) return added;
     appended += 1;
@@ -147,7 +148,7 @@ function forgetLocked(
   options.onStep?.('delete');
   const time = timeLeft(deadline);
   if (!time.ok) return time;
-  const removed = removeSessionFiles(p, new Set<string>(ids));
+  const removed = removeSessionFiles(p, new Set<string>(ids), () => options.onStep?.('delete'));
   if (!removed.ok) return removed;
   // A file that fails its guard stays. The session is hidden, but a forget that left a file is not a success.
   if (removed.value.untrusted > 0) return err('UNTRUSTED_FILE');

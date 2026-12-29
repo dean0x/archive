@@ -1,24 +1,44 @@
 import { err, ok, parseSessionId } from '@internal/contract';
-import type { ArchiveEvent, ProjectRef, Result, SeqRange, SessionHeader, SessionId, SideFile } from '@internal/contract';
+import type {
+  ArchiveEvent, ProjectRef, Result, SeqRange, SessionHeader, SessionId, SideFile, Tombstone,
+} from '@internal/contract';
 import { fullSideLists, readSideFile, storedNativeId } from '../store/agent-file.js';
 import { scanAllHeaders } from '../store/headers.js';
+import { readHeld } from '../store/held.js';
 import { scanEventsFile } from '../store/jsonl.js';
 import { pathsForHeader } from '../store/paths.js';
 import { readState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
 import { promptDigest } from './identity.js';
+import { childrenOf, countBelow, deepestFirst, withBelow } from './subagents.js';
+import type { Parents } from './subagents.js';
 
 /**
  * Copies of sessions across agents. A certain copy has an import mark, a parent link or the same native id. Text alone
  * never makes one: two equal messages in a row only make a likely copy. A session from `archive add` joins neither.
+ * A forget also takes the subagent sessions below each session that it deletes.
  */
 
 /** What a forget of the named ids has to do, or the sessions that one native id fits. */
 export type ForgetSelection =
   | {
     readonly kind: 'plan';
-    /** Each named session, then each certain copy whose turns are all imported. */
+    /**
+     * Each named session, each certain copy whose turns are all imported, and the sessions below them, in the order of
+     * the delete: a session comes after all sessions below it.
+     */
     readonly sessions: readonly SessionId[];
+    /** The sessions in `sessions` that are below another one of them, and that the names do not give. */
+    readonly subagents: readonly SessionId[];
+    /**
+     * The highest subagent sessions that stay below a deleted one, because of a limit, each with the count of the
+     * sessions below it. A repeat of a forget also gives those below each forgotten session.
+     */
+    readonly left: readonly { readonly sessionId: SessionId; readonly below: number }[];
+    /** The stored parents of deleted subagent sessions that stay. */
+    readonly parents: readonly SessionId[];
+    /** Sessions of other agents that stay and have no readable side file, so their parent is not known. */
+    readonly unplaced: readonly SessionId[];
     /** Certain copies that hold turns of their own. */
     readonly kept: readonly SessionId[];
     readonly likely: readonly SessionId[];
@@ -51,8 +71,10 @@ export const isNextPiece = (last: ArchiveEvent, event: ArchiveEvent): boolean =>
 export const pieceSizes = (side: SideFile | undefined): ReadonlyMap<number, number> =>
   new Map((side?.prompts ?? []).flatMap(([first, size]) => (size > 1 ? [[first, size] as const] : [])));
 
-/** The side file of a session of another agent. A session of Claude Code has none. */
-// A side file that can not be read says nothing: the agent is not known, and the session joins no family by it.
+/**
+ * The side file of a session of another agent. A session of Claude Code has none. A side file that can not be read
+ * says nothing: the agent is not known, and the session joins no family by it.
+ */
 export function sideOf(p: ProjectRef, header: SessionHeader): SideFile | undefined {
   if (!isOtherAgent(header.session_id)) return undefined;
   const paths = pathsForHeader(header);
@@ -152,7 +174,9 @@ function linksOf(session: Session, key: Buffer): readonly string[] {
   const native = isOtherAgent(id) ? side?.native_id : id;
   return [
     `id:${id}`,
-    ...[side?.copy_of, header.forked_from].flatMap(parent => (parent === null || parent === undefined ? [] : [`id:${parent}`])),
+    // A subagent that started as a fork of its parent is not a copy of it: else its siblings would join by the parent.
+    ...[side?.copy_of, header.forked_from].flatMap(original =>
+      (original === null || original === undefined || original === side?.parent ? [] : [`id:${original}`])),
     // A plain native id and its stored hash are one link.
     ...(native === undefined ? [] : [`native:${native.startsWith('h:') ? native : storedNativeId(key, native, false)}`]),
   ];
@@ -244,32 +268,84 @@ function fitting(sessions: ReadonlyMap<SessionId, Session>, name: string, key: B
     .map(session => session.id);
 }
 
-function planOf(
-  p: ProjectRef, sessions: ReadonlyMap<SessionId, Session>, named: ReadonlySet<SessionId>, key: Buffer,
-): ForgetSelection {
+interface Store {
+  readonly p: ProjectRef;
+  readonly sessions: ReadonlyMap<SessionId, Session>;
+  readonly tombstones: readonly Tombstone[];
+  readonly parents: Parents;
+}
+
+const parentsOf = (sessions: ReadonlyMap<SessionId, Session>): Parents => new Map([...sessions.values()]
+  .flatMap(({ id, side }) => (side === undefined || side.parent === null ? [] : [[id, side.parent] as const])));
+
+/**
+ * The subagent sessions and other sessions that can hold text of the forget and are not deleted. A session with a
+ * tombstone is deleted already.
+ */
+function staying(
+  { p, sessions, tombstones, parents }: Store, named: ReadonlySet<SessionId>, ids: readonly SessionId[],
+): Pick<Extract<ForgetSelection, { kind: 'plan' }>, 'left' | 'parents' | 'unplaced'> {
+  const doomed = new Set(ids);
+  const dead = new Set(tombstones.map(tombstone => tombstone.session_id));
+  const stays = (id: SessionId): boolean => !doomed.has(id) && !dead.has(id);
+  // A repeat of a forget can not reach below a session that has no record now. A subagent session that was let in
+  // stays by the choice of the person.
+  const repeat = [...named].some(id => dead.has(id));
+  const forgotten = new Set(repeat
+    ? tombstones.filter(tombstone => tombstone.reason === 'forget').map(tombstone => tombstone.session_id)
+    : []);
+  const held = repeat ? readHeld(p) : undefined;
+  const letIn: ReadonlySet<string> = held?.ok === true ? held.value.letIn : new Set();
+  const children = childrenOf(parents);
+  const left = [...sessions.keys()].filter(id => {
+    const parent = parents.get(id);
+    if (parent === undefined || !stays(id)) return false;
+    return doomed.has(parent) || (forgotten.has(parent) && !letIn.has(id));
+  });
+  const stored = ids.flatMap(id => parents.get(id) ?? []).filter(id => sessions.has(id) && stays(id));
+  const unplaced = ids.some(isOtherAgent)
+    ? [...sessions.values()].filter(({ id, side }) => isOtherAgent(id) && side === undefined && stays(id))
+    : [];
+  return {
+    left: left.map(sessionId => ({ sessionId, below: countBelow(children, sessionId, stays) })),
+    parents: [...new Set(stored)],
+    unplaced: unplaced.map(session => session.id),
+  };
+}
+
+function planOf(store: Store, named: ReadonlySet<SessionId>, key: Buffer, maxSessions: number): ForgetSelection {
+  const { p, sessions, parents } = store;
   const family = familyOf(sessions, named, key);
   const imported = family.filter(session => onlyImported(p, session));
-  const ids = [...named, ...imported.map(session => session.id)];
+  // A named session and a certain copy take all sessions below them.
+  const roots = [...named, ...imported.map(session => session.id)];
+  const ids = deepestFirst(parents, withBelow(childrenOf(parents), roots, maxSessions));
+  const doomed = new Set(ids);
   const deleted = ids.flatMap(id => sessions.get(id) ?? []);
-  const kept = family.filter(session => !imported.includes(session));
-  const rest = [...sessions.values()].filter(session => !ids.includes(session.id) && !kept.includes(session));
+  const kept = family.filter(session => !doomed.has(session.id));
+  const rest = [...sessions.values()].filter(session => !doomed.has(session.id) && !kept.includes(session));
   const likely = likelyCopies(p, deleted, rest, key);
   const oldest = Math.min(...deleted.map(session => Date.parse(session.header.started_at)));
   const possible = rest.filter(session => !likely.includes(session) && (session.side?.imported.length ?? 0) > 0
     && Date.parse(session.header.started_at) > oldest);
   const idsOf = (list: readonly Session[]): readonly SessionId[] => list.map(session => session.id);
+  const subagents = ids.filter(id => {
+    const parent = parents.get(id);
+    return !named.has(id) && parent !== undefined && doomed.has(parent);
+  });
   return {
-    kind: 'plan', sessions: ids, kept: idsOf(kept), likely: idsOf(likely), possible: idsOf(possible),
-    agents: [...new Set(deleted.map(agentOf))],
+    kind: 'plan', sessions: ids, subagents, kept: idsOf(kept), likely: idsOf(likely), possible: idsOf(possible),
+    agents: [...new Set(deleted.map(agentOf))], ...staying(store, named, ids),
   };
 }
 
 /**
  * Turn the named ids into the sessions of a forget. A name is a full session id, or the native id of one session. A
  * full session id of a session or of a tombstone is taken as it is, and so is a session id that fits nothing. With no
- * session of another agent, only session ids are names, and no copy is looked for.
+ * session of another agent, only session ids are names, and no copy and no subagent is looked for. The subagents do
+ * not bring the sessions of the plan above `maxSessions`.
  */
-export function selectForget(p: ProjectRef, names: readonly string[]): Result<ForgetSelection> {
+export function selectForget(p: ProjectRef, names: readonly string[], maxSessions: number): Result<ForgetSelection> {
   const headers = scanAllHeaders(p);
   if (!headers.ok) return headers;
   if (!headers.value.some(header => isOtherAgent(header.session_id))) {
@@ -279,7 +355,10 @@ export function selectForget(p: ProjectRef, names: readonly string[]): Result<Fo
       if (!id.ok) return id;
       ids.add(id.value);
     }
-    return ok({ kind: 'plan', sessions: [...ids], kept: [], likely: [], possible: [], agents: [] });
+    return ok({
+      kind: 'plan', sessions: [...ids], subagents: [], kept: [], likely: [], possible: [], agents: [], left: [],
+      parents: [], unplaced: [],
+    });
   }
   const state = readState(p);
   if (!state.ok) return state;
@@ -302,5 +381,6 @@ export function selectForget(p: ProjectRef, names: readonly string[]): Result<Fo
     if (found === undefined) return err('BAD_INPUT');
     named.add(found);
   }
-  return ok(planOf(p, sessions, named, key));
+  const store: Store = { p, sessions, tombstones: tombstones.value, parents: parentsOf(sessions) };
+  return ok(planOf(store, named, key, maxSessions));
 }

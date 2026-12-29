@@ -146,9 +146,10 @@ describe('a certain copy', () => {
     captureIndexed(p, OTHER_SESSION, [{ text: FIRST }, { text: SECOND }], { forked_from: SESSION });
 
     // With Claude Code sessions only, a forget does as before.
-    expect(plan(SESSION)).toEqual(
-      { kind: 'plan', sessions: [SESSION], kept: [], likely: [], possible: [], agents: [] },
-    );
+    expect(plan(SESSION)).toEqual({
+      kind: 'plan', sessions: [SESSION], subagents: [], kept: [], likely: [], possible: [], agents: [], left: [],
+      parents: [], unplaced: [],
+    });
     expect(planForget(p, ['not-a-session-id'])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
   });
 
