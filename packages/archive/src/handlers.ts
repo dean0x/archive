@@ -52,7 +52,7 @@ export function createCaptureHandler(deps: CaptureDependencies): HookHandler {
     const state = pidState(p);
     if (!state.ok) return state;
     if (state.value === 'alive') return ok(undefined);
-    return deps.entry === undefined ? err('IO_ERROR') : spawn(p, { entry: deps.entry, env: deps.env });
+    return deps.entry === undefined ? err('IO_ERROR') : spawn(p, { entry: deps.entry, env: deps.env, reason: 'hook' });
   };
   return (event, payload, p: ProjectRef, _budget, policy) => {
     // When the hook parts do not resolve, the line would name a command that cannot run, so there is no line.

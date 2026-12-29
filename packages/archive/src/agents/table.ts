@@ -1,0 +1,128 @@
+import { isAbsolute, join, normalize } from 'node:path';
+import { err, ok } from '@internal/contract';
+import type { Result, SOURCE_KEYS } from '@internal/contract';
+
+/**
+ * The fixed facts of each agent: data and small pure functions. The hook parent loads this module through the start
+ * of the worker, so it imports only the contract and `node:path`.
+ */
+
+export interface AgentVariable {
+  readonly name: string;
+  /** The session paths below what the variable names, `''` for itself. `null`: the layout there is not known. */
+  readonly below: readonly string[] | null;
+}
+
+export interface AgentRow {
+  readonly key: (typeof SOURCE_KEYS)[number];
+  readonly product: string;
+  /** The variables that move the sessions of the agent. The first one that is set wins. */
+  readonly variables: readonly AgentVariable[];
+  /** The session paths below HOME with no variable, `*` for one name. `null`: the sessions are in the project. */
+  readonly place: readonly string[] | null;
+  /** An empty variable counts as not set. Without this, an empty variable is a bad value. */
+  readonly emptyIsUnset?: true;
+  /** The trust class: 1 has a proven mark of the person, 2 has none, 3 is a source in the project. */
+  readonly class: 1 | 2 | 3;
+  /** How lessons reach the agent. `null`: not decided yet. */
+  readonly wayOut: 'start-hook' | 'instructions' | 'first-search' | 'none' | null;
+  readonly mcp: 'command' | 'insert' | 'none' | null;
+  /** Our hook in the agent. `present`: the hooks that `init` installs in Claude Code. */
+  readonly hook: 'present' | 'insert' | 'file' | 'none' | null;
+  /** Only an active agent is read and set up. */
+  readonly active: boolean;
+}
+
+export type AgentTable = readonly AgentRow[];
+
+const at = (name: string, ...below: string[]): AgentVariable => ({ name, below });
+const unknownLayout = (name: string): AgentVariable => ({ name, below: null });
+const QWEN = ['projects/*/chats', 'projects/*/chats/archive'] as const;
+
+export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
+  {
+    key: 'claude-code', product: 'Claude Code', variables: [at('CLAUDE_CONFIG_DIR', 'projects')],
+    place: ['.claude/projects'], emptyIsUnset: true, class: 1, wayOut: 'start-hook', mcp: 'command', hook: 'present',
+    active: true,
+  },
+  {
+    key: 'codex', product: 'Codex', variables: [at('CODEX_HOME', 'sessions', 'archived_sessions')],
+    place: ['.codex/sessions', '.codex/archived_sessions'], class: 2, wayOut: null, mcp: 'command', hook: 'none',
+    active: false,
+  },
+  {
+    key: 'opencode', product: 'OpenCode',
+    variables: [at('OPENCODE_DB', ''), at('XDG_DATA_HOME', 'opencode/opencode.db')],
+    place: ['.local/share/opencode/opencode.db'], class: 2, wayOut: 'instructions', mcp: 'command', hook: 'none',
+    active: false,
+  },
+  {
+    key: 'goose', product: 'Goose', variables: [unknownLayout('GOOSE_PATH_ROOT')],
+    place: ['.local/share/goose/sessions/sessions.db'], class: 2, wayOut: 'instructions', mcp: 'insert', hook: 'none',
+    active: false,
+  },
+  {
+    key: 'pi', product: 'Pi',
+    variables: [at('PI_CODING_AGENT_SESSION_DIR', ''), unknownLayout('PI_CODING_AGENT_DIR')],
+    place: ['.pi/agent/sessions'], class: 2, wayOut: null, mcp: 'command', hook: 'none', active: false,
+  },
+  {
+    key: 'kimi-code', product: 'Kimi Code', variables: [at('KIMI_CODE_HOME', '')],
+    place: ['.kimi-code'], class: 2, wayOut: null, mcp: 'insert', hook: 'none', active: false,
+  },
+  {
+    key: 'qwen-code', product: 'Qwen Code', variables: [at('QWEN_RUNTIME_DIR', ...QWEN), at('QWEN_HOME', ...QWEN)],
+    place: QWEN.map(path => `.qwen/${path}`), class: 2, wayOut: 'start-hook', mcp: 'command', hook: 'insert',
+    active: false,
+  },
+  {
+    key: 'gemini-cli', product: 'Gemini CLI', variables: [at('GEMINI_CLI_HOME', 'tmp/*/chats')],
+    place: ['.gemini/tmp/*/chats'], class: 2, wayOut: 'start-hook', mcp: 'command', hook: 'insert', active: false,
+  },
+  {
+    key: 'crush', product: 'Crush', variables: [unknownLayout('CRUSH_GLOBAL_DATA'), unknownLayout('XDG_DATA_HOME')],
+    place: null, class: 3, wayOut: 'instructions', mcp: 'insert', hook: 'none', active: false,
+  },
+  {
+    key: 'cline', product: 'Cline',
+    variables: [at('CLINE_SESSION_DATA_DIR', ''), unknownLayout('CLINE_DATA_DIR'), unknownLayout('CLINE_DIR')],
+    place: ['.cline/data/sessions'], class: 2, wayOut: 'first-search', mcp: 'command', hook: 'none', active: false,
+  },
+  {
+    key: 'aider', product: 'Aider', variables: [],
+    place: null, class: 3, wayOut: 'none', mcp: 'none', hook: 'none', active: false,
+  },
+  {
+    key: 'copilot-cli', product: 'Copilot CLI', variables: [at('COPILOT_HOME', 'session-state/*/events.jsonl')],
+    place: ['.copilot/session-state/*/events.jsonl'], class: 2, wayOut: 'start-hook', mcp: 'command', hook: 'file',
+    active: false,
+  },
+]);
+
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+/** A value that can name a folder or file of an agent: an absolute path in normal form, with no control character. */
+export function isHomePath(value: string): boolean {
+  return isAbsolute(value) && normalize(value) === value && !CONTROL.test(value);
+}
+
+/** The names of the variables that move the sessions of the active agents. */
+export function activeVariables(table: AgentTable = AGENT_TABLE): readonly string[] {
+  return table.filter(row => row.active).flatMap(row => row.variables.map(variable => variable.name));
+}
+
+/**
+ * The session paths of an agent in this environment. A variable that is set moves them: a bad value gives `BAD_INPUT`
+ * and never the default place. `null` when the table has no path for this case.
+ */
+export function sessionPlaces(row: AgentRow, env: NodeJS.ProcessEnv): Result<readonly string[] | null> {
+  for (const { name, below } of row.variables) {
+    const value = env[name];
+    if (value === undefined || (value === '' && row.emptyIsUnset)) continue;
+    if (!isHomePath(value)) return err('BAD_INPUT');
+    return ok(below === null ? null : below.map(path => join(value, path)));
+  }
+  if (row.place === null) return ok(null);
+  const home = env['HOME'];
+  return home !== undefined && isHomePath(home) ? ok(row.place.map(path => join(home, path))) : err('BAD_INPUT');
+}
