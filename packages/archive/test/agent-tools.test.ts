@@ -79,6 +79,59 @@ describe('the tool tables', () => {
     });
   });
 
+  // The side file of a session keeps the version of the table that judged its rows. If this test fails because you
+  // changed the entries of an agent, raise the version of that agent in `tools.ts`. Then put the new version and the new
+  // entries here.
+  it('binds the entries of each table to its version', () => {
+    const named = (entry: object, ...names: string[]) => Object.fromEntries(names.map(name => [name, entry]));
+    const noTable = { version: '1', tools: {} };
+    const expected = {
+      'claude-code': {
+        version: '1',
+        tools: {
+          ...named({ class: 'read' }, 'Read', 'NotebookRead', 'Grep'),
+          ...named({ class: 'write' }, 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'),
+          ...named({ class: 'shell' }, 'Bash'),
+          ...named(
+            { class: 'other' },
+            'Agent', 'AskUserQuestion', 'BashOutput', 'CronCreate', 'CronDelete', 'CronList', 'EnterPlanMode',
+            'EnterWorktree', 'ExitPlanMode', 'ExitWorktree', 'Glob', 'KillBash', 'KillShell', 'LS', 'ListAgents',
+            'PushNotification', 'RemoteTrigger', 'ReportFindings', 'ScheduleWakeup', 'SendMessage', 'Skill',
+            'SlashCommand', 'StructuredOutput', 'SubagentHandback', 'Task', 'TaskCreate', 'TaskGet', 'TaskList',
+            'TaskOutput', 'TaskStop', 'TaskUpdate', 'TodoRead', 'TodoWrite', 'ToolSearch', 'WebFetch', 'WebSearch',
+            'Workflow',
+          ),
+        },
+      },
+      codex: {
+        version: '1',
+        tools: { exec_command: { class: 'shell', commands: 'cmd' }, apply_patch: { class: 'write', patch: true } },
+      },
+      opencode: {
+        version: '1',
+        tools: { bash: { class: 'shell', commands: 'command' }, read: { class: 'read', paths: { field: 'filePath' } } },
+      },
+      pi: { version: '1', tools: { bash: { class: 'shell', commands: 'command' } } },
+      cline: {
+        version: '1',
+        tools: {
+          read_files: { class: 'read', paths: { field: 'files', of: 'path' } },
+          run_commands: { class: 'shell', commands: 'commands' },
+          file: { class: 'read', paths: { field: 'path' } },
+        },
+      },
+      goose: noTable, 'kimi-code': noTable, 'qwen-code': noTable, 'gemini-cli': noTable, crush: noTable,
+      aider: noTable, 'copilot-cli': noTable,
+    };
+
+    const tables = SOURCE_KEYS.map(key => {
+      const { version, tools } = toolTableOf(agent(key));
+      return [key, { version, tools: Object.fromEntries(tools) }] as const;
+    });
+
+    expect(Object.fromEntries(tables)).toEqual(expected);
+  });
+
   it.each(ENV_READS)('leaves no value of the env file for each tool of %s', (from, samples) => {
     expect(Object.keys(samples)).toEqual([...toolTableOf(from).tools.keys()]);
     for (const [tool, forms] of Object.entries(samples)) {
