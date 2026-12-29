@@ -5,14 +5,28 @@ import { basename, join, relative } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { assertScratchPath, createScratch } from '../../../../tests/helpers/agent-scratch.js';
 import type { Exit, Scratch } from '../../../../tests/helpers/agent-scratch.js';
+import type { ProjectRef } from '@internal/contract';
 import { connectAppServer } from '../../../../tests/helpers/codex-app-server.js';
 import type { AppServer, Message } from '../../../../tests/helpers/codex-app-server.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall, Reply } from '../../../../tests/helpers/fake-model.js';
+import { linearRunner } from '../../../../tests/helpers/agent-session.js';
+import { initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
+import { storedEvents } from '../../../../tests/helpers/session-capture.js';
+import { codexSource } from '../../src/agents/codex.js';
+import { ingestSession } from '../../src/agents/ingest.js';
+import { storePath } from '../../src/guards.js';
+import { checkActiveProject } from '../../src/project.js';
+import { readSideFile } from '../../src/store/agent-file.js';
+import { findHeader } from '../../src/store/headers.js';
+import { pathsForHeader } from '../../src/store/paths.js';
+import { repairAtStart } from '../../src/store/repair.js';
+import { readState } from '../../src/store/state.js';
 
 // An opt-in probe of the real Codex program. It runs only with ARCHIVE_PROOF=1. It installs one exact version into a
 // scratch folder, runs `codex exec` once and then `codex app-server` against a model server on this machine, and reads
-// the session files. Each test states a fact that such a run showed. All text is invented.
+// the session files, also with the reader of the product. Each test states a fact that such a run showed. All text is
+// invented.
 
 const ACTIVE = process.env.ARCHIVE_PROOF === '1';
 const VERSION = '0.180.0';
@@ -176,6 +190,33 @@ describe.runIf(ACTIVE)(`codex exec ${VERSION}`, () => {
 
 });
 
+/** A new project store of this repository, for what the reader takes from the files of a run. */
+function newStore(): ProjectRef {
+  const project = unwrap(checkActiveProject(initializedRoot()));
+  unwrap(repairAtStart(project));
+  return project;
+}
+
+/** Read the files of one thread with the reader of the product, and store what it gives. */
+async function readInto(project: ProjectRef, files: readonly string[]) {
+  const key = Buffer.from(unwrap(readState(project)).hmac_key, 'hex');
+  const source = unwrap(codexSource({ files, key }));
+  const result = unwrap(await ingestSession(project, source, { runner: linearRunner }));
+  const paths = unwrap(pathsForHeader(unwrap(findHeader(project, result.sessionId))));
+  const side = unwrap(readSideFile(project, paths));
+  if (side.state !== 'known') throw new Error(`side file is ${side.state}`);
+  return { result, side: side.side, paths, events: storedEvents(project, result.sessionId) };
+}
+
+type Read = Awaited<ReturnType<typeof readInto>>;
+
+const textsOf = (read: Read, kind: string): string[] => read.events.filter(event => event.kind === kind).map(event => event.text);
+const marksOf = (read: Read): string[] => read.side.prompts.map(([, , mark]) => mark);
+/** The texts of the events that are marked as undone. */
+const undoneOf = (read: Read): string[] => read.events
+  .filter(event => read.side.undone.some(([from, to]) => event.seq >= from && event.seq <= to))
+  .map(event => event.text);
+
 // A command that still runs when its first result comes. A later call of `write_stdin` brings back its output.
 const SLOW_COMMAND = 'sleep 3; echo Invented late line.';
 const SLOW_ARGUMENTS = JSON.stringify({ cmd: SLOW_COMMAND, yield_time_ms: 250 });
@@ -185,6 +226,7 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}, a command that goes on`, ()
   let scratch: Scratch;
   let model: FakeModel;
   let rows: Row[] = [];
+  let file = '';
   let sessionId = '';
   let writeStdin: Readonly<Record<string, any>> | undefined;
   const asked: unknown[] = [];
@@ -233,7 +275,8 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}, a command that goes on`, ()
     const started = await server.call('turn/start', { threadId: thread.thread.id, input: [{ type: 'text', text: PROMPT }] });
     await server.notice('turn/completed', params => params.turn.id === started.turn.id);
     await server.close();
-    rows = readFileSync(thread.thread.path, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Row);
+    file = thread.thread.path;
+    rows = readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Row);
     const listed = (model.requests.find(request => Array.isArray(request.body.tools))?.body.tools ?? []) as any[];
     writeStdin = listed.find(tool => tool.name === 'write_stdin');
   }, 600_000);
@@ -277,6 +320,21 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}, a command that goes on`, ()
     expect(result?.output).toMatch(
       /^Chunk ID: \w+\nWall time: [\d.]+ seconds\nProcess exited with code 0\nOriginal token count: \d+\nOutput:\nInvented late line\.\n$/u,
     );
+  });
+
+  it('gives the reader the later output of the clean command, and no unknown row', async () => {
+    const project = newStore();
+    try {
+      const read = await readInto(project, [file]);
+      expect(read.side.unknown).toEqual([]);
+      expect(read.events.map(event => [event.kind, event.tool])).toEqual([
+        ['system', null], ['tool_use', 'exec_command'], ['tool_result', 'exec_command'], ['tool_use', 'write_stdin'],
+        ['tool_result', 'write_stdin'], ['assistant', null],
+      ]);
+      expect(textsOf(read, 'tool_result')[1]).toContain('Invented late line.');
+    } finally {
+      rmSync(project.root, { recursive: true });
+    }
   });
 });
 
@@ -350,6 +408,8 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}`, () => {
   const turnStatuses: string[] = [];
   let migration: Exit;
   let legacyBefore: Row[] = [];
+  /** The bytes of the legacy file before the migration rewrites it. */
+  let legacyBytes = '';
   let paginated: Row[] = [];
   let migrated: Row[] = [];
   /** The session files before the migration, after it, and after the last server. */
@@ -487,7 +547,8 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}`, () => {
 
     const legacy = sessions.get('legacy')!;
     legacyBefore = rowsOf(legacy.file);
-    paginated = rowsOf(sessions.get('paginated')!.file);
+    legacyBytes = readFileSync(legacy.file, 'utf8');
+    paginated =rowsOf(sessions.get('paginated')!.file);
     filesBefore = rolloutFiles();
     await watch(legacy, 'migrate', async () => {
       migration = await scratch.run(binary, ['migrate-rollouts', '--apply', '--json'], { env, cwd: scratch.work, timeoutMs: 60_000 });
@@ -803,5 +864,90 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}`, () => {
   it('wrote no .zst file, also not for files that were 40 days old', () => {
     expect(filesAged.filter(name => name.endsWith('.zst'))).toEqual([]);
     expect(filesAged).toEqual(filesAfter);
+  });
+
+  // The reader of the product on the files of this run: the checks of form, typed and change.
+
+  /** Each prompt of one session, as the one text that the store must hold, in the order of the turns. */
+  const PROMPTS = [
+    PROMPT, PART_ONE + PART_TWO, PICTURE_PROMPT, 'Invented patch prompt.', 'Invented big prompt.', 'Invented helper prompt.',
+    'Invented prompt after resume.', 'Invented prompt after compact.', 'Invented prompt to take back.',
+    'Invented prompt after revert.',
+  ];
+  const ANSWERS = [
+    ...['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'].map(count => `Invented answer ${count}.`),
+    'Invented answer to take back.', 'Invented answer nine.',
+  ];
+  const threadFiles = (mode: Mode): string[] => {
+    const { threadId } = sessions.get(mode)!;
+    return filesAfter.filter(name => name.includes(threadId)).map(name => join(codexHome, name));
+  };
+  const checkForm = (read: Read): void => {
+    expect(read.side.unknown).toEqual([]);
+    expect(textsOf(read, 'system')).toEqual(expect.arrayContaining(PROMPTS));
+    expect(read.side.prompts.length).toBe(PROMPTS.length);
+    expect(textsOf(read, 'assistant')).toEqual(ANSWERS);
+    expect(textsOf(read, 'summary')).toEqual([expect.stringContaining('Invented summary one.')]);
+    expect(textsOf(read, 'tool_use')).toHaveLength(5);
+    expect(textsOf(read, 'tool_result')).toHaveLength(5);
+    expect(read.events.filter(event => event.text.includes(ENV_VALUE))).toEqual([]);
+    expect(read.events.filter(event => event.text.includes(PNG))).toEqual([]);
+    expect(read.side.dropped.pictures).toBe(2);
+  };
+
+  it('reads a legacy file with each invented text one time, and adds no event after the migration', async () => {
+    const project = newStore();
+    const folder = mkdtempSync(join(scratch.folder('tmp'), 'legacy-'));
+    const before = join(folder, basename(sessions.get('legacy')!.file));
+    writeFileSync(before, legacyBytes);
+    try {
+      const first = await readInto(project, [before]);
+      checkForm(first);
+      expect(marksOf(first)).toEqual(['first', ...PROMPTS.slice(1).map(() => 'later')]);
+      expect(await readInto(project, [before])).toMatchObject({ result: { added: 0 } });
+
+      const after = await readInto(project, threadFiles('legacy'));
+      expect(after.result).toMatchObject({ added: 0, fromStart: true });
+      expect(after.events).toEqual(first.events);
+      expect(after.side.unknown).toEqual([]);
+      expect(marksOf(after)).toEqual(marksOf(first));
+    } finally {
+      rmSync(project.root, { recursive: true });
+    }
+  });
+
+  it('reads a paginated thread and its revert file with each invented text one time, and marks the turn taken back', async () => {
+    const project = newStore();
+    try {
+      const files = threadFiles('paginated');
+      expect(files).toHaveLength(2);
+      const read = await readInto(project, files);
+      checkForm(read);
+      expect(undoneOf(read)).toEqual(expect.arrayContaining(['Invented prompt to take back.', 'Invented answer to take back.']));
+      expect(undoneOf(read)).not.toContain('Invented prompt after revert.');
+      expect(await readInto(project, files)).toMatchObject({ result: { added: 0, fromStart: false } });
+      rmSync(storePath(project, read.paths.source));
+      expect(await readInto(project, files)).toMatchObject({ result: { added: 0, fromStart: true } });
+    } finally {
+      rmSync(project.root, { recursive: true });
+    }
+  });
+
+  it('stores the prompt of a subagent as not from a person, in a session of its own', async () => {
+    const project = newStore();
+    try {
+      const ids = new Set<string>();
+      const names = filesAfter.filter(file => file.endsWith('.jsonl'));
+      for (const name of names.filter(file => meta(rowsOf(join(codexHome, file))).thread_source === 'subagent')) {
+        const read = await readInto(project, [join(codexHome, name)]);
+        ids.add(read.result.sessionId);
+        expect(read.side.unknown).toEqual([]);
+        expect(marksOf(read)).toEqual(['no']);
+        expect(textsOf(read, 'system')).toContain(SUB_PROMPT);
+      }
+      expect(ids.size).toBe(2);
+    } finally {
+      rmSync(project.root, { recursive: true });
+    }
   });
 });
