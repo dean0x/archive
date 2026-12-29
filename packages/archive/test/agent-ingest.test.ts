@@ -15,6 +15,7 @@ import type { FormHooks, FormSpec } from '../../../tests/helpers/form-source.js'
 import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { CONTEXT_FRAME } from '../../curation/src/core/render.js';
+import { firstDigests } from '../src/agents/copies.js';
 import type { FormRow, FormSession } from '../src/agents/form.js';
 import { eventHash, promptDigest } from '../src/agents/identity.js';
 import type { EventRow } from '../src/agents/identity.js';
@@ -419,6 +420,20 @@ describe('marks', () => {
     expect(events()[0]).toMatchObject({ kind: 'system' });
     expect(side().prompts).toEqual([[1, 1, 'no']]);
     expect(header().title).toBe('');
+  });
+
+  // The reply of the first search of another agent: the lessons of the project, then what the search gives.
+  it.each([
+    ['with a hit', () => renderEntries([{
+      sessionId: SESSION, seq: 1, ts: AT, kind: 'user', agent: 'main', tool: null, head: null, branch: null, text: 'hi',
+    }])],
+    ['with no hit', () => renderEntries([])],
+  ])('does not take a reply of a search with lessons %s back as new text', async (_name, found) => {
+    await ingest(spec([prompt(`${CONTEXT_FRAME}lesson: Use tabs.\n\n${found()}`)]));
+
+    expect(events()[0]).toMatchObject({ kind: 'system' });
+    expect(side().prompts).toEqual([[1, 1, 'no']]);
+    expect(firstDigests(p, [SESSION], 8).held).toEqual([]);
   });
 
   it('knows each frame that the present renderers write', () => {

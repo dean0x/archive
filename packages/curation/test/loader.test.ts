@@ -6,6 +6,7 @@ import type { HookPayload, ProjectRef } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEVFLOW_DIR } from '../src/core/devflow-config.js';
 import { INDEX_FILE, INDEX_MAX_BYTES } from '../src/core/hook-files.js';
+import { sessionLessons } from '../src/index.js';
 import { CONTEXT_FRAME, MAX_CONTEXT_CHARS, MAX_INDEX_LINES } from '../src/core/render.js';
 import type { Store } from '../src/shell/db.js';
 import { commands } from '../src/shell/commands.js';
@@ -521,5 +522,38 @@ describe('the strict read of the index file', () => {
 
     expect(result).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
     expect(opens.filter(path => path.endsWith(INDEX_FILE))).toEqual([]);
+  });
+});
+
+describe('the lessons for the server of another agent', () => {
+  const env = { PATH: '/usr/bin' };
+
+  it('gives the checked index text as it is, and starts no worker', () => {
+    const rig = loadOnly();
+
+    expect(sessionLessons(rig.project.project, env)).toBe(INDEX_TEXT);
+    expect(rig.launches).toEqual([]);
+  });
+
+  it.each([
+    ['a process with the recursion guard', (rig: Rig) => ({ rig, env: { ...env, [NAMES.internalEnv]: '' } })],
+    ['a project with no install record', () => ({ rig: makeRig({ installed: false }), env })],
+    ['a project with no index file', () => ({ rig: makeRig(), env })],
+    ['an index file of another project', (rig: Rig) => {
+      writeIndex(rig.project, INDEX_TEXT, { project: OTHER_ID as never });
+      return { rig, env };
+    }],
+    ['an index file that other accounts can write', (rig: Rig) => {
+      chmodSync(indexPath(rig), 0o666);
+      return { rig, env };
+    }],
+    ['a damaged index file', (rig: Rig) => {
+      writeFileSync(indexPath(rig), '{', { mode: 0o600 });
+      return { rig, env };
+    }],
+  ] as const)('gives no text and no error for %s', (_name, make) => {
+    const { rig, env: processEnv } = make(loadOnly());
+
+    expect(sessionLessons(rig.project.project, processEnv)).toBeUndefined();
   });
 });

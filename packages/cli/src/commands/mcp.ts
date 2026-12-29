@@ -1,6 +1,7 @@
 import type { Writable } from 'node:stream';
 import { checkActiveProject, runAgentMcpServer, runMcpServer } from '@internal/archive';
 import type { AgentServerOptions, AgentTable } from '@internal/archive';
+import { sessionLessons } from '@dean0x/curation';
 import { NAMES } from '@internal/contract';
 import { failure, success } from './types.js';
 import type { CommandResult } from './types.js';
@@ -45,6 +46,7 @@ async function serveAgent(agent: string, context: McpContext): Promise<CommandRe
   const served = await runAgentMcpServer(agent, { input, output }, {
     env,
     cwd: context.cwd ?? (() => process.cwd()),
+    lessons: p => sessionLessons(p, env),
     ...(table === undefined ? {} : { table }),
     ...(after === undefined ? {} : { after }),
   });

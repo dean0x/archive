@@ -4,7 +4,8 @@ import type { Doctor, ForgetParticipant, Install, ProjectRef, PurgeParticipant, 
 import type { CuratorModel } from './core/model.js';
 import type { CliContext, CliResult } from './shell/cli.js';
 import { hookArchive } from './shell/hook-archive.js';
-import { createCurationHandlers } from './shell/hooks.js';
+import { createCurationHandlers, lessonsText } from './shell/hooks.js';
+import type { HookEnv } from './shell/hooks.js';
 import { createLauncher } from './shell/launch.js';
 import type { Lifecycle } from './shell/lifecycle.js';
 import type { NotesContext } from './shell/notes.js';
@@ -23,6 +24,15 @@ export function createHandlers({ entry }: { readonly entry: string | undefined }
     entry,
     outside: [tmpdir(), homedir(), '/'],
   });
+}
+
+/**
+ * The lessons of the project for the server of another agent: the checked index text, its data frame first. A project
+ * that gives a hook no text gives none here, and so does a file that is missing, refused or damaged.
+ */
+export function sessionLessons(p: ProjectRef, env: HookEnv): string | undefined {
+  const text = lessonsText(p, { archive: hookArchive, env: () => env });
+  return text.ok ? text.value : undefined;
 }
 
 let loaded: Lifecycle | undefined;

@@ -1,4 +1,4 @@
-import { cpSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,12 @@ import { SUPPORTED_PROTOCOL_VERSIONS } from '../../archive/src/mcp/server.js';
 import { MAX_LINE_BYTES } from '../../archive/src/mcp/frames.js';
 import { writeProjectMode } from '../../archive/src/install/project-mode.js';
 import { withLock } from '../../archive/src/lock.js';
+import { encodeIndexFile } from '../../curation/src/core/hook-files.js';
+import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../../curation/src/core/install.js';
+import { CONTEXT_FRAME } from '../../curation/src/core/render.js';
+import { itemId } from '../../curation/test/fixtures/curation-store.js';
+import { writeGuarded } from '../../curation/src/shell/guarded-file.js';
+import { archive } from '../../curation/src/shell/ports.js';
 import {
   activeTable, initialized, listTools, rootsClient, rootsReply, rootsRequest, servedProject,
 } from '../../../tests/helpers/agent-server.js';
@@ -230,4 +236,32 @@ it.each([
   expect(run).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   expect(lines(run.stdout)).toEqual(quietReplies);
   expect(snapshot(cwd, [NAMES.gitDir])).toEqual(before);
+});
+
+const NOTE = 'lesson: Run the whole check before a commit.';
+
+/** Give the project the install record and the index file that curation writes. */
+function withNotes({ root }: ServedProject): void {
+  // Curation uses the built archive, so the reference comes from that module.
+  const p = unwrap(archive.checkActiveProject(root));
+  const record = encodeInstallRecord({ path: '/a/b', dev: '1', ino: '2' });
+  unwrap(archive.writeAnchorSibling(p, INSTALL_RECORD_NAME, record));
+  mkdirSync(join(root, NAMES.dataDir, NAMES.curationDir), { recursive: true, mode: 0o700 });
+  const items = [{ id: itemId('note'), title: 'Title', body: 'Body', why: 'Reason' }];
+  const bytes = encodeIndexFile({ project: p.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}${NOTE}`, items });
+  if (!bytes.ok) throw new Error(bytes.error.code);
+  const written = writeGuarded(p, 'index.json', bytes.value, { archive });
+  if (!written.ok) throw new Error(written.error.code);
+}
+
+it.each([
+  ['instructions', 1], ['first-search', 1], [null, 1], ['start-hook', 0], ['none', 0],
+] as const)('gives the lessons of the project by the way %s: %s time in a session', async (way, times) => {
+  const served = listed();
+  withNotes(served);
+  const { replies } = await agentCommand(
+    { env: { HOME: served.home, PATH: process.env['PATH'] }, cwd: () => served.root, table: activeTable(way) },
+    [hello, search2, call(3, 'search', { query: 'rollback' }), call(4, 'show', { citation: `${SESSION.slice(0, 8)}#1` })],
+  );
+  expect(JSON.stringify(replies).split(NOTE).length - 1).toBe(times);
 });

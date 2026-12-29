@@ -8,7 +8,7 @@ import type { AgentRow, AgentTable } from '../agents/table.js';
 import { homeOf } from '../install/agent-entries.js';
 import { isListed, readMachineFile } from '../install/machine-file.js';
 import { checkActiveProject, checkInstallRoot, isManagedOnDisk, recheckProject } from '../project.js';
-import { INSTRUCTIONS, SEARCH_TOOL, TOOLS } from './instructions.js';
+import { SEARCH_TOOL, TOOLS, agentInstructions } from './instructions.js';
 import { createRootsGate } from './roots.js';
 import type { Dispatch, McpOffer, McpSession, Message, Timer } from './rpc.js';
 import type { RecallTools } from './server.js';
@@ -23,6 +23,8 @@ export interface AgentServerOptions {
   readonly cwd: () => string;
   readonly env: NodeJS.ProcessEnv;
   readonly table?: AgentTable;
+  /** The lessons of the project, their data frame first. The caller reads them: this package does not. */
+  readonly lessons?: (p: ProjectRef) => string | undefined;
   /** The timers of the server. A test gives its own. */
   readonly after?: Timer;
 }
@@ -92,17 +94,39 @@ export function openAgentSession(
   const served = servedProject(row, options);
   let quiet = served === undefined;
 
+  /** True until the first search that succeeds has taken the lessons. `initialize` decides it one time. */
+  let owedToSearch: boolean | undefined;
+
+  function lessonsOf(p: ProjectRef): string | undefined {
+    try {
+      return options.lessons?.(p);
+    } catch {
+      // Lessons that can not be read are no lessons, never a failed call.
+      return undefined;
+    }
+  }
+
   async function call(to: Served, name: string, args: Message): Promise<Result<string>> {
     if (!stillServed(to, agent)) return err('NOT_ACTIVE');
     const tools = toolsOf(to.p);
-    return name === SEARCH_TOOL ? tools.search(args) : tools.show(args);
+    if (name !== SEARCH_TOOL) return tools.show(args);
+    const found = await tools.search(args);
+    if (!found.ok || owedToSearch !== true) return found;
+    owedToSearch = false;
+    const lessons = lessonsOf(to.p);
+    return lessons === undefined ? found : ok(`${lessons}\n\n${found.value}`);
   }
 
   const offer: McpOffer = {
     hello(client) {
-      if (quiet) return { capabilities: {} };
-      if (Object.hasOwn(client, 'roots')) gate.declare();
-      return { capabilities: { tools: {} }, instructions: INSTRUCTIONS };
+      if (quiet || served === undefined) return { capabilities: {} };
+      const roots = Object.hasOwn(client, 'roots');
+      if (roots) gate.declare();
+      // A client with roots gets no lesson before they are known.
+      const way = roots && row.wayOut === 'instructions' ? 'first-search' : row.wayOut;
+      owedToSearch ??= way === 'first-search' || way === null;
+      const lessons = way === 'instructions' ? lessonsOf(served.p) : undefined;
+      return { capabilities: { tools: {} }, instructions: agentInstructions(lessons) };
     },
     tools: () => (quiet ? [] : TOOLS),
     call: (name, args) => (quiet || served === undefined ? undefined : call(served, name, args)),
