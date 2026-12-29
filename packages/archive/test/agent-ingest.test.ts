@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SIDE_LIST_MAX, err, ok, parseAddedAgent, parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, PromptMark, ProjectRef, SessionId, SideFile } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
 import { fixtureEvent } from '../../../tests/helpers/capture-batch.js';
@@ -37,6 +37,7 @@ import type { SessionPaths } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { readSource } from '../src/store/sources.js';
 import { readState, writeState } from '../src/store/state.js';
+import * as writer from '../src/store/writer.js';
 import { WRITE_STEPS, writeBatch } from '../src/store/writer.js';
 import type { WriteStep } from '../src/store/writer.js';
 
@@ -69,6 +70,7 @@ beforeEach(() => {
   redactions = 0;
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   rmSync(p.root, { recursive: true });
   for (const dir of barriers.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -940,8 +942,12 @@ describe('an id that only a rule of the runner finds', () => {
   it('keeps at most as many types of unknown rows as the side file holds', async () => {
     const many = Array.from({ length: SIDE_LIST_MAX.unknown + 5 }, (_, i) => unknownRow(`type_${i}`, i, 1));
 
+    // The writer cuts its list too. So the test reads the batch that the ingest gives to the writer.
+    const written = vi.spyOn(writer, 'writeBatch');
+
     await ingest(spec([prompt('start'), ...many]));
 
+    expect(written.mock.calls.map(([, batch]) => batch.side?.unknown.length)).toEqual([SIDE_LIST_MAX.unknown]);
     expect(side().unknown).toHaveLength(SIDE_LIST_MAX.unknown);
   });
 });
