@@ -330,6 +330,32 @@ describe('the limit of stored keys', () => {
   });
 });
 
+describe('the scan of the stored keys', () => {
+  it('gives IO_ERROR for a line with a damaged key, and changes no byte', async () => {
+    const rows = [prompt('a'), prompt('b'), prompt('c')];
+    await ingest(spec(rows));
+    const file = storePath(p, paths().events);
+    // The first line: a write reads only the newest lines, so only the scan meets this damage.
+    writeFileSync(file, readFileSync(file, 'utf8').replace(uids()[0]!, 'x'));
+    const before = readFileSync(file);
+
+    const again = await ingestSession(p, formSource(spec(rows, { reader: '2' })), { runner });
+
+    expect(again).toMatchObject({ ok: false, error: { code: 'IO_ERROR' } });
+    expect(readFileSync(file).equals(before)).toBe(true);
+  });
+
+  it('takes the key of a line, not a text that looks like one', async () => {
+    const looksLikeKey = `"source_uid":"${uid('invented', 0)}"`;
+    const rows = [prompt(looksLikeKey), prompt('b')];
+    await ingest(spec(rows));
+
+    const full = await ingest(spec(rows, { reader: '2' }));
+
+    expect([full.fromStart, full.added, texts()]).toEqual([true, 0, [looksLikeKey, 'b']]);
+  });
+});
+
 describe('marks', () => {
   it('stores only a typed prompt as user, and each mark in the side file', async () => {
     await ingest(spec([
