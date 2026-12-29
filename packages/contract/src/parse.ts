@@ -1,14 +1,19 @@
 import {
-  isAgentId, isCheckout, isCitation, isCommitSha, isEventAgent, isFileComponent, isHash,
-  isItemId, isProjectId, isRecallCitation, isSessionId, isSourceUid, parseFeedbackId, subagentFileId,
+  isAgentId, isCheckout, isCitation, isCommitSha, isEventAgent, isFileComponent, isHash, isItemId, isProjectId,
+  isRecallCitation, isRowTypeName, isSessionId, isSourceUid, isStoredNativeId, parseFeedbackId, subagentFileId,
 } from './ids.js';
+import { isAgentName } from './names.js';
 import { err, ok } from './result.js';
 import type { Result } from './result.js';
-import { EVENT_KINDS, FEEDBACK_KINDS, HOOK_EVENTS, HOOK_SOURCES, INSTALL_HOOKS_MAX } from './types.js';
+import {
+  AGENT_WAYS, DECISION_LIST_MAX, EVENT_KINDS, FEEDBACK_KINDS, HELD_DIGESTS_MAX, HOOK_EVENTS, HOOK_SOURCES, INSTALL_HOOKS_MAX,
+  MACHINE_LIST_MAX, PROMPT_MARKS, PROMPT_PIECES_MAX, SIDE_LIST_MAX,
+} from './types.js';
 import type {
-  ArchiveConfig, ArchiveEvent, ArchiveState, BackfillProgress, CursorOptions, EventKind, FeedbackEvent, FeedbackInput,
-  HookPayload, InstallHook, InstallState, ProjectFile, QueueItem, ReadEventsOptions, RecentSessionOptions, SearchParams,
-  SessionHeader, ShowParams, SourceFileOffset, SourceOffsets, Tombstone, WorkerPid,
+  AgentDecision, ArchiveConfig, ArchiveEvent, ArchiveState, BackfillProgress, CursorOptions, DecisionFile, DroppedCounts,
+  EventKind, FeedbackEvent, FeedbackInput, HeldLine, HookPayload, InstallHook, InstallState, MachineEntry, MachineFile,
+  MachineProject, ProjectFile, PromptEntry, QueueItem, ReadEventsOptions, RecentSessionOptions, ReplacedPair, SearchParams,
+  SeqRange, SessionHeader, ShowParams, SideFile, SourceFileOffset, SourceOffsets, Tombstone, UnknownRows, WorkerPid,
 } from './types.js';
 
 type Decoder<T> = (input: unknown) => T | undefined;
@@ -52,10 +57,11 @@ function record(input: unknown, fields?: readonly string[], exact = true): Data 
   return copy;
 }
 
-function shape<T extends object>(fields: { [K in keyof T]-?: Decoder<T[K]> }): Decoder<T> {
+// With `exact` false, the decoder ignores a field that is not in `fields`.
+function shape<T extends object>(fields: { [K in keyof T]-?: Decoder<T[K]> }, exact = true): Decoder<T> {
   const keys = Object.keys(fields) as (keyof T & string)[];
   return (input) => {
-    const data = record(input, keys);
+    const data = record(input, keys, exact);
     if (data === undefined) return undefined;
     const pairs = [];
     for (const key of keys) {
@@ -68,10 +74,12 @@ function shape<T extends object>(fields: { [K in keyof T]-?: Decoder<T[K]> }): D
   };
 }
 
-function dictionary<T>(validKey: (key: string) => boolean, decode: Decoder<T>): Decoder<Readonly<Record<string, T>>> {
+function dictionary<T>(
+  validKey: (key: string) => boolean, decode: Decoder<T>, max = Number.MAX_SAFE_INTEGER,
+): Decoder<Readonly<Record<string, T>>> {
   return (input) => {
     const data = record(input);
-    if (data === undefined) return undefined;
+    if (data === undefined || Object.keys(data).length > max) return undefined;
     const pairs = [];
     for (const key of Object.keys(data)) {
       if (!validKey(key)) return undefined;
@@ -80,6 +88,34 @@ function dictionary<T>(validKey: (key: string) => boolean, decode: Decoder<T>): 
       pairs.push([key, value] as const);
     }
     return Object.fromEntries(pairs);
+  };
+}
+
+// An array of at most `max` entries. It reads own data fields only, so a hole or an accessor refuses the list.
+function list<T>(decode: Decoder<T>, max: number): Decoder<readonly T[]> {
+  return (input) => {
+    if (!Array.isArray(input)) return undefined;
+    const length = integer(Object.getOwnPropertyDescriptor(input, 'length')?.value);
+    if (length === undefined || length > max) return undefined;
+    const values: T[] = [];
+    for (let i = 0; i < length; i++) {
+      const value = decode(Object.getOwnPropertyDescriptor(input, i)?.value);
+      if (value === undefined) return undefined;
+      values.push(value);
+    }
+    return values;
+  };
+}
+
+// An array with one entry for each decoder, in their order.
+function tuple<T extends unknown[]>(...decoders: { [K in keyof T]: Decoder<T[K]> }): Decoder<T> {
+  const items = list<unknown>((input) => input, decoders.length);
+  return (input) => {
+    const data = items(input);
+    if (data?.length !== decoders.length) return undefined;
+    const values = (decoders as readonly Decoder<unknown>[]).map((decode, i) => decode(data[i]));
+    // Each value passed the decoder for its place.
+    return values.includes(undefined) ? undefined : values as T;
   };
 }
 
@@ -106,6 +142,15 @@ function withinChars(input: string, max: number): boolean {
 
 function cappedText(max: number): Decoder<string> {
   return (input) => typeof input === 'string' && withinChars(input, max) ? input : undefined;
+}
+
+// A text of 1 to `max` characters with no control character.
+function lineText(max: number): Decoder<string> {
+  const capped = cappedText(max);
+  return (input) => {
+    const value = capped(input);
+    return value === undefined || value === '' || CONTROL.test(value) ? undefined : value;
+  };
 }
 
 function integer(input: unknown): number | undefined {
@@ -299,26 +344,7 @@ function jsonData(input: unknown, budget: { left: number }, depth: number): unkn
 
 const MAX_HOOK_COMMAND_CHARS = 4096;
 
-const installHook = shape<InstallHook>({
-  event: hookEvent,
-  command: (input) => {
-    const command = cappedText(MAX_HOOK_COMMAND_CHARS)(input);
-    return command === undefined || command === '' || CONTROL.test(command) ? undefined : command;
-  },
-});
-
-function installHooks(input: unknown): readonly InstallHook[] | undefined {
-  if (!Array.isArray(input)) return undefined;
-  const length = integer(Object.getOwnPropertyDescriptor(input, 'length')?.value);
-  if (length === undefined || length > INSTALL_HOOKS_MAX) return undefined;
-  const hooks: InstallHook[] = [];
-  for (let i = 0; i < length; i++) {
-    const hook = installHook(Object.getOwnPropertyDescriptor(input, i)?.value);
-    if (hook === undefined) return undefined;
-    hooks.push(hook);
-  }
-  return hooks;
-}
+const installHooks = list(shape<InstallHook>({ event: hookEvent, command: lineText(MAX_HOOK_COMMAND_CHARS) }), INSTALL_HOOKS_MAX);
 
 export const parseInstall = parseWith<InstallState>((input) => {
   const fields = ['autoMemoryEnabled', 'autoDreamEnabled'] as const;
@@ -374,18 +400,70 @@ export const parseHookPayload = parseWith<HookPayload>((input) => {
   };
 });
 
-function eventKinds(input: unknown): readonly EventKind[] | undefined {
-  if (!Array.isArray(input)) return undefined;
-  const length = integer(Object.getOwnPropertyDescriptor(input, 'length')?.value);
-  if (length === undefined || length > EVENT_KINDS.length) return undefined;
-  const kinds: EventKind[] = [];
-  for (let i = 0; i < length; i++) {
-    const kind = eventKind(Object.getOwnPropertyDescriptor(input, i)?.value);
-    if (kind === undefined) return undefined;
-    kinds.push(kind);
-  }
-  return kinds;
-}
+const eventKinds: Decoder<readonly EventKind[]> = list(eventKind, EVENT_KINDS.length);
+
+const agentName = fromGuard(isAgentName);
+const seqPair: Decoder<ReplacedPair> = tuple<[number, number]>(positive, positive);
+const seqRange: Decoder<SeqRange> = (input) => {
+  const pair = seqPair(input);
+  return pair !== undefined && pair[0] <= pair[1] ? pair : undefined;
+};
+const pieces: Decoder<number> = (input) => {
+  const count = positive(input);
+  return count !== undefined && count <= PROMPT_PIECES_MAX ? count : undefined;
+};
+const promptEntry: Decoder<PromptEntry> = tuple<[number, number, PromptEntry[2]]>(positive, pieces, oneOf(...PROMPT_MARKS));
+const versionText = nullable(lineText(40));
+
+// A reader ignores a field that it does not know, at each depth.
+export const parseSideFile = parseWith(shape<SideFile>({
+  v: oneOf(1), agent: agentName, way: oneOf(...AGENT_WAYS), native_id: fromGuard(isStoredNativeId),
+  product_version: versionText, reader: versionText, tools: versionText, copy_of: nullable(sessionId),
+  imported: list(seqRange, SIDE_LIST_MAX.imported),
+  prompts: list(promptEntry, SIDE_LIST_MAX.prompts),
+  estimated: list(seqRange, SIDE_LIST_MAX.estimated),
+  replaced: list(seqPair, SIDE_LIST_MAX.replaced),
+  undone: list(seqRange, SIDE_LIST_MAX.undone),
+  unknown: list(shape<UnknownRows>({
+    type: fromGuard(isRowTypeName), count: positive, first: integer, bytes: integer,
+  }, false), SIDE_LIST_MAX.unknown),
+  dropped: shape<DroppedCounts>({
+    pictures: integer, encoded: integer, reasoning: integer, results_without_call: integer,
+  }, false),
+  notes: oneOf('yes', 'skip'),
+}, false));
+
+export const parseDecisionFile = parseWith(shape<DecisionFile>({
+  v: oneOf(1),
+  agents: dictionary(isAgentName, shape<AgentDecision>({ since: utc, scope: oneOf('from-update', 'all') }), DECISION_LIST_MAX),
+  off: list(agentName, DECISION_LIST_MAX),
+}));
+
+const DOT_PART = /(?:^|\/)\.\.?(?:\/|$)/;
+// The form of a real path: absolute, with no `.` or `..` part.
+const realPath: Decoder<string> = (input) => {
+  const path = consentPath(input);
+  return path === undefined || DOT_PART.test(path) ? undefined : path;
+};
+const entryText: Decoder<string> = (input) => {
+  const value = cappedText(65_536)(input);
+  return value === '' ? undefined : value;
+};
+
+export const parseMachineFile = parseWith(shape<MachineFile>({
+  v: oneOf(1),
+  projects: list(shape<MachineProject>({ id: projectId, root: realPath, store: realPath }), MACHINE_LIST_MAX.projects),
+  entries: list(shape<MachineEntry>({
+    agent: agentName, kind: oneOf('mcp', 'hook'), way: oneOf('command', 'insert', 'file'), file: realPath, text: entryText,
+    backup: nullable(realPath),
+  }), MACHINE_LIST_MAX.entries),
+}));
+
+const heldDigests = shape<Extract<HeldLine, { session_id: unknown }>>({
+  v: oneOf(1), session_id: sessionId, digests: list(hash, HELD_DIGESTS_MAX),
+});
+const letIn = shape<Extract<HeldLine, { let_in: unknown }>>({ v: oneOf(1), let_in: sessionId });
+export const parseHeldLine = parseWith<HeldLine>((input) => heldDigests(input) ?? letIn(input));
 
 function limitOf(data: Data, fallback: number, max: number): Result<number> {
   if (!Object.hasOwn(data, 'limit')) return ok(fallback);

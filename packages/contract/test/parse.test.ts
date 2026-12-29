@@ -269,3 +269,218 @@ it('enforces read and recall bounds and refuses project and path parameters', ()
   expect(contract.parseShowParams({ citation, context: 21 })).toEqual(contract.err('LIMIT_TOO_LARGE'));
   expect(contract.parseShowParams({ citation, project: 'unexpected' })).toEqual(contract.err('BAD_INPUT'));
 });
+
+const refused = contract.err('BAD_INPUT');
+const times = <T>(length: number, item: T): T[] => Array.from({ length }, () => item);
+const hex32 = 'b'.repeat(32);
+
+it('pins the full list of source keys and reserved keys, so a rename fails', () => {
+  expect(contract.SOURCE_KEYS).toEqual([
+    'claude-code', 'codex', 'opencode', 'goose', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli', 'crush', 'cline', 'aider',
+    'copilot-cli',
+  ]);
+  expect(contract.RESERVED_KEYS).toEqual([
+    'grok-build', 'antigravity', 'factory-droid', 'cursor', 'devin', 'amp', 'windsurf', 'kiro-cli', 'junie', 'augment',
+  ]);
+});
+
+it('takes a source key only from the built-in list', () => {
+  for (const key of contract.SOURCE_KEYS) expect(contract.parseAgentKey(key)).toEqual(contract.ok(key));
+  for (const other of [...contract.RESERVED_KEYS, 'my-agent', 'Codex', '', 1, null, ['codex']]) {
+    expect(contract.parseAgentKey(other)).toEqual(refused);
+  }
+});
+
+it('refuses a built-in key, a reserved key and a malformed name as an added agent', () => {
+  for (const name of ['my-agent', 'ab', `a${'1'.repeat(31)}`]) expect(contract.parseAddedAgent(name)).toEqual(contract.ok(name));
+  for (const name of [
+    ...contract.SOURCE_KEYS, ...contract.RESERVED_KEYS,
+    '', 'a', 'a'.repeat(33), 'My-agent', '1agent', '-agent', 'my_agent', 'my agent', 'my-agent\n', 1, null, undefined,
+  ]) {
+    expect(contract.parseAddedAgent(name)).toEqual(refused);
+  }
+});
+
+it('names the new files and the variable of the start reason', () => {
+  expect(contract.NAMES).toMatchObject({
+    agentSuffix: '.agent.json', agentsFile: 'agents.json', agentsCache: 'agents-cache.json', heldFile: 'held.jsonl',
+    wakeFlag: 'wake', machineDir: '.archive-machine', machineFile: 'machine.json', startReasonEnv: 'ARCHIVE_START_REASON',
+  });
+});
+
+const sideFile = {
+  v: 1, agent: 'codex', way: 'reader', native_id: '0199a213-81c0-7800-8aa1-bbab2a035a53',
+  product_version: '0.180.0', reader: '1', tools: '1', copy_of: null,
+  imported: [[1, 4]], prompts: [[5, 1, 'typed'], [7, 4, 'later']], estimated: [[2, 2]], replaced: [[9, 3]], undone: [[8, 9]],
+  unknown: [{ type: 'event_msg/new_row', count: 2, first: 0, bytes: 120 }],
+  dropped: { pictures: 1, encoded: 0, reasoning: 2, results_without_call: 0 }, notes: 'yes',
+};
+
+it('parses a side file of a reader and of archive add', () => {
+  expect(contract.parseSideFile(sideFile)).toEqual(contract.ok(sideFile));
+  const added = {
+    ...sideFile, agent: 'my-agent', way: 'add', native_id: `h:${hex32}`, product_version: null, reader: null, tools: null,
+    copy_of: sid, imported: [], prompts: [[1, 1, 'claimed'], [2, 1, 'first'], [3, 1, 'no']], estimated: [], replaced: [],
+    undone: [], unknown: [{ type: `h:${hex32}`, count: 1, first: 3, bytes: 0 }], notes: 'skip',
+  };
+  expect(contract.parseSideFile(added)).toEqual(contract.ok(added));
+});
+
+it('keeps the agent of a side file that has a field or a key of a later version', () => {
+  const later = {
+    ...sideFile, position: { time: at, id: 'row-1' }, dropped: { ...sideFile.dropped, videos: 1 },
+    unknown: [{ ...sideFile.unknown[0], last: 9 }],
+  };
+  expect(contract.parseSideFile(later)).toEqual(contract.ok(sideFile));
+  expect(contract.parseSideFile({ ...sideFile, agent: 'later-agent' }).ok).toBe(true);
+});
+
+it('refuses a side file of another version, with a missing field or with damaged content', () => {
+  for (const version of [2, 0, '1', null, undefined]) expect(contract.parseSideFile({ ...sideFile, v: version })).toEqual(refused);
+  for (const field of Object.keys(sideFile)) {
+    expect(contract.parseSideFile({ ...sideFile, [field]: undefined })).toEqual(refused);
+  }
+  for (const input of [null, [], 'text', 1, [sideFile]]) expect(contract.parseSideFile(input)).toEqual(refused);
+});
+
+it.each([
+  ['agent', 'Codex'], ['agent', ''], ['way', 'hook'], ['notes', 'no'], ['copy_of', 'run-42'],
+  ['native_id', ''], ['native_id', 'two words'], ['native_id', 'a\nb'], ['native_id', '../up'], ['native_id', 'a'.repeat(201)],
+  ['native_id', `h:${'b'.repeat(31)}`],
+  ['product_version', ''], ['product_version', 'a\u0007'], ['product_version', '1'.repeat(41)], ['reader', 1],
+  ['tools', '1'.repeat(41)],
+  ['imported', {}], ['imported', [[0, 1]]], ['imported', [[2, 1]]], ['imported', [[1]]], ['imported', [[1, 2, 3]]],
+  ['estimated', [['1', 2]]], ['undone', [1, 2]], ['replaced', [[1, 0]]], ['replaced', [[1]]],
+  ['prompts', [[1, 0, 'typed']]], ['prompts', [[1, 5, 'typed']]], ['prompts', [[1, 1, 'user']]], ['prompts', [[0, 1, 'typed']]],
+  ['prompts', [[1, 1]]], ['prompts', [[1, 1, 'typed', 1]]],
+  ['unknown', [{ type: 'a\nb', count: 1, first: 0, bytes: 1 }]], ['unknown', [{ type: 'x'.repeat(65), count: 1, first: 0, bytes: 1 }]],
+  ['unknown', [{ type: 'new_row', count: 0, first: 0, bytes: 1 }]], ['unknown', [{ type: 'new_row', count: 1, first: 0 }]],
+  ['dropped', { pictures: -1, encoded: 0, reasoning: 0, results_without_call: 0 }], ['dropped', { pictures: 0 }],
+])('refuses a side file with a bad %s: %j', (field, value) => {
+  expect(contract.parseSideFile({ ...sideFile, [field]: value })).toEqual(refused);
+});
+
+it('takes the longest native id and version of a side file', () => {
+  expect(contract.parseSideFile({ ...sideFile, native_id: 'a'.repeat(200), product_version: '1'.repeat(40) }).ok).toBe(true);
+});
+
+it.each([
+  ['imported', 1_000, [1, 1]],
+  ['prompts', 20_000, [1, 1, 'typed']],
+  ['estimated', 1_000, [1, 1]],
+  ['replaced', 10_000, [2, 1]],
+  ['undone', 1_000, [1, 1]],
+  ['unknown', 100, { type: 'new_row', count: 1, first: 0, bytes: 1 }],
+])('refuses a %s list of a side file that holds more than %d entries', (field, max, item) => {
+  expect(contract.parseSideFile({ ...sideFile, [field]: times(max, item) }).ok).toBe(true);
+  expect(contract.parseSideFile({ ...sideFile, [field]: times(max + 1, item) })).toEqual(refused);
+});
+
+const decision = { v: 1, agents: { codex: { since: at, scope: 'from-update' } }, off: [] };
+
+it('parses a decision file and keeps a source key that this version does not know', () => {
+  expect(contract.parseDecisionFile(decision)).toEqual(contract.ok(decision));
+  const later = {
+    v: 1, agents: { codex: { since: at, scope: 'all' }, 'later-agent': { since: at, scope: 'all' } },
+    off: ['goose', 'another-later-agent'],
+  };
+  expect(contract.parseDecisionFile(later)).toEqual(contract.ok(later));
+});
+
+it.each<[string, unknown]>([
+  ['damaged content', '{"v":1,'],
+  ['a list in place of the object', [decision]],
+  ['another version', { ...decision, v: 2 }],
+  ['a version of another type', { ...decision, v: '1' }],
+  ['an unknown field', { ...decision, extra: true }],
+  ['an unknown field of an agent', { ...decision, agents: { codex: { since: at, scope: 'all', extra: 1 } } }],
+  ['no off list', { v: 1, agents: {} }],
+  ['a list of agents', { ...decision, agents: [] }],
+  ['a malformed agent name', { ...decision, agents: { 'Not A Key': { since: at, scope: 'all' } } }],
+  ['a prototype key', { ...decision, agents: JSON.parse(`{"__proto__":{"since":"${at}","scope":"all"}}`) as unknown }],
+  ['a date that does not exist', { ...decision, agents: { codex: { since: '2026-02-30T00:00:00Z', scope: 'all' } } }],
+  ['a local time', { ...decision, agents: { codex: { since: '2026-12-29T09:00:00+02:00', scope: 'all' } } }],
+  ['an unknown scope', { ...decision, agents: { codex: { since: at, scope: 'none' } } }],
+  ['an off value that is no list', { ...decision, off: 'codex' }],
+  ['a malformed name in the off list', { ...decision, off: ['Codex'] }],
+])('refuses a decision file with %s', (_name, input) => {
+  expect(contract.parseDecisionFile(input)).toEqual(refused);
+});
+
+it('refuses a decision file with more than 100 agents or off entries', () => {
+  const agents = (count: number) => Object.fromEntries(times(count, decision.agents.codex).map((value, i) => [`agent-${i}`, value]));
+  expect(contract.parseDecisionFile({ ...decision, agents: agents(100), off: times(100, 'codex') }).ok).toBe(true);
+  expect(contract.parseDecisionFile({ ...decision, agents: agents(101) })).toEqual(refused);
+  expect(contract.parseDecisionFile({ ...decision, off: times(101, 'codex') })).toEqual(refused);
+});
+
+const machineProject = { id: pid, root: '/work/shop', store: '/work/shop/.archive' };
+const machineEntry = {
+  agent: 'codex', kind: 'mcp', way: 'insert', file: '/home/dev/.codex/config.json',
+  text: '"archive": {\n  "command": "node"\n}', backup: '/home/dev/.codex/config.json.backup',
+};
+const machine = { v: 1, projects: [machineProject], entries: [machineEntry] };
+
+it('parses a machine file, also an entry with no backup', () => {
+  expect(contract.parseMachineFile(machine)).toEqual(contract.ok(machine));
+  const command = { ...machine, entries: [{ ...machineEntry, kind: 'hook', way: 'command', backup: null }] };
+  expect(contract.parseMachineFile(command)).toEqual(contract.ok(command));
+  const file = { v: 1, projects: [], entries: [{ ...machineEntry, way: 'file' }] };
+  expect(contract.parseMachineFile(file)).toEqual(contract.ok(file));
+});
+
+it.each<[string, unknown]>([
+  ['damaged content', '{"v":1,'],
+  ['no content', null],
+  ['another version', { ...machine, v: 2 }],
+  ['an unknown field', { ...machine, extra: true }],
+  ['an unknown field of a project', { ...machine, projects: [{ ...machineProject, managed: true }] }],
+  ['an unknown field of an entry', { ...machine, entries: [{ ...machineEntry, extra: 1 }] }],
+  ['no entries', { v: 1, projects: [] }],
+  ['a project id of another form', { ...machine, projects: [{ ...machineProject, id: 'shop' }] }],
+  ['a relative root', { ...machine, projects: [{ ...machineProject, root: 'work/shop' }] }],
+  ['a root that goes up', { ...machine, projects: [{ ...machineProject, root: '/work/../shop' }] }],
+  ['a store with a dot part', { ...machine, projects: [{ ...machineProject, store: '/work/./shop' }] }],
+  ['a store with a control character', { ...machine, projects: [{ ...machineProject, store: '/work\n/shop' }] }],
+  ['a path over the limit', { ...machine, projects: [{ ...machineProject, root: `/${'x'.repeat(4096)}` }] }],
+  ['a malformed agent name', { ...machine, entries: [{ ...machineEntry, agent: 'Codex' }] }],
+  ['an unknown kind', { ...machine, entries: [{ ...machineEntry, kind: 'rule' }] }],
+  ['an unknown way', { ...machine, entries: [{ ...machineEntry, way: 'append' }] }],
+  ['a relative file', { ...machine, entries: [{ ...machineEntry, file: 'config.json' }] }],
+  ['an empty text', { ...machine, entries: [{ ...machineEntry, text: '' }] }],
+  ['a text over the limit', { ...machine, entries: [{ ...machineEntry, text: 'x'.repeat(65_537) }] }],
+  ['a relative backup', { ...machine, entries: [{ ...machineEntry, backup: 'config.backup' }] }],
+])('refuses a machine file with %s', (_name, input) => {
+  expect(contract.parseMachineFile(input)).toEqual(refused);
+});
+
+it('refuses a machine file with more than 1,000 projects or 100 entries', () => {
+  expect(contract.parseMachineFile({ v: 1, projects: times(1_000, machineProject), entries: times(100, machineEntry) }).ok).toBe(true);
+  expect(contract.parseMachineFile({ ...machine, projects: times(1_001, machineProject) })).toEqual(refused);
+  expect(contract.parseMachineFile({ ...machine, entries: times(101, machineEntry) })).toEqual(refused);
+});
+
+it('parses the two forms of a held line', () => {
+  for (const line of [{ v: 1, session_id: sid, digests: [hash] }, { v: 1, session_id: sid, digests: [] }, { v: 1, let_in: sid }]) {
+    expect(contract.parseHeldLine(line)).toEqual(contract.ok(line));
+  }
+});
+
+it.each<[string, unknown]>([
+  ['another version', { v: 2, let_in: sid }],
+  ['no version', { let_in: sid }],
+  ['no content', {}],
+  ['a let-in id of another form', { v: 1, let_in: 'run-42' }],
+  ['both forms in one line', { v: 1, let_in: sid, session_id: sid, digests: [] }],
+  ['an unknown field', { v: 1, let_in: sid, extra: 1 }],
+  ['a session id of another form', { v: 1, session_id: '0b7c2f1e', digests: [] }],
+  ['no digest list', { v: 1, session_id: sid }],
+  ['a digest that is plain text', { v: 1, session_id: sid, digests: ['Use tabs in this project.'] }],
+  ['more than 20 digests', { v: 1, session_id: sid, digests: times(21, hash) }],
+])('refuses a held line with %s', (_name, input) => {
+  expect(contract.parseHeldLine(input)).toEqual(refused);
+});
+
+it('takes 20 digests in one held line', () => {
+  expect(contract.parseHeldLine({ v: 1, session_id: sid, digests: times(20, hash) }).ok).toBe(true);
+});
