@@ -144,6 +144,11 @@ interface ReadState {
   said: boolean;
   /** The id of the latest turn. */
   turn: string | undefined;
+  /**
+   * The folder of the latest `turn_context` row of the file that is read. It is '' if the rows before hold none, and
+   * undefined if the read started after them.
+   */
+  folder: string | undefined;
   /** The numbered rows of the present branch: the number of each one and its position in the read. */
   readonly branch: { readonly ordinal: number; readonly at: number }[];
 }
@@ -165,11 +170,22 @@ function isCopied(thread: CodexThread, turn: string | undefined): boolean {
 const turnOf = (payload: Fields): string | undefined =>
   textOf(payload['turn_id']) ?? textOf(fieldsOf(payload['internal_chat_message_metadata_passthrough'])?.['turn_id']);
 
+/** The current folder that a `turn_context` row states for its turn, or undefined for each other row. */
+const turnFolder = (value: Fields | undefined): string | undefined =>
+  value?.['type'] === 'turn_context' ? textOf(fieldsOf(value['payload'])?.['cwd']) : undefined;
+
+const isCallType = (type: unknown): boolean => type === 'function_call' || type === 'custom_tool_call';
+
+const isCall = (value: Fields | undefined): boolean =>
+  value?.['type'] === 'response_item' && isCallType(fieldsOf(value['payload'])?.['type']);
+
 /** The fields that each row of one line has. */
 interface Line {
   readonly thread: CodexThread;
   readonly time: FormTime | null;
   readonly imported: boolean;
+  /** The current folder of the turn, if a row of the file states it. */
+  readonly folder: string | undefined;
   readonly start: number;
   readonly bytes: number;
 }
@@ -259,7 +275,7 @@ function callRows(line: Line, callId: string, payload: Fields, input: unknown): 
   const tool = group === undefined ? name : `${group}.${name}`;
   return [{
     ...base(line, callId), type: 'tool_call', callId, tool, use: toolUseOf('codex', tool, input), input,
-    imported: line.imported,
+    imported: line.imported, ...(line.folder === undefined ? {} : { folder: line.folder }),
   }];
 }
 
@@ -279,7 +295,7 @@ function responseRows(line: Line, payload: Fields): readonly FormRow[] {
   // Prompts and answers come from the rows of the history mode. Other messages are text that Codex added itself.
   if (type === 'message') return [];
   if (type === 'reasoning') return [{ ...base(line, ''), type: 'dropped', what: 'reasoning', imported: line.imported }];
-  const call = type === 'function_call' || type === 'custom_tool_call';
+  const call = isCallType(type);
   if (!call && type !== 'function_call_output' && type !== 'custom_tool_call_output') {
     return unknown(line, `response_item.${type}`);
   }
@@ -296,9 +312,10 @@ function rowsOfLine(state: ReadState, thread: CodexThread, value: Fields | undef
   const at = textOf(value?.['timestamp']);
   const turn = payload === undefined ? undefined : turnOf(payload);
   state.turn = turn ?? state.turn;
+  state.folder = turnFolder(value) ?? state.folder;
   const line: Line = {
     thread, time: at === undefined ? null : { at, exact: true }, imported: isCopied(thread, turn ?? state.turn),
-    start: source.start, bytes: source.bytes.length,
+    folder: state.folder === '' ? undefined : state.folder, start: source.start, bytes: source.bytes.length,
   };
   if (type === undefined) return unknown(line, 'damaged');
   if (SILENT_ROWS.has(type)) return [];
@@ -311,9 +328,10 @@ function rowsOfLine(state: ReadState, thread: CodexThread, value: Fields | undef
   return summary === undefined ? [] : [{ ...base(line, ''), type: 'summary', text: summary, imported: line.imported }];
 }
 
-/** Read one line: its rows go to the end of `rows`. */
-function takeLine(state: ReadState, thread: CodexThread, line: SourceLine, rows: FormRow[]): void {
-  const value = parsed(line.bytes);
+/** Read one line: its rows go to the end of `rows`. `value` is its decoded form. */
+function takeLine(
+  state: ReadState, thread: CodexThread, line: SourceLine, value: Fields | undefined, rows: FormRow[],
+): void {
   const made = rowsOfLine(state, thread, value, line);
   const ordinal = value?.['ordinal'];
   if (typeof ordinal === 'number' && made.length > 0) state.branch.push({ ordinal, at: state.given });
@@ -330,15 +348,31 @@ function revertMark(state: ReadState, from: number): FormRow | undefined {
   return { nativeId: null, part: 0, time: null, sub: null, replaces: null, type: 'undone', from: { row: at } };
 }
 
+const newState = (): ReadState => ({ given: 0, said: false, turn: undefined, folder: undefined, branch: [] });
+
+/** Give `take` each line of a file that starts before `end`, until it gives false. */
+const linesBefore = (lines: LineFile, end: number, take: (line: SourceLine) => boolean) =>
+  lines.read(undefined, Number.MAX_SAFE_INTEGER, () => ok(line => ok(line.start < end && take(line))));
+
 /** True if a prompt is in the part of the first file that an earlier read took. */
 function saidBefore(file: ThreadFile, lines: LineFile, end: number): Result<boolean> {
-  const state: ReadState = { given: 0, said: false, turn: undefined, branch: [] };
-  const read = lines.read(undefined, Number.MAX_SAFE_INTEGER, () => ok(line => {
-    if (line.start >= end) return ok(false);
-    takeLine(state, file.thread, line, []);
-    return ok(!state.said);
-  }));
+  const state = newState();
+  const read = linesBefore(lines, end, line => {
+    takeLine(state, file.thread, line, parsed(line.bytes), []);
+    return !state.said;
+  });
   return read.ok ? ok(state.said) : read;
+}
+
+/** The folder of the last `turn_context` row of a file that starts before `end`, or '' if there is none. */
+function folderBefore(lines: LineFile, end: number): Result<string> {
+  let folder = '';
+  const read = linesBefore(lines, end, line => {
+    // Most lines are no such row, so only a line with its name is decoded.
+    if (line.bytes.includes('turn_context')) folder = turnFolder(parsed(line.bytes)) ?? folder;
+    return true;
+  });
+  return read.ok ? ok(folder) : read;
 }
 
 const placeOf = ({ offset, size, mtime_ms, head_fingerprint, tail_fingerprint }: FormFile): FormFile =>
@@ -352,7 +386,7 @@ interface Opened {
 }
 
 function reader(files: readonly Opened[], fromStart: boolean, maxBytes: number): FormRead {
-  const state: ReadState = { given: 0, said: false, turn: undefined, branch: [] };
+  const state = newState();
   let index = 0;
   /** The place in the file of `index` after the last chunk. */
   let place: FormFile | undefined;
@@ -370,12 +404,19 @@ function reader(files: readonly Opened[], fromStart: boolean, maxBytes: number):
     state.said ||= said.value;
     return ok(undefined);
   };
-  const visit = (thread: CodexThread, rows: FormRow[]) => (line: SourceLine): Result<boolean> => {
+  const visit = (thread: CodexThread, lines: LineFile, rows: FormRow[]) => (line: SourceLine): Result<boolean> => {
     if (!searched) {
       const before = searchBefore();
       if (!before.ok) return before;
     }
-    takeLine(state, thread, line, rows);
+    const value = parsed(line.bytes);
+    // A call is judged by the folder of its turn. A read that started after the row of the turn searches for it.
+    if (state.folder === undefined && isCall(value)) {
+      const found = folderBefore(lines, line.start);
+      if (!found.ok) return found;
+      state.folder = found.value;
+    }
+    takeLine(state, thread, line, value, rows);
     return ok(true);
   };
 
@@ -392,8 +433,10 @@ function reader(files: readonly Opened[], fromStart: boolean, maxBytes: number):
         if (mark !== undefined) rows.push(mark);
       }
       const from = place ?? previous;
+      // Each file states the folders of its own turns. A later chunk of a file keeps what the earlier one saw.
+      if (place === undefined) state.folder = previous === undefined ? '' : undefined;
       const read = lines.read(from, maxBytes - used, rewritten =>
-        (rewritten ? err('CONCURRENT_CHANGE') : ok(visit(file.thread, rows))));
+        (rewritten ? err('CONCURRENT_CHANGE') : ok(visit(file.thread, lines, rows))));
       if (!read.ok) return read;
       const { offsets, complete } = read.value;
       used += offsets.offset - (from?.offset ?? 0);

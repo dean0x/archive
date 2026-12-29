@@ -88,7 +88,7 @@ A reader gives a `FormSource`. `agents/codex.ts` is the model.
 - **Chunks**: at most `MAX_BATCH_BYTES` of source; the first chunk names at least one file (`main`, `agent-<id>.jsonl`). A database reader gives offset and size 0 and sets `fromStart` every time.
 - **Changes**: a normal read goes on from the offsets. An `undone` row or a non-null `replaces` makes the ingest reopen from the start; a reader that sees a rewritten file or a branch must do one of these or set `fromStart`. In a read from the start give all files in start-time order and only the present undo markers.
 - **One result row per call**: a second result of a clean call becomes a no-call marker.
-- **Session facts**: `folder` is used for the project test and the secret-file rule and is never stored.
+- **Session facts**: `folder` is used for the project test and the secret-file rule and is never stored. A `tool_call` row can have its own `folder` for the rule (Codex: the `cwd` of its turn, also in a read that starts in the middle of a file).
 
 For plain or `.zst` JSONL, use `openLineFile` (`agents/lines.ts`): complete lines only, fingerprints, rewrite detection. For a database, take only finished records.
 

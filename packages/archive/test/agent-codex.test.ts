@@ -664,23 +664,70 @@ describe('the store of a session', () => {
     },
   );
 
+  /** A rerun with the source of the thread, for a session that an older tool table judged. */
+  async function rerun(path: string) {
+    writeFileSync(storePath(p, paths().side), `${JSON.stringify({ ...side(), tools: '0' })}\n`);
+    return unwrap(await rerunRedaction(p, {
+      makeRunner: () => ({ redact: (value, cap) => linearRunner.redact(value, cap), close: () => undefined, spent: () => false }),
+      formSources: () => codexSource({ files: [path], key: key() }),
+    }));
+  }
+
   it('gives a rerun the same rows as the ingest, so it judges by the source', async () => {
     const long = `echo ${'a '.repeat(1_200)}`;
     const path = write(MAIN, [
       meta(), prompt('paginated', ['Use tabs.']), call('c1', command(long)), output('c1', 'the stored text'),
     ]);
     await ingest([path]);
-    const sideFile = storePath(p, paths().side);
-    writeFileSync(sideFile, `${JSON.stringify({ ...side(), tools: '0' })}\n`);
 
-    const report = unwrap(await rerunRedaction(p, {
-      makeRunner: () => ({ redact: (value, cap) => linearRunner.redact(value, cap), close: () => undefined, spent: () => false }),
-      formSources: () => codexSource({ files: [path], key: key() }),
-    }));
+    const report = await rerun(path);
 
     // With no source, the cut call is counted as not judged.
     expect(report).not.toHaveProperty('cut');
     expect(report.sourceMode).toBe('source');
     expect(texts()[2]).toBe('the stored text');
+  });
+
+  const DOCKER_FOLDER = '/invented/home/.docker';
+  const turnContext = (cwd: string): Raw => row('turn_context', { turn_id: NEW_TURN, cwd });
+  const readConfig = (callId: string, value: string): Raw[] =>
+    [call(callId, command('cat config.json')), output(callId, value)];
+  /** The stored texts of the results, in their order. */
+  const results = (): string[] => events().filter(value => value.kind === 'tool_result').map(value => value.text);
+
+  it.each([{}, { maxBytes: 1 }])('judges a call by the folder of its latest turn, in chunks of %j', async over => {
+    const inFolder = JSON.stringify({ cmd: 'cat config.json', workdir: DOCKER_FOLDER });
+    const path = write(MAIN, [
+      meta(), turnContext(DOCKER_FOLDER), ...readConfig('c1', 'first text'),
+      turnContext(p.root), ...readConfig('c2', 'second text'),
+      call('c3', inFolder), output('c3', 'third text'),
+    ]);
+    await ingest([path], over);
+
+    expect(results()).toEqual([LISTED_FILE_DROP, 'second text', LISTED_FILE_DROP]);
+  });
+
+  it.each([['plain', write], ['compressed', writeZst]] as const)(
+    'keeps the folder of the turn in a %s file that is read from its middle', async (_name, put) => {
+      const start = [meta(), turnContext(p.root), turnContext(DOCKER_FOLDER), prompt('paginated', ['Use tabs.'])];
+      await ingest([put(MAIN, start)]);
+      const path = put(MAIN, [...start, ...readConfig('c1', 'first text')]);
+      utimesSync(path, new Date(1_000), new Date(1_000));
+
+      expect(await ingest([path])).toMatchObject({ fromStart: false });
+      expect(results()).toEqual([LISTED_FILE_DROP]);
+    },
+  );
+
+  it('judges by the folder of the turn also in a rerun with the source', async () => {
+    const rows = (cwd: string) => [meta(), turnContext(cwd), ...readConfig('c1', 'opaque text')];
+    const path = write(MAIN, rows(p.root));
+    await ingest([path]);
+    expect(results()).toEqual(['opaque text']);
+    write(MAIN, rows(DOCKER_FOLDER));
+
+    await rerun(path);
+
+    expect(results()).toEqual([LISTED_FILE_DROP]);
   });
 });

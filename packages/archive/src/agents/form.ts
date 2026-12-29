@@ -44,6 +44,8 @@ export type FormRow = {
   | {
     readonly type: 'tool_call'; readonly callId: string; readonly tool: string; readonly use: ToolUse; readonly input: unknown;
     readonly imported: boolean;
+    /** The current folder of the call for the rule for secret files, else the folder of the session. It is never stored. */
+    readonly folder?: string;
   }
   | { readonly type: 'tool_result'; readonly callId: string; readonly text: string; readonly imported: boolean }
   | { readonly type: 'dropped'; readonly what: 'picture' | 'encoded' | 'reasoning'; readonly imported: boolean }

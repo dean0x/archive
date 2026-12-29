@@ -381,7 +381,7 @@ function draftOf(
     case 'tool_call': {
       const callId = storedCallId(context, row.callId);
       const use = context.source.session.way === 'add' ? UNKNOWN_USE : row.use;
-      const verdict = judgeAgentUse(use, row.input, context.source.session.folder);
+      const verdict = judgeAgentUse(use, row.input, row.folder ?? context.source.session.folder);
       // The later output of a running command has the verdict of that command.
       const closes = run.running.drops(row.tool, row.input, verdict.hit);
       openAgentCall(run.open, callId, closes);
