@@ -22,6 +22,13 @@ const standaloneWorkers = new WeakSet<ProjectRef>();
 /** The mode from the identity check that gave the hook its project reference. */
 export const isManagedProject = (p: ProjectRef): boolean => managedProjects.has(p);
 
+/** The mode of the reference, or of the record on disk: `init` can change it after the reference was made. */
+export function isManagedOnDisk(p: ProjectRef): Result<boolean> {
+  if (isManagedProject(p)) return ok(true);
+  const record = readProjectRecord(p);
+  return record.ok ? ok(record.value.managed === true) : record;
+}
+
 /** Restrict later identity checks of this reference to a stand-alone store. */
 export function standaloneWorkerProject(p: ProjectRef): Result<ProjectRef> {
   const location = activeProjects.get(p);

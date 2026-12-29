@@ -5,9 +5,9 @@ import { startRights } from '../capture/spawn.js';
 import type { StartReason } from '../capture/spawn.js';
 import { CAPTURE_HOLD_MS } from '../deadline.js';
 import { atomicWrite, readPrivate } from '../fsx.js';
-import { guardPath, readProjectRecord, storePath } from '../guards.js';
+import { guardPath, storePath } from '../guards.js';
 import { withLock } from '../lock.js';
-import { isManagedProject } from '../project.js';
+import { isManagedOnDisk } from '../project.js';
 import { AGENTS_PATH } from '../store/paths.js';
 import { AGENT_TABLE } from './table.js';
 import type { AgentTable } from './table.js';
@@ -49,13 +49,6 @@ export interface DecisionWriteOptions {
 /** The entry to store for an active agent, or `undefined` when its present entry stays. */
 type Cover = (present: AgentDecision | undefined, now: string) => AgentDecision | undefined;
 
-// The record on disk is read too: `init` can change the mode after the reference was made.
-function isManaged(p: ProjectRef): Result<boolean> {
-  if (isManagedProject(p)) return ok(true);
-  const record = readProjectRecord(p);
-  return record.ok ? ok(record.value.managed === true) : record;
-}
-
 /** The bytes of the file, or `null` when there is no file. */
 function readBytes(p: ProjectRef): Result<Buffer | null> {
   const safe = guardPath(p, AGENTS_PATH, 'read');
@@ -72,7 +65,7 @@ function decodeFile(bytes: Buffer): Result<DecisionFile> {
 }
 
 export function readDecision(p: ProjectRef): DecisionRead {
-  const managed = isManaged(p);
+  const managed = isManagedOnDisk(p);
   if (!managed.ok) return { state: 'damaged' };
   if (managed.value) return { state: 'managed' };
   const bytes = readBytes(p);
@@ -106,7 +99,7 @@ const sameBytes = (a: Buffer | null, b: Buffer | null): boolean => a === null ||
 
 /** Call with the main lock held. It keeps `off` and each source key that no active row has. */
 function writeUnderLock(p: ProjectRef, options: DecisionWriteOptions, cover: Cover): Result<DecisionWrite> {
-  const managed = isManaged(p);
+  const managed = isManagedOnDisk(p);
   if (!managed.ok) return managed;
   if (managed.value) return ok('managed');
   const before = readBytes(p);
