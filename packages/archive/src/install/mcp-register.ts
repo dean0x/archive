@@ -21,7 +21,8 @@ const LOCAL_SCOPE = 'local';
 const TIMEOUT_MS = 15_000;
 const MAX_OUTPUT = 64 * 1024;
 // Claude Code prints `No MCP server named "<name>". Configured servers: <list>`; older wording was `No MCP server found`.
-const NOT_FOUND = /no mcp server (?:named|found)\b/iu;
+// Codex prints `No MCP server named '<name>' found.`
+export const NOT_FOUND = /no mcp server (?:named|found)\b/iu;
 // The first words of the `Scope:` line that `claude mcp get` prints for an entry of the local scope.
 const LOCAL_SCOPE_TEXT = 'Local config';
 
@@ -40,7 +41,17 @@ export interface McpOptions {
   readonly timeoutMs?: number;
 }
 
-type ClaudeRun = { readonly kind: 'ran'; readonly status: number; readonly output: string } | { readonly kind: 'none' };
+export type ProgramRun =
+  | { readonly kind: 'ran'; readonly status: number; readonly stdout: string; readonly output: string }
+  /** `missing`: there is no such program on the search path. */
+  | { readonly kind: 'none'; readonly missing: boolean };
+
+/** A program of an agent: its name, the project root whose folders it must not come from, and its working folder. */
+export interface Program {
+  readonly name: string;
+  readonly root: string;
+  readonly folder: string;
+}
 
 /** The module command: this node binary and the cli entry that run `init`, with the `mcp` word. */
 interface ModuleCommand {
@@ -65,11 +76,11 @@ function safePath(path: string | undefined, root: string): string {
   return kept.join(delimiter);
 }
 
-/** Run `claude` by argv with the project root as its working folder. Any failure to run is a value, never a throw. */
-function runClaude(root: string, args: readonly string[], options: McpOptions): ClaudeRun {
+/** Run a program of an agent by argv, with no shell. Any failure to run is a value, never a throw. */
+export function runProgram({ name, root, folder }: Program, args: readonly string[], options: McpOptions): ProgramRun {
   const path = safePath(options.env['PATH'], root);
-  // An empty PATH would search the working folder, which is the project root.
-  if (path === '') return { kind: 'none' };
+  // An empty PATH would search the working folder.
+  if (path === '') return { kind: 'none', missing: true };
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(options.env)) {
     if (typeof value === 'string' && key !== NAMES.projectRootEnv) env[key] = value;
@@ -77,16 +88,22 @@ function runClaude(root: string, args: readonly string[], options: McpOptions): 
   env['PATH'] = path;
   env[NAMES.internalEnv] = '1';
   try {
-    const run = spawnSync(CLAUDE, args, {
-      cwd: root, env, shell: false, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    const run = spawnSync(name, args, {
+      cwd: folder, env, shell: false, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
       timeout: options.timeoutMs ?? TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT,
     });
-    if (run.error !== undefined || run.status === null) return { kind: 'none' };
-    return { kind: 'ran', status: run.status, output: `${run.stdout}\n${run.stderr}` };
+    if (run.error !== undefined) return { kind: 'none', missing: 'code' in run.error && run.error.code === 'ENOENT' };
+    if (run.status === null) return { kind: 'none', missing: false };
+    return { kind: 'ran', status: run.status, stdout: run.stdout, output: `${run.stdout}\n${run.stderr}` };
   } catch {
     // An argument that the system refuses, such as a NUL in the environment, is a call that did not run.
-    return { kind: 'none' };
+    return { kind: 'none', missing: false };
   }
+}
+
+/** `claude` with the project root as its working folder. */
+function runClaude(root: string, args: readonly string[], options: McpOptions): ProgramRun {
+  return runProgram({ name: CLAUDE, root, folder: root }, args, options);
 }
 
 function moduleCommand(root: string, source: HookCommandSource): ModuleCommand | undefined {

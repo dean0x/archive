@@ -13,7 +13,7 @@ import { makeBarrier, release, waitForReach } from '../../../tests/helpers/barri
 import { initGitRepo, runGit } from '../../../tests/helpers/git.js';
 import { spawnReadyChild } from '../../../tests/helpers/spawn.js';
 import {
-  isListed, listProject, readMachineFile, removeEntry, setEntry, unlistProject,
+  hasLivingProject, isListed, listProject, readMachineFile, removeEntry, setEntry, unlistProject,
 } from '../src/install/machine-file.js';
 import { checkActiveProject } from '../src/project.js';
 
@@ -233,6 +233,30 @@ describe('the project list', () => {
     expect(unlistProject(first, home)).toEqual(ok({ removed: true, left: 1 }));
     expect(stored().projects).toEqual([rowOf(renewed)]);
     expect(unlistProject(renewed, home)).toEqual(ok({ removed: true, left: 0 }));
+    expect(stored().projects).toEqual([]);
+  });
+
+  it('drops the rows of projects that are gone, so that only living ones count', () => {
+    const kept = project();
+    const gone = project();
+    giveId(gone, OTHER_ID);
+    const renewed = unwrap(checkActiveProject(gone.root));
+    unwrap(listProject(kept, home));
+    unwrap(listProject(renewed, home));
+    expect(hasLivingProject(listed())).toBe(true);
+
+    rmSync(renewed.root, { recursive: true, force: true });
+    expect(unlistProject(kept, home)).toEqual(ok({ removed: true, left: 0 }));
+    expect(stored().projects).toEqual([]);
+    expect(hasLivingProject(listed())).toBe(false);
+  });
+
+  it('takes off the row of a root whose store is gone', () => {
+    const p = project();
+    unwrap(listProject(p, home));
+    rmSync(p.storeDir, { recursive: true, force: true });
+    expect(hasLivingProject(listed())).toBe(false);
+    expect(unlistProject({ root: p.root }, home)).toEqual(ok({ removed: true, left: 0 }));
     expect(stored().projects).toEqual([]);
   });
 

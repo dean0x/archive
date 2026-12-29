@@ -175,14 +175,22 @@ export function listProject(p: ProjectRef, home: string = homedir()): Result<Pro
   return change(home, file => withProject(file, rowOf(p)));
 }
 
-/** Take a project off the list. `left` is the number of projects that stay listed. */
+/** Is a project on the list that is still there? */
+export function hasLivingProject(file: MachineFile): boolean {
+  return !file.projects.every(isGone);
+}
+
+/**
+ * Take the project of this root off the list, also when its store is gone. The rows of projects that are gone leave
+ * the list with it, so `left` is the number of living projects that stay listed.
+ */
 export function unlistProject(
-  p: ProjectRef, home: string = homedir(),
+  p: Pick<ProjectRef, 'root'>, home: string = homedir(),
 ): Result<{ readonly removed: boolean; readonly left: number }> {
-  const row = rowOf(p);
   return change(home, file => {
-    const projects = file.projects.filter(listed => !isRow(listed, row));
-    const removed = projects.length < file.projects.length;
+    const others = file.projects.filter(listed => listed.root !== p.root);
+    const projects = others.filter(listed => !isGone(listed));
+    const removed = others.length < file.projects.length;
     return ok({ next: { ...file, projects }, outcome: { removed, left: projects.length } });
   });
 }

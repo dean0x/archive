@@ -544,6 +544,17 @@ function openFile(path: string): Result<Opened | { readonly state: FileRefusal }
   return read.error.code === 'CONCURRENT_CHANGE' ? ok({ state: 'changed' }) : read;
 }
 
+/** The bytes of a file of a person, read with the guards of a change. */
+export function readGuarded(
+  path: string,
+): Result<{ readonly state: 'read'; readonly bytes: Buffer } | { readonly state: FileRefusal }> {
+  const opened = openFile(path);
+  if (!opened.ok) return opened;
+  if ('state' in opened.value) return ok(opened.value);
+  const { file } = opened.value;
+  return ok(file === undefined ? { state: 'absent' } : { state: 'read', bytes: file.bytes });
+}
+
 /**
  * Put new bytes in the place of the file, which keeps its mode. `false`: another writer changed the file, so it stays.
  * `prepare` runs before the last check, and `undo` runs if the file was not replaced.
