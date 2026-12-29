@@ -278,18 +278,25 @@ interface Replayed {
   readonly argsKey: string | undefined;
 }
 
+interface ReplayedSources {
+  readonly rows: ReadonlyMap<string, Replayed>;
+  /** The calls and the background tasks whose output the current rules drop, by their key in `open_tool_pairs`. */
+  readonly dropped: ReadonlySet<string>;
+}
+
 const replayKey = (uid: string, ts: string, managed: boolean): string => managed ? `${uid}\0${ts}` : uid;
 
 /**
- * Replay the sources of a session with the current rules (contract 7.3): the source has the uncut text. The result maps
+ * Replay the sources of a session with the current rules (contract 7.3): the source has the uncut text. The rows map
  * each `source_uid` to its new text. A source that is gone, cannot be read, or is too large for the replay gives
  * none, and the stored text is the input then. It also gives none if consent ends before the last part is read.
  */
-async function replaySources(context: Context, sessionId: SessionId): Promise<ReadonlyMap<string, Replayed> | undefined> {
+async function replaySources(context: Context, sessionId: SessionId): Promise<ReplayedSources | undefined> {
   const canRead = () => sourcesFor(context) !== undefined;
   const located = sourcesFor(context)?.(sessionId, canRead);
   if (located === undefined || !located.ok || located.value.length === 0) return undefined;
   const replayed = new Map<string, Replayed>();
+  const dropped = new Set<string>();
   const managed = context.options.sourceGuard?.managed === true;
   const splits = new Map<string, string>();
   let chars = 0;
@@ -305,6 +312,8 @@ async function replaySources(context: Context, sessionId: SessionId): Promise<Re
     for (const event of parsedBatch?.events ?? []) {
       chars += event.text.length;
       if (chars > MAX_REPLAY_CHARS) return undefined;
+      // The source can already hold the result of a call that is still open in the archive.
+      if (event.text === LISTED_FILE_DROP && event.tool_use_id !== null) dropped.add(event.tool_use_id);
       // The parse gives the marker to a text that no thread tried, too. Such a text keeps its stored text, redacted again.
       if (event.text === REDACTION_DROP.text) continue;
       const { text, truncated, redactions, source_uid, ts } = event;
@@ -312,7 +321,10 @@ async function replaySources(context: Context, sessionId: SessionId): Promise<Re
       const argsKey = argsUid === undefined ? undefined : replayKey(argsUid, ts, managed);
       replayed.set(source_uid, { ts, fresh: { text, truncated, redactions }, argsKey });
     }
-    if (done) return replayed;
+    for (const file of Object.values(parsedBatch?.source.files ?? {})) {
+      for (const id of hitsOf(file.open_tool_pairs)) dropped.add(id);
+    }
+    if (done) return { rows: replayed, dropped };
     // A batch that is not the last must move the offsets on, else the loop would not end.
     if (parsedBatch === undefined) return undefined;
     offsets = parsedBatch.source;
@@ -320,14 +332,20 @@ async function replaySources(context: Context, sessionId: SessionId): Promise<Re
   return undefined;
 }
 
+/** The keys of the pairs whose output must be dropped. */
+const hitsOf = (pairs: Readonly<Record<string, boolean>>): readonly string[] =>
+  Object.entries(pairs).flatMap(([id, hit]) => (hit ? [id] : []));
+
 /** What the stored events before this one say: the judged calls by agent and id, and the background tasks by agent. */
 interface StoredRule {
   readonly calls: Map<string, boolean>;
   readonly tasks: Map<ArchiveEvent['agent'], LateOutput>;
+  /** The calls and the tasks that are a hit, by their key in `open_tool_pairs`. */
+  readonly dropped: Set<string>;
 }
 
 /** Apply rule 7 to a stored event. The events come in their order, so a tool use comes before its result. */
-function judgeStored({ calls, tasks }: StoredRule, event: ArchiveEvent): ArchiveEvent {
+function judgeStored({ calls, tasks, dropped: hits }: StoredRule, event: ArchiveEvent): ArchiveEvent {
   const late = tasks.get(event.agent) ?? createLateOutput({});
   tasks.set(event.agent, late);
   const dropped: ArchiveEvent = { ...event, text: LISTED_FILE_DROP, truncated: false };
@@ -336,13 +354,18 @@ function judgeStored({ calls, tasks }: StoredRule, event: ArchiveEvent): Archive
   const key = `${event.agent}:${event.tool_use_id}`;
   if (event.kind === 'tool_use' && event.tool !== null) {
     const verdict = judgeStoredToolUse(event.tool, event.text);
-    calls.set(key, verdict.hit || late.isDropped(event.tool, event.text) || calls.get(key) === true);
+    const hit = verdict.hit || late.isDropped(event.tool, event.text) || calls.get(key) === true;
+    calls.set(key, hit);
+    if (hit) hits.add(event.tool_use_id);
     return verdict.hit ? { ...event, text: JSON.stringify(verdict.input) } : event;
   }
   if (event.kind !== 'tool_result') return event;
   // The judgement stays, because an older store can hold a result two times.
   const hit = calls.get(key);
-  if (hit !== undefined) late.learn(event.text, undefined, hit);
+  if (hit !== undefined) {
+    late.learn(event.text, undefined, hit);
+    if (hit) for (const id of hitsOf(late.snapshot())) hits.add(id);
+  }
   return hit === true ? dropped : event;
 }
 
@@ -370,7 +393,7 @@ interface Built {
 
 /** What the pass does to the events of one session, which come in their order. */
 interface Pass extends Required<Pick<LogRewrite<ArchiveEvent>, 'line'>>, Pick<LogRewrite<ArchiveEvent>, 'end'> {
-  /** The ids of the calls of another agent whose results go. */
+  /** The calls and the background tasks whose output goes, by their key in `open_tool_pairs`. */
   readonly dropped: ReadonlySet<string>;
   /** The calls of another agent that the pass could not judge, after the last event. */
   readonly cut: () => number;
@@ -403,19 +426,19 @@ async function claudePass(context: Context, sessionId: SessionId, target: string
   const { p } = context;
   const replayed = await replaySources(context, sessionId);
   const managed = context.options.sourceGuard?.managed === true;
-  const missing = missingCommandArgs(p, target, replayed, managed);
+  const missing = missingCommandArgs(p, target, replayed?.rows, managed);
   if (!missing.ok) return missing;
   const freshOf = (event: ArchiveEvent): Fresh | undefined => {
-    const found = replayed?.get(event.source_uid);
+    const found = replayed?.rows.get(event.source_uid);
     // In managed mode, an entry with another time is not the entry that the archive stored.
     if (found === undefined || (managed && found.ts !== event.ts)) return undefined;
     // The older parser stored the args in the original blocks. Keep their text if there is no separate args event.
     return found.argsKey !== undefined && missing.value.has(found.argsKey) ? undefined : found.fresh;
   };
   const redact = redactorOfPool(context.runners);
-  const rule: StoredRule = { calls: new Map(), tasks: new Map() };
+  const rule: StoredRule = { calls: new Map(), tasks: new Map(), dropped: new Set(replayed?.dropped) };
   return ok({
-    line: event => rewriteEvent(redact, judgeStored(rule, event), freshOf(event)), dropped: new Set(), cut: () => 0,
+    line: event => rewriteEvent(redact, judgeStored(rule, event), freshOf(event)), dropped: rule.dropped, cut: () => 0,
   });
 }
 

@@ -27,8 +27,9 @@ export function writeSource(p: ProjectRef, paths: SessionPaths, input: SourceOff
 }
 
 /**
- * A string that changes when a stored offset, a counter or an open pair changes. A session with no offsets file gives
- * `none`. A parser puts it into its batch, and the writer compares it under the lock (see `CaptureBatch.sourceBase`).
+ * A string that changes when a stored offset, a counter, an open pair or its verdict changes. A session with no offsets
+ * file gives `none`. A parser puts it into its batch, and the writer compares it under the lock (see
+ * `CaptureBatch.sourceBase`).
  */
 export function sourceDigest(source: SourceOffsets | undefined): string {
   if (source === undefined) return 'none';
@@ -36,7 +37,7 @@ export function sourceDigest(source: SourceOffsets | undefined): string {
     const file = source.files[name];
     return [
       name, file?.offset, file?.size, file?.mtime_ms, file?.head_fingerprint, file?.tail_fingerprint,
-      Object.keys(file?.open_tool_pairs ?? {}).sort(),
+      Object.entries(file?.open_tool_pairs ?? {}).toSorted(([a], [b]) => (a < b ? -1 : Number(a > b))),
     ];
   });
   return JSON.stringify([source.unknown_entries, source.oversize_entries, files]);

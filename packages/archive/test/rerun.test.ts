@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { FeedbackEvent, ProjectRef, SessionId } from '@internal/contract';
@@ -10,13 +10,14 @@ import type { AgentSpec } from '../../../tests/helpers/agent-session.js';
 import { PROJECT_ID, initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION, fixtureBatch, fixtureEvent } from '../../../tests/helpers/capture-batch.js';
 import { captureSession, eventsFileText, storedEvents, headerFileText } from '../../../tests/helpers/session-capture.js';
-import { assistantEntry, resultEntry, text, time, toolUse, userEntry, uuid } from '../../../tests/helpers/transcript.js';
+import { assistantEntry, inProcessRunner, resultEntry, text, time, toolUse, userEntry, uuid } from '../../../tests/helpers/transcript.js';
 import { writeSession } from '../../../tests/helpers/worker-fixture.js';
 import type { FormRow } from '../src/agents/form.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { toolUseOf } from '../src/agents/tools.js';
 import { archivePath, storePath } from '../src/guards.js';
 import { createIndexer } from '../src/index/writer.js';
+import { parseSession } from '../src/parser/session.js';
 import { checkActiveProject } from '../src/project.js';
 import { redactText } from '../src/redact/engine.js';
 import { RULESET_ID, RULESET_VERSION } from '../src/redact/rules.js';
@@ -27,9 +28,11 @@ import { RERUN_PAGE, rerunRedaction } from '../src/redact/rerun.js';
 import type { RerunOptions, RerunStep } from '../src/redact/rerun.js';
 import { findHeader } from '../src/store/headers.js';
 import { pathsForHeader } from '../src/store/paths.js';
+import { readSource, writeSource } from '../src/store/sources.js';
 import { readState } from '../src/store/state.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { writeBatch } from '../src/store/writer.js';
+import type { CaptureBatch } from '../src/store/writer.js';
 
 let p: ProjectRef;
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot())); });
@@ -418,6 +421,93 @@ describe('from the source', () => {
     writeSession(p.root, SESSION, calls('cat .env'));
     unwrap(await rerun({ ruleset: { rules: RULESET_ID, version: NEXT }, sources: sourceOf(path) }));
     expect(storedEvents(p, SESSION)[3]?.text).toBe(LISTED_FILE_DROP);
+  });
+
+  describe('with a result that is read after the pass', () => {
+    const LATER_RULES = { rules: RULESET_ID, version: NEXT };
+    const bash = (n: number, id: string, command: string) =>
+      assistantEntry(n, [toolUse(id, 'Bash', { command })], {}, p.root);
+    const capture = (path: string) => captureSession(p, SESSION, { sources: [{ key: 'main', path }] });
+    const append = (path: string, entry: Record<string, unknown>) => appendFileSync(path, `${JSON.stringify(entry)}\n`);
+    const eventsPath = () => storePath(p, unwrap(pathsForHeader(header())).events);
+    async function parse(path: string): Promise<CaptureBatch> {
+      const { batch } = unwrap(await parseSession({
+        p, sessionId: SESSION, sources: [{ key: 'main', path }], head: null, endedAt: null, runner: inProcessRunner,
+      }));
+      if (batch === undefined) throw new Error('fixture: no batch');
+      return batch;
+    }
+    /** Store each open pair as clean, as an older rule set did that found nothing. */
+    function storePairsAsClean(): void {
+      const sessionPaths = unwrap(pathsForHeader(header()));
+      const offsets = unwrap(readSource(p, sessionPaths));
+      const main = offsets?.files['main'];
+      if (offsets === undefined || main === undefined) throw new Error('fixture: no stored offsets');
+      const pairs = Object.fromEntries(Object.keys(main.open_tool_pairs).map(id => [id, false]));
+      unwrap(writeSource(p, sessionPaths, { ...offsets, files: { main: { ...main, open_tool_pairs: pairs } } }));
+    }
+
+    it.each([
+      ['the stored text', 'cat .env', false],
+      ['the source, because the stored text is cut', `echo ${'a '.repeat(1_200)}; cat .env`, true],
+    ])('drops the result of an open call that the pass judges from %s', async (_name, command, withSource) => {
+      unwrap(repairAtStart(p));
+      const path = writeSession(p.root, SESSION, [bash(1, 'tu_a', command)]);
+      await capture(path);
+      storePairsAsClean();
+      append(path, resultEntry(2, 'tu_a', 'opaque text', p.root));
+
+      unwrap(await rerun({ ruleset: LATER_RULES, ...(withSource ? { sources: sourceOf(path) } : {}) }));
+      await capture(path);
+
+      expect(storedEvents(p, SESSION)[1]?.text).toBe(LISTED_FILE_DROP);
+      expect(leaks('opaque')).toEqual([]);
+    });
+
+    it.each([
+      ['the stored text', false], ['the source', true],
+    ])('drops the later output of a background command that the pass judges from %s', async (_name, withSource) => {
+      unwrap(repairAtStart(p));
+      const started = 'Command running in background with ID: b1hit0001. Output is being written to: /x/tasks/b1hit0001.output';
+      const path = writeSession(p.root, SESSION, [bash(1, 'tu_a', 'cat .env'), resultEntry(2, 'tu_a', started, p.root)]);
+      await capture(path);
+      storePairsAsClean();
+      // The older rule set also stored the text of the first result.
+      if (!withSource) writeFileSync(eventsPath(), eventsFileText(p, SESSION).replace(LISTED_FILE_DROP, started));
+
+      unwrap(await rerun({ ruleset: LATER_RULES, ...(withSource ? { sources: sourceOf(path) } : {}) }));
+      append(path, assistantEntry(3, [toolUse('tu_b', 'BashOutput', { bash_id: 'b1hit0001' })], {}, p.root));
+      append(path, resultEntry(4, 'tu_b', 'opaque text', p.root));
+      await capture(path);
+
+      expect(storedEvents(p, SESSION)[3]?.text).toBe(LISTED_FILE_DROP);
+    });
+
+    it('keeps the result of an open call that the pass does not hit', async () => {
+      unwrap(repairAtStart(p));
+      const path = writeSession(p.root, SESSION, [bash(1, 'tu_a', 'npm test')]);
+      await capture(path);
+
+      unwrap(await rerun({ ruleset: LATER_RULES }));
+      append(path, resultEntry(2, 'tu_a', 'tests pass', p.root));
+      await capture(path);
+
+      expect(storedEvents(p, SESSION)[1]?.text).toBe('tests pass');
+    });
+
+    it('refuses the batch of a capture that read the open call before the pass', async () => {
+      unwrap(repairAtStart(p));
+      const path = writeSession(p.root, SESSION, [bash(1, 'tu_a', 'cat .env')]);
+      await capture(path);
+      storePairsAsClean();
+      append(path, resultEntry(2, 'tu_a', 'opaque text', p.root));
+      const early = await parse(path);
+
+      unwrap(await rerun({ ruleset: LATER_RULES }));
+
+      expect(writeBatch(p, early)).toEqual(err('CONCURRENT_CHANGE'));
+      expect(leaks('opaque')).toEqual([]);
+    });
   });
 
   const COMMAND = '<command-name>review</command-name>';
