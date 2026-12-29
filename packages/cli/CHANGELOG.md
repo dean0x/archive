@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-29
+
+### Fixed
+
+- Archive now also drops the later output of a background command that reads a file such as `.env`. It drops the output of a background command that it does not know too.
+- Archive now finds `.docker/config.json` in more forms of its path.
+- `archive redact --rerun` applies these rules to the sessions that are already saved.
+- `archive notes` now gives the code `INTERNAL` when a read of the notes fails.
+- `curation status` now names the 24-hour limit when it ends later than the UTC day.
+
 ## [0.2.4] - 2026-12-29
 
 ### Fixed
