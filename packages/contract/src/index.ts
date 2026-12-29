@@ -3,7 +3,7 @@ export type { ArchiveError, ErrorCode } from './errors.js';
 export { err, ok } from './result.js';
 export type { Result } from './result.js';
 export {
-  CLI_COMMAND_NAME, CURATION_PACKAGE_NAME, NAMES, PUBLISHED_PACKAGE_NAME, RESERVED_KEYS, SOURCE_KEYS, indexName,
+  ADD_FORM_FIELD, CLI_COMMAND_NAME, CURATION_PACKAGE_NAME, NAMES, PUBLISHED_PACKAGE_NAME, RESERVED_KEYS, SOURCE_KEYS, indexName,
   isAddedAgent, isAgentKey, isAgentName, parseAddedAgent, parseAgentKey,
 } from './names.js';
 export type { AddedAgent, AgentKey } from './names.js';

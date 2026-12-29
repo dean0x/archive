@@ -1,4 +1,4 @@
-import { ADD_MAX_INPUT_BYTES, RESERVED_KEYS, SOURCE_KEYS, isAddedAgent, isAgentName } from '@internal/contract';
+import { ADD_FORM_FIELD, ADD_MAX_INPUT_BYTES, RESERVED_KEYS, SOURCE_KEYS, isAddedAgent, isAgentName } from '@internal/contract';
 import type { AddedAgent } from '@internal/contract';
 import { normalizeTime } from '../parser/map.js';
 import type { FormRow } from './form.js';
@@ -46,7 +46,7 @@ export const FORM_REASONS = Object.freeze({
 export type FormReason = (typeof FORM_REASONS)[keyof typeof FORM_REASONS];
 
 const FIELDS = [
-  'archive', 'agent', 'session', 'folder', 'kind', 'text', 'id', 'time', 'tool', 'call', 'input', 'typed',
+  ADD_FORM_FIELD, 'agent', 'session', 'folder', 'kind', 'text', 'id', 'time', 'tool', 'call', 'input', 'typed',
 ] as const;
 type Field = (typeof FIELDS)[number];
 
@@ -79,7 +79,7 @@ type Fields = Readonly<Record<string, unknown>>;
 /** A failed check of one line, before its number is known. */
 type Fault = { readonly field: Field | null; readonly reason: FormReason };
 
-const HEAD_FIELDS: readonly Field[] = ['archive', 'agent', 'session', 'folder'];
+const HEAD_FIELDS: readonly Field[] = [ADD_FORM_FIELD, 'agent', 'session', 'folder'];
 const LINE_FIELDS: Readonly<Record<Kind, readonly Field[]>> = {
   prompt: ['kind', 'text', 'id', 'time', 'typed'],
   answer: ['kind', 'text', 'id', 'time'],
@@ -150,8 +150,8 @@ interface Head {
 function headOf(fields: Fields): Head | Fault {
   const shape = shapeFault(fields, HEAD_FIELDS, HEAD_FIELDS);
   if (shape !== undefined) return shape;
-  const { archive, agent, session, folder } = fields;
-  if (archive !== 1) return fault(FORM_REASONS.version, 'archive');
+  const { [ADD_FORM_FIELD]: version, agent, session, folder } = fields;
+  if (version !== 1) return fault(FORM_REASONS.version, ADD_FORM_FIELD);
   if (!isAgentName(agent)) return fault(FORM_REASONS.agentName, 'agent');
   if (!isAddedAgent(agent)) {
     const taken = [...SOURCE_KEYS, ...RESERVED_KEYS].some(key => key === agent);

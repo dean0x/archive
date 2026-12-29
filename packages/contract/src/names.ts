@@ -6,6 +6,8 @@ export const PUBLISHED_PACKAGE_NAME = '@dean0x/archive';
 // The curation library, published as its own package. The CLI bundle holds its own copy and never loads this one.
 export const CURATION_PACKAGE_NAME = '@dean0x/curation';
 export const CLI_COMMAND_NAME = 'archive';
+// The first field of the session line of `archive add`. It is part of a frozen form, so it does not follow the command name.
+export const ADD_FORM_FIELD = 'archive';
 
 export const NAMES = Object.freeze({
   dataDir: '.archive',
