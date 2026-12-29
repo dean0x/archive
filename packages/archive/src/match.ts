@@ -2,6 +2,7 @@ import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
 import { err, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, Result, SessionHeader, SessionId } from '@internal/contract';
+import { agentsOf, isOtherAgent } from './agents/copies.js';
 import { recheckProject } from './project.js';
 import { scanAllHeaders } from './store/headers.js';
 import { scanEventsFrom } from './store/jsonl.js';
@@ -25,6 +26,8 @@ export interface MatchReport {
   readonly sessions: readonly SessionId[];
   /** False if some text was not scanned: the deadline passed, a thread failed or a file could not be read. */
   readonly complete: boolean;
+  /** The agent of each listed session, or empty if not known. Only if a listed session is of another agent. */
+  readonly agents?: readonly string[];
 }
 
 export interface MatchOptions {
@@ -218,5 +221,7 @@ export async function matchSessions(
   } finally {
     matcher.close();
   }
-  return ok({ sessions, complete });
+  if (!sessions.some(isOtherAgent)) return ok({ sessions, complete });
+  const listed = new Set(sessions);
+  return ok({ sessions, complete, agents: agentsOf(p, headers.value.filter(header => listed.has(header.session_id))) });
 }

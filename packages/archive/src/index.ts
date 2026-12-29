@@ -19,8 +19,8 @@ export { settingsFile } from './install/settings-file.js';
 export { logHookError } from './errlog.js';
 export { storePath } from './guards.js';
 export {
-  appendFeedback, forgetSessions, loadSecretScan, matchSessions, reindexArchive, rerunRedaction, runMcpServer,
+  appendFeedback, forgetSessions, loadSecretScan, matchSessions, planForget, reindexArchive, rerunRedaction, runMcpServer,
   searchRecall, showRecall,
 } from './lookup.js';
-export type { ForgetReport, MatchReport, ReindexReport, RerunReport } from './maintenance.js';
+export type { ForgetReport, ForgetSelection, MatchReport, ReindexReport, RerunReport } from './maintenance.js';
 export { checkClaudeDir, guardPath, readAnchorSibling } from './public-guards.js';

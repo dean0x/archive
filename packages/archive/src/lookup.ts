@@ -1,11 +1,11 @@
 // The doors of the package: each heavy module loads by a dynamic import at its first call, so a hook process never
 // loads it. The doors are the recall engine (searchRecall, showRecall), the MCP server (runMcpServer), the maintenance
-// run (forgetSessions, reindexArchive, rerunRedaction, matchSessions), the feedback writer (appendFeedback) and the
-// secret scan (loadSecretScan).
+// run (planForget, forgetSessions, reindexArchive, rerunRedaction, matchSessions), the feedback writer
+// (appendFeedback) and the secret scan (loadSecretScan).
 import { err, ok } from '@internal/contract';
 import type { FeedbackInput, ProjectRef, Result } from '@internal/contract';
 import type { McpStreams } from './mcp/server.js';
-import type { ForgetReport, MatchReport, RerunReport, ReindexReport } from './maintenance.js';
+import type { ForgetReport, ForgetSelection, MatchReport, RerunReport, ReindexReport } from './maintenance.js';
 
 type Engine = typeof import('./recall/engine.js');
 type Maintenance = typeof import('./maintenance.js');
@@ -81,6 +81,12 @@ export async function runMcpServer(p: ProjectRef, streams: McpStreams): Promise<
   return loaded.ok
     ? loaded.value.startMcpServer(p, { search: input => searchRecall(p, input), show: input => showRecall(p, input) }, streams)
     : loaded;
+}
+
+/** The sessions that a forget of these session ids or native ids deletes, and the copies that it only names. */
+export async function planForget(p: ProjectRef, names: unknown): Promise<Result<ForgetSelection>> {
+  const loaded = await loadMaintenance();
+  return loaded.ok ? loaded.value.planForget(p, names) : loaded;
 }
 
 /** Forget sessions (contract 7.5): tombstones first, then the files, then a new index generation. */

@@ -3,12 +3,14 @@ import type { ProjectRef, Result } from '@internal/contract';
 import { readConsent } from './capture/consent.js';
 import { forgetSessions } from './forget.js';
 import type { ForgetReport } from './forget.js';
+import type { ForgetSelection } from './agents/copies.js';
 import { replaceIndex } from './index/generation.js';
 import { recheckProject, standaloneWorkerProject } from './project.js';
 import { rerunRedaction as rerun, sourceLocator } from './redact/rerun.js';
 import type { RerunOptions, RerunReport } from './redact/rerun.js';
 
-export type { ForgetReport, RerunReport };
+export { planForget } from './forget.js';
+export type { ForgetReport, ForgetSelection, RerunReport };
 
 export interface ReindexReport {
   /** The index generation that the rebuild published. */

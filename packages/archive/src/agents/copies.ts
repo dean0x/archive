@@ -1,0 +1,286 @@
+import { err, ok, parseSessionId } from '@internal/contract';
+import type { ProjectRef, Result, SeqRange, SessionHeader, SessionId, SideFile } from '@internal/contract';
+import { readSideFile, storedNativeId } from '../store/agent-file.js';
+import { scanAllHeaders } from '../store/headers.js';
+import { scanEventsFile } from '../store/jsonl.js';
+import { pathsForHeader } from '../store/paths.js';
+import { readState } from '../store/state.js';
+import { readTombstones } from '../store/tombstones.js';
+import { promptDigest } from './identity.js';
+
+/**
+ * Copies of sessions across agents. A certain copy has an import mark, a parent link or the same native id. Text alone
+ * never makes one: two equal messages in a row only make a likely copy. A session from `archive add` joins neither.
+ */
+
+/** What a forget of the named ids has to do, or the sessions that one native id fits. */
+export type ForgetSelection =
+  | {
+    readonly kind: 'plan';
+    /** Each named session, then each certain copy whose turns are all imported. */
+    readonly sessions: readonly SessionId[];
+    /** Certain copies that hold turns of their own. */
+    readonly kept: readonly SessionId[];
+    readonly likely: readonly SessionId[];
+    /** Newer sessions with imported text, which can hold the old chat in one message. */
+    readonly possible: readonly SessionId[];
+    /** The agent of each session in `sessions` that has a record, or empty for an agent that is not known. */
+    readonly agents: readonly string[];
+  }
+  | { readonly kind: 'ambiguous'; readonly fits: readonly SessionId[] };
+
+interface Session {
+  readonly id: SessionId;
+  readonly header: SessionHeader;
+  /** A session of Claude Code has none. Another one can have lost its own. */
+  readonly side: SideFile | undefined;
+}
+
+/** Ids of other agents have UUID version 8. Claude Code keeps its own ids. */
+export const isOtherAgent = (id: SessionId): boolean => id.charAt(14) === '8';
+
+const within = (ranges: readonly SeqRange[], seq: number): boolean =>
+  ranges.some(([first, last]) => seq >= first && seq <= last);
+
+// A side file that can not be read says nothing: the agent is not known, and the session joins no family by it.
+function sideOf(p: ProjectRef, header: SessionHeader): SideFile | undefined {
+  if (!isOtherAgent(header.session_id)) return undefined;
+  const paths = pathsForHeader(header);
+  if (!paths.ok) return undefined;
+  const record = readSideFile(p, paths.value);
+  return record.ok && record.value.state === 'known' ? record.value.side : undefined;
+}
+
+/**
+ * The digest of each message of a person, in order, until `visit` returns false. The stored pieces of one prompt are
+ * joined first. With no side file, only the `user` events are known to be messages of a person. An imported message
+ * counts also with the mark `no`.
+ */
+function walkDigests(p: ProjectRef, session: Session, key: Buffer, visit: (digest: string) => boolean): Result<void> {
+  const paths = pathsForHeader(session.header);
+  if (!paths.ok) return paths;
+  const { side } = session;
+  const prompts = side === undefined ? undefined : new Map(side.prompts.map(([first, pieces, mark]) => [first, { pieces, mark }]));
+  const emit = (text: string): boolean => {
+    const digest = promptDigest(key, text);
+    return digest === undefined || visit(digest);
+  };
+  let open: { left: number; text: string } | undefined;
+  const scanned = scanEventsFile(p, paths.value.events, event => {
+    if (side === undefined || prompts === undefined) {
+      return ok(event.kind !== 'user' || event.agent !== 'main' || emit(event.text));
+    }
+    const prompt = prompts.get(event.seq);
+    if (prompt !== undefined && (prompt.mark !== 'no' || within(side.imported, event.seq))) {
+      open = { left: prompt.pieces, text: '' };
+    }
+    if (open === undefined) return ok(true);
+    open.text += event.text;
+    open.left -= 1;
+    if (open.left > 0) return ok(true);
+    const { text } = open;
+    open = undefined;
+    return ok(emit(text));
+  });
+  return scanned.ok || scanned.error.code === 'NOT_FOUND' ? ok(undefined) : scanned;
+}
+
+const agentOf = ({ id, side }: Pick<Session, 'id' | 'side'>): string =>
+  (isOtherAgent(id) ? side?.agent ?? '' : 'claude-code');
+
+/** The agent of each session, without repeats: `claude-code`, a source key, an added name, or empty if not known. */
+export function agentsOf(p: ProjectRef, headers: readonly SessionHeader[]): readonly string[] {
+  return [...new Set(headers.map(header => agentOf({ id: header.session_id, side: sideOf(p, header) })))];
+}
+
+/**
+ * The first `max` digests of each session that has a record, for `held.jsonl`. A session that can not be read gives
+ * the digests up to that point, so that damaged text can still be forgotten.
+ */
+export function firstDigests(
+  p: ProjectRef, ids: readonly SessionId[], max: number,
+): readonly { readonly sessionId: SessionId; readonly digests: readonly string[] }[] {
+  const headers = scanAllHeaders(p);
+  const state = readState(p);
+  if (!headers.ok || !state.ok) return [];
+  const key = Buffer.from(state.value.hmac_key, 'hex');
+  const wanted = new Set(ids);
+  return headers.value.filter(header => wanted.has(header.session_id)).flatMap(header => {
+    const digests: string[] = [];
+    const session = { id: header.session_id, header, side: sideOf(p, header) };
+    walkDigests(p, session, key, digest => digests.push(digest) < max);
+    return digests.length === 0 ? [] : [{ sessionId: header.session_id, digests }];
+  });
+}
+
+/** True if two digests in a row are both digests of one forgotten session. */
+export function holdsForgotten(forgotten: readonly (readonly string[])[], digests: readonly string[]): boolean {
+  return forgotten.some(line => digests.some((first, i) => {
+    const second = digests[i + 1];
+    if (second === undefined || !line.includes(first)) return false;
+    return second === first ? line.indexOf(first) !== line.lastIndexOf(first) : line.includes(second);
+  }));
+}
+
+const addOnly = (session: Session): boolean => session.side?.way === 'add';
+
+/** The links of a session to others. Each link joins the sessions that share it. */
+function linksOf(session: Session, key: Buffer): readonly string[] {
+  if (addOnly(session)) return [];
+  const { id, header, side } = session;
+  const native = isOtherAgent(id) ? side?.native_id : id;
+  return [
+    `id:${id}`,
+    ...[side?.copy_of, header.forked_from].flatMap(parent => (parent === null || parent === undefined ? [] : [`id:${parent}`])),
+    // A plain native id and its stored hash are one link.
+    ...(native === undefined ? [] : [`native:${native.startsWith('h:') ? native : storedNativeId(key, native, false)}`]),
+  ];
+}
+
+/** The named ids and each session that links join to them. Each link is walked once, so a circle ends the walk. */
+function familyOf(sessions: ReadonlyMap<SessionId, Session>, named: ReadonlySet<SessionId>, key: Buffer): readonly Session[] {
+  const linked = new Map<string, Session[]>();
+  for (const session of sessions.values()) {
+    for (const link of linksOf(session, key)) linked.set(link, [...(linked.get(link) ?? []), session]);
+  }
+  const queue = [...named].flatMap(id => {
+    const session = sessions.get(id);
+    return session === undefined ? [`id:${id}`] : linksOf(session, key);
+  });
+  const seen = new Set(queue);
+  const family = new Map<SessionId, Session>();
+  // The queue holds each link once, so it has at most as many entries as there are links.
+  for (let at = 0; at < queue.length; at += 1) {
+    for (const session of linked.get(queue[at] as string) ?? []) {
+      if (named.has(session.id) || family.has(session.id)) continue;
+      family.set(session.id, session);
+      for (const link of linksOf(session, key)) {
+        if (!seen.has(link)) queue.push(link);
+        seen.add(link);
+      }
+    }
+  }
+  return [...family.values()];
+}
+
+/**
+ * True if the session holds imported turns and no turn of its own. A message of a person, an answer, a summary and a
+ * tool row after the last imported turn are its own. A session that can not be read counts as one with its own turns.
+ */
+function onlyImported(p: ProjectRef, session: Session): boolean {
+  const { side } = session;
+  const paths = pathsForHeader(session.header);
+  const last = side?.imported.at(-1)?.[1];
+  if (side === undefined || last === undefined || !paths.ok) return false;
+  const messages = new Set(side.prompts.filter(([, , mark]) => mark !== 'no')
+    .flatMap(([first, pieces]) => Array.from({ length: pieces }, (_, i) => first + i)));
+  let own = false;
+  const scanned = scanEventsFile(p, paths.value.events, event => {
+    const tool = event.kind === 'tool_use' || event.kind === 'tool_result';
+    own = !within(side.imported, event.seq)
+      && (event.kind !== 'system' && !tool || messages.has(event.seq) || tool && event.seq > last);
+    return ok(!own);
+  });
+  return scanned.ok && !own;
+}
+
+/** The other sessions that hold two messages in a row of one of the deleted sessions. */
+function likelyCopies(
+  p: ProjectRef, deleted: readonly Session[], others: readonly Session[], key: Buffer,
+): readonly Session[] {
+  const pairs = new Set<string>();
+  const walkPairs = (session: Session, visit: (pair: string) => boolean): void => {
+    let previous: string | undefined;
+    // A session that can not be read gives the pairs up to that point.
+    walkDigests(p, session, key, digest => {
+      const goOn = previous === undefined || visit(`${previous} ${digest}`);
+      previous = digest;
+      return goOn;
+    });
+  };
+  for (const session of deleted.filter(one => !addOnly(one))) {
+    walkPairs(session, pair => {
+      pairs.add(pair);
+      return true;
+    });
+  }
+  if (pairs.size === 0) return [];
+  return others.filter(session => {
+    let found = false;
+    if (!addOnly(session)) {
+      walkPairs(session, pair => {
+        found = pairs.has(pair);
+        return !found;
+      });
+    }
+    return found;
+  });
+}
+
+// A native id can be given as the agent wrote it, or as the store holds it.
+function fitting(sessions: ReadonlyMap<SessionId, Session>, name: string, key: Buffer): readonly SessionId[] {
+  const forms = new Set([name, storedNativeId(key, name, false)]);
+  return [...sessions.values()].filter(session => session.side !== undefined && forms.has(session.side.native_id))
+    .map(session => session.id);
+}
+
+function planOf(
+  p: ProjectRef, sessions: ReadonlyMap<SessionId, Session>, named: ReadonlySet<SessionId>, key: Buffer,
+): ForgetSelection {
+  const family = familyOf(sessions, named, key);
+  const imported = family.filter(session => onlyImported(p, session));
+  const ids = [...named, ...imported.map(session => session.id)];
+  const deleted = ids.flatMap(id => sessions.get(id) ?? []);
+  const kept = family.filter(session => !imported.includes(session));
+  const rest = [...sessions.values()].filter(session => !ids.includes(session.id) && !kept.includes(session));
+  const likely = likelyCopies(p, deleted, rest, key);
+  const oldest = Math.min(...deleted.map(session => Date.parse(session.header.started_at)));
+  const possible = rest.filter(session => !likely.includes(session) && (session.side?.imported.length ?? 0) > 0
+    && Date.parse(session.header.started_at) > oldest);
+  const idsOf = (list: readonly Session[]): readonly SessionId[] => list.map(session => session.id);
+  return {
+    kind: 'plan', sessions: ids, kept: idsOf(kept), likely: idsOf(likely), possible: idsOf(possible),
+    agents: [...new Set(deleted.map(agentOf))],
+  };
+}
+
+/**
+ * Turn the named ids into the sessions of a forget. A name is a full session id, or the native id of one session. A
+ * full session id of a session or of a tombstone is taken as it is, and so is a session id that fits nothing. With no
+ * session of another agent, only session ids are names, and no copy is looked for.
+ */
+export function selectForget(p: ProjectRef, names: readonly string[]): Result<ForgetSelection> {
+  const headers = scanAllHeaders(p);
+  if (!headers.ok) return headers;
+  if (!headers.value.some(header => isOtherAgent(header.session_id))) {
+    const ids = new Set<SessionId>();
+    for (const name of names) {
+      const id = parseSessionId(name);
+      if (!id.ok) return id;
+      ids.add(id.value);
+    }
+    return ok({ kind: 'plan', sessions: [...ids], kept: [], likely: [], possible: [], agents: [] });
+  }
+  const state = readState(p);
+  if (!state.ok) return state;
+  const tombstones = readTombstones(p);
+  if (!tombstones.ok) return tombstones;
+  const key = Buffer.from(state.value.hmac_key, 'hex');
+  const sessions = new Map(headers.value.map(header =>
+    [header.session_id, { id: header.session_id, header, side: sideOf(p, header) }] as const));
+  const ours = new Set<string>([...sessions.keys(), ...tombstones.value.map(tombstone => tombstone.session_id)]);
+  const named = new Set<SessionId>();
+  for (const name of names) {
+    const id = parseSessionId(name);
+    if (id.ok && ours.has(id.value)) {
+      named.add(id.value);
+      continue;
+    }
+    const fits = fitting(sessions, name, key);
+    if (fits.length > 1) return ok({ kind: 'ambiguous', fits });
+    const found = fits[0] ?? (id.ok ? id.value : undefined);
+    if (found === undefined) return err('BAD_INPUT');
+    named.add(found);
+  }
+  return ok(planOf(p, sessions, named, key));
+}

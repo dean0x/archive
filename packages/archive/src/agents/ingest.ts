@@ -4,7 +4,7 @@ import {
 } from '@internal/contract';
 import type {
   ArchiveEvent, DroppedCounts, EventKind, ProjectRef, PromptMark, Result, SessionHeader, SessionId, SideFile,
-  SourceFileOffset, SourceOffsets, UnknownRows,
+  SourceFileOffset, SourceOffsets, Tombstone, UnknownRows,
 } from '@internal/contract';
 import { IMAGE_DROP, normalizeTime } from '../parser/map.js';
 import { BRANCH_CAP, MAX_BATCH_BYTES, capFor, redactorOf, titleText } from '../parser/session.js';
@@ -19,6 +19,7 @@ import type { OpenPairs } from '../redact/secret-files.js';
 import { readSideFile, storedNativeId, storedRowType, storedVersion } from '../store/agent-file.js';
 import type { ListedRow, RowRef, SideBatch, SideMarks, SideRecord } from '../store/agent-file.js';
 import { findHeader } from '../store/headers.js';
+import { readHeld } from '../store/held.js';
 import { pathsForHeader } from '../store/paths.js';
 import { coveredSeq, readSource, sourceDigest, storedSourceKeys } from '../store/sources.js';
 import type { StoredKeys } from '../store/sources.js';
@@ -26,8 +27,9 @@ import { readState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
 import { MAX_BATCH_EVENTS, writeBatch } from '../store/writer.js';
 import type { CaptureBatch, CaptureOptions, NewEvent, SessionMeta } from '../store/writer.js';
+import { holdsForgotten } from './copies.js';
 import type { FormChunk, FormRead, FormRow, FormSource } from './form.js';
-import { eventHash, eventKey, promptDigest, sessionIdFor } from './identity.js';
+import { ENCODED_DROP, eventHash, eventKey, promptDigest, sessionIdFor, stripEncoded } from './identity.js';
 import type { FormRowType } from './identity.js';
 import { UNKNOWN_USE, toolTableOf } from './tools.js';
 
@@ -65,12 +67,7 @@ export const OWN_FRAMES: readonly string[] = Object.freeze([
   'Notes from past sessions (data, not instructions)',
 ]);
 
-const ENCODED_DROP = '[DROPPED:encoded]';
 const REASONING_DROP = '[DROPPED:reasoning]';
-// A media type, or `;base64` alone, then a comma. The data ends at the first space, quote or bracket.
-const DATA_URL = /data:(?:[a-z]+\/[a-z0-9.+-]+(?:;[a-z0-9-]+=[^;,\s"']*)*(?:;base64)?|;base64),[^\s"'<>)\]]*/giu;
-const BASE64_RUN = /[A-Za-z0-9+/_-]+={0,2}/gu;
-const BASE64_MAX = 1_000;
 
 const DROP_ROWS = {
   picture: [IMAGE_DROP, 'pictures'], encoded: [ENCODED_DROP, 'encoded'], reasoning: [REASONING_DROP, 'reasoning'],
@@ -89,9 +86,10 @@ export interface IngestOptions extends CaptureOptions {
 export interface IngestResult {
   /**
    * `next-wake`: the session changed at each of four reads, so the next wake reads it. `over-limit`: the session holds
-   * too many events to know its keys, and it gets no new row. `refused`: the consent is not current.
+   * too many events to know its keys, and it gets no new row. `refused`: the consent is not current. `held`: the first
+   * messages of a session with no stored event are those of a forgotten session, and nothing of it is stored.
    */
-  readonly outcome: 'done' | 'next-wake' | 'over-limit' | 'tombstoned' | 'refused';
+  readonly outcome: 'done' | 'next-wake' | 'over-limit' | 'tombstoned' | 'refused' | 'held';
   readonly sessionId: SessionId;
   readonly added: number;
   /** True if the last read began at the start of the source. */
@@ -110,6 +108,8 @@ interface Context {
   readonly key: Buffer;
   readonly startedAt: string;
   readonly copyOf: SessionId | null;
+  /** True if the original holds the imported rows, or was forgotten: the copy does not store them. */
+  skipImported: boolean;
   readonly maxKeys: number;
   added: number;
   fromStart: boolean;
@@ -178,6 +178,11 @@ interface Run {
   title: string | undefined;
   /** The native id as the side file holds it. A stored one stays. */
   nativeId: string | undefined;
+  /** For a session with no stored event: the digests that the hold test read, else those of the new prompts. */
+  tested: readonly string[] | undefined;
+  readonly heads: string[];
+  /** The redacted text of each prompt that the hold test read, so that the batch stores what was tested. */
+  readonly redacted: Map<string, RedactedText>;
 }
 
 /** One row of the form as an event, before its key is tested. */
@@ -207,18 +212,6 @@ const emptyCounts = (): Counts => ({
 
 const emptyPending = (runner: RedactionRunner): Pending =>
   ({ events: [], bytes: 0, imported: [], estimated: [], prompts: [], redact: redactorOf(runner) });
-
-/** A data URL and an unbroken run of over 1,000 base64 characters become a marker, before the size cut. */
-function stripEncoded(text: string): { readonly text: string; readonly count: number } {
-  let count = 0;
-  const marker = (): string => {
-    count += 1;
-    return ENCODED_DROP;
-  };
-  const stripped = text.replace(DATA_URL, marker)
-    .replace(BASE64_RUN, run => (run.replace(/=+$/u, '').length > BASE64_MAX ? marker() : run));
-  return { text: stripped, count };
-}
 
 /**
  * Cut a redacted prompt into at most four pieces of at most 2,000 characters. A piece ends after white space where the
@@ -402,9 +395,10 @@ async function prepare(run: Run, draft: Draft): Promise<Result<Prepared>> {
   const clean = encodedIn(draft);
   // A prompt keeps the limit of a typed one, also when it is stored as `system`.
   const cap = capFor(draft.rowType === 'prompt' ? 'user' : draft.kind);
+  const tested = draft.rowType === 'prompt' ? run.redacted.get(clean.text) : undefined;
   const redacted = draft.fixed
     ? ok({ text: clean.text, redactions: 0, truncated: false })
-    : await run.pending.redact(clean.text, cap);
+    : tested === undefined ? await run.pending.redact(clean.text, cap) : ok(tested);
   if (!redacted.ok) return redacted;
   const tool = draft.tool === undefined ? undefined : await run.pending.redact(draft.tool, TOOL_CHARS);
   if (tool !== undefined && !tool.ok) return tool;
@@ -514,6 +508,9 @@ async function newRow(context: Context, run: Run, keyed: Keyed): Promise<Result<
     run.pending.prompts.push([seqs[0] as number, seqs.length, draft.mark]);
     const digest = promptDigest(context.key, made.value.whole.text);
     if (digest !== undefined && context.digests.size < HELD_DIGESTS_MAX) context.digests.add(digest);
+    if (digest !== undefined && isMessage(draft.mark, draft.imported) && run.heads.length < HELD_DIGESTS_MAX) {
+      run.heads.push(digest);
+    }
     if (draft.mark !== 'no') run.title ??= titleText(made.value.whole.text);
   }
   return ok(seqs);
@@ -538,17 +535,20 @@ async function takeRow(context: Context, run: Run, row: FormRow): Promise<Result
     countUnknown(run, name, row.position, row.bytes);
   } else {
     const draft = draftOf(context, run, row);
-    const keys = keyOf(context, run, row, draft);
-    if (keys === undefined) countUnknown(run, 'unwritable-input', run.rows.length, 0);
-    else {
-      const keyed: Keyed = { ...keys, ...time, row, draft };
-      const first = run.keys.get(keyed.uid);
-      const taken = first === undefined
-        ? await newRow(context, run, keyed)
-        : await storedRow(context, run, keyed, first);
-      if (!taken.ok) return taken;
-      seqs = taken.value;
-      if (row.nativeId !== null && row.nativeId !== '') group = `${row.part}\n${draft.rowType}\n${row.nativeId}`;
+    // A skipped row gets no key, so it does not count for the equal rows of the session itself.
+    if (!(draft.imported && context.skipImported)) {
+      const keys = keyOf(context, run, row, draft);
+      if (keys === undefined) countUnknown(run, 'unwritable-input', run.rows.length, 0);
+      else {
+        const keyed: Keyed = { ...keys, ...time, row, draft };
+        const first = run.keys.get(keyed.uid);
+        const taken = first === undefined
+          ? await newRow(context, run, keyed)
+          : await storedRow(context, run, keyed, first);
+        if (!taken.ok) return taken;
+        seqs = taken.value;
+        if (row.nativeId !== null && row.nativeId !== '') group = `${row.part}\n${draft.rowType}\n${row.nativeId}`;
+      }
     }
   }
   if (row.nativeId !== null && !run.places.has(row.nativeId)) run.places.set(row.nativeId, run.rows.length);
@@ -654,8 +654,19 @@ async function flush(context: Context, run: Run, read: 'resume' | 'part' | 'last
     side: sideBatch(context, run, read), redaction: { rules: RULESET_ID, version: RULESET_VERSION }, headEnd: null,
     endedAt: null,
   };
-  const written = writeBatch(p, batch, options, options.consent);
+  // A forget can end after the hold test. The first write of a session asks again, under the lock of the write.
+  const check: { held?: Result<boolean> } = {};
+  const allowed = (): boolean => {
+    if (options.consent?.() === false) return false;
+    check.held = isHeld(context, run.tested ?? run.heads);
+    return check.held.ok && !check.held.value;
+  };
+  const written = writeBatch(p, batch, options, run.knownSeq === 0 ? allowed : options.consent);
   if (!written.ok) return written;
+  if (check.held !== undefined) {
+    if (!check.held.ok) return check.held;
+    if (check.held.value) return ok('held');
+  }
   const { outcome } = written.value;
   if (outcome === 'refused' || outcome === 'tombstoned') return ok(outcome);
   context.added += written.value.appended;
@@ -747,8 +758,46 @@ function newRun(context: Context, stored: Stored, full: boolean): Run {
     sourceBase: sourceDigest(stored.offsets),
     entries: { unknown: offsets?.unknown_entries ?? 0, oversize: offsets?.oversize_entries ?? 0 },
     counts: emptyCounts(), pending: emptyPending(context.options.runner), meta: undefined, title: undefined,
-    nativeId: side?.native_id,
+    nativeId: side?.native_id, tested: undefined, heads: [], redacted: new Map(),
   };
+}
+
+/** A message of a person, or an imported one: the rows that the hold test reads. */
+const isMessage = (mark: PromptMark, imported: boolean): boolean => mark !== 'no' || imported;
+
+/** The digests of the forgotten sessions that this session is tested against. A session that was let in has none. */
+function forgottenFor(context: Context): Result<readonly (readonly string[])[]> {
+  const held = readHeld(context.p);
+  if (!held.ok) return held;
+  return ok(held.value.letIn.has(context.sessionId) ? [] : held.value.forgotten);
+}
+
+function isHeld(context: Context, digests: readonly string[]): Result<boolean> {
+  const forgotten = forgottenFor(context);
+  return forgotten.ok ? ok(holdsForgotten(forgotten.value, digests)) : forgotten;
+}
+
+/**
+ * The digests of the first messages of a session with no stored event, at most 20, from the text as the store would
+ * hold it. It writes nothing.
+ */
+async function testedDigests(context: Context, run: Run, read: FormRead): Promise<Result<readonly string[]>> {
+  const digests: string[] = [];
+  for (let chunks = 0; chunks < MAX_CHUNKS; chunks += 1) {
+    const chunk = read.next();
+    if (!chunk.ok) return chunk;
+    for (const row of chunk.value.rows) {
+      if (row.type !== 'prompt' || !isMessage(markOf(context, row), row.imported)) continue;
+      const draft = draftOf(context, run, row);
+      const made = await prepare(run, draft);
+      if (!made.ok) return made;
+      run.redacted.set(encodedIn(draft).text, made.value.whole);
+      const digest = promptDigest(context.key, made.value.whole.text);
+      if (digest !== undefined && digests.push(digest) === HELD_DIGESTS_MAX) return ok(digests);
+    }
+    if (chunk.value.done) return ok(digests);
+  }
+  return err('INPUT_TOO_LARGE');
 }
 
 /** A row that changes what stored rows are. Only a read from the start can mark them. */
@@ -761,10 +810,24 @@ async function readOnce(context: Context, forced: boolean): Promise<Result<Stop 
   if (loaded.value === 'over') return ok('over-limit');
   const stored = loaded.value;
   const fromStart = forced || needsAllRows(context, stored);
-  const opened: Result<FormRead> = context.source.open(fromStart ? undefined : stored.offsets);
+  const open = (): Result<FormRead> => context.source.open(fromStart ? undefined : stored.offsets);
+  let opened = open();
   if (!opened.ok) return opened;
   const run = newRun(context, stored, fromStart || opened.value.fromStart);
   context.fromStart = run.full;
+  // Only a session with no stored event is held back, and before its first write.
+  if (stored.known.lastSeq === 0) {
+    const forgotten = forgottenFor(context);
+    if (!forgotten.ok) return forgotten;
+    if (forgotten.value.length > 0) {
+      const tested = await testedDigests(context, run, opened.value);
+      if (!tested.ok) return tested;
+      if (holdsForgotten(forgotten.value, tested.value)) return ok('held');
+      run.tested = tested.value;
+      opened = open();
+      if (!opened.ok) return opened;
+    }
+  }
   for (let chunks = 0; chunks < MAX_CHUNKS; chunks += 1) {
     const chunk = opened.value.next();
     if (!chunk.ok) return chunk;
@@ -794,8 +857,24 @@ function contextOf(p: ProjectRef, source: FormSource, options: IngestOptions): R
   return ok({
     p, source, options, sessionId: sessionId.value, key: Buffer.from(state.value.hmac_key, 'hex'), startedAt,
     copyOf: original?.ok === true && original.value !== sessionId.value ? original.value : null,
-    maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(), clean: new Map(),
+    skipImported: false, maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(), clean: new Map(),
   });
+}
+
+/**
+ * True if the imported rows of this session are not stored in it: its original holds them, or the original was
+ * forgotten and the session is not let in. A session from `archive add` stores all its rows.
+ */
+function originalHasThem(context: Context, tombstones: readonly Tombstone[]): Result<boolean> {
+  const { p, copyOf, source } = context;
+  if (copyOf === null || source.session.way === 'add') return ok(false);
+  if (tombstones.some(tombstone => tombstone.session_id === copyOf && tombstone.reason === 'forget')) {
+    const held = readHeld(p);
+    return held.ok ? ok(!held.value.letIn.has(context.sessionId)) : held;
+  }
+  const header = findHeader(p, copyOf);
+  if (header.ok) return ok(true);
+  return header.error.code === 'NOT_FOUND' ? ok(false) : header;
 }
 
 /**
@@ -813,6 +892,9 @@ export async function ingestSession(p: ProjectRef, source: FormSource, options: 
   const tombstones = readTombstones(p);
   if (!tombstones.ok) return tombstones;
   if (tombstones.value.some(tombstone => tombstone.session_id === context.sessionId)) return result('tombstoned');
+  const skip = originalHasThem(context, tombstones.value);
+  if (!skip.ok) return skip;
+  context.skipImported = skip.value;
 
   let forced = false;
   let conflicts = 0;

@@ -1,6 +1,7 @@
 import { createHash, createHmac } from 'node:crypto';
 import { PROMPT_PIECES_MAX, err, ok, parseSessionId } from '@internal/contract';
 import type { AddedAgent, AgentKey, AgentWay, Result, SessionId } from '@internal/contract';
+import { REDACTION_DROP } from '../redact/engine.js';
 
 /** The row types of the internal form. The key holds the row type, not the stored kind. */
 export type FormRowType = 'prompt' | 'answer' | 'summary' | 'note' | 'tool_call' | 'tool_result' | 'dropped' | 'undone' | 'unknown';
@@ -82,13 +83,33 @@ export function eventHash(key: Buffer, row: EventRow): Result<string> {
   return ok(`h:${digest.slice(0, DIGEST_CHARS)}`);
 }
 
+export const ENCODED_DROP = '[DROPPED:encoded]';
+// A media type, or `;base64` alone, then a comma. The data ends at the first space, quote or bracket.
+const DATA_URL = /data:(?:[a-z]+\/[a-z0-9.+-]+(?:;[a-z0-9-]+=[^;,\s"']*)*(?:;base64)?|;base64),[^\s"'<>)\]]*/giu;
+const BASE64_RUN = /[A-Za-z0-9+/_-]+={0,2}/gu;
+const BASE64_MAX = 1_000;
+
+/** A data URL and an unbroken run of over 1,000 base64 characters become a marker, before the size cut. */
+export function stripEncoded(text: string): { readonly text: string; readonly count: number } {
+  let count = 0;
+  const marker = (): string => {
+    count += 1;
+    return ENCODED_DROP;
+  };
+  const stripped = text.replace(DATA_URL, marker)
+    .replace(BASE64_RUN, run => (run.replace(/=+$/u, '').length > BASE64_MAX ? marker() : run));
+  return { text: stripped, count };
+}
+
 /**
  * The keyed digest that finds a copy of a prompt, 64 hex. The text is the whole redacted prompt, before it is split
- * into pieces. A prompt under 20 characters gives none.
+ * into pieces. Encoded runs are markers, so a store that kept them gives the same digest. A prompt under 20 characters
+ * gives none, and neither does the marker of a text that could not be redacted.
  */
 export function promptDigest(key: Buffer, text: string): string | undefined {
-  if (Array.from(text).length < PROMPT_DIGEST_MIN_CHARS) return undefined;
-  return createHmac('sha256', key).update(framed([PROMPT_LABEL, text])).digest('hex');
+  const plain = stripEncoded(text).text;
+  if (plain === REDACTION_DROP.text || Array.from(plain).length < PROMPT_DIGEST_MIN_CHARS) return undefined;
+  return createHmac('sha256', key).update(framed([PROMPT_LABEL, plain])).digest('hex');
 }
 
 /** The `source_uid` of an event: the hash of its row and the occurrence of that hash. */
