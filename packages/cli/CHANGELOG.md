@@ -9,6 +9,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `archive add` stores one session of another agent from stdin: one JSON object for each line, with a limit of 16 MiB and 5,000 lines for a send, and of 200 sessions and 64 MiB for a project in one day. A second send adds only the new lines.
 - `archive add --held <session id>` lets one held session in. If the session came from `archive add`, send it again.
+- `archive forget` also takes the name that another agent gave to its session. It holds back a later session of another agent with two messages in a row of the forgotten one.
+- A stand-alone project gets the file `agents.json` in its archive store. The file names the agents whose sessions the project takes. If its `off` list names an agent, `archive add` refuses the sessions of that agent.
+- The capture worker can find and read session files of other agents. No other agent is active in this version, so the worker still reads only the sessions of Claude Code.
+
+### Changed
+
+- If the stored sessions of other agents change before `archive forget` deletes, it makes its list of sessions again, at most three times. After the third list it prints `CONCURRENT_CHANGE` and the archive deletes nothing.
 
 ### Fixed
 
