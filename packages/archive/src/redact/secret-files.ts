@@ -259,8 +259,15 @@ export const NO_CALL_DROP = '[DROPPED:no-call]';
 /** A tool of the class `unknown` with more texts than this is not judged. It counts as a hit. */
 export const MAX_UNKNOWN_TEXTS = 256;
 
-/** A tool of the class `unknown` that nests deeper than this is not judged. It counts as a hit. */
+/** A tool of the class `unknown` or `shell` that nests deeper than this is not judged. It counts as a hit. */
 export const MAX_UNKNOWN_DEPTH = 16;
+
+/** True if a value nests deeper than `MAX_UNKNOWN_DEPTH`. It looks no deeper than that. */
+function nestsTooDeep(value: unknown, depth = 0): boolean {
+  if (depth > MAX_UNKNOWN_DEPTH) return true;
+  const items = Array.isArray(value) ? value : Object.values(fieldsOf(value) ?? {});
+  return items.some(item => nestsTooDeep(item, depth + 1));
+}
 
 /** True if a text names a listed file as a path or as a command. */
 const namesListedEitherWay = (text: string): boolean => namesListedText(text) || namesListedValue(text);
@@ -301,7 +308,11 @@ function namesListedUse({ class: toolClass, paths, commands }: ToolUse, input: u
  * keeps nothing of the input. `cwd` is the current folder of the call, if it is known.
  */
 export function judgeAgentUse(use: ToolUse, input: unknown, cwd = ''): ToolUseJudgement {
-  const inDockerDir = () => namesDockerParts(placesText(agentPlacesOf(use, input), cwd));
+  // The text of the places is made by a recursive call, so a deep value is a hit before that call.
+  const inDockerDir = () => {
+    const places = agentPlacesOf(use, input);
+    return nestsTooDeep(places) || namesDockerParts(placesText(places, cwd));
+  };
   if (use.class === 'unknown') {
     return namesListedInEachText(input) || inDockerDir() ? { hit: true, input: LISTED_FILE_DROP } : { hit: false, input };
   }

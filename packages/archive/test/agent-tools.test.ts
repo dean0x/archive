@@ -184,6 +184,17 @@ describe('the judgement of a call of another agent', () => {
     expect(MAX_UNKNOWN_DEPTH).toBe(16);
   });
 
+  it('drops a shell call that nests deeper than the limit, and throws at no depth', () => {
+    const nested = (depth: number) =>
+      `{"cmd":"ls","x":${'['.repeat(depth)}${']'.repeat(depth)}}`;
+    // The list of `x` is at depth 1, so the innermost of 16 lists is at depth 16.
+    expect(ruled(CODEX, 'exec_command', nested(MAX_UNKNOWN_DEPTH)).hit).toBe(false);
+    expect(ruled(CODEX, 'exec_command', nested(MAX_UNKNOWN_DEPTH + 1)).hit).toBe(true);
+    const deep = ruled(CODEX, 'exec_command', nested(100_000));
+    expect(deep.input).toEqual({ paths: [], commands: ['ls'] });
+    expect(deep.results).toEqual([LISTED_FILE_DROP]);
+  });
+
   it('keeps of a hit only the paths and the commands that the rule read', () => {
     const args = { files: [{ path: '/work/.env', content: VALUE }], note: VALUE };
     expect(ruled(CLINE, 'read_files', args).input).toEqual({ paths: ['/work/.env'], commands: [] });

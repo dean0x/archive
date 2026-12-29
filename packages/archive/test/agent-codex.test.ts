@@ -642,6 +642,15 @@ describe('the store of a session', () => {
     expect(stored('opaque late text')).toBe(false);
   });
 
+  it('stores a shell call with very deep arguments as dropped, and the rows after it', async () => {
+    const deep = `{"cmd":"ls","x":${'['.repeat(100_000)}${']'.repeat(100_000)}}`;
+    const path = write(MAIN, [meta(), call('c1', deep), output('c1', 'opaque output'), prompt('paginated', ['Use tabs.'])]);
+    await ingest([path]);
+
+    expect(texts()).toEqual(['{"paths":[],"commands":["ls"]}', LISTED_FILE_DROP, 'Use tabs.']);
+    expect(stored('opaque output')).toBe(false);
+  });
+
   it.each(['wait', 'multi_agent_v1.wait_agent', 'multi_agent_v1.close_agent', 'multi_agent_v1.resume_agent'])(
     'drops the result of %s, whose later output no argument binds to a command', async name => {
       const [namespace, tool] = name.includes('.') ? name.split('.') : [undefined, name];
