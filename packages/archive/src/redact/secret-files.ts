@@ -1,6 +1,6 @@
 import { err, ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { CLAUDE_CODE_TOOLS, fieldsOf } from '../agents/tools.js';
+import { CLAUDE_CODE_TOOLS, UNKNOWN_USE, fieldsOf } from '../agents/tools.js';
 import type { Fields, ToolClass, ToolUse } from '../agents/tools.js';
 import { createGlobTest } from './secret-glob.js';
 
@@ -266,8 +266,28 @@ export function judgeAgentUse(use: ToolUse, input: unknown): ToolUseJudgement {
   return { hit, input: hit ? { paths: use.paths, commands: use.commands } : input };
 }
 
+/** The form that `judgeAgentUse` keeps of a dropped call: the marker, or only the paths and the commands. */
+function isKeptHit(input: unknown): boolean {
+  const fields = fieldsOf(input);
+  return input === LISTED_FILE_DROP ||
+    (fields !== undefined && Object.keys(fields).sort().join() === 'commands,paths');
+}
+
 /**
- * Keep a judged call of an agent other than Claude Code for its result. At most `MAX_OPEN_SECRET_PAIRS` calls stay:
+ * Judge the stored text of a call of an agent other than Claude Code again, with the use that `useOf` reads now. A
+ * text that was cut is no JSON, so the table reads no use from it, and the rule tests the text itself. The kept form
+ * of a dropped call stays as it is.
+ */
+export function judgeStoredAgentUse(useOf: (input: unknown) => ToolUse, text: string): ToolUseJudgement {
+  const parsed = parseJson(text);
+  const input = parsed.ok ? parsed.value : text;
+  const kept = isKeptHit(input);
+  const verdict = judgeAgentUse(kept ? UNKNOWN_USE : useOf(input), input);
+  return kept && verdict.hit ? { hit: true, input } : verdict;
+}
+
+/**
+ * Keep a judged call of an agent other than Claude Code for its result.At most `MAX_OPEN_SECRET_PAIRS` calls stay:
  * the oldest goes, so its result has no judged call. A call with no id is not kept.
  */
 export function openAgentCall(open: OpenPairs, callId: string, hit: boolean): void {

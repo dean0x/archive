@@ -13,7 +13,8 @@ import type { SessionPaths } from './paths.js';
 
 /**
  * The side file of a session of another agent: `<session id>.agent.json`, next to the header. The writer of the
- * record is its one writer, in the lock hold of a batch and before the events of the batch.
+ * record writes it, in the lock hold of a batch and before the events of the batch. `redact --rerun` changes only
+ * its tool table version.
  */
 
 /** A row that a mark names: a row of this batch by its index, or a stored event by its seq. */
@@ -100,6 +101,17 @@ export function readSideFile(p: ProjectRef, paths: SessionPaths): Result<SideRec
 export function writeSideFile(p: ProjectRef, paths: SessionPaths, bytes: string): Result<void> {
   const guard = guardPath(p, paths.side, 'write');
   return guard.ok ? atomicWrite(storePath(p, paths.side), bytes) : guard;
+}
+
+/**
+ * Store the version of the tool table that judged every stored row of a session, under the main lock. Every other
+ * field stays. A file that this version can not read is not changed.
+ */
+export function writeSideTools(p: ProjectRef, paths: SessionPaths, tools: string): Result<void> {
+  const record = readSideFile(p, paths);
+  if (!record.ok || record.value.state !== 'known') return record.ok ? ok(undefined) : record;
+  const bytes = `${JSON.stringify({ ...record.value.raw, tools: storedVersion(tools) })}\n`;
+  return Buffer.byteLength(bytes) > SIDE_FILE_MAX_BYTES ? err('INPUT_TOO_LARGE') : writeSideFile(p, paths, bytes);
 }
 
 function holdsSecret(text: string): boolean {

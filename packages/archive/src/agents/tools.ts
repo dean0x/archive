@@ -1,5 +1,4 @@
 import { parseJson } from '@internal/contract';
-import type { AddedAgent, AgentKey } from '@internal/contract';
 
 /**
  * The tools of each agent: the class of a tool, and where its arguments hold paths and commands. A table judges
@@ -82,7 +81,8 @@ const TABLES: ReadonlyMap<string, ToolTable> = new Map([
 
 const NO_TOOLS: ToolTable = table('1', []);
 
-export function toolTableOf(agent: AgentKey | AddedAgent): ToolTable {
+/** The table of an agent. A key that this version does not know has no tools, so each of its tools is `unknown`. */
+export function toolTableOf(agent: string): ToolTable {
   return TABLES.get(agent) ?? NO_TOOLS;
 }
 
@@ -136,7 +136,7 @@ function readUse(entry: ToolEntry, args: unknown): ToolUse | undefined {
  * The use of one tool call, from the arguments as the agent stored them. A tool that is not in the table of the agent,
  * or whose paths or commands can not be read, has the class `unknown`. So the rule tests each text of its arguments.
  */
-export function toolUseOf(agent: AgentKey | AddedAgent, tool: string, args: unknown): ToolUse {
+export function toolUseOf(agent: string, tool: string, args: unknown): ToolUse {
   const entry = toolTableOf(agent).tools.get(tool);
   if (entry === undefined) return UNKNOWN_USE;
   const use = readUse(entry, args);

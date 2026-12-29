@@ -11,6 +11,7 @@ import { BRANCH_CAP, MAX_BATCH_BYTES, capFor, redactorOf, titleText } from '../p
 import type { Redact } from '../parser/session.js';
 import { NOTICE } from '../recall/render.js';
 import { RULESET_ID, RULESET_VERSION } from '../redact/rules.js';
+import { REDACTION_DROP } from '../redact/runner.js';
 import type { RedactedText, RedactionRunner } from '../redact/runner.js';
 import {
   LISTED_FILE_DROP, NO_CALL_DROP, agentResultDrop, judgeAgentUse, openAgentCall, restoreOpenPairs, snapshotOpenPairs,
@@ -21,6 +22,7 @@ import type { ListedRow, RowRef, SideBatch, SideMarks, SideRecord } from '../sto
 import { findHeader } from '../store/headers.js';
 import { readHeld } from '../store/held.js';
 import { pathsForHeader } from '../store/paths.js';
+import type { SessionPaths } from '../store/paths.js';
 import { coveredSeq, readSource, sourceDigest, storedSourceKeys } from '../store/sources.js';
 import type { StoredKeys } from '../store/sources.js';
 import { readState } from '../store/state.js';
@@ -49,6 +51,8 @@ const MAX_ROWS = 2_000_000;
 /** The stored name of a tool. */
 const TOOL_CHARS = 256;
 const PIECE_CHARS = capFor('system');
+/** The text next to a border of two pieces that finds the border again in a changed text. */
+const BORDER_CHARS = 16;
 /** The runner tests the ids of many rows in one call, of at most this many characters. */
 const VET_CHARS = capFor('user');
 /** The most values whose answer of the runner is kept for one call of the ingest. */
@@ -195,6 +199,8 @@ interface Draft {
   readonly value: unknown;
   /** A fixed marker is stored as it is. */
   readonly fixed: boolean;
+  /** True if the rule for secret files drops the text of this tool row. */
+  readonly hit: boolean;
   readonly callId: string;
   readonly tool: string | undefined;
   readonly mark: PromptMark | undefined;
@@ -237,16 +243,68 @@ function splitPrompt(text: string): readonly string[] {
   return pieces;
 }
 
+/**
+ * Put a new text of a prompt back into as many pieces as it had. A border stays at its place in the text, found by the
+ * text next to it. A border inside a changed part moves behind that part. Each piece keeps its limit, and only text
+ * over all the limits goes, which `cut` says.
+ */
+export function refitPieces(
+  pieces: readonly string[], text: string,
+): { readonly pieces: readonly string[]; readonly cut: boolean } {
+  const before = Array.from(pieces.join(''));
+  const after = Array.from(text);
+  const shortest = Math.min(before.length, after.length);
+  let prefix = 0;
+  while (prefix < shortest && before[prefix] === after[prefix]) prefix += 1;
+  let suffix = 0;
+  const sameFromEnd = (back: number): boolean => before[before.length - 1 - back] === after[after.length - 1 - back];
+  while (suffix < shortest - prefix && sameFromEnd(suffix)) suffix += 1;
+  const shift = after.length - before.length;
+
+  // The place in the new text that holds `before.slice(from, to)` and is nearest to where the border was.
+  const nextTo = (border: number, from: number, to: number): number | undefined => {
+    const wanted = before.slice(from, to);
+    let found: number | undefined;
+    for (let at = prefix; at + wanted.length <= after.length; at += 1) {
+      if (!wanted.every((char, i) => after[at + i] === char)) continue;
+      const place = at + (border - from);
+      if (found === undefined || Math.abs(place - border - shift) < Math.abs(found - border - shift)) found = place;
+    }
+    return found;
+  };
+  const placeOf = (border: number): number => {
+    if (border <= prefix) return border;
+    if (border >= before.length - suffix) return border + shift;
+    return nextTo(border, border, border + BORDER_CHARS) ?? nextTo(border, border - BORDER_CHARS, border) ??
+      after.length - suffix;
+  };
+
+  const out: string[] = [];
+  let border = 0;
+  let start = 0;
+  for (let i = 0; i < pieces.length - 1; i += 1) {
+    border += Array.from(pieces[i] as string).length;
+    const least = Math.max(start, after.length - (pieces.length - 1 - i) * PIECE_CHARS);
+    const end = Math.min(Math.max(placeOf(border), least), start + PIECE_CHARS, after.length);
+    out.push(after.slice(start, end).join(''));
+    start = end;
+  }
+  out.push(after.slice(start, start + PIECE_CHARS).join(''));
+  return { pieces: out, cut: start + PIECE_CHARS < after.length };
+}
+
 /** Only `typed` becomes `user`. The caller of `archive add` proves nothing, and neither does a subagent or our text. */
-function markOf(context: Context, row: Extract<FormRow, { type: 'prompt' }>): PromptMark {
+function markOf(context: Pick<Context, 'source'>,row: Extract<FormRow, { type: 'prompt' }>): PromptMark {
   if (row.sub !== null || OWN_FRAMES.some(frame => row.text.includes(frame))) return 'no';
   return context.source.session.way === 'add' && row.mark === 'typed' ? 'claimed' : row.mark;
 }
 
 /** An id that the runner did not pass is stored as its keyed hash. */
-const storedId = (context: Context, id: string): string => storedNativeId(context.key, id, context.clean.get(id) === true);
+const storedId = (context: Pick<Context, 'key' | 'clean'>, id: string): string =>
+  storedNativeId(context.key, id, context.clean.get(id) === true);
 
-const storedCallId = (context: Context, callId: string): string => (callId === '' ? '' : storedId(context, callId));
+const storedCallId = (context: Pick<Context, 'key' | 'clean'>, callId: string): string =>
+  (callId === '' ? '' : storedId(context, callId));
 
 /** The ids and the type name of a row, as the agent gives them. */
 function namesIn(row: FormRow): readonly string[] {
@@ -298,9 +356,13 @@ async function vet(context: Context, run: Run, values: readonly string[]): Promi
 }
 
 /** The tool rule sees each row, also a stored one, so that the open calls stay right. */
-function draftOf(context: Context, run: Run, row: ContentRow): Draft {
+function draftOf(
+  context: Pick<Context, 'key' | 'clean' | 'source'>, run: Pick<Run, 'open' | 'tools'>, row: ContentRow,
+): Draft {
   const { imported } = row;
-  const plain = { fixed: false, callId: '', tool: undefined, mark: undefined, imported, drop: undefined } as const;
+  const plain = {
+    fixed: false, hit: false, callId: '', tool: undefined, mark: undefined, imported, drop: undefined,
+  } as const;
   switch (row.type) {
     case 'prompt': {
       const mark = markOf(context, row);
@@ -318,7 +380,10 @@ function draftOf(context: Context, run: Run, row: ContentRow): Draft {
       run.tools.set(callId, row.tool);
       // The key of a dropped text holds the call id and the marker, never the text.
       const input = verdict.hit ? `${row.callId}\n${LISTED_FILE_DROP}` : row.input;
-      return { ...plain, rowType: 'tool_call', kind: 'tool_use', input, value: verdict.input, callId, tool: row.tool };
+      return {
+        ...plain, rowType: 'tool_call', kind: 'tool_use', input, value: verdict.input, hit: verdict.hit, callId,
+        tool: row.tool,
+      };
     }
     case 'tool_result': {
       const callId = storedCallId(context, row.callId);
@@ -326,7 +391,7 @@ function draftOf(context: Context, run: Run, row: ContentRow): Draft {
       const base = { ...plain, rowType: 'tool_result', kind: 'tool_result', callId, tool: run.tools.get(callId) } as const;
       if (marker === undefined) return { ...base, input: row.text, value: row.text };
       return {
-        ...base, input: `${row.callId}\n${marker}`, value: marker, fixed: true,
+        ...base, input: `${row.callId}\n${marker}`, value: marker, fixed: true, hit: marker === LISTED_FILE_DROP,
         drop: marker === NO_CALL_DROP ? 'results_without_call' : undefined,
       };
     }
@@ -388,17 +453,22 @@ function encodedIn({ value, fixed }: Draft): ReturnType<typeof stripEncoded> {
   return fixed ? { text, count: 0 } : stripEncoded(text);
 }
 
-/** Strip and redact the text of a new row, and the name of its tool. */
-async function prepare(run: Run, draft: Draft): Promise<Result<Prepared>> {
+/**
+ * Strip and redact the text of a row, and the name of its tool. `known` holds the redacted text of prompts that were
+ * redacted before.
+ */
+async function prepare(
+  redact: Redact, draft: Draft, known?: ReadonlyMap<string, RedactedText>,
+): Promise<Result<Prepared>> {
   const clean = encodedIn(draft);
   // A prompt keeps the limit of a typed one, also when it is stored as `system`.
   const cap = capFor(draft.rowType === 'prompt' ? 'user' : draft.kind);
-  const tested = draft.rowType === 'prompt' ? run.redacted.get(clean.text) : undefined;
+  const tested = draft.rowType === 'prompt' ? known?.get(clean.text) : undefined;
   const redacted = draft.fixed
     ? ok({ text: clean.text, redactions: 0, truncated: false })
-    : tested === undefined ? await run.pending.redact(clean.text, cap) : ok(tested);
+    : tested === undefined ? await redact(clean.text, cap) : ok(tested);
   if (!redacted.ok) return redacted;
-  const tool = draft.tool === undefined ? undefined : await run.pending.redact(draft.tool, TOOL_CHARS);
+  const tool = draft.tool === undefined ? undefined : await redact(draft.tool, TOOL_CHARS);
   if (tool !== undefined && !tool.ok) return tool;
   const whole = redacted.value;
   const texts = draft.rowType === 'prompt' && draft.kind === 'system' ? splitPrompt(whole.text) : [whole.text];
@@ -406,7 +476,9 @@ async function prepare(run: Run, draft: Draft): Promise<Result<Prepared>> {
 }
 
 /** The keys of a row, or nothing for a row whose input can not be written. */
-function keyOf(context: Context, run: Run, row: ContentRow, draft: Draft): Pick<Keyed, 'uid' | 'pieceUid'> | undefined {
+function keyOf(
+  context: Pick<Context, 'key' | 'sessionId'>, run: Pick<Run, 'occurrences'>, row: ContentRow, draft: Draft,
+): Pick<Keyed, 'uid' | 'pieceUid'> | undefined {
   const nativeId = row.nativeId ?? '';
   const hashOf = (piece: number): Result<string> => eventHash(context.key, {
     sessionId: context.sessionId, nativeId, part: row.part, piece, rowType: draft.rowType, input: draft.input,
@@ -475,7 +547,7 @@ async function storedRow(context: Context, run: Run, keyed: Keyed, first: number
     else if (piece < declared) missing.push([piece, uid.value]);
   }
   if (missing.length > 0 && draft.kind === 'system') {
-    const made = await prepare(run, draft);
+    const made = await prepare(run.pending.redact, draft, run.redacted);
     if (!made.ok) return made;
     for (const [piece, uid] of missing) {
       if (piece < made.value.texts.length) seqs.push(addEvent(context, run, keyed, made.value, piece, uid));
@@ -492,7 +564,7 @@ async function storedRow(context: Context, run: Run, keyed: Keyed, first: number
 
 async function newRow(context: Context, run: Run, keyed: Keyed): Promise<Result<readonly number[]>> {
   const { draft } = keyed;
-  const made = await prepare(run, draft);
+  const made = await prepare(run.pending.redact, draft, run.redacted);
   if (!made.ok) return made;
   const seqs: number[] = [];
   for (let piece = 0; piece < made.value.texts.length; piece += 1) {
@@ -790,7 +862,7 @@ async function testedDigests(context: Context, run: Run, read: FormRead): Promis
     for (const row of chunk.value.rows) {
       if (row.type !== 'prompt' || !isMessage(markOf(context, row), row.imported)) continue;
       const draft = draftOf(context, run, row);
-      const made = await prepare(run, draft);
+      const made = await prepare(run.pending.redact, draft, run.redacted);
       if (!made.ok) return made;
       run.redacted.set(encodedIn(draft).text, made.value.whole);
       const digest = promptDigest(context.key, made.value.whole.text);
@@ -912,4 +984,78 @@ export async function ingestSession(p: ProjectRef, source: FormSource, options: 
     }
   }
   return result('next-wake');
+}
+
+/** A stored event as a replay of its source gives it again. */
+export interface ReplayedRow {
+  /** The whole redacted text of the row. A long prompt is not split yet. */
+  readonly fresh: RedactedText;
+  /** True if the ingest splits the row into pieces, so the whole text is not the text of one event. */
+  readonly split: boolean;
+  /** True if the rule for secret files drops the text of this tool row. */
+  readonly hit: boolean;
+}
+
+export interface ReplayRequest {
+  readonly paths: SessionPaths;
+  readonly sessionId: SessionId;
+  readonly source: FormSource;
+  /** True if the session does not store its imported rows. */
+  readonly skipImported: boolean;
+  readonly redact: Redact;
+  /** Asked before each read of the source. */
+  readonly canRead: () => boolean;
+  /** The limits of the replay: the characters of its rows, and the chunks of the source. */
+  readonly maxChars: number;
+  readonly maxChunks: number;
+}
+
+/**
+ * Read a source from its start and give each stored event its uncut text, with the redaction, the tool rule, the
+ * markers and the split of the ingest. A row counts only if its event key is equal to a stored one. A source of
+ * another session, a source that can not be read or is over a limit, and the end of the consent give nothing.
+ */
+export async function replayForm(
+  p: ProjectRef, request: ReplayRequest,
+): Promise<ReadonlyMap<string, ReplayedRow> | undefined> {
+  const { source, sessionId, canRead } = request;
+  const { way, agent, nativeId } = source.session;
+  const own = sessionIdFor(way, agent, nativeId);
+  if (!own.ok || own.value !== sessionId) return undefined;
+  const state = readState(p);
+  const known = storedSourceKeys(p, request.paths);
+  if (!state.ok || !known.ok || known.value === 'over' || !canRead()) return undefined;
+  const { keys } = known.value;
+  const read = source.open(undefined);
+  if (!read.ok) return undefined;
+  const key = Buffer.from(state.value.hmac_key, 'hex');
+  const context = { key, sessionId, source, clean: new Map<string, boolean>() };
+  const run = { open: restoreOpenPairs({}), tools: new Map<string, string>(), occurrences: new Map<string, number>() };
+  const rows = new Map<string, ReplayedRow>();
+  let chars = 0;
+  for (let chunks = 0; chunks < request.maxChunks; chunks += 1) {
+    if (!canRead()) return undefined;
+    const chunk = read.value.next();
+    if (!chunk.ok) return undefined;
+    for (const row of chunk.value.rows) {
+      if (row.type === 'undone' || row.type === 'unknown') continue;
+      const draft = draftOf(context, run, row);
+      if (draft.imported && request.skipImported) continue;
+      // A row that the rule drops now can be stored with its whole text, under the key of its source value.
+      const sourceValue = row.type === 'tool_call' ? row.input : row.type === 'tool_result' ? row.text : undefined;
+      const forms = draft.hit ? [draft, { ...draft, input: sourceValue }] : [draft];
+      const stored = forms.flatMap(form => keyOf(context, run, row, form)?.uid ?? []).filter(uid => keys.has(uid));
+      if (stored.length === 0) continue;
+      const made = await prepare(request.redact, draft);
+      if (!made.ok) return undefined;
+      const { whole, texts } = made.value;
+      // A text that no thread could redact keeps its stored text. A dropped row is dropped also then.
+      if (!draft.hit && whole.text === REDACTION_DROP.text) continue;
+      chars += whole.text.length;
+      if (chars > request.maxChars) return undefined;
+      for (const uid of stored) rows.set(uid, { fresh: whole, split: texts.length > 1, hit: draft.hit });
+    }
+    if (chunk.value.done) return rows;
+  }
+  return undefined;
 }
