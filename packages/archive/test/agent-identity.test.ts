@@ -3,7 +3,7 @@ import { err, ok, parseAddedAgent, parseAgentKey, parseSessionId } from '@intern
 import type { AddedAgent, AgentKey, SessionId } from '@internal/contract';
 import { expect, it } from 'vitest';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
-import { eventHash, eventKey, sessionIdFor } from '../src/agents/identity.js';
+import { eventHash, eventKey, promptDigest, sessionIdFor } from '../src/agents/identity.js';
 import type { EventRow } from '../src/agents/identity.js';
 
 const codex: AgentKey = unwrap(parseAgentKey('codex'));
@@ -126,6 +126,11 @@ it('refuses an input that is deeper than the limit', () => {
 
 it('refuses a key of another length than 32 bytes', () => {
   for (const bytes of [0, 31, 33]) expect(eventHash(Buffer.alloc(bytes), row)).toEqual(refused);
+});
+
+it('pins the digest of a prompt, which stays in the list of forgotten sessions', () => {
+  expect(promptDigest(hmacKey, 'Invented prompt with ünicode.'))
+    .toBe('0bbd6230fd7f43f7b8c48865927bbf32e0d56f3fb1b1d4207a2046b5d02ec6a3');
 });
 
 it('adds the occurrence to a hash, and refuses another form of hash or count', () => {

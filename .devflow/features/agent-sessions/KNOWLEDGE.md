@@ -60,7 +60,7 @@ Paths are under `packages/archive/src`.
 | `held.jsonl` line `{v:1,session_id,digests}` or `{v:1,let_in}` | `store/held.ts` | `parseHeldLine` cases, same file |
 | `agents.json`, `machine.json` | no writer yet | `parseDecisionFile`, `parseMachineFile` cases, same file |
 
-`promptDigest` (used in `held.jsonl`) has no literal vector: tests compare it with itself, so a recipe change would pass them while stored digests stop matching.
+`promptDigest` (used in `held.jsonl`) has a literal digest in `agent-identity.test.ts`. A recipe change makes stored digests stop matching.
 
 Contract tests read `packages/contract/dist`: build the contract package after a change there.
 
