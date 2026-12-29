@@ -1,17 +1,20 @@
 import { err, ok, parseSessionId } from '@internal/contract';
 import type {
-  ArchiveEvent, ProjectRef, Result, SeqRange, SessionHeader, SessionId, SideFile, Tombstone,
+  ArchiveEvent, ProjectRef, Result, SessionHeader, SessionId, SideFile, Tombstone,
 } from '@internal/contract';
-import { fullSideLists, readSideFile, storedNativeId } from '../store/agent-file.js';
+import { fullSideLists, storedNativeId } from '../store/agent-file.js';
 import { scanAllHeaders } from '../store/headers.js';
 import { readHeld } from '../store/held.js';
 import { scanEventsFile } from '../store/jsonl.js';
 import { pathsForHeader } from '../store/paths.js';
+import { isMessage, isOtherAgent, sideOf, within } from '../store/side-file.js';
 import { readState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
 import { promptDigest } from './identity.js';
 import { childrenOf, countBelow, deepestFirst, withBelow } from './subagents.js';
 import type { Parents } from './subagents.js';
+
+export { isOtherAgent, sideOf };
 
 /**
  * Copies of sessions across agents. A certain copy has an import mark, a parent link or the same native id. Text alone
@@ -56,12 +59,6 @@ interface Session {
   readonly side: SideFile | undefined;
 }
 
-/** Ids of other agents have UUID version 8. Claude Code keeps its own ids. */
-export const isOtherAgent = (id: SessionId): boolean => id.charAt(14) === '8';
-
-const within = (ranges: readonly SeqRange[], seq: number): boolean =>
-  ranges.some(([first, last]) => seq >= first && seq <= last);
-
 /** True if an event is the next piece of the prompt that `last` is a piece of. */
 export const isNextPiece = (last: ArchiveEvent, event: ArchiveEvent): boolean =>
   event.seq === last.seq + 1 && event.kind === 'system' && event.tool_use_id === null && event.agent === last.agent &&
@@ -70,18 +67,6 @@ export const isNextPiece = (last: ArchiveEvent, event: ArchiveEvent): boolean =>
 /** For each prompt that is stored in pieces, the count of its pieces, by the seq of the first one. */
 export const pieceSizes = (side: SideFile | undefined): ReadonlyMap<number, number> =>
   new Map((side?.prompts ?? []).flatMap(([first, size]) => (size > 1 ? [[first, size] as const] : [])));
-
-/**
- * The side file of a session of another agent. A session of Claude Code has none. A side file that can not be read
- * says nothing: the agent is not known, and the session joins no family by it.
- */
-export function sideOf(p: ProjectRef, header: SessionHeader): SideFile | undefined {
-  if (!isOtherAgent(header.session_id)) return undefined;
-  const paths = pathsForHeader(header);
-  if (!paths.ok) return undefined;
-  const record = readSideFile(p, paths.value);
-  return record.ok && record.value.state === 'known' ? record.value.side : undefined;
-}
 
 /**
  * The digest of each message of a person, in order, until `visit` returns false. The stored pieces of one prompt are
@@ -103,7 +88,7 @@ function walkDigests(p: ProjectRef, session: Session, key: Buffer, visit: (diges
       return ok(event.kind !== 'user' || event.agent !== 'main' || emit(event.text));
     }
     const prompt = prompts.get(event.seq);
-    if (prompt !== undefined && (prompt.mark !== 'no' || within(side.imported, event.seq))) {
+    if (prompt !== undefined && isMessage(prompt.mark, within(side.imported, event.seq))) {
       open = { left: prompt.pieces, text: '' };
     }
     if (open === undefined) return ok(true);

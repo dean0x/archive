@@ -1,15 +1,19 @@
-import { isUtf8 } from 'node:buffer';
 import { createHmac } from 'node:crypto';
 import {
-  SIDE_FILE_MAX_BYTES, SIDE_LIST_MAX, err, isRowTypeName, isStoredNativeId, ok, parseJson, parseSideFile,
+  SIDE_FILE_MAX_BYTES, SIDE_LIST_MAX, err, isRowTypeName, isStoredNativeId, ok, parseSideFile,
 } from '@internal/contract';
 import type {
   DroppedCounts, ProjectRef, PromptEntry, ReplacedPair, Result, SeqRange, SideFile, UnknownRows,
 } from '@internal/contract';
-import { atomicWrite, readPrivate } from '../fsx.js';
+import { atomicWrite } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { redactText } from '../redact/engine.js';
 import type { SessionPaths } from './paths.js';
+import { readSideFile, sideFileUpTo } from './side-file.js';
+import type { SideRecord, StoredSideFile } from './side-file.js';
+
+export { readSideFile, sideFileUpTo };
+export type { SideRecord, StoredSideFile };
 
 /**
  * The side file of a session of another agent: `<session id>.agent.json`, next to the header. The writer of the
@@ -58,44 +62,10 @@ export type SideBatch = Pick<
   readonly prompts: readonly (readonly [first: ListedRow, pieces: number, mark: PromptEntry[2]])[];
 };
 
-export interface StoredSideFile {
-  readonly state: 'known';
-  readonly side: SideFile;
-  /** The whole document, with the fields that this version does not know. */
-  readonly raw: Readonly<Record<string, unknown>>;
-}
-
-/**
- * `unknown`: the file is missing, damaged or too large, so the agent is not known. `later`: a later version wrote
- * it. A reader treats both as agent not known. A writer replaces the first and leaves the second.
- */
-export type SideRecord = StoredSideFile | { readonly state: 'unknown' } | { readonly state: 'later' };
-
-const UNKNOWN: SideRecord = Object.freeze({ state: 'unknown' });
-const LATER: SideRecord = Object.freeze({ state: 'later' });
 const HASH_LABEL = 'archive-side-v1';
 const HASH_CHARS = 32;
 const VERSION = /^[^\u0000-\u001f\u007f-\u009f]{1,40}$/;
 const NO_DROPS: DroppedCounts = Object.freeze({ pictures: 0, encoded: 0, reasoning: 0, results_without_call: 0 });
-
-function decode(bytes: Buffer): SideRecord {
-  if (!isUtf8(bytes)) return UNKNOWN;
-  const json = parseJson(bytes.toString('utf8'));
-  if (!json.ok || typeof json.value !== 'object' || json.value === null) return UNKNOWN;
-  const raw = json.value as Readonly<Record<string, unknown>>;
-  if (Number.isSafeInteger(raw.v) && (raw.v as number) > 1) return LATER;
-  const side = parseSideFile(raw);
-  return side.ok ? { state: 'known', side: side.value, raw } : UNKNOWN;
-}
-
-/** A link, another owner, another mode or a read error is an error, not an unknown agent. */
-export function readSideFile(p: ProjectRef, paths: SessionPaths): Result<SideRecord> {
-  const guard = guardPath(p, paths.side, 'read');
-  if (!guard.ok) return guard;
-  const bytes = readPrivate(storePath(p, paths.side), SIDE_FILE_MAX_BYTES);
-  if (bytes.ok) return ok(decode(bytes.value));
-  return bytes.error.code === 'NOT_FOUND' || bytes.error.code === 'INPUT_TOO_LARGE' ? ok(UNKNOWN) : bytes;
-}
 
 /** Replace the side file under the main lock, with the bytes of `nextSideFile`. */
 export function writeSideFile(p: ProjectRef, paths: SessionPaths, bytes: string): Result<void> {
@@ -143,25 +113,6 @@ export function storedRowType(key: Buffer, value: string, clean = true): string 
 /** A version text as the file holds it. Text that has not its form, or that holds a secret, gives null. */
 export function storedVersion(value: string | null): string | null {
   return value !== null && VERSION.test(value) && !holdsSecret(value) ? value : null;
-}
-
-/**
- * The file with only the entries up to `lastSeq`. A stop between the side file and the events leaves entries above
- * the event count of the session: a reader ignores them, and the next write replaces them. A prompt counts by the
- * seq of its first piece.
- */
-export function sideFileUpTo(side: SideFile, lastSeq: number): SideFile {
-  const cut = (ranges: readonly SeqRange[]): readonly SeqRange[] => ranges
-    .filter(([first]) => first <= lastSeq)
-    .map(([first, last]): SeqRange => [first, Math.min(last, lastSeq)]);
-  return {
-    ...side,
-    imported: cut(side.imported),
-    estimated: cut(side.estimated),
-    undone: cut(side.undone),
-    prompts: side.prompts.filter(([seq]) => seq <= lastSeq),
-    replaced: side.replaced.filter(([old, present]) => old <= lastSeq && present <= lastSeq),
-  };
 }
 
 /**

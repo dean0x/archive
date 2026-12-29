@@ -45,7 +45,11 @@ export function buildSearch(params: SearchParams): SearchQuery {
     bound.push(params.until);
   }
   if (params.kinds !== undefined && params.kinds.length > 0) {
-    clauses.push(`e.kind IN (${params.kinds.map(() => '?').join(', ')})`);
+    const named = `e.kind IN (${params.kinds.map(() => '?').join(', ')})`;
+    // A prompt of another agent can be stored as `system`. Only a session of such an agent, whose id is UUID version
+    // 8, gives these rows for `user`, and the caller keeps the prompts among them.
+    const prompts = params.kinds.includes('user') && !params.kinds.includes('system');
+    clauses.push(prompts ? `(${named} OR (e.kind = 'system' AND substr(e.session_id, 15, 1) = '8'))` : named);
     bound.push(...params.kinds);
   }
   const filter = clauses.map(clause => `\nAND ${clause}`).join('');

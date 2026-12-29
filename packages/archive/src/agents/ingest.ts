@@ -21,6 +21,7 @@ import {
 import type { OpenPairs } from '../redact/secret-files.js';
 import { readSideFile, storedNativeId, storedRowType, storedVersion } from '../store/agent-file.js';
 import type { ListedRow, RowRef, SideBatch, SideMarks, SideRecord } from '../store/agent-file.js';
+import { isMessage } from '../store/side-file.js';
 import { findHeader } from '../store/headers.js';
 import { readHeld } from '../store/held.js';
 import { pathsForHeader } from '../store/paths.js';
@@ -935,9 +936,6 @@ function newRun(context: Context, stored: Stored, full: boolean): Run {
     nativeId: side?.native_id, tested: undefined, heads: [], redacted: new Map(),
   };
 }
-
-/** A message of a person, or an imported one: the rows that the hold test reads. */
-const isMessage = (mark: PromptMark, imported: boolean): boolean => mark !== 'no' || imported;
 
 /** The digests of the forgotten sessions that this session is tested against. A session that was let in has none. */
 function forgottenFor(context: Context): Result<readonly (readonly string[])[]> {

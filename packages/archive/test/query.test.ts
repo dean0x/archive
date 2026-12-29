@@ -57,3 +57,14 @@ it.each([
 ])('treats the term %j as plain text and never as an operator', (term, docs, expected) => {
   expect(matches(term, docs)).toEqual(expected);
 });
+
+it('takes a system row for the kind user only from a session of another agent', () => {
+  const user = buildSearch({ query: 'a', limit: 5, kinds: ['user'] });
+  expect(user.sql).toContain("(e.kind IN (?) OR (e.kind = 'system' AND substr(e.session_id, 15, 1) = '8'))");
+  expect(user.params).toEqual(['"a"', 'user']);
+
+  // With `system` asked too, or `user` not asked, the named kinds are the whole condition.
+  for (const kinds of [['user', 'system'], ['system'], ['assistant']] as const) {
+    expect(buildSearch({ query: 'a', limit: 5, kinds: [...kinds] }).sql).not.toContain('substr(e.session_id');
+  }
+});

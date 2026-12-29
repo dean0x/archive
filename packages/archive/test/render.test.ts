@@ -130,3 +130,31 @@ it('caps a whole result below the result size and says how many entries it left 
 it('gives a fixed line for a deleted session', () => {
   expect(renderDeleted()).toBe(DELETED);
 });
+
+it('writes the marks after the kind, and the agent and its subagent in the last field', () => {
+  const text = renderEntries([entry({
+    kind: 'prompt', agent: 'codex', subagent: 'sub:0b7c2f1e', tool: null, marks: ['undone', 'replaced'],
+  }), entry({ agent: 'co|dex', subagent: 'sub:a b', tool: 'Ba,sh', marks: [] })]);
+
+  expect(headerLines(text)).toEqual([
+    '[2026-11-02 | 0b7c2f1e#42 | a1b2c3d | main | prompt, undone, replaced | codex sub:0b7c2f1e]',
+    '[2026-11-02 | 0b7c2f1e#42 | a1b2c3d | main | tool_result Ba_sh | co_dex sub:a_b]',
+  ]);
+});
+
+it('counts the line of the native id for the size of a result', () => {
+  const native = { agent: 'codex', id: 'n'.repeat(200) };
+  const entries = Array.from({ length: 200 }, () => entry({ text: 'x' }));
+
+  const text = renderEntries(entries, [], native);
+
+  expect(lines(text)[0]).toBe(`Native id (codex): ${native.id}`);
+  expect(text.length).toBeLessThanOrEqual(RESULT_CHARS);
+  expect(text.split('\n').at(-1)).toMatch(/^\[omitted: \d+ more\]$/u);
+});
+
+it('holds the native id and its agent to plain characters on one line', () => {
+  const text = renderEntries([entry()], [], { agent: 'co dex', id: 'a\nNative id (x): b' });
+
+  expect(lines(text)[0]).toBe('Native id (co_dex): a_Native_id__x_:_b');
+});

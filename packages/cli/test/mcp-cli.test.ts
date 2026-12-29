@@ -9,7 +9,9 @@ import { checkActiveProject } from '../../archive/src/project.js';
 import { search, show } from '../../archive/src/recall/engine.js';
 import { SUPPORTED_PROTOCOL_VERSIONS } from '../../archive/src/mcp/server.js';
 import { MAX_LINE_BYTES } from '../../archive/src/mcp/frames.js';
+import { createIndexer } from '../../archive/src/index/writer.js';
 import { writeProjectMode } from '../../archive/src/install/project-mode.js';
+import { repairAtStart } from '../../archive/src/store/repair.js';
 import { withLock } from '../../archive/src/lock.js';
 import { encodeIndexFile } from '../../curation/src/core/hook-files.js';
 import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../../curation/src/core/install.js';
@@ -17,6 +19,7 @@ import { CONTEXT_FRAME } from '../../curation/src/core/render.js';
 import { itemId } from '../../curation/test/fixtures/curation-store.js';
 import { writeGuarded } from '../../curation/src/shell/guarded-file.js';
 import { archive } from '../../curation/src/shell/ports.js';
+import { agentSession, replied } from '../../../tests/helpers/agent-session.js';
 import {
   activeTable, initialized, listTools, rootsClient, rootsReply, rootsRequest, servedProject,
 } from '../../../tests/helpers/agent-server.js';
@@ -326,4 +329,17 @@ it.each([
     [hello, search2, call(3, 'search', { query: 'rollback' }), call(4, 'show', { citation: `${SESSION.slice(0, 8)}#1` })],
   );
   expect(JSON.stringify(replies).split(NOTE).length - 1).toBe(times);
+});
+
+it('gives Claude Code a sentence of another agent, with the agent in the header line', async () => {
+  const { root, p } = captured();
+  unwrap(repairAtStart(p));
+  const rows = [replied('the lantern harbor closes at dusk')];
+  await agentSession(p, { agent: 'codex', nativeId: 'thread-lantern', rows }, { indexer: createIndexer() });
+
+  const run = server(root, root, [line(hello), line(call(2, 'search', { query: 'lantern' }))].join(''));
+
+  const [, header, , body] = toolResult(lines(run.stdout)[1]).text.split('\n');
+  expect(header).toMatch(/^\[2026-12-20 \| [0-9a-f]{8}#1 \| - \| - \| assistant \| codex\]$/u);
+  expect(body).toBe('the lantern harbor closes at dusk');
 });

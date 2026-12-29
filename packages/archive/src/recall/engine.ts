@@ -6,8 +6,11 @@ import { readEvents, resolveCitation } from '../api.js';
 import { openReader } from '../index/db.js';
 import type { IndexReader, SqlRow, Statement } from '../index/db.js';
 import { recheckProject } from '../project.js';
-import { findHeader } from '../store/headers.js';
+import { findHeader, readStartedHeader } from '../store/headers.js';
+import { isOtherAgent } from '../store/side-file.js';
 import { readTombstones } from '../store/tombstones.js';
+import { agentRows, asStored, factsOf } from './agent-rows.js';
+import type { RowView } from './agent-rows.js';
 import { buildSearch } from './query.js';
 import type { SearchQuery } from './query.js';
 import { renderDeleted, renderEntries } from './render.js';
@@ -51,8 +54,16 @@ function text(row: SqlRow, key: string): string | undefined {
 }
 const eventKind = (value: string | undefined): EventKind | undefined => EVENT_KINDS.find(kind => kind === value);
 
+interface Candidate {
+  readonly entry: RecallEntry;
+  readonly sessionId: SessionId;
+  readonly sourceUid: string;
+  /** The start time of the session, as the index holds it. */
+  readonly startedAt: string;
+}
+
 /** An index row that does not read as an event is dropped, not shown. */
-function toCandidate(row: SqlRow): { readonly entry: RecallEntry; readonly sourceUid: string } | undefined {
+function toCandidate(row: SqlRow): Candidate | undefined {
   const session = parseSessionId(row['session_id']);
   const seq = row['seq'];
   const ts = text(row, 'ts');
@@ -67,7 +78,28 @@ function toCandidate(row: SqlRow): { readonly entry: RecallEntry; readonly sourc
     kind === undefined || sourceUid === undefined || body === undefined || tool === undefined || branch === undefined) return undefined;
   if (agent === undefined || (agent !== 'main' && !(agent.startsWith('sub:') && parseAgentId(agent.slice(4)).ok))) return undefined;
   if (head === undefined || (head !== null && !parseCommitSha(head).ok)) return undefined;
-  return { entry: { sessionId: session.value, seq, ts, kind, agent, tool, head, branch, text: body }, sourceUid };
+  return {
+    entry: { sessionId: session.value, seq, ts, kind, agent, tool, head, branch, text: body },
+    sessionId: session.value, sourceUid, startedAt: text(row, 'started_at') ?? '',
+  };
+}
+
+type ViewOf = (id: SessionId, startedAt: string) => RowView;
+
+/** How the rows of each session show. The facts of a session of another agent are read one time. */
+function sessionViews(p: ProjectRef): ViewOf {
+  const views = new Map<SessionId, RowView>();
+  return (id, startedAt) => {
+    if (!isOtherAgent(id)) return asStored;
+    let view = views.get(id);
+    if (view === undefined) {
+      // The start time gives the path of the header, so no other header is read.
+      const header = readStartedHeader(p, id, startedAt);
+      view = agentRows(id, header.ok ? factsOf(p, header.value) : undefined);
+      views.set(id, view);
+    }
+    return view;
+  };
 }
 
 /** The session that holds the oldest copy of an event, among the sessions that were not deleted. */
@@ -77,7 +109,18 @@ function oldestCopy(copies: Statement, sourceUid: string, deleted: ReadonlySet<s
   return ok(rows.value.map(row => text(row, 'session_id')).find(id => id !== undefined && !deleted.has(id)));
 }
 
-function collect(reader: IndexReader, query: SearchQuery, limit: number, deleted: ReadonlySet<string>): Result<RecallEntry[]> {
+interface Filter {
+  readonly limit: number;
+  readonly kinds: readonly EventKind[] | undefined;
+  readonly deleted: ReadonlySet<string>;
+  readonly viewOf: ViewOf;
+}
+
+/** True if the asked kinds hold the kind that a row shows. A prompt counts as `user`, however it is stored. */
+const asked = (kinds: Filter['kinds'], kind: RecallEntry['kind']): boolean =>
+  kinds === undefined || kinds.length === 0 || kinds.includes(kind === 'prompt' ? 'user' : kind);
+
+function collect(reader: IndexReader, query: SearchQuery, { limit, kinds, deleted, viewOf }: Filter): Result<RecallEntry[]> {
   const page = reader.db.prepare(query.sql);
   if (!page.ok) return page;
   const copies = reader.db.prepare(COPIES);
@@ -88,11 +131,13 @@ function collect(reader: IndexReader, query: SearchQuery, limit: number, deleted
     if (!rows.ok) return rows;
     for (const row of rows.value) {
       const candidate = toCandidate(row);
-      if (candidate === undefined || deleted.has(candidate.entry.sessionId)) continue;
+      if (candidate === undefined || deleted.has(candidate.sessionId)) continue;
       const oldest = oldestCopy(copies.value, candidate.sourceUid, deleted);
       if (!oldest.ok) return oldest;
-      if (oldest.value !== candidate.entry.sessionId) continue;
-      hits.push(candidate.entry);
+      if (oldest.value !== candidate.sessionId) continue;
+      const shown = viewOf(candidate.sessionId, candidate.startedAt)(candidate.entry);
+      if (shown.replaced || !asked(kinds, shown.entry.kind)) continue;
+      hits.push(shown.entry);
       if (hits.length === limit) break;
     }
     if (rows.value.length < PAGE_ROWS) break;
@@ -114,7 +159,8 @@ function findHits(p: ProjectRef, input: unknown): Result<{ readonly entries: Rec
   if (!deleted.ok) return deleted;
   const query = buildSearch(params.value);
   // One read transaction keeps the pages of the search on one snapshot of the index.
-  const found = withReader(p, reader => reader.db.transaction('read', () => collect(reader, query, params.value.limit, deleted.value)));
+  const filter = { limit: params.value.limit, kinds: params.value.kinds, deleted: deleted.value, viewOf: sessionViews(p) };
+  const found = withReader(p, reader => reader.db.transaction('read', () => collect(reader, query, filter)));
   if (!found.ok) return found;
   const latest = deletedSessions(p);
   if (!latest.ok) return latest;
@@ -176,7 +222,9 @@ export function show(p: ProjectRef, input: unknown): Result<string> {
   const context = params.value.context ?? 0;
   const events = context === 0 ? ok([target.value]) : neighbours(p, id, seq, context);
   if (!events.ok) return events;
-  return ok(renderEntries(events.value.map(({ seq: at, ts, kind, agent, tool, head, text: body }): RecallEntry => ({
-    sessionId: id, seq: at, ts, kind, agent, tool, head, branch: header.value.git_branch, text: body,
-  }))));
+  const side = isOtherAgent(id) ? factsOf(p, header.value) : undefined;
+  const view = isOtherAgent(id) ? agentRows(id, side) : asStored;
+  const entries = events.value.map(({ seq: at, ts, kind, agent, tool, head, text: body }) =>
+    view({ sessionId: id, seq: at, ts, kind, agent, tool, head, branch: header.value.git_branch, text: body }).entry);
+  return ok(renderEntries(entries, [], side === undefined ? undefined : { agent: side.agent, id: side.native_id }));
 }
