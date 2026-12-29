@@ -6,22 +6,29 @@ import { isDeepStrictEqual } from 'node:util';
 import { err, ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import {
-  createPrivate, inspectPrivate, readUserFile, removePrivate, replaceUserFile, statPath, syncDirectory,
+  createPrivate, inspectPrivate, readPrivate, readUserFile, removePrivate, replaceUserFile, statPath, syncDirectory,
 } from '../fsx.js';
 import type { UserFile } from '../fsx.js';
 
 /**
- * Add one member or one list element to a JSON file that a person and another tool own. An addition only adds bytes:
- * one run, in the indent and with the line ends that are there. A file that is not plain JSON is not repaired. This
- * module knows no agent and no file name. No text of the file goes out.
+ * Add, remove or replace one member or one list element of a JSON file that a person and another tool own. An addition
+ * only adds bytes: one run, in the indent and with the line ends that are there. A removal takes out one run, and a
+ * replacement changes the bytes of one value. A removal and a replacement need the old value, so that only that value
+ * changes. A file that is not plain JSON is not repaired. This module knows no agent and no file name. No text of the
+ * file goes out.
  */
 
 const MAX_DEPTH = 64;
 const MAX_BYTES = 1024 * 1024;
 const BACKUP_SUFFIX = '.archive-backup';
+/** A backup that no one names is taken over only after this time, so that no run that still works loses it. */
+const BACKUP_AGE_MS = 10 * 60 * 1000;
+const EMPTY_FILE = '{\n}\n';
 const SPACE = new Set([' ', '\t', '\n', '\r']);
 
 export type InsertRefusal = 'unparsable' | 'duplicate' | 'shape' | 'too-deep';
+/** `missing`: there is no such value. `other`: the member has another value. */
+export type ChangeRefusal = InsertRefusal | 'missing' | 'other';
 
 export type Insertion =
   | { readonly state: 'inserted'; readonly bytes: Buffer; readonly text: string }
@@ -29,12 +36,20 @@ export type Insertion =
   | { readonly state: 'exists'; readonly equal: boolean }
   | { readonly state: InsertRefusal };
 
+export type Removal =
+  | { readonly state: 'removed'; readonly bytes: Buffer }
+  | { readonly state: ChangeRefusal };
+
+export type Replacement =
+  | { readonly state: 'replaced'; readonly bytes: Buffer; readonly text: string }
+  | { readonly state: ChangeRefusal };
+
 interface Target {
   /** The object names from the top. For an element, the last one names the list. */
   readonly path: readonly string[];
-  /** The name of the new member, or `null` for a new element of a list. */
+  /** The name of the member, or `null` for an element of a list. */
   readonly name: string | null;
-  /** The exact text of the new value, on one line. */
+  /** The exact text of the new value, or of the old value that is looked for, on one line. */
   readonly value: string;
 }
 
@@ -231,11 +246,13 @@ function present(text: string, box: Container, target: Target): boolean | undefi
   return found === undefined ? undefined : isEqual(found);
 }
 
+/** Set a member as an own field, also one with the name `__proto__`. */
+const define = (object: object, name: string, value: unknown) =>
+  Object.defineProperty(object, name, { value, enumerable: true, writable: true, configurable: true });
+
 /** The parsed old value with the addition. Its text shows the order of the names too. */
 function expected(text: string, target: Target): string {
   const root = JSON.parse(text) as Record<string, unknown>;
-  const define = (object: object, name: string, value: unknown) =>
-    Object.defineProperty(object, name, { value, enumerable: true, writable: true, configurable: true });
   let at: unknown = root;
   for (const [index, name] of target.path.entries()) {
     const object = at as Record<string, unknown>;
@@ -253,13 +270,19 @@ function isValue(value: string): boolean {
     depthOf(value) <= MAX_DEPTH && parseJson(value).ok;
 }
 
-function insert(bytes: Buffer, target: Target): Result<Insertion> {
-  if (!isValue(target.value) || target.path.length >= MAX_DEPTH) return err('BAD_INPUT');
-  if (!isUtf8(bytes)) return ok({ state: 'unparsable' });
+/** The text of a file that is plain JSON within the depth limit, or why it is not. */
+function plainJson(bytes: Buffer): string | { readonly state: InsertRefusal } {
+  if (!isUtf8(bytes)) return { state: 'unparsable' };
   // A byte order mark stays in this text, so the parse refuses it.
   const text = bytes.toString('utf8');
-  if (depthOf(text) > MAX_DEPTH) return ok({ state: 'too-deep' });
-  if (!parseJson(text).ok) return ok({ state: 'unparsable' });
+  if (depthOf(text) > MAX_DEPTH) return { state: 'too-deep' };
+  return parseJson(text).ok ? text : { state: 'unparsable' };
+}
+
+function insert(bytes: Buffer, target: Target): Result<Insertion> {
+  if (!isValue(target.value) || target.path.length >= MAX_DEPTH) return err('BAD_INPUT');
+  const text = plainJson(bytes);
+  if (typeof text !== 'string') return ok(text);
 
   const place = locate(text, target);
   if (!place.ok) return place;
@@ -290,16 +313,153 @@ export function insertElement(bytes: Buffer, path: readonly string[], value: str
   return path.length === 0 ? err('BAD_INPUT') : insert(bytes, { path, name: null, value });
 }
 
-export type FileInsert =
-  | { readonly state: 'inserted'; readonly text: string; readonly backup: string }
-  | { readonly state: 'exists'; readonly equal: boolean }
-  | { readonly state: InsertRefusal | 'absent' | 'unsafe' | 'too-large' | 'changed' | 'backup-taken' };
+/**
+ * The parsed value with the order of its names, in no layout. `undefined` if an object in it holds a name two times,
+ * because a parse would hide one of the two. The text parses and is within the depth limit.
+ */
+function comparable(text: string): string | undefined {
+  const open = text.startsWith('{') || text.startsWith('[') ? [0] : [];
+  for (let at = open.pop(); at !== undefined; at = open.pop()) {
+    const box = containerAt(text, at);
+    if (text[at] === '{' && hasDuplicate(box)) return undefined;
+    for (const { valueStart } of box.items) {
+      if (text[valueStart] === '{' || text[valueStart] === '[') open.push(valueStart);
+    }
+  }
+  return JSON.stringify(JSON.parse(text));
+}
 
-export interface FileInsertOptions {
-  /** The backup of an earlier insert into this file. When it is there, it stays and no second one is made. */
-  readonly backup?: string | null;
+interface Found {
+  readonly box: Container;
+  readonly at: number;
+}
+
+/** The one member or element whose value is the old one. */
+function findOld(text: string, target: Target): Result<Found | { readonly state: ChangeRefusal }> {
+  const place = locate(text, target);
+  if (!place.ok) return place;
+  if ('state' in place.value) return ok(place.value);
+  const { box, missing } = place.value;
+  if (missing.length > 0) return ok({ state: 'missing' });
+  const wanted = comparable(target.value);
+  const isOld = (item: Item): boolean => comparable(text.slice(item.valueStart, item.end)) === wanted;
+  if (target.name === null) {
+    const [at, second] = box.items.flatMap((item, index) => isOld(item) ? [index] : []);
+    if (at === undefined) return ok({ state: 'missing' });
+    return ok(second === undefined ? { box, at } : { state: 'duplicate' });
+  }
+  const at = box.items.findIndex(item => item.name === target.name);
+  const item = box.items[at];
+  if (item === undefined) return ok({ state: 'missing' });
+  return ok(isOld(item) ? { box, at } : { state: 'other' });
+}
+
+/** The one run of an item with one comma. For the last item it is the run that an insert adds. */
+function removedRun(box: Container, at: number, item: Item): readonly [number, number] {
+  const next = box.items[at + 1];
+  if (next !== undefined) return [item.start, next.start];
+  return [box.items[at - 1]?.end ?? box.open + 1, item.end];
+}
+
+/** The parsed old value without the item, or with `value` at its place. */
+function changedValue(text: string, target: Target, at: number, value: string | null): string {
+  const root = JSON.parse(text) as Record<string, unknown>;
+  let holder: unknown = root;
+  for (const name of target.path) holder = (holder as Record<string, unknown>)[name];
+  if (target.name === null) {
+    const list = holder as unknown[];
+    if (value === null) list.splice(at, 1);
+    else list[at] = JSON.parse(value) as unknown;
+  } else if (value === null) {
+    delete (holder as Record<string, unknown>)[target.name];
+  } else {
+    define(holder as object, target.name, JSON.parse(value));
+  }
+  return JSON.stringify(root);
+}
+
+/** The file without the old value, or with `value` at its place. Each other value and each other byte stays. */
+function change(
+  bytes: Buffer, target: Target, value: string | null,
+): Result<{ readonly bytes: Buffer } | { readonly state: ChangeRefusal }> {
+  if (!isValue(target.value) || comparable(target.value) === undefined || (value !== null && !isValue(value)) ||
+      target.path.length >= MAX_DEPTH) return err('BAD_INPUT');
+  const text = plainJson(bytes);
+  if (typeof text !== 'string') return ok(text);
+  const found = findOld(text, target);
+  if (!found.ok) return found;
+  if ('state' in found.value) return ok(found.value);
+  const { box, at } = found.value;
+  const item = box.items[at];
+  if (item === undefined) return err('INTERNAL');
+  const [from, to] = value === null ? removedRun(box, at, item) : [item.valueStart, item.end];
+  const next = `${text.slice(0, from)}${value ?? ''}${text.slice(to)}`;
+  if (depthOf(next) > MAX_DEPTH) return ok({ state: 'too-deep' });
+  const after = parseJson(next);
+  if (!after.ok || JSON.stringify(after.value) !== changedValue(text, target, at, value)) return err('INTERNAL');
+  return ok({ bytes: Buffer.from(next) });
+}
+
+function removal(bytes: Buffer, target: Target): Result<Removal> {
+  const done = change(bytes, target, null);
+  if (!done.ok) return done;
+  return ok('bytes' in done.value ? { state: 'removed', bytes: done.value.bytes } : done.value);
+}
+
+function replacement(bytes: Buffer, target: Target, value: string): Result<Replacement> {
+  const done = change(bytes, target, value);
+  if (!done.ok) return done;
+  return ok('bytes' in done.value ? { state: 'replaced', bytes: done.value.bytes, text: value } : done.value);
+}
+
+/** Take out the member `name` if its value is `old`. The objects on the path stay. */
+export function removeMember(bytes: Buffer, path: readonly string[], name: string, old: string): Result<Removal> {
+  return removal(bytes, { path, name, value: old });
+}
+
+/** Take out the one element that is equal to `old`. */
+export function removeElement(bytes: Buffer, path: readonly string[], old: string): Result<Removal> {
+  return path.length === 0 ? err('BAD_INPUT') : removal(bytes, { path, name: null, value: old });
+}
+
+/** Put `value` where the member `name` has the value `old`. */
+export function replaceMember(
+  bytes: Buffer, path: readonly string[], name: string, old: string, value: string,
+): Result<Replacement> {
+  return replacement(bytes, { path, name, value: old }, value);
+}
+
+/** Put `value` in the place of the one element that is equal to `old`. */
+export function replaceElement(bytes: Buffer, path: readonly string[], old: string, value: string): Result<Replacement> {
+  return path.length === 0 ? err('BAD_INPUT') : replacement(bytes, { path, name: null, value: old }, value);
+}
+
+/** Why a file is not changed: it is not there, it fails a guard, it is too large, or another writer changed it. */
+export type FileRefusal = 'absent' | 'unsafe' | 'too-large' | 'changed';
+
+export type FileInsert =
+  | { readonly state: 'inserted'; readonly text: string; readonly backup: string | null }
+  | { readonly state: 'exists'; readonly equal: boolean }
+  | { readonly state: InsertRefusal | FileRefusal | 'backup-taken' };
+
+export type FileRemoval = { readonly state: 'removed' } | { readonly state: ChangeRefusal | FileRefusal };
+
+export type FileReplacement =
+  | { readonly state: 'replaced'; readonly text: string }
+  | { readonly state: ChangeRefusal | FileRefusal };
+
+export interface FileChangeOptions {
   /** A test seam, injected only. It runs between the parse and the pre-rename check. */
   readonly afterParse?: () => void;
+}
+
+export interface FileInsertOptions extends FileChangeOptions {
+  /** The backup of an earlier insert into this file. When it is there, it stays and no second one is made. */
+  readonly backup?: string | null;
+  /** Make an absent file in a folder that is there, private and with our value only. It has no backup. */
+  readonly create?: boolean;
+  /** The clock for the age of a backup that no one names. */
+  readonly now?: () => number;
 }
 
 /** A real folder of this user that others can not write, or `undefined` when there is none. */
@@ -328,8 +488,8 @@ function unchanged(path: string, before: UserFile): boolean {
     now.value.bytes.equals(before.bytes);
 }
 
-/** Make the backup, private and on disk. A failed write leaves no part of it. */
-function writeBackup(path: string, bytes: Buffer): Result<BigIntStats> {
+/** Make a private file of ours, on disk. A failed write leaves no part of it. */
+function writeNew(path: string, bytes: Buffer): Result<BigIntStats> {
   const made = createPrivate(path, bytes);
   if (!made.ok) {
     // `CONCURRENT_CHANGE` means that another writer made this file, so it stays.
@@ -348,13 +508,17 @@ function removeOurs(path: string, made: BigIntStats): void {
   if (now.ok && now.value?.dev === made.dev && now.value.ino === made.ino) removePrivate(path);
 }
 
-/**
- * Run one insertion on a file of this user. The file keeps its mode, and `<name>.archive-backup` keeps the old bytes.
- * Each refusal, also a change by another writer before the rename, leaves no file of ours.
- */
-export function insertIntoFile(
-  path: string, addition: (bytes: Buffer) => Result<Insertion>, options: FileInsertOptions = {},
-): Result<FileInsert> {
+/** A file in a folder that passed the guard. */
+interface Opened {
+  readonly target: string;
+  /** `undefined` if there is no file. */
+  readonly file: UserFile | undefined;
+  /** The folder is still the one that was checked, and only this user can write it. */
+  readonly sameFolder: () => boolean;
+}
+
+/** The one way to a file of a person: each read, change and removal here has these guards. */
+function openFile(path: string): Result<Opened | { readonly state: FileRefusal }> {
   if (!isAbsolute(path) || normalize(path) !== path) return err('BAD_INPUT');
   const given = dirname(path);
   const folder = realFolder(given);
@@ -367,16 +531,93 @@ export function insertIntoFile(
   const before = ownFolder(folder);
   if (!leaf.ok || !leaf.value?.isDirectory() || !before.ok || before.value === undefined) return ok({ state: 'unsafe' });
   const identity = before.value;
+  const sameFolder = (): boolean => {
+    const now = ownFolder(folder);
+    return realFolder(given) === folder && now.ok && now.value?.dev === identity.dev && now.value.ino === identity.ino;
+  };
 
   const target = join(folder, basename(path));
   const read = readUserFile(target, MAX_BYTES);
-  if (!read.ok) {
-    if (read.error.code === 'UNTRUSTED_FILE') return ok({ state: 'unsafe' });
-    if (read.error.code === 'INPUT_TOO_LARGE') return ok({ state: 'too-large' });
-    return read.error.code === 'CONCURRENT_CHANGE' ? ok({ state: 'changed' }) : read;
+  if (read.ok) return ok({ target, file: read.value, sameFolder });
+  if (read.error.code === 'UNTRUSTED_FILE') return ok({ state: 'unsafe' });
+  if (read.error.code === 'INPUT_TOO_LARGE') return ok({ state: 'too-large' });
+  return read.error.code === 'CONCURRENT_CHANGE' ? ok({ state: 'changed' }) : read;
+}
+
+/**
+ * Put new bytes in the place of the file, which keeps its mode. `false`: another writer changed the file, so it stays.
+ * `prepare` runs before the last check, and `undo` runs if the file was not replaced.
+ */
+function writeOver(
+  { target, sameFolder }: Opened, file: UserFile, bytes: Buffer, prepare: () => Result<void>, undo: () => void,
+): Result<boolean> {
+  const written = replaceUserFile(target, bytes, Number(file.stat.mode & 0o777n), () => {
+    const ready = prepare();
+    if (!ready.ok) return ready;
+    return sameFolder() && unchanged(target, file) ? ok(undefined) : err('CONCURRENT_CHANGE');
+  });
+  if (!written.ok) {
+    undo();
+    return written.error.code === 'CONCURRENT_CHANGE' ? ok(false) : written;
   }
-  const file = read.value;
-  if (file === undefined) return ok({ state: 'absent' });
+  const after = readUserFile(target, MAX_BYTES);
+  return after.ok && after.value?.bytes.equals(bytes) === true ? ok(true) : err('IO_ERROR');
+}
+
+/**
+ * Is a backup that no one names the one of a run of ours that stopped? It is a private file of this user, older than
+ * ten minutes, and it holds the bytes of the file, or the bytes that exactly our addition turns into the file.
+ */
+function isLeftover(
+  backup: string, bytes: Buffer, addition: (bytes: Buffer) => Result<Insertion>, now: () => number = Date.now,
+): boolean {
+  const stat = inspectPrivate(backup, 'file');
+  if (!stat.ok || stat.value === undefined || now() - Number(stat.value.mtimeMs) <= BACKUP_AGE_MS) return false;
+  const old = readPrivate(backup, MAX_BYTES);
+  if (!old.ok) return false;
+  if (old.value.equals(bytes)) return true;
+  const again = addition(old.value);
+  return again.ok && again.value.state === 'inserted' && again.value.bytes.equals(bytes);
+}
+
+/** The backup of an insert whose caller stopped before it kept the name, or `null`. It changes nothing. */
+export function unnamedBackup(
+  path: string, addition: (bytes: Buffer) => Result<Insertion>, options: Pick<FileInsertOptions, 'now'> = {},
+): Result<string | null> {
+  const opened = openFile(path);
+  if (!opened.ok) return opened;
+  if ('state' in opened.value || opened.value.file === undefined) return ok(null);
+  const backup = `${opened.value.target}${BACKUP_SUFFIX}`;
+  return ok(isLeftover(backup, opened.value.file.bytes, addition, options.now) ? backup : null);
+}
+
+function createFile(
+  opened: Opened, addition: (bytes: Buffer) => Result<Insertion>, options: FileInsertOptions,
+): Result<FileInsert> {
+  const added = addition(Buffer.from(EMPTY_FILE));
+  if (!added.ok) return added;
+  if (added.value.state !== 'inserted') return ok(added.value);
+  const { bytes, text } = added.value;
+  options.afterParse?.();
+  if (!opened.sameFolder()) return ok({ state: 'changed' });
+  // The create is exclusive, so a file that another writer just made stays.
+  const made = writeNew(opened.target, bytes);
+  if (made.ok) return ok({ state: 'inserted', text, backup: null });
+  return made.error.code === 'CONCURRENT_CHANGE' ? ok({ state: 'changed' }) : made;
+}
+
+/**
+ * Run one insertion on a file of this user. The file keeps its mode, and `<name>.archive-backup` keeps the old bytes.
+ * Each refusal, also a change by another writer before the rename, leaves no file of ours.
+ */
+export function insertIntoFile(
+  path: string, addition: (bytes: Buffer) => Result<Insertion>, options: FileInsertOptions = {},
+): Result<FileInsert> {
+  const opened = openFile(path);
+  if (!opened.ok) return opened;
+  if ('state' in opened.value) return ok(opened.value);
+  const { target, file } = opened.value;
+  if (file === undefined) return options.create ? createFile(opened.value, addition, options) : ok({ state: 'absent' });
   const added = addition(file.bytes);
   if (!added.ok) return added;
   if (added.value.state !== 'inserted') return ok(added.value);
@@ -387,25 +628,79 @@ export function insertIntoFile(
   const old = statPath(backup);
   if (!old.ok) return ok({ state: 'backup-taken' });
   const kept = old.value !== undefined;
-  if (kept && (options.backup !== backup || !inspectPrivate(backup, 'file').ok)) return ok({ state: 'backup-taken' });
+  const named = options.backup === backup && inspectPrivate(backup, 'file').ok;
+  if (kept && !named && !isLeftover(backup, file.bytes, addition, options.now)) return ok({ state: 'backup-taken' });
 
   let made: BigIntStats | undefined;
-  const written = replaceUserFile(target, bytes, Number(file.stat.mode & 0o777n), () => {
+  const written = writeOver(opened.value, file, bytes, () => {
     if (!kept) {
-      const copy = writeBackup(backup, file.bytes);
+      const copy = writeNew(backup, file.bytes);
       if (!copy.ok) return copy;
       made = copy.value;
     }
     options.afterParse?.();
-    const now = ownFolder(folder);
-    const same = realFolder(given) === folder && now.ok && now.value?.dev === identity.dev &&
-      now.value.ino === identity.ino && unchanged(target, file);
-    return same ? ok(undefined) : err('CONCURRENT_CHANGE');
-  });
-  if (!written.ok) {
+    return ok(undefined);
+  }, () => {
     if (made !== undefined) removeOurs(backup, made);
-    return written.error.code === 'CONCURRENT_CHANGE' ? ok({ state: 'changed' }) : written;
-  }
-  const after = readUserFile(target, MAX_BYTES);
-  return after.ok && after.value?.bytes.equals(bytes) === true ? ok({ state: 'inserted', text, backup }) : err('IO_ERROR');
+  });
+  if (!written.ok) return written;
+  return ok(written.value ? { state: 'inserted', text, backup } : { state: 'changed' });
+}
+
+/** Run one removal or replacement on a file of this user. It keeps its mode, and no backup is made. */
+function changeFile<T extends Removal | Replacement>(
+  path: string, edit: (bytes: Buffer) => Result<T>, options: FileChangeOptions,
+): Result<T | { readonly state: FileRefusal }> {
+  const opened = openFile(path);
+  if (!opened.ok) return opened;
+  if ('state' in opened.value) return ok(opened.value);
+  const { file } = opened.value;
+  if (file === undefined) return ok({ state: 'absent' });
+  const edited = edit(file.bytes);
+  if (!edited.ok) return edited;
+  const value: Removal | Replacement = edited.value;
+  if (!('bytes' in value)) return edited;
+  if (value.bytes.length > MAX_BYTES) return ok({ state: 'too-large' });
+  const written = writeOver(opened.value, file, value.bytes, () => {
+    options.afterParse?.();
+    return ok(undefined);
+  }, () => undefined);
+  if (!written.ok) return written;
+  return written.value ? edited : ok({ state: 'changed' });
+}
+
+export function removeFromFile(
+  path: string, edit: (bytes: Buffer) => Result<Removal>, options: FileChangeOptions = {},
+): Result<FileRemoval> {
+  const done = changeFile(path, edit, options);
+  if (!done.ok) return done;
+  const { value } = done;
+  return ok(value.state === 'removed' ? { state: 'removed' } : { state: value.state });
+}
+
+export function replaceInFile(
+  path: string, edit: (bytes: Buffer) => Result<Replacement>, options: FileChangeOptions = {},
+): Result<FileReplacement> {
+  const done = changeFile(path, edit, options);
+  if (!done.ok) return done;
+  const { value } = done;
+  return ok(value.state === 'replaced' ? { state: 'replaced', text: value.text } : { state: value.state });
+}
+
+/**
+ * Remove the backup of a settings file. It goes only if it is a private file of this user, and only after the settings
+ * file was read, parsed, and holds nothing of ours. So a person whose settings file is gone or broken keeps the backup.
+ */
+export function removeBackup(path: string, holdsOurs: (bytes: Buffer) => boolean): Result<'removed' | 'absent' | 'kept'> {
+  const present = statPath(`${path}${BACKUP_SUFFIX}`);
+  if (present.ok && present.value === undefined) return ok('absent');
+  const opened = openFile(path);
+  if (!opened.ok) return opened;
+  if ('state' in opened.value) return ok('kept');
+  const { target, file } = opened.value;
+  if (file === undefined || typeof plainJson(file.bytes) !== 'string' || holdsOurs(file.bytes)) return ok('kept');
+  const backup = `${target}${BACKUP_SUFFIX}`;
+  if (!inspectPrivate(backup, 'file').ok) return ok('kept');
+  const removed = removePrivate(backup);
+  return removed.ok ? ok('removed') : removed;
 }

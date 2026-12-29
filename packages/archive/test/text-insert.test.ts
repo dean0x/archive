@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs, {
   chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync,
-  symlinkSync, unlinkSync, writeFileSync,
+  symlinkSync, unlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
@@ -9,8 +9,11 @@ import { dirname, join } from 'node:path';
 import { err, ok } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
-import { insertElement, insertIntoFile, insertMember } from '../src/install/text-insert.js';
-import type { Insertion } from '../src/install/text-insert.js';
+import {
+  insertElement, insertIntoFile, insertMember, removeBackup, removeElement, removeFromFile, removeMember, replaceElement,
+  replaceInFile, replaceMember, unnamedBackup,
+} from '../src/install/text-insert.js';
+import type { Insertion, Removal, Replacement } from '../src/install/text-insert.js';
 
 const VALUE = '{"command":"/n/node","args":["/e/bin.js","mcp"]}';
 const PATH = ['mcpServers'];
@@ -400,5 +403,284 @@ describe('the file', () => {
     expect(insertIntoFile(file, add, named)).toEqual(ok({ state: 'backup-taken' }));
     expect(snapshot()).toEqual(before);
     expect(dirname(backup)).toBe(folder);
+  });
+});
+
+const OLD = '{"command":"/n/node","args":["/e/bin.js","mcp"]}';
+const NEW = '{"command":"/m/node","args":["/f/bin.js","mcp"]}';
+/** The value of `VALUE` in another layout. */
+const SPREAD = '{\n      "command": "/n/node",\n      "args": [\n        "/e/bin.js",\n        "mcp"\n      ]\n    }';
+const removeMemberOf = (text: string, old = OLD, path = PATH, name = 'archive') =>
+  unwrap(removeMember(Buffer.from(text), path, name, old));
+const removeElementOf = (text: string, old = OLD, path = ['hooks', 'SessionStart']) =>
+  unwrap(removeElement(Buffer.from(text), path, old));
+const replaceMemberOf = (text: string, value = NEW, old = OLD) =>
+  unwrap(replaceMember(Buffer.from(text), PATH, 'archive', old, value));
+const replaceElementOf = (text: string, value = NEW, old = OLD) =>
+  unwrap(replaceElement(Buffer.from(text), ['hooks', 'SessionStart'], old, value));
+const bytesOf = (result: Removal | Replacement): string => {
+  if (result.state !== 'removed' && result.state !== 'replaced') throw new Error(result.state);
+  return result.bytes.toString('utf8');
+};
+
+describe('the removal of a value that is ours', () => {
+  it.each([
+    [
+      'the last member',
+      `{\n  "mcpServers": {\n    "other": {},\n    "archive": ${VALUE}\n  }\n}\n`,
+      '{\n  "mcpServers": {\n    "other": {}\n  }\n}\n',
+    ],
+    [
+      'a member before another one, in another layout',
+      `{\n  "mcpServers": {\n    "archive": ${SPREAD},\n    "other": {}\n  }\n}\n`,
+      '{\n  "mcpServers": {\n    "other": {}\n  }\n}\n',
+    ],
+    ['the only member', `{"a":1,"mcpServers":{"archive":${VALUE}}}`, '{"a":1,"mcpServers":{}}'],
+    ['the only member on its own line', `{\n  "mcpServers": {\n    "archive": ${VALUE}\n  }\n}`, '{\n  "mcpServers": {\n  }\n}'],
+    ['a member between two, with CRLF', `{"mcpServers":{"a":1,\r\n"archive":${VALUE},\r\n"b":2}}`, '{"mcpServers":{"a":1,\r\n"b":2}}'],
+  ])('takes out %s with one comma', (_name, before, after) => {
+    expect(bytesOf(removeMemberOf(before))).toBe(after);
+  });
+
+  it.each([
+    ['the last element', `{"hooks":{"SessionStart":[1, ${VALUE}]}}`, '{"hooks":{"SessionStart":[1]}}'],
+    ['the first element', `{"hooks":{"SessionStart":[${VALUE}, 1]}}`, '{"hooks":{"SessionStart":[1]}}'],
+    ['the only element', `{"hooks":{"SessionStart":[${VALUE}]}}`, '{"hooks":{"SessionStart":[]}}'],
+  ])('takes out %s', (_name, before, after) => {
+    expect(bytesOf(removeElementOf(before))).toBe(after);
+  });
+
+  it.each([
+    ['another value', 'other', '{"mcpServers":{"archive":{"command":"mine"}}}'],
+    ['the same value with another order of names', 'other', '{"mcpServers":{"archive":{"args":["/e/bin.js","mcp"],"command":"/n/node"}}}'],
+    ['one field more', 'other', '{"mcpServers":{"archive":{"command":"/n/node","args":["/e/bin.js","mcp"],"trust":true}}}'],
+    ['a field two times', 'other', '{"mcpServers":{"archive":{"command":"x","command":"/n/node","args":["/e/bin.js","mcp"]}}}'],
+    ['no member', 'missing', '{"mcpServers":{"other":{}}}'],
+    ['no object on the path', 'missing', '{}'],
+    ['the name two times', 'duplicate', `{"mcpServers":{"archive":${VALUE},"archive":${VALUE}}}`],
+    ['a list on the path', 'shape', '{"mcpServers":[]}'],
+    ['a comment', 'unparsable', '{ /* mine */ }'],
+  ])('leaves %s as it is (%s)', (_name, state, before) => {
+    expect(removeMemberOf(before)).toEqual({ state });
+    expect(replaceMemberOf(before)).toEqual({ state });
+  });
+
+  it('refuses an element that is there two times, and names one that is not there as missing', () => {
+    const twice = `{"hooks":{"SessionStart":[${VALUE},${SPREAD}]}}`;
+    expect(removeElementOf(twice)).toEqual({ state: 'duplicate' });
+    expect(replaceElementOf(twice)).toEqual({ state: 'duplicate' });
+    expect(removeElementOf('{"hooks":{"SessionStart":[1]}}')).toEqual({ state: 'missing' });
+    expect(replaceElementOf('{"hooks":{"SessionStart":[]}}')).toEqual({ state: 'missing' });
+  });
+
+  it('does not take an old value or a new value that is not one line of JSON', () => {
+    expect(removeMember(Buffer.from('{}'), PATH, 'archive', '{\n}')).toEqual(err('BAD_INPUT'));
+    expect(replaceMember(Buffer.from('{}'), PATH, 'archive', OLD, 'x')).toEqual(err('BAD_INPUT'));
+    expect(removeElement(Buffer.from('{}'), [], OLD)).toEqual(err('BAD_INPUT'));
+    expect(replaceElement(Buffer.from('{}'), [], OLD, NEW)).toEqual(err('BAD_INPUT'));
+  });
+});
+
+describe('the replacement of a value that is ours', () => {
+  it('changes only the bytes of the value', () => {
+    const before = `{\r\n\t"mcpServers": {\r\n\t\t"archive" :   ${SPREAD.replaceAll('\n', '\r\n')},\r\n\t\t"other": {}\r\n\t}\r\n}\r\n`;
+    const result = replaceMemberOf(before);
+    expect(result).toMatchObject({ text: NEW });
+    expect(bytesOf(result)).toBe(`{\r\n\t"mcpServers": {\r\n\t\t"archive" :   ${NEW},\r\n\t\t"other": {}\r\n\t}\r\n}\r\n`);
+    expect(bytesOf(replaceElementOf(`{"hooks":{"SessionStart":[ 1 , ${VALUE} , 2 ]}}`)))
+      .toBe(`{"hooks":{"SessionStart":[ 1 , ${NEW} , 2 ]}}`);
+  });
+});
+
+it('gives the file back after an insert and a removal, on many invented files', () => {
+  const random = chance(11);
+  let same = 0;
+  for (let round = 0; round < 1_500; round += 1) {
+    const indent = [null, '  ', '    ', '\t'][random(4)] ?? null;
+    const style: Style = {
+      indent, eol: random(2) === 0 ? '\n' : '\r\n', colon: indent === null && random(2) === 0 ? ':' : ': ',
+      comma: random(2) === 0 ? ',' : ', ',
+    };
+    const before = `${invented(random, style, 0)}${random(2) === 0 ? style.eol : ''}`;
+    const path = [['mcpServers'], [], ['a', 'b'], ['hooks', 'x\\y']][random(4)] ?? [];
+    const list = path.length > 0 && random(3) === 0;
+    const added = list ? element(before, path) : member(before, path);
+    if (added.state !== 'inserted') continue;
+    const after = added.bytes.toString('utf8');
+    const context = `round ${round}: ${before} -> ${after}`;
+    const removed = list ? removeElementOf(after, VALUE, path) : removeMemberOf(after, VALUE, path);
+    const back = bytesOf(removed);
+
+    // A container that the insert made stays, empty. Each other value and each order is as before.
+    let at: unknown = JSON.parse(before);
+    const expected = at as Record<string, unknown>;
+    let present = true;
+    for (const [index, name] of path.entries()) {
+      const object = at as Record<string, unknown>;
+      if (!Object.hasOwn(object, name)) {
+        present = false;
+        Object.defineProperty(object, name, {
+          value: list && index === path.length - 1 ? [] : {}, enumerable: true, writable: true, configurable: true,
+        });
+      }
+      at = object[name];
+    }
+    expect(JSON.stringify(JSON.parse(back)), context).toBe(JSON.stringify(expected));
+    if (present) {
+      expect(back, context).toBe(before);
+      same += 1;
+    }
+  }
+  expect(same).toBeGreaterThan(200);
+});
+
+describe('a change of the file', () => {
+  const WITH = `{\n  "theme": "dark",\n  "mcpServers": {\n    "archive": ${VALUE}\n  }\n}\n`;
+  const add = (bytes: Buffer) => insertMember(bytes, PATH, 'archive', VALUE);
+  const drop = (bytes: Buffer) => removeMember(bytes, PATH, 'archive', OLD);
+  const swap = (bytes: Buffer) => replaceMember(bytes, PATH, 'archive', OLD, NEW);
+  const BEFORE = '{\n  "theme": "dark"\n}\n';
+
+  let home: string;
+  let folder: string;
+  let file: string;
+  let backup: string;
+  beforeEach(() => {
+    home = realpathSync(mkdtempSync(join(homedir(), 'home-')));
+    folder = join(home, 'tool');
+    mkdirSync(folder, { mode: 0o755 });
+    file = join(folder, 'config.json');
+    backup = `${file}.archive-backup`;
+  });
+  afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+  const plant = (text: string, mode = 0o640): void => {
+    writeFileSync(file, text);
+    chmodSync(file, mode);
+  };
+  const old = (path: string, seconds = 3_600): void => {
+    const time = Date.now() / 1_000 - seconds;
+    utimesSync(path, time, time);
+  };
+  const plantBackup = (text: string, mode = 0o600, seconds = 3_600): void => {
+    writeFileSync(backup, text);
+    chmodSync(backup, mode);
+    old(backup, seconds);
+  };
+  const names = () => readdirSync(folder).sort();
+
+  it('removes and replaces in place, keeps the mode and makes no backup', () => {
+    plant(WITH);
+    expect(replaceInFile(file, swap)).toEqual(ok({ state: 'replaced', text: NEW }));
+    expect(readFileSync(file, 'utf8')).toBe(WITH.replace(VALUE, NEW));
+    plant(WITH);
+    expect(removeFromFile(file, drop)).toEqual(ok({ state: 'removed' }));
+    expect(readFileSync(file, 'utf8')).toBe('{\n  "theme": "dark",\n  "mcpServers": {\n  }\n}\n');
+    expect(statSync(file).mode & 0o777).toBe(0o640);
+    expect(names()).toEqual(['config.json']);
+  });
+
+  it.each([
+    ['removeFromFile', (path: string, hook: () => void) => removeFromFile(path, drop, { afterParse: hook })],
+    ['replaceInFile', (path: string, hook: () => void) => replaceInFile(path, swap, { afterParse: hook })],
+  ])('%s has the guards of an insert', (_name, change) => {
+    expect(change(file, () => undefined)).toEqual(ok({ state: 'absent' }));
+    plant(WITH);
+    linkSync(file, join(home, 'second'));
+    expect(change(file, () => undefined)).toEqual(ok({ state: 'unsafe' }));
+    unlinkSync(join(home, 'second'));
+    chmodSync(folder, 0o777);
+    expect(change(file, () => undefined)).toEqual(ok({ state: 'unsafe' }));
+    chmodSync(folder, 0o755);
+    expect(change(file, () => writeFileSync(file, BEFORE))).toEqual(ok({ state: 'changed' }));
+    expect(readFileSync(file, 'utf8')).toBe(BEFORE);
+    expect(change(file, () => undefined)).toEqual(ok({ state: 'missing' }));
+    plant(`{"a":"${'x'.repeat(1024 * 1024)}"}`);
+    expect(change(file, () => undefined)).toEqual(ok({ state: 'too-large' }));
+    unlinkSync(file);
+    symlinkSync(join(home, 'target'), file);
+    expect(change(file, () => undefined)).toEqual(ok({ state: 'unsafe' }));
+    expect(names()).toEqual(['config.json']);
+  });
+
+  it('makes an absent file only when the caller asks, private and with our member only', () => {
+    expect(insertIntoFile(file, add)).toEqual(ok({ state: 'absent' }));
+    expect(insertIntoFile(file, add, { create: true })).toEqual(ok({ state: 'inserted', text: VALUE, backup: null }));
+    expect(readFileSync(file, 'utf8')).toBe(`{\n  "mcpServers": {\n    "archive": ${VALUE}\n  }\n}\n`);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(names()).toEqual(['config.json']);
+  });
+
+  it('makes no file in a folder that is absent or open to others, and none over another writer', () => {
+    expect(insertIntoFile(join(home, 'none', 'config.json'), add, { create: true })).toEqual(ok({ state: 'absent' }));
+    chmodSync(folder, 0o777);
+    expect(insertIntoFile(file, add, { create: true })).toEqual(ok({ state: 'unsafe' }));
+    chmodSync(folder, 0o755);
+    expect(insertIntoFile(file, add, { create: true, afterParse: () => writeFileSync(file, 'mine') }))
+      .toEqual(ok({ state: 'changed' }));
+    expect(readFileSync(file, 'utf8')).toBe('mine');
+    expect(names()).toEqual(['config.json']);
+  });
+
+  it.each([
+    ['equal to the file', BEFORE, 0o600, 3_600, true],
+    ['of another content', 'mine', 0o600, 3_600, false],
+    ['less than ten minutes old', BEFORE, 0o600, 60, false],
+    ['with a time in the future', BEFORE, 0o600, -3_600, false],
+    ['open to others', BEFORE, 0o644, 3_600, false],
+  ])('takes over a backup that no one names only when it is ours: %s', (_name, text, mode, seconds, taken) => {
+    plant(BEFORE);
+    plantBackup(text, mode, seconds);
+    expect(insertIntoFile(file, add)).toEqual(ok(
+      taken ? { state: 'inserted', text: VALUE, backup } : { state: 'backup-taken' },
+    ));
+    expect(readFileSync(backup, 'utf8')).toBe(text);
+    expect(readFileSync(file, 'utf8')).toBe(taken ? WITH : BEFORE);
+  });
+
+  it('gives the backup of a file that holds exactly our insertion, and no other one', () => {
+    plant(WITH);
+    expect(unnamedBackup(file, add)).toEqual(ok(null));
+    plantBackup(BEFORE);
+    expect(unnamedBackup(file, add)).toEqual(ok(backup));
+    plantBackup(BEFORE, 0o600, 60);
+    expect(unnamedBackup(file, add)).toEqual(ok(null));
+    plantBackup('{\n  "theme": "light"\n}\n');
+    expect(unnamedBackup(file, add)).toEqual(ok(null));
+    plantBackup(BEFORE);
+    plant(WITH.replace('dark', 'light'));
+    expect(unnamedBackup(file, add)).toEqual(ok(null));
+    expect(names()).toEqual(['config.json', 'config.json.archive-backup']);
+  });
+
+  const holds = (bytes: Buffer): boolean => bytes.includes('"archive"');
+
+  it('removes the backup only of a settings file that was read and holds nothing of ours', () => {
+    plant(BEFORE);
+    expect(removeBackup(file, holds)).toEqual(ok('absent'));
+    plantBackup('the first state');
+    plant(WITH);
+    expect(removeBackup(file, holds)).toEqual(ok('kept'));
+    plant(BEFORE);
+    expect(removeBackup(file, holds)).toEqual(ok('removed'));
+    expect(names()).toEqual(['config.json']);
+  });
+
+  it.each([
+    ['the settings file is gone', () => unlinkSync(file)],
+    ['the settings file does not parse', () => writeFileSync(file, '{')],
+    ['the settings file is a link', () => {
+      renameSync(file, join(home, 'target'));
+      symlinkSync(join(home, 'target'), file);
+    }],
+    ['the folder is open to others', () => chmodSync(folder, 0o777)],
+    ['the backup is open to others', () => chmodSync(backup, 0o644)],
+    ['the backup has a second name', () => linkSync(backup, join(home, 'second'))],
+  ])('keeps the backup when %s', (_name, damage) => {
+    plant(BEFORE);
+    plantBackup('the first state');
+    damage();
+    expect(removeBackup(file, holds)).toEqual(ok('kept'));
+    expect(readFileSync(backup, 'utf8')).toBe('the first state');
   });
 });
