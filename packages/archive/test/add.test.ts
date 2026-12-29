@@ -112,6 +112,9 @@ const seed = (count: { sessions?: number; bytes?: number; day?: string }): void 
     add: { day: count.day ?? TODAY, sessions: count.sessions ?? 0, bytes: count.bytes ?? 0 },
   })}\n`, { mode: 0o600 });
 };
+const managed = (): void => writeFileSync(join(p.root, NAMES.dataDir, NAMES.project), `${JSON.stringify({
+  schema: 1, project_id: PROJECT_ID, created_at: '2026-12-14T00:00:00Z', remote: null, managed: true,
+})}\n`);
 const decision = (content: string): void => writeFileSync(storePath(p, AGENTS_PATH), content, { mode: 0o600 });
 
 /** The full example of the design, with the folder of the test. */
@@ -179,9 +182,6 @@ describe('a refusal', () => {
     others.push(root);
     return root;
   };
-  const managed = (): void => writeFileSync(join(p.root, NAMES.dataDir, NAMES.project), `${JSON.stringify({
-    schema: 1, project_id: PROJECT_ID, created_at: '2026-12-14T00:00:00Z', remote: null, managed: true,
-  })}\n`, { mode: 0o600 });
 
   /** The report and true if the whole project folder stayed as it was. */
   async function unchanged(send: () => Promise<AddReport>): Promise<[AddReport, boolean]> {
@@ -595,9 +595,7 @@ describe('a session that is let in', () => {
     ['inside the archive', () => undefined, 'NOT_ACTIVE', ADD_REFUSALS.internal, { [NAMES.internalEnv]: '1' }],
     ['in a damaged decision', () => decision('{'), 'UNTRUSTED_FILE', ADD_REFUSALS.damaged, {}],
     ['for an agent that is off', () => decision('{"v":1,"agents":{},"off":["my-agent"]}\n'), 'NOT_ACTIVE', ADD_REFUSALS.off, {}],
-    ['in a managed project', () => writeFileSync(join(p.root, NAMES.dataDir, NAMES.project), `${JSON.stringify({
-      schema: 1, project_id: PROJECT_ID, created_at: '2026-12-14T00:00:00Z', remote: null, managed: true,
-    })}\n`), 'NOT_ACTIVE', ADD_REFUSALS.managed, {}],
+    ['in a managed project', managed, 'NOT_ACTIVE', ADD_REFUSALS.managed, {}],
   ])('is refused %s', (_name, arrange, code, detail, env) => {
     arrange();
 
@@ -637,6 +635,49 @@ describe('the redaction thread', () => {
     });
     expect(closed).toBe(1);
     expect(counted()).toEqual({ day: TODAY, sessions: 0, bytes: 0 });
+  });
+});
+
+describe('a change of the project during a send', () => {
+  /** Makes the change before the redaction of the text number `at`. */
+  const changing = (at: number, change: () => void) => (): ThreadRunner => {
+    let calls = 0;
+    return {
+      ...makeRunner(),
+      redact: (text, cap) => {
+        calls += 1;
+        if (calls === at) change();
+        return linearRunner.redact(text, cap);
+      },
+    };
+  };
+  const changes: readonly (readonly [string, () => void])[] = [
+    ['the project becomes managed', managed],
+    ['the off list names the agent', () => decision('{"v":1,"agents":{},"off":["my-agent"]}\n')],
+    ['the decision file is damaged', () => decision('{')],
+  ];
+
+  it.each(changes)('stores nothing when %s before the first write', async (_name, change) => {
+    expect(await add(EXAMPLE, {}, { makeRunner: changing(1, change) }))
+      .toEqual(refused('NOT_ACTIVE', ADD_REFUSALS.inactive));
+
+    expect(isStored()).toBe(false);
+  });
+
+  it.each(changes)('stores no second batch when %s after the first one', async (_name, change) => {
+    const rows = Array.from({ length: 1_100 }, (_, n) => prompt(`line ${n}`, { id: `m${n}` }));
+
+    const report = await add(rows, {}, { makeRunner: changing(1_050, change) });
+
+    expect(report).toEqual({ ...refused('NOT_ACTIVE', ADD_REFUSALS.inactive), partial: true });
+    expect([texts().includes('line 0'), texts().includes('line 1049'), texts().includes('line 1099')])
+      .toEqual([true, false, false]);
+  });
+
+  it('goes on when the off list names another agent', async () => {
+    const other = (): void => decision('{"v":1,"agents":{},"off":["codex"]}\n');
+
+    expect(await add(EXAMPLE, {}, { makeRunner: changing(1, other) })).toMatchObject(stored(4, 0));
   });
 });
 

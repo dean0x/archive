@@ -192,8 +192,8 @@ async function send(p: ProjectRef, source: FormSource, bytes: number, options: A
   try {
     const result = await ingestSession(p, source, {
       ...seams, runner, admit, ...(onStep === undefined ? {} : { onStep }),
-      // The mode of a project can change during a send.
-      consent: () => decisionRefusal(p, undefined) === null,
+      // The mode of a project and its off list can change during a send.
+      consent: () => decisionRefusal(p, source.session.agent) === null,
       wrote: (rows, first) => {
         lines += rows;
         created ||= first;
