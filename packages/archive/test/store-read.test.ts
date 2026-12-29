@@ -49,6 +49,7 @@ it('forms root-relative record paths from a session id and numeric date', () => 
   expect(sessionPaths(ID, 2026, 1)).toEqual(ok({
     dir, header: join(dir, `${ID}${NAMES.jsonSuffix}`),
     events: join(dir, `${ID}${NAMES.jsonlSuffix}`), source: join(dir, `${ID}${NAMES.sourceSuffix}`),
+    side: join(dir, `${ID}${NAMES.agentSuffix}`),
   }));
 });
 

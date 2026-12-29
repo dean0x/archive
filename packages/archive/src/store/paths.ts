@@ -15,6 +15,8 @@ export interface SessionPaths {
   readonly header: string;
   readonly events: string;
   readonly source: string;
+  /** The side file of a session of another agent. A Claude Code session has none. */
+  readonly side: string;
 }
 
 export function sessionYearPath(year: number): Result<string> {
@@ -38,6 +40,7 @@ export function sessionPaths(id: unknown, year: number, month: number): Result<S
     header: join(dir.value, `${session.value}${NAMES.jsonSuffix}`),
     events: join(dir.value, `${session.value}${NAMES.jsonlSuffix}`),
     source: join(dir.value, `${session.value}${NAMES.sourceSuffix}`),
+    side: join(dir.value, `${session.value}${NAMES.agentSuffix}`),
   });
 }
 
