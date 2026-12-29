@@ -154,16 +154,17 @@ it('only adds bytes, keeps each other value and the order of names, on many inve
 });
 
 describe('a refusal', () => {
-  it('gives the exact present text of a member that is there', () => {
-    const present = '{\n      "command": "other"\n    }';
-    const before = `{\n  "mcpServers": {\n    "archive": ${present}\n  }\n}\n`;
-    expect(member(before)).toEqual({ state: 'exists', text: present });
-    expect(member('{"mcpServers":{"archive":null}}')).toEqual({ state: 'exists', text: 'null' });
+  it('says of a member that is there only if its value is equal', () => {
+    const other = '{\n      "command": "other"\n    }';
+    expect(member(`{"mcpServers":{"archive":${other}}}`)).toEqual({ state: 'exists', equal: false });
+    expect(member('{"mcpServers":{"archive":null}}')).toEqual({ state: 'exists', equal: false });
+    const same = JSON.stringify(JSON.parse(VALUE), null, 4);
+    expect(member(`{"mcpServers":{"archive":${same}}}`)).toEqual({ state: 'exists', equal: true });
   });
 
-  it('gives the present text of an equal element', () => {
+  it('finds an equal element with another layout', () => {
     const present = '{ "args": ["/e/bin.js", "mcp"], "command": "/n/node" }';
-    expect(element(`{"hooks":{"SessionStart":[1,${present}]}}`)).toEqual({ state: 'exists', text: present });
+    expect(element(`{"hooks":{"SessionStart":[1,${present}]}}`)).toEqual({ state: 'exists', equal: true });
   });
 
   it.each([
@@ -299,10 +300,10 @@ describe('the file', () => {
     expect(snapshot()).toEqual(before);
   });
 
-  it('writes nothing for a member that is there, and gives its text', () => {
+  it('writes nothing for a member that is there, and gives no text of it', () => {
     plant('{"mcpServers":{"archive":{"command":"mine"}}}');
     const before = snapshot();
-    expect(insertIntoFile(file, add)).toEqual(ok({ state: 'exists', text: '{"command":"mine"}' }));
+    expect(insertIntoFile(file, add)).toEqual(ok({ state: 'exists', equal: false }));
     expect(snapshot()).toEqual(before);
   });
 
@@ -314,6 +315,7 @@ describe('the file', () => {
       renameSync(join(folder, 'next'), file);
     }],
     ['a removed file', () => unlinkSync(file)],
+    ['a narrower mode of the file', () => chmodSync(file, 0o600)],
     ['a folder that others can write now', () => chmodSync(folder, 0o777)],
   ])('writes nothing when %s comes in between, and leaves no staging file and no backup', (_name, between) => {
     plant();

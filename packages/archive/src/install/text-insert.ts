@@ -13,8 +13,7 @@ import type { UserFile } from '../fsx.js';
 /**
  * Add one member or one list element to a JSON file that a person and another tool own. An addition only adds bytes:
  * one run, in the indent and with the line ends that are there. A file that is not plain JSON is not repaired. This
- * module knows no agent and no file name. No text of the file goes out, except the text of the member or element that
- * is equal to ours.
+ * module knows no agent and no file name. No text of the file goes out.
  */
 
 const MAX_DEPTH = 64;
@@ -26,7 +25,8 @@ export type InsertRefusal = 'unparsable' | 'duplicate' | 'shape' | 'too-deep';
 
 export type Insertion =
   | { readonly state: 'inserted'; readonly bytes: Buffer; readonly text: string }
-  | { readonly state: 'exists'; readonly text: string }
+  /** `equal` is true if the value that is there is the same as ours, in any layout. */
+  | { readonly state: 'exists'; readonly equal: boolean }
   | { readonly state: InsertRefusal };
 
 interface Target {
@@ -222,13 +222,13 @@ function locate(text: string, target: Target): Result<Place | { readonly state: 
   return ok({ box, missing: [] });
 }
 
-/** The member or element that is there already, by its value text. */
-function present(text: string, box: Container, target: Target): string | undefined {
+/** The member or element that is there already: true if its value is equal to ours, and `undefined` if there is none. */
+function present(text: string, box: Container, target: Target): boolean | undefined {
   const wanted: unknown = JSON.parse(target.value);
-  const found = box.items.find(item => target.name === null
-    ? isDeepStrictEqual(JSON.parse(text.slice(item.valueStart, item.end)), wanted)
-    : item.name === target.name);
-  return found === undefined ? undefined : text.slice(found.valueStart, found.end);
+  const isEqual = (item: Item): boolean => isDeepStrictEqual(JSON.parse(text.slice(item.valueStart, item.end)), wanted);
+  if (target.name === null) return box.items.some(isEqual) ? true : undefined;
+  const found = box.items.find(item => item.name === target.name);
+  return found === undefined ? undefined : isEqual(found);
 }
 
 /** The parsed old value with the addition. Its text shows the order of the names too. */
@@ -266,8 +266,8 @@ function insert(bytes: Buffer, target: Target): Result<Insertion> {
   if ('state' in place.value) return ok(place.value);
   const { box, missing } = place.value;
   if (missing.length === 0) {
-    const found = present(text, box, target);
-    if (found !== undefined) return ok({ state: 'exists', text: found });
+    const equal = present(text, box, target);
+    if (equal !== undefined) return ok({ state: 'exists', equal });
   }
 
   const layout = layoutOf(text, box);
@@ -292,7 +292,7 @@ export function insertElement(bytes: Buffer, path: readonly string[], value: str
 
 export type FileInsert =
   | { readonly state: 'inserted'; readonly text: string; readonly backup: string }
-  | { readonly state: 'exists'; readonly text: string }
+  | { readonly state: 'exists'; readonly equal: boolean }
   | { readonly state: InsertRefusal | 'absent' | 'unsafe' | 'too-large' | 'changed' | 'backup-taken' };
 
 export interface FileInsertOptions {
@@ -320,11 +320,12 @@ function realFolder(folder: string): string | undefined {
   }
 }
 
-/** The file is still the one that was read: the same identity and the same bytes. */
+/** The file is still the one that was read: the same identity, mode and bytes. */
 function unchanged(path: string, before: UserFile): boolean {
   const now = readUserFile(path, MAX_BYTES);
   return now.ok && now.value !== undefined && now.value.stat.dev === before.stat.dev &&
-    now.value.stat.ino === before.stat.ino && now.value.bytes.equals(before.bytes);
+    now.value.stat.ino === before.stat.ino && now.value.stat.mode === before.stat.mode &&
+    now.value.bytes.equals(before.bytes);
 }
 
 /** Make the backup, private and on disk. A failed write leaves no part of it. */
