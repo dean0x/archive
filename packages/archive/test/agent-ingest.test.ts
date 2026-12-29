@@ -955,10 +955,8 @@ describe('the start and the end of an ingest', () => {
   });
 
   it('counts a row whose input no key can hold, and stores nothing of it', async () => {
-    let deep: Record<string, unknown> = { note: 'deep value' };
-    for (let level = 0; level < 300; level += 1) deep = { next: deep };
-
-    await ingest(spec([prompt('a'), call('c1', { cmd: 'ls', deep })]));
+    // A number that JSON can not hold gives no key. A deep input is a hit of the tool rule, so it has a key.
+    await ingest(spec([prompt('a'), call('c1', { cmd: 'ls', timeout: Number.NaN })]));
 
     expect(texts()).toEqual(['a']);
     expect(side().unknown).toEqual([{ type: 'unwritable-input', count: 1, first: 1, bytes: 0 }]);
