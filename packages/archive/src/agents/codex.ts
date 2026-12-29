@@ -13,7 +13,8 @@ import type { Fields } from './tools.js';
  * The reader of Codex session files. One thread is one session: its first file, and one more file for each revert.
  * `history_mode` of a file names the rows that hold its prompts and answers. Tool calls, results and reasoning come
  * from the `response_item` rows, which both modes write; the other rows of a call are second copies. No row of Codex
- * proves that a person typed a prompt, so no prompt is `typed`.
+ * proves that a person typed a prompt, so no prompt is `typed`. The `source` of a terminal session was not observed,
+ * and such a mark would prove a terminal session, not a person.
  */
 
 /** The version of this reader. A change of the rows that it gives needs a new one. */
