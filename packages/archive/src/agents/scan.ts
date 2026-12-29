@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs';
-import { relative, sep } from 'node:path';
+import { basename, dirname, sep } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { DecisionFile, ErrorCode, ProjectRef, Result } from '@internal/contract';
 import { BACKFILL_LIMITS } from '../capture/backfill.js';
@@ -194,10 +194,11 @@ function workFolders(
 
 /**
  * True if each file of the session may be read. A file inside the project folder, or inside a work folder, is read
- * only if Git says that it is not tracked, so that no file of the project stands for a session.
+ * only if Git says that it is not tracked, so that no file of the project stands for a session. Git is asked in the
+ * folder of the file, so the nearest repository answers.
  */
 function mayRead(round: Round, session: ListedSession): boolean {
-  const holders = [round.p.root, ...round.folders].toSorted((a, b) => b.length - a.length);
+  const holders = [round.p.root, ...round.folders];
   return session.files.every(({ path }) => {
     let real: string;
     try {
@@ -205,9 +206,8 @@ function mayRead(round: Round, session: ListedSession): boolean {
     } catch {
       return false;
     }
-    const holder = holders.find(folder => real.startsWith(`${folder}${sep}`));
-    if (holder === undefined) return true;
-    const tracked = gitTracked(holder, relative(holder, real));
+    if (!holders.some(folder => real.startsWith(`${folder}${sep}`))) return true;
+    const tracked = gitTracked(dirname(real), basename(real));
     return tracked.ok && !tracked.value;
   });
 }

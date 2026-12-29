@@ -614,6 +614,26 @@ describe('the scan', () => {
       expect([stored(1, 2), calls.head]).toEqual([[false, true], [thread(2)]]);
     });
 
+    it('reads no file that a repository inside the project tracks, and starts no program of that repository', async () => {
+      const nested = join(p.root, 'vendor');
+      mkdirSync(nested);
+      initGitRepo(nested);
+      codexHome = join(nested, 'agent-home');
+      const tracked = mine(1);
+      mine(2);
+      runGit(nested, ['add', '--', tracked]);
+      const marker = join(outside, 'started');
+      const monitor = join(outside, 'monitor');
+      writeFileSync(monitor, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o700 });
+      runGit(nested, ['config', 'core.fsmonitor', monitor]);
+      init();
+      const { calls, readers } = spied();
+
+      await run({ readers });
+
+      expect([stored(1, 2), calls.head, existsSync(marker)]).toEqual([[false, true], [thread(2)], false]);
+    });
+
     it('reads no file inside a project where Git gives no answer', async () => {
       const root = p.root;
       p = unwrap(checkActiveProject(initializedRoot()));
