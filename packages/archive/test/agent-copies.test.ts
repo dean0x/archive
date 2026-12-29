@@ -528,6 +528,17 @@ describe('a later copy of a forgotten session', () => {
     expect(readFileSync(file, 'utf8').split('\n')).toHaveLength(4);
   });
 
+  it('cuts an incomplete last line of held.jsonl before the next forget', () => {
+    forgetClaude(FIRST, SECOND);
+    appendFileSync(storePath(p, HELD_PATH), '{"v":1,"sess');
+    expect(unwrap(readHeld(p)).forgotten).toHaveLength(1);
+
+    captureIndexed(p, OTHER_SESSION, [{ text: SECOND }, { text: THIRD }]);
+    forget(OTHER_SESSION);
+
+    expect(unwrap(readHeld(p)).forgotten).toHaveLength(2);
+  });
+
   it('reads no held list for a session with stored events', async () => {
     const id = await stored(pi('b', typed(FIRST)));
     forgetClaude(SECOND, THIRD);
