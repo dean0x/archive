@@ -69,8 +69,8 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
     place: ['.pi/agent/sessions'], class: 2, wayOut: null, mcp: 'command', hook: 'none', active: false,
   },
   {
-    key: 'kimi-code', product: 'Kimi Code', variables: [at('KIMI_CODE_HOME', '')],
-    place: ['.kimi-code'], class: 2, wayOut: null, mcp: 'insert', hook: 'none', active: false,
+    key: 'kimi-code', product: 'Kimi Code', variables: [at('KIMI_CODE_HOME', 'sessions')],
+    place: ['.kimi-code/sessions'], class: 2, wayOut: null, mcp: 'insert', hook: 'none', active: false,
   },
   {
     key: 'qwen-code', product: 'Qwen Code', variables: [at('QWEN_RUNTIME_DIR', ...QWEN), at('QWEN_HOME', ...QWEN)],

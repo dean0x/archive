@@ -79,6 +79,16 @@ const TABLES: ReadonlyMap<string, ToolTable> = new Map([
     // These list names only, so they read no content.
     ...entries(['find', 'ls'], { class: 'other', paths: { field: 'path' } }),
   ])],
+  ['kimi-code', table('2', [
+    ['Bash', { class: 'shell', commands: 'command' }],
+    ['Read', { class: 'read', paths: { field: 'path' } }],
+    ...entries(['Write', 'Edit'], { class: 'write', paths: { field: 'path' } }),
+    // A search can leave out its path, and a glob can name a file too. Then each text of the call is judged.
+    ['Grep', { class: 'read', paths: { field: 'path' } }],
+    // A list of names reads no content, and a subagent has rows of its own.
+    ['Glob', { class: 'other', paths: { field: 'path' } }],
+    ...entries(['Agent'], { class: 'other' }),
+  ])],
   ['cline', table('1', [
     ['read_files', { class: 'read', paths: { field: 'files', of: 'path' } }],
     ['run_commands', { class: 'shell', commands: 'commands' }],
@@ -137,7 +147,10 @@ function readUse(entry: ToolEntry, args: unknown): ToolUse | undefined {
   if (fields === undefined) return undefined;
   const paths = entry.paths === undefined ? [] : textsOf(fields[entry.paths.field], entry.paths.of);
   const commands = entry.commands === undefined ? [] : textsOf(fields[entry.commands]);
-  return paths === undefined || commands === undefined ? undefined : { class: entry.class, paths, commands };
+  if (paths === undefined || commands === undefined) return undefined;
+  // Some tools read `@name` as the file `name`, so the rule tests both.
+  const named = paths.flatMap(path => (path.startsWith('@') ? [path, path.slice(1)] : [path]));
+  return { class: entry.class, paths: named, commands };
 }
 
 /**

@@ -1,0 +1,561 @@
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { parseAgentKey } from '@internal/contract';
+import type { ArchiveEvent, ProjectRef, SessionId, SideFile, SourceOffsets } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { linearRunner } from '../../../tests/helpers/agent-session.js';
+import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { storedEvents } from '../../../tests/helpers/session-capture.js';
+import { sourceFolder } from '../../../tests/helpers/transcript.js';
+import type { FormRow, FormSource } from '../src/agents/form.js';
+import { sessionIdFor } from '../src/agents/identity.js';
+import { ingestSession } from '../src/agents/ingest.js';
+import type { IngestResult } from '../src/agents/ingest.js';
+import { kimiSource, readKimiSession } from '../src/agents/kimi.js';
+import type { KimiOptions } from '../src/agents/kimi.js';
+import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
+import type { AgentReader } from '../src/agents/readers.js';
+import { checkActiveProject } from '../src/project.js';
+import { LISTED_FILE_DROP, NO_CALL_DROP } from '../src/redact/secret-files.js';
+import { readSideFile } from '../src/store/agent-file.js';
+import { findHeader } from '../src/store/headers.js';
+import { pathsForHeader } from '../src/store/paths.js';
+import { repairAtStart } from '../src/store/repair.js';
+import { readSource } from '../src/store/sources.js';
+import { readState } from '../src/store/state.js';
+
+const KIMI = unwrap(parseAgentKey('kimi-code'));
+const SESSION = 'session_3aef7b29-3ff2-4573-9f98-47a55169da02';
+const FORK = 'session_584ded8b-8f80-4107-96a6-2e96496f8eac';
+const MS = Date.parse('2026-12-30T09:00:00.000Z');
+const AT = new Date(MS).toISOString();
+/** A picture of one point. */
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const URL = `data:image/png;base64,${PNG}`;
+const VALUE = 'invented-value-123';
+const ENV = `SHOP_TOKEN=${VALUE}\n`;
+
+type Raw = Record<string, unknown>;
+
+let p: ProjectRef;
+let home: string;
+beforeEach(() => {
+  p = unwrap(checkActiveProject(initializedRoot()));
+  unwrap(repairAtStart(p));
+  home = sourceFolder();
+});
+afterEach(() => {
+  rmSync(p.root, { recursive: true });
+  rmSync(home, { recursive: true });
+});
+
+const metadata = { type: 'metadata', protocol_version: '1.5', created_at: MS };
+const record = (type: string, more: Raw = {}, time = MS): Raw => ({ type, agentId: 'main', ...more, time });
+const message = (value: Raw, time = MS): Raw => record('context.append_message', { message: value }, time);
+const say = (text: string): Raw => ({ type: 'text', text });
+const userOrigin = { kind: 'user' };
+/** A message of the role user. `null` gives one with no origin. */
+const user = (text: string, origin: Raw | null = userOrigin, time = MS): Raw =>
+  message({ role: 'user', content: [say(text)], toolCalls: [], id: 'msg_01', ...(origin ? { origin } : {}) }, time);
+const loop = (event: Raw, time = MS): Raw => record('context.append_loop_event', { event }, time);
+const answer = (text: string, time = MS): Raw =>
+  loop({ type: 'content.part', uuid: 'invented-uuid', part: { type: 'text', text } }, time);
+const toolCall = (toolCallId: string, name: string, args: Raw): Raw =>
+  loop({ type: 'tool.call', uuid: 'invented-uuid', toolCallId, name, args });
+const toolResult = (toolCallId: string, output: unknown): Raw =>
+  loop({ type: 'tool.result', toolCallId, result: { output, isError: false } });
+const injection = (text: string): Raw => user(text, { kind: 'injection', variant: 'date_change' });
+/** The three records of one undo. */
+const undo = (count: number): Raw[] => [
+  record('agent.switched', { branch: 'b1', reason: 'undo', base: { branch: 'main', line: 2 }, turns: count }),
+  record('context.undo', { count }),
+  record('context.undone', { turns: count }),
+];
+const compaction = (summary: string): Raw => record('context.apply_compaction', { summary, compactedCount: 2 });
+
+const text = (rows: readonly Raw[]): string => rows.map(value => `${JSON.stringify(value)}\n`).join('');
+const sessionDir = (id = SESSION, workspace = 'wd_work_6eda004cb6f1'): string => join(home, 'sessions', workspace, id);
+const wireOf = (agent = 'main', id = SESSION): string => join(sessionDir(id), 'agents', agent, 'wire.jsonl');
+const stateOf = (over: Raw = {}, id = SESSION): Raw => ({ id, version: 2, cwd: p.root, createdAt: MS, ...over });
+const indexRow = (id = SESSION, workDir = p.root): Raw => ({ sessionId: id, sessionDir: sessionDir(id), workDir });
+
+function write(rows: readonly Raw[] | string, agent = 'main', id = SESSION): string {
+  const path = wireOf(agent, id);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, typeof rows === 'string' ? rows : text([metadata, ...rows]));
+  return path;
+}
+
+/** One session: its state, its row in the index and its main file. */
+function session(rows: readonly Raw[], state: Raw = stateOf(), id = SESSION): string {
+  const path = write(rows, 'main', id);
+  writeFileSync(join(sessionDir(id), 'state.json'), JSON.stringify(state));
+  appendFileSync(join(home, 'session_index.jsonl'), text([indexRow(id)]));
+  return path;
+}
+
+const key = (): Buffer => Buffer.from(unwrap(readState(p)).hmac_key, 'hex');
+const filesOf = (main: string, subs: readonly string[] = []): KimiOptions['files'] => [
+  { path: main, name: 'main' },
+  ...subs.map(agent => ({ path: join(dirname(dirname(main)), agent, 'wire.jsonl'), name: `agent-${agent}.jsonl` })),
+];
+const source = (main: string, subs: readonly string[] = [], over: Partial<KimiOptions> = {}): FormSource =>
+  unwrap(kimiSource({ files: filesOf(main, subs), key: key(), ...over }));
+
+async function ingest(main: string, subs: readonly string[] = [], over: Partial<KimiOptions> = {}): Promise<IngestResult> {
+  return unwrap(await ingestSession(p, source(main, subs, over), { runner: linearRunner }));
+}
+
+/** All rows of one read. */
+function read(from: FormSource, offsets?: SourceOffsets) {
+  const opened = unwrap(from.open(offsets));
+  const rows: FormRow[] = [];
+  let chunks = 0;
+  for (; chunks < 1_000; chunks += 1) {
+    const chunk = unwrap(opened.next());
+    rows.push(...chunk.rows);
+    if (chunk.done) break;
+  }
+  return { rows, chunks: chunks + 1, fromStart: opened.fromStart };
+}
+
+const rowsOf = (rows: readonly Raw[]): FormRow[] => read(source(session(rows))).rows;
+
+/** The type, the native id and the text of each row, as far as a row has them. */
+const told = (rows: readonly FormRow[]): string[] => rows.map(value => [
+  value.type, value.nativeId ?? '',
+  'text' in value ? value.text : value.type === 'dropped' ? value.what : value.type === 'unknown' ? value.name : '',
+].join('|'));
+
+const idOf = (native = SESSION): SessionId => unwrap(sessionIdFor('reader', KIMI, native));
+const events = (native = SESSION): readonly ArchiveEvent[] => storedEvents(p, idOf(native));
+const texts = (native = SESSION): string[] => events(native).map(value => value.text);
+const paths = (native = SESSION) => unwrap(pathsForHeader(unwrap(findHeader(p, idOf(native)))));
+const offsets = (): SourceOffsets => unwrap(readSource(p, paths())) as SourceOffsets;
+
+function side(native = SESSION): SideFile {
+  const found = unwrap(readSideFile(p, paths(native)));
+  if (found.state !== 'known') throw new Error(`side file is ${found.state}`);
+  return found.side;
+}
+
+/** The texts of the events that are marked as undone. */
+const undone = (): string[] => events()
+  .filter(event => side().undone.some(([from, to]) => event.seq >= from && event.seq <= to))
+  .map(event => event.text);
+
+const stored = (needle: string): boolean => readdirSync(p.root, { recursive: true, withFileTypes: true })
+  .filter(item => item.isFile() && item.name !== '.env')
+  .some(item => readFileSync(join(item.parentPath, item.name)).includes(needle));
+
+/** Records that say nothing for the Archive. */
+const SILENT = [
+  'turn.prompt', 'turn.steer', 'turn.ended', 'turn.cancel', 'prompt.completed', 'prompt.aborted', 'usage.record',
+  'profile.bind', 'llm.request', 'llm.tools_snapshot', 'tools.settled', 'tool_select.initialized', 'plugin.session_start',
+  'environment.set_binding', 'changeNotifier.snapshot', 'agent.switched', 'context.undone', 'forked',
+  'full_compaction.begin', 'full_compaction.complete', 'interaction.request', 'interaction.resolved',
+  'permission.record_approval_result', 'subagent.spawned', 'subagent.completed', 'task.started', 'config.update',
+];
+
+describe('the rows of a session file', () => {
+  const conversation = (): Raw[] => [
+    ...SILENT.map(type => record(type)),
+    message({
+      role: 'user', content: [say('Invented first part.'), say('Invented second part.'), { type: 'image_url', imageUrl: { url: URL } }],
+      toolCalls: [], id: 'msg_01', origin: userOrigin,
+    }),
+    loop({ type: 'step.begin' }),
+    loop({ type: 'content.part', part: { type: 'think', think: 'Invented thought.' } }),
+    answer('Invented answer one.'),
+    toolCall('call_ls', 'Bash', { command: 'ls src' }),
+    toolResult('call_ls', [say('index.ts\n'), { type: 'image_url', imageUrl: { url: URL } }]),
+    loop({ type: 'step.end' }),
+    compaction('Invented summary.'),
+  ];
+
+  it('gives each invented text one time, with no native id for a text and the call id for a call', () => {
+    expect(told(rowsOf(conversation()))).toEqual([
+      'prompt||Invented first part.Invented second part.', 'dropped||picture', 'dropped||reasoning',
+      'answer||Invented answer one.', 'tool_call|call_ls|', 'tool_result|call_ls|index.ts\n', 'dropped|call_ls|picture',
+      'summary||Invented summary.',
+    ]);
+  });
+
+  it('gives a call its arguments with the use that the table reads, and each row its time', () => {
+    const rows = rowsOf(conversation());
+    const [made] = rows.filter(row => row.type === 'tool_call');
+
+    expect(made?.type === 'tool_call' && [made.callId, made.tool, made.input, made.use.commands, made.time])
+      .toEqual(['call_ls', 'Bash', { command: 'ls src' }, ['ls src'], { at: AT, exact: true }]);
+  });
+
+  it('gives an unknown row with the name of its type, never with its content', () => {
+    const rows = rowsOf([
+      record('invented.record', { secret: 'Invented content.' }), loop({ type: 'invented_event', data: 'Invented content.' }),
+      loop({ type: 'content.part', part: { type: 'invented_part', data: 'Invented content.' } }),
+      message({ role: 'invented_role', content: 'Invented content.' }),
+    ]);
+
+    expect(told(rows)).toEqual([
+      'unknown||invented.record', 'unknown||loop.invented_event', 'unknown||content.invented_part',
+      'unknown||message.invented_role',
+    ]);
+    expect(JSON.stringify(rows)).not.toContain('Invented content.');
+  });
+
+  it('counts a line that is no JSON and a record with another form as damaged, and goes on', () => {
+    const path = session([]);
+    appendFileSync(path, [
+      'Invented text that is no JSON', '{"time":1}', '', JSON.stringify(record('context.undo', { count: 'two' })),
+      JSON.stringify(record('context.append_message')), JSON.stringify(loop({ type: 'tool.call', name: 'Read' })),
+      JSON.stringify(user('Invented.')), '',
+    ].join('\n'));
+
+    expect(told(read(source(path)).rows)).toEqual([
+      'unknown||damaged', 'unknown||damaged', 'unknown||damaged', 'unknown||damaged', 'unknown||damaged',
+      'prompt||Invented.',
+    ]);
+  });
+
+  it('leaves a line that is cut for a later read', async () => {
+    const path = session([user('Invented one.')]);
+    const next = JSON.stringify(answer('Invented two.'));
+    appendFileSync(path, next.slice(0, 20));
+    await ingest(path);
+    expect(texts()).toEqual(['Invented one.']);
+
+    appendFileSync(path, `${next.slice(20)}\n`);
+    expect(await ingest(path)).toMatchObject({ added: 1, fromStart: false });
+    expect(texts()).toEqual(['Invented one.', 'Invented two.']);
+  });
+
+  it('reads a rewritten file from its start, takes an empty one, and adds no stored row again', async () => {
+    const path = session([user('Invented one.')]);
+    await ingest(path);
+    write([user('Invented one.', userOrigin, MS + 1), answer('Invented two.')]);
+
+    expect(await ingest(path)).toMatchObject({ added: 1, fromStart: true });
+    expect(texts()).toEqual(['Invented one.', 'Invented two.']);
+    write('');
+    expect(await ingest(path)).toMatchObject({ added: 0, fromStart: true });
+  });
+
+  it('gives the same rows in chunks as in one read', () => {
+    const path = session([user('Invented one.'), answer('Invented two.'), ...undo(1), user('Invented three.')]);
+    write([user('Invented task.', { kind: 'system_trigger' })], 'agent-0');
+    const chunked = read(source(path, ['agent-0'], { maxBytes: 1 }));
+
+    expect(chunked.chunks).toBeGreaterThan(5);
+    expect(chunked.rows).toEqual(read(source(path, ['agent-0'])).rows);
+  });
+});
+
+describe('a message', () => {
+  const marks = (rows: readonly FormRow[]) => rows
+    .flatMap(row => row.type === 'prompt' ? [[row.mark, row.imported]] : []);
+
+  it('is later for the person, and no and imported with no origin', () => {
+    expect(marks(rowsOf([user('Invented typed text.'), user('Invented imported text.', null)])))
+      .toEqual([['later', false], ['no', true]]);
+  });
+
+  it.each(['injection', 'system_trigger', 'skill_activation', 'compaction_summary', 'background_task', 'cron_job',
+    'hook_result', 'plugin_command', 'an_invented_kind'])('is no for the origin %s', kind => {
+    expect(marks(rowsOf([user('Invented text.', { kind, trigger: 'user-slash' })]))).toEqual([['no', false]]);
+  });
+
+  it('is stored as system for each of them', async () => {
+    await ingest(session([user('Invented typed text.'), injection('Invented injected text.')]));
+
+    expect(side().prompts.map(([, , mark]) => mark)).toEqual(['later', 'no']);
+    expect(events().map(value => value.kind)).toEqual(['system', 'system']);
+  });
+
+  it('gives the rows of an imported answer and of an imported tool result', () => {
+    const rows = rowsOf([
+      message({
+        role: 'assistant', content: [say('Invented answer.')],
+        toolCalls: [{ type: 'function', id: 'call_1', function: { name: 'Bash', arguments: '{"command":"ls"}' } }],
+      }),
+      message({ role: 'tool', content: [say('index.ts')], toolCalls: [], toolCallId: 'call_1' }),
+      message({ role: 'system', content: [say('Invented system rule.')], toolCalls: [] }),
+    ]);
+
+    expect(told(rows)).toEqual(['answer||Invented answer.', 'tool_call|call_1|', 'tool_result|call_1|index.ts']);
+    expect(rows.map(row => 'imported' in row && row.imported)).toEqual([true, true, true]);
+    expect(rows[1]?.type === 'tool_call' && rows[1].use.commands).toEqual(['ls']);
+  });
+});
+
+const shell = (phase: 'input' | 'output', content: string): Raw => user(content, { kind: 'shell_command', phase });
+const shellInput = (command: string): Raw => shell('input', `<bash-input>\n${command}\n</bash-input>`);
+const shellOutput = (out: string): Raw => shell('output', `<bash-stdout>${out}</bash-stdout><bash-stderr></bash-stderr>`);
+
+describe('a command that the person runs', () => {
+  it('is a call of the shell tool and its result', () => {
+    const rows = rowsOf([shellInput('ls &amp;&amp; cat &quot;a.txt&quot;'), shellOutput('index.ts')]);
+    const [made] = rows;
+
+    expect(rows.map(row => row.type)).toEqual(['tool_call', 'tool_result']);
+    expect(made?.type === 'tool_call' && [made.tool, made.input]).toEqual(['Bash', { command: 'ls && cat "a.txt"' }]);
+  });
+
+  it('drops the output of a command that reads a listed file, also over two reads', async () => {
+    const path = session([shellInput('cat .env')]);
+    await ingest(path);
+    appendFileSync(path, text([shellOutput(ENV)]));
+    await ingest(path);
+
+    expect(stored(VALUE)).toBe(false);
+    expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
+  });
+
+  it('drops an output that has no command before it', async () => {
+    await ingest(session([shellOutput(ENV)]));
+
+    expect(stored(VALUE)).toBe(false);
+    expect(texts()).toEqual([NO_CALL_DROP]);
+  });
+});
+
+describe('a file that must not be stored', () => {
+  it.each([
+    ['Bash', { command: 'cat .env' }], ['Bash', { command: 'cat config.json', cwd: '/work/.docker' }],
+    ['Read', { path: '.env' }], ['Write', { path: '.env', content: ENV }],
+    ['Edit', { path: '.env', old_string: 'SHOP', new_string: ENV }], ['Grep', { pattern: 'SHOP', path: '.env' }],
+    ['Grep', { pattern: 'SHOP', glob: '.env' }], ['Glob', { pattern: '*', path: '.env' }],
+    ['Agent', { prompt: 'Read it.', path: '.env' }], ['ReadMediaFile', { path: '.env' }],
+  ])('leaves no value of the env file in the store for a call of %s with %j', async (tool, args) => {
+    await ingest(session([toolCall('c1', tool, args), toolResult('c1', ENV)]));
+
+    expect(stored(VALUE)).toBe(false);
+    expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
+  });
+});
+
+/** Two turns, with an injected message in the second one. */
+const twoTurns = (): Raw[] => [
+  user('Invented one.'), answer('Invented answer one.'), user('Invented two.'), injection('Invented date.'),
+  answer('Invented answer two.'),
+];
+const TWO = ['Invented two.', 'Invented date.', 'Invented answer two.'];
+
+describe('an undo and a clear', () => {
+  const markedRows = (rows: readonly Raw[]): string[] => {
+    const all = read(source(session(rows))).rows;
+    const out = new Set<number>();
+    all.forEach((row, at) => {
+      if (row.type === 'undone' && 'row' in row.from) for (let from = row.from.row; from < at; from += 1) out.add(from);
+    });
+    return all.flatMap((row, at) => (out.has(at) && 'text' in row ? [row.text] : []));
+  };
+
+  it('marks the rows from the last message of the person, and keeps the rows before it', async () => {
+    await ingest(session([...twoTurns(), ...undo(1), user('Invented three.')]));
+
+    expect(undone()).toEqual(TWO);
+    expect(texts()).toEqual(['Invented one.', 'Invented answer one.', ...TWO, 'Invented three.']);
+  });
+
+  it('counts a skill that the person started, and no injected message', () => {
+    const skill = user('Invented skill.', { kind: 'skill_activation', trigger: 'user-slash' });
+    const model = user('Invented skill of the model.', { kind: 'skill_activation', trigger: 'model' });
+
+    expect(markedRows([user('Invented one.'), skill, model, injection('Invented date.'), ...undo(1)]))
+      .toEqual(['Invented skill.', 'Invented skill of the model.', 'Invented date.']);
+    expect(markedRows([user('Invented one.'), answer('Invented a.'), skill, ...undo(2)]))
+      .toEqual(['Invented one.', 'Invented a.', 'Invented skill.']);
+  });
+
+  it('counts two undos one after the other', () => {
+    expect(markedRows([...twoTurns(), ...undo(1), user('Invented three.'), ...undo(2)]))
+      .toEqual(['Invented one.', 'Invented answer one.', ...TWO, 'Invented three.']);
+  });
+
+  it('does not go back past a compaction', () => {
+    expect(markedRows([user('Invented one.'), compaction('Invented summary.'), user('Invented two.'), ...undo(5)]))
+      .toEqual(['Invented two.']);
+  });
+
+  it('marks all rows of its file for a clear', () => {
+    expect(markedRows([user('Invented one.'), compaction('Invented summary.'), record('context.clear'), user('Invented two.')]))
+      .toEqual(['Invented one.', 'Invented summary.']);
+  });
+
+  it.each([['an undo', undo(1)], ['a clear', [record('context.clear')]]])(
+    'asks for a read from the start for %s in a later read, and adds no event for a stored row', async (_name, records) => {
+      const path = session(twoTurns());
+      await ingest(path);
+      appendFileSync(path, text(records));
+
+      expect(await ingest(path)).toMatchObject({ added: 0, fromStart: true });
+      expect(undone()).toContain('Invented two.');
+      expect(texts()).toHaveLength(5);
+      appendFileSync(path, text([user('Invented next.')]));
+      expect(await ingest(path)).toMatchObject({ added: 1, fromStart: false });
+    });
+});
+
+describe('a session with a subagent', () => {
+  const task = (): Raw[] => [user('Invented task.', { kind: 'system_trigger' }), answer('Invented sub answer.')];
+
+  it('gives the rows of its file with the id of the subagent', async () => {
+    const path = session([user('Invented prompt.')]);
+    write(task(), 'agent-0');
+
+    await ingest(path, ['agent-0']);
+
+    expect(events().map(value => [value.agent, value.text])).toEqual([
+      ['main', 'Invented prompt.'], ['sub:agent-0', 'Invented task.'], ['sub:agent-0', 'Invented sub answer.'],
+    ]);
+  });
+
+  it('reads all files from their start for a new file, and adds only its rows', async () => {
+    const path = session([user('Invented prompt.')]);
+    await ingest(path);
+    write(task(), 'agent-0');
+
+    expect(await ingest(path, ['agent-0'])).toMatchObject({ added: 2, fromStart: true });
+    appendFileSync(wireOf('agent-0'), text([answer('Invented last.')]));
+    expect(await ingest(path, ['agent-0'])).toMatchObject({ added: 1, fromStart: false });
+    expect(offsets().files).toHaveProperty(['agent-agent-0.jsonl']);
+  });
+});
+
+describe('the facts of a session', () => {
+  it('takes its id from its folder, and its folder and start from what Kimi Code wrote', () => {
+    expect(source(session([user('Invented.')])).session).toEqual({
+      agent: 'kimi-code', way: 'reader', nativeId: SESSION, folder: p.root, startedAt: { at: AT, exact: true },
+      productVersion: null, gitBranch: null, copyOf: null, parent: null,
+    });
+  });
+
+  it('takes the folder from the state alone, and from the index alone', () => {
+    const path = session([]);
+    rmSync(join(home, 'session_index.jsonl'));
+    expect(unwrap(readKimiSession(path, key())).cwd).toBe(p.root);
+
+    writeFileSync(join(sessionDir(), 'state.json'), JSON.stringify(stateOf({ cwd: undefined })));
+    writeFileSync(join(home, 'session_index.jsonl'), text([indexRow()]));
+    expect(unwrap(readKimiSession(path, key())).cwd).toBe(p.root);
+  });
+
+  const broken: ReadonlyArray<readonly [string, () => void]> = [
+    ['the index names another folder', () => appendFileSync(join(home, 'session_index.jsonl'), text([indexRow(SESSION, '/other')]))],
+    ['neither names a folder', () => {
+      writeFileSync(join(sessionDir(), 'state.json'), JSON.stringify(stateOf({ cwd: undefined })));
+      rmSync(join(home, 'session_index.jsonl'));
+    }],
+    ['the state names another session', () => writeFileSync(join(sessionDir(), 'state.json'), JSON.stringify(stateOf({ id: FORK })))],
+    ['there is no state', () => rmSync(join(sessionDir(), 'state.json'))],
+    ['the state is cut', () => writeFileSync(join(sessionDir(), 'state.json'), '{"id":')],
+    ['the state has no time of creation', () => writeFileSync(join(sessionDir(), 'state.json'), JSON.stringify(stateOf({ createdAt: 'x' })))],
+    ['the state is a link', () => {
+      const real = join(home, 'state.json');
+      writeFileSync(real, JSON.stringify(stateOf()));
+      unlinkSync(join(sessionDir(), 'state.json'));
+      symlinkSync(real, join(sessionDir(), 'state.json'));
+    }],
+    ['the index is a link', () => {
+      writeFileSync(join(home, 'real.jsonl'), text([indexRow()]));
+      unlinkSync(join(home, 'session_index.jsonl'));
+      symlinkSync(join(home, 'real.jsonl'), join(home, 'session_index.jsonl'));
+    }],
+  ];
+
+  it.each(broken)('is an error when %s, and never a throw', (_name, breakIt) => {
+    const path = session([user('Invented.')]);
+    breakIt();
+
+    expect(readKimiSession(path, key()).ok).toBe(false);
+    expect(kimiSource({ files: filesOf(path), key: key() }).ok).toBe(false);
+  });
+
+  it('gives an error for a source that is gone when it is opened', () => {
+    const made = source(session([user('Invented.')]));
+    rmSync(wireOf());
+
+    expect(made.open(undefined).ok).toBe(false);
+  });
+
+  it('refuses a linked file of the session', async () => {
+    const path = session([user('Invented.')]);
+    const outside = join(home, 'outside.jsonl');
+    writeFileSync(outside, text([user('Invented outside text.')]));
+    unlinkSync(path);
+    symlinkSync(outside, path);
+
+    expect(source(path).open(undefined)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+  });
+});
+
+describe('a fork', () => {
+  const rows = (): Raw[] => [user('Invented root prompt.'), answer('Invented root answer.')];
+  const forked = (): string => session(
+    [...rows(), record('forked', {}, MS + 500), user('Invented fork prompt.', userOrigin, MS + 2_000)],
+    stateOf({ forkedFrom: SESSION, createdAt: MS + 1_000 }, FORK), FORK);
+
+  it('names its original, and stores no copied row again', async () => {
+    await ingest(session(rows()));
+    const path = forked();
+
+    expect(source(path).session.copyOf).toEqual({ agent: 'kimi-code', nativeId: SESSION });
+    await ingest(path);
+    expect(texts(FORK)).toEqual(['Invented fork prompt.']);
+  });
+
+  it('keeps its copied rows, marked as imported, when the original is not stored', async () => {
+    await ingest(forked());
+
+    expect(texts(FORK)).toEqual(['Invented root prompt.', 'Invented root answer.', 'Invented fork prompt.']);
+    expect(side(FORK).imported).toEqual([[1, 2]]);
+  });
+});
+
+describe('the list of the Kimi Code sessions', () => {
+  const reader = (): AgentReader => AGENT_READERS.find(one => one.agent === 'kimi-code') as AgentReader;
+  const listed = () => unwrap(reader().list([join(home, 'sessions')], LIST_LIMITS));
+
+  it('gives one session for each session folder, with its main file first, within the depth limit', () => {
+    session([user('Invented.')]);
+    write([], 'agent-1');
+    write([], 'agent-0');
+    writeFileSync(join(sessionDir(), 'agents', 'main', 'other.jsonl'), '');
+
+    const { sessions, limited } = listed();
+
+    expect([limited, sessions.map(one => [one.id, one.files.map(file => file.name)])])
+      .toEqual([false, [[SESSION, ['main', 'agent-agent-0.jsonl', 'agent-agent-1.jsonl']]]]);
+    const [found] = sessions;
+    expect(found && unwrap(reader().head(found, key()))).toEqual({ nativeId: SESSION, folder: p.root, startedAt: AT, parents: [] });
+    expect(found && reader().source(found, key()).ok).toBe(true);
+  });
+
+  it('names the original of a fork as its parent', () => {
+    session([], stateOf({ forkedFrom: SESSION }, FORK), FORK);
+
+    const [found] = listed().sessions;
+
+    expect(found && unwrap(reader().head(found, key())).parents).toEqual([SESSION]);
+  });
+
+  it('gives no head for a session with no main file', () => {
+    write([], 'agent-0');
+
+    const [found] = listed().sessions;
+
+    expect(found && [reader().head(found, key()).ok, reader().source(found, key()).ok]).toEqual([false, false]);
+  });
+
+  it('takes no file or folder that is a link below the place', () => {
+    session([]);
+    const elsewhere = join(home, 'elsewhere');
+    mkdirSync(join(elsewhere, 'agents', 'main'), { recursive: true });
+    writeFileSync(join(elsewhere, 'agents', 'main', 'wire.jsonl'), text([user('Invented outside text.')]));
+    symlinkSync(elsewhere, join(dirname(sessionDir()), FORK));
+    mkdirSync(join(sessionDir(), 'agents', 'agent-0'), { recursive: true });
+    symlinkSync(join(elsewhere, 'agents', 'main', 'wire.jsonl'), wireOf('agent-0'));
+
+    expect(listed().sessions.map(one => [one.id, one.files.map(file => file.name)])).toEqual([[SESSION, ['main']]]);
+  });
+});

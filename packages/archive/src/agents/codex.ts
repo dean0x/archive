@@ -3,11 +3,13 @@ import { err, isStoredNativeId, ok, parseAgentKey } from '@internal/contract';
 import type { AgentKey, Result, SourceOffsets } from '@internal/contract';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
 import type { SourceLine } from '../parser/source-reader.js';
-import type { FormChunk, FormFile, FormRead, FormRow, FormSession, FormSource } from './form.js';
+import { fileChunks, openFiles } from './files.js';
+import type { OpenedFile } from './files.js';
+import type { FormRead, FormRow, FormSession, FormSource } from './form.js';
 import { fitsKeyDepth } from './identity.js';
 import { openLineFile } from './lines.js';
 import type { LineFile } from './lines.js';
-import { baseRow, contentOf, mediaRows, parsedLine, placeOf, textOf, unknownRow } from './rows.js';
+import { baseRow, contentOf, mediaRows, parsedLine, textOf, unknownRow } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf, toolUseOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -342,18 +344,10 @@ function folderBefore(lines: LineFile, end: number): Result<string> {
   return read.ok ? ok(folder) : read;
 }
 
-interface Opened {
-  readonly file: ThreadFile;
-  readonly lines: LineFile;
-  /** The stored place for a normal read. */
-  readonly previous: FormFile | undefined;
-}
+type Opened = OpenedFile<ThreadFile>;
 
 function reader(files: readonly Opened[], fromStart: boolean, maxBytes: number): FormRead {
   const state = newState();
-  let index = 0;
-  /** The place in the file of `index` after the last chunk. */
-  let place: FormFile | undefined;
   /** True once the part of the first file that an earlier read took was searched for a prompt. */
   let searched = false;
 
@@ -384,59 +378,28 @@ function reader(files: readonly Opened[], fromStart: boolean, maxBytes: number):
     return ok(true);
   };
 
-  const next = (): Result<FormChunk> => {
-    const rows: FormRow[] = [];
-    const places: Record<string, FormFile> = {};
-    let oversize = 0;
-    let used = 0;
-    for (let at = index; at < files.length && used < maxBytes; at += 1) {
-      const { file, lines, previous } = files[at] as Opened;
+  const next = fileChunks(files, maxBytes, ({ file, lines, previous }, first, rows) => {
+    if (first) {
       // A read from the start states the mark of each revert before the rows of its file.
-      if (place === undefined && fromStart && file.thread.revertsFrom !== null) {
+      if (fromStart && file.thread.revertsFrom !== null) {
         const mark = revertMark(state, file.thread.revertsFrom);
         if (mark !== undefined) rows.push(mark);
       }
-      const from = place ?? previous;
       // Each file states the folders of its own turns. A later chunk of a file keeps what the earlier one saw.
-      if (place === undefined) state.folder = previous === undefined ? '' : undefined;
-      const read = lines.read(from, maxBytes - used, rewritten =>
-        (rewritten ? err('CONCURRENT_CHANGE') : ok(visit(file.thread, lines, rows))));
-      if (!read.ok) return read;
-      const { offsets, complete } = read.value;
-      used += offsets.offset - (from?.offset ?? 0);
-      oversize += read.value.oversize;
-      places[file.name] = placeOf(offsets);
-      place = complete ? undefined : places[file.name];
-      if (!complete) break;
-      index = at + 1;
+      state.folder = previous === undefined ? '' : undefined;
     }
-    return ok({ rows, files: places, oversize, done: index === files.length });
-  };
+    return visit(file.thread, lines, rows);
+  });
   return { fromStart, next };
 }
 
-/**
- * A normal read goes on at the stored places. A file with no stored place, such as a new revert file, or a file that
- * was rewritten asks for a read of all files from their start.
- */
+/** A normal read goes on at the stored places. A new revert file asks for a read of all files from their start. */
 function openThread(
   files: readonly ThreadFile[], options: CodexOptions, offsets: SourceOffsets | undefined,
 ): Result<FormRead> {
-  const opened: Opened[] = [];
-  let fromStart = offsets === undefined;
-  for (const file of files) {
-    const lines = openLineFile(file.path, options.key, file.name);
-    const previous = offsets?.files[file.name];
-    if (!fromStart) {
-      // The files are read in their order, so the first one is read next.
-      const rewritten = previous === undefined ? ok(true) : lines.rewritten(previous, opened.length === 0);
-      if (!rewritten.ok) return rewritten;
-      fromStart = rewritten.value;
-    }
-    opened.push({ file, lines, previous });
-  }
-  const all = fromStart ? opened.map(file => ({ ...file, previous: undefined })) : opened;
-  return ok(reader(all, fromStart, options.maxBytes ?? MAX_BATCH_BYTES));
+  const opened = openFiles(files, options.key, offsets);
+  if (!opened.ok) return opened;
+  return ok(reader(opened.value.files, opened.value.fromStart, options.maxBytes ?? MAX_BATCH_BYTES));
 }
 
 /** The source of one Codex thread. It reads the first row of each file here, and the rows at each `open`. */

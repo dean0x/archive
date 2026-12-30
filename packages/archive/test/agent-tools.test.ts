@@ -23,6 +23,7 @@ const CODEX = agent('codex');
 const OPENCODE = agent('opencode');
 const PI = agent('pi');
 const CLINE = agent('cline');
+const KIMI = agent('kimi-code');
 const CLAUDE = agent('claude-code');
 
 // An invented value. No rule of the redaction knows it, so only the tool rule can keep it out.
@@ -65,6 +66,15 @@ const ENV_READS: ReadonlyArray<readonly [AgentKey, Readonly<Record<string, reado
     find: [{ pattern: '*', path: '.env' }],
     ls: [{ path: '.env' }],
   }],
+  [KIMI, {
+    Bash: [{ command: 'cat .env' }],
+    Read: [{ path: '/work/.env' }],
+    Write: [{ path: '.env', content: `KEY=${VALUE}` }],
+    Edit: [{ path: '.env', old_string: 'KEY=', new_string: `KEY=${VALUE}` }],
+    Grep: [{ pattern: 'KEY', path: '.env' }, { pattern: 'KEY', path: '.', glob: '.env*' }],
+    Glob: [{ pattern: '*', path: '.env' }],
+    Agent: [{ prompt: 'Invented task.', path: '.env' }],
+  }],
   [CLINE, {
     read_files: [{ files: [{ path: '/work/a.ts' }, { path: '/work/.env' }] }],
     run_commands: [{ commands: ['ls', 'cat .env'] }],
@@ -84,6 +94,7 @@ describe('the tool tables', () => {
     expect(Object.fromEntries(rows)).toEqual({
       codex: ['exec_command', 'apply_patch'], opencode: ['bash', 'read'],
       pi: ['bash', 'read', 'write', 'edit', 'grep', 'find', 'ls'],
+      'kimi-code': ['Bash', 'Read', 'Write', 'Edit', 'Grep', 'Glob', 'Agent'],
       cline: ['read_files', 'run_commands', 'file'],
     });
   });
@@ -138,7 +149,18 @@ describe('the tool tables', () => {
           file: { class: 'read', paths: { field: 'path' } },
         },
       },
-      goose: noTable, 'kimi-code': noTable, 'qwen-code': noTable, 'gemini-cli': noTable, crush: noTable,
+      'kimi-code': {
+        version: '2',
+        tools: {
+          Bash: { class: 'shell', commands: 'command' },
+          Read: { class: 'read', paths: { field: 'path' } },
+          ...named({ class: 'write', paths: { field: 'path' } }, 'Write', 'Edit'),
+          Grep: { class: 'read', paths: { field: 'path' } },
+          Glob: { class: 'other', paths: { field: 'path' } },
+          Agent: { class: 'other' },
+        },
+      },
+      goose: noTable, 'qwen-code': noTable, 'gemini-cli': noTable, crush: noTable,
       aider: noTable, 'copilot-cli': noTable,
     };
 

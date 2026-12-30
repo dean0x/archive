@@ -5,6 +5,7 @@ import type { AgentKey, Result } from '@internal/contract';
 import { listSourceDir, statPath } from '../fsx.js';
 import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
 import type { FormSource } from './form.js';
+import { KIMI_READER, kimiFile, kimiSource, readKimiSession } from './kimi.js';
 import { PI_READER, piSessionId, piSource, readPiSession } from './pi.js';
 
 /**
@@ -22,7 +23,8 @@ export interface ListLimits {
   readonly files: number;
 }
 
-export const LIST_LIMITS: ListLimits = Object.freeze({ depth: 4, folders: 10_000, files: 40_000 });
+/** The files of Kimi Code are the deepest ones: the project, the session, `agents`, the agent. */
+export const LIST_LIMITS: ListLimits = Object.freeze({ depth: 5, folders: 10_000, files: 40_000 });
 const MAX_FOLDER_ENTRIES = 100_000;
 
 export interface ListedFile {
@@ -207,7 +209,46 @@ const piReader = (agent: AgentKey): AgentReader => ({
   tooLarge: () => undefined,
 });
 
-const READERS = [['codex', codexReader], ['pi', piReader]] as const;
+/** The files of each session folder, the one of the main agent first, then the ones of its subagents by their id. */
+function kimiSessions(files: readonly ListedFile[]): readonly ListedSession[] {
+  const folders = new Map<string, { readonly id: string; readonly files: ListedFile[] }>();
+  for (const file of files) {
+    const found = kimiFile(file.path);
+    if (found === undefined) continue;
+    const folder = folders.get(found.sessionFolder) ?? { id: found.nativeId, files: [] };
+    folder.files.push({ ...file, name: found.agent === 'main' ? 'main' : `agent-${found.agent}.jsonl` });
+    folders.set(found.sessionFolder, folder);
+  }
+  const counts = new Map<string, number>();
+  for (const { id } of folders.values()) counts.set(id, (counts.get(id) ?? 0) + 1);
+  const rank = (file: ListedFile): string => (file.name === 'main' ? '' : file.name);
+  return [...folders].map(([folder, { id, files: held }]) => ({
+    id: counts.get(id) === 1 ? id : folder,
+    files: held.toSorted((a, b) => (rank(a) < rank(b) ? -1 : 1)),
+  }));
+}
+
+const kimiReader = (agent: AgentKey): AgentReader => ({
+  agent,
+  version: KIMI_READER,
+  list(places, limits) {
+    const { files, limited } = listFiles(places, name => name === 'wire.jsonl', limits);
+    return ok({ sessions: kimiSessions(files), limited });
+  },
+  head(session, key) {
+    const [file] = session.files;
+    if (file === undefined) return err('BAD_INPUT');
+    const facts = readKimiSession(file.path, key);
+    if (!facts.ok) return facts;
+    const { nativeId, cwd, startedAt, forkedFrom } = facts.value;
+    return ok({ nativeId, folder: cwd, startedAt, parents: forkedFrom === null ? [] : [forkedFrom] });
+  },
+  source: (session, key) => kimiSource({ files: session.files, key }),
+  // No file of Kimi Code is compressed, so no read refuses one for its size.
+  tooLarge: () => undefined,
+});
+
+const READERS = [['codex', codexReader], ['pi', piReader], ['kimi-code', kimiReader]] as const;
 
 export const AGENT_READERS: readonly AgentReader[] = Object.freeze(READERS.flatMap(([name, make]) => {
   const key = parseAgentKey(name);

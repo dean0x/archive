@@ -8,9 +8,11 @@ import { LISTED_FILE_DROP, judgeAgentUse } from '../redact/secret-files.js';
 import type { FormChunk, FormFile, FormRead, FormRow, FormSession, FormSource } from './form.js';
 import { openLineFile } from './lines.js';
 import type { LineFile } from './lines.js';
-import { baseRow, contentOf, mediaRows, parsedLine, placeOf, textOf, unknownRow } from './rows.js';
+import {
+  baseRow, callRows, mediaRows, parsedLine, partsOf, placeOf, resultRows, summaryRows, textOf, undoneRow, unknownRow,
+} from './rows.js';
 import type { RowLine } from './rows.js';
-import { fieldsOf, toolUseOf } from './tools.js';
+import { fieldsOf } from './tools.js';
 import type { Fields } from './tools.js';
 
 /**
@@ -155,12 +157,6 @@ function withoutListedFiles(text: string, folder: string): string {
   return text;
 }
 
-/** The text and the other blocks of a content that is a text or a list of blocks, else undefined. */
-function partsOf(content: unknown): ReturnType<typeof contentOf> | undefined {
-  if (typeof content === 'string') return { text: content, pictures: 0, encoded: 0 };
-  return Array.isArray(content) ? contentOf(content) : undefined;
-}
-
 function userRows(line: Line, content: unknown): readonly FormRow[] {
   const parts = partsOf(content);
   if (parts === undefined) return unknownRow(line, 'damaged');
@@ -171,21 +167,6 @@ function userRows(line: Line, content: unknown): readonly FormRow[] {
   return [{ ...baseRow(line, line.id), type: 'prompt', text: said, mark, imported: line.imported }, ...rest];
 }
 
-function callRows(line: Line, callId: string | undefined, tool: string | undefined, input: unknown): readonly FormRow[] {
-  if (callId === undefined || tool === undefined || input === undefined) return unknownRow(line, 'damaged');
-  const use = toolUseOf('pi', tool, input);
-  return [{ ...baseRow(line, callId), type: 'tool_call', callId, tool, use, input, imported: line.imported }];
-}
-
-function resultRows(line: Line, callId: string | undefined, content: unknown): readonly FormRow[] {
-  const parts = partsOf(content);
-  if (callId === undefined || parts === undefined) return unknownRow(line, 'damaged');
-  return [
-    { ...baseRow(line, callId), type: 'tool_result', callId, text: parts.text ?? '', imported: line.imported },
-    ...mediaRows(line, callId, parts.pictures, parts.encoded),
-  ];
-}
-
 /** The rows of an answer of the model, in the order of its blocks. Each text block is a row of its own. */
 function answerRows(line: Line, content: unknown): readonly FormRow[] {
   if (!Array.isArray(content)) return unknownRow(line, 'damaged');
@@ -193,7 +174,9 @@ function answerRows(line: Line, content: unknown): readonly FormRow[] {
   return content.flatMap((value: unknown, at): readonly FormRow[] => {
     const block = fieldsOf(value);
     const type = textOf(block?.['type']);
-    if (type === 'toolCall') return callRows(line, textOf(block?.['id']), textOf(block?.['name']), block?.['arguments']);
+    if (type === 'toolCall') {
+      return callRows('pi', line, textOf(block?.['id']), textOf(block?.['name']), block?.['arguments']);
+    }
     if (type === 'thinking') {
       return [{ ...baseRow(line, line.id, at), type: 'dropped', what: 'reasoning', imported: line.imported }];
     }
@@ -219,7 +202,7 @@ function messageRows(line: Line, message: Fields | undefined): readonly FormRow[
       const { command, output } = message;
       if (typeof command !== 'string' || typeof output !== 'string') return unknownRow(line, 'damaged');
       // The command and its output are a call and a result. The row has no call id, so the entry gives it.
-      return [...callRows(line, line.id, SHELL, { command }), ...resultRows(line, line.id, output)];
+      return [...callRows('pi', line, line.id, SHELL, { command }), ...resultRows(line, line.id, output)];
     }
     default: return unknownRow(line, `message.${role}`);
   }
@@ -233,12 +216,6 @@ function noteRows(line: Line, content: unknown): readonly FormRow[] {
   const said = parts.text;
   return said === undefined || said === ''
     ? rest : [{ ...baseRow(line, line.id), type: 'note', text: said, imported: line.imported }, ...rest];
-}
-
-function summaryRows(line: Line, summary: unknown): readonly FormRow[] {
-  const said = textOf(summary);
-  return said === undefined
-    ? unknownRow(line, 'damaged') : [{ ...baseRow(line, line.id), type: 'summary', text: said, imported: line.imported }];
 }
 
 /** The rows of one line of a file. A line that is no entry of Pi is counted, never thrown. */
@@ -258,7 +235,7 @@ function rowsOfLine(session: PiSession, value: Fields | undefined, source: Sourc
   switch (type) {
     case 'message': return messageRows(line, fieldsOf(value['message']));
     case 'custom_message': return noteRows(line, value['content']);
-    case 'compaction': case 'branch_summary': return summaryRows(line, value['summary']);
+    case 'compaction': case 'branch_summary': return summaryRows(line, line.id, value['summary']);
     default: return unknownRow(line, type);
   }
 }
@@ -274,12 +251,6 @@ interface ReadState {
   before: string | null | undefined;
   /** For a read from the start, the position of the first row of the entries off the present branch that still go on. */
   off: number | undefined;
-}
-
-/** The mark that the rows from `from` up to here are not on the present branch. */
-function undoneRow(state: ReadState, from: number): FormRow {
-  state.given += 1;
-  return { nativeId: null, part: 0, time: null, sub: null, replaces: null, type: 'undone', from: { row: from } };
 }
 
 /** The entry that ends just before `end`, for the parent test of the first new entry. */
@@ -314,7 +285,11 @@ function reader(pass: Pass, maxBytes: number): FormRead {
     if (entry !== undefined && branch !== undefined) {
       if (!branch.ids.has(entry.id)) state.off ??= state.given;
       else if (state.off !== undefined) {
-        if (state.given > state.off) rows.push(undoneRow(state, state.off));
+        // The rows from `off` up to here are not on the present branch.
+        if (state.given > state.off) {
+          rows.push(undoneRow(state.off));
+          state.given += 1;
+        }
         state.off = undefined;
       }
     } else if (entry !== undefined) {
@@ -324,7 +299,10 @@ function reader(pass: Pass, maxBytes: number): FormRead {
         state.before = found.value;
       }
       // A new branch: the marks of the whole session change, so this row asks for a read from the start.
-      if (entry.parentId !== state.before) rows.push(undoneRow(state, state.given));
+      if (entry.parentId !== state.before) {
+        rows.push(undoneRow(state.given));
+        state.given += 1;
+      }
       state.before = entry.id;
     }
     const made = rowsOfLine(session, value, line);

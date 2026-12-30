@@ -1,6 +1,6 @@
 import { parseJson } from '@internal/contract';
 import type { FormFile, FormRow, FormTime } from './form.js';
-import { fieldsOf } from './tools.js';
+import { fieldsOf, toolUseOf } from './tools.js';
 import type { Fields } from './tools.js';
 
 /** What the readers of session files share: how a line becomes fields, and the rows that have one form for all agents. */
@@ -41,6 +41,45 @@ export function mediaRows(line: RowLine, nativeId: string, pictures: number, enc
   return kinds.map((what, at) => ({ ...baseRow(line, nativeId, at + 1), type: 'dropped', what, imported: line.imported }));
 }
 
+/** A summary that the agent wrote of earlier rows. */
+export function summaryRows(line: RowLine, nativeId: string, summary: unknown): readonly FormRow[] {
+  const said = textOf(summary);
+  return said === undefined
+    ? unknownRow(line, 'damaged') : [{ ...baseRow(line, nativeId), type: 'summary', text: said, imported: line.imported }];
+}
+
+/** A call of a tool. A call with no id, no tool or no input can not be judged, so its result has no call. */
+export function callRows(
+  agent: string, line: RowLine, callId: string | undefined, tool: string | undefined, input: unknown, nativeId = callId,
+): readonly FormRow[] {
+  if (callId === undefined || nativeId === undefined || tool === undefined || input === undefined) {
+    return unknownRow(line, 'damaged');
+  }
+  const use = toolUseOf(agent, tool, input);
+  return [{ ...baseRow(line, nativeId), type: 'tool_call', callId, tool, use, input, imported: line.imported }];
+}
+
+export function resultRows(
+  line: RowLine, callId: string | undefined, content: unknown, nativeId = callId,
+): readonly FormRow[] {
+  const parts = partsOf(content);
+  if (callId === undefined || nativeId === undefined || parts === undefined) return unknownRow(line, 'damaged');
+  return [
+    { ...baseRow(line, nativeId), type: 'tool_result', callId, text: parts.text ?? '', imported: line.imported },
+    ...mediaRows(line, nativeId, parts.pictures, parts.encoded),
+  ];
+}
+
+/** The mark that the rows from the position `from` up to here are not part of the present conversation. */
+export const undoneRow = (from: number, sub: string | null = null): FormRow =>
+  ({ nativeId: null, part: 0, time: null, sub, replaces: null, type: 'undone', from: { row: from } });
+
+/** The text and the other blocks of a content that is a text or a list of blocks, else undefined. */
+export function partsOf(content: unknown): ReturnType<typeof contentOf> | undefined {
+  if (typeof content === 'string') return { text: content, pictures: 0, encoded: 0 };
+  return Array.isArray(content) ? contentOf(content) : undefined;
+}
+
 /** The text parts of one message or result, joined with nothing, and the count of its other blocks. */
 export function contentOf(content: readonly unknown[]): { text: string | undefined; pictures: number; encoded: number } {
   const texts: string[] = [];
@@ -51,8 +90,9 @@ export function contentOf(content: readonly unknown[]): { text: string | undefin
     const type = textOf(part?.['type'])?.toLowerCase();
     if (type === 'text' || type === 'input_text' || type === 'output_text') {
       if (typeof part?.['text'] === 'string') texts.push(part['text']);
-    } else if (type === 'image' || type === 'local_image' || type === 'input_image') pictures += 1;
-    else if (type === 'audio' || type === 'local_audio' || type === 'input_audio') encoded += 1;
+    } else if (type === 'image' || type === 'local_image' || type === 'input_image' || type === 'image_url') pictures += 1;
+    else if (type === 'audio' || type === 'local_audio' || type === 'input_audio' || type === 'audio_url' ||
+      type === 'video_url') encoded += 1;
   }
   return { text: texts.length === 0 ? undefined : texts.join(''), pictures, encoded };
 }
