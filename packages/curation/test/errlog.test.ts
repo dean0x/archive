@@ -333,7 +333,10 @@ describe('what an answer lost, in the call log and the reports', () => {
     const child = Object.assign(new ChildProcess(), { stdout: new PassThrough(), stdin: new PassThrough(), kill: () => true });
     const active = runCurator({
       p: env.project, checkLaunch: () => ok(undefined),
-      batch: { mode: 'extract', batch: new Map([[CITE, { kind: 'user', agent: 'main' }]]), stdin: '{}', sentItemIds: new Set() },
+      batch: {
+        mode: 'extract', batch: new Map([[CITE, { kind: 'user', agent: 'main', trust: 1, mark: 'typed', atMs: 0 }]]),
+        stdin: '{}', sentItemIds: new Set(),
+      },
     }, {
       archive, version: () => ok('2.1.300'), spawn: () => child,
       env: () => ({ PATH: '/usr/bin:/bin', TMPDIR: join(env.root, '..') }), limits: { runMs: 1_000, killMs: 500 },

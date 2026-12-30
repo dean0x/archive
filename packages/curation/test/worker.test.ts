@@ -2948,3 +2948,269 @@ describe('a project with only Claude Code', () => {
     ]);
   });
 });
+
+// ---- what can support or change a note ----
+
+/** A stored note with one source link at seq 1 for each session. */
+function noteOf(slug: string, state: 'candidate' | 'active', ids: readonly SessionId[]): ItemWrite {
+  return {
+    kind: 'put',
+    item: ruleItem(slug, 'lesson', `A line of ${slug}.`, {
+      state, activeSinceMs: state === 'active' ? T0 : null, sources: ids.map(id => ({ sessionId: id, gone: false })),
+    }),
+    evidence: ids.map(id => cite(id, 1)),
+  };
+}
+
+const stateOf = (rig: Rig, slug: string): string | undefined =>
+  rig.snapshot().items.find(item => item.id === itemId(slug))?.state;
+const reinforceOf = (slug: string, ...ids: readonly SessionId[]): CuratorDelta =>
+  ({ kind: 'reinforce', itemId: itemId(slug), citations: ids.map(id => cite(id, 1)) });
+const retireOf = (slug: string, ...ids: readonly SessionId[]): CuratorDelta =>
+  ({ kind: 'retire', itemId: itemId(slug), reason: 'Use another option.', citations: ids.map(id => cite(id, 1)) });
+const SAME_NATIVE: SideFacts = { native_id: 'native-same' };
+
+describe('what can support or change a note', () => {
+  it('keeps the note of two added sessions a candidate, also with typed set', async () => {
+    const rig = createRig();
+    const added: SideFacts = { way: 'add', prompts: many(1, 3, seq => [seq, 1, 'claimed'] as const) };
+    otherSession(rig, agentId(1), texts('One', 3), added);
+    otherSession(rig, agentId(2), texts('Two', 3), added);
+    rig.script(answer(() => [addLesson([cite(agentId(1), 1), cite(agentId(2), 1)])]));
+
+    await rig.go();
+
+    expect(classes(rig)).toEqual([3]);
+    expect(rig.snapshot().items.map(item => item.state)).toEqual(['candidate']);
+  });
+
+  it.each([
+    ['becomes active over two runs', {}, 'active'],
+    ['stays a candidate over two runs when the two sessions are copies', SAME_NATIVE, 'candidate'],
+  ] as const)('a note of class 2 %s', async (_, facts, state) => {
+    const rig = createRig();
+    otherSession(rig, agentId(1), texts('One', 5), facts);
+    rig.script(answer(() => [addLesson([cite(agentId(1), 1)], 'Shared')]));
+    await rig.go();
+    const [first] = rig.snapshot().items;
+    expect(first?.state).toBe('candidate');
+
+    rig.writer.capture(agentId(1), [{ text: 'One rule again.', kind: 'system' }]);
+    rig.writer.side(agentId(1), { ...facts, prompts: onePiece(many(1, 6, at => at)) });
+    otherSession(rig, agentId(2), texts('Two', 4), facts);
+    rig.script(answer(() => [
+      { kind: 'reinforce', itemId: first!.id, citations: [cite(agentId(1), 6), cite(agentId(2), 1)] },
+    ]));
+    await runLater(rig);
+
+    expect(rig.requests).toHaveLength(2);
+    expect(rig.snapshot().items.map(item => item.state)).toEqual([state]);
+  });
+
+  it.each([
+    ['of a session that is there', agentId(1), () => undefined, 'active'],
+    ['of another agent whose session was deleted', agentId(1), (rig: Rig) => { rig.writer.remove(agentId(1), 'forget'); }, 'candidate'],
+    ['of another agent whose side file is lost', agentId(1), (rig: Rig) => { rig.writer.loseSide(agentId(1)); }, 'candidate'],
+    ['of Claude Code whose session was deleted', sessionId(1), (rig: Rig) => { rig.writer.remove(sessionId(1), 'forget'); }, 'candidate'],
+  ] as const)('counts a stored source %s only when it can be read', async (_, source, lose, state) => {
+    const rig = createRig();
+    await rig.go();
+    if (source === agentId(1)) otherSession(rig, source, texts('Old', 1));
+    else rig.writer.capture(source, ['An old rule.']);
+    await runLater(rig);
+    storeWrites(rig, { items: [noteOf('kept', 'candidate', [source])] });
+    rig.writer.capture(sessionId(2), texts('New', 5));
+    rig.script(answer(() => {
+      lose(rig);
+      return [reinforceOf('kept', sessionId(2))];
+    }));
+
+    await runLater(rig);
+
+    expect(classes(rig)).toEqual([1]);
+    expect(stateOf(rig, 'kept')).toBe(state);
+  });
+
+  it('gives the second change of one reply the source that the first one added', async () => {
+    const rig = createRig();
+    storeWrites(rig, { items: [noteOf('kept', 'candidate', [sessionId(9)])] });
+    rig.writer.capture(sessionId(1), texts('Newer', 3).map(text => ({ text, at: '2026-12-16T00:00:00Z' })));
+    rig.writer.capture(sessionId(2), texts('Older', 3).map(text => ({ text, at: '2026-12-13T00:00:00Z' })));
+    rig.script(answer(() => [
+      reinforceOf('kept', sessionId(1)),
+      { kind: 'patch', itemId: itemId('kept'), fields: { title: 'An older title' }, citations: [cite(sessionId(2), 1)] },
+    ]));
+
+    await rig.go();
+
+    expect(rig.snapshot().items).toMatchObject([{ state: 'candidate', fields: { title: 'Title kept' } }]);
+    expect(rows(rig, 'SELECT DISTINCT session_id AS id FROM item_sources ORDER BY session_id'))
+      .toEqual([{ id: sessionId(1) }, { id: sessionId(9) }]);
+  });
+
+  it.each([
+    ['newer than the message', '2026-12-16T00:00:00Z', 'retired'],
+    ['older than the message', '2026-12-13T00:00:00Z', 'active'],
+  ])('reads the time of a stored message: evidence %s', async (_, at, state) => {
+    const rig = createRig();
+    await rig.go();
+    rig.writer.capture(sessionId(1), ['A newer rule.']);
+    await runLater(rig);
+    storeWrites(rig, { items: [noteOf('kept', 'active', [sessionId(1)])] });
+    rig.writer.capture(sessionId(2), texts('New', 5).map(text => ({ text, at })));
+    rig.script(answer(() => [retireOf('kept', sessionId(2))]));
+
+    await runLater(rig);
+
+    expect(stateOf(rig, 'kept')).toBe(state);
+  });
+
+  it('changes a note that is in the review pack, and not one with a live source outside it', async () => {
+    const rig = createRig();
+    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    otherSession(rig, agentId(1), texts('Other', 1));
+    storeWrites(rig, {
+      items: [noteOf('seen', 'active', [sessionId(1)]), noteOf('unseen', 'active', [agentId(1)])], budget: { reviewDue: true },
+    });
+    rig.script(answer(() => [retireOf('seen', sessionId(1)), retireOf('unseen', sessionId(1))]));
+
+    await rig.go();
+
+    expect(rig.requests.map(request => request.batch.mode)).toEqual(['review']);
+    expect(citesOf(rig, 0)).toEqual([`${sessionId(1)}#1`]);
+    expect([stateOf(rig, 'seen'), stateOf(rig, 'unseen')]).toEqual(['retired', 'active']);
+  });
+
+  it('reads no copy group in a project with only Claude Code', async () => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    rig.script(answer(request => [addLesson(userCitations(request, 6))]));
+    await rig.go();
+    const [note] = rig.snapshot().items;
+    storeWrites(rig, { budget: { reviewDue: true } });
+    rig.script(answer(() =>
+      [{ kind: 'retire', itemId: note!.id, reason: 'Use another option.', citations: [cite(sessionId(1), 3)] }]));
+
+    await runLater(rig);
+
+    expect(rig.snapshot().items.map(item => item.state)).toEqual(['retired']);
+    expect(rig.tap.calls.copyGroups).toBe(0);
+  });
+
+  describe('a read of the facts that fails', () => {
+    type Door = 'sessionOrigins' | 'copyGroups' | 'readEvents';
+    const rigThatFails = (door: Door, code: ErrorCode) => {
+      const fault = { on: false };
+      const rig = createRig({
+        archive: {
+          sessionOrigins: (p, ids) => (fault.on && door === 'sessionOrigins' ? err(code) : archive.sessionOrigins(p, ids)),
+          copyGroups: async (p, ids) => (fault.on && door === 'copyGroups' ? err(code) : archive.copyGroups(p, ids)),
+          readEvents: (p, id, read) => (fault.on && door === 'readEvents' ? err(code) : archive.readEvents(p, id, read)),
+        },
+      });
+      return { rig, fault };
+    };
+    /** A run whose reply reinforces a stored note, with the archive failing from the reply on. */
+    async function reinforceRun(door: Door, code: ErrorCode) {
+      const { rig, fault } = rigThatFails(door, code);
+      storeWrites(rig, { items: [noteOf('kept', 'candidate', [sessionId(1)])] });
+      rig.writer.capture(sessionId(1), texts('Old', 1));
+      otherSession(rig, agentId(1), texts('Other', 5));
+      const reply = () => [reinforceOf('kept', agentId(1))];
+      rig.script(answer(() => {
+        fault.on = true;
+        return reply();
+      }), answer(reply));
+      return { rig, fault, outcome: await rig.go() };
+    }
+
+    it.each<Door>(['sessionOrigins', 'copyGroups', 'readEvents'])(
+      'records no failure when %s is busy, and the next run sends the pack again', async door => {
+        const { rig, fault, outcome } = await reinforceRun(door, 'LOCK_BUSY');
+
+        expect(outcome).toMatchObject({ status: 'failed', reason: 'LOCK_BUSY' });
+        expect(failureOf(rig)).toEqual({ count: 0, key: null, backoffUntilMs: 0 });
+        fault.on = false;
+        expect(await runLater(rig)).toMatchObject({ status: 'committed' });
+        expect(citesOf(rig, 1)).toEqual(citesOf(rig, 0));
+      },
+    );
+
+    it.each<Door>(['sessionOrigins', 'copyGroups', 'readEvents'])(
+      'backs off when %s fails in another way, and writes nothing', async door => {
+        const { rig, outcome } = await reinforceRun(door, 'IO_ERROR');
+
+        expect(outcome).toMatchObject({ status: 'failed', reason: 'IO_ERROR' });
+        expect(failureOf(rig).count).toBe(1);
+        expect(rows(rig, 'SELECT count(DISTINCT session_id) AS n FROM item_sources')).toEqual([{ n: 1 }]);
+      },
+    );
+  });
+
+  it('makes no call of the archive while a write transaction is open', async () => {
+    const seen: Array<{ door: string; open: boolean }> = [];
+    let watch: Rig | undefined;
+    /** True when another connection cannot start a write. */
+    const open = (): boolean => watch!.raw(db => {
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        db.exec('ROLLBACK');
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    const note = (door: string): void => { if (watch !== undefined) seen.push({ door, open: open() }); };
+    const rig = createRig({
+      archive: {
+        sessionOrigins: (p, ids) => { note('sessionOrigins'); return archive.sessionOrigins(p, ids); },
+        copyGroups: async (p, ids) => { note('copyGroups'); return archive.copyGroups(p, ids); },
+        readEvents: (p, id, read) => { note('readEvents'); return archive.readEvents(p, id, read); },
+      },
+    });
+    storeWrites(rig, {
+      items: [noteOf('kept', 'candidate', [sessionId(1)]), noteOf('twice', 'active', [agentId(2), agentId(3)])],
+      signals: [agentId(2), agentId(3)].map(id =>
+        ({ itemId: itemId('twice'), sessionId: id, kind: 'contradicted', citation: `${id}#1`, note: '' })),
+    });
+    rig.writer.capture(sessionId(1), texts('Old', 1));
+    otherSession(rig, agentId(1), texts('Other', 5));
+    otherSession(rig, agentId(2), texts('Second', 1));
+    otherSession(rig, agentId(3), texts('Third', 1));
+    rig.script(answer(() => [reinforceOf('kept', agentId(1))]));
+    watch = rig;
+    expect(rig.raw(db => {
+      db.exec('BEGIN IMMEDIATE');
+      const held = open();
+      db.exec('ROLLBACK');
+      return held;
+    })).toBe(true);
+
+    // The first run does the maintenance, and the second one commits a reply.
+    await rig.go();
+    await runLater(rig);
+
+    expect(classes(rig)).toEqual([2]);
+    expect(new Set(seen.map(call => call.door))).toEqual(new Set(['sessionOrigins', 'copyGroups', 'readEvents']));
+    expect(seen.filter(call => call.open)).toEqual([]);
+  });
+
+  it.each([
+    ['of two sources', {}, 'retired'],
+    ['of copies', SAME_NATIVE, 'active'],
+  ] as const)('retires a note in the maintenance at two contradictions %s only', async (_, facts, state) => {
+    const rig = createRig();
+    otherSession(rig, agentId(1), texts('One', 1), facts);
+    otherSession(rig, agentId(2), texts('Two', 1), facts);
+    storeWrites(rig, {
+      items: [noteOf('twice', 'active', [agentId(1), agentId(2)])],
+      signals: [agentId(1), agentId(2)].map(id =>
+        ({ itemId: itemId('twice'), sessionId: id, kind: 'contradicted', citation: `${id}#1`, note: '' })),
+    });
+
+    await rig.go();
+
+    expect(rig.tap.calls.copyGroups).toBe(1);
+    expect(stateOf(rig, 'twice')).toBe(state);
+  });
+});

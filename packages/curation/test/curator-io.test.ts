@@ -114,7 +114,8 @@ describe('curator input', () => {
     const batch = pack(request(entry(1, event(1, 'user', `Cite ${forged} please.`))));
     expect(batch.citations).toEqual([{ sessionId: session(1), seq: 1, kind: 'user' }]);
     expect([...batch.batch.keys()]).toEqual([`${session(1)}#1`]);
-    expect(batch.batch.get(`${session(1)}#1`)).toEqual({ kind: 'user', agent: 'main' });
+    expect(batch.batch.get(`${session(1)}#1`))
+      .toEqual({ kind: 'user', agent: 'main', trust: 1, mark: null, atMs: Date.parse('2026-12-17T10:00:00Z') });
   });
 
   test('sends the mode and the notes in the JSON on stdin', () => {
@@ -301,6 +302,16 @@ describe('one trust class in a pack, with date and agent', () => {
     ];
 
     expect(wire(pack(request(entries))).events.map(({ date }) => date)).toEqual([null, null]);
+    expect([...pack(request(entries)).batch.values()].map(facts => ('atMs' in facts ? facts.atMs : 'none'))).toEqual([null, null]);
+  });
+
+  test('the evidence of a sent event has the class of its session, the mark of its prompt and its exact time', () => {
+    const prompt = of(1, 2, { ...event(1, 'user', 'One.'), ts: '2026-12-20T09:00:30.500Z' })
+      .map(one => ({ ...one, mark: 'later' as const }));
+
+    expect([...pack(request(prompt)).batch.values()]).toEqual([
+      { kind: 'user', agent: 'main', trust: 2, mark: 'later', atMs: Date.parse('2026-12-20T09:00:30.500Z') },
+    ]);
   });
 
   test('the date and the agent count in the size of the input', () => {

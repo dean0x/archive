@@ -1,14 +1,30 @@
 import { ok } from '@internal/contract';
-import type { ArchiveEvent, Citation, SessionId } from '@internal/contract';
+import type { ArchiveEvent, Citation, PromptMark, SessionId } from '@internal/contract';
+import type { RunMode } from './curator-io.js';
 import { curationErr } from './errors.js';
 import type { CurationResult } from './errors.js';
 import { ITEM_TYPES, MAX_DELTA_CITATIONS } from './schema.js';
 import type { CuratorDelta, ItemFields, ItemId, ItemType } from './schema.js';
+import type { TrustClass } from './session-entries.js';
 
 export const ITEM_STATES = Object.freeze(['candidate', 'active', 'deprecated', 'retired', 'promoted'] as const);
 export type ItemState = (typeof ITEM_STATES)[number];
-export type BatchEvidence = Pick<ArchiveEvent, 'kind' | 'agent'> | { readonly deleted: true };
-export type BoundCitation = Citation & Pick<ArchiveEvent, 'kind' | 'agent'>;
+/** What the archive says about one event, beside its kind and agent. The model gives none of it. */
+export type EventFacts = {
+  /** The trust class of its session. */
+  readonly trust: TrustClass;
+  /** The mark of a message of the person. `null`: the event is no such message. */
+  readonly mark: PromptMark | null;
+  /** Its time in milliseconds. `null`: estimated or not readable, which counts as the oldest. */
+  readonly atMs: number | null;
+};
+export type BatchEvidence = (Pick<ArchiveEvent, 'kind' | 'agent'> & EventFacts) | { readonly deleted: true };
+export type BoundCitation = Citation & Pick<ArchiveEvent, 'kind' | 'agent'> & EventFacts;
+/** A live session: one of Claude Code or of another agent, and the group that it shares with its likely copies. */
+export type SourceGroup = { readonly claude: boolean; readonly group: SessionId };
+export type SessionFacts = SourceGroup & { readonly trust: TrustClass };
+/** One source link of a note. `facts: null`: the row was not read, so it says nothing. */
+export type SourceLink = Citation & { readonly facts: EventFacts | null };
 export type ItemCounts = { readonly active: Readonly<Record<ItemType, number>>; readonly candidates: number };
 export type ItemSource = { readonly sessionId: SessionId; readonly gone: boolean };
 export type RuleItem = {
@@ -22,20 +38,29 @@ export type RuleItem = {
 };
 
 export type CuratorContext = {
+  readonly mode: RunMode;
   readonly batch: ReadonlyMap<string, BatchEvidence>;
   readonly counts: ItemCounts;
   readonly nowMs: number;
   readonly newItemId?: ItemId;
+  /** The live sessions among the sources of the named note and the cited sessions. No other session counts. */
+  readonly sessions: ReadonlyMap<SessionId, SessionFacts>;
+  /** The source links of the named note. A new note has none. */
+  readonly links: readonly SourceLink[];
 };
 export type CuratorChange = {
   readonly item: RuleItem;
   readonly replacement?: RuleItem;
   readonly evidence: readonly BoundCitation[];
+  /** The part of the evidence that makes a signal. */
+  readonly signalled: readonly BoundCitation[];
 };
 export type UserAction = 'accept' | 'restore' | 'retire' | 'promote';
 export type UseSignals = {
   readonly lastUsedAtMs: number | null;
   readonly contradictionSessions: readonly SessionId[];
+  /** The live sessions among the contradiction sessions. */
+  readonly sessions: ReadonlyMap<SessionId, SourceGroup>;
 };
 
 const TRANSITIONS: Readonly<Record<ItemState, readonly ItemState[]>> = {
@@ -49,6 +74,9 @@ export const MAX_ACTIVE = 30;
 export const MAX_ACTIVE_PER_TYPE = 10;
 export const MAX_CANDIDATES = 50;
 export const MAX_SOURCE_SESSIONS = 20;
+/** The places that a pack of class 2 or 3 may fill. The rest stays for class 1. */
+export const MAX_WEAK_CANDIDATES = 25;
+export const MAX_WEAK_SOURCE_SESSIONS = 10;
 // Retention bounds of the store: versions per item, buried items, queued feedback rows, operation records
 // and the durable keys of sent signals.
 export const MAX_HISTORY_VERSIONS = 3;
@@ -81,7 +109,8 @@ export function bindEvidence(
       (event.kind !== 'user' && event.kind !== 'assistant' && event.kind !== 'summary')) {
       return curationErr('CURATION_EVIDENCE');
     }
-    bound.set(key, { sessionId, seq, kind: event.kind, agent: event.agent });
+    const { kind, agent, trust, mark, atMs } = event;
+    bound.set(key, { sessionId, seq, kind, agent, trust, mark, atMs });
   }
   return ok([...bound.values()]);
 }
@@ -112,15 +141,19 @@ function move(item: RuleItem, to: ItemState, nowMs: number): CurationResult<Rule
   return ok({ ...item, state: to, activeSinceMs: to === 'active' ? nowMs : item.activeSinceMs });
 }
 
+/** A pack holds one class. A pack of class 2 or 3 is weak: it takes fewer places and is held to more. */
+const isWeakPack = (evidence: readonly BoundCitation[]): boolean => evidence.some(one => one.trust !== 1);
+
 function extendSources(
   sources: readonly ItemSource[], evidence: readonly BoundCitation[],
 ): CurationResult<readonly ItemSource[]> {
+  const cap = isWeakPack(evidence) ? MAX_WEAK_SOURCE_SESSIONS : MAX_SOURCE_SESSIONS;
   const bySession = new Map(sources.map(source => [source.sessionId, source]));
   for (const { sessionId } of evidence) {
     const previous = bySession.get(sessionId);
     if (previous?.gone) return curationErr('CURATION_EVIDENCE');
     if (previous) continue;
-    if (bySession.size >= MAX_SOURCE_SESSIONS) return curationErr('CURATION_LIMIT');
+    if (bySession.size >= cap) return curationErr('CURATION_LIMIT');
     bySession.set(sessionId, { sessionId, gone: false });
   }
   return ok([...bySession.values()]);
@@ -139,21 +172,99 @@ export function isEligibleUser({ agent, kind }: Pick<ArchiveEvent, 'kind' | 'age
   return agent === 'main' && kind === 'user';
 }
 
-function hasMainUser(evidence: readonly BoundCitation[]): boolean {
-  return evidence.some(isEligibleUser);
+/** A message that the person typed: only a session of class 1 proves it. */
+const isTyped = ({ trust, mark }: EventFacts): boolean => trust === 1 && mark === 'typed';
+
+/** A prompt that can speak for the person. A first prompt never does, and nothing of class 3. */
+const isStrong = ({ trust, mark }: EventFacts): boolean => trust !== 3 && (mark === 'typed' || mark === 'later');
+
+/** The cited messages of a main user. The other cited events speak for no one. */
+const citedUsers = (evidence: readonly BoundCitation[]): readonly BoundCitation[] => evidence.filter(isEligibleUser);
+
+const sessionsOf = (cites: readonly { readonly sessionId: SessionId }[]): readonly SessionId[] =>
+  cites.map(cite => cite.sessionId);
+
+/**
+ * The number of sources of a set of sessions: each live session of Claude Code, and each group of copies that holds
+ * none of them.
+ */
+export function countSources(sessionIds: Iterable<SessionId>, sessions: ReadonlyMap<SessionId, SourceGroup>): number {
+  const live = [...new Set(sessionIds)].flatMap(id => {
+    const found = sessions.get(id);
+    return found === undefined ? [] : [found];
+  });
+  const claude = live.filter(one => one.claude);
+  const taken = new Set(claude.map(one => one.group));
+  const others = new Set(live.filter(one => !one.claude && !taken.has(one.group)).map(one => one.group));
+  return claude.length + others.size;
 }
 
-function canActivate(sources: readonly ItemSource[], evidence: readonly BoundCitation[]): boolean {
-  return hasMainUser(evidence) && sources.filter(source => !source.gone).length >= 2;
+/** The source links that a change adds, with the facts of the pack. */
+export function linksOf(evidence: readonly BoundCitation[]): readonly SourceLink[] {
+  return evidence.map(({ sessionId, seq, kind, agent, trust, mark, atMs }) =>
+    ({ sessionId, seq, facts: { trust, mark: isEligibleUser({ kind, agent }) ? mark : null, atMs } }));
+}
+
+/**
+ * A change makes a note active in one of two cases. It cites strong prompts of two sources. Or it cites a typed
+ * message and the note has two live sources, each of class 1 or with a stored strong prompt.
+ */
+function canActivate(
+  sources: readonly ItemSource[], links: readonly SourceLink[], evidence: readonly BoundCitation[],
+  sessions: ReadonlyMap<SessionId, SessionFacts>,
+): boolean {
+  const cited = citedUsers(evidence);
+  if (countSources(sessionsOf(cited.filter(isStrong)), sessions) >= 2) return true;
+  if (!cited.some(isTyped)) return false;
+  const all = [...links, ...linksOf(evidence)];
+  const strong = new Set(sessionsOf(all.filter(({ facts }) => facts !== null && isStrong(facts))));
+  const counted = sources.filter(({ sessionId, gone }) =>
+    !gone && (sessions.get(sessionId)?.trust === 1 || strong.has(sessionId)));
+  return countSources(sessionsOf(counted), sessions) >= 2;
+}
+
+/** A typed message, or strong prompts of two sources. The sources that a note has already do not count. */
+function mayChangeActive(evidence: readonly BoundCitation[], sessions: ReadonlyMap<SessionId, SessionFacts>): boolean {
+  const cited = citedUsers(evidence);
+  return cited.some(isTyped) || countSources(sessionsOf(cited.filter(isStrong)), sessions) >= 2;
+}
+
+/** A review shows the model only a part of the sources. A note with a live source and none in the pack was not seen. */
+function unseen(item: RuleItem, { batch, links, sessions }: CuratorContext): boolean {
+  if (!item.sources.some(source => !source.gone && sessions.has(source.sessionId))) return false;
+  return !links.some(({ sessionId, seq }) => {
+    const sent = batch.get(`${sessionId}#${seq}`);
+    return sent !== undefined && !('deleted' in sent);
+  });
+}
+
+const newest = (events: readonly EventFacts[]): number =>
+  events.reduce((latest, { atMs }) => Math.max(latest, atMs ?? Number.NEGATIVE_INFINITY), Number.NEGATIVE_INFINITY);
+
+/**
+ * True when the evidence of a change is older than what the note rests on: its newest live typed source, and for a
+ * weak pack its newest live strong prompt too. A note with no such source holds nothing back.
+ */
+function isOlder(item: RuleItem, evidence: readonly BoundCitation[], { links, sessions }: CuratorContext): boolean {
+  const weak = isWeakPack(evidence);
+  const live = new Set(sessionsOf(item.sources.filter(source => !source.gone && sessions.has(source.sessionId))));
+  const held = links.flatMap(({ sessionId, facts }) =>
+    facts !== null && live.has(sessionId) && (isTyped(facts) || (weak && isStrong(facts))) ? [facts] : []);
+  if (held.length === 0) return false;
+  const strong = citedUsers(evidence).filter(isStrong);
+  return newest(strong.length > 0 ? strong : evidence) < newest(held);
 }
 
 function createItem(
-  id: ItemId, fields: ItemFields, evidence: readonly BoundCitation[], counts: ItemCounts, nowMs: number,
+  id: ItemId, fields: ItemFields, evidence: readonly BoundCitation[], counts: ItemCounts, context: CuratorContext,
 ): CurationResult<RuleItem> {
   const sources = extendSources([], evidence);
   if (!sources.ok) return sources;
-  const state = canActivate(sources.value, evidence) && hasActivePlace(fields.type, counts) ? 'active' : 'candidate';
-  if (state === 'candidate' && counts.candidates >= MAX_CANDIDATES) return curationErr('CURATION_CANDIDATE_FULL');
+  const { nowMs, sessions } = context;
+  const state = canActivate(sources.value, [], evidence, sessions) && hasActivePlace(fields.type, counts)
+    ? 'active' : 'candidate';
+  const places = isWeakPack(evidence) ? MAX_WEAK_CANDIDATES : MAX_CANDIDATES;
+  if (state === 'candidate' && counts.candidates >= places) return curationErr('CURATION_CANDIDATE_FULL');
   return ok({ id, fields: { ...fields }, sources: sources.value, state, pinned: false,
     createdAtMs: nowMs, activeSinceMs: state === 'active' ? nowMs : null });
 }
@@ -168,8 +279,9 @@ function supersede(
   const type = item.fields.type;
   if (counts.active[type] === 0) return curationErr('CURATION_SCHEMA');
   const remaining = { ...counts, active: { ...counts.active, [type]: counts.active[type] - 1 } };
-  const replacement = createItem(newItemId, fields, evidence, remaining, nowMs);
-  return replacement.ok ? ok({ item: original.value, replacement: replacement.value, evidence }) : replacement;
+  const replacement = createItem(newItemId, fields, evidence, remaining, context);
+  return replacement.ok
+    ? ok({ item: original.value, replacement: replacement.value, evidence, signalled: evidence }) : replacement;
 }
 
 function applyToItem(
@@ -186,31 +298,40 @@ function applyToItem(
   if ((kind === 'patch' || kind === 'reinforce') && item.state !== 'candidate' && item.state !== 'active') {
     return curationErr('CURATION_TRANSITION');
   }
-  if ((kind === 'reinforce' || (item.state === 'active' &&
-    (kind === 'patch' || kind === 'supersede' || kind === 'retire'))) && !hasMainUser(evidence)) {
+  const rewrite = kind === 'patch' || kind === 'supersede' || kind === 'retire';
+  if (kind === 'reinforce' && citedUsers(evidence).length === 0) return curationErr('CURATION_EVIDENCE');
+  if (rewrite && item.state === 'active' && !mayChangeActive(evidence, context.sessions)) {
+    return curationErr('CURATION_EVIDENCE');
+  }
+  // In a weak pack only the sessions with a strong prompt contradict.
+  const signalled = kind === 'contradicted' && isWeakPack(evidence) ? citedUsers(evidence).filter(isStrong) : evidence;
+  if (signalled.length === 0) return curationErr('CURATION_EVIDENCE');
+  if (context.mode === 'review' && rewrite && unseen(item, context)) return curationErr('CURATION_EVIDENCE');
+  if (context.mode === 'extract' && (rewrite || kind === 'contradicted') && isOlder(item, evidence, context)) {
     return curationErr('CURATION_EVIDENCE');
   }
   const sources = extendSources(item.sources, evidence);
   if (!sources.ok) return sources;
   const updated = { ...item, sources: sources.value };
+  const changed = (next: RuleItem): CurationResult<CuratorChange> => ok({ item: next, evidence, signalled });
   switch (delta.kind) {
     case 'supersede':
       return supersede(updated, delta.fields, evidence, context);
     case 'retire': {
       const retired = move(updated, 'retired', context.nowMs);
-      return retired.ok ? ok({ item: retired.value, evidence }) : retired;
+      return retired.ok ? changed(retired.value) : retired;
     }
     case 'patch':
-      return ok({ item: { ...updated, fields: { ...item.fields, ...delta.fields } }, evidence });
+      return changed({ ...updated, fields: { ...item.fields, ...delta.fields } });
     case 'reinforce': {
-      if (item.state === 'active' || !canActivate(sources.value, evidence) ||
-        !hasActivePlace(item.fields.type, context.counts)) return ok({ item: updated, evidence });
+      if (item.state === 'active' || !canActivate(sources.value, context.links, evidence, context.sessions) ||
+        !hasActivePlace(item.fields.type, context.counts)) return changed(updated);
       const activated = move(updated, 'active', context.nowMs);
-      return activated.ok ? ok({ item: activated.value, evidence }) : activated;
+      return activated.ok ? changed(activated.value) : activated;
     }
     case 'applied':
     case 'contradicted':
-      return ok({ item: updated, evidence });
+      return changed(updated);
     default: {
       const exhaustive: never = delta;
       return exhaustive;
@@ -226,9 +347,11 @@ export function applyCuratorDelta(
   if (!evidence.ok) return evidence;
   if (delta.kind === 'add') {
     if (item !== null || context.newItemId === undefined) return curationErr('CURATION_SCHEMA');
-    const created = createItem(context.newItemId, delta.fields, evidence.value, context.counts, context.nowMs);
-    return created.ok ? ok({ item: created.value, evidence: evidence.value }) : created;
+    const created = createItem(context.newItemId, delta.fields, evidence.value, context.counts, context);
+    return created.ok ? ok({ item: created.value, evidence: evidence.value, signalled: evidence.value }) : created;
   }
+  // A session that is not to be trusted can only add a note.
+  if (evidence.value.some(one => one.trust === 3)) return curationErr('CURATION_EVIDENCE');
   if (item === null || item.id !== delta.itemId) return curationErr('CURATION_SCHEMA');
   if (item.sources.length > MAX_SOURCE_SESSIONS) return curationErr('CURATION_LIMIT');
   return applyToItem(delta, item, evidence.value, context);
@@ -271,9 +394,10 @@ export function maintainItem(item: RuleItem, nowMs: number, signals: UseSignals)
   }
   if (item.pinned || (item.state !== 'active' && item.state !== 'deprecated')) return ok({ ...item });
   const liveSources = new Set(item.sources.filter(source => !source.gone).map(source => source.sessionId));
-  const contradictions = new Set(signals.contradictionSessions.filter(sessionId => liveSources.has(sessionId)));
+  const contradictions = countSources(
+    signals.contradictionSessions.filter(sessionId => liveSources.has(sessionId)), signals.sessions);
   const lastUse = Math.max(item.activeSinceMs ?? item.createdAtMs, signals.lastUsedAtMs ?? 0);
-  return contradictions.size >= 2 || nowMs - lastUse >= INACTIVE_TTL_MS
+  return contradictions >= 2 || nowMs - lastUse >= INACTIVE_TTL_MS
     ? move(item, 'retired', nowMs) : ok({ ...item });
 }
 

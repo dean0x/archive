@@ -24,6 +24,8 @@ export type CapturedEvent = string | {
   readonly kind?: EventKind;
   readonly agent?: ArchiveEvent['agent'];
   readonly tool?: string;
+  /** The time of the event. The default is the same for every event. */
+  readonly at?: string;
 };
 
 export interface RecordWriter {
@@ -33,6 +35,8 @@ export interface RecordWriter {
   capture(session: SessionId, events: readonly CapturedEvent[]): number;
   /** Write the side file of a captured session of another agent. A second call replaces it. */
   side(session: SessionId, facts?: SideFacts): void;
+  /** Remove the side file of a session, so that nothing says any more who made it. */
+  loseSide(session: SessionId): void;
   /** The start time of a session. Set it before the first capture. */
   startAt(session: SessionId, at: string): void;
   /**
@@ -49,8 +53,9 @@ export interface RecordWriter {
   remove(session: SessionId, reason: DeletionReason, deleteFiles?: boolean): number;
 }
 
+/** Sessions with the same `native_id` are copies of each other. By default each session has its own. */
 export type SideFacts = Partial<Pick<SideFile,
-  'agent' | 'way' | 'prompts' | 'imported' | 'undone' | 'estimated' | 'replaced' | 'notes'>>;
+  'agent' | 'way' | 'native_id' | 'prompts' | 'imported' | 'undone' | 'estimated' | 'replaced' | 'notes'>>;
 
 function idOf(version: '4' | '8', index: number): SessionId {
   const parsed = parseSessionId(`00000000-0000-${version}000-8000-${String(index).padStart(12, '0')}`);
@@ -62,17 +67,17 @@ export const sessionId = (index: number): SessionId => idOf('4', index);
 /** A session of another agent has an id of UUID version 8. */
 export const agentId = (index: number): SessionId => idOf('8', index);
 
-const sideOfFacts = (facts: SideFacts): SideFile => ({
-  v: 1, agent: 'codex', way: 'reader', native_id: 'native-1', product_version: null, reader: '1', tools: null,
+const sideOfFacts = (session: SessionId, facts: SideFacts): SideFile => ({
+  v: 1, agent: 'codex', way: 'reader', native_id: `native-${session}`, product_version: null, reader: '1', tools: null,
   copy_of: null, parent: null, imported: [], prompts: [], estimated: [], replaced: [], undone: [], unknown: [],
   dropped: { pictures: 0, encoded: 0, reasoning: 0, results_without_call: 0 }, notes: 'yes', ...facts,
 });
 
 function eventOf(session: SessionId, seq: number, captured: CapturedEvent) {
   const spec: Exclude<CapturedEvent, string> = typeof captured === 'string' ? { text: captured } : captured;
-  const { text, kind = 'user', agent = 'main', tool = null } = spec;
+  const { text, kind = 'user', agent = 'main', tool = null, at = STARTED_AT } = spec;
   return {
-    seq, ts: STARTED_AT, text, kind, agent, tool, tool_use_id: null,
+    seq, ts: at, text, kind, agent, tool, tool_use_id: null,
     head: null, truncated: false, redactions: 0, source_uid: `${session}:${seq - 1}`,
   };
 }
@@ -98,9 +103,10 @@ export function createRecordWriter(p: ProjectRef): RecordWriter {
     ...(starts.has(session) ? { started_at: starts.get(session)! } : {}),
     ...(ended.has(session) ? { status: 'ended', ended_at: DELETED_AT } : {}),
   });
+  const sidePath = (session: SessionId): string =>
+    join(p.root, unwrap(pathsForHeader(headerOf(session, captureSeqs.get(session) ?? 0) as never)).side);
   const side = (session: SessionId, facts: SideFacts = {}): void => {
-    const paths = unwrap(pathsForHeader(headerOf(session, captureSeqs.get(session) ?? 0) as never));
-    writeFileSync(join(p.root, paths.side), JSON.stringify(sideOfFacts(facts)), { mode: 0o600 });
+    writeFileSync(sidePath(session), JSON.stringify(sideOfFacts(session, facts)), { mode: 0o600 });
   };
   publish();
 
@@ -124,6 +130,7 @@ export function createRecordWriter(p: ProjectRef): RecordWriter {
       return published;
     },
     side,
+    loseSide: session => { rmSync(sidePath(session)); },
     startAt: (session, at) => { starts.set(session, at); },
     bare(sessions, facts) {
       for (const session of sessions) {

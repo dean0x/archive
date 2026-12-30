@@ -1,7 +1,7 @@
 import { within } from '@internal/contract';
 import type { ArchiveEvent, PromptEntry, ReplacedPair, SeqRange, SessionId } from '@internal/contract';
 import type { PackEntry } from './curator-io.js';
-import { isEligible } from './rules.js';
+import { isEligible, isEligibleUser } from './rules.js';
 
 // The one owner of what counts in a session and what a pack may hold of it. The scan counts with it, and the delivery
 // and the review turn the events of a session into pack entries with it.
@@ -73,10 +73,12 @@ function piecesAt(events: readonly ArchiveEvent[], at: number, last: number): re
 export function sessionEntries({ sessionId, origin, events, eventCount, complete }: SessionRows): readonly PackEntry[] {
   const facts = { sessionId, trust: origin.class, agent: origin.agent ?? 'unknown' };
   if (origin.prompts === null) {
-    return events.map(event => ({ ...facts, event, estimated: within(origin.estimated, event.seq) }));
+    return events.map(event => ({ ...facts, event, estimated: within(origin.estimated, event.seq),
+      ...(isEligibleUser(event) ? { mark: 'typed' as const } : {}) }));
   }
   const known = events.filter(event => event.seq <= eventCount);
   const spans = promptSpans(origin, eventCount);
+  const marks = new Map(origin.prompts.map(([first, , mark]) => [first, mark]));
   const dropped = droppedIn(origin);
   const entries: PackEntry[] = [];
   for (let at = 0; at < known.length; at += 1) {
@@ -87,7 +89,7 @@ export function sessionEntries({ sessionId, origin, events, eventCount, complete
       if (pieces.length === last - event.seq + 1) {
         const text = pieces.map(piece => piece.text).join('');
         const estimated = pieces.some(piece => within(origin.estimated, piece.seq));
-        entries.push({ ...facts, event: { ...event, kind: 'user', text }, estimated, toSeq: last });
+        entries.push({ ...facts, event: { ...event, kind: 'user', text }, estimated, mark: marks.get(event.seq)!, toSeq: last });
         at += pieces.length - 1;
         continue;
       }

@@ -8,14 +8,15 @@ import type { LinkFacts } from '../core/links.js';
 import { deriveSlug } from '../core/promote.js';
 import { MAX_REASONS, refusal } from '../core/refusal.js';
 import type { Refusal, Refusals } from '../core/refusal.js';
-import { REVIEW_OP_PREFIX, applyCuratorDelta, maintainItem } from '../core/rules.js';
-import type { BatchEvidence, BoundCitation, ItemCounts, RuleItem } from '../core/rules.js';
+import { REVIEW_OP_PREFIX, applyCuratorDelta, linksOf, maintainItem } from '../core/rules.js';
+import type { BatchEvidence, BoundCitation, ItemCounts, RuleItem, SourceGroup, SourceLink } from '../core/rules.js';
 import { crossedReviewThreshold } from '../core/schedule.js';
 import { generateItemId, linkFactsOf } from '../core/schema.js';
 import type { CuratorDelta, ItemFields, ItemId, ItemType } from '../core/schema.js';
 import type { ReadTx, WriteTx } from './db.js';
 import { loadItems } from './store.js';
 import type { ItemWrite, OpRecord, SignalWrite, StoredItem } from './store.js';
+import type { ReplyFacts } from './worker-facts.js';
 
 // Both plans read inside the writer transaction. A note that a rule refuses stays out with its linked notes, and the
 // other notes are planned again. Any other failure stops the whole step.
@@ -41,6 +42,8 @@ export interface DeltaPlanInput {
   readonly deltas: readonly CuratorDelta[];
   /** The evidence of the batch that was sent. */
   readonly batch: ReadonlyMap<string, BatchEvidence>;
+  /** What the archive says about the sources of the named notes and the cited sessions. */
+  readonly facts: ReplyFacts;
   readonly nowMs: number;
   /** Six lowercase letters or digits, the end of a new item id. */
   readonly suffix: () => string;
@@ -111,6 +114,8 @@ interface LeftOut {
 function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[], out: LeftOut): ShellResult<Pass> {
   const known = new Map<ItemId, RuleItem>(live.map(item => [item.id, item]));
   const before = countsOf(known.values());
+  // A later note of the set sees the source links that an earlier one added.
+  const links = new Map<ItemId, readonly SourceLink[]>(input.facts.links);
   const items: ItemWrite[] = [];
   const signals: SignalWrite[] = [];
   const ops: OpRecord[] = [];
@@ -134,7 +139,8 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       newItemId = made.value;
     }
     const change = applyCuratorDelta(delta, current, {
-      batch: input.batch, counts: countsOf(known.values()), nowMs: input.nowMs,
+      mode: input.mode, batch: input.batch, counts: countsOf(known.values()), nowMs: input.nowMs,
+      sessions: input.facts.sessions, links: current === null ? [] : links.get(current.id) ?? [],
       ...(newItemId === undefined ? {} : { newItemId }),
     });
     if (!change.ok) {
@@ -145,10 +151,11 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
     for (const item of [change.value.item, change.value.replacement]) {
       if (item === undefined) continue;
       known.set(item.id, item);
+      links.set(item.id, [...(links.get(item.id) ?? []), ...linksOf(change.value.evidence)]);
       items.push({ kind: 'put', item, evidence });
     }
     ops.push(opOf(input.mode, delta, change.value.item.id, current, change.value.item));
-    signals.push(...signalsOf(delta, change.value.item.id, change.value.evidence));
+    signals.push(...signalsOf(delta, change.value.item.id, change.value.signalled));
   }
   return ok({ kind: 'planned', items, signals, ops, reviewCrossed: crossedReviewThreshold(before, countsOf(known.values())) });
 }
@@ -197,14 +204,20 @@ export interface MaintenancePlan {
   readonly ops: readonly OpRecord[];
 }
 
-/** The weekly maintenance: a candidate that is 60 days old and an item with no use for 90 days or two contradictions retire. */
-export function planMaintenance(tx: ReadTx, nowMs: number): ShellResult<MaintenancePlan> {
+/**
+ * The weekly maintenance: a candidate that is 60 days old and an item with no use for 90 days or two contradictions
+ * retire. `sessions` says which contradiction sessions count, and which of them are copies.
+ */
+export function planMaintenance(
+  tx: ReadTx, nowMs: number, sessions: ReadonlyMap<SessionId, SourceGroup>,
+): ShellResult<MaintenancePlan> {
   const loaded = loadItems(tx, 'i.state IN (?, ?, ?)', MAINTAINED);
   if (!loaded.ok) return loaded;
   const items: ItemWrite[] = [];
   const ops: OpRecord[] = [];
   for (const item of loaded.value) {
-    const next = maintainItem(item, nowMs, { lastUsedAtMs: item.lastUsedAtMs, contradictionSessions: item.contradictionSessions });
+    const { lastUsedAtMs, contradictionSessions } = item;
+    const next = maintainItem(item, nowMs, { lastUsedAtMs, contradictionSessions, sessions });
     if (!next.ok) return next;
     if (next.value.state === item.state) continue;
     items.push({ kind: 'put', item: next.value });

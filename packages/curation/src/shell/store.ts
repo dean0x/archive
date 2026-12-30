@@ -1274,6 +1274,39 @@ export function readReviewSources(
   });
 }
 
+export interface StoredLink {
+  readonly sessionId: SessionId;
+  readonly seq: number;
+  /** 1 for the newest row of its session, 2 for the one before it, and so on. */
+  readonly rank: number;
+}
+
+/** The most source links of one item that a commit looks at. */
+const MAX_JUDGED_LINKS = 200;
+
+/** The live source links of each named item, the newest row of each session first. At most `MAX_SNAPSHOT_ITEMS` items. */
+export function readSourceLinks(
+  store: Store, itemIds: readonly ItemId[], deadline: StoreDeadline,
+): ShellResult<ReadonlyMap<ItemId, readonly StoredLink[]>> {
+  if (itemIds.length > MAX_SNAPSHOT_ITEMS) return curationErr('CURATION_LIMIT');
+  return withTx(store, { mode: 'read', deadline }, tx => {
+    const byItem = new Map<ItemId, readonly StoredLink[]>();
+    for (const id of itemIds) {
+      const links: StoredLink[] = [];
+      for (const row of tx.all(`SELECT session_id, seq, row_number() OVER (PARTITION BY session_id ORDER BY seq DESC) AS newer
+        FROM item_sources WHERE item_id = ? AND gone = 0 ORDER BY newer, session_id LIMIT ?`, id, MAX_JUDGED_LINKS)) {
+        const sessionId = sessionOf(row.session_id);
+        const seq = int(row, 'seq');
+        const rank = int(row, 'newer');
+        if (sessionId === undefined || seq === undefined || rank === undefined) return damaged();
+        links.push(Object.freeze({ sessionId, seq, rank }));
+      }
+      byItem.set(id, links);
+    }
+    return ok(byItem);
+  });
+}
+
 /** Set the review time, the due flag or both through the planner. A field that is left out keeps its value. */
 export function setReviewState(store: Store, update: ReviewUpdate, deadline: StoreDeadline): ShellResult<CommitReceipt> {
   const budget: BudgetPatch = {

@@ -54,6 +54,14 @@ describe('a session of another agent', () => {
     }
   });
 
+  it('gives the mark of each prompt, typed for a user event of Claude Code, and none for another row', () => {
+    const rows = [row(1, 'system'), row(2, 'assistant')];
+    const mine = [row(1, 'user'), row(2, 'assistant'), row(3, 'user', 'Helper.', 'sub:helper' as ArchiveEvent['agent'])];
+
+    expect(entries(codex({ prompts: [[1, 1, 'first']] }), rows).map(entry => entry.mark)).toEqual(['first', undefined]);
+    expect(entries(CLAUDE, mine).map(entry => entry.mark)).toEqual(['typed', undefined, undefined]);
+  });
+
   it('gives the class and the name of the origin with each entry', () => {
     expect(entries(codex({ class: 3, agent: 'crush' }), [row(1, 'system')])[0]).toMatchObject({ trust: 3, agent: 'crush' });
   });

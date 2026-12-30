@@ -4,6 +4,7 @@ import { readConsent, recheckProject, standaloneWorkerProject } from '@internal/
 import { NAMES, err, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
+import type { SourceGroup } from '../core/rules.js';
 import type { ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
 import { estimateCallTokens, weakPackFits } from '../core/daily-budget.js';
 import { curationErr, refusalsIn } from '../core/errors.js';
@@ -15,7 +16,6 @@ import {
   modelGate, recordFailure, reviewDue,
 } from '../core/schedule.js';
 import type { FailureKind, FailureState, SessionCursor } from '../core/schedule.js';
-import { promptSpans, sessionEntries } from '../core/session-entries.js';
 import type { CallCode } from './call-history.js';
 import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, readDayUse, releaseClaim } from './claims.js';
 import type { ClaimHandle } from './claims.js';
@@ -35,11 +35,15 @@ import { DEFAULT_BUSY_MS, drainDeletions, failClosedChildren } from './purge.js'
 import type { PurgeDeps } from './purge.js';
 import { realTimers, runCurator } from './spawn.js';
 import type { CuratorRequest, CuratorRun, Timers } from './spawn.js';
-import { commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, syncFeedbackConsent } from './store.js';
+import {
+  commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, readSourceLinks, syncFeedbackConsent,
+} from './store.js';
 import type {
   BudgetPatch, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, SessionMove, StoreSnapshot, StoredItem, WriteGuard,
 } from './store.js';
 import { planDeltas, planMaintenance } from './worker-commit.js';
+import { maintenanceSources, readMaintenanceGroups, readReplyFacts, storedEntry } from './worker-facts.js';
+import type { ReplyFacts } from './worker-facts.js';
 import { deliverFeedback } from './worker-feedback.js';
 import { DEFAULT_SCAN_LIMITS, DELIVERY_CURSOR, deliverArchive, hasClassOne, scanArchive } from './worker-scan.js';
 import type { ScanLimits, ScanOutcome, TrackedSession } from './worker-scan.js';
@@ -58,8 +62,9 @@ export const MAX_PURGE_POLLS = Math.ceil(WATCHDOG_MS / PURGE_POLL_MS) + 1;
 
 /** The archive calls of a worker run. */
 export type WorkerArchive = Pick<ArchivePort,
-  | 'appendFeedback' | 'checkActiveProject' | 'checkClaudeDir' | 'guardPath' | 'listDeletions' | 'listRecentSessions'
-  | 'listSessions' | 'readAnchorSibling' | 'readEvents' | 'resolveCitation' | 'scanSecrets' | 'sessionOrigins'>;
+  | 'appendFeedback' | 'checkActiveProject' | 'checkClaudeDir' | 'copyGroups' | 'guardPath' | 'listDeletions'
+  | 'listRecentSessions' | 'listSessions' | 'readAnchorSibling' | 'readEvents' | 'resolveCitation' | 'scanSecrets'
+  | 'sessionOrigins'>;
 
 export interface WorkerDeps {
   readonly archive: WorkerArchive;
@@ -135,6 +140,10 @@ const idle = (reason: string): WorkerOutcome => outcome('idle', reason);
 // ---- the end of a run: watchdog and stop request ----
 
 const ENDED = Symbol('ended');
+
+/** The outcome of a run that ended while it waited. */
+const endedOutcome = (reason: 'watchdog' | 'stop' | undefined): WorkerOutcome =>
+  (reason === 'watchdog' ? outcome('watchdog', 'watchdog') : outcome('stale', 'stopped'));
 
 interface Control {
   readonly reason: () => 'watchdog' | 'stop' | undefined;
@@ -418,7 +427,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
       logCode(run, confirmed.error.code);
       return outcome('watchdog', 'child-not-stopped');
     }
-    return ended === 'watchdog' ? outcome('watchdog', 'watchdog') : outcome('stale', 'stopped');
+    return endedOutcome(ended);
   }
   if (!reply.ok) {
     const { code } = reply.error;
@@ -430,14 +439,35 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   return commitReply(held, snapshot, job, reply.value);
 }
 
-function commitReply(held: Held, snapshot: StoreSnapshot, job: Job, deltas: readonly CuratorDelta[]): WorkerOutcome {
+/** The facts that the rules need for a reply. A signal of use needs none, so it takes no read. */
+async function factsForReply(run: Run, job: Job, deltas: readonly CuratorDelta[]): Promise<ShellResult<ReplyFacts>> {
+  const judged = deltas.filter(delta => delta.kind !== 'applied');
+  if (judged.length === 0) return ok({ sessions: new Map(), links: new Map() });
+  const named = [...new Set(judged.flatMap(delta => (delta.kind === 'add' ? [] : [delta.itemId])))];
+  const stored = readSourceLinks(run.store, named, run.deadline());
+  if (!stored.ok) return stored;
+  const cited = judged.flatMap(delta => delta.citations
+    .filter(({ sessionId, seq }) => job.batch.batch.has(`${sessionId}#${seq}`)).map(({ sessionId }) => sessionId));
+  return readReplyFacts(run.p, run.deps.archive, stored.value, cited);
+}
+
+async function commitReply(
+  held: Held, snapshot: StoreSnapshot, job: Job, deltas: readonly CuratorDelta[],
+): Promise<WorkerOutcome> {
   const { run } = held;
+  // The archive is read before the write transaction. The revision guard keeps the sources as they are read.
+  const facts = await run.control.until(factsForReply(run, job, deltas));
+  const ended = run.control.reason();
+  if (facts === undefined || ended !== undefined) return endedOutcome(ended);
+  if (!facts.ok) return recordRunFailure(held, snapshot, facts.error.code, job);
   const nowMs = run.deps.now();
   const guard = guardOf(held, { noPendingPurge: true, storeRevision: job.revision });
   const review = job.mode === 'review';
   let refusals: Refusals = { leftOut: 0, reasons: [] };
   const committed = commitBuiltPlan(run.store, { deadline: run.deadline(), guard }, tx => {
-    const planned = planDeltas(tx, { mode: job.mode, deltas, batch: job.batch.batch, nowMs, suffix: run.deps.itemSuffix });
+    const planned = planDeltas(tx, {
+      mode: job.mode, deltas, batch: job.batch.batch, facts: facts.value, nowMs, suffix: run.deps.itemSuffix,
+    });
     if (!planned.ok) return planned;
     const { items, signals, ops, reviewCrossed } = planned.value;
     refusals = planned.value.refusals;
@@ -552,17 +582,9 @@ function sourceEntries(run: Run, sources: readonly Source[]): ShellResult<readon
   for (const { sessionId, event } of sources) {
     const origin = origins.value.get(sessionId);
     if (origin === undefined) continue;
-    const events = [event];
-    const last = promptSpans(origin, Number.MAX_SAFE_INTEGER).get(event.seq);
-    if (last !== undefined && last > event.seq) {
-      const rest = run.deps.archive.readEvents(run.p, sessionId, {
-        afterSeq: event.seq, limit: last - event.seq, kinds: ['user', 'system'],
-      });
-      if (!rest.ok) return rest;
-      events.push(...rest.value.events);
-    }
-    const [entry] = sessionEntries({ sessionId, origin, events, eventCount: Number.MAX_SAFE_INTEGER, complete: true });
-    if (entry !== undefined && entry.excluded !== true) entries.push(entry);
+    const entry = storedEntry(run.p, run.deps.archive, origin, sessionId, event);
+    if (!entry.ok) return entry;
+    if (entry.value !== undefined) entries.push(entry.value);
   }
   return ok(entries.toSorted((a, b) => a.trust - b.trust));
 }
@@ -627,11 +649,11 @@ async function reviewRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOut
 // ---- the claimed part of a run ----
 
 /** The weekly maintenance in its own commit. A change of items refreshes the index file. */
-function runMaintenance(held: Held, nowMs: number): ShellResult<void> {
+function runMaintenance(held: Held, nowMs: number, sessions: ReadonlyMap<SessionId, SourceGroup>): ShellResult<void> {
   const { run } = held;
   let changed = false;
   const committed = commitBuiltPlan(run.store, { deadline: run.deadline(), guard: guardOf(held) }, tx => {
-    const planned = planMaintenance(tx, nowMs);
+    const planned = planMaintenance(tx, nowMs, sessions);
     if (!planned.ok) return planned;
     const items: readonly ItemWrite[] = planned.value.items;
     changed = items.length > 0;
@@ -653,7 +675,18 @@ async function modelStep(held: Held, snapshot: StoreSnapshot, nowMs: number): Pr
   if (!review.ok) return recordRunFailure(held, snapshot, review.error.code, undefined);
   let current = snapshot;
   if (maintenance.value) {
-    const done = runMaintenance(held, nowMs);
+    const { run } = held;
+    const sources = maintenanceSources(snapshot.items);
+    // Only a read of copy groups makes the run wait here. They are read before the transaction.
+    let sessions: ShellResult<ReadonlyMap<SessionId, SourceGroup>> = ok(sources.sessions);
+    if (sources.asked.length > 0) {
+      const read = await run.control.until(readMaintenanceGroups(run.p, run.deps.archive, sources));
+      const ended = run.control.reason();
+      if (read === undefined || ended !== undefined) return endedOutcome(ended);
+      sessions = read;
+    }
+    if (!sessions.ok) return recordRunFailure(held, snapshot, sessions.error.code, undefined);
+    const done = runMaintenance(held, nowMs, sessions.value);
     if (!done.ok) return recordRunFailure(held, snapshot, done.error.code, undefined);
     const reread = readSnapshot(held.run.store, { deadline: held.run.deadline() });
     if (!reread.ok) return recordRunFailure(held, snapshot, reread.error.code, undefined);

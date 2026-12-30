@@ -159,8 +159,9 @@ export function contradicted(itemId: ItemId, citations: readonly Citation[]): Cu
 // ---- the archive port with counters ----
 
 const PORT_KEYS = [
-  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'guardPath', 'listDeletions', 'listRecentSessions',
-  'listSessions', 'readAnchorSibling', 'readEvents', 'resolveCitation', 'scanSecrets', 'sessionOrigins',
+  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'copyGroups', 'guardPath', 'listDeletions',
+  'listRecentSessions', 'listSessions', 'readAnchorSibling', 'readEvents', 'resolveCitation', 'scanSecrets',
+  'sessionOrigins',
 ] as const satisfies readonly (keyof WorkerArchive)[];
 
 export interface Tap {

@@ -1,12 +1,12 @@
 import { ok } from '@internal/contract';
-import type { ArchiveEvent, SessionId } from '@internal/contract';
+import type { ArchiveEvent, PromptMark, SessionId } from '@internal/contract';
 import { curationErr, refused } from './errors.js';
 import type { CurationErrorCode, CurationResult } from './errors.js';
 import { linkedTo } from './links.js';
 import { MAX_REASONS, refusal } from './refusal.js';
 import type { Refusal, Refusals } from './refusal.js';
 import { bindEvidence, isEligible, isEligibleUser } from './rules.js';
-import type { BatchEvidence, ItemState } from './rules.js';
+import type { BatchEvidence, EventFacts, ItemState } from './rules.js';
 import { MAX_DELTAS, linkFactsOf, parseDelta, readReplyNotes } from './schema.js';
 import type { CuratorDelta, ItemId, ItemType } from './schema.js';
 import { REVIEW_SOURCES_PER_ITEM } from './schedule.js';
@@ -110,6 +110,8 @@ export interface PackEntry {
   readonly agent: string;
   /** True when the time of the event is not exact. */
   readonly estimated: boolean;
+  /** The mark of a message of the person. Absent: the event is no such message. */
+  readonly mark?: PromptMark;
   /** The last seq that the entry covers, when it covers more than its event. */
   readonly toSeq?: number;
   /** True for a row that is never sent. It still moves the position. */
@@ -200,6 +202,12 @@ function minuteOf(ts: string): string | null {
   return Number.isNaN(time) ? null : `${new Date(time).toISOString().slice(0, 16)}Z`;
 }
 
+/** What the rules may know of an event, from its entry. */
+export function factsOf({ trust, mark, estimated, event }: PackEntry): EventFacts {
+  const time = estimated ? Number.NaN : Date.parse(event.ts);
+  return { trust, mark: mark ?? null, atMs: Number.isNaN(time) ? null : time };
+}
+
 /**
  * Pack the eligible events after the notes into the input of one model run. Only main-agent user, assistant and
  * summary events are sent, and all of one trust class: the pack ends before the first event of another class than
@@ -256,7 +264,7 @@ export function packBatch(request: PackRequest): CurationResult<PackedBatch> {
       size = next;
       trustOfPack = trust;
       citations.push({ sessionId, seq: event.seq, kind: event.kind });
-      batch.set(cite, { kind: event.kind, agent: 'main' });
+      batch.set(cite, { kind: event.kind, agent: 'main', ...factsOf(entry) });
       packedUser = isEligibleUser(event);
       if (packedUser) userEvents += 1;
     }
