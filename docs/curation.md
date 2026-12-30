@@ -27,7 +27,7 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 4. A note becomes active when it has evidence from two different sessions, and the change that activates it cites a message that you typed. Until then, it waits as a candidate.
 5. A later session starts with the active notes.
 
-A call can also hold messages and answers of other agents that are stored with `archive add`. To stop this for one agent, put its name in the `off` list of `.archive/archive/agents.json`.
+A call can also hold messages and answers of other agents that are stored with `archive add`. To stop this for one agent, see [Leave out an agent](#leave-out-an-agent).
 
 An older message does not change or contradict a note that a newer message of yours supports.
 
@@ -123,6 +123,16 @@ Run `archive curation <sub>` in the project folder. `<sub>` is one of these subc
 - `doctor` reports the state of the curation install in fixed fields.
 
 Each command prints its result and sets the exit code. A failed command prints one error code and one fixed message. It never prints the text of an argument.
+
+## Leave out an agent
+
+The file `archive/agents.json` in the store can name agents whose sessions give no notes. In a Git project the store is `.git/archive-store/`. `init` can make this file. If it is there, add the name to `off` and keep the rest. If not, make it with this content and file mode 600:
+
+```json
+{"v":1,"agents":{},"off":["my-agent"]}
+```
+
+Use the name that you gave to `archive add`. The curator then sends no text of the stored sessions of this agent, and `archive add` refuses new ones. Notes that exist stay. If the file is damaged, no session of another agent gives notes. While an agent is on the list, the curator can pass its sessions for good.
 
 ## Devflow
 
