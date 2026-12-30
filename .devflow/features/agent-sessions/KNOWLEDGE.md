@@ -166,7 +166,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 
 ## Entries in other agents and their server
 - **Entries** (`install/agent-entries.ts`): `setUpEntries` adds, `leaveMachine` removes what is still exactly ours, `entryNotes` and `offNotes` give the lines of `doctor`. A worker with the right reason calls it, never a tool call. A worker lists a project only if its install record is there.
-- **`off` means off**: no entry from this project, no stored sessions, and the server gives nothing.
+- **`off` means off**: no entry from this project, no stored sessions, no lessons from sessions that are stored already, and the server gives nothing. `mayUse` in `agents/decision-read.ts` is the one owner of this rule: a damaged file and a managed project count as `off`.
 - **Server** (`mcp --agent <key>`, `mcp/agent.ts`): the project comes only from the process folder. In each case that it may not serve it is quiet: handshake, no tools, no text, exit 0. Each call checks again.
 - **Roots** (`mcp/roots.ts`): tool messages wait at most 5 seconds. No root of this project makes the server quiet for good, also in a late answer. No answer or an error serves.
 - **Wake** (`mcp/work.ts`): at the start, at a tool call, at a change of the sources each 180 seconds, and at the end. The full scan runs at most one time in 60 seconds, so the last turn of a run can reach the store that much later.
@@ -179,6 +179,10 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - A test payload for a present hook takes its path from `tests/helpers/claude-payload.ts`.
 - **Start hook** (`hook SessionStart --agent <key>`, `agents/start-hook.ts`, `runAgentHook`): the project comes only from the process folder. It gives the lessons, raises the wake flag and starts a worker with the reason `server`. An agent with `start-hook` also needs a row in `START_FORMS`, else it gets no text.
 - **May a project be served** (`agents/served.ts`): one owner for the server and the start hook. It must have its install record, and each caller asks again before its text goes out. The caller gives the project check: the server the full one, the hook the fast one.
+
+## Origin of a session and the folders of a project
+- **Origin** (`agents/origin.ts` `originReader`): one reader for each call. It gives the class, the marks and `notes` of a session, and reads `agents.json` at most one time, at the first session of another agent. An agent that `mayUse` refuses gives `notes: 'skip'`. The curator asks again just before it takes a call.
+- **`projectFolders`** (`public-guards.ts`): the root and each linked worktree. It can start Git, so do not call it in a hook. The curator takes no program from these folders (`curation/src/shell/executable.ts`): it compares device and inode, not the text of a path, and with no answer of Git it starts no program. `askingFoldersOnce` keeps the answer for one process.
 
 ## Recall of other agents
 - **Rows** (`recall/agent-rows.ts`, `store/side-file.ts`): the last field of a header names the agent. `undone` and `replaced` come from the side file, and a search leaves a replaced row out. A lost side file shows `unknown`. Lines of Claude Code do not change.
@@ -206,6 +210,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - `packages/archive/src/install/machine-file.ts`, `install/text-insert.ts` - the list of projects and the inserts
 - `packages/archive/src/install/agent-entries.ts`, `mcp/agent.ts`, `mcp/roots.ts`, `mcp/work.ts`, `packages/cli/src/commands/mcp.ts` - the entries and the server for other agents
 - `packages/cli/src/hook.ts`, `packages/archive/src/hook-source.ts`, `hook-misses.ts`, `agents/start-hook.ts`, `agents/served.ts` - which agent a hook serves
+- `packages/archive/src/agents/origin.ts`, `agents/decision-read.ts`, `public-guards.ts` - origin, `mayUse`, `projectFolders`
 - `packages/archive/src/agents/tools.ts`, `redact/secret-files.ts`, `redact/late-output.ts` - tool tables and the rule
 - `packages/archive/src/store/agent-file.ts`, `store/writer.ts`, `store/held.ts` - side file, write order, held list
 - `packages/contract/src/types.ts`, `parse.ts`, `names.ts` - frozen forms
