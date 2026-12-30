@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import {
   chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -105,6 +106,27 @@ describe('the arguments of init', () => {
     vi.stubEnv('PATH', '/usr/bin:/bin');
 
     expect(await unchanged(() => init(['--curator', 'claude-code']))).toEqual({ exitCode: 1, stdout: [], stderr: [MISSING] });
+  });
+});
+
+describe('init with no program of an agent on this machine', () => {
+  const lessons = 'Lessons will use Claude Code (Anthropic) when it is signed in.';
+  const run = (...command: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', bin, ...command], {
+    cwd: root, env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8', input: '',
+  });
+
+  it('succeeds and says so, status says that the lessons wait, and doctor finds nothing to fix', () => {
+    const set = run('init');
+    expect([set.status, set.stdout.includes(lessons)]).toEqual([0, true]);
+
+    expect(run('curation', 'status').stdout).toContain('curator: none yet. Lessons wait for Claude Code (Anthropic) to be signed in.');
+
+    const report = run('doctor');
+    expect(report.status).toBe(0);
+    expect(report.stdout.includes('"state": "open"')).toBe(true);
+    // The archive block shows the setup of curation once the setup of the archive is good.
+    expect(/archive: \{\n\s+"setup": "ok"/u.test(report.stdout)).toBe(true);
+    expect(report.stdout.trimEnd().endsWith(lessons)).toBe(true);
   });
 });
 

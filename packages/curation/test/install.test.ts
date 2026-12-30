@@ -1225,6 +1225,7 @@ describe('doctor', () => {
       strayRecursionGuard: false,
       executable: { check: 'ok', version: '2.1.300', versionCheck: 'ok' },
       answerForm: 'text',
+      runner: { state: 'fixed', agent: 'claude-code', title: 'Claude Code', company: 'Anthropic', provider: null, waitCode: null },
       devflowSwitch: { state: 'no-devflow', refusal: null, manual: null, undoRows: 0 },
       promotions: { check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS },
     });
@@ -1239,6 +1240,8 @@ describe('doctor', () => {
     expect(JSON.parse(JSON.stringify(found))).toEqual(found);
     const allowed = new Set<string>([
       ...ERROR_CODES, 'CURATION_VERSION', 'ok', 'present', 'open', 'absent', 'refused', 'skipped', 'unavailable', MANUAL_DISABLE,
+      // The fixed names of the program that writes the lessons, from the table of the runners.
+      'Claude Code', 'Anthropic',
     ]);
     for (const text of stringsOf(found)) {
       expect(allowed.has(text) || /^[a-z-]{1,16}$/u.test(text) || /^[0-9.]{1,16}$/u.test(text), text).toBe(true);

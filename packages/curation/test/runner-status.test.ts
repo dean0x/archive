@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -279,13 +279,41 @@ describe('the program of the runner in doctor', () => {
     expect(programs.starts()).toEqual([]);
   });
 
-  it('reports the part as before when no runner is set', async () => {
+  it('is ok while the choice of a stand-alone project is open, with the executable part as before', async () => {
     const programs = standIns();
     const env = installed(programs);
 
     expect(await doctorOf(env, programs)).toMatchObject({
-      setup: 'NOT_FOUND', executable: { check: 'NOT_FOUND', version: null, versionCheck: 'skipped' }, answerForm: null,
+      setup: 'ok', executable: { check: 'NOT_FOUND', version: null, versionCheck: 'skipped' }, answerForm: null,
+      runner: { state: 'open', runners: [{ agent: 'claude-code' }, { agent: 'codex' }] },
     });
+  });
+
+  it('is as before for an open choice in a managed project, and with no runner at all', async () => {
+    const programs = standIns();
+    const env = installed(programs);
+
+    expect(await doctorOf(managedEnv(env), programs)).toMatchObject({ setup: 'NOT_FOUND', runner: { state: 'open', managed: true } });
+
+    unwrap(archive.removeAnchorSibling(env.project, RUNNER_RECORD_NAME));
+    expect(await doctorOf(env, programs)).toMatchObject({ setup: 'NOT_FOUND', runner: { state: 'none' } });
+  });
+
+  it('keeps the check of the store first while the choice is open', async () => {
+    const programs = standIns();
+    const env = installed(programs);
+    rmSync(join(env.curationDir, 'curation.db'));
+
+    expect(await doctorOf(env, programs)).toMatchObject({ setup: 'CURATION_STORE_MISSING' });
+  });
+
+  it('gives the fixed runner with the kept reason of its last try', async () => {
+    const programs = standIns('codex');
+    const env = installed(programs, { agent: 'codex' });
+    waitRow(env, 'CURATION_SIGNED_OUT');
+
+    expect(await doctorOf(env, programs)).toMatchObject(
+      { runner: { state: 'fixed', agent: 'codex', waitCode: 'CURATION_SIGNED_OUT' } });
   });
 
   it('gives the code of a damaged second record', async () => {

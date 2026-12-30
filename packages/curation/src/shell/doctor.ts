@@ -6,6 +6,7 @@ import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { INSTALL_RECORD_NAME, versionAtLeast } from '../core/install.js';
 import type { AnswerForm } from '../core/install.js';
+import type { CuratorStatus } from '../core/report.js';
 import { runnerOf } from '../core/runners.js';
 import type { Runner } from '../core/runners.js';
 import { readCuratorCalls } from './errlog.js';
@@ -25,10 +26,10 @@ import { diagnosePromotions } from './promote.js';
 import { withStore } from './purge.js';
 import { strayEntries } from './purge-files.js';
 import { damaged, int } from './rows.js';
-import { readRunnerState } from './runner-choice.js';
+import { curatorStatus, readRunnerState } from './runner-choice.js';
 import { createVersionRunner } from './spawn.js';
 import type { VersionRunner } from './spawn.js';
-import { readIdentity } from './store.js';
+import { readIdentity, readRunnerWait } from './store.js';
 
 /** The result of one check: `ok`, or the contract code of the failure. */
 export type Check = 'ok' | ErrorCode;
@@ -47,8 +48,8 @@ export interface DoctorDeps extends SwitchEnv {
 export type SwitchState = 'no-devflow' | 'decided' | 'ready' | 'refused' | 'unavailable';
 
 /**
- * What doctor reports. Every field is a number, a flag, a fixed word, a contract error code or a version number, and
- * `lastAnswer` is made of fixed plain words only. `answerForm` says how this `claude` version gives its answer:
+ * What doctor reports. Every field is a number, a flag, a fixed word, a contract error code or a version number,
+ * `runner` also names its program, and `lastAnswer` is made of fixed plain words only. `answerForm` says how this `claude` version gives its answer:
  * `structured` in a fixed JSON form, `text` as model text, or null when the version is not known. The report holds no
  * path of the machine, no item text, no answer text and no error message, so the cli can print it as JSON.
  * `dailyUsageFault` is fixed words that name the file in the store that gives no usage.
@@ -71,6 +72,8 @@ export interface DoctorReport extends CallSummary {
   readonly strayRecursionGuard: boolean;
   readonly executable: { readonly check: Check; readonly version: string | null; readonly versionCheck: Check | 'skipped' };
   readonly answerForm: AnswerForm | null;
+  /** The state of the runner, as `status` shows it. */
+  readonly runner: CuratorStatus;
   readonly devflowSwitch: {
     readonly state: SwitchState;
     readonly refusal: Refusal | null;
@@ -100,6 +103,8 @@ interface StoreFacts {
   readonly purgeDebt: boolean;
   readonly parkedBatches: number;
   readonly undoRows: number;
+  /** The kept reason of the last try of the runner. */
+  readonly runnerWait: string | null;
   readonly promotions: DoctorReport['promotions'];
   readonly dailyUsage: DailyUsage | null;
   readonly dailyUsageFault: string | null;
@@ -122,7 +127,7 @@ function readFacts(store: Store, p: ProjectRef, deps: DoctorDeps, deadline: Stor
     const { enabled, generation, revision, purgeDebt } = identity.value;
     const usage = readDailyUsage(store, tx, deps.now());
     return ok({ identity: { enabled, generation, revision }, forgetRows, purgeDebt, parkedBatches, undoRows,
-      dailyUsage: usage.ok ? usage.value : null, dailyUsageFault: usage.ok ? null : dailyUsageFault(store) });
+      runnerWait: readRunnerWait(tx), dailyUsage: usage.ok ? usage.value : null, dailyUsageFault: usage.ok ? null : dailyUsageFault(store) });
   });
   if (!counted.ok) return counted;
   // A promotion check that fails does not hide the rest of the report.
@@ -180,14 +185,17 @@ function executableOf(p: ProjectRef, deps: DoctorDeps): RunnerProgram {
 }
 
 function setupOf(
-  store: ShellResult<StoreFacts>, { executable, row }: RunnerProgram, ledgerReadable: () => boolean,
+  store: ShellResult<StoreFacts>, { executable, row }: RunnerProgram, runner: CuratorStatus, ledgerReadable: () => boolean,
 ): DoctorReport['setup'] {
   if (!store.ok) return store.error.code === 'NOT_FOUND' ? 'CURATION_STORE_MISSING' : checkOf(store);
+  const ledger = (): DoctorReport['setup'] => (ledgerReadable() ? 'ok' : 'CURATION_LEDGER_UNREADABLE');
+  // A stand-alone project whose choice is open has no program to check yet: the worker chooses one later.
+  if (runner.state === 'open' && runner.managed !== true) return ledger();
   if (executable.check !== 'ok') return executable.check;
   if (executable.versionCheck !== 'ok' && executable.versionCheck !== 'skipped') return executable.versionCheck;
   const { version } = executable;
   if (row === undefined || version === null || !versionAtLeast(version, row.minVersion)) return 'CURATION_VERSION';
-  return ledgerReadable() ? 'ok' : 'CURATION_LEDGER_UNREADABLE';
+  return ledger();
 }
 
 /**
@@ -215,8 +223,10 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
   const env = deps.env();
   const startDir = env[NAMES.claudeProjectDirEnv] ?? deps.cwd?.() ?? p.root;
   const ledgerReadable = () => readLegacyLedger(p, startDir, { git: deps.git, timeoutMs: GIT_TIMEOUT_MS }).ok;
+  const runner = curatorStatus(p, deps.archive, facts?.runnerWait ?? null, deps.runners);
   return ok(Object.freeze({
-    setup: noAnchor ? 'ok' : setupOf(opened, program, ledgerReadable),
+    setup: noAnchor ? 'ok' : setupOf(opened, program, runner, ledgerReadable),
+    runner,
     callLogCheck: checkOf(calls),
     dailyUsage: facts?.dailyUsage ?? null,
     dailyUsageFault: facts?.dailyUsageFault ?? null,

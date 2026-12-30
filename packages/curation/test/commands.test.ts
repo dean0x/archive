@@ -1146,9 +1146,10 @@ describe('the index file after a command', () => {
 describe('the package exports', () => {
   it('exports the light entry, the lifecycle slots and the command doors', () => {
     expect(Object.keys(index).sort()).toEqual([
-      'createHandlers', 'doctor', 'forget', 'install', 'loadCuration', 'openRunnerNote', 'parseCuratorModel', 'purge',
-      'runCurationCommand', 'runCurationWorker', 'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob',
-      'uninstall',
+      // `init` takes a curator by name, and names the program that writes the lessons.
+      'RUNNER_AGENTS', 'chooseCurator', 'createHandlers', 'curatorNames', 'doctor', 'findCurator', 'forget', 'install',
+      'loadCuration', 'openRunnerNote', 'parseCuratorModel', 'purge', 'runCurationCommand', 'runCurationWorker',
+      'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall', 'writerNote',
     ]);
   });
 
