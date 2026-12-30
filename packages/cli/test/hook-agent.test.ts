@@ -1,6 +1,6 @@
 // `hook SessionStart --agent <key>`: the start hook in another agent. The runs with a child use a copy of the built bin
 // with one agent active: run `npm run build` first. No real agent program starts.
-import { mkdirSync, realpathSync, symlinkSync, writeFileSync, mkdtempSync, existsSync, readdirSync } from 'node:fs';
+import { cpSync, mkdirSync, realpathSync, symlinkSync, writeFileSync, mkdtempSync, existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -178,8 +178,8 @@ it('does nothing for a project that was uninstalled and whose row is still on th
 
 it('does nothing for a copy of a listed project at another path', async () => {
   const served = noted();
-  const copy = emptyRoot(true);
-  mkdirSync(join(copy, NAMES.dataDir), { mode: 0o700 });
+  const copy = `${served.root}-copy`;
+  cpSync(served.root, copy, { recursive: true });
   await expectNothing(served, { cwd: () => copy });
 });
 

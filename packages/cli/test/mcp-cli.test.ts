@@ -1,10 +1,12 @@
-import { cpSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { ERROR_MESSAGES, NAMES } from '@internal/contract';
 import type { ErrorCode, ProjectRef } from '@internal/contract';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { TOOLS } from '../../archive/src/mcp/instructions.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { search, show } from '../../archive/src/recall/engine.js';
 import { SUPPORTED_PROTOCOL_VERSIONS } from '../../archive/src/mcp/server.js';
@@ -15,10 +17,13 @@ import { createIndexer } from '../../archive/src/index/writer.js';
 import { writeProjectMode } from '../../archive/src/install/project-mode.js';
 import { repairAtStart } from '../../archive/src/store/repair.js';
 import { withLock } from '../../archive/src/lock.js';
+import { activeBin } from '../../../tests/helpers/active-bin.js';
 import { NOTE, withNotes, workers } from '../../../tests/helpers/agent-notes.js';
+import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
+import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { agentSession, replied } from '../../../tests/helpers/agent-session.js';
 import {
-  activeTable, initialized, listTools, rootsClient, rootsReply, rootsRequest, servedProject,
+  activeTable, initialized, listTools, newHome, rootsClient, rootsReply, rootsRequest, servedProject,
 } from '../../../tests/helpers/agent-server.js';
 import type { ServedProject } from '../../../tests/helpers/agent-server.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -230,25 +235,65 @@ it('gives a project that was uninstalled nothing for another agent, also while i
   expect(snapshot(served.root, [NAMES.gitDir])).toEqual(before);
 });
 
-it.each([
-  ['a folder that is not on the machine list', (served: ServedProject) => served.root],
-  ['a copy of the store at another path', (served: ServedProject) => {
-    const copy = `${served.root}-copy`;
-    roots.push(copy);
-    cpSync(served.root, copy, { recursive: true });
-    return copy;
-  }],
-] as const)('the built bin is quiet in %s: exit 0, nothing on stderr, nothing changes', (_name, folder) => {
-  const served = listed();
-  const cwd = folder(served);
-  const before = snapshot(cwd, [NAMES.gitDir]);
-  const run = spawnWithStdin(process.execPath, [bin, 'mcp', '--agent', 'codex'], {
-    input: asking.join(''), cwd, env: { PATH: process.env['PATH'], HOME: served.home },
+describe('a built bin that runs the server for Codex', () => {
+  let folder: string;
+  let active: string;
+  let fakes: FakeAgents;
+  beforeAll(() => {
+    folder = mkdtempSync(join(homedir(), 'active-bin-'));
+    active = activeBin(folder, 'codex');
+    fakes = installFakeAgents(['codex']);
   });
-  if (run.kind === 'harness-error') throw run.error;
-  expect(run).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
-  expect(lines(run.stdout)).toEqual(quietReplies);
-  expect(snapshot(cwd, [NAMES.gitDir])).toEqual(before);
+  afterAll(() => {
+    fakes.dispose();
+    rmSync(folder, { recursive: true, force: true });
+  });
+
+  /**
+   * A live worker is named, and PATH holds the fakes and the system tools only, so that the run starts no worker and no
+   * agent program. The project has no notes installed, so no note job starts either.
+   */
+  function run(entry: string, served: ServedProject, cwd: string, home = served.home) {
+    const hint = JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() });
+    writeFileSync(join(served.p.storeDir, NAMES.archiveDir, NAMES.workerPid), hint, { mode: 0o600 });
+    const before = snapshot(cwd, [NAMES.gitDir]);
+    const outcome = spawnWithStdin(process.execPath, [entry, 'mcp', '--agent', 'codex'], {
+      input: asking.join(''), cwd, env: { PATH: `${fakes.dir}:/usr/bin:/bin`, HOME: home },
+    });
+    if (outcome.kind === 'harness-error') throw outcome.error;
+    expect(outcome).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+    return { replies: lines(outcome.stdout), before, after: snapshot(cwd, [NAMES.gitDir]) };
+  }
+
+  it('serves the two tools in the listed folder with Codex active', () => {
+    const served = listed();
+    const { replies } = run(active, served, served.root);
+    expect(replies[1]).toEqual({ jsonrpc: '2.0', id: 3, result: { tools: JSON.parse(JSON.stringify(TOOLS)) as unknown } });
+    expect(toolResult(replies[2]).isError).toBe(false);
+  });
+
+  it.each([
+    ['a folder that is not on the machine list', (served: ServedProject) => ({ cwd: served.root, home: newHome() })],
+    ['a copy of the store at another path', (served: ServedProject) => {
+      const copy = `${served.root}-copy`;
+      roots.push(copy);
+      cpSync(served.root, copy, { recursive: true });
+      return { cwd: copy, home: served.home };
+    }],
+  ] as const)('is quiet with Codex active in %s: exit 0, nothing on stderr, nothing changes', (_name, place) => {
+    const served = listed();
+    const { cwd, home } = place(served);
+    const { replies, before, after } = run(active, served, cwd, home);
+    expect(replies).toEqual(quietReplies);
+    expect(after).toEqual(before);
+  });
+
+  it('is quiet in the released bin, which has no active agent, also in the listed folder', () => {
+    const served = listed();
+    const { replies, before, after } = run(bin, served, served.root);
+    expect(replies).toEqual(quietReplies);
+    expect(after).toEqual(before);
+  });
 });
 
 /** Run the command for a project with notes. The clock of the hook budget stands still, so a slow machine starts too. */
