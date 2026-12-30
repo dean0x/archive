@@ -39,6 +39,7 @@ const SESSION_OUTPUT_TOOL = 'write_stdin';
 const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
   ['codex', /(?:^|\.)(?:wait|wait_agent|close_agent|resume_agent)$/u],
   ['gemini-cli', /^read_background_output$/u],
+  ['kimi-code', /^TaskOutput$/u],
 ]);
 const SESSION_ID = /^\d{1,19}$/u;
 const RUNNING_SESSION = /^Process running with session ID (\d{1,19})$/mu;

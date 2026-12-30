@@ -5,12 +5,12 @@ import type { AgentKey, Result } from '@internal/contract';
 import { readSourceHead } from '../fsx.js';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
 import type { SourceLine } from '../parser/source-reader.js';
-import { NO_CALL_DROP } from '../redact/secret-files.js';
 import type { FormChunk, FormRead, FormRow, FormSession, FormSource } from './form.js';
 import { openLineFile } from './lines.js';
 import type { LineFile } from './lines.js';
 import {
-  baseRow, callRows, mediaRows, parsedLine, placeOf, resultRows, textOf, undoneRow, unknownRow, withoutListedFiles,
+  baseRow, callRows, mediaRows, parsedLine, placeOf, resultRows, textOf, undoneRow, unknownRow, withoutBlock,
+  withoutListedFiles,
 } from './rows.js';
 import type { RowLine } from './rows.js';
 import { isHomePath } from './table.js';
@@ -42,7 +42,7 @@ const SHELL = 'run_shell_command';
 /** The text before an attached file, and the text after the last one. */
 const ATTACHED = /\nContent from @([^\n]*?):\n/gu;
 const ATTACHED_END = '\n--- End of content ---';
-const OUTPUT_START = '<background_output>';
+const OUTPUT_START = /<background_output>/u;
 const OUTPUT_END = '</background_output>';
 
 export interface GeminiOptions {
@@ -126,14 +126,6 @@ interface Form {
 
 const formKey = (form: Form): string => `${form.slot}\n${createHash('sha256').update(form.content).digest('base64')}`;
 
-/** A block of output of a program that the program adds to a message: no call says what that program read. */
-function withoutOutput(text: string): string {
-  const from = text.indexOf(OUTPUT_START);
-  if (from < 0) return text;
-  const to = text.lastIndexOf(OUTPUT_END);
-  return `${text.slice(0, from + OUTPUT_START.length)}${NO_CALL_DROP}${to < from ? '' : text.slice(to)}`;
-}
-
 /** The result of one call, from the parts that hold it. */
 function resultForm(owner: string, callId: string, result: unknown): Form {
   const parts = partsIn(result);
@@ -179,7 +171,7 @@ function promptForms(id: string, parts: readonly Fields[], cwd: string, subagent
       resultForm(id, id, output), ...media,
     ];
   }
-  const said = withoutOutput(withoutListedFiles(typed, cwd, ATTACHED, ATTACHED_END));
+  const said = withoutBlock(withoutListedFiles(typed, cwd, ATTACHED, ATTACHED_END), OUTPUT_START, OUTPUT_END);
   const start = typed.trimStart();
   const person = !subagent && start !== '' && !/^[/?]/u.test(start) && !PROGRAM_PREFIXES.some(prefix => start.startsWith(prefix));
   return [{

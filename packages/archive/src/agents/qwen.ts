@@ -2,9 +2,10 @@ import { basename, dirname } from 'node:path';
 import { err, isStoredNativeId, ok, parseAgentKey } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
 import type { SourceLine } from '../parser/source-reader.js';
-import { NO_CALL_DROP } from '../redact/secret-files.js';
 import type { FormRow, FormSession, FormSource } from './form.js';
-import { baseRow, callRows, mediaRows, resultRows, summaryRows, textOf, unknownRow, withoutListedFiles } from './rows.js';
+import {
+  baseRow, callRows, mediaRows, resultRows, summaryRows, textOf, unknownRow, withoutBlock, withoutListedFiles,
+} from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -43,6 +44,8 @@ const SILENT_RECORDS: ReadonlySet<unknown> = new Set([
 const ATTACHED = /\nContent from ([^\n]*?):\n/gu;
 const ATTACHED_END = '\n--- End of content ---';
 const SNAPSHOT = '<state_snapshot>';
+/** The start of a block of output in the notice of a task. */
+const TASK_OUTPUT = /<(?:result|output-tail)\b[^>]*>/u;
 
 export interface QwenOptions {
   readonly file: string;
@@ -115,12 +118,13 @@ const unknownPart = (line: Line, where: string, part: Fields | undefined): reado
   return unknownRow(line, name === undefined ? 'damaged' : `${where}.${name}`);
 };
 
-/** A notice of a shell or monitor task holds the output of a program, and no call says what that program read. */
+/**
+ * A notice of a shell or monitor task holds the output of a program. A shell notice has the end of the output in
+ * `<output-tail>`, after `<result>` if there is an error text.
+ */
 function withoutTaskOutput(text: string): string {
-  const from = text.indexOf('<result>');
-  if (from < 0 || !text.includes('<task-notification>') || !text.includes('<kind>')) return text;
-  const to = text.lastIndexOf('</result>');
-  return `${text.slice(0, from + '<result>'.length)}${NO_CALL_DROP}${to < from ? '' : text.slice(to)}`;
+  if (!text.includes('<task-notification>') || !text.includes('<kind>')) return text;
+  return withoutBlock(text, TASK_OUTPUT, '</result>', '</output-tail>');
 }
 
 /** The texts of one message are one prompt. A person typed it only if the record says so. */

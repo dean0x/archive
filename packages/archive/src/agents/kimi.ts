@@ -9,7 +9,7 @@ import type { NamedFile, OpenedFile } from './files.js';
 import type { FormRead, FormRow, FormSession, FormSource, FormTime } from './form.js';
 import { openLineFile } from './lines.js';
 import {
-  baseRow, callRows, mediaRows, parsedLine, partsOf, resultRows, summaryRows, textOf, undoneRow, unknownRow,
+  baseRow, callRows, mediaRows, parsedLine, partsOf, resultRows, summaryRows, textOf, undoneRow, unknownRow, withoutBlock,
 } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf } from './tools.js';
@@ -36,6 +36,8 @@ const WIRE = 'wire.jsonl';
 /** A command that the person runs has no call id. It runs in the shell of this tool. */
 const SHELL = 'Bash';
 const SHELL_CALL = 'user-shell';
+/** The start of a block of output in the notice of a task. */
+const OUTPUT_PREVIEW = /<output-preview\b[^>]*>/u;
 /** Records that say nothing for us: the copy of a prompt, the state of the program, costs, and marks of other records. */
 const SILENT: ReadonlySet<string> = new Set([
   'metadata', 'forked', 'agent.switched', 'context.undone', 'turn.prompt', 'turn.steer', 'turn.ended', 'turn.cancel',
@@ -193,9 +195,11 @@ function shellRows(line: Line, phase: unknown, text: string): readonly FormRow[]
 function userRows(line: Line, message: Fields): readonly FormRow[] {
   const parts = partsOf(message['content']);
   if (parts === undefined) return unknownRow(line, 'damaged');
-  const said = parts.text ?? '';
+  const whole = parts.text ?? '';
   const origin = originOf(message);
-  if (origin?.['kind'] === 'shell_command') return shellRows(line, origin['phase'], said);
+  if (origin?.['kind'] === 'shell_command') return shellRows(line, origin['phase'], whole);
+  // The notice of a task holds the output of a command or of a subagent. It does not say which.
+  const said = origin?.['kind'] === 'task' ? withoutBlock(whole, OUTPUT_PREVIEW, '</output-preview>') : whole;
   // A message with no origin is one that was imported from another program.
   const imported = line.imported || message['origin'] === undefined;
   const rest = mediaRows({ ...line, imported }, '', parts.pictures, parts.encoded);

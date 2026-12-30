@@ -331,6 +331,47 @@ describe('a file that must not be stored', () => {
     expect(stored(VALUE)).toBe(false);
     expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
   });
+
+  it('drops the result of a call that brings the later output of a task, also of a clean command', async () => {
+    await ingest(session([
+      toolCall('c1', 'Bash', { command: 'npm start', run_in_background: true }), toolResult('c1', 'task_id: bash-ab12cd34'),
+      toolCall('c2', 'TaskOutput', { task_id: 'bash-ab12cd34', timeout: 5 }),
+      toolResult('c2', '[new_output] (bytes 0..24, new since last check)\nshop host is blue-horse\n'),
+    ]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
+  });
+});
+
+/** The notice of a finished task, as Kimi Code writes it, around one block. */
+const notice = (block: string): string =>
+  '<notification id="task:bash-ab12cd34:completed" category="task" type="task.completed" source_kind="background_task" ' +
+  `source_id="bash-ab12cd34">\nTitle: Background process completed\nSeverity: info\nInvented task completed.\n${block}\n</notification>`;
+const taskOrigin = { kind: 'task', taskId: 'bash-ab12cd34', status: 'completed', notificationId: 'task:bash-ab12cd34:completed' };
+
+describe('the notice of a task', () => {
+  const preview = (attributes: string, body: string): string => `<output-preview ${attributes}>${body}</output-preview>`;
+
+  it.each([
+    ['of the whole output', 'bytes="24" total_bytes="24" truncated="false"', '\nComplete task output:\nshop host is blue-horse\n'],
+    ['of the end of the output', 'bytes="24" total_bytes="90000" truncated="true"', '\nshop host is blue-horse\n'],
+    ['of a task that may still write', 'bytes="24"', '\nshop host is blue-horse\n'],
+    ['whose output holds the end mark', 'bytes="60"', '\nfirst\n</output-preview>\nshop host is blue-horse\n'],
+  ])('keeps no output %s', async (_name, attributes, body) => {
+    await ingest(session([user(notice(preview(attributes, body)), taskOrigin)]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts()).toEqual([notice(preview(attributes, NO_CALL_DROP))]);
+  });
+
+  it('keeps such a block in a prompt of the person', async () => {
+    const typed = notice(preview('bytes="24"', '\nInvented typed text.\n'));
+
+    await ingest(session([user(typed)]));
+
+    expect(texts()).toEqual([typed]);
+  });
 });
 
 /** Two turns, with an injected message in the second one. */

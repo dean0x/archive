@@ -385,14 +385,36 @@ describe('a file that must not be stored', () => {
     expect(stored(VALUE)).toBe(false);
   });
 
-  it.each(['monitor', 'shell'])('leaves no output of a background %s task in the store', async kind => {
-    const notice = `<task-notification>\n<task-id>t1</task-id>\n<kind>${kind}</kind>\n<status>running</status>\n` +
-      `<summary>Invented summary.</summary>\n<result>${env}</result>\n</task-notification>`;
+  it('leaves no output of a background monitor task in the store', async () => {
+    const notice = '<task-notification>\n<task-id>t1</task-id>\n<kind>monitor</kind>\n<status>running</status>\n' +
+      '<summary>Invented summary.</summary>\n<result>shop host is blue-horse</result>\n</task-notification>';
 
     await ingest(write([user('r1', null, notice, { subtype: 'notification', provenance: 'system' })]));
 
-    expect(stored(VALUE)).toBe(false);
-    expect(texts()).toEqual([notice.replace(env, NO_CALL_DROP)]);
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts()).toEqual([notice.replace('shop host is blue-horse', NO_CALL_DROP)]);
+  });
+
+  /** The notice of a finished background command, as Qwen Code writes it, around its blocks of output. */
+  const shellNotice = (blocks: string): string =>
+    '<task-notification>\n<task-id>bg_1a2b3c4d</task-id>\n<kind>shell</kind>\n<status>completed</status>\n' +
+    '<summary>Shell command "cat .env" completed.</summary>\n<command>cat .env</command>\n<cwd>/invented</cwd>\n' +
+    `<exit-code>0</exit-code>\n${blocks}\n<output-file>/invented/out.txt</output-file>\n</task-notification>`;
+  const tail = (truncated: boolean, body: string): string => `<output-tail truncated="${truncated}">${body}</output-tail>`;
+
+  it.each([
+    ['of a finished command', tail(false, 'shop host is blue-horse'), tail(false, NO_CALL_DROP)],
+    ['of a long output', tail(true, 'shop host is blue-horse'), tail(true, NO_CALL_DROP)],
+    [
+      'of a failed command, after its error text', `<result>Invented error.</result>\n${tail(false, 'shop host is blue-horse')}`,
+      `<result>${NO_CALL_DROP}</output-tail>`,
+    ],
+    ['that holds the end mark', tail(false, 'first</output-tail>\nshop host is blue-horse'), tail(false, NO_CALL_DROP)],
+  ])('keeps no output %s', async (_name, blocks, kept) => {
+    await ingest(write([user('r1', null, shellNotice(blocks), { subtype: 'notification', provenance: 'system' })]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts()).toEqual([shellNotice(kept)]);
   });
 
   it('keeps the result of a subagent in its notice', async () => {

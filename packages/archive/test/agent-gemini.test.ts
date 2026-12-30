@@ -480,12 +480,15 @@ describe('a file that must not be stored', () => {
     expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
   });
 
-  it('leaves no output of a background task that the program adds to a message', async () => {
-    const said = `Background execution update:\n<background_output>\n${env}</background_output>\n\nInvented rule.`;
+  it.each([
+    ['', '\nshop host is blue-horse\n'],
+    [', also one that holds the end mark', '\nfirst\n</background_output>\nshop host is blue-horse\n'],
+  ])('leaves no output of a background task that the program adds to a message%s', async (_name, output) => {
+    const said = `Background execution update:\n<background_output>${output}</background_output>\n\nInvented rule.`;
 
     await ingest(write([header(), user('m1', said)]));
 
-    expect(stored(VALUE)).toBe(false);
+    expect(stored('blue-horse')).toBe(false);
     expect(texts()).toEqual([`Background execution update:\n<background_output>${NO_CALL_DROP}</background_output>\n\nInvented rule.`]);
   });
 });

@@ -1,5 +1,5 @@
 import { parseJson } from '@internal/contract';
-import { LISTED_FILE_DROP, judgeAgentUse } from '../redact/secret-files.js';
+import { LISTED_FILE_DROP, NO_CALL_DROP, judgeAgentUse } from '../redact/secret-files.js';
 import type { FormFile, FormRow, FormTime } from './form.js';
 import { fieldsOf, toolUseOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -74,9 +74,26 @@ export function resultRows(
 }
 
 /**
+ * The text with `marker` from `from` to the last of the `ends`, or to its own end if none stands after `from`. The cut
+ * goes to the last mark, because the text that is cut can hold the mark.
+ */
+function cutToLast(text: string, from: number, marker: string, ends: readonly string[]): string {
+  const to = Math.max(...ends.map(end => text.lastIndexOf(end)));
+  return `${text.slice(0, from)}${marker}${to < from ? '' : text.slice(to)}`;
+}
+
+/**
+ * A block of output of a program that an agent adds to a message: no call says what that program read. The cut starts
+ * after the first match of `start`, which is not a global pattern.
+ */
+export function withoutBlock(text: string, start: RegExp, ...ends: readonly string[]): string {
+  const found = start.exec(text);
+  return found === null ? text : cutToLast(text, found.index + found[0].length, NO_CALL_DROP, ends);
+}
+
+/**
  * An agent puts a file that the person attaches into the message, after a `header` that names its path. For a listed
- * file the text is cut from there to the last `end` mark, because the file itself can hold the mark. `header` is a global
- * pattern with the path as its first group.
+ * file the text is cut from there to the last `end` mark. `header` is a global pattern with the path as its first group.
  */
 export function withoutListedFiles(text: string, folder: string, header: RegExp, end: string): string {
   let judged = 0;
@@ -85,9 +102,7 @@ export function withoutListedFiles(text: string, folder: string, header: RegExp,
     const path = found[1] as string;
     const listed = judged > MAX_ATTACHED || judgeAgentUse({ class: 'read', paths: [path], commands: [] }, { path }, folder).hit;
     if (!listed) continue;
-    const from = found.index + found[0].length;
-    const last = text.lastIndexOf(end);
-    return `${text.slice(0, from)}${LISTED_FILE_DROP}${last < from ? '' : text.slice(last)}`;
+    return cutToLast(text, found.index + found[0].length, LISTED_FILE_DROP, [end]);
   }
   return text;
 }
