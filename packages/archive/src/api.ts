@@ -4,6 +4,7 @@ import {
 import type {
   ArchiveEvent, EventKind, ProjectRef, ReadEventsOptions, Result, SessionHeader, SessionId, Tombstone,
 } from '@internal/contract';
+import { originOf } from './agents/origin.js';
 import { recheckProject } from './project.js';
 import { findHeader } from './store/headers.js';
 import { scanEvents } from './store/jsonl.js';
@@ -12,7 +13,7 @@ import { readPublished } from './store/state.js';
 import { readTombstones } from './store/tombstones.js';
 
 type CursorInput = { afterCursor?: number; limit?: number };
-type RecentInput = { limit?: number };
+type RecentInput = { limit?: number; forNotes?: boolean };
 type EventsInput = { afterSeq?: number; limit?: number; kinds?: EventKind[] };
 type EventPage = { events: ArchiveEvent[]; lastSeq: number };
 type Deletion = Omit<Tombstone, 'n'>;
@@ -20,6 +21,19 @@ type Deletion = Omit<Tombstone, 'n'>;
 export function currentCursor(p: ProjectRef): Result<number> {
   const project = recheckProject(p);
   return project.ok ? readPublished(p) : project;
+}
+
+const newestStart = (a: SessionHeader, b: SessionHeader): number =>
+  Date.parse(b.started_at) - Date.parse(a.started_at) || b.capture_seq - a.capture_seq;
+
+/** The newest sessions by their start time that may give notes. A side file is read only until the limit is full. */
+function newestForNotes(p: ProjectRef, sessions: readonly SessionHeader[], limit: number): SessionHeader[] {
+  const kept: SessionHeader[] = [];
+  for (const header of sessions.toSorted(newestStart)) {
+    if (kept.length >= limit) break;
+    if (originOf(p, header).notes !== 'skip') kept.push(header);
+  }
+  return kept;
 }
 
 /** Use the seam only in tests. It does not cross the package entry point. */
@@ -41,7 +55,10 @@ export function createSessionReaders(afterScan: () => void = () => undefined) {
       const snapshot = stableSessions(p, afterScan);
       if (!snapshot.ok) return snapshot;
       const { sessions, published } = snapshot.value;
-      const recent = sessions.toSorted((a, b) => b.capture_seq - a.capture_seq).slice(0, options.value.limit);
+      const { limit, forNotes } = options.value;
+      const recent = forNotes === true
+        ? newestForNotes(p, sessions, limit)
+        : sessions.toSorted((a, b) => b.capture_seq - a.capture_seq).slice(0, limit);
       return ok({ sessions: recent, upperCursor: published });
     },
   };

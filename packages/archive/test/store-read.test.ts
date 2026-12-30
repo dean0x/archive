@@ -3,11 +3,12 @@ import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writ
 import { join } from 'node:path';
 import { NAMES, err, ok, parseHeader, parseProjectId, parseStagingName } from '@internal/contract';
 import type { ArchiveEvent, ArchiveState, ProjectRef, SessionHeader, Tombstone } from '@internal/contract';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, OTHER_ID, unwrap } from '../../../tests/helpers/archive-project.js';
 import {
-  appendFixtureEvent, appendFixtureTombstone, writeFixtureHeader, writeFixtureState,
+  appendFixtureEvent, appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
 } from '../../../tests/helpers/record-fixture.js';
+import { listRecentSessions } from '../src/api.js';
 import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
 import { findHeader, scanHeaders } from '../src/store/headers.js';
@@ -15,6 +16,18 @@ import { scanEvents } from '../src/store/jsonl.js';
 import { indexPath, indexStagingPath, pathsForHeader, sessionPaths } from '../src/store/paths.js';
 import { readPublished, readState, writeState } from '../src/store/state.js';
 import { readTombstones } from '../src/store/tombstones.js';
+
+const sidesRead = vi.hoisted(() => ({ count: 0 }));
+vi.mock('../src/store/side-file.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/store/side-file.js')>();
+  return {
+    ...actual,
+    sideOf: (...args: Parameters<typeof actual.sideOf>) => {
+      sidesRead.count += 1;
+      return actual.sideOf(...args);
+    },
+  };
+});
 
 const ID = 'f7347f14-76b7-40cb-91da-193301d6afe9';
 const START = '2026-01-31T23:59:59.999Z';
@@ -300,4 +313,75 @@ it('does not write a fixture header to a linked folder', () => {
 it('refuses an invalid fixture record before any append', () => {
   expect(appendFixtureTombstone(p, { ...tombstone(1), n: 0 })).toEqual(err('BAD_INPUT'));
   expect(readTombstones(p)).toEqual(ok([]));
+});
+
+describe('the recent sessions that may give notes', () => {
+  const claude = (n: number) => `f7347f14-76b7-40cb-91da-${String(n).padStart(12, '0')}`;
+  const codex = (n: number) => `f7347f14-76b7-80cb-91da-${String(n).padStart(12, '0')}`;
+  const minute = (n: number, part = '00') => `2026-12-14T00:${String(n).padStart(2, '0')}:${part}Z`;
+  const side = (notes: 'yes' | 'skip') => ({
+    v: 1, agent: 'codex', way: 'reader', native_id: 'native-1', product_version: null, reader: '1', tools: null,
+    copy_of: null, parent: null, imported: [], prompts: [], estimated: [], replaced: [], undone: [], unknown: [],
+    dropped: { pictures: 0, encoded: 0, reasoning: 0, results_without_call: 0 }, notes,
+  });
+
+  function place(id: string, captureSeq: number, startedAt: string): string {
+    const placed = { ...sessionFixture(p, id, captureSeq), started_at: startedAt };
+    unwrap(writeFixtureHeader(p, placed));
+    return join(p.root, unwrap(pathsForHeader(unwrap(findHeader(p, id)))).side);
+  }
+  const placeSide = (path: string, notes: 'yes' | 'skip' = 'yes'): void =>
+    writeFileSync(path, JSON.stringify(side(notes)), { mode: 0o600 });
+
+  // Ten sessions of Claude Code, captured first, start at the minutes 26 to 35. Thirty sessions of another agent,
+  // captured after them, start at the minutes 1 to 30.
+  function placeForty(notesOf: (n: number) => 'yes' | 'skip' | 'lost' = () => 'yes'): void {
+    for (let n = 1; n <= 10; n += 1) place(claude(n), n, minute(25 + n));
+    for (let n = 1; n <= 30; n += 1) {
+      const path = place(codex(n), 10 + n, minute(n));
+      const notes = notesOf(n);
+      if (notes !== 'lost') placeSide(path, notes);
+    }
+    unwrap(writeFixtureState(p, fixtureState({ published: 40 })));
+    sidesRead.count = 0;
+  }
+
+  function recent(opts: { limit?: number; forNotes?: boolean }): number[] {
+    return unwrap(listRecentSessions(p, opts)).sessions.map(one => one.capture_seq);
+  }
+
+  it('are the newest by their start time, and at an equal time the newest capture comes first', () => {
+    placeForty();
+
+    expect(recent({ forNotes: true })).toEqual([10, 9, 8, 7, 6, 40, 5, 39, 4, 38]);
+    expect(unwrap(listRecentSessions(p, { forNotes: true })).upperCursor).toBe(40);
+  });
+
+  it.each([{}, { forNotes: false }])('are the newest captures, with no side file read, with %o', opts => {
+    placeForty(() => 'skip');
+
+    expect(recent(opts)).toEqual([40, 39, 38, 37, 36, 35, 34, 33, 32, 31]);
+    expect(sidesRead.count).toBe(0);
+  });
+
+  it('give no place to a session with skip or with no readable side file', () => {
+    placeForty(n => (n === 30 ? 'skip' : n === 29 ? 'lost' : 'yes'));
+
+    expect(recent({ forNotes: true })).toEqual([10, 9, 8, 7, 6, 5, 4, 38, 3, 37]);
+  });
+
+  it('read side files in that order, and only until the limit is full', () => {
+    placeForty(n => (n === 30 ? 'skip' : 'yes'));
+
+    expect(recent({ forNotes: true, limit: 7 })).toEqual([10, 9, 8, 7, 6, 5, 39]);
+    expect(sidesRead.count).toBe(2);
+  });
+
+  it('compare times, not the texts of the times', () => {
+    place(claude(1), 2, minute(5));
+    place(claude(2), 1, minute(5, '00.500'));
+    unwrap(writeFixtureState(p, fixtureState({ published: 2 })));
+
+    expect(recent({ forNotes: true })).toEqual([1, 2]);
+  });
 });
