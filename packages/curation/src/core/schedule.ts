@@ -1,10 +1,11 @@
 import { ok } from '@internal/contract';
-import type { ArchiveEvent, HookEvent } from '@internal/contract';
+import type { ArchiveEvent, HookEvent, SessionId } from '@internal/contract';
 import { curationErr } from './errors.js';
 import type { CurationResult } from './errors.js';
 import { isEligibleUser } from './rules.js';
 import type { ItemCounts } from './rules.js';
 import { ITEM_TYPES } from './schema.js';
+import type { TrustClass } from './session-entries.js';
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -328,6 +329,51 @@ export function countEligible(cursors: readonly Pick<SessionCursor, 'userEvents'
   if (cursors.length > MAX_HEADERS) return curationErr('CURATION_LIMIT');
   if (!count(...cursors.map(cursor => cursor.userEvents))) return curationErr('CURATION_SCHEMA');
   return ok(cursors.reduce((sum, cursor) => sum + cursor.userEvents, 0));
+}
+
+// ---- trust classes ----
+
+/** The waiting sessions of class 3 that stay. Older ones are passed, so they never pile up. */
+export const MAX_WEAK_WAITING = 20;
+const TRUST_CLASSES: readonly TrustClass[] = Object.freeze([1, 2, 3]);
+
+export interface WaitingSession {
+  readonly sessionId: SessionId;
+  readonly captureSeq: number;
+  readonly trust: TrustClass;
+  /** No later run sends it: the first run leaves it out, or it holds no prompt that counts. */
+  readonly never: boolean;
+}
+
+/**
+ * The waiting sessions that move to their end without a read: the ones that no run sends, the weak ones up to
+ * `olderHalfEnd`, the end of the older half of a full list, and all but the newest of class 3. A weak session that
+ * waits for ever holds the project cursor, and then a full list shows no new session.
+ */
+export function passedSessions(waiting: readonly WaitingSession[], olderHalfEnd: number): ReadonlySet<SessionId> {
+  const passed = new Set(waiting
+    .filter(session => session.never || (session.trust > 1 && session.captureSeq <= olderHalfEnd))
+    .map(session => session.sessionId));
+  const weak = waiting.filter(session => session.trust === 3 && !passed.has(session.sessionId))
+    .toSorted((a, b) => b.captureSeq - a.captureSeq);
+  for (const session of weak.slice(MAX_WEAK_WAITING)) passed.add(session.sessionId);
+  return passed;
+}
+
+/**
+ * The trust class of a run: the strongest one with enough counted messages of its own, with that count. `null`: no
+ * class has enough. One sum over all classes would start a model call for each single message of a strong class.
+ */
+export function classOfRun(
+  sessions: readonly { readonly trust: TrustClass; readonly count: number }[],
+): CurationResult<{ readonly trust: TrustClass; readonly count: number } | null> {
+  for (const trust of TRUST_CLASSES) {
+    const counted = countEligible(sessions.filter(session => session.trust === trust)
+      .map(session => ({ userEvents: session.count })));
+    if (!counted.ok) return counted;
+    if (counted.value >= MIN_USER_EVENTS) return ok({ trust, count: counted.value });
+  }
+  return ok(null);
 }
 
 export interface HeaderProgress {

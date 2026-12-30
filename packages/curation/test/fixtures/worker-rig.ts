@@ -160,7 +160,7 @@ export function contradicted(itemId: ItemId, citations: readonly Citation[]): Cu
 
 const PORT_KEYS = [
   'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'guardPath', 'listDeletions', 'listRecentSessions',
-  'listSessions', 'readAnchorSibling', 'readEvents', 'resolveCitation', 'scanSecrets',
+  'listSessions', 'readAnchorSibling', 'readEvents', 'resolveCitation', 'scanSecrets', 'sessionOrigins',
 ] as const satisfies readonly (keyof WorkerArchive)[];
 
 export interface Tap {

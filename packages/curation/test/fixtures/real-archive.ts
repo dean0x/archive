@@ -1,7 +1,8 @@
-import { rmSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES, parseSessionId } from '@internal/contract';
-import type { ArchiveEvent, EventKind, ProjectRef, SessionId } from '@internal/contract';
+import type { ArchiveEvent, EventKind, ProjectRef, SessionId, SideFile } from '@internal/contract';
+import { pathsForHeader } from '../../../archive/src/store/paths.js';
 import { unwrap } from '../../../../tests/helpers/archive-project.js';
 import {
   appendFixtureEvent, appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
@@ -30,6 +31,15 @@ export interface RecordWriter {
   published(): number;
   /** Capture new events of a session. The session takes the next capture_seq and the capture is published. */
   capture(session: SessionId, events: readonly CapturedEvent[]): number;
+  /** Write the side file of a captured session of another agent. A second call replaces it. */
+  side(session: SessionId, facts?: SideFacts): void;
+  /** The start time of a session. Set it before the first capture. */
+  startAt(session: SessionId, at: string): void;
+  /**
+   * Publish sessions of another agent with a header and a side file and no event file, which is all that a session
+   * needs that no run reads. Each takes the next capture_seq.
+   */
+  bare(sessions: readonly SessionId[], facts?: SideFacts): void;
   /** Rewrite the header with status ended. The capture_seq and the published cursor stay as they are. */
   endSession(session: SessionId): void;
   /**
@@ -39,11 +49,24 @@ export interface RecordWriter {
   remove(session: SessionId, reason: DeletionReason, deleteFiles?: boolean): number;
 }
 
-export function sessionId(index: number): SessionId {
-  const parsed = parseSessionId(`00000000-0000-4000-8000-${String(index).padStart(12, '0')}`);
+export type SideFacts = Partial<Pick<SideFile,
+  'agent' | 'way' | 'prompts' | 'imported' | 'undone' | 'estimated' | 'replaced' | 'notes'>>;
+
+function idOf(version: '4' | '8', index: number): SessionId {
+  const parsed = parseSessionId(`00000000-0000-${version}000-8000-${String(index).padStart(12, '0')}`);
   if (!parsed.ok) throw new Error('The test session id is not valid');
   return parsed.value;
 }
+
+export const sessionId = (index: number): SessionId => idOf('4', index);
+/** A session of another agent has an id of UUID version 8. */
+export const agentId = (index: number): SessionId => idOf('8', index);
+
+const sideOfFacts = (facts: SideFacts): SideFile => ({
+  v: 1, agent: 'codex', way: 'reader', native_id: 'native-1', product_version: null, reader: '1', tools: null,
+  copy_of: null, parent: null, imported: [], prompts: [], estimated: [], replaced: [], undone: [], unknown: [],
+  dropped: { pictures: 0, encoded: 0, reasoning: 0, results_without_call: 0 }, notes: 'yes', ...facts,
+});
 
 function eventOf(session: SessionId, seq: number, captured: CapturedEvent) {
   const spec: Exclude<CapturedEvent, string> = typeof captured === 'string' ? { text: captured } : captured;
@@ -65,14 +88,20 @@ export function createRecordWriter(p: ProjectRef): RecordWriter {
   const eventCounts = new Map<SessionId, number>();
   const captureSeqs = new Map<SessionId, number>();
   const ended = new Set<SessionId>();
+  const starts = new Map<SessionId, string>();
 
   const publish = (): void => {
     unwrap(writeFixtureState(p, fixtureState({ published })));
   };
   const headerOf = (session: SessionId, captureSeq: number) => ({
     ...sessionFixture(p, session, captureSeq, eventCounts.get(session) ?? 0),
+    ...(starts.has(session) ? { started_at: starts.get(session)! } : {}),
     ...(ended.has(session) ? { status: 'ended', ended_at: DELETED_AT } : {}),
   });
+  const side = (session: SessionId, facts: SideFacts = {}): void => {
+    const paths = unwrap(pathsForHeader(headerOf(session, captureSeqs.get(session) ?? 0) as never));
+    writeFileSync(join(p.root, paths.side), JSON.stringify(sideOfFacts(facts)), { mode: 0o600 });
+  };
   publish();
 
   return {
@@ -93,6 +122,18 @@ export function createRecordWriter(p: ProjectRef): RecordWriter {
       unwrap(writeFixtureHeader(p, headerOf(session, published)));
       publish();
       return published;
+    },
+    side,
+    startAt: (session, at) => { starts.set(session, at); },
+    bare(sessions, facts) {
+      for (const session of sessions) {
+        published += 1;
+        captureSeqs.set(session, published);
+        eventCounts.set(session, 1);
+        unwrap(writeFixtureHeader(p, headerOf(session, published)));
+        side(session, facts);
+      }
+      publish();
     },
     endSession(session) {
       const captureSeq = captureSeqs.get(session);

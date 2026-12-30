@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { readConsent, recheckProject, standaloneWorkerProject } from '@internal/archive';
 import { NAMES, err, ok } from '@internal/contract';
-import type { ProjectRef, SessionId } from '@internal/contract';
+import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
 import type { ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
 import { estimateCallTokens } from '../core/daily-budget.js';
@@ -15,6 +15,7 @@ import {
   recordFailure, reviewDue,
 } from '../core/schedule.js';
 import type { FailureKind, FailureState, SessionCursor } from '../core/schedule.js';
+import { promptSpans, sessionEntries } from '../core/session-entries.js';
 import type { CallCode } from './call-history.js';
 import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, releaseClaim } from './claims.js';
 import type { ClaimHandle } from './claims.js';
@@ -58,7 +59,7 @@ export const MAX_PURGE_POLLS = Math.ceil(WATCHDOG_MS / PURGE_POLL_MS) + 1;
 /** The archive calls of a worker run. */
 export type WorkerArchive = Pick<ArchivePort,
   | 'appendFeedback' | 'checkActiveProject' | 'checkClaudeDir' | 'guardPath' | 'listDeletions' | 'listRecentSessions'
-  | 'listSessions' | 'readAnchorSibling' | 'readEvents' | 'resolveCitation' | 'scanSecrets'>;
+  | 'listSessions' | 'readAnchorSibling' | 'readEvents' | 'resolveCitation' | 'scanSecrets' | 'sessionOrigins'>;
 
 export interface WorkerDeps {
   readonly archive: WorkerArchive;
@@ -459,10 +460,11 @@ async function extractRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOu
   if (scan.fault !== null) return recordRunFailure(held, snapshot, scan.fault, undefined);
   const gate = modelGate({ nowMs, pendingPurge: false, backoffUntilMs: 0, eligibleUserEvents: scan.eligible, slots: [] });
   if (!gate.ok) return recordRunFailure(held, snapshot, gate.error.code, undefined);
-  if (gate.value === 'few-events') return idle('few-events');
+  if (gate.value === 'few-events' || scan.trust === null) return idle('few-events');
 
   const delivered = deliverArchive(p, deps.archive, run.limits, {
-    mode: 'extract', items: contextItems(snapshot.items), tracked: scan.tracked, use: scan.use, delivery: scan.delivery,
+    mode: 'extract', items: contextItems(snapshot.items), tracked: scan.tracked, trust: scan.trust, use: scan.use,
+    delivery: scan.delivery,
   });
   if (!delivered.ok) return recordRunFailure(held, snapshot, delivered.error.code, undefined);
   const { batch, moves, delivery, fault } = delivered.value;
@@ -485,13 +487,44 @@ interface Evidence {
   readonly entries: readonly PackEntry[];
 }
 
+interface Source {
+  readonly sessionId: SessionId;
+  readonly event: ArchiveEvent;
+}
+
+/**
+ * The pack entries of the live sources, under the same rules as a delivery, with the strongest class first. A pack
+ * holds one class, so it holds the strongest one that is there.
+ */
+function sourceEntries(run: Run, sources: readonly Source[]): ShellResult<readonly PackEntry[]> {
+  const origins = run.deps.archive.sessionOrigins(run.p, sources.map(source => source.sessionId));
+  if (!origins.ok) return origins;
+  const entries: PackEntry[] = [];
+  for (const { sessionId, event } of sources) {
+    const origin = origins.value.get(sessionId);
+    if (origin === undefined) continue;
+    const events = [event];
+    const last = promptSpans(origin, Number.MAX_SAFE_INTEGER).get(event.seq);
+    if (last !== undefined && last > event.seq) {
+      const rest = run.deps.archive.readEvents(run.p, sessionId, {
+        afterSeq: event.seq, limit: last - event.seq, kinds: ['user', 'system'],
+      });
+      if (!rest.ok) return rest;
+      events.push(...rest.value.events);
+    }
+    const [entry] = sessionEntries({ sessionId, origin, events, eventCount: Number.MAX_SAFE_INTEGER, complete: true });
+    if (entry !== undefined && entry.excluded !== true) entries.push(entry);
+  }
+  return ok(entries.toSorted((a, b) => a.trust - b.trust));
+}
+
 /** The active index with the two newest sources of each item, and the events of those sources through the archive. */
 function reviewEvidence(held: Held, snapshot: StoreSnapshot): ShellResult<Evidence> {
   const { run } = held;
   const reviewable = snapshot.items.filter(item => item.state === 'active' && !item.pinned);
   const sources = readReviewSources(run.store, reviewable.map(item => item.id), REVIEW_SOURCES_PER_ITEM, run.deadline());
   if (!sources.ok) return sources;
-  const entries: PackEntry[] = [];
+  const live: Source[] = [];
   const items: ContextItem[] = [];
   let resolves = 0;
   for (const item of reviewable) {
@@ -506,11 +539,12 @@ function reviewEvidence(held: Held, snapshot: StoreSnapshot): ShellResult<Eviden
       if (!found.ok && found.error.code !== 'NOT_FOUND') return found;
       const deleted = !found.ok || 'deleted' in found.value;
       resolved.push({ sessionId, seq, gone: deleted });
-      if (found.ok && !('deleted' in found.value)) entries.push({ sessionId, event: found.value });
+      if (found.ok && !('deleted' in found.value)) live.push({ sessionId, event: found.value });
     }
     items.push({ id: item.id, type: item.fields.type, state: item.state, title: item.fields.title, line: item.fields.line, pinned: item.pinned, sources: resolved });
   }
-  return ok({ items, entries });
+  const entries = sourceEntries(run, live);
+  return entries.ok ? ok({ items, entries: entries.value }) : entries;
 }
 
 async function reviewRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOutcome> {

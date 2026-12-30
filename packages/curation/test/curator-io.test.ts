@@ -40,7 +40,7 @@ function event(seq: number, kind: EventKind, text: string, agent: ArchiveEvent['
 }
 
 function entry(index: number, ...events: readonly ArchiveEvent[]): readonly PackEntry[] {
-  return events.map(item => ({ sessionId: session(index), event: item }));
+  return events.map(item => ({ sessionId: session(index), event: item, trust: 1, agent: 'claude-code', estimated: false }));
 }
 
 function item(slug: string, over: Partial<ContextItem> = {}): ContextItem {
@@ -223,7 +223,8 @@ describe('curator input', () => {
   });
 
   test('refuses a stream beyond its bound', () => {
-    const many = Array.from({ length: 20_001 }, () => ({ sessionId: session(1), event: event(1, 'tool_use', '') }));
+    const [one] = entry(1, event(1, 'tool_use', ''));
+    const many = Array.from({ length: 20_001 }, () => one!);
     expect(packBatch(request(many))).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
   });
 
@@ -245,6 +246,89 @@ describe('curator input', () => {
     expect(batch.batch.get(`${session(1)}#9`)).toEqual({ deleted: true });
     expect(batch.sentItemIds.has(itemId('pinned-one'))).toBe(false);
     expect(batch.mode).toBe('review');
+  });
+});
+
+describe('one trust class in a pack, with date and agent', () => {
+  const of = (index: number, trust: 1 | 2 | 3, ...events: readonly ArchiveEvent[]): readonly PackEntry[] =>
+    entry(index, ...events).map(one => ({ ...one, trust, agent: trust === 1 ? 'claude-code' : 'codex' }));
+
+  test.each<RunMode>(['extract', 'review'])('a pack never mixes classes in %s mode, also when another class follows', mode => {
+    const entries = [...of(1, 2, event(1, 'user', 'One.'), event(2, 'assistant', 'Two.')), ...of(2, 3, event(1, 'user', 'Weak.')),
+      ...of(3, 2, event(1, 'user', 'Later.'))];
+    const batch = pack(request(entries, { mode }));
+
+    expect(batch.class).toBe(2);
+    expect(wire(batch).events.map(({ text }) => text)).toEqual(['One.', 'Two.']);
+    expect(batch.consumed).toBe(2);
+    expect(batch.ranges.map(range => range.sessionId)).toEqual([session(1)]);
+  });
+
+  test('rows that are not sent between two classes are consumed, and they give no class', () => {
+    const entries = [
+      ...of(1, 2, event(1, 'tool_use', 'Run.')),
+      ...of(2, 1, event(1, 'user', 'Strong.'), event(2, 'tool_result', 'Out.')),
+      ...of(3, 3, event(1, 'assistant', 'Left out.')).map(one => ({ ...one, excluded: true as const })),
+      ...of(4, 2, event(1, 'user', 'Weak.')),
+    ];
+    const batch = pack(request(entries));
+
+    expect(batch.class).toBe(1);
+    expect(batch.consumed).toBe(4);
+    expect(batch.citations.map(({ sessionId }) => sessionId)).toEqual([session(2)]);
+    expect(batch.ranges.map(({ sessionId, toSeq }) => [sessionId, toSeq]))
+      .toEqual([[session(1), 1], [session(2), 2], [session(3), 1]]);
+  });
+
+  test('a pack with no sent event names no class', () => {
+    expect(pack(request(of(1, 2, event(1, 'system', 'No.')))).class).toBeNull();
+  });
+
+  test('each sent event has its date to the minute in UTC and the name of its agent', () => {
+    const late = { ...event(2, 'assistant', 'Two.'), ts: '2026-12-20T23:59:59.999Z' };
+    const batch = pack(request(of(1, 2, event(1, 'user', 'One.'), late)));
+
+    expect(wire(batch).events).toEqual([
+      { cite: `${session(1)}#1`, kind: 'user', date: '2026-12-17T10:00Z', agent: 'codex', text: 'One.' },
+      { cite: `${session(1)}#2`, kind: 'assistant', date: '2026-12-20T23:59Z', agent: 'codex', text: 'Two.' },
+    ]);
+  });
+
+  test('a time that is estimated or can not be parsed is null', () => {
+    const entries = [
+      ...of(1, 1, event(1, 'user', 'One.')).map(one => ({ ...one, estimated: true })),
+      ...of(2, 1, { ...event(1, 'user', 'Two.'), ts: 'not a time' }),
+    ];
+
+    expect(wire(pack(request(entries))).events.map(({ date }) => date)).toEqual([null, null]);
+  });
+
+  test('the date and the agent count in the size of the input', () => {
+    const texts = Array.from({ length: 5 }, (_, index) => event(index + 1, 'user', 'y'.repeat(7_800)));
+    const named = (agent: string): PackedBatch => pack(request(of(1, 2, ...texts).map(one => ({ ...one, agent }))));
+    const long = named('a'.repeat(200));
+
+    expect(named('a').consumed).toBe(5);
+    expect(long.consumed).toBeLessThan(5);
+    expect(long.stdin.length).toBeLessThanOrEqual(MAX_INPUT_CHARS);
+  });
+
+  test('a joined prompt is one user event, and its range goes to its last piece', () => {
+    const [prompt] = of(1, 2, event(3, 'user', 'Keep every test small.'));
+    const batch = pack(request([{ ...prompt!, toSeq: 6 }]));
+
+    expect(batch.citations).toEqual([{ sessionId: session(1), seq: 3, kind: 'user' }]);
+    expect(batch.ranges).toEqual([{ sessionId: session(1), fromSeq: 3, toSeq: 6, userEvents: 1 }]);
+    expect(batch.userEvents).toBe(1);
+  });
+
+  test('the prompt says what date and agent are, which date wins and that a note is for each agent', () => {
+    expect(SYSTEM_PROMPT).toContain('Each event has cite, kind (user, assistant or summary), date, agent and text.');
+    expect(SYSTEM_PROMPT).toContain('date is the UTC time of the event, or null when it is not known.');
+    expect(SYSTEM_PROMPT).toContain('agent is the name of the agent program of its session.');
+    expect(SYSTEM_PROMPT).toContain('If two user events disagree, the one with the later date wins.');
+    expect(SYSTEM_PROMPT).toContain('A note is for the project and for each agent that works on it, so no note is about one agent program.');
+    expect(SYSTEM_PROMPT.length).toBeLessThanOrEqual(MAX_SYSTEM_PROMPT_CHARS);
   });
 });
 

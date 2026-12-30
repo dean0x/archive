@@ -267,7 +267,8 @@ function event(seq: number, text: string): ArchiveEvent {
 }
 
 function batchOf(text = 'Never mock the store.'): PackedBatch {
-  const packed = packBatch({ mode: 'extract', items: [], entries: [{ sessionId: SESSION, event: event(1, text) }] });
+  const entries = [{ sessionId: SESSION, event: event(1, text), trust: 1 as const, agent: 'claude-code', estimated: false }];
+  const packed = packBatch({ mode: 'extract', items: [], entries });
   if (!packed.ok) throw new Error(packed.error.code);
   return packed.value;
 }

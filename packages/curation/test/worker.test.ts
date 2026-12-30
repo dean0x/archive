@@ -6,6 +6,7 @@ import type { ErrorCode, FeedbackInput, SessionId } from '@internal/contract';
 import { describe, expect, it, vi } from 'vitest';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js';
 import { FULL_PACK_TOKEN_ESTIMATE as FULL } from '../src/core/daily-budget.js';
+import type { PackedBatch } from '../src/core/curator-io.js';
 import { INDEX_FILE } from '../src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
 import { parseItemId } from '../src/core/schema.js';
@@ -27,7 +28,8 @@ import { stoppedClock } from './fixtures/busy.js';
 import { itemId, put, ruleItem } from './fixtures/curation-store.js';
 import { useHomeTrap } from './fixtures/env.js';
 import { makeRig as makeHookRig } from './fixtures/hook-rig.js';
-import { sessionId } from './fixtures/real-archive.js';
+import { agentId, sessionId } from './fixtures/real-archive.js';
+import type { SideFacts } from './fixtures/real-archive.js';
 import {
   DAY, HOUR, LIMIT, MINUTE, SUBAGENT, T0, addLesson, answer, applied, cite, contradicted, createRig, fail, failArchive, good,
   hang, installFakeModel, sentSessions, startEnv, stopper, userCitations,
@@ -2160,5 +2162,291 @@ describe('AC-19 the review run', () => {
     expect(rig.requests.map(request => request.batch.mode)).toEqual(['review', 'review', 'review']);
     expect(countOf(rig, 'parked_batches')).toBe(0);
     expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: rig.time.now, reviewDue: false });
+  });
+});
+
+// ---- the sessions of all agents ----
+
+const texts = (label: string, count: number): string[] => Array.from({ length: count }, (_, at) => `${label} rule ${at + 1}.`);
+const onePiece = (seqs: readonly number[]) => seqs.map(seq => [seq, 1, 'later'] as const);
+
+/** A captured session of another agent. Each text is a prompt of one piece, stored as a system row. */
+function otherSession(rig: Rig, id: SessionId, prompts: readonly string[], facts: SideFacts = {}): void {
+  rig.writer.capture(id, prompts.map(text => ({ text, kind: 'system' as const })));
+  rig.writer.side(id, { prompts: onePiece(prompts.map((_, at) => at + 1)), ...facts });
+}
+
+const runLater = async (rig: Rig) => {
+  rig.advance(STAMP_WINDOW);
+  return rig.go();
+};
+/** A request carries the whole pack, although its type names only what the model child needs. */
+const packOf = (rig: Rig, at: number) => rig.requests[at]!.batch as PackedBatch;
+const classes = (rig: Rig) => rig.requests.map((_, at) => packOf(rig, at).class);
+const sentBy = (rig: Rig, at: number): Set<string> => new Set(sentSessions(rig.requests[at]!));
+const citesOf = (rig: Rig, at: number): string[] => packOf(rig, at).citations.map(one => `${one.sessionId}#${one.seq}`);
+const readOf = (rig: Rig, id: SessionId) => rig.tap.reads.filter(read => read.sessionId === id);
+const many = <T>(from: number, to: number, make: (index: number) => T): T[] =>
+  Array.from({ length: to - from + 1 }, (_, at) => make(from + at));
+const startedAt = (hour: number, minute: number): string =>
+  `2026-12-14T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:00Z`;
+
+describe('the first run takes the ten sessions that started last', () => {
+  it('passes each other listed session with no read, also one of Claude Code', async () => {
+    const rig = createRig();
+    for (let n = 1; n <= 12; n += 1) {
+      rig.writer.startAt(sessionId(n), startedAt(1, 30 - n));
+      rig.writer.capture(sessionId(n), [`Rule ${n}.`]);
+    }
+
+    await rig.go();
+
+    expect(sentBy(rig, 0)).toEqual(new Set(many(1, 10, sessionId)));
+    expect(positions(rig, [sessionId(11), sessionId(12)])).toEqual([[1, 1, 0], [1, 1, 0]]);
+    expect([...readOf(rig, sessionId(11)), ...readOf(rig, sessionId(12))]).toEqual([]);
+    expect(deliveryCursor(rig)).toBe(12);
+  });
+
+  it('takes the ten of all agents that may give notes, and no other session reaches a pack later', async () => {
+    const rig = createRig();
+    for (let n = 1; n <= 6; n += 1) {
+      rig.writer.startAt(sessionId(n), startedAt(2, n));
+      rig.writer.capture(sessionId(n), [`Mine rule ${n}.`]);
+    }
+    for (let n = 1; n <= 30; n += 1) {
+      rig.writer.startAt(agentId(n), startedAt(1, n));
+      otherSession(rig, agentId(n), texts(`Other ${n}`, 2), n > 10 ? { notes: 'skip' } : {});
+    }
+
+    await rig.go();
+    await runLater(rig);
+    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'few-events' });
+
+    expect(classes(rig)).toEqual([1, 2]);
+    expect(sentBy(rig, 0)).toEqual(new Set(many(1, 6, sessionId)));
+    expect(sentBy(rig, 1)).toEqual(new Set(many(7, 10, agentId)));
+    expect(positions(rig, many(1, 6, agentId))).toEqual(many(1, 6, () => [2, 2, 0]));
+    expect(rig.tap.reads.filter(read => [...many(1, 6, agentId), ...many(11, 30, agentId)].includes(read.sessionId as SessionId)))
+      .toEqual([]);
+    expect(deliveryCursor(rig)).toBe(16);
+  });
+});
+
+describe('one trust class in each run', () => {
+  it('sends class 1 first, although class 2 has more and was captured first', async () => {
+    const rig = createRig();
+    otherSession(rig, agentId(1), texts('Other', 8));
+    rig.writer.capture(sessionId(1), texts('Mine', 5));
+
+    await rig.go();
+    expect(deliveryCursor(rig)).toBe(0);
+    await runLater(rig);
+
+    expect(classes(rig)).toEqual([1, 2]);
+    expect(sentBy(rig, 0)).toEqual(new Set([sessionId(1)]));
+    expect(sentBy(rig, 1)).toEqual(new Set([agentId(1)]));
+    expect(deliveryCursor(rig)).toBe(2);
+    expect(readOf(rig, sessionId(1)).some(read => read.kinds.includes('system'))).toBe(false);
+    expect(readOf(rig, agentId(1)).map(read => read.kinds)).toEqual([['user', 'assistant', 'summary', 'system']]);
+  });
+
+  it('sends class 2 while class 1 has one message, and that message waits', async () => {
+    const rig = createRig();
+    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    otherSession(rig, agentId(1), texts('Other', 5));
+
+    await rig.go();
+
+    expect(classes(rig)).toEqual([2]);
+    expect(sentBy(rig, 0)).toEqual(new Set([agentId(1)]));
+    expect(readOf(rig, sessionId(1)).filter(read => read.kinds.length > 1)).toEqual([]);
+    expect(positions(rig, [sessionId(1)])).toEqual([[1, 0, 1]]);
+    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'few-events' });
+  });
+
+  it('makes no call when no class has five messages of its own', async () => {
+    const rig = createRig();
+    rig.writer.capture(sessionId(1), texts('Mine', 4));
+    otherSession(rig, agentId(1), texts('Other', 4));
+    otherSession(rig, agentId(2), texts('Weak', 4), { agent: 'crush' });
+
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'few-events' });
+
+    expect(rig.requests).toHaveLength(0);
+    expect(positions(rig, [agentId(1), agentId(2)])).toEqual([]);
+  });
+
+  it('refuses the note of a class 3 pack that cites a session of class 1', async () => {
+    const rig = createRig();
+    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    otherSession(rig, agentId(1), texts('Weak', 5), { agent: 'crush' });
+    rig.script(answer(() => [addLesson([cite(sessionId(1), 1), cite(agentId(1), 1)])]));
+
+    const outcome = await rig.go();
+
+    expect(classes(rig)).toEqual([3]);
+    expect(outcome).toMatchObject({ status: 'failed', reason: 'CURATION_EVIDENCE' });
+    expect(rig.snapshot().items).toEqual([]);
+  });
+
+  it('keeps the 20 newest sessions of class 3 that wait, and passes the older ones', async () => {
+    const rig = createRig();
+    await rig.go();
+    rig.writer.capture(sessionId(1), texts('Mine', 5));
+    for (let n = 1; n <= 25; n += 1) otherSession(rig, agentId(n), texts(`Weak ${n}`, 1), { agent: 'crush' });
+
+    await runLater(rig);
+
+    expect(classes(rig)).toEqual([1]);
+    expect(positions(rig, many(1, 5, agentId))).toEqual(many(1, 5, () => [1, 1, 0]));
+    expect(positions(rig, many(6, 25, agentId))).toEqual([]);
+    await runLater(rig);
+    expect(sentBy(rig, 1)).toEqual(new Set(many(6, 25, agentId)));
+  });
+});
+
+describe('old and weak sessions never hide a new one', () => {
+  it('leaves 1,100 sessions with skip out of the list', async () => {
+    const rig = createRig();
+    rig.writer.capture(sessionId(1), texts('Old', 1));
+    await rig.go();
+    rig.writer.bare(many(1, 1_100, agentId), { notes: 'skip' });
+    rig.writer.capture(sessionId(2), texts('New', 4));
+
+    await runLater(rig);
+
+    expect(sentBy(rig, 0)).toEqual(new Set([sessionId(1), sessionId(2)]));
+  }, 120_000);
+
+  it('passes a weak session at the start of a full list, so a new session is seen', async () => {
+    const rig = createRig();
+    await rig.go();
+    otherSession(rig, agentId(1), texts('Weak', 1));
+    rig.writer.bare(many(2, 1_001, agentId));
+    rig.writer.capture(sessionId(1), texts('New', 5));
+
+    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(positions(rig, [agentId(1)])).toEqual([[1, 1, 0]]);
+    expect(deliveryCursor(rig)).toBe(1_000);
+    await runLater(rig);
+
+    expect(sentBy(rig, 0)).toEqual(new Set([sessionId(1)]));
+  }, 120_000);
+});
+
+describe('the prompts of another agent', () => {
+  it('does not count or send a prompt that was undone after a run', async () => {
+    const rig = createRig();
+    otherSession(rig, agentId(1), texts('Other', 4));
+    expect(await rig.go()).toMatchObject({ reason: 'few-events' });
+    const add = (seq: number): void => {
+      rig.writer.capture(agentId(1), [{ text: `Other rule ${seq}.`, kind: 'system' }]);
+      rig.writer.side(agentId(1), { prompts: onePiece(many(1, seq, at => at)), undone: [[2, 2]] });
+    };
+
+    add(5);
+    expect(await runLater(rig)).toMatchObject({ reason: 'few-events' });
+    add(6);
+    await runLater(rig);
+
+    expect(citesOf(rig, 0)).toEqual([1, 3, 4, 5, 6].map(seq => `${agentId(1)}#${seq}`));
+    expect(rig.requests[0]!.batch.stdin).not.toContain('Other rule 2.');
+  });
+
+  it('sends a prompt of four pieces one time, also when a page or a run ends inside it', async () => {
+    const rig = createRig({ limits: { eventPage: 2 } });
+    const pieces = (label: string) => [label, 'in ', 'four ', 'parts.'].map(text => ({ text: `${text}`, kind: 'system' as const }));
+    const singles = (label: string) => texts(label, 5).map(text => ({ text, kind: 'system' as const }));
+    rig.writer.capture(agentId(1), [
+      ...pieces('Alpha '), ...singles('Early').slice(1),
+      ...many(1, 30, at => ({ text: `Reply ${at}.`, kind: 'assistant' as const })),
+      ...pieces('Bravo '), ...singles('Late'),
+    ]);
+    rig.writer.side(agentId(1), {
+      prompts: [[1, 4, 'later'], ...onePiece([5, 6, 7, 8]), [39, 4, 'later'], ...onePiece([43, 44, 45, 46, 47])],
+    });
+
+    await rig.go();
+    expect(positions(rig, [agentId(1)])).toEqual([[38, 38, 0]]);
+    await runLater(rig);
+
+    const [first, second] = rig.requests.map(request => request.batch.stdin);
+    expect(first).toContain('Alpha in four parts.');
+    expect(first).not.toContain('Bravo');
+    expect(second).toContain('Bravo in four parts.');
+    const cites = [...citesOf(rig, 0), ...citesOf(rig, 1)];
+    expect(cites).toHaveLength(41);
+    expect(new Set(cites).size).toBe(41);
+  });
+
+  it('leaves a session out of the run that the origins do not name, with no fault', async () => {
+    const rig = createRig({
+      archive: {
+        sessionOrigins: (p, ids) => {
+          const found = archive.sessionOrigins(p, ids);
+          return found.ok ? ok(new Map([...found.value].filter(([id]) => id !== agentId(1)))) : found;
+        },
+      },
+    });
+    otherSession(rig, agentId(1), texts('Gone', 5));
+    rig.writer.capture(sessionId(1), texts('Mine', 5));
+
+    await rig.go();
+
+    expect(sentBy(rig, 0)).toEqual(new Set([sessionId(1)]));
+    expect(positions(rig, [agentId(1)])).toEqual([]);
+    expect(rig.tap.calls.sessionOrigins).toBe(1);
+    expect(rig.errorCodes()).not.toContain('NOT_FOUND');
+  });
+
+  it('ends the run when the origins can not be read', async () => {
+    const rig = createRig({ archive: { sessionOrigins: () => err('IO_ERROR') } });
+    rig.writer.capture(sessionId(1), texts('Mine', 5));
+
+    expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'IO_ERROR' });
+    expect(rig.requests).toHaveLength(0);
+    expect(positions(rig, [sessionId(1)])).toEqual([]);
+  });
+});
+
+describe('a review of notes with sources of more than one class', () => {
+  const sourced = (slug: string, id: SessionId, seq: number): ItemWrite => ({
+    kind: 'put', item: ruleItem(slug, 'lesson', `A line of ${slug}.`, { sources: [{ sessionId: id, gone: false }] }),
+    evidence: [cite(id, seq)],
+  });
+  const review = (rig: Rig, items: readonly ItemWrite[]) => {
+    storeWrites(rig, { items: [...items], budget: { reviewDue: true } });
+    return rig.go();
+  };
+
+  it('sends only the sources of the strongest class that is there', async () => {
+    const rig = createRig();
+    otherSession(rig, agentId(1), texts('Other', 1));
+    rig.writer.capture(sessionId(1), texts('Mine', 1));
+
+    await review(rig, [sourced('other', agentId(1), 1), sourced('mine', sessionId(1), 1)]);
+
+    expect(rig.requests[0]!.batch.mode).toBe('review');
+    expect(classes(rig)).toEqual([1]);
+    expect(citesOf(rig, 0)).toEqual([`${sessionId(1)}#1`]);
+    expect(rig.requests[0]!.batch.stdin).not.toContain('Other rule 1.');
+    expect([...rig.requests[0]!.batch.sentItemIds]).toHaveLength(2);
+  });
+
+  it('sends a prompt source of class 2 whole, and nothing of a source that may not be sent', async () => {
+    const rig = createRig();
+    rig.writer.capture(agentId(1), ['Keep ', 'every test ', 'small.'].map(text => ({ text, kind: 'system' as const })));
+    rig.writer.side(agentId(1), { prompts: [[1, 3, 'later']] });
+    otherSession(rig, agentId(2), texts('Skipped', 1), { notes: 'skip' });
+    otherSession(rig, agentId(3), texts('Unmarked', 1), { prompts: [[1, 1, 'no']] });
+
+    await review(rig, [sourced('whole', agentId(1), 1), sourced('skipped', agentId(2), 1), sourced('unmarked', agentId(3), 1)]);
+
+    expect(classes(rig)).toEqual([2]);
+    expect(citesOf(rig, 0)).toEqual([`${agentId(1)}#1`]);
+    expect(rig.requests[0]!.batch.stdin).toContain('"kind":"user"');
+    expect(rig.requests[0]!.batch.stdin).toContain('Keep every test small.');
+    expect(rig.tap.calls.sessionOrigins).toBe(1);
+    expect(rig.tap.calls.readEvents).toBe(1);
   });
 });
