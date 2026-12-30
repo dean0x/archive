@@ -60,7 +60,7 @@ export interface Lifecycle {
   readonly install: Install;
   /** The line of `init` while no runner is set, or undefined. It reads the two records only. */
   readonly openRunnerNote: (p: ProjectRef) => string | undefined;
-  readonly setCuratorModel:(p: ProjectRef, model: CuratorModel) => Result<boolean>;
+  readonly setCuratorModel: (p: ProjectRef, model: CuratorModel) => Result<boolean>;
   readonly uninstall: Uninstall;
   readonly doctor: Doctor<DoctorReport>;
   readonly purgeParticipant: PurgeParticipant;

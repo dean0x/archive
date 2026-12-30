@@ -1,7 +1,9 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { NAMES, err } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
@@ -27,6 +29,7 @@ import type { StandIns } from './fixtures/stand-ins.js';
 useHomeTrap();
 
 const T0 = 1_700_000_000_000;
+const LOCK_PROCESS = fileURLToPath(new URL('./fixtures/lock-process.mjs', import.meta.url));
 
 function good<T>(result: ShellResult<T>): T {
   if (!result.ok) throw new Error(result.error.code);
@@ -414,24 +417,30 @@ describe('the note of an open choice for init', () => {
 });
 
 describe('the writer transaction of the records', () => {
-  /** Hold the writer lock of the store, as a worker in its commit does. */
-  function locked<T>(env: TestProject, run: () => T): T {
-    const db = new DatabaseSync(join(env.curationDir, 'curation.db'));
+  /** Hold the writer lock of the store in another process, as a worker in its commit does. */
+  async function locked<T>(env: TestProject, run: () => T): Promise<T> {
+    const holder = spawn(process.execPath, [LOCK_PROCESS, join(env.curationDir, 'curation.db')], {
+      stdio: ['pipe', 'pipe', 'ignore'], timeout: 30_000, killSignal: 'SIGKILL',
+    });
+    const closed = once(holder, 'close');
     try {
-      db.exec('BEGIN IMMEDIATE');
+      // A holder that fails closes its output with no line, so the wait always ends.
+      const first = await Promise.race([once(holder.stdout, 'data'), closed]);
+      expect(String(first[0])).toBe('held\n');
       return run();
     } finally {
-      db.close();
+      holder.stdin.end();
+      await closed;
     }
   }
 
-  it('changes no record while another writer holds the store, and changes it when the writer is gone', () => {
+  it('says that the store is busy and changes no record while another process writes, and changes it afterwards', async () => {
     const env = createTestProject();
     const programs = standIns('claude', 'codex');
     good(install(env.project, depsFor(programs)));
     const before = snapshot(env);
 
-    expect(codeOf(locked(env, () => choose(env, programs, { agent: 'codex' })))).not.toBe('ok');
+    expect(codeOf(await locked(env, () => choose(env, programs, { agent: 'codex' })))).toBe('LOCK_BUSY');
     expect(snapshot(env)).toEqual(before);
 
     expect(good(choose(env, programs, { agent: 'codex' }))).toEqual({ store: 'unchanged', record: 'written' });
