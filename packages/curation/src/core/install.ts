@@ -93,12 +93,6 @@ export function pathDirectories(value: string | undefined): readonly string[] {
   return [...seen];
 }
 
-/** True when `path` is `root` or lies below it. Both are physical absolute paths. */
-export function isInside(root: string, path: string): boolean {
-  const base = root.endsWith('/') ? root : `${root}/`;
-  return path === root || path.startsWith(base);
-}
-
 /** The version number of `claude --version`: the first word of the first line, if it is digits and dots only. */
 export function parseVersion(output: string): string | undefined {
   const word = output.split('\n', 1)[0]?.trim().split(/\s+/u, 1)[0];

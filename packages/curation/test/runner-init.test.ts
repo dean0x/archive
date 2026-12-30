@@ -76,12 +76,12 @@ function snapshot(env: TestProject): Record<string, string | undefined> {
 
 /** The values that the second record of a fixed runner holds for the program at `path`. */
 function fixedValues(env: TestProject, path: string, agent: string, extra: Record<string, string> = {}): unknown {
-  const { dev, ino } = unwrap(executableIdentity(env.project, path));
+  const { dev, ino } = unwrap(executableIdentity(env.project, archive, path));
   return { v: 1, agent, path, dev, ino, ...extra };
 }
 
 function claudeValues(env: TestProject, path: string): unknown {
-  return JSON.parse(new TextDecoder().decode(encodeInstallRecord(unwrap(executableIdentity(env.project, path))))) as unknown;
+  return JSON.parse(new TextDecoder().decode(encodeInstallRecord(unwrap(executableIdentity(env.project, archive, path))))) as unknown;
 }
 
 function choose(env: TestProject, programs: StandIns, choice: RunnerChoice, over: Partial<InstallDeps> = {}) {
@@ -97,7 +97,7 @@ describe('init with no choice', () => {
     expect(good(install(env.project, depsFor(programs)))).toEqual({ store: 'created', record: 'written' });
 
     const written = textOf(recordPath(env, INSTALL_RECORD_NAME));
-    const identity = unwrap(executableIdentity(env.project, claude.path));
+    const identity = unwrap(executableIdentity(env.project, archive, claude.path));
     expect(written).toBe(new TextDecoder().decode(encodeInstallRecord(identity)));
     expect(records(env).second).toBeUndefined();
     const before = snapshot(env);

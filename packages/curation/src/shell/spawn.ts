@@ -11,7 +11,7 @@ import type { TokenUsage } from '../core/envelope.js';
 import { logCuratorCall } from './errlog.js';
 import { curationErr, refusalsIn, refused } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { isInside, versionAtLeast } from '../core/install.js';
+import { versionAtLeast } from '../core/install.js';
 import type { AnswerForm, InstallRecord } from '../core/install.js';
 import type { Refusals } from '../core/refusal.js';
 import { CLAUDE_CODE, CURATOR_ARGV } from '../core/runners.js';
@@ -20,7 +20,8 @@ import type { CuratorDelta } from '../core/schema.js';
 import { createWorkFile, createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
 import type { FileIdentity } from './fsguard.js';
 import { randomSuffix } from './guarded-file.js';
-import { safeConfigDirectory, safeSearchPath } from './executable.js';
+import { checkOutside, safeConfigDirectory, safeSearchPath } from './executable.js';
+import type { FolderArchive } from './executable.js';
 import { validateExecutable } from './install.js';
 import type { EnvMap } from './install.js';
 import { readCuratorModel } from './model-config.js';
@@ -63,15 +64,17 @@ export type TrustedCheck = (p: ProjectRef) => Result<InstallRecord>;
  * the project), and the call is refused when none is left, so no child searches its working folder. The config folder
  * of the program passes as its physical path when it is safe, and stays out when it is not.
  */
-function baseEnv(p: ProjectRef, source: EnvMap, configDirVariable: string): Result<Record<string, string>> {
-  const searchPath = safeSearchPath(p, source.PATH);
+function baseEnv(
+  p: ProjectRef, archive: FolderArchive, source: EnvMap, configDirVariable: string,
+): Result<Record<string, string>> {
+  const searchPath = safeSearchPath(p, archive, source.PATH);
   if (!searchPath.ok) return searchPath;
   const env: Record<string, string> = { PATH: searchPath.value };
   for (const key of BASE_ENV_KEYS) {
     const value = source[key];
     if (typeof value === 'string' && value !== '' && !value.includes('\0')) env[key] = value;
   }
-  const config = safeConfigDirectory(p, source[configDirVariable]);
+  const config = safeConfigDirectory(p, archive, source[configDirVariable]);
   if (config !== undefined) env[configDirVariable] = config;
   env[NAMES.internalEnv] = '1';
   return ok(env);
@@ -83,7 +86,7 @@ function baseEnv(p: ProjectRef, source: EnvMap, configDirVariable: string): Resu
 export type VersionRunner = (p: ProjectRef) => Result<string>;
 
 export interface VersionDeps {
-  readonly archive: Pick<ArchivePort, 'readAnchorSibling'>;
+  readonly archive: Pick<ArchivePort, 'projectFolders' | 'readAnchorSibling'>;
   /** Only the variables of the base environment are read from it. */
   readonly env: () => EnvMap;
   /** The default is the row of Claude Code. */
@@ -104,7 +107,7 @@ export function createVersionRunner(deps: VersionDeps): VersionRunner {
     const trusted = check(p);
     if (!trusted.ok) return trusted;
     const { path } = trusted.value;
-    const env = baseEnv(p, deps.env(), runner.env.configDirVariable);
+    const env = baseEnv(p, deps.archive, deps.env(), runner.env.configDirVariable);
     if (!env.ok) return env;
     try {
       const stdout = execFileSync(path, ['--version'], {
@@ -148,7 +151,7 @@ export function createSignInCheck(deps: SignInDeps): (p: ProjectRef) => ShellRes
   return p => {
     const trusted = trustedCheck(p);
     if (!trusted.ok) return trusted;
-    const env = baseEnv(p, deps.env(), runner.env.configDirVariable);
+    const env = baseEnv(p, deps.archive, deps.env(), runner.env.configDirVariable);
     if (!env.ok) return env;
     return askSignIn(check, trusted.value.path, { ...env.value, ...runner.env.switches });
   };
@@ -173,7 +176,7 @@ export interface CuratorLimits {
 }
 
 export interface CuratorDeps {
-  readonly archive: Pick<ArchivePort, 'readAnchorSibling' | 'scanSecrets' | 'guardPath'>;
+  readonly archive: Pick<ArchivePort, 'projectFolders' | 'readAnchorSibling' | 'scanSecrets' | 'guardPath'>;
   /** The environment of the call. The default is `process.env`. `TMPDIR` is the temp root of the working folder, `/tmp` when unset. */
   readonly env?: () => EnvMap;
   /** The program of the call. The default is the row of Claude Code. */
@@ -265,7 +268,8 @@ function openFolder(p: ProjectRef, source: EnvMap, deps: Resolved): ShellResult<
   const configured = source.TMPDIR;
   const root = inspectTempRoot(typeof configured === 'string' && configured !== '' ? configured : DEFAULT_TEMP_ROOT);
   if (!root.ok) return root;
-  if (isInside(p.root, root.value)) return err('UNTRUSTED_FILE');
+  const outside = checkOutside(p, deps.archive, root.value);
+  if (!outside.ok) return outside;
   const suffix = deps.nameSuffix();
   if (!SUFFIX.test(suffix)) return err('BAD_INPUT');
   const path = join(root.value, `${FOLDER_PREFIX}${suffix}`);
@@ -327,7 +331,7 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started & {
   const model = readCuratorModel(request.p, { archive: realArchive, stages: noStages, busyMs: DEFAULT_BUSY_MS }, runner.agent);
   if (!model.ok) return model;
   const source = deps.env();
-  const base = baseEnv(request.p, source, runner.env.configDirVariable);
+  const base = baseEnv(request.p, deps.archive, source, runner.env.configDirVariable);
   if (!base.ok) return base;
   const form = runner.formOf(version);
   const asked = { model: model.value ?? runner.defaultModel ?? undefined, provider: deps.provider };

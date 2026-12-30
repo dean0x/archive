@@ -87,7 +87,7 @@ function probeOf(
     return child;
   };
   const deps: CuratorDeps = {
-    archive: rig.tap.archive, env: () => source, runner, trusted: p => executableIdentity(p, program),
+    archive: rig.tap.archive, env: () => source, runner, trusted: p => executableIdentity(p, rig.tap.archive, program),
     spawn: startWith(extra), limits: LIMITS,
   };
   return { scratch, model, rig, source, deps, startWith, pids };

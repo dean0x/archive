@@ -45,7 +45,7 @@ function openRig(...names: readonly RunnerAgent[]): Rig {
 }
 
 const identityOf = (rig: Rig, programs: StandIns, name: ProgramName) =>
-  unwrap(locateProgram(rig.project.project, name, programs.path()));
+  unwrap(locateProgram(rig.project.project, rig.tap.archive, name, programs.path()));
 
 /** A project whose fixed runner is Codex or Pi, with its stand-in. */
 function fixedRig(programs: StandIns, agent: 'codex' | 'pi', provider?: string): Rig {

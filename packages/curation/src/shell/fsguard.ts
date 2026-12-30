@@ -1,6 +1,6 @@
 import {
   closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, opendirSync,
-  readSync, readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync,
+  readSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { dirname, isAbsolute, join, normalize } from 'node:path';
@@ -547,6 +547,19 @@ export function physicalPath(path: string): Result<string> {
     return ok(realpathSync(path));
   } catch {
     return err('UNTRUSTED_FILE');
+  }
+}
+
+/**
+ * The device and inode of what `path` names, with every link followed, or `undefined` when nothing is there. Two
+ * paths to one folder give the same text, also with another case of letters on a disk that ignores the case.
+ */
+export function diskIdentity(path: string): Result<string | undefined> {
+  try {
+    const { dev, ino } = statSync(path, { bigint: true });
+    return ok(`${dev}:${ino}`);
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('UNTRUSTED_FILE');
   }
 }
 

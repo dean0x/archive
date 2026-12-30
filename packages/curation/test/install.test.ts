@@ -14,7 +14,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CurationResult, ShellResult } from '../src/core/errors.js';
 import { HINT_FILE, INDEX_FILE, MARKER_FILE } from '../src/core/hook-files.js';
 import {
-  INSTALL_RECORD_NAME, encodeInstallRecord, isInside, isPhysicalPath, parseInstallRecord, parseVersion, pathDirectories,
+  INSTALL_RECORD_NAME, encodeInstallRecord, isPhysicalPath, parseInstallRecord, parseVersion, pathDirectories,
 } from '../src/core/install.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
 import { RUNNER_RECORD_NAME } from '../src/core/runner-record.js';
@@ -199,10 +199,7 @@ describe('core', () => {
     expect(pathDirectories(many)).toHaveLength(64);
   });
 
-  it('tells a path inside a folder from a sibling with the same prefix, and reads digits and dots only as a version', () => {
-    expect(isInside('/p/root', '/p/root/bin/claude')).toBe(true);
-    expect(isInside('/p/root', '/p/root')).toBe(true);
-    expect(isInside('/p/root', '/p/root-other/claude')).toBe(false);
+  it('refuses a path that is not in normal form, and reads digits and dots only as a version', () => {
     expect(isPhysicalPath('/a//b')).toBe(false);
     expect(parseVersion('2.1.12 (Claude Code)\n')).toBe('2.1.12');
     expect(parseVersion('version 2.1.12')).toBeUndefined();

@@ -12,6 +12,7 @@ import type { Runner } from '../core/runners.js';
 import { readRunnerState, rowsOf } from './runner-choice.js';
 import { doctor as runDoctor } from './doctor.js';
 import type { DoctorDeps, DoctorReport } from './doctor.js';
+import { askingFoldersOnce } from './executable.js';
 import { git as realGit } from './git.js';
 import type { GitPort } from './git.js';
 import { findRunner, install as installCuration, uninstall as uninstallCuration, validateExecutable as validateRecord } from './install.js';
@@ -89,7 +90,8 @@ function configDisplayPath(projectRoot: string, checkout: string): string {
 }
 
 export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
-  const archive = options.archive ?? realArchive;
+  // The cli loads one lifecycle for one command, so its calls share one answer about the project folders.
+  const archive = askingFoldersOnce(options.archive ?? realArchive);
   const env = options.env ?? (() => process.env);
   const base = {
     archive, stages: options.stages ?? noStages, now: options.now ?? Date.now, busyMs: options.busyMs ?? DEFAULT_BUSY_MS,

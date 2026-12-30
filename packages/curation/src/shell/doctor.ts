@@ -35,7 +35,7 @@ import { readIdentity, readRunnerWait } from './store.js';
 export type Check = 'ok' | ErrorCode;
 
 export interface DoctorDeps extends SwitchEnv {
-  readonly archive: Pick<ArchivePort, 'guardPath' | 'checkClaudeDir' | 'scanSecrets' | 'readAnchorSibling'>;
+  readonly archive: Pick<ArchivePort, 'guardPath' | 'checkClaudeDir' | 'projectFolders' | 'scanSecrets' | 'readAnchorSibling'>;
   /** The environment of the call: the checkout folder and the recursion guard are read from it. */
   readonly env: () => EnvMap;
   readonly cwd?: () => string;

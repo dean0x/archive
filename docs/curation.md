@@ -7,7 +7,7 @@ The curator reads your past sessions in the background. It keeps a short list of
 - A Git project. Curation does not start in a folder without Git. `init` still succeeds there unless you give a curator or a curator model.
 - Claude Code 2.1.286 or later. With an older version, `doctor` shows `CURATION_VERSION`.
 - A Claude Code that is signed in. The curator passes no API key or token from your environment to Claude Code. With only an API key, the archive writes no lessons. Recall works without the curator.
-- A trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project.
+- A trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project. Each linked worktree is part of the project.
 
 In a Git project, `init` also installs curation. If `init` finds no `claude` file, it still succeeds. It says that the lessons will use Claude Code when it is signed in, and the lessons wait until then. The curator takes `claude` from your search path at its next run. If `claude` is there and fails a check, such as its owner or its mode, `init` stops with a code.
 

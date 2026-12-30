@@ -22,6 +22,7 @@ it('binds only the required public archive functions', async () => {
     currentCursor: publicArchive.currentCursor,
     listSessions: publicArchive.listSessions,
     listRecentSessions: publicArchive.listRecentSessions,
+    projectFolders: publicArchive.projectFolders,
     readEvents: publicArchive.readEvents,
     sessionOrigins: publicArchive.sessionOrigins,
     copyGroups: publicArchive.copyGroups,

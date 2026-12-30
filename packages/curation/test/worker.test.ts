@@ -274,7 +274,8 @@ describe('the deps of a production run', () => {
   it('wire the real archive, the real timers and the 300-second watchdog unless a test replaces them', () => {
     const deps = createWorkerDeps();
 
-    expect(deps.archive).toBe(archive);
+    // The call for the project folders keeps its answer for the run.
+    expect(deps.archive).toEqual({ ...archive, projectFolders: expect.any(Function) });
     expect(deps.timers).toBe(realTimers);
     expect(deps.stages).toBe(noStages);
     expect(deps.pid).toBe(process.pid);

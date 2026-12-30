@@ -306,7 +306,7 @@ describe('no second path guard', () => {
   // TP-159
   it('limits executable.ts to the checks of a file outside the project, which no project path guard covers', () => {
     const used = importsOf(join(SRC, 'shell/executable.ts')).filter(ref => /(^|\/)fsguard\.js$/u.test(ref.spec)).flatMap(ref => ref.names);
-    expect([...used].sort()).toEqual(['findOnPath', 'inspectExecutable', 'launcherTarget', 'physicalPath']);
+    expect([...used].sort()).toEqual(['diskIdentity', 'findOnPath', 'inspectExecutable', 'launcherTarget', 'physicalPath']);
   });
 
   // TP-159

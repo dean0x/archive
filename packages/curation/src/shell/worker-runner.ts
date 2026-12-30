@@ -10,6 +10,7 @@ import type { WriteGuard } from './store.js';
 import { guardedWrite, setRunnerWait } from './store.js';
 import type { Store, StoreDeadline } from './db.js';
 import { locateProgram } from './executable.js';
+import type { FolderArchive } from './executable.js';
 import { validateRunner } from './install.js';
 import type { EnvMap } from './install.js';
 import { applyChange, programChange, readRunnerState } from './runner-choice.js';
@@ -25,7 +26,7 @@ export type BoundRunner = Required<Pick<CuratorDeps, 'runner' | 'trusted'>> & Pi
 
 /** The parts of the call of the fixed runner, or undefined when no runner is set. */
 export function boundRunner(
-  p: ProjectRef, archive: ReadArchive, table: readonly Runner[] = RUNNERS,
+  p: ProjectRef, archive: ReadArchive & FolderArchive, table: readonly Runner[] = RUNNERS,
 ): ShellResult<BoundRunner | undefined> {
   const state = readRunnerState(p, archive);
   if (!state.ok) return state;
@@ -41,7 +42,7 @@ export function boundRunner(
 }
 
 export interface ChoiceDeps {
-  readonly archive: ReadArchive;
+  readonly archive: ReadArchive & FolderArchive;
   readonly env: () => EnvMap;
   /** The default is the table of the supported programs. */
   readonly runners?: readonly Runner[] | undefined;
@@ -61,7 +62,7 @@ export function chooseProgram(p: ProjectRef, names: readonly RunnerAgent[], deps
   for (const agent of names) {
     const runner = runnerOf(agent, deps.runners);
     if (runner === undefined || runner.choiceCheck === null) continue;
-    const found = locateProgram(p, runner.program, deps.env().PATH);
+    const found = locateProgram(p, deps.archive, runner.program, deps.env().PATH);
     if (!found.ok) {
       if (found.error.code === 'NOT_FOUND') continue;
       return found;

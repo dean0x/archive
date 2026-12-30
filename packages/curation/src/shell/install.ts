@@ -29,7 +29,7 @@ export type EnvMap = Readonly<Record<string, string | undefined>>;
 
 export interface InstallDeps extends SwitchEnv {
   readonly archive: Pick<ArchivePort,
-    'guardPath' | 'readAnchorSibling' | 'removeAnchorSibling' | 'scanSecrets' | 'writeAnchorSibling'>;
+    'guardPath' | 'projectFolders' | 'readAnchorSibling' | 'removeAnchorSibling' | 'scanSecrets' | 'writeAnchorSibling'>;
   /** The search path and the consent file variable are read from it. */
   readonly env: () => EnvMap;
   /** The working folder of `init`. The devflow switch runs for the checkout that holds it. */
@@ -46,7 +46,7 @@ export interface RunnerChoice {
 }
 
 export interface RecordDeps {
-  readonly archive: Pick<ArchivePort, 'readAnchorSibling'>;
+  readonly archive: Pick<ArchivePort, 'projectFolders' | 'readAnchorSibling'>;
 }
 
 /** What an install changed. Each part says `unchanged` when the call wrote nothing there. */
@@ -114,10 +114,10 @@ function providerFits(agent: RunnerAgent, provider: string | undefined): boolean
  * nothing. A name with no row is `BAD_INPUT`.
  */
 export function findRunner(
-  p: Pick<ProjectRef, 'root'>, deps: Pick<InstallDeps, 'env' | 'runners'>, agent: string,
+  p: Pick<ProjectRef, 'root'>, deps: Pick<InstallDeps, 'archive' | 'env' | 'runners'>, agent: string,
 ): ShellResult<InstallRecord> {
   const row = runnerOf(agent, deps.runners);
-  return row === undefined ? err('BAD_INPUT') : locateProgram(p, row.program, deps.env().PATH);
+  return row === undefined ? err('BAD_INPUT') : locateProgram(p, deps.archive, row.program, deps.env().PATH);
 }
 
 function planChoice(p: ProjectRef, deps: InstallDeps, choice: RunnerChoice, managed: boolean): ShellResult<RecordChange> {
@@ -133,7 +133,7 @@ function planChoice(p: ProjectRef, deps: InstallDeps, choice: RunnerChoice, mana
 function planFixed(p: ProjectRef, deps: InstallDeps, agent: RunnerAgent, provider: string | undefined): ShellResult<RecordChange | undefined> {
   const row = runnerOf(agent, deps.runners);
   if (row === undefined) return ok(undefined);
-  const found = locateProgram(p, row.program, deps.env().PATH);
+  const found = locateProgram(p, deps.archive, row.program, deps.env().PATH);
   if (!found.ok) return found.error.code === 'NOT_FOUND' ? ok(undefined) : found;
   return ok(programChange(agent, found.value, provider));
 }
@@ -145,7 +145,7 @@ function planFixed(p: ProjectRef, deps: InstallDeps, agent: RunnerAgent, provide
 function planFirst(p: ProjectRef, deps: InstallDeps, managed: boolean): ShellResult<RecordChange | undefined> {
   const choosable = (deps.runners ?? RUNNERS).filter(row => row.choiceCheck !== null && (!managed || row.agent === 'claude-code'));
   for (const { agent, program } of choosable) {
-    const found = locateProgram(p, program, deps.env().PATH);
+    const found = locateProgram(p, deps.archive, program, deps.env().PATH);
     if (found.ok) return ok(programChange(agent, found.value));
     if (found.error.code !== 'NOT_FOUND') return found;
   }
@@ -232,7 +232,7 @@ export function validateExecutable(p: ProjectRef, deps: RecordDeps): Result<Inst
   if (!bytes.ok) return bytes;
   if (bytes.value === undefined) return err('NOT_FOUND');
   const recorded = parseInstallRecord(bytes.value);
-  return recorded.ok ? checkRecorded(p, recorded.value) : recorded;
+  return recorded.ok ? checkRecorded(p, deps.archive, recorded.value) : recorded;
 }
 
 /** `validateExecutable` for the fixed runner `agent`, whose record is the second one unless it is Claude Code. */
@@ -241,7 +241,7 @@ export function validateRunner(p: ProjectRef, agent: RunnerAgent, deps: RecordDe
   const state = readRunnerState(p, deps.archive);
   if (!state.ok) return state;
   if (state.value.kind !== 'fixed' || state.value.agent !== agent || state.value.record === undefined) return err('NOT_FOUND');
-  return checkRecorded(p, state.value.record);
+  return checkRecorded(p, deps.archive, state.value.record);
 }
 
 /**

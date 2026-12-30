@@ -50,6 +50,7 @@ export function createArchiveStub(script: ArchiveScript = {}): ArchiveStub {
       currentCursor: scripted('currentCursor', script.currentCursor),
       listSessions: scripted('listSessions', script.listSessions),
       listRecentSessions: scripted('listRecentSessions', script.listRecentSessions),
+      projectFolders: scripted('projectFolders', script.projectFolders),
       readEvents: scripted('readEvents', script.readEvents),
       sessionOrigins: scripted('sessionOrigins', script.sessionOrigins),
       copyGroups: async (p, ids) => copyGroups(p, ids),

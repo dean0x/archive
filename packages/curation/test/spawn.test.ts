@@ -1319,7 +1319,7 @@ function draftRig(runner: Runner, fixture: string, config: Readonly<Record<strin
   chmodSync(path, 0o755);
   writeFileSync(join(dir, 'mode.json'), JSON.stringify(config));
   expect(install(project.project, installDeps(fakeClaude({}).dir)).ok).toBe(true);
-  return { project, dir, path, tmp: privateFolder('tmp-'), deps: { runner, trusted: p => executableIdentity(p, path) } };
+  return { project, dir, path, tmp: privateFolder('tmp-'), deps: { runner, trusted: p => executableIdentity(p, archive, path) } };
 }
 
 const codexRig = (config: Readonly<Record<string, unknown>>): CodexRig => draftRig(CODEX_ROW, CODEX_FIXTURE, config);

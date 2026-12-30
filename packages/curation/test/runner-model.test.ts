@@ -59,7 +59,7 @@ async function modelOfCall(env: TestProject, programs: StandIns, runner: Runner)
   const flag = runner.agent === 'claude-code' ? '--model' : '-m';
   const tmp = realpathSync(mkdtempSync(join(homedir(), 'tmp-')));
   const run = runCurator({ p: env.project, batch: batch(), checkLaunch: () => ok(undefined) }, {
-    archive, runner, trusted: p => locateProgram(p, runner.program, programs.path()),
+    archive, runner, trusted: p => locateProgram(p, archive, runner.program, programs.path()),
     env: () => ({ PATH: programs.path(), HOME: homedir(), TMPDIR: tmp }), limits: { runMs: 10_000, killMs: 2_000 },
   });
   good(await run.result);

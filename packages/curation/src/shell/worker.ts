@@ -24,6 +24,7 @@ import { closeStore, deadlineIn, openStore } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import { disableDevflow } from './devflow-switch.js';
 import { logCurationError, logCuratorCommit } from './errlog.js';
+import { askingFoldersOnce } from './executable.js';
 import { GIT_TIMEOUT_MS, git as realGit } from './git.js';
 import type { GitPort } from './git.js';
 import { refreshIndexFile } from './index-file.js';
@@ -67,7 +68,7 @@ export const MAX_PURGE_POLLS = Math.ceil(WATCHDOG_MS / PURGE_POLL_MS) + 1;
 /** The archive calls of a worker run. */
 export type WorkerArchive = Pick<ArchivePort,
   | 'appendFeedback' | 'checkActiveProject' | 'checkClaudeDir' | 'copyGroups' | 'guardPath' | 'listDeletions'
-  | 'listRecentSessions' | 'listSessions' | 'readAnchorSibling' | 'readEvents' | 'removeAnchorSibling'
+  | 'listRecentSessions' | 'listSessions' | 'projectFolders' | 'readAnchorSibling' | 'readEvents' | 'removeAnchorSibling'
   | 'removeSkippedStarts' | 'resolveCitation' | 'scanSecrets' | 'sessionOrigins' | 'writeAnchorSibling'>;
 
 export interface WorkerDeps {
@@ -113,13 +114,15 @@ const randomItemSuffix = (): string => randomBytes(6).toString('hex');
 
 /** The deps of a production run, with the named parts replaced. */
 export function createWorkerDeps(overrides: Partial<WorkerDeps> = {}): WorkerDeps {
-  const archive = overrides.archive ?? realArchive;
+  // One run takes one of these, so each of its checks of a program shares one answer about the project folders.
+  const archive = askingFoldersOnce(overrides.archive ?? realArchive);
   const env = overrides.env ?? (() => process.env);
   return {
-    archive, env, now: Date.now, timers: realTimers, git: realGit, stages: noStages, newToken: randomToken,
+    env, now: Date.now, timers: realTimers, git: realGit, stages: noStages, newToken: randomToken,
     itemSuffix: randomItemSuffix, pid: process.pid, setUmask: mask => process.umask(mask),
     curator: (request, runner) => runCurator(request, { archive, env, ...runner }),
     ...overrides,
+    archive,
   };
 }
 
