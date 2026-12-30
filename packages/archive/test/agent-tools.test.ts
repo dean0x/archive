@@ -480,7 +480,17 @@ describe('the results of the calls of another agent', () => {
     expect(agentResultDrop(nextBatch(open), 'call_a')).toBe(LISTED_FILE_DROP);
   });
 
-  it('keeps a hit if a second call with the same id is clean', () => {
+  it.each(['pi', 'kimi-code', 'qwen-code'])(
+    'ends an answered hit for %s, which gives a call id again, and still drops a second result', agent => {
+      const open: OpenPairs = new Map();
+      openAgentCall(open, 'call_a', true);
+      expect(agentResultDrop(open, 'call_a', agent)).toBe(LISTED_FILE_DROP);
+      expect(agentResultDrop(nextBatch(open), 'call_a', agent)).toBe(NO_CALL_DROP);
+      clean(open, 'call_a');
+      expect(agentResultDrop(open, 'call_a', agent)).toBeUndefined();
+    });
+
+  it('keeps a hit if a second call with the same id is clean and no result came', () => {
     const open: OpenPairs = new Map();
     openAgentCall(open, 'call_a', true);
     clean(open, 'call_a');

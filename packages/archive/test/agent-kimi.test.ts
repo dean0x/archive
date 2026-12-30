@@ -122,9 +122,9 @@ function read(from: FormSource, offsets?: SourceOffsets) {
 
 const rowsOf = (rows: readonly Raw[]): FormRow[] => read(source(session(rows))).rows;
 
-/** The type, the native id and the text of each row, as far as a row has them. */
+/** The type, the call id and the text of each row, as far as a row has them. */
 const told = (rows: readonly FormRow[]): string[] => rows.map(value => [
-  value.type, value.nativeId ?? '',
+  value.type, 'callId' in value ? value.callId : '',
   'text' in value ? value.text : value.type === 'dropped' ? value.what : value.type === 'unknown' ? value.name : '',
 ].join('|'));
 
@@ -174,12 +174,16 @@ describe('the rows of a session file', () => {
     compaction('Invented summary.'),
   ];
 
-  it('gives each invented text one time, with no native id for a text and the call id for a call', () => {
-    expect(told(rowsOf(conversation()))).toEqual([
+  it('gives each invented text one time, with the call id for a call and an id of its own for each row', () => {
+    const rows = rowsOf(conversation());
+
+    expect(told(rows)).toEqual([
       'prompt||Invented first part.Invented second part.', 'dropped||picture', 'dropped||reasoning',
-      'answer||Invented answer one.', 'tool_call|call_ls|', 'tool_result|call_ls|index.ts\n', 'dropped|call_ls|picture',
+      'answer||Invented answer one.', 'tool_call|call_ls|', 'tool_result|call_ls|index.ts\n', 'dropped||picture',
       'summary||Invented summary.',
     ]);
+    expect(new Set(rows.map(row => `${row.nativeId}|${row.part}`)).size).toBe(rows.length);
+    expect(rows.every(row => row.nativeId?.startsWith('main@'))).toBe(true);
   });
 
   it('gives a call its arguments with the use that the table reads, and each row its time', () => {
@@ -233,7 +237,8 @@ describe('the rows of a session file', () => {
   it('reads a rewritten file from its start, takes an empty one, and adds no stored row again', async () => {
     const path = session([user('Invented one.')]);
     await ingest(path);
-    write([user('Invented one.', userOrigin, MS + 1), answer('Invented two.')]);
+    // Kimi Code writes its file again for a newer protocol: another first record, the same other records.
+    writeFileSync(path, text([{ ...metadata, min_protocol_version: '1.5' }, user('Invented one.'), answer('Invented two.')]));
 
     expect(await ingest(path)).toMatchObject({ added: 1, fromStart: true });
     expect(texts()).toEqual(['Invented one.', 'Invented two.']);
@@ -316,6 +321,41 @@ describe('a command that the person runs', () => {
 
     expect(stored(VALUE)).toBe(false);
     expect(texts()).toEqual([NO_CALL_DROP]);
+  });
+
+  it('judges each command by itself, also after a command of a listed file with no output', async () => {
+    await ingest(session([
+      shellInput('cat .env'), shellOutput(ENV), shellInput('tail .env'), shellInput('npm test'), shellOutput('all green'),
+    ]));
+
+    expect(stored(VALUE)).toBe(false);
+    expect(texts().at(-1)).toBe('all green');
+  });
+
+  it('gives a second output of one command to no command', async () => {
+    await ingest(session([shellInput('ls'), shellOutput('index.ts'), shellOutput(ENV)]));
+
+    expect(stored(VALUE)).toBe(false);
+    expect(texts()).toEqual(['{"command":"ls"}', 'index.ts', NO_CALL_DROP]);
+  });
+
+  it('reads from the start for an output whose command is before the stored place', async () => {
+    const path = session([shellInput('ls')]);
+    await ingest(path);
+    appendFileSync(path, text([shellOutput('index.ts')]));
+
+    expect(await ingest(path)).toMatchObject({ added: 1, fromStart: true });
+    expect(texts()).toEqual(['{"command":"ls"}', 'index.ts']);
+  });
+
+  it('drops an output of a later read that has no command at all', async () => {
+    const path = session([user('Invented prompt.')]);
+    await ingest(path);
+    appendFileSync(path, text([shellOutput(ENV)]));
+    await ingest(path);
+
+    expect(stored(VALUE)).toBe(false);
+    expect(texts()).toEqual(['Invented prompt.', NO_CALL_DROP]);
   });
 });
 
@@ -496,6 +536,89 @@ describe('a session with a subagent', () => {
     appendFileSync(wireOf('agent-0'), text([answer('Invented last.')]));
     expect(await ingest(path, ['agent-0'])).toMatchObject({ added: 1, fromStart: false });
     expect(offsets().files).toHaveProperty(['agent-agent-0.jsonl']);
+  });
+});
+
+/** The texts of the events that are marked as replaced by another one. */
+const replaced = (): string[] => events()
+  .filter(event => side().replaced.some(([old]) => event.seq === old)).map(event => event.text);
+
+const called = (): string[] => events().map(value => `${value.agent}|${value.kind}|${value.text}`);
+
+describe('two calls with the same id', () => {
+  const pair = (path: string, out: string, time = MS): Raw[] => [
+    { ...toolCall('Read:0', 'Read', { path }), time }, { ...toolResult('Read:0', out), time },
+  ];
+
+  it('stay two calls in the main agent and a subagent, and no one is replaced', async () => {
+    const path = session(pair('a.ts', 'Invented a.'));
+    write(pair('b.ts', 'Invented b.'), 'agent-0');
+
+    await ingest(path, ['agent-0']);
+
+    expect(called()).toEqual([
+      'main|tool_use|{"path":"a.ts"}', 'main|tool_result|Invented a.',
+      'sub:agent-0|tool_use|{"path":"b.ts"}', 'sub:agent-0|tool_result|Invented b.',
+    ]);
+    expect(replaced()).toEqual([]);
+  });
+
+  it('judge each result by its own call, also for a subagent and also after a hit', async () => {
+    // The main call of a listed file has no result yet when the call of the subagent is read.
+    const path = session([toolCall('Read:1', 'Read', { path: '.env' })]);
+    write([toolCall('Read:1', 'Read', { path: 'a.ts' }), toolResult('Read:1', 'Invented clean.')], 'agent-0');
+    await ingest(path, ['agent-0']);
+    appendFileSync(path, text([
+      toolResult('Read:1', ENV), compaction('Invented summary.'),
+      toolCall('Read:1', 'Read', { path: 'c.ts' }), toolResult('Read:1', 'Invented later.'),
+    ]));
+    await ingest(path, ['agent-0']);
+
+    expect(stored(VALUE)).toBe(false);
+    expect(texts()).toEqual(expect.arrayContaining(['Invented clean.', 'Invented later.', LISTED_FILE_DROP]));
+  });
+
+  it('keep each call with the same arguments, in one read and in a later read', async () => {
+    const path = session(pair('a.ts', 'Invented a.'));
+    await ingest(path);
+    appendFileSync(path, text(pair('a.ts', 'Invented a.', MS + 1)));
+    await ingest(path);
+
+    expect(texts()).toEqual(['{"path":"a.ts"}', 'Invented a.', '{"path":"a.ts"}', 'Invented a.']);
+    expect(replaced()).toEqual([]);
+  });
+});
+
+describe('the id of a row', () => {
+  const turns = (): Raw[] => [
+    user('Invented one.', userOrigin, MS + 1), answer('Done.', MS + 2), user('Invented two.', userOrigin, MS + 3),
+    answer('Done.', MS + 4),
+  ];
+
+  it('marks the rows that an undo takes back, and no equal row of another file', async () => {
+    const path = session(turns().slice(0, 2));
+    write([answer('Done.', MS + 2)], 'agent-0');
+    await ingest(path, ['agent-0']);
+    appendFileSync(path, text([...turns().slice(2), ...undo(1)]));
+    await ingest(path, ['agent-0']);
+
+    expect(events().map(value => `${value.agent}|${value.text}`)).toEqual([
+      'main|Invented one.', 'main|Done.', 'sub:agent-0|Done.', 'main|Invented two.', 'main|Done.',
+    ]);
+    expect(events().filter(value => undone().length > 0 && side().undone
+      .some(([from, to]) => value.seq >= from && value.seq <= to)).map(value => value.seq)).toEqual([4, 5]);
+  });
+
+  it('is the same in a read from a stored place and in a read from the start, also with several files', async () => {
+    const path = session(turns().slice(0, 2));
+    write([answer('Done.', MS + 2)], 'agent-0');
+    await ingest(path, ['agent-0']);
+    appendFileSync(path, text(turns().slice(2)));
+    await ingest(path, ['agent-0']);
+    // A new file of a subagent asks for a read of all files from their start.
+    write([answer('Invented other.')], 'agent-1');
+
+    expect(await ingest(path, ['agent-0', 'agent-1'])).toMatchObject({ added: 1, fromStart: true });
   });
 });
 

@@ -168,7 +168,8 @@ function resultForm(owner: string, callId: string, result: unknown): Form {
   const pictures = data.filter(isImage).length;
   return {
     owner, slot: `${callId}\nresult`, content: JSON.stringify([said, pictures, data.length]),
-    rows: line => [...resultRows(line, callId, said), ...mediaRows(line, callId, pictures, data.length - pictures)],
+    // Gemini CLI takes a call id as unique in a session, so it is the row id too.
+    rows: line => [...resultRows(line, callId, said, callId), ...mediaRows(line, callId, pictures, data.length - pictures)],
   };
 }
 
@@ -195,7 +196,7 @@ function promptForms(id: string, parts: readonly Fields[], cwd: string, subagent
     return [
       {
         owner: id, slot: `${id}\ncall`, content: command,
-        rows: line => callRows('gemini-cli', line, id, SHELL, { command }),
+        rows: line => callRows('gemini-cli', line, id, SHELL, { command }, id),
       },
       resultForm(id, id, output), ...media,
     ];
@@ -288,7 +289,7 @@ function createReplay(session: GeminiSession) {
       const args = call['args'] ?? {};
       forms.push({
         owner, slot: `${callId}\ncall`, content: JSON.stringify([name, args]),
-        rows: line => callRows('gemini-cli', line, callId, name, args),
+        rows: line => callRows('gemini-cli', line, callId, name, args, callId),
       });
     }
     if (call['result'] !== undefined) {

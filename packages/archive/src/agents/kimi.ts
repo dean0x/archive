@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { err, isStoredNativeId, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result, SourceOffsets } from '@internal/contract';
@@ -36,7 +37,6 @@ const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
 const WIRE = 'wire.jsonl';
 /** A command that the person runs has no call id. It runs in the shell of this tool. */
 const SHELL = 'Bash';
-const SHELL_CALL = 'user-shell';
 /** The start of a block of output in the notice of a task. */
 const OUTPUT_PREVIEW = /<output-preview\b[^>]*>/u;
 /** The start of a file that an editor puts into a prompt, with its address. */
@@ -184,15 +184,27 @@ function tagged(text: string, tag: string): string | undefined {
     .replaceAll('&quot;', '"').replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&');
 }
 
-/** A command that the person runs is stored as two messages: the command, then its output. They are a call and a result. */
+/**
+ * A command that the person runs is stored as two messages: the command, then its output. They are a call and a result,
+ * and each command has its own call id.
+ */
 function shellRows(line: Line, phase: unknown, text: string): readonly FormRow[] {
+  const own = `user-shell-${line.id}`;
   if (phase === 'input') {
     const command = tagged(text, 'bash-input')?.trim();
+    line.file.shell = command === undefined ? undefined : own;
     return command === undefined
-      ? unknownRow(line, 'damaged') : callRows('kimi-code', line, SHELL_CALL, SHELL, { command }, '');
+      ? unknownRow(line, 'damaged') : callRows('kimi-code', line, own, SHELL, { command }, '');
   }
+  const call = line.file.shell;
+  line.file.shell = undefined;
+  // The command stands before the stored place, so only a read from the start knows it.
+  if (call === undefined && !line.fromStart) return [undoneRow(line.position)];
   const streams = [tagged(text, 'bash-stdout'), tagged(text, 'bash-stderr')].filter(part => part !== undefined);
-  return resultRows(line, SHELL_CALL, streams.length === 0 ? text : streams.filter(part => part !== '').join('\n'), '');
+  // An output with no command has a call id of its own, which no call opened, so it is dropped.
+  return resultRows(
+    line, call ?? own, streams.length === 0 ? text : streams.filter(part => part !== '').join('\n'), '',
+  );
 }
 
 function userRows(line: Line, message: Fields): readonly FormRow[] {
@@ -244,14 +256,14 @@ function messageRows(line: Line, message: Fields | undefined): readonly FormRow[
   switch (role) {
     case 'system': return [];
     case 'user': return userRows(line, message);
-    case 'tool': return resultRows(own, textOf(message['toolCallId']), message['content']);
+    case 'tool': return resultRows(own, textOf(message['toolCallId']), message['content'], '');
     case 'assistant': {
       const { content, toolCalls } = message;
       if (!Array.isArray(content)) return unknownRow(line, 'damaged');
       const calls = Array.isArray(toolCalls) ? toolCalls.flatMap((value: unknown) => {
         const call = fieldsOf(value);
         const made = fieldsOf(call?.['function']);
-        return callRows('kimi-code', own, textOf(call?.['id']), textOf(made?.['name']), argsOf(made?.['arguments']));
+        return callRows('kimi-code', own, textOf(call?.['id']), textOf(made?.['name']), argsOf(made?.['arguments']), '');
       }) : [];
       return [...content.flatMap((part: unknown) => partRows(own, part)), ...calls];
     }
@@ -267,8 +279,8 @@ function loopRows(line: Line, event: Fields | undefined): readonly FormRow[] {
     case 'step.begin': case 'step.end': return [];
     case 'content.part': return partRows(line, event['part']);
     case 'tool.call':
-      return callRows('kimi-code', line, textOf(event['toolCallId']), textOf(event['name']), fieldsOf(event['args']));
-    case 'tool.result': return resultRows(line, textOf(event['toolCallId']), fieldsOf(event['result'])?.['output']);
+      return callRows('kimi-code', line, textOf(event['toolCallId']), textOf(event['name']), fieldsOf(event['args']), '');
+    case 'tool.result': return resultRows(line, textOf(event['toolCallId']), fieldsOf(event['result'])?.['output'], '');
     default: return unknownRow(line, `loop.${type}`);
   }
 }
@@ -277,6 +289,12 @@ function loopRows(line: Line, event: Fields | undefined): readonly FormRow[] {
 interface Line extends RowLine {
   /** The folder of the session, for the rule for secret files. */
   readonly folder: string;
+  /** The id of the record: the name of its file and the digest of its bytes. */
+  readonly id: string;
+  /** The position of the first row of the record. */
+  readonly position: number;
+  readonly fromStart: boolean;
+  readonly file: FileState;
 }
 
 /** What the records of one wire file that were read say about the records after them. */
@@ -284,6 +302,20 @@ interface FileState {
   /** The positions of the first rows: of the file, and of each message that an undo can go back to. */
   readonly start: number;
   anchors: number[];
+  /** The call id of the command of the person that has no output yet. */
+  shell: string | undefined;
+}
+
+/**
+ * A record has no id of its own, and Kimi Code writes its file again for a newer protocol, so a row is known by the
+ * bytes of its record and its place in that record. The id of a call is only unique for its own agent.
+ */
+function ownRows(made: readonly FormRow[], record: string, sub: string | null): readonly FormRow[] {
+  return made.map((row, at): FormRow => {
+    const placed = row.type === 'unknown' || row.type === 'undone' ? { ...row, sub } : { ...row, sub, nativeId: record, part: at };
+    return sub !== null && (placed.type === 'tool_call' || placed.type === 'tool_result')
+      ? { ...placed, callId: `${sub}/${placed.callId}` } : placed;
+  });
 }
 
 /** What one record gives: its rows, and what it does to the rows before it. */
@@ -325,9 +357,9 @@ function reader(
 ): FormRead {
   /** The count of rows that were given, which is the position of the next one. */
   let given = 0;
-  let file: FileState = { start: 0, anchors: [] };
+  let file: FileState = { start: 0, anchors: [], shell: undefined };
   const next = fileChunks(files, maxBytes, ({ file: { name } }, first, rows) => {
-    if (first) file = { start: given, anchors: [] };
+    if (first) file = { start: given, anchors: [], shell: undefined };
     const sub = subOf(name);
     return (source: SourceLine) => {
       // A blank line is no record.
@@ -341,11 +373,12 @@ function reader(
         // A fork holds copies of the records of its original, with their own times.
         imported: session.forkedFrom !== null && at !== undefined && at < session.startedAt,
         start: source.start, bytes: source.bytes.length,
+        id: `${name}@${createHash('sha256').update(source.bytes).digest('base64url')}`, position: given, fromStart, file,
       };
       // In a normal read, an undo or a clear asks for a read from the start, which finds what it marks.
       const made = value === undefined || type === undefined
         ? unknownRow(line, 'damaged') : rowsOfRecord(line, value, type, file, given);
-      rows.push(...sub === null ? made : made.map(row => ({ ...row, sub })));
+      rows.push(...ownRows(made, line.id, sub));
       given += made.length;
       return ok(true);
     };

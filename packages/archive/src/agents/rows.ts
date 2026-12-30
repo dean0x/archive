@@ -51,9 +51,13 @@ export function summaryRows(line: RowLine, nativeId: string, summary: unknown): 
     ? unknownRow(line, 'damaged') : [{ ...baseRow(line, nativeId), type: 'summary', text: said, imported: line.imported }];
 }
 
-/** A call of a tool. A call with no id, no tool or no input can not be judged, so its result has no call. */
+/**
+ * A call of a tool. A call with no id, no tool or no input can not be judged, so its result has no call. `callId` only
+ * joins a call and its result. `nativeId` is the id of the row, and each reader chooses it.
+ */
 export function callRows(
-  agent: string, line: RowLine, callId: string | undefined, tool: string | undefined, input: unknown, nativeId = callId,
+  agent: string, line: RowLine, callId: string | undefined, tool: string | undefined, input: unknown,
+  nativeId: string | undefined,
 ): readonly FormRow[] {
   if (callId === undefined || nativeId === undefined || tool === undefined || input === undefined) {
     return unknownRow(line, 'damaged');
@@ -63,7 +67,7 @@ export function callRows(
 }
 
 export function resultRows(
-  line: RowLine, callId: string | undefined, content: unknown, nativeId = callId,
+  line: RowLine, callId: string | undefined, content: unknown, nativeId: string | undefined,
 ): readonly FormRow[] {
   const parts = partsOf(content);
   if (callId === undefined || nativeId === undefined || parts === undefined) return unknownRow(line, 'damaged');

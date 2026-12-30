@@ -161,15 +161,14 @@ const stored = (needle: string): boolean => readdirSync(p.root, { recursive: tru
   .some(item => readFileSync(join(item.parentPath, item.name)).includes(needle));
 
 describe('the rows of a Qwen Code session', () => {
-  it('gives each invented text one time, with the uuid, or the call id for a call and its result', () => {
+  it('gives each invented text one time, with an id from the uuid of its row', () => {
     expect(told(rowsOf(conversation()))).toEqual([
       'prompt|r02|Invented prompt.',
-      'dropped|r05|reasoning', 'answer|r05|Invented answer one.', 'tool_call|call_ls|', 'answer|r05|Invented answer two.',
-      'tool_result|call_ls|index.ts\n', 'dropped|call_ls|picture',
+      'dropped|r05|reasoning', 'answer|r05|Invented answer one.', 'tool_call|r05:2|', 'answer|r05|Invented answer two.',
+      'tool_result|r06:0|index.ts\n', 'dropped|r06:0|picture',
       'prompt|r07|Invented mid turn words.', 'prompt|r08|Invented scheduled words.',
       'summary|r09|<state_snapshot>Invented summary.</state_snapshot>',
-      // A call and a result with no id of a call use the uuid of their row.
-      'tool_call|r12|', 'tool_result|r13|Invented error.',
+      'tool_call|r12:0|', 'tool_result|r13:0|Invented error.',
     ]);
   });
 
@@ -483,7 +482,8 @@ describe('a file that must not be stored', () => {
 
     const rows = rowsOf(two('a.png', 'b.ts', [one, picture, other]));
 
-    expect(told(rows).slice(-3)).toEqual(['tool_result|c1|One.', 'dropped|c1|picture', 'tool_result|c2|Two.']);
+    expect(told(rows).slice(-3)).toEqual(['tool_result|r2:0|One.', 'dropped|r2:0|picture', 'tool_result|r2:1|Two.']);
+    expect(rows.flatMap(row => (row.type === 'tool_result' ? [row.callId] : []))).toEqual(['c1', 'c2']);
   });
 
   it('leaves no output of a background monitor task in the store', async () => {
@@ -525,6 +525,18 @@ describe('a file that must not be stored', () => {
     await ingest(write([user('r1', null, notice, { subtype: 'notification', provenance: 'system' })]));
 
     expect(texts()).toEqual([notice]);
+  });
+});
+
+describe('two calls with no id in one record', () => {
+  const bare = (command: string): Raw => ({ functionCall: { name: 'run_shell_command', args: { command } } });
+
+  it('stay two calls, and no one is replaced', async () => {
+    await ingest(write([assistant('r1', null, [bare('ls src'), bare('ls docs')])]));
+
+    expect(texts()).toEqual(['{"command":"ls src"}', '{"command":"ls docs"}']);
+    expect(new Set(events().map(value => value.tool_use_id)).size).toBe(2);
+    expect(side().replaced).toEqual([]);
   });
 });
 

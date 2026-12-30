@@ -113,7 +113,7 @@ function answerRows(line: Line, content: unknown): readonly FormRow[] {
     const block = fieldsOf(value);
     const type = textOf(block?.['type']);
     if (type === 'toolCall') {
-      return callRows('pi', line, textOf(block?.['id']), textOf(block?.['name']), block?.['arguments']);
+      return callRows('pi', line, textOf(block?.['id']), textOf(block?.['name']), block?.['arguments'], `${line.id}:${at}`);
     }
     if (type === 'thinking') {
       return [{ ...baseRow(line, line.id, at), type: 'dropped', what: 'reasoning', imported: line.imported }];
@@ -135,12 +135,12 @@ function messageRows(line: Line, message: Fields | undefined): readonly FormRow[
     case 'system': return [];
     case 'user': return userRows(line, message['content']);
     case 'assistant': return answerRows(line, message['content']);
-    case 'toolResult': return resultRows(line, textOf(message['toolCallId']), message['content']);
+    case 'toolResult': return resultRows(line, textOf(message['toolCallId']), message['content'], line.id);
     case 'bashExecution': {
       const { command, output } = message;
       if (typeof command !== 'string' || typeof output !== 'string') return unknownRow(line, 'damaged');
       // The command and its output are a call and a result. The row has no call id, so the entry gives it.
-      return [...callRows('pi', line, line.id, SHELL, { command }), ...resultRows(line, line.id, output)];
+      return [...callRows('pi', line, line.id, SHELL, { command }, line.id), ...resultRows(line, line.id, output, line.id)];
     }
     default: return unknownRow(line, `message.${role}`);
   }

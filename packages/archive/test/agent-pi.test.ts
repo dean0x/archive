@@ -150,11 +150,11 @@ const stored = (needle: string): boolean => readdirSync(p.root, { recursive: tru
   .some(item => readFileSync(join(item.parentPath, item.name)).includes(needle));
 
 describe('the rows of a session file', () => {
-  it('gives each invented text one time, with the entry id, or the call id for a call and its result', () => {
+  it('gives each invented text one time, with an id from the entry id', () => {
     expect(told(rowsOf(conversation()))).toEqual([
       'prompt|e04|Invented first part. Invented second part.', 'dropped|e04|picture',
-      'dropped|e05|reasoning', 'answer|e05|Invented answer one.', 'tool_call|call_ls|', 'answer|e05|Invented answer two.',
-      'tool_result|call_ls|index.ts\n', 'dropped|call_ls|picture',
+      'dropped|e05|reasoning', 'answer|e05|Invented answer one.', 'tool_call|e05:2|', 'answer|e05|Invented answer two.',
+      'tool_result|e06|index.ts\n', 'dropped|e06|picture',
       'note|e08|Invented injected note.', 'summary|e13|Invented compaction summary.',
       'summary|e14|Invented branch summary.', 'tool_call|e15|', 'tool_result|e15|guide.md\n',
     ]);
@@ -473,6 +473,26 @@ describe('a file that must not be stored', () => {
 
     expect(stored('blue-horse')).toBe(false);
     expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
+  });
+});
+
+describe('a call id that the model gives again', () => {
+  const turn = (at: string, parent: string, id: string, path: string, out: string): Raw[] => [
+    assistant(`${at}1`, parent, [toolCall(id, 'read', { path })]),
+    result(`${at}2`, `${at}1`, id, [say(out)]),
+  ];
+
+  it('joins only its own call and result, after a compaction too', async () => {
+    await ingest(write([
+      header(), user('e1', null, 'Invented prompt.'), ...turn('a', 'e1', 'call_1', '.env', VALUE),
+      entry('c1', 'a2', 'compaction', { summary: 'Invented summary.' }), ...turn('b', 'c1', 'call_1', 'a.ts', 'Invented clean.'),
+    ]));
+
+    expect(stored(VALUE)).toBe(false);
+    expect(texts().filter(value => value !== 'Invented prompt.')).toEqual([
+      '{"paths":[".env"],"commands":[]}', LISTED_FILE_DROP, 'Invented summary.', '{"path":"a.ts"}', 'Invented clean.',
+    ]);
+    expect(side().replaced).toEqual([]);
   });
 });
 

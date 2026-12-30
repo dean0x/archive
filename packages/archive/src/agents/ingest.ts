@@ -421,7 +421,9 @@ function draftOf(
       const open = early ? restoreOpenPairs({}) : run.open;
       // A result with no judged call can hold anything, so a session that it names is a hit.
       run.running.learn(row.text, open.get(callId) !== false);
-      const marker = agentResultDrop(open, callId);
+      // A source of `add` holds the lines that the caller sends, so only a reader says how its agent gives call ids.
+      const { agent, way } = context.source.session;
+      const marker = agentResultDrop(open, callId, way === 'reader' ? agent : undefined);
       const base = { ...plain, rowType: 'tool_result', kind: 'tool_result', callId, tool: run.tools.get(callId) } as const;
       if (marker === undefined) return { ...base, input: row.text, value: row.text };
       return {

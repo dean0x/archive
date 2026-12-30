@@ -162,7 +162,11 @@ function answerRows(line: Line, parts: readonly (Fields | undefined)[]): readonl
   let texts = 0;
   return parts.flatMap((part, at): readonly FormRow[] => {
     const call = fieldsOf(part?.['functionCall']);
-    if (call !== undefined) return callRows('qwen-code', line, textOf(call['id']) ?? line.uuid, textOf(call['name']), call['args']);
+    if (call !== undefined) {
+      // A call with no id gets one of its own, so two of them in one record stay apart.
+      const own = `${line.uuid}:${at}`;
+      return callRows('qwen-code', line, textOf(call['id']) ?? own, textOf(call['name']), call['args'], own);
+    }
     if (part?.['thought'] === true) {
       return [{ ...baseRow(line, line.uuid, at), type: 'dropped', what: 'reasoning', imported: line.imported }];
     }
@@ -191,16 +195,17 @@ function toolRows(line: Line, record: Fields, parts: readonly (Fields | undefine
   }
   if (results.length === 0) return unknownRow(line, 'damaged');
   const callOf = textOf(fieldsOf(record['toolCallResult'])?.['callId']) ?? line.uuid;
-  return results.flatMap(({ response, beside }): readonly FormRow[] => {
+  return results.flatMap(({ response, beside }, at): readonly FormRow[] => {
     const callId = textOf(response['id']) ?? callOf;
+    const own = `${line.uuid}:${at}`;
     const value = fieldsOf(response['response']);
     const said = [value?.['output'], value?.['error']].find(one => typeof one === 'string') ?? JSON.stringify(value ?? {});
     const text = beside.flatMap(part => textOf(part['text']) ?? []).join('');
     const data = beside.flatMap(part => part['inlineData'] ?? []);
     const pictures = data.filter(isImage).length;
     return [
-      ...resultRows(line, callId, `${said as string}${text}`),
-      ...mediaRows(line, callId, pictures, data.length - pictures),
+      ...resultRows(line, callId, `${said as string}${text}`, own),
+      ...mediaRows(line, own, pictures, data.length - pictures),
     ];
   });
 }
