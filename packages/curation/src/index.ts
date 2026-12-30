@@ -94,6 +94,8 @@ const step = <T>(run: (lifecycle: Lifecycle) => Result<T>): Result<T> => (loaded
 export const install: Install = p => step(lifecycle => lifecycle.install(p));
 /** The line of `init` while no runner is set. A call before the load gives none. */
 export const openRunnerNote = (p: ProjectRef): string | undefined => loaded?.openRunnerNote(p);
+/** The line of `init` about the runner that is set. A call before the load gives none. */
+export const writerNote = (p: ProjectRef): string | undefined => loaded?.writerNote(p);
 export const setCuratorModel = (p: ProjectRef, model: CuratorModel): Result<boolean> =>
   step(lifecycle => lifecycle.setCuratorModel(p, model));
 export const uninstall: Uninstall = p => step(lifecycle => lifecycle.uninstall(p));

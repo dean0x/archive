@@ -205,6 +205,12 @@ export function openRunnerLine(runners: readonly RunnerName[]): string | undefin
     : `Lessons will use the first of ${named} that is signed in.`;
 }
 
+/** What `init` says about a runner that is set: its company gets excerpts of the sessions. */
+export function writerLine(runner: Pick<RunnerName, 'title' | 'company'>, provider: string | null): string {
+  const named = provider === null ? runnerLabel(runner) : `${runnerLabel(runner)}, provider ${provider},`;
+  return `${named} writes the lessons. It gets excerpts of the sessions of this project.`;
+}
+
 /** A managed project has no command that sets a curator. */
 const notSetLine = (managed: boolean | undefined): string =>
   managed === true ? 'curator: no curator is set' : 'curator: no curator is set. Run archive init.';

@@ -91,6 +91,8 @@ export interface SetupOptions extends EntryOptions {
   readonly mayAdd?: () => boolean;
   /** Add and repair also in a settings file that changed just now. */
   readonly noWait?: boolean;
+  /** Add our entry again where its row is and the place is empty, so that `init` brings back what the person took out. */
+  readonly putBack?: boolean;
 }
 
 /**
@@ -378,13 +380,14 @@ function repair(run: Run, slot: Slot, row: MachineEntry): Step {
   return noPaths(run) ?? (slot.way.json ? repairInFile(run, slot, row) : repairByProgram(run, slot, row, old));
 }
 
-function makeByProgram(run: Run, slot: Slot, file: string): Step {
+/** `backup`: the name that the old row of this place holds, when it is made again. */
+function makeByProgram(run: Run, slot: Slot, file: string, backup: string | null): Step {
   const { agent, way } = slot;
   const found = askProgram(run, way);
   if (found.state === 'no-program') return state('no-way');
   if (found.state === 'unreadable') return failed('IO_ERROR');
   const entry: MachineEntry = {
-    agent, kind: 'mcp', way: 'command', file, text: ourText('mcp', run.parts, agent), backup: null,
+    agent, kind: 'mcp', way: 'command', file, text: ourText('mcp', run.parts, agent), backup,
   };
   if (found.state === 'entry') {
     return countsAsOurs(found.value, run.parts, agent) ? keep(run, entry, 'adopted') : state('not-ours');
@@ -397,9 +400,11 @@ function makeByProgram(run: Run, slot: Slot, file: string): Step {
 
 /**
  * The program of the agent first, then an insert. `path` is the file below the folder as it was named, so that a
- * folder that is a link gets no insert.
+ * folder that is a link gets no insert. `old` is the backup name of the old row of this place.
  */
-function makeInFile(run: Run, slot: Slot, path: string, file: string, rows: readonly MachineEntry[]): Step {
+function makeInFile(
+  run: Run, slot: Slot, path: string, file: string, rows: readonly MachineEntry[], old: string | null,
+): Step {
   const { agent, way, kind } = slot;
   const value = ourText(kind, run.parts, agent);
   const addition = additionOf(kind, value);
@@ -420,7 +425,7 @@ function makeInFile(run: Run, slot: Slot, path: string, file: string, rows: read
     if (added === 'refused') return state('later');
     if (added !== 'no-program') {
       return added.ok
-        ? keep(run, { agent, kind, way: 'command', file, text: JSON.stringify(added.value), backup: null }, 'added')
+        ? keep(run, { agent, kind, way: 'command', file, text: JSON.stringify(added.value), backup: old }, 'added')
         : failed(added.error.code);
     }
   }
@@ -428,14 +433,17 @@ function makeInFile(run: Run, slot: Slot, path: string, file: string, rows: read
   if (!done.ok) return failed(done.error.code);
   if (done.value.state === 'inserted') {
     const { text, backup } = done.value;
-    return keep(run, { agent, kind, way: 'insert', file, text, backup }, 'added');
+    return keep(run, { agent, kind, way: 'insert', file, text, backup: backup ?? old }, 'added');
   }
   if (done.value.state === 'refused') return state('later');
   return done.value.state === 'changed' || done.value.state === 'exists' ? failed('CONCURRENT_CHANGE') : state('no-way');
 }
 
-/** A place with no row: add our entry there, or keep the row of an entry that is what we would write. */
-function make(run: Run, slot: Slot, rows: readonly MachineEntry[]): Step {
+/**
+ * A place with no row, or with a row whose entry is gone: add our entry there, or keep the row of an entry that is what
+ * we would write.
+ */
+function make(run: Run, slot: Slot, rows: readonly MachineEntry[], old: string | null): Step {
   const folder = folderOf(slot.way, run.options.env, run.home);
   if (folder === null) return state('no-place');
   const real = realFolder(folder);
@@ -443,8 +451,28 @@ function make(run: Run, slot: Slot, rows: readonly MachineEntry[]): Step {
   const file = join(real, slot.way.file);
   if (!run.quiet(file)) return state('recent');
   if (!run.mayAdd()) return state('later');
-  return noPaths(run) ??
-    (slot.way.json ? makeInFile(run, slot, join(folder, slot.way.file), file, rows) : makeByProgram(run, slot, file));
+  return noPaths(run) ?? (slot.way.json
+    ? makeInFile(run, slot, join(folder, slot.way.file), file, rows, old) : makeByProgram(run, slot, file, old));
+}
+
+/** Does the row name the settings file that the agent has now? */
+function atPresentPlace(run: Run, way: Way, row: MachineEntry): boolean {
+  const folder = folderOf(way, run.options.env, run.home);
+  const real = folder === null ? undefined : realFolder(folder);
+  return real !== undefined && join(real, way.file) === row.file;
+}
+
+/**
+ * A row for `init`: as `repair` leaves it, and then a look at its place. Only a place with nothing in it gets our entry
+ * again. A row of a settings folder that the agent no longer has stays as it is.
+ */
+function restore(run: Run, slot: Slot, row: MachineEntry, rows: readonly MachineEntry[]): Step {
+  const step = repair(run, slot, row);
+  if ((step.state !== 'kept' && step.state !== 'taken-out') || !atPresentPlace(run, slot.way, row)) return step;
+  const found = lookAtRow(run, slot.way, row);
+  if (found === 'same') return step;
+  if (found === 'out') return make(run, slot, rows, row.backup);
+  return state(found === 'changed' ? 'not-ours' : 'no-way');
 }
 
 /** The rows of the machine file for a project that may get entries, or `null` when it gets none. */
@@ -473,7 +501,7 @@ function once<T>(ask: () => T): () => T {
 }
 
 /** The steps that leave a row in the machine file for an entry. */
-const MADE: ReadonlySet<EntryState> = new Set(['added', 'adopted', 'repaired']);
+export const MADE: ReadonlySet<EntryState> = new Set(['added', 'adopted', 'repaired']);
 
 const isStillListed = (p: ProjectRef, home: string): boolean => {
   const machine = readMachineFile(home);
@@ -532,7 +560,9 @@ export function setUpEntries(p: ProjectRef, options: SetupOptions): Result<reado
     const slot = { agent: agent.key, way, kind };
     const rows = entriesAt(home);
     const row = rows.find(entry => entry.agent === agent.key && entry.kind === kind);
-    const step = row === undefined ? make(run, slot, rows) : repair(run, slot, row);
+    let step: Step;
+    if (row === undefined) step = make(run, slot, rows, null);
+    else step = options.putBack === true ? restore(run, slot, row, rows) : repair(run, slot, row);
     return { agent: agent.key, kind, ...settled(p, run, step) };
   })));
 }

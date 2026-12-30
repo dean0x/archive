@@ -1,3 +1,4 @@
+import type { AgentTable } from '@internal/archive';
 import { ERROR_MESSAGES } from '@internal/contract';
 import type { ErrorCode } from '@internal/contract';
 import type { Registration } from '../registry.js';
@@ -12,6 +13,8 @@ export interface CommandContext {
   readonly registry: readonly Registration[];
   /** The environment of the process, for the commands that locate the Claude Code folder. */
   readonly env?: NodeJS.ProcessEnv;
+  /** A test seam, injected only: the agents of `init`. */
+  readonly agents?: AgentTable;
   /** A test seam, injected only. It runs after the preflight and before the install lock. */
   readonly afterPreflight?: () => void;
   readonly progress?: (line: string) => void;

@@ -8,7 +8,7 @@ import { coverNewAgents, readDecision } from '../agents/decision.js';
 import type { AgentReader } from '../agents/readers.js';
 import type { ScanLimits } from '../agents/scan.js';
 import { homeOf } from '../agents/served.js';
-import { AGENT_TABLE, activeVariables } from '../agents/table.js';
+import { AGENT_TABLE, activeVariables, hasOtherAgent } from '../agents/table.js';
 import type { AgentTable } from '../agents/table.js';
 import { CAPTURE_HOLD_MS, sleepFor } from '../deadline.js';
 import { logError } from '../errlog.js';
@@ -818,7 +818,7 @@ function reachOtherAgents(context: Context, home: string, table: AgentTable): vo
 function machineWork(context: Context): void {
   const table = context.options.table ?? AGENT_TABLE;
   const home = homeOf(context.env);
-  if (context.consent !== undefined || home === undefined || !table.some(row => row.active && row.key !== 'claude-code')) return;
+  if (context.consent !== undefined || home === undefined || !hasOtherAgent(table)) return;
   try {
     reachOtherAgents(context, home, table);
   } catch {

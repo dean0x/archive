@@ -6,7 +6,8 @@ import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
 import type { CuratorModel } from '../core/model.js';
-import { openRunnerLine } from '../core/report.js';
+import { openRunnerLine, writerLine } from '../core/report.js';
+import { runnerOf } from '../core/runners.js';
 import type { Runner } from '../core/runners.js';
 import { readRunnerState, rowsOf } from './runner-choice.js';
 import { doctor as runDoctor } from './doctor.js';
@@ -60,6 +61,8 @@ export interface Lifecycle {
   readonly install: Install;
   /** The line of `init` while no runner is set, or undefined. It reads the two records only. */
   readonly openRunnerNote: (p: ProjectRef) => string | undefined;
+  /** The line of `init` about the runner that is set, or undefined: none is set, or this version has no row for it. */
+  readonly writerNote: (p: ProjectRef) => string | undefined;
   readonly setCuratorModel: (p: ProjectRef, model: CuratorModel) => Result<boolean>;
   readonly uninstall: Uninstall;
   readonly doctor: Doctor<DoctorReport>;
@@ -101,15 +104,22 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
     ...switchEnv, env, cwd: installDeps.cwd, version: options.version ?? createVersionRunner({ archive, env }),
     runners: options.runners,
   };
+  /** The mode of `init`, as the install asks it. */
+  const initRunner = (p: ProjectRef) => readRunnerState(p, archive, env()[NAMES.consentFileEnv] !== undefined);
   const lifecycle: Lifecycle = {
     install: p => {
       const done = installCuration(p, installDeps);
       return toContractResult(done.ok || hasNoAnchor(done) ? ok(undefined) : done);
     },
     openRunnerNote: p => {
-      // The mode of `init`, as the install asks it.
-      const state = readRunnerState(p, archive, env()[NAMES.consentFileEnv] !== undefined);
+      const state = initRunner(p);
       return state.ok && state.value.kind === 'open' ? openRunnerLine(rowsOf(state.value.names, options.runners)) : undefined;
+    },
+    writerNote: p => {
+      const state = initRunner(p);
+      if (!state.ok || state.value.kind !== 'fixed') return undefined;
+      const row = runnerOf(state.value.agent, options.runners);
+      return row === undefined ? undefined : writerLine(row, state.value.record?.provider ?? null);
     },
     setCuratorModel: (p, model) => toContractResult(setCuratorModel(p, model, base)),
     uninstall: p => toContractResult(uninstallCuration(p, switchEnv)),

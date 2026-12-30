@@ -31,6 +31,8 @@ export interface AgentRow {
   readonly hook: 'present' | 'insert' | 'file' | 'none' | null;
   /** Only an active agent is read and set up. */
   readonly active: boolean;
+  /** The version of the agent that passed the checks. Absent: none did yet. */
+  readonly proof?: string;
 }
 
 export type AgentTable = readonly AgentRow[];
@@ -98,6 +100,12 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
     active: false,
   },
 ]);
+
+/**
+ * Is an agent other than Claude Code active? With none, this machine has no work for other agents: no list, no entry and
+ * no decision that `init` or a worker writes for them.
+ */
+export const hasOtherAgent = (table: AgentTable): boolean => table.some(row => row.active && row.key !== 'claude-code');
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 

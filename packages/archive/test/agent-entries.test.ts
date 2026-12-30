@@ -534,8 +534,141 @@ describe('a backup that no row names', () => {
   });
 });
 
+describe('an entry that the person took out, at init', () => {
+  const putBack = (over: Parameters<typeof options>[0] = {}) => setUp({ putBack: true, ...over });
+  const kimiBefore = '{\n  "theme": "dark"\n}\n';
+  /** An entry in Codex, in Kimi Code and both of Qwen Code. */
+  const made = (): void => {
+    present('codex', 'kimi-code', 'qwen-code');
+    writeFileSync(fileOf('codex'), 'a = 1\n');
+    writeFileSync(fileOf('kimi-code'), kimiBefore);
+    putBack();
+  };
+
+  it('is put back in a file and by a program, with one row for each, and the name of the backup stays', () => {
+    made();
+    const before = rows();
+    writeFileSync(fileOf('codex'), 'a = 1\n');
+    writeFileSync(fileOf('kimi-code'), kimiBefore);
+
+    expect(putBack()).toMatchObject({ 'codex:mcp': 'added', 'kimi-code:mcp': 'added', 'qwen-code:mcp': 'kept' });
+
+    expect(read('codex')).toBe(`a = 1\n${codexEntry()}`);
+    expect(json('kimi-code')).toEqual({ theme: 'dark', mcpServers: { archive: mcpValue('kimi-code') } });
+    expect(rows()).toEqual(before);
+    expect(rows().find(row => row.agent === 'kimi-code')?.backup).toBe(backupOf('kimi-code'));
+  });
+
+  it('is put back in a settings file that was deleted, and the name of the backup stays', () => {
+    made();
+    rmSync(fileOf('kimi-code'));
+
+    expect(putBack()['kimi-code:mcp']).toBe('added');
+
+    expect(rows().filter(row => row.agent === 'kimi-code')).toEqual([expect.objectContaining({ backup: backupOf('kimi-code') })]);
+  });
+
+  it('keeps the name of the backup when the program of the agent adds the entry now', () => {
+    present('pi');
+    writeFileSync(fileOf('pi'), kimiBefore);
+    expect(putBack({ path: empty })['pi:mcp']).toBe('added');
+    writeFileSync(fileOf('pi'), kimiBefore);
+
+    expect(putBack()['pi:mcp']).toBe('added');
+
+    expect(rows()).toEqual([expect.objectContaining({ agent: 'pi', way: 'command', backup: backupOf('pi') })]);
+  });
+
+  it('puts the start hook back next to an MCP entry that was changed, which stays byte for byte', () => {
+    made();
+    writeFileSync(fileOf('qwen-code'), '{"mcpServers":{"archive":{"command":"mine"}}}');
+
+    expect(putBack()).toMatchObject({ 'qwen-code:mcp': 'not-ours', 'qwen-code:hook': 'added' });
+
+    expect(read('qwen-code').startsWith('{"mcpServers":{"archive":{"command":"mine"}}')).toBe(true);
+    expect(json('qwen-code').hooks.SessionStart).toEqual([hookValue('qwen-code')]);
+    expect(rows().filter(row => row.agent === 'qwen-code')).toHaveLength(2);
+  });
+
+  it('puts the MCP entry back next to a start hook that was changed, which stays byte for byte', () => {
+    made();
+    const settings = json('qwen-code');
+    settings.hooks.SessionStart[0].hooks[0].timeout = 5;
+    delete settings.mcpServers.archive;
+    writeFileSync(fileOf('qwen-code'), JSON.stringify(settings));
+
+    expect(putBack()).toMatchObject({ 'qwen-code:mcp': 'added', 'qwen-code:hook': 'not-ours' });
+
+    expect(json('qwen-code').hooks).toEqual(settings.hooks);
+    expect(json('qwen-code').mcpServers.archive).toEqual(mcpValue('qwen-code'));
+  });
+
+  it('leaves a changed entry of the program as it is', () => {
+    made();
+    writeFileSync(fileOf('codex'), codexEntry(node, 'enabled = false\n'));
+    const before = read('codex');
+
+    expect(putBack()['codex:mcp']).toBe('not-ours');
+
+    expect(read('codex')).toBe(before);
+  });
+
+  it('is put back with the paths of now when a path of the old entry is gone', () => {
+    const old = file(join(scratch('old-'), 'node'));
+    present('kimi-code');
+    putBack({ source: { node: old, entry } });
+    rmSync(old);
+    writeFileSync(fileOf('kimi-code'), '{"mcpServers":{}}');
+
+    expect(putBack()['kimi-code:mcp']).toBe('added');
+
+    expect(rows().map(row => row.text)).toEqual([mcpText('kimi-code')]);
+  });
+
+  it('keeps each entry that is there, with no byte changed', () => {
+    made();
+    const before = [snapshot(), rows()];
+
+    expect(putBack()).toMatchObject(
+      { 'codex:mcp': 'kept', 'kimi-code:mcp': 'kept', 'qwen-code:mcp': 'kept', 'qwen-code:hook': 'kept' });
+
+    expect([snapshot(), rows()]).toEqual(before);
+  });
+
+  it('keeps the old row and puts nothing back when the settings folder is another one now', () => {
+    made();
+    writeFileSync(fileOf('codex'), 'a = 1\n');
+    const elsewhere = scratch('codex-home-');
+    const before = rows();
+
+    expect(putBack({ vars: { CODEX_HOME: elsewhere } })['codex:mcp']).toBe('kept');
+
+    expect([read('codex'), existsSync(join(elsewhere, 'config.toml')), rows()]).toEqual(['a = 1\n', false, before]);
+  });
+
+  it('asks the person for the agent whose program is gone', () => {
+    made();
+    writeFileSync(fileOf('codex'), 'a = 1\n');
+
+    expect(putBack({ path: empty })['codex:mcp']).toBe('no-way');
+
+    expect(read('codex')).toBe('a = 1\n');
+  });
+
+  it('is not put back by a worker, which does not set the option', () => {
+    made();
+    writeFileSync(fileOf('codex'), 'a = 1\n');
+    writeFileSync(fileOf('kimi-code'), kimiBefore);
+    const before = snapshot();
+
+    expect(setUp()).toMatchObject({ 'codex:mcp': 'kept', 'kimi-code:mcp': 'kept' });
+
+    expect(snapshot()).toEqual(before);
+  });
+});
+
 describe('the removal of the last project', () => {
-  const leave = (p = project, over: Parameters<typeof options>[0] = {}) => unwrap(leaveMachine(p, options(over)));
+  const leave =(p = project, over: Parameters<typeof options>[0] = {}) => unwrap(leaveMachine(p, options(over)));
   const full = (): void => {
     present('codex', 'kimi-code', 'qwen-code');
     writeFileSync(fileOf('codex'), 'a = 1\n');
