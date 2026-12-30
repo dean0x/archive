@@ -1,4 +1,4 @@
-import { isAbsolute, join, normalize } from 'node:path';
+import { isAbsolute, join, normalize, sep } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { Result, SOURCE_KEYS } from '@internal/contract';
 
@@ -112,6 +112,16 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 /** A value that can name a folder or file of an agent: an absolute path in normal form, with no control character. */
 export function isHomePath(value: string): boolean {
   return isAbsolute(value) && normalize(value) === value && !CONTROL.test(value);
+}
+
+/**
+ * A place with `*` stands for each folder name at that point. `folder` is the part before the first one, and `below`
+ * holds the names from there on. A place with no `*` is its own `folder`.
+ */
+export function splitPlace(place: string): { readonly folder: string; readonly below: readonly string[] } {
+  const names = place.split(sep);
+  const any = names.indexOf('*');
+  return any < 0 ? { folder: place, below: [] } : { folder: names.slice(0, any).join(sep), below: names.slice(any) };
 }
 
 /** The names of the variables that move the sessions of the active agents. */

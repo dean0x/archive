@@ -4,7 +4,7 @@ import { coverAllAgents } from '../agents/decision.js';
 import type { DecisionWrite } from '../agents/decision.js';
 import { readDecision } from '../agents/decision-read.js';
 import { homeOf } from '../agents/served.js';
-import { AGENT_TABLE, hasOtherAgent, sessionPlaces } from '../agents/table.js';
+import { AGENT_TABLE, hasOtherAgent, sessionPlaces, splitPlace } from '../agents/table.js';
 import type { AgentRow, AgentTable } from '../agents/table.js';
 import { statPath } from '../fsx.js';
 import { isManagedOnDisk } from '../project.js';
@@ -29,8 +29,7 @@ export function agentFound(row: AgentRow, env: NodeJS.ProcessEnv): AgentFound {
   if (!places.ok || places.value === null) return 'unknown';
   let found: AgentFound = 'not-found';
   for (const place of places.value) {
-    const star = place.indexOf('*');
-    const there = statPath(star === -1 ? place : place.slice(0, star));
+    const there = statPath(splitPlace(place).folder);
     if (!there.ok) found = 'unknown';
     else if (there.value !== undefined) return 'found';
   }

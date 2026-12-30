@@ -31,7 +31,7 @@ import { KIMI_READER } from '../src/agents/kimi.js';
 import { PI_READER } from '../src/agents/pi.js';
 import type { FormRow } from '../src/agents/form.js';
 import { MAX_PLAIN_BYTES } from '../src/agents/lines.js';
-import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
+import { AGENT_READERS, LIST_LIMITS, listFiles } from '../src/agents/readers.js';
 import type { AgentReader, ListLimits, ListedSession } from '../src/agents/readers.js';
 import { MAX_GIT_TRIES, scanAgents } from '../src/agents/scan.js';
 import type { ScanOptions, ScanReport } from '../src/agents/scan.js';
@@ -1942,6 +1942,63 @@ describe('the scan', () => {
       expect([entries().map(entry => (entry.kind === 'ours' ? entry.state : entry.kind)).toSorted(), cache().stamp])
         .toEqual([kept, null]);
     });
+  });
+});
+
+describe('a place with `*`', () => {
+  const jsonl = (name: string) => name.endsWith('.jsonl');
+  const file = (path: string) => {
+    mkdirSync(dirname(join(codexHome, path)), { recursive: true });
+    writeFileSync(join(codexHome, path), '{}\n');
+  };
+  const found = (place: string, limits: ListLimits = LIST_LIMITS) => {
+    const listed = listFiles([join(codexHome, place)], jsonl, limits);
+    return { paths: listed.files.map(one => one.path.slice(codexHome.length + 1)).toSorted(), limited: listed.limited };
+  };
+
+  it('takes each folder name there, and only the folders that the place names', () => {
+    file('projects/one/chats/a.jsonl');
+    file('projects/one/chats/older/b.jsonl');
+    file('projects/two/chats/c.jsonl');
+    file('projects/two/notes/d.jsonl');
+    file('projects/e.jsonl');
+    file('projects/two/f.jsonl');
+
+    expect(found('projects/*/chats')).toEqual({
+      paths: ['projects/one/chats/a.jsonl', 'projects/one/chats/older/b.jsonl', 'projects/two/chats/c.jsonl'],
+      limited: false,
+    });
+  });
+
+  it('follows no link below the part before the first `*`, and that part may be a link', () => {
+    file('projects/one/chats/a.jsonl');
+    mkdirSync(join(outside, 'away/chats'), { recursive: true });
+    writeFileSync(join(outside, 'away/chats/x.jsonl'), '{}\n');
+    symlinkSync(join(outside, 'away'), join(codexHome, 'projects/linked-project'));
+    mkdirSync(join(codexHome, 'projects/two'));
+    symlinkSync(join(outside, 'away/chats'), join(codexHome, 'projects/two/chats'));
+    symlinkSync(join(codexHome, 'projects'), join(codexHome, 'by-link'));
+
+    expect(found('projects/*/chats')).toEqual({ paths: ['projects/one/chats/a.jsonl'], limited: false });
+    expect(listFiles([join(codexHome, 'by-link/*/chats')], jsonl, LIST_LIMITS).files.map(one => one.name))
+      .toEqual(['a.jsonl']);
+  });
+
+  it.each([
+    ['the depth', { ...LIST_LIMITS, depth: 2 }, 0],
+    ['the folders', { ...LIST_LIMITS, folders: 3 }, 1],
+    ['the files', { ...LIST_LIMITS, files: 1 }, 1],
+  ])('stops at the limit of %s and says so', (_name, limits, count) => {
+    file('projects/one/chats/a.jsonl');
+    file('projects/two/chats/c.jsonl');
+
+    const listed = found('projects/*/chats', limits);
+
+    expect([listed.paths.length, listed.limited]).toEqual([count, true]);
+  });
+
+  it('gives nothing, and no limit, when the part before the first `*` is not there', () => {
+    expect(found('projects/*/chats')).toEqual({ paths: [], limited: false });
   });
 });
 

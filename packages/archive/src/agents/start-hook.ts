@@ -5,7 +5,7 @@ import { wakeReader } from '../capture/spawn.js';
 import type { WakeOptions } from '../capture/spawn.js';
 import { resolveHookProject } from '../project.js';
 import { realFolder, servedProject, stillServed } from './served.js';
-import { AGENT_TABLE, isHomePath, sessionPlaces } from './table.js';
+import { AGENT_TABLE, isHomePath, sessionPlaces, splitPlace } from './table.js';
 import type { AgentRow, AgentTable } from './table.js';
 
 /**
@@ -60,9 +60,7 @@ function inSessionPlaces(row: AgentRow, env: NodeJS.ProcessEnv, path: string): b
   const places = sessionPlaces(row, env);
   if (!places.ok || places.value === null || !isHomePath(path)) return false;
   return places.value.some(place => {
-    const names = place.split(sep);
-    const any = names.indexOf('*');
-    const folder = names.slice(0, any < 0 ? names.length : any).join(sep);
+    const { folder } = splitPlace(place);
     const real = realFolder(folder);
     return isBelow(folder, path) || (real !== undefined && isBelow(real, path));
   });

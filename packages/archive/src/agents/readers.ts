@@ -7,6 +7,7 @@ import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
 import type { FormSource } from './form.js';
 import { KIMI_READER, kimiFile, kimiSource, readKimiSession } from './kimi.js';
 import { PI_READER, piSessionId, piSource, readPiSession } from './pi.js';
+import { splitPlace } from './table.js';
 
 /**
  * For each agent with a reader: how to list its source files and group them to sessions, how to read the first facts
@@ -75,14 +76,14 @@ export interface FileList {
 
 /**
  * The regular files below the places that `matches` accepts. A place itself may be a link, as the config folder of
- * Claude Code may be. A link below a place is never followed. Names come in reverse order, so that a limit keeps the
- * latest dated folders.
+ * Claude Code may be. A link below a place is never followed. A place with `*` takes each folder name there: only the
+ * part before the first `*` may be a link. Names come in reverse order, so that a limit keeps the latest dated folders.
  */
 export function listFiles(places: readonly string[], matches: (name: string) => boolean, limits: ListLimits): FileList {
   const files: ListedFile[] = [];
   let folders = 0;
   let limited = false;
-  const walk = (folder: string, depth: number): void => {
+  const walk = (folder: string, depth: number, below: readonly string[]): void => {
     if (folders >= limits.folders) {
       limited = true;
       return;
@@ -93,14 +94,16 @@ export function listFiles(places: readonly string[], matches: (name: string) => 
       limited ||= names.error.code !== 'NOT_FOUND';
       return;
     }
+    const [next, ...rest] = below;
     for (const name of names.value.toSorted().toReversed()) {
+      if (next !== undefined && next !== '*' && next !== name) continue;
       const path = join(folder, name);
       const stat = statPath(path);
       if (!stat.ok || stat.value === undefined) continue;
       if (stat.value.isDirectory()) {
-        if (depth + 1 < limits.depth) walk(path, depth + 1);
+        if (depth + 1 < limits.depth) walk(path, depth + 1, rest);
         else limited = true;
-      } else if (stat.value.isFile() && matches(name)) {
+      } else if (next === undefined && stat.value.isFile() && matches(name)) {
         if (files.length >= limits.files) {
           limited = true;
           return;
@@ -110,13 +113,14 @@ export function listFiles(places: readonly string[], matches: (name: string) => 
     }
   };
   for (const place of places) {
+    const { folder, below } = splitPlace(place);
     let real: string;
     try {
-      real = realpathSync(place);
+      real = realpathSync(folder);
     } catch {
       continue;
     }
-    walk(real, 0);
+    walk(real, 0, below);
   }
   return { files, limited };
 }
