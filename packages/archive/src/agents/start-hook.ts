@@ -4,7 +4,7 @@ import type { ProjectRef, Result } from '@internal/contract';
 import { wakeReader } from '../capture/spawn.js';
 import type { WakeOptions } from '../capture/spawn.js';
 import { resolveHookProject } from '../project.js';
-import { realFolder, servedProject } from './served.js';
+import { realFolder, servedProject, stillServed } from './served.js';
 import { AGENT_TABLE, isHomePath, sessionPlaces } from './table.js';
 import type { AgentRow, AgentTable } from './table.js';
 
@@ -23,6 +23,8 @@ export interface AgentStart {
   readonly p: ProjectRef;
   /** False for a session that has the start text already. */
   readonly loadsText: boolean;
+  /** Is the project served still? Asked after the text is read, and before it goes out. */
+  readonly served: () => boolean;
   /** Raise the wake flag and start a worker, if none is alive. */
   readonly wake: () => void;
 }
@@ -86,6 +88,7 @@ export function openAgentStart(agent: string, input: Result<string>, options: Ag
   return ok({
     p,
     loadsText: !HAS_TEXT.has(payload.value['source']),
+    served: () => stillServed(served, row.key),
     wake: () => wakeReader(p, 'server', { env, entry, table, ...(spawn === undefined ? {} : { spawn }) }),
   });
 }

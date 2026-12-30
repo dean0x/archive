@@ -16,7 +16,7 @@ import type { AgentTable } from '../src/agents/table.js';
 import { entryNotes, leaveMachine, setUpEntries } from '../src/install/agent-entries.js';
 import type { EntryOutcome, SetupOptions } from '../src/install/agent-entries.js';
 import { install, uninstall } from '../src/install/install.js';
-import { listProject, readMachineFile, setEntry } from '../src/install/machine-file.js';
+import { listProject, readMachineFile, setEntry, unlistProject } from '../src/install/machine-file.js';
 import { checkActiveProject } from '../src/project.js';
 
 let home: string;
@@ -665,5 +665,105 @@ describe('the removal of the last project', () => {
     unwrap(setEntry({ agent: 'copilot-cli', kind: 'hook', way: 'file', file: join(home, 'own.json'), text: '{}', backup: null }, home));
     expect(leave()).toEqual([`The start hook of Copilot CLI in ${join(home, 'own.json')} can not be removed now, so it stays.`]);
     expect(rows()).toHaveLength(1);
+  });
+});
+
+describe('a project that stops being served during a set up', () => {
+  /** Run `act` one time, before the program start with this number. */
+  const atStart = (number: number, act: () => void) => {
+    let started = 0;
+    return (): void => { if (++started === number) act(); };
+  };
+  const goes = (): void => { unwrap(uninstall(project)); };
+  const listedRoots = (): readonly string[] => {
+    const machine = unwrap(readMachineFile(home));
+    return machine.state === 'valid' ? machine.file.projects.map(listed => listed.root) : [];
+  };
+  const turnOff = (...off: string[]): void => {
+    const path = join(project.storeDir, 'archive', NAMES.agentsFile);
+    const decision = JSON.parse(readFileSync(path, 'utf8')) as object;
+    writeFileSync(path, JSON.stringify({ ...decision, off }), { mode: 0o600 });
+  };
+
+  it.each<[Key, () => Partial<SetupOptions>]>([
+    // Codex looks with its program first. Qwen Code has no such look, so the uninstall runs before its file is read.
+    ['codex', () => ({ onProgram: atStart(1, goes) })],
+    ['qwen-code', () => ({ mayAdd: () => { goes(); return true; } })],
+  ])('starts no add of %s after an uninstall that runs during its work', (key, during) => {
+    present(key);
+    expect(setUp(during())[`${key}:mcp`]).toBe('later');
+    expect(fakes.calls().filter(call => call.argv[1] === 'add')).toEqual([]);
+    expect([existsSync(fileOf(key)), rows()]).toEqual([false, []]);
+  });
+
+  it.each([
+    ['is uninstalled', (): void => { unwrap(uninstall(project)); }],
+    ['leaves the list', (): void => { unwrap(unlistProject(project, home)); }],
+  ])('writes no insert when the project %s before the rename, and keeps no backup', (_name, act) => {
+    present('kimi-code');
+    writeFileSync(fileOf('kimi-code'), '{"theme":"dark"}\n');
+    expect(setUp({ afterParse: act })['kimi-code:mcp']).toBe('later');
+    expect([read('kimi-code'), existsSync(backupOf('kimi-code')), rows()]).toEqual(['{"theme":"dark"}\n', false, []]);
+  });
+
+  it('makes no new settings file after an uninstall', () => {
+    present('kimi-code');
+    expect(setUp({ afterParse: goes })['kimi-code:mcp']).toBe('later');
+    expect([readdirSync(folderOf('kimi-code')), rows()]).toEqual([[], []]);
+  });
+
+  it('writes no repair in a file after an uninstall', () => {
+    present('kimi-code');
+    const old = file(join(scratch('old-'), 'node'));
+    expect(setUp({ source: { node: old, entry } })['kimi-code:mcp']).toBe('added');
+    rmSync(old);
+    const before = read('kimi-code');
+    const row = rows();
+    expect(setUp({ afterParse: goes })['kimi-code:mcp']).toBe('later');
+    expect([read('kimi-code'), rows()]).toEqual([before, row]);
+  });
+
+  it('starts no repair by a program after an uninstall', () => {
+    present('codex');
+    const old = file(join(scratch('old-'), 'node'));
+    expect(setUp({ source: { node: old, entry } })['codex:mcp']).toBe('added');
+    rmSync(old);
+    const before = read('codex');
+    expect(setUp({ onProgram: atStart(1, goes) })['codex:mcp']).toBe('later');
+    expect(read('codex')).toBe(before);
+    expect(fakes.calls().filter(call => call.argv[1] === 'add')).toHaveLength(1);
+  });
+
+  it('writes nothing for an agent that is turned off during the work on an earlier one', () => {
+    present('codex', 'kimi-code');
+    expect(setUp({ onProgram: atStart(1, () => turnOff('kimi-code')) }))
+      .toMatchObject({ 'codex:mcp': 'added', 'kimi-code:mcp': 'later' });
+    expect([existsSync(fileOf('kimi-code')), rows().map(row => row.agent)]).toEqual([false, ['codex']]);
+  });
+
+  it('takes its new entry out again when the project is uninstalled during the add', () => {
+    present('codex');
+    writeFileSync(fileOf('codex'), 'a = 1\n');
+    // The second start is the add.
+    setUp({ onProgram: atStart(2, goes) });
+    expect([read('codex').includes('mcp_servers'), rows(), listedRoots()]).toEqual([false, [], []]);
+  });
+
+  it('takes its repaired entry out again when the project is uninstalled during the repair', () => {
+    present('codex');
+    const old = file(join(scratch('old-'), 'node'));
+    expect(setUp({ source: { node: old, entry } })['codex:mcp']).toBe('added');
+    rmSync(old);
+    setUp({ onProgram: atStart(2, goes) });
+    expect([read('codex').includes('mcp_servers'), rows(), listedRoots()]).toEqual([false, [], []]);
+  });
+
+  it('keeps the new entry while another project is listed', () => {
+    present('codex');
+    const other = newProject();
+    writeFileSync(join(other.root, NAMES.dataDir, NAMES.project), projectBytes(OTHER_ID));
+    unwrap(listProject(unwrap(checkActiveProject(other.root)), home));
+    setUp({ onProgram: atStart(2, goes) });
+    expect([read('codex'), rows().length, listedRoots()]).toEqual([codexEntry(), 1, [other.root]]);
   });
 });

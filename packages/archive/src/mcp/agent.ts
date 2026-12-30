@@ -80,9 +80,10 @@ export function openAgentSession(
     if (!stillServed(to, agent)) return err('NOT_ACTIVE');
     work?.toolCall();
     const tools = toolsOf(to.p);
-    if (name !== SEARCH_TOOL) return tools.show(args);
-    const found = await tools.search(args);
-    if (!found.ok || owedToSearch !== true) return found;
+    const found = await (name === SEARCH_TOOL ? tools.search(args) : tools.show(args));
+    // The project can stop being served while the tool works. Then nothing of it goes out.
+    if (!stillServed(to, agent)) return err('NOT_ACTIVE');
+    if (name !== SEARCH_TOOL || !found.ok || owedToSearch !== true) return found;
     owedToSearch = false;
     const lessons = lessonsOf(to.p);
     return lessons === undefined ? found : ok(`${lessons}\n\n${found.value}`);
@@ -97,7 +98,7 @@ export function openAgentSession(
       // A client with roots gets no lesson before they are known.
       const way = roots && row.wayOut === 'instructions' ? 'first-search' : row.wayOut;
       owedToSearch ??= way === 'first-search' || way === null;
-      const lessons = way === 'instructions' ? lessonsOf(served.p) : undefined;
+      const lessons = way === 'instructions' && stillServed(served, agent) ? lessonsOf(served.p) : undefined;
       return { capabilities: { tools: {} }, instructions: agentInstructions(lessons) };
     },
     tools: () => (quiet ? [] : TOOLS),

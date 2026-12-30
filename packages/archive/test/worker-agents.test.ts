@@ -46,6 +46,7 @@ import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import * as pidModule from '../src/capture/pid.js';
 import * as entriesModule from '../src/install/agent-entries.js';
 import { install, uninstall } from '../src/install/install.js';
+import * as machineModule from '../src/install/machine-file.js';
 import { listProject, readMachineFile } from '../src/install/machine-file.js';
 import * as textModule from '../src/install/text-insert.js';
 
@@ -766,6 +767,23 @@ describe('the machine list and the entries of other agents', () => {
     unwrap(await work(reason));
 
     expect([existsSync(machineFolder()), fakes.calls(), existsSync(settings())]).toEqual([false, [], false]);
+  });
+
+  it('takes the project and its entry out again when the install record goes during the listing', async () => {
+    init();
+    unwrap(await work());
+    expect([machine().projects.length, machine().entries.length]).toEqual([1, 1]);
+    const real = machineModule.listProject;
+    vi.spyOn(machineModule, 'listProject').mockImplementation((project, home) => {
+      const listed = real(project, home);
+      unwrap(uninstall(p));
+      return listed;
+    });
+
+    unwrap(await work());
+
+    expect([machine().projects, machine().entries]).toEqual([[], []]);
+    expect(readFileSync(settings(), 'utf8')).not.toContain(JSON.stringify(tool));
   });
 
   it('gives a copy of a listed project no entry', async () => {

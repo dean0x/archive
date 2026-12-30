@@ -116,9 +116,9 @@ function uninstallWithoutStore(context: CommandContext, purge: boolean, code: Er
  * An entry with our name and another command stays, and the run says so. A failed removal of our own entry gives
  * `IO_ERROR` before the data folder goes, so a new run finishes the work.
  *
- * Each run also takes the project off the list of this machine. The last listed project removes our entries in other
- * agents, names each one that was changed and each backup that stays, and also stops before the data goes if a write
- * fails. An unsafe machine file gives one note.
+ * Each run also takes the project off the list of this machine, and a purge does it one more time directly before the
+ * data goes. The last listed project removes our entries in other agents, names each one that was changed and each
+ * backup that stays, and also stops before the data goes if a write fails. An unsafe machine file gives one note.
  */
 export async function runUninstall(context: CommandContext, options: UninstallOptions): Promise<CommandResult> {
   const project = checkActiveProject(context.cwd);
@@ -140,7 +140,8 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
   const leaveList = (): Result<void> => {
     const left = leave(lifecycle, p.root, context);
     if (!left.ok) return left;
-    machineNotes = left.value;
+    // A purge asks two times, and a note that both calls give shows one time.
+    machineNotes = [...new Set([...machineNotes, ...left.value])];
     return ok(undefined);
   };
   const done = lifecycle.withInstallLock(p.root, () => {
@@ -167,7 +168,10 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
       const modules = uninstallModules(p, context, hooks.value);
       if (!modules.ok) return modules;
       const recall = removeRecall();
-      return recall.ok ? lifecycle.purgeData(p) : recall;
+      if (!recall.ok) return recall;
+      // A worker that still saw the install record can have listed the project again. It does not wait for this run.
+      const again = leaveList();
+      return again.ok ? lifecycle.purgeData(p) : again;
     });
   });
   if (!done.ok) return failure(done.error.code);

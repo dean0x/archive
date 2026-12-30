@@ -16,7 +16,7 @@ import { gitHead } from '../git.js';
 import { checkWriterFiles } from '../guards.js';
 import { replaceIndex } from '../index/generation.js';
 import { createIndexer } from '../index/writer.js';
-import { setUpEntries } from '../install/agent-entries.js';
+import { leaveMachine, setUpEntries } from '../install/agent-entries.js';
 import { isInstalled } from '../install/install.js';
 import { listProject, unlistProject } from '../install/machine-file.js';
 import { withLock } from '../lock.js';
@@ -790,6 +790,14 @@ function reachOtherAgents(context: Context, home: string, table: AgentTable): vo
   if (rights.writesDecision && isInstalled(p) && readDecision(p).state === 'valid') {
     const listed = listProject(p, home);
     if (!listed.ok) logCode(p, listed.error.code);
+    // An `uninstall` can run between the question and the write, and take the project off the list before this row.
+    if (!isInstalled(p)) {
+      const left = leaveMachine(p, {
+        env, source: { node: process.execPath, entry: options.entry }, onProgram: () => touchWorkerPid(p, options.pid),
+      });
+      if (!left.ok) logCode(p, left.error.code);
+      return;
+    }
   }
   if (!rights.changesSettings || options.entry === undefined) return;
   const done = setUpEntries(p, {

@@ -440,17 +440,19 @@ export type FileRefusal = 'absent' | 'unsafe' | 'too-large' | 'changed';
 export type FileInsert =
   | { readonly state: 'inserted'; readonly text: string; readonly backup: string | null }
   | { readonly state: 'exists'; readonly equal: boolean }
-  | { readonly state: InsertRefusal | FileRefusal | 'backup-taken' };
+  | { readonly state: InsertRefusal | FileRefusal | 'backup-taken' | 'refused' };
 
-export type FileRemoval = { readonly state: 'removed' } | { readonly state: ChangeRefusal | FileRefusal };
+export type FileRemoval = { readonly state: 'removed' } | { readonly state: ChangeRefusal | FileRefusal | 'refused' };
 
 export type FileReplacement =
   | { readonly state: 'replaced'; readonly text: string }
-  | { readonly state: ChangeRefusal | FileRefusal };
+  | { readonly state: ChangeRefusal | FileRefusal | 'refused' };
 
 export interface FileChangeOptions {
   /** A test seam, injected only. It runs between the parse and the pre-rename check. */
   readonly afterParse?: () => void;
+  /** Asked after the check of the old bytes and before the new ones take their place. `false`: nothing is written. */
+  readonly mayWrite?: () => boolean;
 }
 
 export interface FileInsertOptions extends FileChangeOptions {
@@ -556,23 +558,30 @@ export function readGuarded(
 }
 
 /**
- * Put new bytes in the place of the file, which keeps its mode. `false`: another writer changed the file, so it stays.
- * `prepare` runs before the last check, and `undo` runs if the file was not replaced.
+ * Put new bytes in the place of the file, which keeps its mode. `changed`: another writer changed the file, so it stays.
+ * `refused`: `mayWrite` said no. `prepare` runs before the last checks, and `undo` runs if the file was not replaced.
  */
 function writeOver(
-  { target, sameFolder }: Opened, file: UserFile, bytes: Buffer, prepare: () => Result<void>, undo: () => void,
-): Result<boolean> {
+  { target, sameFolder }: Opened, file: UserFile, bytes: Buffer,
+  { prepare, undo, mayWrite = () => true }: {
+    readonly prepare: () => Result<void>; readonly undo: () => void; readonly mayWrite?: (() => boolean) | undefined;
+  },
+): Result<'written' | 'changed' | 'refused'> {
+  let refused = false;
   const written = replaceUserFile(target, bytes, Number(file.stat.mode & 0o777n), () => {
     const ready = prepare();
     if (!ready.ok) return ready;
-    return sameFolder() && unchanged(target, file) ? ok(undefined) : err('CONCURRENT_CHANGE');
+    if (!sameFolder() || !unchanged(target, file)) return err('CONCURRENT_CHANGE');
+    refused = !mayWrite();
+    return refused ? err('NOT_ACTIVE') : ok(undefined);
   });
   if (!written.ok) {
     undo();
-    return written.error.code === 'CONCURRENT_CHANGE' ? ok(false) : written;
+    if (refused) return ok('refused');
+    return written.error.code === 'CONCURRENT_CHANGE' ? ok('changed') : written;
   }
   const after = readUserFile(target, MAX_BYTES);
-  return after.ok && after.value?.bytes.equals(bytes) === true ? ok(true) : err('IO_ERROR');
+  return after.ok && after.value?.bytes.equals(bytes) === true ? ok('written') : err('IO_ERROR');
 }
 
 /**
@@ -611,6 +620,7 @@ function createFile(
   const { bytes, text } = added.value;
   options.afterParse?.();
   if (!opened.sameFolder()) return ok({ state: 'changed' });
+  if (options.mayWrite?.() === false) return ok({ state: 'refused' });
   // The create is exclusive, so a file that another writer just made stays.
   const made = writeNew(opened.target, bytes);
   if (made.ok) return ok({ state: 'inserted', text, backup: null });
@@ -643,25 +653,29 @@ export function insertIntoFile(
   if (kept && !named && !isLeftover(backup, file.bytes, addition, options.now)) return ok({ state: 'backup-taken' });
 
   let made: BigIntStats | undefined;
-  const written = writeOver(opened.value, file, bytes, () => {
-    if (!kept) {
-      const copy = writeNew(backup, file.bytes);
-      if (!copy.ok) return copy;
-      made = copy.value;
-    }
-    options.afterParse?.();
-    return ok(undefined);
-  }, () => {
-    if (made !== undefined) removeOurs(backup, made);
+  const written = writeOver(opened.value, file, bytes, {
+    prepare: () => {
+      if (!kept) {
+        const copy = writeNew(backup, file.bytes);
+        if (!copy.ok) return copy;
+        made = copy.value;
+      }
+      options.afterParse?.();
+      return ok(undefined);
+    },
+    undo: () => {
+      if (made !== undefined) removeOurs(backup, made);
+    },
+    mayWrite: options.mayWrite,
   });
   if (!written.ok) return written;
-  return ok(written.value ? { state: 'inserted', text, backup } : { state: 'changed' });
+  return ok(written.value === 'written' ? { state: 'inserted', text, backup } : { state: written.value });
 }
 
 /** Run one removal or replacement on a file of this user. It keeps its mode, and no backup is made. */
 function changeFile<T extends Removal | Replacement>(
   path: string, edit: (bytes: Buffer) => Result<T>, options: FileChangeOptions,
-): Result<T | { readonly state: FileRefusal }> {
+): Result<T | { readonly state: FileRefusal | 'refused' }> {
   const opened = openFile(path);
   if (!opened.ok) return opened;
   if ('state' in opened.value) return ok(opened.value);
@@ -672,12 +686,16 @@ function changeFile<T extends Removal | Replacement>(
   const value: Removal | Replacement = edited.value;
   if (!('bytes' in value)) return edited;
   if (value.bytes.length > MAX_BYTES) return ok({ state: 'too-large' });
-  const written = writeOver(opened.value, file, value.bytes, () => {
-    options.afterParse?.();
-    return ok(undefined);
-  }, () => undefined);
+  const written = writeOver(opened.value, file, value.bytes, {
+    prepare: () => {
+      options.afterParse?.();
+      return ok(undefined);
+    },
+    undo: () => undefined,
+    mayWrite: options.mayWrite,
+  });
   if (!written.ok) return written;
-  return written.value ? edited : ok({ state: 'changed' });
+  return written.value === 'written' ? edited : ok({ state: written.value });
 }
 
 export function removeFromFile(

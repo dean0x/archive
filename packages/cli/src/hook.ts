@@ -2,7 +2,7 @@ import {
   checkSessionPath, countHookMiss, hasConsentMark, isManagedProject, logHookError, openAgentStart, readConsent,
   resolveHookProject, writeConsentMark,
 } from '@internal/archive';
-import type { AgentStartOptions } from '@internal/archive';
+import type { AgentStart, AgentStartOptions } from '@internal/archive';
 import { ERROR_CODES, HOOK_EVENTS, NAMES, err, ok, parseHookPayload, parseJson } from '@internal/contract';
 import type { ErrorCode, HookEvent, HookHandler, HookPayload, ProjectRef, Result } from '@internal/contract';
 import { registry } from './registry.js';
@@ -161,15 +161,20 @@ const START_FORMS: Readonly<Record<string, StartForm>> = Object.freeze({
   'qwen-code': additionalContext, 'gemini-cli': additionalContext,
 });
 
-/** The lessons in the form of the agent. A failure gives no text, so that the output is never a part of one. */
-async function startText(agent: string, p: ProjectRef, { env, lessons }: AgentHookContext): Promise<string | undefined> {
+/**
+ * The lessons in the form of the agent. A failure gives no text, so that the output is never a part of one. A project
+ * that stops being served during the load gives none either.
+ */
+async function startText(
+  agent: string, { p, served }: Pick<AgentStart, 'p' | 'served'>, { env, lessons }: AgentHookContext,
+): Promise<string | undefined> {
   const form = Object.hasOwn(START_FORMS, agent) ? START_FORMS[agent] : undefined;
   if (form === undefined) return undefined;
   try {
     // Loaded at the first use: only this form of the hook asks curation for the lessons.
     const read = lessons ?? (await import('@dean0x/curation')).sessionLessons;
     const text = read(p, env);
-    return text === undefined || text === '' ? undefined : form(text);
+    return text === undefined || text === '' || !served() ? undefined : form(text);
   } catch {
     return undefined;
   }
@@ -178,7 +183,7 @@ async function startText(agent: string, p: ProjectRef, { env, lessons }: AgentHo
 async function dispatchAgentHook(agent: string, input: Result<string>, context: AgentHookContext): Promise<string | undefined> {
   const start = openAgentStart(agent, input, context);
   if (!start.ok) return undefined;
-  const output = start.value.loadsText ? await startText(agent, start.value.p, context) : undefined;
+  const output = start.value.loadsText ? await startText(agent, start.value, context) : undefined;
   try {
     start.value.wake();
   } catch {

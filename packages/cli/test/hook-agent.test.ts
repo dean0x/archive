@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AGENT_TABLE } from '../../archive/src/agents/table.js';
 import type { AgentTable } from '../../archive/src/agents/table.js';
 import { wakeRaised } from '../../archive/src/agents/wake.js';
-import { listProject } from '../../archive/src/install/machine-file.js';
+import { listProject, unlistProject } from '../../archive/src/install/machine-file.js';
 import { writeProjectMode } from '../../archive/src/install/project-mode.js';
 import { withLock } from '../../archive/src/lock.js';
 import { storePath } from '../../archive/src/guards.js';
@@ -270,6 +270,17 @@ it('gives no output when the lessons fail, and still wakes the reader', async ()
   const served = noted();
   const { output, started } = await start(served, { lessons: () => { throw new Error('no lessons'); } });
   expect({ output, started }).toEqual({ output: undefined, started: ['capture server'] });
+});
+
+it.each([
+  ['the agent is turned off', (at: ServedProject) => {
+    writeFileSync(storePath(at.p, AGENTS_PATH), JSON.stringify({ v: 1, agents: {}, off: [KEY] }), { mode: 0o600 });
+  }],
+  ['the project leaves the list', (at: ServedProject) => { unwrap(unlistProject(at.p, at.home)); }],
+] as const)('gives no lessons when %s while they are loaded', async (_name, stop) => {
+  const served = noted();
+  const { output } = await start(served, { lessons: () => { stop(served); return NOTE; } });
+  expect(output).toBeUndefined();
 });
 
 it('gives the whole text when the worker can not start', async () => {

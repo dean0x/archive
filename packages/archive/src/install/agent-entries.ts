@@ -19,7 +19,7 @@ import {
   insertElement, insertIntoFile, insertMember, readGuarded, removeBackup, removeElement, removeFromFile, removeMember,
   replaceElement, replaceInFile, replaceMember, unnamedBackup,
 } from './text-insert.js';
-import type { Insertion } from './text-insert.js';
+import type { FileChangeOptions, Insertion } from './text-insert.js';
 
 /**
  * Our entries in the settings of other agents on this machine: the MCP entry and, for some agents, a start hook. The
@@ -81,6 +81,8 @@ export interface EntryOptions {
   readonly timeoutMs?: number;
   /** Called before each start of a program. */
   readonly onProgram?: () => void;
+  /** A test seam, injected only. It runs between the parse of a settings file and the last checks of its change. */
+  readonly afterParse?: () => void;
 }
 
 export interface SetupOptions extends EntryOptions {
@@ -90,7 +92,10 @@ export interface SetupOptions extends EntryOptions {
   readonly noWait?: boolean;
 }
 
-/** What a set up did for one place. `recent`: the settings file changed just now. `no-way`: the person has to add it. */
+/**
+ * What a set up did for one place. `recent`: the settings file changed just now. `no-way`: the person has to add it.
+ * `later`: nothing is written now.
+ */
 export type EntryState =
   | 'added' | 'adopted' | 'repaired' | 'kept' | 'no-folder' | 'no-place' | 'not-ours' | 'taken-out' | 'recent' | 'later'
   | 'no-way' | 'failed';
@@ -247,6 +252,8 @@ interface Run extends Call {
   /** Did the settings file not change just now? It is asked one time for each file, before our first change. */
   readonly quiet: (file: string) => boolean;
   readonly mayAdd: () => boolean;
+  /** Asked directly before each write into the settings of an agent: the project can still have entries there. */
+  readonly mayWrite: (agent: string) => boolean;
 }
 
 /** One place of one agent. */
@@ -266,14 +273,22 @@ function keep(run: Run, entry: MachineEntry, done: EntryState): Step {
   return saved.ok ? state(done) : failed(saved.error.code);
 }
 
+/** The options of a change of a settings file of this agent. */
+const fileChange = (run: Run, agent: string): FileChangeOptions => ({
+  mayWrite: () => run.mayWrite(agent),
+  ...(run.options.afterParse === undefined ? {} : { afterParse: run.options.afterParse }),
+});
+
 /** Replace the value of a row in a JSON file. A value that is ours already only needs its new text in the row. */
 function repairInFile(run: Run, { agent, kind }: Slot, row: MachineEntry): Step {
   const text = ourText(kind, run.parts, agent);
   const replaced = replaceInFile(row.file, bytes => kind === 'mcp'
-    ? replaceMember(bytes, MCP_PATH, server, row.text, text) : replaceElement(bytes, HOOK_PATH, row.text, text));
+    ? replaceMember(bytes, MCP_PATH, server, row.text, text) : replaceElement(bytes, HOOK_PATH, row.text, text),
+  fileChange(run, agent));
   if (!replaced.ok) return failed(replaced.error.code);
   const outcome = replaced.value.state;
   if (outcome === 'replaced') return keep(run, { ...row, text }, 'repaired');
+  if (outcome === 'refused') return state('later');
   if (outcome === 'changed') return failed('CONCURRENT_CHANGE');
   if (outcome === 'absent') return state('taken-out');
   if (outcome !== 'other' && outcome !== 'missing') return state('no-way');
@@ -291,9 +306,10 @@ function repairInFile(run: Run, { agent, kind }: Slot, row: MachineEntry): Step 
 /** Add our server with the program of the agent, and read it again. */
 function addByProgram(
   run: Run, { agent, way }: Slot, folder: string | undefined, read: () => Present,
-): Result<unknown> | undefined {
+): Result<unknown> | 'no-program' | 'refused' {
+  if (!run.mayWrite(agent)) return 'refused';
   const added = start(run, way, way.command?.add(run.parts.node, argsOf(run.parts.entry, agent)) ?? [], folder);
-  if (added.kind === 'none' && added.missing) return undefined;
+  if (added.kind === 'none' && added.missing) return 'no-program';
   if (!succeeded(added)) return err('IO_ERROR');
   const after = read();
   return after.state === 'entry' && countsAsOurs(after.value, run.parts, agent) ? ok(after.value) : err('IO_ERROR');
@@ -311,7 +327,8 @@ function repairByProgram(run: Run, slot: Slot, row: MachineEntry, old: HookComma
   if (countsAsOurs(found.value, run.parts, slot.agent)) return keep(run, { ...row, text }, 'repaired');
   if (!countsAsOurs(found.value, old, slot.agent)) return state('not-ours');
   const added = addByProgram(run, slot, folder, () => askProgram(run, slot.way, folder));
-  if (added === undefined) return state('no-way');
+  if (added === 'no-program') return state('no-way');
+  if (added === 'refused') return state('later');
   return added.ok ? keep(run, { ...row, text }, 'repaired') : failed(added.error.code);
 }
 
@@ -335,7 +352,8 @@ function makeByProgram(run: Run, slot: Slot, file: string): Step {
     return countsAsOurs(found.value, run.parts, agent) ? keep(run, entry, 'adopted') : state('not-ours');
   }
   const added = addByProgram(run, slot, undefined, () => askProgram(run, way));
-  if (added === undefined) return state('no-way');
+  if (added === 'no-program') return state('no-way');
+  if (added === 'refused') return state('later');
   return added.ok ? keep(run, entry, 'added') : failed(added.error.code);
 }
 
@@ -361,18 +379,20 @@ function makeInFile(run: Run, slot: Slot, path: string, file: string, rows: read
 
   if (kind === 'mcp' && way.command !== undefined) {
     const added = addByProgram(run, slot, undefined, () => presentAt(file, kind, value));
-    if (added !== undefined) {
+    if (added === 'refused') return state('later');
+    if (added !== 'no-program') {
       return added.ok
         ? keep(run, { agent, kind, way: 'command', file, text: JSON.stringify(added.value), backup: null }, 'added')
         : failed(added.error.code);
     }
   }
-  const done = insertIntoFile(path, addition, { backup: named, create: true, ...now });
+  const done = insertIntoFile(path, addition, { backup: named, create: true, ...now, ...fileChange(run, agent) });
   if (!done.ok) return failed(done.error.code);
   if (done.value.state === 'inserted') {
     const { text, backup } = done.value;
     return keep(run, { agent, kind, way: 'insert', file, text, backup }, 'added');
   }
+  if (done.value.state === 'refused') return state('later');
   return done.value.state === 'changed' || done.value.state === 'exists' ? failed('CONCURRENT_CHANGE') : state('no-way');
 }
 
@@ -412,6 +432,24 @@ function once(ask: () => boolean): () => boolean {
   return () => (answer ??= ask());
 }
 
+/** The steps that leave a row in the machine file for an entry. */
+const MADE: ReadonlySet<EntryState> = new Set(['added', 'adopted', 'repaired']);
+
+const isStillListed = (p: ProjectRef, home: string): boolean => {
+  const machine = readMachineFile(home);
+  return isInstalled(p) && machine.ok && machine.value.state === 'valid' && isListed(machine.value.file, p);
+};
+
+/**
+ * A project can be uninstalled, or leave the list, while its entry is made. Then it leaves the machine, so that the
+ * entry and its row go if no other living project is left.
+ */
+function settled(p: ProjectRef, run: Run, step: Step): Step {
+  if (!MADE.has(step.state) || isStillListed(p, run.home)) return step;
+  const left = leaveMachine(p, run.options);
+  return left.ok ? step : failed(left.error.code);
+}
+
 /**
  * Add and repair our entries for a listed, stand-alone project. A place with no row gets an entry only if no entry of
  * the name is there. A row is repaired only if a path of it is gone and the value is still the one that we wrote. A
@@ -441,13 +479,20 @@ export function setUpEntries(p: ProjectRef, options: SetupOptions): Result<reado
     }
     return answer;
   };
-  const run: Run = { root: p.root, home, options, parts: parts.value, quiet, mayAdd: once(options.mayAdd ?? (() => true)) };
+  const mayWrite = (agent: string): boolean => {
+    const now = rowsFor(p, home);
+    return now.ok && now.value !== null && now.value.listed && !now.value.off.includes(agent);
+  };
+  const run: Run = {
+    root: p.root, home, options, parts: parts.value, quiet, mayAdd: once(options.mayAdd ?? (() => true)), mayWrite,
+  };
   const { off } = allowed.value;
   return ok(agents.filter(([agent]) => !off.includes(agent.key)).flatMap(([agent, way]) => kindsOf(way).map(kind => {
     const slot = { agent: agent.key, way, kind };
     const rows = entriesAt(home);
     const row = rows.find(entry => entry.agent === agent.key && entry.kind === kind);
-    return { agent: agent.key, kind, ...(row === undefined ? make(run, slot, rows) : repair(run, slot, row)) };
+    const step = row === undefined ? make(run, slot, rows) : repair(run, slot, row);
+    return { agent: agent.key, kind, ...settled(p, run, step) };
   })));
 }
 

@@ -23,7 +23,11 @@ import { createWorkerPid } from '../src/capture/pid.js';
 import type { SpawnFunction } from '../src/capture/spawn.js';
 import { redactText } from '../src/redact/engine.js';
 import { repairAtStart } from '../src/store/repair.js';
+import { uninstall } from '../src/install/install.js';
 import { listProject, unlistProject } from '../src/install/machine-file.js';
+import { openAgentSession } from '../src/mcp/agent.js';
+import type { McpOffer } from '../src/mcp/rpc.js';
+import type { RecallTools } from '../src/mcp/server.js';
 import { writeProjectMode } from '../src/install/project-mode.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
@@ -504,6 +508,59 @@ it('asks for no lesson while it is quiet', async () => {
   const lessons = vi.fn(() => LESSONS);
   await agentReplies(served, [search2], { table: activeTable('instructions'), lessons });
   expect(lessons).not.toHaveBeenCalled();
+});
+
+/** What the server offers to a client, with tools of the test, so that a test can act while a tool works. */
+function offered(served: ServedProject, tools: RecallTools, over: Partial<Options> = {}): McpOffer {
+  let offer: McpOffer | undefined;
+  unwrap(openAgentSession('codex', agentOptions(served, over), () => tools, made => {
+    offer = made;
+    return async () => undefined;
+  }));
+  return offer!;
+}
+
+/** Tools whose search and show run `during` before they answer. */
+const slowTools = (during: () => void): RecallTools => ({
+  search: async () => { during(); return ok('a hit'); },
+  show: async () => { during(); return ok('an event'); },
+});
+
+const stops: readonly (readonly [string, (served: ServedProject) => void])[] = [
+  ['the agent is turned off', served => offInProject(served, 'codex')],
+  ['the project is uninstalled', ({ p }) => { unwrap(uninstall(p)); }],
+];
+
+it.each(stops.flatMap(([name, stop]) => ['search', 'show'].map(tool => [tool, name, stop] as const)))(
+  'gives no reply of %s and takes no lesson when %s while it works',
+  async (tool, _name, stop) => {
+    const served = servedHistory();
+    const lessons = vi.fn(() => LESSONS);
+    const offer = offered(served, slowTools(() => stop(served)), { lessons });
+    offer.hello({});
+    expect(await offer.call(tool, {})).toEqual(err('NOT_ACTIVE'));
+    expect(lessons).not.toHaveBeenCalled();
+  });
+
+it('keeps the lessons for the next search after a reply that it did not give', async () => {
+  const served = servedHistory();
+  let during = (): void => offInProject(served, 'codex');
+  const offer = offered(served, slowTools(() => during()), { lessons: () => LESSONS });
+  offer.hello({});
+  await offer.call('search', {});
+  during = () => undefined;
+  offInProject(served);
+  expect(await offer.call('search', {})).toEqual(ok(`${LESSONS}\n\na hit`));
+});
+
+it('reads no lesson for the handshake of a project that stopped being served after the start', () => {
+  const served = servedHistory();
+  const lessons = vi.fn(() => LESSONS);
+  const offer = offered(served, slowTools(() => undefined), { table: activeTable('instructions'), lessons });
+  unwrap(uninstall(served.p));
+  const hello = offer.hello({}) as { readonly instructions?: string };
+  expect(lessons).not.toHaveBeenCalled();
+  expect(hello.instructions).not.toContain(FRAME);
 });
 
 // The wake of the worker and the start of the note job.
