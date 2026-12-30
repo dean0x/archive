@@ -5,7 +5,7 @@ import type { ShellResult } from '../core/errors.js';
 import { MAX_SLOTS_PER_DAY, MAX_SLOTS_PER_WINDOW, SLOT_DAY_MS, SPAWN_WINDOW_MS, within } from '../core/schedule.js';
 import { readDailyUsage, setDailyWait } from './daily-budget.js';
 import { withTx } from './db.js';
-import type { Row, Store, StoreDeadline, WriteTx } from './db.js';
+import type { ReadTx, Row, Store, StoreDeadline, WriteTx } from './db.js';
 import { damaged, int } from './rows.js';
 import { guardedWrite, hasPendingPurge, readBudgets, readIdentity } from './store.js';
 import type { ClaimInfo, WriteGuard } from './store.js';
@@ -99,11 +99,23 @@ function isLive(claim: Row, generation: number, nowMs: number): boolean | undefi
   return claimIsLive({ generation: claimGeneration, heartbeatMs }, generation, nowMs);
 }
 
+/** The slots that are not freed and are less than one window from now, without the named reservation. */
+function countSlots(tx: ReadTx, nowMs: number, windowMs: number, ownReservation: number | null): number | undefined {
+  return int(tx.get(`SELECT count(*) AS n FROM slots
+    WHERE state != 'freed' AND id IS NOT ? AND abs(? - reserved_ms) < ?`, ownReservation, nowMs, windowMs) ?? {}, 'n');
+}
+
+/** The id of the slot that the claim of this token holds and no dispatch used. `null`: it holds none. */
+function reservationOf(tx: ReadTx, token: string): ShellResult<number | null> {
+  const reservation = tx.get(`SELECT id FROM slots WHERE token = ? AND state = 'reserved'`, token);
+  if (reservation === undefined) return ok(null);
+  const id = int(reservation, 'id');
+  return id === undefined ? damaged() : ok(id);
+}
+
 function checkSlotWindows(tx: WriteTx, nowMs: number, ownReservation: number | null): ShellResult<void> {
-  const count = (window: number) => int(tx.get(`SELECT count(*) AS n FROM slots
-    WHERE state != 'freed' AND id IS NOT ? AND abs(? - reserved_ms) < ?`, ownReservation, nowMs, window) ?? {}, 'n');
-  const recent = count(SPAWN_WINDOW_MS);
-  const day = count(SLOT_DAY_MS);
+  const recent = countSlots(tx, nowMs, SPAWN_WINDOW_MS, ownReservation);
+  const day = countSlots(tx, nowMs, SLOT_DAY_MS, ownReservation);
   if (recent === undefined || day === undefined) return damaged();
   return recent >= MAX_SLOTS_PER_WINDOW || day >= MAX_SLOTS_PER_DAY ? curationErr('CURATION_SLOT_LIMIT') : ok(undefined);
 }
@@ -207,11 +219,10 @@ export function markSlotUsed(
     ...(consentId === undefined ? {} : { consentId }),
   };
   return guardedWrite(store, { deadline, guard, revision: 'keep' }, tx => {
-    const reservation = tx.get(`SELECT id FROM slots WHERE token = ? AND state = 'reserved'`, handle.token);
-    if (reservation === undefined) return ok({ used: false });
-    const id = int(reservation, 'id');
-    if (id === undefined) return damaged();
-    const windows = checkSlotWindows(tx, nowMs, id);
+    const id = reservationOf(tx, handle.token);
+    if (!id.ok) return id;
+    if (id.value === null) return ok({ used: false });
+    const windows = checkSlotWindows(tx, nowMs, id.value);
     if (!windows.ok) return windows;
     const usage = readDailyUsage(store, tx, nowMs);
     if (!usage.ok) return curationErr('CURATION_DAILY_UNAVAILABLE');
@@ -224,6 +235,23 @@ export function markSlotUsed(
       nowMs, handle.token).changes === 1;
     if (used) setDailyWait(tx, nowMs, false);
     return ok({ used });
+  });
+}
+
+/**
+ * What the day holds beside the slot of this claim: the other slots of the last 24 hours and the tokens of today.
+ * The claim keeps other runs out, so no other slot comes before the dispatch of this one.
+ */
+export function readDayUse(
+  store: Store, handle: ClaimHandle, nowMs: number, deadline: StoreDeadline,
+): ShellResult<{ readonly otherSlots: number; readonly tokens: number }> {
+  return withTx(store, { mode: 'read', deadline }, tx => {
+    const id = reservationOf(tx, handle.token);
+    if (!id.ok) return id;
+    const otherSlots = countSlots(tx, nowMs, SLOT_DAY_MS, id.value);
+    if (otherSlots === undefined) return damaged();
+    const usage = readDailyUsage(store, tx, nowMs);
+    return usage.ok ? ok({ otherSlots, tokens: usage.value.tokens }) : curationErr('CURATION_DAILY_UNAVAILABLE');
   });
 }
 

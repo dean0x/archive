@@ -1,6 +1,7 @@
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, SessionId } from '@internal/contract';
 import { describe, expect, test } from 'vitest';
+import { DAILY_TOKEN_LIMIT, FULL_PACK_TOKEN_ESTIMATE, estimateCallTokens, weakPackFits } from '../src/core/daily-budget.js';
 import type { CurationResult } from '../src/core/errors.js';
 import {
   MAX_CONTEXT_CHARS, MAX_FRAME_CHARS, MAX_INDEX_CHARS, MAX_INDEX_LINES, MAX_LINE_CHARS, renderContext,
@@ -10,8 +11,8 @@ import type { ItemCounts } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemType } from '../src/core/schema.js';
 import {
-  BACKOFF_MS, DELIVERY_RESERVE_READS, MAX_EVENT_READS, MAX_HEADER_PAGES, MAX_SCAN_READS, MIN_USER_EVENTS,
-  NO_FAILURE, SLOT_DAY_MS, SPAWN_WINDOW_MS, advanceDelivery, advanceScan, canDeliver, canReadHeaderPage, canScan,
+  BACKOFF_MS, DELIVERY_RESERVE_READS, MAX_EVENT_READS, MAX_HEADER_PAGES, MAX_SCAN_READS, MAX_SLOTS_PER_DAY, MIN_USER_EVENTS,
+  NO_FAILURE, RESERVED_SLOTS_PER_DAY, SLOT_DAY_MS, SPAWN_WINDOW_MS, advanceDelivery, advanceScan, canDeliver, canReadHeaderPage, canScan,
   classOfRun, countEligible, crossedReviewThreshold, decideTrigger, failureKindOf, maintenanceDue, modelGate,
   passedSessions, projectCursor, recordFailure, reviewDue, reviewThresholdReached, slotCheck,
 } from '../src/core/schedule.js';
@@ -188,6 +189,21 @@ describe('failures and back-off', () => {
   test('TP-79 a busy archive adds no failure and no back-off', () => {
     const state = { failureCount: 2, failureKey: key, backoffUntilMs: NOW + HOUR };
     expect(value(recordFailure(state, 'busy', null, NOW))).toEqual({ park: false, state });
+  });
+
+  test('a batch failure of a pack of class 2 or 3 parks at once and keeps the stored state', () => {
+    const state = { failureCount: 2, failureKey: `${session(2)}#9`, backoffUntilMs: NOW - 1 };
+    expect(value(recordFailure(state, 'batch', key, NOW, true))).toEqual({ park: true, state });
+    expect(value(recordFailure(state, 'environment', null, NOW, true))).toEqual(value(recordFailure(state, 'environment', null, NOW)));
+    expect(value(recordFailure(state, 'busy', null, NOW, true))).toEqual({ park: false, state });
+  });
+
+  test('a pack of class 2 or 3 fits with four other slots and room for one full pack after it', () => {
+    const room = DAILY_TOKEN_LIMIT - FULL_PACK_TOKEN_ESTIMATE - estimateCallTokens(1_000, 'structured');
+    expect(MAX_SLOTS_PER_DAY - RESERVED_SLOTS_PER_DAY - 1).toBe(4);
+    expect(weakPackFits({ otherSlots: 4, tokens: room, packChars: 1_000 })).toBe(true);
+    expect(weakPackFits({ otherSlots: 5, tokens: 0, packChars: 1_000 })).toBe(false);
+    expect(weakPackFits({ otherSlots: 0, tokens: room + 1, packChars: 1_000 })).toBe(false);
   });
 
   test('a batch failure needs a bounded batch key', () => {

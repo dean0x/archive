@@ -15,6 +15,8 @@ export const SPAWN_WINDOW_MS = 1_800_000;
 export const SLOT_DAY_MS = DAY_MS;
 export const MAX_SLOTS_PER_WINDOW = 1;
 export const MAX_SLOTS_PER_DAY = 10;
+/** The slots of the 24 hours that a pack of class 2 or 3 leaves free while a session of class 1 is there. */
+export const RESERVED_SLOTS_PER_DAY = 5;
 /** A Stop hook starts work when the published cursor moved by at least this many captures. */
 export const TRIGGER_GAP = 5;
 /** The curator makes no model call before this many eligible user events are counted. */
@@ -159,7 +161,7 @@ export type FailureKind = 'busy' | 'environment' | 'batch';
 
 export interface FailureOutcome {
   readonly state: FailureState;
-  /** True when the third failure of one batch in a row parks its range. */
+  /** True when the failure parks the range of the batch: the third one in a row, or the first one of a weak pack. */
   readonly park: boolean;
 }
 
@@ -192,10 +194,11 @@ function backoff(step: number, nowMs: number): number {
 /**
  * Record one failed run. The step counts failures in a row of one class: an environment failure and a
  * failure of another batch each start the count again. The batch key names the first event of the batch,
- * which stays the same while delivery stays put.
+ * which stays the same while delivery stays put. A batch failure of a weak pack parks at once and keeps the state:
+ * a back-off would stop class 1 too, and the stored count can be of a pack of class 1.
  */
 export function recordFailure(
-  state: FailureState, kind: FailureKind, batchKey: string | null, nowMs: number,
+  state: FailureState, kind: FailureKind, batchKey: string | null, nowMs: number, weak = false,
 ): CurationResult<FailureOutcome> {
   if (!count(nowMs, state.failureCount, state.backoffUntilMs)) return curationErr('CURATION_SCHEMA');
   switch (kind) {
@@ -208,6 +211,7 @@ export function recordFailure(
     case 'batch': {
       if (batchKey === null || batchKey.length === 0) return curationErr('CURATION_SCHEMA');
       if (batchKey.length > MAX_FAILURE_KEY) return curationErr('CURATION_LIMIT');
+      if (weak) return ok({ state, park: true });
       const step = (state.failureKey === batchKey ? state.failureCount : 0) + 1;
       if (step >= PARK_AFTER_FAILURES) return ok({ state: NO_FAILURE, park: true });
       return ok({ state: { failureCount: step, failureKey: batchKey, backoffUntilMs: backoff(step, nowMs) }, park: false });
@@ -336,6 +340,9 @@ export function countEligible(cursors: readonly Pick<SessionCursor, 'userEvents'
 /** The waiting sessions of class 3 that stay. Older ones are passed, so they never pile up. */
 export const MAX_WEAK_WAITING = 20;
 const TRUST_CLASSES: readonly TrustClass[] = Object.freeze([1, 2, 3]);
+
+/** A pack of class 2 or 3 is weak: it gives way to class 1. A pack that sends no event has no class. */
+export const isWeak = (trust: TrustClass | null): boolean => trust !== null && trust > 1;
 
 export interface WaitingSession {
   readonly sessionId: SessionId;

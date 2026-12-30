@@ -5,19 +5,19 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
 import type { ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
-import { estimateCallTokens } from '../core/daily-budget.js';
+import { estimateCallTokens, weakPackFits } from '../core/daily-budget.js';
 import { curationErr, refusalsIn } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { Refusals } from '../core/refusal.js';
 import type { CuratorDelta } from '../core/schema.js';
 import {
-  MAX_REVIEW_RESOLVES, MIN_USER_EVENTS, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, maintenanceDue, modelGate,
-  recordFailure, reviewDue,
+  MAX_REVIEW_RESOLVES, MIN_USER_EVENTS, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, isWeak, maintenanceDue,
+  modelGate, recordFailure, reviewDue,
 } from '../core/schedule.js';
 import type { FailureKind, FailureState, SessionCursor } from '../core/schedule.js';
 import { promptSpans, sessionEntries } from '../core/session-entries.js';
 import type { CallCode } from './call-history.js';
-import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, releaseClaim } from './claims.js';
+import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, readDayUse, releaseClaim } from './claims.js';
 import type { ClaimHandle } from './claims.js';
 import { closeStore, deadlineIn, openStore } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
@@ -41,8 +41,8 @@ import type {
 } from './store.js';
 import { planDeltas, planMaintenance } from './worker-commit.js';
 import { deliverFeedback } from './worker-feedback.js';
-import { DEFAULT_SCAN_LIMITS, DELIVERY_CURSOR, deliverArchive, scanArchive } from './worker-scan.js';
-import type { ScanLimits } from './worker-scan.js';
+import { DEFAULT_SCAN_LIMITS, DELIVERY_CURSOR, deliverArchive, hasClassOne, scanArchive } from './worker-scan.js';
+import type { ScanLimits, TrackedSession } from './worker-scan.js';
 
 // The detached curation worker (plan step 14). One run: check the project, switch devflow off for the checkout, drain
 // the deletions, claim the store and reserve a model slot, then scan, pack, call the model child, commit its reply
@@ -293,7 +293,8 @@ function cursorsOf(job: Job): CursorMoves {
 
 /**
  * Record a failure of a claimed run. A busy or stale code records nothing. An environment failure backs off and
- * never parks. The third failure of one batch in a row parks the ranges of the batch and moves past them.
+ * never parks. The third failure of one batch in a row parks the ranges of the batch and moves past them. A batch
+ * failure of a weak pack parks at once.
  */
 function recordRunFailure(held: Held, snapshot: StoreSnapshot, code: string, job: Job | undefined): WorkerOutcome {
   const { run } = held;
@@ -303,7 +304,7 @@ function recordRunFailure(held: Held, snapshot: StoreSnapshot, code: string, job
   if (kind === 'busy') return outcome('failed', code);
   const nowMs = run.deps.now();
   const key = job?.batch.key ?? (job?.mode === 'review' ? 'review' : null);
-  const next = recordFailure(failureState(snapshot), kind, key, nowMs);
+  const next = recordFailure(failureState(snapshot), kind, key, nowMs, isWeak(job?.batch.class ?? null));
   if (!next.ok) return outcome('failed', code);
   const { state, park } = next.value;
   const budget: BudgetPatch = {
@@ -353,6 +354,30 @@ function keepReviewDue(held: Held): void {
   if (!kept.ok) logCode(run, kept.error.code);
 }
 
+/** A pack that made no call for the day records no failure and moves no position. A review stays due. */
+function notStarted(held: Held, job: Job, reason: string): WorkerOutcome {
+  if (job.mode === 'review') keepReviewDue(held);
+  return idle(reason);
+}
+
+/**
+ * Why a weak pack does not start: `reserve` when the pack would take the part of the day that class 1 keeps and a
+ * session of class 1 is there, or a usage that can not be read. Absent: the pack starts. The archive is read for
+ * class 1 only when the pack does not fit.
+ */
+function weakPackStop(
+  held: Held, { batch }: Job, tracked: readonly TrackedSession[],
+): ShellResult<'reserve' | 'daily-usage-unavailable' | undefined> {
+  const { run } = held;
+  if (!isWeak(batch.class)) return ok(undefined);
+  const use = readDayUse(run.store, held.handle, run.deps.now(), run.deadline());
+  if (!use.ok) return use.error.code === 'CURATION_DAILY_UNAVAILABLE' ? ok('daily-usage-unavailable') : use;
+  if (weakPackFits({ ...use.value, packChars: batch.stdin.length })) return ok(undefined);
+  const classOne = hasClassOne(run.p, run.deps.archive, tracked);
+  if (!classOne.ok) return classOne;
+  return ok(classOne.value ? 'reserve' : undefined);
+}
+
 async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
   const { run } = held;
   const { deps, control, store } = run;
@@ -394,8 +419,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
     if (code !== 'CURATION_DAILY_LIMIT' && code !== 'CURATION_DAILY_UNAVAILABLE') {
       return recordRunFailure(held, snapshot, code, job);
     }
-    if (job.mode === 'review') keepReviewDue(held);
-    return idle(code === 'CURATION_DAILY_LIMIT' ? 'daily-limit' : 'daily-usage-unavailable');
+    return notStarted(held, job, code === 'CURATION_DAILY_LIMIT' ? 'daily-limit' : 'daily-usage-unavailable');
   }
   return commitReply(held, snapshot, job, reply.value);
 }
@@ -472,7 +496,9 @@ async function extractRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOu
   if (batch.citations.length > 0) {
     // A read that failed after some pages still leaves a valid pack. The code goes to the log.
     if (fault !== null) logCode(run, fault);
-    return dispatch(held, snapshot, job);
+    const stop = weakPackStop(held, job, scan.tracked);
+    if (!stop.ok) return recordRunFailure(held, snapshot, stop.error.code, undefined);
+    return stop.value === undefined ? dispatch(held, snapshot, job) : notStarted(held, job, stop.value);
   }
   // Nothing to send: the pack holds only events that are never eligible. The positions move without a model call.
   const moved = commitPlan(store, { nowMs, guard: guardOf(held, { storeRevision: job.revision }), cursors: cursorsOf(job) }, run.deadline());
@@ -553,9 +579,17 @@ async function reviewRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOut
   const packed = packBatch({ mode: 'review', items: evidence.value.items, entries: evidence.value.entries });
   if (!packed.ok) return recordRunFailure(held, snapshot, packed.error.code, undefined);
   const job: Job = { mode: 'review', batch: packed.value, moves: [], revision: snapshot.identity.revision };
-  if (packed.value.citations.length > 0) return dispatch(held, snapshot, job);
   // No live source is left: no delta can bind to evidence. The review ends with no model call.
-  return commitReply(held, snapshot, job, []);
+  if (packed.value.citations.length === 0) return commitReply(held, snapshot, job, []);
+  const stop = weakPackStop(held, job, []);
+  if (!stop.ok) return recordRunFailure(held, snapshot, stop.error.code, job);
+  if (stop.value === undefined) return dispatch(held, snapshot, job);
+  if (stop.value !== 'reserve') return notStarted(held, job, stop.value);
+  // A weak review that waits must not stop class 1: it stays due, and this run goes on with the normal pack. The
+  // write raises the store revision, so that pack needs a new snapshot.
+  keepReviewDue(held);
+  const fresh = readSnapshot(held.run.store, { deadline: held.run.deadline() });
+  return fresh.ok ? extractRun(held, fresh.value) : recordRunFailure(held, snapshot, fresh.error.code, undefined);
 }
 
 // ---- the claimed part of a run ----

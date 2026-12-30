@@ -31,6 +31,10 @@ export const DEFAULT_SCAN_LIMITS: ScanLimits = Object.freeze({ headerPage: 100, 
 export const DELIVERY_CURSOR = 'delivery';
 
 const BOOTSTRAP_SESSIONS = 10;
+/** The sessions of each list that show that a session of class 1 is there. */
+const RESERVE_SESSIONS = 10;
+/** The newest captures, then the newest starts that may give notes. */
+const RESERVE_LISTS = [{ limit: RESERVE_SESSIONS }, { limit: RESERVE_SESSIONS, forNotes: true }] as const;
 /** The archive maximum of one list call. It holds the sessions that wait for delivery and the pages of new ones. */
 const MAX_LISTED = 1_000;
 const SCAN_KINDS = ['user'] as const;
@@ -228,6 +232,24 @@ export function scanArchive(
     tracked, header: { position: reached, upper: header.upper }, delivery: cursor.value, moves, use,
     trust: run.value?.trust ?? null, eligible: run.value?.count ?? 0, fault,
   });
+}
+
+/**
+ * True when a session of class 1 is there: a tracked one that waits for delivery, one of the newest captures, or one
+ * of the newest starts that may give notes. An old session that a person goes on with is only in the captures, and
+ * after an import of old sessions a new one is only in the starts. The lists are read only when the tracked sessions
+ * do not decide it.
+ */
+export function hasClassOne(p: ProjectRef, archive: ScanArchive, tracked: readonly TrackedSession[]): ShellResult<boolean> {
+  if (tracked.some(({ origin, position, eventCount }) => origin.class === 1 && position.deliverSeq < eventCount)) return ok(true);
+  for (const list of RESERVE_LISTS) {
+    const recent = archive.listRecentSessions(p, list);
+    if (!recent.ok) return recent;
+    const origins = archive.sessionOrigins(p, recent.value.sessions.map(session => session.session_id));
+    if (!origins.ok) return origins;
+    if ([...origins.value.values()].some(origin => origin.class === 1)) return ok(true);
+  }
+  return ok(false);
 }
 
 export interface DeliveryInput {
