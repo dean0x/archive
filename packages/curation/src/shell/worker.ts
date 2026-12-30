@@ -312,9 +312,12 @@ function cursorsOf(job: Job): CursorMoves {
 /**
  * Record a failure of a claimed run. A busy or stale code records nothing. An environment failure backs off and
  * never parks. The third failure of one batch in a row parks the ranges of the batch and moves past them. A batch
- * failure of a weak pack parks at once.
+ * failure of a weak pack parks at once. `ofRunner` says that the failure is of a try of the runner: an environment
+ * code is then kept as the reason why the lessons wait, and another code removes that reason.
  */
-function recordRunFailure(held: Held, snapshot: StoreSnapshot, code: string, job: Job | undefined): WorkerOutcome {
+function recordRunFailure(
+  held: Held, snapshot: StoreSnapshot, code: string, job: Job | undefined, ofRunner = false,
+): WorkerOutcome {
   const { run } = held;
   logCode(run, code);
   const kind: FailureKind | 'none' = failureKindOf(code);
@@ -333,6 +336,7 @@ function recordRunFailure(held: Held, snapshot: StoreSnapshot, code: string, job
   const parking = park && job?.mode === 'extract' ? job : undefined;
   const plan: CommitPlan = {
     nowMs, guard: guardOf(held), budget,
+    ...(ofRunner ? { runnerWait: kind === 'environment' ? code : null } : {}),
     ...(parking === undefined ? {} : {
       cursors: cursorsOf(parking),
       parked: parking.batch.ranges.slice(0, MAX_PARKED).map(({ sessionId, fromSeq, toSeq }) => ({ sessionId, fromSeq, toSeq, code })),
@@ -406,7 +410,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   const { run } = held;
   const { deps, control, store } = run;
   const bound = boundRunner(run.p, deps.archive, deps.runners);
-  if (!bound.ok) return recordRunFailure(held, snapshot, bound.error.code, job);
+  if (!bound.ok) return recordRunFailure(held, snapshot, bound.error.code, job, true);
   if (bound.value === undefined) return notStarted(held, job, 'no-runner');
   const child = deps.curator({
     p: run.p, batch: job.batch,
@@ -448,11 +452,11 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   if (!reply.ok) {
     const { code } = reply.error;
     if (code !== 'CURATION_DAILY_LIMIT' && code !== 'CURATION_DAILY_UNAVAILABLE') {
-      return recordRunFailure(held, snapshot, code, job);
+      return recordRunFailure(held, snapshot, code, job, true);
     }
     return notStarted(held, job, code === 'CURATION_DAILY_LIMIT' ? 'daily-limit' : 'daily-usage-unavailable');
   }
-  return commitReply(held, snapshot, job, reply.value);
+  return commitReply(held, snapshot, job, reply.value, true);
 }
 
 /** The facts that the rules need for a reply. A reply with only signals of use needs none, so it takes no read. */
@@ -468,8 +472,9 @@ async function factsForReply(run: Run, job: Job, deltas: readonly CuratorDelta[]
   return readReplyFacts(run.p, run.deps.archive, stored.value, cited, { mode: job.mode, deltas });
 }
 
+/** `answered` says that the runner gave this reply, so its commit removes the reason why the lessons waited. */
 async function commitReply(
-  held: Held, snapshot: StoreSnapshot, job: Job, deltas: readonly CuratorDelta[],
+  held: Held, snapshot: StoreSnapshot, job: Job, deltas: readonly CuratorDelta[], answered = false,
 ): Promise<WorkerOutcome> {
   const { run } = held;
   // The archive is read before the write transaction. The revision guard keeps the sources as they are read.
@@ -489,7 +494,7 @@ async function commitReply(
     const { items, signals, ops, reviewCrossed } = planned.value;
     refusals = planned.value.refusals;
     return ok<CommitPlan>({
-      nowMs, guard, items, signals, ops, cursors: cursorsOf(job),
+      nowMs, guard, items, signals, ops, cursors: cursorsOf(job), ...(answered ? { runnerWait: null } : {}),
       budget: {
         failureCount: 0, failureKey: null, backoffUntilMs: 0,
         ...(review ? { lastReviewMs: nowMs, reviewDue: false } : reviewCrossed ? { reviewDue: true } : {}),

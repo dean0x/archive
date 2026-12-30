@@ -1,9 +1,9 @@
 import { storePath } from '@internal/archive';
 import type { Consent } from '@internal/archive';
 import { join } from 'node:path';
-import { NAMES, err, ok, parseSessionId } from '@internal/contract';
+import { ERROR_CODES, NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, ProjectId, SessionId } from '@internal/contract';
-import { curationErr } from '../core/errors.js';
+import { CURATION_ERROR_CODES, curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { ItemCitation, Listing, ParkedView, StateCount } from '../core/report.js';
 import {
@@ -467,6 +467,8 @@ export interface CommitPlan {
    * At most 200.
    */
   readonly expiredSessions?: readonly SessionId[];
+  /** Why the lessons wait after this try, or `null` to remove that reason. Absent: it stays. */
+  readonly runnerWait?: string | null;
   /** Outbox rows that the caller sent (`acknowledge`) or tried to send (`attempted`). At most 20 of each. */
   readonly outbox?: { readonly acknowledge?: readonly number[]; readonly attempted?: readonly number[] };
 }
@@ -863,6 +865,21 @@ function applyCursors(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
   return ok(undefined);
 }
 
+const RUNNER_WAIT_KEY = 'curator_runner_wait';
+
+/** Keep the code of the last try that failed because of the environment of the runner, or remove it. */
+export function setRunnerWait(tx: WriteTx, code: string | null): void {
+  if (code !== null) tx.run('INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)', RUNNER_WAIT_KEY, code);
+  else tx.run('DELETE FROM config WHERE key = ?', RUNNER_WAIT_KEY);
+}
+
+/** The kept code, or null when there is none. A value that is not a known code counts as none. */
+export function readRunnerWait(tx: ReadTx): string | null {
+  const value = tx.get('SELECT value FROM config WHERE key = ?', RUNNER_WAIT_KEY)?.['value'];
+  const known: readonly string[] = [...ERROR_CODES, ...CURATION_ERROR_CODES];
+  return typeof value === 'string' && known.includes(value) ? value : null;
+}
+
 function applyExpired(tx: WriteTx, plan: CommitPlan): void {
   const sessions = plan.expiredSessions ?? [];
   if (sessions.length === 0) return;
@@ -924,6 +941,7 @@ function applyPlan(tx: WriteTx, identity: StoreIdentity, plan: CommitPlan): Shel
   }
   applyExpired(tx, plan);
   applyBudget(tx, plan);
+  if (plan.runnerWait !== undefined) setRunnerWait(tx, plan.runnerWait);
   applyOps(tx, plan, identity.revision + 1);
   const changed = totalChanges(tx) > before;
   return ok({ revision: changed ? identity.revision + 1 : identity.revision, changed });

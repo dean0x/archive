@@ -3,6 +3,7 @@ import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../core/install.js';
 import type { InstallRecord } from '../core/install.js';
+import type { CuratorStatus } from '../core/report.js';
 import { RUNNER_RECORD_NAME, encodeRunnerRecord, parseRunnerRecord } from '../core/runner-record.js';
 import type { FixedRunnerRecord, RunnerAgent, RunnerRecord } from '../core/runner-record.js';
 import { runnerOf } from '../core/runners.js';
@@ -49,6 +50,36 @@ export function readRunnerState(p: ProjectRef, archive: ReadArchive, managed = i
 /** The rows of the stored names, in their order. A name with no row is left out. */
 export const rowsOf = (names: readonly RunnerAgent[], table: readonly Runner[] | undefined): readonly Runner[] =>
   names.flatMap(name => runnerOf(name, table) ?? []);
+
+/**
+ * What `status` shows about the runner. It reads the two records and starts no program. `waitCode` is the kept reason
+ * of the last try, which is shown only with a fixed runner.
+ */
+export function curatorStatus(
+  p: ProjectRef, archive: ReadArchive, waitCode: string | null, table?: readonly Runner[],
+): CuratorStatus {
+  const state = readRunnerState(p, archive);
+  if (!state.ok) return { state: 'unreadable', code: state.error.code };
+  switch (state.value.kind) {
+    case 'none': return { state: 'none' };
+    case 'open': return {
+      state: 'open',
+      runners: rowsOf(state.value.names, table).map(({ agent, title, company }) => ({ agent, title, company })),
+    };
+    case 'fixed': {
+      const { agent, record } = state.value;
+      const row = runnerOf(agent, table);
+      return {
+        state: 'fixed', agent, title: row?.title ?? null, company: row?.company ?? null,
+        provider: record?.provider ?? null, waitCode,
+      };
+    }
+    default: {
+      const exhaustive: never = state.value;
+      return exhaustive;
+    }
+  }
+}
 
 // ---- the change of the records ----
 

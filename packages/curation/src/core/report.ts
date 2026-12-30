@@ -60,8 +60,25 @@ export interface PendingForgets {
   readonly sessions: number;
 }
 
+/** Which program writes the lessons, and why they wait. It holds names, codes and the provider of a record only. */
+export type CuratorStatus =
+  | {
+    readonly state: 'fixed';
+    readonly agent: string;
+    /** `title` and `company` are null for an agent that this version has no row for. */
+    readonly title: string | null;
+    readonly company: string | null;
+    readonly provider: string | null;
+    /** The code of the last try, when the environment of the runner made it fail. */
+    readonly waitCode: string | null;
+  }
+  | { readonly state: 'open'; readonly runners: readonly RunnerName[] }
+  | { readonly state: 'none' }
+  | { readonly state: 'unreadable'; readonly code: string };
+
 export interface InstalledStatus {
   readonly installed: true;
+  readonly curator?: CuratorStatus;
   readonly dailyUsage?: DailyUsage | null;
   /** Why today’s usage is unknown. Present only when `dailyUsage` is null. */
   readonly dailyUsageFault?: string;
@@ -162,6 +179,30 @@ export function openRunnerLine(runners: readonly RunnerName[]): string | undefin
     : `Lessons will use the first of ${named} that is signed in.`;
 }
 
+/** The lines of `status` about the program that writes the lessons. */
+function curatorLines(curator: CuratorStatus): readonly string[] {
+  switch (curator.state) {
+    case 'unreadable': return [`curator: ${curator.code}. Run archive doctor.`];
+    case 'none': return ['curator: no curator is set'];
+    case 'open': return curator.runners.length === 0
+      ? ['curator: no curator is set']
+      : [`curator: none yet. Lessons wait for ${alternatives(curator.runners.map(runnerLabel))} to be signed in.`];
+    case 'fixed': {
+      const { agent, title, company, provider, waitCode } = curator;
+      const name = title === null || company === null ? agent : runnerLabel({ title, company });
+      const line = `curator: ${name}${provider === null ? '' : `, provider ${provider}`}`;
+      if (waitCode === null) return [line];
+      return [line, waitCode === 'CURATION_SIGNED_OUT'
+        ? `The lessons wait: ${name} is not signed in.`
+        : `The lessons wait: ${waitCode}. Run archive doctor.`];
+    }
+    default: {
+      const exhaustive: never = curator;
+      return exhaustive;
+    }
+  }
+}
+
 /** The advice that the pending forgets call for. An unconfirmed forget needs the archive forget again. */
 export function forgetLines(pending: PendingForgets): readonly string[] {
   const lines: string[] = [];
@@ -182,6 +223,7 @@ function isoOrNever(ms: number | null, never: string): string {
 export function formatStatus(report: StatusReport): string {
   if (!report.installed) return 'curation: not installed';
   const lines = [`curation: ${report.enabled ? 'enabled' : 'disabled'}, generation ${report.generation}, revision ${report.revision}`];
+  if (report.curator !== undefined) lines.push(...curatorLines(report.curator));
   const daily = report.dailyUsage;
   if (daily === null) lines.push(report.dailyUsageFault ?? DAILY_USAGE_UNAVAILABLE);
   if (daily !== undefined && daily !== null) {

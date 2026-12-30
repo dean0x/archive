@@ -140,6 +140,8 @@ describe('init', () => {
       exitCode: 0, stderr: [], stdout: ['initialized', line, expect.stringContaining('claude command is not on PATH')],
     });
     expect(readFileSync(settingsPath(root), 'utf8')).toContain(' hook SessionStart');
+    expect(runBuiltCommand(root, 'curation', 'status').stdout.toString()).toContain(
+      '\ncurator: none yet. Lessons wait for Claude Code (Anthropic) to be signed in.\n');
     // The line stays while no program is there.
     expect(await runInit(context(root))).toMatchObject({ exitCode: 0, stdout: ['already initialized', line, expect.any(String)] });
     vi.stubEnv('PATH', fake.env['PATH']);

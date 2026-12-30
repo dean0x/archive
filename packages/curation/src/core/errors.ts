@@ -37,7 +37,7 @@ const MESSAGES = {
   CURATION_REFUSED: 'The model refused the input.',
   CURATION_MAX_TURNS: 'The model did not answer within its turn limit.',
   CURATION_TIMEOUT: 'The model run took too long.',
-  CURATION_VERSION: 'The model command has an unsupported version.',
+  CURATION_VERSION: 'The model command or its version is not supported.',
   CURATION_DAILY_LIMIT: 'The curator daily limit is reached.',
   CURATION_DAILY_UNAVAILABLE: 'The curator cannot read today’s usage.',
 } as const satisfies Record<CurationErrorCode, string>;

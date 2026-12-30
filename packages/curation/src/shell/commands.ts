@@ -5,9 +5,10 @@ import {
   buildShow, buildStatus, citationOf, goneSource, notInstalled, summarizePending, viewSource,
 } from '../core/report.js';
 import type {
-  CitationView, ForgetResume, ItemCitation, Listing, MutationName, MutationReport, PromoteReport, PurgeCommandReport,
-  ShowReport, StatusReport,
+  CitationView, CuratorStatus, ForgetResume, ItemCitation, Listing, MutationName, MutationReport, PromoteReport,
+  PurgeCommandReport, ShowReport, StatusReport,
 } from '../core/report.js';
+import type { Runner } from '../core/runners.js';
 import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
 import { dailyUsageFault, readDailyUsage } from './daily-budget.js';
@@ -22,9 +23,11 @@ import { DEFAULT_BUSY_MS, resumeRecorded, withStore } from './purge.js';
 import type { FinishArchive } from './purge.js';
 import { purgeItems, readPendingRows } from './purge-tx.js';
 import type { PendingRow } from './purge-tx.js';
+import { curatorStatus } from './runner-choice.js';
+import type { ReadArchive } from './runner-choice.js';
 import {
   applyUserMutation, countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked,
-  readReviewChanges, readStateCounts,
+  readReviewChanges, readRunnerWait, readStateCounts,
 } from './store.js';
 import type { StoredItem } from './store.js';
 
@@ -36,12 +39,14 @@ import type { StoredItem } from './store.js';
 export type CommandName = 'status' | 'show' | 'purge' | 'promote' | MutationName;
 
 /** The archive calls that the commands use. The default is the bound public export. */
-export type CommandArchive = FinishArchive & PromoteEnv['archive'];
+export type CommandArchive = FinishArchive & PromoteEnv['archive'] & ReadArchive;
 
 export interface CommandOptions {
   readonly archive?: CommandArchive;
   /** The stage files of a promotion. The default holds none. */
   readonly stages?: StagePort;
+  /** The programs that can write lessons, for `status`. The default is the table of the supported ones. */
+  readonly runners?: readonly Runner[];
   readonly now?: () => number;
   /** The time budget of one command: the open of the store and every store step of the command share it. */
   readonly busyMs?: number;
@@ -91,7 +96,9 @@ const parseNoArgs = (input: unknown): ShellResult<NoArgs> => {
   return args.ok ? ok(Object.freeze({})) : args;
 };
 
-function readStatus(store: Store, deadline: StoreDeadline, nowMs: number): ShellResult<StatusReport> {
+function readStatus(
+  store: Store, deadline: StoreDeadline, nowMs: number, curator: (waitCode: string | null) => CuratorStatus,
+): ShellResult<StatusReport> {
   return withTx(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
@@ -114,7 +121,8 @@ function readStatus(store: Store, deadline: StoreDeadline, nowMs: number): Shell
       identity: identity.value, counts: counts.value, pending: pending.value, goneSources: goneSources.value,
       notices: notices.value, parked: parked.value,
       review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue, changedItems: changedItems.value },
-    }), ...(daily.ok ? { dailyUsage: daily.value } : { dailyUsage: null, dailyUsageFault: dailyUsageFault(store) }) }));
+    }), curator: curator(readRunnerWait(tx)),
+    ...(daily.ok ? { dailyUsage: daily.value } : { dailyUsage: null, dailyUsageFault: dailyUsageFault(store) }) }));
   });
 }
 
@@ -128,7 +136,8 @@ export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.fre
   parse: parseNoArgs,
   run: (p: ProjectRef, _args: NoArgs, options?: CommandOptions): ShellResult<StatusReport> => {
     const deps = depsOf(options);
-    const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline, deps.now()), 'read');
+    const curator = (waitCode: string | null) => curatorStatus(p, deps.archive, waitCode, options?.runners);
+    const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline, deps.now(), curator), 'read');
     return !report.ok && report.error.code === 'NOT_FOUND' ? ok(notInstalled) : report;
   },
 });

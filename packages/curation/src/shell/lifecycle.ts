@@ -97,7 +97,10 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
     ...switchEnv, env, cwd: options.cwd ?? (() => process.cwd()), runners: options.runners,
   };
   const purgeDeps: PurgeFilesDeps = { ...switchEnv, children: options.children ?? failClosedChildren };
-  const doctorDeps: DoctorDeps = { ...switchEnv, env, cwd: installDeps.cwd, version: options.version ?? createVersionRunner({ archive, env }) };
+  const doctorDeps: DoctorDeps = {
+    ...switchEnv, env, cwd: installDeps.cwd, version: options.version ?? createVersionRunner({ archive, env }),
+    runners: options.runners,
+  };
   const lifecycle: Lifecycle = {
     install: p => {
       const done = installCuration(p, installDeps);

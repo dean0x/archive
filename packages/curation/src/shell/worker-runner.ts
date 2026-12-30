@@ -7,7 +7,7 @@ import type { RunnerAgent } from '../core/runner-record.js';
 import { RUNNERS, runnerOf } from '../core/runners.js';
 import type { Runner } from '../core/runners.js';
 import type { WriteGuard } from './store.js';
-import { guardedWrite } from './store.js';
+import { guardedWrite, setRunnerWait } from './store.js';
 import type { Store, StoreDeadline } from './db.js';
 import { locateProgram } from './executable.js';
 import { validateRunner } from './install.js';
@@ -90,10 +90,12 @@ export interface ChoiceWrite {
  * open choice, or none, nothing is written and the choice is stale.
  */
 export function writeChoice({ p, archive, store, deadline, guard, names }: ChoiceWrite, chosen: Chosen): ShellResult<void> {
-  return guardedWrite(store, { deadline, guard, revision: 'keep' }, () => {
+  return guardedWrite(store, { deadline, guard, revision: 'keep' }, tx => {
     const state = readRunnerState(p, archive);
     if (!state.ok) return state;
     if (state.value.kind !== 'open' || state.value.names.join() !== names.join()) return curationErr('CURATION_STALE');
+    // A kept reason belongs to a runner that was set before.
+    setRunnerWait(tx, null);
     return applyChange(p, archive, programChange(chosen.agent, chosen.program));
   });
 }

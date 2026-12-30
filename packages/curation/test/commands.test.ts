@@ -155,7 +155,7 @@ describe('the status command', () => {
     const report = good(runStatus(env));
 
     expect(report).toEqual({
-      installed: true, enabled: true, generation: 1, revision: expect.any(Number),
+      installed: true, enabled: true, generation: 1, revision: expect.any(Number), curator: { state: 'none' },
       dailyUsage: { calls: 0, tokens: 0, callLimit: 10, tokenLimit: 150_000, waiting: false, notice: null },
       items: {
         total: 4,

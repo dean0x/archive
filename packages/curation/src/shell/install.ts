@@ -21,7 +21,7 @@ import { withStore } from './purge.js';
 import { callDeadline } from './purge-tx.js';
 import { applyChange, isApplied, openChange, programChange, readRunnerState } from './runner-choice.js';
 import type { RecordChange } from './runner-choice.js';
-import { guardedWrite, readIdentity, writeOp } from './store.js';
+import { guardedWrite, readIdentity, setRunnerWait, writeOp } from './store.js';
 import type { StoreIdentity } from './store.js';
 
 /** The environment that a call reads. The default binding is `process.env`; tests pass their own. */
@@ -166,10 +166,13 @@ function changeRecords(
     const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
     if (!state.ok) return state;
     const guard = { generation: state.value.generation };
-    return guardedWrite<InstallOutcome['record']>(store, { deadline, guard, revision: 'keep' }, () => {
+    return guardedWrite<InstallOutcome['record']>(store, { deadline, guard, revision: 'keep' }, tx => {
       const again = planRecords(p, deps, choice);
       if (!again.ok) return again;
       if (again.value === undefined || isApplied(p, deps.archive, again.value)) return ok('unchanged');
+      const before = readRunnerState(p, deps.archive);
+      // A kept reason belongs to the runner that was set, so it goes with another one.
+      if (!before.ok || before.value.kind !== 'fixed' || before.value.agent !== again.value.agent) setRunnerWait(tx, null);
       const changed = applyChange(p, deps.archive, again.value);
       return changed.ok ? ok('written') : changed;
     });
