@@ -13,6 +13,7 @@ import { readPublished } from './store/state.js';
 import { readTombstones } from './store/tombstones.js';
 
 type CursorInput = { afterCursor?: number; limit?: number };
+type SessionsInput = CursorInput & { forNotes?: boolean };
 type RecentInput = { limit?: number; forNotes?: boolean };
 type EventsInput = { afterSeq?: number; limit?: number; kinds?: EventKind[] };
 type EventPage = { events: ArchiveEvent[]; lastSeq: number };
@@ -26,10 +27,10 @@ export function currentCursor(p: ProjectRef): Result<number> {
 const newestStart = (a: SessionHeader, b: SessionHeader): number =>
   Date.parse(b.started_at) - Date.parse(a.started_at) || b.capture_seq - a.capture_seq;
 
-/** The newest sessions by their start time that may give notes. A side file is read only until the limit is full. */
-function newestForNotes(p: ProjectRef, sessions: readonly SessionHeader[], limit: number): SessionHeader[] {
+/** The first sessions, in the given order, that may give notes. A side file is read only until the limit is full. */
+function firstForNotes(p: ProjectRef, sessions: readonly SessionHeader[], limit: number): SessionHeader[] {
   const kept: SessionHeader[] = [];
-  for (const header of sessions.toSorted(newestStart)) {
+  for (const header of sessions) {
     if (kept.length >= limit) break;
     if (originOf(p, header).notes !== 'skip') kept.push(header);
   }
@@ -39,14 +40,15 @@ function newestForNotes(p: ProjectRef, sessions: readonly SessionHeader[], limit
 /** Use the seam only in tests. It does not cross the package entry point. */
 export function createSessionReaders(afterScan: () => void = () => undefined) {
   return {
-    listSessions(p: ProjectRef, opts: CursorInput): Result<{ sessions: SessionHeader[]; cursor: number }> {
-      const options = parseCursorOptions(opts);
+    listSessions(p: ProjectRef, opts: SessionsInput): Result<{ sessions: SessionHeader[]; cursor: number }> {
+      const options = parseCursorOptions(opts, true);
       if (!options.ok) return options;
       const snapshot = stableSessions(p, afterScan);
       if (!snapshot.ok) return snapshot;
-      const { afterCursor, limit } = options.value;
-      const sessions = snapshot.value.sessions.filter(header => header.capture_seq > afterCursor)
-        .sort((a, b) => a.capture_seq - b.capture_seq).slice(0, limit);
+      const { afterCursor, limit, forNotes } = options.value;
+      const after = snapshot.value.sessions.filter(header => header.capture_seq > afterCursor)
+        .sort((a, b) => a.capture_seq - b.capture_seq);
+      const sessions = forNotes === true ? firstForNotes(p, after, limit) : after.slice(0, limit);
       return ok({ sessions, cursor: sessions.at(-1)?.capture_seq ?? afterCursor });
     },
     listRecentSessions(p: ProjectRef, opts: RecentInput): Result<{ sessions: SessionHeader[]; upperCursor: number }> {
@@ -57,7 +59,7 @@ export function createSessionReaders(afterScan: () => void = () => undefined) {
       const { sessions, published } = snapshot.value;
       const { limit, forNotes } = options.value;
       const recent = forNotes === true
-        ? newestForNotes(p, sessions, limit)
+        ? firstForNotes(p, sessions.toSorted(newestStart), limit)
         : sessions.toSorted((a, b) => b.capture_seq - a.capture_seq).slice(0, limit);
       return ok({ sessions: recent, upperCursor: published });
     },

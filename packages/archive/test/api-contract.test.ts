@@ -243,6 +243,7 @@ it('returns fixed input errors before a guarded path lookup', () => {
   expect(resolveCitation(p, '../x#1')).toEqual(err('BAD_INPUT'));
   expect(listSessions(p, { limit: 1_001 })).toEqual(err('LIMIT_TOO_LARGE'));
   expect(listDeletions(p, { afterCursor: -1 })).toEqual(err('BAD_INPUT'));
+  expect(listDeletions(p, { forNotes: true } as object)).toEqual(err('BAD_INPUT'));
   expect(readEvents(p, sid(1), { limit: 1_001 })).toEqual(err('LIMIT_TOO_LARGE'));
   const { proxy, revoke } = Proxy.revocable({}, {});
   revoke();

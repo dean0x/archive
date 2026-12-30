@@ -283,6 +283,17 @@ it('enforces read and recall bounds and refuses project and path parameters', ()
   expect(contract.parseShowParams({ citation, project: 'unexpected' })).toEqual(contract.err('BAD_INPUT'));
 });
 
+it('takes forNotes for a session list only where the caller allows it', () => {
+  expect(contract.parseCursorOptions({ forNotes: true }, true))
+    .toEqual(contract.ok({ afterCursor: 0, limit: 100, forNotes: true }));
+  expect(contract.parseCursorOptions({ afterCursor: 2, forNotes: false }, true))
+    .toEqual(contract.ok({ afterCursor: 2, limit: 100 }));
+  expect([undefined, null, 1, 'true', {}].map(forNotes => contract.parseCursorOptions({ forNotes }, true)))
+    .toEqual(Array.from({ length: 5 }, () => contract.err('BAD_INPUT')));
+  expect([true, false].map(forNotes => contract.parseCursorOptions({ forNotes })))
+    .toEqual([contract.err('BAD_INPUT'), contract.err('BAD_INPUT')]);
+});
+
 const refused = contract.err('BAD_INPUT');
 const times = <T>(length: number, item: T): T[] => Array.from({ length }, () => item);
 const hex32 = 'b'.repeat(32);

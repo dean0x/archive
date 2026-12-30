@@ -477,14 +477,21 @@ function limitOf(data: Data, fallback: number, max: number): Result<number> {
 const PAGE_SIZE = 100;
 const PAGE_MAX = 1_000;
 
-export function parseCursorOptions(input: unknown): Result<CursorOptions> {
+/** The `forNotes` option of a session list: false when absent, undefined when it is no boolean. */
+function forNotesOf(data: Data): boolean | undefined {
+  return Object.hasOwn(data, 'forNotes') ? flag(data.forNotes) : false;
+}
+
+/** Only a session list takes `forNotes`, so its caller says so. Every other list refuses the field. */
+export function parseCursorOptions(input: unknown, takesForNotes = false): Result<CursorOptions> {
   return guarded(() => {
-    const data = record(input, ['afterCursor', 'limit']);
+    const data = record(input, takesForNotes ? ['afterCursor', 'limit', 'forNotes'] : ['afterCursor', 'limit']);
     if (data === undefined) return err('BAD_INPUT');
     const afterCursor = Object.hasOwn(data, 'afterCursor') ? integer(data.afterCursor) : 0;
-    if (afterCursor === undefined) return err('BAD_INPUT');
+    const forNotes = forNotesOf(data);
+    if (afterCursor === undefined || forNotes === undefined) return err('BAD_INPUT');
     const limit = limitOf(data, PAGE_SIZE, PAGE_MAX);
-    return limit.ok ? ok({ afterCursor, limit: limit.value }) : limit;
+    return limit.ok ? ok({ afterCursor, limit: limit.value, ...(forNotes ? { forNotes } : {}) }) : limit;
   });
 }
 
@@ -492,7 +499,7 @@ export function parseRecentSessionOptions(input: unknown): Result<RecentSessionO
   return guarded(() => {
     const data = record(input, ['limit', 'forNotes']);
     if (data === undefined) return err('BAD_INPUT');
-    const forNotes = Object.hasOwn(data, 'forNotes') ? flag(data.forNotes) : false;
+    const forNotes = forNotesOf(data);
     if (forNotes === undefined) return err('BAD_INPUT');
     const limit = limitOf(data, 10, 50);
     return limit.ok ? ok({ limit: limit.value, ...(forNotes ? { forNotes } : {}) }) : limit;

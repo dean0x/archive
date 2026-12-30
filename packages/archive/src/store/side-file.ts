@@ -6,6 +6,8 @@ import { guardPath, storePath } from '../guards.js';
 import { pathsForHeader } from './paths.js';
 import type { SessionPaths } from './paths.js';
 
+export { within } from '@internal/contract';
+
 /**
  * How the side file of a session of another agent is read, and what its facts mean. This module loads no redaction
  * rules, so the recall engine can use it. `agent-file.ts` writes the file.
@@ -60,9 +62,6 @@ export function sideOf(p: ProjectRef, header: SessionHeader): SideFile | undefin
   const record = readSideFile(p, paths.value);
   return record.ok && record.value.state === 'known' ? record.value.side : undefined;
 }
-
-export const within = (ranges: readonly SeqRange[], seq: number): boolean =>
-  ranges.some(([first, last]) => seq >= first && seq <= last);
 
 /**
  * A prompt that can be a message of a person, or one that another agent wrote. The mark `no` proves that no person

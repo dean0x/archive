@@ -8,7 +8,7 @@ import { initializedRoot, OTHER_ID, unwrap } from '../../../tests/helpers/archiv
 import {
   appendFixtureEvent, appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
 } from '../../../tests/helpers/record-fixture.js';
-import { listRecentSessions } from '../src/api.js';
+import { listRecentSessions, listSessions } from '../src/api.js';
 import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
 import { findHeader, scanHeaders } from '../src/store/headers.js';
@@ -383,5 +383,30 @@ describe('the recent sessions that may give notes', () => {
     unwrap(writeFixtureState(p, fixtureState({ published: 2 })));
 
     expect(recent({ forNotes: true })).toEqual([1, 2]);
+  });
+
+  function listed(opts: { afterCursor?: number; limit?: number; forNotes?: boolean }) {
+    const page = unwrap(listSessions(p, opts));
+    return { sessions: page.sessions.map(one => one.capture_seq), cursor: page.cursor };
+  }
+
+  it('leave a session with skip out of a page in capture order, and the limit counts what stays', () => {
+    placeForty(n => (n <= 20 ? 'skip' : 'yes'));
+
+    expect(listed({ afterCursor: 8, limit: 4, forNotes: true })).toEqual({ sessions: [9, 10, 31, 32], cursor: 32 });
+    expect(sidesRead.count).toBe(22);
+  });
+
+  it('keep the cursor when every session after it may give no notes', () => {
+    placeForty(() => 'skip');
+
+    expect(listed({ afterCursor: 10, forNotes: true })).toEqual({ sessions: [], cursor: 10 });
+  });
+
+  it.each([{}, { forNotes: false }])('list every session with no side file read, with %o', opts => {
+    placeForty(() => 'skip');
+
+    expect(listed({ afterCursor: 8, limit: 4, ...opts })).toEqual({ sessions: [9, 10, 11, 12], cursor: 12 });
+    expect(sidesRead.count).toBe(0);
   });
 });

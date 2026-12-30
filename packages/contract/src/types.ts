@@ -146,6 +146,8 @@ export const ADD_MAX_INPUT_BYTES = 16 * 1024 * 1024;
 
 /** The first and the last seq of a run of events. */
 export type SeqRange = readonly [first: number, last: number];
+export const within = (ranges: readonly SeqRange[], seq: number): boolean =>
+  ranges.some(([first, last]) => seq >= first && seq <= last);
 export type PromptEntry = readonly [seq: number, pieces: number, mark: PromptMark];
 /** An event that a later row replaced, and the event of the row that is present now. */
 export type ReplacedPair = readonly [old: number, present: number];
@@ -295,6 +297,8 @@ export interface HookPayload {
 export interface CursorOptions {
   readonly afterCursor: number;
   readonly limit: number;
+  /** A session list without the sessions that may give no notes. Absent: all of them. */
+  readonly forNotes?: boolean;
 }
 
 export interface RecentSessionOptions {
