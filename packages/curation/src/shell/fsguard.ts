@@ -330,6 +330,10 @@ export function inspectUserChain(root: string, parts: readonly ChainPart[]): Res
   return ok(stats);
 }
 
+/** The path that the parts of a chain name below its root, so that the checked path is the used one. */
+export const chainPath = (root: string, parts: readonly ChainPart[]): string =>
+  parts.reduce((path, part) => join(path, part.name), root);
+
 export interface UserFileRead {
   readonly bytes: Buffer;
   readonly stat: BigIntStats;

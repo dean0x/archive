@@ -14,7 +14,8 @@ import type { ItemId } from '../core/schema.js';
 import { withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline } from './db.js';
 import {
-  createUserDirectory, createUserFile, inspectUserChain, listUserDirectory, readUserFile, syncDirectory, syncUserFile,
+  chainPath, createUserDirectory, createUserFile, inspectUserChain, listUserDirectory, readUserFile, syncDirectory,
+  syncUserFile,
 } from './fsguard.js';
 import type { ChainPart, FileIdentity } from './fsguard.js';
 import type { ArchivePort } from './ports.js';
@@ -62,14 +63,14 @@ interface Intent {
 
 const sha256Of: Sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
-/** The folders of the skills, in the folder of Claude Code or of other agents. */
-const skillsOf = (root: string, base: SkillBase): string => join(root, base, NAMES.skillsDir);
-
+/** The folders of one skill, in the folder of Claude Code or in the one of other agents. */
 function chainOf(base: SkillBase, slug: string): readonly ChainPart[] {
   return [
     { name: base, kind: 'directory' }, { name: NAMES.skillsDir, kind: 'directory' }, { name: slug, kind: 'directory' },
   ];
 }
+
+const skillFolder = (root: string, base: SkillBase, slug: string): string => chainPath(root, chainOf(base, slug));
 
 function readIntent(tx: ReadTx, itemId: ItemId): ShellResult<Intent | undefined> {
   const row = tx.get(`SELECT slug, folder_dev, folder_ino, item_revision, generation, content_sha
@@ -116,16 +117,14 @@ function readStart(store: Store, deadline: StoreDeadline, itemId: ItemId): Shell
   });
 }
 
-/** Make the folder of the agent and its folder of skills, each only when a chain check found it absent. */
-function makeParents(
-  root: string, base: SkillBase, baseFound: unknown, skillsFound: unknown,
-): Result<void> {
-  const absent = [
-    ...(baseFound === undefined ? [join(root, base)] : []),
-    ...(skillsFound === undefined ? [skillsOf(root, base)] : []),
-  ];
-  for (const folder of absent) {
-    const made = createUserDirectory(folder, FOLDER_MODE);
+/**
+ * Make the folder of the agent and its folder of skills, each only when the chain check found it absent. `found` is
+ * the result of that check: the root first, then one entry for each part.
+ */
+function makeParents(root: string, parts: readonly ChainPart[], found: readonly unknown[]): Result<void> {
+  for (const depth of [1, 2]) {
+    if (found[depth] !== undefined) continue;
+    const made = createUserDirectory(chainPath(root, parts.slice(0, depth)), FOLDER_MODE);
     if (!made.ok) return made;
   }
   return ok(undefined);
@@ -152,13 +151,13 @@ function recordFolder(
     if (known.value !== undefined) return err('CONCURRENT_CHANGE');
     const claude = env.archive.checkClaudeDir(p.root);
     if (!claude.ok) return claude;
-    const chain = inspectUserChain(p.root, chainOf(NAMES.claudeDir, plan.slug));
+    const parts = chainOf(NAMES.claudeDir, plan.slug);
+    const chain = inspectUserChain(p.root, parts);
     if (!chain.ok) return chain;
-    const [, claudeDir, skillsDir, target] = chain.value;
-    if (target !== undefined) return err('CONCURRENT_CHANGE');
-    const parents = makeParents(p.root, NAMES.claudeDir, claudeDir, skillsDir);
+    if (chain.value[3] !== undefined) return err('CONCURRENT_CHANGE');
+    const parents = makeParents(p.root, parts, chain.value);
     if (!parents.ok) return parents;
-    const folder = createUserDirectory(join(skillsOf(p.root, NAMES.claudeDir), plan.slug), FOLDER_MODE);
+    const folder = createUserDirectory(chainPath(p.root, parts), FOLDER_MODE);
     if (!folder.ok) return folder;
     tx.run(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation, content_sha,
       created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -180,7 +179,7 @@ function checkPublished(p: ProjectRef, row: Intent, plan: SkillPlan): Published 
   const folder = chain.value[3];
   if (folder === undefined) return { conflict: 'missing' };
   if (folder.dev.toString() !== row.folderDev || folder.ino.toString() !== row.folderIno) return { conflict: 'identity' };
-  const path = join(skillsOf(p.root, NAMES.claudeDir), row.slug);
+  const path = skillFolder(p.root, NAMES.claudeDir, row.slug);
   const names = listUserDirectory(path, folder, MAX_FOLDER_ENTRIES);
   if (!names.ok || names.value.length !== 1 || names.value[0] !== SKILL_FILE) return { conflict: 'foreign' };
   const read = readUserFile(join(path, SKILL_FILE), plan.bytes.length);
@@ -221,7 +220,7 @@ function examineIntent(
   const folder = chain.value[3];
   if (folder === undefined) return conflict('missing');
   if (folder.dev.toString() !== row.folderDev || folder.ino.toString() !== row.folderIno) return conflict('identity');
-  const names = listUserDirectory(join(skillsOf(p.root, NAMES.claudeDir), row.slug), folder, MAX_FOLDER_ENTRIES);
+  const names = listUserDirectory(skillFolder(p.root, NAMES.claudeDir, row.slug), folder, MAX_FOLDER_ENTRIES);
   if (!names.ok) return conflict('foreign');
   if (names.value.length > 0) {
     const published = checkPublished(p, row, plan.value);
@@ -231,12 +230,13 @@ function examineIntent(
 }
 
 function syncPublished(p: ProjectRef, base: SkillBase, slug: string, fileId: FileIdentity): Result<void> {
-  const skills = skillsOf(p.root, base);
-  const synced = syncUserFile(join(skills, slug, SKILL_FILE), fileId);
+  const parts = chainOf(base, slug);
+  const synced = syncUserFile(join(chainPath(p.root, parts), SKILL_FILE), fileId);
   if (!synced.ok) return synced;
-  // The file, then the folder that names it, then each parent that names a folder that this call may have made.
-  for (const folder of [join(skills, slug), skills, join(p.root, base), p.root]) {
-    const done = syncDirectory(folder);
+  // The file, then the folder that names it, then each parent that names a folder that this call may have made. The
+  // last one, with no part, is the root.
+  for (const depth of [3, 2, 1, 0]) {
+    const done = syncDirectory(chainPath(p.root, parts.slice(0, depth)));
     if (!done.ok) return done;
   }
   return ok(undefined);
@@ -264,11 +264,11 @@ function writeSecondFile(p: ProjectRef, slug: string, bytes: Uint8Array): Result
   const folderParts = chainOf(base, slug);
   const chain = inspectUserChain(p.root, folderParts);
   if (!chain.ok) return isOtherKind(p.root, folderParts) ? ok('kept') : chain;
-  const [, baseDir, skillsDir, folder] = chain.value;
-  const path = join(skillsOf(p.root, base), slug);
+  const folder = chain.value[3];
+  const path = chainPath(p.root, folderParts);
   const file = join(path, SKILL_FILE);
   if (folder === undefined) {
-    const parents = makeParents(p.root, base, baseDir, skillsDir);
+    const parents = makeParents(p.root, folderParts, chain.value);
     if (!parents.ok) return parents;
     const made = createUserDirectory(path, FOLDER_MODE);
     if (!made.ok) return made;
@@ -343,7 +343,7 @@ function finishPromotion(
     if (examined.value.kind === 'conflict') return conflict(examined.value.reason);
     const { plan, names } = examined.value;
     if (names.length === 0) {
-      const file = join(skillsOf(p.root, NAMES.claudeDir), row.slug, SKILL_FILE);
+      const file = join(skillFolder(p.root, NAMES.claudeDir, row.slug), SKILL_FILE);
       const created = createUserFile(file, plan.bytes, FILE_MODE, 'keep', 'sync');
       if (!created.ok) return created.error.code === 'CONCURRENT_CHANGE' ? conflict('foreign') : created;
     }
