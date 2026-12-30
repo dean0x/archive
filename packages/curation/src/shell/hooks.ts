@@ -24,7 +24,10 @@ import { claimStart, forgetPending, readHint } from './spawn-hint.js';
 export const CURATION_HOOK_BUDGET_MS = 60;
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
-const COPIED_ENV: readonly string[] = ['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', NAMES.claudeConfigDirEnv];
+/** What the worker gets from the environment of a hook: no key, no token and no address. */
+const COPIED_ENV: readonly string[] = [
+  'PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', NAMES.claudeConfigDirEnv, NAMES.codexHomeEnv,
+];
 /** The events that curation serves: it loads the index at a session start and may start the worker at these four. */
 const SERVED: ReadonlySet<HookEvent> = new Set<HookEvent>(['SessionStart', 'Stop', 'PostCompact', 'SessionEnd']);
 /** These events need the published cursor. A session start and a session end start without a new capture. */

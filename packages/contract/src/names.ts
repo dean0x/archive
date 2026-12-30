@@ -64,6 +64,7 @@ export const NAMES = Object.freeze({
   curationWorkerCommand: 'curation-worker',
   claudeProjectDirEnv: 'CLAUDE_PROJECT_DIR',
   claudeConfigDirEnv: 'CLAUDE_CONFIG_DIR',
+  codexHomeEnv: 'CODEX_HOME',
   projectRootEnv: 'ARCHIVE_PROJECT_ROOT',
   consentFileEnv: 'ARCHIVE_CONSENT_FILE',
   compileCacheDir: 'compile-cache',

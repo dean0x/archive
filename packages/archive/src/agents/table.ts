@@ -1,5 +1,5 @@
 import { isAbsolute, join, normalize } from 'node:path';
-import { err, ok } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
 import type { Result, SOURCE_KEYS } from '@internal/contract';
 
 /**
@@ -48,7 +48,7 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
     active: true,
   },
   {
-    key: 'codex', product: 'Codex', variables: [at('CODEX_HOME', 'sessions', 'archived_sessions')],
+    key: 'codex', product: 'Codex', variables: [at(NAMES.codexHomeEnv, 'sessions', 'archived_sessions')],
     place: ['.codex/sessions', '.codex/archived_sessions'], class: 2, wayOut: 'first-search', mcp: 'command', hook: 'none',
     active: false,
   },

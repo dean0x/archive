@@ -207,7 +207,7 @@ export const CODEX_DRAFT: RunnerDraft = Object.freeze({
     : ok([...CODEX_ARGV, '-m', model, '--output-schema', schemaFile, '-']),
   answerSchema: JSON.stringify(STRICT_REPLY_SCHEMA),
   defaultModel: 'gpt-6-luna',
-  env: Object.freeze({ configDirVariable: 'CODEX_HOME', switches: Object.freeze({}) }),
+  env: Object.freeze({ configDirVariable: NAMES.codexHomeEnv, switches: Object.freeze({}) }),
   signIn: Object.freeze({ by: 'status', ...CODEX_STATUS }),
   choiceCheck: CODEX_STATUS,
   output: Object.freeze({ isToolLine: isCodexToolLine, read: readCodexOutput }),

@@ -32,6 +32,7 @@ const name = path.basename(__filename);
 const config = JSON.parse(fs.readFileSync(path.join(__dirname, 'mode.json'), 'utf8'));
 const argv = process.argv.slice(2);
 fs.appendFileSync(config.log, JSON.stringify([name, ...argv]) + '\n');
+fs.appendFileSync(config.log + '.env', JSON.stringify([name + ' ' + argv[0], process.env]) + '\n');
 // A forgotten child ends by itself.
 setTimeout(() => process.exit(7), 20000).unref();
 const end = (stream, text, code) => stream.write(text, () => process.exit(code));
@@ -85,6 +86,8 @@ export interface StandIns {
   calls(): readonly (readonly string[])[];
   /** Each start as the program name and its first argument, such as `codex login`. */
   starts(): readonly string[];
+  /** The environment of each start, in order, with the same name of the start. */
+  environments(): readonly (readonly [string, Readonly<Record<string, string>>])[];
 }
 
 const privateFolder = (prefix: string): string => realpathSync(mkdtempSync(join(homedir(), prefix)));
@@ -106,9 +109,10 @@ export function standIns(...names: readonly ProgramName[]): StandIns {
     return { path };
   };
   for (const name of names) add(name);
-  const calls = (): readonly (readonly string[])[] => (existsSync(log)
-    ? readFileSync(log, 'utf8').split('\n').filter(line => line !== '').map(line => JSON.parse(line) as string[])
+  const lines = <T>(file: string): readonly T[] => (existsSync(file)
+    ? readFileSync(file, 'utf8').split('\n').filter(line => line !== '').map(line => JSON.parse(line) as T)
     : []);
+  const calls = (): readonly (readonly string[])[] => lines<string[]>(log);
   return {
     path: () => [empty, ...folders.values()].join(delimiter),
     add,
@@ -120,5 +124,6 @@ export function standIns(...names: readonly ProgramName[]): StandIns {
     },
     calls,
     starts: () => calls().map(([name, first]) => `${name} ${first}`),
+    environments: () => lines<[string, Record<string, string>]>(`${log}.env`),
   };
 }
