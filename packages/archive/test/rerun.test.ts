@@ -80,9 +80,9 @@ it('has a fixture that the current rules redact', () => {
   expect(unwrap(redactText(RAW, 8_000)).text).not.toContain(SECRET);
 });
 
-/** A session that the first rule set stored: one call of a server tool and its result. */
-function storedCall(text: string, tool = 'mcp__desk__open_document', sessionId = SESSION) {
-  const base = fixtureBatch(sessionId, 0, 2, { redactionVersion: 1 });
+/** A session that an older rule set stored, by default the first one: one call of a server tool and its result. */
+function storedCall(text: string, tool = 'mcp__desk__open_document', sessionId = SESSION, redactionVersion = 1) {
+  const base = fixtureBatch(sessionId, 0, 2, { redactionVersion });
   const link = { tool, tool_use_id: 'tu_a' };
   unwrap(writeBatch(p, {
     ...base,
@@ -109,6 +109,15 @@ describe('the stored text', () => {
     storedCall(text, tool);
     unwrap(await rerun());
     expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([text, 'opaque text']);
+  });
+
+  it('judges again a session that rule set 3 stored, which did not read include_pattern', async () => {
+    const input = '{"pattern":"KEY","include_pattern":"my config/.en?"}';
+    storedCall(input, 'mcp__desk__search', SESSION, 3);
+
+    expect(unwrap(await rerun())).toMatchObject({ sessions: 1, current: 0 });
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['{"include_pattern":"my config/.en?"}', LISTED_FILE_DROP]);
+    expect(header().redaction_floor).toBe(RULESET_VERSION);
   });
 
   it('drops the stored later output of a background command that is a hit or that is not known', async () => {
