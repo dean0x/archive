@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NAMES } from '@internal/contract';
@@ -150,6 +150,21 @@ describe('a worker with the open choice', () => {
     expect(programs.starts()).toEqual(['claude auth']);
     expect(rig.errorCodes()).toEqual(['IO_ERROR']);
     expect(rig.errorText()).not.toContain('synthetic-account');
+    expect(recordText(rig, INSTALL_RECORD_NAME)).toBeUndefined();
+  });
+
+  it('ends the choice at a first program that is not safe, and starts no program', async () => {
+    const programs = standIns('codex');
+    chmodSync(programs.add('claude').path, 0o775);
+    const rig = openRig('claude-code', 'codex');
+    rig.seed(2, 3);
+    const before = recordText(rig, RUNNER_RECORD_NAME);
+
+    expect(await run(rig, programs)).toMatchObject({ status: 'idle', reason: 'no-runner' });
+
+    expect(rig.errorCodes()).toEqual(['UNTRUSTED_FILE']);
+    expect(programs.starts()).toEqual([]);
+    expect(recordText(rig, RUNNER_RECORD_NAME)).toBe(before);
     expect(recordText(rig, INSTALL_RECORD_NAME)).toBeUndefined();
   });
 
