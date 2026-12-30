@@ -471,6 +471,48 @@ describe('a file that must not be stored', () => {
     expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
   });
 
+  const whole = "Here is the user's editor context as a JSON object. This is for your information only.";
+  const changes = "Here is a summary of changes in the user's editor context, in JSON format. This is for your information only.";
+  const editor = (start: string, value: Raw): string => `${start}\n\`\`\`json\n${JSON.stringify(value, null, 2)}\n\`\`\``;
+  const active = (path: string | undefined, selectedText: string): Raw => ({
+    activeFile: { path, cursor: { line: 1, character: 1 }, selectedText }, otherOpenFiles: ['/invented/shop/notes.txt'],
+  });
+  const selection = (change: string) => (path: string | undefined, selectedText: string): Raw =>
+    ({ changes: { [change]: { path, selectedText } } });
+
+  it.each([
+    ['the whole context', whole, active],
+    ['a change of the active file', changes, selection('activeFileChanged')],
+    ['a change of the selection', changes, selection('selectionChanged')],
+  ])('keeps no selected text of a listed file in %s, and marks it as words of the program', async (_name, start, context) => {
+    await ingest(write([header(), user('m1', editor(start, context('/invented/shop/.env', 'shop host is blue-horse')))]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts()).toEqual([editor(start, context('/invented/shop/.env', LISTED_FILE_DROP))]);
+    expect(events().map(event => event.kind)).toEqual(['system']);
+  });
+
+  it('keeps the selected text of a file that is not listed', async () => {
+    const said = editor(whole, active('/invented/shop/notes.txt', 'Invented note.'));
+
+    await ingest(write([header(), user('m1', said)]));
+
+    expect(texts()).toEqual([said]);
+    expect(events().map(event => event.kind)).toEqual(['system']);
+  });
+
+  it.each([
+    ['a selection with no file', editor(whole, active(undefined, 'shop host is blue-horse')),
+      editor(whole, active(undefined, LISTED_FILE_DROP))],
+    ['a context that is cut', `${whole}\n\`\`\`json\n{"activeFile": {"selectedText": "shop host is blue-horse`,
+      `${whole}\n\`\`\`json\n${LISTED_FILE_DROP}`],
+  ])('fails closed for %s', async (_name, said, kept) => {
+    await ingest(write([header(), user('m1', said)]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts()).toEqual([kept]);
+  });
+
   it('drops a read of the file that holds the output of a background command', async () => {
     const saved = '/invented/.gemini/tmp/background-processes/background-4711.log';
 

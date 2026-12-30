@@ -43,6 +43,11 @@ const SILENT_RECORDS: ReadonlySet<unknown> = new Set([
 /** The text before an attached file, and the text after the last one. */
 const ATTACHED = /\nContent from ([^\n]*?):\n/gu;
 const ATTACHED_END = '\n--- End of content ---';
+/** The part that an editor makes of a file: its address, then its content to the end of the part. */
+const EDITOR_FILE = /^File: ([a-z][a-z0-9+.-]*:[^\n]*)\n/gu;
+/** The text before the content of an MCP resource, with the server and the address, and the start of the text after it. */
+const RESOURCE = /--- Content from MCP resource ([^\n]*) \[[^\]\n]*\] ---\n/gu;
+const RESOURCE_END = '\n--- End of MCP resource ';
 const SNAPSHOT = '<state_snapshot>';
 /** The start of a block of output in the notice of a task. */
 const TASK_OUTPUT = /<(?:result|output-tail)\b[^>]*>/u;
@@ -134,8 +139,9 @@ function userRows(line: Line, record: Fields, parts: readonly (Fields | undefine
   let pictures = 0;
   let encoded = 0;
   for (const part of parts) {
-    if (typeof part?.['text'] === 'string' && part['thought'] !== true) texts.push(part['text']);
-    else if (part?.['inlineData'] !== undefined) {
+    if (typeof part?.['text'] === 'string' && part['thought'] !== true) {
+      texts.push(withoutListedFiles(part['text'], line.folder, EDITOR_FILE));
+    } else if (part?.['inlineData'] !== undefined) {
       if (isImage(part['inlineData'])) pictures += 1;
       else encoded += 1;
     } else rest.push(...unknownPart(line, 'user', part));
@@ -143,7 +149,8 @@ function userRows(line: Line, record: Fields, parts: readonly (Fields | undefine
   rest.push(...mediaRows(line, line.uuid, pictures, encoded));
   const subtype = record['subtype'];
   const person = subtype === undefined ? record['provenance'] === 'real_user' : subtype === 'mid_turn_user_message';
-  const attached = withoutListedFiles(texts.join(''), line.folder, ATTACHED, ATTACHED_END);
+  const referenced = withoutListedFiles(texts.join(''), line.folder, ATTACHED, ATTACHED_END);
+  const attached = withoutListedFiles(referenced, line.folder, RESOURCE, RESOURCE_END);
   const said = person ? attached : withoutTaskOutput(attached);
   if (said === '') return rest;
   const mark = person ? 'later' : 'no';

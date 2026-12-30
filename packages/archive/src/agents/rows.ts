@@ -92,17 +92,32 @@ export function withoutBlock(text: string, start: RegExp, ...ends: readonly stri
 }
 
 /**
- * An agent puts a file that the person attaches into the message, after a `header` that names its path. For a listed
- * file the text is cut from there to the last `end` mark. `header` is a global pattern with the path as its first group.
+ * True for the path or the address of a listed file. A `file:` address is judged with its `%` codes decoded, and one
+ * that can not be decoded counts as listed.
  */
-export function withoutListedFiles(text: string, folder: string, header: RegExp, end: string): string {
+export function isListedAddress(address: string, folder: string): boolean {
+  let path = address;
+  if (/file:/iu.test(address)) {
+    try {
+      path = decodeURIComponent(address);
+    } catch {
+      return true;
+    }
+  }
+  return judgeAgentUse({ class: 'read', paths: [path], commands: [] }, { path }, folder).hit;
+}
+
+/**
+ * An agent puts a file that the person attaches into the message, after a `header` that names its path or address. For
+ * a listed file the text is cut from there to the last `end` mark, or to the end of the text where the form has no mark.
+ * `header` is a global pattern with the path as its first group.
+ */
+export function withoutListedFiles(text: string, folder: string, header: RegExp, end?: string): string {
   let judged = 0;
   for (const found of text.matchAll(header)) {
     judged += 1;
-    const path = found[1] as string;
-    const listed = judged > MAX_ATTACHED || judgeAgentUse({ class: 'read', paths: [path], commands: [] }, { path }, folder).hit;
-    if (!listed) continue;
-    return cutToLast(text, found.index + found[0].length, LISTED_FILE_DROP, [end]);
+    if (judged <= MAX_ATTACHED && !isListedAddress(found[1] as string, folder)) continue;
+    return cutToLast(text, found.index + found[0].length, LISTED_FILE_DROP, end === undefined ? [] : [end]);
   }
   return text;
 }

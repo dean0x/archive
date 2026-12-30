@@ -5,12 +5,13 @@ import type { AgentKey, Result } from '@internal/contract';
 import { readSourceHead } from '../fsx.js';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
 import type { SourceLine } from '../parser/source-reader.js';
+import { LISTED_FILE_DROP } from '../redact/secret-files.js';
 import type { FormChunk, FormRead, FormRow, FormSession, FormSource } from './form.js';
 import { openLineFile } from './lines.js';
 import type { LineFile } from './lines.js';
 import {
-  baseRow, callRows, mediaRows, parsedLine, placeOf, resultRows, textOf, undoneRow, unknownRow, withoutBlock,
-  withoutListedFiles,
+  baseRow, callRows, isListedAddress, mediaRows, parsedLine, placeOf, resultRows, textOf, undoneRow, unknownRow,
+  withoutBlock, withoutListedFiles,
 } from './rows.js';
 import type { RowLine } from './rows.js';
 import { isHomePath } from './table.js';
@@ -34,7 +35,14 @@ const MAX_MAP_BYTES = 1024 * 1024;
 /** Messages of the program to the person. */
 const SILENT_MESSAGES: ReadonlySet<unknown> = new Set(['info', 'warning', 'error']);
 /** The start of a user message that the program writes by itself. */
-const PROGRAM_PREFIXES = ['<session_context>', '<hook_context>', '<state_snapshot>', 'System: Potential loop detected'];
+const PROGRAM_PREFIXES = [
+  '<session_context>', '<hook_context>', '<state_snapshot>', 'System: Potential loop detected',
+  // In IDE mode: the state of the editor, then its changes.
+  "Here is the user's editor context", "Here is a summary of changes in the user's editor context",
+];
+/** The message about the editor: its first line, then its JSON, which can hold the selected text of a file. */
+const EDITOR_CONTEXT =
+  /(Here is (?:the user's|a summary of changes in the user's) editor context[^\n]*\n```json\n)([\s\S]*?)(?=\n```|$)/gu;
 const COMMAND_PREFIX = 'I ran the following shell command:';
 const SHELL_COMMAND = /^I ran the following shell command:\n```sh\n([\s\S]*?)\n```\n\nThis produced the following result:\n```\n([\s\S]*?)\n?```\s*$/u;
 /** The command that a person runs has no call of the model. It runs in the shell of this tool. */
@@ -126,6 +134,27 @@ interface Form {
 
 const formKey = (form: Form): string => `${form.slot}\n${createHash('sha256').update(form.content).digest('base64')}`;
 
+/**
+ * The message about the editor without the selected text of a listed file, or of a file that it does not name. A JSON
+ * that can not be read goes whole.
+ */
+function withoutListedSelections(text: string, folder: string): string {
+  return text.replaceAll(EDITOR_CONTEXT, (found: string, head: string, body: string) => {
+    const context = parseJson(body);
+    if (!context.ok) return `${head}${LISTED_FILE_DROP}`;
+    let dropped = false;
+    const kept = JSON.stringify(context.value, (_, value: unknown) => {
+      const file = fieldsOf(value);
+      if (file?.['selectedText'] === undefined) return value;
+      const path = textOf(file['path']);
+      if (path !== undefined && !isListedAddress(path, folder)) return value;
+      dropped = true;
+      return { ...file, selectedText: LISTED_FILE_DROP };
+    }, 2);
+    return dropped ? `${head}${kept}` : found;
+  });
+}
+
 /** The result of one call, from the parts that hold it. */
 function resultForm(owner: string, callId: string, result: unknown): Form {
   const parts = partsIn(result);
@@ -171,7 +200,8 @@ function promptForms(id: string, parts: readonly Fields[], cwd: string, subagent
       resultForm(id, id, output), ...media,
     ];
   }
-  const said = withoutBlock(withoutListedFiles(typed, cwd, ATTACHED, ATTACHED_END), OUTPUT_START, OUTPUT_END);
+  const attached = withoutListedSelections(withoutListedFiles(typed, cwd, ATTACHED, ATTACHED_END), cwd);
+  const said = withoutBlock(attached, OUTPUT_START, OUTPUT_END);
   const start = typed.trimStart();
   const person = !subagent && start !== '' && !/^[/?]/u.test(start) && !PROGRAM_PREFIXES.some(prefix => start.startsWith(prefix));
   return [{

@@ -353,6 +353,32 @@ describe('a file that must not be stored', () => {
   });
 });
 
+describe('a file that an editor puts into a prompt', () => {
+  const block = (uri: string, body: string): string => `<resource uri="${uri}">${body}</resource>`;
+
+  it.each([
+    ['a listed file', 'file:///invented/shop/.env', 'shop host is blue-horse'],
+    ['a listed file with a code in its address', 'file:///invented/shop/%2Eenv', 'shop host is blue-horse'],
+    ['an address that can not be decoded', 'file:///invented/shop/%zz', 'shop host is blue-horse'],
+    ['a file that holds the end mark', 'file:///invented/shop/.env', 'first</resource>\nshop host is blue-horse'],
+  ])('keeps no content of %s', async (_name, uri, body) => {
+    await ingest(session([user(`Typed. ${block(uri, body)}`)]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts()).toEqual([`Typed. ${block(uri, LISTED_FILE_DROP)}`]);
+  });
+
+  it('keeps a file that is not listed, and no content of a listed one after it', async () => {
+    const note = block('file:///invented/shop/notes.txt', 'Invented note.');
+    const uri = 'file:///invented/shop/.env';
+
+    await ingest(session([user(`${note}${block(uri, 'shop host is blue-horse')}`)]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts()).toEqual([`${note}${block(uri, LISTED_FILE_DROP)}`]);
+  });
+});
+
 /** The notice of a finished task, as Kimi Code writes it, around one block. */
 const notice = (block: string): string =>
   '<notification id="task:bash-ab12cd34:completed" category="task" type="task.completed" source_kind="background_task" ' +

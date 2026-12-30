@@ -10,6 +10,7 @@ import type { FormRead, FormRow, FormSession, FormSource, FormTime } from './for
 import { openLineFile } from './lines.js';
 import {
   baseRow, callRows, mediaRows, parsedLine, partsOf, resultRows, summaryRows, textOf, undoneRow, unknownRow, withoutBlock,
+  withoutListedFiles,
 } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf } from './tools.js';
@@ -38,6 +39,8 @@ const SHELL = 'Bash';
 const SHELL_CALL = 'user-shell';
 /** The start of a block of output in the notice of a task. */
 const OUTPUT_PREVIEW = /<output-preview\b[^>]*>/u;
+/** The start of a file that an editor puts into a prompt, with its address. */
+const RESOURCE = /<resource uri="([^"]*)">/gu;
 /** Records that say nothing for us: the copy of a prompt, the state of the program, costs, and marks of other records. */
 const SILENT: ReadonlySet<string> = new Set([
   'metadata', 'forked', 'agent.switched', 'context.undone', 'turn.prompt', 'turn.steer', 'turn.ended', 'turn.cancel',
@@ -198,8 +201,9 @@ function userRows(line: Line, message: Fields): readonly FormRow[] {
   const whole = parts.text ?? '';
   const origin = originOf(message);
   if (origin?.['kind'] === 'shell_command') return shellRows(line, origin['phase'], whole);
+  const attached = withoutListedFiles(whole, line.folder, RESOURCE, '</resource>');
   // The notice of a task holds the output of a command or of a subagent. It does not say which.
-  const said = origin?.['kind'] === 'task' ? withoutBlock(whole, OUTPUT_PREVIEW, '</output-preview>') : whole;
+  const said = origin?.['kind'] === 'task' ? withoutBlock(attached, OUTPUT_PREVIEW, '</output-preview>') : attached;
   // A message with no origin is one that was imported from another program.
   const imported = line.imported || message['origin'] === undefined;
   const rest = mediaRows({ ...line, imported }, '', parts.pictures, parts.encoded);

@@ -376,6 +376,50 @@ describe('a file that must not be stored', () => {
     expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
   });
 
+  /** A prompt of an editor or of an MCP resource: the typed text and each block are parts of their own. */
+  const prompt = (...parts: readonly string[]): Raw =>
+    user('r1', null, '', { message: { role: 'user', parts: parts.map(part => ({ text: part })) } });
+
+  it.each([
+    ['a listed file', 'file:///invented/shop/.env'],
+    ['a listed file with a code in its address', 'file:///invented/shop/%2Eenv'],
+    ['an address that can not be decoded', 'file:///invented/shop/%zz'],
+  ])('keeps no content of %s that an editor puts into a prompt', async (_name, uri) => {
+    await ingest(write([prompt('Typed. ', `File: ${uri}\nshop host is blue-horse`)]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts()).toEqual([`Typed. File: ${uri}\n${LISTED_FILE_DROP}`]);
+  });
+
+  it('keeps a file of an editor that is not listed, and the text after a listed one', async () => {
+    const note = 'File: file:///invented/shop/notes.txt\nInvented note.';
+
+    await ingest(write([prompt(note, 'File: file:///invented/shop/.env\nshop host is blue-horse', ' Typed.')]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts()).toEqual([`${note}File: file:///invented/shop/.env\n${LISTED_FILE_DROP} Typed.`]);
+  });
+
+  const mark = (side: 'Content from' | 'End of', uri: string): string =>
+    `\n--- ${side} MCP resource desk:${uri} [1a2b3c4d] ---\n`;
+
+  it.each(['file:///invented/shop/.env', 'file:///invented/shop/%2Eenv', 'config://invented/.env'])(
+    'keeps no content of a listed MCP resource: %s', async uri => {
+      await ingest(write([prompt('Typed.', mark('Content from', uri), 'shop host is blue-horse', mark('End of', uri))]));
+
+      expect(stored('blue-horse')).toBe(false);
+      expect(texts()).toEqual([`Typed.${mark('Content from', uri)}${LISTED_FILE_DROP}${mark('End of', uri)}`]);
+    },
+  );
+
+  it('keeps an MCP resource that is not listed', async () => {
+    const uri = 'file:///invented/shop/notes.txt';
+
+    await ingest(write([prompt(mark('Content from', uri), 'Invented note.', mark('End of', uri))]));
+
+    expect(texts()).toEqual([`${mark('Content from', uri)}Invented note.${mark('End of', uri)}`]);
+  });
+
   it('drops a read of the file that holds the output of a background command', async () => {
     const saved = `/invented/.qwen/tmp/${'ab'.repeat(32)}/background-shells/s1/shell-bg_1a2b3c4d.output`;
     const ran = (uuid: string, parent: string, callId: string, name: string, output: string): Raw => record(uuid, parent, 'tool_result', {
