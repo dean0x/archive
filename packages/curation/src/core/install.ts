@@ -3,8 +3,6 @@ import type { Result } from '@internal/contract';
 
 /** The install record: a sibling of the git anchor that names the one `claude` file that curation may launch. */
 export const INSTALL_RECORD_NAME = `${NAMES.anchorPrefix}curation-install`;
-/** The command that install looks for on the search path. */
-export const CLAUDE_COMMAND = 'claude';
 /** A search path with more entries than this is read only up to this many. */
 export const MAX_PATH_DIRECTORIES = 64;
 

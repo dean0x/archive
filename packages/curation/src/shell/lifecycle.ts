@@ -6,6 +6,7 @@ import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
 import type { CuratorModel } from '../core/model.js';
+import type { Runner } from '../core/runners.js';
 import { doctor as runDoctor } from './doctor.js';
 import type { DoctorDeps, DoctorReport } from './doctor.js';
 import { git as realGit } from './git.js';
@@ -40,6 +41,8 @@ export interface LifecycleOptions {
   readonly cwd?: () => string;
   /** Runs `--version` of the trusted executable. The default checks the install record, then starts the file by argv with no shell. */
   readonly version?: VersionRunner;
+  /** The table of the programs. The default is `RUNNERS`. */
+  readonly runners?: readonly Runner[];
   readonly now?: () => number;
   /** The time budget of one call. All the store steps of the call share it. */
   readonly busyMs?: number;
@@ -86,7 +89,9 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
       warn(`Restore features.curation manually. Path: ${configDisplayPath(p.root, checkout)}\n`);
     },
   };
-  const installDeps: InstallDeps = { ...switchEnv, env, cwd: options.cwd ?? (() => process.cwd()) };
+  const installDeps: InstallDeps = {
+    ...switchEnv, env, cwd: options.cwd ?? (() => process.cwd()), runners: options.runners,
+  };
   const purgeDeps: PurgeFilesDeps = { ...switchEnv, children: options.children ?? failClosedChildren };
   const doctorDeps: DoctorDeps = { ...switchEnv, env, cwd: installDeps.cwd, version: options.version ?? createVersionRunner({ archive, env }) };
   const lifecycle: Lifecycle = {

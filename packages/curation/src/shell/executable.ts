@@ -1,6 +1,6 @@
 import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
-import { CLAUDE_COMMAND, isInside, isPhysicalPath, pathDirectories } from '../core/install.js';
+import { isInside, isPhysicalPath, pathDirectories, sameExecutable } from '../core/install.js';
 import type { InstallRecord } from '../core/install.js';
 import { findOnPath, inspectExecutable, launcherTarget, physicalPath } from './fsguard.js';
 
@@ -65,9 +65,22 @@ export function resolveLauncher(p: ProjectRef, launcher: string): Result<Install
   return current.ok ? ok({ ...current.value, launcher }) : current;
 }
 
-/** Find the first `claude` entry on the safe search path. Keep a symbolic link next to its checked target. */
-export function locateClaude(p: ProjectRef, searchPath: string | undefined): Result<InstallRecord> {
-  const found = findOnPath(safeSearchDirectories(p, searchPath), CLAUDE_COMMAND);
+/**
+ * Check the executable of a record. If it names a launcher, check the current target of that. Otherwise, the file must
+ * match the stored path, device and inode. A file system can reuse a deleted inode. The type, owner and mode checks
+ * apply in both cases.
+ */
+export function checkRecorded(p: ProjectRef, record: InstallRecord): Result<InstallRecord> {
+  const { launcher, path } = record;
+  if (launcher !== undefined) return resolveLauncher(p, launcher);
+  const current = executableIdentity(p, path);
+  if (!current.ok) return current;
+  return sameExecutable(record, current.value) ? ok(record) : err('UNTRUSTED_FILE');
+}
+
+/** Find the first entry of a program on the safe search path. Keep a symbolic link next to its checked target. */
+export function locateProgram(p: ProjectRef, name: string, searchPath: string | undefined): Result<InstallRecord> {
+  const found = findOnPath(safeSearchDirectories(p, searchPath), name);
   if (!found.ok) return found;
   const { path, link } = found.value;
   return link ? resolveLauncher(p, path) : executableIdentity(p, path);

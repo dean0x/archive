@@ -6,6 +6,7 @@ import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { INDEX_FILE, isHookFileName } from '../core/hook-files.js';
 import { INSTALL_RECORD_NAME } from '../core/install.js';
+import { RUNNER_RECORD_NAME } from '../core/runner-record.js';
 import { claimIsLive } from './claims.js';
 import { STORE_DIR, STORE_FILE } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
@@ -114,7 +115,7 @@ function removeFiles(p: ProjectRef, deps: PurgeFilesDeps): ShellResult<void> {
  * 2. The users of the store are stopped and kept out; the guarded devflow restore runs while its undo rows exist.
  * 3. The index file is removed first, then the database, the journal, the logs and the other files of the hook path,
  *    then the stage files, then the empty folder. A file that is unknown or refused stays, and the call fails.
- * 4. The install record is removed. A project with no store data passes the steps that have nothing to do.
+ * 4. Both runner records are removed. A project with no store data passes the steps that have nothing to do.
  */
 export function purgeCuration(p: ProjectRef, deps: PurgeFilesDeps): ShellResult<void> {
   const project = checkProject(p, deps);
@@ -131,6 +132,9 @@ export function purgeCuration(p: ProjectRef, deps: PurgeFilesDeps): ShellResult<
   if (!stages.ok) return stages;
   const folder = removeEmptyPrivateDirectory(storePath(p, STORE_DIR));
   if (!folder.ok) return folder;
-  const record = deps.archive.removeAnchorSibling(p, INSTALL_RECORD_NAME);
-  return record.ok || record.error.code === 'NO_ANCHOR' ? ok(undefined) : record;
+  for (const name of [INSTALL_RECORD_NAME, RUNNER_RECORD_NAME]) {
+    const record = deps.archive.removeAnchorSibling(p, name);
+    if (!record.ok && record.error.code !== 'NO_ANCHOR') return record;
+  }
+  return ok(undefined);
 }

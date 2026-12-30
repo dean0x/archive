@@ -1,13 +1,15 @@
 import { isManagedProject } from '@internal/archive';
 import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
-import { INSTALL_RECORD_NAME } from '../core/install.js';
-import { RUNNER_RECORD_NAME, parseRunnerRecord } from '../core/runner-record.js';
+import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../core/install.js';
+import type { InstallRecord } from '../core/install.js';
+import { RUNNER_RECORD_NAME, encodeRunnerRecord, parseRunnerRecord } from '../core/runner-record.js';
 import type { FixedRunnerRecord, RunnerAgent, RunnerRecord } from '../core/runner-record.js';
 import type { ArchivePort } from './ports.js';
 
-// The one place that says which runner a project has. The record of Claude Code and the second record are read
-// together, so that the worker, the commands and `init` can not differ.
+// The one place that says which runner a project has, and that changes it. The record of Claude Code and the second
+// record are read together, so that the worker, the commands and `init` can not differ. A caller changes them only
+// inside a writer transaction of the store, so that two changes can not cross.
 
 export type RunnerState =
   /** One runner is set. `record` is the second record, for a runner that is not Claude Code. */
@@ -40,4 +42,58 @@ export function readRunnerState(p: ProjectRef, archive: ReadArchive, managed = i
   if (claude.ok || claude.error.code !== 'NOT_FOUND') return ok({ kind: 'fixed', agent: 'claude-code' });
   const names = record?.names.filter(name => !managed || name === 'claude-code') ?? [];
   return ok(names.length === 0 ? NONE : { kind: 'open', names });
+}
+
+// ---- the change of the records ----
+
+export type WriteArchive = Pick<ArchivePort, 'readAnchorSibling' | 'removeAnchorSibling' | 'writeAnchorSibling'>;
+
+/** What the records hold after a change: one record with these bytes, and the other one absent when it is named. */
+export interface RecordChange {
+  /** The runner after the change. Absent: no runner is set. */
+  readonly agent?: RunnerAgent;
+  readonly name: string;
+  readonly bytes: Uint8Array;
+  readonly remove?: string;
+}
+
+/** The change to the open choice. */
+export const openChange = (names: readonly RunnerAgent[]): RecordChange =>
+  ({ name: RUNNER_RECORD_NAME, bytes: encodeRunnerRecord({ kind: 'open', names }) });
+
+/**
+ * The change to the fixed runner of `agent` with its program. The record of the new runner is written first and the
+ * other record goes after it. So a stop between the two leaves the old runner or the new one, and never a third.
+ */
+export function programChange(agent: RunnerAgent, program: InstallRecord, provider?: string): RecordChange {
+  if (agent === 'claude-code') {
+    return { agent, name: INSTALL_RECORD_NAME, bytes: encodeInstallRecord(program), remove: RUNNER_RECORD_NAME };
+  }
+  const record: FixedRunnerRecord = { kind: 'fixed', agent, ...program, ...(provider === undefined ? {} : { provider }) };
+  return { agent, name: RUNNER_RECORD_NAME, bytes: encodeRunnerRecord(record), remove: INSTALL_RECORD_NAME };
+}
+
+function holds(p: ProjectRef, archive: ReadArchive, name: string, bytes: Uint8Array): boolean {
+  const read = archive.readAnchorSibling(p, name);
+  return read.ok && Buffer.from(read.value).equals(Buffer.from(bytes));
+}
+
+/** A record that is refused is there too. */
+function there(p: ProjectRef, archive: ReadArchive, name: string): boolean {
+  const read = archive.readAnchorSibling(p, name);
+  return read.ok || read.error.code !== 'NOT_FOUND';
+}
+
+/** True when the records already are what the change gives. */
+export function isApplied(p: ProjectRef, archive: ReadArchive, { name, bytes, remove }: RecordChange): boolean {
+  return holds(p, archive, name, bytes) && (remove === undefined || !there(p, archive, remove));
+}
+
+/** Write only what differs, in the order of the change. The caller holds a writer transaction of the store. */
+export function applyChange(p: ProjectRef, archive: WriteArchive, { name, bytes, remove }: RecordChange): Result<void> {
+  if (!holds(p, archive, name, bytes)) {
+    const written = archive.writeAnchorSibling(p, name, bytes);
+    if (!written.ok) return written;
+  }
+  return remove === undefined || !there(p, archive, remove) ? ok(undefined) : archive.removeAnchorSibling(p, remove);
 }

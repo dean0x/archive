@@ -1,13 +1,17 @@
-import { err, ok } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import type { ShellResult } from '../core/errors.js';
-import { INSTALL_RECORD_NAME, encodeInstallRecord, parseInstallRecord, sameExecutable } from '../core/install.js';
+import { INSTALL_RECORD_NAME, parseInstallRecord } from '../core/install.js';
 import type { InstallRecord } from '../core/install.js';
+import { parseCuratorModel } from '../core/model.js';
+import type { RunnerAgent } from '../core/runner-record.js';
+import { RUNNERS, runnerOf } from '../core/runners.js';
+import type { Runner } from '../core/runners.js';
 import { closeStore, createStore, withTx } from './db.js';
 import type { Store, StoreDeadline, WriteTx } from './db.js';
 import { disableDevflow, restoreDevflow } from './devflow-switch.js';
 import type { SwitchEnv } from './devflow-switch.js';
-import { executableIdentity, locateClaude, resolveLauncher } from './executable.js';
+import { checkRecorded, locateProgram } from './executable.js';
 import { GIT_TIMEOUT_MS } from './git.js';
 import { refreshIndexFile, removeIndexFile } from './index-file.js';
 import { readLegacyLedger } from './legacy-ledger.js';
@@ -15,6 +19,8 @@ import { needsIndexRefresh } from './loader.js';
 import type { ArchivePort } from './ports.js';
 import { withStore } from './purge.js';
 import { callDeadline } from './purge-tx.js';
+import { applyChange, isApplied, openChange, programChange, readRunnerState } from './runner-choice.js';
+import type { RecordChange } from './runner-choice.js';
 import { guardedWrite, readIdentity, writeOp } from './store.js';
 import type { StoreIdentity } from './store.js';
 
@@ -22,11 +28,21 @@ import type { StoreIdentity } from './store.js';
 export type EnvMap = Readonly<Record<string, string | undefined>>;
 
 export interface InstallDeps extends SwitchEnv {
-  readonly archive: Pick<ArchivePort, 'guardPath' | 'readAnchorSibling' | 'scanSecrets' | 'writeAnchorSibling'>;
-  /** Only the search path is read from it. */
+  readonly archive: Pick<ArchivePort,
+    'guardPath' | 'readAnchorSibling' | 'removeAnchorSibling' | 'scanSecrets' | 'writeAnchorSibling'>;
+  /** The search path and the consent file variable are read from it. */
   readonly env: () => EnvMap;
   /** The working folder of `init`. The devflow switch runs for the checkout that holds it. */
   readonly cwd: () => string;
+  /** The table of the programs. The default is `RUNNERS`. */
+  readonly runners?: readonly Runner[] | undefined;
+}
+
+/** A runner that a user names. Only this changes a runner that is set. */
+export interface RunnerChoice {
+  readonly agent: string;
+  /** The provider of the model, which Pi needs. */
+  readonly provider?: string | undefined;
 }
 
 export interface RecordDeps {
@@ -88,56 +104,121 @@ function applyStore(p: ProjectRef, step: StoreStep, deps: InstallDeps): ShellRes
   }
 }
 
+/** A provider belongs to Pi only, and Pi has no use without one. */
+function providerFits(agent: RunnerAgent, provider: string | undefined): boolean {
+  return agent === 'pi' ? parseCuratorModel(provider).ok : provider === undefined;
+}
+
+function planChoice(p: ProjectRef, deps: InstallDeps, choice: RunnerChoice, managed: boolean): ShellResult<RecordChange> {
+  const row = runnerOf(choice.agent, deps.runners);
+  if (row === undefined || !providerFits(row.agent, choice.provider) || (managed && row.agent !== 'claude-code')) {
+    return err('BAD_INPUT');
+  }
+  const found = locateProgram(p, row.program, deps.env().PATH);
+  return found.ok ? ok(programChange(row.agent, found.value, choice.provider)) : found;
+}
+
+/** A fixed runner stays. Its program is found again, and a program that is gone keeps its record. */
+function planFixed(p: ProjectRef, deps: InstallDeps, agent: RunnerAgent, provider: string | undefined): ShellResult<RecordChange | undefined> {
+  const row = runnerOf(agent, deps.runners);
+  if (row === undefined) return ok(undefined);
+  const found = locateProgram(p, row.program, deps.env().PATH);
+  if (!found.ok) return found.error.code === 'NOT_FOUND' ? ok(undefined) : found;
+  return ok(programChange(agent, found.value, provider));
+}
+
+/**
+ * With no runner: the first program that can be chosen by itself and is there, in table order. When none is there, the
+ * names of these programs, from which the worker chooses later.
+ */
+function planFirst(p: ProjectRef, deps: InstallDeps, managed: boolean): ShellResult<RecordChange | undefined> {
+  const choosable = (deps.runners ?? RUNNERS).filter(row => row.choiceCheck !== null && (!managed || row.agent === 'claude-code'));
+  for (const { agent, program } of choosable) {
+    const found = locateProgram(p, program, deps.env().PATH);
+    if (found.ok) return ok(programChange(agent, found.value));
+    if (found.error.code !== 'NOT_FOUND') return found;
+  }
+  return ok(choosable.length === 0 ? undefined : openChange(choosable.map(row => row.agent)));
+}
+
+/** What the records must hold after the install, or `undefined`: they stay as they are. It writes nothing. */
+function planRecords(p: ProjectRef, deps: InstallDeps, choice: RunnerChoice | undefined): ShellResult<RecordChange | undefined> {
+  // A managed `init` has the consent file variable, as the command checks it. The mode of the project reference is not
+  // asked: `init --stand-alone` runs while the project is still managed.
+  const managed = deps.env()[NAMES.consentFileEnv] !== undefined;
+  if (choice !== undefined) return planChoice(p, deps, choice, managed);
+  const state = readRunnerState(p, deps.archive, managed);
+  if (!state.ok) return state;
+  return state.value.kind === 'fixed'
+    ? planFixed(p, deps, state.value.agent, state.value.record?.provider)
+    : planFirst(p, deps, managed);
+}
+
+/**
+ * Make the planned change of the records. They change only inside a writer transaction of the store, and the plan is
+ * made again inside it, so that a worker can not cross it. With no change the store gets no write.
+ */
+function changeRecords(
+  p: ProjectRef, deps: InstallDeps, choice: RunnerChoice | undefined, planned: RecordChange | undefined,
+): ShellResult<InstallOutcome['record']> {
+  if (planned === undefined || isApplied(p, deps.archive, planned)) return ok('unchanged');
+  return withStore(p, deps, (store, deadline) => {
+    const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
+    if (!state.ok) return state;
+    const guard = { generation: state.value.generation };
+    return guardedWrite<InstallOutcome['record']>(store, { deadline, guard, revision: 'keep' }, () => {
+      const again = planRecords(p, deps, choice);
+      if (!again.ok) return again;
+      if (again.value === undefined || isApplied(p, deps.archive, again.value)) return ok('unchanged');
+      const changed = applyChange(p, deps.archive, again.value);
+      return changed.ok ? ok('written') : changed;
+    });
+  });
+}
+
 /**
  * Install curation for a project. Every check runs before the first change: the git anchor (a non-git folder
- * refuses with `NO_ANCHOR` and gets no store), the `claude` file on the search path, and the state of the store.
- * A foreign, unknown or unsafe store, including an empty database file that this module cannot prove it made,
+ * refuses with `NO_ANCHOR` and gets no store), the program of the runner on the search path, and the state of the
+ * store. A foreign, unknown or unsafe store, including an empty database file that this module cannot prove it made,
  * refuses and stays as it is. Then the store is created, or reactivated with a higher generation, or kept; an enabled
- * store of this project is not touched. The record of the executable is written last and only when its bytes
- * differ, so a later call finishes an install that stopped before the record. No credential file is read.
+ * store of this project is not touched. The record of the runner is written after the store and only when its bytes
+ * differ, so a later call finishes an install that stopped before the record. No credential file is read and no
+ * program starts.
+ *
+ * With no `choice`, a runner that is set stays. With none set, the first program that is there becomes the runner,
+ * and with no program there the install still succeeds, so that notes can wait. A program that is there but fails its
+ * checks refuses the install.
+ *
  * When the install is complete, check the old ledger before the devflow switch. A ledger error leaves the config
  * as it was. Doctor reports the error. A switch that refuses or fails does not fail the install.
  */
-export function install(p: ProjectRef, deps: InstallDeps): ShellResult<InstallOutcome> {
-  const existing = readRecord(p, deps);
-  if (!existing.ok) return existing;
-  const executable = locateClaude(p, deps.env().PATH);
-  if (!executable.ok) return executable;
+export function install(p: ProjectRef, deps: InstallDeps, choice?: RunnerChoice): ShellResult<InstallOutcome> {
+  const readable = readRecord(p, deps);
+  if (!readable.ok) return readable;
+  const planned = planRecords(p, deps, choice);
+  if (!planned.ok) return planned;
   const step = planStore(p, deps);
   if (!step.ok) return step;
   const store = applyStore(p, step.value, deps);
   if (!store.ok) return store;
-  const bytes = encodeInstallRecord(executable.value);
-  const matching = existing.value !== undefined && Buffer.from(existing.value).equals(Buffer.from(bytes));
-  if (!matching) {
-    const written = deps.archive.writeAnchorSibling(p, INSTALL_RECORD_NAME, bytes);
-    if (!written.ok) return written;
-  }
+  const record = changeRecords(p, deps, choice, planned.value);
+  if (!record.ok) return record;
   if (needsIndexRefresh(p, deps.archive)) {
     const refreshed = withStore(p, deps, (opened, deadline) => refreshIndexFile(opened, deps, deadline));
     if (!refreshed.ok) return refreshed;
   }
   const cwd = deps.cwd();
   if (readLegacyLedger(p, cwd, { git: deps.git, timeoutMs: GIT_TIMEOUT_MS }).ok) disableDevflow(p, cwd, deps);
-  return ok({ store: store.value, record: matching ? 'unchanged' : 'written' });
+  return ok({ store: store.value, record: record.value });
 }
 
-/**
- * Check the install record before every version probe or launch. If it names a launcher, check its current target.
- * Otherwise, the executable must match the stored path, device and inode. A file system can reuse a deleted inode.
- * The type, owner and mode checks still apply in both cases.
- */
+/** Check the install record of Claude Code and its program before every version probe or launch. */
 export function validateExecutable(p: ProjectRef, deps: RecordDeps): Result<InstallRecord> {
   const bytes = readRecord(p, deps);
   if (!bytes.ok) return bytes;
   if (bytes.value === undefined) return err('NOT_FOUND');
   const recorded = parseInstallRecord(bytes.value);
-  if (!recorded.ok) return recorded;
-  const { launcher, path } = recorded.value;
-  if (launcher !== undefined) return resolveLauncher(p, launcher);
-  const current = executableIdentity(p, path);
-  if (!current.ok) return current;
-  return sameExecutable(recorded.value, current.value) ? recorded : err('UNTRUSTED_FILE');
+  return recorded.ok ? checkRecorded(p, recorded.value) : recorded;
 }
 
 /**

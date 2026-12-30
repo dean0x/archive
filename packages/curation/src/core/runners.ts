@@ -24,10 +24,16 @@ export interface RunnerCall {
   readonly schemaFile: string;
 }
 
+/** A status command of a program. Exit 0 is signed in. Another exit is signed out only when `signedOut` says so. */
+export interface StatusCommand {
+  readonly args: readonly string[];
+  readonly signedOut: (exitCode: number, stdout: string, stderr: string) => boolean;
+}
+
 /** How a signed-out program shows: in its answer, or by a status command that runs before the model call. */
 export type SignInCheck =
   | { readonly by: 'answer' }
-  | { readonly by: 'status'; readonly args: readonly string[]; readonly signedOut: (exitCode: number, words: string) => boolean };
+  | (StatusCommand & { readonly by: 'status' });
 
 /** How the output of the program is read. */
 export interface OutputReader {
@@ -43,6 +49,8 @@ export interface RunnerDraft {
   readonly agent: RunnerAgent;
   /** The command that starts the program. */
   readonly program: string;
+  /** The name of the program for a user. */
+  readonly title: string;
   readonly company: string;
   readonly minVersion: string;
   /** The version number in the output of `--version`. */
@@ -61,6 +69,11 @@ export interface RunnerDraft {
     readonly switches: Readonly<Record<string, string>>;
   };
   readonly signIn: SignInCheck;
+  /**
+   * The status command that a choice of this program by the worker asks first. `null`: the program is never chosen by
+   * itself, only by its name.
+   */
+  readonly choiceCheck: StatusCommand | null;
   readonly output: OutputReader;
 }
 
@@ -104,10 +117,25 @@ const CLAUDE_ARGV: Readonly<Record<AnswerForm, readonly string[]>> = Object.free
   structured: Object.freeze([...argvOf('3'), '--json-schema', JSON.stringify(REPLY_SCHEMA)]),
 });
 
+/**
+ * `claude auth status` prints JSON. Only exit 1 with `"loggedIn": false` says that no one is signed in. The output can
+ * name an account, so it is never kept.
+ */
+function claudeSignedOut(exitCode: number, stdout: string): boolean {
+  if (exitCode !== 1) return false;
+  try {
+    const status: unknown = JSON.parse(stdout);
+    return typeof status === 'object' && status !== null && 'loggedIn' in status && status.loggedIn === false;
+  } catch {
+    return false;
+  }
+}
+
 /** The row that the model call runs when its caller names none. */
 export const CLAUDE_CODE: Runner = Object.freeze({
   agent: 'claude-code',
   program: 'claude',
+  title: 'Claude Code',
   company: 'Anthropic',
   minVersion: MIN_CLAUDE_VERSION,
   versionOf: parseVersion,
@@ -121,6 +149,8 @@ export const CLAUDE_CODE: Runner = Object.freeze({
     switches: Object.freeze({ CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }),
   }),
   signIn: Object.freeze({ by: 'answer' }),
+  // A model call shows a sign-out in its answer. Only a choice asks first.
+  choiceCheck: Object.freeze({ args: Object.freeze(['auth', 'status']), signedOut: claudeSignedOut }),
   output: Object.freeze({ isToolLine: () => false, read: readEnvelope }),
   // The last day of the measured calls that the daily estimate comes from.
   liveTested: '2026-12-28',
@@ -158,9 +188,15 @@ function codexVersion(output: string): string | undefined {
   return name === 'codex-cli' && version !== undefined && rest.length === 0 ? parseVersion(version) : undefined;
 }
 
+const CODEX_STATUS: StatusCommand = Object.freeze({
+  args: Object.freeze(['login', 'status']),
+  signedOut: (exitCode: number, stdout: string, stderr: string) => exitCode === 1 && `${stdout}\n${stderr}`.includes('Not logged in'),
+});
+
 export const CODEX_DRAFT: RunnerDraft = Object.freeze({
   agent: 'codex',
   program: 'codex',
+  title: 'Codex',
   company: 'OpenAI',
   minVersion: '0.180.0',
   versionOf: codexVersion,
@@ -172,11 +208,8 @@ export const CODEX_DRAFT: RunnerDraft = Object.freeze({
   answerSchema: JSON.stringify(STRICT_REPLY_SCHEMA),
   defaultModel: 'gpt-6-luna',
   env: Object.freeze({ configDirVariable: 'CODEX_HOME', switches: Object.freeze({}) }),
-  signIn: Object.freeze({
-    by: 'status',
-    args: Object.freeze(['login', 'status']),
-    signedOut: (exitCode: number, words: string) => exitCode === 1 && words.includes('Not logged in'),
-  }),
+  signIn: Object.freeze({ by: 'status', ...CODEX_STATUS }),
+  choiceCheck: CODEX_STATUS,
   output: Object.freeze({ isToolLine: isCodexToolLine, read: readCodexOutput }),
 });
 
@@ -204,6 +237,7 @@ function piArgs({ provider, model }: RunnerCall): ShellResult<readonly string[]>
 export const PI_DRAFT: RunnerDraft = Object.freeze({
   agent: 'pi',
   program: 'pi',
+  title: 'Pi',
   company: 'Earendil Works',
   // The newest release in the changelog of Pi on 2026-12-30. No live test ran with it.
   minVersion: '1.12.0',
@@ -217,13 +251,15 @@ export const PI_DRAFT: RunnerDraft = Object.freeze({
     switches: Object.freeze({ PI_OFFLINE: '1', PI_SKIP_VERSION_CHECK: '1' }),
   }),
   signIn: Object.freeze({ by: 'answer' }),
+  // The provider of Pi can be any company, so only a user chooses it.
+  choiceCheck: null,
   output: Object.freeze({ isToolLine: isPiToolLine, read: readPiOutput }),
 });
 
-/** The programs that curation starts. */
+/** The programs that curation starts, in the order of a choice. */
 export const RUNNERS: readonly Runner[] = Object.freeze([CLAUDE_CODE]);
 
-/** The row of an agent, or `undefined` for an agent with no row. */
-export function runnerOf(agent: string): Runner | undefined {
-  return RUNNERS.find(row => row.agent === agent);
+/** The row of an agent in `table`, or `undefined` for an agent with no row. */
+export function runnerOf(agent: string, table: readonly Runner[] = RUNNERS): Runner | undefined {
+  return table.find(row => row.agent === agent);
 }

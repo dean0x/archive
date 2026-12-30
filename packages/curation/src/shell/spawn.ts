@@ -133,7 +133,7 @@ function askSignIn(runner: Runner, path: string, env: Readonly<Record<string, st
   });
   if (done.error !== undefined || done.status === null) return err('IO_ERROR');
   if (done.status === 0) return ok(undefined);
-  return check.signedOut(done.status, `${done.stdout}\n${done.stderr}`) ? curationErr('CURATION_SIGNED_OUT') : err('IO_ERROR');
+  return check.signedOut(done.status, done.stdout, done.stderr) ? curationErr('CURATION_SIGNED_OUT') : err('IO_ERROR');
 }
 
 /** The sign-in check alone, for the trusted executable of the project, with the environment of a model call. */
