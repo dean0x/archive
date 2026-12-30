@@ -6,8 +6,6 @@ import { guardPath, storePath } from '../guards.js';
 import { pathsForHeader } from './paths.js';
 import type { SessionPaths } from './paths.js';
 
-export { within } from '@internal/contract';
-
 /**
  * How the side file of a session of another agent is read, and what its facts mean. This module loads no redaction
  * rules, so the recall engine can use it. `agent-file.ts` writes the file.

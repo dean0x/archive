@@ -1,4 +1,4 @@
-import { err, ok, parseSessionId } from '@internal/contract';
+import { err, ok, parseSessionId, within } from '@internal/contract';
 import type {
   ArchiveEvent, ProjectRef, Result, SessionHeader, SessionId, SideFile, Tombstone,
 } from '@internal/contract';
@@ -10,7 +10,7 @@ import { scanAllHeaders } from '../store/headers.js';
 import { readHeld } from '../store/held.js';
 import { scanEventsFile } from '../store/jsonl.js';
 import { pathsForHeader } from '../store/paths.js';
-import { fullSideLists, isMessage, isOtherAgent, sideOf, within } from '../store/side-file.js';
+import { fullSideLists, isMessage, isOtherAgent, sideOf } from '../store/side-file.js';
 import { readState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
 import { promptDigest } from './identity.js';
