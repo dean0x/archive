@@ -5,8 +5,9 @@ import type {
   ArchiveEvent, EventKind, ProjectRef, ReadEventsOptions, Result, SessionHeader, SessionId, Tombstone,
 } from '@internal/contract';
 import { recheckProject } from './project.js';
-import { findHeader, scanHeaders } from './store/headers.js';
+import { findHeader } from './store/headers.js';
 import { scanEvents } from './store/jsonl.js';
+import { stableSessions } from './store/snapshot.js';
 import { readPublished } from './store/state.js';
 import { readTombstones } from './store/tombstones.js';
 
@@ -16,40 +17,9 @@ type EventsInput = { afterSeq?: number; limit?: number; kinds?: EventKind[] };
 type EventPage = { events: ArchiveEvent[]; lastSeq: number };
 type Deletion = Omit<Tombstone, 'n'>;
 
-const MAX_STABLE_SCANS = 5;
-
 export function currentCursor(p: ProjectRef): Result<number> {
   const project = recheckProject(p);
   return project.ok ? readPublished(p) : project;
-}
-
-type SessionSnapshot = { sessions: SessionHeader[]; published: number };
-
-function readSnapshot(p: ProjectRef, afterScan: () => void): Result<SessionSnapshot> {
-  const p1 = readPublished(p);
-  if (!p1.ok) return p1;
-  const headers = scanHeaders(p);
-  if (!headers.ok) return headers;
-  afterScan();
-  const p2 = readPublished(p);
-  if (!p2.ok) return p2;
-  if (p1.value !== p2.value) return err('CONCURRENT_CHANGE');
-
-  const tombstones = readTombstones(p);
-  if (!tombstones.ok) return tombstones;
-  const deleted = new Set(tombstones.value.map(tombstone => tombstone.session_id));
-  const sessions = headers.value.filter(header => header.capture_seq <= p1.value && !deleted.has(header.session_id));
-  return ok({ sessions, published: p1.value });
-}
-
-function stableSessions(p: ProjectRef, afterScan: () => void): Result<SessionSnapshot> {
-  for (let scan = 0; scan < MAX_STABLE_SCANS; scan += 1) {
-    const project = recheckProject(p);
-    if (!project.ok) return project;
-    const snapshot = readSnapshot(p, afterScan);
-    if (snapshot.ok || snapshot.error.code !== 'CONCURRENT_CHANGE') return snapshot;
-  }
-  return err('LOCK_BUSY');
 }
 
 /** Use the seam only in tests. It does not cross the package entry point. */

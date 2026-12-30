@@ -18,7 +18,7 @@ const PUBLIC_API = [
   'hasConsentMark', 'hookEntries', 'install', 'isManagedProject', 'letInSession', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
   'matchSessions', 'openAgentStart', 'ownedHooks', 'planForget','preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
-  'resolveHookProject', 'resolveInstallCommand', 'resolveProject', 'runAgentMcpServer', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'settingsFile', 'showRecall',
+  'resolveHookProject', 'resolveInstallCommand', 'resolveProject', 'runAgentMcpServer', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'sessionOrigins', 'settingsFile', 'showRecall',
   'standaloneWorkerProject', 'storePath', 'uninstall', 'writeAnchorSibling', 'writeConsentMark',
 ];
 
@@ -98,6 +98,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
     runAgentMcpServer: [[p, proxy], 'BAD_INPUT'],
     runMcpServer: [[p, proxy], 'BAD_INPUT'],
     searchRecall: [[p, proxy], 'BAD_INPUT'],
+    sessionOrigins: [[p, proxy], 'BAD_INPUT'],
     showRecall: [[p, proxy], 'BAD_INPUT'],
     standaloneWorkerProject: [[proxy], 'NOT_ACTIVE'],
     uninstall: [[proxy], 'NOT_ACTIVE'],
