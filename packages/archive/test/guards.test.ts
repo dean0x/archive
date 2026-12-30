@@ -25,9 +25,9 @@ it('refuses wrong modes, links, foreign owners and traversal', () => {
   expect(guardPath(p, `${NAMES.dataDir}/../other`, 'write')).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
 });
 
-it('knows the count file of the store as a file: a folder with its name is not trusted', () => {
+it.each([NAMES.hookMisses, NAMES.skippedStarts])('knows %s of the store as a file: a folder with its name is not trusted', name => {
   const root = initializedRoot();
-  const path = archivePath(NAMES.hookMisses);
+  const path = archivePath(name);
   mkdirSync(join(root, path), { mode: 0o700 });
   expect(guardPath({ root }, path, 'read')).toEqual(err('UNTRUSTED_FILE'));
 });

@@ -2,7 +2,7 @@ import { HOOK_EVENTS, INSTALL_HOOKS_MAX, NAMES, err, ok, parseInstall, parseJson
 import type { InstallHook, InstallState, ProjectRef, Result } from '@internal/contract';
 import { atomicWrite, readPrivate, removePrivate } from '../fsx.js';
 import { archivePath, guardPath, storePath } from '../guards.js';
-import { removeHookMisses } from '../hook-misses.js';
+import { removeHookMisses, removeSkippedStarts } from '../hook-misses.js';
 import { recheckProject } from '../project.js';
 import { HOOK_TIMEOUT_SECONDS, hookParts, hookSpecs, isNearMatch } from './hook-command.js';
 import type { HookCommandParts, HookCommandSource, HookSpec } from './hook-command.js';
@@ -165,8 +165,9 @@ export function uninstall(p: ProjectRef): Result<void> {
   if (!active.ok) return active;
   const guard = writeGuard(p);
   if (!guard.ok) return guard;
-  // The count of the hook events holds no session data. A file that fails its checks stays, and the uninstall goes on.
+  // The counts of a hook hold no session data. A file that fails its checks stays, and the uninstall goes on.
   removeHookMisses(p);
+  removeSkippedStarts(p);
   const record = readRecord(p);
   if (!record.ok) return record;
   if (record.value === undefined) return ok(undefined);

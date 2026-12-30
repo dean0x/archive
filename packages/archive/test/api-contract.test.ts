@@ -13,10 +13,10 @@ import { scanSecrets as scanSpans } from '../src/redact/scan.js';
 import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 
 const PUBLIC_API = [
-  'addSession', 'agentSessionCounts', 'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'checkSessionPath', 'copyGroups', 'countHookMiss', 'currentCursor', 'doctor',
+  'addSession', 'agentSessionCounts', 'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'checkSessionPath', 'copyGroups', 'countHookMiss', 'countSkippedStart', 'currentCursor', 'doctor',
   'forgetSessions', 'guardPath', 'handlers',
   'hasConsentMark', 'hookEntries', 'install', 'isManagedProject', 'letInSession', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
-  'matchSessions', 'openAgentStart', 'ownedHooks', 'planForget','preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
+  'matchSessions', 'openAgentStart', 'ownedHooks', 'planForget','preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling', 'removeSkippedStarts',
   'rerunRedaction', 'resolveCitation',
   'resolveHookProject', 'resolveInstallCommand', 'resolveProject', 'runAgentMcpServer', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'sessionOrigins', 'settingsFile', 'showRecall',
   'standaloneWorkerProject', 'storePath', 'uninstall', 'writeAnchorSibling', 'writeConsentMark',
@@ -70,6 +70,8 @@ it('returns fixed errors for hostile input at every callable public entry point'
     checkSessionPath: [[proxy], 'BAD_INPUT'],
     copyGroups: [[p, proxy], 'BAD_INPUT'],
     countHookMiss: [[proxy], 'NOT_ACTIVE'],
+    countSkippedStart: [[proxy], 'NOT_ACTIVE'],
+    removeSkippedStarts: [[proxy], 'NOT_ACTIVE'],
     currentCursor: [[proxy], 'NOT_ACTIVE'],
     doctor: [[proxy], 'NOT_ACTIVE'],
     forgetSessions: [[p, proxy], 'BAD_INPUT'],

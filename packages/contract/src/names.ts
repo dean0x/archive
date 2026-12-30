@@ -79,6 +79,7 @@ export const NAMES = Object.freeze({
   wakeFlag: 'wake',
   // The count of the hook events that had no session path.
   hookMisses: 'hook-misses.json',
+  skippedStarts: 'skipped-starts.json',
   // The machine folder is not `.archive`, because a folder with that name is the sign of a project.
   machineDir: '.archive-machine',
   machineFile: 'machine.json',

@@ -68,7 +68,7 @@ export const MAX_PURGE_POLLS = Math.ceil(WATCHDOG_MS / PURGE_POLL_MS) + 1;
 export type WorkerArchive = Pick<ArchivePort,
   | 'appendFeedback' | 'checkActiveProject' | 'checkClaudeDir' | 'copyGroups' | 'guardPath' | 'listDeletions'
   | 'listRecentSessions' | 'listSessions' | 'readAnchorSibling' | 'readEvents' | 'removeAnchorSibling'
-  | 'resolveCitation' | 'scanSecrets' | 'sessionOrigins' | 'writeAnchorSibling'>;
+  | 'removeSkippedStarts' | 'resolveCitation' | 'scanSecrets' | 'sessionOrigins' | 'writeAnchorSibling'>;
 
 export interface WorkerDeps {
   readonly archive: WorkerArchive;
@@ -885,6 +885,8 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
   const worker = consent === undefined ? standaloneWorkerProject(active.value) : active;
   if (!worker.ok) return ok(idle('no-consent'));
   const p = worker.value;
+  // A worker that runs ends the count of the starts that hooks dropped. A count that fails its checks stays.
+  deps.archive.removeSkippedStarts(p);
   const isCurrent = consent?.isCurrent ?? (() => recheckProject(p).ok);
   const deadline = (): StoreDeadline => deadlineIn(deps.busyMs ?? DEFAULT_BUSY_MS, deps.clock);
   const opened = openStore(p, { deadline: deadline(), archive: deps.archive, stages: deps.stages });

@@ -34,7 +34,7 @@ const SERVED: ReadonlySet<HookEvent> = new Set<HookEvent>(['SessionStart', 'Stop
 const NEEDS_CURSOR: ReadonlySet<HookEvent> = new Set<HookEvent>(['Stop', 'PostCompact']);
 
 /** The archive calls of the hook path. The caller binds them to functions that load no SQLite. */
-export type HookArchive = Pick<ArchivePort, 'currentCursor' | 'guardPath' | 'readAnchorSibling'>;
+export type HookArchive = Pick<ArchivePort, 'countSkippedStart' | 'currentCursor' | 'guardPath' | 'readAnchorSibling'>;
 
 export type HookEnv = Readonly<Record<string, string | undefined>>;
 
@@ -120,6 +120,19 @@ function load(event: HookEvent, payload: HookPayload, trusted: Trusted, entry: s
 }
 
 /**
+ * Count a start of the worker that the deadline dropped, for `doctor`. It runs only after the time is over. No fault of
+ * the count reaches the hook: it gives the same answer as with a good count.
+ */
+function countSkipped({ p, archive }: Trusted): Result<void> {
+  try {
+    archive.countSkippedStart(p);
+  } catch {
+    // A count is not worth a failed hook.
+  }
+  return ok(undefined);
+}
+
+/**
  * Start the worker when the event and the hint allow it. The hint file limits starts to one per window. A forget
  * marker shortens that window to `MARKER_WINDOW_MS`, so a pending forget starts the worker soon. The window stays a
  * fixed floor under the start rate, also when the forget cannot finish and the marker stays. The claim lets one of
@@ -136,14 +149,15 @@ function trigger(event: HookEvent, trusted: Trusted, deps: HookDeps, env: HookEn
   const nowMs = (deps.now ?? Date.now)();
   const windowMs = pendingPurge ? MARKER_WINDOW_MS : HINT_WINDOW_MS;
   if (hint !== undefined && within(nowMs, hint.startedMs, windowMs)) return ok(undefined);
-  if (remaining() <= 0) return ok(undefined);
+  if (remaining() <= 0) return countSkipped(trusted);
   const cursor = archive.currentCursor(p);
   if (!cursor.ok && NEEDS_CURSOR.has(event)) return cursor;
   const published = cursor.ok ? cursor.value : (hint?.cursor ?? 0);
   // The spawn window of the worker is not the rule of a hook: the hint window above is, so the stamp is zero here.
   const decided = decideTrigger({ event, published, triggerCursor: hint?.cursor ?? 0, spawnStampMs: 0, nowMs, pendingPurge });
   if (!decided.ok) return toContractResult(decided);
-  if (decided.value !== 'start' || remaining() <= 0) return ok(undefined);
+  if (decided.value !== 'start') return ok(undefined);
+  if (remaining() <= 0) return countSkipped(trusted);
   const cwd = outsideFolder(p.root, deps.outside);
   if (cwd === undefined) return err('IO_ERROR');
   const claimed = claimStart(p, seen.value, { startedMs: nowMs, cursor: published }, {
@@ -212,7 +226,9 @@ function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs:
   const { trusted, remaining } = entered.value;
   // The load is a small bounded read, so a slow step before it never costs a session its notes.
   const loaded = load(event, payload, trusted, deps.entry);
-  const started = !readOnly && remaining() > 0 ? trigger(event, trusted, deps, env, remaining) : ok(undefined);
+  const start = (): Result<void> =>
+    (remaining() > 0 ? trigger(event, trusted, deps, env, remaining) : countSkipped(trusted));
+  const started = readOnly ? ok(undefined) : start();
   if (!loaded.ok) return loaded;
   if (loaded.value !== undefined) return ok({ additionalContext: loaded.value });
   return started.ok ? nothing() : started;

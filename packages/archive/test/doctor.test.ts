@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
@@ -16,7 +16,7 @@ import { archivePath } from '../src/guards.js';
 import { doctor } from '../src/install/doctor.js';
 import type { DoctorOptions } from '../src/install/doctor.js';
 import { hookCommand, hookSpecs } from '../src/install/hook-command.js';
-import { installHooks } from '../src/install/install.js';
+import { installHooks, uninstall } from '../src/install/install.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { fileURLToPath } from 'node:url';
 import { registerMcp } from '../src/install/mcp-register.js';
@@ -470,6 +470,44 @@ describe('the hook events with no session path', () => {
 
     expect(report().hookNote).toBe(UNREAD);
     expect(report().untrusted).toEqual([`${NAMES.archiveDir}/${NAMES.hookMisses}`]);
+  });
+});
+
+describe('the starts of the lesson worker that a hook skipped', () => {
+  const TIME = '2026-12-30T10:00:00.000Z';
+  const path = (): string => join(p.root, archivePath(NAMES.skippedStarts));
+  const seed = (count: number): void => writeFileSync(path(), `{"v":1,"count":${count},"last":"${TIME}"}\n`, { mode: 0o600 });
+
+  it.each([1, 2])('gives no note for %d', count => {
+    seed(count);
+
+    expect(report().skippedStartsNote).toBeUndefined();
+  });
+
+  it.each([3, 5])('names %d in one line, and writes nothing', count => {
+    seed(count);
+    const before = snapshot(join(p.root, NAMES.dataDir));
+
+    expect(report().skippedStartsNote).toBe(`The last ${count} starts of the lesson worker were skipped, because the hook ` +
+      `had no time left. The last one was at ${TIME}.`);
+    expect(snapshot(join(p.root, NAMES.dataDir))).toEqual(before);
+  });
+
+  it('gives no note for a count that can not be read, and names the link', () => {
+    const target = join(p.root, 'elsewhere.json');
+    writeFileSync(target, `{"v":1,"count":7,"last":"${TIME}"}\n`, { mode: 0o600 });
+    symlinkSync(target, path());
+
+    expect(report().skippedStartsNote).toBeUndefined();
+    expect(report().untrusted).toEqual([`${NAMES.archiveDir}/${NAMES.skippedStarts}`]);
+  });
+
+  it('goes with the uninstall of the project', () => {
+    seed(4);
+
+    unwrap(uninstall(p));
+
+    expect(existsSync(path())).toBe(false);
   });
 });
 

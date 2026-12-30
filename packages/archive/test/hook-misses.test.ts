@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { archivePath } from '../src/guards.js';
 import {
-  MAX_HOOK_MISSES, MAX_HOOK_MISS_BYTES, countHookMiss, readHookMisses, removeHookMisses,
+  MAX_HOOK_MISSES, MAX_HOOK_MISS_BYTES, countHookMiss, countSkippedStart, readHookMisses, readSkippedStarts,
+  removeHookMisses, removeSkippedStarts,
 } from '../src/hook-misses.js';
 import { checkActiveProject } from '../src/project.js';
 
@@ -22,6 +23,18 @@ const seed = (bytes: string, mode = 0o600) => {
   writeFileSync(file(), bytes);
   chmodSync(file(), mode);
 };
+
+it('keeps the starts that a hook skipped in a second file of the same form, apart from the events', () => {
+  expect(countSkippedStart(p)).toEqual(ok(undefined));
+  expect(countSkippedStart(p)).toEqual(ok(undefined));
+
+  const found = unwrap(readSkippedStarts(p));
+  expect([found?.count, readHookMisses(p)]).toEqual([2, ok(undefined)]);
+  expect(readFileSync(join(p.root, archivePath(NAMES.skippedStarts)), 'utf8')).toBe(text(2, found?.last));
+
+  expect(removeSkippedStarts(p)).toEqual(ok(undefined));
+  expect(readSkippedStarts(p)).toEqual(ok(undefined));
+});
 
 it('has no count before the first event', () => {
   expect(readHookMisses(p)).toEqual(ok(undefined));

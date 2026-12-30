@@ -13,8 +13,11 @@ it('binds only the required public archive functions', async () => {
   expect(scanSecrets('x'.repeat(65_537))).toEqual(err('INPUT_TOO_LARGE'));
   expect(Object.keys(ports.archive).sort()).toEqual([...Object.keys(bound), 'scanSecrets'].sort());
   expect(bound).toEqual({
+    agentSessionCounts: publicArchive.agentSessionCounts,
     checkActiveProject: publicArchive.checkActiveProject,
     checkClaudeDir: publicArchive.checkClaudeDir,
+    countSkippedStart: publicArchive.countSkippedStart,
+    removeSkippedStarts: publicArchive.removeSkippedStarts,
     guardPath: publicArchive.guardPath,
     currentCursor: publicArchive.currentCursor,
     listSessions: publicArchive.listSessions,

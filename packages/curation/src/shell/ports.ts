@@ -2,9 +2,9 @@ import { err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import type { ShellResult } from '../core/errors.js';
 import {
-  agentSessionCounts, appendFeedback, checkActiveProject, checkClaudeDir, copyGroups, currentCursor, guardPath, listDeletions,
-  listRecentSessions, listSessions, loadSecretScan, readAnchorSibling, readEvents, removeAnchorSibling,
-  resolveCitation, sessionOrigins, writeAnchorSibling,
+  agentSessionCounts, appendFeedback, checkActiveProject, checkClaudeDir, copyGroups, countSkippedStart, currentCursor,
+  guardPath, listDeletions, listRecentSessions, listSessions, loadSecretScan, readAnchorSibling, readEvents,
+  removeAnchorSibling, removeSkippedStarts, resolveCitation, sessionOrigins, writeAnchorSibling,
 } from '@internal/archive';
 
 /** The synchronous secret scan of the archive (contract 7.4), as `loadSecretScan` gives it. */
@@ -17,6 +17,7 @@ export type ArchivePort = Readonly<{ scanSecrets: ArchiveSecretScan; checkActive
   | 'appendFeedback'
   | 'checkClaudeDir'
   | 'copyGroups'
+  | 'countSkippedStart'
   | 'currentCursor'
   | 'guardPath'
   | 'listDeletions'
@@ -25,6 +26,7 @@ export type ArchivePort = Readonly<{ scanSecrets: ArchiveSecretScan; checkActive
   | 'readAnchorSibling'
   | 'readEvents'
   | 'removeAnchorSibling'
+  | 'removeSkippedStarts'
   | 'resolveCitation'
   | 'sessionOrigins'
   | 'writeAnchorSibling'
@@ -37,9 +39,9 @@ const loadedScan = await loadSecretScan();
 const scanSecrets: ArchiveSecretScan = text => (loadedScan.ok ? loadedScan.value(text) : err('INTERNAL'));
 
 export const archive: ArchivePort = {
-  agentSessionCounts, appendFeedback, checkActiveProject, checkClaudeDir, copyGroups, currentCursor, guardPath, listDeletions,
-  listRecentSessions, listSessions, readAnchorSibling, readEvents, removeAnchorSibling,
-  resolveCitation, scanSecrets, sessionOrigins, writeAnchorSibling,
+  agentSessionCounts, appendFeedback, checkActiveProject, checkClaudeDir, copyGroups, countSkippedStart, currentCursor,
+  guardPath, listDeletions, listRecentSessions, listSessions, readAnchorSibling, readEvents, removeAnchorSibling,
+  removeSkippedStarts, resolveCitation, scanSecrets, sessionOrigins, writeAnchorSibling,
 };
 
 /** A staged file is a private copy of text outside the database, such as a skill that is about to be published. */

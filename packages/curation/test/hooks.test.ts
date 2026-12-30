@@ -40,6 +40,7 @@ const HOOK_EVENTS_ALL: readonly HookEvent[] = ['SessionStart', 'Stop', 'StopFail
 function counting(): { readonly archive: HookArchive; readonly calls: string[] } {
   const calls: string[] = [];
   const wrapped: HookArchive = {
+    countSkippedStart: p => { calls.push('countSkippedStart'); return realArchive.countSkippedStart(p); },
     currentCursor: p => { calls.push('currentCursor'); return realArchive.currentCursor(p); },
     guardPath: (p, rel, mode) => { calls.push('guardPath'); return realArchive.guardPath(p, rel, mode); },
     readAnchorSibling: (p, name) => { calls.push('readAnchorSibling'); return realArchive.readAnchorSibling(p, name); },
@@ -600,6 +601,7 @@ describe('the deadline of one hook', () => {
   function slow(rig: () => Rig, costs: Partial<Record<keyof HookArchive, number>>, paths?: string[]): HookArchive {
     const spend = (name: keyof HookArchive): void => { rig().time.monoMs += costs[name] ?? 0; };
     return {
+      countSkippedStart: p => { spend('countSkippedStart'); return hookArchive.countSkippedStart(p); },
       currentCursor: p => { spend('currentCursor'); return hookArchive.currentCursor(p); },
       guardPath: (p, rel, mode) => {
         paths?.push(rel);
@@ -736,8 +738,9 @@ describe('the files that a hook writes', () => {
 
     rig.call('SessionStart', { source: 'startup' });
 
+    // A hook that is in time does not call the count of the skipped starts.
     expect(new Set(calls)).toEqual(new Set(['readAnchorSibling', 'guardPath', 'currentCursor']));
-    expect(Object.keys(hookArchive).sort()).toEqual(['currentCursor', 'guardPath', 'readAnchorSibling']);
+    expect(Object.keys(hookArchive).sort()).toEqual(['countSkippedStart', 'currentCursor', 'guardPath', 'readAnchorSibling']);
     expect(Object.keys(hookArchive).every(name => name in archive)).toBe(true);
   });
 });
