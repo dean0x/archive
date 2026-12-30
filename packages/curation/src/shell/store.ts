@@ -520,7 +520,9 @@ export interface ReviewUpdate {
 const MAX_PLAN_ITEMS = 500;
 const MAX_PLAN_SIGNALS = 200;
 const MAX_PLAN_OPS = 200;
-const MAX_PLAN_SESSIONS = 200;
+/** A scan can pass each session of one list, so a plan moves as many positions as a list holds. */
+const MAX_PLAN_SESSIONS = 1_000;
+const MAX_PLAN_EXPIRED = 200;
 const MAX_PLAN_PARKED = 20;
 /** A run sends at most 20 outbox rows, so a plan names at most 20 rows to acknowledge and 20 to count. */
 const MAX_OUTBOX_BATCH = 20;
@@ -652,7 +654,7 @@ function validatePlan(plan: CommitPlan): ShellResult<void> {
   if (!Number.isSafeInteger(plan.nowMs) || plan.nowMs < 0) return schema();
   const bounds: readonly (readonly [number | undefined, number])[] = [
     [plan.items?.length, MAX_PLAN_ITEMS], [plan.signals?.length, MAX_PLAN_SIGNALS], [plan.ops?.length, MAX_PLAN_OPS],
-    [plan.cursors?.sessions?.length, MAX_PLAN_SESSIONS], [plan.expiredSessions?.length, MAX_PLAN_SESSIONS],
+    [plan.cursors?.sessions?.length, MAX_PLAN_SESSIONS], [plan.expiredSessions?.length, MAX_PLAN_EXPIRED],
     [plan.cursors?.named?.length, MAX_SNAPSHOT_CURSORS],
     [plan.parked?.length, MAX_PLAN_PARKED], [plan.outbox?.acknowledge?.length, MAX_OUTBOX_BATCH],
     [plan.outbox?.attempted?.length, MAX_OUTBOX_BATCH],
