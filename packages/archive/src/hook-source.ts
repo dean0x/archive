@@ -17,7 +17,8 @@ interface ProjectsWay {
 
 /**
  * The way to a transcript, for a config folder as it is written or with its links resolved. Only text is compared, and
- * only the config folder is resolved. A relative config folder has no way.
+ * only the config folder is resolved. The Unicode form of an accent does not count, because one program can write the same
+ * folder in another form. A relative config folder has no way.
  */
 function projectsWay(source: string, config: string): ProjectsWay | undefined {
   if (!isAbsolute(config)) return undefined;
@@ -31,7 +32,7 @@ function projectsWay(source: string, config: string): ProjectsWay | undefined {
   const folder = basename(dirname(source));
   const file = basename(source);
   const found = [join(config, NAMES.claudeProjectsDir), projects]
-    .some(place => place !== undefined && source === join(place, folder, file));
+    .some(place => place !== undefined && source.normalize() === join(place, folder, file).normalize());
   return found ? { folder, projects } : undefined;
 }
 

@@ -43,6 +43,13 @@ describe('a path of a session file in the config folder', () => {
     expect(check(transcriptPath(PROJECT_ID, resolved), written)).toEqual(CLAUDE);
   });
 
+  it('can write an accent of the config folder in the other Unicode form', () => {
+    const config = join(homedir(), 'caf\u00e9');
+
+    expect(check(transcriptPath(PROJECT_ID, config), config.normalize('NFD'))).toEqual(CLAUDE);
+    expect(check(transcriptPath(PROJECT_ID, config.normalize('NFD')), config)).toEqual(CLAUDE);
+  });
+
   it('is in the default folder when CLAUDE_CONFIG_DIR is empty', () => {
     expect(check(transcriptPath(), '')).toEqual(CLAUDE);
   });
