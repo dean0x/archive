@@ -103,7 +103,8 @@ const CLAUDE_ARGV: Readonly<Record<AnswerForm, readonly string[]>> = Object.free
   structured: Object.freeze([...argvOf('3'), '--json-schema', JSON.stringify(REPLY_SCHEMA)]),
 });
 
-const CLAUDE_CODE: Runner = Object.freeze({
+/** The row that the model call runs when its caller names none. */
+export const CLAUDE_CODE: Runner = Object.freeze({
   agent: 'claude-code',
   program: 'claude',
   company: 'Anthropic',

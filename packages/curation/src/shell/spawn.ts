@@ -14,7 +14,7 @@ import type { ShellResult } from '../core/errors.js';
 import { isInside, versionAtLeast } from '../core/install.js';
 import type { AnswerForm, InstallRecord } from '../core/install.js';
 import type { Refusals } from '../core/refusal.js';
-import { CURATOR_ARGV, runnerOf } from '../core/runners.js';
+import { CLAUDE_CODE, CURATOR_ARGV } from '../core/runners.js';
 import type { Runner, RunnerCall } from '../core/runners.js';
 import type { CuratorDelta } from '../core/schema.js';
 import { createUserFile, createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
@@ -55,13 +55,6 @@ const SUFFIX = /^[A-Za-z0-9]{1,64}$/u;
 const BASE_ENV_KEYS = ['HOME', 'USER', 'LANG', 'TMPDIR'] as const;
 
 export { CURATOR_ARGV };
-
-/** The row that runs when the caller names none. */
-function defaultRunner(): Runner {
-  const row = runnerOf('claude-code');
-  if (row === undefined) throw new Error('the runner table has no row of Claude Code');
-  return row;
-}
 
 /** The check of the trusted record of the program that runs. */
 export type TrustedCheck = (p: ProjectRef) => Result<InstallRecord>;
@@ -106,7 +99,7 @@ export interface VersionDeps {
  * environment plus the recursion guard. A search path with no safe folder refuses the probe before any start.
  */
 export function createVersionRunner(deps: VersionDeps): VersionRunner {
-  const runner = deps.runner ?? defaultRunner();
+  const runner = deps.runner ?? CLAUDE_CODE;
   const check = deps.trusted ?? ((p: ProjectRef) => validateExecutable(p, deps));
   return p => {
     const trusted = check(p);
@@ -146,7 +139,7 @@ function askSignIn(runner: Runner, path: string, env: Readonly<Record<string, st
 
 /** The sign-in check alone, for the trusted executable of the project, with the environment of a model call. */
 export function createSignInCheck(deps: VersionDeps): (p: ProjectRef) => ShellResult<void> {
-  const runner = deps.runner ?? defaultRunner();
+  const runner = deps.runner ?? CLAUDE_CODE;
   const trustedCheck = deps.trusted ?? ((p: ProjectRef) => validateExecutable(p, deps));
   return p => {
     const trusted = trustedCheck(p);
@@ -240,7 +233,7 @@ const realSpawn: SpawnChild = (file, args, options) => spawn(file, [...args], op
 
 function withDefaults(deps: CuratorDeps): Resolved {
   const env = deps.env ?? (() => process.env);
-  const runner = deps.runner ?? defaultRunner();
+  const runner = deps.runner ?? CLAUDE_CODE;
   const trusted = deps.trusted ?? ((p: ProjectRef) => validateExecutable(p, deps));
   return {
     archive: deps.archive,
