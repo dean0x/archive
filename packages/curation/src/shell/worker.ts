@@ -439,7 +439,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   return commitReply(held, snapshot, job, reply.value);
 }
 
-/** The facts that the rules need for a reply. A signal of use needs none, so it takes no read. */
+/** The facts that the rules need for a reply. A reply with only signals of use needs none, so it takes no read. */
 async function factsForReply(run: Run, job: Job, deltas: readonly CuratorDelta[]): Promise<ShellResult<ReplyFacts>> {
   const judged = deltas.filter(delta => delta.kind !== 'applied');
   if (judged.length === 0) return ok({ sessions: new Map(), links: new Map() });
@@ -448,7 +448,7 @@ async function factsForReply(run: Run, job: Job, deltas: readonly CuratorDelta[]
   if (!stored.ok) return stored;
   const cited = judged.flatMap(delta => delta.citations
     .filter(({ sessionId, seq }) => job.batch.batch.has(`${sessionId}#${seq}`)).map(({ sessionId }) => sessionId));
-  return readReplyFacts(run.p, run.deps.archive, stored.value, cited);
+  return readReplyFacts(run.p, run.deps.archive, stored.value, cited, { mode: job.mode, deltas });
 }
 
 async function commitReply(

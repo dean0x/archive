@@ -3065,6 +3065,39 @@ describe('what can support or change a note', () => {
     expect(stateOf(rig, 'kept')).toBe(state);
   });
 
+  it.each([
+    ['a line that is no JSON', (text: string) => `{\n${text}`, 'IO_ERROR'],
+    ['a seq out of turn', (text: string) => text.replace('"seq":1', '"seq":7'), 'IO_ERROR'],
+    ['a line past the size limit', (text: string) => `${'x'.repeat(300 * 1024)}\n${text}`, 'INPUT_TOO_LARGE'],
+  ] as const)('commits without failure when the events of a stored source have %s', async (_, damage, code) => {
+    const refused: ErrorCode[] = [];
+    const rig = createRig({
+      archive: {
+        readEvents: (p, id, read) => {
+          const page = archive.readEvents(p, id, read);
+          if (!page.ok) refused.push(page.error.code);
+          return page;
+        },
+      },
+    });
+    await rig.go();
+    // The scan of this run passes the whole session, so no later scan reads it.
+    rig.writer.capture(sessionId(1), texts('Old', 5));
+    rig.script(answer(() => []));
+    await runLater(rig);
+    storeWrites(rig, { items: [noteOf('kept', 'active', [sessionId(1)])] });
+    rig.writer.rewriteEvents(sessionId(1), damage);
+    rig.writer.capture(sessionId(2), texts('New', 5));
+    rig.script(answer(() => [retireOf('kept', sessionId(2))]));
+
+    const outcome = await runLater(rig);
+
+    expect(refused).toEqual([code]);
+    expect(outcome).toMatchObject({ status: 'committed' });
+    expect(failureOf(rig).count).toBe(0);
+    expect(stateOf(rig, 'kept')).toBe('retired');
+  });
+
   it('changes a note that is in the review pack, and not one with a live source outside it', async () => {
     const rig = createRig();
     rig.writer.capture(sessionId(1), texts('Mine', 1));
@@ -3110,13 +3143,13 @@ describe('what can support or change a note', () => {
       });
       return { rig, fault };
     };
-    /** A run whose reply reinforces a stored note, with the archive failing from the reply on. */
-    async function reinforceRun(door: Door, code: ErrorCode) {
+    /** A run whose reply retires a stored note, with the archive failing from the reply on. */
+    async function retireRun(door: Door, code: ErrorCode) {
       const { rig, fault } = rigThatFails(door, code);
       storeWrites(rig, { items: [noteOf('kept', 'candidate', [sessionId(1)])] });
       rig.writer.capture(sessionId(1), texts('Old', 1));
       otherSession(rig, agentId(1), texts('Other', 5));
-      const reply = () => [reinforceOf('kept', agentId(1))];
+      const reply = () => [retireOf('kept', agentId(1))];
       rig.script(answer(() => {
         fault.on = true;
         return reply();
@@ -3126,7 +3159,7 @@ describe('what can support or change a note', () => {
 
     it.each<Door>(['sessionOrigins', 'copyGroups', 'readEvents'])(
       'records no failure when %s is busy, and the next run sends the pack again', async door => {
-        const { rig, fault, outcome } = await reinforceRun(door, 'LOCK_BUSY');
+        const { rig, fault, outcome } = await retireRun(door, 'LOCK_BUSY');
 
         expect(outcome).toMatchObject({ status: 'failed', reason: 'LOCK_BUSY' });
         expect(failureOf(rig)).toEqual({ count: 0, key: null, backoffUntilMs: 0 });
@@ -3136,15 +3169,29 @@ describe('what can support or change a note', () => {
       },
     );
 
-    it.each<Door>(['sessionOrigins', 'copyGroups', 'readEvents'])(
-      'backs off when %s fails in another way, and writes nothing', async door => {
-        const { rig, outcome } = await reinforceRun(door, 'IO_ERROR');
+    // An I/O error of one row read says that the session is damaged, so the event door takes another code.
+    it.each<[Door, ErrorCode]>([['sessionOrigins', 'IO_ERROR'], ['copyGroups', 'IO_ERROR'], ['readEvents', 'UNTRUSTED_FILE']])(
+      'backs off when %s fails in another way, and writes nothing', async (door, code) => {
+        const { rig, outcome } = await retireRun(door, code);
 
-        expect(outcome).toMatchObject({ status: 'failed', reason: 'IO_ERROR' });
+        expect(outcome).toMatchObject({ status: 'failed', reason: code });
         expect(failureOf(rig).count).toBe(1);
         expect(rows(rig, 'SELECT count(DISTINCT session_id) AS n FROM item_sources')).toEqual([{ n: 1 }]);
       },
     );
+
+    it('makes no read for a reply with only signals of use', async () => {
+      const { rig, fault } = rigThatFails('sessionOrigins', 'LOCK_BUSY');
+      await rig.go();
+      storeWrites(rig, { items: [noteOf('kept', 'active', [sessionId(1)])] });
+      rig.writer.capture(sessionId(2), texts('New', 5));
+      rig.script(answer(() => {
+        fault.on = true;
+        return [{ kind: 'applied', itemId: itemId('kept'), citations: [cite(sessionId(2), 1)] }];
+      }));
+
+      expect(await runLater(rig)).toMatchObject({ status: 'committed', deltas: 1 });
+    });
   });
 
   it('makes no call of the archive while a write transaction is open', async () => {

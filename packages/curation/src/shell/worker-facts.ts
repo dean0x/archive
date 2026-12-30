@@ -1,10 +1,10 @@
 import { isOtherAgent, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { factsOf } from '../core/curator-io.js';
-import type { PackEntry } from '../core/curator-io.js';
+import type { PackEntry, RunMode } from '../core/curator-io.js';
 import type { ShellResult } from '../core/errors.js';
 import type { EventFacts, SessionFacts, SourceGroup, SourceLink } from '../core/rules.js';
-import type { ItemId } from '../core/schema.js';
+import type { CuratorDelta, ItemId } from '../core/schema.js';
 import { promptSpans, sessionEntries } from '../core/session-entries.js';
 import type { OriginFacts } from '../core/session-entries.js';
 import type { ArchivePort } from './ports.js';
@@ -19,6 +19,13 @@ export type FactsArchive = Pick<ArchivePort, 'copyGroups' | 'readEvents' | 'sess
 const MAX_ASKED_SESSIONS = 1_000;
 /** The most stored source rows that one commit reads. A row past it does not count. */
 export const MAX_SOURCE_READS = 60;
+
+/**
+ * What a read of the events of one session gives when its file is gone, damaged or too large: no file, a line that is
+ * no record or a seq out of turn, or a line or a file past its size limit. Such a row says nothing. To end the run
+ * would stop each later reply that names the note, because the file does not repair itself.
+ */
+const UNREADABLE_ROW: ReadonlySet<string> = new Set(['NOT_FOUND', 'IO_ERROR', 'INPUT_TOO_LARGE']);
 
 const citeOf = (sessionId: SessionId, seq: number): string => `${sessionId}#${seq}`;
 
@@ -40,16 +47,16 @@ export function storedEntry(
   return ok(entry?.excluded === true ? undefined : entry);
 }
 
-/** The facts of one stored row, or `null` when the row is not there to be read. */
+/** The facts of one stored row, or `null` when the row can not be read. */
 function rowFacts(
   p: ProjectRef, archive: FactsArchive, origin: OriginFacts, sessionId: SessionId, seq: number,
 ): ShellResult<EventFacts | null> {
   const page = archive.readEvents(p, sessionId, { afterSeq: seq - 1, limit: 1 });
-  if (!page.ok) return page.error.code === 'NOT_FOUND' ? ok(null) : page;
+  if (!page.ok) return UNREADABLE_ROW.has(page.error.code) ? ok(null) : page;
   const [event] = page.value.events;
   if (event?.seq !== seq) return ok(null);
   const entry = storedEntry(p, archive, origin, sessionId, event);
-  if (!entry.ok) return entry.error.code === 'NOT_FOUND' ? ok(null) : entry;
+  if (!entry.ok) return UNREADABLE_ROW.has(entry.error.code) ? ok(null) : entry;
   return ok(entry.value === undefined ? null : factsOf(entry.value));
 }
 
@@ -123,24 +130,57 @@ async function liveSessions(p: ProjectRef, archive: FactsArchive, ids: readonly 
   return ok({ sessions, origins: origins.value });
 }
 
+/** The mode and the changes of one reply. */
+export interface JudgedReply {
+  readonly mode: RunMode;
+  readonly deltas: readonly CuratorDelta[];
+}
+
+/** What the rules ask of the stored rows of a note: its time, or only its support. */
+type RowUse = 'time' | 'support';
+
+/**
+ * The use of the rows of each named note. A change of the text of a note and a contradiction ask for its time, and a
+ * `reinforce` for its support. A review asks no rule for a fact of a stored row.
+ */
+function rowUses({ mode, deltas }: JudgedReply): ReadonlyMap<ItemId, RowUse> {
+  const uses = new Map<ItemId, RowUse>();
+  if (mode === 'review') return uses;
+  for (const delta of deltas) {
+    if (delta.kind === 'add' || delta.kind === 'applied') continue;
+    if (delta.kind !== 'reinforce') uses.set(delta.itemId, 'time');
+    else if (!uses.has(delta.itemId)) uses.set(delta.itemId, 'support');
+  }
+  return uses;
+}
+
+/** A row of class 1 supports with no read, and a row of class 3 says nothing that a rule asks for. */
+const needsRead = (trust: OriginFacts['class'], use: RowUse): boolean => trust === 2 || (trust === 1 && use === 'time');
+
 /**
  * The facts for the commit of one reply: the sessions of the stored sources of the named notes and the cited ones, and
- * the stored rows. The newest row of each session is read first. Only a row of Claude Code or the first piece of a
- * prompt can say anything, so no other row takes a read.
+ * the stored rows that a rule needs. The newest row of each session is read first. Only a row of Claude Code or the
+ * first piece of a prompt can say anything, so no other row takes a read.
  */
 export async function readReplyFacts(
   p: ProjectRef, archive: FactsArchive, stored: ReadonlyMap<ItemId, readonly StoredLink[]>, cited: readonly SessionId[],
+  reply: JudgedReply,
 ): Promise<ShellResult<ReplyFacts>> {
-  const rows = [...stored.values()].flat().toSorted((a, b) => a.rank - b.rank);
+  const rows = [...stored]
+    .flatMap(([itemId, own]) => own.map(row => ({ ...row, itemId })))
+    .toSorted((a, b) => a.rank - b.rank);
   const ids = [...new Set([...cited, ...rows.map(row => row.sessionId)])].slice(0, MAX_ASKED_SESSIONS);
   const live = await liveSessions(p, archive, ids);
   if (!live.ok) return live;
   const { sessions, origins } = live.value;
   const read = new Map<string, EventFacts | null>();
-  for (const { sessionId, seq } of rows) {
+  const uses = rowUses(reply);
+  for (const { itemId, sessionId, seq } of rows) {
     if (read.size >= MAX_SOURCE_READS) break;
+    const use = uses.get(itemId);
     const origin = sessions.has(sessionId) ? origins.get(sessionId) : undefined;
-    if (origin === undefined || read.has(citeOf(sessionId, seq))) continue;
+    if (use === undefined || origin === undefined || !needsRead(origin.class, use)) continue;
+    if (read.has(citeOf(sessionId, seq))) continue;
     if (origin.prompts !== null && !promptSpans(origin, Number.MAX_SAFE_INTEGER).has(seq)) continue;
     const facts = rowFacts(p, archive, origin, sessionId, seq);
     if (!facts.ok) return facts;

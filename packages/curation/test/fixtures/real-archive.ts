@@ -1,4 +1,4 @@
-import { rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES, parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, EventKind, ProjectRef, SessionId, SideFile } from '@internal/contract';
@@ -37,6 +37,8 @@ export interface RecordWriter {
   side(session: SessionId, facts?: SideFacts): void;
   /** Remove the side file of a session, so that nothing says any more who made it. */
   loseSide(session: SessionId): void;
+  /** Change the bytes of the events file of a captured session, as a damage does. */
+  rewriteEvents(session: SessionId, change: (text: string) => string): void;
   /** The start time of a session. Set it before the first capture. */
   startAt(session: SessionId, at: string): void;
   /**
@@ -103,8 +105,9 @@ export function createRecordWriter(p: ProjectRef): RecordWriter {
     ...(starts.has(session) ? { started_at: starts.get(session)! } : {}),
     ...(ended.has(session) ? { status: 'ended', ended_at: DELETED_AT } : {}),
   });
-  const sidePath = (session: SessionId): string =>
-    join(p.root, unwrap(pathsForHeader(headerOf(session, captureSeqs.get(session) ?? 0) as never)).side);
+  const pathsOf = (session: SessionId) =>
+    unwrap(pathsForHeader(headerOf(session, captureSeqs.get(session) ?? 0) as never));
+  const sidePath = (session: SessionId): string => join(p.root, pathsOf(session).side);
   const side = (session: SessionId, facts: SideFacts = {}): void => {
     writeFileSync(sidePath(session), JSON.stringify(sideOfFacts(session, facts)), { mode: 0o600 });
   };
@@ -131,6 +134,10 @@ export function createRecordWriter(p: ProjectRef): RecordWriter {
     },
     side,
     loseSide: session => { rmSync(sidePath(session)); },
+    rewriteEvents: (session, change) => {
+      const path = join(p.root, pathsOf(session).events);
+      writeFileSync(path, change(readFileSync(path, 'utf8')), { mode: 0o600 });
+    },
     startAt: (session, at) => { starts.set(session, at); },
     bare(sessions, facts) {
       for (const session of sessions) {
