@@ -1,11 +1,12 @@
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync,
+  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { NAMES, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
@@ -22,6 +23,13 @@ import { listProject, readMachineFile } from '../src/install/machine-file.js';
 import { writeProjectMode } from '../src/install/project-mode.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
+
+// Each call goes to the real function, and its path stays on record.
+vi.mock('node:fs', { spy: true });
+const forgetOpened = (): void => { vi.mocked(openSync).mockClear(); vi.mocked(readFileSync).mockClear(); };
+/** The paths that were opened or read since the last `forgetOpened`. */
+const opened = (): readonly string[] =>
+  [...vi.mocked(openSync).mock.calls, ...vi.mocked(readFileSync).mock.calls].map(call => String(call[0]));
 
 let home: string;
 let entry: string;
@@ -202,7 +210,20 @@ describe('an agent is found by its place', () => {
   it('is found when one of its places is there, and reads no content', () => {
     expect(found('codex')).toBe('not-found');
     present('.codex/archived_sessions');
+    // A settings file and a session that a reader of content would open.
+    for (const file of ['.codex/config.toml', '.codex/archived_sessions/rollout.jsonl']) {
+      writeFileSync(join(home, file), 'x');
+    }
+    unwrap(listProject(project, home));
+    forgetOpened();
+
     expect(found('codex')).toBe('found');
+
+    const codex = join(home, '.codex');
+    expect(opened().filter(path => path === codex || path.startsWith(codex + sep))).toEqual([]);
+    // The record does see what the sources open.
+    unwrap(readMachineFile(home));
+    expect(opened()).toContain(machinePath());
   });
 
   it('looks only at the part before the first name of any folder', () => {

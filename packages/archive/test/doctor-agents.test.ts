@@ -1,9 +1,11 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { NAMES, ok } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
@@ -24,6 +26,14 @@ import { writeProjectMode } from '../src/install/project-mode.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
 import { appendHeld } from '../src/store/held.js';
+
+// Each call goes to the real function, and its path stays on record.
+vi.mock('node:fs', { spy: true });
+const forgetOpened = (): void => { vi.mocked(openSync).mockClear(); vi.mocked(readFileSync).mockClear(); };
+/** The paths below `folder` that were opened or read since the last `forgetOpened`. */
+const openedBelow = (folder: string): readonly string[] =>
+  [...vi.mocked(openSync).mock.calls, ...vi.mocked(readFileSync).mock.calls]
+    .map(call => String(call[0])).filter(path => path.startsWith(folder + sep));
 
 let home: string;
 let entry: string;
@@ -318,9 +328,13 @@ describe('the word of an entry', () => {
     const unreadable = join(home, '.codex/config.toml');
     writeFileSync(unreadable, 'x');
     chmodSync(unreadable, 0o000);
+    forgetOpened();
 
     report({ table: AGENT_TABLE });
 
+    // The record holds what the report opens: files of the project, and none of either agent.
+    expect(openedBelow(p.root).length).toBeGreaterThan(0);
+    expect([...openedBelow(join(home, '.codex')), ...openedBelow(join(home, '.pi'))]).toEqual([]);
     chmodSync(unreadable, 0o600);
     expect(fakes.calls().length).toBe(before);
   });
