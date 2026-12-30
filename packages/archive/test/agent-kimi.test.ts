@@ -342,6 +342,15 @@ describe('a file that must not be stored', () => {
     expect(stored('blue-horse')).toBe(false);
     expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
   });
+
+  it('drops a read of the file that holds the output of a task', async () => {
+    const saved = join(sessionDir(), 'agents', 'main', 'tasks', 'bash-ab12cd34', 'output.log');
+
+    await ingest(session([toolCall('c1', 'Read', { path: saved }), toolResult('c1', 'shop host is blue-horse')]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
+  });
 });
 
 /** The notice of a finished task, as Kimi Code writes it, around one block. */

@@ -452,6 +452,18 @@ describe('a file that must not be stored', () => {
     expect(stored(VALUE)).toBe(false);
     expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
   });
+
+  it('drops a read of the file that holds the whole output of a command', async () => {
+    const saved = '/invented/T/pi-bash-0123456789abcdef.log';
+
+    await ingest(write([
+      header(), assistant('a1', null, [toolCall('c1', 'read', { path: saved })]),
+      result('a2', 'a1', 'c1', [say('shop host is blue-horse')]),
+    ]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
+  });
 });
 
 describe('the list of the Pi sessions', () => {

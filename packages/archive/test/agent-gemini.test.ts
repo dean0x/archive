@@ -471,6 +471,17 @@ describe('a file that must not be stored', () => {
     expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
   });
 
+  it('drops a read of the file that holds the output of a background command', async () => {
+    const saved = '/invented/.gemini/tmp/background-processes/background-4711.log';
+
+    await ingest(write([
+      header(), gemini('m1', '', { toolCalls: [toolCall('c1', 'read_file', { file_path: saved }, 'shop host is blue-horse')] }),
+    ]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
+  });
+
   it('drops the output of a command of the person that reads it', async () => {
     const said = `I ran the following shell command:\n\`\`\`sh\ncat .env\n\`\`\`\n\nThis produced the following result:\n\`\`\`\n${env}\`\`\``;
 

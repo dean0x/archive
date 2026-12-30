@@ -376,6 +376,23 @@ describe('a file that must not be stored', () => {
     expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
   });
 
+  it('drops a read of the file that holds the output of a background command', async () => {
+    const saved = `/invented/.qwen/tmp/${'ab'.repeat(32)}/background-shells/s1/shell-bg_1a2b3c4d.output`;
+    const ran = (uuid: string, parent: string, callId: string, name: string, output: string): Raw => record(uuid, parent, 'tool_result', {
+      message: { role: 'user', parts: [response(callId, name, output)] }, toolCallResult: { callId, status: 'success' },
+    });
+
+    await ingest(write([
+      assistant('r1', null, [call('c1', 'run_shell_command', { command: 'cat .env', is_background: true })]),
+      ran('r2', 'r1', 'c1', 'run_shell_command', `Background shell started.\nid: bg_1a2b3c4d\noutput file: ${saved}`),
+      assistant('r3', 'r2', [call('c2', 'read_file', { file_path: saved })]),
+      result('r4', 'r3', 'c2', 'shop host is blue-horse'),
+    ]));
+
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
+  });
+
   it('judges text beside a result with the call of the result', async () => {
     await ingest(write([
       assistant('r1', null, [call('c1', 'read_file', { file_path: '.env' })]),
