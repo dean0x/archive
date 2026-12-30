@@ -23,9 +23,10 @@ export const MAX_SOURCE_READS = 60;
 /**
  * What a read of the events of one session gives when its file is gone, damaged or too large: no file, a line that is
  * no record or a seq out of turn, or a line or a file past its size limit. Such a row says nothing. To end the run
- * would stop each later reply that names the note, because the file does not repair itself.
+ * would stop each later reply that names the note, because the file does not repair itself. A delivery passes a
+ * session of class 2 or 3 for the same reason.
  */
-const UNREADABLE_ROW: ReadonlySet<string> = new Set(['NOT_FOUND', 'IO_ERROR', 'INPUT_TOO_LARGE']);
+export const UNREADABLE_ROW: ReadonlySet<string> = new Set(['NOT_FOUND', 'IO_ERROR', 'INPUT_TOO_LARGE']);
 
 const citeOf = (sessionId: SessionId, seq: number): string => `${sessionId}#${seq}`;
 

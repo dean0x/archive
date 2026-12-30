@@ -42,7 +42,8 @@ import {
   commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, readSourceLinks, syncFeedbackConsent,
 } from './store.js';
 import type {
-  BudgetPatch, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, SessionMove, StoreSnapshot, StoredItem, WriteGuard,
+  BudgetPatch, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, ParkedBatch, SessionMove, StoreSnapshot, StoredItem,
+  WriteGuard,
 } from './store.js';
 import { planDeltas, planMaintenance } from './worker-commit.js';
 import { maintenanceSources, readMaintenanceGroups, readReplyFacts, storedEntry } from './worker-facts.js';
@@ -566,6 +567,24 @@ function scanStep(held: Held, snapshot: StoreSnapshot, storeRevision: number): S
   return scan.fault === null ? { scan, revision: progress.value.revision } : { failed: scan.fault };
 }
 
+/**
+ * Move the sessions that cannot be read to their end and keep their ranges with the parked ones, whatever comes of the
+ * call, so that no later run stops on them. Returns the store revision after the write.
+ */
+function passUnreadable(
+  held: Held, moves: readonly SessionMove[], ranges: readonly ParkedBatch[], revision: number,
+): ShellResult<number> {
+  if (ranges.length === 0) return ok(revision);
+  const { run } = held;
+  for (const { code } of ranges) logCode(run, code);
+  const passed = new Set(ranges.map(range => range.sessionId));
+  const written = commitPlan(run.store, {
+    nowMs: run.deps.now(), guard: guardOf(held, { storeRevision: revision }),
+    cursors: { sessions: moves.filter(move => passed.has(move.sessionId)) }, parked: ranges,
+  }, run.deadline());
+  return written.ok ? ok(written.value.revision) : written;
+}
+
 /** Send the normal pack of a scan, when one class has enough messages. */
 async function sendPack(
   held: Held, snapshot: StoreSnapshot, { scan, revision }: Extract<Scanned, { readonly scan: ScanOutcome }>,
@@ -582,8 +601,10 @@ async function sendPack(
     delivery: scan.delivery,
   });
   if (!delivered.ok) return recordRunFailure(held, snapshot, delivered.error.code, undefined);
-  const { batch, moves, delivery, fault } = delivered.value;
-  const job: Job = { mode: 'extract', batch, moves, delivery, revision };
+  const { batch, moves, delivery, fault, passed } = delivered.value;
+  const kept = passUnreadable(held, moves, passed, revision);
+  if (!kept.ok) return recordRunFailure(held, snapshot, kept.error.code, undefined);
+  const job: Job = { mode: 'extract', batch, moves, delivery, revision: kept.value };
   if (batch.citations.length > 0) {
     // A read that failed after some pages still leaves a valid pack. The code goes to the log.
     if (fault !== null) logCode(run, fault);

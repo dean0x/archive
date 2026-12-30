@@ -10,7 +10,8 @@ import type { ReadUse, SessionCursor } from '../core/schedule.js';
 import { promptSpans, sessionEntries } from '../core/session-entries.js';
 import type { OriginFacts, TrustClass } from '../core/session-entries.js';
 import type { ArchivePort } from './ports.js';
-import type { HeaderScan, SessionMove } from './store.js';
+import type { HeaderScan, ParkedBatch, SessionMove } from './store.js';
+import { UNREADABLE_ROW } from './worker-facts.js';
 
 // The archive reads of one worker run (AC-7). A run reads at most five header pages and 20 event reads. Ten of the
 // reads belong to delivery, so a scan of pages with no user event can never starve it. Only a session of Claude Code
@@ -274,6 +275,8 @@ export interface DeliveryOutcome {
   readonly use: ReadUse;
   /** The code of a read that failed after progress. A pack with no event is not sent. */
   readonly fault: string | null;
+  /** The ranges of the sessions that could not be read. Their moves, to their end, are in `moves`. */
+  readonly passed: readonly ParkedBatch[];
 }
 
 interface Stream {
@@ -283,12 +286,15 @@ interface Stream {
   readonly read: SessionId[];
   readonly use: ReadUse;
   readonly fault: string | null;
+  readonly passed: readonly ParkedBatch[];
 }
 
 /**
  * Read the events after the delivery position of each session of the run's class, in capture order, until the pack is
  * full or the delivery reads are spent. A session is read from its delivery position whatever its scan reached, so a
- * long scan never holds back a delivery, and a later session of the class is never read before an earlier one.
+ * long scan never holds back a delivery, and a later session of the class is never read before an earlier one. A
+ * session of class 2 or 3 that cannot be read gives no event of this run, and the next one is read. Each such session
+ * takes a read, so the read budget bounds their number.
  */
 function readStream(
   p: ProjectRef, archive: ScanArchive, limits: ScanLimits, input: DeliveryInput,
@@ -299,6 +305,7 @@ function readStream(
   let use = input.use;
   let full = false;
   let fault: string | null = null;
+  const passed: ParkedBatch[] = [];
   for (const session of input.tracked) {
     if (full || fault !== null) break;
     const { sessionId, eventCount, position, origin } = session;
@@ -316,7 +323,13 @@ function readStream(
       const page = archive.readEvents(p, sessionId, { afterSeq: after, limit: limits.eventPage, kinds: [...kinds] });
       use = { ...use, deliveryReads: use.deliveryReads + 1 };
       if (!page.ok) {
-        fault = page.error.code;
+        const { code } = page.error;
+        if (input.trust !== 1 && UNREADABLE_ROW.has(code)) {
+          entries = earlier;
+          passed.push({ sessionId, fromSeq: position.deliverSeq + 1, toSeq: eventCount, code });
+        } else {
+          fault = code;
+        }
         break;
       }
       events.push(...page.value.events);
@@ -329,7 +342,7 @@ function readStream(
       full = packed.value.consumed < entries.length;
     }
   }
-  return ok({ entries, ends, read, use, fault });
+  return ok({ entries, ends, read, use, fault, passed });
 }
 
 /**
@@ -342,7 +355,7 @@ export function deliverArchive(
 ): ShellResult<DeliveryOutcome> {
   const stream = readStream(p, archive, limits, input);
   if (!stream.ok) return stream;
-  const { entries, ends, read, use, fault } = stream.value;
+  const { entries, ends, read, use, fault, passed } = stream.value;
   const packed = packBatch({ mode: input.mode, items: input.items, entries });
   if (!packed.ok) return packed;
   const batch = packed.value;
@@ -351,6 +364,13 @@ export function deliverArchive(
   const ranges = new Map(batch.ranges.map(range => [range.sessionId, range]));
   const after = new Map<SessionId, SessionCursor>();
   const moves: SessionMove[] = [];
+  for (const { sessionId, toSeq } of passed) {
+    const session = byId.get(sessionId);
+    if (session === undefined) continue;
+    const next = passedTo(session.position, toSeq);
+    after.set(sessionId, next);
+    moves.push(moveOf(sessionId, next));
+  }
   for (const sessionId of read) {
     const session = byId.get(sessionId);
     if (session === undefined || unconsumed.has(sessionId)) continue;
@@ -376,5 +396,5 @@ export function deliverArchive(
     deliverSeq: (after.get(session.sessionId) ?? session.position).deliverSeq,
   })));
   if (!cursor.ok) return cursor;
-  return ok({ batch, moves, delivery: cursor.value, use, fault });
+  return ok({ batch, moves, delivery: cursor.value, use, fault, passed });
 }

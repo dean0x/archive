@@ -2810,6 +2810,105 @@ describe('a refused answer for a pack of class 2', () => {
   });
 });
 
+describe('a weak session that cannot be read', () => {
+  const BROKEN = agentId(1);
+  const GOOD = agentId(2);
+  const parked = (rig: Rig) => rows(rig, 'SELECT session_id, from_seq, to_seq, code FROM parked_batches');
+  const passedRange = (code: string) => [{ session_id: BROKEN, from_seq: 1, to_seq: 5, code }];
+  const noWait = { count: 0, key: null, backoffUntilMs: 0 };
+
+  /** A read of the archive that fails for one session, from the call that `from` names. */
+  const failing = (id: SessionId, code: ErrorCode, from = 0): Partial<WorkerArchive> => ({
+    readEvents: (p, session, read) => (session === id && (read.afterSeq ?? 0) >= from ? err(code) : archive.readEvents(p, session, read)),
+  });
+
+  type Damage = readonly [title: string, code: string, facts: SideFacts, change: (text: string) => string];
+  const DAMAGES: readonly Damage[] = [
+    ['class 2 with a line that is no JSON', 'IO_ERROR', {}, text => `{\n${text}`],
+    ['class 2 with a line past the size limit', 'INPUT_TOO_LARGE', {}, text => `${'x'.repeat(300 * 1024)}\n${text}`],
+    ['class 3 with a seq out of turn', 'IO_ERROR', { way: 'add' }, text => text.replace('"seq":1', '"seq":7')],
+  ];
+
+  it.each(DAMAGES)('is passed with no wait, and the next one goes out: %s', async (_, code, facts, damage) => {
+    const rig = createRig();
+    otherSession(rig, BROKEN, texts('Broken', 5), facts);
+    otherSession(rig, GOOD, texts('Good', 5), facts);
+    rig.writer.rewriteEvents(BROKEN, damage);
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    expect(sentBy(rig, 0)).toEqual(new Set([GOOD]));
+    expect(positions(rig, [BROKEN, GOOD])).toEqual([[5, 5, 0], [5, 5, 0]]);
+    expect(parked(rig)).toEqual(passedRange(code));
+    expect(rig.errorCodes()).toEqual([code]);
+    expect(failureOf(rig)).toEqual(noWait);
+    rig.writer.capture(sessionId(1), texts('Mine', 5));
+    expect(await runLater(rig)).toMatchObject({ status: 'committed' });
+    expect(sentBy(rig, 1)).toEqual(new Set([sessionId(1)]));
+    expect(deliveryCursor(rig)).toBe(3);
+  });
+
+  it('is passed also when no other session is left for the pack', async () => {
+    const rig = createRig({ archive: failing(BROKEN, 'NOT_FOUND') });
+    otherSession(rig, BROKEN, texts('Broken', 5));
+
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'no-events' });
+
+    expect(rig.requests).toHaveLength(0);
+    expect(positions(rig, [BROKEN])).toEqual([[5, 5, 0]]);
+    expect(parked(rig)).toEqual(passedRange('NOT_FOUND'));
+    expect(failureOf(rig)).toEqual(noWait);
+    expect(deliveryCursor(rig)).toBe(1);
+  });
+
+  it('is passed one time when the call for the other session fails', async () => {
+    const rig = createRig({ archive: failing(BROKEN, 'IO_ERROR') });
+    otherSession(rig, BROKEN, texts('Broken', 5));
+    otherSession(rig, GOOD, texts('Good', 5));
+    rig.script(fail('CURATION_SIGNED_OUT'));
+
+    expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'CURATION_SIGNED_OUT' });
+    rig.advance(2 * HOUR);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    expect(parked(rig)).toEqual(passedRange('IO_ERROR'));
+    expect(sentBy(rig, 1)).toEqual(new Set([GOOD]));
+  });
+
+  it('gives no event of a read before the one that failed', async () => {
+    const rig = createRig({ limits: { eventPage: 2 }, archive: failing(BROKEN, 'IO_ERROR', 2) });
+    otherSession(rig, BROKEN, texts('Broken', 5));
+    otherSession(rig, GOOD, texts('Good', 5));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    expect(citesOf(rig, 0).filter(cited => cited.startsWith(BROKEN))).toEqual([]);
+    expect(rig.requests[0]!.batch.stdin).not.toContain('Broken rule');
+    expect(sentBy(rig, 0)).toEqual(new Set([GOOD]));
+    expect(parked(rig)).toEqual(passedRange('IO_ERROR'));
+  });
+
+  it.each([
+    ['a session of class 1', sessionId(1), 'IO_ERROR', 1],
+    ['a busy archive', BROKEN, 'LOCK_BUSY', 0],
+  ] as const)('keeps the position and ends the run for %s', async (_, id, code, failures) => {
+    const rig = createRig({
+      archive: {
+        readEvents: (p, session, read) =>
+          (session === id && read.kinds?.includes('assistant') === true ? err(code) : archive.readEvents(p, session, read)),
+      },
+    });
+    if (id === BROKEN) otherSession(rig, BROKEN, texts('Broken', 5));
+    else rig.writer.capture(sessionId(1), texts('Mine', 5));
+
+    expect(await rig.go()).toMatchObject({ status: 'failed', reason: code });
+
+    expect(positions(rig, [id]).map(([, delivered]) => delivered)).not.toContain(5);
+    expect(parked(rig)).toEqual([]);
+    expect(failureOf(rig).count).toBe(failures);
+  });
+});
+
 describe('a review of class 2', () => {
   /** An active note whose only source is a session of another agent. */
   function weakNote(rig: Rig, budget: CommitPlan['budget'] = { reviewDue: true }): void {
