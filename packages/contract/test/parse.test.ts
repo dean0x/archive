@@ -253,6 +253,19 @@ it('enforces read and recall bounds and refuses project and path parameters', ()
   expect(contract).toHaveProperty('parseCursorOptions');
   expect(contract.parseCursorOptions({})).toEqual(contract.ok({ afterCursor: 0, limit: 100 }));
   expect(contract.parseRecentSessionOptions({ limit: 51 })).toEqual(contract.err('LIMIT_TOO_LARGE'));
+  expect(contract.parseRecentSessionOptions({ forNotes: true })).toEqual(contract.ok({ limit: 10, forNotes: true }));
+  expect(contract.parseRecentSessionOptions({ limit: 3, forNotes: false })).toEqual(contract.ok({ limit: 3 }));
+  expect([undefined, null, 1, 'true', {}].map(forNotes => contract.parseRecentSessionOptions({ forNotes })))
+    .toEqual(Array.from({ length: 5 }, () => contract.err('BAD_INPUT')));
+  expect(contract.parseSessionIds([])).toEqual(contract.ok([]));
+  expect(contract.parseSessionIds([sid, sid])).toEqual(contract.ok([sid, sid]));
+  expect(contract.parseSessionIds(Array.from({ length: 1_000 }, () => sid))).toMatchObject({ ok: true });
+  expect(contract.parseSessionIds(Array.from({ length: 1_001 }, () => sid))).toEqual(contract.err('LIMIT_TOO_LARGE'));
+  const gone = Proxy.revocable([], {});
+  gone.revoke();
+  const hostile = [sid, undefined, null, {}, [1], [sid.toUpperCase()], new Array<string>(2), gone.proxy];
+  expect(hostile.map(input => contract.parseSessionIds(input)))
+    .toEqual(hostile.map(() => contract.err('BAD_INPUT')));
   expect(contract.parseReadEventsOptions({ limit: 1_001 })).toEqual(contract.err('LIMIT_TOO_LARGE'));
   expect(contract.parseSearchParams({ query: 'fixture', kinds: ['user'] })).toEqual(
     contract.ok({ query: 'fixture', limit: 5, kinds: ['user'] }),

@@ -2,6 +2,7 @@ import {
   isAgentId, isCheckout, isCitation, isCommitSha, isEventAgent, isFileComponent, isHash, isItemId, isProjectId,
   isRecallCitation, isRowTypeName, isSessionId, isSourceUid, isStoredNativeId, parseFeedbackId, subagentFileId,
 } from './ids.js';
+import type { SessionId } from './ids.js';
 import { isAgentName } from './names.js';
 import { err, ok } from './result.js';
 import type { Result } from './result.js';
@@ -489,10 +490,21 @@ export function parseCursorOptions(input: unknown): Result<CursorOptions> {
 
 export function parseRecentSessionOptions(input: unknown): Result<RecentSessionOptions> {
   return guarded(() => {
-    const data = record(input, ['limit']);
+    const data = record(input, ['limit', 'forNotes']);
     if (data === undefined) return err('BAD_INPUT');
+    const forNotes = Object.hasOwn(data, 'forNotes') ? flag(data.forNotes) : false;
+    if (forNotes === undefined) return err('BAD_INPUT');
     const limit = limitOf(data, 10, 50);
-    return limit.ok ? ok({ limit: limit.value }) : limit;
+    return limit.ok ? ok({ limit: limit.value, ...(forNotes ? { forNotes } : {}) }) : limit;
+  });
+}
+
+/** A list of at most 1,000 session ids. A repeated id is no error. */
+export function parseSessionIds(input: unknown): Result<readonly SessionId[]> {
+  return guarded(() => {
+    if (Array.isArray(input) && input.length > PAGE_MAX) return err('LIMIT_TOO_LARGE');
+    const ids = list(sessionId, PAGE_MAX)(input);
+    return ids === undefined ? err('BAD_INPUT') : ok(ids);
   });
 }
 

@@ -299,6 +299,8 @@ export interface CursorOptions {
 
 export interface RecentSessionOptions {
   readonly limit: number;
+  /** The newest sessions by their start time that may give notes. Absent: the newest captures, all of them. */
+  readonly forNotes?: boolean;
 }
 
 export interface ReadEventsOptions {
