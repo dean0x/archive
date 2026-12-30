@@ -52,10 +52,10 @@ function statusOf(env: TestProject, runners = TABLE): InstalledStatus {
 const linesOf = (env: TestProject, runners = TABLE): readonly string[] =>
   formatStatus(statusOf(env, runners)).split('\n').filter(line => /^curator:|^The lessons wait:/u.test(line));
 
-/** A rig whose fixed runner is Codex, with a worker run of the production curator. */
-function codexRig(programs: StandIns): { readonly rig: Rig; readonly run: () => Promise<unknown> } {
+/** A rig with a fixed runner, Codex by default, and a worker run of the production curator. */
+function fixedRig(programs: StandIns, agent = 'codex'): { readonly rig: Rig; readonly run: () => Promise<unknown> } {
   const rig = createRig({ runner: false });
-  good(install(rig.project.project, depsFor(programs), { agent: 'codex' }));
+  good(install(rig.project.project, depsFor(programs), { agent }));
   const tmp = realpathSync(mkdtempSync(join(homedir(), 'tmp-')));
   const env = () => ({ ...startEnv(rig.project), PATH: programs.path(), HOME: homedir(), TMPDIR: tmp });
   let batches = 0;
@@ -132,7 +132,7 @@ describe('the runner in status', () => {
 describe('the reason why the lessons wait', () => {
   it('says that the runner is not signed in, until a good commit', async () => {
     const programs = standIns('claude', 'codex');
-    const { rig, run } = codexRig(programs);
+    const { rig, run } = fixedRig(programs);
     programs.add('codex', { status: 'out' });
 
     await run();
@@ -149,7 +149,7 @@ describe('the reason why the lessons wait', () => {
     ['too old', 'CURATION_VERSION', programs => { programs.add('codex', { version: 'codex-cli 0.1.0' }); }],
   ])('gives the code when the runner is %s', async (_kind, code, fault) => {
     const programs = standIns('codex');
-    const { rig, run } = codexRig(programs);
+    const { rig, run } = fixedRig(programs);
     fault(programs);
 
     await run();
@@ -157,9 +157,21 @@ describe('the reason why the lessons wait', () => {
     expect(linesOf(rig.project)).toEqual(['curator: Codex (OpenAI)', `The lessons wait: ${code}. Run archive doctor.`]);
   });
 
+  it('gives the code when the runner is at its usage limit', async () => {
+    const programs = standIns('claude');
+    const { rig, run } = fixedRig(programs, 'claude-code');
+    programs.add('claude', { fails: 'Claude usage limit reached' });
+
+    await run();
+
+    expect(linesOf(rig.project)).toEqual([
+      'curator: Claude Code (Anthropic)', 'The lessons wait: CURATION_USAGE_LIMIT. Run archive doctor.',
+    ]);
+  });
+
   it('goes when `init` sets another runner, and stays when it keeps the runner', async () => {
     const programs = standIns('claude', 'codex');
-    const { rig, run } = codexRig(programs);
+    const { rig, run } = fixedRig(programs);
     programs.add('codex', { status: 'out' });
     await run();
 
