@@ -98,13 +98,13 @@ A reader gives `FormSession.parent`, the native id of the direct parent (Codex: 
 A reader gives a `FormSource`. `agents/codex.ts` is the first model; `AGENT_READERS` (`agents/readers.ts`) lists, reads the head and makes the source for each agent. `agents/rows.ts` owns the row builders.
 
 - **Rows**: `prompt` (with `mark`), `answer`, `summary`, `note`, `tool_call` (`callId`, `tool`, `use: toolUseOf(agent, tool, args)`, `input: args` as stored), `tool_result`, `dropped` (`picture`, `encoded`, `reasoning`), `undone`, `unknown`. Content rows carry `imported`.
-- **Ids**: `nativeId` or null (equal rows are then counted). Two rows of one type from one source row need their own `part`.
+- **Ids**: `nativeId` or null (equal rows are then counted). `callId` only joins a call and its result, and two calls can have one id, so each reader chooses the row id. Two rows of one type from one source row need their own `part`.
 - **Time**: `{at, exact}` or null. A row with no time or `exact: false` is listed `estimated`; a null time takes the row before.
 - **`imported: true`** on every row copied from an original (prompts, answers, summaries, notes, calls, results, dropped), and set `session.copyOf`. A fork format that copies history must do this for all copied rows.
 - **Marks**: only `typed` becomes event kind `user`. Sub-agent rows and text with a line of `OWN_FRAMES` become `no`. From `add`, `typed` becomes `claimed`, and each tool is `unknown`.
 - **Chunks**: at most `MAX_BATCH_BYTES` of source; the first chunk names at least one file (`main`, `agent-<id>.jsonl`). A database reader gives offset and size 0 and sets `fromStart` every time.
 - **Changes**: a normal read goes on from the offsets. An `undone` row or a non-null `replaces` makes the ingest reopen from the start; a reader that sees a rewritten file or a branch must do one of these or set `fromStart`. In a read from the start give all files in start-time order and only the present undo markers.
-- **One result row per call**: a second result of a clean call becomes a no-call marker.
+- **One result row per call**: a second result of a clean call becomes a no-call marker. For `pi`, `kimi-code` and `qwen-code` (`REPEATS_CALL_IDS`) a result ends its call after a hit too.
 - **Session facts**: `folder` is used for the project test and the secret-file rule and is never stored. A `tool_call` row can have its own `folder` for the rule (Codex: the `cwd` of its turn, also in a read that starts in the middle of a file).
 
 For plain or `.zst` JSONL, use `openLineFile` (`agents/lines.ts`): complete lines only, fingerprints, rewrite detection. For a session of many files, use `openFiles` and `fileChunks` (`agents/files.ts`: Codex, Kimi Code). For a file that holds a tree of entries, use `openTree` and `firstLine` (`agents/tree.ts`: Pi, Qwen Code). For a database, take only finished records.
@@ -115,7 +115,7 @@ For plain or `.zst` JSONL, use `openLineFile` (`agents/lines.ts`): complete line
 A table lists only tools seen in session files or documented; anything else, or unreadable arguments, is class `unknown`, and every text in the input is tested. Each new agent adds its rows and versions its table. Tools with a namespace are stored as `<namespace>.<name>`, so another tool's table never reads them.
 
 ### Later output of a running command (`redact/late-output.ts`)
-The verdict on a command must also cover output that arrives later. Running commands are `task:<id>` entries of `open_tool_pairs` in the offsets, apart from open calls, hits kept first. For Codex: the header of an `exec_command` result names the session, `write_stdin` takes that id; an unknown or unreadable id drops the output. `createRunningSessions` keeps such sessions for `codex` only. `UNBOUND_OUTPUT_TOOLS` names, for each agent, the tools whose result is always dropped: the wait and agent tools of Codex, `read_background_output` of Gemini CLI and `TaskOutput` of Kimi Code. `SAVED_OUTPUT` names, for Pi, Kimi Code, Qwen Code and Gemini CLI, the files and folders in which the agent saves output: a call that names one in any text of its input has its result dropped. Session files are not in the list. Readers also drop later output that stands in a text, with `withoutBlock` (`agents/rows.ts`, cut to the last end mark): Qwen Code `<result>` and `<output-tail>` in a task notification that no person wrote, Gemini CLI `<background_output>`, Kimi Code `<output-preview>` in a message of origin `task`. **Each new reader must name its tools that bring later output and its files of saved output, or have their results dropped.**
+The verdict on a command must also cover output that arrives later. Running commands are `task:<id>` entries of `open_tool_pairs` in the offsets, apart from open calls, hits kept first. For Codex: the header of an `exec_command` result names the session, `write_stdin` takes that id; an unknown or unreadable id drops the output. `createRunningSessions` keeps such sessions for `codex` only. `UNBOUND_OUTPUT_TOOLS` names, for each agent, the tools whose result is always dropped: the wait and agent tools of Codex, `read_background_output` of Gemini CLI and `TaskOutput` of Kimi Code. `SAVED_OUTPUT` names, for Pi, Kimi Code, Qwen Code and Gemini CLI, the files and folders in which the agent saves output: a call that names one in any text of its input has its result dropped. It also names the session files that a program can tell its model to read (Kimi Code, Qwen Code, Gemini CLI). Readers also drop later output that stands in a text, with `withoutBlock` (`agents/rows.ts`, cut to the last end mark): Qwen Code `<result>` and `<output-tail>` in a task notification that no person wrote, Gemini CLI `<background_output>`, Kimi Code `<output-preview>` in a message of origin `task`. **Each new reader must name its tools that bring later output and its files of saved output, or have their results dropped.**
 
 ### The reader version and the second write
 The side file is written before events and offsets. When offsets exist and the reader version differs, batches keep the **old** version and, after the `last` batch, `writeReader` stores the new one in a second write with no events (`readerIsLate`). A stop before it repeats the read from the start. A different version, a lost side file or a sub-agent file stored under a hashed name forces a read from the start (`needsAllRows`). Such a read re-states marks of stored rows, but a stored event never changes kind.
@@ -128,7 +128,7 @@ The side file is written before events and offsets. When offsets exist and the r
 ### The Codex reader
 One thread is one session: the first file plus one per revert. `history_mode` picks the prompt and answer rows: `user_message`/`agent_message` events (legacy) or `item_completed` items (paginated). Calls, results and reasoning come from `response_item` rows, which both modes write; `CommandExecution`, `patch_apply_end` and `FileChange` are second copies. `response_item` messages are skipped (they include text that Codex adds itself). `compacted` gives only its summary. **No Codex prompt is `typed`**: headless is `no`, others `first` or `later`. A copied row is one with an `external-import-turn-` turn id or, with `forked_from_id`, a turn id older than the thread id.
 
-Use it as: `readCodexThread(path, key)` (first row only), test `cwd`, then `codexSource({files, key})` with every file of the thread. Threads live in `sessions/` and `archived_sessions/`. Raise `CODEX_READER` when the rows change.
+Use it as: `readCodexThread(path, key)` (first row only), test `cwd`, then `codexSource({files, key})` with every file of the thread. Threads live in `sessions/` and `archived_sessions/`. Raise `CODEX_READER` when the rows change. Row id of a call and its result: `call_id`.
 
 ### The readers of Pi, Kimi Code, Qwen Code and Gemini CLI
 No prompt of these four is `typed`: a prompt of a person is `later`, others are `no`. **Run** is what a probe of the real program showed; **Source** comes only from its public source.
@@ -138,11 +138,14 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 - Native id: `id` of the header line. A fork names its parent by file name (`copyOf`); older entries are `imported`.
 - Undone: the present branch is the last entry and its parents. A read from the start marks the rows off it `undone`. A new branch in a normal read asks for such a read. Nothing is `replaced`.
 - `later`: each user message, except a skill block.
+- Row id: the entry `id`; for a call `<id>:<block>`.
+- A session folder of the form `--<cwd>--` must fit the header `cwd`, else `BAD_INPUT`.
 - Secret files: the text of a listed attached file is cut. The shell command of the person is a `bash` call and result.
 - **Run**: header format 3, fork, branch and summary, compaction, skill, attached file, note of an extension. **Source**: format 2 (format 1 is refused), the session folder variable.
 
 **Kimi Code** (`agents/kimi.ts`)
-- Place: `~/.kimi-code/sessions/<project>/<session>/`, with `state.json` and `agents/<agent>/wire.jsonl`. `session_index.jsonl` is beside `sessions/`. `KIMI_CODE_HOME` moves all.
+- Place: `~/.kimi-code/sessions/<project>/<session>/`, with `state.json` and `agents/<agent>/wire.jsonl`. `session_index.jsonl` is beside `sessions/`. `KIMI_CODE_HOME` moves all. A session counts only at that depth.
+- Row id: digest of the record bytes, and the index in the record as `part` (the program rewrites its file). A subagent `callId` is `<agent>/<id>`; each shell command has its own.
 - Native id: the name of the session folder, equal to `id` in `state.json`. State and index must name one project folder, else `BAD_INPUT`. `forkedFrom` gives `copyOf`.
 - Undone: `context.undo` marks from the message it goes back to; `context.clear` marks the file. No undo passes a compaction. An undo marks its own wire file only, not the subagent rows of that turn.
 - `later`: origin `user`. A message with no origin is an import (`imported`, `no`).
@@ -152,7 +155,8 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 **Qwen Code** (`agents/qwen.ts`)
 - Place: `~/.qwen/projects/<name>/chats/<uuid>.jsonl`, also `chats/archive/`. `QWEN_RUNTIME_DIR`, else `QWEN_HOME`, moves them. The folder name must fit the `cwd` of the first record.
 - Native id: `sessionId` of the first record. A session in both folders is taken one time (the live one). A branch has `forkedFrom` (`copyOf`, `imported`). The reader makes no subagent session.
-- Undone: as Pi, by `uuid`/`parentUuid`; records in `BESIDE` never move the leaf. A compaction gives only its summary.
+- Undone: as Pi, by `uuid`/`parentUuid`; records in `BESIDE` never move the leaf, and a normal read looks back over at most 100 such lines (`MAX_LINES_BACK`). A compaction gives only its summary.
+- Row id: `uuid`; for a call and its result `<uuid>:<part>`.
 - `later`: provenance `real_user`, or subtype `mid_turn_user_message`. A headless run writes the same record as a person.
 - Secret files: listed attached files, `File: <address>` parts of an editor and MCP resources are cut; a task notification that no person wrote keeps no output.
 - Text and data beside a result go to the response before them, else to the first one.
@@ -162,6 +166,7 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 - Place: `~/.gemini/tmp/<slug>/chats/*.jsonl`; a subagent is in `chats/<parent id>/`. `GEMINI_CLI_HOME` stands for HOME: data is in `<value>/.gemini`.
 - Native id: `sessionId` of the header (a file name holds only its start). `projects.json` gives the project folder of the slug; it must fit `projectHash`.
 - Each read is from the start (`planOf`, then `createReplay`). A content is given one time, at the line where it last became present. Each different content of one id is an event, and the older one is `replaced`. `$rewindTo` marks rows `undone`. A compaction writes kept messages again with new ids and then removes the old ones: they add nothing.
+- Row id: the call id (Gemini CLI keys by it), else the message id.
 - `later`: a user message of a main session that is no program text and does not start with `/` or `?`.
 - Secret files: listed attached files are cut, and so is the selected text of a listed file in the editor context (mark `no`); a `<background_output>` block and each `read_background_output` result are dropped; `include_pattern` of a search is judged.
 - **Run**: subagent, cancel, compaction, resume, headless, `GEMINI_CLI_HOME`. **Source**: `$rewindTo`, `$set` with `messages`, the order change in a `$patch`, the shell command of the person, background output.
@@ -202,7 +207,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - **Decision** (`agents/decision.ts`, `agents.json`): names from which moment the sessions of each agent join. A managed project has none. The scan reads it again before each session and each write. A change ends only the sessions of that agent; a project that turned managed ends the worker.
 - **Scan** (`agents/scan.ts`): checks each new session first, then reads. Marks are in `agents-cache.json` (`agents/cache.ts`), which can be deleted: it holds keyed digests, and names only sessions of this project.
 - **Ends of a round**: `NOT_ACTIVE` ends the worker with no cache write. Three sessions with a fault of their own end the round with `UNTRUSTED_FILE` after the cache write; the next worker goes past them. A spent runner pool ends the round.
-- **Marks**: a tracked file is `bad` until it changes. No answer of Git is `open` with a limit of tries. A gone folder is checked again one time a day, or when the list of work folders grew; `doctor` gives the count.
+- **Marks**: a tracked file is `bad` until it changes. A missing or half-written `state.json` or `projects.json` (`readsBeside`) is `open`. No answer of Git is `open` with a limit of tries. A gone folder is checked again one time a day, or when the list of work folders grew; `doctor` gives the count.
 - **Tracked files**: Git is asked in the folder of the file, so a repository inside the project answers for its own files.
 - **Worker** (`capture/agent-rounds.ts`): Claude Code goes first, also during the wait of up to 60 seconds. `agents/wake.ts` holds the flag for an early look.
 - **`archive add`** (`agents/public-form.ts`, `agents/add.ts`): refusals are data, not errors. Its consent reads the mode and the `off` list before each batch. It refuses a missing folder by the same rule as the scan.
