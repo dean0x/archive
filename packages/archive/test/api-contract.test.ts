@@ -15,7 +15,7 @@ import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 const PUBLIC_API = [
   'addSession', 'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'currentCursor', 'doctor', 'forgetSessions', 'guardPath', 'handlers',
   'hasConsentMark', 'hookEntries', 'install', 'isManagedProject', 'letInSession', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
-  'matchSessions', 'ownedHooks', 'planForget', 'preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
+  'matchSessions', 'openAgentStart', 'ownedHooks', 'planForget','preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
   'rerunRedaction', 'resolveCitation',
   'resolveHookProject', 'resolveInstallCommand', 'resolveProject', 'runAgentMcpServer', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'settingsFile', 'showRecall',
   'standaloneWorkerProject', 'storePath', 'uninstall', 'writeAnchorSibling', 'writeConsentMark',
@@ -77,6 +77,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
     logHookError: [[p, proxy, NAMES.archiveDir], 'BAD_INPUT'],
     matchSessions: [[p, proxy, 1_000], 'BAD_INPUT'],
     ownedHooks: [[proxy, proxy], 'NOT_ACTIVE'],
+    openAgentStart: [[p, proxy], 'BAD_INPUT'],
     planForget: [[p, proxy], 'BAD_INPUT'],
     preflightInit: [[proxy], 'BAD_INPUT'],
     readAnchorSibling: [[p, proxy], 'BAD_INPUT'],

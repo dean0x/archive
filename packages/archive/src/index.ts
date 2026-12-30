@@ -16,6 +16,8 @@ export { doctor, loadLifecycle } from './install/launch.js';
 export { preflightInit } from './install/preflight.js';
 export type { InitPlan } from './install/preflight.js';
 export { settingsFile } from './install/settings-file.js';
+export { openAgentStart } from './agents/start-hook.js';
+export type { AgentStart, AgentStartOptions } from './agents/start-hook.js';
 export { logHookError } from './errlog.js';
 export { storePath } from './guards.js';
 export {

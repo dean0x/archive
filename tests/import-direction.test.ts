@@ -261,6 +261,10 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
   expect(pending).toEqual([]);
   expect([...visited]).toEqual(expect.arrayContaining([expect.stringMatching(/\/hook-[^/]+\.js$/u)]));
   expect(forbidden).toEqual([]);
+  // The walk covers the start hook of another agent: its checks, the owner of who is served, and the two reads.
+  const loaded = [...visited].map(file => readFileSync(file, 'utf8')).join('\n');
+  const startHook = ['agents/start-hook', 'agents/served', 'agents/decision-read', 'install/machine-read', 'capture/spawn'];
+  expect(startHook.filter(name => !loaded.includes(`archive/src/${name}.ts`))).toEqual([]);
   // Each dynamic target is in the build, and the walk did not enter it. The two `./worker`
   // edges are the runner worker of the archive and the curation worker.
   expect(skipped.map(id => id.replace(/-[A-Z0-9]{8}\.js$/u, '')).sort()).toEqual([

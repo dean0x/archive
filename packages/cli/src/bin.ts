@@ -65,7 +65,7 @@ function ignoreClosedPipe(stream: NodeJS.WriteStream): void {
   });
 }
 
-const [, , command, event, extra] = process.argv;
+const [, , command, event, extra, agent] = process.argv;
 // The hook handles its own output, and the workers print nothing.
 if (command !== 'hook' && command !== NAMES.captureWorkerCommand && command !== NAMES.curationWorkerCommand) {
   ignoreClosedPipe(process.stdout);
@@ -96,9 +96,11 @@ if (help !== undefined) {
     if (process.env[NAMES.internalEnv] !== '1' && extra === undefined) enableHookCache(process.env[NAMES.consentFileEnv]);
     const { readStdin } = await import('./stdin.js');
     const input = await readStdin(process.stdin);
-    if (process.env[NAMES.internalEnv] === '1' || extra !== undefined) process.exit(0);
-    const { runHook } = await import('./hook.js');
-    exitHook(await runHook(event, input));
+    // The one form with more words is `hook SessionStart --agent <key>`, the start hook in another agent.
+    const forAgent = event === 'SessionStart' && extra === '--agent' && process.argv.length === 6;
+    if (process.env[NAMES.internalEnv] === '1' || (extra !== undefined && !forAgent)) process.exit(0);
+    const { runHook, runAgentHook } = await import('./hook.js');
+    exitHook(await (forAgent && agent !== undefined ? runAgentHook(agent, input) : runHook(event, input)));
   } catch {
     process.exit(0);
   }

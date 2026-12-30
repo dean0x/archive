@@ -7,6 +7,8 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { AGENT_TABLE, activeVariables, isHomePath } from '../agents/table.js';
 import type { AgentTable } from '../agents/table.js';
+import { raiseWake } from '../agents/wake.js';
+import { workerPidState } from './pid.js';
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const COPIED = ['PATH', 'HOME', 'TMPDIR', 'LANG', NAMES.claudeProjectDirEnv, NAMES.claudeConfigDirEnv] as const;
@@ -116,4 +118,29 @@ export function spawnWorker(p: ProjectRef, options: SpawnWorkerOptions): Result<
   } catch {
     return err('IO_ERROR');
   }
+}
+
+export interface WakeOptions {
+  /** The environment of the process that asks. */
+  readonly env: NodeJS.ProcessEnv;
+  /** The bin that the worker runs. With none, only the flag is raised. */
+  readonly entry?: string | undefined;
+  readonly table?: AgentTable;
+  readonly spawn?: SpawnFunction;
+}
+
+/**
+ * Ask for the new text of other agents, for a process that serves one of them: raise the wake flag, and start a worker
+ * if none is alive. A flag or a start that fails is left to the next one. The project of such a process comes from its
+ * folder only, so no other folder name goes to the worker.
+ */
+export function wakeReader(p: ProjectRef, reason: StartReason, { env, entry, table, spawn }: WakeOptions): void {
+  raiseWake(p);
+  const worker = workerPidState(p);
+  // A worker that runs finds the flag.
+  if ((worker.ok && worker.value === 'alive') || entry === undefined) return;
+  const { [NAMES.claudeProjectDirEnv]: _ignored, ...rest } = env;
+  spawnWorker(p, {
+    entry, env: rest, reason, ...(table === undefined ? {} : { table }), ...(spawn === undefined ? {} : { spawn }),
+  });
 }

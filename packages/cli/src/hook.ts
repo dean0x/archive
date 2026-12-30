@@ -1,4 +1,7 @@
-import { hasConsentMark, isManagedProject, logHookError, readConsent, resolveHookProject, writeConsentMark } from '@internal/archive';
+import {
+  hasConsentMark, isManagedProject, logHookError, openAgentStart, readConsent, resolveHookProject, writeConsentMark,
+} from '@internal/archive';
+import type { AgentStartOptions } from '@internal/archive';
 import { ERROR_CODES, HOOK_EVENTS, NAMES, err, ok, parseHookPayload, parseJson } from '@internal/contract';
 import type { ErrorCode, HookEvent, HookHandler, HookPayload, ProjectRef, Result } from '@internal/contract';
 import { registry } from './registry.js';
@@ -99,14 +102,68 @@ export async function dispatchHook(
   return `${JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: context.join('\n') } })}\n`;
 }
 
-export function runHook(event: string | undefined, input: Result<string>): Promise<string | undefined> {
-  const output = dispatchHook(event, input, process.env[NAMES.claudeProjectDirEnv], {
-    registry, consentPath: process.env[NAMES.consentFileEnv],
-    resolveProject: (dir, payload) => resolveHookProject(dir, payload, process.env[NAMES.claudeConfigDirEnv]),
-    logError: logHookError,
-  });
+/** The last guard of a hook process: work that does not end in time ends the process with no output. */
+function watched(output: Promise<string | undefined>): Promise<string | undefined> {
   const handlerCount = registry.reduce((sum, entry) => sum + entry.handlers.length, 0);
   // Allow one extra budget for logs and dispatch.
   const watchdog = setTimeout(() => process.exit(0), (handlerCount + 1) * HANDLER_BUDGET_MS).unref();
   return output.finally(() => clearTimeout(watchdog));
+}
+
+export function runHook(event: string | undefined, input: Result<string>): Promise<string | undefined> {
+  return watched(dispatchHook(event, input, process.env[NAMES.claudeProjectDirEnv], {
+    registry, consentPath: process.env[NAMES.consentFileEnv],
+    resolveProject: (dir, payload) => resolveHookProject(dir, payload, process.env[NAMES.claudeConfigDirEnv]),
+    logError: logHookError,
+  }));
+}
+
+/** What the start hook in another agent needs from its caller. The bin passes the real process; a test passes its own. */
+export interface AgentHookContext extends AgentStartOptions {
+  /** The text for the start of a session. */
+  readonly lessons?: (p: ProjectRef, env: NodeJS.ProcessEnv) => string | undefined;
+}
+
+type StartForm = (text: string) => string;
+
+const additionalContext: StartForm = text =>
+  `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } })}\n`;
+
+/** How each agent takes the text of a start hook. An agent with no form here gets no text. */
+const START_FORMS: Readonly<Record<string, StartForm>> = Object.freeze({
+  'qwen-code': additionalContext, 'gemini-cli': additionalContext,
+});
+
+/** The lessons in the form of the agent. A failure gives no text, so that the output is never a part of one. */
+async function startText(agent: string, p: ProjectRef, { env, lessons }: AgentHookContext): Promise<string | undefined> {
+  const form = Object.hasOwn(START_FORMS, agent) ? START_FORMS[agent] : undefined;
+  if (form === undefined) return undefined;
+  try {
+    // Loaded at the first use: only this form of the hook asks curation for the lessons.
+    const read = lessons ?? (await import('@dean0x/curation')).sessionLessons;
+    const text = read(p, env);
+    return text === undefined || text === '' ? undefined : form(text);
+  } catch {
+    return undefined;
+  }
+}
+
+async function dispatchAgentHook(agent: string, input: Result<string>, context: AgentHookContext): Promise<string | undefined> {
+  const start = openAgentStart(agent, input, context);
+  if (!start.ok) return undefined;
+  const output = start.value.loadsText ? await startText(agent, start.value.p, context) : undefined;
+  try {
+    start.value.wake();
+  } catch {
+    // A worker that does not start is left to the next start. The text is ready, and stays.
+  }
+  return output;
+}
+
+/** `hook SessionStart --agent <key>`: the start hook in another agent. It never reports why it gives nothing. */
+export function runAgentHook(
+  agent: string, input: Result<string>,
+  context: AgentHookContext = { env: process.env, cwd: () => process.cwd(), entry: process.argv[1] },
+): Promise<string | undefined> {
+  return watched(dispatchAgentHook(agent, input, context));
 }

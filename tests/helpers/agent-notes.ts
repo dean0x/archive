@@ -1,0 +1,40 @@
+// The notes of a project that another agent can get, and a start of a worker that is only recorded.
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { NAMES } from '@internal/contract';
+import type { SpawnFunction } from '../../packages/archive/src/capture/spawn.js';
+import { encodeIndexFile } from '../../packages/curation/src/core/hook-files.js';
+import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../../packages/curation/src/core/install.js';
+import { CONTEXT_FRAME } from '../../packages/curation/src/core/render.js';
+import { writeGuarded } from '../../packages/curation/src/shell/guarded-file.js';
+import { archive } from '../../packages/curation/src/shell/ports.js';
+import { itemId } from '../../packages/curation/test/fixtures/curation-store.js';
+import { unwrap } from './archive-project.js';
+
+export const NOTE = 'lesson: Run the whole check before a commit.';
+
+/** Give the project the install record and the index file that curation writes. */
+export function withNotes({ root }: { readonly root: string }): void {
+  // Curation uses the built archive, so the reference comes from that module.
+  const p = unwrap(archive.checkActiveProject(root));
+  const record = encodeInstallRecord({ path: '/a/b', dev: '1', ino: '2' });
+  unwrap(archive.writeAnchorSibling(p, INSTALL_RECORD_NAME, record));
+  mkdirSync(join(root, NAMES.dataDir, NAMES.curationDir), { recursive: true, mode: 0o700 });
+  const items = [{ id: itemId('note'), title: 'Title', body: 'Body', why: 'Reason' }];
+  const bytes = encodeIndexFile({ project: p.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}${NOTE}`, items });
+  if (!bytes.ok) throw new Error(bytes.error.code);
+  const written = writeGuarded(p, 'index.json', bytes.value, { archive });
+  if (!written.ok) throw new Error(written.error.code);
+}
+
+/** A process that records each worker start instead of one. A start of the capture worker names its reason. */
+export function workers() {
+  const started: string[] = [];
+  const environments: NodeJS.ProcessEnv[] = [];
+  const spawn: SpawnFunction = (_command, args, options) => {
+    started.push(args.includes(NAMES.captureWorkerCommand) ? `capture ${options.env?.[NAMES.startReasonEnv]}` : 'curation');
+    environments.push({ ...options.env });
+    return { on: () => undefined, unref: () => undefined } as unknown as ReturnType<SpawnFunction>;
+  };
+  return { started, environments, context: { spawn, entry: '/opt/archive/bin.js' } };
+}

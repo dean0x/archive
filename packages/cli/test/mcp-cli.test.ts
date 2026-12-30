@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -15,12 +15,7 @@ import { createIndexer } from '../../archive/src/index/writer.js';
 import { writeProjectMode } from '../../archive/src/install/project-mode.js';
 import { repairAtStart } from '../../archive/src/store/repair.js';
 import { withLock } from '../../archive/src/lock.js';
-import { encodeIndexFile } from '../../curation/src/core/hook-files.js';
-import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../../curation/src/core/install.js';
-import { CONTEXT_FRAME } from '../../curation/src/core/render.js';
-import { itemId } from '../../curation/test/fixtures/curation-store.js';
-import { writeGuarded } from '../../curation/src/shell/guarded-file.js';
-import { archive } from '../../curation/src/shell/ports.js';
+import { NOTE, withNotes, workers } from '../../../tests/helpers/agent-notes.js';
 import { agentSession, replied } from '../../../tests/helpers/agent-session.js';
 import {
   activeTable, initialized, listTools, rootsClient, rootsReply, rootsRequest, servedProject,
@@ -245,32 +240,6 @@ it.each([
   expect(lines(run.stdout)).toEqual(quietReplies);
   expect(snapshot(cwd, [NAMES.gitDir])).toEqual(before);
 });
-
-const NOTE = 'lesson: Run the whole check before a commit.';
-
-/** Give the project the install record and the index file that curation writes. */
-function withNotes({ root }: ServedProject): void {
-  // Curation uses the built archive, so the reference comes from that module.
-  const p = unwrap(archive.checkActiveProject(root));
-  const record = encodeInstallRecord({ path: '/a/b', dev: '1', ino: '2' });
-  unwrap(archive.writeAnchorSibling(p, INSTALL_RECORD_NAME, record));
-  mkdirSync(join(root, NAMES.dataDir, NAMES.curationDir), { recursive: true, mode: 0o700 });
-  const items = [{ id: itemId('note'), title: 'Title', body: 'Body', why: 'Reason' }];
-  const bytes = encodeIndexFile({ project: p.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}${NOTE}`, items });
-  if (!bytes.ok) throw new Error(bytes.error.code);
-  const written = writeGuarded(p, 'index.json', bytes.value, { archive });
-  if (!written.ok) throw new Error(written.error.code);
-}
-
-/** A process that records each worker start instead of one. A start of the capture worker names its reason. */
-function workers() {
-  const started: string[] = [];
-  const spawn: NonNullable<McpContext['spawn']> = (_command, args, options) => {
-    started.push(args.includes(NAMES.captureWorkerCommand) ? `capture ${options.env?.[NAMES.startReasonEnv]}` : 'curation');
-    return { on: () => undefined, unref: () => undefined } as unknown as ReturnType<NonNullable<McpContext['spawn']>>;
-  };
-  return { started, context: { spawn, entry: '/opt/archive/bin.js' } };
-}
 
 /** Run the command for a project with notes. The clock of the hook budget stands still, so a slow machine starts too. */
 async function commandWithWorkers(requests: readonly unknown[], env: Record<string, string> = {}) {

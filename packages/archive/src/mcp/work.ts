@@ -5,9 +5,7 @@ import { AGENT_READERS, LIST_LIMITS } from '../agents/readers.js';
 import type { AgentReader } from '../agents/readers.js';
 import { sessionPlaces } from '../agents/table.js';
 import type { AgentRow, AgentTable } from '../agents/table.js';
-import { raiseWake } from '../agents/wake.js';
-import { workerPidState } from '../capture/pid.js';
-import { spawnWorker } from '../capture/spawn.js';
+import { wakeReader } from '../capture/spawn.js';
 import type { SpawnFunction, StartReason } from '../capture/spawn.js';
 import { scanAllHeaders } from '../store/headers.js';
 import type { Timer } from './rpc.js';
@@ -65,14 +63,8 @@ export function createAgentWork(context: WorkContext, options: WorkOptions): Age
   let knowsNewSession = false;
 
   function wake(reason: StartReason): void {
-    raiseWake(p);
-    const worker = workerPidState(p);
-    // A worker that runs finds the flag.
-    if ((worker.ok && worker.value === 'alive') || options.entry === undefined) return;
-    // The project of the server comes from its folder only, so no other folder name goes to the worker.
-    const { [NAMES.claudeProjectDirEnv]: _ignored, ...env } = options.env;
-    spawnWorker(p, {
-      entry: options.entry, env, reason, table, ...(options.spawn === undefined ? {} : { spawn: options.spawn }),
+    wakeReader(p, reason, {
+      env: options.env, entry: options.entry, table, ...(options.spawn === undefined ? {} : { spawn: options.spawn }),
     });
   }
 
