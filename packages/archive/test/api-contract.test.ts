@@ -13,7 +13,7 @@ import { scanSecrets as scanSpans } from '../src/redact/scan.js';
 import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 
 const PUBLIC_API = [
-  'addSession', 'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'checkSessionPath', 'countHookMiss', 'currentCursor', 'doctor',
+  'addSession', 'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'checkSessionPath', 'copyGroups', 'countHookMiss', 'currentCursor', 'doctor',
   'forgetSessions', 'guardPath', 'handlers',
   'hasConsentMark', 'hookEntries', 'install', 'isManagedProject', 'letInSession', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
   'matchSessions', 'openAgentStart', 'ownedHooks', 'planForget','preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
@@ -67,6 +67,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
     checkActiveProject: [[proxy], 'BAD_INPUT'],
     checkClaudeDir: [[proxy], 'BAD_INPUT'],
     checkSessionPath: [[proxy], 'BAD_INPUT'],
+    copyGroups: [[p, proxy], 'BAD_INPUT'],
     countHookMiss: [[proxy], 'NOT_ACTIVE'],
     currentCursor: [[proxy], 'NOT_ACTIVE'],
     doctor: [[proxy], 'NOT_ACTIVE'],

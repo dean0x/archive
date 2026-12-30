@@ -1,9 +1,9 @@
 // The doors of the package: each heavy module loads by a dynamic import at its first call, so a hook process never
 // loads it. The doors are the recall engine (searchRecall, showRecall), the MCP server (runMcpServer), the maintenance
 // run (planForget, forgetSessions, reindexArchive, rerunRedaction, matchSessions, addSession, letInSession), the
-// feedback writer (appendFeedback) and the secret scan (loadSecretScan).
+// feedback writer (appendFeedback), the secret scan (loadSecretScan) and the copy groups (copyGroups).
 import { err, ok } from '@internal/contract';
-import type { FeedbackInput, ProjectRef, Result } from '@internal/contract';
+import type { FeedbackInput, ProjectRef, Result, SessionId } from '@internal/contract';
 import type { AgentServerOptions } from './mcp/agent.js';
 import type { McpStreams, RecallTools } from './mcp/server.js';
 import type {
@@ -173,6 +173,26 @@ function loadFeedback(): Promise<Result<Feedback>> {
     (): Result<Feedback> => err('INTERNAL'),
   );
   return feedback;
+}
+
+type Copies = typeof import('./agents/copies.js');
+let copies: Promise<Result<Copies>> | undefined;
+
+function loadCopies(): Promise<Result<Copies>> {
+  copies ??= import('./agents/copies.js').then(
+    (loaded): Result<Copies> => ok(loaded),
+    (): Result<Copies> => err('INTERNAL'),
+  );
+  return copies;
+}
+
+/**
+ * Which of 1 to 1,000 sessions count as one source: each with the lowest session id of its group among them. The
+ * module loads the redaction rules. A failed load is `INTERNAL`, never a throw.
+ */
+export async function copyGroups(p: ProjectRef, sessionIds: unknown): Promise<Result<ReadonlyMap<SessionId, SessionId>>> {
+  const loaded = await loadCopies();
+  return loaded.ok ? loaded.value.copyGroups(p, sessionIds) : loaded;
 }
 
 /** Append one feedback event (contract section 6). A failed load of the writer is `INTERNAL`, never a throw. */

@@ -26,8 +26,8 @@ export type { AgentStart, AgentStartOptions } from './agents/start-hook.js';
 export { logHookError } from './errlog.js';
 export { storePath } from './guards.js';
 export {
-  addSession, appendFeedback, forgetSessions, letInSession, loadSecretScan, matchSessions, planForget, reindexArchive,
-  rerunRedaction, runAgentMcpServer, runMcpServer, searchRecall, showRecall,
+  addSession, appendFeedback, copyGroups, forgetSessions, letInSession, loadSecretScan, matchSessions, planForget,
+  reindexArchive, rerunRedaction, runAgentMcpServer, runMcpServer, searchRecall, showRecall,
 } from './lookup.js';
 export type { AgentServerOptions } from './mcp/agent.js';
 export type { AgentTable } from './agents/table.js';
