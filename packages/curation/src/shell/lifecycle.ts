@@ -1,12 +1,14 @@
 import { join, relative } from 'node:path';
-import { ok } from '@internal/contract';
+import { NAMES, ok } from '@internal/contract';
 import type { Doctor, ForgetParticipant, Install, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../core/devflow-config.js';
 import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
 import type { CuratorModel } from '../core/model.js';
+import { openRunnerLine } from '../core/report.js';
 import type { Runner } from '../core/runners.js';
+import { readRunnerState, rowsOf } from './runner-choice.js';
 import { doctor as runDoctor } from './doctor.js';
 import type { DoctorDeps, DoctorReport } from './doctor.js';
 import { git as realGit } from './git.js';
@@ -56,7 +58,9 @@ export interface LifecycleOptions {
 /** The lifecycle of curation, typed with the contract. A curation error code is mapped to a contract code here, and only here. */
 export interface Lifecycle {
   readonly install: Install;
-  readonly setCuratorModel: (p: ProjectRef, model: CuratorModel) => Result<boolean>;
+  /** The line of `init` while no runner is set, or undefined. It reads the two records only. */
+  readonly openRunnerNote: (p: ProjectRef) => string | undefined;
+  readonly setCuratorModel:(p: ProjectRef, model: CuratorModel) => Result<boolean>;
   readonly uninstall: Uninstall;
   readonly doctor: Doctor<DoctorReport>;
   readonly purgeParticipant: PurgeParticipant;
@@ -98,6 +102,11 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
     install: p => {
       const done = installCuration(p, installDeps);
       return toContractResult(done.ok || hasNoAnchor(done) ? ok(undefined) : done);
+    },
+    openRunnerNote: p => {
+      // The mode of `init`, as the install asks it.
+      const state = readRunnerState(p, archive, env()[NAMES.consentFileEnv] !== undefined);
+      return state.ok && state.value.kind === 'open' ? openRunnerLine(rowsOf(state.value.names, options.runners)) : undefined;
     },
     setCuratorModel: (p, model) => toContractResult(setCuratorModel(p, model, base)),
     uninstall: p => toContractResult(uninstallCuration(p, switchEnv)),

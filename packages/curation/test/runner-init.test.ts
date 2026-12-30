@@ -13,6 +13,7 @@ import { executableIdentity } from '../src/shell/executable.js';
 import { git } from '../src/shell/git.js';
 import { install, uninstall } from '../src/shell/install.js';
 import type { InstallDeps, RunnerChoice } from '../src/shell/install.js';
+import { createLifecycle } from '../src/shell/lifecycle.js';
 import { archive, noStages } from '../src/shell/ports.js';
 import { failClosedChildren } from '../src/shell/purge.js';
 import { purgeCuration } from '../src/shell/purge-files.js';
@@ -373,6 +374,42 @@ describe('init with a choice', () => {
 
     good(choose(env, programs, { agent: 'claude-code' }));
     expect(records(env)).toEqual({ claude: claudeValues(env, claude.path), second: undefined });
+  });
+});
+
+describe('the note of an open choice for init', () => {
+  function lifecycleFor(programs: StandIns, env: Record<string, string> = {}) {
+    return createLifecycle({ runners: TABLE, env: () => ({ PATH: programs.path(), ...env }), cwd: () => homedir() });
+  }
+
+  it('is there after each init while no runner is set, and gone when one is set', () => {
+    const env = createTestProject();
+    const programs = standIns();
+    const lifecycle = lifecycleFor(programs);
+    const line = 'Lessons will use the first of Claude Code (Anthropic) or Codex (OpenAI) that is signed in.';
+
+    for (let run = 0; run < 2; run += 1) {
+      expect(lifecycle.install(env.project).ok).toBe(true);
+      expect(lifecycle.openRunnerNote(env.project)).toBe(line);
+    }
+    programs.add('codex');
+    lifecycle.install(env.project);
+
+    expect(lifecycle.openRunnerNote(env.project)).toBeUndefined();
+    expect(programs.starts()).toEqual([]);
+  });
+
+  it('names only Claude Code in a managed init', () => {
+    const env = createTestProject();
+    const lifecycle = lifecycleFor(standIns('codex'), { [NAMES.consentFileEnv]: '/managed/consent.json' });
+
+    lifecycle.install(env.project);
+
+    expect(lifecycle.openRunnerNote(env.project)).toBe('Lessons will use Claude Code (Anthropic) when it is signed in.');
+  });
+
+  it('is absent for a project with no record', () => {
+    expect(lifecycleFor(standIns()).openRunnerNote(createTestProject().project)).toBeUndefined();
   });
 });
 

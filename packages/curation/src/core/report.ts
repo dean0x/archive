@@ -138,6 +138,30 @@ function typeLine(counts: Readonly<Record<ItemType, number>>): string {
   return ITEM_TYPES.map(type => `${type} ${counts[type]}`).join(', ');
 }
 
+/** A program that writes lessons, as a user reads it. */
+export interface RunnerName {
+  readonly agent: string;
+  readonly title: string;
+  readonly company: string;
+}
+
+export const runnerLabel = ({ title, company }: Pick<RunnerName, 'title' | 'company'>): string => `${title} (${company})`;
+
+/** `A`, `A or B`, or `A, B or C`. */
+function alternatives(labels: readonly string[]): string {
+  const last = labels.at(-1) ?? '';
+  return labels.length < 2 ? last : `${labels.slice(0, -1).join(', ')} or ${last}`;
+}
+
+/** What `init` says while no runner is set: a fact and no question. No program gives no line. */
+export function openRunnerLine(runners: readonly RunnerName[]): string | undefined {
+  if (runners.length === 0) return undefined;
+  const named = alternatives(runners.map(runnerLabel));
+  return runners.length === 1
+    ? `Lessons will use ${named} when it is signed in.`
+    : `Lessons will use the first of ${named} that is signed in.`;
+}
+
 /** The advice that the pending forgets call for. An unconfirmed forget needs the archive forget again. */
 export function forgetLines(pending: PendingForgets): readonly string[] {
   const lines: string[] = [];

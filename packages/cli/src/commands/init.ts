@@ -1,6 +1,6 @@
 import { hookEntries, isManagedProject, loadLifecycle, preflightInit } from '@internal/archive';
 import { NAMES, err, ok, parseConsentPath } from '@internal/contract';
-import { setCuratorModel } from '@dean0x/curation';
+import { openRunnerNote, setCuratorModel } from '@dean0x/curation';
 import type { CuratorModel } from '@dean0x/curation';
 import { loadRegistrations } from './load.js';
 import { failure, success } from './types.js';
@@ -8,10 +8,6 @@ import type { CommandContext, CommandResult } from './types.js';
 
 const MCP_FOREIGN = 'An MCP entry with the name of this tool exists and is not ours. It stays as it is. Recall works through the CLI only.';
 const MCP_UNAVAILABLE = 'The MCP entry is not confirmed: the claude command is not on PATH, or it failed. Recall works through the CLI only. Check that claude runs, then run the same command again.';
-const claudeMissing = (): CommandResult => ({ exitCode: 1, stdout: [], stderr: [
-  'NOT_FOUND: The claude command is not on PATH. The archive needs it in a Git project.',
-  'Install Claude Code, or add the folder of claude to PATH. A folder inside the project does not count. Then run the same command again.',
-] });
 const STAND_ALONE_SCOPE = 'the archive stores all sessions of this project, also earlier ones that Claude Code still keeps, and also those from a time when storage was off.';
 const managedInitRefusal = (): CommandResult => ({ exitCode: 1, stdout: [], stderr: [
   `This archive is managed. To use it alone, run archive init --stand-alone. From then on ${STAND_ALONE_SCOPE}`,
@@ -20,10 +16,10 @@ const managedInitRefusal = (): CommandResult => ({ exitCode: 1, stdout: [], stde
 /**
  * `init` (contract 9.1): preflight, the load of each registered module, then, under the install lock,
  * the data folder, the install step of each module, the record and replacement of the hook entries, and the recall
- * MCP registration (9.6). A second run changes nothing and says so. In a Git project, the curation install needs
- * `claude`, and `init` stops without it. The registration never fails `init`: with no `claude`, or with a failed
- * `claude` call, recall stays CLI only and `doctor` reports it. `init` also says so when `claude` gave no answer. An
- * entry with our name that is not ours stays, and `init` says so.
+ * MCP registration (9.6). A second run changes nothing and says so. While no program is set to write the lessons of
+ * a Git project, `init` says which one they will use. The registration never fails `init`: with no `claude`, or with
+ * a failed `claude` call, recall stays CLI only and `doctor` reports it. `init` also says so when `claude` gave no
+ * answer. An entry with our name that is not ours stays, and `init` says so.
  */
 export async function runInit(context: CommandContext, model?: CuratorModel, standAlone = false): Promise<CommandResult> {
   const env = context.env ?? process.env;
@@ -59,7 +55,7 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
   }
   context.afterPreflight?.();
   let mcpNote: string | undefined;
-  let noClaude = false;
+  let runnerNote: string | undefined;
   let managedRefusal = false;
   let modeChanged = false;
   // Both digests are taken under the lock, so that a run by another process cannot move one of them.
@@ -94,12 +90,9 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
     if (managed && current === undefined && !isManagedProject(project.value)) return err('CONCURRENT_CHANGE');
     for (const registration of context.registry) {
       const installed = registration.install(project.value);
-      if (!installed.ok) {
-        // The curation install looks for one thing outside the store: the `claude` file.
-        noClaude = registration.name === NAMES.curationDir && installed.error.code === 'NOT_FOUND';
-        return installed;
-      }
+      if (!installed.ok) return installed;
     }
+    runnerNote = openRunnerNote(project.value);
     let modelChanged = false;
     if (model !== undefined) {
       const configured = setCuratorModel(project.value, model);
@@ -124,11 +117,11 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
     return ok({ unchanged: !modelChanged && after.value === before.value, storeNote: lifecycle.unusedLegacyStoreNote(project.value) });
   });
   if (managedRefusal) return managedInitRefusal();
-  if (noClaude) return claudeMissing();
   if (!done.ok) return managed || standAlone ? waitFailure(done.error.code) : failure(done.error.code);
   const { unchanged, storeNote } = done.value;
   return success(unchanged ? 'already initialized' : 'initialized',
     ...(storeNote === undefined ? [] : [storeNote]),
     ...(modeChanged ? [`From now on ${STAND_ALONE_SCOPE}`] : []),
+    ...(runnerNote === undefined ? [] : [runnerNote]),
     ...(mcpNote === undefined ? [] : [mcpNote]));
 }

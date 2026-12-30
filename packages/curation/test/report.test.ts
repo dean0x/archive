@@ -2,7 +2,7 @@ import { err, ok } from '@internal/contract';
 import type { ArchiveEvent } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
 import {
-  buildShow, buildStatus, formatPurge, formatShow, formatStatus, goneSource, notInstalled, viewSource,
+  buildShow, buildStatus, formatPurge, formatShow, formatStatus, goneSource, notInstalled, openRunnerLine, viewSource,
 } from '../src/core/report.js';
 import type { StatusInput, StoredItemInput } from '../src/core/report.js';
 import type { ItemId } from '../src/core/schema.js';
@@ -215,5 +215,23 @@ describe('purge report', () => {
     expect(text).toContain('unconfirmed forgets: 1 (run the archive forget again)');
     expect(text).toContain('recorded forgets waiting: 1 (run purge again later)');
     expect(text).toContain('a recorded forget is blocked: LOCK_BUSY');
+  });
+});
+
+describe('the line of init for an open choice', () => {
+  const claude = { agent: 'claude-code', title: 'Claude Code', company: 'Anthropic' };
+  const codex = { agent: 'codex', title: 'Codex', company: 'OpenAI' };
+  const pi = { agent: 'pi', title: 'Pi', company: 'Earendil Works' };
+
+  it.each([
+    [[claude, codex], 'Lessons will use the first of Claude Code (Anthropic) or Codex (OpenAI) that is signed in.'],
+    [[claude], 'Lessons will use Claude Code (Anthropic) when it is signed in.'],
+    [[claude, codex, pi], 'Lessons will use the first of Claude Code (Anthropic), Codex (OpenAI) or Pi (Earendil Works) that is signed in.'],
+  ])('names each program with its company, as a fact', (runners, line) => {
+    expect(openRunnerLine(runners)).toBe(line);
+  });
+
+  it('says nothing with no program', () => {
+    expect(openRunnerLine([])).toBeUndefined();
   });
 });

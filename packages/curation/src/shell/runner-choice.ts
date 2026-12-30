@@ -5,6 +5,8 @@ import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../core/install.js';
 import type { InstallRecord } from '../core/install.js';
 import { RUNNER_RECORD_NAME, encodeRunnerRecord, parseRunnerRecord } from '../core/runner-record.js';
 import type { FixedRunnerRecord, RunnerAgent, RunnerRecord } from '../core/runner-record.js';
+import { runnerOf } from '../core/runners.js';
+import type { Runner } from '../core/runners.js';
 import type { ArchivePort } from './ports.js';
 
 // The one place that says which runner a project has, and that changes it. The record of Claude Code and the second
@@ -43,6 +45,10 @@ export function readRunnerState(p: ProjectRef, archive: ReadArchive, managed = i
   const names = record?.names.filter(name => !managed || name === 'claude-code') ?? [];
   return ok(names.length === 0 ? NONE : { kind: 'open', names });
 }
+
+/** The rows of the stored names, in their order. A name with no row is left out. */
+export const rowsOf = (names: readonly RunnerAgent[], table: readonly Runner[] | undefined): readonly Runner[] =>
+  names.flatMap(name => runnerOf(name, table) ?? []);
 
 // ---- the change of the records ----
 
