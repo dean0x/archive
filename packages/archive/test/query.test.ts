@@ -60,11 +60,13 @@ it.each([
 
 it('takes a system row for the kind user only from a session of another agent', () => {
   const user = buildSearch({ query: 'a', limit: 5, kinds: ['user'] });
-  expect(user.sql).toContain("(e.kind IN (?) OR (e.kind = 'system' AND substr(e.session_id, 15, 1) = '8'))");
-  expect(user.params).toEqual(['"a"', 'user']);
+  expect([user.sql.includes('substr(e.session_id'), user.params]).toEqual([false, ['"a"', 'user']]);
+  expect(user.prompts?.sql).toContain("\nAND e.kind = 'system' AND substr(e.session_id, 15, 1) = '8'\n");
+  expect(user.prompts?.params).toEqual(['"a"']);
 
-  // With `system` asked too, or `user` not asked, the named kinds are the whole condition.
+  // With `system` asked too, or `user` not asked, the named kinds are the whole condition, in one statement.
   for (const kinds of [['user', 'system'], ['system'], ['assistant']] as const) {
-    expect(buildSearch({ query: 'a', limit: 5, kinds: [...kinds] }).sql).not.toContain('substr(e.session_id');
+    const query = buildSearch({ query: 'a', limit: 5, kinds: [...kinds] });
+    expect([query.sql.includes('substr(e.session_id'), query.prompts]).toEqual([false, undefined]);
   }
 });

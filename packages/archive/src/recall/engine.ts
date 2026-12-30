@@ -12,7 +12,7 @@ import { readTombstones } from '../store/tombstones.js';
 import { agentRows, asStored, factsOf } from './agent-rows.js';
 import type { RowView } from './agent-rows.js';
 import { buildSearch } from './query.js';
-import type { SearchQuery } from './query.js';
+import type { SearchQuery, SearchStatement } from './query.js';
 import { waitForReader } from './reader-wait.js';
 import type { ReaderWaitChoice } from './reader-wait.js';
 import { renderDeleted, renderEntries } from './render.js';
@@ -122,29 +122,52 @@ interface Filter {
 const asked = (kinds: Filter['kinds'], kind: RecallEntry['kind']): boolean =>
   kinds === undefined || kinds.length === 0 || kinds.includes(kind === 'prompt' ? 'user' : kind);
 
-function collect(reader: IndexReader, query: SearchQuery, { limit, kinds, deleted, viewOf }: Filter): Result<RecallEntry[]> {
-  const page = reader.db.prepare(query.sql);
+/** A hit and its place in the order of the search: the rank, then the event id. */
+interface Hit {
+  readonly entry: RecallEntry;
+  readonly rank: number;
+  readonly id: number;
+}
+
+const byOrder = (a: Hit, b: Hit): number => a.rank - b.rank || a.id - b.id;
+
+/** The first hits of one statement, in its order, from pages of its own. */
+function hitsOf(
+  reader: IndexReader, statement: SearchStatement, copies: Statement, { limit, kinds, deleted, viewOf }: Filter,
+): Result<Hit[]> {
+  const page = reader.db.prepare(statement.sql);
   if (!page.ok) return page;
-  const copies = reader.db.prepare(COPIES);
-  if (!copies.ok) return copies;
-  const hits: RecallEntry[] = [];
+  const hits: Hit[] = [];
   for (let n = 0; n < MAX_PAGES && hits.length < limit; n += 1) {
-    const rows = page.value.all(...query.params, PAGE_ROWS, n * PAGE_ROWS);
+    const rows = page.value.all(...statement.params, PAGE_ROWS, n * PAGE_ROWS);
     if (!rows.ok) return rows;
     for (const row of rows.value) {
       const candidate = toCandidate(row);
       if (candidate === undefined || deleted.has(candidate.sessionId)) continue;
-      const oldest = oldestCopy(copies.value, candidate.sourceUid, deleted);
+      const oldest = oldestCopy(copies, candidate.sourceUid, deleted);
       if (!oldest.ok) return oldest;
       if (oldest.value !== candidate.sessionId) continue;
       const shown = viewOf(candidate.sessionId, candidate.startedAt)(candidate.entry);
       if (shown.replaced || !asked(kinds, shown.entry.kind)) continue;
-      hits.push(shown.entry);
+      hits.push({ entry: shown.entry, rank: Number(row['rank']), id: Number(row['id']) });
       if (hits.length === limit) break;
     }
     if (rows.value.length < PAGE_ROWS) break;
   }
   return ok(hits);
+}
+
+/** The hits of each statement of the query, merged by their order and cut at the limit. */
+function collect(reader: IndexReader, query: SearchQuery, filter: Filter): Result<RecallEntry[]> {
+  const copies = reader.db.prepare(COPIES);
+  if (!copies.ok) return copies;
+  const hits: Hit[] = [];
+  for (const statement of query.prompts === undefined ? [query] : [query, query.prompts]) {
+    const found = hitsOf(reader, statement, copies.value, filter);
+    if (!found.ok) return found;
+    hits.push(...found.value);
+  }
+  return ok(hits.sort(byOrder).slice(0, filter.limit).map(hit => hit.entry));
 }
 
 /**

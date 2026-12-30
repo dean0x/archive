@@ -337,6 +337,29 @@ it('takes no system row of a Claude Code session for the kind user, however many
   expect(found('harbor', { kinds: ['user'] })).toEqual([`[2026-12-14 | ${SESSION_PREFIX}#521 | - | - | user | main]`]);
 });
 
+it('finds a prompt of Claude Code with the kind user behind any number of system rows of another agent', async () => {
+  // Each row of the other agent ranks before the longer prompt, so they fill every page that they are read in.
+  await codex(Array.from({ length: 520 }, (_, i) => said(`harbor ${i}`, { mark: 'no' })));
+  captureIndexed(p, SESSION, [{ text: 'harbor closes at dusk, said a person who typed this', kind: 'user' }]);
+
+  expect(found('harbor', { kinds: ['user'] })).toEqual([`[2026-12-14 | ${SESSION_PREFIX}#1 | - | - | user | main]`]);
+});
+
+it('merges the prompts that are stored as system with the other hits by rank and row, each one time', async () => {
+  // The longer the text, the later it ranks. The last two texts are equal, so the older row comes first.
+  captureIndexed(p, SESSION, ['harbor', 'harbor b b b', 'harbor d d d d d d d'].map(text => ({ text, kind: 'user' as const })));
+  await codex([said('harbor a', { mark: 'claimed' }), said('harbor c c c c c', { mark: 'claimed' }),
+    said('harbor d d d d d d d', { mark: 'claimed' })]);
+  const order = ['harbor', 'harbor a', 'harbor b b b', 'harbor c c c c c', 'harbor d d d d d d d', 'harbor d d d d d d d'];
+  const all = found('harbor');
+
+  expect(bodies(unwrap(search(p, { query: 'harbor', limit: 8, kinds: ['user'] })))).toEqual(order);
+  expect(found('harbor', { kinds: ['user'] })).toEqual(all);
+  expect(new Set(all).size).toBe(6);
+  // The limit cuts after the merge.
+  expect(found('harbor', { kinds: ['user'], limit: 3 })).toEqual(all.slice(0, 3));
+});
+
 it('marks an undone row, and takes the mark away when the row comes back', async () => {
   const branch = [
     named(said('harbor one', { mark: 'typed' }), 'n1'), named(replied('harbor two'), 'n2'),
