@@ -159,6 +159,20 @@ describe('init with other active agents', () => {
     ]);
   });
 
+  it.each([
+    ['does not say', ['.codex/sessions'], 'An MCP entry with the name of this tool exists and is not ours. It stays as it is.'],
+    ['says', [], 'An MCP entry with the name of this tool exists and is not ours. It stays as it is. ' +
+      'Recall works through the CLI only.'],
+  ])('%s that recall works through the CLI only for an entry that is not ours', async (_, folders, line) => {
+    present(...folders);
+    const root = project();
+    claude().seed(root, NAMES.mcpServer, { command: '/usr/bin/true', args: [] });
+
+    const { stdout } = await runInit(context(root));
+
+    expect(stdout.filter(one => one.startsWith('An MCP entry'))).toEqual([line]);
+  });
+
   it('keeps that sentence when no other agent has our entry', async () => {
     claude().mode({ getFails: true, addFails: true });
     const root = project();

@@ -8,11 +8,13 @@ import { loadRegistrations } from './load.js';
 import { failure, success } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
 
-const MCP_FOREIGN = 'An MCP entry with the name of this tool exists and is not ours. It stays as it is. Recall works through the CLI only.';
 /** `cliOnly`: no other agent has our entry either. */
+const cliOnlyLine = (cliOnly: boolean): readonly string[] => (cliOnly ? ['Recall works through the CLI only.'] : []);
+const mcpForeign = (cliOnly: boolean): string =>
+  ['An MCP entry with the name of this tool exists and is not ours. It stays as it is.', ...cliOnlyLine(cliOnly)].join(' ');
 const mcpUnavailable = (cliOnly: boolean): string => [
   'The MCP entry is not confirmed: the claude command is not on PATH, or it failed.',
-  ...(cliOnly ? ['Recall works through the CLI only.'] : []),
+  ...cliOnlyLine(cliOnly),
   'Check that claude runs, then run the same command again.',
 ].join(' ');
 const STAND_ALONE_SCOPE = 'the archive stores all sessions of this project, also earlier ones that Claude Code still keeps, and also those from a time when storage was off.';
@@ -92,8 +94,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     }
   }
   context.afterPreflight?.();
-  let mcpNote: string | undefined;
-  let mcpUnconfirmed = false;
+  let mcpState: 'foreign' | 'unavailable' | undefined;
   let joined: Joined | undefined;
   let runnerNote: string | undefined;
   let managedRefusal = false;
@@ -152,8 +153,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     const registered = lifecycle.registerMcp(
       project.value.root, { node: context.node, entry: context.entry }, { env },
     );
-    if (registered === 'foreign') mcpNote = MCP_FOREIGN;
-    mcpUnconfirmed = registered === 'unavailable';
+    if (registered === 'foreign' || registered === 'unavailable') mcpState = registered;
     if (standAlone && current !== undefined && isManagedProject(current)) {
       const switched = lifecycle.withInitMainLock(project.value, () => lifecycle.writeProjectMode(project.value, false));
       if (!switched.ok) return switched;
@@ -176,7 +176,8 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
   if (managedRefusal) return managedInitRefusal();
   if (!done.ok) return managed || standAlone ? waitFailure(done.error.code) : failure(done.error.code);
   const { unchanged, storeNote } = done.value;
-  if (mcpUnconfirmed) mcpNote = mcpUnavailable(joined === undefined || !hasMcpEntry(joined));
+  const note = mcpState === 'foreign' ? mcpForeign : mcpUnavailable;
+  const mcpNote = mcpState === undefined ? undefined : note(joined === undefined || !hasMcpEntry(joined));
   return success(unchanged ? 'already initialized' : 'initialized',
     ...(storeNote === undefined ? [] : [storeNote]),
     ...(modeChanged ? [`From now on ${STAND_ALONE_SCOPE}`] : []),
