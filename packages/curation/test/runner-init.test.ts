@@ -416,6 +416,38 @@ describe('the note of an open choice for init', () => {
   });
 });
 
+describe('the note of a set program that is not on the search path', () => {
+  const lifecycleFor = (programs: StandIns) =>
+    createLifecycle({ runners: TABLE, env: () => ({ PATH: programs.path() }), cwd: () => homedir() });
+
+  it('names the program of the runner, keeps its record and starts nothing', () => {
+    const env = createTestProject();
+    const programs = standIns('codex');
+    good(install(env.project, depsFor(programs)));
+    const before = records(env);
+    const lifecycle = lifecycleFor(standIns());
+
+    expect(lifecycle.install(env.project).ok).toBe(true);
+
+    expect(lifecycle.missingRunnerNote(env.project))
+      .toBe('Codex is not on the search path. The lessons wait. Correct your PATH, then run archive init again.');
+    expect(records(env)).toEqual(before);
+    expect(lifecycleFor(programs).missingRunnerNote(env.project)).toBeUndefined();
+    expect(programs.starts()).toEqual([]);
+  });
+
+  it.each([
+    ['no record', false],
+    ['an open choice', true],
+  ])('is absent with %s', (_, installed) => {
+    const env = createTestProject();
+    const lifecycle = lifecycleFor(standIns());
+    if (installed) expect(lifecycle.install(env.project).ok).toBe(true);
+
+    expect(lifecycle.missingRunnerNote(env.project)).toBeUndefined();
+  });
+});
+
 describe('the writer transaction of the records', () => {
   /** Hold the writer lock of the store in another process, as a worker in its commit does. */
   async function locked<T>(env: TestProject, run: () => T): Promise<T> {

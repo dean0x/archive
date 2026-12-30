@@ -6,7 +6,7 @@ import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
 import type { CuratorModel } from '../core/model.js';
-import { openRunnerLine, writerLine } from '../core/report.js';
+import { missingRunnerLine, openRunnerLine, writerLine } from '../core/report.js';
 import { RUNNERS, runnerOf } from '../core/runners.js';
 import type { Runner } from '../core/runners.js';
 import { readRunnerState, rowsOf } from './runner-choice.js';
@@ -64,6 +64,8 @@ export interface Lifecycle {
   readonly openRunnerNote: (p: ProjectRef) => string | undefined;
   /** The line of `init` about the runner that is set, or undefined: none is set, or this version has no row for it. */
   readonly writerNote: (p: ProjectRef) => string | undefined;
+  /** The line of `init` while the program of the set runner is not on the search path, or undefined. */
+  readonly missingRunnerNote: (p: ProjectRef) => string | undefined;
   readonly setCuratorModel: (p: ProjectRef, model: CuratorModel) => Result<boolean>;
   /** The names that `init --curator` takes in this version. */
   readonly curatorNames: () => readonly string[];
@@ -114,6 +116,13 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
   };
   /** The mode of `init`, as the install asks it. */
   const initRunner = (p: ProjectRef) => readRunnerState(p, archive, env()[NAMES.consentFileEnv] !== undefined);
+  /** The row and the record of the set runner. `undefined`: none is set, or this version has no row for it. */
+  const fixedRunner = (p: ProjectRef) => {
+    const state = initRunner(p);
+    if (!state.ok || state.value.kind !== 'fixed') return undefined;
+    const row = runnerOf(state.value.agent, options.runners);
+    return row === undefined ? undefined : { row, record: state.value.record };
+  };
   const lifecycle: Lifecycle = {
     install: p => {
       const done = installCuration(p, installDeps);
@@ -124,10 +133,14 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
       return state.ok && state.value.kind === 'open' ? openRunnerLine(rowsOf(state.value.names, options.runners)) : undefined;
     },
     writerNote: p => {
-      const state = initRunner(p);
-      if (!state.ok || state.value.kind !== 'fixed') return undefined;
-      const row = runnerOf(state.value.agent, options.runners);
-      return row === undefined ? undefined : writerLine(row, state.value.record?.provider ?? null);
+      const fixed = fixedRunner(p);
+      return fixed === undefined ? undefined : writerLine(fixed.row, fixed.record?.provider ?? null);
+    },
+    missingRunnerNote: p => {
+      const fixed = fixedRunner(p);
+      if (fixed === undefined) return undefined;
+      const found = findRunner(p, installDeps, fixed.row.agent);
+      return !found.ok && found.error.code === 'NOT_FOUND' ? missingRunnerLine(fixed.row) : undefined;
     },
     setCuratorModel: (p, model) => toContractResult(setCuratorModel(p, model, base)),
     curatorNames: () => (options.runners ?? RUNNERS).map(row => row.agent),

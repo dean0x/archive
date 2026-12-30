@@ -96,6 +96,8 @@ export const install: Install = p => step(lifecycle => lifecycle.install(p));
 export const openRunnerNote = (p: ProjectRef): string | undefined => loaded?.openRunnerNote(p);
 /** The line of `init` about the runner that is set. A call before the load gives none. */
 export const writerNote = (p: ProjectRef): string | undefined => loaded?.writerNote(p);
+/** The line of `init` while the program of the set runner is not found. A call before the load gives none. */
+export const missingRunnerNote = (p: ProjectRef): string | undefined => loaded?.missingRunnerNote(p);
 export const setCuratorModel = (p: ProjectRef, model: CuratorModel): Result<boolean> =>
   step(lifecycle => lifecycle.setCuratorModel(p, model));
 /** The names that `init --curator` takes in this version. A call before the load gives none. */

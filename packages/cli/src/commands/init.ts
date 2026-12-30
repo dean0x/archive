@@ -1,6 +1,8 @@
 import { hookEntries, isManagedProject, loadLifecycle, preflightInit } from '@internal/archive';
 import { NAMES, err, ok, parseConsentPath } from '@internal/contract';
-import { chooseCurator, curatorNames, findCurator, openRunnerNote, setCuratorModel, writerNote } from '@dean0x/curation';
+import {
+  chooseCurator, curatorNames, findCurator, missingRunnerNote, openRunnerNote, setCuratorModel, writerNote,
+} from '@dean0x/curation';
 import type { CuratorModel } from '@dean0x/curation';
 import { foundLines, hasMcpEntry, olderLines, problemLines } from './join-lines.js';
 import type { Joined } from './join-lines.js';
@@ -97,6 +99,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
   let mcpState: 'foreign' | 'unavailable' | undefined;
   let joined: Joined | undefined;
   let runnerNote: string | undefined;
+  let missingNote: string | undefined;
   let managedRefusal = false;
   let modeChanged = false;
   // Both digests are taken under the lock, so that a run by another process cannot move one of them.
@@ -141,6 +144,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
       if (!installed.ok) return installed;
     }
     runnerNote = openRunnerNote(project.value);
+    missingNote = missingRunnerNote(project.value);
     let modelChanged = false;
     if (model !== undefined) {
       const configured = setCuratorModel(project.value, model);
@@ -183,6 +187,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     ...(modeChanged ? [`From now on ${STAND_ALONE_SCOPE}`] : []),
     ...(joined === undefined ? [] : foundLines(joined)),
     ...(runnerNote === undefined ? [] : [runnerNote]),
+    ...(missingNote === undefined ? [] : [missingNote]),
     ...(joined === undefined ? [] : olderLines(joined)),
     ...(mcpNote === undefined ? [] : [mcpNote]),
     ...(joined === undefined ? [] : problemLines(joined)));

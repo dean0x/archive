@@ -109,6 +109,41 @@ describe('the arguments of init', () => {
   });
 });
 
+describe('init with a set program that is not on the search path', () => {
+  const gone = (name: string): string =>
+    `${name} is not on the search path. The lessons wait. Correct your PATH, then run archive init again.`;
+  const waits = (stdout: readonly string[]) => stdout.filter(line => line.includes('not on the search path'));
+
+  it('keeps the record and says so, also when it is already initialized', async () => {
+    await init([]);
+    const before = readFileSync(record(INSTALL_RECORD_NAME), 'utf8');
+    vi.stubEnv('PATH', '/usr/bin:/bin');
+
+    const second = await init([]);
+
+    expect(second).toMatchObject({ exitCode: 0, stderr: [] });
+    expect(second.stdout[0]).toBe('already initialized');
+    expect(waits(second.stdout)).toEqual([gone('Claude Code')]);
+    expect(readFileSync(record(INSTALL_RECORD_NAME), 'utf8')).toBe(before);
+  });
+
+  it('gives no such line while the program is there', async () => {
+    await init([]);
+
+    expect(waits((await init([])).stdout)).toEqual([]);
+  });
+
+  it('gives no such line for a project with no curation', async () => {
+    const plain = emptyRoot(false);
+    made.push(plain);
+    vi.stubEnv('PATH', '/usr/bin:/bin');
+
+    const run = await init([], plain);
+
+    expect([run.exitCode, waits(run.stdout)]).toEqual([0, []]);
+  });
+});
+
 describe('init with no program of an agent on this machine', () => {
   const lessons = 'Lessons will use Claude Code (Anthropic) when it is signed in.';
   const run = (...command: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', bin, ...command], {

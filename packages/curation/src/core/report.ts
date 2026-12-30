@@ -1,3 +1,4 @@
+import { CLI_COMMAND_NAME } from '@internal/contract';
 import type { ArchiveEvent, ErrorCode, Result } from '@internal/contract';
 import { DAILY_USAGE_UNAVAILABLE } from './daily-budget.js';
 import type { DailyUsage } from './daily-budget.js';
@@ -204,6 +205,11 @@ export function openRunnerLine(runners: readonly RunnerName[]): string | undefin
   return runners.length === 1
     ? `Lessons will use ${named} when it is signed in.`
     : `Lessons will use the first of ${named} that is signed in.`;
+}
+
+/** What `init` says when the program of the set runner is not on the search path. */
+export function missingRunnerLine({ title }: Pick<RunnerName, 'title'>): string {
+  return `${title} is not on the search path. The lessons wait. Correct your PATH, then run ${CLI_COMMAND_NAME} init again.`;
 }
 
 /** What `init` says about a runner that is set: its company gets excerpts of the sessions. */
