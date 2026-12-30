@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { err, isStoredNativeId, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result, SourceOffsets } from '@internal/contract';
-import { readSourceHead, statPath, withSourceHandle } from '../fsx.js';
+import { statPath, withSourceHandle } from '../fsx.js';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
 import type { SourceLine } from '../parser/source-reader.js';
-import { fileChunks, openFiles } from './files.js';
+import { fileChunks, openFiles, readSideJson } from './files.js';
 import type { NamedFile, OpenedFile } from './files.js';
 import type { FormRead, FormRow, FormSession, FormSource, FormTime } from './form.js';
 import { openLineFile } from './lines.js';
@@ -135,10 +135,9 @@ function readIndex(path: string, key: Buffer): Result<Index> {
 export function readKimiSession(path: string, key: Buffer): Result<KimiSession> {
   const file = kimiFile(path);
   if (file === undefined || file.agent !== 'main') return err('BAD_INPUT');
-  const bytes = readSourceHead(join(file.sessionFolder, 'state.json'), MAX_STATE_BYTES);
-  if (!bytes.ok) return bytes;
-  const parsed = parseJson(bytes.value.toString('utf8'));
-  const state = parsed.ok ? fieldsOf(parsed.value) : undefined;
+  const json = readSideJson(join(file.sessionFolder, 'state.json'), MAX_STATE_BYTES);
+  if (!json.ok) return json;
+  const state = fieldsOf(json.value);
   const startedAt = isoOf(state?.['createdAt']);
   if (state?.['id'] !== file.nativeId || state['version'] !== STATE_VERSION || startedAt === undefined) {
     return err('BAD_INPUT');

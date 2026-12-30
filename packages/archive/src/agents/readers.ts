@@ -71,6 +71,8 @@ export interface AgentReader {
   source(session: ListedSession, key: Buffer): Result<FormSource>;
   /** The name of the file that made `head` or `source` give `INPUT_TOO_LARGE`, else `undefined`. */
   tooLarge(session: ListedSession, key: Buffer): string | undefined;
+  /** True if the start of a session is read from a file beside it too, which is not one of its `files`. */
+  readonly readsBeside?: boolean;
 }
 
 export interface FileList {
@@ -239,6 +241,7 @@ function kimiSessions(files: readonly ListedFile[]): readonly ListedSession[] {
 const kimiReader = (agent: AgentKey): AgentReader => ({
   agent,
   version: KIMI_READER,
+  readsBeside: true,
   list(places, limits) {
     const { files, limited } = listFiles(places, name => name === 'wire.jsonl', limits);
     return ok({ sessions: kimiSessions(files), limited });
@@ -309,6 +312,7 @@ function geminiSessionId(file: ListedFile): string | undefined {
 const geminiReader = (agent: AgentKey): AgentReader => ({
   agent,
   version: GEMINI_READER,
+  readsBeside: true,
   list(places, limits) {
     const { files, limited } = listFiles(places, name => name.endsWith('.jsonl'), limits);
     return ok({ sessions: eachFile(files, geminiSessionId), limited });

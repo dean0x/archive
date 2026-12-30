@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { err, isStoredNativeId, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
-import { readSourceHead } from '../fsx.js';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
 import type { SourceLine } from '../parser/source-reader.js';
 import { LISTED_FILE_DROP } from '../redact/secret-files.js';
+import { readSideJson } from './files.js';
 import type { FormChunk, FormRead, FormRow, FormSession, FormSource } from './form.js';
 import { openLineFile } from './lines.js';
 import type { LineFile } from './lines.js';
@@ -86,10 +86,9 @@ function geminiFile(path: string): { readonly data: string; readonly slug: strin
  * opened.
  */
 function projectOf(data: string, slug: string, hash: string): Result<string> {
-  const bytes = readSourceHead(join(data, 'projects.json'), MAX_MAP_BYTES);
-  if (!bytes.ok) return bytes;
-  const map = parseJson(bytes.value.toString('utf8'));
-  const projects = map.ok ? fieldsOf(fieldsOf(map.value)?.['projects']) : undefined;
+  const map = readSideJson(join(data, 'projects.json'), MAX_MAP_BYTES);
+  if (!map.ok) return map;
+  const projects = fieldsOf(fieldsOf(map.value)?.['projects']);
   const found = Object.entries(projects ?? {}).filter(([, name]) => name === slug).map(([path]) => path);
   const [path] = found;
   return found.length === 1 && path !== undefined && isHomePath(path) &&

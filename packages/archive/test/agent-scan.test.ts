@@ -1594,6 +1594,62 @@ describe('the scan', () => {
         .toEqual([1, 'none']);
     });
 
+    /** A reader that reads a file beside each session too, which can be gone or half written while `broken` is true. */
+    function beside(version = '1') {
+      const reader = invented('codex', [{ id: thread(1), start: AFTER }], [], { version });
+      const state = { broken: true, heads: 0, sources: 0 };
+      const made: AgentReader = {
+        ...reader, readsBeside: true,
+        head: (session, key) => {
+          state.heads += 1;
+          return state.broken ? err('CONCURRENT_CHANGE') : reader.head(session, key);
+        },
+        source: (session, key) => {
+          state.sources += 1;
+          return state.broken ? err('CONCURRENT_CHANGE') : reader.source(session, key);
+        },
+      };
+      return { state, readers: [made] };
+    }
+
+    it('takes a new session after the file beside it was broken in one pass', async () => {
+      init();
+      const { state, readers } = beside();
+
+      await run({ readers });
+      state.broken = false;
+      await run({ readers });
+
+      expect(stored(1)).toEqual([true]);
+    });
+
+    it('stops after 20 tries for a new session whose file beside it stays broken', async () => {
+      init();
+      const { state, readers } = beside();
+
+      for (let pass = 0; pass < MAX_GIT_TRIES + 3; pass += 1) await run({ readers });
+
+      expect([state.heads, state.sources]).toEqual([MAX_GIT_TRIES, 0]);
+    });
+
+    it('reads a stored session again after the file beside it was broken, and stops after 20 tries', async () => {
+      init();
+      const first = beside();
+      first.state.broken = false;
+      await run({ readers: first.readers });
+      const { state, readers } = beside('2');
+
+      await run({ readers });
+      await run({ readers });
+      state.broken = false;
+      await run({ readers });
+      expect(entries().map(entry => entry.kind === 'ours' && entry.state)).toEqual(['done']);
+      const next = beside('3');
+      for (let pass = 0; pass < MAX_GIT_TRIES + 3; pass += 1) await run({ readers: next.readers });
+
+      expect(next.state.sources + next.state.heads).toBe(MAX_GIT_TRIES);
+    });
+
     it('keeps the unknown rows of a session after a read that failed', async () => {
       init();
       const session = [{ id: thread(1), start: AFTER, rows: [said('Invented request.'), notKnown] }];

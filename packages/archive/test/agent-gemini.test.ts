@@ -405,16 +405,17 @@ describe('the head of a session', () => {
   });
 
   it.each([
-    ['names no folder of the session', () => mapped({ [p.root]: 'another' })],
-    ['names two projects for the folder', () => mapped({ [p.root]: SLUG, '/invented/other': SLUG })],
-    ['names a project with another hash', () => mapped({ '/invented/other': SLUG })],
-    ['is no JSON', () => writeFileSync(join(data(), 'projects.json'), 'Invented text')],
-    ['is not there', () => rmSync(join(data(), 'projects.json'))],
-  ])('is an error when the project map %s', (_name, change) => {
+    ['names no folder of the session', 'BAD_INPUT', () => mapped({ [p.root]: 'another' })],
+    ['names two projects for the folder', 'BAD_INPUT', () => mapped({ [p.root]: SLUG, '/invented/other': SLUG })],
+    ['names a project with another hash', 'BAD_INPUT', () => mapped({ '/invented/other': SLUG })],
+    ['is no JSON', 'CONCURRENT_CHANGE', () => writeFileSync(join(data(), 'projects.json'), 'Invented text')],
+    ['is not there', 'CONCURRENT_CHANGE', () => rmSync(join(data(), 'projects.json'))],
+    ['is over its limit', 'INPUT_TOO_LARGE', () => mapped({ [p.root]: SLUG, [`/invented/${'x'.repeat(1024 * 1024)}`]: 'y' })],
+  ])('gives when the project map %s the code %s', (_name, code, change) => {
     const file = write(conversation());
     change();
 
-    expect(readGeminiSession(file, key()).ok).toBe(false);
+    expect(readGeminiSession(file, key())).toMatchObject({ ok: false, error: { code } });
   });
 
   it('is an error for a file that is not below a chats folder of a project folder', () => {

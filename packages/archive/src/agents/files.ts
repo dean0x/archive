@@ -1,5 +1,6 @@
-import { err, ok } from '@internal/contract';
+import { err, ok, parseJson } from '@internal/contract';
 import type { Result, SourceOffsets } from '@internal/contract';
+import { readSourceHead, statPath } from '../fsx.js';
 import type { SourceLine } from '../parser/source-reader.js';
 import type { FormChunk, FormFile, FormRow } from './form.js';
 import { openLineFile } from './lines.js';
@@ -27,6 +28,21 @@ export interface OpenedFile<F extends NamedFile> {
 export interface OpenedFiles<F extends NamedFile> {
   readonly fromStart: boolean;
   readonly files: readonly OpenedFile<F>[];
+}
+
+/**
+ * A JSON file beside a session. Its program writes it again from time to time, so a file that is not there or is no
+ * JSON gives a code that passes, and a later scan tries again. A file over its limit gives `INPUT_TOO_LARGE`.
+ */
+export function readSideJson(path: string, maxBytes: number): Result<unknown> {
+  const stat = statPath(path);
+  if (!stat.ok) return stat;
+  if (stat.value === undefined) return err('CONCURRENT_CHANGE');
+  if (stat.value.size > BigInt(maxBytes)) return err('INPUT_TOO_LARGE');
+  const bytes = readSourceHead(path, maxBytes);
+  if (!bytes.ok) return bytes.error.code === 'NOT_FOUND' ? err('CONCURRENT_CHANGE') : bytes;
+  const parsed = parseJson(bytes.value.toString('utf8'));
+  return parsed.ok ? parsed : err('CONCURRENT_CHANGE');
 }
 
 /** Open the files in the order in which they are read. */

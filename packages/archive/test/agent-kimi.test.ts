@@ -640,6 +640,22 @@ describe('the facts of a session', () => {
     expect(unwrap(readKimiSession(path, key())).cwd).toBe(p.root);
   });
 
+  const state = (value: string): void => writeFileSync(join(sessionDir(), 'state.json'), value);
+
+  it.each([
+    ['is not there', 'CONCURRENT_CHANGE', () => rmSync(join(sessionDir(), 'state.json'))],
+    ['is empty', 'CONCURRENT_CHANGE', () => state('')],
+    ['is cut', 'CONCURRENT_CHANGE', () => state('{"id":')],
+    ['is over its limit', 'INPUT_TOO_LARGE', () => state(JSON.stringify(stateOf({ title: 'x'.repeat(1024 * 1024) })))],
+    ['names another session', 'BAD_INPUT', () => state(JSON.stringify(stateOf({ id: FORK })))],
+    ['is no object', 'BAD_INPUT', () => state('[]')],
+  ])('gives for a state that %s the code %s', (_name, code, change) => {
+    const path = session([user('Invented prompt.')]);
+    change();
+
+    expect(readKimiSession(path, key())).toMatchObject({ ok: false, error: { code } });
+  });
+
   const broken: ReadonlyArray<readonly [string, () => void]> = [
     ['the index names another folder', () => appendFileSync(join(home, 'session_index.jsonl'), text([indexRow(SESSION, '/other')]))],
     ['neither names a folder', () => {
