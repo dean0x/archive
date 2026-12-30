@@ -74,7 +74,7 @@ export function curatorStatus(
       const row = runnerOf(agent, table);
       return {
         state: 'fixed', agent, title: row?.title ?? null, company: row?.company ?? null,
-        provider: record?.provider ?? null, waitCode,
+        provider: record?.provider ?? null, waitCode, ...mark,
       };
     }
     default: {

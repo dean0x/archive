@@ -139,10 +139,18 @@ describe('the runner in status', () => {
     expect(linesOf(managedEnv(env), [])).toEqual(['curator: no curator is set']);
   });
 
-  it('gives the name of an agent that has no row here', () => {
+  it('gives the name of an agent that has no row here, and the command that sets one that works', () => {
     const env = installed(standIns('codex'), { agent: 'codex' });
 
-    expect(linesOf(env, [CLAUDE_CODE])).toEqual(['curator: codex']);
+    expect(linesOf(env, [CLAUDE_CODE])).toEqual([
+      'curator: codex. This version can not use it. Run archive init --curator claude-code.',
+    ]);
+  });
+
+  it('names no command in a managed project', () => {
+    const env = installed(standIns('claude'));
+
+    expect(linesOf(managedEnv(env), [])).toEqual(['curator: claude-code']);
   });
 
   it('gives the code of a damaged record and still reports', () => {

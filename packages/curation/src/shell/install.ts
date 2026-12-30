@@ -109,12 +109,23 @@ function providerFits(agent: RunnerAgent, provider: string | undefined): boolean
   return agent === 'pi' ? parseCuratorModel(provider).ok : provider === undefined;
 }
 
+/**
+ * The program of the runner with this name, on the search path. It needs only the root of the project and writes
+ * nothing. A name with no row is `BAD_INPUT`.
+ */
+export function findRunner(
+  p: Pick<ProjectRef, 'root'>, deps: Pick<InstallDeps, 'env' | 'runners'>, agent: string,
+): ShellResult<InstallRecord> {
+  const row = runnerOf(agent, deps.runners);
+  return row === undefined ? err('BAD_INPUT') : locateProgram(p, row.program, deps.env().PATH);
+}
+
 function planChoice(p: ProjectRef, deps: InstallDeps, choice: RunnerChoice, managed: boolean): ShellResult<RecordChange> {
   const row = runnerOf(choice.agent, deps.runners);
   if (row === undefined || !providerFits(row.agent, choice.provider) || (managed && row.agent !== 'claude-code')) {
     return err('BAD_INPUT');
   }
-  const found = locateProgram(p, row.program, deps.env().PATH);
+  const found = findRunner(p, deps, row.agent);
   return found.ok ? ok(programChange(row.agent, found.value, choice.provider)) : found;
 }
 

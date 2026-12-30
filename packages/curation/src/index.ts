@@ -13,6 +13,8 @@ import type { NotesContext } from './shell/notes.js';
 
 export { parseCuratorModel } from './core/model.js';
 export type { CuratorModel } from './core/model.js';
+/** The names of a curator. A version can have a row for only some of them. */
+export { RUNNER_AGENTS } from './core/runner-record.js';
 
 // The light entry of the package. The cli loads it on the hook path, so it loads no `node:sqlite`, no store and no
 // worker thread. Everything that needs them is a dynamic import, which only a command that needs it runs.
@@ -98,6 +100,13 @@ export const openRunnerNote = (p: ProjectRef): string | undefined => loaded?.ope
 export const writerNote = (p: ProjectRef): string | undefined => loaded?.writerNote(p);
 export const setCuratorModel = (p: ProjectRef, model: CuratorModel): Result<boolean> =>
   step(lifecycle => lifecycle.setCuratorModel(p, model));
+/** The names that `init --curator` takes in this version. A call before the load gives none. */
+export const curatorNames = (): readonly string[] => loaded?.curatorNames() ?? [];
+export const findCurator = (p: Pick<ProjectRef, 'root'>, agent: string): Result<void> =>
+  step(lifecycle => lifecycle.findCurator(p, agent));
+/** `init --curator`: set this curator before the install of the modules, which then finds it set. */
+export const chooseCurator = (p: ProjectRef, agent: string): Result<boolean> =>
+  step(lifecycle => lifecycle.chooseCurator(p, agent));
 export const uninstall: Uninstall = p => step(lifecycle => lifecycle.uninstall(p));
 
 export const purge: PurgeParticipant = Object.freeze<PurgeParticipant>({

@@ -7,14 +7,14 @@ import type { ShellResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
 import type { CuratorModel } from '../core/model.js';
 import { openRunnerLine, writerLine } from '../core/report.js';
-import { runnerOf } from '../core/runners.js';
+import { RUNNERS, runnerOf } from '../core/runners.js';
 import type { Runner } from '../core/runners.js';
 import { readRunnerState, rowsOf } from './runner-choice.js';
 import { doctor as runDoctor } from './doctor.js';
 import type { DoctorDeps, DoctorReport } from './doctor.js';
 import { git as realGit } from './git.js';
 import type { GitPort } from './git.js';
-import { install as installCuration, uninstall as uninstallCuration, validateExecutable as validateRecord } from './install.js';
+import { findRunner, install as installCuration, uninstall as uninstallCuration, validateExecutable as validateRecord } from './install.js';
 import type { EnvMap, InstallDeps } from './install.js';
 import { createReleaseWait } from './children.js';
 import { setCuratorModel } from './model-config.js';
@@ -64,6 +64,12 @@ export interface Lifecycle {
   /** The line of `init` about the runner that is set, or undefined: none is set, or this version has no row for it. */
   readonly writerNote: (p: ProjectRef) => string | undefined;
   readonly setCuratorModel: (p: ProjectRef, model: CuratorModel) => Result<boolean>;
+  /** The names that `init --curator` takes in this version. */
+  readonly curatorNames: () => readonly string[];
+  /** Is the program of this curator there? It writes nothing, so `init` can ask before its first write. */
+  readonly findCurator: (p: Pick<ProjectRef, 'root'>, agent: string) => Result<void>;
+  /** Set the curator that the user names, with the install of curation. True when a record changed. */
+  readonly chooseCurator: (p: ProjectRef, agent: string) => Result<boolean>;
   readonly uninstall: Uninstall;
   readonly doctor: Doctor<DoctorReport>;
   readonly purgeParticipant: PurgeParticipant;
@@ -122,6 +128,15 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
       return row === undefined ? undefined : writerLine(row, state.value.record?.provider ?? null);
     },
     setCuratorModel: (p, model) => toContractResult(setCuratorModel(p, model, base)),
+    curatorNames: () => (options.runners ?? RUNNERS).map(row => row.agent),
+    findCurator: (p, agent) => {
+      const found = findRunner(p, installDeps, agent);
+      return toContractResult(found.ok ? ok(undefined) : found);
+    },
+    chooseCurator: (p, agent) => {
+      const done = installCuration(p, installDeps, { agent });
+      return toContractResult(done.ok ? ok(done.value.record === 'written') : done);
+    },
     uninstall: p => toContractResult(uninstallCuration(p, switchEnv)),
     doctor: p => runDoctor(p, doctorDeps),
     purgeParticipant: Object.freeze<PurgeParticipant>({ purge: p => toContractResult(purgeCuration(p, purgeDeps)) }),

@@ -1,6 +1,6 @@
 import { hookEntries, isManagedProject, loadLifecycle, preflightInit } from '@internal/archive';
 import { NAMES, err, ok, parseConsentPath } from '@internal/contract';
-import { openRunnerNote, setCuratorModel, writerNote } from '@dean0x/curation';
+import { chooseCurator, curatorNames, findCurator, openRunnerNote, setCuratorModel, writerNote } from '@dean0x/curation';
 import type { CuratorModel } from '@dean0x/curation';
 import { foundLines, hasMcpEntry, olderLines, problemLines } from './join-lines.js';
 import type { Joined } from './join-lines.js';
@@ -22,8 +22,27 @@ const managedInitRefusal = (): CommandResult => ({ exitCode: 1, stdout: [], stde
 
 /** The flags of `init`, parsed. */
 export interface InitArgs {
+  readonly curator?: string;
   readonly model?: CuratorModel;
   readonly standAlone?: boolean;
+}
+
+const refused = (line: string): CommandResult => ({ exitCode: 1, stdout: [], stderr: [line] });
+
+/**
+ * Why the curator that the user names can not be set, or `undefined`. It runs before the first write, so a refusal
+ * changes nothing. No line repeats the argument.
+ */
+function curatorRefusal(p: Parameters<typeof findCurator>[0], agent: string, managed: boolean): CommandResult | undefined {
+  const names = curatorNames();
+  if (!names.includes(agent)) {
+    return refused(`BAD_INPUT: This version can use only these programs for the lessons: ${names.join(', ')}.`);
+  }
+  if (managed && agent !== 'claude-code') return failure('BAD_INPUT');
+  const found = findCurator(p, agent);
+  if (found.ok) return undefined;
+  return found.error.code === 'NOT_FOUND'
+    ? refused('NOT_FOUND: The program of this curator is not on the search path.') : failure(found.error.code);
 }
 
 /**
@@ -38,7 +57,7 @@ export interface InitArgs {
  * `joinAgents`). No fault there fails `init`; a line names it.
  */
 export async function runInit(context: CommandContext, args: InitArgs = {}): Promise<CommandResult> {
-  const { model, standAlone = false } = args;
+  const { curator, model, standAlone = false } = args;
   const env = context.env ?? process.env;
   const managed = env[NAMES.consentFileEnv] !== undefined;
   const path = parseConsentPath(env[NAMES.consentFileEnv]);
@@ -49,12 +68,14 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
   }
   const plan = preflightInit(context.cwd, { node: context.node, deferSettingsIgnore: true });
   if (!plan.ok) return failure(plan.error.code);
-  if ((managed || model !== undefined) && plan.value.commonDir === null) return failure('NO_ANCHOR');
+  if ((managed || model !== undefined || curator !== undefined) && plan.value.commonDir === null) return failure('NO_ANCHOR');
   // The hook command must resolve before any write, so that a refusal leaves the tree as it was.
   const hooks = hookEntries(plan.value.root, { node: context.node, entry: context.entry });
   if (!hooks.ok) return failure(hooks.error.code);
   const modules = await loadRegistrations(context.registry);
   if (!modules.ok) return failure(modules.error.code);
+  const notSettable = curator === undefined ? undefined : curatorRefusal(plan.value, curator, managed);
+  if (notSettable !== undefined) return notSettable;
   const loaded = await loadLifecycle();
   if (!loaded.ok) return failure(loaded.error.code);
   const lifecycle = loaded.value;
@@ -107,6 +128,13 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     if (!project.ok) return project;
     // A store that another program made after the check above can lack the sign.
     if (managed && current === undefined && !isManagedProject(project.value)) return err('CONCURRENT_CHANGE');
+    let curatorChanged = false;
+    if (curator !== undefined) {
+      // Before the loop, so that the install of curation finds a fixed curator.
+      const chosen = chooseCurator(project.value, curator);
+      if (!chosen.ok) return chosen;
+      curatorChanged = chosen.value;
+    }
     for (const registration of context.registry) {
       const installed = registration.install(project.value);
       if (!installed.ok) return installed;
@@ -138,11 +166,11 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
       env, source: { node: context.node, entry: context.entry },
       ...(context.agents === undefined ? {} : { table: context.agents }),
     });
-    // The curation line names the company that gets excerpts, once other agents add their sessions.
-    if (runnerNote === undefined && joined !== undefined) runnerNote = writerNote(project.value);
+    // The line names the company that gets excerpts: once other agents add their sessions, and for a named curator.
+    if (runnerNote === undefined && (joined !== undefined || curator !== undefined)) runnerNote = writerNote(project.value);
     const after = lifecycle.installFingerprint(plan.value.root);
     if (!after.ok) return after;
-    const unchanged = !modelChanged && joined?.changed !== true && after.value === before.value;
+    const unchanged = !curatorChanged && !modelChanged && joined?.changed !== true && after.value === before.value;
     return ok({ unchanged, storeNote: lifecycle.unusedLegacyStoreNote(project.value) });
   });
   if (managedRefusal) return managedInitRefusal();

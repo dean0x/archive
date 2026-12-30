@@ -71,6 +71,7 @@ export type CuratorStatus =
     readonly provider: string | null;
     /** The code of the last try, when the environment of the runner made it fail. */
     readonly waitCode: string | null;
+    readonly managed?: true;
   }
   /** `managed` is present only in a managed project, where `init` is refused. */
   | { readonly state: 'open'; readonly runners: readonly RunnerName[]; readonly managed?: true }
@@ -225,8 +226,11 @@ function curatorLines(curator: CuratorStatus): readonly string[] {
       : [`curator: none yet. Lessons wait for ${alternatives(curator.runners.map(runnerLabel))} to be signed in.`];
     case 'fixed': {
       const { agent, title, company, provider, waitCode } = curator;
-      const name = title === null || company === null ? agent : runnerLabel({ title, company });
-      const line = `curator: ${name}${provider === null ? '' : `, provider ${provider}`}`;
+      const known = title !== null && company !== null;
+      const name = known ? runnerLabel({ title, company }) : agent;
+      const unusable = known || curator.managed === true
+        ? '' : '. This version can not use it. Run archive init --curator claude-code.';
+      const line = `curator: ${name}${provider === null ? '' : `, provider ${provider}`}${unusable}`;
       if (waitCode === null) return [line];
       return [line, waitCode === 'CURATION_SIGNED_OUT'
         ? `The lessons wait: ${name} is not signed in.`
