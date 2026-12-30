@@ -8,7 +8,12 @@ import { statPath } from './fsx.js';
 /** The wait of a command or a worker. A slow start of Git must not look like a folder without a project. */
 const GIT_TIMEOUT_MS = 10_000;
 /** The wait of a hook, which runs inside a session. */
-export const HOOK_GIT_TIMEOUT_MS = 1_000;
+const HOOK_GIT_TIMEOUT_MS = 1_000;
+/**
+ * The wait of a hook at the start of a session, for all its Git calls together. The first start of Git after the start
+ * of a computer can be slow. With the limits of the input and of the handlers it stays below the time of a hook entry.
+ */
+const START_GIT_TIMEOUT_MS = 3_000;
 const MAX_OUTPUT = 1024 * 1024;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const NO_REPO = Buffer.from(`fatal: not a git repository (or any of the parent directories): ${NAMES.gitDir}\n`);
@@ -19,19 +24,33 @@ type GitExit = { readonly status: 0 | 1 | 128; readonly stdout: Buffer; readonly
 export interface GitCall {
   readonly directGit?: string | undefined;
   readonly timeoutMs?: number;
+  /** The time of `performance.now()` at which the calls that share this value must all have ended. */
+  readonly endsAt?: number;
+}
+
+/** The limits of a hook of this event. */
+export function hookGitCall(event: string | undefined, directGit: string | undefined): GitCall {
+  return event === 'SessionStart'
+    ? { directGit, timeoutMs: START_GIT_TIMEOUT_MS, endsAt: performance.now() + START_GIT_TIMEOUT_MS }
+    : { directGit, timeoutMs: HOOK_GIT_TIMEOUT_MS };
 }
 
 // Use Git's argv and exit status. Do not inherit Git variables that redirect its searches.
 // A Git that does not start, or that is stopped at the limit, gives GIT_FAILED: its answer is not known.
-function runGit(cwd: string, args: readonly string[], { directGit, timeoutMs = GIT_TIMEOUT_MS }: GitCall = {}): Result<GitExit> {
+function runGit(
+  cwd: string, args: readonly string[], { directGit, timeoutMs = GIT_TIMEOUT_MS, endsAt = Number.POSITIVE_INFINITY }: GitCall = {},
+): Result<GitExit> {
   if (!isAbsolute(cwd) || CONTROL.test(cwd)) return err('NOT_A_PROJECT');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   const programs = directGit === undefined ? ['git'] : [directGit, 'git'];
   for (const program of programs) {
+    const timeout = Math.ceil(Math.min(timeoutMs, endsAt - performance.now()));
+    // A limit of zero would be no limit.
+    if (timeout <= 0) return err('GIT_FAILED');
     try {
       const stdout = execFileSync(program, args, {
         cwd, env: { ...env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_DISCOVERY_ACROSS_FILESYSTEM: '1' },
-        shell: false, timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT,
+        shell: false, timeout, killSignal: 'SIGKILL', maxBuffer: MAX_OUTPUT,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       return ok({ status: 0, stdout, stderr: Buffer.alloc(0) });

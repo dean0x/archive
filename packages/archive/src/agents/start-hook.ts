@@ -82,7 +82,7 @@ export function openAgentStart(agent: string, input: Result<string>, options: Ag
   if (!payload.ok) return payload;
   const source = payload.value['transcript_path'];
   if (typeof source === 'string' && !inSessionPlaces(row, env, source)) return err('BAD_INPUT');
-  const served = servedProject(row.key, cwd, env, folder => resolveHookProject(folder));
+  const served = servedProject(row.key, cwd, env, folder => resolveHookProject(folder, undefined, undefined, 'SessionStart'));
   if (served === undefined) return err('NOT_ACTIVE');
   const { p } = served;
   return ok({

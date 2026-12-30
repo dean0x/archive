@@ -59,7 +59,7 @@ Another tool, such as Devflow, can manage the archive and hold your consent. A m
 - The archive stores a managed session only after a start with the current consent. An entry from before the yes stops capture. The archive keeps any earlier batches.
 - If the archive missed the start or a crash left an incomplete start record, it does not store that session. Forks do not qualify for managed capture.
 - If no later hook of a session comes after a lost queue entry and the archive holds no part of the session, managed mode does not store it.
-- If Git gives no answer within one second at a managed start, the archive writes no mark or log and stores no session.
+- If Git gives no answer within three seconds at a managed start, the archive writes no mark or log and stores no session.
 - A summary without a time is not stored.
 - In a folder without Git, managed `init` reports `NO_ANCHOR` and changes no files.
 - The curator can learn from sessions that the archive already holds.

@@ -452,7 +452,7 @@ export type FileReplacement =
 export interface FileChangeOptions {
   /** A test seam, injected only. It runs between the parse and the pre-rename check. */
   readonly afterParse?: () => void;
-  /** Asked after the check of the old bytes and before the new ones take their place. `false`: nothing is written. */
+  /** Asked directly before the last check of the old bytes. `false`: nothing is written. */
   readonly mayWrite?: () => boolean;
 }
 
@@ -572,9 +572,10 @@ function writeOver(
   const written = replaceUserFile(target, bytes, Number(file.stat.mode & 0o777n), () => {
     const ready = prepare();
     if (!ready.ok) return ready;
-    if (!sameFolder() || !unchanged(target, file)) return err('CONCURRENT_CHANGE');
     refused = !mayWrite();
-    return refused ? err('NOT_ACTIVE') : ok(undefined);
+    if (refused) return err('NOT_ACTIVE');
+    // The last check before the rename, so that the time in which a change of another writer is lost stays short.
+    return sameFolder() && unchanged(target, file) ? ok(undefined) : err('CONCURRENT_CHANGE');
   });
   if (!written.ok) {
     undo();

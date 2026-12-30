@@ -27,6 +27,8 @@ import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { call, chunked, collect, initialize, line } from '../../../tests/helpers/mcp-wire.js';
 import { uninstallKeepingRow } from '../../../tests/helpers/plain-uninstall.js';
+import { bestOf } from '../../../tests/helpers/best-of.js';
+import { HOOK_ENTRY_LIMIT_MS, slowGitPath } from '../../../tests/helpers/slow-git.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { runMcpCommand } from '../src/commands/mcp.js';
@@ -332,8 +334,24 @@ describe('the built bin', () => {
   it('gives the text to stdout and exits 0', () => {
     const served = noted();
     const outcome = run(bin, form, served, { [NAMES.claudeProjectDirEnv]: emptyRoot(false) });
-    expect(outcome).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
-    expect(outcome.kind === 'clean' && outcome.stdout === TEXT).toBe(true);
+    expect(outcome).toMatchObject({ kind: 'clean', status: 0, stdout: TEXT, stderr: '' });
+  });
+
+  it('gives the text when Git needs a moment for its first start', () => {
+    const outcome = run(bin, form, noted(), { PATH: slowGitPath(1.5) });
+    expect(outcome).toMatchObject({ kind: 'clean', status: 0, stdout: TEXT, stderr: '' });
+  });
+
+  it('ends with no output, in the time of a hook entry, when Git hangs', async () => {
+    const path = slowGitPath(null);
+    const elapsed = await bestOf(HOOK_ENTRY_LIMIT_MS, () => {
+      const served = noted();
+      const start = performance.now();
+      const outcome = run(bin, form, served, { PATH: path });
+      expect(outcome).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
+      return performance.now() - start;
+    });
+    expect(elapsed).toBeLessThan(HOOK_ENTRY_LIMIT_MS);
   });
 
   it.each([

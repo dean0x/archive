@@ -166,6 +166,39 @@ it('waits for a late Git in a command, but not in a hook', async () => {
   expect(resolveHookProject(root)).toEqual(err('GIT_FAILED'));
 });
 
+it.each([
+  ['SessionStart', 2_500, true], ['SessionStart', 3_500, false], ['Stop', 2_500, false], [undefined, 2_500, false],
+] as const)('at the hook event %s, a Git that needs %i ms gives a project: %s', async (event, ms, found) => {
+  const root = initializedRoot(true);
+  await gitAnswersAfter(ms);
+  expect(resolveHookProject(root, undefined, undefined, event).ok).toBe(found);
+});
+
+it('gives all Git calls of one session start three seconds together', async () => {
+  const root = initializedRoot(true);
+  runGit(root, ['commit', '--allow-empty', '-m', 'first']);
+  const linked = `${root}-linked`;
+  runGit(root, ['worktree', 'add', linked]);
+  expect(resolveHookProject(linked, undefined, undefined, 'SessionStart')).toMatchObject({ ok: true, value: { root } });
+  expect(gitCalls.mock.calls.length).toBeGreaterThan(1);
+
+  gitCalls.mockClear();
+  let now = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  try {
+    await gitAnswersAfter(2_000);
+    const answer = gitCalls.getMockImplementation()!;
+    gitCalls.mockImplementation(((...call: Parameters<typeof execFileSync>) => {
+      now += 2_000;
+      return answer(...call);
+    }) as typeof execFileSync);
+    expect(resolveHookProject(linked, undefined, undefined, 'SessionStart')).toEqual(err('GIT_FAILED'));
+  } finally {
+    clock.mockRestore();
+  }
+  expect(gitCalls.mock.calls.map(call => (call[2] as { timeout?: number }).timeout)).toEqual([3_000, 1_000]);
+});
+
 it('says that Git gave no answer, not that the folder is no project', async () => {
   const root = initializedRoot(true);
   await gitAnswersAfter(60_000);

@@ -140,7 +140,7 @@ function watched(output: Promise<string | undefined>): Promise<string | undefine
 export function runHook(event: string | undefined, input: Result<string>): Promise<string | undefined> {
   return watched(dispatchHook(event, input, process.env[NAMES.claudeProjectDirEnv], {
     registry, consentPath: process.env[NAMES.consentFileEnv], configDir: process.env[NAMES.claudeConfigDirEnv],
-    resolveProject: (dir, payload) => resolveHookProject(dir, payload, process.env[NAMES.claudeConfigDirEnv]),
+    resolveProject: (dir, payload) => resolveHookProject(dir, payload, process.env[NAMES.claudeConfigDirEnv], event),
     logError: logHookError, countMiss: countHookMiss,
   }));
 }

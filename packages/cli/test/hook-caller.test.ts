@@ -7,7 +7,9 @@ import { HOOK_EVENTS, NAMES, ok } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
 import { describe, expect, it, vi } from 'vitest';
 import { initializedRoot, PROJECT_ID, unwrap } from '../../../tests/helpers/archive-project.js';
+import { bestOf } from '../../../tests/helpers/best-of.js';
 import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
+import { HOOK_ENTRY_LIMIT_MS, slowGitPath } from '../../../tests/helpers/slow-git.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { dispatchHook } from '../src/hook.js';
 
@@ -179,6 +181,34 @@ it('takes the config folder from CLAUDE_CONFIG_DIR', () => {
   expect(made()).toEqual([]);
   expect(hook('Stop', claude('Stop', { transcript_path: transcriptPath(PROJECT_ID, config) }), moved)).toMatchObject(clean);
   expect(made()).toEqual([NAMES.queueDir]);
+});
+
+describe.each([
+  ['stand-alone', false], ['managed', true],
+])('a slow Git in a %s project', (_mode, managed) => {
+  it('does not cost a session its start, and another event waits one second', () => {
+    const PATH = slowGitPath(1.5);
+    const { hook, made } = project(managed);
+
+    expect(hook('Stop', claude('Stop'), { PATH })).toMatchObject(clean);
+    expect(made()).toEqual([]);
+    const start = hook('SessionStart', claude('SessionStart'), { PATH });
+    expect(start).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+    expect(start.kind === 'clean' ? start.stdout : '').toContain('"hookEventName":"SessionStart"');
+    expect(made()).toEqual(managed ? [NAMES.marksDir, NAMES.queueDir] : [NAMES.queueDir]);
+  });
+});
+
+it('ends a session start with no output, in the time of its entry, when Git hangs', async () => {
+  const PATH = slowGitPath(null);
+  const { hook, made } = project(false);
+  const elapsed = await bestOf(HOOK_ENTRY_LIMIT_MS, () => {
+    const start = performance.now();
+    expect(hook('SessionStart', claude('SessionStart'), { PATH })).toMatchObject(clean);
+    return performance.now() - start;
+  });
+  expect(elapsed).toBeLessThan(HOOK_ENTRY_LIMIT_MS);
+  expect(made()).toEqual([]);
 });
 
 it('checks the path before it resolves the project', async () => {
