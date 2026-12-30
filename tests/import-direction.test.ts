@@ -72,7 +72,55 @@ it('keeps package imports in their allowed direction and uses public entry point
   expect(forbidden).toEqual([]);
 });
 
-const projectPaths = new Set(['NAMES.claudeDir', 'NAMES.gitDir', 'NAMES.nonGitInstallLock', 'DEVFLOW_DIR']);
+// `newFileMatches` (curation `shell/fsguard.ts`) and `connectionDescriptor` (archive `sqlite.ts`) hold only while no
+// other thread of the process opens a store file. Before you add a file here, show that its thread opens no file.
+const threadStarts = ['archive/src/match.ts', 'archive/src/redact/runner.ts', 'curation/src/shell/match.ts'];
+const threadBodies = [
+  'archive/src/match-worker.ts', 'archive/src/redact/worker-entry.ts', 'curation/src/shell/curation-match-worker.ts',
+];
+const threadModule = /^(?:node:)?worker_threads$/u;
+const fileModule = /^(?:node:)?(?:fs|fs\/promises|sqlite|child_process|module)$/u;
+
+function sourceImports(file: string): string[] {
+  return importSpecifiers(readFileSync(join(packages, file), 'utf8'));
+}
+
+/** Each file that a thread body loads, over local imports and the contract, with its other imports. */
+function threadImports(entry: string): { readonly files: readonly string[]; readonly modules: readonly string[] } {
+  const files = new Set([entry]);
+  const modules = new Set<string>();
+  // A set gives the entries that are added in the loop too, each one time.
+  for (const file of files) {
+    for (const spec of sourceImports(file)) {
+      if (spec === '@internal/contract') files.add('contract/src/index.ts');
+      else if (spec.startsWith('.')) files.add(join(dirname(file), spec).replace(/\.js$/u, '.ts'));
+      else modules.add(spec);
+    }
+  }
+  return { files: [...files], modules: [...modules] };
+}
+
+it('starts only the reviewed threads, and no source file opens a file outside the main thread', () => {
+  const sources = Object.keys(dependencies).flatMap(name =>
+    readdirSync(join(packages, name, 'src'), { recursive: true, encoding: 'utf8' })
+      .filter(path => /\.[cm]?[jt]sx?$/u.test(path)).map(path => join(name, 'src', path)));
+  const importers = (module: RegExp) => sources.filter(file => sourceImports(file).some(spec => module.test(spec))).toSorted();
+  expect(importers(threadModule)).toEqual([...threadStarts, ...threadBodies].toSorted());
+  // The functions of this module open files on other threads.
+  expect(importers(/^(?:node:)?fs\/promises$/u)).toEqual([]);
+});
+
+it.each(threadBodies)('loads no module that opens files into the thread of %s', entry => {
+  const { files, modules } = threadImports(entry);
+  expect(modules.filter(module => fileModule.test(module)), files.join(', ')).toEqual([]);
+  expect(modules.some(module => threadModule.test(module))).toBe(true);
+});
+
+it('finds the modules that open files behind a local import', () => {
+  expect(threadImports('archive/src/lock.ts').modules).toEqual(expect.arrayContaining(['node:fs', 'node:sqlite']));
+});
+
+const projectPaths =new Set(['NAMES.claudeDir', 'NAMES.gitDir', 'NAMES.nonGitInstallLock', 'DEVFLOW_DIR']);
 const sourceJoins: Readonly<Record<string, string>> = {
   'capture/backfill.ts': 'join(root, folder)',
   'capture/catchup.ts': 'join(context.root, located.folder, id, NAMES.subagentsDir, key)',
