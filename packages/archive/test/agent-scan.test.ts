@@ -24,6 +24,8 @@ import {
 import type { AgentsCache, CacheChange, CacheEntry, SessionState } from '../src/agents/cache.js';
 import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import { sessionIdFor } from '../src/agents/identity.js';
+import { CODEX_READER } from '../src/agents/codex.js';
+import type { FormRow } from '../src/agents/form.js';
 import { MAX_PLAIN_BYTES } from '../src/agents/lines.js';
 import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
 import type { AgentReader, ListLimits, ListedSession } from '../src/agents/readers.js';
@@ -275,6 +277,7 @@ describe('the scan', () => {
     const calls = { list: 0, head: [] as string[], source: [] as string[] };
     const spy: AgentReader = {
       agent: reader.agent,
+      version: reader.version,
       list: (places, limits) => {
         calls.list += 1;
         return reader.list(places, limits);
@@ -299,12 +302,16 @@ describe('the scan', () => {
     readonly parent?: string;
   }
 
-  /** A reader of invented sessions for an agent that has none. */
-  function invented(name: string, sessions: readonly Invented[], events: string[] = []): AgentReader {
+  /** A reader of invented sessions for an agent that has none. Each session has one prompt, or the `rows`. */
+  function invented(
+    name: string, sessions: readonly Invented[], events: string[] = [],
+    { version = '1', rows }: { readonly version?: string; readonly rows?: readonly FormRow[] } = {},
+  ): AgentReader {
     const agent = unwrap(parseAgentKey(name));
     const of = (id: string): Invented => sessions.find(session => session.id === id) as Invented;
     return {
       agent,
+      version,
       list: () => ok({
         sessions: sessions.map(({ id }) => {
           const path = join(outside, `${name}-${id}`);
@@ -325,7 +332,7 @@ describe('the scan', () => {
             agent, way: 'reader', nativeId: id, folder, startedAt: { at: start, exact: true }, productVersion: null,
             gitBranch: null, copyOf: null, parent,
           },
-          reader: '1', files: { main: [said(`Invented request of ${name} ${id}.`)] },
+          reader: version, files: { main: rows ?? [said(`Invented request of ${name} ${id}.`)] },
         }, { onNext: () => events.push(`read ${id}`) }));
       },
       tooLarge: () => undefined,
@@ -1347,6 +1354,18 @@ describe('the scan', () => {
       expect([calls.source.length, stored(1), counts(last)?.held]).toEqual([2, [true], 0]);
     });
 
+    it('keeps a held session held when the version of its reader changes', async () => {
+      await forgotten(...LONG);
+      mine(1, { prompts: LONG });
+      init();
+      const { calls, readers } = spied();
+
+      await run({ readers });
+      const report = await run({ readers: readers.map(reader => ({ ...reader, version: 'newer' })) });
+
+      expect([calls.source.length, stored(1), counts(report)?.held]).toEqual([1, [false], 1]);
+    });
+
     it.each([
       ['two short messages', ['Do it.', 'Go on.'], ['Do it.', 'Go on.']],
     ])('does not hold back a copy with %s', async (_name, original, copy) => {
@@ -1463,6 +1482,41 @@ describe('the scan', () => {
       await run({ readers, maxKeys: 2 });
 
       expect(calls.source.length).toBe(2);
+    });
+  });
+
+  describe('a newer reader', () => {
+    /** A row of a type that the reader of version 1 does not know. */
+    const notKnown: FormRow = {
+      nativeId: null, part: 0, time: null, sub: null, replaces: null,
+      type: 'unknown', name: 'invented_row', position: 1, bytes: 12,
+    };
+    const session = [{ id: thread(1), start: AFTER }];
+    const older = (events: string[]): readonly AgentReader[] =>
+      [invented('codex', session, events, { rows: [said('Invented first request.'), notKnown] })];
+    const newer = (events: string[]): readonly AgentReader[] => [invented('codex', session, events, {
+      version: '2', rows: [said('Invented first request.'), said('Invented second request.')],
+    })];
+    const unknownRows = (): number => {
+      const record = unwrap(readSideFile(p, unwrap(pathsForHeader(unwrap(header(1))))));
+      return record.state === 'known' ? record.side.unknown.reduce((sum, rows) => sum + rows.count, 0) : -1;
+    };
+
+    it('reads a stored session again with no change of its files, and stores each row one time', async () => {
+      init();
+      const events: string[] = [];
+
+      await run({ readers: older(events) });
+      expect([unwrap(header(1)).event_count, unknownRows()]).toEqual([1, 1]);
+      const second = await run({ readers: newer(events) });
+      const third = await run({ readers: newer(events) });
+
+      expect([second.added, third.added, unwrap(header(1)).event_count, unknownRows()]).toEqual([1, 0, 2, 0]);
+      expect(events.filter(event => event.startsWith('make '))).toEqual([`make ${thread(1)}`, `make ${thread(1)}`]);
+    });
+
+    it('holds the version of each reader that is in the list', () => {
+      expect(AGENT_READERS.map(reader => [reader.agent, reader.version])).toEqual([['codex', CODEX_READER]]);
     });
   });
 

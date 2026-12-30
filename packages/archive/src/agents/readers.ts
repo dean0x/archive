@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { err, ok, parseAgentKey } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
 import { listSourceDir, statPath } from '../fsx.js';
-import { codexSource, readCodexThread } from './codex.js';
+import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
 import type { FormSource } from './form.js';
 
 /**
@@ -56,6 +56,8 @@ export interface SessionHead {
 
 export interface AgentReader {
   readonly agent: AgentKey;
+  /** The `reader` of each source of this reader. A scan reads a stored session again when it changes. */
+  readonly version: string;
   list(places: readonly string[], limits: ListLimits): Result<Listing>;
   head(session: ListedSession, key: Buffer): Result<SessionHead>;
   source(session: ListedSession, key: Buffer): Result<FormSource>;
@@ -141,6 +143,7 @@ function threads(files: readonly ListedFile[]): readonly ListedSession[] {
 
 const codexReader = (agent: AgentKey): AgentReader => ({
   agent,
+  version: CODEX_READER,
   list(places, limits) {
     const { files, limited } = listFiles(places, name => ROLLOUT.test(name), limits);
     return ok({ sessions: threads(files), limited });

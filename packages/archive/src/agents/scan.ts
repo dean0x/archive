@@ -119,7 +119,7 @@ interface Found {
   readonly session: ListedSession;
   /** The digest that names the session in the cache. */
   readonly key: string;
-  /** The digest of the names, sizes and times of its files. */
+  /** The digest of the version of its reader and of the names, sizes and times of its files. */
   readonly sig: string;
 }
 
@@ -609,7 +609,8 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): boole
       const key = digestOf(round, agent, session.id);
       const files = session.files.toSorted((a, b) => (a.name < b.name ? -1 : 1));
       const parts = files.flatMap(file => [file.name, String(file.size), String(file.mtimeMs)]);
-      round.listed.set(key, { agent, session, key, sig: cacheDigest(round.hmac, ['files', ...parts]) });
+      const sig = cacheDigest(round.hmac, ['files', agent.reader.version, ...parts]);
+      round.listed.set(key, { agent, session, key, sig });
     }
   }
   return limited;
