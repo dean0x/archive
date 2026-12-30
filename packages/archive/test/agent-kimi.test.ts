@@ -1,4 +1,6 @@
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId, SideFile, SourceOffsets } from '@internal/contract';
@@ -96,12 +98,13 @@ function session(rows: readonly Raw[], state: Raw = stateOf(), id = SESSION): st
 }
 
 const key = (): Buffer => Buffer.from(unwrap(readState(p)).hmac_key, 'hex');
+const place = (): string => join(home, 'sessions');
 const filesOf = (main: string, subs: readonly string[] = []): KimiOptions['files'] => [
   { path: main, name: 'main' },
   ...subs.map(agent => ({ path: join(dirname(dirname(main)), agent, 'wire.jsonl'), name: `agent-${agent}.jsonl` })),
 ];
 const source = (main: string, subs: readonly string[] = [], over: Partial<KimiOptions> = {}): FormSource =>
-  unwrap(kimiSource({ files: filesOf(main, subs), key: key(), ...over }));
+  unwrap(kimiSource({ files: filesOf(main, subs), place: place(), key: key(), ...over }));
 
 async function ingest(main: string, subs: readonly string[] = [], over: Partial<KimiOptions> = {}): Promise<IngestResult> {
   return unwrap(await ingestSession(p, source(main, subs, over), { runner: linearRunner }));
@@ -633,11 +636,11 @@ describe('the facts of a session', () => {
   it('takes the folder from the state alone, and from the index alone', () => {
     const path = session([]);
     rmSync(join(home, 'session_index.jsonl'));
-    expect(unwrap(readKimiSession(path, key())).cwd).toBe(p.root);
+    expect(unwrap(readKimiSession(path, key(), place())).cwd).toBe(p.root);
 
     writeFileSync(join(sessionDir(), 'state.json'), JSON.stringify(stateOf({ cwd: undefined })));
     writeFileSync(join(home, 'session_index.jsonl'), text([indexRow()]));
-    expect(unwrap(readKimiSession(path, key())).cwd).toBe(p.root);
+    expect(unwrap(readKimiSession(path, key(), place())).cwd).toBe(p.root);
   });
 
   const state = (value: string): void => writeFileSync(join(sessionDir(), 'state.json'), value);
@@ -653,7 +656,7 @@ describe('the facts of a session', () => {
     const path = session([user('Invented prompt.')]);
     change();
 
-    expect(readKimiSession(path, key())).toMatchObject({ ok: false, error: { code } });
+    expect(readKimiSession(path, key(), place())).toMatchObject({ ok: false, error: { code } });
   });
 
   const broken: ReadonlyArray<readonly [string, () => void]> = [
@@ -683,8 +686,8 @@ describe('the facts of a session', () => {
     const path = session([user('Invented.')]);
     breakIt();
 
-    expect(readKimiSession(path, key()).ok).toBe(false);
-    expect(kimiSource({ files: filesOf(path), key: key() }).ok).toBe(false);
+    expect(readKimiSession(path, key(), place()).ok).toBe(false);
+    expect(kimiSource({ files: filesOf(path), place: place(), key: key() }).ok).toBe(false);
   });
 
   it('gives an error for a source that is gone when it is opened', () => {
@@ -761,6 +764,36 @@ describe('the list of the Kimi Code sessions', () => {
     const [found] = listed().sessions;
 
     expect(found && [reader().head(found, key()).ok, reader().source(found, key()).ok]).toEqual([false, false]);
+  });
+
+  it.each([
+    ['right in the sessions folder', [SESSION]], ['one folder too deep', ['wd_work_6eda004cb6f1', 'more', SESSION]],
+  ])('takes no session %s, and opens nothing beside the folder of the agent', (_name, below) => {
+    const into = join(home, 'sessions', ...below);
+    mkdirSync(join(into, 'agents', 'main'), { recursive: true });
+    writeFileSync(join(into, 'agents', 'main', 'wire.jsonl'), text([metadata]));
+    writeFileSync(join(into, 'state.json'), JSON.stringify(stateOf()));
+    // An index that the reader would refuse with another code, if it opened it from the depth of the session.
+    const beside = [join(dirname(home), 'session_index.jsonl'), join(home, 'sessions', 'session_index.jsonl')];
+    for (const path of beside) symlinkSync(join(home, 'nowhere'), path);
+
+    const facts = readKimiSession(join(into, 'agents', 'main', 'wire.jsonl'), key(), place());
+    for (const path of beside) unlinkSync(path);
+
+    expect(facts).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+  });
+
+  it('reads the index of the folder of the agent, also when the sessions folder is a link', () => {
+    const elsewhere = join(home, 'elsewhere');
+    session([user('Invented.')]);
+    mkdirSync(elsewhere);
+    renameSync(join(home, 'sessions'), join(elsewhere, 'sessions'));
+    symlinkSync(join(elsewhere, 'sessions'), join(home, 'sessions'));
+    writeFileSync(join(elsewhere, 'session_index.jsonl'), text([indexRow(SESSION, '/invented/other')]));
+
+    const [found] = listed().sessions;
+
+    expect(found && unwrap(reader().head(found, key())).folder).toBe(p.root);
   });
 
   it('takes no file or folder that is a link below the place', () => {

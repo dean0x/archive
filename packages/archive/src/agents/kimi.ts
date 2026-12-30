@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { err, isStoredNativeId, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result, SourceOffsets } from '@internal/contract';
@@ -61,6 +62,8 @@ const SILENT: ReadonlySet<string> = new Set([
 export interface KimiOptions {
   /** The wire files of one session: the one of the main agent first. */
   readonly files: readonly NamedFile[];
+  /** The sessions folder of Kimi Code, as the table of the agents gives it. */
+  readonly place: string;
   /** The HMAC key from `state.json`, as bytes. */
   readonly key: Buffer;
   /** The most source bytes of one chunk. A test passes less. */
@@ -128,13 +131,23 @@ function readIndex(path: string, key: Buffer): Result<Index> {
   return ok(index);
 }
 
+/** True for a session folder at `<place>/<project>/<session>`. The place can be a link. */
+function isInPlace(sessionFolder: string, place: string): boolean {
+  try {
+    return realpathSync(dirname(dirname(sessionFolder))) === realpathSync(place);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The facts of the session of a wire file of the main agent. The state of the session and the index name the folder of
- * the project. A session for which they name two folders, or none, is not taken.
+ * the project. A session for which they name two folders, or none, is not taken. A session counts only at its depth
+ * below the sessions folder, and the index is the one beside that folder, so no other file is opened for it.
  */
-export function readKimiSession(path: string, key: Buffer): Result<KimiSession> {
+export function readKimiSession(path: string, key: Buffer, place: string): Result<KimiSession> {
   const file = kimiFile(path);
-  if (file === undefined || file.agent !== 'main') return err('BAD_INPUT');
+  if (file === undefined || file.agent !== 'main' || !isInPlace(file.sessionFolder, place)) return err('BAD_INPUT');
   const json = readSideJson(join(file.sessionFolder, 'state.json'), MAX_STATE_BYTES);
   if (!json.ok) return json;
   const state = fieldsOf(json.value);
@@ -142,8 +155,7 @@ export function readKimiSession(path: string, key: Buffer): Result<KimiSession> 
   if (state?.['id'] !== file.nativeId || state['version'] !== STATE_VERSION || startedAt === undefined) {
     return err('BAD_INPUT');
   }
-  // The index is beside the folder of all sessions, which holds a folder for each project.
-  const index = readIndex(join(dirname(dirname(dirname(file.sessionFolder))), 'session_index.jsonl'), key);
+  const index = readIndex(join(dirname(place), 'session_index.jsonl'), key);
   if (!index.ok) return index;
   const folders = new Set(index.value.get(file.nativeId));
   const own = textOf(state['cwd']);
@@ -400,7 +412,7 @@ function openSession(options: KimiOptions, session: KimiSession, offsets: Source
 export function kimiSource(options: KimiOptions): Result<FormSource> {
   const [main] = options.files;
   if (main?.name !== 'main') return err('BAD_INPUT');
-  const facts = readKimiSession(main.path, options.key);
+  const facts = readKimiSession(main.path, options.key, options.place);
   if (!facts.ok) return facts;
   const agent: Result<AgentKey> = parseAgentKey('kimi-code');
   if (!agent.ok) return agent;

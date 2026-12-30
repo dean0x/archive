@@ -37,6 +37,8 @@ export interface ListedFile {
   readonly name: string;
   readonly size: number;
   readonly mtimeMs: number;
+  /** The place that the file was listed from, as it was given: the part before its first `*`. */
+  readonly place: string;
 }
 
 export interface ListedSession {
@@ -89,7 +91,7 @@ export function listFiles(places: readonly string[], matches: (name: string) => 
   const files: ListedFile[] = [];
   let folders = 0;
   let limited = false;
-  const walk = (folder: string, depth: number, below: readonly string[]): void => {
+  const walk = (place: string, folder: string, depth: number, below: readonly string[]): void => {
     if (folders >= limits.folders) {
       limited = true;
       return;
@@ -107,14 +109,14 @@ export function listFiles(places: readonly string[], matches: (name: string) => 
       const stat = statPath(path);
       if (!stat.ok || stat.value === undefined) continue;
       if (stat.value.isDirectory()) {
-        if (depth + 1 < limits.depth) walk(path, depth + 1, rest);
+        if (depth + 1 < limits.depth) walk(place, path, depth + 1, rest);
         else limited = true;
       } else if (next === undefined && stat.value.isFile() && matches(name)) {
         if (files.length >= limits.files) {
           limited = true;
           return;
         }
-        files.push({ path, name, size: Number(stat.value.size), mtimeMs: Number(stat.value.mtimeMs) });
+        files.push({ path, name, place, size: Number(stat.value.size), mtimeMs: Number(stat.value.mtimeMs) });
       }
     }
   };
@@ -126,7 +128,7 @@ export function listFiles(places: readonly string[], matches: (name: string) => 
     } catch {
       continue;
     }
-    walk(real, 0, below);
+    walk(folder, real, 0, below);
   }
   return { files, limited };
 }
@@ -249,12 +251,15 @@ const kimiReader = (agent: AgentKey): AgentReader => ({
   head(session, key) {
     const [file] = session.files;
     if (file === undefined) return err('BAD_INPUT');
-    const facts = readKimiSession(file.path, key);
+    const facts = readKimiSession(file.path, key, file.place);
     if (!facts.ok) return facts;
     const { nativeId, cwd, startedAt, forkedFrom } = facts.value;
     return ok({ nativeId, folder: cwd, startedAt, parents: forkedFrom === null ? [] : [forkedFrom] });
   },
-  source: (session, key) => kimiSource({ files: session.files, key }),
+  source(session, key) {
+    const [file] = session.files;
+    return file === undefined ? err('BAD_INPUT') : kimiSource({ files: session.files, place: file.place, key });
+  },
   // No file of Kimi Code is compressed, so no read refuses one for its size.
   tooLarge: () => undefined,
 });
