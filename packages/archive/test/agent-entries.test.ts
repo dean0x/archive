@@ -486,7 +486,7 @@ describe('a row', () => {
     writeFileSync(fileOf('kimi-code'), '{"mcpServers":{}}');
     const notes = () => entryNotes(project, options());
     expect(notes()).toEqual(['Codex', 'Kimi Code'].map(product =>
-      `The MCP entry of ${product} was taken out. This tool does not add it again.`));
+      `The MCP entry of ${product} was taken out. To add it again, run: archive init`));
     rmSync(old);
     expect(setUp()).toMatchObject({ 'codex:mcp': 'taken-out', 'kimi-code:mcp': 'taken-out' });
     expect([read('codex'), read('kimi-code')]).toEqual(['a = 1\n', '{"mcpServers":{}}']);

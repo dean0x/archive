@@ -710,7 +710,7 @@ function rowFinding(call: Call, way: Way, row: MachineEntry, product: string): F
       : `${product} has a start hook of this tool that was changed. It stays as it is.`);
   }
   if (look === 'out') {
-    return found('taken-out', `The ${NAMED[row.kind]} of ${product} was taken out. This tool does not add it again.`);
+    return found('taken-out', `The ${NAMED[row.kind]} of ${product} was taken out. To add it again, run: archive init`);
   }
   const old = partsOf(row);
   if (old !== undefined && isGone(old)) {
