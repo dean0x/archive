@@ -9,7 +9,7 @@ import type { ProjectRef } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
 import type { ShellResult } from '../src/core/errors.js';
 import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../src/core/install.js';
-import { RUNNER_RECORD_NAME } from '../src/core/runner-record.js';
+import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import { CLAUDE_CODE } from '../src/core/runners.js';
 import { executableIdentity } from '../src/shell/executable.js';
 import { git } from '../src/shell/git.js';
@@ -486,6 +486,32 @@ describe('the writer transaction of the records', () => {
     expect(snapshot(env)).toEqual(before);
 
     expect(good(choose(env, programs, { agent: 'codex' }))).toEqual({ store: 'unchanged', record: 'written' });
+  });
+
+  it('keeps a choice that a worker makes between the plan and the write', () => {
+    const env = createTestProject();
+    const programs = standIns();
+    // With no program there, the choice stays open.
+    good(install(env.project, depsFor(programs)));
+    programs.add('claude');
+    const codex = programs.add('codex');
+    let chosen: string | undefined;
+    // The first path check is for the store, after the plan. Here a worker fixes Codex.
+    const guardPath: typeof archive.guardPath = (...args) => {
+      if (chosen === undefined) {
+        const program = unwrap(executableIdentity(env.project, archive, codex.path));
+        const record = encodeRunnerRecord({ kind: 'fixed', agent: 'codex', ...program });
+        unwrap(archive.writeAnchorSibling(env.project, RUNNER_RECORD_NAME, record));
+        chosen = textOf(recordPath(env, RUNNER_RECORD_NAME));
+      }
+      return archive.guardPath(...args);
+    };
+
+    const outcome = good(install(env.project, depsFor(programs, { archive: { ...archive, guardPath } })));
+
+    expect(outcome).toEqual({ store: 'unchanged', record: 'unchanged' });
+    expect(records(env)).toEqual({ claude: undefined, second: fixedValues(env, codex.path, 'codex') });
+    expect(textOf(recordPath(env, RUNNER_RECORD_NAME))).toBe(chosen);
   });
 });
 
