@@ -63,7 +63,7 @@ describe('a file that fails its checks', () => {
     ['has a part of a count', text(1.5)],
     ['has no time', text(1, 'yesterday')],
     ['has another version', text(1).replace('"v":1', '"v":2')],
-    ['has one field more', text(1).replace('}', ',"x":1}')],
+    ['has one field more', `${JSON.stringify({ v: 1, count: 1, last: TIME, x: 1 })}\n`],
     ['is past the size limit', text(1) + ' '.repeat(MAX_HOOK_MISS_BYTES)],
   ])('%s: it is not used, not replaced and not removed', (_name, bytes) => {
     seed(bytes);
