@@ -1,5 +1,5 @@
 import { isUtf8 } from 'node:buffer';
-import { SIDE_FILE_MAX_BYTES, ok, parseJson, parseSideFile } from '@internal/contract';
+import { SIDE_FILE_MAX_BYTES, SIDE_LIST_MAX, ok, parseJson, parseSideFile } from '@internal/contract';
 import type { ProjectRef, PromptMark, Result, SeqRange, SessionHeader, SessionId, SideFile } from '@internal/contract';
 import { readPrivate } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
@@ -69,6 +69,15 @@ export const within = (ranges: readonly SeqRange[], seq: number): boolean =>
  * typed it here.
  */
 export const isMessage = (mark: PromptMark, imported: boolean): boolean => mark !== 'no' || imported;
+
+/**
+ * The lists that are at their limit. Such a list can lack entries, so a session with one is in class 3 for lessons.
+ * Test the file as it was read, not a cut copy.
+ */
+export function fullSideLists(side: SideFile): readonly (keyof typeof SIDE_LIST_MAX)[] {
+  const names = Object.keys(SIDE_LIST_MAX) as (keyof typeof SIDE_LIST_MAX)[];
+  return names.filter(name => side[name].length >= SIDE_LIST_MAX[name]);
+}
 
 /**
  * The file with only the entries up to `lastSeq`. A stop between the side file and the events leaves entries above

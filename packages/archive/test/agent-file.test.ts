@@ -20,14 +20,13 @@ import { createIndexer } from '../src/index/writer.js';
 import { checkActiveProject } from '../src/project.js';
 import { search, show } from '../src/recall/engine.js';
 import { isTaskKey } from '../src/redact/late-output.js';
-import {
-  fullSideLists, nextSideFile, readSideFile, sideFileUpTo, storedNativeId, storedRowType,
-} from '../src/store/agent-file.js';
+import { nextSideFile, readSideFile, sideFileUpTo, storedNativeId, storedRowType } from '../src/store/agent-file.js';
 import type { SideBatch } from '../src/store/agent-file.js';
 import { findHeader } from '../src/store/headers.js';
 import { pathsForHeader, sessionPaths } from '../src/store/paths.js';
 import type { SessionPaths } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
+import { fullSideLists } from '../src/store/side-file.js';
 import { readState } from '../src/store/state.js';
 import { WRITE_STEPS, writeBatch } from '../src/store/writer.js';
 import type { CaptureBatch, WriteStep } from '../src/store/writer.js';
