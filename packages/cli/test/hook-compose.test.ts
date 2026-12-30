@@ -30,7 +30,7 @@ function setup(archive: HookHandler, curation: HookHandler) {
     { name: NAMES.archiveDir, handlers: [archive] },
     { name: NAMES.curationDir, handlers: [curation] },
   ];
-  return { registry, resolveProject, logError };
+  return { registry, resolveProject, logError, countMiss: vi.fn() };
 }
 
 it('resolves the session project once and joins context in registry order', async () => {

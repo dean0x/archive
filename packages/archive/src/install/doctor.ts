@@ -16,6 +16,7 @@ import type { ErrorLogReport } from '../errlog.js';
 import { listPrivateDir, listSourceDir, statPath } from '../fsx.js';
 import { archivePath, guardPath, readProjectRecord, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
+import { readHookMisses } from '../hook-misses.js';
 import { lockState } from '../lock.js';
 import { isManagedOnDisk, recheckProject, unusedLegacyStoreNote } from '../project.js';
 import { readState } from '../store/state.js';
@@ -51,6 +52,17 @@ export interface DoctorOptions {
   readonly table?: AgentTable;
 }
 
+/** The hook events that had no session path, so they were not stored. */
+function hookMissNote(p: ProjectRef): string | undefined {
+  const misses = readHookMisses(p);
+  if (!misses.ok) return 'Hooks: the count of the events with no session path can not be read.';
+  if (misses.value === undefined) return undefined;
+  const { count, last } = misses.value;
+  const [events, were, them] = count === 1 ? ['event had', 'was', 'it'] : ['events had', 'were', 'them'];
+  return `At least ${count} hook ${events} no session path and ${were} not stored, the last one at ${last}. ` +
+    `Claude Code or another program sent ${them}.`;
+}
+
 /**
  * A byte count that says how far it can be trusted. `at-least` means that a scan limit or a read that failed cut the
  * count, so the real total is the same or larger. `unknown` means that no count was possible.
@@ -82,6 +94,8 @@ export interface DoctorReport {
    * is gone, and each entry of theirs that a person has to know about.
    */
   readonly otherAgentsNotes?: readonly string[];
+  /** One line when hook events came with no session path, or when their count can not be read. */
+  readonly hookNote?: string;
   /** The index file that the user must remove, when one fails the guards. */
   readonly indexToRemove: string | null;
   readonly settings: {
@@ -402,6 +416,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const storeNote = active.value.commonDir !== null && dirname(p.storeDir) === p.root ? LEGACY_STORE_NOTE : unusedLegacyStoreNote(p);
   const gone = goneNote(p);
   const writeNote = storeWriteNote(p);
+  const hookNote = hookMissNote(p);
   const otherAgentsNotes = [
     ...(gone === undefined ? [] : [gone]),
     ...offNotes(p, options.table),
@@ -416,6 +431,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     ...(storeNote === undefined ? {} : { storeNote }),
     ...(writeNote === undefined ? {} : { storeWriteNote: writeNote }),
     ...(otherAgentsNotes.length === 0 ? {} : { otherAgentsNotes }),
+    ...(hookNote === undefined ? {} : { hookNote }),
     indexToRemove: folder.indexToRemove,
     settings: reportSettings(settingsFiles(p, env), env),
     hooks: reportHooks(p, node, entry),

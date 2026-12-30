@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject } from '@internal/archive';
@@ -171,6 +171,48 @@ it.each([
   expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged', RECALL_NOTE] });
   expect(calls).toHaveLength(1);
   expect(existsSync(storeDir)).toBe(false);
+});
+
+const MISSES = '{"v":1,"count":3,"last":"2026-12-30T10:00:00.000Z"}\n';
+const missesFile = (storeDir: string) => join(storeDir, NAMES.archiveDir, NAMES.hookMisses);
+
+it.each([false, true])('removes the count of the hook events with no session path (purge: %s)', async purge => {
+  const { context, storeDir } = await initialized(true);
+  writeFileSync(missesFile(storeDir), MISSES, { mode: 0o600 });
+
+  expect(await runUninstall(context, { purge })).toMatchObject({ exitCode: 0, stderr: [] });
+  expect(existsSync(missesFile(storeDir))).toBe(false);
+  // A plain uninstall keeps the rest of the store.
+  expect(existsSync(join(storeDir, NAMES.project))).toBe(!purge);
+});
+
+/** Each way makes a count file that fails its checks. */
+const FAILING_COUNTS: Readonly<Record<string, (path: string, root: string) => void>> = {
+  'does not parse': path => writeFileSync(path, 'not JSON', { mode: 0o600 }),
+  'has another mode': path => { writeFileSync(path, MISSES); chmodSync(path, 0o644); },
+  'is a link': (path, root) => {
+    const target = join(root, 'elsewhere.json');
+    writeFileSync(target, MISSES, { mode: 0o600 });
+    symlinkSync(target, path);
+  },
+};
+
+it.each(Object.keys(FAILING_COUNTS))('leaves a count file that %s, and uninstalls', async form => {
+  const { root, context, storeDir } = await initialized(true);
+  FAILING_COUNTS[form]?.(missesFile(storeDir), root);
+
+  expect(await runUninstall(context, { purge: false })).toEqual({ exitCode: 0, stdout: ['uninstalled', RECALL_NOTE], stderr: [] });
+  expect(lstatSync(missesFile(storeDir), { throwIfNoEntry: false })).toBeDefined();
+});
+
+it('refuses a purge with a count file behind a link, as with each link in the store', async () => {
+  const { root, context, storeDir } = await initialized(true);
+  FAILING_COUNTS['is a link']?.(missesFile(storeDir), root);
+
+  expect(await runUninstall(context, { purge: true })).toMatchObject({
+    exitCode: 1, stderr: [expect.stringMatching(/^UNTRUSTED_FILE:/u)],
+  });
+  expect(existsSync(join(storeDir, NAMES.project))).toBe(true);
 });
 
 it('does not call a participant for an uninstall without --purge', async () => {

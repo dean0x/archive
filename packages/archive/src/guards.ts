@@ -16,7 +16,7 @@ const PROJECT_MAX_BYTES = 64 * 1024;
 const BAD_COMPONENT = /[\\\u0000-\u001f\u007f-\u009f]/;
 const ARCHIVE_FILES: ReadonlySet<string> = new Set([
   NAMES.state, NAMES.config, NAMES.install, NAMES.feedback, NAMES.tombstones, NAMES.heldFile, NAMES.agentsFile,
-  NAMES.agentsCache, NAMES.wakeFlag,
+  NAMES.agentsCache, NAMES.wakeFlag, NAMES.hookMisses,
   NAMES.lock, NAMES.maintenanceLock, NAMES.workerPid, NAMES.errorLog,
 ]);
 const SIDECARS = [NAMES.journalSuffix, NAMES.walSuffix, NAMES.shmSuffix];

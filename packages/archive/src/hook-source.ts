@@ -31,7 +31,7 @@ function projectsWay(source: string, config: string): ProjectsWay | undefined {
   const folder = basename(dirname(source));
   const file = basename(source);
   const found = [join(config, NAMES.claudeProjectsDir), projects]
-    .some(root => root !== undefined && source === join(root, folder, file));
+    .some(place => place !== undefined && source === join(place, folder, file));
   return found ? { folder, projects } : undefined;
 }
 

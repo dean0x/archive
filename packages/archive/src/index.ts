@@ -5,6 +5,7 @@ export { removeAnchorSibling, writeAnchorSibling } from './anchor.js';
 export { currentCursor, listDeletions, listRecentSessions, listSessions, readEvents, resolveCitation } from './api.js';
 // The public resolver returns an active reference, not the internal location.
 export { checkActiveProject, checkActiveProject as resolveProject, isManagedProject, recheckProject, resolveHookProject, standaloneWorkerProject } from './project.js';
+export { countHookMiss } from './hook-misses.js';
 export { checkSessionPath } from './hook-source.js';
 export type { SessionPath } from './hook-source.js';
 export { hasConsentMark, readConsent, writeConsentMark } from './capture/consent.js';

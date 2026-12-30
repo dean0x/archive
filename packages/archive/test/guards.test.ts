@@ -25,6 +25,13 @@ it('refuses wrong modes, links, foreign owners and traversal', () => {
   expect(guardPath(p, `${NAMES.dataDir}/../other`, 'write')).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
 });
 
+it('knows the count file of the store as a file: a folder with its name is not trusted', () => {
+  const root = initializedRoot();
+  const path = archivePath(NAMES.hookMisses);
+  mkdirSync(join(root, path), { mode: 0o700 });
+  expect(guardPath({ root }, path, 'read')).toEqual(err('UNTRUSTED_FILE'));
+});
+
 it.each(['file', 'link', 'open mode'])('refuses an invalid common store: %s', form => {
   const root = initializedRoot(true);
   const store = join(root, NAMES.gitDir, NAMES.gitStoreDir);

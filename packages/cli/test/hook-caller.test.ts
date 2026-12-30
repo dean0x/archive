@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject } from '@internal/archive';
-import { NAMES, ok } from '@internal/contract';
+import { HOOK_EVENTS, NAMES, ok } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
 import { describe, expect, it, vi } from 'vitest';
 import { initializedRoot, PROJECT_ID, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -86,6 +86,72 @@ describe.each([
   });
 });
 
+/** A payload that is equal to the one of Claude Code in all fields, with no session path. */
+const noPath = (event: HookEvent, form: 'absent' | 'null', more: Readonly<Record<string, unknown>> = {}) => JSON.stringify({
+  hook_event_name: event, session_id: PROJECT_ID, ...(event === 'SessionStart' ? { source: 'startup' } : {}),
+  ...(event === 'SubagentStop' ? { agent_id: 'a1' } : {}), ...(form === 'null' ? { transcript_path: null } : {}), ...more,
+});
+
+const missCount = (archive: string): unknown =>
+  (JSON.parse(readFileSync(join(archive, NAMES.hookMisses), 'utf8')) as { count: unknown }).count;
+
+describe('an event with no session path', () => {
+  it.each(HOOK_EVENTS)('is counted, and nothing else is done: %s', event => {
+    for (const form of ['absent', 'null'] as const) {
+      const { archive, hook, made } = project(false);
+
+      expect(hook(event, noPath(event, form)), form).toMatchObject(clean);
+      expect(made(), form).toEqual([NAMES.hookMisses]);
+      expect(missCount(archive), form).toBe(1);
+    }
+  });
+
+  it('is counted each time in a managed project with consent and no mark', () => {
+    const { archive, hook, made } = project(true);
+
+    expect(hook('Stop', noPath('Stop', 'absent'))).toMatchObject(clean);
+    expect(hook('SessionStart', noPath('SessionStart', 'null'))).toMatchObject(clean);
+    expect(made()).toEqual([NAMES.hookMisses]);
+    expect(missCount(archive)).toBe(2);
+  });
+
+  it.each([
+    ['another field is wrong', noPath('Stop', 'absent', { session_id: 'not-a-session' })],
+    ['the event is another one', noPath('SessionEnd', 'null')],
+  ])('is not counted when %s', (_name, input) => {
+    const { hook, made } = project(false);
+
+    expect(hook('Stop', input)).toMatchObject(clean);
+    expect(made()).toEqual([]);
+  });
+
+  it('is not counted when the consent of the project is off', () => {
+    const { root, hook, made } = project(true);
+    writeFileSync(join(root, 'fixture-consent.json'), JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
+      [join(root, NAMES.gitDir)]: { state: 'off', id: CONSENT_ID, at: '2000-01-01T00:00:00.000Z' },
+    } }), { mode: 0o600 });
+
+    expect(hook('Stop', noPath('Stop', 'absent'))).toMatchObject(clean);
+    expect(made()).toEqual([]);
+  });
+
+  it('is not counted in a managed project that has no consent file', () => {
+    const { root, hook, made } = project(false);
+    const record = join(root, NAMES.dataDir, NAMES.project);
+    writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, 'utf8')) as object, managed: true }));
+
+    expect(hook('Stop', noPath('Stop', 'absent'))).toMatchObject(clean);
+    expect(made()).toEqual([]);
+  });
+
+  it('is not counted with no project', () => {
+    const { hook, made } = project(false, false);
+
+    expect(hook('Stop', noPath('Stop', 'absent'))).toMatchObject(clean);
+    expect(made()).toEqual([]);
+  });
+});
+
 it('writes no log line when the path fails the check and another field is wrong too', () => {
   const { hook, made } = project(false);
   const input = claude('Stop', { session_id: 'not-a-session', agent_id: 5, transcript_path: '/elsewhere/a.jsonl' });
@@ -117,7 +183,7 @@ it('takes the config folder from CLAUDE_CONFIG_DIR', () => {
 
 it('checks the path before it resolves the project', async () => {
   const resolved = unwrap(checkActiveProject(initializedRoot()));
-  const deps = { registry: [], resolveProject: vi.fn(() => ok(resolved)), logError: vi.fn() };
+  const deps = { registry: [], resolveProject: vi.fn(() => ok(resolved)), logError: vi.fn(), countMiss: vi.fn() };
   const input = ok(claude('Stop', { transcript_path: '/elsewhere/a.jsonl' }));
 
   expect(await dispatchHook('Stop', input, resolved.root, deps)).toBeUndefined();

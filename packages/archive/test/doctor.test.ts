@@ -436,6 +436,43 @@ describe('the recall registration', () => {
   });
 });
 
+describe('the hook events with no session path', () => {
+  const TIME = '2026-12-30T10:00:00.000Z';
+  const path = (): string => join(p.root, archivePath(NAMES.hookMisses));
+  const seed = (count: number): void => writeFileSync(path(), `{"v":1,"count":${count},"last":"${TIME}"}\n`, { mode: 0o600 });
+  const UNREAD = 'Hooks: the count of the events with no session path can not be read.';
+
+  it('gives no note with no count', () => {
+    expect(report().hookNote).toBeUndefined();
+  });
+
+  it.each([
+    [1, `At least 1 hook event had no session path and was not stored, the last one at ${TIME}. Claude Code or another program sent it.`],
+    [2, `At least 2 hook events had no session path and were not stored, the last one at ${TIME}. Claude Code or another program sent them.`],
+  ])('names %i in one line, and writes nothing', (count, line) => {
+    seed(count);
+    const before = snapshot(join(p.root, NAMES.dataDir));
+
+    expect(report().hookNote).toBe(line);
+    expect(snapshot(join(p.root, NAMES.dataDir))).toEqual(before);
+  });
+
+  it('says that a damaged count can not be read', () => {
+    writeFileSync(path(), 'not JSON', { mode: 0o600 });
+
+    expect(report().hookNote).toBe(UNREAD);
+  });
+
+  it('says that a count behind a link can not be read, and names the link', () => {
+    const target = join(p.root, 'elsewhere.json');
+    writeFileSync(target, `{"v":1,"count":7,"last":"${TIME}"}\n`, { mode: 0o600 });
+    symlinkSync(target, path());
+
+    expect(report().hookNote).toBe(UNREAD);
+    expect(report().untrusted).toEqual([`${NAMES.archiveDir}/${NAMES.hookMisses}`]);
+  });
+});
+
 describe('the sessions of other agents whose folder is gone', () => {
   const cachePath = (): string => join(p.root, archivePath(NAMES.agentsCache));
   const gone = { kind: 'gone', day: '2026-12-29', folders: 1 } as const;
