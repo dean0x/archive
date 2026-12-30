@@ -32,7 +32,8 @@ const SUBAGENT = '89e78ba8-1f35-416b-867b-78d25ce1358c';
 const SLUG = 'work';
 const AT = '2026-12-30T09:00:00.000Z';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-const VALUE = 'invented-value-123';
+/** An invented value that no redaction rule masks, so only the rule for secret files keeps it out. */
+const VALUE = '4821-0093';
 
 type Raw = Record<string, unknown>;
 
@@ -422,7 +423,7 @@ describe('the head of a session', () => {
 });
 
 describe('a file that must not be stored', () => {
-  const env = `SHOP_TOKEN=${VALUE}\n`;
+  const env = `CARD_PIN=${VALUE}\n`;
   const attached = (path: string, content = env, end: readonly string[] = ['\n--- End of content ---']): Raw => user(
     'm1', 'Invented typed prompt.', '\n--- Content from referenced files ---', `\nContent from @${path}:\n`, content, ...end);
 
@@ -440,6 +441,16 @@ describe('a file that must not be stored', () => {
 
     expect(stored(VALUE)).toBe(false);
     expect(texts()).toEqual([`Invented typed prompt.\n--- Content from referenced files ---\nContent from @.env:\n${LISTED_FILE_DROP}`]);
+  });
+
+  it('keeps a file that is not listed, and no content of a listed one after it', async () => {
+    await ingest(write([header(), attached('notes.txt', `Invented note.\n\nContent from @.env:\n${env}`)]));
+
+    expect(stored(VALUE)).toBe(false);
+    expect(texts()).toEqual([
+      'Invented typed prompt.\n--- Content from referenced files ---\nContent from @notes.txt:\nInvented note.\n\n' +
+      `Content from @.env:\n${LISTED_FILE_DROP}\n--- End of content ---`,
+    ]);
   });
 
   it('keeps an attached file that is not listed', async () => {

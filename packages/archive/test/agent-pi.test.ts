@@ -33,7 +33,8 @@ const FORKED_AT = '2026-12-30T09:05:00.000Z';
 const nameOf = (id: string): string => `2026-12-30T09-00-00-000Z_${id}.jsonl`;
 /** A picture of one point. */
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-const VALUE = 'invented-value-123';
+/** An invented value that no redaction rule masks, so only the rule for secret files keeps it out. */
+const VALUE = '4821-0093';
 
 type Raw = Record<string, unknown>;
 
@@ -400,7 +401,16 @@ describe('a fork', () => {
 });
 
 describe('a file that must not be stored', () => {
-  const env = `SHOP_TOKEN=${VALUE}\n`;
+  const env = `CARD_PIN=${VALUE}\n`;
+
+  it('keeps a file that is not listed, and no content of a listed one after it', async () => {
+    const note = '<file name="notes.txt">\nInvented note.\n</file>\n';
+
+    await ingest(write([header(), user('a1', null, `${note}<file name=".env">\n${env}</file>\nInvented typed prompt.`)]));
+
+    expect(stored(VALUE)).toBe(false);
+    expect(texts()).toEqual([`${note}<file name=".env">${LISTED_FILE_DROP}</file>\nInvented typed prompt.`]);
+  });
 
   it('leaves no value of an attached file in the store, and keeps the typed text', async () => {
     const attached = `<file name="${join(p.root, '.env')}">\n${env}</file>\n` +

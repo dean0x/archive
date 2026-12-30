@@ -32,8 +32,9 @@ const AT = new Date(MS).toISOString();
 /** A picture of one point. */
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const URL = `data:image/png;base64,${PNG}`;
-const VALUE = 'invented-value-123';
-const ENV = `SHOP_TOKEN=${VALUE}\n`;
+/** An invented value that no redaction rule masks, so only the rule for secret files keeps it out. */
+const VALUE = '4821-0093';
+const ENV = `CARD_PIN=${VALUE}\n`;
 
 type Raw = Record<string, unknown>;
 
