@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- An older message no longer changes a note that a newer message of yours supports.
+
 ### Fixed
 
 - `runNotesCommand` now gives the code `INTERNAL` when a read of the notes fails.

@@ -21,6 +21,8 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 4. A note becomes active when it has evidence from two different sessions, and the change that activates it cites a message that you typed. Until then, it waits as a candidate.
 5. A later session starts with the active notes.
 
+An older message does not change or contradict a note that a newer message of yours supports.
+
 The model decides if a message holds a rule. It leaves out a wish for one task, a guess and the status of a task. So not each correction becomes a note. To make a candidate active yourself, run `archive curation accept <item>`.
 
 The first run reads only the ten newest sessions in the archive, by their start time.
@@ -37,7 +39,7 @@ If the active list is full, a note can wait as a candidate. If the candidate lis
 
 The notes load when a session starts, after `/clear` and after a compact. A resumed session does not load them again.
 
-A review of the active notes runs at most once in seven days, and also when the list is almost full. A review can only correct, merge or retire notes.
+A review of the active notes runs at most once in seven days, and also when the list is almost full. A review can only correct, merge or retire notes. It leaves a note as it is when it did not read any of the messages that the note rests on.
 
 ## Why the curator refuses a note
 
