@@ -149,6 +149,8 @@ export type SeqRange = readonly [first: number, last: number];
 export const within = (ranges: readonly SeqRange[], seq: number): boolean =>
   ranges.some(([first, last]) => seq >= first && seq <= last);
 export type PromptEntry = readonly [seq: number, pieces: number, mark: PromptMark];
+/** Ids of other agents have UUID version 8. Claude Code keeps its own ids. */
+export const isOtherAgent = (id: SessionId): boolean => id.charAt(14) === '8';
 /** An event that a later row replaced, and the event of the row that is present now. */
 export type ReplacedPair = readonly [old: number, present: number];
 

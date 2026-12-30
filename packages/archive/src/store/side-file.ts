@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
-import { SIDE_FILE_MAX_BYTES, SIDE_LIST_MAX, ok, parseJson, parseSideFile } from '@internal/contract';
-import type { ProjectRef, PromptMark, Result, SeqRange, SessionHeader, SessionId, SideFile } from '@internal/contract';
+import { SIDE_FILE_MAX_BYTES, SIDE_LIST_MAX, isOtherAgent, ok, parseJson, parseSideFile } from '@internal/contract';
+import type { ProjectRef, PromptMark, Result, SeqRange, SessionHeader, SideFile } from '@internal/contract';
 import { readPrivate } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { pathsForHeader } from './paths.js';
@@ -46,8 +46,7 @@ export function readSideFile(p: ProjectRef, paths: SessionPaths): Result<SideRec
   return bytes.error.code === 'NOT_FOUND' || bytes.error.code === 'INPUT_TOO_LARGE' ? ok(UNKNOWN) : bytes;
 }
 
-/** Ids of other agents have UUID version 8. Claude Code keeps its own ids. */
-export const isOtherAgent = (id: SessionId): boolean => id.charAt(14) === '8';
+export { isOtherAgent };
 
 /**
  * The side file of a session of another agent. A session of Claude Code has none. A side file that can not be read

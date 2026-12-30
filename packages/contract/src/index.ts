@@ -14,7 +14,8 @@ export {
 export type { AgentId, Checkout, Citation, ProjectId, SessionId } from './ids.js';
 export {
   ADD_MAX_INPUT_BYTES, AGENT_WAYS, DECISION_LIST_MAX, EVENT_KINDS, FEEDBACK_KINDS, HELD_DIGESTS_MAX, HOOK_EVENTS, HOOK_SOURCES, INSTALL_HOOKS_MAX,
-  MACHINE_FILE_MAX_BYTES, MACHINE_LIST_MAX, PROMPT_MARKS, PROMPT_PIECES_MAX, SIDE_FILE_MAX_BYTES, SIDE_LIST_MAX, within,
+  MACHINE_FILE_MAX_BYTES, MACHINE_LIST_MAX, PROMPT_MARKS, PROMPT_PIECES_MAX, SIDE_FILE_MAX_BYTES, SIDE_LIST_MAX,
+  isOtherAgent, within,
 } from './types.js';
 export type {
   AgentDecision, AgentWay, ArchiveConfig, ArchiveEvent, ArchiveState, BackfillFolderProgress, BackfillProgress, CursorOptions,
