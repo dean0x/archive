@@ -1,5 +1,6 @@
+import { within } from '@internal/contract';
 import type { ProjectRef, SessionHeader, SessionId, SideFile } from '@internal/contract';
-import { isMessage, sideFileUpTo, sideOf, within } from '../store/side-file.js';
+import { isMessage, sideFileUpTo, sideOf } from '../store/side-file.js';
 import type { RecallEntry } from './render.js';
 
 /** How the rows of a session of another agent show. */

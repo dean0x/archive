@@ -3,8 +3,6 @@ import type { Result } from '@internal/contract';
 
 /** The install record: a sibling of the git anchor that names the one `claude` file that curation may launch. */
 export const INSTALL_RECORD_NAME = `${NAMES.anchorPrefix}curation-install`;
-/** The command that install looks for on the search path. */
-export const CLAUDE_COMMAND = 'claude';
 /** A search path with more entries than this is read only up to this many. */
 export const MAX_PATH_DIRECTORIES = 64;
 
@@ -12,9 +10,9 @@ const MAX_PATH_BYTES = 4_096;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
 const DECIMAL = /^(0|[1-9][0-9]{0,19})$/u;
 const VERSION = /^[0-9]{1,4}(\.[0-9]{1,4}){1,3}$/u;
-const RECORD_VERSION = 1;
+/** The version of the form of each record file. */
+export const RECORD_VERSION = 1;
 const RECORD_KEYS = ['dev', 'ino', 'path', 'v'] as const;
-const LAUNCHER_RECORD_KEYS = ['dev', 'ino', 'launcher', 'path', 'v'] as const;
 
 /** The executable's physical path, device and inode, and the launcher path if it differs from the target. */
 export interface InstallRecord {
@@ -36,24 +34,46 @@ export function encodeInstallRecord(record: InstallRecord): Uint8Array {
   return new TextEncoder().encode(JSON.stringify({ v: RECORD_VERSION, path, dev, ino, launcher }));
 }
 
-/** Parse the exact keys, absolute paths in normal form and decimal identity text. */
-export function parseInstallRecord(bytes: Uint8Array): Result<InstallRecord> {
+/** The values of a record file: UTF-8 JSON of one plain object. */
+export type RecordValues = Readonly<Record<string, unknown>>;
+
+export function parseRecordValues(bytes: Uint8Array): Result<RecordValues> {
   let value: unknown;
   try {
     value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   } catch {
     return err('UNTRUSTED_FILE');
   }
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return err('UNTRUSTED_FILE');
-  const keys = Object.keys(value).sort();
-  const hasLauncher = keys.includes('launcher');
-  const expected = hasLauncher ? LAUNCHER_RECORD_KEYS : RECORD_KEYS;
-  if (keys.length !== expected.length || keys.some((key, index) => key !== expected[index])) return err('UNTRUSTED_FILE');
-  const { v, path, dev, ino, launcher } = value as Record<(typeof LAUNCHER_RECORD_KEYS)[number], unknown>;
-  if (v !== RECORD_VERSION || !isPhysicalPath(path)) return err('UNTRUSTED_FILE');
-  if (typeof dev !== 'string' || !DECIMAL.test(dev) || typeof ino !== 'string' || !DECIMAL.test(ino)) return err('UNTRUSTED_FILE');
-  if (!hasLauncher) return ok({ path, dev, ino });
-  return isPhysicalPath(launcher) ? ok({ path, dev, ino, launcher }) : err('UNTRUSTED_FILE');
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? ok(value as RecordValues) : err('UNTRUSTED_FILE');
+}
+
+/** True when the record has each of the `expected` keys and no other key. */
+export function hasExactKeys(values: RecordValues, expected: readonly string[]): boolean {
+  const keys = Object.keys(values).sort();
+  const wanted = expected.toSorted();
+  return keys.length === wanted.length && keys.every((key, index) => key === wanted[index]);
+}
+
+/**
+ * The executable that the values of a record name: absolute paths in normal form and decimal identity text. A record
+ * with a launcher has its key, so its value is never `undefined`.
+ */
+export function recordedExecutable({ path, dev, ino, launcher }: RecordValues): InstallRecord | undefined {
+  if (!isPhysicalPath(path)) return undefined;
+  if (typeof dev !== 'string' || !DECIMAL.test(dev) || typeof ino !== 'string' || !DECIMAL.test(ino)) return undefined;
+  if (launcher === undefined) return { path, dev, ino };
+  return isPhysicalPath(launcher) ? { path, dev, ino, launcher } : undefined;
+}
+
+/** Parse the exact keys and the executable that they name. */
+export function parseInstallRecord(bytes: Uint8Array): Result<InstallRecord> {
+  const parsed = parseRecordValues(bytes);
+  if (!parsed.ok) return parsed;
+  const values = parsed.value;
+  const keys = Object.hasOwn(values, 'launcher') ? [...RECORD_KEYS, 'launcher'] : RECORD_KEYS;
+  if (!hasExactKeys(values, keys) || values['v'] !== RECORD_VERSION) return err('UNTRUSTED_FILE');
+  const executable = recordedExecutable(values);
+  return executable === undefined ? err('UNTRUSTED_FILE') : ok(executable);
 }
 
 export function sameExecutable(a: InstallRecord, b: InstallRecord): boolean {
@@ -71,12 +91,6 @@ export function pathDirectories(value: string | undefined): readonly string[] {
     if (entry.startsWith('/') && entry.length <= MAX_PATH_BYTES && !CONTROL.test(entry)) seen.add(entry);
   }
   return [...seen];
-}
-
-/** True when `path` is `root` or lies below it. Both are physical absolute paths. */
-export function isInside(root: string, path: string): boolean {
-  const base = root.endsWith('/') ? root : `${root}/`;
-  return path === root || path.startsWith(base);
 }
 
 /** The version number of `claude --version`: the first word of the first line, if it is digits and dots only. */

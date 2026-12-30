@@ -13,13 +13,19 @@ it('binds only the required public archive functions', async () => {
   expect(scanSecrets('x'.repeat(65_537))).toEqual(err('INPUT_TOO_LARGE'));
   expect(Object.keys(ports.archive).sort()).toEqual([...Object.keys(bound), 'scanSecrets'].sort());
   expect(bound).toEqual({
+    agentSessionCounts: publicArchive.agentSessionCounts,
     checkActiveProject: publicArchive.checkActiveProject,
     checkClaudeDir: publicArchive.checkClaudeDir,
+    countSkippedStart: publicArchive.countSkippedStart,
+    removeSkippedStarts: publicArchive.removeSkippedStarts,
     guardPath: publicArchive.guardPath,
     currentCursor: publicArchive.currentCursor,
     listSessions: publicArchive.listSessions,
     listRecentSessions: publicArchive.listRecentSessions,
+    projectFolders: publicArchive.projectFolders,
     readEvents: publicArchive.readEvents,
+    sessionOrigins: publicArchive.sessionOrigins,
+    copyGroups: publicArchive.copyGroups,
     listDeletions: publicArchive.listDeletions,
     resolveCitation: publicArchive.resolveCitation,
     appendFeedback: publicArchive.appendFeedback,
@@ -52,6 +58,17 @@ it('refuses each call after its script ends', () => {
 
   expect([port.checkClaudeDir(project.root), port.checkClaudeDir(project.root)])
     .toEqual([err('INTERNAL'), err('INTERNAL')]);
+});
+
+it('scripts the origins of sessions and their copy groups', async () => {
+  const project = fixtureProjectRef();
+  const stub = createArchiveStub({ sessionOrigins: [ok(new Map())], copyGroups: [ok(new Map())] });
+  const { port } = stub;
+
+  expect(port.sessionOrigins(project, [])).toEqual(ok(new Map()));
+  await expect(port.copyGroups(project, [])).resolves.toEqual(ok(new Map()));
+  await expect(port.copyGroups(project, [])).resolves.toEqual(err('INTERNAL'));
+  expect(stub.calls.map(call => call.name)).toEqual(['sessionOrigins', 'copyGroups', 'copyGroups']);
 });
 
 it('returns a promise for scripted and unscripted feedback calls', async () => {

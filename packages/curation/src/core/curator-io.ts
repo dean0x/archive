@@ -1,15 +1,16 @@
 import { ok } from '@internal/contract';
-import type { ArchiveEvent, SessionId } from '@internal/contract';
+import type { ArchiveEvent, PromptMark, SessionId } from '@internal/contract';
 import { curationErr, refused } from './errors.js';
 import type { CurationErrorCode, CurationResult } from './errors.js';
 import { linkedTo } from './links.js';
 import { MAX_REASONS, refusal } from './refusal.js';
 import type { Refusal, Refusals } from './refusal.js';
 import { bindEvidence, isEligible, isEligibleUser } from './rules.js';
-import type { BatchEvidence, ItemState } from './rules.js';
+import type { BatchEvidence, EventFacts, ItemState } from './rules.js';
 import { MAX_DELTAS, linkFactsOf, parseDelta, readReplyNotes } from './schema.js';
 import type { CuratorDelta, ItemId, ItemType } from './schema.js';
 import { REVIEW_SOURCES_PER_ITEM } from './schedule.js';
+import type { TrustClass } from './session-entries.js';
 import { containsSecret } from './text.js';
 import type { SecretScan } from './text.js';
 
@@ -37,7 +38,8 @@ export const SYSTEM_PROMPT: string = [
   'INPUT',
   '- mode: "extract" or "review".',
   '- items: the notes that exist now. Each item has id, type, state, title and line. A pinned item has pinned: true. In review mode an item also has sources: the citations of its evidence. A source with gone: true is deleted and is not evidence.',
-  '- events: events from past sessions. Each event has cite, kind (user, assistant or summary) and text. A text that ends with [truncated] is cut short.',
+  '- events: events from past sessions. Each event has cite, kind (user, assistant or summary), date, agent and text. A text that ends with [truncated] is cut short.',
+  '  date is the UTC time of the event, or null when it is not known. agent is the name of the agent program of its session.',
   '',
   'OUTPUT',
   'Reply with one JSON object and nothing else: {"deltas":[...]}. You may wrap it in one json code fence. Write no other text. Send at most three deltas. An empty list is a good answer.',
@@ -70,9 +72,12 @@ export const SYSTEM_PROMPT: string = [
   '3. Reasoned: why gives the reason, so that a reader can check it.',
   '4. New: it does not repeat another item. If it does, use reinforce, patch or supersede and not add.',
   'Do not write a note for a one-off fact, the status of a task, a name that matters to one change, a guess, or a wish that the user stated once for one task. When a case is unclear, send no delta.',
+  'A note is for the project and for each agent that works on it, so no note is about one agent program.',
   '',
   'EVIDENCE',
   'A user event is the strong evidence of what the user wants. A note that rests on assistant events only stays a candidate. Cite a user event when one exists. Every reinforce, and every patch, supersede or retire of an active note, needs a cited user event. Without one, send no such delta.',
+  'If two user events disagree, the one with the later date wins.',
+  'Cite a user event of each session that supports a change.',
 ].join('\n');
 
 // ---- the batch ----
@@ -95,10 +100,23 @@ export interface ContextItem {
   readonly sources?: readonly ContextSource[];
 }
 
-/** An event with the session that the archive read it from. */
+/** An event with the session that the archive read it from, and what the origin of the session says about it. */
 export interface PackEntry {
   readonly sessionId: SessionId;
+  /** A prompt in pieces is one event, at the seq of its first piece and with the joined text. */
   readonly event: ArchiveEvent;
+  /** The trust class of the session. One pack holds one class. */
+  readonly trust: TrustClass;
+  /** The name of the agent program. */
+  readonly agent: string;
+  /** True when the time of the event is not exact. */
+  readonly estimated: boolean;
+  /** The mark of a message of the person. Absent: the event is no such message. */
+  readonly mark?: PromptMark;
+  /** The last seq that the entry covers, when it covers more than its event. */
+  readonly toSeq?: number;
+  /** True for a row that is never sent. It still moves the position. */
+  readonly excluded?: true;
 }
 
 export interface PackRequest {
@@ -138,6 +156,8 @@ export interface PackedBatch {
   readonly consumed: number;
   readonly userEvents: number;
   readonly ranges: readonly SessionRange[];
+  /** The trust class of the sent events. `null`: the pack sends no event. */
+  readonly class: TrustClass | null;
   /** The first sent citation. It names the batch while delivery stays where it is. */
   readonly key: string | null;
 }
@@ -177,10 +197,23 @@ function checkRequest(request: PackRequest): CurationResult<void> {
   return valid ? ok(undefined) : curationErr('CURATION_SCHEMA');
 }
 
+/** The UTC time of an event to the minute, or null when it can not be parsed. */
+function minuteOf(ts: string): string | null {
+  const time = Date.parse(ts);
+  return Number.isNaN(time) ? null : `${new Date(time).toISOString().slice(0, 16)}Z`;
+}
+
+/** What the rules may know of an event, from its entry. */
+export function factsOf({ trust, mark, estimated, event }: PackEntry): EventFacts {
+  const time = estimated ? Number.NaN : Date.parse(event.ts);
+  return { trust, mark: mark ?? null, atMs: Number.isNaN(time) ? null : time };
+}
+
 /**
  * Pack the eligible events after the notes into the input of one model run. Only main-agent user, assistant and
- * summary events are sent. The pack stops at the first eligible event that does not fit and never skips it to
- * send a later one. The first eligible event always fits, because the caps leave room for it.
+ * summary events are sent, and all of one trust class: the pack ends before the first event of another class than
+ * the first sent one. The pack stops at the first eligible event that does not fit and never skips it to send a
+ * later one. The first eligible event always fits, because the caps leave room for it.
  */
 export function packBatch(request: PackRequest): CurationResult<PackedBatch> {
   const checked = checkRequest(request);
@@ -214,12 +247,15 @@ export function packBatch(request: PackRequest): CurationResult<PackedBatch> {
   let size = head.length + tail.length;
   let userEvents = 0;
   let consumed = 0;
-  for (const [index, { sessionId, event }] of request.entries.entries()) {
+  let trustOfPack: TrustClass | null = null;
+  for (const [index, entry] of request.entries.entries()) {
+    const { sessionId, event, trust, agent } = entry;
     const cite = citeOf(sessionId, event.seq);
-    const eligible = isEligible(event) && !gone.has(cite);
     let packedUser = false;
-    if (eligible && !batch.has(cite)) {
-      const json = JSON.stringify({ cite, kind: event.kind, text: clip(event.text) });
+    if (entry.excluded !== true && isEligible(event) && !gone.has(cite) && !batch.has(cite)) {
+      if (trustOfPack !== null && trust !== trustOfPack) break;
+      const date = entry.estimated ? null : minuteOf(event.ts);
+      const json = JSON.stringify({ cite, kind: event.kind, date, agent, text: clip(event.text) });
       const next = size + json.length + (events.length > 0 ? 1 : 0);
       if (next > MAX_INPUT_CHARS) {
         if (events.length === 0) return curationErr('CURATION_LIMIT');
@@ -227,14 +263,16 @@ export function packBatch(request: PackRequest): CurationResult<PackedBatch> {
       }
       events.push(json);
       size = next;
+      trustOfPack = trust;
       citations.push({ sessionId, seq: event.seq, kind: event.kind });
-      batch.set(cite, { kind: event.kind, agent: 'main' });
+      batch.set(cite, { kind: event.kind, agent: 'main', ...factsOf(entry) });
       packedUser = isEligibleUser(event);
       if (packedUser) userEvents += 1;
     }
     const range = ranges.get(sessionId);
+    const last = entry.toSeq ?? event.seq;
     ranges.set(sessionId, {
-      sessionId, fromSeq: Math.min(range?.fromSeq ?? event.seq, event.seq), toSeq: Math.max(range?.toSeq ?? event.seq, event.seq),
+      sessionId, fromSeq: Math.min(range?.fromSeq ?? event.seq, event.seq), toSeq: Math.max(range?.toSeq ?? last, last),
       userEvents: (range?.userEvents ?? 0) + (packedUser ? 1 : 0),
     });
     consumed = index + 1;
@@ -243,7 +281,8 @@ export function packBatch(request: PackRequest): CurationResult<PackedBatch> {
   const first = citations[0];
   return ok({
     mode, stdin: `${head}${events.join(',')}${tail}`, citations, batch, sentItemIds, droppedItems: candidates.length - notes.length,
-    consumed, userEvents, ranges: [...ranges.values()], key: first === undefined ? null : citeOf(first.sessionId, first.seq),
+    consumed, userEvents, ranges: [...ranges.values()], class: trustOfPack,
+    key: first === undefined ? null : citeOf(first.sessionId, first.seq),
   });
 }
 

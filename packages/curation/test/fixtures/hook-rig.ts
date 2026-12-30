@@ -22,9 +22,10 @@ export const DELEGATION = 'When you delegate a task, copy the notes that touch i
 export const LOADED_TEXT = `${CONTEXT_FRAME}${DELEGATION}\nlesson: Line one`;
 export const T0 = 1_700_000_000_000;
 
-/** The three archive functions that the hook path may call, and no more. */
+/** The four archive functions that the hook path may call, and no more. */
 export const hookArchive: HookArchive = {
-  currentCursor: archive.currentCursor, guardPath: archive.guardPath, readAnchorSibling: archive.readAnchorSibling,
+  countSkippedStart: archive.countSkippedStart, currentCursor: archive.currentCursor, guardPath: archive.guardPath,
+  readAnchorSibling: archive.readAnchorSibling,
 };
 
 export type Outcome = Result<{ additionalContext?: string }>;

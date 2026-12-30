@@ -1,9 +1,9 @@
 import { storePath } from '@internal/archive';
 import type { Consent } from '@internal/archive';
 import { join } from 'node:path';
-import { NAMES, err, ok, parseSessionId } from '@internal/contract';
+import { ERROR_CODES, NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, ProjectId, SessionId } from '@internal/contract';
-import { curationErr } from '../core/errors.js';
+import { CURATION_ERROR_CODES, curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { ItemCitation, Listing, ParkedView, StateCount } from '../core/report.js';
 import {
@@ -467,6 +467,8 @@ export interface CommitPlan {
    * At most 200.
    */
   readonly expiredSessions?: readonly SessionId[];
+  /** Why the lessons wait after this try, or `null` to remove that reason. Absent: it stays. */
+  readonly runnerWait?: string | null;
   /** Outbox rows that the caller sent (`acknowledge`) or tried to send (`attempted`). At most 20 of each. */
   readonly outbox?: { readonly acknowledge?: readonly number[]; readonly attempted?: readonly number[] };
 }
@@ -520,7 +522,9 @@ export interface ReviewUpdate {
 const MAX_PLAN_ITEMS = 500;
 const MAX_PLAN_SIGNALS = 200;
 const MAX_PLAN_OPS = 200;
-const MAX_PLAN_SESSIONS = 200;
+/** A scan can pass each session of one list, so a plan moves as many positions as a list holds. */
+const MAX_PLAN_SESSIONS = 1_000;
+const MAX_PLAN_EXPIRED = 200;
 const MAX_PLAN_PARKED = 20;
 /** A run sends at most 20 outbox rows, so a plan names at most 20 rows to acknowledge and 20 to count. */
 const MAX_OUTBOX_BATCH = 20;
@@ -652,7 +656,7 @@ function validatePlan(plan: CommitPlan): ShellResult<void> {
   if (!Number.isSafeInteger(plan.nowMs) || plan.nowMs < 0) return schema();
   const bounds: readonly (readonly [number | undefined, number])[] = [
     [plan.items?.length, MAX_PLAN_ITEMS], [plan.signals?.length, MAX_PLAN_SIGNALS], [plan.ops?.length, MAX_PLAN_OPS],
-    [plan.cursors?.sessions?.length, MAX_PLAN_SESSIONS], [plan.expiredSessions?.length, MAX_PLAN_SESSIONS],
+    [plan.cursors?.sessions?.length, MAX_PLAN_SESSIONS], [plan.expiredSessions?.length, MAX_PLAN_EXPIRED],
     [plan.cursors?.named?.length, MAX_SNAPSHOT_CURSORS],
     [plan.parked?.length, MAX_PLAN_PARKED], [plan.outbox?.acknowledge?.length, MAX_OUTBOX_BATCH],
     [plan.outbox?.attempted?.length, MAX_OUTBOX_BATCH],
@@ -861,6 +865,21 @@ function applyCursors(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
   return ok(undefined);
 }
 
+const RUNNER_WAIT_KEY = 'curator_runner_wait';
+
+/** Keep the code of the last try that failed because of the environment of the runner, or remove it. */
+export function setRunnerWait(tx: WriteTx, code: string | null): void {
+  if (code !== null) tx.run('INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)', RUNNER_WAIT_KEY, code);
+  else tx.run('DELETE FROM config WHERE key = ?', RUNNER_WAIT_KEY);
+}
+
+/** The kept code, or null when there is none. A value that is not a known code counts as none. */
+export function readRunnerWait(tx: ReadTx): string | null {
+  const value = tx.get('SELECT value FROM config WHERE key = ?', RUNNER_WAIT_KEY)?.['value'];
+  const known: readonly string[] = [...ERROR_CODES, ...CURATION_ERROR_CODES];
+  return typeof value === 'string' && known.includes(value) ? value : null;
+}
+
 function applyExpired(tx: WriteTx, plan: CommitPlan): void {
   const sessions = plan.expiredSessions ?? [];
   if (sessions.length === 0) return;
@@ -922,6 +941,7 @@ function applyPlan(tx: WriteTx, identity: StoreIdentity, plan: CommitPlan): Shel
   }
   applyExpired(tx, plan);
   applyBudget(tx, plan);
+  if (plan.runnerWait !== undefined) setRunnerWait(tx, plan.runnerWait);
   applyOps(tx, plan, identity.revision + 1);
   const changed = totalChanges(tx) > before;
   return ok({ revision: changed ? identity.revision + 1 : identity.revision, changed });
@@ -1265,6 +1285,39 @@ export function readReviewSources(
         const gone = flag(row, 'gone');
         if (sessionId === undefined || seq === undefined || gone === undefined) return damaged();
         links.push(Object.freeze({ sessionId, seq, gone }));
+      }
+      byItem.set(id, links);
+    }
+    return ok(byItem);
+  });
+}
+
+export interface StoredLink {
+  readonly sessionId: SessionId;
+  readonly seq: number;
+  /** 1 for the newest row of its session, 2 for the one before it, and so on. */
+  readonly rank: number;
+}
+
+/** The most source links of one item that a commit looks at. */
+const MAX_JUDGED_LINKS = 200;
+
+/** The live source links of each named item, the newest row of each session first. At most `MAX_SNAPSHOT_ITEMS` items. */
+export function readSourceLinks(
+  store: Store, itemIds: readonly ItemId[], deadline: StoreDeadline,
+): ShellResult<ReadonlyMap<ItemId, readonly StoredLink[]>> {
+  if (itemIds.length > MAX_SNAPSHOT_ITEMS) return curationErr('CURATION_LIMIT');
+  return withTx(store, { mode: 'read', deadline }, tx => {
+    const byItem = new Map<ItemId, readonly StoredLink[]>();
+    for (const id of itemIds) {
+      const links: StoredLink[] = [];
+      for (const row of tx.all(`SELECT session_id, seq, row_number() OVER (PARTITION BY session_id ORDER BY seq DESC) AS newer
+        FROM item_sources WHERE item_id = ? AND gone = 0 ORDER BY newer, session_id LIMIT ?`, id, MAX_JUDGED_LINKS)) {
+        const sessionId = sessionOf(row.session_id);
+        const seq = int(row, 'seq');
+        const rank = int(row, 'newer');
+        if (sessionId === undefined || seq === undefined || rank === undefined) return damaged();
+        links.push(Object.freeze({ sessionId, seq, rank }));
       }
       byItem.set(id, links);
     }

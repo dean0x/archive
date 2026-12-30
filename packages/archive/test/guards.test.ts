@@ -25,9 +25,9 @@ it('refuses wrong modes, links, foreign owners and traversal', () => {
   expect(guardPath(p, `${NAMES.dataDir}/../other`, 'write')).toMatchObject({ error: { code: 'UNTRUSTED_FILE' } });
 });
 
-it('knows the count file of the store as a file: a folder with its name is not trusted', () => {
+it.each([NAMES.hookMisses, NAMES.skippedStarts])('knows %s of the store as a file: a folder with its name is not trusted', name => {
   const root = initializedRoot();
-  const path = archivePath(NAMES.hookMisses);
+  const path = archivePath(name);
   mkdirSync(join(root, path), { mode: 0o700 });
   expect(guardPath({ root }, path, 'read')).toEqual(err('UNTRUSTED_FILE'));
 });
@@ -183,7 +183,7 @@ it('does not adopt a tracked data folder that a clone created with loose modes',
 it('allows tracked Claude files other than local settings and leaves the tree intact', () => {
   const root = initializedRoot(true);
   const claude = join(root, NAMES.claudeDir);
-  const skills = join(NAMES.claudeDir, NAMES.claudeSkillsDir);
+  const skills = join(NAMES.claudeDir, NAMES.skillsDir);
   mkdirSync(claude);
   mkdirSync(join(root, skills));
   writeFileSync(join(root, skills, 'fixture'), 'none');
@@ -214,7 +214,7 @@ it('refuses a settings directory whose real path differs without changing the tr
   expect(readlinkSync(alias)).toBe(root);
 });
 
-it.each(['', NAMES.claudeSkillsDir, NAMES.settingsLocal])('refuses a linked Claude path: %s', name => {
+it.each(['', NAMES.skillsDir, NAMES.settingsLocal])('refuses a linked Claude path: %s', name => {
   const root = initializedRoot();
   const dir = join(root, NAMES.claudeDir);
   if (name !== '') mkdirSync(dir);

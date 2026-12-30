@@ -16,7 +16,7 @@ const PROJECT_MAX_BYTES = 64 * 1024;
 const BAD_COMPONENT = /[\\\u0000-\u001f\u007f-\u009f]/;
 const ARCHIVE_FILES: ReadonlySet<string> = new Set([
   NAMES.state, NAMES.config, NAMES.install, NAMES.feedback, NAMES.tombstones, NAMES.heldFile, NAMES.agentsFile,
-  NAMES.agentsCache, NAMES.wakeFlag, NAMES.hookMisses,
+  NAMES.agentsCache, NAMES.wakeFlag, NAMES.hookMisses, NAMES.skippedStarts,
   NAMES.lock, NAMES.maintenanceLock, NAMES.workerPid, NAMES.errorLog,
 ]);
 const SIDECARS = [NAMES.journalSuffix, NAMES.walSuffix, NAMES.shmSuffix];
@@ -227,7 +227,7 @@ export function checkClaudeDir(root: string, stat?: PathStat): Result<void> {
     } catch {
       return failure;
     }
-    const skills = ownerPath(join(claude, NAMES.claudeSkillsDir), 'directory', stat);
+    const skills = ownerPath(join(claude, NAMES.skillsDir), 'directory', stat);
     const local = ownerPath(join(claude, NAMES.settingsLocal), 'file', stat);
     if (!skills.ok || !local.ok) return failure;
   }

@@ -2,12 +2,13 @@ import { err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import type { ShellResult } from '../core/errors.js';
 import {
-  buildShow, buildStatus, citationOf, goneSource, notInstalled, summarizePending, viewSource,
+  buildShow, buildStatus, citationOf, goneSource, notInstalled, sumOtherAgents, summarizePending, viewSource,
 } from '../core/report.js';
 import type {
-  CitationView, ForgetResume, ItemCitation, Listing, MutationName, MutationReport, PromoteReport, PurgeCommandReport,
-  ShowReport, StatusReport,
+  CitationView, CuratorStatus, ForgetResume, ItemCitation, Listing, MutationName, MutationReport, PromoteReport,
+  PurgeCommandReport, ShowReport, StatusReport,
 } from '../core/report.js';
+import type { Runner } from '../core/runners.js';
 import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
 import { dailyUsageFault, readDailyUsage } from './daily-budget.js';
@@ -15,16 +16,18 @@ import { withTx } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import { refreshIndexFile } from './index-file.js';
 import { archive, noStages } from './ports.js';
-import type { StagePort } from './ports.js';
-import { dropAbsentIntent, promoteItem, recoverPromotion } from './promote.js';
+import type { ArchivePort, StagePort } from './ports.js';
+import { dropAbsentIntent, promoteItem, recoverPromotion, secondSkillFiles } from './promote.js';
 import type { PromoteEnv, PromotionOutcome, RecoveryOutcome } from './promote.js';
 import { DEFAULT_BUSY_MS, resumeRecorded, withStore } from './purge.js';
 import type { FinishArchive } from './purge.js';
 import { purgeItems, readPendingRows } from './purge-tx.js';
 import type { PendingRow } from './purge-tx.js';
+import { curatorStatus } from './runner-choice.js';
+import type { ReadArchive } from './runner-choice.js';
 import {
   applyUserMutation, countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked,
-  readReviewChanges, readStateCounts,
+  readReviewChanges, readRunnerWait, readStateCounts,
 } from './store.js';
 import type { StoredItem } from './store.js';
 
@@ -36,12 +39,14 @@ import type { StoredItem } from './store.js';
 export type CommandName = 'status' | 'show' | 'purge' | 'promote' | MutationName;
 
 /** The archive calls that the commands use. The default is the bound public export. */
-export type CommandArchive = FinishArchive & PromoteEnv['archive'];
+export type CommandArchive = FinishArchive & PromoteEnv['archive'] & ReadArchive & Pick<ArchivePort, 'agentSessionCounts'>;
 
 export interface CommandOptions {
   readonly archive?: CommandArchive;
   /** The stage files of a promotion. The default holds none. */
   readonly stages?: StagePort;
+  /** The programs that can write lessons, for `status`. The default is the table of the supported ones. */
+  readonly runners?: readonly Runner[];
   readonly now?: () => number;
   /** The time budget of one command: the open of the store and every store step of the command share it. */
   readonly busyMs?: number;
@@ -91,7 +96,9 @@ const parseNoArgs = (input: unknown): ShellResult<NoArgs> => {
   return args.ok ? ok(Object.freeze({})) : args;
 };
 
-function readStatus(store: Store, deadline: StoreDeadline, nowMs: number): ShellResult<StatusReport> {
+function readStatus(
+  store: Store, deadline: StoreDeadline, nowMs: number, curator: (waitCode: string | null) => CuratorStatus,
+): ShellResult<StatusReport> {
   return withTx(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
@@ -114,22 +121,41 @@ function readStatus(store: Store, deadline: StoreDeadline, nowMs: number): Shell
       identity: identity.value, counts: counts.value, pending: pending.value, goneSources: goneSources.value,
       notices: notices.value, parked: parked.value,
       review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue, changedItems: changedItems.value },
-    }), ...(daily.ok ? { dailyUsage: daily.value } : { dailyUsage: null, dailyUsageFault: dailyUsageFault(store) }) }));
+    }), curator: curator(readRunnerWait(tx)),
+    ...(daily.ok ? { dailyUsage: daily.value } : { dailyUsage: null, dailyUsageFault: dailyUsageFault(store) }) }));
   });
 }
 
 /**
+ * Add what the files of the project say: the second skill files of purged promoted skills, and what waits among the
+ * sessions of other agents. Counts that cannot be read add nothing.
+ */
+function withFileFacts(p: ProjectRef, report: StatusReport, archive: CommandArchive): StatusReport {
+  if (!report.installed) return report;
+  const alsoIn = secondSkillFiles(p, report.promotedNotices.paths);
+  const promotedNotices = alsoIn.length === 0 ? report.promotedNotices
+    : Object.freeze({ ...report.promotedNotices, alsoIn });
+  const counts = archive.agentSessionCounts(p);
+  const otherAgents = counts.ok ? sumOtherAgents(counts.value) : undefined;
+  return Object.freeze({ ...report, promotedNotices, ...(otherAgents === undefined ? {} : { otherAgents }) });
+}
+
+/**
  * Report the state of the store: counts by state and type, pending forgets, purge debt, sources gone,
- * promoted-skill notices, parked batches and the review state. The store opens read-only. A project without
- * a store reports as not installed, in the data. The report holds counts, codes and paths and never item text.
+ * promoted-skill notices, parked batches, the review state and what waits among the sessions of other agents. The
+ * store opens read-only. A project without a store reports as not installed, in the data. The report holds counts,
+ * codes and paths and never item text.
  */
 export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.freeze({
   name: 'status',
   parse: parseNoArgs,
   run: (p: ProjectRef, _args: NoArgs, options?: CommandOptions): ShellResult<StatusReport> => {
     const deps = depsOf(options);
-    const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline, deps.now()), 'read');
-    return !report.ok && report.error.code === 'NOT_FOUND' ? ok(notInstalled) : report;
+    const curator = (waitCode: string | null) => curatorStatus(p, deps.archive, waitCode, options?.runners);
+    const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline, deps.now(), curator), 'read');
+    if (!report.ok) return report.error.code === 'NOT_FOUND' ? ok(notInstalled) : report;
+    // Read after the store is closed, so no read of these files lies inside its transaction.
+    return ok(withFileFacts(p, report.value, deps.archive));
   },
 });
 
@@ -305,7 +331,7 @@ function promoteReport(
 ): PromoteReport {
   return outcome.kind === 'conflict'
     ? conflictReport(p, itemId, outcome, deps)
-    : Object.freeze({ kind: 'promoted', itemId, slug: outcome.slug, path: outcome.path, text: outcome.text });
+    : Object.freeze({ ...outcome, itemId });
 }
 
 function promoteOnce(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<PromoteReport> {

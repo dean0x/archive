@@ -5,6 +5,7 @@ import { existingInitProject, flushProjectMode, waitForCapture, withInitMainLock
 import { createProject } from './data-folder.js';
 import { withInstallLock, withPurgeLocks } from './install-lock.js';
 import { cleanUnstoredHooks, installHooks } from './install.js';
+import { joinAgents } from './join-agents.js';
 import { registerMcp, removeMcp } from './mcp-register.js';
 import { installFingerprint } from './preflight.js';
 import { checkPurgeAllowed, checkRemovalFolders, findMissingInstall, finishPurge, findPurgeLeftover, purgeData } from './purge.js';
@@ -15,7 +16,7 @@ import { checkPurgeAllowed, checkRemovalFolders, findMissingInstall, finishPurge
  */
 export const lifecycle = Object.freeze({
   checkPurgeAllowed, checkRemovalFolders, cleanUnstoredHooks, createProject, findMissingInstall, finishPurge, findPurgeLeftover,
-  installFingerprint, installHooks, leaveMachine, purgeData, registerMcp, removeMcp,
+  installFingerprint, installHooks, joinAgents, leaveMachine, purgeData, registerMcp, removeMcp,
   ensureSettingsIgnored, existingInitProject, flushProjectMode, waitForCapture, withInitMainLock, writeProjectMode,
   unusedLegacyStoreNote, withInstallLock, withPurgeLocks,
 });

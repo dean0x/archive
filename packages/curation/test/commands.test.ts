@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -155,7 +157,7 @@ describe('the status command', () => {
     const report = good(runStatus(env));
 
     expect(report).toEqual({
-      installed: true, enabled: true, generation: 1, revision: expect.any(Number),
+      installed: true, enabled: true, generation: 1, revision: expect.any(Number), curator: { state: 'none' },
       dailyUsage: { calls: 0, tokens: 0, callLimit: 10, tokenLimit: 150_000, waiting: false, notice: null },
       items: {
         total: 4,
@@ -196,6 +198,53 @@ describe('the status command', () => {
     expect(report).toMatchObject({ installed: true, enabled: false });
     expect(readFileSync(env.dbPath).equals(before)).toBe(true);
     expect(readdirSync(env.curationDir)).toEqual(files);
+  });
+
+  const NONE_COUNTED = {
+    stored: 0, waiting: 0, folderGone: 0, noAnswer: 0, held: 0, overLimit: 0, tooLarge: 0, unknownRows: 0,
+  };
+  const counting = (agents: Readonly<Record<string, typeof NONE_COUNTED>>): CommandOptions => ({
+    archive: { ...archive, agentSessionCounts: () => ok(agents) },
+  });
+
+  it('sums what waits among the sessions of other agents, names no agent, and changes no byte', () => {
+    const env = setup();
+    const before = readFileSync(env.dbPath);
+    const files = readdirSync(env.curationDir);
+
+    const report = good(runStatus(env, counting({
+      codex: { ...NONE_COUNTED, stored: 3, waiting: 40, unknownRows: 2 },
+      opencode: { ...NONE_COUNTED, waiting: 1, overLimit: 1, unknownRows: 10 },
+    })));
+
+    expect(report).toMatchObject({ otherAgents: { waiting: 41, overLimit: 1, unknownRows: 12 } });
+    expect(JSON.stringify(report)).not.toContain('codex');
+    expect(formatStatus(report)).toContain('older sessions of other agents: 41 (run archive init to add them)\n');
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+    expect(readdirSync(env.curationDir)).toEqual(files);
+  });
+
+  it('asks for the counts of this project, and has no field when nothing waits', () => {
+    const env = setup();
+    const asked: unknown[] = [];
+
+    const report = good(runStatus(env, {
+      archive: { ...archive, agentSessionCounts: p => { asked.push(p); return ok({ codex: { ...NONE_COUNTED, stored: 4 } }); } },
+    }));
+
+    expect(asked).toEqual([env.project]);
+    expect(report).not.toHaveProperty('otherAgents');
+    expect(formatStatus(report)).not.toContain('other agents');
+  });
+
+  it('reports the store with no line of other agents when the counts cannot be read', () => {
+    const env = setup();
+
+    const report = good(runStatus(env, { archive: { ...archive, agentSessionCounts: () => err('UNTRUSTED_FILE') } }));
+
+    expect(report).toMatchObject({ installed: true, enabled: true });
+    expect(report).not.toHaveProperty('otherAgents');
+    expect(formatStatus(report)).not.toContain('other agents');
   });
 
   it('refuses a file that is not a curation store with a safe code and no stored text', () => {
@@ -747,6 +796,70 @@ function runPromote(env: Env, id: string, over: CommandOptions = {}): ShellResul
   return args.ok ? commands.promote.run(env.project, args.value, { ...options, ...over }) : args;
 }
 
+describe('the second skill file of a purged promoted skill', () => {
+  /** A promoted skill whose item is purged: the notice stays, and both files. */
+  function purged(): { readonly env: Env; readonly first: string; readonly second: string; readonly file: string } {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    const { plan } = skillOfAlpha(env);
+    good(runPromote(env, itemId('alpha')));
+    good(runPurge(env, itemId('alpha')));
+    const second = `.agents/skills/${plan.slug}/SKILL.md`;
+    return { env, first: `.claude/skills/${plan.slug}/SKILL.md`, second, file: join(env.root, second) };
+  }
+
+  const noticeRow = (env: Env, path: string): void => raw(env, db => {
+    db.prepare(`INSERT INTO notices (kind, item_id, skill_path, source_ids, created_ms) VALUES ('promoted', ?, ?, ?, ?)`)
+      .run(itemId('old'), path, sid(1), T0);
+  });
+
+  const noticesOf = (env: Env): unknown => {
+    const report = good(runStatus(env));
+    return report.installed ? report.promotedNotices : undefined;
+  };
+
+  it('is named in its own field and line, and both files stay', () => {
+    const { env, first, second, file } = purged();
+    const bytes = readFileSync(file);
+
+    const report = good(runStatus(env));
+
+    expect(noticesOf(env)).toEqual({ total: 1, paths: [first], alsoIn: [second] });
+    expect(formatStatus(report)).toContain(`promoted skills: ${first}\npromoted skills also in: ${second}\n`);
+    expect([readFileSync(file).equals(bytes), readFileSync(join(env.root, first)).equals(bytes)]).toEqual([true, true]);
+  });
+
+  it('is not named when there is no file', () => {
+    const { env, first, file } = purged();
+    rmSync(file);
+
+    expect(noticesOf(env)).toEqual({ total: 1, paths: [first] });
+    expect(formatStatus(good(runStatus(env)))).not.toContain('also in');
+  });
+
+  it.each(['SKILL.md', 'skill folder', 'skills folder', '.agents folder'])('is not named behind a link: %s', part => {
+    const { env, first, file } = purged();
+    const folder = dirname(file);
+    const path = { 'SKILL.md': file, 'skill folder': folder, 'skills folder': dirname(folder), '.agents folder': dirname(dirname(folder)) }[part]!;
+    renameSync(path, join(env.root, 'moved'));
+    symlinkSync(join(env.root, 'moved'), path);
+    expect(existsSync(file)).toBe(true);
+
+    expect(noticesOf(env)).toEqual({ total: 1, paths: [first] });
+  });
+
+  it('is named one time for two notices of one path, and not for a kept path of another form', () => {
+    const { env, first, second } = purged();
+    const others = [
+      first.replace('.claude', 'claude'), first.replace('SKILL.md', 'notes.md'), `old/${first}`, '.claude/skills/../SKILL.md',
+    ];
+    for (const path of others) noticeRow(env, path);
+    noticeRow(env, first);
+
+    expect(noticesOf(env)).toEqual({ total: 6, paths: [first, ...others.toReversed(), first], alsoIn: [second] });
+  });
+});
+
 /** The skill that the item `alpha` gives: its folder and its intended bytes. */
 function skillOfAlpha(env: Env): { readonly folder: string; readonly file: string; readonly plan: SkillPlan } {
   const plan = good(planPromotion({ state: 'active', fields: ruleItem('alpha', 'lesson', [1]).fields }, archive.scanSecrets, sha256));
@@ -787,8 +900,14 @@ describe('the promote command', () => {
 
     expect(report).toEqual({
       kind: 'promoted', itemId: itemId('alpha'), slug: skill.plan.slug, path: `.claude/skills/${skill.plan.slug}/SKILL.md`,
-      text: skill.plan.text,
+      text: skill.plan.text, second: { state: 'written', path: `.agents/skills/${skill.plan.slug}/SKILL.md` },
     });
+    expect(formatPromote(report).split('\n').slice(0, 3)).toEqual([
+      `promoted ${itemId('alpha')} as .claude/skills/${skill.plan.slug}/SKILL.md`,
+      `also as .agents/skills/${skill.plan.slug}/SKILL.md`,
+      '',
+    ]);
+    expect(formatPromote(report).split(skill.plan.text)).toHaveLength(2);
     expect(readFileSync(skill.file, 'utf8')).toBe(skill.plan.text);
     expect(formatPromote(report)).toContain(skill.plan.text);
     expect(itemRow(env, 'alpha')).toMatchObject({ state: 'promoted' });
@@ -1027,8 +1146,10 @@ describe('the index file after a command', () => {
 describe('the package exports', () => {
   it('exports the light entry, the lifecycle slots and the command doors', () => {
     expect(Object.keys(index).sort()).toEqual([
-      'createHandlers', 'doctor', 'forget', 'install', 'loadCuration', 'parseCuratorModel', 'purge', 'runCurationCommand',
-      'runCurationWorker', 'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall',
+      // `init` takes a curator by name, and names the program that writes the lessons.
+      'chooseCurator', 'createHandlers', 'curatorNames', 'doctor', 'findCurator', 'forget', 'install',
+      'loadCuration', 'missingRunnerNote', 'openRunnerNote', 'parseCuratorModel', 'purge', 'runCurationCommand', 'runCurationWorker',
+      'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall', 'writerNote',
     ]);
   });
 

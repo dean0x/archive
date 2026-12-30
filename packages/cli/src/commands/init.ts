@@ -1,31 +1,67 @@
 import { hookEntries, isManagedProject, loadLifecycle, preflightInit } from '@internal/archive';
 import { NAMES, err, ok, parseConsentPath } from '@internal/contract';
-import { setCuratorModel } from '@dean0x/curation';
+import {
+  chooseCurator, curatorNames, findCurator, missingRunnerNote, openRunnerNote, setCuratorModel, writerNote,
+} from '@dean0x/curation';
 import type { CuratorModel } from '@dean0x/curation';
+import { foundLines, hasMcpEntry, olderLines, problemLines } from './join-lines.js';
+import type { Joined } from './join-lines.js';
 import { loadRegistrations } from './load.js';
 import { failure, success } from './types.js';
 import type { CommandContext, CommandResult } from './types.js';
 
-const MCP_FOREIGN = 'An MCP entry with the name of this tool exists and is not ours. It stays as it is. Recall works through the CLI only.';
-const MCP_UNAVAILABLE = 'The MCP entry is not confirmed: the claude command is not on PATH, or it failed. Recall works through the CLI only. Check that claude runs, then run the same command again.';
-const claudeMissing = (): CommandResult => ({ exitCode: 1, stdout: [], stderr: [
-  'NOT_FOUND: The claude command is not on PATH. The archive needs it in a Git project.',
-  'Install Claude Code, or add the folder of claude to PATH. A folder inside the project does not count. Then run the same command again.',
-] });
+/** `cliOnly`: no other agent has our entry either. */
+const cliOnlyLine = (cliOnly: boolean): readonly string[] => (cliOnly ? ['Recall works through the CLI only.'] : []);
+const mcpForeign = (cliOnly: boolean): string =>
+  ['An MCP entry with the name of this tool exists and is not ours. It stays as it is.', ...cliOnlyLine(cliOnly)].join(' ');
+const mcpUnavailable = (cliOnly: boolean): string => [
+  'The MCP entry is not confirmed: the claude command is not on PATH, or it failed.',
+  ...cliOnlyLine(cliOnly),
+  'Check that claude runs, then run the same command again.',
+].join(' ');
 const STAND_ALONE_SCOPE = 'the archive stores all sessions of this project, also earlier ones that Claude Code still keeps, and also those from a time when storage was off.';
 const managedInitRefusal = (): CommandResult => ({ exitCode: 1, stdout: [], stderr: [
   `This archive is managed. To use it alone, run archive init --stand-alone. From then on ${STAND_ALONE_SCOPE}`,
 ] });
 
+/** The flags of `init`, parsed. */
+export interface InitArgs {
+  readonly curator?: string;
+  readonly model?: CuratorModel;
+  readonly standAlone?: boolean;
+}
+
+const refused = (line: string): CommandResult => ({ exitCode: 1, stdout: [], stderr: [line] });
+
+/**
+ * Why the curator that the user names can not be set, or `undefined`. It runs before the first write, so a refusal
+ * changes nothing. No line repeats the argument.
+ */
+function curatorRefusal(p: Parameters<typeof findCurator>[0], agent: string, managed: boolean): CommandResult | undefined {
+  const names = curatorNames();
+  if (!names.includes(agent)) {
+    return refused(`BAD_INPUT: This version can use only these programs for the lessons: ${names.join(', ')}.`);
+  }
+  if (managed && agent !== 'claude-code') return failure('BAD_INPUT');
+  const found = findCurator(p, agent);
+  if (found.ok) return undefined;
+  return found.error.code === 'NOT_FOUND'
+    ? refused('NOT_FOUND: The program of this curator is not on the search path.') : failure(found.error.code);
+}
+
 /**
  * `init` (contract 9.1): preflight, the load of each registered module, then, under the install lock,
  * the data folder, the install step of each module, the record and replacement of the hook entries, and the recall
- * MCP registration (9.6). A second run changes nothing and says so. In a Git project, the curation install needs
- * `claude`, and `init` stops without it. The registration never fails `init`: with no `claude`, or with a failed
- * `claude` call, recall stays CLI only and `doctor` reports it. `init` also says so when `claude` gave no answer. An
- * entry with our name that is not ours stays, and `init` says so.
+ * MCP registration (9.6). A second run changes nothing and says so. While no program is set to write the lessons of
+ * a Git project, `init` says which one they will use. The registration never fails `init`: with no `claude`, or with
+ * a failed `claude` call, recall stays CLI only and `doctor` reports it. `init` also says so when `claude` gave no
+ * answer. An entry with our name that is not ours stays, and `init` says so.
+ *
+ * With another active agent, the last step under the lock lets the other agents of the machine join the project (see
+ * `joinAgents`). No fault there fails `init`; a line names it.
  */
-export async function runInit(context: CommandContext, model?: CuratorModel, standAlone = false): Promise<CommandResult> {
+export async function runInit(context: CommandContext, args: InitArgs = {}): Promise<CommandResult> {
+  const { curator, model, standAlone = false } = args;
   const env = context.env ?? process.env;
   const managed = env[NAMES.consentFileEnv] !== undefined;
   const path = parseConsentPath(env[NAMES.consentFileEnv]);
@@ -36,12 +72,14 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
   }
   const plan = preflightInit(context.cwd, { node: context.node, deferSettingsIgnore: true });
   if (!plan.ok) return failure(plan.error.code);
-  if ((managed || model !== undefined) && plan.value.commonDir === null) return failure('NO_ANCHOR');
+  if ((managed || model !== undefined || curator !== undefined) && plan.value.commonDir === null) return failure('NO_ANCHOR');
   // The hook command must resolve before any write, so that a refusal leaves the tree as it was.
   const hooks = hookEntries(plan.value.root, { node: context.node, entry: context.entry });
   if (!hooks.ok) return failure(hooks.error.code);
   const modules = await loadRegistrations(context.registry);
   if (!modules.ok) return failure(modules.error.code);
+  const notSettable = curator === undefined ? undefined : curatorRefusal(plan.value, curator, managed);
+  if (notSettable !== undefined) return notSettable;
   const loaded = await loadLifecycle();
   if (!loaded.ok) return failure(loaded.error.code);
   const lifecycle = loaded.value;
@@ -58,8 +96,10 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
     }
   }
   context.afterPreflight?.();
-  let mcpNote: string | undefined;
-  let noClaude = false;
+  let mcpState: 'foreign' | 'unavailable' | undefined;
+  let joined: Joined | undefined;
+  let runnerNote: string | undefined;
+  let missingNote: string | undefined;
   let managedRefusal = false;
   let modeChanged = false;
   // Both digests are taken under the lock, so that a run by another process cannot move one of them.
@@ -92,14 +132,19 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
     if (!project.ok) return project;
     // A store that another program made after the check above can lack the sign.
     if (managed && current === undefined && !isManagedProject(project.value)) return err('CONCURRENT_CHANGE');
+    let curatorChanged = false;
+    if (curator !== undefined) {
+      // Before the loop, so that the install of curation finds a fixed curator.
+      const chosen = chooseCurator(project.value, curator);
+      if (!chosen.ok) return chosen;
+      curatorChanged = chosen.value;
+    }
     for (const registration of context.registry) {
       const installed = registration.install(project.value);
-      if (!installed.ok) {
-        // The curation install looks for one thing outside the store: the `claude` file.
-        noClaude = registration.name === NAMES.curationDir && installed.error.code === 'NOT_FOUND';
-        return installed;
-      }
+      if (!installed.ok) return installed;
     }
+    runnerNote = openRunnerNote(project.value);
+    missingNote = missingRunnerNote(project.value);
     let modelChanged = false;
     if (model !== undefined) {
       const configured = setCuratorModel(project.value, model);
@@ -112,23 +157,38 @@ export async function runInit(context: CommandContext, model?: CuratorModel, sta
     const registered = lifecycle.registerMcp(
       project.value.root, { node: context.node, entry: context.entry }, { env },
     );
-    if (registered === 'foreign') mcpNote = MCP_FOREIGN;
-    if (registered === 'unavailable') mcpNote = MCP_UNAVAILABLE;
+    if (registered === 'foreign' || registered === 'unavailable') mcpState = registered;
     if (standAlone && current !== undefined && isManagedProject(current)) {
       const switched = lifecycle.withInitMainLock(project.value, () => lifecycle.writeProjectMode(project.value, false));
       if (!switched.ok) return switched;
       modeChanged = true;
     }
+    // A reference keeps the mode that it was made with, so a change of the mode needs a new one.
+    const switchedTo = modeChanged ? lifecycle.existingInitProject(plan.value) : undefined;
+    // The last step: a project goes to other agents only when all else of it is there.
+    joined = lifecycle.joinAgents((switchedTo?.ok ? switchedTo.value : undefined) ?? project.value, {
+      env, source: { node: context.node, entry: context.entry },
+      ...(context.agents === undefined ? {} : { table: context.agents }),
+    });
+    // The line names the company that gets excerpts: once other agents add their sessions, and for a named curator.
+    if (runnerNote === undefined && (joined !== undefined || curator !== undefined)) runnerNote = writerNote(project.value);
     const after = lifecycle.installFingerprint(plan.value.root);
     if (!after.ok) return after;
-    return ok({ unchanged: !modelChanged && after.value === before.value, storeNote: lifecycle.unusedLegacyStoreNote(project.value) });
+    const unchanged = !curatorChanged && !modelChanged && joined?.changed !== true && after.value === before.value;
+    return ok({ unchanged, storeNote: lifecycle.unusedLegacyStoreNote(project.value) });
   });
   if (managedRefusal) return managedInitRefusal();
-  if (noClaude) return claudeMissing();
   if (!done.ok) return managed || standAlone ? waitFailure(done.error.code) : failure(done.error.code);
   const { unchanged, storeNote } = done.value;
+  const note = mcpState === 'foreign' ? mcpForeign : mcpUnavailable;
+  const mcpNote = mcpState === undefined ? undefined : note(joined === undefined || !hasMcpEntry(joined));
   return success(unchanged ? 'already initialized' : 'initialized',
     ...(storeNote === undefined ? [] : [storeNote]),
     ...(modeChanged ? [`From now on ${STAND_ALONE_SCOPE}`] : []),
-    ...(mcpNote === undefined ? [] : [mcpNote]));
+    ...(joined === undefined ? [] : foundLines(joined)),
+    ...(runnerNote === undefined ? [] : [runnerNote]),
+    ...(missingNote === undefined ? [] : [missingNote]),
+    ...(joined === undefined ? [] : olderLines(joined)),
+    ...(mcpNote === undefined ? [] : [mcpNote]),
+    ...(joined === undefined ? [] : problemLines(joined)));
 }

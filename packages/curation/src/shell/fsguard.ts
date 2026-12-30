@@ -1,6 +1,6 @@
 import {
   closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, opendirSync,
-  readSync, readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync,
+  readSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { dirname, isAbsolute, join, normalize } from 'node:path';
@@ -171,23 +171,48 @@ export function openFileIdentities(list: DescriptorLister = readdirSync): Result
   return ok(files);
 }
 
-/**
- * The one new regular file that a connection holds open must be the inspected file.
- * Any other change in the set of open files refuses the connection.
- */
-export function newFileMatches(
+const MATCH_LISTS = 5;
+const MATCH_PAUSE_MS = 1;
+
+/** One list of the open files. `alone` says that the inspected file is the only new one. */
+function listNewFiles(
   before: ReadonlyMap<number, BigIntStats>, expected: FileIdentity,
-): Result<void> {
+): Result<'alone' | 'joined'> {
   const after = openFileIdentities();
   if (!after.ok) return after;
   let matched = false;
+  let count = 0;
   for (const [fd, stat] of after.value) {
     const prior = before.get(fd);
     if (prior !== undefined && sameFile(prior, stat)) continue;
-    if (matched || !sameFile(stat, expected)) return err('NOT_ACTIVE');
-    matched = true;
+    count += 1;
+    matched ||= sameFile(stat, expected);
   }
-  return matched ? ok(undefined) : err('NOT_ACTIVE');
+  if (!matched) return err('NOT_ACTIVE');
+  return ok(count === 1 ? 'alone' : 'joined');
+}
+
+/**
+ * Prove that a connection holds the inspected file open: it must be the one new regular file of the process. No new
+ * inspected file refuses at once. A list that also holds another new file proves nothing, because another thread can
+ * have a file open for a moment. The list is then read again while the same connection stays open. A file that the
+ * connection holds is in each list. The result is `LOCK_BUSY` when no list shows the inspected file alone. This holds
+ * only while no other thread of the process opens the inspected file.
+ */
+export function newFileMatches(
+  before: ReadonlyMap<number, BigIntStats>, expected: FileIdentity,
+  timeLeftMs: () => number = () => MATCH_PAUSE_MS, pause: (ms: number) => void = pauseMs,
+): Result<void> {
+  for (let list = 1; list <= MATCH_LISTS; list += 1) {
+    const found = listNewFiles(before, expected);
+    if (!found.ok) return found;
+    if (found.value === 'alone') return ok(undefined);
+    // The pause uses only the time that the caller has left.
+    const wait = Math.min(MATCH_PAUSE_MS, timeLeftMs());
+    if (list === MATCH_LISTS || wait <= 0) break;
+    pause(wait);
+  }
+  return err('LOCK_BUSY');
 }
 
 /** Append to a leaf that must still be the inspected file. Report 'full' without writing past the cap. */
@@ -304,6 +329,10 @@ export function inspectUserChain(root: string, parts: readonly ChainPart[]): Res
   }
   return ok(stats);
 }
+
+/** The path that the parts of a chain name below its root, so that the checked path is the used one. */
+export const chainPath = (root: string, parts: readonly ChainPart[]): string =>
+  parts.reduce((path, part) => join(path, part.name), root);
 
 export interface UserFileRead {
   readonly bytes: Buffer;
@@ -522,6 +551,19 @@ export function physicalPath(path: string): Result<string> {
 }
 
 /**
+ * The device and inode of what `path` names, with every link followed, or `undefined` when nothing is there. Two
+ * paths to one folder give the same text, also with another case of letters on a disk that ignores the case.
+ */
+export function diskIdentity(path: string): Result<string | undefined> {
+  try {
+    const { dev, ino } = statSync(path, { bigint: true });
+    return ok(`${dev}:${ino}`);
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('UNTRUSTED_FILE');
+  }
+}
+
+/**
  * Select the first entry named `name`. Resolve its parent but keep the name of a symbolic link.
  * The caller bounds the list.
  */
@@ -649,6 +691,16 @@ export function createWorkFolder(path: string): Result<BigIntStats> {
     rmdirSync(path);
   } catch { /* the folder is empty and ours: the failed check below is the result */ }
   return err('UNTRUSTED_FILE');
+}
+
+/**
+ * Make a new private file of mode 0600 with a plain name in a working folder. An existing file is never adopted, and a
+ * failed write leaves none.
+ */
+export function createWorkFile(folder: string, name: string, bytes: Uint8Array): Result<BigIntStats> {
+  const path = join(folder, name);
+  if (dirname(path) !== folder) return err('UNTRUSTED_FILE');
+  return createUserFile(path, bytes, FILE_MODE, 'discard', 'no-sync');
 }
 
 /** The names in a folder, or undefined when there are more than `max`. */

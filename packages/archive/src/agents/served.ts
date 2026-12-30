@@ -4,7 +4,7 @@ import type { ProjectRef, Result } from '@internal/contract';
 import { isInstalled } from '../install/install.js';
 import { readMachineFile, isListed } from '../install/machine-read.js';
 import { checkInstallRoot, isManagedOnDisk, recheckProject } from '../project.js';
-import { readDecision } from './decision-read.js';
+import { mayUse, readDecision } from './decision-read.js';
 import { isHomePath } from './table.js';
 
 /**
@@ -44,8 +44,7 @@ export function stillServed({ p, home }: Served, agent: string): boolean {
   if (!managed.ok || managed.value) return false;
   const machine = readMachineFile(home);
   if (!machine.ok || machine.value.state !== 'valid' || !isListed(machine.value.file, p)) return false;
-  const decision = readDecision(p);
-  return decision.state === 'absent' || (decision.state === 'valid' && !decision.decision.off.includes(agent));
+  return mayUse(readDecision(p), agent);
 }
 
 /**

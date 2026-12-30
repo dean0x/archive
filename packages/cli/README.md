@@ -58,7 +58,7 @@ You wrote no rule and edited no `CLAUDE.md`. A curator reads your sessions in th
 |---|---|
 | `archive notes mock` | Finds a lesson, with its item id |
 | `archive curation pin <item>` | Keeps it exactly as it is |
-| `archive curation promote <item>` | Makes it a skill in `.claude/skills` |
+| `archive curation promote <item>` | Makes it a skill in `.claude/skills` and `.agents/skills` |
 
 ## Built to keep secrets out
 
@@ -66,7 +66,7 @@ Archive swaps every secret that its rules find for a placeholder, before it writ
 
 One of our tests feeds it a session full of sample secrets, more than 200 of them, then searches every stored file. Secrets found: **zero**.
 
-Want a session gone? `archive forget <session id>` removes it from the archive and the search, together with every lesson that cites it. A skill that you made with `promote` is your own file, so it stays. `archive forget --match <regex>` lists the full ids of the sessions that hold a text.
+Want a session gone? `archive forget <session id>` removes it from the archive and the search, together with every lesson that cites it. A skill that you made with `promote` is your own, so its files stay. `archive forget --match <regex>` lists the full ids of the sessions that hold a text.
 
 ## You won't notice it's running
 

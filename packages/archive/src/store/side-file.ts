@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
-import { SIDE_FILE_MAX_BYTES, ok, parseJson, parseSideFile } from '@internal/contract';
-import type { ProjectRef, PromptMark, Result, SeqRange, SessionHeader, SessionId, SideFile } from '@internal/contract';
+import { SIDE_FILE_MAX_BYTES, SIDE_LIST_MAX, isOtherAgent, ok, parseJson, parseSideFile } from '@internal/contract';
+import type { ProjectRef, PromptMark, Result, SeqRange, SessionHeader, SideFile } from '@internal/contract';
 import { readPrivate } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { pathsForHeader } from './paths.js';
@@ -46,8 +46,7 @@ export function readSideFile(p: ProjectRef, paths: SessionPaths): Result<SideRec
   return bytes.error.code === 'NOT_FOUND' || bytes.error.code === 'INPUT_TOO_LARGE' ? ok(UNKNOWN) : bytes;
 }
 
-/** Ids of other agents have UUID version 8. Claude Code keeps its own ids. */
-export const isOtherAgent = (id: SessionId): boolean => id.charAt(14) === '8';
+export { isOtherAgent };
 
 /**
  * The side file of a session of another agent. A session of Claude Code has none. A side file that can not be read
@@ -61,14 +60,20 @@ export function sideOf(p: ProjectRef, header: SessionHeader): SideFile | undefin
   return record.ok && record.value.state === 'known' ? record.value.side : undefined;
 }
 
-export const within = (ranges: readonly SeqRange[], seq: number): boolean =>
-  ranges.some(([first, last]) => seq >= first && seq <= last);
-
 /**
  * A prompt that can be a message of a person, or one that another agent wrote. The mark `no` proves that no person
  * typed it here.
  */
 export const isMessage = (mark: PromptMark, imported: boolean): boolean => mark !== 'no' || imported;
+
+/**
+ * The lists that are at their limit. Such a list can lack entries, so a session with one is in class 3 for lessons.
+ * Test the file as it was read, not a cut copy.
+ */
+export function fullSideLists(side: SideFile): readonly (keyof typeof SIDE_LIST_MAX)[] {
+  const names = Object.keys(SIDE_LIST_MAX) as (keyof typeof SIDE_LIST_MAX)[];
+  return names.filter(name => side[name].length >= SIDE_LIST_MAX[name]);
+}
 
 /**
  * The file with only the entries up to `lastSeq`. A stop between the side file and the events leaves entries above

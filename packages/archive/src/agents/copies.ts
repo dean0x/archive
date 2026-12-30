@@ -1,16 +1,20 @@
-import { err, ok, parseSessionId } from '@internal/contract';
+import { err, ok, parseSessionId, within } from '@internal/contract';
 import type {
   ArchiveEvent, ProjectRef, Result, SessionHeader, SessionId, SideFile, Tombstone,
 } from '@internal/contract';
-import { fullSideLists, storedNativeId } from '../store/agent-file.js';
+import { inspectPrivate } from '../fsx.js';
+import { storePath } from '../guards.js';
+import { recheckProject } from '../project.js';
+import { storedNativeId } from '../store/agent-file.js';
 import { scanAllHeaders } from '../store/headers.js';
 import { readHeld } from '../store/held.js';
 import { scanEventsFile } from '../store/jsonl.js';
 import { pathsForHeader } from '../store/paths.js';
-import { isMessage, isOtherAgent, sideOf, within } from '../store/side-file.js';
+import { fullSideLists, isMessage, isOtherAgent, sideOf } from '../store/side-file.js';
 import { readState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
 import { promptDigest } from './identity.js';
+import { askedHeaders, askedSessions, classOf } from './origin.js';
 import { childrenOf, countBelow, deepestFirst, withBelow } from './subagents.js';
 import type { Parents } from './subagents.js';
 
@@ -213,22 +217,26 @@ function onlyImported(p: ProjectRef, session: Session): boolean {
   return scanned.ok && !own;
 }
 
+/**
+ * Each two messages of a person in a row, in order, until `visit` returns false. A session that can not be read gives
+ * the pairs up to that point, and the error.
+ */
+function walkPairs(p: ProjectRef, session: Session, key: Buffer, visit: (pair: string) => boolean): Result<void> {
+  let previous: string | undefined;
+  return walkDigests(p, session, key, digest => {
+    const goOn = previous === undefined || visit(`${previous} ${digest}`);
+    previous = digest;
+    return goOn;
+  });
+}
+
 /** The other sessions that hold two messages in a row of one of the deleted sessions. */
 function likelyCopies(
   p: ProjectRef, deleted: readonly Session[], others: readonly Session[], key: Buffer,
 ): readonly Session[] {
   const pairs = new Set<string>();
-  const walkPairs = (session: Session, visit: (pair: string) => boolean): void => {
-    let previous: string | undefined;
-    // A session that can not be read gives the pairs up to that point.
-    walkDigests(p, session, key, digest => {
-      const goOn = previous === undefined || visit(`${previous} ${digest}`);
-      previous = digest;
-      return goOn;
-    });
-  };
   for (const session of deleted.filter(one => !addOnly(one))) {
-    walkPairs(session, pair => {
+    walkPairs(p, session, key, pair => {
       pairs.add(pair);
       return true;
     });
@@ -237,7 +245,7 @@ function likelyCopies(
   return others.filter(session => {
     let found = false;
     if (!addOnly(session)) {
-      walkPairs(session, pair => {
+      walkPairs(p, session, key, pair => {
         found = pairs.has(pair);
         return !found;
       });
@@ -370,4 +378,95 @@ export function selectForget(p: ProjectRef, names: readonly string[], maxSession
   }
   const store: Store = { p, sessions, tombstones: tombstones.value, parents: parentsOf(sessions) };
   return ok(planOf(store, named, key, maxSessions));
+}
+
+// `walkDigests` reads a missing events file as a session with no message.
+function lostEvents(p: ProjectRef, header: SessionHeader): boolean {
+  if (header.event_count === 0) return false;
+  const paths = pathsForHeader(header);
+  if (!paths.ok) return true;
+  const file = inspectPrivate(storePath(p, paths.value.events), 'file');
+  return !file.ok || file.value === undefined;
+}
+
+interface Shared {
+  readonly keys: ReadonlySet<string>;
+  /** False if the events can not be read to the end. */
+  readonly whole: boolean;
+}
+
+/** The links of a session and each two of its messages in a row, from one read of its events. */
+function sharedBy(p: ProjectRef, session: Session, key: Buffer): Shared {
+  const keys = new Set(linksOf(session, key));
+  const read = walkPairs(p, session, key, pair => {
+    keys.add(pair);
+    return true;
+  });
+  return { keys, whole: read.ok && !lostEvents(p, session.header) };
+}
+
+/**
+ * The counted sessions, each with the lowest counted id of its group. The sessions that share a key are one group, if
+ * one of them is of another agent. A session that is not counted still joins those that share its keys.
+ */
+function groupsOf(
+  counted: readonly SessionId[], sharers: Iterable<readonly SessionId[]>,
+): ReadonlyMap<SessionId, SessionId> {
+  const above = new Map<SessionId, SessionId>();
+  const rootOf = (id: SessionId): SessionId => {
+    let root = id;
+    // Each step goes up a tree with no circle, because only a root gets an entry, so the walk ends.
+    for (let up = above.get(root); up !== undefined; up = above.get(root)) root = up;
+    if (root !== id) above.set(id, root);
+    return root;
+  };
+  for (const ids of sharers) {
+    if (!ids.some(isOtherAgent)) continue;
+    for (let at = 1; at < ids.length; at += 1) {
+      const first = rootOf(ids[0] as SessionId);
+      const next = rootOf(ids[at] as SessionId);
+      if (first !== next) above.set(next, first);
+    }
+  }
+  const lowest = new Map<SessionId, SessionId>();
+  return new Map(counted.toSorted().map(id => {
+    const root = rootOf(id);
+    const first = lowest.get(root) ?? id;
+    lowest.set(root, first);
+    return [id, first] as const;
+  }));
+}
+
+/**
+ * Which of 1 to 1,000 sessions count as one source: each with the lowest session id of its group among them. A session
+ * with no published header or with a tombstone, one of class 3 and one whose events can not be read to the end are not
+ * in the map. With no session of another agent among the ids, each id is its own group and the store is not read.
+ */
+export function copyGroups(p: ProjectRef, input: unknown): Result<ReadonlyMap<SessionId, SessionId>> {
+  const ids = askedSessions(input);
+  if (!ids.ok) return ids;
+  if (![...ids.value].some(isOtherAgent)) {
+    const project = recheckProject(p);
+    return project.ok ? ok(new Map([...ids.value].map(id => [id, id]))) : project;
+  }
+  const headers = askedHeaders(p, ids.value);
+  if (!headers.ok) return headers;
+  const state = readState(p);
+  if (!state.ok) return state;
+  const key = Buffer.from(state.value.hmac_key, 'hex');
+  const counted: SessionId[] = [];
+  const sharers = new Map<string, SessionId[]>();
+  for (const header of headers.value) {
+    const session = { id: header.session_id, header, side: sideOf(p, header) };
+    // A session from `add` is never compared, and one of an agent that is not known can not be.
+    if (addOnly(session) || (isOtherAgent(session.id) && session.side === undefined)) continue;
+    const { keys, whole } = sharedBy(p, session, key);
+    for (const shared of keys) {
+      const list = sharers.get(shared);
+      if (list === undefined) sharers.set(shared, [session.id]);
+      else list.push(session.id);
+    }
+    if (whole && (session.side === undefined || classOf(session.side) !== 3)) counted.push(session.id);
+  }
+  return ok(groupsOf(counted, sharers.values()));
 }

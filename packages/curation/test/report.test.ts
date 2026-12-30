@@ -2,9 +2,10 @@ import { err, ok } from '@internal/contract';
 import type { ArchiveEvent } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
 import {
-  buildShow, buildStatus, formatPurge, formatShow, formatStatus, goneSource, notInstalled, viewSource,
+  buildShow, buildStatus, formatPromote, formatPurge, formatShow, formatStatus, goneSource, notInstalled, openRunnerLine,
+  sumOtherAgents, viewSource,
 } from '../src/core/report.js';
-import type { StatusInput, StoredItemInput } from '../src/core/report.js';
+import type { SecondSkill, StatusInput, StoredItemInput } from '../src/core/report.js';
 import type { ItemId } from '../src/core/schema.js';
 
 const TOKEN = 'token-aaaaaaaaaaaaaaaa';
@@ -100,6 +101,38 @@ describe('status report', () => {
     expect(text).not.toContain('purge incomplete');
     expect(text).not.toContain('forgets');
     expect(text).not.toContain('promoted skills');
+    expect(text).not.toContain('other agents');
+  });
+
+  const otherLines = (waiting: number, overLimit: number, unknownRows: number): readonly string[] =>
+    formatStatus({ ...buildStatus(input()), otherAgents: { waiting, overLimit, unknownRows } })
+      .split('\n').filter(line => line.includes('other agents'));
+
+  it('names each sort of waiting session of other agents, with a singular for one', () => {
+    expect(otherLines(1, 1, 1)).toEqual([
+      'older session of other agents: 1 (run archive init to add it)',
+      'session of other agents with too many events: 1 (it gets no new rows)',
+      'row of other agents that this version cannot read: 1 (a later version can add it)',
+    ]);
+    expect(otherLines(40, 2, 12)).toEqual([
+      'older sessions of other agents: 40 (run archive init to add them)',
+      'sessions of other agents with too many events: 2 (they get no new rows)',
+      'rows of other agents that this version cannot read: 12 (a later version can add them)',
+    ]);
+  });
+
+  it('prints no line for a count of 0', () => {
+    expect(otherLines(0, 1, 0)).toEqual(['session of other agents with too many events: 1 (it gets no new rows)']);
+    expect(otherLines(0, 0, 0)).toEqual([]);
+  });
+
+  it('sums the counts of all agents, and keeps nothing when each sum is 0', () => {
+    const none = { waiting: 0, overLimit: 0, unknownRows: 0 };
+
+    expect(sumOtherAgents({ codex: { ...none, waiting: 2 }, opencode: { waiting: 3, overLimit: 1, unknownRows: 4 } }))
+      .toEqual({ waiting: 5, overLimit: 1, unknownRows: 4 });
+    expect(sumOtherAgents({ codex: none })).toBeUndefined();
+    expect(sumOtherAgents({})).toBeUndefined();
   });
 });
 
@@ -114,6 +147,24 @@ function stored(over: Partial<StoredItemInput> = {}): StoredItemInput {
     sources: [], ...over,
   };
 }
+
+describe('promote report', () => {
+  const first = 'promoted a-abc123def456 as .claude/skills/a/SKILL.md';
+  const second = '.agents/skills/a/SKILL.md';
+
+  it.each<readonly [SecondSkill, string]>([
+    [{ state: 'written', path: second }, `also as ${second}`],
+    [{ state: 'kept', path: second }, '.agents/skills/a is not changed: it holds other content'],
+    [{ state: 'failed', path: second, code: 'UNTRUSTED_FILE' }, `${second} is not written: UNTRUSTED_FILE`],
+  ])('says what became of the second skill file: %o', (copy, line) => {
+    const text = formatPromote({
+      kind: 'promoted', itemId: 'a-abc123def456', slug: 'a', path: '.claude/skills/a/SKILL.md', text: 'skill text\n',
+      second: copy,
+    });
+
+    expect(text).toBe([first, line, '', 'skill text\n'].join('\n'));
+  });
+});
 
 describe('source view', () => {
   it('shows the head commit of an event that the archive holds, and never the event text', () => {
@@ -215,5 +266,23 @@ describe('purge report', () => {
     expect(text).toContain('unconfirmed forgets: 1 (run the archive forget again)');
     expect(text).toContain('recorded forgets waiting: 1 (run purge again later)');
     expect(text).toContain('a recorded forget is blocked: LOCK_BUSY');
+  });
+});
+
+describe('the line of init for an open choice', () => {
+  const claude = { agent: 'claude-code', title: 'Claude Code', company: 'Anthropic' };
+  const codex = { agent: 'codex', title: 'Codex', company: 'OpenAI' };
+  const pi = { agent: 'pi', title: 'Pi', company: 'Earendil Works' };
+
+  it.each([
+    [[claude, codex], 'Lessons will use the first of Claude Code (Anthropic) or Codex (OpenAI) that is signed in.'],
+    [[claude], 'Lessons will use Claude Code (Anthropic) when it is signed in.'],
+    [[claude, codex, pi], 'Lessons will use the first of Claude Code (Anthropic), Codex (OpenAI) or Pi (Earendil Works) that is signed in.'],
+  ])('names each program with its company, as a fact', (runners, line) => {
+    expect(openRunnerLine(runners)).toBe(line);
+  });
+
+  it('says nothing with no program', () => {
+    expect(openRunnerLine([])).toBeUndefined();
   });
 });

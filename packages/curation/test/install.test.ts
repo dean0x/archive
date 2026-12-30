@@ -14,9 +14,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CurationResult, ShellResult } from '../src/core/errors.js';
 import { HINT_FILE, INDEX_FILE, MARKER_FILE } from '../src/core/hook-files.js';
 import {
-  INSTALL_RECORD_NAME, encodeInstallRecord, isInside, isPhysicalPath, parseInstallRecord, parseVersion, pathDirectories,
+  INSTALL_RECORD_NAME, encodeInstallRecord, isPhysicalPath, parseInstallRecord, parseVersion, pathDirectories,
 } from '../src/core/install.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
+import { RUNNER_RECORD_NAME } from '../src/core/runner-record.js';
 import { planPromotion } from '../src/core/promote.js';
 import type { Sha256 } from '../src/core/promote.js';
 import { claimStore, heartbeatClaim } from '../src/shell/claims.js';
@@ -144,6 +145,11 @@ function recordOf(env: Env): Record<string, unknown> {
   return JSON.parse(readFileSync(env.recordPath, 'utf8')) as Record<string, unknown>;
 }
 
+/** The second record, which holds the open choice when no program is there. */
+function choiceOf(env: Env): unknown {
+  return JSON.parse(readFileSync(join(env.root, NAMES.gitDir, RUNNER_RECORD_NAME), 'utf8')) as unknown;
+}
+
 function addItem(env: Env): void {
   raw(env, db => {
     db.prepare(`INSERT INTO items (id, type, state, title, line, body, why, pinned, created_ms, active_since_ms,
@@ -193,10 +199,7 @@ describe('core', () => {
     expect(pathDirectories(many)).toHaveLength(64);
   });
 
-  it('tells a path inside a folder from a sibling with the same prefix, and reads digits and dots only as a version', () => {
-    expect(isInside('/p/root', '/p/root/bin/claude')).toBe(true);
-    expect(isInside('/p/root', '/p/root')).toBe(true);
-    expect(isInside('/p/root', '/p/root-other/claude')).toBe(false);
+  it('refuses a path that is not in normal form, and reads digits and dots only as a version', () => {
     expect(isPhysicalPath('/a//b')).toBe(false);
     expect(parseVersion('2.1.12 (Claude Code)\n')).toBe('2.1.12');
     expect(parseVersion('version 2.1.12')).toBeUndefined();
@@ -299,16 +302,16 @@ describe('install', () => {
       expect(existsSync(env.curationDir)).toBe(false);
     });
 
-    it('finds no file when the search path is empty, relative or holds no claude', () => {
+    it('finds no file when the search path is empty, relative or holds no claude, and records the open choice', () => {
       const env = setup();
       const none = realpathSync(mkdtempSync(join(homedir(), 'tools-')));
 
       for (const value of ['', 'bin:.', none]) {
-        expect(codeOf(install(env.project, depsFor(value)))).toBe('NOT_FOUND');
+        expect(codeOf(install(env.project, depsFor(value)))).toBe('ok');
       }
-      expect(codeOf(install(env.project, depsFor('x', { env: () => ({}) })))).toBe('NOT_FOUND');
-      expect(existsSync(env.curationDir)).toBe(false);
+      expect(codeOf(install(env.project, depsFor('x', { env: () => ({}) })))).toBe('ok');
       expect(existsSync(env.recordPath)).toBe(false);
+      expect(choiceOf(env)).toEqual({ v: 1, names: ['claude-code'] });
     });
 
     // A folder of the project is never searched, so a file or a link in it is never recorded.
@@ -333,10 +336,10 @@ describe('install', () => {
         const env = setup();
         const dir = arrange(env);
 
-        expect(codeOf(install(env.project, depsFor(dir)))).toBe('NOT_FOUND');
+        expect(codeOf(install(env.project, depsFor(dir)))).toBe('ok');
 
-        expect(existsSync(env.curationDir)).toBe(false);
         expect(existsSync(env.recordPath)).toBe(false);
+        expect(choiceOf(env)).toEqual({ v: 1, names: ['claude-code'] });
       });
 
       it.each(entries)('records the next entry that is safe when the first entry is %s', (_title, arrange) => {
@@ -892,9 +895,8 @@ describe('install and the devflow switch', () => {
   it('does not run the switch when the install itself fails', () => {
     const env = setup();
     const config = withConfig(env);
-    const empty = realpathSync(mkdtempSync(join(homedir(), 'tools-')));
 
-    expect(codeOf(install(env.project, depsFor(empty, { cwd: () => env.root })))).not.toBe('ok');
+    expect(codeOf(install(env.project, depsFor(tool(0o775).dir, { cwd: () => env.root })))).not.toBe('ok');
 
     expect(readFileSync(config, 'utf8')).toBe('{"a": 1}\n');
   });
@@ -1220,6 +1222,7 @@ describe('doctor', () => {
       strayRecursionGuard: false,
       executable: { check: 'ok', version: '2.1.300', versionCheck: 'ok' },
       answerForm: 'text',
+      runner: { state: 'fixed', agent: 'claude-code', title: 'Claude Code', company: 'Anthropic', provider: null, waitCode: null },
       devflowSwitch: { state: 'no-devflow', refusal: null, manual: null, undoRows: 0 },
       promotions: { check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS },
     });
@@ -1234,6 +1237,8 @@ describe('doctor', () => {
     expect(JSON.parse(JSON.stringify(found))).toEqual(found);
     const allowed = new Set<string>([
       ...ERROR_CODES, 'CURATION_VERSION', 'ok', 'present', 'open', 'absent', 'refused', 'skipped', 'unavailable', MANUAL_DISABLE,
+      // The fixed names of the program that writes the lessons, from the table of the runners.
+      'Claude Code', 'Anthropic',
     ]);
     for (const text of stringsOf(found)) {
       expect(allowed.has(text) || /^[a-z-]{1,16}$/u.test(text) || /^[0-9.]{1,16}$/u.test(text), text).toBe(true);
@@ -1505,7 +1510,7 @@ describe('the lifecycle at the contract boundary', () => {
 
     expect(codes).toEqual(['UNTRUSTED_FILE', 'UNTRUSTED_FILE', 'UNTRUSTED_FILE']);
     const none = setup();
-    expect(lifecycleFor('/nonexistent').install(none.project)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    expect(lifecycleFor(tool(0o775).dir).install(none.project)).toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
     for (const code of codes) expect(ERROR_CODES).toContain(code);
   });
 
@@ -1576,8 +1581,10 @@ describe('the lifecycle at the contract boundary', () => {
     let current = '/nonexistent';
     const lifecycle = lifecycleFor('', { env: () => ({ PATH: current }) });
 
-    expect(lifecycle.install(env.project)).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+    expect(lifecycle.install(env.project)).toEqual(ok(undefined));
+    expect(existsSync(env.recordPath)).toBe(false);
     current = claude.dir;
     expect(lifecycle.install(env.project)).toEqual(ok(undefined));
+    expect(recordOf(env).path).toBe(claude.path);
   });
 });

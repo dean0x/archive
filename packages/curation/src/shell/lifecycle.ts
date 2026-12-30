@@ -1,16 +1,23 @@
 import { join, relative } from 'node:path';
-import { ok } from '@internal/contract';
+import { NAMES, ok } from '@internal/contract';
 import type { Doctor, ForgetParticipant, Install, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../core/devflow-config.js';
 import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { InstallRecord } from '../core/install.js';
 import type { CuratorModel } from '../core/model.js';
+import { missingRunnerLine, openRunnerLine, writerLine } from '../core/report.js';
+import { RUNNERS, runnerOf } from '../core/runners.js';
+import type { Runner } from '../core/runners.js';
+import { readRunnerState, rowsOf } from './runner-choice.js';
 import { doctor as runDoctor } from './doctor.js';
 import type { DoctorDeps, DoctorReport } from './doctor.js';
+import { askingFoldersOnce } from './executable.js';
 import { git as realGit } from './git.js';
 import type { GitPort } from './git.js';
-import { install as installCuration, uninstall as uninstallCuration, validateExecutable as validateRecord } from './install.js';
+import {
+  findRunner, install as installCuration, uninstall as uninstallCuration, validateExecutable as validateRecord, validateRunner,
+} from './install.js';
 import type { EnvMap, InstallDeps } from './install.js';
 import { createReleaseWait } from './children.js';
 import { setCuratorModel } from './model-config.js';
@@ -40,6 +47,8 @@ export interface LifecycleOptions {
   readonly cwd?: () => string;
   /** Runs `--version` of the trusted executable. The default checks the install record, then starts the file by argv with no shell. */
   readonly version?: VersionRunner;
+  /** The table of the programs. The default is `RUNNERS`. */
+  readonly runners?: readonly Runner[];
   readonly now?: () => number;
   /** The time budget of one call. All the store steps of the call share it. */
   readonly busyMs?: number;
@@ -53,7 +62,19 @@ export interface LifecycleOptions {
 /** The lifecycle of curation, typed with the contract. A curation error code is mapped to a contract code here, and only here. */
 export interface Lifecycle {
   readonly install: Install;
+  /** The line of `init` while no runner is set, or undefined. It reads the two records only. */
+  readonly openRunnerNote: (p: ProjectRef) => string | undefined;
+  /** The line of `init` about the runner that is set, or undefined: none is set, or this version has no row for it. */
+  readonly writerNote: (p: ProjectRef) => string | undefined;
+  /** The line of `init` while the set runner has no program: none on the search path, and the recorded one can not start. */
+  readonly missingRunnerNote: (p: ProjectRef) => string | undefined;
   readonly setCuratorModel: (p: ProjectRef, model: CuratorModel) => Result<boolean>;
+  /** The names that `init --curator` takes in this version. */
+  readonly curatorNames: () => readonly string[];
+  /** Is the program of this curator there? It writes nothing, so `init` can ask before its first write. */
+  readonly findCurator: (p: Pick<ProjectRef, 'root'>, agent: string) => Result<void>;
+  /** Set the curator that the user names, with the install of curation. True when a record changed. */
+  readonly chooseCurator: (p: ProjectRef, agent: string) => Result<boolean>;
   readonly uninstall: Uninstall;
   readonly doctor: Doctor<DoctorReport>;
   readonly purgeParticipant: PurgeParticipant;
@@ -73,7 +94,8 @@ function configDisplayPath(projectRoot: string, checkout: string): string {
 }
 
 export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
-  const archive = options.archive ?? realArchive;
+  // The cli loads one lifecycle for one command, so its calls share one answer about the project folders.
+  const archive = askingFoldersOnce(options.archive ?? realArchive);
   const env = options.env ?? (() => process.env);
   const base = {
     archive, stages: options.stages ?? noStages, now: options.now ?? Date.now, busyMs: options.busyMs ?? DEFAULT_BUSY_MS,
@@ -86,15 +108,53 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
       warn(`Restore features.curation manually. Path: ${configDisplayPath(p.root, checkout)}\n`);
     },
   };
-  const installDeps: InstallDeps = { ...switchEnv, env, cwd: options.cwd ?? (() => process.cwd()) };
+  const installDeps: InstallDeps = {
+    ...switchEnv, env, cwd: options.cwd ?? (() => process.cwd()), runners: options.runners,
+  };
   const purgeDeps: PurgeFilesDeps = { ...switchEnv, children: options.children ?? failClosedChildren };
-  const doctorDeps: DoctorDeps = { ...switchEnv, env, cwd: installDeps.cwd, version: options.version ?? createVersionRunner({ archive, env }) };
+  const doctorDeps: DoctorDeps = {
+    ...switchEnv, env, cwd: installDeps.cwd, version: options.version ?? createVersionRunner({ archive, env }),
+    runners: options.runners,
+  };
+  /** The mode of `init`, as the install asks it. */
+  const initRunner = (p: ProjectRef) => readRunnerState(p, archive, env()[NAMES.consentFileEnv] !== undefined);
+  /** The row and the record of the set runner. `undefined`: none is set, or this version has no row for it. */
+  const fixedRunner = (p: ProjectRef) => {
+    const state = initRunner(p);
+    if (!state.ok || state.value.kind !== 'fixed') return undefined;
+    const row = runnerOf(state.value.agent, options.runners);
+    return row === undefined ? undefined : { row, record: state.value.record };
+  };
   const lifecycle: Lifecycle = {
     install: p => {
       const done = installCuration(p, installDeps);
       return toContractResult(done.ok || hasNoAnchor(done) ? ok(undefined) : done);
     },
+    openRunnerNote: p => {
+      const state = initRunner(p);
+      return state.ok && state.value.kind === 'open' ? openRunnerLine(rowsOf(state.value.names, options.runners)) : undefined;
+    },
+    writerNote: p => {
+      const fixed = fixedRunner(p);
+      return fixed === undefined ? undefined : writerLine(fixed.row, fixed.record?.provider ?? null);
+    },
+    missingRunnerNote: p => {
+      const fixed = fixedRunner(p);
+      // The worker starts the recorded program, so the lessons wait only when that one fails its check too.
+      if (fixed === undefined || validateRunner(p, fixed.row.agent, installDeps).ok) return undefined;
+      const found = findRunner(p, installDeps, fixed.row.agent);
+      return !found.ok && found.error.code === 'NOT_FOUND' ? missingRunnerLine(fixed.row) : undefined;
+    },
     setCuratorModel: (p, model) => toContractResult(setCuratorModel(p, model, base)),
+    curatorNames: () => (options.runners ?? RUNNERS).map(row => row.agent),
+    findCurator: (p, agent) => {
+      const found = findRunner(p, installDeps, agent);
+      return toContractResult(found.ok ? ok(undefined) : found);
+    },
+    chooseCurator: (p, agent) => {
+      const done = installCuration(p, installDeps, { agent });
+      return toContractResult(done.ok ? ok(done.value.record === 'written') : done);
+    },
     uninstall: p => toContractResult(uninstallCuration(p, switchEnv)),
     doctor: p => runDoctor(p, doctorDeps),
     purgeParticipant: Object.freeze<PurgeParticipant>({ purge: p => toContractResult(purgeCuration(p, purgeDeps)) }),

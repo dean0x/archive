@@ -1,6 +1,7 @@
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, SessionId } from '@internal/contract';
 import { describe, expect, test } from 'vitest';
+import { DAILY_TOKEN_LIMIT, FULL_PACK_TOKEN_ESTIMATE, estimateCallTokens, weakPackFits } from '../src/core/daily-budget.js';
 import type { CurationResult } from '../src/core/errors.js';
 import {
   MAX_CONTEXT_CHARS, MAX_FRAME_CHARS, MAX_INDEX_CHARS, MAX_INDEX_LINES, MAX_LINE_CHARS, renderContext,
@@ -10,12 +11,13 @@ import type { ItemCounts } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemType } from '../src/core/schema.js';
 import {
-  BACKOFF_MS, DELIVERY_RESERVE_READS, MAX_EVENT_READS, MAX_HEADER_PAGES, MAX_SCAN_READS, MIN_USER_EVENTS,
-  NO_FAILURE, SLOT_DAY_MS, SPAWN_WINDOW_MS, advanceDelivery, advanceScan, canDeliver, canReadHeaderPage, canScan,
-  countEligible, crossedReviewThreshold, decideTrigger, failureKindOf, maintenanceDue, modelGate, projectCursor,
-  recordFailure, reviewDue, reviewThresholdReached, slotCheck,
+  BACKOFF_MS, DELIVERY_RESERVE_READS, MAX_EVENT_READS, MAX_HEADER_PAGES, MAX_SCAN_READS, MAX_SLOTS_PER_DAY, MIN_USER_EVENTS,
+  NO_FAILURE, RESERVED_SLOTS_PER_DAY, SLOT_DAY_MS, SPAWN_WINDOW_MS, advanceDelivery, advanceScan, canDeliver, canReadHeaderPage, canScan,
+  classOfRun, countEligible, crossedReviewThreshold, decideTrigger, failureKindOf, maintenanceDue, modelGate,
+  passedSessions, projectCursor, recordFailure, reviewDue, reviewThresholdReached, slotCheck,
 } from '../src/core/schedule.js';
-import type { GateInput, ScanPage, SessionCursor, SlotUse, TriggerInput } from '../src/core/schedule.js';
+import type { GateInput, ScanPage, SessionCursor, SlotUse, TriggerInput, WaitingSession } from '../src/core/schedule.js';
+import type { TrustClass } from '../src/core/session-entries.js';
 import type { SecretScan } from '../src/core/text.js';
 
 const HOUR = 3_600_000;
@@ -189,6 +191,21 @@ describe('failures and back-off', () => {
     expect(value(recordFailure(state, 'busy', null, NOW))).toEqual({ park: false, state });
   });
 
+  test('a batch failure of a pack of class 2 or 3 parks at once and keeps the stored state', () => {
+    const state = { failureCount: 2, failureKey: `${session(2)}#9`, backoffUntilMs: NOW - 1 };
+    expect(value(recordFailure(state, 'batch', key, NOW, true))).toEqual({ park: true, state });
+    expect(value(recordFailure(state, 'environment', null, NOW, true))).toEqual(value(recordFailure(state, 'environment', null, NOW)));
+    expect(value(recordFailure(state, 'busy', null, NOW, true))).toEqual({ park: false, state });
+  });
+
+  test('a pack of class 2 or 3 fits with four other slots and room for one full pack after it', () => {
+    const room = DAILY_TOKEN_LIMIT - FULL_PACK_TOKEN_ESTIMATE - estimateCallTokens(1_000, 'structured');
+    expect(MAX_SLOTS_PER_DAY - RESERVED_SLOTS_PER_DAY - 1).toBe(4);
+    expect(weakPackFits({ otherSlots: 4, tokens: room, packChars: 1_000 })).toBe(true);
+    expect(weakPackFits({ otherSlots: 5, tokens: 0, packChars: 1_000 })).toBe(false);
+    expect(weakPackFits({ otherSlots: 0, tokens: room + 1, packChars: 1_000 })).toBe(false);
+  });
+
   test('a batch failure needs a bounded batch key', () => {
     expect(recordFailure(NO_FAILURE, 'batch', null, NOW)).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
     expect(recordFailure(NO_FAILURE, 'batch', 'x'.repeat(129), NOW)).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
@@ -351,6 +368,45 @@ describe('read budget and cursors', () => {
   test('the project cursor refuses more headers than the store reads', () => {
     const many = Array.from({ length: 5_001 }, (_, index) => ({ captureSeq: index + 1, eventCount: 1, deliverSeq: 1 }));
     expect(projectCursor(0, many)).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
+  });
+});
+
+describe('trust classes', () => {
+  const waiting = (captureSeq: number, trust: TrustClass, never = false): WaitingSession =>
+    ({ sessionId: session(captureSeq), captureSeq, trust, never });
+  const passed = (sessions: readonly WaitingSession[], olderHalfEnd = 0): readonly number[] =>
+    sessions.filter(one => passedSessions(sessions, olderHalfEnd).has(one.sessionId)).map(one => one.captureSeq);
+
+  test('pass a session that no run can send, whatever its class', () => {
+    expect(passed([waiting(1, 1, true), waiting(2, 2), waiting(3, 2, true), waiting(4, 1)])).toEqual([1, 3]);
+  });
+
+  test('keep the 20 newest captures of class 3 and pass the older ones, in any order of the list', () => {
+    const weak = Array.from({ length: 25 }, (_, index) => waiting(25 - index, 3));
+
+    expect(passed([...weak, waiting(30, 2), waiting(31, 1)]).toSorted((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  test('a session that no run can send takes no place among the 20', () => {
+    const weak = Array.from({ length: 21 }, (_, index) => waiting(index + 1, 3, index === 20));
+
+    expect(passed(weak)).toEqual([21]);
+  });
+
+  test('pass each weak session in the older half of a full list, and never one of class 1', () => {
+    const sessions = [waiting(1, 1), waiting(2, 2), waiting(3, 3), waiting(4, 2), waiting(5, 3)];
+
+    expect(passed(sessions, 3)).toEqual([2, 3]);
+  });
+
+  test('the run takes the strongest class with five counted messages of its own', () => {
+    const of = (trust: TrustClass, count: number) => ({ trust, count });
+
+    expect(value(classOfRun([of(2, 9), of(1, 3), of(1, 2)]))).toEqual({ trust: 1, count: 5 });
+    expect(value(classOfRun([of(1, 1), of(3, 9), of(2, 5)]))).toEqual({ trust: 2, count: 5 });
+    expect(value(classOfRun([of(1, 4), of(2, 4), of(3, 4)]))).toBeNull();
+    expect(value(classOfRun([]))).toBeNull();
+    expect(classOfRun([of(1, -1)])).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
   });
 });
 

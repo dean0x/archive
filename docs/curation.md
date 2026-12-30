@@ -4,12 +4,20 @@ The curator reads your past sessions in the background. It keeps a short list of
 
 ## What curation needs
 
-- A Git project. Curation does not start in a folder without Git. `init` still succeeds there unless you give a curator model.
+- A Git project. Curation does not start in a folder without Git. `init` still succeeds there unless you give a curator or a curator model.
 - Claude Code 2.1.286 or later. With an older version, `doctor` shows `CURATION_VERSION`.
 - A Claude Code that is signed in. The curator passes no API key or token from your environment to Claude Code. With only an API key, the archive writes no lessons. Recall works without the curator.
-- A trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project.
+- A trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project. Each linked worktree is part of the project.
 
-In a Git project, `init` also installs curation. If `init` finds no `claude` file, it stops with `NOT_FOUND` and tells you what to do. Install `claude` or correct your `PATH`, then run `init` again. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again.
+In a Git project, `init` also installs curation. With no program set for the lessons, `init` still succeeds if it finds no `claude` file. It says that the lessons will use Claude Code when it is signed in, and the lessons wait until then. The curator takes `claude` from your search path at its next run. If `claude` is there and fails a check, such as its owner or its mode, `init` stops with a code.
+
+If a program is set, but it is not on your search path and no longer at its recorded place, `init` keeps the setting and says that the lessons wait. Correct your `PATH`, then run `archive init` again.
+
+`archive curation status` names the program that writes the lessons, or says what the lessons wait for. If the program is signed out, missing, too old or at its usage limit, `status` also says why the lessons wait. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again. With no curator set, `status` names `archive init`.
+
+`status` also says what waits among the sessions of other agents: older sessions that `archive init` adds, sessions with too many events, which get no new rows, and rows that this version cannot read. It gives each count only when it is more than 0.
+
+In a Git project, use `archive init --curator <name>` to set the program that writes the lessons. This version can use only `claude-code`. `init` then names the company that gets excerpts of the sessions. It refuses another program, and a program that is not on your search path, before it writes anything. A later `init` without the flag keeps the program. If `status` says that this version cannot use the set program, run `archive init --curator claude-code`. A managed project takes only `claude-code`.
 
 In a Git project, use `archive init --curator-model <id>` to set the curator model. Use 1 to 128 ASCII letters, digits, periods, underscores or hyphens. Start with a letter or digit. A later `init` without the flag keeps the saved model. Without a saved model, the curator starts Claude Code with no model option.
 
@@ -21,9 +29,13 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 4. A note becomes active when it has evidence from two different sessions, and the change that activates it cites a message that you typed. Until then, it waits as a candidate.
 5. A later session starts with the active notes.
 
+A call can also hold messages and answers of other agents that are stored with `archive add`. To stop this for one agent, see [Leave out an agent](#leave-out-an-agent). If the curator cannot read a stored session of another agent, it passes that session and reads the next one. `archive curation status` lists it with the parked batches.
+
+An older message does not change or contradict a note that a newer message of yours supports. A session that contradicts a note does not count as its support.
+
 The model decides if a message holds a rule. It leaves out a wish for one task, a guess and the status of a task. So not each correction becomes a note. To make a candidate active yourself, run `archive curation accept <item>`.
 
-The first run reads only the ten newest sessions in the archive.
+The first run reads only the ten newest sessions in the archive, by their start time.
 
 | Limit | Value |
 |---|---|
@@ -37,7 +49,7 @@ If the active list is full, a note can wait as a candidate. If the candidate lis
 
 The notes load when a session starts, after `/clear` and after a compact. A resumed session does not load them again.
 
-A review of the active notes runs at most once in seven days, and also when the list is almost full. A review can only correct, merge or retire notes.
+A review of the active notes runs at most once in seven days, and also when the list is almost full. A review can only correct, merge or retire notes. It leaves a note as it is when it did not read any of the messages that the note rests on.
 
 ## Why the curator refuses a note
 
@@ -52,10 +64,13 @@ The curator refuses a note for one of these reasons:
 - A line starts like a shell command. This also stops a normal sentence that starts with "Find" or "Make".
 - The text looks like an instruction to a model.
 - The item is pinned, its state does not permit the change, or the list is full.
+- The change comes from a message that is older than the note, or a review did not send the messages of the note.
+
+The last reason is not a fault of the answer. Such a change stays out, and the rest of the answer is saved. The curator does not try it again, also when no other note stays.
 
 From Claude Code 2.1.354, the curator asks for its answer in a fixed JSON form, with up to three turns. With an older version, it reads the answer as text. It then accepts one JSON object, also in a code fence or with text on other lines.
 
-If all notes of an answer are refused, the call counts as failed. The curator tries that part of the session again after one hour, and then after six hours. After the third refused answer in a row, it skips that part.
+If all notes of an answer are refused, and one of them for another reason, the call counts as failed. The curator tries that part of the session again after one hour, and then after six hours. After the third refused answer in a row, it skips that part.
 
 To see the reason, run one of these commands:
 
@@ -77,7 +92,7 @@ The calls use your Claude Code account. `archive doctor` shows the calls and the
 | Measured input for each call in the JSON form | 15,994 to 18,565 tokens |
 | Measured input for one call with a corrected form | 34,413 tokens |
 
-Before extract or review, the worker adds the estimate for the prepared pack to the day's token total. If the sum exceeds the allowance, the pack waits for the next UTC day. The wait does not count as a failure and leaves the events available. If usage is unknown or a used slot has no log entry, the worker counts the estimate for a full pack. If the worker cannot read the usage, it makes no call. A weekly review that waits stays due.
+Before extract or review, the worker adds the estimate for the prepared pack to the day's token total. If the sum exceeds the allowance, the pack waits for the next UTC day. The wait does not count as a failure and leaves the events available. If usage is unknown or a used slot has no log entry, the worker counts the estimate for a full pack. The one exception is a call that ends because the model command is signed out: if it reports no token count, or a count of zero for the input and for the output, it uses no call and no tokens of the day. If the worker cannot read the usage, it makes no call. A weekly review that waits stays due.
 
 A damaged line in the call log does not stop the curator. It counts as a full pack for today only if it can be from today. It can not be from today if a later line has an earlier day, or if the file was last changed on another day. A damaged line and a used slot with no log entry can be the same call, so the worker counts the larger of the two numbers. If a log file cannot be read or is not trusted, the worker makes no call, and `status` and `doctor` name the file.
 
@@ -108,11 +123,21 @@ Run `archive curation <sub>` in the project folder. `<sub>` is one of these subc
 - `retire <item>` retires an item.
 - `accept <item>` makes a candidate active.
 - `restore <item>` brings back a retired item.
-- `promote <item>` makes an active item a skill in `.claude/skills`.
-- `purge <item>` removes an item and every copy of it in the archive. A skill file that you made with `promote` stays.
+- `promote <item>` makes an active item a skill in `.claude/skills`. It writes the same file to `.agents/skills`, the folder that other agents read. If something else is there, it stays as it is, and `promote` says so. The item is promoted also then. `promote` does not touch `AGENTS.md`, `CLAUDE.md`, your home folder or Git.
+- `purge <item>` removes an item and every copy of it in the archive. The skill files that you made with `promote` stay, and `status` names them.
 - `doctor` reports the state of the curation install in fixed fields.
 
 Each command prints its result and sets the exit code. A failed command prints one error code and one fixed message. It never prints the text of an argument.
+
+## Leave out an agent
+
+The file `archive/agents.json` in the store can name agents whose sessions give no notes. In a Git project the store is `.git/archive-store/`. `init` can make this file. If it is there, add the name to `off` and keep the rest. If not, make it with this content and file mode 600:
+
+```json
+{"v":1,"agents":{},"off":["my-agent"]}
+```
+
+Use the name that you gave to `archive add`. The curator then sends no text of the stored sessions of this agent, and `archive add` refuses new ones. Notes that exist stay. If the file is damaged, no session of another agent gives notes. While an agent is on the list, the curator can pass its sessions for good.
 
 ## Devflow
 

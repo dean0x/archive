@@ -41,6 +41,14 @@ it('prints the note about hook events as a line', async () => {
   expect(result.stdout).toEqual([`${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, note]);
 });
 
+it('prints the note about skipped starts as a line', async () => {
+  const note = 'Invented line about skipped starts.';
+
+  const result = await doctorWith({ setup: 'ok', skippedStartsNote: note });
+
+  expect(result.stdout).toEqual([`${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, note]);
+});
+
 it('prints no line for a report with no note', async () => {
   const result = await doctorWith({ setup: 'ok' });
 

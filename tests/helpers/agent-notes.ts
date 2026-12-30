@@ -6,6 +6,7 @@ import type { SpawnFunction } from '../../packages/archive/src/capture/spawn.js'
 import { encodeIndexFile } from '../../packages/curation/src/core/hook-files.js';
 import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../../packages/curation/src/core/install.js';
 import { CONTEXT_FRAME } from '../../packages/curation/src/core/render.js';
+import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../../packages/curation/src/core/runner-record.js';
 import { writeGuarded } from '../../packages/curation/src/shell/guarded-file.js';
 import { archive } from '../../packages/curation/src/shell/ports.js';
 import { itemId } from '../../packages/curation/test/fixtures/curation-store.js';
@@ -13,12 +14,17 @@ import { unwrap } from './archive-project.js';
 
 export const NOTE = 'lesson: Run the whole check before a commit.';
 
-/** Give the project the install record and the index file that curation writes. */
-export function withNotes({ root }: { readonly root: string }): void {
+/**
+ * Give the project the record of its runner and the index file that curation writes. With `codex`, the only record is
+ * the second one.
+ */
+export function withNotes({ root }: { readonly root: string }, runner: 'claude-code' | 'codex' = 'claude-code'): void {
   // Curation uses the built archive, so the reference comes from that module.
   const p = unwrap(archive.checkActiveProject(root));
-  const record = encodeInstallRecord({ path: '/a/b', dev: '1', ino: '2' });
-  unwrap(archive.writeAnchorSibling(p, INSTALL_RECORD_NAME, record));
+  const file = { path: '/a/b', dev: '1', ino: '2' };
+  unwrap(runner === 'codex'
+    ? archive.writeAnchorSibling(p, RUNNER_RECORD_NAME, encodeRunnerRecord({ kind: 'fixed', agent: 'codex', ...file }))
+    : archive.writeAnchorSibling(p, INSTALL_RECORD_NAME, encodeInstallRecord(file)));
   mkdirSync(join(root, NAMES.dataDir, NAMES.curationDir), { recursive: true, mode: 0o700 });
   const items = [{ id: itemId('note'), title: 'Title', body: 'Body', why: 'Reason' }];
   const bytes = encodeIndexFile({ project: p.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}${NOTE}`, items });

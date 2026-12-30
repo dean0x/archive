@@ -894,6 +894,17 @@ describe('signals and the outbox', () => {
     expect(commit(env, { outbox: { attempted: many } })).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
   });
 
+  it('takes the positions of one list of 1,000 sessions, and no more than 200 expired sessions', () => {
+    const env = withItem();
+    const moves = (count: number) =>
+      Array.from({ length: count }, (_unused, n) => ({ sessionId: sid(n + 1), scanSeq: 1, deliverSeq: 1, userEvents: 0 }));
+
+    expect(commit(env, { cursors: { sessions: moves(1_001) } })).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
+    expect(commit(env, { expiredSessions: moves(201).map(move => move.sessionId) }))
+      .toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
+    expect(commit(env, { cursors: { sessions: moves(1_000) } })).toMatchObject({ ok: true });
+  });
+
   describe('at the signal key cap', () => {
     /** Keys of item `les-a` for sessions 1 to `count`. All are older than the commit time, and a smaller number is older. */
     function fillKeys(env: Env, count: number): void {

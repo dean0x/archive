@@ -1,8 +1,8 @@
 import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { SIDE_LIST_MAX, ok } from '@internal/contract';
+import { SIDE_LIST_MAX, err, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId, SideFile } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   agentSession, agentSource, called, gone, linearRunner, replied, resulted, said,
 } from '../../../tests/helpers/agent-session.js';
@@ -16,13 +16,27 @@ import { ingestSession } from '../src/agents/ingest.js';
 import type { FormRow } from '../src/agents/form.js';
 import { forgetSessions, planForget } from '../src/forget.js';
 import { storePath } from '../src/guards.js';
+import { copyGroups } from '../src/lookup.js';
 import { checkActiveProject } from '../src/project.js';
 import { readSideFile } from '../src/store/agent-file.js';
 import { appendHeld, readHeld } from '../src/store/held.js';
 import { findHeader } from '../src/store/headers.js';
-import { HELD_PATH, pathsForHeader } from '../src/store/paths.js';
+import { HELD_PATH, STATE_PATH, pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { readTombstones } from '../src/store/tombstones.js';
+
+// The reads of events files, counted.
+const scans = vi.hoisted(() => ({ count: 0 }));
+vi.mock('../src/store/jsonl.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/store/jsonl.js')>();
+  return {
+    ...actual,
+    scanEventsFile: (...args: Parameters<typeof actual.scanEventsFile>) => {
+      scans.count += 1;
+      return actual.scanEventsFile(...args);
+    },
+  };
+});
 
 let p: ProjectRef;
 beforeEach(() => {
@@ -553,5 +567,129 @@ describe('a later copy of a forgotten session', () => {
     forgetClaude(SHORT, 'run the tests');
 
     expect(existsSync(storePath(p, HELD_PATH))).toBe(false);
+  });
+});
+
+describe('the groups of sessions that count as one source', () => {
+  async function groups(...ids: SessionId[]): Promise<ReadonlyMap<SessionId, SessionId>> {
+    return unwrap(await copyGroups(p, ids));
+  }
+  // Each session with the lowest id of the sessions that it is one source with.
+  const one = (...ids: SessionId[]): [SessionId, SessionId][] => ids.map(id => [id, ids.toSorted()[0] as SessionId]);
+  const expected = (...sets: [SessionId, SessionId][][]): Map<SessionId, SessionId> => new Map(sets.flat());
+  const eventsOf = (id: SessionId): string =>
+    storePath(p, unwrap(pathsForHeader(unwrap(findHeader(p, id)))).events);
+  const sideFileOf = (id: SessionId): string => storePath(p, unwrap(pathsForHeader(unwrap(findHeader(p, id)))).side);
+  function claude(id: SessionId, ...texts: string[]): SessionId {
+    captureIndexed(p, id, texts.map(text => ({ text })));
+    return id;
+  }
+  const THIRD_SESSION = 'f7347f14-76b7-40cb-91da-000000000003' as SessionId;
+
+  it('joins two agents that hold two messages in a row, and no other session', async () => {
+    const a = await stored(codex('a', typed(FIRST, SECOND)));
+    const b = await stored(pi('b', typed(THIRD, FIRST, SHORT, SECOND)));
+    const c = await stored(codex('c', typed(SECOND, FIRST)));
+    const d = await stored(codex('d', typed(FIRST, THIRD)));
+
+    expect(await groups(a, b, c, d)).toEqual(expected(one(a, b), one(c), one(d)));
+  });
+
+  it('joins a session of Claude Code and one of another agent', async () => {
+    const own = claude(SESSION, FIRST, SECOND);
+    const copy = await stored(codex('a', typed(FIRST, SECOND)));
+
+    expect(await groups(own, copy)).toEqual(expected(one(own, copy)));
+  });
+
+  it('joins a certain copy, also one with turns of its own', async () => {
+    const original = await stored(codex('a', typed(FIRST)));
+    const copy = await stored(pi('b', typed(SECOND), { copyOf: of('a') }));
+
+    expect(await groups(original, copy)).toEqual(expected(one(original, copy)));
+  });
+
+  it('joins a chain of three into one group', async () => {
+    const a = await stored(codex('a', typed(FIRST, SECOND)));
+    const b = await stored(pi('b', typed(FIRST, SECOND, THIRD)));
+    const c = await stored(codex('c', typed(SECOND, THIRD)));
+
+    expect(await groups(a, b, c)).toEqual(expected(one(a, b, c)));
+    // Only the given sessions are compared.
+    expect(await groups(a, c)).toEqual(expected(one(a), one(c)));
+  });
+
+  it('joins two sessions of Claude Code only through a session of another agent', async () => {
+    const own = claude(SESSION, FIRST, SECOND);
+    captureIndexed(p, OTHER_SESSION, [{ text: FIRST }, { text: SECOND }], { forked_from: SESSION });
+    const other = await stored(codex('a', typed(THIRD)));
+
+    expect(await groups(own, OTHER_SESSION, other)).toEqual(expected(one(own), one(OTHER_SESSION), one(other)));
+
+    const shares = await stored(pi('b', typed(FIRST, SECOND)));
+    expect(await groups(own, OTHER_SESSION, shares)).toEqual(expected(one(own, OTHER_SESSION, shares)));
+  });
+
+  it('leaves out a session of class 3, which still joins what it shares', async () => {
+    const added = await stored({ agent: 'my-agent', way: 'add', nativeId: 'run-1', rows: typed(FIRST, SECOND) });
+    const a = await stored(codex('a', typed(FIRST, SECOND)));
+    const full = await stored(pi('full', typed(FIRST, SECOND, THIRD)));
+    const c = await stored(codex('c', typed(SECOND, THIRD)));
+    const side = JSON.parse(readFileSync(sideFileOf(full), 'utf8')) as SideFile;
+    const estimated = Array.from({ length: SIDE_LIST_MAX.estimated }, (_, i) => [1_000 + 2 * i, 1_000 + 2 * i]);
+    writeFileSync(sideFileOf(full), JSON.stringify({ ...side, estimated }));
+
+    expect(await groups(added, a, full, c)).toEqual(expected(one(a, c)));
+  });
+
+  it.each([
+    ['a damaged events file', (id: SessionId) => appendFileSync(eventsOf(id), 'not an event\n')],
+    ['no events file', (id: SessionId) => rmSync(eventsOf(id))],
+    ['no side file', (id: SessionId) => rmSync(sideFileOf(id))],
+  ])('leaves out a session with %s', async (_name, damage) => {
+    const a = await stored(codex('a', typed(FIRST)));
+    const b = await stored(pi('b', typed(SECOND)));
+    damage(b);
+
+    expect(await groups(a, b)).toEqual(expected(one(a)));
+  });
+
+  it('leaves out a forgotten session and an id with no record', async () => {
+    const a = await stored(codex('a', typed(FIRST)));
+    const b = await stored(pi('b', typed(SECOND)));
+    forget('b');
+
+    expect(await groups(a, b, THIRD_SESSION)).toEqual(expected(one(a)));
+  });
+
+  it('reads each events file one time', async () => {
+    const own = claude(SESSION, FIRST, SECOND);
+    const a = await stored(codex('a', typed(FIRST, SECOND)));
+    const b = await stored(pi('b', typed(SECOND, THIRD)));
+    scans.count = 0;
+
+    await groups(own, a, b, a);
+
+    expect(scans.count).toBe(3);
+  });
+
+  it('gives each id its own group with no other agent among them, and reads no file of the store', async () => {
+    writeFileSync(storePath(p, STATE_PATH), 'not a state');
+    scans.count = 0;
+
+    expect(await groups(SESSION, OTHER_SESSION, SESSION)).toEqual(expected(one(SESSION), one(OTHER_SESSION)));
+    expect(await groups()).toEqual(new Map());
+    expect(scans.count).toBe(0);
+  });
+
+  it('takes 1,000 session ids at the most, in a checked project', async () => {
+    const gone = Proxy.revocable([], {});
+    gone.revoke();
+
+    expect(await copyGroups(p, Array.from({ length: 1_001 }, () => SESSION))).toEqual(err('LIMIT_TOO_LARGE'));
+    expect(await copyGroups(p, [SESSION, 'no id'])).toEqual(err('BAD_INPUT'));
+    expect(await copyGroups(p, gone.proxy)).toEqual(err('BAD_INPUT'));
+    expect(await copyGroups({ ...p }, [SESSION])).toEqual(err('NOT_ACTIVE'));
+    expect(await copyGroups({ ...p }, [idOf('codex', 'a')])).toEqual(err('NOT_ACTIVE'));
   });
 });

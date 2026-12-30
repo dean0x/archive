@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok, parseAgentId, parseCitation } from '@internal/contract';
 import type { Citation, ErrorCode, SessionId } from '@internal/contract';
 import { curationErr } from '../../src/core/errors.js';
+import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../../src/core/install.js';
 import type { CurationErrorCode, ShellResult } from '../../src/core/errors.js';
 import type { CuratorDelta, ItemId } from '../../src/core/schema.js';
 import { closeStore, createStore, openStore } from '../../src/shell/db.js';
@@ -159,8 +160,10 @@ export function contradicted(itemId: ItemId, citations: readonly Citation[]): Cu
 // ---- the archive port with counters ----
 
 const PORT_KEYS = [
-  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'guardPath', 'listDeletions', 'listRecentSessions',
-  'listSessions', 'readAnchorSibling', 'readEvents', 'resolveCitation', 'scanSecrets',
+  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'copyGroups', 'guardPath', 'listDeletions',
+  'listRecentSessions', 'listSessions', 'projectFolders', 'readAnchorSibling', 'readEvents', 'removeAnchorSibling',
+  'removeSkippedStarts',
+  'resolveCitation', 'scanSecrets', 'sessionOrigins', 'writeAnchorSibling',
 ] as const satisfies readonly (keyof WorkerArchive)[];
 
 export interface Tap {
@@ -226,6 +229,8 @@ export interface RigOptions {
   readonly recordUsage?: false;
   readonly archive?: Partial<WorkerArchive>;
   readonly limits?: Partial<ScanLimits>;
+  /** `false`: no record of a runner. The default is a project whose runner is Claude Code. */
+  readonly runner?: false;
 }
 
 export interface Rig {
@@ -266,6 +271,11 @@ export function createRig(options: RigOptions = {}): Rig {
   const writer = createRecordWriter(project.project);
   const created = good(createStore(project.project, { deadline: LIMIT }));
   closeStore(created);
+  // The fake child starts no file, so the record names one that does not exist.
+  if (options.runner !== false) {
+    const record = encodeInstallRecord({ path: '/opt/tool/claude', dev: '1', ino: '1' });
+    good(archive.writeAnchorSibling(project.project, INSTALL_RECORD_NAME, record));
+  }
   const tap = tapArchive(options.archive);
   const timers = fakeTimers();
   const time = { now: T0 };

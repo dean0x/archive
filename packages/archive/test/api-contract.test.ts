@@ -13,12 +13,12 @@ import { scanSecrets as scanSpans } from '../src/redact/scan.js';
 import { RULE_SAMPLES } from './fixtures/rule-samples.js';
 
 const PUBLIC_API = [
-  'addSession', 'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'checkSessionPath', 'countHookMiss', 'currentCursor', 'doctor',
+  'addSession', 'agentSessionCounts', 'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'checkSessionPath', 'copyGroups', 'countHookMiss', 'countSkippedStart', 'currentCursor', 'doctor',
   'forgetSessions', 'guardPath', 'handlers',
   'hasConsentMark', 'hookEntries', 'install', 'isManagedProject', 'letInSession', 'listDeletions', 'listRecentSessions', 'listSessions', 'loadLifecycle', 'loadSecretScan', 'logHookError',
-  'matchSessions', 'openAgentStart', 'ownedHooks', 'planForget','preflightInit', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling',
+  'matchSessions', 'openAgentStart', 'ownedHooks', 'planForget','preflightInit', 'projectFolders', 'readAnchorSibling', 'readConsent', 'readEvents', 'recheckProject', 'recordHooks', 'reindexArchive', 'removeAnchorSibling', 'removeSkippedStarts',
   'rerunRedaction', 'resolveCitation',
-  'resolveHookProject', 'resolveInstallCommand', 'resolveProject', 'runAgentMcpServer', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'settingsFile', 'showRecall',
+  'resolveHookProject', 'resolveInstallCommand', 'resolveProject', 'runAgentMcpServer', 'runCaptureWorker', 'runMcpServer', 'searchRecall', 'sessionOrigins', 'settingsFile', 'showRecall',
   'standaloneWorkerProject', 'storePath', 'uninstall', 'writeAnchorSibling', 'writeConsentMark',
 ];
 
@@ -62,12 +62,16 @@ it('returns fixed errors for hostile input at every callable public entry point'
   revoke();
   const cases = {
     addSession: [[p, proxy], 'BAD_INPUT'],
+    agentSessionCounts: [[proxy], 'NOT_ACTIVE'],
     letInSession: [[p, proxy], 'BAD_INPUT'],
     appendFeedback: [[p, proxy], 'BAD_INPUT'],
     checkActiveProject: [[proxy], 'BAD_INPUT'],
     checkClaudeDir: [[proxy], 'BAD_INPUT'],
     checkSessionPath: [[proxy], 'BAD_INPUT'],
+    copyGroups: [[p, proxy], 'BAD_INPUT'],
     countHookMiss: [[proxy], 'NOT_ACTIVE'],
+    countSkippedStart: [[proxy], 'NOT_ACTIVE'],
+    removeSkippedStarts: [[proxy], 'NOT_ACTIVE'],
     currentCursor: [[proxy], 'NOT_ACTIVE'],
     doctor: [[proxy], 'NOT_ACTIVE'],
     forgetSessions: [[p, proxy], 'BAD_INPUT'],
@@ -83,6 +87,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
     openAgentStart: [[p, proxy], 'BAD_INPUT'],
     planForget: [[p, proxy], 'BAD_INPUT'],
     preflightInit: [[proxy], 'BAD_INPUT'],
+    projectFolders: [[proxy], 'BAD_INPUT'],
     readAnchorSibling: [[p, proxy], 'BAD_INPUT'],
     readEvents: [[p, sid(1), proxy], 'BAD_INPUT'],
     recheckProject: [[proxy], 'NOT_ACTIVE'],
@@ -98,6 +103,7 @@ it('returns fixed errors for hostile input at every callable public entry point'
     runAgentMcpServer: [[p, proxy], 'BAD_INPUT'],
     runMcpServer: [[p, proxy], 'BAD_INPUT'],
     searchRecall: [[p, proxy], 'BAD_INPUT'],
+    sessionOrigins: [[p, proxy], 'BAD_INPUT'],
     showRecall: [[p, proxy], 'BAD_INPUT'],
     standaloneWorkerProject: [[proxy], 'NOT_ACTIVE'],
     uninstall: [[proxy], 'NOT_ACTIVE'],
@@ -241,6 +247,7 @@ it('returns fixed input errors before a guarded path lookup', () => {
   expect(resolveCitation(p, '../x#1')).toEqual(err('BAD_INPUT'));
   expect(listSessions(p, { limit: 1_001 })).toEqual(err('LIMIT_TOO_LARGE'));
   expect(listDeletions(p, { afterCursor: -1 })).toEqual(err('BAD_INPUT'));
+  expect(listDeletions(p, { forNotes: true } as object)).toEqual(err('BAD_INPUT'));
   expect(readEvents(p, sid(1), { limit: 1_001 })).toEqual(err('LIMIT_TOO_LARGE'));
   const { proxy, revoke } = Proxy.revocable({}, {});
   revoke();

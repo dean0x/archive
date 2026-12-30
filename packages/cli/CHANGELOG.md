@@ -15,20 +15,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `archive doctor` gives the number of sessions of other agents that are not stored because their folder is gone and its project is not known.
 - `archive doctor` names each agent that the `off` list of `agents.json` turns off. The archive stores no sessions of such an agent, makes no entry in it, and gives it nothing, also no search.
 - `archive doctor` says in one line when the store can not be written.
+- `archive init --curator <name>` sets the program that writes the lessons of a Git project. This version can use only `claude-code`.
+- `archive init` can let other agents join a stand-alone project: it covers their sessions, puts the project on the list of this machine and adds our entries in their settings. No other agent is active in this version, so `init` does this for none.
+- `archive doctor` of a stand-alone project has the field `otherAgents`, and adds a line for older or held sessions of other agents, for a file of theirs that it cannot read, and for a project that is not on the list of this machine. No other agent is active in this version.
+- `archive doctor` says when a hook skipped three or more starts of the lesson worker because it had no time left.
+- A lesson worker that a hook starts gets `CODEX_HOME`, as it gets the folder of Claude Code.
 - `archive mcp --agent <name>` is the MCP server for another agent. No other agent is active in this version, so it completes the handshake and offers no tools.
 - `archive hook SessionStart --agent <name>` is the start hook for another agent. No other agent is active in this version, so it does nothing.
 - `archive recall` and the MCP tools show the agent of a session from `archive add` in the last field of a header line. A row that the agent took back has the mark `undone`, and a row with a later version has the mark `replaced`. `archive recall show` also prints the id that the agent gave to the session.
 
 ### Changed
 
+- While no program is set to write the lessons, `archive doctor` of a stand-alone project can give `setup` as `ok`.
+- In a Git project with no program set for the lessons, `archive init` no longer stops when it finds no `claude`. It writes the hooks and says that the lessons will use Claude Code when it is signed in.
+- If the program that is set for the lessons is gone, `archive init` keeps the setting and says that the lessons wait.
+- The first run of the lessons takes the ten sessions with the newest start, not the ten newest captures. It passes the messages that the other sessions have at that time.
+- The weekly review changes only a note whose messages it read.
+- Each excerpt that goes to the model now has its time and the name of its agent program.
+- If the curator cannot read a session of another agent, such as one from `archive add`, it passes that session and goes on. `archive curation status` lists it with the parked batches.
+- `archive curation status` names the program that writes the lessons, and says why the lessons wait. With no curator set, it names `archive init`, except in a managed project.
+- `archive curation status` says what waits among the sessions of other agents: older sessions that `archive init` adds, sessions with too many events, and rows that this version cannot read. No other agent is active in this version, so these lines do not show yet.
+- `archive curation promote` also writes the skill to `.agents/skills/<name>/SKILL.md`, the folder that other agents read. It never changes a file that is there, and it says what happened to the second file. `archive curation status` also names that file for a purged skill.
 - The hooks of the archive work only for Claude Code. If another program runs the hooks in the settings of Claude Code, they do nothing. The proof is the path of the session file that Claude Code sends. If an event has no such path, the archive counts it and stores nothing, and `archive doctor` gives the count.
 - If the stored sessions of other agents change before `archive forget` deletes, it makes its list of sessions again, at most three times. After the third list it prints `CONCURRENT_CHANGE` and the archive deletes nothing.
+- An older message no longer changes a note that a newer message of yours supports. A contradiction does not count as support. The curator leaves such a change out and saves the rest of the answer.
+- A call while signed out no longer uses a part of the daily allowance.
 
 ### Fixed
 
 - At the start of a session, the hook now waits up to three seconds for Git, not one. If the first start of Git after the start of the computer is slow, the session still gets its start text and its capture. A normal start takes no longer than before.
 - `archive redact --rerun` now finishes the other sessions when the `.src.json` file of one session cannot be read. It names that session, keeps its events for a later run and exits with code 1.
 - The rules that `archive redact --rerun` applies now also cover a tool result that Archive reads after the run.
+- On Linux, in rare cases a command said that the project is not active when it was active.
 
 ## [0.2.5] - 2026-12-29
 

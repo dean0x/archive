@@ -115,15 +115,6 @@ export function storedVersion(value: string | null): string | null {
   return value !== null && VERSION.test(value) && !holdsSecret(value) ? value : null;
 }
 
-/**
- * The lists that are at their limit. Such a list can lack entries, so a session with one is in class 3 for lessons.
- * Test the file as it was read, not a cut copy.
- */
-export function fullSideLists(side: SideFile): readonly (keyof typeof SIDE_LIST_MAX)[] {
-  const names = Object.keys(SIDE_LIST_MAX) as (keyof typeof SIDE_LIST_MAX)[];
-  return names.filter(name => side[name].length >= SIDE_LIST_MAX[name]);
-}
-
 // A list keeps its lowest entries: each entry that it drops is newer than each entry that it holds.
 function joined(ranges: readonly SeqRange[], seqs: readonly number[], max: number): readonly SeqRange[] {
   const all = [...ranges, ...seqs.map((seq): SeqRange => [seq, seq])].sort((a, b) => a[0] - b[0]);

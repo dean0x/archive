@@ -9,6 +9,8 @@ import type { AgentKey, ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSession, linearRunner, said } from '../../../tests/helpers/agent-session.js';
 import { addSession } from '../src/agents/add.js';
+import { agentSessionCounts } from '../src/agents/counts.js';
+import type { AgentSessionCounts } from '../src/agents/counts.js';
 import type { RedactionRunner } from '../src/redact/runner.js';
 import { PROJECT_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import {
@@ -24,6 +26,8 @@ import {
 import type { AgentsCache, CacheChange, CacheEntry, SessionState } from '../src/agents/cache.js';
 import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import { sessionIdFor } from '../src/agents/identity.js';
+import { CODEX_READER } from '../src/agents/codex.js';
+import type { FormRow } from '../src/agents/form.js';
 import { MAX_PLAIN_BYTES } from '../src/agents/lines.js';
 import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
 import type { AgentReader, ListLimits, ListedSession } from '../src/agents/readers.js';
@@ -169,6 +173,37 @@ describe('the cache of the scan', () => {
     });
   });
 
+  const COUNTS = {
+    cover: '', stored: 1, waiting: 0, folderGone: 0, noAnswer: 0, held: 0, overLimit: 0, tooLarge: 0, unknownRows: 0,
+  };
+
+  it('keeps the counts of the agents until a change gives new ones', () => {
+    unwrap(writeCache(p, change({ counts: { codex: COUNTS } })));
+
+    unwrap(writeCache(p, change({ unread: 2 })));
+    unwrap(updateCache(p, present => ({ cache: { ...present, tried: 1 }, value: undefined })));
+    expect(stored().counts).toEqual({ codex: COUNTS });
+
+    unwrap(writeCache(p, change({ counts: { opencode: COUNTS } })));
+    expect(stored().counts).toEqual({ opencode: COUNTS });
+  });
+
+  it.each([
+    ['a count that is below 0', { codex: { ...COUNTS, stored: -1 } }],
+    ['a count that is no whole number', { codex: { ...COUNTS, unknownRows: 1.5 } }],
+    ['a count that is missing', { codex: { cover: '', stored: 1 } }],
+    ['a field that it does not know', { codex: { ...COUNTS, names: [] } }],
+    ['a name that is no agent', { 'No Agent': COUNTS }],
+    ['a list of counts', [COUNTS]],
+    ['an entry with a bad count of unknown rows', undefined],
+  ])('counts a file with %s of an agent as empty', (_name, counts) => {
+    put(counts === undefined
+      ? { ...good, sessions: { [HASH]: { ...ours('done'), unknownRows: -1 } } }
+      : { ...good, counts });
+
+    expect(stored()).toEqual(EMPTY);
+  });
+
   it('keeps at most the limit of folders, the earlier ones first, and says so', () => {
     const many = Array.from({ length: MAX_CACHE_FOLDERS + 1 }, (_value, at) => `/invented/${at}`);
 
@@ -275,6 +310,7 @@ describe('the scan', () => {
     const calls = { list: 0, head: [] as string[], source: [] as string[] };
     const spy: AgentReader = {
       agent: reader.agent,
+      version: reader.version,
       list: (places, limits) => {
         calls.list += 1;
         return reader.list(places, limits);
@@ -297,14 +333,20 @@ describe('the scan', () => {
     readonly start: string;
     readonly folder?: string;
     readonly parent?: string;
+    /** The rows of this session, before those of its reader. */
+    readonly rows?: readonly FormRow[];
   }
 
-  /** A reader of invented sessions for an agent that has none. */
-  function invented(name: string, sessions: readonly Invented[], events: string[] = []): AgentReader {
+  /** A reader of invented sessions for an agent that has none. Each session has one prompt, or the `rows`. */
+  function invented(
+    name: string, sessions: readonly Invented[], events: string[] = [],
+    { version = '1', rows }: { readonly version?: string; readonly rows?: readonly FormRow[] } = {},
+  ): AgentReader {
     const agent = unwrap(parseAgentKey(name));
     const of = (id: string): Invented => sessions.find(session => session.id === id) as Invented;
     return {
       agent,
+      version,
       list: () => ok({
         sessions: sessions.map(({ id }) => {
           const path = join(outside, `${name}-${id}`);
@@ -325,7 +367,7 @@ describe('the scan', () => {
             agent, way: 'reader', nativeId: id, folder, startedAt: { at: start, exact: true }, productVersion: null,
             gitBranch: null, copyOf: null, parent,
           },
-          reader: '1', files: { main: [said(`Invented request of ${name} ${id}.`)] },
+          reader: version, files: { main: of(id).rows ?? rows ?? [said(`Invented request of ${name} ${id}.`)] },
         }, { onNext: () => events.push(`read ${id}`) }));
       },
       tooLarge: () => undefined,
@@ -1347,6 +1389,18 @@ describe('the scan', () => {
       expect([calls.source.length, stored(1), counts(last)?.held]).toEqual([2, [true], 0]);
     });
 
+    it('keeps a held session held when the version of its reader changes', async () => {
+      await forgotten(...LONG);
+      mine(1, { prompts: LONG });
+      init();
+      const { calls, readers } = spied();
+
+      await run({ readers });
+      const report = await run({ readers: readers.map(reader => ({ ...reader, version: 'newer' })) });
+
+      expect([calls.source.length, stored(1), counts(report)?.held]).toEqual([1, [false], 1]);
+    });
+
     it.each([
       ['two short messages', ['Do it.', 'Go on.'], ['Do it.', 'Go on.']],
     ])('does not hold back a copy with %s', async (_name, original, copy) => {
@@ -1463,6 +1517,251 @@ describe('the scan', () => {
       await run({ readers, maxKeys: 2 });
 
       expect(calls.source.length).toBe(2);
+    });
+  });
+
+  /** A row of a type that no reader of these tests knows. */
+  const notKnown: FormRow = {
+    nativeId: null, part: 0, time: null, sub: null, replaces: null,
+    type: 'unknown', name: 'invented_row', position: 1, bytes: 12,
+  };
+  const zero: AgentSessionCounts = {
+    stored: 0, waiting: 0, folderGone: 0, noAnswer: 0, held: 0, overLimit: 0, tooLarge: 0, unknownRows: 0,
+  };
+  const kept = (): Readonly<Record<string, AgentSessionCounts>> => unwrap(agentSessionCounts(p));
+  const putDecision = (text: string): void => writeFileSync(storePath(p, AGENTS_PATH), text, { mode: 0o600 });
+
+  describe('the counts that the scan keeps', () => {
+    const LARGE = 'rollout-invented-large.jsonl.zst';
+    const both = activeIn('codex', 'opencode');
+
+    /** Seven sessions of Codex, one of each sort, and one session of another agent. */
+    const sorts = async (): Promise<readonly AgentReader[]> => {
+      const original = await agentSession(p, {
+        agent: 'pi', nativeId: 'original', rows: LONG.map(message => said(message)),
+      });
+      unwrap(forgetSessions(p, [original.sessionId]));
+      const slow = join(outside, 'slow');
+      mkdirSync(slow);
+      const codexSessions = invented('codex', [
+        { id: thread(1), start: AFTER, rows: [said('Invented stored request.'), notKnown, notKnown] },
+        { id: thread(2), start: BEFORE },
+        { id: thread(3), start: AFTER, folder: join(outside, 'gone') },
+        { id: thread(4), start: AFTER, folder: slow },
+        { id: thread(5), start: AFTER, rows: LONG.map(message => said(message)) },
+        { id: thread(6), start: AFTER, rows: ['One.', 'Two.', 'Three.'].map(message => said(message)) },
+        { id: thread(7), start: AFTER },
+      ]);
+      const large: AgentReader = {
+        ...codexSessions,
+        head: (session, key) => session.id === thread(7) ? err('INPUT_TOO_LARGE') : codexSessions.head(session, key),
+        tooLarge: session => session.id === thread(7) ? LARGE : undefined,
+      };
+      return [large, invented('opencode', [{ id: 'o1', start: AFTER }])];
+    };
+    const scanSorts = async (readers: readonly AgentReader[]): Promise<ScanReport> =>
+      run({ table: both, readers, maxKeys: 2, roots: new Map([[join(outside, 'slow'), err('GIT_FAILED')]]) });
+
+    it('keeps each count of each agent, and no file name', async () => {
+      firstWorker(both);
+      const readers = await sorts();
+
+      await scanSorts(readers);
+
+      expect(kept()).toEqual({
+        codex: {
+          stored: 1, waiting: 1, folderGone: 1, noAnswer: 1, held: 1, overLimit: 1, tooLarge: 1, unknownRows: 2,
+        },
+        opencode: { ...zero, stored: 1 },
+      });
+      expect(JSON.stringify(cache().counts)).not.toContain('rollout');
+    });
+
+    it('keeps the unknown rows of a session in its entry, only when there are some', async () => {
+      init();
+      const reader = invented('codex', [
+        { id: thread(1), start: AFTER, rows: [said('Invented request.'), notKnown] },
+        { id: thread(2), start: AFTER },
+      ]);
+
+      await run({ readers: [reader] });
+
+      expect(entries().map(entry => (entry.kind === 'ours' ? entry.unknownRows ?? 'none' : entry.kind)).toSorted())
+        .toEqual([1, 'none']);
+    });
+
+    it('keeps the unknown rows of a session after a read that failed', async () => {
+      init();
+      const session = [{ id: thread(1), start: AFTER, rows: [said('Invented request.'), notKnown] }];
+      await run({ readers: [invented('codex', session)] });
+      expect(kept()['codex']?.unknownRows).toBe(1);
+      const reader = invented('codex', session, [], { version: '2' });
+
+      await run({ readers: [{ ...reader, source: () => err('IO_ERROR') }] });
+
+      expect(entries().map(entry => entry.kind === 'ours' && entry.state)).toEqual(['next-wake']);
+      expect(kept()['codex']?.unknownRows).toBe(1);
+    });
+
+    it('does not count a session whose file is gone', async () => {
+      const path = mine(1);
+      mine(2);
+      init();
+      await run();
+      expect(kept()['codex']).toEqual({ ...zero, stored: 2 });
+      rmSync(path);
+
+      await run();
+
+      expect([entries().length, kept()['codex']]).toEqual([2, { ...zero, stored: 1 }]);
+    });
+
+    it('leaves the counts as they are in the write in the middle of a scan', async () => {
+      mine(1);
+      init();
+      await run();
+      mine(2);
+      const seen: unknown[] = [];
+
+      const looking: AgentReader = {
+        ...codex,
+        source: (session, key) => {
+          seen.push(cache().counts?.['codex']?.stored, cache().unread);
+          return codex.source(session, key);
+        },
+      };
+
+      await run({ readers: [looking] });
+
+      expect([seen, cache().counts?.['codex']?.stored]).toEqual([[1, 1], 2]);
+    });
+
+    it('stores the older session after init, and drops it from the count of waiting sessions at once', async () => {
+      mine(1, { at: AFTER });
+      mine(2, { at: BEFORE });
+      firstWorker();
+
+      await run();
+      expect([stored(1, 2), kept()['codex']]).toEqual([[true, false], { ...zero, stored: 1, waiting: 1 }]);
+      init();
+      expect(kept()['codex']).toEqual({ ...zero, stored: 1 });
+      await run();
+
+      expect([stored(1, 2), kept()['codex']]).toEqual([[true, true], { ...zero, stored: 2 }]);
+    });
+
+    it('counts a session over the limit of keys one time, and adds no row to it', async () => {
+      const path = mine(1, { prompts: ['Invented one.'] });
+      init();
+      await run({ maxKeys: 2 });
+      const events = unwrap(header(1)).event_count;
+      say(path, 'Invented two.');
+      say(path, 'Invented three.');
+
+      await run({ maxKeys: 2 });
+      say(path, 'Invented four.');
+      await run({ maxKeys: 2 });
+      await run({ maxKeys: 2 });
+
+      expect(kept()['codex']).toEqual({ ...zero, overLimit: 1 });
+      expect([events, unwrap(header(1)).event_count]).toEqual([1, 1]);
+    });
+  });
+
+  describe('the read of the kept counts', () => {
+    const stored1 = async (): Promise<void> => {
+      mine(1);
+      init();
+      await run();
+      expect(kept()['codex']).toEqual({ ...zero, stored: 1 });
+    };
+    const openedStore = (): readonly string[] =>
+      opened.filter(path => path.endsWith('agents.json') || path.endsWith('agents-cache.json'));
+
+    it('is empty in a managed project, and opens neither the decision file nor the cache', async () => {
+      await stored1();
+      unwrap(writeProjectMode(p, true));
+      opened.length = 0;
+
+      expect(kept()).toEqual({});
+      expect(openedStore()).toEqual([]);
+    });
+
+    it('is empty with no decision file and with a damaged one, and opens no cache', async () => {
+      await stored1();
+      putDecision('{');
+      opened.length = 0;
+      expect(kept()).toEqual({});
+      rmSync(storePath(p, AGENTS_PATH));
+      expect(kept()).toEqual({});
+
+      expect(openedStore().filter(path => path.endsWith('agents-cache.json'))).toEqual([]);
+    });
+
+    it('is empty with no cache', () => {
+      init();
+
+      expect(kept()).toEqual({});
+    });
+
+    it('gives the error of a cache that is refused', async () => {
+      await stored1();
+      rmSync(storePath(p, AGENTS_CACHE_PATH));
+      symlinkSync(join(outside, 'target'), storePath(p, AGENTS_CACHE_PATH));
+
+      expect(agentSessionCounts(p)).toEqual({ ok: false, error: expect.objectContaining({ code: 'UNTRUSTED_FILE' }) });
+    });
+
+    it('leaves out an agent that is turned off and one that the decision file does not name', async () => {
+      await stored1();
+      const file = JSON.parse(readFileSync(storePath(p, AGENTS_PATH), 'utf8')) as { agents: object; off: string[] };
+
+      putDecision(JSON.stringify({ ...file, off: ['codex'] }));
+      expect(kept()).toEqual({});
+      putDecision(JSON.stringify({ ...file, agents: {} }));
+      expect(kept()).toEqual({});
+    });
+
+    it('does not count waiting sessions of an entry that changed since the scan', async () => {
+      mine(1, { at: BEFORE });
+      firstWorker();
+      await run();
+      expect(kept()['codex']).toEqual({ ...zero, waiting: 1 });
+      const file = JSON.parse(readFileSync(storePath(p, AGENTS_PATH), 'utf8')) as { agents: { codex: object } };
+
+      putDecision(JSON.stringify({ ...file, agents: { codex: { ...file.agents.codex, since: BEFORE } } }));
+
+      expect(kept()['codex']).toEqual(zero);
+    });
+  });
+
+  describe('a newer reader', () => {
+    const session = [{ id: thread(1), start: AFTER }];
+    const older = (events: string[]): readonly AgentReader[] =>
+      [invented('codex', session, events, { rows: [said('Invented first request.'), notKnown] })];
+    const newer = (events: string[]): readonly AgentReader[] => [invented('codex', session, events, {
+      version: '2', rows: [said('Invented first request.'), said('Invented second request.')],
+    })];
+    const unknownRows = (): number => {
+      const record = unwrap(readSideFile(p, unwrap(pathsForHeader(unwrap(header(1))))));
+      return record.state === 'known' ? record.side.unknown.reduce((sum, rows) => sum + rows.count, 0) : -1;
+    };
+
+    it('reads a stored session again with no change of its files, and stores each row one time', async () => {
+      init();
+      const events: string[] = [];
+
+      await run({ readers: older(events) });
+      expect([unwrap(header(1)).event_count, unknownRows()]).toEqual([1, 1]);
+      const second = await run({ readers: newer(events) });
+      const third = await run({ readers: newer(events) });
+
+      expect([second.added, third.added, unwrap(header(1)).event_count, unknownRows()]).toEqual([1, 0, 2, 0]);
+      expect(events.filter(event => event.startsWith('make '))).toEqual([`make ${thread(1)}`, `make ${thread(1)}`]);
+    });
+
+    it('holds the version of each reader that is in the list', () => {
+      expect(AGENT_READERS.map(reader => [reader.agent, reader.version])).toEqual([['codex', CODEX_READER]]);
     });
   });
 

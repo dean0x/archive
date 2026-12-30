@@ -1,10 +1,11 @@
 import { ok } from '@internal/contract';
-import type { ArchiveEvent, HookEvent } from '@internal/contract';
+import type { ArchiveEvent, HookEvent, SessionId } from '@internal/contract';
 import { curationErr } from './errors.js';
 import type { CurationResult } from './errors.js';
 import { isEligibleUser } from './rules.js';
 import type { ItemCounts } from './rules.js';
 import { ITEM_TYPES } from './schema.js';
+import type { TrustClass } from './session-entries.js';
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -14,6 +15,8 @@ export const SPAWN_WINDOW_MS = 1_800_000;
 export const SLOT_DAY_MS = DAY_MS;
 export const MAX_SLOTS_PER_WINDOW = 1;
 export const MAX_SLOTS_PER_DAY = 10;
+/** The slots of the 24 hours that a pack of class 2 or 3 leaves free while a session of class 1 is there. */
+export const RESERVED_SLOTS_PER_DAY = 5;
 /** A Stop hook starts work when the published cursor moved by at least this many captures. */
 export const TRIGGER_GAP = 5;
 /** The curator makes no model call before this many eligible user events are counted. */
@@ -158,7 +161,7 @@ export type FailureKind = 'busy' | 'environment' | 'batch';
 
 export interface FailureOutcome {
   readonly state: FailureState;
-  /** True when the third failure of one batch in a row parks its range. */
+  /** True when the failure parks the range of the batch: the third one in a row, or the first one of a weak pack. */
   readonly park: boolean;
 }
 
@@ -191,10 +194,11 @@ function backoff(step: number, nowMs: number): number {
 /**
  * Record one failed run. The step counts failures in a row of one class: an environment failure and a
  * failure of another batch each start the count again. The batch key names the first event of the batch,
- * which stays the same while delivery stays put.
+ * which stays the same while delivery stays put. A batch failure of a weak pack parks at once and keeps the state:
+ * a back-off would stop class 1 too, and the stored count can be of a pack of class 1.
  */
 export function recordFailure(
-  state: FailureState, kind: FailureKind, batchKey: string | null, nowMs: number,
+  state: FailureState, kind: FailureKind, batchKey: string | null, nowMs: number, weak = false,
 ): CurationResult<FailureOutcome> {
   if (!count(nowMs, state.failureCount, state.backoffUntilMs)) return curationErr('CURATION_SCHEMA');
   switch (kind) {
@@ -207,6 +211,7 @@ export function recordFailure(
     case 'batch': {
       if (batchKey === null || batchKey.length === 0) return curationErr('CURATION_SCHEMA');
       if (batchKey.length > MAX_FAILURE_KEY) return curationErr('CURATION_LIMIT');
+      if (weak) return ok({ state, park: true });
       const step = (state.failureKey === batchKey ? state.failureCount : 0) + 1;
       if (step >= PARK_AFTER_FAILURES) return ok({ state: NO_FAILURE, park: true });
       return ok({ state: { failureCount: step, failureKey: batchKey, backoffUntilMs: backoff(step, nowMs) }, park: false });
@@ -328,6 +333,54 @@ export function countEligible(cursors: readonly Pick<SessionCursor, 'userEvents'
   if (cursors.length > MAX_HEADERS) return curationErr('CURATION_LIMIT');
   if (!count(...cursors.map(cursor => cursor.userEvents))) return curationErr('CURATION_SCHEMA');
   return ok(cursors.reduce((sum, cursor) => sum + cursor.userEvents, 0));
+}
+
+// ---- trust classes ----
+
+/** The waiting sessions of class 3 that stay. Older ones are passed, so they never pile up. */
+export const MAX_WEAK_WAITING = 20;
+const TRUST_CLASSES: readonly TrustClass[] = Object.freeze([1, 2, 3]);
+
+/** A pack of class 2 or 3 is weak: it gives way to class 1. A pack that sends no event has no class. */
+export const isWeak = (trust: TrustClass | null): boolean => trust !== null && trust > 1;
+
+export interface WaitingSession {
+  readonly sessionId: SessionId;
+  readonly captureSeq: number;
+  readonly trust: TrustClass;
+  /** No later run sends it: the first run leaves it out, or it holds no prompt that counts. */
+  readonly never: boolean;
+}
+
+/**
+ * The waiting sessions that move to their end without a read: the ones that no run sends, the weak ones up to
+ * `olderHalfEnd`, the end of the older half of a full list, and all but the newest of class 3. A weak session that
+ * waits for ever holds the project cursor, and then a full list shows no new session.
+ */
+export function passedSessions(waiting: readonly WaitingSession[], olderHalfEnd: number): ReadonlySet<SessionId> {
+  const passed = new Set(waiting
+    .filter(session => session.never || (session.trust > 1 && session.captureSeq <= olderHalfEnd))
+    .map(session => session.sessionId));
+  const weak = waiting.filter(session => session.trust === 3 && !passed.has(session.sessionId))
+    .toSorted((a, b) => b.captureSeq - a.captureSeq);
+  for (const session of weak.slice(MAX_WEAK_WAITING)) passed.add(session.sessionId);
+  return passed;
+}
+
+/**
+ * The trust class of a run: the strongest one with enough counted messages of its own, with that count. `null`: no
+ * class has enough. One sum over all classes would start a model call for each single message of a strong class.
+ */
+export function classOfRun(
+  sessions: readonly { readonly trust: TrustClass; readonly count: number }[],
+): CurationResult<{ readonly trust: TrustClass; readonly count: number } | null> {
+  for (const trust of TRUST_CLASSES) {
+    const counted = countEligible(sessions.filter(session => session.trust === trust)
+      .map(session => ({ userEvents: session.count })));
+    if (!counted.ok) return counted;
+    if (counted.value >= MIN_USER_EVENTS) return ok({ trust, count: counted.value });
+  }
+  return ok(null);
 }
 
 export interface HeaderProgress {

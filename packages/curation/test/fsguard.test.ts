@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import fs, {
-  closeSync, constants, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync,
+  closeSync, constants, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync,
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
@@ -9,7 +9,7 @@ import { err, ok } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeStore, createStore, openStore } from '../src/shell/db.js';
 import type { StoreOptions } from '../src/shell/db.js';
-import { openFileIdentities } from '../src/shell/fsguard.js';
+import { createWorkFile, openFileIdentities } from '../src/shell/fsguard.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 
 useHomeTrap();
@@ -200,5 +200,27 @@ describe.runIf(process.platform === 'darwin')('the descriptor scan on macOS', ()
       syncBuiltinESMExports();
     }
     expect(directoryRead).toBe(false);
+  });
+});
+
+describe('a file in a working folder', () => {
+  const folder = (): string => realpathSync(mkdtempSync(join(homedir(), 'work-')));
+
+  it('is new, private and inside the folder, and an existing one is not adopted', () => {
+    const work = folder();
+
+    expect(createWorkFile(work, 'form.json', Buffer.from('{}')).ok).toBe(true);
+
+    expect(readFileSync(join(work, 'form.json'), 'utf8')).toBe('{}');
+    expect(statSync(join(work, 'form.json')).mode & 0o777).toBe(0o600);
+    expect(createWorkFile(work, 'form.json', Buffer.from('[]'))).toEqual(err('CONCURRENT_CHANGE'));
+    expect(readFileSync(join(work, 'form.json'), 'utf8')).toBe('{}');
+  });
+
+  it.each(['..', '.', '', '../form.json', 'sub/form.json'])('refuses the name %j and writes nothing', name => {
+    const work = folder();
+
+    expect(createWorkFile(work, name, Buffer.from('{}'))).toEqual(err('UNTRUSTED_FILE'));
+    expect(readdirSync(work)).toEqual([]);
   });
 });

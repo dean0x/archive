@@ -40,18 +40,25 @@ export function createArchiveStub(script: ArchiveScript = {}): ArchiveStub {
   }
 
   const appendFeedback = scripted('appendFeedback', script.appendFeedback);
+  const copyGroups = scripted('copyGroups', script.copyGroups);
   return {
     port: {
+      agentSessionCounts: scripted('agentSessionCounts', script.agentSessionCounts),
       checkActiveProject: scripted('checkActiveProject', script.checkActiveProject),
       checkClaudeDir: scripted('checkClaudeDir', script.checkClaudeDir),
       guardPath: scripted('guardPath', script.guardPath),
       currentCursor: scripted('currentCursor', script.currentCursor),
       listSessions: scripted('listSessions', script.listSessions),
       listRecentSessions: scripted('listRecentSessions', script.listRecentSessions),
+      projectFolders: scripted('projectFolders', script.projectFolders),
       readEvents: scripted('readEvents', script.readEvents),
+      sessionOrigins: scripted('sessionOrigins', script.sessionOrigins),
+      copyGroups: async (p, ids) => copyGroups(p, ids),
       listDeletions: scripted('listDeletions', script.listDeletions),
       resolveCitation: scripted('resolveCitation', script.resolveCitation),
       appendFeedback: async (p, e) => appendFeedback(p, e),
+      countSkippedStart: scripted('countSkippedStart', script.countSkippedStart),
+      removeSkippedStarts: scripted('removeSkippedStarts', script.removeSkippedStarts),
       scanSecrets: scripted('scanSecrets', script.scanSecrets),
       writeAnchorSibling: scripted('writeAnchorSibling', script.writeAnchorSibling),
       readAnchorSibling: scripted('readAnchorSibling', script.readAnchorSibling),

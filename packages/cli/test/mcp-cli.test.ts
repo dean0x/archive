@@ -320,6 +320,21 @@ it('starts no note job worker and changes no settings file for one hundred searc
   expect(readdirSync(served.home)).toEqual([NAMES.machineDir]);
 });
 
+it('gives one note job for a project whose only record is the second one', async () => {
+  const served = listed();
+  withNotes(served, 'codex');
+  vi.spyOn(performance, 'now').mockReturnValue(1_000);
+  const made = workers();
+  const context = { ...made.context, env: { HOME: served.home }, cwd: () => served.root };
+  const jobs = (): number => made.started.filter(start => start === 'curation').length;
+
+  await agentCommand(context, [hello, search2]);
+  expect(jobs()).toBe(1);
+  // A second start inside the window of the first one, and each tool call, start no job.
+  await agentCommand(context, [hello, search2]);
+  expect(jobs()).toBe(1);
+});
+
 it.each(['SIGTERM', 'SIGINT', 'SIGHUP'] as const)('ends as at the end of the input when the agent stops it with %s', async signal => {
   const served = listed();
   const made = workers();

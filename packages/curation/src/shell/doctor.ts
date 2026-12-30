@@ -4,8 +4,11 @@ import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
 import type { DailyUsage } from '../core/daily-budget.js';
 import { toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { INSTALL_RECORD_NAME, MIN_CLAUDE_VERSION, answerFormOf, parseVersion, versionAtLeast } from '../core/install.js';
+import { INSTALL_RECORD_NAME, versionAtLeast } from '../core/install.js';
 import type { AnswerForm } from '../core/install.js';
+import type { CuratorStatus } from '../core/report.js';
+import { runnerOf } from '../core/runners.js';
+import type { Runner } from '../core/runners.js';
 import { readCuratorCalls } from './errlog.js';
 import type { CallSummary } from './errlog.js';
 import type { ConflictReason } from '../core/promote.js';
@@ -15,7 +18,7 @@ import type { ReadTx, Store, StoreDeadline } from './db.js';
 import { MANUAL_DISABLE, checkDevflow } from './devflow-switch.js';
 import type { Refusal, SwitchEnv } from './devflow-switch.js';
 import { GIT_TIMEOUT_MS } from './git.js';
-import { validateExecutable } from './install.js';
+import { validateRunner } from './install.js';
 import type { EnvMap } from './install.js';
 import { readLegacyLedger } from './legacy-ledger.js';
 import type { ArchivePort } from './ports.js';
@@ -23,25 +26,30 @@ import { diagnosePromotions } from './promote.js';
 import { withStore } from './purge.js';
 import { strayEntries } from './purge-files.js';
 import { damaged, int } from './rows.js';
+import { curatorStatus, readRunnerState } from './runner-choice.js';
+import { createVersionRunner } from './spawn.js';
 import type { VersionRunner } from './spawn.js';
-import { readIdentity } from './store.js';
+import { readIdentity, readRunnerWait } from './store.js';
 
 /** The result of one check: `ok`, or the contract code of the failure. */
 export type Check = 'ok' | ErrorCode;
 
 export interface DoctorDeps extends SwitchEnv {
-  readonly archive: Pick<ArchivePort, 'guardPath' | 'checkClaudeDir' | 'scanSecrets' | 'readAnchorSibling'>;
+  readonly archive: Pick<ArchivePort, 'guardPath' | 'checkClaudeDir' | 'projectFolders' | 'scanSecrets' | 'readAnchorSibling'>;
   /** The environment of the call: the checkout folder and the recursion guard are read from it. */
   readonly env: () => EnvMap;
   readonly cwd?: () => string;
+  /** The version probe of Claude Code. Another runner is probed with its row. */
   readonly version: VersionRunner;
+  /** The programs that can write lessons. The default is the table of the supported ones. */
+  readonly runners?: readonly Runner[] | undefined;
 }
 
 export type SwitchState = 'no-devflow' | 'decided' | 'ready' | 'refused' | 'unavailable';
 
 /**
- * What doctor reports. Every field is a number, a flag, a fixed word, a contract error code or a version number, and
- * `lastAnswer` is made of fixed plain words only. `answerForm` says how this `claude` version gives its answer:
+ * What doctor reports. Every field is a number, a flag, a fixed word, a contract error code or a version number,
+ * `runner` also names its program, and `lastAnswer` is made of fixed plain words only. `answerForm` says how this `claude` version gives its answer:
  * `structured` in a fixed JSON form, `text` as model text, or null when the version is not known. The report holds no
  * path of the machine, no item text, no answer text and no error message, so the cli can print it as JSON.
  * `dailyUsageFault` is fixed words that name the file in the store that gives no usage.
@@ -64,6 +72,8 @@ export interface DoctorReport extends CallSummary {
   readonly strayRecursionGuard: boolean;
   readonly executable: { readonly check: Check; readonly version: string | null; readonly versionCheck: Check | 'skipped' };
   readonly answerForm: AnswerForm | null;
+  /** The state of the runner, as `status` shows it. */
+  readonly runner: CuratorStatus;
   readonly devflowSwitch: {
     readonly state: SwitchState;
     readonly refusal: Refusal | null;
@@ -93,6 +103,8 @@ interface StoreFacts {
   readonly purgeDebt: boolean;
   readonly parkedBatches: number;
   readonly undoRows: number;
+  /** The kept reason of the last try of the runner. */
+  readonly runnerWait: string | null;
   readonly promotions: DoctorReport['promotions'];
   readonly dailyUsage: DailyUsage | null;
   readonly dailyUsageFault: string | null;
@@ -115,7 +127,7 @@ function readFacts(store: Store, p: ProjectRef, deps: DoctorDeps, deadline: Stor
     const { enabled, generation, revision, purgeDebt } = identity.value;
     const usage = readDailyUsage(store, tx, deps.now());
     return ok({ identity: { enabled, generation, revision }, forgetRows, purgeDebt, parkedBatches, undoRows,
-      dailyUsage: usage.ok ? usage.value : null, dailyUsageFault: usage.ok ? null : dailyUsageFault(store) });
+      runnerWait: readRunnerWait(tx), dailyUsage: usage.ok ? usage.value : null, dailyUsageFault: usage.ok ? null : dailyUsageFault(store) });
   });
   if (!counted.ok) return counted;
   // A promotion check that fails does not hide the rest of the report.
@@ -141,25 +153,49 @@ function switchOf(p: ProjectRef, startDir: string, deps: DoctorDeps, undoRows: n
   }
 }
 
-function executableOf(p: ProjectRef, deps: DoctorDeps): DoctorReport['executable'] {
-  const trusted = validateExecutable(p, deps);
-  if (!trusted.ok) return { check: trusted.error.code, version: null, versionCheck: 'skipped' };
-  const probed = deps.version(p);
-  if (!probed.ok) return { check: 'ok', version: null, versionCheck: probed.error.code };
-  const version = parseVersion(probed.value);
-  return version === undefined
+/** The program of the fixed runner: its check, and its row when this version has one. */
+interface RunnerProgram {
+  readonly executable: DoctorReport['executable'];
+  readonly row: Runner | undefined;
+}
+
+const unchecked = (check: Check): RunnerProgram =>
+  ({ executable: { check, version: null, versionCheck: 'skipped' }, row: undefined });
+
+/** The record and the version of the fixed runner. It asks no sign-in, and a runner with no row starts nothing. */
+function executableOf(p: ProjectRef, deps: DoctorDeps): RunnerProgram {
+  const state = readRunnerState(p, deps.archive);
+  if (!state.ok) return unchecked(state.error.code);
+  if (state.value.kind !== 'fixed') return unchecked('NOT_FOUND');
+  const { agent } = state.value;
+  const trusted = validateRunner(p, agent, deps);
+  if (!trusted.ok) return unchecked(trusted.error.code);
+  const row = runnerOf(agent, deps.runners);
+  if (row === undefined) return unchecked('ok');
+  const probe = agent === 'claude-code'
+    ? deps.version
+    : createVersionRunner({ archive: deps.archive, env: deps.env, runner: row, trusted: () => trusted });
+  const probed = probe(p);
+  if (!probed.ok) return { executable: { check: 'ok', version: null, versionCheck: probed.error.code }, row };
+  const version = row.versionOf(probed.value);
+  const executable: DoctorReport['executable'] = version === undefined
     ? { check: 'ok', version: null, versionCheck: 'BAD_INPUT' }
     : { check: 'ok', version, versionCheck: 'ok' };
+  return { executable, row };
 }
 
 function setupOf(
-  store: ShellResult<StoreFacts>, executable: DoctorReport['executable'], ledgerReadable: () => boolean,
+  store: ShellResult<StoreFacts>, { executable, row }: RunnerProgram, runner: CuratorStatus, ledgerReadable: () => boolean,
 ): DoctorReport['setup'] {
   if (!store.ok) return store.error.code === 'NOT_FOUND' ? 'CURATION_STORE_MISSING' : checkOf(store);
+  const ledger = (): DoctorReport['setup'] => (ledgerReadable() ? 'ok' : 'CURATION_LEDGER_UNREADABLE');
+  // A stand-alone project whose choice is open has no program to check yet: the worker chooses one later.
+  if (runner.state === 'open' && runner.managed !== true) return ledger();
   if (executable.check !== 'ok') return executable.check;
   if (executable.versionCheck !== 'ok' && executable.versionCheck !== 'skipped') return executable.versionCheck;
-  if (executable.version === null || !versionAtLeast(executable.version, MIN_CLAUDE_VERSION)) return 'CURATION_VERSION';
-  return ledgerReadable() ? 'ok' : 'CURATION_LEDGER_UNREADABLE';
+  const { version } = executable;
+  if (row === undefined || version === null || !versionAtLeast(version, row.minVersion)) return 'CURATION_VERSION';
+  return ledger();
 }
 
 /**
@@ -180,14 +216,17 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
   const opened = withStore(p, deps, (store, deadline) => readFacts(store, p, deps, deadline), 'read');
   const facts = opened.ok ? opened.value : undefined;
   const stray = strayEntries(p, deps.archive);
-  const executable = executableOf(p, deps);
+  const program = executableOf(p, deps);
+  const { executable, row } = program;
   const noAnchor = !anchor.ok && anchor.error.code === 'NO_ANCHOR';
   const calls = readCuratorCalls(p, deps.archive);
   const env = deps.env();
   const startDir = env[NAMES.claudeProjectDirEnv] ?? deps.cwd?.() ?? p.root;
   const ledgerReadable = () => readLegacyLedger(p, startDir, { git: deps.git, timeoutMs: GIT_TIMEOUT_MS }).ok;
+  const runner = curatorStatus(p, deps.archive, facts?.runnerWait ?? null, deps.runners);
   return ok(Object.freeze({
-    setup: noAnchor ? 'ok' : setupOf(opened, executable, ledgerReadable),
+    setup: noAnchor ? 'ok' : setupOf(opened, program, runner, ledgerReadable),
+    runner,
     callLogCheck: checkOf(calls),
     dailyUsage: facts?.dailyUsage ?? null,
     dailyUsageFault: facts?.dailyUsageFault ?? null,
@@ -207,7 +246,7 @@ export function doctor(p: ProjectRef, deps: DoctorDeps): Result<DoctorReport> {
     strayFiles: stray.ok ? stray.value : 0,
     strayRecursionGuard: env[NAMES.internalEnv] !== undefined,
     executable,
-    answerForm: executable.version === null ? null : answerFormOf(executable.version),
+    answerForm: row === undefined || executable.version === null ? null : row.formOf(executable.version),
     devflowSwitch: switchOf(p, startDir, deps, facts?.undoRows ?? 0),
     promotions: facts?.promotions ?? { check: 'ok', unfinished: 0, conflicts: NO_CONFLICTS },
   } satisfies DoctorReport));

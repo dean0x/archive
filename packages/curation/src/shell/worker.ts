@@ -1,27 +1,30 @@
 import { randomBytes } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { readConsent, recheckProject, standaloneWorkerProject } from '@internal/archive';
-import { NAMES, err, ok } from '@internal/contract';
-import type { ProjectRef, SessionId } from '@internal/contract';
+import { NAMES, err, isOtherAgent, ok } from '@internal/contract';
+import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
 import type { ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
-import { estimateCallTokens } from '../core/daily-budget.js';
+import type { SourceGroup } from '../core/rules.js';
+import { estimateCallTokens, weakPackFits } from '../core/daily-budget.js';
 import { curationErr, refusalsIn } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { Refusals } from '../core/refusal.js';
+import type { Runner } from '../core/runners.js';
 import type { CuratorDelta } from '../core/schema.js';
 import {
-  MAX_REVIEW_RESOLVES, MIN_USER_EVENTS, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, maintenanceDue, modelGate,
-  recordFailure, reviewDue,
+  MAX_REVIEW_RESOLVES, MIN_USER_EVENTS, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, isWeak, maintenanceDue,
+  modelGate, recordFailure, reviewDue,
 } from '../core/schedule.js';
 import type { FailureKind, FailureState, SessionCursor } from '../core/schedule.js';
 import type { CallCode } from './call-history.js';
-import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, releaseClaim } from './claims.js';
+import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, readDayUse, releaseClaim } from './claims.js';
 import type { ClaimHandle } from './claims.js';
 import { closeStore, deadlineIn, openStore } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import { disableDevflow } from './devflow-switch.js';
 import { logCurationError, logCuratorCommit } from './errlog.js';
+import { askingFoldersOnce } from './executable.js';
 import { GIT_TIMEOUT_MS, git as realGit } from './git.js';
 import type { GitPort } from './git.js';
 import { refreshIndexFile } from './index-file.js';
@@ -32,16 +35,24 @@ import { archive as realArchive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
 import { DEFAULT_BUSY_MS, drainDeletions, failClosedChildren } from './purge.js';
 import type { PurgeDeps } from './purge.js';
+import { readRunnerState } from './runner-choice.js';
 import { realTimers, runCurator } from './spawn.js';
 import type { CuratorRequest, CuratorRun, Timers } from './spawn.js';
-import { commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, syncFeedbackConsent } from './store.js';
+import {
+  commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, readSourceLinks, syncFeedbackConsent,
+} from './store.js';
 import type {
-  BudgetPatch, CommitPlan, CursorMoves, ItemWrite, SessionMove, StoreSnapshot, StoredItem, WriteGuard,
+  BudgetPatch, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, ParkedBatch, SessionMove, StoreSnapshot, StoredItem,
+  WriteGuard,
 } from './store.js';
 import { planDeltas, planMaintenance } from './worker-commit.js';
+import { maintenanceSources, readMaintenanceGroups, readReplyFacts, storedEntry } from './worker-facts.js';
+import type { ReplyFacts } from './worker-facts.js';
 import { deliverFeedback } from './worker-feedback.js';
-import { DEFAULT_SCAN_LIMITS, DELIVERY_CURSOR, deliverArchive, scanArchive } from './worker-scan.js';
-import type { ScanLimits } from './worker-scan.js';
+import { boundRunner, chooseProgram, writeChoice } from './worker-runner.js';
+import type { BoundRunner } from './worker-runner.js';
+import { DEFAULT_SCAN_LIMITS, DELIVERY_CURSOR, deliverArchive, hasClassOne, scanArchive } from './worker-scan.js';
+import type { ScanLimits, ScanOutcome, TrackedSession } from './worker-scan.js';
 
 // The detached curation worker (plan step 14). One run: check the project, switch devflow off for the checkout, drain
 // the deletions, claim the store and reserve a model slot, then scan, pack, call the model child, commit its reply
@@ -57,8 +68,9 @@ export const MAX_PURGE_POLLS = Math.ceil(WATCHDOG_MS / PURGE_POLL_MS) + 1;
 
 /** The archive calls of a worker run. */
 export type WorkerArchive = Pick<ArchivePort,
-  | 'appendFeedback' | 'checkActiveProject' | 'checkClaudeDir' | 'guardPath' | 'listDeletions' | 'listRecentSessions'
-  | 'listSessions' | 'readAnchorSibling' | 'readEvents' | 'resolveCitation' | 'scanSecrets'>;
+  | 'appendFeedback' | 'checkActiveProject' | 'checkClaudeDir' | 'copyGroups' | 'guardPath' | 'listDeletions'
+  | 'listRecentSessions' | 'listSessions' | 'projectFolders' | 'readAnchorSibling' | 'readEvents' | 'removeAnchorSibling'
+  | 'removeSkippedStarts' | 'resolveCitation' | 'scanSecrets' | 'sessionOrigins' | 'writeAnchorSibling'>;
 
 export interface WorkerDeps {
   readonly archive: WorkerArchive;
@@ -74,8 +86,13 @@ export interface WorkerDeps {
   /** The time budget of one store step. */
   readonly busyMs?: number;
   readonly timers: Timers;
-  /** Starts the model child. The default is `runCurator` with the archive and the environment of the worker. */
-  readonly curator: (request: CuratorRequest) => CuratorRun;
+  /**
+   * Starts the model child of the fixed runner. The default is `runCurator` with the archive and the environment of
+   * the worker.
+   */
+  readonly curator: (request: CuratorRequest, runner: BoundRunner) => CuratorRun;
+  /** The programs that can write lessons. The default is the table of the supported ones. */
+  readonly runners?: readonly Runner[];
   readonly git: GitPort;
   readonly stages: StagePort;
   readonly newToken: () => string;
@@ -98,13 +115,15 @@ const randomItemSuffix = (): string => randomBytes(6).toString('hex');
 
 /** The deps of a production run, with the named parts replaced. */
 export function createWorkerDeps(overrides: Partial<WorkerDeps> = {}): WorkerDeps {
-  const archive = overrides.archive ?? realArchive;
+  // One run takes one of these, so each of its checks of a program shares one answer about the project folders.
+  const archive = askingFoldersOnce(overrides.archive ?? realArchive);
   const env = overrides.env ?? (() => process.env);
   return {
-    archive, env, now: Date.now, timers: realTimers, git: realGit, stages: noStages, newToken: randomToken,
+    env, now: Date.now, timers: realTimers, git: realGit, stages: noStages, newToken: randomToken,
     itemSuffix: randomItemSuffix, pid: process.pid, setUmask: mask => process.umask(mask),
-    curator: request => runCurator(request, { archive, env }),
+    curator: (request, runner) => runCurator(request, { archive, env, ...runner }),
     ...overrides,
+    archive,
   };
 }
 
@@ -134,6 +153,10 @@ const idle = (reason: string): WorkerOutcome => outcome('idle', reason);
 // ---- the end of a run: watchdog and stop request ----
 
 const ENDED = Symbol('ended');
+
+/** The outcome of a run that ended while it waited. */
+const endedOutcome = (reason: 'watchdog' | 'stop' | undefined): WorkerOutcome =>
+  (reason === 'watchdog' ? outcome('watchdog', 'watchdog') : outcome('stale', 'stopped'));
 
 interface Control {
   readonly reason: () => 'watchdog' | 'stop' | undefined;
@@ -292,9 +315,13 @@ function cursorsOf(job: Job): CursorMoves {
 
 /**
  * Record a failure of a claimed run. A busy or stale code records nothing. An environment failure backs off and
- * never parks. The third failure of one batch in a row parks the ranges of the batch and moves past them.
+ * never parks. The third failure of one batch in a row parks the ranges of the batch and moves past them. A batch
+ * failure of a weak pack parks at once. `ofRunner` says that the failure is of a try of the runner: an environment
+ * code is then kept as the reason why the lessons wait, and another code removes that reason.
  */
-function recordRunFailure(held: Held, snapshot: StoreSnapshot, code: string, job: Job | undefined): WorkerOutcome {
+function recordRunFailure(
+  held: Held, snapshot: StoreSnapshot, code: string, job: Job | undefined, ofRunner = false,
+): WorkerOutcome {
   const { run } = held;
   logCode(run, code);
   const kind: FailureKind | 'none' = failureKindOf(code);
@@ -302,7 +329,7 @@ function recordRunFailure(held: Held, snapshot: StoreSnapshot, code: string, job
   if (kind === 'busy') return outcome('failed', code);
   const nowMs = run.deps.now();
   const key = job?.batch.key ?? (job?.mode === 'review' ? 'review' : null);
-  const next = recordFailure(failureState(snapshot), kind, key, nowMs);
+  const next = recordFailure(failureState(snapshot), kind, key, nowMs, isWeak(job?.batch.class ?? null));
   if (!next.ok) return outcome('failed', code);
   const { state, park } = next.value;
   const budget: BudgetPatch = {
@@ -313,6 +340,7 @@ function recordRunFailure(held: Held, snapshot: StoreSnapshot, code: string, job
   const parking = park && job?.mode === 'extract' ? job : undefined;
   const plan: CommitPlan = {
     nowMs, guard: guardOf(held), budget,
+    ...(ofRunner ? { runnerWait: kind === 'environment' ? code : null } : {}),
     ...(parking === undefined ? {} : {
       cursors: cursorsOf(parking),
       parked: parking.batch.ranges.slice(0, MAX_PARKED).map(({ sessionId, fromSeq, toSeq }) => ({ sessionId, fromSeq, toSeq, code })),
@@ -345,19 +373,69 @@ function purgePending(run: Run): boolean {
   return snapshot.value.pendingPurge;
 }
 
-/** A review that made no call stays due. Its maintenance time is stored already, so it would wait a week more. */
-function keepReviewDue(held: Held): void {
+/**
+ * A review that made no call stays due. Its maintenance time is stored already, so it would wait a week more. With
+ * `storeRevision`, the store must still be at it.
+ */
+function keepReviewDue(held: Held, storeRevision?: number): ShellResult<CommitReceipt> {
   const { run } = held;
-  const kept = commitPlan(run.store, { nowMs: run.deps.now(), guard: guardOf(held), budget: { reviewDue: true } }, run.deadline());
-  if (!kept.ok) logCode(run, kept.error.code);
+  const guard = guardOf(held, storeRevision === undefined ? {} : { storeRevision });
+  return commitPlan(run.store, { nowMs: run.deps.now(), guard, budget: { reviewDue: true } }, run.deadline());
+}
+
+/** A pack whose call did not start records no failure and moves no position. A review stays due. */
+function notStarted(held: Held, job: Job, reason: string): WorkerOutcome {
+  if (job.mode === 'review') {
+    const kept = keepReviewDue(held);
+    if (!kept.ok) logCode(held.run, kept.error.code);
+  }
+  return idle(reason);
+}
+
+/**
+ * Why a weak pack does not start: `reserve` when the pack would take the part of the day that class 1 keeps and a
+ * session of class 1 is there, or a usage that can not be read. Absent: the pack starts. The archive is read for
+ * class 1 only when the pack does not fit.
+ */
+function weakPackStop(
+  held: Held, { batch }: Job, tracked: readonly TrackedSession[],
+): ShellResult<'reserve' | 'daily-usage-unavailable' | undefined> {
+  const { run } = held;
+  if (!isWeak(batch.class)) return ok(undefined);
+  const use = readDayUse(run.store, held.handle, run.deps.now(), run.deadline());
+  if (!use.ok) return use.error.code === 'CURATION_DAILY_UNAVAILABLE' ? ok('daily-usage-unavailable') : use;
+  if (weakPackFits({ ...use.value, packChars: batch.stdin.length })) return ok(undefined);
+  const classOne = hasClassOne(run.p, run.deps.archive, tracked);
+  if (!classOne.ok) return classOne;
+  return ok(classOne.value ? 'reserve' : undefined);
+}
+
+/**
+ * May each session of another agent whose text is in the pack still give notes? A person can take the agent back, or
+ * delete a session, while the run goes on. A pack of Claude Code alone takes no read.
+ */
+function sourcesStand(run: Run, { citations }: PackedBatch): ShellResult<boolean> {
+  const others = [...new Set(citations.map(sent => sent.sessionId))].filter(isOtherAgent);
+  if (others.length === 0) return ok(true);
+  const origins = run.deps.archive.sessionOrigins(run.p, others);
+  return origins.ok ? ok(others.every(id => origins.value.get(id)?.notes === 'yes')) : origins;
 }
 
 async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
   const { run } = held;
   const { deps, control, store } = run;
+  const bound = boundRunner(run.p, deps.archive, deps.runners);
+  if (!bound.ok) return recordRunFailure(held, snapshot, bound.error.code, job, true);
+  if (bound.value === undefined) return notStarted(held, job, 'no-runner');
+  let withdrawn = false;
   const child = deps.curator({
     p: run.p, batch: job.batch,
     checkLaunch: form => {
+      // Before the slot, so that a call that must not start costs none.
+      const stand = sourcesStand(run, job.batch);
+      if (!stand.ok) return stand;
+      withdrawn = !stand.value;
+      if (withdrawn) return curationErr('CURATION_STALE');
       const nowMs = deps.now();
       const marked = markSlotUsed(store, { ...held.handle, isCurrent: run.isCurrent }, run.deadline(), {
         nowMs, estimate: estimateCallTokens(job.batch.stdin.length, form), storeRevision: job.revision,
@@ -370,7 +448,11 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
       return run.isCurrent() ? ok(new Date(nowMs).toISOString()) : err('NOT_ACTIVE');
     },
     canRecord: run.isCurrent,
-  });
+    refund: () => {
+      const freed = freeSlot(store, held.handle, run.deadline(), 'used');
+      if (!freed.ok) logCode(run, freed.error.code);
+    },
+  }, bound.value);
   control.track(child);
   const unwatch = control.watch(() => purgePending(run));
   const reply = await control.until(child.result);
@@ -386,32 +468,55 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
       logCode(run, confirmed.error.code);
       return outcome('watchdog', 'child-not-stopped');
     }
-    return ended === 'watchdog' ? outcome('watchdog', 'watchdog') : outcome('stale', 'stopped');
+    return endedOutcome(ended);
   }
   if (!reply.ok) {
+    if (withdrawn) return notStarted(held, job, 'sources-changed');
     const { code } = reply.error;
     if (code !== 'CURATION_DAILY_LIMIT' && code !== 'CURATION_DAILY_UNAVAILABLE') {
-      return recordRunFailure(held, snapshot, code, job);
+      return recordRunFailure(held, snapshot, code, job, true);
     }
-    if (job.mode === 'review') keepReviewDue(held);
-    return idle(code === 'CURATION_DAILY_LIMIT' ? 'daily-limit' : 'daily-usage-unavailable');
+    return notStarted(held, job, code === 'CURATION_DAILY_LIMIT' ? 'daily-limit' : 'daily-usage-unavailable');
   }
-  return commitReply(held, snapshot, job, reply.value);
+  return commitReply(held, snapshot, job, reply.value, true);
 }
 
-function commitReply(held: Held, snapshot: StoreSnapshot, job: Job, deltas: readonly CuratorDelta[]): WorkerOutcome {
+/** The facts that the rules need for a reply. A reply with only signals of use needs none, so it takes no read. */
+async function factsForReply(run: Run, job: Job, deltas: readonly CuratorDelta[]): Promise<ShellResult<ReplyFacts>> {
+  const judged = deltas.filter(delta => delta.kind !== 'applied');
+  if (judged.length === 0) return ok({ sessions: new Map(), links: new Map() });
+  const named = [...new Set(judged.flatMap(delta => (delta.kind === 'add' ? [] : [delta.itemId])))];
+  const stored = readSourceLinks(run.store, named, run.deadline());
+  if (!stored.ok) return stored;
+  // A signal of use adds its sources too, so a later change of the reply must find their sessions.
+  const cited = deltas.flatMap(delta => delta.citations
+    .filter(({ sessionId, seq }) => job.batch.batch.has(`${sessionId}#${seq}`)).map(({ sessionId }) => sessionId));
+  return readReplyFacts(run.p, run.deps.archive, stored.value, cited, { mode: job.mode, deltas });
+}
+
+/** `answered` says that the runner gave this reply, so its commit removes the reason why the lessons waited. */
+async function commitReply(
+  held: Held, snapshot: StoreSnapshot, job: Job, deltas: readonly CuratorDelta[], answered = false,
+): Promise<WorkerOutcome> {
   const { run } = held;
+  // The archive is read before the write transaction. The revision guard keeps the sources as they are read.
+  const facts = await run.control.until(factsForReply(run, job, deltas));
+  const ended = run.control.reason();
+  if (facts === undefined || ended !== undefined) return endedOutcome(ended);
+  if (!facts.ok) return recordRunFailure(held, snapshot, facts.error.code, job);
   const nowMs = run.deps.now();
   const guard = guardOf(held, { noPendingPurge: true, storeRevision: job.revision });
   const review = job.mode === 'review';
   let refusals: Refusals = { leftOut: 0, reasons: [] };
   const committed = commitBuiltPlan(run.store, { deadline: run.deadline(), guard }, tx => {
-    const planned = planDeltas(tx, { mode: job.mode, deltas, batch: job.batch.batch, nowMs, suffix: run.deps.itemSuffix });
+    const planned = planDeltas(tx, {
+      mode: job.mode, deltas, batch: job.batch.batch, facts: facts.value, nowMs, suffix: run.deps.itemSuffix,
+    });
     if (!planned.ok) return planned;
     const { items, signals, ops, reviewCrossed } = planned.value;
     refusals = planned.value.refusals;
     return ok<CommitPlan>({
-      nowMs, guard, items, signals, ops, cursors: cursorsOf(job),
+      nowMs, guard, items, signals, ops, cursors: cursorsOf(job), ...(answered ? { runnerWait: null } : {}),
       budget: {
         failureCount: 0, failureKey: null, backoffUntilMs: 0,
         ...(review ? { lastReviewMs: nowMs, reviewDue: false } : reviewCrossed ? { reviewDue: true } : {}),
@@ -439,43 +544,83 @@ function contextItems(items: readonly StoredItem[]): readonly ContextItem[] {
     .map(({ id, state, fields, pinned }) => ({ id, type: fields.type, state, title: fields.title, line: fields.line, pinned }));
 }
 
-async function extractRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOutcome> {
+/** The scan of a run whose positions are stored, with the store revision after them, or the code that ends the run. */
+type Scanned = { readonly scan: ScanOutcome; readonly revision: number } | { readonly failed: string };
+
+/** Scan the archive and store the positions. The store must still be at `storeRevision`. */
+function scanStep(held: Held, snapshot: StoreSnapshot, storeRevision: number): Scanned {
   const { run } = held;
   const { deps, store, p } = run;
   const stored = snapshot.cursors.get(DELIVERY_CURSOR) ?? 0;
   const scanned = scanArchive(p, deps.archive, run.limits, {
     header: snapshot.header, delivery: stored, positionsOf: ids => positionsOf(run, ids),
   });
-  if (!scanned.ok) return recordRunFailure(held, snapshot, scanned.error.code, undefined);
+  if (!scanned.ok) return { failed: scanned.error.code };
   const scan = scanned.value;
-  const nowMs = deps.now();
   const progress = commitPlan(store, {
-    nowMs, guard: guardOf(held, { storeRevision: snapshot.identity.revision }),
+    nowMs: deps.now(), guard: guardOf(held, { storeRevision }),
     cursors: {
       header: scan.header, sessions: scan.moves, ...(scan.delivery === stored ? {} : { named: [{ name: DELIVERY_CURSOR, position: scan.delivery }] }),
     },
   }, run.deadline());
-  if (!progress.ok) return recordRunFailure(held, snapshot, progress.error.code, undefined);
-  if (scan.fault !== null) return recordRunFailure(held, snapshot, scan.fault, undefined);
+  if (!progress.ok) return { failed: progress.error.code };
+  return scan.fault === null ? { scan, revision: progress.value.revision } : { failed: scan.fault };
+}
+
+/**
+ * Move the sessions that cannot be read to their end and keep their ranges with the parked ones, whatever comes of the
+ * call, so that no later run stops on them. Returns the store revision after the write.
+ */
+function passUnreadable(
+  held: Held, moves: readonly SessionMove[], ranges: readonly ParkedBatch[], revision: number,
+): ShellResult<number> {
+  if (ranges.length === 0) return ok(revision);
+  const { run } = held;
+  for (const { code } of ranges) logCode(run, code);
+  const passed = new Set(ranges.map(range => range.sessionId));
+  const written = commitPlan(run.store, {
+    nowMs: run.deps.now(), guard: guardOf(held, { storeRevision: revision }),
+    cursors: { sessions: moves.filter(move => passed.has(move.sessionId)) }, parked: ranges,
+  }, run.deadline());
+  return written.ok ? ok(written.value.revision) : written;
+}
+
+/** Send the normal pack of a scan, when one class has enough messages. */
+async function sendPack(
+  held: Held, snapshot: StoreSnapshot, { scan, revision }: Extract<Scanned, { readonly scan: ScanOutcome }>,
+): Promise<WorkerOutcome> {
+  const { run } = held;
+  const { deps, store, p } = run;
+  const nowMs = deps.now();
   const gate = modelGate({ nowMs, pendingPurge: false, backoffUntilMs: 0, eligibleUserEvents: scan.eligible, slots: [] });
   if (!gate.ok) return recordRunFailure(held, snapshot, gate.error.code, undefined);
-  if (gate.value === 'few-events') return idle('few-events');
+  if (gate.value === 'few-events' || scan.trust === null) return idle('few-events');
 
   const delivered = deliverArchive(p, deps.archive, run.limits, {
-    mode: 'extract', items: contextItems(snapshot.items), tracked: scan.tracked, use: scan.use, delivery: scan.delivery,
+    mode: 'extract', items: contextItems(snapshot.items), tracked: scan.tracked, trust: scan.trust, use: scan.use,
+    delivery: scan.delivery,
   });
   if (!delivered.ok) return recordRunFailure(held, snapshot, delivered.error.code, undefined);
-  const { batch, moves, delivery, fault } = delivered.value;
-  const job: Job = { mode: 'extract', batch, moves, delivery, revision: progress.value.revision };
+  const { batch, moves, delivery, fault, passed } = delivered.value;
+  const kept = passUnreadable(held, moves, passed, revision);
+  if (!kept.ok) return recordRunFailure(held, snapshot, kept.error.code, undefined);
+  const job: Job = { mode: 'extract', batch, moves, delivery, revision: kept.value };
   if (batch.citations.length > 0) {
     // A read that failed after some pages still leaves a valid pack. The code goes to the log.
     if (fault !== null) logCode(run, fault);
-    return dispatch(held, snapshot, job);
+    const stop = weakPackStop(held, job, scan.tracked);
+    if (!stop.ok) return recordRunFailure(held, snapshot, stop.error.code, undefined);
+    return stop.value === undefined ? dispatch(held, snapshot, job) : notStarted(held, job, stop.value);
   }
   // Nothing to send: the pack holds only events that are never eligible. The positions move without a model call.
   const moved = commitPlan(store, { nowMs, guard: guardOf(held, { storeRevision: job.revision }), cursors: cursorsOf(job) }, run.deadline());
   if (!moved.ok) return recordRunFailure(held, snapshot, moved.error.code, undefined);
   return fault === null ? idle('no-events') : recordRunFailure(held, snapshot, fault, undefined);
+}
+
+async function extractRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOutcome> {
+  const scanned = scanStep(held, snapshot, snapshot.identity.revision);
+  return 'failed' in scanned ? recordRunFailure(held, snapshot, scanned.failed, undefined) : sendPack(held, snapshot, scanned);
 }
 
 // ---- review mode ----
@@ -485,13 +630,36 @@ interface Evidence {
   readonly entries: readonly PackEntry[];
 }
 
+interface Source {
+  readonly sessionId: SessionId;
+  readonly event: ArchiveEvent;
+}
+
+/**
+ * The pack entries of the live sources, under the same rules as a delivery, with the strongest class first. A pack
+ * holds one class, so it holds the strongest one that is there.
+ */
+function sourceEntries(run: Run, sources: readonly Source[]): ShellResult<readonly PackEntry[]> {
+  const origins = run.deps.archive.sessionOrigins(run.p, sources.map(source => source.sessionId));
+  if (!origins.ok) return origins;
+  const entries: PackEntry[] = [];
+  for (const { sessionId, event } of sources) {
+    const origin = origins.value.get(sessionId);
+    if (origin === undefined) continue;
+    const entry = storedEntry(run.p, run.deps.archive, origin, sessionId, event);
+    if (!entry.ok) return entry;
+    if (entry.value !== undefined) entries.push(entry.value);
+  }
+  return ok(entries.toSorted((a, b) => a.trust - b.trust));
+}
+
 /** The active index with the two newest sources of each item, and the events of those sources through the archive. */
 function reviewEvidence(held: Held, snapshot: StoreSnapshot): ShellResult<Evidence> {
   const { run } = held;
   const reviewable = snapshot.items.filter(item => item.state === 'active' && !item.pinned);
   const sources = readReviewSources(run.store, reviewable.map(item => item.id), REVIEW_SOURCES_PER_ITEM, run.deadline());
   if (!sources.ok) return sources;
-  const entries: PackEntry[] = [];
+  const live: Source[] = [];
   const items: ContextItem[] = [];
   let resolves = 0;
   for (const item of reviewable) {
@@ -506,11 +674,29 @@ function reviewEvidence(held: Held, snapshot: StoreSnapshot): ShellResult<Eviden
       if (!found.ok && found.error.code !== 'NOT_FOUND') return found;
       const deleted = !found.ok || 'deleted' in found.value;
       resolved.push({ sessionId, seq, gone: deleted });
-      if (found.ok && !('deleted' in found.value)) entries.push({ sessionId, event: found.value });
+      if (found.ok && !('deleted' in found.value)) live.push({ sessionId, event: found.value });
     }
     items.push({ id: item.id, type: item.fields.type, state: item.state, title: item.fields.title, line: item.fields.line, pinned: item.pinned, sources: resolved });
   }
-  return ok({ items, entries });
+  const entries = sourceEntries(run, live);
+  return entries.ok ? ok({ items, entries: entries.value }) : entries;
+}
+
+/**
+ * A weak review gives way to class 1. It stays due, and then the scan runs. A pack of class 1 goes out in its place,
+ * and so does the normal pack while the review has to leave the reserve. Each write is guarded with the revision of
+ * the one before, so a change of a person after the evidence was read ends the run as stale.
+ */
+async function weakReview(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
+  const kept = keepReviewDue(held, job.revision);
+  if (!kept.ok) return recordRunFailure(held, snapshot, kept.error.code, undefined);
+  const scanned = scanStep(held, snapshot, kept.value.revision);
+  if ('failed' in scanned) return recordRunFailure(held, snapshot, scanned.failed, undefined);
+  if (scanned.scan.trust === 1) return sendPack(held, snapshot, scanned);
+  const stop = weakPackStop(held, job, scanned.scan.tracked);
+  if (!stop.ok) return recordRunFailure(held, snapshot, stop.error.code, undefined);
+  if (stop.value === 'reserve') return sendPack(held, snapshot, scanned);
+  return stop.value === undefined ? dispatch(held, snapshot, { ...job, revision: scanned.revision }) : idle(stop.value);
 }
 
 async function reviewRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOutcome> {
@@ -519,19 +705,19 @@ async function reviewRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOut
   const packed = packBatch({ mode: 'review', items: evidence.value.items, entries: evidence.value.entries });
   if (!packed.ok) return recordRunFailure(held, snapshot, packed.error.code, undefined);
   const job: Job = { mode: 'review', batch: packed.value, moves: [], revision: snapshot.identity.revision };
-  if (packed.value.citations.length > 0) return dispatch(held, snapshot, job);
   // No live source is left: no delta can bind to evidence. The review ends with no model call.
-  return commitReply(held, snapshot, job, []);
+  if (packed.value.citations.length === 0) return commitReply(held, snapshot, job, []);
+  return isWeak(packed.value.class) ? weakReview(held, snapshot, job) : dispatch(held, snapshot, job);
 }
 
 // ---- the claimed part of a run ----
 
 /** The weekly maintenance in its own commit. A change of items refreshes the index file. */
-function runMaintenance(held: Held, nowMs: number): ShellResult<void> {
+function runMaintenance(held: Held, nowMs: number, sessions: ReadonlyMap<SessionId, SourceGroup>): ShellResult<void> {
   const { run } = held;
   let changed = false;
   const committed = commitBuiltPlan(run.store, { deadline: run.deadline(), guard: guardOf(held) }, tx => {
-    const planned = planMaintenance(tx, nowMs);
+    const planned = planMaintenance(tx, nowMs, sessions);
     if (!planned.ok) return planned;
     const items: readonly ItemWrite[] = planned.value.items;
     changed = items.length > 0;
@@ -540,6 +726,36 @@ function runMaintenance(held: Held, nowMs: number): ShellResult<void> {
   if (!committed.ok) return committed;
   if (changed) refreshIndex(run);
   return ok(undefined);
+}
+
+/**
+ * With the open choice, the worker chooses the runner before it reads events for a call, and the run goes on with it.
+ * A project with no runner ends the run here: no event is read or passed as delivered, and a review stays due. A
+ * result of undefined goes on to the call, which reads the records and takes their errors.
+ */
+function settleRunner(held: Held, review: boolean): WorkerOutcome | undefined {
+  const { run } = held;
+  const { deps } = run;
+  const state = readRunnerState(run.p, deps.archive);
+  if (!state.ok || state.value.kind === 'fixed') return undefined;
+  if (state.value.kind === 'open') {
+    const { names } = state.value;
+    const chosen = chooseProgram(run.p, names, { archive: deps.archive, env: deps.env, runners: deps.runners });
+    if (!chosen.ok) logCode(run, chosen.error.code);
+    else if (chosen.value !== undefined) {
+      const written = writeChoice({
+        p: run.p, archive: deps.archive, store: run.store, deadline: run.deadline(), guard: guardOf(held), names,
+      }, chosen.value);
+      if (written.ok) return undefined;
+      logCode(run, written.error.code);
+      return outcome(failureKindOf(written.error.code) === 'none' ? 'stale' : 'failed', written.error.code);
+    }
+  }
+  if (review) {
+    const kept = keepReviewDue(held);
+    if (!kept.ok) logCode(run, kept.error.code);
+  }
+  return idle('no-runner');
 }
 
 async function modelStep(held: Held, snapshot: StoreSnapshot, nowMs: number): Promise<WorkerOutcome> {
@@ -553,13 +769,24 @@ async function modelStep(held: Held, snapshot: StoreSnapshot, nowMs: number): Pr
   if (!review.ok) return recordRunFailure(held, snapshot, review.error.code, undefined);
   let current = snapshot;
   if (maintenance.value) {
-    const done = runMaintenance(held, nowMs);
+    const { run } = held;
+    const sources = maintenanceSources(snapshot.items);
+    // Only a read of copy groups makes the run wait here. They are read before the transaction.
+    let sessions: ShellResult<ReadonlyMap<SessionId, SourceGroup>> = ok(sources.sessions);
+    if (sources.asked.length > 0) {
+      const read = await run.control.until(readMaintenanceGroups(run.p, run.deps.archive, sources));
+      const ended = run.control.reason();
+      if (read === undefined || ended !== undefined) return endedOutcome(ended);
+      sessions = read;
+    }
+    if (!sessions.ok) return recordRunFailure(held, snapshot, sessions.error.code, undefined);
+    const done = runMaintenance(held, nowMs, sessions.value);
     if (!done.ok) return recordRunFailure(held, snapshot, done.error.code, undefined);
     const reread = readSnapshot(held.run.store, { deadline: held.run.deadline() });
     if (!reread.ok) return recordRunFailure(held, snapshot, reread.error.code, undefined);
     current = reread.value;
   }
-  return review.value ? reviewRun(held, current) : extractRun(held, current);
+  return settleRunner(held, review.value) ?? (review.value ? reviewRun(held, current) : extractRun(held, current));
 }
 
 async function sendFeedback(held: Held, work: WorkerOutcome): Promise<WorkerOutcome> {
@@ -700,6 +927,8 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
   const worker = consent === undefined ? standaloneWorkerProject(active.value) : active;
   if (!worker.ok) return ok(idle('no-consent'));
   const p = worker.value;
+  // A worker that runs ends the count of the starts that hooks dropped. A count that fails its checks stays.
+  deps.archive.removeSkippedStarts(p);
   const isCurrent = consent?.isCurrent ?? (() => recheckProject(p).ok);
   const deadline = (): StoreDeadline => deadlineIn(deps.busyMs ?? DEFAULT_BUSY_MS, deps.clock);
   const opened = openStore(p, { deadline: deadline(), archive: deps.archive, stages: deps.stages });

@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import fs, {
-  chmodSync, constants, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { err, ok } from '@internal/contract';
@@ -267,6 +268,7 @@ const noStages: StagePort = { cleanup: () => ok(undefined), readText: () => ok([
 const SESSION = '00000000-0000-4000-8000-000000000001';
 const SLUG = 'local-data';
 const SKILL_REL = `.claude/skills/${SLUG}/SKILL.md`;
+const SECOND_REL = `.agents/skills/${SLUG}/SKILL.md`;
 
 type Env = TestProject & { readonly dbPath: string; readonly itemId: ItemId };
 
@@ -320,6 +322,9 @@ function envOf(over: Partial<PromoteEnv> = {}): PromoteEnv {
 const skillsOf = (root: string): string => join(root, '.claude', 'skills');
 const folderOf = (root: string): string => join(skillsOf(root), SLUG);
 const skillOf = (root: string): string => join(folderOf(root), 'SKILL.md');
+const secondSkillsOf = (root: string): string => join(root, '.agents', 'skills');
+const secondFolderOf = (root: string): string => join(secondSkillsOf(root), SLUG);
+const secondOf = (root: string): string => join(secondFolderOf(root), 'SKILL.md');
 const intended = (): SkillPlan => value(planPromotion({ state: 'active', fields }, cleanScan, sha256));
 
 const itemRow = (env: Env): Record<string, unknown> | undefined =>
@@ -414,7 +419,9 @@ describe('shell', () => {
       const env = setup();
       const outcome = good(promoteItem(env.project, env.itemId, envOf()));
 
-      expect(outcome).toEqual({ kind: 'promoted', slug: SLUG, path: SKILL_REL, text: intended().text });
+      expect(outcome).toEqual({
+        kind: 'promoted', slug: SLUG, path: SKILL_REL, text: intended().text, second: { state: 'written', path: SECOND_REL },
+      });
       expect(readFileSync(skillOf(env.root))).toEqual(Buffer.from(intended().bytes));
       expect(itemRow(env)).toEqual({ state: 'promoted', revision: 2 });
       expect(statSync(skillOf(env.root)).mode & 0o022).toBe(0);
@@ -734,8 +741,12 @@ describe('shell', () => {
 
       good(promoteItem(env.project, env.itemId, envOf()));
 
+      // Each new file is synced by its create, then again with its folder and each parent: first the skill of Claude
+      // Code, then the second one. The item commits after both.
       expect(synced).toEqual([
         skillOf(env.root), skillOf(env.root), folderOf(env.root), skillsOf(env.root), join(env.root, '.claude'), env.root,
+        secondOf(env.root), secondOf(env.root), secondFolderOf(env.root), secondSkillsOf(env.root), join(env.root, '.agents'),
+        env.root,
       ]);
       expect([...seen]).toEqual(['active']);
       expect(itemRow(env)).toEqual({ state: 'promoted', revision: 2 });
@@ -992,6 +1003,236 @@ describe('shell', () => {
 
       const after = lstatSync(skillOf(env.root), { bigint: true });
       expect([after.dev, after.ino, after.mtimeNs]).toEqual([before.dev, before.ino, before.mtimeNs]);
+    });
+  });
+
+  describe('the second skill file, for other agents', () => {
+    const text = (): string => Buffer.from(intended().bytes).toString('utf8');
+    /** The names and bytes of both skill roots. */
+    const bothOf = (root: string): Record<string, string> => Object.fromEntries(['.claude', '.agents'].flatMap(base =>
+      existsSync(join(root, base))
+        ? Object.entries(treeOf(join(root, base))).map(([name, bytes]) => [`${base}/${name}`, bytes])
+        : []));
+    const firstOnly = (): Record<string, string> => ({
+      '.claude/skills/': '', [`.claude/skills/${SLUG}/`]: '', [SKILL_REL]: text(),
+    });
+    const withSecond = (): Record<string, string> => ({
+      ...firstOnly(), '.agents/skills/': '', [`.agents/skills/${SLUG}/`]: '', [SECOND_REL]: text(),
+    });
+
+    /** Promote, and give what happened to the second file. The item must be promoted, whatever happened to it. */
+    function promoted(env: Env, over: Partial<PromoteEnv> = {}): unknown {
+      const outcome = good(promoteItem(env.project, env.itemId, envOf(over)));
+      expect(outcome).toMatchObject({ kind: 'promoted', path: SKILL_REL, text: intended().text });
+      expect(itemRow(env)).toEqual({ state: 'promoted', revision: 2 });
+      expect(readFileSync(skillOf(env.root))).toEqual(Buffer.from(intended().bytes));
+      return outcome.kind === 'promoted' ? outcome.second : undefined;
+    }
+    const written = { state: 'written', path: SECOND_REL };
+    const kept = { state: 'kept', path: SECOND_REL };
+    const failed = (code: string): object => ({ state: 'failed', path: SECOND_REL, code });
+
+    test('a project with nothing at the second path gets the same bytes there', () => {
+      const env = setup();
+      expect(bothOf(env.root)).toEqual({});
+
+      expect(promoted(env)).toEqual(written);
+
+      expect(bothOf(env.root)).toEqual(withSecond());
+      expect(statSync(secondOf(env.root)).mode & 0o022).toBe(0);
+    });
+
+    test('a folder with nothing in it gets the file', () => {
+      const env = setup();
+      mkdirSync(secondFolderOf(env.root), { recursive: true });
+
+      expect(promoted(env)).toEqual(written);
+
+      expect(bothOf(env.root)).toEqual(withSecond());
+    });
+
+    test('a file with the same bytes is good and stays as it is, also next to other files', () => {
+      const env = setup();
+      mkdirSync(secondFolderOf(env.root), { recursive: true });
+      writeFileSync(secondOf(env.root), Buffer.from(intended().bytes));
+      writeFileSync(join(secondFolderOf(env.root), 'notes.md'), 'user notes\n');
+      const before = lstatSync(secondOf(env.root), { bigint: true });
+
+      expect(promoted(env)).toEqual(written);
+
+      const after = lstatSync(secondOf(env.root), { bigint: true });
+      expect([after.ino, after.mtimeNs]).toEqual([before.ino, before.mtimeNs]);
+      expect(bothOf(env.root)).toEqual({ ...withSecond(), [`.agents/skills/${SLUG}/notes.md`]: 'user notes\n' });
+    });
+
+    test.each<readonly [string, (root: string) => void]>([
+      ['a skill of other content', root => {
+        mkdirSync(secondFolderOf(root), { recursive: true });
+        writeFileSync(secondOf(root), 'user skill\n');
+      }],
+      ['a skill of other content with the same size', root => {
+        mkdirSync(secondFolderOf(root), { recursive: true });
+        writeFileSync(secondOf(root), 'x'.repeat(intended().bytes.length));
+      }],
+      ['a folder with another file', root => {
+        mkdirSync(secondFolderOf(root), { recursive: true });
+        writeFileSync(join(secondFolderOf(root), 'notes.md'), 'user notes\n');
+      }],
+      ['a folder with more files than the listing takes', root => {
+        mkdirSync(secondFolderOf(root), { recursive: true });
+        for (let at = 0; at < 20; at += 1) writeFileSync(join(secondFolderOf(root), `note-${at}.md`), 'user notes\n');
+      }],
+      ['a file with the name of the folder', root => {
+        mkdirSync(secondSkillsOf(root), { recursive: true });
+        writeFileSync(secondFolderOf(root), 'user file\n');
+      }],
+      ['a folder with the name of the file', root => {
+        mkdirSync(secondOf(root), { recursive: true });
+      }],
+    ])('%s stays byte for byte, and the report names it', (_name, arrange) => {
+      const env = setup();
+      arrange(env.root);
+      const before = treeOf(join(env.root, '.agents'));
+
+      expect(promoted(env)).toEqual(kept);
+
+      expect(treeOf(join(env.root, '.agents'))).toEqual(before);
+    });
+
+    test.each<readonly [string, (root: string, outside: string) => void]>([
+      ['a .agents folder that is a link', (root, outside) => symlinkSync(outside, join(root, '.agents'))],
+      ['a skills folder that is a link', (root, outside) => {
+        mkdirSync(join(root, '.agents'));
+        symlinkSync(outside, secondSkillsOf(root));
+      }],
+      ['a skill folder that is a link', (root, outside) => {
+        mkdirSync(secondSkillsOf(root), { recursive: true });
+        symlinkSync(outside, secondFolderOf(root));
+      }],
+      ['a skill file that is a link to the same bytes', (root, outside) => {
+        mkdirSync(secondFolderOf(root), { recursive: true });
+        writeFileSync(join(outside, 'target.md'), Buffer.from(intended().bytes));
+        symlinkSync(join(outside, 'target.md'), secondOf(root));
+      }],
+      ['a .agents folder that others can write', root => {
+        mkdirSync(join(root, '.agents'));
+        chmodSync(join(root, '.agents'), 0o707);
+      }],
+      ['a skill folder that others can write', root => {
+        mkdirSync(secondFolderOf(root), { recursive: true });
+        chmodSync(secondFolderOf(root), 0o707);
+      }],
+    ])('%s gets nothing, and the report names the path and the code', (_name, arrange) => {
+      const env = setup();
+      const outside = join(env.root, 'outside');
+      mkdirSync(outside);
+      arrange(env.root, outside);
+      const before = [bothOf(env.root), treeOf(outside)];
+
+      expect(promoted(env)).toEqual(failed('UNTRUSTED_FILE'));
+
+      const after = bothOf(env.root);
+      expect([{ ...after, ...firstOnly() }, treeOf(outside)]).toEqual([{ ...before[0], ...firstOnly() }, before[1]]);
+    });
+
+    test('a skills folder that another account owns gets nothing', () => {
+      const env = setup();
+      mkdirSync(secondSkillsOf(env.root), { recursive: true });
+
+      expect(promoted(env, { archive: foreignAfterSettings(secondSkillsOf(env.root)) })).toEqual(failed('UNTRUSTED_FILE'));
+
+      vi.restoreAllMocks();
+      syncBuiltinESMExports();
+      expect(readdirSync(secondSkillsOf(env.root))).toEqual([]);
+    });
+
+    test('a folder that the disk does not make is named with its code', () => {
+      const env = setup();
+      hookFs('mkdirSync', args => {
+        if (args[0] === join(env.root, '.agents')) throw systemError('EACCES');
+      });
+
+      expect(promoted(env)).toEqual(failed('IO_ERROR'));
+
+      expect(bothOf(env.root)).toEqual(firstOnly());
+    });
+
+    test('a file that this call made and could not sync is discarded', () => {
+      const env = setup();
+      const names = new Map<number, string>();
+      hookFs('openSync', () => undefined, (args, fd) => { names.set(fd as number, String(args[0])); });
+      hookFs('fsyncSync', args => {
+        if (names.get(args[0] as number) === secondOf(env.root)) throw systemError('EIO');
+      });
+
+      expect(promoted(env)).toEqual(failed('IO_ERROR'));
+
+      expect(existsSync(secondOf(env.root))).toBe(false);
+    });
+
+    test('a failed sync of a second parent folder is named, keeps the file and does not stop the promotion', () => {
+      const env = setup();
+      const names = new Map<number, string>();
+      hookFs('openSync', () => undefined, (args, fd) => { names.set(fd as number, String(args[0])); });
+      hookFs('fsyncSync', args => {
+        if (names.get(args[0] as number) === secondSkillsOf(env.root)) throw systemError('EIO');
+      });
+
+      expect(promoted(env)).toEqual(failed('IO_ERROR'));
+
+      expect(bothOf(env.root)).toEqual(withSecond());
+    });
+
+    test('a promotion that stopped after the second file and before the commit finishes at the next call', () => {
+      const env = setup();
+      const stopping = envOf({
+        now: () => {
+          if (existsSync(secondOf(env.root))) throw systemError('EIO');
+          return T0 + 50;
+        },
+      });
+      let stopped = false;
+      try {
+        stopped = !promoteItem(env.project, env.itemId, stopping).ok;
+      } catch {
+        stopped = true;
+      }
+      expect([stopped, itemRow(env)?.state, intentRows(env).length]).toEqual([true, 'active', 1]);
+      expect(bothOf(env.root)).toEqual(withSecond());
+      const before = lstatSync(secondOf(env.root), { bigint: true });
+
+      expect(promoted(env)).toEqual(written);
+
+      const after = lstatSync(secondOf(env.root), { bigint: true });
+      expect([after.ino, after.mtimeNs]).toEqual([before.ino, before.mtimeNs]);
+      expect(bothOf(env.root)).toEqual(withSecond());
+    });
+
+    test('a conflict of the first folder writes nothing to the second path', () => {
+      const env = setup();
+      strand(env);
+      writeFileSync(skillOf(env.root), 'other text\n');
+
+      expect(good(recoverPromotion(env.project, env.itemId, envOf()))).toMatchObject({ kind: 'conflict', reason: 'foreign' });
+
+      expect(existsSync(join(env.root, '.agents'))).toBe(false);
+    });
+
+    test('AGENTS.md, CLAUDE.md, the home folder and the index of git stay as they were', () => {
+      const env = setup();
+      writeFileSync(join(env.root, 'AGENTS.md'), 'agent rules\n');
+      writeFileSync(join(env.root, 'CLAUDE.md'), 'claude rules\n');
+      runGit(env.root, ['add', 'AGENTS.md', 'CLAUDE.md']);
+      const index = readFileSync(join(env.root, '.git', 'index'));
+      const home = readdirSync(homedir()).sort();
+
+      expect(promoted(env)).toEqual(written);
+
+      expect(readFileSync(join(env.root, 'AGENTS.md'), 'utf8')).toBe('agent rules\n');
+      expect(readFileSync(join(env.root, 'CLAUDE.md'), 'utf8')).toBe('claude rules\n');
+      expect(readFileSync(join(env.root, '.git', 'index'))).toEqual(index);
+      expect(readdirSync(homedir()).sort()).toEqual(home);
+      expect(existsSync(join(homedir(), '.agents'))).toBe(false);
     });
   });
 });

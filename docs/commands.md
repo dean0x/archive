@@ -22,7 +22,8 @@ Run `archive --help` to see the commands. Run `archive <command> --help` to see 
 
 | Command | What it does |
 |---|---|
-| `archive init [--curator-model <id> \| --stand-alone]` | Sets up the archive in this project. A second run changes nothing |
+| `archive init [--curator <name>] [--curator-model <id>]` | Sets up the archive in this project. A second run changes nothing. See [Init](#init) |
+| `archive init --stand-alone` | Returns a managed project to stand-alone capture. See [Managed mode](privacy.md#managed-mode) |
 | `archive doctor` | Reports the state of the install and the capture |
 | `archive uninstall [--purge]` | Removes the archive hooks. `--purge` also removes the store. See [Uninstall](privacy.md#uninstall) |
 | `archive recall search <term>...` | Searches the past sessions. See [Recall](recall.md) |
@@ -41,9 +42,21 @@ A command that succeeds exits 0. A command that fails prints an error code and a
 
 If a reader closes the pipe early, as in `archive recall search --help | head`, the command ends with no error text.
 
+## Init
+
+`--curator` and `--curator-model` can come in either order, each at most one time. `--stand-alone` comes alone. See [What curation needs](curation.md#what-curation-needs).
+
+`init` can also let other agents join a stand-alone project. No other agent is active in this version, so these steps do not run yet. When one is active, `init` covers all its sessions, puts the project on the list of this machine and adds the entry of this tool to its settings. It also adds again an entry that you took out, and it never changes an entry that is not ours. It names the agents that it found and the company that writes the lessons. A step that fails does not fail `init`: a line names it, and the next `init` does it.
+
 ## Doctor
 
-`archive doctor` reports `setup` as `ok` or the first setup error. It reports `curator` as the last curator call result. `lastAnswer` says why the curator refused the last answer, or how many notes it left out. It is `null` if there is nothing to say. `answerForm` is `structured` for Claude Code 2.1.354 or later and `text` for an older version. It is `null` if the version is not known. `doctor` also shows daily call counts and token totals. Its `dailyUsage` field shows the current UTC day, the limits and any wait. If that field is `null` for a fault, `dailyUsageFault` names the file and says what to do. `damagedLogLines` counts the damaged lines of the curator call log. In a Git project, it tells you if the store is still in `.archive/`.
+`archive doctor` reports `setup` as `ok` or the first setup error. While no program is set to write the lessons, a stand-alone project can have `setup` as `ok`, and `doctor` says which program the lessons will use.
+
+In a stand-alone project, the field `otherAgents` says for each other agent if it is on this machine and if this version reads it. For an agent that is read, it also gives the state of each entry and the counts of the last scan. Lines after the report name what waits for you: older sessions, held sessions, a file that cannot be read, and a project that is not on the list of this machine.
+
+If a hook has no time left to start the lesson worker, it counts the skipped start. From three skipped starts on, `doctor` names them. The next worker that runs ends the count.
+
+`doctor` also reports `curator` as the last curator call result. `lastAnswer` says why the curator refused the last answer, or how many notes it left out. It is `null` if there is nothing to say. `answerForm` is `structured` for Claude Code 2.1.354 or later and `text` for an older version. It is `null` if the version is not known. `doctor` also shows daily call counts and token totals. Its `dailyUsage` field shows the current UTC day, the limits and any wait. If that field is `null` for a fault, `dailyUsageFault` names the file and says what to do. `damagedLogLines` counts the damaged lines of the curator call log. In a Git project, it tells you if the store is still in `.archive/`.
 
 The hook entries use absolute paths for Node and the archive CLI. If either path moves, capture stops. Run `archive doctor` in the project folder to see the problem. Run `archive init` again to replace the old hook entries.
 

@@ -6,6 +6,7 @@ import type { HookEvent, HookHandler, HookPayload, ProjectRef, Result } from '@i
 import { toContractResult } from '../core/errors.js';
 import { HINT_WINDOW_MS, MARKER_WINDOW_MS } from '../core/hook-files.js';
 import { INSTALL_RECORD_NAME } from '../core/install.js';
+import { RUNNER_RECORD_NAME } from '../core/runner-record.js';
 import { decideTrigger, within } from '../core/schedule.js';
 import { curationFolderExists } from './guarded-file.js';
 import { isLoadSource, loadIndexText, loadSessionContext } from './loader.js';
@@ -23,14 +24,17 @@ import { claimStart, forgetPending, readHint } from './spawn-hint.js';
 export const CURATION_HOOK_BUDGET_MS = 60;
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
-const COPIED_ENV: readonly string[] = ['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', NAMES.claudeConfigDirEnv];
+/** What the worker gets from the environment of a hook: no key, no token and no address. */
+const COPIED_ENV: readonly string[] = [
+  'PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', NAMES.claudeConfigDirEnv, NAMES.codexHomeEnv,
+];
 /** The events that curation serves: it loads the index at a session start and may start the worker at these four. */
 const SERVED: ReadonlySet<HookEvent> = new Set<HookEvent>(['SessionStart', 'Stop', 'PostCompact', 'SessionEnd']);
 /** These events need the published cursor. A session start and a session end start without a new capture. */
 const NEEDS_CURSOR: ReadonlySet<HookEvent> = new Set<HookEvent>(['Stop', 'PostCompact']);
 
 /** The archive calls of the hook path. The caller binds them to functions that load no SQLite. */
-export type HookArchive = Pick<ArchivePort, 'currentCursor' | 'guardPath' | 'readAnchorSibling'>;
+export type HookArchive = Pick<ArchivePort, 'countSkippedStart' | 'currentCursor' | 'guardPath' | 'readAnchorSibling'>;
 
 export type HookEnv = Readonly<Record<string, string | undefined>>;
 
@@ -116,6 +120,19 @@ function load(event: HookEvent, payload: HookPayload, trusted: Trusted, entry: s
 }
 
 /**
+ * Count a start of the worker that the deadline dropped, for `doctor`. It runs only after the time is over. No fault of
+ * the count reaches the hook: it gives the same answer as with a good count.
+ */
+function countSkipped({ p, archive }: Trusted): Result<void> {
+  try {
+    archive.countSkippedStart(p);
+  } catch {
+    // A count is not worth a failed hook.
+  }
+  return ok(undefined);
+}
+
+/**
  * Start the worker when the event and the hint allow it. The hint file limits starts to one per window. A forget
  * marker shortens that window to `MARKER_WINDOW_MS`, so a pending forget starts the worker soon. The window stays a
  * fixed floor under the start rate, also when the forget cannot finish and the marker stays. The claim lets one of
@@ -132,14 +149,15 @@ function trigger(event: HookEvent, trusted: Trusted, deps: HookDeps, env: HookEn
   const nowMs = (deps.now ?? Date.now)();
   const windowMs = pendingPurge ? MARKER_WINDOW_MS : HINT_WINDOW_MS;
   if (hint !== undefined && within(nowMs, hint.startedMs, windowMs)) return ok(undefined);
-  if (remaining() <= 0) return ok(undefined);
+  if (remaining() <= 0) return countSkipped(trusted);
   const cursor = archive.currentCursor(p);
   if (!cursor.ok && NEEDS_CURSOR.has(event)) return cursor;
   const published = cursor.ok ? cursor.value : (hint?.cursor ?? 0);
   // The spawn window of the worker is not the rule of a hook: the hint window above is, so the stamp is zero here.
   const decided = decideTrigger({ event, published, triggerCursor: hint?.cursor ?? 0, spawnStampMs: 0, nowMs, pendingPurge });
   if (!decided.ok) return toContractResult(decided);
-  if (decided.value !== 'start' || remaining() <= 0) return ok(undefined);
+  if (decided.value !== 'start') return ok(undefined);
+  if (remaining() <= 0) return countSkipped(trusted);
   const cwd = outsideFolder(p.root, deps.outside);
   if (cwd === undefined) return err('IO_ERROR');
   const claimed = claimStart(p, seen.value, { startedMs: nowMs, cursor: published }, {
@@ -157,6 +175,13 @@ interface Entered {
   readonly remaining: Remaining;
 }
 
+/**
+ * True when the project has a record of a runner: the one of Claude Code, or else the second one, which is read only
+ * then. Only that a record can be read counts here; the worker reads what it holds.
+ */
+const hasRunnerRecord = (p: ProjectRef, archive: HookArchive): boolean =>
+  archive.readAnchorSibling(p, INSTALL_RECORD_NAME).ok || archive.readAnchorSibling(p, RUNNER_RECORD_NAME).ok;
+
 /** The checks of a project before curation reads or starts anything for it. Undefined: curation has nothing to do. */
 function enter(
   p: ProjectRef, env: HookEnv, budgetMs: number, deps: Pick<HookDeps, 'archive' | 'clock'>, readOnly: boolean,
@@ -167,7 +192,7 @@ function enter(
   if (remaining === undefined) return ok(undefined);
   const { archive } = deps;
   // A project that never installed curation has no record: the hook ends here, before any other read.
-  if (!archive.readAnchorSibling(p, INSTALL_RECORD_NAME).ok) return ok(undefined);
+  if (!hasRunnerRecord(p, archive)) return ok(undefined);
   // A project with no curation folder has no store, no index and nothing to start.
   const present = curationFolderExists(p, archive);
   if (!present.ok) return present;
@@ -201,7 +226,9 @@ function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs:
   const { trusted, remaining } = entered.value;
   // The load is a small bounded read, so a slow step before it never costs a session its notes.
   const loaded = load(event, payload, trusted, deps.entry);
-  const started = !readOnly && remaining() > 0 ? trigger(event, trusted, deps, env, remaining) : ok(undefined);
+  const start = (): Result<void> =>
+    (remaining() > 0 ? trigger(event, trusted, deps, env, remaining) : countSkipped(trusted));
+  const started = readOnly ? ok(undefined) : start();
   if (!loaded.ok) return loaded;
   if (loaded.value !== undefined) return ok({ additionalContext: loaded.value });
   return started.ok ? nothing() : started;

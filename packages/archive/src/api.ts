@@ -4,65 +4,52 @@ import {
 import type {
   ArchiveEvent, EventKind, ProjectRef, ReadEventsOptions, Result, SessionHeader, SessionId, Tombstone,
 } from '@internal/contract';
+import { originReader } from './agents/origin.js';
 import { recheckProject } from './project.js';
-import { findHeader, scanHeaders } from './store/headers.js';
+import { findHeader } from './store/headers.js';
 import { scanEvents } from './store/jsonl.js';
+import { stableSessions } from './store/snapshot.js';
 import { readPublished } from './store/state.js';
 import { readTombstones } from './store/tombstones.js';
 
 type CursorInput = { afterCursor?: number; limit?: number };
-type RecentInput = { limit?: number };
+type SessionsInput = CursorInput & { forNotes?: boolean };
+type RecentInput = { limit?: number; forNotes?: boolean };
 type EventsInput = { afterSeq?: number; limit?: number; kinds?: EventKind[] };
 type EventPage = { events: ArchiveEvent[]; lastSeq: number };
 type Deletion = Omit<Tombstone, 'n'>;
-
-const MAX_STABLE_SCANS = 5;
 
 export function currentCursor(p: ProjectRef): Result<number> {
   const project = recheckProject(p);
   return project.ok ? readPublished(p) : project;
 }
 
-type SessionSnapshot = { sessions: SessionHeader[]; published: number };
+const newestStart = (a: SessionHeader, b: SessionHeader): number =>
+  Date.parse(b.started_at) - Date.parse(a.started_at) || b.capture_seq - a.capture_seq;
 
-function readSnapshot(p: ProjectRef, afterScan: () => void): Result<SessionSnapshot> {
-  const p1 = readPublished(p);
-  if (!p1.ok) return p1;
-  const headers = scanHeaders(p);
-  if (!headers.ok) return headers;
-  afterScan();
-  const p2 = readPublished(p);
-  if (!p2.ok) return p2;
-  if (p1.value !== p2.value) return err('CONCURRENT_CHANGE');
-
-  const tombstones = readTombstones(p);
-  if (!tombstones.ok) return tombstones;
-  const deleted = new Set(tombstones.value.map(tombstone => tombstone.session_id));
-  const sessions = headers.value.filter(header => header.capture_seq <= p1.value && !deleted.has(header.session_id));
-  return ok({ sessions, published: p1.value });
-}
-
-function stableSessions(p: ProjectRef, afterScan: () => void): Result<SessionSnapshot> {
-  for (let scan = 0; scan < MAX_STABLE_SCANS; scan += 1) {
-    const project = recheckProject(p);
-    if (!project.ok) return project;
-    const snapshot = readSnapshot(p, afterScan);
-    if (snapshot.ok || snapshot.error.code !== 'CONCURRENT_CHANGE') return snapshot;
+/** The first sessions, in the given order, that may give notes. A side file is read only until the limit is full. */
+function firstForNotes(p: ProjectRef, sessions: readonly SessionHeader[], limit: number): SessionHeader[] {
+  const kept: SessionHeader[] = [];
+  const originOf = originReader(p);
+  for (const header of sessions) {
+    if (kept.length >= limit) break;
+    if (originOf(header).notes !== 'skip') kept.push(header);
   }
-  return err('LOCK_BUSY');
+  return kept;
 }
 
 /** Use the seam only in tests. It does not cross the package entry point. */
 export function createSessionReaders(afterScan: () => void = () => undefined) {
   return {
-    listSessions(p: ProjectRef, opts: CursorInput): Result<{ sessions: SessionHeader[]; cursor: number }> {
-      const options = parseCursorOptions(opts);
+    listSessions(p: ProjectRef, opts: SessionsInput): Result<{ sessions: SessionHeader[]; cursor: number }> {
+      const options = parseCursorOptions(opts, true);
       if (!options.ok) return options;
       const snapshot = stableSessions(p, afterScan);
       if (!snapshot.ok) return snapshot;
-      const { afterCursor, limit } = options.value;
-      const sessions = snapshot.value.sessions.filter(header => header.capture_seq > afterCursor)
-        .sort((a, b) => a.capture_seq - b.capture_seq).slice(0, limit);
+      const { afterCursor, limit, forNotes } = options.value;
+      const after = snapshot.value.sessions.filter(header => header.capture_seq > afterCursor)
+        .sort((a, b) => a.capture_seq - b.capture_seq);
+      const sessions = forNotes === true ? firstForNotes(p, after, limit) : after.slice(0, limit);
       return ok({ sessions, cursor: sessions.at(-1)?.capture_seq ?? afterCursor });
     },
     listRecentSessions(p: ProjectRef, opts: RecentInput): Result<{ sessions: SessionHeader[]; upperCursor: number }> {
@@ -71,7 +58,10 @@ export function createSessionReaders(afterScan: () => void = () => undefined) {
       const snapshot = stableSessions(p, afterScan);
       if (!snapshot.ok) return snapshot;
       const { sessions, published } = snapshot.value;
-      const recent = sessions.toSorted((a, b) => b.capture_seq - a.capture_seq).slice(0, options.value.limit);
+      const { limit, forNotes } = options.value;
+      const recent = forNotes === true
+        ? firstForNotes(p, sessions.toSorted(newestStart), limit)
+        : sessions.toSorted((a, b) => b.capture_seq - a.capture_seq).slice(0, limit);
       return ok({ sessions: recent, upperCursor: published });
     },
   };

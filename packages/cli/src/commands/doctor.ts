@@ -1,3 +1,4 @@
+import { openRunnerNote } from '@dean0x/curation';
 import { checkActiveProject, loadLifecycle } from '@internal/archive';
 import { ERROR_MESSAGES, NAMES } from '@internal/contract';
 import type { ErrorCode } from '@internal/contract';
@@ -19,6 +20,12 @@ async function reportWithoutProject(context: CommandContext, code: ErrorCode): P
   if (!found.ok || (found.value.folders === 0 && !found.value.anchor)) return failed;
   const notes = found.value.removalRefused ? [PURGE_UNFINISHED, REMOVAL_REFUSED] : [PURGE_UNFINISHED];
   return { ...failed, stderr: [...failed.stderr, ...notes] };
+}
+
+/** A stand-alone project with no curator yet. A managed project is refused `init`, so it gets no line. */
+function choiceIsOpen(report: unknown): boolean {
+  const found = report as { readonly runner?: { readonly state?: unknown; readonly managed?: unknown } } | null | undefined;
+  return found?.runner?.state === 'open' && found.runner.managed !== true;
 }
 
 /**
@@ -56,12 +63,16 @@ export async function runDoctor(context: CommandContext): Promise<CommandResult>
       stdout.push(`${name}: ${JSON.stringify(value, null, 2)}`);
       continue;
     }
-    const { storeNote, storeWriteNote, otherAgentsNotes, hookNote, ...fields } = value as Record<string, unknown>;
+    const { storeNote, storeWriteNote, otherAgentsNotes, hookNote, skippedStartsNote, ...fields } =
+      value as Record<string, unknown>;
     const others = Array.isArray(otherAgentsNotes) ? otherAgentsNotes as unknown[] : [];
-    notes.push(...[storeNote, storeWriteNote, ...others, hookNote].filter(note => typeof note === 'string'));
+    notes.push(...[storeNote, storeWriteNote, ...others, hookNote, skippedStartsNote]
+      .filter(note => typeof note === 'string'));
     const summary = fields.setup === 'ok' && curationSetup !== undefined ? { ...fields, setup: curationSetup } : fields;
     stdout.push(`${name}: ${JSON.stringify(summary, null, 2)}`);
   }
-  stdout.push(...notes);
+  const lessons = reports.some(({ name, value }) => name === NAMES.curationDir && choiceIsOpen(value))
+    ? openRunnerNote(project.value) : undefined;
+  stdout.push(...notes, ...(lessons === undefined ? [] : [lessons]));
   return { exitCode: stderr.length === 0 ? 0 : 1, stdout, stderr };
 }

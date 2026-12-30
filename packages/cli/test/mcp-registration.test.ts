@@ -131,18 +131,23 @@ describe('init', () => {
     expect(doctorRecall(root)).toEqual({ mcp: 'unavailable', cliOnly: true });
   });
 
-  it('stops in a Git project with no claude binary, says what to do, and a run with claude finishes', async () => {
+  it('succeeds in a Git project with no claude binary, writes the hooks, and says which program the lessons will use', async () => {
     const root = fresh(true);
     vi.stubEnv('PATH', envWithoutClaude()['PATH']);
+    const line = 'Lessons will use Claude Code (Anthropic) when it is signed in.';
     const run = await runInit(context(root));
-    expect(run).toMatchObject({ exitCode: 1, stdout: [] });
-    expect(run.stderr).toEqual([
-      'NOT_FOUND: The claude command is not on PATH. The archive needs it in a Git project.',
-      expect.stringMatching(/^Install Claude Code, or add the folder of claude to PATH\..*run the same command again\.$/u),
-    ]);
-    expect(existsSync(settingsPath(root))).toBe(false);
+    expect(run).toMatchObject({
+      exitCode: 0, stderr: [], stdout: ['initialized', line, expect.stringContaining('claude command is not on PATH')],
+    });
+    expect(readFileSync(settingsPath(root), 'utf8')).toContain(' hook SessionStart');
+    expect(runBuiltCommand(root, 'curation', 'status').stdout.toString()).toContain(
+      '\ncurator: none yet. Lessons wait for Claude Code (Anthropic) to be signed in.\n');
+    // The line stays while no program is there.
+    expect(await runInit(context(root))).toMatchObject({ exitCode: 0, stdout: ['already initialized', line, expect.any(String)] });
     vi.stubEnv('PATH', fake.env['PATH']);
-    expect(await runInit(context(root))).toMatchObject({ exitCode: 0, stdout: ['initialized'], stderr: [] });
+    // The hooks were written already, so the run only sets the program and the recall server.
+    expect(await runInit(context(root))).toMatchObject({ exitCode: 0, stdout: ['already initialized'], stderr: [] });
+    expect(fake.entries(root)[NAME]).toMatchObject(ours);
   });
 
   it('succeeds when the add fails, and the doctor reports CLI only recall', async () => {

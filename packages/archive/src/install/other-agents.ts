@@ -1,0 +1,132 @@
+import type { ProjectRef } from '@internal/contract';
+import { readCache } from '../agents/cache-read.js';
+import type { AgentsCache } from '../agents/cache-read.js';
+import { agentSessionCounts } from '../agents/counts.js';
+import { readDecision } from '../agents/decision-read.js';
+import { homeOf } from '../agents/served.js';
+import { AGENT_TABLE } from '../agents/table.js';
+import type { AgentRow, AgentTable } from '../agents/table.js';
+import { isManagedOnDisk } from '../project.js';
+import { readHeld } from '../store/held.js';
+import type { EntryReport } from './agent-entries.js';
+import { isInstalled } from './install.js';
+import { agentFound } from './join-agents.js';
+import type { AgentFound } from './join-agents.js';
+import { isListed, readMachineFile } from './machine-file.js';
+
+/**
+ * What `doctor` says about the sessions of other agents in a stand-alone project: a field of the report and the lines
+ * about them. It writes nothing, starts no program and opens no settings file. No text of a session, no path of a
+ * project and no name of a file gets into either. A hook process never loads this module.
+ */
+
+const MAX_HELD_IDS = 10;
+
+/** The counts of the last scan that the report gives for an active agent. */
+const COUNTS = ['waiting', 'folderGone', 'noAnswer', 'overLimit', 'tooLarge', 'unknownRows', 'stored'] as const;
+
+type Counts = Readonly<Record<(typeof COUNTS)[number], number | null>>;
+
+export interface OtherAgent extends Partial<Counts> {
+  readonly agent: AgentRow['key'];
+  readonly found: AgentFound;
+  /** `not-read`: this version does not read the agent. */
+  readonly state: 'active' | 'off' | 'not-read';
+  readonly class: AgentRow['class'];
+  /** The version of the agent that passed the checks, or `null`. */
+  readonly proof: string | null;
+  /** For an active agent: one word for each of its entries. */
+  readonly entry?: EntryReport['words'][string];
+}
+
+export interface OtherAgentsField {
+  /** The end of the last full scan, or `null`. */
+  readonly lastRead: string | null;
+  /** The sessions of this project that are held back: at most 10 ids, and the full count. */
+  readonly held: { readonly ids: readonly string[]; readonly count: number };
+  readonly agents: readonly OtherAgent[];
+}
+
+export interface OtherAgentsInput {
+  readonly env: NodeJS.ProcessEnv;
+  readonly table?: AgentTable;
+  /** The words of the entries, from the one pass that asks each program. */
+  readonly words: EntryReport['words'];
+}
+
+export interface OtherAgentsReport {
+  readonly field: OtherAgentsField;
+  readonly notes: readonly string[];
+}
+
+const heldIds = (cache: AgentsCache | undefined, letIn: ReadonlySet<string>): readonly string[] =>
+  [...(cache?.sessions.values() ?? [])]
+    .flatMap(entry => (entry.kind === 'ours' && entry.state === 'held' && !letIn.has(entry.id) ? [entry.id] : []));
+
+function heldLines(ids: readonly string[]): readonly string[] {
+  const lines = ids.slice(0, MAX_HELD_IDS).map(id =>
+    `A session is like a forgotten one, so it is not stored. To store it, run: archive add --held ${id}`);
+  return ids.length > MAX_HELD_IDS ? [...lines, `and ${ids.length - MAX_HELD_IDS} more`] : lines;
+}
+
+function olderLine({ state, waiting }: OtherAgent, product: string): readonly string[] {
+  if (state !== 'active' || waiting === undefined || waiting === null || waiting === 0) return [];
+  const [sessions, are, them] = waiting === 1 ? ['session', 'is', 'it'] : ['sessions', 'are', 'them'];
+  return [`${waiting} older ${product} ${sessions} ${are} not in the archive. To add ${them}, run: archive init`];
+}
+
+/** Is the project on the list of this machine? A machine file that can not be read or trusted has its own line. */
+function isOffTheList(p: ProjectRef, env: NodeJS.ProcessEnv): boolean {
+  const home = homeOf(env);
+  if (home === undefined || !isInstalled(p)) return false;
+  const machine = readMachineFile(home);
+  if (!machine.ok || machine.value.state === 'unsafe') return false;
+  return machine.value.state !== 'valid' || !isListed(machine.value.file, p);
+}
+
+/** `undefined` for a managed project, and when the mode can not be known: nothing is said and nothing is read. */
+export function otherAgents(p: ProjectRef, input: OtherAgentsInput): OtherAgentsReport | undefined {
+  const { env, table = AGENT_TABLE, words } = input;
+  const managed = isManagedOnDisk(p);
+  if (!managed.ok || managed.value) return undefined;
+
+  const decision = readDecision(p);
+  const off: readonly string[] = decision.state === 'valid' ? decision.decision.off : [];
+  const counted = agentSessionCounts(p);
+  const cache = readCache(p);
+  const held = readHeld(p);
+  const ids = heldIds(cache.ok ? cache.value : undefined, held.ok ? held.value.letIn : new Set());
+
+  const rows = table.filter(row => row.key !== 'claude-code').map(row => {
+    const state: OtherAgent['state'] = off.includes(row.key) ? 'off' : row.active ? 'active' : 'not-read';
+    const counts = counted.ok ? counted.value[row.key] : undefined;
+    const of: OtherAgent = {
+      agent: row.key, found: agentFound(row, env), state, class: row.class, proof: row.proof ?? null,
+      ...(state === 'active' ? {
+        entry: words[row.key] ?? {},
+        ...Object.fromEntries(COUNTS.map(name => [name, counts?.[name] ?? null])) as Counts,
+      } : {}),
+    };
+    return { row, of };
+  });
+
+  const notes = [
+    ...rows.flatMap(({ row, of }) => olderLine(of, row.product)),
+    ...heldLines(ids),
+    ...(held.ok ? []
+      : ['held.jsonl has a line that can not be read, so no new session of another agent is stored.']),
+    ...(decision.state === 'damaged'
+      ? ['agents.json can not be read, so the archive stores no session of another agent.'] : []),
+    ...(decision.state !== 'damaged' && rows.some(({ of }) => of.state === 'active') && isOffTheList(p, env)
+      ? ['This project is not on the list of this machine, so the other agents do not get its history. Run archive init.']
+      : []),
+  ];
+  return {
+    field: {
+      lastRead: cache.ok ? cache.value.stamp : null,
+      held: { ids: ids.slice(0, MAX_HELD_IDS), count: ids.length },
+      agents: rows.map(({ of }) => of),
+    },
+    notes,
+  };
+}

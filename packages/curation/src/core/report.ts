@@ -1,4 +1,5 @@
-import type { ArchiveEvent, Result } from '@internal/contract';
+import { CLI_COMMAND_NAME } from '@internal/contract';
+import type { ArchiveEvent, ErrorCode, Result } from '@internal/contract';
 import { DAILY_USAGE_UNAVAILABLE } from './daily-budget.js';
 import type { DailyUsage } from './daily-budget.js';
 import type { ConflictReason } from './promote.js';
@@ -60,8 +61,45 @@ export interface PendingForgets {
   readonly sessions: number;
 }
 
+/** Which program writes the lessons, and why they wait. It holds names, codes and the provider of a record only. */
+export type CuratorStatus =
+  | {
+    readonly state: 'fixed';
+    readonly agent: string;
+    /** `title` and `company` are null for an agent that this version has no row for. */
+    readonly title: string | null;
+    readonly company: string | null;
+    readonly provider: string | null;
+    /** The code of the last try, when the environment of the runner made it fail. */
+    readonly waitCode: string | null;
+    readonly managed?: true;
+  }
+  /** `managed` is present only in a managed project, where `init` is refused. */
+  | { readonly state: 'open'; readonly runners: readonly RunnerName[]; readonly managed?: true }
+  | { readonly state: 'none'; readonly managed?: true }
+  | { readonly state: 'unreadable'; readonly code: string };
+
+/** What waits among the sessions of other agents, as sums over all of them. It names no agent and no session. */
+export interface OtherAgentSessions {
+  /** Older sessions, which `init` adds. */
+  readonly waiting: number;
+  /** Sessions with too many events. */
+  readonly overLimit: number;
+  /** Rows that this version cannot read. */
+  readonly unknownRows: number;
+}
+
+/** The sums over the counts of each agent, or `undefined` when nothing waits. */
+export function sumOtherAgents(agents: Readonly<Record<string, OtherAgentSessions>>): OtherAgentSessions | undefined {
+  const sum = (field: keyof OtherAgentSessions): number =>
+    Object.values(agents).reduce((total, counts) => total + counts[field], 0);
+  const sums = { waiting: sum('waiting'), overLimit: sum('overLimit'), unknownRows: sum('unknownRows') };
+  return Object.values(sums).some(value => value > 0) ? Object.freeze(sums) : undefined;
+}
+
 export interface InstalledStatus {
   readonly installed: true;
+  readonly curator?: CuratorStatus;
   readonly dailyUsage?: DailyUsage | null;
   /** Why today’s usage is unknown. Present only when `dailyUsage` is null. */
   readonly dailyUsageFault?: string;
@@ -73,10 +111,17 @@ export interface InstalledStatus {
     readonly byState: Readonly<Record<ItemState, Readonly<Record<ItemType, number>>>>;
   };
   readonly pendingForgets: PendingForgets;
+  /** Present only when something waits and the archive gave its counts. */
+  readonly otherAgents?: OtherAgentSessions;
   /** True while purge debt remains: the status of the store is `purge incomplete`. */
   readonly purgeIncomplete: boolean;
   readonly sourcesGone: number;
-  readonly promotedNotices: { readonly total: number; readonly paths: readonly string[] };
+  readonly promotedNotices: {
+    readonly total: number;
+    readonly paths: readonly string[];
+    /** The second skill files that are there for these paths. Present only when there is one. */
+    readonly alsoIn?: readonly string[];
+  };
   readonly parkedBatches: { readonly total: number; readonly recent: readonly ParkedView[] };
   readonly review: {
     readonly lastReviewMs: number | null;
@@ -138,12 +183,99 @@ function typeLine(counts: Readonly<Record<ItemType, number>>): string {
   return ITEM_TYPES.map(type => `${type} ${counts[type]}`).join(', ');
 }
 
+/** A program that writes lessons, as a user reads it. */
+export interface RunnerName {
+  readonly agent: string;
+  readonly title: string;
+  readonly company: string;
+}
+
+export const runnerLabel = ({ title, company }: Pick<RunnerName, 'title' | 'company'>): string => `${title} (${company})`;
+
+/** `A`, `A or B`, or `A, B or C`. */
+function alternatives(labels: readonly string[]): string {
+  const last = labels.at(-1) ?? '';
+  return labels.length < 2 ? last : `${labels.slice(0, -1).join(', ')} or ${last}`;
+}
+
+/** What `init` says while no runner is set: a fact and no question. No program gives no line. */
+export function openRunnerLine(runners: readonly RunnerName[]): string | undefined {
+  if (runners.length === 0) return undefined;
+  const named = alternatives(runners.map(runnerLabel));
+  return runners.length === 1
+    ? `Lessons will use ${named} when it is signed in.`
+    : `Lessons will use the first of ${named} that is signed in.`;
+}
+
+/** What `init` says when the program of the set runner is gone. */
+export function missingRunnerLine({ title }: Pick<RunnerName, 'title'>): string {
+  return `${title} is not on the search path. The lessons wait. Correct your PATH, then run ${CLI_COMMAND_NAME} init again.`;
+}
+
+/** What `init` says about a runner that is set: its company gets excerpts of the sessions. */
+export function writerLine(runner: Pick<RunnerName, 'title' | 'company'>, provider: string | null): string {
+  const named = provider === null ? runnerLabel(runner) : `${runnerLabel(runner)}, provider ${provider},`;
+  return `${named} writes the lessons. It gets excerpts of the sessions of this project.`;
+}
+
+/** A managed project has no command that sets a curator. */
+const notSetLine = (managed: boolean | undefined): string =>
+  managed === true ? 'curator: no curator is set' : 'curator: no curator is set. Run archive init.';
+
+/** The lines of `status` about the program that writes the lessons. */
+function curatorLines(curator: CuratorStatus): readonly string[] {
+  switch (curator.state) {
+    case 'unreadable': return [`curator: ${curator.code}. Run archive doctor.`];
+    case 'none': return [notSetLine(curator.managed)];
+    case 'open': return curator.runners.length === 0
+      ? [notSetLine(curator.managed)]
+      : [`curator: none yet. Lessons wait for ${alternatives(curator.runners.map(runnerLabel))} to be signed in.`];
+    case 'fixed': {
+      const { agent, title, company, provider, waitCode } = curator;
+      const known = title !== null && company !== null;
+      const name = known ? runnerLabel({ title, company }) : agent;
+      const unusable = known || curator.managed === true
+        ? '' : '. This version can not use it. Run archive init --curator claude-code.';
+      const line = `curator: ${name}${provider === null ? '' : `, provider ${provider}`}${unusable}`;
+      if (waitCode === null) return [line];
+      return [line, waitCode === 'CURATION_SIGNED_OUT'
+        ? `The lessons wait: ${name} is not signed in.`
+        : `The lessons wait: ${waitCode}. Run archive doctor.`];
+    }
+    default: {
+      const exhaustive: never = curator;
+      return exhaustive;
+    }
+  }
+}
+
 /** The advice that the pending forgets call for. An unconfirmed forget needs the archive forget again. */
 export function forgetLines(pending: PendingForgets): readonly string[] {
   const lines: string[] = [];
   if (pending.unconfirmed > 0) lines.push(`unconfirmed forgets: ${pending.unconfirmed} (run the archive forget again)`);
   const recorded = pending.total - pending.unconfirmed;
   if (recorded > 0) lines.push(`recorded forgets waiting: ${recorded} (run purge again later)`);
+  return lines;
+}
+
+/** One line for each sort of waiting session of other agents. A count of 0 gives none. */
+function otherAgentLines({ waiting, overLimit, unknownRows }: OtherAgentSessions): readonly string[] {
+  const lines: string[] = [];
+  if (waiting > 0) {
+    lines.push(waiting === 1
+      ? 'older session of other agents: 1 (run archive init to add it)'
+      : `older sessions of other agents: ${waiting} (run archive init to add them)`);
+  }
+  if (overLimit > 0) {
+    lines.push(overLimit === 1
+      ? 'session of other agents with too many events: 1 (it gets no new rows)'
+      : `sessions of other agents with too many events: ${overLimit} (they get no new rows)`);
+  }
+  if (unknownRows > 0) {
+    lines.push(unknownRows === 1
+      ? 'row of other agents that this version cannot read: 1 (a later version can add it)'
+      : `rows of other agents that this version cannot read: ${unknownRows} (a later version can add them)`);
+  }
   return lines;
 }
 
@@ -158,6 +290,7 @@ function isoOrNever(ms: number | null, never: string): string {
 export function formatStatus(report: StatusReport): string {
   if (!report.installed) return 'curation: not installed';
   const lines = [`curation: ${report.enabled ? 'enabled' : 'disabled'}, generation ${report.generation}, revision ${report.revision}`];
+  if (report.curator !== undefined) lines.push(...curatorLines(report.curator));
   const daily = report.dailyUsage;
   if (daily === null) lines.push(report.dailyUsageFault ?? DAILY_USAGE_UNAVAILABLE);
   if (daily !== undefined && daily !== null) {
@@ -171,11 +304,14 @@ export function formatStatus(report: StatusReport): string {
   }
   if (report.purgeIncomplete) lines.push('purge incomplete: the cleanup after a purge is not finished');
   lines.push(...forgetLines(report.pendingForgets));
+  if (report.otherAgents !== undefined) lines.push(...otherAgentLines(report.otherAgents));
   if (report.sourcesGone > 0) lines.push(`sources gone: ${report.sourcesGone}`);
   if (report.promotedNotices.total > 0) {
     const more = report.promotedNotices.total - report.promotedNotices.paths.length;
     lines.push(`promoted skills: ${report.promotedNotices.paths.join(', ')}${more > 0 ? ` (and ${more} more)` : ''}`);
   }
+  const { alsoIn } = report.promotedNotices;
+  if (alsoIn !== undefined) lines.push(`promoted skills also in: ${alsoIn.join(', ')}`);
   if (report.parkedBatches.total > 0) {
     lines.push(`parked batches: ${report.parkedBatches.total}`);
     for (const { sessionId, fromSeq, toSeq, code } of report.parkedBatches.recent) {
@@ -323,6 +459,18 @@ export function formatMutation(report: MutationReport): string {
 // ---- promote ----
 
 /**
+ * What became of the second skill file, the one that other agents read. It never changes what became of the
+ * promotion.
+ */
+export type SecondSkill =
+  /** The file is there with the bytes of the skill: this call made it, or it was there. */
+  | { readonly state: 'written'; readonly path: string }
+  /** The folder holds other content, and nothing in it changed. */
+  | { readonly state: 'kept'; readonly path: string }
+  /** The file is not written, or it is not proven to be on disk. */
+  | { readonly state: 'failed'; readonly path: string; readonly code: ErrorCode };
+
+/**
  * What a promotion did. A conflict and a dropped record are data for the user, not failures of the call: the
  * caller prints them, and a conflict needs the user to act.
  */
@@ -335,6 +483,7 @@ export type PromoteReport =
     readonly path: string;
     /** The full text of the skill file, for the terminal of the user. */
     readonly text: string;
+    readonly second: SecondSkill;
   }
   | { readonly kind: 'conflict'; readonly itemId: string; readonly reason: ConflictReason; readonly path: string }
   /** The folder that an earlier promotion recorded is gone. The record is removed and no file was touched. */
@@ -348,11 +497,24 @@ const CONFLICT_TEXT: Readonly<Record<ConflictReason, string>> = {
   foreign: 'the folder holds an entry that this module did not write',
 };
 
+function secondLine(second: SecondSkill): string {
+  switch (second.state) {
+    case 'written': return `also as ${second.path}`;
+    // The folder of the skill is what stays, so the line names it.
+    case 'kept': return `${second.path.slice(0, second.path.lastIndexOf('/'))} is not changed: it holds other content`;
+    case 'failed': return `${second.path} is not written: ${second.code}`;
+    default: {
+      const exhaustive: never = second;
+      return exhaustive;
+    }
+  }
+}
+
 /** The terminal text of a promote report. A promoted skill prints in full. */
 export function formatPromote(report: PromoteReport): string {
   switch (report.kind) {
     case 'promoted':
-      return [`promoted ${report.itemId} as ${report.path}`, '', report.text].join('\n');
+      return [`promoted ${report.itemId} as ${report.path}`, secondLine(report.second), '', report.text].join('\n');
     case 'conflict':
       return `promotion of ${report.itemId} cannot finish (${report.reason}): ${CONFLICT_TEXT[report.reason]}. ` +
         `Nothing was changed. Path: ${report.path}`;

@@ -5,15 +5,16 @@ import { archivePath, checkWriterFiles, guardPath, storePath } from './guards.js
 import { recheckProject } from './project.js';
 
 /**
- * `hook-misses.json`: the count of the hook events that had no session path and were not stored. It holds no session
- * data. The hook parent writes it, so this module loads no lock, no database, no index, no redaction and no reader.
- * With no lock, two hooks at the same time can lose a count, so the number means "at least".
+ * The two counts that a hook keeps, each in its own file: `hook-misses.json` for the hook events that had no session
+ * path and were not stored, and `skipped-starts.json` for the starts of the lesson worker that a hook dropped because
+ * it had no time left. A count holds no session data. The hook parent writes it, so this module loads no lock, no
+ * database, no index, no redaction and no reader. A count takes no lock, tries one time and does not wait for the
+ * disk, so two hooks at the same time can lose one: the number means "at least".
  */
 
 export const MAX_HOOK_MISSES = 1_000_000_000;
 /** A count and a time are shorter than this, also with the largest count. */
 export const MAX_HOOK_MISS_BYTES = 128;
-const HOOK_MISSES_PATH = archivePath(NAMES.hookMisses);
 
 export interface HookMisses {
   readonly count: number;
@@ -38,31 +39,48 @@ function decode(bytes: Buffer): Result<HookMisses> {
   return encode(misses).equals(bytes) ? ok(misses) : err('BAD_INPUT');
 }
 
-/** Read without repair. Undefined: no event is counted. */
-export function readHookMisses(p: ProjectRef): Result<HookMisses | undefined> {
-  const safe = guardPath(p, HOOK_MISSES_PATH, 'read');
-  if (!safe.ok) return safe;
-  const bytes = readPrivate(storePath(p, HOOK_MISSES_PATH), MAX_HOOK_MISS_BYTES);
-  if (bytes.ok) return decode(bytes.value);
-  return bytes.error.code === 'NOT_FOUND' ? ok(undefined) : bytes;
+interface Counter {
+  /** Read without repair. Undefined: no event is counted. */
+  readonly read: (p: ProjectRef) => Result<HookMisses | undefined>;
+  /** Count one event. A file that fails its checks is not replaced. */
+  readonly count: (p: ProjectRef) => Result<void>;
+  /** Remove the count file. A file that fails its checks stays. */
+  readonly remove: (p: ProjectRef) => Result<void>;
 }
 
-/** Count one event. A file that fails its checks is not replaced. */
-export function countHookMiss(p: ProjectRef): Result<void> {
-  const project = recheckProject(p);
-  if (!project.ok) return project;
-  const writers = checkWriterFiles(p);
-  if (!writers.ok) return writers;
-  const before = readHookMisses(p);
-  if (!before.ok) return before;
-  const count = Math.min((before.value?.count ?? 0) + 1, MAX_HOOK_MISSES);
-  const bytes = encode({ count, last: new Date().toISOString() });
-  return atomicWrite(storePath(p, HOOK_MISSES_PATH), bytes, undefined, false);
+function counterAt(path: string): Counter {
+  const read = (p: ProjectRef): Result<HookMisses | undefined> => {
+    const safe = guardPath(p, path, 'read');
+    if (!safe.ok) return safe;
+    const bytes = readPrivate(storePath(p, path), MAX_HOOK_MISS_BYTES);
+    if (bytes.ok) return decode(bytes.value);
+    return bytes.error.code === 'NOT_FOUND' ? ok(undefined) : bytes;
+  };
+  return {
+    read,
+    count: p => {
+      const project = recheckProject(p);
+      if (!project.ok) return project;
+      const writers = checkWriterFiles(p);
+      if (!writers.ok) return writers;
+      const before = read(p);
+      if (!before.ok) return before;
+      const count = Math.min((before.value?.count ?? 0) + 1, MAX_HOOK_MISSES);
+      const bytes = encode({ count, last: new Date().toISOString() });
+      return atomicWrite(storePath(p, path), bytes, undefined, false);
+    },
+    remove: p => {
+      const project = recheckProject(p);
+      if (!project.ok) return project;
+      const found = read(p);
+      if (!found.ok) return found;
+      return found.value === undefined ? ok(undefined) : removePrivate(storePath(p, path));
+    },
+  };
 }
 
-/** Remove the count file. A file that fails its checks stays. */
-export function removeHookMisses(p: ProjectRef): Result<void> {
-  const misses = readHookMisses(p);
-  if (!misses.ok) return misses;
-  return misses.value === undefined ? ok(undefined) : removePrivate(storePath(p, HOOK_MISSES_PATH));
-}
+export const { read: readHookMisses, count: countHookMiss, remove: removeHookMisses } =
+  counterAt(archivePath(NAMES.hookMisses));
+
+export const { read: readSkippedStarts, count: countSkippedStart, remove: removeSkippedStarts } =
+  counterAt(archivePath(NAMES.skippedStarts));

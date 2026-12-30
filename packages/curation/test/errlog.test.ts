@@ -333,7 +333,10 @@ describe('what an answer lost, in the call log and the reports', () => {
     const child = Object.assign(new ChildProcess(), { stdout: new PassThrough(), stdin: new PassThrough(), kill: () => true });
     const active = runCurator({
       p: env.project, checkLaunch: () => ok(undefined),
-      batch: { mode: 'extract', batch: new Map([[CITE, { kind: 'user', agent: 'main' }]]), stdin: '{}', sentItemIds: new Set() },
+      batch: {
+        mode: 'extract', batch: new Map([[CITE, { kind: 'user', agent: 'main', trust: 1, mark: 'typed', atMs: 0 }]]),
+        stdin: '{}', sentItemIds: new Set(),
+      },
     }, {
       archive, version: () => ok('2.1.300'), spawn: () => child,
       env: () => ({ PATH: '/usr/bin:/bin', TMPDIR: join(env.root, '..') }), limits: { runMs: 1_000, killMs: 500 },
@@ -410,6 +413,15 @@ describe('what an answer lost, in the call log and the reports', () => {
     const many = [...Array.from({ length: 10 }, () => ({ check: 'answer-json' })), { check: 'answer-shape' }];
     expect(reports(line({ code: 'CURATION_SCHEMA', reasons: many })).summary.lastAnswer)
       .toBe('refused: the answer holds no complete JSON object');
+  });
+
+  it('names a used tool, and a reader that does not know a check name still counts the call', () => {
+    const known = reports(line({ code: 'CURATION_SCHEMA', reasons: [{ check: 'answer-tool' }] })).summary;
+    // A name that this version does not have is to it what `answer-tool` is to a version without it.
+    const unknown = reports(line({ code: 'CURATION_SCHEMA', reasons: [{ check: 'answer-of-a-later-version' }] })).summary;
+
+    expect(known).toMatchObject({ lastAnswer: 'refused: the model used a tool', days: [{ calls: 1 }] });
+    expect(unknown).toMatchObject({ curator: 'CURATION_SCHEMA', lastAnswer: null, days: [{ calls: 1 }] });
   });
 
   it('still skips a line with a key that the log does not have', () => {

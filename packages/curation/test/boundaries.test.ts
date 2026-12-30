@@ -178,7 +178,8 @@ describe('package boundaries', () => {
   it('limits archive imports to the reviewed callers of the package entry', () => {
     expect(filesImporting(ref => ref.spec === ARCHIVE_ENTRY)).toEqual([
       'shell/db.ts', 'shell/errlog.ts', 'shell/guarded-file.ts', 'shell/hook-archive.ts', 'shell/hooks.ts', 'shell/loader.ts',
-      'shell/notes.ts', 'shell/ports.ts', 'shell/purge-files.ts', 'shell/spawn-hint.ts', 'shell/store.ts', 'shell/worker.ts',
+      'shell/notes.ts', 'shell/ports.ts', 'shell/purge-files.ts', 'shell/runner-choice.ts', 'shell/spawn-hint.ts',
+      'shell/store.ts', 'shell/worker.ts',
     ]);
   });
 
@@ -305,13 +306,13 @@ describe('no second path guard', () => {
   // TP-159
   it('limits executable.ts to the checks of a file outside the project, which no project path guard covers', () => {
     const used = importsOf(join(SRC, 'shell/executable.ts')).filter(ref => /(^|\/)fsguard\.js$/u.test(ref.spec)).flatMap(ref => ref.names);
-    expect([...used].sort()).toEqual(['findOnPath', 'inspectExecutable', 'launcherTarget', 'physicalPath']);
+    expect([...used].sort()).toEqual(['diskIdentity', 'findOnPath', 'inspectExecutable', 'launcherTarget', 'physicalPath']);
   });
 
   // TP-159
   it('limits spawn.ts to the working folder under the temp root, which no project path guard covers, and the umask', () => {
     const used = importsOf(join(SRC, 'shell/spawn.ts')).filter(ref => !ref.typeOnly && /(^|\/)fsguard\.js$/u.test(ref.spec)).flatMap(ref => ref.names);
-    expect([...used].sort()).toEqual(['createWorkFolder', 'inspectTempRoot', 'removeWorkFolder', 'withUmask']);
+    expect([...used].sort()).toEqual(['createWorkFile', 'createWorkFolder', 'inspectTempRoot', 'removeWorkFolder', 'withUmask']);
   });
 
   // The archive decision is final: when the archive guard refuses a path, nothing is created or opened behind it.
@@ -560,8 +561,10 @@ describe('the package boundary: the activation sits in the cli, and the package 
   // TP-163
   it('exports the light entry, the lifecycle slots and the command doors', () => {
     expect(Object.keys(curation).sort()).toEqual([
-      'createHandlers', 'doctor', 'forget', 'install', 'loadCuration', 'parseCuratorModel', 'purge', 'runCurationCommand',
-      'runCurationWorker', 'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall',
+      // `init` takes a curator by name, and names the program that writes the lessons.
+      'chooseCurator', 'createHandlers', 'curatorNames', 'doctor', 'findCurator', 'forget', 'install', 'loadCuration',
+      'missingRunnerNote', 'openRunnerNote', 'parseCuratorModel', 'purge', 'runCurationCommand', 'runCurationWorker', 'runNotesCommand',
+      'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall', 'writerNote',
     ]);
   });
 

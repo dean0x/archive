@@ -3,9 +3,13 @@
 // through its async door in lookup.ts, so the hook path loads no secret scan, no lock and no SQLite.
 export { removeAnchorSibling, writeAnchorSibling } from './anchor.js';
 export { currentCursor, listDeletions, listRecentSessions, listSessions, readEvents, resolveCitation } from './api.js';
+export { agentSessionCounts } from './agents/counts.js';
+export type { AgentSessionCounts } from './agents/counts.js';
+export { sessionOrigins } from './agents/origin.js';
+export type { SessionOrigin } from './agents/origin.js';
 // The public resolver returns an active reference, not the internal location.
 export { checkActiveProject, checkActiveProject as resolveProject, isManagedProject, recheckProject, resolveHookProject, standaloneWorkerProject } from './project.js';
-export { countHookMiss } from './hook-misses.js';
+export { countHookMiss, countSkippedStart, removeSkippedStarts } from './hook-misses.js';
 export { checkSessionPath } from './hook-source.js';
 export type { SessionPath } from './hook-source.js';
 export { hasConsentMark, readConsent, writeConsentMark } from './capture/consent.js';
@@ -24,12 +28,12 @@ export type { AgentStart, AgentStartOptions } from './agents/start-hook.js';
 export { logHookError } from './errlog.js';
 export { storePath } from './guards.js';
 export {
-  addSession, appendFeedback, forgetSessions, letInSession, loadSecretScan, matchSessions, planForget, reindexArchive,
-  rerunRedaction, runAgentMcpServer, runMcpServer, searchRecall, showRecall,
+  addSession, appendFeedback, copyGroups, forgetSessions, letInSession, loadSecretScan, matchSessions, planForget,
+  reindexArchive, rerunRedaction, runAgentMcpServer, runMcpServer, searchRecall, showRecall,
 } from './lookup.js';
 export type { AgentServerOptions } from './mcp/agent.js';
 export type { AgentTable } from './agents/table.js';
 export type {
   AddReport, ForgetPlanned, ForgetReport, ForgetSelection, LetInReport, MatchReport, ReindexReport, RerunReport,
 } from './maintenance.js';
-export { checkClaudeDir, guardPath, readAnchorSibling } from './public-guards.js';
+export { checkClaudeDir, guardPath, projectFolders, readAnchorSibling } from './public-guards.js';

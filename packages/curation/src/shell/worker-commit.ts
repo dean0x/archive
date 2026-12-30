@@ -1,21 +1,22 @@
 import { ok } from '@internal/contract';
 import type { SessionId } from '@internal/contract';
 import type { RunMode } from '../core/curator-io.js';
-import { curationErr } from '../core/errors.js';
+import { curationErr, refusalsIn } from '../core/errors.js';
 import type { CurationErrorCode, ShellResult } from '../core/errors.js';
 import { linkedTo } from '../core/links.js';
 import type { LinkFacts } from '../core/links.js';
 import { deriveSlug } from '../core/promote.js';
 import { MAX_REASONS, refusal } from '../core/refusal.js';
-import type { Refusal, Refusals } from '../core/refusal.js';
-import { REVIEW_OP_PREFIX, applyCuratorDelta, maintainItem } from '../core/rules.js';
-import type { BatchEvidence, BoundCitation, ItemCounts, RuleItem } from '../core/rules.js';
+import type { Check, Refusal, Refusals } from '../core/refusal.js';
+import { REVIEW_OP_PREFIX, applyCuratorDelta, linksOf, maintainItem } from '../core/rules.js';
+import type { BatchEvidence, BoundCitation, ItemCounts, RuleItem, SourceGroup, SourceLink } from '../core/rules.js';
 import { crossedReviewThreshold } from '../core/schedule.js';
 import { generateItemId, linkFactsOf } from '../core/schema.js';
 import type { CuratorDelta, ItemFields, ItemId, ItemType } from '../core/schema.js';
 import type { ReadTx, WriteTx } from './db.js';
 import { loadItems } from './store.js';
 import type { ItemWrite, OpRecord, SignalWrite, StoredItem } from './store.js';
+import type { ReplyFacts } from './worker-facts.js';
 
 // Both plans read inside the writer transaction. A note that a rule refuses stays out with its linked notes, and the
 // other notes are planned again. Any other failure stops the whole step.
@@ -36,11 +37,22 @@ type RuleCode = keyof typeof RULE_REASONS;
 
 const isRuleCode = (code: string): code is RuleCode => Object.hasOwn(RULE_REASONS, code);
 
+/** The refusals that are no fault of the answer. A note with one stays out, and the step never fails for it. */
+const NO_FAULT: ReadonlySet<Check> = new Set<Check>(['rule-full', 'rule-older', 'rule-unseen']);
+
+/** The rule that refused one note: its code, and the reason that the log names. */
+interface Refused {
+  readonly code: RuleCode;
+  readonly reason: Refusal;
+}
+
 export interface DeltaPlanInput {
   readonly mode: RunMode;
   readonly deltas: readonly CuratorDelta[];
   /** The evidence of the batch that was sent. */
   readonly batch: ReadonlyMap<string, BatchEvidence>;
+  /** What the archive says about the sources of the named notes and the cited sessions. */
+  readonly facts: ReplyFacts;
   readonly nowMs: number;
   /** Six lowercase letters or digits, the end of a new item id. */
   readonly suffix: () => string;
@@ -98,12 +110,12 @@ function opOf(mode: RunMode, delta: CuratorDelta, itemId: ItemId, from: RuleItem
 
 /** The plan of the notes that stay, or the first of them that a rule refused. */
 type Pass =
-  | { readonly kind: 'refused'; readonly index: number; readonly code: RuleCode }
+  | ({ readonly kind: 'refused'; readonly index: number } & Refused)
   | ({ readonly kind: 'planned' } & Omit<DeltaPlan, 'refusals'>);
 
 /** The notes that are out: `refused` by a rule of their own, `linked` to one of those. */
 interface LeftOut {
-  readonly refused: ReadonlyMap<number, RuleCode>;
+  readonly refused: ReadonlyMap<number, Refused>;
   readonly linked: ReadonlySet<number>;
 }
 
@@ -111,12 +123,15 @@ interface LeftOut {
 function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[], out: LeftOut): ShellResult<Pass> {
   const known = new Map<ItemId, RuleItem>(live.map(item => [item.id, item]));
   const before = countsOf(known.values());
+  // A later note of the set sees the source links that an earlier one added, except those of a contradiction.
+  const links = new Map<ItemId, readonly SourceLink[]>(input.facts.links);
+  const contradicting = new Map<ItemId, readonly SessionId[]>(live.map(item => [item.id, item.contradictionSessions]));
   const items: ItemWrite[] = [];
   const signals: SignalWrite[] = [];
   const ops: OpRecord[] = [];
   for (const [index, delta] of input.deltas.entries()) {
     // The log of operations keeps one entry for each note that found no candidate place.
-    if (out.refused.get(index) === 'CURATION_CANDIDATE_FULL') ops.push({ op: 'candidate-full' });
+    if (out.refused.get(index)?.code === 'CURATION_CANDIDATE_FULL') ops.push({ op: 'candidate-full' });
     if (out.refused.has(index) || out.linked.has(index)) continue;
     let current: RuleItem | null = null;
     if (delta.kind !== 'add') {
@@ -124,7 +139,9 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       if (current === null) {
         const loaded = loadItems(tx, 'i.id = ?', [delta.itemId]);
         if (!loaded.ok) return loaded;
-        current = loaded.value[0] ?? null;
+        const [stored] = loaded.value;
+        current = stored ?? null;
+        if (stored !== undefined) contradicting.set(stored.id, stored.contradictionSessions);
       }
     }
     let newItemId: ItemId | undefined;
@@ -134,21 +151,26 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       newItemId = made.value;
     }
     const change = applyCuratorDelta(delta, current, {
-      batch: input.batch, counts: countsOf(known.values()), nowMs: input.nowMs,
+      mode: input.mode, batch: input.batch, counts: countsOf(known.values()), nowMs: input.nowMs,
+      sessions: input.facts.sessions, links: current === null ? [] : links.get(current.id) ?? [],
+      contradicting: current === null ? [] : contradicting.get(current.id) ?? [],
       ...(newItemId === undefined ? {} : { newItemId }),
     });
     if (!change.ok) {
       const { code } = change.error;
-      return isRuleCode(code) ? ok({ kind: 'refused', index, code }) : change;
+      if (!isRuleCode(code)) return change;
+      return ok({ kind: 'refused', index, code, reason: refusalsIn(change)?.reasons[0] ?? RULE_REASONS[code] });
     }
     const evidence = change.value.evidence.map(({ sessionId, seq }) => ({ sessionId, seq }));
+    const added = delta.kind === 'contradicted' ? [] : linksOf(change.value.evidence);
     for (const item of [change.value.item, change.value.replacement]) {
       if (item === undefined) continue;
       known.set(item.id, item);
+      links.set(item.id, [...(links.get(item.id) ?? []), ...added]);
       items.push({ kind: 'put', item, evidence });
     }
     ops.push(opOf(input.mode, delta, change.value.item.id, current, change.value.item));
-    signals.push(...signalsOf(delta, change.value.item.id, change.value.evidence));
+    signals.push(...signalsOf(delta, change.value.item.id, change.value.signalled));
   }
   return ok({ kind: 'planned', items, signals, ops, reviewCrossed: crossedReviewThreshold(before, countsOf(known.values())) });
 }
@@ -156,8 +178,8 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
 /** How many notes are out, and why, in the order of the notes. */
 function refusalsOf(count: number, out: LeftOut): Refusals {
   const reasons = Array.from({ length: count }, (_, index): readonly Refusal[] => {
-    const code = out.refused.get(index);
-    if (code !== undefined) return [RULE_REASONS[code]];
+    const own = out.refused.get(index);
+    if (own !== undefined) return [own.reason];
     return out.linked.has(index) ? [refusal('note-linked')] : [];
   }).flat();
   return { leftOut: reasons.length, reasons: reasons.slice(0, MAX_REASONS) };
@@ -165,24 +187,25 @@ function refusalsOf(count: number, out: LeftOut): Refusals {
 
 /**
  * Plan the deltas against the live items and the items that they name. A note that a rule refuses stays out with its
- * linked notes, and the plan starts again. When no note stays, and a note was refused for more than a missing
- * candidate place, the whole step fails with the code of the first such note, and the failure names why each note is out.
+ * linked notes, and the plan starts again. When no note stays, and a note was refused for a fault of the answer, the
+ * whole step fails with the code of the first such note, and the failure names why each note is out.
  */
 export function planDeltas(tx: WriteTx, input: DeltaPlanInput): ShellResult<DeltaPlan> {
   const live = loadItems(tx, 'i.state IN (?, ?)', LIVE);
   if (!live.ok) return live;
   const links: readonly LinkFacts[] = input.deltas.map(delta => linkFactsOf(delta));
-  const refused = new Map<number, RuleCode>();
+  const refused = new Map<number, Refused>();
   // Each pass that does not end the loop refuses one more note. So one pass for each note, and one more, are enough.
   for (let pass = 0; pass <= input.deltas.length; pass += 1) {
     const out: LeftOut = { refused, linked: linkedTo(links, new Set(refused.keys())) };
     const planned = planPass(tx, input, live.value, out);
     if (!planned.ok) return planned;
     if (planned.value.kind === 'refused') {
-      refused.set(planned.value.index, planned.value.code);
+      const { index, code, reason } = planned.value;
+      refused.set(index, { code, reason });
       continue;
     }
-    const failure = [...refused.values()].find(code => code !== 'CURATION_CANDIDATE_FULL');
+    const failure = [...refused.values()].find(({ reason }) => !NO_FAULT.has(reason.check))?.code;
     const refusals = refusalsOf(input.deltas.length, out);
     if (failure !== undefined && refused.size + out.linked.size === input.deltas.length) return curationErr(failure, refusals);
     const { items, signals, ops, reviewCrossed } = planned.value;
@@ -197,14 +220,20 @@ export interface MaintenancePlan {
   readonly ops: readonly OpRecord[];
 }
 
-/** The weekly maintenance: a candidate that is 60 days old and an item with no use for 90 days or two contradictions retire. */
-export function planMaintenance(tx: ReadTx, nowMs: number): ShellResult<MaintenancePlan> {
+/**
+ * The weekly maintenance: a candidate that is 60 days old and an item with no use for 90 days or two contradictions
+ * retire. `sessions` says which contradiction sessions count, and which of them are copies.
+ */
+export function planMaintenance(
+  tx: ReadTx, nowMs: number, sessions: ReadonlyMap<SessionId, SourceGroup>,
+): ShellResult<MaintenancePlan> {
   const loaded = loadItems(tx, 'i.state IN (?, ?, ?)', MAINTAINED);
   if (!loaded.ok) return loaded;
   const items: ItemWrite[] = [];
   const ops: OpRecord[] = [];
   for (const item of loaded.value) {
-    const next = maintainItem(item, nowMs, { lastUsedAtMs: item.lastUsedAtMs, contradictionSessions: item.contradictionSessions });
+    const { lastUsedAtMs, contradictionSessions } = item;
+    const next = maintainItem(item, nowMs, { lastUsedAtMs, contradictionSessions, sessions });
     if (!next.ok) return next;
     if (next.value.state === item.state) continue;
     items.push({ kind: 'put', item: next.value });

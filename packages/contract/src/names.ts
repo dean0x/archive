@@ -53,7 +53,10 @@ export const NAMES = Object.freeze({
   gitWorktreesDir: 'worktrees',
   claudeDir: '.claude',
   claudeProjectsDir: 'projects',
-  claudeSkillsDir: 'skills',
+  /** The folder of a project that other agents read their skills from. */
+  agentsDir: '.agents',
+  /** The folder of the skills, in the folder of Claude Code and in the one of other agents. */
+  skillsDir: 'skills',
   settingsLocal: 'settings.local.json',
   subagentsDir: 'subagents',
   subagentPrefix: 'agent-',
@@ -61,6 +64,7 @@ export const NAMES = Object.freeze({
   curationWorkerCommand: 'curation-worker',
   claudeProjectDirEnv: 'CLAUDE_PROJECT_DIR',
   claudeConfigDirEnv: 'CLAUDE_CONFIG_DIR',
+  codexHomeEnv: 'CODEX_HOME',
   projectRootEnv: 'ARCHIVE_PROJECT_ROOT',
   consentFileEnv: 'ARCHIVE_CONSENT_FILE',
   compileCacheDir: 'compile-cache',
@@ -75,6 +79,7 @@ export const NAMES = Object.freeze({
   wakeFlag: 'wake',
   // The count of the hook events that had no session path.
   hookMisses: 'hook-misses.json',
+  skippedStarts: 'skipped-starts.json',
   // The machine folder is not `.archive`, because a folder with that name is the sign of a project.
   machineDir: '.archive-machine',
   machineFile: 'machine.json',

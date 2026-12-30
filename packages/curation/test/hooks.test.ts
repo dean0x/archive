@@ -5,11 +5,12 @@ import { ERROR_CODES, NAMES, err, ok } from '@internal/contract';
 import type { HookEvent, ProjectRef, Result } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HINT_FILE, HINT_WINDOW_MS, INDEX_FILE, MARKER_FILE, MARKER_WINDOW_MS, encodeHint, encodeMarker } from '../src/core/hook-files.js';
+import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import { TRIGGER_GAP } from '../src/core/schedule.js';
 import { CURATION_HOOK_BUDGET_MS, createCurationHandlers, startNoteJob } from '../src/shell/hooks.js';
 import type { HookArchive, LaunchRequest } from '../src/shell/hooks.js';
 import { archive } from '../src/shell/ports.js';
-import { emptyRoot } from '../../../tests/helpers/archive-project.js';
+import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { closeAll, commitItems, openFixtureStore, put } from './fixtures/curation-store.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import { hookFs } from './fixtures/fs-spy.js';
@@ -39,6 +40,7 @@ const HOOK_EVENTS_ALL: readonly HookEvent[] = ['SessionStart', 'Stop', 'StopFail
 function counting(): { readonly archive: HookArchive; readonly calls: string[] } {
   const calls: string[] = [];
   const wrapped: HookArchive = {
+    countSkippedStart: p => { calls.push('countSkippedStart'); return realArchive.countSkippedStart(p); },
     currentCursor: p => { calls.push('currentCursor'); return realArchive.currentCursor(p); },
     guardPath: (p, rel, mode) => { calls.push('guardPath'); return realArchive.guardPath(p, rel, mode); },
     readAnchorSibling: (p, name) => { calls.push('readAnchorSibling'); return realArchive.readAnchorSibling(p, name); },
@@ -533,7 +535,30 @@ describe('what a hook gives back', () => {
 
       expectQuiet(rig);
 
-      expect(calls).toEqual(['readAnchorSibling']);
+      // The two records of a runner, and nothing else.
+      expect(calls).toEqual(['readAnchorSibling', 'readAnchorSibling']);
+    });
+
+    it('reads the second record only when the record of Claude Code is not there', () => {
+      const { archive: watched, calls } = counting();
+      const rig = ready(9, { archive: watched });
+
+      rig.call('SessionStart', { source: 'startup' });
+
+      expect(calls.filter(call => call === 'readAnchorSibling')).toHaveLength(1);
+    });
+
+    // What the second record holds is not the matter of a hook: the worker reads it.
+    it.each([
+      ['an open choice', encodeRunnerRecord({ kind: 'open', names: ['claude-code', 'codex'] })],
+      ['a damaged text', new TextEncoder().encode('{')],
+    ])('starts the worker for a project whose only record is the second one, with %s', (_name, bytes) => {
+      const rig = ready(9, { installed: false });
+      unwrap(archive.writeAnchorSibling(rig.project.project, RUNNER_RECORD_NAME, bytes));
+
+      expect(rig.call('SessionStart', { source: 'startup' }).ok).toBe(true);
+
+      expect(rig.launches).toHaveLength(1);
     });
 
     it('does nothing for a project with no curation folder', () => {
@@ -576,6 +601,7 @@ describe('the deadline of one hook', () => {
   function slow(rig: () => Rig, costs: Partial<Record<keyof HookArchive, number>>, paths?: string[]): HookArchive {
     const spend = (name: keyof HookArchive): void => { rig().time.monoMs += costs[name] ?? 0; };
     return {
+      countSkippedStart: p => { spend('countSkippedStart'); return hookArchive.countSkippedStart(p); },
       currentCursor: p => { spend('currentCursor'); return hookArchive.currentCursor(p); },
       guardPath: (p, rel, mode) => {
         paths?.push(rel);
@@ -712,8 +738,9 @@ describe('the files that a hook writes', () => {
 
     rig.call('SessionStart', { source: 'startup' });
 
+    // A hook that is in time does not call the count of the skipped starts.
     expect(new Set(calls)).toEqual(new Set(['readAnchorSibling', 'guardPath', 'currentCursor']));
-    expect(Object.keys(hookArchive).sort()).toEqual(['currentCursor', 'guardPath', 'readAnchorSibling']);
+    expect(Object.keys(hookArchive).sort()).toEqual(['countSkippedStart', 'currentCursor', 'guardPath', 'readAnchorSibling']);
     expect(Object.keys(hookArchive).every(name => name in archive)).toBe(true);
   });
 });

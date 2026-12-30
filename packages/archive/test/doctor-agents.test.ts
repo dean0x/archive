@@ -1,0 +1,367 @@
+import {
+  chmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { join, sep } from 'node:path';
+import { NAMES, ok } from '@internal/contract';
+import type { ProjectRef, SessionId } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
+import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
+import { writeCache } from '../src/agents/cache.js';
+import type { CacheEntry, KeptCounts } from '../src/agents/cache.js';
+import { coverAllAgents } from '../src/agents/decision.js';
+import { coverText, readDecision } from '../src/agents/decision-read.js';
+import { sessionIdFor } from '../src/agents/identity.js';
+import { AGENT_TABLE } from '../src/agents/table.js';
+import type { AgentTable } from '../src/agents/table.js';
+import { archivePath } from '../src/guards.js';
+import { setUpEntries } from '../src/install/agent-entries.js';
+import { doctor } from '../src/install/doctor.js';
+import type { DoctorOptions } from '../src/install/doctor.js';
+import { install } from '../src/install/install.js';
+import { listProject } from '../src/install/machine-file.js';
+import { writeProjectMode } from '../src/install/project-mode.js';
+import { withLock } from '../src/lock.js';
+import { checkActiveProject } from '../src/project.js';
+import { appendHeld } from '../src/store/held.js';
+
+// Each call goes to the real function, and its path stays on record.
+vi.mock('node:fs', { spy: true });
+const forgetOpened = (): void => { vi.mocked(openSync).mockClear(); vi.mocked(readFileSync).mockClear(); };
+/** The paths below `folder` that were opened or read since the last `forgetOpened`. */
+const openedBelow = (folder: string): readonly string[] =>
+  [...vi.mocked(openSync).mock.calls, ...vi.mocked(readFileSync).mock.calls]
+    .map(call => String(call[0])).filter(path => path.startsWith(folder + sep));
+
+let home: string;
+let entry: string;
+let node: string;
+let p: ProjectRef;
+let fakes: FakeAgents;
+const made: string[] = [];
+
+const scratch = (prefix: string): string => {
+  const path = realpathSync(mkdtempSync(join(homedir(), prefix)));
+  made.push(path);
+  return path;
+};
+
+beforeEach(() => {
+  home = scratch('agents-home-');
+  const bin = scratch('agents-bin-');
+  [node, entry] = [join(bin, 'node'), join(bin, 'bin.js')];
+  for (const path of [node, entry]) writeFileSync(path, '', { mode: 0o755 });
+  fakes = installFakeAgents(['codex', 'pi']);
+  const root = initializedRoot(false);
+  made.push(root);
+  p = unwrap(checkActiveProject(root));
+  unwrap(install(p));
+});
+afterEach(() => {
+  for (const path of made.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+const table = (...keys: string[]): AgentTable => AGENT_TABLE.map(row => keys.includes(row.key) ? { ...row, active: true } : row);
+const TABLE = table('codex', 'pi');
+const options = (over: Partial<DoctorOptions> = {}): DoctorOptions =>
+  ({ probe: () => ok(undefined), env: { HOME: home, PATH: fakes.dir }, node, entry, table: TABLE, ...over });
+const report = (over: Partial<DoctorOptions> = {}) => unwrap(doctor(p, options(over)));
+const notes = (over: Partial<DoctorOptions> = {}): readonly string[] => report(over).otherAgentsNotes ?? [];
+const agent = (key: string, over: Partial<DoctorOptions> = {}) => report(over).otherAgents?.agents.find(one => one.agent === key);
+
+const present = (...folders: string[]): void => {
+  for (const folder of folders) mkdirSync(join(home, folder), { recursive: true, mode: 0o755 });
+};
+const setUp = () => unwrap(setUpEntries(p, {
+  env: { HOME: home, PATH: fakes.dir }, source: { node, entry }, table: TABLE, noWait: true,
+}));
+/** A project that `init` joined: decision, list and entries. */
+const join_ = (): void => {
+  unwrap(coverAllAgents(p, { table: TABLE }));
+  unwrap(listProject(p, home));
+  setUp();
+};
+const decisionFile = (): string => join(p.root, archivePath(NAMES.agentsFile));
+const turnOff = (...off: string[]): void => {
+  const read = readDecision(p);
+  const agents = read.state === 'valid' ? read.decision.agents : {};
+  writeFileSync(decisionFile(), JSON.stringify({ v: 1, agents, off }), { mode: 0o600 });
+};
+const coverOf = (key: string): string => {
+  const read = readDecision(p);
+  return coverText(read.state === 'valid' ? read.decision.agents[key] : undefined);
+};
+const counts = (key: string, over: Partial<KeptCounts> = {}): KeptCounts => ({
+  cover: coverOf(key), stored: 0, waiting: 0, folderGone: 0, noAnswer: 0, held: 0, overLimit: 0, tooLarge: 0, unknownRows: 0,
+  ...over,
+});
+const AT = '2026-12-29T10:00:00.000Z';
+const sessionId = (name: string): SessionId =>
+  unwrap(sessionIdFor('reader', 'codex' as Parameters<typeof sessionIdFor>[1], name));
+const held = (names: readonly string[]): Map<string, CacheEntry> => new Map(names.map((name, at) => [
+  at.toString(16).padStart(32, '0'),
+  { kind: 'ours', id: sessionId(name), start: AT, from: [], state: 'held', sig: '', cover: '', pass: '' },
+]));
+const cache = (kept: Record<string, KeptCounts>, sessions = new Map<string, CacheEntry>()): void => {
+  unwrap(writeCache(p, { sessions, folders: [], stamp: AT, counts: kept, listed: new Set(sessions.keys()) }));
+};
+const older = (count: number, product = 'Codex'): string => count === 1
+  ? `1 older ${product} session is not in the archive. To add it, run: archive init`
+  : `${count} older ${product} sessions are not in the archive. To add them, run: archive init`;
+const heldLine = (name: string): string =>
+  `A session is like a forgotten one, so it is not stored. To store it, run: archive add --held ${sessionId(name)}`;
+const NOT_LISTED = 'This project is not on the list of this machine, so the other agents do not get its history. Run archive init.';
+const snapshot = (...roots: string[]): Record<string, string> => Object.fromEntries(roots.flatMap(root =>
+  readdirSync(root, { recursive: true, encoding: 'utf8', withFileTypes: true }).filter(found => !found.isDirectory())
+    .map(found => join(found.parentPath, found.name)).map(path => [path, readFileSync(path, 'base64')])));
+
+describe('the older sessions that wait', () => {
+  beforeEach(() => {
+    present('.codex/sessions', '.pi/agent/sessions');
+    join_();
+  });
+
+  it.each([1, 3])('gives one line for %d of an active agent', count => {
+    cache({ codex: counts('codex', { waiting: count }), pi: counts('pi') });
+
+    expect(notes()).toEqual([older(count)]);
+  });
+
+  it('gives one line for each agent that has some', () => {
+    cache({ codex: counts('codex', { waiting: 2 }), pi: counts('pi', { waiting: 1 }) });
+
+    expect(notes()).toEqual([older(2), older(1, 'Pi')]);
+  });
+
+  it('gives none for an agent that is off', () => {
+    cache({ codex: counts('codex', { waiting: 2 }) });
+    turnOff('codex');
+
+    expect(notes().filter(line => line.includes('older'))).toEqual([]);
+  });
+});
+
+describe('the held sessions', () => {
+  beforeEach(() => {
+    present('.codex/sessions');
+    join_();
+  });
+
+  it('gives one line for each', () => {
+    cache({}, held(['one', 'two']));
+
+    expect(notes()).toEqual([heldLine('one'), heldLine('two')]);
+  });
+
+  it('gives at most 10 lines and then the count of the rest', () => {
+    const names = Array.from({ length: 13 }, (_, at) => `thread-${at}`);
+    cache({}, held(names));
+
+    expect(notes()).toEqual([...names.slice(0, 10).map(heldLine), 'and 3 more']);
+    expect(report().otherAgents?.held).toEqual({ ids: names.slice(0, 10).map(sessionId), count: 13 });
+  });
+
+  it('gives no line for a session that the person let in', () => {
+    cache({}, held(['one', 'two']));
+    unwrap(appendHeld(p, [{ v: 1, let_in: sessionId('one') }]));
+
+    expect(notes()).toEqual([heldLine('two')]);
+    expect(report().otherAgents?.held).toEqual({ ids: [sessionId('two')], count: 1 });
+  });
+
+  it('says that no new session is stored while the held list can not be read', () => {
+    writeFileSync(join(p.root, archivePath('held.jsonl')), 'not a line\n', { mode: 0o600 });
+
+    expect(notes()).toEqual(['held.jsonl has a line that can not be read, so no new session of another agent is stored.']);
+  });
+});
+
+describe('the state of the project', () => {
+  beforeEach(() => present('.codex/sessions'));
+
+  it('says that the decision file can not be read', () => {
+    join_();
+    writeFileSync(decisionFile(), '{', { mode: 0o600 });
+
+    expect(notes()).toEqual(['agents.json can not be read, so the archive stores no session of another agent.']);
+  });
+
+  it('says that the project is not on the list of this machine', () => {
+    unwrap(coverAllAgents(p, { table: TABLE }));
+
+    expect(notes()).toContain(NOT_LISTED);
+  });
+
+  it('keeps only the line of the machine file when that file is not safe to use', () => {
+    join_();
+    chmodSync(join(home, NAMES.machineDir, NAMES.machineFile), 0o666);
+
+    expect(notes()).toEqual(['The machine file is not safe to use, so no entry of another agent is changed.']);
+  });
+
+  it('gives no line about the list while no other agent is active, or all are off', () => {
+    expect(notes({ table: AGENT_TABLE })).not.toContain(NOT_LISTED);
+    unwrap(coverAllAgents(p, { table: TABLE }));
+    turnOff('codex', 'pi');
+
+    expect(notes()).not.toContain(NOT_LISTED);
+  });
+
+  it('says that the off list does not stop Claude Code', () => {
+    join_();
+    turnOff('claude-code');
+
+    expect(notes()).toEqual([
+      'The entry claude-code in the off list of agents.json does not stop Claude Code. To stop it, run: archive uninstall',
+    ]);
+  });
+
+  it('gives no field and none of these lines in a managed project', () => {
+    join_();
+    cache({ codex: counts('codex', { waiting: 2 }) }, held(['one']));
+    unwrap(withLock(p, 0, 2_000, () => writeProjectMode(p, true)));
+    p = unwrap(checkActiveProject(p.root));
+
+    expect([report().otherAgents, report().otherAgentsNotes]).toEqual([undefined, undefined]);
+  });
+});
+
+describe('the field of the other agents', () => {
+  it('has one item for each agent of the table but Claude Code, in the production table none active', () => {
+    const field = report({ table: AGENT_TABLE }).otherAgents;
+
+    expect(field?.agents.map(one => one.agent)).toEqual(AGENT_TABLE.map(row => row.key).filter(key => key !== 'claude-code'));
+    expect(field?.agents.filter(one => one.state !== 'not-read')).toEqual([]);
+    expect(field).toMatchObject({ lastRead: null, held: { ids: [], count: 0 } });
+    expect(field?.agents.find(one => one.agent === 'codex'))
+      .toEqual({ agent: 'codex', found: 'not-found', state: 'not-read', class: 2, proof: null });
+  });
+
+  it('gives the words and the counts of an active agent, and null with no count', () => {
+    present('.codex/sessions', '.pi/agent/sessions');
+    join_();
+    cache({ codex: counts('codex', { stored: 4, waiting: 1, tooLarge: 2 }) });
+
+    expect(report().otherAgents?.lastRead).toBe(AT);
+    expect(agent('codex')).toEqual({
+      agent: 'codex', found: 'found', state: 'active', class: 2, proof: null, entry: { mcp: 'ours' },
+      stored: 4, waiting: 1, folderGone: 0, noAnswer: 0, overLimit: 0, tooLarge: 2, unknownRows: 0,
+    });
+    expect(agent('pi')).toMatchObject({ stored: null, waiting: null, tooLarge: null });
+  });
+
+  it('gives the proven version of a row that has one', () => {
+    const proven = TABLE.map(row => row.key === 'codex' ? { ...row, proof: '1.2.3' } : row);
+
+    expect(agent('codex', { table: proven })?.proof).toBe('1.2.3');
+  });
+
+  it('gives off for an agent that is off, with no entry and no count', () => {
+    present('.codex/sessions');
+    join_();
+    turnOff('codex');
+
+    expect(agent('codex')).toEqual({ agent: 'codex', found: 'found', state: 'off', class: 2, proof: null });
+  });
+});
+
+describe('the word of an entry', () => {
+  const piFile = (): string => join(home, '.pi/agent/mcp.json');
+  const word = (key: string, over: Partial<DoctorOptions> = {}) => agent(key, over)?.entry?.mcp;
+
+  beforeEach(() => present('.codex/sessions', '.pi/agent/sessions'));
+
+  it('is none with no entry and ours after init, by program and by file', () => {
+    expect([word('codex'), word('pi')]).toEqual(['none', 'none']);
+
+    join_();
+
+    expect([word('codex'), word('pi')]).toEqual(['ours', 'ours']);
+  });
+
+  it('is changed, then taken-out', () => {
+    join_();
+    writeFileSync(piFile(), '{"mcpServers":{"archive":{"command":"other"}}}');
+    writeFileSync(join(home, '.codex/config.toml'), '[mcp_servers.archive]\ncommand = "other"\nargs = []\n');
+    expect([word('codex'), word('pi')]).toEqual(['changed', 'changed']);
+
+    writeFileSync(piFile(), '{"mcpServers":{}}');
+    writeFileSync(join(home, '.codex/config.toml'), '');
+    expect([word('codex'), word('pi')]).toEqual(['taken-out', 'taken-out']);
+  });
+
+  it('is not-ours for an entry that this tool did not write', () => {
+    writeFileSync(piFile(), '{"mcpServers":{"archive":{"command":"other"}}}');
+
+    expect(word('pi')).toBe('not-ours');
+  });
+
+  it('is program-gone when the program of our entry is not there', () => {
+    join_();
+    rmSync(node);
+
+    expect([word('codex'), word('pi')]).toEqual(['program-gone', 'program-gone']);
+  });
+
+  it('is unknown with no program to ask, a file that can not be read, and no agent folder is none', () => {
+    writeFileSync(piFile(), '{');
+    expect([word('codex', { env: { HOME: home, PATH: '' } }), word('pi')]).toEqual(['unknown', 'unknown']);
+
+    rmSync(join(home, '.pi'), { recursive: true });
+    expect(word('pi')).toBe('none');
+  });
+
+  it('starts each program one time for each entry', () => {
+    join_();
+    const before = fakes.calls().length;
+
+    report();
+
+    expect(fakes.calls().slice(before).map(call => call.argv.slice(0, 2))).toEqual([['mcp', 'get']]);
+  });
+
+  it('starts no program and opens no settings file for an agent that is not active', () => {
+    join_();
+    const before = fakes.calls().length;
+    const unreadable = join(home, '.codex/config.toml');
+    writeFileSync(unreadable, 'x');
+    chmodSync(unreadable, 0o000);
+    forgetOpened();
+
+    report({ table: AGENT_TABLE });
+
+    // The record holds what the report opens: files of the project, and none of either agent.
+    expect(openedBelow(p.root).length).toBeGreaterThan(0);
+    expect([...openedBelow(join(home, '.codex')), ...openedBelow(join(home, '.pi'))]).toEqual([]);
+    chmodSync(unreadable, 0o600);
+    expect(fakes.calls().length).toBe(before);
+  });
+});
+
+describe('what the report never holds', () => {
+  const PRIVATE = 'invented-private-words';
+
+  it('holds no text of a session or of settings, no path of another project, and changes no byte', () => {
+    present('.codex/sessions', '.pi/agent/sessions');
+    join_();
+    writeFileSync(join(home, '.codex/sessions', `rollout-${PRIVATE}.jsonl`), `{"text":"${PRIVATE}"}\n`);
+    writeFileSync(join(home, '.pi/agent/mcp.json'), `{"mcpServers":{"archive":{"command":"${PRIVATE}"}}}`);
+    const other = initializedRoot(false);
+    made.push(other);
+    const otherRef = unwrap(checkActiveProject(other));
+    unwrap(install(otherRef));
+    unwrap(listProject(otherRef, home));
+    cache({ codex: counts('codex', { waiting: 1, tooLarge: 1 }) }, new Map<string, CacheEntry>([
+      ['a'.repeat(32), { kind: 'large', sig: 'b'.repeat(64), name: `rollout-${PRIVATE}.jsonl.zst` }],
+    ]));
+    const before = snapshot(home, p.root);
+
+    const text = JSON.stringify(report());
+
+    expect([text.includes(PRIVATE), text.includes(other), text.includes(home), text.includes(p.root)])
+      .toEqual([false, false, false, false]);
+    expect(snapshot(home, p.root)).toEqual(before);
+  });
+});

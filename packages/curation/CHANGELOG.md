@@ -5,10 +5,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `openRunnerNote` gives the line that `init` prints while no program is set to write the lessons.
+- `missingRunnerNote` gives the line that `init` prints while the set program is gone: not on the search path, and not at its recorded place.
+- `curatorNames` gives the names that `init --curator` takes. `findCurator` checks that the program of a name is there, and `chooseCurator` sets it.
+- `sessionLessons` gives the lessons of a project to the server of another agent, and `triggerNoteJob` starts the worker for it.
+- `init --curator` can set the program that writes the lessons. This version can use only `claude-code`.
+- `writerNote` gives the line that names the program and the company that get excerpts of the sessions.
+- The report of `doctor` has the field `runner`, the state of the program that writes the lessons.
+- A hook that has no time left to start the worker counts the skipped start. A fault of that write changes nothing for the hook.
+- A worker that a hook starts gets `CODEX_HOME`.
+- `promote` also writes the skill to `.agents/skills/<name>/SKILL.md`, the folder that other agents read. It never changes a file that is there, and its report says what happened to the second file.
+- `status` says what waits among the sessions of other agents: older sessions that `archive init` adds, sessions with too many events, and rows that this version cannot read. No other agent is active in this version, so these lines do not show yet.
+- `status` names the second file of each promoted skill that a purge left.
+
+### Changed
+
+- `doctor` gives `setup` as `ok` while no program is set in a stand-alone project, when the store and the old ledger are good.
+- `status` names `archive init --curator claude-code` for a set program that this version cannot use.
+- With no program set, the install of a Git project now succeeds with no `claude` file on the search path. The lessons wait until Claude Code is there and signed in.
+- The first run takes the ten sessions with the newest start, not the ten newest captures. It passes the messages that the other sessions have at that time.
+- The weekly review changes only a note whose messages it read.
+- Each excerpt that goes to the model now has its time and the name of its agent program.
+- The worker passes a session of another agent that it cannot read, and goes on. `status` lists it with the parked batches.
+- `status` names the program that writes the lessons, and says why the lessons wait.
+- With no curator set, `status` names `archive init`, except in a managed project.
+- The message of `CURATION_VERSION` is now "The model command or its version is not supported."
+- An older message no longer changes a note that a newer message of yours supports. A contradiction does not count as support. The worker leaves such a change out and saves the rest of the answer.
+- A call while signed out no longer uses a part of the daily allowance.
+
 ### Fixed
 
 - `runNotesCommand` now gives the code `INTERNAL` when a read of the notes fails.
 - `status` and `doctor` now name the 24-hour limit when it ends later than the UTC day.
+- On Linux, in rare cases a command said that the project is not active when it was active.
 
 ## [0.2.0] - 2026-12-28
 

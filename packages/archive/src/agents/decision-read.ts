@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { err, ok, parseDecisionFile, parseJson } from '@internal/contract';
-import type { DecisionFile, ProjectRef, Result } from '@internal/contract';
+import type { AgentDecision, DecisionFile, ProjectRef, Result } from '@internal/contract';
 import { readPrivate } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { isManagedOnDisk } from '../project.js';
@@ -25,6 +25,9 @@ export function readDecisionBytes(p: ProjectRef): Result<Buffer | null> {
   return !bytes.ok && bytes.error.code === 'NOT_FOUND' ? ok(null) : bytes;
 }
 
+/** The entry of an agent as text. A scan keeps it, so that a later reader sees whether the entry changed. */
+export const coverText = (entry: AgentDecision | undefined): string => JSON.stringify(entry) ?? '';
+
 export function decodeDecision(bytes: Buffer): Result<DecisionFile> {
   if (!isUtf8(bytes)) return err('UNTRUSTED_FILE');
   const json = parseJson(bytes.toString('utf8'));
@@ -41,4 +44,9 @@ export function readDecision(p: ProjectRef): DecisionRead {
   if (bytes.value === null) return { state: 'absent' };
   const file = decodeDecision(bytes.value);
   return file.ok ? { state: 'valid', decision: file.value } : { state: 'damaged' };
+}
+
+/** May this agent be used? Not in a managed project, not with a damaged file, and not when `off` names the agent. */
+export function mayUse(read: DecisionRead, agent: string): boolean {
+  return read.state === 'absent' || (read.state === 'valid' && !read.decision.off.includes(agent));
 }
