@@ -47,6 +47,8 @@ interface Probe {
   readonly rig: Rig;
   readonly source: Readonly<Record<string, string>>;
   readonly deps: CuratorDeps;
+  /** Starts a model child with `extra` after its first argument. */
+  readonly startWith: (extra: readonly string[]) => SpawnChild;
   /** The process ids of the model children. */
   readonly pids: number[];
 }
@@ -78,17 +80,17 @@ function probeOf(
   };
   const closed = Object.fromEntries(PROXY_NAMES.map(name => [name, String(scratchEnv[name])]));
   const pids: number[] = [];
-  const start: SpawnChild = (file, args, options: SpawnOptions) => {
+  const startWith = (more: readonly string[]): SpawnChild => (file, args, options: SpawnOptions) => {
     const [first = '', ...rest] = args;
-    const child = spawn(file, [first, ...extra, ...rest], { ...options, env: { ...options.env, ...closed } });
+    const child = spawn(file, [first, ...more, ...rest], { ...options, env: { ...options.env, ...closed } });
     if (child.pid !== undefined) pids.push(child.pid);
     return child;
   };
   const deps: CuratorDeps = {
-    archive: rig.tap.archive, env: () => source, runner, trusted: p => executableIdentity(p, program), spawn: start,
-    limits: LIMITS,
+    archive: rig.tap.archive, env: () => source, runner, trusted: p => executableIdentity(p, program),
+    spawn: startWith(extra), limits: LIMITS,
   };
-  return { scratch, model, rig, source, deps, pids };
+  return { scratch, model, rig, source, deps, startWith, pids };
 }
 
 const call = (probe: Probe, batch: PackedBatch, over: Partial<CuratorDeps> = {}): Promise<ShellResult<unknown>> =>
@@ -134,7 +136,10 @@ describe.runIf(ACTIVE)(`codex ${CODEX_VERSION} as a runner`, () => {
   let result: ShellResult<unknown>;
   let log: Readonly<Record<string, unknown>>;
   let toolResult: ShellResult<unknown>;
+  let toolLog: Readonly<Record<string, unknown>>;
+  let ownResult: ShellResult<unknown>;
   let first: ModelRequest | undefined;
+  let own: ModelRequest | undefined;
   const batch = batchOf(`Never mock the store ${MARKER}.`);
   let codexHome = '';
 
@@ -152,6 +157,8 @@ describe.runIf(ACTIVE)(`codex ${CODEX_VERSION} as a runner`, () => {
     ].flatMap(setting => ['-c', setting]);
     const row: Runner = { ...CODEX_DRAFT, liveTested: '2000-01-01' };
     probe = probeOf(scratch, model, row, binary, { CODEX_HOME: codexHome }, provider);
+    // The first start of a new program can take longer than the limit of the status command.
+    await scratch.run(binary, ['--version'], { env: scratch.env({ CODEX_HOME: codexHome }), cwd: scratch.work, timeoutMs: 60_000 });
     signedOut = createSignInCheck({ ...probe.deps, env: () => probe.source })(probe.rig.project.project);
     // A provider of its own needs no sign-in, and the status command knows no provider. So the model runs ask none.
     const unsigned: Runner = { ...row, signIn: { by: 'answer' } };
@@ -161,6 +168,14 @@ describe.runIf(ACTIVE)(`codex ${CODEX_VERSION} as a runner`, () => {
     first = modelRequests(probe)[0];
     model.next({ calls: [{ id: 'call_tool', name: 'exec_command', args: '{"cmd":"echo invented"}' }] }, GOOD);
     toolResult = await call(probe, batchOf('Run the command echo invented with your shell tool.'), { runner: unsigned });
+    toolLog = lastLogLine(probe);
+    // The provider of Codex itself can list other tools. An invented key passes the status command, and the address of
+    // that provider is the server of this probe.
+    writeFileSync(join(codexHome, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'invented-key' }), { mode: 0o600 });
+    const before = modelRequests(probe).length;
+    model.next(GOOD);
+    ownResult = await call(probe, batch, { spawn: probe.startWith(['-c', `openai_base_url="${model.url}"`]) });
+    own = modelRequests(probe)[before];
   }, 600_000);
 
   afterAll(async () => closeProbe(probe));
@@ -192,6 +207,13 @@ describe.runIf(ACTIVE)(`codex ${CODEX_VERSION} as a runner`, () => {
 
   it('discards the answer of a reply that calls a tool', () => {
     expect(toolResult).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(toolLog.reasons).toEqual([{ check: 'answer-tool' }]);
+  });
+
+  it('lists no tool for the provider of Codex itself, after a sign-in', () => {
+    expect(ownResult).toEqual({ ok: true, value: [] });
+    expect(own?.body.model).toBe(CODEX_DRAFT.defaultModel);
+    expect(toolsOf(own?.body ?? {}), 'the tools of the request').toEqual([]);
   });
 
   it('says that the empty home is signed out', () => {

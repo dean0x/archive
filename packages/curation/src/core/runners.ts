@@ -121,7 +121,8 @@ export const CLAUDE_CODE: Runner = Object.freeze({
   }),
   signIn: Object.freeze({ by: 'answer' }),
   output: Object.freeze({ isToolLine: () => false, read: readEnvelope }),
-  liveTested: '2026-12-17',
+  // The last day of the measured calls that the daily estimate comes from.
+  liveTested: '2026-12-28',
 });
 
 // ---- Codex ----
