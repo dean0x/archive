@@ -8,7 +8,7 @@ import { homeOf, realFolder } from '../agents/served.js';
 import { AGENT_TABLE, isHomePath } from '../agents/table.js';
 import type { AgentRow, AgentTable } from '../agents/table.js';
 import { statPath } from '../fsx.js';
-import { gitWorktrees } from '../git.js';
+import { workFoldersOf } from '../git.js';
 import { isManagedOnDisk } from '../project.js';
 import { agentHookCommand, hookParts, insideRoot, shellQuote, storedAgentHookParts } from './hook-command.js';
 import type { HookCommandParts, HookCommandSource } from './hook-command.js';
@@ -232,12 +232,10 @@ const realOf = (path: string): string => {
   }
 };
 
-/** A root with no Git folder has no worktree, and Git is not asked: it could answer for a repository above it. */
+/** The work folders of the project as real paths, or undefined when they are not known. */
 function workFolders(root: string): readonly string[] | undefined {
-  const git = statPath(join(root, NAMES.gitDir));
-  if (git.ok && git.value === undefined) return [root];
-  const listed = gitWorktrees(root);
-  return listed.ok ? [root, ...listed.value.map(realOf)] : undefined;
+  const folders = workFoldersOf(root);
+  return folders.ok ? folders.value.map(realOf) : undefined;
 }
 
 const callOf = (root: string, home: string, options: EntryOptions): Call =>

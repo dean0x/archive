@@ -36,4 +36,4 @@ export type { AgentTable } from './agents/table.js';
 export type {
   AddReport, ForgetPlanned, ForgetReport, ForgetSelection, LetInReport, MatchReport, ReindexReport, RerunReport,
 } from './maintenance.js';
-export { checkClaudeDir, guardPath, readAnchorSibling } from './public-guards.js';
+export { checkClaudeDir, guardPath, projectFolders, readAnchorSibling } from './public-guards.js';

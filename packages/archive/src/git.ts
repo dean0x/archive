@@ -197,6 +197,17 @@ export function gitWorktrees(root: string): Result<readonly string[]> {
   return ok(folders);
 }
 
+/**
+ * The folders that hold the content of a project: its root and each linked worktree. A root with no Git folder has
+ * only itself, and Git is not asked: it could answer for a repository above it.
+ */
+export function workFoldersOf(root: string): Result<readonly string[]> {
+  const git = statPath(join(root, NAMES.gitDir));
+  if (git.ok && git.value === undefined) return ok([root]);
+  const listed = gitWorktrees(root);
+  return listed.ok ? ok([...new Set([root, ...listed.value])]) : listed;
+}
+
 /** `ls-files` can start the file monitor of the repository that it reads, so the monitor is off for this call. */
 export function gitTracked(root: string, relativePath: string): Result<boolean> {
   const git = runGit(root, ['-c', 'core.fsmonitor=false', '--literal-pathspecs', 'ls-files', '-z', '--', relativePath]);

@@ -11,10 +11,11 @@ The archive API is private to this workspace. Import it from `@internal/archive`
 Use `checkActiveProject(cwd)` to get a checked project reference. Pass that reference directly to the other calls. Do not copy it.
 Each file operation returns a `Result`. Check `ok` before you use `value`.
 For direct file access, check the logical path with `guardPath`. Use `storePath` with the same path to get its location.
+Use `projectFolders(root)` to get the root and each linked worktree of a project. With no Git folder it gives the root only. It fails when Git gives no answer.
 
 - Use `listSessions` and `listDeletions` with separate cursors. Pass each page cursor as `afterCursor` until the page is empty. With `forNotes: true`, `listSessions` leaves out each session that may give no notes, and the limit counts the sessions that stay. `listDeletions` takes no `forNotes`.
 - Use `listRecentSessions` for a snapshot, newest first. Use `readEvents` with `afterSeq` for one session. With `forNotes: true` it gives the newest sessions by their start time, and leaves out each session that may give no notes.
-- Use `sessionOrigins(project, sessionIds)` to get the agent, the trust class (1 to 3), the choice about notes and the side file lists of each session. `prompts: null` means that the event kinds say which events are prompts. It takes at most 1,000 session IDs. A session that is not published or is deleted is not in the map.
+- Use `sessionOrigins(project, sessionIds)` to get the agent, the trust class (1 to 3), the choice about notes and the side file lists of each session. The choice is `skip` for another agent that `off` in `agents.json` names, with a damaged `agents.json` and in a managed project. `prompts: null` means that the event kinds say which events are prompts. It takes at most 1,000 session IDs. A session that is not published or is deleted is not in the map.
 - Use `await copyGroups(project, sessionIds)` to learn which sessions count as one source. It maps each session to the lowest session ID of its group among the given ones. A session of class 3, or one that can not be read to the end, is not in the map. With Claude Code sessions only, each ID is its own group and no session is read.
 - Use `agentSessionCounts(project)` to get the counts that the last scan kept for each agent of `agents.json`: how many sessions are stored, wait for `init`, are held or are over a limit, and how many rows its reader could not read. It holds no name. A managed project gets an empty object.
 - Use `resolveCitation` to get an event or `{ deleted: true }`.

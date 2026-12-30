@@ -847,7 +847,7 @@ describe('a linked worktree of the project', () => {
 
   it('asks Git one time in a run, and not at all when each row is complete', () => {
     present('codex', 'kimi-code', 'qwen-code');
-    const asked = vi.spyOn(gitModule, 'gitWorktrees');
+    const asked = vi.spyOn(gitModule, 'workFoldersOf');
     expect(setUp({}, repo)).toMatchObject({ 'codex:mcp': 'added', 'kimi-code:mcp': 'added', 'qwen-code:hook': 'added' });
     expect(asked).toHaveBeenCalledTimes(1);
     expect(setUp({}, repo)).toMatchObject({ 'codex:mcp': 'kept', 'kimi-code:mcp': 'kept', 'qwen-code:hook': 'kept' });

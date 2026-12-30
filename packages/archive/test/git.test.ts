@@ -9,6 +9,7 @@ import { initGitRepo, runGit } from '../../../tests/helpers/git.js';
 import { statPath } from '../src/fsx.js';
 import { gitCommonDir, gitIgnored, gitTracked } from '../src/git.js';
 import { resolveHookProject, resolveProject } from '../src/project.js';
+import { projectFolders } from '../src/public-guards.js';
 
 vi.mock('node:child_process', { spy: true });
 vi.mock('../src/fsx.js', { spy: true });
@@ -210,3 +211,34 @@ it('says that Git gave no answer, not that the folder is no project', async () =
 it('refuses a path with control characters', () => {
   expect(gitCommonDir('/example\n')).toMatchObject({ error: { code: 'NOT_A_PROJECT' } });
 });
+
+it('gives the root and each linked worktree as the folders of a project', () => {
+  const root = emptyRoot(true);
+  runGit(root, ['commit', '--allow-empty', '-m', 'fixture']);
+  const linked = join(emptyRoot(), 'linked');
+  runGit(root, ['worktree', 'add', '--detach', linked]);
+
+  expect(projectFolders(root)).toEqual(ok([root, linked]));
+});
+
+it('asks Git nothing for the folders of a project with no Git folder, also inside a repository', () => {
+  const above = emptyRoot(true);
+  const root = join(above, 'project');
+  mkdirSync(root);
+  gitCalls.mockClear();
+
+  expect(projectFolders(root)).toEqual(ok([root]));
+  expect(gitCalls).not.toHaveBeenCalled();
+});
+
+it('gives no folders when Git gives no answer', async () => {
+  const root = emptyRoot(true);
+  await gitAnswersAfter(60_000);
+
+  expect(projectFolders(root)).toEqual(err('GIT_FAILED'));
+});
+
+it.each([['a relative path', 'project'], ['control characters', '/example\n'], ['no text', 5]])(
+  'refuses %s as a root of a project', (_name, root) => {
+    expect(projectFolders(root as string)).toEqual(err('BAD_INPUT'));
+  });
