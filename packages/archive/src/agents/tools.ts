@@ -89,6 +89,28 @@ const TABLES: ReadonlyMap<string, ToolTable> = new Map([
     ['Glob', { class: 'other', paths: { field: 'path' } }],
     ...entries(['Agent'], { class: 'other' }),
   ])],
+  // A tool that runs code, calls another tool or can name a file in any field is not here. It stays `unknown`, so the
+  // rule tests each text of its arguments.
+  ['qwen-code', table('2', [
+    ['run_shell_command', { class: 'shell', commands: 'command' }],
+    ['monitor', { class: 'shell', commands: 'command' }],
+    ...entries(['read_file', 'zoom_image'], { class: 'read', paths: { field: 'file_path' } }),
+    ...entries(['write_file', 'edit'], { class: 'write', paths: { field: 'file_path' } }),
+    ['notebook_edit', { class: 'write', paths: { field: 'notebook_path' } }],
+    // A search can leave out its path, and a glob can name a file too. Then each text of the call is judged.
+    ['grep_search', { class: 'read', paths: { field: 'path' } }],
+    // These list names only, so they read no content.
+    ...entries(['glob', 'list_directory'], { class: 'other', paths: { field: 'path' } }),
+    ...entries([
+      'advisor', 'agent', 'ask_user_question', 'ask_user_question_async', 'autofix_pr', 'create_sub_session',
+      'cron_create', 'cron_delete', 'cron_list', 'enter_plan_mode', 'enter_worktree', 'exit_plan_mode', 'exit_worktree',
+      'get_context_remaining', 'get_goal', 'list_agents', 'list_sub_sessions', 'loop_wakeup', 'manage_memory',
+      'mcp_events', 'propose_goal', 'prune_tool_result', 'report_findings', 'request_shutdown', 'save_memory',
+      'search_memory', 'send_message', 'skill', 'structured_output', 'subscribe_mcp_event', 'task_create', 'task_list',
+      'task_stop', 'task_update', 'team_create', 'team_delete', 'team_plan_approval', 'todo_write', 'tool_search',
+      'update_goal', 'wait_for_user_input', 'wait_sub_sessions', 'web_fetch', 'web_search',
+    ], { class: 'other' }),
+  ])],
   ['cline', table('1', [
     ['read_files', { class: 'read', paths: { field: 'files', of: 'path' } }],
     ['run_commands', { class: 'shell', commands: 'commands' }],

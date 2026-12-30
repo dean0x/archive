@@ -1,4 +1,5 @@
 import { parseJson } from '@internal/contract';
+import { LISTED_FILE_DROP, judgeAgentUse } from '../redact/secret-files.js';
 import type { FormFile, FormRow, FormTime } from './form.js';
 import { fieldsOf, toolUseOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -7,6 +8,8 @@ import type { Fields } from './tools.js';
 
 /** The most pictures of one row that are counted. */
 const MAX_MEDIA = 256;
+/** The most attached files of one message that are judged. A message with more counts as one with a listed file. */
+const MAX_ATTACHED = 1_000;
 
 /** The facts of one line that each of its rows has. */
 export interface RowLine {
@@ -68,6 +71,25 @@ export function resultRows(
     { ...baseRow(line, nativeId), type: 'tool_result', callId, text: parts.text ?? '', imported: line.imported },
     ...mediaRows(line, nativeId, parts.pictures, parts.encoded),
   ];
+}
+
+/**
+ * An agent puts a file that the person attaches into the message, after a `header` that names its path. For a listed
+ * file the text is cut from there to the last `end` mark, because the file itself can hold the mark. `header` is a global
+ * pattern with the path as its first group.
+ */
+export function withoutListedFiles(text: string, folder: string, header: RegExp, end: string): string {
+  let judged = 0;
+  for (const found of text.matchAll(header)) {
+    judged += 1;
+    const path = found[1] as string;
+    const listed = judged > MAX_ATTACHED || judgeAgentUse({ class: 'read', paths: [path], commands: [] }, { path }, folder).hit;
+    if (!listed) continue;
+    const from = found.index + found[0].length;
+    const last = text.lastIndexOf(end);
+    return `${text.slice(0, from)}${LISTED_FILE_DROP}${last < from ? '' : text.slice(last)}`;
+  }
+  return text;
 }
 
 /** The mark that the rows from the position `from` up to here are not part of the present conversation. */

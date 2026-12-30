@@ -28,6 +28,7 @@ import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { CODEX_READER } from '../src/agents/codex.js';
 import { KIMI_READER } from '../src/agents/kimi.js';
+import { QWEN_READER } from '../src/agents/qwen.js';
 import { PI_READER } from '../src/agents/pi.js';
 import type { FormRow } from '../src/agents/form.js';
 import { MAX_PLAIN_BYTES } from '../src/agents/lines.js';
@@ -1764,7 +1765,7 @@ describe('the scan', () => {
 
     it('holds the version of each reader that is in the list', () => {
       expect(AGENT_READERS.map(reader => [reader.agent, reader.version]))
-        .toEqual([['codex', CODEX_READER], ['pi', PI_READER], ['kimi-code', KIMI_READER]]);
+        .toEqual([['codex', CODEX_READER], ['pi', PI_READER], ['kimi-code', KIMI_READER], ['qwen-code', QWEN_READER]]);
     });
   });
 
@@ -2003,8 +2004,8 @@ describe('a place with `*`', () => {
 });
 
 describe('the list of the readers', () => {
-  it('holds Codex, Pi and Kimi Code', () => {
-    expect(AGENT_READERS.map(reader => reader.agent)).toEqual(['codex', 'pi', 'kimi-code']);
+  it('holds Codex, Pi, Kimi Code and Qwen Code', () => {
+    expect(AGENT_READERS.map(reader => reader.agent)).toEqual(['codex', 'pi', 'kimi-code', 'qwen-code']);
   });
 
   it('is not loaded by the modules that start the worker', () => {
@@ -2023,7 +2024,7 @@ describe('the list of the readers', () => {
       }
     }
     expect(seen.size).toBeGreaterThan(3);
-    expect([...seen].filter(file => /agents\/(?:readers|scan|codex|pi|kimi)\.ts$/u.test(file))).toEqual([]);
+    expect([...seen].filter(file => /agents\/(?:readers|scan|codex|pi|kimi|qwen|tree)\.ts$/u.test(file))).toEqual([]);
   });
 
   it('lists the rollout files of both folders, and a revert file with its thread', () => {

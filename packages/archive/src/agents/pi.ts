@@ -1,19 +1,14 @@
 import { basename } from 'node:path';
 import { err, isStoredNativeId, ok, parseAgentKey } from '@internal/contract';
-import type { AgentKey, Result, SourceOffsets } from '@internal/contract';
-import { MAX_BATCH_BYTES } from '../parser/session.js';
-import { readLineBefore } from '../parser/source-reader.js';
+import type { AgentKey, Result } from '@internal/contract';
 import type { SourceLine } from '../parser/source-reader.js';
-import { LISTED_FILE_DROP, judgeAgentUse } from '../redact/secret-files.js';
-import type { FormChunk, FormFile, FormRead, FormRow, FormSession, FormSource } from './form.js';
-import { openLineFile } from './lines.js';
-import type { LineFile } from './lines.js';
-import {
-  baseRow, callRows, mediaRows, parsedLine, partsOf, placeOf, resultRows, summaryRows, textOf, undoneRow, unknownRow,
-} from './rows.js';
+import type { FormRow, FormSession, FormSource } from './form.js';
+import { baseRow, callRows, mediaRows, partsOf, resultRows, summaryRows, textOf, unknownRow, withoutListedFiles } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf } from './tools.js';
 import type { Fields } from './tools.js';
+import { firstLine, openTree } from './tree.js';
+import type { Entry, TreeFile } from './tree.js';
 
 /**
  * The reader of Pi session files. One file is one session. Its first line is the header, and each other line is an entry
@@ -27,9 +22,6 @@ export const PI_READER = '1';
 /** The first format has entries with no id and no parent. Pi writes such a file again when it opens it. */
 const FORMATS: ReadonlySet<unknown> = new Set([2, 3]);
 const MAX_ID_CHARS = 200;
-const MAX_ENTRIES = 1_000_000;
-/** The most attached files of one message that are judged. A message with more counts as one with a listed file. */
-const MAX_ATTACHED = 1_000;
 /** The name that Pi gives a session file: its time, then the id of the session. */
 const SESSION_FILE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9])?)\.jsonl$/u;
 /** Entries that say nothing for us: settings, costs, the state of extensions, names, and edits of what the model sees. */
@@ -83,53 +75,16 @@ function sessionOf(line: Fields | undefined): PiSession | undefined {
 
 /** The header of a file, and nothing else of it. */
 export function readPiSession(path: string, key: Buffer): Result<PiSession> {
-  let session: PiSession | undefined;
-  const read = openLineFile(path, key, 'main').read(undefined, 1, () => ok(line => {
-    if (line.start === 0) session = sessionOf(parsedLine(line.bytes));
-    return ok(true);
-  }));
-  if (!read.ok) return read;
+  const first = firstLine(path, key);
+  if (!first.ok) return first;
+  const session = sessionOf(first.value);
   return session === undefined ? err('BAD_INPUT') : ok(session);
 }
 
-/** An entry of the tree. */
-interface Entry {
-  readonly id: string;
-  readonly parentId: string | null;
-}
-
-function entryOf(line: Fields | undefined): Entry | undefined {
-  if (line === undefined || line['type'] === 'session') return undefined;
+function entryOf(line: Fields): Entry | undefined {
+  if (line['type'] === 'session') return undefined;
   const id = textOf(line['id']);
   return id === undefined ? undefined : { id, parentId: textOf(line['parentId']) ?? null };
-}
-
-/** The ids of the present branch of the entries, which are in file order. */
-function branchOf(entries: readonly Entry[]): ReadonlySet<string> {
-  const places = new Map(entries.map((entry, at) => [entry.id, at]));
-  const seen = new Set<number>();
-  const ids = new Set<string>();
-  for (let at = entries.length - 1; at >= 0 && !seen.has(at);) {
-    const { id, parentId } = entries[at] as Entry;
-    seen.add(at);
-    ids.add(id);
-    if (parentId === null) break;
-    // A parent that was not read, such as one on a line that is too long: the walk goes on with the entry before.
-    at = places.get(parentId) ?? at - 1;
-  }
-  return ids;
-}
-
-/** The first pass of a read from the start: the present branch, and where the lines end that it was found in. */
-function presentBranch(lines: LineFile): Result<{ readonly ids: ReadonlySet<string>; readonly end: number }> {
-  const entries: Entry[] = [];
-  const read = lines.read(undefined, Number.MAX_SAFE_INTEGER, () => ok(line => {
-    const entry = entryOf(parsedLine(line.bytes));
-    if (entry !== undefined) entries.push(entry);
-    return ok(entries.length <= MAX_ENTRIES);
-  }));
-  if (!read.ok) return read;
-  return read.value.complete ? ok({ ids: branchOf(entries), end: read.value.offsets.offset }) : err('INPUT_TOO_LARGE');
 }
 
 /** The fields that each row of one entry has. */
@@ -139,29 +94,12 @@ interface Line extends RowLine {
   readonly folder: string;
 }
 
-/**
- * Pi puts a file that the person attaches into the message, in a `<file>` block with its path. For a listed file the
- * text is cut from that block to the end of the last block, because the file itself can hold the closing tag.
- */
-function withoutListedFiles(text: string, folder: string): string {
-  let judged = 0;
-  for (const found of text.matchAll(ATTACHED)) {
-    judged += 1;
-    const path = found[1] as string;
-    const listed = judged > MAX_ATTACHED || judgeAgentUse({ class: 'read', paths: [path], commands: [] }, { path }, folder).hit;
-    if (!listed) continue;
-    const from = found.index + found[0].length;
-    const end = text.lastIndexOf(ATTACHED_END);
-    return `${text.slice(0, from)}${LISTED_FILE_DROP}${end < from ? '' : text.slice(end)}`;
-  }
-  return text;
-}
-
 function userRows(line: Line, content: unknown): readonly FormRow[] {
   const parts = partsOf(content);
   if (parts === undefined) return unknownRow(line, 'damaged');
   const rest = mediaRows(line, line.id, parts.pictures, parts.encoded);
-  const said = withoutListedFiles(parts.text ?? '', line.folder);
+  // Pi puts a file that the person attaches into the message, in a `<file>` block with its path.
+  const said = withoutListedFiles(parts.text ?? '', line.folder, ATTACHED, ATTACHED_END);
   if (said === '') return rest;
   const mark = said.trimStart().startsWith(SKILL_BLOCK) ? 'no' : 'later';
   return [{ ...baseRow(line, line.id), type: 'prompt', text: said, mark, imported: line.imported }, ...rest];
@@ -240,109 +178,6 @@ function rowsOfLine(session: PiSession, value: Fields | undefined, source: Sourc
   }
 }
 
-/** What the lines of one read say about the lines that come after them. */
-interface ReadState {
-  /** The count of rows that were given, which is the position of the next one. */
-  given: number;
-  /**
-   * For a normal read, the id of the entry before the next one: null after the header, '' if the line before is no
-   * entry, and undefined before it was read from the source.
-   */
-  before: string | null | undefined;
-  /** For a read from the start, the position of the first row of the entries off the present branch that still go on. */
-  off: number | undefined;
-}
-
-/** The entry that ends just before `end`, for the parent test of the first new entry. */
-function entryBefore(path: string, end: number): Result<string | null> {
-  if (end === 0) return ok(null);
-  const line = readLineBefore(path, end);
-  if (!line.ok) return line;
-  const value = line.value === undefined ? undefined : parsedLine(line.value);
-  return ok(value?.['type'] === 'session' ? null : entryOf(value)?.id ?? '');
-}
-
-interface Pass {
-  readonly path: string;
-  readonly lines: LineFile;
-  readonly session: PiSession;
-  /** The stored place for a normal read. */
-  readonly previous: FormFile | undefined;
-  /** For a read from the start, the present branch and where the read ends. */
-  readonly branch: { readonly ids: ReadonlySet<string>; readonly end: number } | undefined;
-}
-
-function reader(pass: Pass, maxBytes: number): FormRead {
-  const { lines, session, branch } = pass;
-  const state: ReadState = { given: 0, before: undefined, off: undefined };
-  let place = pass.previous;
-
-  const take = (line: SourceLine, rows: FormRow[]): Result<boolean> => {
-    // A blank line is no entry.
-    if (line.bytes.length === 0) return ok(true);
-    const value = parsedLine(line.bytes);
-    const entry = entryOf(value);
-    if (entry !== undefined && branch !== undefined) {
-      if (!branch.ids.has(entry.id)) state.off ??= state.given;
-      else if (state.off !== undefined) {
-        // The rows from `off` up to here are not on the present branch.
-        if (state.given > state.off) {
-          rows.push(undoneRow(state.off));
-          state.given += 1;
-        }
-        state.off = undefined;
-      }
-    } else if (entry !== undefined) {
-      if (state.before === undefined) {
-        const found = entryBefore(pass.path, pass.previous?.offset ?? 0);
-        if (!found.ok) return found;
-        state.before = found.value;
-      }
-      // A new branch: the marks of the whole session change, so this row asks for a read from the start.
-      if (entry.parentId !== state.before) {
-        rows.push(undoneRow(state.given));
-        state.given += 1;
-      }
-      state.before = entry.id;
-    }
-    const made = rowsOfLine(session, value, line);
-    rows.push(...made);
-    state.given += made.length;
-    return ok(true);
-  };
-
-  const next = (): Result<FormChunk> => {
-    const rows: FormRow[] = [];
-    let ended = false;
-    const read = lines.read(place, maxBytes, rewritten => (rewritten ? err('CONCURRENT_CHANGE') : ok(line => {
-      // Lines that were added after the first pass wait for the next read: their branch is not known.
-      if (branch !== undefined && line.start >= branch.end) {
-        ended = true;
-        return ok(false);
-      }
-      return take(line, rows);
-    })));
-    if (!read.ok) return read;
-    const { offsets, oversize, complete } = read.value;
-    place = placeOf(offsets);
-    return ok({ rows, files: { main: place }, oversize, done: complete || ended });
-  };
-  return { fromStart: branch !== undefined, next };
-}
-
-/** A normal read goes on at the stored place. A file that was rewritten is read from its start. */
-function openSession(options: PiOptions, session: PiSession, offsets: SourceOffsets | undefined): Result<FormRead> {
-  const lines = openLineFile(options.file, options.key, 'main');
-  const previous = offsets?.files['main'];
-  const rewritten = previous === undefined ? ok(true) : lines.rewritten(previous, true);
-  if (!rewritten.ok) return rewritten;
-  const maxBytes = options.maxBytes ?? MAX_BATCH_BYTES;
-  const pass = { path: options.file, lines, session };
-  if (!rewritten.value) return ok(reader({ ...pass, previous, branch: undefined }, maxBytes));
-  const branch = presentBranch(lines);
-  return branch.ok ? ok(reader({ ...pass, previous: undefined, branch: branch.value }, maxBytes)) : branch;
-}
-
 /** The source of one Pi session. It reads the header here, and the entries at each `open`. */
 export function piSource(options: PiOptions): Result<FormSource> {
   const header = readPiSession(options.file, options.key);
@@ -356,5 +191,10 @@ export function piSource(options: PiOptions): Result<FormSource> {
     copyOf: parentId !== null && isStoredNativeId(parentId) ? { agent: agent.value, nativeId: parentId } : null,
     parent: null,
   };
-  return ok({ session, reader: PI_READER, open: offsets => openSession(options, header.value, offsets) });
+  const tree: TreeFile = {
+    ...options, entryOf,
+    isHeader: line => line['type'] === 'session',
+    rowsOf: (line, at) => rowsOfLine(header.value, line, at),
+  };
+  return ok({ session, reader: PI_READER, open: offsets => openTree(tree, offsets) });
 }

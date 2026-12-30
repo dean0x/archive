@@ -7,6 +7,7 @@ import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
 import type { FormSource } from './form.js';
 import { KIMI_READER, kimiFile, kimiSource, readKimiSession } from './kimi.js';
 import { PI_READER, piSessionId, piSource, readPiSession } from './pi.js';
+import { QWEN_READER, qwenFile, qwenSource, readQwenSession } from './qwen.js';
 import { splitPlace } from './table.js';
 
 /**
@@ -252,7 +253,50 @@ const kimiReader = (agent: AgentKey): AgentReader => ({
   tooLarge: () => undefined,
 });
 
-const READERS = [['codex', codexReader], ['pi', piReader], ['kimi-code', kimiReader]] as const;
+/**
+ * One entry for each session of a project. A session that is in its folder and in the archive folder is taken one time,
+ * from its folder.
+ */
+function qwenSessions(files: readonly ListedFile[]): readonly ListedSession[] {
+  const found = new Map<string, { readonly id: string; readonly file: ListedFile; readonly archived: boolean }>();
+  for (const file of files) {
+    const place = qwenFile(file.path);
+    if (place === undefined) continue;
+    const session = join(place.project, place.id);
+    const held = found.get(session);
+    if (held === undefined || (held.archived && !place.archived)) {
+      found.set(session, { id: place.id, file, archived: place.archived });
+    }
+  }
+  const counts = new Map<string, number>();
+  for (const { id } of found.values()) counts.set(id, (counts.get(id) ?? 0) + 1);
+  return [...found].map(([session, { id, file }]) => ({ id: counts.get(id) === 1 ? id : session, files: [file] }));
+}
+
+const qwenReader = (agent: AgentKey): AgentReader => ({
+  agent,
+  version: QWEN_READER,
+  list(places, limits) {
+    const { files, limited } = listFiles(places, name => name.endsWith('.jsonl'), limits);
+    return ok({ sessions: qwenSessions(files), limited });
+  },
+  head(session, key) {
+    const [file] = session.files;
+    if (file === undefined) return err('BAD_INPUT');
+    const header = readQwenSession(file.path, key);
+    if (!header.ok) return header;
+    const { nativeId, cwd, startedAt, forkedFrom } = header.value;
+    return ok({ nativeId, folder: cwd, startedAt, parents: forkedFrom === null ? [] : [forkedFrom] });
+  },
+  source(session, key) {
+    const [file] = session.files;
+    return file === undefined ? err('BAD_INPUT') : qwenSource({ file: file.path, key });
+  },
+  // No file of Qwen Code is compressed, so no read refuses one for its size.
+  tooLarge: () => undefined,
+});
+
+const READERS = [['codex', codexReader], ['pi', piReader], ['kimi-code', kimiReader], ['qwen-code', qwenReader]] as const;
 
 export const AGENT_READERS: readonly AgentReader[] = Object.freeze(READERS.flatMap(([name, make]) => {
   const key = parseAgentKey(name);

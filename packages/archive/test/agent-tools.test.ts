@@ -24,6 +24,7 @@ const OPENCODE = agent('opencode');
 const PI = agent('pi');
 const CLINE = agent('cline');
 const KIMI = agent('kimi-code');
+const QWEN = agent('qwen-code');
 const CLAUDE = agent('claude-code');
 
 // An invented value. No rule of the redaction knows it, so only the tool rule can keep it out.
@@ -44,6 +45,10 @@ function ruled(
 
 /** The pairs as the next batch gets them. */
 const nextBatch = (open: OpenPairs): OpenPairs => restoreOpenPairs(unwrap(snapshotOpenPairs(open)));
+
+/** A tool that takes prose: only a path field of its arguments can name a file. */
+const otherSamples = (...names: readonly string[]): Record<string, readonly unknown[]> =>
+  Object.fromEntries(names.map(name => [name, [{ prompt: 'Invented task.', path: '.env' }]]));
 
 /** For each agent, a read of the env file with each of its tools. */
 const ENV_READS: ReadonlyArray<readonly [AgentKey, Readonly<Record<string, readonly unknown[]>>]> = [
@@ -75,6 +80,27 @@ const ENV_READS: ReadonlyArray<readonly [AgentKey, Readonly<Record<string, reado
     Glob: [{ pattern: '*', path: '.env' }],
     Agent: [{ prompt: 'Invented task.', path: '.env' }],
   }],
+  [QWEN, {
+    run_shell_command: [{ command: 'cat .env', is_background: false }],
+    monitor: [{ command: 'tail -f .env' }],
+    read_file: [{ file_path: '/work/.env' }],
+    zoom_image: [{ file_path: '.env' }],
+    write_file: [{ file_path: '.env', content: `KEY=${VALUE}` }],
+    edit: [{ file_path: '.env', old_string: 'KEY=', new_string: `KEY=${VALUE}` }],
+    notebook_edit: [{ notebook_path: '.env', new_source: `KEY=${VALUE}` }],
+    grep_search: [{ pattern: 'KEY', path: '.env' }, { pattern: 'KEY', path: '.', glob: '.env*' }],
+    glob: [{ pattern: '*', path: '.env' }],
+    list_directory: [{ path: '.env' }],
+    ...otherSamples(
+      'advisor', 'agent', 'ask_user_question', 'ask_user_question_async', 'autofix_pr', 'create_sub_session',
+      'cron_create', 'cron_delete', 'cron_list', 'enter_plan_mode', 'enter_worktree', 'exit_plan_mode', 'exit_worktree',
+      'get_context_remaining', 'get_goal', 'list_agents', 'list_sub_sessions', 'loop_wakeup', 'manage_memory',
+      'mcp_events', 'propose_goal', 'prune_tool_result', 'report_findings', 'request_shutdown', 'save_memory',
+      'search_memory', 'send_message', 'skill', 'structured_output', 'subscribe_mcp_event', 'task_create', 'task_list',
+      'task_stop', 'task_update', 'team_create', 'team_delete', 'team_plan_approval', 'todo_write', 'tool_search',
+      'update_goal', 'wait_for_user_input', 'wait_sub_sessions', 'web_fetch', 'web_search',
+    ),
+  }],
   [CLINE, {
     read_files: [{ files: [{ path: '/work/a.ts' }, { path: '/work/.env' }] }],
     run_commands: [{ commands: ['ls', 'cat .env'] }],
@@ -96,6 +122,17 @@ describe('the tool tables', () => {
       pi: ['bash', 'read', 'write', 'edit', 'grep', 'find', 'ls'],
       'kimi-code': ['Bash', 'Read', 'Write', 'Edit', 'Grep', 'Glob', 'Agent'],
       cline: ['read_files', 'run_commands', 'file'],
+      'qwen-code': [
+        'run_shell_command', 'monitor', 'read_file', 'zoom_image', 'write_file', 'edit', 'notebook_edit', 'grep_search',
+        'glob', 'list_directory', 'advisor', 'agent', 'ask_user_question', 'ask_user_question_async', 'autofix_pr',
+        'create_sub_session', 'cron_create', 'cron_delete', 'cron_list', 'enter_plan_mode', 'enter_worktree',
+        'exit_plan_mode', 'exit_worktree', 'get_context_remaining', 'get_goal', 'list_agents', 'list_sub_sessions',
+        'loop_wakeup', 'manage_memory', 'mcp_events', 'propose_goal', 'prune_tool_result', 'report_findings',
+        'request_shutdown', 'save_memory', 'search_memory', 'send_message', 'skill', 'structured_output',
+        'subscribe_mcp_event', 'task_create', 'task_list', 'task_stop', 'task_update', 'team_create', 'team_delete',
+        'team_plan_approval', 'todo_write', 'tool_search', 'update_goal', 'wait_for_user_input', 'wait_sub_sessions',
+        'web_fetch', 'web_search',
+      ],
     });
   });
 
@@ -160,7 +197,29 @@ describe('the tool tables', () => {
           Agent: { class: 'other' },
         },
       },
-      goose: noTable, 'qwen-code': noTable, 'gemini-cli': noTable, crush: noTable,
+      'qwen-code': {
+        version: '2',
+        tools: {
+          ...named({ class: 'shell', commands: 'command' }, 'run_shell_command', 'monitor'),
+          ...named({ class: 'read', paths: { field: 'file_path' } }, 'read_file', 'zoom_image'),
+          ...named({ class: 'write', paths: { field: 'file_path' } }, 'write_file', 'edit'),
+          notebook_edit: { class: 'write', paths: { field: 'notebook_path' } },
+          grep_search: { class: 'read', paths: { field: 'path' } },
+          ...named({ class: 'other', paths: { field: 'path' } }, 'glob', 'list_directory'),
+          ...named(
+            { class: 'other' },
+            'advisor', 'agent', 'ask_user_question', 'ask_user_question_async', 'autofix_pr', 'create_sub_session',
+            'cron_create', 'cron_delete', 'cron_list', 'enter_plan_mode', 'enter_worktree', 'exit_plan_mode',
+            'exit_worktree', 'get_context_remaining', 'get_goal', 'list_agents', 'list_sub_sessions', 'loop_wakeup',
+            'manage_memory', 'mcp_events', 'propose_goal', 'prune_tool_result', 'report_findings', 'request_shutdown',
+            'save_memory', 'search_memory', 'send_message', 'skill', 'structured_output', 'subscribe_mcp_event',
+            'task_create', 'task_list', 'task_stop', 'task_update', 'team_create', 'team_delete', 'team_plan_approval',
+            'todo_write', 'tool_search', 'update_goal', 'wait_for_user_input', 'wait_sub_sessions', 'web_fetch',
+            'web_search',
+          ),
+        },
+      },
+      goose: noTable, 'gemini-cli': noTable, crush: noTable,
       aider: noTable, 'copilot-cli': noTable,
     };
 
