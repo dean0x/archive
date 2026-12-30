@@ -18,6 +18,7 @@ import { registry } from '../src/registry.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { findHeader } from '../../archive/src/store/headers.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
 import { thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
@@ -91,7 +92,7 @@ it('keeps a session without a mark out of the store after setup changes mode dur
   try {
     expect(switchToManaged(p, env)).toMatchObject({ ...clean, stdout: 'initialized\n' });
     writeSession(p.root, fresh, turn(p.root, 2));
-    const input = JSON.stringify({ hook_event_name: 'Stop', session_id: fresh });
+    const input = JSON.stringify({ hook_event_name: 'Stop', session_id: fresh, transcript_path: transcriptPath(fresh) });
     expect(spawnWithStdin(process.execPath, [...nodeArgs, 'hook', 'Stop'], { input, env })).toMatchObject({ ...clean, stdout: '' });
   } finally {
     worker.release();
@@ -141,7 +142,7 @@ it('keeps capture off if setup fails after the sign and completes on retry', asy
   const inode = statSync(recordPath(p)).ino;
   expect(readFileSync(settingsPath(p), 'utf8')).toBe(settings);
   writeSession(p.root, fresh, turn(p.root, 1));
-  const input = JSON.stringify({ hook_event_name: 'Stop', session_id: fresh });
+  const input = JSON.stringify({ hook_event_name: 'Stop', session_id: fresh, transcript_path: transcriptPath(fresh) });
   const standAloneEnv = { ...env, [NAMES.consentFileEnv]: undefined };
   expect(spawnWithStdin(process.execPath, [...nodeArgs, 'hook', 'Stop'], { input, env: standAloneEnv })).toMatchObject({ ...clean, stdout: '' });
   expect(existsSync(join(p.storeDir, NAMES.archiveDir, NAMES.queueDir))).toBe(false);
@@ -311,8 +312,10 @@ it.each(['another profile', 'another folder'])('does not store an older session 
     : join(p.root, 'profile-a', NAMES.claudeProjectsDir, encodeFolderName(p.root));
   writeSession(p.root, known, turn(p.root, 1), oldFolder);
   const start = { registry: [], consentPath: env[NAMES.consentFileEnv], resolveProject: () => packageProject(p.root), logError: () => undefined };
-  await dispatchHook('SessionStart', ok(JSON.stringify({ hook_event_name: 'SessionStart', session_id: known, source: 'startup' })), p.root,
-    start as never);
+  const input = JSON.stringify({
+    hook_event_name: 'SessionStart', session_id: known, source: 'startup', transcript_path: transcriptPath(known),
+  });
+  await dispatchHook('SessionStart', ok(input), p.root, start as never);
   expect(readFileSync(join(p.storeDir, NAMES.archiveDir, NAMES.marksDir, known), 'utf8')).toBe(`${'a'.repeat(32)}\n`);
   queue(p, 'SessionStart', known);
   const report = await runWorker(p, {}, { ...workerEnv(p), [NAMES.consentFileEnv]: env[NAMES.consentFileEnv],

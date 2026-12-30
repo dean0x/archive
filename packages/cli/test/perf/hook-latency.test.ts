@@ -18,6 +18,7 @@ import { servedProject } from '../../../../tests/helpers/agent-server.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
 import { installFakeAgents } from '../../../../tests/helpers/fake-agent.js';
 import { SESSION } from '../../../../tests/helpers/capture-batch.js';
+import { transcriptPath } from '../../../../tests/helpers/claude-payload.js';
 import { installFakeClaude } from '../../../../tests/helpers/fake-claude.js';
 import { SPAWN_KILL_MS, spawnWithStdin } from '../../../../tests/helpers/spawn.js';
 import { appendSourceFile, jsonl } from '../../../../tests/helpers/transcript.js';
@@ -60,7 +61,7 @@ afterEach(() => {
 function hookRun(root: string, event: HookEvent, internal: boolean): number {
   const start = performance.now();
   const outcome = spawnWithStdin(process.execPath, [bin, 'hook', event], {
-    input: JSON.stringify({ hook_event_name: event, session_id: SESSION, agent_id: null }),
+    input: JSON.stringify({ hook_event_name: event, session_id: SESSION, agent_id: null, transcript_path: transcriptPath(SESSION) }),
     cwd: root,
     env: { ...process.env, [NAMES.claudeProjectDirEnv]: root, [NAMES.internalEnv]: internal ? '1' : undefined },
   });
@@ -242,7 +243,7 @@ it.each(HOOK_EVENTS)('measures managed %s only when the hook does its work', asy
     if (event === 'SessionStart') expect(existsSync(mark)).toBe(false);
     const input = JSON.stringify({
       hook_event_name: event, session_id: sessionId, agent_id: agentId,
-      source: event === 'SessionStart' ? 'startup' : undefined,
+      source: event === 'SessionStart' ? 'startup' : undefined, transcript_path: transcriptPath(sessionId),
     });
     const start = performance.now();
     const result = spawnWithStdin(process.execPath, [entry, 'hook', event], { input, cwd: root, env });

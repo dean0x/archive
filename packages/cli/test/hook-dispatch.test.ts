@@ -6,12 +6,13 @@ import { HOOK_EVENTS, NAMES } from '@internal/contract';
 import { beforeAll, expect, it } from 'vitest';
 import { initializedRoot, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
+import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
 import { SPAWN_KILL_MS, spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { STDIN_MAX_BYTES } from '../src/stdin.js';
 import { buildFixtureHook, runFixtureHook } from './fixtures/hook-process.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
-const payload = JSON.stringify({ hook_event_name: 'Stop', session_id: PROJECT_ID });
+const payload = JSON.stringify({ hook_event_name: 'Stop', session_id: PROJECT_ID, transcript_path: transcriptPath() });
 const clean = { kind: 'clean', status: 0, stdout: '', stderr: '' };
 
 function run(args: string[], input: string, projectDir?: string, internal?: string) {
@@ -50,7 +51,7 @@ it.each(['startup', 'clear', 'resume', 'compact', 'fork', undefined])('marks onl
     [join(root, NAMES.gitDir)]: { state: 'on', id, at: '2000-01-01T00:00:00.000Z' },
   } }), { mode: 0o600 });
   const env = { ...process.env, [NAMES.claudeProjectDirEnv]: root, [NAMES.consentFileEnv]: path };
-  const input = JSON.stringify({ hook_event_name: 'SessionStart', session_id: PROJECT_ID, source });
+  const input = JSON.stringify({ hook_event_name: 'SessionStart', session_id: PROJECT_ID, source, transcript_path: transcriptPath() });
   const run = spawnWithStdin(process.execPath, [bin, 'hook', 'SessionStart'], { input, env });
   expect(run).toMatchObject({ status: 0 });
   const mark = join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.marksDir, PROJECT_ID);
@@ -70,7 +71,7 @@ beforeAll(async () => { fixtureBin = await buildFixtureHook(); });
 
 it.each(HOOK_EVENTS)('takes no action for an internal %s hook', event => {
   const root = initializedRoot();
-  const input = JSON.stringify({ hook_event_name: event, session_id: PROJECT_ID, agent_id: null });
+  const input = JSON.stringify({ hook_event_name: event, session_id: PROJECT_ID, agent_id: null, transcript_path: transcriptPath() });
   expect(run(['hook', event], input, root, '1')).toMatchObject(clean);
   expect(runFixtureHook(fixtureBin, root, event, 'compose', '1')).toMatchObject(clean);
   expect(existsSync(join(root, 'fixture-handlers'))).toBe(false);
@@ -131,7 +132,7 @@ it.each([
 
 it('does not trust the payload cwd or a worker root hint on a hook path', () => {
   const root = initializedRoot();
-  const input = JSON.stringify({ hook_event_name: 'Stop', session_id: PROJECT_ID, cwd: root });
+  const input = JSON.stringify({ hook_event_name: 'Stop', session_id: PROJECT_ID, cwd: root, transcript_path: transcriptPath() });
   const env = { ...process.env, [NAMES.projectRootEnv]: root };
   const result = spawnWithStdin(process.execPath, [bin, 'hook', 'Stop'], { input, env });
   expect(result).toMatchObject(clean);

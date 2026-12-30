@@ -6,6 +6,7 @@ import type { HookEvent } from '@internal/contract';
 import { expect, it } from 'vitest';
 import { initializedRoot, OTHER_ID, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
 import { reportSync } from '../../../tests/helpers/built-bin.js';
+import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
@@ -35,7 +36,10 @@ function setup(managed: boolean, commonStore = false) {
 }
 
 function hook(event: HookEvent, env: NodeJS.ProcessEnv, source?: string, nodeArgs: readonly string[] = [], sessionId = PROJECT_ID) {
-  const input = JSON.stringify({ hook_event_name: event, session_id: sessionId, source, agent_id: event === 'SubagentStop' ? 'a1' : null });
+  const input = JSON.stringify({
+    hook_event_name: event, session_id: sessionId, source, agent_id: event === 'SubagentStop' ? 'a1' : null,
+    transcript_path: transcriptPath(sessionId),
+  });
   return spawnWithStdin(process.execPath, ['--no-experimental-sqlite', ...nodeArgs, bin, 'hook', event], { input, env });
 }
 

@@ -5,6 +5,7 @@ import { CURATION_PACKAGE_NAME, NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
 import { build } from 'esbuild';
 import { PROJECT_ID } from '../../../../tests/helpers/archive-project.js';
+import { transcriptPath } from '../../../../tests/helpers/claude-payload.js';
 import { spawnWithStdin } from '../../../../tests/helpers/spawn.js';
 
 export async function buildFixtureHook(): Promise<string> {
@@ -38,7 +39,7 @@ export async function buildFixtureHook(): Promise<string> {
 
 export function runFixtureHook(bin: string, root: string, event: HookEvent, mode: 'compose' | 'throw' | 'hang' | 'stall', internal?: string) {
   return spawnWithStdin(process.execPath, ['--no-experimental-sqlite', bin, 'hook', event], {
-    input: JSON.stringify({ hook_event_name: event, session_id: PROJECT_ID, agent_id: null }),
+    input: JSON.stringify({ hook_event_name: event, session_id: PROJECT_ID, agent_id: null, transcript_path: transcriptPath() }),
     env: { ...process.env, [NAMES.claudeProjectDirEnv]: root, [NAMES.internalEnv]: internal, QA_HOOK_MODE: mode },
   });
 }

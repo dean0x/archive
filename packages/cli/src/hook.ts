@@ -1,5 +1,6 @@
 import {
-  hasConsentMark, isManagedProject, logHookError, openAgentStart, readConsent, resolveHookProject, writeConsentMark,
+  checkSessionPath, hasConsentMark, isManagedProject, logHookError, openAgentStart, readConsent, resolveHookProject,
+  writeConsentMark,
 } from '@internal/archive';
 import type { AgentStartOptions } from '@internal/archive';
 import { ERROR_CODES, HOOK_EVENTS, NAMES, err, ok, parseHookPayload, parseJson } from '@internal/contract';
@@ -11,6 +12,8 @@ export const HANDLER_BUDGET_MS = 100;
 
 interface HookDependencies {
   readonly consentPath?: string | undefined;
+  /** The value of CLAUDE_CONFIG_DIR. */
+  readonly configDir?: string | undefined;
   readonly registry: readonly Pick<Registration, 'name' | 'handlers'>[];
   readonly resolveProject: (dir: string | undefined, payload?: HookPayload) => Result<ProjectRef>;
   readonly logError: (p: ProjectRef, entry: { code: ErrorCode; sessionId?: string }, name: Registration['name']) => unknown;
@@ -20,10 +23,17 @@ function isHookEvent(value: string | undefined): value is HookEvent {
   return HOOK_EVENTS.some(event => event === value);
 }
 
-function decode(input: Result<string>): Result<HookPayload> {
-  if (!input.ok) return input;
-  const json = parseJson(input.value);
-  return json.ok ? parseHookPayload(json.value) : json;
+/**
+ * The payload of a hook input. Undefined: the input is a JSON object with no path of a session of Claude Code, so
+ * another program ran the hook and nothing is done.
+ */
+function decode(input: Result<string>, configDir: string | undefined): Result<HookPayload> | undefined {
+  const json = input.ok ? parseJson(input.value) : input;
+  if (!json.ok) return json;
+  const path = checkSessionPath(json.value, configDir);
+  // An input that is no JSON object says nothing about its caller.
+  if (!path.ok) return path;
+  return path.value.kind === 'claude-code' ? parseHookPayload(json.value) : undefined;
 }
 
 async function runHandler(
@@ -66,7 +76,8 @@ export async function dispatchHook(
   event: string | undefined, input: Result<string>, dir: string | undefined, deps: HookDependencies,
 ): Promise<string | undefined> {
   if (!isHookEvent(event)) return undefined;
-  const payload = decode(input);
+  const payload = decode(input, deps.configDir);
+  if (payload === undefined) return undefined;
   const project = payload.ok ? deps.resolveProject(dir, payload.value) : deps.resolveProject(dir);
   if (!project.ok) return undefined;
   const consent = readConsent(project.value, deps.consentPath);
@@ -112,7 +123,7 @@ function watched(output: Promise<string | undefined>): Promise<string | undefine
 
 export function runHook(event: string | undefined, input: Result<string>): Promise<string | undefined> {
   return watched(dispatchHook(event, input, process.env[NAMES.claudeProjectDirEnv], {
-    registry, consentPath: process.env[NAMES.consentFileEnv],
+    registry, consentPath: process.env[NAMES.consentFileEnv], configDir: process.env[NAMES.claudeConfigDirEnv],
     resolveProject: (dir, payload) => resolveHookProject(dir, payload, process.env[NAMES.claudeConfigDirEnv]),
     logError: logHookError,
   }));

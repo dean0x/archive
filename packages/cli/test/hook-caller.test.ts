@@ -1,0 +1,125 @@
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { checkActiveProject } from '@internal/archive';
+import { NAMES, ok } from '@internal/contract';
+import type { HookEvent } from '@internal/contract';
+import { describe, expect, it, vi } from 'vitest';
+import { initializedRoot, PROJECT_ID, unwrap } from '../../../tests/helpers/archive-project.js';
+import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
+import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
+import { dispatchHook } from '../src/hook.js';
+
+const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
+const clean = { kind: 'clean', status: 0, stdout: '', stderr: '' };
+const CONSENT_ID = 'a'.repeat(32);
+
+/** A project with a live worker id, so that no hook of a test starts a worker. */
+function project(managed: boolean, variable = true) {
+  const root = initializedRoot(true);
+  const archive = join(root, NAMES.dataDir, NAMES.archiveDir);
+  const consent = join(root, 'fixture-consent.json');
+  writeFileSync(consent, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {
+    [join(root, NAMES.gitDir)]: { state: 'on', id: CONSENT_ID, at: '2000-01-01T00:00:00.000Z' },
+  } }), { mode: 0o600 });
+  writeFileSync(join(archive, NAMES.workerPid), JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }), { mode: 0o600 });
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    [NAMES.claudeProjectDirEnv]: variable ? root : undefined,
+    [NAMES.consentFileEnv]: managed ? consent : undefined,
+  };
+  const hook = (event: string, input: string, over: NodeJS.ProcessEnv = {}) =>
+    spawnWithStdin(process.execPath, ['--no-experimental-sqlite', bin, 'hook', event], { input, env: { ...env, ...over } });
+  /** Every file and folder that a hook made. */
+  const made = () => readdirSync(archive).filter(name => name !== NAMES.workerPid).sort();
+  return { root, archive, hook, made };
+}
+
+const claude = (event: HookEvent, more: Readonly<Record<string, unknown>> = {}) => JSON.stringify({
+  hook_event_name: event, session_id: PROJECT_ID, ...(event === 'SessionStart' ? { source: 'startup' } : {}),
+  transcript_path: transcriptPath(), ...more,
+});
+
+/** Invented payloads in the forms of other programs that run the hooks in the settings of Claude Code. */
+function otherPrograms(event: 'SessionStart' | 'Stop', root: string): Readonly<Record<string, object>> {
+  const home = homedir();
+  const common = { hook_event_name: event, session_id: PROJECT_ID, cwd: root, ...(event === 'SessionStart' ? { source: 'startup' } : {}) };
+  return {
+    'Copilot CLI': { ...common, timestamp: '2026-12-01T00:00:00.000Z', transcript_path: join(home, '.copilot', 'session-state', PROJECT_ID, 'events.jsonl') },
+    Codex: {
+      ...common, turn_id: 'turn-1', model: 'invented-model',
+      transcript_path: join(home, '.codex', 'sessions', '2026', '12', '01', `rollout-2026-12-01T00-00-00-${PROJECT_ID}.jsonl`),
+    },
+    'Qwen Code': { ...common, transcript_path: join(home, '.qwen', 'projects', '-invented-project', 'chats', `${PROJECT_ID}.jsonl`) },
+    'Gemini CLI': { ...common, transcript_path: join(home, '.gemini', 'tmp', 'invented', 'chats', 'session-2026-12-01T00-00.json') },
+    Cursor: {
+      hook_event_name: event === 'Stop' ? 'stop' : 'sessionStart', conversation_id: PROJECT_ID, generation_id: 'invented',
+      workspace_roots: [root], transcript_path: null,
+    },
+    Droid: { ...common, permission_mode: 'off', transcript_path: join(home, '.factory', 'sessions', '-invented-project', `${PROJECT_ID}.jsonl`) },
+  };
+}
+
+describe.each([
+  ['stand-alone', false], ['managed', true],
+])('a payload of another program in a %s project', (_mode, managed) => {
+  it.each([
+    ['with', true], ['without', false],
+  ])('does nothing %s the project variable', (_name, variable) => {
+    const { root, hook, made } = project(managed, variable);
+
+    for (const event of ['SessionStart', 'Stop'] as const) {
+      for (const [program, payload] of Object.entries(otherPrograms(event, root))) {
+        expect(hook(event, JSON.stringify(payload)), `${program} ${event}`).toMatchObject(clean);
+        expect(made(), `${program} ${event}`).toEqual([]);
+      }
+    }
+  });
+
+  it('does work for the payload of Claude Code', () => {
+    const { archive, hook, made } = project(managed);
+
+    expect(hook('SessionStart', claude('SessionStart'))).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+    expect(made()).toEqual(managed ? [NAMES.marksDir, NAMES.queueDir] : [NAMES.queueDir]);
+    expect(readdirSync(join(archive, NAMES.queueDir))).toHaveLength(1);
+  });
+});
+
+it('writes no log line when the path fails the check and another field is wrong too', () => {
+  const { hook, made } = project(false);
+  const input = claude('Stop', { session_id: 'not-a-session', agent_id: 5, transcript_path: '/elsewhere/a.jsonl' });
+
+  expect(hook('Stop', input)).toMatchObject(clean);
+  expect(made()).toEqual([]);
+});
+
+it.each([
+  ['the path is right and a field is wrong', claude('Stop', { session_id: 'not-a-session' })],
+  ['the input is a list', '[{"transcript_path":"/elsewhere/a.jsonl"}]'],
+])('logs BAD_INPUT when %s', (_name, input) => {
+  const { archive, hook } = project(false);
+
+  expect(hook('Stop', input)).toMatchObject(clean);
+  expect(readFileSync(join(archive, NAMES.errorLog), 'utf8')).toBe('{"code":"BAD_INPUT"}\n');
+});
+
+it('takes the config folder from CLAUDE_CONFIG_DIR', () => {
+  const { hook, made } = project(false);
+  const config = join(homedir(), 'moved-config');
+  const moved = { [NAMES.claudeConfigDirEnv]: `${config}/` };
+
+  expect(hook('Stop', claude('Stop'), moved)).toMatchObject(clean);
+  expect(made()).toEqual([]);
+  expect(hook('Stop', claude('Stop', { transcript_path: transcriptPath(PROJECT_ID, config) }), moved)).toMatchObject(clean);
+  expect(made()).toEqual([NAMES.queueDir]);
+});
+
+it('checks the path before it resolves the project', async () => {
+  const resolved = unwrap(checkActiveProject(initializedRoot()));
+  const deps = { registry: [], resolveProject: vi.fn(() => ok(resolved)), logError: vi.fn() };
+  const input = ok(claude('Stop', { transcript_path: '/elsewhere/a.jsonl' }));
+
+  expect(await dispatchHook('Stop', input, resolved.root, deps)).toBeUndefined();
+  expect(deps.resolveProject).not.toHaveBeenCalled();
+});
