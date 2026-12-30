@@ -2549,7 +2549,8 @@ describe('a review of notes with sources of more than one class', () => {
     otherSession(rig, agentId(1), texts('Other', 1));
     rig.writer.capture(sessionId(1), texts('Mine', 1));
 
-    await review(rig, [sourced('other', agentId(1), 1), sourced('mine', sessionId(1), 1)]);
+    // The note of the weak source is first by its name, so only the class can put the other source first.
+    await review(rig, [sourced('alpha', agentId(1), 1), sourced('zulu', sessionId(1), 1)]);
 
     expect(rig.requests[0]!.batch.mode).toBe('review');
     expect(classes(rig)).toEqual([1]);
