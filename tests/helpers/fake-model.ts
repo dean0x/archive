@@ -50,11 +50,18 @@ export interface FakeModel {
   readonly close: () => Promise<void>;
 }
 
+export interface FakeModelOptions {
+  /** A program with every tool off lists none, so its requests take replies from the queue too. */
+  readonly toolless?: boolean;
+}
+
 /**
  * A request with no tool list is a side request of an agent (a title, a summary), so it gets `sideText` and takes no
  * reply from the queue. Each other request takes the first reply that fits it. If no reply fits, it gets `sideText`.
  */
-export async function startFakeModel(sideText = 'Invented side answer.'): Promise<FakeModel> {
+export async function startFakeModel(
+  sideText = 'Invented side answer.', { toolless = false }: FakeModelOptions = {},
+): Promise<FakeModel> {
   const requests: ModelRequest[] = [];
   const queue: Reply[] = [];
   let count = 0;
@@ -66,7 +73,7 @@ export async function startFakeModel(sideText = 'Invented side answer.'): Promis
       if (requests.length < REQUEST_CAP) requests.push({ method: request.method ?? '', path, body });
       const tools = Array.isArray(body.tools) && body.tools.length > 0;
       const reply = (): Reply => {
-        const at = tools ? queue.findIndex(waiting => waiting.when?.(body) ?? true) : -1;
+        const at = tools || toolless ? queue.findIndex(waiting => waiting.when?.(body) ?? true) : -1;
         return (at < 0 ? undefined : queue.splice(at, 1)[0]) ?? { text: sideText };
       };
       if (request.method === 'POST' && path.endsWith('/responses') && requests.length <= REQUEST_CAP) {
