@@ -1,14 +1,17 @@
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { err, ok, parseAgentKey } from '@internal/contract';
+import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
-import { listSourceDir, statPath } from '../fsx.js';
+import { listSourceDir, readSourceFirstLine, statPath } from '../fsx.js';
 import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
 import type { FormSource } from './form.js';
+import { GEMINI_READER, geminiSource, readGeminiSession } from './gemini.js';
 import { KIMI_READER, kimiFile, kimiSource, readKimiSession } from './kimi.js';
 import { PI_READER, piSessionId, piSource, readPiSession } from './pi.js';
 import { QWEN_READER, qwenFile, qwenSource, readQwenSession } from './qwen.js';
+import { textOf } from './rows.js';
 import { splitPlace } from './table.js';
+import { fieldsOf } from './tools.js';
 
 /**
  * For each agent with a reader: how to list its source files and group them to sessions, how to read the first facts
@@ -181,8 +184,8 @@ const codexReader = (agent: AgentKey): AgentReader => ({
 /**
  * One entry for each file. Two files with the same id, such as an id that the person chose in two projects, stay apart.
  */
-function eachFile(files: readonly ListedFile[], idOf: (name: string) => string | undefined): readonly ListedSession[] {
-  const ids = files.map(file => idOf(file.name) ?? file.path);
+function eachFile(files: readonly ListedFile[], idOf: (file: ListedFile) => string | undefined): readonly ListedSession[] {
+  const ids = files.map(file => idOf(file) ?? file.path);
   const counts = new Map<string, number>();
   for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
   return files.map((file, at) => {
@@ -196,7 +199,7 @@ const piReader = (agent: AgentKey): AgentReader => ({
   version: PI_READER,
   list(places, limits) {
     const { files, limited } = listFiles(places, name => name.endsWith('.jsonl'), limits);
-    return ok({ sessions: eachFile(files, piSessionId), limited });
+    return ok({ sessions: eachFile(files, file => piSessionId(file.name)), limited });
   },
   head(session, key) {
     const [file] = session.files;
@@ -296,7 +299,39 @@ const qwenReader = (agent: AgentKey): AgentReader => ({
   tooLarge: () => undefined,
 });
 
-const READERS = [['codex', codexReader], ['pi', piReader], ['kimi-code', kimiReader], ['qwen-code', qwenReader]] as const;
+/** The name of a session file holds only the start of the id, so the id is read from the header. */
+function geminiSessionId(file: ListedFile): string | undefined {
+  const line = readSourceFirstLine(file.path);
+  const header = line.ok ? parseJson(line.value) : undefined;
+  return header?.ok === true ? textOf(fieldsOf(header.value)?.['sessionId']) : undefined;
+}
+
+const geminiReader = (agent: AgentKey): AgentReader => ({
+  agent,
+  version: GEMINI_READER,
+  list(places, limits) {
+    const { files, limited } = listFiles(places, name => name.endsWith('.jsonl'), limits);
+    return ok({ sessions: eachFile(files, geminiSessionId), limited });
+  },
+  head(session, key) {
+    const [file] = session.files;
+    if (file === undefined) return err('BAD_INPUT');
+    const header = readGeminiSession(file.path, key);
+    if (!header.ok) return header;
+    const { nativeId, cwd, startedAt, parentId } = header.value;
+    return ok({ nativeId, folder: cwd, startedAt, parents: parentId === null ? [] : [parentId] });
+  },
+  source(session, key) {
+    const [file] = session.files;
+    return file === undefined ? err('BAD_INPUT') : geminiSource({ file: file.path, key });
+  },
+  // No file of Gemini CLI is compressed, so no read refuses one for its size.
+  tooLarge: () => undefined,
+});
+
+const READERS = [
+  ['codex', codexReader], ['pi', piReader], ['kimi-code', kimiReader], ['qwen-code', qwenReader], ['gemini-cli', geminiReader],
+] as const;
 
 export const AGENT_READERS: readonly AgentReader[] = Object.freeze(READERS.flatMap(([name, make]) => {
   const key = parseAgentKey(name);

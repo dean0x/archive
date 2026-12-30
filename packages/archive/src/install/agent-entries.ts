@@ -36,6 +36,8 @@ interface Way {
   readonly variable?: string;
   /** A variable that moves it to a place that is not proven. With it set, there is no entry. */
   readonly unproven?: string;
+  /** A variable that stands for HOME: the folder of the settings is below the folder that it names. */
+  readonly homeVariable?: string;
   /** The folder below HOME without a variable. */
   readonly folder: string;
   readonly file: string;
@@ -62,7 +64,7 @@ const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.freeze<Part
     command: { program: 'qwen', add: (node, args) => ['mcp', 'add', server, node, '--', ...args] },
   },
   'gemini-cli': {
-    unproven: 'GEMINI_CLI_HOME', folder: '.gemini', file: 'settings.json', json: true, startHook: true,
+    homeVariable: 'GEMINI_CLI_HOME', folder: '.gemini', file: 'settings.json', json: true, startHook: true,
     command: { program: 'gemini', add: (node, args) => ['mcp', 'add', '-s', 'user', server, node, '--', ...args] },
   },
 });
@@ -208,6 +210,9 @@ const isGone = (parts: HookCommandParts): boolean => isGonePath(parts.node) || i
 /** The folder of the settings of an agent, or `null` when its place is not proven or a variable has a bad value. */
 function folderOf(way: Way, env: NodeJS.ProcessEnv, home: string): string | null {
   if (way.unproven !== undefined && env[way.unproven] !== undefined) return null;
+  // The program takes an empty value as no value.
+  const moved = way.homeVariable === undefined ? undefined : env[way.homeVariable];
+  if (moved !== undefined && moved !== '') return isHomePath(moved) ? join(moved, way.folder) : null;
   const value = way.variable === undefined ? undefined : env[way.variable];
   if (value === undefined) return join(home, way.folder);
   return isHomePath(value) ? value : null;

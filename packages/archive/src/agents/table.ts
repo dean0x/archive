@@ -78,8 +78,10 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
     active: false,
   },
   {
-    key: 'gemini-cli', product: 'Gemini CLI', variables: [at('GEMINI_CLI_HOME', 'tmp/*/chats')],
-    place: ['.gemini/tmp/*/chats'], class: 2, wayOut: 'start-hook', mcp: 'command', hook: 'insert', active: false,
+    // `GEMINI_CLI_HOME` stands for the home folder, so the folder of Gemini CLI is `.gemini` below it.
+    key: 'gemini-cli', product: 'Gemini CLI', variables: [at('GEMINI_CLI_HOME', '.gemini/tmp/*/chats')],
+    place: ['.gemini/tmp/*/chats'], emptyIsUnset: true, class: 2, wayOut: 'start-hook', mcp: 'command', hook: 'insert',
+    active: false,
   },
   {
     key: 'crush', product: 'Crush', variables: [unknownLayout('CRUSH_GLOBAL_DATA'), unknownLayout('XDG_DATA_HOME')],

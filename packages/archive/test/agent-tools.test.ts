@@ -25,6 +25,7 @@ const PI = agent('pi');
 const CLINE = agent('cline');
 const KIMI = agent('kimi-code');
 const QWEN = agent('qwen-code');
+const GEMINI = agent('gemini-cli');
 const CLAUDE = agent('claude-code');
 
 // An invented value. No rule of the redaction knows it, so only the tool rule can keep it out.
@@ -101,6 +102,23 @@ const ENV_READS: ReadonlyArray<readonly [AgentKey, Readonly<Record<string, reado
       'update_goal', 'wait_for_user_input', 'wait_sub_sessions', 'web_fetch', 'web_search',
     ),
   }],
+  [GEMINI, {
+    run_shell_command: [{ command: 'cat .env' }],
+    read_file: [{ file_path: '/work/.env' }],
+    write_file: [{ file_path: '.env', content: `KEY=${VALUE}` }],
+    replace: [{ file_path: '.env', old_string: 'KEY=', new_string: `KEY=${VALUE}` }],
+    read_many_files: [{ include: ['src/a.ts', '.env'] }],
+    grep_search: [{ pattern: 'KEY', dir_path: '.env' }, { pattern: 'KEY', dir_path: '.', include_pattern: '.env*' }],
+    glob: [{ pattern: '*', dir_path: '.env' }],
+    list_directory: [{ dir_path: '.env' }],
+    get_internal_docs: [{ path: '.env' }],
+    ...otherSamples(
+      'activate_skill', 'ask_user', 'complete_task', 'enter_plan_mode', 'exit_plan_mode', 'google_web_search',
+      'invoke_agent', 'list_background_processes', 'list_mcp_resources', 'tracker_add_dependency', 'tracker_create_task',
+      'tracker_get_task', 'tracker_list_tasks', 'tracker_update_task', 'tracker_visualize', 'update_topic', 'web_fetch',
+      'write_todos',
+    ),
+  }],
   [CLINE, {
     read_files: [{ files: [{ path: '/work/a.ts' }, { path: '/work/.env' }] }],
     run_commands: [{ commands: ['ls', 'cat .env'] }],
@@ -132,6 +150,13 @@ describe('the tool tables', () => {
         'subscribe_mcp_event', 'task_create', 'task_list', 'task_stop', 'task_update', 'team_create', 'team_delete',
         'team_plan_approval', 'todo_write', 'tool_search', 'update_goal', 'wait_for_user_input', 'wait_sub_sessions',
         'web_fetch', 'web_search',
+      ],
+      'gemini-cli': [
+        'run_shell_command', 'read_file', 'write_file', 'replace', 'read_many_files', 'grep_search', 'glob',
+        'list_directory', 'get_internal_docs', 'activate_skill', 'ask_user', 'complete_task', 'enter_plan_mode',
+        'exit_plan_mode', 'google_web_search', 'invoke_agent', 'list_background_processes', 'list_mcp_resources',
+        'tracker_add_dependency', 'tracker_create_task', 'tracker_get_task', 'tracker_list_tasks', 'tracker_update_task',
+        'tracker_visualize', 'update_topic', 'web_fetch', 'write_todos',
       ],
     });
   });
@@ -219,7 +244,26 @@ describe('the tool tables', () => {
           ),
         },
       },
-      goose: noTable, 'gemini-cli': noTable, crush: noTable,
+      'gemini-cli': {
+        version: '2',
+        tools: {
+          run_shell_command: { class: 'shell', commands: 'command' },
+          read_file: { class: 'read', paths: { field: 'file_path' } },
+          ...named({ class: 'write', paths: { field: 'file_path' } }, 'write_file', 'replace'),
+          read_many_files: { class: 'read', paths: { field: 'include' } },
+          grep_search: { class: 'read', paths: { field: 'dir_path' } },
+          ...named({ class: 'other', paths: { field: 'dir_path' } }, 'glob', 'list_directory'),
+          get_internal_docs: { class: 'other', paths: { field: 'path' } },
+          ...named(
+            { class: 'other' },
+            'activate_skill', 'ask_user', 'complete_task', 'enter_plan_mode', 'exit_plan_mode', 'google_web_search',
+            'invoke_agent', 'list_background_processes', 'list_mcp_resources', 'tracker_add_dependency',
+            'tracker_create_task', 'tracker_get_task', 'tracker_list_tasks', 'tracker_update_task', 'tracker_visualize',
+            'update_topic', 'web_fetch', 'write_todos',
+          ),
+        },
+      },
+      goose: noTable, crush: noTable,
       aider: noTable, 'copilot-cli': noTable,
     };
 

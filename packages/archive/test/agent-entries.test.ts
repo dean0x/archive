@@ -398,9 +398,20 @@ describe('the conditions of a set up', () => {
     expect(entryNotes(project, options())).toEqual([]);
   });
 
+  it('adds the entries of Gemini CLI in `.gemini` below the home folder that GEMINI_CLI_HOME names', () => {
+    const moved = join(home, 'moved');
+    mkdirSync(join(moved, '.gemini'), { recursive: true });
+    present('gemini-cli');
+
+    expect(setUp({ vars: { GEMINI_CLI_HOME: moved } })).toMatchObject({ 'gemini-cli:hook': 'added' });
+    expect(JSON.parse(readFileSync(join(moved, '.gemini', 'settings.json'), 'utf8')).hooks.SessionStart)
+      .toEqual([hookValue('gemini-cli')]);
+    expect(existsSync(join(folderOf('gemini-cli'), 'settings.json'))).toBe(false);
+  });
+
   it('knows no place for a variable that is not proven, and none for a bad value', () => {
     present('pi', 'gemini-cli');
-    expect(setUp({ vars: { PI_CODING_AGENT_DIR: 'relative', GEMINI_CLI_HOME: home, CODEX_HOME: 'relative', KIMI_CODE_HOME: '' } }))
+    expect(setUp({ vars: { PI_CODING_AGENT_DIR: 'relative', GEMINI_CLI_HOME: 'relative', CODEX_HOME: 'relative', KIMI_CODE_HOME: '' } }))
       .toMatchObject({ 'pi:mcp': 'no-place', 'gemini-cli:mcp': 'no-place', 'gemini-cli:hook': 'no-place',
         'codex:mcp': 'no-place', 'kimi-code:mcp': 'no-place' });
     expect(fakes.calls()).toEqual([]);

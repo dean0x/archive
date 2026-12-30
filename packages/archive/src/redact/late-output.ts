@@ -34,8 +34,12 @@ const WORD_SEPARATORS = /[\s;&|<>()`"'=\\]+/u;
 const COMPLETED_NAME = /[^\w-]/u;
 // The tool of Codex that brings back the later output of a command, and the forms of the session id.
 const SESSION_OUTPUT_TOOL = 'write_stdin';
-// Its tools that bring the output of a script or the report of a subagent, which no argument binds to a command.
-const UNBOUND_OUTPUT_TOOL = /(?:^|\.)(?:wait|wait_agent|close_agent|resume_agent)$/u;
+// The tools of an agent that bring the output of a command, a script or a subagent, which no argument binds to the call
+// that started it.
+const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
+  ['codex', /(?:^|\.)(?:wait|wait_agent|close_agent|resume_agent)$/u],
+  ['gemini-cli', /^read_background_output$/u],
+]);
 const SESSION_ID = /^\d{1,19}$/u;
 const RUNNING_SESSION = /^Process running with session ID (\d{1,19})$/mu;
 const OUTPUT_MARK = '\nOutput:\n';
@@ -145,15 +149,17 @@ function sessionOf(input: unknown): string | undefined {
 }
 
 /**
- * The running sessions of a session of another agent. `stored` is its `open_tool_pairs`. Only Codex has a tool that
- * brings back later output, so for another agent no call is judged and no session is kept.
+ * The running sessions of a session of another agent. `stored` is its `open_tool_pairs`. Only Codex names the session
+ * that a tool brings back output of, so only for it are sessions kept. For each agent, the output of a tool that no
+ * argument binds to a command is dropped.
  */
 export function createRunningSessions(agent: string, stored: Readonly<Record<string, boolean>>): RunningSessions {
   const tasks = taskVerdicts(stored);
   const applies = agent === 'codex';
+  const unbound = UNBOUND_OUTPUT_TOOLS.get(agent);
   return {
     drops(tool, input, hit) {
-      if (applies && UNBOUND_OUTPUT_TOOL.test(tool)) return true;
+      if (unbound?.test(tool) === true) return true;
       if (!applies || tool !== SESSION_OUTPUT_TOOL) return hit;
       const id = sessionOf(input);
       if (id === undefined) return true;

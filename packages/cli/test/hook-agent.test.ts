@@ -248,7 +248,7 @@ describe('the transcript path of a payload', () => {
   it('accepts a file below the places that a variable with a slash at its end names', async () => {
     const served = noted();
     const moved = newHome();
-    const input = payload({ transcript_path: join(moved, 'tmp', 'a', 'chats', 'one.jsonl') });
+    const input = payload({ transcript_path: join(moved, '.gemini', 'tmp', 'a', 'chats', 'one.jsonl') });
     expect((await start(served, { input, env: { GEMINI_CLI_HOME: `${moved}/` } })).output).toBe(TEXT);
   });
 

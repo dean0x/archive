@@ -34,7 +34,8 @@ const [DOCKER_DIR = '', DOCKER_FILE = ''] = DOCKER_CONFIG.split('/');
 const DOCKER_DIR_GLOB = /^\.do/u;
 
 // The fields that name a file or a glob of files, in any tool. A field name is compared in lower case, without `_` and `-`.
-const PATH_FIELDS: ReadonlySet<string> = new Set(['filepath', 'notebookpath', 'path', 'paths', 'filename', 'file', 'glob']);
+const PATH_FIELDS: ReadonlySet<string> =
+  new Set(['filepath', 'notebookpath', 'path', 'paths', 'filename', 'file', 'glob', 'includepattern']);
 // The fields that hold a command or its arguments, compared in the same way. A name that holds `command` is one too.
 const COMMAND_FIELDS: ReadonlySet<string> = new Set([
   'cmd', 'script', 'shell', 'run', 'input', 'keys', 'args', 'argv', 'arguments',

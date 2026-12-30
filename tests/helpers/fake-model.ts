@@ -3,12 +3,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 /**
- * A model server on 127.0.0.1 that gives fixed replies. It speaks the Responses form (`/responses`) and the Chat
- * Completions form (`/chat/completions`), both as a stream, and keeps each request in memory.
+ * A model server on 127.0.0.1 that gives fixed replies. It speaks the Responses form (`/responses`), the Chat
+ * Completions form (`/chat/completions`) and the Gemini form (`:streamGenerateContent`, `:generateContent`), the first
+ * two as a stream, and keeps each request in memory.
  */
 
 const BODY_CAP = 32 * 1024 * 1024;
 const REQUEST_CAP = 200;
+const GEMINI_PATH = /:(?:streamGenerateContent|generateContent)$/u;
 
 export interface ModelCall {
   readonly id: string;
@@ -28,6 +30,8 @@ export interface Reply {
   readonly text?: string;
   readonly reasoning?: string;
   readonly calls?: readonly ModelCall[];
+  /** The input tokens that the reply reports, 10 without it. A large count makes an agent compact its conversation. */
+  readonly inputTokens?: number;
   /** The reply waits for a request that this accepts, for example one of a subagent. Without it, each request fits. */
   readonly when?: (body: ModelRequest['body']) => boolean;
   /** Runs after the first half of the reply went out, so that a test can look at files in the middle of a stream. */
@@ -80,6 +84,8 @@ export async function startFakeModel(
         await sendResponses(response, reply(), ++count);
       } else if (request.method === 'POST' && path.endsWith('/chat/completions') && requests.length <= REQUEST_CAP) {
         await sendChat(response, reply(), ++count, body.stream === true);
+      } else if (request.method === 'POST' && GEMINI_PATH.test(path) && requests.length <= REQUEST_CAP) {
+        await sendGemini(response, reply(), path.endsWith(':streamGenerateContent'));
       } else if (request.method === 'GET' && path.endsWith('/models')) {
         response.writeHead(200, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ object: 'list', data: [{ id: 'invented-model', object: 'model' }] }));
@@ -175,9 +181,39 @@ async function sendResponses(response: ServerResponse, reply: Reply, count: numb
   response.end();
 }
 
+/** The reply in the Gemini form: one candidate, sent as a stream of two parts or as one object. */
+async function sendGemini(response: ServerResponse, reply: Reply, stream: boolean): Promise<void> {
+  const input = reply.inputTokens ?? 10;
+  const usageMetadata = { promptTokenCount: input, candidatesTokenCount: 5, totalTokenCount: input + 5 };
+  const candidate = (parts: readonly unknown[], done: boolean) => ({
+    candidates: [{ index: 0, content: { role: 'model', parts }, ...(done ? { finishReason: 'STOP' } : {}) }],
+    ...(done ? { usageMetadata } : {}),
+    modelVersion: 'invented-model',
+  });
+  const thought = reply.reasoning === undefined ? [] : [{ text: reply.reasoning, thought: true }];
+  const calls = (reply.calls ?? []).map(call => ({
+    functionCall: { id: call.id, name: call.name, args: JSON.parse(call.args) as unknown },
+  }));
+  const [first = '', second = ''] = halves(reply.text ?? '');
+  if (!stream) {
+    const text = reply.text === undefined ? [] : [{ text: reply.text }];
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(candidate([...thought, ...text, ...calls], true)));
+    return;
+  }
+  const send = (value: unknown): void => void response.write(`data: ${JSON.stringify(value)}\n\n`);
+  openStream(response);
+  const opening = [...thought, ...(first === '' ? [] : [{ text: first }])];
+  if (opening.length > 0) send(candidate(opening, false));
+  await reply.midway?.();
+  send(candidate([...(second === '' ? [] : [{ text: second }]), ...calls], true));
+  response.end();
+}
+
 async function sendChat(response: ServerResponse, reply: Reply, count: number, stream: boolean): Promise<void> {
   const base = { id: `chatcmpl-${count}`, created: 1_700_000_000, model: 'invented-model' };
-  const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
+  const input = reply.inputTokens ?? 10;
+  const usage = { prompt_tokens: input, completion_tokens: 5, total_tokens: input + 5 };
   const calls = (reply.calls ?? []).map((call, index) => ({
     index, id: call.id, type: 'function', function: { name: call.name, arguments: call.args },
   }));
