@@ -1,10 +1,11 @@
 import { NAMES, err, ok } from '@internal/contract';
 import { SYSTEM_PROMPT } from './curator-io.js';
-import { isCodexToolLine, readCodexOutput, readEnvelope } from './envelope.js';
+import { isCodexToolLine, isPiToolLine, readCodexOutput, readEnvelope, readPiOutput } from './envelope.js';
 import type { RunOutput } from './envelope.js';
 import type { ShellResult } from './errors.js';
 import { MIN_CLAUDE_VERSION, answerFormOf, parseVersion } from './install.js';
 import type { AnswerForm } from './install.js';
+import { parseCuratorModel } from './model.js';
 import { REPLY_SCHEMA, STRICT_REPLY_SCHEMA } from './reply-schema.js';
 
 // The table of the programs that can write the lessons. A row holds every fact of one program that the model call
@@ -174,6 +175,46 @@ export const CODEX_DRAFT: RunnerDraft = Object.freeze({
     signedOut: (exitCode: number, words: string) => exitCode === 1 && words.includes('Not logged in'),
   }),
   output: Object.freeze({ isToolLine: isCodexToolLine, read: readCodexOutput }),
+});
+
+// ---- Pi ----
+
+/**
+ * The arguments before the provider and the model: one JSON run with no stored session, no tool, no extension, no MCP
+ * server, no skill, no context file, no prompt template, no theme, no trust in project files and no network use of its
+ * own. The events reach the model only on stdin, which Pi takes as the first prompt. No live test ran.
+ */
+const PI_ARGV: readonly string[] = Object.freeze([
+  '-p', '--mode', 'json', '--no-session', '--no-tools', '--no-extensions', '--no-mcp', '--no-skills', '--no-context-files',
+  '--no-prompt-templates', '--no-themes', '--no-approve', '--offline',
+  '--system-prompt', SYSTEM_PROMPT,
+]);
+
+/** Pi has no default: the call names its provider and its model, or nothing starts. */
+function piArgs({ provider, model }: RunnerCall): ShellResult<readonly string[]> {
+  // A name has the form of a model id, so it is never read as a flag.
+  const named = parseCuratorModel(provider);
+  if (!named.ok || model === undefined) return err('BAD_INPUT');
+  return ok([...PI_ARGV, '--provider', named.value, '--model', model]);
+}
+
+export const PI_DRAFT: RunnerDraft = Object.freeze({
+  agent: 'pi',
+  program: 'pi',
+  company: 'Earendil Works',
+  // The newest release in the changelog of Pi on 2026-12-30. No live test ran with it.
+  minVersion: '1.12.0',
+  versionOf: parseVersion,
+  formOf: () => 'text',
+  args: piArgs,
+  answerSchema: null,
+  defaultModel: null,
+  env: Object.freeze({
+    configDirVariable: 'PI_CODING_AGENT_DIR',
+    switches: Object.freeze({ PI_OFFLINE: '1', PI_SKIP_VERSION_CHECK: '1' }),
+  }),
+  signIn: Object.freeze({ by: 'answer' }),
+  output: Object.freeze({ isToolLine: isPiToolLine, read: readPiOutput }),
 });
 
 /** The programs that curation starts. */

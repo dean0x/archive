@@ -141,6 +141,76 @@ export function readCodexOutput(stdout: string, exitCode: number | null): RunOut
   return { usage, result: ok(withoutNulls(last)) };
 }
 
+// ---- Pi ----
+
+// `pi --mode json` prints one JSON event on each line. The answer is the last assistant message that ended. No live
+// test ran with the real program.
+
+/** The events of a tool: its run, and the parts of a tool call while the model writes it. */
+const PI_TOOL_EVENT = /^(?:tool_execution_|toolcall)/u;
+/** The blocks of an assistant message that are no tool at work. Each other block is one. */
+const PI_BLOCKS: ReadonlySet<unknown> = new Set(['text', 'thinking']);
+/** An event is a few levels deep. A deeper one is not read and counts as a tool. */
+const PI_DEPTH = 32;
+
+/** True when a tool call, a tool result or a tool event is anywhere in `value`. A text is never opened. */
+function piTool(value: unknown, depth = 0): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  if (depth >= PI_DEPTH) return true;
+  if (isObject(value)) {
+    const { type, role, content, toolResults } = value;
+    if (typeof type === 'string' && PI_TOOL_EVENT.test(type)) return true;
+    if (role === 'toolResult' || (Array.isArray(toolResults) && toolResults.length > 0)) return true;
+    if (role === 'assistant' && Array.isArray(content) && !content.every(block => isObject(block) && PI_BLOCKS.has(block.type))) {
+      return true;
+    }
+  }
+  return Object.values(value).some(item => piTool(item, depth + 1));
+}
+
+export function isPiToolLine(line: string): boolean {
+  return piTool(parseObject(line));
+}
+
+/** The sum of one count over each answer of the run. A missing or wrong count makes the sum unknown. */
+function piTotal(counts: readonly unknown[]): number | null {
+  const total = counts.reduce<number>((sum, count) => isTokenCount(count) ? sum + count : Number.NaN, 0);
+  return counts.length > 0 && isTokenCount(total) ? total : null;
+}
+
+function piUsage(answers: readonly Readonly<Record<string, unknown>>[]): TokenUsage {
+  const usages = answers.map(({ usage }) => isObject(usage) ? usage : {});
+  return {
+    inputTokens: piTotal(usages.flatMap(({ input, cacheRead, cacheWrite }) => [input, cacheRead, cacheWrite])),
+    outputTokens: piTotal(usages.map(({ output }) => output)),
+  };
+}
+
+export function readPiOutput(
+  stdout: string, exitCode: number | null, asked: { readonly model: string | undefined; readonly provider: string | undefined },
+): RunOutput {
+  const lines = stdout.split('\n').map(line => ({ line, event: parseObject(line) }));
+  const events = lines.flatMap(({ event }) => event === undefined ? [] : [event]);
+  const answers = events.flatMap(({ type, message }) =>
+    type === 'message_end' && isObject(message) && message.role === 'assistant' ? [message] : []);
+  const usage = piUsage(answers);
+  if (events.some(event => piTool(event))) return { usage, result: toolAnswer() };
+
+  const last = answers.at(-1);
+  const stop = last?.stopReason;
+  // Pi ends a JSON run with exit 0 also when the request failed, so the stop reason of the answer says it too.
+  if (exitCode !== 0 || stop === 'error' || stop === 'aborted') {
+    const plain = lines.flatMap(({ line, event }) => event === undefined ? [line] : []).join('\n');
+    return { usage, result: failureOf(textOf(last?.errorMessage) || plain) };
+  }
+  if (last === undefined || stop !== 'stop' || !Array.isArray(last.content)) return { usage, result: noAnswerText() };
+  const fromAsked = asked.provider !== undefined && asked.model !== undefined &&
+    last.provider === asked.provider && last.model === asked.model;
+  if (!fromAsked) return { usage, result: refused('CURATION_SCHEMA', 'answer-model') };
+  const text = last.content.map(block => isObject(block) && block.type === 'text' ? textOf(block.text) : '').join('');
+  return { usage, result: text === '' ? noAnswerText() : ok(text) };
+}
+
 // ---- Claude Code ----
 
 /**

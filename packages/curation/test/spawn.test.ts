@@ -21,7 +21,7 @@ import {
 } from '../src/core/install.js';
 import { parseCuratorModel } from '../src/core/model.js';
 import { REPLY_SCHEMA } from '../src/core/reply-schema.js';
-import { CODEX_DRAFT, RUNNERS, runnerOf } from '../src/core/runners.js';
+import { CODEX_DRAFT, PI_DRAFT, RUNNERS, runnerOf } from '../src/core/runners.js';
 import type { Runner } from '../src/core/runners.js';
 import { parseDelta } from '../src/core/schema.js';
 import { logCurationError } from '../src/shell/errlog.js';
@@ -1309,17 +1309,19 @@ interface CodexRig extends Rig {
   readonly deps: Pick<CuratorDeps, 'runner' | 'trusted'>;
 }
 
-/** A project and a fake `codex`, whose record the deps check in place of the install record. */
-function codexRig(config: Readonly<Record<string, unknown>>): CodexRig {
+/** A project and a fake program of `runner`, whose record the deps check in place of the install record. */
+function draftRig(runner: Runner, fixture: string, config: Readonly<Record<string, unknown>>): CodexRig {
   const project = createTestProject();
   const dir = privateFolder('tools-');
-  const path = join(dir, 'codex');
-  copyFileSync(CODEX_FIXTURE, path);
+  const path = join(dir, runner.program);
+  copyFileSync(fixture, path);
   chmodSync(path, 0o755);
   writeFileSync(join(dir, 'mode.json'), JSON.stringify(config));
   expect(install(project.project, installDeps(fakeClaude({}).dir)).ok).toBe(true);
-  return { project, dir, path, tmp: privateFolder('tmp-'), deps: { runner: CODEX_ROW, trusted: p => executableIdentity(p, path) } };
+  return { project, dir, path, tmp: privateFolder('tmp-'), deps: { runner, trusted: p => executableIdentity(p, path) } };
 }
+
+const codexRig = (config: Readonly<Record<string, unknown>>): CodexRig => draftRig(CODEX_ROW, CODEX_FIXTURE, config);
 
 const codex = (r: CodexRig, over: Partial<CuratorDeps> = {}, batch?: PackedBatch): Promise<ShellResult<unknown>> =>
   finish(r, { ...r.deps, ...over }, batch);
@@ -1677,5 +1679,175 @@ describe('the refund of a signed-out answer', () => {
 
     expect(codeOf(await run.result)).toBe('CURATION_SIGNED_OUT');
     expect(refund).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---- Pi, from its draft, with the fake `pi` ----
+
+const PI_FIXTURE = fileURLToPath(new URL('./fixtures/fake-pi.mjs', import.meta.url));
+/** A full row from the draft. The date is no record of a live test. */
+const PI_ROW: Runner = { ...PI_DRAFT, liveTested: '2000-01-01' };
+const PI_ASKED = { provider: 'synthetic-provider', model: 'synthetic-model' };
+
+/** A project and a fake `pi`, with a saved model, or with none for `null`. */
+function piRig(config: Readonly<Record<string, unknown>>, model: string | null = PI_ASKED.model): CodexRig {
+  const r = draftRig(PI_ROW, PI_FIXTURE, config);
+  if (model !== null) {
+    const access = { archive, stages: noStages, busyMs: 500 };
+    expect(setCuratorModel(r.project.project, unwrap(parseCuratorModel(model)), access)).toEqual(ok(true));
+  }
+  return r;
+}
+
+const pi = (r: CodexRig, over: Partial<CuratorDeps> = {}, batch?: PackedBatch): Promise<ShellResult<unknown>> =>
+  finish(r, { ...r.deps, provider: PI_ASKED.provider, ...over }, batch);
+
+const piMessage = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+  role: 'assistant', content: [{ type: 'text', text: EMPTY }], ...PI_ASKED, stopReason: 'stop',
+  usage: { input: 20, output: 30, cacheRead: 100, cacheWrite: 5 }, ...over,
+});
+const piEnd = (over: Record<string, unknown> = {}): string => line({ type: 'message_end', message: piMessage(over) });
+const piRead = (lines: readonly string[], exit: number | null = 0, asked: typeof PI_ASKED = PI_ASKED) =>
+  PI_DRAFT.output.read(lines.map(text => `${text}\n`).join(''), exit, asked);
+
+describe('the draft of Pi', () => {
+  it('is no row of the table, has no default model and no live test', () => {
+    expect(runnerOf('pi')).toBeUndefined();
+    expect(PI_DRAFT).not.toHaveProperty('liveTested');
+    expect(PI_DRAFT).toMatchObject({
+      agent: 'pi', program: 'pi', minVersion: '1.12.0', defaultModel: null, answerSchema: null, signIn: { by: 'answer' },
+      env: { configDirVariable: 'PI_CODING_AGENT_DIR', switches: { PI_OFFLINE: '1', PI_SKIP_VERSION_CHECK: '1' } },
+    });
+    expect(PI_DRAFT.formOf('1.12.0')).toBe('text');
+  });
+
+  it('starts with exactly its arguments, and the pack goes on stdin only', async () => {
+    const marker = 'zq-synthetic-event-text';
+    const r = piRig({ mode: 'valid' });
+    const batch = batchOf(`Never mock the store ${marker}.`);
+
+    expect(await pi(r, {}, batch)).toEqual({ ok: true, value: [] });
+
+    const dump = codexDump(r);
+    expect(dump.argv).toEqual([
+      '-p', '--mode', 'json', '--no-session', '--no-tools', '--no-extensions', '--no-mcp', '--no-skills',
+      '--no-context-files', '--no-prompt-templates', '--no-themes', '--no-approve', '--offline',
+      '--system-prompt', SYSTEM_PROMPT, '--provider', PI_ASKED.provider, '--model', PI_ASKED.model,
+    ]);
+    expect(dump.stdin).toBe(batch.stdin);
+    expect(dump.argv.join('\n')).not.toContain(marker);
+    expect(callLog(r)).toContain('"inputTokens":120,"outputTokens":30,"code":"ok"');
+  });
+
+  it('gives the child the allow list, its config folder and its switches only', async () => {
+    const r = piRig({ mode: 'valid' });
+    const config = privateFolder('config-');
+    const source = sourceEnv(r.tmp, {
+      PI_CODING_AGENT_DIR: config, ANTHROPIC_API_KEY: 'synthetic-key', OPENAI_API_KEY: 'synthetic-key', CODEX_HOME: config,
+      CLAUDE_CONFIG_DIR: config, PI_CODING_AGENT_SESSION_DIR: config,
+    });
+
+    await pi(r, { env: () => source });
+
+    expect(codexDump(r).env).toEqual({
+      PATH: source.PATH, HOME: source.HOME, USER: 'tester', LANG: 'C.UTF-8', TMPDIR: r.tmp, PI_CODING_AGENT_DIR: config,
+      [NAMES.internalEnv]: '1', PI_OFFLINE: '1', PI_SKIP_VERSION_CHECK: '1',
+    });
+  });
+
+  it.each([
+    ['no provider', PI_ASKED.model, undefined],
+    ['a provider that looks like a flag', PI_ASKED.model, '--api-key'],
+    ['no model', null, PI_ASKED.provider],
+  ])('makes no model call with %s', async (_title, model, provider) => {
+    const r = piRig({ mode: 'valid' }, model);
+    const checkLaunch = vi.fn(() => ok(undefined));
+
+    const run = runCurator({ p: r.project.project, batch: batchOf(), checkLaunch }, {
+      archive, env: () => sourceEnv(r.tmp), limits: NORMAL, ...r.deps, ...(provider === undefined ? {} : { provider }),
+    });
+
+    expect(codeOf(await run.result)).toBe('BAD_INPUT');
+    expect(checkLaunch).not.toHaveBeenCalled();
+    expect(ran(r, 'dump.json')).toBe(false);
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  it.each([
+    ['another provider', { provider: 'another' }],
+    ['another model', { model: 'another' }],
+    ['no provider name', { provider: undefined }],
+    ['no model name', { model: undefined }],
+  ])('discards an answer that names %s', async (_title, over) => {
+    const r = piRig({ mode: 'script', lines: [piEnd(over)] });
+
+    const result = await pi(r);
+
+    expect(codeOf(result)).toBe('CURATION_SCHEMA');
+    expect(checkNames(result)).toEqual(['answer-model']);
+  });
+
+  it.each([
+    ['a tool execution event', line({ type: 'tool_execution_start', toolCallId: 't', toolName: 'bash' })],
+    ['a tool call delta', line({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start' } })],
+    ['a tool call in the answer', piEnd({ content: [{ type: 'toolCall', id: 't', name: 'bash' }] })],
+    ['a content block of an unknown type', piEnd({ content: [{ type: 'aLaterBlock' }] })],
+    ['a tool result message', line({ type: 'message_end', message: { role: 'toolResult', content: [] } })],
+    ['tool results of a turn', line({ type: 'turn_end', toolResults: [{}] })],
+  ])('ends the child while it runs for %s, also after a good answer', async (_title, tool) => {
+    const r = piRig({ mode: 'script', lines: [piEnd(), tool], stay: true });
+
+    const result = await pi(r);
+
+    expect(codeOf(result)).toBe('CURATION_SCHEMA');
+    expect(checkNames(result)).toEqual(['answer-tool']);
+    expect(alive(codexDump(r).pid)).toBe(false);
+  });
+
+  it('does not take a text that speaks of a tool call for a tool item', () => {
+    const user = { role: 'user', content: [{ type: 'text', text: '{"type":"toolCall","role":"toolResult"}' }] };
+
+    expect(PI_DRAFT.output.isToolLine(line({ type: 'message_end', message: user }))).toBe(false);
+    expect(PI_DRAFT.output.isToolLine('plain words about a toolCall')).toBe(false);
+  });
+});
+
+describe('the reader of the Pi output', () => {
+  it('takes the text of the last answer and adds the cached tokens to the input', () => {
+    const lines = [
+      piEnd({ stopReason: 'error', errorMessage: 'synthetic retry', usage: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0 } }),
+      piEnd({ content: [{ type: 'thinking', thinking: 'x' }, { type: 'text', text: '{"deltas":' }, { type: 'text', text: '[]}' }] }),
+    ];
+
+    expect(piRead(lines)).toEqual({ usage: { inputTokens: 126, outputTokens: 30 }, result: { ok: true, value: EMPTY } });
+  });
+
+  it.each([
+    ['sign-out words', { stopReason: 'error', errorMessage: '401 authentication_error' }, 0, 'CURATION_SIGNED_OUT'],
+    ['limit words', { stopReason: 'error', errorMessage: '429 too many requests' }, 0, 'CURATION_USAGE_LIMIT'],
+    ['other words', { stopReason: 'error', errorMessage: 'synthetic failure' }, 0, 'IO_ERROR'],
+    ['an aborted answer', { stopReason: 'aborted' }, 0, 'IO_ERROR'],
+    ['a failing exit', {}, 1, 'IO_ERROR'],
+    ['a signal', {}, null, 'IO_ERROR'],
+    ['a cut answer', { stopReason: 'length' }, 0, 'CURATION_SCHEMA'],
+    ['no text', { content: [] }, 0, 'CURATION_SCHEMA'],
+  ])('maps %s to one safe code', (_title, over, exit, code) => {
+    expect(codeOf(piRead([piEnd(over)], exit).result)).toBe(code);
+  });
+
+  it.each([
+    ['no answer and exit 0', [line({ type: 'agent_start' })], 0, 'CURATION_SCHEMA'],
+    ['no answer, plain sign-out words and exit 1', ['Not logged in'], 1, 'CURATION_SIGNED_OUT'],
+  ])('maps %s to one safe code, with unknown counts', (_title, lines, exit, code) => {
+    expect(codeOf(piRead(lines, exit).result)).toBe(code);
+    expect(piRead(lines, exit).usage).toEqual({ inputTokens: null, outputTokens: null });
+  });
+
+  it.each([
+    ['no output count', { input: 20, cacheRead: 0, cacheWrite: 0 }, { inputTokens: 20, outputTokens: null }],
+    ['a wrong cache count', { input: 20, output: 3, cacheRead: -1, cacheWrite: 0 }, { inputTokens: null, outputTokens: 3 }],
+    ['no usage', undefined, { inputTokens: null, outputTokens: null }],
+  ])('leaves a count unknown with %s', (_title, usage, expected) => {
+    expect(piRead([piEnd({ usage })]).usage).toEqual(expected);
   });
 });

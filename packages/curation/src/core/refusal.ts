@@ -8,6 +8,7 @@ export const CHECKS = Object.freeze({
   'answer-envelope': 'the model program gave no answer text',
   'answer-retries': 'the model gave no answer in the requested form',
   'answer-tool': 'the model used a tool',
+  'answer-model': 'the answer is not from the model that was asked',
   'answer-json': 'the answer holds no complete JSON object',
   'answer-objects': 'the answer holds more than one JSON object',
   'answer-shape': 'the answer is not a list of notes',
