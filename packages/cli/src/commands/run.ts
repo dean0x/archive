@@ -1,6 +1,6 @@
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { RUNNER_AGENTS, parseCuratorModel } from '@dean0x/curation';
+import { parseCuratorModel } from '@dean0x/curation';
 import { registry } from '../registry.js';
 import { runDoctor } from './doctor.js';
 import { runForget } from './forget.js';
@@ -34,8 +34,8 @@ function initArgs(args: readonly string[]): Result<InitArgs> {
     if (!INIT_VALUE_FLAGS.has(flag) || value === undefined || values.has(flag)) return err('BAD_INPUT');
     values.set(flag, value);
   }
+  // `init` refuses a name that this version can not use, before its first write.
   const curator = values.get('--curator');
-  if (curator !== undefined && !RUNNER_AGENTS.some(name => name === curator)) return err('BAD_INPUT');
   const named = curator === undefined ? {} : { curator };
   const text = values.get('--curator-model');
   if (text === undefined) return ok(named);

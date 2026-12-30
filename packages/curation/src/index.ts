@@ -13,8 +13,6 @@ import type { NotesContext } from './shell/notes.js';
 
 export { parseCuratorModel } from './core/model.js';
 export type { CuratorModel } from './core/model.js';
-/** The names of a curator. A version can have a row for only some of them. */
-export { RUNNER_AGENTS } from './core/runner-record.js';
 
 // The light entry of the package. The cli loads it on the hook path, so it loads no `node:sqlite`, no store and no
 // worker thread. Everything that needs them is a dynamic import, which only a command that needs it runs.

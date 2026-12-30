@@ -561,9 +561,10 @@ describe('the package boundary: the activation sits in the cli, and the package 
   // TP-163
   it('exports the light entry, the lifecycle slots and the command doors', () => {
     expect(Object.keys(curation).sort()).toEqual([
-      'createHandlers', 'doctor', 'forget', 'install', 'loadCuration', 'openRunnerNote', 'parseCuratorModel', 'purge',
-      'runCurationCommand', 'runCurationWorker', 'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob',
-      'uninstall',
+      // `init` takes a curator by name, and names the program that writes the lessons.
+      'chooseCurator', 'createHandlers', 'curatorNames', 'doctor', 'findCurator', 'forget', 'install', 'loadCuration',
+      'openRunnerNote', 'parseCuratorModel', 'purge', 'runCurationCommand', 'runCurationWorker', 'runNotesCommand',
+      'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall', 'writerNote',
     ]);
   });
 
