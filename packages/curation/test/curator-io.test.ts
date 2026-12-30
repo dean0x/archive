@@ -338,6 +338,7 @@ describe('one trust class in a pack, with date and agent', () => {
     expect(SYSTEM_PROMPT).toContain('date is the UTC time of the event, or null when it is not known.');
     expect(SYSTEM_PROMPT).toContain('agent is the name of the agent program of its session.');
     expect(SYSTEM_PROMPT).toContain('If two user events disagree, the one with the later date wins.');
+    expect(SYSTEM_PROMPT).toContain('Cite a user event of each session that supports a change.');
     expect(SYSTEM_PROMPT).toContain('A note is for the project and for each agent that works on it, so no note is about one agent program.');
     expect(SYSTEM_PROMPT.length).toBeLessThanOrEqual(MAX_SYSTEM_PROMPT_CHARS);
   });

@@ -77,6 +77,7 @@ export const SYSTEM_PROMPT: string = [
   'EVIDENCE',
   'A user event is the strong evidence of what the user wants. A note that rests on assistant events only stays a candidate. Cite a user event when one exists. Every reinforce, and every patch, supersede or retire of an active note, needs a cited user event. Without one, send no such delta.',
   'If two user events disagree, the one with the later date wins.',
+  'Cite a user event of each session that supports a change.',
 ].join('\n');
 
 // ---- the batch ----
