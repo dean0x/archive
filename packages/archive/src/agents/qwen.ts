@@ -22,7 +22,8 @@ import type { Entry, TreeFile } from './tree.js';
 export const QWEN_READER = '1';
 const MAX_ID_CHARS = 200;
 const SESSION_FILE = /^([0-9a-fA-F-]{32,36})\.jsonl$/u;
-const ARCHIVE = 'archive';
+/** The folder of the old sessions, in the folder of the sessions. */
+const ARCHIVE_FOLDER = /^archive$/u;
 /** System records that Qwen Code keeps beside the tree: they never move its leaf. */
 const BESIDE: ReadonlySet<unknown> = new Set([
   'session_artifact_event', 'session_artifact_snapshot', 'session_sources_snapshot', 'generated_ui_state',
@@ -67,7 +68,7 @@ export function qwenFile(path: string): { readonly project: string; readonly id:
   const id = SESSION_FILE.exec(basename(path))?.[1];
   if (id === undefined) return undefined;
   const into = dirname(path);
-  const archived = basename(into) === ARCHIVE;
+  const archived = ARCHIVE_FOLDER.test(basename(into));
   return { project: dirname(archived ? dirname(into) : into), id, archived };
 }
 
