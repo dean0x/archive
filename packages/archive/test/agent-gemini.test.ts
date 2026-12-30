@@ -328,6 +328,59 @@ describe('the changes of a message', () => {
     expect(texts().at(-1)).toBe('Invented three.');
   });
 
+  it('marks the same messages when a rewind spans chunks as in one read', () => {
+    const path = write([
+      header(), user('m1', 'Invented one.'), user('m2', 'Invented two.'), gemini('m3', 'Invented answer.'), rewind('m2'),
+      user('m4', 'Invented three.'),
+    ]);
+    const chunked = read(source(path, { maxBytes: 1 }));
+
+    expect(chunked.chunks).toBeGreaterThan(3);
+    expect(chunked.rows).toEqual(read(source(path)).rows);
+    expect(chunked.rows.map(row => row.type)).toEqual(['prompt', 'prompt', 'answer', 'undone', 'prompt']);
+  });
+
+  it('does not mark a message that comes back after a rewind', async () => {
+    await ingest(write([
+      header(), user('m1', 'Invented one.'), user('m2', 'Invented two.'), rewind('m2'), user('m2', 'Invented two.'),
+    ]));
+
+    expect([texts(), marked().undone]).toEqual([['Invented one.', 'Invented two.'], []]);
+  });
+
+  it('counts a picture of a result', () => {
+    const picture: Raw = { inlineData: { mimeType: 'image/png', data: PNG } };
+    const call = { ...toolCall('c1', 'read_file', { file_path: 'a.png' }), result: [answer('c1', 'read_file', {}), picture] };
+
+    expect(rowsOf([header(), gemini('m1', '', { toolCalls: [call] })]).map(row => row.type))
+      .toEqual(['tool_call', 'tool_result', 'dropped']);
+  });
+
+  it('leaves out reasoning that is a part of the content', () => {
+    expect(told(rowsOf([header(), gemini('m1', [{ text: 'Invented thought.', thought: true }, { text: 'Answer.' }])])))
+      .toEqual(['answer|m1|Answer.']);
+  });
+
+  it('gives the messages that a `$set` states, also a new one', async () => {
+    await ingest(write([
+      header(), user('m1', 'Invented one.'), set({ messages: [user('m1', 'Invented one.'), user('m2', 'Invented two.')] }),
+    ]));
+
+    expect(texts()).toEqual(['Invented one.', 'Invented two.']);
+  });
+
+  it('leaves the lines that are added during a read to the next read', () => {
+    const rows = [header(), user('m1', 'Invented one.')];
+    const path = write(rows);
+    const opened = unwrap(source(path).open(undefined));
+    appendFileSync(path, text([user('m2', 'Invented two.')]));
+    const chunk = unwrap(opened.next());
+
+    // The stored place ends where the first pass ended, not at the end of the file.
+    expect([chunk.done, chunk.rows.length, chunk.files['main']?.offset]).toEqual([true, 1, Buffer.byteLength(text(rows))]);
+    expect(read(source(path)).rows).toHaveLength(2);
+  });
+
   it('marks all messages when a rewind names one that it does not have', async () => {
     await ingest(write([header(), user('m1', 'Invented one.'), rewind('other')]));
 

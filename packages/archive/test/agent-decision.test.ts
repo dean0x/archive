@@ -97,6 +97,12 @@ describe('the agent table', () => {
     });
   });
 
+  it('reads an empty Gemini CLI variable as not set, as Gemini CLI does', () => {
+    expect(sessionPlaces(rowOf('gemini-cli'), { HOME: '/home/u', GEMINI_CLI_HOME: '' })).toEqual({
+      ok: true, value: ['/home/u/.gemini/tmp/*/chats'],
+    });
+  });
+
   it.each([{}, { HOME: '' }, { HOME: 'relative' }])('refuses the default place for the environment %j', env => {
     expect(code(sessionPlaces(rowOf('codex'), env))).toBe('BAD_INPUT');
   });

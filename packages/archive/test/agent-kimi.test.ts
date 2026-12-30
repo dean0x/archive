@@ -497,6 +497,16 @@ describe('an undo and a clear', () => {
       .toEqual(['Invented two.']);
   });
 
+  it('does not go back past the summary message of a compaction', () => {
+    const summary = user('Invented summary.', { kind: 'compaction_summary' });
+
+    expect(markedRows([user('Invented one.'), summary, user('Invented two.'), ...undo(5)])).toEqual(['Invented two.']);
+  });
+
+  it('takes an undo of no message as damaged, and marks nothing', () => {
+    expect(markedRows([...twoTurns(), ...undo(0)])).toEqual([]);
+  });
+
   it('marks all rows of its file for a clear', () => {
     expect(markedRows([user('Invented one.'), compaction('Invented summary.'), record('context.clear'), user('Invented two.')]))
       .toEqual(['Invented one.', 'Invented summary.']);

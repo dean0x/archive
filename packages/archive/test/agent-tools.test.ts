@@ -9,6 +9,7 @@ import { captureSession, storedEvents } from '../../../tests/helpers/session-cap
 import {
   assistantEntry, jsonl, resultEntry, sourceFolder, toolUse, userEntry, writeSourceFile,
 } from '../../../tests/helpers/transcript.js';
+import { withoutListedFiles } from '../src/agents/rows.js';
 import { toolTableOf, toolUseOf } from '../src/agents/tools.js';
 import { checkActiveProject } from '../src/project.js';
 import {
@@ -565,5 +566,16 @@ describe('a read of the env file with each tool of Claude Code', () => {
     expect(new Set(results.map(event => event.text))).toEqual(new Set([LISTED_FILE_DROP]));
     expect(storeText()).toContain('look around');
     expect(storeText()).not.toContain(VALUE);
+  });
+});
+
+describe('the attached files of one message', () => {
+  const attached = (count: number): string =>
+    Array.from({ length: count }, (_, at) => `@src/file-${at}.ts\nInvented content.\n`).join('');
+  const judged = (count: number): boolean =>
+    withoutListedFiles(attached(count), '/work', /@([^\n]*)\n/gu).includes(LISTED_FILE_DROP);
+
+  it('keeps 1,000 files that are not listed, and cuts from the next one, which is not judged', () => {
+    expect([judged(1_000), judged(1_001)]).toEqual([false, true]);
   });
 });

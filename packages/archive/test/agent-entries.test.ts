@@ -409,6 +409,13 @@ describe('the conditions of a set up', () => {
     expect(existsSync(join(folderOf('gemini-cli'), 'settings.json'))).toBe(false);
   });
 
+  it('reads an empty GEMINI_CLI_HOME as not set', () => {
+    present('gemini-cli');
+
+    expect(setUp({ vars: { GEMINI_CLI_HOME: '' } })).toMatchObject({ 'gemini-cli:hook': 'added' });
+    expect(existsSync(join(folderOf('gemini-cli'), 'settings.json'))).toBe(true);
+  });
+
   it('knows no place for a variable that is not proven, and none for a bad value', () => {
     present('pi', 'gemini-cli');
     expect(setUp({ vars: { PI_CODING_AGENT_DIR: 'relative', GEMINI_CLI_HOME: 'relative', CODEX_HOME: 'relative', KIMI_CODE_HOME: '' } }))

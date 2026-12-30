@@ -305,6 +305,25 @@ describe('a session with branches', () => {
     expect(undone()).toEqual(OLD);
   });
 
+  it('leaves the lines that are added during a read from the start to the next read', async () => {
+    const path = write(tree().slice(0, 5));
+    const made = source(path);
+    const growing: FormSource = {
+      ...made,
+      open: from => {
+        const opened = made.open(from);
+        appendFileSync(path, text(tree().slice(5)));
+        return opened;
+      },
+    };
+
+    unwrap(await ingestSession(p, growing, { runner: linearRunner }));
+    expect(texts()).toHaveLength(4);
+    await ingest(path);
+
+    expect([texts().length, undone()]).toEqual([6, OLD]);
+  });
+
   it('asks for a read from the start for a row whose parent is not the row before it, and not else', async () => {
     const path = write(tree().slice(0, 4));
     await ingest(path);
