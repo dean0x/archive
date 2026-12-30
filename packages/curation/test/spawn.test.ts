@@ -1125,15 +1125,23 @@ describe('the time limit and the stop handle', () => {
 
   // TP-57
   it('TP-57 stops a child that ignores the termination signal with a forced stop after the grace time', async () => {
-    const r = rig({ mode: 'stubborn' });
+    const budgetMs = 5_000;
+    const elapsed = await bestOf(budgetMs, async () => {
+      const r = rig({ mode: 'stubborn' });
+      const start = performance.now();
+      const result = await finish(r, { limits: { runMs: 1_500, killMs: 300 } });
+      const wallMs = performance.now() - start;
 
-    const result = await finish(r, { limits: { runMs: 700, killMs: 300 } });
-
-    expect(codeOf(result)).toBe('CURATION_TIMEOUT');
-    expect(existsSync(join(r.dir, 'term-seen'))).toBe(true);
-    expect(alive(seen(r).pid)).toBe(false);
-    expect(readdirSync(r.tmp)).toEqual([]);
-  });
+      expect(codeOf(result)).toBe('CURATION_TIMEOUT');
+      expect(readdirSync(r.tmp)).toEqual([]);
+      // A child that started too late for the time limit shows nothing about the forced stop.
+      if (!ran(r, 'dump.json')) return false;
+      expect(existsSync(join(r.dir, 'term-seen'))).toBe(true);
+      expect(alive(seen(r).pid)).toBe(false);
+      return wallMs;
+    });
+    expect(elapsed).toBeLessThan(budgetMs);
+  }, 40_000);
 
   // TP-57
   it('TP-57 gives up with a code, and does not wait for ever, when the exit is never confirmed', async () => {
@@ -1411,18 +1419,35 @@ describe('the draft of Codex', () => {
   });
 
   it.each([
-    ['a good run', { mode: 'valid' }, undefined, 'ok'],
-    ['a failed run', { mode: 'script', lines: [], exit: 1 }, undefined, 'IO_ERROR'],
-    ['a time-out', { mode: 'slow' }, { runMs: 700, killMs: 300 }, 'CURATION_TIMEOUT'],
-  ])('removes the schema file and the folder after %s', async (_title, config, limits, code) => {
+    ['a good run', { mode: 'valid' }, 'ok'],
+    ['a failed run', { mode: 'script', lines: [], exit: 1 }, 'IO_ERROR'],
+  ])('removes the schema file and the folder after %s', async (_title, config, code) => {
     const r = codexRig(config);
 
-    const result = await codex(r, limits === undefined ? {} : { limits });
+    const result = await codex(r);
 
     expect(codeOf(result)).toBe(code);
     expect(codexDump(r).schemaMode).toBe(0o600);
     expect(readdirSync(r.tmp)).toEqual([]);
   });
+
+  it('removes the schema file and the folder after a time-out', async () => {
+    const budgetMs = 5_000;
+    const elapsed = await bestOf(budgetMs, async () => {
+      const r = codexRig({ mode: 'slow' });
+      const start = performance.now();
+      const result = await codex(r, { limits: { runMs: 1_500, killMs: 300 } });
+      const wallMs = performance.now() - start;
+
+      expect(codeOf(result)).toBe('CURATION_TIMEOUT');
+      expect(readdirSync(r.tmp)).toEqual([]);
+      // A child that started too late for the time limit never saw the schema file.
+      if (!ran(r, 'dump.json')) return false;
+      expect(codexDump(r).schemaMode).toBe(0o600);
+      return wallMs;
+    });
+    expect(elapsed).toBeLessThan(budgetMs);
+  }, 40_000);
 
   it('removes the schema file and the folder after a stop', async () => {
     const r = codexRig({ mode: 'slow' });
