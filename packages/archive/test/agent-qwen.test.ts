@@ -296,6 +296,19 @@ describe('the branches of a session', () => {
       expect(undone()).toEqual([]);
     });
 
+  it.each([
+    ['goes back over the lines that are no entry', 3, false],
+    ['reads from the start after more such lines than its bound', 200, true],
+  ])('%s before a stored place', async (_name, count, fromStart) => {
+    const beside = Array.from({ length: count }, (_, at) => system(`s${at}`, 'r1', 'session_artifact_event'));
+    const path = write([user('r1', null, 'Invented one.'), answer('r2', 'r1', 'Invented two.'), ...beside]);
+    await ingest(path);
+    appendFileSync(path, text([user('r4', 'r2', 'Invented three.')]));
+
+    expect(await ingest(path)).toMatchObject({ added: 1, fromStart });
+    expect(undone()).toEqual([]);
+  });
+
   it('takes the rows of a copy as imported, and names the session that it is a copy of', async () => {
     const copy = (value: Raw): Raw => ({ ...value, sessionId: FORK, forkedFrom: { sessionId: SESSION, messageUuid: value['uuid'] } });
     const path = write([

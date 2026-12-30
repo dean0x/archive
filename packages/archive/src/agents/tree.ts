@@ -16,6 +16,8 @@ import type { Fields } from './tools.js';
  */
 
 const MAX_ENTRIES = 1_000_000;
+/** The most lines that are no entry that a normal read goes back over. */
+const MAX_LINES_BACK = 100;
 
 export interface Entry {
   readonly id: string;
@@ -96,13 +98,23 @@ interface ReadState {
   off: number | undefined;
 }
 
-/** The entry that ends just before `end`, for the parent test of the first new entry. */
+/**
+ * The last entry before `end`, for the parent test of the first new entry: null for the header, and '' if none stands
+ * among the last `MAX_LINES_BACK` lines, so that the file is read from its start.
+ */
 function entryBefore(tree: TreeFile, end: number): Result<string | null> {
-  if (end === 0) return ok(null);
-  const line = readLineBefore(tree.file, end);
-  if (!line.ok) return line;
-  const value = line.value === undefined ? undefined : parsedLine(line.value);
-  return ok(value !== undefined && tree.isHeader(value) ? null : entryOfLine(tree, value)?.id ?? '');
+  let at = end;
+  for (let lines = 0; at > 0 && lines < MAX_LINES_BACK; lines += 1) {
+    const line = readLineBefore(tree.file, at);
+    if (!line.ok) return line;
+    if (line.value === undefined) return ok('');
+    const value = parsedLine(line.value);
+    if (value !== undefined && tree.isHeader(value)) return ok(null);
+    const entry = entryOfLine(tree, value);
+    if (entry !== undefined) return ok(entry.id);
+    at -= line.value.length + 1;
+  }
+  return ok(at === 0 ? null : '');
 }
 
 interface Pass {
