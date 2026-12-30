@@ -19,6 +19,8 @@ import {
   INSTALL_RECORD_NAME, MIN_CLAUDE_VERSION, MIN_FORM_VERSION, answerFormOf, encodeInstallRecord, parseInstallRecord, versionAtLeast,
 } from '../src/core/install.js';
 import { REPLY_SCHEMA } from '../src/core/reply-schema.js';
+import { RUNNERS, runnerOf } from '../src/core/runners.js';
+import type { Runner } from '../src/core/runners.js';
 import { logCurationError } from '../src/shell/errlog.js';
 import { git } from '../src/shell/git.js';
 import { install } from '../src/shell/install.js';
@@ -1201,5 +1203,68 @@ describe('the time limit and the stop handle', () => {
 
     expect(await run.stop()).toEqual(ok(undefined));
     expect(codeOf(await run.result)).toBe('NOT_FOUND');
+  });
+});
+
+describe('the runner table', () => {
+  const claude = runnerOf('claude-code');
+  const known = (): Runner => {
+    if (claude === undefined) throw new Error('no row of Claude Code');
+    return claude;
+  };
+
+  it('holds one row, of Claude Code, with every cell filled', () => {
+    expect(RUNNERS.map(row => row.agent)).toEqual(['claude-code']);
+    expect(claude).toBe(RUNNERS[0]);
+    expect(Object.values(known())).not.toContain(undefined);
+    expect(known()).toMatchObject({
+      program: 'claude', company: 'Anthropic', minVersion: MIN_CLAUDE_VERSION, defaultModel: null,
+      liveTested: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/u),
+    });
+  });
+
+  it.each(['codex', 'pi', 'gemini-cli', '', '__proto__', 'constructor'])('gives no row for %j', agent => {
+    expect(runnerOf(agent)).toBeUndefined();
+  });
+
+  it.each([
+    ['text', '2.1.353 (Claude Code)', CURATOR_ARGV],
+    ['structured', '2.1.354 (Claude Code)', [
+      ...CURATOR_ARGV.with(CURATOR_ARGV.indexOf('--max-turns') + 1, '3'), '--json-schema', JSON.stringify(REPLY_SCHEMA),
+    ]],
+  ])('gives exactly the arguments and the environment of the %s form', async (_form, version, argv) => {
+    const r = rig({ mode: 'valid', version });
+    const config = privateFolder('config-');
+    const source = sourceEnv(r.tmp, { CLAUDE_CONFIG_DIR: config, CODEX_HOME: config, ANTHROPIC_API_KEY: 'synthetic-key' });
+
+    await finish(r, { env: () => source, runner: known() });
+
+    expect(seen(r).argv).toEqual(argv);
+    expect(seen(r).env).toEqual({
+      PATH: source.PATH, HOME: source.HOME, USER: 'tester', LANG: 'C.UTF-8', TMPDIR: r.tmp, CLAUDE_CONFIG_DIR: config,
+      [NAMES.internalEnv]: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+    });
+  });
+
+  it('asks the record check of the deps, for the version probe and for the launch', async () => {
+    const r = rig({ mode: 'valid' });
+    const asked: string[] = [];
+
+    const result = await finish(r, { trusted: p => {
+      asked.push(p.root);
+      return err('UNTRUSTED_FILE');
+    } });
+
+    expect(codeOf(result)).toBe('UNTRUSTED_FILE');
+    expect(asked).toEqual([r.project.project.root]);
+    expect(ran(r, 'probe.json') || ran(r, 'dump.json')).toBe(false);
+  });
+
+  it('takes no draft, which has no date of a live test', () => {
+    const { liveTested: _liveTested, ...draft } = known();
+    // @ts-expect-error -- a draft is no runner of a call.
+    const deps: Pick<CuratorDeps, 'runner'> = { runner: draft };
+
+    expect(deps.runner).not.toHaveProperty('liveTested');
   });
 });

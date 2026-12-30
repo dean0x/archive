@@ -75,11 +75,17 @@ function totalInputTokens(usage: Readonly<Record<string, unknown>>): number | nu
   return isTokenCount(total) ? total : null;
 }
 
+/** What the output of one model call gives: the answer text or why there is none, and the token counts. */
+export interface RunOutput {
+  readonly usage: TokenUsage;
+  readonly result: ShellResult<string>;
+}
+
 /**
  * Read the answer text or a fixed error code. A null exit code means a signal stopped the child.
  * A failure holds no raw stdout. The envelope can report usage even when the model call fails.
  */
-export function readEnvelope(stdout: string, exitCode: number | null): { readonly usage: TokenUsage; readonly result: ShellResult<string> } {
+export function readEnvelope(stdout: string, exitCode: number | null): RunOutput {
   const body = parseObject(stdout);
   const usage = body?.usage;
   if (!isObject(usage)) return { usage: UNKNOWN_USAGE, result: resultOf(body, stdout, exitCode) };

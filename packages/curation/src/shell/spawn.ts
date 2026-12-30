@@ -3,17 +3,18 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
-import { MAX_INPUT_CHARS, MAX_STDOUT_BYTES, SYSTEM_PROMPT, parseCuratorOutput } from '../core/curator-io.js';
+import { MAX_INPUT_CHARS, MAX_STDOUT_BYTES, parseCuratorOutput } from '../core/curator-io.js';
 import type { PackedBatch } from '../core/curator-io.js';
-import { UNKNOWN_USAGE, readEnvelope } from '../core/envelope.js';
+import { UNKNOWN_USAGE } from '../core/envelope.js';
 import type { TokenUsage } from '../core/envelope.js';
 import { logCuratorCall } from './errlog.js';
 import { curationErr, refusalsIn, refused } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { MIN_CLAUDE_VERSION, answerFormOf, isInside, parseVersion, versionAtLeast } from '../core/install.js';
-import type { AnswerForm } from '../core/install.js';
+import { isInside, versionAtLeast } from '../core/install.js';
+import type { AnswerForm, InstallRecord } from '../core/install.js';
 import type { Refusals } from '../core/refusal.js';
-import { REPLY_SCHEMA } from '../core/reply-schema.js';
+import { CURATOR_ARGV, runnerOf } from '../core/runners.js';
+import type { Runner, RunnerCall } from '../core/runners.js';
 import type { CuratorDelta } from '../core/schema.js';
 import { createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
 import type { FileIdentity } from './fsguard.js';
@@ -26,10 +27,11 @@ import { archive as realArchive, noStages } from './ports.js';
 import { DEFAULT_BUSY_MS } from './purge.js';
 import type { ArchivePort } from './ports.js';
 
-// The one place that starts the `claude` command: the version probe and the model call. Every start passes the
-// trusted-record check first, uses only the path of the validated record, and gets an environment of named
-// variables. The model child runs with no tool, no hook and no project setting, in a new private folder outside the
-// project. The call log holds only the start time, token counts, result code and the fixed names of failed checks.
+// The one place that starts a model program: the version probe and the model call. The row of the program in the
+// runner table holds its arguments, its switches and its reader. Every start passes the trusted-record check first,
+// uses only the path of the validated record, and gets an environment of named variables. The model child runs with
+// no tool, no hook and no project setting, in a new private folder outside the project. The call log holds only the
+// start time, token counts, result code and the fixed names of failed checks.
 
 /** The model call stops after this long: a termination signal first, then a forced stop after the grace time. */
 export const CHILD_TIMEOUT_MS = 180_000;
@@ -39,59 +41,35 @@ const PROBE_TIMEOUT_MS = 2_000;
 const PROBE_MAX_OUTPUT = 4_096;
 const PRIVATE_UMASK = 0o077;
 const FOLDER_PREFIX = 'curation-';
+/** The file of the answer form in the working folder, for a program that reads it from a file. */
+const SCHEMA_FILE = 'answer-schema.json';
 /** The temp root when `TMPDIR` is unset or empty, as on many Linux systems. */
 const DEFAULT_TEMP_ROOT = '/tmp';
 const SUFFIX = /^[A-Za-z0-9]{1,64}$/u;
 /**
- * The variables that any `claude` child may see, copied as they are. It never gets a credential, a token or an
- * endpoint. `PATH` and the config folder are checked first and are added by `baseEnv`.
+ * The variables that a model child may see, copied as they are. It never gets a credential, a token or an endpoint.
+ * `PATH` and the config folder are checked first and are added by `baseEnv`.
  */
 const BASE_ENV_KEYS = ['HOME', 'USER', 'LANG', 'TMPDIR'] as const;
-/** The two switches that keep instruction files and automatic memory out of the model call. */
-const CONTEXT_OFF: Readonly<Record<string, string>> = Object.freeze({
-  CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
-  CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
-});
 
-const argvOf = (maxTurns: string): readonly string[] => [
-  '-p',
-  '--system-prompt', SYSTEM_PROMPT,
-  '--tools', '',
-  '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-  '--max-turns', maxTurns,
-  '--settings', '{"disableAllHooks":true}',
-  '--setting-sources', 'user',
-  '--safe-mode',
-  '--permission-mode', 'dontAsk',
-  '--permission-prompts', 'none',
-  '--disable-slash-commands',
-  '--no-session-persistence',
-  '--output-format', 'json',
-];
+export { CURATOR_ARGV };
+
+/** The row that runs when the caller names none. */
+function defaultRunner(): Runner {
+  const row = runnerOf('claude-code');
+  if (row === undefined) throw new Error('the runner table has no row of Claude Code');
+  return row;
+}
+
+/** The check of the trusted record of the program that runs. */
+export type TrustedCheck = (p: ProjectRef) => Result<InstallRecord>;
 
 /**
- * The arguments of the model call on the `text` way. The fixed instructions are the system prompt; the events of the
- * archive reach the model only as JSON on stdin. No tool, a strict empty MCP config, one turn, no hook, user settings
- * only, every permission prompt denied, no slash command and no stored session. `--bare` is not used.
- */
-export const CURATOR_ARGV: readonly string[] = Object.freeze(argvOf('1'));
-
-/**
- * The arguments of each way. The `structured` way adds the form of the answer and allows three turns, so that `claude`
- * can ask the model to correct a refused form. There is no tool, so another turn can only be such a correction. A good
- * answer uses two turns. With a limit of two, one refused form fails the call, and the next call costs the same again.
- */
-const ARGV: Readonly<Record<AnswerForm, readonly string[]>> = Object.freeze({
-  text: CURATOR_ARGV,
-  structured: Object.freeze([...argvOf('3'), '--json-schema', JSON.stringify(REPLY_SCHEMA)]),
-});
-
-/**
- * The environment of a `claude` child. `PATH` keeps only the safe folders of the source (absolute, resolved, outside
+ * The environment of a model child. `PATH` keeps only the safe folders of the source (absolute, resolved, outside
  * the project), and the call is refused when none is left, so no child searches its working folder. The config folder
- * passes as its physical path when it is safe, and stays out when it is not.
+ * of the program passes as its physical path when it is safe, and stays out when it is not.
  */
-function baseEnv(p: ProjectRef, source: EnvMap): Result<Record<string, string>> {
+function baseEnv(p: ProjectRef, source: EnvMap, configDirVariable: string): Result<Record<string, string>> {
   const searchPath = safeSearchPath(p, source.PATH);
   if (!searchPath.ok) return searchPath;
   const env: Record<string, string> = { PATH: searchPath.value };
@@ -99,8 +77,8 @@ function baseEnv(p: ProjectRef, source: EnvMap): Result<Record<string, string>> 
     const value = source[key];
     if (typeof value === 'string' && value !== '' && !value.includes('\0')) env[key] = value;
   }
-  const config = safeConfigDirectory(p, source[NAMES.claudeConfigDirEnv]);
-  if (config !== undefined) env[NAMES.claudeConfigDirEnv] = config;
+  const config = safeConfigDirectory(p, source[configDirVariable]);
+  if (config !== undefined) env[configDirVariable] = config;
   env[NAMES.internalEnv] = '1';
   return ok(env);
 }
@@ -114,6 +92,10 @@ export interface VersionDeps {
   readonly archive: Pick<ArchivePort, 'readAnchorSibling'>;
   /** Only the variables of the base environment are read from it. */
   readonly env: () => EnvMap;
+  /** The default is the row of Claude Code. */
+  readonly runner?: Runner;
+  /** The default is `validateExecutable`. */
+  readonly trusted?: TrustedCheck;
 }
 
 /**
@@ -122,11 +104,13 @@ export interface VersionDeps {
  * environment plus the recursion guard. A search path with no safe folder refuses the probe before any start.
  */
 export function createVersionRunner(deps: VersionDeps): VersionRunner {
+  const runner = deps.runner ?? defaultRunner();
+  const check = deps.trusted ?? ((p: ProjectRef) => validateExecutable(p, deps));
   return p => {
-    const trusted = validateExecutable(p, deps);
+    const trusted = check(p);
     if (!trusted.ok) return trusted;
     const { path } = trusted.value;
-    const env = baseEnv(p, deps.env());
+    const env = baseEnv(p, deps.env(), runner.env.configDirVariable);
     if (!env.ok) return env;
     try {
       const stdout = execFileSync(path, ['--version'], {
@@ -162,6 +146,12 @@ export interface CuratorDeps {
   readonly archive: Pick<ArchivePort, 'readAnchorSibling' | 'scanSecrets' | 'guardPath'>;
   /** The environment of the call. The default is `process.env`. `TMPDIR` is the temp root of the working folder, `/tmp` when unset. */
   readonly env?: () => EnvMap;
+  /** The program of the call. The default is the row of Claude Code. */
+  readonly runner?: Runner;
+  /** The check of the trusted record of that program. The default is `validateExecutable`. */
+  readonly trusted?: TrustedCheck;
+  /** The provider of the model, for a program that asks for one. */
+  readonly provider?: string;
   readonly version?: VersionRunner;
   readonly spawn?: SpawnChild;
   readonly timers?: Timers;
@@ -194,6 +184,9 @@ export interface CuratorRun {
 interface Resolved {
   readonly archive: CuratorDeps['archive'];
   readonly env: () => EnvMap;
+  readonly runner: Runner;
+  readonly trusted: TrustedCheck;
+  readonly provider: string | undefined;
   readonly version: VersionRunner;
   readonly spawn: SpawnChild;
   readonly timers: Timers;
@@ -212,10 +205,15 @@ const realSpawn: SpawnChild = (file, args, options) => spawn(file, [...args], op
 
 function withDefaults(deps: CuratorDeps): Resolved {
   const env = deps.env ?? (() => process.env);
+  const runner = deps.runner ?? defaultRunner();
+  const trusted = deps.trusted ?? ((p: ProjectRef) => validateExecutable(p, deps));
   return {
     archive: deps.archive,
     env,
-    version: deps.version ?? createVersionRunner({ archive: deps.archive, env }),
+    runner,
+    trusted,
+    provider: deps.provider,
+    version: deps.version ?? createVersionRunner({ archive: deps.archive, env, runner, trusted }),
     spawn: deps.spawn ?? realSpawn,
     timers: deps.timers ?? realTimers,
     limits: deps.limits ?? { runMs: CHILD_TIMEOUT_MS, killMs: CHILD_KILL_GRACE_MS },
@@ -243,6 +241,9 @@ function openFolder(p: ProjectRef, source: EnvMap, deps: Resolved): ShellResult<
   return made.ok ? ok({ path, identity: made.value, root: root.value }) : made;
 }
 
+/** The model and the provider that the call asked for. */
+type Asked = Pick<RunnerCall, 'model' | 'provider'>;
+
 interface Started {
   readonly child: ChildLike;
   readonly folder: Folder;
@@ -254,7 +255,7 @@ function launch(
   check: () => ReturnType<CuratorRequest['checkLaunch']>,
 ): ShellResult<Started> {
   try {
-    const env = { ...base, TMPDIR: folder.root, ...CONTEXT_OFF };
+    const env = { ...base, TMPDIR: folder.root, ...deps.runner.env.switches };
     const allowed = check();
     if (!allowed.ok) return allowed;
     const child = deps.spawn(path, args, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -269,30 +270,36 @@ function launch(
  * record is checked again right before the launch. A search path with no safe folder refuses before the working
  * folder exists. The folder and the child start under umask 077.
  */
-function start(request: CuratorRequest, deps: Resolved): ShellResult<Started> {
+function start(request: CuratorRequest, deps: Resolved): ShellResult<Started & { readonly asked: Asked }> {
   const { runMs, killMs } = deps.limits;
   if (!Number.isFinite(runMs) || runMs <= 0 || !Number.isFinite(killMs) || killMs <= 0) return err('BAD_INPUT');
   if (request.batch.stdin.length > MAX_INPUT_CHARS) return curationErr('CURATION_LIMIT');
+  const { runner } = deps;
   const probed = deps.version(request.p);
   if (!probed.ok) return probed;
-  const version = parseVersion(probed.value);
-  if (version === undefined || !versionAtLeast(version, MIN_CLAUDE_VERSION)) return curationErr('CURATION_VERSION');
-  const trusted = validateExecutable(request.p, deps);
+  const version = runner.versionOf(probed.value);
+  if (version === undefined || !versionAtLeast(version, runner.minVersion)) return curationErr('CURATION_VERSION');
+  const trusted = deps.trusted(request.p);
   if (!trusted.ok) return trusted;
   const model = readCuratorModel(request.p, { archive: realArchive, stages: noStages, busyMs: DEFAULT_BUSY_MS });
   if (!model.ok) return model;
   const source = deps.env();
-  const base = baseEnv(request.p, source);
+  const base = baseEnv(request.p, source, runner.env.configDirVariable);
   if (!base.ok) return base;
-  const form = answerFormOf(version);
-  const argv = ARGV[form];
-  const args = model.value === undefined ? argv : [...argv, '--model', model.value];
+  const form = runner.formOf(version);
+  const asked = { model: model.value ?? runner.defaultModel ?? undefined, provider: deps.provider };
   return withUmask(PRIVATE_UMASK, () => {
     const folder = openFolder(request.p, source, deps);
     if (!folder.ok) return folder;
-    const started = launch(trusted.value.path, args, folder.value, base.value, deps, () => request.checkLaunch(form));
-    if (!started.ok) removeWorkFolder(folder.value.path, folder.value.identity);
-    return started;
+    const args = runner.args({ form, ...asked, schemaFile: join(folder.value.path, SCHEMA_FILE) });
+    const started = args.ok
+      ? launch(trusted.value.path, args.value, folder.value, base.value, deps, () => request.checkLaunch(form))
+      : args;
+    if (!started.ok) {
+      removeWorkFolder(folder.value.path, folder.value.identity);
+      return started;
+    }
+    return ok({ ...started.value, asked });
   });
 }
 
@@ -394,13 +401,13 @@ function stoppedReply(reason: StopReason | undefined): Reply | undefined {
   }
 }
 
-function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Resolved): Answer {
+function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Resolved, asked: Asked): Answer {
   if (done.kind === 'unconfirmed') return { reply: err('IO_ERROR'), usage: UNKNOWN_USAGE };
   const { stdout, reason } = watched.output();
   const stopped = stoppedReply(reason);
   const text = decode(stdout);
   if (!text.ok) return { reply: stopped ?? text, usage: UNKNOWN_USAGE };
-  const { result, usage } = readEnvelope(text.value, done.code);
+  const { result, usage } = deps.runner.output.read(text.value, done.code, asked);
   if (stopped !== undefined) return { reply: stopped, usage };
   if (!result.ok) return { reply: result, usage };
   const { mode, batch, sentItemIds } = request.batch;
@@ -419,12 +426,12 @@ export function runCurator(request: CuratorRequest, deps: CuratorDeps): CuratorR
   const resolved = withDefaults(deps);
   const started = start(request, resolved);
   if (!started.ok) return { result: Promise.resolve(started), stop: () => Promise.resolve(ok(undefined)) };
-  const { child, folder, dispatchAt } = started.value;
+  const { child, folder, dispatchAt, asked } = started.value;
   let at: string | undefined;
   child.on('spawn', () => { at = dispatchAt ?? new Date().toISOString(); });
   const watched = watch(child, request.batch.stdin, resolved);
   const result = watched.exit.then(done => {
-    const { reply, usage, refusals = refusalsIn(reply) } = replyOf(done, watched, request, resolved);
+    const { reply, usage, refusals = refusalsIn(reply) } = replyOf(done, watched, request, resolved, asked);
     const removed = removeWorkFolder(folder.path, folder.identity);
     if (at !== undefined && request.canRecord?.() !== false) {
       logCuratorCall(request.p, { at, ...usage, code: reply.ok ? 'ok' : reply.error.code, ...refusals }, resolved.archive);
