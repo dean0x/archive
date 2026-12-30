@@ -5,8 +5,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `openRunnerNote` gives the line that `init` prints while no program is set to write the lessons.
+
 ### Changed
 
+- The install of a Git project now succeeds with no `claude` file on the search path. The lessons wait until Claude Code is there and signed in.
+- `status` names the program that writes the lessons, and says why the lessons wait.
+- The message of `CURATION_VERSION` is now "The model command or its version is not supported."
 - An older message no longer changes a note that a newer message of yours supports.
 - A call while signed out no longer uses a part of the daily allowance.
 

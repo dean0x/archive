@@ -9,7 +9,9 @@ The curator reads your past sessions in the background. It keeps a short list of
 - A Claude Code that is signed in. The curator passes no API key or token from your environment to Claude Code. With only an API key, the archive writes no lessons. Recall works without the curator.
 - A trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project.
 
-In a Git project, `init` also installs curation. If `init` finds no `claude` file, it stops with `NOT_FOUND` and tells you what to do. Install `claude` or correct your `PATH`, then run `init` again. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again.
+In a Git project, `init` also installs curation. If `init` finds no `claude` file, it still succeeds. It says that the lessons will use Claude Code when it is signed in, and the lessons wait until then. The curator takes `claude` from your search path at its next run. If `claude` is there and fails a check, such as its owner or its mode, `init` stops with a code.
+
+`archive curation status` names the program that writes the lessons, or says what the lessons wait for. If the program is signed out, missing, too old or at its usage limit, `status` also says why the lessons wait. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again.
 
 In a Git project, use `archive init --curator-model <id>` to set the curator model. Use 1 to 128 ASCII letters, digits, periods, underscores or hyphens. Start with a letter or digit. A later `init` without the flag keeps the saved model. Without a saved model, the curator starts Claude Code with no model option.
 

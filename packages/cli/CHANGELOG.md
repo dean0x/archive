@@ -21,6 +21,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- In a Git project, `archive init` no longer stops when it finds no `claude`. It writes the hooks and says that the lessons will use Claude Code when it is signed in.
+- `archive curation status` names the program that writes the lessons, and says why the lessons wait.
 - The hooks of the archive work only for Claude Code. If another program runs the hooks in the settings of Claude Code, they do nothing. The proof is the path of the session file that Claude Code sends. If an event has no such path, the archive counts it and stores nothing, and `archive doctor` gives the count.
 - If the stored sessions of other agents change before `archive forget` deletes, it makes its list of sessions again, at most three times. After the third list it prints `CONCURRENT_CHANGE` and the archive deletes nothing.
 - An older message no longer changes a note that a newer message of yours supports.
