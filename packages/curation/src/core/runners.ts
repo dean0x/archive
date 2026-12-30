@@ -7,6 +7,7 @@ import { MIN_CLAUDE_VERSION, answerFormOf, parseVersion } from './install.js';
 import type { AnswerForm } from './install.js';
 import { parseCuratorModel } from './model.js';
 import { REPLY_SCHEMA, STRICT_REPLY_SCHEMA } from './reply-schema.js';
+import type { RunnerAgent } from './runner-record.js';
 
 // The table of the programs that can write the lessons. A row holds every fact of one program that the model call
 // needs, and no row has an empty cell. A draft is a row of a program that had no live test yet: it has no date, so
@@ -36,7 +37,7 @@ export interface OutputReader {
   readonly read: (stdout: string, exitCode: number | null, asked: Pick<RunnerCall, 'model' | 'provider'>) => RunOutput;
 }
 
-export type RunnerAgent = 'claude-code' | 'codex' | 'pi';
+export type { RunnerAgent };
 
 export interface RunnerDraft {
   readonly agent: RunnerAgent;

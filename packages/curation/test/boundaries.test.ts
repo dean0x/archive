@@ -178,7 +178,8 @@ describe('package boundaries', () => {
   it('limits archive imports to the reviewed callers of the package entry', () => {
     expect(filesImporting(ref => ref.spec === ARCHIVE_ENTRY)).toEqual([
       'shell/db.ts', 'shell/errlog.ts', 'shell/guarded-file.ts', 'shell/hook-archive.ts', 'shell/hooks.ts', 'shell/loader.ts',
-      'shell/notes.ts', 'shell/ports.ts', 'shell/purge-files.ts', 'shell/spawn-hint.ts', 'shell/store.ts', 'shell/worker.ts',
+      'shell/notes.ts', 'shell/ports.ts', 'shell/purge-files.ts', 'shell/runner-choice.ts', 'shell/spawn-hint.ts',
+      'shell/store.ts', 'shell/worker.ts',
     ]);
   });
 
