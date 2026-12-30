@@ -13,6 +13,7 @@ import { parseItemId } from '../src/core/schema.js';
 import type { CuratorDelta, ItemId } from '../src/core/schema.js';
 import { claimStore } from '../src/shell/claims.js';
 import { curatorNotice } from '../src/shell/call-history.js';
+import { pinCommand } from '../src/shell/commands.js';
 import { closeStore, openStore } from '../src/shell/db.js';
 import { doctor } from '../src/shell/doctor.js';
 import { runCommand } from '../src/shell/cli.js';
@@ -2446,7 +2447,8 @@ describe('a review of notes with sources of more than one class', () => {
     expect(citesOf(rig, 0)).toEqual([`${agentId(1)}#1`]);
     expect(rig.requests[0]!.batch.stdin).toContain('"kind":"user"');
     expect(rig.requests[0]!.batch.stdin).toContain('Keep every test small.');
-    expect(rig.tap.calls.sessionOrigins).toBe(1);
+    // One call for the sources of the review, and one of the scan that looks for class 1 first.
+    expect(rig.tap.calls.sessionOrigins).toBe(2);
     expect(rig.tap.calls.readEvents).toBe(1);
   });
 });
@@ -2482,6 +2484,15 @@ function expectNoTrace(rig: Rig): void {
   expect(countOf(rig, 'parked_batches')).toBe(0);
   expect(rows(rig, `SELECT key FROM config WHERE key = 'curator_daily_wait_ms'`)).toEqual([]);
   expect(rows(rig, `SELECT state FROM slots WHERE token LIKE 'token%'`)).toEqual([{ state: 'freed' }]);
+}
+
+/** `count` sessions of class 2 with a later start and a later capture than the sessions before. One has messages. */
+function newerOfClassTwo(rig: Rig, count: number): void {
+  const others = many(2, count, agentId);
+  others.forEach((id, at) => rig.writer.startAt(id, startedAt(2, at)));
+  rig.writer.bare(others);
+  rig.writer.startAt(agentId(1), startedAt(3, 0));
+  otherSession(rig, agentId(1), texts('Other', 5));
 }
 
 describe('a pack of class 2 leaves a reserve for class 1', () => {
@@ -2549,10 +2560,7 @@ describe('a pack of class 2 leaves a reserve for class 1', () => {
     await rig.go();
     rig.writer.startAt(sessionId(1), startedAt(1, 0));
     rig.writer.capture(sessionId(1), texts('Mine', 1));
-    for (let n = 1; n <= 12; n += 1) {
-      rig.writer.startAt(agentId(n), startedAt(2, n));
-      otherSession(rig, agentId(n), texts(`Other ${n}`, 1));
-    }
+    newerOfClassTwo(rig, 50);
     rig.advance(STAMP_WINDOW);
     otherCalls(rig, 5);
 
@@ -2562,10 +2570,7 @@ describe('a pack of class 2 leaves a reserve for class 1', () => {
 
   it('holds for a session of class 1 that only the newest captures show', async () => {
     const rig = createRig();
-    for (let n = 1; n <= 10; n += 1) {
-      rig.writer.startAt(agentId(n), startedAt(2, n));
-      otherSession(rig, agentId(n), texts(`Other ${n}`, 1));
-    }
+    newerOfClassTwo(rig, 50);
     rig.writer.startAt(sessionId(1), startedAt(1, 0));
     rig.writer.capture(sessionId(1), texts('Mine', 5));
     otherCalls(rig, 5);
@@ -2578,13 +2583,28 @@ describe('a pack of class 2 leaves a reserve for class 1', () => {
     const rig = createRig();
     rig.writer.capture(sessionId(1), texts('Mine', 5));
     expect(await rig.go()).toMatchObject({ status: 'committed' });
-    rig.writer.bare(many(1, 12, agentId), { notes: 'skip' });
-    otherSession(rig, agentId(20), texts('Other', 5));
+    rig.writer.bare(many(1, 50, agentId), { notes: 'skip' });
+    otherSession(rig, agentId(60), texts('Other', 5));
     rig.advance(STAMP_WINDOW);
     otherCalls(rig, 4);
 
     expect(await rig.go()).toMatchObject(heldBack);
     expect(rig.requests).toHaveLength(1);
+  });
+
+  it.each([
+    ['holds with 49 newer sessions of class 2', 49, heldBack],
+    ['ends with 50 newer sessions of class 2', 50, { status: 'committed' }],
+  ])('%s', async (_, newer, expected) => {
+    const rig = createRig();
+    rig.writer.startAt(sessionId(1), startedAt(1, 0));
+    rig.writer.capture(sessionId(1), texts('Mine', 5));
+    await rig.go();
+    newerOfClassTwo(rig, newer);
+    rig.advance(STAMP_WINDOW);
+    otherCalls(rig, 4);
+
+    expect(await rig.go()).toMatchObject(expected);
   });
 
   it('ends the run when a list of the reserve can not be read', async () => {
@@ -2677,19 +2697,78 @@ describe('a review of class 2', () => {
     });
   }
 
-  it('stays due when it does not start, and the same run sends the class 1 pack', async () => {
+  it('gives way to a class 1 pack, also when it fits, and starts in a later run', async () => {
     const rig = createRig();
     otherSession(rig, agentId(9), texts('Note', 1));
     rig.writer.capture(sessionId(1), texts('Mine', 5));
     weakNote(rig);
-    otherCalls(rig, 5);
 
     expect(await rig.go()).toMatchObject({ status: 'committed', mode: 'extract' });
-
-    expect(rig.requests.map(request => request.batch.mode)).toEqual(['extract']);
-    expect(classes(rig)).toEqual([1]);
     expect(rig.snapshot().budgets.reviewDue).toBe(true);
-    expect(countOf(rig, `slots WHERE state = 'used'`)).toBe(6);
+    expect(rig.tap.calls.listSessions).toBe(1);
+    expect(await runLater(rig)).toMatchObject({ status: 'committed', mode: 'review' });
+
+    expect(classes(rig)).toEqual([1, 2]);
+    expect(rig.snapshot().budgets.reviewDue).toBe(false);
+  });
+
+  it('stays due when the day has only the reserve left, with one scan in the run', async () => {
+    const rig = createRig();
+    otherSession(rig, agentId(9), texts('Note', 5));
+    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    weakNote(rig);
+    otherCalls(rig, 5);
+
+    expect(await rig.go()).toMatchObject(heldBack);
+
+    expect(rig.requests).toHaveLength(0);
+    expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: null, reviewDue: true });
+    expect(rig.tap.calls.listSessions).toBe(1);
+    expectNoTrace(rig);
+  });
+
+  it.each([
+    ['while the evidence is read', 'resolveCitation', 0],
+    ['during the scan', 'listSessions', 0],
+    ['while the model works', 'model', 1],
+  ] as const)('ends as stale when the user pins a note %s', async (_, step, calls) => {
+    let pin = (): void => undefined;
+    const rig = createRig({
+      archive: {
+        resolveCitation: (p, citation) => {
+          if (step === 'resolveCitation') pin();
+          return archive.resolveCitation(p, citation);
+        },
+        listSessions: (p, opts) => {
+          if (step === 'listSessions') pin();
+          return archive.listSessions(p, opts);
+        },
+      },
+    });
+    otherSession(rig, agentId(9), texts('Note', 1));
+    weakNote(rig);
+    pin = () => { good(pinCommand.run(rig.project.project, { itemId: itemId('weak') }, { now: () => rig.time.now })); };
+    if (step === 'model') rig.script(answer(() => {
+      pin();
+      return [];
+    }));
+
+    expect(await rig.go()).toMatchObject({ status: 'stale' });
+
+    expect(rig.requests).toHaveLength(calls);
+    expect(rig.snapshot().items).toMatchObject([{ pinned: true }]);
+    expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: null, reviewDue: true });
+  });
+
+  it('stays due when the scan can not read', async () => {
+    const rig = createRig({ archive: { listSessions: () => err('IO_ERROR') } });
+    otherSession(rig, agentId(9), texts('Note', 1));
+    weakNote(rig);
+
+    expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'IO_ERROR' });
+
+    expect(rig.requests).toHaveLength(0);
+    expect(rig.snapshot().budgets.reviewDue).toBe(true);
   });
 
   it('stays due and makes no call when a list of the reserve can not be read', async () => {
@@ -2731,8 +2810,11 @@ describe('a review of class 2', () => {
 });
 
 describe('class 1 goes out in the same run with and without sessions of class 2', () => {
-  /** A day of runs, 31 minutes apart, from midnight UTC. */
-  const RUNS = 46;
+  /**
+   * The runs are 31 minutes apart, from midnight UTC, and go on for some runs after the last session of class 1. A
+   * pack that is late or lost after that shows as a difference too, so the rest of the day adds nothing.
+   */
+  const RUNS_AFTER = 5;
   const MIDNIGHT = Math.ceil(T0 / DAY) * DAY;
 
   interface Script {
@@ -2779,14 +2861,16 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
         sent.push({ run, mode: batch.mode, cites: batch.citations.map(one => `${one.sessionId}#${one.seq}`) });
         return answer(() => [])(request);
       }
+      // No answer adds a note, so no review that notes of class 2 raise is in a script. That one is accepted.
       weakCalls += 1;
       return (weakCalls % 3 === 0 ? fail('CURATION_SCHEMA') : answer(() => []))(request);
     };
-    rig.script(...many(1, 2 * RUNS, () => model));
+    const runs = Math.max(...mine, review ?? 0) + RUNS_AFTER;
+    rig.script(...many(1, 2 * runs, () => model));
     // The writer keeps every record in one month, so the start times are those of one day in it.
     const arrives = (id: SessionId): void =>
       rig.writer.startAt(id, new Date(Date.UTC(2026, 11, 14) + run * STAMP_WINDOW).toISOString().replace('.000Z', 'Z'));
-    for (run = 0; run < RUNS; run += 1) {
+    for (run = 0; run < runs; run += 1) {
       if (mine.includes(run)) {
         arrives(sessionId(run + 1));
         rig.writer.capture(sessionId(run + 1), texts(`Mine ${run}`, messages));
@@ -2807,6 +2891,7 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
     ['a review of notes of class 1', { mine: [0, 9, 18], review: 14 }],
     ['packs that the read budget cuts', { mine: [0, 9, 18], messages: 8, options: () => ({ limits: { eventPage: 1 } }) }],
     ['packs that a failed read cuts', { mine: [0, 9, 18], messages: 8, options: cutByAFailedRead }],
+    ['Claude Code in the morning and in the evening, another agent all day', { mine: [0, 30] }],
   ])('%s', async (_, script) => {
     const without = await day(script, false);
     const with_ = await day(script, true);
@@ -2819,6 +2904,21 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
     expect(with_.parked).toBeGreaterThan(0);
     expect(with_.sent).toEqual(without.sent);
   }, 120_000);
+
+  it('a note of class 2 that is due for review', async () => {
+    const rig = createRig();
+    otherSession(rig, agentId(1), texts('Other', 3));
+    otherSession(rig, agentId(2), texts('Second', 2));
+    rig.script(answer(() => [addLesson([cite(agentId(1), 1), cite(agentId(2), 1)])]));
+    await rig.go();
+    expect(rig.snapshot().items.map(item => item.state)).toEqual(['active']);
+    rig.advance(7 * DAY);
+    rig.writer.capture(sessionId(1), texts('Mine', 5));
+
+    await rig.go();
+
+    expect(rig.requests.map(request => [request.batch.mode, (request.batch as PackedBatch).class]).at(-1)).toEqual(['extract', 1]);
+  });
 });
 
 describe('a project with only Claude Code', () => {

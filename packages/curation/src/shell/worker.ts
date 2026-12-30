@@ -37,12 +37,12 @@ import { realTimers, runCurator } from './spawn.js';
 import type { CuratorRequest, CuratorRun, Timers } from './spawn.js';
 import { commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, syncFeedbackConsent } from './store.js';
 import type {
-  BudgetPatch, CommitPlan, CursorMoves, ItemWrite, SessionMove, StoreSnapshot, StoredItem, WriteGuard,
+  BudgetPatch, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, SessionMove, StoreSnapshot, StoredItem, WriteGuard,
 } from './store.js';
 import { planDeltas, planMaintenance } from './worker-commit.js';
 import { deliverFeedback } from './worker-feedback.js';
 import { DEFAULT_SCAN_LIMITS, DELIVERY_CURSOR, deliverArchive, hasClassOne, scanArchive } from './worker-scan.js';
-import type { ScanLimits, TrackedSession } from './worker-scan.js';
+import type { ScanLimits, ScanOutcome, TrackedSession } from './worker-scan.js';
 
 // The detached curation worker (plan step 14). One run: check the project, switch devflow off for the checkout, drain
 // the deletions, claim the store and reserve a model slot, then scan, pack, call the model child, commit its reply
@@ -347,16 +347,22 @@ function purgePending(run: Run): boolean {
   return snapshot.value.pendingPurge;
 }
 
-/** A review that made no call stays due. Its maintenance time is stored already, so it would wait a week more. */
-function keepReviewDue(held: Held): void {
+/**
+ * A review that made no call stays due. Its maintenance time is stored already, so it would wait a week more. With
+ * `storeRevision`, the store must still be at it.
+ */
+function keepReviewDue(held: Held, storeRevision?: number): ShellResult<CommitReceipt> {
   const { run } = held;
-  const kept = commitPlan(run.store, { nowMs: run.deps.now(), guard: guardOf(held), budget: { reviewDue: true } }, run.deadline());
-  if (!kept.ok) logCode(run, kept.error.code);
+  const guard = guardOf(held, storeRevision === undefined ? {} : { storeRevision });
+  return commitPlan(run.store, { nowMs: run.deps.now(), guard, budget: { reviewDue: true } }, run.deadline());
 }
 
 /** A pack that made no call for the day records no failure and moves no position. A review stays due. */
 function notStarted(held: Held, job: Job, reason: string): WorkerOutcome {
-  if (job.mode === 'review') keepReviewDue(held);
+  if (job.mode === 'review') {
+    const kept = keepReviewDue(held);
+    if (!kept.ok) logCode(held.run, kept.error.code);
+  }
   return idle(reason);
 }
 
@@ -464,24 +470,36 @@ function contextItems(items: readonly StoredItem[]): readonly ContextItem[] {
     .map(({ id, state, fields, pinned }) => ({ id, type: fields.type, state, title: fields.title, line: fields.line, pinned }));
 }
 
-async function extractRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOutcome> {
+/** The scan of a run whose positions are stored, with the store revision after them, or the code that ends the run. */
+type Scanned = { readonly scan: ScanOutcome; readonly revision: number } | { readonly failed: string };
+
+/** Scan the archive and store the positions. The store must still be at `storeRevision`. */
+function scanStep(held: Held, snapshot: StoreSnapshot, storeRevision: number): Scanned {
   const { run } = held;
   const { deps, store, p } = run;
   const stored = snapshot.cursors.get(DELIVERY_CURSOR) ?? 0;
   const scanned = scanArchive(p, deps.archive, run.limits, {
     header: snapshot.header, delivery: stored, positionsOf: ids => positionsOf(run, ids),
   });
-  if (!scanned.ok) return recordRunFailure(held, snapshot, scanned.error.code, undefined);
+  if (!scanned.ok) return { failed: scanned.error.code };
   const scan = scanned.value;
-  const nowMs = deps.now();
   const progress = commitPlan(store, {
-    nowMs, guard: guardOf(held, { storeRevision: snapshot.identity.revision }),
+    nowMs: deps.now(), guard: guardOf(held, { storeRevision }),
     cursors: {
       header: scan.header, sessions: scan.moves, ...(scan.delivery === stored ? {} : { named: [{ name: DELIVERY_CURSOR, position: scan.delivery }] }),
     },
   }, run.deadline());
-  if (!progress.ok) return recordRunFailure(held, snapshot, progress.error.code, undefined);
-  if (scan.fault !== null) return recordRunFailure(held, snapshot, scan.fault, undefined);
+  if (!progress.ok) return { failed: progress.error.code };
+  return scan.fault === null ? { scan, revision: progress.value.revision } : { failed: scan.fault };
+}
+
+/** Send the normal pack of a scan, when one class has enough messages. */
+async function sendPack(
+  held: Held, snapshot: StoreSnapshot, { scan, revision }: Extract<Scanned, { readonly scan: ScanOutcome }>,
+): Promise<WorkerOutcome> {
+  const { run } = held;
+  const { deps, store, p } = run;
+  const nowMs = deps.now();
   const gate = modelGate({ nowMs, pendingPurge: false, backoffUntilMs: 0, eligibleUserEvents: scan.eligible, slots: [] });
   if (!gate.ok) return recordRunFailure(held, snapshot, gate.error.code, undefined);
   if (gate.value === 'few-events' || scan.trust === null) return idle('few-events');
@@ -492,7 +510,7 @@ async function extractRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOu
   });
   if (!delivered.ok) return recordRunFailure(held, snapshot, delivered.error.code, undefined);
   const { batch, moves, delivery, fault } = delivered.value;
-  const job: Job = { mode: 'extract', batch, moves, delivery, revision: progress.value.revision };
+  const job: Job = { mode: 'extract', batch, moves, delivery, revision };
   if (batch.citations.length > 0) {
     // A read that failed after some pages still leaves a valid pack. The code goes to the log.
     if (fault !== null) logCode(run, fault);
@@ -504,6 +522,11 @@ async function extractRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOu
   const moved = commitPlan(store, { nowMs, guard: guardOf(held, { storeRevision: job.revision }), cursors: cursorsOf(job) }, run.deadline());
   if (!moved.ok) return recordRunFailure(held, snapshot, moved.error.code, undefined);
   return fault === null ? idle('no-events') : recordRunFailure(held, snapshot, fault, undefined);
+}
+
+async function extractRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOutcome> {
+  const scanned = scanStep(held, snapshot, snapshot.identity.revision);
+  return 'failed' in scanned ? recordRunFailure(held, snapshot, scanned.failed, undefined) : sendPack(held, snapshot, scanned);
 }
 
 // ---- review mode ----
@@ -573,6 +596,23 @@ function reviewEvidence(held: Held, snapshot: StoreSnapshot): ShellResult<Eviden
   return entries.ok ? ok({ items, entries: entries.value }) : entries;
 }
 
+/**
+ * A weak review gives way to class 1. It stays due, and then the scan runs. A pack of class 1 goes out in its place,
+ * and so does the normal pack while the review has to leave the reserve. Each write is guarded with the revision of
+ * the one before, so a change of a person after the evidence was read ends the run as stale.
+ */
+async function weakReview(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
+  const kept = keepReviewDue(held, job.revision);
+  if (!kept.ok) return recordRunFailure(held, snapshot, kept.error.code, undefined);
+  const scanned = scanStep(held, snapshot, kept.value.revision);
+  if ('failed' in scanned) return recordRunFailure(held, snapshot, scanned.failed, undefined);
+  if (scanned.scan.trust === 1) return sendPack(held, snapshot, scanned);
+  const stop = weakPackStop(held, job, scanned.scan.tracked);
+  if (!stop.ok) return recordRunFailure(held, snapshot, stop.error.code, undefined);
+  if (stop.value === 'reserve') return sendPack(held, snapshot, scanned);
+  return stop.value === undefined ? dispatch(held, snapshot, { ...job, revision: scanned.revision }) : idle(stop.value);
+}
+
 async function reviewRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOutcome> {
   const evidence = reviewEvidence(held, snapshot);
   if (!evidence.ok) return recordRunFailure(held, snapshot, evidence.error.code, undefined);
@@ -581,15 +621,7 @@ async function reviewRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOut
   const job: Job = { mode: 'review', batch: packed.value, moves: [], revision: snapshot.identity.revision };
   // No live source is left: no delta can bind to evidence. The review ends with no model call.
   if (packed.value.citations.length === 0) return commitReply(held, snapshot, job, []);
-  const stop = weakPackStop(held, job, []);
-  if (!stop.ok) return recordRunFailure(held, snapshot, stop.error.code, job);
-  if (stop.value === undefined) return dispatch(held, snapshot, job);
-  if (stop.value !== 'reserve') return notStarted(held, job, stop.value);
-  // A weak review that waits must not stop class 1: it stays due, and this run goes on with the normal pack. The
-  // write raises the store revision, so that pack needs a new snapshot.
-  keepReviewDue(held);
-  const fresh = readSnapshot(held.run.store, { deadline: held.run.deadline() });
-  return fresh.ok ? extractRun(held, fresh.value) : recordRunFailure(held, snapshot, fresh.error.code, undefined);
+  return isWeak(packed.value.class) ? weakReview(held, snapshot, job) : dispatch(held, snapshot, job);
 }
 
 // ---- the claimed part of a run ----

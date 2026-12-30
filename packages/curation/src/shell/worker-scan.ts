@@ -31,8 +31,11 @@ export const DEFAULT_SCAN_LIMITS: ScanLimits = Object.freeze({ headerPage: 100, 
 export const DELIVERY_CURSOR = 'delivery';
 
 const BOOTSTRAP_SESSIONS = 10;
-/** The sessions of each list that show that a session of class 1 is there. */
-const RESERVE_SESSIONS = 10;
+/**
+ * The sessions of each list that show that a session of class 1 is there, the most that a list gives. An accepted
+ * limit: once 50 newer sessions are there, a session of class 1 with nothing to deliver keeps no reserve.
+ */
+const RESERVE_SESSIONS = 50;
 /** The newest captures, then the newest starts that may give notes. */
 const RESERVE_LISTS = [{ limit: RESERVE_SESSIONS }, { limit: RESERVE_SESSIONS, forNotes: true }] as const;
 /** The archive maximum of one list call. It holds the sessions that wait for delivery and the pages of new ones. */
