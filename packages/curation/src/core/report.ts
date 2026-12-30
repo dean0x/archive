@@ -114,7 +114,12 @@ export interface InstalledStatus {
   /** True while purge debt remains: the status of the store is `purge incomplete`. */
   readonly purgeIncomplete: boolean;
   readonly sourcesGone: number;
-  readonly promotedNotices: { readonly total: number; readonly paths: readonly string[] };
+  readonly promotedNotices: {
+    readonly total: number;
+    readonly paths: readonly string[];
+    /** The second skill files that are there for these paths. Present only when there is one. */
+    readonly alsoIn?: readonly string[];
+  };
   readonly parkedBatches: { readonly total: number; readonly recent: readonly ParkedView[] };
   readonly review: {
     readonly lastReviewMs: number | null;
@@ -289,6 +294,8 @@ export function formatStatus(report: StatusReport): string {
     const more = report.promotedNotices.total - report.promotedNotices.paths.length;
     lines.push(`promoted skills: ${report.promotedNotices.paths.join(', ')}${more > 0 ? ` (and ${more} more)` : ''}`);
   }
+  const { alsoIn } = report.promotedNotices;
+  if (alsoIn !== undefined) lines.push(`promoted skills also in: ${alsoIn.join(', ')}`);
   if (report.parkedBatches.total > 0) {
     lines.push(`parked batches: ${report.parkedBatches.total}`);
     for (const { sessionId, fromSeq, toSeq, code } of report.parkedBatches.recent) {

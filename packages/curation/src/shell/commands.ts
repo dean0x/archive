@@ -17,7 +17,7 @@ import type { Store, StoreDeadline } from './db.js';
 import { refreshIndexFile } from './index-file.js';
 import { archive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
-import { dropAbsentIntent, promoteItem, recoverPromotion } from './promote.js';
+import { dropAbsentIntent, promoteItem, recoverPromotion, secondSkillFiles } from './promote.js';
 import type { PromoteEnv, PromotionOutcome, RecoveryOutcome } from './promote.js';
 import { DEFAULT_BUSY_MS, resumeRecorded, withStore } from './purge.js';
 import type { FinishArchive } from './purge.js';
@@ -126,12 +126,18 @@ function readStatus(
   });
 }
 
-/** Add what waits among the sessions of other agents. Counts that cannot be read add nothing. */
-function withOtherAgents(p: ProjectRef, report: StatusReport, archive: CommandArchive): StatusReport {
+/**
+ * Add what the files of the project say: the second skill files of purged promoted skills, and what waits among the
+ * sessions of other agents. Counts that cannot be read add nothing.
+ */
+function withFileFacts(p: ProjectRef, report: StatusReport, archive: CommandArchive): StatusReport {
   if (!report.installed) return report;
+  const alsoIn = secondSkillFiles(p, report.promotedNotices.paths);
+  const promotedNotices = alsoIn.length === 0 ? report.promotedNotices
+    : Object.freeze({ ...report.promotedNotices, alsoIn });
   const counts = archive.agentSessionCounts(p);
   const otherAgents = counts.ok ? sumOtherAgents(counts.value) : undefined;
-  return otherAgents === undefined ? report : Object.freeze({ ...report, otherAgents });
+  return Object.freeze({ ...report, promotedNotices, ...(otherAgents === undefined ? {} : { otherAgents }) });
 }
 
 /**
@@ -148,8 +154,8 @@ export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.fre
     const curator = (waitCode: string | null) => curatorStatus(p, deps.archive, waitCode, options?.runners);
     const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline, deps.now(), curator), 'read');
     if (!report.ok) return report.error.code === 'NOT_FOUND' ? ok(notInstalled) : report;
-    // Asked after the store is closed, so no read of files lies inside its transaction.
-    return ok(withOtherAgents(p, report.value, deps.archive));
+    // Read after the store is closed, so no read of these files lies inside its transaction.
+    return ok(withFileFacts(p, report.value, deps.archive));
   },
 });
 

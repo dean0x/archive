@@ -75,6 +75,12 @@ export function skillPathOf(base: SkillBase, slug: string | undefined): string {
   return slug === undefined ? '' : `${base}/${NAMES.skillsDir}/${slug}/SKILL.md`;
 }
 
+/** The slug of a kept path that has the form of `skillPathOf` for Claude Code, else `undefined`. */
+export function slugOfSkillPath(path: string): string | undefined {
+  const slug = path.split('/')[2];
+  return slug !== undefined && STORED_SLUG.test(slug) && skillPathOf(NAMES.claudeDir, slug) === path ? slug : undefined;
+}
+
 export function sourceIdsText(sessions: readonly string[]): string {
   return [...new Set(sessions)].sort().join(',');
 }

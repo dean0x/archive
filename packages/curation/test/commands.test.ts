@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -793,6 +795,70 @@ function runPromote(env: Env, id: string, over: CommandOptions = {}): ShellResul
   const args = commands.promote.parse([id]);
   return args.ok ? commands.promote.run(env.project, args.value, { ...options, ...over }) : args;
 }
+
+describe('the second skill file of a purged promoted skill', () => {
+  /** A promoted skill whose item is purged: the notice stays, and both files. */
+  function purged(): { readonly env: Env; readonly first: string; readonly second: string; readonly file: string } {
+    const env = setup();
+    commit(env, { items: [put('alpha', 'lesson', [1])] });
+    const { plan } = skillOfAlpha(env);
+    good(runPromote(env, itemId('alpha')));
+    good(runPurge(env, itemId('alpha')));
+    const second = `.agents/skills/${plan.slug}/SKILL.md`;
+    return { env, first: `.claude/skills/${plan.slug}/SKILL.md`, second, file: join(env.root, second) };
+  }
+
+  const noticeRow = (env: Env, path: string): void => raw(env, db => {
+    db.prepare(`INSERT INTO notices (kind, item_id, skill_path, source_ids, created_ms) VALUES ('promoted', ?, ?, ?, ?)`)
+      .run(itemId('old'), path, sid(1), T0);
+  });
+
+  const noticesOf = (env: Env): unknown => {
+    const report = good(runStatus(env));
+    return report.installed ? report.promotedNotices : undefined;
+  };
+
+  it('is named in its own field and line, and both files stay', () => {
+    const { env, first, second, file } = purged();
+    const bytes = readFileSync(file);
+
+    const report = good(runStatus(env));
+
+    expect(noticesOf(env)).toEqual({ total: 1, paths: [first], alsoIn: [second] });
+    expect(formatStatus(report)).toContain(`promoted skills: ${first}\npromoted skills also in: ${second}\n`);
+    expect([readFileSync(file).equals(bytes), readFileSync(join(env.root, first)).equals(bytes)]).toEqual([true, true]);
+  });
+
+  it('is not named when there is no file', () => {
+    const { env, first, file } = purged();
+    rmSync(file);
+
+    expect(noticesOf(env)).toEqual({ total: 1, paths: [first] });
+    expect(formatStatus(good(runStatus(env)))).not.toContain('also in');
+  });
+
+  it.each(['SKILL.md', 'skill folder', 'skills folder', '.agents folder'])('is not named behind a link: %s', part => {
+    const { env, first, file } = purged();
+    const folder = dirname(file);
+    const path = { 'SKILL.md': file, 'skill folder': folder, 'skills folder': dirname(folder), '.agents folder': dirname(dirname(folder)) }[part]!;
+    renameSync(path, join(env.root, 'moved'));
+    symlinkSync(join(env.root, 'moved'), path);
+    expect(existsSync(file)).toBe(true);
+
+    expect(noticesOf(env)).toEqual({ total: 1, paths: [first] });
+  });
+
+  it('is named one time for two notices of one path, and not for a kept path of another form', () => {
+    const { env, first, second } = purged();
+    const others = [
+      first.replace('.claude', 'claude'), first.replace('SKILL.md', 'notes.md'), `old/${first}`, '.claude/skills/../SKILL.md',
+    ];
+    for (const path of others) noticeRow(env, path);
+    noticeRow(env, first);
+
+    expect(noticesOf(env)).toEqual({ total: 6, paths: [first, ...others.toReversed(), first], alsoIn: [second] });
+  });
+});
 
 /** The skill that the item `alpha` gives: its folder and its intended bytes. */
 function skillOfAlpha(env: Env): { readonly folder: string; readonly file: string; readonly plan: SkillPlan } {

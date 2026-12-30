@@ -6,7 +6,7 @@ import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { planPromotion } from '../core/promote.js';
 import type { ConflictReason, Sha256, SkillPlan } from '../core/promote.js';
-import { STORED_SLUG, skillPathOf } from '../core/purge.js';
+import { STORED_SLUG, skillPathOf, slugOfSkillPath } from '../core/purge.js';
 import type { SkillBase } from '../core/purge.js';
 import type { SecondSkill } from '../core/report.js';
 import { parseItemId } from '../core/schema.js';
@@ -299,6 +299,21 @@ function writeSecond(p: ProjectRef, slug: string, bytes: Uint8Array): SecondSkil
   const path = skillPathOf(NAMES.agentsDir, slug);
   const result = writeSecondFile(p, slug, bytes);
   return result.ok ? { state: result.value, path } : { state: 'failed', path, code: result.error.code };
+}
+
+/**
+ * The second skill files that are there for the kept paths of promoted skills, each one time. The look follows no link
+ * and changes nothing. A path of another form gives none.
+ */
+export function secondSkillFiles(p: ProjectRef, keptPaths: readonly string[]): readonly string[] {
+  const found = keptPaths.flatMap(path => {
+    const slug = slugOfSkillPath(path);
+    if (slug === undefined) return [];
+    const base = NAMES.agentsDir;
+    const chain = inspectUserChain(p.root, [...chainOf(base, slug), { name: SKILL_FILE, kind: 'file' }]);
+    return chain.ok && chain.value[4] !== undefined ? [skillPathOf(base, slug)] : [];
+  });
+  return [...new Set(found)];
 }
 
 /**
