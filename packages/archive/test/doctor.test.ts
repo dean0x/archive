@@ -545,18 +545,22 @@ describe('the agents that are off in the project', () => {
     expect(report().otherAgentsNotes).toEqual([offLine('Codex'), offLine('Pi')]);
   });
 
-  it('gives no line for Claude Code and none for a key that the table does not know', () => {
+  it('says that the off list does not stop Claude Code, and gives no line for a key that the table does not know', () => {
     decide('claude-code', 'no-such-agent');
 
-    expect(report().otherAgentsNotes).toBeUndefined();
+    expect(report().otherAgentsNotes).toEqual([
+      'The entry claude-code in the off list of agents.json does not stop Claude Code. To stop it, run: archive uninstall',
+    ]);
   });
 
-  it('gives no line with no agent off, with no file and with a damaged file', () => {
+  it('gives no line with no agent off and with no file, and the line of a damaged file', () => {
     expect(report().otherAgentsNotes).toBeUndefined();
     decide();
     expect(report().otherAgentsNotes).toBeUndefined();
     writeFileSync(decisionFile(), '{"off":["codex"]', { mode: 0o600 });
-    expect(report().otherAgentsNotes).toBeUndefined();
+    expect(report().otherAgentsNotes).toEqual([
+      'agents.json can not be read, so the archive stores no session of another agent.',
+    ]);
   });
 
   it('gives no line in a managed project', () => {
