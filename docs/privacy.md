@@ -6,7 +6,7 @@ The archive keeps its store on this machine. Capture and recall do not send sess
 
 In a Git project, `init` turns the curator on. One call sends at most 40,000 characters:
 
-- Your messages, the answers of Claude and the summaries of the main session. The curator sends no tool calls, no tool results and no text of subagents. Each excerpt also has its time and the name of the agent program.
+- Your messages, the answers of Claude and the summaries of the main session. The curator sends no tool calls, no tool results and no text of subagents. Each excerpt also has its time and the name of the agent program. A call can also hold messages and answers of other agents that are stored with `archive add`. To stop this for one agent, put its name in the `off` list of `.archive/archive/agents.json`.
 - The type, title and one-line text of notes that exist.
 
 The call runs with no tools, no hooks and no MCP servers, and Claude Code stores no session for it. [Lessons and curation](curation.md) gives the number of calls and their cost.

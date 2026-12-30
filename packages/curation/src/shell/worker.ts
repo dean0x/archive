@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { readConsent, recheckProject, standaloneWorkerProject } from '@internal/archive';
-import { NAMES, err, ok } from '@internal/contract';
+import { NAMES, err, isOtherAgent, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
 import type { ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
@@ -379,7 +379,7 @@ function keepReviewDue(held: Held, storeRevision?: number): ShellResult<CommitRe
   return commitPlan(run.store, { nowMs: run.deps.now(), guard, budget: { reviewDue: true } }, run.deadline());
 }
 
-/** A pack that made no call for the day records no failure and moves no position. A review stays due. */
+/** A pack whose call did not start records no failure and moves no position. A review stays due. */
 function notStarted(held: Held, job: Job, reason: string): WorkerOutcome {
   if (job.mode === 'review') {
     const kept = keepReviewDue(held);
@@ -406,15 +406,32 @@ function weakPackStop(
   return ok(classOne.value ? 'reserve' : undefined);
 }
 
+/**
+ * May each session of another agent whose text is in the pack still give notes? A person can take the agent back, or
+ * delete a session, while the run goes on. A pack of Claude Code alone takes no read.
+ */
+function sourcesStand(run: Run, { citations }: PackedBatch): ShellResult<boolean> {
+  const others = [...new Set(citations.map(sent => sent.sessionId))].filter(isOtherAgent);
+  if (others.length === 0) return ok(true);
+  const origins = run.deps.archive.sessionOrigins(run.p, others);
+  return origins.ok ? ok(others.every(id => origins.value.get(id)?.notes === 'yes')) : origins;
+}
+
 async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
   const { run } = held;
   const { deps, control, store } = run;
   const bound = boundRunner(run.p, deps.archive, deps.runners);
   if (!bound.ok) return recordRunFailure(held, snapshot, bound.error.code, job, true);
   if (bound.value === undefined) return notStarted(held, job, 'no-runner');
+  let withdrawn = false;
   const child = deps.curator({
     p: run.p, batch: job.batch,
     checkLaunch: form => {
+      // Before the slot, so that a call that must not start costs none.
+      const stand = sourcesStand(run, job.batch);
+      if (!stand.ok) return stand;
+      withdrawn = !stand.value;
+      if (withdrawn) return curationErr('CURATION_STALE');
       const nowMs = deps.now();
       const marked = markSlotUsed(store, { ...held.handle, isCurrent: run.isCurrent }, run.deadline(), {
         nowMs, estimate: estimateCallTokens(job.batch.stdin.length, form), storeRevision: job.revision,
@@ -450,6 +467,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
     return endedOutcome(ended);
   }
   if (!reply.ok) {
+    if (withdrawn) return notStarted(held, job, 'sources-changed');
     const { code } = reply.error;
     if (code !== 'CURATION_DAILY_LIMIT' && code !== 'CURATION_DAILY_UNAVAILABLE') {
       return recordRunFailure(held, snapshot, code, job, true);

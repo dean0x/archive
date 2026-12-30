@@ -27,6 +27,8 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 4. A note becomes active when it has evidence from two different sessions, and the change that activates it cites a message that you typed. Until then, it waits as a candidate.
 5. A later session starts with the active notes.
 
+A call can also hold messages and answers of other agents that are stored with `archive add`. To stop this for one agent, put its name in the `off` list of `.archive/archive/agents.json`.
+
 An older message does not change or contradict a note that a newer message of yours supports.
 
 The model decides if a message holds a rule. It leaves out a wish for one task, a guess and the status of a task. So not each correction becomes a note. To make a candidate active yourself, run `archive curation accept <item>`.

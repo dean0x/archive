@@ -2448,8 +2448,9 @@ describe('a review of notes with sources of more than one class', () => {
     expect(citesOf(rig, 0)).toEqual([`${agentId(1)}#1`]);
     expect(rig.requests[0]!.batch.stdin).toContain('"kind":"user"');
     expect(rig.requests[0]!.batch.stdin).toContain('Keep every test small.');
-    // One call for the sources of the review, and one of the scan that looks for class 1 first.
-    expect(rig.tap.calls.sessionOrigins).toBe(2);
+    // One call for the sources of the review, one of the scan that looks for class 1 first, and one before the start of
+    // the model, because the pack holds a session of another agent.
+    expect(rig.tap.calls.sessionOrigins).toBe(3);
     expect(rig.tap.calls.readEvents).toBe(1);
   });
 });
