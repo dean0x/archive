@@ -15,7 +15,7 @@ import { isInside, versionAtLeast } from '../core/install.js';
 import type { AnswerForm, InstallRecord } from '../core/install.js';
 import type { Refusals } from '../core/refusal.js';
 import { CLAUDE_CODE, CURATOR_ARGV } from '../core/runners.js';
-import type { Runner, RunnerCall } from '../core/runners.js';
+import type { Runner, RunnerCall, SignInCheck, StatusCommand } from '../core/runners.js';
 import type { CuratorDelta } from '../core/schema.js';
 import { createWorkFile, createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
 import type { FileIdentity } from './fsguard.js';
@@ -124,8 +124,7 @@ export function createVersionRunner(deps: VersionDeps): VersionRunner {
  * Ask the program by its status command whether it is signed in. The command has the limits of the version probe and
  * no input, and it starts by argv with no shell. A program with no such command passes: its answer says it.
  */
-function askSignIn(runner: Runner, path: string, env: Readonly<Record<string, string>>): ShellResult<void> {
-  const check = runner.signIn;
+function askSignIn(check: SignInCheck, path: string, env: Readonly<Record<string, string>>): ShellResult<void> {
   if (check.by === 'answer') return ok(undefined);
   const done = spawnSync(path, [...check.args], {
     cwd: dirname(path), env, shell: false, timeout: PROBE_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: PROBE_MAX_OUTPUT,
@@ -136,16 +135,22 @@ function askSignIn(runner: Runner, path: string, env: Readonly<Record<string, st
   return check.signedOut(done.status, done.stdout, done.stderr) ? curationErr('CURATION_SIGNED_OUT') : err('IO_ERROR');
 }
 
+export interface SignInDeps extends VersionDeps {
+  /** A status command to ask in place of the check of the row. */
+  readonly status?: StatusCommand;
+}
+
 /** The sign-in check alone, for the trusted executable of the project, with the environment of a model call. */
-export function createSignInCheck(deps: VersionDeps): (p: ProjectRef) => ShellResult<void> {
+export function createSignInCheck(deps: SignInDeps): (p: ProjectRef) => ShellResult<void> {
   const runner = deps.runner ?? CLAUDE_CODE;
+  const check: SignInCheck = deps.status === undefined ? runner.signIn : { by: 'status', ...deps.status };
   const trustedCheck = deps.trusted ?? ((p: ProjectRef) => validateExecutable(p, deps));
   return p => {
     const trusted = trustedCheck(p);
     if (!trusted.ok) return trusted;
     const env = baseEnv(p, deps.env(), runner.env.configDirVariable);
     if (!env.ok) return env;
-    return askSignIn(runner, trusted.value.path, { ...env.value, ...runner.env.switches });
+    return askSignIn(check, trusted.value.path, { ...env.value, ...runner.env.switches });
   };
 }
 
@@ -291,7 +296,7 @@ function launch(
     const written = createWorkFile(folder.path, SCHEMA_FILE, Buffer.from(runner.answerSchema));
     if (!written.ok) return written;
   }
-  const signedIn = askSignIn(runner, path, env);
+  const signedIn = askSignIn(runner.signIn, path, env);
   if (!signedIn.ok) return signedIn;
   try {
     const allowed = check();

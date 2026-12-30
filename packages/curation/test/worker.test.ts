@@ -2923,7 +2923,7 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
 });
 
 describe('a project with only Claude Code', () => {
-  it('makes the same calls of the archive port in each run as before the reserve', async () => {
+  it('makes the same calls of the archive port in each run as before the reserve, and reads the runner records', async () => {
     const rig = createRig();
     rig.seed(2, 3);
     const calls = (): Record<string, number> => Object.fromEntries(Object.entries(rig.tap.calls).filter(([, n]) => n > 0));
@@ -2943,9 +2943,13 @@ describe('a project with only Claude Code', () => {
     expect(rig.requests.map(request => request.batch.mode)).toEqual(['extract', 'review']);
     const every = { checkActiveProject: 1, checkClaudeDir: 1, listDeletions: 1, sessionOrigins: 1 };
     expect(runs).toEqual([
-      { ...every, guardPath: 14, listRecentSessions: 1, listSessions: 1, readEvents: 4 },
-      { ...every, guardPath: 9, listRecentSessions: 0, listSessions: 1, readEvents: 0 },
-      { ...every, guardPath: 15, listRecentSessions: 0, listSessions: 0, readEvents: 0, resolveCitation: 1, scanSecrets: 2 },
+      // A run reads the two records before the model step, and a run with a call reads them again for it.
+      { ...every, guardPath: 14, listRecentSessions: 1, listSessions: 1, readEvents: 4, readAnchorSibling: 4 },
+      { ...every, guardPath: 9, listRecentSessions: 0, listSessions: 1, readEvents: 0, readAnchorSibling: 2 },
+      {
+        ...every, guardPath: 15, listRecentSessions: 0, listSessions: 0, readEvents: 0, resolveCitation: 1,
+        scanSecrets: 2, readAnchorSibling: 4,
+      },
     ]);
   });
 });

@@ -221,6 +221,15 @@ export function validateExecutable(p: ProjectRef, deps: RecordDeps): Result<Inst
   return recorded.ok ? checkRecorded(p, recorded.value) : recorded;
 }
 
+/** `validateExecutable` for the fixed runner `agent`, whose record is the second one unless it is Claude Code. */
+export function validateRunner(p: ProjectRef, agent: RunnerAgent, deps: RecordDeps): Result<InstallRecord> {
+  if (agent === 'claude-code') return validateExecutable(p, deps);
+  const state = readRunnerState(p, deps.archive);
+  if (!state.ok) return state;
+  if (state.value.kind !== 'fixed' || state.value.agent !== agent || state.value.record === undefined) return err('NOT_FOUND');
+  return checkRecorded(p, state.value.record);
+}
+
 /**
  * Take every claim and every unused model slot away. An enabled identity is disabled and its generation rises, so
  * a worker that still runs finds its commit stale. A disabled identity keeps its generation. The caller holds the

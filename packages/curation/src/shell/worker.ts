@@ -10,6 +10,7 @@ import { estimateCallTokens, weakPackFits } from '../core/daily-budget.js';
 import { curationErr, refusalsIn } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { Refusals } from '../core/refusal.js';
+import type { Runner } from '../core/runners.js';
 import type { CuratorDelta } from '../core/schema.js';
 import {
   MAX_REVIEW_RESOLVES, MIN_USER_EVENTS, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, isWeak, maintenanceDue,
@@ -33,6 +34,7 @@ import { archive as realArchive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
 import { DEFAULT_BUSY_MS, drainDeletions, failClosedChildren } from './purge.js';
 import type { PurgeDeps } from './purge.js';
+import { readRunnerState } from './runner-choice.js';
 import { realTimers, runCurator } from './spawn.js';
 import type { CuratorRequest, CuratorRun, Timers } from './spawn.js';
 import {
@@ -45,6 +47,8 @@ import { planDeltas, planMaintenance } from './worker-commit.js';
 import { maintenanceSources, readMaintenanceGroups, readReplyFacts, storedEntry } from './worker-facts.js';
 import type { ReplyFacts } from './worker-facts.js';
 import { deliverFeedback } from './worker-feedback.js';
+import { boundRunner, chooseProgram, writeChoice } from './worker-runner.js';
+import type { BoundRunner } from './worker-runner.js';
 import { DEFAULT_SCAN_LIMITS, DELIVERY_CURSOR, deliverArchive, hasClassOne, scanArchive } from './worker-scan.js';
 import type { ScanLimits, ScanOutcome, TrackedSession } from './worker-scan.js';
 
@@ -63,8 +67,8 @@ export const MAX_PURGE_POLLS = Math.ceil(WATCHDOG_MS / PURGE_POLL_MS) + 1;
 /** The archive calls of a worker run. */
 export type WorkerArchive = Pick<ArchivePort,
   | 'appendFeedback' | 'checkActiveProject' | 'checkClaudeDir' | 'copyGroups' | 'guardPath' | 'listDeletions'
-  | 'listRecentSessions' | 'listSessions' | 'readAnchorSibling' | 'readEvents' | 'resolveCitation' | 'scanSecrets'
-  | 'sessionOrigins'>;
+  | 'listRecentSessions' | 'listSessions' | 'readAnchorSibling' | 'readEvents' | 'removeAnchorSibling'
+  | 'resolveCitation' | 'scanSecrets' | 'sessionOrigins' | 'writeAnchorSibling'>;
 
 export interface WorkerDeps {
   readonly archive: WorkerArchive;
@@ -80,8 +84,13 @@ export interface WorkerDeps {
   /** The time budget of one store step. */
   readonly busyMs?: number;
   readonly timers: Timers;
-  /** Starts the model child. The default is `runCurator` with the archive and the environment of the worker. */
-  readonly curator: (request: CuratorRequest) => CuratorRun;
+  /**
+   * Starts the model child of the fixed runner. The default is `runCurator` with the archive and the environment of
+   * the worker.
+   */
+  readonly curator: (request: CuratorRequest, runner: BoundRunner) => CuratorRun;
+  /** The programs that can write lessons. The default is the table of the supported ones. */
+  readonly runners?: readonly Runner[];
   readonly git: GitPort;
   readonly stages: StagePort;
   readonly newToken: () => string;
@@ -109,7 +118,7 @@ export function createWorkerDeps(overrides: Partial<WorkerDeps> = {}): WorkerDep
   return {
     archive, env, now: Date.now, timers: realTimers, git: realGit, stages: noStages, newToken: randomToken,
     itemSuffix: randomItemSuffix, pid: process.pid, setUmask: mask => process.umask(mask),
-    curator: request => runCurator(request, { archive, env }),
+    curator: (request, runner) => runCurator(request, { archive, env, ...runner }),
     ...overrides,
   };
 }
@@ -396,6 +405,9 @@ function weakPackStop(
 async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
   const { run } = held;
   const { deps, control, store } = run;
+  const bound = boundRunner(run.p, deps.archive, deps.runners);
+  if (!bound.ok) return recordRunFailure(held, snapshot, bound.error.code, job);
+  if (bound.value === undefined) return notStarted(held, job, 'no-runner');
   const child = deps.curator({
     p: run.p, batch: job.batch,
     checkLaunch: form => {
@@ -415,7 +427,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
       const freed = freeSlot(store, held.handle, run.deadline(), 'used');
       if (!freed.ok) logCode(run, freed.error.code);
     },
-  });
+  }, bound.value);
   control.track(child);
   const unwatch = control.watch(() => purgePending(run));
   const reply = await control.until(child.result);
@@ -669,6 +681,36 @@ function runMaintenance(held: Held, nowMs: number, sessions: ReadonlyMap<Session
   return ok(undefined);
 }
 
+/**
+ * With the open choice, the worker chooses the runner before it reads events for a call, and the run goes on with it.
+ * A project with no runner ends the run here: no event is read or passed as delivered, and a review stays due. A
+ * result of undefined goes on to the call, which reads the records and takes their errors.
+ */
+function settleRunner(held: Held, review: boolean): WorkerOutcome | undefined {
+  const { run } = held;
+  const { deps } = run;
+  const state = readRunnerState(run.p, deps.archive);
+  if (!state.ok || state.value.kind === 'fixed') return undefined;
+  if (state.value.kind === 'open') {
+    const { names } = state.value;
+    const chosen = chooseProgram(run.p, names, { archive: deps.archive, env: deps.env, runners: deps.runners });
+    if (!chosen.ok) logCode(run, chosen.error.code);
+    else if (chosen.value !== undefined) {
+      const written = writeChoice({
+        p: run.p, archive: deps.archive, store: run.store, deadline: run.deadline(), guard: guardOf(held), names,
+      }, chosen.value);
+      if (written.ok) return undefined;
+      logCode(run, written.error.code);
+      return outcome(failureKindOf(written.error.code) === 'none' ? 'stale' : 'failed', written.error.code);
+    }
+  }
+  if (review) {
+    const kept = keepReviewDue(held);
+    if (!kept.ok) logCode(run, kept.error.code);
+  }
+  return idle('no-runner');
+}
+
 async function modelStep(held: Held, snapshot: StoreSnapshot, nowMs: number): Promise<WorkerOutcome> {
   const { budgets, items } = snapshot;
   const maintenance = maintenanceDue(budgets.maintenanceMs, nowMs);
@@ -697,7 +739,7 @@ async function modelStep(held: Held, snapshot: StoreSnapshot, nowMs: number): Pr
     if (!reread.ok) return recordRunFailure(held, snapshot, reread.error.code, undefined);
     current = reread.value;
   }
-  return review.value ? reviewRun(held, current) : extractRun(held, current);
+  return settleRunner(held, review.value) ?? (review.value ? reviewRun(held, current) : extractRun(held, current));
 }
 
 async function sendFeedback(held: Held, work: WorkerOutcome): Promise<WorkerOutcome> {

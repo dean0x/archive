@@ -1027,8 +1027,9 @@ describe('the index file after a command', () => {
 describe('the package exports', () => {
   it('exports the light entry, the lifecycle slots and the command doors', () => {
     expect(Object.keys(index).sort()).toEqual([
-      'createHandlers', 'doctor', 'forget', 'install', 'loadCuration', 'parseCuratorModel', 'purge', 'runCurationCommand',
-      'runCurationWorker', 'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall',
+      'createHandlers', 'doctor', 'forget', 'install', 'loadCuration', 'openRunnerNote', 'parseCuratorModel', 'purge',
+      'runCurationCommand', 'runCurationWorker', 'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob',
+      'uninstall',
     ]);
   });
 

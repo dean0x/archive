@@ -21,6 +21,8 @@ export interface Behaviour {
   readonly version?: string;
   /** The model call fails with this text on stdout, as `claude` does at a usage limit. */
   readonly fails?: string;
+  /** A file that the sign-in answer writes first, for a change that lands while a program is asked. */
+  readonly writes?: { readonly file: string; readonly text: string };
 }
 
 // CommonJS, so that the copy with no file extension runs as it is.
@@ -36,7 +38,10 @@ const end = (stream, text, code) => stream.write(text, () => process.exit(code))
 const status = config.status ?? 'in';
 const versions = { claude: '2.1.358 (Claude Code)', codex: 'codex-cli 0.180.0', pi: '1.12.0' };
 
+const write = () => { if (config.writes !== undefined) fs.writeFileSync(config.writes.file, config.writes.text); };
+
 function authStatus() {
+  write();
   if (status === 'in') return end(process.stdout, '{"loggedIn":true,"email":"synthetic-account@example.com"}\n', 0);
   if (status === 'out') return end(process.stdout, '{"loggedIn":false}\n', 1);
   return end(process.stdout, 'synthetic-account@example.com is unknown\n', 1);
