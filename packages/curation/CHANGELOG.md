@@ -8,12 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `openRunnerNote` gives the line that `init` prints while no program is set to write the lessons.
+- `init --curator` can set the program that writes the lessons. This version can use only `claude-code`.
+- `writerNote` gives the line that names the program and the company that get excerpts of the sessions.
+- The report of `doctor` has the field `runner`, the state of the program that writes the lessons.
+- A hook that has no time left to start the worker counts the skipped start. A fault of that write changes nothing for the hook.
+- A worker that a hook starts gets `CODEX_HOME`.
 - `promote` also writes the skill to `.agents/skills/<name>/SKILL.md`, the folder that other agents read. It never changes a file that is there, and its report says what happened to the second file.
 - `status` says what waits among the sessions of other agents: older sessions that `archive init` adds, sessions with too many events, and rows that this version cannot read. No other agent is active in this version, so these lines do not show yet.
 - `status` names the second file of each promoted skill that a purge left.
 
 ### Changed
 
+- `doctor` gives `setup` as `ok` while no program is set in a stand-alone project, when the store and the old ledger are good.
+- `status` names `archive init --curator claude-code` for a set program that this version cannot use.
 - The install of a Git project now succeeds with no `claude` file on the search path. The lessons wait until Claude Code is there and signed in.
 - `status` names the program that writes the lessons, and says why the lessons wait.
 - With no curator set, `status` names `archive init`, except in a managed project.

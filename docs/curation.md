@@ -4,7 +4,7 @@ The curator reads your past sessions in the background. It keeps a short list of
 
 ## What curation needs
 
-- A Git project. Curation does not start in a folder without Git. `init` still succeeds there unless you give a curator model.
+- A Git project. Curation does not start in a folder without Git. `init` still succeeds there unless you give a curator or a curator model.
 - Claude Code 2.1.286 or later. With an older version, `doctor` shows `CURATION_VERSION`.
 - A Claude Code that is signed in. The curator passes no API key or token from your environment to Claude Code. With only an API key, the archive writes no lessons. Recall works without the curator.
 - A trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project.
@@ -14,6 +14,8 @@ In a Git project, `init` also installs curation. If `init` finds no `claude` fil
 `archive curation status` names the program that writes the lessons, or says what the lessons wait for. If the program is signed out, missing, too old or at its usage limit, `status` also says why the lessons wait. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again. With no curator set, `status` names `archive init`.
 
 `status` also says what waits among the sessions of other agents: older sessions that `archive init` adds, sessions with too many events, which get no new rows, and rows that this version cannot read. It gives each count only when it is more than 0.
+
+In a Git project, use `archive init --curator <name>` to set the program that writes the lessons. This version can use only `claude-code`. `init` then names the company that gets excerpts of the sessions. It refuses another program, and a program that is not on your search path, before it writes anything. A later `init` without the flag keeps the program. If `status` says that this version cannot use the set program, run `archive init --curator claude-code`. A managed project takes only `claude-code`.
 
 In a Git project, use `archive init --curator-model <id>` to set the curator model. Use 1 to 128 ASCII letters, digits, periods, underscores or hyphens. Start with a letter or digit. A later `init` without the flag keeps the saved model. Without a saved model, the curator starts Claude Code with no model option.
 

@@ -15,12 +15,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `archive doctor` gives the number of sessions of other agents that are not stored because their folder is gone and its project is not known.
 - `archive doctor` names each agent that the `off` list of `agents.json` turns off. The archive stores no sessions of such an agent, makes no entry in it, and gives it nothing, also no search.
 - `archive doctor` says in one line when the store can not be written.
+- `archive init --curator <name>` sets the program that writes the lessons of a Git project. This version can use only `claude-code`.
+- `archive init` can let other agents join a stand-alone project: it covers their sessions, puts the project on the list of this machine and adds our entries in their settings. No other agent is active in this version, so `init` does this for none.
+- `archive doctor` of a stand-alone project has the field `otherAgents`, and adds a line for older or held sessions of other agents, for a file of theirs that it cannot read, and for a project that is not on the list of this machine. No other agent is active in this version.
+- `archive doctor` says when a hook skipped three or more starts of the lesson worker because it had no time left.
+- A lesson worker that a hook starts gets `CODEX_HOME`, as it gets the folder of Claude Code.
 - `archive mcp --agent <name>` is the MCP server for another agent. No other agent is active in this version, so it completes the handshake and offers no tools.
 - `archive hook SessionStart --agent <name>` is the start hook for another agent. No other agent is active in this version, so it does nothing.
 - `archive recall` and the MCP tools show the agent of a session from `archive add` in the last field of a header line. A row that the agent took back has the mark `undone`, and a row with a later version has the mark `replaced`. `archive recall show` also prints the id that the agent gave to the session.
 
 ### Changed
 
+- While no program is set to write the lessons, `archive doctor` of a stand-alone project can give `setup` as `ok`.
 - In a Git project, `archive init` no longer stops when it finds no `claude`. It writes the hooks and says that the lessons will use Claude Code when it is signed in.
 - `archive curation status` names the program that writes the lessons, and says why the lessons wait. With no curator set, it names `archive init`, except in a managed project.
 - `archive curation status` says what waits among the sessions of other agents: older sessions that `archive init` adds, sessions with too many events, and rows that this version cannot read. No other agent is active in this version, so these lines do not show yet.
