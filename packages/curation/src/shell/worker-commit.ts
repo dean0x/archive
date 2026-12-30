@@ -123,8 +123,9 @@ interface LeftOut {
 function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[], out: LeftOut): ShellResult<Pass> {
   const known = new Map<ItemId, RuleItem>(live.map(item => [item.id, item]));
   const before = countsOf(known.values());
-  // A later note of the set sees the source links that an earlier one added.
+  // A later note of the set sees the source links that an earlier one added, except those of a contradiction.
   const links = new Map<ItemId, readonly SourceLink[]>(input.facts.links);
+  const contradicting = new Map<ItemId, readonly SessionId[]>(live.map(item => [item.id, item.contradictionSessions]));
   const items: ItemWrite[] = [];
   const signals: SignalWrite[] = [];
   const ops: OpRecord[] = [];
@@ -138,7 +139,9 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       if (current === null) {
         const loaded = loadItems(tx, 'i.id = ?', [delta.itemId]);
         if (!loaded.ok) return loaded;
-        current = loaded.value[0] ?? null;
+        const [stored] = loaded.value;
+        current = stored ?? null;
+        if (stored !== undefined) contradicting.set(stored.id, stored.contradictionSessions);
       }
     }
     let newItemId: ItemId | undefined;
@@ -150,6 +153,7 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
     const change = applyCuratorDelta(delta, current, {
       mode: input.mode, batch: input.batch, counts: countsOf(known.values()), nowMs: input.nowMs,
       sessions: input.facts.sessions, links: current === null ? [] : links.get(current.id) ?? [],
+      contradicting: current === null ? [] : contradicting.get(current.id) ?? [],
       ...(newItemId === undefined ? {} : { newItemId }),
     });
     if (!change.ok) {
@@ -158,10 +162,11 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       return ok({ kind: 'refused', index, code, reason: refusalsIn(change)?.reasons[0] ?? RULE_REASONS[code] });
     }
     const evidence = change.value.evidence.map(({ sessionId, seq }) => ({ sessionId, seq }));
+    const added = delta.kind === 'contradicted' ? [] : linksOf(change.value.evidence);
     for (const item of [change.value.item, change.value.replacement]) {
       if (item === undefined) continue;
       known.set(item.id, item);
-      links.set(item.id, [...(links.get(item.id) ?? []), ...linksOf(change.value.evidence)]);
+      links.set(item.id, [...(links.get(item.id) ?? []), ...added]);
       items.push({ kind: 'put', item, evidence });
     }
     ops.push(opOf(input.mode, delta, change.value.item.id, current, change.value.item));

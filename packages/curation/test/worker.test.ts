@@ -2062,6 +2062,49 @@ describe('a note that the commit step refuses', () => {
     expect(callLog(rig)).toEqual([commitLine(1, 'rule-unseen')]);
   });
 
+  /** A session with five messages of this hour of 16 December, two days after the messages that the note rests on. */
+  function speakAt(rig: Rig, index: number, hour: string): SessionId {
+    const id = sessionId(index);
+    rig.writer.capture(id, Array.from({ length: 5 }, (_, at) => ({ text: `Spaces rule ${at + 1}.`, at: `2026-12-16T${hour}:00:00Z` })));
+    return id;
+  }
+
+  /** The change that a session asks for with its first message. */
+  const change = (kind: 'contradicted' | 'retire', session: SessionId): CuratorDelta =>
+    (kind === 'retire' ? retire('held', [session]) : contradicted(itemId('held'), [cite(session, 1)]));
+  const signalCount = (rig: Rig): number => countOf(rig, `signals WHERE kind = 'contradicted'`);
+
+  it.each(['contradicted', 'retire'] as const)('takes a %s from an earlier message that was captured after a contradiction', async kind => {
+    const { rig } = olderCase();
+    const later = speakAt(rig, 4, '11');
+    rig.script(answer(() => [change('contradicted', later)]));
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    const earlier = speakAt(rig, 5, '09');
+    rig.script(answer(() => [change(kind, earlier)]));
+    rig.advance(STAMP_WINDOW);
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    expect(callLog(rig)).toEqual([]);
+    expect(signalCount(rig)).toBe(kind === 'retire' ? 1 : 2);
+    rig.advance(8 * DAY);
+    await rig.go();
+    expect(stateOf(rig, 'held')).toBe('retired');
+  });
+
+  it.each(['contradicted', 'retire'] as const)('takes a %s from an earlier message after a contradiction of the same answer', async kind => {
+    const { rig } = olderCase();
+    const later = speakAt(rig, 4, '11');
+    const earlier = speakAt(rig, 5, '09');
+    rig.script(answer(() => [change('contradicted', later), change(kind, earlier)]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    expect(callLog(rig)).toEqual([]);
+    expect(signalCount(rig)).toBe(kind === 'retire' ? 1 : 2);
+    expect(stateOf(rig, 'held')).toBe(kind === 'retire' ? 'retired' : 'active');
+  });
+
   type Damaged = readonly [title: string, items: () => ItemWrite[], notes: (ids: readonly SessionId[]) => CuratorDelta[]];
   const DAMAGED: readonly Damaged[] = [
     ['after a good note', () => [], ids => [kept(ids), applied(itemId('broken'), [cite(ids[0]!, 1)])]],

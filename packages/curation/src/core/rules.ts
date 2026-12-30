@@ -47,6 +47,8 @@ export type CuratorContext = {
   readonly sessions: ReadonlyMap<SessionId, SessionFacts>;
   /** The source links of the named note. A new note has none. */
   readonly links: readonly SourceLink[];
+  /** The sessions that the store has as a contradiction of the named note. Their messages are no support of it. */
+  readonly contradicting: readonly SessionId[];
 };
 export type CuratorChange = {
   readonly item: RuleItem;
@@ -243,13 +245,18 @@ const newest = (events: readonly EventFacts[]): number =>
 
 /**
  * True when the evidence of a change is older than what the note rests on: its newest live typed source, and for a
- * weak pack its newest live strong prompt too. A note with no such source holds nothing back.
+ * weak pack its newest live strong prompt too. A note with no such source holds nothing back. A contradiction is no
+ * support. The store does not say which message of a session contradicts, so no message of that session counts.
  */
-function isOlder(item: RuleItem, evidence: readonly BoundCitation[], { links, sessions }: CuratorContext): boolean {
+function isOlder(
+  item: RuleItem, evidence: readonly BoundCitation[], { links, sessions, contradicting }: CuratorContext,
+): boolean {
   const weak = isWeakPack(evidence);
-  const live = new Set(sessionsOf(item.sources.filter(source => !source.gone && sessions.has(source.sessionId))));
+  const against = new Set(contradicting);
+  const supporting = new Set(sessionsOf(item.sources.filter(({ sessionId, gone }) =>
+    !gone && sessions.has(sessionId) && !against.has(sessionId))));
   const held = links.flatMap(({ sessionId, facts }) =>
-    facts !== null && live.has(sessionId) && (isTyped(facts) || (weak && isStrong(facts))) ? [facts] : []);
+    facts !== null && supporting.has(sessionId) && (isTyped(facts) || (weak && isStrong(facts))) ? [facts] : []);
   if (held.length === 0) return false;
   const strong = citedUsers(evidence).filter(isStrong);
   return newest(strong.length > 0 ? strong : evidence) < newest(held);

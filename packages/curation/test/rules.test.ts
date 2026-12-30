@@ -72,7 +72,8 @@ function item(state: ItemState, overrides: Partial<RuleItem> = {}): RuleItem {
 function apply(delta: CuratorDelta, current: RuleItem | null, sent = batch([first, mainUser], [second, assistant]),
   inventory = counts, more: Partial<CuratorContext> = {}) {
   return applyCuratorDelta(delta, current, {
-    mode: 'extract', batch: sent, counts: inventory, newItemId, nowMs: day, sessions: claudeSessions, links: [], ...more,
+    mode: 'extract', batch: sent, counts: inventory, newItemId, nowMs: day, sessions: claudeSessions, links: [],
+    contradicting: [], ...more,
   });
 }
 
@@ -453,6 +454,13 @@ describe('older evidence', () => {
 
   test('takes an estimated time of the note as the oldest', () => {
     expect(apply(patch(1), note, at(50), counts, { links: [linkTo(2, said('typed', 1, null))] })).toMatchObject({ ok: true });
+  });
+
+  test('takes no time from a session that contradicts the note', () => {
+    const both = item('active', { sources: sourcesOf(2, 3) });
+    const stored = [linkTo(2, said('typed', 1, 10)), linkTo(3, said('typed', 1, 100))];
+    expect(apply(patch(1), both, at(50), counts, { links: stored })).toMatchObject(error('CURATION_EVIDENCE'));
+    expect(apply(patch(1), both, at(50), counts, { links: stored, contradicting: [session(3)] })).toMatchObject({ ok: true });
   });
 
   test('does not apply in a review, which has no new evidence', () => {
