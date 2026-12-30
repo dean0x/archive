@@ -389,11 +389,14 @@ function lostEvents(p: ProjectRef, header: SessionHeader): boolean {
   return !file.ok || file.value === undefined;
 }
 
-/**
- * The links of a session and each two of its messages in a row, from one read of its events. `whole` is false if the
- * events can not be read to the end.
- */
-function sharedBy(p: ProjectRef, session: Session, key: Buffer): { readonly keys: ReadonlySet<string>; readonly whole: boolean } {
+interface Shared {
+  readonly keys: ReadonlySet<string>;
+  /** False if the events can not be read to the end. */
+  readonly whole: boolean;
+}
+
+/** The links of a session and each two of its messages in a row, from one read of its events. */
+function sharedBy(p: ProjectRef, session: Session, key: Buffer): Shared {
   const keys = new Set(linksOf(session, key));
   const read = walkPairs(p, session, key, pair => {
     keys.add(pair);

@@ -190,7 +190,9 @@ function loadCopies(): Promise<Result<Copies>> {
  * Which of 1 to 1,000 sessions count as one source: each with the lowest session id of its group among them. The
  * module loads the redaction rules. A failed load is `INTERNAL`, never a throw.
  */
-export async function copyGroups(p: ProjectRef, sessionIds: unknown): Promise<Result<ReadonlyMap<SessionId, SessionId>>> {
+export async function copyGroups(
+  p: ProjectRef, sessionIds: unknown,
+): Promise<Result<ReadonlyMap<SessionId, SessionId>>> {
   const loaded = await loadCopies();
   return loaded.ok ? loaded.value.copyGroups(p, sessionIds) : loaded;
 }
