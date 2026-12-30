@@ -23,7 +23,7 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 
 The model decides if a message holds a rule. It leaves out a wish for one task, a guess and the status of a task. So not each correction becomes a note. To make a candidate active yourself, run `archive curation accept <item>`.
 
-The first run reads only the ten newest sessions in the archive.
+The first run reads only the ten newest sessions in the archive, by their start time.
 
 | Limit | Value |
 |---|---|
