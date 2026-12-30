@@ -400,13 +400,22 @@ describe('the conditions of a set up', () => {
 
   it('knows no place for a variable that is not proven, and none for a bad value', () => {
     present('pi', 'gemini-cli');
-    expect(setUp({ vars: { PI_CODING_AGENT_DIR: home, GEMINI_CLI_HOME: home, CODEX_HOME: 'relative', KIMI_CODE_HOME: '' } }))
+    expect(setUp({ vars: { PI_CODING_AGENT_DIR: 'relative', GEMINI_CLI_HOME: home, CODEX_HOME: 'relative', KIMI_CODE_HOME: '' } }))
       .toMatchObject({ 'pi:mcp': 'no-place', 'gemini-cli:mcp': 'no-place', 'gemini-cli:hook': 'no-place',
         'codex:mcp': 'no-place', 'kimi-code:mcp': 'no-place' });
     expect(fakes.calls()).toEqual([]);
-    expect(entryNotes(project, options({ vars: { PI_CODING_AGENT_DIR: home } }))[0]).toBe(
+    expect(entryNotes(project, options({ vars: { PI_CODING_AGENT_DIR: 'relative' } }))[0]).toBe(
       `Pi has no known settings place, so it gets no entry. To add it, add this to its mcp.json: {"mcpServers":{"archive":${mcpText('pi')}}}`,
     );
+  });
+
+  it('adds the entry of Pi in the folder that PI_CODING_AGENT_DIR names', () => {
+    const moved = join(home, 'moved');
+    mkdirSync(moved, { mode: 0o755 });
+
+    expect(setUp({ vars: { PI_CODING_AGENT_DIR: moved } })).toMatchObject({ 'pi:mcp': 'added' });
+    expect(JSON.parse(readFileSync(join(moved, 'mcp.json'), 'utf8'))).toEqual({ mcpServers: { archive: mcpValue('pi') } });
+    expect(existsSync(folderOf('pi'))).toBe(false);
   });
 
   it('names no tool that is inside the project', () => {
@@ -823,7 +832,7 @@ describe('a linked worktree of the project', () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
   const noGit = (): void => { vi.stubEnv('PATH', ''); };
-  const MOVED = { PI_CODING_AGENT_DIR: '/invented/pi' };
+  const MOVED = { PI_CODING_AGENT_DIR: 'invented/pi' };
 
   it('gives no program, also when its folder is at the front of the search path', () => {
     present('codex');
@@ -865,7 +874,7 @@ describe('a linked worktree of the project', () => {
   it('keeps the entry of a program at a removal when Git gives no answer, and names no line that it can not prove', () => {
     present('codex', 'kimi-code');
     expect(setUp({}, repo)).toMatchObject({ 'codex:mcp': 'added', 'kimi-code:mcp': 'added' });
-    // A variable that moves the settings of Pi asks for a line that names our paths.
+    // A bad value of the variable of Pi asks for a line that names our paths.
     expect(entryNotes(repo, options({ vars: MOVED }))).toEqual([expect.stringContaining('To add it')]);
     const starts = fakes.calls().length;
     noGit();

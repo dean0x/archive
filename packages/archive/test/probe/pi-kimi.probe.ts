@@ -1,14 +1,15 @@
 import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { basename, join, relative } from 'node:path';
 import { parseAgentKey } from '@internal/contract';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createScratch } from '../../../../tests/helpers/agent-scratch.js';
-import type { Running, Scratch } from '../../../../tests/helpers/agent-scratch.js';
+import type { Scratch } from '../../../../tests/helpers/agent-scratch.js';
 import { linearRunner } from '../../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall } from '../../../../tests/helpers/fake-model.js';
+import { connectKimi } from '../../../../tests/helpers/kimi-server.js';
+import { connectPi } from '../../../../tests/helpers/pi-rpc.js';
 import { storedEvents } from '../../../../tests/helpers/session-capture.js';
 import { ingestSession } from '../../src/agents/ingest.js';
 import { piSessionId, piSource } from '../../src/agents/pi.js';
@@ -34,64 +35,12 @@ const KIMI_VERSION = '2.11.0';
 const ENV_VALUE = 'invented-value-123';
 const MODEL = 'invented-model';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-const WAIT_MS = 60_000;
-
 type Raw = Readonly<Record<string, any>>;
 
 const call = (id: string, name: string, args: Raw): ModelCall => ({ id, name, args: JSON.stringify(args) });
 const linesOf = (path: string): Raw[] => readFileSync(path, 'utf8').split('\n').filter(line => line !== '').map(line => JSON.parse(line) as Raw);
 const filesBelow = (folder: string, end: string): string[] => readdirSync(folder, { recursive: true, encoding: 'utf8' })
   .filter(name => name.endsWith(end)).toSorted().map(name => join(folder, name));
-
-/** The RPC lines of one Pi process. Each wait has a time limit. */
-function connect(running: Running) {
-  const seen: Raw[] = [];
-  let rest = '';
-  let sent = 0;
-  let wake = (): void => {};
-  let problems = '';
-  running.child.stderr?.on('data', (chunk: Buffer) => {
-    problems = (problems + chunk.toString('utf8')).slice(-600);
-  });
-  running.child.stdout?.on('data', (chunk: Buffer) => {
-    const lines = (rest + chunk.toString('utf8')).split('\n');
-    rest = lines.pop() ?? '';
-    for (const line of lines) if (line.startsWith('{')) seen.push(JSON.parse(line) as Raw);
-    wake();
-  });
-  const until = (from: number, matches: (message: Raw) => boolean, what: string): Promise<Raw> =>
-    new Promise((done, fail) => {
-      const timer = setTimeout(() => fail(new Error(`no ${what}: ${JSON.stringify(seen.slice(-3)).slice(0, 900)} ${problems}`)), WAIT_MS);
-      wake = (): void => {
-        const found = seen.slice(from).find(matches);
-        if (found === undefined) return;
-        clearTimeout(timer);
-        done(found);
-      };
-      wake();
-    });
-  const send = async (command: Raw): Promise<Raw> => {
-    const id = `req-${sent += 1}`;
-    const from = seen.length;
-    running.child.stdin?.write(`${JSON.stringify({ id, ...command })}\n`);
-    const answer = await until(from, message => message.type === 'response' && message.id === id, String(command.type));
-    if (answer.success !== true) throw new Error(`${String(command.type)} failed: ${String(answer.error)}`);
-    return answer.data ?? {};
-  };
-  /** Send a command that starts a run, and wait until Pi will not continue. */
-  const run = async (command: Raw): Promise<void> => {
-    const from = seen.length;
-    await send(command);
-    await until(from, message => message.type === 'agent_settled', `end of ${String(command.message ?? command.type)}`);
-  };
-  return {
-    send, run,
-    close: async () => {
-      running.child.stdin?.end();
-      return running.exit;
-    },
-  };
-}
 
 const EXTENSION = `export default function (pi) {
   pi.registerCommand('two', {
@@ -120,81 +69,6 @@ const EXTENSION = `export default function (pi) {
 }
 `;
 
-/** A free port of this machine. */
-const freePort = (): Promise<number> => new Promise((done, fail) => {
-  const probe = createServer();
-  probe.on('error', fail);
-  probe.listen(0, '127.0.0.1', () => {
-    const { port } = probe.address() as { port: number };
-    probe.close(() => done(port));
-  });
-});
-
-const pause = () => new Promise(done => setTimeout(done, 100));
-
-/** The first line of JSON that a process writes. */
-const firstJson = (running: Running): Promise<Raw> => new Promise((done, fail) => {
-  let seen = '';
-  const timer = setTimeout(() => fail(new Error(`the server did not start: ${seen.slice(-600)}`)), WAIT_MS);
-  const take = (chunk: Buffer): void => {
-    seen += chunk.toString('utf8');
-    const line = seen.split('\n').slice(0, -1).find(one => one.startsWith('{'));
-    if (line === undefined) return;
-    clearTimeout(timer);
-    done(JSON.parse(line) as Raw);
-  };
-  running.child.stdout?.on('data', take);
-  running.child.stderr?.on('data', take);
-});
-
-/** The local server of one Kimi Code process. A permission request of a tool is answered one at a time. */
-async function connectKimi(scratch: Scratch, program: string, env: NodeJS.ProcessEnv) {
-  const port = await freePort();
-  const running = scratch.start(process.execPath, [program, 'web', '--json', '--no-open', '--port', String(port)],
-    { env, cwd: scratch.work, timeoutMs: 240_000 });
-  const ready = await firstJson(running);
-  const token = String(ready.token ?? ready.data?.token);
-  const send = async (method: string, path: string, body?: Raw): Promise<any> => {
-    const response = await fetch(`http://127.0.0.1:${port}/api/v1${path}`, {
-      method, signal: AbortSignal.timeout(WAIT_MS),
-      headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-    const answer = await response.json() as Raw;
-    if (answer.code !== 0) throw new Error(`${method} ${path}: ${JSON.stringify(answer).slice(0, 700)}`);
-    return answer.data;
-  };
-  /** Wait until the session is idle, and approve what a tool asks on the way. */
-  const settle = async (session: string): Promise<void> => {
-    let idle = 0;
-    let last: Raw = {};
-    for (let round = 0; round < 300; round += 1) {
-      await pause();
-      last = await send('GET', `/sessions/${session}`);
-      if (last.pending_interaction !== 'none') {
-        const waiting = await send('GET', `/sessions/${session}/interactions`);
-        for (const item of waiting.items as Raw[]) {
-          await send('POST', `/sessions/${session}/interactions/${item.interaction_id}`, { kind: 'approval', decision: 'approved' });
-        }
-      }
-      idle = last.activity === 'idle' && last.pending_interaction === 'none' ? idle + 1 : 0;
-      if (idle >= 5) return;
-    }
-    throw new Error(`the session did not become idle: ${JSON.stringify(last).slice(0, 900)}`);
-  };
-  return {
-    send, settle,
-    prompt: async (session: string, text: string): Promise<void> => {
-      await send('POST', `/sessions/${session}/prompts`, { content: [{ type: 'text', text }] });
-      await settle(session);
-    },
-    close: async () => {
-      running.kill();
-      return running.exit;
-    },
-  };
-}
-
 describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
   let scratch: Scratch;
   let model: FakeModel;
@@ -219,7 +93,7 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
     const env = scratch.env({ KIMI_CODE_HOME: home });
 
     const kimi = await connectKimi(scratch, program, env);
-    const session = String((await kimi.send('POST', '/sessions', { metadata: { cwd: scratch.work } })).id);
+    const session = await kimi.open(scratch.work);
     model.next(
       { calls: [call('call_read', 'Read', { path: join(scratch.work, '.env') })] },
       { text: 'Invented answer one.' },
@@ -423,7 +297,7 @@ describe.runIf(ACTIVE)(`pi ${PI_VERSION}`, () => {
     ];
     sessions = join(home, 'sessions');
 
-    const pi = connect(scratch.start(process.execPath, [program, '--mode', 'rpc', ...flags], options));
+    const pi = connectPi(scratch.start(process.execPath, [program, '--mode', 'rpc', ...flags], options));
     const entries = async (): Promise<Raw[]> => (await pi.send({ type: 'get_entries' })).entries as Raw[];
     const leaf = async (): Promise<string> => String((await entries()).at(-1)?.id);
 

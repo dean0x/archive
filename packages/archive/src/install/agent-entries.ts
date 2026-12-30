@@ -55,7 +55,7 @@ const separated = (node: string, args: readonly string[]) => ['mcp', 'add', serv
 /** The ways into each agent. An agent with no row here gets nothing. */
 const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.freeze<Partial<Record<AgentRow['key'], Way>>>({
   codex: { variable: NAMES.codexHomeEnv, folder: '.codex', file: 'config.toml', json: false, command: { program: 'codex', add: separated } },
-  pi: { unproven: 'PI_CODING_AGENT_DIR', folder: '.pi/agent', file: 'mcp.json', json: true, command: { program: 'pi', add: separated } },
+  pi: { variable: 'PI_CODING_AGENT_DIR', folder: '.pi/agent', file: 'mcp.json', json: true, command: { program: 'pi', add: separated } },
   'kimi-code': { variable: 'KIMI_CODE_HOME', folder: '.kimi-code', file: 'mcp.json', json: true },
   'qwen-code': {
     variable: 'QWEN_HOME', folder: '.qwen', file: 'settings.json', json: true, startHook: true,
