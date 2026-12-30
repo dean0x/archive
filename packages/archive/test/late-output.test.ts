@@ -167,6 +167,21 @@ describe('a call that names a file in which an agent saves output', () => {
     ['gemini-cli', { file_path: '/invented/.gemini/tmp/background-processes/background-4711.log' }],
     ['gemini-cli', cat('background-processes/background-4711.log')],
     ['gemini-cli', cat('background-processes/background-*.log')],
+    // The session files, which the program tells its model to read: they hold each output.
+    ['kimi-code', { path: `${kimi}/agents/main/wire.jsonl` }],
+    ['kimi-code', cat('wire.jsonl')],
+    ['kimi-code', { pattern: 'SHOP', path: `${kimi}/agents/agent-0` }],
+    ['kimi-code', { pattern: 'SHOP', path: kimi, glob: '*.jsonl' }],
+    ['kimi-code', cat('agents/*/*.jsonl')],
+    ['kimi-code', { command: 'grep -r SHOP /invented/.kimi-code/sessions' }],
+    ['qwen-code', { pattern: 'SHOP', path: '/invented/.qwen/projects/-invented-work/chats', glob: `${uuid}.jsonl` }],
+    ['qwen-code', { pattern: 'SHOP', path: '/data/qwen/projects/-invented-work/chats' }],
+    ['qwen-code', { file_path: `/invented/.qwen/projects/-invented-work/subagents/${uuid}/agent-a1.jsonl` }],
+    ['qwen-code', { command: 'grep -r SHOP ~/.qwen/projects' }],
+    ['gemini-cli', { file_path: `${gemini}/chats/session-2026-12-30T09-00-6f3fa78d.jsonl` }],
+    ['gemini-cli', cat('session-2026-12-30T09-00-6f3fa78d.jsonl')],
+    ['gemini-cli', { pattern: 'SHOP', dir_path: gemini }],
+    ['gemini-cli', cat('/invented/.gemini/tmp/*/chats/*')],
     // Each text of an input is judged, at any depth.
     ['pi', { steps: [{ run: ['cat', '/invented/T/pi-bash-0123456789abcdef.log'] }] }],
     ['pi', JSON.stringify(cat('/invented/T/pi-bash-0123456789abcdef.log'))],
@@ -178,6 +193,8 @@ describe('a call that names a file in which an agent saves output', () => {
     'docs/tasks/one/output.log.md', 'src/tool-outputs.ts', 'src/tool-results.ts', 'docs/tool-outputs/session-notes.md',
     'src/agents/planner/tasks/index.ts', 'src/sessions/api/v1/tasks/list.ts', 'test/pi-mcp-server.ts',
     'src/background-processes.ts', 'logs/build.log', 'docs/tool-results/summary.txt', 'out/report.output.md', 'tmp/notes.txt',
+    'src/agents/**/*.ts', 'src/sessions/wire.ts', 'docs/wire.jsonl.md', 'docs/chats/notes.md', 'src/projects/chats/index.ts',
+    'data/agents/list.jsonl',
   ];
 
   it.each(['pi', 'kimi-code', 'qwen-code', 'gemini-cli'])('keeps the result of a project file with a similar name for %s', agent => {

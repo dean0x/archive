@@ -41,9 +41,10 @@ const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
   ['gemini-cli', /^read_background_output$/u],
   ['kimi-code', /^TaskOutput$/u],
 ]);
-// The files and folders in which an agent saves the output of a tool or of a command. No argument binds such a file to
-// the call that made the output, so a call that names one is dropped. Each pattern tests one word of the input in the
-// form of `normalPath`. A glob counts too.
+// The files and folders in which an agent saves the output of a tool or of a command, also the session files that a
+// program tells its model to read, which hold each output. No argument binds such a file to the call that made the
+// output, so a call that names one is dropped. Each pattern tests one word of the input in the form of `normalPath`. A
+// glob counts too.
 const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
   ['pi', [
     // `<temporary folder>/pi-<kind>-<16 hex>.<extension>`
@@ -59,6 +60,11 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)sessions\/(?:wd_[^/]*|[^/]*[*?[{][^/]*)\/[^/]+(?:\/agents\/[^/]+)?\/(?:tasks|tool-results)(?:\/|$)/u,
     // The output of a task in an environment that is not this machine: `<temporary folder>/kimi-code/task-output`.
     /(?:^|\/)kimi-code\/task-output(?:\/|$)/u,
+    // The record of an agent, `<session>/agents/<agent>/wire.jsonl`, and the folders that hold it.
+    /(?:^|\/)wire\.jsonl(?!\.?[\w-])/u,
+    /(?:^|\/)agents\/[^/]+\/[^/]*[*?[{][^/]*\.jsonl(?!\.?[\w-])/u,
+    /(?:^|\/)sessions\/wd_[^/]*(?:\/[^/]+(?:\/agents(?:\/[^/]+)?)?)?$/u,
+    /(?:^|\/)\.kimi-code\/sessions(?:\/[^/]*[*?[{][^/]*)*$/u,
   ]],
   ['qwen-code', [
     // `shell-<id>.output` of a background command, `<tool>_<12 hex>.output` of a long output.
@@ -66,6 +72,10 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)shell-bg_[^/]*[*?[{]/u,
     // The temporary folder of a project, which is named by a hash: the folder itself, its folders of output and a glob.
     /(?:^|\/)tmp\/[0-9a-f]{64}(?:$|\/(?:(?:tool-results|background-shells)(?:\/|$)|[^/]*[*?[{]))/u,
+    // The records of a session, `projects/<project>/chats/<id>.jsonl` and `.../subagents/`, and the folders above them.
+    /(?:^|\/)\.qwen\/projects(?:\/[^/]+(?:\/(?:chats|subagents|[^/]*[*?[{][^/]*)(?:\/.*)?)?)?$/u,
+    /(?:^|\/)projects\/(?:-|[a-z]--)[^/]*\/(?:chats|subagents)(?:\/|$)/u,
+    /(?:^|\/)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl(?!\.?[\w-])/u,
   ]],
   ['gemini-cli', [
     // `.gemini/tmp/<project>/tool-outputs/session-<id>/<tool>_<call id>.txt`
@@ -74,6 +84,9 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     // `.gemini/tmp/background-processes/background-<process id>.log`
     /(?:^|\/)\.gemini\/tmp\/background-processes(?:\/|$)/u,
     /(?:^|\/)background-processes\/background-(?:\d+|[^/]*[*?[{][^/]*)\.log(?!\.?[\w-])/u,
+    // The records of a session, `.gemini/tmp/<project>/chats/session-<time>-<id>.jsonl`, and the folders above them.
+    /(?:^|\/)\.gemini\/tmp(?:\/[^/]+(?:\/(?:chats|[^/]*[*?[{][^/]*)(?:\/.*)?)?)?$/u,
+    /(?:^|\/)session-\d{4}-\d{2}-\d{2}t\d{2}-\d{2}-[0-9a-z-]*\.jsonl?(?!\.?[\w-])/u,
   ]],
 ]);
 const SESSION_ID = /^\d{1,19}$/u;
