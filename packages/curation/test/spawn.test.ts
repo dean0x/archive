@@ -1657,7 +1657,9 @@ describe('the refund of a signed-out answer', () => {
     ['no token count', signedOutWith(undefined), 1],
     ['two counts that are no numbers', signedOutWith({ input_tokens: -1, output_tokens: 'x' }), 1],
     ['both counts', signedOutWith({ input_tokens: 3, output_tokens: 2 }), 0],
+    ['two counts of zero', signedOutWith({ input_tokens: 0, output_tokens: 0 }), 1],
     ['one count', signedOutWith({ output_tokens: 2 }), 0],
+    ['one count of zero', signedOutWith({ output_tokens: 0 }), 0],
     ['another failure with no count', line({ type: 'result', is_error: true, result: 'synthetic failure' }), 0],
   ])('asks for one refund only for %s, after the line of the call log', async (_title, stdout, times) => {
     const r = rig({ mode: 'valid' });

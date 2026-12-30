@@ -3545,10 +3545,31 @@ describe('a signed-out answer is free', () => {
     expect(countOf(rig, 'parked_batches')).toBe(0);
   });
 
+  /** What Claude Code 2 printed when it was signed out: a count of zero for the input and for the output. */
+  const NOTHING_USED = { mode: 'sign-out-envelope', usage: { input_tokens: 0, output_tokens: 0 } };
+
+  it('uses no call in ten runs that give both counts as zero', async () => {
+    const rig = seeded();
+    // Early on a day, so that the ten runs are all of that day.
+    rig.time.now = Math.ceil(T0 / DAY) * DAY + HOUR;
+    const model = installFakeModel(rig, NOTHING_USED);
+
+    for (let run = 1; run <= 10; run += 1) {
+      expect(await rig.go({ curator: model.curator })).toMatchObject({ status: 'failed', reason: 'CURATION_SIGNED_OUT' });
+      // The back-off of a signed-out program is over, so that the next run can make its call.
+      storeWrites(rig, { budget: { failureCount: 0, failureKey: null, backoffUntilMs: 0 } });
+      rig.advance(STAMP_WINDOW);
+    }
+
+    expect(slotStates(rig)).toEqual(Array.from({ length: 10 }, () => 'freed'));
+    expect(usageOf(rig).usage).toMatchObject({ calls: 0, tokens: 0 });
+  });
+
   it.each([
     ['both token counts', { input_tokens: 40, output_tokens: 2 }, 42],
-    ['a count of zero', { input_tokens: 0, output_tokens: 0 }, 0],
+    ['an input count of zero and an output count', { input_tokens: 0, output_tokens: 2 }, 2],
     ['one token count', { output_tokens: 2 }, FULL],
+    ['one token count of zero', { output_tokens: 0 }, FULL],
   ])('keeps the used slot and counts the call with %s', async (_title, usage, tokens) => {
     const rig = seeded();
 

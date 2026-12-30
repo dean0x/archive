@@ -21,11 +21,12 @@ export function estimateCallTokens(packChars: number, form: AnswerForm): number 
 export const FULL_PACK_TOKEN_ESTIMATE = estimateCallTokens(MAX_INPUT_CHARS, 'structured');
 
 /**
- * True for a call that costs no call and no tokens of the day: the program was signed out and gave no token count at
- * all. With one count of the two the cost is unknown, so the call costs a full pack.
+ * True for a call that costs no call and no tokens of the day: the program was signed out, and it gave no token count
+ * at all or a count of zero for both. With one count of the two the cost is unknown, so the call costs a full pack.
  */
 export function costsNothing(code: string, { inputTokens, outputTokens }: TokenUsage): boolean {
-  return code === 'CURATION_SIGNED_OUT' && inputTokens === null && outputTokens === null;
+  if (code !== 'CURATION_SIGNED_OUT') return false;
+  return (inputTokens === null && outputTokens === null) || (inputTokens === 0 && outputTokens === 0);
 }
 
 /**
