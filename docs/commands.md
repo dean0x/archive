@@ -29,6 +29,8 @@ Run `archive --help` to see the commands. Run `archive <command> --help` to see 
 | `archive recall show <citation>` | Shows one event of a session. See [Recall](recall.md) |
 | `archive notes [words...]` | Searches active lessons and old devflow notes. See [Read the notes](curation.md#read-the-notes) |
 | `archive curation <sub>` | Runs a curation command. See [Manage the notes](curation.md#manage-the-notes) |
+| `archive add` | Stores one session of another agent from stdin. `archive add --help` names the fields and the limits |
+| `archive add --held <session id>` | Lets one held session in |
 | `archive forget <session id>...` | Forgets 1 to 1,000 sessions. See [Maintenance](#maintenance) |
 | `archive forget --match <regex>` | Lists the stored sessions and items that match. See [Maintenance](#maintenance) |
 | `archive redact --rerun` | Applies the current redaction rules again. See [Maintenance](#maintenance) |
@@ -55,6 +57,7 @@ Run these commands in the project folder, or in a subfolder of it. The project m
   - If you delete a subagent and its parent stays, the command prints `the parent session can still hold text of the subagent, for example its result: <session id>. To forget it: archive forget <session id>` and exits 1.
   - A session of another agent with no readable `.agent.json` file has no known parent. If you forget a session of another agent and such sessions stay, the command prints their count and at most 10 ids, and exits 1. It is not known if they are subagents of the deleted sessions.
   - A subagent session that the archive reads after you forgot its parent is not stored.
+  - If the stored sessions of other agents change before the delete, the command makes its list of sessions again, at most 3 times. It prints the names of the last list. After the third list it prints `CONCURRENT_CHANGE` and the archive deletes nothing. Run the command again.
 - `archive forget --match <regex>` lists the sessions and the module items whose stored text still matches. It prints session ids and item ids, never the matched text. A long prompt of another agent can be stored in pieces. The command tests each piece, and also the joined pieces, so a match over a border is found. `^` and `$` then hold at the ends of each piece too. The regex has at most 1,024 characters and runs in a thread with a time limit of 30 seconds for each scan. If a scan does not finish, the command prints `not clean` on stderr and exits 1. It prints `clean` only if nothing matches and every scan finished.
 - Both `forget` commands tell you that the source transcript of Claude Code keeps the text until Claude Code deletes it. Snapshots and backups are out of scope.
 - `archive redact --rerun` applies the current redaction rules again to every stored string. It uses source transcripts when available. In managed mode it reads a transcript only with current consent. If consent ends, it uses only stored text for the rest of the run. Stored text can miss a secret cut at the text limit. In managed mode the command reports which text it can use. If a session has a tool call to drop and its `.src.json` file cannot be read, the command keeps the events of that session, names it and finishes the other sessions. It then exits 1. Repair the file and run the command again. A second run with no such session changes nothing.

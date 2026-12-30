@@ -22,6 +22,11 @@ function readHeader(p: ProjectRef, id: SessionId, year: number, month: number): 
     ? header : err('UNTRUSTED_FILE');
 }
 
+/** The header of a session whose start time the caller holds, read from its one file. No folder is listed. */
+export function readStartedHeader(p: ProjectRef, id: SessionId, startedAt: string): Result<SessionHeader> {
+  return readHeader(p, id, Number(startedAt.slice(0, 4)), Number(startedAt.slice(5, 7)));
+}
+
 type Children = (dir: string) => Result<readonly string[]>;
 
 function visitMonths(children: Children, visit: (year: number, month: number, file: string) => Result<void>): Result<void> {

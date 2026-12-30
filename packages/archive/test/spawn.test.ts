@@ -9,7 +9,11 @@ import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.
 import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
 import { acquireWorkerPid, releaseWorkerPid, touchWorkerPid, workerPidState } from '../src/capture/pid.js';
-import { spawnWorker, workerEnv } from '../src/capture/spawn.js';
+import { parseStartReason, spawnWorker, startRights, workerEnv } from '../src/capture/spawn.js';
+import { AGENT_TABLE } from '../src/agents/table.js';
+
+/** A table where Codex is active too, as a later version will have it. */
+const WITH_CODEX = AGENT_TABLE.map(row => ({ ...row, active: row.active || row.key === 'codex' }));
 
 let p: ProjectRef;
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot())); });
@@ -34,7 +38,7 @@ function recorder(): { readonly calls: Call[]; readonly spawn: (c: string, a: re
 describe('spawnWorker', () => {
   it('starts the bin with the internal command only, detached, with ignored stdio, outside the project, then unrefs', () => {
     const { calls, spawn } = recorder();
-    unwrap(spawnWorker(p, { entry: ENTRY, env: {}, execPath: '/usr/bin/node', spawn }));
+    unwrap(spawnWorker(p, { entry: ENTRY, env: {}, reason: 'hook', execPath: '/usr/bin/node', spawn }));
     expect(calls).toHaveLength(1);
     const [call] = calls;
     expect(call?.command).toBe('/usr/bin/node');
@@ -45,21 +49,46 @@ describe('spawnWorker', () => {
     expect(call?.unrefs).toBe(1);
   });
 
-  it('gives the worker exactly the allow list, the resolved root and the recursion guard', () => {
+  it('gives the worker exactly the allow list, the resolved root, the recursion guard and the start reason', () => {
     const env = {
       PATH: '/usr/bin', HOME: '/home/u', TMPDIR: '/tmp/x', LANG: 'C', [NAMES.claudeProjectDirEnv]: p.root,
       [NAMES.claudeConfigDirEnv]: '/home/u/.claude-alt', ANTHROPIC_API_KEY: 'secret', GIT_DIR: '/x', NODE_OPTIONS: '--inspect',
-      [NAMES.projectRootEnv]: '/elsewhere', [NAMES.internalEnv]: '0',
+      [NAMES.projectRootEnv]: '/elsewhere', [NAMES.internalEnv]: '0', [NAMES.startReasonEnv]: 'command',
+      CODEX_HOME: '/home/u/.codex-alt',
     };
-    expect(workerEnv(env, p.root)).toEqual({
+    expect(workerEnv(env, p.root, 'hook')).toEqual({
       PATH: '/usr/bin', HOME: '/home/u', TMPDIR: '/tmp/x', LANG: 'C', [NAMES.claudeProjectDirEnv]: p.root,
       [NAMES.claudeConfigDirEnv]: '/home/u/.claude-alt', [NAMES.internalEnv]: '1', [NAMES.projectRootEnv]: p.root,
+      [NAMES.startReasonEnv]: 'hook',
     });
+  });
+
+  it.each(['hook', 'command', 'server', 'tool'] as const)('tells the worker that a %s started it, not the caller', reason => {
+    const { calls, spawn } = recorder();
+    const inherited = reason === 'hook' ? 'tool' : 'hook';
+    unwrap(spawnWorker(p, { entry: ENTRY, env: { [NAMES.startReasonEnv]: inherited }, reason, spawn }));
+    expect(calls[0]?.options.env?.[NAMES.startReasonEnv]).toBe(reason);
+  });
+
+  it('copies the variable of an active agent by its name', () => {
+    expect(workerEnv({ CODEX_HOME: '/data/codex' }, p.root, 'hook', WITH_CODEX).CODEX_HOME).toBe('/data/codex');
+    expect(workerEnv({}, p.root, 'hook', WITH_CODEX)).not.toHaveProperty('CODEX_HOME');
+  });
+
+  it.each(['', 'relative/codex', '/data/../codex', '/data/co\ndex', '/data/co\0dex'])(
+    'passes a bad home value %j on as an empty text, so that the worker does not read the default place', value => {
+      expect(workerEnv({ CODEX_HOME: value }, p.root, 'hook', WITH_CODEX).CODEX_HOME).toBe('');
+    },
+  );
+
+  it.each(['relative/claude', '/data/../claude'])('copies the Claude Code folder variable %j as before', value => {
+    expect(workerEnv({ [NAMES.claudeConfigDirEnv]: value }, p.root, 'hook')[NAMES.claudeConfigDirEnv]).toBe(value);
+    expect(workerEnv({ [NAMES.claudeConfigDirEnv]: '' }, p.root, 'hook')).not.toHaveProperty(NAMES.claudeConfigDirEnv);
   });
 
   it.each(['/managed/consent.json', '', 'relative/consent.json'])('keeps a managed environment across capture starts: %j', value => {
     const { calls, spawn } = recorder();
-    const options = { entry: '/managed/archive.mjs', env: { [NAMES.consentFileEnv]: value }, spawn };
+    const options = { entry: '/managed/archive.mjs', env: { [NAMES.consentFileEnv]: value }, reason: 'hook' as const, spawn };
     unwrap(spawnWorker(p, options));
     unwrap(spawnWorker(p, options));
     expect(calls.map(call => [call.args, call.options.env?.[NAMES.consentFileEnv]])).toEqual(
@@ -68,8 +97,8 @@ describe('spawnWorker', () => {
   });
 
   it('leaves a variable out that the parent does not have', () => {
-    expect(Object.keys(workerEnv({ PATH: '/usr/bin' }, p.root)).sort()).toEqual(
-      ['PATH', NAMES.internalEnv, NAMES.projectRootEnv].sort(),
+    expect(Object.keys(workerEnv({ PATH: '/usr/bin' }, p.root, 'hook')).sort()).toEqual(
+      ['PATH', NAMES.internalEnv, NAMES.projectRootEnv, NAMES.startReasonEnv].sort(),
     );
   });
 
@@ -77,34 +106,55 @@ describe('spawnWorker', () => {
     const { calls, spawn } = recorder();
     const inside = join(p.root, 'tmp');
     mkdirSync(inside);
-    unwrap(spawnWorker(p, { entry: ENTRY, env: {}, spawn, outside: [inside, p.root, homedir()] }));
+    unwrap(spawnWorker(p, { entry: ENTRY, env: {}, reason: 'hook', spawn, outside: [inside, p.root, homedir()] }));
     expect(calls[0]?.options.cwd).toBe(homedir());
   });
 
   it('starts nothing when no folder lies outside the project', () => {
     const { calls, spawn } = recorder();
-    const result = spawnWorker(p, { entry: ENTRY, env: {}, spawn, outside: [p.root] });
+    const result = spawnWorker(p, { entry: ENTRY, env: {}, reason: 'hook', spawn, outside: [p.root] });
     expect(result.ok ? 'ok' : result.error.code).toBe('IO_ERROR');
     expect(calls).toEqual([]);
   });
 
   it.each(['relative/bin.js', '/opt/../opt/bin.js', '/opt/bin\n.js'])('refuses the entry %j and starts nothing', entry => {
     const { calls, spawn } = recorder();
-    const result = spawnWorker(p, { entry, env: {}, spawn });
+    const result = spawnWorker(p, { entry, env: {}, reason: 'hook', spawn });
     expect(result.ok ? 'ok' : result.error.code).toBe('BAD_INPUT');
     expect(calls).toEqual([]);
   });
 
   it('returns a code when the start throws and never throws', () => {
-    const result = spawnWorker(p, { entry: ENTRY, env: {}, spawn: () => { throw new Error('EACCES /secret/path'); } });
+    const result = spawnWorker(p, {
+      entry: ENTRY, env: {}, reason: 'hook', spawn: () => { throw new Error('EACCES /secret/path'); },
+    });
     expect(result).toEqual(err('IO_ERROR'));
   });
 
   it('does not stop the parent on a late start error', () => {
     let handler: (() => void) | undefined;
     const spawn = () => ({ on: (_name: string, fn: () => void) => { handler = fn; }, unref: () => undefined }) as unknown as ChildProcess;
-    expect(spawnWorker(p, { entry: ENTRY, env: {}, spawn })).toEqual(ok(undefined));
+    expect(spawnWorker(p, { entry: ENTRY, env: {}, reason: 'hook', spawn })).toEqual(ok(undefined));
     expect(() => handler?.()).not.toThrow();
+  });
+});
+
+describe('the start reason', () => {
+  it.each(['hook', 'command', 'server', 'tool'])('reads the word %s', word => {
+    expect(parseStartReason(word)).toBe(word);
+  });
+
+  it.each([undefined, '', 'Hook', 'hook ', 'init', 'constructor', 'toString'])('counts %j as a tool start', word => {
+    expect(parseStartReason(word)).toBe('tool');
+  });
+
+  it.each([
+    ['hook', true, true, true],
+    ['command', true, true, true],
+    ['server', true, true, false],
+    ['tool', true, false, false],
+  ] as const)('gives a %s start its rights', (reason, readsSessions, changesSettings, writesDecision) => {
+    expect(startRights(reason)).toEqual({ readsSessions, changesSettings, writesDecision });
   });
 });
 

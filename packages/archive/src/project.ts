@@ -5,7 +5,7 @@ import { NAMES, err, ok, parseHookPayload } from '@internal/contract';
 import type { HookPayload, ProjectFile, ProjectRef, Result } from '@internal/contract';
 import { findDirectGit } from './direct-git.js';
 import { inspectPrivate, statPath } from './fsx.js';
-import { HOOK_GIT_TIMEOUT_MS, gitCommonDir, gitIgnored, gitTracked } from './git.js';
+import { gitCommonDir, gitIgnored, gitTracked, hookGitCall } from './git.js';
 import type { GitCall } from './git.js';
 import { PROJECT_PATH, archivePath, checkCommonDir, guardPath, readAnchorId, readProjectRecord, storePath } from './guards.js';
 import type { ProjectLocation } from './guards.js';
@@ -21,6 +21,13 @@ const standaloneWorkers = new WeakSet<ProjectRef>();
 
 /** The mode from the identity check that gave the hook its project reference. */
 export const isManagedProject = (p: ProjectRef): boolean => managedProjects.has(p);
+
+/** The mode of the reference, or of the record on disk: `init` can change it after the reference was made. */
+export function isManagedOnDisk(p: ProjectRef): Result<boolean> {
+  if (isManagedProject(p)) return ok(true);
+  const record = readProjectRecord(p);
+  return record.ok ? ok(record.value.managed === true) : record;
+}
 
 /** Restrict later identity checks of this reference to a stand-alone store. */
 export function standaloneWorkerProject(p: ProjectRef): Result<ProjectRef> {
@@ -164,14 +171,17 @@ export function checkActiveProjectFast(location: ProjectLocation): Result<Projec
   return id.ok ? active(location, id.value) : id;
 }
 
-export function resolveHookProject(dir: string | undefined, payload?: HookPayload, configDir?: string): Result<ProjectRef> {
+/** `event` is the event of the hook. At the start of a session Git gets more time. */
+export function resolveHookProject(
+  dir: string | undefined, payload?: HookPayload, configDir?: string, event?: string,
+): Result<ProjectRef> {
   if (configDir !== undefined && typeof configDir !== 'string') return err('BAD_INPUT');
   const parsed = payload === undefined ? ok(undefined) : parseHookPayload(payload);
   if (!parsed.ok) return parsed;
   const cwd = dir === undefined ? parsed.value && firstSourceCwd(parsed.value, configDir) : ok(dir);
   if (cwd === undefined) return err('NOT_A_PROJECT');
   if (!cwd.ok) return cwd;
-  const location = resolve(cwd.value, false, () => ({ directGit: findDirectGit(), timeoutMs: HOOK_GIT_TIMEOUT_MS }));
+  const location = resolve(cwd.value, false, () => hookGitCall(event, findDirectGit()));
   return location.ok ? checkActiveProjectFast(location.value) : location;
 }
 

@@ -16,6 +16,7 @@ import { commitPlan } from '../packages/curation/src/shell/store.js';
 import { writeGuarded } from '../packages/curation/src/shell/guarded-file.js';
 import { archive } from '../packages/curation/src/shell/ports.js';
 import { PROJECT_ID, emptyRoot, unwrap } from './helpers/archive-project.js';
+import { transcriptPath } from './helpers/claude-payload.js';
 import { envWithoutClaude, useFakeClaude } from './helpers/fake-claude.js';
 import { spawnWithStdin } from './helpers/spawn.js';
 import { snapshot } from './helpers/tree-snapshot.js';
@@ -55,7 +56,9 @@ function run(cwd: string, args: readonly string[], options: RunOptions = {}) {
 
 /** A hook start of Claude Code: the event on stdin, the project folder in the environment, and no SQLite in the process. */
 function hook(root: string, event: string, extra: Record<string, unknown> = {}, env: NodeJS.ProcessEnv = {}) {
-  const input = JSON.stringify({ hook_event_name: event, session_id: PROJECT_ID, agent_id: null, ...extra });
+  const input = JSON.stringify({
+    hook_event_name: event, session_id: PROJECT_ID, agent_id: null, transcript_path: transcriptPath(), ...extra,
+  });
   return run(root, ['hook', event], {
     input, flags: ['--no-experimental-sqlite'], env: { ...process.env, [NAMES.claudeProjectDirEnv]: root, ...env },
   });

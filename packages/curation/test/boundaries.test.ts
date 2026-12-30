@@ -561,7 +561,7 @@ describe('the package boundary: the activation sits in the cli, and the package 
   it('exports the light entry, the lifecycle slots and the command doors', () => {
     expect(Object.keys(curation).sort()).toEqual([
       'createHandlers', 'doctor', 'forget', 'install', 'loadCuration', 'parseCuratorModel', 'purge', 'runCurationCommand',
-      'runCurationWorker', 'runNotesCommand', 'setCuratorModel', 'uninstall',
+      'runCurationWorker', 'runNotesCommand', 'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall',
     ]);
   });
 

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { HELD_DIGESTS_MAX, err, ok, parseSessionId } from '@internal/contract';
 import type { HeldLine, ProjectRef, Result, SessionId } from '@internal/contract';
 import { firstDigests, selectForget } from './agents/copies.js';
@@ -21,7 +22,18 @@ export const MAX_FORGET_SESSIONS = 1_000;
 /** The points of a forget where a test observes the disk or stops the run, besides the index generation steps. */
 export type ForgetStep = GenerationStep | 'tombstone' | 'delete';
 
+/** A plan and the names that gave it. */
+export interface ForgetPlanned {
+  readonly names: readonly string[];
+  readonly plan: ForgetSelection;
+}
+
 export interface ForgetOptions {
+  /**
+   * The plan that gave the sessions of this call. The store must still give this plan at the first tombstone. A plan
+   * that changed gives `CONCURRENT_CHANGE`, with nothing deleted.
+   */
+  readonly planned?: ForgetPlanned;
   /** The wall clock, in milliseconds since the epoch, for the `deleted_at` of a tombstone. */
   readonly now?: () => number;
   /** The clock of the hold deadline. */
@@ -84,6 +96,16 @@ function parseNames(input: unknown): Result<readonly string[]> {
 export function planForget(p: ProjectRef, input: unknown): Result<ForgetSelection> {
   const names = parseNames(input);
   return names.ok ? selectForget(p, names.value, MAX_FORGET_SESSIONS) : names;
+}
+
+/**
+ * The plan of now must be the plan that the caller made, and `ids` must be its sessions. It runs after the sample and
+ * outside the main lock. The lock then finds a record that moved since the sample, and the run comes here again.
+ */
+function checkPlan(p: ProjectRef, ids: readonly SessionId[], { names, plan }: ForgetPlanned): Result<void> {
+  const now = planForget(p, names);
+  if (!now.ok) return now;
+  return isDeepStrictEqual(now.value, { ...plan, sessions: ids }) ? ok(undefined) : err('CONCURRENT_CHANGE');
 }
 
 function deletedAt(now: () => number): Result<string> {
@@ -182,6 +204,8 @@ export function forgetSessions(p: ProjectRef, input: unknown, options: ForgetOpt
 
   const published = runMaintenance(p, hold => prepareAndPublish(p, {
     prepare: sample => {
+      const current = options.planned === undefined ? ok(undefined) : checkPlan(p, ids, options.planned);
+      if (!current.ok) return current;
       const staged = buildStagingIndex(p, hold, { generation: sample.index_gen + 1, exclude: new Set<string>(ids) });
       if (!staged.ok) return staged;
       const found = firstDigests(p, ids, HELD_DIGESTS_MAX);

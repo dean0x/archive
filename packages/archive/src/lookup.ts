@@ -1,11 +1,16 @@
 // The doors of the package: each heavy module loads by a dynamic import at its first call, so a hook process never
 // loads it. The doors are the recall engine (searchRecall, showRecall), the MCP server (runMcpServer), the maintenance
-// run (planForget, forgetSessions, reindexArchive, rerunRedaction, matchSessions), the feedback writer
-// (appendFeedback) and the secret scan (loadSecretScan).
+// run (planForget, forgetSessions, reindexArchive, rerunRedaction, matchSessions, addSession, letInSession), the
+// feedback writer (appendFeedback) and the secret scan (loadSecretScan).
 import { err, ok } from '@internal/contract';
 import type { FeedbackInput, ProjectRef, Result } from '@internal/contract';
-import type { McpStreams } from './mcp/server.js';
-import type { ForgetReport, ForgetSelection, MatchReport, RerunReport, ReindexReport } from './maintenance.js';
+import type { AgentServerOptions } from './mcp/agent.js';
+import type { McpStreams, RecallTools } from './mcp/server.js';
+import type {
+  AddOptions, AddReport, ForgetPlanned, ForgetReport, ForgetSelection, LetInOptions, LetInReport, MatchReport, RerunReport,
+  ReindexReport,
+} from './maintenance.js';
+import type { ReaderWaitChoice } from './recall/reader-wait.js';
 
 type Engine = typeof import('./recall/engine.js');
 type Maintenance = typeof import('./maintenance.js');
@@ -51,9 +56,13 @@ function loadMaintenance(): Promise<Result<Maintenance>> {
   return maintenance;
 }
 
-export async function searchRecall(p: ProjectRef, input: unknown): Promise<Result<string>> {
+/**
+ * A search can wait a short time for a reader of the sessions of other agents. `choice` gives the table of agents and
+ * the clock of that wait, for a caller that has its own.
+ */
+export async function searchRecall(p: ProjectRef, input: unknown, choice?: ReaderWaitChoice): Promise<Result<string>> {
   const loaded = await loadEngine();
-  return loaded.ok ? loaded.value.search(p, input) : loaded;
+  return loaded.ok ? loaded.value.searchAfterWait(p, input, choice) : loaded;
 }
 
 export async function showRecall(p: ProjectRef, input: unknown): Promise<Result<string>> {
@@ -83,16 +92,53 @@ export async function runMcpServer(p: ProjectRef, streams: McpStreams): Promise<
     : loaded;
 }
 
+/**
+ * Serve the recall tools to another agent from the folder of the process. A project that may not be served gives a
+ * quiet server, which loads no engine. A key that the table does not know is `BAD_INPUT`.
+ */
+export async function runAgentMcpServer(
+  agent: string, streams: McpStreams, options: AgentServerOptions,
+): Promise<Result<void>> {
+  const server = await loadServer();
+  if (!server.ok) return server;
+  const loaded = await quietImport(server.value.loadAgent);
+  if (!loaded.ok) return loaded;
+  // The search of this server waits by the table that the server has.
+  const tools = (p: ProjectRef): RecallTools => ({
+    search: input => searchRecall(p, input, options.table === undefined ? {} : { table: options.table }),
+    show: input => showRecall(p, input),
+  });
+  return server.value.startAgentMcpServer(
+    dispatcher => loaded.value.openAgentSession(agent, options, tools, dispatcher), streams);
+}
+
 /** The sessions that a forget of these session ids or native ids deletes, and the copies that it only names. */
 export async function planForget(p: ProjectRef, names: unknown): Promise<Result<ForgetSelection>> {
   const loaded = await loadMaintenance();
   return loaded.ok ? loaded.value.planForget(p, names) : loaded;
 }
 
-/** Forget sessions (contract 7.5): tombstones first, then the files, then a new index generation. */
-export async function forgetSessions(p: ProjectRef, sessionIds: unknown): Promise<Result<ForgetReport>> {
+/**
+ * Forget sessions (contract 7.5): tombstones first, then the files, then a new index generation. With `planned`, a store
+ * that no longer gives that plan is `CONCURRENT_CHANGE`, with nothing deleted.
+ */
+export async function forgetSessions(
+  p: ProjectRef, sessionIds: unknown, planned?: ForgetPlanned,
+): Promise<Result<ForgetReport>> {
   const loaded = await loadMaintenance();
-  return loaded.ok ? loaded.value.forget(p, sessionIds) : loaded;
+  return loaded.ok ? loaded.value.forget(p, sessionIds, planned) : loaded;
+}
+
+/** Store one send of one session in the public form. `p` is the project of the process folder. */
+export async function addSession(p: ProjectRef, bytes: Uint8Array, options: AddOptions): Promise<Result<AddReport>> {
+  const loaded = await loadMaintenance();
+  return loaded.ok ? loaded.value.addSession(p, bytes, options) : loaded;
+}
+
+/** Let one held session in and start the worker. It takes one full session id. */
+export async function letInSession(p: ProjectRef, sessionId: string, options: LetInOptions): Promise<Result<LetInReport>> {
+  const loaded = await loadMaintenance();
+  return loaded.ok ? loaded.value.letInSession(p, sessionId, options) : loaded;
 }
 
 /** Build a new index generation from the record (contract 5.4). The cursor and every record stay. */

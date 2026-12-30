@@ -8,6 +8,7 @@ import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, initializedRoot, PROJECT_ID, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { runBuiltHook, waitFor } from '../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
+import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
 import { turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { runGit } from '../../../tests/helpers/git.js';
@@ -311,7 +312,9 @@ it('reports the session error when a managed start cannot write its mark', () =>
   const marks = commonStore(root, NAMES.archiveDir, NAMES.marksDir);
   mkdirSync(marks, { recursive: true });
   chmodSync(marks, 0o755);
-  const input = JSON.stringify({ hook_event_name: 'SessionStart', session_id: SESSION, source: 'startup' });
+  const input = JSON.stringify({
+    hook_event_name: 'SessionStart', session_id: SESSION, source: 'startup', transcript_path: transcriptPath(SESSION),
+  });
   expect(run(['hook', 'SessionStart'], input)).toMatchObject({ kind: 'clean' });
   const doctor = run(['doctor']);
   expect(doctor).toMatchObject({ kind: 'clean' });

@@ -1,10 +1,14 @@
-import { chmodSync, existsSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject } from '@internal/archive';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
+import { listProject, readMachineFile, setEntry } from '../../archive/src/install/machine-file.js';
+import { checkActiveProject as checkedHere } from '../../archive/src/project.js';
+import { newHome } from '../../../tests/helpers/agent-server.js';
 import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { runInit } from '../src/commands/init.js';
@@ -171,6 +175,104 @@ it.each([
   expect(run).toMatchObject({ exitCode: 0, stdout: ['uninstalled and purged', RECALL_NOTE] });
   expect(calls).toHaveLength(1);
   expect(existsSync(storeDir)).toBe(false);
+});
+
+const MISSES = '{"v":1,"count":3,"last":"2026-12-30T10:00:00.000Z"}\n';
+const missesFile = (storeDir: string) => join(storeDir, NAMES.archiveDir, NAMES.hookMisses);
+
+it.each([false, true])('removes the count of the hook events with no session path (purge: %s)', async purge => {
+  const { context, storeDir } = await initialized(true);
+  writeFileSync(missesFile(storeDir), MISSES, { mode: 0o600 });
+
+  expect(await runUninstall(context, { purge })).toMatchObject({ exitCode: 0, stderr: [] });
+  expect(existsSync(missesFile(storeDir))).toBe(false);
+  // A plain uninstall keeps the rest of the store.
+  expect(existsSync(join(storeDir, NAMES.project))).toBe(!purge);
+});
+
+/** Each way makes a count file that fails its checks. */
+const FAILING_COUNTS: Readonly<Record<string, (path: string, root: string) => void>> = {
+  'does not parse': path => writeFileSync(path, 'not JSON', { mode: 0o600 }),
+  'has another mode': path => { writeFileSync(path, MISSES); chmodSync(path, 0o644); },
+  'is a link': (path, root) => {
+    const target = join(root, 'elsewhere.json');
+    writeFileSync(target, MISSES, { mode: 0o600 });
+    symlinkSync(target, path);
+  },
+};
+
+it.each(Object.keys(FAILING_COUNTS))('leaves a count file that %s, and uninstalls', async form => {
+  const { root, context, storeDir } = await initialized(true);
+  FAILING_COUNTS[form]?.(missesFile(storeDir), root);
+
+  expect(await runUninstall(context, { purge: false })).toEqual({ exitCode: 0, stdout: ['uninstalled', RECALL_NOTE], stderr: [] });
+  expect(lstatSync(missesFile(storeDir), { throwIfNoEntry: false })).toBeDefined();
+});
+
+it('refuses a purge with a count file behind a link, as with each link in the store', async () => {
+  const { root, context, storeDir } = await initialized(true);
+  FAILING_COUNTS['is a link']?.(missesFile(storeDir), root);
+
+  expect(await runUninstall(context, { purge: true })).toMatchObject({
+    exitCode: 1, stderr: [expect.stringMatching(/^UNTRUSTED_FILE:/u)],
+  });
+  expect(existsSync(join(storeDir, NAMES.project))).toBe(true);
+});
+
+/** A participant whose purge step stands for a worker that lists the project again while the data goes. */
+async function purgeWithWorker(git: boolean, after: (home: string) => void = () => undefined) {
+  const home = newHome();
+  roots.push(home);
+  // The list takes only a project that its own module checked.
+  const list = (root: string) => listProject(unwrap(checkedHere(root)), home);
+  const listAgain = ({ root }: ProjectRef): Result<void> => {
+    // A listing that fails is the worker's own, and it does not stop the purge.
+    list(root);
+    after(home);
+    return ok(undefined);
+  };
+  const worker: Registration = { ...participant(NAMES.curationDir, [], () => ok(undefined)), purge: { purge: listAgain } };
+  const { context, storeDir, root } = await initialized(git, [worker]);
+  unwrap(list(root));
+  const run = () => runUninstall({ ...context, env: { HOME: home, PATH: '' } }, { purge: true });
+  return { home, storeDir, run };
+}
+
+it('takes the project off the list again before the data goes, after a worker listed it during the purge', async () => {
+  const { home, storeDir, run } = await purgeWithWorker(true);
+  expect(await run()).toEqual({ exitCode: 0, stdout: ['uninstalled and purged', RECALL_NOTE], stderr: [] });
+  expect([existsSync(storeDir), unwrap(readMachineFile(home))]).toEqual([false, expect.objectContaining({
+    state: 'valid', file: expect.objectContaining({ projects: [] }),
+  })]);
+});
+
+it('shows each note of the two removals from the list one time', async () => {
+  const { home, run } = await purgeWithWorker(true);
+  const changed = join(home, 'changed.json');
+  const own = join(home, 'own.json');
+  writeFileSync(changed, '{"mcpServers":{"archive":{"command":"mine"}}}', { mode: 0o600 });
+  // The first removal drops the row of the changed entry. The row that can not be removed gives its note in both.
+  unwrap(setEntry({ agent: 'kimi-code', kind: 'mcp', way: 'insert', file: changed, text: '{"command":"ours"}', backup: null }, home));
+  unwrap(setEntry({ agent: 'copilot-cli', kind: 'hook', way: 'file', file: own, text: '{}', backup: null }, home));
+  expect(await run()).toEqual({ exitCode: 0, stderr: [], stdout: [
+    'uninstalled and purged', RECALL_NOTE, `The MCP entry of Kimi Code in ${changed} was changed, so it stays.`,
+    `The start hook of Copilot CLI in ${own} can not be removed now, so it stays.`,
+  ] });
+});
+
+it('keeps the data when the second removal from the list fails', async () => {
+  // Another writer holds the lock of the list: it can be read, and it can not be changed.
+  let held: DatabaseSync | undefined;
+  const { storeDir, run } = await purgeWithWorker(true, home => {
+    held = new DatabaseSync(join(home, NAMES.machineDir, NAMES.nonGitInstallLock));
+    held.exec('BEGIN EXCLUSIVE');
+  });
+  try {
+    expect(await run()).toMatchObject({ exitCode: 1, stderr: [expect.stringMatching(/^LOCK_BUSY: /u)] });
+  } finally {
+    held?.close();
+  }
+  expect(existsSync(join(storeDir, NAMES.project))).toBe(true);
 });
 
 it('does not call a participant for an uninstall without --purge', async () => {

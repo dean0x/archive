@@ -13,7 +13,6 @@ import { acceptedSourceFolders } from '../capture/backfill.js';
 import { locateSession } from '../capture/session-source.js';
 import { sourceRoot } from '../capture/source-root.js';
 import type { RootCache } from '../capture/source-root.js';
-import { MAX_RUNNERS } from '../capture/worker.js';
 import { MAINTENANCE_HOLD_MS } from '../deadline.js';
 import { appendPrivate, atomicWrite, createPrivate, removePrivate, renamePrivate, stagingName } from '../fsx.js';
 import { PROJECT_PATH, guardPath, storePath } from '../guards.js';
@@ -37,8 +36,8 @@ import { LOCK_WAIT_MS } from '../store/writer.js';
 import { createLateOutput, createRunningSessions } from './late-output.js';
 import type { LateOutput, RunningSessions } from './late-output.js';
 import { RULESET_ID, RULESET_VERSION } from './rules.js';
-import { REDACTION_DROP, createRedactionRunner } from './runner.js';
-import type { RedactedText, RedactionRunner, ThreadRunner } from './runner.js';
+import { REDACTION_DROP, createRedactionRunner, runnerPool } from './runner.js';
+import type { RedactedText, Runners, ThreadRunner } from './runner.js';
 import { LISTED_FILE_DROP, judgeStoredAgentUse, judgeStoredToolUse } from './secret-files.js';
 
 /** Events or feedback lines that are read, redacted and written in one step. */
@@ -120,27 +119,6 @@ export function sourceLocator(p: ProjectRef, env: NodeJS.ProcessEnv): SourceLoca
     if (!folders.ok) return folders;
     const located = locateSession(p, root.value, folders.value, sessionId, cache, { canRead });
     return located.ok ? ok([located.value.main, ...located.value.subagents]) : located;
-  };
-}
-
-interface Runners {
-  /** The runner for the next text. A spent runner is replaced until the budget of runners is used up. */
-  next(): RedactionRunner;
-  close(): void;
-}
-
-function runnerPool(make: () => ThreadRunner): Runners {
-  let current: ThreadRunner | undefined;
-  let left = MAX_RUNNERS;
-  return {
-    next: () => {
-      if (current !== undefined && (!current.spent() || left <= 0)) return current;
-      current?.close();
-      left -= 1;
-      current = make();
-      return current;
-    },
-    close: () => current?.close(),
   };
 }
 

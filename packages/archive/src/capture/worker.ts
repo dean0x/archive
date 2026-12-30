@@ -3,25 +3,37 @@ import { NAMES, err, ok } from '@internal/contract';
 import type {
   ArchiveState, Checkout, ErrorCode, OverflowProgress, ProjectRef, QueueItem, Result, SessionId,
 } from '@internal/contract';
-import { CAPTURE_HOLD_MS } from '../deadline.js';
+import { updateCache } from '../agents/cache.js';
+import { coverNewAgents, readDecision } from '../agents/decision.js';
+import type { AgentReader } from '../agents/readers.js';
+import type { ScanLimits } from '../agents/scan.js';
+import { homeOf } from '../agents/served.js';
+import { AGENT_TABLE, activeVariables } from '../agents/table.js';
+import type { AgentTable } from '../agents/table.js';
+import { CAPTURE_HOLD_MS, sleepFor } from '../deadline.js';
 import { logError } from '../errlog.js';
 import { gitHead } from '../git.js';
 import { checkWriterFiles } from '../guards.js';
 import { replaceIndex } from '../index/generation.js';
 import { createIndexer } from '../index/writer.js';
+import { leaveMachine, setUpEntries } from '../install/agent-entries.js';
+import { isInstalled } from '../install/install.js';
+import { listProject, unlistProject } from '../install/machine-file.js';
 import { withLock } from '../lock.js';
 import { parseSession } from '../parser/session.js';
 import { expireSessions } from '../retention.js';
 import type { SessionSource } from '../parser/session.js';
-import { checkActiveProject, recheckProject, standaloneWorkerProject } from '../project.js';
-import { createRedactionRunner } from '../redact/runner.js';
-import type { RedactionRunner, ThreadRunner } from '../redact/runner.js';
+import { checkActiveProject, isManagedOnDisk, recheckProject, standaloneWorkerProject } from '../project.js';
+import { MAX_RUNNERS, createRedactionRunner, runnerPool } from '../redact/runner.js';
+import type { RedactionRunner, Runners, ThreadRunner } from '../redact/runner.js';
 import { findHeader } from '../store/headers.js';
 import { cleanStaging, repairAtStart } from '../store/repair.js';
 import { readState, writeState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
-import { LOCK_WAIT_MS, lockOptions, writeBatch } from '../store/writer.js';
+import { LOCK_WAIT_MS, isFatal, lockOptions, writeBatch } from '../store/writer.js';
 import type { CaptureOptions } from '../store/writer.js';
+import { agentWork, needsNextWorker, newAgentRounds, runAgentRound } from './agent-rounds.js';
+import type { AgentHost, AgentRounds } from './agent-rounds.js';
 import { BACKFILL_LIMITS, acceptedSourceFolders, runBackfill } from './backfill.js';
 import type { BackfillContext, BackfillLimits, CaptureVerdict, FolderOptions } from './backfill.js';
 import { CATCHUP_SESSIONS, runCatchUp } from './catchup.js';
@@ -38,6 +50,8 @@ import type { Consent } from './consent.js';
 import { CWD_WAIT_MAX_MS, findSession, locateSession } from './session-source.js';
 import { sourceRoot } from './source-root.js';
 import type { RootCache } from './source-root.js';
+import { parseStartReason, spawnWorker, startRights } from './spawn.js';
+import type { SpawnFunction, StartReason } from './spawn.js';
 import { hookFileSync } from './sync-hook.js';
 import type { HookPathSync } from './sync-hook.js';
 
@@ -49,12 +63,12 @@ const CHUNK_ITEMS = 50;
 const MAX_CHUNKS = 200;
 const MAX_BATCHES = 50_000;
 const MAX_CONFLICTS = 5;
-/** One worker run makes at most this many redaction runners. Each runner starts at most four threads. */
-export const MAX_RUNNERS = 16;
 /** An item waits this long for an answer from Git. Claude Code keeps a transcript for 30 days by default. */
 const GIT_WAIT_MAX_MS = 30 * 24 * 60 * 60 * 1_000;
 /** A SessionStart item that waits for a `cwd` starts the scans only while it is this new, not in each later run. */
 const NEW_START_MS = 60 * 1_000;
+/** A project tries to add an entry in another agent at most one time in this span. */
+const TRY_EVERY_MS = 60 * 60 * 1_000;
 const NEW_PASS: OverflowProgress = Object.freeze({ after_session_id: null, catchup_complete: false, backfill: {} });
 
 /** Every field is an injected option. A test passes the seams. The bin passes none. */
@@ -73,10 +87,17 @@ export interface WorkerOptions extends CaptureOptions {
   readonly folders?: FolderOptions;
   readonly pid?: PidOptions;
   readonly syncHookPath?: HookPathSync;
-  /** The wall clock of the retention pass, in milliseconds since the epoch. */
+  /** The wall clock of the retention pass and of the scan, in milliseconds since the epoch. */
   readonly now?: () => number;
   /** Called around the removal of the pid file at the end of a round. A test queues an item here. */
   readonly between?: (point: 'before-pid-release' | 'after-pid-release') => void;
+  /** The path of the bin that runs this worker. With it, a worker with more to scan can start the next one. */
+  readonly entry?: string;
+  readonly spawn?: SpawnFunction;
+  /** The agents of this run, their readers and the limits of a scan round. A test passes its own. */
+  readonly table?: AgentTable;
+  readonly readers?: readonly AgentReader[];
+  readonly scanLimits?: Partial<ScanLimits>;
 }
 
 export interface WorkerReport {
@@ -102,12 +123,19 @@ interface Context {
   readonly consent: Consent | undefined;
   readonly p: ProjectRef;
   readonly options: WorkerOptions;
+  /** The settings that the worker reads, and the environment that it got, from which the next worker gets its own. */
+  readonly env: NodeJS.ProcessEnv;
+  readonly input: NodeJS.ProcessEnv;
+  readonly reason: StartReason;
+  readonly agents: AgentRounds;
   /** The runner of the caller. The worker never replaces it. */
   readonly given: RedactionRunner | undefined;
   /** The runner that the worker made last. It is closed when it is replaced and at the end of the run. */
   made: ThreadRunner | undefined;
   /** Runners that this run may still make. */
   runnersLeft: number;
+  /** The runners of the scan for other agents, so that their texts use up none of those above. */
+  readonly scanRunners: Runners;
   readonly root: Result<string>;
   readonly cache: RootCache;
   readonly bound: number;
@@ -127,8 +155,6 @@ interface Context {
   passStuck: boolean;
   readonly tally: { done: number; refused: number; tombstoned: number; invalid: number; skippedSummaries: number };
 }
-
-const sleepFor = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
 function logCode(p: ProjectRef, code: ErrorCode, sessionId?: SessionId): void {
   // The log call checks that the project is trusted. A failed log never stops the worker.
@@ -156,10 +182,6 @@ function classify(code: ErrorCode, phase: 'source' | 'write'): 'invalid' | 'retr
     case 'NOT_ACTIVE': return 'fatal';
     default: return 'retry';
   }
-}
-
-function isFatal(code: ErrorCode): boolean {
-  return code === 'UNTRUSTED_FILE' || code === 'NOT_ACTIVE';
 }
 
 function headOf(p: ProjectRef, checkout: Checkout): string | null {
@@ -677,13 +699,143 @@ async function runRound(context: Context): Promise<Result<void>> {
   return ok(undefined);
 }
 
-/** True if the queue gives work that a worker has not seen: a new item, a stray name or a flag. */
-function hasMoreWork(context: Context): Result<boolean> {
+/** True if the captures of Claude Code have work: a queue item, a stray name, a flag or a scan that is due. */
+function claudeWork(context: Context): Result<boolean> {
   const listing = readListing(context);
   if (!listing.ok) return listing;
   const { items, stray, overflow, claimed } = listing.value;
   const fresh = items.some(name => !context.stuck.has(name));
   return ok(fresh || stray.length > 0 || overflow || (claimed && !context.passStuck) || context.catchUpDue || context.backfillDue);
+}
+
+/** A queue item that this worker has not taken yet, a stray name or the overflow flag. */
+function newItem(context: Context): boolean {
+  const listing = readListing(context);
+  if (!listing.ok) return false;
+  const { items, stray, overflow } = listing.value;
+  return items.some(name => !context.stuck.has(name) && !context.later.has(name)) || stray.length > 0 || overflow;
+}
+
+/** What the rounds for other agents get from this worker. */
+function agentHost(context: Context): AgentHost {
+  const { p, options, env } = context;
+  const { now, pid, table, readers, scanLimits, waitMs, clock, indexer, onStep, pause } = options;
+  return {
+    p, managed: context.consent !== undefined, sleep: options.sleep ?? sleepFor,
+    ...(pid === undefined ? {} : { pid }),
+    claudeWork: () => {
+      const work = claudeWork(context);
+      return work.ok && work.value;
+    },
+    claudeScanDue: () => context.catchUpDue || context.backfillDue,
+    captureClaude: () => runRound(context),
+    scan: {
+      env,
+      runner: () => context.given ?? (context.scanRunners.spent() ? undefined : context.scanRunners.next()),
+      // Asked before each write, so the pid file stays young during a long session. A managed project is never scanned.
+      consent: () => {
+        touchWorkerPid(p, pid);
+        return true;
+      },
+      interrupted: () => {
+        touchWorkerPid(p, pid);
+        return newItem(context);
+      },
+      ...(now === undefined ? {} : { now }), ...(table === undefined ? {} : { table }),
+      ...(readers === undefined ? {} : { readers }), ...(scanLimits === undefined ? {} : { limits: scanLimits }),
+      ...(waitMs === undefined ? {} : { waitMs }), ...(clock === undefined ? {} : { clock }),
+      ...(indexer === undefined ? {} : { indexer }), ...(onStep === undefined ? {} : { onStep }),
+      ...(pause === undefined ? {} : { pause }),
+    },
+  };
+}
+
+/** The first worker of a version in a stand-alone project names each active agent in the decision file. */
+function coverAgents(context: Context): void {
+  if (context.consent !== undefined) return;
+  const { p, options } = context;
+  const covered = coverNewAgents(p, context.reason, {
+    ...(options.table === undefined ? {} : { table: options.table }),
+    ...(options.now === undefined ? {} : { clock: options.now }),
+  });
+  if (!covered.ok) logCode(p, covered.error.code);
+}
+
+/** A project that is managed now, and was stand-alone before, leaves the list of this machine. */
+function unlistManaged(p: ProjectRef, env: NodeJS.ProcessEnv): void {
+  const managed = isManagedOnDisk(p);
+  const home = homeOf(env);
+  if (!managed.ok || !managed.value || home === undefined) return;
+  const left = unlistProject(p, home);
+  if (!left.ok) logCode(p, left.error.code);
+}
+
+/** May this worker try to add an entry for an agent with no row? At most one time in an hour for each project. */
+function mayTryEntries(context: Context): boolean {
+  const { p, options } = context;
+  const now = (options.now ?? Date.now)();
+  const tried = updateCache(p, present => present.tried !== undefined && Math.abs(now - present.tried) < TRY_EVERY_MS
+    ? { value: false } : { cache: { ...present, tried: now }, value: true },
+  options.waitMs === undefined ? {} : { waitMs: options.waitMs });
+  if (!tried.ok) logCode(p, tried.error.code);
+  return tried.ok && tried.value;
+}
+
+/** Put a stand-alone project of a person on the list, and add or repair our entries in other agents. */
+function reachOtherAgents(context: Context, home: string, table: AgentTable): void {
+  const { p, options, env, reason } = context;
+  const rights = startRights(reason);
+  // Each such worker makes sure of the row, so a stop between the two writes is repaired. A command can start a worker
+  // after `uninstall`, and that one must not bring the project back.
+  if (rights.writesDecision && isInstalled(p) && readDecision(p).state === 'valid') {
+    const listed = listProject(p, home);
+    if (!listed.ok) logCode(p, listed.error.code);
+    // An `uninstall` can run between the question and the write, and take the project off the list before this row.
+    if (!isInstalled(p)) {
+      const left = leaveMachine(p, {
+        env, source: { node: process.execPath, entry: options.entry }, onProgram: () => touchWorkerPid(p, options.pid),
+      });
+      if (!left.ok) logCode(p, left.error.code);
+      return;
+    }
+  }
+  if (!rights.changesSettings || options.entry === undefined) return;
+  const done = setUpEntries(p, {
+    env, source: { node: process.execPath, entry: options.entry }, table, mayAdd: () => mayTryEntries(context),
+    // A program can take its whole time limit, so the pid file is touched before each one.
+    onProgram: () => touchWorkerPid(p, options.pid),
+    ...(options.now === undefined ? {} : { now: options.now }),
+  });
+  if (!done.ok) return logCode(p, done.error.code);
+  for (const { code } of done.value) if (code !== undefined) logCode(p, code);
+}
+
+/**
+ * The work of this machine, after the first round, so that the capture of Claude Code comes first. It holds no lock of
+ * the project while a program runs. A version with no other active agent writes nothing into the home folder and reads
+ * no settings file. A failure is a code in the log and never stops capture.
+ */
+function machineWork(context: Context): void {
+  const table = context.options.table ?? AGENT_TABLE;
+  const home = homeOf(context.env);
+  if (context.consent !== undefined || home === undefined || !table.some(row => row.active && row.key !== 'claude-code')) return;
+  try {
+    reachOtherAgents(context, home, table);
+  } catch {
+    logCode(context.p, 'INTERNAL');
+  }
+}
+
+/** A worker that ends at its round limit with more to scan starts the next one, with its own reason. */
+function startNext(context: Context, host: AgentHost): void {
+  const { p, options } = context;
+  if (options.entry === undefined || !needsNextWorker(host, context.agents)) return;
+  const started = spawnWorker(p, {
+    entry: options.entry, env: context.input, reason: context.reason,
+    ...(options.spawn === undefined ? {} : { spawn: options.spawn }),
+    ...(options.table === undefined ? {} : { table: options.table }),
+  });
+  if (!started.ok) logCode(p, started.error.code);
 }
 
 function repairStart(context: Context): Result<void> {
@@ -718,7 +870,7 @@ function repairStart(context: Context): Result<void> {
 function expireAfterCapture(context: Context): Result<void> {
   const { p, options } = context;
   if (context.consent?.isCurrent() === false) return err('NOT_ACTIVE');
-  if (context.tally.done === 0) return ok(undefined);
+  if (context.tally.done === 0 && context.agents.added === 0) return ok(undefined);
   const expired = expireSessions(p, {
     ...(context.consent === undefined ? {} : { isCurrent: context.consent.isCurrent }),
     ...(options.now === undefined ? {} : { now: options.now }),
@@ -738,12 +890,17 @@ async function work(context: Context): Promise<Result<WorkerReport>> {
   else context.sync.logs();
   const started = repairStart(context);
   if (!started.ok) return started;
+  coverAgents(context);
+  const host = agentHost(context);
   const maxRounds = options.maxRounds ?? MAX_ROUNDS;
   let rounds = 0;
   while (rounds < maxRounds) {
     rounds += 1;
     const round = await runRound(context);
     if (!round.ok) return round;
+    const others = await runAgentRound(host, context.agents);
+    if (!others.ok) return others;
+    if (rounds === 1) machineWork(context);
     // The pid file is still ours here, so no second worker starts while the pass holds the locks.
     const expiry = expireAfterCapture(context);
     if (!expiry.ok) return expiry;
@@ -752,9 +909,14 @@ async function work(context: Context): Promise<Result<WorkerReport>> {
     if (!released.ok) return released;
     options.between?.('after-pid-release');
     // The queue is read again after the pid file is gone, so an item that came just before it is not lost.
-    const more = hasMoreWork(context);
+    const more = claudeWork(context);
     if (!more.ok) return more;
-    if (!more.value) break;
+    if (!more.value && !agentWork(host, context.agents)) break;
+    if (rounds >= maxRounds) {
+      // The pid file is gone here, so the next worker can take it.
+      startNext(context, host);
+      break;
+    }
     const again = acquireWorkerPid(p, options.pid);
     if (!again.ok) return again;
     if (again.value === 'busy') break;
@@ -762,14 +924,21 @@ async function work(context: Context): Promise<Result<WorkerReport>> {
   return ok({ outcome: 'ran', rounds, ...context.tally });
 }
 
-const ENV_KEYS = ['HOME', NAMES.claudeConfigDirEnv, NAMES.claudeProjectDirEnv, NAMES.internalEnv, NAMES.projectRootEnv, NAMES.consentFileEnv] as const;
+const ENV_KEYS = [
+  // PATH, TMPDIR and LANG are for the programs of other agents.
+  'HOME', 'PATH', 'TMPDIR', 'LANG', NAMES.claudeConfigDirEnv, NAMES.claudeProjectDirEnv, NAMES.internalEnv, NAMES.projectRootEnv,
+  NAMES.consentFileEnv, NAMES.startReasonEnv,
+] as const;
 
-/** Copy the six settings the worker reads. Anything else in the environment is never looked at. */
-function copyEnv(input: unknown): Result<NodeJS.ProcessEnv> {
+/**
+ * Copy the settings that the worker reads, and the variables that move the sessions of the active agents. A bad value
+ * of one of those arrives as an empty text and stays so.
+ */
+function copyEnv(input: unknown, table: AgentTable): Result<NodeJS.ProcessEnv> {
   try {
     if (typeof input !== 'object' || input === null) return err('BAD_INPUT');
     const copy: NodeJS.ProcessEnv = {};
-    for (const key of ENV_KEYS) {
+    for (const key of new Set<string>([...ENV_KEYS, ...activeVariables(table)])) {
       const value: unknown = Reflect.get(input, key);
       if (typeof value === 'string') copy[key] = value;
       else if (key === NAMES.consentFileEnv && value !== undefined) copy[key] = '';
@@ -784,12 +953,13 @@ function copyEnv(input: unknown): Result<NodeJS.ProcessEnv> {
  * The capture worker (contract 9.1b). It finds its project again from `CLAUDE_PROJECT_DIR`, runs all four project
  * checks, and writes nothing if they fail or if the root differs from `ARCHIVE_PROJECT_ROOT`. It checks the writer
  * files before it creates `worker.pid`. Then it syncs the hook files, repairs and drains
- * the queue oldest first in rounds (at most 20), and leaves what remains for the next hook. A failure is a result,
- * never a throw.
+ * the queue oldest first in rounds (at most 20), and leaves what remains for the next hook. In each round the sessions
+ * of other agents come after that; with more of those to scan at the last round, it starts the next worker. A failure
+ * is a result, never a throw.
  */
 export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOptions = {}): Promise<Result<WorkerReport>> {
   const options: WorkerOptions = { ...given, indexer: given.indexer ?? createIndexer() };
-  const copied = copyEnv(input);
+  const copied = copyEnv(input, options.table ?? AGENT_TABLE);
   if (!copied.ok) return copied;
   const env = copied.value;
   if (env[NAMES.internalEnv] !== '1') return err('NOT_ACTIVE');
@@ -798,6 +968,8 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
   const active = checkActiveProject(env[NAMES.claudeProjectDirEnv] ?? claimed);
   if (!active.ok) return active;
   if (active.value.root !== claimed) return err('NOT_ACTIVE');
+  // Also when the worker then stops for a consent that is not there.
+  unlistManaged(active.value, env);
   const consent = readConsent(active.value, env[NAMES.consentFileEnv]);
   if (consent?.id === null) return err('NOT_ACTIVE');
   const worker = consent === undefined ? standaloneWorkerProject(active.value) : active;
@@ -812,6 +984,8 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
 
   const context: Context = {
     p, options, consent, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
+    scanRunners: runnerPool(options.makeRunner ?? (() => createRedactionRunner())),
+    env, input, reason: parseStartReason(env[NAMES.startReasonEnv]), agents: newAgentRounds(),
     root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
     folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, catchUpAfter: null, backfillDue: false,
     passStuck: false, sync: hookFileSync(p, code => logCode(p, code), options.syncHookPath),
@@ -824,5 +998,6 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
   } finally {
     releaseWorkerPid(p);
     context.made?.close();
+    context.scanRunners.close();
   }
 }

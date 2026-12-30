@@ -1,11 +1,14 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject } from '@internal/archive';
 import { HOOK_EVENTS, NAMES } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { runInit } from '../src/commands/init.js';
@@ -150,4 +153,123 @@ it('gives an error and changes nothing when the hook command cannot resolve and 
   const run = await runUninstall({ ...context, entry: undefined }, { purge: false });
   expect(run).toMatchObject({ exitCode: 1, stdout: [], stderr: [expect.stringMatching(/^BAD_INPUT: /u)] });
   expect(snapshot(root)).toEqual(before);
+});
+
+const machineFolder = (): string => join(homedir(), NAMES.machineDir);
+const machinePath = (): string => join(machineFolder(), NAMES.machineFile);
+const machine = () => JSON.parse(readFileSync(machinePath(), 'utf8')) as { projects: { root: string }[]; entries: { agent: string }[] };
+const OURS = '{"command":"/invented/node","args":["/invented/bin.js","mcp","--agent","kimi-code"]}';
+
+/** The machine file as a later version leaves it: this project on the list, and entries in two other agents. */
+function plantMachine(root: string, others: readonly { id: string; root: string; store: string }[] = []) {
+  const project = unwrap(checkActiveProject(root));
+  const folder = mkdtempSync(join(realpathSync(homedir()), 'kimi-'));
+  const codexHome = mkdtempSync(join(realpathSync(homedir()), 'codex-'));
+  folders.push(folder, codexHome, machineFolder());
+  const settings = join(folder, 'mcp.json');
+  writeFileSync(settings, `{"theme":"dark","mcpServers":{"archive":${OURS}}}`);
+  writeFileSync(`${settings}.archive-backup`, '{"theme":"dark"}', { mode: 0o600 });
+  const config = join(codexHome, 'config.toml');
+  const codexText = JSON.stringify({ command: '/invented/node', args: ['/invented/bin.js', 'mcp', '--agent', 'codex'] });
+  writeFileSync(config, '[mcp_servers.archive]\ncommand = "/invented/node"\nargs = ["/invented/bin.js","mcp","--agent","codex"]\n');
+  mkdirSync(machineFolder(), { mode: 0o700 });
+  writeFileSync(machinePath(), `${JSON.stringify({
+    v: 1,
+    projects: [{ id: project.projectId, root: project.root, store: project.storeDir }, ...others],
+    entries: [
+      { agent: 'codex', kind: 'mcp', way: 'command', file: config, text: codexText, backup: null },
+      { agent: 'kimi-code', kind: 'mcp', way: 'insert', file: settings, text: OURS, backup: `${settings}.archive-backup` },
+    ],
+  })}\n`, { mode: 0o600 });
+  return { settings, config, store: project.storeDir };
+}
+
+/** The environment of the run, with a fake `codex` before all else. */
+function withCodex() {
+  const codex = installFakeAgents(['codex']);
+  folders.push(codex.dir);
+  return { codex, env: { ...process.env, PATH: [codex.dir, process.env['PATH'] ?? ''].join(delimiter) } };
+}
+
+it.each([false, true])('takes the last project off the list and removes the entries of other agents (purge: %s)', async purge => {
+  const { root, context } = await initializedWith(process.execPath);
+  const { settings, config } = plantMachine(root);
+  const { env } = withCodex();
+  const run = await runUninstall({ ...context, env }, { purge });
+  expect(run).toEqual({ exitCode: 0, stdout: [purge ? 'uninstalled and purged' : 'uninstalled'], stderr: [] });
+  expect(readFileSync(settings, 'utf8')).toBe('{"theme":"dark","mcpServers":{}}');
+  expect([readFileSync(config, 'utf8'), existsSync(`${settings}.archive-backup`)]).toEqual(['', false]);
+  expect(machine()).toMatchObject({ projects: [], entries: [] });
+});
+
+it('keeps the entries of other agents while another project is listed', async () => {
+  const { root, context } = await initializedWith(process.execPath);
+  const other = emptyRoot(false);
+  folders.push(other);
+  expect(await runInit({ ...context, cwd: other })).toMatchObject({ exitCode: 0 });
+  const second = unwrap(checkActiveProject(other));
+  const { settings } = plantMachine(root, [{ id: '00000000-0000-4000-8000-00000000000a', root: second.root, store: join(second.root, 'none') }]);
+  // The second row has no store, so it is gone and does not count.
+  const living = JSON.parse(readFileSync(machinePath(), 'utf8')) as { projects: object[] };
+  living.projects[1] = { id: second.projectId, root: second.root, store: second.storeDir };
+  writeFileSync(machinePath(), JSON.stringify(living), { mode: 0o600 });
+  const before = readFileSync(settings, 'utf8');
+  expect(await runUninstall({ ...context, env: withCodex().env }, { purge: false })).toMatchObject({ stdout: ['uninstalled'] });
+  expect(readFileSync(settings, 'utf8')).toBe(before);
+  expect(machine().projects).toHaveLength(1);
+  expect(machine().entries).toHaveLength(2);
+});
+
+it('names each entry that was changed and each backup that stays', async () => {
+  const { root, context } = await initializedWith(process.execPath);
+  const { settings, config } = plantMachine(root);
+  writeFileSync(settings, '{"mcpServers":{"archive":{"command":"mine"}}}');
+  const run = await runUninstall({ ...context, env: withCodex().env }, { purge: false });
+  expect(run.stdout).toEqual([
+    'uninstalled', `The MCP entry of Kimi Code in ${settings} was changed, so it stays.`,
+    `A backup stays: ${settings}.archive-backup`,
+  ]);
+  expect([readFileSync(config, 'utf8'), readFileSync(settings, 'utf8')]).toEqual(['', '{"mcpServers":{"archive":{"command":"mine"}}}']);
+});
+
+it('removes the entries of other agents when the store is gone', async () => {
+  const { root, context } = await initializedWith(process.execPath);
+  const { settings, store } = plantMachine(root);
+  rmSync(store, { recursive: true });
+  const run = await runUninstall({ ...context, env: withCodex().env }, { purge: false });
+  expect(run).toMatchObject({ exitCode: 0, stdout: [NO_STORE_REMOVED, 'The MCP entry is removed.'] });
+  expect(readFileSync(settings, 'utf8')).toBe('{"theme":"dark","mcpServers":{}}');
+  expect(machine()).toMatchObject({ projects: [], entries: [] });
+});
+
+it('stops before the data goes when a removal fails, and a new run finishes it', async () => {
+  const { root, context } = await initializedWith(process.execPath);
+  plantMachine(root);
+  const { codex, env } = withCodex();
+  codex.mode({ removeFails: true });
+  const failed = await runUninstall({ ...context, env }, { purge: true });
+  expect(failed).toMatchObject({ exitCode: 1, stderr: [expect.stringMatching(/^IO_ERROR: /u)] });
+  expect(existsSync(join(root, NAMES.dataDir, NAMES.project))).toBe(true);
+  codex.mode({});
+  expect(await runUninstall({ ...context, env }, { purge: true })).toMatchObject({ exitCode: 0 });
+  expect(existsSync(join(root, NAMES.dataDir))).toBe(false);
+  expect(machine()).toMatchObject({ projects: [], entries: [] });
+});
+
+it('gives one note for an unsafe machine file and goes on', async () => {
+  const { root, context } = await initializedWith(process.execPath);
+  const { settings } = plantMachine(root);
+  chmodSync(machinePath(), 0o644);
+  const before = readFileSync(settings, 'utf8');
+  const run = await runUninstall(context, { purge: false });
+  expect(run).toMatchObject({ exitCode: 0, stdout: [
+    'uninstalled', 'The machine file is not safe to use, so no entry of another agent is changed.',
+  ] });
+  expect([readFileSync(settings, 'utf8'), hookCommands(root)]).toEqual([before, []]);
+});
+
+it('makes no machine folder where there is none', async () => {
+  const { context } = await initializedWith(process.execPath);
+  expect(await runUninstall(context, { purge: true })).toMatchObject({ stdout: ['uninstalled and purged'] });
+  expect(existsSync(machineFolder())).toBe(false);
 });

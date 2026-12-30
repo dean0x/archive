@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
+import { transcriptPath } from './claude-payload.js';
 import { spawnWithStdin } from './spawn.js';
 
 /** The built bin that a hook and the recall command run: run `npm run build` first. */
@@ -13,7 +14,9 @@ const WAIT_STEP_MS = 50;
 /** Run one hook the way Claude Code does, with SQLite off: the hook path must never need it. */
 export function runBuiltHook(root: string, event: HookEvent, sessionId: string, nodeArgs: readonly string[] = []) {
   const run = spawnWithStdin(process.execPath, ['--no-experimental-sqlite', ...nodeArgs, builtBin, 'hook', event], {
-    input: JSON.stringify({ hook_event_name: event, session_id: sessionId, agent_id: null }),
+    input: JSON.stringify({
+      hook_event_name: event, session_id: sessionId, agent_id: null, transcript_path: transcriptPath(sessionId),
+    }),
     env: { ...process.env, [NAMES.claudeProjectDirEnv]: root },
   });
   if (run.kind === 'harness-error') throw run.error;

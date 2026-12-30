@@ -2,6 +2,7 @@ import { HOOK_EVENTS, INSTALL_HOOKS_MAX, NAMES, err, ok, parseInstall, parseJson
 import type { InstallHook, InstallState, ProjectRef, Result } from '@internal/contract';
 import { atomicWrite, readPrivate, removePrivate } from '../fsx.js';
 import { archivePath, guardPath, storePath } from '../guards.js';
+import { removeHookMisses } from '../hook-misses.js';
 import { recheckProject } from '../project.js';
 import { HOOK_TIMEOUT_SECONDS, hookParts, hookSpecs, isNearMatch } from './hook-command.js';
 import type { HookCommandParts, HookCommandSource, HookSpec } from './hook-command.js';
@@ -152,12 +153,20 @@ export function ownedHooks(p: ProjectRef, source: HookCommandSource): Result<rea
   return ok(owned);
 }
 
+/** Is the tool installed in this project? `init` writes the record and `uninstall` removes it, also when the store stays. */
+export function isInstalled(p: ProjectRef): boolean {
+  const record = readRecord(p);
+  return record.ok && record.value !== undefined;
+}
+
 /** Restore the native memory values of an older install, then remove the install record. */
 export function uninstall(p: ProjectRef): Result<void> {
   const active = recheckProject(p);
   if (!active.ok) return active;
   const guard = writeGuard(p);
   if (!guard.ok) return guard;
+  // The count of the hook events holds no session data. A file that fails its checks stays, and the uninstall goes on.
+  removeHookMisses(p);
   const record = readRecord(p);
   if (!record.ok) return record;
   if (record.value === undefined) return ok(undefined);

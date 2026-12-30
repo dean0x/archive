@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
@@ -25,6 +25,10 @@ import { mergeSettings } from '../src/install/settings-file.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
 import * as launched from '../src/install/launch.js';
+import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { writeCache } from '../src/agents/cache.js';
+import type { CacheEntry } from '../src/agents/cache.js';
+import { AGENT_TABLE } from '../src/agents/table.js';
 
 let p: ProjectRef;
 const folders: string[] = [];
@@ -98,6 +102,17 @@ it('reports an untrusted lock.db, state.json and queue folder and a present over
   chmodSync(archiveFile(NAMES.queueDir), 0o700);
   writeFileSync(join(archiveFile(NAMES.queueDir), NAMES.queueOverflow), '', { mode: 0o600 });
   expect(report()).toMatchObject({ untrusted: [], queue: { backlog: 0, overflow: true } });
+});
+
+it('says in one line that the store can not be written', () => {
+  const folder = join(p.root, archivePath(''));
+  expect(report().storeWriteNote).toBeUndefined();
+  chmodSync(folder, 0o500);
+  try {
+    expect(report().storeWriteNote).toBe('The store can not be written, so no new text is stored.');
+  } finally {
+    chmodSync(folder, 0o700);
+  }
 });
 
 it('counts the folders with the temp name of this tool and says when other users can write the folder, so a purge would refuse', () => {
@@ -418,5 +433,137 @@ describe('the recall registration', () => {
     expect(unwrap(doctor(p, own)).recall).toEqual({ mcp: 'foreign', cliOnly: true });
     expect(fake.calls().map(call => call.argv[1])).toEqual(['get']);
     expect(fake.entries(p.root)[NAMES.mcpServer]).toMatchObject({ command: '/usr/bin/true' });
+  });
+});
+
+describe('the hook events with no session path', () => {
+  const TIME = '2026-12-30T10:00:00.000Z';
+  const path = (): string => join(p.root, archivePath(NAMES.hookMisses));
+  const seed = (count: number): void => writeFileSync(path(), `{"v":1,"count":${count},"last":"${TIME}"}\n`, { mode: 0o600 });
+  const UNREAD = 'Hooks: the count of the events with no session path can not be read.';
+
+  it('gives no note with no count', () => {
+    expect(report().hookNote).toBeUndefined();
+  });
+
+  it.each([
+    [1, `At least 1 hook event had no session path and was not stored, the last one at ${TIME}. Claude Code or another program sent it.`],
+    [2, `At least 2 hook events had no session path and were not stored, the last one at ${TIME}. Claude Code or another program sent them.`],
+  ])('names %i in one line, and writes nothing', (count, line) => {
+    seed(count);
+    const before = snapshot(join(p.root, NAMES.dataDir));
+
+    expect(report().hookNote).toBe(line);
+    expect(snapshot(join(p.root, NAMES.dataDir))).toEqual(before);
+  });
+
+  it('says that a damaged count can not be read', () => {
+    writeFileSync(path(), 'not JSON', { mode: 0o600 });
+
+    expect(report().hookNote).toBe(UNREAD);
+  });
+
+  it('says that a count behind a link can not be read, and names the link', () => {
+    const target = join(p.root, 'elsewhere.json');
+    writeFileSync(target, `{"v":1,"count":7,"last":"${TIME}"}\n`, { mode: 0o600 });
+    symlinkSync(target, path());
+
+    expect(report().hookNote).toBe(UNREAD);
+    expect(report().untrusted).toEqual([`${NAMES.archiveDir}/${NAMES.hookMisses}`]);
+  });
+});
+
+describe('the sessions of other agents whose folder is gone', () => {
+  const cachePath = (): string => join(p.root, archivePath(NAMES.agentsCache));
+  const gone = { kind: 'gone', day: '2026-12-29', folders: 1 } as const;
+  const seeded = (count: number): void => {
+    const sessions = new Map<string, CacheEntry>([['f'.repeat(32), { kind: 'other' }]]);
+    for (let at = 0; at < count; at += 1) sessions.set(String(at).repeat(32), gone);
+    unwrap(writeCache(p, { sessions, folders: ['/invented/work'], stamp: null, listed: new Set() }));
+  };
+
+  it.each([
+    [1, 'Other agents: 1 session is not stored, because its folder is gone and its project is not known.'],
+    [3, 'Other agents: 3 sessions are not stored, because their folder is gone and its project is not known.'],
+  ])('names %i of them in one line, and writes nothing', (count, line) => {
+    seeded(count);
+    const before = snapshot(join(p.root, NAMES.dataDir));
+
+    expect(report().otherAgentsNotes).toEqual([line]);
+    expect(snapshot(join(p.root, NAMES.dataDir))).toEqual(before);
+  });
+
+  it('gives no line with none of them', () => {
+    expect(report().otherAgentsNotes).toBeUndefined();
+    seeded(0);
+    expect(report().otherAgentsNotes).toBeUndefined();
+  });
+
+  it('gives no line, and does not fail, with a cache that can not be read', () => {
+    seeded(2);
+    chmodSync(cachePath(), 0o644);
+
+    expect(report().otherAgentsNotes).toBeUndefined();
+  });
+
+  it('gives no line in a managed project', () => {
+    seeded(2);
+    unwrap(withLock(p, 0, 2_000, () => writeProjectMode(p, true)));
+    p = unwrap(checkActiveProject(p.root));
+
+    expect(report().otherAgentsNotes).toBeUndefined();
+  });
+
+  it('adds one line for each finding about an entry in an active agent, after that line', () => {
+    seeded(1);
+    const home = realpathSync(mkdtempSync(join(homedir(), 'agent-home-')));
+    folders.push(home);
+    mkdirSync(join(home, '.kimi-code'), { mode: 0o755 });
+    writeFileSync(join(home, '.kimi-code', 'mcp.json'), '{"mcpServers":{"archive":{"command":"other"}}}');
+    writeFileSync(join(home, '.kimi-code', 'mcp.json.archive-backup'), '{}', { mode: 0o600 });
+    const table = AGENT_TABLE.map(row => (row.key === 'kimi-code' ? { ...row, active: true } : row));
+
+    expect(report({ env: { HOME: home }, table }).otherAgentsNotes).toEqual([
+      'Other agents: 1 session is not stored, because its folder is gone and its project is not known.',
+      'Kimi Code has an MCP entry named archive that is not ours. It stays as it is.',
+      `A backup that no entry names stays: ${join(home, '.kimi-code', 'mcp.json.archive-backup')}`,
+    ]);
+    expect(report({ env: { HOME: home } }).otherAgentsNotes).toHaveLength(1);
+  });
+});
+
+describe('the agents that are off in the project', () => {
+  const decisionFile = (): string => join(p.root, archivePath('agents.json'));
+  const decide = (...off: string[]): void =>
+    writeFileSync(decisionFile(), JSON.stringify({ v: 1, agents: {}, off }), { mode: 0o600 });
+  const offLine = (product: string): string =>
+    `${product} is off in this project: the archive stores no sessions of it, makes no entry in it, and gives it nothing, also no search.`;
+
+  it('gives one line for each agent of the table that is off, also for an inactive one', () => {
+    decide('pi', 'codex');
+
+    expect(report().otherAgentsNotes).toEqual([offLine('Codex'), offLine('Pi')]);
+  });
+
+  it('gives no line for Claude Code and none for a key that the table does not know', () => {
+    decide('claude-code', 'no-such-agent');
+
+    expect(report().otherAgentsNotes).toBeUndefined();
+  });
+
+  it('gives no line with no agent off, with no file and with a damaged file', () => {
+    expect(report().otherAgentsNotes).toBeUndefined();
+    decide();
+    expect(report().otherAgentsNotes).toBeUndefined();
+    writeFileSync(decisionFile(), '{"off":["codex"]', { mode: 0o600 });
+    expect(report().otherAgentsNotes).toBeUndefined();
+  });
+
+  it('gives no line in a managed project', () => {
+    decide('codex');
+    unwrap(withLock(p, 0, 2_000, () => writeProjectMode(p, true)));
+    p = unwrap(checkActiveProject(p.root));
+
+    expect(report().otherAgentsNotes).toBeUndefined();
   });
 });

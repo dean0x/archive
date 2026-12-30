@@ -82,6 +82,11 @@ export interface FormSource {
   /** The version of the reader, or null for `archive add`. A change of it gives a read from the start. */
   readonly reader: string | null;
   /**
+   * For `archive add`: the call ids of the tool calls of this source. It can hold only the new lines of a session, so a
+   * result of another call id can have its call in an earlier send.
+   */
+  readonly calls?: ReadonlySet<string>;
+  /**
    * `offsets` are the stored ones for a normal read, or undefined for a read from the start. A read from the start
    * gives all files of the session, in the order of their start time.
    */

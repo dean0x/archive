@@ -169,6 +169,7 @@ describe('the capture handler', () => {
     unwrap(await handle('Stop', payload('Stop'), p, 100));
     expect(spawned[0]?.options.entry).toBe(ENTRY);
     expect(spawned[0]?.options.env).toBe(env);
+    expect(spawned[0]?.options.reason).toBe('hook');
   });
 
   it('starts the worker only after the complete item has its final name', async () => {

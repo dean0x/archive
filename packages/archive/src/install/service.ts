@@ -1,4 +1,5 @@
 import { unusedLegacyStoreNote } from '../project.js';
+import { leaveMachine } from './agent-entries.js';
 import { ensureSettingsIgnored } from './exclude.js';
 import { existingInitProject, flushProjectMode, waitForCapture, withInitMainLock, writeProjectMode } from './project-mode.js';
 import { createProject } from './data-folder.js';
@@ -14,7 +15,7 @@ import { checkPurgeAllowed, checkRemovalFolders, findMissingInstall, finishPurge
  */
 export const lifecycle = Object.freeze({
   checkPurgeAllowed, checkRemovalFolders, cleanUnstoredHooks, createProject, findMissingInstall, finishPurge, findPurgeLeftover,
-  installFingerprint, installHooks, purgeData, registerMcp, removeMcp,
+  installFingerprint, installHooks, leaveMachine, purgeData, registerMcp, removeMcp,
   ensureSettingsIgnored, existingInitProject, flushProjectMode, waitForCapture, withInitMainLock, writeProjectMode,
   unusedLegacyStoreNote, withInstallLock, withPurgeLocks,
 });

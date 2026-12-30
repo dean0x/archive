@@ -9,12 +9,12 @@ import { withMaintLockAsync } from '../../archive/src/lock.js';
 import { findHeader } from '../../archive/src/store/headers.js';
 import { pathsForHeader } from '../../archive/src/store/paths.js';
 import { readTombstones } from '../../archive/src/store/tombstones.js';
-import { agentSession, replied, said } from '../../../tests/helpers/agent-session.js';
+import { agentSession, agentSessionLater, replied, said } from '../../../tests/helpers/agent-session.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
-import { MATCH_BUDGET_MS, MAX_FORGET_IDS, SOURCE_NOTICE, runForget } from '../src/commands/forget.js';
+import { MATCH_BUDGET_MS, MAX_FORGET_IDS, MAX_FORGET_PLANS, SOURCE_NOTICE, runForget } from '../src/commands/forget.js';
 import { registry } from '../src/registry.js';
 import type { Registration } from '../src/registry.js';
 
@@ -419,6 +419,79 @@ describe('forget in a store with sessions of other agents', () => {
     const result = await run(['--match', 'numbat']);
 
     expect(result.stdout).toEqual([`session ${session.sessionId}`, otherNotice('Codex')]);
+  });
+
+  describe('that changes after the plan', () => {
+    const later = (nativeId: string, parent: string) =>
+      agentSessionLater(p, { agent: 'codex', nativeId, rows: alone, parent });
+    /** A participant whose `prepare` runs between a plan and its forget, so a session stored there is not in the plan. */
+    const storing = (log: string[], stored: readonly { readonly put: () => void }[]): Registration => {
+      const queue = [...stored];
+      return participant('one', log, {
+        prepare: () => {
+          queue.shift()?.put();
+          return ok({ token: 'token-one' });
+        },
+      });
+    };
+    const prepares = (log: readonly string[]): readonly string[] => log.filter(line => line.startsWith('prepare'));
+    const outcomes = (log: readonly string[]): readonly string[] =>
+      log.flatMap(line => (line.startsWith('complete') ? [line.split(':')[3] ?? ''] : []));
+
+    it('plans again for a copy that was stored there, and deletes and names it', async () => {
+      const imports = messages.map(row => ({ ...row, imported: true }) as typeof row);
+      // A copy that is read before its original holds the imported turns.
+      const copy = await agentSessionLater(p, { agent: 'pi', nativeId: 'copy-1', rows: imports, copyOf: origin });
+      const original = await agentSession(p, { ...origin, rows: messages });
+      const log: string[] = [];
+
+      const result = await run(['orig-1'], [storing(log, [copy])]);
+
+      expect(result).toEqual({
+        exitCode: 0, stderr: [], stdout: ['forgot 2 sessions', otherNotice('Codex'), otherNotice('Pi')],
+      });
+      expect(prepares(log)).toEqual([
+        `prepare:one:${original.sessionId}:record=true`,
+        `prepare:one:${original.sessionId},${copy.sessionId}:record=true`,
+      ]);
+      expect(outcomes(log)).toEqual(['ok=false', 'ok=true']);
+      expect([original, copy].map(one => hasRecord(one.sessionId))).toEqual([false, false]);
+    });
+
+    it('plans again for a subagent session that was stored there, and names it', async () => {
+      const lead = await subagent('lead');
+      const one = await later('one', 'lead');
+      const log: string[] = [];
+
+      const result = await run(['lead'], [storing(log, [one])]);
+
+      expect(result).toEqual({
+        exitCode: 0, stderr: [], stdout: ['forgot 2 sessions', below(one.sessionId), otherNotice('Codex')],
+      });
+      expect([lead, one.sessionId].map(hasRecord)).toEqual([false, false]);
+    });
+
+    it(`gives CONCURRENT_CHANGE and deletes nothing after ${MAX_FORGET_PLANS} plans that the store outran`, async () => {
+      const lead = await subagent('lead');
+      const stored = [await later('one', 'lead'), await later('two', 'lead'), await later('three', 'lead')];
+      const log: string[] = [];
+
+      const result = await run(['lead'], [storing(log, stored)]);
+
+      expect(result).toMatchObject({ exitCode: 1, stderr: refusal('CONCURRENT_CHANGE').stderr });
+      expect([prepares(log).length, outcomes(log)]).toEqual([MAX_FORGET_PLANS, ['ok=false', 'ok=false', 'ok=false']]);
+      expect([lead, ...stored.map(one => one.sessionId)].map(hasRecord)).toEqual([true, true, true, true]);
+      expect(unwrap(readTombstones(p))).toEqual([]);
+    });
+
+    it('makes one plan for a store that does not change', async () => {
+      await subagent('lead');
+      const log: string[] = [];
+
+      const result = await run(['lead'], [storing(log, [])]);
+
+      expect([result.exitCode, prepares(log).length, outcomes(log)]).toEqual([0, 1, ['ok=true']]);
+    });
   });
 });
 

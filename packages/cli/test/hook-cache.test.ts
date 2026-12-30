@@ -4,10 +4,10 @@ import { fileURLToPath } from 'node:url';
 import { NAMES } from '@internal/contract';
 import { expect, it } from 'vitest';
 import { emptyRoot, initializedRoot, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
+import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 
 const BIN = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
-const PAYLOAD = JSON.stringify({ hook_event_name: 'SessionStart', session_id: PROJECT_ID, source: 'startup' });
 const CLEAN = { kind: 'clean', status: 0, stdout: '', stderr: '' };
 
 function setup() {
@@ -21,8 +21,13 @@ function setup() {
   const writeConsent = (path = consent) => {
     writeFileSync(path, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {} }), { mode: 0o600 });
   };
+  // The hook runs with its own home, so the session file of its payload is in the config folder of that home.
+  const payload = JSON.stringify({
+    hook_event_name: 'SessionStart', session_id: PROJECT_ID, source: 'startup',
+    transcript_path: transcriptPath(PROJECT_ID, join(home, NAMES.claudeDir)),
+  });
   const invoke = (args: readonly string[], path: string | null = consent) => spawnWithStdin(process.execPath, [BIN, ...args], {
-    cwd: root, input: PAYLOAD, env: {
+    cwd: root, input: payload, env: {
       ...process.env, HOME: home, NODE_COMPILE_CACHE: undefined, NODE_DISABLE_COMPILE_CACHE: undefined,
       [NAMES.claudeProjectDirEnv]: root, [NAMES.consentFileEnv]: path ?? undefined,
     },

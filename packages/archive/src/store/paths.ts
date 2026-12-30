@@ -10,6 +10,9 @@ export const TOMBSTONES_PATH = archivePath(NAMES.tombstones);
 export const FEEDBACK_PATH = archivePath(NAMES.feedback);
 export const CONFIG_PATH = archivePath(NAMES.config);
 export const HELD_PATH = archivePath(NAMES.heldFile);
+export const AGENTS_PATH = archivePath(NAMES.agentsFile);
+export const AGENTS_CACHE_PATH = archivePath(NAMES.agentsCache);
+export const WAKE_PATH = archivePath(NAMES.wakeFlag);
 
 export interface SessionPaths {
   readonly dir: string;

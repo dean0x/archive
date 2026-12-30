@@ -5,6 +5,9 @@ export { removeAnchorSibling, writeAnchorSibling } from './anchor.js';
 export { currentCursor, listDeletions, listRecentSessions, listSessions, readEvents, resolveCitation } from './api.js';
 // The public resolver returns an active reference, not the internal location.
 export { checkActiveProject, checkActiveProject as resolveProject, isManagedProject, recheckProject, resolveHookProject, standaloneWorkerProject } from './project.js';
+export { countHookMiss } from './hook-misses.js';
+export { checkSessionPath } from './hook-source.js';
+export type { SessionPath } from './hook-source.js';
 export { hasConsentMark, readConsent, writeConsentMark } from './capture/consent.js';
 export type { Consent } from './capture/consent.js';
 export { runCaptureWorker } from './capture/launch.js';
@@ -16,11 +19,17 @@ export { doctor, loadLifecycle } from './install/launch.js';
 export { preflightInit } from './install/preflight.js';
 export type { InitPlan } from './install/preflight.js';
 export { settingsFile } from './install/settings-file.js';
+export { openAgentStart } from './agents/start-hook.js';
+export type { AgentStart, AgentStartOptions } from './agents/start-hook.js';
 export { logHookError } from './errlog.js';
 export { storePath } from './guards.js';
 export {
-  appendFeedback, forgetSessions, loadSecretScan, matchSessions, planForget, reindexArchive, rerunRedaction, runMcpServer,
-  searchRecall, showRecall,
+  addSession, appendFeedback, forgetSessions, letInSession, loadSecretScan, matchSessions, planForget, reindexArchive,
+  rerunRedaction, runAgentMcpServer, runMcpServer, searchRecall, showRecall,
 } from './lookup.js';
-export type { ForgetReport, ForgetSelection, MatchReport, ReindexReport, RerunReport } from './maintenance.js';
+export type { AgentServerOptions } from './mcp/agent.js';
+export type { AgentTable } from './agents/table.js';
+export type {
+  AddReport, ForgetPlanned, ForgetReport, ForgetSelection, LetInReport, MatchReport, ReindexReport, RerunReport,
+} from './maintenance.js';
 export { checkClaudeDir, guardPath, readAnchorSibling } from './public-guards.js';

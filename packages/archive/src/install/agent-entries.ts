@@ -1,0 +1,774 @@
+import { realpathSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { NAMES, err, ok, parseJson } from '@internal/contract';
+import type { ErrorCode, MachineEntry, ProjectRef, Result } from '@internal/contract';
+import { readDecision } from '../agents/decision.js';
+import { homeOf, realFolder } from '../agents/served.js';
+import { AGENT_TABLE, isHomePath } from '../agents/table.js';
+import type { AgentRow, AgentTable } from '../agents/table.js';
+import { statPath } from '../fsx.js';
+import { gitWorktrees } from '../git.js';
+import { isManagedOnDisk } from '../project.js';
+import { agentHookCommand, hookParts, insideRoot, shellQuote, storedAgentHookParts } from './hook-command.js';
+import type { HookCommandParts, HookCommandSource } from './hook-command.js';
+import { isInstalled } from './install.js';
+import { hasLivingProject, isListed, readMachineFile, removeEntry, setEntry, unlistProject } from './machine-file.js';
+import { NOT_FOUND, runProgram } from './mcp-register.js';
+import type { ProgramRun } from './mcp-register.js';
+import {
+  insertElement, insertIntoFile, insertMember, readGuarded, removeBackup, removeElement, removeFromFile, removeMember,
+  replaceElement, replaceInFile, replaceMember, unnamedBackup,
+} from './text-insert.js';
+import type { FileChangeOptions, Insertion } from './text-insert.js';
+
+/**
+ * Our entries in the settings of other agents on this machine: the MCP entry and, for some agents, a start hook. The
+ * machine file keeps what we wrote, so that only our own text is ever replaced or removed. An entry that a person
+ * made or changed stays. No text of a settings file goes into a result, a note or a log. A hook process never loads
+ * this module.
+ */
+
+type Kind = MachineEntry['kind'];
+
+interface Way {
+  /** The variable that moves the folder of the settings. */
+  readonly variable?: string;
+  /** A variable that moves it to a place that is not proven. With it set, there is no entry. */
+  readonly unproven?: string;
+  /** The folder below HOME without a variable. */
+  readonly folder: string;
+  readonly file: string;
+  /** `true`: the entry is a member of `mcpServers` in a JSON file. `false`: only the program reads and writes it. */
+  readonly json: boolean;
+  /** The program of the agent, and the words that add our server. */
+  readonly command?: {
+    readonly program: string;
+    readonly add: (node: string, args: readonly string[]) => readonly string[];
+  };
+  readonly startHook?: true;
+}
+
+const server = NAMES.mcpServer;
+const separated = (node: string, args: readonly string[]) => ['mcp', 'add', server, '--', node, ...args];
+
+/** The ways into each agent. An agent with no row here gets nothing. */
+const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.freeze<Partial<Record<AgentRow['key'], Way>>>({
+  codex: { variable: 'CODEX_HOME', folder: '.codex', file: 'config.toml', json: false, command: { program: 'codex', add: separated } },
+  pi: { unproven: 'PI_CODING_AGENT_DIR', folder: '.pi/agent', file: 'mcp.json', json: true, command: { program: 'pi', add: separated } },
+  'kimi-code': { variable: 'KIMI_CODE_HOME', folder: '.kimi-code', file: 'mcp.json', json: true },
+  'qwen-code': {
+    variable: 'QWEN_HOME', folder: '.qwen', file: 'settings.json', json: true, startHook: true,
+    command: { program: 'qwen', add: (node, args) => ['mcp', 'add', server, node, '--', ...args] },
+  },
+  'gemini-cli': {
+    unproven: 'GEMINI_CLI_HOME', folder: '.gemini', file: 'settings.json', json: true, startHook: true,
+    command: { program: 'gemini', add: (node, args) => ['mcp', 'add', '-s', 'user', server, node, '--', ...args] },
+  },
+});
+
+const MCP_PATH = ['mcpServers'];
+const HOOK_PATH = ['hooks', 'SessionStart'];
+const QUIET_MS = 10 * 60 * 1000;
+const UNSAFE_NOTE = 'The machine file is not safe to use, so no entry of another agent is changed.';
+
+export interface EntryOptions {
+  /** The environment that finds the programs and holds HOME and the variables of the agents. */
+  readonly env: NodeJS.ProcessEnv;
+  /** The node binary and the cli entry that our entries name. */
+  readonly source: HookCommandSource;
+  readonly table?: AgentTable;
+  readonly now?: () => number;
+  readonly timeoutMs?: number;
+  /** Called before each start of a program. */
+  readonly onProgram?: () => void;
+  /** A test seam, injected only. It runs between the parse of a settings file and the last checks of its change. */
+  readonly afterParse?: () => void;
+}
+
+export interface SetupOptions extends EntryOptions {
+  /** Asked one time, before the first agent that has no row. `false`: agents with no row wait. */
+  readonly mayAdd?: () => boolean;
+  /** Add and repair also in a settings file that changed just now. */
+  readonly noWait?: boolean;
+}
+
+/**
+ * What a set up did for one place. `recent`: the settings file changed just now. `no-way`: the person has to add it.
+ * `later`: nothing is written now.
+ */
+export type EntryState =
+  | 'added' | 'adopted' | 'repaired' | 'kept' | 'no-folder' | 'no-place' | 'not-ours' | 'taken-out' | 'recent' | 'later'
+  | 'no-way' | 'failed';
+
+export interface EntryOutcome {
+  readonly agent: AgentRow['key'];
+  readonly kind: Kind;
+  readonly state: EntryState;
+  /** The code of a `failed` state. */
+  readonly code?: ErrorCode;
+}
+
+/** What is at the place of an entry. */
+type Present =
+  | { readonly state: 'none' | 'unreadable' | 'no-program' }
+  | { readonly state: 'entry'; readonly value: unknown };
+
+const NONE: Present = { state: 'none' };
+const UNREADABLE: Present = { state: 'unreadable' };
+
+type Fields = Readonly<Record<string, unknown>>;
+
+const isFields = (value: unknown): value is Fields => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isEmpty = (value: unknown): boolean => value === null || (Array.isArray(value) && value.length === 0) ||
+  (isFields(value) && Object.keys(value).length === 0);
+
+const argsOf = (entry: string, agent: string): readonly string[] => [entry, 'mcp', '--agent', agent];
+
+/** The exact text of our value, for an insert and for the machine file. */
+function ourText(kind: Kind, parts: HookCommandParts, agent: string): string {
+  return JSON.stringify(kind === 'mcp'
+    ? { command: parts.node, args: argsOf(parts.entry, agent) }
+    : { hooks: [{ type: 'command', command: agentHookCommand(parts, agent) }] });
+}
+
+/** An entry is ours if it has exactly our command and arguments, and each other field says nothing. */
+function countsAsOurs(value: unknown, parts: HookCommandParts, agent: string): boolean {
+  if (!isFields(value)) return false;
+  const { command, args, ...rest } = value;
+  return command === parts.node && isDeepStrictEqual(args, argsOf(parts.entry, agent)) && Object.entries(rest)
+    .every(([name, field]) => isEmpty(field) || (name === 'type' && field === 'stdio') || (name === 'enabled' && field === true));
+}
+
+/** The node and entry paths that the text of a row names. */
+function partsOf(row: MachineEntry): HookCommandParts | undefined {
+  const json = parseJson(row.text);
+  if (!json.ok || !isFields(json.value)) return undefined;
+  if (row.kind === 'mcp') {
+    const { command, args } = json.value;
+    const entry = Array.isArray(args) ? args[0] as unknown : undefined;
+    return typeof command === 'string' && typeof entry === 'string' ? { node: command, entry } : undefined;
+  }
+  const { hooks } = json.value;
+  const first = Array.isArray(hooks) ? hooks[0] as unknown : undefined;
+  const command = isFields(first) ? first['command'] : undefined;
+  return typeof command === 'string' ? storedAgentHookParts(command, row.agent) : undefined;
+}
+
+/** The way to add our value to a file, for an insert and to know a backup of one. */
+const additionOf = (kind: Kind, value: string) => (bytes: Buffer): Result<Insertion> =>
+  kind === 'mcp' ? insertMember(bytes, MCP_PATH, server, value) : insertElement(bytes, HOOK_PATH, value);
+
+/** A start hook of ours for this agent, in any form, is in the file. */
+const mentionsHook = (bytes: Buffer, agent: string): boolean => bytes.includes(`hook SessionStart --agent ${agent}`);
+
+/** What a JSON file holds: the member `archive`, or the element that is equal to `value`. */
+function presentIn(bytes: Buffer, kind: Kind, value: string): Present {
+  const probe = additionOf(kind, kind === 'mcp' ? '{}' : value)(bytes);
+  if (!probe.ok) return UNREADABLE;
+  if (probe.value.state === 'inserted') return NONE;
+  if (probe.value.state !== 'exists') return UNREADABLE;
+  // The probe saw each object of the path one time, with the member or an equal element at its end.
+  const root = JSON.parse(bytes.toString('utf8')) as Record<string, unknown>;
+  if (kind === 'mcp') return { state: 'entry', value: (root['mcpServers'] as Fields)[server] };
+  const wanted: unknown = JSON.parse(value);
+  const list = (root['hooks'] as Fields)['SessionStart'] as readonly unknown[];
+  return { state: 'entry', value: list.find(element => isDeepStrictEqual(element, wanted)) };
+}
+
+function presentAt(path: string, kind: Kind, value: string): Present {
+  const read = readGuarded(path);
+  if (!read.ok) return UNREADABLE;
+  if (read.value.state === 'absent') return NONE;
+  return read.value.state === 'read' ? presentIn(read.value.bytes, kind, value) : UNREADABLE;
+}
+
+/**
+ * The entry that `codex mcp get --json` shows. The command is in `transport`. A field outside it that says something
+ * stays in the value, so that it counts against an entry as a field inside does.
+ */
+function flatEntry(value: unknown): unknown {
+  if (!isFields(value) || !isFields(value['transport'])) return value;
+  const { name: _name, transport, ...rest } = value;
+  return { ...transport as Fields, ...Object.fromEntries(Object.entries(rest).filter(([, field]) => !isEmpty(field))) };
+}
+
+const follow = (path: string) => statPath(path, target => statSync(target, { bigint: true }));
+
+/** Only a path that is surely not there is gone. */
+function isGonePath(path: string): boolean {
+  const found = follow(path);
+  return found.ok && found.value === undefined;
+}
+
+const isGone = (parts: HookCommandParts): boolean => isGonePath(parts.node) || isGonePath(parts.entry);
+
+/** The folder of the settings of an agent, or `null` when its place is not proven or a variable has a bad value. */
+function folderOf(way: Way, env: NodeJS.ProcessEnv, home: string): string | null {
+  if (way.unproven !== undefined && env[way.unproven] !== undefined) return null;
+  const value = way.variable === undefined ? undefined : env[way.variable];
+  if (value === undefined) return join(home, way.folder);
+  return isHomePath(value) ? value : null;
+}
+
+interface Call {
+  readonly root: string;
+  readonly home: string;
+  readonly options: EntryOptions;
+  /**
+   * The folders that are inside the project: the root and each linked worktree, as real paths. `undefined`: Git does
+   * not say, so no program starts and no entry is made. Git is asked at the first use, one time.
+   */
+  readonly folders: () => readonly string[] | undefined;
+}
+
+const realOf = (path: string): string => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+};
+
+/** A root with no Git folder has no worktree, and Git is not asked: it could answer for a repository above it. */
+function workFolders(root: string): readonly string[] | undefined {
+  const git = statPath(join(root, NAMES.gitDir));
+  if (git.ok && git.value === undefined) return [root];
+  const listed = gitWorktrees(root);
+  return listed.ok ? [root, ...listed.value.map(realOf)] : undefined;
+}
+
+const callOf = (root: string, home: string, options: EntryOptions): Call =>
+  ({ root, home, options, folders: once(() => workFolders(root)) });
+
+/** Is a path that our entries would name inside the project? */
+const namesProject = (parts: HookCommandParts, folders: readonly string[]): boolean =>
+  [parts.node, parts.entry].some(path => folders.some(folder => insideRoot(folder, realOf(path))));
+
+/** Start the program of an agent. `folder` names the settings folder for its variable. */
+function start(call: Call, way: Way, args: readonly string[], folder?: string): ProgramRun {
+  const { command, variable } = way;
+  if (command === undefined) return { kind: 'none', missing: true };
+  const outsideOf = call.folders();
+  if (outsideOf === undefined) return { kind: 'none', missing: false };
+  const { env, timeoutMs, onProgram } = call.options;
+  onProgram?.();
+  return runProgram({ name: command.program, outsideOf, folder: call.home }, args, {
+    env: folder === undefined || variable === undefined ? env : { ...env, [variable]: folder },
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+  });
+}
+
+function askProgram(call: Call, way: Way, folder?: string): Present {
+  const run = start(call, way, ['mcp', 'get', server, '--json'], folder);
+  if (run.kind === 'none') return run.missing ? { state: 'no-program' } : UNREADABLE;
+  if (run.status !== 0) return NOT_FOUND.test(run.output) ? NONE : UNREADABLE;
+  const json = parseJson(run.stdout);
+  return json.ok ? { state: 'entry', value: flatEntry(json.value) } : UNREADABLE;
+}
+
+const succeeded = (run: ProgramRun): boolean => run.kind === 'ran' && run.status === 0;
+
+/** The active agents that have a way in. */
+const activeAgents = (table: AgentTable): readonly (readonly [AgentRow, Way])[] => table.flatMap(row => {
+  const way = WAYS[row.key];
+  return row.active && way !== undefined ? [[row, way] as const] : [];
+});
+
+const kindsOf = (way: Way): readonly Kind[] => way.startHook ? ['mcp', 'hook'] : ['mcp'];
+
+interface Run extends Call {
+  readonly options: SetupOptions;
+  readonly parts: HookCommandParts;
+  /** Did the settings file not change just now? It is asked one time for each file, before our first change. */
+  readonly quiet: (file: string) => boolean;
+  readonly mayAdd: () => boolean;
+  /** Asked directly before each write into the settings of an agent: the project can still have entries there. */
+  readonly mayWrite: (agent: string) => boolean;
+}
+
+/** One place of one agent. */
+interface Slot {
+  readonly agent: AgentRow['key'];
+  readonly way: Way;
+  readonly kind: Kind;
+}
+
+type Step = Pick<EntryOutcome, 'state' | 'code'>;
+
+const state = (value: EntryState): Step => ({ state: value });
+const failed = (code: ErrorCode): Step => ({ state: 'failed', code });
+
+function keep(run: Run, entry: MachineEntry, done: EntryState): Step {
+  const saved = setEntry(entry, run.home);
+  return saved.ok ? state(done) : failed(saved.error.code);
+}
+
+/** The options of a change of a settings file of this agent. */
+const fileChange = (run: Run, agent: string): FileChangeOptions => ({
+  mayWrite: () => run.mayWrite(agent),
+  ...(run.options.afterParse === undefined ? {} : { afterParse: run.options.afterParse }),
+});
+
+/** Replace the value of a row in a JSON file. A value that is ours already only needs its new text in the row. */
+function repairInFile(run: Run, { agent, kind }: Slot, row: MachineEntry): Step {
+  const text = ourText(kind, run.parts, agent);
+  const replaced = replaceInFile(row.file, bytes => kind === 'mcp'
+    ? replaceMember(bytes, MCP_PATH, server, row.text, text) : replaceElement(bytes, HOOK_PATH, row.text, text),
+  fileChange(run, agent));
+  if (!replaced.ok) return failed(replaced.error.code);
+  const outcome = replaced.value.state;
+  if (outcome === 'replaced') return keep(run, { ...row, text }, 'repaired');
+  if (outcome === 'refused') return state('later');
+  if (outcome === 'changed') return failed('CONCURRENT_CHANGE');
+  if (outcome === 'absent') return state('taken-out');
+  if (outcome !== 'other' && outcome !== 'missing') return state('no-way');
+  // A run that stopped after the file and before the row left our new value there.
+  const present = presentAt(row.file, kind, text);
+  if (present.state === 'entry' && (kind === 'hook' || countsAsOurs(present.value, run.parts, agent))) {
+    return keep(run, { ...row, text: JSON.stringify(present.value) }, 'repaired');
+  }
+  if (outcome === 'other') return state('not-ours');
+  const read = readGuarded(row.file);
+  const changed = kind === 'hook' && read.ok && read.value.state === 'read' && mentionsHook(read.value.bytes, agent);
+  return state(changed ? 'not-ours' : 'taken-out');
+}
+
+/** Add our server with the program of the agent, and read it again. */
+function addByProgram(
+  run: Run, { agent, way }: Slot, folder: string | undefined, read: () => Present,
+): Result<unknown> | 'no-program' | 'refused' {
+  if (!run.mayWrite(agent)) return 'refused';
+  const added = start(run, way, way.command?.add(run.parts.node, argsOf(run.parts.entry, agent)) ?? [], folder);
+  if (added.kind === 'none' && added.missing) return 'no-program';
+  if (!succeeded(added)) return err('IO_ERROR');
+  const after = read();
+  return after.state === 'entry' && countsAsOurs(after.value, run.parts, agent) ? ok(after.value) : err('IO_ERROR');
+}
+
+/** Codex: only its program reads and writes the entry. Its `add` replaces one of the same name, so look first. */
+function repairByProgram(run: Run, slot: Slot, row: MachineEntry, old: HookCommandParts): Step {
+  if (statPath(row.file).ok && isGonePath(row.file)) return state('taken-out');
+  const folder = dirname(row.file);
+  const found = askProgram(run, slot.way, folder);
+  if (found.state === 'none') return state('taken-out');
+  if (found.state === 'no-program') return state('no-way');
+  if (found.state !== 'entry') return failed('IO_ERROR');
+  const text = ourText('mcp', run.parts, slot.agent);
+  if (countsAsOurs(found.value, run.parts, slot.agent)) return keep(run, { ...row, text }, 'repaired');
+  if (!countsAsOurs(found.value, old, slot.agent)) return state('not-ours');
+  const added = addByProgram(run, slot, folder, () => askProgram(run, slot.way, folder));
+  if (added === 'no-program') return state('no-way');
+  if (added === 'refused') return state('later');
+  return added.ok ? keep(run, { ...row, text }, 'repaired') : failed(added.error.code);
+}
+
+/** Why our paths can not go into an entry now, or `undefined` when they can: they stay outside the project. */
+function noPaths(run: Run): Step | undefined {
+  const folders = run.folders();
+  if (folders === undefined) return failed('GIT_FAILED');
+  return namesProject(run.parts, folders) ? state('no-way') : undefined;
+}
+
+/** A row whose paths are there costs nothing. A path that is there is never replaced, also of another version. */
+function repair(run: Run, slot: Slot, row: MachineEntry): Step {
+  const old = partsOf(row);
+  if (old === undefined || !isGone(old)) return state('kept');
+  if (!run.quiet(row.file)) return state('recent');
+  return noPaths(run) ?? (slot.way.json ? repairInFile(run, slot, row) : repairByProgram(run, slot, row, old));
+}
+
+function makeByProgram(run: Run, slot: Slot, file: string): Step {
+  const { agent, way } = slot;
+  const found = askProgram(run, way);
+  if (found.state === 'no-program') return state('no-way');
+  if (found.state === 'unreadable') return failed('IO_ERROR');
+  const entry: MachineEntry = {
+    agent, kind: 'mcp', way: 'command', file, text: ourText('mcp', run.parts, agent), backup: null,
+  };
+  if (found.state === 'entry') {
+    return countsAsOurs(found.value, run.parts, agent) ? keep(run, entry, 'adopted') : state('not-ours');
+  }
+  const added = addByProgram(run, slot, undefined, () => askProgram(run, way));
+  if (added === 'no-program') return state('no-way');
+  if (added === 'refused') return state('later');
+  return added.ok ? keep(run, entry, 'added') : failed(added.error.code);
+}
+
+/**
+ * The program of the agent first, then an insert. `path` is the file below the folder as it was named, so that a
+ * folder that is a link gets no insert.
+ */
+function makeInFile(run: Run, slot: Slot, path: string, file: string, rows: readonly MachineEntry[]): Step {
+  const { agent, way, kind } = slot;
+  const value = ourText(kind, run.parts, agent);
+  const addition = additionOf(kind, value);
+  const now = run.options.now === undefined ? {} : { now: run.options.now };
+  const named = rows.find(row => row.file === file && row.backup !== null)?.backup ?? null;
+  const present = presentAt(path, kind, value);
+  if (present.state === 'entry') {
+    if (kind === 'mcp' && !countsAsOurs(present.value, run.parts, agent)) return state('not-ours');
+    const own = named === null ? unnamedBackup(path, addition, now) : ok(null);
+    if (!own.ok) return failed(own.error.code);
+    const by = own.value !== null || kind === 'hook' || way.command === undefined ? 'insert' : 'command';
+    return keep(run, { agent, kind, way: by, file, text: JSON.stringify(present.value), backup: own.value }, 'adopted');
+  }
+  if (present.state !== 'none') return state('no-way');
+
+  if (kind === 'mcp' && way.command !== undefined) {
+    const added = addByProgram(run, slot, undefined, () => presentAt(file, kind, value));
+    if (added === 'refused') return state('later');
+    if (added !== 'no-program') {
+      return added.ok
+        ? keep(run, { agent, kind, way: 'command', file, text: JSON.stringify(added.value), backup: null }, 'added')
+        : failed(added.error.code);
+    }
+  }
+  const done = insertIntoFile(path, addition, { backup: named, create: true, ...now, ...fileChange(run, agent) });
+  if (!done.ok) return failed(done.error.code);
+  if (done.value.state === 'inserted') {
+    const { text, backup } = done.value;
+    return keep(run, { agent, kind, way: 'insert', file, text, backup }, 'added');
+  }
+  if (done.value.state === 'refused') return state('later');
+  return done.value.state === 'changed' || done.value.state === 'exists' ? failed('CONCURRENT_CHANGE') : state('no-way');
+}
+
+/** A place with no row: add our entry there, or keep the row of an entry that is what we would write. */
+function make(run: Run, slot: Slot, rows: readonly MachineEntry[]): Step {
+  const folder = folderOf(slot.way, run.options.env, run.home);
+  if (folder === null) return state('no-place');
+  const real = realFolder(folder);
+  if (real === undefined) return state('no-folder');
+  const file = join(real, slot.way.file);
+  if (!run.quiet(file)) return state('recent');
+  if (!run.mayAdd()) return state('later');
+  return noPaths(run) ??
+    (slot.way.json ? makeInFile(run, slot, join(folder, slot.way.file), file, rows) : makeByProgram(run, slot, file));
+}
+
+/** The rows of the machine file for a project that may get entries, or `null` when it gets none. */
+function rowsFor(p: ProjectRef, home: string): Result<{ readonly off: readonly string[]; readonly listed: boolean } | null> {
+  const managed = isManagedOnDisk(p);
+  if (!managed.ok) return managed;
+  if (managed.value || !isInstalled(p)) return ok(null);
+  const decision = readDecision(p);
+  if (decision.state !== 'valid') return ok(null);
+  const machine = readMachineFile(home);
+  if (!machine.ok) return machine;
+  if (machine.value.state === 'unsafe') return err('UNTRUSTED_FILE');
+  const listed = machine.value.state === 'valid' && isListed(machine.value.file, p);
+  return ok({ off: decision.decision.off, listed });
+}
+
+const entriesAt = (home: string): readonly MachineEntry[] => {
+  const machine = readMachineFile(home);
+  return machine.ok && machine.value.state === 'valid' ? machine.value.file.entries : [];
+};
+
+/** The answer of `ask`, asked at the first use and one time, also when it is `undefined`. */
+function once<T>(ask: () => T): () => T {
+  let asked: { readonly answer: T } | undefined;
+  return () => (asked ??= { answer: ask() }).answer;
+}
+
+/** The steps that leave a row in the machine file for an entry. */
+const MADE: ReadonlySet<EntryState> = new Set(['added', 'adopted', 'repaired']);
+
+const isStillListed = (p: ProjectRef, home: string): boolean => {
+  const machine = readMachineFile(home);
+  return isInstalled(p) && machine.ok && machine.value.state === 'valid' && isListed(machine.value.file, p);
+};
+
+/**
+ * A project can be uninstalled, or leave the list, while its entry is made. Then it leaves the machine, so that the
+ * entry and its row go if no other living project is left.
+ */
+function settled(p: ProjectRef, run: Run, step: Step): Step {
+  if (!MADE.has(step.state) || isStillListed(p, run.home)) return step;
+  const left = leaveWith(p, run);
+  return left.ok ? step : failed(left.error.code);
+}
+
+/**
+ * Add and repair our entries for a listed, stand-alone project. A place with no row gets an entry only if no entry of
+ * the name is there. A row is repaired only if a path of it is gone and the value is still the one that we wrote. A
+ * row whose entry the person took out stays, so that it is not added again. With no active agent that has a way, this
+ * reads nothing and writes nothing.
+ */
+export function setUpEntries(p: ProjectRef, options: SetupOptions): Result<readonly EntryOutcome[]> {
+  const agents = activeAgents(options.table ?? AGENT_TABLE);
+  const home = homeOf(options.env);
+  if (agents.length === 0 || home === undefined) return ok([]);
+  const allowed = rowsFor(p, home);
+  if (!allowed.ok) return allowed;
+  if (allowed.value === null || !allowed.value.listed) return ok([]);
+  const parts = hookParts(p.root, options.source);
+  // A bin in the project or in an npx cache can not be named in an entry, so there is none, as for Claude Code.
+  if (!parts.ok) return ok([]);
+
+  const times = new Map<string, boolean>();
+  const now = options.now ?? Date.now;
+  const quiet = (file: string): boolean => {
+    let answer = times.get(file);
+    if (answer === undefined) {
+      const found = follow(file);
+      answer = options.noWait === true ||
+        (found.ok && (found.value === undefined || now() - Number(found.value.mtimeMs) > QUIET_MS));
+      times.set(file, answer);
+    }
+    return answer;
+  };
+  const mayWrite = (agent: string): boolean => {
+    const now = rowsFor(p, home);
+    return now.ok && now.value !== null && now.value.listed && !now.value.off.includes(agent);
+  };
+  const run: Run = {
+    ...callOf(p.root, home, options), options, parts: parts.value, quiet, mayAdd: once(options.mayAdd ?? (() => true)),
+    mayWrite,
+  };
+  const { off } = allowed.value;
+  return ok(agents.filter(([agent]) => !off.includes(agent.key)).flatMap(([agent, way]) => kindsOf(way).map(kind => {
+    const slot = { agent: agent.key, way, kind };
+    const rows = entriesAt(home);
+    const row = rows.find(entry => entry.agent === agent.key && entry.kind === kind);
+    const step = row === undefined ? make(run, slot, rows) : repair(run, slot, row);
+    return { agent: agent.key, kind, ...settled(p, run, step) };
+  })));
+}
+
+const NAMED: Readonly<Record<Kind, string>> = { mcp: 'MCP entry', hook: 'start hook' };
+
+const productOf = (agent: string): string => AGENT_TABLE.find(row => row.key === agent)?.product ?? agent;
+
+/** `listed`: a project is on the list again, so nothing more is removed. */
+type Removed = 'removed' | 'gone' | 'changed' | 'stays' | 'listed';
+
+function stillLast(home: string): boolean {
+  const machine = readMachineFile(home);
+  if (!machine.ok || machine.value.state === 'unsafe') return false;
+  return machine.value.state !== 'valid' || !hasLivingProject(machine.value.file);
+}
+
+function removeByProgram(call: Call, way: Way, row: MachineEntry): Result<Removed> {
+  const folder = dirname(row.file);
+  const found = askProgram(call, way, folder);
+  if (found.state === 'none') return ok('gone');
+  if (found.state !== 'entry') return ok('stays');
+  const old = partsOf(row);
+  if (old === undefined || !countsAsOurs(found.value, old, row.agent)) return ok('changed');
+  if (!stillLast(call.home)) return ok('listed');
+  if (!succeeded(start(call, way, ['mcp', 'remove', server], folder))) return err('IO_ERROR');
+  return askProgram(call, way, folder).state === 'none' ? ok('removed') : err('IO_ERROR');
+}
+
+/** Remove the entry of one row if it is still what we wrote. */
+function removeRow(call: Call, row: MachineEntry): Result<Removed> {
+  const way = WAYS[row.agent as AgentRow['key']];
+  if (way === undefined || row.way === 'file' || (row.kind === 'hook' && way.startHook !== true)) return ok('stays');
+  const found = statPath(row.file);
+  if (found.ok && found.value === undefined) return ok('gone');
+  if (!way.json) return removeByProgram(call, way, row);
+  if (!stillLast(call.home)) return ok('listed');
+  const done = removeFromFile(row.file, bytes => row.kind === 'mcp'
+    ? removeMember(bytes, MCP_PATH, server, row.text) : removeElement(bytes, HOOK_PATH, row.text));
+  if (!done.ok) return done.error.code === 'BAD_INPUT' ? ok('stays') : done;
+  switch (done.value.state) {
+    case 'removed': return ok('removed');
+    case 'absent': return ok('gone');
+    case 'other': return ok('changed');
+    case 'changed': return err('CONCURRENT_CHANGE');
+    case 'missing': {
+      const read = readGuarded(row.file);
+      const changed = row.kind === 'hook' && read.ok && read.value.state === 'read' && mentionsHook(read.value.bytes, row.agent);
+      return ok(changed ? 'changed' : 'gone');
+    }
+    default: return ok('stays');
+  }
+}
+
+/** The entries of one file, then its backup, then its rows. A step that fails leaves the rows for a new run. */
+function removeFileEntries(
+  call: Call, file: string, rows: readonly MachineEntry[], notes: string[],
+): Result<'done' | 'listed'> {
+  const finished: MachineEntry[] = [];
+  for (const row of rows) {
+    const removed = removeRow(call, row);
+    if (!removed.ok) return removed;
+    if (removed.value === 'listed') return ok('listed');
+    const what = `The ${NAMED[row.kind]} of ${productOf(row.agent)} in ${file}`;
+    if (removed.value === 'changed') notes.push(`${what} was changed, so it stays.`);
+    if (removed.value === 'stays') notes.push(`${what} can not be removed now, so it stays.`);
+    else finished.push(row);
+  }
+  const backup = rows.find(row => row.backup !== null)?.backup;
+  if (typeof backup === 'string') {
+    const kept = removeBackup(file, bytes => rows.some(row => row.kind === 'mcp'
+      ? presentIn(bytes, 'mcp', row.text).state !== 'none' : mentionsHook(bytes, row.agent)));
+    if (!kept.ok) return kept;
+    if (kept.value === 'kept') notes.push(`A backup stays: ${backup}`);
+  }
+  for (const row of finished) {
+    const dropped = removeEntry(row, call.home);
+    if (!dropped.ok) return dropped;
+  }
+  return ok('done');
+}
+
+/**
+ * Take the project off the list of this machine. If no living project is left, remove each entry that is still what we
+ * wrote, then its backup and its row. The result names each entry that was changed or can not be removed now, and each
+ * backup that stays. A busy lock or a failed write is an error, and a new call finishes the work. With no machine file
+ * it does nothing and makes no folder.
+ */
+export function leaveMachine(p: Pick<ProjectRef, 'root'>, options: EntryOptions): Result<readonly string[]> {
+  const home = homeOf(options.env);
+  return home === undefined ? ok([]) : leaveWith(p, callOf(p.root, home, options));
+}
+
+/** `leaveMachine` for a run that may know the folders of the project already. */
+function leaveWith(p: Pick<ProjectRef, 'root'>, call: Call): Result<readonly string[]> {
+  const { home } = call;
+  const left = unlistProject(p, home);
+  if (!left.ok) return left.error.code === 'UNTRUSTED_FILE' ? ok([UNSAFE_NOTE]) : left;
+  if (left.value.left > 0) return ok([]);
+  const rows = entriesAt(home);
+  const notes: string[] = [];
+  for (const file of new Set(rows.map(row => row.file))) {
+    const done = removeFileEntries(call, file, rows.filter(row => row.file === file), notes);
+    if (!done.ok) return done;
+    if (done.value === 'listed') break;
+  }
+  return ok(notes);
+}
+
+/** What is at the place of a row now. `same`: what we wrote. */
+function lookAtRow(call: Call, way: Way, row: MachineEntry): 'same' | 'changed' | 'out' | 'unknown' {
+  const old = partsOf(row);
+  if (old === undefined) return 'unknown';
+  const present = way.json ? presentAt(row.file, row.kind, row.text)
+    : isGonePath(row.file) ? NONE : askProgram(call, way, dirname(row.file));
+  if (present.state === 'entry') {
+    if (row.kind === 'hook') return 'same';
+    const same = way.json ? isDeepStrictEqual(present.value, JSON.parse(row.text)) : countsAsOurs(present.value, old, row.agent);
+    return same ? 'same' : 'changed';
+  }
+  if (present.state !== 'none') return 'unknown';
+  if (row.kind !== 'hook') return 'out';
+  const read = readGuarded(row.file);
+  return read.ok && read.value.state === 'read' && mentionsHook(read.value.bytes, row.agent) ? 'changed' : 'out';
+}
+
+function rowNote(call: Call, way: Way, row: MachineEntry, product: string): string | undefined {
+  const found = lookAtRow(call, way, row);
+  if (found === 'changed') {
+    return row.kind === 'mcp' ? `${product} has an MCP entry named archive that is not ours. It stays as it is.`
+      : `${product} has a start hook of this tool that was changed. It stays as it is.`;
+  }
+  if (found === 'out') return `The ${NAMED[row.kind]} of ${product} was taken out. This tool does not add it again.`;
+  const old = partsOf(row);
+  return old !== undefined && isGone(old)
+    ? `The ${NAMED[row.kind]} of ${product} names a program that is gone. The next capture repairs it.` : undefined;
+}
+
+/** The exact command or JSON lines with which the person can add an entry that this tool can not add. */
+function addLines(way: Way, kind: Kind, parts: HookCommandParts, agent: string, file: string): string {
+  if (!way.json) {
+    const words = way.command?.add(shellQuote(parts.node), [shellQuote(parts.entry), 'mcp', '--agent', agent]) ?? [];
+    return `run: ${[way.command?.program, ...words].join(' ')}`;
+  }
+  const value = ourText(kind, parts, agent);
+  return kind === 'mcp' ? `add this to ${file}: {"mcpServers":{"${server}":${value}}}`
+    : `add this to hooks.SessionStart in ${file}: ${value}`;
+}
+
+/** The parts of our command for the lines of `doctor`. */
+interface OwnParts {
+  /** To know an entry of ours. */
+  readonly known: HookCommandParts | undefined;
+  /** For a line that tells a person to add an entry: only paths that are proven to be outside the project. */
+  readonly named: () => HookCommandParts | undefined;
+}
+
+/** The note of a place with no row: an entry of the name that is not ours, or a place that only the person can fill. */
+function freeNote(call: Call, slot: Slot, path: string, parts: OwnParts, product: string): string | undefined {
+  const { agent, way, kind } = slot;
+  const { known } = parts;
+  const value = known === undefined ? '{}' : ourText(kind, known, agent);
+  const present = way.json ? presentAt(path, kind, value) : askProgram(call, way);
+  if (present.state === 'entry') {
+    const ours = kind === 'hook' || (known !== undefined && countsAsOurs(present.value, known, agent));
+    return ours ? undefined : `${product} has an MCP entry named archive that is not ours. It stays as it is.`;
+  }
+  // With no answer of the program, its `add` could replace an entry that is there, so no command is named.
+  if (present.state === 'none' || (!way.json && present.state === 'unreadable')) return undefined;
+  const named = parts.named();
+  return named === undefined ? undefined
+    : `${product} has no ${kind === 'mcp' ? 'entry' : 'start hook'} of this tool. To add it, ${addLines(way, kind, named, agent, path)}`;
+}
+
+/** The notes for one active agent that has a folder. */
+function agentNotes(
+  call: Call, agent: AgentRow, way: Way, rows: readonly MachineEntry[], parts: OwnParts,
+): readonly string[] {
+  const { product, key } = agent;
+  const folder = folderOf(way, call.options.env, call.home);
+  if (folder === null) {
+    const named = parts.named();
+    return named === undefined ? [] : [
+      `${product} has no known settings place, so it gets no entry. To add it, ${addLines(way, 'mcp', named, key, `its ${way.file}`)}`,
+    ];
+  }
+  const real = realFolder(folder);
+  if (real === undefined) return [];
+  const notes = kindsOf(way).flatMap(kind => {
+    const row = rows.find(entry => entry.agent === key && entry.kind === kind);
+    const note = row === undefined ? freeNote(call, { agent: key, way, kind }, join(folder, way.file), parts, product)
+      : rowNote(call, way, row, product);
+    return note === undefined ? [] : [note];
+  });
+  const backup = `${join(real, way.file)}.archive-backup`;
+  const left = way.json && !isGonePath(backup) && !rows.some(row => row.backup === backup);
+  return left ? [...notes, `A backup that no entry names stays: ${backup}`] : notes;
+}
+
+/**
+ * The lines of `doctor` about the agents that are off in the project, one for each agent of the table, active or not.
+ * A managed project and an absent or damaged decision file give none. Claude Code has no such line.
+ */
+export function offNotes(p: ProjectRef, table: AgentTable = AGENT_TABLE): readonly string[] {
+  const decision = readDecision(p);
+  if (decision.state !== 'valid') return [];
+  const { off } = decision.decision;
+  return table.filter(row => row.key !== 'claude-code' && off.includes(row.key)).map(row =>
+    `${row.product} is off in this project: the archive stores no sessions of it, makes no entry in it, ` +
+    'and gives it nothing, also no search.');
+}
+
+/**
+ * The lines of `doctor` about our entries in other agents, one for each finding, for active agents with a folder. It
+ * changes nothing. A managed project has none, and no line names a path of a project.
+ */
+export function entryNotes(p: ProjectRef, options: EntryOptions): readonly string[] {
+  const agents = activeAgents(options.table ?? AGENT_TABLE);
+  const home = homeOf(options.env);
+  if (agents.length === 0 || home === undefined) return [];
+  const managed = isManagedOnDisk(p);
+  if (!managed.ok || managed.value) return [];
+  const machine = readMachineFile(home);
+  if (!machine.ok) return [];
+  if (machine.value.state === 'unsafe') return [UNSAFE_NOTE];
+  const rows = machine.value.state === 'valid' ? machine.value.file.entries : [];
+  const decision = readDecision(p);
+  const off = decision.state === 'valid' ? decision.decision.off : [];
+  const made = hookParts(p.root, options.source);
+  const known = made.ok ? made.value : undefined;
+  const call = callOf(p.root, home, options);
+  const named = (): HookCommandParts | undefined => {
+    const folders = known === undefined ? undefined : call.folders();
+    return known !== undefined && folders !== undefined && !namesProject(known, folders) ? known : undefined;
+  };
+  const parts: OwnParts = { known, named };
+  return agents.filter(([agent]) => !off.includes(agent.key))
+    .flatMap(([agent, way]) => agentNotes(call, agent, way, rows, parts));
+}

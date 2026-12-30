@@ -1,8 +1,10 @@
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
+import { addSession as send, letInSession as letIn } from './agents/add.js';
+import type { AddOptions, AddReport, LetInOptions, LetInReport } from './agents/add.js';
 import { readConsent } from './capture/consent.js';
 import { forgetSessions } from './forget.js';
-import type { ForgetReport } from './forget.js';
+import type { ForgetPlanned, ForgetReport } from './forget.js';
 import type { ForgetSelection } from './agents/copies.js';
 import { replaceIndex } from './index/generation.js';
 import { recheckProject, standaloneWorkerProject } from './project.js';
@@ -10,7 +12,7 @@ import { rerunRedaction as rerun, sourceLocator } from './redact/rerun.js';
 import type { RerunOptions, RerunReport } from './redact/rerun.js';
 
 export { planForget } from './forget.js';
-export type { ForgetReport, ForgetSelection, RerunReport };
+export type { ForgetPlanned, ForgetReport, ForgetSelection, RerunReport };
 
 export interface ReindexReport {
   /** The index generation that the rebuild published. */
@@ -41,9 +43,9 @@ function parseEnv(input: unknown): Result<NodeJS.ProcessEnv> {
   }
 }
 
-/** `forget` of a list of sessions (contract 7.5). */
-export function forget(p: ProjectRef, sessionIds: unknown): Result<ForgetReport> {
-  return forgetSessions(p, sessionIds);
+/** `forget` of a list of sessions (contract 7.5). With `planned`, the store must still give that plan. */
+export function forget(p: ProjectRef, sessionIds: unknown, planned?: ForgetPlanned): Result<ForgetReport> {
+  return forgetSessions(p, sessionIds, planned === undefined ? {} : { planned });
 }
 
 /** `reindex` (contract 5.4): a new index generation from the record. The cursor and every record stay. */
@@ -72,5 +74,30 @@ export async function rerunRedaction(
   });
 }
 
+/** `archive add`. The arguments come from the caller of the package, so their shape is checked first. */
+export async function addSession(p: ProjectRef, bytes: unknown, options: unknown): Promise<Result<AddReport>> {
+  try {
+    if (!(bytes instanceof Uint8Array) || typeof options !== 'object' || options === null) return err('BAD_INPUT');
+    if (typeof Reflect.get(options, 'env') !== 'object') return err('BAD_INPUT');
+  } catch {
+    return err('BAD_INPUT');
+  }
+  return ok(await send(p, bytes, options as AddOptions));
+}
+
+/** `archive add --held`. */
+export function letInSession(p: ProjectRef, sessionId: unknown, options: unknown): Result<LetInReport> {
+  try {
+    if (typeof sessionId !== 'string' || typeof options !== 'object' || options === null) return err('BAD_INPUT');
+    if (typeof Reflect.get(options, 'env') !== 'object' || typeof Reflect.get(options, 'entry') !== 'string') {
+      return err('BAD_INPUT');
+    }
+  } catch {
+    return err('BAD_INPUT');
+  }
+  return ok(letIn(p, sessionId, options as LetInOptions));
+}
+
+export type { AddOptions, AddReport, LetInOptions, LetInReport };
 export { matchSessions } from './match.js';
 export type { MatchReport } from './match.js';

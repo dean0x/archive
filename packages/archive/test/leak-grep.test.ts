@@ -6,6 +6,7 @@ import type { ProjectRef } from '@internal/contract';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
+import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import type { StdinRunVerdict } from '../../../tests/helpers/spawn.js';
@@ -69,7 +70,9 @@ it('leaves no raw value in any file under the data folder', () => {
 });
 
 it('prints no raw value from a hook with hostile input, and logs only codes', () => {
-  const badId = run(['hook', 'Stop'], JSON.stringify({ hook_event_name: 'Stop', session_id: hostile(), agent_id: null }));
+  const badId = run(['hook', 'Stop'], JSON.stringify({
+    hook_event_name: 'Stop', session_id: hostile(), agent_id: null, transcript_path: transcriptPath(),
+  }));
   const badJson = run(['hook', 'Stop'], `{"hook_event_name":"Stop","session_id":"${hostile()}`);
   expect(badId).toMatchObject({ kind: 'clean', stdout: '', stderr: '' });
   expect(badJson).toMatchObject({ kind: 'clean', stdout: '', stderr: '' });

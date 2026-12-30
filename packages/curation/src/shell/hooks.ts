@@ -8,7 +8,7 @@ import { HINT_WINDOW_MS, MARKER_WINDOW_MS } from '../core/hook-files.js';
 import { INSTALL_RECORD_NAME } from '../core/install.js';
 import { decideTrigger, within } from '../core/schedule.js';
 import { curationFolderExists } from './guarded-file.js';
-import { isLoadSource, loadSessionContext } from './loader.js';
+import { isLoadSource, loadIndexText, loadSessionContext } from './loader.js';
 import type { ArchivePort } from './ports.js';
 import { claimStart, forgetPending, readHint } from './spawn-hint.js';
 
@@ -150,20 +150,55 @@ function trigger(event: HookEvent, trusted: Trusted, deps: HookDeps, env: HookEn
   return deps.launch({ cwd, env: workerEnv(env, p.root) });
 }
 
-function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs: number, deps: HookDeps, readOnly: boolean): Outcome {
-  const env = (deps.env ?? (() => process.env))();
-  if (env[NAMES.internalEnv] !== undefined || !SERVED.has(event)) return nothing();
-  if (!readOnly && env[NAMES.consentFileEnv] === undefined && isManagedProject(p)) return nothing();
+const envOf = (deps: Pick<HookDeps, 'env'>): HookEnv => (deps.env ?? (() => process.env))();
+
+interface Entered {
+  readonly trusted: Trusted;
+  readonly remaining: Remaining;
+}
+
+/** The checks of a project before curation reads or starts anything for it. Undefined: curation has nothing to do. */
+function enter(
+  p: ProjectRef, env: HookEnv, budgetMs: number, deps: Pick<HookDeps, 'archive' | 'clock'>, readOnly: boolean,
+): Result<Entered | undefined> {
+  if (env[NAMES.internalEnv] !== undefined) return ok(undefined);
+  if (!readOnly && env[NAMES.consentFileEnv] === undefined && isManagedProject(p)) return ok(undefined);
   const remaining = deadlineOf(budgetMs, deps.clock ?? (() => performance.now()));
-  if (remaining === undefined) return nothing();
+  if (remaining === undefined) return ok(undefined);
   const { archive } = deps;
   // A project that never installed curation has no record: the hook ends here, before any other read.
-  if (!archive.readAnchorSibling(p, INSTALL_RECORD_NAME).ok) return nothing();
-  const trusted: Trusted = { p, archive };
+  if (!archive.readAnchorSibling(p, INSTALL_RECORD_NAME).ok) return ok(undefined);
   // A project with no curation folder has no store, no index and nothing to start.
-  const present = curationFolderExists(trusted.p, archive);
+  const present = curationFolderExists(p, archive);
   if (!present.ok) return present;
-  if (!present.value) return nothing();
+  return ok(present.value ? { trusted: { p, archive }, remaining } : undefined);
+}
+
+/** The index text for a reader that is no hook, after the checks of a hook. It reads no store and starts nothing. */
+export function lessonsText(p: ProjectRef, deps: Pick<HookDeps, 'archive' | 'env'>): Result<string | undefined> {
+  const entered = enter(p, envOf(deps), CURATION_HOOK_BUDGET_MS, deps, false);
+  if (!entered.ok) return entered;
+  return entered.value === undefined ? ok(undefined) : loadIndexText(p, deps.archive);
+}
+
+/**
+ * The start of the note job by the server of another agent, at its start and at its end: the checks and the trigger of
+ * a hook of that event. It loads no note.
+ */
+export function startNoteJob(event: 'SessionStart' | 'SessionEnd', p: ProjectRef, deps: HookDeps): Result<void> {
+  const env = envOf(deps);
+  const entered = enter(p, env, CURATION_HOOK_BUDGET_MS, deps, false);
+  if (!entered.ok) return entered;
+  return entered.value === undefined ? ok(undefined) : trigger(event, entered.value.trusted, deps, env, entered.value.remaining);
+}
+
+function handle(event: HookEvent, payload: HookPayload, p: ProjectRef, budgetMs: number, deps: HookDeps, readOnly: boolean): Outcome {
+  if (!SERVED.has(event)) return nothing();
+  const env = envOf(deps);
+  const entered = enter(p, env, budgetMs, deps, readOnly);
+  if (!entered.ok) return entered;
+  if (entered.value === undefined) return nothing();
+  const { trusted, remaining } = entered.value;
   // The load is a small bounded read, so a slow step before it never costs a session its notes.
   const loaded = load(event, payload, trusted, deps.entry);
   const started = !readOnly && remaining() > 0 ? trigger(event, trusted, deps, env, remaining) : ok(undefined);

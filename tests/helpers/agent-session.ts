@@ -1,12 +1,19 @@
 // Sessions of other agents with invented text, stored through the ingest. For the tests of copies and of forget.
+import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { parseAddedAgent, parseAgentKey } from '@internal/contract';
-import type { PromptMark, ProjectRef } from '@internal/contract';
+import type { PromptMark, ProjectRef, SessionId } from '@internal/contract';
 import type { FormRow, FormSession } from '../../packages/archive/src/agents/form.js';
 import { ingestSession } from '../../packages/archive/src/agents/ingest.js';
 import type { IngestOptions, IngestResult } from '../../packages/archive/src/agents/ingest.js';
 import { toolUseOf } from '../../packages/archive/src/agents/tools.js';
+import { storePath } from '../../packages/archive/src/guards.js';
+import { createIndexer } from '../../packages/archive/src/index/writer.js';
 import { redactText } from '../../packages/archive/src/redact/engine.js';
 import type { RedactionRunner } from '../../packages/archive/src/redact/runner.js';
+import { findHeader } from '../../packages/archive/src/store/headers.js';
+import { STATE_PATH, pathsForHeader } from '../../packages/archive/src/store/paths.js';
+import { raiseRecordGeneration } from '../../packages/archive/src/store/state.js';
 import { unwrap } from './archive-project.js';
 import { formSource } from './form-source.js';
 
@@ -84,4 +91,48 @@ export function agentSource(folder: string, spec: AgentSpec): ReturnType<typeof 
 
 export async function agentSession(p: ProjectRef, spec: AgentSpec, options: Partial<IngestOptions> = {}): Promise<IngestResult> {
   return unwrap(await ingestSession(p, agentSource(p.root, spec), { runner: linearRunner, ...options }));
+}
+
+/** Each stored file that a write of the session can touch: its inode, its time and its text. */
+export function storedFiles(p: ProjectRef, sessionId: SessionId): Readonly<Record<string, readonly [number, number, string]>> {
+  const paths = unwrap(pathsForHeader(unwrap(findHeader(p, sessionId))));
+  const { events, side, source, header } = paths;
+  return Object.fromEntries(Object.entries({ events, side, source, header, state: STATE_PATH }).map(([name, path]) => {
+    const file = storePath(p, path);
+    const { ino, mtimeMs } = statSync(file);
+    return [name, [ino, mtimeMs, readFileSync(file, 'utf8')] as const];
+  }));
+}
+
+/** The names of the files of `storedFiles` that were written since `before`. */
+export function writtenSince(
+  p: ProjectRef, sessionId: SessionId, before: ReturnType<typeof storedFiles>,
+): readonly string[] {
+  return Object.entries(storedFiles(p, sessionId))
+    .filter(([name, now]) => !isDeepStrictEqual(before[name], now))
+    .map(([name]) => name);
+}
+
+/**
+ * Store a session and take its files away again. `put` puts them back and raises the record generation, as the write of
+ * a reader does. A test uses it at a step that can not wait for a reader.
+ */
+export async function agentSessionLater(
+  p: ProjectRef, spec: AgentSpec,
+): Promise<{ readonly sessionId: SessionId; readonly put: () => void }> {
+  const { sessionId } = await agentSession(p, spec, { indexer: createIndexer() });
+  const paths = unwrap(pathsForHeader(unwrap(findHeader(p, sessionId))));
+  const files = [paths.header, paths.events, paths.source, paths.side].map(path => {
+    const file = storePath(p, path);
+    const bytes = readFileSync(file);
+    rmSync(file);
+    return { file, bytes };
+  });
+  return {
+    sessionId,
+    put: () => {
+      unwrap(raiseRecordGeneration(p));
+      for (const { file, bytes } of files) writeFileSync(file, bytes, { mode: 0o600 });
+    },
+  };
 }

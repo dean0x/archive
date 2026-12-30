@@ -141,6 +141,9 @@ export type PromptMark = (typeof PROMPT_MARKS)[number];
 /** The most pieces that one stored prompt has. */
 export const PROMPT_PIECES_MAX = 4;
 
+/** The most bytes of one input of `archive add`. The command stops its read here, and the form refuses more. */
+export const ADD_MAX_INPUT_BYTES = 16 * 1024 * 1024;
+
 /** The first and the last seq of a run of events. */
 export type SeqRange = readonly [first: number, last: number];
 export type PromptEntry = readonly [seq: number, pieces: number, mark: PromptMark];

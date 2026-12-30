@@ -33,7 +33,7 @@ export async function runDoctor(context: CommandContext): Promise<CommandResult>
   const stderr: string[] = [];
   const reports: { name: string; value: unknown }[] = [];
   let curationSetup: string | undefined;
-  let note: string | undefined;
+  const notes: string[] = [];
   for (const registration of context.registry) {
     const report = await registration.doctor(project.value);
     if (!report.ok) {
@@ -56,11 +56,12 @@ export async function runDoctor(context: CommandContext): Promise<CommandResult>
       stdout.push(`${name}: ${JSON.stringify(value, null, 2)}`);
       continue;
     }
-    const { storeNote, ...fields } = value as Record<string, unknown>;
-    if (typeof storeNote === 'string') note = storeNote;
+    const { storeNote, storeWriteNote, otherAgentsNotes, hookNote, ...fields } = value as Record<string, unknown>;
+    const others = Array.isArray(otherAgentsNotes) ? otherAgentsNotes as unknown[] : [];
+    notes.push(...[storeNote, storeWriteNote, ...others, hookNote].filter(note => typeof note === 'string'));
     const summary = fields.setup === 'ok' && curationSetup !== undefined ? { ...fields, setup: curationSetup } : fields;
     stdout.push(`${name}: ${JSON.stringify(summary, null, 2)}`);
   }
-  if (note !== undefined) stdout.push(note);
+  stdout.push(...notes);
   return { exitCode: stderr.length === 0 ? 0 : 1, stdout, stderr };
 }

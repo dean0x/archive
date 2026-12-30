@@ -1,0 +1,172 @@
+import { realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { err, ok, parseAgentKey } from '@internal/contract';
+import type { AgentKey, Result } from '@internal/contract';
+import { listSourceDir, statPath } from '../fsx.js';
+import { codexSource, readCodexThread } from './codex.js';
+import type { FormSource } from './form.js';
+
+/**
+ * For each agent with a reader: how to list its source files and group them to sessions, how to read the first facts
+ * of a session, and how to make its source. The modules that start the worker do not load this list, so `table.ts`
+ * does not import it.
+ */
+
+export interface ListLimits {
+  /** The most levels below a place of an agent. */
+  readonly depth: number;
+  /** The most folders that one listing opens. */
+  readonly folders: number;
+  /** The most session files that one listing gives. */
+  readonly files: number;
+}
+
+export const LIST_LIMITS: ListLimits = Object.freeze({ depth: 4, folders: 10_000, files: 40_000 });
+const MAX_FOLDER_ENTRIES = 100_000;
+
+export interface ListedFile {
+  readonly path: string;
+  readonly name: string;
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+export interface ListedSession {
+  /** The id of the session as the names of its files give it. A parent is found by it. */
+  readonly id: string;
+  /** The first file of the session comes first. */
+  readonly files: readonly ListedFile[];
+}
+
+export interface Listing {
+  readonly sessions: readonly ListedSession[];
+  /** True if something was not listed: a limit was reached, or a folder could not be read. */
+  readonly limited: boolean;
+}
+
+/** What the start of a session says, and nothing else of it. */
+export interface SessionHead {
+  readonly nativeId: string;
+  /** The first folder of the session. */
+  readonly folder: string;
+  readonly startedAt: string;
+  /** The sessions that it comes from: the one that started it, and the one that it is a copy of. */
+  readonly parents: readonly string[];
+}
+
+export interface AgentReader {
+  readonly agent: AgentKey;
+  list(places: readonly string[], limits: ListLimits): Result<Listing>;
+  head(session: ListedSession, key: Buffer): Result<SessionHead>;
+  source(session: ListedSession, key: Buffer): Result<FormSource>;
+  /** The name of the file that made `head` or `source` give `INPUT_TOO_LARGE`, else `undefined`. */
+  tooLarge(session: ListedSession, key: Buffer): string | undefined;
+}
+
+export interface FileList {
+  readonly files: readonly ListedFile[];
+  readonly limited: boolean;
+}
+
+/**
+ * The regular files below the places that `matches` accepts. A place itself may be a link, as the config folder of
+ * Claude Code may be. A link below a place is never followed. Names come in reverse order, so that a limit keeps the
+ * latest dated folders.
+ */
+export function listFiles(places: readonly string[], matches: (name: string) => boolean, limits: ListLimits): FileList {
+  const files: ListedFile[] = [];
+  let folders = 0;
+  let limited = false;
+  const walk = (folder: string, depth: number): void => {
+    if (folders >= limits.folders) {
+      limited = true;
+      return;
+    }
+    folders += 1;
+    const names = listSourceDir(folder, MAX_FOLDER_ENTRIES);
+    if (!names.ok) {
+      limited ||= names.error.code !== 'NOT_FOUND';
+      return;
+    }
+    for (const name of names.value.toSorted().toReversed()) {
+      const path = join(folder, name);
+      const stat = statPath(path);
+      if (!stat.ok || stat.value === undefined) continue;
+      if (stat.value.isDirectory()) {
+        if (depth + 1 < limits.depth) walk(path, depth + 1);
+        else limited = true;
+      } else if (stat.value.isFile() && matches(name)) {
+        if (files.length >= limits.files) {
+          limited = true;
+          return;
+        }
+        files.push({ path, name, size: Number(stat.value.size), mtimeMs: Number(stat.value.mtimeMs) });
+      }
+    }
+  };
+  for (const place of places) {
+    let real: string;
+    try {
+      real = realpathSync(place);
+    } catch {
+      continue;
+    }
+    walk(real, 0);
+  }
+  return { files, limited };
+}
+
+const ROLLOUT = /^rollout-.*\.jsonl(?:\.zst)?$/u;
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+/** The id of the thread, then the id of a revert file. */
+const THREAD_FILE = new RegExp(`(${UUID})(_${UUID})?\\.jsonl(?:\\.zst)?$`, 'u');
+
+const plainName = (name: string): string => (name.endsWith('.zst') ? name.slice(0, -'.zst'.length) : name);
+const isRevert = (name: string): boolean => THREAD_FILE.exec(name)?.[2] !== undefined;
+const order = (file: ListedFile): string => `${isRevert(file.name) ? 1 : 0}${file.name}`;
+
+/** One entry for each thread. A file that is there twice, for example plain and compressed, is taken one time. */
+function threads(files: readonly ListedFile[]): readonly ListedSession[] {
+  const found = new Map<string, Map<string, ListedFile>>();
+  for (const file of files) {
+    const plain = plainName(file.name);
+    const id = THREAD_FILE.exec(file.name)?.[1] ?? plain;
+    const own = found.get(id) ?? new Map<string, ListedFile>();
+    found.set(id, own);
+    const present = own.get(plain);
+    if (present === undefined || (present.name !== plain && file.name === plain)) own.set(plain, file);
+  }
+  return [...found].map(([id, own]) => ({ id, files: [...own.values()].toSorted((a, b) => (order(a) < order(b) ? -1 : 1)) }));
+}
+
+const codexReader = (agent: AgentKey): AgentReader => ({
+  agent,
+  list(places, limits) {
+    const { files, limited } = listFiles(places, name => ROLLOUT.test(name), limits);
+    return ok({ sessions: threads(files), limited });
+  },
+  head(session, key) {
+    const [first] = session.files;
+    // A revert file says nothing about the first folder of its thread.
+    if (first === undefined || isRevert(first.name)) return err('BAD_INPUT');
+    const thread = readCodexThread(first.path, key);
+    if (!thread.ok) return thread;
+    const { nativeId, cwd, startedAt, parentId, forkedFrom } = thread.value;
+    const parents = [...new Set([parentId, forkedFrom])].filter(id => id !== null && id !== nativeId);
+    return ok({ nativeId, folder: cwd, startedAt, parents: parents as string[] });
+  },
+  source(session, key) {
+    return codexSource({ files: session.files.map(file => file.path), key });
+  },
+  tooLarge(session, key) {
+    return session.files.find(file => {
+      if (!file.name.endsWith('.zst')) return false;
+      const thread = readCodexThread(file.path, key);
+      return !thread.ok && thread.error.code === 'INPUT_TOO_LARGE';
+    })?.name;
+  },
+});
+
+const codexKey = parseAgentKey('codex');
+
+export const AGENT_READERS: readonly AgentReader[] = Object.freeze(codexKey.ok ? [codexReader(codexKey.value)] : []);

@@ -5,9 +5,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `archive add` stores one session of another agent from stdin: one JSON object for each line, with a limit of 16 MiB and 5,000 lines for a send, and of 200 sessions and 64 MiB for a project in one day. A second send adds only the new lines.
+- `archive add --held <session id>` lets one held session in. If the session came from `archive add`, send it again.
+- `archive forget` also takes the name that another agent gave to its session. It holds back a later session of another agent with two messages in a row of the forgotten one.
+- A stand-alone project gets the file `agents.json` in its archive store. The file names the agents whose sessions the project takes. If its `off` list names an agent, `archive add` refuses the sessions of that agent.
+- The capture worker can find and read session files of other agents. No other agent is active in this version, so the worker still reads only the sessions of Claude Code.
+- `archive doctor` gives the number of sessions of other agents that are not stored because their folder is gone and its project is not known.
+- `archive doctor` names each agent that the `off` list of `agents.json` turns off. The archive stores no sessions of such an agent, makes no entry in it, and gives it nothing, also no search.
+- `archive doctor` says in one line when the store can not be written.
+- `archive mcp --agent <name>` is the MCP server for another agent. No other agent is active in this version, so it completes the handshake and offers no tools.
+- `archive hook SessionStart --agent <name>` is the start hook for another agent. No other agent is active in this version, so it does nothing.
+- `archive recall` and the MCP tools show the agent of a session from `archive add` in the last field of a header line. A row that the agent took back has the mark `undone`, and a row with a later version has the mark `replaced`. `archive recall show` also prints the id that the agent gave to the session.
+
+### Changed
+
+- The hooks of the archive work only for Claude Code. If another program runs the hooks in the settings of Claude Code, they do nothing. The proof is the path of the session file that Claude Code sends. If an event has no such path, the archive counts it and stores nothing, and `archive doctor` gives the count.
+- If the stored sessions of other agents change before `archive forget` deletes, it makes its list of sessions again, at most three times. After the third list it prints `CONCURRENT_CHANGE` and the archive deletes nothing.
+
 ### Fixed
 
+- At the start of a session, the hook now waits up to three seconds for Git, not one. If the first start of Git after the start of the computer is slow, the session still gets its start text and its capture. A normal start takes no longer than before.
 - `archive redact --rerun` now finishes the other sessions when the `.src.json` file of one session cannot be read. It names that session, keeps its events for a later run and exits with code 1.
+- The rules that `archive redact --rerun` applies now also cover a tool result that Archive reads after the run.
 
 ## [0.2.5] - 2026-12-29
 

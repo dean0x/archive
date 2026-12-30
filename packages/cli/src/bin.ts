@@ -65,7 +65,7 @@ function ignoreClosedPipe(stream: NodeJS.WriteStream): void {
   });
 }
 
-const [, , command, event, extra] = process.argv;
+const [, , command, event, extra, agent] = process.argv;
 // The hook handles its own output, and the workers print nothing.
 if (command !== 'hook' && command !== NAMES.captureWorkerCommand && command !== NAMES.curationWorkerCommand) {
   ignoreClosedPipe(process.stdout);
@@ -96,9 +96,11 @@ if (help !== undefined) {
     if (process.env[NAMES.internalEnv] !== '1' && extra === undefined) enableHookCache(process.env[NAMES.consentFileEnv]);
     const { readStdin } = await import('./stdin.js');
     const input = await readStdin(process.stdin);
-    if (process.env[NAMES.internalEnv] === '1' || extra !== undefined) process.exit(0);
-    const { runHook } = await import('./hook.js');
-    exitHook(await runHook(event, input));
+    // The one form with more words is `hook SessionStart --agent <key>`, the start hook in another agent.
+    const forAgent = event === 'SessionStart' && extra === '--agent' && process.argv.length === 6;
+    if (process.env[NAMES.internalEnv] === '1' || (extra !== undefined && !forAgent)) process.exit(0);
+    const { runHook, runAgentHook } = await import('./hook.js');
+    exitHook(await (forAgent && agent !== undefined ? runAgentHook(agent, input) : runHook(event, input)));
   } catch {
     process.exit(0);
   }
@@ -124,12 +126,29 @@ if (help !== undefined) {
     process.stderr.write(`${result.error.code}: ${result.error.message}\n`);
     process.exitCode = 1;
   }
+} else if (command === 'add') {
+  // `add` reads one session from stdin. Its module loads here, so a hook process never loads it.
+  try {
+    const { runAdd } = await import('./commands/add.js');
+    const outcome = await runAdd(process.argv.slice(3), {
+      cwd: process.cwd(), env: process.env, entry: process.argv[1], input: process.stdin,
+    });
+    write(process.stdout, outcome.stdout);
+    write(process.stderr, outcome.stderr);
+    process.exitCode = outcome.exitCode;
+  } catch {
+    process.stderr.write(`INTERNAL: ${ERROR_MESSAGES.INTERNAL}\n`);
+    process.exitCode = 1;
+  }
 } else if (command === 'mcp') {
   // Claude Code starts the server and talks to it over stdin and stdout. Its module loads here, so a hook process never
   // loads the MCP code. A refusal goes to stderr only: stdout carries protocol messages and nothing else.
   try {
     const { runMcpCommand } = await import('./commands/mcp.js');
-    const outcome = await runMcpCommand(process.argv.slice(3), { env: process.env, input: process.stdin, output: process.stdout });
+    const outcome = await runMcpCommand(process.argv.slice(3), {
+      env: process.env, input: process.stdin, output: process.stdout, entry: process.argv[1],
+      stop: () => process.stdin.destroy(),
+    });
     write(process.stderr, outcome.stderr);
     process.exitCode = outcome.exitCode;
   } catch {

@@ -1,18 +1,24 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { arch, platform, release } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { arch, homedir, platform, release } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkActiveProject, listSessions } from '@internal/archive';
 import { HOOK_EVENTS, NAMES, parseJson, parseQueueItem } from '@internal/contract';
 import type { HookEvent, ProjectRef } from '@internal/contract';
+import { wakeRaised } from '../../../archive/src/agents/wake.js';
 import { sessionStartContext } from '../../../archive/src/handlers.js';
 import { shellQuote } from '../../../archive/src/install/hook-command.js';
 import { DEVFLOW_DIR } from '../../../curation/src/core/devflow-config.js';
 import { CONTEXT_FRAME } from '../../../curation/src/core/render.js';
 import { afterEach, expect, it } from 'vitest';
+import { activeBin } from '../../../../tests/helpers/active-bin.js';
+import { NOTE, withNotes } from '../../../../tests/helpers/agent-notes.js';
+import { servedProject } from '../../../../tests/helpers/agent-server.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
+import { installFakeAgents } from '../../../../tests/helpers/fake-agent.js';
 import { SESSION } from '../../../../tests/helpers/capture-batch.js';
+import { transcriptPath } from '../../../../tests/helpers/claude-payload.js';
 import { installFakeClaude } from '../../../../tests/helpers/fake-claude.js';
 import { SPAWN_KILL_MS, spawnWithStdin } from '../../../../tests/helpers/spawn.js';
 import { appendSourceFile, jsonl } from '../../../../tests/helpers/transcript.js';
@@ -55,7 +61,7 @@ afterEach(() => {
 function hookRun(root: string, event: HookEvent, internal: boolean): number {
   const start = performance.now();
   const outcome = spawnWithStdin(process.execPath, [bin, 'hook', event], {
-    input: JSON.stringify({ hook_event_name: event, session_id: SESSION, agent_id: null }),
+    input: JSON.stringify({ hook_event_name: event, session_id: SESSION, agent_id: null, transcript_path: transcriptPath(SESSION) }),
     cwd: root,
     env: { ...process.env, [NAMES.claudeProjectDirEnv]: root, [NAMES.internalEnv]: internal ? '1' : undefined },
   });
@@ -149,6 +155,43 @@ it(`exits the spawn hook path within ${SPAWN_P95_LIMIT_MS} ms at p95 over ${WARM
   expect(p95(warm)).toBeLessThanOrEqual(SPAWN_P95_LIMIT_MS);
 }, SPAWN_TEST_TIMEOUT_MS);
 
+// The start hook in another agent, as a copy of the built bin with that agent active. Each run reads the notes, raises
+// the wake flag and starts a worker. The next run starts when a worker has taken the flag and has gone.
+it(`exits the start hook of another agent within ${SPAWN_P95_LIMIT_MS} ms at p95 over ${WARM_RUNS} warm runs`, async () => {
+  const served = servedProject();
+  const fakes = installFakeAgents(['gemini']);
+  const copy = mkdtempSync(join(homedir(), 'active-bin-'));
+  roots.push(served.root, served.home, fakes.dir, copy);
+  withNotes(served);
+  const entry = activeBin(copy, 'gemini-cli');
+  const env = { HOME: served.home, PATH: `${fakes.dir}:/usr/bin:/bin` };
+  const text = `${JSON.stringify({
+    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: `${CONTEXT_FRAME}${NOTE}` },
+  })}\n`;
+  const input = JSON.stringify({ hook_event_name: 'SessionStart', session_id: SESSION, source: 'startup' });
+  const taken = async (): Promise<string> => {
+    for (let step = 0; step < IDLE_STEPS && unwrap(wakeRaised(served.p)); step += 1) {
+      await new Promise(resolve => setTimeout(resolve, IDLE_STEP_MS));
+    }
+    return unwrap(wakeRaised(served.p)) ? `flag kept, ${busyState(served.p.storeDir)}` : waitForIdle(served.p.storeDir);
+  };
+  const samples: number[] = [];
+  for (let run = 0; run <= WARM_RUNS; run += 1) {
+    expect(await taken()).toBe('idle');
+    const start = performance.now();
+    const outcome = spawnWithStdin(process.execPath, [entry, 'hook', 'SessionStart', '--agent', 'gemini-cli'], {
+      input, cwd: served.root, env,
+    });
+    samples.push(performance.now() - start);
+    expect(outcome).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
+    expect(outcome.kind === 'clean' && outcome.stdout === text).toBe(true);
+  }
+  expect(await taken()).toBe('idle');
+  const [cold = Number.POSITIVE_INFINITY, ...warm] = samples;
+  report('start hook of another agent', cold, warm, SPAWN_P95_LIMIT_MS);
+  expect(p95(warm)).toBeLessThanOrEqual(SPAWN_P95_LIMIT_MS);
+}, SPAWN_TEST_TIMEOUT_MS);
+
 const AGENT_ID = 'garden';
 
 function startOutput(entry: string): string {
@@ -200,7 +243,7 @@ it.each(HOOK_EVENTS)('measures managed %s only when the hook does its work', asy
     if (event === 'SessionStart') expect(existsSync(mark)).toBe(false);
     const input = JSON.stringify({
       hook_event_name: event, session_id: sessionId, agent_id: agentId,
-      source: event === 'SessionStart' ? 'startup' : undefined,
+      source: event === 'SessionStart' ? 'startup' : undefined, transcript_path: transcriptPath(sessionId),
     });
     const start = performance.now();
     const result = spawnWithStdin(process.execPath, [entry, 'hook', event], { input, cwd: root, env });

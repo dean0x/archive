@@ -29,8 +29,8 @@ it('puts a claude that fails first on PATH, so that no test reaches the real one
   expect(statSync(join(blocked, 'claude')).mode & 0o111).not.toBe(0);
 });
 
-it('removes the internal and project-root variables that the contract names', () => {
-  for (const name of [NAMES.internalEnv, NAMES.projectRootEnv]) {
+it('removes the variables of a worker that the contract names', () => {
+  for (const name of [NAMES.internalEnv, NAMES.projectRootEnv, NAMES.startReasonEnv]) {
     expect(INHERITED_ENV_NAMES).toContain(name);
     expect(isInheritedOverride(name)).toBe(true);
     expect(envAtImport[name]).toBeUndefined();

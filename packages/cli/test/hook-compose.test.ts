@@ -6,6 +6,7 @@ import { NAMES, err, ok, parseHookPayload } from '@internal/contract';
 import type { HookHandler } from '@internal/contract';
 import { expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { findDirectGit } from '../../archive/src/direct-git.js';
 import { runLifecycleCommand } from '../src/commands/run.js';
@@ -16,7 +17,9 @@ vi.mock('@internal/archive', () => import('../../archive/src/index.js'));
 vi.mock('../../archive/src/direct-git.js', () => ({ findDirectGit: vi.fn() }));
 vi.mock('node:child_process', { spy: true });
 
-const payload = unwrap(parseHookPayload({ hook_event_name: 'SessionStart', session_id: '12345678-1234-4234-8234-123456789abc' }));
+const payload = unwrap(parseHookPayload({
+  hook_event_name: 'SessionStart', session_id: '12345678-1234-4234-8234-123456789abc', transcript_path: transcriptPath(),
+}));
 const project = unwrap(checkActiveProject(initializedRoot()));
 const input = ok(JSON.stringify(payload));
 
@@ -27,7 +30,7 @@ function setup(archive: HookHandler, curation: HookHandler) {
     { name: NAMES.archiveDir, handlers: [archive] },
     { name: NAMES.curationDir, handlers: [curation] },
   ];
-  return { registry, resolveProject, logError };
+  return { registry, resolveProject, logError, countMiss: vi.fn() };
 }
 
 it('resolves the session project once and joins context in registry order', async () => {

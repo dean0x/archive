@@ -82,6 +82,17 @@ export function storedHookParts(command: string, event: HookEvent): HookCommandP
   return hookCommand({ node, entry }, event) === command ? { node, entry } : undefined;
 }
 
+/** The start hook in another agent: the command of the event, with the key of the agent. */
+export function agentHookCommand(parts: HookCommandParts, agent: string): string {
+  return `${hookCommand(parts, 'SessionStart')} --agent ${agent}`;
+}
+
+/** Read the paths of a start hook of another agent, in the exact format that we write. */
+export function storedAgentHookParts(command: string, agent: string): HookCommandParts | undefined {
+  const tail = ` --agent ${agent}`;
+  return command.endsWith(tail) ? storedHookParts(command.slice(0, -tail.length), 'SessionStart') : undefined;
+}
+
 /** The entries for the union of the events that the handler lists need. Every handler runs for every event. */
 export function hookSpecs(parts: HookCommandParts): readonly HookSpec[] {
   return HOOK_EVENTS.map(event => ({ event, command: hookCommand(parts, event), timeout: HOOK_TIMEOUT_SECONDS }));

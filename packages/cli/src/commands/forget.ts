@@ -10,6 +10,8 @@ import type { CommandResult } from './types.js';
 
 /** The most sessions that one forget takes. It equals the bound of the archive forget, so a list is refused before any participant runs. */
 export const MAX_FORGET_IDS = 1_000;
+/** The most plans that one forget makes. A store that changes next to each of them gives `CONCURRENT_CHANGE`. */
+export const MAX_FORGET_PLANS = 3;
 /** The time that each scan of `forget --match` may take: the archive scan and each participant get the same value. */
 export const MATCH_BUDGET_MS = 30_000;
 /** The most ids of sessions with no known parent that one line lists. */
@@ -142,13 +144,55 @@ function stayingLines(plan: ForgetPlan): readonly string[] {
   ];
 }
 
+/** The result of one plan and its forget. `changed` says that the archive gave `CONCURRENT_CHANGE`. */
+interface Attempt {
+  readonly result: CommandResult;
+  readonly changed: boolean;
+}
+
+const ended = (result: CommandResult): Attempt => ({ result, changed: false });
+
+async function forgetPlan(
+  p: ProjectRef, names: readonly string[], participants: readonly ForgetParticipant[],
+): Promise<Attempt> {
+  const planned = await planForget(p, names);
+  if (!planned.ok) return ended(failure(planned.error.code));
+  const plan = planned.value;
+  if (plan.kind === 'ambiguous') {
+    return ended({ exitCode: 1, stdout: [], stderr: [AMBIGUOUS, ...plan.fits.map(id => `session ${id}#1`)] });
+  }
+  if (plan.sessions.length > MAX_FORGET_IDS) return ended(failure('INPUT_TOO_LARGE'));
+  const stopped = (code: ErrorCode): CommandResult => ({ ...failure(code), stdout: subagentLines(plan) });
+  const prepared = prepareAll(p, participants, plan.sessions);
+  if (!prepared.ok) return ended(stopped(prepared.error.code));
+  const archived = await forgetSessions(p, plan.sessions, { names, plan });
+  const completed = completeAll(p, prepared.value, { ok: archived.ok });
+  if (!archived.ok) {
+    return { result: stopped(archived.error.code), changed: archived.error.code === 'CONCURRENT_CHANGE' };
+  }
+  if (!completed.ok) return ended(stopped(completed.error.code));
+  const unrecognized = (archived.value.unrecognized ?? []).map(id =>
+    `a later copy is not recognized: ${id}. Its .agent.json file could not be read.`);
+  const warnings = [...unrecognized, ...stayingLines(plan)];
+  return ended({
+    exitCode: warnings.length === 0 ? 0 : 1,
+    stdout: [
+      `forgot ${counted(archived.value.sessions, 'session')}`, ...subagentLines(plan), ...warnings,
+      ...sourceNotices(plan.agents),
+    ],
+    stderr: [],
+  });
+}
+
 /**
  * `forget <name>...` (contract 9.1a, 7.5). A name is a session id or a native id. The plan adds each certain copy that
  * holds imported turns only, and the subagent sessions below each session that it deletes. A session that stays and can
  * hold text of them is named, and so is a deleted session whose later copy is not recognized; the exit code is then 1.
  * The order is the one of the contract: `prepare` of every participant with the final ids, then the archive forget, then
  * `complete` of every prepared participant with the outcome of the archive. Each module loads first, so a failed load
- * stops the run before any participant or the archive acts. A retry after any failure runs every step again; the archive
+ * stops the run before any participant or the archive acts. A store that no longer gives the plan makes the archive
+ * delete nothing, and all these steps run again with a new plan: the command asks no question, so no person has seen
+ * the old one. The output is that of the last plan. A retry after any failure runs every step again; the archive
  * finishes a delete that stopped.
  */
 async function forgetIds(args: readonly string[], context: ForgetContext): Promise<CommandResult> {
@@ -156,35 +200,13 @@ async function forgetIds(args: readonly string[], context: ForgetContext): Promi
   if (!names.ok) return failure(names.error.code);
   const project = checkActiveProject(context.cwd);
   if (!project.ok) return failure(project.error.code);
-  const p = project.value;
   const registry = context.registry ?? defaultRegistry;
   const modules = await loadRegistrations(registry);
   if (!modules.ok) return failure(modules.error.code);
-  const planned = await planForget(p, names.value);
-  if (!planned.ok) return failure(planned.error.code);
-  const plan = planned.value;
-  if (plan.kind === 'ambiguous') {
-    return { exitCode: 1, stdout: [], stderr: [AMBIGUOUS, ...plan.fits.map(id => `session ${id}#1`)] };
-  }
-  if (plan.sessions.length > MAX_FORGET_IDS) return failure('INPUT_TOO_LARGE');
-  const stopped = (code: ErrorCode): CommandResult => ({ ...failure(code), stdout: subagentLines(plan) });
-  const prepared = prepareAll(p, forgetParticipants(registry), plan.sessions);
-  if (!prepared.ok) return stopped(prepared.error.code);
-  const archived = await forgetSessions(p, plan.sessions);
-  const completed = completeAll(p, prepared.value, { ok: archived.ok });
-  if (!archived.ok) return stopped(archived.error.code);
-  if (!completed.ok) return stopped(completed.error.code);
-  const unrecognized = (archived.value.unrecognized ?? []).map(id =>
-    `a later copy is not recognized: ${id}. Its .agent.json file could not be read.`);
-  const warnings = [...unrecognized, ...stayingLines(plan)];
-  return {
-    exitCode: warnings.length === 0 ? 0 : 1,
-    stdout: [
-      `forgot ${counted(archived.value.sessions, 'session')}`, ...subagentLines(plan), ...warnings,
-      ...sourceNotices(plan.agents),
-    ],
-    stderr: [],
-  };
+  const once = (): Promise<Attempt> => forgetPlan(project.value, names.value, forgetParticipants(registry));
+  let attempt = await once();
+  for (let plans = 1; attempt.changed && plans < MAX_FORGET_PLANS; plans += 1) attempt = await once();
+  return attempt.result;
 }
 
 function parseRegex(args: readonly string[]): Result<RegExp> {

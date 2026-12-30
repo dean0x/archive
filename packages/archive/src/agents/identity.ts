@@ -22,6 +22,7 @@ export interface EventRow {
 const SESSION_LABEL = 'archive-session-v1';
 const EVENT_LABEL = 'archive-event-v1';
 const PROMPT_LABEL = 'archive-prompt-v1';
+const CACHE_LABEL = 'archive-agents-cache-v1';
 /** A shorter prompt gives no digest: two sessions can hold it by chance. */
 const PROMPT_DIGEST_MIN_CHARS = 20;
 const HMAC_KEY_BYTES = 32;
@@ -118,6 +119,11 @@ export function promptDigest(key: Buffer, text: string): string | undefined {
   const plain = stripEncoded(text).text;
   if (plain === REDACTION_DROP.text || Array.from(plain).length < PROMPT_DIGEST_MIN_CHARS) return undefined;
   return createHmac('sha256', key).update(framed([PROMPT_LABEL, plain])).digest('hex');
+}
+
+/** A keyed digest for the cache of the scan, so that the cache names no session, folder or file of its parts. */
+export function cacheDigest(key: Buffer, parts: readonly string[]): string {
+  return createHmac('sha256', key).update(framed([CACHE_LABEL, ...parts])).digest('hex').slice(0, DIGEST_CHARS);
 }
 
 /** The `source_uid` of an event: the hash of its row and the occurrence of that hash. */

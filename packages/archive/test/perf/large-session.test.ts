@@ -78,7 +78,7 @@ interface ChildEnd {
 
 function runWorker(p: ProjectRef): Promise<ChildEnd> {
   const start = performance.now();
-  const env = { ...workerEnv(process.env, p.root), WORKER_METER_FILE: meterFile };
+  const env = { ...workerEnv(process.env, p.root, 'hook'), WORKER_METER_FILE: meterFile };
   const child = spawn(
     process.execPath,
     ['--disable-warning=ExperimentalWarning', '--import', meterPreload, bin, NAMES.captureWorkerCommand],
