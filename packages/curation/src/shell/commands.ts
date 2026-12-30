@@ -325,7 +325,7 @@ function promoteReport(
 ): PromoteReport {
   return outcome.kind === 'conflict'
     ? conflictReport(p, itemId, outcome, deps)
-    : Object.freeze({ kind: 'promoted', itemId, slug: outcome.slug, path: outcome.path, text: outcome.text });
+    : Object.freeze({ ...outcome, itemId });
 }
 
 function promoteOnce(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<PromoteReport> {

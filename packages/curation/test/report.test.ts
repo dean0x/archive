@@ -2,10 +2,10 @@ import { err, ok } from '@internal/contract';
 import type { ArchiveEvent } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
 import {
-  buildShow, buildStatus, formatPurge, formatShow, formatStatus, goneSource, notInstalled, openRunnerLine, sumOtherAgents,
-  viewSource,
+  buildShow, buildStatus, formatPromote, formatPurge, formatShow, formatStatus, goneSource, notInstalled, openRunnerLine,
+  sumOtherAgents, viewSource,
 } from '../src/core/report.js';
-import type { StatusInput, StoredItemInput } from '../src/core/report.js';
+import type { SecondSkill, StatusInput, StoredItemInput } from '../src/core/report.js';
 import type { ItemId } from '../src/core/schema.js';
 
 const TOKEN = 'token-aaaaaaaaaaaaaaaa';
@@ -147,6 +147,24 @@ function stored(over: Partial<StoredItemInput> = {}): StoredItemInput {
     sources: [], ...over,
   };
 }
+
+describe('promote report', () => {
+  const first = 'promoted a-abc123def456 as .claude/skills/a/SKILL.md';
+  const second = '.agents/skills/a/SKILL.md';
+
+  it.each<readonly [SecondSkill, string]>([
+    [{ state: 'written', path: second }, `also as ${second}`],
+    [{ state: 'kept', path: second }, '.agents/skills/a is not changed: it holds other content'],
+    [{ state: 'failed', path: second, code: 'UNTRUSTED_FILE' }, `${second} is not written: UNTRUSTED_FILE`],
+  ])('says what became of the second skill file: %o', (copy, line) => {
+    const text = formatPromote({
+      kind: 'promoted', itemId: 'a-abc123def456', slug: 'a', path: '.claude/skills/a/SKILL.md', text: 'skill text\n',
+      second: copy,
+    });
+
+    expect(text).toBe([first, line, '', 'skill text\n'].join('\n'));
+  });
+});
 
 describe('source view', () => {
   it('shows the head commit of an event that the archive holds, and never the event text', () => {

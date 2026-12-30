@@ -834,8 +834,14 @@ describe('the promote command', () => {
 
     expect(report).toEqual({
       kind: 'promoted', itemId: itemId('alpha'), slug: skill.plan.slug, path: `.claude/skills/${skill.plan.slug}/SKILL.md`,
-      text: skill.plan.text,
+      text: skill.plan.text, second: { state: 'written', path: `.agents/skills/${skill.plan.slug}/SKILL.md` },
     });
+    expect(formatPromote(report).split('\n').slice(0, 3)).toEqual([
+      `promoted ${itemId('alpha')} as .claude/skills/${skill.plan.slug}/SKILL.md`,
+      `also as .agents/skills/${skill.plan.slug}/SKILL.md`,
+      '',
+    ]);
+    expect(formatPromote(report).split(skill.plan.text)).toHaveLength(2);
     expect(readFileSync(skill.file, 'utf8')).toBe(skill.plan.text);
     expect(formatPromote(report)).toContain(skill.plan.text);
     expect(itemRow(env, 'alpha')).toMatchObject({ state: 'promoted' });

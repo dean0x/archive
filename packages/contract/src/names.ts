@@ -53,7 +53,10 @@ export const NAMES = Object.freeze({
   gitWorktreesDir: 'worktrees',
   claudeDir: '.claude',
   claudeProjectsDir: 'projects',
-  claudeSkillsDir: 'skills',
+  /** The folder of a project that other agents read their skills from. */
+  agentsDir: '.agents',
+  /** The folder of the skills, in the folder of Claude Code and in the one of other agents. */
+  skillsDir: 'skills',
   settingsLocal: 'settings.local.json',
   subagentsDir: 'subagents',
   subagentPrefix: 'agent-',

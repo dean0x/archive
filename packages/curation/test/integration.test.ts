@@ -298,7 +298,7 @@ describe('the two project checks on a real archive', () => {
     const env = setup();
     expect(archive.checkClaudeDir(env.root)).toEqual(ok(undefined));
     const claude = join(env.root, NAMES.claudeDir);
-    mkdirSync(join(claude, NAMES.claudeSkillsDir), { recursive: true, mode: 0o700 });
+    mkdirSync(join(claude, NAMES.skillsDir), { recursive: true, mode: 0o700 });
     writeFileSync(join(claude, NAMES.settingsLocal), '{}', { mode: 0o600 });
     expect(archive.checkClaudeDir(env.root)).toEqual(ok(undefined));
 

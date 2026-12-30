@@ -227,7 +227,7 @@ export function checkClaudeDir(root: string, stat?: PathStat): Result<void> {
     } catch {
       return failure;
     }
-    const skills = ownerPath(join(claude, NAMES.claudeSkillsDir), 'directory', stat);
+    const skills = ownerPath(join(claude, NAMES.skillsDir), 'directory', stat);
     const local = ownerPath(join(claude, NAMES.settingsLocal), 'file', stat);
     if (!skills.ok || !local.ok) return failure;
   }

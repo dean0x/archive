@@ -1,4 +1,4 @@
-import type { ArchiveEvent, Result } from '@internal/contract';
+import type { ArchiveEvent, ErrorCode, Result } from '@internal/contract';
 import { DAILY_USAGE_UNAVAILABLE } from './daily-budget.js';
 import type { DailyUsage } from './daily-budget.js';
 import type { ConflictReason } from './promote.js';
@@ -436,6 +436,18 @@ export function formatMutation(report: MutationReport): string {
 // ---- promote ----
 
 /**
+ * What became of the second skill file, the one that other agents read. It never changes what became of the
+ * promotion.
+ */
+export type SecondSkill =
+  /** The file is there with the bytes of the skill: this call made it, or it was there. */
+  | { readonly state: 'written'; readonly path: string }
+  /** The folder holds other content, and nothing in it changed. */
+  | { readonly state: 'kept'; readonly path: string }
+  /** The file is not written, or it is not proven to be on disk. */
+  | { readonly state: 'failed'; readonly path: string; readonly code: ErrorCode };
+
+/**
  * What a promotion did. A conflict and a dropped record are data for the user, not failures of the call: the
  * caller prints them, and a conflict needs the user to act.
  */
@@ -448,6 +460,7 @@ export type PromoteReport =
     readonly path: string;
     /** The full text of the skill file, for the terminal of the user. */
     readonly text: string;
+    readonly second: SecondSkill;
   }
   | { readonly kind: 'conflict'; readonly itemId: string; readonly reason: ConflictReason; readonly path: string }
   /** The folder that an earlier promotion recorded is gone. The record is removed and no file was touched. */
@@ -461,11 +474,24 @@ const CONFLICT_TEXT: Readonly<Record<ConflictReason, string>> = {
   foreign: 'the folder holds an entry that this module did not write',
 };
 
+function secondLine(second: SecondSkill): string {
+  switch (second.state) {
+    case 'written': return `also as ${second.path}`;
+    // The folder of the skill is what stays, so the line names it.
+    case 'kept': return `${second.path.slice(0, second.path.lastIndexOf('/'))} is not changed: it holds other content`;
+    case 'failed': return `${second.path} is not written: ${second.code}`;
+    default: {
+      const exhaustive: never = second;
+      return exhaustive;
+    }
+  }
+}
+
 /** The terminal text of a promote report. A promoted skill prints in full. */
 export function formatPromote(report: PromoteReport): string {
   switch (report.kind) {
     case 'promoted':
-      return [`promoted ${report.itemId} as ${report.path}`, '', report.text].join('\n');
+      return [`promoted ${report.itemId} as ${report.path}`, secondLine(report.second), '', report.text].join('\n');
     case 'conflict':
       return `promotion of ${report.itemId} cannot finish (${report.reason}): ${CONFLICT_TEXT[report.reason]}. ` +
         `Nothing was changed. Path: ${report.path}`;

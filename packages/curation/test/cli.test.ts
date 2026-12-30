@@ -152,7 +152,7 @@ const FOREIGN_SKILL = 'A skill that a user wrote by hand.\n';
 function strandWithForeignSkill(env: StoreEnv): string {
   const fields = ruleItem('alpha', 'lesson', 'Keep alpha in view.').fields;
   const plan = good(planPromotion({ state: 'active', fields }, archive.scanSecrets, sha256));
-  const folder = join(env.root, NAMES.claudeDir, NAMES.claudeSkillsDir, plan.slug);
+  const folder = join(env.root, NAMES.claudeDir, NAMES.skillsDir, plan.slug);
   mkdirSync(folder, { recursive: true, mode: 0o755 });
   const file = join(folder, 'SKILL.md');
   writeFileSync(file, FOREIGN_SKILL, { mode: 0o644 });
@@ -188,7 +188,7 @@ describe('the exit code of promote', () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.stderr).toEqual([]);
-    expect(text(result.stdout)).toContain(`promoted ${itemId('alpha')} as ${NAMES.claudeDir}/${NAMES.claudeSkillsDir}/`);
+    expect(text(result.stdout)).toContain(`promoted ${itemId('alpha')} as ${NAMES.claudeDir}/${NAMES.skillsDir}/`);
   });
 });
 

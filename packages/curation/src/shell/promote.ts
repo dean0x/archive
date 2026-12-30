@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
-import type { ProjectRef } from '@internal/contract';
+import type { ProjectRef, Result } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { planPromotion } from '../core/promote.js';
 import type { ConflictReason, Sha256, SkillPlan } from '../core/promote.js';
-import { skillPathOf } from '../core/purge.js';
+import { STORED_SLUG, skillPathOf } from '../core/purge.js';
+import type { SkillBase } from '../core/purge.js';
+import type { SecondSkill } from '../core/report.js';
 import { parseItemId } from '../core/schema.js';
 import type { ItemId } from '../core/schema.js';
 import { withTx } from './db.js';
@@ -23,7 +25,6 @@ import { guardedWrite, hasPendingPurge, loadItems, readIdentity, userMutationIn 
 import type { StoredItem, WriteGuard } from './store.js';
 
 const SKILL_FILE = 'SKILL.md';
-const SLUG = /^[a-z0-9][a-z0-9-]{0,62}$/u;
 const FOLDER_MODE = 0o755;
 const FILE_MODE = 0o644;
 /** The folder of a recorded promotion holds the skill file and nothing else. A longer listing is foreign. */
@@ -43,6 +44,7 @@ export type PromotionOutcome =
     readonly path: string;
     /** The full text of the skill file, for printing. */
     readonly text: string;
+    readonly second: SecondSkill;
   }
   | { readonly kind: 'conflict'; readonly reason: ConflictReason; readonly path: string };
 
@@ -60,10 +62,12 @@ interface Intent {
 
 const sha256Of: Sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
-function chainOf(slug: string): readonly ChainPart[] {
+/** The folders of the skills, in the folder of Claude Code or of other agents. */
+const skillsOf = (root: string, base: SkillBase): string => join(root, base, NAMES.skillsDir);
+
+function chainOf(base: SkillBase, slug: string): readonly ChainPart[] {
   return [
-    { name: NAMES.claudeDir, kind: 'directory' }, { name: NAMES.claudeSkillsDir, kind: 'directory' },
-    { name: slug, kind: 'directory' },
+    { name: base, kind: 'directory' }, { name: NAMES.skillsDir, kind: 'directory' }, { name: slug, kind: 'directory' },
   ];
 }
 
@@ -77,7 +81,7 @@ function readIntent(tx: ReadTx, itemId: ItemId): ShellResult<Intent | undefined>
   const itemRevision = int(row, 'item_revision');
   const generation = int(row, 'generation');
   const contentSha = text(row, 'content_sha');
-  if (slug === undefined || !SLUG.test(slug) || folderDev === undefined || folderIno === undefined ||
+  if (slug === undefined || !STORED_SLUG.test(slug) || folderDev === undefined || folderIno === undefined ||
     itemRevision === undefined || generation === undefined || contentSha === undefined) {
     return damaged();
   }
@@ -112,6 +116,21 @@ function readStart(store: Store, deadline: StoreDeadline, itemId: ItemId): Shell
   });
 }
 
+/** Make the folder of the agent and its folder of skills, each only when a chain check found it absent. */
+function makeParents(
+  root: string, base: SkillBase, baseFound: unknown, skillsFound: unknown,
+): Result<void> {
+  const absent = [
+    ...(baseFound === undefined ? [join(root, base)] : []),
+    ...(skillsFound === undefined ? [skillsOf(root, base)] : []),
+  ];
+  for (const folder of absent) {
+    const made = createUserDirectory(folder, FOLDER_MODE);
+    if (!made.ok) return made;
+  }
+  return ok(undefined);
+}
+
 /**
  * Hold 1 of a promotion, in one short writer transaction. The guard rechecks the identity, the enabled state, the
  * install generation and the pending purges, and the item must still be the active item at the revision that was
@@ -133,19 +152,13 @@ function recordFolder(
     if (known.value !== undefined) return err('CONCURRENT_CHANGE');
     const claude = env.archive.checkClaudeDir(p.root);
     if (!claude.ok) return claude;
-    const chain = inspectUserChain(p.root, chainOf(plan.slug));
+    const chain = inspectUserChain(p.root, chainOf(NAMES.claudeDir, plan.slug));
     if (!chain.ok) return chain;
     const [, claudeDir, skillsDir, target] = chain.value;
     if (target !== undefined) return err('CONCURRENT_CHANGE');
-    const parents = [
-      ...(claudeDir === undefined ? [join(p.root, NAMES.claudeDir)] : []),
-      ...(skillsDir === undefined ? [join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir)] : []),
-    ];
-    for (const parent of parents) {
-      const made = createUserDirectory(parent, FOLDER_MODE);
-      if (!made.ok) return made;
-    }
-    const folder = createUserDirectory(join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir, plan.slug), FOLDER_MODE);
+    const parents = makeParents(p.root, NAMES.claudeDir, claudeDir, skillsDir);
+    if (!parents.ok) return parents;
+    const folder = createUserDirectory(join(skillsOf(p.root, NAMES.claudeDir), plan.slug), FOLDER_MODE);
     if (!folder.ok) return folder;
     tx.run(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation, content_sha,
       created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -162,14 +175,15 @@ type Published = { readonly conflict: ConflictReason } | { readonly fileId: File
  * exactly the one intended `SKILL.md`, a regular file with the intended bytes. Any other state is a conflict.
  */
 function checkPublished(p: ProjectRef, row: Intent, plan: SkillPlan): Published {
-  const chain = inspectUserChain(p.root, chainOf(row.slug));
+  const chain = inspectUserChain(p.root, chainOf(NAMES.claudeDir, row.slug));
   if (!chain.ok) return { conflict: 'identity' };
   const folder = chain.value[3];
   if (folder === undefined) return { conflict: 'missing' };
   if (folder.dev.toString() !== row.folderDev || folder.ino.toString() !== row.folderIno) return { conflict: 'identity' };
-  const names = listUserDirectory(join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir, row.slug), folder, MAX_FOLDER_ENTRIES);
+  const path = join(skillsOf(p.root, NAMES.claudeDir), row.slug);
+  const names = listUserDirectory(path, folder, MAX_FOLDER_ENTRIES);
   if (!names.ok || names.value.length !== 1 || names.value[0] !== SKILL_FILE) return { conflict: 'foreign' };
-  const read = readUserFile(join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir, row.slug, SKILL_FILE), plan.bytes.length);
+  const read = readUserFile(join(path, SKILL_FILE), plan.bytes.length);
   if (!read.ok || !read.value.bytes.equals(plan.bytes)) return { conflict: 'foreign' };
   return { fileId: read.value.stat };
 }
@@ -202,12 +216,12 @@ function examineIntent(
   if (plan.value.slug !== row.slug || plan.value.sha256 !== row.contentSha) return conflict('content');
   const claude = env.archive.checkClaudeDir(p.root);
   if (!claude.ok) return claude;
-  const chain = inspectUserChain(p.root, chainOf(row.slug));
+  const chain = inspectUserChain(p.root, chainOf(NAMES.claudeDir, row.slug));
   if (!chain.ok) return conflict('identity');
   const folder = chain.value[3];
   if (folder === undefined) return conflict('missing');
   if (folder.dev.toString() !== row.folderDev || folder.ino.toString() !== row.folderIno) return conflict('identity');
-  const names = listUserDirectory(join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir, row.slug), folder, MAX_FOLDER_ENTRIES);
+  const names = listUserDirectory(join(skillsOf(p.root, NAMES.claudeDir), row.slug), folder, MAX_FOLDER_ENTRIES);
   if (!names.ok) return conflict('foreign');
   if (names.value.length > 0) {
     const published = checkPublished(p, row, plan.value);
@@ -216,16 +230,75 @@ function examineIntent(
   return ok({ kind: 'ready', plan: plan.value, names: names.value });
 }
 
-function syncPublished(p: ProjectRef, slug: string, fileId: FileIdentity): ShellResult<void> {
-  const skills = join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir);
+function syncPublished(p: ProjectRef, base: SkillBase, slug: string, fileId: FileIdentity): Result<void> {
+  const skills = skillsOf(p.root, base);
   const synced = syncUserFile(join(skills, slug, SKILL_FILE), fileId);
   if (!synced.ok) return synced;
   // The file, then the folder that names it, then each parent that names a folder that this call may have made.
-  for (const folder of [join(skills, slug), skills, join(p.root, NAMES.claudeDir), p.root]) {
+  for (const folder of [join(skills, slug), skills, join(p.root, base), p.root]) {
     const done = syncDirectory(folder);
     if (!done.ok) return done;
   }
   return ok(undefined);
+}
+
+/**
+ * True when the last part of the chain is a safe entry of the user of the other kind: a file where a folder is
+ * wanted, or a folder where the file is. That is content of the user. A link or an unsafe part is not.
+ */
+function isOtherKind(root: string, parts: readonly ChainPart[]): boolean {
+  const flipped = parts.map((part, at): ChainPart =>
+    (at < parts.length - 1 ? part : { name: part.name, kind: part.kind === 'file' ? 'directory' : 'file' }));
+  const found = inspectUserChain(root, flipped);
+  return found.ok && found.value[parts.length] !== undefined;
+}
+
+/**
+ * Put the bytes of a skill at the second path, where nothing of the user is in the way. It makes the folders that are
+ * absent with a plain `mkdir` and the file with an exclusive no-follow create, and syncs them. A file with the same
+ * bytes is kept as it is. It overwrites, renames and deletes nothing, except a file that this call made and could not
+ * write in full. `kept`: the folder holds other content.
+ */
+function writeSecondFile(p: ProjectRef, slug: string, bytes: Uint8Array): Result<'written' | 'kept'> {
+  const base = NAMES.agentsDir;
+  const folderParts = chainOf(base, slug);
+  const chain = inspectUserChain(p.root, folderParts);
+  if (!chain.ok) return isOtherKind(p.root, folderParts) ? ok('kept') : chain;
+  const [, baseDir, skillsDir, folder] = chain.value;
+  const path = join(skillsOf(p.root, base), slug);
+  const file = join(path, SKILL_FILE);
+  if (folder === undefined) {
+    const parents = makeParents(p.root, base, baseDir, skillsDir);
+    if (!parents.ok) return parents;
+    const made = createUserDirectory(path, FOLDER_MODE);
+    if (!made.ok) return made;
+  } else {
+    const fileParts: readonly ChainPart[] = [...folderParts, { name: SKILL_FILE, kind: 'file' }];
+    const inside = inspectUserChain(p.root, fileParts);
+    if (!inside.ok) return isOtherKind(p.root, fileParts) ? ok('kept') : inside;
+    if (inside.value[4] !== undefined) {
+      const read = readUserFile(file, bytes.length);
+      if (!read.ok) return read.error.code === 'INPUT_TOO_LARGE' ? ok('kept') : read;
+      if (!read.value.bytes.equals(bytes)) return ok('kept');
+      // A call that stopped can have left a file that is not synced yet.
+      const synced = syncPublished(p, base, slug, read.value.stat);
+      return synced.ok ? ok('written') : synced;
+    }
+    const names = listUserDirectory(path, folder, MAX_FOLDER_ENTRIES);
+    if (!names.ok) return names.error.code === 'INPUT_TOO_LARGE' ? ok('kept') : names;
+    if (names.value.length > 0) return ok('kept');
+  }
+  const created = createUserFile(file, bytes, FILE_MODE, 'discard', 'sync');
+  if (!created.ok) return created;
+  const synced = syncPublished(p, base, slug, created.value);
+  return synced.ok ? ok('written') : synced;
+}
+
+/** The second skill file as data for the report. A failure is a fact of the report and never of the promotion. */
+function writeSecond(p: ProjectRef, slug: string, bytes: Uint8Array): SecondSkill {
+  const path = skillPathOf(NAMES.agentsDir, slug);
+  const result = writeSecondFile(p, slug, bytes);
+  return result.ok ? { state: result.value, path } : { state: 'failed', path, code: result.error.code };
 }
 
 /**
@@ -235,7 +308,8 @@ function syncPublished(p: ProjectRef, slug: string, fileId: FileIdentity): Shell
  * at the recorded revision and that the skill that it gives is the recorded one. Any change refuses with nothing
  * published. The recorded folder must still be the recorded folder and hold nothing or the one intended `SKILL.md`.
  * The file is created only in an empty folder, with exclusive no-follow creation. Nothing is renamed, overwritten
- * or deleted, and a doubt is a conflict.
+ * or deleted, and a doubt is a conflict. After these proofs and before the commit, the same bytes go to the second
+ * path, the folder that other agents read; what happens there is only a fact of the report.
  */
 function finishPromotion(
   store: Store, p: ProjectRef, itemId: ItemId, env: PromoteEnv, deadline: StoreDeadline, generation: number,
@@ -246,7 +320,7 @@ function finishPromotion(
     if (!intent.ok) return intent;
     const row = intent.value;
     if (row === undefined) return ok({ kind: 'none' });
-    const path = skillPathOf(row.slug);
+    const path = skillPathOf(NAMES.claudeDir, row.slug);
     const conflict = (reason: ConflictReason): ShellResult<RecoveryOutcome> => ok({ kind: 'conflict', reason, path });
     const examined = examineIntent(tx, p, itemId, row, identity.generation, env);
     if (!examined.ok) return examined;
@@ -254,22 +328,22 @@ function finishPromotion(
     if (examined.value.kind === 'conflict') return conflict(examined.value.reason);
     const { plan, names } = examined.value;
     if (names.length === 0) {
-      const created = createUserFile(
-        join(p.root, NAMES.claudeDir, NAMES.claudeSkillsDir, row.slug, SKILL_FILE), plan.bytes, FILE_MODE, 'keep', 'sync',
-      );
+      const file = join(skillsOf(p.root, NAMES.claudeDir), row.slug, SKILL_FILE);
+      const created = createUserFile(file, plan.bytes, FILE_MODE, 'keep', 'sync');
       if (!created.ok) return created.error.code === 'CONCURRENT_CHANGE' ? conflict('foreign') : created;
     }
     const published = checkPublished(p, row, plan);
     if ('conflict' in published) return conflict(published.conflict);
-    const synced = syncPublished(p, row.slug, published.fileId);
+    const synced = syncPublished(p, NAMES.claudeDir, row.slug, published.fileId);
     if (!synced.ok) return synced;
     const rechecked = checkPublished(p, row, plan);
     if ('conflict' in rechecked) return conflict(rechecked.conflict);
+    const second = writeSecond(p, row.slug, plan.bytes);
     const moved = userMutationIn(tx, identity, {
       mutation: 'promote', itemId, nowMs: env.now(), generation: identity.generation, expectedRevision: row.itemRevision,
     });
     if (!moved.ok) return moved;
-    return ok({ kind: 'promoted', slug: row.slug, path, text: plan.text });
+    return ok({ kind: 'promoted', slug: row.slug, path, text: plan.text, second });
   });
 }
 
@@ -332,7 +406,7 @@ export function dropAbsentIntent(p: ProjectRef, itemId: ItemId, env: PromoteEnv)
       if (intent.value === undefined || item.value?.state === 'promoted') return ok(false);
       const claude = env.archive.checkClaudeDir(p.root);
       if (!claude.ok) return claude;
-      const chain = inspectUserChain(p.root, chainOf(intent.value.slug));
+      const chain = inspectUserChain(p.root, chainOf(NAMES.claudeDir, intent.value.slug));
       if (!chain.ok || chain.value[3] !== undefined) return ok(false);
       tx.run('DELETE FROM promotion_intents WHERE item_id = ?', itemId);
       return ok(true);

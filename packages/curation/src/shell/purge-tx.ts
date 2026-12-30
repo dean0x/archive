@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { err, ok, parseSessionId } from '@internal/contract';
+import { NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { SessionId } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
@@ -160,7 +160,7 @@ function noteAndRemoveItem(tx: WriteTx, identity: StoreIdentity, itemId: string,
     if (!sessions.ok) return sessions;
     const slug = text(tx.get('SELECT slug FROM promotion_intents WHERE item_id = ?', itemId) ?? {}, 'slug');
     tx.run(`INSERT INTO notices (kind, item_id, skill_path, source_ids, created_ms) VALUES ('promoted', ?, ?, ?, ?)`,
-      reference, skillPathOf(slug), sourceIdsText(sessions.value), nowMs);
+      reference, skillPathOf(NAMES.claudeDir, slug), sourceIdsText(sessions.value), nowMs);
     notices = 1;
   }
   tx.run('DELETE FROM items WHERE id = ?', itemId);

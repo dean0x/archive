@@ -183,7 +183,7 @@ it('does not adopt a tracked data folder that a clone created with loose modes',
 it('allows tracked Claude files other than local settings and leaves the tree intact', () => {
   const root = initializedRoot(true);
   const claude = join(root, NAMES.claudeDir);
-  const skills = join(NAMES.claudeDir, NAMES.claudeSkillsDir);
+  const skills = join(NAMES.claudeDir, NAMES.skillsDir);
   mkdirSync(claude);
   mkdirSync(join(root, skills));
   writeFileSync(join(root, skills, 'fixture'), 'none');
@@ -214,7 +214,7 @@ it('refuses a settings directory whose real path differs without changing the tr
   expect(readlinkSync(alias)).toBe(root);
 });
 
-it.each(['', NAMES.claudeSkillsDir, NAMES.settingsLocal])('refuses a linked Claude path: %s', name => {
+it.each(['', NAMES.skillsDir, NAMES.settingsLocal])('refuses a linked Claude path: %s', name => {
   const root = initializedRoot();
   const dir = join(root, NAMES.claudeDir);
   if (name !== '') mkdirSync(dir);
