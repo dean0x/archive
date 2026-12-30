@@ -27,7 +27,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - While no program is set to write the lessons, `archive doctor` of a stand-alone project can give `setup` as `ok`.
-- The rule for secret files also reads the field `include_pattern` of a tool call. `archive redact --rerun` now judges every session of an earlier version again.
+- The archive also drops the result of a tool call that names a file such as `.env` in the field `include_pattern`. `archive redact --rerun` now judges every session of an earlier version again.
 - In a Git project with no program set for the lessons, `archive init` no longer stops when it finds no `claude`. It writes the hooks and says that the lessons will use Claude Code when it is signed in.
 - If the program that is set for the lessons is gone, `archive init` keeps the setting and says that the lessons wait.
 - The first run of the lessons takes the ten sessions with the newest start, not the ten newest captures. It passes the messages that the other sessions have at that time.
@@ -47,7 +47,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - At the start of a session, the hook now waits up to three seconds for Git, not one. If the first start of Git after the start of the computer is slow, the session still gets its start text and its capture. A normal start takes no longer than before.
 - `archive redact --rerun` now finishes the other sessions when the `.src.json` file of one session cannot be read. It names that session, keeps its events for a later run and exits with code 1.
 - The rules that `archive redact --rerun` applies now also cover a tool result that Archive reads after the run.
-- Archive now also drops the result of a tool call that names a file such as `.env` in the field `include_pattern`.
 - On Linux, in rare cases a command said that the project is not active when it was active.
 
 ## [0.2.5] - 2026-12-29
