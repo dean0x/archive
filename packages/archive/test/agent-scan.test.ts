@@ -355,7 +355,7 @@ describe('the scan', () => {
         sessions: sessions.map(({ id }) => {
           const path = join(outside, `${name}-${id}`);
           writeFileSync(path, id);
-          return { id, files: [{ path, name: id, size: 1, mtimeMs: 1 }] };
+          return { id, files: [{ path, place: outside, name: id, size: 1, mtimeMs: 1 }] };
         }),
         limited: false,
       }),
