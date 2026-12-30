@@ -4,8 +4,8 @@ import { readConsent, recheckProject, standaloneWorkerProject } from '@internal/
 import { NAMES, err, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
-import type { SourceGroup } from '../core/rules.js';
 import type { ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
+import type { SourceGroup } from '../core/rules.js';
 import { estimateCallTokens, weakPackFits } from '../core/daily-budget.js';
 import { curationErr, refusalsIn } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
@@ -446,7 +446,8 @@ async function factsForReply(run: Run, job: Job, deltas: readonly CuratorDelta[]
   const named = [...new Set(judged.flatMap(delta => (delta.kind === 'add' ? [] : [delta.itemId])))];
   const stored = readSourceLinks(run.store, named, run.deadline());
   if (!stored.ok) return stored;
-  const cited = judged.flatMap(delta => delta.citations
+  // A signal of use adds its sources too, so a later change of the reply must find their sessions.
+  const cited = deltas.flatMap(delta => delta.citations
     .filter(({ sessionId, seq }) => job.batch.batch.has(`${sessionId}#${seq}`)).map(({ sessionId }) => sessionId));
   return readReplyFacts(run.p, run.deps.archive, stored.value, cited, { mode: job.mode, deltas });
 }

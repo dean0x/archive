@@ -3098,6 +3098,24 @@ describe('what can support or change a note', () => {
     expect(stateOf(rig, 'kept')).toBe('retired');
   });
 
+  it('shows a later change of one reply the sessions that a signal of use cites', async () => {
+    const rig = createRig();
+    // The first run of a project is a review, so the run under test comes after it.
+    await rig.go();
+    storeWrites(rig, { items: [noteOf('kept', 'active', [sessionId(9)])] });
+    rig.writer.capture(sessionId(1), texts('Newer', 3).map(text => ({ text, at: '2026-12-16T00:00:00Z' })));
+    rig.writer.capture(sessionId(2), texts('Older', 3).map(text => ({ text, at: '2026-12-13T00:00:00Z' })));
+    rig.script(answer(() => [
+      { kind: 'applied', itemId: itemId('kept'), citations: [cite(sessionId(1), 1)] },
+      retireOf('kept', sessionId(2)),
+    ]));
+
+    await runLater(rig);
+
+    expect(rig.requests).toHaveLength(1);
+    expect(stateOf(rig, 'kept')).toBe('active');
+  });
+
   it('changes a note that is in the review pack, and not one with a live source outside it', async () => {
     const rig = createRig();
     rig.writer.capture(sessionId(1), texts('Mine', 1));
