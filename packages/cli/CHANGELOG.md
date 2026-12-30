@@ -16,9 +16,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `archive doctor` names each agent that the `off` list of `agents.json` turns off. The archive stores no sessions of such an agent, makes no entry in it, and gives it nothing, also no search.
 - `archive doctor` says in one line when the store can not be written.
 - `archive mcp --agent <name>` is the MCP server for another agent. No other agent is active in this version, so it completes the handshake and offers no tools.
+- `archive hook SessionStart --agent <name>` is the start hook for another agent. No other agent is active in this version, so it does nothing.
+- `archive recall` and the MCP tools show the agent of a session from `archive add` in the last field of a header line. A row that the agent took back has the mark `undone`, and a row with a later version has the mark `replaced`. `archive recall show` also prints the id that the agent gave to the session.
 
 ### Changed
 
+- The hooks of the archive work only for Claude Code. If another program runs the hooks in the settings of Claude Code, they do nothing. The proof is the path of the session file that Claude Code sends. If an event has no such path, the archive counts it and stores nothing, and `archive doctor` gives the count.
 - If the stored sessions of other agents change before `archive forget` deletes, it makes its list of sessions again, at most three times. After the third list it prints `CONCURRENT_CHANGE` and the archive deletes nothing.
 
 ### Fixed

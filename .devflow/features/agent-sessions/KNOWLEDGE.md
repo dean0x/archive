@@ -29,6 +29,8 @@ updated: 2026-12-30
 - **KB-AP-15** Do not give the scan the redaction runners of the Claude Code captures: slow texts would use them up.
 - **KB-AP-16** Do not trust the end of the input as the end of an agent: Codex stops its servers with SIGTERM and does not close their input. The server with `--agent` treats a stop signal as the end of the input.
 - **KB-AP-17** Do not import the lock or SQLite statically from `mcp/server.ts`: the entry of Claude Code must stay without them. `mcp/agent.ts` loads them.
+- **KB-AP-18** Do not add a new code to the error log of a store: an older version in the same project (0.2.3 to 0.2.5) then writes no error at all. Use a file of its own, as `hook-misses.json` does.
+- **KB-AP-19** Do not load the lock, SQLite, the index, redaction or a reader in a hook parent. The reads of `agents.json` and `machine.json` are in `agents/decision-read.ts` and `install/machine-read.ts` for this reason. `tests/import-direction.test.ts` tests it.
 - **KB-INV-1** Every text is redacted before the first write of its batch; dropped text never enters an event key.
 - **KB-INV-2** A result with no judged call is dropped; a call that was a hit stays a hit for every later copy of its output.
 - **KB-INV-3** Event key, session id, side file, `held.jsonl`, `agents.json` and `machine.json` are frozen forms: change them only with a new version.
@@ -171,6 +173,16 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - **Lessons**: by exactly one way, `wayOut` of the row. `null` counts as `first-search`.
 - **Seen with Codex 0.180.0**: at the start the model sees about 250 characters of the first line of `instructions`; the whole text comes with the result of its tool search. So the first line asks for a search, and the lessons come with the first `search` reply. Codex starts one server for each thread in the folder of the thread, declares no roots, and gives the server only HOME, LANG, PATH and TMPDIR, so not `CODEX_HOME`.
 
+## Hooks: one agent each
+- **Present hooks** (`cli/src/hook.ts` `decode`, `hook-source.ts` `checkSessionPath`): other programs also run the hooks in the settings of Claude Code. Only a `transcript_path` of the form `<config>/projects/<folder>/<UUID>.jsonl` proves Claude Code. It is tested as text before the project is resolved; the file does not have to exist. Another path: no sign at all. No path in a payload that is valid otherwise: one count in `hook-misses.json` (`hook-misses.ts`), and `doctor` names it.
+- A test payload for a present hook takes its path from `tests/helpers/claude-payload.ts`.
+- **Start hook** (`hook SessionStart --agent <key>`, `agents/start-hook.ts`, `runAgentHook`): the project comes only from the process folder. It gives the lessons, raises the wake flag and starts a worker with the reason `server`. An agent with `start-hook` also needs a row in `START_FORMS`, else it gets no text.
+- **May a project be served** (`agents/served.ts`): one owner for the server and the start hook. The caller gives the project check: the server the full one, the hook the fast one.
+
+## Recall of other agents
+- **Rows** (`recall/agent-rows.ts`, `store/side-file.ts`): the last field of a header names the agent. `undone` and `replaced` come from the side file, and a search leaves a replaced row out. A lost side file shows `unknown`. Lines of Claude Code do not change.
+- **Wait** (`recall/reader-wait.ts`): a search waits at most 500 ms, and only if another agent is active and covered and a reader is asked or at work. The last line then counts the sessions that wait. The search starts no worker.
+
 ## Anti-Patterns
 - **KB-AP-1, KB-AP-2**: both fail silently. Rerun matches keys, so a reader that changes ids or order keeps old stored text without an error.
 - **KB-AP-4**: a second copy has no judged call of its own and would bypass the rule or double events.
@@ -192,6 +204,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - `packages/archive/src/agents/add.ts`, `agents/public-form.ts` - `archive add`
 - `packages/archive/src/install/machine-file.ts`, `install/text-insert.ts` - the list of projects and the inserts
 - `packages/archive/src/install/agent-entries.ts`, `mcp/agent.ts`, `mcp/roots.ts`, `mcp/work.ts`, `packages/cli/src/commands/mcp.ts` - the entries and the server for other agents
+- `packages/cli/src/hook.ts`, `packages/archive/src/hook-source.ts`, `hook-misses.ts`, `agents/start-hook.ts`, `agents/served.ts` - which agent a hook serves
 - `packages/archive/src/agents/tools.ts`, `redact/secret-files.ts`, `redact/late-output.ts` - tool tables and the rule
 - `packages/archive/src/store/agent-file.ts`, `store/writer.ts`, `store/held.ts` - side file, write order, held list
 - `packages/contract/src/types.ts`, `parse.ts`, `names.ts` - frozen forms
