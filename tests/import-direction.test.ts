@@ -181,10 +181,10 @@ function importEdges(source: string): ImportEdge[] {
 // engine, the MCP command, the MCP server and the maintenance run (forget, reindex, rerun, match) may load the lock,
 // SQLite and the runner. A hook never runs them: each is a dynamic import that its own command takes at the first call
 // (the internal command, `init`, `uninstall`, `doctor`, `recall`, `mcp`, `forget`, `redact` and `reindex`). The
-// feedback writer and the secret scan load at their first call (`appendFeedback`, `loadSecretScan`). The curation
-// lifecycle, its commands and its worker load the same way. The name of a chunk does not make it lazy: a static import
-// of such a chunk loads it with its importer, so the walk follows that edge.
-const LAZY_CHUNK = /(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine|mcp|server|maintenance|feedback|public-scan|lifecycle|cli|notes)-[A-Z0-9]{8}\.js$/u;
+// feedback writer, the secret scan and the copy groups load at their first call (`appendFeedback`, `loadSecretScan`,
+// `copyGroups`). The curation lifecycle, its commands and its worker load the same way. The name of a chunk does not
+// make it lazy: a static import of such a chunk loads it with its importer, so the walk follows that edge.
+const LAZY_CHUNK = /(?:^|\/)(?:capture-worker|worker|service|doctor|recall|engine|mcp|server|maintenance|feedback|public-scan|copies|lifecycle|cli|notes)-[A-Z0-9]{8}\.js$/u;
 const isLazyEdge = (edge: ImportEdge): boolean => edge.dynamic && LAZY_CHUNK.test(edge.id);
 
 /** Walk the chunks that a hook loads, from the entry, at most `limit` chunks. `read` gives the text of a chunk. */
@@ -268,8 +268,8 @@ it('keeps SQLite and the runner worker off the bundled hook path', () => {
   // Each dynamic target is in the build, and the walk did not enter it. The two `./worker`
   // edges are the runner worker of the archive and the curation worker.
   expect(skipped.map(id => id.replace(/-[A-Z0-9]{8}\.js$/u, '')).sort()).toEqual([
-    './capture-worker', './cli', './doctor', './engine', './feedback', './lifecycle', './maintenance', './mcp',
-    './notes', './public-scan', './recall', './server', './service', './worker', './worker',
+    './capture-worker', './cli', './copies', './doctor', './engine', './feedback', './lifecycle', './maintenance',
+    './mcp', './notes', './public-scan', './recall', './server', './service', './worker', './worker',
   ]);
   const built = readdirSync(dist);
   for (const id of skipped) {

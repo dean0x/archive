@@ -2,9 +2,9 @@ import { err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import type { ShellResult } from '../core/errors.js';
 import {
-  appendFeedback, checkActiveProject, checkClaudeDir, currentCursor, guardPath, listDeletions,
+  appendFeedback, checkActiveProject, checkClaudeDir, copyGroups, currentCursor, guardPath, listDeletions,
   listRecentSessions, listSessions, loadSecretScan, readAnchorSibling, readEvents, removeAnchorSibling,
-  resolveCitation, writeAnchorSibling,
+  resolveCitation, sessionOrigins, writeAnchorSibling,
 } from '@internal/archive';
 
 /** The synchronous secret scan of the archive (contract 7.4), as `loadSecretScan` gives it. */
@@ -15,6 +15,7 @@ export type ArchiveSecretScan = Extract<Awaited<ReturnType<typeof loadSecretScan
 export type ArchivePort = Readonly<{ scanSecrets: ArchiveSecretScan; checkActiveProject: (root: string) => ReturnType<typeof checkActiveProject> } & Pick<typeof import('@internal/archive'),
   | 'appendFeedback'
   | 'checkClaudeDir'
+  | 'copyGroups'
   | 'currentCursor'
   | 'guardPath'
   | 'listDeletions'
@@ -24,6 +25,7 @@ export type ArchivePort = Readonly<{ scanSecrets: ArchiveSecretScan; checkActive
   | 'readEvents'
   | 'removeAnchorSibling'
   | 'resolveCitation'
+  | 'sessionOrigins'
   | 'writeAnchorSibling'
 >>;
 
@@ -34,9 +36,9 @@ const loadedScan = await loadSecretScan();
 const scanSecrets: ArchiveSecretScan = text => (loadedScan.ok ? loadedScan.value(text) : err('INTERNAL'));
 
 export const archive: ArchivePort = {
-  appendFeedback, checkActiveProject, checkClaudeDir, currentCursor, guardPath, listDeletions,
+  appendFeedback, checkActiveProject, checkClaudeDir, copyGroups, currentCursor, guardPath, listDeletions,
   listRecentSessions, listSessions, readAnchorSibling, readEvents, removeAnchorSibling,
-  resolveCitation, scanSecrets, writeAnchorSibling,
+  resolveCitation, scanSecrets, sessionOrigins, writeAnchorSibling,
 };
 
 /** A staged file is a private copy of text outside the database, such as a skill that is about to be published. */

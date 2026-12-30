@@ -20,6 +20,8 @@ it('binds only the required public archive functions', async () => {
     listSessions: publicArchive.listSessions,
     listRecentSessions: publicArchive.listRecentSessions,
     readEvents: publicArchive.readEvents,
+    sessionOrigins: publicArchive.sessionOrigins,
+    copyGroups: publicArchive.copyGroups,
     listDeletions: publicArchive.listDeletions,
     resolveCitation: publicArchive.resolveCitation,
     appendFeedback: publicArchive.appendFeedback,
@@ -52,6 +54,17 @@ it('refuses each call after its script ends', () => {
 
   expect([port.checkClaudeDir(project.root), port.checkClaudeDir(project.root)])
     .toEqual([err('INTERNAL'), err('INTERNAL')]);
+});
+
+it('scripts the origins of sessions and their copy groups', async () => {
+  const project = fixtureProjectRef();
+  const stub = createArchiveStub({ sessionOrigins: [ok(new Map())], copyGroups: [ok(new Map())] });
+  const { port } = stub;
+
+  expect(port.sessionOrigins(project, [])).toEqual(ok(new Map()));
+  await expect(port.copyGroups(project, [])).resolves.toEqual(ok(new Map()));
+  await expect(port.copyGroups(project, [])).resolves.toEqual(err('INTERNAL'));
+  expect(stub.calls.map(call => call.name)).toEqual(['sessionOrigins', 'copyGroups', 'copyGroups']);
 });
 
 it('returns a promise for scripted and unscripted feedback calls', async () => {

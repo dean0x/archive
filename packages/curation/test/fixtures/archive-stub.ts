@@ -40,6 +40,7 @@ export function createArchiveStub(script: ArchiveScript = {}): ArchiveStub {
   }
 
   const appendFeedback = scripted('appendFeedback', script.appendFeedback);
+  const copyGroups = scripted('copyGroups', script.copyGroups);
   return {
     port: {
       checkActiveProject: scripted('checkActiveProject', script.checkActiveProject),
@@ -49,6 +50,8 @@ export function createArchiveStub(script: ArchiveScript = {}): ArchiveStub {
       listSessions: scripted('listSessions', script.listSessions),
       listRecentSessions: scripted('listRecentSessions', script.listRecentSessions),
       readEvents: scripted('readEvents', script.readEvents),
+      sessionOrigins: scripted('sessionOrigins', script.sessionOrigins),
+      copyGroups: async (p, ids) => copyGroups(p, ids),
       listDeletions: scripted('listDeletions', script.listDeletions),
       resolveCitation: scripted('resolveCitation', script.resolveCitation),
       appendFeedback: async (p, e) => appendFeedback(p, e),
