@@ -175,9 +175,10 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 
 ## Hooks: one agent each
 - **Present hooks** (`cli/src/hook.ts` `decode`, `hook-source.ts` `checkSessionPath`): other programs also run the hooks in the settings of Claude Code. Only a `transcript_path` of the form `<config>/projects/<folder>/<UUID>.jsonl` proves Claude Code. It is tested as text before the project is resolved; the file does not have to exist. Another path: no sign at all. No path in a payload that is valid otherwise: one count in `hook-misses.json` (`hook-misses.ts`), and `doctor` names it.
+- **Git in a hook** (`hookGitCall`): 1 second for each call, but at `SessionStart` 3 seconds for all calls together, so that a slow first start of Git costs no lessons. Input, Git, handlers and write stay below the 5 seconds of the entry.
 - A test payload for a present hook takes its path from `tests/helpers/claude-payload.ts`.
 - **Start hook** (`hook SessionStart --agent <key>`, `agents/start-hook.ts`, `runAgentHook`): the project comes only from the process folder. It gives the lessons, raises the wake flag and starts a worker with the reason `server`. An agent with `start-hook` also needs a row in `START_FORMS`, else it gets no text.
-- **May a project be served** (`agents/served.ts`): one owner for the server and the start hook. The caller gives the project check: the server the full one, the hook the fast one.
+- **May a project be served** (`agents/served.ts`): one owner for the server and the start hook. It must have its install record, and each caller asks again before its text goes out. The caller gives the project check: the server the full one, the hook the fast one.
 
 ## Recall of other agents
 - **Rows** (`recall/agent-rows.ts`, `store/side-file.ts`): the last field of a header names the agent. `undone` and `replaced` come from the side file, and a search leaves a replaced row out. A lost side file shows `unknown`. Lines of Claude Code do not change.
