@@ -11,7 +11,9 @@ The curator reads your past sessions in the background. It keeps a short list of
 
 In a Git project, `init` also installs curation. If `init` finds no `claude` file, it still succeeds. It says that the lessons will use Claude Code when it is signed in, and the lessons wait until then. The curator takes `claude` from your search path at its next run. If `claude` is there and fails a check, such as its owner or its mode, `init` stops with a code.
 
-`archive curation status` names the program that writes the lessons, or says what the lessons wait for. If the program is signed out, missing, too old or at its usage limit, `status` also says why the lessons wait. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again.
+`archive curation status` names the program that writes the lessons, or says what the lessons wait for. If the program is signed out, missing, too old or at its usage limit, `status` also says why the lessons wait. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again. With no curator set, `status` names `archive init`.
+
+`status` also says what waits among the sessions of other agents: older sessions that `archive init` adds, sessions with too many events, which get no new rows, and rows that this version cannot read. It gives each count only when it is more than 0.
 
 In a Git project, use `archive init --curator-model <id>` to set the curator model. Use 1 to 128 ASCII letters, digits, periods, underscores or hyphens. Start with a letter or digit. A later `init` without the flag keeps the saved model. Without a saved model, the curator starts Claude Code with no model option.
 
@@ -112,8 +114,8 @@ Run `archive curation <sub>` in the project folder. `<sub>` is one of these subc
 - `retire <item>` retires an item.
 - `accept <item>` makes a candidate active.
 - `restore <item>` brings back a retired item.
-- `promote <item>` makes an active item a skill in `.claude/skills`.
-- `purge <item>` removes an item and every copy of it in the archive. A skill file that you made with `promote` stays.
+- `promote <item>` makes an active item a skill in `.claude/skills`. It writes the same file to `.agents/skills`, the folder that other agents read. If something else is there, it stays as it is, and `promote` says so. The item is promoted also then. `promote` does not touch `AGENTS.md`, `CLAUDE.md`, your home folder or Git.
+- `purge <item>` removes an item and every copy of it in the archive. The skill files that you made with `promote` stay, and `status` names them.
 - `doctor` reports the state of the curation install in fixed fields.
 
 Each command prints its result and sets the exit code. A failed command prints one error code and one fixed message. It never prints the text of an argument.
