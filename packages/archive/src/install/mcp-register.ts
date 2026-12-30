@@ -46,10 +46,10 @@ export type ProgramRun =
   /** `missing`: there is no such program on the search path. */
   | { readonly kind: 'none'; readonly missing: boolean };
 
-/** A program of an agent: its name, the project root whose folders it must not come from, and its working folder. */
+/** A program of an agent: its name, the folders of the project that it must not come from, and its working folder. */
 export interface Program {
   readonly name: string;
-  readonly root: string;
+  readonly outsideOf: readonly string[];
   readonly folder: string;
 }
 
@@ -60,15 +60,16 @@ interface ModuleCommand {
 }
 
 /**
- * A PATH entry that is relative, empty or inside the project root is dropped: the root is under the control of the
- * repo, and a `claude` there would run repo code. An entry that does not resolve is dropped too.
+ * A PATH entry that is relative, empty or inside a folder of the project is dropped: such a folder is under the control
+ * of the repo, and a program there would run repo code. An entry that does not resolve is dropped too.
  */
-function safePath(path: string | undefined, root: string): string {
+function safePath(path: string | undefined, folders: readonly string[]): string {
   const kept: string[] = [];
   for (const entry of (path ?? '').split(delimiter)) {
     if (!isAbsolute(entry)) continue;
     try {
-      if (!insideRoot(root, realpathSync(entry))) kept.push(entry);
+      const real = realpathSync(entry);
+      if (!folders.some(folder => insideRoot(folder, real))) kept.push(entry);
     } catch {
       continue;
     }
@@ -77,8 +78,8 @@ function safePath(path: string | undefined, root: string): string {
 }
 
 /** Run a program of an agent by argv, with no shell. Any failure to run is a value, never a throw. */
-export function runProgram({ name, root, folder }: Program, args: readonly string[], options: McpOptions): ProgramRun {
-  const path = safePath(options.env['PATH'], root);
+export function runProgram({ name, outsideOf, folder }: Program, args: readonly string[], options: McpOptions): ProgramRun {
+  const path = safePath(options.env['PATH'], outsideOf);
   // An empty PATH would search the working folder.
   if (path === '') return { kind: 'none', missing: true };
   const env: Record<string, string> = {};
@@ -103,7 +104,7 @@ export function runProgram({ name, root, folder }: Program, args: readonly strin
 
 /** `claude` with the project root as its working folder. */
 function runClaude(root: string, args: readonly string[], options: McpOptions): ProgramRun {
-  return runProgram({ name: CLAUDE, root, folder: root }, args, options);
+  return runProgram({ name: CLAUDE, outsideOf: [root], folder: root }, args, options);
 }
 
 function moduleCommand(root: string, source: HookCommandSource): ModuleCommand | undefined {

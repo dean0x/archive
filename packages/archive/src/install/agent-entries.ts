@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { NAMES, err, ok, parseJson } from '@internal/contract';
@@ -8,8 +8,9 @@ import { homeOf, realFolder } from '../agents/served.js';
 import { AGENT_TABLE, isHomePath } from '../agents/table.js';
 import type { AgentRow, AgentTable } from '../agents/table.js';
 import { statPath } from '../fsx.js';
+import { gitWorktrees } from '../git.js';
 import { isManagedOnDisk } from '../project.js';
-import { agentHookCommand, hookParts, shellQuote, storedAgentHookParts } from './hook-command.js';
+import { agentHookCommand, hookParts, insideRoot, shellQuote, storedAgentHookParts } from './hook-command.js';
 import type { HookCommandParts, HookCommandSource } from './hook-command.js';
 import { isInstalled } from './install.js';
 import { hasLivingProject, isListed, readMachineFile, removeEntry, setEntry, unlistProject } from './machine-file.js';
@@ -214,15 +215,45 @@ interface Call {
   readonly root: string;
   readonly home: string;
   readonly options: EntryOptions;
+  /**
+   * The folders that are inside the project: the root and each linked worktree, as real paths. `undefined`: Git does
+   * not say, so no program starts and no entry is made. Git is asked at the first use, one time.
+   */
+  readonly folders: () => readonly string[] | undefined;
 }
+
+const realOf = (path: string): string => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+};
+
+/** A root with no Git folder has no worktree, and Git is not asked: it could answer for a repository above it. */
+function workFolders(root: string): readonly string[] | undefined {
+  const git = statPath(join(root, NAMES.gitDir));
+  if (git.ok && git.value === undefined) return [root];
+  const listed = gitWorktrees(root);
+  return listed.ok ? [root, ...listed.value.map(realOf)] : undefined;
+}
+
+const callOf = (root: string, home: string, options: EntryOptions): Call =>
+  ({ root, home, options, folders: once(() => workFolders(root)) });
+
+/** Is a path that our entries would name inside the project? */
+const namesProject = (parts: HookCommandParts, folders: readonly string[]): boolean =>
+  [parts.node, parts.entry].some(path => folders.some(folder => insideRoot(folder, realOf(path))));
 
 /** Start the program of an agent. `folder` names the settings folder for its variable. */
 function start(call: Call, way: Way, args: readonly string[], folder?: string): ProgramRun {
   const { command, variable } = way;
   if (command === undefined) return { kind: 'none', missing: true };
+  const outsideOf = call.folders();
+  if (outsideOf === undefined) return { kind: 'none', missing: false };
   const { env, timeoutMs, onProgram } = call.options;
   onProgram?.();
-  return runProgram({ name: command.program, root: call.root, folder: call.home }, args, {
+  return runProgram({ name: command.program, outsideOf, folder: call.home }, args, {
     env: folder === undefined || variable === undefined ? env : { ...env, [variable]: folder },
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
   });
@@ -332,12 +363,19 @@ function repairByProgram(run: Run, slot: Slot, row: MachineEntry, old: HookComma
   return added.ok ? keep(run, { ...row, text }, 'repaired') : failed(added.error.code);
 }
 
+/** Why our paths can not go into an entry now, or `undefined` when they can: they stay outside the project. */
+function noPaths(run: Run): Step | undefined {
+  const folders = run.folders();
+  if (folders === undefined) return failed('GIT_FAILED');
+  return namesProject(run.parts, folders) ? state('no-way') : undefined;
+}
+
 /** A row whose paths are there costs nothing. A path that is there is never replaced, also of another version. */
 function repair(run: Run, slot: Slot, row: MachineEntry): Step {
   const old = partsOf(row);
   if (old === undefined || !isGone(old)) return state('kept');
   if (!run.quiet(row.file)) return state('recent');
-  return slot.way.json ? repairInFile(run, slot, row) : repairByProgram(run, slot, row, old);
+  return noPaths(run) ?? (slot.way.json ? repairInFile(run, slot, row) : repairByProgram(run, slot, row, old));
 }
 
 function makeByProgram(run: Run, slot: Slot, file: string): Step {
@@ -405,7 +443,8 @@ function make(run: Run, slot: Slot, rows: readonly MachineEntry[]): Step {
   const file = join(real, slot.way.file);
   if (!run.quiet(file)) return state('recent');
   if (!run.mayAdd()) return state('later');
-  return slot.way.json ? makeInFile(run, slot, join(folder, slot.way.file), file, rows) : makeByProgram(run, slot, file);
+  return noPaths(run) ??
+    (slot.way.json ? makeInFile(run, slot, join(folder, slot.way.file), file, rows) : makeByProgram(run, slot, file));
 }
 
 /** The rows of the machine file for a project that may get entries, or `null` when it gets none. */
@@ -427,9 +466,10 @@ const entriesAt = (home: string): readonly MachineEntry[] => {
   return machine.ok && machine.value.state === 'valid' ? machine.value.file.entries : [];
 };
 
-function once(ask: () => boolean): () => boolean {
-  let answer: boolean | undefined;
-  return () => (answer ??= ask());
+/** The answer of `ask`, asked at the first use and one time, also when it is `undefined`. */
+function once<T>(ask: () => T): () => T {
+  let asked: { readonly answer: T } | undefined;
+  return () => (asked ??= { answer: ask() }).answer;
 }
 
 /** The steps that leave a row in the machine file for an entry. */
@@ -446,7 +486,7 @@ const isStillListed = (p: ProjectRef, home: string): boolean => {
  */
 function settled(p: ProjectRef, run: Run, step: Step): Step {
   if (!MADE.has(step.state) || isStillListed(p, run.home)) return step;
-  const left = leaveMachine(p, run.options);
+  const left = leaveWith(p, run);
   return left.ok ? step : failed(left.error.code);
 }
 
@@ -484,7 +524,8 @@ export function setUpEntries(p: ProjectRef, options: SetupOptions): Result<reado
     return now.ok && now.value !== null && now.value.listed && !now.value.off.includes(agent);
   };
   const run: Run = {
-    root: p.root, home, options, parts: parts.value, quiet, mayAdd: once(options.mayAdd ?? (() => true)), mayWrite,
+    ...callOf(p.root, home, options), options, parts: parts.value, quiet, mayAdd: once(options.mayAdd ?? (() => true)),
+    mayWrite,
   };
   const { off } = allowed.value;
   return ok(agents.filter(([agent]) => !off.includes(agent.key)).flatMap(([agent, way]) => kindsOf(way).map(kind => {
@@ -582,11 +623,15 @@ function removeFileEntries(
  */
 export function leaveMachine(p: Pick<ProjectRef, 'root'>, options: EntryOptions): Result<readonly string[]> {
   const home = homeOf(options.env);
-  if (home === undefined) return ok([]);
+  return home === undefined ? ok([]) : leaveWith(p, callOf(p.root, home, options));
+}
+
+/** `leaveMachine` for a run that may know the folders of the project already. */
+function leaveWith(p: Pick<ProjectRef, 'root'>, call: Call): Result<readonly string[]> {
+  const { home } = call;
   const left = unlistProject(p, home);
   if (!left.ok) return left.error.code === 'UNTRUSTED_FILE' ? ok([UNSAFE_NOTE]) : left;
   if (left.value.left > 0) return ok([]);
-  const call: Call = { root: p.root, home, options };
   const rows = entriesAt(home);
   const notes: string[] = [];
   for (const file of new Set(rows.map(row => row.file))) {
@@ -637,31 +682,41 @@ function addLines(way: Way, kind: Kind, parts: HookCommandParts, agent: string, 
     : `add this to hooks.SessionStart in ${file}: ${value}`;
 }
 
+/** The parts of our command for the lines of `doctor`. */
+interface OwnParts {
+  /** To know an entry of ours. */
+  readonly known: HookCommandParts | undefined;
+  /** For a line that tells a person to add an entry: only paths that are proven to be outside the project. */
+  readonly named: () => HookCommandParts | undefined;
+}
+
 /** The note of a place with no row: an entry of the name that is not ours, or a place that only the person can fill. */
-function freeNote(
-  call: Call, slot: Slot, path: string, parts: HookCommandParts | undefined, product: string,
-): string | undefined {
+function freeNote(call: Call, slot: Slot, path: string, parts: OwnParts, product: string): string | undefined {
   const { agent, way, kind } = slot;
-  const value = parts === undefined ? '{}' : ourText(kind, parts, agent);
+  const { known } = parts;
+  const value = known === undefined ? '{}' : ourText(kind, known, agent);
   const present = way.json ? presentAt(path, kind, value) : askProgram(call, way);
   if (present.state === 'entry') {
-    const ours = kind === 'hook' || (parts !== undefined && countsAsOurs(present.value, parts, agent));
+    const ours = kind === 'hook' || (known !== undefined && countsAsOurs(present.value, known, agent));
     return ours ? undefined : `${product} has an MCP entry named archive that is not ours. It stays as it is.`;
   }
   // With no answer of the program, its `add` could replace an entry that is there, so no command is named.
-  if (present.state === 'none' || parts === undefined || (!way.json && present.state === 'unreadable')) return undefined;
-  return `${product} has no ${kind === 'mcp' ? 'entry' : 'start hook'} of this tool. To add it, ${addLines(way, kind, parts, agent, path)}`;
+  if (present.state === 'none' || (!way.json && present.state === 'unreadable')) return undefined;
+  const named = parts.named();
+  return named === undefined ? undefined
+    : `${product} has no ${kind === 'mcp' ? 'entry' : 'start hook'} of this tool. To add it, ${addLines(way, kind, named, agent, path)}`;
 }
 
 /** The notes for one active agent that has a folder. */
 function agentNotes(
-  call: Call, agent: AgentRow, way: Way, rows: readonly MachineEntry[], parts: HookCommandParts | undefined,
+  call: Call, agent: AgentRow, way: Way, rows: readonly MachineEntry[], parts: OwnParts,
 ): readonly string[] {
   const { product, key } = agent;
   const folder = folderOf(way, call.options.env, call.home);
   if (folder === null) {
-    return parts === undefined ? [] : [
-      `${product} has no known settings place, so it gets no entry. To add it, ${addLines(way, 'mcp', parts, key, `its ${way.file}`)}`,
+    const named = parts.named();
+    return named === undefined ? [] : [
+      `${product} has no known settings place, so it gets no entry. To add it, ${addLines(way, 'mcp', named, key, `its ${way.file}`)}`,
     ];
   }
   const real = realFolder(folder);
@@ -707,8 +762,13 @@ export function entryNotes(p: ProjectRef, options: EntryOptions): readonly strin
   const decision = readDecision(p);
   const off = decision.state === 'valid' ? decision.decision.off : [];
   const made = hookParts(p.root, options.source);
-  const parts = made.ok ? made.value : undefined;
-  const call: Call = { root: p.root, home, options };
+  const known = made.ok ? made.value : undefined;
+  const call = callOf(p.root, home, options);
+  const named = (): HookCommandParts | undefined => {
+    const folders = known === undefined ? undefined : call.folders();
+    return known !== undefined && folders !== undefined && !namesProject(known, folders) ? known : undefined;
+  };
+  const parts: OwnParts = { known, named };
   return agents.filter(([agent]) => !off.includes(agent.key))
     .flatMap(([agent, way]) => agentNotes(call, agent, way, rows, parts));
 }

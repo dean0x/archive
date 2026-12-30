@@ -6,8 +6,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { MachineEntry, ProjectRef } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OTHER_ID, initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
+import { runGit } from '../../../tests/helpers/git.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { coverNewAgents } from '../src/agents/decision.js';
@@ -16,6 +17,7 @@ import type { AgentTable } from '../src/agents/table.js';
 import { entryNotes, leaveMachine, setUpEntries } from '../src/install/agent-entries.js';
 import type { EntryOutcome, SetupOptions } from '../src/install/agent-entries.js';
 import { install, uninstall } from '../src/install/install.js';
+import * as gitModule from '../src/git.js';
 import { listProject, readMachineFile, setEntry, unlistProject } from '../src/install/machine-file.js';
 import { checkActiveProject } from '../src/project.js';
 
@@ -665,6 +667,80 @@ describe('the removal of the last project', () => {
     unwrap(setEntry({ agent: 'copilot-cli', kind: 'hook', way: 'file', file: join(home, 'own.json'), text: '{}', backup: null }, home));
     expect(leave()).toEqual([`The start hook of Copilot CLI in ${join(home, 'own.json')} can not be removed now, so it stays.`]);
     expect(rows()).toHaveLength(1);
+  });
+});
+
+describe('a linked worktree of the project', () => {
+  let repo: ProjectRef;
+  let linked: string;
+  let tool: string;
+  beforeEach(() => {
+    const root = initializedRoot(true);
+    runGit(root, ['commit', '--allow-empty', '-m', 'first']);
+    linked = `${root}-linked`;
+    made.push(root, linked);
+    runGit(root, ['worktree', 'add', linked]);
+    repo = unwrap(checkActiveProject(root));
+    unwrap(install(repo));
+    unwrap(coverNewAgents(repo, 'hook', { table: ALL }));
+    unwrap(unlistProject(project, home));
+    unwrap(listProject(repo, home));
+    tool = file(join(linked, 'tool.js'));
+  });
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+
+  const noGit = (): void => { vi.stubEnv('PATH', ''); };
+  const MOVED = { PI_CODING_AGENT_DIR: '/invented/pi' };
+
+  it('gives no program, also when its folder is at the front of the search path', () => {
+    present('codex');
+    const bin = join(linked, 'node_modules', '.bin');
+    mkdirSync(bin, { recursive: true });
+    const marker = join(home, 'started');
+    file(join(bin, 'codex'), `#!/bin/sh\n: > '${marker}'\nexit 1\n`);
+    expect(setUp({ path: `${bin}:${fakes.dir}` }, repo)['codex:mcp']).toBe('added');
+    expect([existsSync(marker), fakes.calls().length > 0]).toEqual([false, true]);
+  });
+
+  it.each<[string, () => SetupOptions['source']]>([
+    ['the cli entry', () => ({ node, entry: tool })],
+    ['the node binary', () => ({ node: tool, entry })],
+  ])('gives no entry when %s is in it', (_name, source) => {
+    present('codex', 'kimi-code');
+    expect(setUp({ source: source() }, repo)).toMatchObject({ 'codex:mcp': 'no-way', 'kimi-code:mcp': 'no-way' });
+    expect([fakes.calls(), existsSync(fileOf('codex')), existsSync(fileOf('kimi-code')), rows()]).toEqual([[], false, false, []]);
+    expect(entryNotes(repo, options({ source: source(), vars: MOVED }))).toEqual([]);
+  });
+
+  it('asks Git one time in a run, and not at all when each row is complete', () => {
+    present('codex', 'kimi-code', 'qwen-code');
+    const asked = vi.spyOn(gitModule, 'gitWorktrees');
+    expect(setUp({}, repo)).toMatchObject({ 'codex:mcp': 'added', 'kimi-code:mcp': 'added', 'qwen-code:hook': 'added' });
+    expect(asked).toHaveBeenCalledTimes(1);
+    expect(setUp({}, repo)).toMatchObject({ 'codex:mcp': 'kept', 'kimi-code:mcp': 'kept', 'qwen-code:hook': 'kept' });
+    expect(asked).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives no entry and starts no program when Git gives no answer', () => {
+    present('codex', 'kimi-code');
+    const outcomes = unwrap(setUpEntries(repo, options({ mayAdd: () => { noGit(); return true; } })));
+    expect(outcomes.filter(outcome => outcome.agent === 'codex' || outcome.agent === 'kimi-code'))
+      .toEqual(['codex', 'kimi-code'].map(agent => ({ agent, kind: 'mcp', state: 'failed', code: 'GIT_FAILED' })));
+    expect([fakes.calls(), existsSync(fileOf('codex')), existsSync(fileOf('kimi-code'))]).toEqual([[], false, false]);
+  });
+
+  it('keeps the entry of a program at a removal when Git gives no answer, and names no line that it can not prove', () => {
+    present('codex', 'kimi-code');
+    expect(setUp({}, repo)).toMatchObject({ 'codex:mcp': 'added', 'kimi-code:mcp': 'added' });
+    // A variable that moves the settings of Pi asks for a line that names our paths.
+    expect(entryNotes(repo, options({ vars: MOVED }))).toEqual([expect.stringContaining('To add it')]);
+    const starts = fakes.calls().length;
+    noGit();
+    expect(entryNotes(repo, options({ vars: MOVED }))).toEqual([]);
+    expect(unwrap(leaveMachine(repo, options()))).toEqual([
+      `The MCP entry of Codex in ${fileOf('codex')} can not be removed now, so it stays.`,
+    ]);
+    expect([fakes.calls().length, rows().map(one => one.agent)]).toEqual([starts, ['codex']]);
   });
 });
 
