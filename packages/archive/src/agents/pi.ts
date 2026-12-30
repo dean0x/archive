@@ -1,4 +1,4 @@
-import { basename } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { err, isStoredNativeId, ok, parseAgentKey } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
 import type { SourceLine } from '../parser/source-reader.js';
@@ -73,12 +73,23 @@ function sessionOf(line: Fields | undefined): PiSession | undefined {
   };
 }
 
-/** The header of a file, and nothing else of it. */
+/** A folder that Pi names after a project. A session folder that a variable gives has another name. */
+const PROJECT_FOLDER = /^--.*--$/su;
+
+/** The name that Pi gives the folder of a project, with the separators of each system. */
+const projectFolder = (cwd: string): string => `--${cwd.replace(/^[/\\]/u, '').replace(/[/\\:]/gu, '-')}--`;
+
+/**
+ * The header of a file, and nothing else of it. An import of Pi copies a file into the folder of the present project
+ * and keeps its header, so a file in the folder of another project than the header names is not taken.
+ */
 export function readPiSession(path: string, key: Buffer): Result<PiSession> {
   const first = firstLine(path, key);
   if (!first.ok) return first;
   const session = sessionOf(first.value);
-  return session === undefined ? err('BAD_INPUT') : ok(session);
+  if (session === undefined) return err('BAD_INPUT');
+  const into = basename(dirname(path));
+  return PROJECT_FOLDER.test(into) && into !== projectFolder(session.cwd) ? err('BAD_INPUT') : ok(session);
 }
 
 function entryOf(line: Fields): Entry | undefined {

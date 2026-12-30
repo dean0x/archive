@@ -508,10 +508,28 @@ describe('the list of the Pi sessions', () => {
   }
 
   const listed = () => unwrap(reader().list([places()], LIST_LIMITS));
+  /** The name that Pi gives the folder of a project. */
+  const folderOf = (cwd: string): string => `--${cwd.slice(1).replaceAll('/', '-')}--`;
+
+  it.each([
+    ['the folder of its own project', (): string => p.root, (): string => folderOf(p.root)],
+    ['a folder with another form, as a session folder of a variable has', (): string => p.root, (): string => 'flat'],
+    ['the folder of its own project on Windows', (): string => 'C:\\invented\\shop', (): string => '--C--invented-shop--'],
+  ])('reads a file in %s', (_name, cwd, project) => {
+    const path = place(project(), [header({ cwd: cwd() })]);
+
+    expect(unwrap(readPiSession(path, key())).cwd).toBe(cwd());
+  });
+
+  it('refuses a file in the folder of another project than its header names', () => {
+    const path = place('--invented-project-one--', [header({ cwd: '/invented/project-two' })]);
+
+    expect(readPiSession(path, key())).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
+  });
 
   it('gives one session for each file, with the id in its name and its facts from the header', () => {
-    place('--work--', [header()]);
-    place('--work--', [header({ id: FORK, parentSession: `/anywhere/${nameOf(SESSION)}` })], nameOf(FORK));
+    place(folderOf(p.root), [header()]);
+    place(folderOf(p.root), [header({ id: FORK, parentSession: `/anywhere/${nameOf(SESSION)}` })], nameOf(FORK));
 
     const { sessions, limited } = listed();
 
