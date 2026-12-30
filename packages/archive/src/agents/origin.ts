@@ -5,6 +5,8 @@ import type {
 import { recheckProject } from '../project.js';
 import { fullSideLists, isOtherAgent, sideFileUpTo, sideOf } from '../store/side-file.js';
 import { stableSessions } from '../store/snapshot.js';
+import { mayUse, readDecision } from './decision-read.js';
+import type { DecisionRead } from './decision-read.js';
 import { AGENT_TABLE } from './table.js';
 
 /**
@@ -45,13 +47,21 @@ export function classOf(side: SideFile): SessionOrigin['class'] {
   return row === undefined || row.key === 'claude-code' ? 3 : row.class;
 }
 
-/** The origin of one session. A side file is read only for a session of another agent. */
-export function originOf(p: ProjectRef, header: SessionHeader): SessionOrigin {
-  if (!isOtherAgent(header.session_id)) return CLAUDE_CODE;
-  const side = sideOf(p, header);
-  if (side === undefined) return NOT_KNOWN;
-  const { prompts, imported, undone, estimated, replaced } = sideFileUpTo(side, header.event_count);
-  return { agent: side.agent, class: classOf(side), notes: side.notes, prompts, imported, undone, estimated, replaced };
+/**
+ * The origin of each session of one call. A side file is read only for a session of another agent, and the decision
+ * file at most one time, at the first such session. A session of an agent that may not be used gives no notes.
+ */
+export function originReader(p: ProjectRef): (header: SessionHeader) => SessionOrigin {
+  let decision: DecisionRead | undefined;
+  return header => {
+    if (!isOtherAgent(header.session_id)) return CLAUDE_CODE;
+    const side = sideOf(p, header);
+    if (side === undefined) return NOT_KNOWN;
+    decision ??= readDecision(p);
+    const notes = mayUse(decision, side.agent) ? side.notes : 'skip';
+    const { prompts, imported, undone, estimated, replaced } = sideFileUpTo(side, header.event_count);
+    return { agent: side.agent, class: classOf(side), notes, prompts, imported, undone, estimated, replaced };
+  };
 }
 
 /** The session ids of a caller, parsed at the boundary, each one time. */
@@ -81,5 +91,7 @@ export function sessionOrigins(p: ProjectRef, input: unknown): Result<ReadonlyMa
   const ids = askedSessions(input);
   if (!ids.ok) return ids;
   const headers = askedHeaders(p, ids.value);
-  return headers.ok ? ok(new Map(headers.value.map(header => [header.session_id, originOf(p, header)]))) : headers;
+  if (!headers.ok) return headers;
+  const originOf = originReader(p);
+  return ok(new Map(headers.value.map(header => [header.session_id, originOf(header)])));
 }

@@ -1,22 +1,36 @@
 import { chmodSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SIDE_FILE_MAX_BYTES, SIDE_LIST_MAX, err } from '@internal/contract';
+import { NAMES, SIDE_FILE_MAX_BYTES, SIDE_LIST_MAX, err } from '@internal/contract';
 import type { ProjectRef, SessionId, SideFile } from '@internal/contract';
 import { preProcessFile } from 'typescript';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSession, said } from '../../../tests/helpers/agent-session.js';
-import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { PROJECT_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import {
   appendFixtureTombstone, fixtureState, sessionFixture, writeFixtureHeader, writeFixtureState,
 } from '../../../tests/helpers/record-fixture.js';
 import { sessionOrigins } from '../src/agents/origin.js';
 import type { SessionOrigin } from '../src/agents/origin.js';
 import { AGENT_TABLE } from '../src/agents/table.js';
+import { listRecentSessions, listSessions } from '../src/api.js';
 import { storePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
-import { pathsForHeader } from '../src/store/paths.js';
+import { AGENTS_PATH, pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
+
+/** How often the decision file was read. */
+const reads = vi.hoisted(() => ({ decision: 0 }));
+vi.mock('../src/agents/decision-read.js', async importOriginal => {
+  const real = await importOriginal<typeof import('../src/agents/decision-read.js')>();
+  return {
+    ...real,
+    readDecision: (project: ProjectRef) => {
+      reads.decision += 1;
+      return real.readDecision(project);
+    },
+  };
+});
 
 const EVENTS = 100_000;
 const PUBLISHED = 100_000;
@@ -228,4 +242,88 @@ it('loads no redaction rules, no lock and no SQLite', () => {
 
   expect(loaded).toContain('store/side-file.ts');
   expect(loaded.filter(file => /^(?:redact\/|index\/|recall\/|lock\.ts|sqlite\.ts)/u.test(file))).toEqual([]);
+});
+
+describe('the off list and the notes of a session', () => {
+  const decisionPath = (): string => storePath(p, AGENTS_PATH);
+  const decide = (content: string): void => writeFileSync(decisionPath(), content, { mode: 0o600 });
+  const offList = (...off: readonly string[]): void => decide(JSON.stringify({ v: 1, agents: {}, off }));
+  const notesOf = (...ids: readonly SessionId[]): (SessionOrigin['notes'] | undefined)[] => {
+    const found = unwrap(sessionOrigins(p, ids));
+    return ids.map(id => found.get(id)?.notes);
+  };
+
+  const refusing: readonly (readonly [string, () => void])[] = [
+    ['off names the agent', () => offList('my-agent')],
+    ['the file is damaged', () => decide('{ not the file')],
+    ['the file is not safe', () => {
+      const target = join(p.root, 'elsewhere.json');
+      writeFileSync(target, JSON.stringify({ v: 1, agents: {}, off: [] }), { mode: 0o600 });
+      symlinkSync(target, decisionPath());
+    }],
+    ['the project is managed', () => writeFileSync(join(p.root, NAMES.dataDir, NAMES.project), JSON.stringify({
+      schema: 1, project_id: PROJECT_ID, created_at: '2026-12-14T00:00:00Z', remote: null, managed: true,
+    }), { mode: 0o600 })],
+  ];
+
+  it.each(refusing)('gives a session of another agent no notes when %s', (_name, arrange) => {
+    const other = placeSide(1, sideFile({ agent: 'my-agent', way: 'add' }));
+    arrange();
+
+    expect(notesOf(other, claudeId(2))).toEqual(['skip', undefined]);
+  });
+
+  it.each(refusing)('leaves a session of Claude Code as it is when %s', (_name, arrange) => {
+    place(claudeId(1), 1);
+    arrange();
+
+    expect(originOf(claudeId(1))).toEqual(CLAUDE);
+  });
+
+  it.each([
+    ['there is no file', () => undefined],
+    ['a valid file does not name the agent', () => offList('another-agent')],
+  ])('keeps the notes of the side file when %s', (_name, arrange) => {
+    const yes = placeSide(1, sideFile({ agent: 'my-agent', way: 'add' }));
+    const no = placeSide(2, sideFile({ agent: 'my-agent', way: 'add', notes: 'skip' }));
+    arrange();
+
+    expect(notesOf(yes, no)).toEqual(['yes', 'skip']);
+  });
+
+  it('leaves the sessions of an agent that is off out of both lists for notes', () => {
+    const off = placeSide(1, sideFile({ agent: 'my-agent', way: 'add' }));
+    const on = placeSide(2, sideFile({ agent: 'codex' }));
+    offList('my-agent');
+
+    const listed = unwrap(listSessions(p, { forNotes: true })).sessions.map(header => header.session_id);
+    const recent = unwrap(listRecentSessions(p, { forNotes: true })).sessions.map(header => header.session_id);
+
+    expect([listed, recent]).toEqual([[on], [on]]);
+    expect(unwrap(listSessions(p, {})).sessions.map(header => header.session_id)).toEqual([off, on]);
+  });
+
+  it('reads the file one time for each call that meets a session of another agent', () => {
+    const ids = [1, 2, 3].map(n => placeSide(n, sideFile({ agent: 'my-agent', way: 'add' })));
+    offList('codex');
+
+    reads.decision = 0;
+    unwrap(sessionOrigins(p, ids));
+    unwrap(listSessions(p, { forNotes: true }));
+    unwrap(listRecentSessions(p, { forNotes: true }));
+
+    expect(reads.decision).toBe(3);
+  });
+
+  it('does not read the file for sessions of Claude Code', () => {
+    place(claudeId(1), 1);
+    place(claudeId(2), 2);
+
+    reads.decision = 0;
+    unwrap(sessionOrigins(p, [claudeId(1), claudeId(2)]));
+    unwrap(listSessions(p, { forNotes: true }));
+    unwrap(listRecentSessions(p, { forNotes: true }));
+
+    expect(reads.decision).toBe(0);
+  });
 });

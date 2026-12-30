@@ -45,3 +45,8 @@ export function readDecision(p: ProjectRef): DecisionRead {
   const file = decodeDecision(bytes.value);
   return file.ok ? { state: 'valid', decision: file.value } : { state: 'damaged' };
 }
+
+/** May this agent be used? Not in a managed project, not with a damaged file, and not when `off` names the agent. */
+export function mayUse(read: DecisionRead, agent: string): boolean {
+  return read.state === 'absent' || (read.state === 'valid' && !read.decision.off.includes(agent));
+}

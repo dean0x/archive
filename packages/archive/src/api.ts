@@ -4,7 +4,7 @@ import {
 import type {
   ArchiveEvent, EventKind, ProjectRef, ReadEventsOptions, Result, SessionHeader, SessionId, Tombstone,
 } from '@internal/contract';
-import { originOf } from './agents/origin.js';
+import { originReader } from './agents/origin.js';
 import { recheckProject } from './project.js';
 import { findHeader } from './store/headers.js';
 import { scanEvents } from './store/jsonl.js';
@@ -30,9 +30,10 @@ const newestStart = (a: SessionHeader, b: SessionHeader): number =>
 /** The first sessions, in the given order, that may give notes. A side file is read only until the limit is full. */
 function firstForNotes(p: ProjectRef, sessions: readonly SessionHeader[], limit: number): SessionHeader[] {
   const kept: SessionHeader[] = [];
+  const originOf = originReader(p);
   for (const header of sessions) {
     if (kept.length >= limit) break;
-    if (originOf(p, header).notes !== 'skip') kept.push(header);
+    if (originOf(header).notes !== 'skip') kept.push(header);
   }
   return kept;
 }
