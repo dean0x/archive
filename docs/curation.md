@@ -55,8 +55,7 @@ The curator refuses a note for one of these reasons:
 
 From Claude Code 2.1.354, the curator asks for its answer in a fixed JSON form, with up to three turns. With an older version, it reads the answer as text. It then accepts one JSON object, also in a code fence or with text on other lines.
 
-If all notes of an answer are refused, the call counts as failed. The curator tries that part of the session again after one hour, and then after six hours. After the third refused answer in a row, it skips that part. It skips a part of trust class 2 or 3 after the first refused answer.
-
+If all notes of an answer are refused, the call counts as failed. The curator tries that part of the session again after one hour, and then after six hours. After the third refused answer in a row, it skips that part.
 To see the reason, run one of these commands:
 
 - `archive curation status` says why the curator refused the last answer, or how many notes it left out and why.
