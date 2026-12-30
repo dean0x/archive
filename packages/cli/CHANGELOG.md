@@ -11,7 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `archive add --held <session id>` lets one held session in. If the session came from `archive add`, send it again.
 - `archive forget` also takes the name that another agent gave to its session. It holds back a later session of another agent with two messages in a row of the forgotten one.
 - A stand-alone project gets the file `agents.json` in its archive store. The file names the agents whose sessions the project takes. If its `off` list names an agent, `archive add` refuses the sessions of that agent.
-- The capture worker can find and read session files of other agents. No other agent is active in this version, so the worker still reads only the sessions of Claude Code.
+- The capture worker can find and read the session files of Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. No other agent is active in this version, so the worker still reads only the sessions of Claude Code.
 - `archive doctor` gives the number of sessions of other agents that are not stored because their folder is gone and its project is not known.
 - `archive doctor` names each agent that the `off` list of `agents.json` turns off. The archive stores no sessions of such an agent, makes no entry in it, and gives it nothing, also no search.
 - `archive doctor` says in one line when the store can not be written.
@@ -46,6 +46,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - At the start of a session, the hook now waits up to three seconds for Git, not one. If the first start of Git after the start of the computer is slow, the session still gets its start text and its capture. A normal start takes no longer than before.
 - `archive redact --rerun` now finishes the other sessions when the `.src.json` file of one session cannot be read. It names that session, keeps its events for a later run and exits with code 1.
 - The rules that `archive redact --rerun` applies now also cover a tool result that Archive reads after the run.
+- Archive now also drops the result of a tool call that names a file such as `.env` in the field `include_pattern`.
 - On Linux, in rare cases a command said that the project is not active when it was active.
 
 ## [0.2.5] - 2026-12-29
