@@ -311,7 +311,7 @@ describe('no second path guard', () => {
   // TP-159
   it('limits spawn.ts to the working folder under the temp root, which no project path guard covers, and the umask', () => {
     const used = importsOf(join(SRC, 'shell/spawn.ts')).filter(ref => !ref.typeOnly && /(^|\/)fsguard\.js$/u.test(ref.spec)).flatMap(ref => ref.names);
-    expect([...used].sort()).toEqual(['createWorkFolder', 'inspectTempRoot', 'removeWorkFolder', 'withUmask']);
+    expect([...used].sort()).toEqual(['createWorkFile', 'createWorkFolder', 'inspectTempRoot', 'removeWorkFolder', 'withUmask']);
   });
 
   // The archive decision is final: when the archive guard refuses a path, nothing is created or opened behind it.

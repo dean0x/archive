@@ -676,6 +676,16 @@ export function createWorkFolder(path: string): Result<BigIntStats> {
   return err('UNTRUSTED_FILE');
 }
 
+/**
+ * Make a new private file of mode 0600 with a plain name in a working folder. An existing file is never adopted, and a
+ * failed write leaves none.
+ */
+export function createWorkFile(folder: string, name: string, bytes: Uint8Array): Result<BigIntStats> {
+  const path = join(folder, name);
+  if (dirname(path) !== folder) return err('UNTRUSTED_FILE');
+  return createUserFile(path, bytes, FILE_MODE, 'discard', 'no-sync');
+}
+
 /** The names in a folder, or undefined when there are more than `max`. */
 function boundedNames(path: string, max: number): string[] | undefined {
   const dir = opendirSync(path);

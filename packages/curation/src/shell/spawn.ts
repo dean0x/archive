@@ -17,7 +17,7 @@ import type { Refusals } from '../core/refusal.js';
 import { CLAUDE_CODE, CURATOR_ARGV } from '../core/runners.js';
 import type { Runner, RunnerCall } from '../core/runners.js';
 import type { CuratorDelta } from '../core/schema.js';
-import { createUserFile, createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
+import { createWorkFile, createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
 import type { FileIdentity } from './fsguard.js';
 import { randomSuffix } from './guarded-file.js';
 import { safeConfigDirectory, safeSearchPath } from './executable.js';
@@ -44,7 +44,6 @@ const PRIVATE_UMASK = 0o077;
 const FOLDER_PREFIX = 'curation-';
 /** The file of the answer form in the working folder, for a program that reads it from a file. */
 const SCHEMA_FILE = 'answer-schema.json';
-const SCHEMA_MODE = 0o600;
 /** The temp root when `TMPDIR` is unset or empty, as on many Linux systems. */
 const DEFAULT_TEMP_ROOT = '/tmp';
 const SUFFIX = /^[A-Za-z0-9]{1,64}$/u;
@@ -289,7 +288,7 @@ function launch(
   if (!args.ok) return args;
   if (runner.answerSchema !== null) {
     // The file goes away with the working folder, on every path.
-    const written = createUserFile(schemaFile, Buffer.from(runner.answerSchema), SCHEMA_MODE, 'discard', 'no-sync');
+    const written = createWorkFile(folder.path, SCHEMA_FILE, Buffer.from(runner.answerSchema));
     if (!written.ok) return written;
   }
   const signedIn = askSignIn(runner, path, env);
