@@ -7,7 +7,7 @@ import { checkActiveProject } from '@internal/archive';
 import { HOOK_EVENTS, NAMES, parseSessionId } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { DEVFLOW_DIR } from '../packages/curation/src/core/devflow-config.js';
-import { INDEX_FILE, encodeIndexFile } from '../packages/curation/src/core/hook-files.js';
+import { HINT_FILE, INDEX_FILE, encodeIndexFile } from '../packages/curation/src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../packages/curation/src/core/render.js';
 import type { ShellResult } from '../packages/curation/src/core/errors.js';
 import { parseItemId } from '../packages/curation/src/core/schema.js';
@@ -113,6 +113,33 @@ function curationWorkerDone(root: string): boolean {
   }
 }
 
+/**
+ * What a failed wait for the curation worker needs to show. A hook writes the hint just before it starts the worker, so
+ * no hint means that no worker started. The log holds codes only.
+ */
+function curationLeftovers(root: string): string {
+  const path = (name: string): string => curationPath(root, name);
+  let rows: unknown;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(path('curation.db'), { readOnly: true });
+    rows = {
+      budgets: db.prepare('SELECT * FROM budgets').all(),
+      claims: db.prepare('SELECT pid, claimed_ms, heartbeat_ms FROM claims').all(),
+    };
+  } catch (cause) {
+    rows = String(cause);
+  } finally {
+    db?.close();
+  }
+  return JSON.stringify({
+    hint: existsSync(path(HINT_FILE)) ? readFileSync(path(HINT_FILE), 'utf8') : 'absent: no worker started',
+    files: existsSync(curationPath(root)) ? readdirSync(curationPath(root)) : [],
+    errors: existsSync(path(NAMES.errorLog)) ? readFileSync(path(NAMES.errorLog), 'utf8') : '',
+    rows,
+  });
+}
+
 const INDEX_TEXT = `${CONTEXT_FRAME}lesson: Line one`;
 
 /**
@@ -172,7 +199,7 @@ it('runs init, the hook, curation status and uninstall --purge through the bin, 
   const started = hook(root, 'SessionStart', { source: 'startup' });
   expect(started).toMatchObject({ kind: 'clean', status: 0, stderr: '' });
   expect(contextOf(started.stdout)).not.toContain(CONTEXT_FRAME);
-  expect(await waitFor(() => curationWorkerDone(root))).toBe(true);
+  expect(await waitFor(() => curationWorkerDone(root)) || curationLeftovers(root)).toBe(true);
   expect(await waitFor(() => archiveIdle(root)) || archiveLeftovers(root)).toBe(true);
 
   const status = run(root, ['curation', 'status']);
@@ -209,7 +236,7 @@ it('gives the index file to a session start with the source startup and gives no
   expect(text.split(CONTEXT_FRAME)).toHaveLength(2);
 
   // The worker that the start launched may refresh the index file. Let it finish, then write the file again.
-  expect(await waitFor(() => curationWorkerDone(root))).toBe(true);
+  expect(await waitFor(() => curationWorkerDone(root)) || curationLeftovers(root)).toBe(true);
   expect(await waitFor(() => archiveIdle(root)) || archiveLeftovers(root)).toBe(true);
   writeIndexFile(root);
   expect(existsSync(curationPath(root, INDEX_FILE))).toBe(true);
