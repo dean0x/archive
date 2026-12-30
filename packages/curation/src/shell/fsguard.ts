@@ -196,7 +196,8 @@ function listNewFiles(
  * Prove that a connection holds the inspected file open: it must be the one new regular file of the process. No new
  * inspected file refuses at once. A list that also holds another new file proves nothing, because another thread can
  * have a file open for a moment. The list is then read again while the same connection stays open. A file that the
- * connection holds is in each list. The result is `LOCK_BUSY` when no list shows the inspected file alone.
+ * connection holds is in each list. The result is `LOCK_BUSY` when no list shows the inspected file alone. This holds
+ * only while no other thread of the process opens the inspected file.
  */
 export function newFileMatches(
   before: ReadonlyMap<number, BigIntStats>, expected: FileIdentity,

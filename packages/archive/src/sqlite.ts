@@ -44,7 +44,7 @@ function listNewFiles(
  * new regular file of the process. No new inspected file refuses at once. A list that also holds another new file
  * proves nothing, because another thread can have a file open for a moment. The list is then read again while the same
  * connection stays open. A file that the connection holds is in each list. The result is `LOCK_BUSY` when no list
- * shows the inspected file alone.
+ * shows the inspected file alone. This holds only while no other thread of the process opens the inspected file.
  */
 export function connectionDescriptor(
   before: ReadonlyMap<number, BigIntStats>, expected: BigIntStats, pause: () => void = shortPause,
