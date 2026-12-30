@@ -3,6 +3,8 @@
 // through its async door in lookup.ts, so the hook path loads no secret scan, no lock and no SQLite.
 export { removeAnchorSibling, writeAnchorSibling } from './anchor.js';
 export { currentCursor, listDeletions, listRecentSessions, listSessions, readEvents, resolveCitation } from './api.js';
+export { agentSessionCounts } from './agents/counts.js';
+export type { AgentSessionCounts } from './agents/counts.js';
 export { sessionOrigins } from './agents/origin.js';
 export type { SessionOrigin } from './agents/origin.js';
 // The public resolver returns an active reference, not the internal location.

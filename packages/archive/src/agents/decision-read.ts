@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { err, ok, parseDecisionFile, parseJson } from '@internal/contract';
-import type { DecisionFile, ProjectRef, Result } from '@internal/contract';
+import type { AgentDecision, DecisionFile, ProjectRef, Result } from '@internal/contract';
 import { readPrivate } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { isManagedOnDisk } from '../project.js';
@@ -24,6 +24,9 @@ export function readDecisionBytes(p: ProjectRef): Result<Buffer | null> {
   const bytes = readPrivate(storePath(p, AGENTS_PATH), MAX_BYTES);
   return !bytes.ok && bytes.error.code === 'NOT_FOUND' ? ok(null) : bytes;
 }
+
+/** The entry of an agent as text. A scan keeps it, so that a later reader sees whether the entry changed. */
+export const coverText = (entry: AgentDecision | undefined): string => JSON.stringify(entry) ?? '';
 
 export function decodeDecision(bytes: Buffer): Result<DecisionFile> {
   if (!isUtf8(bytes)) return err('UNTRUSTED_FILE');

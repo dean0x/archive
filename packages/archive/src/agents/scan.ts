@@ -13,12 +13,14 @@ import { recheckProject } from '../project.js';
 import type { RedactionRunner } from '../redact/runner.js';
 import { findHeader } from '../store/headers.js';
 import { readHeld } from '../store/held.js';
+import { sideOf } from '../store/side-file.js';
 import { readState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
 import { isFatal } from '../store/writer.js';
 import type { CaptureOptions } from '../store/writer.js';
 import { MAX_CACHE_FOLDERS, readCache, writeCache } from './cache.js';
-import type { CacheEntry } from './cache.js';
+import type { CacheEntry, KeptCounts } from './cache.js';
+import { coverText } from './decision-read.js';
 import { coveredAgent, decide, readDecision } from './decision.js';
 import type { FormSource } from './form.js';
 import { cacheDigest, sessionIdFor } from './identity.js';
@@ -175,7 +177,7 @@ function readableAgents(options: AgentChoice, decision: DecisionFile): readonly 
     if (row === undefined || covered === undefined) return [];
     const places = sessionPlaces(row, options.env);
     if (!places.ok || places.value === null) return [];
-    return [{ reader, places: places.value, cover: JSON.stringify(covered), since: Date.parse(covered.since) }];
+    return [{ reader, places: places.value, cover: coverText(covered), since: Date.parse(covered.since) }];
   });
 }
 
@@ -315,6 +317,8 @@ function checkSession(round: Round, found: Found): Result<void> {
     set(round, key, unread(round, found, id.error.code));
     return ok(undefined);
   }
+  const before = round.entries.get(key);
+  const unknownRows = before?.kind === 'ours' ? before.unknownRows : undefined;
   const state = verdict(round, agent, head.value);
   if (!state.ok) {
     if (state.error.code === 'UNTRUSTED_FILE') {
@@ -327,6 +331,8 @@ function checkSession(round: Round, found: Found): Result<void> {
   set(round, key, {
     kind: 'ours', id: id.value, start: normalizeTime(startedAt) ?? '',
     from: parents.map(parent => digestOf(round, agent, parent)), state: state.value, sig: '', cover: agent.cover, pass: '',
+    // A check of the start reads no row, so the count of the last read stays.
+    ...(unknownRows === undefined ? {} : { unknownRows }),
   });
   return ok(undefined);
 }
@@ -488,7 +494,7 @@ function coverNow(p: ProjectRef, { reader, cover }: Agent): 'yes' | 'no' | 'mana
   if (now.state !== 'valid') return now.state === 'managed' ? 'managed' : 'no';
   const { off, agents } = now.decision;
   const entry = Object.hasOwn(agents, reader.agent) ? agents[reader.agent] : undefined;
-  return !off.includes(reader.agent) && JSON.stringify(entry) === cover ? 'yes' : 'no';
+  return !off.includes(reader.agent) && coverText(entry) === cover ? 'yes' : 'no';
 }
 
 interface Read {
@@ -553,7 +559,21 @@ async function readSession(
   if (outcome === 'refused') return uncovered ? ok({ added, bytes: read.bytes() }) : err('NOT_ACTIVE');
   // Only a send of `add` gives these two, so a reader never does.
   const state = outcome === 'unsafe' || outcome === 'not-admitted' ? 'failed' : outcome;
-  return ok({ entry: { ...entry, state, sig: found.sig, pass: round.pass }, added, bytes: read.bytes() });
+  const { unknownRows: kept, ...rest } = entry;
+  // With no side file to read, such as for a held session, the count of the last read stays.
+  const unknown = unknownRowsOf(p, entry.id) ?? kept ?? 0;
+  return ok({
+    entry: { ...rest, state, sig: found.sig, pass: round.pass, ...(unknown > 0 ? { unknownRows: unknown } : {}) },
+    added, bytes: read.bytes(),
+  });
+}
+
+/** The rows of a stored session that its reader did not know, from its side file, or `undefined` with none to read. */
+function unknownRowsOf(p: ProjectRef, id: SessionId): number | undefined {
+  const header = findHeader(p, id);
+  if (!header.ok) return undefined;
+  const side = sideOf(p, header.value);
+  return side?.unknown.reduce((sum, rows) => sum + rows.count, 0);
 }
 
 /** `readSession`, where a throw is a fault of that session. */
@@ -569,10 +589,11 @@ async function readOne(
 
 function countsOf(
   round: Round, agent: Agent, blocked: ReadonlySet<string>, tombstoned: ReadonlySet<string>,
-): { readonly counts: AgentCounts; readonly limited: boolean } {
+): { readonly counts: AgentCounts; readonly unknownRows: number; readonly limited: boolean } {
   const counts = { stored: 0, waiting: 0, folderGone: 0, noAnswer: 0, held: 0, overLimit: 0 };
   const names: string[] = [];
   let large = 0;
+  let unknownRows = 0;
   for (const found of round.listed.values()) {
     const entry = found.agent === agent ? round.entries.get(found.key) : undefined;
     if (entry === undefined) continue;
@@ -582,6 +603,7 @@ function countsOf(
       large += 1;
       if (entry.name !== undefined) names.push(entry.name);
     } else if (entry.kind === 'ours') {
+      if (!tombstoned.has(entry.id)) unknownRows += entry.unknownRows ?? 0;
       if (blocked.has(found.key) || entry.state === 'held') counts.held += 1;
       else if (entry.state === 'waiting') counts.waiting += 1;
       else if (entry.state === 'over-limit') counts.overLimit += 1;
@@ -590,9 +612,13 @@ function countsOf(
   }
   return {
     counts: { ...counts, tooLarge: { count: large, names: names.slice(0, MAX_NAMES) } },
-    limited: names.length > MAX_NAMES,
+    unknownRows, limited: names.length > MAX_NAMES,
   };
 }
+
+/** The counts of one agent as the cache holds them: with no name of a file. */
+const keptCounts = (agent: Agent, { counts, unknownRows }: ReturnType<typeof countsOf>): KeptCounts =>
+  ({ ...counts, cover: agent.cover, tooLarge: counts.tooLarge.count, unknownRows });
 
 /** List the sessions of each agent into the round. A file that changes during the round is read in the next one. */
 function list(round: Round, agents: readonly Agent[], limits: ListLimits): boolean {
@@ -692,8 +718,9 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     entry.state === 'next-wake' || needsRead(round, entry, found.sig, letIn)));
   // The sessions of `open` that wait no longer.
   const settled = new Set(open.filter(({ entry }) => tombstoned.has(entry.id)).map(({ found }) => found.key));
-  const keep = (stamp: string | null, unread: number) => writeCache(p, {
+  const keep = (stamp: string | null, unread: number, counts?: Readonly<Record<string, KeptCounts>>) => writeCache(p, {
     sessions: round.changed, folders: round.folders, stamp, unread, listed: new Set(round.listed.keys()),
+    ...(counts === undefined ? {} : { counts }),
   }, options);
   // A search that waits while this round reads needs the count now. The stamp stays until the pass ends.
   const early = queue.length === 0 ? 0 : waitingCount(round, open, settled);
@@ -748,14 +775,15 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   const more = reached.has('checks') || reached.has('round');
   const stamp = more || knownOnly || tooFaulty() ? null : new Date(now()).toISOString();
   const unread = waitingCount(round, open, settled);
+  const totals = agents.map(agent => ({ agent, ...countsOf(round, agent, blocked, tombstoned) }));
   // A look that read nothing and counts as the cache does has nothing to keep.
   const idle = knownOnly && round.changed.size === 0 && unread === (cache.value.unread ?? 0);
-  const written = idle ? ok({ limited: false }) : keep(stamp, unread);
+  const written = idle ? ok({ limited: false })
+    : keep(stamp, unread, Object.fromEntries(totals.map(one => [one.agent.reader.agent, keptCounts(one.agent, one)])));
   if (!written.ok) return written;
   // The marks are kept first, so that the next worker goes past these sessions.
   if (tooFaulty()) return err('UNTRUSTED_FILE');
   if (written.value.limited) reached.add('cache');
-  const totals = agents.map(agent => ({ agent, ...countsOf(round, agent, blocked, tombstoned) }));
   if (totals.some(one => one.limited)) reached.add('names');
   return ok({
     outcome: 'ran', agents: Object.fromEntries(totals.map(one => [one.agent.reader.agent, one.counts])),
