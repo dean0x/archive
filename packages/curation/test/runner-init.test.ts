@@ -416,7 +416,7 @@ describe('the note of an open choice for init', () => {
   });
 });
 
-describe('the note of a set program that is not on the search path', () => {
+describe('the note of a set program that is gone', () => {
   const lifecycleFor = (programs: StandIns) =>
     createLifecycle({ runners: TABLE, env: () => ({ PATH: programs.path() }), cwd: () => homedir() });
 
@@ -425,14 +425,24 @@ describe('the note of a set program that is not on the search path', () => {
     const programs = standIns('codex');
     good(install(env.project, depsFor(programs)));
     const before = records(env);
-    const lifecycle = lifecycleFor(standIns());
+    programs.remove('codex');
+    const lifecycle = lifecycleFor(programs);
 
     expect(lifecycle.install(env.project).ok).toBe(true);
 
     expect(lifecycle.missingRunnerNote(env.project))
       .toBe('Codex is not on the search path. The lessons wait. Correct your PATH, then run archive init again.');
     expect(records(env)).toEqual(before);
+    expect(programs.starts()).toEqual([]);
+  });
+
+  it('is absent while the program is on the search path, or while the recorded one can still start', () => {
+    const env = createTestProject();
+    const programs = standIns('codex');
+    good(install(env.project, depsFor(programs)));
+
     expect(lifecycleFor(programs).missingRunnerNote(env.project)).toBeUndefined();
+    expect(lifecycleFor(standIns()).missingRunnerNote(env.project)).toBeUndefined();
     expect(programs.starts()).toEqual([]);
   });
 

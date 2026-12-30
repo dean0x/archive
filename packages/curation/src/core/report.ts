@@ -207,7 +207,7 @@ export function openRunnerLine(runners: readonly RunnerName[]): string | undefin
     : `Lessons will use the first of ${named} that is signed in.`;
 }
 
-/** What `init` says when the program of the set runner is not on the search path. */
+/** What `init` says when the program of the set runner is gone. */
 export function missingRunnerLine({ title }: Pick<RunnerName, 'title'>): string {
   return `${title} is not on the search path. The lessons wait. Correct your PATH, then run ${CLI_COMMAND_NAME} init again.`;
 }

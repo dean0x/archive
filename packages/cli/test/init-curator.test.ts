@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -109,7 +109,7 @@ describe('the arguments of init', () => {
   });
 });
 
-describe('init with a set program that is not on the search path', () => {
+describe('init with a set program that is gone', () => {
   const gone = (name: string): string =>
     `${name} is not on the search path. The lessons wait. Correct your PATH, then run archive init again.`;
   const waits = (stdout: readonly string[]) => stdout.filter(line => line.includes('not on the search path'));
@@ -118,8 +118,11 @@ describe('init with a set program that is not on the search path', () => {
     await init([]);
     const before = readFileSync(record(INSTALL_RECORD_NAME), 'utf8');
     vi.stubEnv('PATH', '/usr/bin:/bin');
+    const program = join(claude().dir, 'claude');
+    renameSync(program, `${program}-gone`);
 
-    const second = await init([]);
+    // The other tests of this file use the same program.
+    const second = await init([]).finally(() => renameSync(`${program}-gone`, program));
 
     expect(second).toMatchObject({ exitCode: 0, stderr: [] });
     expect(second.stdout[0]).toBe('already initialized');
@@ -129,6 +132,13 @@ describe('init with a set program that is not on the search path', () => {
 
   it('gives no such line while the program is there', async () => {
     await init([]);
+
+    expect(waits((await init([])).stdout)).toEqual([]);
+  });
+
+  it('gives no such line while the recorded program can still start', async () => {
+    await init([]);
+    vi.stubEnv('PATH', '/usr/bin:/bin');
 
     expect(waits((await init([])).stdout)).toEqual([]);
   });

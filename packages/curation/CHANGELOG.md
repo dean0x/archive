@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `openRunnerNote` gives the line that `init` prints while no program is set to write the lessons.
-- `missingRunnerNote` gives the line that `init` prints while the set program is not on the search path.
+- `missingRunnerNote` gives the line that `init` prints while the set program is gone: not on the search path, and not at its recorded place.
 - `curatorNames` gives the names that `init --curator` takes. `findCurator` checks that the program of a name is there, and `chooseCurator` sets it.
 - `sessionLessons` gives the lessons of a project to the server of another agent, and `triggerNoteJob` starts the worker for it.
 - `init --curator` can set the program that writes the lessons. This version can use only `claude-code`.

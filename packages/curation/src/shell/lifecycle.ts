@@ -15,7 +15,9 @@ import type { DoctorDeps, DoctorReport } from './doctor.js';
 import { askingFoldersOnce } from './executable.js';
 import { git as realGit } from './git.js';
 import type { GitPort } from './git.js';
-import { findRunner, install as installCuration, uninstall as uninstallCuration, validateExecutable as validateRecord } from './install.js';
+import {
+  findRunner, install as installCuration, uninstall as uninstallCuration, validateExecutable as validateRecord, validateRunner,
+} from './install.js';
 import type { EnvMap, InstallDeps } from './install.js';
 import { createReleaseWait } from './children.js';
 import { setCuratorModel } from './model-config.js';
@@ -64,7 +66,7 @@ export interface Lifecycle {
   readonly openRunnerNote: (p: ProjectRef) => string | undefined;
   /** The line of `init` about the runner that is set, or undefined: none is set, or this version has no row for it. */
   readonly writerNote: (p: ProjectRef) => string | undefined;
-  /** The line of `init` while the program of the set runner is not on the search path, or undefined. */
+  /** The line of `init` while the set runner has no program: none on the search path, and the recorded one can not start. */
   readonly missingRunnerNote: (p: ProjectRef) => string | undefined;
   readonly setCuratorModel: (p: ProjectRef, model: CuratorModel) => Result<boolean>;
   /** The names that `init --curator` takes in this version. */
@@ -138,7 +140,8 @@ export function createLifecycle(options: LifecycleOptions = {}): Lifecycle {
     },
     missingRunnerNote: p => {
       const fixed = fixedRunner(p);
-      if (fixed === undefined) return undefined;
+      // The worker starts the recorded program, so the lessons wait only when that one fails its check too.
+      if (fixed === undefined || validateRunner(p, fixed.row.agent, installDeps).ok) return undefined;
       const found = findRunner(p, installDeps, fixed.row.agent);
       return !found.ok && found.error.code === 'NOT_FOUND' ? missingRunnerLine(fixed.row) : undefined;
     },

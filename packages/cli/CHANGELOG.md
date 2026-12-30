@@ -28,7 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - While no program is set to write the lessons, `archive doctor` of a stand-alone project can give `setup` as `ok`.
 - In a Git project with no program set for the lessons, `archive init` no longer stops when it finds no `claude`. It writes the hooks and says that the lessons will use Claude Code when it is signed in.
-- If the program that is set for the lessons is not on your search path, `archive init` keeps it and says that the lessons wait.
+- If the program that is set for the lessons is gone, `archive init` keeps the setting and says that the lessons wait.
 - The first run of the lessons takes the ten sessions with the newest start, not the ten newest captures. It passes the messages that the other sessions have at that time.
 - The weekly review changes only a note whose messages it read.
 - Each excerpt that goes to the model now has its time and the name of its agent program.
