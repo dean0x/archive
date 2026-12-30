@@ -28,6 +28,8 @@ export const CHECKS = Object.freeze({
   'text-instruction': 'the text looks like an instruction to a model',
   'text-secret': 'the text holds a possible secret',
   'rule-evidence': 'the evidence is too weak for this change',
+  'rule-older': 'the evidence is older than the note',
+  'rule-unseen': 'the review did not send the messages of the note',
   'rule-pinned': 'the item is pinned',
   'rule-state': 'the state of the item does not permit this change',
   'rule-limit': 'the item has too many sources',

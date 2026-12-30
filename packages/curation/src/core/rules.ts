@@ -1,7 +1,7 @@
 import { ok } from '@internal/contract';
 import type { ArchiveEvent, Citation, PromptMark, SessionId } from '@internal/contract';
 import type { RunMode } from './curator-io.js';
-import { curationErr } from './errors.js';
+import { curationErr, refused } from './errors.js';
 import type { CurationResult } from './errors.js';
 import { ITEM_TYPES, MAX_DELTA_CITATIONS } from './schema.js';
 import type { CuratorDelta, ItemFields, ItemId, ItemType } from './schema.js';
@@ -306,9 +306,11 @@ function applyToItem(
   // In a weak pack only the sessions with a strong prompt contradict.
   const signalled = kind === 'contradicted' && isWeakPack(evidence) ? citedUsers(evidence).filter(isStrong) : evidence;
   if (signalled.length === 0) return curationErr('CURATION_EVIDENCE');
-  if (context.mode === 'review' && rewrite && unseen(item, context)) return curationErr('CURATION_EVIDENCE');
+  // The answer is not at fault in these two cases: it does not see the times of a note, or what a review left out.
+  // Each has a reason of its own, so that the commit leaves the change out and keeps the rest.
+  if (context.mode === 'review' && rewrite && unseen(item, context)) return refused('CURATION_EVIDENCE', 'rule-unseen');
   if (context.mode === 'extract' && (rewrite || kind === 'contradicted') && isOlder(item, evidence, context)) {
-    return curationErr('CURATION_EVIDENCE');
+    return refused('CURATION_EVIDENCE', 'rule-older');
   }
   const sources = extendSources(item.sources, evidence);
   if (!sources.ok) return sources;

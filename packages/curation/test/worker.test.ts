@@ -1983,6 +1983,85 @@ describe('a note that the commit step refuses', () => {
     expect(callLog(rig)).toEqual([commitLine(2, 'rule-full', 'rule-full')]);
   });
 
+  const OLDER = 'the evidence is older than the note';
+
+  /**
+   * An active note that rests on the two sessions of the rig, and a third session whose messages are older than
+   * theirs. `patch` changes that note from the third session.
+   */
+  function olderCase(more: readonly ItemWrite[] = []) {
+    const { rig, ids } = rigWith(more);
+    const sources = ids.map(id => ({ sessionId: id, gone: false }));
+    storeWrites(rig, {
+      items: [{ kind: 'put', item: ruleItem('held', 'lesson', 'Keep held.', { sources }), evidence: ids.map(id => cite(id, 1)) }],
+    });
+    const late = sessionId(3);
+    rig.writer.capture(late, Array.from({ length: 5 }, (_, at) => ({ text: `Old rule ${at + 1}.`, at: '2026-12-13T00:00:00Z' })));
+    const patch: CuratorDelta = { kind: 'patch', itemId: itemId('held'), citations: [cite(late, 1)], fields: { line: 'An old line.' } };
+    return { rig, ids: [...ids, late], patch };
+  }
+
+  it.each([
+    ['and no other note', false],
+    ['beside a good note', true],
+  ])('leaves out a change from an older message %s, with one call and no wait', async (_title, beside) => {
+    const { rig, ids, patch } = olderCase();
+    rig.script(answer(() => (beside ? [patch, kept(ids)] : [patch])));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+
+    expect(stateOf(rig, 'held')).toBe('active');
+    expect(rows(rig, 'SELECT line FROM items WHERE id = ?', itemId('held'))).toEqual([{ line: 'Keep held.' }]);
+    expect(countOf(rig, 'items')).toBe(beside ? 2 : 1);
+    expect(positions(rig, ids).map(([, delivered]) => delivered)).toEqual([3, 3, 5]);
+    expect(failureOf(rig)).toEqual({ count: 0, key: null, backoffUntilMs: 0 });
+    expect(callLog(rig)).toEqual([commitLine(1, 'rule-older')]);
+    rig.advance(DAY);
+    await rig.go();
+    expect(rig.requests).toHaveLength(1);
+  });
+
+  it('says in the notice that the evidence of a left-out change is older than the note', async () => {
+    const { rig, ids } = olderCase();
+    const model = installFakeModel(rig, { mode: 'valid', reply: JSON.stringify({ deltas: [
+      { kind: 'patch', itemId: itemId('held'), citations: [`${ids[2]}#1`], fields: { line: 'An old line.' } },
+    ] }) });
+
+    expect(await rig.go({ curator: model.curator })).toMatchObject({ status: 'committed' });
+
+    expect(curatorNotice(rig.project.project, archive)).toBe(`The last curator call left out 1 note: ${OLDER}.`);
+  });
+
+  it('still fails an answer with a note of another refusal beside an older change', async () => {
+    const { rig, patch, ids } = olderCase([active('waiting', { state: 'candidate', activeSinceMs: null })]);
+    rig.script(answer(() => [patch, applied(itemId('waiting'), [cite(ids[0]!, 1)])]));
+
+    expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'CURATION_TRANSITION' });
+
+    expect(failureOf(rig).count).toBe(1);
+    expect(positions(rig, ids).map(([, delivered]) => delivered)).toEqual([0, 0, 0]);
+    expect(callLog(rig)).toEqual([secondLine('CURATION_TRANSITION', 2, ['rule-older', 'rule-state'])]);
+  });
+
+  it('ends a review that retires a note whose messages it did not send, with one call and no wait', async () => {
+    const { rig, ids } = rigWith([active('seen')]);
+    storeWrites(rig, {
+      items: [{
+        kind: 'put', item: ruleItem('hidden', 'lesson', 'Keep hidden.', { sources: [{ sessionId: ids[1]!, gone: false }] }),
+        evidence: [cite(ids[1]!, BAD_SEQ)],
+      }],
+      budget: { reviewDue: true },
+    });
+    rig.script(answer(() => [retire('hidden', ids)]));
+
+    expect(await rig.go()).toMatchObject({ status: 'committed', mode: 'review' });
+
+    expect(stateOf(rig, 'hidden')).toBe('active');
+    expect(rig.requests).toHaveLength(1);
+    expect(rig.snapshot().budgets).toMatchObject({ reviewDue: false, lastReviewMs: T0, failureCount: 0, backoffUntilMs: 0 });
+    expect(callLog(rig)).toEqual([commitLine(1, 'rule-unseen')]);
+  });
+
   type Damaged = readonly [title: string, items: () => ItemWrite[], notes: (ids: readonly SessionId[]) => CuratorDelta[]];
   const DAMAGED: readonly Damaged[] = [
     ['after a good note', () => [], ids => [kept(ids), applied(itemId('broken'), [cite(ids[0]!, 1)])]],
