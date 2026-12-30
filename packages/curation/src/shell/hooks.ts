@@ -6,6 +6,7 @@ import type { HookEvent, HookHandler, HookPayload, ProjectRef, Result } from '@i
 import { toContractResult } from '../core/errors.js';
 import { HINT_WINDOW_MS, MARKER_WINDOW_MS } from '../core/hook-files.js';
 import { INSTALL_RECORD_NAME } from '../core/install.js';
+import { RUNNER_RECORD_NAME } from '../core/runner-record.js';
 import { decideTrigger, within } from '../core/schedule.js';
 import { curationFolderExists } from './guarded-file.js';
 import { isLoadSource, loadIndexText, loadSessionContext } from './loader.js';
@@ -157,6 +158,13 @@ interface Entered {
   readonly remaining: Remaining;
 }
 
+/**
+ * True when the project has a record of a runner: the one of Claude Code, or else the second one, which is read only
+ * then. Only that a record can be read counts here; the worker reads what it holds.
+ */
+const hasRunnerRecord = (p: ProjectRef, archive: HookArchive): boolean =>
+  archive.readAnchorSibling(p, INSTALL_RECORD_NAME).ok || archive.readAnchorSibling(p, RUNNER_RECORD_NAME).ok;
+
 /** The checks of a project before curation reads or starts anything for it. Undefined: curation has nothing to do. */
 function enter(
   p: ProjectRef, env: HookEnv, budgetMs: number, deps: Pick<HookDeps, 'archive' | 'clock'>, readOnly: boolean,
@@ -167,7 +175,7 @@ function enter(
   if (remaining === undefined) return ok(undefined);
   const { archive } = deps;
   // A project that never installed curation has no record: the hook ends here, before any other read.
-  if (!archive.readAnchorSibling(p, INSTALL_RECORD_NAME).ok) return ok(undefined);
+  if (!hasRunnerRecord(p, archive)) return ok(undefined);
   // A project with no curation folder has no store, no index and nothing to start.
   const present = curationFolderExists(p, archive);
   if (!present.ok) return present;

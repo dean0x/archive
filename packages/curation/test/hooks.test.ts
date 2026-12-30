@@ -5,11 +5,12 @@ import { ERROR_CODES, NAMES, err, ok } from '@internal/contract';
 import type { HookEvent, ProjectRef, Result } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HINT_FILE, HINT_WINDOW_MS, INDEX_FILE, MARKER_FILE, MARKER_WINDOW_MS, encodeHint, encodeMarker } from '../src/core/hook-files.js';
+import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import { TRIGGER_GAP } from '../src/core/schedule.js';
 import { CURATION_HOOK_BUDGET_MS, createCurationHandlers, startNoteJob } from '../src/shell/hooks.js';
 import type { HookArchive, LaunchRequest } from '../src/shell/hooks.js';
 import { archive } from '../src/shell/ports.js';
-import { emptyRoot } from '../../../tests/helpers/archive-project.js';
+import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { closeAll, commitItems, openFixtureStore, put } from './fixtures/curation-store.js';
 import { createTestProject, useHomeTrap } from './fixtures/env.js';
 import { hookFs } from './fixtures/fs-spy.js';
@@ -533,7 +534,30 @@ describe('what a hook gives back', () => {
 
       expectQuiet(rig);
 
-      expect(calls).toEqual(['readAnchorSibling']);
+      // The two records of a runner, and nothing else.
+      expect(calls).toEqual(['readAnchorSibling', 'readAnchorSibling']);
+    });
+
+    it('reads the second record only when the record of Claude Code is not there', () => {
+      const { archive: watched, calls } = counting();
+      const rig = ready(9, { archive: watched });
+
+      rig.call('SessionStart', { source: 'startup' });
+
+      expect(calls.filter(call => call === 'readAnchorSibling')).toHaveLength(1);
+    });
+
+    // What the second record holds is not the matter of a hook: the worker reads it.
+    it.each([
+      ['an open choice', encodeRunnerRecord({ kind: 'open', names: ['claude-code', 'codex'] })],
+      ['a damaged text', new TextEncoder().encode('{')],
+    ])('starts the worker for a project whose only record is the second one, with %s', (_name, bytes) => {
+      const rig = ready(9, { installed: false });
+      unwrap(archive.writeAnchorSibling(rig.project.project, RUNNER_RECORD_NAME, bytes));
+
+      expect(rig.call('SessionStart', { source: 'startup' }).ok).toBe(true);
+
+      expect(rig.launches).toHaveLength(1);
     });
 
     it('does nothing for a project with no curation folder', () => {
