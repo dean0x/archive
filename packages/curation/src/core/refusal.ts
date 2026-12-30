@@ -5,8 +5,9 @@
 export const CHECKS = Object.freeze({
   'answer-size': 'the answer is too long',
   'answer-encoding': 'the answer is not valid UTF-8',
-  'answer-envelope': 'Claude Code gave no answer text',
+  'answer-envelope': 'the model program gave no answer text',
   'answer-retries': 'the model gave no answer in the requested form',
+  'answer-tool': 'the model used a tool',
   'answer-json': 'the answer holds no complete JSON object',
   'answer-objects': 'the answer holds more than one JSON object',
   'answer-shape': 'the answer is not a list of notes',

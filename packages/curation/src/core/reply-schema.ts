@@ -50,3 +50,57 @@ function noteForm(kind: CuratorDelta['kind']): Form {
 export const REPLY_SCHEMA: Form = objectOf(
   { deltas: listOf(Object.freeze({ anyOf: Object.freeze(DELTA_KINDS.map(noteForm)) })) }, ['deltas'],
 );
+
+// Some services take a form only when each key of an object is in `required`. For them an optional key is needed and
+// can be null. The reader of such an answer takes these nulls out again, so the strict check sees the same answer.
+
+const NULL: Form = Object.freeze({ type: 'null' });
+
+interface Parts {
+  readonly anyOf?: readonly Form[];
+  readonly items?: Form;
+  readonly properties?: Readonly<Record<string, Form>>;
+  readonly required?: readonly string[];
+}
+
+/** The same form with each key of each object needed. A key that was optional can be null. */
+function strictForm(form: Form): Form {
+  const { anyOf, items, properties, required = [] } = form as Parts;
+  if (anyOf !== undefined) return Object.freeze({ ...form, anyOf: Object.freeze(anyOf.map(strictForm)) });
+  if (items !== undefined) return Object.freeze({ ...form, items: strictForm(items) });
+  if (properties === undefined) return form;
+  const needed = Object.fromEntries(Object.entries(properties).map(([key, value]) => [
+    key, required.includes(key) ? strictForm(value) : Object.freeze({ anyOf: Object.freeze([strictForm(value), NULL]) }),
+  ]));
+  return objectOf(needed, Object.keys(needed));
+}
+
+export const STRICT_REPLY_SCHEMA: Form = strictForm(REPLY_SCHEMA);
+
+const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** The branch of a note form that has the kind of the note. */
+const branchFor = (forms: readonly Form[], value: unknown): Form | undefined => forms.find(form => {
+  const kind = (form as Parts).properties?.kind as { readonly const?: unknown } | undefined;
+  return isRecord(value) && kind?.const === value.kind;
+});
+
+/**
+ * The answer with no null at a key that `form` holds as optional. Each other null stays, so the strict check refuses
+ * it. It goes only as deep as the form.
+ */
+export function withoutOptionalNulls(value: unknown, form: Form = REPLY_SCHEMA): unknown {
+  const { anyOf, items, properties, required = [] } = form as Parts;
+  if (anyOf !== undefined) {
+    const branch = branchFor(anyOf, value);
+    return branch === undefined ? value : withoutOptionalNulls(value, branch);
+  }
+  if (items !== undefined) return Array.isArray(value) ? value.map(item => withoutOptionalNulls(item, items)) : value;
+  if (properties === undefined || !isRecord(value)) return value;
+  return Object.fromEntries(Object.entries(value).flatMap(([key, item]) => {
+    if (!Object.hasOwn(properties, key)) return [[key, item]];
+    if (item === null && !required.includes(key)) return [];
+    return [[key, withoutOptionalNulls(item, properties[key] as Form)]];
+  }));
+}

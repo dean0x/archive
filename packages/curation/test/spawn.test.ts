@@ -14,19 +14,24 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SYSTEM_PROMPT, packBatch } from '../src/core/curator-io.js';
 import type { PackedBatch } from '../src/core/curator-io.js';
 import { readEnvelope } from '../src/core/envelope.js';
+import { refusalsIn } from '../src/core/errors.js';
 import type { ShellResult } from '../src/core/errors.js';
 import {
   INSTALL_RECORD_NAME, MIN_CLAUDE_VERSION, MIN_FORM_VERSION, answerFormOf, encodeInstallRecord, parseInstallRecord, versionAtLeast,
 } from '../src/core/install.js';
+import { parseCuratorModel } from '../src/core/model.js';
 import { REPLY_SCHEMA } from '../src/core/reply-schema.js';
-import { RUNNERS, runnerOf } from '../src/core/runners.js';
+import { CODEX_DRAFT, RUNNERS, runnerOf } from '../src/core/runners.js';
 import type { Runner } from '../src/core/runners.js';
+import { parseDelta } from '../src/core/schema.js';
 import { logCurationError } from '../src/shell/errlog.js';
+import { executableIdentity } from '../src/shell/executable.js';
 import { git } from '../src/shell/git.js';
 import { install } from '../src/shell/install.js';
 import type { EnvMap, InstallDeps } from '../src/shell/install.js';
+import { setCuratorModel } from '../src/shell/model-config.js';
 import { archive, noStages } from '../src/shell/ports.js';
-import { CURATOR_ARGV, createVersionRunner, runCurator } from '../src/shell/spawn.js';
+import { CURATOR_ARGV, createSignInCheck, createVersionRunner, runCurator } from '../src/shell/spawn.js';
 import type { ChildLike, CuratorDeps, CuratorRun, VersionRunner } from '../src/shell/spawn.js';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
@@ -1266,5 +1271,369 @@ describe('the runner table', () => {
     const deps: Pick<CuratorDeps, 'runner'> = { runner: draft };
 
     expect(deps.runner).not.toHaveProperty('liveTested');
+  });
+});
+
+// ---- Codex, from its draft, with the fake `codex` ----
+
+const CODEX_FIXTURE = fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url));
+/** A full row from the draft. The date is no record of a live test. */
+const CODEX_ROW: Runner = { ...CODEX_DRAFT, liveTested: '2000-01-01' };
+const CODEX_OFF = [
+  'hooks', 'shell_tool', 'unified_exec', 'plugins', 'apps', 'image_generation', 'multi_agent', 'goals', 'browser_use',
+  'computer_use', 'view_image', 'tool_suggest', 'sleep_tool', 'daemon_auto_start',
+];
+const codexArgv = (schemaFile: string, model: string): readonly string[] => [
+  'exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
+  '--sandbox', 'read-only', '--color', 'never',
+  ...CODEX_OFF.flatMap(feature => ['--disable', feature]),
+  '-c', 'web_search="disabled"', '-c', 'project_doc_max_bytes=0', '-c', 'mcp_servers={}',
+  '-c', 'check_for_update_on_startup=false', '-c', 'analytics.enabled=false',
+  '-c', `developer_instructions=${JSON.stringify(SYSTEM_PROMPT)}`,
+  '-m', model, '--output-schema', schemaFile, '-',
+];
+
+/** One output line of `codex exec --json`. */
+const line = (event: Record<string, unknown>): string => JSON.stringify(event);
+const message = (text: string): string => line({ type: 'item.completed', item: { id: 'i', type: 'agent_message', text } });
+const COMPLETED = line({ type: 'turn.completed', usage: { input_tokens: 120, cached_input_tokens: 100, output_tokens: 30 } });
+const EMPTY = '{"deltas":[]}';
+const toolItem = (type: string): string => line({ type: 'item.started', item: { id: 't', type, command: 'echo café' } });
+
+interface CodexDump extends Dump {
+  readonly schema: string;
+  readonly schemaMode: number;
+}
+
+interface CodexRig extends Rig {
+  readonly deps: Pick<CuratorDeps, 'runner' | 'trusted'>;
+}
+
+/** A project and a fake `codex`, whose record the deps check in place of the install record. */
+function codexRig(config: Readonly<Record<string, unknown>>): CodexRig {
+  const project = createTestProject();
+  const dir = privateFolder('tools-');
+  const path = join(dir, 'codex');
+  copyFileSync(CODEX_FIXTURE, path);
+  chmodSync(path, 0o755);
+  writeFileSync(join(dir, 'mode.json'), JSON.stringify(config));
+  expect(install(project.project, installDeps(fakeClaude({}).dir)).ok).toBe(true);
+  return { project, dir, path, tmp: privateFolder('tmp-'), deps: { runner: CODEX_ROW, trusted: p => executableIdentity(p, path) } };
+}
+
+const codex = (r: CodexRig, over: Partial<CuratorDeps> = {}, batch?: PackedBatch): Promise<ShellResult<unknown>> =>
+  finish(r, { ...r.deps, ...over }, batch);
+const codexDump = (r: CodexRig): CodexDump => {
+  const dump = dumpOf(r) as CodexDump | undefined;
+  if (dump === undefined) throw new Error('The fake child did not start');
+  return dump;
+};
+const statusOf = (r: CodexRig): Dump | undefined => withoutOsVariables(readJson<Dump>(r.dir, 'status.json'));
+const callLog = (r: CodexRig): string => {
+  const path = join(r.project.curationDir, NAMES.curatorCallLog);
+  return existsSync(path) ? readFileSync(path, 'utf8') : '';
+};
+const checkNames = (result: ShellResult<unknown>): readonly string[] =>
+  (refusalsIn(result)?.reasons ?? []).map(reason => reason.check);
+
+describe('the draft of Codex', () => {
+  it('is no row of the table', () => {
+    expect(runnerOf('codex')).toBeUndefined();
+    expect(CODEX_DRAFT).not.toHaveProperty('liveTested');
+    expect(CODEX_DRAFT).toMatchObject({
+      agent: 'codex', program: 'codex', company: 'OpenAI', minVersion: '0.180.0', defaultModel: 'gpt-6-luna',
+      env: { configDirVariable: 'CODEX_HOME', switches: {} },
+    });
+  });
+
+  it('starts with exactly its arguments, and the pack goes on stdin only', async () => {
+    const marker = 'zq-synthetic-event-text';
+    const r = codexRig({ mode: 'valid' });
+    const batch = batchOf(`Never mock the store ${marker}.`);
+
+    expect(await codex(r, {}, batch)).toEqual({ ok: true, value: [] });
+
+    const dump = codexDump(r);
+    expect(dump.argv).toEqual(codexArgv(join(dump.cwd, 'answer-schema.json'), 'gpt-6-luna'));
+    expect(dump.stdin).toBe(batch.stdin);
+    expect(dump.argv.join('\n')).not.toContain(marker);
+    expect(Object.values(dump.env).join('\n')).not.toContain(marker);
+    expect(dump.schema).not.toContain(marker);
+    expect(dirname(dump.cwd)).toBe(r.tmp);
+  });
+
+  it('gives the saved model of the project in place of its default', async () => {
+    const r = codexRig({ mode: 'valid' });
+    const access = { archive, stages: noStages, busyMs: 500 };
+    expect(setCuratorModel(r.project.project, unwrap(parseCuratorModel('synthetic-model')), access)).toEqual(ok(true));
+
+    await codex(r);
+
+    expect(after(codexDump(r).argv, '-m')).toBe('synthetic-model');
+  });
+
+  it('writes a schema file with each key required, mode 0600, and REPLY_SCHEMA stays as it is', async () => {
+    const r = codexRig({ mode: 'valid' });
+    const before = JSON.stringify(REPLY_SCHEMA);
+
+    await codex(r);
+
+    const dump = codexDump(r);
+    expect(dump.schemaMode).toBe(0o600);
+    const objects: Record<string, unknown>[] = [];
+    const walk = (value: unknown): void => {
+      if (typeof value !== 'object' || value === null) return;
+      if ('properties' in value) objects.push(value as Record<string, unknown>);
+      Object.values(value).forEach(walk);
+    };
+    walk(JSON.parse(dump.schema));
+    expect(objects.length).toBeGreaterThan(7);
+    for (const object of objects) {
+      expect(object.required ?? []).toEqual(Object.keys(object.properties as object));
+      expect(object.additionalProperties).toBe(false);
+    }
+    const notes = (JSON.parse(dump.schema) as { properties: { deltas: { items: { anyOf: { properties: Record<string, unknown> }[] } } } })
+      .properties.deltas.items.anyOf;
+    const applied = notes.find(note => (note.properties.kind as { const: string }).const === 'applied');
+    expect(applied?.properties.reason).toEqual({ anyOf: [{ type: 'string', minLength: 1 }, { type: 'null' }] });
+    expect(applied?.properties.itemId).toEqual({ type: 'string', minLength: 1 });
+    expect(JSON.stringify(REPLY_SCHEMA)).toBe(before);
+  });
+
+  it.each([
+    ['a good run', { mode: 'valid' }, undefined, 'ok'],
+    ['a failed run', { mode: 'script', lines: [], exit: 1 }, undefined, 'IO_ERROR'],
+    ['a time-out', { mode: 'slow' }, { runMs: 700, killMs: 300 }, 'CURATION_TIMEOUT'],
+  ])('removes the schema file and the folder after %s', async (_title, config, limits, code) => {
+    const r = codexRig(config);
+
+    const result = await codex(r, limits === undefined ? {} : { limits });
+
+    expect(codeOf(result)).toBe(code);
+    expect(codexDump(r).schemaMode).toBe(0o600);
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  it('removes the schema file and the folder after a stop', async () => {
+    const r = codexRig({ mode: 'slow' });
+    const run = begin(r, r.deps);
+    await untilStarted(r);
+
+    expect(await run.stop()).toEqual(ok(undefined));
+
+    expect(codeOf(await run.result)).toBe('CURATION_STALE');
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  it.each(['codex-cli 0.179.9', '0.180.0', 'codex-cli 0.180.0-alpha.1', 'codex 0.181.0'])(
+    'refuses the version output %j before the sign-in check', async version => {
+      const r = codexRig({ mode: 'valid', version });
+
+      expect(codeOf(await codex(r))).toBe('CURATION_VERSION');
+      expect(ran(r, 'dump.json')).toBe(false);
+      expect(statusOf(r)).toBeUndefined();
+    },
+  );
+
+  it('gives the model call, the version probe and the status command the allow list only', async () => {
+    const r = codexRig({ mode: 'valid' });
+    const config = privateFolder('config-');
+    const source = sourceEnv(r.tmp, {
+      CODEX_HOME: config, OPENAI_API_KEY: 'synthetic-key', CODEX_API_KEY: 'synthetic-key', OPENAI_BASE_URL: 'http://127.0.0.1:1',
+      ANTHROPIC_API_KEY: 'synthetic-key', CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_PROJECT_DIR: r.project.root,
+      HTTPS_PROXY: 'http://127.0.0.1:2', SECRET_TOKEN: 'synthetic-secret',
+    });
+    const allowed = {
+      PATH: source.PATH, HOME: source.HOME, USER: 'tester', LANG: 'C.UTF-8', TMPDIR: r.tmp, CODEX_HOME: config,
+      [NAMES.internalEnv]: '1',
+    };
+
+    await codex(r, { env: () => source });
+
+    expect(codexDump(r).env).toEqual(allowed);
+    expect(statusOf(r)?.env).toEqual(allowed);
+    expect(withoutOsVariables(readJson<Dump>(r.dir, 'probe.json'))?.env).toEqual(allowed);
+  });
+
+  it.each([
+    ['a relative path', (_r: CodexRig) => 'codex-home'],
+    ['a folder in the project', (r: CodexRig) => r.project.root],
+    ['a folder that is not there', (r: CodexRig) => join(r.tmp, 'none')],
+  ])('leaves out a CODEX_HOME that is %s', async (_title, value) => {
+    const r = codexRig({ mode: 'valid' });
+
+    await codex(r, { env: () => sourceEnv(r.tmp, { CODEX_HOME: value(r) }) });
+
+    expect(codexDump(r).env).not.toHaveProperty('CODEX_HOME');
+  });
+});
+
+describe('the sign-in check of Codex', () => {
+  it('runs `codex login status` before the launch check, with no shell and with the environment of the call', async () => {
+    const r = codexRig({ mode: 'valid' });
+    const seenAtCheck: (Dump | undefined)[] = [];
+
+    const run = runCurator({
+      p: r.project.project, batch: batchOf(), checkLaunch: () => { seenAtCheck.push(statusOf(r)); return ok(undefined); },
+    }, { archive, env: () => sourceEnv(r.tmp), limits: NORMAL, ...r.deps });
+
+    expect(codeOf(await run.result)).toBe('ok');
+    expect(seenAtCheck[0]?.argv).toEqual(['login', 'status']);
+    expect(seenAtCheck[0]?.env).toEqual(codexDump(r).env);
+  });
+
+  it.each([
+    ['says not logged in on stderr', 'signed-out', 'CURATION_SIGNED_OUT'],
+    ['says not logged in on stdout', 'signed-out-on-stdout', 'CURATION_SIGNED_OUT'],
+    ['fails with other words', 'other-words', 'IO_ERROR'],
+    ['fails with another exit code', 'other-exit', 'IO_ERROR'],
+    ['hangs', 'hang', 'IO_ERROR'],
+  ])('starts no model call, asks no launch check and writes no log line when the status command %s', async (_title, status, code) => {
+    const r = codexRig({ mode: 'valid', status });
+    const checkLaunch = vi.fn(() => ok(undefined));
+
+    const run = runCurator({ p: r.project.project, batch: batchOf(), checkLaunch },
+      { archive, env: () => sourceEnv(r.tmp), limits: NORMAL, ...r.deps });
+
+    expect(codeOf(await run.result)).toBe(code);
+    expect(checkLaunch).not.toHaveBeenCalled();
+    expect(ran(r, 'dump.json')).toBe(false);
+    expect(callLog(r)).toBe('');
+    expect(readdirSync(r.tmp)).toEqual([]);
+  });
+
+  it.each([['signed-in', 'ok'], ['signed-out', 'CURATION_SIGNED_OUT']])(
+    'is there for a caller of its own: a %s program gives %s', (status, code) => {
+      const r = codexRig({ mode: 'valid', status });
+
+      expect(codeOf(createSignInCheck({ archive, env: () => sourceEnv(r.tmp), ...r.deps })(r.project.project))).toBe(code);
+      expect(statusOf(r)?.argv).toEqual(['login', 'status']);
+    },
+  );
+
+  it('starts nothing for a program that has no status command', () => {
+    const r = rig({ mode: 'valid' });
+
+    expect(createSignInCheck({ archive, env: () => sourceEnv(r.tmp) })(r.project.project)).toEqual(ok(undefined));
+    expect(ran(r, 'dump.json') || ran(r, 'probe.json')).toBe(false);
+  });
+});
+
+describe('a tool item of Codex', () => {
+  it.each([
+    ['of a known type', { mode: 'script', lines: [toolItem('command_execution')], stay: true }],
+    ['of an unknown type', { mode: 'script', lines: [toolItem('a_later_tool')], stay: true }],
+    ['of an unknown event type', { mode: 'script', lines: [line({ type: 'item.later', item: { type: 'web_search' } })], stay: true }],
+    ['in two parts, cut in a character', { mode: 'script', lines: [toolItem('command_execution')], stay: true, cut: 'é' }],
+    ['after a good answer', { mode: 'script', lines: [message(EMPTY), toolItem('mcp_tool_call')], stay: true }],
+  ])('ends the child while it runs and discards the answer: an item %s', async (_title, config) => {
+    const r = codexRig(config);
+
+    const result = await codex(r);
+
+    expect(codeOf(result)).toBe('CURATION_SCHEMA');
+    expect(checkNames(result)).toEqual(['answer-tool']);
+    expect(alive(codexDump(r).pid)).toBe(false);
+    expect(callLog(r)).toContain('"reasons":[{"check":"answer-tool"}]');
+  });
+
+  it('discards a complete good run with a tool item and keeps its token counts', () => {
+    const stdout = [message(EMPTY), toolItem('file_change'), message(EMPTY), COMPLETED].join('\n');
+
+    const { result, usage } = CODEX_DRAFT.output.read(stdout, 0, { model: 'm', provider: undefined });
+
+    expect(checkNames(result)).toEqual(['answer-tool']);
+    expect(usage).toEqual({ inputTokens: 120, outputTokens: 30 });
+  });
+});
+
+describe('the reader of the Codex output', () => {
+  const read = (lines: readonly string[], exit: number | null = 0) =>
+    CODEX_DRAFT.output.read(lines.map(text => `${text}\n`).join(''), exit, { model: 'm', provider: undefined });
+  const failed = (text: string): string => line({ type: 'turn.failed', error: { message: text } });
+  const errorLine = (text: string): string => line({ type: 'error', message: text });
+  const answer = (value: unknown): string => JSON.stringify(value);
+
+  it('takes the answer and counts the cached and the reasoning tokens once', () => {
+    const lines = [
+      line({ type: 'thread.started', thread_id: 't' }), line({ type: 'turn.started' }),
+      line({ type: 'item.completed', item: { type: 'reasoning', text: 'thought' } }),
+      line({ type: 'item.completed', item: { type: 'error', message: 'synthetic warning' } }),
+      message(EMPTY),
+      line({ type: 'turn.completed', usage: {
+        input_tokens: 120, cached_input_tokens: 100, output_tokens: 30, reasoning_output_tokens: 10,
+      } }),
+    ];
+
+    expect(read(lines)).toEqual({ usage: { inputTokens: 120, outputTokens: 30 }, result: { ok: true, value: EMPTY } });
+  });
+
+  it.each([
+    ['two agent messages: the last one', [message('first'), message(EMPTY), COMPLETED]],
+    ['an error line, then success', [errorLine('rate limit, synthetic retry'), message(EMPTY), COMPLETED]],
+    ['a line that is not JSON and an unknown event', ['plain words', line({ type: 'later.event' }), message(EMPTY), COMPLETED]],
+    ['an update of an agent message after the answer', [
+      message(EMPTY), line({ type: 'item.updated', item: { type: 'agent_message', text: 'half' } }), COMPLETED,
+    ]],
+  ])('takes the answer of %s', (_title, lines) => {
+    expect(read(lines).result).toEqual({ ok: true, value: EMPTY });
+  });
+
+  it.each([
+    ['turn.failed with sign-out words', [message(EMPTY), failed('Not logged in')], 1, 'CURATION_SIGNED_OUT'],
+    ['turn.failed with limit words', [message(EMPTY), failed('You hit your usage limit')], 1, 'CURATION_USAGE_LIMIT'],
+    ['turn.failed with other words', [message(EMPTY), failed('synthetic failure')], 1, 'IO_ERROR'],
+    ['turn.failed with exit 0', [message(EMPTY), COMPLETED, failed('synthetic failure')], 0, 'IO_ERROR'],
+    ['turn.failed after a retry with limit words', [errorLine('rate limit'), failed('synthetic failure')], 1, 'IO_ERROR'],
+    ['an error line and exit 1', [errorLine('rate limit reached')], 1, 'CURATION_USAGE_LIMIT'],
+    ['plain sign-out words and exit 1', ['Not logged in'], 1, 'CURATION_SIGNED_OUT'],
+    ['exit 1 after a good answer', [message(EMPTY), COMPLETED], 1, 'IO_ERROR'],
+    ['a stop by a signal after a good answer', [message(EMPTY), COMPLETED], null, 'IO_ERROR'],
+    ['no turn.completed', [message('a usage limit note')], 0, 'CURATION_SCHEMA'],
+    ['two turn.completed', [message(EMPTY), COMPLETED, COMPLETED], 0, 'CURATION_SCHEMA'],
+    ['no agent message', [COMPLETED], 0, 'CURATION_SCHEMA'],
+    ['an agent message with no text', [
+      line({ type: 'item.completed', item: { type: 'agent_message' } }), COMPLETED,
+    ], 0, 'CURATION_SCHEMA'],
+  ])('maps %s to one safe code', (_title, lines, exit, code) => {
+    expect(codeOf(read(lines, exit).result)).toBe(code);
+  });
+
+  it.each([
+    ['no output count', { input_tokens: 120 }, { inputTokens: 120, outputTokens: null }],
+    ['a wrong input count', { input_tokens: -1, output_tokens: 30 }, { inputTokens: null, outputTokens: 30 }],
+    ['no usage', undefined, { inputTokens: null, outputTokens: null }],
+  ])('leaves a count unknown with %s', (_title, usage, expected) => {
+    expect(read([message(EMPTY), line({ type: 'turn.completed', usage })]).usage).toEqual(expected);
+  });
+
+  it('takes out the null of an optional key before the strict check', () => {
+    const citations = [CITE];
+    const itemId = 'use-real-abc123def456';
+    const sent = [
+      { kind: 'applied', itemId, citations, reason: null },
+      { kind: 'patch', itemId, citations, fields: { title: null, line: 'A new line.', body: null, why: null } },
+    ];
+
+    const { result } = read([message(answer({ deltas: sent })), COMPLETED]);
+
+    if (!result.ok) throw new Error(result.error.code);
+    const { deltas } = JSON.parse(result.value) as { deltas: unknown[] };
+    expect(deltas).toEqual([
+      { kind: 'applied', itemId, citations },
+      { kind: 'patch', itemId, citations, fields: { line: 'A new line.' } },
+    ]);
+    expect(deltas.map(delta => codeOf(parseDelta(delta)))).toEqual(['ok', 'ok']);
+  });
+
+  it.each([
+    ['a needed key', { kind: 'retire', itemId: 'use-real-abc123def456', citations: [CITE], reason: null }, 'CURATION_TEXT'],
+    ['a key that no note has', { kind: 'applied', itemId: 'use-real-abc123def456', citations: [CITE], extra: null }, 'CURATION_SCHEMA'],
+  ])('keeps the null of %s, so the strict check refuses it', (_title, note, code) => {
+    const { result } = read([message(answer({ deltas: [note] })), COMPLETED]);
+
+    if (!result.ok) throw new Error(result.error.code);
+    expect(JSON.parse(result.value)).toEqual({ deltas: [note] });
+    expect(codeOf(parseDelta(note))).toBe(code);
   });
 });

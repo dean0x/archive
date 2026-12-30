@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
@@ -16,7 +16,7 @@ import type { Refusals } from '../core/refusal.js';
 import { CURATOR_ARGV, runnerOf } from '../core/runners.js';
 import type { Runner, RunnerCall } from '../core/runners.js';
 import type { CuratorDelta } from '../core/schema.js';
-import { createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
+import { createUserFile, createWorkFolder, inspectTempRoot, removeWorkFolder, withUmask } from './fsguard.js';
 import type { FileIdentity } from './fsguard.js';
 import { randomSuffix } from './guarded-file.js';
 import { safeConfigDirectory, safeSearchPath } from './executable.js';
@@ -43,6 +43,7 @@ const PRIVATE_UMASK = 0o077;
 const FOLDER_PREFIX = 'curation-';
 /** The file of the answer form in the working folder, for a program that reads it from a file. */
 const SCHEMA_FILE = 'answer-schema.json';
+const SCHEMA_MODE = 0o600;
 /** The temp root when `TMPDIR` is unset or empty, as on many Linux systems. */
 const DEFAULT_TEMP_ROOT = '/tmp';
 const SUFFIX = /^[A-Za-z0-9]{1,64}$/u;
@@ -121,6 +122,37 @@ export function createVersionRunner(deps: VersionDeps): VersionRunner {
     } catch {
       return err('IO_ERROR');
     }
+  };
+}
+
+// ---- the sign-in check ----
+
+/**
+ * Ask the program by its status command whether it is signed in. The command has the limits of the version probe and
+ * no input, and it starts by argv with no shell. A program with no such command passes: its answer says it.
+ */
+function askSignIn(runner: Runner, path: string, env: Readonly<Record<string, string>>): ShellResult<void> {
+  const check = runner.signIn;
+  if (check.by === 'answer') return ok(undefined);
+  const done = spawnSync(path, [...check.args], {
+    cwd: dirname(path), env, shell: false, timeout: PROBE_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: PROBE_MAX_OUTPUT,
+    stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8',
+  });
+  if (done.error !== undefined || done.status === null) return err('IO_ERROR');
+  if (done.status === 0) return ok(undefined);
+  return check.signedOut(done.status, `${done.stdout}\n${done.stderr}`) ? curationErr('CURATION_SIGNED_OUT') : err('IO_ERROR');
+}
+
+/** The sign-in check alone, for the trusted executable of the project, with the environment of a model call. */
+export function createSignInCheck(deps: VersionDeps): (p: ProjectRef) => ShellResult<void> {
+  const runner = deps.runner ?? defaultRunner();
+  const trustedCheck = deps.trusted ?? ((p: ProjectRef) => validateExecutable(p, deps));
+  return p => {
+    const trusted = trustedCheck(p);
+    if (!trusted.ok) return trusted;
+    const env = baseEnv(p, deps.env(), runner.env.configDirVariable);
+    if (!env.ok) return env;
+    return askSignIn(runner, trusted.value.path, { ...env.value, ...runner.env.switches });
   };
 }
 
@@ -251,14 +283,25 @@ interface Started {
 }
 
 function launch(
-  path: string, args: readonly string[], folder: Folder, base: Readonly<Record<string, string>>, deps: Resolved,
-  check: () => ReturnType<CuratorRequest['checkLaunch']>,
+  path: string, folder: Folder, base: Readonly<Record<string, string>>, call: Omit<RunnerCall, 'schemaFile'>,
+  deps: Resolved, check: () => ReturnType<CuratorRequest['checkLaunch']>,
 ): ShellResult<Started> {
+  const { runner } = deps;
+  const env = { ...base, TMPDIR: folder.root, ...runner.env.switches };
+  const schemaFile = join(folder.path, SCHEMA_FILE);
+  const args = runner.args({ ...call, schemaFile });
+  if (!args.ok) return args;
+  if (runner.answerSchema !== null) {
+    // The file goes away with the working folder, on every path.
+    const written = createUserFile(schemaFile, Buffer.from(runner.answerSchema), SCHEMA_MODE, 'discard', 'no-sync');
+    if (!written.ok) return written;
+  }
+  const signedIn = askSignIn(runner, path, env);
+  if (!signedIn.ok) return signedIn;
   try {
-    const env = { ...base, TMPDIR: folder.root, ...deps.runner.env.switches };
     const allowed = check();
     if (!allowed.ok) return allowed;
-    const child = deps.spawn(path, args, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] });
+    const child = deps.spawn(path, args.value, { cwd: folder.path, env, shell: false, stdio: ['pipe', 'pipe', 'ignore'] });
     return ok({ child, folder, dispatchAt: allowed.value });
   } catch {
     return err('IO_ERROR');
@@ -291,10 +334,8 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started & {
   return withUmask(PRIVATE_UMASK, () => {
     const folder = openFolder(request.p, source, deps);
     if (!folder.ok) return folder;
-    const args = runner.args({ form, ...asked, schemaFile: join(folder.value.path, SCHEMA_FILE) });
-    const started = args.ok
-      ? launch(trusted.value.path, args.value, folder.value, base.value, deps, () => request.checkLaunch(form))
-      : args;
+    const call = { form, ...asked };
+    const started = launch(trusted.value.path, folder.value, base.value, call, deps, () => request.checkLaunch(form));
     if (!started.ok) {
       removeWorkFolder(folder.value.path, folder.value.identity);
       return started;
@@ -303,7 +344,7 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started & {
   });
 }
 
-type StopReason = 'timeout' | 'oversize' | 'stopped';
+type StopReason = 'timeout' | 'oversize' | 'stopped' | 'tool';
 type Exit = { readonly kind: 'closed'; readonly code: number | null } | { readonly kind: 'unconfirmed' };
 
 interface Watched {
@@ -313,9 +354,29 @@ interface Watched {
   readonly output: () => { readonly stdout: Buffer; readonly reason: StopReason | undefined };
 }
 
+const LINE_END = 0x0a;
+
 /**
- * Feed the child its stdin and watch it. Stdout stops at the cap: the first byte over it stops the child and the
- * collected bytes are dropped. The run time and each wait after a signal are bounded, so `exit` always settles.
+ * Give each complete line of a stream to `visit` as it comes. A line, and a character in it, can come in parts, so the
+ * parts are joined before they are read. The caller bounds the bytes that it gives.
+ */
+function lineSplitter(visit: (line: string) => void): (chunk: Buffer) => void {
+  let parts: Buffer[] = [];
+  return chunk => {
+    let start = 0;
+    for (let end = chunk.indexOf(LINE_END); end !== -1; end = chunk.indexOf(LINE_END, start)) {
+      visit(Buffer.concat([...parts, chunk.subarray(start, end)]).toString('utf8'));
+      parts = [];
+      start = end + 1;
+    }
+    parts.push(chunk.subarray(start));
+  };
+}
+
+/**
+ * Feed the child its stdin and watch it. A line that shows a tool at work stops the child at once. Stdout stops at the
+ * cap: the first byte over it stops the child and the collected bytes are dropped. The run time and each wait after a
+ * signal are bounded, so `exit` always settles.
  */
 function watch(child: ChildLike, input: string, deps: Resolved): Watched {
   const chunks: Buffer[] = [];
@@ -348,8 +409,12 @@ function watch(child: ChildLike, input: string, deps: Resolved): Watched {
     for (const cancel of cancels.splice(0)) cancel();
     settle({ kind: 'closed', code });
   });
+  const lines = lineSplitter(line => {
+    if (deps.runner.output.isToolLine(line)) terminate('tool');
+  });
   child.stdout?.on('data', (chunk: Buffer) => {
     if (over) return;
+    lines(chunk);
     size += chunk.length;
     if (size > MAX_STDOUT_BYTES) {
       over = true;
@@ -396,6 +461,7 @@ function stoppedReply(reason: StopReason | undefined): Reply | undefined {
     case 'stopped': return curationErr('CURATION_STALE');
     case 'timeout': return curationErr('CURATION_TIMEOUT');
     case 'oversize': return refused('CURATION_LIMIT', 'answer-size');
+    case 'tool': return refused('CURATION_SCHEMA', 'answer-tool');
     case undefined: return undefined;
     default: return reason satisfies never;
   }

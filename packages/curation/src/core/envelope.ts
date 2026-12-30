@@ -1,6 +1,9 @@
 import { err, ok } from '@internal/contract';
 import { curationErr, refused } from './errors.js';
 import type { ShellResult } from './errors.js';
+import { withoutOptionalNulls } from './reply-schema.js';
+
+// The readers of the output of each model program. They share the words of a failure and the token counts.
 
 // `claude -p --output-format json` prints one JSON object. The model text is its `result` field. A call with a fixed
 // answer form also has the answer as an object in `structured_output`. A failure shows as an error flag, an error
@@ -80,6 +83,65 @@ export interface RunOutput {
   readonly usage: TokenUsage;
   readonly result: ShellResult<string>;
 }
+
+const toolAnswer = (): ShellResult<never> => refused('CURATION_SCHEMA', 'answer-tool');
+const textOf = (value: unknown): string => typeof value === 'string' ? value : '';
+
+// ---- Codex ----
+
+// `codex exec --json` prints one JSON object on each line. The answer is the last agent message of the one turn.
+
+/** The items that are no tool at work. Each other item, also one of an unknown kind, is one. */
+const CODEX_ITEMS: ReadonlySet<unknown> = new Set(['agent_message', 'reasoning', 'error']);
+
+function codexTool(event: Readonly<Record<string, unknown>> | undefined): boolean {
+  if (event === undefined || !('item' in event)) return false;
+  return !(isObject(event.item) && CODEX_ITEMS.has(event.item.type));
+}
+
+export function isCodexToolLine(line: string): boolean {
+  return codexTool(parseObject(line));
+}
+
+/** The counts of the one completed turn. Its input holds the cached tokens, its output the reasoning tokens. */
+function codexUsage(turns: readonly Readonly<Record<string, unknown>>[]): TokenUsage {
+  const usage = turns.length === 1 ? turns[0]?.usage : undefined;
+  if (!isObject(usage)) return UNKNOWN_USAGE;
+  const { input_tokens: input, output_tokens: output } = usage;
+  return { inputTokens: isTokenCount(input) ? input : null, outputTokens: isTokenCount(output) ? output : null };
+}
+
+/** The answer with no null at an optional key. A text that is no JSON stays as it is, for the strict check. */
+function withoutNulls(text: string): string {
+  try {
+    return JSON.stringify(withoutOptionalNulls(JSON.parse(text)));
+  } catch {
+    return text;
+  }
+}
+
+export function readCodexOutput(stdout: string, exitCode: number | null): RunOutput {
+  const lines = stdout.split('\n').map(line => ({ line, event: parseObject(line) }));
+  const events = lines.flatMap(({ event }) => event === undefined ? [] : [event]);
+  const ofType = (type: string) => events.filter(event => event.type === type);
+  const turns = ofType('turn.completed');
+  const usage = codexUsage(turns);
+  if (events.some(codexTool)) return { usage, result: toolAnswer() };
+
+  const failures = ofType('turn.failed');
+  if (exitCode !== 0 || failures.length > 0) {
+    // The words of the turn that failed name the cause. With none, the error lines and the plain lines do.
+    const words = failures.length > 0
+      ? failures.map(({ error }) => isObject(error) ? textOf(error.message) : '')
+      : [...ofType('error').map(event => textOf(event.message)), ...lines.flatMap(({ line, event }) => event === undefined ? line : [])];
+    return { usage, result: failureOf(words.join('\n')) };
+  }
+  const last = ofType('item.completed').flatMap(({ item }) => isObject(item) && item.type === 'agent_message' ? [item.text] : []).at(-1);
+  if (turns.length !== 1 || typeof last !== 'string') return { usage, result: noAnswerText() };
+  return { usage, result: ok(withoutNulls(last)) };
+}
+
+// ---- Claude Code ----
 
 /**
  * Read the answer text or a fixed error code. A null exit code means a signal stopped the child.

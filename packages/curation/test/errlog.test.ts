@@ -415,6 +415,15 @@ describe('what an answer lost, in the call log and the reports', () => {
       .toBe('refused: the answer holds no complete JSON object');
   });
 
+  it('names a used tool, and a reader that does not know a check name still counts the call', () => {
+    const known = reports(line({ code: 'CURATION_SCHEMA', reasons: [{ check: 'answer-tool' }] })).summary;
+    // A name that this version does not have is to it what `answer-tool` is to a version without it.
+    const unknown = reports(line({ code: 'CURATION_SCHEMA', reasons: [{ check: 'answer-of-a-later-version' }] })).summary;
+
+    expect(known).toMatchObject({ lastAnswer: 'refused: the model used a tool', days: [{ calls: 1 }] });
+    expect(unknown).toMatchObject({ curator: 'CURATION_SCHEMA', lastAnswer: null, days: [{ calls: 1 }] });
+  });
+
   it('still skips a line with a key that the log does not have', () => {
     expect(reports(line({ text: 'extra' })).summary).toMatchObject({ curator: 'ok', days: [] });
   });

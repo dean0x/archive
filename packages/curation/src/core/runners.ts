@@ -1,11 +1,11 @@
-import { NAMES, ok } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
 import { SYSTEM_PROMPT } from './curator-io.js';
-import { readEnvelope } from './envelope.js';
+import { isCodexToolLine, readCodexOutput, readEnvelope } from './envelope.js';
 import type { RunOutput } from './envelope.js';
 import type { ShellResult } from './errors.js';
 import { MIN_CLAUDE_VERSION, answerFormOf, parseVersion } from './install.js';
 import type { AnswerForm } from './install.js';
-import { REPLY_SCHEMA } from './reply-schema.js';
+import { REPLY_SCHEMA, STRICT_REPLY_SCHEMA } from './reply-schema.js';
 
 // The table of the programs that can write the lessons. A row holds every fact of one program that the model call
 // needs, and no row has an empty cell. A draft is a row of a program that had no live test yet: it has no date, so
@@ -120,6 +120,60 @@ const CLAUDE_CODE: Runner = Object.freeze({
   signIn: Object.freeze({ by: 'answer' }),
   output: Object.freeze({ isToolLine: () => false, read: readEnvelope }),
   liveTested: '2026-12-17',
+});
+
+// ---- Codex ----
+
+/** The features of Codex that a model call turns off. The names are those of the feature list of 0.178.0. */
+export const CODEX_FEATURES_OFF: readonly string[] = Object.freeze([
+  'hooks', 'shell_tool', 'unified_exec', 'plugins', 'apps', 'image_generation', 'multi_agent', 'goals', 'browser_use',
+  'computer_use', 'view_image', 'tool_suggest', 'sleep_tool', 'daemon_auto_start',
+]);
+
+/**
+ * The arguments before the model. No stored session, no config file, no rule file, a sandbox that can only read, no
+ * web search, no instruction file of a project, no MCP server, no update check and no analytics. The fixed
+ * instructions go as developer instructions; the events reach the model only on stdin.
+ */
+const CODEX_ARGV: readonly string[] = Object.freeze([
+  'exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
+  '--sandbox', 'read-only', '--color', 'never',
+  ...CODEX_FEATURES_OFF.flatMap(feature => ['--disable', feature]),
+  '-c', 'web_search="disabled"',
+  '-c', 'project_doc_max_bytes=0',
+  '-c', 'mcp_servers={}',
+  '-c', 'check_for_update_on_startup=false',
+  '-c', 'analytics.enabled=false',
+  // A JSON string is a TOML string too, which is what `-c` reads.
+  '-c', `developer_instructions=${JSON.stringify(SYSTEM_PROMPT)}`,
+]);
+
+/** `codex --version` prints the name `codex-cli` before the number. */
+function codexVersion(output: string): string | undefined {
+  const [name, version, ...rest] = output.split('\n', 1)[0]?.trim().split(' ') ?? [];
+  return name === 'codex-cli' && version !== undefined && rest.length === 0 ? parseVersion(version) : undefined;
+}
+
+export const CODEX_DRAFT: RunnerDraft = Object.freeze({
+  agent: 'codex',
+  program: 'codex',
+  company: 'OpenAI',
+  minVersion: '0.180.0',
+  versionOf: codexVersion,
+  formOf: () => 'structured',
+  // The last argument `-` makes Codex read the prompt from stdin.
+  args: ({ model, schemaFile }: RunnerCall) => model === undefined
+    ? err('BAD_INPUT')
+    : ok([...CODEX_ARGV, '-m', model, '--output-schema', schemaFile, '-']),
+  answerSchema: JSON.stringify(STRICT_REPLY_SCHEMA),
+  defaultModel: 'gpt-6-luna',
+  env: Object.freeze({ configDirVariable: 'CODEX_HOME', switches: Object.freeze({}) }),
+  signIn: Object.freeze({
+    by: 'status',
+    args: Object.freeze(['login', 'status']),
+    signedOut: (exitCode: number, words: string) => exitCode === 1 && words.includes('Not logged in'),
+  }),
+  output: Object.freeze({ isToolLine: isCodexToolLine, read: readCodexOutput }),
 });
 
 /** The programs that curation starts. */
