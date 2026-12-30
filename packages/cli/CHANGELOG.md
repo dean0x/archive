@@ -29,6 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - At the start of a session, the hook now waits up to three seconds for Git, not one. If the first start of Git after the start of the computer is slow, the session still gets its start text and its capture. A normal start takes no longer than before.
 - `archive redact --rerun` now finishes the other sessions when the `.src.json` file of one session cannot be read. It names that session, keeps its events for a later run and exits with code 1.
 - The rules that `archive redact --rerun` applies now also cover a tool result that Archive reads after the run.
+- On Linux, in rare cases a command said that the project is not active when it was active.
 
 ## [0.2.5] - 2026-12-29
 

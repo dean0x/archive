@@ -15,17 +15,47 @@ function sqliteError(cause: unknown): Result<never> {
   return err('IO_ERROR');
 }
 
-function connectionDescriptor(before: ReadonlyMap<number, BigIntStats>, expected: BigIntStats): Result<number> {
+const MATCH_LISTS = 5;
+
+/** Wait for 1 ms without a timer. */
+function shortPause(): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+}
+
+/** One list of the open files: the descriptor of the inspected file, and whether it is the only new file. */
+function listNewFiles(
+  before: ReadonlyMap<number, BigIntStats>, expected: BigIntStats,
+): Result<{ readonly fd: number; readonly alone: boolean }> {
   const after = openFileDescriptors();
   if (!after.ok) return after;
   let matched: number | undefined;
+  let count = 0;
   for (const [fd, stat] of after.value) {
     const prior = before.get(fd);
     if (prior !== undefined && sameFile(prior, stat).value) continue;
-    if (matched !== undefined || !sameFile(stat, expected).value) return err('NOT_ACTIVE');
-    matched = fd;
+    count += 1;
+    if (sameFile(stat, expected).value) matched = fd;
   }
-  return matched === undefined ? err('NOT_ACTIVE') : ok(matched);
+  return matched === undefined ? err('NOT_ACTIVE') : ok({ fd: matched, alone: count === 1 });
+}
+
+/**
+ * The descriptor of a connection, which proves that the connection holds the inspected file open: it must be the one
+ * new regular file of the process. No new inspected file refuses at once. A list that also holds another new file
+ * proves nothing, because another thread can have a file open for a moment. The list is then read again while the same
+ * connection stays open. A file that the connection holds is in each list. The result is `LOCK_BUSY` when no list
+ * shows the inspected file alone.
+ */
+export function connectionDescriptor(
+  before: ReadonlyMap<number, BigIntStats>, expected: BigIntStats, pause: () => void = shortPause,
+): Result<number> {
+  for (let list = 1; list <= MATCH_LISTS; list += 1) {
+    const found = listNewFiles(before, expected);
+    if (!found.ok) return found;
+    if (found.value.alone) return ok(found.value.fd);
+    if (list < MATCH_LISTS) pause();
+  }
+  return err('LOCK_BUSY');
 }
 
 function verifyIdentity(path: string, fd: number): Result<void> {
@@ -231,7 +261,7 @@ function checkOpened(
   db: DatabaseSync, path: string, before: ReadonlyMap<number, BigIntStats>, expected: BigIntStats, options: OpenOptions,
 ): Result<void> {
   const fd = connectionDescriptor(before, expected);
-  if (!fd.ok) return err('UNTRUSTED_FILE');
+  if (!fd.ok) return err(fd.error.code === 'LOCK_BUSY' ? 'LOCK_BUSY' : 'UNTRUSTED_FILE');
   const opened = descriptorStat(fd.value);
   const current = inspectPrivate(path, 'file');
   if (!opened.ok || !current.ok || !sameFile(opened.value, current.value).value) return err('UNTRUSTED_FILE');
@@ -246,7 +276,7 @@ function checkOpened(
 /**
  * Open a data file. The caller passes the checked stat of the file (`inspectPrivate`) and guards its sidecar names.
  * The open fails closed if the descriptor of the connection is not that file, or if the file is not in rollback
- * journal mode.
+ * journal mode. It gives `LOCK_BUSY` if other open files of the process hide which descriptor is the connection.
  */
 export function openDatabase(path: string, expected: BigIntStats, options: OpenOptions): Result<Database> {
   const header = rollbackJournalOnly(path);

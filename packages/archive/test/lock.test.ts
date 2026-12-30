@@ -203,18 +203,19 @@ describe.runIf(hostLists)('the check of the connection descriptor', () => {
     expect(attempt(p)).toEqual({ result: err('NOT_ACTIVE'), ran: false, began: false });
   });
 
+  // A file that stays open next to the lock file never leaves it alone in a listing, so the refusal is `LOCK_BUSY`.
   it.each([
-    { case: 'an unrelated regular file appears next to it', file: NAMES.project, hideConnection: false },
-    { case: 'a second descriptor of the lock file appears next to it', file: NAMES.lock, hideConnection: false },
-    { case: 'an unrelated regular file appears in its place', file: NAMES.project, hideConnection: true },
-  ])('refuses a connection if $case in the second listing', ({ file, hideConnection }) => {
+    { case: 'an unrelated regular file appears next to it', file: NAMES.project, hideConnection: false, code: 'LOCK_BUSY' },
+    { case: 'a second descriptor of the lock file appears next to it', file: NAMES.lock, hideConnection: false, code: 'LOCK_BUSY' },
+    { case: 'an unrelated regular file appears in its place', file: NAMES.project, hideConnection: true, code: 'NOT_ACTIVE' },
+  ] as const)('refuses a connection if $case in the second listing', ({ file, hideConnection, code }) => {
     const { root, p, path } = lockFixture();
     const target = file === NAMES.lock ? path : join(root, NAMES.dataDir, file);
     changeSecondListing(list => {
       extraDescriptors.push(openSync(target, 'r'));
       return hideConnection ? list().filter(name => !opensFile(name, path)) : list();
     });
-    expect(attempt(p)).toEqual({ result: err('NOT_ACTIVE'), ran: false, began: false });
+    expect(attempt(p)).toEqual({ result: err(code), ran: false, began: false });
   });
 });
 

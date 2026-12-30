@@ -457,7 +457,7 @@ function connect(path: string, expected: BigIntStats, readOnly: boolean, deadlin
   } catch (cause) {
     return sqliteFailure(cause);
   }
-  const held = newFileMatches(before.value, expected);
+  const held = newFileMatches(before.value, expected, () => busyMs(deadline));
   if (!held.ok) {
     discard(db);
     return held;

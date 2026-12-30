@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `runNotesCommand` now gives the code `INTERNAL` when a read of the notes fails.
 - `status` and `doctor` now name the 24-hour limit when it ends later than the UTC day.
+- On Linux, in rare cases a command said that the project is not active when it was active.
 
 ## [0.2.0] - 2026-12-28
 
