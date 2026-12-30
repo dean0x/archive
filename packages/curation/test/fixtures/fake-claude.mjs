@@ -73,6 +73,11 @@ function run() {
       process.stdout.write('Invalid API key - Please run /login synthetic-marker');
       process.exitCode = 1;
       break;
+    case 'sign-out-envelope':
+      // A signed-out answer in the envelope, with the counts of `config.usage`.
+      process.stdout.write(envelope({ is_error: true, result: 'Please run /login', usage: config.usage }));
+      process.exitCode = 1;
+      break;
     case 'usage-limit':
       process.stdout.write('Claude usage limit reached synthetic-marker');
       process.exitCode = 1;

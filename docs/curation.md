@@ -79,7 +79,7 @@ The calls use your Claude Code account. `archive doctor` shows the calls and the
 | Measured input for each call in the JSON form | 15,994 to 18,565 tokens |
 | Measured input for one call with a corrected form | 34,413 tokens |
 
-Before extract or review, the worker adds the estimate for the prepared pack to the day's token total. If the sum exceeds the allowance, the pack waits for the next UTC day. The wait does not count as a failure and leaves the events available. If usage is unknown or a used slot has no log entry, the worker counts the estimate for a full pack. If the worker cannot read the usage, it makes no call. A weekly review that waits stays due.
+Before extract or review, the worker adds the estimate for the prepared pack to the day's token total. If the sum exceeds the allowance, the pack waits for the next UTC day. The wait does not count as a failure and leaves the events available. If usage is unknown or a used slot has no log entry, the worker counts the estimate for a full pack. The one exception is a call that ends because the model command is signed out and reports no token count: it uses no call and no tokens of the day. If the worker cannot read the usage, it makes no call. A weekly review that waits stays due.
 
 A damaged line in the call log does not stop the curator. It counts as a full pack for today only if it can be from today. It can not be from today if a later line has an earlier day, or if the file was last changed on another day. A damaged line and a used slot with no log entry can be the same call, so the worker counts the larger of the two numbers. If a log file cannot be read or is not trusted, the worker makes no call, and `status` and `doctor` name the file.
 

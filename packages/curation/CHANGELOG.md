@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - An older message no longer changes a note that a newer message of yours supports.
+- A call while signed out no longer uses a part of the daily allowance.
 
 ### Fixed
 

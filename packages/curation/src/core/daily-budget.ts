@@ -1,4 +1,5 @@
 import { MAX_INPUT_CHARS, SYSTEM_PROMPT } from './curator-io.js';
+import type { TokenUsage } from './envelope.js';
 import type { AnswerForm } from './install.js';
 import { REPLY_SCHEMA } from './reply-schema.js';
 import { MAX_SLOTS_PER_DAY, RESERVED_SLOTS_PER_DAY } from './schedule.js';
@@ -18,6 +19,14 @@ export function estimateCallTokens(packChars: number, form: AnswerForm): number 
 }
 
 export const FULL_PACK_TOKEN_ESTIMATE = estimateCallTokens(MAX_INPUT_CHARS, 'structured');
+
+/**
+ * True for a call that costs no call and no tokens of the day: the program was signed out and gave no token count at
+ * all. With one count of the two the cost is unknown, so the call costs a full pack.
+ */
+export function costsNothing(code: string, { inputTokens, outputTokens }: TokenUsage): boolean {
+  return code === 'CURATION_SIGNED_OUT' && inputTokens === null && outputTokens === null;
+}
 
 /**
  * True when a weak pack leaves the reserve of class 1 free: after its call the reserved slots of the 24 hours, and

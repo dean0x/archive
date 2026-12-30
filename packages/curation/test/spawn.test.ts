@@ -1637,3 +1637,45 @@ describe('the reader of the Codex output', () => {
     expect(codeOf(parseDelta(note))).toBe(code);
   });
 });
+
+describe('the refund of a signed-out answer', () => {
+  const signedOutWith = (usage: unknown): string => line({
+    type: 'result', is_error: true, result: 'Please run /login', ...(usage === undefined ? {} : { usage }),
+  });
+
+  it.each([
+    ['no token count', signedOutWith(undefined), 1],
+    ['two counts that are no numbers', signedOutWith({ input_tokens: -1, output_tokens: 'x' }), 1],
+    ['both counts', signedOutWith({ input_tokens: 3, output_tokens: 2 }), 0],
+    ['one count', signedOutWith({ output_tokens: 2 }), 0],
+    ['another failure with no count', line({ type: 'result', is_error: true, result: 'synthetic failure' }), 0],
+  ])('asks for one refund only for %s, after the line of the call log', async (_title, stdout, times) => {
+    const r = rig({ mode: 'valid' });
+    const { child, events } = stuckChild();
+    const logged: boolean[] = [];
+    const refund = vi.fn(() => {
+      logged.push(readFileSync(join(r.project.curationDir, NAMES.curatorCallLog), 'utf8').includes('CURATION_SIGNED_OUT'));
+    });
+
+    const run = runCurator({ p: r.project.project, batch: batchOf(), checkLaunch: () => ok(undefined), refund },
+      { archive, env: () => sourceEnv(r.tmp), limits: NORMAL, spawn: () => child });
+    events.emit('spawn');
+    (child.stdout as PassThrough).write(stdout);
+    events.emit('close', 1);
+    await run.result;
+
+    expect(refund).toHaveBeenCalledTimes(times);
+    expect(logged).toEqual(Array.from({ length: times }, () => true));
+  });
+
+  it('asks for a refund for a turn of Codex that failed with sign-out words', async () => {
+    const r = codexRig({ mode: 'script', lines: [line({ type: 'turn.failed', error: { message: 'Not logged in' } })], exit: 1 });
+    const refund = vi.fn();
+
+    const run = runCurator({ p: r.project.project, batch: batchOf(), checkLaunch: () => ok(undefined), refund },
+      { archive, env: () => sourceEnv(r.tmp), limits: NORMAL, ...r.deps });
+
+    expect(codeOf(await run.result)).toBe('CURATION_SIGNED_OUT');
+    expect(refund).toHaveBeenCalledTimes(1);
+  });
+});

@@ -192,12 +192,15 @@ export function releaseClaim(store: Store, handle: ClaimHandle, deadline: StoreD
   });
 }
 
-/** Free a reserved slot that no model run used. A slot that is marked as used stays counted. */
+/**
+ * Free the slot of this claim in the state `from`. The default frees a reserved slot that no model run used, so a slot
+ * that is marked as used stays counted. `used` frees the slot of a model run that cost nothing.
+ */
 export function freeSlot(
-  store: Store, handle: ClaimHandle, deadline: StoreDeadline,
+  store: Store, handle: ClaimHandle, deadline: StoreDeadline, from: 'reserved' | 'used' = 'reserved',
 ): ShellResult<{ readonly freed: boolean }> {
   return asOwner(store, handle, deadline, tx => ok({
-    freed: tx.run(`UPDATE slots SET state = 'freed' WHERE token = ? AND state = 'reserved'`, handle.token).changes > 0,
+    freed: tx.run(`UPDATE slots SET state = 'freed' WHERE token = ? AND state = ?`, handle.token, from).changes > 0,
   }));
 }
 

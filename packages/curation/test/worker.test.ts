@@ -21,6 +21,7 @@ import { logCuratorCall, readCuratorCalls } from '../src/shell/errlog.js';
 import { git } from '../src/shell/git.js';
 import { archive, noStages } from '../src/shell/ports.js';
 import { realTimers } from '../src/shell/spawn.js';
+import type { CuratorRequest } from '../src/shell/spawn.js';
 import { commitPlan } from '../src/shell/store.js';
 import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
 import { MAX_PURGE_POLLS, PURGE_POLL_MS, WATCHDOG_MS, createWorkerDeps, runWorkerProcess, stopOnSigterm } from '../src/shell/worker.js';
@@ -3277,5 +3278,75 @@ describe('what can support or change a note', () => {
 
     expect(rig.tap.calls.copyGroups).toBe(1);
     expect(stateOf(rig, 'twice')).toBe(state);
+  });
+});
+
+describe('a signed-out answer is free', () => {
+  const usedSlot = (rig: Rig, atMs: number): void => {
+    rig.raw(db => db.prepare(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'used')`).run(atMs, 'lost'.padEnd(24, 'x')));
+  };
+  const usageOf = (rig: Rig) => {
+    const report = doctor(rig.project.project, {
+      archive, stages: noStages, git, now: () => rig.time.now, busyMs: 500, env: () => ({}), version: () => ok('2.1.358'),
+    });
+    if (!report.ok) throw new Error(report.error.code);
+    return { curator: report.value.curator, usage: report.value.dailyUsage };
+  };
+  const slotStates = (rig: Rig): readonly unknown[] => rows(rig, 'SELECT state FROM slots ORDER BY reserved_ms').map(row => row.state);
+  /** A run whose real model child prints what the fake `claude` does in `config`. */
+  async function signedOut(rig: Rig, config: Readonly<Record<string, unknown>>, keepSlot = false): Promise<void> {
+    const model = installFakeModel(rig, config);
+    // A run that ends between the log line and the freed slot leaves the slot used.
+    const curator = (request: CuratorRequest) => model.curator(keepSlot ? { ...request, refund: () => {} } : request);
+    expect(await rig.go({ curator })).toMatchObject({ status: 'failed', reason: 'CURATION_SIGNED_OUT', parked: false });
+  }
+  const seeded = (): Rig => {
+    const rig = createRig();
+    rig.seed(2, 3);
+    return rig;
+  };
+
+  it('costs no call and no token with no token count, and frees the slot of the run', async () => {
+    const rig = seeded();
+
+    await signedOut(rig, { mode: 'sign-out' });
+
+    expect(slotStates(rig)).toEqual(['freed']);
+    expect(usageOf(rig)).toMatchObject({ curator: 'CURATION_SIGNED_OUT', usage: { calls: 0, tokens: 0 } });
+    expect(failureOf(rig)).toEqual({ count: 1, key: null, backoffUntilMs: T0 + HOUR });
+    expect(countOf(rig, 'parked_batches')).toBe(0);
+  });
+
+  it.each([
+    ['both token counts', { input_tokens: 40, output_tokens: 2 }, 42],
+    ['a count of zero', { input_tokens: 0, output_tokens: 0 }, 0],
+    ['one token count', { output_tokens: 2 }, FULL],
+  ])('keeps the used slot and counts the call with %s', async (_title, usage, tokens) => {
+    const rig = seeded();
+
+    await signedOut(rig, { mode: 'sign-out-envelope', usage });
+
+    expect(slotStates(rig)).toEqual(['used']);
+    expect(usageOf(rig).usage).toMatchObject({ calls: 1, tokens });
+  });
+
+  it('costs no pack when the slot was not freed, and the line stays the line of that slot', async () => {
+    const rig = seeded();
+
+    await signedOut(rig, { mode: 'sign-out' }, true);
+
+    expect(slotStates(rig)).toEqual(['used']);
+    expect(usageOf(rig).usage).toMatchObject({ calls: 0, tokens: 0 });
+  });
+
+  it('takes no slot of another call: a used slot with no line still costs a pack', async () => {
+    const rig = seeded();
+
+    await signedOut(rig, { mode: 'sign-out' });
+    // A call of one minute before whose line was lost. It goes in after the run, which it would else not let start.
+    usedSlot(rig, T0 - MINUTE);
+
+    expect(slotStates(rig)).toEqual(['used', 'freed']);
+    expect(usageOf(rig).usage).toMatchObject({ calls: 1, tokens: FULL });
   });
 });

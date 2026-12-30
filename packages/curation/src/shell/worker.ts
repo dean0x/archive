@@ -411,6 +411,10 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
       return run.isCurrent() ? ok(new Date(nowMs).toISOString()) : err('NOT_ACTIVE');
     },
     canRecord: run.isCurrent,
+    refund: () => {
+      const freed = freeSlot(store, held.handle, run.deadline(), 'used');
+      if (!freed.ok) logCode(run, freed.error.code);
+    },
   });
   control.track(child);
   const unwatch = control.watch(() => purgePending(run));
