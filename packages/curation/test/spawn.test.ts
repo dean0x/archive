@@ -30,6 +30,7 @@ import { git } from '../src/shell/git.js';
 import { install } from '../src/shell/install.js';
 import type { EnvMap, InstallDeps } from '../src/shell/install.js';
 import { setCuratorModel } from '../src/shell/model-config.js';
+import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../src/core/runner-record.js';
 import { archive, noStages } from '../src/shell/ports.js';
 import { CURATOR_ARGV, createSignInCheck, createVersionRunner, runCurator } from '../src/shell/spawn.js';
 import type { ChildLike, CuratorDeps, CuratorRun, VersionRunner } from '../src/shell/spawn.js';
@@ -1338,6 +1339,12 @@ const callLog = (r: CodexRig): string => {
 const checkNames = (result: ShellResult<unknown>): readonly string[] =>
   (refusalsIn(result)?.reasons ?? []).map(reason => reason.check);
 
+/** A saved model name belongs to the fixed runner, so the project gets the record of this one first. */
+function fixRunner(r: CodexRig, agent: 'codex' | 'pi'): void {
+  const bytes = encodeRunnerRecord({ kind: 'fixed', agent, path: `/opt/tool/${agent}`, dev: '1', ino: '1' });
+  unwrap(archive.writeAnchorSibling(r.project.project, RUNNER_RECORD_NAME, bytes));
+}
+
 describe('the draft of Codex', () => {
   it('is no row of the table', () => {
     expect(runnerOf('codex')).toBeUndefined();
@@ -1367,6 +1374,7 @@ describe('the draft of Codex', () => {
   it('gives the saved model of the project in place of its default', async () => {
     const r = codexRig({ mode: 'valid' });
     const access = { archive, stages: noStages, busyMs: 500 };
+    fixRunner(r, 'codex');
     expect(setCuratorModel(r.project.project, unwrap(parseCuratorModel('synthetic-model')), access)).toEqual(ok(true));
 
     await codex(r);
@@ -1694,6 +1702,7 @@ function piRig(config: Readonly<Record<string, unknown>>, model: string | null =
   const r = draftRig(PI_ROW, PI_FIXTURE, config);
   if (model !== null) {
     const access = { archive, stages: noStages, busyMs: 500 };
+    fixRunner(r, 'pi');
     expect(setCuratorModel(r.project.project, unwrap(parseCuratorModel(model)), access)).toEqual(ok(true));
   }
   return r;

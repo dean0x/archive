@@ -319,7 +319,7 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started & {
   if (version === undefined || !versionAtLeast(version, runner.minVersion)) return curationErr('CURATION_VERSION');
   const trusted = deps.trusted(request.p);
   if (!trusted.ok) return trusted;
-  const model = readCuratorModel(request.p, { archive: realArchive, stages: noStages, busyMs: DEFAULT_BUSY_MS });
+  const model = readCuratorModel(request.p, { archive: realArchive, stages: noStages, busyMs: DEFAULT_BUSY_MS }, runner.agent);
   if (!model.ok) return model;
   const source = deps.env();
   const base = baseEnv(request.p, source, runner.env.configDirVariable);
