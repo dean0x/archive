@@ -11,7 +11,7 @@ import {
 } from '../../../tests/helpers/transcript.js';
 import { MAX_BATCH_BYTES, parseSession } from '../src/parser/session.js';
 import {
-  FINGERPRINT_BYTES, MAX_LINE_BYTES, heldRewritten, readHeldLines, readSourceLines, sourceRewritten,
+  FINGERPRINT_BYTES, MAX_LINE_BYTES, heldRewritten, readHeldLines, readLineBefore, readSourceLines, sourceRewritten,
 } from '../src/parser/source-reader.js';
 import type { ReadOptions, ReadOutcome } from '../src/parser/source-reader.js';
 import { checkActiveProject } from '../src/project.js';
@@ -315,4 +315,20 @@ it('refuses to run without the key of the state file and writes nothing', async 
   expect(result).toEqual(err('NOT_FOUND'));
   expect(existsSync(join(bare.root, STATE_PATH))).toBe(false);
   rmSync(bare.root, { recursive: true });
+});
+
+it.each<readonly [string, string, number, string | undefined]>([
+  ['the line that ends there', 'one\ntwo\n', 8, 'two'],
+  ['the first line', 'one\ntwo\n', 4, 'one'],
+  ['a line that is longer than one block', `one\n${'x'.repeat(200_000)}\n`, 200_005, 'x'.repeat(200_000)],
+  ['a place in the middle of a line', 'one\ntwo\n', 6, undefined],
+  ['the start of the file', 'one\n', 0, undefined],
+  ['a line over the line cap', `one\n${'x'.repeat(MAX_LINE_BYTES + 1)}\n`, MAX_LINE_BYTES + 6, undefined],
+])('reads before a place %s', (_name, content, end, expected) => {
+  const path = join(folder, 'lines.jsonl');
+  writeFileSync(path, content);
+
+  const line = unwrap(readLineBefore(path, end));
+
+  expect([line?.length, line?.toString() === expected || expected === undefined]).toEqual([expected?.length, true]);
 });

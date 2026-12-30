@@ -86,6 +86,29 @@ export function sourceRewritten(path: string, key: Buffer, previous: LinePlace):
   return withSourceHandle(path, (fd, stat) => changed(fileBytes(fd), Number(stat.size), key, previous));
 }
 
+/**
+ * The complete line that ends at `end`, without its newline, for a reader that needs the row before a stored offset.
+ * Undefined if no line ends there, or if that line is over the line cap.
+ */
+export function readLineBefore(path: string, end: number): Result<Buffer | undefined> {
+  if (!Number.isSafeInteger(end) || end < 1) return ok(undefined);
+  return withSourceHandle(path, fd => {
+    // Each window is twice as large as the one before it, up to the first one that can hold a line at the cap.
+    for (let window = BLOCK_BYTES; window <= 4 * MAX_LINE_BYTES; window *= 2) {
+      const from = Math.max(0, end - window);
+      const bytes = Buffer.allocUnsafe(end - from);
+      if (readSync(fd, bytes, 0, bytes.length, from) !== bytes.length) return err('CONCURRENT_CHANGE');
+      if (bytes[bytes.length - 1] !== LF) return ok(undefined);
+      const body = bytes.subarray(0, -1);
+      const newline = body.lastIndexOf(LF);
+      if (newline < 0 && from > 0) continue;
+      const line = body.subarray(newline + 1);
+      return ok(line.length > MAX_LINE_BYTES ? undefined : line);
+    }
+    return ok(undefined);
+  });
+}
+
 /** `sourceRewritten` for a source that is held in memory, such as a decompressed file. */
 export const heldRewritten = (bytes: Buffer, key: Buffer, previous: LinePlace): Result<boolean> =>
   changed(heldBytes(bytes), bytes.length, key, previous);

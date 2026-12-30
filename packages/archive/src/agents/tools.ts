@@ -70,7 +70,15 @@ const TABLES: ReadonlyMap<string, ToolTable> = new Map([
     ['bash', { class: 'shell', commands: 'command' }],
     ['read', { class: 'read', paths: { field: 'filePath' } }],
   ])],
-  ['pi', table('1', [['bash', { class: 'shell', commands: 'command' }]])],
+  ['pi', table('2', [
+    ['bash', { class: 'shell', commands: 'command' }],
+    ...entries(['read'], { class: 'read', paths: { field: 'path' } }),
+    ...entries(['write', 'edit'], { class: 'write', paths: { field: 'path' } }),
+    // A search can leave out its path, and a glob can name a file too. Then each text of the call is judged.
+    ...entries(['grep'], { class: 'read', paths: { field: 'path' } }),
+    // These list names only, so they read no content.
+    ...entries(['find', 'ls'], { class: 'other', paths: { field: 'path' } }),
+  ])],
   ['cline', table('1', [
     ['read_files', { class: 'read', paths: { field: 'files', of: 'path' } }],
     ['run_commands', { class: 'shell', commands: 'commands' }],

@@ -101,6 +101,14 @@ describe('the agent table', () => {
     expect(code(sessionPlaces(rowOf('codex'), env))).toBe('BAD_INPUT');
   });
 
+  it('takes the sessions of Pi from its session folder, else from the folder of its settings', () => {
+    const env = { HOME: '/home/u', PI_CODING_AGENT_DIR: '/data/pi' };
+
+    expect(sessionPlaces(rowOf('pi'), env)).toEqual({ ok: true, value: ['/data/pi/sessions'] });
+    expect(sessionPlaces(rowOf('pi'), { ...env, PI_CODING_AGENT_SESSION_DIR: '/data/runs' }))
+      .toEqual({ ok: true, value: ['/data/runs'] });
+  });
+
   it('gives no place where the table does not know one', () => {
     expect(sessionPlaces(rowOf('goose'), { HOME: '/home/u', GOOSE_PATH_ROOT: '/data/goose' })).toEqual({ ok: true, value: null });
     expect(sessionPlaces(rowOf('aider'), { HOME: '/home/u' })).toEqual({ ok: true, value: null });

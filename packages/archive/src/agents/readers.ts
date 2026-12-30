@@ -5,6 +5,7 @@ import type { AgentKey, Result } from '@internal/contract';
 import { listSourceDir, statPath } from '../fsx.js';
 import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
 import type { FormSource } from './form.js';
+import { PI_READER, piSessionId, piSource, readPiSession } from './pi.js';
 
 /**
  * For each agent with a reader: how to list its source files and group them to sessions, how to read the first facts
@@ -170,6 +171,45 @@ const codexReader = (agent: AgentKey): AgentReader => ({
   },
 });
 
-const codexKey = parseAgentKey('codex');
+/**
+ * One entry for each file. Two files with the same id, such as an id that the person chose in two projects, stay apart.
+ */
+function eachFile(files: readonly ListedFile[], idOf: (name: string) => string | undefined): readonly ListedSession[] {
+  const ids = files.map(file => idOf(file.name) ?? file.path);
+  const counts = new Map<string, number>();
+  for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
+  return files.map((file, at) => {
+    const id = ids[at] as string;
+    return { id: counts.get(id) === 1 ? id : file.path, files: [file] };
+  });
+}
 
-export const AGENT_READERS: readonly AgentReader[] = Object.freeze(codexKey.ok ? [codexReader(codexKey.value)] : []);
+const piReader = (agent: AgentKey): AgentReader => ({
+  agent,
+  version: PI_READER,
+  list(places, limits) {
+    const { files, limited } = listFiles(places, name => name.endsWith('.jsonl'), limits);
+    return ok({ sessions: eachFile(files, piSessionId), limited });
+  },
+  head(session, key) {
+    const [file] = session.files;
+    if (file === undefined) return err('BAD_INPUT');
+    const header = readPiSession(file.path, key);
+    if (!header.ok) return header;
+    const { nativeId, cwd, startedAt, parentId } = header.value;
+    return ok({ nativeId, folder: cwd, startedAt, parents: parentId === null ? [] : [parentId] });
+  },
+  source(session, key) {
+    const [file] = session.files;
+    return file === undefined ? err('BAD_INPUT') : piSource({ file: file.path, key });
+  },
+  // No file of Pi is compressed, so no read refuses one for its size.
+  tooLarge: () => undefined,
+});
+
+const READERS = [['codex', codexReader], ['pi', piReader]] as const;
+
+export const AGENT_READERS: readonly AgentReader[] = Object.freeze(READERS.flatMap(([name, make]) => {
+  const key = parseAgentKey(name);
+  return key.ok ? [make(key.value)] : [];
+}));

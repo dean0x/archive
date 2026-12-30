@@ -56,7 +56,15 @@ const ENV_READS: ReadonlyArray<readonly [AgentKey, Readonly<Record<string, reado
     ],
   }],
   [OPENCODE, { bash: [{ command: 'cat .env', description: 'Show the file' }], read: [{ filePath: '/work/.env' }] }],
-  [PI, { bash: [{ command: 'cat .env' }] }],
+  [PI, {
+    bash: [{ command: 'cat .env' }],
+    read: [{ path: '/work/.env' }, { path: '@.env' }],
+    write: [{ path: '.env', content: `KEY=${VALUE}` }],
+    edit: [{ path: '.env', edits: [{ oldText: 'KEY=', newText: `KEY=${VALUE}` }] }],
+    grep: [{ pattern: 'KEY', path: '.env' }, { pattern: 'KEY', path: '.', glob: '.env*' }],
+    find: [{ pattern: '*', path: '.env' }],
+    ls: [{ path: '.env' }],
+  }],
   [CLINE, {
     read_files: [{ files: [{ path: '/work/a.ts' }, { path: '/work/.env' }] }],
     run_commands: [{ commands: ['ls', 'cat .env'] }],
@@ -74,7 +82,8 @@ describe('the tool tables', () => {
       .map(key => [key, [...toolTableOf(agent(key)).tools.keys()]] as const)
       .filter(([, tools]) => tools.length > 0);
     expect(Object.fromEntries(rows)).toEqual({
-      codex: ['exec_command', 'apply_patch'], opencode: ['bash', 'read'], pi: ['bash'],
+      codex: ['exec_command', 'apply_patch'], opencode: ['bash', 'read'],
+      pi: ['bash', 'read', 'write', 'edit', 'grep', 'find', 'ls'],
       cline: ['read_files', 'run_commands', 'file'],
     });
   });
@@ -111,7 +120,16 @@ describe('the tool tables', () => {
         version: '1',
         tools: { bash: { class: 'shell', commands: 'command' }, read: { class: 'read', paths: { field: 'filePath' } } },
       },
-      pi: { version: '1', tools: { bash: { class: 'shell', commands: 'command' } } },
+      pi: {
+        version: '2',
+        tools: {
+          bash: { class: 'shell', commands: 'command' },
+          ...named({ class: 'read', paths: { field: 'path' } }, 'read'),
+          ...named({ class: 'write', paths: { field: 'path' } }, 'write', 'edit'),
+          ...named({ class: 'read', paths: { field: 'path' } }, 'grep'),
+          ...named({ class: 'other', paths: { field: 'path' } }, 'find', 'ls'),
+        },
+      },
       cline: {
         version: '1',
         tools: {

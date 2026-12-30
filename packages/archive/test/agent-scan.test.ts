@@ -27,6 +27,7 @@ import type { AgentsCache, CacheChange, CacheEntry, SessionState } from '../src/
 import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { CODEX_READER } from '../src/agents/codex.js';
+import { PI_READER } from '../src/agents/pi.js';
 import type { FormRow } from '../src/agents/form.js';
 import { MAX_PLAIN_BYTES } from '../src/agents/lines.js';
 import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
@@ -1761,7 +1762,8 @@ describe('the scan', () => {
     });
 
     it('holds the version of each reader that is in the list', () => {
-      expect(AGENT_READERS.map(reader => [reader.agent, reader.version])).toEqual([['codex', CODEX_READER]]);
+      expect(AGENT_READERS.map(reader => [reader.agent, reader.version]))
+        .toEqual([['codex', CODEX_READER], ['pi', PI_READER]]);
     });
   });
 
@@ -1943,8 +1945,8 @@ describe('the scan', () => {
 });
 
 describe('the list of the readers', () => {
-  it('holds Codex only', () => {
-    expect(AGENT_READERS.map(reader => reader.agent)).toEqual(['codex']);
+  it('holds Codex and Pi', () => {
+    expect(AGENT_READERS.map(reader => reader.agent)).toEqual(['codex', 'pi']);
   });
 
   it('is not loaded by the modules that start the worker', () => {
@@ -1963,7 +1965,7 @@ describe('the list of the readers', () => {
       }
     }
     expect(seen.size).toBeGreaterThan(3);
-    expect([...seen].filter(file => /agents\/(?:readers|scan|codex)\.ts$/u.test(file))).toEqual([]);
+    expect([...seen].filter(file => /agents\/(?:readers|scan|codex|pi)\.ts$/u.test(file))).toEqual([]);
   });
 
   it('lists the rollout files of both folders, and a revert file with its thread', () => {

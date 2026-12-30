@@ -65,7 +65,7 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
   },
   {
     key: 'pi', product: 'Pi',
-    variables: [at('PI_CODING_AGENT_SESSION_DIR', ''), unknownLayout('PI_CODING_AGENT_DIR')],
+    variables: [at('PI_CODING_AGENT_SESSION_DIR', ''), at('PI_CODING_AGENT_DIR', 'sessions')],
     place: ['.pi/agent/sessions'], class: 2, wayOut: null, mcp: 'command', hook: 'none', active: false,
   },
   {
