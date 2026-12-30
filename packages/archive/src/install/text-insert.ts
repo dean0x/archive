@@ -6,7 +6,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { err, ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import {
-  createPrivate, inspectPrivate, readPrivate, readUserFile, removePrivate, replaceUserFile, statPath, syncDirectory,
+  createPrivate, inspectPrivate, publishNewFile, readPrivate, readUserFile, removePrivate, replaceUserFile, statPath,
+  syncDirectory,
 } from '../fsx.js';
 import type { UserFile } from '../fsx.js';
 
@@ -620,11 +621,10 @@ function createFile(
   const { bytes, text } = added.value;
   options.afterParse?.();
   if (!opened.sameFolder()) return ok({ state: 'changed' });
-  if (options.mayWrite?.() === false) return ok({ state: 'refused' });
-  // The create is exclusive, so a file that another writer just made stays.
-  const made = writeNew(opened.target, bytes);
-  if (made.ok) return ok({ state: 'inserted', text, backup: null });
-  return made.error.code === 'CONCURRENT_CHANGE' ? ok({ state: 'changed' }) : made;
+  const made = publishNewFile(opened.target, bytes, options.mayWrite ?? (() => true));
+  if (!made.ok) return made;
+  if (made.value === 'made') return ok({ state: 'inserted', text, backup: null });
+  return ok({ state: made.value === 'taken' ? 'changed' : 'refused' });
 }
 
 /**

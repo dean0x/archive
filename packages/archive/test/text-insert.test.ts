@@ -552,7 +552,11 @@ describe('a change of the file', () => {
     file = join(folder, 'config.json');
     backup = `${file}.archive-backup`;
   });
-  afterEach(() => rmSync(home, { recursive: true, force: true }));
+  afterEach(() => {
+    vi.restoreAllMocks();
+    syncBuiltinESMExports();
+    rmSync(home, { recursive: true, force: true });
+  });
 
   const plant = (text: string, mode = 0o640): void => {
     writeFileSync(file, text);
@@ -620,6 +624,44 @@ describe('a change of the file', () => {
       .toEqual(ok({ state: 'changed' }));
     expect(readFileSync(file, 'utf8')).toBe('mine');
     expect(names()).toEqual(['config.json']);
+  });
+
+  /** Run with one function of `node:fs` that fails for the given calls. */
+  const failing = <N extends 'fsyncSync' | 'linkSync'>(name: N, fails: (call: number) => boolean) => {
+    const real = fs[name] as (...args: never[]) => void;
+    let calls = 0;
+    vi.spyOn(fs, name).mockImplementation(((...args: never[]) => {
+      if (fails(++calls)) throw Object.assign(new Error('fixture error'), { code: 'EIO' });
+      return real(...args);
+    }) as never);
+    syncBuiltinESMExports();
+  };
+
+  it.each<['fsyncSync' | 'linkSync', string]>([['fsyncSync', 'write'], ['linkSync', 'publish']])(
+    'leaves no file at the name and no temporary file when %s fails at the %s of a new file', name => {
+      failing(name, () => true);
+      expect(insertIntoFile(file, add, { create: true })).toEqual(err('IO_ERROR'));
+      expect(names()).toEqual([]);
+    });
+
+  it('keeps the new file when the folder can not be synced after it is there', () => {
+    // The first sync is the one of the file, the second the one of the folder.
+    failing('fsyncSync', call => call === 2);
+    expect(insertIntoFile(file, add, { create: true })).toEqual(err('IO_ERROR'));
+    expect([names(), readFileSync(file, 'utf8').includes(VALUE)]).toEqual([['config.json'], true]);
+  });
+
+  it('publishes the new file whole, and keeps the file that another writer made just before', () => {
+    let before: readonly string[] = [];
+    const other = (): boolean => {
+      before = names();
+      writeFileSync(file, 'mine');
+      return true;
+    };
+    expect(insertIntoFile(file, add, { create: true, mayWrite: other })).toEqual(ok({ state: 'changed' }));
+    // The bytes were in a file of another name when the last question was asked.
+    expect(before).toEqual([expect.stringMatching(/^config\.json\..+\.tmp$/u)]);
+    expect([readFileSync(file, 'utf8'), names()]).toEqual(['mine', ['config.json']]);
   });
 
   it.each([

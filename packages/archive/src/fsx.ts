@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import {
-  closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, futimesSync, lstatSync, mkdirSync,
+  closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, futimesSync, linkSync, lstatSync, mkdirSync,
   opendirSync, openSync, readdirSync, readSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
@@ -377,6 +377,37 @@ export function replaceUserFile(
       }
     }
   }
+}
+
+/**
+ * Make a private file that appears complete or not at all: the bytes go to a temp file in the same folder, and a hard
+ * link publishes it, which fails if the name is there. `taken`: a file of another writer is there, and it stays.
+ * `refused`: `mayPublish`, asked directly before the link, said no. No failure removes a file at `path`.
+ */
+export function publishNewFile(
+  path: string, bytes: Uint8Array, mayPublish: () => boolean,
+): Result<'made' | 'taken' | 'refused'> {
+  const name = stagingName(basename(path));
+  if (!name.ok) return name;
+  const temp = join(dirname(path), name.value);
+  const folder = dirname(path);
+  let outcome: 'made' | 'taken' | 'refused';
+  try {
+    const written = createPrivate(temp, bytes);
+    if (!written.ok) return written;
+    if (!mayPublish()) return ok('refused');
+    linkSync(temp, path);
+    outcome = 'made';
+  } catch (cause) {
+    if (errorCode(cause) !== 'EEXIST') return err('IO_ERROR');
+    outcome = 'taken';
+  } finally {
+    // The name is random and ours. After the link it is the second name of the new file.
+    try { unlinkSync(temp); } catch { /* A leftover temp file is harmless. */ }
+  }
+  if (outcome === 'taken') return ok(outcome);
+  const synced = syncDirectory(folder);
+  return synced.ok ? ok(outcome) : synced;
 }
 
 /** Flush the entries of a folder to disk, so a rename or a create in it survives a crash. */
