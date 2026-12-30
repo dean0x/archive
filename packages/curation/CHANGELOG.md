@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `openRunnerNote` gives the line that `init` prints while no program is set to write the lessons.
+- `missingRunnerNote` gives the line that `init` prints while the set program is not on the search path.
+- `curatorNames` gives the names that `init --curator` takes. `findCurator` checks that the program of a name is there, and `chooseCurator` sets it.
+- `sessionLessons` gives the lessons of a project to the server of another agent, and `triggerNoteJob` starts the worker for it.
 - `init --curator` can set the program that writes the lessons. This version can use only `claude-code`.
 - `writerNote` gives the line that names the program and the company that get excerpts of the sessions.
 - The report of `doctor` has the field `runner`, the state of the program that writes the lessons.
@@ -21,11 +24,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `doctor` gives `setup` as `ok` while no program is set in a stand-alone project, when the store and the old ledger are good.
 - `status` names `archive init --curator claude-code` for a set program that this version cannot use.
-- The install of a Git project now succeeds with no `claude` file on the search path. The lessons wait until Claude Code is there and signed in.
+- With no program set, the install of a Git project now succeeds with no `claude` file on the search path. The lessons wait until Claude Code is there and signed in.
+- The first run takes the ten sessions with the newest start, not the ten newest captures. It passes the messages that the other sessions have at that time.
+- The weekly review changes only a note whose messages it read.
+- Each excerpt that goes to the model now has its time and the name of its agent program.
+- The worker passes a session of another agent that it cannot read, and goes on. `status` lists it with the parked batches.
 - `status` names the program that writes the lessons, and says why the lessons wait.
 - With no curator set, `status` names `archive init`, except in a managed project.
 - The message of `CURATION_VERSION` is now "The model command or its version is not supported."
-- An older message no longer changes a note that a newer message of yours supports.
+- An older message no longer changes a note that a newer message of yours supports. A contradiction does not count as support. The worker leaves such a change out and saves the rest of the answer.
 - A call while signed out no longer uses a part of the daily allowance.
 
 ### Fixed

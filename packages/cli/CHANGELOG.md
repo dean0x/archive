@@ -27,13 +27,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - While no program is set to write the lessons, `archive doctor` of a stand-alone project can give `setup` as `ok`.
-- In a Git project, `archive init` no longer stops when it finds no `claude`. It writes the hooks and says that the lessons will use Claude Code when it is signed in.
+- In a Git project with no program set for the lessons, `archive init` no longer stops when it finds no `claude`. It writes the hooks and says that the lessons will use Claude Code when it is signed in.
+- If the program that is set for the lessons is not on your search path, `archive init` keeps it and says that the lessons wait.
+- The first run of the lessons takes the ten sessions with the newest start, not the ten newest captures. It passes the messages that the other sessions have at that time.
+- The weekly review changes only a note whose messages it read.
+- Each excerpt that goes to the model now has its time and the name of its agent program.
+- If the curator cannot read a session of another agent, such as one from `archive add`, it passes that session and goes on. `archive curation status` lists it with the parked batches.
 - `archive curation status` names the program that writes the lessons, and says why the lessons wait. With no curator set, it names `archive init`, except in a managed project.
 - `archive curation status` says what waits among the sessions of other agents: older sessions that `archive init` adds, sessions with too many events, and rows that this version cannot read. No other agent is active in this version, so these lines do not show yet.
 - `archive curation promote` also writes the skill to `.agents/skills/<name>/SKILL.md`, the folder that other agents read. It never changes a file that is there, and it says what happened to the second file. `archive curation status` also names that file for a purged skill.
 - The hooks of the archive work only for Claude Code. If another program runs the hooks in the settings of Claude Code, they do nothing. The proof is the path of the session file that Claude Code sends. If an event has no such path, the archive counts it and stores nothing, and `archive doctor` gives the count.
 - If the stored sessions of other agents change before `archive forget` deletes, it makes its list of sessions again, at most three times. After the third list it prints `CONCURRENT_CHANGE` and the archive deletes nothing.
-- An older message no longer changes a note that a newer message of yours supports.
+- An older message no longer changes a note that a newer message of yours supports. A contradiction does not count as support. The curator leaves such a change out and saves the rest of the answer.
 - A call while signed out no longer uses a part of the daily allowance.
 
 ### Fixed

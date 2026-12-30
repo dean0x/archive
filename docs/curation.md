@@ -9,7 +9,9 @@ The curator reads your past sessions in the background. It keeps a short list of
 - A Claude Code that is signed in. The curator passes no API key or token from your environment to Claude Code. With only an API key, the archive writes no lessons. Recall works without the curator.
 - A trusted `claude` file on the search path. The search skips a folder that is relative, empty, missing or inside the project. Each linked worktree is part of the project.
 
-In a Git project, `init` also installs curation. If `init` finds no `claude` file, it still succeeds. It says that the lessons will use Claude Code when it is signed in, and the lessons wait until then. The curator takes `claude` from your search path at its next run. If `claude` is there and fails a check, such as its owner or its mode, `init` stops with a code.
+In a Git project, `init` also installs curation. With no program set for the lessons, `init` still succeeds if it finds no `claude` file. It says that the lessons will use Claude Code when it is signed in, and the lessons wait until then. The curator takes `claude` from your search path at its next run. If `claude` is there and fails a check, such as its owner or its mode, `init` stops with a code.
+
+If a program is set and is not on your search path, `init` keeps it and says that the lessons wait. Correct your `PATH`, then run `archive init` again.
 
 `archive curation status` names the program that writes the lessons, or says what the lessons wait for. If the program is signed out, missing, too old or at its usage limit, `status` also says why the lessons wait. If `claude` is a symbolic link, the curator follows that link after an update. If the executable moves without such a link, run `init` again. With no curator set, `status` names `archive init`.
 
@@ -27,9 +29,9 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 4. A note becomes active when it has evidence from two different sessions, and the change that activates it cites a message that you typed. Until then, it waits as a candidate.
 5. A later session starts with the active notes.
 
-A call can also hold messages and answers of other agents that are stored with `archive add`. To stop this for one agent, see [Leave out an agent](#leave-out-an-agent).
+A call can also hold messages and answers of other agents that are stored with `archive add`. To stop this for one agent, see [Leave out an agent](#leave-out-an-agent). If the curator cannot read a stored session of another agent, it passes that session and reads the next one. `archive curation status` lists it with the parked batches.
 
-An older message does not change or contradict a note that a newer message of yours supports.
+An older message does not change or contradict a note that a newer message of yours supports. A session that contradicts a note does not count as its support.
 
 The model decides if a message holds a rule. It leaves out a wish for one task, a guess and the status of a task. So not each correction becomes a note. To make a candidate active yourself, run `archive curation accept <item>`.
 
@@ -62,10 +64,13 @@ The curator refuses a note for one of these reasons:
 - A line starts like a shell command. This also stops a normal sentence that starts with "Find" or "Make".
 - The text looks like an instruction to a model.
 - The item is pinned, its state does not permit the change, or the list is full.
+- The change comes from a message that is older than the note, or a review did not send the messages of the note.
+
+The last reason is not a fault of the answer. Such a change stays out, and the rest of the answer is saved. The curator does not try it again, also when no other note stays.
 
 From Claude Code 2.1.354, the curator asks for its answer in a fixed JSON form, with up to three turns. With an older version, it reads the answer as text. It then accepts one JSON object, also in a code fence or with text on other lines.
 
-If all notes of an answer are refused, the call counts as failed. The curator tries that part of the session again after one hour, and then after six hours. After the third refused answer in a row, it skips that part.
+If all notes of an answer are refused, and one of them for another reason, the call counts as failed. The curator tries that part of the session again after one hour, and then after six hours. After the third refused answer in a row, it skips that part.
 
 To see the reason, run one of these commands:
 
@@ -87,7 +92,7 @@ The calls use your Claude Code account. `archive doctor` shows the calls and the
 | Measured input for each call in the JSON form | 15,994 to 18,565 tokens |
 | Measured input for one call with a corrected form | 34,413 tokens |
 
-Before extract or review, the worker adds the estimate for the prepared pack to the day's token total. If the sum exceeds the allowance, the pack waits for the next UTC day. The wait does not count as a failure and leaves the events available. If usage is unknown or a used slot has no log entry, the worker counts the estimate for a full pack. The one exception is a call that ends because the model command is signed out and reports no token count: it uses no call and no tokens of the day. If the worker cannot read the usage, it makes no call. A weekly review that waits stays due.
+Before extract or review, the worker adds the estimate for the prepared pack to the day's token total. If the sum exceeds the allowance, the pack waits for the next UTC day. The wait does not count as a failure and leaves the events available. If usage is unknown or a used slot has no log entry, the worker counts the estimate for a full pack. The one exception is a call that ends because the model command is signed out: if it reports no token count, or a count of zero for the input and for the output, it uses no call and no tokens of the day. If the worker cannot read the usage, it makes no call. A weekly review that waits stays due.
 
 A damaged line in the call log does not stop the curator. It counts as a full pack for today only if it can be from today. It can not be from today if a later line has an earlier day, or if the file was last changed on another day. A damaged line and a used slot with no log entry can be the same call, so the worker counts the larger of the two numbers. If a log file cannot be read or is not trusted, the worker makes no call, and `status` and `doctor` name the file.
 
