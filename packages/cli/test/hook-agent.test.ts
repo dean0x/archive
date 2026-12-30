@@ -26,6 +26,7 @@ import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archi
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { call, chunked, collect, initialize, line } from '../../../tests/helpers/mcp-wire.js';
+import { uninstallKeepingRow } from '../../../tests/helpers/plain-uninstall.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { runMcpCommand } from '../src/commands/mcp.js';
@@ -167,6 +168,12 @@ it('takes the project from the folder of the process only', async () => {
 it('does nothing for a project that is not on the machine list', async () => {
   const served = noted();
   await expectNothing({ ...served, home: newHome() }, {});
+});
+
+it('does nothing for a project that was uninstalled and whose row is still on the list', async () => {
+  const served = noted();
+  await uninstallKeepingRow(served);
+  await expectNothing(served, {});
 });
 
 it('does nothing for a copy of a listed project at another path', async () => {

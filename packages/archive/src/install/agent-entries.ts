@@ -11,6 +11,7 @@ import { statPath } from '../fsx.js';
 import { isManagedOnDisk } from '../project.js';
 import { agentHookCommand, hookParts, shellQuote, storedAgentHookParts } from './hook-command.js';
 import type { HookCommandParts, HookCommandSource } from './hook-command.js';
+import { isInstalled } from './install.js';
 import { hasLivingProject, isListed, readMachineFile, removeEntry, setEntry, unlistProject } from './machine-file.js';
 import { NOT_FOUND, runProgram } from './mcp-register.js';
 import type { ProgramRun } from './mcp-register.js';
@@ -391,7 +392,7 @@ function make(run: Run, slot: Slot, rows: readonly MachineEntry[]): Step {
 function rowsFor(p: ProjectRef, home: string): Result<{ readonly off: readonly string[]; readonly listed: boolean } | null> {
   const managed = isManagedOnDisk(p);
   if (!managed.ok) return managed;
-  if (managed.value) return ok(null);
+  if (managed.value || !isInstalled(p)) return ok(null);
   const decision = readDecision(p);
   if (decision.state !== 'valid') return ok(null);
   const machine = readMachineFile(home);

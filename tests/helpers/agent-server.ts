@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import type { ProjectRef } from '@internal/contract';
 import { AGENT_TABLE } from '../../packages/archive/src/agents/table.js';
 import type { AgentTable } from '../../packages/archive/src/agents/table.js';
+import { install } from '../../packages/archive/src/install/install.js';
 import { listProject } from '../../packages/archive/src/install/machine-file.js';
 import { checkActiveProject } from '../../packages/archive/src/project.js';
 import { initializedRoot, unwrap } from './archive-project.js';
@@ -24,9 +25,10 @@ export interface ServedProject {
 
 export const newHome = (): string => realpathSync(mkdtempSync(join(homedir(), 'agent-home-')));
 
-/** A project on the machine list of its own home. */
+/** An installed project on the machine list of its own home. */
 export function servedProject(root: string = initializedRoot(true)): ServedProject {
   const p = unwrap(checkActiveProject(root));
+  unwrap(install(p));
   const home = newHome();
   unwrap(listProject(p, home));
   return { root: p.root, p, home };

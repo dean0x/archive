@@ -25,6 +25,7 @@ import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archi
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { call, chunked, collect, initialize, line, ping, toolResult } from '../../../tests/helpers/mcp-wire.js';
+import { uninstallKeepingRow } from '../../../tests/helpers/plain-uninstall.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
@@ -214,6 +215,15 @@ it('gives no tools and no text to a client whose roots name another folder', asy
 it('gives a managed project nothing for another agent, also when it is on the machine list', async () => {
   const served = listed();
   unwrap(withLock(served.p, 0, 2_000, () => writeProjectMode(served.p, true)));
+  const before = snapshot(served.root, [NAMES.gitDir]);
+  const { outcome, replies } = await agentCommand({ env: { HOME: served.home }, cwd: () => served.root }, [hello, listTools(3), search2]);
+  expect({ outcome, replies }).toEqual({ outcome: quietDone, replies: quietReplies });
+  expect(snapshot(served.root, [NAMES.gitDir])).toEqual(before);
+});
+
+it('gives a project that was uninstalled nothing for another agent, also while its row is on the list', async () => {
+  const served = listed();
+  await uninstallKeepingRow(served);
   const before = snapshot(served.root, [NAMES.gitDir]);
   const { outcome, replies } = await agentCommand({ env: { HOME: served.home }, cwd: () => served.root }, [hello, listTools(3), search2]);
   expect({ outcome, replies }).toEqual({ outcome: quietDone, replies: quietReplies });

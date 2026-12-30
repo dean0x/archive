@@ -15,6 +15,7 @@ import { AGENT_TABLE } from '../src/agents/table.js';
 import type { AgentTable } from '../src/agents/table.js';
 import { entryNotes, leaveMachine, setUpEntries } from '../src/install/agent-entries.js';
 import type { EntryOutcome, SetupOptions } from '../src/install/agent-entries.js';
+import { install, uninstall } from '../src/install/install.js';
 import { listProject, readMachineFile, setEntry } from '../src/install/machine-file.js';
 import { checkActiveProject } from '../src/project.js';
 
@@ -38,7 +39,9 @@ const file = (path: string, content = ''): string => {
 const newProject = (): ProjectRef => {
   const root = initializedRoot(false);
   made.push(root);
-  return unwrap(checkActiveProject(root));
+  const p = unwrap(checkActiveProject(root));
+  unwrap(install(p));
+  return p;
 };
 
 /** A table in which the named agents are active too. */
@@ -340,6 +343,11 @@ describe('the conditions of a set up', () => {
     const renewed = unwrap(checkActiveProject(other.root));
     unwrap(coverNewAgents(renewed, 'hook', { table: ALL }));
     nothing({}, renewed);
+  });
+
+  it('does nothing for a project that was uninstalled, also while its row is on the list', () => {
+    unwrap(uninstall(project));
+    nothing();
   });
 
   it('does nothing for a managed project, also one that was listed', () => {

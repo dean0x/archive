@@ -1,6 +1,7 @@
 import { realpathSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { ProjectRef, Result } from '@internal/contract';
+import { isInstalled } from '../install/install.js';
 import { readMachineFile, isListed } from '../install/machine-read.js';
 import { checkInstallRoot, isManagedOnDisk, recheckProject } from '../project.js';
 import { readDecision } from './decision-read.js';
@@ -36,9 +37,9 @@ export function homeOf(env: NodeJS.ProcessEnv): string | undefined {
   return real === undefined || real === dirname(real) ? undefined : real;
 }
 
-/** Active, not managed, on the machine list with the same id, root and store, and the agent is not off. */
+/** Active, installed, not managed, on the machine list with the same id, root and store, and the agent is not off. */
 export function stillServed({ p, home }: Served, agent: string): boolean {
-  if (!recheckProject(p).ok) return false;
+  if (!recheckProject(p).ok || !isInstalled(p)) return false;
   const managed = isManagedOnDisk(p);
   if (!managed.ok || managed.value) return false;
   const machine = readMachineFile(home);
