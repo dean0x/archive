@@ -58,13 +58,16 @@ export const rowsOf = (names: readonly RunnerAgent[], table: readonly Runner[] |
 export function curatorStatus(
   p: ProjectRef, archive: ReadArchive, waitCode: string | null, table?: readonly Runner[],
 ): CuratorStatus {
-  const state = readRunnerState(p, archive);
+  const managed = isManagedProject(p);
+  const state = readRunnerState(p, archive, managed);
   if (!state.ok) return { state: 'unreadable', code: state.error.code };
+  const mark = managed ? { managed } : {};
   switch (state.value.kind) {
-    case 'none': return { state: 'none' };
+    case 'none': return { state: 'none', ...mark };
     case 'open': return {
       state: 'open',
       runners: rowsOf(state.value.names, table).map(({ agent, title, company }) => ({ agent, title, company })),
+      ...mark,
     };
     case 'fixed': {
       const { agent, record } = state.value;

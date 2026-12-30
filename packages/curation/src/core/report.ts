@@ -72,9 +72,28 @@ export type CuratorStatus =
     /** The code of the last try, when the environment of the runner made it fail. */
     readonly waitCode: string | null;
   }
-  | { readonly state: 'open'; readonly runners: readonly RunnerName[] }
-  | { readonly state: 'none' }
+  /** `managed` is present only in a managed project, where `init` is refused. */
+  | { readonly state: 'open'; readonly runners: readonly RunnerName[]; readonly managed?: true }
+  | { readonly state: 'none'; readonly managed?: true }
   | { readonly state: 'unreadable'; readonly code: string };
+
+/** What waits among the sessions of other agents, as sums over all of them. It names no agent and no session. */
+export interface OtherAgentSessions {
+  /** Older sessions, which `init` adds. */
+  readonly waiting: number;
+  /** Sessions with too many events. */
+  readonly overLimit: number;
+  /** Rows that this version cannot read. */
+  readonly unknownRows: number;
+}
+
+/** The sums over the counts of each agent, or `undefined` when nothing waits. */
+export function sumOtherAgents(agents: Readonly<Record<string, OtherAgentSessions>>): OtherAgentSessions | undefined {
+  const sum = (field: keyof OtherAgentSessions): number =>
+    Object.values(agents).reduce((total, counts) => total + counts[field], 0);
+  const sums = { waiting: sum('waiting'), overLimit: sum('overLimit'), unknownRows: sum('unknownRows') };
+  return Object.values(sums).some(value => value > 0) ? Object.freeze(sums) : undefined;
+}
 
 export interface InstalledStatus {
   readonly installed: true;
@@ -90,6 +109,8 @@ export interface InstalledStatus {
     readonly byState: Readonly<Record<ItemState, Readonly<Record<ItemType, number>>>>;
   };
   readonly pendingForgets: PendingForgets;
+  /** Present only when something waits and the archive gave its counts. */
+  readonly otherAgents?: OtherAgentSessions;
   /** True while purge debt remains: the status of the store is `purge incomplete`. */
   readonly purgeIncomplete: boolean;
   readonly sourcesGone: number;
@@ -179,13 +200,17 @@ export function openRunnerLine(runners: readonly RunnerName[]): string | undefin
     : `Lessons will use the first of ${named} that is signed in.`;
 }
 
+/** A managed project has no command that sets a curator. */
+const notSetLine = (managed: boolean | undefined): string =>
+  managed === true ? 'curator: no curator is set' : 'curator: no curator is set. Run archive init.';
+
 /** The lines of `status` about the program that writes the lessons. */
 function curatorLines(curator: CuratorStatus): readonly string[] {
   switch (curator.state) {
     case 'unreadable': return [`curator: ${curator.code}. Run archive doctor.`];
-    case 'none': return ['curator: no curator is set'];
+    case 'none': return [notSetLine(curator.managed)];
     case 'open': return curator.runners.length === 0
-      ? ['curator: no curator is set']
+      ? [notSetLine(curator.managed)]
       : [`curator: none yet. Lessons wait for ${alternatives(curator.runners.map(runnerLabel))} to be signed in.`];
     case 'fixed': {
       const { agent, title, company, provider, waitCode } = curator;
@@ -209,6 +234,27 @@ export function forgetLines(pending: PendingForgets): readonly string[] {
   if (pending.unconfirmed > 0) lines.push(`unconfirmed forgets: ${pending.unconfirmed} (run the archive forget again)`);
   const recorded = pending.total - pending.unconfirmed;
   if (recorded > 0) lines.push(`recorded forgets waiting: ${recorded} (run purge again later)`);
+  return lines;
+}
+
+/** One line for each sort of waiting session of other agents. A count of 0 gives none. */
+function otherAgentLines({ waiting, overLimit, unknownRows }: OtherAgentSessions): readonly string[] {
+  const lines: string[] = [];
+  if (waiting > 0) {
+    lines.push(waiting === 1
+      ? 'older session of other agents: 1 (run archive init to add it)'
+      : `older sessions of other agents: ${waiting} (run archive init to add them)`);
+  }
+  if (overLimit > 0) {
+    lines.push(overLimit === 1
+      ? 'session of other agents with too many events: 1 (it gets no new rows)'
+      : `sessions of other agents with too many events: ${overLimit} (they get no new rows)`);
+  }
+  if (unknownRows > 0) {
+    lines.push(unknownRows === 1
+      ? 'row of other agents that this version cannot read: 1 (a later version can add it)'
+      : `rows of other agents that this version cannot read: ${unknownRows} (a later version can add them)`);
+  }
   return lines;
 }
 
@@ -237,6 +283,7 @@ export function formatStatus(report: StatusReport): string {
   }
   if (report.purgeIncomplete) lines.push('purge incomplete: the cleanup after a purge is not finished');
   lines.push(...forgetLines(report.pendingForgets));
+  if (report.otherAgents !== undefined) lines.push(...otherAgentLines(report.otherAgents));
   if (report.sourcesGone > 0) lines.push(`sources gone: ${report.sourcesGone}`);
   if (report.promotedNotices.total > 0) {
     const more = report.promotedNotices.total - report.promotedNotices.paths.length;

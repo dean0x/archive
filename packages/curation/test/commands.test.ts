@@ -198,6 +198,53 @@ describe('the status command', () => {
     expect(readdirSync(env.curationDir)).toEqual(files);
   });
 
+  const NONE_COUNTED = {
+    stored: 0, waiting: 0, folderGone: 0, noAnswer: 0, held: 0, overLimit: 0, tooLarge: 0, unknownRows: 0,
+  };
+  const counting = (agents: Readonly<Record<string, typeof NONE_COUNTED>>): CommandOptions => ({
+    archive: { ...archive, agentSessionCounts: () => ok(agents) },
+  });
+
+  it('sums what waits among the sessions of other agents, names no agent, and changes no byte', () => {
+    const env = setup();
+    const before = readFileSync(env.dbPath);
+    const files = readdirSync(env.curationDir);
+
+    const report = good(runStatus(env, counting({
+      codex: { ...NONE_COUNTED, stored: 3, waiting: 40, unknownRows: 2 },
+      opencode: { ...NONE_COUNTED, waiting: 1, overLimit: 1, unknownRows: 10 },
+    })));
+
+    expect(report).toMatchObject({ otherAgents: { waiting: 41, overLimit: 1, unknownRows: 12 } });
+    expect(JSON.stringify(report)).not.toContain('codex');
+    expect(formatStatus(report)).toContain('older sessions of other agents: 41 (run archive init to add them)\n');
+    expect(readFileSync(env.dbPath).equals(before)).toBe(true);
+    expect(readdirSync(env.curationDir)).toEqual(files);
+  });
+
+  it('asks for the counts of this project, and has no field when nothing waits', () => {
+    const env = setup();
+    const asked: unknown[] = [];
+
+    const report = good(runStatus(env, {
+      archive: { ...archive, agentSessionCounts: p => { asked.push(p); return ok({ codex: { ...NONE_COUNTED, stored: 4 } }); } },
+    }));
+
+    expect(asked).toEqual([env.project]);
+    expect(report).not.toHaveProperty('otherAgents');
+    expect(formatStatus(report)).not.toContain('other agents');
+  });
+
+  it('reports the store with no line of other agents when the counts cannot be read', () => {
+    const env = setup();
+
+    const report = good(runStatus(env, { archive: { ...archive, agentSessionCounts: () => err('UNTRUSTED_FILE') } }));
+
+    expect(report).toMatchObject({ installed: true, enabled: true });
+    expect(report).not.toHaveProperty('otherAgents');
+    expect(formatStatus(report)).not.toContain('other agents');
+  });
+
   it('refuses a file that is not a curation store with a safe code and no stored text', () => {
     const env = setup();
     closeStore(env.store);

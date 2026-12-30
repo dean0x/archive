@@ -43,6 +43,7 @@ export function createArchiveStub(script: ArchiveScript = {}): ArchiveStub {
   const copyGroups = scripted('copyGroups', script.copyGroups);
   return {
     port: {
+      agentSessionCounts: scripted('agentSessionCounts', script.agentSessionCounts),
       checkActiveProject: scripted('checkActiveProject', script.checkActiveProject),
       checkClaudeDir: scripted('checkClaudeDir', script.checkClaudeDir),
       guardPath: scripted('guardPath', script.guardPath),

@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -46,6 +46,13 @@ function statusOf(env: TestProject, runners = TABLE): InstalledStatus {
   const report = good(statusCommand.run(env.project, {}, { runners }));
   if (!report.installed) throw new Error('The project has no store');
   return report;
+}
+
+/** The same project after its record says that it is managed. */
+function managedEnv(env: TestProject): TestProject {
+  const path = join(env.root, NAMES.dataDir, NAMES.project);
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')) as object, managed: true }));
+  return { ...env, project: unwrap(archive.checkActiveProject(env.root)) };
 }
 
 /** The lines of `status` about the runner. */
@@ -107,11 +114,29 @@ describe('the runner in status', () => {
     });
   });
 
-  it('says that no curator is set for a project with no record', () => {
+  it('says that no curator is set for a project with no record, and names init', () => {
     const env = installed(standIns('claude'));
     unwrap(archive.removeAnchorSibling(env.project, INSTALL_RECORD_NAME));
 
-    expect(linesOf(env)).toEqual(['curator: no curator is set']);
+    expect(linesOf(env)).toEqual(['curator: no curator is set. Run archive init.']);
+    expect(statusOf(env).curator).toEqual({ state: 'none' });
+  });
+
+  it('names no init in a managed project, where it is refused', () => {
+    const env = installed(standIns('claude'));
+    unwrap(archive.removeAnchorSibling(env.project, INSTALL_RECORD_NAME));
+    const managed = managedEnv(env);
+
+    expect(linesOf(managed)).toEqual(['curator: no curator is set']);
+    expect(statusOf(managed).curator).toEqual({ state: 'none', managed: true });
+  });
+
+  it('gives the line of no curator for an open choice with no name that has a row', () => {
+    const env = installed(standIns());
+
+    expect(linesOf(env, [])).toEqual(['curator: no curator is set. Run archive init.']);
+    expect(statusOf(env, []).curator).toEqual({ state: 'open', runners: [] });
+    expect(linesOf(managedEnv(env), [])).toEqual(['curator: no curator is set']);
   });
 
   it('gives the name of an agent that has no row here', () => {

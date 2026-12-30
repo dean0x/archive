@@ -2,7 +2,7 @@ import { err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import type { ShellResult } from '../core/errors.js';
 import {
-  buildShow, buildStatus, citationOf, goneSource, notInstalled, summarizePending, viewSource,
+  buildShow, buildStatus, citationOf, goneSource, notInstalled, sumOtherAgents, summarizePending, viewSource,
 } from '../core/report.js';
 import type {
   CitationView, CuratorStatus, ForgetResume, ItemCitation, Listing, MutationName, MutationReport, PromoteReport,
@@ -16,7 +16,7 @@ import { withTx } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import { refreshIndexFile } from './index-file.js';
 import { archive, noStages } from './ports.js';
-import type { StagePort } from './ports.js';
+import type { ArchivePort, StagePort } from './ports.js';
 import { dropAbsentIntent, promoteItem, recoverPromotion } from './promote.js';
 import type { PromoteEnv, PromotionOutcome, RecoveryOutcome } from './promote.js';
 import { DEFAULT_BUSY_MS, resumeRecorded, withStore } from './purge.js';
@@ -39,7 +39,7 @@ import type { StoredItem } from './store.js';
 export type CommandName = 'status' | 'show' | 'purge' | 'promote' | MutationName;
 
 /** The archive calls that the commands use. The default is the bound public export. */
-export type CommandArchive = FinishArchive & PromoteEnv['archive'] & ReadArchive;
+export type CommandArchive = FinishArchive & PromoteEnv['archive'] & ReadArchive & Pick<ArchivePort, 'agentSessionCounts'>;
 
 export interface CommandOptions {
   readonly archive?: CommandArchive;
@@ -126,10 +126,19 @@ function readStatus(
   });
 }
 
+/** Add what waits among the sessions of other agents. Counts that cannot be read add nothing. */
+function withOtherAgents(p: ProjectRef, report: StatusReport, archive: CommandArchive): StatusReport {
+  if (!report.installed) return report;
+  const counts = archive.agentSessionCounts(p);
+  const otherAgents = counts.ok ? sumOtherAgents(counts.value) : undefined;
+  return otherAgents === undefined ? report : Object.freeze({ ...report, otherAgents });
+}
+
 /**
  * Report the state of the store: counts by state and type, pending forgets, purge debt, sources gone,
- * promoted-skill notices, parked batches and the review state. The store opens read-only. A project without
- * a store reports as not installed, in the data. The report holds counts, codes and paths and never item text.
+ * promoted-skill notices, parked batches, the review state and what waits among the sessions of other agents. The
+ * store opens read-only. A project without a store reports as not installed, in the data. The report holds counts,
+ * codes and paths and never item text.
  */
 export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.freeze({
   name: 'status',
@@ -138,7 +147,9 @@ export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.fre
     const deps = depsOf(options);
     const curator = (waitCode: string | null) => curatorStatus(p, deps.archive, waitCode, options?.runners);
     const report = withStore(p, deps, (store, deadline) => readStatus(store, deadline, deps.now(), curator), 'read');
-    return !report.ok && report.error.code === 'NOT_FOUND' ? ok(notInstalled) : report;
+    if (!report.ok) return report.error.code === 'NOT_FOUND' ? ok(notInstalled) : report;
+    // Asked after the store is closed, so no read of files lies inside its transaction.
+    return ok(withOtherAgents(p, report.value, deps.archive));
   },
 });
 
