@@ -437,13 +437,42 @@ describe('a file that must not be stored', () => {
     expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
   });
 
+  /** One record with the results of two calls, `c1` and `c2`, which read the named files. */
+  const two = (first: string, second: string, parts: readonly Raw[]): Raw[] => [
+    assistant('r1', null, [call('c1', 'read_file', { file_path: first }), call('c2', 'read_file', { file_path: second })]),
+    record('r2', 'r1', 'tool_result', { message: { role: 'user', parts } }),
+  ];
+  const one = response('c1', 'read_file', 'One.');
+  const other = response('c2', 'read_file', 'Two.');
+  const beside: Raw = { text: ' shop host is blue-horse' };
+
   it('judges text beside a result with the call of the result', async () => {
     await ingest(write([
       assistant('r1', null, [call('c1', 'read_file', { file_path: '.env' })]),
-      record('r2', 'r1', 'tool_result', { message: { role: 'user', parts: [response('c1', 'read_file', 'Invented.'), { text: env }] } }),
+      record('r2', 'r1', 'tool_result', { message: { role: 'user', parts: [response('c1', 'read_file', 'Invented.'), beside] } }),
     ]));
 
-    expect(stored(VALUE)).toBe(false);
+    expect(stored('blue-horse')).toBe(false);
+    expect(texts().at(-1)).toBe(LISTED_FILE_DROP);
+  });
+
+  it.each([
+    ['after the first result', '.env', 'a.ts', [one, beside, other], [LISTED_FILE_DROP, 'Two.']],
+    ['before the first result', '.env', 'a.ts', [beside, one, other], [LISTED_FILE_DROP, 'Two.']],
+    ['after the last result', 'a.ts', '.env', [one, other, beside], ['One.', LISTED_FILE_DROP]],
+    ['after a clean result', 'a.ts', '.env', [one, beside, other], ['One. shop host is blue-horse', LISTED_FILE_DROP]],
+  ])('gives the text %s of two to the response before it, and else to the first one', async (_name, a, b, parts, kept) => {
+    await ingest(write(two(a, b, parts)));
+
+    expect(texts().slice(-2)).toEqual(kept);
+  });
+
+  it('gives the data beside a result to the response before it', () => {
+    const picture: Raw = { inlineData: { mimeType: 'image/png', data: PNG } };
+
+    const rows = rowsOf(two('a.png', 'b.ts', [one, picture, other]));
+
+    expect(told(rows).slice(-3)).toEqual(['tool_result|c1|One.', 'dropped|c1|picture', 'tool_result|c2|Two.']);
   });
 
   it('leaves no output of a background monitor task in the store', async () => {

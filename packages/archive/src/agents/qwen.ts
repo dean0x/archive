@@ -177,22 +177,30 @@ function answerRows(line: Line, parts: readonly (Fields | undefined)[]): readonl
   });
 }
 
-/** Text and data beside a result belong to it, so the call of that result judges them too. */
+/**
+ * Text and data beside a result belong to the response before them, and what stands before the first response belongs
+ * to that one. So the call of that response judges them too.
+ */
 function toolRows(line: Line, record: Fields, parts: readonly (Fields | undefined)[]): readonly FormRow[] {
-  const responses = parts.map(part => fieldsOf(part?.['functionResponse'])).filter(response => response !== undefined);
-  if (responses.length === 0) return unknownRow(line, 'damaged');
-  const beside = parts.flatMap(part => textOf(part?.['text']) ?? []).join('');
-  const data = parts.flatMap(part => part?.['inlineData'] ?? []);
-  const pictures = data.filter(isImage).length;
+  const results: { readonly response: Fields; readonly beside: Fields[] }[] = [];
+  const early: Fields[] = [];
+  for (const part of parts) {
+    const response = fieldsOf(part?.['functionResponse']);
+    if (response !== undefined) results.push({ response, beside: results.length === 0 ? early : [] });
+    else if (part !== undefined) (results.at(-1)?.beside ?? early).push(part);
+  }
+  if (results.length === 0) return unknownRow(line, 'damaged');
   const callOf = textOf(fieldsOf(record['toolCallResult'])?.['callId']) ?? line.uuid;
-  return responses.flatMap((response, at): readonly FormRow[] => {
+  return results.flatMap(({ response, beside }): readonly FormRow[] => {
     const callId = textOf(response['id']) ?? callOf;
     const value = fieldsOf(response['response']);
     const said = [value?.['output'], value?.['error']].find(one => typeof one === 'string') ?? JSON.stringify(value ?? {});
-    const last = at === responses.length - 1;
+    const text = beside.flatMap(part => textOf(part['text']) ?? []).join('');
+    const data = beside.flatMap(part => part['inlineData'] ?? []);
+    const pictures = data.filter(isImage).length;
     return [
-      ...resultRows(line, callId, `${said as string}${last ? beside : ''}`),
-      ...(last ? mediaRows(line, callId, pictures, data.length - pictures) : []),
+      ...resultRows(line, callId, `${said as string}${text}`),
+      ...mediaRows(line, callId, pictures, data.length - pictures),
     ];
   });
 }
