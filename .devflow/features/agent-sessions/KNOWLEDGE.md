@@ -115,7 +115,7 @@ For plain or `.zst` JSONL, use `openLineFile` (`agents/lines.ts`): complete line
 A table lists only tools seen in session files or documented; anything else, or unreadable arguments, is class `unknown`, and every text in the input is tested. Each new agent adds its rows and versions its table. Tools with a namespace are stored as `<namespace>.<name>`, so another tool's table never reads them.
 
 ### Later output of a running command (`redact/late-output.ts`)
-The verdict on a command must also cover output that arrives later. Running commands are `task:<id>` entries of `open_tool_pairs` in the offsets, apart from open calls, hits kept first. For Codex: the header of an `exec_command` result names the session, `write_stdin` takes that id; an unknown or unreadable id drops the output. `createRunningSessions` keeps such sessions for `codex` only. `UNBOUND_OUTPUT_TOOLS` names, for each agent, the tools whose result is always dropped: the wait and agent tools of Codex, and `read_background_output` of Gemini CLI. Readers also drop later output that stands in a text: Qwen Code the result in a task notification that no person wrote, Gemini CLI a `<background_output>` block. **Each new reader must name its tools that bring later output, or have their results dropped.**
+The verdict on a command must also cover output that arrives later. Running commands are `task:<id>` entries of `open_tool_pairs` in the offsets, apart from open calls, hits kept first. For Codex: the header of an `exec_command` result names the session, `write_stdin` takes that id; an unknown or unreadable id drops the output. `createRunningSessions` keeps such sessions for `codex` only. `UNBOUND_OUTPUT_TOOLS` names, for each agent, the tools whose result is always dropped: the wait and agent tools of Codex, `read_background_output` of Gemini CLI and `TaskOutput` of Kimi Code. `SAVED_OUTPUT` names, for Pi, Kimi Code, Qwen Code and Gemini CLI, the files and folders in which the agent saves output: a call that names one in any text of its input has its result dropped. Session files are not in the list. Readers also drop later output that stands in a text, with `withoutBlock` (`agents/rows.ts`, cut to the last end mark): Qwen Code `<result>` and `<output-tail>` in a task notification that no person wrote, Gemini CLI `<background_output>`, Kimi Code `<output-preview>` in a message of origin `task`. **Each new reader must name its tools that bring later output and its files of saved output, or have their results dropped.**
 
 ### The reader version and the second write
 The side file is written before events and offsets. When offsets exist and the reader version differs, batches keep the **old** version and, after the `last` batch, `writeReader` stores the new one in a second write with no events (`readerIsLate`). A stop before it repeats the read from the start. A different version, a lost side file or a sub-agent file stored under a hashed name forces a read from the start (`needsAllRows`). Such a read re-states marks of stored rows, but a stored event never changes kind.
@@ -146,7 +146,7 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 - Native id: the name of the session folder, equal to `id` in `state.json`. State and index must name one project folder, else `BAD_INPUT`. `forkedFrom` gives `copyOf`.
 - Undone: `context.undo` marks from the message it goes back to; `context.clear` marks the file. No undo passes a compaction. An undo marks its own wire file only, not the subagent rows of that turn.
 - `later`: origin `user`. A message with no origin is an import (`imported`, `no`).
-- Secret files: only the tool rule; the shell command of the person is a `Bash` call and result.
+- Secret files: the tool rule, and a listed `<resource uri>` block of an editor is cut; the shell command of the person is a `Bash` call and result.
 - **Run**: undo, subagent, compaction, fork, resume, headless. **Source**: `context.clear`, the shell command (`!`), imports, `turn.steer`.
 
 **Qwen Code** (`agents/qwen.ts`)
@@ -154,7 +154,8 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 - Native id: `sessionId` of the first record. A session in both folders is taken one time (the live one). A branch has `forkedFrom` (`copyOf`, `imported`). The reader makes no subagent session.
 - Undone: as Pi, by `uuid`/`parentUuid`; records in `BESIDE` never move the leaf. A compaction gives only its summary.
 - `later`: provenance `real_user`, or subtype `mid_turn_user_message`. A headless run writes the same record as a person.
-- Secret files: listed attached files are cut; a task notification that no person wrote keeps no result.
+- Secret files: listed attached files, `File: <address>` parts of an editor and MCP resources are cut; a task notification that no person wrote keeps no output.
+- Text and data beside a result go to the response before them, else to the first one.
 - **Run**: rewind, compaction, branch, archive (only its daemon, `qwen serve`, archives), attached file, notification, `QWEN_HOME`. **Source**: `mid_turn_user_message`, `QWEN_RUNTIME_DIR`.
 
 **Gemini CLI** (`agents/gemini.ts`)
@@ -162,7 +163,7 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 - Native id: `sessionId` of the header (a file name holds only its start). `projects.json` gives the project folder of the slug; it must fit `projectHash`.
 - Each read is from the start (`planOf`, then `createReplay`). A content is given one time, at the line where it last became present. Each different content of one id is an event, and the older one is `replaced`. `$rewindTo` marks rows `undone`. A compaction writes kept messages again with new ids and then removes the old ones: they add nothing.
 - `later`: a user message of a main session that is no program text and does not start with `/` or `?`.
-- Secret files: listed attached files are cut; a `<background_output>` block and each `read_background_output` result are dropped; `include_pattern` of a search is judged.
+- Secret files: listed attached files are cut, and so is the selected text of a listed file in the editor context (mark `no`); a `<background_output>` block and each `read_background_output` result are dropped; `include_pattern` of a search is judged.
 - **Run**: subagent, cancel, compaction, resume, headless, `GEMINI_CLI_HOME`. **Source**: `$rewindTo`, `$set` with `messages`, the order change in a `$patch`, the shell command of the person, background output.
 
 ### Observed session formats (invented text)

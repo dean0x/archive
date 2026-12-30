@@ -27,6 +27,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - While no program is set to write the lessons, `archive doctor` of a stand-alone project can give `setup` as `ok`.
+- The rule for secret files also reads the field `include_pattern` of a tool call. `archive redact --rerun` now judges every session of an earlier version again.
 - In a Git project with no program set for the lessons, `archive init` no longer stops when it finds no `claude`. It writes the hooks and says that the lessons will use Claude Code when it is signed in.
 - If the program that is set for the lessons is gone, `archive init` keeps the setting and says that the lessons wait.
 - The first run of the lessons takes the ten sessions with the newest start, not the ten newest captures. It passes the messages that the other sessions have at that time.
