@@ -40,7 +40,7 @@ export interface OtherAgent extends Partial<Counts> {
 }
 
 export interface OtherAgentsField {
-  /** The end of the last full scan, or `null`. */
+  /** The end of the last full scan, or `null`, also when nothing of another agent is here. */
   readonly lastRead: string | null;
   /** The sessions of this project that are held back: at most 10 ids, and the full count. */
   readonly held: { readonly ids: readonly string[]; readonly count: number };
@@ -100,10 +100,12 @@ export function otherAgents(p: ProjectRef, input: OtherAgentsInput): OtherAgents
   const home = homeOf(env);
   const isHere = (row: AgentTable[number]): boolean => home !== undefined && agentHere(row, env, home);
   // With no other agent on the machine, and no session or entry of one, an active agent gets the same lines as one that
-  // is not read.
+  // is not read. A scan that found no session of an agent keeps counts of zero for it.
   const others = table.filter(row => row.key !== 'claude-code');
+  const hasSession = (row: AgentTable[number]): boolean =>
+    counted.ok && Object.values(counted.value[row.key] ?? {}).some(count => count > 0);
   const shown = (home !== undefined && otherAgentHere(table, env, home)) || others.some(row => row.active
-    && ((counted.ok && counted.value[row.key] !== undefined) || Object.values(words[row.key] ?? {}).some(word => word !== 'none')));
+    && (hasSession(row) || Object.values(words[row.key] ?? {}).some(word => word !== 'none')));
   const rows = others.map(row => {
     const state: OtherAgent['state'] = off.includes(row.key) ? 'off' : row.active ? 'active' : 'not-read';
     const counts = counted.ok ? counted.value[row.key] : undefined;
@@ -130,7 +132,7 @@ export function otherAgents(p: ProjectRef, input: OtherAgentsInput): OtherAgents
   ];
   return {
     field: {
-      lastRead: cache.ok ? cache.value.stamp : null,
+      lastRead: shown && cache.ok ? cache.value.stamp : null,
       held: { ids: ids.slice(0, MAX_HELD_IDS), count: ids.length },
       agents: rows.map(({ of }) => of),
     },

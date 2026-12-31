@@ -67,9 +67,9 @@ async function alone(keys: readonly AgentRow['key'][], git: boolean) {
   const { bin, home, root, run } = machine(keys, git);
   const before = snapshot(home);
   const steps: { readonly said: string; readonly home: unknown }[] = [];
-  // This hook does nothing: its session file is in the home of this test, not in the home of the machine.
-  const idle = hookOf(homedir(), 'SessionStart');
-  for (const [args, input] of [[['init'], ''], [['hook', 'SessionStart'], idle], [['doctor'], ''], [['uninstall'], '']] as const) {
+  // The hook starts a worker, which scans for sessions of the active agents and finds none.
+  const hook = hookOf(home, 'SessionStart');
+  for (const [args, input] of [[['init'], ''], [['hook', 'SessionStart'], hook], [['doctor'], ''], [['uninstall'], '']] as const) {
     // The two runs differ in their folders, ids and times.
     const said = (await run(args, input)).said
       .replaceAll(root, 'ROOT').replaceAll(home, 'HOME').replaceAll(join(bin, '..', '..'), 'BIN')
