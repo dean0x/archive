@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +6,7 @@ import { NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
 import { transcriptPath } from './claude-payload.js';
 import { spawnWithStdin } from './spawn.js';
+import type { WorkerMeter } from './worker-meter.js';
 
 /** The built bin that a hook and the recall command run: run `npm run build` first. */
 export const builtBin = fileURLToPath(new URL('../../packages/cli/dist/bin.js', import.meta.url));
@@ -30,21 +31,41 @@ export function recordWorkersUrl(lateMs = 0): string {
   return url.href;
 }
 
+/** The URL to load with `--import` in a worker or a server, so that `readMeters` gives what it and its workers used. */
+export const meterUrl = new URL('./worker-meter.ts', import.meta.url).href;
+
+/** What each metered process of a run wrote into the folder, which holds nothing else. A killed process wrote nothing. */
+export function readMeters(folder: string): readonly WorkerMeter[] {
+  return readdirSync(folder).map(name => JSON.parse(readFileSync(join(folder, name), 'utf8')) as WorkerMeter);
+}
+
 /**
  * Wait until each worker of a recorded process has ended. A test deletes a project only after this: an absent
  * `worker.pid` says nothing of a worker that has not written it yet. A worker that does not end fails the test.
+ * It has no parameter, so that a test can pass it as a hook.
  */
 export async function workersEnded(): Promise<void> {
-  const started = (): readonly number[] => {
-    const record = workerRecord();
-    return existsSync(record) ? readFileSync(record, 'utf8').split('\n').filter(line => line !== '').map(Number) : [];
-  };
-  const ended = await waitFor(() => {
-    const pids = started();
+  if (!await allEnded(WORKERS_END_LIMIT_MS)) throw new Error('A worker did not end.');
+}
+
+/** As `workersEnded`, for workers with much work. One that does not end in `limitMs` gets SIGKILL and fails the test. */
+export async function workersEndedWithin(limitMs: number): Promise<void> {
+  if (await allEnded(limitMs)) return;
+  for (const pid of startedWorkers().filter(running)) process.kill(pid, 'SIGKILL');
+  throw new Error('A worker did not end.');
+}
+
+function startedWorkers(): readonly number[] {
+  const record = workerRecord();
+  return existsSync(record) ? readFileSync(record, 'utf8').split('\n').filter(line => line !== '').map(Number) : [];
+}
+
+async function allEnded(limitMs: number): Promise<boolean> {
+  return waitFor(() => {
+    const pids = startedWorkers();
     // A worker records the one that it starts before it ends, so a record that grew holds one that still runs.
-    return !pids.some(running) && started().length === pids.length;
-  }, WORKERS_END_LIMIT_MS);
-  if (!ended) throw new Error('A worker did not end.');
+    return !pids.some(running) && startedWorkers().length === pids.length;
+  }, limitMs);
 }
 
 function running(pid: number): boolean {
