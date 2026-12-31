@@ -273,6 +273,34 @@ describe('a call that names a file in which an agent saves output', () => {
 
     expect([unbound.filter(name => !dropped(name)), bound.filter(dropped)]).toEqual([[], []]);
   });
+
+  const script = (code: string): boolean => createRunningSessions('opencode', {}).drops('execute', { code }, false);
+
+  it.each([
+    ['starts a subagent', 'return await agent("Read the settings")'],
+    ['starts a subagent of more turns', 'const w = await agent.start({ label: "a" });\nreturn await w.ask("Go")'],
+    ['gives the subagent another name', 'const run = agent;\nreturn await run("Go")'],
+    ['calls the subagent tool', 'return await tools.subagent({ prompt: "Go" })'],
+    ['calls the subagent tool of 1.x', 'return await tools.task({ prompt: "Go" })'],
+    ['calls the subagent tool of 1.x in brackets', 'return await tools["task"]({ prompt: "Go" })'],
+    ['reads another session', 'return await tools.opencode.session.read({ id: "a" })'],
+    ['reads another session in brackets', 'return await tools["opencode"]["session"].read({ id: "a" })'],
+    ['takes the session tools out of the list', 'const { opencode: o } = tools;\nreturn await o.session.read({})'],
+    ['gives the list of the tools another name', 'const t = tools;\nreturn await t["open" + "code"].session.read({})'],
+    ['makes the name of a tool', 'return await tools["sub" + "agent"]({ prompt: "Go" })'],
+    ['makes the name of a tool from a value', 'return await tools[`${a}agent`]({ prompt: "Go" })'],
+  ])('drops the result of an OpenCode script that %s', (_name, code) => {
+    expect(script(code)).toBe(true);
+  });
+
+  it.each([
+    ['calls a tool', 'const r = await tools.shell({ command: "npm test" });\nreturn r.output'],
+    ['calls a tool in brackets', 'return await tools["my-server"].find({ query: "a" })'],
+    ['reads files with such words in their path', 'return await tools.read({ path: "src/tools/agent/opencode/session.ts" })'],
+    ['has a longer word', 'const agents = 2;\nconst tasks = [];\nreturn await tools.taskboard.list({ agents, tasks })'],
+  ])('keeps the result of an OpenCode script that %s', (_name, code) => {
+    expect(script(code)).toBe(false);
+  });
 });
 
 describe('a capture of a session with background commands', () => {

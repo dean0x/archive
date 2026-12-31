@@ -88,7 +88,7 @@ const TABLES: ReadonlyMap<string, ToolTable> = new Map([
       { class: 'other' },
     ),
   ])],
-  ['pi',table('2', [
+  ['pi', table('2', [
     ['bash', { class: 'shell', commands: 'command' }],
     ...entries(['read'], { class: 'read', paths: { field: 'path' } }),
     ...entries(['write', 'edit'], { class: 'write', paths: { field: 'path' } }),

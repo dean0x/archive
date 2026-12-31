@@ -34,10 +34,21 @@ const WORD_SEPARATORS = /[\s;&|<>()`"'=\\]+/u;
 const COMPLETED_NAME = /[^\w-]/u;
 // The tool of Codex that brings back the later output of a command, and the forms of the session id.
 const SESSION_OUTPUT_TOOL = 'write_stdin';
-// The tool of Codex that runs a script. A script that takes a stored value, or that calls the tool above, can bring back
-// the output of an earlier call, and no argument names that call.
-const SCRIPT_TOOL = /(?:^|\.)exec$/u;
-const EARLIER_OUTPUT = /\bload\s*\(|write_stdin/u;
+// The plain name of a tool after the list of the tools, as `.name` or `["name"]`, but not the subagent tool of OpenCode
+// 1.x. In the JSON form of a script a quote can have a backslash.
+const PLAIN_TOOL = String.raw`\s*(?:\??\.\s*(?!task\b)[A-Za-z_]|(?:\?\.\s*)?\[\s*(\\?["'])(?!task\b)[\w-]+\1\s*\])`;
+// The tool of an agent that runs a script, and the texts of a script that can bring back output which no argument binds to
+// the call that made it.
+const SCRIPTS: ReadonlyMap<string, { readonly tool: RegExp; readonly earlier: RegExp }> = new Map([
+  // A script that takes a stored value, or that calls the tool above.
+  ['codex', { tool: /(?:^|\.)exec$/u, earlier: /\bload\s*\(|write_stdin/u }],
+  // A script that names a subagent or the tools for other sessions, or that uses the list of the tools in another way
+  // than with the plain name of a tool. A word in a path does not count.
+  ['opencode', {
+    tool: /^execute$/u,
+    earlier: new RegExp(String.raw`(?<![\w/-])(?:(?:sub)?agent|opencode|tools(?!${PLAIN_TOOL}))(?![\w/-])`, 'u'),
+  }],
+]);
 // The tools of an agent that bring the output of a command, a script or a subagent, which no argument binds to the call
 // that started it.
 const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
@@ -257,11 +268,12 @@ export function createRunningSessions(agent: string, stored: Readonly<Record<str
   const tasks = taskVerdicts(stored);
   const applies = agent === 'codex';
   const unbound = UNBOUND_OUTPUT_TOOLS.get(agent);
+  const script = SCRIPTS.get(agent);
   const saved = SAVED_OUTPUT.get(agent) ?? [];
   return {
     drops(tool, input, hit) {
       if (unbound?.test(tool) === true || namesSavedOutput(saved, input)) return true;
-      if (applies && SCRIPT_TOOL.test(tool) && EARLIER_OUTPUT.test(inputText(input))) return true;
+      if (script?.tool.test(tool) === true && script.earlier.test(inputText(input))) return true;
       if (!applies || tool !== SESSION_OUTPUT_TOOL) return hit;
       const id = sessionOf(input);
       if (id === undefined) return true;
