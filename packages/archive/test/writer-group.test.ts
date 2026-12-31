@@ -10,6 +10,7 @@ import { consumedEntries, fixtureBatch } from '../../../tests/helpers/capture-ba
 import { listSessions, readEvents } from '../src/api.js';
 import { CAPTURE_HOLD_MS, Deadline } from '../src/deadline.js';
 import { phaseSync } from '../src/fsx.js';
+import { openCurrentIndex } from '../src/index/db.js';
 import { createIndexer } from '../src/index/writer.js';
 import { checkActiveProject } from '../src/project.js';
 import { findHeader } from '../src/store/headers.js';
@@ -209,13 +210,28 @@ describe('a group write', () => {
   const STATE = ['open state', 'fsync state', 'rename state'];
   const twice = (calls: readonly string[]) => [...calls, ...calls];
 
+  /** A new session of another agent: it has a side file too. */
+  const withSide = (id: SessionId): CaptureBatch => ({
+    ...fixtureBatch(id, 0, 2),
+    side: {
+      knownSeq: 0, agent: 'codex', way: 'reader', native_id: 'rollout-0001', product_version: '1.2.3', reader: '1', tools: '1',
+      copy_of: null, parent: null, notes: 'yes', imported: [], estimated: [], unknown: [], read: 'resume',
+      dropped: { pictures: 0, encoded: 0, reasoning: 0, results_without_call: 0 },
+      prompts: [[0, 1, 'typed'], [1, 1, 'typed']],
+    } as unknown as NonNullable<CaptureBatch['side']>,
+  });
+  const withAndWithoutSide = (platform: NodeJS.Platform) => unwrap(writeGroup(
+    p, [{ batch: fixtureBatch(FIRST, 0, 2) }, { batch: withSide(SECOND) }], { platform, indexer: fakeIndexer() },
+  ));
+
   it('writes through and flushes the folder before the renames of a phase and after them on macOS', () => {
-    group([FIRST, SECOND], { platform: 'darwin', indexer: fakeIndexer() });
+    withAndWithoutSide('darwin');
 
     expect(phaseSync('darwin')).toBe('through');
     expect(disk.calls).toEqual([
       ...STATE,
-      ...twice(['open header sync']), 'fsync folder', ...twice(['rename header']), 'fsync folder',
+      ...twice(['open header sync']), 'open side sync', 'fsync folder',
+      ...twice(['rename header']), 'rename side', 'fsync folder',
       ...twice(['open events sync']), 'fsync folder',
       ...twice(['open source sync', 'open header sync']), 'fsync folder',
       ...twice(['rename source', 'rename header']), 'fsync folder',
@@ -244,12 +260,12 @@ describe('a group write', () => {
     const header = ['open header', 'fsync header', 'rename header'];
     const source = ['open source', 'fsync source', 'rename source'];
 
-    group([FIRST, SECOND], { platform: 'linux', indexer: fakeIndexer() });
+    withAndWithoutSide('linux');
 
     expect(phaseSync('linux')).toBe('flush');
     expect(disk.calls).toEqual([
       ...STATE,
-      ...twice(header), 'fsync folder',
+      ...twice(header), 'open side', 'fsync side', 'rename side', 'fsync folder',
       ...twice(['open events', 'fsync events']), 'fsync folder',
       ...twice([...source, ...header]), 'fsync folder',
       ...STATE,
@@ -627,4 +643,39 @@ describe('a power loss in a group write', () => {
       expect({ states: bad.length, first: bad.slice(0, 4) }).toEqual({ states: 0, first: [] });
     }, 300_000,
   );
+});
+
+describe('the index of a group', () => {
+  const GROUP = [FIRST, SECOND, THIRD];
+  /** The rows of each session in the index, which its watermark names, or `undefined` for a session that is not there. */
+  const marks = (): (number | undefined)[] => {
+    const { db } = unwrap(openCurrentIndex(p, { create: true }));
+    const found = GROUP.map(id => {
+      const mark = unwrap(unwrap(db.prepare('SELECT indexed_seq AS n FROM sessions WHERE session_id = ?')).get(id))?.['n'];
+      const count = unwrap(unwrap(db.prepare('SELECT count(*) AS n FROM events WHERE session_id = ?')).get(id))?.['n'];
+      expect(count).toBe(mark ?? 0);
+      return mark as number | undefined;
+    });
+    unwrap(db.close());
+    return found;
+  };
+
+  it.each(['stop', 'throw'] as const)('that ends with a %s after the publish is completed by the next start', how => {
+    const real = createIndexer();
+    let calls: number | undefined;
+    const indexer: Indexer = how === 'stop' ? real : { ...real, indexSessions: () => { throw new Error('invented'); } };
+
+    // `stop`: the hold time is over after the first transaction of the index.
+    const written = unwrap(writeGroup(p, members(GROUP, 600), {
+      indexer,
+      clock: () => (calls !== undefined && ++calls > 1 ? 60_000 : 0),
+      onStep: step => { if (step === 'index') calls = 0; },
+    }));
+
+    expect(written.results.map(one => one?.ok === true && [one.value.outcome, one.value.indexed]))
+      .toEqual(GROUP.map(() => ['published', false]));
+    expect(marks()).toEqual(how === 'stop' ? [600, 400, undefined] : [undefined, undefined, undefined]);
+    expect(unwrap(repairAtStart(p, { indexer: real })).complete).toBe(true);
+    expect(marks()).toEqual([600, 600, 600]);
+  });
 });
