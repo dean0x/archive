@@ -8,6 +8,7 @@ import type { AgentRow, AgentTable } from '../agents/table.js';
 import { wakeReader } from '../capture/spawn.js';
 import type { SpawnFunction, StartReason } from '../capture/spawn.js';
 import { statPath } from '../fsx.js';
+import { workFoldersOf } from '../git.js';
 import { scanAllHeaders } from '../store/headers.js';
 import type { Timer } from './rpc.js';
 
@@ -75,19 +76,31 @@ export function createAgentWork(context: WorkContext, options: WorkOptions): Age
     });
   }
 
+  /** The places of a reader whose files belong to a project, for this project. With no answer of Git, none. */
+  function projectPlaces(reader: AgentReader, places: readonly string[]): readonly string[] | undefined {
+    if (reader.projectPlaces === undefined) return undefined;
+    const folders = workFoldersOf(p.root);
+    const own = reader.projectPlaces(places, { p, folders: folders.ok ? folders.value : [p.root] });
+    return own.ok ? own.value.places : [];
+  }
+
   /** Size and time of the newest source files of the agent. No content is read. */
   function sources(): string {
     const reader = (options.readers ?? AGENT_READERS).find(one => one.agent === row.key);
     const places = sessionPlaces(row, options.env);
-    if (reader === undefined || !places.ok || places.value === null) return '';
+    if (reader === undefined || !places.ok) return '';
+    const given = places.value ?? (reader.projectPlaces === undefined ? undefined : []);
+    if (given === undefined) return '';
+    const own = projectPlaces(reader, given);
     // A database is not opened here. A write that is only in its log changes the log, not the main file.
     if (reader.watched !== undefined) {
-      return reader.watched(places.value).map(path => {
+      // The files from which a reader takes its places are watched too: a new database appears in them.
+      return [...(own === undefined ? [] : given), ...reader.watched(own ?? given)].map(path => {
         const stat = statPath(path);
         return stat.ok && stat.value !== undefined ? `${path}\0${stat.value.size}\0${stat.value.mtimeNs}` : '';
       }).join('\0');
     }
-    const listed = reader.list(places.value, LIST_LIMITS);
+    const listed = reader.list(own ?? given, LIST_LIMITS);
     if (!listed.ok) return '';
     return listed.value.sessions.flatMap(session => session.files)
       .toSorted((a, b) => b.mtimeMs - a.mtimeMs)

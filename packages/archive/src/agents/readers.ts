@@ -1,10 +1,12 @@
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
-import type { AgentKey, Result } from '@internal/contract';
+import type { AgentKey, ErrorCode, Result } from '@internal/contract';
 import { listSourceDir, readSourceFirstLine, statPath } from '../fsx.js';
 import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
-import type { FolderOwner, FormSource } from './form.js';
+import { crushPlaces } from './crush-places.js';
+import { CRUSH_READER, crushSource, listCrushSessions, readCrushSession } from './crush.js';
+import type { FolderOwner, FormSource, ProjectPlaces, ProjectScope } from './form.js';
 import { GEMINI_READER, geminiBesideFiles, geminiSource, readGeminiSession } from './gemini.js';
 import { GOOSE_READER, gooseSource, listGooseSessions, readGooseSession } from './goose.js';
 import { KIMI_READER, kimiBesideFiles, kimiFile, kimiSource, readKimiSession } from './kimi.js';
@@ -63,6 +65,8 @@ export interface Listing {
   readonly sessions: readonly ListedSession[];
   /** True if something was not listed: a limit was reached, or a folder could not be read. */
   readonly limited: boolean;
+  /** Set if a database of the places was not listed, with the code of why. The sessions of it are not known. */
+  readonly unread?: ErrorCode;
 }
 
 /** What the start of a session says, and nothing else of it. */
@@ -98,6 +102,11 @@ export interface AgentReader {
    * and opens no database.
    */
   readonly watched?: (places: readonly string[]) => readonly string[];
+  /**
+   * For a reader whose files or databases belong to one project each: those of this project, from the places of the
+   * table, none for a row with no place. `list` and `watched` then take these places.
+   */
+  readonly projectPlaces?: (places: readonly string[], scope: ProjectScope) => Result<ProjectPlaces>;
 }
 
 export interface FileList {
@@ -370,32 +379,50 @@ interface DatabaseSessions {
   readonly version: string;
   list(path: string, most: number): ReturnType<typeof listGooseSessions | typeof listOpencodeSessions>;
   head(path: string, id: string): Result<SessionHead>;
-  source(path: string, id: string, owner?: FolderOwner): Result<FormSource>;
+  /** `all` are the databases that hold the session, `path` is the first of them. */
+  source(path: string, id: string, owner: FolderOwner | undefined, all: readonly string[]): Result<FormSource>;
 }
 
-/** A reader of sessions in a database: each one is one file of the database with its own change signal. */
+/**
+ * A reader of sessions in a database: each one is one file of the database with its own change signal. A session that
+ * two databases hold has a file of each.
+ */
 const databaseReader = (agent: AgentKey, of: DatabaseSessions): AgentReader => ({
   agent,
   version: of.version,
   watched: places => places.flatMap(place => [place, `${place}-wal`]),
   list(places, limits) {
-    const sessions: ListedSession[] = [];
+    const sessions = new Map<string, ListedSession>();
     let limited = false;
+    let listedOne = false;
+    let failure: Result<never> | undefined;
     for (const path of places) {
-      const listed = of.list(path, limits.files - sessions.length);
-      if (!listed.ok) return listed;
-      sessions.push(...listed.value.sessions.map(({ id, signal, bytes, changedMs, ...more }) => ({
-        id, files: [{ path, name: 'main', place: path, size: bytes, mtimeMs: changedMs, signal }], ...more,
-      })));
+      const listed = of.list(path, limits.files - sessions.size);
+      // One database that can not be read hides no other one.
+      if (!listed.ok) {
+        failure ??= listed;
+        continue;
+      }
+      listedOne = true;
+      for (const { id, signal, bytes, changedMs, ...more } of listed.value.sessions) {
+        const file = { path, name: 'main', place: path, size: bytes, mtimeMs: changedMs, signal };
+        const held = sessions.get(id);
+        sessions.set(id, held === undefined ? { id, files: [file], ...more } : { ...held, files: [...held.files, file] });
+      }
       limited ||= listed.value.limited;
     }
-    return ok({ sessions, limited });
+    if (failure !== undefined && !failure.ok) {
+      if (!listedOne) return failure;
+      return ok({ sessions: [...sessions.values()], limited: true, unread: failure.error.code });
+    }
+    return ok({ sessions: [...sessions.values()], limited });
   },
   head({ id, files: [file] }) {
     return file === undefined ? err('BAD_INPUT') : of.head(file.path, id);
   },
-  source({ id, files: [file] }, _key, owner) {
-    return file === undefined ? err('BAD_INPUT') : of.source(file.path, id, owner);
+  source({ id, files }, _key, owner) {
+    const [file] = files;
+    return file === undefined ? err('BAD_INPUT') : of.source(file.path, id, owner, files.map(one => one.path));
   },
   // A database is not compressed, so no read refuses one for its size.
   tooLarge: () => undefined,
@@ -427,9 +454,27 @@ const opencodeReader = (agent: AgentKey): AgentReader => databaseReader(agent, {
   source: (file, id, owner) => opencodeSource({ file, id, owner }),
 });
 
+/** Each project has its own database of Crush, so its places are those of the project. */
+const crushReader = (agent: AgentKey): AgentReader => ({
+  ...databaseReader(agent, {
+    version: CRUSH_READER,
+    list: listCrushSessions,
+    head(path, id) {
+      const session = readCrushSession(path, id);
+      if (!session.ok) return session;
+      const { nativeId, folder, startedAt, child, parent } = session.value;
+      return ok({
+        nativeId, folder, startedAt, ...oneParent(child, parent),
+      });
+    },
+    source: (_path, id, _owner, files) => crushSource({ files, id }),
+  }),
+  projectPlaces: crushPlaces,
+});
+
 const READERS = [
   ['codex', codexReader], ['pi', piReader], ['kimi-code', kimiReader], ['qwen-code', qwenReader], ['gemini-cli', geminiReader],
-  ['goose', gooseReader], ['opencode', opencodeReader],
+  ['goose', gooseReader], ['opencode', opencodeReader], ['crush', crushReader],
 ] as const;
 
 export const AGENT_READERS: readonly AgentReader[] = Object.freeze(READERS.flatMap(([name, make]) => {

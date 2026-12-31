@@ -2,10 +2,10 @@ import { utimesSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 
-// Usage: foreign-writer.ts <database> <hold|crash|crash-journal|churn>. Another program that writes a database of
+// Usage: foreign-writer.ts <database> <hold|crash|crash-journal|churn|stream>. Another program that writes a database of
 // invented rows in a table `item(id, gen, body)`. `hold` adds a row and stays open until its input ends. `crash` adds a
 // row and kills itself. `crash-journal` kills itself inside a large write. `churn` changes each row again and again
-// until its input ends, then prints the number of its writes.
+// until its input ends, then prints the number of its writes. `stream` writes one answer of a database of Crush.
 
 /** The text of a row, so that a reader can see a row that is partly old and partly new. Its length changes with `gen`. */
 export const itemBody = (id: number, gen: number): string => `${id}:${gen};`.repeat(20 + (gen % 7) * 10);
@@ -41,6 +41,27 @@ async function churn(db: DatabaseSync, ended: () => boolean): Promise<void> {
   process.stdout.write(`writes ${writes}\n`);
 }
 
+/**
+ * The answer of another agent as it is written: a row of `messages` of the session `ses` that grows in place, with a
+ * `finish` part only when the input ends.
+ */
+async function stream(db: DatabaseSync, ended: () => boolean): Promise<void> {
+  const update = db.prepare("UPDATE messages SET parts = ? WHERE id = 'streamed'");
+  const parts = (words: string, more: readonly object[] = []): string =>
+    JSON.stringify([{ type: 'text', data: { text: words } }, ...more]);
+  db.prepare("INSERT INTO messages (id, session_id, role, parts, created_at, updated_at) VALUES ('streamed', 'ses', " +
+    "'assistant', ?, 1798534900, 1798534900)").run(parts('Invented part.'));
+  process.stdout.write('ready\n');
+  let writes = 0;
+  while (!ended() && writes < MAX_WRITES) {
+    writes += 1;
+    update.run(parts(`Invented part ${writes}.`));
+    await sleep(2);
+  }
+  update.run(parts('Invented whole answer.', [{ type: 'finish', data: { reason: 'end_turn', time: 1798534901 } }]));
+  process.stdout.write(`writes ${writes}\n`);
+}
+
 async function write(path: string, step: string): Promise<void> {
   let ended = false;
   process.stdin.on('end', () => { ended = true; });
@@ -55,6 +76,8 @@ async function write(path: string, step: string): Promise<void> {
   if (step === 'churn') {
     process.stdout.write('ready\n');
     await churn(db, () => ended);
+  } else if (step === 'stream') {
+    await stream(db, () => ended);
   } else {
     db.exec('PRAGMA wal_autocheckpoint = 0');
     add(db, 100);

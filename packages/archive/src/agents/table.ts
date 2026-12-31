@@ -18,7 +18,10 @@ export interface AgentRow {
   readonly product: string;
   /** The variables that move the sessions of the agent. The first one that is set wins. */
   readonly variables: readonly AgentVariable[];
-  /** The session paths below HOME with no variable, `*` for one name. `null`: the sessions are in the project. */
+  /**
+   * The session paths below HOME with no variable, `*` for one name. `null`: the sessions are in the project. For a
+   * reader with places of a project, these paths say where it finds them.
+   */
   readonly place: readonly string[] | null;
   /** An empty variable counts as not set. Without this, an empty variable is a bad value. */
   readonly emptyIsUnset?: true;
@@ -88,8 +91,11 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
     active: true, proof: '0.74.1',
   },
   {
-    key: 'crush', product: 'Crush', variables: [unknownLayout('CRUSH_GLOBAL_DATA'), unknownLayout('XDG_DATA_HOME')],
-    place: null, class: 3, wayOut: 'instructions', mcp: 'insert', hook: 'none', active: false,
+    // The project list of Crush. Each project has its own database, which the reader finds by this list.
+    key: 'crush', product: 'Crush',
+    variables: [at('CRUSH_GLOBAL_DATA', 'projects.json'), at('XDG_DATA_HOME', 'crush/projects.json')],
+    place: ['.local/share/crush/projects.json'], emptyIsUnset: true, class: 3, wayOut: 'instructions', mcp: 'insert',
+    hook: 'none', active: false,
   },
   {
     key: 'cline', product: 'Cline',

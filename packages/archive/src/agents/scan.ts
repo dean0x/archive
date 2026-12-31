@@ -111,6 +111,8 @@ export interface ScanReport {
   readonly progress: boolean;
   /** Each limit that was reached. */
   readonly limits: readonly ScanLimit[];
+  /** For each agent, the files of this project that its reader refuses. An agent with none is left out. */
+  readonly refused?: Readonly<Record<string, number>>;
 }
 
 interface Agent {
@@ -192,8 +194,10 @@ function readableAgents(options: AgentChoice, decision: DecisionFile): readonly 
     const covered = row === undefined ? undefined : coveredAgent(decision, row);
     if (row === undefined || covered === undefined) return [];
     const places = sessionPlaces(row, options.env);
-    if (!places.ok || places.value === null) return [];
-    return [{ reader, places: places.value, cover: coverText(covered), since: Date.parse(covered.since) }];
+    // A reader with places of the project needs no place of the table.
+    const given = !places.ok ? undefined : places.value ?? (reader.projectPlaces === undefined ? undefined : []);
+    if (given === undefined) return [];
+    return [{ reader, places: given, cover: coverText(covered), since: Date.parse(covered.since) }];
   });
 }
 
@@ -860,21 +864,34 @@ const keptCounts = (agent: Agent, { counts, unknownRows }: ReturnType<typeof cou
 
 /**
  * List the sessions of each agent into the round. A file that changes during the round is read in the next one. `failed`
- * are the agents with no list: nothing is known of their sessions in this round.
+ * are the agents with no list or only a part of one: not each of their sessions is known in this round. `refused`
+ * counts, for each agent, the files of this project that its reader does not take.
  */
-function list(
-  round: Round, agents: readonly Agent[], limits: ListLimits,
-): { readonly limited: boolean; readonly failed: ReadonlySet<Agent> } {
+function list(round: Round, agents: readonly Agent[], limits: ListLimits): {
+  readonly limited: boolean; readonly failed: ReadonlySet<Agent>; readonly refused: Readonly<Record<string, number>>;
+} {
   let limited = false;
   const failed = new Set<Agent>();
+  const refused: Record<string, number> = {};
+  const fail = (agent: Agent, code: ErrorCode): void => {
+    log(round, code);
+    limited = true;
+    failed.add(agent);
+  };
   for (const agent of agents) {
-    const listing = agent.reader.list(agent.places, limits);
-    if (!listing.ok) {
-      log(round, listing.error.code);
-      limited = true;
-      failed.add(agent);
+    const own = agent.reader.projectPlaces?.(agent.places, { p: round.p, folders: round.folders, roots: round.roots });
+    if (own !== undefined && !own.ok) {
+      fail(agent, own.error.code);
       continue;
     }
+    const listing = agent.reader.list(own?.value.places ?? agent.places, limits);
+    if (own !== undefined && own.value.refused.length > 0) refused[agent.reader.agent] = own.value.refused.length;
+    if (!listing.ok) {
+      fail(agent, listing.error.code);
+      continue;
+    }
+    const unread = own?.value.unread ?? listing.value.unread;
+    if (unread !== undefined) fail(agent, unread);
     limited ||= listing.value.limited;
     for (const session of listing.value.sessions) {
       const key = digestOf(round, agent, session.id);
@@ -885,7 +902,7 @@ function list(
       round.listed.set(key, { agent, session, key, sig });
     }
   }
-  return { limited, failed };
+  return { limited, failed, refused };
 }
 
 export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<Result<ScanReport>> {
@@ -1111,7 +1128,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   const more = reached.has('checks') || reached.has('round');
   const stamp = more || knownOnly || tooFaulty() ? null : new Date(now()).toISOString();
   const unread = waitingCount(round, open, settled);
-  // An agent with no list gets no counts, so that no report gives 0 for sessions that the round did not see.
+  // An agent with no whole list gets no counts, so that no report gives 0 for sessions that the round did not see.
   const totals = agents.filter(agent => !lists.failed.has(agent))
     .map(agent => ({ agent, ...countsOf(round, agent, blocked, tombstoned) }));
   const outdated = [...lists.failed].some(({ reader }) => cache.value.counts?.[reader.agent] !== undefined);
@@ -1129,5 +1146,6 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     outcome: 'ran', agents: Object.fromEntries(totals.map(one => [one.agent.reader.agent, one.counts])),
     added, more, stamp: stamp ?? cache.value.stamp, limits: [...reached],
     progress: round.changed.size > 0 && !reached.has('cache'),
+    ...(Object.keys(lists.refused).length === 0 ? {} : { refused: lists.refused }),
   });
 }

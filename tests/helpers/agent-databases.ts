@@ -1,5 +1,5 @@
-// Invented databases of Goose and OpenCode: their tables, and a short way to write a session in each of the three forms.
-import { mkdirSync } from 'node:fs';
+// Invented databases of Goose, OpenCode and Crush: their tables, and a short way to write a session in each form.
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseAgentKey } from '@internal/contract';
@@ -292,4 +292,96 @@ export function inventedDatabase(form: DatabaseForm, root: string): InventedData
       });
     },
   };
+}
+
+/** The tables and indexes of a Crush database after all its changes, also the tables that the reader never reads. */
+export const CRUSH_SCHEMA = `CREATE TABLE sessions (
+  id TEXT PRIMARY KEY, parent_session_id TEXT, title TEXT NOT NULL DEFAULT '',
+  message_count INTEGER NOT NULL DEFAULT 0, prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0.0,
+  updated_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
+  summary_message_id TEXT, todos TEXT, channel TEXT,
+  summary_cut_message_id TEXT, prev_summary_message_id TEXT, prev_summary_cut_message_id TEXT);
+CREATE TABLE messages (
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  role TEXT NOT NULL, parts TEXT NOT NULL DEFAULT '[]', model TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER,
+  provider TEXT, is_summary_message INTEGER DEFAULT 0 NOT NULL, model_name TEXT);
+CREATE TABLE files (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, path TEXT NOT NULL, content TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 0, created_at INTEGER, updated_at INTEGER, UNIQUE(path, session_id, version));
+CREATE TABLE read_files (session_id TEXT, path TEXT, read_at INTEGER, PRIMARY KEY (path, session_id));
+CREATE TABLE compaction_ledger (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
+  text TEXT NOT NULL, relevance INTEGER, sources TEXT DEFAULT '[]', retires TEXT DEFAULT '[]', created_at INTEGER);
+CREATE INDEX idx_messages_session_id ON messages(session_id);
+CREATE INDEX idx_messages_created_at ON messages(created_at);
+CREATE INDEX idx_sessions_created_at ON sessions(created_at);`;
+
+export const crushText = (words: string, more: object = {}): object => ({ type: 'text', data: { text: words, ...more } });
+export const crushCall = (id: string, name: string, input: object | string, more: object = {}): object => ({
+  type: 'tool_call',
+  data: { id, name, input: typeof input === 'string' ? input : JSON.stringify(input), finished: true, ...more },
+});
+export const crushResult = (id: string, content: string, more: object = {}): object =>
+  ({ type: 'tool_result', data: { tool_call_id: id, name: 'tool', content, is_error: false, ...more } });
+export const crushFinish = (reason = 'end_turn', more: object = {}): object =>
+  ({ type: 'finish', data: { reason, time: 0, ...more } });
+
+export interface CrushMessage {
+  readonly id?: string;
+  /** The stored seconds. Without one, each row is one second after the row before it. */
+  readonly at?: number;
+  readonly updated?: number;
+  readonly summary?: boolean;
+}
+
+export interface InventedCrush {
+  readonly file: string;
+  /** A session with `created_at` of `at`, in seconds. */
+  session(id: string, at: number, parent?: string): void;
+  /** A row with these parts, and its id. */
+  message(session: string, role: 'user' | 'assistant' | 'tool', parts: readonly object[] | string, more?: CrushMessage): string;
+  change(write: (db: DatabaseSync) => void): void;
+}
+
+/** A database with no session, `<data folder>/crush.db`, in write-ahead log mode as Crush makes it. */
+export function inventedCrush(folder: string, schema: string = CRUSH_SCHEMA, journal: 'wal' | 'delete' = 'wal'): InventedCrush {
+  const file = join(folder, 'crush.db');
+  mkdirSync(folder, { recursive: true });
+  const change = (write: (db: DatabaseSync) => void): void => changeDatabase(file, write);
+  change(db => db.exec(`PRAGMA journal_mode = ${journal}; ${schema}`));
+  const starts = new Map<string, number>();
+  let serial = 0;
+  return {
+    file,
+    change,
+    session(id, at, parent) {
+      starts.set(id, at);
+      change(db => insertRow(db, 'sessions', {
+        id, created_at: at, updated_at: at, ...(parent === undefined ? {} : { parent_session_id: parent }),
+      }));
+    },
+    message(session, role, parts, { id, at, updated, summary } = {}) {
+      serial += 1;
+      const made = id ?? `msg-${session}-${String(serial).padStart(4, '0')}`;
+      const time = at ?? (starts.get(session) ?? 0) + serial;
+      change(db => insertRow(db, 'messages', {
+        id: made, session_id: session, role, parts: typeof parts === 'string' ? parts : JSON.stringify(parts),
+        created_at: time, updated_at: updated ?? time, ...(summary === true ? { is_summary_message: 1 } : {}),
+      }));
+      return made;
+    },
+  };
+}
+
+/** The project list of Crush, `<global data folder>/projects.json`, and its path. A text is written as it is. */
+export function crushList(
+  globalFolder: string, projects: readonly { readonly path: string; readonly data_dir: string }[] | string,
+): string {
+  const file = join(globalFolder, 'projects.json');
+  mkdirSync(globalFolder, { recursive: true });
+  const listed = typeof projects === 'string' ? projects : JSON.stringify({
+    projects: projects.map(one => ({ ...one, last_accessed: '2026-12-29T09:00:00.000000Z' })),
+  });
+  writeFileSync(file, listed, { mode: 0o600 });
+  return file;
 }

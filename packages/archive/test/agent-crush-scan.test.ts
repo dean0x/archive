@@ -1,0 +1,568 @@
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { NAMES, parseAgentKey } from '@internal/contract';
+import type { ArchiveEvent, ProjectRef, SessionId, SideFile } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  crushCall, crushFinish, crushList, crushResult, crushText, inventedCrush,
+} from '../../../tests/helpers/agent-databases.js';
+import type { InventedCrush } from '../../../tests/helpers/agent-databases.js';
+import { linearRunner } from '../../../tests/helpers/agent-session.js';
+import { fixedTable } from '../../../tests/helpers/agent-table.js';
+import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { settle } from '../../../tests/helpers/foreign-writer.js';
+import { runGit } from '../../../tests/helpers/git.js';
+import { eventsFileText } from '../../../tests/helpers/session-capture.js';
+import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { readCache } from '../src/agents/cache.js';
+import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
+import type { ProjectPlaces } from '../src/agents/form.js';
+import { sessionIdFor } from '../src/agents/identity.js';
+import { AGENT_READERS } from '../src/agents/readers.js';
+import type { AgentReader } from '../src/agents/readers.js';
+import { canScan, scanAgents } from '../src/agents/scan.js';
+import type { ScanReport } from '../src/agents/scan.js';
+import { workFoldersOf } from '../src/git.js';
+import { createAgentWork } from '../src/mcp/work.js';
+import { clearWake, wakeRaised } from '../src/agents/wake.js';
+import { checkActiveProject } from '../src/project.js';
+import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
+import { readSideFile } from '../src/store/agent-file.js';
+import { findHeader } from '../src/store/headers.js';
+import { pathsForHeader } from '../src/store/paths.js';
+import { repairAtStart } from '../src/store/repair.js';
+
+/** The files that Git was asked about, and whether it gives no answer. */
+const git = vi.hoisted(() => ({ asked: [] as string[], silent: false }));
+vi.mock('../src/git.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/git.js')>();
+  return {
+    ...actual,
+    gitTracked: (folder: string, name: string) => {
+      git.asked.push(name);
+      return git.silent ? { ok: false as const, error: { code: 'GIT_FAILED' as const } } : actual.gitTracked(folder, name);
+    },
+  };
+});
+
+const CRUSH = unwrap(parseAgentKey('crush'));
+const TABLE = fixedTable('crush');
+const SINCE = '2026-12-29T08:00:00.000Z';
+const START = Date.parse('2026-12-29T09:00:00.000Z') / 1000;
+const SESSION = '0b0e6c1e-1111-4222-8333-944455556666';
+/** Invented values. No redaction rule masks their line, so only the rules for listed files and late output keep one out. */
+const VALUE = '4821-0093';
+const CONTROL = '7350-6612';
+const line = (value: string): string => `the gate opens at ${value}`;
+
+let p: ProjectRef;
+/** A folder outside the project: the global data folder of Crush, and other projects. */
+let outside: string;
+let global: string;
+let clock: number;
+
+beforeEach(() => {
+  git.silent = false;
+  p = unwrap(checkActiveProject(installedRoot(true)));
+  unwrap(repairAtStart(p));
+  runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
+  outside = realpathSync(mkdtempSync(join(homedir(), 'crush-outside-')));
+  global = join(outside, 'global');
+  mkdirSync(global);
+  clock = Date.parse('2026-12-29T12:00:00.000Z');
+  git.asked.length = 0;
+  unwrap(coverNewAgents(p, 'hook', { table: TABLE, clock: () => Date.parse(SINCE) }));
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  rmSync(p.root, { recursive: true, force: true });
+  rmSync(outside, { recursive: true, force: true });
+});
+
+const reader = (): AgentReader => AGENT_READERS.find(one => one.agent === CRUSH) as AgentReader;
+const listFile = (): string => join(global, 'projects.json');
+
+/** The places that the reader takes for the project. */
+function places(): ProjectPlaces {
+  const made = reader().projectPlaces;
+  if (made === undefined) throw new Error('the reader has no places of a project');
+  return unwrap(made([listFile()], { p, folders: unwrap(workFoldersOf(p.root)) }));
+}
+const refused = (): readonly string[] => places().refused.map(one => one.reason);
+
+/** A database in `folder` with one session of one prompt. */
+function database(folder: string, id = SESSION, words = 'Invented request.'): InventedCrush {
+  const made = inventedCrush(folder);
+  made.session(id, START);
+  made.message(id, 'user', [crushText(words), crushFinish('stop')]);
+  return made;
+}
+const own = (): string => join(p.root, '.crush');
+
+const env = (): NodeJS.ProcessEnv => ({ HOME: homedir(), CRUSH_GLOBAL_DATA: global });
+const run = async (): Promise<ScanReport> => unwrap(await scanAgents(p, {
+  env: env(), runner: () => linearRunner, table: TABLE, now: () => (clock += 1_000),
+}));
+const idOf = (native = SESSION): SessionId => unwrap(sessionIdFor('reader', CRUSH, native));
+const stored = (native = SESSION): boolean => findHeader(p, idOf(native)).ok;
+const events = (native = SESSION): ArchiveEvent[] => eventsFileText(p, idOf(native)).split('\n').slice(0, -1)
+  .map(one => JSON.parse(one) as ArchiveEvent);
+const texts = (native = SESSION): string[] => events(native).map(event => event.text);
+function side(native = SESSION): SideFile {
+  const found = unwrap(readSideFile(p, unwrap(pathsForHeader(unwrap(findHeader(p, idOf(native)))))));
+  if (found.state !== 'known') throw new Error(found.state);
+  return found.side;
+}
+const undone = (): string[] => {
+  const ranges = side().undone;
+  return events().filter(event => ranges.some(([first, last]) => event.seq >= first && event.seq <= last))
+    .map(event => event.text);
+};
+/** Every name and byte of the data folder. */
+const everything = (): string => Object.entries(snapshot(join(p.root, NAMES.dataDir)))
+  .map(([name, value]) => `${name}\n${value.startsWith('file ')
+    ? Buffer.from(value.split(' ')[2] as string, 'base64').toString('latin1') : value}`)
+  .join('\n');
+
+describe('the databases of a project', () => {
+  it('takes each database of the project from the list, and the one in the project with no entry', () => {
+    database(join(p.root, '.state'));
+    database(join(p.root, 'below', '.crush'));
+    database(own());
+    const other = join(outside, 'other');
+    database(join(other, '.crush'));
+    crushList(global, [
+      { path: p.root, data_dir: join(p.root, '.state') },
+      { path: join(p.root, 'below'), data_dir: join(p.root, 'below', '.crush') },
+      { path: other, data_dir: join(other, '.crush') },
+    ]);
+
+    expect(places()).toEqual({
+      places: [own(), join(p.root, '.state'), join(p.root, 'below', '.crush')].map(folder => join(folder, 'crush.db'))
+        .toSorted(),
+      refused: [],
+    });
+  });
+
+  it('takes one database one time, also by a link', () => {
+    database(own());
+    symlinkSync(own(), join(p.root, 'link'));
+    crushList(global, [
+      { path: p.root, data_dir: own() },
+      { path: join(p.root, 'link'), data_dir: join(p.root, 'link') },
+    ]);
+
+    expect(places().places).toEqual([join(own(), 'crush.db')]);
+  });
+
+  it('takes the database of a linked worktree', () => {
+    const tree = join(outside, 'tree');
+    runGit(p.root, ['worktree', 'add', '--detach', tree]);
+    database(join(tree, '.crush'));
+
+    expect(places()).toEqual({ places: [join(tree, '.crush', 'crush.db')], refused: [] });
+  });
+
+  it('gives nothing of another repository inside the project', () => {
+    const nested = join(p.root, 'vendor', 'lib');
+    mkdirSync(nested, { recursive: true });
+    runGit(nested, ['init']);
+    database(join(nested, '.crush'));
+    crushList(global, [{ path: nested, data_dir: join(nested, '.crush') }]);
+    expect(places()).toEqual({ places: [], refused: [] });
+
+    crushList(global, [{ path: p.root, data_dir: join(nested, '.crush') }]);
+
+    expect([places().places, refused()]).toEqual([[], ['outside']]);
+  });
+
+  it('reads no config of the project', () => {
+    database(join(p.root, 'moved'));
+    writeFileSync(join(p.root, 'crush.json'), JSON.stringify({ options: { data_directory: join(p.root, 'moved') } }));
+
+    expect(places()).toEqual({ places: [], refused: [] });
+  });
+
+  describe('a database that is refused', () => {
+    it('is one outside the project', () => {
+      database(join(outside, 'data'));
+      crushList(global, [{ path: p.root, data_dir: join(outside, 'data') }]);
+
+      expect([places().places, refused()]).toEqual([[], ['outside']]);
+    });
+
+    it('is one that a link puts outside the project', () => {
+      database(join(outside, 'data'));
+      symlinkSync(join(outside, 'data'), own());
+
+      expect([places().places, refused()]).toEqual([[], ['outside']]);
+    });
+
+    it('is a file that is a link', () => {
+      database(join(outside, 'data'));
+      mkdirSync(own());
+      symlinkSync(join(outside, 'data', 'crush.db'), join(own(), 'crush.db'));
+
+      expect([places().places, refused()]).toEqual([[], ['linked']]);
+    });
+
+    it.each<readonly [string, () => string]>([
+      ['another project', () => join(outside, 'other')],
+      ['a folder outside that is gone', () => join(outside, 'gone')],
+    ])('is one that the list gives to %s too', (_name, other) => {
+      database(own());
+      mkdirSync(join(outside, 'other'));
+      symlinkSync(own(), join(outside, 'alias'));
+      crushList(global, [{ path: p.root, data_dir: own() }, { path: other(), data_dir: join(outside, 'alias') }]);
+
+      expect([places().places, refused()]).toEqual([[], ['shared']]);
+    });
+
+    it('is not one that a gone folder of the project names too', () => {
+      database(own());
+      crushList(global, [{ path: p.root, data_dir: own() }, { path: join(p.root, 'gone'), data_dir: own() }]);
+
+      expect(places()).toEqual({ places: [join(own(), 'crush.db')], refused: [] });
+    });
+
+    it.each(['crush.db', 'crush.db-wal'])('is one whose %s Git tracks', name => {
+      database(own());
+      if (name.endsWith('wal')) writeFileSync(join(own(), name), '');
+      runGit(p.root, ['add', '--force', `.crush/${name}`]);
+
+      expect([places().places, refused()]).toEqual([[], ['tracked']]);
+    });
+
+    it('is one of a project with no Git, which gives no answer', () => {
+      const plain = unwrap(checkActiveProject(installedRoot(false)));
+      database(join(plain.root, '.crush'));
+
+      const given = unwrap(reader().projectPlaces?.([listFile()], { p: plain, folders: [plain.root] }) as
+        ReturnType<NonNullable<AgentReader['projectPlaces']>>);
+
+      expect([given.places, given.refused.map(one => one.reason)]).toEqual([[], ['no-answer']]);
+      rmSync(plain.root, { recursive: true, force: true });
+    });
+
+    it('is one of which Git gives no answer', () => {
+      database(own());
+      git.silent = true;
+
+      expect([places().places, refused(), places().unread]).toEqual([[], ['no-answer'], 'GIT_FAILED']);
+    });
+  });
+
+  describe('a project list that can not be taken', () => {
+    const entry = () => ({ path: p.root, data_dir: join(p.root, '.state') });
+    const writes: ReadonlyArray<readonly [string, () => void, string]> = [
+      ['no JSON', () => crushList(global, '{"projects": ['), 'BAD_INPUT'],
+      ['no list', () => crushList(global, '{"projects": {}}'), 'BAD_INPUT'],
+      ['too large', () => crushList(global, `{"projects": [], "pad": "${'x'.repeat(5 * 1024 * 1024)}"}`), 'INPUT_TOO_LARGE'],
+      ['too long', () => crushList(global, Array.from({ length: 10_001 }, () => entry())), 'INPUT_TOO_LARGE'],
+      ['a link', () => {
+        writeFileSync(join(outside, 'list'), JSON.stringify({ projects: [entry()] }));
+        symlinkSync(join(outside, 'list'), listFile());
+      }, 'UNTRUSTED_FILE'],
+    ];
+
+    it.each(writes)('gives the database in the project only, and says so, for %s', (_name, write, code) => {
+      database(own());
+      database(join(p.root, '.state'));
+      write();
+
+      expect(places()).toEqual({ places: [join(own(), 'crush.db')], refused: [], unread: code });
+    });
+
+    it('takes only absolute paths in normal form', () => {
+      database(join(p.root, '.state'));
+      crushList(global, [
+        { path: p.root, data_dir: '.state' }, { path: p.root, data_dir: `${p.root}/x/../.state` },
+        { path: 'relative', data_dir: join(p.root, '.state') },
+      ]);
+
+      expect(places().places).toEqual([]);
+    });
+
+    it('is not one that is not there', () => {
+      database(own());
+
+      expect(places()).toEqual({ places: [join(own(), 'crush.db')], refused: [] });
+    });
+  });
+});
+
+describe('the scan of the Crush databases', () => {
+  it('can run with no project list', () => {
+    expect(canScan(p, { env: env(), table: TABLE })).toBe(true);
+  });
+
+  it('stores the sessions of the project, and a second full read adds no event', async () => {
+    const db = database(own());
+    db.message(SESSION, 'assistant', [crushCall('c1', 'bash', { command: 'ls' }), crushFinish('tool_use')]);
+    db.message(SESSION, 'tool', [crushResult('c1', 'parser.ts\n')]);
+    const other = join(outside, 'other');
+    database(join(other, '.crush'), 'elsewhere', 'Text of another project.');
+    crushList(global, [{ path: other, data_dir: join(other, '.crush') }]);
+
+    const first = await run();
+    const before = texts();
+    db.change(one => one.exec(`UPDATE sessions SET updated_at = updated_at + 5 WHERE id = '${SESSION}'`));
+    const second = await run();
+
+    expect([first.added, second.added, texts()]).toEqual([3, 0, before]);
+    expect(before).toEqual(['Invented request.', '{"command":"ls"}', 'parser.ts\n']);
+    expect([first.agents['crush']?.stored, first.refused]).toEqual([1, undefined]);
+    expect(everything()).not.toContain('Text of another project.');
+  });
+
+  it('asks Git one time for a database, not for each session', async () => {
+    const db = database(own());
+    for (const id of ['two', 'three']) {
+      db.session(id, START);
+      db.message(id, 'user', [crushText(`Invented request ${id}.`), crushFinish('stop')]);
+    }
+
+    await run();
+
+    expect(git.asked.toSorted()).toEqual(['crush.db', 'crush.db', 'crush.db-wal']);
+  });
+
+  it.each<readonly [string, () => void, string]>([
+    ['is shared', () => crushList(global, [{ path: outside, data_dir: own() }]), 'shared'],
+    ['is tracked', () => void runGit(p.root, ['add', '--force', '.crush/crush.db']), 'tracked'],
+    ['has no answer of Git', () => void (git.silent = true), 'no-answer'],
+  ])('stores nothing of a database that %s, and says it', async (_name, arrange, reason) => {
+    database(own());
+    arrange();
+
+    const report = await run();
+
+    expect([report.added, stored(), report.refused]).toEqual([0, false, { crush: 1 }]);
+    // With no answer, the count is not known. A refusal is an answer.
+    expect(report.agents['crush']?.stored).toBe(reason === 'no-answer' ? undefined : 0);
+    const log = join(p.root, NAMES.dataDir, NAMES.archiveDir, NAMES.errorLog);
+    expect(everything()).not.toContain('Invented request.');
+    if (reason === 'no-answer') expect(readFileSync(log, 'utf8')).not.toContain('.crush');
+  });
+
+  it('reads the other databases when one can not be read, and gives no count', async () => {
+    database(own());
+    const broken = inventedCrush(join(p.root, '.old'), undefined, 'delete');
+    crushList(global, [{ path: p.root, data_dir: join(p.root, '.old') }]);
+
+    const report = await run();
+
+    expect([stored(), report.agents['crush'], report.limits]).toEqual([true, undefined, ['listing']]);
+    expect([unwrap(readCache(p)).counts?.['crush'], broken.file]).toEqual([undefined, join(p.root, '.old', 'crush.db')]);
+  });
+
+  it('gives no count for a project list that is broken and no database', async () => {
+    crushList(global, '{"projects": [');
+
+    const report = await run();
+
+    expect([report.agents['crush'], report.limits]).toEqual([undefined, ['listing']]);
+  });
+
+  it('stores one session for an id in two databases, with each row one time', async () => {
+    const db = database(own());
+    const copy = join(p.root, '.copy');
+    mkdirSync(copy);
+    writeFileSync(join(copy, 'crush.db'), readFileSync(db.file));
+    settle(join(copy, 'crush.db'));
+    db.message(SESSION, 'user', [crushText('Invented later request.'), crushFinish('stop')]);
+    crushList(global, [{ path: p.root, data_dir: copy }]);
+
+    await run();
+
+    expect([texts(), undone()]).toEqual([['Invented request.', 'Invented later request.'], []]);
+  });
+
+  it('keeps the counts of a database that was away, and reads its sessions again', async () => {
+    database(own());
+    await run();
+    renameSync(join(own(), 'crush.db'), join(own(), 'away'));
+
+    const report = await run();
+
+    expect([report.agents['crush']?.stored, stored()]).toEqual([0, true]);
+  });
+
+  it('adds nothing for a row that changes after its finish part', async () => {
+    const db = database(own());
+    const id = db.message(SESSION, 'assistant', [
+      crushText('Invented answer.'), crushCall('c1', 'bash', { command: 'ls' }, { finished: false }), crushFinish('tool_use'),
+    ]);
+    await run();
+    const before = texts();
+
+    db.change(one => one.prepare('UPDATE messages SET parts = ?, updated_at = updated_at + 9 WHERE id = ?').run(JSON.stringify([
+      crushText('Invented answer.'), crushCall('c1', 'bash', { command: 'ls' }), crushFinish('canceled'),
+    ]), id));
+    const second = await run();
+
+    expect([second.added, texts()]).toEqual([0, before]);
+  });
+
+  it('marks a summary that was taken back as undone, and keeps its text', async () => {
+    const db = database(own());
+    db.message(SESSION, 'assistant', [crushText('Invented summary.'), crushFinish()], { id: 'sum', summary: true });
+    await run();
+
+    db.change(one => one.exec("DELETE FROM messages WHERE id = 'sum'; UPDATE sessions SET updated_at = updated_at + 5"));
+    await run();
+
+    expect([texts(), undone()]).toEqual([['Invented request.', 'Invented summary.'], ['Invented summary.']]);
+  });
+
+  it('takes nothing from the tables and folders of files', async () => {
+    const db = database(own());
+    db.change(one => {
+      one.prepare('INSERT INTO files (id, session_id, path, content) VALUES (?, ?, ?, ?)').run('f', SESSION, VALUE, VALUE);
+      one.prepare('INSERT INTO read_files (session_id, path) VALUES (?, ?)').run(SESSION, VALUE);
+      one.prepare('INSERT INTO compaction_ledger (id, session_id, seq, kind, text) VALUES (?, ?, 1, ?, ?)')
+        .run('l', SESSION, 'note', VALUE);
+      one.prepare('UPDATE sessions SET todos = ?, title = ?').run(VALUE, VALUE);
+    });
+    mkdirSync(join(own(), 'compaction', SESSION), { recursive: true });
+    mkdirSync(join(own(), 'logs'));
+    for (const name of [join('compaction', SESSION, '1.txt'), join('logs', 'crush.log'), 'crush.json']) {
+      writeFileSync(join(own(), name), VALUE);
+    }
+
+    await run();
+
+    expect([stored(), everything().includes(VALUE)]).toEqual([true, false]);
+  });
+
+  it('keeps no value of a listed file', async () => {
+    const db = database(own());
+    db.message(SESSION, 'user', [
+      { type: 'shell_command', data: { command: 'cat .env', output: line(VALUE), exit_code: 0 } },
+      crushText('Invented look.', { context: line(VALUE) }),
+      { type: 'binary', data: { Path: '.env', MIMEType: 'text/plain', Data: Buffer.from(line(VALUE)).toString('base64') } },
+    ]);
+    db.message(SESSION, 'assistant', [
+      crushCall('r', 'view', { file_path: '.env' }),
+      crushCall('w', 'write', { file_path: 'app/.env', content: line(VALUE) }),
+      crushCall('e', 'edit', { file_path: '.env', edits: [{ old_string: line(VALUE), new_string: 'x' }] }),
+      crushCall('b', 'bash', { command: 'cat .env', working_dir: 'app' }),
+      crushCall('cut', 'write', `{"file_path":".env","content":"${line(VALUE)}`, { finished: false }),
+      crushCall('u', 'hologram_read', { target: '.env' }),
+      // A name that is listed only below the folder of the call.
+      crushCall('d', 'bash', { command: 'cat config.json', working_dir: 'app/.docker' }),
+      crushCall('t', 'terminal', { action: 'send', text: 'cat .env' }),
+      crushFinish('tool_use'),
+    ]);
+    for (const call of ['r', 'w', 'e', 'b', 'cut', 'u', 'd', 't']) db.message(SESSION, 'tool', [crushResult(call, line(VALUE))]);
+    db.message(SESSION, 'assistant', [crushCall('ok', 'bash', { command: 'ls' }), crushFinish('tool_use')]);
+    db.message(SESSION, 'tool', [crushResult('ok', line(CONTROL))]);
+
+    await run();
+
+    const all = everything();
+    expect([all.includes(VALUE), all.includes(LISTED_FILE_DROP), all.includes(CONTROL)]).toEqual([false, true, true]);
+  });
+
+  it.each<readonly [string, object]>([
+    ['job_output', { shell_id: '001' }],
+    ['job_kill', { shell_id: '001' }],
+    ['terminal', { action: 'read' }],
+    ['agent', { prompt: 'Invented task.' }],
+    ['agent_dispatch', { prompt: 'Invented task.', label: 'tests' }],
+    ['agent_send', { label: 'tests', message: 'Invented.' }],
+    ['agent_status', { label: 'tests' }],
+    ['agentic_fetch', { prompt: 'Invented task.' }],
+    ['recall', { query: 'gate' }],
+    ['crush_info', {}],
+    ['mcp__archive__search', { query: 'gate' }],
+    ['mcp__archive__show', { citation: '0b0e6c1e#1' }],
+    ['mcp_archive_search', { query: 'gate' }],
+    ['bash', { command: `crush session show ${SESSION}` }],
+    ['bash', { command: 'crush stats --all' }],
+    ['bash', { command: 'crush projects' }],
+    ['bash', { command: 'crush logs' }],
+    ['bash', { command: 'sqlite3 .crush/crush.db "select parts from messages"' }],
+    ['bash', { command: `tail -n 9 ${join('.crush', 'logs', 'crush.log')}` }],
+    ['view', { file_path: `.crush/compaction/${SESSION}/1.txt` }],
+    ['view', { file_path: `compaction/${SESSION}/1.txt` }],
+    ['grep', { pattern: 'gate', path: '.crush' }],
+    ['view', { file_path: '/home/u/.local/share/crush/projects.json' }],
+  ])('drops the output of %s %j', async (name, input) => {
+    const db = database(own());
+    db.message(SESSION, 'assistant', [crushCall('drop', name, input), crushFinish('tool_use')]);
+    db.message(SESSION, 'tool', [crushResult('drop', line(VALUE))]);
+    db.message(SESSION, 'assistant', [crushCall('ok', 'view', { file_path: 'parser.ts' }), crushFinish('tool_use')]);
+    db.message(SESSION, 'tool', [crushResult('ok', line(CONTROL))]);
+
+    await run();
+
+    const all = everything();
+    expect([all.includes(VALUE), all.includes(CONTROL)]).toEqual([false, true]);
+  });
+
+  it('links a child session to its parent', async () => {
+    const db = database(own());
+    db.session('sub', START + 60, SESSION);
+    db.message('sub', 'user', [crushText('Invented task of the model.'), crushFinish('stop')]);
+
+    await run();
+
+    expect([stored('sub'), side('sub').parent]).toEqual([true, idOf()]);
+  });
+
+  it.each(['before init', 'after init'])('stores nothing of a session below one that is not read, %s', async when => {
+    if (when === 'after init') unwrap(coverAllAgents(p, { table: TABLE, clock: () => Date.parse(SINCE) }));
+    const db = database(own(), SESSION, line(CONTROL));
+    db.session(`title-${SESSION}`, START + 30, SESSION);
+    db.session('child', START + 60, `title-${SESSION}`);
+    db.message('child', 'user', [crushText(line(VALUE)), crushFinish('stop')]);
+    db.session('grandchild', START + 90, 'child');
+    db.message('grandchild', 'user', [crushText(line(VALUE)), crushFinish('stop')]);
+
+    await run();
+
+    expect([stored('child'), everything().includes(CONTROL), everything().includes(VALUE)]).toEqual([false, true, false]);
+  });
+
+  it('gives a fact and no session for a database that the reader refuses, with no new cache field', async () => {
+    database(own());
+    crushList(global, [{ path: outside, data_dir: own() }]);
+
+    const report = await run();
+
+    expect(report.refused).toEqual({ crush: 1 });
+    expect(Object.keys(unwrap(readCache(p)).counts?.['crush'] ?? {})).not.toContain('refused');
+  });
+});
+
+describe('the look of the server at the Crush databases', () => {
+  it('sees a write that is only in the log, and a new database in the list', () => {
+    const db = database(own());
+    crushList(global, [{ path: p.root, data_dir: own() }]);
+    const timers: (() => void)[] = [];
+    const work = createAgentWork({
+      p, row: TABLE.find(row => row.key === 'crush') as (typeof TABLE)[number], table: TABLE, served: () => true,
+      after: (_ms, task) => { timers.push(task); return () => undefined; },
+    }, { env: env() });
+    work.start();
+    const look = (): boolean => {
+      unwrap(clearWake(p));
+      timers.at(-1)?.();
+      return unwrap(wakeRaised(p));
+    };
+    // The looks go on for a new session that is not stored, so the quiet ones come after a few.
+    for (let quiet = 0; quiet < 6; quiet += 1) look();
+    expect(look()).toBe(false);
+
+    writeFileSync(`${db.file}-wal`, 'x');
+    expect(look()).toBe(true);
+
+    for (let quiet = 0; quiet < 6; quiet += 1) look();
+    database(join(p.root, '.state'));
+    crushList(global, [{ path: p.root, data_dir: own() }, { path: p.root, data_dir: join(p.root, '.state') }]);
+
+    expect(look()).toBe(true);
+  });
+});

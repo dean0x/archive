@@ -24,6 +24,7 @@ const CODEX = agent('codex');
 const OPENCODE = agent('opencode');
 const PI = agent('pi');
 const CLINE = agent('cline');
+const CRUSH = agent('crush');
 const KIMI = agent('kimi-code');
 const QWEN = agent('qwen-code');
 const GEMINI = agent('gemini-cli');
@@ -133,6 +134,24 @@ const ENV_READS: ReadonlyArray<readonly [AgentKey, Readonly<Record<string, reado
       'write_todos',
     ),
   }],
+  [CRUSH, {
+    bash: [{ command: 'cat .env' }, { command: 'cat config.json', working_dir: '.docker' }],
+    shell_command: [{ command: 'cat .env' }],
+    view: [{ file_path: '/work/.env' }],
+    write: [{ file_path: '/work/.env', content: `KEY=${VALUE}` }],
+    edit: [{ file_path: '.env', old_string: 'KEY=', new_string: `KEY=${VALUE}` }],
+    multiedit: [{ file_path: '.env', edits: [{ old_string: 'KEY=', new_string: `KEY=${VALUE}` }] }],
+    download: [{ url: 'https://example.invalid/env', file_path: '.env' }],
+    grep: [{ pattern: 'KEY', path: '.env' }, { pattern: 'KEY', include: '.env*' }],
+    glob: [{ pattern: '*', path: '.env' }],
+    ls: [{ path: '.env' }],
+    fetch: [{ url: 'https://example.invalid/env', file_path: '.env' }],
+    ...otherSamples(
+      'agent', 'agent_dispatch', 'agent_send', 'agent_status', 'agent_stop', 'agentic_fetch', 'crush_info', 'job_kill',
+      'job_list', 'job_output', 'list_mcp_resources', 'question', 'recall', 'sourcegraph', 'todos', 'web_fetch',
+      'web_search', 'mcp__archive__search', 'mcp__archive__show', 'mcp_archive_search', 'mcp_archive_show',
+    ),
+  }],
   [CLINE, {
     read_files: [{ files: [{ path: '/work/a.ts' }, { path: '/work/.env' }] }],
     run_commands: [{ commands: ['ls', 'cat .env'] }],
@@ -158,6 +177,13 @@ describe('the tool tables', () => {
       pi: ['bash', 'read', 'write', 'edit', 'grep', 'find', 'ls'],
       'kimi-code': ['Bash', 'Read', 'Write', 'Edit', 'Grep', 'Glob', 'Agent'],
       cline: ['read_files', 'run_commands', 'file'],
+      crush: [
+        'bash', 'shell_command', 'view', 'write', 'edit', 'multiedit', 'download', 'grep', 'glob', 'ls', 'fetch',
+        'agent', 'agent_dispatch', 'agent_send', 'agent_status', 'agent_stop', 'agentic_fetch', 'crush_info',
+        'job_kill', 'job_list', 'job_output', 'list_mcp_resources', 'question', 'recall', 'sourcegraph', 'todos',
+        'web_fetch', 'web_search', 'mcp__archive__search', 'mcp__archive__show', 'mcp_archive_search',
+        'mcp_archive_show',
+      ],
       goose: [
         'shell', 'write', 'edit', 'tree', 'read_image', 'developer__shell', 'developer__write', 'developer__edit',
         'developer__tree', 'developer__read_image',
@@ -306,7 +332,28 @@ describe('the tool tables', () => {
           [`${prefix}read_image`, { class: 'read', paths: { field: 'source' } }],
         ])),
       },
-      crush: noTable,
+      crush: {
+        version: '1',
+        tools: {
+          bash: { class: 'shell', commands: 'command' },
+          shell_command: { class: 'shell', commands: 'command' },
+          view: { class: 'read', paths: { field: 'file_path' } },
+          write: { class: 'write', paths: { field: 'file_path' } },
+          edit: { class: 'write', paths: { field: 'file_path' } },
+          multiedit: { class: 'write', paths: { field: 'file_path' } },
+          download: { class: 'write', paths: { field: 'file_path' } },
+          grep: { class: 'read', paths: { field: ['path', 'include'] } },
+          glob: { class: 'other', paths: { field: 'path' } },
+          ls: { class: 'other', paths: { field: 'path' } },
+          fetch: { class: 'other', paths: { field: ['file_path'] } },
+          ...Object.fromEntries([
+            'agent', 'agent_dispatch', 'agent_send', 'agent_status', 'agent_stop', 'agentic_fetch', 'crush_info',
+            'job_kill', 'job_list', 'job_output', 'list_mcp_resources', 'question', 'recall', 'sourcegraph', 'todos',
+            'web_fetch', 'web_search', 'mcp__archive__search', 'mcp__archive__show', 'mcp_archive_search',
+            'mcp_archive_show',
+          ].map(name => [name, { class: 'other' }])),
+        },
+      },
       aider: noTable, 'copilot-cli': noTable,
     };
 
@@ -353,7 +400,7 @@ describe('the tool tables', () => {
     [CLINE, 'read_files', { files: [] }], [CLINE, 'read_files', { files: [{ name: 'a.ts' }] }],
     [CLINE, 'read_files', { files: 'a.ts' }], [OPENCODE, 'read', {}], [CODEX, 'view_image', { path: 'a.png' }],
     [OPENCODE, 'read', { path: 7 }], [OPENCODE, 'edit', { filePath: 'a.ts', path: { name: '.env' } }],
-    [CODEX, 'constructor', {}], [agent('crush'), 'bash', '{"command": "ls"}'], [unwrap(parseAddedAgent('my-agent')), 'bash', {}],
+    [CODEX, 'constructor', {}], [agent('aider'), 'bash', '{"command": "ls"}'], [unwrap(parseAddedAgent('my-agent')), 'bash', {}],
   ])('gives the class unknown to a call that the table of %s can not read: %s %j', (from, tool, args) => {
     expect(toolUseOf(from, tool, args)).toEqual({ class: 'unknown', paths: [], commands: [] });
   });

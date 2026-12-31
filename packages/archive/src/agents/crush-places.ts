@@ -1,0 +1,176 @@
+import { realpathSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { err, ok, parseJson } from '@internal/contract';
+import type { ErrorCode, Result } from '@internal/contract';
+import { isWithin, sessionFolderOwner } from '../capture/source-root.js';
+import { readUserFile, statPath } from '../fsx.js';
+import { gitTracked } from '../git.js';
+import type { ProjectPlaces, ProjectScope, Refusal } from './form.js';
+import { isHomePath } from './table.js';
+import { fieldsOf } from './tools.js';
+
+/**
+ * Which databases of Crush belong to one project. Each project has its own database, `<data folder>/crush.db`. The
+ * project list of Crush, `projects.json`, names the data folder of each start folder, and a data folder `.crush` can
+ * also stand in a work folder of the project with no entry. No setting and no script of a project is read. A database
+ * is taken only if it is inside this project, if no entry of another project names it and if Git does not track it,
+ * because no table of Crush says which project a session is of.
+ */
+
+const DATABASE = 'crush.db';
+/** The data folder of a project with no setting. */
+export const CRUSH_DATA_FOLDER = '.crush';
+const MAX_LIST_BYTES = 4 * 1024 * 1024;
+const MAX_LIST_ENTRIES = 10_000;
+const MAX_PATH_CHARS = 4_096;
+
+interface Entry {
+  /** The start folder, or undefined for one that is no path: it can be of another project. */
+  readonly folder: string | undefined;
+  readonly data: string;
+}
+
+/** The project that the start folder of an entry is in. */
+type Side = 'here' | 'other' | 'no-answer';
+
+const pathOf = (value: unknown): string | undefined =>
+  (typeof value === 'string' && value.length <= MAX_PATH_CHARS && isHomePath(value) ? value : undefined);
+
+/** The entries of the project list. A list that is not there has none. An entry with no usable data folder is left out. */
+function listEntries(file: string): Result<readonly Entry[]> {
+  const read = readUserFile(file, MAX_LIST_BYTES);
+  if (!read.ok) return read;
+  if (read.value === undefined) return ok([]);
+  const json = parseJson(read.value.bytes.toString('utf8'));
+  const projects: unknown = json.ok ? fieldsOf(json.value)?.['projects'] : undefined;
+  if (!Array.isArray(projects)) return err('BAD_INPUT');
+  if (projects.length > MAX_LIST_ENTRIES) return err('INPUT_TOO_LARGE');
+  return ok(projects.flatMap((value: unknown) => {
+    const data = pathOf(fieldsOf(value)?.['data_dir']);
+    return data === undefined ? [] : [{ folder: pathOf(fieldsOf(value)?.['path']), data }];
+  }));
+}
+
+function realOf(path: string): string | undefined {
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The file that a path gives, through each link, or undefined for none. */
+function identityOf(path: string): string | undefined {
+  try {
+    const { dev, ino } = statSync(path, { bigint: true });
+    return `${dev}:${ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The project of a start folder. Git is asked only about a folder below a work folder of the project: each other one is
+ * not of this project. A folder that is gone from a work folder counts as one of the project.
+ */
+function sideOf({ p, roots }: ProjectScope, folders: readonly string[], folder: string | undefined): Side {
+  if (folder === undefined) return 'other';
+  const at = realOf(folder) ?? folder;
+  if (!folders.some(work => isWithin(at, work))) return 'other';
+  const owner = sessionFolderOwner(p, folder, folders, roots ?? new Map());
+  if (!owner.ok) return 'no-answer';
+  return owner.value === 'other' ? 'other' : 'here';
+}
+
+/** The databases of entries of no project or of another one, by the file that each one gives. */
+function takenElsewhere(entries: readonly Entry[], sides: readonly Side[]): ReadonlyMap<string, Refusal> {
+  const taken = new Map<string, Refusal>();
+  for (const [at, { data }] of entries.entries()) {
+    const side = sides[at];
+    const file = side === 'here' ? undefined : identityOf(join(data, DATABASE));
+    if (file === undefined || taken.get(file) === 'shared') continue;
+    taken.set(file, side === 'other' ? 'shared' : 'no-answer');
+  }
+  return taken;
+}
+
+/** Whether Git tracks the database or its log. With no answer, the database is not read. */
+function tracking(folder: string): Refusal | undefined {
+  for (const name of [DATABASE, `${DATABASE}-wal`]) {
+    const tracked = gitTracked(folder, name);
+    if (!tracked.ok) return 'no-answer';
+    if (tracked.value) return 'tracked';
+  }
+  return undefined;
+}
+
+/** Why the database in `folder`, a real path, is not read, or undefined. */
+function refusalOf(
+  scope: ProjectScope, folders: readonly string[], folder: string, taken: Refusal | undefined,
+): Refusal | undefined {
+  if (!folders.some(work => isWithin(folder, work))) return 'outside';
+  // Another repository or project inside this one has its own root.
+  const owner = sessionFolderOwner(scope.p, folder, folders, scope.roots ?? new Map());
+  if (!owner.ok) return 'no-answer';
+  if (owner.value !== 'this-project') return 'outside';
+  return taken ?? tracking(folder);
+}
+
+interface Judged {
+  /** The file that the database is, so that one that two paths give counts one time. */
+  readonly file: string;
+  readonly path: string;
+  readonly folder: string;
+  readonly refusal: Refusal | undefined;
+}
+
+/** The database of one data folder, or undefined for a folder with none. */
+function judge(
+  scope: ProjectScope, folders: readonly string[], data: string, taken: ReadonlyMap<string, Refusal>,
+): Judged | undefined {
+  const named = join(data, DATABASE);
+  const found = statPath(named);
+  if (found.ok && found.value === undefined) return undefined;
+  const folder = realOf(data);
+  if (!found.ok || found.value === undefined || folder === undefined) {
+    return { file: named, path: named, folder: data, refusal: 'no-answer' };
+  }
+  const path = join(folder, DATABASE);
+  if (!found.value.isFile()) return { file: path, path, folder, refusal: 'linked' };
+  const file = `${found.value.dev}:${found.value.ino}`;
+  return { file, path, folder, refusal: refusalOf(scope, folders, folder, taken.get(file)) };
+}
+
+/**
+ * The databases of one project. `lists` holds the path of the project list. A list that can not be taken gives the
+ * databases in the work folders only, and says so.
+ */
+export function crushPlaces(lists: readonly string[], scope: ProjectScope): Result<ProjectPlaces> {
+  let entries: readonly Entry[] = [];
+  let unread: ErrorCode | undefined;
+  for (const file of lists) {
+    const listed = listEntries(file);
+    if (listed.ok) entries = [...entries, ...listed.value];
+    else unread = listed.error.code;
+  }
+  const folders = [...new Set([scope.p.root, ...scope.folders].map(folder => realOf(folder) ?? folder))];
+  const sides = entries.map(entry => sideOf(scope, folders, entry.folder));
+  if (sides.includes('no-answer')) unread ??= 'GIT_FAILED';
+  const candidates = new Set([
+    ...entries.flatMap((entry, at) => (sides[at] === 'here' ? [entry.data] : [])),
+    ...folders.map(folder => join(folder, CRUSH_DATA_FOLDER)),
+  ]);
+  const taken = takenElsewhere(entries, sides);
+  const judged = new Map<string, Judged>();
+  for (const data of candidates) {
+    const made = judge(scope, folders, data, taken);
+    if (made !== undefined && !judged.has(made.file)) judged.set(made.file, made);
+  }
+  const all = [...judged.values()];
+  if (all.some(one => one.refusal === 'no-answer')) unread ??= 'GIT_FAILED';
+  return ok({
+    places: all.flatMap(one => (one.refusal === undefined ? [one.path] : [])).toSorted(),
+    refused: all.flatMap(one => (one.refusal === undefined ? [] : [{ folder: one.folder, reason: one.refusal }])),
+    ...(unread === undefined ? {} : { unread }),
+  });
+}

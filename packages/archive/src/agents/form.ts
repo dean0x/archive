@@ -1,5 +1,7 @@
-import type { AddedAgent, AgentKey, AgentWay, PromptMark, Result, SourceFileOffset, SourceOffsets } from '@internal/contract';
-import type { SessionFolderOwner } from '../capture/source-root.js';
+import type {
+  AddedAgent, AgentKey, AgentWay, ErrorCode, ProjectRef, PromptMark, Result, SourceFileOffset, SourceOffsets,
+} from '@internal/contract';
+import type { RootCache, SessionFolderOwner } from '../capture/source-root.js';
 import type { ToolUse } from './tools.js';
 
 /**
@@ -16,6 +18,26 @@ export interface FormTime {
 
 /** The owner of a folder for the project that reads, for a session that ran in more than one folder. */
 export type FolderOwner = (folder: string) => Result<SessionFolderOwner>;
+
+/** The project for which a reader of the files or databases of each project takes its places. */
+export interface ProjectScope {
+  readonly p: ProjectRef;
+  /** The work folders of the project that are known, also ones that are gone. */
+  readonly folders: readonly string[];
+  readonly roots?: RootCache;
+}
+
+/** Why a reader does not take a database or file of a project. */
+export type Refusal = 'outside' | 'shared' | 'linked' | 'tracked' | 'no-answer';
+
+export interface ProjectPlaces {
+  /** The files of this project that the reader takes, each real file one time. */
+  readonly places: readonly string[];
+  /** The folders of the ones that it does not take. A path is for a report to the person, never for a log. */
+  readonly refused: readonly { readonly folder: string; readonly reason: Refusal }[];
+  /** Set if a file of this project can be missing from `places`, with the code of why. */
+  readonly unread?: ErrorCode;
+}
 
 export interface FormSession {
   readonly agent: AgentKey | AddedAgent;
