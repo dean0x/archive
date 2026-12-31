@@ -379,10 +379,12 @@ function writeAheadLogOnly(path: string): Result<void> {
 }
 
 /**
- * Open the database of another program for reading only. No file of its folder is made, changed or deleted. It must be a
- * file of this user with one link, and so must each of its `-wal`, `-shm` and `-journal` files that is there. A missing
- * database gives `NOT_FOUND`, and a database that can not be read now gives `LOCK_BUSY`. A database in a journal mode
- * without a write-ahead log gives `UNTRUSTED_FILE`, and no lock on it is asked for.
+ * Open the database of another program for reading only. No file of its folder is made, changed or deleted, with one
+ * exception: if the program closes between the test of the files and the first read, SQLite leaves an empty `-wal`, and
+ * the read gives `LOCK_BUSY`. The database must be a file of this user with one link, and so must each of its `-wal`,
+ * `-shm` and `-journal` files that is there. A missing database gives `NOT_FOUND`, and a database that can not be read
+ * now gives `LOCK_BUSY`. A database in a journal mode without a write-ahead log gives `UNTRUSTED_FILE`, and no lock on
+ * it is asked for.
  */
 export function openForeign(path: string): Result<ForeignDatabase> {
   const before = foreignState(path);

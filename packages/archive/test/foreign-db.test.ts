@@ -234,6 +234,26 @@ describe('a read changes no file of the other program', () => {
     expect(idsOf(readWithoutChange(path))).toEqual([1, 2, 3]);
   });
 
+  it('leaves only an empty log when the program closes between the test of the files and the first read', () => {
+    const path = database('wal');
+    const program = new DatabaseSync(path);
+    program.exec('PRAGMA wal_autocheckpoint = 0; UPDATE item SET gen = 1');
+    const real = DatabaseSync.prototype.exec;
+    let closed: string[] = [];
+    vi.spyOn(DatabaseSync.prototype, 'exec').mockImplementationOnce(function (this: DatabaseSync, sql) {
+      program.close();
+      settle(path);
+      closed = files(path);
+      real.call(this, sql);
+    });
+
+    expect(read(path)).toEqual(err('LOCK_BUSY'));
+
+    expect([sidecars(path), lstatSync(`${path}-wal`).size]).toEqual([['other.db', 'other.db-wal'], 0]);
+    expect(files(path).filter(line => !line.startsWith('other.db-wal '))).toEqual(closed);
+    expect(unwrap(read(path)).rows.map(row => Number(row.gen))).toEqual([1, 1, 1]);
+  });
+
   it('makes no index file for a log that has none', () => {
     const path = database('wal');
     killed(path, 'crash');
