@@ -1,11 +1,11 @@
 import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
 import {
-  MAX_ID_CHARS, compareKeys, guardedSql, listSessions, listedFolder, readDatabasePage, readableJson,
+  MAX_ID_CHARS, compareKeys, fetchByKey, guardedSql, listSessions, listedFolder, readDatabasePage, readableJson,
 } from './database.js';
 import type { DatabasePage, PageQuery, SessionList, SqlRow, SqlValue, TableSet } from './database.js';
 import type { FormRead, FormSession, FormSource } from './form.js';
-import { joinedRead, jsonFields, millisOf, text } from './opencode-read.js';
+import { joinedRead, jsonFields, marksOf, millisOf, text } from './opencode-read.js';
 import type { Query, Said } from './opencode-read.js';
 import { planRowsV1 } from './opencode-v1.js';
 import type { Revert, SessionFacts } from './opencode-v1.js';
@@ -137,12 +137,32 @@ const idOf = (row: SqlRow | undefined): string | undefined => {
   return typeof id === 'string' ? id : undefined;
 };
 
+/** The number of the saved changes of a session, or undefined for none. An import writes no number. */
+const changesOf = (seq: SqlValue | undefined): bigint | undefined => (typeof seq === 'bigint' && seq >= 0n ? seq : undefined);
+
+const countsSql = (count: number): string =>
+  `SELECT ${text('s.id', 'id')}, (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) AS messages, ` +
+  `(SELECT COUNT(*) FROM part p WHERE p.session_id = s.id) AS parts FROM session s WHERE s.id IN (${marksOf(count)})`;
+
+/**
+ * The rows of the 1.x table, each session with no number with the count of its messages and of its parts: nothing else
+ * shows that an import added some.
+ */
+function counted<Given extends DatabasePage>(path: string, given: Given): Result<Given> {
+  const unnumbered = given.rows.flatMap(row => (changesOf(row['seq']) === undefined ? idOf(row) ?? [] : []));
+  const found = fetchByKey(unnumbered, ids => page(path, () => ({ sql: countsSql(ids.length), params: ids })));
+  if (!found.ok) return found;
+  return ok({ ...given, rows: given.rows.map(row => ({ ...row, ...found.value.get(row['id'] ?? null) })) });
+}
+
 /**
  * One page of the sessions of both tables, in the order of their ids. Each table gives its own page, and the rows after
  * the first end of a page that has more wait for the next one.
  */
 function listPage(path: string, after: SqlValue): Result<DatabasePage> {
-  const one = page(path, shape => (shape.one ? { sql: listOneSql(shape), params: [after] } : undefined));
+  const listed = page(path, shape => (shape.one ? { sql: listOneSql(shape), params: [after] } : undefined));
+  if (!listed.ok) return listed;
+  const one = counted(path, listed.value);
   if (!one.ok || !one.value.shape.two) return one;
   const two = page(path, shape => (shape.two ? { sql: listTwoSql(shape), params: [after] } : undefined));
   if (!two.ok) return two;
@@ -169,14 +189,14 @@ function entryOf(row: SqlRow): OpencodeEntry | null | undefined {
   const { id, updated, seq, gone, two, updated_two: updatedTwo, hidden } = row;
   if (gone === 1n || hidden === 1n) return null;
   if (typeof id !== 'string' || id === '' || id.length > MAX_ID_CHARS) return undefined;
-  // An import writes no number.
-  const changes = typeof seq === 'bigint' && seq >= 0n ? seq : undefined;
+  const changes = changesOf(seq);
   // The time of each table that holds the session.
   const times = two === 1n
     ? [updated === null ? null : String(updated), String(updatedTwo)] : [String(updated)];
+  const counts = [row['messages'], row['parts']].flatMap(one => (one === undefined ? [] : [String(one)]));
   return {
     id,
-    signal: JSON.stringify([changes === undefined ? null : String(changes), ...times]),
+    signal: JSON.stringify([changes === undefined ? null : String(changes), ...times, ...counts]),
     // The number counts from 0 the saved changes of the session, and each write of a message or a part is one.
     bytes: Number((changes ?? 0n) + 1n) * CHANGE_BYTES,
     changedMs: Math.max(millisOf(updated) ?? 0, millisOf(updatedTwo) ?? 0),

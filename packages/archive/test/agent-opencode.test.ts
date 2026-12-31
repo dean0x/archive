@@ -328,6 +328,22 @@ describe('the list of the OpenCode sessions', () => {
     expect([listed().files[0]?.signal === before[0], listed('ses_2').files[0]?.signal]).toEqual([false, before[1]]);
   });
 
+  it.each<readonly [string, string]>([
+    ['a new message', `INSERT INTO message VALUES ('msg_new', '${SESSION}', ${START}, ${START}, '{}')`],
+    ['a new part', `INSERT INTO part VALUES ('prt_new', 'msg_new', '${SESSION}', ${START}, ${START}, '{}')`],
+  ])('changes the signal of a session with no number for %s, and of no other', (_name, sql) => {
+    addSession();
+    addSession('ses_2');
+    talk('Invented prompt.', 'Invented answer.');
+    talk('Other prompt.', 'Other answer.', { session: 'ses_2' });
+    change(db => db.exec('DELETE FROM event_sequence'));
+    const before = [listed().files[0]?.signal, listed('ses_2').files[0]?.signal];
+
+    change(db => db.exec(sql));
+
+    expect([listed().files[0]?.signal === before[0], listed('ses_2').files[0]?.signal]).toEqual([false, before[1]]);
+  });
+
   it('gives no more sessions than the limit, the newest ids first', () => {
     for (const id of ['ses_c', 'ses_a', 'ses_b']) addSession(id);
 
@@ -908,6 +924,8 @@ describe('the list of the sessions of both lines', () => {
       db.exec('BEGIN');
       for (const id of one) insert(db, 'session', { id, directory: '/invented/project', time_created: START, time_updated: START });
       for (const id of two) insert(db, 'session_v2', { id, directory: '/invented/project', time_created: START, time_updated: START });
+      // With a number, the list asks no count of the messages and the parts.
+      for (const id of one) bump(db, id);
       db.exec('COMMIT');
     });
     const queries: string[] = [];
@@ -944,8 +962,8 @@ describe('the list of the sessions of both lines', () => {
     const signals = (): string[] => listing().map(one => `${one.id} ${one.files[0]?.signal}`).toSorted();
 
     expect(signals()).toEqual([
-      `ses_1 [null,"${START}"]`,
-      `ses_both [null,"${START}","${START + 5}"]`,
+      `ses_1 [null,"${START}","0","0"]`,
+      `ses_both [null,"${START}","${START + 5}","0","0"]`,
       `ses_two ["0",null,"${START + 7}"]`,
     ]);
   });
@@ -1477,6 +1495,22 @@ describe('the scan of an OpenCode database', () => {
     await run();
 
     expect([side('ses_2').parent, everything().includes(VALUE), texts().at(-1)]).toEqual([idOf(), false, LISTED_FILE_DROP]);
+  });
+
+  it('stores the rest of an import that a scan met in the middle', async () => {
+    // An import writes the session, then each message and part, with no number.
+    const imported = (words: string): void => {
+      message('user', [text(words)]);
+      change(db => db.exec('DELETE FROM event_sequence'));
+    };
+    addSession();
+    imported('First row of the import.');
+    await run();
+    imported('Second row of the import.');
+
+    await run();
+
+    expect(texts()).toEqual(['First row of the import.', 'Second row of the import.']);
   });
 
   it('does not store a fork, whose source OpenCode does not name', async () => {
