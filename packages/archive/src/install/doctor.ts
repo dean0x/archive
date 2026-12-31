@@ -418,7 +418,8 @@ function nextWakeSessions(p: ProjectRef): readonly SessionId[] {
 
 /**
  * The sessions whose writes were busy several times and that still wait. A write is busy where another process holds
- * the store, and also where the write does not end in the hold time, which stays so at each try.
+ * the store, and also where the write does not end in the hold time, which stays so at each try. For a session of a
+ * database, the program that owns the database can also hold it.
  */
 function waitingNote(p: ProjectRef, logged: ErrorLogEntries): string | undefined {
   const lines = new Map<SessionId, number>();
@@ -429,11 +430,12 @@ function waitingNote(p: ProjectRef, logged: ErrorLogEntries): string | undefined
   if (often.size === 0) return undefined;
   const waiting = [...new Set([...queuedSessions(p), ...nextWakeSessions(p)])].filter(id => often.has(id)).toSorted();
   if (waiting.length === 0) return undefined;
-  const [sessions, their, them] = waiting.length === 1
-    ? ['session waits', 'its write needs', 'it'] : ['sessions wait', 'their writes need', 'them'];
+  const [sessions, agent, their, them] = waiting.length === 1
+    ? ['session waits', 'its', 'its write needs', 'it'] : ['sessions wait', 'their', 'their writes need', 'them'];
   const others = waiting.length - WAITING_SHOWN;
   const names = waiting.slice(0, WAITING_SHOWN).map(id => id.slice(0, 8)).join(', ');
-  return `${waiting.length} ${sessions}, because the store was busy or ${their} more than ${CAPTURE_HOLD_MS / 1000} seconds: ` +
+  return `${waiting.length} ${sessions}, because the store or the database of ${agent} agent was busy, or ${their} ` +
+    `more than ${CAPTURE_HOLD_MS / 1000} seconds: ` +
     `${names}${others > 0 ? `, and ${others} more` : ''}. The next capture tries ${them} again.`;
 }
 
