@@ -7,7 +7,7 @@ import type { ProjectRef } from '@internal/contract';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import { activeBin } from '../../../../tests/helpers/active-bin.js';
 import { activeTable } from '../../../../tests/helpers/agent-server.js';
-import { initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
+import { installedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
 import { meterUrl, readMeters, recordWorkersUrl, workersEndedWithin } from '../../../../tests/helpers/built-bin.js';
 import { packRollout, rolloutLine, thread, writeLargeRollout } from '../../../../tests/helpers/codex-rollout.js';
 import type { LargeRollout } from '../../../../tests/helpers/codex-rollout.js';
@@ -59,7 +59,7 @@ beforeAll(() => {
 afterAll(() => rmSync(copy, { recursive: true, force: true }));
 
 beforeEach(() => {
-  p = unwrap(checkActiveProject(initializedRoot(true)));
+  p = unwrap(checkActiveProject(installedRoot(true)));
   unwrap(coverAllAgents(p, { table: activeTable() }));
   codexHome = realpathSync(mkdtempSync(join(homedir(), 'codex-home-')));
 });
@@ -190,6 +190,8 @@ it.each(LARGE_SIZES.map(size => [size / MB, size] as const))(
     report('large session, first read', first, `size=${mb(made.bytes)}, events=${made.events}, stored=${stored().events}`);
     ended(first);
     expect.soft(stored()).toEqual({ sessions: 1, events: made.events });
+    // A meter that counts nothing would pass every upper limit of the bytes.
+    expect.soft(first.sourceBytes, 'the meter counts the file').toBeGreaterThanOrEqual(made.bytes);
     expect.soft(first.sourceBytes, 'no second start of the file').toBeLessThan(ONE_PASS_FACTOR * made.bytes);
     strictly(first.rssMb, RSS_LIMIT_MB, 'peak memory in MB of the first read');
 
@@ -233,6 +235,10 @@ it.each(PACKED_SIZES.map(size => [size > MAX_PLAIN_BYTES ? 'refuses' : 'reads', 
         `passes over the file=${(run.sourceBytes / packedBytes).toFixed(1)}`);
       ended(run);
       expect.soft(stored().events, 'stored events').toBe(size > MAX_PLAIN_BYTES ? 0 : made.events);
+      // A file that is refused is not read to its end.
+      if (size <= MAX_PLAIN_BYTES) {
+        expect.soft(run.sourceBytes, 'the meter counts the file').toBeGreaterThanOrEqual(packedBytes);
+      }
       strictly(run.sourceBytes / packedBytes, ONE_PASS_FACTOR, 'passes over the file');
       strictly(run.rssMb, RSS_LIMIT_MB, 'peak memory in MB');
     } finally {
