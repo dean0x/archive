@@ -16,7 +16,7 @@ Run this in your project:
 npm i -g @dean0x/archive && archive init
 ```
 
-Then work as before. You do not set up each agent, write a rule or start a server. Archive has no account and asks for no API key. You don't start from zero: at the next start of your agent in the project, Archive loads its earlier sessions that are still on your disk.
+Then work as before. You do not set up each agent, write a rule or start a server. Archive has no account and asks for no API key. You don't start from zero: in the background, Archive loads the earlier sessions of your agents that are still on your disk.
 
 Claude Code writes the lessons. Without a Claude Code that is signed in, for example if you use only Codex, you get history and search, but no new lessons yet.
 
@@ -61,7 +61,7 @@ Always run integration tests against the real database, never a mock.
 
 That's our test project: two Claude Code sessions, one search. Each hit has its date, its branch and a citation. Open the moment around it with `archive recall show 0b7c2f1e#3 --context 5`.
 
-You rarely type this yourself. `init` gives each agent two search tools over MCP, and tells it that the archive is there.
+You rarely type this yourself. `init` gives each agent two search tools over MCP, and tells it that the archive is there. With its default settings, a print run of Gemini CLI (`gemini -p`) offers the model no search tool.
 
 ## Say it twice, and your agent remembers
 

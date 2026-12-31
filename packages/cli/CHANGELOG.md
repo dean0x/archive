@@ -11,25 +11,32 @@ Archive now works with more coding agents than Claude Code: Codex, Pi, Kimi Code
 
 **What an update does in a project that already uses Archive**
 
-- Installing the package changes nothing. The change starts in the background at the next session of Claude Code in the project, or when you run `archive init`.
-- After an update without `init`, Archive stores only the sessions of these agents that start after that moment. It does not store their older ones.
-- `archive init` also covers all their older sessions of the project. A background worker reads them at the next session of Claude Code, or when one of these agents starts. For the lessons, Archive takes the ten newest of the older sessions of each agent. Search finds all of them.
-- With one of these agents on your computer, the same first step also puts the project on a list in `~/.archive-machine/` and adds Archive to the settings of each agent that has its folder. For Codex it runs `codex mcp add`. For the others it adds to `~/.pi/agent/mcp.json`, `~/.kimi-code/mcp.json`, `~/.qwen/settings.json` or `~/.gemini/settings.json`. Qwen Code and Gemini CLI also get a start hook. Before Archive changes a settings file that is there, it keeps a copy with the end `.archive-backup`. An agent that you install later is added later.
+- Installing the package changes nothing. The change starts in the background at the next hook of Claude Code in the project, or when you run `archive init`. The hook can be in a session that is open now, for example at the end of an answer.
+- To leave an agent out, change the file `agents.json` before you update. See the next part.
+- After an update without `init`, Archive stores only the sessions of these agents that start after that moment.
+- `archive init` also covers all their older sessions of the project. A background worker reads them at the next hook of Claude Code, or when one of these agents starts. For the lessons, Archive takes the ten newest of the older sessions of each agent. Search finds all of them.
+- With one of these agents on your computer, the change also puts the project on a list in `~/.archive-machine/` and adds Archive to the settings of each agent that has its folder. For Codex it runs `codex mcp add`, and it keeps no copy of `config.toml`. For the others it adds to a JSON settings file. If that file is there, Archive first keeps a copy with the end `.archive-backup`. Qwen Code and Gemini CLI also get a start hook. An agent that you install later is added later. [Other agents](https://github.com/dean0x/archive/blob/main/docs/privacy.md#other-agents) names each file.
+- The first background worker reads the start of each session file of the five agents that you do not leave out, also of other projects. It keeps a keyed digest of each.
 - With none of these agents on your computer, Archive writes nothing outside the project for them.
 
 **Leave an agent out**
 
-The file is `.git/archive-store/archive/agents.json` in a Git project, and `.archive/archive/agents.json` in a folder without Git. Add the name of the agent to the field `off` and keep the rest. The names are `codex`, `pi`, `kimi-code`, `qwen-code` and `gemini-cli`. If the file is not there, make it with file mode 600, for example:
+The field `off` in the file `agents.json` counts for one project, so do this in each project that uses Archive. Another project can still add the entry to the settings of an agent. The file is `.git/archive-store/archive/agents.json` in a Git project. It is `.archive/archive/agents.json` in a folder without Git, and in a Git project that still uses an older store there.
+
+- In a project that uses Archive, add the name of the agent to `off` and keep the rest. If the file is not there, make it with this content and file mode 600. Do this before you update.
+- In a new project, close the sessions of your agents and run `archive init`. Then add the name to `off` and start your agents again. Do not make a store folder by hand.
 
 ```json
 {"v":1,"agents":{},"off":["gemini-cli"]}
 ```
 
-Archive then stores no new session of this agent, adds nothing to its settings and gives it nothing, also no search. What Archive added to the settings before stays there until `uninstall`. Stored sessions and notes stay, and no text of this agent goes to the lessons.
+The names are `codex`, `pi`, `kimi-code`, `qwen-code` and `gemini-cli`. `archive doctor` then says that the agent is off. Archive stores no new session of this agent, adds nothing to its settings and gives it nothing, also no search. What Archive added to the settings before stays there until `uninstall`. Stored sessions and notes stay, and no text of this agent goes to the lessons. [Leave out an agent](https://github.com/dean0x/archive/blob/main/docs/privacy.md#leave-out-an-agent) has the details.
 
 **Go back to 0.2.5**
 
-First run `archive uninstall` of 0.3.0 in each project that uses Archive. Then run `npm i -g @dean0x/archive@0.2.5`, and `archive init` in each project. Your stored sessions stay, also those of the other agents. Version 0.2.5 does not read the field `off`. If you skip the first step, the entry in the other agents stays, and it does not start with 0.2.5.
+First run `archive uninstall` of 0.3.0 in each project that uses Archive. Then run `npm i -g @dean0x/archive@0.2.5`, and `archive init` in each project. Your stored sessions stay, also those of the other agents. If you skip the first step, the entry in the other agents stays, and it does not start with 0.2.5.
+
+Version 0.2.5 does not read the field `off`, and it does not know which agent a stored session is from. So its curator can send stored messages and answers of the other agents to Anthropic, also of an agent that was off. To prevent this, run `archive forget` for those sessions before the first step. [Go back to 0.2.5](https://github.com/dean0x/archive/blob/main/docs/commands.md#go-back-to-025) says how to find them.
 
 ### Added
 

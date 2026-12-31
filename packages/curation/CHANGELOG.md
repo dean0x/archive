@@ -16,11 +16,11 @@ This is the curation library of Archive 0.3.0. That version of the `archive` com
 
 **Leave an agent out**
 
-In the file `archive/agents.json` in the store, add the name of the agent to the field `off`, for example `{"v":1,"agents":{},"off":["gemini-cli"]}`. The curator then sends no text of the stored sessions of this agent. Notes that exist stay.
+In the file `archive/agents.json` in the store, add the name of the agent to the field `off`, for example `{"v":1,"agents":{},"off":["gemini-cli"]}`. The curator then sends no text of the stored sessions of this agent. Notes that exist stay. The file counts for one project only.
 
 **Go back to 0.2.0**
 
-Install `@dean0x/curation@0.2.0`. Its `status` and its note worker passed on a store that Archive 0.3.0 wrote. It does not read the field `off`.
+Install `@dean0x/curation@0.2.0`. Its `status` and its note worker passed on a store that Archive 0.3.0 wrote. It does not read the field `off`, and it does not know which agent a stored session is from. So it can send stored messages and answers of the other agents to the model, also of an agent that was off. To prevent this, first remove those sessions with `archive forget`, as [Go back to 0.2.5](https://github.com/dean0x/archive/blob/main/docs/commands.md#go-back-to-025) says.
 
 This version passed `status`, the note worker and notes checks with stand-alone projects of Archive 0.2.3 and 0.2.5.
 

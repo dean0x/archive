@@ -11,7 +11,7 @@ In a Git project, `init` turns the curator on. One call sends at most 40,000 cha
 - Your messages, the answers of the agent and the summaries of the main session. The curator sends no tool calls, no tool results and no events of subagents. Each excerpt also has its time and the name of the agent.
 - The type, title and one-line text of notes that exist.
 
-Claude Code makes each call, so Anthropic gets the excerpts, also those of the other agents. The curator sends excerpts to no other company. To stop this for one agent, see [Leave out an agent](#leave-out-an-agent).
+Claude Code makes each call, so Anthropic gets the excerpts, also those of the other agents. The curator sends excerpts to no other company. To stop this for one agent in a project, see [Leave out an agent](#leave-out-an-agent).
 
 The call runs with no tools, no hooks and no MCP servers, and Claude Code stores no session for it. [Lessons and curation](curation.md) gives the number of calls and their cost.
 
@@ -26,6 +26,8 @@ The call runs with no tools, no hooks and no MCP servers, and Claude Code stores
 - The archive does not keep thinking or reasoning, images, system prompts or tool definitions.
 - Of the other agents, it also replaces a long block of encoded data with a marker.
 - Of the other agents, it drops a tool result with no known call. It also drops the output that a tool brings back from an earlier command, if it can not tie the output to that command.
+- Of Codex, it does not store the output of a script that can bring back earlier output. Of Kimi Code, it does not store the output of a `!` command that moved to the background.
+- A Codex message can hold the text that you selected in an editor. If that text is of a secret file, or of a file that the message does not name, the archive drops it, with the list of open tabs. Your own words stay.
 - The text of each event has a limit. See [What the archive stores of each event](recall.md#what-the-archive-stores-of-each-event).
 - The archive keeps every session until you remove it. To expire sessions older than a number of days, set `retention_days` in `archive/config.json` inside the store. The capture worker checks once a day. A value of 0 or no value keeps every session.
 - Each agent keeps its own session files until the agent deletes them. Backups and file snapshots can also keep a copy.
@@ -64,23 +66,46 @@ For each of these agents that is on the machine, `init` and the background worke
 
 - A list of projects and of our entries in `~/.archive-machine/`.
 - An entry for our MCP server in the user settings of the agent. For Codex, the archive runs `codex mcp add`. For the others, it adds to `~/.pi/agent/mcp.json`, `~/.kimi-code/mcp.json`, `~/.qwen/settings.json` or `~/.gemini/settings.json`. Qwen Code and Gemini CLI also get a start hook.
-- Before it changes a settings file that is there, the archive keeps a copy of the whole file with the end `.archive-backup`. The copy holds all that the file holds.
+- Before the archive adds to one of these four JSON files, it keeps a copy of the whole file with the end `.archive-backup`. The copy holds all that the file holds. For Codex, the `codex` program changes `config.toml`, and the archive keeps no copy of that file.
+
+`CODEX_HOME`, `PI_CODING_AGENT_DIR`, `KIMI_CODE_HOME`, `QWEN_HOME` and `GEMINI_CLI_HOME` also move the settings file that gets the entry, and its copy. A JSON settings file with comments, or with other text that is not JSON, gets no entry and stays as it is. `archive doctor` prints the lines that you can add.
 
 An agent that you install later is added later. With none of these agents on the machine, the archive writes nothing outside the project for them.
 
 ## Leave out an agent
 
-The file `archive/agents.json` in the store can name agents to leave out. In a Git project the store is `.git/archive-store/`, and in a folder without Git it is `.archive/`. `init` or the background worker can make this file. If it is there, add the name to `off` and keep the rest. If not, make it with this content and file mode 600:
+The field `off` in the file `archive/agents.json` in the store names the agents to leave out. The file counts for one project only, so do this in each project that uses the archive. The entry in the settings of an agent is for the whole computer, and another project can still add it.
+
+The store is in one of these folders:
+
+- `.git/archive-store/` in a Git project.
+- `.archive/` in a folder without Git.
+- `.archive/` in a Git project that still uses an older store there. `archive doctor` says `This store is in the project folder`.
+
+In a project that has a store, add the name to `off` and keep the rest of the file. If the file is not there, make it with this content and file mode 600:
 
 ```json
 {"v":1,"agents":{},"off":["gemini-cli"]}
 ```
 
-The names are `codex`, `pi`, `kimi-code`, `qwen-code` and `gemini-cli`. For a program that sends with `archive add`, use the name that you gave there.
+After an update, the change starts at the next hook of Claude Code, also in a session that is open now. So make this change before you update.
+
+In a new project, the file counts only when the store is there:
+
+1. Close the sessions of your agents in the project.
+2. Run `archive init`. It reads no session itself.
+3. Add the name to `off`.
+4. Start your agents again.
+
+The entry that `init` added to the settings of the agent stays until `uninstall`, and it gives the agent nothing. Do not make a store folder by hand: `init` then stops, and an older store in `.archive/` can go out of use.
+
+The names are `codex`, `pi`, `kimi-code`, `qwen-code` and `gemini-cli`. For a program that sends with `archive add`, use the name that you gave there. `archive doctor` prints a line for each of the five agents that is off, such as `Gemini CLI is off in this project`.
 
 Off means off. The archive stores no new session of this agent, makes no entry in its settings and gives it nothing, also no search. An entry that is there stays until `uninstall`, and it gives the agent nothing. The curator sends no text of the stored sessions of this agent. While an agent is on the list, the curator can pass its sessions for good. Stored sessions and notes that exist stay.
 
-If the file is damaged, no session of another agent gives notes. If you delete the file, the next one has an empty `off` list, and only new sessions join until you run `archive init`.
+If you remove a name from `off`, the archive can also store the sessions from the time when the agent was off.
+
+If the file is damaged, or its mode is not 600, the archive stores no session of another agent and gives these agents nothing, also no search. Their stored sessions give no notes, and `archive add` stores nothing. `archive doctor` says that it can not read the file. If you delete the file, the next one has an empty `off` list, and only new sessions join until you run `archive init`.
 
 ## Capture
 
@@ -123,6 +148,7 @@ To return to stand-alone capture, run `archive init --stand-alone` in a terminal
 ## Uninstall
 
 - `archive uninstall` removes the archive hooks and keeps the store. It restores Claude Code memory settings only if an earlier install saved them.
+- After `uninstall` returns, the archive stores no more sessions of the other agents in the project. If a write does not end in 2 seconds, it gives `LOCK_BUSY`. Then run it again. `archive add` still stores what you send.
 - When no other project is on the list of this machine, `uninstall` also removes our entries from other agents, if they are still as we wrote them, and the `.archive-backup` copies. It names each entry that it leaves.
 - An empty `mcpServers` or `hooks.SessionStart` can stay in the settings of an agent. The folder `~/.archive-machine/` stays.
 - `archive uninstall --purge` also removes the active store and the sessions it contains. It prints the full path of the store first, and it does not ask. It reports a valid older store that stays in `.archive/`.
