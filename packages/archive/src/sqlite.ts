@@ -247,6 +247,11 @@ function wrapDatabase(db: DatabaseSync): Database {
 }
 
 const FOREIGN_WAIT_MS = 200;
+/**
+ * The file times of some systems go in steps of several milliseconds, so two writes in one step show the same time. A
+ * main file that is older than this shows a new time at its next write.
+ */
+const FOREIGN_SETTLE_MS = 50;
 // SQL that this code or the schema can not run, a malformed file, a value above the limits of SQLite, or a file that is
 // no database. A later try gives the same result.
 const FOREIGN_BAD_CODES: ReadonlySet<number> = new Set([1, 11, 18, 26]);
@@ -299,6 +304,7 @@ function foreignAddress(path: string, state: ForeignState): Result<{ readonly ur
   const immutable = !hasContent(state.wal);
   // SQLite deletes the log of a database whose main file is empty.
   if (!immutable && state.main.size === 0n) return err('LOCK_BUSY');
+  if (immutable && Math.abs(Date.now() - Number(state.main.mtimeMs)) < FOREIGN_SETTLE_MS) return err('LOCK_BUSY');
   const url = pathToFileURL(path);
   url.search = immutable ? 'immutable=1' : 'mode=ro&readonly_shm=1';
   return ok({ url, immutable });

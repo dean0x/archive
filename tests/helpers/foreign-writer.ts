@@ -1,3 +1,4 @@
+import { utimesSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -8,6 +9,9 @@ import { DatabaseSync } from 'node:sqlite';
 
 /** The text of a row, so that a reader can see a row that is partly old and partly new. Its length changes with `gen`. */
 export const itemBody = (id: number, gen: number): string => `${id}:${gen};`.repeat(20 + (gen % 7) * 10);
+
+/** Give a closed database an old time, so that a read does not take it for one that was written just now. */
+export const settle = (path: string): void => utimesSync(path, new Date(), new Date('2020-01-01T00:00:00Z'));
 
 /** The most writes of one `churn`. */
 const MAX_WRITES = 100_000;
@@ -31,7 +35,8 @@ async function churn(db: DatabaseSync, ended: () => boolean): Promise<void> {
     db.exec('COMMIT');
     // An empty log now and then, so that the reader also meets this state.
     if (writes % 50 === 0) db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-    await sleep(2);
+    // A rest now and then, so that a database with no log gets old enough for a read before the next write.
+    await sleep(writes % 10 === 0 ? 60 : 2);
   }
   process.stdout.write(`writes ${writes}\n`);
 }

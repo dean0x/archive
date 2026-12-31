@@ -190,7 +190,8 @@ export function inspectSource(path: string): Result<BigIntStats | undefined> {
 /** Open a source file for reading. A file that `inspectSource` refuses is not opened. A missing file gives `NOT_FOUND`. */
 export function withSourceHandle<T>(path: string, fn: (fd: number, stat: BigIntStats) => Result<T>): Result<T> {
   const before = inspectSource(path);
-  if (!before.ok) return before;
+  // A scan of many files skips a file that is refused. A file that goes away must not stop it.
+  if (!before.ok) return before.error.code === 'CONCURRENT_CHANGE' ? err('UNTRUSTED_FILE') : before;
   if (before.value === undefined) return err('NOT_FOUND');
   const uid = BigInt(process.getuid?.() ?? -1);
   try {

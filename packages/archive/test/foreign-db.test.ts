@@ -10,12 +10,13 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { err } from '@internal/contract';
+import { err, ok } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
-import { itemBody } from '../../../tests/helpers/foreign-writer.js';
+import { itemBody, settle } from '../../../tests/helpers/foreign-writer.js';
 import { guardedSql, readDatabasePage } from '../src/agents/database.js';
 import type { PageQuery, TableSet } from '../src/agents/database.js';
+import { withSourceHandle } from '../src/fsx.js';
 
 const writerPath = fileURLToPath(new URL('../../../tests/helpers/foreign-writer.ts', import.meta.url));
 const writerArgs = (path: string, step: string): string[] => ['--disable-warning=ExperimentalWarning', writerPath, path, step];
@@ -43,6 +44,7 @@ function database(journal: 'wal' | 'delete', sql = `${TABLE}${ROWS(3)}`, dir = f
   const db = new DatabaseSync(path);
   db.exec(`PRAGMA journal_mode = ${journal}; ${sql}`);
   db.close();
+  settle(path);
   return path;
 }
 
@@ -182,6 +184,23 @@ describe('a read drops its rows when the files change under it', () => {
     await held.stop();
   });
 
+  it('gives LOCK_BUSY when another file takes the place of a database with a log', () => {
+    const path = database('wal');
+    killed(path, 'crash');
+    expect(during(path, () => { copyFileSync(path, `${path}.new`); renameSync(`${path}.new`, path); })).toEqual(err('LOCK_BUSY'));
+  });
+
+  it('does not read a database with no log that was written just now', () => {
+    const path = database('delete');
+    utimesSync(path, new Date(), new Date());
+    const query = vi.fn(items);
+    vi.spyOn(Date, 'now').mockReturnValue(lstatSync(path).mtimeMs + 49);
+    expect(readDatabasePage(path, SETS, query)).toEqual(err('LOCK_BUSY'));
+    expect(query).not.toHaveBeenCalled();
+    vi.spyOn(Date, 'now').mockReturnValue(lstatSync(path).mtimeMs + 51);
+    expect(ids(path)).toEqual([1, 2, 3]);
+  });
+
   it.each(['wal', 'delete'] as const)('gives no wrong row while a second process writes in %s mode', async journal => {
     const count = 60;
     const path = database(journal, `${TABLE}${ROWS(count)}`);
@@ -190,7 +209,7 @@ describe('a read drops its rows when the files change under it', () => {
     const writes = new Set<number>();
     let pages = 0;
     let wrong = 0;
-    for (let attempt = 0; attempt < 20_000 && pages < 200; attempt += 1) {
+    for (let attempt = 0; attempt < 200_000 && pages < 200; attempt += 1) {
       const page = read(path);
       if (!page.ok) {
         codes.add(page.error.code);
@@ -247,6 +266,8 @@ describe('the files that a read accepts', () => {
     }) as typeof fs.lstatSync);
     syncBuiltinESMExports();
     expect(read(path)).toEqual(err('LOCK_BUSY'));
+    // A scan of session files skips such a file and goes on.
+    expect(withSourceHandle(`${path}${suffix}`, () => ok(undefined))).toEqual(err('UNTRUSTED_FILE'));
   });
 
   it.each(['-wal', '-shm', '-journal'])('refuses a link in the place of the %s file', suffix => {
@@ -266,18 +287,21 @@ describe('the files that a read accepts', () => {
   it('gives BAD_INPUT for a file that is no database', () => {
     const path = join(folder(), 'other.db');
     writeFileSync(path, 'no database here '.repeat(500));
+    settle(path);
     expect(read(path)).toEqual(err('BAD_INPUT'));
   });
 
   it('gives BAD_INPUT for a database that was cut', () => {
     const path = database('delete', `${TABLE}${ROWS(100)}`);
     truncateSync(path, 4096);
+    settle(path);
     expect(read(path)).toEqual(err('BAD_INPUT'));
   });
 
   it('finds no table in an empty file', () => {
     const path = join(folder(), 'other.db');
     writeFileSync(path, '');
+    settle(path);
     const page = unwrap(readDatabasePage(path, SETS, tables => (tables.has('item') ? items() : undefined)));
     expect([page.tables.size, page.rows.length, page.more]).toEqual([0, 0, false]);
   });
@@ -365,12 +389,22 @@ describe('one page', () => {
     expect(all(path, { sql: "SELECT load_extension('none')" })).toEqual(err('BAD_INPUT'));
   });
 
-  it('reads the same rows each time, and holds nothing open between two pages', () => {
+  it('holds nothing open between two pages, also after a fault', () => {
+    const path = database('delete');
+    const close = vi.spyOn(DatabaseSync.prototype, 'close');
+    expect(ids(path)).toEqual([1, 2, 3]);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(all(path, { sql: 'SELECT nothing FROM item' })).toEqual(err('BAD_INPUT'));
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives the new rows after a write', () => {
     const path = database('delete');
     expect(ids(path)).toEqual([1, 2, 3]);
     const db = new DatabaseSync(path);
-    db.exec(`PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM item WHERE id = 1; COMMIT`);
+    db.exec('DELETE FROM item WHERE id = 1');
     db.close();
+    settle(path);
     expect(ids(path)).toEqual([2, 3]);
   });
 });
