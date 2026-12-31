@@ -70,6 +70,9 @@ const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
   // A subagent of OpenCode, `task` in 1.x. Its answer comes in the result or, from the background, in a later message.
   // The others give the text of another session or of an MCP server, which no argument names.
   ['opencode', /^(?:task|subagent|opencode_session_(?:read|search)|opencode_artifact_read|opencode_read_mcp_resource)$/u],
+  // A subagent of Crush, a job that goes on, a terminal that stays open, and the tools that give the text of sessions or
+  // of the log, also those of our server.
+  ['crush', /^(?:agent(?:_dispatch|_send|_status|_stop)?|agentic_fetch|job_(?:output|kill|list)|terminal|recall|crush_info|mcp_{1,2}archive_{1,2}\w+)$/u],
 ]);
 // The files and folders in which an agent saves the output of a tool or of a command, also the session files that a
 // program tells its model to read, which hold each output. No argument binds such a file to the call that made the
@@ -145,6 +148,17 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     // The variable that names the database.
     /\$\{?opencode_db(?!\w)/u,
   ]],
+  ['crush', [
+    // The data folder of a project: the database, the copies of old messages, the log and the files of long outputs.
+    /(?:^|\/)\.crush(?:\/|$)/u,
+    // The database and the copies in a data folder with another name.
+    /(?:^|\/)crush\.db(?:-wal|-shm)?(?!\.?[\w-])/u,
+    /(?:^|\/)compaction\/[^/]+\/[^/]*\.txt(?!\.?[\w-])/u,
+    /(?:^|\/)crush\.log(?!\.?[\w-])/u,
+    // The global data folder, and the variables that name a data folder.
+    /(?:^|\/)share\/crush(?:\/|$)/u,
+    /\$\{?crush_(?:data_dir|global_data)(?!\w)/u,
+  ]],
   ['gemini-cli', [
     // `.gemini/tmp/<project>/tool-outputs/session-<id>/<tool>_<call id>.txt`
     /(?:^|\/)\.gemini\/tmp\/[^/]+\/tool-outputs(?:\/|$)/u,
@@ -168,6 +182,7 @@ const printCommand = (program: string, words: string): RegExp => new RegExp(
 const PRINTS_SESSIONS: ReadonlyMap<string, RegExp> = new Map([
   ['opencode', printCommand(String.raw`opencode(?:-ai)?(?:@[\w.-]+)?`, 'export|db|session')],
   ['goose', printCommand('goose', 'sessions?|schedule|chatrecall')],
+  ['crush', printCommand('crush', 'sessions?|stats|projects|logs')],
 ]);
 // The escapes of a JSON text that change where a word or a command ends.
 const ESCAPES: ReadonlyMap<string, string> = new Map([['n', '\n'], ['r', '\r'], ['t', ' '], ['"', '"'], ['\\', '\\']]);

@@ -154,6 +154,23 @@ const TABLES: ReadonlyMap<string, ToolTable> = new Map([
     [`${prefix}tree`, { class: 'other', paths: { field: 'path' } }],
     [`${prefix}read_image`, { class: 'read', paths: { field: 'source' } }],
   ]))],
+  // The built-in tools, the old names, the command that a person types after `!`, and the tools of our server, also in
+  // the form of older releases. `terminal` types text into a program, `read_mcp_resource` takes an address, and the
+  // fields of the `lsp_` tools are not all known, so these stay `unknown`.
+  ['crush', table('1', [
+    ...entries(['bash', 'shell_command'], { class: 'shell', commands: 'command' }),
+    ['view', { class: 'read', paths: { field: 'file_path' } }],
+    ...entries(['write', 'edit', 'multiedit', 'download'], { class: 'write', paths: { field: 'file_path' } }),
+    // A search can leave out its path, and its filter can name a file too. With neither, each text of the call is judged.
+    ['grep', { class: 'read', paths: { field: ['path', 'include'] } }],
+    ...entries(['glob', 'ls'], { class: 'other', paths: { field: 'path' } }),
+    ['fetch', { class: 'other', paths: { field: ['file_path'] } }],
+    ...entries([
+      'agent', 'agent_dispatch', 'agent_send', 'agent_status', 'agent_stop', 'agentic_fetch', 'crush_info', 'job_kill',
+      'job_list', 'job_output', 'list_mcp_resources', 'question', 'recall', 'sourcegraph', 'todos', 'web_fetch',
+      'web_search', 'mcp__archive__search', 'mcp__archive__show', 'mcp_archive_search', 'mcp_archive_show',
+    ], { class: 'other' }),
+  ])],
   ['cline', table('1', [
     ['read_files', { class: 'read', paths: { field: 'files', of: 'path' } }],
     ['run_commands', { class: 'shell', commands: 'commands' }],
