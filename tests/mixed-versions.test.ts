@@ -98,10 +98,7 @@ function makeInstall(released: Released): Install {
       cpSync(join(from, 'dist'), join(folder, 'dist'), { recursive: true });
       copyFileSync(join(from, 'package.json'), join(folder, 'package.json'));
     },
-    update: (...active) => {
-      clear();
-      activeBin(folder, ...active);
-    },
+    update: (...active) => { activeBin(folder, ...active); },
   };
 }
 

@@ -1,4 +1,4 @@
-import { cpSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AGENT_TABLE } from '../../packages/archive/src/agents/table.js';
@@ -12,6 +12,8 @@ const cli = fileURLToPath(new URL('../../packages/cli/', import.meta.url));
  * of a test has another set. Run `npm run build` first.
  */
 export function activeBin(folder: string, ...keys: readonly AgentRow['key'][]): string {
+  // The names of the chunks change with each build, so a folder that is used again would keep old ones.
+  rmSync(join(folder, 'dist'), { recursive: true, force: true });
   cpSync(join(cli, 'dist'), join(folder, 'dist'), { recursive: true });
   cpSync(join(cli, 'package.json'), join(folder, 'package.json'));
   const chunks = readdirSync(join(folder, 'dist')).filter(one => one.endsWith('.js')).map(one => join(folder, 'dist', one));
