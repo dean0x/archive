@@ -375,6 +375,25 @@ function notOurs(round: Round, key: string, owner: Result<SessionFolderOwner>, t
 const ownerOf = (round: Round, folder: string): Result<SessionFolderOwner> =>
   sessionFolderOwner(round.p, folder, round.folders, round.roots);
 
+// The first folder of a session file does not change. A session of a database can move to another folder. The two rules
+// for that follow: what a stored session does, and what one that is not stored counts as.
+
+/**
+ * True if the new rows of a stored session still belong here, though its folder is not one of the project: the folder was
+ * in this project when the session was stored. It holds for a folder that is gone, and for a session of a database also
+ * for a folder of another project. So a stored session of a database never becomes one of another project, and a fault of
+ * the store is no answer for it.
+ */
+function staysHere(
+  round: Round, session: ListedSession, owner: Result<SessionFolderOwner>, id: SessionId,
+): Result<boolean> {
+  const moves = databaseOf(session) !== undefined;
+  if (!owner.ok || owner.value === 'this-project' || (owner.value === 'other' && !moves)) return ok(false);
+  const header = findHeader(round.p, id);
+  if (header.ok) return ok(true);
+  return header.error.code === 'NOT_FOUND' || !moves ? ok(false) : header;
+}
+
 /**
  * True for a session that a scan saw first in another folder and whose folder is now in this project. It stays out, so it
  * is only counted. Git is asked only about a work folder of the project and the folders below one.
@@ -422,7 +441,13 @@ function checkSession(round: Round, found: Found): Result<void> {
   const { nativeId, folder, startedAt, parents } = head.value;
   const owner = ownerOf(round, folder);
   const id = sessionIdFor('reader', agent.reader.agent, nativeId);
-  if (!owner.ok || owner.value !== 'this-project') {
+  // A new cache knows nothing of a stored session of a database that moved, so the store is asked here too.
+  const stays = id.ok && databaseOf(session) !== undefined ? staysHere(round, session, owner, id.value) : ok(false);
+  if (!stays.ok) {
+    set(round, key, later(round, found, stays.error.code, tried));
+    return ok(undefined);
+  }
+  if (!stays.value && (!owner.ok || owner.value !== 'this-project')) {
     set(round, key, notOurs(round, key, owner, tried));
     return ok(undefined);
   }
@@ -727,9 +752,11 @@ async function readSession(
   }
   // The files were checked by their start. The folder is checked again directly before the read of their rows.
   const owner = ownerOf(round, source.value.session.folder);
-  // The folder of a stored session was in this project when it was there, so its new lines still belong here.
-  const known = owner.ok && owner.value === 'gone' && findHeader(p, entry.id).ok;
-  if (!known && (!owner.ok || owner.value !== 'this-project')) {
+  const stays = staysHere(round, found.session, owner, entry.id);
+  if (!stays.ok) {
+    return ok({ entry: failed(round, found, entry, stays.error.code, tried, true), added: 0, bytes: 0 });
+  }
+  if (!stays.value && (!owner.ok || owner.value !== 'this-project')) {
     return ok({ entry: notOurs(round, found.key, owner, tried), added: 0, bytes: 0 });
   }
   const read = counted(withoutOtherProjects(round, found.agent, source.value));

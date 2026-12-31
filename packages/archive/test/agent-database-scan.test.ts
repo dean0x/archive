@@ -1,9 +1,11 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, ErrorCode, ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DATABASE_FORMS, inventedDatabase } from '../../../tests/helpers/agent-databases.js';
+import type { InventedDatabase } from '../../../tests/helpers/agent-databases.js';
 import { linearRunner, replied, said } from '../../../tests/helpers/agent-session.js';
 import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
@@ -12,7 +14,8 @@ import { runGit } from '../../../tests/helpers/git.js';
 import { eventsFileText } from '../../../tests/helpers/session-capture.js';
 import { readCache } from '../src/agents/cache.js';
 import type { CacheEntry } from '../src/agents/cache.js';
-import { coverNewAgents } from '../src/agents/decision.js';
+import { agentSessionCounts } from '../src/agents/counts.js';
+import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import type { FormRow, FormSource } from '../src/agents/form.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { ingestSession } from '../src/agents/ingest.js';
@@ -20,11 +23,14 @@ import type { AgentReader } from '../src/agents/readers.js';
 import { scanAgents } from '../src/agents/scan.js';
 import type { ScanOptions, ScanReport } from '../src/agents/scan.js';
 import { clearWake, wakeRaised } from '../src/agents/wake.js';
+import type { RootCache } from '../src/capture/source-root.js';
+import { forgetSessions } from '../src/forget.js';
+import { storePath } from '../src/guards.js';
 import { createAgentWork } from '../src/mcp/work.js';
 import { checkActiveProject } from '../src/project.js';
 import { readSideFile } from '../src/store/agent-file.js';
 import { findHeader } from '../src/store/headers.js';
-import { pathsForHeader } from '../src/store/paths.js';
+import { AGENTS_CACHE_PATH, pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
 
 /** The paths of the files that Git was asked about. */
@@ -227,6 +233,150 @@ describe('a session of a database that could not be read', () => {
     await run({ knownOnly: true });
 
     expect([calls.source, stored('one')]).toEqual([['one', 'one'], true]);
+  });
+});
+
+describe.each(DATABASE_FORMS)('a session of a %s database that moves to another folder', form => {
+  let db: InventedDatabase;
+  let elsewhere: string;
+
+  beforeEach(() => {
+    db = inventedDatabase(form, folder);
+    elsewhere = realpathSync(mkdtempSync(join(homedir(), 'elsewhere-')));
+    unwrap(coverAllAgents(p, { table: fixedTable(db.agent), clock: () => Date.parse(SINCE) }));
+  });
+  afterEach(() => {
+    rmSync(elsewhere, { recursive: true, force: true });
+  });
+
+  const scan = async (over: Partial<ScanOptions> = {}): Promise<ScanReport> => unwrap(await scanAgents(p, {
+    env: { HOME: homedir(), ...db.env }, runner: () => linearRunner, table: fixedTable(db.agent),
+    now: () => (clock += 1_000), ...over,
+  }));
+  const sessionOf = (native: string): SessionId => unwrap(sessionIdFor('reader', db.agent, native));
+  const isStored = (native: string): boolean => findHeader(p, sessionOf(native)).ok;
+  const texts = (native: string): string[] => eventsFileText(p, sessionOf(native)).split('\n').slice(0, -1)
+    .map(line => (JSON.parse(line) as ArchiveEvent).text);
+  const kinds = (): string[] => entries().map(entry => (entry.kind === 'ours' ? entry.state : entry.kind)).toSorted();
+  const elsewhereCount = (report: ScanReport): number | undefined => report.agents[db.agent]?.startedElsewhere;
+  const dropCache = (): void => rmSync(storePath(p, AGENTS_CACHE_PATH));
+  /** A session that began in the project, with one prompt, after one scan. */
+  async function begun(): Promise<string> {
+    const native = db.add('ses_1', { folder: p.root, at: AFTER });
+    db.prompt('ses_1', 'First here.');
+    await scan();
+    return native;
+  }
+
+  it('stores its new rows in its first project', async () => {
+    const native = await begun();
+    db.move('ses_1', elsewhere);
+    db.prompt('ses_1', 'Said elsewhere.');
+
+    const report = await scan();
+
+    expect([texts(native), kinds(), elsewhereCount(report)])
+      .toEqual([['First here.', 'Said elsewhere.'], ['done'], undefined]);
+  });
+
+  it('goes on after a visit to another folder, with each row one time', async () => {
+    const native = await begun();
+    db.move('ses_1', elsewhere);
+    await scan();
+    db.move('ses_1', p.root);
+    db.prompt('ses_1', 'Again here.');
+
+    await scan();
+
+    expect(texts(native)).toEqual(['First here.', 'Again here.']);
+  });
+
+  it('goes on in its first project after a new cache while it is away', async () => {
+    const native = await begun();
+    db.move('ses_1', elsewhere);
+    db.prompt('ses_1', 'Said elsewhere.');
+    dropCache();
+
+    await scan();
+
+    expect([texts(native), kinds()]).toEqual([['First here.', 'Said elsewhere.'], ['done']]);
+  });
+
+  it('stays forgotten after a move and a new cache, and is not counted', async () => {
+    const native = await begun();
+    unwrap(forgetSessions(p, [sessionOf(native)]));
+    db.move('ses_1', elsewhere);
+    db.prompt('ses_1', 'Said elsewhere.');
+    dropCache();
+    await scan();
+    db.move('ses_1', p.root);
+
+    const report = await scan();
+
+    expect([isStored(native), elsewhereCount(report)]).toEqual([false, undefined]);
+  });
+
+  it.each(['an old cache', 'a new cache'])(
+    'does not mark a stored session as one of another project while its stored file can not be read, with %s',
+    async cache => {
+      const native = await begun();
+      const header = unwrap(pathsForHeader(unwrap(findHeader(p, sessionOf(native))))).header;
+      const path = storePath(p, header);
+      const good = readFileSync(path);
+      writeFileSync(path, 'no header of a session');
+      db.move('ses_1', elsewhere);
+      db.prompt('ses_1', 'Said elsewhere.');
+      if (cache === 'a new cache') dropCache();
+      await scan();
+      const damaged = kinds();
+      writeFileSync(path, good);
+      writeFileSync(`${db.file}-wal`, '');
+
+      await scan();
+
+      expect([damaged.includes('other'), texts(native)]).toEqual([false, ['First here.', 'Said elsewhere.']]);
+    });
+
+  it('follows its present folder while it is not stored', async () => {
+    const older = db.add('ses_1', { folder: p.root, at: AFTER });
+    db.prompt('ses_1', 'Older.');
+    db.add('ses_2', { folder: p.root, at: '2026-12-29T10:00:00.000Z' });
+    db.prompt('ses_2', 'Newer.');
+    await scan({ limits: { files: 1 } });
+    db.move('ses_1', elsewhere);
+
+    await scan();
+
+    expect([isStored(older), kinds()]).toEqual([false, ['done', 'other']]);
+  });
+
+  it('is not stored when it began in another folder, and is counted', async () => {
+    const native = db.add('ses_1', { folder: elsewhere, at: AFTER });
+    db.prompt('ses_1', 'Hello.');
+    const first = await scan();
+    db.move('ses_1', p.root);
+    db.prompt('ses_1', 'Work in this project.');
+
+    const second = await scan();
+
+    expect([isStored(native), kinds(), elsewhereCount(first), elsewhereCount(second)])
+      .toEqual([false, ['other'], undefined, 1]);
+    expect(unwrap(agentSessionCounts(p))[db.agent]?.startedElsewhere).toBe(1);
+  });
+
+  it('counts a session that is now below the project, and asks about no folder of another project', async () => {
+    db.add('ses_1', { folder: elsewhere, at: AFTER });
+    db.prompt('ses_1', 'Stays away.');
+    db.add('ses_2', { folder: elsewhere, at: AFTER });
+    db.prompt('ses_2', 'Comes here.');
+    await scan();
+    mkdirSync(join(p.root, 'below'));
+    db.move('ses_2', join(p.root, 'below'));
+    const roots: RootCache = new Map();
+
+    const report = await scan({ roots });
+
+    expect([elsewhereCount(report), roots.has(elsewhere), roots.size > 0]).toEqual([1, false, true]);
   });
 });
 
