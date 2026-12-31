@@ -39,6 +39,11 @@ export interface ListedFile {
   readonly mtimeMs: number;
   /** The place that the file was listed from, as it was given: the part before its first `*`. */
   readonly place: string;
+  /**
+   * Set for a session in a database: a text that changes when the session changes. `path` is then the database, which
+   * other sessions share, and `size` and `mtimeMs` are measures of the session alone.
+   */
+  readonly signal?: string;
 }
 
 export interface ListedSession {
@@ -81,6 +86,11 @@ export interface AgentReader {
   tooLarge(session: ListedSession, key: Buffer): string | undefined;
   /** For a reader that reads the start of a session from files beside it too: those files, none of which is in `files`. */
   readonly besideFiles?: (session: ListedSession) => readonly string[];
+  /**
+   * For a reader of a database: the files that a write to it changes. A look for new work compares their size and times
+   * and opens no database.
+   */
+  readonly watched?: (places: readonly string[]) => readonly string[];
 }
 
 export interface FileList {

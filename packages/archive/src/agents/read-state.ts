@@ -31,6 +31,7 @@ export interface SeqSet {
   readonly size: number;
   /** `seq` is from 1 to the last seq of the set. */
   add(seq: number): void;
+  has(seq: number): boolean;
 }
 
 /** The place in a list of rows that means none. */
@@ -198,6 +199,7 @@ export function createSeqSet(last: number): SeqSet {
       held[seq] = 1;
       size += 1;
     },
+    has: seq => held[seq] === 1,
   };
 }
 

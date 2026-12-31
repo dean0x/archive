@@ -74,6 +74,11 @@ export interface FormChunk {
    * chunks only in a read from the start.
    */
   readonly batchGoesOn?: boolean;
+  /**
+   * Set on the last chunk of a read from the start that gave every row that the source holds now. A stored event that
+   * no row of such a read gave is then marked `undone`. Its text stays. A source that can not say this leaves it out.
+   */
+  readonly whole?: boolean;
 }
 
 export interface FormRead {

@@ -146,10 +146,19 @@ interface Round {
   readonly changed: Map<string, CacheEntry>;
   /** The origins that this round looked at, so that a long line is read once. */
   readonly origins: Map<string, Origin>;
+  /** For each database that this round tested: the answer. Its sessions share one file, so it is tested one time. */
+  readonly access: Map<string, Access>;
+  /** The databases that were busy in this round. No further session of them is tried in it. */
+  readonly busy: Set<string>;
+}
+
+/** A look at an origin that failed for a short time, so that there is no answer in this pass. */
+interface Retry {
+  readonly retry: ErrorCode;
 }
 
 /** A session that another one comes from. A stored one has joined already. */
-type Origin = 'stored' | 'unknown' | SessionHead;
+type Origin = 'stored' | 'unknown' | Retry | SessionHead;
 
 const nothing = (outcome: ScanReport['outcome']): Result<ScanReport> =>
   ok({ outcome, agents: {}, added: 0, more: false, stamp: null, progress: false, limits: [] });
@@ -204,25 +213,46 @@ function workFolders(
 type Access = 'yes' | 'tracked' | 'unknown';
 
 /**
- * Whether the files of the session may be read. A file inside the project folder, or inside a work folder, is read
- * only if Git says that it is not tracked, so that no file of the project stands for a session. Git is asked in the
- * folder of the file, so the nearest repository answers.
+ * Whether one file of a session may be read. A file inside the project folder, or inside a work folder, is read only if
+ * Git says that it is not tracked, so that no file of the project stands for a session. Git is asked in the folder of
+ * the file, so the nearest repository answers.
  */
+function accessOf(round: Round, path: string): Access {
+  let real: string;
+  try {
+    real = realpathSync(path);
+  } catch {
+    return 'unknown';
+  }
+  if (![round.p.root, ...round.folders].some(folder => real.startsWith(`${folder}${sep}`))) return 'yes';
+  const tracked = gitTracked(dirname(real), basename(real));
+  if (!tracked.ok) return 'unknown';
+  return tracked.value ? 'tracked' : 'yes';
+}
+
+/** Whether the files of the session may be read. */
 function mayRead(round: Round, session: ListedSession): Access {
-  const holders = [round.p.root, ...round.folders];
-  for (const { path } of session.files) {
-    let real: string;
-    try {
-      real = realpathSync(path);
-    } catch {
-      return 'unknown';
-    }
-    if (!holders.some(folder => real.startsWith(`${folder}${sep}`))) continue;
-    const tracked = gitTracked(dirname(real), basename(real));
-    if (!tracked.ok) return 'unknown';
-    if (tracked.value) return 'tracked';
+  for (const { path, signal } of session.files) {
+    const access = (signal === undefined ? undefined : round.access.get(path)) ?? accessOf(round, path);
+    if (signal !== undefined) round.access.set(path, access);
+    if (access !== 'yes') return access;
   }
   return 'yes';
+}
+
+/** The database of a session that is in one. */
+const databaseOf = (session: ListedSession): string | undefined =>
+  session.files.find(file => file.signal !== undefined)?.path;
+
+function isBusy(round: Round, session: ListedSession): boolean {
+  const database = databaseOf(session);
+  return database !== undefined && round.busy.has(database);
+}
+
+/** Keep a database that was busy. `code` is the fault that its reader gave for this session, not one of the store. */
+function noteBusy(round: Round, session: ListedSession, code: ErrorCode | undefined): void {
+  const database = databaseOf(session);
+  if (code === 'LOCK_BUSY' && database !== undefined) round.busy.add(database);
 }
 
 const digestOf = (round: Round, agent: Agent, nativeId: string): string =>
@@ -247,15 +277,21 @@ function originOf(round: Round, agent: Agent, nativeId: string): Result<Origin> 
   }
   const listed = round.listed.get(key);
   if (listed === undefined || mayRead(round, listed.session) !== 'yes') return keep('unknown');
+  if (isBusy(round, listed.session)) return keep({ retry: 'LOCK_BUSY' });
   const head = agent.reader.head(listed.session, round.hmac);
+  if (!head.ok && PASSING.has(head.error.code)) {
+    noteBusy(round, listed.session, head.error.code);
+    return keep({ retry: head.error.code });
+  }
   return keep(head.ok && head.value.nativeId === nativeId ? head.value : 'unknown');
 }
 
 /**
  * A session joins only if its whole line of origins joins. The line is followed level by level, at most
- * `MAX_FORGET_DEPTH` levels. A longer line waits, and so does a circle, as it has no end.
+ * `MAX_FORGET_DEPTH` levels. A longer line waits, and so does a circle, as it has no end. A look that failed for a
+ * short time gives no verdict.
  */
-function verdict(round: Round, agent: Agent, head: SessionHead): Result<'todo' | 'waiting'> {
+function verdict(round: Round, agent: Agent, head: SessionHead): Result<'todo' | 'waiting' | Retry> {
   const joins = (start: string, parent: 'none' | 'unknown'): boolean =>
     decide(round.decision, { agent: agent.reader.agent, start, estimated: false, parent }) === 'join';
   // A session that joins with an unknown origin needs no look at its origins.
@@ -270,7 +306,9 @@ function verdict(round: Round, agent: Agent, head: SessionHead): Result<'todo' |
       const origin = originOf(round, agent, nativeId);
       if (!origin.ok) return origin;
       if (origin.value === 'stored') continue;
-      if (origin.value === 'unknown' || !mayJoin(origin.value)) return ok('waiting');
+      if (origin.value === 'unknown') return ok('waiting');
+      if ('retry' in origin.value) return ok(origin.value);
+      if (!mayJoin(origin.value)) return ok('waiting');
       for (const from of origin.value.parents) next.add(from);
     }
     level = [...next];
@@ -291,10 +329,12 @@ function unread(round: Round, found: Found, code: ErrorCode, known?: Ours): Cach
 
 /**
  * The digest of what a try of a session depends on: its own files, and the files beside it that its start is read from.
- * It holds their size and times, so a new mode of a file counts as a change too. No content is read.
+ * It holds their size and times, so a new mode of a file counts as a change too. No content is read. Each session of a
+ * database writes the same file, so only the change signal in `sig` counts for such a session.
  */
 function trySig(round: Round, { agent, session, sig }: Found): string {
-  const paths = [...session.files.map(file => file.path), ...(agent.reader.besideFiles?.(session) ?? [])];
+  const own = session.files.flatMap(file => (file.signal === undefined ? [file.path] : []));
+  const paths = [...own, ...(agent.reader.besideFiles?.(session) ?? [])];
   return cacheDigest(round.hmac, ['try', sig, ...paths.map(path => {
     const stat = statPath(path);
     return stat.ok && stat.value !== undefined ? `${stat.value.size}:${stat.value.mtimeNs}:${stat.value.ctimeNs}` : '';
@@ -339,6 +379,7 @@ function checkSession(round: Round, found: Found): Result<void> {
   const head = agent.reader.head(session, round.hmac);
   if (!head.ok) {
     const { code } = head.error;
+    noteBusy(round, session, code);
     set(round, key, PASSING.has(code) ? later(round, found, code, tried) : unread(round, found, code));
     return ok(undefined);
   }
@@ -363,6 +404,10 @@ function checkSession(round: Round, found: Found): Result<void> {
       set(round, key, { kind: 'open', tries: 1, pass: round.pass });
     }
     return state;
+  }
+  if (typeof state.value !== 'string') {
+    set(round, key, later(round, found, state.value.retry, tried, id.value));
+    return ok(undefined);
   }
   set(round, key, {
     kind: 'ours', id: id.value, start: normalizeTime(startedAt) ?? '',
@@ -628,6 +673,7 @@ async function readSession(
   const source = found.agent.reader.source(found.session, round.hmac);
   if (!source.ok) {
     const { code } = source.error;
+    noteBusy(round, found.session, code);
     // With a file beside the session, the next tries are checks of its start, which have an end.
     const after = found.agent.reader.besideFiles !== undefined && PASSING.has(code)
       ? later(round, found, code, tried, entry.id) : failed(round, found, entry, code);
@@ -653,7 +699,10 @@ async function readSession(
     ...writeOptions(round), ...hooks, runner, notes, consent, ...(maxKeys === undefined ? {} : { maxKeys }),
   };
   const result = share ? await ingestToShare(p, read.source, given) : await ingestSession(p, read.source, given);
-  const bytes = read.bytes();
+  noteBusy(round, found.session, read.failure());
+  // A database reader gives no offsets, so the measure of its session stands for the bytes that were read.
+  const bytes = read.bytes() +
+    found.session.files.reduce((sum, file) => sum + (file.signal === undefined ? 0 : file.size), 0);
   if (!result.ok || !('member' in result.value)) {
     const done = result.ok ? ok(result.value as IngestResult) : result;
     return readOf(round, found, entry, done, { bytes, uncovered, failure: read.failure() });
@@ -738,7 +787,8 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): boole
     for (const session of listing.value.sessions) {
       const key = digestOf(round, agent, session.id);
       const files = session.files.toSorted((a, b) => (a.name < b.name ? -1 : 1));
-      const parts = files.flatMap(file => [file.name, String(file.size), String(file.mtimeMs)]);
+      const parts = files.flatMap(file =>
+        [file.name, String(file.size), String(file.mtimeMs), ...(file.signal === undefined ? [] : [file.signal])]);
       const sig = cacheDigest(round.hmac, ['files', agent.reader.version, ...parts]);
       round.listed.set(key, { agent, session, key, sig });
     }
@@ -774,6 +824,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     decision: decision.decision, folders: work.value.folders, roots: options.roots ?? new Map(),
     pass: cache.value.stamp ?? '', day: new Date(now()).toISOString().slice(0, 10),
     listed: new Map(), entries: new Map(cache.value.sessions), changed: new Map(), origins: new Map(),
+    access: new Map(), busy: new Set(),
   };
   const reached = new Set<ScanLimit>();
   if (list(round, agents, limits.list)) reached.add('listing');
@@ -792,7 +843,8 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   const tooFaulty = (): boolean => faulty >= MAX_FAULTY_SESSIONS;
   for (const found of round.listed.values()) {
     if (tooFaulty()) break;
-    if (knownOnly || !needsCheck(round, found)) continue;
+    // A session of a busy database stays for the next round, with no try counted.
+    if (knownOnly || isBusy(round, found.session) || !needsCheck(round, found)) continue;
     if (checks >= limits.checks || stopped()) {
       reached.add('checks');
       break;
@@ -853,6 +905,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   };
   /** The session changed between its read and the group write: it is read again, alone. */
   const readAgain = async ({ found, entry, notes: noted, held }: Waiting): Promise<Result<void>> => {
+    if (isBusy(round, found.session)) return ok(undefined);
     const runner = options.runner();
     // The session still waits, so the round says that more is left.
     if (runner === undefined) {
@@ -928,7 +981,8 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
       blocked.add(found.key);
       continue;
     }
-    const size = found.session.files.reduce((sum, file) => sum + file.size, 0);
+    if (isBusy(round, found.session)) continue;
+    const size =found.session.files.reduce((sum, file) => sum + file.size, 0);
     if (files > 0 && (files >= limits.files || bytes + size > limits.bytes || stopped())) {
       reached.add('round');
       break;

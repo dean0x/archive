@@ -7,6 +7,7 @@ import { sessionPlaces } from '../agents/table.js';
 import type { AgentRow, AgentTable } from '../agents/table.js';
 import { wakeReader } from '../capture/spawn.js';
 import type { SpawnFunction, StartReason } from '../capture/spawn.js';
+import { statPath } from '../fsx.js';
 import { scanAllHeaders } from '../store/headers.js';
 import type { Timer } from './rpc.js';
 
@@ -79,6 +80,13 @@ export function createAgentWork(context: WorkContext, options: WorkOptions): Age
     const reader = (options.readers ?? AGENT_READERS).find(one => one.agent === row.key);
     const places = sessionPlaces(row, options.env);
     if (reader === undefined || !places.ok || places.value === null) return '';
+    // A database is not opened here. A write that is only in its log changes the log, not the main file.
+    if (reader.watched !== undefined) {
+      return reader.watched(places.value).map(path => {
+        const stat = statPath(path);
+        return stat.ok && stat.value !== undefined ? `${path}\0${stat.value.size}\0${stat.value.mtimeNs}` : '';
+      }).join('\0');
+    }
     const listed = reader.list(places.value, LIST_LIMITS);
     if (!listed.ok) return '';
     return listed.value.sessions.flatMap(session => session.files)

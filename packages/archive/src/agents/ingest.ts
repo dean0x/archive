@@ -236,6 +236,8 @@ interface Run {
   readonly again: Counts;
   /** The seqs of the stored events that the rows of this read gave. */
   readonly matched: SeqSet;
+  /** True from the last chunk of a read that gave every row of the source. */
+  whole: boolean;
   pending: Pending;
   meta: SessionMeta | undefined;
   title: string | undefined;
@@ -754,7 +756,14 @@ function sideBatch(context: Context, run: Run, read: 'resume' | 'part' | 'last')
     prompts: pending.prompts.map(([first, pieces, mark]) => [listed(first), pieces, mark] as const),
     unknown: [...run.counts.unknown.values()], dropped: run.counts.dropped,
   };
-  return read === 'last' ? { ...facts, read, ...run.rows.marks(ref) } : { ...facts, read };
+  if (read !== 'last') return { ...facts, read };
+  const marks = run.rows.marks(ref);
+  return { ...facts, read, ...marks, undone: run.whole ? [...marks.undone, ...notGiven(run).map(ref)] : marks.undone };
+}
+
+/** The stored events that no row of this read gave. */
+function notGiven({ matched, stored }: Run): readonly number[] {
+  return Array.from({ length: stored.known.lastSeq }, (_, at) => at + 1).filter(seq => !matched.has(seq));
 }
 
 /** The offsets after the rows that are taken. One of the files holds the open calls of the session. */
@@ -924,6 +933,7 @@ async function takeChunk(context: Context, run: Run, chunk: FormChunk): Promise<
     if (run.pending.events.length > before) run.pending.bytes += size;
   }
   if (chunk.batchGoesOn === true && !chunk.done) return ok(undefined);
+  run.whole = chunk.done && chunk.whole === true;
   return flush(context, run, !run.full ? 'resume' : chunk.done ? lastRead(run) : 'part', chunk.done);
 }
 
@@ -1000,7 +1010,7 @@ function newRun(context: Context, stored: Stored, full: boolean): Run {
     lastTime: (full && !adds ? undefined : stored.header?.last_event_at) ?? context.startedAt,
     sourceBase: sourceDigest(stored.offsets),
     entries: { unknown: offsets?.unknown_entries ?? 0, oversize: offsets?.oversize_entries ?? 0 },
-    counts, again: adds ? emptyCounts() : counts, matched: createSeqSet(lastSeq),
+    counts, again: adds ? emptyCounts() : counts, matched: createSeqSet(lastSeq), whole: false,
     pending: emptyPending(context.options.runner), meta: undefined, title: undefined,
     nativeId: stored.side.state === 'known' ? stored.side.native_id : undefined, tested: undefined, heads: [],
     redacted: new Map(),
