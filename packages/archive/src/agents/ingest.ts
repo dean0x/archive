@@ -957,7 +957,7 @@ function loadStored(context: Context): Result<Stored | 'over'> {
   // The offsets are read before the keys: an event of a later writer is then above them.
   const offsets = readSource(p, paths.value);
   if (!offsets.ok) return offsets;
-  const known = storedSourceKeys(p, paths.value, maxKeys);
+  const known = storedSourceKeys(p, paths.value, maxKeys, header.value.event_count);
   if (!known.ok) return known;
   if (known.value === 'over') return ok('over');
   const side = readSideFile(p, paths.value);

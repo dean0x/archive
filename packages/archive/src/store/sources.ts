@@ -64,24 +64,54 @@ export interface StoredKeys {
 // Text in an event can not hold these bytes, because its quotes are escaped.
 const UID_FIELD = Buffer.from('"source_uid":"');
 const QUOTE = 0x22;
+const CLOSE_BRACE = 0x7d;
+/** The longest key that `isSourceUid` accepts. */
+const MAX_UID_BYTES = 53;
+
+/**
+ * Where the key starts in a line that ends with `"source_uid":"<key>"}`, else -1. The writer makes each line so:
+ * `parseEvent` gives the fields in the order of its shape, and this field is the last one. The key then ends two bytes
+ * before the end of the line. Only the end of the line is read.
+ */
+function lastFieldKey(line: Buffer): number {
+  const end = line.length - 2;
+  if (line[end] !== QUOTE || line[end + 1] !== CLOSE_BRACE) return -1;
+  const lowest = Math.max(0, end - MAX_UID_BYTES);
+  let from = end;
+  while (from > lowest && line[from - 1] !== QUOTE) from -= 1;
+  const field = from - UID_FIELD.length;
+  if (field < 0) return -1;
+  for (let at = 0; at < UID_FIELD.length; at += 1) {
+    if (line[field + at] !== UID_FIELD[at]) return -1;
+  }
+  return from;
+}
 
 /**
  * One pass over the events file of a session of another agent. It takes the key of each line and parses no text. An
  * absent file has no key. A session with more lines than `max` gives `over`: a part of the keys would let a row be
- * stored two times. `max` is at most 1,000,000.
+ * stored two times. `max` is at most 1,000,000. `expected` is the count of events that the header gives. It sets only
+ * the size of the table at the start.
  */
-export function storedSourceKeys(p: ProjectRef, paths: SessionPaths, max: number = MAX_KNOWN_UIDS): Result<StoredKeys | 'over'> {
+export function storedSourceKeys(
+  p: ProjectRef, paths: SessionPaths, max: number = MAX_KNOWN_UIDS, expected = 0,
+): Result<StoredKeys | 'over'> {
   const limit = Math.min(max, MAX_KNOWN_UIDS);
-  const keys = createKeyTable();
+  const keys = createKeyTable(Math.min(expected, limit));
   let lastSeq = 0;
   let over = false;
   const scanned = scanLines(p, paths.events, line => {
     lastSeq += 1;
     over = lastSeq > limit;
     if (over) return ok(false);
-    const found = line.indexOf(UID_FIELD);
-    const from = found + UID_FIELD.length;
-    const end = found < 0 ? -1 : line.indexOf(QUOTE, from);
+    let from = lastFieldKey(line);
+    let end = line.length - 2;
+    if (from < 0) {
+      const found = line.indexOf(UID_FIELD);
+      from = found + UID_FIELD.length;
+      end = found < 0 ? -1 : line.indexOf(QUOTE, from);
+    }
+    if (end >= 0 && keys.setBytes(line, from, end, lastSeq)) return ok(true);
     const uid = end < 0 ? '' : line.toString('latin1', from, end);
     if (!isSourceUid(uid)) return err('IO_ERROR');
     keys.set(uid, lastSeq);
