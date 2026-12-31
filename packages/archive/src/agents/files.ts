@@ -73,7 +73,8 @@ export function openFiles<F extends NamedFile>(
 
 /**
  * The rows of the files, chunk by chunk. `begin` runs for each file that a chunk reads, with `first` true before the
- * first line of that file, and gives the visitor of its lines.
+ * first line of that file, and gives the visitor of its lines. A visitor that gives false ends the read for good: that
+ * line and the ones after it wait for the next read.
  *
  * A batch of source is the lines up to `maxBytes`. A read from the start gives a batch in chunks of about `sliceBytes`,
  * and each batch ends after the same line as with one chunk. A normal read gives a batch in one chunk, so that a row
@@ -95,12 +96,17 @@ export function fileChunks<F extends NamedFile>(
     const places: Record<string, FormFile> = {};
     let oversize = 0;
     let used = 0;
+    let ended = false;
     const most = Math.min(slice, maxBytes - batched);
     for (let at = index; at < files.length && used < most; at += 1) {
       const opened = files[at] as OpenedFile<F>;
       const from = place ?? opened.previous;
       const visit = begin(opened, place === undefined, rows);
-      const read = opened.lines.read(from, most - used, rewritten => (rewritten ? err('CONCURRENT_CHANGE') : ok(visit)));
+      const read = opened.lines.read(from, most - used, rewritten => (rewritten ? err('CONCURRENT_CHANGE') : ok(line => {
+        const taken = visit(line);
+        ended = taken.ok && !taken.value;
+        return taken;
+      })));
       if (!read.ok) return read;
       const { offsets, complete } = read.value;
       used += offsets.offset - (from?.offset ?? 0);
@@ -110,7 +116,7 @@ export function fileChunks<F extends NamedFile>(
       if (!complete) break;
       index = at + 1;
     }
-    const done = index === files.length;
+    const done = ended || index === files.length;
     batched += used;
     const batchGoesOn = !done && batched < maxBytes;
     if (!batchGoesOn) batched = 0;
