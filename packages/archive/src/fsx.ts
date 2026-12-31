@@ -175,15 +175,24 @@ export function readPrivateHead(path: string, maxBytes: number): Result<Buffer> 
 }
 
 /**
- * Open a user-owned source file for reading: a regular file with one link, owned by this user, never a link.
- * Claude Code owns the file, so its mode is not held to 0600. A missing file gives `NOT_FOUND`.
+ * The `lstat` of a source file of another program: a regular file with one link, owned by this user, never a link. Its
+ * owner is that program, so its mode is not held to 0600. A missing file gives `undefined`. A file that its program
+ * removes at that moment can show no link, and gives `CONCURRENT_CHANGE`.
  */
+export function inspectSource(path: string): Result<BigIntStats | undefined> {
+  const current = statPath(path);
+  if (!current.ok || current.value === undefined) return current;
+  const { uid, nlink } = current.value;
+  if (nlink === 0n) return err('CONCURRENT_CHANGE');
+  return current.value.isFile() && uid === BigInt(process.getuid?.() ?? -1) && nlink === 1n ? current : err('UNTRUSTED_FILE');
+}
+
+/** Open a source file for reading. A file that `inspectSource` refuses is not opened. A missing file gives `NOT_FOUND`. */
 export function withSourceHandle<T>(path: string, fn: (fd: number, stat: BigIntStats) => Result<T>): Result<T> {
-  const before = statPath(path);
+  const before = inspectSource(path);
   if (!before.ok) return before;
   if (before.value === undefined) return err('NOT_FOUND');
   const uid = BigInt(process.getuid?.() ?? -1);
-  if (!before.value.isFile() || before.value.uid !== uid || before.value.nlink !== 1n) return err('UNTRUSTED_FILE');
   try {
     const fd = openSync(path, constants.O_RDONLY | NO_FOLLOW);
     try {
