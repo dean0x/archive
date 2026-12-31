@@ -1,7 +1,7 @@
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
-import { err, ok, parseAgentKey } from '@internal/contract';
+import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, ErrorCode, ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { linearRunner, replied, said } from '../../../tests/helpers/agent-session.js';
@@ -159,14 +159,16 @@ describe('the sessions of one database', () => {
     expect(calls.source).toEqual(['two']);
   });
 
-  it('keeps the count of the tries of a session when another session writes the database', async () => {
+  it('starts the tries of a session again after a write to the database, and not before', async () => {
     add('one', { head: 'IO_ERROR' });
     await run();
+    await run();
+    expect(tries()).toEqual([2]);
     writeFileSync(file, 'a write of another session');
 
     await run();
 
-    expect(tries()).toEqual([2]);
+    expect(tries()).toEqual([1]);
   });
 
   it('counts the measure of each session against the bytes of a round', async () => {
@@ -188,6 +190,43 @@ describe('the sessions of one database', () => {
     await run();
 
     expect([asked.filter(name => name === basename(file)).length, stored('one'), stored('three')]).toEqual([1, true, true]);
+  });
+});
+
+describe('a session of a database that could not be read', () => {
+  const logged = (): number =>
+    readFileSync(join(p.root, NAMES.dataDir, NAMES.archiveDir, NAMES.errorLog), 'utf8').split('\n').length - 1;
+
+  it.each<readonly ['head' | 'source', string]>([
+    ['head', 'its start'], ['source', 'a read of its rows'],
+  ])('is tried again after a change of the database, and not before, for a fault of %s: %s', async way => {
+    const one = add('one', { [way]: 'BAD_INPUT' });
+    await run();
+    await run();
+    expect([calls[way].length, logged()]).toEqual([1, 1]);
+
+    writeFileSync(file, 'a write of another session');
+    await run();
+    await run();
+    expect([calls[way].length, logged()]).toEqual([2, 1]);
+
+    one[way] = null;
+    writeFileSync(`${file}-wal`, 'a write that is only in the log');
+    await run();
+    expect(stored('one')).toBe(true);
+  });
+
+  it('is read again by a look at the known sessions after a change of the database', async () => {
+    const one = add('one', { source: 'BAD_INPUT' });
+    await run();
+    await run({ knownOnly: true });
+    expect(calls.source).toEqual(['one']);
+    one.source = null;
+    writeFileSync(file, 'a write of another session');
+
+    await run({ knownOnly: true });
+
+    expect([calls.source, stored('one')]).toEqual([['one', 'one'], true]);
   });
 });
 

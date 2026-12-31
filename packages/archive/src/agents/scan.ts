@@ -316,29 +316,47 @@ function verdict(round: Round, agent: Agent, head: SessionHead): Result<'todo' |
   return ok(level.length === 0 ? 'todo' : 'waiting');
 }
 
-/** The entry of a session that could not be read. A file name is kept only for a session of this project. */
-function unread(round: Round, found: Found, code: ErrorCode, known?: Ours): CacheEntry {
-  const { agent, session, key, sig } = found;
-  log(round, code, known?.id);
+/** The mark of a session that could not be read, as the cache holds it. */
+const isMarked = (entry: CacheEntry | undefined): boolean =>
+  entry?.kind === 'bad' || entry?.kind === 'large' || (entry?.kind === 'ours' && entry.state === 'failed');
+
+/**
+ * The entry of a session that could not be read. A file name is kept only for a session of this project. A session of a
+ * database is tried again after each change of the database, so its mark is logged one time only. `tried` is the
+ * `trySig` from before this try.
+ */
+function unread(round: Round, found: Found, code: ErrorCode, tried: string, known?: Ours): CacheEntry {
+  const { agent, session, key } = found;
+  const before = round.entries.get(key);
+  if (databaseOf(session) === undefined || !isMarked(before)) log(round, code, known?.id);
+  const sig = markOf(round, found, tried);
   const name = code === 'INPUT_TOO_LARGE' ? agent.reader.tooLarge(session, round.hmac) : undefined;
   if (name === undefined) return { kind: 'bad', sig };
-  const before = round.entries.get(key);
   const ours = known !== undefined || before?.kind === 'ours' || (before?.kind === 'large' && before.name !== undefined);
   return ours ? { kind: 'large', sig, name } : { kind: 'large', sig };
 }
 
 /**
- * The digest of what a try of a session depends on: its own files, and the files beside it that its start is read from.
- * It holds their size and times, so a new mode of a file counts as a change too. No content is read. Each session of a
- * database writes the same file, so only the change signal in `sig` counts for such a session.
+ * The digest of what a try of a session depends on: its own files, the files beside it that its start is read from, and
+ * for a session of a database the database and its log. It holds their size and times, so a new mode of a file counts as
+ * a change too. No content is read.
  */
 function trySig(round: Round, { agent, session, sig }: Found): string {
-  const own = session.files.flatMap(file => (file.signal === undefined ? [file.path] : []));
+  const own = session.files.flatMap(file => (file.signal === undefined ? [file.path] : [file.path, `${file.path}-wal`]));
   const paths = [...own, ...(agent.reader.besideFiles?.(session) ?? [])];
   return cacheDigest(round.hmac, ['try', sig, ...paths.map(path => {
     const stat = statPath(path);
     return stat.ok && stat.value !== undefined ? `${stat.value.size}:${stat.value.mtimeNs}:${stat.value.ctimeNs}` : '';
   })]);
+}
+
+/**
+ * What the mark of a fault holds, to see a change. A fault of a database can pass with no change of the session, so for
+ * such a session it is `trySig`: the one from before the try, or the present one. A session file has its own digest.
+ */
+function markOf(round: Round, found: Found, tried?: string): string {
+  if (databaseOf(found.session) === undefined) return found.sig;
+  return tried ?? trySig(round, found);
 }
 
 /**
@@ -373,14 +391,15 @@ function checkSession(round: Round, found: Found): Result<void> {
   const access = mayRead(round, session);
   if (access !== 'yes') {
     // The mark keeps such a session from the front of the next rounds.
-    set(round, key, access === 'tracked' ? { kind: 'bad', sig: found.sig } : notOurs(round, key, err('GIT_FAILED'), tried));
+    set(round, key, access === 'tracked'
+      ? { kind: 'bad', sig: markOf(round, found, tried) } : notOurs(round, key, err('GIT_FAILED'), tried));
     return ok(undefined);
   }
   const head = agent.reader.head(session, round.hmac);
   if (!head.ok) {
     const { code } = head.error;
     noteBusy(round, session, code);
-    set(round, key, PASSING.has(code) ? later(round, found, code, tried) : unread(round, found, code));
+    set(round, key, PASSING.has(code) ? later(round, found, code, tried) : unread(round, found, code, tried));
     return ok(undefined);
   }
   const owner = ownerOf(round, head.value.folder);
@@ -391,7 +410,7 @@ function checkSession(round: Round, found: Found): Result<void> {
   const { nativeId, startedAt, parents } = head.value;
   const id = sessionIdFor('reader', agent.reader.agent, nativeId);
   if (!id.ok) {
-    set(round, key, unread(round, found, id.error.code));
+    set(round, key, unread(round, found, id.error.code, tried));
     return ok(undefined);
   }
   const before = round.entries.get(key);
@@ -419,7 +438,7 @@ function checkSession(round: Round, found: Found): Result<void> {
 }
 
 function needsCheck(round: Round, found: Found): boolean {
-  const { agent, key, sig } = found;
+  const { agent, key } = found;
   const entry = round.entries.get(key);
   if (entry === undefined) return true;
   switch (entry.kind) {
@@ -428,17 +447,21 @@ function needsCheck(round: Round, found: Found): boolean {
     case 'open': return entry.pass !== round.pass &&
       // An entry with no digest has no change to see, so its limit stays.
       (entry.tries < MAX_GIT_TRIES || (entry.beside !== undefined && entry.beside !== trySig(round, found)));
-    case 'bad': case 'large': return entry.sig !== sig;
+    case 'bad': case 'large': return entry.sig !== markOf(round, found);
     case 'ours': return (entry.state === 'todo' || entry.state === 'waiting') && entry.cover !== agent.cover;
   }
 }
 
-function needsRead(round: Round, entry: Ours, sig: string, letIn: ReadonlySet<string>): boolean {
+/** True if the session is not as the entry of its last read holds it. */
+const isChanged = (round: Round, entry: Ours, found: Found): boolean =>
+  entry.sig !== (entry.state === 'failed' ? markOf(round, found) : found.sig);
+
+function needsRead(round: Round, entry: Ours, found: Found, letIn: ReadonlySet<string>): boolean {
   switch (entry.state) {
     case 'todo': return true;
-    case 'done': case 'over-limit': case 'failed': return entry.sig !== sig;
+    case 'done': case 'over-limit': case 'failed': return isChanged(round, entry, found);
     case 'held': return letIn.has(entry.id);
-    case 'next-wake': return entry.pass !== round.pass || entry.sig !== sig;
+    case 'next-wake': return entry.pass !== round.pass || isChanged(round, entry, found);
     case 'waiting': case 'tombstoned': return false;
   }
 }
@@ -564,7 +587,8 @@ function checkOne(round: Round, found: Found): Result<{ readonly faulty: boolean
     return checked.error.code === 'UNTRUSTED_FILE' ? ok({ faulty: true }) : checked;
   } catch {
     const before = round.entries.get(found.key);
-    set(round, found.key, unread(round, found, 'INTERNAL', before?.kind === 'ours' ? before : undefined));
+    set(round, found.key,
+      unread(round, found, 'INTERNAL', trySig(round, found), before?.kind === 'ours' ? before : undefined));
     return ok({ faulty: true });
   }
 }
@@ -625,22 +649,27 @@ function writeOptions({ options }: Round): CaptureOptions {
   };
 }
 
-/** The entry of a session of this project after a read that failed. With `again`, a later pass reads it with no change. */
+/**
+ * The entry of a session of this project after a read that failed. With `again`, a later pass reads it with no change.
+ * `tried` is the `trySig` from before the read.
+ */
 function failed(
-  round: Round, found: Found, entry: Ours, code: ErrorCode, again: boolean = PASSING.has(code),
+  round: Round, found: Found, entry: Ours, code: ErrorCode, tried: string, again: boolean = PASSING.has(code),
 ): CacheEntry {
   if (again) {
     log(round, code, entry.id);
     return { ...entry, state: 'next-wake', sig: found.sig, pass: round.pass };
   }
-  const without = unread(round, found, code, entry);
-  return without.kind === 'large' ? without : { ...entry, state: 'failed', sig: found.sig, pass: round.pass };
+  const without = unread(round, found, code, tried, entry);
+  return without.kind === 'large' ? without : { ...entry, state: 'failed', sig: markOf(round, found, tried), pass: round.pass };
 }
 
 /** What a read gives, from the outcome of its ingest, after a write of its own or after a group write. */
 function readOf(
   round: Round, found: Found, entry: Ours, result: Result<IngestResult>,
-  { bytes, uncovered, failure }: { readonly bytes: number; readonly uncovered: boolean; readonly failure?: ErrorCode | undefined },
+  { bytes, uncovered, failure, tried }: {
+    readonly bytes: number; readonly uncovered: boolean; readonly tried: string; readonly failure?: ErrorCode | undefined;
+  },
 ): Result<Read> {
   if (!result.ok) {
     const { code } = result.error;
@@ -649,7 +678,7 @@ function readOf(
     // stored file of this session, which the person repairs.
     const stored = code === 'UNTRUSTED_FILE' && failure !== code;
     const again = stored || PASSING.has(code);
-    return ok({ entry: failed(round, found, entry, code, again), added: 0, bytes, faulty: stored });
+    return ok({ entry: failed(round, found, entry, code, tried, again), added: 0, bytes, faulty: stored });
   }
   const { outcome, added } = result.value;
   // A change of the decision ends the sessions of that agent only. Each other refusal ends the worker.
@@ -676,7 +705,7 @@ async function readSession(
     noteBusy(round, found.session, code);
     // With a file beside the session, the next tries are checks of its start, which have an end.
     const after = found.agent.reader.besideFiles !== undefined && PASSING.has(code)
-      ? later(round, found, code, tried, entry.id) : failed(round, found, entry, code);
+      ? later(round, found, code, tried, entry.id) : failed(round, found, entry, code, tried);
     return ok({ entry: after, added: 0, bytes: 0 });
   }
   // The files were checked by their start. The folder is checked again directly before the read of their rows.
@@ -705,7 +734,7 @@ async function readSession(
     found.session.files.reduce((sum, file) => sum + (file.signal === undefined ? 0 : file.size), 0);
   if (!result.ok || !('member' in result.value)) {
     const done = result.ok ? ok(result.value as IngestResult) : result;
-    return readOf(round, found, entry, done, { bytes, uncovered, failure: read.failure() });
+    return readOf(round, found, entry, done, { bytes, uncovered, tried, failure: read.failure() });
   }
   // What waits keeps no source and no reader, so `settle` uses neither.
   const held = result.value;
@@ -714,9 +743,9 @@ async function readSession(
     textBytes: held.member.batch.events.reduce((sum, event) => sum + Buffer.byteLength(event.text), 0),
     settle: written => {
       const settled = held.settle(written);
-      if (!settled.ok) return readOf(round, found, entry, settled, { bytes, uncovered });
+      if (!settled.ok) return readOf(round, found, entry, settled, { bytes, uncovered, tried });
       return settled.value === undefined ? ok(undefined)
-        : readOf(round, found, entry, ok(settled.value), { bytes, uncovered });
+        : readOf(round, found, entry, ok(settled.value), { bytes, uncovered, tried });
     },
   });
 }
@@ -736,7 +765,7 @@ async function readOne(
   try {
     return await readSession(round, found, entry, notes, runner, how);
   } catch {
-    return ok({ entry: failed(round, found, entry, 'INTERNAL'), added: 0, bytes: 0, faulty: true });
+    return ok({ entry: failed(round, found, entry, 'INTERNAL', trySig(round, found)), added: 0, bytes: 0, faulty: true });
   }
 }
 
@@ -868,9 +897,8 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     const entry = round.entries.get(found.key);
     return entry?.kind === 'ours' ? [{ found, entry }] : [];
   });
-  const changedSinceRead = (entry: Ours, sig: string): boolean => entry.sig !== '' && entry.sig !== sig;
   const wanted = mine.filter(({ found, entry }) =>
-    (!knownOnly || changedSinceRead(entry, found.sig)) && needsRead(round, entry, found.sig, letIn));
+    (!knownOnly || (entry.sig !== '' && isChanged(round, entry, found))) && needsRead(round, entry, found, letIn));
   // With a session that is not checked yet, the order and the notes are not known, so the round reads none.
   const queue = reached.has('checks') || tooFaulty() ? [] : inOrder(wanted);
   const notes = withNotes(agents, mine);
@@ -882,7 +910,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   // Every known session that waits for a read, also one that this round does not want: a look at the known sessions
   // reads only the changed ones, and a read that has to be tried again waits for the next pass.
   const open = inOrder(mine.filter(({ found, entry }) =>
-    entry.state === 'next-wake' || needsRead(round, entry, found.sig, letIn)));
+    entry.state === 'next-wake' || needsRead(round, entry, found, letIn)));
   // The sessions of `open` that wait no longer.
   const settled = new Set(open.filter(({ entry }) => tombstoned.has(entry.id)).map(({ found }) => found.key));
   const keep = (stamp: string | null, unread: number, counts?: Readonly<Record<string, KeptCounts>>) => writeCache(p, {

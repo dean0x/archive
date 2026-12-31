@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,9 +12,11 @@ import type { Value } from '../../../tests/helpers/agent-databases.js';
 import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { settle } from '../../../tests/helpers/foreign-writer.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { eventsFileText } from '../../../tests/helpers/session-capture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { readCache } from '../src/agents/cache.js';
 import { coverNewAgents } from '../src/agents/decision.js';
 import type { FormRow } from '../src/agents/form.js';
 import { sessionIdFor } from '../src/agents/identity.js';
@@ -584,9 +586,12 @@ describe('the scan of a Goose database', () => {
     rmSync(p.root, { recursive: true, force: true });
   });
 
-  const run = async (): Promise<ScanReport> => unwrap(await scanAgents(p, {
+  const run = async (readers?: readonly AgentReader[]): Promise<ScanReport> => unwrap(await scanAgents(p, {
     env: { HOME: homedir(), GOOSE_PATH_ROOT: root }, runner: () => linearRunner, table: TABLE, now: () => (clock += 1_000),
+    ...(readers === undefined ? {} : { readers }),
   }));
+  const kinds = (): readonly string[] => [...unwrap(readCache(p)).sessions.values()]
+    .map(entry => (entry.kind === 'ours' ? entry.state : entry.kind)).toSorted();
   const idOf = (native = NATIVE): SessionId => unwrap(sessionIdFor('reader', GOOSE, native));
   const events = (native = NATIVE): ArchiveEvent[] => eventsFileText(p, idOf(native)).split('\n').slice(0, -1)
     .map(line => JSON.parse(line) as ArchiveEvent);
@@ -625,6 +630,53 @@ describe('the scan of a Goose database', () => {
     expect([first.added, second.added, texts()]).toEqual([4, 0, before]);
     expect(before).toEqual(['Invented request about the parser.', 'Invented answer about the parser.', '{"command":"ls"}', 'parser.ts\n']);
     expect(everything()).not.toContain('Text of another project.');
+  });
+
+  it('checks a session again after its database was away for a moment', async () => {
+    addSession();
+    talk('Invented first prompt.', 'Invented first answer.');
+    addSession('other', { created_at: '2026-12-29 09:10:00' });
+    talk('Invented other prompt.', 'Invented other answer.', { session: 'other', at: 700 });
+    const real = reader();
+    let heads = 0;
+    const away: AgentReader = {
+      ...real,
+      head(session, key) {
+        heads += 1;
+        const given = real.head(session, key);
+        if (heads === 1) renameSync(file, `${file}.away`);
+        return given;
+      },
+    };
+    await run([away]);
+    renameSync(`${file}.away`, file);
+
+    await run();
+
+    expect([kinds(), texts()]).toEqual([['done', 'done'], ['Invented first prompt.', 'Invented first answer.']]);
+  });
+
+  it('reads a session after the repair of a damaged page', async () => {
+    addSession();
+    talk('Invented prompt.', 'Invented answer.');
+    let at = 0;
+    change(db => {
+      const { rootpage } = db.prepare("SELECT rootpage FROM sqlite_master WHERE name = 'messages'").get() as { rootpage: number };
+      const { page_size: size } = db.prepare('PRAGMA page_size').get() as { page_size: number };
+      at = (rootpage - 1) * size;
+    });
+    const good = readFileSync(file);
+    writeFileSync(file, Buffer.from(good).fill(0xff, at, at + 512));
+    settle(file);
+    await run();
+    const damaged = kinds();
+    writeFileSync(file, good);
+    settle(file);
+
+    await run();
+
+    // The row of the session is good, so the fault is one of the read of its messages.
+    expect([damaged, texts()]).toEqual([['failed'], ['Invented prompt.', 'Invented answer.']]);
   });
 
   it('reads only the session that changed', async () => {
