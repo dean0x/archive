@@ -327,6 +327,13 @@ describe('the start of a Goose session', () => {
     expect([head().unnamedParent, unwrap(reader().source(listed(), Buffer.alloc(32))).session.copyOf]).toEqual([true, null]);
   });
 
+  it('names no parent that started after its child', () => {
+    addSession(SESSION, { session_type: 'sub_agent', parent_session_id: 'parent' });
+    addSession('parent', { created_at: '2026-12-29 09:10:00' });
+
+    expect([head().parents, head().unnamedParent]).toEqual([[], true]);
+  });
+
   it('gives no session for an id that was given again', () => {
     addSession();
     const before = listed();

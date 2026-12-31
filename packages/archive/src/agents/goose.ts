@@ -169,13 +169,16 @@ export interface GooseSession {
   readonly unnamedParent: boolean;
 }
 
-/** The native id of the session of this id, or null if it has no row with a start time. */
-function nativeIdOf(path: string, id: string): Result<string | null> {
+/**
+ * The native id of the session of this id, or null if it has no row with a start time. A session that started after
+ * `latest` is another one, which got the id of a deleted one.
+ */
+function nativeIdOf(path: string, id: string, latest: number): Result<string | null> {
   if (id === '' || id.length > MAX_ID_CHARS) return ok(null);
   const given = rowsOf(path, CREATED_SQL, [id]);
   if (!given.ok) return given;
   const start = secondsOf(given.value.rows[0]?.['created']);
-  return ok(start === undefined ? null : `${id}@${start}`);
+  return ok(start === undefined || start > latest ? null : `${id}@${start}`);
 }
 
 /**
@@ -213,7 +216,7 @@ export function readGooseSession(path: string, listed: string): Result<GooseSess
   // An id that Goose gave again after a delete is another session.
   if (String(created) !== at) return err('NOT_FOUND');
   const named = type === 'sub_agent' || row['no_parent'] === 0n;
-  const parent = typeof row['parent'] === 'string' ? nativeIdOf(path, row['parent']) : ok(null);
+  const parent = typeof row['parent'] === 'string' ? nativeIdOf(path, row['parent'], created) : ok(null);
   if (!parent.ok) return parent;
   const copy = copyOfSession(path, id, created);
   if (!copy.ok) return copy;
