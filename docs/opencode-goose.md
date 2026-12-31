@@ -92,7 +92,7 @@ Without the entry, the archive still reads the sessions of Goose, and the other 
 
 ## Messages that a script sent
 
-`opencode run` of 2.x and `goose run` leave no mark. The archive counts their messages as messages that you typed to an agent of [class 2](curation.md#sessions-of-other-agents). In OpenCode, the output of a command template is a part of your message, with no mark.
+`opencode run` of 2.x, `opencode run --fork` of 1.x and `goose run` leave no mark. The archive counts their messages as messages that you typed to an agent of [class 2](curation.md#sessions-of-other-agents). In OpenCode, the output of a command template is a part of your message, with no mark.
 
 ## Secrets
 
