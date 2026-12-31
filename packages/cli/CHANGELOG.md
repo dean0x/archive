@@ -20,11 +20,13 @@ This version repairs a fault that could stop the archive of a project after an i
 - The first import of the sessions of other agents is more than two times as fast in our test with 1,000 sessions.
 - `archive doctor` says in one line when two sessions share a number in the store.
 - `archive doctor` names a session that still waits after three busy writes.
+- `archive doctor` no longer has a line on skipped starts of the lesson worker.
 
 ### Fixed
 
 - After an interrupted write, two sessions could get the same number in the store. The archive could then no longer store, forget or list the sessions of the project. Each session now gets a number of its own, and a store with this fault is repaired.
 - `archive doctor` and `archive uninstall` no longer print a warning of Node about SQLite.
+- On a slow computer, the lessons could start late or not at all. Now each hook that asks for them starts them.
 
 ## [0.3.0] - 2026-12-31
 

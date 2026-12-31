@@ -79,8 +79,6 @@ The archive can hold a session back, for example one that starts like a forgotte
 
 In a stand-alone project, the field `otherAgents` says for each other agent if it is on this machine and if this version reads it. For an agent that is read, it also gives the state of each entry and the counts of the last scan. With none of these agents on the machine, and no stored session or entry of one, it gives no entry states and no counts. For each of these agents that [`off`](privacy.md#leave-out-an-agent) names, a line says that it is off in this project. Lines after the report also name what waits for you: older sessions, held sessions, a file that cannot be read, and a project that is not on the list of this machine.
 
-If a hook has no time left to start the lesson worker, it counts the skipped start. From three skipped starts on, `doctor` names them. The next worker that runs ends the count.
-
 After an interrupted write of version 0.3.0 or older, two sessions can share a number in the store. `doctor` names these sessions. No text is lost, and the next stored prompt repairs it.
 
 A capture holds the store for at most 2 seconds. If the write of a session was busy three times and the session still waits, `doctor` names it. The store was busy, or the write needs more than 2 seconds. The next capture tries it again.

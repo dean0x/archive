@@ -16,8 +16,6 @@ it('binds only the required public archive functions', async () => {
     agentSessionCounts: publicArchive.agentSessionCounts,
     checkActiveProject: publicArchive.checkActiveProject,
     checkClaudeDir: publicArchive.checkClaudeDir,
-    countSkippedStart: publicArchive.countSkippedStart,
-    removeSkippedStarts: publicArchive.removeSkippedStarts,
     guardPath: publicArchive.guardPath,
     currentCursor: publicArchive.currentCursor,
     listSessions: publicArchive.listSessions,

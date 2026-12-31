@@ -17,7 +17,7 @@ import type { ErrorLogEntries, ErrorLogReport } from '../errlog.js';
 import { listPrivateDir, listSourceDir, statPath } from '../fsx.js';
 import { archivePath, guardPath, readProjectRecord, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
-import { readHookMisses, readSkippedStarts } from '../hook-misses.js';
+import { readHookMisses } from '../hook-misses.js';
 import { lockState } from '../lock.js';
 import { isManagedOnDisk, recheckProject, unusedLegacyStoreNote } from '../project.js';
 import { scanHeaders, sharedNumbers } from '../store/headers.js';
@@ -68,21 +68,6 @@ function hookMissNote(p: ProjectRef): string | undefined {
     `Claude Code or another program sent ${them}.`;
 }
 
-/** From this count on, the skipped starts are no chance. */
-const SKIPPED_FROM = 3;
-
-/**
- * The starts of the lesson worker that hooks dropped since the last worker started. A count that can not be read gives
- * no line here: its file is named with the untrusted ones.
- */
-function skippedStartsNote(p: ProjectRef): string | undefined {
-  const skipped = readSkippedStarts(p);
-  if (!skipped.ok || skipped.value === undefined || skipped.value.count < SKIPPED_FROM) return undefined;
-  const { count, last } = skipped.value;
-  return `The last ${count} starts of the lesson worker were skipped, because the hook had no time left. ` +
-    `The last one was at ${last}.`;
-}
-
 /**
  * A byte count that says how far it can be trusted. `at-least` means that a scan limit or a read that failed cut the
  * count, so the real total is the same or larger. `unknown` means that no count was possible.
@@ -122,8 +107,6 @@ export interface DoctorReport {
   readonly otherAgents?: OtherAgentsField;
   /** One line when hook events came with no session path, or when their count can not be read. */
   readonly hookNote?: string;
-  /** One line when hooks dropped several starts of the lesson worker for lack of time. */
-  readonly skippedStartsNote?: string;
   /** The index file that the user must remove, when one fails the guards. */
   readonly indexToRemove: string | null;
   readonly settings: {
@@ -507,7 +490,6 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const logged = readErrorEntries(p);
   const waiting = waitingNote(p, logged);
   const hookNote = hookMissNote(p);
-  const skippedNote = skippedStartsNote(p);
   const table = options.table === undefined ? {} : { table: options.table };
   const entries = entryReport(p, { env, source: { node, entry }, ...table });
   const others = otherAgents(p, { env, words: entries.words, ...table });
@@ -530,7 +512,6 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     ...(otherAgentsNotes.length === 0 ? {} : { otherAgentsNotes }),
     ...(others === undefined ? {} : { otherAgents: others.field }),
     ...(hookNote === undefined ? {} : { hookNote }),
-    ...(skippedNote === undefined ? {} : { skippedStartsNote: skippedNote }),
     indexToRemove: folder.indexToRemove,
     settings: reportSettings(settingsFiles(p, env), env),
     hooks: reportHooks(p, node, entry),

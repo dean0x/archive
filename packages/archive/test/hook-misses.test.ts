@@ -1,19 +1,27 @@
-import { chmodSync, lstatSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import fs, {
+  chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync,
+  symlinkSync, writeFileSync,
+} from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { archivePath } from '../src/guards.js';
-import {
-  MAX_HOOK_MISSES, MAX_HOOK_MISS_BYTES, countHookMiss, countSkippedStart, readHookMisses, readSkippedStarts,
-  removeHookMisses, removeSkippedStarts,
-} from '../src/hook-misses.js';
+import { MAX_HOOK_MISSES, MAX_HOOK_MISS_BYTES, countHookMiss, readHookMisses, removeHookMisses } from '../src/hook-misses.js';
 import { checkActiveProject } from '../src/project.js';
 
 let p: ProjectRef;
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot())); });
-afterEach(() => rmSync(p.root, { recursive: true, force: true }));
+afterEach(() => {
+  vi.restoreAllMocks();
+  syncBuiltinESMExports();
+  rmSync(p.root, { recursive: true, force: true });
+});
 
 const file = () => join(p.root, archivePath(NAMES.hookMisses));
 const content = () => readFileSync(file(), 'utf8');
@@ -23,18 +31,6 @@ const seed = (bytes: string, mode = 0o600) => {
   writeFileSync(file(), bytes);
   chmodSync(file(), mode);
 };
-
-it('keeps the starts that a hook skipped in a second file of the same form, apart from the events', () => {
-  expect(countSkippedStart(p)).toEqual(ok(undefined));
-  expect(countSkippedStart(p)).toEqual(ok(undefined));
-
-  const found = unwrap(readSkippedStarts(p));
-  expect([found?.count, readHookMisses(p)]).toEqual([2, ok(undefined)]);
-  expect(readFileSync(join(p.root, archivePath(NAMES.skippedStarts)), 'utf8')).toBe(text(2, found?.last));
-
-  expect(removeSkippedStarts(p)).toEqual(ok(undefined));
-  expect(readSkippedStarts(p)).toEqual(ok(undefined));
-});
 
 it('has no count before the first event', () => {
   expect(readHookMisses(p)).toEqual(ok(undefined));
@@ -117,6 +113,77 @@ it('gives a code, and does not throw, when the folder can not be written', () =>
   } finally {
     chmodSync(folder, 0o700);
   }
+});
+
+/** The names in the store folder that come from the count: the file and any temporary file next to it. */
+const countNames = (): readonly string[] =>
+  readdirSync(join(p.root, archivePath(''))).filter(name => name.includes(NAMES.hookMisses));
+
+it.each([
+  ['a folder', () => mkdirSync(file(), { mode: 0o700 })],
+  ['a pipe', () => { execFileSync('mkfifo', ['-m', '600', file()], { timeout: 10_000, killSignal: 'SIGKILL' }); }],
+])('gives a code, and does not wait, when %s stands in place of the file', (_name, make) => {
+  make();
+
+  expect(countHookMiss(p).ok).toBe(false);
+});
+
+it.each(['openSync', 'renameSync'] as const)('leaves no temporary file when the disk is full at %s', name => {
+  const real = fs[name] as (...args: unknown[]) => unknown;
+  let refused = 0;
+  vi.spyOn(fs, name).mockImplementation(((...args: unknown[]) => {
+    // `renameSync` puts the new file at its second argument.
+    if (String(args[name === 'openSync' ? 0 : 1]).includes(NAMES.hookMisses)) {
+      refused += 1;
+      throw Object.assign(new Error('fixture ENOSPC'), { code: 'ENOSPC' });
+    }
+    return real(...args);
+  }) as never);
+  syncBuiltinESMExports();
+
+  expect(countHookMiss(p).ok).toBe(false);
+
+  expect([refused > 0, countNames()]).toEqual([true, []]);
+});
+
+it('gives an error and no crash when the system refuses each byte of the file, as a full disk does', () => {
+  const tools = realpathSync(mkdtempSync(join(homedir(), 'limit-')));
+  const limited = join(tools, 'no-file-size.sh');
+  writeFileSync(limited, '#!/bin/sh\ntrap \'\' XFSZ\nulimit -f 0\nexec "$@"\n', { mode: 0o755 });
+  const script = join(tools, 'count.mjs');
+  const dist = new URL('../dist/', import.meta.url).href;
+  writeFileSync(script, [
+    `const { checkActiveProject } = await import(${JSON.stringify(`${dist}project.js`)});`,
+    `const { countHookMiss } = await import(${JSON.stringify(`${dist}hook-misses.js`)});`,
+    'const project = checkActiveProject(process.argv[2]);',
+    'process.stdout.write(JSON.stringify(project.ok ? countHookMiss(project.value) : project));',
+  ].join('\n'));
+
+  const run = spawnSync(limited, [process.execPath, script, p.root], { encoding: 'utf8', timeout: 20_000, killSignal: 'SIGKILL' });
+
+  expect([run.status, run.signal, JSON.parse(run.stdout)]).toEqual([0, null, { ok: false, error: expect.anything() }]);
+  expect(countNames()).toEqual([]);
+});
+
+it('does not wait for a lock that another process holds: a count takes none', async () => {
+  const childPath = fileURLToPath(new URL('../../../tests/helpers/lock-child.ts', import.meta.url));
+  const child = spawn(process.execPath, [childPath, 'hold-main'], {
+    cwd: p.root, stdio: ['ignore', 'pipe', 'inherit'], timeout: 20_000, killSignal: 'SIGKILL',
+  });
+  const closed = new Promise<number | null>(done => child.once('close', done));
+  await new Promise<void>((done, fail) => {
+    child.stdout?.once('data', () => done());
+    child.once('close', code => fail(new Error(`The lock holder ended with ${code}`)));
+  });
+  const startedMs = performance.now();
+
+  const counted = countHookMiss(p);
+  const tookMs = performance.now() - startedMs;
+
+  writeFileSync(join(p.root, 'release-lock-fixture'), '');
+  expect(await closed).toBe(0);
+  expect(counted).toEqual(ok(undefined));
+  expect(tookMs).toBeLessThan(2_000);
 });
 
 it('removes a count file, and is content with none', () => {

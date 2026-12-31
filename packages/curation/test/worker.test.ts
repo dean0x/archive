@@ -3195,8 +3195,7 @@ describe('a project with only Claude Code', () => {
     await oneRun();
 
     expect(rig.requests.map(request => request.batch.mode)).toEqual(['extract', 'review']);
-    // Each run also ends the count of the starts that hooks dropped.
-    const every = { checkActiveProject: 1, checkClaudeDir: 1, listDeletions: 1, removeSkippedStarts: 1, sessionOrigins: 1 };
+    const every = { checkActiveProject: 1, checkClaudeDir: 1, listDeletions: 1, sessionOrigins: 1 };
     expect(runs).toEqual([
       // A run reads the two records before the model step, and a run with a call reads them again for it.
       { ...every, guardPath: 14, listRecentSessions: 1, listSessions: 1, readEvents: 4, readAnchorSibling: 4 },
