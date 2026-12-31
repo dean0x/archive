@@ -478,6 +478,7 @@ describe('a group write', () => {
     expect(written.failed).toBe(false);
     expect(written.results.map(result => result?.ok)).toEqual([true, undefined, undefined]);
     expect([SECOND, THIRD].map(id => findHeader(p, id).ok)).toEqual([false, false]);
+    expect(leftTemps()).toEqual([]);
     expect(state().published).toBe(1);
   });
 
