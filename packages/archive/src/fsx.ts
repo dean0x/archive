@@ -22,6 +22,22 @@ export type PathStat = (path: string) => BigIntStats;
 export type PathKind = 'file' | 'directory';
 export type FileAccess = 'read' | 'update' | 'append' | 'exclusive';
 
+/**
+ * How a written file reaches the disk. `flush`: `fsyncSync` on the file. `through`: the file is open with O_SYNC, so
+ * its bytes are at the drive when the write returns, and a later full flush of the drive must cover them.
+ */
+export type FileSync = 'flush' | 'through';
+
+/**
+ * How the files of one phase of a group write reach the disk. Each phase ends with a flush of the folder of its files.
+ * On macOS `fsyncSync` is a full flush of the drive (about 5 ms), and a write with O_SYNC costs about 0.1 ms: there
+ * the files are written through, and the one flush of the folder covers all of them. Each other system flushes each
+ * file, as a flush of its folder does not cover the bytes of the files there.
+ */
+export function phaseSync(platform: NodeJS.Platform): FileSync {
+  return platform === 'darwin' ? 'through' : 'flush';
+}
+
 function errorCode(cause: unknown): unknown {
   return typeof cause === 'object' && cause !== null && 'code' in cause ? cause.code : undefined;
 }
@@ -79,7 +95,7 @@ interface OpenPrivate {
 }
 
 /** Open the leaf and check it again on its open handle. A refused handle is closed here. The caller closes an accepted one. */
-function openPrivate(path: string, access: FileAccess): Result<OpenPrivate> {
+function openPrivate(path: string, access: FileAccess, through = false): Result<OpenPrivate> {
   const before = inspectPrivate(path, 'file');
   if (!before.ok) return before;
   const missing = before.value === undefined;
@@ -89,6 +105,7 @@ function openPrivate(path: string, access: FileAccess): Result<OpenPrivate> {
   if (access === 'update') flags = constants.O_RDWR;
   if (access === 'append') flags = constants.O_WRONLY | constants.O_APPEND;
   if (access === 'exclusive') flags = constants.O_WRONLY;
+  if (through) flags |= constants.O_SYNC;
   let fd: number;
   try {
     fd = openSync(path, flags | (missing ? CREATE : NO_FOLLOW), FILE_MODE);
@@ -120,9 +137,9 @@ function openPrivate(path: string, access: FileAccess): Result<OpenPrivate> {
 
 /** The caller checks ancestors. This function checks the leaf again on its open handle. */
 export function withPrivateHandle<T>(
-  path: string, access: FileAccess, fn: (fd: number, stat: BigIntStats) => Result<T>,
+  path: string, access: FileAccess, fn: (fd: number, stat: BigIntStats) => Result<T>, through = false,
 ): Result<T> {
-  const opened = openPrivate(path, access);
+  const opened = openPrivate(path, access, through);
   if (!opened.ok) return opened;
   const { fd, stat } = opened.value;
   let result: Result<T>;
@@ -202,9 +219,9 @@ export function readSourceFirstLine(path: string): Result<string> {
   return !line.ok && line.error.code === 'NOT_FOUND' ? err('UNTRUSTED_FILE') : line;
 }
 
-function persist(fd: number, bytes: string | Uint8Array): Result<void> {
+function persist(fd: number, bytes: string | Uint8Array, sync: FileSync = 'flush'): Result<void> {
   writeFileSync(fd, bytes);
-  fsyncSync(fd);
+  if (sync === 'flush') fsyncSync(fd);
   return ok(undefined);
 }
 
@@ -227,8 +244,8 @@ export function syncPrivate(path: string): Result<void> {
   });
 }
 
-export function appendPrivate(path: string, bytes: string | Uint8Array): Result<void> {
-  return withPrivateHandle(path, 'append', fd => persist(fd, bytes));
+export function appendPrivate(path: string, bytes: string | Uint8Array, sync: FileSync = 'flush'): Result<void> {
+  return withPrivateHandle(path, 'append', fd => persist(fd, bytes, sync), sync === 'through');
 }
 
 /** Set the modification time of a private file to now. A live worker does this to keep its pid file fresh. */
@@ -252,7 +269,8 @@ export function removePrivate(path: string): Result<void> {
 }
 
 export function atomicWrite(
-  path: string, bytes: string | Uint8Array, nameFor: (base: string) => Result<string> = stagingName, sync = true,
+  path: string, bytes: string | Uint8Array, nameFor: (base: string) => Result<string> = stagingName,
+  sync: boolean | 'through' = true,
 ): Result<void> {
   const before = inspectPrivate(path, 'file');
   if (!before.ok) return before;
@@ -272,9 +290,9 @@ export function atomicWrite(
     const write = withPrivateHandle(temp, 'exclusive', (fd, stat) => {
       created = stat;
       writeFileSync(fd, bytes);
-      if (sync) fsyncSync(fd);
+      if (sync === true) fsyncSync(fd);
       return ok(undefined);
-    });
+    }, sync === 'through');
     if (!write.ok) return write;
     const after = inspectPrivate(path, 'file');
     if (!after.ok) return after;

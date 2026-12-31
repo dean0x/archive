@@ -2,6 +2,7 @@ import { dirname } from 'node:path';
 import { NAMES, err, ok, parseHeader, parseSessionId } from '@internal/contract';
 import type { ProjectRef, Result, SessionHeader, SessionId } from '@internal/contract';
 import { atomicWrite, listPrivateDir, makePrivateDir } from '../fsx.js';
+import type { FileSync } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { readJsonRecord } from './jsonl.js';
 import { SESSIONS_PATH, pathsForHeader, sessionMonthPath, sessionPaths, sessionYearPath } from './paths.js';
@@ -138,7 +139,7 @@ function ensureSessionDir(p: ProjectRef, paths: SessionPaths): Result<void> {
 }
 
 /** Replace a header by a temp file and a rename, under the main lock. The month folder is made when it is absent. */
-export function writeHeader(p: ProjectRef, input: SessionHeader): Result<void> {
+export function writeHeader(p: ProjectRef, input: SessionHeader, sync: FileSync = 'flush'): Result<void> {
   const header = parseHeader(input);
   if (!header.ok) return header;
   if (header.value.project_id !== p.projectId) return err('BAD_INPUT');
@@ -150,5 +151,5 @@ export function writeHeader(p: ProjectRef, input: SessionHeader): Result<void> {
   if (!dir.ok) return dir;
   const guard = guardPath(p, paths.value.header, 'write');
   if (!guard.ok) return guard;
-  return atomicWrite(storePath(p, paths.value.header), bytes);
+  return atomicWrite(storePath(p, paths.value.header), bytes, undefined, sync === 'flush' ? true : sync);
 }

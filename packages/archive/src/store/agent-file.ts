@@ -6,6 +6,7 @@ import type {
   DroppedCounts, ProjectRef, PromptEntry, ReplacedPair, Result, SeqRange, SideFile, UnknownRows,
 } from '@internal/contract';
 import { atomicWrite } from '../fsx.js';
+import type { FileSync } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { redactText } from '../redact/engine.js';
 import type { SessionPaths } from './paths.js';
@@ -68,9 +69,9 @@ const VERSION = /^[^\u0000-\u001f\u007f-\u009f]{1,40}$/;
 const NO_DROPS: DroppedCounts = Object.freeze({ pictures: 0, encoded: 0, reasoning: 0, results_without_call: 0 });
 
 /** Replace the side file under the main lock, with the bytes of `nextSideFile`. */
-export function writeSideFile(p: ProjectRef, paths: SessionPaths, bytes: string): Result<void> {
+export function writeSideFile(p: ProjectRef, paths: SessionPaths, bytes: string, sync: FileSync = 'flush'): Result<void> {
   const guard = guardPath(p, paths.side, 'write');
-  return guard.ok ? atomicWrite(storePath(p, paths.side), bytes) : guard;
+  return guard.ok ? atomicWrite(storePath(p, paths.side), bytes, undefined, sync === 'flush' ? true : sync) : guard;
 }
 
 /**

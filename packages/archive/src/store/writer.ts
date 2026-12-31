@@ -5,7 +5,8 @@ import type {
 } from '@internal/contract';
 import { CAPTURE_HOLD_MS, LOCK_WAIT_MS } from '../deadline.js';
 import type { Deadline } from '../deadline.js';
-import { appendPrivate, truncateToLastNewline } from '../fsx.js';
+import { appendPrivate, phaseSync, syncDirectory, truncateToLastNewline } from '../fsx.js';
+import type { FileSync } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { withLock } from '../lock.js';
 import type { LockOptions } from '../lock.js';
@@ -17,7 +18,7 @@ import type { EventTail } from './jsonl.js';
 import { pathsForHeader } from './paths.js';
 import type { SessionPaths } from './paths.js';
 import { coveredSeq, readSource, sourceDigest, writeSource } from './sources.js';
-import { publishCapture, raiseRecordGeneration, readStateOrNew, writeState } from './state.js';
+import { publishCapture, raiseRecordGeneration, readState, readStateOrNew, writeState } from './state.js';
 import { appendTombstone, readTombstones } from './tombstones.js';
 
 export { LOCK_WAIT_MS };
@@ -27,6 +28,10 @@ export function isFatal(code: ErrorCode): boolean {
   return code === 'UNTRUSTED_FILE' || code === 'NOT_ACTIVE';
 }
 export const MAX_BATCH_EVENTS = 1_000;
+/** The most sessions of one group write. The last two bound the events of its batches and the bytes of their text. */
+export const MAX_GROUP_SESSIONS = 16;
+export const MAX_GROUP_EVENTS = 4_000;
+export const MAX_GROUP_BYTES = 4 * 1024 * 1024;
 
 /**
  * The write steps of contract 5.4 in order. `generation` is the record generation raise that comes before step 2.
@@ -55,6 +60,8 @@ export interface IndexStep {
 export interface Indexer {
   /** Index the visible range of one session above its watermark, in transactions of at most 1,000 rows. */
   indexSession(p: ProjectRef, header: SessionHeader, deadline: Deadline): Result<IndexStep>;
+  /** As `indexSession` for several sessions, where one transaction can hold rows of more than one. */
+  indexSessions?(p: ProjectRef, headers: readonly SessionHeader[], deadline: Deadline): Result<IndexStep>;
   /** Ask for a new generation (`rebuild`) when a listed session still has rows. It deletes no row in place. */
   removeSessions(p: ProjectRef, sessionIds: readonly SessionId[], deadline: Deadline): Result<IndexStep>;
 }
@@ -73,8 +80,8 @@ export interface CaptureOptions {
   readonly waitMs?: number;
   readonly clock?: () => number;
   readonly indexer?: Indexer;
-  /** Called before each write step. */
-  readonly onStep?: (step: WriteStep) => void;
+  /** Called before each write step of a session. */
+  readonly onStep?: (step: WriteStep, sessionId: SessionId) => void;
   readonly pause?: (point: PausePoint) => void;
 }
 
@@ -295,10 +302,10 @@ function repairTail(p: ProjectRef, paths: SessionPaths): Result<void> {
   return guard.ok ? truncateToLastNewline(storePath(p, paths.events)) : guard;
 }
 
-function appendEvents(p: ProjectRef, paths: SessionPaths, bytes: string): Result<void> {
+function appendEvents(p: ProjectRef, paths: SessionPaths, bytes: string, sync: FileSync): Result<void> {
   if (bytes.length === 0) return ok(undefined);
   const guard = guardPath(p, paths.events, 'write');
-  return guard.ok ? appendPrivate(storePath(p, paths.events), bytes) : guard;
+  return guard.ok ? appendPrivate(storePath(p, paths.events), bytes, sync) : guard;
 }
 
 /** An injected indexer may throw. Its failure is a result, so it never reaches the lock wrapper. */
@@ -312,36 +319,107 @@ export function runIndexer<T>(run: () => Result<T>): Result<T> {
 
 type IndexOutcome = { readonly indexed: boolean; readonly indexError: ErrorCode | null };
 
+const NOTHING_TO_INDEX: IndexOutcome = { indexed: true, indexError: null };
+
+/** With no `indexSessions`, one call for each session. */
+function indexAll(p: ProjectRef, headers: readonly SessionHeader[], deadline: Deadline, indexer: Indexer): Result<IndexStep> {
+  if (headers.length > 1 && indexer.indexSessions !== undefined) return indexer.indexSessions(p, headers, deadline);
+  let complete = true;
+  for (const header of headers) {
+    const indexed = indexer.indexSession(p, header, deadline);
+    if (!indexed.ok) return indexed;
+    complete &&= indexed.value.complete;
+  }
+  return ok({ complete });
+}
+
 /** Step 7. A failure here never undoes steps 1 to 6: the next lock hold catches up. */
-function indexPublished(p: ProjectRef, header: SessionHeader, deadline: Deadline, indexer: Indexer): IndexOutcome {
+function indexPublished(p: ProjectRef, headers: readonly SessionHeader[], deadline: Deadline, indexer: Indexer): IndexOutcome {
   const expired = deadline.expired();
   if (!expired.ok) return { indexed: false, indexError: expired.error.code };
   if (expired.value) return { indexed: false, indexError: null };
   const tombstones = readTombstones(p);
   if (!tombstones.ok) return { indexed: false, indexError: tombstones.error.code };
-  if (tombstones.value.some(tombstone => tombstone.session_id === header.session_id)) return { indexed: false, indexError: null };
-  const result = runIndexer(() => indexer.indexSession(p, header, deadline));
+  const dead = new Set(tombstones.value.map(tombstone => tombstone.session_id));
+  const live = headers.filter(header => !dead.has(header.session_id));
+  if (live.length === 0) return { indexed: false, indexError: null };
+  const result = runIndexer(() => indexAll(p, live, deadline, indexer));
   return result.ok ? { indexed: result.value.complete, indexError: null } : { indexed: false, indexError: result.error.code };
 }
 
-function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options: CaptureOptions, consent?: () => boolean): Result<BatchResult> {
-  const step = (name: WriteStep): void => options.onStep?.(name);
+/** Reports each step of one session. */
+type Step = (name: WriteStep) => void;
+const stepsOf = (options: CaptureOptions, id: SessionId): Step => name => options.onStep?.(name, id);
+
+/** Step 1 and the plan: the plan of a batch, or the answer of one that has nothing to write. It writes nothing. */
+function begin(p: ProjectRef, batch: CaptureBatch, step: Step): Result<Plan | BatchResult> {
   step('tombstones');
   const tombstones = readTombstones(p);
   if (!tombstones.ok) return tombstones;
   if (tombstones.value.some(tombstone => tombstone.session_id === batch.sessionId)) return ok(NO_WRITE('tombstoned'));
   const planned = planBatch(p, batch);
-  if (!planned.ok) return planned;
-  const plan = planned.value;
-  if (plan === undefined) return ok(NO_WRITE('nothing'));
+  return planned.ok ? ok(planned.value ?? NO_WRITE('nothing')) : planned;
+}
+
+/** The last test before the first write of a plan: the answer that ends it with no write, if there is one. */
+function unwritten(plan: Plan, consent?: () => boolean): BatchResult | undefined {
+  if (consent !== undefined && !consent()) return NO_WRITE('refused');
+  // The generation stays too. The caller goes on from the event count.
+  return plan.unchanged ? { ...NO_WRITE('nothing'), eventCount: plan.updated.event_count } : undefined;
+}
+
+/** Step 2 and 2a: the initial header of a new session, then the end of its events file. */
+function openRecord(p: ProjectRef, plan: Plan, step: Step, sync: FileSync): Result<void> {
+  step('initial-header');
+  if (plan.initial !== undefined) {
+    const written = writeHeader(p, plan.initial, sync);
+    if (!written.ok) return written;
+  }
+  step('repair-tail');
+  return repairTail(p, plan.paths);
+}
+
+function writeSide(p: ProjectRef, plan: Plan, step: Step, sync: FileSync): Result<void> {
+  if (plan.side === undefined) return ok(undefined);
+  step('side');
+  return writeSideFile(p, plan.paths, plan.side, sync);
+}
+
+/** Step 3. */
+function writeEvents(p: ProjectRef, plan: Plan, step: Step, sync: FileSync): Result<void> {
+  step('append');
+  return appendEvents(p, plan.paths, plan.bytes, sync);
+}
+
+/** Steps 4 and 5. */
+function closeRecord(p: ProjectRef, plan: Plan, header: SessionHeader, step: Step, sync: FileSync): Result<void> {
+  step('source');
+  if (plan.source !== undefined) {
+    const source = writeSource(p, plan.paths, plan.source, sync);
+    if (!source.ok) return source;
+  }
+  step('header');
+  return plan.quiet ? ok(undefined) : writeHeader(p, header, sync);
+}
+
+const batchResult = (plan: Plan, header: SessionHeader, index: IndexOutcome): BatchResult => ({
+  outcome: plan.publishing ? 'published' : 'status', appended: plan.appended,
+  captureSeq: header.capture_seq, eventCount: header.event_count, ...index,
+});
+
+function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options: CaptureOptions, consent?: () => boolean): Result<BatchResult> {
+  const step = stepsOf(options, batch.sessionId);
+  const begun = begin(p, batch, step);
+  if (!begun.ok) return begun;
+  if ('outcome' in begun.value) return ok(begun.value);
+  const plan = begun.value;
 
   const start = timeLeft(deadline);
   if (!start.ok) return start;
   // The generation goes up first, so a crash never leaves changed data under an old generation.
   step('generation');
-  if (consent !== undefined && !consent()) return ok(NO_WRITE('refused'));
-  // The generation stays too. The caller goes on from the event count.
-  if (plan.unchanged) return ok({ ...NO_WRITE('nothing'), eventCount: plan.updated.event_count });
+  const stop = unwritten(plan, consent);
+  if (stop !== undefined) return ok(stop);
   if (plan.seed !== undefined) {
     const seeded = writeState(p, plan.seed);
     if (!seeded.ok) return seeded;
@@ -350,35 +428,17 @@ function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options
   if (!raised.ok) return raised;
   options.pause?.('generation-raised');
 
-  step('initial-header');
-  if (plan.initial !== undefined) {
-    const written = writeHeader(p, plan.initial);
-    if (!written.ok) return written;
-  }
-  step('repair-tail');
-  const repaired = repairTail(p, plan.paths);
-  if (!repaired.ok) return repaired;
+  const opened = openRecord(p, plan, step, 'flush');
+  if (!opened.ok) return opened;
   // After the append, steps 4 to 6 run to the end: a half-published capture would wait for the next repair.
   const append = timeLeft(deadline);
   if (!append.ok) return append;
-  if (plan.side !== undefined) {
-    step('side');
-    const side = writeSideFile(p, plan.paths, plan.side);
-    if (!side.ok) return side;
-  }
-  step('append');
-  const appended = appendEvents(p, plan.paths, plan.bytes);
+  const side = writeSide(p, plan, step, 'flush');
+  if (!side.ok) return side;
+  const appended = writeEvents(p, plan, step, 'flush');
   if (!appended.ok) return appended;
-  step('source');
-  if (plan.source !== undefined) {
-    const source = writeSource(p, plan.paths, plan.source);
-    if (!source.ok) return source;
-  }
-  step('header');
-  if (!plan.quiet) {
-    const header = writeHeader(p, plan.updated);
-    if (!header.ok) return header;
-  }
+  const closed = closeRecord(p, plan, plan.updated, step, 'flush');
+  if (!closed.ok) return closed;
   step('publish');
   if (plan.publishing) {
     const published = publishCapture(p, plan.updated.capture_seq);
@@ -387,13 +447,16 @@ function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options
   options.pause?.('published');
 
   step('index');
-  const index: IndexOutcome = plan.publishing
-    ? indexPublished(p, plan.updated, deadline, options.indexer ?? NO_INDEXER)
-    : { indexed: true, indexError: null };
-  return ok({
-    outcome: plan.publishing ? 'published' : 'status', appended: plan.appended,
-    captureSeq: plan.updated.capture_seq, eventCount: plan.updated.event_count, ...index,
-  });
+  const index = plan.publishing
+    ? indexPublished(p, [plan.updated], deadline, options.indexer ?? NO_INDEXER)
+    : NOTHING_TO_INDEX;
+  return ok(batchResult(plan, plan.updated, index));
+}
+
+function checkBatch(batch: CaptureBatch): Result<void> {
+  const id = parseSessionId(batch.sessionId);
+  if (!id.ok) return id;
+  return batch.events.length > MAX_BATCH_EVENTS ? err('INPUT_TOO_LARGE') : ok(undefined);
 }
 
 /**
@@ -404,10 +467,160 @@ function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options
 export function writeBatch(
   p: ProjectRef, batch: CaptureBatch, options: CaptureOptions = {}, consent?: () => boolean,
 ): Result<BatchResult> {
-  const id = parseSessionId(batch.sessionId);
-  if (!id.ok) return id;
-  if (batch.events.length > MAX_BATCH_EVENTS) return err('INPUT_TOO_LARGE');
+  const checked = checkBatch(batch);
+  if (!checked.ok) return checked;
   return withLock(p, options.waitMs ?? LOCK_WAIT_MS, CAPTURE_HOLD_MS, deadline => capture(p, batch, deadline, options, consent), lockOptions(options));
+}
+
+export interface GroupMember {
+  readonly batch: CaptureBatch;
+  readonly consent?: () => boolean;
+}
+
+export interface GroupOptions extends CaptureOptions {
+  /** The system whose way to flush the files of a phase is used. A test passes another one. */
+  readonly platform?: NodeJS.Platform;
+}
+
+export interface GroupResult {
+  /** For each member in order: its result, or `undefined` for one that was not written and goes into a later write. */
+  readonly results: readonly (Result<BatchResult> | undefined)[];
+  /** True if a write or a flush failed, so the write ended for all members and none of them is stored. */
+  readonly failed: boolean;
+}
+
+interface Planned {
+  /** The position among the members. */
+  readonly at: number;
+  readonly plan: Plan;
+  readonly step: Step;
+}
+
+/**
+ * One phase of a group write over its members, then the flush of their folders. It gives the members that go on. A
+ * member that can not be written for a reason of its own leaves with that result, and a member that does not fit in
+ * the hold time leaves with none, unless no member fits. An `IO_ERROR` can be a failed write to the disk, so it ends
+ * the write for all members, as a failed flush does.
+ */
+function writePhase<Member extends Planned>(
+  p: ProjectRef, members: readonly Member[], results: (Result<BatchResult> | undefined)[],
+  write: (member: Member) => Result<void>,
+): Result<readonly Member[]> {
+  const written: Member[] = [];
+  for (const member of members) {
+    const done = write(member);
+    if (done.ok) written.push(member);
+    else if (done.error.code === 'IO_ERROR') return done;
+    else if (done.error.code !== 'LOCK_BUSY' || written.length === 0) results[member.at] = done;
+  }
+  for (const folder of new Set(written.map(({ plan }) => storePath(p, plan.paths.dir)))) {
+    const flushed = syncDirectory(folder);
+    if (!flushed.ok) return flushed;
+  }
+  return ok(written);
+}
+
+function captureGroup(
+  p: ProjectRef, members: readonly GroupMember[], deadline: Deadline, options: GroupOptions,
+): Result<GroupResult> {
+  // A new state would need the key of each side file to be stored first, so a group needs a stored one.
+  const stored = readState(p);
+  if (!stored.ok) return stored;
+  const results: (Result<BatchResult> | undefined)[] = members.map(() => undefined);
+  const taken = new Set<SessionId>();
+  const planned: Planned[] = [];
+  for (const [at, { batch, consent }] of members.entries()) {
+    // A second batch of a session can be planned only after the first one is written.
+    if (taken.has(batch.sessionId)) continue;
+    taken.add(batch.sessionId);
+    const step = stepsOf(options, batch.sessionId);
+    const begun = begin(p, batch, step);
+    if (!begun.ok) results[at] = begun;
+    else if ('outcome' in begun.value) results[at] = ok(begun.value);
+    else {
+      step('generation');
+      const stop = unwritten(begun.value, consent);
+      if (stop === undefined) planned.push({ at, plan: begun.value, step });
+      else results[at] = ok(stop);
+    }
+  }
+  if (planned.length === 0) return ok({ results, failed: false });
+  // As in a single write, nothing is written with no hold time left.
+  const start = timeLeft(deadline);
+  if (!start.ok) {
+    for (const { at } of planned) results[at] = start;
+    return ok({ results, failed: false });
+  }
+  let live: readonly Planned[] = planned;
+  // A failed write or flush: no later phase runs for any member, and none of them is stored.
+  const failed = (error: Extract<Result<never>, { readonly ok: false }>): Result<GroupResult> => {
+    for (const { at } of live) results[at] = error;
+    return ok({ results, failed: true });
+  };
+  const raised = raiseRecordGeneration(p);
+  if (!raised.ok) return failed(raised);
+  options.pause?.('generation-raised');
+
+  const sync = phaseSync(options.platform ?? process.platform);
+  const opened = writePhase(p, live, results, ({ plan, step }) => {
+    const left = timeLeft(deadline);
+    if (!left.ok) return left;
+    const record = openRecord(p, plan, step, sync);
+    return record.ok ? writeSide(p, plan, step, sync) : record;
+  });
+  if (!opened.ok) return failed(opened);
+  live = opened.value;
+  const appended = writePhase(p, live, results, ({ plan, step }) => writeEvents(p, plan, step, sync));
+  if (!appended.ok) return failed(appended);
+  live = appended.value;
+
+  // Each header takes the next value above the published one, in the order of the members.
+  const state = readState(p);
+  if (!state.ok) return failed(state);
+  let captureSeq = state.value.published;
+  const headers = new Map<number, SessionHeader>();
+  const closed = writePhase(p, live, results, ({ at, plan, step }) => {
+    const header = plan.publishing ? { ...plan.updated, capture_seq: captureSeq + 1 } : plan.updated;
+    const record = closeRecord(p, plan, header, step, sync);
+    if (!record.ok) return record;
+    if (plan.publishing) captureSeq = header.capture_seq;
+    headers.set(at, header);
+    return record;
+  });
+  if (!closed.ok) return failed(closed);
+  live = closed.value;
+
+  for (const { step } of live) step('publish');
+  if (captureSeq > state.value.published) {
+    const published = publishCapture(p, captureSeq);
+    if (!published.ok) return failed(published);
+  }
+  options.pause?.('published');
+
+  // Step 7 comes only here, after the flush of each phase.
+  for (const { step } of live) step('index');
+  const fresh = live.flatMap(({ at, plan }) => (plan.publishing ? headers.get(at) ?? [] : []));
+  const index = fresh.length === 0 ? NOTHING_TO_INDEX : indexPublished(p, fresh, deadline, options.indexer ?? NO_INDEXER);
+  for (const { at, plan } of live) {
+    results[at] = ok(batchResult(plan, headers.get(at) ?? plan.updated, plan.publishing ? index : NOTHING_TO_INDEX));
+  }
+  return ok({ results, failed: false });
+}
+
+/**
+ * Write the batches of several sessions in one hold of the main lock: the steps of contract 5.4 in phases. Each phase
+ * runs over all sessions and is on the disk before the next one starts. `published` goes up once, after the last
+ * header, so no session is listed before its files are complete. It needs a stored state.
+ */
+export function writeGroup(
+  p: ProjectRef, members: readonly GroupMember[], options: GroupOptions = {},
+): Result<GroupResult> {
+  if (members.length > MAX_GROUP_SESSIONS) return err('INPUT_TOO_LARGE');
+  for (const { batch } of members) {
+    const checked = checkBatch(batch);
+    if (!checked.ok) return checked;
+  }
+  return withLock(p, options.waitMs ?? LOCK_WAIT_MS, CAPTURE_HOLD_MS, deadline => captureGroup(p, members, deadline, options), lockOptions(options));
 }
 
 /**
