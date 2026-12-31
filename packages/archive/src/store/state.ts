@@ -77,7 +77,10 @@ export function hasUnpublished(p: ProjectRef): boolean {
   return unpublished.has(p.root);
 }
 
-/** Call under the main lock, directly after a header got a new `capture_seq`. */
+/**
+ * Call under the main lock, directly after a header got a new `capture_seq`. The mark protects only its own process:
+ * another process can publish above the header that is left.
+ */
 export function markUnpublished(p: ProjectRef): void {
   unpublished.add(p.root);
 }
