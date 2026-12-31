@@ -38,7 +38,7 @@ The archive adds `mcp.archive` to `opencode.json` in `~/.config/opencode`. If on
 - If you rename `opencode.json` to `opencode.jsonc` later, `archive doctor` says that the entry was taken out, and `archive uninstall` leaves it in the new file. Remove it by hand.
 - Before the archive changes a file that is there, it keeps a copy with the end `.archive-backup`.
 - After `uninstall`, an empty `mcp` object can stay.
-- If one of the settings files of OpenCode has `mcp.servers`, the archive adds no new entry, and `archive doctor` prints the lines that you can add there. An entry that is there already stays.
+- If one of the settings files of OpenCode has `mcp.servers`, the archive adds no new entry, but it keeps one that it made before. `archive doctor` then prints the lines that you can add. `archive uninstall` does not remove lines that you added.
 - A change puts a new file in the place of the old one. Its mode stays. Its group and its extended attributes, for example Finder tags, can be lost.
 
 ## Our entry in Goose
