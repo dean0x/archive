@@ -139,6 +139,12 @@ export interface IngestResult {
 
 type Stop = Exclude<IngestResult['outcome'], 'next-wake'>;
 
+/**
+ * What a session does with its imported rows: it stores them all, it leaves out those that its original holds, or it
+ * leaves out each one, because its original was forgotten.
+ */
+type ImportRule = 'all' | 'not-held' | 'none';
+
 interface Context {
   readonly p: ProjectRef;
   readonly source: FormSource;
@@ -149,8 +155,7 @@ interface Context {
   readonly copyOf: SessionId | null;
   /** The session that started this one as a subagent. */
   readonly parent: SessionId | null;
-  /** True if the original holds the imported rows, or was forgotten: the copy does not store them. */
-  skipImported: boolean;
+  imports: ImportRule;
   readonly maxKeys: number;
   added: number;
   fromStart: boolean;
@@ -683,6 +688,17 @@ async function newRow(context: Context, run: Run, keyed: Keyed): Promise<Result<
   return ok(seqs);
 }
 
+/**
+ * True for an imported row that a session takes as its own: its original does not hold it now, or it is stored here, so
+ * that the read gives it no mark as undone. Such a row is not listed as imported: else the next read stores each row.
+ */
+function isOwn(context: Context, run: Run, row: ContentRow, draft: Draft): boolean {
+  if (context.imports !== 'not-held' || !draft.imported) return false;
+  if (row.onlyHere === true) return true;
+  // The key of a row with a native id does not depend on the rows before it.
+  return (row.nativeId ?? '') !== '' && run.keys.get(keyOf(context, run, row, draft)?.uid ?? '') !== undefined;
+}
+
 /** Take one row into the batch. */
 async function takeRow(context: Context, run: Run, row: FormRow): Promise<Result<void>> {
   if (run.rows.length >= MAX_ROWS) return err('INPUT_TOO_LARGE');
@@ -694,9 +710,10 @@ async function takeRow(context: Context, run: Run, row: FormRow): Promise<Result
     const name = storedRowType(context.key, row.name, context.clean.get(row.name) === true);
     countUnknown(run, name, row.position, row.bytes);
   } else {
-    const draft = draftOf(context, run, row);
+    const made = draftOf(context, run, row);
+    const draft = isOwn(context, run, row, made) ? { ...made, imported: false } : made;
     // A skipped row gets no key, so it does not count for the equal rows of the session itself.
-    if (!(draft.imported && context.skipImported)) {
+    if (!draft.imported || context.imports === 'all') {
       const keys = keyOf(context, run, row, draft);
       if (keys === undefined) countUnknown(run, 'unwritable-input', run.rows.length, 0);
       else {
@@ -1159,7 +1176,7 @@ function contextOf(p: ProjectRef, source: FormSource, options: IngestOptions, sh
     p, source, options, sessionId: sessionId.value, key: Buffer.from(state.value.hmac_key, 'hex'), startedAt,
     copyOf: original?.ok === true && original.value !== sessionId.value ? original.value : null,
     parent: starter?.ok === true && starter.value !== sessionId.value ? starter.value : null,
-    skipImported: false, maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(), clean: new Map(),
+    imports: 'all', maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(), clean: new Map(),
     names: new Map(),
     share, wrote: false, conflicts: options.conflicts ?? 0, held: undefined,
   });
@@ -1201,17 +1218,21 @@ function holdsNoImported({ p, sessionId }: Context): Result<boolean> {
 }
 
 /**
- * True if the imported rows of this session are not stored in it: its original holds them, or the original was
- * forgotten and the session is not let in. A copy that stored them before its original came keeps them, so that a read
- * from the start counts them as equal rows again. A session from `archive add` stores all its rows.
+ * Which imported rows this session does not store: those that its stored original holds, or each one if the original
+ * was forgotten and the session is not let in. A copy that stored them before its original came keeps storing them, so
+ * that a read from the start counts them as equal rows again. A session from `archive add` stores all its rows.
  */
-function originalHasThem(context: Context, tombstones: readonly Tombstone[]): Result<boolean> {
+function importRule(context: Context, tombstones: readonly Tombstone[]): Result<ImportRule> {
   const { p, copyOf, source } = context;
-  if (copyOf === null || source.session.way === 'add') return ok(false);
-  if (wasForgotten(tombstones, copyOf)) return isNotLetIn(context);
+  if (copyOf === null || source.session.way === 'add') return ok('all');
+  if (wasForgotten(tombstones, copyOf)) {
+    const out = isNotLetIn(context);
+    return out.ok ? ok(out.value ? 'none' : 'all') : out;
+  }
   const header = findHeader(p, copyOf);
-  if (header.ok) return holdsNoImported(context);
-  return header.error.code === 'NOT_FOUND' ? ok(false) : header;
+  if (!header.ok) return header.error.code === 'NOT_FOUND' ? ok('all') : header;
+  const none = holdsNoImported(context);
+  return none.ok ? ok(none.value ? 'not-held' : 'all') : none;
 }
 
 async function ingest(
@@ -1236,9 +1257,9 @@ async function ingest(
     const stop = refuse(context);
     return stop.ok ? result(stop.value) : stop;
   }
-  const skip = originalHasThem(context, tombstones.value);
-  if (!skip.ok) return skip;
-  context.skipImported = skip.value;
+  const rule = importRule(context, tombstones.value);
+  if (!rule.ok) return rule;
+  context.imports = rule.value;
 
   let forced = false;
   // The first read, the retries and one change to a read from the start.
@@ -1338,7 +1359,9 @@ export async function replayForm(p: ProjectRef, request: ReplayRequest): Promise
     for (const row of chunk.value.rows) {
       if (row.type === 'undone' || row.type === 'unknown') continue;
       const draft = draftOf(context, run, row);
-      if (draft.imported && request.skipImported) continue;
+      // A row with a native id can be one that only this copy holds, and its key alone says if it is stored.
+      // A row with a native id can be one that only this copy holds, and its key alone says if it is stored.
+      if (draft.imported && request.skipImported && (row.nativeId ?? '') === '') continue;
       // A row that the rule drops now can be stored with its whole text, under the key of its source value.
       const sourceValue = row.type === 'tool_call' ? row.input : row.type === 'tool_result' ? row.text : undefined;
       const forms = draft.hit ? [draft, { ...draft, input: sourceValue }] : [draft];

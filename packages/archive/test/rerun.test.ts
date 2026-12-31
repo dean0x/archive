@@ -957,6 +957,20 @@ describe('a session of another agent', () => {
       expect(texts()[1]).toBe(LISTED_FILE_DROP);
     });
 
+    it('judges by the source a call that only a copy holds, and its source holds no more', async () => {
+      await store([said('the original session')], { nativeId: 'original' });
+      const copy = { copyOf: { agent: 'codex', nativeId: 'original' } };
+      const rows = [called('c1', HIDDEN, { imported: true }), resulted('c1', 'opaque text', { imported: true })]
+        .map((row, at): FormRow => ({ ...row, nativeId: `row_${at}`, onlyHere: true }));
+      await store([older(rows[0] as FormRow), rows[1] as FormRow], copy);
+      setSide({ tools: '0' });
+
+      const report = unwrap(await rerun({ formSources: from(rows, copy) }));
+
+      expect(report).not.toHaveProperty('cut');
+      expect(texts()[1]).toBe(LISTED_FILE_DROP);
+    });
+
     it.each([
       ['gives an error', () => err('NOT_FOUND')],
       ['is of another session', () => ok(agentSource(p.root, spec(hidden, { nativeId: 'another' })))],

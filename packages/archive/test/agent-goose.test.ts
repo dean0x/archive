@@ -29,6 +29,7 @@ import type { AgentRow } from '../src/agents/table.js';
 import { checkActiveProject } from '../src/project.js';
 import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
 import { readSideFile } from '../src/store/agent-file.js';
+import { forgetSessions } from '../src/forget.js';
 import { findHeader } from '../src/store/headers.js';
 import { pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
@@ -757,6 +758,128 @@ describe('the scan of a Goose database', () => {
 
     const copy = `copy@${START + 1_800}`;
     expect([texts(copy), side(copy).copy_of]).toEqual([['A prompt of the copy.'], idOf()]);
+  });
+
+  /** `copy_session` of Goose: new row ids, the same message ids, times, contents and metadata. */
+  function fork(source: string, id: string, after: number): string {
+    const created = new Date((START + after) * 1000).toISOString().slice(0, 19).replace('T', ' ');
+    addSession(id, { created_at: created });
+    change(db => db.prepare(`INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
+      SELECT message_id, ?, role, content_json, created_timestamp, metadata_json FROM messages WHERE session_id = ? ORDER BY id`)
+      .run(id, source));
+    return `${id}@${START + after}`;
+  }
+  const say = (words: string, at: number, session = SESSION): void => message('user', [text(words)], { at, session });
+  const cut = (words: string, session = SESSION): void => change(db => {
+    db.prepare('DELETE FROM messages WHERE session_id = ? AND content_json LIKE ?').run(session, `%${words}%`);
+  });
+  const remove = (session: string): void => change(db => {
+    db.prepare('DELETE FROM messages WHERE session_id = ?').run(session);
+    db.prepare('DELETE FROM sessions WHERE id = ?').run(session);
+  });
+  const marked = (native: string): string[] => {
+    const ranges = side(native).undone;
+    return events(native).filter(event => ranges.some(([first, last]) => event.seq >= first && event.seq <= last))
+      .map(event => event.text);
+  };
+
+  describe('a copy whose source does not hold the copied rows', () => {
+    it('stores the rows of a deleted copy in a copy of it', async () => {
+      addSession();
+      say('Row of A.', 1);
+      fork(SESSION, 'b', 10);
+      say('Row of B.', 20, 'b');
+      const third = fork('b', 'c', 30);
+      say('Row of C.', 40, 'c');
+      remove('b');
+
+      await run();
+
+      expect([texts(), texts(third)]).toEqual([['Row of A.'], ['Row of B.', 'Row of C.']]);
+    });
+
+    it('stores the rows that an edit cut from the source', async () => {
+      addSession();
+      say('Row 1.', 1);
+      say('Row 2.', 2);
+      const copy = fork(SESSION, 'b', 10);
+      cut('Row 2.');
+      say('Other row 2.', 20);
+
+      await run();
+
+      expect([texts(), texts(copy)]).toEqual([['Row 1.', 'Other row 2.'], ['Row 2.']]);
+    });
+
+    it('stores the later rows of a longer import of the same talk', async () => {
+      addSession(SESSION, { created_at: '2026-12-29 09:01:40' });
+      message('user', [text('Row 1.')], { at: 101, id: 'shared' });
+      addSession('b', { created_at: '2026-12-29 09:03:20' });
+      message('user', [text('Row 1.')], { at: 101, session: 'b', id: 'shared' });
+      say('Row 2.', 102, 'b');
+
+      await run();
+
+      expect([texts(`${SESSION}@${START + 100}`), texts(`b@${START + 200}`)]).toEqual([['Row 1.'], ['Row 2.']]);
+    });
+
+    it('stores a new row of a copy that the clock put before its start', async () => {
+      addSession();
+      say('Row of A.', 1);
+      const copy = fork(SESSION, 'b', 100);
+      say('New row of B.', 95, 'b');
+
+      await run();
+
+      expect(texts(copy)).toEqual(['New row of B.']);
+    });
+
+    it('keeps each row one time over later reads of the copy', async () => {
+      addSession();
+      say('Row 1.', 1);
+      say('Row 2.', 2);
+      const copy = fork(SESSION, 'b', 10);
+      cut('Row 2.');
+      await run();
+      say('First of B.', 20, 'b');
+      await run();
+      say('Second of B.', 30, 'b');
+
+      await run();
+
+      expect([texts(copy), marked(copy)]).toEqual([['Row 2.', 'First of B.', 'Second of B.'], []]);
+    });
+
+    it('stores no copied row of a forgotten source, also one that the source holds no more', async () => {
+      addSession();
+      say('Row 1.', 1);
+      message('assistant', [text('Answer 2.')], { at: 2 });
+      await run();
+      unwrap(forgetSessions(p, [idOf()]));
+      const copy = fork(SESSION, 'b', 10);
+      cut('Answer 2.');
+      say('Own prompt.', 20, 'b');
+
+      await run();
+
+      expect(texts(copy)).toEqual(['Own prompt.']);
+    });
+
+    it('gives a stored row no mark when another source holds it later', async () => {
+      addSession();
+      say('Row of A.', 1);
+      fork(SESSION, 'b', 10);
+      say('Row of B.', 20, 'b');
+      const third = fork('b', 'c', 30);
+      say('Row of C.', 40, 'c');
+      await run();
+      remove(SESSION);
+      say('More of C.', 50, 'c');
+
+      await run();
+
+      expect([texts(third), marked(third)]).toEqual([['Row of B.', 'Row of C.', 'More of C.'], []]);
+    });
   });
 
   it('links a subagent to its parent, and drops the result of the delegate call', async () => {

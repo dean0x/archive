@@ -9,7 +9,7 @@ import { joinedRead, jsonFields, millisOf, text } from './opencode-read.js';
 import type { Query, Said } from './opencode-read.js';
 import { planRowsV1 } from './opencode-v1.js';
 import type { Revert, SessionFacts } from './opencode-v1.js';
-import { listRowsV2, planRowsV2 } from './opencode-v2.js';
+import { idsV2, listRowsV2, planRowsV2 } from './opencode-v2.js';
 import type { ListedV2 } from './opencode-v2.js';
 import { textOf } from './rows.js';
 import { fieldsOf } from './tools.js';
@@ -346,12 +346,14 @@ function openRows(path: string, session: OpencodeSession): Result<FormRead> {
   };
   const first = one === undefined ? undefined : planRowsV1(query, facts, revertInOne(one, two, listed?.value));
   if (first?.ok === false) return first;
+  const source = session.copyOf === null ? undefined : idsV2(query, session.copyOf);
+  if (source?.ok === false) return source;
   const later = listed === undefined ? undefined : planRowsV2(query, {
     id: session.id, now: session.cwd, folderUnknown: session.folderUnknown, created: session.created,
     byPerson: session.byPerson,
   }, listed.value, {
     copied: new Set(first?.value.ids), parts: shape.parts,
-    revert: revertOf(two?.['revert'])?.messageID,
+    revert: revertOf(two?.['revert'])?.messageID, source: source?.value,
   });
   if (later?.ok === false) return later;
   // One count of the prompts over both reads.

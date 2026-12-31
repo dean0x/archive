@@ -7,6 +7,7 @@ import {
   readDatabasePage,
 } from './database.js';
 import type { DatabasePage, PageQuery, SessionList, SqlRow, SqlValue, TableSet } from './database.js';
+import { asOnlyHere } from './form.js';
 import type { FormChunk, FormRead, FormRow, FormSession, FormSource } from './form.js';
 import { baseRow, callRows, isListedAddress, resultRows, textOf, unknownRow, withoutListedFiles } from './rows.js';
 import type { RowLine } from './rows.js';
@@ -85,6 +86,10 @@ const SOURCES_SQL = `SELECT ${text('s.id', 'id')}, ${text('s.created_at', 'creat
   'CROSS JOIN messages o ON o.message_id = m.message_id CROSS JOIN sessions s ON s.id = o.session_id ' +
   `WHERE m.session_id = ? AND ${seconds('m.created_timestamp')} < ? AND m.message_id <> '' ` +
   'AND o.session_id <> m.session_id';
+// The messages of a copy that its source holds now. With no message id, the time of a row alone decides.
+// `+o.session_id` keeps the search on the index of the message ids.
+const HELD_SQL = "SELECT m.id AS id FROM messages m WHERE m.session_id = ? AND (IFNULL(m.message_id, '') = '' " +
+  'OR EXISTS (SELECT 1 FROM messages o WHERE o.message_id = m.message_id AND +o.session_id = ?))';
 // From the session row, so that a session with no message gives a row and a deleted one gives none.
 const IDS_SQL = `SELECT ${text('s.created_at', 'created')}, m.id AS id, m.created_timestamp AS at, ` +
   'IFNULL(octet_length(m.content_json), 0) + IFNULL(octet_length(m.metadata_json), 0) AS bytes ' +
@@ -412,7 +417,18 @@ function messageRows(
   return taken(parts.flatMap((part, index) => partRows(session, state, message, part, index)));
 }
 
-function reader(path: string, session: GooseSession, listed: readonly Listed[]): FormRead {
+/** The row numbers of the messages that the source of a copy holds now, or undefined for a session with no source. */
+function heldBySource(path: string, { id, copyOf }: GooseSession): Result<ReadonlySet<SqlValue> | undefined> {
+  const source = copyOf === null ? undefined : LISTED_ID.exec(copyOf)?.[1];
+  if (source === undefined) return ok(undefined);
+  const given = rowsOf(path, HELD_SQL, [id, source], MAX_LIST_ROWS);
+  if (!given.ok) return given;
+  return given.value.more ? err('INPUT_TOO_LARGE') : ok(new Set(given.value.rows.map(row => row['id'] ?? null)));
+}
+
+function reader(
+  path: string, session: GooseSession, listed: readonly Listed[], held: ReadonlySet<SqlValue> | undefined,
+): FormRead {
   const groups = groupsOf(listed);
   const state: ReadState = { seen: new Map(), prompts: new Set(), summarised: false, said: false };
   let group = 0;
@@ -432,7 +448,7 @@ function reader(path: string, session: GooseSession, listed: readonly Listed[]):
       const made = row === undefined ? taken([], true)
         : messageRows(session, state, row, position, position === listed.length - 1);
       position += 1;
-      rows.push(...made.rows);
+      rows.push(...(held?.has(one.id) === false ? made.rows.map(asOnlyHere) : made.rows));
       oversize += made.oversize;
       partial ||= made.partial;
     }
@@ -461,7 +477,9 @@ export function gooseSource({ file, id }: GooseOptions): Result<FormSource> {
   };
   const open = (): Result<FormRead> => {
     const listed = listMessages(file, found.value);
-    return listed.ok ? ok(reader(file, found.value, listed.value)) : listed;
+    if (!listed.ok) return listed;
+    const held = heldBySource(file, found.value);
+    return held.ok ? ok(reader(file, found.value, listed.value, held.value)) : held;
   };
   return ok({ session, reader: GOOSE_READER, open });
 }

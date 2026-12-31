@@ -4,6 +4,7 @@ import type { Result } from '@internal/contract';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
 import { MAX_LIST_ROWS, compareKeys, fetchByKey, groupsOf, guardedSql } from './database.js';
 import type { SqlRow, SqlValue } from './database.js';
+import { asOnlyHere } from './form.js';
 import type { FormRow } from './form.js';
 import { NOTHING, damaged, jsonFields, marksOf, millisOf, taken, text, withoutEmbeddedFiles } from './opencode-read.js';
 import type { Line, Query, Said, Taken } from './opencode-read.js';
@@ -399,6 +400,28 @@ export interface OptionsV2 {
   readonly parts: boolean;
   /** The message from which the session is undone. */
   readonly revert: string | undefined;
+  /** The ids of the messages that the source of a fork holds now, or undefined for a session with no source. */
+  readonly source: ReadonlySet<string> | undefined;
+}
+
+/** The messages of one session, by their ids. */
+export function idsV2(query: Query, session: string): Result<ReadonlySet<string>> {
+  const given = query({
+    sql: `SELECT ${text('id', 'id')} FROM session_message WHERE session_id = ?`, params: [session], most: MAX_LIST_ROWS,
+  });
+  if (!given.ok) return given;
+  if (given.value.more) return err('INPUT_TOO_LARGE');
+  return ok(new Set(given.value.rows.flatMap(({ id }) => (typeof id === 'string' ? [id] : []))));
+}
+
+/** A row of a fork has the id of its source message and a number. With another form of id, the time alone decides. */
+const FORKED_ID = /^(msg_.+)_\d+$/u;
+
+/** The rows of a message of a fork, with a mark if the source holds that message no more. */
+function judged(made: Taken, id: string, source: ReadonlySet<string> | undefined): Taken {
+  const from = FORKED_ID.exec(id)?.[1];
+  return source === undefined || from === undefined || source.has(from)
+    ? made : { ...made, rows: made.rows.map(asOnlyHere) };
 }
 
 export interface PlanV2 {
@@ -419,8 +442,9 @@ function laterThan(messages: readonly Message[], copied: ReadonlySet<string>): r
 }
 
 function lineOf(
-  query: Query, state: ReadState, units: readonly Unit[], { first, undoneFrom, partial }: {
+  query: Query, state: ReadState, units: readonly Unit[], { first, undoneFrom, partial, source }: {
     readonly first: number; readonly undoneFrom: bigint | undefined; readonly partial: boolean;
+    readonly source: ReadonlySet<string> | undefined;
   },
 ): Line {
   const groups = groupsOf(units);
@@ -450,7 +474,7 @@ function lineOf(
         const part = (at: number): SqlRow | undefined => found.value.get(String(start + at));
         if (undoneFrom !== undefined && unit.seq >= undoneFrom) into.undone();
         for (const made of messageRows(state, unit, messages.value.get(unit.id), position < units.length - 1,
-          first + position, part)) into.take(made);
+          first + position, part)) into.take(judged(made, unit.id, source));
         position += 1;
       }
       return ok(undefined);
@@ -460,7 +484,7 @@ function lineOf(
 
 /** The read of the 2.x rows of one session, from the list of its messages and the list of its parts. */
 export function planRowsV2(
-  query: Query, session: SessionFactsV2, listed: ListedV2, { copied, parts, revert }: OptionsV2,
+  query: Query, session: SessionFactsV2, listed: ListedV2, { copied, parts, revert, source }: OptionsV2,
 ): Result<PlanV2> {
   const messages = laterThan(listed.messages, copied);
   const stored = parts ? partList(query, session.id) : ok({ byMessage: new Map<string, Part[]>(), partial: false });
@@ -470,7 +494,7 @@ export function planRowsV2(
   const units = messages.map(message => unitOf(message, stored.value.byMessage.get(message.id) ?? []));
   const from = {
     first: copied.size, undoneFrom: listed.messages.find(message => message.id === revert)?.seq,
-    partial: listed.partial || stored.value.partial,
+    partial: listed.partial || stored.value.partial, source,
   };
   return ok({
     some: units.length > 0,

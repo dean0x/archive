@@ -40,6 +40,8 @@ export type FormRow = {
   readonly sub: string | null;
   /** The native id of an older row that this row replaces. It asks for a read from the start. */
   readonly replaces: string | null;
+  /** Set on a row of a copy whose source does not hold it now. It is never stored. */
+  readonly onlyHere?: true;
 } & (
   | { readonly type: 'prompt'; readonly text: string; readonly mark: PromptMark; readonly imported: boolean }
   | { readonly type: 'answer' | 'summary' | 'note'; readonly text: string; readonly imported: boolean }
@@ -59,6 +61,8 @@ export type FormRow = {
   | { readonly type: 'undone'; readonly from: FormPlace }
   | { readonly type: 'unknown'; readonly name: string; readonly position: number; readonly bytes: number }
 );
+
+export const asOnlyHere = (row: FormRow): FormRow => ({ ...row, onlyHere: true });
 
 /** Where one file of a session stands after the rows that were given. A database reader gives offset and size 0. */
 export type FormFile = Pick<SourceFileOffset, 'offset' | 'size' | 'mtime_ms' | 'head_fingerprint' | 'tail_fingerprint'>;

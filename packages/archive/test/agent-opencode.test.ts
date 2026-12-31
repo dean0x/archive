@@ -1697,6 +1697,26 @@ describe('the scan of an OpenCode database', () => {
       expect([texts('ses_fork'), side('ses_fork').copy_of]).toEqual([['A prompt of the fork.'], idOf()]);
     });
 
+    it('stores the rows of a fork that a committed undo cut from the source, each one time', async () => {
+      const [asked, second] = [msgId(1), msgId(2)];
+      addSession2();
+      user2('Row 1.', {}, { id: asked, at: 1 });
+      addSession2('ses_fork', { time_created: START + 10_000, fork_session_id: SESSION });
+      user2('Row 1.', {}, { session: 'ses_fork', id: `${asked}_0`, at: 1 });
+      user2('Row 2.', {}, { session: 'ses_fork', id: `${second}_1`, at: 2 });
+      user2('Other row 2.', {}, { id: msgId(20), at: 20 });
+      await run();
+      user2('First of the fork.', {}, { session: 'ses_fork', at: 30 });
+      await run();
+      user2('Second of the fork.', {}, { session: 'ses_fork', at: 40 });
+
+      await run();
+
+      expect([texts(), texts('ses_fork')]).toEqual([
+        ['Row 1.', 'Other row 2.'], ['Row 2.', 'First of the fork.', 'Second of the fork.'],
+      ]);
+    });
+
     it('keeps the memory job in no file of the store', async () => {
       addSession2(SESSION, { metadata: '{"homeMemoryMaintenance":true}' });
       user2('Text of other sessions.');
