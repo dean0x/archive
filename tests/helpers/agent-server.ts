@@ -5,17 +5,17 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ProjectRef } from '@internal/contract';
-import { AGENT_TABLE } from '../../packages/archive/src/agents/table.js';
 import type { AgentTable } from '../../packages/archive/src/agents/table.js';
+import { fixedTable } from './agent-table.js';
 import { install } from '../../packages/archive/src/install/install.js';
 import { listProject } from '../../packages/archive/src/install/machine-file.js';
 import { checkActiveProject } from '../../packages/archive/src/project.js';
 import { initializedRoot, unwrap } from './archive-project.js';
 
-/** The table with these agents active, and with this way out for each of them. */
+/** A table with exactly these agents active beside Claude Code, and with this way out for each of them. */
 export const activeTable = (
   wayOut: AgentTable[number]['wayOut'] = null, keys: readonly string[] = ['codex'],
-): AgentTable => AGENT_TABLE.map(row => (keys.includes(row.key) ? { ...row, active: true, wayOut } : row));
+): AgentTable => fixedTable(...keys).map(row => (keys.includes(row.key) ? { ...row, wayOut } : row));
 
 export interface ServedProject {
   readonly root: string;

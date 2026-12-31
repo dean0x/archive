@@ -8,6 +8,7 @@ import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { AgentKey, ProjectRef, Result, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSession, linearRunner, said } from '../../../tests/helpers/agent-session.js';
+import { CLAUDE_ONLY, fixedTable as activeIn } from '../../../tests/helpers/agent-table.js';
 import { addSession } from '../src/agents/add.js';
 import { agentSessionCounts } from '../src/agents/counts.js';
 import type { AgentSessionCounts } from '../src/agents/counts.js';
@@ -38,7 +39,6 @@ import { AGENT_READERS, LIST_LIMITS, listFiles } from '../src/agents/readers.js'
 import type { AgentReader, ListLimits, ListedSession } from '../src/agents/readers.js';
 import { MAX_GIT_TRIES, scanAgents } from '../src/agents/scan.js';
 import type { ScanOptions, ScanReport } from '../src/agents/scan.js';
-import { AGENT_TABLE } from '../src/agents/table.js';
 import type { AgentTable } from '../src/agents/table.js';
 import { forgetSessions } from '../src/forget.js';
 import { guardPath, storePath } from '../src/guards.js';
@@ -251,8 +251,6 @@ describe('the cache of the scan', () => {
 });
 
 const CODEX = unwrap(parseAgentKey('codex'));
-const activeIn = (...keys: readonly string[]): AgentTable =>
-  AGENT_TABLE.map(row => (keys.includes(row.key) ? { ...row, active: true } : row));
 const TABLE = activeIn('codex');
 const SINCE = '2026-12-20T00:00:00.000Z';
 const BEFORE = '2026-12-19T09:00:00.000Z';
@@ -418,7 +416,7 @@ describe('the scan', () => {
         v: 1, agents: { codex: { since: SINCE, scope: 'all' } }, off: ['codex'],
       }), { mode: 0o600 }), TABLE],
       ['not named by the file', () => init(activeIn('gemini-cli')), TABLE],
-      ['not active', () => init(), AGENT_TABLE],
+      ['not active', () => init(), CLAUDE_ONLY],
     ])('does not read an agent that is %s', async (_name, arrange, table) => {
       mine(1);
       arrange();
@@ -438,11 +436,11 @@ describe('the scan', () => {
       expect(calls.list).toBe(0);
     });
 
-    it('uses the real table and readers by default', async () => {
+    it('uses the readers of the product by default, and reads no agent with a table that has no other one', async () => {
       mine(1);
       init();
 
-      const report = unwrap(await scanAgents(p, { env: env(), runner: () => linearRunner }));
+      const report = unwrap(await scanAgents(p, { env: env(), table: CLAUDE_ONLY, runner: () => linearRunner }));
 
       expect([report.outcome, stored(1)]).toEqual(['no-agent', [false]]);
     });

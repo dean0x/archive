@@ -292,9 +292,9 @@ describe('a built bin that runs the server for Codex', () => {
     expect(after).toEqual(before);
   });
 
-  it('is quiet in the released bin, which has no active agent, also in the listed folder', () => {
+  it('is quiet in a bin with no other agent active, also in the listed folder', () => {
     const served = listed();
-    const { replies, before, after } = run(bin, served, served.root);
+    const { replies, before, after } = run(activeBin(join(folder, 'none')), served, served.root);
     expect(replies).toEqual(quietReplies);
     expect(after).toEqual(before);
   });

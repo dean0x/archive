@@ -12,11 +12,11 @@ import { OTHER_ID, initializedRoot, projectBytes, unwrap } from '../../../tests/
 import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
 import { spawnReadyChild } from '../../../tests/helpers/spawn.js';
 import { runGit } from '../../../tests/helpers/git.js';
+import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { coverNewAgents } from '../src/agents/decision.js';
 import { AGENT_TABLE } from '../src/agents/table.js';
-import type { AgentTable } from '../src/agents/table.js';
 import { entryNotes, entryReport, leaveMachine, setUpEntries } from '../src/install/agent-entries.js';
 import type { EntryOutcome, SetupOptions } from '../src/install/agent-entries.js';
 import { install, uninstall } from '../src/install/install.js';
@@ -49,10 +49,7 @@ const newProject = (): ProjectRef => {
   return p;
 };
 
-/** A table in which the named agents are active too. */
-const table = (...keys: string[]): AgentTable =>
-  AGENT_TABLE.map(row => keys.includes(row.key) ? { ...row, active: true } : row);
-const ALL = table('codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli');
+const ALL = fixedTable('codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli');
 
 /** Each file of the scratch home counts as long unchanged, because the clock of the call is an hour ahead. */
 const LATER = () => Date.now() + 3_600_000;
@@ -337,8 +334,8 @@ describe('the conditions of a set up', () => {
   };
   beforeEach(() => present('codex', 'kimi-code'));
 
-  it('does nothing with the table of a release', () => {
-    nothing({ table: AGENT_TABLE });
+  it('does nothing with a table that has no other agent', () => {
+    nothing({ table: CLAUDE_ONLY });
   });
 
   it('does nothing for a project that is not on the list', () => {
@@ -685,7 +682,7 @@ describe('a backup that no row names', () => {
   it('gives no line for an agent that is not active', () => {
     present('kimi-code');
     writeFileSync(backupOf('kimi-code'), 'old', { mode: 0o600 });
-    expect(entryNotes(project, options({ table: AGENT_TABLE }))).toEqual([]);
+    expect(entryNotes(project, options({ table: CLAUDE_ONLY }))).toEqual([]);
   });
 });
 
@@ -967,7 +964,7 @@ describe('the removal of the last project', () => {
 
   it('removes the entries of an agent that is not active any more', () => {
     full();
-    expect(leave(project, { table: AGENT_TABLE })).toEqual([]);
+    expect(leave(project, { table: CLAUDE_ONLY })).toEqual([]);
     expect(rows()).toEqual([]);
   });
 

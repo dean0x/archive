@@ -5,11 +5,10 @@ import { cpSync, mkdirSync, realpathSync, symlinkSync, writeFileSync, mkdtempSyn
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AGENT_TABLE } from '../../archive/src/agents/table.js';
 import type { AgentTable } from '../../archive/src/agents/table.js';
 import { wakeRaised } from '../../archive/src/agents/wake.js';
 import { HOOK_TIMEOUT_SECONDS } from '../../archive/src/install/hook-command.js';
@@ -24,6 +23,7 @@ import { activeBin } from '../../../tests/helpers/active-bin.js';
 import { NOTE, withNotes, workers } from '../../../tests/helpers/agent-notes.js';
 import { activeTable, newHome, servedProject } from '../../../tests/helpers/agent-server.js';
 import type { ServedProject } from '../../../tests/helpers/agent-server.js';
+import { CLAUDE_ONLY } from '../../../tests/helpers/agent-table.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
@@ -136,7 +136,7 @@ it.each([
 });
 
 it.each<[string, Start]>([
-  ['an agent that is not active', { table: AGENT_TABLE }],
+  ['an agent that is not active', { table: CLAUDE_ONLY }],
   ['an agent with another way out', { table: activeTable('first-search', [KEY]) }],
   ['an agent with no decided way out', { table: activeTable(null, [KEY]) }],
   ['Claude Code', { key: 'claude-code', table: activeTable('start-hook', ['claude-code']) }],
@@ -422,9 +422,9 @@ describe('the built bin', () => {
     expect(existsSync(storePath(served.p, WAKE_PATH))).toBe(false);
   });
 
-  it('does nothing as it is released, where the agent is not active', () => {
+  it('does nothing in a bin where the agent is not active', () => {
     const served = noted();
-    const outcome = run(fileURLToPath(new URL('../dist/bin.js', import.meta.url)), form, served);
+    const outcome = run(activeBin(mkdtempSync(join(homedir(), 'active-bin-'))), form, served);
     expect(outcome).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
     expect(existsSync(storePath(served.p, WAKE_PATH))).toBe(false);
   });

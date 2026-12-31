@@ -9,6 +9,7 @@ import {
   activeTable, initialized, listTools, manualTimers, newHome, rootsChanged, rootsClient, rootsReply, rootsRequest, servedProject,
 } from '../../../tests/helpers/agent-server.js';
 import type { ServedProject } from '../../../tests/helpers/agent-server.js';
+import { CLAUDE_ONLY } from '../../../tests/helpers/agent-table.js';
 import { OTHER_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { MARKER, call, chunked, collect, converse, initialize, line, ping, toolResult, until } from '../../../tests/helpers/mcp-wire.js';
@@ -17,7 +18,6 @@ import { formSource } from '../../../tests/helpers/form-source.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { ingestSession } from '../src/agents/ingest.js';
-import { AGENT_TABLE } from '../src/agents/table.js';
 import { clearWake, wakeRaised } from '../src/agents/wake.js';
 import { createWorkerPid } from '../src/capture/pid.js';
 import type { SpawnFunction } from '../src/capture/spawn.js';
@@ -238,7 +238,7 @@ it('serves the project of the process folder to an active agent', async () => {
 });
 
 it.each([
-  ['an agent that is not active', (served: ServedProject) => agentOptions(served, { table: AGENT_TABLE })],
+  ['an agent that is not active', (served: ServedProject) => agentOptions(served, { table: CLAUDE_ONLY })],
   ['a project that is not on the machine list', (served: ServedProject) => {
     const home = newHome();
     roots.push(home);

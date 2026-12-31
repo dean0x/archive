@@ -24,7 +24,7 @@ let held = false;
 process.stdout.write('ready\n');
 const done = entries.setUpEntries(project.value, {
   env: { HOME: home }, source: { node, entry }, noWait: true,
-  table: agents.AGENT_TABLE.map(row => (row.key === 'qwen-code' ? { ...row, active: true } : row)),
+  table: agents.AGENT_TABLE.map(row => ({ ...row, active: row.key === 'claude-code' || row.key === 'qwen-code' })),
   afterParse: () => {
     if (name !== 'first' || held) return;
     held = true;
