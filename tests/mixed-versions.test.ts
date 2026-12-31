@@ -31,6 +31,22 @@ const LONG_TURNS = 200;
 const AT = '2026-12-29T09:00:00.000Z';
 const FAKE_MODEL = fileURLToPath(new URL('../packages/curation/test/fixtures/fake-claude.mjs', import.meta.url));
 
+/** The folder of the sessions of each agent in a home. */
+const AGENT_FOLDERS: Readonly<Partial<Record<AgentRow['key'], string>>> = {
+  codex: '.codex/sessions', pi: '.pi/agent/sessions', 'kimi-code': '.kimi-code/sessions',
+  'qwen-code': '.qwen/projects', 'gemini-cli': '.gemini/tmp',
+};
+
+const FOUR: readonly AgentRow['key'][] = ['pi', 'kimi-code', 'qwen-code', 'gemini-cli'];
+/** The copies of this build that meet a store of an old version, and the files that they make for their entries. */
+const NEW_COPIES: readonly (readonly [string, readonly AgentRow['key'][], readonly string[]])[] = [
+  ['Codex', ['codex'], ['.codex/config.toml']],
+  ['Pi, Kimi Code, Qwen Code and Gemini CLI', FOUR, [
+    '.gemini/settings.json', '.gemini/settings.json.archive-backup', '.kimi-code/mcp.json', '.pi/agent/mcp.json',
+    '.qwen/settings.json', '.qwen/settings.json.archive-backup',
+  ]],
+];
+
 // The first 8 digits differ, so that a citation of a session is not ambiguous.
 const claudeId = (n: number): string => `${(0x11110000 + n).toString(16)}-1111-4111-8111-111111111111`;
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 16);
@@ -253,6 +269,22 @@ function report(output: string, part: string): Record<string, any> {
   const start = output.indexOf(`${part}: {`);
   const end = output.indexOf('\n}', start);
   return JSON.parse(output.slice(start + part.length + 2, end + 2)) as Record<string, any>;
+}
+
+/** Each file below a folder with a digest of its bytes. */
+function files(folder: string): Record<string, string> {
+  return Object.fromEntries(readdirSync(folder, { recursive: true, withFileTypes: true }).filter(one => one.isFile())
+    .map(one => join(one.parentPath, one.name)).sort()
+    .map(path => [path.slice(folder.length + 1), sha(readFileSync(path, 'base64'))]));
+}
+
+/** The files that two looks at a folder do not have in common. */
+function difference(before: Record<string, string>, after: Record<string, string>) {
+  return {
+    added: Object.keys(after).filter(name => !(name in before)),
+    changed: Object.keys(before).filter(name => name in after && after[name] !== before[name]),
+    removed: Object.keys(before).filter(name => !(name in after)),
+  };
 }
 
 const PROMPTS = {
@@ -541,5 +573,60 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
       expect(await w.ok(install.bin, 'recall', 'search', term)).toBe('No results.\n');
     }
     expect(damage(w)).toEqual([]);
-    await w.ok(install.bin, 'doctor');  }, 180_000);
+    await w.ok(install.bin, 'doctor');
+  }, 180_000);
+
+  it.each(NEW_COPIES)('adds only its own lists on a store of 0.2.5, with %s active', async (_, active, settings) => {
+    const w = createWorld();
+    const install = makeInstall(released);
+    install.old('0.2.5');
+    w.write(1, ...PROMPTS.first);
+    w.write(2, ...PROMPTS.forgotten);
+    w.write(3, ...PROMPTS.third);
+    await w.ok(install.bin, 'init');
+    await w.capture(install.bin, 1, 2, 3);
+    await w.ok(install.bin, 'forget', claudeId(2));
+    await noteWorker(w, [install.bin, NAMES.curationWorkerCommand]);
+    const notes = await w.ok(install.bin, 'notes', 'lantern');
+    expect(notes).toContain(LESSON.title);
+    for (const key of active) mkdirSync(join(w.home, AGENT_FOLDERS[key]!), { recursive: true });
+    const before = storedEvents(w);
+    const storeBefore = files(w.store);
+    const homeBefore = files(w.home);
+
+    install.update(...active);
+    // The first hook of the new version starts its worker.
+    await w.capture(install.bin, 1);
+
+    // Each file of the old store keeps its bytes: ids, keys, events, offsets and notes. The new files are the list of
+    // the agents and the cache of what the worker read.
+    expect(difference(storeBefore, files(w.store))).toEqual({
+      added: [join(NAMES.archiveDir, NAMES.agentsCache), join(NAMES.archiveDir, NAMES.agentsFile)].sort(),
+      changed: [], removed: [],
+    });
+    const machine = [NAMES.nonGitInstallLock, NAMES.machineFile].map(name => join(NAMES.machineDir, name));
+    expect(difference(homeBefore, files(w.home))).toEqual(
+      { added: [...machine, ...settings].sort(), changed: [], removed: [] });
+    const listed = readJson<{ projects: { root: string }[] }>(join(w.home, NAMES.machineDir, NAMES.machineFile));
+    expect(listed.projects.map(row => row.root)).toEqual([w.root]);
+
+    // Nor does a later hook of a session store a thing again, also not of the forgotten one.
+    await w.capture(install.bin, 3, 2);
+    expect(storedEvents(w)).toEqual(before);
+    expect(await w.ok(install.bin, 'notes', 'lantern')).toBe(notes);
+    const status = await w.ok(install.bin, 'curation', 'status');
+    expect(status).toContain('items: 1');
+    expect(status).not.toContain('failed');
+    const doctor = await w.ok(install.bin, 'doctor');
+    const archive = report(doctor, NAMES.archiveDir);
+    expect(health({ doctor: { status: 0, stdout: doctor, stderr: '' } })).toEqual({
+      hooks: { missing: [], foreign: [], unresolvable: false }, recall: { mcp: 'registered', cliOnly: false },
+      errorLog: { lines: 0, last: null }, notes: { state: 'open', check: 'ok' },
+    });
+    const agents = (archive['otherAgents'] as { agents: { agent: string; entry?: Record<string, string> }[] }).agents;
+    const entries = agents.filter(one => one.entry !== undefined);
+    expect(entries.map(one => one.agent)).toEqual(active);
+    expect(entries.flatMap(one => Object.values(one.entry!)).filter(state => state !== 'ours')).toEqual([]);
+    expect(damage(w)).toEqual([]);
+  }, 180_000);
 });
