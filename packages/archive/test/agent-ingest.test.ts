@@ -286,6 +286,17 @@ describe('new rows and equal rows', () => {
     expect(new Set(uids()).size).toBe(1_100);
   });
 
+  it('writes a batch that comes in several chunks in one write', async () => {
+    const rows = Array.from({ length: 6 }, (_, i) => answer(`line ${i}`));
+    const batches: [rows: number, first: boolean][] = [];
+    const wrote = (count: number, first: boolean): void => void batches.push([count, first]);
+
+    const read = await ingest(spec(rows, { chunk: 4, slice: 1 }), { wrote });
+
+    expect([read.added, batches]).toEqual([6, [[4, true], [2, false]]]);
+    expect(offsets()?.files.main?.offset).toBe(6);
+  });
+
   it('stops after three retries when the session changes at each read', async () => {
     await ingest(spec([prompt('a')]));
     let opened = 0;

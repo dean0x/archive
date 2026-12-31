@@ -8,6 +8,12 @@ import type { LineFile } from './lines.js';
 import { placeOf } from './rows.js';
 
 /**
+ * The most source bytes whose rows a read from the start holds at one time. The rows of a whole batch of source would
+ * take several times as much memory.
+ */
+const SLICE_BYTES = 4 * 1024 * 1024;
+
+/**
  * The read of a session that can have several files. A normal read goes on at the stored places. A file with no stored
  * place, or a file that was rewritten, asks for a read of all files from their start.
  */
@@ -68,24 +74,33 @@ export function openFiles<F extends NamedFile>(
 /**
  * The rows of the files, chunk by chunk. `begin` runs for each file that a chunk reads, with `first` true before the
  * first line of that file, and gives the visitor of its lines.
+ *
+ * A batch of source is the lines up to `maxBytes`. A read from the start gives a batch in chunks of about `sliceBytes`,
+ * and each batch ends after the same line as with one chunk. A normal read gives a batch in one chunk, so that a row
+ * that asks for a read from the start is seen before the first write of its batch.
  */
 export function fileChunks<F extends NamedFile>(
   files: readonly OpenedFile<F>[], maxBytes: number,
   begin: (opened: OpenedFile<F>, first: boolean, rows: FormRow[]) => (line: SourceLine) => Result<boolean>,
+  sliceBytes: number = SLICE_BYTES,
 ): () => Result<FormChunk> {
+  const slice = files.every(file => file.previous === undefined) ? sliceBytes : maxBytes;
   let index = 0;
   /** The place in the file of `index` after the last chunk. */
   let place: FormFile | undefined;
+  /** The source bytes of the present batch that the chunks before held. */
+  let batched = 0;
   return () => {
     const rows: FormRow[] = [];
     const places: Record<string, FormFile> = {};
     let oversize = 0;
     let used = 0;
-    for (let at = index; at < files.length && used < maxBytes; at += 1) {
+    const most = Math.min(slice, maxBytes - batched);
+    for (let at = index; at < files.length && used < most; at += 1) {
       const opened = files[at] as OpenedFile<F>;
       const from = place ?? opened.previous;
       const visit = begin(opened, place === undefined, rows);
-      const read = opened.lines.read(from, maxBytes - used, rewritten => (rewritten ? err('CONCURRENT_CHANGE') : ok(visit)));
+      const read = opened.lines.read(from, most - used, rewritten => (rewritten ? err('CONCURRENT_CHANGE') : ok(visit)));
       if (!read.ok) return read;
       const { offsets, complete } = read.value;
       used += offsets.offset - (from?.offset ?? 0);
@@ -95,6 +110,10 @@ export function fileChunks<F extends NamedFile>(
       if (!complete) break;
       index = at + 1;
     }
-    return ok({ rows, files: places, oversize, done: index === files.length });
+    const done = index === files.length;
+    batched += used;
+    const batchGoesOn = !done && batched < maxBytes;
+    if (!batchGoesOn) batched = 0;
+    return ok({ rows, files: places, oversize, done, ...(batchGoesOn ? { batchGoesOn } : {}) });
   };
 }

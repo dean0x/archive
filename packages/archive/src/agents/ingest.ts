@@ -831,6 +831,7 @@ async function takeChunk(context: Context, run: Run, chunk: FormChunk): Promise<
     // A stored row adds nothing to the batch.
     if (run.pending.events.length > before) run.pending.bytes += size;
   }
+  if (chunk.batchGoesOn === true && !chunk.done) return ok(undefined);
   return flush(context, run, !run.full ? 'resume' : chunk.done ? lastRead(run) : 'part');
 }
 

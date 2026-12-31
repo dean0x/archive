@@ -8,8 +8,10 @@ export interface FormSpec {
   readonly reader: string | null;
   /** The rows of each file, in the order of the start time of the files. */
   readonly files: Readonly<Record<string, readonly FormRow[]>>;
-  /** The most rows of one chunk. */
+  /** The most rows of one batch of the source. */
   readonly chunk?: number;
+  /** The most rows of one chunk of a batch. Without it, a batch comes in one chunk. */
+  readonly slice?: number;
   /** True for a source that reads each time from the start, like a database. */
   readonly always?: boolean;
 }
@@ -37,14 +39,17 @@ export function formSource(spec: FormSpec, hooks: FormHooks = {}): FormSource {
       const chunks: Omit<FormChunk, 'done'>[] = [];
       let rows: FormRow[] = [];
       let files: Record<string, FormFile> = {};
+      let batched = 0;
       for (const [name, all] of Object.entries(spec.files)) {
         const start = fromStart ? 0 : offsets.files[name]?.offset ?? 0;
         files[name] = place(start, all.length);
         for (let at = start; at < all.length; at += 1) {
           rows.push(all[at] as FormRow);
           files[name] = place(at + 1, all.length);
-          if (rows.length === size) {
-            chunks.push({ rows, files, oversize: 0 });
+          batched += 1;
+          if (batched === size || rows.length === spec.slice) {
+            chunks.push({ rows, files, oversize: 0, ...(batched === size ? {} : { batchGoesOn: true }) });
+            batched %= size;
             rows = [];
             files = {};
           }
