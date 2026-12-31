@@ -2,8 +2,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { isProven, parseResults, readResults, recordProof } from './helpers/probe-results.js';
-import type { AgentClaim, TaskLike } from './helpers/probe-results.js';
+import { isProven, parseResults, readResults, recordProof, tableMismatches } from './helpers/probe-results.js';
+import type { AgentClaim, ProofEntry, TaskLike } from './helpers/probe-results.js';
 
 const test = (name: string, state: string): TaskLike => ({ type: 'test', name, result: { state } });
 /** A test file with one suite, as the runner gives it to a hook. */
@@ -27,6 +27,49 @@ const passed = (names: readonly string[]) => names.map(name => test(name, 'pass'
 
 const NONE = { form: 'fail', typed: 'fail', change: 'fail', wake: 'fail', wayOut: 'fail' };
 const WRITE = { ARCHIVE_PROOF_WRITE: '1' };
+
+describe('the comparison of the table and the results', () => {
+  const five = { form: 'pass', typed: 'pass', change: 'pass', wake: 'pass', wayOut: 'pass' } as const;
+  const entry: ProofEntry = {
+    agent: 'codex', version: '1.2.3', date: '2030-01-02', archive: '0.3.0', signedIn: false, checks: five,
+  };
+  const row = (key: 'claude-code' | 'codex', active: boolean, proof?: string) =>
+    ({ key, active, ...(proof === undefined ? {} : { proof }) });
+  const claude = row('claude-code', true);
+  const NOT_PROVEN = 'codex is active with no five passes at its version';
+  const NOT_ACTIVE = 'codex has five passes and is not active';
+
+  it('accepts an active row with five passes at its version, and an inactive row with fewer', () => {
+    expect(tableMismatches([claude, row('codex', true, '1.2.3')], [entry], {})).toEqual([]);
+    expect(tableMismatches([claude, row('codex', false)], [{ ...entry, checks: { ...five, wake: 'fail' } }], {})).toEqual([]);
+    expect(tableMismatches([claude, row('codex', false)], [], {})).toEqual([]);
+  });
+
+  it.each([
+    ['no entry', [], '1.2.3'],
+    ['a failed check', [{ ...entry, checks: { ...five, wake: 'fail' as const } }], '1.2.3'],
+    ['passes of another version', [entry], '1.2.4'],
+    ['no version in the row', [entry], undefined],
+  ])('refuses an active row with %s', (_name, results, proof) => {
+    expect(tableMismatches([claude, row('codex', true, proof)], results, {})).toContain(NOT_PROVEN);
+  });
+
+  it('refuses an inactive row with five passes, unless the list gives a reason', () => {
+    expect(tableMismatches([claude, row('codex', false)], [entry], {})).toEqual([NOT_ACTIVE]);
+    expect(tableMismatches([claude, row('codex', false)], [entry], { codex: 'Invented reason.' })).toEqual([]);
+  });
+
+  it('refuses a reason for a row that needs none', () => {
+    const stale = 'codex has a reason to stay inactive, and needs none';
+
+    expect(tableMismatches([claude, row('codex', true, '1.2.3')], [entry], { codex: 'Invented reason.' })).toEqual([stale]);
+    expect(tableMismatches([claude, row('codex', false)], [], { codex: 'Invented reason.' })).toEqual([stale]);
+  });
+
+  it('takes Claude Code as the one row with no probe', () => {
+    expect(tableMismatches([claude], [], {})).toEqual([]);
+  });
+});
 
 describe('the hook of the runner', () => {
   const folder = mkdtempSync(join(tmpdir(), 'archive-results-hook-'));

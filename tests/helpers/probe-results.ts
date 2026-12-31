@@ -43,6 +43,27 @@ export interface TaskLike {
   readonly tasks?: readonly TaskLike[];
 }
 
+/**
+ * What does not fit between the table and the results, in both directions. An active row needs five passes at the
+ * version in its `proof`. A row with five passes is active, unless `heldBack` gives the reason. Claude Code has no probe:
+ * its tests are the ones of this repository.
+ */
+export function tableMismatches(
+  table: readonly Pick<AgentRow, 'key' | 'active' | 'proof'>[], results: readonly ProofEntry[],
+  heldBack: Partial<Readonly<Record<AgentRow['key'], string>>>,
+): readonly string[] {
+  return table.filter(row => row.key !== 'claude-code').flatMap(({ key, active, proof }) => {
+    const entry = results.find(one => one.agent === key);
+    const proven = isProven(entry);
+    const held = heldBack[key] !== undefined;
+    return [
+      ...(active && !(proven && entry?.version === proof) ? [`${key} is active with no five passes at its version`] : []),
+      ...(!active && proven && !held ? [`${key} has five passes and is not active`] : []),
+      ...(held && (active || !proven) ? [`${key} has a reason to stay inactive, and needs none`] : []),
+    ];
+  });
+}
+
 /** The titles of tests of one suite. */
 export const inSuite = (suite: string, ...tests: readonly string[]): readonly string[] =>
   tests.map(test => `${suite} > ${test}`);
