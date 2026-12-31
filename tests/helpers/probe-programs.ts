@@ -1,6 +1,7 @@
 // The real OpenCode and Goose of a probe: where their programs are, how one is started, and the tool calls that the
 // model server gives them. A probe installs neither: the person puts them into the folder that ARCHIVE_PROOF_DIR names.
 // All text is invented.
+import { randomUUID } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { expect } from 'vitest';
@@ -44,17 +45,20 @@ export const OPENCODE_SWITCHES: Readonly<Record<string, string>> = {
   OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1', OPENCODE_DISABLE_LSP_DOWNLOAD: '1',
 };
 
+/** The programs want a key, and the model server checks none. So it is a new value of each test process. */
+const UNCHECKED_KEY = randomUUID();
+
 /** The settings of a provider that is the model server, in the form of each line. */
 export const openCodeSettings = (program: 'opencode1' | 'opencode2', url: string): Readonly<Record<string, unknown>> => {
   const models = { [MODEL_ID]: { name: 'Invented' } };
-  const reach = { baseURL: url, apiKey: 'invented' };
+  const reach = { baseURL: url, apiKey: UNCHECKED_KEY };
   return program === 'opencode1'
     ? { provider: { invented: { npm: '@ai-sdk/openai-compatible', name: 'Invented', options: reach, models } } }
     : { providers: { invented: { name: 'Invented', package: '@opencode/ai/providers/openai-compatible', settings: reach, models } } };
 };
 
 export const gooseVariables = (url: string): Readonly<Record<string, string>> => ({
-  GOOSE_PROVIDER: 'openai', GOOSE_MODEL: MODEL_ID, OPENAI_API_KEY: 'invented', OPENAI_HOST: new URL(url).origin,
+  GOOSE_PROVIDER: 'openai', GOOSE_MODEL: MODEL_ID, OPENAI_API_KEY: UNCHECKED_KEY, OPENAI_HOST: new URL(url).origin,
   GOOSE_DISABLE_KEYRING: '1', GOOSE_DISABLE_SESSION_NAMING: 'true', GOOSE_TELEMETRY_ENABLED: 'false',
   OTEL_SDK_DISABLED: 'true',
 });
