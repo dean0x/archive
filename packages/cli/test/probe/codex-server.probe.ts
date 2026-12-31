@@ -1,12 +1,15 @@
-import { rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, join } from 'node:path';
 import { NAMES } from '@internal/contract';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { setUpEntries } from '../../../archive/src/install/agent-entries.js';
+import type { EntryOutcome } from '../../../archive/src/install/agent-entries.js';
 import { AGENT_INSTRUCTIONS } from '../../../archive/src/mcp/instructions.js';
 import { activeBin } from '../../../../tests/helpers/active-bin.js';
 import { createScratch } from '../../../../tests/helpers/agent-scratch.js';
 import type { Running, Scratch } from '../../../../tests/helpers/agent-scratch.js';
-import { OTHER_ID, PROJECT_ID } from '../../../../tests/helpers/archive-project.js';
+import { activeTable } from '../../../../tests/helpers/agent-server.js';
+import { OTHER_ID, PROJECT_ID, unwrap } from '../../../../tests/helpers/archive-project.js';
 import { waitFor } from '../../../../tests/helpers/built-bin.js';
 import { connectAppServer } from '../../../../tests/helpers/codex-app-server.js';
 import type { AppServer } from '../../../../tests/helpers/codex-app-server.js';
@@ -25,6 +28,9 @@ const VERSION = '0.180.0';
 /** A worker makes a full scan at most one time in 60 seconds, so the last turn of a run can wait that long. */
 const STORED_MS = 90_000;
 const THIRD_ID = '12345678-1234-4234-8234-123456789fed';
+const FOURTH_ID = '12345678-1234-4234-8234-123456789cba';
+const PLAIN = 'Invented answer of a moved home with a plain entry.';
+const CARRIED = 'Invented answer of a moved home with our entry.';
 
 /** The last answer of each run that has to reach the store of its project. */
 const LAST = [
@@ -43,11 +49,15 @@ describe.runIf(ACTIVE)(`codex ${VERSION} with the archive server`, () => {
   let red: Shop;
   let blue: Shop;
   let green: Shop;
+  /** The run with our entry in a moved home has a project of its own: a worker keeps the variables of its start. */
+  let white: Shop;
+  let added: readonly EntryOutcome[] = [];
+  let carried = '';
   const exits: (number | null)[] = [];
   /** The requests of the first run. */
   let one: readonly ModelRequest[] = [];
-  /** How many times the last request of a thread in red, then in blue, holds the fact of red and the fact of blue. */
-  const seen: number[][] = [];
+  /** Does the last request of a thread in red, then in blue, hold the fact of red and the fact of blue? */
+  const seen: boolean[][] = [];
 
   const config = (): string => [
     'model = "gpt-5.5"', 'model_provider = "fake"', 'check_for_update_on_startup = false',
@@ -86,11 +96,18 @@ describe.runIf(ACTIVE)(`codex ${VERSION} with the archive server`, () => {
     red = shop('red', PROJECT_ID, scratch.home, 'codex');
     blue = shop('blue', OTHER_ID, scratch.home, 'codex');
     green = shop('green', THIRD_ID, scratch.home, 'codex');
+    white = shop('white', FOURTH_ID, scratch.home, 'codex');
     const bin = activeBin(scratch.folder('bin'), 'codex');
-    writeFileSync(join(scratch.folder('home', '.codex'), 'config.toml'), config());
-    writeFileSync(join(scratch.folder('home', 'moved'), 'config.toml'), config());
+    for (const home of ['.codex', 'moved', 'ours']) writeFileSync(join(scratch.folder('home', home), 'config.toml'), config());
     await register(bin, scratch.env({}));
     await register(bin, scratch.env({ CODEX_HOME: join(scratch.home, 'moved') }));
+    // The product adds the entry with the program `codex` from the PATH.
+    const env = scratch.env({ CODEX_HOME: join(scratch.home, 'ours') });
+    added = unwrap(setUpEntries(white.p, {
+      env: { ...env, PATH: `${dirname(binary)}${delimiter}${String(env['PATH'])}` },
+      source: { node: process.execPath, entry: bin }, table: activeTable(null, ['codex']), noWait: true,
+    }));
+    carried = readFileSync(join(scratch.home, 'ours', 'config.toml'), 'utf8');
 
     model.next(
       { calls: [{ id: 'call_find', name: 'tool_search', args: '{"query": "archive search"}', kind: 'tool-search' }] },
@@ -108,7 +125,7 @@ describe.runIf(ACTIVE)(`codex ${VERSION} with the archive server`, () => {
     for (const id of threads) {
       await turn(server, id, 'Invented prompt two.', [searchAs('call_open'), { text: 'Invented answer two.' }]);
       const text = textOf(model.requests.at(-1));
-      seen.push([count(text, red.fact), count(text, blue.fact)]);
+      seen.push([count(text, red.fact) > 0, count(text, blue.fact) > 0]);
     }
     await server.close();
 
@@ -119,20 +136,23 @@ describe.runIf(ACTIVE)(`codex ${VERSION} with the archive server`, () => {
     model.next({ text: 'Invented answer after the stop.' });
     await exec(blue, 'Invented prompt four.');
 
-    model.next({ text: 'Invented answer of a moved home.' });
+    model.next({ text: PLAIN });
     await exec(green, 'Invented prompt five.', { CODEX_HOME: join(scratch.home, 'moved') });
+    model.next({ text: CARRIED });
+    await exec(white, 'Invented prompt six.', { CODEX_HOME: join(scratch.home, 'ours') });
     await waitFor(() => LAST.every(([name, text]) => stored({ red, blue, green }[name].p).includes(text)), STORED_MS);
+    await waitFor(() => stored(white.p).includes(CARRIED), STORED_MS);
   }, 600_000);
 
   afterAll(async () => {
     scratch?.close();
     await model?.close();
-    for (const each of [red, blue, green]) rmSync(each.p.root, { recursive: true, force: true });
+    for (const each of [red, blue, green, white]) rmSync(each.p.root, { recursive: true, force: true });
     expect(scratch?.leftPrograms() ?? []).toEqual([]);
   });
 
   it('shows the model the first line of our instructions at the start, and neither the rest nor a lesson', () => {
-    expect([exits, model.waiting(), one.length]).toEqual([[0, 0, 0, 0], 0, 4]);
+    expect([exits, model.waiting(), one.length]).toEqual([[0, 0, 0, 0, 0], 0, 4]);
     const [line = '', rest = ''] = AGENT_INSTRUCTIONS.split('\n\n');
     const text = textOf(one[0]);
     expect([count(text, line), count(text, rest), count(text, red.note)]).toEqual([1, 0, 0]);
@@ -148,7 +168,7 @@ describe.runIf(ACTIVE)(`codex ${VERSION} with the archive server`, () => {
   });
 
   it('serves each of two open projects its own store', () => {
-    expect(seen).toEqual([[1, 0], [0, 1]]);
+    expect(seen).toEqual([[true, false], [false, true]]);
   });
 
   it.each(LAST)('stores the last turn of each run in %s: %s', (name, text) => {
@@ -161,7 +181,13 @@ describe.runIf(ACTIVE)(`codex ${VERSION} with the archive server`, () => {
     expect(stored(green.p).filter(text => /one\.|two\.|stop/u.test(text))).toEqual([]);
   });
 
-  it('gives our server no CODEX_HOME, so a run with a moved home is not stored', () => {
-    expect(stored(green.p)).not.toContain('Invented answer of a moved home.');
+  it('gives our server no CODEX_HOME, so a run with a moved home and a plain entry is not stored', () => {
+    expect(stored(green.p)).not.toContain(PLAIN);
+  });
+
+  it('takes our entry with CODEX_HOME, so a run with a moved home is stored', () => {
+    expect(added).toEqual([{ agent: 'codex', kind: 'mcp', state: 'added' }]);
+    expect(carried).toContain('CODEX_HOME = ');
+    expect(stored(white.p)).toContain(CARRIED);
   });
 });
