@@ -403,6 +403,11 @@ describe.each(DATABASE_FORMS)('the report for a %s database', form => {
 
   beforeEach(() => {
     db = inventedDatabase(form, scratch('agent-database-'));
+    const gooseRoot = db.env['GOOSE_PATH_ROOT'];
+    if (gooseRoot !== undefined) {
+      mkdirSync(join(gooseRoot, 'config'), { recursive: true, mode: 0o755 });
+      writeFileSync(join(gooseRoot, 'config', 'config.yaml'), 'GOOSE_MODE: auto\n');
+    }
     const root = installedRoot(true);
     made.push(root);
     p = unwrap(checkActiveProject(root));
@@ -517,7 +522,9 @@ describe.each(DATABASE_FORMS)('the report for a %s database', form => {
     await scan([{ ...reader, list: () => err('LOCK_BUSY') }]);
 
     expect(item()).toMatchObject({ state: 'active', stored: null, waiting: null, tooLarge: null, unknownRows: null });
-    expect(given().otherAgentsNotes ?? []).toEqual([]);
+    // No `init` ran here, so the one line of Goose is about its entry.
+    expect(given().otherAgentsNotes ?? [])
+      .toEqual(db.agent === 'goose' ? ['Goose has no search entry. To add it, run: archive init'] : []);
     await scan();
     expect(item()).toMatchObject({ stored: 1, waiting: 0, tooLarge: 0, unknownRows: 0 });
   });

@@ -1547,6 +1547,13 @@ describe('the entry of Goose, a file of our own', () => {
     ] });
   });
 
+  it('is named by doctor when Goose came after init and nothing of ours is there', () => {
+    gooseHere();
+    expect(gooseReport()).toEqual({ words: { goose: { mcp: 'none' } },
+      notes: ['Goose has no search entry. To add it, run: archive init'] });
+    expect([existsSync(join(home, '.agents')), rows()]).toEqual([false, []]);
+  });
+
   it('follows a link of a shared folder', () => {
     gooseHere();
     const target = scratch('dotfiles-');

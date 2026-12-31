@@ -1110,8 +1110,9 @@ function freeFinding(call: Call, slot: Slot, folder: string, parts: OwnParts, pr
     if (!look.ok || look.value === 'unsafe') return toAdd([ownPath(place)]);
     if (look.value === 'other') return found('not-ours', notOursLine(product));
     if (look.value === 'absent') {
-      const risk = atRisk(call, agent, way);
-      return found('none', ...(risk === undefined ? [] : [risk.note]));
+      // A worker makes no file of an agent with this field, so the person hears of it here.
+      if (way.rewrites === undefined) return found('none');
+      return found('none', atRisk(call, agent, way)?.note ?? `${product} has no search entry. To add it, run: archive init`);
     }
     return found(known === undefined ? 'unknown' : 'ours');
   }
