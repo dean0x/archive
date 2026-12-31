@@ -38,7 +38,7 @@ The numbers come from local runs on development machines. Pull request 3 ran on 
 
 **First import.** The sessions are made up. The time is from the start of the first background worker to the end of the last one. The rate is 2.1 MB each second. The target is 5 MB each second, so this version misses it. The longest hold of the lock was 293 ms.
 
-**Codex session of 1 GB.** The session holds more than 500,000 events. Its prompts have no id of their own. The worker reads the file one time and stores each event. The target for the memory is 300 MB. The memory still grows a little with the count of events. A run with no change reads no byte of the session. The time of one new prompt is until the worker ends. It includes the check of the stored events. The target is 1 s, so this version misses it by 0.3 s.
+**Codex session of 1 GB.** The session holds more than 500,000 events. Its prompts have no id of their own. The worker reads the file one time and stores each event. The target for the memory is 300 MB. The result of 287 MB is from one run, so the margin is small. The memory still grows a little with the count of events. A run with no change reads no byte of the session. The time of one new prompt is until the worker ends. It includes the check of the stored events. The target is 1 s, so this version misses it by 0.3 s.
 
 **`.zst` form.** The worker decompresses the file three times and holds the text in memory. The targets are one time and 300 MB, so this version misses both. The reader refuses a `.zst` file with more than 256 MB of text.
 
