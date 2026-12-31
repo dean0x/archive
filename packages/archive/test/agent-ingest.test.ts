@@ -1125,6 +1125,53 @@ describe('a crash at each write step and a second run', () => {
   });
 });
 
+describe('a batch that ends between two of its parts', () => {
+  // The first part has more events than one write takes, so the store holds rows of the batch before its second part.
+  // The rows from 600 on have the texts of the first ones, so equal rows are on the two sides of each border.
+  const rows = Array.from({ length: 1_200 }, (_, i) => (i % 4 === 0 ? prompt(`ask ${i % 600}`) : answer(`line ${i % 600}`)));
+  const input = (): FormSpec => spec(rows, { chunk: 1_200, slice: 1_100 });
+  const expected = rows.map((_, i) => (i % 4 === 0
+    ? uid(`ask ${i % 600}`, i < 600 ? 0 : 1) : uid(`line ${i % 600}`, i < 600 ? 0 : 1, { rowType: 'answer' })));
+
+  /** The second part gives an error, as for a file that can not be read. */
+  async function unreadable(): Promise<void> {
+    const source = formSource(input());
+    const read = await ingestSession(p, {
+      ...source,
+      open(stored) {
+        const opened = source.open(stored);
+        if (!opened.ok) return opened;
+        let part = 0;
+        return ok({ ...opened.value, next: () => ((part += 1) === 2 ? err('IO_ERROR') : opened.value.next()) });
+      },
+    }, { runner });
+    expect(read).toEqual(err('IO_ERROR'));
+  }
+
+  /** The process ends after the first part. */
+  async function stopped(): Promise<void> {
+    const run = spawnWithStdin(process.execPath, [...NODE, ingestChild, specFile(input()), 'stop', '1'], { input: '', cwd: p.root });
+    expect(run).toMatchObject({ kind: 'failed', signal: 'SIGKILL' });
+    unwrap(repairAtStart(p));
+  }
+
+  it.each([['an error of the second part', unreadable], ['a crash before the second part', stopped]])(
+    'gets the missing rows at the next read and stores no row two times, after %s', async (_name, end) => {
+      await end();
+      const before = uids();
+      expect(before.length > 0 && before.length < 1_100, 'only rows of the first part are stored').toBe(true);
+      expect(offsets()).toBeUndefined();
+
+      const next = await ingest(input());
+
+      expect(next.added).toBe(rows.length - before.length);
+      expect(uids().join() === expected.join(), 'each row one time, in order').toBe(true);
+      expect(side().prompts).toHaveLength(300);
+      expect(offsets()?.files.main).toMatchObject({ offset: rows.length, last_seq: rows.length });
+      expect((await ingest(input())).added).toBe(0);
+    });
+});
+
 describe('a read from the start of a session that did not change', () => {
   const ALL = ['side', 'source', 'header', 'state'];
   // An open call, an imported row, an unknown row and a dropped row: each gives a fact or a count.
