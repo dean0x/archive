@@ -1430,10 +1430,15 @@ const gooseDir = (base = home): string => join(base, '.agents/plugins/archive');
 const gooseFile = (base = home): string => join(gooseDir(base), '.mcp.json');
 const gooseText = (nodePath = node): string => mcpText('goose', nodePath);
 const gooseBytes = (nodePath = node): string => `{"mcpServers":{"archive":${gooseText(nodePath)}}}\n`;
-/** The session store of Goose, which proves that Goose is on the machine. */
-const gooseHere = (base = home, sessions = '.local/share/goose/sessions'): void => {
+/**
+ * The session store of Goose, which proves that Goose is on the machine, and a settings file that Goose can write new
+ * without a loss. `config` is the folder of that file.
+ */
+const gooseHere = (base = home, sessions = '.local/share/goose/sessions', config = '.config/goose'): void => {
   mkdirSync(join(base, sessions), { recursive: true });
   writeFileSync(join(base, sessions, 'sessions.db'), '');
+  mkdirSync(join(base, config), { recursive: true, mode: 0o755 });
+  writeFileSync(join(base, config, 'config.yaml'), 'GOOSE_MODE: auto\n');
 };
 const gooseRun = (over: Parameters<typeof options>[0] = {}) => setUp({ table: GOOSE_ONLY, ...over });
 const gooseReport = (over: Parameters<typeof options>[0] = {}) =>
@@ -1491,7 +1496,7 @@ describe('the entry of Goose, a file of our own', () => {
 
   it('is made below the folder that GOOSE_PATH_ROOT names, and below HOME when it is empty', () => {
     const root = scratch('goose-');
-    gooseHere(root, 'data/sessions');
+    gooseHere(root, 'data/sessions', 'config');
     expect(gooseRun({ vars: { GOOSE_PATH_ROOT: root } })).toEqual({ 'goose:mcp': 'added' });
     expect([readFileSync(gooseFile(root), 'utf8'), existsSync(join(home, '.agents'))]).toEqual([gooseBytes(), false]);
 
@@ -1682,10 +1687,12 @@ describe('the settings file that Goose writes new when it finds our folder', () 
   const RISKS = {
     comment: () => settings(COMMENT),
     unreadable: () => {
+      rmSync(settingsAt(), { force: true });
       mkdirSync(dirname(settingsAt()), { recursive: true });
       symlinkSync(file(join(scratch('dotfiles-'), 'config.yaml'), 'a: 1\n'), settingsAt());
     },
     form: () => settings('GOOSE_MODE: [auto]\n'),
+    absent: () => rmSync(settingsAt(), { force: true }),
   };
   type Reason = keyof typeof RISKS;
   const REASONS = Object.keys(RISKS) as Reason[];
@@ -1693,6 +1700,7 @@ describe('the settings file that Goose writes new when it finds our folder', () 
     comment: 'and the comments in it would be lost',
     unreadable: 'and this tool can not read that file to check it',
     form: 'and this tool can not be sure that all settings stay',
+    absent: 'and this tool did not find that file to check it',
   };
   const riskLine = (reason: Reason): string =>
     `Goose has no search entry: Goose would write its config.yaml new, ${WHY[reason]}. ` +
@@ -1721,6 +1729,15 @@ describe('the settings file that Goose writes new when it finds our folder', () 
     expect([snapshot(), shared(), rows()]).toEqual([before, false, []]);
     expect(gooseReport()).toEqual({ words: { goose: { mcp: 'none' } }, notes: [riskLine(reason)] });
     expect(snapshot()).toEqual(before);
+  });
+
+  it('is not made when this run finds no settings file, while Goose has one in another place', () => {
+    gooseHere();
+    rmSync(settingsAt());
+    mkdirSync(join(home, 'xdg/goose'), { recursive: true });
+    writeFileSync(join(home, 'xdg/goose/config.yaml'), COMMENT);
+    expect(init()).toEqual(atRisk('absent'));
+    expect(shared()).toBe(false);
   });
 
   it('gets the entry when the comment goes away', () => {

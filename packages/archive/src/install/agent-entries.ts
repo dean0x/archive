@@ -527,6 +527,7 @@ const COSTS: Readonly<Record<SettingsRisk, string>> = {
   comment: 'and the comments in it would be lost',
   unreadable: 'and this tool can not read that file to check it',
   form: 'and this tool can not be sure that all settings stay',
+  absent: 'and this tool did not find that file to check it',
 };
 
 /**

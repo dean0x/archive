@@ -11,7 +11,7 @@ import { readGuarded } from './text-insert.js';
  */
 
 /** Why that write can cost the person something. */
-export type SettingsRisk = 'comment' | 'unreadable' | 'form';
+export type SettingsRisk = 'comment' | 'unreadable' | 'form' | 'absent';
 export type SettingsCheck = 'safe' | SettingsRisk;
 
 const MAX_LEVELS = 32;
@@ -212,17 +212,21 @@ function settingsFiles(env: NodeJS.ProcessEnv, home: string): readonly string[] 
   return folders.map(folder => join(folder, 'goose', 'config.yaml'));
 }
 
-/** `safe` when each of those files is absent or safe. It reads them and changes nothing. */
+/**
+ * `safe` when one of those files is there and each one that is there is safe. With none, `absent`: the file that Goose
+ * has can be in another place. It reads them and changes nothing.
+ */
 export function checkGooseSettings(env: NodeJS.ProcessEnv, home: string): SettingsCheck {
   const files = settingsFiles(env, home);
   if (files === undefined) return 'unreadable';
+  let answer: SettingsCheck = 'absent';
   for (const file of files) {
     const read = readGuarded(file);
     if (!read.ok) return 'unreadable';
     if (read.value.state === 'absent') continue;
     if (read.value.state !== 'read') return 'unreadable';
-    const check = judgeGooseSettings(read.value.bytes);
-    if (check !== 'safe') return check;
+    answer = judgeGooseSettings(read.value.bytes);
+    if (answer !== 'safe') return answer;
   }
-  return 'safe';
+  return answer;
 }

@@ -292,10 +292,17 @@ describe('the settings files of a Goose', () => {
   const ofXdg = (base: string): string => join(base, 'goose/config.yaml');
   const check = (env: NodeJS.ProcessEnv = {}) => checkGooseSettings(env, home);
 
-  it('is safe with no file, and with a file that is good', () => {
-    expect(check()).toBe('safe');
+  it('is absent with none of the files, and safe with a file that is good', () => {
+    expect(check()).toBe('absent');
+    expect(check({ GOOSE_PATH_ROOT: scratch() })).toBe('absent');
     put(usual(), WRITTEN);
     expect(check()).toBe('safe');
+  });
+
+  it.each([['.config', 0], ['XDG_CONFIG_HOME', 1]])('is safe with only the file of %s', (_name, which) => {
+    const xdg = scratch();
+    put([usual(), ofXdg(xdg)][which] as string, 'a: 1\n');
+    expect(check({ XDG_CONFIG_HOME: xdg })).toBe('safe');
   });
 
   it.each<[string, string]>([['# mine\n', 'comment'], ['a: [x]\n', 'form']])('judges the file in `.config`', (text, expected) => {
@@ -309,7 +316,7 @@ describe('the settings files of a Goose', () => {
     put(usual(), '# mine\n');
     put(ofXdg(root), '# mine\n');
     const env = { GOOSE_PATH_ROOT: root, XDG_CONFIG_HOME: root };
-    expect(check(env)).toBe('safe');
+    expect(check(env)).toBe('absent');
     put(moved(root), 'a: [x]\n');
     expect(check(env)).toBe('form');
   });
