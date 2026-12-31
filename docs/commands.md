@@ -46,7 +46,7 @@ If a reader closes the pipe early, as in `archive recall search --help | head`, 
 
 `--curator` and `--curator-model` can come in either order, each at most one time. `--stand-alone` comes alone. See [What curation needs](curation.md#what-curation-needs).
 
-`init` can also let other agents join a stand-alone project. No other agent is active in this version, so these steps do not run yet. When one is active, `init` covers all its sessions, puts the project on the list of this machine and adds the entry of this tool to its settings. It also adds again an entry that you took out, and it never changes an entry that is not ours. It names the agents that it found and the company that writes the lessons. A step that fails does not fail `init`: a line names it, and the next `init` does it.
+`init` also lets other agents join a stand-alone project: Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. If one of them is on this machine, `init` covers all its sessions, puts the project on the list of this machine and adds the entry of this tool to its settings. It also adds again an entry that you took out, and it never changes an entry that is not ours. It names the agents that it found and the company that writes the lessons. A step that fails does not fail `init`: a line names it, and the next `init` does it. If none of them is on this machine, `init` writes nothing outside the project for them. See [Leave out an agent](curation.md#leave-out-an-agent).
 
 ## Doctor
 

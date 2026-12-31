@@ -6,7 +6,7 @@ The archive keeps its store on this machine. Capture and recall do not send sess
 
 In a Git project, `init` turns the curator on. One call sends at most 40,000 characters:
 
-- Your messages, the answers of Claude and the summaries of the main session. The curator sends no tool calls, no tool results and no text of subagents. Each excerpt also has its time and the name of the agent program. A call can also hold messages and answers of other agents that are stored with `archive add`. To stop this for one agent, see [Leave out an agent](curation.md#leave-out-an-agent).
+- Your messages, the answers of Claude and the summaries of the main session. The curator sends no tool calls, no tool results and no text of subagents. Each excerpt also has its time and the name of the agent program. A call can also hold messages and answers of other agents: Codex, Pi, Kimi Code, Qwen Code, Gemini CLI and those that are stored with `archive add`. To stop this for one agent, see [Leave out an agent](curation.md#leave-out-an-agent).
 - The type, title and one-line text of notes that exist.
 
 The call runs with no tools, no hooks and no MCP servers, and Claude Code stores no session for it. [Lessons and curation](curation.md) gives the number of calls and their cost.
@@ -39,6 +39,15 @@ Git does not list, add or clean data in the common store. `git clean -fdx` can r
 
 `init` also registers the [MCP server](recall.md#mcp-server) in Claude Code. If the project uses devflow 3, `init` can turn off its curation: see [Devflow](curation.md#devflow).
 
+## Other agents
+
+In a stand-alone project, the archive also reads the sessions of this project that Codex, Pi, Kimi Code, Qwen Code and Gemini CLI keep on this machine. For each of these agents that is on the machine, `init` and the background worker also write outside the project:
+
+- A list of projects and of our entries in `~/.archive-machine/`.
+- An entry in the settings of the agent. For Codex, the archive runs `codex mcp add`. For the others it adds to `~/.pi/agent/mcp.json`, `~/.kimi-code/mcp.json`, `~/.qwen/settings.json` or `~/.gemini/settings.json`. Qwen Code and Gemini CLI also get a start hook. Before the archive changes a file that is there, it keeps a copy with the end `.archive-backup`.
+
+An agent can have its folder at another place, which its own variable names. To keep an agent out, see [Leave out an agent](curation.md#leave-out-an-agent).
+
 ## Capture
 
 The archive uses Claude Code hooks to capture sessions. In stand-alone mode, the first session start after `init` also starts capture of earlier sessions. One start loads up to 20 rounds of 25 files or 256 MB. Later starts load the rest.
@@ -69,5 +78,6 @@ To return to stand-alone capture, run `archive init --stand-alone` in a terminal
 ## Uninstall
 
 - `archive uninstall` removes the archive hooks and keeps the store. It restores Claude Code memory settings only if an earlier install saved them.
+- When no other project is on the list of this machine, `uninstall` also removes our entries from other agents, if they are still as we wrote them. It names each one that it leaves.
 - `archive uninstall --purge` also removes the active store and the sessions it contains. It prints the full path of the store first, and it does not ask. It reports a valid older store that stays in `.archive/`.
 - If you deleted the store, `uninstall` and `uninstall --purge` can still remove the exact current hook entries and this tool's MCP entry. They cannot restore settings saved in the deleted store.

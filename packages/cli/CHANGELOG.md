@@ -5,23 +5,49 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+Archive now works with more coding agents than Claude Code: Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. It reads the sessions of your project that these agents keep on your computer, so one search finds the work of all of them. Each of these agents can search the history of the project, and it gets the lessons of the project: Qwen Code and Gemini CLI at the start of a session, Codex, Pi and Kimi Code with their first search. Only Claude Code writes the lessons. To write them, it now also gets excerpts of the sessions of the other agents. If you use only Codex, you get history and search, but no new lessons yet.
+
+**What an update does in a project that already uses Archive**
+
+- Installing the package changes nothing. The change starts in the background at the next session of Claude Code in the project, or at once when you run `archive init`.
+- After an update without `init`, Archive stores only the sessions of these agents that start after that moment. It does not store their older ones.
+- `archive init` adds all their older sessions of the project, in the background. For the lessons, Archive takes the ten newest of the older sessions of each agent. Search finds all of them.
+- With one of these agents on your computer, the same first step also puts the project on a list in `~/.archive-machine/` and adds Archive to the settings of each agent that has its folder. For Codex it runs `codex mcp add`. For the others it adds to `~/.pi/agent/mcp.json`, `~/.kimi-code/mcp.json`, `~/.qwen/settings.json` or `~/.gemini/settings.json`. Qwen Code and Gemini CLI also get a start hook. Before Archive changes a settings file that is there, it keeps a copy with the end `.archive-backup`. An agent that you install later is added later.
+- With none of these agents on your computer, Archive writes nothing outside the project for them.
+
+**Leave an agent out**
+
+The file is `.git/archive-store/archive/agents.json` in a Git project, and `.archive/archive/agents.json` in a folder without Git. Add the name of the agent to the field `off` and keep the rest. The names are `codex`, `pi`, `kimi-code`, `qwen-code` and `gemini-cli`. If the file is not there, make it with file mode 600, for example:
+
+```json
+{"v":1,"agents":{},"off":["gemini-cli"]}
+```
+
+Archive then stores no new session of this agent, adds nothing to its settings and gives it nothing, also no search. What Archive added to the settings before stays there until `uninstall`. Stored sessions and notes stay, and no text of this agent goes to the lessons.
+
+**Go back to 0.2.5**
+
+First run `archive uninstall` of 0.3.0 in each project that uses Archive. Then run `npm i -g @dean0x/archive@0.2.5`, and `archive init` in each project. Your stored sessions stay, also those of the other agents. Version 0.2.5 does not read the field `off`. If you skip the first step, the entry in the other agents stays, and it does not start with 0.2.5.
+
 ### Added
 
 - `archive add` stores one session of another agent from stdin: one JSON object for each line, with a limit of 16 MiB and 5,000 lines for a send, and of 200 sessions and 64 MiB for a project in one day. A second send adds only the new lines.
 - `archive add --held <session id>` lets one held session in. If the session came from `archive add`, send it again.
 - `archive forget` also takes the name that another agent gave to its session. It holds back a later session of another agent with two messages in a row of the forgotten one.
 - A stand-alone project gets the file `agents.json` in its archive store. The file names the agents whose sessions the project takes. If its `off` list names an agent, `archive add` refuses the sessions of that agent.
-- The capture worker can find and read the session files of Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. No other agent is active in this version, so the worker still reads only the sessions of Claude Code.
+- The capture worker finds and reads the session files of Codex, Pi, Kimi Code, Qwen Code and Gemini CLI, for the sessions of the project only. It does not read a compressed Codex session with more than 256 MB of text.
 - `archive doctor` gives the number of sessions of other agents that are not stored because their folder is gone and its project is not known.
 - `archive doctor` names each agent that the `off` list of `agents.json` turns off. The archive stores no sessions of such an agent, makes no entry in it, and gives it nothing, also no search.
 - `archive doctor` says in one line when the store can not be written.
 - `archive init --curator <name>` sets the program that writes the lessons of a Git project. This version can use only `claude-code`.
-- `archive init` can let other agents join a stand-alone project: it covers their sessions, puts the project on the list of this machine and adds our entries in their settings. No other agent is active in this version, so `init` does this for none.
-- `archive doctor` of a stand-alone project has the field `otherAgents`, and adds a line for older or held sessions of other agents, for a file of theirs that it cannot read, and for a project that is not on the list of this machine. No other agent is active in this version.
+- `archive init` lets other agents join a stand-alone project: it covers their sessions, puts the project on the list of this machine and adds our entries in their settings.
+- `archive doctor` of a stand-alone project has the field `otherAgents`, and adds a line for older or held sessions of other agents, for a file of theirs that it cannot read, and for a project that is not on the list of this machine.
 - `archive doctor` says when a hook skipped three or more starts of the lesson worker because it had no time left.
 - A lesson worker that a hook starts gets `CODEX_HOME`, as it gets the folder of Claude Code.
-- `archive mcp --agent <name>` is the MCP server for another agent. No other agent is active in this version, so it completes the handshake and offers no tools.
-- `archive hook SessionStart --agent <name>` is the start hook for another agent. No other agent is active in this version, so it does nothing.
+- `archive mcp --agent <name>` is the MCP server for another agent. It offers the search tools in a project that is on the list of this machine.
+- `archive hook SessionStart --agent <name>` is the start hook of Qwen Code and Gemini CLI. It gives them the lessons of the project.
 - `archive recall` and the MCP tools show the agent of a session from `archive add` in the last field of a header line. A row that the agent took back has the mark `undone`, and a row with a later version has the mark `replaced`. `archive recall show` also prints the id that the agent gave to the session.
 
 ### Changed
@@ -35,7 +61,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Each excerpt that goes to the model now has its time and the name of its agent program.
 - If the curator cannot read a session of another agent, such as one from `archive add`, it passes that session and goes on. `archive curation status` lists it with the parked batches.
 - `archive curation status` names the program that writes the lessons, and says why the lessons wait. With no curator set, it names `archive init`, except in a managed project.
-- `archive curation status` says what waits among the sessions of other agents: older sessions that `archive init` adds, sessions with too many events, and rows that this version cannot read. No other agent is active in this version, so these lines do not show yet.
+- `archive curation status` says what waits among the sessions of other agents: older sessions that `archive init` adds, sessions with too many events, and rows that this version cannot read.
 - `archive curation promote` also writes the skill to `.agents/skills/<name>/SKILL.md`, the folder that other agents read. It never changes a file that is there, and it says what happened to the second file. `archive curation status` also names that file for a purged skill.
 - The hooks of the archive work only for Claude Code. If another program runs the hooks in the settings of Claude Code, they do nothing. The proof is the path of the session file that Claude Code sends. If an event has no such path, the archive counts it and stores nothing, and `archive doctor` gives the count.
 - If the stored sessions of other agents change before `archive forget` deletes, it makes its list of sessions again, at most three times. After the third list it prints `CONCURRENT_CHANGE` and the archive deletes nothing.

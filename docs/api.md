@@ -32,7 +32,7 @@ Use `projectFolders(root)` to get the root and each linked worktree of a project
 
 Install the standalone library with `npm i @dean0x/curation`. Import its entry from `@dean0x/curation`. The library has no TypeScript declarations.
 
-Curation 0.2.0 passed `status` and notes checks with archive 0.1.1 stand-alone projects. It also passed with archive 0.2.2 and 0.2.3 stand-alone and managed projects. Curation 0.1.0 cannot find the Git store that those newer versions create.
+Curation 0.3.0 passed `status` and notes checks with archive 0.2.3 and 0.2.5 stand-alone projects. Curation 0.2.0 passed `status` and notes checks with archive 0.1.1 stand-alone projects. It also passed with archive 0.2.2 and 0.2.3 stand-alone and managed projects. Curation 0.1.0 cannot find the Git store that those newer versions create.
 
 The library entry does not read host arguments or start a worker on import. It loads no SQLite or store until a call needs one.
 

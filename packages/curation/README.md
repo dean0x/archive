@@ -10,6 +10,8 @@ npm i @dean0x/curation
 
 Use `runCurationCommand(argv, { cwd })` to run a curation subcommand in an active archive project. Use `runNotesCommand(argv, { cwd, env })` to search its notes. Use `runCurationWorker()` as the detached worker entry point. It reads the worker environment. These functions check the project and get its reference internally.
 
+Curation 0.3.0 passed `status` and notes checks with stand-alone projects of Archive 0.2.3 and 0.2.5.
+
 Curation 0.2.0 passed `status` and notes checks with projects from these archive versions:
 
 - Archive 0.1.1: stand-alone projects. This archive version does not create managed projects.

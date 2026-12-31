@@ -29,7 +29,7 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 4. A note becomes active when it has evidence from two different sessions, and the change that activates it cites a message that you typed. Until then, it waits as a candidate.
 5. A later session starts with the active notes.
 
-A call can also hold messages and answers of other agents that are stored with `archive add`. To stop this for one agent, see [Leave out an agent](#leave-out-an-agent). If the curator cannot read a stored session of another agent, it passes that session and reads the next one. `archive curation status` lists it with the parked batches.
+A call can also hold messages and answers of other agents: Codex, Pi, Kimi Code, Qwen Code, Gemini CLI and those that are stored with `archive add`. To stop this for one agent, see [Leave out an agent](#leave-out-an-agent). If the curator cannot read a stored session of another agent, it passes that session and reads the next one. `archive curation status` lists it with the parked batches.
 
 An older message does not change or contradict a note that a newer message of yours supports. A session that contradicts a note does not count as its support.
 
@@ -131,13 +131,13 @@ Each command prints its result and sets the exit code. A failed command prints o
 
 ## Leave out an agent
 
-The file `archive/agents.json` in the store can name agents whose sessions give no notes. In a Git project the store is `.git/archive-store/`. `init` can make this file. If it is there, add the name to `off` and keep the rest. If not, make it with this content and file mode 600:
+The file `archive/agents.json` in the store can name agents to leave out. In a Git project the store is `.git/archive-store/`. `init` or the background worker can make this file. If it is there, add the name to `off` and keep the rest. If not, make it with this content and file mode 600:
 
 ```json
-{"v":1,"agents":{},"off":["my-agent"]}
+{"v":1,"agents":{},"off":["gemini-cli"]}
 ```
 
-Use the name that you gave to `archive add`. The curator then sends no text of the stored sessions of this agent, and `archive add` refuses new ones. Notes that exist stay. If the file is damaged, no session of another agent gives notes. While an agent is on the list, the curator can pass its sessions for good.
+The names of the agents that the archive reads are `codex`, `pi`, `kimi-code`, `qwen-code` and `gemini-cli`. For an agent that sends with `archive add`, use the name that you gave there. The archive then stores no new session of this agent, makes no entry in its settings and gives it nothing, also no search. An entry that is there stays, and it gives the agent nothing. The curator sends no text of the stored sessions of this agent. Stored sessions and notes that exist stay. If the file is damaged, no session of another agent gives notes. While an agent is on the list, the curator can pass its sessions for good.
 
 ## Devflow
 
