@@ -26,6 +26,8 @@ const MB = 1024 * 1024;
 const IMPORT_SESSIONS = STRICT ? 1_000 : 20;
 const IMPORT_BYTES = STRICT ? 300 * MB : 6 * MB;
 const LARGE_BYTES = STRICT ? 1024 * MB : 10 * MB;
+/** A session of 100 MB is the more usual large one. */
+const LARGE_SIZES = STRICT ? [100 * MB, LARGE_BYTES] : [LARGE_BYTES];
 /** The least events of the large session of a strict run. */
 const LARGE_EVENTS = 500_000;
 /** The strict run reads a `.zst` session just below the most plain bytes that the reader takes, and one that it refuses. */
@@ -177,11 +179,12 @@ it(`imports ${IMPORT_SESSIONS} Codex sessions of ${IMPORT_BYTES / MB} MB in all`
   strictly(run.holdMs, HOLD_LIMIT_MS, 'longest lock hold in ms');
 }, TEST_TIMEOUT_MS);
 
-it(`reads a Codex session of ${LARGE_BYTES / MB} MB once, then none of it, then one new prompt`, async () => {
+it.each(LARGE_SIZES.map(size => [size / MB, size] as const))(
+'reads a Codex session of %i MB once, then none of it, then one new prompt', async (_megabytes, size) => {
   needDisk();
   try {
-    const made = large(LARGE_BYTES);
-    if (STRICT) expect(made.events).toBeGreaterThanOrEqual(LARGE_EVENTS);
+    const made = large(size);
+    if (STRICT && size === LARGE_BYTES) expect(made.events).toBeGreaterThanOrEqual(LARGE_EVENTS);
 
     const first = await work();
     report('large session, first read', first, `size=${mb(made.bytes)}, events=${made.events}, stored=${stored().events}`);
