@@ -279,14 +279,15 @@ const gooseHere = (): void => {
 const gooseInit = (root: string, args: readonly string[] = [], vars: NodeJS.ProcessEnv = {}) =>
   runLifecycleCommand('init', args, { ...context(root), env: { ...env(), ...vars }, agents: GOOSE });
 const atRisk = (why: string): string => `Goose has no search entry: Goose would write its config.yaml new, ${why}. ` +
-  'To add the entry anyway, run: archive init --add-entry goose';
+  'To add the entry anyway, make a copy of that file first, then run: archive init --add-entry goose';
+const COMMENTS_LOST = 'and the comments in it would be lost, and if Goose can not read the file, all settings in it too';
 
 describe('init with Goose, whose settings file is at risk', () => {
   it('gives one line in each run, makes nothing and does not ask for doctor', async () => {
     gooseHere();
     writeFileSync(gooseSettings(), '# mine\n');
     const root = project();
-    const line = atRisk('and the comments in it would be lost');
+    const line = atRisk(COMMENTS_LOST);
 
     for (const first of ['initialized', 'already initialized']) {
       const run = await gooseInit(root);
@@ -298,7 +299,7 @@ describe('init with Goose, whose settings file is at risk', () => {
   });
 
   it.each([
-    ['# mine\n', 'and the comments in it would be lost'],
+    ['# mine\n', COMMENTS_LOST],
     ['a: [x]\n', 'and this tool can not be sure that all settings stay'],
   ])('adds the entry with --add-entry goose, also over %j', async (text, why) => {
     gooseHere();

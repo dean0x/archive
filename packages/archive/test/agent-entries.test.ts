@@ -1446,7 +1446,8 @@ const gooseReport = (over: Parameters<typeof options>[0] = {}) =>
   entryReport(project, options({ table: GOOSE_ONLY, ...over }));
 const gooseLine = (file: string): string => `add this to ${file}: ${gooseBytes().trim()}`;
 /** What a `doctor` line says before the text that a person adds by hand, when the settings of Goose are at risk. */
-const BY_HAND = 'If you add it, Goose writes its config.yaml new, and comments or settings in it can be lost.';
+const BY_HAND = 'If you add it, Goose writes its config.yaml new, and comments or settings in it can be lost. ' +
+  'Make a copy of that file first.';
 const gooseWrite = (content: string, name = '.mcp.json'): void => {
   mkdirSync(gooseDir(), { recursive: true, mode: 0o755 });
   writeFileSync(join(gooseDir(), name), content);
@@ -1705,14 +1706,16 @@ describe('the settings file that Goose writes new when it finds our folder', () 
   type Reason = keyof typeof RISKS;
   const REASONS = Object.keys(RISKS) as Reason[];
   const WHY: Readonly<Record<Reason, string>> = {
-    comment: 'and the comments in it would be lost',
+    comment: 'and the comments in it would be lost, and if Goose can not read the file, all settings in it too',
     unreadable: 'and this tool can not read that file to check it',
     form: 'and this tool can not be sure that all settings stay',
     absent: 'and this tool did not find that file to check it',
   };
+  const COPY = 'To add the entry anyway, make a copy of that file first, then run:';
   const riskLine = (reason: Reason): string =>
     `Goose has no search entry: Goose would write its config.yaml new, ${WHY[reason]}. ` +
-    'To add the entry anyway, run: archive init --add-entry goose';
+    `${reason === 'absent' ? 'If you have that file, make a copy of it first. To add the entry anyway, run:' : COPY} ` +
+    'archive init --add-entry goose';
   const atRisk = (reason: Reason) =>
     [{ agent: 'goose', kind: 'mcp', state: 'at-risk', reason, note: riskLine(reason) }];
   const ADDED = [{ agent: 'goose', kind: 'mcp', state: 'added' }];
@@ -1746,6 +1749,23 @@ describe('the settings file that Goose writes new when it finds our folder', () 
     writeFileSync(join(home, 'xdg/goose/config.yaml'), COMMENT);
     expect(init()).toEqual(atRisk('absent'));
     expect(shared()).toBe(false);
+  });
+
+  it('names the loss of all settings for a file with a comment that Goose can also not read', () => {
+    gooseHere();
+    settings('# mine\nGOOSE_MODE: auto\nGOOSE_MODE: auto\n');
+    expect(init()).toEqual(atRisk('comment'));
+  });
+
+  it('asks in a line to add by hand for a copy of a file that it did not find', () => {
+    gooseHere();
+    rmSync(settingsAt());
+    mkdirSync(gooseDir(), { recursive: true });
+    chmodSync(gooseDir(), 0o777);
+    expect(gooseReport().notes).toEqual([
+      `Goose has no entry of this tool. ${BY_HAND.replace('Make a copy of that file first.',
+        'If you have that file, make a copy of it first.')} To add it, ${gooseLine(gooseFile())}`,
+    ]);
   });
 
   it('gets the entry when the comment goes away', () => {

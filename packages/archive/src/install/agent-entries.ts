@@ -527,7 +527,7 @@ const state = (value: EntryState): Step => ({ state: value });
 const failed = (code: ErrorCode): Step => ({ state: 'failed', code });
 
 const COSTS: Readonly<Record<SettingsRisk, string>> = {
-  comment: 'and the comments in it would be lost',
+  comment: 'and the comments in it would be lost, and if Goose can not read the file, all settings in it too',
   unreadable: 'and this tool can not read that file to check it',
   form: 'and this tool can not be sure that all settings stay',
   absent: 'and this tool did not find that file to check it',
@@ -543,11 +543,17 @@ function atRisk({ options, home }: Call, agent: string, { rewrites }: Way):
   const reason = rewrites.check(options.env, home);
   if (reason === 'safe') return undefined;
   const product = productOf(agent);
+  // A file that was not found can still be there, in another place.
+  const [toAdd, copy] = reason === 'absent'
+    ? ['If you have that file, make a copy of it first. To add the entry anyway, run:',
+      'If you have that file, make a copy of it first']
+    : ['To add the entry anyway, make a copy of that file first, then run:', 'Make a copy of that file first'];
   return {
     reason,
     note: `${product} has no search entry: ${product} would write its ${rewrites.file} new, ${COSTS[reason]}. ` +
-      `To add the entry anyway, run: archive init --add-entry ${agent}`,
-    byHand: `If you add it, ${product} writes its ${rewrites.file} new, and comments or settings in it can be lost. `,
+      `${toAdd} archive init --add-entry ${agent}`,
+    byHand: `If you add it, ${product} writes its ${rewrites.file} new, and comments or settings in it can be lost. ` +
+      `${copy}. `,
   };
 }
 
