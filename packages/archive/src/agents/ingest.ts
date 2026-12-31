@@ -1360,7 +1360,6 @@ export async function replayForm(p: ProjectRef, request: ReplayRequest): Promise
       if (row.type === 'undone' || row.type === 'unknown') continue;
       const draft = draftOf(context, run, row);
       // A row with a native id can be one that only this copy holds, and its key alone says if it is stored.
-      // A row with a native id can be one that only this copy holds, and its key alone says if it is stored.
       if (draft.imported && request.skipImported && (row.nativeId ?? '') === '') continue;
       // A row that the rule drops now can be stored with its whole text, under the key of its source value.
       const sourceValue = row.type === 'tool_call' ? row.input : row.type === 'tool_result' ? row.text : undefined;
