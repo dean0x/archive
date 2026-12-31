@@ -1,7 +1,8 @@
 import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
 import {
-  MAX_ID_CHARS, compareKeys, fetchByKey, guardedSql, listSessions, listedFolder, readDatabasePage, readableJson,
+  MAX_ID_CHARS, belowUnlistedSql, compareKeys, fetchByKey, guardedSql, listSessions, listedFolder, readDatabasePage,
+  readableJson,
 } from './database.js';
 import type { DatabasePage, PageQuery, SessionList, SqlRow, SqlValue, TableSet } from './database.js';
 import type { FormRead, FormSession, FormSource } from './form.js';
@@ -121,9 +122,14 @@ function copyEndOf(path: string, { tables }: Shape): Result<number | undefined> 
   return given.ok ? ok(millisOf(given.value.rows[0]?.['ended'])) : given;
 }
 
-/** True in SQL for a row `v` of the memory job, and for one whose `metadata` can not be read. */
-const HIDDEN_SQL = `CASE WHEN v.metadata IS NULL THEN 0 WHEN (${readableJson('v.metadata')}) IS NULL THEN 1 ` +
-  `WHEN json_type(v.metadata) <> 'object' THEN 1 ELSE json_type(v.metadata, '$.${MEMORY_JOB}') IS NOT NULL END`;
+/** True in SQL for a row of the memory job, and for one whose `metadata` can not be read. */
+const hiddenSql = (row: string): string =>
+  `CASE WHEN ${row}.metadata IS NULL THEN 0 WHEN (${readableJson(`${row}.metadata`)}) IS NULL THEN 1 ` +
+  `WHEN json_type(${row}.metadata) <> 'object' THEN 1 ELSE json_type(${row}.metadata, '$.${MEMORY_JOB}') IS NOT NULL END`;
+const HIDDEN_SQL = hiddenSql('v');
+/** As `HIDDEN_SQL`, and true for a session below such a row. `parent` names its parent. */
+const unlistedSql = (parent: string): string =>
+  `${HIDDEN_SQL} OR ${belowUnlistedSql('session_v2', 'parent_id', parent, hiddenSql('a'))}`;
 
 const seqSql = (session: string): string =>
   `(SELECT e.seq FROM event_sequence e WHERE e.aggregate_id = ${session}) AS seq`;
@@ -134,12 +140,13 @@ const listOneSql = (shape: Shape): string =>
   `SELECT ${text('s.id', 'id')}, s.time_updated AS updated, ${text('s.directory', 'cwd')}, ${seqSql('s.id')}, ` +
   `${goneSql(shape)} AS gone` +
   (shape.two ? `, v.id IS NOT NULL AS two, v.time_updated AS updated_two, ${text('v.directory', 'cwd_two')}, ` +
-    `${HIDDEN_SQL} AS hidden FROM session s LEFT JOIN session_v2 v ON v.id = s.id` : ' FROM session s') +
+    `${unlistedSql('COALESCE(v.parent_id, s.parent_id)')} AS hidden FROM session s LEFT JOIN session_v2 v ON v.id = s.id`
+    : ' FROM session s') +
   ' WHERE s.id > ? ORDER BY s.id';
 /** The sessions that only the 2.x table holds. */
 const listTwoSql = (shape: Shape): string =>
   `SELECT ${text('v.id', 'id')}, NULL AS updated, ${seqSql('v.id')}, 0 AS gone, 1 AS two, ` +
-  `v.time_updated AS updated_two, ${text('v.directory', 'cwd_two')}, ${HIDDEN_SQL} AS hidden ` +
+  `v.time_updated AS updated_two, ${text('v.directory', 'cwd_two')}, ${unlistedSql('v.parent_id')} AS hidden ` +
   'FROM session_v2 v WHERE v.id > ?' +
   (shape.one ? ' AND NOT EXISTS (SELECT 1 FROM session s WHERE s.id = v.id)' : '') + ' ORDER BY v.id';
 

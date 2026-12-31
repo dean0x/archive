@@ -17,7 +17,7 @@ import { runGit } from '../../../tests/helpers/git.js';
 import { eventsFileText } from '../../../tests/helpers/session-capture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { readCache } from '../src/agents/cache.js';
-import { coverNewAgents } from '../src/agents/decision.js';
+import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import type { FormRow } from '../src/agents/form.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
@@ -200,6 +200,33 @@ describe('the list of the Goose sessions', () => {
     }
 
     expect(listing().map(one => one.id.split('@')[0]).sort()).toEqual(['c', 'd']);
+  });
+
+  /** A subagent of the session `parent`. */
+  const below = (id: string, parent: string): void => addSession(id, { session_type: 'sub_agent', parent_session_id: parent });
+  const names = (): string[] => listing().map(one => one.id.split('@')[0] as string).sort();
+
+  it('leaves out each session below one that it leaves out, and keeps one below a parent that is not there', () => {
+    addSession('hidden', { session_type: 'hidden' });
+    addSession('shell', { session_type: 'terminal' });
+    addSession('unread', { session_type: Buffer.from('hidden') });
+    below('child', 'hidden');
+    below('grandchild', 'child');
+    below('of_shell', 'shell');
+    below('of_unread', 'unread');
+    below('orphan', 'gone');
+
+    expect(names()).toEqual(['orphan']);
+  });
+
+  it('follows eight parents, and leaves out a session whose parents do not end', () => {
+    addSession('s0');
+    for (let at = 1; at <= 9; at += 1) below(`s${at}`, `s${at - 1}`);
+    below('one', 'two');
+    below('two', 'one');
+    below('self', 'self');
+
+    expect(names()).toEqual(['s0', 's1', 's2', 's3', 's4', 's5', 's6', 's7', 's8']);
   });
 
   it('gives an id that comes back as another session', () => {
@@ -1042,6 +1069,21 @@ describe('the scan of a Goose database', () => {
     await run();
 
     expect([everything().includes(VALUE), everything().includes(CONTROL)]).toEqual([false, true]);
+  });
+
+  it.each(['before init', 'after init'])('stores nothing of a session below one that is not read, %s', async when => {
+    if (when === 'after init') unwrap(coverAllAgents(p, { table: TABLE, clock: () => Date.parse(SINCE) }));
+    addSession();
+    talk('Invented request.', line(CONTROL));
+    addSession('unread', { session_type: 'hidden' });
+    addSession('child', { session_type: 'sub_agent', parent_session_id: 'unread' });
+    message('user', [text(`Subagent ID: child\n\n${line(VALUE)}`)], { session: 'child' });
+    addSession('grandchild', { session_type: 'sub_agent', parent_session_id: 'child' });
+    message('user', [text(line(VALUE))], { session: 'grandchild' });
+
+    await run();
+
+    expect([everything().includes(CONTROL), everything().includes(VALUE)]).toEqual([true, false]);
   });
 
   it('gives a stored text to a search', async () => {

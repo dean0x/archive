@@ -3,8 +3,8 @@ import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
 import { LISTED_FILE_DROP } from '../redact/secret-files.js';
 import {
-  DATABASE_FILES, MAX_ID_CHARS, MAX_LIST_ROWS, compareKeys, fetchByKey, groupsOf, guardedSql, listSessions, listedFolder,
-  readDatabasePage,
+  DATABASE_FILES, MAX_ID_CHARS, MAX_LIST_ROWS, belowUnlistedSql, compareKeys, fetchByKey, groupsOf, guardedSql,
+  listSessions, listedFolder, readDatabasePage,
 } from './database.js';
 import type { DatabasePage, PageQuery, SessionList, SqlRow, SqlValue, TableSet } from './database.js';
 import { asOnlyHere } from './form.js';
@@ -67,11 +67,18 @@ const seconds = (column: string): string =>
   `CASE WHEN typeof(${column}) <> 'integer' OR ${column} < 0 THEN NULL WHEN ${column} > ${MAX_SECONDS} ` +
   `THEN ${column} / 1000 ELSE ${column} END`;
 
-const LIST_SQL = `SELECT s.rowid AS at, ${text('s.id', 'id')}, ${text('s.session_type', 'type')}, ` +
+/** True in SQL for a parent `a` that the list leaves out. A type that can not be read can be one of these. */
+const UNLISTED_SQL = "(typeof(a.session_type) <> 'text' OR a.session_type IN " +
+  `(${[...UNLISTED_TYPES].map(type => `'${String(type)}'`).join(', ')}))`;
+/** `below` marks a session below one that is not listed. A database with no parent column names no parent. */
+const listSql = (columns: ReadonlySet<string>): string =>
+  `SELECT s.rowid AS at, ${text('s.id', 'id')}, ${text('s.session_type', 'type')}, ` +
   `${text('s.created_at', 'created')}, ${text('s.updated_at', 'updated')}, ${text('s.working_dir', 'cwd')}, ` +
   '(SELECT MAX(m.id) FROM messages m WHERE m.session_id = s.id) AS last, ' +
-  '(SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS messages ' +
-  'FROM sessions s WHERE s.rowid <= ? ORDER BY s.rowid DESC';
+  '(SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS messages' +
+  (columns.has('sessions.parent_session_id')
+    ? `, ${belowUnlistedSql('sessions', 'parent_session_id', 's.parent_session_id', UNLISTED_SQL)} AS below` : '') +
+  ' FROM sessions s WHERE s.rowid <= ? ORDER BY s.rowid DESC';
 const sessionSql = (columns: ReadonlySet<string>): string =>
   `SELECT ${text('session_type', 'type')}, ${text('working_dir', 'cwd')}, ${text('created_at', 'created')}, ` +
   'recipe_json IS NULL AS no_recipe' +
@@ -128,8 +135,8 @@ export interface GooseEntry {
   readonly folder?: string;
 }
 
-function entryOf({ id, type, created, updated, cwd, last, messages }: SqlRow): GooseEntry | null | undefined {
-  if (UNLISTED_TYPES.has(type ?? null)) return null;
+function entryOf({ id, type, created, updated, cwd, last, messages, below }: SqlRow): GooseEntry | null | undefined {
+  if (below === 1n || UNLISTED_TYPES.has(type ?? null)) return null;
   // A type that can not be read can be one that is not listed.
   if (typeof id !== 'string' || id === '' || id.length > MAX_ID_CHARS || typeof type !== 'string') return undefined;
   const start = secondsOf(created);
@@ -148,7 +155,7 @@ function entryOf({ id, type, created, updated, cwd, last, messages }: SqlRow): G
 export function listGooseSessions(path: string, most: number): Result<SessionList<GooseEntry>> {
   return listSessions(most, {
     first: MAX_ROWID,
-    page: below => rowsOf(path, LIST_SQL, [below]),
+    page: most => page(path, columns => ({ sql: listSql(columns), params: [most] })),
     after: ({ at }) => (typeof at === 'bigint' ? at - 1n : undefined),
     entryOf,
   });

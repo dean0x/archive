@@ -16,7 +16,7 @@ import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js
 import { runGit } from '../../../tests/helpers/git.js';
 import { eventsFileText } from '../../../tests/helpers/session-capture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
-import { coverNewAgents } from '../src/agents/decision.js';
+import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import type { FormRow } from '../src/agents/form.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
@@ -917,6 +917,27 @@ describe('the tables of the 2.x line', () => {
 describe('the list of the sessions of both lines', () => {
   beforeEach(() => create(`${SCHEMA}${TABLES_2}${KV}`));
 
+  it('leaves out each session below the memory job, also a grandchild, and keeps one below a parent that is not there', () => {
+    addSession2('ses_job', { metadata: '{"homeMemoryMaintenance":true}' });
+    addSession2('ses_child', { parent_id: 'ses_job' });
+    addSession2('ses_grandchild', { parent_id: 'ses_child' });
+    // A session of both lines.
+    addSession('ses_both', { parent_id: 'ses_job' });
+    addSession2('ses_both', { parent_id: 'ses_job' });
+    addSession2('ses_orphan', { parent_id: 'ses_gone' });
+
+    expect(ids()).toEqual(['ses_orphan']);
+  });
+
+  it('follows eight parents, and leaves out a session whose parents do not end', () => {
+    addSession2('ses_0');
+    for (let at = 1; at <= 9; at += 1) addSession2(`ses_${at}`, { parent_id: `ses_${at - 1}` });
+    addSession2('ses_one', { parent_id: 'ses_two' });
+    addSession2('ses_two', { parent_id: 'ses_one' });
+
+    expect(ids().toSorted()).toEqual(Array.from({ length: 9 }, (_, at) => `ses_${at}`));
+  });
+
   it('gives each id one time, over many pages of both tables', () => {
     const one = Array.from({ length: 900 }, (_, at) => `ses_${String(at * 2).padStart(4, '0')}`);
     const two = Array.from({ length: 900 }, (_, at) => `ses_${String(at * 3).padStart(4, '0')}`);
@@ -1268,7 +1289,7 @@ describe('the rows of a 2.x session', () => {
     const columns = /\b(?:id|session_id|message_id|parent_id|directory|version|metadata|revert|fork_session_id|type|data)\b/u;
     for (const sql of queries) {
       const bare = sql.replaceAll(/CASE WHEN typeof\([\w.]+\) <> 'text'[^]*? AS \w+_fault, CASE WHEN[^]*? END AS \w+/gu, '')
-        .replaceAll(/CASE WHEN v\.metadata[^]*? END AS hidden|\(SELECT e\.seq[^)]*\)|\b[\w.]*_id IS NULL|octet_length\([^)]*\)/gu, '')
+        .replaceAll(/CASE WHEN v\.metadata[^]*? END\)? AS hidden|\(SELECT e\.seq[^)]*\)|\b[\w.]*_id IS NULL|octet_length\([^)]*\)/gu, '')
         .replaceAll(/v\.id IS NOT NULL|w\.key AS id|^WITH [^]*?(?=SELECT )/gu, '')
         .replace(/\b(?:FROM|WHERE|ORDER BY)\b[^]*$/u, '');
       expect([sql, columns.test(bare)]).toEqual([sql, false]);
@@ -1810,6 +1831,19 @@ describe('the scan of an OpenCode database', () => {
       await run();
 
       expect([stored(SESSION), stored('ses_2'), everything().includes('Text of other sessions.')]).toEqual([false, true, false]);
+    });
+
+    it.each(['before init', 'after init'])('stores nothing of a session below the memory job, %s', async when => {
+      if (when === 'after init') unwrap(coverAllAgents(p, { table: TABLE, clock: () => Date.parse(SINCE) }));
+      addSession2();
+      user2(line(CONTROL));
+      addSession2('ses_job', { metadata: '{"homeMemoryMaintenance":true}' });
+      addSession2('ses_child', { parent_id: 'ses_job' });
+      user2(`You are a subagent spawned by another session.\n${line(VALUE)}`, {}, { session: 'ses_child' });
+
+      await run();
+
+      expect([everything().includes(CONTROL), everything().includes(VALUE)]).toEqual([true, false]);
     });
 
     const call = (name: string, input: object, words = line(VALUE)): string => answer2([ran2('c1', name, input, words)]);

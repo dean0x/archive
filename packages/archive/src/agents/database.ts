@@ -25,6 +25,8 @@ const CHUNK_BYTES = MAX_BATCH_BYTES / 2;
 /** The longest id of a session that a reader takes. */
 export const MAX_ID_CHARS = 200;
 const NO_HASH = '0'.repeat(64);
+/** The most parents above a session that a list follows. */
+const MAX_PARENTS = 8;
 /** The longest folder that a list gives for a session. */
 const MAX_FOLDER_CHARS = 4_096;
 /** The files of a chunk of a database read, which keeps no place in a file. */
@@ -78,6 +80,16 @@ export function guardedSql(column: string, as: string, kind: 'text' | 'json'): s
 export const readableJson = (column: string): string =>
   `CASE WHEN typeof(${column}) = 'text' AND octet_length(${column}) <= ${MAX_VALUE_BYTES} AND json_valid(${column}) ` +
   `THEN ${column} END`;
+
+/**
+ * True in SQL for a session whose parent `start` is, or is below, a session for which `unlisted` is true of its row `a`,
+ * and for one whose parents do not end within the limit, as in a circle. A parent with no row changes nothing. The
+ * names and the conditions are code, never data.
+ */
+export const belowUnlistedSql = (table: string, parent: string, start: string, unlisted: string): string =>
+  `EXISTS (WITH RECURSIVE up(id, level) AS (SELECT ${start}, 1 UNION ALL SELECT p.${parent}, up.level + 1 ` +
+  `FROM up JOIN ${table} p ON p.id = up.id WHERE up.level <= ${MAX_PARENTS}) ` +
+  `SELECT 1 FROM up JOIN ${table} a ON a.id = up.id WHERE up.level > ${MAX_PARENTS} OR ${unlisted})`;
 
 /** True if the query gives at least one row, and each such row passes `test`. */
 function found(rows: ForeignRows, sql: string, params: readonly SqlValue[], test: (row: SqlRow) => boolean): Result<boolean | undefined> {
