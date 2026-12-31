@@ -153,9 +153,21 @@ const ENV_READS: ReadonlyArray<readonly [AgentKey, Readonly<Record<string, reado
     ),
   }],
   [CLINE, {
-    read_files: [{ files: [{ path: '/work/a.ts' }, { path: '/work/.env' }] }],
-    run_commands: [{ commands: ['ls', 'cat .env'] }],
+    read_files: [
+      { files: [{ path: '/work/a.ts' }, { path: '/work/.env' }] }, { paths: ['a.ts', '.env'] }, { file_path: '.env' },
+      { files: '.env' }, { files: { path: '.env' } }, '/work/.env', '"/work/.env"',
+    ],
+    run_commands: [
+      { commands: ['ls', 'cat .env'] }, { commands: 'cat .env' }, { command: 'cat .env' }, { cmd: 'cat .env' },
+      'cat .env', { command: 'cat', args: ['.env'] }, { commands: [{ command: 'cat', args: ['.env'] }] },
+    ],
     file: [{ type: 'file', path: '/work/.env', content: `KEY=${VALUE}` }],
+    editor: [{ path: '/work/.env', old_text: 'KEY=', new_text: `KEY=${VALUE}` }],
+    apply_patch: [
+      { input: patch('*** Update File: .env', '@@', `+KEY=${VALUE}`) }, patch('*** Add File: .env', `+KEY=${VALUE}`),
+    ],
+    search_codebase: [{ queries: ['KEY'], path: '.env' }],
+    ...otherSamples('ask_question', 'fetch_web_content', 'skills', 'submit_and_exit', 'switch_to_act_mode'),
   }],
 ];
 
@@ -176,7 +188,10 @@ describe('the tool tables', () => {
       ],
       pi: ['bash', 'read', 'write', 'edit', 'grep', 'find', 'ls'],
       'kimi-code': ['Bash', 'Read', 'Write', 'Edit', 'Grep', 'Glob', 'Agent'],
-      cline: ['read_files', 'run_commands', 'file'],
+      cline: [
+        'read_files', 'run_commands', 'file', 'editor', 'apply_patch', 'search_codebase', 'ask_question',
+        'fetch_web_content', 'skills', 'submit_and_exit', 'switch_to_act_mode',
+      ],
       crush: [
         'bash', 'shell_command', 'view', 'write', 'edit', 'multiedit', 'download', 'grep', 'glob', 'ls', 'fetch',
         'agent', 'agent_dispatch', 'agent_send', 'agent_status', 'agent_stop', 'agentic_fetch', 'crush_info',
@@ -263,11 +278,17 @@ describe('the tool tables', () => {
         },
       },
       cline: {
-        version: '1',
+        version: '2',
         tools: {
-          read_files: { class: 'read', paths: { field: 'files', of: 'path' } },
-          run_commands: { class: 'shell', commands: 'commands' },
+          read_files: { class: 'read', paths: { field: ['files', 'paths', 'file_path'], of: 'path' }, plain: true },
+          run_commands: { class: 'shell', commands: ['commands', 'command', 'cmd'], words: 'args', plain: true },
           file: { class: 'read', paths: { field: 'path' } },
+          editor: { class: 'write', paths: { field: 'path' } },
+          apply_patch: { class: 'write', patch: 'input', plain: true },
+          search_codebase: { class: 'read', paths: { field: 'path' } },
+          ...named(
+            { class: 'other' }, 'ask_question', 'fetch_web_content', 'skills', 'submit_and_exit', 'switch_to_act_mode',
+          ),
         },
       },
       'kimi-code': {
@@ -398,7 +419,12 @@ describe('the tool tables', () => {
     [CODEX, 'exec_command', '"ls"'], [CODEX, 'exec_command', '{"command": "ls"}'], [CODEX, 'exec_command', '{"cmd": 7}'],
     [CODEX, 'exec_command', '{"cmd": []}'], [CODEX, 'exec_command', '{"cmd": ["ls", 7]}'], [CODEX, 'exec_command', null],
     [CLINE, 'read_files', { files: [] }], [CLINE, 'read_files', { files: [{ name: 'a.ts' }] }],
-    [CLINE, 'read_files', { files: 'a.ts' }], [OPENCODE, 'read', {}], [CODEX, 'view_image', { path: 'a.png' }],
+    [CLINE, 'read_files', {}], [OPENCODE, 'read', {}], [CODEX, 'view_image', { path: 'a.png' }],
+    [CLINE, 'read_files', { paths: 7 }], [CLINE, 'read_files', '{"files": [{"path": ".env"'], [CLINE, 'read_files', '["a.ts"]'],
+    [CLINE, 'run_commands', {}], [CLINE, 'run_commands', { command: 'ls', args: '-l' }],
+    [CLINE, 'run_commands', { commands: [{ command: 7 }] }], [CLINE, 'run_commands', '["ls"]'],
+    [CLINE, 'search_codebase', { queries: ['KEY'] }], [CLINE, 'apply_patch', { input: 7 }],
+    [CLINE, 'apply_patch', 'no patch'], [CLINE, 'team_run_task', { task: 'x' }],
     [OPENCODE, 'read', { path: 7 }], [OPENCODE, 'edit', { filePath: 'a.ts', path: { name: '.env' } }],
     [CODEX, 'constructor', {}], [agent('aider'), 'bash', '{"command": "ls"}'], [unwrap(parseAddedAgent('my-agent')), 'bash', {}],
   ])('gives the class unknown to a call that the table of %s can not read: %s %j', (from, tool, args) => {
@@ -407,6 +433,16 @@ describe('the tool tables', () => {
 
   it('tests an argument that is no JSON as a text', () => {
     expect(ruled(CODEX, 'exec_command', 'cat .env')).toMatchObject({ hit: true, input: LISTED_FILE_DROP });
+  });
+
+  it.each<readonly [string, unknown, readonly string[], readonly string[]]>([
+    ['read_files', { files: [{ path: 'a.ts' }], paths: ['b.ts'], file_path: 'c.ts' }, ['a.ts', 'b.ts', 'c.ts'], []],
+    ['read_files', 'a.ts', ['a.ts'], []],
+    ['run_commands', 'npm test', [], ['npm test']],
+    ['run_commands', { command: 'ls', args: ['-l', 'src'] }, [], ['ls -l src']],
+    ['run_commands', { commands: ['ls', { command: 'cat', args: ['a.ts'] }], cmd: 'pwd' }, [], ['ls', 'cat a.ts', 'pwd']],
+  ])('reads the loose form of %s of Cline: %j', (tool, args, paths, commands) => {
+    expect(toolUseOf(CLINE, tool, args)).toMatchObject({ paths, commands });
   });
 });
 
@@ -491,7 +527,7 @@ describe('the judgement of a call of another agent', () => {
   });
 
   it('judges a path field that the table does not read', () => {
-    expect(ruled(CLINE, 'read_files', { files: [{ path: 'a.ts' }], paths: ['.env'] }).hit).toBe(true);
+    expect(ruled(CLINE, 'read_files', { files: [{ path: 'a.ts' }], path: '.env' }).hit).toBe(true);
   });
 
   it.each(['read', 'write', 'shell'] as const)('counts a %s use with nothing to judge as a hit', toolClass => {
@@ -524,7 +560,7 @@ describe('the listed file of the Docker folder', () => {
 });
 
 describe('a file that the person attaches in Cline', () => {
-  // The reader gives the block as a call of class `read` with the path, and the content as its result.
+  // The reader gives the block as a call of class `read` with the path only. The rule drops the content also with it.
   const attached = (path: string, content: string) => {
     const block = { type: 'file', path, content };
     return ruled(CLINE, 'file', { path: block.path }, [block.content]);

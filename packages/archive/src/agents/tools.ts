@@ -17,16 +17,22 @@ export interface ToolUse {
 
 export interface ToolEntry {
   readonly class: Exclude<ToolClass, 'unknown'>;
-  /** The argument with a path or a list of paths. With `of`, a list of objects with the path in this field. */
-  /** With more than one field, each one that the arguments have is read. */
+  /**
+   * The argument with a path or a list of paths. With `of`, a path can also be an object with the path in this field.
+   * With more than one field, each one that the arguments have is read.
+   */
   readonly paths?: { readonly field: string | readonly string[]; readonly of?: string };
-  /** The argument with a command or a list of commands. */
-  readonly commands?: string;
+  /** The argument with a command or a list of commands. With more than one, each one that the arguments have is read. */
+  readonly commands?: string | readonly string[];
+  /** The argument with the further words of a command. A command can then be an object of `command` and of these. */
+  readonly words?: string;
   /**
    * The argument is a patch in free text, never JSON, or with a name, the field that holds that text. Its header lines
    * name the files.
    */
   readonly patch?: true | string;
+  /** The arguments can also be a plain text: it is then the patch, the path or the command. */
+  readonly plain?: true;
 }
 
 export interface ToolTable {
@@ -171,11 +177,20 @@ const TABLES: ReadonlyMap<string, ToolTable> = new Map([
       'web_search', 'mcp__archive__search', 'mcp__archive__show', 'mcp_archive_search', 'mcp_archive_show',
     ], { class: 'other' }),
   ])],
-  ['cline', table('1', [
-    ['read_files', { class: 'read', paths: { field: 'files', of: 'path' } }],
-    ['run_commands', { class: 'shell', commands: 'commands' }],
+  // Cline takes loose forms of the arguments and stores them as the model gave them. `submit_and_exit` and the other
+  // tools with prose read no file. A subagent, a team tool and a tool of an MCP server stay `unknown`.
+  ['cline', table('2', [
+    ['read_files', { class: 'read', paths: { field: ['files', 'paths', 'file_path'], of: 'path' }, plain: true }],
+    ['run_commands', { class: 'shell', commands: ['commands', 'command', 'cmd'], words: 'args', plain: true }],
     // A file that the person attaches is a block of this type in the user message. It is a read of its path.
     ['file', { class: 'read', paths: { field: 'path' } }],
+    ['editor', { class: 'write', paths: { field: 'path' } }],
+    ['apply_patch', { class: 'write', patch: 'input', plain: true }],
+    // A search names no file. With no path, each text of the call is judged.
+    ['search_codebase', { class: 'read', paths: { field: 'path' } }],
+    ...entries(
+      ['ask_question', 'fetch_web_content', 'skills', 'submit_and_exit', 'switch_to_act_mode'], { class: 'other' },
+    ),
   ])],
 ]);
 
@@ -186,19 +201,58 @@ export function toolTableOf(agent: string): ToolTable {
   return TABLES.get(agent) ?? NO_TOOLS;
 }
 
-/** A text or a list of texts. With `of`, a list of objects that each hold a text in this field. */
+const allTexts = (values: readonly unknown[]): values is readonly string[] => values.every(text => typeof text === 'string');
+
+/** A text or a list of texts. With `of`, each one can also be an object that holds the text in this field. */
 function textsOf(value: unknown, of?: string): readonly string[] | undefined {
-  if (of === undefined && typeof value === 'string') return [value];
-  if (!Array.isArray(value)) return undefined;
-  const texts: readonly unknown[] = of === undefined ? value : value.map((item: unknown) => fieldsOf(item)?.[of]);
-  return texts.every(text => typeof text === 'string') ? texts : undefined;
+  if (typeof value === 'string') return [value];
+  const items: readonly unknown[] | undefined = Array.isArray(value) ? value
+    : of !== undefined && fieldsOf(value) !== undefined ? [value] : undefined;
+  if (items === undefined) return undefined;
+  const texts = of === undefined ? items
+    : items.map(item => (typeof item === 'string' ? item : fieldsOf(item)?.[of]));
+  return allTexts(texts) ? texts : undefined;
+}
+
+/** One command: a text, or an object of `command` and of its further words. */
+function commandOf(value: unknown, words: string): string | undefined {
+  if (typeof value === 'string') return value;
+  const held = fieldsOf(value);
+  const command = held?.['command'];
+  const more: unknown = held?.[words] ?? [];
+  return typeof command === 'string' && Array.isArray(more) && allTexts(more) ? [command, ...more].join(' ') : undefined;
+}
+
+/** The names of the fields of an entry that the arguments have. A single name is read also when it is not there. */
+const namesOf = (fields: Fields, field: string | readonly string[]): readonly string[] =>
+  typeof field === 'string' ? [field] : field.filter(name => fields[name] !== undefined);
+
+/** The texts of each of the fields, or undefined if one of them can not be read. */
+function textsIn(
+  names: readonly string[], read: (name: string) => readonly string[] | undefined,
+): readonly string[] | undefined {
+  const found = names.map(read);
+  return found.every(texts => texts !== undefined) ? found.flat() : undefined;
 }
 
 /** The paths that the fields of an entry hold, or undefined if one of them can not be read. */
 function pathsOf(fields: Fields, { field, of }: NonNullable<ToolEntry['paths']>): readonly string[] | undefined {
-  const names = typeof field === 'string' ? [field] : field.filter(name => fields[name] !== undefined);
-  const found = names.map(name => textsOf(fields[name], of));
-  return found.every(texts => texts !== undefined) ? found.flat() : undefined;
+  return textsIn(namesOf(fields, field), name => textsOf(fields[name], of));
+}
+
+/** The commands that the fields of an entry hold, or undefined if one of them can not be read. */
+function commandsOf(fields: Fields, field: string | readonly string[], words: string | undefined): readonly string[] | undefined {
+  if (words === undefined) return textsIn(namesOf(fields, field), name => textsOf(fields[name]));
+  // With further words beside it, the command of the arguments is one command with them.
+  const joined = fields[words] !== undefined;
+  const whole = joined ? commandOf(fields, words) : undefined;
+  if (joined && whole === undefined) return undefined;
+  const rest = textsIn(namesOf(fields, field).filter(name => !joined || name !== 'command'), name => {
+    const value = fields[name];
+    const commands = (Array.isArray(value) ? value as readonly unknown[] : [value]).map(item => commandOf(item, words));
+    return commands.every(command => command !== undefined) ? commands : undefined;
+  });
+  return rest === undefined || whole === undefined ? rest : [whole, ...rest];
 }
 
 // The lines of a patch that name a file, and the other lines that start in the same way.
@@ -227,15 +281,35 @@ function argumentsOf(args: unknown): Fields | undefined {
   return parsed.ok ? fieldsOf(parsed.value) : undefined;
 }
 
+/** A plain text in the place of the arguments. A text that starts like a JSON object or list and is none is no plain text. */
+function plainText(args: unknown): string | undefined {
+  if (typeof args !== 'string') return undefined;
+  const parsed = parseJson(args);
+  if (parsed.ok) return typeof parsed.value === 'string' ? parsed.value : undefined;
+  return /^\s*[[{]/u.test(args) ? undefined : args;
+}
+
+/** The fields of the arguments. A plain text stands for the path or the command of an entry that takes one. */
+function fieldsFor(entry: ToolEntry, args: unknown): Fields | undefined {
+  const fields = argumentsOf(args);
+  const text = fields === undefined && entry.plain === true ? plainText(args) : undefined;
+  if (text === undefined) return fields;
+  const field = entry.paths?.field ?? entry.commands;
+  const name = typeof field === 'string' ? field : field?.[0];
+  return name === undefined ? undefined : { [name]: text };
+}
+
 function readUse(entry: ToolEntry, args: unknown): ToolUse | undefined {
   if (entry.patch !== undefined) {
-    const files = patchFiles(entry.patch === true ? args : argumentsOf(args)?.[entry.patch]);
+    const patch = entry.patch === true ? args
+      : argumentsOf(args)?.[entry.patch] ?? (entry.plain === true ? plainText(args) : undefined);
+    const files = patchFiles(patch);
     return files === undefined ? undefined : { class: entry.class, paths: files, commands: [] };
   }
-  const fields = argumentsOf(args);
+  const fields = fieldsFor(entry, args);
   if (fields === undefined) return undefined;
   const paths = entry.paths === undefined ? [] : pathsOf(fields, entry.paths);
-  const commands = entry.commands === undefined ? [] : textsOf(fields[entry.commands]);
+  const commands = entry.commands === undefined ? [] : commandsOf(fields, entry.commands, entry.words);
   if (paths === undefined || commands === undefined) return undefined;
   // Some tools read `@name` as the file `name`, so the rule tests both.
   const named = paths.flatMap(path => (path.startsWith('@') ? [path, path.slice(1)] : [path]));
