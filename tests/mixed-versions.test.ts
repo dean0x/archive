@@ -1,0 +1,415 @@
+// The released versions and this build share one store. Run `npm run build` first. These tests run only with
+// `ARCHIVE_MIXED=1`, because they download the released packages. All sessions hold invented text.
+import { execFile } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { NAMES } from '@internal/contract';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import type { AgentRow } from '../packages/archive/src/agents/table.js';
+import { activeBin } from './helpers/active-bin.js';
+import { emptyRoot } from './helpers/archive-project.js';
+import { recordWorkersUrl, workersEnded } from './helpers/built-bin.js';
+import { rolloutLine, thread, writeRollout } from './helpers/codex-rollout.js';
+import { installFakeAgents } from './helpers/fake-agent.js';
+import { installFakeClaude } from './helpers/fake-claude.js';
+import { MIXED, OLD_ARCHIVES, installReleased } from './helpers/released-package.js';
+import type { OldArchive, Released } from './helpers/released-package.js';
+import { BLOCKED_AGENTS_FOLDER, BLOCKED_CLAUDE_FOLDER } from './setup/inherited-env.js';
+
+const INSTALL_LIMIT_MS = 600_000;
+const CHILD_LIMIT_MS = 30_000;
+const AT = '2026-12-29T09:00:00.000Z';
+const FAKE_MODEL = fileURLToPath(new URL('../packages/curation/test/fixtures/fake-claude.mjs', import.meta.url));
+
+// The first 8 digits differ, so that a citation of a session is not ambiguous.
+const claudeId = (n: number): string => `${(0x11110000 + n).toString(16)}-1111-4111-8111-111111111111`;
+const sha = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 16);
+
+interface Run {
+  readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+interface Started {
+  readonly child: ChildProcess;
+  readonly done: Promise<Run>;
+}
+
+/** A folder for one program at one path, as a global install of npm has it: an update keeps the path. */
+interface Install {
+  readonly bin: string;
+  old(version: OldArchive): void;
+  update(...active: readonly AgentRow['key'][]): void;
+}
+
+function makeInstall(released: Released): Install {
+  const folder = realpathSync(mkdtempSync(join(homedir(), 'install-')));
+  const clear = (): void => rmSync(join(folder, 'dist'), { recursive: true, force: true });
+  return {
+    bin: join(folder, 'dist', 'bin.js'),
+    old: version => {
+      clear();
+      const from = dirname(dirname(released.bins[version]));
+      cpSync(join(from, 'dist'), join(folder, 'dist'), { recursive: true });
+      copyFileSync(join(from, 'package.json'), join(folder, 'package.json'));
+    },
+    update: (...active) => {
+      clear();
+      activeBin(folder, ...active);
+    },
+  };
+}
+
+/** A git project, a home of its own and the fake programs. No real agent program is on the search path. */
+function createWorld() {
+  const home = realpathSync(mkdtempSync(join(homedir(), 'mixed-home-')));
+  const root = emptyRoot(true);
+  const claude = installFakeClaude();
+  const fakes = installFakeAgents(['codex']);
+  const blocked = [BLOCKED_CLAUDE_FOLDER, BLOCKED_AGENTS_FOLDER].map(name => join(homedir(), name));
+  const system = [dirname(process.execPath), '/usr/bin', '/bin'];
+  const env: NodeJS.ProcessEnv = { HOME: home, PATH: [fakes.dir, claude.dir, ...blocked, ...system].join(delimiter) };
+  const store = join(root, NAMES.gitDir, NAMES.gitStoreDir);
+  const archive = join(store, NAMES.archiveDir);
+  const codexHome = join(home, '.codex');
+  const sourceFolder = join(home, NAMES.claudeDir, NAMES.claudeProjectsDir, root.replace(/[^A-Za-z0-9]/gu, '-'));
+  mkdirSync(sourceFolder, { recursive: true });
+
+  /** One run of a program with a hard time limit. A worker that it starts is recorded for `workersEnded`. */
+  const start = (args: readonly string[], input = '', more: NodeJS.ProcessEnv = {}, cwd = root): Started => {
+    let child!: ChildProcess;
+    const done = new Promise<Run>(resolve => {
+      child = execFile(process.execPath, ['--import', recordWorkersUrl(), ...args],
+        { cwd, env: { ...env, ...more }, timeout: CHILD_LIMIT_MS, killSignal: 'SIGKILL', maxBuffer: 1 << 22 },
+        (failure, stdout, stderr) => resolve({
+          status: failure === null ? 0 : typeof failure.code === 'number' ? failure.code : null, stdout,
+          // Node says one time that SQLite is experimental. It is no output of the program.
+          stderr: stderr.split('\n').filter(line => !/ExperimentalWarning|--trace-warnings/u.test(line)).join('\n'),
+        }));
+      child.stdin!.on('error', () => undefined);
+      child.stdin!.end(input);
+    });
+    return { child, done };
+  };
+  const cli = (bin: string, ...args: string[]): Promise<Run> => start([bin, ...args]).done;
+  /** A command that must succeed. */
+  const ok = async (bin: string, ...args: string[]): Promise<string> => {
+    const run = await cli(bin, ...args);
+    expect({ args: args.join(' '), status: run.status, stderr: run.stderr }).toEqual(
+      { args: args.join(' '), status: 0, stderr: '' });
+    return run.stdout;
+  };
+
+  const sourcePath = (n: number): string => join(sourceFolder, `${claudeId(n)}${NAMES.jsonlSuffix}`);
+  let entries = 0;
+  const entry = (type: 'user' | 'assistant', content: unknown, more: object = {}): string => {
+    entries += 1;
+    return `${JSON.stringify({
+      type, uuid: `00000000-0000-4000-8000-${entries.toString(16).padStart(12, '0')}`, parentUuid: null, timestamp: AT,
+      cwd: root, gitBranch: 'main', version: '2.0.14', message: { role: type, content }, ...more,
+    })}\n`;
+  };
+  /** Add turns of the person to the session file of Claude Code. Each prompt gets one answer. */
+  const write = (n: number, ...prompts: string[]): void => {
+    const lines = prompts.map(text => entry('user', text, { origin: { kind: 'human' } }) +
+      entry('assistant', [{ type: 'text', text: `answer to ${text}` }]));
+    appendFileSync(sourcePath(n), lines.join(''));
+  };
+  /** Add one call of a search tool whose `include_pattern` can name a listed file, and its result. */
+  const writeListedCall = (n: number, value: string): void => {
+    appendFileSync(sourcePath(n), entry('assistant', [{
+      type: 'tool_use', id: 'toolu_listed', name: 'Grep', input: { pattern: 'KEY', include_pattern: 'my config/.en?' },
+    }]) + entry('user', [{ type: 'tool_result', tool_use_id: 'toolu_listed', content: value }]));
+  };
+  const hook = async (bin: string, n: number): Promise<void> => {
+    const payload = JSON.stringify({
+      hook_event_name: 'Stop', session_id: claudeId(n), agent_id: null, transcript_path: sourcePath(n),
+    });
+    const run = await start([bin, 'hook', 'Stop'], payload, { [NAMES.claudeProjectDirEnv]: root }).done;
+    expect([run.status, run.stderr]).toEqual([0, '']);
+  };
+  /** Run the hook of each session, and wait until each worker has ended. */
+  const capture = async (bin: string, ...sessions: number[]): Promise<void> => {
+    for (const n of sessions) {
+      await hook(bin, n);
+      await workersEnded();
+    }
+  };
+  const worker = (bin: string): Started => start([bin, NAMES.captureWorkerCommand], '', {
+    [NAMES.internalEnv]: '1', [NAMES.projectRootEnv]: root, [NAMES.claudeProjectDirEnv]: root,
+  });
+  const add = (bin: string, id: string, ...prompts: string[]): Promise<Run> => start([bin, 'add'],
+    [{ archive: 1, agent: 'my-agent', session: id, folder: root }, ...prompts.map(text => ({ kind: 'prompt', text }))]
+      .map(row => `${JSON.stringify(row)}\n`).join('')).done;
+  const rollout = (n: number, ...prompts: string[]): string => writeRollout(codexHome, thread(n), { cwd: root, prompts });
+  /** Without its cache, the next worker of this build reads the files of the other agents at once, not after 60 s. */
+  const readAgentsAgain = (): void => rmSync(join(archive, NAMES.agentsCache), { force: true });
+
+  return {
+    home, root, store, archive, codexHome, env, claude, start, cli, ok, sourcePath, write, writeListedCall, hook,
+    capture, worker, add, rollout, readAgentsAgain,
+  };
+}
+
+type World = ReturnType<typeof createWorld>;
+
+const readLines = (path: string): string[] => readFileSync(path, 'utf8').split('\n').filter(line => line !== '');
+const readJson = <T>(path: string): T => JSON.parse(readFileSync(path, 'utf8')) as T;
+
+interface Header {
+  readonly session_id: string;
+  readonly event_count: number;
+  readonly capture_seq: number;
+  readonly redaction_floor: number;
+}
+
+interface Side {
+  readonly agent: string;
+  readonly native_id: string;
+  readonly copy_of: string | null;
+}
+
+/** The files of the sessions of the store, by name, with their paths. */
+function sessionFiles(w: World): ReadonlyMap<string, string> {
+  const folder = join(w.archive, NAMES.sessionsDir);
+  const names = (readdirSync(folder, { recursive: true }) as string[]).filter(name => name.includes('.'));
+  return new Map(names.map(name => [name.slice(name.lastIndexOf('/') + 1), join(folder, name)]));
+}
+
+const sessionIds = (w: World): string[] => [...sessionFiles(w).keys()]
+  .filter(name => name.endsWith(NAMES.jsonlSuffix)).map(name => name.slice(0, -NAMES.jsonlSuffix.length)).sort();
+
+/** For each session, one digest for each event line, with its seq and its key. */
+function storedEvents(w: World): Record<string, string[]> {
+  const files = sessionFiles(w);
+  return Object.fromEntries(sessionIds(w).map(id => [id, readLines(files.get(`${id}${NAMES.jsonlSuffix}`)!)
+    .map(line => {
+      const event = JSON.parse(line) as { seq: number; source_uid: string };
+      return `${event.seq} ${event.source_uid} ${sha(line)}`;
+    })]));
+}
+
+const without = <T>(record: Record<string, T>, ...ids: string[]): Record<string, T> =>
+  Object.fromEntries(Object.entries(record).filter(([id]) => !ids.includes(id)));
+
+const headerOf = (w: World, id: string): Header => readJson<Header>(sessionFiles(w).get(`${id}${NAMES.jsonSuffix}`)!);
+const sideOf = (w: World, id: string): Side | undefined => {
+  const path = sessionFiles(w).get(`${id}${NAMES.agentSuffix}`);
+  return path === undefined ? undefined : readJson<Side>(path);
+};
+
+/** The id in the store of the session of a thread of Codex. */
+function codexSession(w: World, n: number): string {
+  const id = sessionIds(w).find(one => sideOf(w, one)?.native_id === thread(n));
+  if (id === undefined) throw new Error(`Thread ${n} of Codex is not in the store`);
+  return id;
+}
+
+/** What is wrong in the files of the store: a damaged line, a seq that is used twice, a count that does not fit. */
+function damage(w: World): string[] {
+  const found: string[] = [];
+  const captures = new Set<number>();
+  try {
+    for (const id of sessionIds(w)) {
+      const header = headerOf(w, id);
+      const events = readLines(sessionFiles(w).get(`${id}${NAMES.jsonlSuffix}`)!)
+        .map(line => JSON.parse(line) as { seq: number; source_uid: string });
+      if (events.some((event, at) => event.seq !== at + 1)) found.push(`${id}: seq`);
+      if (new Set(events.map(event => event.source_uid)).size !== events.length) found.push(`${id}: key`);
+      if (header.event_count !== events.length) found.push(`${id}: event_count`);
+      if (captures.has(header.capture_seq)) found.push(`${id}: capture_seq`);
+      captures.add(header.capture_seq);
+      const src = sessionFiles(w).get(`${id}${NAMES.sourceSuffix}`);
+      if (src !== undefined) readJson(src);
+      sideOf(w, id);
+    }
+    for (const name of [NAMES.tombstones, NAMES.heldFile]) {
+      if (existsSync(join(w.archive, name))) readLines(join(w.archive, name)).forEach(line => JSON.parse(line));
+    }
+  } catch (error) {
+    found.push(String(error));
+  }
+  return found;
+}
+
+/** The report of one part in the output of `doctor`. */
+function report(output: string, part: string): Record<string, any> {
+  const start = output.indexOf(`${part}: {`);
+  const end = output.indexOf('\n}', start);
+  return JSON.parse(output.slice(start + part.length + 2, end + 2)) as Record<string, any>;
+}
+
+const PROMPTS = {
+  first: ['alpha question', 'beta question', 'kappa question'],
+  // A session with the same first two messages as a forgotten one is held.
+  forgotten: ['epsilon secret plan for the invented lantern shop', 'lambda second step of the invented secret plan'],
+  third: ['eta question', 'theta question', 'iota question'],
+};
+
+/**
+ * A store that this build wrote: sessions of Claude Code, two threads of Codex of which one is a fork with a copied
+ * turn, sessions from `add`, one forgotten session and one held session.
+ */
+async function newStore(w: World, bin: string): Promise<void> {
+  w.write(1, ...PROMPTS.first);
+  w.write(2, ...PROMPTS.forgotten);
+  w.write(3, ...PROMPTS.third);
+  mkdirSync(join(w.codexHome, 'sessions'), { recursive: true });
+  w.rollout(1, 'gamma request');
+  const fork = writeRollout(w.codexHome, thread(2), { cwd: w.root, fork: thread(1), prompts: [] });
+  const turn = (id: string, message: string): string =>
+    rolloutLine(AT, 'event_msg', { type: 'task_started', turn_id: id }) +
+    rolloutLine(AT, 'event_msg', { type: 'user_message', message });
+  // The first turn is older than the thread, so the fork copied it.
+  appendFileSync(fork, turn('01a2c23a-0000-7000-8000-000000000001', 'gamma request') +
+    turn('01a2c23b-3000-7000-8000-000000000001', 'zeta fork request'));
+  await w.ok(bin, 'init');
+  await w.capture(bin, 1, 2, 3);
+  expect(await w.add(bin, 'run-42', 'delta added request')).toMatchObject({ status: 0, stderr: '' });
+  await w.ok(bin, 'forget', claudeId(2));
+  const held = await w.add(bin, 'run-43', ...PROMPTS.forgotten);
+  expect(held.stdout + held.stderr).toContain('held');
+  await workersEnded();
+  // Two of Claude Code, two threads of Codex and one from `add`. The held one is not in the store.
+  expect(sessionIds(w)).toHaveLength(5);
+  expect(sideOf(w, codexSession(w, 2))?.copy_of).toBe(codexSession(w, 1));
+}
+
+/** A store that an old version wrote: the same sessions of Claude Code, and the same one forgotten. */
+async function ownStore(w: World, bin: string): Promise<void> {
+  w.write(1, ...PROMPTS.first);
+  w.write(2, ...PROMPTS.forgotten);
+  w.write(3, ...PROMPTS.third);
+  await w.ok(bin, 'init');
+  await w.capture(bin, 1, 2, 3);
+  await w.ok(bin, 'forget', claudeId(2));
+  await workersEnded();
+}
+
+/** Each command of the old versions. `show` cites the first event of `shown`. */
+async function everyCommand(w: World, bin: string, shown: string, found: string): Promise<Record<string, Run>> {
+  const commands: readonly (readonly [string, readonly string[]])[] = [
+    ['list', ['forget', '--match', '.']],
+    ['search', ['recall', 'search', found]],
+    ['show', ['recall', 'show', `${shown.slice(0, 8)}#1`]],
+    ['forget', ['forget', claudeId(1)]],
+    ['rerun', ['redact', '--rerun']],
+    ['reindex', ['reindex']],
+    ['doctor', ['doctor']],
+  ];
+  const runs: Record<string, Run> = {};
+  for (const [name, args] of commands) {
+    runs[name] = await w.cli(bin, ...args);
+    await workersEnded();
+  }
+  return runs;
+}
+
+const outcomes = (runs: Record<string, Run>): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(runs).map(([name, { status, stderr }]) => [name, { status, stderr }]));
+
+/** What `doctor` says of the hooks, the MCP entry, the error log and the note store. */
+function health(runs: Record<string, Run>): unknown {
+  const output = runs['doctor']!.stdout;
+  const { hooks, recall, errorLog } = report(output, NAMES.archiveDir);
+  return { hooks, recall, errorLog, notes: report(output, NAMES.curationDir)['store'] };
+}
+
+const LESSON = {
+  type: 'lesson', title: 'Keep the lantern list short', line: 'Keep the lantern list short.',
+  body: 'A short list is easy to check.', why: 'The person asked twice.',
+};
+
+/**
+ * Run a note worker with a stand-in for the model, which answers one note that cites the first prompt of two sessions.
+ * `init` records the path of `claude`, so the stand-in takes that place for the run of the worker.
+ */
+async function noteWorker(w: World, args: readonly string[]): Promise<Run> {
+  const program = join(w.claude.dir, 'claude');
+  const fake = readFileSync(program, 'utf8');
+  const reply = { deltas: [{ kind: 'add', citations: [`${claudeId(1)}#1`, `${claudeId(3)}#1`], fields: LESSON }] };
+  writeFileSync(join(w.claude.dir, 'mode.json'), JSON.stringify({ mode: 'valid', reply: JSON.stringify(reply) }));
+  copyFileSync(FAKE_MODEL, program);
+  chmodSync(program, 0o755);
+  const run = await w.start(args, '', {
+    [NAMES.internalEnv]: '1', [NAMES.projectRootEnv]: w.root, [NAMES.claudeProjectDirEnv]: w.root,
+  }, w.home).done;
+  await workersEnded();
+  writeFileSync(program, fake);
+  writeFileSync(join(w.claude.dir, 'mode.json'), '{}');
+  expect([run.status, run.stderr, existsSync(join(w.claude.dir, 'dump.json'))]).toEqual([0, '', true]);
+  return run;
+}
+
+describe.skipIf(!MIXED)('old and new versions on one store', () => {
+  let released: Released;
+  beforeAll(async () => {
+    released = await installReleased();
+  }, INSTALL_LIMIT_MS);
+  afterAll(() => released?.close());
+  // Also after a test that failed, no worker may still write when the next test starts.
+  afterEach(() => workersEnded());
+
+  it.each(OLD_ARCHIVES)('runs each command of %s on a store that this build wrote', async version => {
+    const own = createWorld();
+    const ownInstall = makeInstall(released);
+    ownInstall.old(version);
+    await ownStore(own, ownInstall.bin);
+    const expected = await everyCommand(own, ownInstall.bin, claudeId(3), 'alpha');
+
+    const w = createWorld();
+    const install = makeInstall(released);
+    install.update('codex');
+    await newStore(w, install.bin);
+    const before = storedEvents(w);
+    const stored = sessionIds(w);
+    const codex = codexSession(w, 1);
+    const held = readFileSync(join(w.archive, NAMES.heldFile), 'utf8');
+    install.old(version);
+
+    const runs = await everyCommand(w, install.bin, codex, 'gamma');
+
+    expect(outcomes(runs)).toEqual(outcomes(expected));
+    expect(health(runs)).toEqual(health(expected));
+    for (const id of stored) expect(runs['list']!.stdout).toContain(id);
+    expect(runs['search']!.stdout).toContain(codex.slice(0, 8));
+    expect(runs['show']!.stdout).toContain('gamma request');
+    expect(storedEvents(w)).toEqual(without(before, claudeId(1)));
+    expect(readFileSync(join(w.archive, NAMES.heldFile), 'utf8')).toBe(held);
+    expect(damage(w)).toEqual([]);
+
+    install.update('codex');
+    const listed = await w.ok(install.bin, 'forget', '--match', '.');
+    for (const id of sessionIds(w)) expect(listed).toContain(id);
+    expect(await w.ok(install.bin, 'recall', 'search', 'gamma')).toContain(codex.slice(0, 8));
+    await w.ok(install.bin, 'doctor');
+  }, 120_000);
+
+  it('runs status and the note worker of curation 0.2.0 on a store that this build wrote', async () => {
+    const w = createWorld();
+    const install = makeInstall(released);
+    install.update('codex');
+    await newStore(w, install.bin);
+    const before = storedEvents(w);
+    const status = () => w.start([...released.curation, 'status']).done;
+    const first = await status();
+
+    await noteWorker(w, [...released.curation, 'worker']);
+
+    const after = await status();
+    expect([first.status, first.stderr, after.status, after.stderr]).toEqual([0, '', 0, '']);
+    expect([first.stdout, after.stdout]).toEqual([expect.stringContaining('items: 0'), expect.stringContaining('items: 1')]);
+    expect(await w.ok(install.bin, 'notes', 'lantern')).toContain(LESSON.title);
+    expect(await w.ok(install.bin, 'curation', 'status')).toContain('items: 1');
+    expect(storedEvents(w)).toEqual(before);
+    expect(damage(w)).toEqual([]);
+  }, 120_000);
+});
