@@ -74,7 +74,7 @@ pitfall: Run integration tests against the real store, not a mock.
 You wrote no rule and edited no `CLAUDE.md`. A curator reads your sessions in the background. It sends redacted excerpts to Claude through the Claude Code you already have, and sorts what it learns: **what you decided, what went wrong and how you like to work**. It makes at most ten calls a day for a project, and `archive doctor` shows the tokens of each day.
 
 - **It knows a rule from a one-off.** Say it in one session, and at most it waits as a candidate. Say it in two, and the model decides if it becomes a lesson. A message to another agent [counts for less](https://github.com/dean0x/archive/blob/main/docs/curation.md#sessions-of-other-agents) than one to Claude Code.
-- **It reaches your agents.** Claude Code, Qwen Code and Gemini CLI get the lessons when a session starts. Codex, Pi and Kimi Code get them with their first search.
+- **It reaches your agents.** Claude Code, Qwen Code and Gemini CLI get the lessons when a session starts. Codex, Pi and Kimi Code get them with their first search. Gemini CLI gets none while an editor controls it.
 - **It cleans up after itself.** Once a week it reviews its own notes.
 - **You have the last word.** Pin a lesson, retire it, or turn it into a skill with one command.
 

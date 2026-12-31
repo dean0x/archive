@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.3.0] - 2026-12-31
 
-Archive now works with more coding agents than Claude Code: Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. It reads the sessions of your project that these agents keep on your computer, so one search finds the work of all of them. Each of these agents can search the history of the project, and it gets the lessons of the project: Qwen Code and Gemini CLI at the start of a session, Codex, Pi and Kimi Code with their first search. Only Claude Code writes the lessons. To write them, it now also gets excerpts of the sessions of the other agents. If you use only Codex, you get history and search, but no new lessons yet.
+Archive now works with more coding agents than Claude Code: Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. It reads the sessions of your project that these agents keep on your computer, so one search finds the work of all of them. Each of these agents can search the history of the project, and it gets the lessons of the project: Qwen Code and Gemini CLI at the start of a session, Codex, Pi and Kimi Code with their first search. Gemini CLI gets none while an editor controls it. Only Claude Code writes the lessons. To write them, it now also gets excerpts of the sessions of the other agents. If you use only Codex, you get history and search, but no new lessons yet.
 
 **What an update does in a project that already uses Archive**
 
