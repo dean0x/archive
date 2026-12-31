@@ -7,33 +7,43 @@ import { rmSync } from 'node:fs';
 import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result, SessionHeader, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { consumedEntries, fixtureBatch } from '../../../tests/helpers/capture-batch.js';
 import { scanArchive } from '../../curation/src/shell/worker-scan.js';
 import type { ScanInput } from '../../curation/src/shell/worker-scan.js';
+import { addSession } from '../src/agents/add.js';
 import { sessionOrigins } from '../src/agents/origin.js';
 import { listRecentSessions, listSessions, readEvents } from '../src/api.js';
 import { forgetSessions } from '../src/forget.js';
+import { storePath } from '../src/guards.js';
+import { createIndexer } from '../src/index/writer.js';
 import { reindex } from '../src/maintenance.js';
 import { checkActiveProject } from '../src/project.js';
+import { search, show } from '../src/recall/engine.js';
 import { redactText } from '../src/redact/engine.js';
 import { rerunRedaction } from '../src/redact/rerun.js';
 import type { ThreadRunner } from '../src/redact/runner.js';
 import { findHeader, scanAllHeaders, writeHeader } from '../src/store/headers.js';
+import { readTail } from '../src/store/jsonl.js';
+import { pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
-import { clearUnpublished, readState, writeState } from '../src/store/state.js';
+import { clearUnpublished, publishCapture, readState, writeState } from '../src/store/state.js';
 import { appendTombstone } from '../src/store/tombstones.js';
 import { WRITE_STEPS, writeBatch, writeGroup } from '../src/store/writer.js';
 import type { WriteStep } from '../src/store/writer.js';
 
 /** The count of renames that still work. Each write of the state or of a header ends with one. */
-const disk = vi.hoisted(() => ({ renames: Number.POSITIVE_INFINITY }));
+const disk = vi.hoisted(() => ({
+  renames: Number.POSITIVE_INFINITY, renamed: undefined as (() => void) | undefined,
+}));
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
   const renameSync: typeof actual.renameSync = (from, to) => {
     if (disk.renames === 0) throw new Error('invented stop');
     disk.renames -= 1;
     actual.renameSync(from, to);
+    disk.renamed?.();
   };
   return { ...actual, default: { ...actual, renameSync }, renameSync };
 });
@@ -44,6 +54,7 @@ const [S1, S2, S3, S4, S5, S6, S7] = IDS as [SessionId, SessionId, SessionId, Se
 let p: ProjectRef;
 beforeEach(() => {
   disk.renames = Number.POSITIVE_INFINITY;
+  disk.renamed = undefined;
   p = unwrap(checkActiveProject(initializedRoot()));
   unwrap(repairAtStart(p));
 });
@@ -79,6 +90,7 @@ function reader() {
     read(): void {
       const page = unwrap(listSessions(p, { afterCursor: cursor }));
       for (const session of page.sessions) got.add(session.session_id);
+      expect(page.cursor).toBeGreaterThanOrEqual(cursor);
       cursor = page.cursor;
       const { published, gen_record } = state();
       expect([published >= last.published, gen_record >= last.gen_record]).toEqual([true, true]);
@@ -187,6 +199,178 @@ describe('the number of a header', () => {
     expect([S1, S2].map(id => header(id).capture_seq).toSorted((a, b) => a - b)).toEqual([21, 22]);
     expect(state()).toMatchObject({ published: 22, gen_record: 22 });
   });
+});
+
+const sharedCount = (): number => {
+  const numbers = unwrap(scanAllHeaders(p)).map(one => one.capture_seq).filter(number => number > 0);
+  return numbers.length - new Set(numbers).size;
+};
+
+/**
+ * A capture of version 0.3.0, made by hand from its released code: one raise of 1, then `published + 1` as the number.
+ * With `stop`, its process ends before it publishes.
+ */
+function oldWrite(id: SessionId, stop = false): void {
+  const { gen_record, published } = state();
+  const from = consumedEntries(p, id);
+  writeBatch(p, fixtureBatch(id, from, from + 2), { onStep: stopBefore('header') });
+  unwrap(writeState(p, { ...state(), gen_record: gen_record + 1 }));
+  const found = header(id);
+  const tail = unwrap(readTail(p, unwrap(pathsForHeader(found)).events, 0));
+  unwrap(writeHeader(p, { ...found, event_count: tail.lastSeq, capture_seq: published + 1 }));
+  if (!stop) unwrap(publishCapture(p, published + 1));
+}
+
+/** The start repair of 0.3.0: one raise for the whole run, and no start where two sessions share a number. */
+function oldRepair(): void {
+  if (sharedCount() > 0) return;
+  const headers = unwrap(scanAllHeaders(p));
+  let raised = false;
+  const raise = (): void => {
+    if (!raised) unwrap(writeState(p, { ...state(), gen_record: state().gen_record + 1 }));
+    raised = true;
+  };
+  const highest = Math.max(0, ...headers.map(one => one.capture_seq));
+  if (highest > state().published) {
+    raise();
+    unwrap(publishCapture(p, highest));
+  }
+  for (const one of headers) {
+    const tail = unwrap(readTail(p, unwrap(pathsForHeader(one)).events, one.event_count));
+    if (tail.lastSeq <= one.event_count) continue;
+    raise();
+    const capture_seq = state().published + 1;
+    unwrap(writeHeader(p, { ...one, event_count: tail.lastSeq, capture_seq }));
+    unwrap(publishCapture(p, capture_seq));
+  }
+}
+
+describe('a publish that fails after the header is written', () => {
+  it.each([
+    ['nothing', (): void => undefined, [S1, S2, S3, S4]],
+    ['a forget', () => { unwrap(forgetSessions(p, [S1])); }, [S2, S3, S4]],
+    ['a reindex', () => { unwrap(reindex(p)); }, [S1, S2, S3, S4]],
+  ] as const)('gives no number twice with %s before another process writes', (_name, between, left) => {
+    write(S1);
+    write(S4);
+    const cursor = reader();
+    cursor.read();
+
+    const failed = writeBatch(p, batch(S2), { onStep: step => { if (step === 'publish') disk.renames = 0; } });
+    disk.renames = Number.POSITIVE_INFINITY;
+    expect(failed.ok).toBe(false);
+    // The process of that write stores nothing more.
+    expect(writeBatch(p, batch(S3))).toEqual(err('IO_ERROR'));
+    clearUnpublished(p);
+    between();
+    cursor.read();
+    // A session that was stored before gets more rows.
+    unwrap(writeBatch(p, fixtureBatch(S4, 2, 4)));
+    expectOwnNumbers();
+    cursor.read();
+    unwrap(writeBatch(p, fixtureBatch(S2, consumedEntries(p, S2), 4)));
+    write(S3);
+    cursor.read();
+
+    expectOwnNumbers();
+    unwrap(repairAtStart(p));
+    cursor.read();
+    expect(listedIds()).toEqual(left);
+    expect(left.filter(id => !cursor.got.has(id))).toEqual([]);
+    expect([S2, S4].map(id => header(id).event_count)).toEqual([4, 4]);
+  });
+});
+
+describe('random orders of events', () => {
+  const STEPS: readonly WriteStep[] = ['generation', 'initial-header', 'append', 'source', 'header', 'publish', 'index'];
+  const idOf = (n: number): SessionId => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}` as SessionId;
+
+  /** A reader that takes a few sessions at a time and keeps the events count that it got for each one. */
+  function pageReader(limit: number) {
+    const seen = new Map<SessionId, number>();
+    let cursor = 0;
+    return {
+      seen,
+      read(): void {
+        const page = unwrap(listSessions(p, { afterCursor: cursor, limit }));
+        for (const one of page.sessions) seen.set(one.session_id, one.event_count);
+        cursor = page.cursor;
+      },
+    };
+  }
+
+  const next = (id: SessionId) => {
+    const from = consumedEntries(p, id);
+    return fixtureBatch(id, from, from + 2);
+  };
+  /** A write of one process of this version. A stop stands for a killed process, and the next one is another process. */
+  function newWrite(id: SessionId, stop?: WriteStep): void {
+    const done = writeBatch(p, next(id), stop === undefined ? {} : { onStep: stopBefore(stop) });
+    if (stop === undefined) unwrap(done);
+    clearUnpublished(p);
+  }
+  function newGroup(ids: readonly SessionId[], stop?: readonly [WriteStep, number]): void {
+    const members = ids.map(id => ({ batch: next(id) }));
+    const done = writeGroup(p, members, stop === undefined ? {} : { onStep: stopBefore(...stop) });
+    if (stop === undefined) unwrap(done);
+    clearUnpublished(p);
+  }
+
+  it.each([['of this version alone', false], ['with writers and starts of 0.3.0', true]] as const)(
+    'give each session %s all of its events at the reader', (_name, mixed) => {
+      let pairs = 0;
+      for (let seed = 1; seed <= 10; seed += 1) {
+        rmSync(p.root, { recursive: true, force: true });
+        p = unwrap(checkActiveProject(initializedRoot()));
+        unwrap(repairAtStart(p));
+        let x = seed * 7919;
+        const random = (n: number): number => {
+          x = (x * 1103515245 + 12345) % 2147483648;
+          return Math.floor(x / 65536) % n;
+        };
+        const gone = new Set<SessionId>();
+        const cursor = pageReader(1 + random(4));
+        const pick = (): SessionId => {
+          for (let tries = 0; tries < 50; tries += 1) {
+            const id = idOf(1 + random(9));
+            if (!gone.has(id)) return id;
+          }
+          return idOf(99);
+        };
+        const step = (): WriteStep => STEPS[random(STEPS.length)] as WriteStep;
+        const three = (): SessionId[] => [...new Set([pick(), pick(), pick()])];
+        let last = 0;
+        for (let turn = 0; turn < 25; turn += 1) {
+          switch (random(mixed ? 12 : 9)) {
+            case 0: case 1: newWrite(pick()); break;
+            case 2: newWrite(pick(), step()); break;
+            case 3: newGroup(three()); break;
+            case 4: case 5: newGroup(three(), [step(), 1 + random(3)]); break;
+            case 6: unwrap(repairAtStart(p)); break;
+            case 7: if (random(4) === 0) { const id = pick(); unwrap(forgetSessions(p, [id])); gone.add(id); } break;
+            case 8: if (random(4) === 0) unwrap(reindex(p)); break;
+            case 9: oldWrite(pick()); break;
+            case 10: oldWrite(pick(), true); break;
+            default: oldRepair();
+          }
+          if (random(2) === 0) cursor.read();
+          expect(state().published).toBeGreaterThanOrEqual(last);
+          last = state().published;
+          if (mixed) pairs += sharedCount();
+          else expect([seed, turn, sharedCount()]).toEqual([seed, turn, 0]);
+        }
+        unwrap(repairAtStart(p));
+        for (let page = 0; page < 40; page += 1) cursor.read();
+        expect(sharedCount()).toBe(0);
+        for (const one of unwrap(scanAllHeaders(p))) {
+          if (one.event_count === 0) continue;
+          expect([seed, one.session_id, cursor.seen.get(one.session_id)]).toEqual([seed, one.session_id, one.event_count]);
+        }
+      }
+      // The mixed run must meet the fault, else it proves nothing.
+      if (mixed) expect(pairs).toBeGreaterThan(0);
+    }, 60_000,
+  );
 });
 
 describe('a store where sessions share a number', () => {
@@ -321,6 +505,70 @@ describe('a store where sessions share a number', () => {
 
     expect(idsOf(unwrap(listSessions(p, { afterCursor: 1 })))).toEqual([S2, S4, S3]);
     expectWhole([S1, S2, S3, S4]);
+  });
+
+  it('lets a reader that reads after each rename of the repair miss no session', () => {
+    share({ 2: 1, 4: 9, 5: 9 });
+    const cursor = reader();
+    cursor.read();
+    let reads = 0;
+    disk.renamed = () => {
+      reads += 1;
+      cursor.read();
+    };
+
+    expect(unwrap(repairAtStart(p))).toMatchObject({ complete: true });
+
+    disk.renamed = undefined;
+    cursor.read();
+    expect(reads).toBeGreaterThan(4);
+    expect([...cursor.got].toSorted()).toEqual(FIVE);
+  });
+
+  it('is repaired where one session lost its events file and one has lines above its header', () => {
+    for (const id of [S1, S2, S3]) write(id);
+    stopped(writeBatch(p, fixtureBatch(S3, 2, 4), { onStep: stopBefore('source') }));
+    place(S2, { capture_seq: 1 });
+    place(S3, { capture_seq: 1 });
+    rmSync(storePath(p, unwrap(pathsForHeader(header(S2))).events));
+
+    expect(unwrap(repairAtStart(p))).toMatchObject({ complete: true, repaired: 1, damaged: 1 });
+
+    expectOwnNumbers();
+    expect(header(S3).event_count).toBe(4);
+    expect(listedIds()).toEqual([S1, S2, S3]);
+    expect(state().published).toBe(Math.max(...[S1, S2, S3].map(id => header(id).capture_seq)));
+  });
+
+  it('gives the same search hits and the same citation after the repair', () => {
+    // A citation names a session by the first 8 characters of its id.
+    const ids = [1, 2, 3].map(n => `0000000${n}-0000-4000-8000-000000000000` as SessionId);
+    for (const id of ids) unwrap(writeBatch(p, batch(id), { indexer: createIndexer() }));
+    place(ids[1]!, { capture_seq: 1 });
+    const found = () => [search(p, { query: 'turn' }), show(p, { citation: '00000002#1' })];
+    const before = found();
+    expect(before.map(one => one.ok)).toEqual([true, true]);
+
+    unwrap(repairAtStart(p, { indexer: createIndexer() }));
+
+    expect(header(ids[1]!).capture_seq).not.toBe(1);
+    expect(found()).toEqual(before);
+  });
+
+  it('lets `archive add` store a session, and is repaired by it', async () => {
+    share({ 2: 1 });
+    const bytes = Buffer.from([
+      { archive: 1, agent: 'my-agent', session: 'run-1', folder: p.root },
+      { kind: 'prompt', text: 'Use tabs in this project.', typed: true },
+    ].map(row => `${JSON.stringify(row)}\n`).join(''));
+
+    const report = await addSession(p, bytes, {
+      env: {}, clock: () => Date.parse('2026-12-29T12:00:00Z'), makeRunner: () => ({ ...linearRunner, spent: () => false }),
+    });
+
+    expect(report).toMatchObject({ outcome: 'stored' });
+    expect(unwrap(scanAllHeaders(p))).toHaveLength(6);
+    expectOwnNumbers();
   });
 
   it('is said by the list of recent sessions, also where it does not give both of the pair', () => {
