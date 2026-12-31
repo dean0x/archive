@@ -708,12 +708,12 @@ async function takeRow(context: Context, run: Run, row: FormRow): Promise<Result
   if (row.type === 'undone') run.rows.undo(row.from);
   else if (row.type === 'unknown') {
     const name = storedRowType(context.key, row.name, context.clean.get(row.name) === true);
-    countUnknown(run, name, row.position, row.bytes);
+    if (row.away !== true) countUnknown(run, name, row.position, row.bytes);
   } else {
     const made = draftOf(context, run, row);
     const draft = isOwn(context, run, row, made) ? { ...made, imported: false } : made;
     // A skipped row gets no key, so it does not count for the equal rows of the session itself.
-    if (!draft.imported || context.imports === 'all') {
+    if (row.away !== true && (!draft.imported || context.imports === 'all')) {
       const keys = keyOf(context, run, row, draft);
       if (keys === undefined) countUnknown(run, 'unwritable-input', run.rows.length, 0);
       else {
@@ -1060,7 +1060,7 @@ async function testedDigests(context: Context, run: Run, read: FormRead): Promis
     const chunk = read.next();
     if (!chunk.ok) return chunk;
     for (const row of chunk.value.rows) {
-      if (row.type !== 'prompt' || !isMessage(markOf(context, row), row.imported)) continue;
+      if (row.type !== 'prompt' || row.away === true || !isMessage(markOf(context, row), row.imported)) continue;
       const draft = draftOf(context, run, row);
       const made = await prepare(run.pending.redact, draft, run.redacted);
       if (!made.ok) return made;

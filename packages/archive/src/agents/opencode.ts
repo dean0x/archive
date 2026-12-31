@@ -1,13 +1,15 @@
+import { isAbsolute } from 'node:path';
 import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
+import type { SessionFolderOwner } from '../capture/source-root.js';
 import {
   MAX_ID_CHARS, belowUnlistedSql, compareKeys, fetchByKey, guardedSql, listSessions, listedFolder, readDatabasePage,
   readableJson,
 } from './database.js';
 import type { DatabasePage, PageQuery, SessionList, SqlRow, SqlValue, TableSet } from './database.js';
-import type { FormRead, FormSession, FormSource } from './form.js';
-import { joinedRead, jsonFields, marksOf, millisOf, text } from './opencode-read.js';
-import type { Query, Said } from './opencode-read.js';
+import type { FolderOwner, FormRead, FormSession, FormSource } from './form.js';
+import { joinedRead, jsonFields, marksOf, millisOf, projectPlace, text } from './opencode-read.js';
+import type { Line, Place, Query, Said } from './opencode-read.js';
 import { planRowsV1 } from './opencode-v1.js';
 import type { Revert, SessionFacts } from './opencode-v1.js';
 import { idsV2, listRowsV2, planRowsV2 } from './opencode-v2.js';
@@ -201,6 +203,8 @@ export interface OpencodeEntry {
   readonly changedMs: number;
   /** The folder of the session now. */
   readonly folder?: string;
+  /** True for a session with a 2.x row, which names its moves. */
+  readonly moves?: true;
 }
 
 function entryOf(row: SqlRow): OpencodeEntry | null | undefined {
@@ -219,6 +223,7 @@ function entryOf(row: SqlRow): OpencodeEntry | null | undefined {
     bytes: Number((changes ?? 0n) + 1n) * CHANGE_BYTES,
     changedMs: Math.max(millisOf(updated) ?? 0, millisOf(updatedTwo) ?? 0),
     ...listedFolder(two === 1n ? row['cwd_two'] : row['cwd']),
+    ...(two === 1n ? { moves: true as const } : {}),
   };
 }
 
@@ -371,8 +376,31 @@ function revertInOne(one: SqlRow, two: SqlRow | undefined, listed: ListedV2 | un
   };
 }
 
+/**
+ * What a read does with the rows of each folder of the session. With no owner, or with one folder, each row stays: the
+ * rule of the scan for the whole session holds.
+ */
+function placeOf(folders: readonly (string | undefined)[], owner: FolderOwner | undefined): Result<Place> {
+  const wanted = new Set(folders);
+  if (owner === undefined || wanted.size < 2) return ok(made => made);
+  const owners = new Map<string | undefined, SessionFolderOwner>();
+  for (const folder of wanted) {
+    // A folder that can not be read counts as one that is gone.
+    const found = folder !== undefined && isAbsolute(folder) ? owner(folder) : ok('gone' as const);
+    if (!found.ok) return found;
+    owners.set(folder, found.value);
+  }
+  return ok(projectPlace(owners));
+}
+
+/** A line whose rows all ran in one folder. */
+const placedLine = (line: Line, folder: string, place: Place): Line => ({
+  ...line,
+  read: (group, into) => line.read(group, { take: made => into.take(place(made, folder)), undone: () => into.undone() }),
+});
+
 /** The read of the rows of a session from the tables that hold it now. */
-function openRows(path: string, session: OpencodeSession): Result<FormRead> {
+function openRows(path: string, session: OpencodeSession, owner: FolderOwner | undefined): Result<FormRead> {
   const found = sessionRows(path, session.id);
   if (!found.ok) return found;
   const { shape, one, two } = found.value;
@@ -397,11 +425,16 @@ function openRows(path: string, session: OpencodeSession): Result<FormRead> {
     revert: revertOf(two?.['revert'])?.messageID, source: source?.value, copyEnd: copyEnd?.value,
   });
   if (later?.ok === false) return later;
+  // The folder now, the folder of the 1.x rows and the folder of each 2.x row.
+  const place = placeOf(
+    [session.cwd, ...(first === undefined ? [] : [session.firstCwd]), ...(later?.value.folders ?? [])], owner);
+  if (!place.ok) return place;
   // One count of the prompts over both reads.
   const said: Said = { said: false };
   return ok(joinedRead([
-    ...(first === undefined ? [] : [first.value.line(later?.value.some === true, said)]),
-    ...(later === undefined ? [] : [later.value.line(said)]),
+    ...(first === undefined ? []
+      : [placedLine(first.value.line(later?.value.some === true, said), session.firstCwd, place.value)]),
+    ...(later === undefined ? [] : [later.value.line(said, place.value)]),
   ]));
 }
 
@@ -409,10 +442,12 @@ export interface OpencodeOptions {
   readonly file: string;
   /** The id of the listed session. */
   readonly id: string;
+  /** With it, a session that moved gives the rows of the project that reads. */
+  readonly owner?: FolderOwner | undefined;
 }
 
 /** The source of one OpenCode session. It reads the session rows here, and the messages at each `open`. */
-export function opencodeSource({ file, id }: OpencodeOptions): Result<FormSource> {
+export function opencodeSource({ file, id, owner }: OpencodeOptions): Result<FormSource> {
   const found = readOpencodeSession(file, id);
   if (!found.ok) return found;
   const agent: Result<AgentKey> = parseAgentKey('opencode');
@@ -423,5 +458,5 @@ export function opencodeSource({ file, id }: OpencodeOptions): Result<FormSource
     productVersion: version, gitBranch: null,
     copyOf: copyOf === null ? null : { agent: agent.value, nativeId: copyOf }, parent,
   };
-  return ok({ session, reader: OPENCODE_READER, open: () => openRows(file, found.value) });
+  return ok({ session, reader: OPENCODE_READER, open: () => openRows(file, found.value, owner) });
 }

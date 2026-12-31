@@ -4,7 +4,7 @@ import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
 import { listSourceDir, readSourceFirstLine, statPath } from '../fsx.js';
 import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
-import type { FormSource } from './form.js';
+import type { FolderOwner, FormSource } from './form.js';
 import { GEMINI_READER, geminiBesideFiles, geminiSource, readGeminiSession } from './gemini.js';
 import { GOOSE_READER, gooseSource, listGooseSessions, readGooseSession } from './goose.js';
 import { KIMI_READER, kimiBesideFiles, kimiFile, kimiSource, readKimiSession } from './kimi.js';
@@ -55,6 +55,8 @@ export interface ListedSession {
   readonly files: readonly ListedFile[];
   /** For a session of a database: its folder now, from its row. A session file says its first folder only. */
   readonly folder?: string;
+  /** For a session of a database: true if its rows name each of its moves. */
+  readonly moves?: true;
 }
 
 export interface Listing {
@@ -85,7 +87,8 @@ export interface AgentReader {
   readonly version: string;
   list(places: readonly string[], limits: ListLimits): Result<Listing>;
   head(session: ListedSession, key: Buffer): Result<SessionHead>;
-  source(session: ListedSession, key: Buffer): Result<FormSource>;
+  /** With `owner`, a reader of sessions that name their moves gives the rows of the project that reads. */
+  source(session: ListedSession, key: Buffer, owner?: FolderOwner): Result<FormSource>;
   /** The name of the file that made `head` or `source` give `INPUT_TOO_LARGE`, else `undefined`. */
   tooLarge(session: ListedSession, key: Buffer): string | undefined;
   /** For a reader that reads the start of a session from files beside it too: those files, none of which is in `files`. */
@@ -367,7 +370,7 @@ interface DatabaseSessions {
   readonly version: string;
   list(path: string, most: number): ReturnType<typeof listGooseSessions | typeof listOpencodeSessions>;
   head(path: string, id: string): Result<SessionHead>;
-  source(path: string, id: string): Result<FormSource>;
+  source(path: string, id: string, owner?: FolderOwner): Result<FormSource>;
 }
 
 /** A reader of sessions in a database: each one is one file of the database with its own change signal. */
@@ -381,9 +384,8 @@ const databaseReader = (agent: AgentKey, of: DatabaseSessions): AgentReader => (
     for (const path of places) {
       const listed = of.list(path, limits.files - sessions.length);
       if (!listed.ok) return listed;
-      sessions.push(...listed.value.sessions.map(({ id, signal, bytes, changedMs, folder }) => ({
-        id, files: [{ path, name: 'main', place: path, size: bytes, mtimeMs: changedMs, signal }],
-        ...(folder === undefined ? {} : { folder }),
+      sessions.push(...listed.value.sessions.map(({ id, signal, bytes, changedMs, ...more }) => ({
+        id, files: [{ path, name: 'main', place: path, size: bytes, mtimeMs: changedMs, signal }], ...more,
       })));
       limited ||= listed.value.limited;
     }
@@ -392,8 +394,8 @@ const databaseReader = (agent: AgentKey, of: DatabaseSessions): AgentReader => (
   head({ id, files: [file] }) {
     return file === undefined ? err('BAD_INPUT') : of.head(file.path, id);
   },
-  source({ id, files: [file] }) {
-    return file === undefined ? err('BAD_INPUT') : of.source(file.path, id);
+  source({ id, files: [file] }, _key, owner) {
+    return file === undefined ? err('BAD_INPUT') : of.source(file.path, id, owner);
   },
   // A database is not compressed, so no read refuses one for its size.
   tooLarge: () => undefined,
@@ -422,7 +424,7 @@ const opencodeReader = (agent: AgentKey): AgentReader => databaseReader(agent, {
     const parents = [...new Set([parent, copyOf])].flatMap(one => (one === null ? [] : [one]));
     return ok({ nativeId: id, folder: cwd, startedAt, parents, ...(unnamedParent ? { unnamedParent: true as const } : {}) });
   },
-  source: (file, id) => opencodeSource({ file, id }),
+  source: (file, id, owner) => opencodeSource({ file, id, owner }),
 });
 
 const READERS = [

@@ -1,5 +1,6 @@
 import { ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
+import type { SessionFolderOwner } from '../capture/source-root.js';
 import { DATABASE_FILES, guardedSql } from './database.js';
 import type { DatabasePage, PageQuery, SqlValue } from './database.js';
 import type { FormChunk, FormRead, FormRow } from './form.js';
@@ -52,6 +53,28 @@ export interface Taken {
 export const taken = (rows: readonly FormRow[], partial = false, oversize = 0): Taken => ({ rows, partial, oversize });
 export const NOTHING = taken([]);
 export const damaged = (line: RowLine): Taken => taken(unknownRow(line, 'opencode.damaged'), true);
+
+/** What a read does with the rows of one message, by the folder in which they ran. */
+export type Place = (made: Taken, folder: string | undefined) => Taken;
+
+/**
+ * The place of the rows of a session that ran in more than one folder: those of another project are marked as away,
+ * and also each later summary, because it tells of that project. With a folder that is gone or not known, the read is
+ * not whole, so that no stored event is marked as undone.
+ */
+export function projectPlace(owners: ReadonlyMap<string | undefined, SessionFolderOwner>): Place {
+  let left = false;
+  return (made, folder) => {
+    const owner = owners.get(folder) ?? 'gone';
+    const here = owner === 'this-project';
+    left ||= !here && made.rows.length > 0;
+    return {
+      rows: made.rows.map(row => (here && !(left && row.type === 'summary') ? row : { ...row, away: true })),
+      oversize: here ? made.oversize : 0,
+      partial: made.partial || owner === 'gone',
+    };
+  };
+}
 
 /** What one read keeps for the marks of the prompts, over both lines. */
 export interface Said {

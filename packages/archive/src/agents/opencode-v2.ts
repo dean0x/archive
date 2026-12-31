@@ -7,7 +7,7 @@ import type { SqlRow, SqlValue } from './database.js';
 import { asOnlyHere } from './form.js';
 import type { FormRow } from './form.js';
 import { NOTHING, damaged, jsonFields, marksOf, millisOf, taken, text, withoutEmbeddedFiles } from './opencode-read.js';
-import type { Line, Query, Said, Taken } from './opencode-read.js';
+import type { Line, Place, Query, Said, Taken } from './opencode-read.js';
 import { baseRow, callRows, mediaRows, resultRows, summaryRows, textOf, unknownRow, withoutListedFiles } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf } from './tools.js';
@@ -190,11 +190,16 @@ interface ReadState {
   changed: boolean;
 }
 
+/** The folder that the moves give for a place of the session, or undefined for a move that can not be read. */
+function movedFolder(moves: readonly Move[], now: string, seq: bigint): string | undefined {
+  const last = moves.findLast(move => move.seq < seq);
+  return last !== undefined ? last.to : moves.length > 0 ? moves[0]?.from : now;
+}
+
 /** The folder that held at a place of the session, or undefined if it can not be known. */
 function folderAt({ session, moves, changed }: ReadState, seq: bigint): string | undefined {
   if (session.folderUnknown || changed) return undefined;
-  const last = moves.findLast(move => move.seq < seq);
-  const folder = last !== undefined ? last.to : moves.length > 0 ? moves[0]?.from : session.now;
+  const folder = movedFolder(moves, session.now, seq);
   return folder !== undefined && isAbsolute(folder) ? folder : undefined;
 }
 
@@ -433,7 +438,9 @@ function judged(made: Taken, id: string, source: ReadonlySet<string> | undefined
 export interface PlanV2 {
   /** True if the read has a message. */
   readonly some: boolean;
-  line(said: Said): Line;
+  /** The folder of each message of the read, as the moves give it. */
+  readonly folders: readonly (string | undefined)[];
+  line(said: Said, place: Place): Line;
 }
 
 /**
@@ -454,6 +461,7 @@ function lineOf(
     readonly first: number; readonly undoneFrom: bigint | undefined; readonly partial: boolean;
     readonly source: ReadonlySet<string> | undefined;
   },
+  place: Place,
 ): Line {
   const groups = groupsOf(units);
   const session = state.session.id;
@@ -482,7 +490,9 @@ function lineOf(
         const part = (at: number): SqlRow | undefined => found.value.get(String(start + at));
         if (undoneFrom !== undefined && unit.seq >= undoneFrom) into.undone();
         for (const made of messageRows(state, unit, messages.value.get(unit.id), position < units.length - 1,
-          first + position, part)) into.take(judged(made, unit.id, source));
+          first + position, part)) {
+          into.take(place(judged(made, unit.id, source), movedFolder(state.moves, state.session.now, unit.seq)));
+        }
         position += 1;
       }
       return ok(undefined);
@@ -506,6 +516,7 @@ export function planRowsV2(
   };
   return ok({
     some: units.length > 0,
-    line: said => lineOf(query, { session, moves: moves.value, said, changed: false }, units, from),
+    folders: units.map(unit => movedFolder(moves.value, session.now, unit.seq)),
+    line: (said, place) => lineOf(query, { session, moves: moves.value, said, changed: false }, units, from, place),
   });
 }

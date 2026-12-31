@@ -1,4 +1,5 @@
 import type { AddedAgent, AgentKey, AgentWay, PromptMark, Result, SourceFileOffset, SourceOffsets } from '@internal/contract';
+import type { SessionFolderOwner } from '../capture/source-root.js';
 import type { ToolUse } from './tools.js';
 
 /**
@@ -12,6 +13,9 @@ export interface FormTime {
   /** False for a time that the reader estimated. */
   readonly exact: boolean;
 }
+
+/** The owner of a folder for the project that reads, for a session that ran in more than one folder. */
+export type FolderOwner = (folder: string) => Result<SessionFolderOwner>;
 
 export interface FormSession {
   readonly agent: AgentKey | AddedAgent;
@@ -42,6 +46,8 @@ export type FormRow = {
   readonly replaces: string | null;
   /** Set on a row of a copy whose source does not hold it now. It is never stored. */
   readonly onlyHere?: true;
+  /** Set on a row that ran in another project. It is not stored, and the rule for secret files still sees it. */
+  readonly away?: true;
 } & (
   | { readonly type: 'prompt'; readonly text: string; readonly mark: PromptMark; readonly imported: boolean }
   | { readonly type: 'answer' | 'summary' | 'note'; readonly text: string; readonly imported: boolean }
