@@ -282,6 +282,58 @@ describe('the rows of a session file', () => {
   });
 });
 
+describe('the context of the editor in a prompt', () => {
+  const VALUE = '4821-0093';
+  const REQUEST = 'Invented request about the shop.';
+  const TABS = '\n## Open tabs:\n- notes.txt: notes.txt\n';
+  const RANGE = '\n## Active selection range:\n- Line 1, Column 1 to Line 4, Column 1\n';
+  const SELECTION = '\n## Active selection of the file:\n';
+  /** Selected text that holds each heading of the context itself. */
+  const HEADINGS = [
+    `CARD_PIN=${VALUE}`, '## Open tabs:', `- A=${VALUE}`, '## My request for Codex:', `B=${VALUE}`,
+    '## Active file: notes.txt', '', '## Active selection of the file:', `C=${VALUE}`, '',
+  ].join('\n');
+  const start = (file: string | undefined): string =>
+    `# Context from my IDE setup:\n${file === undefined ? '' : `\n## Active file: ${file}\n`}`;
+  /** A message in the form that Codex gives it: the parts of the editor, then what the person typed. */
+  const withEditor = (file: string | undefined, selected: string, typed = REQUEST): string =>
+    `${start(file)}${RANGE}${SELECTION}${selected}${TABS}\n## My request for Codex:\n${typed}`;
+  const dropped = (file: string | undefined): string =>
+    `${start(file)}${RANGE}${SELECTION}${LISTED_FILE_DROP}\n## My request for Codex:\n${REQUEST}`;
+
+  describe.each(['legacy', 'paginated'] as const)('of a %s file', mode => {
+    const said = async (message: string): Promise<readonly string[]> => {
+      await ingest([write(MAIN, [meta({ history_mode: mode }), prompt(mode, [message])])]);
+      return texts();
+    };
+
+    it.each(['.env', '/invented/shop/.env'])('drops the selected text of the listed file %s, not the request', async file => {
+      expect(await said(withEditor(file, HEADINGS))).toEqual([dropped(file)]);
+      expect(stored(VALUE)).toBe(false);
+    });
+
+    it('drops a selection that names no file', async () => {
+      expect(await said(withEditor(undefined, HEADINGS))).toEqual([dropped(undefined)]);
+      expect(stored(VALUE)).toBe(false);
+    });
+
+    it('keeps the selected text of another file, also one that quotes a listed file', async () => {
+      const selected = `Invented line.\n## Active file: .env\n${SELECTION}Invented quoted line.\n`;
+
+      expect(await said(withEditor('notes.txt', selected))).toEqual([withEditor('notes.txt', selected)]);
+    });
+
+    it.each([
+      ['a message that quotes the headings in its middle',
+        `Why does the log show this?\n${withEditor('.env', 'Invented quoted line.\n')}`],
+      ['a request that quotes the heading of a selection',
+        `${start('.env')}${TABS}\n## My request for Codex:\nExplain this.${SELECTION}Invented quoted line.\n`],
+    ])('does not change %s', async (_name, message) => {
+      expect(await said(message)).toEqual([message]);
+    });
+  });
+});
+
 describe('the session of a thread', () => {
   it('has the id of the thread, never the session id, which a subagent has from its parent', () => {
     const path = write(MAIN, [meta({ session_id: PARENT, parent_thread_id: PARENT })]);
@@ -625,6 +677,26 @@ describe('a copy of another thread', () => {
     expect(imported(read(from).rows)).toEqual([true, true, true, false]);
   });
 
+  it('adds a new prompt of a fork that was stored before its original, also in a read from the start', async () => {
+    const yes = (turnId: string): Raw[] => [turn(turnId), prompt('legacy', ['yes'])];
+    const fork = (version: string, ...more: Raw[]): Raw[] => [
+      meta({ forked_from_id: PARENT, history_mode: 'legacy', cli_version: version }), ...yes(OLD_TURN), ...yes(NEW_TURN), ...more,
+    ];
+    const path = write(MAIN, fork('0.180.0'));
+    await ingest([path]);
+    const original = [meta({ id: PARENT, session_id: PARENT, history_mode: 'legacy' }), ...yes(OLD_TURN)];
+    await ingest([write(`rollout-2026-12-29T08-00-00-${PARENT}.jsonl`, original)]);
+
+    // The first row is another one now, so the file is read from its start.
+    write(MAIN, fork('0.181.0', prompt('legacy', ['yes'])));
+    expect(await ingest([path])).toMatchObject({ added: 1, fromStart: true });
+    write(MAIN, fork('0.182.0', prompt('legacy', ['yes'])));
+    expect(await ingest([path])).toMatchObject({ added: 0, fromStart: true });
+
+    expect(texts()).toEqual(['yes', 'yes', 'yes']);
+    expect(side().imported).toEqual([[1, 1]]);
+  });
+
   it('marks the rows of an imported turn, and no row of an ordinary thread', () => {
     const rows = [meta({ history_mode: 'legacy' }), turn('external-import-turn-1'), prompt('legacy', ['Invented imported.'])];
 
@@ -665,6 +737,26 @@ describe('the store of a session', () => {
     expect(texts()[3]).toBe(LISTED_FILE_DROP);
     expect(stored('opaque late text')).toBe(false);
   });
+
+  it.each(['text(load("a"))', 'text((await tools.write_stdin({session_id: 7})).output)'])(
+    'drops each output of a script that brings back earlier output: %s', async code => {
+      const script = (callId: string, source: string): Raw =>
+        response({ type: 'custom_tool_call', id: `ctc_${callId}`, call_id: callId, name: 'exec', input: source });
+      const printed = (callId: string, value: string): Raw =>
+        response({ type: 'custom_tool_call_output', call_id: callId, output: value });
+      // A `notify` call of the script gives one more output with the id of the same call.
+      const rows = [meta(), script('c1', code), printed('c1', 'opaque first text'), printed('c1', 'opaque second text')];
+      const path = write(MAIN, rows);
+      await ingest([path]);
+      appendFileSync(path, text([
+        printed('c1', 'opaque third text'), script('c2', 'text("done")'), printed('c2', 'Invented kept text.'),
+      ]));
+      await ingest([path]);
+
+      expect(['first', 'second', 'third'].map(at => stored(`opaque ${at} text`))).toEqual([false, false, false]);
+      expect(events().filter(value => value.kind === 'tool_result').map(value => value.text).at(-1))
+        .toBe('Invented kept text.');
+    });
 
   it('stores a shell call with very deep arguments as dropped, and the rows after it', async () => {
     const deep = `{"cmd":"ls","x":${'['.repeat(100_000)}${']'.repeat(100_000)}}`;

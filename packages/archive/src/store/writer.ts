@@ -221,6 +221,8 @@ function planSide(p: ProjectRef, paths: SessionPaths, batch: CaptureBatch, state
   const stored = record.value.state === 'known' ? record.value : undefined;
   const bytes = nextSideFile(stored, batch.side, batch.events.length, Buffer.from(state.hmac_key, 'hex'));
   if (!bytes.ok) return bytes;
+  // Only a batch with no event asks if the file says all of it. A large file is not parsed a second time for the others.
+  if (batch.events.length > 0) return ok({ bytes: bytes.value, same: false });
   const next = parseJson(bytes.value);
   return next.ok ? ok({ bytes: bytes.value, same: isDeepStrictEqual(next.value, stored?.raw) }) : next;
 }

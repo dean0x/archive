@@ -69,6 +69,11 @@ export interface FormChunk {
   /** The rows of the source that were too large to read. */
   readonly oversize: number;
   readonly done: boolean;
+  /**
+   * True if these rows are a first part of a batch of the source, and the next chunk goes on in it. A source gives such
+   * chunks only in a read from the start.
+   */
+  readonly batchGoesOn?: boolean;
 }
 
 export interface FormRead {

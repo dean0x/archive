@@ -23,6 +23,7 @@ const SESSION_LABEL = 'archive-session-v1';
 const EVENT_LABEL = 'archive-event-v1';
 const PROMPT_LABEL = 'archive-prompt-v1';
 const CACHE_LABEL = 'archive-agents-cache-v1';
+const READ_LABEL = 'archive-read-v1\n';
 /** A shorter prompt gives no digest: two sessions can hold it by chance. */
 const PROMPT_DIGEST_MIN_CHARS = 20;
 const HMAC_KEY_BYTES = 32;
@@ -84,10 +85,12 @@ export function eventHash(key: Buffer, row: EventRow): Result<string> {
   const input = typeof row.input === 'string' ? row.input : sortedJson(row.input, 0);
   if (input === undefined) return err('BAD_INPUT');
   const index = piece === 0 ? String(row.part) : `${row.part}.${piece}`;
-  const digest = createHmac('sha256', key)
-    .update(framed([EVENT_LABEL, row.sessionId, row.nativeId, index, row.rowType, input]))
-    .digest('hex');
-  return ok(`h:${digest.slice(0, DIGEST_CHARS)}`);
+  // The frames go in one at a time, so that no copy of a large input is made.
+  const hmac = createHmac('sha256', key);
+  for (const part of [EVENT_LABEL, row.sessionId, row.nativeId, index, row.rowType, input]) {
+    hmac.update(`${Buffer.byteLength(part)}:`).update(part);
+  }
+  return ok(`h:${hmac.digest('hex').slice(0, DIGEST_CHARS)}`);
 }
 
 export const ENCODED_DROP = '[DROPPED:encoded]';
@@ -124,6 +127,15 @@ export function promptDigest(key: Buffer, text: string): string | undefined {
 /** A keyed digest for the cache of the scan, so that the cache names no session, folder or file of its parts. */
 export function cacheDigest(key: Buffer, parts: readonly string[]): string {
   return createHmac('sha256', key).update(framed([CACHE_LABEL, ...parts])).digest('hex').slice(0, DIGEST_CHARS);
+}
+
+/**
+ * The keyed digest that a read keeps in place of a text, in the form of an event hash. It is over the code units, so two
+ * texts that differ only in an unpaired surrogate stay two. It is never stored.
+ */
+export function textDigest(key: Buffer, text: string): string {
+  const digest = createHmac('sha256', key).update(READ_LABEL).update(text, 'utf16le').digest('hex');
+  return `h:${digest.slice(0, DIGEST_CHARS)}`;
 }
 
 /** The `source_uid` of an event: the hash of its row and the occurrence of that hash. */

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { NAMES } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CLAUDE_ONLY } from '../../../tests/helpers/agent-table.js';
 import { activeTable } from '../../../tests/helpers/agent-server.js';
 import { AGENT_TIME, agentSession, called, replied, said } from '../../../tests/helpers/agent-session.js';
 import type { AgentSpec } from '../../../tests/helpers/agent-session.js';
@@ -574,10 +575,18 @@ describe('the wait of a search', () => {
     expect([text, slept]).toEqual([today(), 0]);
   });
 
-  it('gives the answer of today with no wait for the agents of the released table', async () => {
+  it('waits for the agents of the released table', async () => {
     readerDue();
 
     const text = unwrap(await searchAfterWait(p, { query: 'harbor' }, { now: () => clock, sleep: choice().sleep }));
+
+    expect([text, slept]).toEqual([`${today()}\n2 sessions wait to be read.`, 500]);
+  });
+
+  it('gives the answer of today with no wait when no other agent is active', async () => {
+    readerDue();
+
+    const text = unwrap(await searchAfterWait(p, { query: 'harbor' }, choice(undefined, CLAUDE_ONLY)));
 
     expect([text, slept]).toEqual([today(), 0]);
   });

@@ -4,11 +4,11 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMES } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { emptyRoot } from '../../../tests/helpers/archive-project.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
-import { AGENT_TABLE } from '../../archive/src/agents/table.js';
 import { runInit } from '../src/commands/init.js';
 import { runLifecycleCommand } from '../src/commands/run.js';
 import { registry } from '../src/registry.js';
@@ -16,7 +16,7 @@ import { registry } from '../src/registry.js';
 // `uninstall` in two projects that other agents joined. Every agent program is a stand-in in a scratch home.
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
-const TABLE = AGENT_TABLE.map(row => (row.key === 'codex' || row.key === 'pi' ? { ...row, active: true } : row));
+const TABLE = fixedTable('codex', 'pi');
 const claude = useFakeClaude();
 
 const made: string[] = [];

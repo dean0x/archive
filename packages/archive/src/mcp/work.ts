@@ -20,6 +20,11 @@ import type { Timer } from './rpc.js';
 const LOOK_MS = 180_000;
 /** One look compares at most this many of the newest source files. */
 const LOOK_FILES = 1_000;
+/**
+ * The looks in a row with no change of the sources that still wake for a new session that is not stored yet. A resumed
+ * session keeps its old start time, so an idle server would wake with no end.
+ */
+const QUIET_WAKES = 5;
 
 export type NoteEvent = 'SessionStart' | 'SessionEnd';
 
@@ -60,6 +65,7 @@ export function createAgentWork(context: WorkContext, options: WorkOptions): Age
   let ended = false;
   let stopLook: (() => void) | undefined;
   let seen = '';
+  let quietLooks = 0;
   let knowsNewSession = false;
 
   function wake(reason: StartReason): void {
@@ -96,8 +102,10 @@ export function createAgentWork(context: WorkContext, options: WorkOptions): Age
       const now = sources();
       const changed = now !== seen;
       seen = now;
-      // An agent can make its session file after the start of the server, where no look has seen it yet.
-      if (changed || !newSessionKnown()) wake('server');
+      quietLooks = changed ? 0 : Math.min(quietLooks + 1, QUIET_WAKES + 1);
+      // An agent can make its session file after the start of the server, where no look has seen it yet. The looks
+      // go on, so a file that comes later is a change.
+      if (changed || (quietLooks <= QUIET_WAKES && !newSessionKnown())) wake('server');
     }
     stopLook = after(LOOK_MS, look);
   }

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
 import { installFakeClaude } from '../../../tests/helpers/fake-claude.js';
@@ -28,7 +29,6 @@ import * as launched from '../src/install/launch.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { writeCache } from '../src/agents/cache.js';
 import type { CacheEntry } from '../src/agents/cache.js';
-import { AGENT_TABLE } from '../src/agents/table.js';
 
 let p: ProjectRef;
 const folders: string[] = [];
@@ -559,14 +559,15 @@ describe('the sessions of other agents whose folder is gone', () => {
     mkdirSync(join(home, '.kimi-code'), { mode: 0o755 });
     writeFileSync(join(home, '.kimi-code', 'mcp.json'), '{"mcpServers":{"archive":{"command":"other"}}}');
     writeFileSync(join(home, '.kimi-code', 'mcp.json.archive-backup'), '{}', { mode: 0o600 });
-    const table = AGENT_TABLE.map(row => (row.key === 'kimi-code' ? { ...row, active: true } : row));
+    const table = fixedTable('kimi-code');
 
     expect(report({ env: { HOME: home }, table }).otherAgentsNotes).toEqual([
       'Other agents: 1 session is not stored, because its folder is gone and its project is not known.',
       'Kimi Code has an MCP entry named archive that is not ours. It stays as it is.',
-      `A backup that no entry names stays: ${join(home, '.kimi-code', 'mcp.json.archive-backup')}`,
+      `A backup that no entry names stays, and it can stop a new entry. If you do not need it, move it away: ${
+        join(home, '.kimi-code', 'mcp.json.archive-backup')}`,
     ]);
-    expect(report({ env: { HOME: home } }).otherAgentsNotes).toHaveLength(1);
+    expect(report({ env: { HOME: home }, table: CLAUDE_ONLY }).otherAgentsNotes).toHaveLength(1);
   });
 });
 

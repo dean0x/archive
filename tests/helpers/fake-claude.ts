@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { afterAll, beforeAll } from 'vitest';
+import { BLOCKED_AGENTS_FOLDER } from '../setup/inherited-env.js';
 
 /** What the fake keeps for one server entry: the command, the arguments and the scope that `get` prints. */
 export interface FakeEntry {
@@ -163,7 +164,9 @@ export function useFakeClaude(): () => FakeClaude {
   beforeAll(() => {
     before = process.env['PATH'];
     claude = installFakeClaude();
-    process.env['PATH'] = [realpathSync(claude.dir), dirname(process.execPath), before ?? '/usr/bin:/bin'].join(delimiter);
+    // The folder of node can hold a real agent, so the blocked programs of the other agents come before it.
+    const blocked = join(homedir(), BLOCKED_AGENTS_FOLDER);
+    process.env['PATH'] = [realpathSync(claude.dir), blocked, dirname(process.execPath), before ?? '/usr/bin:/bin'].join(delimiter);
   });
   afterAll(() => {
     if (before === undefined) delete process.env['PATH'];

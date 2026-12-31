@@ -13,6 +13,8 @@ import { OTHER_ID, PROJECT_ID, unwrap } from '../../../../tests/helpers/archive-
 import { waitFor } from '../../../../tests/helpers/built-bin.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall, ModelRequest } from '../../../../tests/helpers/fake-model.js';
+import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
+import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { count, shop, stored, textOf } from '../../../../tests/helpers/probe-shop.js';
 import type { Shop } from '../../../../tests/helpers/probe-shop.js';
 
@@ -95,6 +97,23 @@ const PROGRAMS: readonly Program[] = [
   },
 ];
 
+/** The tests of this file that prove a check of each agent. Their reader probe proves the other checks. */
+const CLAIMS: readonly AgentClaim[] = PROGRAMS.map(({ name, agent, version }) => {
+  // The runner puts quotes around each value of the title.
+  const suite = `'${name}' '${version}' with the archive server`;
+  return {
+    agent, version, signedIn: false,
+    checks: {
+      wake: inSuite(suite, 'serves each of two open projects its own store in the ACP mode',
+        ...LAST.map(([shopName, text]) => `stores the last turn of each run in ${shopName}: ${text}`)),
+      wayOut: inSuite(suite, 'runs our start hook with its time limit in a print run, whose request holds the lesson one time',
+        ...(name === 'gemini' ? ['runs our start hook in the interactive mode, whose request holds the lesson'] : [])),
+    },
+  };
+});
+startProof(CLAIMS);
+afterAll(({}, file) => recordProof(CLAIMS, file));
+
 /** What one run of the interactive mode showed. */
 interface Terminal {
   /** How often each request to the model holds the note. */
@@ -137,9 +156,6 @@ describe.runIf(ACTIVE).each(PROGRAMS)('$name $version with the archive server', 
     const program = join(installed, ...kind.entry);
     const home = scratch.folder('home', `.${kind.name}`);
     entryFile = join(home, 'settings.json');
-    // The product adds the entry with the program from the PATH, and the scratch PATH holds no Node.
-    const shims = scratch.folder('shims');
-    writeFileSync(join(shims, kind.name), `#!/bin/sh\nexec '${process.execPath}' '${program}' "$@"\n`, { mode: 0o700 });
     shops = {
       red: shop('red', PROJECT_ID, scratch.home, kind.agent), blue: shop('blue', OTHER_ID, scratch.home, kind.agent),
       // The run with a moved home has a project of its own: the worker of a project keeps the variables of its start.
@@ -148,8 +164,7 @@ describe.runIf(ACTIVE).each(PROGRAMS)('$name $version with the archive server', 
     const env = scratch.env(kind.env(model));
     const source = { node: process.execPath, entry: activeBin(scratch.folder('bin'), kind.agent) };
     const addEntry = (): readonly EntryOutcome[] => unwrap(setUpEntries(at('red').p, {
-      env: { ...env, PATH: `${shims}:${String(env['PATH'])}` }, source, table: activeTable(null, [kind.agent]),
-      noWait: true,
+      env, source, table: activeTable(null, [kind.agent]), noWait: true,
     }));
     writeFileSync(entryFile, commented(kind.settings));
     refused = addEntry();
@@ -259,7 +274,9 @@ describe.runIf(ACTIVE).each(PROGRAMS)('$name $version with the archive server', 
     expect([exits, model.waiting()]).toEqual([[0, 0, 0, 0], 0]);
   });
 
-  it('runs our start hook in a print run, whose request holds the lesson one time', () => {
+  it('runs our start hook with its time limit in a print run, whose request holds the lesson one time', () => {
+    const settings = JSON.parse(entries) as { hooks: { SessionStart: unknown[] } };
+    expect(settings.hooks.SessionStart).toEqual([{ hooks: [expect.objectContaining({ timeout: 5_000 })] }]);
     expect(first.map(request => count(textOf(request), at('red').note)).filter(times => times > 0)).toEqual([1]);
     expect(first.some(request => textOf(request).includes(kind.search))).toBe(kind.printSearch);
   });

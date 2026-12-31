@@ -5,6 +5,7 @@ import { checkActiveProject, guardPath, readAnchorSibling, writeConsentMark } fr
 import { NAMES } from '@internal/contract';
 import { expect } from 'vitest';
 import { emptyRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
+import { recordWorkersUrl } from '../../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../../tests/helpers/capture-batch.js';
 import { envWithoutClaude, installFakeClaude } from '../../../../tests/helpers/fake-claude.js';
 import { spawnWithStdin } from '../../../../tests/helpers/spawn.js';
@@ -42,7 +43,8 @@ function installEntry(bin: string, roots: string[]): { entry: string; consent: s
   const entry = join(devflow, 'scripts', 'archive.mjs');
   mkdirSync(dirname(entry), { recursive: true, mode: 0o700 });
   cpSync(dirname(bin), join(archive, BUNDLE), { recursive: true });
-  writeFileSync(entry, ENTRY_SCRIPT, PRIVATE);
+  // A hook can start a curation worker that no run waits for, so each process of this entry records what it starts.
+  writeFileSync(entry, `await import(${JSON.stringify(recordWorkersUrl())});\n${ENTRY_SCRIPT}`, PRIVATE);
   return { entry, consent: join(archive, 'consent.json'), home };
 }
 

@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { parseAgentKey } from '@internal/contract';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createScratch } from '../../../../tests/helpers/agent-scratch.js';
+import { createScratch, linkProgram } from '../../../../tests/helpers/agent-scratch.js';
 import type { Scratch } from '../../../../tests/helpers/agent-scratch.js';
 import { linearRunner } from '../../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
@@ -10,6 +10,9 @@ import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall } from '../../../../tests/helpers/fake-model.js';
 import { connectKimi } from '../../../../tests/helpers/kimi-server.js';
 import { connectPi } from '../../../../tests/helpers/pi-rpc.js';
+import { messagesWith, ofCall, silentWays, someFileHolds } from '../../../../tests/helpers/probe-controls.js';
+import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
+import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { storedEvents } from '../../../../tests/helpers/session-capture.js';
 import { ingestSession } from '../../src/agents/ingest.js';
 import { piSessionId, piSource } from '../../src/agents/pi.js';
@@ -33,6 +36,20 @@ const ACTIVE = process.env.ARCHIVE_PROOF === '1';
 const PI_VERSION = '1.12.0';
 const KIMI_VERSION = '2.11.0';
 const ENV_VALUE = 'invented-value-123';
+const PEM_VALUE = 'invented-pem-value-456';
+
+/** The tests of this file that prove a check of each agent. Their server probe proves the other checks. */
+const readerClaim = (agent: 'pi' | 'kimi-code', suite: string, version: string): AgentClaim => {
+  const form = 'gives the reader no unknown row, each invented text one time and no value of .env';
+  const typed = 'marks as typed none of the prompts, as later the ones of a person, and as no the words of the program';
+  return {
+    agent, version, signedIn: false,
+    checks: { form: inSuite(`${suite} ${version}`, form), typed: inSuite(`${suite} ${version}`, typed), change: inSuite(`${suite} ${version}`, form) },
+  };
+};
+const CLAIMS: readonly AgentClaim[] = [readerClaim('pi', 'pi', PI_VERSION), readerClaim('kimi-code', 'kimi code', KIMI_VERSION)];
+startProof(CLAIMS);
+afterAll(({}, file) => recordProof(CLAIMS, file));
 const MODEL = 'invented-model';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 type Raw = Readonly<Record<string, any>>;
@@ -88,6 +105,8 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
       'capabilities = ["image_in", "tool_use"]', '',
     ].join('\n'));
     writeFileSync(join(scratch.work, '.env'), `SHOP_TOKEN=${ENV_VALUE}\n`);
+    writeFileSync(join(scratch.work, 'shop.pem'), `${PEM_VALUE}\n`);
+    linkProgram('rg', scratch.folder('home', '.kimi-code', 'bin'));
     const skill = scratch.folder('home', '.kimi-code', 'skills', 'invented');
     writeFileSync(join(skill, 'SKILL.md'), '---\nname: invented\ndescription: An invented skill.\n---\n\nInvented skill body.\n');
     const env = scratch.env({ KIMI_CODE_HOME: home });
@@ -95,7 +114,13 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
     const kimi = await connectKimi(scratch, program, env);
     const session = await kimi.open(scratch.work);
     model.next(
-      { calls: [call('call_read', 'Read', { path: join(scratch.work, '.env') })] },
+      // Kimi Code itself refuses to read .env, but not a key file with this name.
+      {
+        calls: [
+          call('call_read', 'Read', { path: join(scratch.work, '.env') }),
+          call('call_pem', 'Read', { path: join(scratch.work, 'shop.pem') }),
+        ],
+      },
       { text: 'Invented answer one.' },
     );
     await kimi.prompt(session, 'Invented prompt one.');
@@ -105,7 +130,8 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
           call('call_cat', 'Bash', { command: 'cat .env' }),
           call('call_write', 'Write', { path: join(scratch.work, 'notes.txt'), content: 'Invented note line.\n' }),
           call('call_edit', 'Edit', { path: join(scratch.work, '.env'), old_string: 'SHOP', new_string: 'SHOP_A' }),
-          call('call_grep', 'Grep', { pattern: 'SHOP', path: join(scratch.work, '.env') }),
+          // With the lines of each match: the default form of this tool names the files only.
+          call('call_grep', 'Grep', { pattern: 'invented-pem', path: join(scratch.work, 'shop.pem'), output_mode: 'content' }),
           call('call_glob', 'Glob', { pattern: '*.txt' }),
         ],
       },
@@ -212,50 +238,95 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
     ]);
   });
 
-  it('gives the reader no unknown row, each invented text one time and no value of .env', async () => {
+  /** The three sessions of the run, read by the reader of the product into a new project. */
+  const readAll = async () => {
     const project = unwrap(checkActiveProject(initializedRoot()));
     unwrap(repairAtStart(project));
+    const key = Buffer.from(unwrap(readState(project)).hmac_key, 'hex');
+    const { reader, sessions } = listed();
+    const readInto = async (first: string) => {
+      const found = sessions.find(one => linesOf(one.files[0]?.path ?? '')
+        .some(row => JSON.stringify(row.message ?? '').includes(first)));
+      if (found === undefined) throw new Error(`no session with ${first}`);
+      const source = unwrap(reader.source(found, key));
+      const made = unwrap(await ingestSession(project, source, { runner: linearRunner }));
+      const paths = unwrap(pathsForHeader(unwrap(findHeader(project, made.sessionId))));
+      const side = unwrap(readSideFile(project, paths));
+      if (side.state !== 'known') throw new Error(`side file is ${side.state}`);
+      return { session: source.session, side: side.side, events: storedEvents(project, made.sessionId) };
+    };
+    // The fork holds the first prompt too, so the main session is read first.
+    const main = await readInto('Invented resumed prompt.');
+    const fork = await readInto('Invented fork prompt.');
+    const single = await readInto('Invented headless prompt.');
+    return {
+      main, fork, single,
+      holds: (needle: string) => someFileHolds(project.root, needle),
+      remove: () => rmSync(project.root, { recursive: true }),
+    };
+  };
+
+  it('gives the reader no unknown row, each invented text one time and no value of .env', async () => {
+    // The control: the program itself wrote the value by each way, so the check of the store below can fail.
+    const rows = filesBelow(join(home, 'sessions'), 'wire.jsonl').flatMap(linesOf);
+    expect(silentWays({
+      'Read of shop.pem': [ofCall(rows, 'call_pem'), PEM_VALUE],
+      'Bash: cat .env': [ofCall(rows, 'call_cat'), ENV_VALUE],
+      'Grep of shop.pem': [ofCall(rows, 'call_grep'), PEM_VALUE],
+    })).toEqual([]);
+    const { main, fork, single, holds, remove } = await readAll();
     try {
-      const key = Buffer.from(unwrap(readState(project)).hmac_key, 'hex');
-      const { reader, sessions } = listed();
-      const readInto = async (first: string) => {
-        const found = sessions.find(one => linesOf(one.files[0]?.path ?? '')
-          .some(row => JSON.stringify(row.message ?? '').includes(first)));
-        if (found === undefined) throw new Error(`no session with ${first}`);
-        const source = unwrap(reader.source(found, key));
-        const made = unwrap(await ingestSession(project, source, { runner: linearRunner }));
-        const paths = unwrap(pathsForHeader(unwrap(findHeader(project, made.sessionId))));
-        const side = unwrap(readSideFile(project, paths));
-        if (side.state !== 'known') throw new Error(`side file is ${side.state}`);
-        return { session: source.session, side: side.side, events: storedEvents(project, made.sessionId) };
-      };
-      // The fork holds the first prompt too, so the main session is read first.
-      const main = await readInto('Invented resumed prompt.');
-      const fork = await readInto('Invented fork prompt.');
-      const single = await readInto('Invented headless prompt.');
-      type Read = typeof main;
-      const count = (read: Read, text: string) => read.events.filter(event => event.text === text).length;
+      const all = [main, fork, single].flatMap(read => read.events);
+      const count = (events: readonly (typeof all)[number][], text: string) => events.filter(event => event.text === text).length;
       const undone = main.events.filter(event => main.side.undone.some(([from, to]) => event.seq >= from && event.seq <= to));
 
       expect([main.side.unknown, fork.side.unknown, single.side.unknown]).toEqual([[], [], []]);
+      // All sessions of the run together: a copy in a second session would be a second time.
       for (const text of [
-        'Invented prompt one.', 'Invented answer one.', 'Invented answer two.', 'Invented undone prompt.',
-        'Invented prompt after the undo.', 'Invented subagent prompt.', 'Invented subagent task.',
-        'Invented answer after the subagent.', 'Invented skill answer.', 'Invented first part.Invented second part.',
-        'Invented picture answer.', 'Invented prompt after the compaction.', 'Invented resumed prompt.',
-      ]) expect(count(main, text), text).toBe(1);
+        'Invented prompt one.', 'Invented answer one.', 'Invented prompt two.', 'Invented answer two.',
+        'Invented undone prompt.', 'Invented undone answer.', 'Invented prompt after the undo.',
+        'Invented answer after the undo.', 'Invented subagent prompt.', 'Invented subagent task.',
+        'Invented subagent answer. '.repeat(20), 'Invented answer after the subagent.', 'Invented skill answer.',
+        'Invented first part.Invented second part.', 'Invented picture answer.',
+        'Invented prompt after the compaction.', 'Invented answer after the compaction.', 'Invented fork prompt.',
+        'Invented fork answer.', 'Invented resumed prompt.', 'Invented resumed answer.', 'Invented headless prompt.',
+        'Invented headless answer.',
+      ]) expect([text, count(all, text)]).toEqual([text, 1]);
       expect(undone.map(event => event.text)).toEqual(['Invented undone prompt.', 'Invented undone answer.']);
       expect(main.events.find(event => event.text === 'Invented subagent task.')?.agent).toBe('sub:agent-0');
       expect(main.events.filter(event => event.kind === 'summary')).toHaveLength(1);
       expect(fork.session.copyOf).toEqual({ agent: 'kimi-code', nativeId: main.session.nativeId });
-      expect(count(fork, 'Invented prompt one.')).toBe(0);
-      expect(count(fork, 'Invented fork prompt.')).toBe(1);
-      expect(main.side.prompts.map(([, , mark]) => mark)).toContain('later');
-      expect(main.side.prompts.map(([, , mark]) => mark)).not.toContain('typed');
-      expect(count(single, 'Invented headless prompt.')).toBe(1);
-      expect([main, fork, single].flatMap(read => read.events).filter(event => event.text.includes(ENV_VALUE))).toEqual([]);
+      expect(count(fork.events, 'Invented fork prompt.')).toBe(1);
+      // No file of the store holds a value. The prompt shows that the search finds what the store holds.
+      expect([holds('Invented prompt one.'), holds(ENV_VALUE), holds(PEM_VALUE)]).toEqual([true, false, false]);
     } finally {
-      rmSync(project.root, { recursive: true });
+      remove();
+    }
+  });
+
+  it('marks as typed none of the prompts, as later the ones of a person, and as no the words of the program', async () => {
+    const { main, fork, single, remove } = await readAll();
+    try {
+      const marks = [main, fork, single].flatMap(read => read.side.prompts.map(([seq, , mark]) =>
+        `${mark} ${(read.events.find(event => event.seq === seq)?.text ?? '').split('\n')[0]?.slice(0, 50) ?? ''}`));
+      expect([...new Set(marks)].toSorted()).toEqual([
+        'later Invented first part.Invented second part.',
+        'later Invented fork prompt.',
+        // A headless run writes the same row as a person, so its prompt is not marked apart.
+        'later Invented headless prompt.',
+        'later Invented prompt after the compaction.',
+        'later Invented prompt after the undo.',
+        'later Invented prompt one.',
+        'later Invented prompt two.',
+        'later Invented resumed prompt.',
+        'later Invented subagent prompt.',
+        'later Invented undone prompt.',
+        'no <system-reminder>',
+        'no Invented subagent task.',
+        'no User activated the skill "invented". Follow the lo',
+      ]);
+    } finally {
+      remove();
     }
   });
 });
@@ -285,6 +356,7 @@ describe.runIf(ACTIVE)(`pi ${PI_VERSION}`, () => {
       },
     }));
     writeFileSync(join(home, 'settings.json'), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
+    linkProgram('rg', scratch.folder('home', '.pi', 'agent', 'bin'));
     const skill = scratch.folder('home', '.pi', 'agent', 'skills', 'invented');
     writeFileSync(join(skill, 'SKILL.md'), '---\nname: invented\ndescription: An invented skill.\n---\n\nInvented skill body.\n');
     const extension = join(scratch.folder('tmp', 'extension'), 'probe.js');
@@ -336,8 +408,8 @@ describe.runIf(ACTIVE)(`pi ${PI_VERSION}`, () => {
     await pi.run({ type: 'prompt', message: 'Invented return prompt.' });
 
     await pi.send({ type: 'prompt', message: `/extra ${first}` });
-    // A branch that ends with a summary of what it left, and the return.
-    const kept = await leaf();
+    // A branch that ends with a summary of what it left, and the return to the entry before the injected note.
+    const kept = String((await entries()).findLast(entry => entry.type === 'session_info')?.id);
     await pi.send({ type: 'prompt', message: `/summed ${first}` });
     model.next({ text: 'Invented summed answer.' });
     await pi.run({ type: 'prompt', message: 'Invented summed prompt.' });
@@ -406,41 +478,96 @@ describe.runIf(ACTIVE)(`pi ${PI_VERSION}`, () => {
     expect(contents).toContainEqual([{ type: 'text', text: 'Invented first part.\nInvented second part.' }]);
   });
 
-  it('gives the reader no unknown row, each invented text one time and no value of .env', async () => {
+  /** The three sessions of the run, read by the reader of the product into a new project. */
+  const readAll = async () => {
     const project = unwrap(checkActiveProject(initializedRoot()));
     unwrap(repairAtStart(project));
+    const key = Buffer.from(unwrap(readState(project)).hmac_key, 'hex');
+    const readInto = async (file: string) => {
+      const source = unwrap(piSource({ file, key }));
+      const made = unwrap(await ingestSession(project, source, { runner: linearRunner }));
+      const paths = unwrap(pathsForHeader(unwrap(findHeader(project, made.sessionId))));
+      const side = unwrap(readSideFile(project, paths));
+      if (side.state !== 'known') throw new Error(`side file is ${side.state}`);
+      return { session: source.session, side: side.side, events: storedEvents(project, made.sessionId) };
+    };
+    const reads = [await readInto(main), await readInto(forked), await readInto(attached)] as const;
+    return {
+      reads,
+      holds: (needle: string) => someFileHolds(project.root, needle),
+      remove: () => rmSync(project.root, { recursive: true }),
+    };
+  };
+
+  it('marks as typed none of the prompts, as later the ones of a person, and as no the words of the program', async () => {
+    const { reads, remove } = await readAll();
     try {
-      const key = Buffer.from(unwrap(readState(project)).hmac_key, 'hex');
-      const readInto = async (file: string) => {
-        const source = unwrap(piSource({ file, key }));
-        const made = unwrap(await ingestSession(project, source, { runner: linearRunner }));
-        const paths = unwrap(pathsForHeader(unwrap(findHeader(project, made.sessionId))));
-        const side = unwrap(readSideFile(project, paths));
-        if (side.state !== 'known') throw new Error(`side file is ${side.state}`);
-        return { session: source.session, side: side.side, events: storedEvents(project, made.sessionId) };
-      };
-      const [first, second, third] = [await readInto(main), await readInto(forked), await readInto(attached)];
-      const count = (read: typeof first, text: string) => read.events.filter(event => event.text === text).length;
+      const marks = reads.flatMap(read => read.side.prompts.map(([seq, , mark]) => {
+        const line = (read.events.find(event => event.seq === seq)?.text ?? '').split('\n')[0] ?? '';
+        return `${mark} ${line.replaceAll(scratch.root, 'ROOT').slice(0, 30)}`;
+      }));
+      // Neither the injected note nor the command of the person is a prompt. A headless run has no mark of its own.
+      expect([...new Set(marks)].toSorted()).toEqual([
+        // The attached file of a headless run, whose text the reader dropped.
+        'later <file name="ROOT/work/.env">[D',
+        'later Invented branch prompt.',
+        'later Invented first part.',
+        'later Invented fork prompt.',
+        'later Invented picture prompt.',
+        'later Invented prompt after the comp',
+        'later Invented prompt one.',
+        'later Invented resumed prompt.',
+        'later Invented return prompt.',
+        'later Invented summed prompt.',
+        'no <skill name="invented" locatio',
+      ]);
+    } finally {
+      remove();
+    }
+  });
+
+  it('gives the reader no unknown row, each invented text one time and no value of .env', async () => {
+    // The control: the program itself wrote the value by each way, so the check of the store below can fail.
+    const rows = [main, forked, attached].flatMap(linesOf);
+    const ofPerson = rows.filter(row => row.message?.role === 'bashExecution').map(row => String(row.message.output));
+    expect(silentWays({
+      'read of .env': [ofCall(rows, 'call_read'), ENV_VALUE],
+      'bash: cat .env': [ofCall(rows, 'call_cat'), ENV_VALUE],
+      'grep of .env': [ofCall(rows, 'call_grep'), ENV_VALUE],
+      '! cat .env': [ofPerson.join(''), ENV_VALUE],
+      'attached file @.env': [messagesWith(rows, 'Invented attached prompt.'), ENV_VALUE],
+    })).toEqual([]);
+    const { reads: [first, second, third], holds, remove } = await readAll();
+    try {
+      const all = [first, second, third].flatMap(read => read.events);
+      const count = (events: readonly (typeof all)[number][], text: string) => events.filter(event => event.text === text).length;
       const undone = first.events.filter(event => first.side.undone.some(([from, to]) => event.seq >= from && event.seq <= to));
 
       expect([first.side.unknown, second.side.unknown, third.side.unknown]).toEqual([[], [], []]);
+      // All sessions of the run together: a copy in a second session would be a second time.
       for (const text of [
         'Invented prompt one.', 'Invented answer one.', 'Invented first part.\nInvented second part.',
-        'Invented picture prompt.', 'Invented skill answer.', 'Invented branch prompt.', 'Invented return prompt.',
-        'Invented summed prompt.', 'Invented injected note.', 'Invented prompt after the compaction.',
-        'Invented resumed prompt.',
-      ]) expect(count(first, text), text).toBe(1);
-      expect(undone.map(event => event.text)).toEqual(expect.arrayContaining(['Invented branch prompt.', 'Invented summed prompt.']));
-      expect(undone.map(event => event.text)).not.toContain('Invented return prompt.');
+        'Invented answer two.', 'Invented picture prompt.', 'Invented answer three.', 'Invented skill answer.',
+        'Invented branch prompt.', 'Invented branch answer.', 'Invented return prompt.', 'Invented return answer.',
+        'Invented summed prompt.', 'Invented summed answer.', 'Invented injected note.',
+        'Invented prompt after the compaction.', 'Invented answer after the compaction.', 'Invented fork prompt.',
+        'Invented fork answer.', 'Invented resumed prompt.', 'Invented resumed answer.', 'Invented attached answer.',
+      ]) expect([text, count(all, text)]).toEqual([text, 1]);
+      // The two branches that were left, the note after the entry of the return, and nothing else. The second branch
+      // starts with the summary of what Pi left for it, whose text holds more than the answer of the model.
+      expect(undone.map(event => (event.kind === 'summary' ? 'a summary' : event.text))).toEqual([
+        'Invented branch prompt.', 'Invented branch answer.', 'Invented injected note.', 'a summary',
+        'Invented summed prompt.', 'Invented summed answer.',
+      ]);
       expect(first.events.filter(event => event.kind === 'summary').length).toBe(2);
       expect(second.session.copyOf).toEqual({ agent: 'pi', nativeId: first.session.nativeId });
-      expect(count(second, 'Invented prompt one.')).toBe(0);
-      expect(count(second, 'Invented fork prompt.')).toBe(1);
-      expect(first.side.prompts.map(([, , mark]) => mark)).toContain('later');
-      expect(count(third, `<file name="${join(scratch.work, '.env')}">${LISTED_FILE_DROP}</file>\nInvented attached prompt.`)).toBe(1);
-      expect([first, second, third].flatMap(read => read.events).filter(event => event.text.includes(ENV_VALUE))).toEqual([]);
+      expect(count(second.events, 'Invented prompt one.')).toBe(0);
+      expect(count(second.events, 'Invented fork prompt.')).toBe(1);
+      expect(count(third.events, `<file name="${join(scratch.work, '.env')}">${LISTED_FILE_DROP}</file>\nInvented attached prompt.`)).toBe(1);
+      // No file of the store holds the value. The prompt shows that the search finds what the store holds.
+      expect([holds('Invented prompt one.'), holds(ENV_VALUE)]).toEqual([true, false]);
     } finally {
-      rmSync(project.root, { recursive: true });
+      remove();
     }
   });
 });

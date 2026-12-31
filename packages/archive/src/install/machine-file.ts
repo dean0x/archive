@@ -54,6 +54,24 @@ function publish(path: string, next: MachineFile): Result<void> {
   return back.ok && isDeepStrictEqual(back.value, next) ? atomicWrite(path, text) : err('BAD_INPUT');
 }
 
+/** Run `fn` while no other process writes the machine file. The lock is not reentrant. */
+function locked<T>({ folder }: MachinePlace, fn: () => Result<T>): Result<T> {
+  const made = makePrivateDir(folder);
+  return made.ok ? withFileLock(join(folder, NAMES.nonGitInstallLock), INSTALL_LOCK_WAIT_MS, fn) : made;
+}
+
+/** Read, change and write the file. Only for a caller that holds the lock. */
+function applyHeld<T>(place: MachinePlace, edit: (file: MachineFile) => Result<Edit<T>>): Result<T> {
+  const present = contentAt(place);
+  if (!present.ok) return present;
+  const planned = edit(present.value);
+  if (!planned.ok) return planned;
+  const { next, outcome } = planned.value;
+  if (isDeepStrictEqual(next, present.value)) return ok(outcome);
+  const written = publish(place.path, next);
+  return written.ok ? ok(outcome) : written;
+}
+
 /**
  * Apply one change. A change of nothing makes no folder and no lock file. Else the file is read again under the lock,
  * so that the change of another process stays.
@@ -69,19 +87,7 @@ function change<T>(home: string, edit: (file: MachineFile) => Result<Edit<T>>): 
   } else if (first.error.code !== 'CONCURRENT_CHANGE') {
     return first;
   }
-  const { folder, path } = place.value;
-  const made = makePrivateDir(folder);
-  if (!made.ok) return made;
-  return withFileLock(join(folder, NAMES.nonGitInstallLock), INSTALL_LOCK_WAIT_MS, () => {
-    const present = contentAt(place.value);
-    if (!present.ok) return present;
-    const planned = edit(present.value);
-    if (!planned.ok) return planned;
-    const { next, outcome } = planned.value;
-    if (isDeepStrictEqual(next, present.value)) return ok(outcome);
-    const written = publish(path, next);
-    return written.ok ? ok(outcome) : written;
-  });
+  return locked(place.value, () => applyHeld(place.value, edit));
 }
 
 /** A listed project is gone when its root or its store is gone, or when its store has another id now. */
@@ -141,15 +147,30 @@ export function unlistProject(
 const sameKey = (entry: MachineEntry, key: EntryKey): boolean =>
   entry.agent === key.agent && entry.kind === key.kind && entry.file === key.file;
 
+/** The change that puts one row in the file, in place of a row with the same key. */
+const withEntry = (entry: MachineEntry) => (file: MachineFile): Result<Edit<EntryWrite>> => {
+  const at = file.entries.findIndex(present => sameKey(present, entry));
+  if (at < 0 && file.entries.length >= MACHINE_LIST_MAX.entries) return err('INPUT_TOO_LARGE');
+  const entries = at < 0 ? [...file.entries, entry] : file.entries.with(at, entry);
+  const next = { ...file, entries };
+  return ok({ next, outcome: isDeepStrictEqual(next, file) ? 'unchanged' : 'written' });
+};
+
 /** Keep what we wrote for one agent, kind and file. A new value takes the place of the old one. */
 export function setEntry(entry: MachineEntry, home: string = homedir()): Result<EntryWrite> {
-  return change<EntryWrite>(home, file => {
-    const at = file.entries.findIndex(present => sameKey(present, entry));
-    if (at < 0 && file.entries.length >= MACHINE_LIST_MAX.entries) return err('INPUT_TOO_LARGE');
-    const entries = at < 0 ? [...file.entries, entry] : file.entries.with(at, entry);
-    const next = { ...file, entries };
-    return ok({ next, outcome: isDeepStrictEqual(next, file) ? 'unchanged' : 'written' });
-  });
+  return change(home, withEntry(entry));
+}
+
+/**
+ * Run `fn` while no other process writes the machine file, so that a change of another file and its row are one step.
+ * `fn` writes its rows with `set` only, because the lock is not taken again.
+ */
+export function holdingMachineFile<T>(
+  home: string, fn: (set: (entry: MachineEntry) => Result<EntryWrite>) => T,
+): Result<T> {
+  const place = placeIn(home);
+  if (!place.ok) return place;
+  return locked(place.value, () => ok(fn(entry => applyHeld(place.value, withEntry(entry)))));
 }
 
 export function removeEntry(key: EntryKey, home: string = homedir()): Result<EntryWrite> {

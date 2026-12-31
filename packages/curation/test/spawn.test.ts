@@ -1588,6 +1588,8 @@ describe('the reader of the Codex output', () => {
   const failed = (text: string): string => line({ type: 'turn.failed', error: { message: text } });
   const errorLine = (text: string): string => line({ type: 'error', message: text });
   const answer = (value: unknown): string => JSON.stringify(value);
+  /** The words of 0.180.0 for a 401. The part after the status comes from the provider. */
+  const REFUSED = 'unexpected status 401 Unauthorized: Invented refusal., url: http://127.0.0.1:9/v1/responses';
 
   it('takes the answer and counts the cached and the reasoning tokens once', () => {
     const lines = [
@@ -1616,6 +1618,11 @@ describe('the reader of the Codex output', () => {
 
   it.each([
     ['turn.failed with sign-out words', [message(EMPTY), failed('Not logged in')], 1, 'CURATION_SIGNED_OUT'],
+    ['turn.failed with the words of a refused sign-in', [errorLine(REFUSED), failed(REFUSED)], 1, 'CURATION_SIGNED_OUT'],
+    ['turn.failed with another status that quotes the refusal', [
+      failed(`unexpected status 500 Internal Server Error: ${REFUSED}`),
+    ], 1, 'IO_ERROR'],
+    ['an answer with the words of a refused sign-in and exit 1', [message(REFUSED), COMPLETED], 1, 'IO_ERROR'],
     ['turn.failed with limit words', [message(EMPTY), failed('You hit your usage limit')], 1, 'CURATION_USAGE_LIMIT'],
     ['turn.failed with other words', [message(EMPTY), failed('synthetic failure')], 1, 'IO_ERROR'],
     ['turn.failed with exit 0', [message(EMPTY), COMPLETED, failed('synthetic failure')], 0, 'IO_ERROR'],

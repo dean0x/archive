@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
-  appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync,
+  appendFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { parseAgentKey } from '@internal/contract';
@@ -627,6 +627,14 @@ describe('the list of the Gemini CLI sessions', () => {
     const child = sessions.find(session => session.id === SUBAGENT) as ListedSession;
     expect(unwrap(reader().head(child, key()))).toEqual({ nativeId: SUBAGENT, folder: p.root, startedAt: AT, parents: [SESSION] });
     expect(reader().source(child, key()).ok).toBe(true);
+  });
+
+  it('names the file beside a session that its start is read from, also for a subagent', () => {
+    write(conversation());
+    write([header({ sessionId: SUBAGENT, kind: 'subagent' }), user('m1', 'Invented.')], `${SUBAGENT}.jsonl`, join(chats(), SESSION));
+
+    const map = join(realpathSync(data()), 'projects.json');
+    expect(listed().sessions.map(session => reader().besideFiles?.(session))).toEqual([[map], [map]]);
   });
 
   it('keeps two files of one session id apart, and takes a file with no id by its path', () => {

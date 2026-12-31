@@ -10,8 +10,12 @@ import { createScratch } from '../../../../tests/helpers/agent-scratch.js';
 import type { Scratch } from '../../../../tests/helpers/agent-scratch.js';
 import { linearRunner } from '../../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
+import { waitFor } from '../../../../tests/helpers/built-bin.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall } from '../../../../tests/helpers/fake-model.js';
+import { messagesWith, ofCall, silentWays, someFileHolds } from '../../../../tests/helpers/probe-controls.js';
+import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
+import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { storedEvents } from '../../../../tests/helpers/session-capture.js';
 import type { FormRow, FormSession } from '../../src/agents/form.js';
 import { ingestSession } from '../../src/agents/ingest.js';
@@ -34,6 +38,28 @@ const ACTIVE = process.env.ARCHIVE_PROOF === '1';
 const QWEN_VERSION = '0.35.0';
 const GEMINI_VERSION = '0.74.1';
 const ENV_VALUE = 'invented-value-123';
+
+/** The tests of this file that prove a check of each agent. Their server probe proves the other checks. */
+const FORM = 'gives the reader no unknown row, each invented text one time and no value of a listed file';
+const QWEN_SUITE = `qwen code ${QWEN_VERSION}`;
+const GEMINI_SUITE = `gemini cli ${GEMINI_VERSION}`;
+const CLAIMS: readonly AgentClaim[] = [{
+  agent: 'qwen-code', version: QWEN_VERSION, signedIn: false,
+  checks: {
+    form: inSuite(QWEN_SUITE, FORM),
+    typed: inSuite(QWEN_SUITE, 'marks as typed none of the prompts, as later the ones of a person, and as no the notice of a task'),
+    change: inSuite(QWEN_SUITE, FORM),
+  },
+}, {
+  agent: 'gemini-cli', version: GEMINI_VERSION, signedIn: false,
+  checks: {
+    form: inSuite(GEMINI_SUITE, FORM),
+    typed: inSuite(GEMINI_SUITE, 'marks the prompts of a person as later, and the words of the program and of a subagent as no'),
+    change: inSuite(GEMINI_SUITE, FORM, 'marks the turn that a person took back with /rewind, and stores the next one'),
+  },
+}];
+startProof(CLAIMS);
+afterAll(({}, file) => recordProof(CLAIMS, file));
 const PEM_VALUE = 'invented-pem-value-456';
 const MODEL = 'invented-model';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -86,11 +112,9 @@ async function storeAll(agent: string, places: readonly string[]) {
       undone: undone.map(event => event.text),
     });
   }
-  const holds = (needle: string): boolean => readdirSync(project.root, { recursive: true, withFileTypes: true })
-    .filter(item => item.isFile() && item.name !== '.env')
-    .some(item => readFileSync(join(item.parentPath, item.name)).includes(needle));
   return {
-    sessions, holds, remove: () => rmSync(project.root, { recursive: true }),
+    sessions, holds: (needle: string) => someFileHolds(project.root, needle),
+    remove: () => rmSync(project.root, { recursive: true }),
     of: (prompt: string): Stored => {
       const found = sessions.find(one => one.events.some(event => event.text === prompt));
       if (found === undefined) throw new Error(`no session with ${prompt}`);
@@ -281,15 +305,39 @@ describe.runIf(ACTIVE)(`qwen code ${QWEN_VERSION}`, () => {
   });
 
   it('gives the reader no unknown row, each invented text one time and no value of a listed file', async () => {
+    // The control: the program itself wrote each value by each way, so the check of the store below can fail.
+    const rows = files().flatMap(linesOf);
+    const headless = messagesWith(rows, 'Invented headless attached prompt');
+    expect(silentWays({
+      'read_file of .env': [ofCall(rows, 'call_read'), ENV_VALUE],
+      'read_file of shop.pem': [ofCall(rows, 'call_pem'), PEM_VALUE],
+      'shell: cat of .env': [ofCall(rows, 'call_cat'), ENV_VALUE],
+      'shell: cat of shop.pem': [ofCall(rows, 'call_cat'), PEM_VALUE],
+      'grep_search of .env': [ofCall(rows, 'call_grep'), ENV_VALUE],
+      // In an interactive session the program writes only the name of an attached or linked file. The compaction row
+      // repeats the history, with the file.
+      'history in the compaction row': [JSON.stringify(rows.filter(row => row.subtype === 'chat_compression')), PEM_VALUE],
+      'headless attached file @shop.pem': [headless, PEM_VALUE],
+      'headless attached file @.env': [headless, ENV_VALUE],
+    })).toEqual([]);
     const stored = await storeAll('qwen-code', places());
     try {
       expect(stored.sessions.map(one => one.unknown)).toEqual(stored.sessions.map(() => []));
       const main = stored.of('Invented resumed prompt.');
+      // All sessions of the run together: a copy in a second session would be a second time.
+      const times = (text: string): number => stored.sessions.reduce((sum, one) => sum + count(one, text), 0);
       for (const text of [
         'Invented prompt one.', 'Invented answer one.', 'Invented answer two.', 'Invented first part. Invented second part.',
-        'Invented subagent prompt.', 'Invented undone prompt.', 'Invented prompt after the rewind.',
-        'Invented prompt after the compaction.', 'Invented resumed prompt.', 'Invented resumed answer.',
-      ]) expect([text, count(main, text)]).toEqual([text, 1]);
+        'Invented attached answer.', 'Invented prompt three.', 'Invented answer three.',
+        'Invented subagent prompt.', 'Invented answer after the subagent.', 'Invented undone prompt.', 'Invented undone answer.',
+        'Invented prompt after the rewind.', 'Invented answer after the rewind.', 'Invented prompt after the compaction.',
+        'Invented answer after the compaction.', 'Invented resumed prompt.', 'Invented resumed answer.',
+        'Invented branch prompt.', 'Invented branch answer.', 'Invented headless attached answer.',
+        'Invented headless prompt.', 'Invented headless answer.',
+      ]) expect([text, times(text)]).toEqual([text, 1]);
+      // A long answer is one event, cut at the limit of the store.
+      const long = stored.sessions.flatMap(one => one.events).filter(event => event.text.startsWith('Invented linked answer.'));
+      expect(long.map(event => event.text.length)).toEqual([8_000]);
       expect(main.rows.flatMap(row => (row.type === 'summary' ? [row.text.startsWith(SUMMARY)] : []))).toEqual([true]);      // The rewind goes to before the prompt of the subagent.
       expect(main.undone.filter(text => text.startsWith('Invented'))).toEqual([
         'Invented subagent prompt.', 'Invented answer after the subagent.', 'Invented undone prompt.', 'Invented undone answer.',
@@ -297,7 +345,9 @@ describe.runIf(ACTIVE)(`qwen code ${QWEN_VERSION}`, () => {
       const branch = stored.of('Invented branch prompt.');
       // The original holds the copied rows, so the branch stores only its own.
       expect([branch.session.copyOf?.nativeId, count(branch, 'Invented prompt one.')]).toEqual([session, 0]);
-      expect([stored.holds(ENV_VALUE), stored.holds(PEM_VALUE)]).toEqual([false, false]);
+      // No file of the store holds a value. The prompt shows that the search finds what the store holds.
+      expect([stored.holds('Invented prompt one.'), stored.holds(ENV_VALUE), stored.holds(PEM_VALUE)])
+        .toEqual([true, false, false]);
     } finally {
       stored.remove();
     }
@@ -342,6 +392,9 @@ describe.runIf(ACTIVE)(`gemini cli ${GEMINI_VERSION}`, () => {
   let session = '';
   let cancelled: unknown;
   let asked = 0;
+  /** The home of the run in which a person takes a turn back, and what stopped that run. */
+  let rewound = '';
+  let rewindProblem = '';
 
   beforeAll(async () => {
     scratch = createScratch('gemini-session');
@@ -452,6 +505,48 @@ describe.runIf(ACTIVE)(`gemini cli ${GEMINI_VERSION}`, () => {
     const elsewhere = await scratch.run(process.execPath, [program, ...flags, '-p', 'Invented moved prompt.'],
       { ...options, env: { ...env, GEMINI_CLI_HOME: moved } });
     exits.push(attached.status, headless.status, elsewhere.status);
+
+    // `/rewind` is a command of the interactive mode, which needs a terminal. `expect` gives it one and passes on the
+    // keys. The run has a home of its own, so the files of the other runs stay as they are.
+    rewound = scratch.folder('tmp', 'rewound');
+    writeFileSync(join(scratch.folder('tmp', 'rewound', '.gemini'), 'settings.json'), settings);
+    const terminal = join(scratch.folder('tmp'), 'terminal.exp');
+    writeFileSync(terminal,
+      'spawn -noecho {*}$argv\nstty rows 50 columns 200 < $spawn_out(slave,name)\nset timeout 120\ninteract\n');
+    model.next({ text: 'Invented answer to keep.' });
+    const running = scratch.start('/usr/bin/expect',
+      [terminal, process.execPath, program, ...flags, '-i', 'Invented prompt to keep.'],
+      { ...options, env: { ...env, GEMINI_CLI_HOME: rewound, TERM: 'xterm-256color' }, timeoutMs: 180_000 });
+    let screen = '';
+    running.child.stdout?.on('data', (chunk: Buffer) => { screen = (screen + chunk.toString('utf8')).slice(-20_000); });
+    const shown = (): string => screen.replace(/\u001b\[[0-9;?]*[A-Za-z]/gu, ' ').replace(/ +/gu, ' ');
+    const shows = async (text: string): Promise<void> => {
+      if (!await waitFor(() => shown().includes(text), 30_000)) throw new Error(`no "${text}" on: ${shown().slice(-700)}`);
+      await new Promise(done => setTimeout(done, 1_500));
+    };
+    const keys = async (...parts: readonly string[]): Promise<void> => {
+      for (const part of parts) {
+        screen = '';
+        running.child.stdin?.write(part);
+        await new Promise(done => setTimeout(done, 1_000));
+      }
+    };
+    try {
+      await shows('Invented answer to keep.');
+      model.next({ text: 'Invented answer to take back.' });
+      await keys('Invented prompt to take back.', '\r');
+      await shows('Invented answer to take back.');
+      // Up picks the last prompt, and the first choice of the next question rewinds the conversation.
+      await keys('/rewind', '\r', '\u001b[A', '\r', '\r');
+      // The program puts the prompt that was taken back into the input line, which Control-U clears.
+      model.next({ text: 'Invented answer after the rewind.' });
+      await keys('\u0015', 'Invented prompt after the rewind.', '\r');
+      await shows('Invented answer after the rewind.');
+    } catch (error) {
+      rewindProblem = String(error).slice(0, 900);
+    }
+    running.kill();
+    await running.exit;
   }, 600_000);
 
   afterAll(async () => {
@@ -501,19 +596,56 @@ describe.runIf(ACTIVE)(`gemini cli ${GEMINI_VERSION}`, () => {
   });
 
   it('gives the reader no unknown row, each invented text one time and no value of a listed file', async () => {
+    // The control: the program itself wrote each value by each way, so the check of the store below can fail.
+    const rows = files().flatMap(linesOf);
+    const headless = messagesWith(rows, 'Invented headless attached prompt');
+    expect(silentWays({
+      // The program puts the name of the tool before the id of a call. It refuses to read or attach .env itself, so the
+      // key file stands for these two ways.
+      'read_file of shop.pem': [ofCall(rows, 'read_file__call_pem'), PEM_VALUE],
+      'shell: cat of .env': [ofCall(rows, 'run_shell_command__call_cat'), ENV_VALUE],
+      'grep_search of .env': [ofCall(rows, 'grep_search__call_grep'), ENV_VALUE],
+      'linked file shop.pem': [messagesWith(rows, 'Invented linked prompt.'), PEM_VALUE],
+      'headless attached file @shop.pem': [headless, PEM_VALUE],
+    })).toEqual([]);
     const stored = await storeAll('gemini-cli', places());
     try {
       expect(stored.sessions.map(one => one.unknown)).toEqual(stored.sessions.map(() => []));
       const read = stored.of('Invented resumed prompt.');
-      // A compaction writes the last messages again with new ids.
+      // A compaction writes the last messages again with new ids. All sessions of the run together: a copy in a second
+      // session would be a second time.
+      const times = (text: string): number => stored.sessions.reduce((sum, one) => sum + count(one, text), 0);
       for (const text of [
-        'Invented prompt one.', 'Invented answer one.', 'Invented answer two.', 'Invented prompt three.',
-        'Invented subagent prompt.', 'Invented cancelled prompt.', 'Invented large prompt.', 'Invented prompt after the compaction.',
-        'Invented resumed prompt.', 'Invented resumed answer.',
-      ]) expect([text, count(read, text)]).toEqual([text, 1]);
+        'Invented prompt one.', 'Invented answer one.', 'Invented answer two.', 'Invented text before the calls.',
+        'Invented prompt three.', 'Invented answer three.', 'Invented subagent prompt.', 'Invented answer after the subagent.',
+        'Invented cancelled prompt.', 'Invented large prompt.', 'Invented answer before the compaction.',
+        'Invented prompt after the compaction.', 'Invented answer after the compaction.', 'Invented resumed prompt.',
+        'Invented resumed answer.', 'Invented headless attached answer.', 'Invented headless prompt.',
+        'Invented headless answer.',
+      ]) expect([text, times(text)]).toEqual([text, 1]);
       expect(read.undone).toEqual([]);
-      expect([stored.holds(ENV_VALUE), stored.holds(PEM_VALUE)]).toEqual([false, false]);
+      // No file of the store holds a value. The prompt shows that the search finds what the store holds.
+      expect([stored.holds('Invented prompt one.'), stored.holds(ENV_VALUE), stored.holds(PEM_VALUE)])
+        .toEqual([true, false, false]);
       expect(linesOf(read.path).length).toBeGreaterThan(0);
+    } finally {
+      stored.remove();
+    }
+  });
+
+  it('marks the turn that a person took back with /rewind, and stores the next one', async () => {
+    expect(rewindProblem).toBe('');
+    const stored = await storeAll('gemini-cli', [join(rewound, '.gemini', 'tmp', '*', 'chats')]);
+    try {
+      expect(stored.sessions.map(one => one.unknown)).toEqual([[]]);
+      const read = stored.of('Invented prompt after the rewind.');
+      for (const text of [
+        'Invented prompt to keep.', 'Invented answer to keep.', 'Invented prompt to take back.',
+        'Invented answer to take back.', 'Invented prompt after the rewind.', 'Invented answer after the rewind.',
+      ]) expect([text, count(read, text)]).toEqual([text, 1]);
+      expect(read.undone.filter(text => text.startsWith('Invented')))
+        .toEqual(['Invented prompt to take back.', 'Invented answer to take back.']);
+      expect(linesOf(read.path).filter(row => row.$rewindTo !== undefined)).toHaveLength(1);
     } finally {
       stored.remove();
     }

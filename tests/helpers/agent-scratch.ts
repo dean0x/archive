@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, sep } from 'node:path';
 
@@ -36,6 +36,16 @@ export function assertScratchPath(path: string): void {
   const home = resolved(userInfo().homedir);
   const real = resolved(path);
   if (real === home || real.startsWith(home + sep)) throw new Error(`The harness stops: ${path} is in the real home folder`);
+}
+
+/**
+ * Link a program of this computer into a scratch folder. The programs of a run have the system folders only on their
+ * PATH and no network, so an agent that brings its own copy of ripgrep finds none.
+ */
+export function linkProgram(name: string, folder: string): void {
+  const found = (process.env.PATH ?? '').split(delimiter).map(path => join(path, name)).find(path => existsSync(path));
+  if (found === undefined) throw new Error(`The probe needs ${name} on the PATH of this computer.`);
+  symlinkSync(realpathSync(found), join(folder, name));
 }
 
 export interface Exit {

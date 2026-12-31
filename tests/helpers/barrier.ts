@@ -28,6 +28,12 @@ export function release(dir: string, point: string): void {
   writeFileSync(join(dir, `${point}.go`), '');
 }
 
+/** Child side: say that the point is reached, then block for a fixed time, with no release from the test. */
+export function pauseAt(dir: string, point: string, ms: number): void {
+  writeFileSync(join(dir, `${point}.reached`), '');
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 /** Child side: say that the point is reached, then block until the test releases it. */
 export function holdAt(dir: string, point: string, timeoutMs = RELEASE_TIMEOUT_MS): void {
   writeFileSync(join(dir, `${point}.reached`), '');

@@ -6,7 +6,6 @@ import { ERROR_MESSAGES, NAMES, err, ok, parseAgentKey, parseSessionId } from '@
 import type { ProjectRef } from '@internal/contract';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { sessionIdFor } from '../../archive/src/agents/identity.js';
-import { AGENT_TABLE } from '../../archive/src/agents/table.js';
 import { raiseWake } from '../../archive/src/agents/wake.js';
 import { claimOverflow, listQueue, raiseOverflow } from '../../archive/src/capture/queue.js';
 import { withLock } from '../../archive/src/lock.js';
@@ -17,6 +16,7 @@ import { runLifecycleCommand } from '../src/commands/run.js';
 import { registry } from '../src/registry.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { findHeader } from '../../archive/src/store/headers.js';
+import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
 import { thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
@@ -163,7 +163,7 @@ it('A managed project with Codex sessions stores none, before and after consent,
   writeFileSync(noConsent, JSON.stringify({ v: 1, all: true, bundle: '1.0.0', projects: {} }), { mode: 0o600 });
   const codex = parseAgentKey('codex');
   const stored = unwrap(sessionIdFor('reader', unwrap(codex), thread(1)));
-  const table = AGENT_TABLE.map(row => (row.key === 'codex' ? { ...row, active: true } : row));
+  const table = fixedTable('codex');
   const send = `${JSON.stringify({ archive: 1, agent: 'my-agent', session: 'run-42', folder: p.root })}\n` +
     `${JSON.stringify({ kind: 'prompt', text: 'one line' })}\n`;
 

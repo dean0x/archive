@@ -130,11 +130,11 @@ export async function dispatchHook(
 }
 
 /** The last guard of a hook process: work that does not end in time ends the process with no output. */
-function watched(output: Promise<string | undefined>): Promise<string | undefined> {
+function watched<T>(work: Promise<T>): Promise<T> {
   const handlerCount = registry.reduce((sum, entry) => sum + entry.handlers.length, 0);
   // Allow one extra budget for logs and dispatch.
   const watchdog = setTimeout(() => process.exit(0), (handlerCount + 1) * HANDLER_BUDGET_MS).unref();
-  return output.finally(() => clearTimeout(watchdog));
+  return work.finally(() => clearTimeout(watchdog));
 }
 
 export function runHook(event: string | undefined, input: Result<string>): Promise<string | undefined> {
@@ -180,22 +180,28 @@ async function startText(
   }
 }
 
-async function dispatchAgentHook(agent: string, input: Result<string>, context: AgentHookContext): Promise<string | undefined> {
+async function dispatchAgentHook(
+  agent: string, input: Result<string>, give: (text: string) => Promise<void>, context: AgentHookContext,
+): Promise<void> {
   const start = openAgentStart(agent, input, context);
-  if (!start.ok) return undefined;
-  const output = start.value.loadsText ? await startText(agent, start.value, context) : undefined;
+  if (!start.ok) return;
+  const text = start.value.loadsText ? await startText(agent, start.value, context) : undefined;
+  // The text is out before the worker starts, so a start that blocks or throws loses none of it.
+  if (text !== undefined) await give(text);
   try {
     start.value.wake();
   } catch {
-    // A worker that does not start is left to the next start. The text is ready, and stays.
+    // A worker that does not start is left to the next start.
   }
-  return output;
 }
 
-/** `hook SessionStart --agent <key>`: the start hook in another agent. It never reports why it gives nothing. */
+/**
+ * `hook SessionStart --agent <key>`: the start hook in another agent. `give` writes the text for the session. The hook
+ * never reports why it gives nothing.
+ */
 export function runAgentHook(
-  agent: string, input: Result<string>,
+  agent: string, input: Result<string>, give: (text: string) => Promise<void>,
   context: AgentHookContext = { env: process.env, cwd: () => process.cwd(), entry: process.argv[1] },
-): Promise<string | undefined> {
-  return watched(dispatchAgentHook(agent, input, context));
+): Promise<void> {
+  return watched(dispatchAgentHook(agent, input, give, context));
 }

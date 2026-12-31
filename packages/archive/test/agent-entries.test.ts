@@ -4,17 +4,20 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok } from '@internal/contract';
 import type { MachineEntry, ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OTHER_ID, initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
+import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
+import { spawnReadyChild } from '../../../tests/helpers/spawn.js';
 import { runGit } from '../../../tests/helpers/git.js';
+import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { coverNewAgents } from '../src/agents/decision.js';
 import { AGENT_TABLE } from '../src/agents/table.js';
-import type { AgentTable } from '../src/agents/table.js';
-import { entryNotes, leaveMachine, setUpEntries } from '../src/install/agent-entries.js';
+import { entryNotes, entryReport, leaveMachine, setUpEntries } from '../src/install/agent-entries.js';
 import type { EntryOutcome, SetupOptions } from '../src/install/agent-entries.js';
 import { install, uninstall } from '../src/install/install.js';
 import * as gitModule from '../src/git.js';
@@ -46,10 +49,7 @@ const newProject = (): ProjectRef => {
   return p;
 };
 
-/** A table in which the named agents are active too. */
-const table = (...keys: string[]): AgentTable =>
-  AGENT_TABLE.map(row => keys.includes(row.key) ? { ...row, active: true } : row);
-const ALL = table('codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli');
+const ALL = fixedTable('codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli');
 
 /** Each file of the scratch home counts as long unchanged, because the clock of the call is an hour ahead. */
 const LATER = () => Date.now() + 3_600_000;
@@ -102,8 +102,9 @@ const setUp = (over: Parameters<typeof options>[0] = {}, p = project) => states(
 
 const mcpValue = (key: string, nodePath = node) => ({ command: nodePath, args: [entry, 'mcp', '--agent', key] });
 const mcpText = (key: string, nodePath = node) => JSON.stringify(mcpValue(key, nodePath));
+/** The agents read `timeout` in milliseconds here, and we give a start hook five seconds. */
 const hookValue = (key: string, nodePath = node) =>
-  ({ hooks: [{ type: 'command', command: `'${nodePath}' '${entry}' hook SessionStart --agent ${key}` }] });
+  ({ hooks: [{ type: 'command', command: `'${nodePath}' '${entry}' hook SessionStart --agent ${key}`, timeout: 5_000 }] });
 /** Every file below the scratch home, with its bytes. */
 const snapshot = (): Record<string, string> => Object.fromEntries(
   readdirSync(home, { recursive: true, encoding: 'utf8', withFileTypes: true }).filter(found => !found.isDirectory())
@@ -161,7 +162,7 @@ describe('an entry for an agent with a folder', () => {
     expect(rows()[0]?.file).toBe(join(elsewhere, 'config.toml'));
   });
 
-  it('is added by the command of an agent with a JSON file, and by an insert when the program is not found', () => {
+  it('is inserted for each agent with a JSON file, and no program of theirs starts', () => {
     present('pi', 'qwen-code', 'gemini-cli');
     expect(setUp()).toMatchObject({ 'pi:mcp': 'added', 'qwen-code:mcp': 'added', 'qwen-code:hook': 'added',
       'gemini-cli:mcp': 'added', 'gemini-cli:hook': 'added' });
@@ -170,14 +171,12 @@ describe('an entry for an agent with a folder', () => {
       hooks: { SessionStart: [hookValue('qwen-code')] } });
     expect(json('gemini-cli').hooks.SessionStart).toEqual([hookValue('gemini-cli')]);
     expect(rows().map(row => `${row.agent} ${row.kind} ${row.way}`)).toEqual([
-      'pi mcp command', 'qwen-code mcp command', 'qwen-code hook insert', 'gemini-cli mcp command', 'gemini-cli hook insert',
+      'pi mcp insert', 'qwen-code mcp insert', 'qwen-code hook insert', 'gemini-cli mcp insert', 'gemini-cli hook insert',
     ]);
     expect(rows()[2]?.text).toBe(JSON.stringify(hookValue('qwen-code')));
-    expect(fakes.calls().map(call => call.argv)).toEqual([
-      ['mcp', 'add', 'archive', '--', node, entry, 'mcp', '--agent', 'pi'],
-      ['mcp', 'add', 'archive', node, '--', entry, 'mcp', '--agent', 'qwen-code'],
-      ['mcp', 'add', '-s', 'user', 'archive', node, '--', entry, 'mcp', '--agent', 'gemini-cli'],
-    ]);
+    expect(fakes.calls()).toEqual([]);
+    const inserted = AGENT_TABLE.filter(row => ['pi', 'qwen-code', 'gemini-cli'].includes(row.key));
+    expect(inserted.map(row => row.mcp)).toEqual(['insert', 'insert', 'insert']);
   });
 
   it('is inserted for both places of one file, with one backup of the first state', () => {
@@ -269,9 +268,9 @@ describe('an entry named archive that is there', () => {
   });
 
   it('is not ours when the program adds a field to it, and no row is made', () => {
-    present('codex', 'pi');
+    present('codex');
     fakes.mode({ extra: { trust: true } });
-    expect(setUp()).toMatchObject({ 'codex:mcp': 'failed', 'pi:mcp': 'failed' });
+    expect(setUp()['codex:mcp']).toBe('failed');
     expect(rows()).toEqual([]);
   });
 
@@ -335,8 +334,8 @@ describe('the conditions of a set up', () => {
   };
   beforeEach(() => present('codex', 'kimi-code'));
 
-  it('does nothing with the table of a release', () => {
-    nothing({ table: AGENT_TABLE });
+  it('does nothing with a table that has no other agent', () => {
+    nothing({ table: CLAUDE_ONLY });
   });
 
   it('does nothing for a project that is not on the list', () => {
@@ -494,7 +493,7 @@ describe('a row', () => {
     rmSync(oldEntry);
     expect(setUp()['codex:mcp']).toBe('repaired');
     expect(fakes.calls().at(-1)?.variables).toEqual({ CODEX_HOME: elsewhere });
-    expect(rows()[0]?.text).toBe(mcpText('codex'));
+    expect(rows()[0]?.text).toBe(JSON.stringify({ ...mcpValue('codex'), env: { CODEX_HOME: elsewhere } }));
   });
 
   it('keeps a changed value also with a gone path', () => {
@@ -547,17 +546,164 @@ describe('a row', () => {
   });
 });
 
+describe('an entry that carries the home folder of its agent', () => {
+  let moved: string;
+  beforeEach(() => { moved = scratch('codex-home-'); });
+  const there = () => ({ vars: { CODEX_HOME: moved } });
+  const movedConfig = () => join(moved, 'config.toml');
+  const config = () => readFileSync(movedConfig(), 'utf8');
+  const envLine = (env: object) => `env = ${JSON.stringify(env)}\n`;
+  const carrying = (nodePath = node) => codexEntry(nodePath, envLine({ CODEX_HOME: moved }));
+  const carryingText = (nodePath = node) => JSON.stringify({ ...mcpValue('codex', nodePath), env: { CODEX_HOME: moved } });
+
+  it('is added with the variable of Codex, which does not give it to our server', () => {
+    expect(setUp(there())['codex:mcp']).toBe('added');
+    expect(fakes.calls()[1]?.argv).toEqual(
+      ['mcp', 'add', 'archive', '--env', `CODEX_HOME=${moved}`, '--', node, entry, 'mcp', '--agent', 'codex']);
+    expect(config()).toBe(carrying());
+    expect(rows()[0]).toMatchObject({ file: movedConfig(), text: carryingText() });
+  });
+
+  it('holds no variable of an agent that gives it to our server, and no variable of another agent', () => {
+    const named = (name: string) => scratch(`${name}-home-`);
+    const vars = {
+      CODEX_HOME: moved, QWEN_HOME: named('qwen'), KIMI_CODE_HOME: named('kimi'), PI_CODING_AGENT_DIR: named('pi'),
+      GEMINI_CLI_HOME: named('gemini'),
+    };
+    mkdirSync(join(vars.GEMINI_CLI_HOME, '.gemini'));
+    expect(Object.values(setUp({ vars })).every(state => state === 'added')).toBe(true);
+    expect(rows().map(row => [row.agent, row.kind, (JSON.parse(row.text) as { env?: object }).env])).toEqual([
+      ['codex', 'mcp', { CODEX_HOME: moved }], ['pi', 'mcp', undefined], ['kimi-code', 'mcp', undefined],
+      ['qwen-code', 'mcp', undefined], ['qwen-code', 'hook', undefined], ['gemini-cli', 'mcp', undefined],
+      ['gemini-cli', 'hook', undefined],
+    ]);
+  });
+
+  it.each<[string, () => string]>([
+    ['no variable', () => codexEntry()],
+    ['another value', () => codexEntry(node, envLine({ CODEX_HOME: home }))],
+    ['another variable', () => codexEntry(node, envLine({ OTHER_HOME: moved }))],
+    ['a second variable', () => codexEntry(node, envLine({ CODEX_HOME: moved, OTHER_HOME: moved }))],
+  ])('is not ours, with %s, where this environment gives one', (_name, content) => {
+    writeFileSync(movedConfig(), content());
+    expect(setUp(there())['codex:mcp']).toBe('not-ours');
+    expect([config(), rows()]).toEqual([content(), []]);
+  });
+
+  it('is not ours with a variable that this environment does not give', () => {
+    present('codex');
+    writeFileSync(fileOf('codex'), codexEntry(node, envLine({ CODEX_HOME: moved })));
+    expect(setUp()['codex:mcp']).toBe('not-ours');
+    expect(rows()).toEqual([]);
+  });
+
+  it('gets its row and no other write when it is what we would write', () => {
+    writeFileSync(movedConfig(), carrying());
+    expect(setUp(there())['codex:mcp']).toBe('adopted');
+    expect([config(), rows()[0]?.text]).toEqual([carrying(), carryingText()]);
+  });
+
+  it('is repaired after a gone path by a run with no variable, and keeps the variable', () => {
+    const old = file(join(scratch('old-'), 'node'));
+    expect(setUp({ ...there(), source: { node: old, entry } })['codex:mcp']).toBe('added');
+    rmSync(old);
+    expect(setUp()['codex:mcp']).toBe('repaired');
+    expect([config(), rows()[0]?.text]).toEqual([carrying(), carryingText()]);
+  });
+
+  it('gets the new text when a repair stopped after the file', () => {
+    const old = file(join(scratch('old-'), 'node'));
+    expect(setUp({ ...there(), source: { node: old, entry } })['codex:mcp']).toBe('added');
+    rmSync(old);
+    writeFileSync(movedConfig(), carrying());
+    expect(setUp()['codex:mcp']).toBe('repaired');
+    expect([config(), rows()[0]?.text]).toEqual([carrying(), carryingText()]);
+  });
+
+  it('is removed by a run with no variable', () => {
+    setUp(there());
+    expect(config()).toBe(carrying());
+    expect(unwrap(leaveMachine(project, options()))).toEqual([]);
+    expect([config().includes('mcp_servers'), rows()]).toEqual([false, []]);
+  });
+
+  it('stays at a removal and at a repair when its value was changed', () => {
+    const old = file(join(scratch('old-'), 'node'));
+    expect(setUp({ ...there(), source: { node: old, entry } })['codex:mcp']).toBe('added');
+    const changed = codexEntry(old, envLine({ CODEX_HOME: home }));
+    writeFileSync(movedConfig(), changed);
+    rmSync(old);
+    expect(setUp()['codex:mcp']).toBe('not-ours');
+    expect(unwrap(leaveMachine(project, options()))).toEqual(
+      [`The MCP entry of Codex in ${movedConfig()} was changed, so it stays.`]);
+    expect(config()).toBe(changed);
+  });
+
+  it('is put back at init with the variable', () => {
+    setUp(there());
+    writeFileSync(movedConfig(), 'a = 1\n');
+    expect(setUp({ ...there(), putBack: true, noWait: true })['codex:mcp']).toBe('added');
+    expect(config()).toBe(`a = 1\n${carrying()}`);
+  });
+
+  it('is known by doctor, which names the variable in the command to add it by hand', () => {
+    const report = () => entryReport(project, options(there()));
+    expect(entryNotes(project, options({ ...there(), path: empty }))).toEqual([
+      `Codex has no entry of this tool. To add it, run: codex mcp add archive --env CODEX_HOME='${moved}' -- ` +
+      `'${node}' '${entry}' mcp --agent codex`,
+    ]);
+    writeFileSync(movedConfig(), carrying());
+    expect(report().words['codex']).toEqual({ mcp: 'ours' });
+    setUp(there());
+    expect(report().words['codex']).toEqual({ mcp: 'ours' });
+  });
+});
+
 describe('a backup that no row names', () => {
   it('is named by doctor with its path', () => {
     present('kimi-code');
     writeFileSync(backupOf('kimi-code'), 'old', { mode: 0o600 });
-    expect(entryNotes(project, options())).toEqual([`A backup that no entry names stays: ${backupOf('kimi-code')}`]);
+    expect(entryNotes(project, options())).toEqual([
+      `A backup that no entry names stays, and it can stop a new entry. If you do not need it, move it away: ${
+        backupOf('kimi-code')}`,
+    ]);
+  });
+
+  it.each(['pi', 'qwen-code', 'gemini-cli'] as const)('stops a new entry of %s, and no byte changes', key => {
+    present(key);
+    writeFileSync(fileOf(key), '{}\n');
+    writeFileSync(backupOf(key), '{"theme":"older"}\n', { mode: 0o600 });
+    const before = snapshot();
+    expect(setUp()[`${key}:mcp`]).toBe('no-way');
+    expect(snapshot()).toEqual(before);
+    expect([rows(), fakes.calls()]).toEqual([[], []]);
   });
 
   it('gives no line for an agent that is not active', () => {
     present('kimi-code');
     writeFileSync(backupOf('kimi-code'), 'old', { mode: 0o600 });
-    expect(entryNotes(project, options({ table: AGENT_TABLE }))).toEqual([]);
+    expect(entryNotes(project, options({ table: CLAUDE_ONLY }))).toEqual([]);
+  });
+});
+
+describe('a settings file with a comment', () => {
+  it.each([
+    ['pi', 'Pi', ['mcp']], ['kimi-code', 'Kimi Code', ['mcp']],
+    ['qwen-code', 'Qwen Code', ['mcp', 'hook']], ['gemini-cli', 'Gemini CLI', ['mcp', 'hook']],
+  ] as const)('gets no entry of %s, keeps each byte, and the person is told to add it', (key, product, kinds) => {
+    present(key);
+    writeFileSync(fileOf(key), '// Mine.\n{\n  "theme": "dark"\n}\n');
+    const before = snapshot();
+
+    const outcomes = setUp();
+
+    expect.soft(outcomes).toMatchObject(Object.fromEntries(kinds.map(kind => [`${key}:${kind}`, 'no-way'])));
+    // The snapshot holds each file of the home with its bytes, so a backup would be one more.
+    expect.soft([snapshot(), rows(), fakes.calls()]).toEqual([before, [], []]);
+    expect.soft(entryNotes(project, options())).toEqual(kinds.map(kind => (kind === 'mcp'
+      ? `${product} has no entry of this tool. To add it, add this to ${fileOf(key)}: {"mcpServers":{"archive":${mcpText(key)}}}`
+      : `${product} has no start hook of this tool. To add it, add this to hooks.SessionStart in ${fileOf(key)}: ${
+        JSON.stringify(hookValue(key))}`)));
   });
 });
 
@@ -593,17 +739,6 @@ describe('an entry that the person took out, at init', () => {
     expect(putBack()['kimi-code:mcp']).toBe('added');
 
     expect(rows().filter(row => row.agent === 'kimi-code')).toEqual([expect.objectContaining({ backup: backupOf('kimi-code') })]);
-  });
-
-  it('keeps the name of the backup when the program of the agent adds the entry now', () => {
-    present('pi');
-    writeFileSync(fileOf('pi'), kimiBefore);
-    expect(putBack({ path: empty })['pi:mcp']).toBe('added');
-    writeFileSync(fileOf('pi'), kimiBefore);
-
-    expect(putBack()['pi:mcp']).toBe('added');
-
-    expect(rows()).toEqual([expect.objectContaining({ agent: 'pi', way: 'command', backup: backupOf('pi') })]);
   });
 
   it('puts the start hook back next to an MCP entry that was changed, which stays byte for byte', () => {
@@ -691,6 +826,60 @@ describe('an entry that the person took out, at init', () => {
     expect(setUp()).toMatchObject({ 'codex:mcp': 'kept', 'kimi-code:mcp': 'kept' });
 
     expect(snapshot()).toEqual(before);
+  });
+});
+
+describe('two runs of two projects at the same time', () => {
+  const child = fileURLToPath(new URL('../../../tests/helpers/entries-child.ts', import.meta.url));
+  /** The second run gets this long to finish while the first one is in its change. It is below the wait for the lock. */
+  const HELD_MS = 1_000;
+
+  it('hold no lock of the machine file while a program of an agent runs', () => {
+    present('codex');
+    const other = { agent: 'kimi-code', kind: 'mcp', way: 'insert', file: '/invented/a.json', text: '{}', backup: null } as const;
+    const writes: boolean[] = [];
+    // A write of another row needs the lock, so it fails when the run holds it.
+    expect(setUp({ onProgram: () => writes.push(setEntry(other, home).ok) })['codex:mcp']).toBe('added');
+    expect(writes).toEqual([true, true, true]);
+  });
+
+  it.each<[string, string | undefined]>([
+    ['a settings file that is there', '{"theme":"dark"}\n'],
+    ['no settings file', undefined],
+  ])('leave the MCP entry, the start hook and both rows, with %s', async (_name, before) => {
+    present('qwen-code');
+    if (before !== undefined) writeFileSync(fileOf('qwen-code'), before);
+    const other = newProject();
+    writeFileSync(join(other.root, NAMES.dataDir, NAMES.project), projectBytes(OTHER_ID));
+    const second = unwrap(checkActiveProject(other.root));
+    unwrap(coverNewAgents(second, 'hook', { table: ALL }));
+    unwrap(listProject(second, home));
+    const barrier = makeBarrier();
+    made.push(barrier);
+    const start = (name: string, root: string) => spawnReadyChild(
+      process.execPath, [child, home, root, node, entry, barrier, name], 'ready\n', home, BARRIER_CHILD_KILL_MS);
+
+    const one = start('first', project.root);
+    await waitForReach(barrier, 'first');
+    const two = start('second', other.root);
+    expect(await two.ready).toBe(true);
+    await Promise.race([two.exit, new Promise(done => setTimeout(done, HELD_MS))]);
+    release(barrier, 'first');
+    expect([await one.exit, await two.exit]).toEqual([0, 0]);
+
+    const outcomes = ['first', 'second']
+      .flatMap(name => JSON.parse(readFileSync(join(barrier, `${name}.json`), 'utf8')) as EntryOutcome[]);
+    expect(outcomes.filter(outcome => outcome.state !== 'added' && outcome.state !== 'kept')).toEqual([]);
+    expect(json('qwen-code')).toEqual({
+      ...(before === undefined ? {} : { theme: 'dark' }),
+      mcpServers: { archive: mcpValue('qwen-code') }, hooks: { SessionStart: [hookValue('qwen-code')] },
+    });
+    expect(rows().map(row => `${row.kind} ${row.text}`).sort()).toEqual(
+      [`hook ${JSON.stringify(hookValue('qwen-code'))}`, `mcp ${mcpText('qwen-code')}`]);
+    if (before !== undefined) {
+      expect(readFileSync(backupOf('qwen-code'), 'utf8')).toBe(before);
+      expect(rows().map(row => row.backup)).toEqual([backupOf('qwen-code'), backupOf('qwen-code')]);
+    }
   });
 });
 
@@ -796,7 +985,7 @@ describe('the removal of the last project', () => {
 
   it('removes the entries of an agent that is not active any more', () => {
     full();
-    expect(leave(project, { table: AGENT_TABLE })).toEqual([]);
+    expect(leave(project, { table: CLAUDE_ONLY })).toEqual([]);
     expect(rows()).toEqual([]);
   });
 
@@ -932,9 +1121,16 @@ describe('a project that stops being served during a set up', () => {
     expect([existsSync(fileOf(key)), rows()]).toEqual([false, []]);
   });
 
+  /** A person edits the machine file. Our own writers wait for the set up, so only such an edit can come here. */
+  const takenOffByHand = (): void => {
+    const path = join(home, NAMES.machineDir, NAMES.machineFile);
+    const machine = JSON.parse(readFileSync(path, 'utf8')) as object;
+    writeFileSync(path, `${JSON.stringify({ ...machine, projects: [] })}\n`, { mode: 0o600 });
+  };
+
   it.each([
     ['is uninstalled', (): void => { unwrap(uninstall(project)); }],
-    ['leaves the list', (): void => { unwrap(unlistProject(project, home)); }],
+    ['is taken off the list by hand', takenOffByHand],
   ])('writes no insert when the project %s before the rename, and keeps no backup', (_name, act) => {
     present('kimi-code');
     writeFileSync(fileOf('kimi-code'), '{"theme":"dark"}\n');

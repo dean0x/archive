@@ -5,6 +5,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+This is the curation library of Archive 0.3.0. That version of the `archive` command works with Codex, Pi, Kimi Code, Qwen Code and Gemini CLI, and it stores their sessions. Only Claude Code writes the lessons. A person who uses only Codex gets history and search from `archive`, but no new lessons yet.
+
+**What an update does in a project that already uses the library**
+
+- The library reads no session file of an agent, and it writes nothing into the settings of an agent. The `archive` command does that.
+- If `archive` stored sessions of other agents in the project, the curator also sends excerpts of them to the model through Claude Code.
+
+**Leave an agent out**
+
+In the file `archive/agents.json` in the store, add the name of the agent to the field `off`, for example `{"v":1,"agents":{},"off":["gemini-cli"]}`. The curator then sends no text of the stored sessions of this agent. Notes that exist stay. The file counts for one project only.
+
+**Go back to 0.2.0**
+
+Install `@dean0x/curation@0.2.0`. Its `status` and its note worker passed on a store that Archive 0.3.0 wrote. It does not read the field `off`, and it does not know which agent a stored session is from. So it can send stored messages and answers of the other agents to the model, also of an agent that was off. To prevent this, first remove those sessions with `archive forget`, as [Go back to 0.2.5](https://github.com/dean0x/archive/blob/main/docs/commands.md#go-back-to-025) says.
+
+This version passed `status`, the note worker and notes checks with stand-alone projects of Archive 0.2.3 and 0.2.5.
+
 ### Added
 
 - `openRunnerNote` gives the line that `init` prints while no program is set to write the lessons.
@@ -17,7 +36,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A hook that has no time left to start the worker counts the skipped start. A fault of that write changes nothing for the hook.
 - A worker that a hook starts gets `CODEX_HOME`.
 - `promote` also writes the skill to `.agents/skills/<name>/SKILL.md`, the folder that other agents read. It never changes a file that is there, and its report says what happened to the second file.
-- `status` says what waits among the sessions of other agents: older sessions that `archive init` adds, sessions with too many events, and rows that this version cannot read. No other agent is active in this version, so these lines do not show yet.
+- `status` says what waits among the sessions of other agents: older sessions that `archive init` adds, sessions with too many events, and rows that this version cannot read.
 - `status` names the second file of each promoted skill that a purge left.
 
 ### Changed

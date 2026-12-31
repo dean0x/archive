@@ -15,6 +15,8 @@ import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall, ModelRequest } from '../../../../tests/helpers/fake-model.js';
 import { connectKimi } from '../../../../tests/helpers/kimi-server.js';
 import { connectPi } from '../../../../tests/helpers/pi-rpc.js';
+import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
+import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { count, shop, stored, textOf } from '../../../../tests/helpers/probe-shop.js';
 import type { Shop } from '../../../../tests/helpers/probe-shop.js';
 
@@ -34,6 +36,28 @@ const LAST = [
   ['red', 'Invented answer of the first run.'], ['green', 'Invented answer with no call.'],
   ['blue', 'Invented answer before the stop.'], ['blue', 'Invented answer after the stop.'],
 ] as const;
+const LAST_TESTS = LAST.map(([name, text]) => `stores the last turn of each run in ${name}: ${text}`);
+
+/** The tests of this file that prove a check of each agent. Their reader probe proves the other checks. */
+const KIMI_SUITE = 'kimi code 2.11.0 with the archive server';
+const PI_SUITE = 'pi 1.12.0 with the archive server';
+const TWO = 'serves each of two open projects its own store';
+const CLAIMS: readonly AgentClaim[] = [{
+  agent: 'pi', version: '1.12.0', signedIn: false,
+  checks: {
+    wake: inSuite(PI_SUITE, 'takes the words of our entry, and connects to our server', TWO, ...LAST_TESTS,
+      'stores a run that ended before our server worked, at a later run in its project'),
+    wayOut: inSuite(PI_SUITE, 'sends the model no whole instructions of the server, so a lesson comes with the first search'),
+  },
+}, {
+  agent: 'kimi-code', version: '2.11.0', signedIn: false,
+  checks: {
+    wake: inSuite(KIMI_SUITE, 'keeps mcp.json valid with our entry added, and starts our server from it', TWO, ...LAST_TESTS),
+    wayOut: inSuite(KIMI_SUITE, 'sends the model no instructions of the server, so a lesson comes with the first search'),
+  },
+}];
+startProof(CLAIMS);
+afterAll(({}, file) => recordProof(CLAIMS, file));
 const MOVED = 'Invented answer of a moved home.';
 const QUICK = 'Invented answer of a quick run.';
 
@@ -204,18 +228,14 @@ describe.runIf(ACTIVE)('pi 1.12.0 with the archive server', () => {
       baseUrl: model.url, api: 'openai-completions', apiKey: 'invented-key', models: [{ id: 'invented-model' }],
     } } }));
     copyFileSync(join(home, 'models.json'), join(moved, 'models.json'));
-    // The product adds the entry with the program `pi` from the PATH, and the scratch PATH holds no Node.
-    const shims = scratch.folder('shims');
-    writeFileSync(join(shims, 'pi'), `#!/bin/sh\nexec '${process.execPath}' '${program}' "$@"\n`, { mode: 0o700 });
     shops = threeShops(scratch.home, 'pi');
     const { red, blue, green } = shops;
     // The run with a moved home has a project of its own: the worker of a project keeps the variables of its start.
     const fourth = shop('white', FOURTH_ID, scratch.home, 'pi');
     white = fourth;
     const env = scratch.env({ PI_OFFLINE: '1', PI_TELEMETRY: '0' });
-    const withPi = (over: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({ ...over, PATH: `${shims}:${String(over['PATH'])}` });
     const bin = activeBin(scratch.folder('bin'), 'pi');
-    added = addEntry(red, 'pi', withPi(env), bin);
+    added = addEntry(red, 'pi', env, bin);
     const movedEnv = { ...env, PI_CODING_AGENT_DIR: moved };
     const add = await scratch.run(process.execPath,
       [program, 'mcp', 'add', NAMES.mcpServer, '--', process.execPath, bin, 'mcp', '--agent', 'pi'],

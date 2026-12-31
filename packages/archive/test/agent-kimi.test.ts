@@ -1,5 +1,5 @@
 import {
-  appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  appendFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { parseAgentKey } from '@internal/contract';
@@ -453,6 +453,30 @@ describe('the notice of a task', () => {
   });
 });
 
+describe('the notice of a command of the person that moved to the background', () => {
+  const backgrounded = (value: string): Raw => user(value, { kind: 'injection', variant: 'shell_command_backgrounded' });
+  /** The notice as Kimi Code writes it: the facts of the task, then the output so far to the end of the text. */
+  const HEAD = 'task_id: bash-ab12cd34\nstatus: running\nautomatic_notification: true';
+  const MARK = '\n\nforeground_output:\n';
+
+  it.each(['cat .env && npm run dev', 'npm run dev'])('keeps no output of %s', async command => {
+    const output = `shop host is blue-horse${MARK}shop port is red-fox\n[foreground output truncated]`;
+
+    await ingest(session([shellInput(command), backgrounded(`${HEAD}${MARK}${output}`)]));
+
+    expect([stored('blue-horse'), stored('red-fox')]).toEqual([false, false]);
+    expect(texts()[1]).toBe(`${HEAD}${MARK}${NO_CALL_DROP}`);
+  });
+
+  it('keeps such a text in a prompt of the person', async () => {
+    const typed = `Why does the notice end so?${MARK}Invented typed text.`;
+
+    await ingest(session([user(typed)]));
+
+    expect(texts()).toEqual([typed]);
+  });
+});
+
 /** Two turns, with an injected message in the second one. */
 const twoTurns = (): Raw[] => [
   user('Invented one.'), answer('Invented answer one.'), user('Invented two.'), injection('Invented date.'),
@@ -758,6 +782,16 @@ describe('the list of the Kimi Code sessions', () => {
     const [found] = sessions;
     expect(found && unwrap(reader().head(found, key()))).toEqual({ nativeId: SESSION, folder: p.root, startedAt: AT, parents: [] });
     expect(found && reader().source(found, key()).ok).toBe(true);
+  });
+
+  it('names the two files beside a session that its start is read from', () => {
+    session([user('Invented.')]);
+
+    const [found] = listed().sessions;
+
+    // A listed file has the real path of its place; the index is named from the place as it was given.
+    expect(found && reader().besideFiles?.(found))
+      .toEqual([join(realpathSync(sessionDir()), 'state.json'), join(home, 'session_index.jsonl')]);
   });
 
   it('names the original of a fork as its parent', () => {

@@ -4,6 +4,7 @@ import { DECISION_LIST_MAX, NAMES, SOURCE_KEYS, ok } from '@internal/contract';
 import type { AgentDecision, DecisionFile, ProjectRef, Result } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PROJECT_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { readResults, tableMismatches } from '../../../tests/helpers/probe-results.js';
 import { coverAllAgents, coverNewAgents, decide, readDecision } from '../src/agents/decision.js';
 import type { SessionStart } from '../src/agents/decision.js';
 import { AGENT_TABLE, activeVariables, sessionPlaces } from '../src/agents/table.js';
@@ -30,9 +31,13 @@ const rowOf = (key: AgentRow['key']): AgentRow => {
   if (row === undefined) throw new Error(`no row ${key}`);
   return row;
 };
-/** A table where the given agents are active, as a later version will have it. */
+/** A table with exactly the given agents active, whatever the released table has. */
 const tableWith = (...keys: AgentRow['key'][]): readonly AgentRow[] => AGENT_TABLE.map(row => ({ ...row, active: keys.includes(row.key) }));
 const TWO = tableWith('claude-code', 'codex');
+/** The agents that are active in this version. */
+const ACTIVE_AGENTS: readonly AgentRow['key'][] = ['claude-code', 'codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli'];
+/** An agent with five passes whose row stays inactive, with the reason. */
+const HELD_BACK: Partial<Readonly<Record<AgentRow['key'], string>>> = {};
 
 const entry = (scope: AgentDecision['scope'], since = SINCE): AgentDecision => ({ since, scope });
 const decisionOf = (agents: Record<string, AgentDecision>, off: string[] = []): DecisionFile => ({ v: 1, agents, off });
@@ -56,9 +61,15 @@ const code = (result: Result<unknown>): string => result.ok ? 'ok' : result.erro
 const firstWorker = (table = TWO) => coverNewAgents(p, 'hook', { table, clock });
 
 describe('the agent table', () => {
-  it('has one row for each source key, and only Claude Code is active', () => {
+  it('has one row for each source key, and the named agents are active', () => {
     expect(AGENT_TABLE.map(row => row.key)).toEqual([...SOURCE_KEYS]);
-    expect(AGENT_TABLE.filter(row => row.active).map(row => row.key)).toEqual(['claude-code']);
+    expect(AGENT_TABLE.filter(row => row.active).map(row => row.key)).toEqual(ACTIVE_AGENTS);
+  });
+
+  // The one exception is Claude Code: it has no probe, as the tests of this repository are its proof.
+  it('has an active row exactly where the probes gave five passes, with Claude Code as the one exception', () => {
+    expect(tableMismatches(AGENT_TABLE, readResults(), HELD_BACK)).toEqual([]);
+    expect(readResults().map(one => one.agent)).not.toContain('claude-code');
   });
 
   it('has no missing way, place or folder in an active row', () => {
@@ -69,7 +80,7 @@ describe('the agent table', () => {
   });
 
   it('names the variables of the active rows only', () => {
-    expect(activeVariables()).toEqual([NAMES.claudeConfigDirEnv]);
+    expect(activeVariables(tableWith('claude-code'))).toEqual([NAMES.claudeConfigDirEnv]);
     expect(activeVariables(TWO)).toEqual([NAMES.claudeConfigDirEnv, 'CODEX_HOME']);
   });
 

@@ -120,6 +120,12 @@ function withoutNulls(text: string): string {
   }
 }
 
+/**
+ * The words of Codex 0.180.0 for a request that the provider answers with 401, for example after a sign-in expired. They
+ * count only at the start of the words of a turn that failed: the text after them comes from the provider.
+ */
+const CODEX_REFUSED_SIGN_IN = /^unexpected status 401 Unauthorized:/u;
+
 export function readCodexOutput(stdout: string, exitCode: number | null): RunOutput {
   const lines = stdout.split('\n').map(line => ({ line, event: parseObject(line) }));
   const events = lines.flatMap(({ event }) => event === undefined ? [] : [event]);
@@ -134,7 +140,8 @@ export function readCodexOutput(stdout: string, exitCode: number | null): RunOut
     const words = failures.length > 0
       ? failures.map(({ error }) => isObject(error) ? textOf(error.message) : '')
       : [...ofType('error').map(event => textOf(event.message)), ...lines.flatMap(({ line, event }) => event === undefined ? line : [])];
-    return { usage, result: failureOf(words.join('\n')) };
+    const refused = failures.length > 0 && words.some(text => CODEX_REFUSED_SIGN_IN.test(text));
+    return { usage, result: refused ? curationErr('CURATION_SIGNED_OUT') : failureOf(words.join('\n')) };
   }
   const last = ofType('item.completed').flatMap(({ item }) => isObject(item) && item.type === 'agent_message' ? [item.text] : []).at(-1);
   if (turns.length !== 1 || typeof last !== 'string') return { usage, result: noAnswerText() };

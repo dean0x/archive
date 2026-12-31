@@ -2,13 +2,17 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, rmdirSync, sy
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMES } from '@internal/contract';
-import { expect, it } from 'vitest';
+import { afterAll, expect, it } from 'vitest';
 import { emptyRoot, initializedRoot, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
+import { recordWorkersUrl, workersEnded } from '../../../tests/helpers/built-bin.js';
 import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 
 const BIN = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const CLEAN = { kind: 'clean', status: 0, stdout: '', stderr: '' };
+
+// The test home, with every project of this file, goes after the last test.
+afterAll(workersEnded);
 
 function setup() {
   const root = initializedRoot(true);
@@ -26,7 +30,7 @@ function setup() {
     hook_event_name: 'SessionStart', session_id: PROJECT_ID, source: 'startup',
     transcript_path: transcriptPath(PROJECT_ID, join(home, NAMES.claudeDir)),
   });
-  const invoke = (args: readonly string[], path: string | null = consent) => spawnWithStdin(process.execPath, [BIN, ...args], {
+  const invoke = (args: readonly string[], path: string | null = consent) => spawnWithStdin(process.execPath, ['--import', recordWorkersUrl(), BIN, ...args], {
     cwd: root, input: payload, env: {
       ...process.env, HOME: home, NODE_COMPILE_CACHE: undefined, NODE_DISABLE_COMPILE_CACHE: undefined,
       [NAMES.claudeProjectDirEnv]: root, [NAMES.consentFileEnv]: path ?? undefined,

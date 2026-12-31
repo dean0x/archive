@@ -163,12 +163,15 @@ export interface ItemCommandArgs {
   readonly itemId: ItemId;
 }
 
-/** One item id: validated with the core parse before any store is opened. */
+/**
+ * One item id: validated with the core parse before any store is opened. An id of a wrong form is a wrong argument of
+ * the person, not the code of a stored row.
+ */
 const parseItemArgs = (input: unknown): ShellResult<ItemCommandArgs> => {
   const args = positional(input, 1);
   if (!args.ok) return args;
   const itemId = parseItemId(args.value[0]);
-  return itemId.ok ? ok(Object.freeze({ itemId: itemId.value })) : itemId;
+  return itemId.ok ? ok(Object.freeze({ itemId: itemId.value })) : err('BAD_INPUT');
 };
 
 interface StoredView {

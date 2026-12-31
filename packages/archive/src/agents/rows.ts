@@ -114,13 +114,14 @@ export function isListedAddress(address: string, folder: string): boolean {
 /**
  * An agent puts a file that the person attaches into the message, after a `header` that names its path or address. For
  * a listed file the text is cut from there to the last `end` mark, or to the end of the text where the form has no mark.
- * `header` is a global pattern with the path as its first group.
+ * `header` is a global pattern with the path as its first group. A header that gives no path counts as a listed file.
  */
 export function withoutListedFiles(text: string, folder: string, header: RegExp, end?: string): string {
   let judged = 0;
   for (const found of text.matchAll(header)) {
     judged += 1;
-    if (judged <= MAX_ATTACHED && !isListedAddress(found[1] as string, folder)) continue;
+    const path = found[1];
+    if (judged <= MAX_ATTACHED && path !== undefined && !isListedAddress(path, folder)) continue;
     return cutToLast(text, found.index + found[0].length, LISTED_FILE_DROP, end === undefined ? [] : [end]);
   }
   return text;

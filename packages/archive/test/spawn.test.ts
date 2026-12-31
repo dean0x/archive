@@ -10,10 +10,9 @@ import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
 import { acquireWorkerPid, releaseWorkerPid, touchWorkerPid, workerPidState } from '../src/capture/pid.js';
 import { parseStartReason, spawnWorker, startRights, workerEnv } from '../src/capture/spawn.js';
-import { AGENT_TABLE } from '../src/agents/table.js';
+import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 
-/** A table where Codex is active too, as a later version will have it. */
-const WITH_CODEX = AGENT_TABLE.map(row => ({ ...row, active: row.active || row.key === 'codex' }));
+const WITH_CODEX = fixedTable('codex');
 
 let p: ProjectRef;
 beforeEach(() => { p = unwrap(checkActiveProject(initializedRoot())); });
@@ -56,7 +55,7 @@ describe('spawnWorker', () => {
       [NAMES.projectRootEnv]: '/elsewhere', [NAMES.internalEnv]: '0', [NAMES.startReasonEnv]: 'command',
       CODEX_HOME: '/home/u/.codex-alt',
     };
-    expect(workerEnv(env, p.root, 'hook')).toEqual({
+    expect(workerEnv(env, p.root, 'hook', CLAUDE_ONLY)).toEqual({
       PATH: '/usr/bin', HOME: '/home/u', TMPDIR: '/tmp/x', LANG: 'C', [NAMES.claudeProjectDirEnv]: p.root,
       [NAMES.claudeConfigDirEnv]: '/home/u/.claude-alt', [NAMES.internalEnv]: '1', [NAMES.projectRootEnv]: p.root,
       [NAMES.startReasonEnv]: 'hook',

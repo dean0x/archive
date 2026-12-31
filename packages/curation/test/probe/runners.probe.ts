@@ -9,6 +9,7 @@ import type { Scratch } from '../../../../tests/helpers/agent-scratch.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelRequest, Reply } from '../../../../tests/helpers/fake-model.js';
 import { SYSTEM_PROMPT, packBatch } from '../../src/core/curator-io.js';
+import { costsNothing } from '../../src/core/daily-budget.js';
 import type { PackedBatch } from '../../src/core/curator-io.js';
 import type { ShellResult } from '../../src/core/errors.js';
 import { parseCuratorModel } from '../../src/core/model.js';
@@ -36,6 +37,9 @@ const PROVIDER = 'fake';
 const MODEL = 'invented-model';
 const MARKER = 'zq-invented-probe-event';
 const GOOD: Reply = { text: '{"deltas":[]}' };
+/** Enough replies for the retries of one call. */
+const REFUSALS = 20;
+const REFUSED_BODY = JSON.stringify({ error: { message: 'Invented refusal.', type: 'invalid_request_error', code: 'invented' } });
 /** The limits of one model call. */
 const LIMITS = { runMs: 60_000, killMs: 5_000 };
 const PROXY_NAMES = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].flatMap(name => [name, name.toLowerCase()]);
@@ -138,6 +142,8 @@ describe.runIf(ACTIVE)(`codex ${CODEX_VERSION} as a runner`, () => {
   let toolResult: ShellResult<unknown>;
   let toolLog: Readonly<Record<string, unknown>>;
   let ownResult: ShellResult<unknown>;
+  const refusals: { readonly result: ShellResult<unknown>; readonly log: Readonly<Record<string, unknown>> }[] = [];
+  const refusalWords: string[] = [];
   let first: ModelRequest | undefined;
   let own: ModelRequest | undefined;
   const batch = batchOf(`Never mock the store ${MARKER}.`);
@@ -176,6 +182,24 @@ describe.runIf(ACTIVE)(`codex ${CODEX_VERSION} as a runner`, () => {
     model.next(GOOD);
     ownResult = await call(probe, batch, { spawn: probe.startWith(['-c', `openai_base_url="${model.url}"`]) });
     own = modelRequests(probe)[before];
+    // A sign-in that the provider refuses: the status command passes, and each model request gets 401.
+    // Each body has a server of its own, so no reply of an earlier call is left in its queue.
+    for (const body of [REFUSED_BODY, '']) {
+      const refusing = await startFakeModel('Invented side answer.', { toolless: true });
+      refusing.next(...Array<Reply>(REFUSALS).fill({ status: 401, text: body }));
+      const started = probe.startWith(['-c', `openai_base_url="${refusing.url}"`]);
+      let output = '';
+      const refused = await call(probe, batch, {
+        spawn: (file, args, options) => {
+          const child = started(file, args, options);
+          child.stdout?.on('data', (chunk: Buffer) => void (output += chunk.toString('utf8')));
+          return child;
+        },
+      });
+      await refusing.close();
+      refusals.push({ result: refused, log: lastLogLine(probe) });
+      refusalWords.push(output);
+    }
   }, 600_000);
 
   afterAll(async () => closeProbe(probe));
@@ -214,6 +238,21 @@ describe.runIf(ACTIVE)(`codex ${CODEX_VERSION} as a runner`, () => {
     expect(ownResult).toEqual({ ok: true, value: [] });
     expect(own?.body.model).toBe(CODEX_DRAFT.defaultModel);
     expect(toolsOf(own?.body ?? {}), 'the tools of the request').toEqual([]);
+  });
+
+  it('counts a refused sign-in as signed out, at no cost of the day', () => {
+    // The words that the reader of Codex knows. A new version of Codex can give other ones.
+    for (const output of refusalWords) {
+      const [failed = '', ...more] = output.split('\n').filter(line => line.includes('"turn.failed"'));
+      expect(more).toEqual([]);
+      expect(failed).toContain('"message":"unexpected status 401 Unauthorized: ');
+    }
+    for (const { result: refused, log: line } of refusals) {
+      expect(refused).toMatchObject({ ok: false, error: { code: 'CURATION_SIGNED_OUT' } });
+      expect(costsNothing(String(line.code), { inputTokens: null, outputTokens: null })).toBe(true);
+      expect(line).toMatchObject({ inputTokens: null, outputTokens: null });
+    }
+    expect(refusals).toHaveLength(2);
   });
 
   it('says that the empty home is signed out', () => {

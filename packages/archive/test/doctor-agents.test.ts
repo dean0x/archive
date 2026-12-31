@@ -6,6 +6,7 @@ import { join, sep } from 'node:path';
 import { NAMES, ok } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CLAUDE_ONLY, fixedTable as table } from '../../../tests/helpers/agent-table.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
@@ -15,7 +16,6 @@ import { coverAllAgents } from '../src/agents/decision.js';
 import { coverText, readDecision } from '../src/agents/decision-read.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { AGENT_TABLE } from '../src/agents/table.js';
-import type { AgentTable } from '../src/agents/table.js';
 import { archivePath } from '../src/guards.js';
 import { setUpEntries } from '../src/install/agent-entries.js';
 import { doctor } from '../src/install/doctor.js';
@@ -63,7 +63,6 @@ afterEach(() => {
   for (const path of made.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
-const table = (...keys: string[]): AgentTable => AGENT_TABLE.map(row => keys.includes(row.key) ? { ...row, active: true } : row);
 const TABLE = table('codex', 'pi');
 const options = (over: Partial<DoctorOptions> = {}): DoctorOptions =>
   ({ probe: () => ok(undefined), env: { HOME: home, PATH: fakes.dir }, node, entry, table: TABLE, ...over });
@@ -202,7 +201,7 @@ describe('the state of the project', () => {
   });
 
   it('gives no line about the list while no other agent is active, or all are off', () => {
-    expect(notes({ table: AGENT_TABLE })).not.toContain(NOT_LISTED);
+    expect(notes({ table: CLAUDE_ONLY })).not.toContain(NOT_LISTED);
     unwrap(coverAllAgents(p, { table: TABLE }));
     turnOff('codex', 'pi');
 
@@ -229,8 +228,8 @@ describe('the state of the project', () => {
 });
 
 describe('the field of the other agents', () => {
-  it('has one item for each agent of the table but Claude Code, in the production table none active', () => {
-    const field = report({ table: AGENT_TABLE }).otherAgents;
+  it('has one item for each agent of the table but Claude Code, also with none of them active', () => {
+    const field = report({ table: CLAUDE_ONLY }).otherAgents;
 
     expect(field?.agents.map(one => one.agent)).toEqual(AGENT_TABLE.map(row => row.key).filter(key => key !== 'claude-code'));
     expect(field?.agents.filter(one => one.state !== 'not-read')).toEqual([]);
@@ -330,7 +329,7 @@ describe('the word of an entry', () => {
     chmodSync(unreadable, 0o000);
     forgetOpened();
 
-    report({ table: AGENT_TABLE });
+    report({ table: CLAUDE_ONLY });
 
     // The record holds what the report opens: files of the project, and none of either agent.
     expect(openedBelow(p.root).length).toBeGreaterThan(0);

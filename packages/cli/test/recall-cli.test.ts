@@ -158,7 +158,7 @@ it('takes a query that starts with a dash after a double dash', async () => {
   expect(result.stdout.join('\n')).toContain('the flag -verbose is set');
 });
 
-it('waits for no reader, as the released table turns no other agent on', () => {
+it('says that sessions of an agent of the released table wait to be read', () => {
   const { root, p } = captured();
   unwrap(coverAllAgents(p, { table: activeTable() }));
   unwrap(writeCache(p, { sessions: new Map(), folders: [], stamp: null, unread: 2, listed: new Set() }));
@@ -166,5 +166,5 @@ it('waits for no reader, as the released table turns no other agent on', () => {
 
   const run = cli(root, 'recall', 'search', 'rollback');
 
-  expect(run).toMatchObject({ kind: 'clean', stdout: `${unwrap(search(p, { query: 'rollback' }))}\n`, stderr: '' });
+  expect(run).toMatchObject({ kind: 'clean', stdout: `${unwrap(search(p, { query: 'rollback' }))}\n2 sessions wait to be read.\n`, stderr: '' });
 });

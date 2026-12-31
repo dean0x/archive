@@ -3,7 +3,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOOK_EVENTS, NAMES } from '@internal/contract';
-import { beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { recordWorkersUrl, workersEnded } from '../../../tests/helpers/built-bin.js';
 import { initializedRoot, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
 import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
@@ -17,8 +18,11 @@ const clean = { kind: 'clean', status: 0, stdout: '', stderr: '' };
 
 function run(args: string[], input: string, projectDir?: string, internal?: string) {
   const env = { ...process.env, [NAMES.claudeProjectDirEnv]: projectDir, [NAMES.internalEnv]: internal };
-  return spawnWithStdin(process.execPath, ['--no-experimental-sqlite', bin, ...args], { input, env });
+  return spawnWithStdin(process.execPath, ['--no-experimental-sqlite', '--import', recordWorkersUrl(), bin, ...args], { input, env });
 }
+
+// The test home, with every project of this file, goes after the last test.
+afterAll(workersEnded);
 
 function errorLog(root: string): string {
   return join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.errorLog);

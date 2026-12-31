@@ -18,8 +18,10 @@ export interface McpContext {
   readonly after?: AgentServerOptions['after'];
   /** The bin that runs. The server for another agent starts its workers from it. */
   readonly entry?: string | undefined;
-  /** How a worker starts. A test passes its own, so that no process starts. */
+  /** How a worker of the archive starts. A test passes its own, so that no process starts. */
   readonly spawn?: AgentServerOptions['spawn'];
+  /** The note job of the server for another agent. A test passes its own, so that no process starts. */
+  readonly noteJob?: typeof triggerNoteJob;
   /** Ends the input. The server for another agent calls it at a stop signal. */
   readonly stop?: () => void;
 }
@@ -51,7 +53,7 @@ export async function runMcpCommand(args: readonly string[], context: McpContext
 
 /** The server joins the two packages: the archive serves, and curation gives the lessons and the note job. */
 async function serveAgent(agent: string, context: McpContext): Promise<CommandResult> {
-  const { input, output, table, after, entry, spawn, stop } = context;
+  const { input, output, table, after, entry, spawn, stop, noteJob = triggerNoteJob } = context;
   // The project comes from the folder of the process only, so no other folder name goes on.
   const { [NAMES.claudeProjectDirEnv]: _ignored, ...env } = context.env;
   // The first signal ends the input, so the server still wakes the reader for the last turn. The same signal again
@@ -61,7 +63,7 @@ async function serveAgent(agent: string, context: McpContext): Promise<CommandRe
     env,
     cwd: context.cwd ?? (() => process.cwd()),
     lessons: p => sessionLessons(p, env),
-    noteJob: (p, event) => triggerNoteJob(p, event, { entry, env, ...(spawn === undefined ? {} : { spawn }) }),
+    noteJob: (p, event) => noteJob(p, event, { entry, env }),
     ...(entry === undefined ? {} : { entry }),
     ...(spawn === undefined ? {} : { spawn }),
     ...(table === undefined ? {} : { table }),

@@ -10,7 +10,7 @@ import { isManagedOnDisk } from '../project.js';
 import { readHeld } from '../store/held.js';
 import type { EntryReport } from './agent-entries.js';
 import { isInstalled } from './install.js';
-import { agentFound } from './join-agents.js';
+import { agentFound, agentHere, otherAgentHere } from './join-agents.js';
 import type { AgentFound } from './join-agents.js';
 import { isListed, readMachineFile } from './machine-file.js';
 
@@ -40,7 +40,7 @@ export interface OtherAgent extends Partial<Counts> {
 }
 
 export interface OtherAgentsField {
-  /** The end of the last full scan, or `null`. */
+  /** The end of the last full scan, or `null`, also when nothing of another agent is here. */
   readonly lastRead: string | null;
   /** The sessions of this project that are held back: at most 10 ids, and the full count. */
   readonly held: { readonly ids: readonly string[]; readonly count: number };
@@ -97,12 +97,21 @@ export function otherAgents(p: ProjectRef, input: OtherAgentsInput): OtherAgents
   const held = readHeld(p);
   const ids = heldIds(cache.ok ? cache.value : undefined, held.ok ? held.value.letIn : new Set());
 
-  const rows = table.filter(row => row.key !== 'claude-code').map(row => {
+  const home = homeOf(env);
+  const isHere = (row: AgentTable[number]): boolean => home !== undefined && agentHere(row, env, home);
+  // With no other agent on the machine, and no session or entry of one, an active agent gets the same lines as one that
+  // is not read. A scan that found no session of an agent keeps counts of zero for it.
+  const others = table.filter(row => row.key !== 'claude-code');
+  const hasSession = (row: AgentTable[number]): boolean =>
+    counted.ok && Object.values(counted.value[row.key] ?? {}).some(count => count > 0);
+  const shown = (home !== undefined && otherAgentHere(table, env, home)) || others.some(row => row.active
+    && (hasSession(row) || Object.values(words[row.key] ?? {}).some(word => word !== 'none')));
+  const rows = others.map(row => {
     const state: OtherAgent['state'] = off.includes(row.key) ? 'off' : row.active ? 'active' : 'not-read';
     const counts = counted.ok ? counted.value[row.key] : undefined;
     const of: OtherAgent = {
       agent: row.key, found: agentFound(row, env), state, class: row.class, proof: row.proof ?? null,
-      ...(state === 'active' ? {
+      ...(state === 'active' && shown ? {
         entry: words[row.key] ?? {},
         ...Object.fromEntries(COUNTS.map(name => [name, counts?.[name] ?? null])) as Counts,
       } : {}),
@@ -117,13 +126,13 @@ export function otherAgents(p: ProjectRef, input: OtherAgentsInput): OtherAgents
       : ['held.jsonl has a line that can not be read, so no new session of another agent is stored.']),
     ...(decision.state === 'damaged'
       ? ['agents.json can not be read, so the archive stores no session of another agent.'] : []),
-    ...(decision.state !== 'damaged' && rows.some(({ of }) => of.state === 'active') && isOffTheList(p, env)
+    ...(decision.state !== 'damaged' && rows.some(({ row, of }) => of.state === 'active' && isHere(row)) && isOffTheList(p, env)
       ? ['This project is not on the list of this machine, so the other agents do not get its history. Run archive init.']
       : []),
   ];
   return {
     field: {
-      lastRead: cache.ok ? cache.value.stamp : null,
+      lastRead: shown && cache.ok ? cache.value.stamp : null,
       held: { ids: ids.slice(0, MAX_HELD_IDS), count: ids.length },
       agents: rows.map(({ of }) => of),
     },

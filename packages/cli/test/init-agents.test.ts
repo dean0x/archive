@@ -8,6 +8,7 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMES, parseAgentKey } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { emptyRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
@@ -19,7 +20,6 @@ import { runWorker } from '../../../tests/helpers/worker-fixture.js';
 import { writeCache } from '../../archive/src/agents/cache.js';
 import { coverText, readDecision } from '../../archive/src/agents/decision-read.js';
 import { sessionIdFor } from '../../archive/src/agents/identity.js';
-import { AGENT_TABLE } from '../../archive/src/agents/table.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { findHeader } from '../../archive/src/store/headers.js';
 import { runInit } from '../src/commands/init.js';
@@ -27,7 +27,7 @@ import { registry } from '../src/registry.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
 const lockChild = fileURLToPath(new URL('../../../tests/helpers/lock-child.ts', import.meta.url));
-const TABLE = AGENT_TABLE.map(row => (row.key === 'codex' || row.key === 'pi' ? { ...row, active: true } : row));
+const TABLE = fixedTable('codex', 'pi');
 // The curation install needs a trusted `claude` file on the search path. The tests use the fake one.
 const claude = useFakeClaude();
 
@@ -115,16 +115,28 @@ describe('init with other active agents', () => {
   ])('gives the count of the older sessions that waited: %i', async (waiting, line) => {
     present('.codex/sessions', '.pi/agent/sessions');
     const root = project();
-    await runInit({ ...context(root), agents: AGENT_TABLE });
+    await runInit({ ...context(root), agents: CLAUDE_ONLY });
     scanned(root, waiting);
 
     expect((await runInit(context(root))).stdout).toEqual(['initialized', 'Agents found: Codex, Pi.', COMPANY, line]);
   });
 
-  it('gives no line about older sessions with no agent found', async () => {
+  it('gives no line of the other agents, and writes nothing into the home folder, with none on the machine', async () => {
+    const root = project();
+    const before = snapshot(home);
+
+    expect((await runInit(context(root))).stdout).toEqual(['initialized']);
+
+    // The project records the yes, so an agent that comes later is covered.
+    expect([snapshot(home), existsSync(agentsFile(root)), fakes.calls()]).toEqual([before, true, []]);
+    expect((await runInit(context(root))).stdout).toEqual(['already initialized']);
+  });
+
+  it('names two agents of the machine, and the company that gets the excerpts', async () => {
+    present('.codex/sessions', '.pi/agent/sessions');
     const root = project();
 
-    expect((await runInit(context(root))).stdout).toEqual(['initialized', COMPANY]);
+    expect((await runInit(context(root))).stdout).toEqual(['initialized', 'Agents found: Codex, Pi.', COMPANY, LATER]);
   });
 
   it('prints initialized for a run that changed only an entry', async () => {
@@ -187,7 +199,7 @@ describe('init with other active agents', () => {
     present('.codex/sessions');
     const root = project();
     runGit(root, ['commit', '--allow-empty', '-m', 'first']);
-    await runInit({ ...context(root), agents: AGENT_TABLE });
+    await runInit({ ...context(root), agents: CLAUDE_ONLY });
     writeDecision(root, fromUpdate);
     const codexHome = join(home, '.codex');
     writeRollout(codexHome, thread(1), { cwd: root, at: '2026-12-28T09:00:00.000Z' });
@@ -218,13 +230,12 @@ describe('init that gives the other agents nothing', () => {
     expect([snapshot(home), existsSync(agentsFile(root)), fakes.calls()]).toEqual([before, false, []]);
   });
 
-  it('prints, reads and writes what it did before with the production table', async () => {
+  it('prints, reads and writes what it did before with no other agent active', async () => {
     present('.codex/sessions');
     const root = project();
     const before = snapshot(home);
-    const { agents: _agents, ...production } = context(root);
 
-    expect(await runInit(production)).toEqual({ exitCode: 0, stdout: ['initialized'], stderr: [] });
+    expect(await runInit({ ...context(root), agents: CLAUDE_ONLY })).toEqual({ exitCode: 0, stdout: ['initialized'], stderr: [] });
 
     expect([snapshot(home), existsSync(agentsFile(root)), fakes.calls()]).toEqual([before, false, []]);
   });
@@ -250,7 +261,7 @@ describe('a step of the other agents that fails', () => {
   async function installed(): Promise<string> {
     present('.codex/sessions');
     const root = project();
-    await runInit({ ...context(root), agents: AGENT_TABLE });
+    await runInit({ ...context(root), agents: CLAUDE_ONLY });
     return root;
   }
 

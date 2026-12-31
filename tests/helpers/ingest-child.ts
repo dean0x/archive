@@ -6,11 +6,13 @@ import { holdAt } from './barrier.ts';
 // Usage: one ingest of the form rows of a spec file (`FormSpec`). It prints its result and how often it opened the source.
 //   ingest-child.ts <spec file> crash <step> <count>   It kills itself with SIGKILL before the write step `<step>` of its
 //                                                     batch number `<count>`, from 1.
+//   ingest-child.ts <spec file> stop <number>          It kills itself with SIGKILL before the chunk `<number>` of its
+//                                                     source, from 0.
 //   ingest-child.ts <spec file> hold <barrier folder>  At its first chunk it holds until the test releases `read`.
 const root = realpathSync(process.cwd());
 const [, , specFile, action, first, second] = process.argv;
 if (dirname(root) !== realpathSync(homedir()) || !basename(root).startsWith('project-')) process.exit(2);
-if (specFile === undefined || first === undefined || (action !== 'crash' && action !== 'hold')) process.exit(2);
+if (specFile === undefined || first === undefined || !['crash', 'stop', 'hold'].includes(action ?? '')) process.exit(2);
 
 const load = (path: string): Promise<unknown> => import(new URL(path, import.meta.url).href);
 const project = await load('../../packages/archive/dist/project.js') as typeof import('../../packages/archive/src/project.js');
@@ -25,7 +27,8 @@ let opens = 0;
 let held = false;
 const source = helper.formSource(spec, {
   onOpen: () => { opens += 1; },
-  onNext: () => {
+  onNext: chunk => {
+    if (action === 'stop' && chunk === Number(first)) process.kill(process.pid, 'SIGKILL');
     if (action !== 'hold' || held) return;
     held = true;
     holdAt(first, 'read');

@@ -43,12 +43,16 @@ function enableHookCache(consent: string | undefined): void {
   }
 }
 
+function writeHook(output: string, done: () => void): void {
+  // Give the one write time to finish, but do not let a closed or stalled pipe block the hook.
+  setTimeout(() => done(), 100).unref();
+  process.stdout.once('error', () => done());
+  process.stdout.write(output, () => done());
+}
+
 function exitHook(output?: string): void {
   if (output === undefined) process.exit(0);
-  // Give the one write time to finish, but do not let a closed or stalled pipe block the hook.
-  setTimeout(() => process.exit(0), 100).unref();
-  process.stdout.once('error', () => process.exit(0));
-  process.stdout.write(output, () => process.exit(0));
+  writeHook(output, () => process.exit(0));
 }
 
 function write(stream: NodeJS.WriteStream, lines: readonly string[]): void {
@@ -100,7 +104,11 @@ if (help !== undefined) {
     const forAgent = event === 'SessionStart' && extra === '--agent' && process.argv.length === 6;
     if (process.env[NAMES.internalEnv] === '1' || (extra !== undefined && !forAgent)) process.exit(0);
     const { runHook, runAgentHook } = await import('./hook.js');
-    exitHook(await (forAgent && agent !== undefined ? runAgentHook(agent, input) : runHook(event, input)));
+    if (forAgent && agent !== undefined) {
+      await runAgentHook(agent, input, text => new Promise(done => writeHook(text, done)));
+      process.exit(0);
+    }
+    exitHook(await runHook(event, input));
   } catch {
     process.exit(0);
   }

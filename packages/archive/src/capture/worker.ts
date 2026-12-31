@@ -18,6 +18,7 @@ import { replaceIndex } from '../index/generation.js';
 import { createIndexer } from '../index/writer.js';
 import { leaveMachine, setUpEntries } from '../install/agent-entries.js';
 import { isInstalled } from '../install/install.js';
+import { otherAgentHere } from '../install/join-agents.js';
 import { listProject, unlistProject } from '../install/machine-file.js';
 import { withLock } from '../lock.js';
 import { parseSession } from '../parser/session.js';
@@ -750,11 +751,15 @@ function agentHost(context: Context): AgentHost {
   };
 }
 
-/** The first worker of a version in a stand-alone project names each active agent in the decision file. */
+/**
+ * The first worker of a version in a stand-alone project names each active agent in the decision file, if the project
+ * is still installed at the write.
+ */
 function coverAgents(context: Context): void {
   if (context.consent !== undefined) return;
   const { p, options } = context;
   const covered = coverNewAgents(p, context.reason, {
+    allowed: () => isInstalled(p),
     ...(options.table === undefined ? {} : { table: options.table }),
     ...(options.now === undefined ? {} : { clock: options.now }),
   });
@@ -786,8 +791,8 @@ function reachOtherAgents(context: Context, home: string, table: AgentTable): vo
   const { p, options, env, reason } = context;
   const rights = startRights(reason);
   // Each such worker makes sure of the row, so a stop between the two writes is repaired. A command can start a worker
-  // after `uninstall`, and that one must not bring the project back.
-  if (rights.writesDecision && isInstalled(p) && readDecision(p).state === 'valid') {
+  // after `uninstall`, and that one must not bring the project back. With no other agent on the machine there is no row.
+  if (rights.writesDecision && isInstalled(p) && readDecision(p).state === 'valid' && otherAgentHere(table, env, home)) {
     const listed = listProject(p, home);
     if (!listed.ok) logCode(p, listed.error.code);
     // An `uninstall` can run between the question and the write, and take the project off the list before this row.

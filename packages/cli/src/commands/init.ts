@@ -19,7 +19,7 @@ const mcpUnavailable = (cliOnly: boolean): string => [
   ...cliOnlyLine(cliOnly),
   'Check that claude runs, then run the same command again.',
 ].join(' ');
-const STAND_ALONE_SCOPE = 'the archive stores all sessions of this project, also earlier ones that Claude Code still keeps, and also those from a time when storage was off.';
+const STAND_ALONE_SCOPE = 'the archive stores all sessions of this project, also earlier ones that your agents still keep, and also those from a time when storage was off.';
 const managedInitRefusal = (): CommandResult => ({ exitCode: 1, stdout: [], stderr: [
   `This archive is managed. To use it alone, run archive init --stand-alone. From then on ${STAND_ALONE_SCOPE}`,
 ] });

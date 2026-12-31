@@ -1,4 +1,4 @@
-import { cpSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -14,6 +14,7 @@ import { MAX_LINE_BYTES } from '../../archive/src/mcp/frames.js';
 import { writeCache } from '../../archive/src/agents/cache.js';
 import { coverAllAgents } from '../../archive/src/agents/decision.js';
 import { createIndexer } from '../../archive/src/index/writer.js';
+import { setUpEntries } from '../../archive/src/install/agent-entries.js';
 import { writeProjectMode } from '../../archive/src/install/project-mode.js';
 import { repairAtStart } from '../../archive/src/store/repair.js';
 import { withLock } from '../../archive/src/lock.js';
@@ -28,7 +29,10 @@ import {
 import type { ServedProject } from '../../../tests/helpers/agent-server.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
+import { thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
 import { runGit } from '../../../tests/helpers/git.js';
+import { stored } from '../../../tests/helpers/probe-shop.js';
+import { runWorker, testSourceRoot } from '../../../tests/helpers/worker-fixture.js';
 import { call, chunked, collect, initialize, line, ping, toolResult } from '../../../tests/helpers/mcp-wire.js';
 import { uninstallKeepingRow } from '../../../tests/helpers/plain-uninstall.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
@@ -288,12 +292,44 @@ describe('a built bin that runs the server for Codex', () => {
     expect(after).toEqual(before);
   });
 
-  it('is quiet in the released bin, which has no active agent, also in the listed folder', () => {
+  it('is quiet in a bin with no other agent active, also in the listed folder', () => {
     const served = listed();
-    const { replies, before, after } = run(bin, served, served.root);
+    const { replies, before, after } = run(activeBin(join(folder, 'none')), served, served.root);
     expect(replies).toEqual(quietReplies);
     expect(after).toEqual(before);
   });
+});
+
+it('stores a session of a moved Codex home, whose folder our entry gives to the server', async () => {
+  const served = listed();
+  testSourceRoot();
+  const moved = join(served.home, 'moved');
+  mkdirSync(moved);
+  const tool = join(served.home, 'bin.js');
+  writeFileSync(tool, '');
+  unwrap(coverAllAgents(served.p, { table: activeTable() }));
+  writeRollout(moved, thread(1), { cwd: served.root, prompts: ['Invented request of a moved home.'] });
+  const fakes = installFakeAgents(['codex']);
+  try {
+    const env = { HOME: served.home, PATH: fakes.dir, CODEX_HOME: moved };
+    expect(unwrap(setUpEntries(served.p, {
+      env, source: { node: process.execPath, entry: tool }, table: activeTable(), noWait: true,
+    }))).toEqual([{ agent: 'codex', kind: 'mcp', state: 'added' }]);
+
+    // Codex gives a server only a few variables of its own environment, and then those of the entry.
+    const get = spawnWithStdin(join(fakes.dir, 'codex'), ['mcp', 'get', 'archive', '--json'], { input: '', env });
+    if (get.kind === 'harness-error') throw get.error;
+    const entry = (JSON.parse(get.stdout) as { transport: { env: Record<string, string> | null } }).transport.env;
+    const made = workers();
+    await agentCommand(
+      { ...made.context, env: { HOME: served.home, PATH: '/usr/bin:/bin', ...entry }, cwd: () => served.root }, [hello],
+    );
+    const reader = made.environments[made.started.indexOf('capture server')];
+    unwrap(await runWorker(served.p, { table: activeTable() }, reader));
+  } finally {
+    fakes.dispose();
+  }
+  expect(stored(served.p)).toContain('Invented request of a moved home.');
 });
 
 /** Run the command for a project with notes. The clock of the hook budget stands still, so a slow machine starts too. */
@@ -311,6 +347,20 @@ it('wakes the reader and triggers the note job at the start and at the end of th
   expect(outcome).toEqual(quietDone);
   // The second trigger of the note job is inside the hint window of the first one.
   expect(started).toEqual(['capture server', 'curation', 'capture server']);
+});
+
+it('starts the note job that its caller gives, with the entry and the environment of the command', async () => {
+  const served = listed();
+  const made = workers();
+  const jobs: unknown[] = [];
+  const env = { HOME: served.home, [NAMES.claudeProjectDirEnv]: served.root };
+
+  await agentCommand({
+    ...made.context, env, cwd: () => served.root, noteJob: (_p, event, options) => jobs.push([event, options]),
+  }, [hello]);
+
+  const options = { entry: made.context.entry, env: { HOME: served.home } };
+  expect(jobs).toEqual([['SessionStart', options], ['SessionEnd', options]]);
 });
 
 it('starts no note job worker and changes no settings file for one hundred searches', async () => {

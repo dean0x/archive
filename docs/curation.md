@@ -4,6 +4,8 @@ The curator reads your past sessions in the background. It keeps a short list of
 
 ## What curation needs
 
+Claude Code writes the lessons, for all agents together. Without a Claude Code that is signed in, for example if you use only Codex, you get history and search, but no new lessons yet.
+
 - A Git project. Curation does not start in a folder without Git. `init` still succeeds there unless you give a curator or a curator model.
 - Claude Code 2.1.286 or later. With an older version, `doctor` shows `CURATION_VERSION`.
 - A Claude Code that is signed in. The curator passes no API key or token from your environment to Claude Code. With only an API key, the archive writes no lessons. Recall works without the curator.
@@ -23,19 +25,17 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 
 ## How a correction becomes a lesson
 
-1. A hook starts the worker at the start or end of a session, after a compact, or during a session after five captures.
-2. The worker calls the model when it has at least five of your messages that the curator did not read. It makes at most one call in 30 minutes and ten calls in 24 hours for each project.
+1. A hook of Claude Code starts the worker at the start or end of a session, after a compact, or during a session after five captures. In another agent, our MCP server starts it when the server starts and when it ends.
+2. The worker calls the model when it has at least five of your messages of one [class](#sessions-of-other-agents) that the curator did not read. It makes at most one call in 30 minutes and ten calls in 24 hours for each project.
 3. The model proposes at most three changes. The curator checks each one alone.
-4. A note becomes active when it has evidence from two different sessions, and the change that activates it cites a message that you typed. Until then, it waits as a candidate.
-5. A later session starts with the active notes.
-
-A call can also hold messages and answers of other agents that are stored with `archive add`. To stop this for one agent, see [Leave out an agent](#leave-out-an-agent). If the curator cannot read a stored session of another agent, it passes that session and reads the next one. `archive curation status` lists it with the parked batches.
+4. A note becomes active in one of the [two ways](#sessions-of-other-agents) below. Until then, it waits as a candidate.
+5. A later session gets the active notes. See [what an agent gets](recall.md#what-an-agent-gets-at-a-session-start).
 
 An older message does not change or contradict a note that a newer message of yours supports. A session that contradicts a note does not count as its support.
 
 The model decides if a message holds a rule. It leaves out a wish for one task, a guess and the status of a task. So not each correction becomes a note. To make a candidate active yourself, run `archive curation accept <item>`.
 
-The first run reads only the ten newest sessions in the archive, by their start time.
+The first run reads only the ten newest sessions in the archive, by their start time. Of the older sessions of another agent, only the ten newest of each agent give notes.
 
 | Limit | Value |
 |---|---|
@@ -50,6 +50,35 @@ If the active list is full, a note can wait as a candidate. If the candidate lis
 The notes load when a session starts, after `/clear` and after a compact. A resumed session does not load them again.
 
 A review of the active notes runs at most once in seven days, and also when the list is almost full. A review can only correct, merge or retire notes. It leaves a note as it is when it did not read any of the messages that the note rests on.
+
+## Sessions of other agents
+
+The curator also sends messages and answers of other agents to the model. [Your data](privacy.md#what-leaves-your-machine) says which company gets them. Each session has one of three classes:
+
+| Class | Sessions | What shows that you typed a message |
+|---|---|---|
+| 1 | Claude Code | The record of the session |
+| 2 | Codex, Pi, Kimi Code, Qwen Code, Gemini CLI | Nothing |
+| 3 | `archive add` | Nothing. The sender proves nothing |
+
+Only a proven mark makes a message `typed`. Only class 1 has one, so no Codex prompt is `typed`, and no prompt of another agent is.
+
+A message is strong if it is `typed`, or if it is a message to an agent of class 2. In Codex, the first message of a session is not strong, and no message of `codex exec` is. Pi, Kimi Code, Qwen Code and Gemini CLI keep no mark for a run with no person. So a message that a script sends to them counts as yours. A message from `archive add` is never strong.
+
+A note becomes active in one of two ways:
+
+- One change cites strong messages from two sources.
+- One change cites a `typed` message, and the note has two sources. Each one is a session of Claude Code or has a strong message.
+
+So a note from agents of class 2 becomes active only if one change cites strong messages of two sources. To change an active note, a change cites a `typed` message, or strong messages of two sources. A source is one session, and copies of a session count as one.
+
+One call holds sessions of one class only, and class 1 goes first. Classes 2 and 3 have more limits:
+
+- They add a new candidate only while there are fewer than 25 candidates.
+- They add no source to a note that has 10 sources.
+- If the project has sessions of Claude Code, their calls leave 5 of the 10 calls and the tokens of one full call free.
+
+If the curator cannot read a stored session of another agent, it passes that session and reads the next one. `archive curation status` lists it with the parked batches. To keep the curator away from one agent, see [Leave out an agent](privacy.md#leave-out-an-agent).
 
 ## Why the curator refuses a note
 
@@ -70,7 +99,7 @@ The last reason is not a fault of the answer. Such a change stays out, and the r
 
 From Claude Code 2.1.354, the curator asks for its answer in a fixed JSON form, with up to three turns. With an older version, it reads the answer as text. It then accepts one JSON object, also in a code fence or with text on other lines.
 
-If all notes of an answer are refused, and one of them for another reason, the call counts as failed. The curator tries that part of the session again after one hour, and then after six hours. After the third refused answer in a row, it skips that part.
+If all notes of an answer are refused, and one of them for another reason, the call counts as failed. The curator tries that part of the session again after one hour, and then after six hours. After the third refused answer in a row, it skips that part. A part of a session of [class 2 or 3](#sessions-of-other-agents) is skipped after the first refused answer.
 
 To see the reason, run one of these commands:
 
@@ -128,16 +157,6 @@ Run `archive curation <sub>` in the project folder. `<sub>` is one of these subc
 - `doctor` reports the state of the curation install in fixed fields.
 
 Each command prints its result and sets the exit code. A failed command prints one error code and one fixed message. It never prints the text of an argument.
-
-## Leave out an agent
-
-The file `archive/agents.json` in the store can name agents whose sessions give no notes. In a Git project the store is `.git/archive-store/`. `init` can make this file. If it is there, add the name to `off` and keep the rest. If not, make it with this content and file mode 600:
-
-```json
-{"v":1,"agents":{},"off":["my-agent"]}
-```
-
-Use the name that you gave to `archive add`. The curator then sends no text of the stored sessions of this agent, and `archive add` refuses new ones. Notes that exist stay. If the file is damaged, no session of another agent gives notes. While an agent is on the list, the curator can pass its sessions for good.
 
 ## Devflow
 
