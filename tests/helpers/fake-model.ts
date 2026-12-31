@@ -30,6 +30,8 @@ export interface Reply {
   readonly text?: string;
   readonly reasoning?: string;
   readonly calls?: readonly ModelCall[];
+  /** The server refuses the request with this HTTP status, and `text` is the whole body. */
+  readonly status?: number;
   /** The input tokens that the reply reports, 10 without it. A large count makes an agent compact its conversation. */
   readonly inputTokens?: number;
   /** The reply waits for a request that this accepts, for example one of a subagent. Without it, each request fits. */
@@ -81,7 +83,9 @@ export async function startFakeModel(
         return (at < 0 ? undefined : queue.splice(at, 1)[0]) ?? { text: sideText };
       };
       if (request.method === 'POST' && path.endsWith('/responses') && requests.length <= REQUEST_CAP) {
-        await sendResponses(response, reply(), ++count);
+        const given = reply();
+        if (given.status === undefined) await sendResponses(response, given, ++count);
+        else response.writeHead(given.status, { 'content-type': 'application/json' }).end(given.text ?? '');
       } else if (request.method === 'POST' && path.endsWith('/chat/completions') && requests.length <= REQUEST_CAP) {
         await sendChat(response, reply(), ++count, body.stream === true);
       } else if (request.method === 'POST' && GEMINI_PATH.test(path) && requests.length <= REQUEST_CAP) {
