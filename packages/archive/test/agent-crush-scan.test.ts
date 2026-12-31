@@ -33,15 +33,30 @@ import { findHeader } from '../src/store/headers.js';
 import { pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
 
-/** The files that Git was asked about, and whether it gives no answer. */
-const git = vi.hoisted(() => ({ asked: [] as string[], silent: false }));
+/** The files that Git was asked about, and the folder or all folders where it gives no answer. */
+const git = vi.hoisted(() => ({ asked: [] as string[], silent: false, mute: '' }));
+/** How many programs the code under test ran and waited for, and whether they give no answer. */
+const programs = vi.hoisted(() => ({ run: 0, silent: false }));
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  const run = actual.execFileSync as (...args: unknown[]) => unknown;
+  return {
+    ...actual,
+    execFileSync: (...args: unknown[]) => {
+      programs.run += 1;
+      if (programs.silent) throw new Error('no answer');
+      return run(...args);
+    },
+  };
+});
 vi.mock('../src/git.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/git.js')>();
   return {
     ...actual,
     gitTracked: (folder: string, name: string) => {
       git.asked.push(name);
-      return git.silent ? { ok: false as const, error: { code: 'GIT_FAILED' as const } } : actual.gitTracked(folder, name);
+      return git.silent || folder === git.mute
+        ? { ok: false as const, error: { code: 'GIT_FAILED' as const } } : actual.gitTracked(folder, name);
     },
   };
 });
@@ -64,6 +79,8 @@ let clock: number;
 
 beforeEach(() => {
   git.silent = false;
+  git.mute = '';
+  programs.silent = false;
   p = unwrap(checkActiveProject(installedRoot(true)));
   unwrap(repairAtStart(p));
   runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
@@ -537,10 +554,139 @@ describe('the scan of the Crush databases', () => {
   });
 });
 
+/** A second database of the project in `.copy`, with the same session and one message that only it holds. */
+function secondDatabase(): InventedCrush {
+  const made = inventedCrush(join(p.root, '.copy'));
+  made.session(SESSION, START);
+  made.message(SESSION, 'user', [crushText('Invented request of the copy.'), crushFinish('stop')], { id: 'only-copy' });
+  crushList(global, [{ path: p.root, data_dir: join(p.root, '.copy') }]);
+  return made;
+}
+
+/** How the second database is away for a round, and how it comes back. */
+const AWAY: ReadonlyArray<readonly [string, (copy: InventedCrush) => void, (copy: InventedCrush) => void]> = [
+  [
+    'its list fails',
+    copy => copy.change(one => one.exec('PRAGMA journal_mode = delete')),
+    copy => copy.change(one => one.exec('PRAGMA journal_mode = wal')),
+  ],
+  ['Git gives no answer for it', () => { git.mute = join(p.root, '.copy'); }, () => { git.mute = ''; }],
+  [
+    'a session row of it can not be listed',
+    copy => copy.change(one => one.exec("UPDATE sessions SET created_at = 'soon'")),
+    copy => copy.change(one => one.exec(`UPDATE sessions SET created_at = ${START}`)),
+  ],
+];
+
+describe.each(AWAY)('a database of two that is away for a round, as %s', (_how, away, back) => {
+  const ALL = ['Invented request of the copy.', 'Invented request.', 'Invented summary.'];
+  let db: InventedCrush;
+  let copy: InventedCrush;
+
+  beforeEach(async () => {
+    db = database(own());
+    db.message(SESSION, 'assistant', [crushText('Invented summary.'), crushFinish()], { id: 'sum', summary: true });
+    copy = secondDatabase();
+    await run();
+  });
+
+  it('marks nothing as undone, and adds nothing twice', async () => {
+    away(copy);
+    await run();
+    expect([texts().toSorted(), undone()]).toEqual([ALL, []]);
+
+    db.message(SESSION, 'user', [crushText('Invented later request.'), crushFinish('stop')]);
+    await run();
+    const more = [...ALL, 'Invented later request.'].toSorted();
+    expect([texts().toSorted(), undone()]).toEqual([more, []]);
+
+    back(copy);
+    await run();
+    expect([texts().toSorted(), undone()]).toEqual([more, []]);
+  });
+
+  it('marks a summary that was taken back in that round when the database is there again', async () => {
+    away(copy);
+    db.change(one => one.exec("DELETE FROM messages WHERE id = 'sum'; UPDATE sessions SET updated_at = updated_at + 5"));
+    await run();
+    expect(undone()).toEqual([]);
+
+    back(copy);
+    await run();
+
+    expect([texts().toSorted(), undone()]).toEqual([ALL, ['Invented summary.']]);
+  });
+});
+
+it('marks a summary of a session of one database when the other one is there again', async () => {
+  const db = database(own());
+  db.message(SESSION, 'assistant', [crushText('Invented summary.'), crushFinish()], { id: 'sum', summary: true });
+  const other = database(join(p.root, '.copy'), 'another', 'Invented other request.');
+  crushList(global, [{ path: p.root, data_dir: join(p.root, '.copy') }]);
+  await run();
+
+  other.change(one => one.exec('PRAGMA journal_mode = delete'));
+  db.change(one => one.exec("DELETE FROM messages WHERE id = 'sum'; UPDATE sessions SET updated_at = updated_at + 5"));
+  await run();
+  expect(undone()).toEqual([]);
+
+  other.change(one => one.exec('PRAGMA journal_mode = wal'));
+  await run();
+
+  expect(undone()).toEqual(['Invented summary.']);
+});
+
+describe('the Git calls for the project list', () => {
+  /** Entries of folders of the project, each with its own data folder that has no database. */
+  const entries = (count: number): { path: string; data_dir: string }[] => Array.from({ length: count }, (_, at) => {
+    const folder = join(p.root, 'work', String(at));
+    mkdirSync(folder, { recursive: true });
+    return { path: folder, data_dir: join(folder, '.crush') };
+  });
+
+  /** The places, and the count of the programs that were run for them. */
+  function counted(silent = false) {
+    const folders = unwrap(workFoldersOf(p.root));
+    programs.run = 0;
+    programs.silent = silent;
+    const made = reader().projectPlaces;
+    if (made === undefined) throw new Error('the reader has no places of a project');
+    const given = unwrap(made([listFile()], { p, folders }));
+    return { places: given.places, reasons: given.refused.map(one => one.reason), unread: given.unread, ran: programs.run };
+  }
+
+  it('are made for at most 100 entries, and a database that a further one names is refused', () => {
+    database(own());
+    crushList(global, [...entries(130), { path: join(p.root, 'work', '129'), data_dir: own() }]);
+
+    const { ran, ...given } = counted();
+
+    expect(given).toEqual({ places: [], reasons: ['no-answer'], unread: 'GIT_FAILED' });
+    expect(ran).toBeLessThan(120);
+  });
+
+  it('reach each entry of a list with fewer', () => {
+    database(own());
+    crushList(global, [...entries(60), { path: join(p.root, 'work', '59'), data_dir: own() }]);
+
+    const given = counted();
+
+    expect([given.places, given.unread]).toEqual([[join(own(), 'crush.db')], undefined]);
+  });
+
+  it('stop after the first one with no answer', () => {
+    database(own());
+    crushList(global, entries(20));
+
+    const given = counted(true);
+
+    expect([given.places, given.reasons, given.ran]).toEqual([[], ['no-answer'], 1]);
+  });
+});
+
 describe('the look of the server at the Crush databases', () => {
-  it('sees a write that is only in the log, and a new database in the list', () => {
-    const db = database(own());
-    crushList(global, [{ path: p.root, data_dir: own() }]);
+  /** A server of the project that is past its first looks. A call makes one look, `true` if it woke the reader. */
+  function served(): () => boolean {
     const timers: (() => void)[] = [];
     const work = createAgentWork({
       p, row: TABLE.find(row => row.key === 'crush') as (typeof TABLE)[number], table: TABLE, served: () => true,
@@ -554,6 +700,41 @@ describe('the look of the server at the Crush databases', () => {
     };
     // The looks go on for a new session that is not stored, so the quiet ones come after a few.
     for (let quiet = 0; quiet < 6; quiet += 1) look();
+    return look;
+  }
+
+  it('asks Git nothing, at its start and at each look', () => {
+    database(own());
+    crushList(global, [{ path: p.root, data_dir: own() }]);
+    programs.run = 0;
+
+    const look = served();
+
+    expect([look(), programs.run]).toEqual([false, 0]);
+  });
+
+  it('sees a database that appears in the project with no entry, also in a linked worktree', async () => {
+    const tree = join(outside, 'tree');
+    runGit(p.root, ['worktree', 'add', '--detach', tree]);
+    // A scan keeps the work folders that Git names.
+    database(join(p.root, '.state'));
+    crushList(global, [{ path: p.root, data_dir: join(p.root, '.state') }]);
+    await run();
+    const look = served();
+    expect(look()).toBe(false);
+
+    database(own());
+    expect(look()).toBe(true);
+    for (let quiet = 0; quiet < 6; quiet += 1) look();
+    database(join(tree, '.crush'));
+
+    expect(look()).toBe(true);
+  });
+
+  it('sees a write that is only in the log, and a new database in the list', () => {
+    const db = database(own());
+    crushList(global, [{ path: p.root, data_dir: own() }]);
+    const look = served();
     expect(look()).toBe(false);
 
     writeFileSync(`${db.file}-wal`, 'x');

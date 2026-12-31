@@ -231,7 +231,7 @@ describe('the place of the OpenCode database', () => {
   });
 
   it('is watched with its log', () => {
-    expect(reader().watched?.([file])).toEqual([file, `${file}-wal`]);
+    expect(reader().watched?.([file], [])).toEqual([file, `${file}-wal`]);
   });
 
   it('is not turned on', () => {

@@ -163,7 +163,7 @@ describe('the place of the Goose database', () => {
   });
 
   it('is watched with its log', () => {
-    expect(reader().watched?.([file])).toEqual([file, `${file}-wal`]);
+    expect(reader().watched?.([file], [])).toEqual([file, `${file}-wal`]);
   });
 });
 
