@@ -96,18 +96,29 @@ function page(path: string, query: (shape: Shape) => PageQuery | undefined): Res
   return shape?.known === true ? ok({ ...read.value, shape }) : err('BAD_INPUT');
 }
 
+/** True in SQL for the row `k` of a complete copy. A state that can not be read counts as complete. */
+const COPY_DONE_SQL = `k.key = '${COPY_STATE}' AND CASE WHEN (${readableJson('k.value')}) IS NULL THEN 1 ` +
+  "ELSE json_extract(k.value, '$.phase') IS 'completed' END";
+const COPY_END_SQL = `SELECT k.time_updated AS ended FROM kv k WHERE ${COPY_DONE_SQL} ` +
+  "AND typeof(k.time_updated) IN ('integer', 'real')";
+
 /**
  * True in SQL for a session `s` that was deleted after the copy: the copy is complete, the 2.x table has no row of it,
  * and it did not start after the copy. A state or a time that can not be read counts as such.
  */
 function goneSql({ tables }: Shape): string {
   if (!tables.has('kv')) return '0';
-  const value = readableJson('k.value');
-  return `EXISTS (SELECT 1 FROM kv k WHERE k.key = '${COPY_STATE}' ` +
-    `AND CASE WHEN (${value}) IS NULL THEN 1 ELSE json_extract(k.value, '$.phase') IS 'completed' END ` +
+  return `EXISTS (SELECT 1 FROM kv k WHERE ${COPY_DONE_SQL} ` +
     "AND (typeof(k.time_updated) NOT IN ('integer', 'real') OR typeof(s.time_created) <> 'integer' " +
     'OR s.time_created <= k.time_updated))' +
     (tables.has('session_v2') ? ' AND NOT EXISTS (SELECT 1 FROM session_v2 v WHERE v.id = s.id)' : '');
+}
+
+/** The end of the copy to the 2.x tables, or undefined for no complete copy with a time. */
+function copyEndOf(path: string, { tables }: Shape): Result<number | undefined> {
+  if (!tables.has('kv')) return ok(undefined);
+  const given = page(path, () => ({ sql: COPY_END_SQL, params: [] }));
+  return given.ok ? ok(millisOf(given.value.rows[0]?.['ended'])) : given;
 }
 
 /** True in SQL for a row `v` of the memory job, and for one whose `metadata` can not be read. */
@@ -368,12 +379,15 @@ function openRows(path: string, session: OpencodeSession): Result<FormRead> {
   if (first?.ok === false) return first;
   const source = session.copyOf === null ? undefined : idsV2(query, session.copyOf);
   if (source?.ok === false) return source;
+  // An undo in 1.x after the copy deletes rows there, and the copies of them stay in the 2.x tables.
+  const copyEnd = first === undefined ? undefined : copyEndOf(path, shape);
+  if (copyEnd?.ok === false) return copyEnd;
   const later = listed === undefined ? undefined : planRowsV2(query, {
     id: session.id, now: session.cwd, folderUnknown: session.folderUnknown, created: session.created,
     byPerson: session.byPerson,
   }, listed.value, {
     copied: new Set(first?.value.ids), parts: shape.parts,
-    revert: revertOf(two?.['revert'])?.messageID, source: source?.value,
+    revert: revertOf(two?.['revert'])?.messageID, source: source?.value, copyEnd: copyEnd?.value,
   });
   if (later?.ok === false) return later;
   // One count of the prompts over both reads.

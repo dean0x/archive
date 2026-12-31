@@ -62,7 +62,7 @@ const FOUND_FILE = /^(?! )(.+):$/gmu;
 const KEPT_SOURCES: ReadonlySet<unknown> = new Set(['goal']);
 
 // From the session row, so that a session with no message gives a row and a deleted one gives none.
-const MESSAGE_LIST_SQL = `SELECT ${text('m.id', 'id')}, ${text('m.type', 'type')}, m.seq AS seq, ` +
+const MESSAGE_LIST_SQL = `SELECT ${text('m.id', 'id')}, ${text('m.type', 'type')}, m.seq AS seq, m.time_created AS at, ` +
   'octet_length(m.data) AS bytes FROM session_v2 v LEFT JOIN session_message m ON m.session_id = v.id WHERE v.id = ?';
 const PART_LIST_SQL = `SELECT ${text('p.message_id', 'message')}, p.ordinal AS ordinal, octet_length(p.data) AS bytes ` +
   'FROM session_part p WHERE p.session_id = ?';
@@ -80,6 +80,8 @@ interface Message {
   readonly type: string | undefined;
   readonly seq: bigint;
   readonly bytes: number;
+  /** The time of the row in milliseconds, or undefined for one that is no time. */
+  readonly at: number | undefined;
 }
 
 export interface ListedV2 {
@@ -96,8 +98,10 @@ export function listRowsV2(query: Query, session: string): Result<ListedV2> {
   if (given.value.rows.length === 0) return err('NOT_FOUND');
   if (given.value.more) return err('INPUT_TOO_LARGE');
   let partial = false;
-  const messages = given.value.rows.flatMap(({ id, id_fault: fault, type, seq, bytes }) => {
-    if (typeof id === 'string' && typeof seq === 'bigint') return [{ id, type: textOf(type), seq, bytes: Number(bytes) }];
+  const messages = given.value.rows.flatMap(({ id, id_fault: fault, type, seq, bytes, at }) => {
+    if (typeof id === 'string' && typeof seq === 'bigint') {
+      return [{ id, type: textOf(type), seq, bytes: Number(bytes), at: millisOf(at) }];
+    }
     // A session with no message gives one row with no value.
     partial ||= fault !== 'not_text' || bytes !== null;
     return [];
@@ -402,6 +406,8 @@ export interface OptionsV2 {
   readonly revert: string | undefined;
   /** The ids of the messages that the source of a fork holds now, or undefined for a session with no source. */
   readonly source: ReadonlySet<string> | undefined;
+  /** The end of the copy from 1.x, or undefined for a session with no 1.x row and for an end that is not known. */
+  readonly copyEnd: number | undefined;
 }
 
 /** The messages of one session, by their ids. */
@@ -432,12 +438,14 @@ export interface PlanV2 {
 
 /**
  * The messages that only the 2.x tables hold: those after the last one that the 1.x tables hold too, without the rows
- * that the copy made from those.
+ * that the copy made from those. A message from before the end of the copy was in the 1.x tables, so one that they hold
+ * no more was undone there.
  */
-function laterThan(messages: readonly Message[], copied: ReadonlySet<string>): readonly Message[] {
+function laterThan(messages: readonly Message[], copied: ReadonlySet<string>, copyEnd = -1): readonly Message[] {
   const last = messages.findLast(message => copied.has(message.id));
   const made = new Set([...copied].map(id => id.slice(0, PREFIX_CHARS)));
   return messages.filter(message => (last === undefined || message.seq > last.seq) &&
+    (message.at === undefined || message.at > copyEnd) &&
     !(MADE_TYPES.has(message.type) && made.has(message.id.slice(0, PREFIX_CHARS))));
 }
 
@@ -484,9 +492,9 @@ function lineOf(
 
 /** The read of the 2.x rows of one session, from the list of its messages and the list of its parts. */
 export function planRowsV2(
-  query: Query, session: SessionFactsV2, listed: ListedV2, { copied, parts, revert, source }: OptionsV2,
+  query: Query, session: SessionFactsV2, listed: ListedV2, { copied, parts, revert, source, copyEnd }: OptionsV2,
 ): Result<PlanV2> {
-  const messages = laterThan(listed.messages, copied);
+  const messages = laterThan(listed.messages, copied, copyEnd);
   const stored = parts ? partList(query, session.id) : ok({ byMessage: new Map<string, Part[]>(), partial: false });
   if (!stored.ok) return stored;
   const moves = movesOf(query, session.id, messages);

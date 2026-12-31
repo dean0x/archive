@@ -1350,6 +1350,19 @@ describe('a session in the 1.x and in the 2.x tables', () => {
     expect(undoneOf(read().rows)).toEqual(expected);
   });
 
+  it.each<readonly [string, string, Value, readonly string[]]>([
+    ['leaves out', '{"phase":"completed"}', START + 5_000, []],
+    ['gives, with a copy that is not complete,', '{"phase":"sessions"}', START + 5_000, ['Old answer.', 'a.ts', 'Made of a notice.']],
+    ['gives, with an end that can not be read,', '{"phase":"completed"}', 'soon', ['Old answer.', 'a.ts', 'Made of a notice.']],
+  ])('%s the 2.x rows from before the end of the copy that the 1.x tables hold no more', (_name, value, ended, kept) => {
+    copied();
+    later();
+    change(db => insert(db, 'kv', { key: 'migration.v1-v2', value, time_updated: ended }));
+    change(db => db.exec(`DELETE FROM part WHERE message_id = '${ANSWERED}'; DELETE FROM message WHERE id = '${ANSWERED}'`));
+
+    expect(saidBy(read().rows)).toEqual(['Old prompt.', ...kept, 'New prompt.', 'New answer.', 'A new notice.']);
+  });
+
   it('counts no 1.x undo for a session that the copy took', () => {
     copied();
     revert('session', { messageID: ASKED });
@@ -1692,6 +1705,43 @@ describe('the scan of an OpenCode database', () => {
       const again = await run();
 
       expect([next.added, again.added, texts()]).toEqual([2, 0, [...before, 'New prompt.', 'New answer.']]);
+    });
+
+    /** A prompt that the 1.x tables hold, or the 2.x tables, or both, as the copy leaves it. */
+    const inBoth = (words: string, at: number, ...lines: readonly ('1.x' | '2.x')[]): void => {
+      if (lines.includes('1.x')) message('user', [text(words)], { id: msgId(at), at });
+      if (lines.includes('2.x')) user2(words, {}, { id: msgId(at), at });
+    };
+    /** A session of both lines with the rows of these times, after a copy that ended 3 seconds after its start. */
+    const copiedRows = (...times: readonly number[]): void => {
+      addSession();
+      addSession2();
+      for (const at of times) inBoth(`Row ${at}.`, at, '1.x', '2.x');
+      change(db => insert(db, 'kv', { key: 'migration.v1-v2', value: '{"phase":"completed"}', time_updated: START + 3_000 }));
+    };
+
+    it('stores no row two times after an undo in 1.x that comes after the copy', async () => {
+      copiedRows(1, 2);
+      await run();
+      const before = texts();
+      change(db => db.exec(`DELETE FROM part WHERE message_id = '${msgId(2)}'; DELETE FROM message WHERE id = '${msgId(2)}'`));
+      inBoth('Row 3.', 3, '1.x');
+
+      await run();
+
+      expect([before, texts(), undone()]).toEqual([['Row 1.', 'Row 2.'], ['Row 1.', 'Row 2.', 'Row 3.'], ['Row 2.']]);
+    });
+
+    it('stores a 1.x row and a 2.x row that both came after the copy, each one time', async () => {
+      copiedRows(1);
+      inBoth('New in 2.x.', 5, '2.x');
+      inBoth('New in 1.x.', 6, '1.x');
+      await run();
+      change(db => bump(db, SESSION));
+
+      await run();
+
+      expect(texts().toSorted()).toEqual(['New in 1.x.', 'New in 2.x.', 'Row 1.']);
     });
 
     it('drops the result of each script after one that reads a listed file, also in a later capture', async () => {
