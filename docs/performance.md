@@ -8,11 +8,12 @@ The numbers come from local runs on development machines. Pull request 3 ran on 
 | Hook at the end of a turn (`Stop`) | Median 69.7 ms, p95 71.1 ms | [Pull request 21](https://github.com/dean0x/archive/pull/21), code of 0.2.0 | `packages/cli/test/perf/hook-latency.test.ts` |
 | Redaction of a 2 KB event | p95 0.32 ms | [Pull request 3](https://github.com/dean0x/archive/pull/3), code of 0.1.0 | `packages/archive/test/perf/redact-bench.test.ts` |
 | Capture of a 100 MB session, in the background | 11.2 to 11.3 s | [Pull request 3](https://github.com/dean0x/archive/pull/3), before the search index was part of capture | `packages/archive/test/perf/large-session.test.ts` |
-| First import of 1,000 Codex sessions, 300 MB, in the background | 137 s, at most 165 MB of memory | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
-| First read of a Codex session of 1 GB, in the background | 294 s, at most 1,163 MB of memory | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
-| The same session with no change | 0.15 s | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
-| The same session with one new prompt | 1.21 s | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
-| First read of a Codex session of 250 MB in the `.zst` form | 69 s, at most 1,004 MB of memory | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
+| First import of 1,000 Codex sessions, 300 MB, in the background | 145 s, at most 164 MB of memory | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
+| First read of a Codex session of 100 MB, in the background | 28 s, at most 186 MB of memory | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
+| First read of a Codex session of 1 GB, in the background | 308 s, at most 287 MB of memory | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
+| The session of 1 GB with no change | 0.17 s | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
+| The session of 1 GB with one new prompt | 1.34 s | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
+| First read of a Codex session of 250 MB in the `.zst` form | 73 s, at most 719 MB of memory | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
 | Ten MCP servers that start at once | Slowest start 266 ms, at most 80 MB of memory for one server | 2026-12-31, version 0.3.0 | `packages/cli/test/perf/mcp-start.test.ts` |
 | Start hook of another agent | Median 67.6 ms, p95 70.4 ms | 2026-12-31, version 0.3.0 | `packages/cli/test/perf/hook-latency.test.ts` |
 
@@ -35,9 +36,9 @@ The numbers come from local runs on development machines. Pull request 3 ran on 
 
 **Large session.** The worker used at most 191 MB of memory. The longest hold of the lock was 47 ms.
 
-**First import.** The sessions are made up. The time is from the start of the first background worker to the end of the last one. The rate is 2.2 MB each second. The target is 5 MB each second, so this version misses it. The longest hold of the lock was 279 ms.
+**First import.** The sessions are made up. The time is from the start of the first background worker to the end of the last one. The rate is 2.1 MB each second. The target is 5 MB each second, so this version misses it. The longest hold of the lock was 293 ms.
 
-**Codex session of 1 GB.** The session holds more than 500,000 events. Its prompts have no id of their own. The worker reads the file one time and stores each event. The memory grows with the count of events. The target is 300 MB, so this version misses it for very large sessions. A run with no change reads no byte of the session. The time of one new prompt is until the worker ends. It includes the check of the stored events. The target is 1 s, so this version misses it by 0.2 s.
+**Codex session of 1 GB.** The session holds more than 500,000 events. Its prompts have no id of their own. The worker reads the file one time and stores each event. The target for the memory is 300 MB. The memory still grows a little with the count of events. A run with no change reads no byte of the session. The time of one new prompt is until the worker ends. It includes the check of the stored events. The target is 1 s, so this version misses it by 0.3 s.
 
 **`.zst` form.** The worker decompresses the file three times and holds the text in memory. The targets are one time and 300 MB, so this version misses both. The reader refuses a `.zst` file with more than 256 MB of text.
 
