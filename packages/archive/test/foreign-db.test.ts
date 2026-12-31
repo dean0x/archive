@@ -194,10 +194,12 @@ describe('a read drops its rows when the files change under it', () => {
     const path = database('delete');
     utimesSync(path, new Date(), new Date());
     const query = vi.fn(items);
-    vi.spyOn(Date, 'now').mockReturnValue(lstatSync(path).mtimeMs + 49);
+    // Cut to whole milliseconds as the code does; the number stat can round up.
+    const written = Number(lstatSync(path, { bigint: true }).mtimeMs);
+    vi.spyOn(Date, 'now').mockReturnValue(written + 49);
     expect(readDatabasePage(path, SETS, query)).toEqual(err('LOCK_BUSY'));
     expect(query).not.toHaveBeenCalled();
-    vi.spyOn(Date, 'now').mockReturnValue(lstatSync(path).mtimeMs + 51);
+    vi.spyOn(Date, 'now').mockReturnValue(written + 50);
     expect(ids(path)).toEqual([1, 2, 3]);
   });
 
