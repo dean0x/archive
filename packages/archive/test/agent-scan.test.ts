@@ -32,6 +32,7 @@ import { readSideJson } from '../src/agents/files.js';
 import { KIMI_READER } from '../src/agents/kimi.js';
 import { GEMINI_READER } from '../src/agents/gemini.js';
 import { GOOSE_READER } from '../src/agents/goose.js';
+import { OPENCODE_READER } from '../src/agents/opencode.js';
 import { QWEN_READER } from '../src/agents/qwen.js';
 import { PI_READER } from '../src/agents/pi.js';
 import type { FormRow } from '../src/agents/form.js';
@@ -1956,7 +1957,7 @@ describe('the scan', () => {
       expect(AGENT_READERS.map(reader => [reader.agent, reader.version]))
         .toEqual([
           ['codex', CODEX_READER], ['pi', PI_READER], ['kimi-code', KIMI_READER], ['qwen-code', QWEN_READER],
-          ['gemini-cli', GEMINI_READER], ['goose', GOOSE_READER],
+          ['gemini-cli', GEMINI_READER], ['goose', GOOSE_READER], ['opencode', OPENCODE_READER],
         ]);
     });
   });
@@ -2196,8 +2197,9 @@ describe('a place with `*`', () => {
 });
 
 describe('the list of the readers', () => {
-  it('holds Codex, Pi, Kimi Code, Qwen Code, Gemini CLI and Goose', () => {
-    expect(AGENT_READERS.map(reader => reader.agent)).toEqual(['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli', 'goose']);
+  it('holds Codex, Pi, Kimi Code, Qwen Code, Gemini CLI, Goose and OpenCode', () => {
+    expect(AGENT_READERS.map(reader => reader.agent))
+      .toEqual(['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli', 'goose', 'opencode']);
   });
 
   it('is not loaded by the modules that start the worker', () => {

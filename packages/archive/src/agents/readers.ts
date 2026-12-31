@@ -8,6 +8,7 @@ import type { FormSource } from './form.js';
 import { GEMINI_READER, geminiBesideFiles, geminiSource, readGeminiSession } from './gemini.js';
 import { GOOSE_READER, gooseSource, listGooseSessions, readGooseSession } from './goose.js';
 import { KIMI_READER, kimiBesideFiles, kimiFile, kimiSource, readKimiSession } from './kimi.js';
+import { OPENCODE_READER, listOpencodeSessions, opencodeSource, readOpencodeSession } from './opencode.js';
 import { PI_READER, piSessionId, piSource, readPiSession } from './pi.js';
 import { QWEN_READER, qwenFile, qwenSource, readQwenSession } from './qwen.js';
 import { textOf } from './rows.js';
@@ -359,15 +360,24 @@ const geminiReader = (agent: AgentKey): AgentReader => ({
   tooLarge: () => undefined,
 });
 
-const gooseReader = (agent: AgentKey): AgentReader => ({
+/** How the sessions of one database are listed and read. */
+interface DatabaseSessions {
+  readonly version: string;
+  list(path: string, most: number): ReturnType<typeof listGooseSessions | typeof listOpencodeSessions>;
+  head(path: string, id: string): Result<SessionHead>;
+  source(path: string, id: string): Result<FormSource>;
+}
+
+/** A reader of sessions in a database: each one is one file of the database with its own change signal. */
+const databaseReader = (agent: AgentKey, of: DatabaseSessions): AgentReader => ({
   agent,
-  version: GOOSE_READER,
+  version: of.version,
   watched: places => places.flatMap(place => [place, `${place}-wal`]),
   list(places, limits) {
     const sessions: ListedSession[] = [];
     let limited = false;
     for (const path of places) {
-      const listed = listGooseSessions(path, limits.files - sessions.length);
+      const listed = of.list(path, limits.files - sessions.length);
       if (!listed.ok) return listed;
       sessions.push(...listed.value.sessions.map(({ id, signal, bytes, changedMs }) =>
         ({ id, files: [{ path, name: 'main', place: path, size: bytes, mtimeMs: changedMs, signal }] })));
@@ -376,23 +386,44 @@ const gooseReader = (agent: AgentKey): AgentReader => ({
     return ok({ sessions, limited });
   },
   head({ id, files: [file] }) {
-    if (file === undefined) return err('BAD_INPUT');
-    const session = readGooseSession(file.path, id);
-    if (!session.ok) return session;
-    const { nativeId, cwd, startedAt, parent, copyOf, unnamedParent } = session.value;
-    const parents = [...new Set([parent, copyOf])].flatMap(one => (one === null || one === nativeId ? [] : [one]));
-    return ok({ nativeId, folder: cwd, startedAt, parents, ...(unnamedParent ? { unnamedParent: true as const } : {}) });
+    return file === undefined ? err('BAD_INPUT') : of.head(file.path, id);
   },
   source({ id, files: [file] }) {
-    return file === undefined ? err('BAD_INPUT') : gooseSource({ file: file.path, id });
+    return file === undefined ? err('BAD_INPUT') : of.source(file.path, id);
   },
   // A database is not compressed, so no read refuses one for its size.
   tooLarge: () => undefined,
 });
 
+const gooseReader = (agent: AgentKey): AgentReader => databaseReader(agent, {
+  version: GOOSE_READER,
+  list: listGooseSessions,
+  head(path, id) {
+    const session = readGooseSession(path, id);
+    if (!session.ok) return session;
+    const { nativeId, cwd, startedAt, parent, copyOf, unnamedParent } = session.value;
+    const parents = [...new Set([parent, copyOf])].flatMap(one => (one === null || one === nativeId ? [] : [one]));
+    return ok({ nativeId, folder: cwd, startedAt, parents, ...(unnamedParent ? { unnamedParent: true as const } : {}) });
+  },
+  source: (file, id) => gooseSource({ file, id }),
+});
+
+const opencodeReader = (agent: AgentKey): AgentReader => databaseReader(agent, {
+  version: OPENCODE_READER,
+  list: listOpencodeSessions,
+  head(path, id) {
+    const session = readOpencodeSession(path, id);
+    if (!session.ok) return session;
+    const { cwd, startedAt, parent, unnamedParent } = session.value;
+    const parents = parent === null ? [] : [parent];
+    return ok({ nativeId: id, folder: cwd, startedAt, parents, ...(unnamedParent ? { unnamedParent: true as const } : {}) });
+  },
+  source: (file, id) => opencodeSource({ file, id }),
+});
+
 const READERS = [
   ['codex', codexReader], ['pi', piReader], ['kimi-code', kimiReader], ['qwen-code', qwenReader], ['gemini-cli', geminiReader],
-  ['goose', gooseReader],
+  ['goose', gooseReader], ['opencode', opencodeReader],
 ] as const;
 
 export const AGENT_READERS: readonly AgentReader[] = Object.freeze(READERS.flatMap(([name, make]) => {

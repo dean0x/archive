@@ -72,6 +72,11 @@ export function guardedSql(column: string, as: string, kind: 'text' | 'json'): s
   return `${fault} AS ${as}_fault, CASE WHEN (${fault}) IS NULL THEN ${column} END AS ${as}`;
 }
 
+/** The SQL of a JSON value that a reader can take, else null. `column` is a name in the code, never data. */
+export const readableJson = (column: string): string =>
+  `CASE WHEN typeof(${column}) = 'text' AND octet_length(${column}) <= ${MAX_VALUE_BYTES} AND json_valid(${column}) ` +
+  `THEN ${column} END`;
+
 /** True if the query gives at least one row, and each such row passes `test`. */
 function found(rows: ForeignRows, sql: string, params: readonly SqlValue[], test: (row: SqlRow) => boolean): Result<boolean | undefined> {
   let passed: boolean | undefined;
