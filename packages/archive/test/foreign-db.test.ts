@@ -337,6 +337,25 @@ describe('the shape of a database', () => {
     const page = unwrap(shape('CREATE TABLE entry (id); CREATE TABLE mark (id);', pair));
     expect([...page.tables].sort()).toEqual(['entry', 'mark']);
   });
+
+  const optional: readonly TableSet[] = [{ item: { columns: ['id'], optional: ['up', 'gen'] } }];
+
+  it.each([
+    ['the optional columns that are there', 'CREATE TABLE item (id, up);', ['item.up']],
+    ['no optional column that is absent', 'CREATE TABLE item (id);', []],
+    ['no generated column as an optional one', 'CREATE TABLE item (id, up GENERATED ALWAYS AS (id) VIRTUAL, gen);', ['item.gen']],
+  ])('gives the query %s', (_name, sql, columns) => {
+    let given: readonly string[] = [];
+    const page = unwrap(readDatabasePage(database('delete', sql), optional, (_tables, there) => {
+      given = [...there];
+      return undefined;
+    }));
+    expect([given, [...page.columns]]).toEqual([columns, columns]);
+  });
+
+  it('refuses a table without a required column that has optional columns', () => {
+    expect(shape('CREATE TABLE item (up, gen);', optional)).toEqual(err('BAD_INPUT'));
+  });
 });
 
 describe('one page', () => {
@@ -357,6 +376,14 @@ describe('one page', () => {
     expect(text.rows.map(row => [row.said_fault, row.said === null])).toEqual([
       ['too_large', true], ['not_text', true], [null, false],
     ]);
+  });
+
+  it('gives more than 500 rows to a query that asks for them, and no more than it asks', () => {
+    const path = database('delete', `${TABLE}${ROWS(700)}`);
+    const sql = 'SELECT id FROM item ORDER BY id';
+    const whole = unwrap(all(path, { sql, most: 1_000 }));
+    const part = unwrap(all(path, { sql, most: 600 }));
+    expect([whole.rows.length, whole.more, part.rows.length, part.more]).toEqual([700, false, 600, true]);
   });
 
   it('has at most 500 rows', () => {

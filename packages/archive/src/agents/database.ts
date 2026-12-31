@@ -10,25 +10,34 @@ import type { ForeignRows, SqlRow, SqlValue } from '../sqlite.js';
  */
 
 const MAX_PAGE_ROWS = 500;
+/** The most rows of a page that asks for more than `MAX_PAGE_ROWS`. */
+const MAX_LIST_ROWS = 200_000;
 /** A value above this size is never loaded. */
 const MAX_VALUE_BYTES = 8 * 1024 * 1024;
 
+/** The columns of one table that the reader uses: those that must be there, and those that an older layout lacks. */
+export type TableColumns = readonly string[] | { readonly columns: readonly string[]; readonly optional: readonly string[] };
+
 /**
- * Tables that must be there all together or not at all, each with the columns that the reader uses. The sets of one
- * reader share no table. The names are code, never data.
+ * Tables that must be there all together or not at all, each with its columns. The sets of one reader share no table.
+ * The names are code, never data.
  */
-export type TableSet = Readonly<Record<string, readonly string[]>>;
+export type TableSet = Readonly<Record<string, TableColumns>>;
 
 export interface PageQuery {
   /** With no `LIMIT` below the limit of a page: the page stops the query itself. Order it by a key with an index. */
   readonly sql: string;
   readonly params?: readonly SqlValue[];
+  /** The most rows of this page, at most 200,000. Without it, 500. For a query that needs all its rows in one read. */
+  readonly most?: number;
 }
 
 export interface DatabasePage {
   /** The tables of the sets that are there. */
   readonly tables: ReadonlySet<string>;
-  /** At most 500 rows, and no row above `MAX_BATCH_BYTES` in total, except the first. A whole number is a `bigint`. */
+  /** The optional columns that are there, each as `<table>.<column>`. A generated column does not count. */
+  readonly columns: ReadonlySet<string>;
+  /** At most the rows of the query, and no row above `MAX_BATCH_BYTES` in total, except the first. A whole number is a `bigint`. */
   readonly rows: readonly SqlRow[];
   /** True if the query has a further row after these. */
   readonly more: boolean;
@@ -56,8 +65,31 @@ function found(rows: ForeignRows, sql: string, params: readonly SqlValue[], test
   return given.ok ? ok(passed) : given;
 }
 
+/** True for a column that is there and holds stored values. */
+function hasColumn(rows: ForeignRows, table: string, column: string): Result<boolean> {
+  // This list leaves out generated columns, which run an expression of the schema.
+  const named = found(rows, "SELECT 1 FROM pragma_table_info(?, 'main') WHERE name = ?", [table, column], () => true);
+  return named.ok ? ok(named.value !== undefined) : named;
+}
+
+/** Test the columns of one plain table, and add its optional ones that are there to `optional`. */
+function testColumns(rows: ForeignRows, table: string, asked: TableColumns, optional: Set<string>): Result<void> {
+  const { columns, optional: others } = 'columns' in asked ? asked : { columns: asked, optional: [] };
+  for (const column of columns) {
+    const there = hasColumn(rows, table, column);
+    if (!there.ok) return there;
+    if (!there.value) return err('BAD_INPUT');
+  }
+  for (const column of others) {
+    const there = hasColumn(rows, table, column);
+    if (!there.ok) return there;
+    if (there.value) optional.add(`${table}.${column}`);
+  }
+  return ok(undefined);
+}
+
 /** True for a set that is there, with plain tables and all their columns. False for a set of which no table is there. */
-function hasSet(rows: ForeignRows, set: TableSet): Result<boolean> {
+function hasSet(rows: ForeignRows, set: TableSet, optional: Set<string>): Result<boolean> {
   const tables = Object.entries(set);
   let there = 0;
   for (const [table, columns] of tables) {
@@ -67,25 +99,22 @@ function hasSet(rows: ForeignRows, set: TableSet): Result<boolean> {
     if (!plain.ok) return plain;
     if (plain.value === undefined) continue;
     if (!plain.value) return err('BAD_INPUT');
-    for (const column of columns) {
-      // This list leaves out generated columns, which run an expression of the schema.
-      const named = found(rows, "SELECT 1 FROM pragma_table_info(?, 'main') WHERE name = ?", [table, column], () => true);
-      if (!named.ok) return named;
-      if (named.value === undefined) return err('BAD_INPUT');
-    }
+    const tested = testColumns(rows, table, columns, optional);
+    if (!tested.ok) return tested;
     there += 1;
   }
   return there === 0 || there === tables.length ? ok(there > 0) : err('BAD_INPUT');
 }
 
-function presentTables(rows: ForeignRows, sets: readonly TableSet[]): Result<ReadonlySet<string>> {
-  const present = new Set<string>();
+function shapeOf(rows: ForeignRows, sets: readonly TableSet[]): Result<Pick<DatabasePage, 'tables' | 'columns'>> {
+  const tables = new Set<string>();
+  const columns = new Set<string>();
   for (const set of sets) {
-    const there = hasSet(rows, set);
+    const there = hasSet(rows, set, columns);
     if (!there.ok) return there;
-    if (there.value) for (const table of Object.keys(set)) present.add(table);
+    if (there.value) for (const table of Object.keys(set)) tables.add(table);
   }
-  return ok(present);
+  return ok({ tables, columns });
 }
 
 function rowBytes(row: SqlRow): number {
@@ -101,10 +130,11 @@ function pageOf(rows: ForeignRows, asked: PageQuery): Result<Pick<DatabasePage, 
   const page: SqlRow[] = [];
   let bytes = 0;
   let more = false;
+  const most = Math.min(asked.most ?? MAX_PAGE_ROWS, MAX_LIST_ROWS);
   // One row more than a page holds shows that the query has more.
-  const given = rows(asked.sql, asked.params ?? [], MAX_PAGE_ROWS + 1, row => {
+  const given = rows(asked.sql, asked.params ?? [], most + 1, row => {
     bytes += rowBytes(row);
-    more = page.length === MAX_PAGE_ROWS || (page.length > 0 && bytes > MAX_BATCH_BYTES);
+    more = page.length >= most || (page.length > 0 && bytes > MAX_BATCH_BYTES);
     if (!more) page.push(row);
     return !more;
   });
@@ -112,23 +142,25 @@ function pageOf(rows: ForeignRows, asked: PageQuery): Result<Pick<DatabasePage, 
 }
 
 /**
- * One page of a database of another agent. `query` gets the tables that are there, and it gives the query of the page,
- * or undefined for a page with no rows. A set of which only a part is there, a view or a virtual table in the place of a
- * table, or a missing column gives `BAD_INPUT`. Any other fault is one of `openForeign`.
+ * One page of a database of another agent. `query` gets the tables and the optional columns that are there, and it gives
+ * the query of the page, or undefined for a page with no rows. A set of which only a part is there, a view or a virtual
+ * table in the place of a table, or a missing column that is not optional gives `BAD_INPUT`. Any other fault is one of
+ * `openForeign`.
  */
 export function readDatabasePage(
-  path: string, sets: readonly TableSet[], query: (tables: ReadonlySet<string>) => PageQuery | undefined,
+  path: string, sets: readonly TableSet[],
+  query: (tables: ReadonlySet<string>, columns: ReadonlySet<string>) => PageQuery | undefined,
 ): Result<DatabasePage> {
   const opened = openForeign(path);
   if (!opened.ok) return opened;
   try {
     return opened.value.read<DatabasePage>(rows => {
-      const tables = presentTables(rows, sets);
-      if (!tables.ok) return tables;
-      const asked = query(tables.value);
-      if (asked === undefined) return ok({ tables: tables.value, rows: [], more: false });
+      const shape = shapeOf(rows, sets);
+      if (!shape.ok) return shape;
+      const asked = query(shape.value.tables, shape.value.columns);
+      if (asked === undefined) return ok({ ...shape.value, rows: [], more: false });
       const page = pageOf(rows, asked);
-      return page.ok ? ok({ tables: tables.value, ...page.value }) : page;
+      return page.ok ? ok({ ...shape.value, ...page.value }) : page;
     });
   } finally {
     // The page is tested, and a close of a database that was only read changes no file.
