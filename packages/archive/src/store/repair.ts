@@ -203,8 +203,9 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
     raise: () => {
       if (raised) return ok(undefined);
       const done = raiseRecordGeneration(p);
-      raised = done.ok;
-      return done;
+      if (!done.ok) return done;
+      raised = true;
+      return ok(undefined);
     },
   };
 
@@ -243,19 +244,17 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
   const live = scanned.value.filter(header => !dead.has(header.session_id));
   const stateNow = readState(p);
   if (!stateNow.ok) return stateNow;
-  let published = stateNow.value.published;
-  // A crash between steps 5 and 6 left a header above published. Fix that first, so no new value repeats it.
+  // A crash between steps 5 and 6 left a header above published. Publish it, so readers list it.
   const highest = live.reduce((most, header) => Math.max(most, header.capture_seq), 0);
-  if (highest > published) {
+  if (highest > stateNow.value.published) {
     const raise = progress.raise();
     if (!raise.ok) return raise;
     const publish = publishCapture(p, highest);
     if (!publish.ok) return publish;
-    published = highest;
   }
   clearUnpublished(p);
 
-  const headers = repairHeaders(p, live, published, deadline, progress);
+  const headers = repairHeaders(p, live, deadline);
   if (!headers.ok) return headers;
   // A replacement index catches up by its own build, so rows that a rebuild will drop are not worth the time.
   const index: IndexCatchUp = indexError === null && !rebuild
@@ -276,11 +275,8 @@ interface HeaderRepair {
   readonly complete: boolean;
 }
 
-/** Give a header to valid lines above `event_count`. Each fix takes the next `capture_seq` above `published`. */
-function repairHeaders(
-  p: ProjectRef, live: readonly SessionHeader[], start: number, deadline: Deadline, progress: Progress,
-): Result<HeaderRepair> {
-  let published = start;
+/** Give a header to valid lines above `event_count`. Each fix takes its `capture_seq` from a raise of its own. */
+function repairHeaders(p: ProjectRef, live: readonly SessionHeader[], deadline: Deadline): Result<HeaderRepair> {
   let repaired = 0;
   let damaged = 0;
   let repairing = true;
@@ -302,18 +298,16 @@ function repairHeaders(
       current.push(header);
       continue;
     }
-    const raise = progress.raise();
-    if (!raise.ok) return raise;
-    const captureSeq = published + 1;
+    const raised = raiseRecordGeneration(p);
+    if (!raised.ok) return raised;
     const fixed: SessionHeader = {
-      ...header, event_count: tail.value.lastSeq, capture_seq: captureSeq,
+      ...header, event_count: tail.value.lastSeq, capture_seq: raised.value,
       last_event_at: tail.value.events.at(-1)?.ts ?? header.last_event_at,
     };
     const written = writeHeader(p, fixed);
     if (!written.ok) return written;
-    const publish = publishCapture(p, captureSeq);
+    const publish = publishCapture(p, raised.value);
     if (!publish.ok) return publish;
-    published = captureSeq;
     repaired += 1;
     current.push(fixed);
   }

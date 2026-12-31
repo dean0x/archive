@@ -186,6 +186,15 @@ function stampSource(source: SourceOffsets, lastSeq: number): Result<SourceOffse
   return parseSrc({ ...source, files });
 }
 
+/**
+ * The `capture_seq` of a planned header that publishes, until the raise of the generation gives its number. `numbered`
+ * puts that number in before the header is written.
+ */
+const UNNUMBERED = 1;
+
+const numbered = (plan: Plan, captureSeq: number): SessionHeader =>
+  plan.publishing ? { ...plan.updated, capture_seq: captureSeq } : plan.updated;
+
 function nextHeader(
   base: SessionHeader, batch: CaptureBatch, written: readonly ArchiveEvent[], newest: ArchiveEvent | undefined,
   eventCount: number, captureSeq: number,
@@ -278,8 +287,7 @@ function planBatch(p: ProjectRef, batch: CaptureBatch): Result<Plan | undefined>
   const publishing = eventCount > base.event_count;
   const loaded = readStateOrNew(p);
   if (!loaded.ok) return loaded;
-  const captureSeq = publishing ? loaded.value.state.published + 1 : base.capture_seq;
-  if (!Number.isSafeInteger(captureSeq)) return err('IO_ERROR');
+  const captureSeq = publishing ? UNNUMBERED : base.capture_seq;
   const updated = nextHeader(base, batch, written, written.at(-1) ?? tail.value.events.at(-1), eventCount, captureSeq);
   if (!updated.ok) return updated;
   const source = stampSource(batch.source, eventCount);
@@ -451,20 +459,21 @@ function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options
   if (!side.ok) return side;
   const appended = writeEvents(p, plan, step, 'flush');
   if (!appended.ok) return appended;
-  const closed = closeRecord(p, plan, plan.updated, step, 'flush');
+  const header = numbered(plan, raised.value);
+  const closed = closeRecord(p, plan, header, step, 'flush');
   if (!closed.ok) return closed;
   step('publish');
   if (plan.publishing) {
-    const published = publish(p, plan.updated.capture_seq);
+    const published = publish(p, header.capture_seq);
     if (!published.ok) return published;
   }
   options.pause?.('published');
 
   step('index');
   const index = plan.publishing
-    ? indexPublished(p, [plan.updated], deadline, options.indexer ?? NO_INDEXER)
+    ? indexPublished(p, [header], deadline, options.indexer ?? NO_INDEXER)
     : NOTHING_TO_INDEX;
-  return ok(batchResult(plan, plan.updated, index));
+  return ok(batchResult(plan, header, index));
 }
 
 function checkBatch(batch: CaptureBatch): Result<void> {
@@ -474,8 +483,8 @@ function checkBatch(batch: CaptureBatch): Result<void> {
 }
 
 /**
- * Write one capture batch of one session in one hold of the main lock (contract 5.4). The worker runs
- * `repairAtStart` once before its first batch, so every `capture_seq` value is new.
+ * Write one capture batch of one session in one hold of the main lock (contract 5.4). The raise of `gen_record`
+ * reserves each `capture_seq`, so every value is new. The worker runs `repairAtStart` once before its first batch.
  * Call it again for a batch that holds only a status change: it writes the header with the same `capture_seq`.
  */
 export function writeBatch(
@@ -572,12 +581,19 @@ function captureGroup(
     for (const { at } of live) results[at] = error;
     return ok({ results, failed: true });
   };
-  const raised = raiseRecordGeneration(p);
+  const publishers = planned.filter(({ plan }) => plan.publishing).length;
+  const raised = raiseRecordGeneration(p, Math.max(1, publishers));
   if (!raised.ok) return failed(raised);
   options.pause?.('generation-raised');
 
+  // The headers that publish take the last values of the raise, in the order of the members. A member that fails
+  // leaves its value unused.
+  let captureSeq = raised.value - publishers;
+  const headed = planned.map(member => (
+    { ...member, header: numbered(member.plan, member.plan.publishing ? ++captureSeq : captureSeq) }
+  ));
   const sync = phaseSync(options.platform ?? process.platform);
-  const opened = writePhase(p, live, results, ({ plan, step }) => {
+  const opened = writePhase(p, headed, results, ({ plan, step }) => {
     const left = timeLeft(deadline);
     if (!left.ok) return left;
     const record = openRecord(p, plan, step, sync);
@@ -585,39 +601,27 @@ function captureGroup(
   });
   if (!opened.ok) return failed(opened);
   live = opened.value;
-  const appended = writePhase(p, live, results, ({ plan, step }) => writeEvents(p, plan, step, sync));
+  const appended = writePhase(p, opened.value, results, ({ plan, step }) => writeEvents(p, plan, step, sync));
   if (!appended.ok) return failed(appended);
   live = appended.value;
-
-  // Each header takes the next value above the published one, in the order of the members.
-  const state = readState(p);
-  if (!state.ok) return failed(state);
-  let captureSeq = state.value.published;
-  const headers = new Map<number, SessionHeader>();
-  const closed = writePhase(p, live, results, ({ at, plan, step }) => {
-    const header = plan.publishing ? { ...plan.updated, capture_seq: captureSeq + 1 } : plan.updated;
-    const record = closeRecord(p, plan, header, step, sync);
-    if (!record.ok) return record;
-    if (plan.publishing) captureSeq = header.capture_seq;
-    headers.set(at, header);
-    return record;
-  });
+  const closed = writePhase(p, appended.value, results, ({ plan, step, header }) => closeRecord(p, plan, header, step, sync));
   if (!closed.ok) return failed(closed);
   live = closed.value;
 
   for (const { step } of live) step('publish');
-  if (captureSeq > state.value.published) {
-    const published = publish(p, captureSeq);
+  const fresh = closed.value.flatMap(({ plan, header }) => (plan.publishing ? [header] : []));
+  const newest = fresh.at(-1);
+  if (newest !== undefined) {
+    const published = publish(p, newest.capture_seq);
     if (!published.ok) return failed(published);
   }
   options.pause?.('published');
 
   // Step 7 comes only here, after the flush of each phase.
   for (const { step } of live) step('index');
-  const fresh = live.flatMap(({ at, plan }) => (plan.publishing ? headers.get(at) ?? [] : []));
   const index = fresh.length === 0 ? NOTHING_TO_INDEX : indexPublished(p, fresh, deadline, options.indexer ?? NO_INDEXER);
-  for (const { at, plan } of live) {
-    results[at] = ok(batchResult(plan, headers.get(at) ?? plan.updated, plan.publishing ? index : NOTHING_TO_INDEX));
+  for (const { at, plan, header } of closed.value) {
+    results[at] = ok(batchResult(plan, header, plan.publishing ? index : NOTHING_TO_INDEX));
   }
   return ok({ results, failed: false });
 }

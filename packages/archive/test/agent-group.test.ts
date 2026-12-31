@@ -23,14 +23,22 @@ import type { ScanOptions, ScanReport } from '../src/agents/scan.js';
 import { listSessions, readEvents } from '../src/api.js';
 import { install, uninstall } from '../src/install/install.js';
 import { checkActiveProject } from '../src/project.js';
-import { findHeader } from '../src/store/headers.js';
+import { findHeader, scanAllHeaders } from '../src/store/headers.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { readState } from '../src/store/state.js';
-import { WRITE_STEPS, writeBatch } from '../src/store/writer.js';
+import { WRITE_STEPS, writeBatch, writeGroup } from '../src/store/writer.js';
 import type { WriteStep } from '../src/store/writer.js';
 
-/** A failure of the next flush to disk, once a test asks for it. */
-const disk = vi.hoisted(() => ({ failNext: false }));
+/** A failure of the next flush to disk, once a test asks for it, and the count of the raises of the generation. */
+const disk = vi.hoisted(() => ({ failNext: false, raises: 0 }));
+vi.mock('../src/store/state.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/store/state.js')>();
+  const raiseRecordGeneration: typeof actual.raiseRecordGeneration = (...args) => {
+    disk.raises += 1;
+    return actual.raiseRecordGeneration(...args);
+  };
+  return { ...actual, raiseRecordGeneration };
+});
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
   const fsyncSync: typeof actual.fsyncSync = fd => {
@@ -108,9 +116,9 @@ function expectWhole(numbers: readonly number[]): void {
 
 /** The raises of the record generation: one for each write that changed the store. */
 async function writes(over: Partial<ScanOptions> = {}): Promise<number> {
-  const before = state().gen_record;
+  const before = disk.raises;
   await scan(over);
-  return state().gen_record - before;
+  return disk.raises - before;
 }
 
 /** Each step of the scan as `<step> <session number>`. */
@@ -292,4 +300,32 @@ describe('a kill during the writes of a round', () => {
     await scan();
     expectWhole(NUMBERS);
   });
+
+  // The group holds the sessions 2 to 4, so its headers are the steps 2 to 4 of their name.
+  it.each([['header', 2], ['header', 3], ['header', 4], ['publish', 2]] as const)(
+    'before the step %s number %i gives no number twice to a writer that was alive before', async (step, count) => {
+      written(4);
+
+      const run = spawnWithStdin(
+        process.execPath, ['--disable-warning=ExperimentalWarning', groupChild, codexHome, step, String(count)],
+        { input: '', cwd: p.root },
+      );
+      expect(run).toMatchObject({ kind: 'failed', signal: 'SIGKILL' });
+      // This process made its repair before the kill, and makes no new one.
+      const later = [5, 6, 7].map(n => `00000000-0000-4000-8000-00000000000${n}` as SessionId);
+      unwrap(writeBatch(p, fixtureBatch(later[0] as SessionId, 0, 2)));
+      const group = unwrap(writeGroup(p, later.slice(1).map(id => ({ batch: fixtureBatch(id, 0, 2) }))));
+      expect(group.failed).toBe(false);
+
+      const numbers = unwrap(scanAllHeaders(p)).map(one => one.capture_seq).filter(number => number > 0);
+      expect(new Set(numbers).size).toBe(numbers.length);
+      expect(listed().length).toBeGreaterThanOrEqual(4);
+
+      unwrap(repairAtStart(p));
+      await scan();
+      for (const n of NUMBERS) expect(texts(n)).toEqual(promptsOf(n));
+      const captures = listed().map(session => session.capture_seq);
+      expect([captures.length, new Set(captures).size]).toEqual([7, 7]);
+    },
+  );
 });

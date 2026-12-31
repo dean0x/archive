@@ -49,19 +49,27 @@ export function readStateOrNew(p: ProjectRef): Result<{ readonly state: ArchiveS
   return fresh.ok ? ok({ state: fresh.value, stored: false }) : fresh;
 }
 
-/** Call under the main lock, before the data of the same hold changes. A new state is stored with its key. */
-export function raiseRecordGeneration(p: ProjectRef): Result<void> {
+/**
+ * Call under the main lock, before the data of the same hold changes. A new state is stored with its key. It gives the
+ * new value, which is above `published` and above each value that an earlier raise gave. So the last `count` values up
+ * to it are reserved as `capture_seq` of the headers of this hold: a process that stops before `published` leaves
+ * numbers that no later write takes.
+ */
+export function raiseRecordGeneration(p: ProjectRef, count = 1): Result<number> {
+  if (!Number.isSafeInteger(count) || count < 1) return err('BAD_INPUT');
   const current = readStateOrNew(p);
   if (!current.ok) return current;
-  const gen_record = current.value.state.gen_record + 1;
+  const { state } = current.value;
+  const gen_record = Math.max(state.published, state.gen_record) + count;
   if (!Number.isSafeInteger(gen_record)) return err('IO_ERROR');
-  return writeState(p, { ...current.value.state, gen_record });
+  const written = writeState(p, { ...state, gen_record });
+  return written.ok ? ok(gen_record) : written;
 }
 
 /**
- * The projects where a write of this process left a header above `published`. The next write would give its
- * `capture_seq` again, and two headers with one value close the store for each reader and for the repair. So no
- * capture writes there until `repairAtStart` raised `published`. A new process starts with that repair.
+ * The projects where a write of this process left a header above `published`: a flush or the publish failed. A later
+ * publish would pass its number, and readers would then take a session whose files may not be on the disk. So no
+ * capture of this process writes there until `repairAtStart` raised `published`. A new process starts with that repair.
  */
 const unpublished = new Set<string>();
 

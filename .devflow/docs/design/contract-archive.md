@@ -253,12 +253,12 @@ loadSecretScan(): Promise<Result<(text: string) => Result<{ hits: { ruleId: stri
 - Every input is parsed at the boundary. A bad session id or citation gives `BAD_INPUT`, never a file path lookup.
 
 ### 5.2 Cursor: how curation reads only new turns
-- Each capture that adds at least one event to a session takes the next `capture_seq` value and writes it into that session header. `state.json` holds `published`: the highest `capture_seq` whose header is written. `currentCursor` returns `published`.
+- Each capture that adds at least one event to a session takes a new `capture_seq` value and writes it into that session header. The raise of `gen_record` reserves the value (5.4), so the values can have gaps. `state.json` holds `published`: the highest `capture_seq` whose header is written. `currentCursor` returns `published`.
 - Curation keeps two values: the last `cursor` it saw, and per session the last `seq` it read.
 - `listSessions({ afterCursor })` gives the sessions whose `capture_seq` is greater than `afterCursor` and at most `published`, ascending. For each, `readEvents({ afterSeq })` gives only the new events.
 - **Stable read.** `listSessions` and `listRecentSessions` read `published` (p1), scan the headers, then read `published` again (p2). If p1 and p2 differ, they scan again, at most 5 times, then return `LOCK_BUSY`. They return only headers with `capture_seq <= p1`. So a header that moved during the scan never causes a skip.
 - Pages: the returned `cursor` is the `capture_seq` of the last session in the page, or `afterCursor` if the page is empty. Call again until a page is empty. Each `capture_seq` value belongs to one session, so a page limit never skips a session.
-- The cursor never goes back. `reindex` does not change it. `published` never decreases, also when `forget` or retention removes the session that holds the highest value. So a value is never given to two captures.
+- The cursor never goes back. `reindex` does not change it. `published` never decreases, also when `forget` or retention removes the session that holds the highest value. So a value is never given to two captures, also when a process stops between the header and `published`.
 - A status-only change (for example `SessionEnd` with no new events) rewrites the header with the same `capture_seq` and does not change `published`.
 
 ### 5.3 Deletions cursor
@@ -272,7 +272,7 @@ loadSecretScan(): Promise<Result<(text: string) => Result<{ hits: { ruleId: stri
   2a. If the events file does not end with a newline (an earlier crash), truncate it to the last newline.
   3. Append the events and `fsync`.
   4. Write `<session_id>.src.json` (offsets, fingerprints, open tool pairs for rule 7).
-  5. Write the header with the new `event_count` and `capture_seq = published + 1` (temp file and rename).
+  5. Write the header with the new `event_count` and the `capture_seq` that the raise of `gen_record` reserved (temp file and rename).
   6. Write `published = capture_seq` in `state.json` (temp file and rename). From this step on, the capture is published.
   7. Index the contiguous visible range above the session's index watermark, read from the record (never from the batch in memory), still under the lock, in transactions of at most 1,000 rows. First check the tombstones again. A failure here never undoes steps 1 to 6; the next worker run catches up.
 - Each holder has a deadline (2.5). At the deadline, a capture commits what is published, stops the index step at a transaction boundary, and releases the lock. Catch-up continues in the next lock hold. The lock wait (`busy_timeout`) and the hold deadline are separate bounds.
@@ -283,7 +283,7 @@ loadSecretScan(): Promise<Result<(text: string) => Result<{ hits: { ruleId: stri
 - The HMAC key in `state.json` is written once, before the first capture writes any event.
 - Only the worker changes the index (capture, catch-up) and only maintenance replaces it (7.5), always under the lock. Search filters out hits of tombstoned sessions at once, before the index catches up.
 - **Index generations.** The index file is `index-<gen>.db` in rollback-journal mode (`journal_mode=DELETE`, no `-wal` or `-shm`). `state.json` names the current `index_gen`. Search reads `index_gen`, opens that file read only for one request, and closes it; if the file is gone, it reads `index_gen` once more and retries once. A replacement is built in a private staging file `index-<gen>.<pid>.<rand>.tmp`, then published under the lock: write the new `index_gen` in `state.json`, then unlink the old file. An open reader keeps its old inode until it closes, and the next request opens the new file.
-- **Record generations.** `state.json` holds `gen_record` (incremented by every publish, status change, tombstone and rerun write) and `gen_feedback` (incremented by every feedback append or rewrite). A writer raises the generation in `state.json` and then writes the data, both in one hold of the main lock, so a crash never leaves changed data under an old generation. Maintenance checks only the generations of the data that it rewrites (2.5).
+- **Record generations.** `state.json` holds `gen_record` (incremented by every publish, status change, tombstone and rerun write) and `gen_feedback` (incremented by every feedback append or rewrite). A writer raises the generation in `state.json` and then writes the data, both in one hold of the main lock, so a crash never leaves changed data under an old generation. The new `gen_record` is `max(published, gen_record)` plus a count: 1, or for a write of a group the count of its sessions that take a new `capture_seq` (at least 1). The last values up to the new one are the `capture_seq` of those headers, in their order. A header that is not written leaves its value unused. Maintenance checks only the generations of the data that it rewrites (2.5).
 - **Staging and old generations.** Only a maintenance run (which holds `maint.db`) creates staging files. So when a process gets `maint.db` with zero wait, every staging file `index-*.tmp`, every `index-<gen>.db` that is not the current `index_gen`, and the SQLite sidecars of all of them (`-journal`) are left over, and it deletes them (each passes `guardPath` first). This cleanup runs at worker start (if `maint.db` is free) and at the end of every maintenance run. No pid decides a deletion. A hot journal of the current index is never deleted: SQLite rolls it back at the next open.
 - The same partial-line rule applies to `feedback.jsonl` and `tombstones.jsonl`.
 

@@ -137,7 +137,7 @@ function expectWhole(ids: readonly SessionId[], events = 2): void {
 }
 
 describe('a group write', () => {
-  it('gives each session its own capture_seq, raises the generation once and publishes the last', () => {
+  it('gives each session its own capture_seq, raises the generation once by their count and publishes the last', () => {
     const before = state().gen_record;
 
     const written = group([FIRST, SECOND, THIRD]);
@@ -146,7 +146,7 @@ describe('a group write', () => {
     expect(written.results).toEqual([1, 2, 3].map(captureSeq => ok({
       outcome: 'published', appended: 2, captureSeq, eventCount: 2, indexed: true, indexError: null,
     })));
-    expect(state()).toMatchObject({ published: 3, gen_record: before + 1 });
+    expect(state()).toMatchObject({ published: 3, gen_record: before + 3 });
     expectWhole([FIRST, SECOND, THIRD]);
   });
 
@@ -277,7 +277,8 @@ describe('a group write', () => {
     expect(written.failed).toBe(false);
     expect(written.results).toEqual([
       ok(expect.objectContaining({ outcome: 'tombstoned' })), ok(expect.objectContaining({ outcome: 'refused' })),
-      err('CONCURRENT_CHANGE'), ok(expect.objectContaining({ outcome: 'published', captureSeq: 1 })),
+      // The refusal before the group raised the generation too, so the number is not the first one.
+      err('CONCURRENT_CHANGE'), ok(expect.objectContaining({ outcome: 'published', captureSeq: 2 })),
     ]);
     expect([FIRST, SECOND, THIRD].map(id => findHeader(p, id).ok)).toEqual([false, false, false]);
     expect(seqs(FOURTH)).toEqual([1, 2]);
@@ -292,9 +293,10 @@ describe('a group write', () => {
     }));
 
     expect(written.failed).toBe(false);
+    // The number of the member that failed stays unused.
     expect(written.results.map(result => (result?.ok === true ? result.value.captureSeq : result?.error.code)))
-      .toEqual([1, 'UNTRUSTED_FILE', 2]);
-    expect(state().published).toBe(2);
+      .toEqual([1, 'UNTRUSTED_FILE', 3]);
+    expect(state().published).toBe(3);
     expect(existsSync(join(p.root, 'elsewhere'))).toBe(false);
   });
 
