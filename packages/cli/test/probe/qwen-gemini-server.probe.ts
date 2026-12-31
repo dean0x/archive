@@ -259,7 +259,9 @@ describe.runIf(ACTIVE).each(PROGRAMS)('$name $version with the archive server', 
     expect([exits, model.waiting()]).toEqual([[0, 0, 0, 0], 0]);
   });
 
-  it('runs our start hook in a print run, whose request holds the lesson one time', () => {
+  it('runs our start hook with its time limit in a print run, whose request holds the lesson one time', () => {
+    const settings = JSON.parse(entries) as { hooks: { SessionStart: unknown[] } };
+    expect(settings.hooks.SessionStart).toEqual([{ hooks: [expect.objectContaining({ timeout: 5_000 })] }]);
     expect(first.map(request => count(textOf(request), at('red').note)).filter(times => times > 0)).toEqual([1]);
     expect(first.some(request => textOf(request).includes(kind.search))).toBe(kind.printSearch);
   });
