@@ -38,6 +38,8 @@ The archive adds `mcp.archive` to `opencode.json` in `~/.config/opencode`. If on
 - If you rename `opencode.json` to `opencode.jsonc` later, `archive doctor` says that the entry was taken out, and `archive uninstall` leaves it in the new file. Remove it by hand.
 - Before the archive changes a file that is there, it keeps a copy with the end `.archive-backup`.
 - After `uninstall`, an empty `mcp` object can stay.
+- If one of the settings files of OpenCode has `mcp.servers`, the archive adds no new entry, and `archive doctor` prints the lines that you can add there. An entry that is there already stays.
+- A change puts a new file in the place of the old one. Its mode stays. Its group and its extended attributes, for example Finder tags, can be lost.
 
 ## Our entry in Goose
 
@@ -48,8 +50,11 @@ When Goose finds a new plugin folder, **Goose itself** adds a line to its `confi
 - The file has a `#` anywhere. It can be the start of a comment.
 - The archive can not read the file, or the file is a link.
 - The file is not in the simple form that Goose writes, or a key is there two times.
+- The archive finds no `config.yaml`. Goose can have it in another place.
 
-`archive init` and `archive doctor` then say why. To add the entry anyway, make a copy of `config.yaml` and run:
+Only `archive init` makes the entry. If you install Goose later, run `archive init` again.
+
+`archive init` and `archive doctor` say why there is no entry. To add the entry anyway, make a copy of your `config.yaml`, if you have one, and run:
 
 ```sh
 archive init --add-entry goose
@@ -60,6 +65,7 @@ Without the entry, the archive still reads the sessions of Goose, and the other 
 - The line that Goose added to its `config.yaml` stays after `archive uninstall`.
 - `uninstall` removes our file and our folder. The folders `.agents` and `.agents/plugins` stay.
 - The archive looks at `config.yaml` only before it makes the file. It does not see a comment that you add later, before the next start of Goose.
+- If you start Goose with another `XDG_CONFIG_HOME` than `archive init` has, and a second `config.yaml` is in `~/.config/goose`, the archive looks at the wrong file.
 - If our folder holds another file, also one that a crash left there, the archive adds no entry. Remove that file and run `archive init`.
 - The desktop app of Goose possibly does not load the folder. Then it has no search tool.
 
@@ -67,6 +73,9 @@ Without the entry, the archive still reads the sessions of Goose, and the other 
 
 - Goose: hidden sessions, sessions of the terminal helper, and system prompts.
 - Goose with an inner agent: the result of a call that shows no arguments.
+- Goose: a message of more than 8 MiB.
+- Goose: a tool call with no result in the last message of a session. It is stored when a later message comes, so a last call that never ends is not stored.
+- OpenCode: a tool call that did not end in the last message of a session. It is stored when it ends or a later message comes. In 2.x, a command that you typed and that never ends is not stored.
 - OpenCode: system instructions, and the notes that the program adds, except a goal, the text after a compaction and the note for a tool that you ran.
 - OpenCode: the session of the memory job of 2.x, because its prompt holds text of other sessions.
 - OpenCode: a session with a relative folder, which some old versions wrote for editors.
