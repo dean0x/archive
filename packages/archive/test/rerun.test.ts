@@ -683,6 +683,24 @@ describe('a session of another agent', () => {
   const events = () => storedEvents(p, ID);
   const texts = () => events().map(event => event.text);
 
+  it.each(['the source', 'the stored text'])(
+    'drops the result of a script after one that it newly drops, judged by %s', async kind => {
+      const script = (callId: string, code: string): FormRow => withArgs(callId, 'execute_typescript', { code });
+      const rows = [
+        script('c1', 'const kept = await developer__shell({ command: "cat .env" })'), resulted('c1', 'done'),
+        script('c2', 'return kept'), resulted('c2', 'opaque value'),
+      ];
+      const goose = unwrap(sessionIdFor('reader', unwrap(parseAgentKey('goose')), NATIVE));
+      await store([older(rows[0] as FormRow), ...rows.slice(1)], { agent: 'goose' });
+      expect(storedEvents(p, goose).at(-1)?.text).toBe('opaque value');
+
+      unwrap(await rerun({ ruleset: NEXT, ...(kind === 'the source' ? { formSources: from(rows, { agent: 'goose' }) } : {}) }));
+
+      expect(storedEvents(p, goose).at(-1)?.text).toBe(LISTED_FILE_DROP);
+      expect(leaks('opaque')).toEqual([]);
+    },
+  );
+
   it('runs a session of an older tool table, drops the stored result and only then stores the present version', async () => {
     const call = older(called('c1', 'cat .env'));
     await store([call, resulted('c1', 'opaque text'), call, resulted('c1', 'opaque copy')]);

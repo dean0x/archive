@@ -348,6 +348,44 @@ describe('a call that names a file in which an agent saves output', () => {
   });
 });
 
+describe('a later script of a session with a script whose result is dropped', () => {
+  const tools = { opencode: 'execute', goose: 'execute_typescript' } as const;
+  const later = { code: 'return kept' };
+
+  it.each<readonly ['opencode' | 'goose', string, string, boolean]>([
+    ['opencode', 'by the rule for files', 'const kept = 1', true],
+    ['opencode', 'as earlier output', 'return await tools.opencode.session.read({})', false],
+    ['opencode', 'as saved output', 'const kept = await file("/invented/data/opencode/opencode.db")', false],
+    ['goose', 'by the rule for files', 'const kept = 1', true],
+    ['goose', 'as earlier output', 'return await Chatrecall.chatrecall({})', false],
+  ])('of %s after one that is dropped %s is dropped, also in the next capture', (agent, _why, code, hit) => {
+    const tool = tools[agent];
+    const running = createRunningSessions(agent, {});
+
+    const found = [running.drops(tool, later, false), running.drops(tool, { code }, hit), running.drops(tool, later, false)];
+    const next = createRunningSessions(agent, running.snapshot());
+
+    expect([...found, next.drops(tool, later, false), next.drops('shell', { command: 'ls' }, false)])
+      .toEqual([false, true, true, true, false]);
+  });
+
+  it('is judged by itself after a dropped call of another tool', () => {
+    const running = createRunningSessions('goose', {});
+
+    running.drops('shell', { command: 'cat .env' }, true);
+
+    expect([running.drops('execute', later, false), running.snapshot()]).toEqual([false, {}]);
+  });
+
+  it('is judged by itself for Codex', () => {
+    const running = createRunningSessions('codex', {});
+
+    running.drops('exec', 'text(load("a"))', true);
+
+    expect([running.drops('exec', 'text(1)', false), running.snapshot()]).toEqual([false, {}]);
+  });
+});
+
 describe('a capture of a session with background commands', () => {
   let p: ProjectRef;
   let folder: string;

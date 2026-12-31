@@ -796,6 +796,26 @@ describe('the scan of a Goose database', () => {
     expect(texts()).toEqual(['Invented request.', input, result]);
   });
 
+  it('drops the result of each script after one that reads a listed file, also in a later capture', async () => {
+    const script = (id: string, code: string, output: string): void => {
+      message('assistant', [request(id, 'execute_typescript', { code })]);
+      message('user', [response(id, output)]);
+    };
+    addSession();
+    message('user', [text('Invented request.')]);
+    script('c1', 'return 1', line(CONTROL));
+    script('c2', 'const kept = await developer__shell({ command: "cat .env" })', 'done');
+    await run();
+    script('c3', 'return kept', line(VALUE));
+    message('assistant', [request('c4', 'shell', { command: 'cat notes.txt' })]);
+    message('user', [response('c4', 'other output')]);
+
+    await run();
+
+    expect([everything().includes(VALUE), texts().includes(line(CONTROL)), texts().at(-1)])
+      .toEqual([false, true, 'other output']);
+  });
+
   it('judges each result by its own call when the model gives a call id again', async () => {
     addSession();
     message('user', [text('Invented request.')]);

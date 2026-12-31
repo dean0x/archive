@@ -1637,6 +1637,20 @@ describe('the scan of an OpenCode database', () => {
       expect([next.added, again.added, texts()]).toEqual([2, 0, [...before, 'New prompt.', 'New answer.']]);
     });
 
+    it('drops the result of each script after one that reads a listed file, also in a later capture', async () => {
+      const script = (id: string, code: string, output: string): string => answer2([ran2(id, 'execute', { code }, output)]);
+      addSession2();
+      user2('Invented request.');
+      script('c1', 'return 1', line(CONTROL));
+      script('c2', 'const kept = await file(".env").text()', 'done');
+      await run();
+      script('c3', 'return kept', line(VALUE));
+
+      await run();
+
+      expect([everything().includes(VALUE), texts().includes(line(CONTROL))]).toEqual([false, true]);
+    });
+
     it('stores no event of a session that was deleted', async () => {
       addSession();
       talk('Invented and deleted.', 'Invented answer.');
@@ -1698,6 +1712,14 @@ describe('the scan of an OpenCode database', () => {
         description: 'Instructions updated: core/mcp-guidance', metadata: { notice: 'instructions' },
       })],
       ['the answer of a subagent', () => call('subagent', { agent: 'explore', description: 'x', prompt: 'Read the settings.' })],
+      ['a script after one that reads a listed file', () => {
+        call('execute', { code: 'const kept = await file(".env").text()' }, '');
+        call('execute', { code: 'return kept' });
+      }],
+      ['a script after one that reads another session', () => {
+        call('execute', { code: 'const kept = await tools.opencode.session.read({ sessionID: "ses_9" })' }, '');
+        call('execute', { code: 'return kept' });
+      }],
       ['a saved output', () => call('shell', {
         command: 'tail -n 5 /invented/data/opencode/tool-output/prj_1/sh_0123456789abQwErTyUiOpAsDf.out',
       })],

@@ -149,6 +149,8 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)session-\d{4}-\d{2}-\d{2}t\d{2}-\d{2}-[0-9a-z-]*\.jsonl?(?!\.?[\w-])/u,
   ]],
 ]);
+// The entry of the tasks that says that a script of this session lost its result. No program gives this id.
+const DROPPED_SCRIPT = '*script';
 const SESSION_ID = /^\d{1,19}$/u;
 const RUNNING_SESSION = /^Process running with session ID (\d{1,19})$/mu;
 const OUTPUT_MARK = '\nOutput:\n';
@@ -272,7 +274,8 @@ function namesSavedOutput(saved: readonly RegExp[], input: unknown): boolean {
 /**
  * The running sessions of a session of another agent. `stored` is its `open_tool_pairs`. Only Codex names the session
  * that a tool brings back output of, so only for it are sessions kept. For each agent, the output of a tool that no
- * argument binds to a command is dropped, and so is the result of a call that names a file of saved output.
+ * argument binds to a command is dropped, and so is the result of a call that names a file of saved output. A script of
+ * Goose or OpenCode can keep a value, so after one whose result is dropped, the result of each later one is dropped too.
  */
 export function createRunningSessions(agent: string, stored: Readonly<Record<string, boolean>>): RunningSessions {
   const tasks = taskVerdicts(stored);
@@ -282,8 +285,13 @@ export function createRunningSessions(agent: string, stored: Readonly<Record<str
   const saved = SAVED_OUTPUT.get(agent) ?? [];
   return {
     drops(tool, input, hit) {
-      if (unbound?.test(tool) === true || namesSavedOutput(saved, input)) return true;
-      if (script?.tool.test(tool) === true && script.earlier.test(inputText(input))) return true;
+      const unseen = unbound?.test(tool) === true || namesSavedOutput(saved, input);
+      if (script?.tool.test(tool) === true) {
+        const dropped = hit || unseen || tasks.isHit(DROPPED_SCRIPT) || script.earlier.test(inputText(input));
+        if (dropped && !applies) tasks.add(DROPPED_SCRIPT, true);
+        return dropped;
+      }
+      if (unseen) return true;
       if (!applies || tool !== SESSION_OUTPUT_TOOL) return hit;
       const id = sessionOf(input);
       if (id === undefined) return true;
