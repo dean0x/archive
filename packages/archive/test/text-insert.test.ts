@@ -795,6 +795,13 @@ describe('a file with comments and trailing commas', () => {
       '{"mcpServers":{"a":1 // c\n}}'],
     ['a line comment before an only member and the bracket on its line', `{"mcpServers":{ // c\n"archive":${VALUE}}}`,
       '{"mcpServers":{ // c\n}}'],
+    // A space or a tab that stays behind the cut must not become a part of the comment.
+    ['a line comment before an only member and a space behind it', held(`    // c\n    "archive": ${VALUE} `),
+      held('    // c\n     ')],
+    ['a line comment before it and a comma and a space behind it', held(`    // c\n    "archive": ${VALUE}, `),
+      held('    // c\n     ')],
+    ['a line comment before a last member and a tab behind it', held(`    "a": 1, // c\n    "archive": ${VALUE}\t`),
+      held('    "a": 1 // c\n    \t')],
   ]))('takes out %s (%s), and keeps each comment', (_name, _eol, before, after) => {
     expect(bytesOf(without(before))).toBe(after);
   });
@@ -925,4 +932,26 @@ it('keeps each comment and each byte, and gives the file back, on many invented 
     }
   }
   expect(back).toBeGreaterThan(400);
+});
+
+it('takes our member out after edits of a person around it, on many invented files with comments', () => {
+  const random = chance(41);
+  const pick = (all: readonly string[]): string => all[random(all.length)] ?? '';
+  const COMMENTS = ['// a "b" } , /* x\n', '/* , ] " */', '/**/', '// c\r\n', '//\n'];
+  const gap = (): string => pick(['', ' ', '\n', '\n  ', '\t', '\r\n  ', ...COMMENTS, ...COMMENTS.map(one => ` ${one} `)]);
+  const wrong: string[] = [];
+  for (let round = 0; round < 3_000; round += 1) {
+    const others = Array.from({ length: random(3) }, (_, at) => `${gap()}"s${at}":${gap()}${pick(['1', '[1,2]', '"/*"'])}${gap()}`);
+    const added = textOf(unwrap(insertMember(
+      Buffer.from(`{"mcp":{${others.join(',')}${gap()}}}`), ['mcp'], 'archive', VALUE, 'jsonc',
+    )));
+    const start = added.lastIndexOf('"archive"');
+    const end = added.indexOf(VALUE, start) + VALUE.length;
+    const before = pick(['', gap(), `${gap()}"new":1${gap()},${gap()}`]);
+    const after = pick(['', gap(), `${gap()},${gap()}"late":1${gap()}`]);
+    const edited = `${added.slice(0, start)}${before}${added.slice(start, end)}${after}${added.slice(end)}`;
+    const gone = removeMember(Buffer.from(edited), ['mcp'], 'archive', VALUE, 'jsonc');
+    if (!gone.ok || gone.value.state !== 'removed') wrong.push(`${gone.ok ? gone.value.state : gone.error.code}: ${edited}`);
+  }
+  expect([wrong.length, wrong[0]]).toEqual([0, undefined]);
 });

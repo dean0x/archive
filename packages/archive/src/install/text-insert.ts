@@ -531,16 +531,15 @@ function findOld(text: string, target: Target): Result<Found | { readonly state:
 
 /**
  * Where the run of an item starts: with the space before it, but never in a comment. A `//` comment before it keeps its
- * line end when `rest`, the first index after the run, is followed by more text on the same line.
+ * line end unless a line end comes directly at `rest`, the first index after the run: all else, a space too, would
+ * become a part of the comment.
  */
 function runStart({ text, comments }: Doc, item: Item, rest: number): number {
   let from = item.start;
   while (SPACE.has(text[from - 1] ?? '')) from -= 1;
   const comment = comments.findLast(([start]) => start < item.start);
   if (comment === undefined || comment[1] < from) return from;
-  let next = rest;
-  while (text[next] === ' ' || text[next] === '\t') next += 1;
-  return text[comment[0] + 1] === '/' && next < text.length && !LINE_END.has(text[next] ?? '') ? item.start : comment[1];
+  return text[comment[0] + 1] === '/' && !LINE_END.has(text[rest] ?? '') ? item.start : comment[1];
 }
 
 /**
