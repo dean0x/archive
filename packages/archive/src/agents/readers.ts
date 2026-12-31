@@ -4,7 +4,7 @@ import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, ErrorCode, Result } from '@internal/contract';
 import { listSourceDir, readSourceFirstLine, statPath } from '../fsx.js';
 import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
-import { crushPlaces } from './crush-places.js';
+import { crushPlaces, crushWatched } from './crush-places.js';
 import { CRUSH_READER, crushSource, listCrushSessions, readCrushSession } from './crush.js';
 import type { FolderOwner, FormSource, ProjectPlaces, ProjectScope } from './form.js';
 import { GEMINI_READER, geminiBesideFiles, geminiSource, readGeminiSession } from './gemini.js';
@@ -101,12 +101,13 @@ export interface AgentReader {
   readonly besideFiles?: (session: ListedSession) => readonly string[];
   /**
    * For a reader of a database: the files that a write to it changes. A look for new work compares their size and times
-   * and opens no database.
+   * and opens no database. A reader with `projectPlaces` gets the places of the table and the known work folders, and
+   * asks Git nothing.
    */
-  readonly watched?: (places: readonly string[]) => readonly string[];
+  readonly watched?: (places: readonly string[], folders: readonly string[]) => readonly string[];
   /**
    * For a reader whose files or databases belong to one project each: those of this project, from the places of the
-   * table, none for a row with no place. `list` and `watched` then take these places.
+   * table, none for a row with no place. `list` then takes these places.
    */
   readonly projectPlaces?: (places: readonly string[], scope: ProjectScope) => Result<ProjectPlaces>;
 }
@@ -473,6 +474,7 @@ const crushReader = (agent: AgentKey): AgentReader => ({
     source: (_path, id, _owner, files) => crushSource({ files, id }),
   }),
   projectPlaces: crushPlaces,
+  watched: crushWatched,
 });
 
 const READERS = [

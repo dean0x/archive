@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { err, ok, parseJson } from '@internal/contract';
 import type { ErrorCode, Result } from '@internal/contract';
 import { isWithin, sessionFolderOwner } from '../capture/source-root.js';
+import type { SessionFolderOwner } from '../capture/source-root.js';
 import { readUserFile, statPath } from '../fsx.js';
 import { gitTracked } from '../git.js';
 import type { ProjectPlaces, ProjectScope, Refusal } from './form.js';
@@ -23,6 +24,9 @@ export const CRUSH_DATA_FOLDER = '.crush';
 const MAX_LIST_BYTES = 4 * 1024 * 1024;
 const MAX_LIST_ENTRIES = 10_000;
 const MAX_PATH_CHARS = 4_096;
+/** The folders of entries, and the databases, that one call asks Git about. Each question can take seconds. */
+const MAX_ASKED_FOLDERS = 100;
+const MAX_ASKED_DATABASES = 100;
 
 interface Entry {
   /** The start folder, or undefined for one that is no path: it can be of another project. */
@@ -70,16 +74,46 @@ function identityOf(path: string): string | undefined {
 }
 
 /**
+ * The questions to Git of one call, with their limits. After the first one with no answer, none is asked. `undefined`
+ * is no answer.
+ */
+function gitQuestions({ p, roots = new Map() }: ProjectScope, folders: readonly string[]) {
+  const start = roots.size;
+  let silent = false;
+  let databases = 0;
+  const answer = <T>(ask: () => Result<T>): T | undefined => {
+    if (silent) return undefined;
+    const given = ask();
+    silent = !given.ok;
+    return given.ok ? given.value : undefined;
+  };
+  const owner = (folder: string): SessionFolderOwner | undefined =>
+    answer(() => sessionFolderOwner(p, folder, folders, roots));
+  return {
+    /** The owner of the start folder of an entry. A folder that Git was asked about before costs nothing. */
+    entryOwner: (folder: string): SessionFolderOwner | undefined =>
+      (roots.size - start >= MAX_ASKED_FOLDERS ? undefined : owner(folder)),
+    databaseOwner: (folder: string): SessionFolderOwner | undefined => {
+      databases += 1;
+      return databases > MAX_ASKED_DATABASES ? undefined : owner(folder);
+    },
+    tracked: (folder: string, name: string): boolean | undefined => answer(() => gitTracked(folder, name)),
+  };
+}
+
+type GitQuestions = ReturnType<typeof gitQuestions>;
+
+/**
  * The project of a start folder. Git is asked only about a folder below a work folder of the project: each other one is
  * not of this project. A folder that is gone from a work folder counts as one of the project.
  */
-function sideOf({ p, roots }: ProjectScope, folders: readonly string[], folder: string | undefined): Side {
+function sideOf(git: GitQuestions, folders: readonly string[], folder: string | undefined): Side {
   if (folder === undefined) return 'other';
   const at = realOf(folder) ?? folder;
   if (!folders.some(work => isWithin(at, work))) return 'other';
-  const owner = sessionFolderOwner(p, folder, folders, roots ?? new Map());
-  if (!owner.ok) return 'no-answer';
-  return owner.value === 'other' ? 'other' : 'here';
+  const owner = git.entryOwner(folder);
+  if (owner === undefined) return 'no-answer';
+  return owner === 'other' ? 'other' : 'here';
 }
 
 /** The databases of entries of no project or of another one, by the file that each one gives. */
@@ -95,25 +129,25 @@ function takenElsewhere(entries: readonly Entry[], sides: readonly Side[]): Read
 }
 
 /** Whether Git tracks the database or its log. With no answer, the database is not read. */
-function tracking(folder: string): Refusal | undefined {
+function tracking(git: GitQuestions, folder: string): Refusal | undefined {
   for (const name of [DATABASE, `${DATABASE}-wal`]) {
-    const tracked = gitTracked(folder, name);
-    if (!tracked.ok) return 'no-answer';
-    if (tracked.value) return 'tracked';
+    const tracked = git.tracked(folder, name);
+    if (tracked === undefined) return 'no-answer';
+    if (tracked) return 'tracked';
   }
   return undefined;
 }
 
 /** Why the database in `folder`, a real path, is not read, or undefined. */
 function refusalOf(
-  scope: ProjectScope, folders: readonly string[], folder: string, taken: Refusal | undefined,
+  git: GitQuestions, folders: readonly string[], folder: string, taken: Refusal | undefined,
 ): Refusal | undefined {
   if (!folders.some(work => isWithin(folder, work))) return 'outside';
   // Another repository or project inside this one has its own root.
-  const owner = sessionFolderOwner(scope.p, folder, folders, scope.roots ?? new Map());
-  if (!owner.ok) return 'no-answer';
-  if (owner.value !== 'this-project') return 'outside';
-  return taken ?? tracking(folder);
+  const owner = git.databaseOwner(folder);
+  if (owner === undefined) return 'no-answer';
+  if (owner !== 'this-project') return 'outside';
+  return taken ?? tracking(git, folder);
 }
 
 interface Judged {
@@ -126,7 +160,7 @@ interface Judged {
 
 /** The database of one data folder, or undefined for a folder with none. */
 function judge(
-  scope: ProjectScope, folders: readonly string[], data: string, taken: ReadonlyMap<string, Refusal>,
+  git: GitQuestions, folders: readonly string[], data: string, taken: ReadonlyMap<string, Refusal>,
 ): Judged | undefined {
   const named = join(data, DATABASE);
   const found = statPath(named);
@@ -138,14 +172,11 @@ function judge(
   const path = join(folder, DATABASE);
   if (!found.value.isFile()) return { file: path, path, folder, refusal: 'linked' };
   const file = `${found.value.dev}:${found.value.ino}`;
-  return { file, path, folder, refusal: refusalOf(scope, folders, folder, taken.get(file)) };
+  return { file, path, folder, refusal: refusalOf(git, folders, folder, taken.get(file)) };
 }
 
-/**
- * The databases of one project. `lists` holds the path of the project list. A list that can not be taken gives the
- * databases in the work folders only, and says so.
- */
-export function crushPlaces(lists: readonly string[], scope: ProjectScope): Result<ProjectPlaces> {
+/** The entries of each list, and the code of the last list that could not be taken. */
+function entriesOf(lists: readonly string[]): { readonly entries: readonly Entry[]; readonly unread?: ErrorCode } {
   let entries: readonly Entry[] = [];
   let unread: ErrorCode | undefined;
   for (const file of lists) {
@@ -153,17 +184,45 @@ export function crushPlaces(lists: readonly string[], scope: ProjectScope): Resu
     if (listed.ok) entries = [...entries, ...listed.value];
     else unread = listed.error.code;
   }
-  const folders = [...new Set([scope.p.root, ...scope.folders].map(folder => realOf(folder) ?? folder))];
-  const sides = entries.map(entry => sideOf(scope, folders, entry.folder));
-  if (sides.includes('no-answer')) unread ??= 'GIT_FAILED';
-  const candidates = new Set([
-    ...entries.flatMap((entry, at) => (sides[at] === 'here' ? [entry.data] : [])),
+  return { entries, ...(unread === undefined ? {} : { unread }) };
+}
+
+/**
+ * The files to look at for new work of one project: the project lists, and the database and its log of each data folder
+ * that can be one of the project. Git is asked nothing and no database is opened, so this can hold more than the reader
+ * takes: a change of such a file only wakes the reader.
+ */
+export function crushWatched(lists: readonly string[], folders: readonly string[]): readonly string[] {
+  const near = (path: string | undefined): boolean =>
+    path !== undefined && folders.some(work => isWithin(path, work));
+  const data = new Set([
     ...folders.map(folder => join(folder, CRUSH_DATA_FOLDER)),
+    ...entriesOf(lists).entries.flatMap(entry => (near(entry.folder) || near(entry.data) ? [entry.data] : [])),
+  ]);
+  return [...lists, ...[...data].flatMap(folder => [join(folder, DATABASE), join(folder, `${DATABASE}-wal`)])];
+}
+
+/**
+ * The databases of one project. `lists` holds the path of the project list. A list that can not be taken gives the
+ * databases in the work folders only, and says so.
+ */
+export function crushPlaces(lists: readonly string[], scope: ProjectScope): Result<ProjectPlaces> {
+  const listed = entriesOf(lists);
+  const { entries } = listed;
+  let { unread } = listed;
+  const folders = [...new Set([scope.p.root, ...scope.folders].map(folder => realOf(folder) ?? folder))];
+  const git = gitQuestions(scope, folders);
+  const sides = entries.map(entry => sideOf(git, folders, entry.folder));
+  if (sides.includes('no-answer')) unread ??= 'GIT_FAILED';
+  // The work folders are first, so that no entry of the list uses up the questions before them.
+  const candidates = new Set([
+    ...folders.map(folder => join(folder, CRUSH_DATA_FOLDER)),
+    ...entries.flatMap((entry, at) => (sides[at] === 'here' ? [entry.data] : [])),
   ]);
   const taken = takenElsewhere(entries, sides);
   const judged = new Map<string, Judged>();
   for (const data of candidates) {
-    const made = judge(scope, folders, data, taken);
+    const made = judge(git, folders, data, taken);
     if (made !== undefined && !judged.has(made.file)) judged.set(made.file, made);
   }
   const all = [...judged.values()];
