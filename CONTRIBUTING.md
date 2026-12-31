@@ -31,6 +31,8 @@ npm run gen:rules:check
 npm test
 ```
 
+After the build, `npm run test:mixed` shares one store between this code and released versions. It downloads the released packages from the npm registry, and CI runs it in a job of its own.
+
 The perf checks need the build. Run `npm run test:perf` to run all of them, or name one file. The hook latency check also runs in CI. The large session check needs 100 MB of free disk space. The query scale check builds a search index of one million events in a temporary folder. The strict run of the agent import check needs 20 GB of free disk space.
 
 A normal perf run asserts only a wide hang bound for the hook latency, redaction and search checks, and prints the times. Set `ARCHIVE_PERF_STRICT=1` to assert the time targets of the hook latency, redaction, one million event search and MCP start checks, and the time and memory targets of the agent import check. Without it, the agent import check also uses small sizes.

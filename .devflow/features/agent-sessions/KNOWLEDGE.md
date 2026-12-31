@@ -273,7 +273,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - `packages/archive/src/store/agent-file.ts`, `store/writer.ts`, `store/held.ts` - side file, write order, held list
 - `packages/contract/src/types.ts`, `parse.ts`, `names.ts` - frozen forms
 - `tests/helpers/probe-results.ts`, `packages/archive/test/probe/results.json`, `tests/helpers/agent-table.ts` - the proofs of the active rows, and tables with fixed active rows for tests
-- `tests/mixed-versions.test.ts` - released versions and this build on one store (`ARCHIVE_MIXED=1`)
+- `tests/mixed-versions.test.ts` - released versions and this build on one store (`npm run test:mixed`, its own CI job)
 - `tests/helpers/form-source.ts`, `tests/helpers/agent-session.ts` - form sources and row builders for tests
 - `packages/archive/test/agent-ingest.test.ts`, `agent-<name>.test.ts` (one for each reader), `agent-copies.test.ts`, `rerun.test.ts`
 

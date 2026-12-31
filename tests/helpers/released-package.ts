@@ -1,15 +1,15 @@
 // The released packages of the npm registry, for the tests that share one store between an old and the new version.
-// Only a run with `ARCHIVE_MIXED=1` installs one. `ARCHIVE_PROOF_DIR` keeps the installed packages between runs.
+// `ARCHIVE_PROOF_DIR` keeps the installed packages between runs.
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createScratch } from './agent-scratch.js';
 
-export const MIXED = process.env.ARCHIVE_MIXED === '1';
-
 /** The released versions of `@dean0x/archive` that share a store with this build. */
-export const OLD_ARCHIVES = ['0.2.3', '0.2.5'] as const;
+export const OLD_ARCHIVES = ['0.2.5', '0.3.0'] as const;
 export type OldArchive = (typeof OLD_ARCHIVES)[number];
-export const OLD_CURATION = '0.2.0';
+/** The released versions of the curation library. */
+export const OLD_CURATIONS = ['0.2.0', '0.3.0'] as const;
+export type OldCuration = (typeof OLD_CURATIONS)[number];
 
 // A curation package is a library with no program. This one calls it: `<library> worker` runs the note worker,
 // `<library> notes` searches the notes for the word of the lesson of the tests, and `<library> <sub>` runs
@@ -34,8 +34,10 @@ if (verb === 'worker') {
 export interface Released {
   /** The `archive` program of each old version. */
   readonly bins: Readonly<Record<OldArchive, string>>;
-  /** The arguments of Node that run the old curation package, before its subcommand or `worker`. */
-  readonly curation: readonly string[];
+  /** The program that calls a curation library: the library comes after it, then its subcommand or `worker`. */
+  readonly program: string;
+  /** The arguments of Node that run each old curation package, before its subcommand or `worker`. */
+  readonly curation: Readonly<Record<OldCuration, readonly string[]>>;
   /** Kills each child that still runs. With no `ARCHIVE_PROOF_DIR`, it also removes the packages. */
   readonly close: () => void;
 }
@@ -45,15 +47,12 @@ export async function installReleased(): Promise<Released> {
   const scratch = createScratch('released');
   const archive = async (version: OldArchive): Promise<string> =>
     join(await scratch.install(`archive-${version}`, '@dean0x/archive', version), 'dist', 'bin.js');
-  // One install at a time: they share the npm cache.
-  const first = await archive('0.2.3');
-  const second = await archive('0.2.5');
-  const curation = await scratch.install(`curation-${OLD_CURATION}`, '@dean0x/curation', OLD_CURATION);
   const program = join(scratch.folder('programs'), 'curation.mjs');
+  const curation = async (version: OldCuration): Promise<readonly string[]> =>
+    [program, join(await scratch.install(`curation-${version}`, '@dean0x/curation', version), 'dist', 'index.js')];
+  // One install at a time: they share the npm cache.
+  const bins = { '0.2.5': await archive('0.2.5'), '0.3.0': await archive('0.3.0') };
+  const libraries = { '0.2.0': await curation('0.2.0'), '0.3.0': await curation('0.3.0') };
   writeFileSync(program, CURATION_PROGRAM);
-  return {
-    bins: { '0.2.3': first, '0.2.5': second },
-    curation: [program, join(curation, 'dist', 'index.js')],
-    close: scratch.close,
-  };
+  return { bins, program, curation: libraries, close: scratch.close };
 }

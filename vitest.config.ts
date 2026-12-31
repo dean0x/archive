@@ -21,6 +21,7 @@ export default defineConfig({
     hookTimeout: 30_000,
     setupFiles: ['tests/setup/isolate-env.ts'],
     include: ['tests/**/*.test.ts', 'packages/*/test/**/*.test.ts'],
-    exclude: ['**/node_modules/**', '**/dist/**', '**/test/perf/**'],
+    // The released versions test downloads packages, so only `vitest.mixed.config.ts` runs it.
+    exclude: ['**/node_modules/**', '**/dist/**', '**/test/perf/**', 'tests/mixed-versions.test.ts'],
   },
 });
