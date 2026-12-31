@@ -780,6 +780,19 @@ describe('the scan of a Goose database', () => {
       .toEqual([true, true, false]);
   });
 
+  it('judges each result by its own call when the model gives a call id again', async () => {
+    addSession();
+    message('user', [text('Invented request.')]);
+    message('assistant', [request('c1', 'shell', { command: 'cat .env' })]);
+    message('user', [response('c1', line(VALUE))]);
+    message('assistant', [request('c1', 'shell', { command: 'cat notes.txt' })]);
+    message('user', [response('c1', line(CONTROL))]);
+
+    await run();
+
+    expect([everything().includes(VALUE), everything().includes(CONTROL)]).toEqual([false, true]);
+  });
+
   it('gives a stored text to a search', async () => {
     addSession();
     talk('Invented request about the quillwort migration.', 'Invented answer.');
