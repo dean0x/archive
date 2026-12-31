@@ -82,7 +82,7 @@ export interface Scratch {
   /** Starts a child with a hard time limit. */
   readonly start: (file: string, args: readonly string[], options: RunOptions) => Running;
   readonly run: (file: string, args: readonly string[], options: RunOptions) => Promise<Exit>;
-  /** `pid elapsed command` of each process whose program lies below the root, or below the given folder. */
+  /** `pid elapsed command` of each process whose program lies below the root, or below the given folder. macOS only: `ps` of Linux gives no path. */
   readonly leftPrograms: (below?: string) => string[];
   /** Kills each child that still runs. */
   readonly close: () => void;

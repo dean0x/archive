@@ -76,7 +76,8 @@ describe('the programs of a probe of OpenCode and Goose', () => {
 });
 
 describe('the programs that a run left', () => {
-  it('lists a process of a program below the named folder, which is not below the scratch folder', async () => {
+  // `ps` gives the full path of a program on macOS only. The probe of OpenCode and Goose uses macOS programs.
+  it.skipIf(process.platform !== 'darwin')('lists a process of a program below the named folder, which is not below the scratch folder', async () => {
     const scratch = createScratch('invented-left');
     const running = scratch.start('/bin/sleep', ['20'], { env: scratch.env({}), cwd: scratch.work, timeoutMs: 30_000 });
     try {
