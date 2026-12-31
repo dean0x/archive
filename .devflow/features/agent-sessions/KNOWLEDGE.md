@@ -191,18 +191,18 @@ No prompt of these four is `typed`: a prompt of a person is `later`, others are 
 | Folder depth of a listing (`LIST_LIMITS.depth`; Kimi Code is the deepest) | deeper files are not listed (`limited`) |
 
 ### Probes
-They install one pinned program version from the package registry into a scratch folder and use a local fake model server. They are not in the normal suite.
+They use a local fake model server, outside the normal suite. `opencode-goose` takes its programs from `ARCHIVE_PROOF_DIR`; others install a pinned version.
 
 ```
 # run `npm run build` first for the server probes
 ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/archive/test/probe/<name>.probe.ts
 ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test/probe/<name>-server.probe.ts
-# <name>: codex, pi-kimi, qwen-gemini
+# <name>: codex, pi-kimi, qwen-gemini, opencode-goose
 ```
 
-**Which rows are active**: `packages/archive/test/probe/results.json` has one entry for each agent with five checks (`form`, `typed`, `change`, `wake`, `wayOut`). Only a probe run with `ARCHIVE_PROOF_WRITE=1` writes it (`tests/helpers/probe-results.ts`). Never edit it by hand. A row is active only with five passes at the version in its `proof`, and `agent-decision.test.ts` compares both. A new entry names its reader code (`code`); run `npm run probes:check` before a release. To write it, run all six files on one day, one after the other, with no `-t`: a test that did not run is a `fail`.
+**Which rows are active**: `packages/archive/test/probe/results.json` has one entry for each agent with five checks (`form`, `typed`, `change`, `wake`, `wayOut`). Only a probe run with `ARCHIVE_PROOF_WRITE=1` writes it (`tests/helpers/probe-results.ts`). Never edit it by hand. A row is active only with five passes at the version in its `proof`, and `agent-decision.test.ts` compares both. A new entry names its reader code (`code`); run `npm run probes:check` before a release. To write it, run all eight files on one day, one after the other, with no `-t`: a test that did not run is a `fail`.
 
-`ARCHIVE_PROOF_DIR=<folder>` keeps the run, with its session files and installed programs. A folder can be used again after a new build. `forms.probe.ts` holds the OpenCode and Cline facts. A server probe runs a copy of the built bin with one agent active (`tests/helpers/active-bin.ts`); `shop` in `tests/helpers/probe-shop.ts` sets up its projects for any agent. `tests/helpers/acp.ts`, `kimi-server.ts` and `pi-rpc.ts` drive the programs. One Codex probe test (injected messages) failed once in two runs because a sub-agent report came late.
+`ARCHIVE_PROOF_DIR=<folder>` keeps the run, its session files and programs. A folder works again after a new build. `forms.probe.ts` holds the OpenCode and Cline facts. A server probe runs a copy of the built bin with one agent active (`tests/helpers/active-bin.ts`); `shop` in `tests/helpers/probe-shop.ts` sets up its projects for any agent. `tests/helpers/acp.ts`, `kimi-server.ts` and `pi-rpc.ts` drive the programs. One Codex probe test (injected messages) failed once in two runs because a sub-agent report came late.
 
 **Not observed for 0.180.0**: `.zst` files, a terminal session (`source: "cli"`), import marks, `forked_from_id` and turn ids of a fork, `wait` and agent result tools, an undo row (`thread_rolled_back` would give `unknown`).
 
