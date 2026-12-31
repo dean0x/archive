@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { parseAgentKey } from '@internal/contract';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createScratch } from '../../../../tests/helpers/agent-scratch.js';
+import { createScratch, linkProgram } from '../../../../tests/helpers/agent-scratch.js';
 import type { Scratch } from '../../../../tests/helpers/agent-scratch.js';
 import { linearRunner } from '../../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
@@ -36,6 +36,7 @@ const ACTIVE = process.env.ARCHIVE_PROOF === '1';
 const PI_VERSION = '1.12.0';
 const KIMI_VERSION = '2.11.0';
 const ENV_VALUE = 'invented-value-123';
+const PEM_VALUE = 'invented-pem-value-456';
 
 /** The tests of this file that prove a check of each agent. Their server probe proves the other checks. */
 const readerClaim = (agent: 'pi' | 'kimi-code', suite: string, version: string): AgentClaim => {
@@ -104,6 +105,8 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
       'capabilities = ["image_in", "tool_use"]', '',
     ].join('\n'));
     writeFileSync(join(scratch.work, '.env'), `SHOP_TOKEN=${ENV_VALUE}\n`);
+    writeFileSync(join(scratch.work, 'shop.pem'), `${PEM_VALUE}\n`);
+    linkProgram('rg', scratch.folder('home', '.kimi-code', 'bin'));
     const skill = scratch.folder('home', '.kimi-code', 'skills', 'invented');
     writeFileSync(join(skill, 'SKILL.md'), '---\nname: invented\ndescription: An invented skill.\n---\n\nInvented skill body.\n');
     const env = scratch.env({ KIMI_CODE_HOME: home });
@@ -111,7 +114,13 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
     const kimi = await connectKimi(scratch, program, env);
     const session = await kimi.open(scratch.work);
     model.next(
-      { calls: [call('call_read', 'Read', { path: join(scratch.work, '.env') })] },
+      // Kimi Code itself refuses to read .env, but not a key file with this name.
+      {
+        calls: [
+          call('call_read', 'Read', { path: join(scratch.work, '.env') }),
+          call('call_pem', 'Read', { path: join(scratch.work, 'shop.pem') }),
+        ],
+      },
       { text: 'Invented answer one.' },
     );
     await kimi.prompt(session, 'Invented prompt one.');
@@ -122,7 +131,7 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
           call('call_write', 'Write', { path: join(scratch.work, 'notes.txt'), content: 'Invented note line.\n' }),
           call('call_edit', 'Edit', { path: join(scratch.work, '.env'), old_string: 'SHOP', new_string: 'SHOP_A' }),
           // With the lines of each match: the default form of this tool names the files only.
-          call('call_grep', 'Grep', { pattern: 'SHOP', path: join(scratch.work, '.env'), output_mode: 'content' }),
+          call('call_grep', 'Grep', { pattern: 'invented-pem', path: join(scratch.work, 'shop.pem'), output_mode: 'content' }),
           call('call_glob', 'Glob', { pattern: '*.txt' }),
         ],
       },
@@ -261,9 +270,9 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
     // The control: the program itself wrote the value by each way, so the check of the store below can fail.
     const rows = filesBelow(join(home, 'sessions'), 'wire.jsonl').flatMap(linesOf);
     expect(silentWays({
-      'Read of .env': [ofCall(rows, 'call_read'), ENV_VALUE],
+      'Read of shop.pem': [ofCall(rows, 'call_pem'), PEM_VALUE],
       'Bash: cat .env': [ofCall(rows, 'call_cat'), ENV_VALUE],
-      'Grep of .env': [ofCall(rows, 'call_grep'), ENV_VALUE],
+      'Grep of shop.pem': [ofCall(rows, 'call_grep'), PEM_VALUE],
     })).toEqual([]);
     const { main, fork, single, holds, remove } = await readAll();
     try {
@@ -288,8 +297,8 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
       expect(main.events.filter(event => event.kind === 'summary')).toHaveLength(1);
       expect(fork.session.copyOf).toEqual({ agent: 'kimi-code', nativeId: main.session.nativeId });
       expect(count(fork.events, 'Invented fork prompt.')).toBe(1);
-      // No file of the store holds the value. The prompt shows that the search finds what the store holds.
-      expect([holds('Invented prompt one.'), holds(ENV_VALUE)]).toEqual([true, false]);
+      // No file of the store holds a value. The prompt shows that the search finds what the store holds.
+      expect([holds('Invented prompt one.'), holds(ENV_VALUE), holds(PEM_VALUE)]).toEqual([true, false, false]);
     } finally {
       remove();
     }
@@ -347,6 +356,7 @@ describe.runIf(ACTIVE)(`pi ${PI_VERSION}`, () => {
       },
     }));
     writeFileSync(join(home, 'settings.json'), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
+    linkProgram('rg', scratch.folder('home', '.pi', 'agent', 'bin'));
     const skill = scratch.folder('home', '.pi', 'agent', 'skills', 'invented');
     writeFileSync(join(skill, 'SKILL.md'), '---\nname: invented\ndescription: An invented skill.\n---\n\nInvented skill body.\n');
     const extension = join(scratch.folder('tmp', 'extension'), 'probe.js');
@@ -398,8 +408,8 @@ describe.runIf(ACTIVE)(`pi ${PI_VERSION}`, () => {
     await pi.run({ type: 'prompt', message: 'Invented return prompt.' });
 
     await pi.send({ type: 'prompt', message: `/extra ${first}` });
-    // A branch that ends with a summary of what it left, and the return.
-    const kept = await leaf();
+    // A branch that ends with a summary of what it left, and the return to the entry before the injected note.
+    const kept = String((await entries()).findLast(entry => entry.type === 'session_info')?.id);
     await pi.send({ type: 'prompt', message: `/summed ${first}` });
     model.next({ text: 'Invented summed answer.' });
     await pi.run({ type: 'prompt', message: 'Invented summed prompt.' });
@@ -543,10 +553,11 @@ describe.runIf(ACTIVE)(`pi ${PI_VERSION}`, () => {
         'Invented prompt after the compaction.', 'Invented answer after the compaction.', 'Invented fork prompt.',
         'Invented fork answer.', 'Invented resumed prompt.', 'Invented resumed answer.', 'Invented attached answer.',
       ]) expect([text, count(all, text)]).toEqual([text, 1]);
-      // The two branches that were left, and nothing else. The second starts with the summary of what Pi left for it,
-      // whose text holds more than the answer of the model.
+      // The two branches that were left, the note after the entry of the return, and nothing else. The second branch
+      // starts with the summary of what Pi left for it, whose text holds more than the answer of the model.
       expect(undone.map(event => (event.kind === 'summary' ? 'a summary' : event.text))).toEqual([
-        'Invented branch prompt.', 'Invented branch answer.', 'a summary', 'Invented summed prompt.', 'Invented summed answer.',
+        'Invented branch prompt.', 'Invented branch answer.', 'Invented injected note.', 'a summary',
+        'Invented summed prompt.', 'Invented summed answer.',
       ]);
       expect(first.events.filter(event => event.kind === 'summary').length).toBe(2);
       expect(second.session.copyOf).toEqual({ agent: 'pi', nativeId: first.session.nativeId });

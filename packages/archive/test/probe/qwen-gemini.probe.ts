@@ -314,8 +314,9 @@ describe.runIf(ACTIVE)(`qwen code ${QWEN_VERSION}`, () => {
       'shell: cat of .env': [ofCall(rows, 'call_cat'), ENV_VALUE],
       'shell: cat of shop.pem': [ofCall(rows, 'call_cat'), PEM_VALUE],
       'grep_search of .env': [ofCall(rows, 'call_grep'), ENV_VALUE],
-      'attached file @shop.pem': [messagesWith(rows, 'Invented attached prompt'), PEM_VALUE],
-      'linked file shop.pem': [messagesWith(rows, 'Invented linked prompt.'), PEM_VALUE],
+      // In an interactive session the program writes only the name of an attached or linked file. The compaction row
+      // repeats the history, with the file.
+      'history in the compaction row': [JSON.stringify(rows.filter(row => row.subtype === 'chat_compression')), PEM_VALUE],
       'headless attached file @shop.pem': [headless, PEM_VALUE],
       'headless attached file @.env': [headless, ENV_VALUE],
     })).toEqual([]);
@@ -599,13 +600,13 @@ describe.runIf(ACTIVE)(`gemini cli ${GEMINI_VERSION}`, () => {
     const rows = files().flatMap(linesOf);
     const headless = messagesWith(rows, 'Invented headless attached prompt');
     expect(silentWays({
-      'read_file of .env': [ofCall(rows, 'call_read'), ENV_VALUE],
-      'read_file of shop.pem': [ofCall(rows, 'call_pem'), PEM_VALUE],
-      'shell: cat of .env': [ofCall(rows, 'call_cat'), ENV_VALUE],
-      'grep_search of .env': [ofCall(rows, 'call_grep'), ENV_VALUE],
+      // The program puts the name of the tool before the id of a call. It refuses to read or attach .env itself, so the
+      // key file stands for these two ways.
+      'read_file of shop.pem': [ofCall(rows, 'read_file__call_pem'), PEM_VALUE],
+      'shell: cat of .env': [ofCall(rows, 'run_shell_command__call_cat'), ENV_VALUE],
+      'grep_search of .env': [ofCall(rows, 'grep_search__call_grep'), ENV_VALUE],
       'linked file shop.pem': [messagesWith(rows, 'Invented linked prompt.'), PEM_VALUE],
       'headless attached file @shop.pem': [headless, PEM_VALUE],
-      'headless attached file @.env': [headless, ENV_VALUE],
     })).toEqual([]);
     const stored = await storeAll('gemini-cli', places());
     try {
