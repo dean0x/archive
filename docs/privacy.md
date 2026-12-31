@@ -73,6 +73,8 @@ For each of these agents that is on the machine, `init` and the background worke
 
 An agent that you install later is added later. With none of these agents on the machine, the archive writes nothing outside the project for them.
 
+This version does not use OpenCode and Goose yet. [OpenCode and Goose](opencode-goose.md) tells you what a later version does with them.
+
 ## Leave out an agent
 
 The field `off` in the file `archive/agents.json` in the store names the agents to leave out. The file counts for one project only, so do this in each project that uses the archive. The entry in the settings of an agent is for the whole computer, and another project can still add it.

@@ -1,0 +1,81 @@
+# OpenCode and Goose
+
+**This version does not use OpenCode and Goose yet.** The code is there, but it is not tested with the real programs. Until then the archive reads no session of them and adds no entry to them. This page tells you what holds when a later version turns them on.
+
+What [Your data](privacy.md#other-agents) says about the other agents also holds for these two. This page has only the differences.
+
+## Where the sessions are
+
+Both programs keep all sessions in one SQLite database. The archive opens it for reading only.
+
+| Agent | Database | Variables that move it |
+|---|---|---|
+| OpenCode 1.x and 2.x | `~/.local/share/opencode/opencode.db` | `OPENCODE_DB`, `XDG_DATA_HOME` |
+| Goose | `~/.local/share/goose/sessions/sessions.db` | `GOOSE_PATH_ROOT`, `XDG_DATA_HOME` |
+
+- If the program writes at that moment, the archive reads the session at a later scan. A database in the journal mode `persist` always looks busy, so its sessions are not read.
+- If the program closes during a read, SQLite can leave an empty file with the end `-wal` next to the database. The archive changes no other file there.
+- The archive does not read a database `opencode-<channel>.db`.
+- If the archive can not list the sessions of a database, `archive doctor` shows only the error code, such as `LOCK_BUSY` or `BAD_INPUT`. The counts of that agent then show 0 until the next good scan. The stored sessions stay.
+
+## How the lessons come
+
+Both agents get the lessons in the text of our MCP server when a session starts. If the program tells the server its folders (MCP roots), the lessons come with the first search that succeeds.
+
+## Our entry in OpenCode
+
+The archive adds `mcp.archive` to `opencode.json` in `~/.config/opencode`. If only `opencode.jsonc` is there, the entry goes into that file. `OPENCODE_CONFIG_DIR` or `XDG_CONFIG_HOME` moves the folder.
+
+- Your comments, the order and the form of the file stay. If the archive can not keep them, it changes nothing, and `archive doctor` prints the lines that you can add.
+- The archive does not look at the file that `OPENCODE_CONFIG` names.
+- If you rename `opencode.json` to `opencode.jsonc` later, `archive doctor` says that the entry was taken out, and `archive uninstall` leaves it in the new file. Remove it by hand.
+- Before the archive changes a file that is there, it keeps a copy with the end `.archive-backup`.
+- After `uninstall`, an empty `mcp` object can stay.
+
+## Our entry in Goose
+
+The archive does not write the settings of Goose. It makes one file of its own, `~/.agents/plugins/archive/.mcp.json`. `GOOSE_PATH_ROOT` moves the folder `.agents`.
+
+When Goose finds a new plugin folder, **Goose itself** adds a line to its `config.yaml` and writes the whole file new. Comments in the file are then lost. If Goose can not read the file, all settings in it are lost. So the archive looks at `config.yaml` first. It makes no entry in these cases:
+
+- The file has a `#` anywhere. It can be the start of a comment.
+- The archive can not read the file, or the file is a link.
+- The file is not in the simple form that Goose writes, or a key is there two times.
+
+`archive init` and `archive doctor` then say why. To add the entry anyway, make a copy of `config.yaml` and run:
+
+```sh
+archive init --add-entry goose
+```
+
+Without the entry, the archive still reads the sessions of Goose, and the other agents find them. Goose itself then has no search and gets no lessons.
+
+- The line that Goose added to its `config.yaml` stays after `archive uninstall`.
+- `uninstall` removes our file and our folder. The folders `.agents` and `.agents/plugins` stay.
+- The archive looks at `config.yaml` only before it makes the file. It does not see a comment that you add later, before the next start of Goose.
+- If our folder holds another file, also one that a crash left there, the archive adds no entry. Remove that file and run `archive init`.
+- The desktop app of Goose possibly does not load the folder. Then it has no search tool.
+
+## What the archive does not read
+
+- Goose: hidden sessions, sessions of the terminal helper, and system prompts.
+- OpenCode: the session of the memory job of 2.x, because its prompt holds text of other sessions.
+- OpenCode: a session with a relative folder, which some old versions wrote for editors.
+- OpenCode: a message or a part of more than 8 MiB, and the parts of one message above 16 MiB.
+
+## Forks, copies and deleted sessions
+
+- **Without `archive init`,** the archive does not store a fork of OpenCode 1.x, because the fork does not name its source. With `init`, it is stored, and the text from before the fork can be there two times.
+- **Imported sessions:** OpenCode 2.x copies the sessions of 1.x one time. A 1.x session that is not in 2.x after that copy counts as deleted, and the archive does not read it. This is also so for a session with an old date that you import into 1.x after the copy.
+- If 1.x deletes a session that 2.x has, its text can be there two times.
+- If you go back in 2.x to a message from 1.x, the archive does not mark the later messages as undone.
+- After you forget a session, the archive holds a copy or a fork of it back. If you let it in with `archive add --held <session id>`, its whole text is stored, also the text that you forgot.
+- If Goose runs Claude Code or Codex inside, the archive can store the same talk two times: from Goose and from the other agent.
+
+## Messages that a script sent
+
+`opencode run` of 2.x and `goose run` leave no mark. The archive counts their messages as messages that you typed to an agent of [class 2](curation.md#sessions-of-other-agents). In OpenCode, the output of a command template is a part of your message, with no mark.
+
+## Secrets
+
+The rules of [Secrets](privacy.md#secrets) hold. The archive also drops the answer of a subagent and the output of a background command that come later than their call. If you moved the database with `OPENCODE_DB`, the archive can store the output of a command that reads that file.
