@@ -13,7 +13,7 @@ import { addSession } from '../src/agents/add.js';
 import { agentSessionCounts } from '../src/agents/counts.js';
 import type { AgentSessionCounts } from '../src/agents/counts.js';
 import type { RedactionRunner } from '../src/redact/runner.js';
-import { PROJECT_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { PROJECT_ID, initializedRoot, installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import {
   rolloutLine as line, rolloutName as fileName, rolloutText as textOf, thread, writeRollout,
 } from '../../../tests/helpers/codex-rollout.js';
@@ -267,7 +267,7 @@ describe('the scan', () => {
   let p: ProjectRef;
   let clock: number;
   beforeEach(() => {
-    p = unwrap(checkActiveProject(initializedRoot(true)));
+    p = unwrap(checkActiveProject(installedRoot(true)));
     unwrap(repairAtStart(p));
     runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
     clock = Date.parse('2026-12-29T12:00:00.000Z');
@@ -356,7 +356,8 @@ describe('the scan', () => {
       list: () => ok({
         sessions: sessions.map(({ id }) => {
           const path = join(outside, `${name}-${id}`);
-          writeFileSync(path, id);
+          // Written one time, as the file of a session that does not change.
+          if (!existsSync(path)) writeFileSync(path, id);
           return { id, files: [{ path, place: outside, name: id, size: 1, mtimeMs: 1 }] };
         }),
         limited: false,
@@ -641,7 +642,7 @@ describe('the scan', () => {
 
     it('counts a missing folder below the root of a project with no Git', async () => {
       rmSync(p.root, { recursive: true, force: true });
-      p = unwrap(checkActiveProject(initializedRoot()));
+      p = unwrap(checkActiveProject(installedRoot()));
       unwrap(repairAtStart(p));
       const nested = join(p.root, 'nested');
       mkdirSync(nested);
@@ -721,7 +722,7 @@ describe('the scan', () => {
 
     it('reads no file inside a project where Git gives no answer, and keeps that it had none', async () => {
       const root = p.root;
-      p = unwrap(checkActiveProject(initializedRoot()));
+      p = unwrap(checkActiveProject(installedRoot()));
       unwrap(repairAtStart(p));
       codexHome = join(p.root, 'agent-home');
       mine(1);
@@ -730,7 +731,7 @@ describe('the scan', () => {
       const report = await run();
 
       expect([stored(1), entries(), counts(report)?.noAnswer])
-        .toEqual([[false], [{ kind: 'open', tries: 1, pass: '' }], 1]);
+        .toEqual([[false], [{ kind: 'open', tries: 1, pass: '', beside: expect.any(String) }], 1]);
       rmSync(root, { recursive: true });
     });
 

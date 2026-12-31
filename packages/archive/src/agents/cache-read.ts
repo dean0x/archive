@@ -32,7 +32,7 @@ export type CacheEntry =
   | { readonly kind: 'gone'; readonly day: string; readonly folders: number }
   /**
    * Git gave no answer, or a read gave a code that passes. `pass` is the stamp of the pass of the last try. `beside` says
-   * when a file beside the session changed, after a read of one that failed.
+   * that the files of the try, its own and those beside it, are as they were then: a change of one starts the tries again.
    */
   | { readonly kind: 'open'; readonly tries: number; readonly pass: string; readonly beside?: string }
   /** The start of the session could not be read. `sig` says when a file changed. */

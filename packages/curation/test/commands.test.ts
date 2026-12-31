@@ -385,7 +385,7 @@ describe('the show command', () => {
     const empty = createTestProject();
     const malformed = commands.show.parse([`Not An Id ${MARKER}`]);
 
-    expect(malformed).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(malformed).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
     expect(JSON.stringify(malformed)).not.toContain(MARKER);
     expect(commands.show.parse([])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
     expect(commands.show.parse([itemId('alpha'), itemId('beta')])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
@@ -538,7 +538,7 @@ describe('the purge command', () => {
     const empty = createTestProject();
     const malformed = commands.purge.parse([`Not An Id ${MARKER}`]);
 
-    expect(malformed).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(malformed).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
     expect(JSON.stringify(malformed)).not.toContain(MARKER);
     expect(commands.purge.parse([])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
     const absent = commands.purge.run(empty.project, { itemId: itemId('alpha') }, options);
@@ -777,7 +777,7 @@ describe('the item mutation commands', () => {
     const empty = createTestProject();
     const malformed = commands.pin.parse([`Not An Id ${MARKER}`]);
 
-    expect(malformed).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(malformed).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
     expect(JSON.stringify(malformed)).not.toContain(MARKER);
     for (const name of ['pin', 'unpin', 'retire', 'accept', 'restore'] as const) {
       expect(commands[name].parse([])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
@@ -1029,7 +1029,7 @@ describe('the promote command', () => {
   it('refuses a malformed id and a wrong argument count, and echoes no argument', () => {
     const malformed = commands.promote.parse([`Not An Id ${MARKER}`]);
 
-    expect(malformed).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(malformed).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
     expect(JSON.stringify(malformed)).not.toContain(MARKER);
     expect(commands.promote.parse([])).toMatchObject({ ok: false, error: { code: 'BAD_INPUT' } });
   });

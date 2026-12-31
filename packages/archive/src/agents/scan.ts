@@ -9,6 +9,7 @@ import { logError } from '../errlog.js';
 import { statPath } from '../fsx.js';
 import { gitTracked, gitWorktrees } from '../git.js';
 import { createIndexer } from '../index/writer.js';
+import { isInstalled } from '../install/install.js';
 import { normalizeTime } from '../parser/map.js';
 import { recheckProject } from '../project.js';
 import type { RedactionRunner } from '../redact/runner.js';
@@ -35,7 +36,8 @@ import type { AgentTable } from './table.js';
 /**
  * One round of the scan for the sessions of other agents: list them, check the project of each new one, decide which
  * ones join, and read those that changed, in order and within the limits of a round. Nothing of a session of another
- * project is kept but a keyed digest. A managed project is not scanned.
+ * project is kept but a keyed digest. A managed project is not scanned, and neither is one with no install record:
+ * `uninstall` removes the record and keeps the store.
  */
 
 export interface ScanLimits {
@@ -163,8 +165,9 @@ function log(round: Round, code: ErrorCode, sessionId?: SessionId): void {
 
 type AgentChoice = Pick<ScanOptions, 'env' | 'table' | 'readers'>;
 
-/** True if a scan could read a session: a stand-alone project with a decision that covers an agent to read. */
+/** True if a scan could read a session: an installed stand-alone project with a decision that covers an agent. */
 export function canScan(p: ProjectRef, options: AgentChoice): boolean {
+  if (!isInstalled(p)) return false;
   const decision = readDecision(p);
   return decision.state === 'valid' && readableAgents(options, decision.decision).length > 0;
 }
@@ -286,27 +289,26 @@ function unread(round: Round, found: Found, code: ErrorCode, known?: Ours): Cach
 }
 
 /**
- * The digest of the size and times of each file beside the session that its start is read from, or `undefined` for a
- * reader with none. No content is read.
+ * The digest of what a try of a session depends on: its own files, and the files beside it that its start is read from.
+ * It holds their size and times, so a new mode of a file counts as a change too. No content is read.
  */
-function besideSig(round: Round, { agent, session }: Found): string | undefined {
-  const paths = agent.reader.besideFiles?.(session);
-  if (paths === undefined) return undefined;
-  return cacheDigest(round.hmac, ['beside', ...paths.map(path => {
+function trySig(round: Round, { agent, session, sig }: Found): string {
+  const paths = [...session.files.map(file => file.path), ...(agent.reader.besideFiles?.(session) ?? [])];
+  return cacheDigest(round.hmac, ['try', sig, ...paths.map(path => {
     const stat = statPath(path);
     return stat.ok && stat.value !== undefined ? `${stat.value.size}:${stat.value.mtimeNs}:${stat.value.ctimeNs}` : '';
   })]);
 }
 
 /**
- * The entry of a session whose folder is not one of the project, or has no answer. `beside` is the signature of the files
- * beside it before a read of one failed: a change of them starts the count of the tries again.
+ * The entry of a session whose folder is not one of the project, or has no answer. `tried` is the `trySig` from before
+ * this try: a change of it starts the count of the tries again.
  */
-function notOurs(round: Round, key: string, owner: Result<SessionFolderOwner>, beside?: string): CacheEntry {
+function notOurs(round: Round, key: string, owner: Result<SessionFolderOwner>, tried: string): CacheEntry {
   if (owner.ok) return owner.value === 'other' ? { kind: 'other' } : { kind: 'gone', day: round.day, folders: round.folders.length };
   const before = round.entries.get(key);
-  const counted = before?.kind === 'open' && (before.beside === undefined || before.beside === beside) ? before.tries : 0;
-  return { kind: 'open', tries: counted + 1, pass: round.pass, ...(beside === undefined ? {} : { beside }) };
+  const counted = before?.kind === 'open' && (before.beside === undefined || before.beside === tried) ? before.tries : 0;
+  return { kind: 'open', tries: counted + 1, pass: round.pass, beside: tried };
 }
 
 const ownerOf = (round: Round, folder: string): Result<SessionFolderOwner> =>
@@ -314,34 +316,34 @@ const ownerOf = (round: Round, folder: string): Result<SessionFolderOwner> =>
 
 /**
  * The entry of a session whose start gives a code that passes. A later pass checks it again, at most `MAX_GIT_TRIES`
- * times, and again that often after a change of a file beside it. The signature of a session does not hold those files,
- * so a mark as bad would stay after their repair.
+ * times, and again that often after a change of its own files or of a file beside it. A mark as bad would stay after
+ * the repair of a file beside it, as the signature of the session does not hold that file.
  */
-function later(round: Round, found: Found, code: ErrorCode, beside: string | undefined, id?: SessionId): CacheEntry {
+function later(round: Round, found: Found, code: ErrorCode, tried: string, id?: SessionId): CacheEntry {
   log(round, code, id);
-  return notOurs(round, found.key, err(code), beside);
+  return notOurs(round, found.key, err(code), tried);
 }
 
 /** Read the start of a session, check its project and decide. Nothing else of the file is read. */
 function checkSession(round: Round, found: Found): Result<void> {
   const { agent, session, key } = found;
+  // Taken before the read, so a repair during the read counts as a change.
+  const tried = trySig(round, found);
   const access = mayRead(round, session);
   if (access !== 'yes') {
     // The mark keeps such a session from the front of the next rounds.
-    set(round, key, access === 'tracked' ? { kind: 'bad', sig: found.sig } : notOurs(round, key, err('GIT_FAILED')));
+    set(round, key, access === 'tracked' ? { kind: 'bad', sig: found.sig } : notOurs(round, key, err('GIT_FAILED'), tried));
     return ok(undefined);
   }
-  // Taken before the read, so a repair during the read counts as a change.
-  const beside = besideSig(round, found);
   const head = agent.reader.head(session, round.hmac);
   if (!head.ok) {
     const { code } = head.error;
-    set(round, key, PASSING.has(code) ? later(round, found, code, beside) : unread(round, found, code));
+    set(round, key, PASSING.has(code) ? later(round, found, code, tried) : unread(round, found, code));
     return ok(undefined);
   }
   const owner = ownerOf(round, head.value.folder);
   if (!owner.ok || owner.value !== 'this-project') {
-    set(round, key, notOurs(round, key, owner));
+    set(round, key, notOurs(round, key, owner, tried));
     return ok(undefined);
   }
   const { nativeId, startedAt, parents } = head.value;
@@ -378,7 +380,8 @@ function needsCheck(round: Round, found: Found): boolean {
     case 'other': return false;
     case 'gone': return round.folders.length > entry.folders || round.day !== entry.day;
     case 'open': return entry.pass !== round.pass &&
-      (entry.tries < MAX_GIT_TRIES || (entry.beside !== undefined && entry.beside !== besideSig(round, found)));
+      // An entry with no digest has no change to see, so its limit stays.
+      (entry.tries < MAX_GIT_TRIES || (entry.beside !== undefined && entry.beside !== trySig(round, found)));
     case 'bad': case 'large': return entry.sig !== sig;
     case 'ours': return (entry.state === 'todo' || entry.state === 'waiting') && entry.cover !== agent.cover;
   }
@@ -521,12 +524,14 @@ function checkOne(round: Round, found: Found): Result<{ readonly faulty: boolean
 }
 
 /**
- * The decision is read again before each session and each write of it. `yes` means that the file is valid, `off` does
- * not name the agent, and the entry of the agent is the one of the start of the round.
+ * The install record and the decision are read again before each session and each write of it. A write asks under the
+ * main lock, so no row is stored after `uninstall` returned. `yes` means that the file is valid, `off` does not name
+ * the agent, and the entry of the agent is the one of the start of the round. `ended` ends the worker.
  */
-function coverNow(p: ProjectRef, { reader, cover }: Agent): 'yes' | 'no' | 'managed' {
+function coverNow(p: ProjectRef, { reader, cover }: Agent): 'yes' | 'no' | 'ended' {
+  if (!isInstalled(p)) return 'ended';
   const now = readDecision(p);
-  if (now.state !== 'valid') return now.state === 'managed' ? 'managed' : 'no';
+  if (now.state !== 'valid') return now.state === 'managed' ? 'ended' : 'no';
   const { off, agents } = now.decision;
   const entry = Object.hasOwn(agents, reader.agent) ? agents[reader.agent] : undefined;
   return !off.includes(reader.agent) && coverText(entry) === cover ? 'yes' : 'no';
@@ -556,13 +561,13 @@ async function readSession(
   round: Round, found: Found, entry: Ours, notes: 'yes' | 'skip', runner: RedactionRunner,
 ): Promise<Result<Read>> {
   const { p, options } = round;
-  const beside = besideSig(round, found);
+  const tried = trySig(round, found);
   const source = found.agent.reader.source(found.session, round.hmac);
   if (!source.ok) {
     const { code } = source.error;
     // With a file beside the session, the next tries are checks of its start, which have an end.
-    const after = beside !== undefined && PASSING.has(code)
-      ? later(round, found, code, beside, entry.id) : failed(round, found, entry, code);
+    const after = found.agent.reader.besideFiles !== undefined && PASSING.has(code)
+      ? later(round, found, code, tried, entry.id) : failed(round, found, entry, code);
     return ok({ entry: after, added: 0, bytes: 0 });
   }
   // The files were checked by their start. The folder is checked again directly before the read of their rows.
@@ -570,7 +575,7 @@ async function readSession(
   // The folder of a stored session was in this project when it was there, so its new lines still belong here.
   const known = owner.ok && owner.value === 'gone' && findHeader(p, entry.id).ok;
   if (!known && (!owner.ok || owner.value !== 'this-project')) {
-    return ok({ entry: notOurs(round, found.key, owner), added: 0, bytes: 0 });
+    return ok({ entry: notOurs(round, found.key, owner, tried), added: 0, bytes: 0 });
   }
   const read = counted(withoutOtherProjects(round, found.agent, source.value));
   const { waitMs, clock, indexer, onStep, pause, maxKeys } = options;
@@ -685,7 +690,7 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): boole
 }
 
 export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<Result<ScanReport>> {
-  const current = (): boolean => options.consent?.() !== false;
+  const current = (): boolean => options.consent?.() !== false && isInstalled(p);
   // The managed check comes first in it, so a managed project lists and opens nothing.
   const decision = readDecision(p);
   if (decision.state !== 'valid') return nothing(decision.state === 'managed' ? 'managed' : 'no-decision');
@@ -733,6 +738,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
       reached.add('checks');
       break;
     }
+    if (!current()) return err('NOT_ACTIVE');
     checks += 1;
     const checked = checkOne(round, found);
     if (!checked.ok) return checked;
@@ -778,7 +784,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     if (tooFaulty()) break;
     if (!current()) return err('NOT_ACTIVE');
     const covered = coverNow(round.p, found.agent);
-    if (covered === 'managed') return err('NOT_ACTIVE');
+    if (covered === 'ended') return err('NOT_ACTIVE');
     if (covered === 'no') continue;
     if (tombstoned.has(entry.id)) {
       set(round, found.key, { ...entry, state: 'tombstoned', sig: found.sig });

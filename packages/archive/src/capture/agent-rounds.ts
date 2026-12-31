@@ -157,8 +157,8 @@ export function agentWork(host: AgentHost, state: AgentRounds): boolean {
   return !state.failed && (flagRaised(host, state) || state.more);
 }
 
-/** True if a next worker has work here. A flag counts only if a scan can follow it. */
+/** True if a next worker has work here. More to read and a flag count only if a scan can follow them. */
 export function needsNextWorker(host: AgentHost, state: AgentRounds): boolean {
   if (state.failed) return false;
-  return state.more || (flagRaised(host, state) && scannable(host));
+  return (state.more || flagRaised(host, state)) && scannable(host);
 }

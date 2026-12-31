@@ -214,6 +214,17 @@ describe('the code boundary of the curation subcommands', () => {
     expect(existsSync(join(env.curationDir, NAMES.errorLog))).toBe(false);
   });
 
+  it.each(['show', 'purge', 'pin', 'unpin', 'retire', 'accept', 'restore', 'promote'])(
+    'refuses an item id of a wrong form for %s with BAD_INPUT, and writes no log line for it', async command => {
+      const env = withItems();
+
+      const result = await run(env.root, command, 'Not An Id');
+
+      expect(result).toEqual({ exitCode: 1, stdout: [], stderr: [codeLine('BAD_INPUT')] });
+      expect(existsSync(join(env.curationDir, NAMES.errorLog))).toBe(false);
+    },
+  );
+
   it('holds no curation code among the contract codes, so that the map is the only way across', () => {
     for (const code of CURATION_ERROR_CODES) expect(ERROR_CODES).not.toContain(code);
   });

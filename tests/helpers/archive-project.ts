@@ -31,6 +31,14 @@ export function initializedRoot(git = false): string {
   return root;
 }
 
+/** `initializedRoot` with the install record that `init` writes. A scan of other agents runs only with it. */
+export function installedRoot(git = false): string {
+  const root = initializedRoot(git);
+  writeFileSync(join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.install),
+    `${JSON.stringify({ nativeMemoryUntouched: true })}\n`, { mode: 0o600 });
+  return root;
+}
+
 export function unwrap<T>(result: Result<T>): T {
   if (!result.ok) throw new Error(result.error.code);
   return result.value;

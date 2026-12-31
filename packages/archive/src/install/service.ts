@@ -3,7 +3,7 @@ import { leaveMachine } from './agent-entries.js';
 import { ensureSettingsIgnored } from './exclude.js';
 import { existingInitProject, flushProjectMode, waitForCapture, withInitMainLock, writeProjectMode } from './project-mode.js';
 import { createProject } from './data-folder.js';
-import { withInstallLock, withPurgeLocks } from './install-lock.js';
+import { waitForWrites, withInstallLock, withPurgeLocks } from './install-lock.js';
 import { cleanUnstoredHooks, installHooks } from './install.js';
 import { joinAgents } from './join-agents.js';
 import { registerMcp, removeMcp } from './mcp-register.js';
@@ -18,7 +18,7 @@ export const lifecycle = Object.freeze({
   checkPurgeAllowed, checkRemovalFolders, cleanUnstoredHooks, createProject, findMissingInstall, finishPurge, findPurgeLeftover,
   installFingerprint, installHooks, joinAgents, leaveMachine, purgeData, registerMcp, removeMcp,
   ensureSettingsIgnored, existingInitProject, flushProjectMode, waitForCapture, withInitMainLock, writeProjectMode,
-  unusedLegacyStoreNote, withInstallLock, withPurgeLocks,
+  unusedLegacyStoreNote, waitForWrites, withInstallLock, withPurgeLocks,
 });
 
 export type Lifecycle = typeof lifecycle;
