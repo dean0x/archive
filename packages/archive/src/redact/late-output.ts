@@ -46,8 +46,9 @@ const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
   ['kimi-code', /^TaskOutput$/u],
   // A subagent of Goose. Its answer comes in the result or in a later message.
   ['goose', /(?:^|__)delegate$/u],
-  // A subagent of OpenCode. Its answer comes in the result or, from the background, in a later message.
-  ['opencode', /^task$/u],
+  // A subagent of OpenCode, `task` in 1.x. Its answer comes in the result or, from the background, in a later message.
+  // The others give the text of another session or of an MCP server, which no argument names.
+  ['opencode', /^(?:task|subagent|opencode_session_(?:read|search)|opencode_artifact_read|opencode_read_mcp_resource)$/u],
 ]);
 // The files and folders in which an agent saves the output of a tool or of a command, also the session files that a
 // program tells its model to read, which hold each output. No argument binds such a file to the call that made the
@@ -99,6 +100,16 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)opencode\/(?:tool-output|storage)(?:\/|$)/u,
     /(?:^|\/)tool-output\/(?:tool_|[^/*?[{]*[*?[{])/u,
     /(?:^|\/)tool_[0-9a-f]{12}[0-9a-z]{14}(?!\.?[\w-])/u,
+    // 2.x: `tool-output/<project id>/sh_<id>.out` holds the whole output of a command.
+    /(?:^|\/)tool-output\/[^/]+\/(?:sh_|[^/*?[{]*[*?[{])/u,
+    /(?:^|\/)sh_[0-9a-f]{12}[0-9a-z]*\.out(?!\.?[\w-])/u,
+    // The same in an environment that is not this machine: `<temporary folder>/opencode-shell` or the cache folder.
+    /(?:^|\/)opencode-shell(?:-[^/]*)?\/(?:sh_|[^/*?[{]*[*?[{])/u,
+    /(?:^|\/)(?:tmp|temp|t)\/opencode-shell(?:$|[-/*?[{])/u,
+    /(?:^|\/)\.cache\/opencode\/shell(?:\/|$)/u,
+    // The store of the data that a message is too small for: `blobs/<SHA-256>`.
+    /(?:^|\/)opencode\/blobs(?:\/|$)/u,
+    /(?:^|\/)blobs\/[0-9a-f]{64}(?!\.?[\w-])/u,
     // The database holds each output, and so does its log.
     /(?:^|\/)opencode(?:-[\w.-]+)?\.db(?:-wal)?(?!\.?[\w-])/u,
     /(?:^|\/)opencode[^/*?[{]*[*?[{][^/]*\.db/u,

@@ -18,7 +18,8 @@ export interface ToolUse {
 export interface ToolEntry {
   readonly class: Exclude<ToolClass, 'unknown'>;
   /** The argument with a path or a list of paths. With `of`, a list of objects with the path in this field. */
-  readonly paths?: { readonly field: string; readonly of?: string };
+  /** With more than one field, each one that the arguments have is read. */
+  readonly paths?: { readonly field: string | readonly string[]; readonly of?: string };
   /** The argument with a command or a list of commands. */
   readonly commands?: string;
   /**
@@ -69,22 +70,25 @@ const TABLES: ReadonlyMap<string, ToolTable> = new Map([
     ['exec_command', { class: 'shell', commands: 'cmd' }],
     ['apply_patch', { class: 'write', patch: true }],
   ])],
-  // The tools of the 1.x line. `lsp`, `execute` and each tool of an MCP server stay `unknown`.
-  ['opencode', table('2', [
-    ['bash', { class: 'shell', commands: 'command' }],
-    ['read', { class: 'read', paths: { field: 'filePath' } }],
-    ...entries(['write', 'edit'], { class: 'write', paths: { field: 'filePath' } }),
-    ['apply_patch', { class: 'write', patch: 'patchText' }],
+  // The tools of both lines. 2.x renames `bash`, `apply_patch` and `task`, and names a file in `path`. A call that the
+  // copy to 2.x kept has the old field. `lsp`, `execute`, each tool that reads other sessions and each tool of an MCP
+  // server stay `unknown`.
+  ['opencode', table('3', [
+    ...entries(['bash', 'shell'], { class: 'shell', commands: 'command' }),
+    ['read', { class: 'read', paths: { field: ['filePath', 'path'] } }],
+    ...entries(['write', 'edit'], { class: 'write', paths: { field: ['filePath', 'path'] } }),
+    ...entries(['apply_patch', 'patch'], { class: 'write', patch: 'patchText' }),
     // A search can leave out its path and its filter, and its filter can name a file too. With no filter, each text of
     // the call is judged.
     ['grep', { class: 'read', paths: { field: 'include' } }],
     // A list of names reads no content.
     ['glob', { class: 'other', paths: { field: 'path' } }],
     ...entries(
-      ['invalid', 'plan_exit', 'question', 'skill', 'task', 'todowrite', 'webfetch', 'websearch'], { class: 'other' },
+      ['invalid', 'plan_exit', 'question', 'skill', 'subagent', 'task', 'todowrite', 'webfetch', 'websearch'],
+      { class: 'other' },
     ),
   ])],
-  ['pi', table('2', [
+  ['pi',table('2', [
     ['bash', { class: 'shell', commands: 'command' }],
     ...entries(['read'], { class: 'read', paths: { field: 'path' } }),
     ...entries(['write', 'edit'], { class: 'write', paths: { field: 'path' } }),
@@ -173,6 +177,13 @@ function textsOf(value: unknown, of?: string): readonly string[] | undefined {
   return texts.every(text => typeof text === 'string') ? texts : undefined;
 }
 
+/** The paths that the fields of an entry hold, or undefined if one of them can not be read. */
+function pathsOf(fields: Fields, { field, of }: NonNullable<ToolEntry['paths']>): readonly string[] | undefined {
+  const names = typeof field === 'string' ? [field] : field.filter(name => fields[name] !== undefined);
+  const found = names.map(name => textsOf(fields[name], of));
+  return found.every(texts => texts !== undefined) ? found.flat() : undefined;
+}
+
 // The lines of a patch that name a file, and the other lines that start in the same way.
 const PATCH_FILE = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/u;
 const PATCH_OTHER = /^\*\*\* (?:Begin Patch|End Patch|End of File|Environment ID: .*)$/u;
@@ -206,7 +217,7 @@ function readUse(entry: ToolEntry, args: unknown): ToolUse | undefined {
   }
   const fields = argumentsOf(args);
   if (fields === undefined) return undefined;
-  const paths = entry.paths === undefined ? [] : textsOf(fields[entry.paths.field], entry.paths.of);
+  const paths = entry.paths === undefined ? [] : pathsOf(fields, entry.paths);
   const commands = entry.commands === undefined ? [] : textsOf(fields[entry.commands]);
   if (paths === undefined || commands === undefined) return undefined;
   // Some tools read `@name` as the file `name`, so the rule tests both.

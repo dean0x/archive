@@ -238,6 +238,41 @@ describe('a call that names a file in which an agent saves output', () => {
     expect([drops('codex', cat('/invented/T/pi-bash-0123456789abcdef.log')), drops('opencode', cat('shell-bg_1a2b3c4d.output'))])
       .toEqual([false, false]);
   });
+
+  it.each([
+    cat('/invented/data/tool-output/prj_1/sh_0123456789abQwErTyUiOpAsDf.out'),
+    cat('sh_0123456789abQwErTyUiOpAsDf.out'),
+    cat('tool-output/prj_1/*'),
+    { path: '/invented/data/tool-output/tool_0123456789abQwErTyUiOpAsDf' },
+    cat('/tmp/opencode-shell-prj_1/sh_*.out'),
+    { pattern: 'SHOP', path: '/tmp/opencode-shell-prj_1' },
+    { path: 'C:\\Users\\u\\AppData\\Local\\Temp\\opencode-shell\\sh_0123456789ab.out' },
+    cat('/invented/.cache/opencode/shell/0123.out'),
+    cat(`/invented/.local/share/opencode/blobs/${hash}`),
+    cat(`blobs/${hash}`),
+  ])('drops the result of a call that names a saved file of OpenCode: %j', input => {
+    expect(drops('opencode', input)).toBe(true);
+  });
+
+  it('keeps the result of a project file with a name like a saved file of OpenCode', () => {
+    const files = [
+      'src/tool-output.ts', 'src/tool-output/index.ts', 'src/shell/sh_helpers.ts', 'test/blobs/sample.txt',
+      'docs/opencode-shell.md', 'packages/opencode-shell/src/run.ts', 'scripts/sh_0123.output.md', 'src/blobs/store.ts',
+    ];
+
+    expect(files.filter(path => drops('opencode', cat(path)) || drops('opencode', { path }))).toEqual([]);
+  });
+
+  it('drops the result of each OpenCode tool that brings the text of a subagent or of another session', () => {
+    const dropped = (name: string): boolean => createRunningSessions('opencode', {}).drops(name, '{}', false);
+    const unbound = [
+      'task', 'subagent', 'opencode_session_read', 'opencode_session_search', 'opencode_artifact_read',
+      'opencode_read_mcp_resource',
+    ];
+    const bound = ['read', 'shell', 'grep', 'execute', 'opencode_list_mcp_resources'];
+
+    expect([unbound.filter(name => !dropped(name)), bound.filter(dropped)]).toEqual([[], []]);
+  });
 });
 
 describe('a capture of a session with background commands', () => {

@@ -65,13 +65,17 @@ const ENV_READS: ReadonlyArray<readonly [AgentKey, Readonly<Record<string, reado
   }],
   [OPENCODE, {
     bash: [{ command: 'cat .env', description: 'Show the file' }],
-    read: [{ filePath: '/work/.env' }],
-    write: [{ filePath: '/work/.env', content: `KEY=${VALUE}` }],
-    edit: [{ filePath: '/work/.env', oldString: 'KEY=', newString: `KEY=${VALUE}` }],
+    shell: [{ command: 'cat .env' }],
+    read: [{ filePath: '/work/.env' }, { path: '/work/.env' }],
+    write: [{ filePath: '/work/.env', content: `KEY=${VALUE}` }, { path: '.env', content: `KEY=${VALUE}` }],
+    edit: [{ filePath: '/work/.env', oldString: 'KEY=', newString: `KEY=${VALUE}` }, { path: '.env', newString: VALUE }],
     apply_patch: [{ patchText: patch('*** Update File: app/.env', '@@', `-KEY=${VALUE}`, '+KEY=x') }],
+    patch: [{ patchText: patch('*** Update File: app/.env', '@@', `-KEY=${VALUE}`, '+KEY=x') }],
     grep: [{ pattern: 'KEY', include: '.env*' }, { pattern: 'KEY', path: '.env', include: '*.ts' }],
     glob: [{ pattern: '*', path: '.env' }],
-    ...otherSamples('invalid', 'plan_exit', 'question', 'skill', 'task', 'todowrite', 'webfetch', 'websearch'),
+    ...otherSamples(
+      'invalid', 'plan_exit', 'question', 'skill', 'subagent', 'task', 'todowrite', 'webfetch', 'websearch',
+    ),
   }],
   [PI, {
     bash: [{ command: 'cat .env' }],
@@ -148,8 +152,8 @@ describe('the tool tables', () => {
     expect(Object.fromEntries(rows)).toEqual({
       codex: ['exec_command', 'apply_patch'],
       opencode: [
-        'bash', 'read', 'write', 'edit', 'apply_patch', 'grep', 'glob', 'invalid', 'plan_exit', 'question', 'skill', 'task',
-        'todowrite', 'webfetch', 'websearch',
+        'bash', 'shell', 'read', 'write', 'edit', 'apply_patch', 'patch', 'grep', 'glob', 'invalid', 'plan_exit',
+        'question', 'skill', 'subagent', 'task', 'todowrite', 'webfetch', 'websearch',
       ],
       pi: ['bash', 'read', 'write', 'edit', 'grep', 'find', 'ls'],
       'kimi-code': ['Bash', 'Read', 'Write', 'Edit', 'Grep', 'Glob', 'Agent'],
@@ -208,17 +212,17 @@ describe('the tool tables', () => {
         tools: { exec_command: { class: 'shell', commands: 'cmd' }, apply_patch: { class: 'write', patch: true } },
       },
       opencode: {
-        version: '2',
+        version: '3',
         tools: {
-          bash: { class: 'shell', commands: 'command' },
-          read: { class: 'read', paths: { field: 'filePath' } },
-          ...named({ class: 'write', paths: { field: 'filePath' } }, 'write', 'edit'),
-          apply_patch: { class: 'write', patch: 'patchText' },
+          ...named({ class: 'shell', commands: 'command' }, 'bash', 'shell'),
+          read: { class: 'read', paths: { field: ['filePath', 'path'] } },
+          ...named({ class: 'write', paths: { field: ['filePath', 'path'] } }, 'write', 'edit'),
+          ...named({ class: 'write', patch: 'patchText' }, 'apply_patch', 'patch'),
           grep: { class: 'read', paths: { field: 'include' } },
           glob: { class: 'other', paths: { field: 'path' } },
           ...named(
             { class: 'other' },
-            'invalid', 'plan_exit', 'question', 'skill', 'task', 'todowrite', 'webfetch', 'websearch',
+            'invalid', 'plan_exit', 'question', 'skill', 'subagent', 'task', 'todowrite', 'webfetch', 'websearch',
           ),
         },
       },
@@ -332,6 +336,8 @@ describe('the tool tables', () => {
     [CODEX, 'apply_patch', patch('*** Add File: a.ts', '+x', '*** Delete File: b.ts'),
       { class: 'write', paths: ['a.ts', 'b.ts'], commands: [] }],
     [OPENCODE, 'read', { filePath: '/work/a.ts' }, { class: 'read', paths: ['/work/a.ts'], commands: [] }],
+    [OPENCODE, 'read', { path: 'a.ts' }, { class: 'read', paths: ['a.ts'], commands: [] }],
+    [OPENCODE, 'write', { path: 'a.ts', content: 'x' }, { class: 'write', paths: ['a.ts'], commands: [] }],
     [PI, 'bash', { command: 'ls' }, { class: 'shell', paths: [], commands: ['ls'] }],
     [CLINE, 'read_files', { files: [{ path: 'a.ts' }, { path: 'b.ts' }] }, { class: 'read', paths: ['a.ts', 'b.ts'], commands: [] }],
     [CLINE, 'run_commands', '{"commands": ["ls"]}', { class: 'shell', paths: [], commands: ['ls'] }],
@@ -346,6 +352,7 @@ describe('the tool tables', () => {
     [CODEX, 'exec_command', '{"cmd": []}'], [CODEX, 'exec_command', '{"cmd": ["ls", 7]}'], [CODEX, 'exec_command', null],
     [CLINE, 'read_files', { files: [] }], [CLINE, 'read_files', { files: [{ name: 'a.ts' }] }],
     [CLINE, 'read_files', { files: 'a.ts' }], [OPENCODE, 'read', {}], [CODEX, 'view_image', { path: 'a.png' }],
+    [OPENCODE, 'read', { path: 7 }], [OPENCODE, 'edit', { filePath: 'a.ts', path: { name: '.env' } }],
     [CODEX, 'constructor', {}], [agent('crush'), 'bash', '{"command": "ls"}'], [unwrap(parseAddedAgent('my-agent')), 'bash', {}],
   ])('gives the class unknown to a call that the table of %s can not read: %s %j', (from, tool, args) => {
     expect(toolUseOf(from, tool, args)).toEqual({ class: 'unknown', paths: [], commands: [] });
