@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 /** The programs of other agents that a test can fake. */
-export type FakeProgram = 'codex' | 'pi' | 'qwen' | 'gemini';
+export type FakeProgram = 'codex' | 'pi' | 'kimi' | 'qwen' | 'gemini';
 
 /** One call of a fake, as it saw it. */
 export interface FakeAgentCall {

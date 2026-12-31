@@ -1,13 +1,15 @@
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { NAMES } from '@internal/contract';
+import { delimiter, join } from 'node:path';
+import { HOOK_EVENTS, NAMES } from '@internal/contract';
+import type { HookEvent } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { activeBin } from '../../../tests/helpers/active-bin.js';
 import { emptyRoot } from '../../../tests/helpers/archive-project.js';
-import { recordWorkersUrl, workersEnded } from '../../../tests/helpers/built-bin.js';
+import { recordWorkersUrl, startedWorkers, workersEnded } from '../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
+import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
@@ -16,8 +18,13 @@ import type { AgentRow } from '../../archive/src/agents/table.js';
 // A person with no other agent on the machine, with a version that has more agents active.
 
 const OTHERS: readonly AgentRow['key'][] = ['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli'];
-const HOOK = JSON.stringify({
-  hook_event_name: 'SessionStart', session_id: SESSION, agent_id: null, transcript_path: transcriptPath(SESSION),
+/**
+ * A payload of Claude Code, whose session file is in the config folder of the home of the hook process: a hook with
+ * another path does nothing. No file is made.
+ */
+const hookOf = (home: string, event: HookEvent): string => JSON.stringify({
+  hook_event_name: event, session_id: SESSION, agent_id: event === 'SubagentStop' ? 'invented-agent' : null,
+  transcript_path: transcriptPath(SESSION, join(home, NAMES.claudeDir)),
 });
 
 const made: string[] = [];
@@ -35,12 +42,13 @@ const folder = (prefix: string): string => {
 };
 
 /** A built bin with these agents active, on a machine of its own: a home folder and a project. */
-function machine(keys: readonly AgentRow['key'][], git: boolean) {
+function machine(keys: readonly AgentRow['key'][], git: boolean, programs?: string) {
   const bin = activeBin(folder('bin-'), ...keys);
   const home = folder('home-');
   const root = emptyRoot(git);
   made.push(root);
-  const env = { ...process.env, HOME: home, [NAMES.claudeProjectDirEnv]: root };
+  const path = programs === undefined ? process.env.PATH : `${programs}${delimiter}${process.env.PATH}`;
+  const env = { ...process.env, PATH: path, HOME: home, [NAMES.claudeProjectDirEnv]: root };
   /** One run of the bin, with the time of its process. Its workers end before the call returns. */
   const run = async (args: readonly string[], input = '') => {
     const start = performance.now();
@@ -59,7 +67,9 @@ async function alone(keys: readonly AgentRow['key'][], git: boolean) {
   const { bin, home, root, run } = machine(keys, git);
   const before = snapshot(home);
   const steps: { readonly said: string; readonly home: unknown }[] = [];
-  for (const [args, input] of [[['init'], ''], [['hook', 'SessionStart'], HOOK], [['doctor'], ''], [['uninstall'], '']] as const) {
+  // This hook does nothing: its session file is in the home of this test, not in the home of the machine.
+  const idle = hookOf(homedir(), 'SessionStart');
+  for (const [args, input] of [[['init'], ''], [['hook', 'SessionStart'], idle], [['doctor'], ''], [['uninstall'], '']] as const) {
     // The two runs differ in their folders, ids and times.
     const said = (await run(args, input)).said
       .replaceAll(root, 'ROOT').replaceAll(home, 'HOME').replaceAll(join(bin, '..', '..'), 'BIN')
@@ -90,12 +100,29 @@ it('adds no time to a hook', async () => {
   const best = sides.map(() => Number.POSITIVE_INFINITY);
   for (let round = 0; round < 8; round += 1) {
     for (const [index, side] of sides.entries()) {
-      const { said, ms } = await side.run(['hook', 'SessionStart'], HOOK);
+      const { said, ms } = await side.run(['hook', 'SessionStart'], hookOf(side.home, 'SessionStart'));
       expect(said.startsWith('0 ')).toBe(true);
       best[index] = Math.min(best[index]!, ms);
     }
   }
 
-  // The margin is for the noise of one process start. A hook that starts a program of an agent takes longer.
+  // The margin is for the noise of one process start. It does not show the start of a program: the next test does.
   expect(best[1]! - best[0]!).toBeLessThan(50);
+});
+
+it('starts no program of an agent, in init and in each hook event', async () => {
+  // The programs of the agents that are active here. Each records its call, also one from a worker.
+  const fakes = installFakeAgents(['codex', 'pi', 'kimi', 'qwen', 'gemini']);
+  made.push(fakes.dir);
+  const side = machine(OTHERS, true, fakes.dir);
+  await side.run(['init']);
+  expect(fakes.calls(), 'init').toEqual([]);
+
+  const workers = startedWorkers().length;
+  for (const event of HOOK_EVENTS) {
+    const { said } = await side.run(['hook', event], hookOf(side.home, event));
+    expect([said.startsWith('0 '), fakes.calls()], event).toEqual([true, []]);
+  }
+  // A hook that does nothing would start no program either. These hooks started workers.
+  expect(startedWorkers().length).toBeGreaterThan(workers);
 });

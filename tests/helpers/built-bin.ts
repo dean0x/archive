@@ -55,7 +55,8 @@ export async function workersEndedWithin(limitMs: number): Promise<void> {
   throw new Error('A worker did not end.');
 }
 
-function startedWorkers(): readonly number[] {
+/** The process ids of the workers that the recorded processes of this test file have started. */
+export function startedWorkers(): readonly number[] {
   const record = workerRecord();
   return existsSync(record) ? readFileSync(record, 'utf8').split('\n').filter(line => line !== '').map(Number) : [];
 }
