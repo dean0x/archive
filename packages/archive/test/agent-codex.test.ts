@@ -677,6 +677,26 @@ describe('a copy of another thread', () => {
     expect(imported(read(from).rows)).toEqual([true, true, true, false]);
   });
 
+  it('adds a new prompt of a fork that was stored before its original, also in a read from the start', async () => {
+    const yes = (turnId: string): Raw[] => [turn(turnId), prompt('legacy', ['yes'])];
+    const fork = (version: string, ...more: Raw[]): Raw[] => [
+      meta({ forked_from_id: PARENT, history_mode: 'legacy', cli_version: version }), ...yes(OLD_TURN), ...yes(NEW_TURN), ...more,
+    ];
+    const path = write(MAIN, fork('0.180.0'));
+    await ingest([path]);
+    const original = [meta({ id: PARENT, session_id: PARENT, history_mode: 'legacy' }), ...yes(OLD_TURN)];
+    await ingest([write(`rollout-2026-12-29T08-00-00-${PARENT}.jsonl`, original)]);
+
+    // The first row is another one now, so the file is read from its start.
+    write(MAIN, fork('0.181.0', prompt('legacy', ['yes'])));
+    expect(await ingest([path])).toMatchObject({ added: 1, fromStart: true });
+    write(MAIN, fork('0.182.0', prompt('legacy', ['yes'])));
+    expect(await ingest([path])).toMatchObject({ added: 0, fromStart: true });
+
+    expect(texts()).toEqual(['yes', 'yes', 'yes']);
+    expect(side().imported).toEqual([[1, 1]]);
+  });
+
   it('marks the rows of an imported turn, and no row of an ordinary thread', () => {
     const rows = [meta({ history_mode: 'legacy' }), turn('external-import-turn-1'), prompt('legacy', ['Invented imported.'])];
 

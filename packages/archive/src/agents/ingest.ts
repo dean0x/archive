@@ -1083,16 +1083,27 @@ function refuse(context: Context): Result<Stop> {
   return written.ok ? ok('tombstoned') : written;
 }
 
+/** True if the store holds no imported row of this session, also if it has no session or no readable side file. */
+function holdsNoImported({ p, sessionId }: Context): Result<boolean> {
+  const header = findHeader(p, sessionId);
+  if (!header.ok) return header.error.code === 'NOT_FOUND' ? ok(true) : header;
+  const paths = pathsForHeader(header.value);
+  if (!paths.ok) return paths;
+  const record = readSideFile(p, paths.value);
+  return record.ok ? ok(record.value.state !== 'known' || record.value.side.imported.length === 0) : record;
+}
+
 /**
  * True if the imported rows of this session are not stored in it: its original holds them, or the original was
- * forgotten and the session is not let in. A session from `archive add` stores all its rows.
+ * forgotten and the session is not let in. A copy that stored them before its original came keeps them, so that a read
+ * from the start counts them as equal rows again. A session from `archive add` stores all its rows.
  */
 function originalHasThem(context: Context, tombstones: readonly Tombstone[]): Result<boolean> {
   const { p, copyOf, source } = context;
   if (copyOf === null || source.session.way === 'add') return ok(false);
   if (wasForgotten(tombstones, copyOf)) return isNotLetIn(context);
   const header = findHeader(p, copyOf);
-  if (header.ok) return ok(true);
+  if (header.ok) return holdsNoImported(context);
   return header.error.code === 'NOT_FOUND' ? ok(false) : header;
 }
 
