@@ -15,8 +15,8 @@ import { checkPurgeAllowed, checkRemovalFolders, findMissingInstall, finishPurge
  * process never loads this module: `launch.ts` imports it at the first call, so the hook path stays small (contract 9.5).
  */
 export const lifecycle = Object.freeze({
-  addableEntry, checkPurgeAllowed,checkRemovalFolders, cleanUnstoredHooks, createProject, findMissingInstall, finishPurge, findPurgeLeftover,
-  installFingerprint, installHooks, joinAgents, leaveMachine, purgeData, registerMcp, removeMcp,
+  addableEntry, checkPurgeAllowed, checkRemovalFolders, cleanUnstoredHooks, createProject, findMissingInstall, finishPurge,
+  findPurgeLeftover, installFingerprint, installHooks, joinAgents, leaveMachine, purgeData, registerMcp, removeMcp,
   ensureSettingsIgnored, existingInitProject, flushProjectMode, waitForCapture, withInitMainLock, writeProjectMode,
   unusedLegacyStoreNote, waitForWrites, withInstallLock, withPurgeLocks,
 });

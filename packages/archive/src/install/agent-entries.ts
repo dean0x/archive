@@ -465,7 +465,9 @@ function ownPlaceOf({ folder: below, file }: Way, folder: string): OwnPlace {
 const ownBytes = (way: Way, value: string): Buffer => Buffer.from(`${documentOfOurs(way, value)}\n`);
 
 /** Is the agent itself on this machine? A folder of the settings does not count. */
-function isOnMachine({ table = AGENT_TABLE, env }: Pick<EntryOptions, 'table' | 'env'>, agent: AgentRow['key']): boolean {
+function isOnMachine(
+  { table = AGENT_TABLE, env }: Pick<EntryOptions, 'table' | 'env'>, agent: AgentRow['key'],
+): boolean {
   const row = table.find(one => one.key === agent);
   return row !== undefined && agentFound(row, env) === 'found';
 }
@@ -1131,10 +1133,11 @@ function agentFindings(
   const folder = folderOf(way, call.options.env, call.home);
   if (folder === null) {
     const named = parts.named(way);
+    const warning = atRisk(call, key, way)?.byHand ?? '';
     return {
       words: eachKind(way, 'unknown'),
       notes: named === undefined ? [] : [
-        `${product} has no known settings place, so it gets no entry. ${atRisk(call, key, way)?.byHand ?? ''}To add it, ` +
+        `${product} has no known settings place, so it gets no entry. ${warning}To add it, ` +
         addLines(way, 'mcp', { ...named, env: variablesOf(way, call.options.env) }, key, `its ${way.file}`),
       ],
     };
