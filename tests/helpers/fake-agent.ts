@@ -86,11 +86,19 @@ function codex() {
       startup_timeout_sec: null, tool_timeout_sec: null };
     for (const [key, value] of Object.entries(fields)) if (!(key in transport)) top[key] = value;
     process.stdout.write(JSON.stringify(top, null, 2) + '\n');
-  } else if (verb === 'add' && argv[3] === '--' && argv.length >= 5) {
+  } else if (verb === 'add') {
+    const given = {};
+    let at = 3;
+    for (; argv[at] === '--env' && (argv[at + 1] ?? '').indexOf('=') > 0; at += 2) {
+      const cut = argv[at + 1].indexOf('=');
+      given[argv[at + 1].slice(0, cut)] = argv[at + 1].slice(cut + 1);
+    }
+    if (argv[at] !== '--' || argv.length < at + 2) fail(2, 'unexpected arguments');
     if (mode.addFails) fail(1, 'failed to add');
     const extra = Object.entries(mode.extra ?? {}).map(([key, value]) => key + ' = ' + JSON.stringify(value) + '\n').join('');
+    const env = Object.keys(given).length === 0 ? '' : 'env = ' + JSON.stringify(given) + '\n';
     const kept = without === '' || without.endsWith('\n') ? without : without + '\n';
-    write(file, kept + head + '\ncommand = ' + JSON.stringify(argv[4]) + '\nargs = ' + JSON.stringify(argv.slice(5)) + '\n' + extra);
+    write(file, kept + head + '\ncommand = ' + JSON.stringify(argv[at + 1]) + '\nargs = ' + JSON.stringify(argv.slice(at + 2)) + '\n' + env + extra);
   } else if (verb === 'remove' && argv.length === 3) {
     if (mode.removeFails) fail(1, 'failed to remove');
     if (start >= 0) write(file, without);

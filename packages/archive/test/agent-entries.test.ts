@@ -14,7 +14,7 @@ import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { coverNewAgents } from '../src/agents/decision.js';
 import { AGENT_TABLE } from '../src/agents/table.js';
 import type { AgentTable } from '../src/agents/table.js';
-import { entryNotes, leaveMachine, setUpEntries } from '../src/install/agent-entries.js';
+import { entryNotes, entryReport, leaveMachine, setUpEntries } from '../src/install/agent-entries.js';
 import type { EntryOutcome, SetupOptions } from '../src/install/agent-entries.js';
 import { install, uninstall } from '../src/install/install.js';
 import * as gitModule from '../src/git.js';
@@ -494,7 +494,7 @@ describe('a row', () => {
     rmSync(oldEntry);
     expect(setUp()['codex:mcp']).toBe('repaired');
     expect(fakes.calls().at(-1)?.variables).toEqual({ CODEX_HOME: elsewhere });
-    expect(rows()[0]?.text).toBe(mcpText('codex'));
+    expect(rows()[0]?.text).toBe(JSON.stringify({ ...mcpValue('codex'), env: { CODEX_HOME: elsewhere } }));
   });
 
   it('keeps a changed value also with a gone path', () => {
@@ -544,6 +544,119 @@ describe('a row', () => {
     expect(notes).toContain('The MCP entry of Kimi Code names a program that is gone. The next capture repairs it.');
     expect(notes).toContain('The start hook of Qwen Code names a program that is gone. The next capture repairs it.');
     expect(notes.join('\n').includes(project.root)).toBe(false);
+  });
+});
+
+describe('an entry that carries the home folder of its agent', () => {
+  let moved: string;
+  beforeEach(() => { moved = scratch('codex-home-'); });
+  const there = () => ({ vars: { CODEX_HOME: moved } });
+  const movedConfig = () => join(moved, 'config.toml');
+  const config = () => readFileSync(movedConfig(), 'utf8');
+  const envLine = (env: object) => `env = ${JSON.stringify(env)}\n`;
+  const carrying = (nodePath = node) => codexEntry(nodePath, envLine({ CODEX_HOME: moved }));
+  const carryingText = (nodePath = node) => JSON.stringify({ ...mcpValue('codex', nodePath), env: { CODEX_HOME: moved } });
+
+  it('is added with the variable of Codex, which does not give it to our server', () => {
+    expect(setUp(there())['codex:mcp']).toBe('added');
+    expect(fakes.calls()[1]?.argv).toEqual(
+      ['mcp', 'add', 'archive', '--env', `CODEX_HOME=${moved}`, '--', node, entry, 'mcp', '--agent', 'codex']);
+    expect(config()).toBe(carrying());
+    expect(rows()[0]).toMatchObject({ file: movedConfig(), text: carryingText() });
+  });
+
+  it('holds no variable of an agent that gives it to our server, and no variable of another agent', () => {
+    const named = (name: string) => scratch(`${name}-home-`);
+    const vars = {
+      CODEX_HOME: moved, QWEN_HOME: named('qwen'), KIMI_CODE_HOME: named('kimi'), PI_CODING_AGENT_DIR: named('pi'),
+      GEMINI_CLI_HOME: named('gemini'),
+    };
+    mkdirSync(join(vars.GEMINI_CLI_HOME, '.gemini'));
+    expect(Object.values(setUp({ vars })).every(state => state === 'added')).toBe(true);
+    expect(rows().map(row => [row.agent, row.kind, (JSON.parse(row.text) as { env?: object }).env])).toEqual([
+      ['codex', 'mcp', { CODEX_HOME: moved }], ['pi', 'mcp', undefined], ['kimi-code', 'mcp', undefined],
+      ['qwen-code', 'mcp', undefined], ['qwen-code', 'hook', undefined], ['gemini-cli', 'mcp', undefined],
+      ['gemini-cli', 'hook', undefined],
+    ]);
+  });
+
+  it.each<[string, () => string]>([
+    ['no variable', () => codexEntry()],
+    ['another value', () => codexEntry(node, envLine({ CODEX_HOME: home }))],
+    ['another variable', () => codexEntry(node, envLine({ OTHER_HOME: moved }))],
+    ['a second variable', () => codexEntry(node, envLine({ CODEX_HOME: moved, OTHER_HOME: moved }))],
+  ])('is not ours, with %s, where this environment gives one', (_name, content) => {
+    writeFileSync(movedConfig(), content());
+    expect(setUp(there())['codex:mcp']).toBe('not-ours');
+    expect([config(), rows()]).toEqual([content(), []]);
+  });
+
+  it('is not ours with a variable that this environment does not give', () => {
+    present('codex');
+    writeFileSync(fileOf('codex'), codexEntry(node, envLine({ CODEX_HOME: moved })));
+    expect(setUp()['codex:mcp']).toBe('not-ours');
+    expect(rows()).toEqual([]);
+  });
+
+  it('gets its row and no other write when it is what we would write', () => {
+    writeFileSync(movedConfig(), carrying());
+    expect(setUp(there())['codex:mcp']).toBe('adopted');
+    expect([config(), rows()[0]?.text]).toEqual([carrying(), carryingText()]);
+  });
+
+  it('is repaired after a gone path by a run with no variable, and keeps the variable', () => {
+    const old = file(join(scratch('old-'), 'node'));
+    expect(setUp({ ...there(), source: { node: old, entry } })['codex:mcp']).toBe('added');
+    rmSync(old);
+    expect(setUp()['codex:mcp']).toBe('repaired');
+    expect([config(), rows()[0]?.text]).toEqual([carrying(), carryingText()]);
+  });
+
+  it('gets the new text when a repair stopped after the file', () => {
+    const old = file(join(scratch('old-'), 'node'));
+    expect(setUp({ ...there(), source: { node: old, entry } })['codex:mcp']).toBe('added');
+    rmSync(old);
+    writeFileSync(movedConfig(), carrying());
+    expect(setUp()['codex:mcp']).toBe('repaired');
+    expect([config(), rows()[0]?.text]).toEqual([carrying(), carryingText()]);
+  });
+
+  it('is removed by a run with no variable', () => {
+    setUp(there());
+    expect(config()).toBe(carrying());
+    expect(unwrap(leaveMachine(project, options()))).toEqual([]);
+    expect([config().includes('mcp_servers'), rows()]).toEqual([false, []]);
+  });
+
+  it('stays at a removal and at a repair when its value was changed', () => {
+    const old = file(join(scratch('old-'), 'node'));
+    expect(setUp({ ...there(), source: { node: old, entry } })['codex:mcp']).toBe('added');
+    const changed = codexEntry(old, envLine({ CODEX_HOME: home }));
+    writeFileSync(movedConfig(), changed);
+    rmSync(old);
+    expect(setUp()['codex:mcp']).toBe('not-ours');
+    expect(unwrap(leaveMachine(project, options()))).toEqual(
+      [`The MCP entry of Codex in ${movedConfig()} was changed, so it stays.`]);
+    expect(config()).toBe(changed);
+  });
+
+  it('is put back at init with the variable', () => {
+    setUp(there());
+    writeFileSync(movedConfig(), 'a = 1\n');
+    expect(setUp({ ...there(), putBack: true, noWait: true })['codex:mcp']).toBe('added');
+    expect(config()).toBe(`a = 1\n${carrying()}`);
+  });
+
+  it('is known by doctor, which names the variable in the command to add it by hand', () => {
+    const report = () => entryReport(project, options(there()));
+    expect(entryNotes(project, options({ ...there(), path: empty }))).toEqual([
+      `Codex has no entry of this tool. To add it, run: codex mcp add archive --env CODEX_HOME='${moved}' -- ` +
+      `'${node}' '${entry}' mcp --agent codex`,
+    ]);
+    writeFileSync(movedConfig(), carrying());
+    expect(report().words['codex']).toEqual({ mcp: 'ours' });
+    setUp(there());
+    expect(report().words['codex']).toEqual({ mcp: 'ours' });
   });
 });
 
