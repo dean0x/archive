@@ -32,11 +32,13 @@ export function olderLines({ found, decision, waiting }: Joined): readonly strin
 }
 
 export function problemLines({ entries, failed }: Joined): readonly string[] {
+  // An entry that is held back brings its own line, so the general line does not count it.
+  const notes = entries.flatMap(entry => entry.note ?? []);
   const ask = entries.some(entry => NEEDS_PERSON.has(entry.state))
     ? [`Run ${CLI_COMMAND_NAME} doctor to see which agent has no entry yet.`] : [];
-  if (failed === undefined) return ask;
+  if (failed === undefined) return [...notes, ...ask];
   const notYet = 'The other agents are not set up yet:';
-  return [...ask, failed === 'taken'
+  return [...notes, ...ask, failed === 'taken'
     ? `${notYet} another project on the list of this machine has the same place.`
     : `${notYet} ${failed}. Run ${CLI_COMMAND_NAME} init again.`];
 }

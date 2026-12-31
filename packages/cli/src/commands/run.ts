@@ -19,11 +19,11 @@ export function isLifecycleCommand(value: string | undefined): value is Lifecycl
   return LIFECYCLE_COMMANDS.some(name => name === value);
 }
 
-const INIT_VALUE_FLAGS: ReadonlySet<string> = new Set(['--curator', '--curator-model']);
+const INIT_VALUE_FLAGS: ReadonlySet<string> = new Set(['--curator', '--curator-model', '--add-entry']);
 
 /**
- * The flags of `init`: `--stand-alone` alone, or `--curator` and `--curator-model`, each at most one time and in any
- * order. All else is `BAD_INPUT`.
+ * The flags of `init`: `--stand-alone` alone, or `--curator`, `--curator-model` and `--add-entry`, each at most one time
+ * and in any order. All else is `BAD_INPUT`.
  */
 function initArgs(args: readonly string[]): Result<InitArgs> {
   if (args.length === 1 && args[0] === '--stand-alone') return ok({ standAlone: true });
@@ -36,7 +36,8 @@ function initArgs(args: readonly string[]): Result<InitArgs> {
   }
   // `init` refuses a name that this version can not use, before its first write.
   const curator = values.get('--curator');
-  const named = curator === undefined ? {} : { curator };
+  const addEntry = values.get('--add-entry');
+  const named = { ...(curator === undefined ? {} : { curator }), ...(addEntry === undefined ? {} : { addEntry }) };
   const text = values.get('--curator-model');
   if (text === undefined) return ok(named);
   const model = parseCuratorModel(text);

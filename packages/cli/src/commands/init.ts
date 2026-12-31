@@ -29,6 +29,8 @@ export interface InitArgs {
   readonly curator?: string;
   readonly model?: CuratorModel;
   readonly standAlone?: boolean;
+  /** The agent that gets its entry also when its settings file is at risk. */
+  readonly addEntry?: string;
 }
 
 const refused = (line: string): CommandResult => ({ exitCode: 1, stdout: [], stderr: [line] });
@@ -61,7 +63,7 @@ function curatorRefusal(p: Parameters<typeof findCurator>[0], agent: string, man
  * `joinAgents`). No fault there fails `init`; a line names it.
  */
 export async function runInit(context: CommandContext, args: InitArgs = {}): Promise<CommandResult> {
-  const { curator, model, standAlone = false } = args;
+  const { curator, model, standAlone = false, addEntry } = args;
   const env = context.env ?? process.env;
   const managed = env[NAMES.consentFileEnv] !== undefined;
   const path = parseConsentPath(env[NAMES.consentFileEnv]);
@@ -83,6 +85,8 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
   const loaded = await loadLifecycle();
   if (!loaded.ok) return failure(loaded.error.code);
   const lifecycle = loaded.value;
+  const added = addEntry === undefined ? undefined : lifecycle.addableEntry(addEntry, env, context.agents);
+  if (addEntry !== undefined && (managed || added === undefined)) return failure('BAD_INPUT');
   const waitFailure = (code: Parameters<typeof failure>[0]): CommandResult => code === 'LOCK_BUSY'
     ? { exitCode: 1, stdout: [], stderr: ['LOCK_BUSY: The archive is busy. Run init again in a moment.'] }
     : failure(code);
@@ -169,6 +173,7 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     joined = lifecycle.joinAgents((switchedTo?.ok ? switchedTo.value : undefined) ?? project.value, {
       env, source: { node: context.node, entry: context.entry },
       ...(context.agents === undefined ? {} : { table: context.agents }),
+      ...(addEntry === undefined ? {} : { addEntry }),
     });
     // The line names the company that gets excerpts: once other agents add their sessions, and for a named curator.
     if (runnerNote === undefined && (joined !== undefined || curator !== undefined)) runnerNote = writerNote(project.value);
@@ -190,5 +195,6 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     ...(missingNote === undefined ? [] : [missingNote]),
     ...(joined === undefined ? [] : olderLines(joined)),
     ...(mcpNote === undefined ? [] : [mcpNote]),
+    ...(added?.here === false ? [`${added.product} is not on this machine, so it gets no entry.`] : []),
     ...(joined === undefined ? [] : problemLines(joined)));
 }

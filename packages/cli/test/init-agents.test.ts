@@ -23,6 +23,7 @@ import { sessionIdFor } from '../../archive/src/agents/identity.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { findHeader } from '../../archive/src/store/headers.js';
 import { runInit } from '../src/commands/init.js';
+import { runLifecycleCommand } from '../src/commands/run.js';
 import { registry } from '../src/registry.js';
 
 const bin = fileURLToPath(new URL('../dist/bin.js', import.meta.url));
@@ -251,6 +252,92 @@ describe('init that gives the other agents nothing', () => {
     expect(run).toMatchObject({ exitCode: 0, stderr: [] });
     expect(run.stdout).toContain('Agent found: Codex.');
     expect(listed()).toEqual([root]);
+  });
+});
+
+/** A table in which Goose is active. The release table has it inactive. */
+const GOOSE = fixedTable('goose');
+const gooseEntry = (): string => join(home, '.agents/plugins/archive/.mcp.json');
+const gooseSettings = (): string => join(home, '.config/goose/config.yaml');
+const gooseHere = (): void => {
+  present('.local/share/goose/sessions', '.config/goose');
+  writeFileSync(join(home, '.local/share/goose/sessions/sessions.db'), '');
+};
+const gooseInit = (root: string, args: readonly string[] = [], vars: NodeJS.ProcessEnv = {}) =>
+  runLifecycleCommand('init', args, { ...context(root), env: { ...env(), ...vars }, agents: GOOSE });
+const atRisk = (why: string): string => `Goose has no search entry: Goose would write its config.yaml new, ${why}. ` +
+  'To add the entry anyway, run: archive init --add-entry goose';
+
+describe('init with Goose, whose settings file is at risk', () => {
+  it('gives one line in each run, makes nothing and does not ask for doctor', async () => {
+    gooseHere();
+    writeFileSync(gooseSettings(), '# mine\n');
+    const root = project();
+    const line = atRisk('and the comments in it would be lost');
+
+    for (const first of ['initialized', 'already initialized']) {
+      const run = await gooseInit(root);
+      expect(run).toMatchObject({ exitCode: 0, stderr: [] });
+      expect([run.stdout[0], run.stdout.filter(one => one === line).length, run.stdout.includes(ASK_DOCTOR)])
+        .toEqual([first, 1, false]);
+    }
+    expect([existsSync(join(home, '.agents')), readFileSync(gooseSettings(), 'utf8')]).toEqual([false, '# mine\n']);
+  });
+
+  it.each([
+    ['# mine\n', 'and the comments in it would be lost'],
+    ['a: [x]\n', 'and this tool can not be sure that all settings stay'],
+  ])('adds the entry with --add-entry goose, also over %j', async (text, why) => {
+    gooseHere();
+    writeFileSync(gooseSettings(), text);
+    const root = project();
+
+    const run = await gooseInit(root, ['--add-entry', 'goose', '--curator', 'claude-code']);
+
+    expect(run).toMatchObject({ exitCode: 0, stderr: [] });
+    expect(run.stdout).not.toContain(atRisk(why));
+    expect([existsSync(gooseEntry()), readFileSync(gooseSettings(), 'utf8')]).toEqual([true, text]);
+  });
+
+  it('says in one line that Goose is not on this machine', async () => {
+    const root = project();
+
+    const run = await gooseInit(root, ['--add-entry', 'goose']);
+
+    expect(run).toMatchObject({ exitCode: 0, stderr: [] });
+    expect(run.stdout.filter(one => one.includes('Goose'))).toEqual(
+      ['Goose is not on this machine, so it gets no entry.']);
+    expect(existsSync(join(home, '.agents'))).toBe(false);
+  });
+
+  it.each<[string, readonly string[]]>([
+    ['another agent', ['--add-entry', 'codex']],
+    ['an unknown name', ['--add-entry', 'nothing']],
+    ['no name', ['--add-entry']],
+    ['the flag two times', ['--add-entry', 'goose', '--add-entry', 'goose']],
+    ['--stand-alone with it', ['--stand-alone', '--add-entry', 'goose']],
+    ['--stand-alone after it', ['--add-entry', 'goose', '--stand-alone']],
+  ])('refuses %s before the first write', async (_name, args) => {
+    gooseHere();
+    const root = project();
+    const before = [snapshot(home), snapshot(root)];
+
+    expect(await gooseInit(root, args)).toMatchObject({ exitCode: 1, stdout: [] });
+
+    expect([snapshot(home), snapshot(root)]).toEqual(before);
+  });
+
+  it('refuses --add-entry in a managed run, and with the release table', async () => {
+    gooseHere();
+    const root = project();
+    const before = [snapshot(home), snapshot(root)];
+    const managed = { [NAMES.consentFileEnv]: join(root, 'consent.json') };
+
+    expect(await gooseInit(root, ['--add-entry', 'goose'], managed)).toMatchObject({ exitCode: 1, stdout: [] });
+    const { agents: _, ...release } = context(root);
+    expect(await runLifecycleCommand('init', ['--add-entry', 'goose'], release)).toMatchObject({ exitCode: 1, stdout: [] });
+
+    expect([snapshot(home), snapshot(root)]).toEqual(before);
   });
 });
 
