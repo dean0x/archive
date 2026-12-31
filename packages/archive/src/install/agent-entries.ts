@@ -17,6 +17,7 @@ import {
   AGENT_HOOK_TIMEOUT_MS, agentHookCommand, hookParts, insideRoot, shellQuote, storedAgentHookParts,
 } from './hook-command.js';
 import type { HookCommandParts, HookCommandSource } from './hook-command.js';
+import { scriptAddsServer } from './crush-script.js';
 import { isInstalled } from './install.js';
 import {
   hasLivingProject, holdingMachineFile, isListed, readMachineFile, removeEntry, setEntry, unlistProject,
@@ -73,6 +74,15 @@ const OPENCODE: Form = {
   silent: { enabled: true },
 };
 
+/** The form of Crush, which takes no server with no `type`. */
+const CRUSH: Form = {
+  path: ['mcp'],
+  value: (node, args) => ({ type: 'stdio', command: node, args }),
+  parts: ({ type, command, args, env, ...rest }) =>
+    type === 'stdio' ? { node: command, args, env, rest } : undefined,
+  silent: { disabled: false },
+};
+
 interface Way {
   /** The variable that moves the folder of the settings. An empty value is a bad one. */
   readonly variable?: string;
@@ -108,6 +118,13 @@ interface Way {
     readonly file: string;
     readonly check: (env: NodeJS.ProcessEnv, home: string) => SettingsCheck;
   };
+  /**
+   * A script in the folder that the agent runs after `file`, and that can add a server too. It wins over `file`. We
+   * only read its bytes. `adds`: a line of it adds a server of this name.
+   */
+  readonly script?: { readonly file: string; readonly adds: (bytes: Buffer, name: string) => boolean };
+  /** The agent can write its file new with the names of each object in another order. */
+  readonly sortsNames?: true;
   /** The variables that the agent does not give to our server. Our entry carries each one that is set. */
   readonly carried?: readonly string[];
   /** The program of the agent, and the words that add our server. Only for a file that we do not write. */
@@ -162,6 +179,12 @@ export const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.free
   'gemini-cli': {
     moves: [{ variable: 'GEMINI_CLI_HOME', below: '.gemini' }], folder: '.gemini', file: 'settings.json',
     store: 'insert', form: MCP_SERVERS, startHook: true,
+  },
+  crush: {
+    moves: [{ variable: 'CRUSH_GLOBAL_CONFIG', below: '' }, { variable: 'XDG_CONFIG_HOME', below: 'crush' }],
+    folder: '.config/crush', file: 'crush.json', script: { file: 'crushrc', adds: scriptAddsServer },
+    // Crush reads `command` and `args` as a shell does.
+    store: 'insert', form: CRUSH, replaces: /[\\$`]/u, sortsNames: true,
   },
 });
 
@@ -391,6 +414,37 @@ function flatEntry(value: unknown): unknown {
   return { ...transport as Fields, ...Object.fromEntries(Object.entries(rest).filter(([, field]) => !isEmpty(field))) };
 }
 
+/** Why the script of a settings folder stands against our server. */
+interface Blocked {
+  readonly file: string;
+  readonly path: string;
+  /** It adds a server of our name. `false`: it is there and can not be read, so nothing is known. */
+  readonly named: boolean;
+}
+
+function scriptIn({ script }: Way, folder: string): Blocked | undefined {
+  if (script === undefined) return undefined;
+  const { file, adds } = script;
+  const path = join(folder, file);
+  const there = statPath(path);
+  if (there.ok && there.value === undefined) return undefined;
+  const read = readGuarded(path);
+  if (!read.ok || read.value.state !== 'read') return { file, path, named: false };
+  return adds(read.value.bytes, server) ? { file, path, named: true } : undefined;
+}
+
+/**
+ * The text that a change of our member names as the old value. For an agent that writes its file new in another order
+ * of names, it is the text of the value that is there, when that is the value of the row.
+ */
+function oldText(way: Way, bytes: Buffer, text: string): string {
+  if (way.sortsNames !== true) return text;
+  const present = presentIn(bytes, way, 'mcp', text);
+  const written = parseJson(text);
+  return present.state === 'entry' && written.ok && isDeepStrictEqual(present.value, written.value)
+    ? JSON.stringify(present.value) : text;
+}
+
 const follow = (path: string) => statPath(path, target => statSync(target, { bigint: true }));
 
 /** Only a path that is surely not there is gone. */
@@ -590,7 +644,7 @@ const fileChange = (run: Run, agent: string): FileChangeOptions => ({
 function repairInFile(run: Run, { agent, way, kind }: Slot, row: MachineEntry, ours: Ours): Step {
   const text = ourText(way, kind, ours, agent);
   const replaced = replaceInFile(row.file, bytes => kind === 'mcp'
-    ? replaceMember(bytes, way.form.path, server, row.text, text, way.syntax)
+    ? replaceMember(bytes, way.form.path, server, oldText(way, bytes, row.text), text, way.syntax)
     : replaceElement(bytes, HOOK_PATH, row.text, text, way.syntax),
   fileChange(run, agent));
   if (!replaced.ok) return failed(replaced.error.code);
@@ -656,6 +710,8 @@ function repair(run: Run, slot: Slot, row: MachineEntry): Step {
   const old = partsOf(slot.way, row);
   if (old === undefined || !isGone(old)) return state('kept');
   if (!run.quiet(row.file)) return state('recent');
+  const script = scriptIn(slot.way, dirname(row.file));
+  if (script !== undefined) return state(script.named ? 'not-ours' : 'no-way');
   // The variables stay: a run that repairs, such as a worker of our server, need not have them.
   const ours = { ...run.parts, env: old.env };
   return noPaths(run, slot.way) ??
@@ -699,11 +755,13 @@ function makeInFile(
   const addition = additionOf(way, kind, value);
   const now = run.options.now === undefined ? {} : { now: run.options.now };
   const seen = lookAcross(way, kind, folder, value);
+  const script = scriptIn(way, folder);
   const isOurs = (present: unknown): boolean => countsAsOurs(way, present, ours, agent);
-  if (kind === 'mcp' && !(seen.elsewhere.every(isOurs) && seen.entries.every(one => isOurs(one.value)))) {
+  if (script?.named === true ||
+      (kind === 'mcp' && !(seen.elsewhere.every(isOurs) && seen.entries.every(one => isOurs(one.value))))) {
     return state('not-ours');
   }
-  if (seen.unreadable.length > 0) return state('no-way');
+  if (script !== undefined || seen.unreadable.length > 0) return state('no-way');
   const held = seen.entries.find(one => one.name === name) ?? seen.entries[0];
   // The person moved our entry to another file that the agent merges. A second one is not made.
   if (held !== undefined && old !== undefined && held.name !== name) return state('kept');
@@ -954,7 +1012,7 @@ function removeRow(call: Call, row: MachineEntry): Result<Removed> {
     }
   }
   const done = removeFromFile(row.file, bytes => row.kind === 'mcp'
-    ? removeMember(bytes, way.form.path, server, row.text, way.syntax)
+    ? removeMember(bytes, way.form.path, server, oldText(way, bytes, row.text), way.syntax)
     : removeElement(bytes, HOOK_PATH, row.text, way.syntax));
   // `INTERNAL`: the edit failed its own check, so nothing was written.
   if (!done.ok) return done.error.code === 'BAD_INPUT' || done.error.code === 'INTERNAL' ? ok('stays') : done;
@@ -1083,6 +1141,29 @@ interface OwnParts {
   readonly named: (way: Way) => HookCommandParts | undefined;
 }
 
+const unreadLine = (script: string): string =>
+  `This tool can not read ${script}, so it can not tell if that file adds a server named ${server}.`;
+
+/**
+ * A row whose entry is in place, while the script of its folder names our server too or can not be read. Then nothing
+ * is added or repaired.
+ */
+function scriptedRow(
+  way: Way, row: MachineEntry, product: string, script: Blocked, inPlace: boolean, parts: OwnParts,
+): Finding {
+  if (script.named) {
+    return found('not-ours', inPlace ? `${product} has two places that name an MCP server ${server}: ${row.file} and ` +
+      `${script.path}. The one in ${script.file} wins.` : notOursLine(product));
+  }
+  const old = partsOf(way, row);
+  if (old === undefined || !isGone(old)) return found('unknown', unreadLine(script.path));
+  const named = parts.named(way);
+  const line = named === undefined ? ''
+    : ` If it adds none, ${addLines(way, row.kind, { ...named, env: old.env }, row.agent, row.file)}`;
+  return found('program-gone', `The ${NAMED[row.kind]} of ${product} names a program that is gone, and it is not ` +
+    `repaired. ${unreadLine(script.path)}${line}`);
+}
+
 function rowFinding(call: Call, way: Way, row: MachineEntry, product: string, parts: OwnParts): Finding {
   const look = lookAtRow(call, way, row);
   if (look === 'changed') {
@@ -1091,13 +1172,15 @@ function rowFinding(call: Call, way: Way, row: MachineEntry, product: string, pa
   }
   if (look === 'out') {
     // The person can have gone over to another place that the agent has for its servers.
-    const moved = way.alsoAt === undefined ? undefined
+    const moved = way.alsoAt === undefined && way.script === undefined ? undefined
       : freeFinding(call, { agent: row.agent as AgentRow['key'], way, kind: row.kind }, dirname(row.file), parts, product);
     if (moved?.word === 'ours') return moved;
     // Where `init` would not make it again, the line says why.
     const again = `The ${NAMED[row.kind]} of ${product} was taken out. To add it again, run: archive init`;
     return found('taken-out', ...(moved?.notes.length ? moved.notes : [atRisk(call, row.agent, way)?.note ?? again]));
   }
+  const script = scriptIn(way, dirname(row.file));
+  if (script !== undefined) return scriptedRow(way, row, product, script, look === 'same', parts);
   const old = partsOf(way, row);
   if (old === undefined || !isGone(old)) return found(look === 'same' ? 'ours' : 'unknown');
   const gone = `The ${NAMED[row.kind]} of ${product} names a program that is gone`;
@@ -1145,10 +1228,20 @@ function freeFinding(call: Call, slot: Slot, folder: string, parts: OwnParts, pr
     return found(known === undefined ? 'unknown' : 'ours');
   }
   const seen = lookAcross(way, kind, folder, value);
-  if (kind === 'mcp' && !(seen.elsewhere.every(isOurs) && seen.entries.every(one => isOurs(one.value)))) {
+  const script = scriptIn(way, folder);
+  if (script?.named === true ||
+      (kind === 'mcp' && !(seen.elsewhere.every(isOurs) && seen.entries.every(one => isOurs(one.value))))) {
     return found('not-ours', notOursLine(product));
   }
-  if (seen.entries.length + seen.elsewhere.length > 0) return found(known === undefined ? 'unknown' : 'ours');
+  const there = seen.entries.length + seen.elsewhere.length > 0;
+  if (script !== undefined) {
+    // The person is told to add an entry only where the file of the settings holds none.
+    const named = there ? undefined : parts.named(way);
+    const line = named === undefined ? ''
+      : ` If it adds none, ${addLines(way, kind, { ...named, env }, agent, join(folder, way.file))}`;
+    return found('unknown', `${unreadLine(script.path)}${line}`);
+  }
+  if (there) return found(known === undefined ? 'unknown' : 'ours');
   if (seen.other !== undefined) {
     const named = parts.named(way);
     if (named === undefined) return found('unknown');

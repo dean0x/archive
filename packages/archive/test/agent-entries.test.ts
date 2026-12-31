@@ -1506,6 +1506,16 @@ const turnedOff = (...off: string[]): void => {
 };
 
 describe('the entry of Goose, a file of our own', () => {
+  it('never holds a `plugin.json` or an `mcp.json`, with which Cline would start our server in a wrong folder', () => {
+    gooseHere();
+    const old = goneNode();
+    expect(gooseRun({ source: { node: old, entry } })).toEqual({ 'goose:mcp': 'added' });
+    expect(readdirSync(gooseDir())).toEqual(['.mcp.json']);
+    rmSync(old);
+    expect(gooseRun({ putBack: false })).toEqual({ 'goose:mcp': 'repaired' });
+    expect(readdirSync(gooseDir())).toEqual(['.mcp.json']);
+  });
+
   it('is not made when Goose is not on the machine, also with a folder `.agents`', () => {
     mkdirSync(join(home, '.agents/plugins'), { recursive: true });
     const before = snapshot();
@@ -1939,14 +1949,35 @@ describe('the settings file that Goose writes new when it finds our folder', () 
   });
 });
 
-/** What the two agents need on the machine, and the file that gets our entry. */
-const TWO = {
-  opencode: { table: OPENCODE_ONLY, there: () => { mkdirSync(ocDir(), { recursive: true }); }, at: () => ocFile() },
-  goose: { table: GOOSE_ONLY, there: () => { gooseHere(); }, at: () => gooseFile() },
+const CRUSH_ONLY = fixedTable('crush');
+const crDir = (): string => join(home, '.config/crush');
+const crFile = (name = 'crush.json'): string => join(crDir(), name);
+const crValue = (nodePath = node) => ({ type: 'stdio', command: nodePath, args: [entry, 'mcp', '--agent', 'crush'] });
+const crText = (nodePath = node): string => JSON.stringify(crValue(nodePath));
+const crLine = (file: string): string => `add this to ${file}: {"mcp":{"archive":${crText()}}}`;
+const crRun = (over: Parameters<typeof options>[0] = {}) => setUp({ table: CRUSH_ONLY, ...over });
+const crReport = (over: Parameters<typeof options>[0] = {}) =>
+  entryReport(project, options({ table: CRUSH_ONLY, ...over }));
+const crWrite = (text: string, name = 'crush.json'): void => {
+  mkdirSync(crDir(), { recursive: true, mode: 0o755 });
+  writeFileSync(crFile(name), text);
+};
+const crRead = (name = 'crush.json'): string => readFileSync(crFile(name), 'utf8');
+
+/** What each agent needs on the machine, and the file that gets our entry. */
+const CASES = {
+  opencode: {
+    product: 'OpenCode', table: OPENCODE_ONLY, there: () => { mkdirSync(ocDir(), { recursive: true }); },
+    at: () => ocFile(),
+  },
+  goose: { product: 'Goose', table: GOOSE_ONLY, there: () => { gooseHere(); }, at: () => gooseFile() },
+  crush: {
+    product: 'Crush', table: CRUSH_ONLY, there: () => { mkdirSync(crDir(), { recursive: true }); }, at: () => crFile(),
+  },
 } as const;
 
-describe.each(['opencode', 'goose'] as const)('the conditions of a set up, for %s', key => {
-  const { table, there, at } = TWO[key];
+describe.each(['opencode', 'goose', 'crush'] as const)('the conditions of a set up, for %s', key => {
+  const { table, there, at } = CASES[key];
   const go = (over: Parameters<typeof options>[0] = {}, p = project) => setUp({ table, putBack: true, ...over }, p);
   const here = (state: string) => ({ [`${key}:mcp`]: state });
   const written = (): readonly unknown[] => [existsSync(at()), rows()];
@@ -2019,16 +2050,16 @@ describe.each(['opencode', 'goose'] as const)('the conditions of a set up, for %
 const staysLine = (product: string, path: string): string =>
   `The MCP entry of ${product} in ${path} can not be removed now, so it stays.`;
 
-describe.each(['opencode', 'goose'] as const)('a removal of the %s entry that can not be done', key => {
-  const { table, there, at } = TWO[key];
+describe.each(['opencode', 'goose', 'crush'] as const)('a removal of the %s entry that can not be done', key => {
+  const { product, table, there, at } = CASES[key];
   const added = (): void => {
     there();
     // The settings file of the person, which gets a backup.
-    if (key === 'opencode') writeFileSync(at(), '{}\n');
+    if (key !== 'goose') writeFileSync(at(), '{}\n');
     expect(setUp({ table, putBack: true })).toEqual({ [`${key}:mcp`]: 'added' });
   };
-  const lines = (): readonly string[] => key === 'goose' ? [staysLine('Goose', at())]
-    : [staysLine('OpenCode', at()), `A backup stays: ${at()}.archive-backup`];
+  const lines = (): readonly string[] => key === 'goose' ? [staysLine(product, at())]
+    : [staysLine(product, at()), `A backup stays: ${at()}.archive-backup`];
   const hasOurs = (): boolean => existsSync(at()) && readFileSync(at(), 'utf8').includes('"archive"');
   afterEach(() => { vi.restoreAllMocks(); });
 
@@ -2081,21 +2112,322 @@ describe('a removal with one file that can not be opened', () => {
   });
 });
 
+const CR_NOT_OURS = 'Crush has an MCP entry named archive that is not ours. It stays as it is.';
+const unreadScript = (): string =>
+  `This tool can not read ${crFile('crushrc')}, so it can not tell if that file adds a server named archive.`;
+const twoPlaces = (): string => `Crush has two places that name an MCP server archive: ${crFile()} and ` +
+  `${crFile('crushrc')}. The one in crushrc wins.`;
+
+describe('the entry of Crush', () => {
+  it('is inserted in a new private crush.json, with its type and no other member', () => {
+    mkdirSync(crDir(), { recursive: true });
+    expect(crRun()).toEqual({ 'crush:mcp': 'added' });
+    expect(JSON.parse(crRead())).toEqual({ mcp: { archive: crValue() } });
+    expect([statSync(crFile()).mode & 0o777, readdirSync(crDir())]).toEqual([0o600, ['crush.json']]);
+    expect(rows()).toEqual([
+      { agent: 'crush', kind: 'mcp', way: 'insert', file: crFile(), text: crText(), backup: null },
+    ]);
+    expect(crReport()).toEqual({ words: { crush: { mcp: 'ours' } }, notes: [] });
+    expect(fakes.calls()).toEqual([]);
+  });
+
+  it.each<[string, () => NodeJS.ProcessEnv, () => string]>([
+    ['CRUSH_GLOBAL_CONFIG', () => ({ CRUSH_GLOBAL_CONFIG: join(home, 'own'), XDG_CONFIG_HOME: join(home, 'xdg') }),
+      () => join(home, 'own')],
+    ['XDG_CONFIG_HOME', () => ({ CRUSH_GLOBAL_CONFIG: '', XDG_CONFIG_HOME: join(home, 'xdg') }),
+      () => join(home, 'xdg/crush')],
+    ['neither, when both are empty', () => ({ CRUSH_GLOBAL_CONFIG: '', XDG_CONFIG_HOME: '' }), crDir],
+  ])('goes into the folder that %s names', (_name, vars, folder) => {
+    mkdirSync(folder(), { recursive: true });
+    expect(crRun({ vars: vars() })).toEqual({ 'crush:mcp': 'added' });
+    expect(rows()[0]?.file).toBe(join(folder(), 'crush.json'));
+  });
+
+  it.each(['CRUSH_GLOBAL_CONFIG', 'XDG_CONFIG_HOME'])('has no place with a bad value of %s', name => {
+    mkdirSync(crDir(), { recursive: true });
+    expect(crRun({ vars: { [name]: 'not/absolute' } })).toEqual({ 'crush:mcp': 'no-place' });
+    expect([readdirSync(crDir()), rows()]).toEqual([[], []]);
+    expect(crReport({ vars: { [name]: 'not/absolute' } }).notes).toEqual([
+      `Crush has no known settings place, so it gets no entry. To add it, ${crLine('its crush.json')}`,
+    ]);
+  });
+
+  /** A file of a person with members that only the person writes. */
+  const SETTINGS = '{\n  "permissions": { "allowed_tools": ["view"] },\n  "mcp": {\n' +
+    '    "other": { "type": "stdio", "command": "x" }\n  },\n  "options": { "debug": true }\n}\n';
+
+  it('changes no other byte, no permission and no option, and the removal gives each byte back', () => {
+    crWrite(SETTINGS);
+    expect(crRun()).toEqual({ 'crush:mcp': 'added' });
+    expect(crRead()).toBe(SETTINGS.replace('"x" }\n', `"x" },\n    "archive": ${crText()}\n`));
+    expect(leaveAll({ table: CRUSH_ONLY })).toEqual([]);
+    expect([crRead(), readdirSync(crDir()), rows()]).toEqual([SETTINGS, ['crush.json'], []]);
+  });
+
+  it('reads and changes no file of the data folder, also one that names a server archive', () => {
+    const data = join(home, '.local/share/crush');
+    mkdirSync(data, { recursive: true });
+    mkdirSync(crDir(), { recursive: true });
+    writeFileSync(join(data, 'crush.json'), '{"mcp":{"archive":{"type":"stdio","command":"mine"}}}');
+    writeFileSync(join(data, 'projects.json'), '{"projects":[]}');
+    const others = () => Object.entries(snapshot()).filter(([path]) => path.startsWith('/.local/share/crush/'));
+    const before = others();
+    expect(before).toHaveLength(2);
+    const old = goneNode();
+    expect(crRun({ source: { node: old, entry } })).toEqual({ 'crush:mcp': 'added' });
+    rmSync(old);
+    expect(crRun()).toEqual({ 'crush:mcp': 'repaired' });
+    expect(leaveAll({ table: CRUSH_ONLY })).toEqual([]);
+    expect(others()).toEqual(before);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['disabled true', { disabled: true }],
+    ['a timeout', { timeout: 30 }],
+    ['a cwd', { cwd: '/x' }],
+    ['a variable', { env: { A: 'b' } }],
+    ['no type', { type: undefined }],
+    ['another type', { type: 'http' }],
+  ])('does not count an entry with %s as ours', (_name, over) => {
+    crWrite(JSON.stringify({ mcp: { archive: { ...crValue(), ...over } } }));
+    const before = crRead();
+    expect(crRun({ putBack: true })).toEqual({ 'crush:mcp': 'not-ours' });
+    expect([crRead(), rows()]).toEqual([before, []]);
+    expect(crReport()).toEqual({ words: { crush: { mcp: 'not-ours' } }, notes: [CR_NOT_OURS] });
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['an empty env', { env: {} }],
+    ['disabled false', { disabled: false }],
+  ])('counts an entry with %s as ours', (_name, over) => {
+    crWrite(JSON.stringify({ mcp: { archive: { ...crValue(), ...over } } }));
+    const before = crRead();
+    expect(crRun()).toEqual({ 'crush:mcp': 'adopted' });
+    expect(crRead()).toBe(before);
+  });
+
+  it.each(['a$b', 'a`b', 'a\\b'])('is not made for a path with %s, which Crush would read as a shell does', name => {
+    mkdirSync(crDir(), { recursive: true });
+    const folder = join(scratch('tool-'), name);
+    mkdirSync(folder);
+    const source = { node: file(join(folder, 'node')), entry };
+    expect(crRun({ source })).toEqual({ 'crush:mcp': 'no-way' });
+    expect([readdirSync(crDir()), rows()]).toEqual([[], []]);
+    expect(crReport({ source })).toEqual({ words: { crush: { mcp: 'none' } }, notes: [] });
+  });
+
+  it.each([
+    ['a comment', '{\n  // mine\n  "options": {}\n}\n'],
+    ['a comma after the last item', '{ "options": {}, }\n'],
+  ])('is not made in a file with %s, which stays, and doctor gives the file and the JSON', (_name, content) => {
+    crWrite(content);
+    const before = snapshot();
+    expect(crRun({ putBack: true })).toEqual({ 'crush:mcp': 'no-way' });
+    expect([snapshot(), rows()]).toEqual([before, []]);
+    expect(crReport()).toEqual({ words: { crush: { mcp: 'unknown' } }, notes: [
+      `Crush has no entry of this tool. To add it, ${crLine(crFile())}`,
+    ] });
+  });
+
+  /** As Crush writes a file new: one line, with the names of each object sorted. */
+  const sorted = (nodePath: string): string => `{"mcp":{"archive":{"args":${JSON.stringify(crValue().args)},` +
+    `"command":${JSON.stringify(nodePath)},"type":"stdio"},"other":{"command":"x","extra":1,"type":"stdio"}},` +
+    '"options":{"debug":true},"unknown":[1]}';
+  const KEPT = { mcp: { other: { command: 'x', extra: 1, type: 'stdio' } }, options: { debug: true }, unknown: [1] };
+
+  it('stays ours after Crush writes the file new with sorted names, and is repaired and removed there', () => {
+    mkdirSync(crDir(), { recursive: true });
+    const old = goneNode();
+    crRun({ source: { node: old, entry } });
+    crWrite(sorted(old));
+    expect(crReport()).toEqual({ words: { crush: { mcp: 'ours' } }, notes: [] });
+    expect(crRun({ source: { node: old, entry }, putBack: true })).toEqual({ 'crush:mcp': 'kept' });
+
+    rmSync(old);
+    expect(crReport().words).toEqual({ crush: { mcp: 'program-gone' } });
+    expect(crRun()).toEqual({ 'crush:mcp': 'repaired' });
+    expect(JSON.parse(crRead())).toEqual({ ...KEPT, mcp: { ...KEPT.mcp, archive: crValue() } });
+
+    crWrite(sorted(node));
+    expect(leaveAll({ table: CRUSH_ONLY })).toEqual([]);
+    expect([JSON.parse(crRead()), rows()]).toEqual([KEPT, []]);
+  });
+
+  it('stays when its value was changed, also with the names sorted, and the removal says so', () => {
+    mkdirSync(crDir(), { recursive: true });
+    crRun();
+    const changed = sorted(join(home, 'mine'));
+    crWrite(changed);
+    expect(leaveAll({ table: CRUSH_ONLY })).toEqual([`The MCP entry of Crush in ${crFile()} was changed, so it stays.`]);
+    expect(crRead()).toBe(changed);
+  });
+
+  it('is not put back by a worker after the person took it out, and init puts it back', () => {
+    mkdirSync(crDir(), { recursive: true });
+    crRun();
+    writeFileSync(crFile(), '{}\n');
+    expect(crRun()).toEqual({ 'crush:mcp': 'kept' });
+    expect(crReport()).toEqual({ words: { crush: { mcp: 'taken-out' } },
+      notes: ['The MCP entry of Crush was taken out. To add it again, run: archive init'] });
+    expect(crRun({ putBack: true })).toEqual({ 'crush:mcp': 'added' });
+    expect(JSON.parse(crRead())).toEqual({ mcp: { archive: crValue() } });
+  });
+
+  it('puts no text of the settings or of crushrc into a result or a note', () => {
+    const PRIVATE = 'invented-private-words';
+    crWrite(`{"note":"${PRIVATE}"}`);
+    crWrite(`export KEY=${PRIVATE}\nmcp add archive --command ${PRIVATE}\n`, 'crushrc');
+    const seen: unknown[] = [crRun({ putBack: true }), crReport()];
+    crWrite(`# ${PRIVATE}\n`, 'crushrc');
+    seen.push(crRun(), crReport());
+    crWrite(`mcp add archive --command ${PRIVATE}\n`, 'crushrc');
+    seen.push(crRun({ putBack: true }), crReport(), leaveAll({ table: CRUSH_ONLY }));
+    crWrite(`{"mcp":{"archive":{"command":"${PRIVATE}"}}} // ${PRIVATE}`);
+    seen.push(crRun({ putBack: true }), crReport());
+    expect(JSON.stringify(seen).includes(PRIVATE)).toBe(false);
+  });
+});
+
+describe('crushrc, the script that Crush runs and that wins over crush.json', () => {
+  it.each([
+    'mcp add archive --command /x --args mcp\n',
+    'mcp add "archive" --command /x\n',
+    "mcp add 'archive'\n",
+    '  mcp  add\tarchive\n',
+    'mcp add --type stdio archive --command /x\n',
+    'mcp add --command /x archive\n',
+    'mcp add --header "A: b c" archive\n',
+    'mcp add --env=A=b -- archive\n',
+    'mcp add \\\n  archive --command /x\n',
+    'mcp add archive\r\n',
+    'true && mcp add archive; echo\n',
+    'if true; then mcp add archive; fi\n',
+    "echo it's\nmcp add archive\n",
+  ])('gets no entry next to it when a line adds a server archive: %j', script => {
+    crWrite(script, 'crushrc');
+    const before = snapshot();
+    expect(crRun({ putBack: true })).toEqual({ 'crush:mcp': 'not-ours' });
+    expect([snapshot(), rows()]).toEqual([before, []]);
+    expect(crReport()).toEqual({ words: { crush: { mcp: 'not-ours' } }, notes: [CR_NOT_OURS] });
+  });
+
+  it('gives no row to our entry in crush.json while a line of it adds a server archive', () => {
+    crWrite(`{"mcp":{"archive":${crText()}}}`);
+    crWrite('mcp add archive --command /x\n', 'crushrc');
+    const before = snapshot();
+    expect(crRun()).toEqual({ 'crush:mcp': 'not-ours' });
+    expect([snapshot(), rows()]).toEqual([before, []]);
+  });
+
+  it.each([
+    '',
+    '# mcp add archive\n',
+    '  # mcp add archive \\\n',
+    'mcp add other # mcp add archive\n',
+    'mcp add other --args archive\n',
+    'mcp add --type stdio other --args archive\n',
+    'mcp add archives --command /x\n',
+    'mcp add other; echo archive\n',
+    'mcp rm archive\n',
+    'lsp add archive\n',
+  ])('gets the entry next to it when no line adds a server archive, and stays as it is: %j', script => {
+    crWrite(script, 'crushrc');
+    expect(crRun()).toEqual({ 'crush:mcp': 'added' });
+    expect(crRead('crushrc')).toBe(script);
+  });
+
+  const UNREAD: readonly (readonly [string, () => void])[] = [
+    ['can not be opened', () => { crWrite('', 'crushrc'); chmodSync(crFile('crushrc'), 0o000); }],
+    ['is too large', () => { crWrite('#\n'.repeat(512 * 1024 + 1), 'crushrc'); }],
+    ['is a link that leads nowhere', () => { symlinkSync(join(home, 'nothing'), crFile('crushrc')); }],
+    ['is a link to a file', () => { symlinkSync(file(join(scratch('dotfiles-'), 'crushrc')), crFile('crushrc')); }],
+    ['is a folder', () => { mkdirSync(crFile('crushrc')); }],
+  ];
+
+  it.each(UNREAD)('gives no entry when it %s, and doctor gives the file and the JSON', (_name, spoil) => {
+    mkdirSync(crDir(), { recursive: true });
+    spoil();
+    expect(crRun({ putBack: true })).toEqual({ 'crush:mcp': 'no-way' });
+    expect([existsSync(crFile()), rows()]).toEqual([false, []]);
+    expect(crReport()).toEqual({ words: { crush: { mcp: 'unknown' } },
+      notes: [`${unreadScript()} If it adds none, ${crLine(crFile())}`] });
+  });
+
+  it('that can not be read gives no row to our entry in crush.json, and doctor gives no JSON to add', () => {
+    crWrite(`{"mcp":{"archive":${crText()}}}`);
+    symlinkSync(join(home, 'nothing'), crFile('crushrc'));
+    expect(crRun()).toEqual({ 'crush:mcp': 'no-way' });
+    expect(rows()).toEqual([]);
+    expect(crReport()).toEqual({ words: { crush: { mcp: 'unknown' } }, notes: [unreadScript()] });
+  });
+
+  it('that comes to name the server later changes nothing of our entry, and uninstall takes out only ours', () => {
+    crWrite('{}\n');
+    const old = goneNode();
+    crRun({ source: { node: old, entry } });
+    crWrite('mcp add archive --command /x\n', 'crushrc');
+    expect(crReport({ source: { node: old, entry } }))
+      .toEqual({ words: { crush: { mcp: 'not-ours' } }, notes: [twoPlaces()] });
+
+    rmSync(old);
+    const before = snapshot();
+    expect(crReport()).toEqual({ words: { crush: { mcp: 'not-ours' } }, notes: [twoPlaces()] });
+    expect([crRun(), crRun({ putBack: true })]).toEqual([{ 'crush:mcp': 'not-ours' }, { 'crush:mcp': 'not-ours' }]);
+    expect(snapshot()).toEqual(before);
+
+    expect(leaveAll({ table: CRUSH_ONLY })).toEqual([]);
+    // A removal leaves the object that held our member.
+    expect([crRead(), crRead('crushrc'), rows()]).toEqual(['{"mcp":{}}\n', 'mcp add archive --command /x\n', []]);
+  });
+
+  it('that can not be read later stops a repair, and doctor says why with the JSON', () => {
+    mkdirSync(crDir(), { recursive: true });
+    const old = goneNode();
+    crRun({ source: { node: old, entry } });
+    symlinkSync(join(home, 'nothing'), crFile('crushrc'));
+    expect(crReport({ source: { node: old, entry } }))
+      .toEqual({ words: { crush: { mcp: 'unknown' } }, notes: [unreadScript()] });
+
+    rmSync(old);
+    const before = crRead();
+    expect(crRun()).toEqual({ 'crush:mcp': 'no-way' });
+    expect(crRead()).toBe(before);
+    expect(crReport()).toEqual({ words: { crush: { mcp: 'program-gone' } }, notes: [
+      'The MCP entry of Crush names a program that is gone, and it is not repaired. ' +
+        `${unreadScript()} If it adds none, ${crLine(crFile())}`,
+    ] });
+  });
+
+  it('that names the server after our entry was taken out keeps init from putting it back', () => {
+    mkdirSync(crDir(), { recursive: true });
+    crRun();
+    writeFileSync(crFile(), '{}\n');
+    crWrite('mcp add archive --command /x\n', 'crushrc');
+    expect(crRun({ putBack: true })).toEqual({ 'crush:mcp': 'not-ours' });
+    expect(crRead()).toBe('{}\n');
+    expect(crReport()).toEqual({ words: { crush: { mcp: 'taken-out' } }, notes: [CR_NOT_OURS] });
+  });
+});
+
 describe('the release table', () => {
-  it('starts, writes and says nothing for OpenCode and Goose, which are on the machine', () => {
+  it('starts, writes and says nothing for OpenCode, Goose and Crush, which are on the machine', () => {
     mkdirSync(ocDir(), { recursive: true });
     mkdirSync(join(home, '.local/share/opencode'), { recursive: true });
     writeFileSync(join(home, '.local/share/opencode/opencode.db'), '');
     gooseHere();
+    mkdirSync(join(home, '.local/share/crush'), { recursive: true });
+    writeFileSync(join(home, '.local/share/crush/projects.json'), '{"projects":[]}');
+    crWrite('mcp add other --command x\n', 'crushrc');
     const before = snapshot();
 
     const joined = joinAgents(project, { env: options().env, source: { node, entry }, table: AGENT_TABLE });
     const outcomes = setUp({ table: AGENT_TABLE });
     const report = entryReport(project, options({ table: AGENT_TABLE }));
 
-    expect(Object.keys(outcomes).filter(name => /^(?:opencode|goose):/u.test(name))).toEqual([]);
-    expect(JSON.stringify([joined ?? null, report])).not.toMatch(/opencode|goose/iu);
-    expect([existsSync(join(home, '.agents')), readdirSync(ocDir()), rows()]).toEqual([false, [], []]);
+    expect(Object.keys(outcomes).filter(name => /^(?:opencode|goose|crush):/u.test(name))).toEqual([]);
+    expect(JSON.stringify([joined ?? null, report])).not.toMatch(/opencode|goose|crush/iu);
+    expect([existsSync(join(home, '.agents')), readdirSync(ocDir()), readdirSync(crDir()), rows()])
+      .toEqual([false, [], ['crushrc'], []]);
     expect(snapshot()).toMatchObject(before);
     expect(fakes.calls()).toEqual([]);
   });
