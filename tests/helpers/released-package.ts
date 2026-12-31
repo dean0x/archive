@@ -11,13 +11,18 @@ export const OLD_ARCHIVES = ['0.2.3', '0.2.5'] as const;
 export type OldArchive = (typeof OLD_ARCHIVES)[number];
 export const OLD_CURATION = '0.2.0';
 
-// The old curation package is a library with no program. This one calls it: `<library> worker` runs the note worker,
-// and `<library> <sub>` runs `curation <sub>` in the folder of the process.
+// A curation package is a library with no program. This one calls it: `<library> worker` runs the note worker,
+// `<library> notes` searches the notes for the word of the lesson of the tests, and `<library> <sub>` runs
+// `curation <sub>` in the folder of the process.
 const CURATION_PROGRAM = `import { pathToFileURL } from 'node:url';
 const [library, verb] = process.argv.slice(2);
 const curation = await import(pathToFileURL(library).href);
 if (verb === 'worker') {
   await curation.runCurationWorker();
+} else if (verb === 'notes') {
+  const found = await curation.runNotesCommand(['lantern'], { cwd: process.cwd(), env: process.env });
+  process.stdout.write((found.ok ? found.value : found.error) + '\\n');
+  process.exitCode = found.ok ? 0 : 1;
 } else {
   const result = await curation.runCurationCommand([verb], { cwd: process.cwd() });
   for (const line of result.stdout) process.stdout.write(line + '\\n');

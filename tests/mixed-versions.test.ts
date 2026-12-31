@@ -31,6 +31,7 @@ const ROUNDS = 5;
 const LONG_TURNS = 200;
 const AT = '2026-12-29T09:00:00.000Z';
 const FAKE_MODEL = fileURLToPath(new URL('../packages/curation/test/fixtures/fake-claude.mjs', import.meta.url));
+const THIS_CURATION = fileURLToPath(new URL('../packages/curation/dist/index.js', import.meta.url));
 
 /** The folder of the sessions of each agent in a home. */
 const AGENT_FOLDERS: Readonly<Partial<Record<AgentRow['key'], string>>> = {
@@ -466,6 +467,30 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     expect(await w.ok(install.bin, 'notes', 'lantern')).toContain(LESSON.title);
     expect(await w.ok(install.bin, 'curation', 'status')).toContain('items: 1');
     expect(storedEvents(w)).toEqual(before);
+    expect(damage(w)).toEqual([]);
+  }, 120_000);
+
+  it.each(OLD_ARCHIVES)('runs status, the note worker and notes of the curation of this build on a store of %s', async version => {
+    const w = createWorld();
+    const install = makeInstall(released);
+    install.old(version);
+    w.write(1, ...PROMPTS.first);
+    w.write(3, ...PROMPTS.third);
+    await w.ok(install.bin, 'init');
+    await w.capture(install.bin, 1, 3);
+    // The same program as for the old library, with the library of this build.
+    const curation = [released.curation[0]!, THIS_CURATION];
+    const status = () => w.start([...curation, 'status']).done;
+    const first = await status();
+
+    await noteWorker(w, [...curation, 'worker']);
+
+    const after = await status();
+    const notes = await w.start([...curation, 'notes']).done;
+    expect([first.status, first.stderr, after.status, after.stderr, notes.status, notes.stderr]).toEqual([0, '', 0, '', 0, '']);
+    expect([first.stdout, after.stdout, notes.stdout]).toEqual([
+      expect.stringContaining('items: 0'), expect.stringContaining('items: 1'), expect.stringContaining(LESSON.title),
+    ]);
     expect(damage(w)).toEqual([]);
   }, 120_000);
 
