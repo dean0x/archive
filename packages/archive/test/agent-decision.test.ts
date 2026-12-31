@@ -66,8 +66,10 @@ describe('the agent table', () => {
     expect(AGENT_TABLE.filter(row => row.active).map(row => row.key)).toEqual(ACTIVE_AGENTS);
   });
 
-  it('has an active row exactly where the probes gave five passes', () => {
+  // The one exception is Claude Code: it has no probe, as the tests of this repository are its proof.
+  it('has an active row exactly where the probes gave five passes, with Claude Code as the one exception', () => {
     expect(tableMismatches(AGENT_TABLE, readResults(), HELD_BACK)).toEqual([]);
+    expect(readResults().map(one => one.agent)).not.toContain('claude-code');
   });
 
   it('has no missing way, place or folder in an active row', () => {
