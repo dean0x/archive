@@ -11,6 +11,8 @@ import type { AgentRow, AgentTable } from '../agents/table.js';
 import { statPath } from '../fsx.js';
 import { workFoldersOf } from '../git.js';
 import { isManagedOnDisk } from '../project.js';
+import { checkGooseSettings } from './goose-settings.js';
+import type { SettingsCheck, SettingsRisk } from './goose-settings.js';
 import {
   AGENT_HOOK_TIMEOUT_MS, agentHookCommand, hookParts, insideRoot, shellQuote, storedAgentHookParts,
 } from './hook-command.js';
@@ -98,6 +100,14 @@ interface Way {
   readonly syntax?: Syntax;
   /** The agent replaces such a text in its settings, so a path that holds it gets no entry. */
   readonly replaces?: RegExp;
+  /**
+   * A settings file of the person that the program of the agent writes new when it finds our folder. No new entry is
+   * made when `check` says that this write can cost the person something. `file` names the file in a line.
+   */
+  readonly rewrites?: {
+    readonly file: string;
+    readonly check: (env: NodeJS.ProcessEnv, home: string) => SettingsCheck;
+  };
   /** The variables that the agent does not give to our server. Our entry carries each one that is set. */
   readonly carried?: readonly string[];
   /** The program of the agent, and the words that add our server. Only for a file that we do not write. */
@@ -142,7 +152,7 @@ export const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.free
   },
   goose: {
     moves: [{ variable: 'GOOSE_PATH_ROOT', below: GOOSE_PLUGIN }], folder: GOOSE_PLUGIN, file: '.mcp.json',
-    store: 'file', form: MCP_SERVERS,
+    store: 'file', form: MCP_SERVERS, rewrites: { file: 'config.yaml', check: checkGooseSettings },
   },
   pi: { variable: 'PI_CODING_AGENT_DIR', folder: '.pi/agent', file: 'mcp.json', store: 'insert', form: MCP_SERVERS },
   'kimi-code': { variable: 'KIMI_CODE_HOME', folder: '.kimi-code', file: 'mcp.json', store: 'insert', form: MCP_SERVERS },
@@ -180,15 +190,17 @@ export interface SetupOptions extends EntryOptions {
   readonly noWait?: boolean;
   /** Add our entry again where its row is and the place is empty, so that `init` brings back what the person took out. */
   readonly putBack?: boolean;
+  /** The person asked for the entry of this agent, also when its settings file is at risk. All other guards stay. */
+  readonly addEntry?: string;
 }
 
 /**
  * What a set up did for one place. `recent`: the settings file changed just now. `no-way`: the person has to add it.
- * `later`: nothing is written now.
+ * `later`: nothing is written now. `at-risk`: the agent would write a settings file of the person new for our entry.
  */
 export type EntryState =
   | 'added' | 'adopted' | 'repaired' | 'kept' | 'no-folder' | 'no-place' | 'not-ours' | 'taken-out' | 'recent' | 'later'
-  | 'no-way' | 'failed';
+  | 'at-risk' | 'no-way' | 'failed';
 
 export interface EntryOutcome {
   readonly agent: AgentRow['key'];
@@ -196,6 +208,10 @@ export interface EntryOutcome {
   readonly state: EntryState;
   /** The code of a `failed` state. */
   readonly code?: ErrorCode;
+  /** Why an `at-risk` entry is not made. */
+  readonly reason?: SettingsRisk;
+  /** The line for the person about an `at-risk` entry. */
+  readonly note?: string;
 }
 
 /** What is at the place of an entry. */
@@ -449,9 +465,21 @@ function ownPlaceOf({ folder: below, file }: Way, folder: string): OwnPlace {
 const ownBytes = (way: Way, value: string): Buffer => Buffer.from(`${documentOfOurs(way, value)}\n`);
 
 /** Is the agent itself on this machine? A folder of the settings does not count. */
-function isOnMachine({ table = AGENT_TABLE, env }: EntryOptions, agent: AgentRow['key']): boolean {
+function isOnMachine({ table = AGENT_TABLE, env }: Pick<EntryOptions, 'table' | 'env'>, agent: AgentRow['key']): boolean {
   const row = table.find(one => one.key === agent);
   return row !== undefined && agentFound(row, env) === 'found';
+}
+
+/**
+ * The agent that `init --add-entry` can name, or `undefined`: an active one whose settings are checked before its entry.
+ * `here`: the agent itself is on this machine. Without it, it gets no entry.
+ */
+export function addableEntry(
+  agent: string, env: NodeJS.ProcessEnv, table: AgentTable = AGENT_TABLE,
+): { readonly product: string; readonly here: boolean } | undefined {
+  const row = table.find(one => one.key === agent);
+  if (row === undefined || !row.active || WAYS[row.key]?.rewrites === undefined) return undefined;
+  return { product: row.product, here: isOnMachine({ env, table }, row.key) };
 }
 
 /** Is the folder there that gets our entry of this agent? A folder for a file of our own says nothing of the agent. */
@@ -488,10 +516,34 @@ interface Slot {
   readonly kind: Kind;
 }
 
-type Step = Pick<EntryOutcome, 'state' | 'code'>;
+type Step = Pick<EntryOutcome, 'state' | 'code' | 'reason' | 'note'>;
 
 const state = (value: EntryState): Step => ({ state: value });
 const failed = (code: ErrorCode): Step => ({ state: 'failed', code });
+
+const COSTS: Readonly<Record<SettingsRisk, string>> = {
+  comment: 'and the comments in it would be lost',
+  unreadable: 'and this tool can not read that file to check it',
+  form: 'and this tool can not be sure that all settings stay',
+};
+
+/**
+ * What stands against a new entry of this agent, or `undefined`. `note` is the line of `init` and `doctor`. `byHand`
+ * comes before the text that a person adds by hand. Neither holds text of the file or a path.
+ */
+function atRisk({ options, home }: Call, agent: string, { rewrites }: Way):
+  { readonly reason: SettingsRisk; readonly note: string; readonly byHand: string } | undefined {
+  if (rewrites === undefined) return undefined;
+  const reason = rewrites.check(options.env, home);
+  if (reason === 'safe') return undefined;
+  const product = productOf(agent);
+  return {
+    reason,
+    note: `${product} has no search entry: ${product} would write its ${rewrites.file} new, ${COSTS[reason]}. ` +
+      `To add the entry anyway, run: archive init --add-entry ${agent}`,
+    byHand: `If you add it, ${product} writes its ${rewrites.file} new, and comments or settings in it can be lost. `,
+  };
+}
 
 function keep(run: Run, entry: MachineEntry, done: EntryState): Step {
   const saved = run.setRow(entry);
@@ -653,7 +705,8 @@ function makeInFile(
 
 /**
  * A file of our own, or the row of one that is there already. It is made only when the agent is on this machine,
- * because a folder that we would write into proves nothing.
+ * because a folder that we would write into proves nothing. A new file waits while a settings file of the agent is at
+ * risk; a file that is there already causes no write of the agent.
  */
 function makeOwnEntry(run: Run, { agent, way }: Slot, folder: string): Step {
   if (!isOnMachine(run.options, agent)) return state('no-folder');
@@ -666,7 +719,16 @@ function makeOwnEntry(run: Run, { agent, way }: Slot, folder: string): Step {
   if (refused !== undefined) return refused;
 
   const value = ourText(way, 'mcp', { ...run.parts, env: variablesOf(way, run.options.env) }, agent);
-  const done = makeOwn(place, ownBytes(way, value), fileChange(run, agent));
+  const change = fileChange(run, agent);
+  let risk: Step | undefined;
+  // Asked before the first folder, and again directly before the file appears.
+  const mayWrite = (): boolean => {
+    if (!run.mayWrite(agent)) return false;
+    const found = run.options.addEntry === agent ? undefined : atRisk(run, agent, way);
+    risk = found === undefined ? undefined : { state: 'at-risk', reason: found.reason, note: found.note };
+    return risk === undefined;
+  };
+  const done = makeOwn(place, ownBytes(way, value), { ...change, mayWrite });
   if (!done.ok) return failed(done.error.code);
   const row: MachineEntry = { agent, kind: 'mcp', way: 'file', file, text: value, backup: null };
   switch (done.value) {
@@ -674,7 +736,7 @@ function makeOwnEntry(run: Run, { agent, way }: Slot, folder: string): Step {
     case 'same': return keep(run, row, 'adopted');
     case 'other': return state('not-ours');
     case 'unsafe': return state('no-way');
-    case 'refused': return state('later');
+    case 'refused': return risk ?? state('later');
     case 'changed': return failed('CONCURRENT_CHANGE');
   }
 }
@@ -996,7 +1058,9 @@ function rowFinding(call: Call, way: Way, row: MachineEntry, product: string, pa
       : `${product} has a start hook of this tool that was changed. It stays as it is.`);
   }
   if (look === 'out') {
-    return found('taken-out', `The ${NAMED[row.kind]} of ${product} was taken out. To add it again, run: archive init`);
+    // Where `init` would not make it again, the line says why.
+    const again = `The ${NAMED[row.kind]} of ${product} was taken out. To add it again, run: archive init`;
+    return found('taken-out', atRisk(call, row.agent, way)?.note ?? again);
   }
   const old = partsOf(way, row);
   if (old === undefined || !isGone(old)) return found(look === 'same' ? 'ours' : 'unknown');
@@ -1019,8 +1083,10 @@ function freeFinding(call: Call, slot: Slot, folder: string, parts: OwnParts, pr
   const toAdd = (files: readonly string[]): Finding => {
     const named = parts.named(way);
     const what = kind === 'mcp' ? 'entry' : 'start hook';
+    const warning = atRisk(call, agent, way)?.byHand ?? '';
     return found('unknown', ...(named === undefined ? [] : files.map(file =>
-      `${product} has no ${what} of this tool. To add it, ${addLines(way, kind, { ...named, env }, agent, file)}`)));
+      `${product} has no ${what} of this tool. ${warning}To add it, ` +
+      addLines(way, kind, { ...named, env }, agent, file))));
   };
   if (way.store === 'command') {
     const present = askProgram(call, way);
@@ -1035,7 +1101,10 @@ function freeFinding(call: Call, slot: Slot, folder: string, parts: OwnParts, pr
     const look = lookOwn(place, ownBytes(way, value));
     if (!look.ok || look.value === 'unsafe') return toAdd([ownPath(place)]);
     if (look.value === 'other') return found('not-ours', notOursLine(product));
-    if (look.value === 'absent') return found('none');
+    if (look.value === 'absent') {
+      const risk = atRisk(call, agent, way);
+      return found('none', ...(risk === undefined ? [] : [risk.note]));
+    }
     return found(known === undefined ? 'unknown' : 'ours');
   }
   const seen = lookAcross(way, kind, folder, value);
@@ -1065,7 +1134,7 @@ function agentFindings(
     return {
       words: eachKind(way, 'unknown'),
       notes: named === undefined ? [] : [
-        `${product} has no known settings place, so it gets no entry. To add it, ` +
+        `${product} has no known settings place, so it gets no entry. ${atRisk(call, key, way)?.byHand ?? ''}To add it, ` +
         addLines(way, 'mcp', { ...named, env: variablesOf(way, call.options.env) }, key, `its ${way.file}`),
       ],
     };

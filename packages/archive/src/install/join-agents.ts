@@ -35,6 +35,8 @@ export interface JoinOptions {
   /** The node binary and the cli entry that our entries name. */
   readonly source: HookCommandSource;
   readonly table?: AgentTable;
+  /** The agent that `init --add-entry` names. */
+  readonly addEntry?: string;
 }
 
 export interface Joined {
@@ -74,7 +76,7 @@ function found(p: ProjectRef, table: AgentTable, env: NodeJS.ProcessEnv): readon
  * machine. In the last case the project records the yes, so a later agent is covered, and nothing else is written.
  */
 export function joinAgents(p: ProjectRef, options: JoinOptions): Joined | undefined {
-  const { env, source, table = AGENT_TABLE } = options;
+  const { env, source, table = AGENT_TABLE, addEntry } = options;
   const home = homeOf(env);
   if (!hasOtherAgent(table) || home === undefined) return undefined;
   const managed = isManagedOnDisk(p);
@@ -99,7 +101,9 @@ export function joinAgents(p: ProjectRef, options: JoinOptions): Joined | undefi
   if (listed.value === 'taken') return report({ decision, failed: 'taken', changed: decided });
   const joined = decided || listed.value === 'written';
 
-  const entries = setUpEntries(p, { env, source, table, noWait: true, putBack: true });
+  const entries = setUpEntries(p, {
+    env, source, table, noWait: true, putBack: true, ...(addEntry === undefined ? {} : { addEntry }),
+  });
   if (!entries.ok) return report({ decision, failed: entries.error.code, changed: joined });
   const made = entries.value.some(entry => MADE.has(entry.state));
   return report({ decision, entries: entries.value, changed: joined || made });

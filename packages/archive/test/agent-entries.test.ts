@@ -3,7 +3,7 @@ import {
   symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok } from '@internal/contract';
 import type { MachineEntry, ProjectRef } from '@internal/contract';
@@ -17,7 +17,9 @@ import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { coverNewAgents } from '../src/agents/decision.js';
 import { AGENT_TABLE } from '../src/agents/table.js';
-import { entryNotes, entryReport, hasEntryFolder, leaveMachine, setUpEntries } from '../src/install/agent-entries.js';
+import {
+  addableEntry, entryNotes, entryReport, hasEntryFolder, leaveMachine, setUpEntries,
+} from '../src/install/agent-entries.js';
 import type { EntryOutcome, SetupOptions } from '../src/install/agent-entries.js';
 import { install, uninstall } from '../src/install/install.js';
 import { joinAgents } from '../src/install/join-agents.js';
@@ -1437,6 +1439,8 @@ const gooseRun = (over: Parameters<typeof options>[0] = {}) => setUp({ table: GO
 const gooseReport = (over: Parameters<typeof options>[0] = {}) =>
   entryReport(project, options({ table: GOOSE_ONLY, ...over }));
 const gooseLine = (file: string): string => `add this to ${file}: ${gooseBytes().trim()}`;
+/** What a `doctor` line says before the text that a person adds by hand, when the settings of Goose are at risk. */
+const BY_HAND = 'If you add it, Goose writes its config.yaml new, and comments or settings in it can be lost.';
 const gooseWrite = (content: string, name = '.mcp.json'): void => {
   mkdirSync(gooseDir(), { recursive: true, mode: 0o755 });
   writeFileSync(join(gooseDir(), name), content);
@@ -1503,8 +1507,9 @@ describe('the entry of Goose, a file of our own', () => {
     const vars = { GOOSE_PATH_ROOT: 'not/absolute' };
     expect(gooseRun({ vars })).toEqual({ 'goose:mcp': 'no-place' });
     expect(existsSync(join(home, '.agents'))).toBe(false);
+    // With no place there is no settings file to check, so the line says what a new folder can cost.
     expect(gooseReport({ vars }).notes).toEqual([
-      `Goose has no known settings place, so it gets no entry. To add it, ${gooseLine('its .mcp.json')}`,
+      `Goose has no known settings place, so it gets no entry. ${BY_HAND} To add it, ${gooseLine('its .mcp.json')}`,
     ]);
   });
 
@@ -1664,6 +1669,182 @@ describe('the entry of Goose, a file of our own', () => {
     writeFileSync(gooseFile(), `{"mcpServers":{"archive":{"command":"${PRIVATE}"},"${PRIVATE}":{}}}`);
     seen.push(gooseRun({ putBack: true }), gooseReport(), leaveAll());
     expect(JSON.stringify(seen).includes(PRIVATE)).toBe(false);
+  });
+});
+
+describe('the settings file that Goose writes new when it finds our folder', () => {
+  const settingsAt = (): string => join(home, '.config/goose/config.yaml');
+  const settings = (content: string): void => {
+    mkdirSync(dirname(settingsAt()), { recursive: true, mode: 0o755 });
+    writeFileSync(settingsAt(), content);
+  };
+  const COMMENT = '# mine\nGOOSE_MODE: auto\n';
+  const RISKS = {
+    comment: () => settings(COMMENT),
+    unreadable: () => {
+      mkdirSync(dirname(settingsAt()), { recursive: true });
+      symlinkSync(file(join(scratch('dotfiles-'), 'config.yaml'), 'a: 1\n'), settingsAt());
+    },
+    form: () => settings('GOOSE_MODE: [auto]\n'),
+  };
+  type Reason = keyof typeof RISKS;
+  const REASONS = Object.keys(RISKS) as Reason[];
+  const WHY: Readonly<Record<Reason, string>> = {
+    comment: 'and the comments in it would be lost',
+    unreadable: 'and this tool can not read that file to check it',
+    form: 'and this tool can not be sure that all settings stay',
+  };
+  const riskLine = (reason: Reason): string =>
+    `Goose has no search entry: Goose would write its config.yaml new, ${WHY[reason]}. ` +
+    'To add the entry anyway, run: archive init --add-entry goose';
+  const atRisk = (reason: Reason) =>
+    [{ agent: 'goose', kind: 'mcp', state: 'at-risk', reason, note: riskLine(reason) }];
+  const ADDED = [{ agent: 'goose', kind: 'mcp', state: 'added' }];
+  const go = (over: Parameters<typeof options>[0] = {}) =>
+    unwrap(setUpEntries(project, options({ table: GOOSE_ONLY, ...over })));
+  const init = (over: Parameters<typeof options>[0] = {}) => go({ putBack: true, ...over });
+  const shared = (): boolean => existsSync(join(home, '.agents'));
+  const joinedWith = (addEntry?: string) => joinAgents(project, {
+    env: options().env, source: { node, entry }, table: GOOSE_ONLY, ...(addEntry === undefined ? {} : { addEntry }),
+  });
+
+  it.each(REASONS)('gets no entry, no folder and no row with the risk `%s`, also the second time', reason => {
+    gooseHere();
+    RISKS[reason]();
+    const before = snapshot();
+
+    expect(init()).toEqual(atRisk(reason));
+    expect(init()).toEqual(atRisk(reason));
+    // A worker does the same, and it has no code to log.
+    expect(go()).toEqual(atRisk(reason));
+
+    expect([snapshot(), shared(), rows()]).toEqual([before, false, []]);
+    expect(gooseReport()).toEqual({ words: { goose: { mcp: 'none' } }, notes: [riskLine(reason)] });
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('gets the entry when the comment goes away', () => {
+    gooseHere();
+    settings(COMMENT);
+    expect(init()).toEqual(atRisk('comment'));
+    settings('GOOSE_MODE: auto\n');
+    expect(init()).toEqual(ADDED);
+    expect([readFileSync(gooseFile(), 'utf8'), readFileSync(settingsAt(), 'utf8')])
+      .toEqual([gooseBytes(), 'GOOSE_MODE: auto\n']);
+  });
+
+  it.each(REASONS)('gets the entry with --add-entry goose, also with the risk `%s`', reason => {
+    gooseHere();
+    RISKS[reason]();
+    const before = snapshot();
+
+    expect(init({ addEntry: 'goose' })).toEqual(ADDED);
+
+    expect([readFileSync(gooseFile(), 'utf8'), rows().length]).toEqual([gooseBytes(), 1]);
+    expect(snapshot()).toMatchObject(Object.fromEntries(Object.entries(before).filter(([path]) => path.includes('config'))));
+    expect(gooseReport()).toEqual({ words: { goose: { mcp: 'ours' } }, notes: [] });
+  });
+
+  it('skips only this check for --add-entry goose: off, not on the machine and a file of the person stay', () => {
+    settings(COMMENT);
+    expect(init({ addEntry: 'goose' })).toEqual([{ agent: 'goose', kind: 'mcp', state: 'no-folder' }]);
+    gooseHere();
+    turnedOff('goose');
+    const before = snapshot();
+    expect(init({ addEntry: 'goose' })).toEqual([]);
+    expect([snapshot(), shared()]).toEqual([before, false]);
+    turnedOff();
+    gooseWrite('{}', 'plugin.json');
+    expect(init({ addEntry: 'goose' })).toEqual([{ agent: 'goose', kind: 'mcp', state: 'not-ours' }]);
+    rmSync(join(gooseDir(), 'plugin.json'));
+    chmodSync(gooseDir(), 0o777);
+    expect(init({ addEntry: 'goose' })).toEqual([{ agent: 'goose', kind: 'mcp', state: 'no-way' }]);
+    expect([existsSync(gooseFile()), rows()]).toEqual([false, []]);
+  });
+
+  it('keeps the check for another name of --add-entry', () => {
+    gooseHere();
+    settings(COMMENT);
+    expect(init({ addEntry: 'codex' })).toEqual(atRisk('comment'));
+  });
+
+  it.each<[string, () => void]>([
+    ['with no shared folder', () => {}],
+    ['and keeps a shared folder that was there', () => { mkdirSync(join(home, '.agents'), { mode: 0o755 }); }],
+  ])('removes the folders of its run when a comment comes between the look and the write, %s', (_name, plant) => {
+    gooseHere();
+    plant();
+    const there = shared();
+    expect(init({ afterParse: () => settings(COMMENT) })).toEqual(atRisk('comment'));
+    expect([shared(), there ? readdirSync(join(home, '.agents')) : [], rows()]).toEqual([there, [], []]);
+  });
+
+  it('repairs the paths in its file with no check, because the folder is there', () => {
+    gooseHere();
+    const old = goneNode();
+    go({ source: { node: old, entry } });
+    rmSync(old);
+    settings(COMMENT);
+    expect(go()).toEqual([{ agent: 'goose', kind: 'mcp', state: 'repaired' }]);
+    expect(readFileSync(gooseFile(), 'utf8')).toBe(gooseBytes());
+  });
+
+  it('takes the row of a file that is there with our bytes, with no check', () => {
+    gooseHere();
+    gooseWrite(gooseBytes());
+    settings(COMMENT);
+    expect(init()).toEqual([{ agent: 'goose', kind: 'mcp', state: 'adopted' }]);
+  });
+
+  it('is not put back after the person took it out, and doctor says why', () => {
+    gooseHere();
+    go();
+    rmSync(join(home, '.agents'), { recursive: true });
+    settings(COMMENT);
+    const before = snapshot();
+
+    // A worker looks at the paths of the row only, and they are there.
+    expect(go()).toEqual([{ agent: 'goose', kind: 'mcp', state: 'kept' }]);
+    expect(init()).toEqual(atRisk('comment'));
+    expect([snapshot(), shared()]).toEqual([before, false]);
+    expect(gooseReport()).toEqual({ words: { goose: { mcp: 'taken-out' } }, notes: [riskLine('comment')] });
+
+    settings('GOOSE_MODE: auto\n');
+    expect(gooseReport().notes).toEqual(['The MCP entry of Goose was taken out. To add it again, run: archive init']);
+  });
+
+  it('says in a doctor line about a file to add by hand what that can cost', () => {
+    gooseHere();
+    mkdirSync(gooseDir(), { recursive: true });
+    chmodSync(gooseDir(), 0o777);
+    const line = (warning: string) => `Goose has no entry of this tool. ${warning}To add it, ${gooseLine(gooseFile())}`;
+    expect(gooseReport().notes).toEqual([line('')]);
+    settings(COMMENT);
+    expect(gooseReport().notes).toEqual([line(`${BY_HAND} `)]);
+  });
+
+  it('says nothing of the file when Goose is not on the machine', () => {
+    settings(COMMENT);
+    expect(gooseReport()).toEqual({ words: { goose: { mcp: 'none' } }, notes: [] });
+  });
+
+  it('passes the name of --add-entry through the join of init', () => {
+    gooseHere();
+    settings(COMMENT);
+    expect(joinedWith()).toMatchObject({ entries: atRisk('comment') });
+    expect(shared()).toBe(false);
+    expect(joinedWith('goose')).toMatchObject({ entries: ADDED, changed: true });
+  });
+
+  it('can be named to init only for an active agent with such a check', () => {
+    const { env } = options();
+    expect(addableEntry('goose', env, GOOSE_ONLY)).toEqual({ product: 'Goose', here: false });
+    gooseHere();
+    expect(addableEntry('goose', env, GOOSE_ONLY)).toEqual({ product: 'Goose', here: true });
+    expect([
+      addableEntry('goose', env, AGENT_TABLE), addableEntry('goose', env),
+      ...['codex', 'claude-code', 'opencode', 'nothing', 'toString', ''].map(key => addableEntry(key, env, ALL)),
+    ].filter(found => found !== undefined)).toEqual([]);
   });
 });
 
