@@ -102,7 +102,7 @@ A reader gives a `FormSource`. `agents/codex.ts` is the first model; `AGENT_READ
 - **Time**: `{at, exact}` or null. A row with no time or `exact: false` is listed `estimated`; a null time takes the row before.
 - **`imported: true`** on every row copied from an original (prompts, answers, summaries, notes, calls, results, dropped), and set `session.copyOf`. A fork format that copies history must do this for all copied rows.
 - **Marks**: only `typed` becomes event kind `user`. Sub-agent rows and text with a line of `OWN_FRAMES` become `no`. From `add`, `typed` becomes `claimed`, and each tool is `unknown`.
-- **Chunks**: at most `MAX_BATCH_BYTES` of source; the first chunk names at least one file (`main`, `agent-<id>.jsonl`). A database reader gives offset and size 0 and sets `fromStart` every time. A read from the start of a JSONL reader splits a batch into parts of 4 MB (`fileChunks`, `FormChunk.batchGoesOn`), and the ingest does not write at the end of such a part. A visitor that gives false ends such a read for good.
+- **Chunks**: at most `MAX_BATCH_BYTES` of source; the first chunk names at least one file (`main`, `agent-<id>.jsonl`). A database reader gives offset and size 0 and sets `fromStart` every time; with `whole`, stored events with no row get `undone`. A read from the start of a JSONL reader splits a batch into parts of 4 MB (`fileChunks`, `FormChunk.batchGoesOn`), and the ingest does not write at the end of such a part. A visitor that gives false ends such a read for good.
 - **Memory**: the ingest keeps little for each event, so that a session of 1 GB stays below 300 MB. Keys are in a `KeyTable` (`store/key-table.ts`), and rows seen, calls and pieces in `agents/read-state.ts`. Do not keep an object or a text for each event.
 - **Changes**: a normal read goes on from the offsets. An `undone` row or a non-null `replaces` makes the ingest reopen from the start; a reader that sees a rewritten file or a branch must do one of these or set `fromStart`. In a read from the start give all files in start-time order and only the present undo markers.
 - **One result row per call**: a second result of a clean call becomes a no-call marker. For `pi`, `kimi-code` and `qwen-code` (`REPEATS_CALL_IDS`) a result ends its call after a hit too.
@@ -262,7 +262,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - `packages/archive/src/agents/ingest.ts` - `ingestSession`, `replayForm`
 - `packages/archive/src/agents/identity.ts` - ids, keys, digests
 - `packages/archive/src/agents/read-state.ts`, `store/key-table.ts` - what a read keeps in memory
-- `packages/archive/src/agents/codex.ts`, `pi.ts`, `kimi.ts`, `qwen.ts`, `gemini.ts`, `lines.ts`, `files.ts`, `tree.ts`, `rows.ts` - the readers and their shared parts
+- `packages/archive/src/agents/codex.ts`, `pi.ts`, `kimi.ts`, `qwen.ts`, `gemini.ts`, `goose.ts`, `lines.ts`, `files.ts`, `tree.ts`, `rows.ts` - the readers and their shared parts
 - `packages/archive/src/agents/scan.ts`, `cache.ts`, `decision.ts`, `table.ts`, `readers.ts`, `wake.ts`, `capture/agent-rounds.ts`, `capture/source-root.ts` - the scan
 - `packages/archive/src/agents/add.ts`, `agents/public-form.ts` - `archive add`
 - `packages/archive/src/install/machine-file.ts`, `install/text-insert.ts` - the list of projects and the inserts
