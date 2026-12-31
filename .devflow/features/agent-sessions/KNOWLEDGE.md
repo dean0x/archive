@@ -43,7 +43,7 @@ updated: 2026-12-31
 ## Overview
 The archive stores sessions of agents other than Claude Code. A **reader** (or `archive add`) turns an agent's session into an internal **form**; `ingestSession` writes it to the store. Claude Code has its own parser, and the ingest refuses `claude-code`.
 
-`archive add` and the scan of the capture worker call the ingest. No agent but Claude Code is active in `AGENT_TABLE` (all other rows are `active: false`, with no `proof`), so the scan reads nothing yet. `redact --rerun` accepts a `formSources` locator that nothing passes yet. The worker, `uninstall` and `doctor` call the entries in other agents; with no active agent they write nothing into the home folder.
+`archive add` and the scan of the capture worker call the ingest. Active in `AGENT_TABLE`: Claude Code, Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. The other rows are `active: false`. `redact --rerun` accepts a `formSources` locator that nothing passes yet, so it judges a session of another agent from its stored text only. With no other agent on the machine (`otherAgentHere` in `install/join-agents.ts`), `init`, the worker and `doctor` write and say nothing about other agents; only `agents.json` in the project records the yes.
 
 ## System Context: from a row to the store
 Paths are under `packages/archive/src`.
@@ -102,7 +102,8 @@ A reader gives a `FormSource`. `agents/codex.ts` is the first model; `AGENT_READ
 - **Time**: `{at, exact}` or null. A row with no time or `exact: false` is listed `estimated`; a null time takes the row before.
 - **`imported: true`** on every row copied from an original (prompts, answers, summaries, notes, calls, results, dropped), and set `session.copyOf`. A fork format that copies history must do this for all copied rows.
 - **Marks**: only `typed` becomes event kind `user`. Sub-agent rows and text with a line of `OWN_FRAMES` become `no`. From `add`, `typed` becomes `claimed`, and each tool is `unknown`.
-- **Chunks**: at most `MAX_BATCH_BYTES` of source; the first chunk names at least one file (`main`, `agent-<id>.jsonl`). A database reader gives offset and size 0 and sets `fromStart` every time.
+- **Chunks**: at most `MAX_BATCH_BYTES` of source; the first chunk names at least one file (`main`, `agent-<id>.jsonl`). A database reader gives offset and size 0 and sets `fromStart` every time. A read from the start of Codex and Kimi Code splits a batch into parts of 4 MB (`fileChunks`, `FormChunk.batchGoesOn`), and the ingest does not write at the end of such a part.
+- **Memory**: the ingest keeps little for each event, so that a session of 1 GB stays below 300 MB. Keys are in a `KeyTable` (`store/key-table.ts`), and rows seen, calls and pieces in `agents/read-state.ts`. Do not keep an object or a text for each event.
 - **Changes**: a normal read goes on from the offsets. An `undone` row or a non-null `replaces` makes the ingest reopen from the start; a reader that sees a rewritten file or a branch must do one of these or set `fromStart`. In a read from the start give all files in start-time order and only the present undo markers.
 - **One result row per call**: a second result of a clean call becomes a no-call marker. For `pi`, `kimi-code` and `qwen-code` (`REPEATS_CALL_IDS`) a result ends its call after a hit too.
 - **Session facts**: `folder` is used for the project test and the secret-file rule and is never stored. A `tool_call` row can have its own `folder` for the rule (Codex: the `cwd` of its turn, also in a read that starts in the middle of a file).
@@ -199,7 +200,9 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 # <name>: codex, pi-kimi, qwen-gemini
 ```
 
-`ARCHIVE_PROOF_DIR=<folder>` keeps the run, with its session files and installed programs. `forms.probe.ts` holds the OpenCode and Cline facts. A server probe runs a copy of the built bin with one agent active (`tests/helpers/active-bin.ts`); `shop` in `tests/helpers/probe-shop.ts` sets up its projects for any agent. `tests/helpers/acp.ts`, `kimi-server.ts` and `pi-rpc.ts` drive the programs. One Codex probe test (injected messages) failed once in two runs because a sub-agent report came late.
+**Which rows are active**: `packages/archive/test/probe/results.json` has one entry for each agent with five checks (`form`, `typed`, `change`, `wake`, `wayOut`). Only a probe run with `ARCHIVE_PROOF_WRITE=1` writes it (`tests/helpers/probe-results.ts`). Never edit it by hand. A row is active only with five passes at the version in its `proof`, and `agent-decision.test.ts` compares both. To write it, run all six files on one day, one after the other, with no `-t`: a test that did not run is a `fail`.
+
+`ARCHIVE_PROOF_DIR=<folder>` keeps the run, with its session files and installed programs. A folder can be used again after a new build. `forms.probe.ts` holds the OpenCode and Cline facts. A server probe runs a copy of the built bin with one agent active (`tests/helpers/active-bin.ts`); `shop` in `tests/helpers/probe-shop.ts` sets up its projects for any agent. `tests/helpers/acp.ts`, `kimi-server.ts` and `pi-rpc.ts` drive the programs. One Codex probe test (injected messages) failed once in two runs because a sub-agent report came late.
 
 **Not observed for 0.180.0**: `.zst` files, a terminal session (`source: "cli"`), import marks, `forked_from_id` and turn ids of a fork, `wait` and agent result tools, an undo row (`thread_rolled_back` would give `unknown`).
 
@@ -215,12 +218,14 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 
 ## Entries in other agents and their server
 - **Entries** (`install/agent-entries.ts`): `setUpEntries` adds, `leaveMachine` removes what is still exactly ours, `entryNotes` and `offNotes` give the lines of `doctor`. A worker with the right reason calls it, never a tool call. A worker lists a project only if its install record is there.
+- **Who writes an entry**: Codex changes its own file (`codex mcp add`). For each other agent we insert the entry in its JSON file, under the lock of the machine file from the read of the rows to the write of the row. That lock is not reentrant: use `Run.setRow` inside it. Only Codex needs `carried` (`CODEX_HOME`), because it gives its servers few variables.
+- **Limit of the start hook**: `timeout` 5000 for both agents. Gemini CLI reads milliseconds; Qwen Code reads a number from 1000 as milliseconds. The hook writes its text before it starts the worker.
 - **`off` means off**: no entry from this project, no stored sessions, no lessons from sessions that are stored already, and the server gives nothing. `mayUse` in `agents/decision-read.ts` is the one owner of this rule: a damaged file and a managed project count as `off`.
 - **Server** (`mcp --agent <key>`, `mcp/agent.ts`): the project comes only from the process folder. In each case that it may not serve it is quiet: handshake, no tools, no text, exit 0. Each call checks again.
 - **Roots** (`mcp/roots.ts`): tool messages wait at most 5 seconds. No root of this project makes the server quiet for good, also in a late answer. No answer or an error serves.
 - **Wake** (`mcp/work.ts`): at the start, at a tool call, at a change of the sources each 180 seconds, and at the end. The full scan runs at most one time in 60 seconds, so the last turn of a run can reach the store that much later.
 - **Lessons**: by exactly one way, `wayOut` of the row. `null` counts as `first-search`. Codex, Pi and Kimi Code use `first-search`; Qwen Code and Gemini CLI use `start-hook`.
-- **Entry files**: Pi `mcp.json` (added by `pi mcp add`), Kimi Code `mcp.json` (inserted), Qwen Code and Gemini CLI `settings.json` with the server and the start hook. `PI_CODING_AGENT_DIR`, `KIMI_CODE_HOME` and `QWEN_HOME` move the folder. `GEMINI_CLI_HOME` (`Way.homeVariable`) moves it to `<value>/.gemini`. A settings file with comments gets no entry (`no-way`) and is not changed.
+- **Entry files**: Pi and Kimi Code `mcp.json`, Qwen Code and Gemini CLI `settings.json` with the server and the start hook. `PI_CODING_AGENT_DIR`, `KIMI_CODE_HOME` and `QWEN_HOME` move the folder. `GEMINI_CLI_HOME` (`Way.homeVariable`) moves it to `<value>/.gemini`. A settings file with comments gets no entry (`no-way`) and is not changed.
 - **Seen with Pi and Kimi Code**: neither sends the model the whole server instructions, so lessons come with a search. Pi reaches the tools through its `codemode` tool, and `pi -p` does not wait for the server: a short run is stored at a later run in the project. A worker keeps the variables of its start.
 - **Seen with Gemini CLI**: print and terminal runs run the start hook, the ACP mode does not. A print run offers the model no MCP tool (Qwen Code does). It asks to trust a new folder; a print run in an untrusted folder ends with exit code 55.
 - **Seen with Codex 0.180.0**: at the start the model sees about 250 characters of the first line of `instructions`; the whole text comes with the result of its tool search. So the first line asks for a search, and the lessons come with the first `search` reply. Codex starts one server for each thread in the folder of the thread, declares no roots, and gives the server only HOME, LANG, PATH and TMPDIR, so not `CODEX_HOME`.
@@ -256,6 +261,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - `packages/archive/src/agents/form.ts` - the reader interface
 - `packages/archive/src/agents/ingest.ts` - `ingestSession`, `replayForm`
 - `packages/archive/src/agents/identity.ts` - ids, keys, digests
+- `packages/archive/src/agents/read-state.ts`, `store/key-table.ts` - what a read keeps in memory
 - `packages/archive/src/agents/codex.ts`, `pi.ts`, `kimi.ts`, `qwen.ts`, `gemini.ts`, `lines.ts`, `files.ts`, `tree.ts`, `rows.ts` - the readers and their shared parts
 - `packages/archive/src/agents/scan.ts`, `cache.ts`, `decision.ts`, `table.ts`, `readers.ts`, `wake.ts`, `capture/agent-rounds.ts`, `capture/source-root.ts` - the scan
 - `packages/archive/src/agents/add.ts`, `agents/public-form.ts` - `archive add`
@@ -266,6 +272,8 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - `packages/archive/src/agents/tools.ts`, `redact/secret-files.ts`, `redact/late-output.ts` - tool tables and the rule
 - `packages/archive/src/store/agent-file.ts`, `store/writer.ts`, `store/held.ts` - side file, write order, held list
 - `packages/contract/src/types.ts`, `parse.ts`, `names.ts` - frozen forms
+- `tests/helpers/probe-results.ts`, `packages/archive/test/probe/results.json`, `tests/helpers/agent-table.ts` - the proofs of the active rows, and tables with fixed active rows for tests
+- `tests/mixed-versions.test.ts` - released versions and this build on one store (`ARCHIVE_MIXED=1`)
 - `tests/helpers/form-source.ts`, `tests/helpers/agent-session.ts` - form sources and row builders for tests
 - `packages/archive/test/agent-ingest.test.ts`, `agent-<name>.test.ts` (one for each reader), `agent-copies.test.ts`, `rerun.test.ts`
 
