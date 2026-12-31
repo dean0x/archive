@@ -1440,7 +1440,8 @@ const gooseHere = (base = home, sessions = '.local/share/goose/sessions', config
   mkdirSync(join(base, config), { recursive: true, mode: 0o755 });
   writeFileSync(join(base, config, 'config.yaml'), 'GOOSE_MODE: auto\n');
 };
-const gooseRun = (over: Parameters<typeof options>[0] = {}) => setUp({ table: GOOSE_ONLY, ...over });
+/** A run of `init`, which alone makes a new file of Goose. With `putBack: false` it is a run of a worker. */
+const gooseRun = (over: Parameters<typeof options>[0] = {}) => setUp({ table: GOOSE_ONLY, putBack: true, ...over });
 const gooseReport = (over: Parameters<typeof options>[0] = {}) =>
   entryReport(project, options({ table: GOOSE_ONLY, ...over }));
 const gooseLine = (file: string): string => `add this to ${file}: ${gooseBytes().trim()}`;
@@ -1622,11 +1623,11 @@ describe('the entry of Goose, a file of our own', () => {
     gooseOld();
     take();
     const before = snapshot();
-    expect(gooseRun()).toEqual({ 'goose:mcp': 'taken-out' });
+    expect(gooseRun({ putBack: false })).toEqual({ 'goose:mcp': 'taken-out' });
     expect(snapshot()).toEqual(before);
     expect(gooseReport().words).toEqual({ goose: { mcp: 'taken-out' } });
 
-    expect(gooseRun({ putBack: true })).toEqual({ 'goose:mcp': 'added' });
+    expect(gooseRun()).toEqual({ 'goose:mcp': 'added' });
     expect([readFileSync(gooseFile(), 'utf8'), rows().length]).toEqual([gooseBytes(), 1]);
   });
 
@@ -1723,8 +1724,8 @@ describe('the settings file that Goose writes new when it finds our folder', () 
 
     expect(init()).toEqual(atRisk(reason));
     expect(init()).toEqual(atRisk(reason));
-    // A worker does the same, and it has no code to log.
-    expect(go()).toEqual(atRisk(reason));
+    // A worker makes no new file of Goose, and it has no code to log.
+    expect(go()).toEqual([{ agent: 'goose', kind: 'mcp', state: 'later' }]);
 
     expect([snapshot(), shared(), rows()]).toEqual([before, false, []]);
     expect(gooseReport()).toEqual({ words: { goose: { mcp: 'none' } }, notes: [riskLine(reason)] });
@@ -1799,7 +1800,7 @@ describe('the settings file that Goose writes new when it finds our folder', () 
   it('repairs the paths in its file with no check, because the folder is there', () => {
     gooseHere();
     const old = goneNode();
-    go({ source: { node: old, entry } });
+    init({ source: { node: old, entry } });
     rmSync(old);
     settings(COMMENT);
     expect(go()).toEqual([{ agent: 'goose', kind: 'mcp', state: 'repaired' }]);
@@ -1815,7 +1816,7 @@ describe('the settings file that Goose writes new when it finds our folder', () 
 
   it('is not put back after the person took it out, and doctor says why', () => {
     gooseHere();
-    go();
+    init();
     rmSync(join(home, '.agents'), { recursive: true });
     settings(COMMENT);
     const before = snapshot();
@@ -1873,7 +1874,7 @@ const TWO = {
 
 describe.each(['opencode', 'goose'] as const)('the conditions of a set up, for %s', key => {
   const { table, there, at } = TWO[key];
-  const go = (over: Parameters<typeof options>[0] = {}, p = project) => setUp({ table, ...over }, p);
+  const go = (over: Parameters<typeof options>[0] = {}, p = project) => setUp({ table, putBack: true, ...over }, p);
   const here = (state: string) => ({ [`${key}:mcp`]: state });
   const written = (): readonly unknown[] => [existsSync(at()), rows()];
 

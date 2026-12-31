@@ -188,7 +188,10 @@ export interface SetupOptions extends EntryOptions {
   readonly mayAdd?: () => boolean;
   /** Add and repair also in a settings file that changed just now. */
   readonly noWait?: boolean;
-  /** Add our entry again where its row is and the place is empty, so that `init` brings back what the person took out. */
+  /**
+   * The run is of `init`. It adds our entry again where its row is and the place is empty, so that it brings back what
+   * the person took out. Only it makes a new file for an agent with the field `rewrites`.
+   */
   readonly putBack?: boolean;
   /** The person asked for the entry of this agent, also when its settings file is at risk. All other guards stay. */
   readonly addEntry?: string;
@@ -708,8 +711,8 @@ function makeInFile(
 
 /**
  * A file of our own, or the row of one that is there already. It is made only when the agent is on this machine,
- * because a folder that we would write into proves nothing. A new file waits while a settings file of the agent is at
- * risk; a file that is there already causes no write of the agent.
+ * because a folder that we would write into proves nothing. A new file waits for `init`, and while a settings file of
+ * the agent is at risk; a file that is there already causes no write of the agent.
  */
 function makeOwnEntry(run: Run, { agent, way }: Slot, folder: string): Step {
   if (!isOnMachine(run.options, agent)) return state('no-folder');
@@ -727,6 +730,8 @@ function makeOwnEntry(run: Run, { agent, way }: Slot, folder: string): Step {
   // Asked before the first folder, and again directly before the file appears.
   const mayWrite = (): boolean => {
     if (!run.mayWrite(agent)) return false;
+    // A worker can start with other variables than the terminal of the person, so only `init` judges that file.
+    if (way.rewrites !== undefined && run.options.putBack !== true) return false;
     const found = run.options.addEntry === agent ? undefined : atRisk(run, agent, way);
     risk = found === undefined ? undefined : { state: 'at-risk', reason: found.reason, note: found.note };
     return risk === undefined;

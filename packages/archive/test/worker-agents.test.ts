@@ -750,6 +750,43 @@ describe('the machine list and the entries of other agents', () => {
     expect([machine().projects.length === 1, existsSync(settings())]).toEqual([lists, changes]);
   });
 
+  describe('with Goose on the machine, and a settings file that it can write new', () => {
+    const GOOSE = fixedTable('goose');
+    const pluginFile = (): string => join(homedir(), '.agents/plugins/archive/.mcp.json');
+    const ours = (): string => `${JSON.stringify({ mcpServers: {
+      archive: { command: process.execPath, args: [tool, 'mcp', '--agent', 'goose'] },
+    } })}\n`;
+    const made = ['.agents', '.local/share/goose', '.config/goose'].map(path => join(homedir(), path));
+    beforeEach(() => {
+      for (const [folder, name, text] of [
+        ['.local/share/goose/sessions', 'sessions.db', ''], ['.config/goose', 'config.yaml', 'GOOSE_MODE: auto\n'],
+      ] as const) {
+        mkdirSync(join(homedir(), folder), { recursive: true, mode: 0o755 });
+        writeFileSync(join(homedir(), folder, name), text);
+      }
+      init();
+    });
+    afterEach(() => { for (const path of made) rmSync(path, { recursive: true, force: true }); });
+
+    it('makes no file of Goose, which only init does', async () => {
+      unwrap(await work('hook', { table: GOOSE }));
+
+      expect([existsSync(join(homedir(), '.agents')), machine().entries]).toEqual([false, []]);
+    });
+
+    it('takes the row of a file that holds our bytes', async () => {
+      mkdirSync(join(homedir(), '.agents/plugins/archive'), { recursive: true, mode: 0o700 });
+      writeFileSync(pluginFile(), ours(), { mode: 0o600 });
+      // A file that changed just now waits.
+      utimesSync(pluginFile(), new Date(BEFORE), new Date(BEFORE));
+
+      unwrap(await work('hook', { table: GOOSE }));
+
+      expect(machine().entries.map(entry => [entry.agent, entry.file])).toEqual([['goose', realpathSync(pluginFile())]]);
+      expect(readFileSync(pluginFile(), 'utf8')).toBe(ours());
+    });
+  });
+
   it('writes no machine list and starts no program with no other agent on the machine', async () => {
     init();
 
