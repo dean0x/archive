@@ -63,10 +63,10 @@ export async function runDoctor(context: CommandContext): Promise<CommandResult>
       stdout.push(`${name}: ${JSON.stringify(value, null, 2)}`);
       continue;
     }
-    const { storeNote, storeWriteNote, otherAgentsNotes, hookNote, skippedStartsNote, ...fields } =
+    const { storeNote, storeWriteNote, sharedNumberNote, otherAgentsNotes, hookNote, skippedStartsNote, ...fields } =
       value as Record<string, unknown>;
     const others = Array.isArray(otherAgentsNotes) ? otherAgentsNotes as unknown[] : [];
-    notes.push(...[storeNote, storeWriteNote, ...others, hookNote, skippedStartsNote]
+    notes.push(...[storeNote, storeWriteNote, sharedNumberNote, ...others, hookNote, skippedStartsNote]
       .filter(note => typeof note === 'string'));
     const summary = fields.setup === 'ok' && curationSetup !== undefined ? { ...fields, setup: curationSetup } : fields;
     stdout.push(`${name}: ${JSON.stringify(summary, null, 2)}`);

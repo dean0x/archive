@@ -1,27 +1,46 @@
 // Each stored header has a number of its own, `capture_seq`. The raise of `gen_record` reserves it before the header is
 // written, so a process that stops before `published` leaves a number that no later write takes. A stop here is a throw
 // at a write step: the files are the ones that a killed process leaves. `writer-crash.test.ts` and
-// `agent-group.test.ts` kill a real process.
+// `agent-group.test.ts` kill a real process. A store where sessions share a number, as an earlier version could leave
+// it, is made by hand.
 import { rmSync } from 'node:fs';
-import { err } from '@internal/contract';
+import { err, ok } from '@internal/contract';
 import type { ProjectRef, Result, SessionHeader, SessionId } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { consumedEntries, fixtureBatch } from '../../../tests/helpers/capture-batch.js';
-import { listSessions, readEvents } from '../src/api.js';
+import { listRecentSessions, listSessions, readEvents } from '../src/api.js';
 import { forgetSessions } from '../src/forget.js';
+import { reindex } from '../src/maintenance.js';
 import { checkActiveProject } from '../src/project.js';
-import { findHeader, scanAllHeaders } from '../src/store/headers.js';
+import { redactText } from '../src/redact/engine.js';
+import { rerunRedaction } from '../src/redact/rerun.js';
+import type { ThreadRunner } from '../src/redact/runner.js';
+import { findHeader, scanAllHeaders, writeHeader } from '../src/store/headers.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { clearUnpublished, readState, writeState } from '../src/store/state.js';
+import { appendTombstone } from '../src/store/tombstones.js';
 import { WRITE_STEPS, writeBatch, writeGroup } from '../src/store/writer.js';
 import type { WriteStep } from '../src/store/writer.js';
+
+/** The count of renames that still work. Each write of the state or of a header ends with one. */
+const disk = vi.hoisted(() => ({ renames: Number.POSITIVE_INFINITY }));
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const renameSync: typeof actual.renameSync = (from, to) => {
+    if (disk.renames === 0) throw new Error('invented stop');
+    disk.renames -= 1;
+    actual.renameSync(from, to);
+  };
+  return { ...actual, default: { ...actual, renameSync }, renameSync };
+});
 
 const IDS = [1, 2, 3, 4, 5, 6, 7].map(n => `00000000-0000-4000-8000-00000000000${n}` as SessionId);
 const [S1, S2, S3, S4, S5, S6, S7] = IDS as [SessionId, SessionId, SessionId, SessionId, SessionId, SessionId, SessionId];
 
 let p: ProjectRef;
 beforeEach(() => {
+  disk.renames = Number.POSITIVE_INFINITY;
   p = unwrap(checkActiveProject(initializedRoot()));
   unwrap(repairAtStart(p));
 });
@@ -164,5 +183,115 @@ describe('the number of a header', () => {
 
     expect([S1, S2].map(id => header(id).capture_seq).toSorted((a, b) => a - b)).toEqual([21, 22]);
     expect(state()).toMatchObject({ published: 22, gen_record: 22 });
+  });
+});
+
+describe('a store where sessions share a number', () => {
+  const FIVE = IDS.slice(0, 5);
+  const engine: ThreadRunner = {
+    redact: (text, cap) => Promise.resolve(redactText(text, cap)), close: () => undefined, spent: () => false,
+  };
+
+  /** Change the header of a session by hand. */
+  function place(id: SessionId, changes: Partial<SessionHeader>): void {
+    unwrap(writeHeader(p, { ...header(id), ...changes }));
+  }
+
+  /** Sessions 1 to 5 get the numbers 1 to 5. Then each named session gets the given number by hand. */
+  function share(numbers: Readonly<Record<number, number>>): void {
+    for (const id of FIVE) write(id);
+    for (const [n, capture_seq] of Object.entries(numbers)) place(FIVE[Number(n) - 1] as SessionId, { capture_seq });
+  }
+
+  const numberOf = (n: number): number => header(FIVE[n - 1] as SessionId).capture_seq;
+  const idsOf = (page: { readonly sessions: readonly SessionHeader[] }) => page.sessions.map(session => session.session_id);
+
+  it.each([
+    ['a pair below published', { 2: 1 }, [1, 3, 4, 5]],
+    ['a pair above published', { 4: 9, 5: 9 }, [1, 2, 3, 4]],
+    ['three sessions with one number', { 2: 1, 3: 1 }, [1, 4, 5]],
+    ['two pairs', { 2: 1, 4: 3 }, [1, 3, 5]],
+  ])('gets from the repair a number for each session of %s, and loses nothing', (_name, numbers, kept) => {
+    share(numbers);
+    const before = kept.map(numberOf);
+    const { published } = state();
+
+    expect(unwrap(repairAtStart(p))).toMatchObject({ complete: true, damaged: 0 });
+
+    expect(kept.map(numberOf)).toEqual(before);
+    for (const n of [1, 2, 3, 4, 5].filter(one => !kept.includes(one))) expect(numberOf(n)).toBeGreaterThan(published);
+    expectWhole(FIVE);
+    expect(state().published).toBe(Math.max(...[1, 2, 3, 4, 5].map(numberOf)));
+  });
+
+  it('lets the session with the earlier last event keep the number', () => {
+    write(S1);
+    write(S2);
+    place(S1, { capture_seq: 1, last_event_at: '2026-12-14T02:00:00Z' });
+    place(S2, { capture_seq: 1, last_event_at: '2026-12-14T01:00:00Z' });
+
+    unwrap(repairAtStart(p));
+
+    expect(header(S2).capture_seq).toBe(1);
+    expect(header(S1).capture_seq).toBeGreaterThan(2);
+  });
+
+  // Three sessions hold one number: the repair writes the state, a header and the state for each of the two that move.
+  it.each([
+    ['the raise', 1, 0, 5], ['the header', 2, 1, 5], ['the publish', 3, 1, 6],
+  ])('is complete after the next start where a repair stops after %s', (_name, renames, moved, published) => {
+    share({ 2: 1, 3: 1 });
+    disk.renames = renames;
+
+    expect(repairAtStart(p).ok).toBe(false);
+
+    disk.renames = Number.POSITIVE_INFINITY;
+    expect([[2, 3].filter(n => numberOf(n) !== 1).length, state().published]).toEqual([moved, published]);
+    unwrap(repairAtStart(p));
+    expectWhole(FIVE);
+  });
+
+  it('is left for the next repair where the hold time ends', () => {
+    share({ 2: 1, 3: 1 });
+    let calls = 0;
+
+    // The hold starts, one session moves, then the time is over.
+    expect(unwrap(repairAtStart(p, { clock: () => (calls++ < 2 ? 0 : 60_000) }))).toMatchObject({ complete: false });
+
+    expect([2, 3].filter(n => numberOf(n) !== 1)).toHaveLength(1);
+    expect(unwrap(repairAtStart(p))).toMatchObject({ complete: true });
+    expectWhole(FIVE);
+  });
+
+  it('works before the repair, and a page of the list stops below the pair', async () => {
+    share({ 3: 2 });
+
+    expect(unwrap(listRecentSessions(p, {})).sessions).toHaveLength(5);
+    const first = unwrap(listSessions(p, {}));
+    expect([idsOf(first), first.cursor]).toEqual([[S1], 1]);
+    expect(listSessions(p, { afterCursor: 1 })).toEqual(ok({ sessions: [], cursor: 1 }));
+    // A cursor at the number of the pair or above it goes on.
+    expect(idsOf(unwrap(listSessions(p, { afterCursor: 2 })))).toEqual([S4, S5]);
+    expect(forgetSessions(p, [S5])).toMatchObject({ ok: true });
+    expect(reindex(p)).toMatchObject({ ok: true });
+    expect(await rerunRedaction(p, { makeRunner: () => engine })).toMatchObject({ ok: true });
+
+    unwrap(repairAtStart(p));
+
+    expect(idsOf(unwrap(listSessions(p, { afterCursor: 1 })))).toEqual([S2, S4, S3]);
+    expectWhole([S1, S2, S3, S4]);
+  });
+
+  it('keeps the number of the session that is left where the other one of a pair is deleted', () => {
+    share({ 2: 1 });
+    // The deleted session has the earlier last event, so it would keep the number.
+    place(S1, { capture_seq: 1, last_event_at: '2026-12-14T03:00:00Z' });
+    unwrap(appendTombstone(p, { sessionId: S2, reason: 'forget', deletedAt: '2026-12-14T04:00:00Z' }));
+
+    expect(idsOf(unwrap(listSessions(p, {})))).toEqual([S1, S3, S4, S5]);
+    unwrap(repairAtStart(p));
+
+    expect(header(S1).capture_seq).toBe(1);
+    expectWhole([S1, S3, S4, S5]);
   });
 });

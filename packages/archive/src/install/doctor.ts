@@ -19,8 +19,10 @@ import type { ProjectLocation } from '../guards.js';
 import { readHookMisses, readSkippedStarts } from '../hook-misses.js';
 import { lockState } from '../lock.js';
 import { isManagedOnDisk, recheckProject, unusedLegacyStoreNote } from '../project.js';
+import { scanHeaders } from '../store/headers.js';
 import { readState } from '../store/state.js';
 import { readSource } from '../store/sources.js';
+import { readTombstones } from '../store/tombstones.js';
 import { entryReport, offNotes } from './agent-entries.js';
 import { otherAgents } from './other-agents.js';
 import type { OtherAgentsField } from './other-agents.js';
@@ -106,6 +108,8 @@ export interface DoctorReport {
   readonly storeNote?: typeof LEGACY_STORE_NOTE | NonNullable<ReturnType<typeof unusedLegacyStoreNote>>;
   /** One line when no file can be made in the store: reads still work, but nothing new is kept. */
   readonly storeWriteNote?: string;
+  /** One line when two sessions or more share a number of the store. */
+  readonly sharedNumberNote?: string;
   /**
    * One line for each finding about other agents: the count of the sessions that are not stored because their folder
    * is gone, each entry of theirs that a person has to know about, and what waits for the person.
@@ -404,6 +408,24 @@ function goneNote(p: ProjectRef): string | undefined {
   return `Other agents: ${count} ${sessions} not stored, because ${count === 1 ? 'its' : 'their'} folder is gone and its project is not known.`;
 }
 
+/**
+ * The sessions that share a `capture_seq`, so the cursor list stops below them until the repair. A scan that fails
+ * gives no line here, and a deleted session counts for none.
+ */
+function sharedNumberNote(p: ProjectRef): string | undefined {
+  const headers = scanHeaders(p);
+  const tombstones = readTombstones(p);
+  if (!headers.ok || !tombstones.ok) return undefined;
+  const deleted = new Set(tombstones.value.map(tombstone => tombstone.session_id));
+  const live = headers.value.filter(header => !deleted.has(header.session_id));
+  const holders = new Map<number, number>();
+  for (const { capture_seq } of live) holders.set(capture_seq, (holders.get(capture_seq) ?? 0) + 1);
+  const ids = live.filter(header => (holders.get(header.capture_seq) ?? 0) > 1)
+    .map(header => header.session_id.slice(0, 8)).toSorted();
+  return ids.length === 0 ? undefined
+    : `These sessions share a number in the store: ${ids.join(', ')}. No text is lost. The next stored prompt repairs it.`;
+}
+
 /** A disk that is read-only, or a folder mode that refuses a write. A store that is not there gives no line. */
 function storeWriteNote(p: ProjectRef): string | undefined {
   try {
@@ -437,6 +459,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const storeNote = active.value.commonDir !== null && dirname(p.storeDir) === p.root ? LEGACY_STORE_NOTE : unusedLegacyStoreNote(p);
   const gone = goneNote(p);
   const writeNote = storeWriteNote(p);
+  const sharedNote = sharedNumberNote(p);
   const hookNote = hookMissNote(p);
   const skippedNote = skippedStartsNote(p);
   const table = options.table === undefined ? {} : { table: options.table };
@@ -456,6 +479,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     untrusted: folder.untrusted,
     ...(storeNote === undefined ? {} : { storeNote }),
     ...(writeNote === undefined ? {} : { storeWriteNote: writeNote }),
+    ...(sharedNote === undefined ? {} : { sharedNumberNote: sharedNote }),
     ...(otherAgentsNotes.length === 0 ? {} : { otherAgentsNotes }),
     ...(others === undefined ? {} : { otherAgents: others.field }),
     ...(hookNote === undefined ? {} : { hookNote }),

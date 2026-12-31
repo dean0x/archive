@@ -71,18 +71,16 @@ function collectHeaders(p: ProjectRef, target?: SessionId, initial = target !== 
   const children = childLister(p);
   const headers: SessionHeader[] = [];
   const ids = new Set<SessionId>();
-  const cursors = new Set<number>();
+  // Two sessions can hold one `capture_seq`, as an earlier version could leave them. The repair moves one of them.
   const scan = visitMonths(children, (year, month, file) => {
     if (!file.endsWith(NAMES.jsonSuffix)) return ok(undefined);
     const id = parseSessionId(file.slice(0, -NAMES.jsonSuffix.length));
     if (!id.ok || (target !== undefined && target !== id.value)) return ok(undefined);
     const header = readHeader(p, id.value, year, month);
     if (!header.ok) return header.error.code === 'NOT_FOUND' ? ok(undefined) : header;
-    const { capture_seq } = header.value;
-    if (ids.has(id.value) || (capture_seq > 0 && cursors.has(capture_seq))) return err('IO_ERROR');
+    if (ids.has(id.value)) return err('IO_ERROR');
     ids.add(id.value);
-    if (capture_seq > 0) cursors.add(capture_seq);
-    if (initial || capture_seq > 0) headers.push(header.value);
+    if (initial || header.value.capture_seq > 0) headers.push(header.value);
     return ok(undefined);
   });
   return scan.ok ? ok(headers) : scan;

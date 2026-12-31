@@ -38,6 +38,15 @@ function firstForNotes(p: ProjectRef, sessions: readonly SessionHeader[], limit:
   return kept;
 }
 
+/**
+ * The sessions, ascending by `capture_seq`, up to the first number that two of them hold. A cursor is one number, so it
+ * could not move past one of the two alone. The repair gives one of them a new number.
+ */
+function beforeSharedNumber(ascending: SessionHeader[]): SessionHeader[] {
+  const shared = ascending.findIndex((header, at) => header.capture_seq === ascending[at + 1]?.capture_seq);
+  return shared < 0 ? ascending : ascending.slice(0, shared);
+}
+
 /** Use the seam only in tests. It does not cross the package entry point. */
 export function createSessionReaders(afterScan: () => void = () => undefined) {
   return {
@@ -47,8 +56,8 @@ export function createSessionReaders(afterScan: () => void = () => undefined) {
       const snapshot = stableSessions(p, afterScan);
       if (!snapshot.ok) return snapshot;
       const { afterCursor, limit, forNotes } = options.value;
-      const after = snapshot.value.sessions.filter(header => header.capture_seq > afterCursor)
-        .sort((a, b) => a.capture_seq - b.capture_seq);
+      const after = beforeSharedNumber(snapshot.value.sessions.filter(header => header.capture_seq > afterCursor)
+        .sort((a, b) => a.capture_seq - b.capture_seq));
       const sessions = forNotes === true ? firstForNotes(p, after, limit) : after.slice(0, limit);
       return ok({ sessions, cursor: sessions.at(-1)?.capture_seq ?? afterCursor });
     },

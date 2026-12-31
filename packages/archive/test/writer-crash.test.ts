@@ -13,7 +13,7 @@ import { spawnReadyChild, spawnWithStdin } from '../../../tests/helpers/spawn.js
 import { currentCursor, listRecentSessions, listSessions, readEvents } from '../src/api.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
-import { findHeader, scanAllHeaders } from '../src/store/headers.js';
+import { findHeader, scanAllHeaders, writeHeader } from '../src/store/headers.js';
 import { pathsForHeader } from '../src/store/paths.js';
 import { readState } from '../src/store/state.js';
 import { repairAtStart } from '../src/store/repair.js';
@@ -186,6 +186,27 @@ describe('a writer held at a named point', () => {
     release(dir, 'publish');
     expect(await child.exit).toBe(0);
     expectWholeRecord(2);
+  });
+
+  it('lets two processes repair a store where sessions share a number at the same time', async () => {
+    const ids = [SESSION, OTHER_SESSION, 'f7347f14-76b7-40cb-91da-193301d6afea' as SessionId];
+    for (const id of ids) unwrap(writeBatch(p, fixtureBatch(id, 0, FIRST)));
+    // Each session gets the number of the first one by hand, as an earlier version could leave them.
+    for (const id of ids.slice(1)) unwrap(writeHeader(p, { ...unwrap(findHeader(p, id)), capture_seq: 1 }));
+    const dir = makeBarrier();
+    barriers.push(dir);
+    const names = ['first', 'second'];
+    const children = names.map(name => spawnReadyChild(
+      process.execPath, [...NODE, interleaveChild, 'repair', name, dir], 'never printed', p.root, BARRIER_CHILD_KILL_MS,
+    ));
+    for (const name of names) await waitForReach(dir, name);
+
+    for (const name of names) release(dir, name);
+
+    expect(await Promise.all(children.map(child => child.exit))).toEqual([0, 0]);
+    const listed = unwrap(listSessions(p, {})).sessions;
+    expect([listed.length, new Set(listed.map(session => session.capture_seq)).size]).toEqual([3, 3]);
+    for (const id of ids) expect(unwrap(readEvents(p, id, { limit: 10 })).lastSeq).toBe(FIRST);
   });
 
   it('raises the record generation before any data and keeps a second holder out', async () => {

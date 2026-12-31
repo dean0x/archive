@@ -7,6 +7,8 @@ import { holdAt } from './barrier.ts';
 // Usage:
 //   interleave-child.ts write <point> <barrier folder> <batch file>
 //     A capture holds at the named write step or pause point until the test releases it. It prints its result.
+//   interleave-child.ts repair <point> <barrier folder>
+//     A repair at the start waits at the named point until the test releases it. It prints its result.
 //   interleave-child.ts forget <point> <barrier folder> <session id>
 //     A forget holds at the named step, inside the main lock for the steps after the sample. It prints its result.
 //   interleave-child.ts search <barrier folder> <result file> <query>
@@ -37,6 +39,16 @@ if (action === 'write') {
   const result = writer.writeBatch(p.value, batch, { onStep: hold, pause: hold });
   process.stdout.write(JSON.stringify(result));
   process.exitCode = result.ok ? 0 : 3;
+} else if (action === 'repair') {
+  const [point, barrier] = args;
+  if (point === undefined || barrier === undefined) process.exit(2);
+  const repair: typeof import('../../packages/archive/src/store/repair.js') = await import(
+    new URL('../../packages/archive/dist/store/repair.js', import.meta.url).href
+  );
+  holdAt(barrier, point);
+  const result = repair.repairAtStart(p.value);
+  process.stdout.write(JSON.stringify(result));
+  process.exitCode = result.ok && result.value.complete ? 0 : 3;
 } else if (action === 'forget') {
   const [point, barrier, sessionId] = args;
   if (point === undefined || barrier === undefined || sessionId === undefined) process.exit(2);

@@ -2,11 +2,15 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, sy
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
-import type { ProjectRef } from '@internal/contract';
+import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
+import { OTHER_SESSION, SESSION, fixtureBatch } from '../../../tests/helpers/capture-batch.js';
+import { findHeader, writeHeader } from '../src/store/headers.js';
+import { pathsForHeader } from '../src/store/paths.js';
+import { appendTombstone } from '../src/store/tombstones.js';
+import { writeBatch } from '../src/store/writer.js';
 import { installFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import type { FakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { appendSourceFile, jsonl, userEntry } from '../../../tests/helpers/transcript.js';
@@ -608,5 +612,44 @@ describe('the agents that are off in the project', () => {
     p = unwrap(checkActiveProject(p.root));
 
     expect(report().otherAgentsNotes).toBeUndefined();
+  });
+});
+
+describe('sessions that share a number of the store', () => {
+  const TWIN = 'f7347f14-76b7-40cb-91da-193301d6afea' as SessionId;
+  const note = (): string | undefined => report().sharedNumberNote;
+  /** Three stored sessions. Then the first two get one number by hand, as an earlier version could leave them. */
+  function share(): void {
+    for (const id of [SESSION, OTHER_SESSION, TWIN]) unwrap(writeBatch(p, fixtureBatch(id, 0, 1)));
+    unwrap(writeHeader(p, { ...unwrap(findHeader(p, OTHER_SESSION)), capture_seq: 1 }));
+  }
+
+  it('gives no line for a store where each session has its own', () => {
+    for (const id of [SESSION, OTHER_SESSION]) unwrap(writeBatch(p, fixtureBatch(id, 0, 1)));
+
+    expect(note()).toBeUndefined();
+  });
+
+  it('names them in one line, and writes nothing', () => {
+    share();
+    const before = snapshot(join(p.root, NAMES.dataDir));
+
+    expect(note()).toBe('These sessions share a number in the store: 0b7c2f1e, f7347f14. ' +
+      'No text is lost. The next stored prompt repairs it.');
+    expect(snapshot(join(p.root, NAMES.dataDir))).toEqual(before);
+  });
+
+  it('gives no line for a pair where one session is deleted', () => {
+    share();
+    unwrap(appendTombstone(p, { sessionId: SESSION, reason: 'forget', deletedAt: '2026-12-14T00:00:00Z' }));
+
+    expect(note()).toBeUndefined();
+  });
+
+  it('gives no line, and does not fail, with a header that can not be read', () => {
+    share();
+    writeFileSync(join(p.root, unwrap(pathsForHeader(unwrap(findHeader(p, TWIN)))).header), 'invented', { mode: 0o600 });
+
+    expect(note()).toBeUndefined();
   });
 });

@@ -254,7 +254,9 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
   }
   clearUnpublished(p);
 
-  const headers = repairHeaders(p, live, deadline);
+  const numbered = renumberShared(p, live, deadline);
+  if (!numbered.ok) return numbered;
+  const headers = repairHeaders(p, numbered.value.current, deadline);
   if (!headers.ok) return headers;
   // A replacement index catches up by its own build, so rows that a rebuild will drop are not worth the time.
   const index: IndexCatchUp = indexError === null && !rebuild
@@ -262,9 +264,49 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
     : { complete: true, indexError, rebuild };
   return ok({
     purged: purge.value.purged, repaired: headers.value.repaired, damaged: purge.value.untrusted + headers.value.damaged,
-    complete: complete && headers.value.complete && index.complete, indexError: index.indexError,
-    rebuild: index.rebuild,
+    complete: complete && numbered.value.complete && headers.value.complete && index.complete,
+    indexError: index.indexError, rebuild: index.rebuild,
   });
+}
+
+interface Renumbered {
+  /** Every live header after the step, in scan order. */
+  readonly current: readonly SessionHeader[];
+  readonly complete: boolean;
+}
+
+/**
+ * Give a number of its own to each session that shares its `capture_seq`, as a version that did not reserve the numbers
+ * could leave it. The session with the earlier `last_event_at` keeps the number, then the one with the lower id. Each
+ * other one takes the number of a raise. Its header and `published` are written before the next one, so a stop leaves a
+ * store that the next repair completes. It stops at the deadline.
+ */
+function renumberShared(p: ProjectRef, live: readonly SessionHeader[], deadline: Deadline): Result<Renumbered> {
+  const oldestFirst = live.filter(header => header.capture_seq > 0).toSorted((a, b) =>
+    Date.parse(a.last_event_at) - Date.parse(b.last_event_at) || a.session_id.localeCompare(b.session_id));
+  const taken = new Set<number>();
+  const moving = oldestFirst.filter(({ capture_seq }) => {
+    if (taken.has(capture_seq)) return true;
+    taken.add(capture_seq);
+    return false;
+  });
+  const moved = new Map<SessionId, SessionHeader>();
+  let complete = true;
+  for (const header of moving) {
+    if (!timeLeft(deadline).ok) {
+      complete = false;
+      break;
+    }
+    const raised = raiseRecordGeneration(p);
+    if (!raised.ok) return raised;
+    const fixed: SessionHeader = { ...header, capture_seq: raised.value };
+    const written = writeHeader(p, fixed);
+    if (!written.ok) return written;
+    const publish = publishCapture(p, raised.value);
+    if (!publish.ok) return publish;
+    moved.set(header.session_id, fixed);
+  }
+  return ok({ current: live.map(header => moved.get(header.session_id) ?? header), complete });
 }
 
 interface HeaderRepair {
