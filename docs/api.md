@@ -16,6 +16,7 @@ Use `projectFolders(root)` to get the root and each linked worktree of a project
 - Use `listSessions` and `listDeletions` with separate cursors. Pass each page cursor as `afterCursor` until the page is empty. With `forNotes: true`, `listSessions` leaves out each session that may give no notes, and the limit counts the sessions that stay. `listDeletions` takes no `forNotes`.
 - Use `listRecentSessions` for a snapshot, newest first. Use `readEvents` with `afterSeq` for one session. With `forNotes: true` it gives the newest sessions by their start time, and leaves out each session that may give no notes.
 - Use `sessionOrigins(project, sessionIds)` to get the agent, the trust class (1 to 3), the choice about notes and the side file lists of each session. The choice is `skip` for another agent that `off` in `agents.json` names, with a damaged `agents.json` and in a managed project. `prompts: null` means that the event kinds say which events are prompts. It takes at most 1,000 session IDs. A session that is not published or is deleted is not in the map.
+- A session of another agent has a side file next to its record, `<name>.agent.json`. It holds the agent, the id that the agent gave, the marks of the prompts and the lists of imported, undone, estimated and replaced rows. The marks and lists can change with no new cursor: an undo with no new row changes only the side file. So `listSessions` with `afterCursor` does not give that session again. Call `sessionOrigins` again for it.
 - Use `await copyGroups(project, sessionIds)` to learn which sessions count as one source. It maps each session to the lowest session ID of its group among the given ones. A session of class 3, or one that can not be read to the end, is not in the map. With Claude Code sessions only, each ID is its own group and no session is read.
 - Use `agentSessionCounts(project)` to get the counts that the last scan kept for each agent of `agents.json`: how many sessions are stored, wait for `init`, are held or are over a limit, and how many rows its reader could not read. It holds no name. A managed project gets an empty object.
 - Use `resolveCitation` to get an event or `{ deleted: true }`.
@@ -42,9 +43,14 @@ These entry points check the project and get its reference internally:
 - `runNotesCommand(argv, { cwd, env })` reads notes. `argv` holds the search words or `--full` and the ids. The result has the rendered text or an error. This function first appears in 0.2.0.
 - `runCurationWorker()` is the entry point for the detached worker. It reads the worker environment and prints nothing.
 
+Two entry points are for the MCP server and the start hook of another agent. They take a project reference, and they first appear in 0.3.0:
+
+- `sessionLessons(p, env)` returns the text of the active notes, or `undefined` when there is none to give.
+- `triggerNoteJob(p, event, { entry, env })` starts the curation worker if it is due. `event` is `SessionStart` or `SessionEnd`, and `entry` is the file that the worker runs. The option `spawn` replaces the start of the process, for tests.
+
 If the reader finds an unsupported `project.json` form, `status` reports `UNSUPPORTED_PROJECT_RECORD`. The notes call returns the same error code and gives the advice to the optional `report` callback. The record does not hold its archive version. The advice is to update to the latest version of the package that you use.
 
-The hook handlers and lifecycle slots are for the archive CLI. The CLI has its own copy of curation and the archive code. It never loads the published library. The library does not export a function to make the project reference that these interfaces need.
+The hook handlers, the lifecycle slots, `sessionLessons` and `triggerNoteJob` are for the archive CLI. The CLI has its own copy of curation and the archive code. It never loads the published library. The library does not export a function to make the project reference that these interfaces need.
 
 Main limits:
 
