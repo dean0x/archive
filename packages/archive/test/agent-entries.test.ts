@@ -24,6 +24,7 @@ import type { EntryOutcome, SetupOptions } from '../src/install/agent-entries.js
 import { install, uninstall } from '../src/install/install.js';
 import { joinAgents } from '../src/install/join-agents.js';
 import * as gitModule from '../src/git.js';
+import * as textModule from '../src/install/text-insert.js';
 import { listProject, readMachineFile, setEntry, unlistProject } from '../src/install/machine-file.js';
 import { checkActiveProject } from '../src/project.js';
 
@@ -1967,6 +1968,71 @@ describe.each(['opencode', 'goose'] as const)('the conditions of a set up, for %
     expect([existsSync(at()), rows().length]).toEqual([true, 1]);
     expect(leaveAll({ table }, second)).toEqual([]);
     expect(rows()).toEqual([]);
+  });
+});
+
+const staysLine = (product: string, path: string): string =>
+  `The MCP entry of ${product} in ${path} can not be removed now, so it stays.`;
+
+describe.each(['opencode', 'goose'] as const)('a removal of the %s entry that can not be done', key => {
+  const { table, there, at } = TWO[key];
+  const added = (): void => {
+    there();
+    // The settings file of the person, which gets a backup.
+    if (key === 'opencode') writeFileSync(at(), '{}\n');
+    expect(setUp({ table, putBack: true })).toEqual({ [`${key}:mcp`]: 'added' });
+  };
+  const lines = (): readonly string[] => key === 'goose' ? [staysLine('Goose', at())]
+    : [staysLine('OpenCode', at()), `A backup stays: ${at()}.archive-backup`];
+  const hasOurs = (): boolean => existsSync(at()) && readFileSync(at(), 'utf8').includes('"archive"');
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it.each<[string, () => () => void]>([
+    ['its file can not be opened', () => {
+      chmodSync(at(), 0o000);
+      return () => chmodSync(at(), 0o600);
+    }],
+    ['the edit of its file fails its own check', () => {
+      const own = vi.spyOn(textModule, 'removeMember').mockReturnValue(err('INTERNAL'));
+      // The file of our own goes whole with no edit, so the person adds to it first.
+      if (key === 'goose') writeFileSync(at(), `{"mcpServers":{"archive":${gooseText()},"mine":{"command":"x"}}}\n`);
+      return () => own.mockRestore();
+    }],
+  ])('ends when %s, names the file and keeps the row, and a later run removes the entry', (_name, spoil) => {
+    added();
+    const mend = spoil();
+    const notes = leaveAll({ table });
+    mend();
+
+    expect(notes).toEqual(lines());
+    expect([rows().length, hasOurs()]).toEqual([1, true]);
+    expect(leaveAll({ table })).toEqual([]);
+    expect([rows(), hasOurs()]).toEqual([[], false]);
+  });
+
+  it('gives an error when a write fails, and keeps the row', () => {
+    added();
+    chmodSync(dirname(at()), 0o500);
+    const left = leaveMachine(project, options({ table }));
+    chmodSync(dirname(at()), 0o700);
+
+    expect(left).toEqual(err('IO_ERROR'));
+    expect([rows().length, hasOurs()]).toEqual([1, true]);
+  });
+});
+
+describe('a removal with one file that can not be opened', () => {
+  it('removes the entry of the next agent', () => {
+    present('pi', 'kimi-code');
+    expect(setUp()).toMatchObject({ 'pi:mcp': 'added', 'kimi-code:mcp': 'added' });
+    expect(rows().map(row => row.agent)).toEqual(['pi', 'kimi-code']);
+    chmodSync(fileOf('pi'), 0o000);
+    const notes = leaveAll();
+    chmodSync(fileOf('pi'), 0o600);
+
+    expect(notes).toEqual([staysLine('Pi', fileOf('pi'))]);
+    expect(rows().map(row => row.agent)).toEqual(['pi']);
+    expect(read('kimi-code')).not.toContain('"archive"');
   });
 });
 

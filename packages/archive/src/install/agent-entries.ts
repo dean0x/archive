@@ -924,6 +924,8 @@ function removeRow(call: Call, row: MachineEntry): Result<Removed> {
   if (found.ok && found.value === undefined) return ok('gone');
   if (way.store === 'command') return removeByProgram(call, way, row);
   if (!stillLast(call.home)) return ok('listed');
+  // A file that can not be read stays, so that the other files are still done. A failed write is an error.
+  if (!readGuarded(row.file).ok) return ok('stays');
   if (way.store === 'file') {
     const whole = removeOwn(row.file, ownBytes(way, row.text));
     if (!whole.ok) return whole;
@@ -939,7 +941,8 @@ function removeRow(call: Call, row: MachineEntry): Result<Removed> {
   const done = removeFromFile(row.file, bytes => row.kind === 'mcp'
     ? removeMember(bytes, way.form.path, server, row.text, way.syntax)
     : removeElement(bytes, HOOK_PATH, row.text, way.syntax));
-  if (!done.ok) return done.error.code === 'BAD_INPUT' ? ok('stays') : done;
+  // `INTERNAL`: the edit failed its own check, so nothing was written.
+  if (!done.ok) return done.error.code === 'BAD_INPUT' || done.error.code === 'INTERNAL' ? ok('stays') : done;
   switch (done.value.state) {
     case 'removed': return ok('removed');
     case 'absent': return ok('gone');

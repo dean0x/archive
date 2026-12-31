@@ -937,7 +937,8 @@ export function replaceInFile(
 
 /**
  * Remove the backup of a settings file. It goes only if it is a private file of this user, and only after the settings
- * file was read, parsed, and holds nothing of ours. So a person whose settings file is gone or broken keeps the backup.
+ * file was read, parsed, and holds nothing of ours. So a person whose settings file is gone, broken or can not be read
+ * keeps the backup.
  */
 export function removeBackup(
   path: string, holdsOurs: (bytes: Buffer) => boolean, syntax: Syntax = 'json',
@@ -945,8 +946,7 @@ export function removeBackup(
   const present = statPath(`${path}${BACKUP_SUFFIX}`);
   if (present.ok && present.value === undefined) return ok('absent');
   const opened = openFile(path);
-  if (!opened.ok) return opened;
-  if ('state' in opened.value) return ok('kept');
+  if (!opened.ok || 'state' in opened.value) return ok('kept');
   const { target, file } = opened.value;
   if (file === undefined || 'state' in documentOf(file.bytes, syntax) || holdsOurs(file.bytes)) return ok('kept');
   const backup = `${target}${BACKUP_SUFFIX}`;

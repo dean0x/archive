@@ -718,6 +718,7 @@ describe('a change of the file', () => {
     ['the folder is open to others', () => chmodSync(folder, 0o777)],
     ['the backup is open to others', () => chmodSync(backup, 0o644)],
     ['the backup has a second name', () => linkSync(backup, join(home, 'second'))],
+    ['the settings file can not be opened', () => chmodSync(file, 0o000)],
   ])('keeps the backup when %s', (_name, damage) => {
     plant(BEFORE);
     plantBackup('the first state');
