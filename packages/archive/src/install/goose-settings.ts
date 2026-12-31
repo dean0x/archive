@@ -204,8 +204,8 @@ export function judgeGooseSettings(bytes: Buffer): SettingsCheck {
 function settingsFiles(env: NodeJS.ProcessEnv, home: string): readonly string[] | undefined {
   // Goose takes an empty value as no value.
   const set = (name: string): string | undefined => env[name] === '' ? undefined : env[name];
-  const root = set('GOOSE_PATH_ROOT');
-  if (root !== undefined) return isHomePath(root) ? [join(root, 'config', 'config.yaml')] : undefined;
+  const moved = set('GOOSE_PATH_ROOT');
+  if (moved !== undefined) return isHomePath(moved) ? [join(moved, 'config', 'config.yaml')] : undefined;
   const xdg = set('XDG_CONFIG_HOME');
   if (xdg !== undefined && !isHomePath(xdg)) return undefined;
   const folders = [...xdg === undefined ? [] : [xdg], join(home, '.config')];
