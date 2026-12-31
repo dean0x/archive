@@ -28,6 +28,7 @@ The call runs with no tools, no hooks and no MCP servers, and Claude Code stores
 - Of the other agents, it also replaces a long block of encoded data with a marker.
 - Of the other agents, it drops a tool result with no known call. It also drops the output that a tool brings back from an earlier command, if it can not tie the output to that command.
 - Of Codex, it does not store the output of a script that can bring back earlier output. Of Kimi Code, it does not store the output of a `!` command that moved to the background.
+- [OpenCode and Goose](opencode-goose.md) are not in use yet. When a later version turns them on and a stored session of Goose or OpenCode 1.x moves to another project, the archive goes on to store it in the first project, also the text from the other project. `archive forget <session id>` removes it.
 - A Codex message can hold the text that you selected in an editor. If that text is of a secret file, or of a file that the message does not name, the archive drops it, with the list of open tabs. Your own words stay.
 - The text of each event has a limit. See [What the archive stores of each event](recall.md#what-the-archive-stores-of-each-event).
 - The archive keeps every session until you remove it. To expire sessions older than a number of days, set `retention_days` in `archive/config.json` inside the store. The capture worker checks once a day. A value of 0 or no value keeps every session.
