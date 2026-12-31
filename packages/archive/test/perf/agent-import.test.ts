@@ -12,6 +12,7 @@ import { meterUrl, readMeters, recordWorkersUrl, workersEndedWithin } from '../.
 import { packRollout, rolloutLine, thread, writeLargeRollout } from '../../../../tests/helpers/codex-rollout.js';
 import type { LargeRollout } from '../../../../tests/helpers/codex-rollout.js';
 import { coverAllAgents } from '../../src/agents/decision.js';
+import { MAX_PLAIN_BYTES } from '../../src/agents/lines.js';
 import { workerEnv } from '../../src/capture/spawn.js';
 import { checkActiveProject } from '../../src/project.js';
 import { scanAllHeaders } from '../../src/store/headers.js';
@@ -27,8 +28,8 @@ const IMPORT_BYTES = STRICT ? 300 * MB : 6 * MB;
 const LARGE_BYTES = STRICT ? 1024 * MB : 10 * MB;
 /** The least events of the large session of a strict run. */
 const LARGE_EVENTS = 500_000;
-/** The strict run also reads a `.zst` session just below the most plain bytes that the reader takes. */
-const PACKED_SIZES = STRICT ? [LARGE_BYTES, 250 * MB] : [LARGE_BYTES];
+/** The strict run reads a `.zst` session just below the most plain bytes that the reader takes, and one that it refuses. */
+const PACKED_SIZES = STRICT ? [250 * MB, LARGE_BYTES] : [LARGE_BYTES];
 
 const RATE_LEAST_MB_S = 5;
 const RSS_LIMIT_MB = 300;
@@ -212,8 +213,8 @@ it(`reads a Codex session of ${LARGE_BYTES / MB} MB once, then none of it, then 
   }
 }, TEST_TIMEOUT_MS);
 
-it.each(PACKED_SIZES.map(size => [size / MB, size] as const))(
-  'reads a Codex session of %i MB in its .zst form in one pass', async (_megabytes, size) => {
+it.each(PACKED_SIZES.map(size => [size > MAX_PLAIN_BYTES ? 'refuses' : 'reads', size / MB, size] as const))(
+  '%s a Codex session of %i MB in its .zst form in one pass', async (_verb, _megabytes, size) => {
     needDisk();
     const aside = realpathSync(mkdtempSync(join(homedir(), 'plain-rollout-')));
     try {
@@ -228,7 +229,7 @@ it.each(PACKED_SIZES.map(size => [size / MB, size] as const))(
         `plain=${mb(made.bytes)}, packed=${mb(packedBytes)}, events=${made.events}, stored=${stored().events}, ` +
         `passes over the file=${(run.sourceBytes / packedBytes).toFixed(1)}`);
       ended(run);
-      expect.soft(stored().events, 'stored events').toBe(made.events);
+      expect.soft(stored().events, 'stored events').toBe(size > MAX_PLAIN_BYTES ? 0 : made.events);
       strictly(run.sourceBytes / packedBytes, ONE_PASS_FACTOR, 'passes over the file');
       strictly(run.rssMb, RSS_LIMIT_MB, 'peak memory in MB');
     } finally {
