@@ -236,6 +236,35 @@ describe('a group write', () => {
     expectWhole(ids);
   });
 
+  /** Each failure leaves at least one header above `published`. */
+  const LEFT_ABOVE: readonly (readonly [string, readonly SessionId[], () => unknown])[] = [
+    ['a group write whose last flush of the folder fails', [FIRST, SECOND, THIRD], () => writeGroup(p, members([FIRST, SECOND, THIRD]), {
+      onStep: step => { if (step === 'source') disk.failNext = 'folder'; },
+    })],
+    ['a group write that can not publish', [FIRST, SECOND, THIRD], () => writeGroup(p, members([FIRST, SECOND, THIRD]), {
+      onStep: step => { if (step === 'publish') disk.failNext = 'any'; },
+    })],
+    ['a single write that can not publish', [FIRST], () => writeBatch(p, fixtureBatch(FIRST, 0, 2), {
+      onStep: step => { if (step === 'publish') disk.failNext = 'any'; },
+    })],
+    ['a single write that throws before it publishes', [FIRST], () => writeBatch(p, fixtureBatch(FIRST, 0, 2), {
+      onStep: step => { if (step === 'publish') throw new Error('invented'); },
+    })],
+  ];
+
+  it.each(LEFT_ABOVE)('no write gives a capture_seq again after %s, and the repair opens the store', (_name, ids, fail) => {
+    fail();
+
+    expect(writeBatch(p, fixtureBatch(FOURTH, 0, 2))).toEqual(err('IO_ERROR'));
+    expect(writeGroup(p, members([FOURTH]))).toEqual(err('IO_ERROR'));
+    expect(findHeader(p, FOURTH).ok).toBe(false);
+    expect(state().published).toBe(0);
+    expect(listed()).toEqual([]);
+
+    nextRun([...ids, FOURTH]);
+    expectWhole([...ids, FOURTH]);
+  });
+
   it('gives a member that is tombstoned, refused or not planned its own result and writes the others', () => {
     unwrap(refuseSession(p, FIRST, '2026-12-14T00:00:00Z'));
     const stale: CaptureBatch = { ...fixtureBatch(THIRD, 0, 2), sourceBase: 'invented' };

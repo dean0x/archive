@@ -58,6 +58,27 @@ export function raiseRecordGeneration(p: ProjectRef): Result<void> {
   return writeState(p, { ...current.value.state, gen_record });
 }
 
+/**
+ * The projects where a write of this process left a header above `published`. The next write would give its
+ * `capture_seq` again, and two headers with one value close the store for each reader and for the repair. So no
+ * capture writes there until `repairAtStart` raised `published`. A new process starts with that repair.
+ */
+const unpublished = new Set<string>();
+
+export function hasUnpublished(p: ProjectRef): boolean {
+  return unpublished.has(p.root);
+}
+
+/** Call under the main lock, directly after a header got a new `capture_seq`. */
+export function markUnpublished(p: ProjectRef): void {
+  unpublished.add(p.root);
+}
+
+/** Call under the main lock, once no header is above `published`. */
+export function clearUnpublished(p: ProjectRef): void {
+  unpublished.delete(p.root);
+}
+
 /** Call under the main lock. The value of `published` never goes down. */
 export function publishCapture(p: ProjectRef, captureSeq: number): Result<void> {
   if (!Number.isSafeInteger(captureSeq) || captureSeq < 1) return err('BAD_INPUT');

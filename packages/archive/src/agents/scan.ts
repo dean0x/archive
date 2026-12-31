@@ -876,7 +876,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
         broken = 'INTERNAL';
         break;
       }
-      if (written.ok && written.value.failed) broken = 'IO_ERROR';
+      if (written.ok ? written.value.failed : written.error.code === 'IO_ERROR') broken = 'IO_ERROR';
       for (const [at, one] of sent.entries()) {
         const result = written.ok ? written.value.results[at] : written;
         if (result === undefined) {

@@ -10,7 +10,7 @@ import { listSessionFiles, scanAllHeaders, writeHeader } from './headers.js';
 import type { SessionFile } from './headers.js';
 import { readTail } from './jsonl.js';
 import { pathsForHeader, sessionMonthPath } from './paths.js';
-import { publishCapture, raiseRecordGeneration, readState, readStateOrNew, writeState } from './state.js';
+import { clearUnpublished, publishCapture, raiseRecordGeneration, readState, readStateOrNew, writeState } from './state.js';
 import { readTombstones } from './tombstones.js';
 import { LOCK_WAIT_MS, NO_INDEXER, lockOptions, runIndexer, timeLeft } from './writer.js';
 import type { CaptureOptions, Indexer } from './writer.js';
@@ -253,6 +253,7 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
     if (!publish.ok) return publish;
     published = highest;
   }
+  clearUnpublished(p);
 
   const headers = repairHeaders(p, live, published, deadline, progress);
   if (!headers.ok) return headers;

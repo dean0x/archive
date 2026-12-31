@@ -18,7 +18,10 @@ import type { EventTail } from './jsonl.js';
 import { pathsForHeader } from './paths.js';
 import type { SessionPaths } from './paths.js';
 import { coveredSeq, readSource, sourceDigest, writeSource } from './sources.js';
-import { publishCapture, raiseRecordGeneration, readState, readStateOrNew, writeState } from './state.js';
+import {
+  clearUnpublished, hasUnpublished, markUnpublished, publishCapture, raiseRecordGeneration, readState, readStateOrNew,
+  writeState,
+} from './state.js';
 import { appendTombstone, readTombstones } from './tombstones.js';
 
 export { LOCK_WAIT_MS };
@@ -399,7 +402,17 @@ function closeRecord(p: ProjectRef, plan: Plan, header: SessionHeader, step: Ste
     if (!source.ok) return source;
   }
   step('header');
-  return plan.quiet ? ok(undefined) : writeHeader(p, header, sync);
+  if (plan.quiet) return ok(undefined);
+  const written = writeHeader(p, header, sync);
+  if (written.ok && plan.publishing) markUnpublished(p);
+  return written;
+}
+
+/** Step 6. `captureSeq` is the highest value that this hold gave to a header. */
+function publish(p: ProjectRef, captureSeq: number): Result<void> {
+  const published = publishCapture(p, captureSeq);
+  if (published.ok) clearUnpublished(p);
+  return published;
 }
 
 const batchResult = (plan: Plan, header: SessionHeader, index: IndexOutcome): BatchResult => ({
@@ -408,6 +421,7 @@ const batchResult = (plan: Plan, header: SessionHeader, index: IndexOutcome): Ba
 });
 
 function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options: CaptureOptions, consent?: () => boolean): Result<BatchResult> {
+  if (hasUnpublished(p)) return err('IO_ERROR');
   const step = stepsOf(options, batch.sessionId);
   const begun = begin(p, batch, step);
   if (!begun.ok) return begun;
@@ -441,7 +455,7 @@ function capture(p: ProjectRef, batch: CaptureBatch, deadline: Deadline, options
   if (!closed.ok) return closed;
   step('publish');
   if (plan.publishing) {
-    const published = publishCapture(p, plan.updated.capture_seq);
+    const published = publish(p, plan.updated.capture_seq);
     if (!published.ok) return published;
   }
   options.pause?.('published');
@@ -523,6 +537,7 @@ function writePhase<Member extends Planned>(
 function captureGroup(
   p: ProjectRef, members: readonly GroupMember[], deadline: Deadline, options: GroupOptions,
 ): Result<GroupResult> {
+  if (hasUnpublished(p)) return err('IO_ERROR');
   // A new state would need the key of each side file to be stored first, so a group needs a stored one.
   const stored = readState(p);
   if (!stored.ok) return stored;
@@ -592,7 +607,7 @@ function captureGroup(
 
   for (const { step } of live) step('publish');
   if (captureSeq > state.value.published) {
-    const published = publishCapture(p, captureSeq);
+    const published = publish(p, captureSeq);
     if (!published.ok) return failed(published);
   }
   options.pause?.('published');
