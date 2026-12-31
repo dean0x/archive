@@ -62,7 +62,13 @@ export interface SessionHead {
   readonly startedAt: string;
   /** The sessions that it comes from: the one that started it, and the one that it is a copy of. */
   readonly parents: readonly string[];
+  /** Set if it names a parent in a form that gives no id, so that its origin is not known. */
+  readonly unnamedParent?: true;
 }
+
+/** The parents of a session that names one at most. `named` is true if it names one, `id` is null if that gives no id. */
+const oneParent = (named: boolean, id: string | null): Pick<SessionHead, 'parents' | 'unnamedParent'> =>
+  (id !== null ? { parents: [id] } : { parents: [], ...(named ? { unnamedParent: true as const } : {}) });
 
 export interface AgentReader {
   readonly agent: AgentKey;
@@ -210,8 +216,8 @@ const piReader = (agent: AgentKey): AgentReader => ({
     if (file === undefined) return err('BAD_INPUT');
     const header = readPiSession(file.path, key);
     if (!header.ok) return header;
-    const { nativeId, cwd, startedAt, parentId } = header.value;
-    return ok({ nativeId, folder: cwd, startedAt, parents: parentId === null ? [] : [parentId] });
+    const { nativeId, cwd, startedAt, forked, parentId } = header.value;
+    return ok({ nativeId, folder: cwd, startedAt, ...oneParent(forked, parentId) });
   },
   source(session, key) {
     const [file] = session.files;
@@ -255,8 +261,8 @@ const kimiReader = (agent: AgentKey): AgentReader => ({
     if (file === undefined) return err('BAD_INPUT');
     const facts = readKimiSession(file.path, key, file.place);
     if (!facts.ok) return facts;
-    const { nativeId, cwd, startedAt, forkedFrom } = facts.value;
-    return ok({ nativeId, folder: cwd, startedAt, parents: forkedFrom === null ? [] : [forkedFrom] });
+    const { nativeId, cwd, startedAt, forked, forkedFrom } = facts.value;
+    return ok({ nativeId, folder: cwd, startedAt, ...oneParent(forked, forkedFrom) });
   },
   source(session, key) {
     const [file] = session.files;

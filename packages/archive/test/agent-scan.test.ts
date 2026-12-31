@@ -858,6 +858,63 @@ describe('the scan', () => {
       expect([stored(1, 2, 3), counts(report)?.waiting]).toEqual([[false, false, false], 3]);
     });
 
+    const jsonLines = (rows: readonly unknown[]): string => rows.map(row => `${JSON.stringify(row)}\n`).join('');
+
+    /** A session file of Pi. `parent` is the path of the file that the header names as its parent. */
+    function piSession(home: string, id: string, parent?: string): void {
+      const folder = join(home, 'sessions');
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, `2026-12-21T09-00-00-000Z_${id}.jsonl`), jsonLines([
+        { type: 'session', version: 3, id, timestamp: AFTER, cwd: p.root, ...(parent === undefined ? {} : { parentSession: parent }) },
+        { type: 'message', id: 'a1', parentId: null, timestamp: AFTER, message: { role: 'user', content: `Invented ${id}.` } },
+      ]));
+    }
+
+    /** A session folder of Kimi Code with its line in the index. `parent` is the text of `forkedFrom`. */
+    function kimiSession(home: string, id: string, parent?: string): void {
+      const session = join(home, 'sessions', 'wd_work_6eda004cb6f1', id);
+      const time = Date.parse(AFTER);
+      mkdirSync(join(session, 'agents', 'main'), { recursive: true });
+      writeFileSync(join(session, 'state.json'), JSON.stringify(
+        { id, version: 2, cwd: p.root, createdAt: time, ...(parent === undefined ? {} : { forkedFrom: parent }) }));
+      writeFileSync(join(session, 'agents', 'main', 'wire.jsonl'), jsonLines([
+        { type: 'metadata', protocol_version: '1.5', created_at: time },
+        {
+          type: 'context.append_message', agentId: 'main', time,
+          message: { role: 'user', content: [{ type: 'text', text: `Invented ${id}.` }], origin: { kind: 'user' } },
+        },
+      ]));
+      appendFileSync(join(home, 'session_index.jsonl'), jsonLines([{ sessionId: id, sessionDir: session, workDir: p.root }]));
+    }
+
+    const piFile = (id: string): string => `/invented/2026-12-21T09-00-00-000Z_${id}.jsonl`;
+
+    it.each([
+      ['pi', 'PI_CODING_AGENT_DIR', piSession, '/invented/notes.jsonl', piFile],
+      ['kimi-code', 'KIMI_CODE_HOME', kimiSession, 'no such/id', (id: string) => id],
+    ] as const)('lets a %s fork wait for init if its parent gives no id, and a fork of that fork', async (
+      name, variable, session, noId, naming,
+    ) => {
+      const home = join(outside, name);
+      const agent = unwrap(parseAgentKey(name));
+      session(home, 'one');
+      session(home, 'two', noId);
+      session(home, 'three', naming('two'));
+      session(home, 'four', naming('one'));
+      session(home, 'five', naming('five'));
+      const table = activeIn(name);
+      const own = { table, env: { ...env(), [variable]: home } };
+      const held = (): boolean[] => ['one', 'two', 'three', 'four', 'five'].map(id => findHeader(p, idOf(id, agent)).ok);
+      firstWorker(table);
+
+      const report = await run(own);
+
+      expect([held(), counts(report, name)?.waiting]).toEqual([[true, false, false, true, false], 3]);
+      init(table);
+      await run(own);
+      expect(held()).toEqual([true, true, true, true, true]);
+    });
+
     it('takes a stored origin as joined, with no look at what it comes from', async () => {
       await agentSession(p, { agent: 'codex', nativeId: thread(2), rows: [said('Invented request.')], startedAt: BEFORE });
       mine(1, { at: BEFORE });

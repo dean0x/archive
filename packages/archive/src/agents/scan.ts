@@ -256,7 +256,9 @@ function verdict(round: Round, agent: Agent, head: SessionHead): Result<'todo' |
     decide(round.decision, { agent: agent.reader.agent, start, estimated: false, parent }) === 'join';
   // A session that joins with an unknown origin needs no look at its origins.
   if (joins(head.startedAt, 'unknown')) return ok('todo');
-  if (!joins(head.startedAt, 'none')) return ok('waiting');
+  // Without `init` a session joins only if it is new and it gives the id of each parent that it names.
+  const mayJoin = (of: SessionHead): boolean => joins(of.startedAt, 'none') && of.unnamedParent !== true;
+  if (!mayJoin(head)) return ok('waiting');
   let level = head.parents;
   for (let depth = 0; depth < MAX_FORGET_DEPTH && level.length > 0; depth += 1) {
     const next = new Set<string>();
@@ -264,7 +266,7 @@ function verdict(round: Round, agent: Agent, head: SessionHead): Result<'todo' |
       const origin = originOf(round, agent, nativeId);
       if (!origin.ok) return origin;
       if (origin.value === 'stored') continue;
-      if (origin.value === 'unknown' || !joins(origin.value.startedAt, 'none')) return ok('waiting');
+      if (origin.value === 'unknown' || !mayJoin(origin.value)) return ok('waiting');
       for (const from of origin.value.parents) next.add(from);
     }
     level = [...next];

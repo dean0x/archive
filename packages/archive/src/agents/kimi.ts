@@ -77,7 +77,9 @@ export interface KimiSession {
   readonly nativeId: string;
   readonly cwd: string;
   readonly startedAt: string;
-  /** The session that this one is a copy of. Its records are older than this session. */
+  /** True if the state names a session that this one is a copy of. */
+  readonly forked: boolean;
+  /** The id of that session, if the name is one. Its records are older than this session. */
   readonly forkedFrom: string | null;
 }
 
@@ -177,7 +179,7 @@ export function readKimiSession(path: string, key: Buffer, place: string): Resul
   if (cwd === undefined || folders.size !== 1) return err('BAD_INPUT');
   const forkedFrom = textOf(state['forkedFrom']);
   return ok({
-    nativeId: file.nativeId, cwd, startedAt,
+    nativeId: file.nativeId, cwd, startedAt, forked: forkedFrom !== undefined,
     forkedFrom: forkedFrom === undefined || forkedFrom === file.nativeId || !SESSION_ID.test(forkedFrom) ? null : forkedFrom,
   });
 }
