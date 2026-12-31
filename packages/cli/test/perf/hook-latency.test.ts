@@ -16,6 +16,7 @@ import { activeBin } from '../../../../tests/helpers/active-bin.js';
 import { NOTE, withNotes } from '../../../../tests/helpers/agent-notes.js';
 import { servedProject } from '../../../../tests/helpers/agent-server.js';
 import { emptyRoot, initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
+import { workersEnded } from '../../../../tests/helpers/built-bin.js';
 import { installFakeAgents } from '../../../../tests/helpers/fake-agent.js';
 import { SESSION } from '../../../../tests/helpers/capture-batch.js';
 import { transcriptPath } from '../../../../tests/helpers/claude-payload.js';
@@ -53,7 +54,8 @@ const NOOP_TEST_TIMEOUT_MS = (WARM_RUNS + 2) * SPAWN_KILL_MS;
 const SPAWN_TEST_TIMEOUT_MS = (WARM_RUNS + 1) * (IDLE_LIMIT_MS + SPAWN_KILL_MS) + IDLE_LIMIT_MS + SPAWN_KILL_MS;
 
 const roots: string[] = [];
-afterEach(() => {
+afterEach(async () => {
+  await workersEnded();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true });
 });
 

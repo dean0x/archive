@@ -1,12 +1,11 @@
-import { existsSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { rmSync } from 'node:fs';
 import { checkActiveProject } from '@internal/archive';
-import { ERROR_MESSAGES, NAMES } from '@internal/contract';
+import { ERROR_MESSAGES } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { afterEach, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
-import { runBuiltCommand, runBuiltHook, waitFor } from '../../../tests/helpers/built-bin.js';
+import { runBuiltCommand, runBuiltHook, waitFor, workersEnded } from '../../../tests/helpers/built-bin.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
@@ -14,8 +13,6 @@ import { turn, writeSession } from '../../../tests/helpers/worker-fixture.js';
 /** AC-2: a turn is a hit of recall search within 5 s of its Stop hook. */
 const AC2_SEARCH_LIMIT_MS = 5_000;
 const START_WAIT_MS = 10_000;
-/** The time that a worker needs to end after the last item, and that a cleanup waits for. */
-const WORKER_EXIT_LIMIT_MS = 3_000;
 
 /** One word that only this session holds. It is no secret: it stands for any text of a session. */
 const MARKER = ['quokka', 'lantern', '7731'].join('');
@@ -30,10 +27,8 @@ function newProject(): ProjectRef {
 
 afterEach(async () => {
   // Let each worker finish before its project folder goes.
-  for (const root of roots.splice(0)) {
-    await waitFor(() => !existsSync(join(root, NAMES.dataDir, NAMES.archiveDir, NAMES.workerPid)), WORKER_EXIT_LIMIT_MS);
-    rmSync(root, { recursive: true });
-  }
+  await workersEnded();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true });
 });
 
 function stopWithMarker(p: ProjectRef): number {

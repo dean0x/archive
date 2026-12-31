@@ -6,7 +6,7 @@ import { ADD_MAX_INPUT_BYTES, ERROR_MESSAGES, NAMES } from '@internal/contract';
 import type { ErrorCode, ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PROJECT_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { builtBin } from '../../../tests/helpers/built-bin.js';
+import { builtBin, recordWorkersUrl, workersEnded } from '../../../tests/helpers/built-bin.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { sessionIdFor } from '../../archive/src/agents/identity.js';
 import { forgetSessions } from '../../archive/src/forget.js';
@@ -28,7 +28,9 @@ beforeEach(() => {
   root = initializedRoot(false);
   p = unwrap(checkActiveProject(root));
 });
-afterEach(() => {
+afterEach(async () => {
+  // `add` starts a worker that it does not wait for.
+  await workersEnded();
   rmSync(root, { recursive: true, force: true });
   for (const dir of others.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -42,7 +44,7 @@ interface Run {
 /** A command of the built bin with this input. The command can close its input before the end of it. */
 function cli(args: readonly string[], input: Buffer | string = '', env: NodeJS.ProcessEnv = {}): Promise<Run> {
   return new Promise(resolve => {
-    const child = execFile(process.execPath, [builtBin, ...args],
+    const child = execFile(process.execPath, ['--import', recordWorkersUrl(), builtBin, ...args],
       { cwd: root, env: { ...process.env, ...env }, timeout: 60_000, killSignal: 'SIGKILL' },
       (failure, stdout, stderr) => resolve({
         status: failure === null ? 0 : typeof failure.code === 'number' ? failure.code : null, stdout, stderr,

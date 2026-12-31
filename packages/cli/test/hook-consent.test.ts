@@ -3,9 +3,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOOK_EVENTS, NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
-import { expect, it } from 'vitest';
+import { afterAll, expect, it } from 'vitest';
 import { initializedRoot, OTHER_ID, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
-import { reportSync } from '../../../tests/helpers/built-bin.js';
+import { recordWorkersUrl, reportSync, workersEnded } from '../../../tests/helpers/built-bin.js';
 import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { runGit } from '../../../tests/helpers/git.js';
@@ -40,8 +40,12 @@ function hook(event: HookEvent, env: NodeJS.ProcessEnv, source?: string, nodeArg
     hook_event_name: event, session_id: sessionId, source, agent_id: event === 'SubagentStop' ? 'a1' : null,
     transcript_path: transcriptPath(sessionId),
   });
-  return spawnWithStdin(process.execPath, ['--no-experimental-sqlite', ...nodeArgs, bin, 'hook', event], { input, env });
+  const flags = ['--no-experimental-sqlite', '--import', recordWorkersUrl(), ...nodeArgs];
+  return spawnWithStdin(process.execPath, [...flags, bin, 'hook', event], { input, env });
 }
+
+// The test home, with every project of this file, goes after the last test.
+afterAll(workersEnded);
 
 it.each(HOOK_EVENTS)('queues no work on an unmarked managed %s', event => {
   const { archive, env } = setup(true);
