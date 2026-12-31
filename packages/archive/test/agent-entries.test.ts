@@ -17,9 +17,10 @@ import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { coverNewAgents } from '../src/agents/decision.js';
 import { AGENT_TABLE } from '../src/agents/table.js';
-import { entryNotes, entryReport, leaveMachine, setUpEntries } from '../src/install/agent-entries.js';
+import { entryNotes, entryReport, hasEntryFolder, leaveMachine, setUpEntries } from '../src/install/agent-entries.js';
 import type { EntryOutcome, SetupOptions } from '../src/install/agent-entries.js';
 import { install, uninstall } from '../src/install/install.js';
+import { joinAgents } from '../src/install/join-agents.js';
 import * as gitModule from '../src/git.js';
 import { listProject, readMachineFile, setEntry, unlistProject } from '../src/install/machine-file.js';
 import { checkActiveProject } from '../src/project.js';
@@ -1393,6 +1394,24 @@ describe('the entry of OpenCode', () => {
     ] });
   });
 
+  it('takes the row of our entry in config.json, and puts it back there', () => {
+    ocWrite(`{"mcp":{"archive":${ocText()}}}\n`, 'config.json');
+    ocWrite('{}\n');
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'adopted' });
+    writeFileSync(ocFile('config.json'), '{}\n');
+    expect(ocRun({ putBack: true })).toEqual({ 'opencode:mcp': 'added' });
+    expect([JSON.parse(ocRead('config.json')).mcp.archive, ocRead(), rows().length]).toEqual([ocValue(), '{}\n', 1]);
+  });
+
+  it('takes over the backup of a run that stopped before its row, of a file with comments', () => {
+    ocWrite(PERSONAL);
+    ocRun();
+    rmSync(join(home, NAMES.machineDir, NAMES.machineFile));
+    unwrap(listProject(project, home));
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'adopted' });
+    expect(rows()[0]?.backup).toBe(`${ocFile()}.archive-backup`);
+  });
+
   it('puts no text of the settings into a result or a note', () => {
     const PRIVATE = 'invented-private-words';
     const content = `// ${PRIVATE}\n{ "note": "${PRIVATE}", }\n`;
@@ -1401,5 +1420,346 @@ describe('the entry of OpenCode', () => {
     writeFileSync(ocFile(), `{"mcp":{"archive":{"command":"${PRIVATE}"}}} // ${PRIVATE}`);
     seen.push(ocRun({ putBack: true }), ocReport(), leaveAll({ table: OPENCODE_ONLY }));
     expect(JSON.stringify(seen).includes(PRIVATE)).toBe(false);
+  });
+});
+
+const GOOSE_ONLY = fixedTable('goose');
+const gooseDir = (base = home): string => join(base, '.agents/plugins/archive');
+const gooseFile = (base = home): string => join(gooseDir(base), '.mcp.json');
+const gooseText = (nodePath = node): string => mcpText('goose', nodePath);
+const gooseBytes = (nodePath = node): string => `{"mcpServers":{"archive":${gooseText(nodePath)}}}\n`;
+/** The session store of Goose, which proves that Goose is on the machine. */
+const gooseHere = (base = home, sessions = '.local/share/goose/sessions'): void => {
+  mkdirSync(join(base, sessions), { recursive: true });
+  writeFileSync(join(base, sessions, 'sessions.db'), '');
+};
+const gooseRun = (over: Parameters<typeof options>[0] = {}) => setUp({ table: GOOSE_ONLY, ...over });
+const gooseReport = (over: Parameters<typeof options>[0] = {}) =>
+  entryReport(project, options({ table: GOOSE_ONLY, ...over }));
+const gooseLine = (file: string): string => `add this to ${file}: ${gooseBytes().trim()}`;
+const gooseWrite = (content: string, name = '.mcp.json'): void => {
+  mkdirSync(gooseDir(), { recursive: true, mode: 0o755 });
+  writeFileSync(join(gooseDir(), name), content);
+};
+const modeOf = (path: string): number => statSync(path).mode & 0o777;
+const turnedOff = (...off: string[]): void => {
+  const path = join(project.storeDir, 'archive', NAMES.agentsFile);
+  const decision = JSON.parse(readFileSync(path, 'utf8')) as object;
+  writeFileSync(path, JSON.stringify({ ...decision, off }), { mode: 0o600 });
+};
+
+describe('the entry of Goose, a file of our own', () => {
+  it('is not made when Goose is not on the machine, also with a folder `.agents`', () => {
+    mkdirSync(join(home, '.agents/plugins'), { recursive: true });
+    const before = snapshot();
+    expect(gooseRun()).toEqual({ 'goose:mcp': 'no-folder' });
+    expect([snapshot(), readdirSync(join(home, '.agents/plugins')), rows()]).toEqual([before, [], []]);
+    expect(gooseReport()).toEqual({ words: { goose: { mcp: 'none' } }, notes: [] });
+    mkdirSync(gooseDir());
+    expect(hasEntryFolder('goose', options().env, home)).toBe(false);
+  });
+
+  it('is made in private folders, and nothing else in a shared folder or in Goose changes', () => {
+    gooseHere();
+    mkdirSync(join(home, '.agents'));
+    chmodSync(join(home, '.agents'), 0o755);
+    mkdirSync(join(home, '.config/goose'), { recursive: true });
+    writeFileSync(join(home, '.config/goose/config.yaml'), 'extensions: {}\n');
+    writeFileSync(join(home, '.agents/notes.md'), 'mine');
+    /** The files of Goose and of the shared folder, without ours. */
+    const others = () => Object.entries(snapshot())
+      .filter(([path]) => /^\/\.(?:agents|config)\//u.test(path) && !path.includes('/plugins/archive/'));
+    const before = others();
+    expect(before).toHaveLength(2);
+
+    expect(gooseRun()).toEqual({ 'goose:mcp': 'added' });
+
+    expect(others()).toEqual(before);
+    expect(readdirSync(join(home, '.agents/plugins'))).toEqual(['archive']);
+    expect([modeOf(join(home, '.agents')), modeOf(join(home, '.agents/plugins')), modeOf(gooseDir()), modeOf(gooseFile())])
+      .toEqual([0o755, 0o700, 0o700, 0o600]);
+    expect([readdirSync(gooseDir()), readFileSync(gooseFile(), 'utf8')]).toEqual([['.mcp.json'], gooseBytes()]);
+    expect(rows()).toEqual([
+      { agent: 'goose', kind: 'mcp', way: 'file', file: gooseFile(), text: gooseText(), backup: null },
+    ]);
+    expect(gooseReport()).toEqual({ words: { goose: { mcp: 'ours' } }, notes: [] });
+  });
+
+  it('is made below the folder that GOOSE_PATH_ROOT names, and below HOME when it is empty', () => {
+    const root = scratch('goose-');
+    gooseHere(root, 'data/sessions');
+    expect(gooseRun({ vars: { GOOSE_PATH_ROOT: root } })).toEqual({ 'goose:mcp': 'added' });
+    expect([readFileSync(gooseFile(root), 'utf8'), existsSync(join(home, '.agents'))]).toEqual([gooseBytes(), false]);
+
+    rmSync(join(home, NAMES.machineDir, NAMES.machineFile));
+    unwrap(listProject(project, home));
+    gooseHere();
+    expect(gooseRun({ vars: { GOOSE_PATH_ROOT: '' } })).toEqual({ 'goose:mcp': 'added' });
+    expect(existsSync(gooseFile())).toBe(true);
+  });
+
+  it('has no place with a bad value of GOOSE_PATH_ROOT', () => {
+    gooseHere();
+    const vars = { GOOSE_PATH_ROOT: 'not/absolute' };
+    expect(gooseRun({ vars })).toEqual({ 'goose:mcp': 'no-place' });
+    expect(existsSync(join(home, '.agents'))).toBe(false);
+    expect(gooseReport({ vars }).notes).toEqual([
+      `Goose has no known settings place, so it gets no entry. To add it, ${gooseLine('its .mcp.json')}`,
+    ]);
+  });
+
+  it.each<[string, () => void]>([
+    ['`.agents` is writable by others', () => {
+      mkdirSync(join(home, '.agents'));
+      chmodSync(join(home, '.agents'), 0o777);
+    }],
+    ['`plugins` is a file', () => {
+      mkdirSync(join(home, '.agents'));
+      writeFileSync(join(home, '.agents/plugins'), '');
+    }],
+    ['`archive` is a link', () => {
+      mkdirSync(join(home, '.agents/plugins'), { recursive: true });
+      symlinkSync(scratch('elsewhere-'), gooseDir());
+    }],
+    ['`archive` is writable by others', () => {
+      mkdirSync(gooseDir(), { recursive: true });
+      chmodSync(gooseDir(), 0o777);
+    }],
+  ])('is not made when %s, and doctor gives the line', (_name, spoil) => {
+    gooseHere();
+    spoil();
+    const before = readdirSync(home, { recursive: true, encoding: 'utf8' }).sort();
+    expect(gooseRun()).toEqual({ 'goose:mcp': 'no-way' });
+    expect([readdirSync(home, { recursive: true, encoding: 'utf8' }).sort(), rows()]).toEqual([before, []]);
+    expect(gooseReport()).toEqual({ words: { goose: { mcp: 'unknown' } }, notes: [
+      `Goose has no entry of this tool. To add it, ${gooseLine(gooseFile())}`,
+    ] });
+  });
+
+  it('follows a link of a shared folder', () => {
+    gooseHere();
+    const target = scratch('dotfiles-');
+    symlinkSync(target, join(home, '.agents'));
+    expect(gooseRun()).toEqual({ 'goose:mcp': 'added' });
+    expect(rows()[0]?.file).toBe(join(target, 'plugins/archive/.mcp.json'));
+  });
+
+  it.each<[string, () => void]>([
+    ['another file', () => gooseWrite('{}', 'plugin.json')],
+    ['a `.mcp.json` of the person', () => gooseWrite('{"mcpServers":{"archive":{"command":"mine"}}}\n')],
+    ['our bytes and another file', () => { gooseWrite(gooseBytes()); gooseWrite('{}', 'plugin.json'); }],
+    ['our server in another layout', () => gooseWrite(JSON.stringify(JSON.parse(gooseBytes()), null, 2))],
+    ['a link with our name', () => {
+      mkdirSync(gooseDir(), { recursive: true });
+      symlinkSync(file(join(scratch('t-'), 'x'), gooseBytes()), gooseFile());
+    }],
+  ])('writes nothing when `archive` holds %s', (_name, plant) => {
+    gooseHere();
+    plant();
+    const before = snapshot();
+    expect(gooseRun()).toEqual({ 'goose:mcp': 'not-ours' });
+    expect([snapshot(), rows()]).toEqual([before, []]);
+    expect(gooseReport()).toEqual({ words: { goose: { mcp: 'not-ours' } },
+      notes: ['Goose has an MCP entry named archive that is not ours. It stays as it is.'] });
+  });
+
+  it('uses an empty folder `archive`, and takes the row of a file that is exactly ours', () => {
+    gooseHere();
+    mkdirSync(gooseDir(), { recursive: true });
+    expect(gooseRun()).toEqual({ 'goose:mcp': 'added' });
+
+    rmSync(join(home, NAMES.machineDir, NAMES.machineFile));
+    unwrap(listProject(project, home));
+    expect(gooseRun()).toEqual({ 'goose:mcp': 'adopted' });
+    expect(rows()).toHaveLength(1);
+  });
+
+  it('removes only the folders that it made when the write is refused', () => {
+    gooseHere();
+    mkdirSync(join(home, '.agents'));
+    expect(gooseRun({ afterParse: () => turnedOff('goose') })).toEqual({ 'goose:mcp': 'later' });
+    expect([readdirSync(join(home, '.agents')), rows()]).toEqual([[], []]);
+  });
+
+  it('writes nothing over a file that another program made in between', () => {
+    gooseHere();
+    expect(gooseRun({ afterParse: () => writeFileSync(gooseFile(), 'theirs') })).toEqual({ 'goose:mcp': 'failed' });
+    expect([readFileSync(gooseFile(), 'utf8'), rows()]).toEqual(['theirs', []]);
+  });
+
+  /** An entry of a node that is gone now. */
+  const gooseOld = (): string => {
+    gooseHere();
+    const old = goneNode();
+    gooseRun({ source: { node: old, entry } });
+    rmSync(old);
+    return old;
+  };
+
+  it('is repaired after its program is gone, and keeps a server that the person added', () => {
+    const old = gooseOld();
+    const mine = (nodePath: string) => `{"mcpServers":{"mine":{"command":"x"},"archive":${gooseText(nodePath)}}}\n`;
+    writeFileSync(gooseFile(), mine(old));
+    expect(gooseReport().words).toEqual({ goose: { mcp: 'program-gone' } });
+    expect(gooseRun()).toEqual({ 'goose:mcp': 'repaired' });
+    expect(readFileSync(gooseFile(), 'utf8')).toBe(mine(node));
+  });
+
+  it.each<[string, () => void]>([
+    ['file', () => rmSync(gooseFile())],
+    ['folder', () => rmSync(join(home, '.agents'), { recursive: true })],
+  ])('is not put back by a worker when the person took the %s out, only by init', (_name, take) => {
+    gooseOld();
+    take();
+    const before = snapshot();
+    expect(gooseRun()).toEqual({ 'goose:mcp': 'taken-out' });
+    expect(snapshot()).toEqual(before);
+    expect(gooseReport().words).toEqual({ goose: { mcp: 'taken-out' } });
+
+    expect(gooseRun({ putBack: true })).toEqual({ 'goose:mcp': 'added' });
+    expect([readFileSync(gooseFile(), 'utf8'), rows().length]).toEqual([gooseBytes(), 1]);
+  });
+
+  it('is removed with its folder at the last project, and the shared folders stay', () => {
+    gooseHere();
+    gooseRun();
+    expect(leaveAll({ table: GOOSE_ONLY })).toEqual([]);
+    expect([readdirSync(join(home, '.agents/plugins')), rows()]).toEqual([[], []]);
+  });
+
+  it('leaves the folder when it holds another file', () => {
+    gooseHere();
+    gooseRun();
+    gooseWrite('{}', 'plugin.json');
+    expect(leaveAll()).toEqual([]);
+    expect([readdirSync(gooseDir()), rows()]).toEqual([['plugin.json'], []]);
+  });
+
+  it('takes out only our server when the person added one', () => {
+    gooseHere();
+    gooseRun();
+    writeFileSync(gooseFile(), `{"mcpServers":{"archive":${gooseText()},"mine":{"command":"x"}}}\n`);
+    expect(leaveAll()).toEqual([]);
+    expect([readFileSync(gooseFile(), 'utf8'), rows()]).toEqual(['{"mcpServers":{"mine":{"command":"x"}}}\n', []]);
+  });
+
+  it('keeps a server of ours that was changed, and says so', () => {
+    gooseHere();
+    gooseRun();
+    const changed = '{"mcpServers":{"archive":{"command":"mine"}}}\n';
+    writeFileSync(gooseFile(), changed);
+    expect(gooseReport().words).toEqual({ goose: { mcp: 'changed' } });
+    expect(gooseRun({ putBack: true })).toEqual({ 'goose:mcp': 'not-ours' });
+    expect(leaveAll()).toEqual([`The MCP entry of Goose in ${gooseFile()} was changed, so it stays.`]);
+    expect(readFileSync(gooseFile(), 'utf8')).toBe(changed);
+  });
+
+  it('puts no text of its file into a result or a note', () => {
+    const PRIVATE = 'invented-private-words';
+    gooseHere();
+    gooseWrite(`{"mcpServers":{"archive":{"command":"${PRIVATE}"}}}`);
+    const seen: unknown[] = [gooseRun(), gooseReport()];
+    rmSync(gooseFile());
+    gooseRun();
+    writeFileSync(gooseFile(), `{"mcpServers":{"archive":{"command":"${PRIVATE}"},"${PRIVATE}":{}}}`);
+    seen.push(gooseRun({ putBack: true }), gooseReport(), leaveAll());
+    expect(JSON.stringify(seen).includes(PRIVATE)).toBe(false);
+  });
+});
+
+/** What the two agents need on the machine, and the file that gets our entry. */
+const TWO = {
+  opencode: { table: OPENCODE_ONLY, there: () => { mkdirSync(ocDir(), { recursive: true }); }, at: () => ocFile() },
+  goose: { table: GOOSE_ONLY, there: () => { gooseHere(); }, at: () => gooseFile() },
+} as const;
+
+describe.each(['opencode', 'goose'] as const)('the conditions of a set up, for %s', key => {
+  const { table, there, at } = TWO[key];
+  const go = (over: Parameters<typeof options>[0] = {}, p = project) => setUp({ table, ...over }, p);
+  const here = (state: string) => ({ [`${key}:mcp`]: state });
+  const written = (): readonly unknown[] => [existsSync(at()), rows()];
+
+  it('writes nothing for an agent that is off', () => {
+    there();
+    turnedOff(key);
+    expect(go()).toEqual({});
+    expect(written()).toEqual([false, []]);
+  });
+
+  it('writes nothing for a managed project', () => {
+    there();
+    const record = join(project.root, NAMES.dataDir, NAMES.project);
+    writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, 'utf8')) as object, managed: true,
+      consent_file: join(project.root, 'consent.json') }));
+    expect(go()).toEqual({});
+    expect(written()).toEqual([false, []]);
+  });
+
+  it('writes nothing when the project is uninstalled during the work', () => {
+    there();
+    expect(go({ afterParse: () => { unwrap(uninstall(project)); } })).toEqual(here('later'));
+    expect([...written(), existsSync(join(home, '.agents'))]).toEqual([false, [], false]);
+  });
+
+  it('waits to repair a file that changed just now', () => {
+    there();
+    const old = goneNode();
+    go({ source: { node: old, entry } });
+    rmSync(old);
+    const before = readFileSync(at(), 'utf8');
+    expect(go({ now: Date.now })).toEqual(here('recent'));
+    expect(readFileSync(at(), 'utf8')).toBe(before);
+  });
+
+  it('holds the lock of the machine file while it changes a file', () => {
+    there();
+    const other = { agent: 'kimi-code', kind: 'mcp', way: 'insert', file: '/invented/a.json', text: '{}', backup: null } as const;
+    const writes: boolean[] = [];
+    expect(go({ afterParse: () => writes.push(setEntry(other, home).ok) })).toEqual(here('added'));
+    expect(writes).toEqual([false]);
+  });
+
+  it('keeps the change of another program that comes before the rename', () => {
+    there();
+    const old = goneNode();
+    go({ source: { node: old, entry } });
+    rmSync(old);
+    expect(go({ afterParse: () => writeFileSync(at(), 'theirs') })).toEqual(here('failed'));
+    expect(readFileSync(at(), 'utf8')).toBe('theirs');
+  });
+
+  it('has one entry for two projects, which stays until the last one leaves', () => {
+    there();
+    const other = newProject();
+    writeFileSync(join(other.root, NAMES.dataDir, NAMES.project), projectBytes(OTHER_ID));
+    const second = unwrap(checkActiveProject(other.root));
+    unwrap(coverNewAgents(second, 'hook', { table }));
+    unwrap(listProject(second, home));
+
+    expect([go(), go({}, second), rows().length]).toEqual([here('added'), here('kept'), 1]);
+    expect(leaveAll({ table })).toEqual([]);
+    expect([existsSync(at()), rows().length]).toEqual([true, 1]);
+    expect(leaveAll({ table }, second)).toEqual([]);
+    expect(rows()).toEqual([]);
+  });
+});
+
+describe('the release table', () => {
+  it('starts, writes and says nothing for OpenCode and Goose, which are on the machine', () => {
+    mkdirSync(ocDir(), { recursive: true });
+    mkdirSync(join(home, '.local/share/opencode'), { recursive: true });
+    writeFileSync(join(home, '.local/share/opencode/opencode.db'), '');
+    gooseHere();
+    const before = snapshot();
+
+    const joined = joinAgents(project, { env: options().env, source: { node, entry }, table: AGENT_TABLE });
+    const outcomes = setUp({ table: AGENT_TABLE });
+    const report = entryReport(project, options({ table: AGENT_TABLE }));
+
+    expect(Object.keys(outcomes).filter(name => /^(?:opencode|goose):/u.test(name))).toEqual([]);
+    expect(JSON.stringify([joined ?? null, report])).not.toMatch(/opencode|goose/iu);
+    expect([existsSync(join(home, '.agents')), readdirSync(ocDir()), rows()]).toEqual([false, [], []]);
+    expect(snapshot()).toMatchObject(before);
+    expect(fakes.calls()).toEqual([]);
   });
 });

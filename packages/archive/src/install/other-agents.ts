@@ -3,6 +3,8 @@ import { readCache } from '../agents/cache-read.js';
 import type { AgentsCache } from '../agents/cache-read.js';
 import { agentSessionCounts } from '../agents/counts.js';
 import { readDecision } from '../agents/decision-read.js';
+import { agentFound } from '../agents/found.js';
+import type { AgentFound } from '../agents/found.js';
 import { homeOf } from '../agents/served.js';
 import { AGENT_TABLE } from '../agents/table.js';
 import type { AgentRow, AgentTable } from '../agents/table.js';
@@ -10,8 +12,7 @@ import { isManagedOnDisk } from '../project.js';
 import { readHeld } from '../store/held.js';
 import type { EntryReport } from './agent-entries.js';
 import { isInstalled } from './install.js';
-import { agentFound, agentHere, otherAgentHere } from './join-agents.js';
-import type { AgentFound } from './join-agents.js';
+import { agentHere, otherAgentHere } from './join-agents.js';
 import { isListed, readMachineFile } from './machine-file.js';
 
 /**

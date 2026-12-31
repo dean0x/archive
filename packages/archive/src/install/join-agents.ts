@@ -3,10 +3,10 @@ import { agentSessionCounts } from '../agents/counts.js';
 import { coverAllAgents } from '../agents/decision.js';
 import type { DecisionWrite } from '../agents/decision.js';
 import { readDecision } from '../agents/decision-read.js';
+import { agentFound } from '../agents/found.js';
 import { homeOf } from '../agents/served.js';
-import { AGENT_TABLE, hasOtherAgent, sessionPlaces, splitPlace } from '../agents/table.js';
+import { AGENT_TABLE, hasOtherAgent } from '../agents/table.js';
 import type { AgentRow, AgentTable } from '../agents/table.js';
-import { statPath } from '../fsx.js';
 import { isManagedOnDisk } from '../project.js';
 import { MADE, hasEntryFolder, setUpEntries } from './agent-entries.js';
 import type { EntryOutcome } from './agent-entries.js';
@@ -17,24 +17,6 @@ import { listProject } from './machine-file.js';
  * The last step of `init`: the other agents of this machine join the project. It returns data only, and no step of it
  * fails `init`. A hook process never loads this module.
  */
-
-export type AgentFound = 'found' | 'not-found' | 'unknown';
-
-/**
- * Is the agent on this machine? It looks only if a folder or file is there: the part of each place before its first
- * `*`. It reads no content and lists no folder. A bad variable or a place that is not known gives `unknown`.
- */
-export function agentFound(row: AgentRow, env: NodeJS.ProcessEnv): AgentFound {
-  const places = sessionPlaces(row, env);
-  if (!places.ok || places.value === null) return 'unknown';
-  let found: AgentFound = 'not-found';
-  for (const place of places.value) {
-    const there = statPath(splitPlace(place).folder);
-    if (!there.ok) found = 'unknown';
-    else if (there.value !== undefined) return 'found';
-  }
-  return found;
-}
 
 /** Are the sessions of this agent here, or the folder that gets our entry? A place that can not be checked counts. */
 export const agentHere = (row: AgentRow, env: NodeJS.ProcessEnv, home: string): boolean =>

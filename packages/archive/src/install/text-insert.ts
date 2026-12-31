@@ -685,7 +685,7 @@ export interface FileInsertOptions extends FileChangeOptions {
 }
 
 /** A real folder of this user that others can not write, or `undefined` when there is none. */
-function ownFolder(folder: string): Result<BigIntStats | undefined> {
+export function ownFolder(folder: string): Result<BigIntStats | undefined> {
   const stat = statPath(folder);
   if (!stat.ok || stat.value === undefined) return stat;
   const own = stat.value.isDirectory() && stat.value.uid === BigInt(process.getuid?.() ?? -1) &&

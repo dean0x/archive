@@ -26,7 +26,8 @@ export interface AgentRow {
   readonly class: 1 | 2 | 3;
   /** How lessons reach the agent. `null`: not decided yet. */
   readonly wayOut: 'start-hook' | 'instructions' | 'first-search' | 'none' | null;
-  readonly mcp: 'command' | 'insert' | 'none' | null;
+  /** `file`: our entry is a file of our own. */
+  readonly mcp: 'command' | 'insert' | 'file' | 'none' | null;
   /** Our hook in the agent. `present`: the hooks that `init` installs in Claude Code. */
   readonly hook: 'present' | 'insert' | 'file' | 'none' | null;
   /** Only an active agent is read and set up. */
@@ -61,7 +62,7 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
   {
     key: 'goose', product: 'Goose',
     variables: [at('GOOSE_PATH_ROOT', 'data/sessions/sessions.db'), at('XDG_DATA_HOME', 'goose/sessions/sessions.db')],
-    place: ['.local/share/goose/sessions/sessions.db'], emptyIsUnset: true, class: 2, wayOut: 'instructions', mcp: 'insert',
+    place: ['.local/share/goose/sessions/sessions.db'], emptyIsUnset: true, class: 2, wayOut: 'instructions', mcp: 'file',
     hook: 'none', active: false,
   },
   {
