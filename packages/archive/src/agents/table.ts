@@ -50,7 +50,7 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
   {
     key: 'codex', product: 'Codex', variables: [at(NAMES.codexHomeEnv, 'sessions', 'archived_sessions')],
     place: ['.codex/sessions', '.codex/archived_sessions'], class: 2, wayOut: 'first-search', mcp: 'command', hook: 'none',
-    active: false,
+    active: true, proof: '0.180.0',
   },
   {
     key: 'opencode', product: 'OpenCode',
@@ -66,22 +66,24 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
   {
     key: 'pi', product: 'Pi',
     variables: [at('PI_CODING_AGENT_SESSION_DIR', ''), at('PI_CODING_AGENT_DIR', 'sessions')],
-    place: ['.pi/agent/sessions'], class: 2, wayOut: 'first-search', mcp: 'insert', hook: 'none', active: false,
+    place: ['.pi/agent/sessions'], class: 2, wayOut: 'first-search', mcp: 'insert', hook: 'none', active: true,
+    proof: '1.12.0',
   },
   {
     key: 'kimi-code', product: 'Kimi Code', variables: [at('KIMI_CODE_HOME', 'sessions')],
-    place: ['.kimi-code/sessions'], class: 2, wayOut: 'first-search', mcp: 'insert', hook: 'none', active: false,
+    place: ['.kimi-code/sessions'], class: 2, wayOut: 'first-search', mcp: 'insert', hook: 'none', active: true,
+    proof: '2.11.0',
   },
   {
     key: 'qwen-code', product: 'Qwen Code', variables: [at('QWEN_RUNTIME_DIR', ...QWEN), at('QWEN_HOME', ...QWEN)],
     place: QWEN.map(path => `.qwen/${path}`), class: 2, wayOut: 'start-hook', mcp: 'insert', hook: 'insert',
-    active: false,
+    active: true, proof: '0.35.0',
   },
   {
     // `GEMINI_CLI_HOME` stands for the home folder, so the folder of Gemini CLI is `.gemini` below it.
     key: 'gemini-cli', product: 'Gemini CLI', variables: [at('GEMINI_CLI_HOME', '.gemini/tmp/*/chats')],
     place: ['.gemini/tmp/*/chats'], emptyIsUnset: true, class: 2, wayOut: 'start-hook', mcp: 'insert', hook: 'insert',
-    active: false,
+    active: true, proof: '0.74.1',
   },
   {
     key: 'crush', product: 'Crush', variables: [unknownLayout('CRUSH_GLOBAL_DATA'), unknownLayout('XDG_DATA_HOME')],

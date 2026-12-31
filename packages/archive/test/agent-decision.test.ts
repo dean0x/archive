@@ -35,7 +35,7 @@ const rowOf = (key: AgentRow['key']): AgentRow => {
 const tableWith = (...keys: AgentRow['key'][]): readonly AgentRow[] => AGENT_TABLE.map(row => ({ ...row, active: keys.includes(row.key) }));
 const TWO = tableWith('claude-code', 'codex');
 /** The agents that are active in this version. */
-const ACTIVE_AGENTS: readonly AgentRow['key'][] = ['claude-code'];
+const ACTIVE_AGENTS: readonly AgentRow['key'][] = ['claude-code', 'codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli'];
 /** An agent with five passes whose row stays inactive, with the reason. */
 const HELD_BACK: Partial<Readonly<Record<AgentRow['key'], string>>> = {};
 
