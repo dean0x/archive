@@ -1513,6 +1513,10 @@ describe('the scan of an OpenCode database', () => {
     ['a resource of a server', () => message('user', [
       synthetic(`Reading MCP resource: .env (file://${env()})`), synthetic(line(VALUE)),
     ])],
+    ['the export of a session', () => message('assistant', [ran('c1', 'bash', { command: 'opencode export ses_9' }, line(VALUE))])],
+    ['a query of the program', () => message('assistant', [
+      ran('c1', 'bash', { command: 'opencode db "select data from part"' }, line(VALUE)),
+    ])],
     ['the selection of an editor', () => message('user', [
       text(`<system-reminder>Note: The user selected line 3 from "${env()}". \`\`\`${line(VALUE)}\`\`\`</system-reminder>\n`, {
         synthetic: true, metadata: { kind: 'editor_context', source: 'editor', filePath: env(), ranges: [] },

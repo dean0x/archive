@@ -736,6 +736,18 @@ describe('the scan of a Goose database', () => {
       message('assistant', [request('c1', 'developer__shell', { command: 'cat /tmp/goose_mcp_response_Xy12Ab.txt' })]);
       message('user', [response('c1', line(VALUE))]);
     }],
+    ['the export of a session', () => {
+      message('assistant', [request('c1', 'shell', { command: 'goose session export --session-id 20261228_4' })]);
+      message('user', [response('c1', line(VALUE))]);
+    }],
+    ['the database of the sessions', () => {
+      message('assistant', [request('c1', 'shell', { command: 'sqlite3 /invented/goose-root/data/sessions/sessions.db .dump' })]);
+      message('user', [response('c1', line(VALUE))]);
+    }],
+    ['a search of the data folder', () => {
+      message('assistant', [request('c1', 'shell', { command: 'grep -r gate ~/.local/share/goose' })]);
+      message('user', [response('c1', line(VALUE))]);
+    }],
     ['a search of other sessions', () => {
       message('assistant', [request('c1', 'chatrecall__chatrecall', { query: 'gate' })]);
       message('user', [response('c1', `Working Dir: /invented/other\n${line(VALUE)}`)]);

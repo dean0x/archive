@@ -348,6 +348,57 @@ describe('a call that names a file in which an agent saves output', () => {
   });
 });
 
+describe('a call that prints the sessions of the program of the agent', () => {
+  const drops = (agent: string, command: unknown): boolean =>
+    createRunningSessions(agent, {}).drops('shell', { command }, false);
+
+  it.each([
+    'opencode export ses_9', 'opencode db "select data from part"', 'opencode session export ses_9',
+    'npx -y opencode-ai export ses_9', 'bunx opencode-ai@1.2 session list', '/usr/local/bin/opencode export ses_9',
+    'C:\\Tools\\opencode.exe export ses_9', '"/invented/My Apps/opencode" export ses_9',
+    'cd /invented && OpenCode --log-level debug export ses_9', 'opencode \\\n  export ses_9', ['opencode', 'export', 'ses_9'],
+    'sqlite3 "$OPENCODE_DB" .dump', 'sqlite3 ${OPENCODE_DB} .dump',
+  ])('drops the result of the OpenCode command %j', command => {
+    expect(drops('opencode', command)).toBe(true);
+  });
+
+  it.each([
+    'goose session export --session-id 20261228_4', 'goose sessions list', 'goose schedule sessions --schedule-id a',
+    'goose chatrecall gate', '~/.local/bin/goose session list', 'goose.exe session list', ['goose', 'session', 'list'],
+    'sqlite3 /invented/goose-root/data/sessions/sessions.db .dump', 'sqlite3 sessions.db .dump',
+    'strings /invented/sessions.db-wal', 'strings /invented/sessions.db-shm', 'strings data/sessions/*.db',
+    'strings data/sessions/sessions.db*', 'grep -r gate /invented/data/sessions/*', 'grep -r gate ~/.local/share/goose',
+    'grep -r gate ~/.local/share/goose/*', 'ls $GOOSE_PATH_ROOT/data', 'cat "${GOOSE_PATH_ROOT}"/data/a',
+  ])('drops the result of the Goose command %j', command => {
+    expect(drops('goose', command)).toBe(true);
+  });
+
+  it.each([
+    'ls packages/opencode/src', 'git log -- goose.md', 'cat docs/goose/install.md', 'cd /invented/opencode && npm test',
+    'opencode --version; echo session', 'goose --version | grep session', 'opencode --version\necho export',
+    'goose --help\nls sessions', 'opencode run --session ses_1 "Go"', `goose run ${'a '.repeat(101)}session`,
+    'cat src/sessions/*.ts', 'cat src/sessions.db.md', 'export GOOSE_PATH_ROOT=/invented', 'ls ~/.local/share/goose-notes',
+  ])('keeps the result of the command %j', command => {
+    expect([drops('goose', command), drops('opencode', command)]).toEqual([false, false]);
+  });
+
+  it('judges only the program of the agent, in a script too', () => {
+    const code = 'return await tools.shell({ command: "opencode export ses_9" })';
+    const script = createRunningSessions('opencode', {}).drops('execute', { code }, false);
+
+    expect([script, drops('goose', 'opencode export ses_9'), drops('opencode', 'goose session list'), drops('pi', 'goose session list')])
+      .toEqual([true, false, false, false]);
+  });
+
+  it.each(['opencode', 'goose'])('judges a long input of the word %s in a short time', program => {
+    const command = `${program} `.repeat(Math.ceil(1_000_000 / (program.length + 1)));
+    const start = performance.now();
+
+    expect(drops(program, command)).toBe(false);
+    expect(performance.now() - start).toBeLessThan(2_000);
+  });
+});
+
 describe('a later script of a session with a script whose result is dropped', () => {
   const tools = { opencode: 'execute', goose: 'execute_typescript' } as const;
   const later = { code: 'return kept' };

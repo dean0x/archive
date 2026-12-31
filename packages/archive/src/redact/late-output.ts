@@ -115,6 +115,12 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)\.tmp[0-9a-z]{6}$/u,
     // The folder of the database, which holds each output, and of the old session files.
     /(?:^|\/)goose\/sessions(?:\/|$)/u,
+    // The database itself in any folder, and a glob for it in a folder of sessions.
+    /(?:^|\/)sessions\.db(?:-wal|-shm)?(?!\.?[\w-])/u,
+    /(?:^|\/)sessions\/(?=[^/]*[*?[{])(?:[^/]*[*?\]}]|[^/]*(?:db|wal|shm))$/u,
+    // The data folder itself, a glob in it, and a path below the variable that names its root.
+    /(?:^|\/)share\/goose(?:\/[^/*?[{]*[*?[{].*)?$/u,
+    /\$\{?goose_path_root(?!\w)/u,
   ]],
   ['opencode', [
     // The data folder: `tool-output/tool_<id>` holds the whole text of a long output, and `storage/` the old session files.
@@ -136,6 +142,8 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)opencode[^/*?[{]*[*?[{][^/]*\.db/u,
     // The data folder itself, and a glob in it.
     /(?:^|\/)share\/opencode(?:\/[^/*?[{]*[*?[{].*)?$/u,
+    // The variable that names the database.
+    /\$\{?opencode_db(?!\w)/u,
   ]],
   ['gemini-cli', [
     // `.gemini/tmp/<project>/tool-outputs/session-<id>/<tool>_<call id>.txt`
@@ -149,6 +157,20 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)session-\d{4}-\d{2}-\d{2}t\d{2}-\d{2}-[0-9a-z-]*\.jsonl?(?!\.?[\w-])/u,
   ]],
 ]);
+/**
+ * The own program of an agent and, later in the same command, a word with which it prints sessions. A path can stand
+ * before the program, but the program is not a folder of a path. `;`, `&`, `|` and a line end stop the command, and at
+ * most 200 characters stand between, so the time is linear.
+ */
+const printCommand = (program: string, words: string): RegExp => new RegExp(
+  String.raw`(?<![\w.-])${program}(?:\.exe)?(?![\w./-]|\\[\w.-])[^;&|\n\r]{0,200}?(?<![\w./\\-])(?:${words})(?![\w./-])`,
+  'iu');
+const PRINTS_SESSIONS: ReadonlyMap<string, RegExp> = new Map([
+  ['opencode', printCommand(String.raw`opencode(?:-ai)?(?:@[\w.-]+)?`, 'export|db|session')],
+  ['goose', printCommand('goose', 'sessions?|schedule|chatrecall')],
+]);
+// The escapes of a JSON text that change where a word or a command ends.
+const ESCAPES: ReadonlyMap<string, string> = new Map([['n', '\n'], ['r', '\r'], ['t', ' '], ['"', '"'], ['\\', '\\']]);
 // The entry of the tasks that says that a script of this session lost its result. No program gives this id.
 const DROPPED_SCRIPT = '*script';
 const SESSION_ID = /^\d{1,19}$/u;
@@ -271,6 +293,14 @@ function namesSavedOutput(saved: readonly RegExp[], input: unknown): boolean {
   });
 }
 
+/** True if a text of an input, at any depth, holds a command of the pattern. A backslash at a line end joins lines. */
+function namesPrintingCommand(pattern: RegExp | undefined, input: unknown): boolean {
+  if (pattern === undefined) return false;
+  const json = typeof input === 'string' ? input : JSON.stringify(input) ?? '';
+  const commands = json.replaceAll(/\\([nrt"\\])/gu, (_, escaped: string) => ESCAPES.get(escaped) ?? ' ');
+  return pattern.test(commands.replaceAll(/\\\r?\n/gu, ' '));
+}
+
 /**
  * The running sessions of a session of another agent. `stored` is its `open_tool_pairs`. Only Codex names the session
  * that a tool brings back output of, so only for it are sessions kept. For each agent, the output of a tool that no
@@ -283,9 +313,11 @@ export function createRunningSessions(agent: string, stored: Readonly<Record<str
   const unbound = UNBOUND_OUTPUT_TOOLS.get(agent);
   const script = SCRIPTS.get(agent);
   const saved = SAVED_OUTPUT.get(agent) ?? [];
+  const prints = PRINTS_SESSIONS.get(agent);
   return {
     drops(tool, input, hit) {
-      const unseen = unbound?.test(tool) === true || namesSavedOutput(saved, input);
+      const unseen = unbound?.test(tool) === true || namesSavedOutput(saved, input) ||
+        namesPrintingCommand(prints, input);
       if (script?.tool.test(tool) === true) {
         const dropped = hit || unseen || tasks.isHit(DROPPED_SCRIPT) || script.earlier.test(inputText(input));
         if (dropped && !applies) tasks.add(DROPPED_SCRIPT, true);
