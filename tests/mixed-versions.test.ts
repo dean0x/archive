@@ -25,12 +25,16 @@ import { BLOCKED_AGENTS_FOLDER, BLOCKED_CLAUDE_FOLDER } from './setup/inherited-
 
 const INSTALL_LIMIT_MS = 600_000;
 const CHILD_LIMIT_MS = 30_000;
+const ROUNDS = 5;
+/** The turns of the long session of each round, so that the first worker still runs when the second one starts. */
+const LONG_TURNS = 200;
 const AT = '2026-12-29T09:00:00.000Z';
 const FAKE_MODEL = fileURLToPath(new URL('../packages/curation/test/fixtures/fake-claude.mjs', import.meta.url));
 
 // The first 8 digits differ, so that a citation of a session is not ambiguous.
 const claudeId = (n: number): string => `${(0x11110000 + n).toString(16)}-1111-4111-8111-111111111111`;
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 16);
+const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
 interface Run {
   readonly status: number | null;
@@ -212,6 +216,10 @@ function codexSession(w: World, n: number): string {
   if (id === undefined) throw new Error(`Thread ${n} of Codex is not in the store`);
   return id;
 }
+
+/** The text of each event of each session. */
+const storedTexts = (w: World): string[] => sessionIds(w).flatMap(id =>
+  readLines(sessionFiles(w).get(`${id}${NAMES.jsonlSuffix}`)!).map(line => (JSON.parse(line) as { text: string }).text));
 
 /** What is wrong in the files of the store: a damaged line, a seq that is used twice, a count that does not fit. */
 function damage(w: World): string[] {
@@ -412,4 +420,126 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     expect(storedEvents(w)).toEqual(before);
     expect(damage(w)).toEqual([]);
   }, 120_000);
+
+  it.each(OLD_ARCHIVES)('lets a worker of %s and a new worker write at the same time, five times', async version => {
+    const w = createWorld();
+    const install = makeInstall(released);
+    install.update('codex');
+    const bins = [released.bins[version], install.bin] as const;
+    const thread1 = w.rollout(1, 'codex request of round 0');
+    await w.ok(install.bin, 'init');
+    const workerPid = join(w.archive, NAMES.workerPid);
+    const prompts: string[] = [];
+    const codexPrompts = ['codex request of round 0'];
+    const added: string[] = [];
+    /** Wait until the file names this worker as the one that runs. */
+    const runsAs = async ({ child }: Started): Promise<void> => {
+      const taken = (): boolean => existsSync(workerPid) && readFileSync(workerPid, 'utf8').includes(`"pid":${child.pid},`);
+      for (let step = 0; step < 5_000 && !taken(); step += 1) await sleep(2);
+      expect(taken()).toBe(true);
+    };
+
+    for (let round = 1; round <= ROUNDS; round += 1) {
+      // With a live process in this file, a hook queues its item and starts no worker.
+      writeFileSync(workerPid, JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }), { mode: 0o600 });
+      const short = `short question of round ${round}`;
+      const long = Array.from({ length: LONG_TURNS }, (_, at) => `question ${at} of round ${round}`);
+      w.write(1, short);
+      w.write(10 + round, ...long);
+      prompts.push(short, ...long);
+      appendFileSync(thread1, rolloutLine(AT, 'event_msg', { type: 'user_message', message: `codex request of round ${round}` }));
+      codexPrompts.push(`codex request of round ${round}`);
+      w.readAgentsAgain();
+      await w.hook(bins[0], 1);
+      await w.hook(bins[1], 10 + round);
+      rmSync(workerPid);
+
+      // The old worker goes first in one round, the new one in the next.
+      const [first, second] = round % 2 === 1 ? bins : [bins[1], bins[0]] as const;
+      const one = w.worker(first);
+      await runsAs(one);
+      // The second worker starts while the first one runs. With the file gone, only the lock of the store orders them.
+      rmSync(workerPid);
+      const two = w.worker(second);
+      await runsAs(two);
+      expect(one.child.exitCode).toBeNull();
+      const sent = w.add(install.bin, `round-${round}`, `added request of round ${round}`);
+      added.push(`added request of round ${round}`);
+      for (const run of await Promise.all([one.done, two.done, sent])) {
+        expect([run.status, run.stderr]).toEqual([0, '']);
+      }
+      await workersEnded();
+      expect(damage(w)).toEqual([]);
+    }
+
+    const texts = storedTexts(w);
+    const times = new Map<string, number>();
+    for (const text of texts) times.set(text, (times.get(text) ?? 0) + 1);
+    const wanted = [...prompts, ...prompts.map(text => `answer to ${text}`), ...codexPrompts, ...added];
+    expect(wanted.filter(text => times.get(text) !== 1)).toEqual([]);
+    expect(texts).toHaveLength(wanted.length);
+    expect(existsSync(join(w.archive, NAMES.tombstones))).toBe(false);
+    // A worker that finds the writes of the other one gives way and keeps its item. No other error happens.
+    const errorLog = join(w.archive, NAMES.errorLog);
+    const codes = existsSync(errorLog) ? readLines(errorLog).map(line => (JSON.parse(line) as { code: string }).code) : [];
+    expect(codes.filter(code => code !== 'CONCURRENT_CHANGE' && code !== 'LOCK_BUSY')).toEqual([]);
+    expect(report(await w.ok(install.bin, 'doctor'), NAMES.archiveDir)['queue']).toEqual({ backlog: 0, overflow: false });
+  }, 300_000);
+
+  it.each(OLD_ARCHIVES)('keeps each event and each forgotten session through new, %s and new again', async version => {
+    const w = createWorld();
+    const install = makeInstall(released);
+    install.update('codex');
+    w.write(1, ...PROMPTS.first);
+    w.write(2, ...PROMPTS.forgotten);
+    w.write(3, ...PROMPTS.third);
+    w.rollout(1, 'gamma request');
+    const forgottenRollout = w.rollout(4, 'omicron rollout request of the invented shop', 'second rollout request of the shop');
+    await w.ok(install.bin, 'init');
+    await w.capture(install.bin, 1, 2, 3);
+    expect(await w.add(install.bin, 'run-42', 'delta added request')).toMatchObject({ status: 0, stderr: '' });
+    await w.ok(install.bin, 'forget', claudeId(2));
+    await workersEnded();
+    const before = storedEvents(w);
+    const forgottenThread = codexSession(w, 4);
+
+    install.old(version);
+    await w.ok(install.bin, 'forget', claudeId(3), forgottenThread);
+    // The source files of the forgotten sessions are still there, and they grow.
+    w.write(1, 'sigma question in the old version');
+    w.write(3, 'tau question after the forget');
+    appendFileSync(forgottenRollout, rolloutLine(AT, 'event_msg', { type: 'user_message', message: 'upsilon request after the forget' }));
+    await w.capture(install.bin, 1, 3);
+    await w.ok(install.bin, 'redact', '--rerun');
+    await w.ok(install.bin, 'reindex');
+    const sideFile = `${forgottenThread}${NAMES.agentSuffix}`;
+    expect(sessionFiles(w).has(sideFile)).toBe(true);
+
+    install.update('codex');
+    w.write(1, 'phi question in the new version');
+    w.write(2, 'chi question after the forget');
+    w.rollout(5, 'psi request of a new thread');
+    // A fork of the forgotten thread holds a copy of its first turn.
+    const fork = writeRollout(w.codexHome, thread(6), { cwd: w.root, fork: thread(4), prompts: [] });
+    appendFileSync(fork, rolloutLine(AT, 'event_msg', { type: 'task_started', turn_id: '01a2c23a-0000-7000-8000-000000000001' }) +
+      rolloutLine(AT, 'event_msg', { type: 'user_message', message: 'omicron rollout request of the invented shop' }));
+    w.readAgentsAgain();
+    await w.capture(install.bin, 1, 2, 3);
+
+    const after = storedEvents(w);
+    // The new thread shows that the new worker read the files of Codex.
+    const fresh = codexSession(w, 5);
+    expect(Object.keys(after).sort()).toEqual(
+      [...Object.keys(without(before, claudeId(3), forgottenThread)), fresh].sort());
+    expect(without(after, claudeId(1), fresh)).toEqual(without(before, claudeId(1), claudeId(3), forgottenThread));
+    expect(after[claudeId(1)]!.slice(0, before[claudeId(1)]!.length)).toEqual(before[claudeId(1)]);
+    // The turns of the old version and of the new version, each with its answer.
+    expect(after[claudeId(1)]).toHaveLength(before[claudeId(1)]!.length + 4);
+    const gone = [claudeId(2), claudeId(3), forgottenThread];
+    expect([...sessionFiles(w).keys()].filter(name => gone.some(id => name.startsWith(id)))).toEqual([]);
+    for (const term of ['epsilon', 'eta', 'omicron', 'upsilon']) {
+      expect(await w.ok(install.bin, 'recall', 'search', term)).toBe('No results.\n');
+    }
+    expect(damage(w)).toEqual([]);
+    await w.ok(install.bin, 'doctor');  }, 180_000);
 });
