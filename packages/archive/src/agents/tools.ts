@@ -70,7 +70,63 @@ const TABLES: ReadonlyMap<string, ToolTable> = new Map([
     ['bash', { class: 'shell', commands: 'command' }],
     ['read', { class: 'read', paths: { field: 'filePath' } }],
   ])],
-  ['pi', table('1', [['bash', { class: 'shell', commands: 'command' }]])],
+  ['pi', table('2', [
+    ['bash', { class: 'shell', commands: 'command' }],
+    ...entries(['read'], { class: 'read', paths: { field: 'path' } }),
+    ...entries(['write', 'edit'], { class: 'write', paths: { field: 'path' } }),
+    // A search can leave out its path, and a glob can name a file too. Then each text of the call is judged.
+    ...entries(['grep'], { class: 'read', paths: { field: 'path' } }),
+    // These list names only, so they read no content.
+    ...entries(['find', 'ls'], { class: 'other', paths: { field: 'path' } }),
+  ])],
+  ['kimi-code', table('2', [
+    ['Bash', { class: 'shell', commands: 'command' }],
+    ['Read', { class: 'read', paths: { field: 'path' } }],
+    ...entries(['Write', 'Edit'], { class: 'write', paths: { field: 'path' } }),
+    // A search can leave out its path, and a glob can name a file too. Then each text of the call is judged.
+    ['Grep', { class: 'read', paths: { field: 'path' } }],
+    // A list of names reads no content, and a subagent has rows of its own.
+    ['Glob', { class: 'other', paths: { field: 'path' } }],
+    ...entries(['Agent'], { class: 'other' }),
+  ])],
+  // A tool that runs code, calls another tool or can name a file in any field is not here. It stays `unknown`, so the
+  // rule tests each text of its arguments.
+  ['qwen-code', table('2', [
+    ['run_shell_command', { class: 'shell', commands: 'command' }],
+    ['monitor', { class: 'shell', commands: 'command' }],
+    ...entries(['read_file', 'zoom_image'], { class: 'read', paths: { field: 'file_path' } }),
+    ...entries(['write_file', 'edit'], { class: 'write', paths: { field: 'file_path' } }),
+    ['notebook_edit', { class: 'write', paths: { field: 'notebook_path' } }],
+    // A search can leave out its path, and a glob can name a file too. Then each text of the call is judged.
+    ['grep_search', { class: 'read', paths: { field: 'path' } }],
+    // These list names only, so they read no content.
+    ...entries(['glob', 'list_directory'], { class: 'other', paths: { field: 'path' } }),
+    ...entries([
+      'advisor', 'agent', 'ask_user_question', 'ask_user_question_async', 'autofix_pr', 'create_sub_session',
+      'cron_create', 'cron_delete', 'cron_list', 'enter_plan_mode', 'enter_worktree', 'exit_plan_mode', 'exit_worktree',
+      'get_context_remaining', 'get_goal', 'list_agents', 'list_sub_sessions', 'loop_wakeup', 'manage_memory',
+      'mcp_events', 'propose_goal', 'prune_tool_result', 'report_findings', 'request_shutdown', 'save_memory',
+      'search_memory', 'send_message', 'skill', 'structured_output', 'subscribe_mcp_event', 'task_create', 'task_list',
+      'task_stop', 'task_update', 'team_create', 'team_delete', 'team_plan_approval', 'todo_write', 'tool_search',
+      'update_goal', 'wait_for_user_input', 'wait_sub_sessions', 'web_fetch', 'web_search',
+    ], { class: 'other' }),
+  ])],
+  ['gemini-cli', table('2', [
+    ['run_shell_command', { class: 'shell', commands: 'command' }],
+    ['read_file', { class: 'read', paths: { field: 'file_path' } }],
+    ...entries(['write_file', 'replace'], { class: 'write', paths: { field: 'file_path' } }),
+    ['read_many_files', { class: 'read', paths: { field: 'include' } }],
+    // A search can leave out its folder, and its filter can name a file too. Then each text of the call is judged.
+    ['grep_search', { class: 'read', paths: { field: 'dir_path' } }],
+    ...entries(['glob', 'list_directory'], { class: 'other', paths: { field: 'dir_path' } }),
+    ['get_internal_docs', { class: 'other', paths: { field: 'path' } }],
+    ...entries([
+      'activate_skill', 'ask_user', 'complete_task', 'enter_plan_mode', 'exit_plan_mode', 'google_web_search',
+      'invoke_agent', 'list_background_processes', 'list_mcp_resources', 'tracker_add_dependency', 'tracker_create_task',
+      'tracker_get_task', 'tracker_list_tasks', 'tracker_update_task', 'tracker_visualize', 'update_topic', 'web_fetch',
+      'write_todos',
+    ], { class: 'other' }),
+  ])],
   ['cline', table('1', [
     ['read_files', { class: 'read', paths: { field: 'files', of: 'path' } }],
     ['run_commands', { class: 'shell', commands: 'commands' }],
@@ -129,7 +185,10 @@ function readUse(entry: ToolEntry, args: unknown): ToolUse | undefined {
   if (fields === undefined) return undefined;
   const paths = entry.paths === undefined ? [] : textsOf(fields[entry.paths.field], entry.paths.of);
   const commands = entry.commands === undefined ? [] : textsOf(fields[entry.commands]);
-  return paths === undefined || commands === undefined ? undefined : { class: entry.class, paths, commands };
+  if (paths === undefined || commands === undefined) return undefined;
+  // Some tools read `@name` as the file `name`, so the rule tests both.
+  const named = paths.flatMap(path => (path.startsWith('@') ? [path, path.slice(1)] : [path]));
+  return { class: entry.class, paths: named, commands };
 }
 
 /**

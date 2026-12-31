@@ -105,7 +105,7 @@ function json() {
       add: ['mcp', 'add', 'archive', '--'], entry: rest => [rest[0], rest.slice(1)] },
     qwen: { file: () => path.join(env.QWEN_HOME ?? path.join(env.HOME, '.qwen'), 'settings.json'),
       add: ['mcp', 'add', 'archive'], entry: rest => [rest[0], rest.slice(2)], mark: 1 },
-    gemini: { file: () => path.join(env.HOME, '.gemini', 'settings.json'),
+    gemini: { file: () => path.join(env.GEMINI_CLI_HOME || env.HOME, '.gemini', 'settings.json'),
       add: ['mcp', 'add', '-s', 'user', 'archive'], entry: rest => [rest[0], rest.slice(2)], mark: 1 },
   };
   const shape = shapes[program];

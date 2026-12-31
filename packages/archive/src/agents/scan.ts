@@ -292,6 +292,15 @@ function notOurs(round: Round, key: string, owner: Result<SessionFolderOwner>): 
 const ownerOf = (round: Round, folder: string): Result<SessionFolderOwner> =>
   sessionFolderOwner(round.p, folder, round.folders, round.roots);
 
+/**
+ * The entry of a session whose start gives a code that passes. A later pass checks it again, at most `MAX_GIT_TRIES`
+ * times. The signature of a session does not hold the files beside it, so a mark as bad would stay after their repair.
+ */
+function later(round: Round, found: Found, code: ErrorCode, id?: SessionId): CacheEntry {
+  log(round, code, id);
+  return notOurs(round, found.key, err(code));
+}
+
 /** Read the start of a session, check its project and decide. Nothing else of the file is read. */
 function checkSession(round: Round, found: Found): Result<void> {
   const { agent, session, key } = found;
@@ -303,7 +312,8 @@ function checkSession(round: Round, found: Found): Result<void> {
   }
   const head = agent.reader.head(session, round.hmac);
   if (!head.ok) {
-    set(round, key, unread(round, found, head.error.code));
+    const { code } = head.error;
+    set(round, key, PASSING.has(code) ? later(round, found, code) : unread(round, found, code));
     return ok(undefined);
   }
   const owner = ownerOf(round, head.value.folder);
@@ -522,7 +532,13 @@ async function readSession(
 ): Promise<Result<Read>> {
   const { p, options } = round;
   const source = found.agent.reader.source(found.session, round.hmac);
-  if (!source.ok) return ok({ entry: failed(round, found, entry, source.error.code), added: 0, bytes: 0 });
+  if (!source.ok) {
+    const { code } = source.error;
+    // With a file beside the session, the next tries are checks of its start, which have an end.
+    const after = found.agent.reader.readsBeside === true && PASSING.has(code)
+      ? later(round, found, code, entry.id) : failed(round, found, entry, code);
+    return ok({ entry: after, added: 0, bytes: 0 });
+  }
   // The files were checked by their start. The folder is checked again directly before the read of their rows.
   const owner = ownerOf(round, source.value.session.folder);
   // The folder of a stored session was in this project when it was there, so its new lines still belong here.

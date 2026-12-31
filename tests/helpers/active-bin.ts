@@ -11,7 +11,8 @@ const cli = fileURLToPath(new URL('../../packages/cli/', import.meta.url));
 export function activeBin(folder: string, key: AgentRow['key']): string {
   cpSync(join(cli, 'dist'), join(folder, 'dist'), { recursive: true });
   cpSync(join(cli, 'package.json'), join(folder, 'package.json'));
-  const row = new RegExp(`(key: "${key}",[^}]*?active: )false`, 'u');
+  // The first `active` after the key of the row, and none of a later row.
+  const row = new RegExp(`(key: "${key}",(?:(?!key: ")[\\s\\S])*?active: )false`, 'u');
   let changed = 0;
   for (const name of readdirSync(join(folder, 'dist')).filter(one => one.endsWith('.js'))) {
     const path = join(folder, 'dist', name);

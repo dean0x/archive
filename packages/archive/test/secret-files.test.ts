@@ -122,6 +122,11 @@ describe('the judgement of a tool use', () => {
     expect(judgeToolUse('Grep', { pattern: '.env', path: 'src' }).hit).toBe(false);
   });
 
+  // The value holds a space, so only a path field reads it as a glob.
+  it.each(['Grep', 'mcp__desk__search'])('hits a %s call whose include_pattern can name a listed file', tool => {
+    expect(judgeToolUse(tool, { pattern: 'KEY', include_pattern: 'my config/.en?' }).hit).toBe(true);
+  });
+
   it('hits a call whose folder and file stand in two fields, or whose folder is the current one', () => {
     expect(judgeToolUse('Grep', { pattern: 'x', path: '~/.docker', glob: 'config.json' }).hit).toBe(true);
     expect(judgeToolUse('mcp__shell__run', { cwd: '/home/me/.docker', command: 'cat config.json' }).hit).toBe(true);

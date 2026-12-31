@@ -97,8 +97,22 @@ describe('the agent table', () => {
     });
   });
 
+  it('reads an empty Gemini CLI variable as not set, as Gemini CLI does', () => {
+    expect(sessionPlaces(rowOf('gemini-cli'), { HOME: '/home/u', GEMINI_CLI_HOME: '' })).toEqual({
+      ok: true, value: ['/home/u/.gemini/tmp/*/chats'],
+    });
+  });
+
   it.each([{}, { HOME: '' }, { HOME: 'relative' }])('refuses the default place for the environment %j', env => {
     expect(code(sessionPlaces(rowOf('codex'), env))).toBe('BAD_INPUT');
+  });
+
+  it('takes the sessions of Pi from its session folder, else from the folder of its settings', () => {
+    const env = { HOME: '/home/u', PI_CODING_AGENT_DIR: '/data/pi' };
+
+    expect(sessionPlaces(rowOf('pi'), env)).toEqual({ ok: true, value: ['/data/pi/sessions'] });
+    expect(sessionPlaces(rowOf('pi'), { ...env, PI_CODING_AGENT_SESSION_DIR: '/data/runs' }))
+      .toEqual({ ok: true, value: ['/data/runs'] });
   });
 
   it('gives no place where the table does not know one', () => {

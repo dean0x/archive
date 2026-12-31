@@ -34,7 +34,8 @@ const [DOCKER_DIR = '', DOCKER_FILE = ''] = DOCKER_CONFIG.split('/');
 const DOCKER_DIR_GLOB = /^\.do/u;
 
 // The fields that name a file or a glob of files, in any tool. A field name is compared in lower case, without `_` and `-`.
-const PATH_FIELDS: ReadonlySet<string> = new Set(['filepath', 'notebookpath', 'path', 'paths', 'filename', 'file', 'glob']);
+const PATH_FIELDS: ReadonlySet<string> =
+  new Set(['filepath', 'notebookpath', 'path', 'paths', 'filename', 'file', 'glob', 'includepattern']);
 // The fields that hold a command or its arguments, compared in the same way. A name that holds `command` is one too.
 const COMMAND_FIELDS: ReadonlySet<string> = new Set([
   'cmd', 'script', 'shell', 'run', 'input', 'keys', 'args', 'argv', 'arguments',
@@ -256,6 +257,9 @@ export function snapshotOpenPairs(open: ReadonlyMap<string, boolean>): Result<Re
 /** The text of a result that has no judged call, for an agent other than Claude Code. */
 export const NO_CALL_DROP = '[DROPPED:no-call]';
 
+/** The agents that keep the call id as the model gives it, so two calls of one session can have the same one. */
+const REPEATS_CALL_IDS: ReadonlySet<string> = new Set(['pi', 'kimi-code', 'qwen-code']);
+
 /** A tool of the class `unknown` with more texts than this is not judged. It counts as a hit. */
 export const MAX_UNKNOWN_TEXTS = 256;
 
@@ -365,12 +369,12 @@ export function openAgentCall(open: OpenPairs, callId: string, hit: boolean): vo
 /**
  * The marker that replaces the text of a result of an agent other than Claude Code, or undefined if the text stays. A
  * result with no judged call can hold anything, so it goes. A clean call ends with its result. A hit stays, so each
- * copy of its output goes.
+ * copy of its output goes. For an agent that can give a call id again, a hit ends with its result too: the later call
+ * is judged by itself, and a second result of the earlier one has no judged call, so it goes all the same.
  */
-export function agentResultDrop(open: OpenPairs, callId: string): string | undefined {
+export function agentResultDrop(open: OpenPairs, callId: string, agent?: string): string | undefined {
   const hit = open.get(callId);
   if (hit === undefined) return NO_CALL_DROP;
-  if (hit) return LISTED_FILE_DROP;
-  open.delete(callId);
-  return undefined;
+  if (!hit || (agent !== undefined && REPEATS_CALL_IDS.has(agent))) open.delete(callId);
+  return hit ? LISTED_FILE_DROP : undefined;
 }

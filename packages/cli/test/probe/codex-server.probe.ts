@@ -1,34 +1,19 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES } from '@internal/contract';
-import type { ProjectRef } from '@internal/contract';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { coverAllAgents } from '../../../archive/src/agents/decision.js';
-import { listProject } from '../../../archive/src/install/machine-file.js';
 import { AGENT_INSTRUCTIONS } from '../../../archive/src/mcp/instructions.js';
-import { readEvents } from '../../../archive/src/api.js';
-import { checkActiveProject } from '../../../archive/src/project.js';
-import { scanAllHeaders } from '../../../archive/src/store/headers.js';
-import { repairAtStart } from '../../../archive/src/store/repair.js';
-import { encodeIndexFile } from '../../../curation/src/core/hook-files.js';
-import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../../../curation/src/core/install.js';
-import { CONTEXT_FRAME } from '../../../curation/src/core/render.js';
-import { writeGuarded } from '../../../curation/src/shell/guarded-file.js';
-import { archive } from '../../../curation/src/shell/ports.js';
-import { itemId } from '../../../curation/test/fixtures/curation-store.js';
 import { activeBin } from '../../../../tests/helpers/active-bin.js';
-import { activeTable } from '../../../../tests/helpers/agent-server.js';
 import { createScratch } from '../../../../tests/helpers/agent-scratch.js';
 import type { Running, Scratch } from '../../../../tests/helpers/agent-scratch.js';
-import { OTHER_ID, PROJECT_ID, initializedRoot, projectBytes, unwrap } from '../../../../tests/helpers/archive-project.js';
+import { OTHER_ID, PROJECT_ID } from '../../../../tests/helpers/archive-project.js';
 import { waitFor } from '../../../../tests/helpers/built-bin.js';
-import { SESSION } from '../../../../tests/helpers/capture-batch.js';
 import { connectAppServer } from '../../../../tests/helpers/codex-app-server.js';
 import type { AppServer } from '../../../../tests/helpers/codex-app-server.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelRequest, Reply } from '../../../../tests/helpers/fake-model.js';
-import { runGit } from '../../../../tests/helpers/git.js';
-import { captureIndexed } from '../../../../tests/helpers/recall-fixture.js';
+import { count, shop, stored, textOf } from '../../../../tests/helpers/probe-shop.js';
+import type { Shop } from '../../../../tests/helpers/probe-shop.js';
 
 // An opt-in probe of the real Codex program with our MCP server. It runs only with ARCHIVE_PROOF=1, after `npm run build`.
 // It uses one exact version in a scratch folder with a scratch home, and a model server on this machine. Codex starts
@@ -41,47 +26,6 @@ const VERSION = '0.180.0';
 const STORED_MS = 90_000;
 const THIRD_ID = '12345678-1234-4234-8234-123456789fed';
 
-interface Shop {
-  readonly p: ProjectRef;
-  /** A text that only the store of this project holds. */
-  readonly fact: string;
-  readonly note: string;
-}
-
-/** A project on the machine list of the scratch home, with one stored session, one active note and Codex joined. */
-function shop(name: string, id: string, home: string): Shop {
-  const root = initializedRoot(true);
-  writeFileSync(join(root, NAMES.dataDir, NAMES.project), projectBytes(id), { mode: 0o600 });
-  writeFileSync(join(root, NAMES.gitDir, NAMES.anchor), `${id}\n`, { mode: 0o600 });
-  runGit(root, ['commit', '--allow-empty', '-m', 'first']);
-  const p = unwrap(checkActiveProject(root));
-  const fact = `the invented ${name} migration failed`;
-  const note = `lesson: Check the ${name} shop before a commit.`;
-  unwrap(repairAtStart(p));
-  captureIndexed(p, SESSION, [{ text: fact, kind: 'assistant' }], { git_branch: 'main' });
-  unwrap(coverAllAgents(p, { table: activeTable() }));
-  unwrap(listProject(p, home));
-
-  // Curation uses the built archive, so its reference comes from that module.
-  const own = unwrap(archive.checkActiveProject(root));
-  unwrap(archive.writeAnchorSibling(own, INSTALL_RECORD_NAME, encodeInstallRecord({ path: '/a/b', dev: '1', ino: '2' })));
-  mkdirSync(join(root, NAMES.dataDir, NAMES.curationDir), { recursive: true, mode: 0o700 });
-  const items = [{ id: itemId('note'), title: 'Title', body: 'Body', why: 'Reason' }];
-  const bytes = encodeIndexFile({ project: own.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}${note}`, items });
-  if (!bytes.ok) throw new Error(bytes.error.code);
-  const written = writeGuarded(own, 'index.json', bytes.value, { archive });
-  if (!written.ok) throw new Error(written.error.code);
-  return { p, fact, note };
-}
-
-const textOf = (request: ModelRequest | undefined): string => JSON.stringify(request?.body ?? {});
-const count = (text: string, part: string): number => text.split(JSON.stringify(part).slice(1, -1)).length - 1;
-/** The texts of the sessions that another agent wrote into the store. A worker can write at the same time. */
-const stored = (p: ProjectRef): string[] => unwrap(scanAllHeaders(p)).filter(header => header.session_id !== SESSION)
-  .flatMap(header => {
-    const read = readEvents(p, header.session_id, { limit: 1_000 });
-    return read.ok ? read.value.events.map(event => event.text) : [];
-  });
 /** The last answer of each run that has to reach the store of its project. */
 const LAST = [
   ['red', 'Invented answer one.'], ['red', 'Invented answer two.'], ['blue', 'Invented answer two.'],
@@ -139,9 +83,9 @@ describe.runIf(ACTIVE)(`codex ${VERSION} with the archive server`, () => {
     model = await startFakeModel();
     const installed = await scratch.install('codex', '@openai/codex', VERSION);
     binary = join(installed, '..', 'codex-darwin-arm64', 'vendor', 'aarch64-apple-darwin', 'bin', 'codex');
-    red = shop('red', PROJECT_ID, scratch.home);
-    blue = shop('blue', OTHER_ID, scratch.home);
-    green = shop('green', THIRD_ID, scratch.home);
+    red = shop('red', PROJECT_ID, scratch.home, 'codex');
+    blue = shop('blue', OTHER_ID, scratch.home, 'codex');
+    green = shop('green', THIRD_ID, scratch.home, 'codex');
     const bin = activeBin(scratch.folder('bin'), 'codex');
     writeFileSync(join(scratch.folder('home', '.codex'), 'config.toml'), config());
     writeFileSync(join(scratch.folder('home', 'moved'), 'config.toml'), config());

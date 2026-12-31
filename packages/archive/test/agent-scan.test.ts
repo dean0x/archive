@@ -27,9 +27,13 @@ import type { AgentsCache, CacheChange, CacheEntry, SessionState } from '../src/
 import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { CODEX_READER } from '../src/agents/codex.js';
+import { KIMI_READER } from '../src/agents/kimi.js';
+import { GEMINI_READER } from '../src/agents/gemini.js';
+import { QWEN_READER } from '../src/agents/qwen.js';
+import { PI_READER } from '../src/agents/pi.js';
 import type { FormRow } from '../src/agents/form.js';
 import { MAX_PLAIN_BYTES } from '../src/agents/lines.js';
-import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
+import { AGENT_READERS, LIST_LIMITS, listFiles } from '../src/agents/readers.js';
 import type { AgentReader, ListLimits, ListedSession } from '../src/agents/readers.js';
 import { MAX_GIT_TRIES, scanAgents } from '../src/agents/scan.js';
 import type { ScanOptions, ScanReport } from '../src/agents/scan.js';
@@ -351,7 +355,7 @@ describe('the scan', () => {
         sessions: sessions.map(({ id }) => {
           const path = join(outside, `${name}-${id}`);
           writeFileSync(path, id);
-          return { id, files: [{ path, name: id, size: 1, mtimeMs: 1 }] };
+          return { id, files: [{ path, place: outside, name: id, size: 1, mtimeMs: 1 }] };
         }),
         limited: false,
       }),
@@ -1590,6 +1594,62 @@ describe('the scan', () => {
         .toEqual([1, 'none']);
     });
 
+    /** A reader that reads a file beside each session too, which can be gone or half written while `broken` is true. */
+    function beside(version = '1') {
+      const reader = invented('codex', [{ id: thread(1), start: AFTER }], [], { version });
+      const state = { broken: true, heads: 0, sources: 0 };
+      const made: AgentReader = {
+        ...reader, readsBeside: true,
+        head: (session, key) => {
+          state.heads += 1;
+          return state.broken ? err('CONCURRENT_CHANGE') : reader.head(session, key);
+        },
+        source: (session, key) => {
+          state.sources += 1;
+          return state.broken ? err('CONCURRENT_CHANGE') : reader.source(session, key);
+        },
+      };
+      return { state, readers: [made] };
+    }
+
+    it('takes a new session after the file beside it was broken in one pass', async () => {
+      init();
+      const { state, readers } = beside();
+
+      await run({ readers });
+      state.broken = false;
+      await run({ readers });
+
+      expect(stored(1)).toEqual([true]);
+    });
+
+    it('stops after 20 tries for a new session whose file beside it stays broken', async () => {
+      init();
+      const { state, readers } = beside();
+
+      for (let pass = 0; pass < MAX_GIT_TRIES + 3; pass += 1) await run({ readers });
+
+      expect([state.heads, state.sources]).toEqual([MAX_GIT_TRIES, 0]);
+    });
+
+    it('reads a stored session again after the file beside it was broken, and stops after 20 tries', async () => {
+      init();
+      const first = beside();
+      first.state.broken = false;
+      await run({ readers: first.readers });
+      const { state, readers } = beside('2');
+
+      await run({ readers });
+      await run({ readers });
+      state.broken = false;
+      await run({ readers });
+      expect(entries().map(entry => entry.kind === 'ours' && entry.state)).toEqual(['done']);
+      const next = beside('3');
+      for (let pass = 0; pass < MAX_GIT_TRIES + 3; pass += 1) await run({ readers: next.readers });
+
+      expect(next.state.sources + next.state.heads).toBe(MAX_GIT_TRIES);
+    });
+
     it('keeps the unknown rows of a session after a read that failed', async () => {
       init();
       const session = [{ id: thread(1), start: AFTER, rows: [said('Invented request.'), notKnown] }];
@@ -1761,7 +1821,11 @@ describe('the scan', () => {
     });
 
     it('holds the version of each reader that is in the list', () => {
-      expect(AGENT_READERS.map(reader => [reader.agent, reader.version])).toEqual([['codex', CODEX_READER]]);
+      expect(AGENT_READERS.map(reader => [reader.agent, reader.version]))
+        .toEqual([
+          ['codex', CODEX_READER], ['pi', PI_READER], ['kimi-code', KIMI_READER], ['qwen-code', QWEN_READER],
+          ['gemini-cli', GEMINI_READER],
+        ]);
     });
   });
 
@@ -1942,9 +2006,66 @@ describe('the scan', () => {
   });
 });
 
+describe('a place with `*`', () => {
+  const jsonl = (name: string) => name.endsWith('.jsonl');
+  const file = (path: string) => {
+    mkdirSync(dirname(join(codexHome, path)), { recursive: true });
+    writeFileSync(join(codexHome, path), '{}\n');
+  };
+  const found = (place: string, limits: ListLimits = LIST_LIMITS) => {
+    const listed = listFiles([join(codexHome, place)], jsonl, limits);
+    return { paths: listed.files.map(one => one.path.slice(codexHome.length + 1)).toSorted(), limited: listed.limited };
+  };
+
+  it('takes each folder name there, and only the folders that the place names', () => {
+    file('projects/one/chats/a.jsonl');
+    file('projects/one/chats/older/b.jsonl');
+    file('projects/two/chats/c.jsonl');
+    file('projects/two/notes/d.jsonl');
+    file('projects/e.jsonl');
+    file('projects/two/f.jsonl');
+
+    expect(found('projects/*/chats')).toEqual({
+      paths: ['projects/one/chats/a.jsonl', 'projects/one/chats/older/b.jsonl', 'projects/two/chats/c.jsonl'],
+      limited: false,
+    });
+  });
+
+  it('follows no link below the part before the first `*`, and that part may be a link', () => {
+    file('projects/one/chats/a.jsonl');
+    mkdirSync(join(outside, 'away/chats'), { recursive: true });
+    writeFileSync(join(outside, 'away/chats/x.jsonl'), '{}\n');
+    symlinkSync(join(outside, 'away'), join(codexHome, 'projects/linked-project'));
+    mkdirSync(join(codexHome, 'projects/two'));
+    symlinkSync(join(outside, 'away/chats'), join(codexHome, 'projects/two/chats'));
+    symlinkSync(join(codexHome, 'projects'), join(codexHome, 'by-link'));
+
+    expect(found('projects/*/chats')).toEqual({ paths: ['projects/one/chats/a.jsonl'], limited: false });
+    expect(listFiles([join(codexHome, 'by-link/*/chats')], jsonl, LIST_LIMITS).files.map(one => one.name))
+      .toEqual(['a.jsonl']);
+  });
+
+  it.each([
+    ['the depth', { ...LIST_LIMITS, depth: 2 }, 0],
+    ['the folders', { ...LIST_LIMITS, folders: 3 }, 1],
+    ['the files', { ...LIST_LIMITS, files: 1 }, 1],
+  ])('stops at the limit of %s and says so', (_name, limits, count) => {
+    file('projects/one/chats/a.jsonl');
+    file('projects/two/chats/c.jsonl');
+
+    const listed = found('projects/*/chats', limits);
+
+    expect([listed.paths.length, listed.limited]).toEqual([count, true]);
+  });
+
+  it('gives nothing, and no limit, when the part before the first `*` is not there', () => {
+    expect(found('projects/*/chats')).toEqual({ paths: [], limited: false });
+  });
+});
+
 describe('the list of the readers', () => {
-  it('holds Codex only', () => {
-    expect(AGENT_READERS.map(reader => reader.agent)).toEqual(['codex']);
+  it('holds Codex, Pi, Kimi Code, Qwen Code and Gemini CLI', () => {
+    expect(AGENT_READERS.map(reader => reader.agent)).toEqual(['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli']);
   });
 
   it('is not loaded by the modules that start the worker', () => {
@@ -1963,7 +2084,7 @@ describe('the list of the readers', () => {
       }
     }
     expect(seen.size).toBeGreaterThan(3);
-    expect([...seen].filter(file => /agents\/(?:readers|scan|codex)\.ts$/u.test(file))).toEqual([]);
+    expect([...seen].filter(file => /agents\/(?:readers|scan|codex|pi|kimi|qwen|gemini|tree)\.ts$/u.test(file))).toEqual([]);
   });
 
   it('lists the rollout files of both folders, and a revert file with its thread', () => {

@@ -34,8 +34,61 @@ const WORD_SEPARATORS = /[\s;&|<>()`"'=\\]+/u;
 const COMPLETED_NAME = /[^\w-]/u;
 // The tool of Codex that brings back the later output of a command, and the forms of the session id.
 const SESSION_OUTPUT_TOOL = 'write_stdin';
-// Its tools that bring the output of a script or the report of a subagent, which no argument binds to a command.
-const UNBOUND_OUTPUT_TOOL = /(?:^|\.)(?:wait|wait_agent|close_agent|resume_agent)$/u;
+// The tools of an agent that bring the output of a command, a script or a subagent, which no argument binds to the call
+// that started it.
+const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
+  ['codex', /(?:^|\.)(?:wait|wait_agent|close_agent|resume_agent)$/u],
+  ['gemini-cli', /^read_background_output$/u],
+  ['kimi-code', /^TaskOutput$/u],
+]);
+// The files and folders in which an agent saves the output of a tool or of a command, also the session files that a
+// program tells its model to read, which hold each output. No argument binds such a file to the call that made the
+// output, so a call that names one is dropped. Each pattern tests one word of the input in the form of `normalPath`. A
+// glob counts too. The part before a glob mark holds no such mark, so a word with many of them has one way to match.
+const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
+  ['pi', [
+    // `<temporary folder>/pi-<kind>-<16 hex>.<extension>`
+    /(?:^|\/)pi-(?:bash|powershell|mcp|codemode)-[0-9a-f]{16}\./u,
+    /(?:^|\/)pi-(?:(?:bash|powershell|mcp|codemode)[^/]*)?[*?[{]/u,
+  ]],
+  ['kimi-code', [
+    // The whole result of a tool: `tool-results/<tool>-<call id>-<uuid>.txt`.
+    /(?:^|\/)tool-results\/[^/]*-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.txt(?!\.?[\w-])/u,
+    // The output of a task: `tasks/<task id>/output.log`.
+    /(?:^|\/)tasks\/(?:[a-z0-9-]*-[0-9a-z]{8}|[^/*?[{]*[*?[{][^/]*)\/output\.log(?!\.?[\w-])/u,
+    // Both folders, in the folder of a session or of one of its agents.
+    /(?:^|\/)sessions\/(?:wd_[^/]*|[^/*?[{]*[*?[{][^/]*)\/[^/]+(?:\/agents\/[^/]+)?\/(?:tasks|tool-results)(?:\/|$)/u,
+    // The output of a task in an environment that is not this machine: `<temporary folder>/kimi-code/task-output`.
+    /(?:^|\/)kimi-code\/task-output(?:\/|$)/u,
+    // The record of an agent, `<session>/agents/<agent>/wire.jsonl`, and the folders that hold it.
+    /(?:^|\/)wire\.jsonl(?!\.?[\w-])/u,
+    /(?:^|\/)agents\/[^/]+\/[^/*?[{]*[*?[{][^/]*\.jsonl(?!\.?[\w-])/u,
+    /(?:^|\/)sessions\/wd_[^/]*(?:\/[^/]+(?:\/agents(?:\/[^/]+)?)?)?$/u,
+    /(?:^|\/)\.kimi-code\/sessions(?:\/[^/*?[{]*[*?[{][^/]*)*$/u,
+  ]],
+  ['qwen-code', [
+    // `shell-<id>.output` of a background command, `<tool>_<12 hex>.output` of a long output.
+    /(?:^|\/)(?:shell-bg_[0-9a-f]{8}|[^/]*_[0-9a-f]{12}|[^/*?[{]*[*?[{][^/]*)\.output(?!\.?[\w-])/u,
+    /(?:^|\/)shell-bg_[^/*?[{]*[*?[{]/u,
+    // The temporary folder of a project, which is named by a hash: the folder itself, its folders of output and a glob.
+    /(?:^|\/)tmp\/[0-9a-f]{64}(?:$|\/(?:(?:tool-results|background-shells)(?:\/|$)|[^/*?[{]*[*?[{]))/u,
+    // The records of a session, `projects/<project>/chats/<id>.jsonl` and `.../subagents/`, and the folders above them.
+    /(?:^|\/)\.qwen\/projects(?:\/[^/]+(?:\/(?:chats|subagents|[^/*?[{]*[*?[{][^/]*)(?:\/.*)?)?)?$/u,
+    /(?:^|\/)projects\/(?:-|[a-z]--)[^/]*\/(?:chats|subagents)(?:\/|$)/u,
+    /(?:^|\/)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl(?!\.?[\w-])/u,
+  ]],
+  ['gemini-cli', [
+    // `.gemini/tmp/<project>/tool-outputs/session-<id>/<tool>_<call id>.txt`
+    /(?:^|\/)\.gemini\/tmp\/[^/]+\/tool-outputs(?:\/|$)/u,
+    /(?:^|\/)tool-outputs\/session-(?:[0-9a-f]{8}-[0-9a-f]{4}-|[^/*?[{]*[*?[{])/u,
+    // `.gemini/tmp/background-processes/background-<process id>.log`
+    /(?:^|\/)\.gemini\/tmp\/background-processes(?:\/|$)/u,
+    /(?:^|\/)background-processes\/background-(?:\d+|[^/*?[{]*[*?[{][^/]*)\.log(?!\.?[\w-])/u,
+    // The records of a session, `.gemini/tmp/<project>/chats/session-<time>-<id>.jsonl`, and the folders above them.
+    /(?:^|\/)\.gemini\/tmp(?:\/[^/]+(?:\/(?:chats|[^/*?[{]*[*?[{][^/]*)(?:\/.*)?)?)?$/u,
+    /(?:^|\/)session-\d{4}-\d{2}-\d{2}t\d{2}-\d{2}-[0-9a-z-]*\.jsonl?(?!\.?[\w-])/u,
+  ]],
+]);
 const SESSION_ID = /^\d{1,19}$/u;
 const RUNNING_SESSION = /^Process running with session ID (\d{1,19})$/mu;
 const OUTPUT_MARK = '\nOutput:\n';
@@ -144,16 +197,28 @@ function sessionOf(input: unknown): string | undefined {
   return SESSION_ID.test(text) ? text : undefined;
 }
 
+/** True if a text of an input, at any depth, names a file or a folder in which the agent saves output. */
+function namesSavedOutput(saved: readonly RegExp[], input: unknown): boolean {
+  const text = withoutJsonEscapes(typeof input === 'string' ? input : JSON.stringify(input) ?? '');
+  return text.split(WORD_SEPARATORS).some(word => {
+    const path = normalPath(word);
+    return saved.some(pattern => pattern.test(path));
+  });
+}
+
 /**
- * The running sessions of a session of another agent. `stored` is its `open_tool_pairs`. Only Codex has a tool that
- * brings back later output, so for another agent no call is judged and no session is kept.
+ * The running sessions of a session of another agent. `stored` is its `open_tool_pairs`. Only Codex names the session
+ * that a tool brings back output of, so only for it are sessions kept. For each agent, the output of a tool that no
+ * argument binds to a command is dropped, and so is the result of a call that names a file of saved output.
  */
 export function createRunningSessions(agent: string, stored: Readonly<Record<string, boolean>>): RunningSessions {
   const tasks = taskVerdicts(stored);
   const applies = agent === 'codex';
+  const unbound = UNBOUND_OUTPUT_TOOLS.get(agent);
+  const saved = SAVED_OUTPUT.get(agent) ?? [];
   return {
     drops(tool, input, hit) {
-      if (applies && UNBOUND_OUTPUT_TOOL.test(tool)) return true;
+      if (unbound?.test(tool) === true || namesSavedOutput(saved, input)) return true;
       if (!applies || tool !== SESSION_OUTPUT_TOOL) return hit;
       const id = sessionOf(input);
       if (id === undefined) return true;

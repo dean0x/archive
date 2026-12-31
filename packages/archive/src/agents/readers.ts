@@ -1,10 +1,17 @@
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { err, ok, parseAgentKey } from '@internal/contract';
+import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
-import { listSourceDir, statPath } from '../fsx.js';
+import { listSourceDir, readSourceFirstLine, statPath } from '../fsx.js';
 import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
 import type { FormSource } from './form.js';
+import { GEMINI_READER, geminiSource, readGeminiSession } from './gemini.js';
+import { KIMI_READER, kimiFile, kimiSource, readKimiSession } from './kimi.js';
+import { PI_READER, piSessionId, piSource, readPiSession } from './pi.js';
+import { QWEN_READER, qwenFile, qwenSource, readQwenSession } from './qwen.js';
+import { textOf } from './rows.js';
+import { splitPlace } from './table.js';
+import { fieldsOf } from './tools.js';
 
 /**
  * For each agent with a reader: how to list its source files and group them to sessions, how to read the first facts
@@ -21,7 +28,8 @@ export interface ListLimits {
   readonly files: number;
 }
 
-export const LIST_LIMITS: ListLimits = Object.freeze({ depth: 4, folders: 10_000, files: 40_000 });
+/** The files of Kimi Code are the deepest ones: the project, the session, `agents`, the agent. */
+export const LIST_LIMITS: ListLimits = Object.freeze({ depth: 5, folders: 10_000, files: 40_000 });
 const MAX_FOLDER_ENTRIES = 100_000;
 
 export interface ListedFile {
@@ -29,6 +37,8 @@ export interface ListedFile {
   readonly name: string;
   readonly size: number;
   readonly mtimeMs: number;
+  /** The place that the file was listed from, as it was given: the part before its first `*`. */
+  readonly place: string;
 }
 
 export interface ListedSession {
@@ -63,6 +73,8 @@ export interface AgentReader {
   source(session: ListedSession, key: Buffer): Result<FormSource>;
   /** The name of the file that made `head` or `source` give `INPUT_TOO_LARGE`, else `undefined`. */
   tooLarge(session: ListedSession, key: Buffer): string | undefined;
+  /** True if the start of a session is read from a file beside it too, which is not one of its `files`. */
+  readonly readsBeside?: boolean;
 }
 
 export interface FileList {
@@ -72,14 +84,14 @@ export interface FileList {
 
 /**
  * The regular files below the places that `matches` accepts. A place itself may be a link, as the config folder of
- * Claude Code may be. A link below a place is never followed. Names come in reverse order, so that a limit keeps the
- * latest dated folders.
+ * Claude Code may be. A link below a place is never followed. A place with `*` takes each folder name there: only the
+ * part before the first `*` may be a link. Names come in reverse order, so that a limit keeps the latest dated folders.
  */
 export function listFiles(places: readonly string[], matches: (name: string) => boolean, limits: ListLimits): FileList {
   const files: ListedFile[] = [];
   let folders = 0;
   let limited = false;
-  const walk = (folder: string, depth: number): void => {
+  const walk = (place: string, folder: string, depth: number, below: readonly string[]): void => {
     if (folders >= limits.folders) {
       limited = true;
       return;
@@ -90,30 +102,33 @@ export function listFiles(places: readonly string[], matches: (name: string) => 
       limited ||= names.error.code !== 'NOT_FOUND';
       return;
     }
+    const [next, ...rest] = below;
     for (const name of names.value.toSorted().toReversed()) {
+      if (next !== undefined && next !== '*' && next !== name) continue;
       const path = join(folder, name);
       const stat = statPath(path);
       if (!stat.ok || stat.value === undefined) continue;
       if (stat.value.isDirectory()) {
-        if (depth + 1 < limits.depth) walk(path, depth + 1);
+        if (depth + 1 < limits.depth) walk(place, path, depth + 1, rest);
         else limited = true;
-      } else if (stat.value.isFile() && matches(name)) {
+      } else if (next === undefined && stat.value.isFile() && matches(name)) {
         if (files.length >= limits.files) {
           limited = true;
           return;
         }
-        files.push({ path, name, size: Number(stat.value.size), mtimeMs: Number(stat.value.mtimeMs) });
+        files.push({ path, name, place, size: Number(stat.value.size), mtimeMs: Number(stat.value.mtimeMs) });
       }
     }
   };
   for (const place of places) {
+    const { folder, below } = splitPlace(place);
     let real: string;
     try {
-      real = realpathSync(place);
+      real = realpathSync(folder);
     } catch {
       continue;
     }
-    walk(real, 0);
+    walk(folder, real, 0, below);
   }
   return { files, limited };
 }
@@ -170,6 +185,164 @@ const codexReader = (agent: AgentKey): AgentReader => ({
   },
 });
 
-const codexKey = parseAgentKey('codex');
+/**
+ * One entry for each file. Two files with the same id, such as an id that the person chose in two projects, stay apart.
+ */
+function eachFile(files: readonly ListedFile[], idOf: (file: ListedFile) => string | undefined): readonly ListedSession[] {
+  const ids = files.map(file => idOf(file) ?? file.path);
+  const counts = new Map<string, number>();
+  for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
+  return files.map((file, at) => {
+    const id = ids[at] as string;
+    return { id: counts.get(id) === 1 ? id : file.path, files: [file] };
+  });
+}
 
-export const AGENT_READERS: readonly AgentReader[] = Object.freeze(codexKey.ok ? [codexReader(codexKey.value)] : []);
+const piReader = (agent: AgentKey): AgentReader => ({
+  agent,
+  version: PI_READER,
+  list(places, limits) {
+    const { files, limited } = listFiles(places, name => name.endsWith('.jsonl'), limits);
+    return ok({ sessions: eachFile(files, file => piSessionId(file.name)), limited });
+  },
+  head(session, key) {
+    const [file] = session.files;
+    if (file === undefined) return err('BAD_INPUT');
+    const header = readPiSession(file.path, key);
+    if (!header.ok) return header;
+    const { nativeId, cwd, startedAt, parentId } = header.value;
+    return ok({ nativeId, folder: cwd, startedAt, parents: parentId === null ? [] : [parentId] });
+  },
+  source(session, key) {
+    const [file] = session.files;
+    return file === undefined ? err('BAD_INPUT') : piSource({ file: file.path, key });
+  },
+  // No file of Pi is compressed, so no read refuses one for its size.
+  tooLarge: () => undefined,
+});
+
+/** The files of each session folder, the one of the main agent first, then the ones of its subagents by their id. */
+function kimiSessions(files: readonly ListedFile[]): readonly ListedSession[] {
+  const folders = new Map<string, { readonly id: string; readonly files: ListedFile[] }>();
+  for (const file of files) {
+    const found = kimiFile(file.path);
+    if (found === undefined) continue;
+    const folder = folders.get(found.sessionFolder) ?? { id: found.nativeId, files: [] };
+    folder.files.push({ ...file, name: found.agent === 'main' ? 'main' : `agent-${found.agent}.jsonl` });
+    folders.set(found.sessionFolder, folder);
+  }
+  const counts = new Map<string, number>();
+  for (const { id } of folders.values()) counts.set(id, (counts.get(id) ?? 0) + 1);
+  const rank = (file: ListedFile): string => (file.name === 'main' ? '' : file.name);
+  return [...folders].map(([folder, { id, files: held }]) => ({
+    id: counts.get(id) === 1 ? id : folder,
+    files: held.toSorted((a, b) => (rank(a) < rank(b) ? -1 : 1)),
+  }));
+}
+
+const kimiReader = (agent: AgentKey): AgentReader => ({
+  agent,
+  version: KIMI_READER,
+  readsBeside: true,
+  list(places, limits) {
+    const { files, limited } = listFiles(places, name => name === 'wire.jsonl', limits);
+    return ok({ sessions: kimiSessions(files), limited });
+  },
+  head(session, key) {
+    const [file] = session.files;
+    if (file === undefined) return err('BAD_INPUT');
+    const facts = readKimiSession(file.path, key, file.place);
+    if (!facts.ok) return facts;
+    const { nativeId, cwd, startedAt, forkedFrom } = facts.value;
+    return ok({ nativeId, folder: cwd, startedAt, parents: forkedFrom === null ? [] : [forkedFrom] });
+  },
+  source(session, key) {
+    const [file] = session.files;
+    return file === undefined ? err('BAD_INPUT') : kimiSource({ files: session.files, place: file.place, key });
+  },
+  // No file of Kimi Code is compressed, so no read refuses one for its size.
+  tooLarge: () => undefined,
+});
+
+/**
+ * One entry for each session of a project. A session that is in its folder and in the archive folder is taken one time,
+ * from its folder.
+ */
+function qwenSessions(files: readonly ListedFile[]): readonly ListedSession[] {
+  const found = new Map<string, { readonly id: string; readonly file: ListedFile; readonly archived: boolean }>();
+  for (const file of files) {
+    const place = qwenFile(file.path);
+    if (place === undefined) continue;
+    const session = join(place.project, place.id);
+    const held = found.get(session);
+    if (held === undefined || (held.archived && !place.archived)) {
+      found.set(session, { id: place.id, file, archived: place.archived });
+    }
+  }
+  const counts = new Map<string, number>();
+  for (const { id } of found.values()) counts.set(id, (counts.get(id) ?? 0) + 1);
+  return [...found].map(([session, { id, file }]) => ({ id: counts.get(id) === 1 ? id : session, files: [file] }));
+}
+
+const qwenReader = (agent: AgentKey): AgentReader => ({
+  agent,
+  version: QWEN_READER,
+  list(places, limits) {
+    const { files, limited } = listFiles(places, name => name.endsWith('.jsonl'), limits);
+    return ok({ sessions: qwenSessions(files), limited });
+  },
+  head(session, key) {
+    const [file] = session.files;
+    if (file === undefined) return err('BAD_INPUT');
+    const header = readQwenSession(file.path, key);
+    if (!header.ok) return header;
+    const { nativeId, cwd, startedAt, forkedFrom } = header.value;
+    return ok({ nativeId, folder: cwd, startedAt, parents: forkedFrom === null ? [] : [forkedFrom] });
+  },
+  source(session, key) {
+    const [file] = session.files;
+    return file === undefined ? err('BAD_INPUT') : qwenSource({ file: file.path, key });
+  },
+  // No file of Qwen Code is compressed, so no read refuses one for its size.
+  tooLarge: () => undefined,
+});
+
+/** The name of a session file holds only the start of the id, so the id is read from the header. */
+function geminiSessionId(file: ListedFile): string | undefined {
+  const line = readSourceFirstLine(file.path);
+  const header = line.ok ? parseJson(line.value) : undefined;
+  return header?.ok === true ? textOf(fieldsOf(header.value)?.['sessionId']) : undefined;
+}
+
+const geminiReader = (agent: AgentKey): AgentReader => ({
+  agent,
+  version: GEMINI_READER,
+  readsBeside: true,
+  list(places, limits) {
+    const { files, limited } = listFiles(places, name => name.endsWith('.jsonl'), limits);
+    return ok({ sessions: eachFile(files, geminiSessionId), limited });
+  },
+  head(session, key) {
+    const [file] = session.files;
+    if (file === undefined) return err('BAD_INPUT');
+    const header = readGeminiSession(file.path, key);
+    if (!header.ok) return header;
+    const { nativeId, cwd, startedAt, parentId } = header.value;
+    return ok({ nativeId, folder: cwd, startedAt, parents: parentId === null ? [] : [parentId] });
+  },
+  source(session, key) {
+    const [file] = session.files;
+    return file === undefined ? err('BAD_INPUT') : geminiSource({ file: file.path, key });
+  },
+  // No file of Gemini CLI is compressed, so no read refuses one for its size.
+  tooLarge: () => undefined,
+});
+
+const READERS = [
+  ['codex', codexReader], ['pi', piReader], ['kimi-code', kimiReader], ['qwen-code', qwenReader], ['gemini-cli', geminiReader],
+] as const;
+
+export const AGENT_READERS: readonly AgentReader[] = Object.freeze(READERS.flatMap(([name, make]) => {
+  const key = parseAgentKey(name);
+  return key.ok ? [make(key.value)] : [];
+}));

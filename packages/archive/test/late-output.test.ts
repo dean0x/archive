@@ -127,6 +127,98 @@ describe('the running sessions of a Codex command', () => {
   });
 });
 
+describe('a call that names a file in which an agent saves output', () => {
+  const uuid = '3aef7b29-3ff2-4573-9f98-47a55169da02';
+  const hash = 'ab'.repeat(32);
+  const kimi = '/invented/.kimi-code/sessions/wd_work_6eda004cb6f1/session_1';
+  const qwen = `/invented/.qwen/tmp/${hash}`;
+  const gemini = '/invented/.gemini/tmp/work';
+  const drops = (agent: string, input: unknown): boolean => createRunningSessions(agent, {}).drops('a_tool', input, false);
+  const cat = (path: string) => ({ command: `cat ${path}` });
+
+  it.each([
+    ['pi', cat('/invented/T/pi-bash-0123456789abcdef.log')],
+    ['pi', { path: '/invented/T/pi-powershell-0123456789abcdef.log' }],
+    ['pi', { path: '/invented/T/pi-mcp-0123456789abcdef.json' }],
+    ['pi', { path: '/invented/T/pi-codemode-0123456789abcdef.txt' }],
+    ['pi', cat('"$TMPDIR"/pi-bash-*.log')],
+    ['pi', cat('/invented/T/pi-*')],
+    ['kimi-code', { path: `${kimi}/agents/main/tasks/bash-ab12cd34/output.log` }],
+    ['kimi-code', { path: `${kimi}/tasks/bash-ab12cd34/output.log` }],
+    ['kimi-code', cat('tasks/bash-ab12cd34/output.log')],
+    ['kimi-code', cat('tasks/*/output.log')],
+    ['kimi-code', { path: `${kimi}/agents/main/tool-results/Bash-call_1-${uuid}.txt` }],
+    ['kimi-code', cat(`tool-results/Bash-call_1-${uuid}.txt`)],
+    ['kimi-code', { pattern: 'SHOP', path: `${kimi}/agents/agent-0/tool-results` }],
+    ['kimi-code', cat('/invented/.kimi-code/sessions/*/*/agents/*/tool-results/*')],
+    ['kimi-code', cat('/tmp/kimi-code/task-output/bash-ab12cd34.log')],
+    ['qwen-code', { file_path: `${qwen}/background-shells/s1/shell-bg_1a2b3c4d.output` }],
+    ['qwen-code', cat('shell-bg_1a2b3c4d.output')],
+    ['qwen-code', cat('shell-bg_*')],
+    ['qwen-code', { file_path: `${qwen}/run_shell_command_0123456789ab.output` }],
+    ['qwen-code', cat('mcp__desk__open_0123456789ab.output')],
+    ['qwen-code', cat('*.output')],
+    ['qwen-code', { file_path: `${qwen}/tool-results/call_1.txt` }],
+    ['qwen-code', cat(`${qwen}/*`)],
+    ['qwen-code', { command: `cd ${qwen} && cat tool-results/call_1.txt` }],
+    ['gemini-cli', { file_path: `${gemini}/tool-outputs/session-${uuid}/run_shell_command_1.txt` }],
+    ['gemini-cli', cat(`tool-outputs/session-${uuid}/run_shell_command_1.txt`)],
+    ['gemini-cli', { pattern: 'SHOP', dir_path: `${gemini}/tool-outputs` }],
+    ['gemini-cli', { file_path: '/invented/.gemini/tmp/background-processes/background-4711.log' }],
+    ['gemini-cli', cat('background-processes/background-4711.log')],
+    ['gemini-cli', cat('background-processes/background-*.log')],
+    // The session files, which the program tells its model to read: they hold each output.
+    ['kimi-code', { path: `${kimi}/agents/main/wire.jsonl` }],
+    ['kimi-code', cat('wire.jsonl')],
+    ['kimi-code', { pattern: 'SHOP', path: `${kimi}/agents/agent-0` }],
+    ['kimi-code', { pattern: 'SHOP', path: kimi, glob: '*.jsonl' }],
+    ['kimi-code', cat('agents/*/*.jsonl')],
+    ['kimi-code', { command: 'grep -r SHOP /invented/.kimi-code/sessions' }],
+    ['qwen-code', { pattern: 'SHOP', path: '/invented/.qwen/projects/-invented-work/chats', glob: `${uuid}.jsonl` }],
+    ['qwen-code', { pattern: 'SHOP', path: '/data/qwen/projects/-invented-work/chats' }],
+    ['qwen-code', { file_path: `/invented/.qwen/projects/-invented-work/subagents/${uuid}/agent-a1.jsonl` }],
+    ['qwen-code', { command: 'grep -r SHOP ~/.qwen/projects' }],
+    ['gemini-cli', { file_path: `${gemini}/chats/session-2026-12-30T09-00-6f3fa78d.jsonl` }],
+    ['gemini-cli', cat('session-2026-12-30T09-00-6f3fa78d.jsonl')],
+    ['gemini-cli', { pattern: 'SHOP', dir_path: gemini }],
+    ['gemini-cli', cat('/invented/.gemini/tmp/*/chats/*')],
+    // Each text of an input is judged, at any depth.
+    ['pi', { steps: [{ run: ['cat', '/invented/T/pi-bash-0123456789abcdef.log'] }] }],
+    ['pi', JSON.stringify(cat('/invented/T/pi-bash-0123456789abcdef.log'))],
+  ])('drops its result for %s: %j', (agent, input) => {
+    expect(drops(agent, input)).toBe(true);
+  });
+
+  const projectFiles = [
+    'docs/tasks/one/output.log.md', 'src/tool-outputs.ts', 'src/tool-results.ts', 'docs/tool-outputs/session-notes.md',
+    'src/agents/planner/tasks/index.ts', 'src/sessions/api/v1/tasks/list.ts', 'test/pi-mcp-server.ts',
+    'src/background-processes.ts', 'logs/build.log', 'docs/tool-results/summary.txt', 'out/report.output.md', 'tmp/notes.txt',
+    'src/agents/**/*.ts', 'src/sessions/wire.ts', 'docs/wire.jsonl.md', 'docs/chats/notes.md', 'src/projects/chats/index.ts',
+    'data/agents/list.jsonl',
+  ];
+
+  it.each(['pi', 'kimi-code', 'qwen-code', 'gemini-cli'])('keeps the result of a project file with a similar name for %s', agent => {
+    expect(projectFiles.filter(path => drops(agent, cat(path)) || drops(agent, { path }))).toEqual([]);
+  });
+
+  it.each([
+    ['kimi-code', `/invented/.kimi-code/sessions/${'**/'.repeat(26)}notes`],
+    ['kimi-code', `agents/a/${'*'.repeat(60_000)}`],
+    ['kimi-code', `tasks/${'*'.repeat(60_000)}`],
+    ['qwen-code', '*'.repeat(60_000)],
+    ['gemini-cli', `background-processes/background-${'*'.repeat(60_000)}`],
+  ])('judges a word with many glob marks in a short time for %s (case %#)', (agent, path) => {
+    const start = performance.now();
+    expect(drops(agent, { path })).toBe(false);
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+
+  it('judges no such name for another agent', () => {
+    expect([drops('codex', cat('/invented/T/pi-bash-0123456789abcdef.log')), drops('opencode', cat('shell-bg_1a2b3c4d.output'))])
+      .toEqual([false, false]);
+  });
+});
+
 describe('a capture of a session with background commands', () => {
   let p: ProjectRef;
   let folder: string;

@@ -11,7 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `archive add --held <session id>` lets one held session in. If the session came from `archive add`, send it again.
 - `archive forget` also takes the name that another agent gave to its session. It holds back a later session of another agent with two messages in a row of the forgotten one.
 - A stand-alone project gets the file `agents.json` in its archive store. The file names the agents whose sessions the project takes. If its `off` list names an agent, `archive add` refuses the sessions of that agent.
-- The capture worker can find and read session files of other agents. No other agent is active in this version, so the worker still reads only the sessions of Claude Code.
+- The capture worker can find and read the session files of Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. No other agent is active in this version, so the worker still reads only the sessions of Claude Code.
 - `archive doctor` gives the number of sessions of other agents that are not stored because their folder is gone and its project is not known.
 - `archive doctor` names each agent that the `off` list of `agents.json` turns off. The archive stores no sessions of such an agent, makes no entry in it, and gives it nothing, also no search.
 - `archive doctor` says in one line when the store can not be written.
@@ -27,6 +27,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - While no program is set to write the lessons, `archive doctor` of a stand-alone project can give `setup` as `ok`.
+- The archive also drops the result of a tool call that names a file such as `.env` in the field `include_pattern`. `archive redact --rerun` now judges every session of an earlier version again.
 - In a Git project with no program set for the lessons, `archive init` no longer stops when it finds no `claude`. It writes the hooks and says that the lessons will use Claude Code when it is signed in.
 - If the program that is set for the lessons is gone, `archive init` keeps the setting and says that the lessons wait.
 - The first run of the lessons takes the ten sessions with the newest start, not the ten newest captures. It passes the messages that the other sessions have at that time.
