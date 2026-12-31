@@ -15,6 +15,8 @@ import { connectAppServer } from '../../../../tests/helpers/codex-app-server.js'
 import type { AppServer } from '../../../../tests/helpers/codex-app-server.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelRequest, Reply } from '../../../../tests/helpers/fake-model.js';
+import { inSuite, recordProof } from '../../../../tests/helpers/probe-results.js';
+import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { count, shop, stored, textOf } from '../../../../tests/helpers/probe-shop.js';
 import type { Shop } from '../../../../tests/helpers/probe-shop.js';
 
@@ -38,6 +40,18 @@ const LAST = [
   ['green', 'Invented answer with no call.'], ['blue', 'Invented answer before the stop.'],
   ['blue', 'Invented answer after the stop.'],
 ] as const;
+
+/** The tests of this file that prove a check of Codex. Its reader probe proves the other checks. */
+const CLAIMS: readonly AgentClaim[] = [{
+  agent: 'codex', version: VERSION, signedIn: false,
+  checks: {
+    wake: inSuite(`codex ${VERSION} with the archive server`,
+      'gives the model the whole instructions with the result of its tool search', 'serves each of two open projects its own store',
+      ...LAST.map(([name, text]) => `stores the last turn of each run in ${name}: ${text}`), 'stores no session in another project'),
+    wayOut: inSuite(`codex ${VERSION} with the archive server`, 'brings the lessons to the model one time, with the reply of the first search'),
+  },
+}];
+afterAll(({}, file) => recordProof(CLAIMS, file));
 
 const SEARCH = { name: 'search', namespace: `mcp__${NAMES.mcpServer}`, args: JSON.stringify({ query: 'invented migration' }) };
 const searchAs = (id: string): Reply => ({ calls: [{ id, ...SEARCH }] });

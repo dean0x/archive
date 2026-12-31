@@ -10,6 +10,8 @@ import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall } from '../../../../tests/helpers/fake-model.js';
 import { connectKimi } from '../../../../tests/helpers/kimi-server.js';
 import { connectPi } from '../../../../tests/helpers/pi-rpc.js';
+import { inSuite, recordProof } from '../../../../tests/helpers/probe-results.js';
+import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { storedEvents } from '../../../../tests/helpers/session-capture.js';
 import { ingestSession } from '../../src/agents/ingest.js';
 import { piSessionId, piSource } from '../../src/agents/pi.js';
@@ -33,6 +35,18 @@ const ACTIVE = process.env.ARCHIVE_PROOF === '1';
 const PI_VERSION = '1.12.0';
 const KIMI_VERSION = '2.11.0';
 const ENV_VALUE = 'invented-value-123';
+
+/** The tests of this file that prove a check of each agent. Their server probe proves the other checks. */
+const readerClaim = (agent: 'pi' | 'kimi-code', suite: string, version: string): AgentClaim => {
+  const form = 'gives the reader no unknown row, each invented text one time and no value of .env';
+  const typed = 'marks as typed none of the prompts, as later the ones of a person, and as no the words of the program';
+  return {
+    agent, version, signedIn: false,
+    checks: { form: inSuite(`${suite} ${version}`, form), typed: inSuite(`${suite} ${version}`, typed), change: inSuite(`${suite} ${version}`, form) },
+  };
+};
+const CLAIMS: readonly AgentClaim[] = [readerClaim('pi', 'pi', PI_VERSION), readerClaim('kimi-code', 'kimi code', KIMI_VERSION)];
+afterAll(({}, file) => recordProof(CLAIMS, file));
 const MODEL = 'invented-model';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 type Raw = Readonly<Record<string, any>>;

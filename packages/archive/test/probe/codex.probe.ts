@@ -12,6 +12,8 @@ import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall, Reply } from '../../../../tests/helpers/fake-model.js';
 import { linearRunner } from '../../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
+import { inSuite, recordProof } from '../../../../tests/helpers/probe-results.js';
+import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { storedEvents } from '../../../../tests/helpers/session-capture.js';
 import { codexSource } from '../../src/agents/codex.js';
 import { ingestSession } from '../../src/agents/ingest.js';
@@ -33,6 +35,29 @@ const VERSION = '0.180.0';
 const PROMPT = 'Invented prompt one.';
 const ENV_VALUE = 'invented-value-123';
 const ARGUMENTS = '{"cmd": "cat .env"}';
+
+/** The tests of this file that prove a check of Codex. Its server probe proves the other checks. */
+const EXEC = 'gives the reader a headless prompt with the mark "no", no unknown row and no value of .env';
+const LEGACY = 'reads a legacy file with each invented text one time, and adds no event after the migration';
+const PAGINATED = 'reads a paginated thread and its revert file with each invented text one time, and marks the turn taken back';
+const EXEC_SUITE = `codex exec ${VERSION}`;
+const APP_SUITE = `codex app-server ${VERSION}`;
+const CLAIMS: readonly AgentClaim[] = [{
+  agent: 'codex', version: VERSION, signedIn: false,
+  checks: {
+    form: [
+      ...inSuite(EXEC_SUITE, EXEC),
+      ...inSuite(`${APP_SUITE}, a command that goes on`, 'gives the reader the later output of the clean command, and no unknown row'),
+      ...inSuite(APP_SUITE, LEGACY, PAGINATED),
+    ],
+    typed: [
+      ...inSuite(EXEC_SUITE, EXEC),
+      ...inSuite(APP_SUITE, LEGACY, PAGINATED, 'stores the prompt of a subagent as not from a person, in a session of its own'),
+    ],
+    change: inSuite(APP_SUITE, LEGACY, PAGINATED),
+  },
+}];
+afterAll(({}, file) => recordProof(CLAIMS, file));
 
 type Row = {
   readonly type: string;

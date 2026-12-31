@@ -13,6 +13,8 @@ import { OTHER_ID, PROJECT_ID, unwrap } from '../../../../tests/helpers/archive-
 import { waitFor } from '../../../../tests/helpers/built-bin.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall, ModelRequest } from '../../../../tests/helpers/fake-model.js';
+import { inSuite, recordProof } from '../../../../tests/helpers/probe-results.js';
+import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { count, shop, stored, textOf } from '../../../../tests/helpers/probe-shop.js';
 import type { Shop } from '../../../../tests/helpers/probe-shop.js';
 
@@ -94,6 +96,22 @@ const PROGRAMS: readonly Program[] = [
     flags: ['-m', 'gemini-2.5-pro'], acpNotes: 0, printSearch: false,
   },
 ];
+
+/** The tests of this file that prove a check of each agent. Their reader probe proves the other checks. */
+const CLAIMS: readonly AgentClaim[] = PROGRAMS.map(({ name, agent, version }) => {
+  // The runner puts quotes around each value of the title.
+  const suite = `'${name}' '${version}' with the archive server`;
+  return {
+    agent, version, signedIn: false,
+    checks: {
+      wake: inSuite(suite, 'serves each of two open projects its own store in the ACP mode',
+        ...LAST.map(([shopName, text]) => `stores the last turn of each run in ${shopName}: ${text}`)),
+      wayOut: inSuite(suite, 'runs our start hook with its time limit in a print run, whose request holds the lesson one time',
+        ...(name === 'gemini' ? ['runs our start hook in the interactive mode, whose request holds the lesson'] : [])),
+    },
+  };
+});
+afterAll(({}, file) => recordProof(CLAIMS, file));
 
 /** What one run of the interactive mode showed. */
 interface Terminal {

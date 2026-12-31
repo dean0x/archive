@@ -13,6 +13,8 @@ import { initializedRoot, unwrap } from '../../../../tests/helpers/archive-proje
 import { waitFor } from '../../../../tests/helpers/built-bin.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall } from '../../../../tests/helpers/fake-model.js';
+import { inSuite, recordProof } from '../../../../tests/helpers/probe-results.js';
+import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { storedEvents } from '../../../../tests/helpers/session-capture.js';
 import type { FormRow, FormSession } from '../../src/agents/form.js';
 import { ingestSession } from '../../src/agents/ingest.js';
@@ -35,6 +37,27 @@ const ACTIVE = process.env.ARCHIVE_PROOF === '1';
 const QWEN_VERSION = '0.35.0';
 const GEMINI_VERSION = '0.74.1';
 const ENV_VALUE = 'invented-value-123';
+
+/** The tests of this file that prove a check of each agent. Their server probe proves the other checks. */
+const FORM = 'gives the reader no unknown row, each invented text one time and no value of a listed file';
+const QWEN_SUITE = `qwen code ${QWEN_VERSION}`;
+const GEMINI_SUITE = `gemini cli ${GEMINI_VERSION}`;
+const CLAIMS: readonly AgentClaim[] = [{
+  agent: 'qwen-code', version: QWEN_VERSION, signedIn: false,
+  checks: {
+    form: inSuite(QWEN_SUITE, FORM),
+    typed: inSuite(QWEN_SUITE, 'marks as typed none of the prompts, as later the ones of a person, and as no the notice of a task'),
+    change: inSuite(QWEN_SUITE, FORM),
+  },
+}, {
+  agent: 'gemini-cli', version: GEMINI_VERSION, signedIn: false,
+  checks: {
+    form: inSuite(GEMINI_SUITE, FORM),
+    typed: inSuite(GEMINI_SUITE, 'marks the prompts of a person as later, and the words of the program and of a subagent as no'),
+    change: inSuite(GEMINI_SUITE, FORM, 'marks the turn that a person took back with /rewind, and stores the next one'),
+  },
+}];
+afterAll(({}, file) => recordProof(CLAIMS, file));
 const PEM_VALUE = 'invented-pem-value-456';
 const MODEL = 'invented-model';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
