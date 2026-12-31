@@ -3,7 +3,7 @@ import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
 import { LISTED_FILE_DROP } from '../redact/secret-files.js';
 import {
-  DATABASE_FILES, MAX_ID_CHARS, MAX_LIST_ROWS, compareKeys, fetchByKey, groupsOf, guardedSql, listSessions,
+  DATABASE_FILES, MAX_ID_CHARS, MAX_LIST_ROWS, compareKeys, fetchByKey, groupsOf, guardedSql, listSessions, listedFolder,
   readDatabasePage,
 } from './database.js';
 import type { DatabasePage, PageQuery, SessionList, SqlRow, SqlValue, TableSet } from './database.js';
@@ -67,7 +67,7 @@ const seconds = (column: string): string =>
   `THEN ${column} / 1000 ELSE ${column} END`;
 
 const LIST_SQL = `SELECT s.rowid AS at, ${text('s.id', 'id')}, ${text('s.session_type', 'type')}, ` +
-  `${text('s.created_at', 'created')}, ${text('s.updated_at', 'updated')}, ` +
+  `${text('s.created_at', 'created')}, ${text('s.updated_at', 'updated')}, ${text('s.working_dir', 'cwd')}, ` +
   '(SELECT MAX(m.id) FROM messages m WHERE m.session_id = s.id) AS last, ' +
   '(SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS messages ' +
   'FROM sessions s WHERE s.rowid <= ? ORDER BY s.rowid DESC';
@@ -120,9 +120,11 @@ export interface GooseEntry {
   /** The measure of the session for the limit of a round. */
   readonly bytes: number;
   readonly changedMs: number;
+  /** The folder of the session now. */
+  readonly folder?: string;
 }
 
-function entryOf({ id, type, created, updated, last, messages }: SqlRow): GooseEntry | null | undefined {
+function entryOf({ id, type, created, updated, cwd, last, messages }: SqlRow): GooseEntry | null | undefined {
   if (UNLISTED_TYPES.has(type ?? null)) return null;
   // A type that can not be read can be one that is not listed.
   if (typeof id !== 'string' || id === '' || id.length > MAX_ID_CHARS || typeof type !== 'string') return undefined;
@@ -134,6 +136,7 @@ function entryOf({ id, type, created, updated, last, messages }: SqlRow): GooseE
     signal: JSON.stringify([updated, String(last), count]),
     bytes: count * ROW_BYTES,
     changedMs: (secondsOf(updated) ?? 0) * 1000,
+    ...listedFolder(cwd),
   };
 }
 

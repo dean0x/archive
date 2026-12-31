@@ -275,9 +275,9 @@ describe('the field of the other agents', () => {
     expect(report().otherAgents?.lastRead).toBe(AT);
     expect(agent('codex')).toEqual({
       agent: 'codex', found: 'found', state: 'active', class: 2, proof: null, entry: { mcp: 'ours' },
-      stored: 4, waiting: 1, folderGone: 0, noAnswer: 0, overLimit: 0, tooLarge: 2, unknownRows: 0,
+      stored: 4, waiting: 1, folderGone: 0, noAnswer: 0, overLimit: 0, tooLarge: 2, unknownRows: 0, startedElsewhere: 0,
     });
-    expect(agent('pi')).toMatchObject({ stored: null, waiting: null, tooLarge: null });
+    expect(agent('pi')).toMatchObject({ stored: null, waiting: null, tooLarge: null, startedElsewhere: null });
   });
 
   it('gives the proven version of a row that has one', () => {
@@ -439,8 +439,31 @@ describe.each(DATABASE_FORMS)('the report for a %s database', form => {
   it('gives the counts of the last scan', async () => {
     await scanned();
 
-    expect(item()).toMatchObject({ state: 'active', found: 'found', stored: 1, waiting: 0, tooLarge: 0, unknownRows: 0 });
+    expect(item()).toMatchObject({
+      state: 'active', found: 'found', stored: 1, waiting: 0, tooLarge: 0, unknownRows: 0, startedElsewhere: 0,
+    });
     expect(given().otherAgents?.lastRead).toBe('2026-12-29T13:00:00.000Z');
+  });
+
+  it.each<readonly [number, string]>([
+    [1, 'session began in another folder and is not stored.'],
+    [2, 'sessions began in another folder and are not stored.'],
+  ])('counts %d that began in another folder, in the field and in a line', async (count, words) => {
+    await scanned();
+    const elsewhere = scratch('elsewhere-');
+    const added = Array.from({ length: count }, (_, at) => `ses_${at + 2}`);
+    for (const session of added) {
+      db.add(session, { folder: elsewhere, at: AT });
+      db.prompt(session, `An invented request of ${PRIVATE}.`);
+    }
+    await scan();
+    for (const session of added) db.move(session, p.root);
+
+    await scan();
+
+    const product = only().find(row => row.key === db.agent)?.product;
+    expect(item()).toMatchObject({ stored: 1, startedElsewhere: count });
+    expect(given().otherAgentsNotes).toContain(`${count} ${product} ${words}`);
   });
 
   it('names a session that waits after several reads found the database busy', async () => {

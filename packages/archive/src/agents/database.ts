@@ -25,6 +25,8 @@ const CHUNK_BYTES = MAX_BATCH_BYTES / 2;
 /** The longest id of a session that a reader takes. */
 export const MAX_ID_CHARS = 200;
 const NO_HASH = '0'.repeat(64);
+/** The longest folder that a list gives for a session. */
+const MAX_FOLDER_CHARS = 4_096;
 /** The files of a chunk of a database read, which keeps no place in a file. */
 export const DATABASE_FILES: Readonly<Record<string, FormFile>> =
   Object.freeze({ main: { offset: 0, size: 0, mtime_ms: 0, head_fingerprint: NO_HASH, tail_fingerprint: NO_HASH } });
@@ -189,6 +191,10 @@ export function readDatabasePage(
     opened.value.close();
   }
 }
+
+/** The field of a list entry for the folder of its session now. A value that can not be a folder gives none. */
+export const listedFolder = (value: SqlValue | undefined): { readonly folder?: string } =>
+  (typeof value === 'string' && value !== '' && value.length <= MAX_FOLDER_CHARS ? { folder: value } : {});
 
 export interface SessionList<Entry> {
   readonly sessions: readonly Entry[];

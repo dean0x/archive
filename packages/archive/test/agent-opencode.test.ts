@@ -291,7 +291,16 @@ describe('the list of the OpenCode sessions', () => {
 
     expect(listing()).toEqual([{
       id: SESSION, files: [expect.objectContaining({ path: file, name: 'main', mtimeMs: START, signal: expect.any(String) })],
+      folder: '/invented/project',
     }]);
+  });
+
+  it('gives the present folder of each session, and none for one that is no text', () => {
+    addSession(SESSION, { directory: '/invented/one' });
+    addSession('ses_2', { directory: null });
+
+    expect(listing().map(one => [one.id, one.folder]).toSorted())
+      .toEqual([[SESSION, '/invented/one'], ['ses_2', undefined]]);
   });
 
   it('measures a session by the number of its saved changes', () => {
@@ -914,6 +923,16 @@ describe('the list of the sessions of both lines', () => {
       .toEqual([new Set([...one, ...two]).size, new Set([...one, ...two]).size, true]);
     expect(queries.filter(sql => /\b(?:message|part|session_message|session_part)\b/u.test(sql) && !sql.includes('pragma_')))
       .toEqual([]);
+  });
+
+  it('gives the folder of the 2.x row, also for a session that has a 1.x row too', () => {
+    addSession('ses_1', { directory: '/invented/one' });
+    addSession('ses_both', { directory: '/invented/old' });
+    addSession2('ses_both', { directory: '/invented/new' });
+    addSession2('ses_two', { directory: '/invented/two' });
+
+    expect(listing().map(one => [one.id, one.folder]).toSorted())
+      .toEqual([['ses_1', '/invented/one'], ['ses_both', '/invented/new'], ['ses_two', '/invented/two']]);
   });
 
   it('changes the signal of a session with the number and the time of each table that holds it', () => {

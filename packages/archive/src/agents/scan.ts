@@ -3,7 +3,7 @@ import { basename, dirname, sep } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { DecisionFile, ErrorCode, ProjectRef, Result, SessionId } from '@internal/contract';
 import { BACKFILL_LIMITS } from '../capture/backfill.js';
-import { sessionFolderOwner } from '../capture/source-root.js';
+import { isWithin, sessionFolderOwner } from '../capture/source-root.js';
 import type { RootCache, SessionFolderOwner } from '../capture/source-root.js';
 import { logError } from '../errlog.js';
 import { statPath } from '../fsx.js';
@@ -92,6 +92,8 @@ export interface AgentCounts {
   readonly overLimit: number;
   /** `names` are the files of sessions of this project only. */
   readonly tooLarge: { readonly count: number; readonly names: readonly string[] };
+  /** The sessions that began in another folder and are now in this project. They are not stored. None is 0. */
+  readonly startedElsewhere?: number;
 }
 
 export type ScanLimit = 'listing' | 'folders' | 'checks' | 'round' | 'cache' | 'names';
@@ -374,6 +376,21 @@ const ownerOf = (round: Round, folder: string): Result<SessionFolderOwner> =>
   sessionFolderOwner(round.p, folder, round.folders, round.roots);
 
 /**
+ * True for a session that a scan saw first in another folder and whose folder is now in this project. It stays out, so it
+ * is only counted. Git is asked only about a work folder of the project and the folders below one.
+ */
+function beganElsewhere(round: Round, { agent, session, key }: Found, tombstoned: ReadonlySet<string>): boolean {
+  const { folder } = session;
+  if (folder === undefined || round.entries.get(key)?.kind !== 'other') return false;
+  if (![round.p.root, ...round.folders].some(work => isWithin(folder, work))) return false;
+  const owner = ownerOf(round, folder);
+  if (!owner.ok || owner.value !== 'this-project') return false;
+  // A forgotten session is not one of them.
+  const id = sessionIdFor('reader', agent.reader.agent, session.id);
+  return id.ok && !tombstoned.has(id.value);
+}
+
+/**
  * The entry of a session whose start gives a code that passes. A later pass checks it again, at most `MAX_GIT_TRIES`
  * times, and again that often after a change of its own files or of a file beside it. A mark as bad would stay after
  * the repair of a file beside it, as the signature of the session does not hold that file.
@@ -402,13 +419,13 @@ function checkSession(round: Round, found: Found): Result<void> {
     set(round, key, PASSING.has(code) ? later(round, found, code, tried) : unread(round, found, code, tried));
     return ok(undefined);
   }
-  const owner = ownerOf(round, head.value.folder);
+  const { nativeId, folder, startedAt, parents } = head.value;
+  const owner = ownerOf(round, folder);
+  const id = sessionIdFor('reader', agent.reader.agent, nativeId);
   if (!owner.ok || owner.value !== 'this-project') {
     set(round, key, notOurs(round, key, owner, tried));
     return ok(undefined);
   }
-  const { nativeId, startedAt, parents } = head.value;
-  const id = sessionIdFor('reader', agent.reader.agent, nativeId);
   if (!id.ok) {
     set(round, key, unread(round, found, id.error.code, tried));
     return ok(undefined);
@@ -776,9 +793,11 @@ function countsOf(
   const names: string[] = [];
   let large = 0;
   let unknownRows = 0;
+  let elsewhere = 0;
   for (const found of round.listed.values()) {
     const entry = found.agent === agent ? round.entries.get(found.key) : undefined;
     if (entry === undefined) continue;
+    if (beganElsewhere(round, found, tombstoned)) elsewhere += 1;
     if (entry.kind === 'gone') counts.folderGone += 1;
     else if (entry.kind === 'open') counts.noAnswer += 1;
     else if (entry.kind === 'large') {
@@ -793,7 +812,10 @@ function countsOf(
     }
   }
   return {
-    counts: { ...counts, tooLarge: { count: large, names: names.slice(0, MAX_NAMES) } },
+    counts: {
+      ...counts, tooLarge: { count: large, names: names.slice(0, MAX_NAMES) },
+      ...(elsewhere > 0 ? { startedElsewhere: elsewhere } : {}),
+    },
     unknownRows, limited: names.length > MAX_NAMES,
   };
 }

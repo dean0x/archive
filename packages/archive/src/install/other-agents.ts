@@ -24,7 +24,9 @@ import { isListed, readMachineFile } from './machine-file.js';
 const MAX_HELD_IDS = 10;
 
 /** The counts of the last scan that the report gives for an active agent. */
-const COUNTS = ['waiting', 'folderGone', 'noAnswer', 'overLimit', 'tooLarge', 'unknownRows', 'stored'] as const;
+const COUNTS = [
+  'waiting', 'folderGone', 'noAnswer', 'overLimit', 'tooLarge', 'unknownRows', 'stored', 'startedElsewhere',
+] as const;
 
 type Counts = Readonly<Record<(typeof COUNTS)[number], number | null>>;
 
@@ -76,6 +78,12 @@ function olderLine({ state, waiting }: OtherAgent, product: string): readonly st
   return [`${waiting} older ${product} ${sessions} ${are} not in the archive. To add ${them}, run: archive init`];
 }
 
+function elsewhereLine({ state, startedElsewhere }: OtherAgent, product: string): readonly string[] {
+  if (state !== 'active' || startedElsewhere === undefined || startedElsewhere === null || startedElsewhere === 0) return [];
+  const [sessions, are] = startedElsewhere === 1 ? ['session', 'is'] : ['sessions', 'are'];
+  return [`${startedElsewhere} ${product} ${sessions} began in another folder and ${are} not stored.`];
+}
+
 /** Is the project on the list of this machine? A machine file that can not be read or trusted has its own line. */
 function isOffTheList(p: ProjectRef, env: NodeJS.ProcessEnv): boolean {
   const home = homeOf(env);
@@ -114,7 +122,8 @@ export function otherAgents(p: ProjectRef, input: OtherAgentsInput): OtherAgents
       agent: row.key, found: agentFound(row, env), state, class: row.class, proof: row.proof ?? null,
       ...(state === 'active' && shown ? {
         entry: words[row.key] ?? {},
-        ...Object.fromEntries(COUNTS.map(name => [name, counts?.[name] ?? null])) as Counts,
+        // Counts with no value for a name have none of its sessions. No counts give null.
+        ...Object.fromEntries(COUNTS.map(name => [name, counts === undefined ? null : counts[name] ?? 0])) as Counts,
       } : {}),
     };
     return { row, of };
@@ -122,6 +131,7 @@ export function otherAgents(p: ProjectRef, input: OtherAgentsInput): OtherAgents
 
   const notes = [
     ...rows.flatMap(({ row, of }) => olderLine(of, row.product)),
+    ...rows.flatMap(({ row, of }) => elsewhereLine(of, row.product)),
     ...heldLines(ids),
     ...(held.ok ? []
       : ['held.jsonl has a line that can not be read, so no new session of another agent is stored.']),

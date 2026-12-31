@@ -175,7 +175,16 @@ describe('the list of the Goose sessions', () => {
 
     expect(listing()).toEqual([{
       id: NATIVE, files: [expect.objectContaining({ path: file, name: 'main', size: 4_096, signal: expect.any(String) })],
+      folder: '/invented/project',
     }]);
+  });
+
+  it('gives the present folder of each session, and none for one that is no text', () => {
+    addSession(SESSION, { working_dir: '/invented/one' });
+    addSession('bytes', { working_dir: new Uint8Array([1]) });
+
+    expect(listing().map(one => [one.id.split('@')[0], one.folder]).toSorted())
+      .toEqual([[SESSION, '/invented/one'], ['bytes', undefined]]);
   });
 
   it('is empty with no database', () => {

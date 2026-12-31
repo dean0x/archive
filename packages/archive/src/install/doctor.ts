@@ -99,8 +99,9 @@ export interface DoctorReport {
   /** One line when a session still waits after several busy writes. */
   readonly waitingNote?: string;
   /**
-   * One line for each finding about other agents: the count of the sessions that are not stored because their folder
-   * is gone, each entry of theirs that a person has to know about, and what waits for the person.
+   * One line for each finding about other agents: the counts of the sessions that are not stored because their folder
+   * is gone or because they began in another one, each entry of theirs that a person has to know about, and what waits
+   * for the person.
    */
   readonly otherAgentsNotes?: readonly string[];
   /** What was found for each other agent. A managed project has none. */

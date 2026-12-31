@@ -78,6 +78,8 @@ export interface KeptCounts {
   readonly overLimit: number;
   readonly tooLarge: number;
   readonly unknownRows: number;
+  /** The sessions that a scan saw first in another folder and whose folder is now in this project. None is 0. */
+  readonly startedElsewhere?: number;
 }
 
 export interface AgentsCache {
@@ -143,9 +145,11 @@ const ENTRIES: Readonly<Record<CacheEntry['kind'], Readonly<Record<string, Check
 
 const isAddCount: Check = value => exact(value, { day: matching(DAY), sessions: count, bytes: count });
 
-const KEPT_COUNTS: Readonly<Record<keyof KeptCounts, Check>> = {
+type RequiredCount = Exclude<keyof KeptCounts, 'startedElsewhere'>;
+
+const KEPT_COUNTS: Readonly<Record<RequiredCount | 'startedElsewhere?', Check>> = {
   cover: text(MAX_TEXT_CHARS), stored: count, waiting: count, folderGone: count, noAnswer: count, held: count,
-  overLimit: count, tooLarge: count, unknownRows: count,
+  overLimit: count, tooLarge: count, unknownRows: count, 'startedElsewhere?': count,
 };
 
 function isCounts(value: unknown): boolean {

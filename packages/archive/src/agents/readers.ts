@@ -53,6 +53,8 @@ export interface ListedSession {
   readonly id: string;
   /** The first file of the session comes first. */
   readonly files: readonly ListedFile[];
+  /** For a session of a database: its folder now, from its row. A session file says its first folder only. */
+  readonly folder?: string;
 }
 
 export interface Listing {
@@ -379,8 +381,10 @@ const databaseReader = (agent: AgentKey, of: DatabaseSessions): AgentReader => (
     for (const path of places) {
       const listed = of.list(path, limits.files - sessions.length);
       if (!listed.ok) return listed;
-      sessions.push(...listed.value.sessions.map(({ id, signal, bytes, changedMs }) =>
-        ({ id, files: [{ path, name: 'main', place: path, size: bytes, mtimeMs: changedMs, signal }] })));
+      sessions.push(...listed.value.sessions.map(({ id, signal, bytes, changedMs, folder }) => ({
+        id, files: [{ path, name: 'main', place: path, size: bytes, mtimeMs: changedMs, signal }],
+        ...(folder === undefined ? {} : { folder }),
+      })));
       limited ||= listed.value.limited;
     }
     return ok({ sessions, limited });

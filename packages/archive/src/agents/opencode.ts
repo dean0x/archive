@@ -1,6 +1,8 @@
 import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
-import { MAX_ID_CHARS, compareKeys, guardedSql, listSessions, readDatabasePage, readableJson } from './database.js';
+import {
+  MAX_ID_CHARS, compareKeys, guardedSql, listSessions, listedFolder, readDatabasePage, readableJson,
+} from './database.js';
 import type { DatabasePage, PageQuery, SessionList, SqlRow, SqlValue, TableSet } from './database.js';
 import type { FormRead, FormSession, FormSource } from './form.js';
 import { joinedRead, jsonFields, millisOf, text } from './opencode-read.js';
@@ -118,14 +120,16 @@ const seqSql = (session: string): string =>
 // The ids of the sessions fall with time, so the newest come first.
 /** The sessions of the 1.x table, each with its 2.x row. */
 const listOneSql = (shape: Shape): string =>
-  `SELECT ${text('s.id', 'id')}, s.time_updated AS updated, ${seqSql('s.id')}, ${goneSql(shape)} AS gone` +
-  (shape.two ? `, v.id IS NOT NULL AS two, v.time_updated AS updated_two, ${HIDDEN_SQL} AS hidden ` +
-    'FROM session s LEFT JOIN session_v2 v ON v.id = s.id' : ' FROM session s') +
+  `SELECT ${text('s.id', 'id')}, s.time_updated AS updated, ${text('s.directory', 'cwd')}, ${seqSql('s.id')}, ` +
+  `${goneSql(shape)} AS gone` +
+  (shape.two ? `, v.id IS NOT NULL AS two, v.time_updated AS updated_two, ${text('v.directory', 'cwd_two')}, ` +
+    `${HIDDEN_SQL} AS hidden FROM session s LEFT JOIN session_v2 v ON v.id = s.id` : ' FROM session s') +
   ' WHERE s.id > ? ORDER BY s.id';
 /** The sessions that only the 2.x table holds. */
 const listTwoSql = (shape: Shape): string =>
   `SELECT ${text('v.id', 'id')}, NULL AS updated, ${seqSql('v.id')}, 0 AS gone, 1 AS two, ` +
-  `v.time_updated AS updated_two, ${HIDDEN_SQL} AS hidden FROM session_v2 v WHERE v.id > ?` +
+  `v.time_updated AS updated_two, ${text('v.directory', 'cwd_two')}, ${HIDDEN_SQL} AS hidden ` +
+  'FROM session_v2 v WHERE v.id > ?' +
   (shape.one ? ' AND NOT EXISTS (SELECT 1 FROM session s WHERE s.id = v.id)' : '') + ' ORDER BY v.id';
 
 const idOf = (row: SqlRow | undefined): string | undefined => {
@@ -157,6 +161,8 @@ export interface OpencodeEntry {
   /** The measure of the session for the limit of a round. */
   readonly bytes: number;
   readonly changedMs: number;
+  /** The folder of the session now. */
+  readonly folder?: string;
 }
 
 function entryOf(row: SqlRow): OpencodeEntry | null | undefined {
@@ -174,6 +180,7 @@ function entryOf(row: SqlRow): OpencodeEntry | null | undefined {
     // The number counts from 0 the saved changes of the session, and each write of a message or a part is one.
     bytes: Number((changes ?? 0n) + 1n) * CHANGE_BYTES,
     changedMs: Math.max(millisOf(updated) ?? 0, millisOf(updatedTwo) ?? 0),
+    ...listedFolder(two === 1n ? row['cwd_two'] : row['cwd']),
   };
 }
 
