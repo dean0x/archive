@@ -252,8 +252,9 @@ export function inventedDatabase(form: DatabaseForm, root: string): InventedData
     },
     note(session, words) {
       if (goose) gooseRow(session, 'user', [textPart(words)], true);
-      else if (form === 'opencode-1') partRows(session, 'user', [textPart(words, { synthetic: true })]);
-      else messageRow(session, 'synthetic', { text: words, description: 'Notice' });
+      else if (form === 'opencode-1') {
+        partRows(session, 'user', [textPart(words, { synthetic: true, metadata: { compaction_continue: true } })]);
+      } else messageRow(session, 'synthetic', { text: words, metadata: { source: 'goal' } });
     },
     dropped(session, words) {
       if (goose) {

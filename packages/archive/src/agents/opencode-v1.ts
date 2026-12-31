@@ -5,7 +5,7 @@ import type { Result } from '@internal/contract';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
 import { MAX_LIST_ROWS, compareKeys, fetchByKey, groupsOf, guardedSql } from './database.js';
 import type { SqlRow, SqlValue } from './database.js';
-import { NOTHING, damaged, jsonFields, marksOf, millisOf, taken, text } from './opencode-read.js';
+import { NOTHING, damaged, jsonFields, marksOf, millisOf, taken, text, withoutEmbeddedFiles } from './opencode-read.js';
 import type { Line, Query, Said, Taken } from './opencode-read.js';
 import { baseRow, callRows, resultRows, textOf, unknownRow, withoutListedFiles } from './rows.js';
 import type { RowLine } from './rows.js';
@@ -40,10 +40,8 @@ export interface Revert {
 /** Parts that the program writes for its own work, or that say again what another part says. */
 const SILENT_PARTS: ReadonlySet<string> =
   new Set(['step-start', 'step-finish', 'snapshot', 'patch', 'agent', 'retry', 'compaction']);
-/** The text that brings the result of a task in the background. No call says what the task read. */
-const DELIVERY = /^<task id="[^"\n]{1,200}" state="(?:running|completed|error)">/u;
-/** The first text of a prompt that holds a resource of an MCP server: the other texts hold its content. */
-const RESOURCE_READ = 'Reading MCP resource: ';
+/** The whole text of the note for a tool that the person ran. */
+const RAN_BY_PERSON = 'The following tool was executed by the user';
 /** The line of a search result that names the file of the lines after it. */
 const FOUND_FILE = /^((?:\/|[A-Za-z]:[\\/]).*):$/gmu;
 
@@ -144,8 +142,6 @@ interface Message {
   /** True if the message ended, and true if another message comes after it. */
   readonly ended: boolean;
   readonly later: boolean;
-  /** True if a synthetic text of this message can hold the content of a file. */
-  readonly withheld: boolean;
   readonly time: RowLine['time'];
   readonly imported: boolean;
   readonly position: number;
@@ -157,11 +153,12 @@ function textRows(
   const said = textOf(part['text']);
   const complete = message.person || message.ended || message.later || fieldsOf(part['time'])?.['end'] !== undefined;
   if (said === undefined || !complete) return NOTHING;
-  const row = { ...baseRow(line, id), text: said, imported: line.imported };
-  if (part['synthetic'] === true) {
-    return message.withheld || DELIVERY.test(said) ? NOTHING : taken([{ ...row, type: 'note' }]);
-  }
-  if (part['ignored'] === true) return taken([{ ...row, type: 'note' }]);
+  // A text that the program wrote can hold the content of a file or of another session. So only a known kind stays.
+  const synthetic = part['synthetic'] === true;
+  if (synthetic && said !== RAN_BY_PERSON && fieldsOf(part['metadata'])?.['compaction_continue'] !== true) return NOTHING;
+  const kept = message.person && !synthetic ? withoutEmbeddedFiles(said, session.cwd) : said;
+  const row = { ...baseRow(line, id), text: kept, imported: line.imported };
+  if (synthetic || part['ignored'] === true) return taken([{ ...row, type: 'note' }]);
   if (!message.person) return taken([{ ...row, type: message.summary ? 'summary' : 'answer' }]);
   const mark = !session.byPerson ? 'no' : state.said.said ? 'later' : 'first';
   state.said.said = true;
@@ -277,18 +274,14 @@ function isCopy(state: ReadState, parts: readonly Fields[]): boolean {
   return copy;
 }
 
-/** True if a synthetic text of these parts can hold the content of a file: also for a part that can not be read. */
-const holdsFile = (parts: readonly Part[]): boolean => parts.some(({ fields }) => fields === undefined ||
-  fields['type'] === 'file' || textOf(fields['text'])?.startsWith(RESOURCE_READ) === true);
-
 interface Place {
   readonly position: number;
   readonly later: boolean;
 }
 
-/** The facts and the parts of one stored message, or what to give in its place. */
+/** The facts of one stored message, or what to give in its place. */
 function messageOf(
-  session: SessionFacts, unit: Unit, row: SqlRow | undefined, parts: readonly Part[], { position, later }: Place,
+  session: SessionFacts, unit: Unit, row: SqlRow | undefined, { position, later }: Place,
 ): Message | Taken {
   if (row === undefined) return taken([], true);
   if (row['data_fault'] === 'too_large') return taken([], true, 1);
@@ -301,7 +294,7 @@ function messageOf(
   }
   return {
     person: role === 'user', summary: data['summary'] === true, ended: times?.['completed'] !== undefined, later,
-    withheld: unit.parts.length < unit.all.length || holdsFile(parts), position,
+    position,
     time: millis === undefined ? null : { at: new Date(millis).toISOString(), exact: true },
     imported: millis !== undefined && millis < session.created,
   };
@@ -343,7 +336,7 @@ function lineOf(
       if (!parts.ok) return parts;
       for (const unit of wanted) {
         const held = unit.parts.map(id => partOf(parts.value, unit.id, id));
-        const message = messageOf(session, unit, messages.value.get(unit.id), held,
+        const message = messageOf(session, unit, messages.value.get(unit.id),
           { position, later: followed || position < units.length - 1 });
         const made = 'rows' in message ? [message] : messageRows(session, state, message, held);
         made.forEach((one, at) => {

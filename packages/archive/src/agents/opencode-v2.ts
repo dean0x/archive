@@ -5,7 +5,7 @@ import { MAX_BATCH_BYTES } from '../parser/session.js';
 import { MAX_LIST_ROWS, compareKeys, fetchByKey, groupsOf, guardedSql } from './database.js';
 import type { SqlRow, SqlValue } from './database.js';
 import type { FormRow } from './form.js';
-import { NOTHING, damaged, jsonFields, marksOf, millisOf, taken, text } from './opencode-read.js';
+import { NOTHING, damaged, jsonFields, marksOf, millisOf, taken, text, withoutEmbeddedFiles } from './opencode-read.js';
 import type { Line, Query, Said, Taken } from './opencode-read.js';
 import { baseRow, callRows, mediaRows, resultRows, summaryRows, textOf, unknownRow, withoutListedFiles } from './rows.js';
 import type { RowLine } from './rows.js';
@@ -40,9 +40,12 @@ const PARTS_PER_PLACE = 1_000;
 const PREFIX_CHARS = 16;
 /** The types of the rows that the copy from 1.x adds with ids of its own. */
 const MADE_TYPES: ReadonlySet<string | undefined> = new Set(['synthetic', 'system']);
-/** Rows that say nothing of their own. The text of a skill is the content of its file. */
+/**
+ * Rows that say nothing of their own, and the instructions of a `system` row. The text of a skill is the content of its
+ * file.
+ */
 const SILENT_TYPES: ReadonlySet<string> =
-  new Set(['skill', 'agent-switched', 'model-switched', 'location-switched', 'idle']);
+  new Set(['system', 'skill', 'agent-switched', 'model-switched', 'location-switched', 'idle']);
 /** The tools that take a `workdir`, with the name of the 1.x line, which a copied call keeps. */
 const SHELL_TOOLS: ReadonlySet<string> = new Set(['shell', 'bash']);
 /**
@@ -54,10 +57,8 @@ const UNKNOWN_FOLDER = '.docker';
 const CD_IN_SCRIPT = /(?:\.\s*cd|\[\s*["'`]cd["'`]\s*\])\s*\(/u;
 /** The line of a search result that names the file of the lines after it: the other lines of a file start with a space. */
 const FOUND_FILE = /^(?! )(.+):$/gmu;
-/** The text that brings the later output of a command, of a script or of a subagent. */
-const LATER_OUTPUT = '<background-result ';
-/** The sources of a synthetic text with output of a command or a subagent, or with text that a script wrote. */
-const OUTPUT_SOURCES: ReadonlySet<string> = new Set(['shell', 'subagent', 'codemode', 'automation']);
+/** The sources of a synthetic text that stays. Another one can hold output or the content of a file. */
+const KEPT_SOURCES: ReadonlySet<unknown> = new Set(['goal']);
 
 // From the session row, so that a session with no message gives a row and a deleted one gives none.
 const MESSAGE_LIST_SQL = `SELECT ${text('m.id', 'id')}, ${text('m.type', 'type')}, m.seq AS seq, ` +
@@ -289,7 +290,7 @@ function itemRows(state: ReadState, context: Context, item: Fields | undefined, 
 }
 
 /** A prompt, and a marker for each file that is attached to it. */
-function userRows(state: ReadState, { id, line }: Context, data: Fields): Taken {
+function userRows(state: ReadState, { id, seq, line }: Context, data: Fields): Taken {
   const said = data['text'];
   if (typeof said !== 'string') return damaged(line);
   const meta = data['metadata'];
@@ -300,29 +301,19 @@ function userRows(state: ReadState, { id, line }: Context, data: Fields): Taken 
   if (said !== '') {
     const mark = !byPerson ? 'no' : state.said.said ? 'later' : 'first';
     if (byPerson) state.said.said = true;
-    rows.push({ ...baseRow(line, id), type: 'prompt', text: said, mark, imported: line.imported });
+    const kept = withoutEmbeddedFiles(said, folderAt(state, seq) ?? UNKNOWN_FOLDER);
+    rows.push({ ...baseRow(line, id), type: 'prompt', text: kept, mark, imported: line.imported });
   }
   const files: readonly unknown[] = Array.isArray(data['files']) ? data['files'] : [];
   const pictures = files.filter(file => textOf(fieldsOf(file)?.['mime'])?.startsWith('image/') === true).length;
   return taken([...rows, ...mediaRows(line, id, pictures, files.length - pictures)]);
 }
 
-/**
- * True for a synthetic text that can hold output of a command or a subagent, or the content of a file: a loaded
- * instruction file, and each row that the copy from 1.x wrote, which has no facts and no description.
- */
-function isWithheld(data: Fields, said: string): boolean {
-  if (said.startsWith(LATER_OUTPUT)) return true;
-  if (data['metadata'] === undefined) return data['description'] === undefined;
-  const meta = fieldsOf(data['metadata']);
-  return meta === undefined || meta['instruction'] !== undefined || OUTPUT_SOURCES.has(textOf(meta['source']) ?? '');
-}
-
 /** A text that the program added to the conversation. */
-function noteRows({ id, line }: Context, data: Fields, synthetic: boolean): Taken {
+function noteRows({ id, line }: Context, data: Fields): Taken {
   const said = data['text'];
   if (typeof said !== 'string') return damaged(line);
-  if (said === '' || (synthetic && isWithheld(data, said))) return NOTHING;
+  if (said === '' || !KEPT_SOURCES.has(fieldsOf(data['metadata'])?.['source'])) return NOTHING;
   return taken([{ ...baseRow(line, id), type: 'note', text: said, imported: line.imported }]);
 }
 
@@ -351,7 +342,7 @@ function compactionRows({ id, line }: Context, data: Fields): Taken {
 /** The rows of a message that is no answer. Nothing here throws for a form that the reader does not know. */
 function plainRows(state: ReadState, context: Context, type: string, data: Fields): Taken {
   if (type === 'user') return userRows(state, context, data);
-  if (type === 'synthetic' || type === 'system') return noteRows(context, data, type === 'synthetic');
+  if (type === 'synthetic') return noteRows(context, data);
   if (type === 'shell') return typedRows(state, context, data);
   if (type === 'compaction') return compactionRows(context, data);
   return SILENT_TYPES.has(type) ? NOTHING : taken(unknownRow(context.line, `opencode.${type}`));

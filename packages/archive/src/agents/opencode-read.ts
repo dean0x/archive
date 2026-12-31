@@ -3,7 +3,7 @@ import type { Result } from '@internal/contract';
 import { DATABASE_FILES, guardedSql } from './database.js';
 import type { DatabasePage, PageQuery, SqlValue } from './database.js';
 import type { FormChunk, FormRead, FormRow } from './form.js';
-import { undoneRow, unknownRow } from './rows.js';
+import { undoneRow, unknownRow, withoutListedFiles } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -12,6 +12,17 @@ import type { Fields } from './tools.js';
  * What the reads of the two lines of OpenCode share. A session that began in 1.x and goes on in 2.x has rows of both, so
  * one read takes the rows of one line after those of the other.
  */
+
+/**
+ * A line `[<path>]`, also with the line numbers of a selection after the path. An editor puts a file that it embeds in a
+ * prompt after such a line. Only a line with a separator between the brackets counts, so that the sections of a settings
+ * file stay.
+ */
+const EMBEDDED_FILE = /^\[(?=.*[/\\])(.+?)(?::\d+(?:[-:]\d+)?)?\]$/gmu;
+
+/** A prompt, cut from the header of a listed file that an editor embedded in it. `folder` is that of the prompt. */
+export const withoutEmbeddedFiles = (said: string, folder: string): string =>
+  withoutListedFiles(said, folder, EMBEDDED_FILE);
 
 /** One page of the database of the session. */
 export type Query = (query: PageQuery) => Result<DatabasePage>;

@@ -167,6 +167,8 @@ const tool2 = (id: string, name: string, state: object, time: object = { created
   ({ type: 'tool', id, name, state, time });
 const done2 = (input: object, output: string): object => ({ status: 'completed', input, content: [{ type: 'text', text: output }] });
 const ran2 = (id: string, name: string, input: object, output: string): object => tool2(id, name, done2(input, output));
+/** A synthetic row of a kind that gives a note. */
+const note2 = (words: string, sent: Sent = {}): string => row2('synthetic', { text: words, metadata: { source: 'goal' } }, sent);
 /** A move of the session from one folder to another. */
 const moved2 = (from: string, to: string): string =>
   row2('location-switched', { location: { directory: to }, previous: { location: { directory: from } } });
@@ -628,6 +630,10 @@ describe('the rows of an OpenCode session', () => {
     message('user', [
       text('Hidden from the model.', { ignored: true }), synthetic('Added by the program.'),
       synthetic('<task id="ses_2" state="completed">\n<task_result>\nInvented.\n</task_result>\n</task>'),
+      synthetic('The following tool was executed by the user'),
+      synthetic('The following tool was executed by the user, with more words.'),
+      text('Continue if you have next steps.', { synthetic: true, metadata: { compaction_continue: true } }),
+      text('A text of another kind.', { synthetic: true, metadata: { compaction_continue: 'yes', kind: 'other' } }),
     ]);
     message('user', [text('Look at @a.ts'), synthetic('Called the Read tool'), synthetic('const a = 1;'), attached()]);
     message('user', [
@@ -635,9 +641,40 @@ describe('the rows of an OpenCode session', () => {
     ]);
 
     expect(said(read().rows)).toEqual([
-      'note|0|Hidden from the model.', 'note|0|Added by the program.', 'prompt|0|Look at @a.ts', 'dropped|0|encoded',
-      'prompt|0|Read it.',
+      'note|0|Hidden from the model.', 'note|0|The following tool was executed by the user',
+      'note|0|Continue if you have next steps.', 'prompt|0|Look at @a.ts', 'dropped|0|encoded', 'prompt|0|Read it.',
     ]);
+  });
+
+  it.each([
+    '[/invented/app/.env]', '[/invented/app/.env:3]', '[/invented/app/.env:3-9]', '[/invented/app/.env:3:9]',
+    '[file:///invented/app/.env:3]', '[/invented/app/[id]/.env]', '[C:\\invented\\.env:3]', '[sub/.env]',
+  ])('cuts a listed file that an editor embeds in a prompt under %s, to the end of the text', header => {
+    message('user', [text(`Explain it.\n${header}\n${line(VALUE)}\nmore lines`)]);
+    message('user', [text(`${header}\r\n${line(VALUE)}`, { ignored: true })]);
+
+    expect(saidBy(read().rows)).toEqual([`Explain it.\n${header}${LISTED_FILE_DROP}`, `${header}${LISTED_FILE_DROP}`]);
+  });
+
+  it.each([
+    'Explain it.\n[/invented/app/notes.md:3]\ninvented content',
+    'Settings:\n[core]\n[credentials]\n[section.env]\nkey = value',
+    'See [docs/.env] for the form of the file.',
+  ])('keeps a prompt with no header of a listed file word for word: %j', said => {
+    message('user', [text(said)]);
+
+    expect(saidBy(read().rows)).toEqual([said]);
+  });
+
+  it.each([
+    ['slashes', `[${'/'.repeat(1_000_000)}]`], ['line numbers', `[/${':1'.repeat(500_000)}`],
+  ])('reads a prompt with a long line of %s in a short time', (_name, said) => {
+    message('user', [text(said)]);
+
+    const start = performance.now();
+    read();
+
+    expect(performance.now() - start).toBeLessThan(1_000);
   });
 
   it('gives an answer, or a summary for a message of a compaction', () => {
@@ -1016,7 +1053,9 @@ describe('the rows of a 2.x session', () => {
     synthetic2(line(VALUE), { metadata: { instruction: { paths: ['a.md'] } }, description: 'x' });
     synthetic2(line(VALUE), { metadata: 'x', description: 'x' });
     synthetic2(line(VALUE));
-    row2('system', { text: 'The date changed.' });
+    synthetic2(line(VALUE), { metadata: { source: 'another' } });
+    synthetic2(line(VALUE), { metadata: {}, description: 'x' });
+    row2('system', { text: line(VALUE) });
     row2('skill', { name: 'x', text: line(VALUE) });
     row2('agent-switched', { agent: 'build' });
     row2('model-switched', { model: {} });
@@ -1028,14 +1067,23 @@ describe('the rows of a 2.x session', () => {
     const all = read();
 
     expect(all.rows.map(row => ('text' in row ? row.text : row.type === 'unknown' ? row.name : row.type))).toEqual([
-      'A goal is set.', 'A notice with a description.', 'The date changed.', 'A summary.', 'opencode.marmalade', 'opencode.widget',
+      'A goal is set.', 'A summary.', 'opencode.marmalade', 'opencode.widget',
     ]);
-    expect(all.rows.map(row => row.type)).toEqual(['note', 'note', 'note', 'summary', 'unknown', 'unknown']);
+    expect(all.rows.map(row => row.type)).toEqual(['note', 'summary', 'unknown', 'unknown']);
+  });
+
+  it('cuts a listed file that an editor embeds in a prompt, in the folder that held at its place', () => {
+    const said = `[./config.json]\n${line(VALUE)}`;
+    user2(said);
+    moved2('/invented/project', '/invented/project/.docker');
+    user2(said);
+
+    expect(saidBy(read().rows)).toEqual([said, `[./config.json]${LISTED_FILE_DROP}`]);
   });
 
   it('marks the prompts of a person, and none of a session or a sender that is no person', () => {
     user2('one');
-    row2('synthetic', { text: 'A note.', description: 'x' });
+    row2('synthetic', { text: 'A note.', metadata: { source: 'goal' } });
     user2('from another session', { metadata: { sessionOrigin: { sessionID: 'ses_9' } } });
     user2('two', { metadata: { other: 1 } });
     addSession2('ses_child', { parent_id: SESSION });
@@ -1204,13 +1252,13 @@ describe('a session in the 1.x and in the 2.x tables', () => {
     addSession2(SESSION, { directory: '/invented/project', version: '2.7.0', time_updated: START + 9 });
     user2('Old prompt.', {}, { id: ASKED, at: 1 });
     answer2([text2('Old answer.'), ran2('c1', 'bash', { command: 'ls' }, 'a.ts')], { id: ANSWERED, at: 2 });
-    row2('synthetic', { text: 'Made of a part.', description: 'x' }, { id: msgId(1, 'zzzzzzzzzzzzzz'), at: 1 });
-    row2('system', { text: 'Made of a notice.' }, { id: msgId(2, 'yyyyyyyyyyyyyy'), at: 2 });
+    note2('Made of a part.', { id: msgId(1, 'zzzzzzzzzzzzzz'), at: 1 });
+    note2('Made of a notice.', { id: msgId(2, 'yyyyyyyyyyyyyy'), at: 2 });
   }
   const later = (): void => {
     user2('New prompt.', {}, { id: msgId(10), at: 10 });
     answer2([text2('New answer.')], { id: msgId(11), at: 11 });
-    row2('system', { text: 'A new notice.' }, { id: msgId(12), at: 12 });
+    note2('A new notice.', { id: msgId(12), at: 12 });
   };
   const revert = (table: string, value: object): void => change(db => {
     db.prepare(`UPDATE ${table} SET revert = ?`).run(JSON.stringify(value));
@@ -1465,6 +1513,13 @@ describe('the scan of an OpenCode database', () => {
     ['a resource of a server', () => message('user', [
       synthetic(`Reading MCP resource: .env (file://${env()})`), synthetic(line(VALUE)),
     ])],
+    ['the selection of an editor', () => message('user', [
+      text(`<system-reminder>Note: The user selected line 3 from "${env()}". \`\`\`${line(VALUE)}\`\`\`</system-reminder>\n`, {
+        synthetic: true, metadata: { kind: 'editor_context', source: 'editor', filePath: env(), ranges: [] },
+      }),
+      text('Explain it.'),
+    ])],
+    ['a file that an editor embeds', () => message('user', [text('Explain it.'), text(`[${env()}:3]\n${line(VALUE)}`)])],
     ['the answer of a task', () => message('assistant', [ran('c1', 'task', { prompt: 'Read the settings.' }, line(VALUE))])],
     ['the later answer of a task', () => message('user', [
       synthetic(`<task id="ses_2" state="completed">\n<task_result>\n${line(VALUE)}\n</task_result>\n</task>`),
@@ -1568,7 +1623,7 @@ describe('the scan of an OpenCode database', () => {
       addSession2();
       user2('Old prompt.', {}, { id: asked, at: 1 });
       answer2([text2('Old answer.'), ran2('c1', 'bash', { command: 'ls' }, 'a.ts')], { id: answered, at: 2 });
-      row2('synthetic', { text: 'Made of a part.', description: 'x' }, { id: msgId(1, 'zzzzzzzzzzzzzz'), at: 1 });
+      note2('Made of a part.', { id: msgId(1, 'zzzzzzzzzzzzzz'), at: 1 });
       const copy = await run();
 
       expect([copy.added, texts()]).toEqual([0, before]);
@@ -1628,6 +1683,19 @@ describe('the scan of an OpenCode database', () => {
       ['a search of the folder', () => call('grep', { pattern: 'gate' }, `Found 1 matches\n${env()}:\n  Line 1: ${line(VALUE)}`)],
       ['a background result', () => row2('synthetic', {
         text: `<background-result id="x" source="shell">\n${line(VALUE)}`, metadata: { source: 'shell' },
+      })],
+      ['the selection of an editor', () => row2('synthetic', {
+        text: `<system-update>Note: The user selected line 3 from "${env()}". \`\`\`${line(VALUE)}\`\`\`</system-update>\n`,
+      })],
+      ['a file that an editor embeds', () => user2(`Explain it.\n[${env()}:3]\n${line(VALUE)}`)],
+      ['a file that an editor embeds in a folder of secrets', () => {
+        moved2(folder, docker());
+        user2(`[./config.json]\n${line(VALUE)}`);
+        moved2(docker(), folder);
+      }],
+      ['instructions that come in the middle of a session', () => row2('system', {
+        text: `New MCP server instructions are available:\n  <server name="archive">\n    ${line(VALUE)}\n  </server>`,
+        description: 'Instructions updated: core/mcp-guidance', metadata: { notice: 'instructions' },
       })],
       ['the answer of a subagent', () => call('subagent', { agent: 'explore', description: 'x', prompt: 'Read the settings.' })],
       ['a saved output', () => call('shell', {
