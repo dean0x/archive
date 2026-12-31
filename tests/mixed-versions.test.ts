@@ -38,6 +38,9 @@ const AGENT_FOLDERS: Readonly<Partial<Record<AgentRow['key'], string>>> = {
 };
 
 const FOUR: readonly AgentRow['key'][] = ['pi', 'kimi-code', 'qwen-code', 'gemini-cli'];
+/** The version of the redaction rules of each old version. */
+const OLD_RULES: Readonly<Record<OldArchive, number>> = { '0.2.3': 1, '0.2.5': 3 };
+
 /** The copies of this build that meet a store of an old version, and the files that they make for their entries. */
 const NEW_COPIES: readonly (readonly [string, readonly AgentRow['key'][], readonly string[]])[] = [
   ['Codex', ['codex'], ['.codex/config.toml']],
@@ -629,4 +632,59 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     expect(entries.flatMap(one => Object.values(one.entry!)).filter(state => state !== 'ours')).toEqual([]);
     expect(damage(w)).toEqual([]);
   }, 180_000);
+
+  it.each(OLD_ARCHIVES)('judges a session of %s again only at `redact --rerun` of this build', async version => {
+    const w = createWorld();
+    const install = makeInstall(released);
+    install.old(version);
+    w.write(1, ...PROMPTS.first);
+    w.writeListedCall(1, 'first value of a listed file');
+    await w.ok(install.bin, 'init');
+    await w.capture(install.bin, 1);
+    const holds = (value: string): boolean => storedTexts(w).includes(value);
+    const floor = (): number => headerOf(w, claudeId(1)).redaction_floor;
+    const old = OLD_RULES[version];
+    // The rules of the old version keep the result of this call.
+    expect([holds('first value of a listed file'), floor()]).toEqual([true, old]);
+
+    install.update('codex');
+    await w.capture(install.bin, 1);
+    expect([holds('first value of a listed file'), floor()]).toEqual([true, old]);
+    expect(await w.ok(install.bin, 'redact', '--rerun')).toBe('redacted 1 session, 0 already current\n');
+    expect([holds('first value of a listed file'), floor()]).toEqual([false, 4]);
+    const judged = files(join(w.archive, NAMES.sessionsDir));
+
+    install.old(version);
+    expect(await w.ok(install.bin, 'redact', '--rerun')).toBe('redacted 0 sessions, 1 already current\n');
+    expect([holds('first value of a listed file'), floor()]).toEqual([false, 4]);
+    expect(files(join(w.archive, NAMES.sessionsDir))).toEqual(judged);
+
+    // A turn that the old version adds is judged by its rules, and the session counts as judged by them.
+    w.writeListedCall(1, 'second value of a listed file');
+    await w.capture(install.bin, 1);
+    expect([holds('second value of a listed file'), floor()]).toEqual([true, old]);
+    install.update('codex');
+    expect(await w.ok(install.bin, 'redact', '--rerun')).toBe('redacted 1 session, 0 already current\n');
+    expect([holds('second value of a listed file'), floor()]).toEqual([false, 4]);
+    expect(damage(w)).toEqual([]);
+  }, 180_000);
+
+  it.each(OLD_ARCHIVES)('changes nothing at `redact --rerun` of %s on a store of this build', async version => {
+    const w = createWorld();
+    const install = makeInstall(released);
+    install.update('codex');
+    w.write(1, ...PROMPTS.first);
+    w.writeListedCall(1, 'first value of a listed file');
+    w.rollout(1, 'gamma request');
+    await w.ok(install.bin, 'init');
+    await w.capture(install.bin, 1);
+    codexSession(w, 1);
+    expect(storedTexts(w)).not.toContain('first value of a listed file');
+    const sessions = files(join(w.archive, NAMES.sessionsDir));
+
+    install.old(version);
+
+    expect(await w.ok(install.bin, 'redact', '--rerun')).toBe('redacted 0 sessions, 2 already current\n');
+    expect(files(join(w.archive, NAMES.sessionsDir))).toEqual(sessions);
+  }, 120_000);
 });
