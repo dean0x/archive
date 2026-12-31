@@ -191,7 +191,7 @@ interface Run {
   /** The tool name of each call of this read, by its stored call id. */
   readonly tools: CallTools;
   readonly rows: SeenRows;
-  files:Record<string, SourceFileOffset>;
+  files: Record<string, SourceFileOffset>;
   /** The last seq of the record. */
   knownSeq: number;
   lastTime: string;
@@ -527,7 +527,8 @@ function keyOf(
   if (!hash.ok) return undefined;
   let occurrence = 0;
   if (nativeId === '') {
-    occurrence = run.occurrences.get(hash.value) ?? 0;    run.occurrences.set(hash.value, occurrence + 1);
+    occurrence = run.occurrences.get(hash.value) ?? 0;
+    run.occurrences.set(hash.value, occurrence + 1);
   }
   // The hash of the first piece is made one time: the input of a row can be large.
   const pieceUid = (piece: number): Result<string> => {
