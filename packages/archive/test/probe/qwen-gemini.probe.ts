@@ -13,7 +13,8 @@ import { initializedRoot, unwrap } from '../../../../tests/helpers/archive-proje
 import { waitFor } from '../../../../tests/helpers/built-bin.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall } from '../../../../tests/helpers/fake-model.js';
-import { inSuite, recordProof } from '../../../../tests/helpers/probe-results.js';
+import { messagesWith, ofCall, silentWays, someFileHolds } from '../../../../tests/helpers/probe-controls.js';
+import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
 import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { storedEvents } from '../../../../tests/helpers/session-capture.js';
 import type { FormRow, FormSession } from '../../src/agents/form.js';
@@ -57,6 +58,7 @@ const CLAIMS: readonly AgentClaim[] = [{
     change: inSuite(GEMINI_SUITE, FORM, 'marks the turn that a person took back with /rewind, and stores the next one'),
   },
 }];
+startProof(CLAIMS);
 afterAll(({}, file) => recordProof(CLAIMS, file));
 const PEM_VALUE = 'invented-pem-value-456';
 const MODEL = 'invented-model';
@@ -110,11 +112,9 @@ async function storeAll(agent: string, places: readonly string[]) {
       undone: undone.map(event => event.text),
     });
   }
-  const holds = (needle: string): boolean => readdirSync(project.root, { recursive: true, withFileTypes: true })
-    .filter(item => item.isFile() && item.name !== '.env')
-    .some(item => readFileSync(join(item.parentPath, item.name)).includes(needle));
   return {
-    sessions, holds, remove: () => rmSync(project.root, { recursive: true }),
+    sessions, holds: (needle: string) => someFileHolds(project.root, needle),
+    remove: () => rmSync(project.root, { recursive: true }),
     of: (prompt: string): Stored => {
       const found = sessions.find(one => one.events.some(event => event.text === prompt));
       if (found === undefined) throw new Error(`no session with ${prompt}`);
@@ -305,6 +305,20 @@ describe.runIf(ACTIVE)(`qwen code ${QWEN_VERSION}`, () => {
   });
 
   it('gives the reader no unknown row, each invented text one time and no value of a listed file', async () => {
+    // The control: the program itself wrote each value by each way, so the check of the store below can fail.
+    const rows = files().flatMap(linesOf);
+    const headless = messagesWith(rows, 'Invented headless attached prompt');
+    expect(silentWays({
+      'read_file of .env': [ofCall(rows, 'call_read'), ENV_VALUE],
+      'read_file of shop.pem': [ofCall(rows, 'call_pem'), PEM_VALUE],
+      'shell: cat of .env': [ofCall(rows, 'call_cat'), ENV_VALUE],
+      'shell: cat of shop.pem': [ofCall(rows, 'call_cat'), PEM_VALUE],
+      'grep_search of .env': [ofCall(rows, 'call_grep'), ENV_VALUE],
+      'attached file @shop.pem': [messagesWith(rows, 'Invented attached prompt'), PEM_VALUE],
+      'linked file shop.pem': [messagesWith(rows, 'Invented linked prompt.'), PEM_VALUE],
+      'headless attached file @shop.pem': [headless, PEM_VALUE],
+      'headless attached file @.env': [headless, ENV_VALUE],
+    })).toEqual([]);
     const stored = await storeAll('qwen-code', places());
     try {
       expect(stored.sessions.map(one => one.unknown)).toEqual(stored.sessions.map(() => []));
@@ -330,7 +344,9 @@ describe.runIf(ACTIVE)(`qwen code ${QWEN_VERSION}`, () => {
       const branch = stored.of('Invented branch prompt.');
       // The original holds the copied rows, so the branch stores only its own.
       expect([branch.session.copyOf?.nativeId, count(branch, 'Invented prompt one.')]).toEqual([session, 0]);
-      expect([stored.holds(ENV_VALUE), stored.holds(PEM_VALUE)]).toEqual([false, false]);
+      // No file of the store holds a value. The prompt shows that the search finds what the store holds.
+      expect([stored.holds('Invented prompt one.'), stored.holds(ENV_VALUE), stored.holds(PEM_VALUE)])
+        .toEqual([true, false, false]);
     } finally {
       stored.remove();
     }
@@ -579,6 +595,18 @@ describe.runIf(ACTIVE)(`gemini cli ${GEMINI_VERSION}`, () => {
   });
 
   it('gives the reader no unknown row, each invented text one time and no value of a listed file', async () => {
+    // The control: the program itself wrote each value by each way, so the check of the store below can fail.
+    const rows = files().flatMap(linesOf);
+    const headless = messagesWith(rows, 'Invented headless attached prompt');
+    expect(silentWays({
+      'read_file of .env': [ofCall(rows, 'call_read'), ENV_VALUE],
+      'read_file of shop.pem': [ofCall(rows, 'call_pem'), PEM_VALUE],
+      'shell: cat of .env': [ofCall(rows, 'call_cat'), ENV_VALUE],
+      'grep_search of .env': [ofCall(rows, 'call_grep'), ENV_VALUE],
+      'linked file shop.pem': [messagesWith(rows, 'Invented linked prompt.'), PEM_VALUE],
+      'headless attached file @shop.pem': [headless, PEM_VALUE],
+      'headless attached file @.env': [headless, ENV_VALUE],
+    })).toEqual([]);
     const stored = await storeAll('gemini-cli', places());
     try {
       expect(stored.sessions.map(one => one.unknown)).toEqual(stored.sessions.map(() => []));
@@ -595,7 +623,9 @@ describe.runIf(ACTIVE)(`gemini cli ${GEMINI_VERSION}`, () => {
         'Invented headless answer.',
       ]) expect([text, times(text)]).toEqual([text, 1]);
       expect(read.undone).toEqual([]);
-      expect([stored.holds(ENV_VALUE), stored.holds(PEM_VALUE)]).toEqual([false, false]);
+      // No file of the store holds a value. The prompt shows that the search finds what the store holds.
+      expect([stored.holds('Invented prompt one.'), stored.holds(ENV_VALUE), stored.holds(PEM_VALUE)])
+        .toEqual([true, false, false]);
       expect(linesOf(read.path).length).toBeGreaterThan(0);
     } finally {
       stored.remove();

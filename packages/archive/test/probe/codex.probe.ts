@@ -12,7 +12,8 @@ import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall, Reply } from '../../../../tests/helpers/fake-model.js';
 import { linearRunner } from '../../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../../tests/helpers/archive-project.js';
-import { inSuite, recordProof } from '../../../../tests/helpers/probe-results.js';
+import { someFileHolds } from '../../../../tests/helpers/probe-controls.js';
+import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
 import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { storedEvents } from '../../../../tests/helpers/session-capture.js';
 import { codexSource } from '../../src/agents/codex.js';
@@ -40,15 +41,19 @@ const ARGUMENTS = '{"cmd": "cat .env"}';
 const EXEC = 'gives the reader a headless prompt with the mark "no", no unknown row and no value of .env';
 const LEGACY = 'reads a legacy file with each invented text one time, and adds no event after the migration';
 const PAGINATED = 'reads a paginated thread and its revert file with each invented text one time, and marks the turn taken back';
+// The controls of the form check: Codex itself wrote the value of .env, by its shell, so a store with no value says
+// something.
+const EXEC_WROTE = 'holds a tool result in two rows: the output text for the model and a command item with the same id';
+const APP_WROTE = 'holds a tool call and its result as response rows of one form in both modes';
 const EXEC_SUITE = `codex exec ${VERSION}`;
 const APP_SUITE = `codex app-server ${VERSION}`;
 const CLAIMS: readonly AgentClaim[] = [{
   agent: 'codex', version: VERSION, signedIn: false,
   checks: {
     form: [
-      ...inSuite(EXEC_SUITE, EXEC),
+      ...inSuite(EXEC_SUITE, EXEC_WROTE, EXEC),
       ...inSuite(`${APP_SUITE}, a command that goes on`, 'gives the reader the later output of the clean command, and no unknown row'),
-      ...inSuite(APP_SUITE, LEGACY, PAGINATED),
+      ...inSuite(APP_SUITE, APP_WROTE, LEGACY, PAGINATED),
     ],
     typed: [
       ...inSuite(EXEC_SUITE, EXEC),
@@ -57,6 +62,7 @@ const CLAIMS: readonly AgentClaim[] = [{
     change: inSuite(APP_SUITE, LEGACY, PAGINATED),
   },
 }];
+startProof(CLAIMS);
 afterAll(({}, file) => recordProof(CLAIMS, file));
 
 type Row = {
@@ -201,7 +207,7 @@ describe.runIf(ACTIVE)(`codex exec ${VERSION}`, () => {
       .toEqual([['exec_command', 'call_env', ARGUMENTS]]);
   });
 
-  it('holds a tool result in two rows: the output text for the model and a command item with the same id', () => {
+  it(EXEC_WROTE, () => {
     const [output] = of('response_item', 'function_call_output');
     expect(output?.call_id).toBe('call_env');
     expect(output?.output).toMatch(new RegExp(`^Chunk ID: [\\s\\S]*Output:\\nSHOP_TOKEN=${ENV_VALUE}\\n$`, 'u'));
@@ -213,14 +219,15 @@ describe.runIf(ACTIVE)(`codex exec ${VERSION}`, () => {
     expect(of('response_item', 'reasoning')).toHaveLength(1);
   });
 
-  it('gives the reader a headless prompt with the mark "no", no unknown row and no value of .env', async () => {
+  it(EXEC, async () => {
     const project = newStore();
     try {
       const read = await readInto(project, [file]);
       expect(marksOf(read)).toEqual(['no']);
       expect(read.side.unknown).toEqual([]);
       expect(textsOf(read, 'system')).toContain(PROMPT);
-      expect(read.events.filter(event => event.text.includes(ENV_VALUE))).toEqual([]);
+      // No file of the store holds the value. The prompt shows that the search finds what the store holds.
+      expect([someFileHolds(project.root, PROMPT), someFileHolds(project.root, ENV_VALUE)]).toEqual([true, false]);
     } finally {
       rmSync(project.root, { recursive: true });
     }
@@ -682,7 +689,7 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}`, () => {
     expect(provenance(sent(paginated, PROMPT))).toEqual(['user']);
   });
 
-  it('holds a tool call and its result as response rows of one form in both modes', () => {
+  it(APP_WROTE, () => {
     for (const rows of [legacyBefore, paginated]) {
       const [call, result] = callRows(rows, 'call_env');
       expect(call).toMatchObject({ type: 'function_call', name: 'exec_command', arguments: ARGUMENTS });
@@ -922,7 +929,7 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}`, () => {
     const { threadId } = sessions.get(mode)!;
     return filesAfter.filter(name => name.includes(threadId)).map(name => join(codexHome, name));
   };
-  const checkForm = (read: Read): void => {
+  const checkForm = (project: ProjectRef, read: Read): void => {
     expect(read.side.unknown).toEqual([]);
     expect(PROMPTS.map(prompt => textsOf(read, 'system').filter(text => text === prompt).length)).toEqual(PROMPTS.map(() => 1));
     // Only the typed prompts have a mark: injected text and a tool result have none.
@@ -931,7 +938,8 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}`, () => {
     expect(textsOf(read, 'summary')).toEqual([expect.stringContaining('Invented summary one.')]);
     expect(textsOf(read, 'tool_use')).toHaveLength(5);
     expect(textsOf(read, 'tool_result')).toHaveLength(5);
-    expect(read.events.filter(event => event.text.includes(ENV_VALUE))).toEqual([]);
+    // No file of the store holds the value. The prompt shows that the search finds what the store holds.
+    expect([someFileHolds(project.root, PROMPT), someFileHolds(project.root, ENV_VALUE)]).toEqual([true, false]);
     expect(read.events.filter(event => event.text.includes(PNG))).toEqual([]);
     expect(read.side.dropped.pictures).toBe(2);
   };
@@ -943,7 +951,7 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}`, () => {
     writeFileSync(before, legacyBytes);
     try {
       const first = await readInto(project, [before]);
-      checkForm(first);
+      checkForm(project, first);
       expect(marksOf(first)).toEqual(['first', ...PROMPTS.slice(1).map(() => 'later')]);
       expect(await readInto(project, [before])).toMatchObject({ result: { added: 0 } });
 
@@ -963,10 +971,10 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}`, () => {
       const files = threadFiles('paginated');
       expect(files).toHaveLength(2);
       const read = await readInto(project, files);
-      checkForm(read);
+      checkForm(project, read);
       expect(marksOf(read)).toEqual(['first', ...PROMPTS.slice(1).map(() => 'later')]);
-      expect(undoneOf(read)).toEqual(expect.arrayContaining(['Invented prompt to take back.', 'Invented answer to take back.']));
-      expect(undoneOf(read)).not.toContain('Invented prompt after revert.');
+      // The turn that was taken back, and nothing else.
+      expect(undoneOf(read)).toEqual(['Invented prompt to take back.', 'Invented answer to take back.']);
       expect(await readInto(project, files)).toMatchObject({ result: { added: 0, fromStart: false } });
       rmSync(storePath(project, read.paths.source));
       expect(await readInto(project, files)).toMatchObject({ result: { added: 0, fromStart: true } });

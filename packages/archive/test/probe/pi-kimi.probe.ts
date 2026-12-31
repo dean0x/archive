@@ -10,7 +10,8 @@ import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall } from '../../../../tests/helpers/fake-model.js';
 import { connectKimi } from '../../../../tests/helpers/kimi-server.js';
 import { connectPi } from '../../../../tests/helpers/pi-rpc.js';
-import { inSuite, recordProof } from '../../../../tests/helpers/probe-results.js';
+import { messagesWith, ofCall, silentWays, someFileHolds } from '../../../../tests/helpers/probe-controls.js';
+import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
 import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { storedEvents } from '../../../../tests/helpers/session-capture.js';
 import { ingestSession } from '../../src/agents/ingest.js';
@@ -46,6 +47,7 @@ const readerClaim = (agent: 'pi' | 'kimi-code', suite: string, version: string):
   };
 };
 const CLAIMS: readonly AgentClaim[] = [readerClaim('pi', 'pi', PI_VERSION), readerClaim('kimi-code', 'kimi code', KIMI_VERSION)];
+startProof(CLAIMS);
 afterAll(({}, file) => recordProof(CLAIMS, file));
 const MODEL = 'invented-model';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -119,7 +121,8 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
           call('call_cat', 'Bash', { command: 'cat .env' }),
           call('call_write', 'Write', { path: join(scratch.work, 'notes.txt'), content: 'Invented note line.\n' }),
           call('call_edit', 'Edit', { path: join(scratch.work, '.env'), old_string: 'SHOP', new_string: 'SHOP_A' }),
-          call('call_grep', 'Grep', { pattern: 'SHOP', path: join(scratch.work, '.env') }),
+          // With the lines of each match: the default form of this tool names the files only.
+          call('call_grep', 'Grep', { pattern: 'SHOP', path: join(scratch.work, '.env'), output_mode: 'content' }),
           call('call_glob', 'Glob', { pattern: '*.txt' }),
         ],
       },
@@ -247,11 +250,22 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
     const main = await readInto('Invented resumed prompt.');
     const fork = await readInto('Invented fork prompt.');
     const single = await readInto('Invented headless prompt.');
-    return { main, fork, single, remove: () => rmSync(project.root, { recursive: true }) };
+    return {
+      main, fork, single,
+      holds: (needle: string) => someFileHolds(project.root, needle),
+      remove: () => rmSync(project.root, { recursive: true }),
+    };
   };
 
   it('gives the reader no unknown row, each invented text one time and no value of .env', async () => {
-    const { main, fork, single, remove } = await readAll();
+    // The control: the program itself wrote the value by each way, so the check of the store below can fail.
+    const rows = filesBelow(join(home, 'sessions'), 'wire.jsonl').flatMap(linesOf);
+    expect(silentWays({
+      'Read of .env': [ofCall(rows, 'call_read'), ENV_VALUE],
+      'Bash: cat .env': [ofCall(rows, 'call_cat'), ENV_VALUE],
+      'Grep of .env': [ofCall(rows, 'call_grep'), ENV_VALUE],
+    })).toEqual([]);
+    const { main, fork, single, holds, remove } = await readAll();
     try {
       const all = [main, fork, single].flatMap(read => read.events);
       const count = (events: readonly (typeof all)[number][], text: string) => events.filter(event => event.text === text).length;
@@ -274,7 +288,8 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
       expect(main.events.filter(event => event.kind === 'summary')).toHaveLength(1);
       expect(fork.session.copyOf).toEqual({ agent: 'kimi-code', nativeId: main.session.nativeId });
       expect(count(fork.events, 'Invented fork prompt.')).toBe(1);
-      expect(all.filter(event => event.text.includes(ENV_VALUE))).toEqual([]);
+      // No file of the store holds the value. The prompt shows that the search finds what the store holds.
+      expect([holds('Invented prompt one.'), holds(ENV_VALUE)]).toEqual([true, false]);
     } finally {
       remove();
     }
@@ -467,7 +482,11 @@ describe.runIf(ACTIVE)(`pi ${PI_VERSION}`, () => {
       return { session: source.session, side: side.side, events: storedEvents(project, made.sessionId) };
     };
     const reads = [await readInto(main), await readInto(forked), await readInto(attached)] as const;
-    return { reads, remove: () => rmSync(project.root, { recursive: true }) };
+    return {
+      reads,
+      holds: (needle: string) => someFileHolds(project.root, needle),
+      remove: () => rmSync(project.root, { recursive: true }),
+    };
   };
 
   it('marks as typed none of the prompts, as later the ones of a person, and as no the words of the program', async () => {
@@ -498,7 +517,17 @@ describe.runIf(ACTIVE)(`pi ${PI_VERSION}`, () => {
   });
 
   it('gives the reader no unknown row, each invented text one time and no value of .env', async () => {
-    const { reads: [first, second, third], remove } = await readAll();
+    // The control: the program itself wrote the value by each way, so the check of the store below can fail.
+    const rows = [main, forked, attached].flatMap(linesOf);
+    const ofPerson = rows.filter(row => row.message?.role === 'bashExecution').map(row => String(row.message.output));
+    expect(silentWays({
+      'read of .env': [ofCall(rows, 'call_read'), ENV_VALUE],
+      'bash: cat .env': [ofCall(rows, 'call_cat'), ENV_VALUE],
+      'grep of .env': [ofCall(rows, 'call_grep'), ENV_VALUE],
+      '! cat .env': [ofPerson.join(''), ENV_VALUE],
+      'attached file @.env': [messagesWith(rows, 'Invented attached prompt.'), ENV_VALUE],
+    })).toEqual([]);
+    const { reads: [first, second, third], holds, remove } = await readAll();
     try {
       const all = [first, second, third].flatMap(read => read.events);
       const count = (events: readonly (typeof all)[number][], text: string) => events.filter(event => event.text === text).length;
@@ -514,14 +543,18 @@ describe.runIf(ACTIVE)(`pi ${PI_VERSION}`, () => {
         'Invented prompt after the compaction.', 'Invented answer after the compaction.', 'Invented fork prompt.',
         'Invented fork answer.', 'Invented resumed prompt.', 'Invented resumed answer.', 'Invented attached answer.',
       ]) expect([text, count(all, text)]).toEqual([text, 1]);
-      expect(undone.map(event => event.text)).toEqual(expect.arrayContaining(['Invented branch prompt.', 'Invented summed prompt.']));
-      expect(undone.map(event => event.text)).not.toContain('Invented return prompt.');
+      // The two branches that were left, and nothing else. The second starts with the summary of what Pi left for it,
+      // whose text holds more than the answer of the model.
+      expect(undone.map(event => (event.kind === 'summary' ? 'a summary' : event.text))).toEqual([
+        'Invented branch prompt.', 'Invented branch answer.', 'a summary', 'Invented summed prompt.', 'Invented summed answer.',
+      ]);
       expect(first.events.filter(event => event.kind === 'summary').length).toBe(2);
       expect(second.session.copyOf).toEqual({ agent: 'pi', nativeId: first.session.nativeId });
       expect(count(second.events, 'Invented prompt one.')).toBe(0);
       expect(count(second.events, 'Invented fork prompt.')).toBe(1);
       expect(count(third.events, `<file name="${join(scratch.work, '.env')}">${LISTED_FILE_DROP}</file>\nInvented attached prompt.`)).toBe(1);
-      expect(all.filter(event => event.text.includes(ENV_VALUE))).toEqual([]);
+      // No file of the store holds the value. The prompt shows that the search finds what the store holds.
+      expect([holds('Invented prompt one.'), holds(ENV_VALUE)]).toEqual([true, false]);
     } finally {
       remove();
     }
