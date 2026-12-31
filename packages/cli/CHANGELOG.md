@@ -5,6 +5,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-31
+
+This version repairs a fault that could stop the archive of a project after an interrupted write. An update needs no other step: the stored files keep their form.
+
+**How you see the fault**
+
+- `archive add`, `archive forget`, `archive reindex` and `archive redact --rerun` print `IO_ERROR` at each try, new sessions are not stored, and no new lessons come. `archive recall` still finds the older sessions.
+- After the update, `archive doctor` names the sessions. The next prompt that Archive stores repairs the store. No stored text is lost.
+- Stop the sessions of your agents once after the update. A background process of an older version that still runs can cause the fault again until it ends. The next start of the new version then repairs it.
+
+### Changed
+
+- The first import of the sessions of other agents is more than two times as fast in our test with 1,000 sessions.
+- `archive doctor` says in one line when two sessions share a number in the store.
+
+### Fixed
+
+- After an interrupted write, two sessions could get the same number in the store. The archive could then no longer store, forget or list the sessions of the project. Each session now gets a number of its own, and a store with this fault is repaired.
+
 ## [0.3.0] - 2026-12-31
 
 Archive now works with more coding agents than Claude Code: Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. It reads the sessions of your project that these agents keep on your computer, so one search finds the work of all of them. Each of these agents can search the history of the project, and it gets the lessons of the project: Qwen Code and Gemini CLI at the start of a session, Codex, Pi and Kimi Code with their first search. Gemini CLI gets none while an editor controls it. Only Claude Code writes the lessons. To write them, it now also gets excerpts of the sessions of the other agents. If you use only Codex, you get history and search, but no new lessons yet.

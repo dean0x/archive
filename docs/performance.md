@@ -9,6 +9,7 @@ The numbers come from local runs on development machines. Pull request 3 ran on 
 | Redaction of a 2 KB event | p95 0.32 ms | [Pull request 3](https://github.com/dean0x/archive/pull/3), code of 0.1.0 | `packages/archive/test/perf/redact-bench.test.ts` |
 | Capture of a 100 MB session, in the background | 11.2 to 11.3 s | [Pull request 3](https://github.com/dean0x/archive/pull/3), before the search index was part of capture | `packages/archive/test/perf/large-session.test.ts` |
 | First import of 1,000 Codex sessions, 300 MB, in the background | 145 s, at most 164 MB of memory | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
+| The same import with the code for version 0.3.1 | 6.0 MB each second | 2026-12-31, before the last changes of 0.3.1 | `packages/archive/test/perf/agent-import.test.ts` |
 | First read of a Codex session of 100 MB, in the background | 28 s, at most 186 MB of memory | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
 | First read of a Codex session of 1 GB, in the background | 308 s, at most 287 MB of memory | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
 | The session of 1 GB with no change | 0.17 s | 2026-12-31, version 0.3.0 | `packages/archive/test/perf/agent-import.test.ts` |
