@@ -125,6 +125,27 @@ describe('the running sessions of a Codex command', () => {
 
     expect([running.drops('write_stdin', poll(2), false), running.snapshot()]).toEqual([false, {}]);
   });
+
+  const drops = (tool: string, input: string, agent = 'codex'): boolean =>
+    createRunningSessions(agent, {}).drops(tool, input, false);
+
+  it.each([
+    ['takes a stored value', 'text(load("a"))'],
+    ['takes a stored value, with space before the bracket', 'const saved = load ("a");\ntext(saved)'],
+    ['calls the tool of a running session', 'const r = await tools.write_stdin({session_id: 7});\ntext(r.output)'],
+    ['names that tool in brackets', 'text(await tools["write_stdin"]({session_id: 7}))'],
+  ])('drops the result of a script that %s', (_name, script) => {
+    expect([drops('exec', script), drops('functions.exec', script)]).toEqual([true, true]);
+  });
+
+  it('keeps the result of another script, of another tool and of another agent', () => {
+    const command = 'const r = await tools.exec_command({cmd: "cat src/preload.ts"});\npreload(r); store("a", r.output)';
+
+    expect([
+      drops('exec', command), drops('exec_command', JSON.stringify({ cmd: 'grep "load(" src' })),
+      drops('exec', 'text(load("a"))', 'pi'),
+    ]).toEqual([false, false, false]);
+  });
 });
 
 describe('a call that names a file in which an agent saves output', () => {

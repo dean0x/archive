@@ -8,7 +8,7 @@ import { normalPath, withoutJsonEscapes } from './secret-glob.js';
  *
  * Codex has the same case: the first result of `exec_command` names the session of a command that still runs, and
  * `write_stdin` takes that session id and brings back the later output. Its other tools that bring later output name
- * no command, so their output is always dropped.
+ * no command, so their output is always dropped. So is the output of a script that can bring back earlier output.
  */
 
 /** The tasks that a source file keeps between captures. The output of an older task is then dropped as not known. */
@@ -34,6 +34,10 @@ const WORD_SEPARATORS = /[\s;&|<>()`"'=\\]+/u;
 const COMPLETED_NAME = /[^\w-]/u;
 // The tool of Codex that brings back the later output of a command, and the forms of the session id.
 const SESSION_OUTPUT_TOOL = 'write_stdin';
+// The tool of Codex that runs a script. A script that takes a stored value, or that calls the tool above, can bring back
+// the output of an earlier call, and no argument names that call.
+const SCRIPT_TOOL = /(?:^|\.)exec$/u;
+const EARLIER_OUTPUT = /\bload\s*\(|write_stdin/u;
 // The tools of an agent that bring the output of a command, a script or a subagent, which no argument binds to the call
 // that started it.
 const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
@@ -197,10 +201,13 @@ function sessionOf(input: unknown): string | undefined {
   return SESSION_ID.test(text) ? text : undefined;
 }
 
+/** Each text of an input, at any depth, as one text. */
+const inputText = (input: unknown): string =>
+  withoutJsonEscapes(typeof input === 'string' ? input : JSON.stringify(input) ?? '');
+
 /** True if a text of an input, at any depth, names a file or a folder in which the agent saves output. */
 function namesSavedOutput(saved: readonly RegExp[], input: unknown): boolean {
-  const text = withoutJsonEscapes(typeof input === 'string' ? input : JSON.stringify(input) ?? '');
-  return text.split(WORD_SEPARATORS).some(word => {
+  return inputText(input).split(WORD_SEPARATORS).some(word => {
     const path = normalPath(word);
     return saved.some(pattern => pattern.test(path));
   });
@@ -219,6 +226,7 @@ export function createRunningSessions(agent: string, stored: Readonly<Record<str
   return {
     drops(tool, input, hit) {
       if (unbound?.test(tool) === true || namesSavedOutput(saved, input)) return true;
+      if (applies && SCRIPT_TOOL.test(tool) && EARLIER_OUTPUT.test(inputText(input))) return true;
       if (!applies || tool !== SESSION_OUTPUT_TOOL) return hit;
       const id = sessionOf(input);
       if (id === undefined) return true;

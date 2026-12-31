@@ -718,6 +718,26 @@ describe('the store of a session', () => {
     expect(stored('opaque late text')).toBe(false);
   });
 
+  it.each(['text(load("a"))', 'text((await tools.write_stdin({session_id: 7})).output)'])(
+    'drops each output of a script that brings back earlier output: %s', async code => {
+      const script = (callId: string, source: string): Raw =>
+        response({ type: 'custom_tool_call', id: `ctc_${callId}`, call_id: callId, name: 'exec', input: source });
+      const printed = (callId: string, value: string): Raw =>
+        response({ type: 'custom_tool_call_output', call_id: callId, output: value });
+      // A `notify` call of the script gives one more output with the id of the same call.
+      const rows = [meta(), script('c1', code), printed('c1', 'opaque first text'), printed('c1', 'opaque second text')];
+      const path = write(MAIN, rows);
+      await ingest([path]);
+      appendFileSync(path, text([
+        printed('c1', 'opaque third text'), script('c2', 'text("done")'), printed('c2', 'Invented kept text.'),
+      ]));
+      await ingest([path]);
+
+      expect(['first', 'second', 'third'].map(at => stored(`opaque ${at} text`))).toEqual([false, false, false]);
+      expect(events().filter(value => value.kind === 'tool_result').map(value => value.text).at(-1))
+        .toBe('Invented kept text.');
+    });
+
   it('stores a shell call with very deep arguments as dropped, and the rows after it', async () => {
     const deep = `{"cmd":"ls","x":${'['.repeat(100_000)}${']'.repeat(100_000)}}`;
     const path = write(MAIN, [meta(), call('c1', deep), output('c1', 'opaque output'), prompt('paginated', ['Use tabs.'])]);
