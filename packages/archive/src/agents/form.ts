@@ -48,6 +48,10 @@ export type FormRow = {
     readonly imported: boolean;
     /** The current folder of the call for the rule for secret files, else the folder of the session. It is never stored. */
     readonly folder?: string;
+    /** True if `tool` is a title, which can name a file. The rules then judge it with the input. It is never stored. */
+    readonly titled?: true;
+    /** True if the call can not be judged, so its result is dropped. The call stays. It is never stored. */
+    readonly withheld?: true;
   }
   | { readonly type: 'tool_result'; readonly callId: string; readonly text: string; readonly imported: boolean }
   | { readonly type: 'dropped'; readonly what: 'picture' | 'encoded' | 'reasoning'; readonly imported: boolean }

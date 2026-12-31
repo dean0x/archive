@@ -320,9 +320,15 @@ function requestRows({ line, nativeId, last, parts }: Message, part: Fields, ind
   if (last && !parts.some(other => other['type'] === 'toolResponse' && other['id'] === callId)) return [];
   const call = fieldsOf(part['toolCall']);
   const value = call?.['status'] === 'success' ? fieldsOf(call['value']) : undefined;
-  const input = value === undefined ? undefined : value['arguments'] ?? {};
+  const given = value?.['arguments'] ?? null;
+  const input = value === undefined ? undefined : given ?? {};
+  // A call of an inner agent has a title for its name, which can hold the path of a file.
+  const titled = fieldsOf(part['_meta'])?.['goose.external_dispatch'] === true;
+  // With no arguments, nothing shows what the call read. A call of Goose itself can have an empty set of them.
+  const withheld = given === null || (titled && Object.keys(fieldsOf(given) ?? {}).length === 0);
+  const marks = { ...(titled ? { titled } : {}), ...(withheld ? { withheld } : {}) };
   return callRows('goose', line, callId, textOf(value?.['name']), input, callId)
-    .map(row => (row.type === 'unknown' ? row : { ...row, nativeId, part: index }));
+    .map(row => (row.type === 'unknown' ? row : { ...row, ...marks, nativeId, part: index }));
 }
 
 /** A file that a result embeds, as a text block. The text of a listed file, or of a file with no address, goes. */

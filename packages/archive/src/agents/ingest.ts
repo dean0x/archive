@@ -438,9 +438,13 @@ function draftOf(
     case 'tool_call': {
       const callId = storedCallId(context, row.callId);
       const use = context.source.session.way === 'add' ? UNKNOWN_USE : row.use;
-      const verdict = judgeAgentUse(use, row.input, row.folder ?? context.source.session.folder);
+      const folder = row.folder ?? context.source.session.folder;
+      // A title that names a listed file is a hit of the call, as a text of its input is.
+      const verdict = row.titled === true && judgeAgentUse(UNKNOWN_USE, row.tool, folder).hit
+        ? { hit: true, input: LISTED_FILE_DROP } : judgeAgentUse(use, row.input, folder);
       // The later output of a running command has the verdict of that command.
-      const closes = run.running.drops(row.tool, row.input, verdict.hit);
+      const judged = row.titled === true ? [row.tool, row.input] : row.input;
+      const closes = run.running.drops(row.tool, judged, verdict.hit) || row.withheld === true;
       openAgentCall(run.open, callId, closes);
       run.tools.set(callId, row.tool);
       // The key of a dropped text holds the call id and the marker, never the text.

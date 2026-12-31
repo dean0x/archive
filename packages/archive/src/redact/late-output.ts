@@ -37,6 +37,8 @@ const SESSION_OUTPUT_TOOL = 'write_stdin';
 // The plain name of a tool after the list of the tools, as `.name` or `["name"]`, but not the subagent tool of OpenCode
 // 1.x. In the JSON form of a script a quote can have a backslash.
 const PLAIN_TOOL = String.raw`\s*(?:\??\.\s*(?!task\b)[A-Za-z_]|(?:\?\.\s*)?\[\s*(\\?["'])(?!task\b)[\w-]+\1\s*\])`;
+// The same for Goose: the plain name of a tool, or a call of `call` with the whole name as one text.
+const GOOSE_TOOL = String.raw`\s*\??\.\s*(?:(?!call(?![\w$]))[A-Za-z_$]|call\s*\(\s*(\\?["'\x60])[\w-]+\1\s*[,)])`;
 // The tool of an agent that runs a script, and the texts of a script that can bring back output which no argument binds to
 // the call that made it.
 const SCRIPTS: ReadonlyMap<string, { readonly tool: RegExp; readonly earlier: RegExp }> = new Map([
@@ -48,6 +50,13 @@ const SCRIPTS: ReadonlyMap<string, { readonly tool: RegExp; readonly earlier: Re
     tool: /^execute$/u,
     earlier: new RegExp(String.raw`(?<![\w/-])(?:(?:sub)?agent|opencode|tools(?!${PLAIN_TOOL}))(?![\w/-])`, 'u'),
   }],
+  // A script that names a tool for a subagent or for other sessions, in any case, or that uses the list of the tools in
+  // another way.
+  ['goose', {
+    tool: /(?:^|__)execute(?:_javascript|_typescript|_code)?$/u,
+    earlier: new RegExp(
+      String.raw`chat_?recall|manage_?schedule|delegate|(?<![\w/-])tools(?![\w/-])(?!${GOOSE_TOOL})`, 'iu'),
+  }],
 ]);
 // The tools of an agent that bring the output of a command, a script or a subagent, which no argument binds to the call
 // that started it.
@@ -55,8 +64,9 @@ const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
   ['codex', /(?:^|\.)(?:wait|wait_agent|close_agent|resume_agent)$/u],
   ['gemini-cli', /^read_background_output$/u],
   ['kimi-code', /^TaskOutput$/u],
-  // A subagent of Goose. Its answer comes in the result or in a later message.
-  ['goose', /(?:^|__)delegate$/u],
+  // A subagent of Goose, whose answer comes in the result or in a later message, and the tools that give the text of
+  // other sessions.
+  ['goose', /(?:^|__)(?:delegate|chatrecall|manage_schedule)$/u],
   // A subagent of OpenCode, `task` in 1.x. Its answer comes in the result or, from the background, in a later message.
   // The others give the text of another session or of an MCP server, which no argument names.
   ['opencode', /^(?:task|subagent|opencode_session_(?:read|search)|opencode_artifact_read|opencode_read_mcp_resource)$/u],

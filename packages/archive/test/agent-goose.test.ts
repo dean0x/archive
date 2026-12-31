@@ -96,6 +96,11 @@ function message(role: string, content: unknown, { id, at, stored, meta, session
 const text = (said: string, more: object = {}): object => ({ type: 'text', text: said, ...more });
 const request = (id: string, name: string, args: object): object =>
   ({ type: 'toolRequest', id, toolCall: { status: 'success', value: { name, arguments: args } } });
+/** A call of an inner agent: its name is a title, and it can have no arguments. */
+const inner = (id: string, title: string, args?: object | null): object => ({
+  type: 'toolRequest', id, toolCall: { status: 'success', value: { name: title, ...(args === undefined ? {} : { arguments: args }) } },
+  _meta: { 'goose.external_dispatch': true },
+});
 const response = (id: string, ...blocks: readonly (object | string)[]): object => ({
   type: 'toolResponse', id, toolResult: {
     status: 'success', value: {
@@ -731,6 +736,31 @@ describe('the scan of a Goose database', () => {
       message('assistant', [request('c1', 'developer__shell', { command: 'cat /tmp/goose_mcp_response_Xy12Ab.txt' })]);
       message('user', [response('c1', line(VALUE))]);
     }],
+    ['a search of other sessions', () => {
+      message('assistant', [request('c1', 'chatrecall__chatrecall', { query: 'gate' })]);
+      message('user', [response('c1', `Working Dir: /invented/other\n${line(VALUE)}`)]);
+    }],
+    ['the sessions of a schedule', () => {
+      message('assistant', [request('c1', 'scheduler__manage_schedule', { action: 'session_content', session_id: '20261228_4' })]);
+      message('user', [response('c1', line(VALUE))]);
+    }],
+    ['a script that searches other sessions', () => {
+      const code = 'async function run() { return await tools.call("chatrecall__chatrecall", { query: "gate" }) }';
+      message('assistant', [request('c1', 'execute_javascript', { code })]);
+      message('user', [response('c1', line(VALUE))]);
+    }],
+    ['a call of an inner agent that names the file only in its title', () => {
+      message('assistant', [inner('c1', `Read ${p.root}/.env`)]);
+      message('user', [response('c1', line(VALUE))]);
+    }],
+    ['a call of an inner agent that names the file in its title, with the content as an argument', () => {
+      message('assistant', [inner('c1', `Write ${p.root}/.env`, { content: line(VALUE) })]);
+      message('user', [response('c1', 'Written.')]);
+    }],
+    ['a call of an inner agent that names a saved text in its title', () => {
+      message('assistant', [inner('c1', 'Read /tmp/goose_mcp_response_Xy12Ab.txt', { limit: 5 })]);
+      message('user', [response('c1', line(VALUE))]);
+    }],
   ])('keeps a value of a listed file that comes by %s in no file of the store', async (_name, act) => {
     addSession();
     message('user', [text('Invented request.')]);
@@ -745,6 +775,25 @@ describe('the scan of a Goose database', () => {
     const stored = everything();
     expect([stored.includes(line(CONTROL)), stored.includes('Invented answer.'), stored.includes(VALUE)])
       .toEqual([true, true, false]);
+  });
+
+  it.each<readonly [string, object, string, string]>([
+    ['of an inner agent with no arguments', inner('c1', 'Look at it'), '{}', LISTED_FILE_DROP],
+    ['of an inner agent with null arguments', inner('c1', 'Look at it', null), '{}', LISTED_FILE_DROP],
+    ['of an inner agent with empty arguments', inner('c1', 'Look at it', {}), '{}', LISTED_FILE_DROP],
+    ['of an inner agent with arguments', inner('c1', 'Run the tests', { command: 'npm test' }), '{"command":"npm test"}', 'done'],
+    ['with no arguments field', { type: 'toolRequest', id: 'c1', toolCall: { status: 'success', value: { name: 'shell' } } },
+      '{}', LISTED_FILE_DROP],
+    ['with empty arguments', request('c1', 'todo__read', {}), '{}', 'done'],
+  ])('keeps the call %s and judges if its result stays', async (_name, call, input, result) => {
+    addSession();
+    message('user', [text('Invented request.')]);
+    message('assistant', [call]);
+    message('user', [response('c1', 'done')]);
+
+    await run();
+
+    expect(texts()).toEqual(['Invented request.', input, result]);
   });
 
   it('judges each result by its own call when the model gives a call id again', async () => {

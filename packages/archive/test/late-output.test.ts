@@ -274,6 +274,51 @@ describe('a call that names a file in which an agent saves output', () => {
     expect([unbound.filter(name => !dropped(name)), bound.filter(dropped)]).toEqual([[], []]);
   });
 
+  it('drops the result of each Goose tool that brings the text of a subagent or of another session', () => {
+    const dropped = (name: string): boolean => createRunningSessions('goose', {}).drops(name, '{}', false);
+    const unbound = [
+      'delegate', 'summon__delegate', 'chatrecall', 'chatrecall__chatrecall', 'manage_schedule',
+      'scheduler__manage_schedule',
+    ];
+    const bound = ['shell', 'developer__shell', 'load', 'chatrecall_notes', 'delegated__list'];
+
+    expect([unbound.filter(name => !dropped(name)), bound.filter(dropped)]).toEqual([[], []]);
+  });
+
+  const gooseScript = (code: string, tool = 'execute_typescript'): boolean =>
+    createRunningSessions('goose', {}).drops(tool, { code }, false);
+
+  it.each([
+    ['searches other sessions', 'return await Chatrecall.chatrecall({ query: "a" })'],
+    ['reads the sessions of a schedule', 'return await scheduler.manageSchedule({ action: "sessions" })'],
+    ['reads a schedule by its whole name', 'return await tools.call("scheduler__manage_schedule", {})'],
+    ['starts a subagent', 'return await summon__delegate({ instructions: "Go" })'],
+    ['starts a subagent in capitals', 'return await Summon.Delegate({ instructions: "Go" })'],
+    ['takes a tool by a value', 'return await tools.call(name, {})'],
+    ['makes the name of a tool', 'return await tools.call("chat" + "x", {})'],
+    ['takes a tool in brackets', 'return await tools["developer__shell"]({ command: "ls" })'],
+    ['gives the list of the tools another name', 'const t = tools;\nreturn await t.call("developer__shell", {})'],
+    ['calls the call of the tools in another way', 'return await tools.call.apply(null, ["developer__shell"])'],
+  ])('drops the result of a Goose script that %s', (_name, code) => {
+    expect(gooseScript(code)).toBe(true);
+  });
+
+  it.each([
+    ['calls a tool by its whole name', 'return await tools.call("developer__shell", { command: "npm test" })'],
+    ['calls a tool by its whole name in a template', 'return await tools.call(`developer__shell`)'],
+    ['calls a tool', 'const r = await tools.shell({ command: "npm test" });\nreturn r'],
+    ['reads a file with such a word in its path', 'return await developer__shell({ command: "ls src/tools/a.ts" })'],
+    ['uses no tool', 'return 1 + 1'],
+  ])('keeps the result of a Goose script that %s', (_name, code) => {
+    expect(gooseScript(code)).toBe(false);
+  });
+
+  it.each([
+    'execute', 'execute_code', 'execute_javascript', 'execute_typescript', 'code_execution__execute_typescript',
+  ])('judges the script of the Goose tool %s', tool => {
+    expect(gooseScript('return await tools["a"]()', tool)).toBe(true);
+  });
+
   const script = (code: string): boolean => createRunningSessions('opencode', {}).drops('execute', { code }, false);
 
   it.each([
