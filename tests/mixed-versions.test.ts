@@ -19,6 +19,7 @@ import { recordWorkersUrl, workersEnded } from './helpers/built-bin.js';
 import { rolloutLine, thread, writeRollout } from './helpers/codex-rollout.js';
 import { installFakeAgents } from './helpers/fake-agent.js';
 import { installFakeClaude } from './helpers/fake-claude.js';
+import { initialize, line } from './helpers/mcp-wire.js';
 import { MIXED, OLD_ARCHIVES, installReleased } from './helpers/released-package.js';
 import type { OldArchive, Released } from './helpers/released-package.js';
 import { BLOCKED_AGENTS_FOLDER, BLOCKED_CLAUDE_FOLDER } from './setup/inherited-env.js';
@@ -38,6 +39,18 @@ const AGENT_FOLDERS: Readonly<Partial<Record<AgentRow['key'], string>>> = {
 };
 
 const FOUR: readonly AgentRow['key'][] = ['pi', 'kimi-code', 'qwen-code', 'gemini-cli'];
+const EVERY_AGENT: readonly AgentRow['key'][] = ['codex', ...FOUR];
+/** The files of those agents in which this build writes an entry. */
+const ENTRY_FILES: readonly string[] = [
+  '.codex/config.toml', '.gemini/settings.json', '.kimi-code/mcp.json', '.pi/agent/mcp.json', '.qwen/settings.json',
+];
+/** Settings that the person made in other agents. */
+const OWN_SETTINGS: Readonly<Record<string, string>> = {
+  '.codex/config.toml': 'model = "invented-model"\n',
+  '.gemini/settings.json': '{\n  "theme": "invented"\n}\n',
+  '.pi/agent/mcp.json': '{\n  "mcpServers": {\n    "lantern": {\n      "command": "lantern",\n      "args": []\n    }\n  }\n}\n',
+};
+
 /** The version of the redaction rules of each old version. */
 const OLD_RULES: Readonly<Record<OldArchive, number>> = { '0.2.3': 1, '0.2.5': 3 };
 
@@ -544,7 +557,11 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     w.write(1, 'sigma question in the old version');
     w.write(3, 'tau question after the forget');
     appendFileSync(forgottenRollout, rolloutLine(AT, 'event_msg', { type: 'user_message', message: 'upsilon request after the forget' }));
+    // A hook of another agent asks the next worker of this build for a read with this flag.
+    const wake = join(w.archive, NAMES.wakeFlag);
+    writeFileSync(wake, '', { mode: 0o600 });
     await w.capture(install.bin, 1, 3);
+    expect(existsSync(wake)).toBe(true);
     await w.ok(install.bin, 'redact', '--rerun');
     await w.ok(install.bin, 'reindex');
     const sideFile = `${forgottenThread}${NAMES.agentSuffix}`;
@@ -560,6 +577,7 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
       rolloutLine(AT, 'event_msg', { type: 'user_message', message: 'omicron rollout request of the invented shop' }));
     w.readAgentsAgain();
     await w.capture(install.bin, 1, 2, 3);
+    expect(existsSync(wake)).toBe(false);
 
     const after = storedEvents(w);
     // The new thread shows that the new worker read the files of Codex.
@@ -687,4 +705,55 @@ describe.skipIf(!MIXED)('old and new versions on one store', () => {
     expect(await w.ok(install.bin, 'redact', '--rerun')).toBe('redacted 0 sessions, 2 already current\n');
     expect(files(join(w.archive, NAMES.sessionsDir))).toEqual(sessions);
   }, 120_000);
+
+  it.each(OLD_ARCHIVES)('works again with %s after `uninstall` of this build, with no entry in another agent', async version => {
+    const w = createWorld();
+    const install = makeInstall(released);
+    for (const key of EVERY_AGENT) mkdirSync(join(w.home, AGENT_FOLDERS[key]!), { recursive: true });
+    for (const [name, content] of Object.entries(OWN_SETTINGS)) writeFileSync(join(w.home, name), content);
+    install.old(version);
+    w.write(1, ...PROMPTS.first);
+    await w.ok(install.bin, 'init');
+    await w.capture(install.bin, 1);
+    install.update(...EVERY_AGENT);
+    w.rollout(1, 'gamma request');
+    await w.ok(install.bin, 'init');
+    await w.capture(install.bin, 1);
+    const codex = codexSession(w, 1);
+    const read = (name: string): string => readFileSync(join(w.home, name), 'utf8');
+    /** The files of other agents that name our program. */
+    const ours = (): string[] => Object.keys(files(w.home)).filter(name =>
+      !name.startsWith(NAMES.claudeDir) && !name.startsWith(NAMES.machineDir) && read(name).includes(install.bin));
+    expect(ours()).toEqual(expect.arrayContaining([...ENTRY_FILES]));
+
+    // With no `uninstall`, the entry of another agent starts a server that the old version does not know.
+    const args = JSON.parse(/^args = (.*)$/mu.exec(read('.codex/config.toml'))![1]!) as string[];
+    install.old(version);
+    expect(await w.start(args, line(initialize('2025-06-18'))).done).toEqual(
+      { status: 1, stdout: '', stderr: expect.stringContaining('BAD_INPUT') });
+
+    install.update(...EVERY_AGENT);
+    expect(await w.ok(install.bin, 'uninstall')).toBe('uninstalled\n');
+    await workersEnded();
+    install.old(version);
+    await w.ok(install.bin, 'init');
+    w.write(1, 'sigma question after the way back');
+    await w.capture(install.bin, 1);
+
+    // No file of another agent names our program, and no settings file holds an entry. Empty lists can stay.
+    expect(ours()).toEqual([]);
+    for (const name of ENTRY_FILES) expect([name, read(name).includes(NAMES.mcpServer)]).toEqual([name, false]);
+    expect([read('.codex/config.toml'), read('.pi/agent/mcp.json')])
+      .toEqual([OWN_SETTINGS['.codex/config.toml'], OWN_SETTINGS['.pi/agent/mcp.json']]);
+    expect(JSON.parse(read('.gemini/settings.json'))).toEqual(
+      { theme: 'invented', mcpServers: {}, hooks: { SessionStart: [] } });
+    expect(await w.ok(install.bin, 'recall', 'search', 'sigma')).toContain('sigma question after the way back');
+    // The session of the other agent stays readable, and its side file stays.
+    expect(await w.ok(install.bin, 'recall', 'search', 'gamma')).toContain(codex.slice(0, 8));
+    expect(sideOf(w, codex)?.agent).toBe('codex');
+    expect(health({ doctor: await w.cli(install.bin, 'doctor') })).toMatchObject({
+      hooks: { missing: [], foreign: [] }, recall: { mcp: 'registered' }, errorLog: { lines: 0 },
+    });
+    expect(damage(w)).toEqual([]);
+  }, 180_000);
 });
