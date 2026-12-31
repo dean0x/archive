@@ -18,8 +18,12 @@ Both programs keep all sessions in one SQLite database. The archive opens it for
 - If the program closes during a read, SQLite can leave an empty file with the end `-wal` next to the database. The archive changes no other file there.
 - The archive does not read a database `opencode-<channel>.db`.
 - If the archive can not list the sessions of a database, `archive doctor` shows only the error code, such as `LOCK_BUSY` or `BAD_INPUT`, and no counts of that agent until the next good scan. The stored sessions stay.
-- A session that began in another folder is not stored, also after it moves to this project. `archive doctor` then counts it. The archive can not see a move that a Goose or OpenCode 1.x session made before the first scan of it, so it stores that session whole.
+- A Goose or OpenCode 1.x session that began in another folder is not stored, also after it moves to this project. `archive doctor` then counts it. The archive can not see a move that such a session made before the first scan of it, so it stores that session whole.
 - A stored Goose or OpenCode 1.x session that moves to another project stays in the first project. The archive goes on to store it there, also the text from the other project. `archive forget <session id>` removes it.
+- OpenCode 2.x names each move of a session, so each project stores only the messages that ran in its folders. It has these limits:
+  - A project does not store a session that no scan found in its folders, also when the session ran there between two scans.
+  - After you undo a move for good, earlier messages can count for the wrong folder.
+  - The archive does not store the messages of a folder that is gone and that the project does not know.
 
 ## How the lessons come
 
