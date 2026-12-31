@@ -37,6 +37,19 @@ import { INSTRUCTIONS, TOOLS } from '../src/mcp/instructions.js';
 import { runAgentMcpServer, runMcpServer } from '../src/lookup.js';
 import { SUPPORTED_PROTOCOL_VERSIONS } from '../src/mcp/server.js';
 
+/** The reads of all headers of a store. */
+const headerReads = vi.hoisted(() => ({ count: 0 }));
+vi.mock('../src/store/headers.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/store/headers.js')>();
+  return {
+    ...actual,
+    scanAllHeaders: (...args: Parameters<typeof actual.scanAllHeaders>) => {
+      headerReads.count += 1;
+      return actual.scanAllHeaders(...args);
+    },
+  };
+});
+
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
@@ -696,6 +709,39 @@ it('looks at the sources each 180 seconds, and wakes for a change and while no n
   expect(look()).toEqual(asleep);
   appendFileSync(file, '{}\n');
   expect(look()).toEqual(woken);
+  await live.end();
+  expect(live.timers.armed(LOOK_MS)).toBe(0);
+});
+
+it('stops the wake for an unknown new session after 5 looks with no change, and a change starts the count again', async () => {
+  const served = servedHistory();
+  const codex = join(served.home, '.codex');
+  const made = starts();
+  const live = liveServer(served, made.over);
+  await live.say(hello);
+  /** Fire this many looks, each of which arms the next, and give what each one did: woke, and read the headers. */
+  const looks = (count: number) => Array.from({ length: count }, () => {
+    reset(served, made);
+    headerReads.count = 0;
+    expect(live.timers.armed(LOOK_MS)).toBe(1);
+    live.timers.fire(LOOK_MS);
+    return [flag(served), headerReads.count > 0];
+  });
+  const woken = [true, true];
+  // A changed source wakes with no look into the store.
+  const changed = [true, false];
+  const quiet = [false, false];
+
+  expect(looks(8)).toEqual([woken, woken, woken, woken, woken, quiet, quiet, quiet]);
+  // A session file that the agent makes long after the start of the server.
+  const file = writeRollout(codex, thread(1), { cwd: served.root });
+  expect(looks(1)).toEqual([changed]);
+  expect(looks(7)).toEqual([woken, woken, woken, woken, woken, quiet, quiet]);
+  // Each change starts the count again, also one before the count is full.
+  appendFileSync(file, '{}\n');
+  expect(looks(4)).toEqual([changed, woken, woken, woken]);
+  appendFileSync(file, '{}\n');
+  expect(looks(7)).toEqual([changed, woken, woken, woken, woken, woken, quiet]);
   await live.end();
   expect(live.timers.armed(LOOK_MS)).toBe(0);
 });
