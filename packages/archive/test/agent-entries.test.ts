@@ -1199,3 +1199,207 @@ describe('a project that stops being served during a set up', () => {
     expect([read('codex'), rows().length, listedRoots()]).toEqual([codexEntry(), 1, [other.root]]);
   });
 });
+
+const OPENCODE_ONLY = fixedTable('opencode');
+const ocDir = (): string => join(home, '.config/opencode');
+const ocFile = (name = 'opencode.json'): string => join(ocDir(), name);
+const ocValue = (nodePath = node) =>
+  ({ type: 'local', command: [nodePath, entry, 'mcp', '--agent', 'opencode'], enabled: true });
+const ocText = (nodePath = node): string => JSON.stringify(ocValue(nodePath));
+const ocLine = (file: string): string => `add this to ${file}: {"mcp":{"archive":${ocText()}}}`;
+const ocRun = (over: Parameters<typeof options>[0] = {}) => setUp({ table: OPENCODE_ONLY, ...over });
+const ocReport = (over: Parameters<typeof options>[0] = {}) => entryReport(project, options({ table: OPENCODE_ONLY, ...over }));
+const ocWrite = (text: string, name = 'opencode.json'): void => {
+  mkdirSync(ocDir(), { recursive: true, mode: 0o755 });
+  writeFileSync(ocFile(name), text);
+};
+const ocRead = (name = 'opencode.json'): string => readFileSync(ocFile(name), 'utf8');
+const leaveAll = (over: Parameters<typeof options>[0] = {}, p = project) => unwrap(leaveMachine(p, options(over)));
+const goneNode = (): string => file(join(scratch('old-'), 'node'));
+const NOT_OURS = 'OpenCode has an MCP entry named archive that is not ours. It stays as it is.';
+
+/** A file of a person with comments and commas after last items, and the same file with our entry. */
+const PERSONAL = [
+  '// My settings.',
+  '{',
+  '  "$schema": "https://opencode.ai/config.json", // keep',
+  '  "mcp": {',
+  '    /* my server */',
+  '    "other": { "type": "local", "command": ["x"], },',
+  '  },',
+  '  "theme": "dark",',
+  '}',
+  '',
+].join('\n');
+const withOurs = (): string => PERSONAL.replace('["x"], },\n', `["x"], },\n    "archive": ${ocText()},\n`);
+
+describe('the entry of OpenCode', () => {
+  it('is inserted in a new private opencode.json', () => {
+    mkdirSync(ocDir(), { recursive: true });
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'added' });
+    expect(JSON.parse(ocRead())).toEqual({ mcp: { archive: ocValue() } });
+    expect(statSync(ocFile()).mode & 0o777).toBe(0o600);
+    expect(rows()).toEqual([
+      { agent: 'opencode', kind: 'mcp', way: 'insert', file: ocFile(), text: ocText(), backup: null },
+    ]);
+    expect(fakes.calls()).toEqual([]);
+  });
+
+  it('keeps the comments, the order and the form of the file, and the removal gives each byte back', () => {
+    ocWrite(PERSONAL);
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'added' });
+    expect(ocRead()).toBe(withOurs());
+    expect(readFileSync(`${ocFile()}.archive-backup`, 'utf8')).toBe(PERSONAL);
+    expect(ocReport().words).toEqual({ opencode: { mcp: 'ours' } });
+
+    expect(leaveAll({ table: OPENCODE_ONLY })).toEqual([]);
+    expect([ocRead(), existsSync(`${ocFile()}.archive-backup`), rows()]).toEqual([PERSONAL, false, []]);
+  });
+
+  it('goes into opencode.jsonc when there is no opencode.json, and its row keeps that file', () => {
+    ocWrite('{ /* mine */ }\n', 'opencode.jsonc');
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'added' });
+    expect(rows()[0]?.file).toBe(ocFile('opencode.jsonc'));
+    expect(existsSync(ocFile())).toBe(false);
+
+    writeFileSync(ocFile(), '{}\n');
+    expect(ocRun({ putBack: true })).toEqual({ 'opencode:mcp': 'kept' });
+    expect([ocRead(), rows().length]).toEqual(['{}\n', 1]);
+  });
+
+  it('is put back in the file of its row, and in no second file when the person moved it', () => {
+    ocWrite('{}\n', 'opencode.jsonc');
+    ocRun();
+    writeFileSync(ocFile('opencode.jsonc'), '{}\n');
+    writeFileSync(ocFile(), '{}\n');
+    expect(ocRun({ putBack: true })).toEqual({ 'opencode:mcp': 'added' });
+    expect([ocRead(), rows().map(row => row.file)]).toEqual(['{}\n', [ocFile('opencode.jsonc')]]);
+
+    writeFileSync(ocFile(), ocRead('opencode.jsonc'));
+    rmSync(ocFile('opencode.jsonc'));
+    const before = snapshot();
+    expect(ocRun({ putBack: true })).toEqual({ 'opencode:mcp': 'kept' });
+    expect(snapshot()).toEqual(before);
+  });
+
+  it.each<[string, () => NodeJS.ProcessEnv, () => string]>([
+    ['OPENCODE_CONFIG_DIR', () => ({ OPENCODE_CONFIG_DIR: join(home, 'own'), XDG_CONFIG_HOME: join(home, 'xdg') }),
+      () => join(home, 'own')],
+    ['XDG_CONFIG_HOME', () => ({ OPENCODE_CONFIG_DIR: '', XDG_CONFIG_HOME: join(home, 'xdg') }),
+      () => join(home, 'xdg/opencode')],
+    ['neither, when both are empty', () => ({ OPENCODE_CONFIG_DIR: '', XDG_CONFIG_HOME: '' }), ocDir],
+  ])('goes into the folder that %s names', (_name, vars, folder) => {
+    mkdirSync(folder(), { recursive: true });
+    expect(ocRun({ vars: vars() })).toEqual({ 'opencode:mcp': 'added' });
+    expect(rows()[0]?.file).toBe(join(folder(), 'opencode.json'));
+  });
+
+  it.each(['OPENCODE_CONFIG_DIR', 'XDG_CONFIG_HOME'])('has no place with a bad value of %s', name => {
+    mkdirSync(ocDir(), { recursive: true });
+    expect(ocRun({ vars: { [name]: 'not/absolute' } })).toEqual({ 'opencode:mcp': 'no-place' });
+    expect([readdirSync(ocDir()), rows()]).toEqual([[], []]);
+    expect(ocReport({ vars: { [name]: 'not/absolute' } }).notes).toEqual([
+      `OpenCode has no known settings place, so it gets no entry. To add it, ${ocLine('its opencode.json')}`,
+    ]);
+  });
+
+  const OTHERS = '{"mcp":{"archive":{"type":"local","command":["mine"]}}}';
+  const SERVERS = '{"mcp":{"servers":{"archive":{"type":"local","command":["mine"]}}}}';
+
+  it.each([
+    ['config.json', OTHERS], ['opencode.json', OTHERS], ['opencode.jsonc', OTHERS],
+    ['config.json', SERVERS], ['opencode.json', SERVERS], ['opencode.jsonc', SERVERS],
+  ])('is not made when %s holds another server named archive: %s', (name, content) => {
+    ocWrite(content, name);
+    const before = snapshot();
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'not-ours' });
+    expect([snapshot(), rows()]).toEqual([before, []]);
+    expect(ocReport()).toEqual({ words: { opencode: { mcp: 'not-ours' } }, notes: [NOT_OURS] });
+  });
+
+  it('is made next to other servers of the newer form', () => {
+    ocWrite('{"mcp":{"servers":{"other":{"type":"local","command":["x"]}}}}');
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'added' });
+    expect(JSON.parse(ocRead()).mcp.archive).toEqual(ocValue());
+  });
+
+  it.each([
+    ['config.json', '{'], ['opencode.json', '{"mcp":1}'], ['opencode.jsonc', '{"a":1} /* open'],
+    ['config.json', '{"mcp":{},"mcp":{}}'],
+  ])('is not made when %s can not be read as settings: %s, and doctor gives the line', (name, content) => {
+    ocWrite(content, name);
+    const before = snapshot();
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'no-way' });
+    expect([snapshot(), rows()]).toEqual([before, []]);
+    expect(ocReport()).toEqual({ words: { opencode: { mcp: 'unknown' } }, notes: [
+      `OpenCode has no entry of this tool. To add it, ${ocLine(ocFile(name))}`,
+    ] });
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['enabled absent', { enabled: undefined }],
+    ['an empty environment', { environment: {} }],
+  ])('counts an entry with %s as ours', (_name, over) => {
+    ocWrite(JSON.stringify({ mcp: { archive: { ...ocValue(), ...over } } }));
+    const before = ocRead();
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'adopted' });
+    expect(ocRead()).toBe(before);
+  });
+
+  it.each<[string, () => string]>([
+    ['enabled false', () => JSON.stringify({ ...ocValue(), enabled: false })],
+    ['a cwd', () => JSON.stringify({ ...ocValue(), cwd: '/x' })],
+    ['a timeout', () => JSON.stringify({ ...ocValue(), timeout: 5 })],
+    ['another type', () => JSON.stringify({ ...ocValue(), type: 'remote' })],
+    ['a variable', () => JSON.stringify({ ...ocValue(), environment: { A: 'b' } })],
+    ['a comment in it', () => ocText().replace('{', '{/* mine */')],
+  ])('does not count an entry with %s as ours', (_name, value) => {
+    ocWrite(`{"mcp":{"archive":${value()}}}`);
+    const before = ocRead();
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'not-ours' });
+    expect([ocRead(), rows()]).toEqual([before, []]);
+  });
+
+  it.each(['{env:HOME}', '{file:x}'])('is not made for a path that holds %s, which OpenCode would replace', mark => {
+    mkdirSync(ocDir(), { recursive: true });
+    const folder = join(scratch('tool-'), mark);
+    mkdirSync(folder);
+    const source = { node: file(join(folder, 'node')), entry };
+    expect(ocRun({ source })).toEqual({ 'opencode:mcp': 'no-way' });
+    expect([readdirSync(ocDir()), rows()]).toEqual([[], []]);
+    ocWrite('{');
+    expect(ocReport({ source }).notes).toEqual([]);
+  });
+
+  it('is repaired after its program is gone, and keeps the comments', () => {
+    ocWrite(PERSONAL);
+    const old = goneNode();
+    ocRun({ source: { node: old, entry } });
+    rmSync(old);
+    expect(ocReport().words).toEqual({ opencode: { mcp: 'program-gone' } });
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'repaired' });
+    expect(ocRead()).toBe(withOurs());
+  });
+
+  it('gets the line to add, and no promise of a repair, when its program is gone and the file can not be read', () => {
+    mkdirSync(ocDir(), { recursive: true });
+    const old = goneNode();
+    ocRun({ source: { node: old, entry } });
+    rmSync(old);
+    writeFileSync(ocFile(), '{');
+    expect(ocReport()).toEqual({ words: { opencode: { mcp: 'program-gone' } }, notes: [
+      'The MCP entry of OpenCode names a program that is gone, and its file can not be changed. ' +
+        `To repair it, ${ocLine(ocFile())}`,
+    ] });
+  });
+
+  it('puts no text of the settings into a result or a note', () => {
+    const PRIVATE = 'invented-private-words';
+    const content = `// ${PRIVATE}\n{ "note": "${PRIVATE}", }\n`;
+    ocWrite(content);
+    const seen: unknown[] = [ocRun(), ocReport()];
+    writeFileSync(ocFile(), `{"mcp":{"archive":{"command":"${PRIVATE}"}}} // ${PRIVATE}`);
+    seen.push(ocRun({ putBack: true }), ocReport(), leaveAll({ table: OPENCODE_ONLY }));
+    expect(JSON.stringify(seen).includes(PRIVATE)).toBe(false);
+  });
+});

@@ -39,8 +39,8 @@ export type ChangeRefusal = InsertRefusal | 'missing' | 'other';
 
 export type Insertion =
   | { readonly state: 'inserted'; readonly bytes: Buffer; readonly text: string }
-  /** `equal` is true if the value that is there is the same as ours, in any layout. */
-  | { readonly state: 'exists'; readonly equal: boolean }
+  /** `equal` is true if the value that is there is the same as ours, in any layout. `commented`: it holds a comment. */
+  | { readonly state: 'exists'; readonly equal: boolean; readonly commented?: true }
   | { readonly state: InsertRefusal };
 
 export type Removal =
@@ -151,6 +151,10 @@ const docOf = (text: string, syntax: Syntax): Doc | undefined =>
   syntax === 'jsonc' ? commented(text) : { text, plain: text, comments: [] };
 
 const commentsOf = ({ text, comments }: Doc): readonly string[] => comments.map(([from, to]) => text.slice(from, to));
+
+/** Does a comment start in this part? */
+const holdsComment = ({ comments }: Doc, from: number, to: number): boolean =>
+  comments.some(([start]) => start >= from && start < to);
 
 /** Count the open brackets outside strings, before any parse, so that no depth of a file can exhaust the stack. */
 function depthOf(text: string): number {
@@ -452,7 +456,11 @@ function insert(bytes: Buffer, target: Target, syntax: Syntax): Result<Insertion
   const { box, missing } = place.value;
   if (missing.length === 0) {
     const equal = present(plain, box, target);
-    if (equal !== undefined) return ok({ state: 'exists', equal });
+    if (equal !== undefined) {
+      const member = target.name === null ? undefined : box.items.find(item => item.name === target.name);
+      const commented = member !== undefined && holdsComment(doc, member.start, member.end);
+      return ok({ state: 'exists', equal, ...(commented ? { commented } : {}) });
+    }
   }
 
   const layout = layoutOf(doc, box);
@@ -520,10 +528,6 @@ function findOld(text: string, target: Target): Result<Found | { readonly state:
   if (item === undefined) return ok({ state: 'missing' });
   return ok(isOld(item) ? { box, at } : { state: 'other' });
 }
-
-/** Does a comment start in this part? */
-const holdsComment = ({ comments }: Doc, from: number, to: number): boolean =>
-  comments.some(([start]) => start >= from && start < to);
 
 /**
  * Where the run of an item starts: with the space before it, but never in a comment. A `//` comment before it keeps its

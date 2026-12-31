@@ -55,7 +55,7 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
   {
     key: 'opencode', product: 'OpenCode',
     variables: [at('OPENCODE_DB', ''), at('XDG_DATA_HOME', 'opencode/opencode.db')],
-    place: ['.local/share/opencode/opencode.db'], emptyIsUnset: true, class: 2, wayOut: 'instructions', mcp: 'command',
+    place: ['.local/share/opencode/opencode.db'], emptyIsUnset: true, class: 2, wayOut: 'instructions', mcp: 'insert',
     hook: 'none', active: false,
   },
   {
