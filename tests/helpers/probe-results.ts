@@ -5,8 +5,8 @@ import type { AgentRow } from '../../packages/archive/src/agents/table.js';
 
 /**
  * The results of the probes of the real agent programs: one entry for each agent, with the five checks. A probe file
- * says which of its tests prove which check, and only a run with `ARCHIVE_PROOF_WRITE=1` writes the file. A test of the
- * table compares it with the active rows.
+ * says which of its tests prove which check, and only a run with `ARCHIVE_PROOF_WRITE=1` writes the file: at its start
+ * and at its end. A test of the table compares it with the active rows.
  */
 
 export const RESULTS_FILE = fileURLToPath(new URL('../../packages/archive/test/probe/results.json', import.meta.url));
@@ -117,14 +117,27 @@ function outcomes(tasks: readonly TaskLike[], suites: string, found: Map<string,
   return found;
 }
 
-/** A check passes only if it has a test, and each of its tests ran and passed. */
-function verdicts(claim: AgentClaim, passed: ReadonlyMap<string, boolean>): Partial<Checks> {
+/** A test that failed, or a suite that failed outside a test, also the file itself. */
+const failed = (task: TaskLike): boolean => task.result?.state === 'fail' || (task.tasks ?? []).some(failed);
+
+/** A check passes only if it has a test, each of its tests ran and passed, and nothing of the file failed. */
+function verdicts(claim: AgentClaim, passed: ReadonlyMap<string, boolean>, broken: boolean): Partial<Checks> {
   return Object.fromEntries(Object.entries(claim.checks).map(([name, titles]) =>
-    [name, titles.length > 0 && titles.every(title => passed.get(title) === true) ? 'pass' : 'fail']));
+    [name, !broken && titles.length > 0 && titles.every(title => passed.get(title) === true) ? 'pass' : 'fail']));
 }
 
 const archiveVersion = (): string =>
   (JSON.parse(readFileSync(new URL('../../packages/cli/package.json', import.meta.url), 'utf8')) as { version: string }).version;
+
+/**
+ * Write `fail` for the checks of one probe file, before its first test. A run that stops before its end then leaves no
+ * pass of an older run.
+ */
+export function startProof(
+  claims: readonly AgentClaim[], env: NodeJS.ProcessEnv = process.env, path: string = RESULTS_FILE,
+): void {
+  recordProof(claims, { type: 'suite', name: '' }, env, path);
+}
 
 /**
  * Write what the tests of one probe file showed. The checks of this file replace their old values in the entry of the
@@ -135,6 +148,7 @@ export function recordProof(
 ): void {
   if (env['ARCHIVE_PROOF_WRITE'] !== '1') return;
   const passed = outcomes(file.tasks ?? [], '', new Map());
+  const broken = failed(file);
   const date = new Date().toISOString().slice(0, 10);
   const archive = archiveVersion();
   let entries = readResults(path);
@@ -143,7 +157,8 @@ export function recordProof(
     const same = entries.find(entry =>
       entry.agent === agent && entry.version === version && entry.date === date && entry.archive === archive);
     const checks: Checks = {
-      form: 'fail', typed: 'fail', change: 'fail', wake: 'fail', wayOut: 'fail', ...same?.checks, ...verdicts(claim, passed),
+      form: 'fail', typed: 'fail', change: 'fail', wake: 'fail', wayOut: 'fail', ...same?.checks,
+      ...verdicts(claim, passed, broken),
     };
     entries = [...entries.filter(entry => entry.agent !== agent), { agent, version, date, archive, signedIn, checks }];
   }

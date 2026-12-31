@@ -13,7 +13,7 @@ import { OTHER_ID, PROJECT_ID, unwrap } from '../../../../tests/helpers/archive-
 import { waitFor } from '../../../../tests/helpers/built-bin.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall, ModelRequest } from '../../../../tests/helpers/fake-model.js';
-import { inSuite, recordProof } from '../../../../tests/helpers/probe-results.js';
+import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
 import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { count, shop, stored, textOf } from '../../../../tests/helpers/probe-shop.js';
 import type { Shop } from '../../../../tests/helpers/probe-shop.js';
@@ -111,6 +111,7 @@ const CLAIMS: readonly AgentClaim[] = PROGRAMS.map(({ name, agent, version }) =>
     },
   };
 });
+startProof(CLAIMS);
 afterAll(({}, file) => recordProof(CLAIMS, file));
 
 /** What one run of the interactive mode showed. */

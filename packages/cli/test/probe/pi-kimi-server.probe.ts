@@ -15,7 +15,7 @@ import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelCall, ModelRequest } from '../../../../tests/helpers/fake-model.js';
 import { connectKimi } from '../../../../tests/helpers/kimi-server.js';
 import { connectPi } from '../../../../tests/helpers/pi-rpc.js';
-import { inSuite, recordProof } from '../../../../tests/helpers/probe-results.js';
+import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
 import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { count, shop, stored, textOf } from '../../../../tests/helpers/probe-shop.js';
 import type { Shop } from '../../../../tests/helpers/probe-shop.js';
@@ -56,6 +56,7 @@ const CLAIMS: readonly AgentClaim[] = [{
     wayOut: inSuite(KIMI_SUITE, 'sends the model no instructions of the server, so a lesson comes with the first search'),
   },
 }];
+startProof(CLAIMS);
 afterAll(({}, file) => recordProof(CLAIMS, file));
 const MOVED = 'Invented answer of a moved home.';
 const QUICK = 'Invented answer of a quick run.';

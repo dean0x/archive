@@ -1,17 +1,39 @@
-import { cpSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AGENT_TABLE } from '../../packages/archive/src/agents/table.js';
 import type { AgentRow } from '../../packages/archive/src/agents/table.js';
 
-const cli = fileURLToPath(new URL('../../packages/cli/', import.meta.url));
+const PACKAGES = fileURLToPath(new URL('../../packages/', import.meta.url));
+
+/** The built bin holds the source of each package, so an older build would run other code than the source. */
+function assertBuilt(packages: string): void {
+  const built = statSync(join(packages, 'cli', 'dist', 'bin.js'), { throwIfNoEntry: false })?.mtimeMs;
+  if (built === undefined) throw new Error('There is no built bin. Run `npm run build` first.');
+  for (const name of readdirSync(packages)) {
+    const source = join(packages, name, 'src');
+    if (!existsSync(source)) continue;
+    const newer = readdirSync(source, { recursive: true, encoding: 'utf8' })
+      .find(file => file.endsWith('.ts') && statSync(join(source, file)).mtimeMs > built);
+    if (newer !== undefined) {
+      throw new Error(`${name}/src/${newer} is newer than the built bin. Run \`npm run build\` first.`);
+    }
+  }
+}
 
 /**
  * Copy the built bin into a folder, with exactly Claude Code and the named agents active in its table, whatever the
  * released table has. Its workers run from the same copy. The product has no such switch, so only the copy of a probe or
- * of a test has another set. Run `npm run build` first.
+ * of a test has another set. It stops if a source file is newer than the build: run `npm run build` first.
  */
 export function activeBin(folder: string, ...keys: readonly AgentRow['key'][]): string {
+  return activeBinFrom(PACKAGES, folder, ...keys);
+}
+
+/** As `activeBin`, from another packages folder, for the test of this helper. */
+export function activeBinFrom(packages: string, folder: string, ...keys: readonly AgentRow['key'][]): string {
+  assertBuilt(packages);
+  const cli = join(packages, 'cli');
   // The names of the chunks change with each build, so a folder that is used again would keep old ones.
   rmSync(join(folder, 'dist'), { recursive: true, force: true });
   cpSync(join(cli, 'dist'), join(folder, 'dist'), { recursive: true });

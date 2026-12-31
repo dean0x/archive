@@ -15,7 +15,7 @@ import { connectAppServer } from '../../../../tests/helpers/codex-app-server.js'
 import type { AppServer } from '../../../../tests/helpers/codex-app-server.js';
 import { startFakeModel } from '../../../../tests/helpers/fake-model.js';
 import type { FakeModel, ModelRequest, Reply } from '../../../../tests/helpers/fake-model.js';
-import { inSuite, recordProof } from '../../../../tests/helpers/probe-results.js';
+import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
 import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { count, shop, stored, textOf } from '../../../../tests/helpers/probe-shop.js';
 import type { Shop } from '../../../../tests/helpers/probe-shop.js';
@@ -51,6 +51,7 @@ const CLAIMS: readonly AgentClaim[] = [{
     wayOut: inSuite(`codex ${VERSION} with the archive server`, 'brings the lessons to the model one time, with the reply of the first search'),
   },
 }];
+startProof(CLAIMS);
 afterAll(({}, file) => recordProof(CLAIMS, file));
 
 const SEARCH = { name: 'search', namespace: `mcp__${NAMES.mcpServer}`, args: JSON.stringify({ query: 'invented migration' }) };
