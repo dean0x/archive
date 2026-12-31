@@ -20,7 +20,7 @@ import {
 } from '../redact/secret-files.js';
 import type { OpenPairs } from '../redact/secret-files.js';
 import { readSideFile, storedNativeId, storedRowType, storedVersion } from '../store/agent-file.js';
-import type { ListedRow, RowRef, SideBatch, SideMarks, SideRecord } from '../store/agent-file.js';
+import type { ListedRow, RowRef, SideBatch, SideRecord } from '../store/agent-file.js';
 import { isMessage } from '../store/side-file.js';
 import { findHeader } from '../store/headers.js';
 import { readHeld } from '../store/held.js';
@@ -28,6 +28,8 @@ import { pathsForHeader } from '../store/paths.js';
 import type { SessionPaths } from '../store/paths.js';
 import { coveredSeq, readSource, sourceDigest, storedSourceKeys } from '../store/sources.js';
 import type { StoredKeys } from '../store/sources.js';
+import { createKeyTable } from '../store/key-table.js';
+import type { KeyTable } from '../store/key-table.js';
 import { readState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
 import { MAX_BATCH_EVENTS, refuseSession, writeBatch } from '../store/writer.js';
@@ -36,6 +38,8 @@ import { holdsForgotten } from './copies.js';
 import type { FormChunk, FormRead, FormRow, FormSource } from './form.js';
 import { ENCODED_DROP, eventHash, eventKey, promptDigest, sessionIdFor, stripEncoded } from './identity.js';
 import type { FormRowType } from './identity.js';
+import { createCallTools, createPieceCounts, createSeenRows, createSeqSet } from './read-state.js';
+import type { CallTools, SeenRows, SeqSet } from './read-state.js';
 import { UNKNOWN_USE, toolTableOf } from './tools.js';
 
 /**
@@ -136,10 +140,19 @@ interface Context {
   readonly clean: Map<string, boolean>;
 }
 
+/** The facts of the stored side file that a read uses. The whole file grows with the prompts, so it is not held. */
+type ReadSide =
+  | { readonly state: 'unknown' | 'later' }
+  | (Pick<SideFile, 'reader' | 'tools' | 'notes' | 'native_id'> & {
+    readonly state: 'known';
+    /** For each stored prompt, by the seq of its first piece, the count of its pieces. */
+    readonly pieces: { get(seq: number): number | undefined };
+  });
+
 interface Stored {
   readonly header: SessionHeader | undefined;
   readonly offsets: SourceOffsets | undefined;
-  readonly side: SideRecord;
+  readonly side: ReadSide;
   readonly known: StoredKeys;
 }
 
@@ -163,30 +176,21 @@ interface Counts {
   oversize: number;
 }
 
-/** What the marks need of one row of a read from the start. */
-interface SeenRow {
-  /** Rows with one native id, one part and one type are forms of one row. */
-  readonly group: string | undefined;
-  readonly seqs: readonly number[];
-  undone: boolean;
-}
-
 interface Run {
   readonly full: boolean;
   readonly stored: Stored;
-  readonly keys: Map<string, number>;
+  /** The table of the stored keys, which gets the keys of the new events. */
+  readonly keys: KeyTable;
+  /** The count of the stored keys. */
+  readonly storedKeys: number;
   /** For each hash, the occurrence of the next row with no native id. */
-  readonly occurrences: Map<string, number>;
-  /** For each stored prompt, by the seq of its first piece, the count of its pieces. */
-  readonly pieces: ReadonlyMap<number, number>;
+  readonly occurrences: KeyTable;
   readonly open: OpenPairs;
   /** The sessions of commands that still run, with their verdicts. */
   readonly running: RunningSessions;
   /** The tool name of each call of this read, by its stored call id. */
-  readonly tools: Map<string, string>;
-  readonly rows: SeenRow[];
-  /** The position of the first row of each native id. */
-  readonly places: Map<string, number>;
+  readonly tools: CallTools;
+  readonly rows: SeenRows;
   files: Record<string, SourceFileOffset>;
   /** The last seq of the record. */
   knownSeq: number;
@@ -201,7 +205,7 @@ interface Run {
    */
   readonly again: Counts;
   /** The seqs of the stored events that the rows of this read gave. */
-  readonly matched: Set<number>;
+  readonly matched: SeqSet;
   pending: Pending;
   meta: SessionMeta | undefined;
   title: string | undefined;
@@ -526,8 +530,9 @@ function keyOf(
     occurrence = run.occurrences.get(hash.value) ?? 0;
     run.occurrences.set(hash.value, occurrence + 1);
   }
+  // The hash of the first piece is made one time: the input of a row can be large.
   const pieceUid = (piece: number): Result<string> => {
-    const found = hashOf(piece);
+    const found = piece === 0 ? hash : hashOf(piece);
     return found.ok ? eventKey(found.value, occurrence) : found;
   };
   const uid = pieceUid(0);
@@ -574,7 +579,7 @@ async function storedRow(context: Context, run: Run, keyed: Keyed, first: number
   const { draft } = keyed;
   const seqs = [first];
   const missing: (readonly [piece: number, uid: string])[] = [];
-  const declared = run.pieces.get(first) ?? 0;
+  const declared = (run.stored.side.state === 'known' ? run.stored.side.pieces.get(first) : undefined) ?? 0;
   for (let piece = 1; draft.rowType === 'prompt' && piece < PROMPT_PIECES_MAX; piece += 1) {
     const uid = keyed.pieceUid(piece);
     if (!uid.ok) return uid;
@@ -628,20 +633,13 @@ async function newRow(context: Context, run: Run, keyed: Keyed): Promise<Result<
   return ok(seqs);
 }
 
-/** The rows from the named place up to the next position are not on the present branch. */
-function markUndone(run: Run, row: Extract<FormRow, { type: 'undone' }>): void {
-  const from = 'row' in row.from ? row.from.row : run.places.get(row.from.nativeId);
-  if (from === undefined || !Number.isSafeInteger(from) || from < 0) return;
-  for (let at = from; at < run.rows.length; at += 1) (run.rows[at] as SeenRow).undone = true;
-}
-
 /** Take one row into the batch. */
 async function takeRow(context: Context, run: Run, row: FormRow): Promise<Result<void>> {
   if (run.rows.length >= MAX_ROWS) return err('INPUT_TOO_LARGE');
   const time = timeOf(run, row);
   let seqs: readonly number[] = [];
   let group: string | undefined;
-  if (row.type === 'undone') markUndone(run, row);
+  if (row.type === 'undone') run.rows.undo(row.from);
   else if (row.type === 'unknown') {
     const name = storedRowType(context.key, row.name, context.clean.get(row.name) === true);
     countUnknown(run, name, row.position, row.bytes);
@@ -663,34 +661,11 @@ async function takeRow(context: Context, run: Run, row: FormRow): Promise<Result
       }
     }
   }
-  if (row.nativeId !== null && !run.places.has(row.nativeId)) run.places.set(row.nativeId, run.rows.length);
-  run.rows.push({ group, seqs, undone: false });
+  run.rows.add(row.nativeId, group, seqs);
   return ok(undefined);
 }
 
-/** The marks of a whole read, as the rows are now: each replaced row with the row that is present, and each undone row. */
-function marksOf(run: Run, ref: (seq: number) => RowRef): SideMarks {
-  const present = new Set(run.rows.filter(row => !row.undone).flatMap(row => row.seqs));
-  const undone = new Set(run.rows.filter(row => row.undone).flatMap(row => row.seqs).filter(seq => !present.has(seq)));
-  const groups = new Map<string, { now: SeenRow; readonly seqs: Set<number> }>();
-  for (const row of run.rows) {
-    if (row.group === undefined || row.seqs.length === 0) continue;
-    const group = groups.get(row.group) ?? { now: row, seqs: new Set<number>() };
-    // The last row on the present branch is the present form, else the last row.
-    if (!row.undone || group.now.undone) group.now = row;
-    for (const seq of row.seqs) group.seqs.add(seq);
-    groups.set(row.group, group);
-  }
-  const replaced: (readonly [RowRef, RowRef])[] = [];
-  for (const { now, seqs } of groups.values()) {
-    for (const seq of seqs) {
-      if (!now.seqs.includes(seq)) replaced.push([ref(seq), ref(now.seqs[0] as number)]);
-    }
-  }
-  return { replaced, undone: [...undone].map(ref) };
-}
-
-const storedReader = ({ side }: Stored): string | null => (side.state === 'known' ? side.side.reader : null);
+const storedReader = ({ side }: Stored): string | null => (side.state === 'known' ? side.reader : null);
 
 /**
  * True if the version of the reader is stored only after the last batch. The side file is written before the events and
@@ -725,17 +700,17 @@ function sideBatch(context: Context, run: Run, read: 'resume' | 'part' | 'last')
   // A read does not judge a stored row again. So the version of the table goes up only for a session with no stored
   // row. Else the stored one stays, and `redact --rerun` judges the rows again.
   const tools = stored.known.lastSeq === 0 ? toolTableOf(session.agent).version
-    : stored.side.state === 'known' ? stored.side.side.tools : null;
+    : stored.side.state === 'known' ? stored.side.tools : null;
   const facts = {
     knownSeq, agent: session.agent, way: session.way, native_id: run.nativeId ?? storedId(context, session.nativeId),
     product_version: session.productVersion, reader: readerIsLate(context, run) ? storedReader(stored) : source.reader,
     tools, copy_of: context.copyOf, parent: context.parent,
-    notes: stored.side.state === 'known' ? stored.side.side.notes : options.notes ?? 'yes',
+    notes: stored.side.state === 'known' ? stored.side.notes : options.notes ?? 'yes',
     imported: pending.imported.map(listed), estimated: pending.estimated.map(listed),
     prompts: pending.prompts.map(([first, pieces, mark]) => [listed(first), pieces, mark] as const),
     unknown: [...run.counts.unknown.values()], dropped: run.counts.dropped,
   };
-  return read === 'last' ? { ...facts, read, ...marksOf(run, ref) } : { ...facts, read };
+  return read === 'last' ? { ...facts, read, ...run.rows.marks(ref) } : { ...facts, read };
 }
 
 /** The offsets after the rows that are taken. One of the files holds the open calls of the session. */
@@ -857,6 +832,7 @@ async function takeChunk(context: Context, run: Run, chunk: FormChunk): Promise<
     // A stored row adds nothing to the batch.
     if (run.pending.events.length > before) run.pending.bytes += size;
   }
+  if (chunk.batchGoesOn === true && !chunk.done) return ok(undefined);
   return flush(context, run, !run.full ? 'resume' : chunk.done ? lastRead(run) : 'part');
 }
 
@@ -866,7 +842,7 @@ async function takeChunk(context: Context, run: Run, chunk: FormChunk): Promise<
  */
 function lastRead(run: Run): 'resume' | 'last' {
   if (run.again === run.counts) return 'last';
-  if (run.matched.size < run.stored.known.keys.size) {
+  if (run.matched.size < run.storedKeys) {
     const { offsets } = run.stored;
     run.entries = { unknown: offsets?.unknown_entries ?? 0, oversize: offsets?.oversize_entries ?? 0 };
     return 'resume';
@@ -882,7 +858,8 @@ function loadStored(context: Context): Result<Stored | 'over'> {
   const header = findHeader(p, sessionId);
   if (!header.ok) {
     if (header.error.code !== 'NOT_FOUND') return header;
-    return ok({ header: undefined, offsets: undefined, side: { state: 'unknown' }, known: { keys: new Map(), lastSeq: 0 } });
+    const known = { keys: createKeyTable(), lastSeq: 0 };
+    return ok({ header: undefined, offsets: undefined, side: { state: 'unknown' }, known });
   }
   const paths = pathsForHeader(header.value);
   if (!paths.ok) return paths;
@@ -893,7 +870,13 @@ function loadStored(context: Context): Result<Stored | 'over'> {
   if (!known.ok) return known;
   if (known.value === 'over') return ok('over');
   const side = readSideFile(p, paths.value);
-  return side.ok ? ok({ header: header.value, offsets: offsets.value, side: side.value, known: known.value }) : side;
+  return side.ok ? ok({ header: header.value, offsets: offsets.value, side: readSideOf(side.value), known: known.value }) : side;
+}
+
+function readSideOf(record: SideRecord): ReadSide {
+  if (record.state !== 'known') return record;
+  const { reader, tools, notes, native_id, prompts } = record.side;
+  return { state: 'known', reader, tools, notes, native_id, pieces: createPieceCounts(prompts, MAX_ROWS) };
 }
 
 /**
@@ -903,39 +886,33 @@ function loadStored(context: Context): Result<Stored | 'over'> {
 function needsAllRows(context: Context, { offsets, side, known }: Stored): boolean {
   if (offsets === undefined || Object.keys(offsets.files).some(name => HASHED_SUB_FILE.test(name))) return true;
   if (side.state === 'unknown') return known.lastSeq > 0;
-  return side.state === 'known' && side.side.reader !== context.source.reader;
+  return side.state === 'known' && side.reader !== context.source.reader;
 }
 
 function newRun(context: Context, stored: Stored, full: boolean): Run {
   const offsets = full ? undefined : stored.offsets;
-  const occurrences = new Map<string, number>();
   const covered = full ? 0 : coveredSeq(stored.offsets);
-  for (const [uid, seq] of stored.known.keys) {
-    if (seq > covered) continue;
-    const hash = uid.slice(0, uid.lastIndexOf(':'));
-    occurrences.set(hash, (occurrences.get(hash) ?? 0) + 1);
-  }
   // `add` reads from the start each time, but a send can hold only new lines: the open calls of the session stay.
   const adds = context.source.session.way === 'add';
   const pairs = Object.values((adds ? stored.offsets : offsets)?.files ?? {})
     .flatMap(file => Object.entries(file.open_tool_pairs));
   // The open calls, without the entries of running sessions: each has its own limit.
   const calls = pairs.filter(([key]) => !isTaskKey(key));
-  const side = stored.side.state === 'known' ? stored.side.side : undefined;
   const counts = emptyCounts();
+  const { keys, lastSeq } = stored.known;
   return {
-    full, stored, keys: new Map(stored.known.keys), occurrences,
-    pieces: new Map((side?.prompts ?? []).map(([seq, pieces]) => [seq, pieces])),
+    full, stored, keys, storedKeys: keys.size, occurrences: keys.countByHash(covered),
     open: restoreOpenPairs(Object.fromEntries(calls)),
     running: createRunningSessions(context.source.session.agent, Object.fromEntries(pairs)),
-    tools: new Map(), rows: [], places: new Map(),
+    tools: createCallTools(context.key), rows: createSeenRows(context.key),
     files: { ...offsets?.files }, knownSeq: stored.known.lastSeq,
     lastTime: (full && !adds ? undefined : stored.header?.last_event_at) ?? context.startedAt,
     sourceBase: sourceDigest(stored.offsets),
     entries: { unknown: offsets?.unknown_entries ?? 0, oversize: offsets?.oversize_entries ?? 0 },
-    counts, again: adds ? emptyCounts() : counts, matched: new Set(),
+    counts, again: adds ? emptyCounts() : counts, matched: createSeqSet(lastSeq),
     pending: emptyPending(context.options.runner), meta: undefined, title: undefined,
-    nativeId: side?.native_id, tested: undefined, heads: [], redacted: new Map(),
+    nativeId: stored.side.state === 'known' ? stored.side.native_id : undefined, tested: undefined, heads: [],
+    redacted: new Map(),
   };
 }
 
@@ -1211,8 +1188,8 @@ export async function replayForm(p: ProjectRef, request: ReplayRequest): Promise
   const key = Buffer.from(state.value.hmac_key, 'hex');
   const context = { key, sessionId, source, clean: new Map<string, boolean>() };
   const run = {
-    open: restoreOpenPairs({}), running: createRunningSessions(agent, {}), tools: new Map<string, string>(),
-    occurrences: new Map<string, number>(),
+    open: restoreOpenPairs({}), running: createRunningSessions(agent, {}), tools: createCallTools(key),
+    occurrences: createKeyTable(),
   };
   const rows = new Map<string, ReplayedRow>();
   let chars = 0;

@@ -150,8 +150,12 @@ interface ReadState {
    * undefined if the read started after them.
    */
   folder: string | undefined;
-  /** The numbered rows of the present branch: the number of each one and its position in the read. */
-  readonly branch: { readonly ordinal: number; readonly at: number }[];
+  /**
+   * The numbered rows of the present branch: the number of each one, and its position in the read at the same place of
+   * `positions`. Two lists of numbers, because a session can have many such rows.
+   */
+  readonly ordinals: number[];
+  readonly positions: number[];
 }
 
 /** The time of an id of a turn or a thread, if the id holds one. */
@@ -303,7 +307,10 @@ function takeLine(
 ): void {
   const made = rowsOfLine(state, thread, value, line);
   const ordinal = value?.['ordinal'];
-  if (typeof ordinal === 'number' && made.length > 0) state.branch.push({ ordinal, at: state.given });
+  if (typeof ordinal === 'number' && made.length > 0) {
+    state.ordinals.push(ordinal);
+    state.positions.push(state.given);
+  }
   rows.push(...made);
   state.given += made.length;
 }
@@ -311,13 +318,17 @@ function takeLine(
 /** The mark of a revert: the rows of the present branch from the number where the revert file takes over. */
 function revertMark(state: ReadState, from: number): FormRow | undefined {
   let at: number | undefined;
-  while ((state.branch.at(-1)?.ordinal ?? -1) >= from) at = state.branch.pop()?.at;
+  while ((state.ordinals.at(-1) ?? -1) >= from) {
+    state.ordinals.pop();
+    at = state.positions.pop();
+  }
   if (at === undefined) return undefined;
   state.given += 1;
   return { nativeId: null, part: 0, time: null, sub: null, replaces: null, type: 'undone', from: { row: at } };
 }
 
-const newState = (): ReadState => ({ given: 0, said: false, turn: undefined, folder: undefined, branch: [] });
+const newState = (): ReadState =>
+  ({ given: 0, said: false, turn: undefined, folder: undefined, ordinals: [], positions: [] });
 
 /** Give `take` each line of a file that starts before `end`, until it gives false. */
 const linesBefore = (lines: LineFile, end: number, take: (line: SourceLine) => boolean) =>
