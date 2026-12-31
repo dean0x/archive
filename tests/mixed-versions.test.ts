@@ -15,7 +15,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { AgentRow } from '../packages/archive/src/agents/table.js';
 import { activeBin } from './helpers/active-bin.js';
 import { emptyRoot } from './helpers/archive-project.js';
-import { recordWorkersUrl, workersEnded } from './helpers/built-bin.js';
+import { recordWorkersUrl, workersEnded, workersEndedWithin } from './helpers/built-bin.js';
 import { rolloutLine, thread, writeRollout } from './helpers/codex-rollout.js';
 import { installFakeAgents } from './helpers/fake-agent.js';
 import { installFakeClaude } from './helpers/fake-claude.js';
@@ -26,6 +26,8 @@ import { BLOCKED_AGENTS_FOLDER, BLOCKED_CLAUDE_FOLDER } from './setup/inherited-
 
 const INSTALL_LIMIT_MS = 600_000;
 const CHILD_LIMIT_MS = 30_000;
+/** A worker with the wake flag waits up to 60 s for the next scan of the other agents. */
+const SCAN_WAIT_LIMIT_MS = 90_000;
 const ROUNDS = 5;
 /** The turns of the long session of each round, so that the first worker still runs when the second one starts. */
 const LONG_TURNS = 200;
@@ -67,12 +69,10 @@ const sha = (text: string): string => createHash('sha256').update(text).digest('
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
 /**
- * What differs between the old versions. 0.3.0 has the redaction rules of this build, reads the other agents itself,
- * and writes `held.jsonl`. After an interrupted write, and with a second worker, it can give two sessions one number.
+ * What differs between the old versions. 0.3.0 has the redaction rules of this build and reads the other agents itself.
+ * After an interrupted write, and with a second worker, it can give two sessions one number.
  */
 interface Differences {
-  /** What its `forget` of session 1 adds to `held.jsonl`. */
-  readonly heldAdded: RegExp;
   /** Its worker removes the wake flag of a hook of another agent. */
   readonly usesWakeFlag: boolean;
   /** The side file of a thread of Codex stays when it forgets the thread. */
@@ -86,11 +86,11 @@ interface Differences {
 }
 const EXPECTED: Readonly<Record<OldArchive, Differences>> = {
   '0.2.5': {
-    heldAdded: /^$/u, usesWakeFlag: false, keepsSideFile: true,
+    usesWakeFlag: false, keepsSideFile: true,
     agentServer: { status: 1, stdout: '', stderr: 'BAD_INPUT' }, setsUpAgents: false, sharesNumbers: false,
   },
   '0.3.0': {
-    heldAdded: new RegExp(`^\\{[^\\n]*"session_id":"${claudeId(1)}"[^\\n]*\\}\\n$`, 'u'), usesWakeFlag: true,
+    usesWakeFlag: true,
     keepsSideFile: false, agentServer: { status: 0, stdout: '"protocolVersion":"2025-06-18"', stderr: '' },
     setsUpAgents: true, sharesNumbers: true,
   },
@@ -437,7 +437,7 @@ describe('old and new versions on one store', () => {
   }, INSTALL_LIMIT_MS);
   afterAll(() => released?.close());
   // Also after a test that failed, no worker may still write when the next test starts.
-  afterEach(() => workersEnded());
+  afterEach(() => workersEndedWithin(SCAN_WAIT_LIMIT_MS), SCAN_WAIT_LIMIT_MS + 10_000);
 
   it.each(OLD_ARCHIVES)('runs each command of %s on a store that this build wrote', async version => {
     const own = createWorld();
@@ -464,9 +464,8 @@ describe('old and new versions on one store', () => {
     expect(runs['search']!.stdout).toContain(codex.slice(0, 8));
     expect(runs['show']!.stdout).toContain('gamma request');
     expect(storedEvents(w)).toEqual(without(before, claudeId(1)));
-    const heldNow = readFileSync(join(w.archive, NAMES.heldFile), 'utf8');
-    expect(heldNow.slice(0, held.length)).toBe(held);
-    expect(heldNow.slice(held.length)).toMatch(EXPECTED[version].heldAdded);
+    // The prompts of the forgotten session are too short for a line in this list.
+    expect(readFileSync(join(w.archive, NAMES.heldFile), 'utf8')).toBe(held);
     expect(damage(w)).toEqual([]);
 
     install.update('codex');
@@ -617,6 +616,7 @@ describe('old and new versions on one store', () => {
     appendFileSync(forgottenRollout, rolloutLine(AT, 'event_msg', { type: 'user_message', message: 'upsilon request after the forget' }));
     // A hook of another agent asks the next worker of this build for a read with this flag.
     const wake = join(w.archive, NAMES.wakeFlag);
+    w.readAgentsAgain();
     writeFileSync(wake, '', { mode: 0o600 });
     await w.capture(install.bin, 1, 3);
     expect(existsSync(wake)).toBe(!EXPECTED[version].usesWakeFlag);
@@ -812,6 +812,7 @@ describe('old and new versions on one store', () => {
     await w.ok(install.bin, 'init');
     await w.capture(install.bin, 1);
     install.update(...EVERY_AGENT);
+    w.readAgentsAgain();
     w.rollout(1, 'gamma request');
     await w.ok(install.bin, 'init');
     await w.capture(install.bin, 1);
@@ -827,7 +828,8 @@ describe('old and new versions on one store', () => {
     install.old(version);
     const answer = EXPECTED[version].agentServer;
     const served = await w.start(args, line(initialize('2025-06-18'))).done;
-    await workersEnded();
+    // The server asks for a scan at its start and at its end.
+    await workersEndedWithin(SCAN_WAIT_LIMIT_MS);
     expect(served.status).toBe(answer.status);
     expect(served.stdout).toEqual(answer.stdout === '' ? '' : expect.stringContaining(answer.stdout));
     expect(served.stderr).toEqual(answer.stderr === '' ? '' : expect.stringContaining(answer.stderr));
@@ -860,5 +862,5 @@ describe('old and new versions on one store', () => {
       hooks: { missing: [], foreign: [] }, recall: { mcp: 'registered' }, errorLog: { lines: 0 },
     });
     expect(damage(w)).toEqual([]);
-  }, 180_000);
+  }, 300_000);
 });
