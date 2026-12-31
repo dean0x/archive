@@ -9,6 +9,7 @@ import { logError } from '../errlog.js';
 import { statPath } from '../fsx.js';
 import { gitTracked, gitWorktrees } from '../git.js';
 import { createIndexer } from '../index/writer.js';
+import { isInstalled } from '../install/install.js';
 import { normalizeTime } from '../parser/map.js';
 import { recheckProject } from '../project.js';
 import type { RedactionRunner } from '../redact/runner.js';
@@ -35,7 +36,8 @@ import type { AgentTable } from './table.js';
 /**
  * One round of the scan for the sessions of other agents: list them, check the project of each new one, decide which
  * ones join, and read those that changed, in order and within the limits of a round. Nothing of a session of another
- * project is kept but a keyed digest. A managed project is not scanned.
+ * project is kept but a keyed digest. A managed project is not scanned, and neither is one with no install record:
+ * `uninstall` removes the record and keeps the store.
  */
 
 export interface ScanLimits {
@@ -163,8 +165,9 @@ function log(round: Round, code: ErrorCode, sessionId?: SessionId): void {
 
 type AgentChoice = Pick<ScanOptions, 'env' | 'table' | 'readers'>;
 
-/** True if a scan could read a session: a stand-alone project with a decision that covers an agent to read. */
+/** True if a scan could read a session: an installed stand-alone project with a decision that covers an agent. */
 export function canScan(p: ProjectRef, options: AgentChoice): boolean {
+  if (!isInstalled(p)) return false;
   const decision = readDecision(p);
   return decision.state === 'valid' && readableAgents(options, decision.decision).length > 0;
 }
@@ -519,12 +522,14 @@ function checkOne(round: Round, found: Found): Result<{ readonly faulty: boolean
 }
 
 /**
- * The decision is read again before each session and each write of it. `yes` means that the file is valid, `off` does
- * not name the agent, and the entry of the agent is the one of the start of the round.
+ * The install record and the decision are read again before each session and each write of it. A write asks under the
+ * main lock, so no row is stored after `uninstall` returned. `yes` means that the file is valid, `off` does not name
+ * the agent, and the entry of the agent is the one of the start of the round. `ended` ends the worker.
  */
-function coverNow(p: ProjectRef, { reader, cover }: Agent): 'yes' | 'no' | 'managed' {
+function coverNow(p: ProjectRef, { reader, cover }: Agent): 'yes' | 'no' | 'ended' {
+  if (!isInstalled(p)) return 'ended';
   const now = readDecision(p);
-  if (now.state !== 'valid') return now.state === 'managed' ? 'managed' : 'no';
+  if (now.state !== 'valid') return now.state === 'managed' ? 'ended' : 'no';
   const { off, agents } = now.decision;
   const entry = Object.hasOwn(agents, reader.agent) ? agents[reader.agent] : undefined;
   return !off.includes(reader.agent) && coverText(entry) === cover ? 'yes' : 'no';
@@ -683,7 +688,7 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): boole
 }
 
 export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<Result<ScanReport>> {
-  const current = (): boolean => options.consent?.() !== false;
+  const current = (): boolean => options.consent?.() !== false && isInstalled(p);
   // The managed check comes first in it, so a managed project lists and opens nothing.
   const decision = readDecision(p);
   if (decision.state !== 'valid') return nothing(decision.state === 'managed' ? 'managed' : 'no-decision');
@@ -731,6 +736,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
       reached.add('checks');
       break;
     }
+    if (!current()) return err('NOT_ACTIVE');
     checks += 1;
     const checked = checkOne(round, found);
     if (!checked.ok) return checked;
@@ -776,7 +782,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     if (tooFaulty()) break;
     if (!current()) return err('NOT_ACTIVE');
     const covered = coverNow(round.p, found.agent);
-    if (covered === 'managed') return err('NOT_ACTIVE');
+    if (covered === 'ended') return err('NOT_ACTIVE');
     if (covered === 'no') continue;
     if (tombstoned.has(entry.id)) {
       set(round, found.key, { ...entry, state: 'tombstoned', sig: found.sig });

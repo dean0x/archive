@@ -751,11 +751,15 @@ function agentHost(context: Context): AgentHost {
   };
 }
 
-/** The first worker of a version in a stand-alone project names each active agent in the decision file. */
+/**
+ * The first worker of a version in a stand-alone project names each active agent in the decision file, if the project
+ * is still installed at the write.
+ */
 function coverAgents(context: Context): void {
   if (context.consent !== undefined) return;
   const { p, options } = context;
   const covered = coverNewAgents(p, context.reason, {
+    allowed: () => isInstalled(p),
     ...(options.table === undefined ? {} : { table: options.table }),
     ...(options.now === undefined ? {} : { clock: options.now }),
   });

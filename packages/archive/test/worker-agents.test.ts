@@ -8,7 +8,7 @@ import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
-import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { initializedRoot, installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
 import { rolloutLine, thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
 import type { Rollout } from '../../../tests/helpers/codex-rollout.js';
@@ -66,7 +66,7 @@ let sleeps: number;
 let during: () => void;
 
 function newProject(): void {
-  p = unwrap(checkActiveProject(initializedRoot(true)));
+  p = unwrap(checkActiveProject(installedRoot(true)));
   runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
 }
 

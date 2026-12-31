@@ -110,6 +110,9 @@ function uninstallWithoutStore(context: CommandContext, purge: boolean, code: Er
  * in the data folder or the settings has changed. With a missing store, it removes only entries it can identify.
  * With `--purge` it also finishes a purge that stopped after the data folder moved.
  *
+ * A plain `uninstall` takes the main lock one time at its end, so that no worker stores a row of another agent after
+ * it returned. A lock that stays busy gives `LOCK_BUSY`, and a new run finishes the work.
+ *
  * The recall MCP entry (contract 9.6) is the last step before the data folder goes. Claude Code keys the local scope by
  * the main checkout, so one entry serves the repo and all its worktrees, and so does the project: `uninstall` from any
  * checkout removes the entry once, and only when its entry file and arguments match.
@@ -152,7 +155,10 @@ export async function runUninstall(context: CommandContext, options: UninstallOp
       const modules = uninstallModules(p, context, hooks.value);
       if (!modules.ok) return modules;
       const recall = removeRecall();
-      return recall.ok ? leaveList() : recall;
+      if (!recall.ok) return recall;
+      const left = leaveList();
+      // A worker can be in a write that asked for the install record before it went. A new run waits again.
+      return left.ok ? lifecycle.waitForWrites(p) : left;
     }
     // A folder that the purge refuses must stop the run now, before any lock file, participant or hook changes.
     const allowed = lifecycle.checkPurgeAllowed(p);

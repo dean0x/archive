@@ -42,6 +42,8 @@ export interface DecisionWriteOptions {
   readonly clock?: () => number;
   /** Runs under the lock, after the read and before the write. */
   readonly onStep?: (step: 'read') => void;
+  /** Asked under the lock, directly before the write. False writes nothing. */
+  readonly allowed?: () => boolean;
 }
 
 /** The entry to store for an active agent, or `undefined` when its present entry stays. */
@@ -105,6 +107,7 @@ function writeUnderLock(p: ProjectRef, options: DecisionWriteOptions, cover: Cov
   if (!sameBytes(before.value, again.value)) return err('CONCURRENT_CHANGE');
   const safe = guardPath(p, AGENTS_PATH, 'write');
   if (!safe.ok) return safe;
+  if (options.allowed?.() === false) return ok('no-right');
   const saved = atomicWrite(storePath(p, AGENTS_PATH), `${JSON.stringify(next.value)}\n`);
   return saved.ok ? ok('written') : saved;
 }

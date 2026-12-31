@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
-import { MAINTENANCE_HOLD_MS } from '../deadline.js';
+import { CAPTURE_HOLD_MS, MAINTENANCE_HOLD_MS } from '../deadline.js';
 import { gitCommonDir } from '../git.js';
 import { withFileLock, withLock, withMaintLock } from '../lock.js';
 
@@ -9,6 +9,8 @@ import { withFileLock, withLock, withMaintLock } from '../lock.js';
 export const INSTALL_LOCK_WAIT_MS = 2_000;
 /** `uninstall --purge` waits this long for the main lock (contract 7.5). */
 export const PURGE_LOCK_WAIT_MS = 2_000;
+/** `uninstall` waits this long for the last write of a worker. */
+export const UNINSTALL_LOCK_WAIT_MS = 2_000;
 
 /**
  * The install lock file. It depends only on the project: `<git common dir>/archive-install.lock` for git and
@@ -25,6 +27,14 @@ export function withInstallLock<T>(root: string, fn: () => Result<T>): Result<T>
   if (typeof root !== 'string') return err('BAD_INPUT');
   const path = installLockPath(root);
   return path.ok ? withFileLock(path.value, INSTALL_LOCK_WAIT_MS, fn) : path;
+}
+
+/**
+ * Take the main lock one time, after the install record is gone. A write of a worker asks for the record under this
+ * lock, so each write that asked before the record went has ended now, and each later one is refused.
+ */
+export function waitForWrites(p: ProjectRef): Result<void> {
+  return withLock(p, UNINSTALL_LOCK_WAIT_MS, CAPTURE_HOLD_MS, () => ok(undefined));
 }
 
 /**
