@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { consumedEntries, fixtureBatch } from '../../../tests/helpers/capture-batch.js';
 import { listSessions, readEvents } from '../src/api.js';
-import { Deadline } from '../src/deadline.js';
+import { CAPTURE_HOLD_MS, Deadline } from '../src/deadline.js';
 import { phaseSync } from '../src/fsx.js';
 import { createIndexer } from '../src/index/writer.js';
 import { checkActiveProject } from '../src/project.js';
@@ -465,11 +465,44 @@ describe('a group write', () => {
     expect(state().published).toBe(1);
   });
 
-  it('gives each session LOCK_BUSY if the hold time is over before the first write', () => {
+  it('writes nothing if the hold time is over before the first write, and gives LOCK_BUSY to the plan that passed it', () => {
     const written = group([FIRST, SECOND], expiresAt('tombstones', SECOND));
 
-    expect(written.results).toEqual([err('LOCK_BUSY'), err('LOCK_BUSY')]);
+    expect(written.results).toEqual([undefined, err('LOCK_BUSY')]);
     expect(findHeader(p, FIRST).ok).toBe(false);
+  });
+
+  /** A clock on which the plan of each session takes `ms`. */
+  const planTakes = (ms: number): GroupOptions => {
+    let now = 0;
+    return { clock: () => now, onStep: step => { if (step === 'tombstones') now += ms; } };
+  };
+  const stored = (written: ReturnType<typeof group>) => written.results.map(result => result?.ok);
+
+  it('plans up to half of the hold time and leaves the other sessions to the next write', () => {
+    const written = group(IDS, planTakes(CAPTURE_HOLD_MS / 5));
+
+    expect(stored(written)).toEqual([true, true, true, undefined]);
+    expect(state().published).toBe(3);
+  });
+
+  it('stores one session in each write where one plan needs more than half of the hold time', () => {
+    const slow = () => planTakes(CAPTURE_HOLD_MS * 0.6);
+
+    expect(stored(group([FIRST, SECOND, THIRD], slow()))).toEqual([true, undefined, undefined]);
+    expect(stored(group([SECOND, THIRD], slow()))).toEqual([true, undefined]);
+    expect(stored(group([THIRD], slow()))).toEqual([true]);
+    expectWhole([FIRST, SECOND, THIRD]);
+  });
+
+  it('gives LOCK_BUSY and writes nothing where one plan needs more than the hold time', () => {
+    const before = state();
+
+    const written = group([FIRST, SECOND, THIRD], planTakes(CAPTURE_HOLD_MS + 1));
+
+    expect(written.results).toEqual([err('LOCK_BUSY'), undefined, undefined]);
+    expect(findHeader(p, FIRST).ok).toBe(false);
+    expect(state()).toEqual(before);
   });
 
   it('writes nothing with no stored state', () => {

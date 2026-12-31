@@ -21,6 +21,7 @@ import type { AgentReader } from '../src/agents/readers.js';
 import { scanAgents } from '../src/agents/scan.js';
 import type { ScanOptions, ScanReport } from '../src/agents/scan.js';
 import { listSessions, readEvents } from '../src/api.js';
+import { CAPTURE_HOLD_MS } from '../src/deadline.js';
 import { install, uninstall } from '../src/install/install.js';
 import { checkActiveProject } from '../src/project.js';
 import { findHeader, scanAllHeaders } from '../src/store/headers.js';
@@ -211,6 +212,21 @@ describe('the new sessions of a round', () => {
     });
 
     expect(count).toBe(3);
+    expectWhole(numbers);
+  });
+
+  it('are all stored, in several writes, where the plans of a group need more than the hold time', async () => {
+    const numbers = written(17);
+    let now = 0;
+
+    // Each plan takes a tenth of the hold time.
+    const count = await writes({
+      clock: () => now,
+      onStep: step => { if (step === 'tombstones') now += CAPTURE_HOLD_MS / 10; },
+    });
+
+    // The first one alone, then 16 that wait: five in each write and one in the last.
+    expect(count).toBe(5);
     expectWhole(numbers);
   });
 

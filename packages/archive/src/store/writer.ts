@@ -544,6 +544,9 @@ export interface GroupResult {
   readonly failed: boolean;
 }
 
+/** A group write plans no further member once this part of its hold time is over. */
+const PLAN_HOLD_MS = CAPTURE_HOLD_MS / 2;
+
 interface Planned {
   /** The position among the members. */
   readonly at: number;
@@ -620,6 +623,12 @@ function captureGroup(
   const taken = new Set<SessionId>();
   const planned: Planned[] = [];
   for (const [at, { batch, consent }] of members.entries()) {
+    // Plans must not take the whole hold time, or no group would be written. The other members go into a later write.
+    if (planned.length > 0) {
+      const late = deadline.past(PLAN_HOLD_MS);
+      // A clock that fails ends the loop too: the test of the time after it gives the error.
+      if (!late.ok || late.value) break;
+    }
     // A second batch of a session can be planned only after the first one is written.
     if (taken.has(batch.sessionId)) continue;
     taken.add(batch.sessionId);
@@ -638,7 +647,8 @@ function captureGroup(
   // As in a single write, nothing is written with no hold time left.
   const start = timeLeft(deadline);
   if (!start.ok) {
-    for (const { at } of planned) results[at] = start;
+    // A hold that is over was passed by the last plan: the ones before it fit without it, so they go into a later write.
+    for (const { at } of start.error.code === 'LOCK_BUSY' ? planned.slice(-1) : planned) results[at] = start;
     return ok({ results, failed: false });
   }
   let live: readonly Planned[] = planned;
@@ -698,6 +708,10 @@ function captureGroup(
  * Write the batches of several sessions in one hold of the main lock: the steps of contract 5.4 in phases. Each phase
  * runs over all sessions and is on the disk before the next one starts. `published` goes up once, after the last
  * header, so no session is listed before its files are complete. It needs a stored state.
+ *
+ * It plans members for half of the hold time at most, and the others get no result: they go into a later write. A
+ * session whose plan alone needs more than the hold time gets `LOCK_BUSY`, as in a single write, since a capture holds
+ * the lock for no longer. Such a session waits, and each later write gives the same answer until its plan fits.
  */
 export function writeGroup(
   p: ProjectRef, members: readonly GroupMember[], options: GroupOptions = {},
