@@ -982,7 +982,7 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
       continue;
     }
     if (isBusy(round, found.session)) continue;
-    const size =found.session.files.reduce((sum, file) => sum + file.size, 0);
+    const size = found.session.files.reduce((sum, file) => sum + file.size, 0);
     if (files > 0 && (files >= limits.files || bytes + size > limits.bytes || stopped())) {
       reached.add('round');
       break;
