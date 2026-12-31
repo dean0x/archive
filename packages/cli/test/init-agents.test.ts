@@ -22,6 +22,7 @@ import { coverText, readDecision } from '../../archive/src/agents/decision-read.
 import { sessionIdFor } from '../../archive/src/agents/identity.js';
 import { checkActiveProject } from '../../archive/src/project.js';
 import { findHeader } from '../../archive/src/store/headers.js';
+import { runDoctor } from '../src/commands/doctor.js';
 import { runInit } from '../src/commands/init.js';
 import { runLifecycleCommand } from '../src/commands/run.js';
 import { registry } from '../src/registry.js';
@@ -80,14 +81,14 @@ const writeDecision = (root: string, text: string): void => writeFileSync(agents
 const fromUpdate = JSON.stringify({ v: 1, agents: { codex: { since: '2026-12-29T00:00:00.000Z', scope: 'from-update' } }, off: [] });
 
 /** The counts that the last scan left for Codex, under its present entry. */
-function scanned(root: string, waiting: number): void {
+function scanned(root: string, waiting: number, more: Readonly<{ startedElsewhere?: number }> = {}): void {
   writeDecision(root, fromUpdate);
   const p = active(root);
   const decision = readDecision(p);
   if (decision.state !== 'valid') throw new Error('no decision');
   const codex = {
     cover: coverText(decision.decision.agents['codex']), stored: 0, waiting, folderGone: 0, noAnswer: 0, held: 0,
-    overLimit: 0, tooLarge: 0, unknownRows: 0,
+    overLimit: 0, tooLarge: 0, unknownRows: 0, ...more,
   };
   unwrap(writeCache(p, { sessions: new Map(), folders: [], stamp: null, listed: new Set(), counts: { codex } }));
 }
@@ -149,6 +150,18 @@ describe('init with other active agents', () => {
     expect((await runInit(context(root))).stdout).toEqual(['initialized', 'Agent found: Codex.', COMPANY]);
 
     expect(readFileSync(codexConfig(), 'utf8')).toContain('[mcp_servers.archive]');
+  });
+
+  it('shows in doctor the sessions that began in another folder, from the counts of the last scan', async () => {
+    present('.codex/sessions');
+    const root = project();
+    await runInit(context(root));
+    scanned(root, 0, { startedElsewhere: 2 });
+
+    const { stdout } = await runDoctor(context(root));
+
+    expect(stdout).toContain('2 Codex sessions began in another folder and are not stored.');
+    expect(stdout.join('\n')).toContain('"startedElsewhere": 2');
   });
 
   it('asks for doctor when an entry needs the person', async () => {
