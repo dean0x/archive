@@ -68,7 +68,7 @@ export function tableMismatches(
 export const inSuite = (suite: string, ...tests: readonly string[]): readonly string[] =>
   tests.map(test => `${suite} > ${test}`);
 
-export const isProven =(entry: ProofEntry | undefined): boolean =>
+export const isProven = (entry: ProofEntry | undefined): boolean =>
   entry !== undefined && CHECK_NAMES.every(name => entry.checks[name] === 'pass');
 
 const VERSION = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,32})?$/u;
