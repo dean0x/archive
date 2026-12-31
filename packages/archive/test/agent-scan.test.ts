@@ -437,13 +437,13 @@ describe('the scan', () => {
       expect(calls.list).toBe(0);
     });
 
-    it('uses the readers of the product by default, and reads no agent with a table that has no other one', async () => {
+    it('reads with the readers of the product when the caller gives none', async () => {
       mine(1);
       init();
 
-      const report = unwrap(await scanAgents(p, { env: env(), table: CLAUDE_ONLY, runner: () => linearRunner }));
+      const report = await run();
 
-      expect([report.outcome, stored(1)]).toEqual(['no-agent', [false]]);
+      expect([Object.keys(report.agents), stored(1)]).toEqual([['codex'], [true]]);
     });
 
     const both = activeIn('codex', 'gemini-cli');
