@@ -23,6 +23,7 @@ This version repairs a fault that could stop the archive of a project after an i
 ### Fixed
 
 - After an interrupted write, two sessions could get the same number in the store. The archive could then no longer store, forget or list the sessions of the project. Each session now gets a number of its own, and a store with this fault is repaired.
+- `archive doctor` and `archive uninstall` no longer print a warning of Node about SQLite.
 
 ## [0.3.0] - 2026-12-31
 
