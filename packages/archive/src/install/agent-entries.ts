@@ -69,8 +69,11 @@ interface Ours extends HookCommandParts {
 }
 
 const server = NAMES.mcpServer;
-/** The ways into each agent. An agent with no row here gets nothing. */
-const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.freeze<Partial<Record<AgentRow['key'], Way>>>({
+/**
+ * The ways into each agent. An agent with no row here gets nothing. A test reads the rows, so that the setup of the tests
+ * blocks each program and variable that they name.
+ */
+export const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.freeze<Partial<Record<AgentRow['key'], Way>>>({
   codex: {
     variable: NAMES.codexHomeEnv, carried: [NAMES.codexHomeEnv], folder: '.codex', file: 'config.toml', json: false,
     command: {

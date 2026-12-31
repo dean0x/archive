@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterAll } from 'vitest';
-import { BLOCKED_CLAUDE_FOLDER, isInheritedOverride } from './inherited-env.js';
+import { AGENT_PROGRAMS, BLOCKED_AGENTS_FOLDER, BLOCKED_CLAUDE_FOLDER, isInheritedOverride } from './inherited-env.js';
 
 // Vitest loads this file before each test file. Do not load application code here.
 const home = mkdtempSync(join(tmpdir(), 'archive-test-home-'));
@@ -13,13 +13,16 @@ for (const key of Object.keys(process.env)) {
 process.env.HOME = home;
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 
-// No test runs the real `claude`. The first PATH entry holds a `claude` that fails at once, so that the code under test,
-// and every child that it starts, finds it before any real one. A test that needs a working `claude` puts the fake of
-// tests/helpers/fake-claude.ts first on its own PATH.
-const blocked = join(home, BLOCKED_CLAUDE_FOLDER);
-mkdirSync(blocked);
-writeFileSync(join(blocked, 'claude'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-process.env.PATH = [blocked, process.env.PATH ?? ''].join(delimiter);
+// No test runs the program of a real agent. The first PATH entries hold one of each that fails at once, so that the code
+// under test, and every child that it starts, finds it before any real one. A test that needs a working program puts a
+// fake of tests/helpers/ first on its own PATH.
+const blocked = [BLOCKED_CLAUDE_FOLDER, BLOCKED_AGENTS_FOLDER].map(name => join(home, name));
+for (const folder of blocked) mkdirSync(folder);
+for (const program of Object.values(AGENT_PROGRAMS)) {
+  const folder = program === 'claude' ? BLOCKED_CLAUDE_FOLDER : BLOCKED_AGENTS_FOLDER;
+  writeFileSync(join(home, folder, program), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+}
+process.env.PATH = [...blocked, process.env.PATH ?? ''].join(delimiter);
 
 if (homedir() !== home) {
   rmSync(home, { recursive: true, force: true });
