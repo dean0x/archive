@@ -1,4 +1,4 @@
-import { ok } from '@internal/contract';
+import { err, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionHeader, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
 import type { ContextItem, PackEntry, PackedBatch } from '../core/curator-io.js';
@@ -99,13 +99,15 @@ interface Start {
 
 /**
  * The first run freezes the upper cursor and takes the ten sessions that started last and may give notes. The delivery
- * cursor starts below the lowest capture of them.
+ * cursor starts below the lowest capture of them. While two sessions share a number it ends as busy and stores nothing:
+ * a list after a cursor stops below them, so the sessions above would not be passed. The capture worker repairs that.
  */
 function bootstrap(p: ProjectRef, archive: ScanArchive, input: ScanInput): ShellResult<Start> {
   const { position, upper } = input.header;
   if (upper !== null) return ok({ header: { position, upper }, delivery: input.delivery, pages: 0, newest: null });
   const recent = archive.listRecentSessions(p, { limit: BOOTSTRAP_SESSIONS, forNotes: true });
   if (!recent.ok) return recent;
+  if (recent.value.sharedNumber === true) return err('LOCK_BUSY');
   const { sessions, upperCursor } = recent.value;
   const oldest = sessions.reduce((least, header) => Math.min(least, header.capture_seq), Number.POSITIVE_INFINITY);
   return ok({

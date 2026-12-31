@@ -19,7 +19,7 @@ import type { ProjectLocation } from '../guards.js';
 import { readHookMisses, readSkippedStarts } from '../hook-misses.js';
 import { lockState } from '../lock.js';
 import { isManagedOnDisk, recheckProject, unusedLegacyStoreNote } from '../project.js';
-import { scanHeaders } from '../store/headers.js';
+import { scanHeaders, sharedNumbers } from '../store/headers.js';
 import { readState } from '../store/state.js';
 import { readSource } from '../store/sources.js';
 import { readTombstones } from '../store/tombstones.js';
@@ -418,10 +418,8 @@ function sharedNumberNote(p: ProjectRef): string | undefined {
   if (!headers.ok || !tombstones.ok) return undefined;
   const deleted = new Set(tombstones.value.map(tombstone => tombstone.session_id));
   const live = headers.value.filter(header => !deleted.has(header.session_id));
-  const holders = new Map<number, number>();
-  for (const { capture_seq } of live) holders.set(capture_seq, (holders.get(capture_seq) ?? 0) + 1);
-  const ids = live.filter(header => (holders.get(header.capture_seq) ?? 0) > 1)
-    .map(header => header.session_id.slice(0, 8)).toSorted();
+  const shared = sharedNumbers(live);
+  const ids = live.filter(header => shared.has(header.capture_seq)).map(header => header.session_id.slice(0, 8)).toSorted();
   return ids.length === 0 ? undefined
     : `These sessions share a number in the store: ${ids.join(', ')}. No text is lost. The next stored prompt repairs it.`;
 }

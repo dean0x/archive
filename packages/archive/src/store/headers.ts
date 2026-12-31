@@ -86,6 +86,14 @@ function collectHeaders(p: ProjectRef, target?: SessionId, initial = target !== 
   return scan.ok ? ok(headers) : scan;
 }
 
+/** The numbers that two or more of these headers hold, as a version that did not reserve the numbers could leave. */
+export function sharedNumbers(headers: readonly SessionHeader[]): ReadonlySet<number> {
+  const held = new Set<number>();
+  const shared = new Set<number>();
+  for (const { capture_seq } of headers) (held.has(capture_seq) ? shared : held).add(capture_seq);
+  return shared;
+}
+
 /** Return non-initial headers in filesystem order. Callers apply the published cursor. */
 export function scanHeaders(p: ProjectRef): Result<readonly SessionHeader[]> {
   return collectHeaders(p);

@@ -9,6 +9,9 @@ import type { ProjectRef, Result, SessionHeader, SessionId } from '@internal/con
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { consumedEntries, fixtureBatch } from '../../../tests/helpers/capture-batch.js';
+import { scanArchive } from '../../curation/src/shell/worker-scan.js';
+import type { ScanInput } from '../../curation/src/shell/worker-scan.js';
+import { sessionOrigins } from '../src/agents/origin.js';
 import { listRecentSessions, listSessions, readEvents } from '../src/api.js';
 import { forgetSessions } from '../src/forget.js';
 import { reindex } from '../src/maintenance.js';
@@ -320,6 +323,16 @@ describe('a store where sessions share a number', () => {
     expectWhole([S1, S2, S3, S4]);
   });
 
+  it('is said by the list of recent sessions, also where it does not give both of the pair', () => {
+    share({ 2: 1 });
+
+    const page = unwrap(listRecentSessions(p, { limit: 1 }));
+    expect([page.sessions.length, page.sharedNumber]).toEqual([1, true]);
+
+    unwrap(repairAtStart(p));
+    expect('sharedNumber' in unwrap(listRecentSessions(p, {}))).toBe(false);
+  });
+
   it('keeps the number of the session that is left where the other one of a pair is deleted', () => {
     share({ 2: 1 });
     // The deleted session has the earlier last event, so it would keep the number.
@@ -331,5 +344,81 @@ describe('a store where sessions share a number', () => {
 
     expect(header(S1).capture_seq).toBe(1);
     expectWhole([S1, S3, S4, S5]);
+  });
+});
+
+describe('the first run of the curation on a store where sessions share a number', () => {
+  const idOf = (n: number): SessionId => `${String(n).padStart(8, '0')}-0000-4000-8000-000000000000` as SessionId;
+  const range = (from: number, to: number): number[] => Array.from({ length: to - from + 1 }, (_, at) => from + at);
+  // Sessions 6 to 10 and 16 to 20 started last. The others are old ones that a later import stored.
+  const NEWEST = [...range(6, 10), ...range(16, 20)];
+
+  beforeEach(() => {
+    for (const n of range(1, 25)) {
+      const made = fixtureBatch(idOf(n), 0, 2);
+      const second = String(n).padStart(2, '0');
+      const started_at = NEWEST.includes(n) ? `2026-12-14T00:00:${second}Z` : `2026-03-01T00:00:${second}Z`;
+      unwrap(writeBatch(p, { ...made, meta: { ...made.meta, started_at } }));
+    }
+  });
+
+  /** One run of the curation: the scan, then the positions that it gives are stored. */
+  function curator() {
+    const positions = new Map<SessionId, { scanSeq: number; deliverSeq: number; userEvents: number }>();
+    let stored: Omit<ScanInput, 'positionsOf'> = { header: { position: 0, upper: null }, delivery: 0 };
+    const archive = { listRecentSessions, listSessions, readEvents, sessionOrigins } as Parameters<typeof scanArchive>[1];
+    return {
+      stored: () => ({ ...stored, positions: positions.size }),
+      /** The sessions that wait for the model, or the code of a run that stored nothing. */
+      run(): SessionId[] | string {
+        const outcome = scanArchive(p, archive, { headerPage: 100, eventPage: 100 }, {
+          ...stored,
+          positionsOf: ids => ok(new Map(ids.flatMap(id => {
+            const at = positions.get(id);
+            return at === undefined ? [] : [[id, at] as const];
+          }))),
+        });
+        if (!outcome.ok) return outcome.error.code;
+        for (const { sessionId, ...at } of outcome.value.moves) positions.set(sessionId, at);
+        stored = { header: outcome.value.header, delivery: outcome.value.delivery };
+        return outcome.value.tracked.filter(one => one.position.deliverSeq < one.eventCount)
+          .map(one => one.sessionId).toSorted();
+      },
+    };
+  }
+
+  const share = (n: number, capture_seq: number): void => {
+    unwrap(writeHeader(p, { ...header(idOf(n)), capture_seq }));
+  };
+
+  it('takes the ten sessions that started last, and the next run no old one', () => {
+    const curation = curator();
+
+    expect(curation.run()).toEqual(NEWEST.map(idOf));
+    expect(curation.run()).toEqual(NEWEST.map(idOf));
+  });
+
+  it.each([['above the ten', 23, 22], ['below the ten', 3, 2], ['between them', 13, 12]] as const)(
+    'stores nothing with a pair %s, and takes no old session after the repair', (_name, moved, number) => {
+      share(moved, number);
+      const curation = curator();
+
+      expect(curation.run()).toBe('LOCK_BUSY');
+      expect(curation.stored()).toEqual({ header: { position: 0, upper: null }, delivery: 0, positions: 0 });
+
+      unwrap(repairAtStart(p));
+
+      expect(curation.run()).toEqual(NEWEST.map(idOf));
+      expect(curation.run()).toEqual(NEWEST.map(idOf));
+    },
+  );
+
+  it('works on a store with a pair where it is not the first run', () => {
+    const curation = curator();
+    curation.run();
+
+    share(3, 2);
+
+    expect(curation.run()).toEqual(NEWEST.map(idOf));
   });
 });
