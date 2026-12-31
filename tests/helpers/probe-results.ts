@@ -18,7 +18,7 @@ const ARCHIVE_SRC = fileURLToPath(new URL('../../packages/archive/src/', import.
 /** The module of each agent that has a probe, below `src`. */
 const READER_MODULES: Partial<Readonly<Record<AgentRow['key'], string>>> = {
   codex: 'agents/codex.ts', pi: 'agents/pi.ts', 'kimi-code': 'agents/kimi.ts', 'qwen-code': 'agents/qwen.ts',
-  'gemini-cli': 'agents/gemini.ts',
+  'gemini-cli': 'agents/gemini.ts', goose: 'agents/goose.ts', opencode: 'agents/opencode.ts',
 };
 const MAX_MODULES = 500;
 const CHECK_NAMES = ['form', 'typed', 'change', 'wake', 'wayOut'] as const;
