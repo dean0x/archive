@@ -105,7 +105,7 @@ export interface InventedDatabase {
   dropped(session: string, words: string): void;
   /** A new session with a copy of all rows of another one, as a fork of the agent makes it. Gives its id as `add` does. */
   copy(source: string, session: string, start: Start): string;
-  /** Change the folder of a session, as a move in the program does. */
+  /** Change the folder of a session, as a move in the program does. The 2.x line also writes a row for it. */
   move(session: string, folder: string): void;
 }
 
@@ -274,6 +274,11 @@ export function inventedDatabase(form: DatabaseForm, root: string): InventedData
       return id;
     },
     move(session, folder) {
+      if (form === 'opencode-2') {
+        let from: unknown;
+        change(db => { from = db.prepare('SELECT directory FROM session_v2 WHERE id = ?').get(session)?.['directory']; });
+        messageRow(session, 'location-switched', { location: { directory: folder }, previous: { location: { directory: from } } });
+      }
       const at = later(session);
       change(db => {
         if (goose) {

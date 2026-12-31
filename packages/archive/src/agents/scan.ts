@@ -395,15 +395,21 @@ function staysHere(
 }
 
 /**
+ * True if the listed folder of a session is in this project now. Git is asked only about a work folder of the project
+ * and the folders below one.
+ */
+function isHereNow(round: Round, { folder }: ListedSession): boolean {
+  if (folder === undefined || ![round.p.root, ...round.folders].some(work => isWithin(folder, work))) return false;
+  const owner = ownerOf(round, folder);
+  return owner.ok && owner.value === 'this-project';
+}
+
+/**
  * True for a session that a scan saw first in another folder and whose folder is now in this project. It stays out, so it
- * is only counted. Git is asked only about a work folder of the project and the folders below one.
+ * is only counted. A session that names its moves does not stay out: its check comes again.
  */
 function beganElsewhere(round: Round, { agent, session, key }: Found, tombstoned: ReadonlySet<string>): boolean {
-  const { folder } = session;
-  if (folder === undefined || round.entries.get(key)?.kind !== 'other') return false;
-  if (![round.p.root, ...round.folders].some(work => isWithin(folder, work))) return false;
-  const owner = ownerOf(round, folder);
-  if (!owner.ok || owner.value !== 'this-project') return false;
+  if (session.moves === true || round.entries.get(key)?.kind !== 'other' || !isHereNow(round, session)) return false;
   // A forgotten session is not one of them.
   const id = sessionIdFor('reader', agent.reader.agent, session.id);
   return id.ok && !tombstoned.has(id.value);
@@ -484,7 +490,8 @@ function needsCheck(round: Round, found: Found): boolean {
   const entry = round.entries.get(key);
   if (entry === undefined) return true;
   switch (entry.kind) {
-    case 'other': return false;
+    // A session that names its moves can have rows of this project after it moved here.
+    case 'other': return found.session.moves === true && isHereNow(round, found.session);
     case 'gone': return round.folders.length > entry.folders || round.day !== entry.day;
     case 'open': return entry.pass !== round.pass &&
       // An entry with no digest has no change to see, so its limit stays.
@@ -741,7 +748,7 @@ async function readSession(
 ): Promise<Result<Read | Waiting>> {
   const { p, options } = round;
   const tried = trySig(round, found);
-  const source = found.agent.reader.source(found.session, round.hmac);
+  const source = found.agent.reader.source(found.session, round.hmac, folder => ownerOf(round, folder));
   if (!source.ok) {
     const { code } = source.error;
     noteBusy(round, found.session, code);

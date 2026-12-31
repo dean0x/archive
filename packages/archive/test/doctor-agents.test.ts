@@ -457,13 +457,18 @@ describe.each(DATABASE_FORMS)('the report for a %s database', form => {
       db.prompt(session, `An invented request of ${PRIVATE}.`);
     }
     await scan();
-    for (const session of added) db.move(session, p.root);
+    for (const session of added) {
+      db.move(session, p.root);
+      db.prompt(session, 'An invented request in this project.');
+    }
 
     await scan();
 
     const product = only().find(row => row.key === db.agent)?.product;
-    expect(item()).toMatchObject({ stored: 1, startedElsewhere: count });
-    expect(given().otherAgentsNotes).toContain(`${count} ${product} ${words}`);
+    // OpenCode 2.x names each move, so a session that moved here is stored from the move on.
+    const parted = form === 'opencode-2';
+    expect(item()).toMatchObject(parted ? { stored: 1 + count, startedElsewhere: 0 } : { stored: 1, startedElsewhere: count });
+    expect(given().otherAgentsNotes?.includes(`${count} ${product} ${words}`) === true).toBe(!parted);
   });
 
   it('names a session that waits after several reads found the database busy', async () => {

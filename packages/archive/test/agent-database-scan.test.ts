@@ -239,6 +239,10 @@ describe('a session of a database that could not be read', () => {
 describe.each(DATABASE_FORMS)('a session of a %s database that moves to another folder', form => {
   let db: InventedDatabase;
   let elsewhere: string;
+  // OpenCode 2.x names each move, so each project stores the rows of its own time.
+  const parted = form === 'opencode-2';
+  /** The stored texts after a session that began here got one more prompt while it was elsewhere. */
+  const afterAway = parted ? ['First here.'] : ['First here.', 'Said elsewhere.'];
 
   beforeEach(() => {
     db = inventedDatabase(form, folder);
@@ -268,15 +272,14 @@ describe.each(DATABASE_FORMS)('a session of a %s database that moves to another 
     return native;
   }
 
-  it('stores its new rows in its first project', async () => {
+  it('stays in its first project after a move, with the new rows that are of it', async () => {
     const native = await begun();
     db.move('ses_1', elsewhere);
     db.prompt('ses_1', 'Said elsewhere.');
 
     const report = await scan();
 
-    expect([texts(native), kinds(), elsewhereCount(report)])
-      .toEqual([['First here.', 'Said elsewhere.'], ['done'], undefined]);
+    expect([texts(native), kinds(), elsewhereCount(report)]).toEqual([afterAway, ['done'], undefined]);
   });
 
   it('goes on after a visit to another folder, with each row one time', async () => {
@@ -299,7 +302,7 @@ describe.each(DATABASE_FORMS)('a session of a %s database that moves to another 
 
     await scan();
 
-    expect([texts(native), kinds()]).toEqual([['First here.', 'Said elsewhere.'], ['done']]);
+    expect([texts(native), kinds()]).toEqual([afterAway, ['done']]);
   });
 
   it('stays forgotten after a move and a new cache, and is not counted', async () => {
@@ -334,7 +337,7 @@ describe.each(DATABASE_FORMS)('a session of a %s database that moves to another 
 
       await scan();
 
-      expect([damaged.includes('other'), texts(native)]).toEqual([false, ['First here.', 'Said elsewhere.']]);
+      expect([damaged.includes('other'), texts(native)]).toEqual([false, afterAway]);
     });
 
   it('follows its present folder while it is not stored', async () => {
@@ -350,7 +353,19 @@ describe.each(DATABASE_FORMS)('a session of a %s database that moves to another 
     expect([isStored(older), kinds()]).toEqual([false, ['done', 'other']]);
   });
 
-  it('is not stored when it began in another folder, and is counted', async () => {
+  it.runIf(parted)('is stored from the move on when it began in another folder, and is not counted', async () => {
+    const native = db.add('ses_1', { folder: elsewhere, at: AFTER });
+    db.prompt('ses_1', 'Hello.');
+    await scan();
+    db.move('ses_1', p.root);
+    db.prompt('ses_1', 'Work in this project.');
+
+    const report = await scan();
+
+    expect([texts(native), kinds(), elsewhereCount(report)]).toEqual([['Work in this project.'], ['done'], undefined]);
+  });
+
+  it.skipIf(parted)('is not stored when it began in another folder, and is counted', async () => {
     const native = db.add('ses_1', { folder: elsewhere, at: AFTER });
     db.prompt('ses_1', 'Hello.');
     const first = await scan();
@@ -364,7 +379,7 @@ describe.each(DATABASE_FORMS)('a session of a %s database that moves to another 
     expect(unwrap(agentSessionCounts(p))[db.agent]?.startedElsewhere).toBe(1);
   });
 
-  it('counts a session that is now below the project, and asks about no folder of another project', async () => {
+  it.skipIf(parted)('counts a session that is now below the project, and asks about no folder of another project', async () => {
     db.add('ses_1', { folder: elsewhere, at: AFTER });
     db.prompt('ses_1', 'Stays away.');
     db.add('ses_2', { folder: elsewhere, at: AFTER });

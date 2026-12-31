@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync } from 'node:f
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { NAMES, parseAgentKey } from '@internal/contract';
+import { NAMES, err, parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId, SideFile } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -1218,6 +1218,16 @@ describe('the rows of a 2.x session', () => {
     expect(undoneOf(read().rows)).toEqual([]);
   });
 
+  it('gives no read while the owner of a folder has no answer, so that the session is read again', () => {
+    user2('Said before the move.');
+    moved2('/invented/old', '/invented/project');
+    user2('Said after the move.');
+
+    const source = unwrap(reader().source(listed(), Buffer.alloc(32), () => err('GIT_FAILED')));
+
+    expect(source.open(undefined)).toEqual(fault('GIT_FAILED'));
+  });
+
   it('takes the source of a fork, and its copied messages as imported', () => {
     addSession2('ses_fork', { time_created: START + 60_000, fork_session_id: SESSION });
     user2('copied', {}, { session: 'ses_fork', at: 1 });
@@ -1833,6 +1843,189 @@ describe('the scan of an OpenCode database', () => {
       expect([stored(SESSION), stored('ses_2'), everything().includes('Text of other sessions.')]).toEqual([false, true, false]);
     });
 
+    describe('a session that moved between projects', () => {
+      let other: string;
+      beforeEach(() => { other = realpathSync(mkdtempSync(join(homedir(), 'other-project-'))); });
+      afterEach(() => rmSync(other, { recursive: true, force: true }));
+
+      /** A move as the program makes it: a row for it, and the new folder of the session. */
+      const moveTo = (from: string, to: string): void => {
+        moved2(from, to);
+        change(db => db.prepare('UPDATE session_v2 SET directory = ? WHERE id = ?').run(to, SESSION));
+      };
+      const elsewhereCount = (report: ScanReport): number | undefined => report.agents[OPENCODE]?.startedElsewhere;
+
+      it('stores none of the rows from before it moved here, before the first scan', async () => {
+        addSession2();
+        user2('Said in the other project.');
+        moved2(other, folder);
+        user2('Said in this project.');
+
+        await run();
+
+        expect([texts(), side().prompts.map(([, , mark]) => mark)]).toEqual([['Said in this project.'], ['later']]);
+      });
+
+      it('stores no row of another project while no row came after the move', async () => {
+        addSession2();
+        user2('Said in the other project.');
+        moved2(other, folder);
+
+        await run();
+
+        expect([stored(SESSION), everything().includes('in the other project')]).toEqual([false, false]);
+      });
+
+      it('is looked at again when it was seen first elsewhere and then moved here', async () => {
+        addSession2(SESSION, { directory: other });
+        user2('Said in the other project.');
+        await run();
+        moveTo(other, folder);
+        user2('Said in this project.');
+
+        const report = await run();
+
+        expect([texts(), elsewhereCount(report)]).toEqual([['Said in this project.'], undefined]);
+      });
+
+      it('stores no row from after it moved away', async () => {
+        addSession2();
+        user2('First here.');
+        await run();
+        moveTo(folder, other);
+        user2('Said in the other project.');
+
+        await run();
+
+        expect([texts(), undone()]).toEqual([['First here.'], []]);
+      });
+
+      it.each<readonly [string, boolean]>([['a scan while it is away', true], ['no scan while it is away', false]])(
+        'has each row one time after it came back, and none of the time away, with %s', async (_name, scanned) => {
+          addSession2();
+          user2('First here.');
+          await run();
+          moveTo(folder, other);
+          user2('Said in the other project.');
+          if (scanned) await run();
+          moveTo(other, folder);
+          user2('Again here.');
+
+          await run();
+
+          expect([texts(), undone()]).toEqual([['First here.', 'Again here.'], []]);
+        });
+
+      it('leaves out a summary that comes after a row of another project', async () => {
+        const summary = (words: string): string => row2('compaction', { status: 'completed', summary: words });
+        addSession2();
+        user2('First here.');
+        summary('Summary before the move.');
+        moveTo(folder, other);
+        user2('Said in the other project.');
+        moveTo(other, folder);
+        summary('Summary after the move.');
+
+        await run();
+
+        expect(texts()).toEqual(['First here.', 'Summary before the move.']);
+      });
+
+      it('drops the result of a script after one that read a listed file in another project', async () => {
+        const script = (id: string, code: string, output: string): string => answer2([ran2(id, 'execute', { code }, output)]);
+        addSession2();
+        script('c1', 'return 1', line(CONTROL));
+        moveTo(folder, other);
+        script('c2', 'const kept = await file(".env").text()', 'done');
+        moveTo(other, folder);
+        script('c3', 'return kept', line(VALUE));
+
+        await run();
+
+        expect([everything().includes(CONTROL), everything().includes(VALUE)]).toEqual([true, false]);
+      });
+
+      it('cuts nothing for a move into a subfolder and into a linked worktree', async () => {
+        const below = join(folder, 'below');
+        const linked = join(root, 'linked');
+        mkdirSync(below);
+        runGit(p.root, ['worktree', 'add', '-q', linked]);
+        addSession2();
+        user2('At the root.');
+        moveTo(folder, below);
+        user2('In the subfolder.');
+        moveTo(below, linked);
+        user2('In the linked worktree.');
+
+        await run();
+
+        expect(texts()).toEqual(['At the root.', 'In the subfolder.', 'In the linked worktree.']);
+      });
+
+      it('leaves out the rows of a missing folder that the project does not know, and marks no stored event', async () => {
+        const below = join(folder, 'below');
+        mkdirSync(below);
+        addSession2();
+        user2('At the root.');
+        moveTo(folder, below);
+        user2('In the subfolder.');
+        await run();
+        moveTo(below, folder);
+        rmSync(below, { recursive: true });
+        user2('At the root again.');
+
+        await run();
+
+        expect([texts(), undone()]).toEqual([['At the root.', 'In the subfolder.', 'At the root again.'], []]);
+      });
+
+      it('stores no 1.x row of another project', async () => {
+        const asked = msgId(1);
+        addSession(SESSION, { directory: other });
+        message('user', [text('Said in the other project.')], { id: asked, at: 1 });
+        addSession2();
+        user2('Said in the other project.', {}, { id: asked, at: 1 });
+        user2('Said in this project.', {}, { id: msgId(10), at: 10 });
+
+        await run();
+
+        expect(texts()).toEqual(['Said in this project.']);
+      });
+
+      it('has no row in the stores of two projects that both scan the database', async () => {
+        const second = unwrap(checkActiveProject(installedRoot(true)));
+        unwrap(repairAtStart(second));
+        runGit(second.root, ['commit', '--allow-empty', '-m', 'first']);
+        unwrap(coverNewAgents(second, 'hook', { table: TABLE, clock: () => Date.parse(SINCE) }));
+        const scanOf = async (project: ProjectRef): Promise<void> => {
+          unwrap(await scanAgents(project, {
+            env: { HOME: homedir(), XDG_DATA_HOME: root }, runner: () => linearRunner, table: TABLE,
+            now: () => (clock += 1_000),
+          }));
+        };
+        const held = (project: ProjectRef): string[] => eventsFileText(project, idOf()).split('\n').slice(0, -1)
+          .map(one => (JSON.parse(one) as ArchiveEvent).text);
+        addSession2();
+        user2('Said in the first project.');
+        await scanOf(p);
+        await scanOf(second);
+        moveTo(folder, second.root);
+        user2('Said in the second project.');
+        await scanOf(p);
+        await scanOf(second);
+        moveTo(second.root, folder);
+        user2('Back in the first project.');
+
+        await scanOf(second);
+        await scanOf(p);
+
+        expect([held(p), held(second)]).toEqual([
+          ['Said in the first project.', 'Back in the first project.'], ['Said in the second project.'],
+        ]);
+        rmSync(second.root, { recursive: true, force: true });
+      });
+    });
+
     it.each(['before init', 'after init'])('stores nothing of a session below the memory job, %s', async when => {
       if (when === 'after init') unwrap(coverAllAgents(p, { table: TABLE, clock: () => Date.parse(SINCE) }));
       addSession2();
@@ -1900,6 +2093,8 @@ describe('the scan of an OpenCode database', () => {
     ])('keeps a value that comes by %s in no file of the store', async (name, act) => {
       // A session of both lines only for the case of the 1.x call.
       if (name.startsWith('a 1.x')) addSession();
+      // The folder is there, so the rows that ran in it are of this project.
+      mkdirSync(docker());
       addSession2();
       user2('Invented request.');
       // The same line from a plain file is stored, so no redaction rule masks its form.
