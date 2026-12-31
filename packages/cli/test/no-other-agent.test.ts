@@ -11,8 +11,14 @@ import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import type { AgentRow } from '../../archive/src/agents/table.js';
 
 // A person with no other agent on the machine, with a version that has more agents active.
+
+const OTHERS: readonly AgentRow['key'][] = ['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli'];
+const HOOK = JSON.stringify({
+  hook_event_name: 'SessionStart', session_id: SESSION, agent_id: null, transcript_path: transcriptPath(SESSION),
+});
 
 const made: string[] = [];
 afterEach(async () => {
@@ -28,39 +34,45 @@ const folder = (prefix: string): string => {
   return path;
 };
 
-/** What `init`, one hook, `doctor` and `uninstall` print and leave in the home folder, on a machine of its own. */
-async function alone(keys: Parameters<typeof activeBin> extends [string, ...infer Rest] ? Rest : never, git: boolean) {
+/** A built bin with these agents active, on a machine of its own: a home folder and a project. */
+function machine(keys: readonly AgentRow['key'][], git: boolean) {
   const bin = activeBin(folder('bin-'), ...keys);
   const home = folder('home-');
   const root = emptyRoot(git);
   made.push(root);
   const env = { ...process.env, HOME: home, [NAMES.claudeProjectDirEnv]: root };
-  const before = snapshot(home);
-  const steps: { readonly said: string; readonly home: unknown }[] = [];
-  const run = async (args: readonly string[], input = ''): Promise<void> => {
+  /** One run of the bin, with the time of its process. Its workers end before the call returns. */
+  const run = async (args: readonly string[], input = '') => {
+    const start = performance.now();
     const done = spawnWithStdin(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', recordWorkersUrl(), bin, ...args],
       { input, cwd: root, env });
+    const ms = performance.now() - start;
     if (done.kind === 'harness-error') throw done.error;
     await workersEnded();
+    return { said: `${done.status} ${done.stdout}${done.stderr}`, ms };
+  };
+  return { bin, home, root, run };
+}
+
+/** What `init`, one hook, `doctor` and `uninstall` print and leave in the home folder. */
+async function alone(keys: readonly AgentRow['key'][], git: boolean) {
+  const { bin, home, root, run } = machine(keys, git);
+  const before = snapshot(home);
+  const steps: { readonly said: string; readonly home: unknown }[] = [];
+  for (const [args, input] of [[['init'], ''], [['hook', 'SessionStart'], HOOK], [['doctor'], ''], [['uninstall'], '']] as const) {
     // The two runs differ in their folders, ids and times.
-    const said = `${done.status} ${done.stdout}${done.stderr}`
+    const said = (await run(args, input)).said
       .replaceAll(root, 'ROOT').replaceAll(home, 'HOME').replaceAll(join(bin, '..', '..'), 'BIN')
       .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gu, 'ID')
       .replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/gu, 'TIME');
     steps.push({ said, home: snapshot(home) });
-  };
-  await run(['init']);
-  await run(['hook', 'SessionStart'], JSON.stringify({
-    hook_event_name: 'SessionStart', session_id: SESSION, agent_id: null, transcript_path: transcriptPath(SESSION),
-  }));
-  await run(['doctor']);
-  await run(['uninstall']);
+  }
   return { before, steps };
 }
 
 it.each([true, false])('sees no new line and no new file outside the project (Git project: %j)', async git => {
   const released = await alone([], git);
-  const more = await alone(['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli'], git);
+  const more = await alone(OTHERS, git);
 
   expect(more.steps.map(step => step.home)).toEqual(more.steps.map(() => more.before));
   expect(more.steps[0]?.said).toBe('0 initialized\n');
@@ -69,4 +81,21 @@ it.each([true, false])('sees no new line and no new file outside the project (Gi
   const same = (said: string): string => said
     .replace(/"state": "(?:active|not-read)"/gu, '"state": "…"').replace(/"bytes": \d+/gu, '"bytes": …');
   expect(more.steps.map(step => same(step.said))).toEqual(released.steps.map(step => same(step.said)));
+});
+
+it('adds no time to a hook', async () => {
+  const sides = [machine([], true), machine(OTHERS, true)];
+  for (const side of sides) await side.run(['init']);
+  // The best of some runs, one side after the other, so that a slow moment of the computer counts for both.
+  const best = sides.map(() => Number.POSITIVE_INFINITY);
+  for (let round = 0; round < 8; round += 1) {
+    for (const [index, side] of sides.entries()) {
+      const { said, ms } = await side.run(['hook', 'SessionStart'], HOOK);
+      expect(said.startsWith('0 ')).toBe(true);
+      best[index] = Math.min(best[index]!, ms);
+    }
+  }
+
+  // The margin is for the noise of one process start. A hook that starts a program of an agent takes longer.
+  expect(best[1]! - best[0]!).toBeLessThan(50);
 });
