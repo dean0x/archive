@@ -1,9 +1,10 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NAMES, parseAgentKey } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
@@ -11,10 +12,12 @@ import type { Rollout } from '../../../tests/helpers/codex-rollout.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { eventsFileText } from '../../../tests/helpers/session-capture.js';
 import { runWorker, testSourceRoot, workerEnv } from '../../../tests/helpers/worker-fixture.js';
+import { readCache, writeCache } from '../src/agents/cache.js';
 import { coverAllAgents } from '../src/agents/decision.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { AGENT_READERS } from '../src/agents/readers.js';
 import type { AgentReader } from '../src/agents/readers.js';
+import { MAX_GIT_TRIES, scanAgents } from '../src/agents/scan.js';
 import { raiseWake } from '../src/agents/wake.js';
 import type { SpawnFunction } from '../src/capture/spawn.js';
 import type { WorkerOptions } from '../src/capture/worker.js';
@@ -103,6 +106,82 @@ function spawned() {
   };
   return { calls, spawn };
 }
+
+/** One full pass of a scan. Its stamp starts the next one, so each call may try a session again. */
+const pass = async (readers: readonly AgentReader[]) => unwrap(await scanAgents(p, {
+  env: { HOME: homedir(), CODEX_HOME: codexHome }, runner: () => linearRunner, table: TABLE, readers,
+  now: () => (clock += 1_000),
+}));
+const passes = async (count: number, readers: readonly AgentReader[]): Promise<void> => {
+  for (let index = 0; index < count; index += 1) await pass(readers);
+};
+
+describe('a session that failed in each of its tries', () => {
+  const heads = (calls: readonly string[]): number => calls.filter(call => call === 'head').length;
+  const BROKEN = {
+    'a packed file that does not unpack': {
+      zst: true,
+      breaks: (path: string): void => writeFileSync(path, 'Invented bytes that are no packed file.'),
+      repairs: (): void => void mine(1, { zst: true }),
+    },
+    'a file that can not be opened, and is then written again': {
+      zst: false,
+      breaks: (path: string): void => chmodSync(path, 0o000),
+      repairs: (path: string): void => {
+        rmSync(path);
+        mine(1, { prompts: ['Invented request after the repair.'] });
+      },
+    },
+    'a file that can not be opened, and then gets its mode back': {
+      zst: false,
+      breaks: (path: string): void => chmodSync(path, 0o000),
+      repairs: (path: string): void => chmodSync(path, 0o600),
+    },
+  } as const;
+
+  it.each(Object.keys(BROKEN) as (keyof typeof BROKEN)[])('is not tried again with no change, and is read after its repair: %s', async name => {
+    const { zst, breaks, repairs } = BROKEN[name];
+    init();
+    const path = mine(1, { zst });
+    breaks(path);
+    const { calls, readers } = watched();
+    await passes(MAX_GIT_TRIES + 2, readers);
+    const before = { tries: heads(calls), stored: stored(1) };
+
+    repairs(path);
+    await pass(readers);
+
+    expect({ before, after: stored(1) }).toEqual({ before: { tries: MAX_GIT_TRIES, stored: [false] }, after: [true] });
+  });
+
+  it('gets the same number of tries after a change that does not repair it', async () => {
+    init();
+    const path = mine(1, { zst: true });
+    writeFileSync(path, 'Invented bytes that are no packed file.');
+    const { calls, readers } = watched();
+    await passes(MAX_GIT_TRIES, readers);
+
+    writeFileSync(path, 'Other invented bytes that are no packed file either.');
+    await passes(MAX_GIT_TRIES + 2, readers);
+
+    expect(heads(calls)).toBe(2 * MAX_GIT_TRIES);
+  });
+
+  it('that waits for Git is not tried again with no change, and also with no digest of an older build', async () => {
+    init();
+    mine(1);
+    const { calls, readers } = watched();
+    await pass(readers);
+    const [key] = unwrap(readCache(p)).sessions.keys();
+    const open = { kind: 'open', tries: MAX_GIT_TRIES, pass: 'an older pass' } as const;
+    unwrap(writeCache(p, { sessions: new Map([[key as string, open]]), folders: [], stamp: null, listed: new Set([key as string]) }));
+    calls.length = 0;
+
+    await passes(3, readers);
+
+    expect(heads(calls)).toBe(0);
+  });
+});
 
 describe('after `uninstall`', () => {
   it.each(['with no decision file', 'after `init`'])('a worker reads and writes nothing, and starts no next one, %s', async state => {

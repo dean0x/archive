@@ -356,7 +356,8 @@ describe('the scan', () => {
       list: () => ok({
         sessions: sessions.map(({ id }) => {
           const path = join(outside, `${name}-${id}`);
-          writeFileSync(path, id);
+          // Written one time, as the file of a session that does not change.
+          if (!existsSync(path)) writeFileSync(path, id);
           return { id, files: [{ path, place: outside, name: id, size: 1, mtimeMs: 1 }] };
         }),
         limited: false,
@@ -730,7 +731,7 @@ describe('the scan', () => {
       const report = await run();
 
       expect([stored(1), entries(), counts(report)?.noAnswer])
-        .toEqual([[false], [{ kind: 'open', tries: 1, pass: '' }], 1]);
+        .toEqual([[false], [{ kind: 'open', tries: 1, pass: '', beside: expect.any(String) }], 1]);
       rmSync(root, { recursive: true });
     });
 
