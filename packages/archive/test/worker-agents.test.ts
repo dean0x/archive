@@ -7,7 +7,12 @@ import { join } from 'node:path';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DATABASE_FORMS, inventedDatabase } from '../../../tests/helpers/agent-databases.js';
+import type { InventedDatabase } from '../../../tests/helpers/agent-databases.js';
+import { servedProject } from '../../../tests/helpers/agent-server.js';
 import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
+import { call, converse, initialize, line } from '../../../tests/helpers/mcp-wire.js';
+import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { initializedRoot, installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
 import { rolloutLine, thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
@@ -36,6 +41,7 @@ import { redactText } from '../src/redact/engine.js';
 import { REDACTION_DROP } from '../src/redact/runner.js';
 import type { ThreadRunner } from '../src/redact/runner.js';
 import { findHeader } from '../src/store/headers.js';
+import { appendHeld } from '../src/store/held.js';
 import { AGENTS_CACHE_PATH, AGENTS_PATH } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { readState } from '../src/store/state.js';
@@ -49,6 +55,11 @@ import { install, uninstall } from '../src/install/install.js';
 import * as machineModule from '../src/install/machine-file.js';
 import { listProject, readMachineFile } from '../src/install/machine-file.js';
 import * as textModule from '../src/install/text-insert.js';
+import { AGENT_TABLE } from '../src/agents/table.js';
+import { forgetSessions } from '../src/forget.js';
+import { runAgentMcpServer } from '../src/lookup.js';
+import { SUPPORTED_PROTOCOL_VERSIONS } from '../src/mcp/server.js';
+import { search, show } from '../src/recall/engine.js';
 
 const CODEX = unwrap(parseAgentKey('codex'));
 const codex = AGENT_READERS.find(reader => reader.agent === 'codex') as AgentReader;
@@ -856,5 +867,200 @@ describe('the machine list and the entries of other agents', () => {
 
     expect([existsSync(machineFolder()), fakes.calls(), read.mock.calls, count.mock.calls]).toEqual([false, [], [], []]);
     expect(readdirSync(join(homedir(), '.codex'))).toEqual([]);
+  });
+});
+
+/** Every name and byte of the data folder of the project: events, headers, indexes and logs. */
+const everything = (): string => Object.entries(snapshot(join(p.root, NAMES.dataDir)))
+  .map(([name, value]) => `${name}\n${value.startsWith('file ')
+    ? Buffer.from(value.split(' ')[2] as string, 'base64').toString('latin1') : value}`)
+  .join('\n');
+/** The header lines of the hits of a search. */
+const hitsOf = (query: string): string[] =>
+  unwrap(search(p, { query })).split('\n').filter(line => line.startsWith('[') && line.endsWith(']') && line.includes('|'));
+
+describe.each(DATABASE_FORMS)('the whole way of a %s database', form => {
+  let root: string;
+  let db: InventedDatabase;
+
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(homedir(), 'agent-database-')));
+    db = inventedDatabase(form, root);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  const table = () => fixedTable(db.agent);
+  /** A store as `init` sets it up, with the decision for each session of the project. */
+  const joined = (): void => {
+    unwrap(repairAtStart(p));
+    unwrap(coverAllAgents(p, { table: table(), clock: () => NOW }));
+  };
+  const work = () => run({ table: table() }, { ...env(), ...db.env });
+  const sessionOf = (native: string): SessionId => unwrap(sessionIdFor('reader', db.agent, native));
+  const known = (native: string): boolean => findHeader(p, sessionOf(native)).ok;
+  const texts = (native: string): string[] => (known(native) ? storedEvents(p, sessionOf(native)).map(event => event.text) : []);
+  const add = (name: string, at = AFTER, folder = p.root): string => db.add(name, { folder, at });
+  const talk = (name: string, words: string): void => {
+    db.prompt(name, `${words} request.`);
+    db.answer(name, `${words} reply.`);
+  };
+
+  it('stores each session of the project after init, also an older one, none of another project, and nothing twice', async () => {
+    joined();
+    const older = add('ses_old', BEFORE);
+    talk('ses_old', 'Older');
+    const newer = add('ses_new');
+    talk('ses_new', 'Newer');
+    const elsewhere = add('ses_other', AFTER, '/invented/other');
+    talk('ses_other', 'Elsewhere');
+
+    await work();
+    const first = [texts(older), texts(newer), known(elsewhere)];
+    clock += 3_600_000;
+    await work();
+
+    expect(first).toEqual([['Older request.', 'Older reply.'], ['Newer request.', 'Newer reply.'], false]);
+    expect([texts(older), texts(newer), known(elsewhere)]).toEqual(first);
+    expect(everything()).not.toContain('Elsewhere');
+  });
+
+  it('stores only a session that starts after the decision, with no init', async () => {
+    const older = add('ses_old', BEFORE);
+    talk('ses_old', 'Older');
+    const newer = add('ses_new');
+    talk('ses_new', 'Newer');
+
+    await work();
+
+    expect([known(older), texts(newer)]).toEqual([false, ['Newer request.', 'Newer reply.']]);
+  });
+
+  it('takes in new rows of a stored session in the round that the wake flag of its MCP server gives', async () => {
+    joined();
+    const session = add('ses_1');
+    db.prompt('ses_1', 'First request.');
+    await work();
+    db.prompt('ses_1', 'Second request.');
+    clock += 10_000;
+    await work();
+    const unwoken = texts(session);
+    const served = servedProject(p.root);
+    await converse(streams => runAgentMcpServer(db.agent, streams, {
+      cwd: () => p.root, env: { HOME: served.home, ...db.env }, table: table(),
+    }), [line(initialize(SUPPORTED_PROTOCOL_VERSIONS[0])), line(call(2, 'search', { query: 'request' }))]);
+    const raised = flagged();
+
+    await work();
+    rmSync(served.home, { recursive: true, force: true });
+
+    expect([unwoken, raised, texts(session)]).toEqual([['First request.'], true, ['First request.', 'Second request.']]);
+  });
+
+  it('gives a prompt, an answer and a tool call to a search that names the agent, and to a show with its context', async () => {
+    joined();
+    const session = add('ses_1');
+    db.prompt('ses_1', 'Rename the quillwort module.');
+    db.answer('ses_1', 'The zebrawood export is done.');
+    db.shell('ses_1', 'ls marigold', 'fennel.ts');
+
+    await work();
+
+    for (const word of ['quillwort', 'zebrawood', 'marigold', 'fennel']) {
+      const headers = hitsOf(word);
+      expect([word, headers.length, headers[0]?.endsWith(`| ${db.agent}]`)]).toEqual([word, 1, true]);
+    }
+    const shown = unwrap(show(p, { citation: `${sessionOf(session).slice(0, 8)}#2`, context: 10 }));
+    for (const word of ['quillwort', 'zebrawood', 'marigold', 'fennel']) expect(shown).toContain(word);
+  });
+
+  it('stores no new session and no new row while the agent is off', async () => {
+    joined();
+    const session = add('ses_1');
+    db.prompt('ses_1', 'First request.');
+    await work();
+    const decision = JSON.parse(readFileSync(file(AGENTS_PATH), 'utf8')) as object;
+    writeFileSync(file(AGENTS_PATH), JSON.stringify({ ...decision, off: [db.agent] }), { mode: 0o600 });
+    db.prompt('ses_1', 'Second request.');
+    const later = add('ses_2');
+    db.prompt('ses_2', 'A request while off.');
+    clock += 3_600_000;
+
+    await work();
+
+    expect([texts(session), known(later)]).toEqual([['First request.'], false]);
+  });
+
+  it('does not store a forgotten session again, also not as a copy in the same database', async () => {
+    joined();
+    const session = add('ses_1');
+    db.prompt('ses_1', 'Keep the secret lighthouse plan.');
+    db.answer('ses_1', 'The lighthouse plan is kept.');
+    db.prompt('ses_1', 'Add the harbor step to it.');
+    await work();
+    expect(texts(session)).toHaveLength(3);
+    unwrap(forgetSessions(p, [sessionOf(session)]));
+    db.prompt('ses_1', 'A later row of the lighthouse session.');
+    const copy = db.copy('ses_1', 'ses_2', { folder: p.root, at: '2026-12-29T14:00:00.000Z' });
+    db.prompt('ses_2', 'A request of the fork alone.');
+    clock = Date.parse('2026-12-29T15:00:00.000Z');
+
+    await work();
+
+    const stored = everything();
+    expect([texts(session), known(copy), ['lighthouse', 'harbor'].filter(word => stored.includes(word)), hitsOf('lighthouse')])
+      .toEqual([[], false, [], []]);
+    // The copy is held for the forgotten text in it, not lost: a person can let it in, and then it is stored.
+    unwrap(appendHeld(p, [{ v: 1, let_in: sessionOf(copy) }]));
+    clock += 3_600_000;
+    await work();
+    expect([texts(session), texts(copy).at(-1)]).toEqual([[], 'A request of the fork alone.']);
+  });
+
+  it('keeps a value of .env from a tool result in no file of the store, no search result and no log', async () => {
+    const value = '4821-0093';
+    const control = '7350-6612';
+    const opens = (code: string): string => `the gate opens at ${code}`;
+    joined();
+    add('ses_1');
+    db.prompt('ses_1', 'Read the gate notes.');
+    // The same line from a plain file is stored, so no redaction rule masks its form.
+    db.shell('ses_1', 'cat notes.txt', opens(control));
+    db.shell('ses_1', 'cat .env', opens(value));
+    db.answer('ses_1', 'Both files are read.');
+
+    await work();
+    const found = unwrap(search(p, { query: 'gate opens' }));
+    const held = everything();
+
+    expect([found.includes(opens(control)), found.includes(value), hitsOf(value)]).toEqual([true, false, []]);
+    expect([held.includes(opens(control)), held.includes(value)]).toEqual([true, false]);
+  });
+});
+
+describe.each(['opencode-1', 'opencode-2'] as const)('the release table with a Goose database and a %s database', form => {
+  let root: string;
+
+  beforeEach(() => { root = realpathSync(mkdtempSync(join(homedir(), 'agent-database-'))); });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it('stores nothing of them, changes nothing beside them, and logs nothing', async () => {
+    const databases = [inventedDatabase('goose', root), inventedDatabase(form, root)];
+    const sessions = databases.map(db => {
+      const native = db.add('ses_1', { folder: p.root, at: AFTER });
+      db.prompt('ses_1', `An invented request to ${db.agent}.`);
+      return unwrap(sessionIdFor('reader', db.agent, native));
+    });
+    const before = snapshot(root);
+    unwrap(repairAtStart(p));
+    unwrap(coverAllAgents(p, { table: AGENT_TABLE, clock: () => NOW }));
+
+    await run({ table: AGENT_TABLE }, { ...env(), ...databases[0]!.env, ...databases[1]!.env });
+
+    const decision = Object.keys((JSON.parse(readFileSync(file(AGENTS_PATH), 'utf8')) as { agents: object }).agents);
+    expect(sessions.map(id => findHeader(p, id).ok)).toEqual([false, false]);
+    expect(decision.filter(key => key === 'goose' || key === 'opencode')).toEqual([]);
+    expect(everything()).not.toContain('An invented request');
+    expect([errorCodes(p), snapshot(root)]).toEqual([[], before]);
+    expect(['.config/goose', '.config/opencode'].filter(folder => existsSync(join(homedir(), folder)))).toEqual([]);
   });
 });
