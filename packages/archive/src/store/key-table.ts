@@ -218,8 +218,8 @@ function createTable(expected: number): Table {
       else values.set(entry - 1, values.get(entry - 1) + 1);
     },
     countByHash(most) {
-      // There are at most as many hashes as keys.
-      const counts = createTable(count);
+      // There are at most as many hashes as keys. Each value is a seq, so a read from the start (0) counts no key.
+      const counts = createTable(most > 0 ? count : 0);
       const hash = new Uint32Array(WORDS);
       for (let entry = 0; entry < count; entry += 1) {
         if (numbers.get(entry) === BARE || values.get(entry) > most) continue;
