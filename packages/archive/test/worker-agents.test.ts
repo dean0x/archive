@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
 import { rolloutLine, thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
@@ -23,7 +24,6 @@ import { sessionIdFor } from '../src/agents/identity.js';
 import { AGENT_READERS } from '../src/agents/readers.js';
 import type { AgentReader } from '../src/agents/readers.js';
 import * as scanModule from '../src/agents/scan.js';
-import { AGENT_TABLE } from '../src/agents/table.js';
 import { raiseWake, wakeRaised } from '../src/agents/wake.js';
 import { knownSessions } from '../src/capture/catchup.js';
 import { writeConsentMark } from '../src/capture/consent.js';
@@ -52,7 +52,7 @@ import * as textModule from '../src/install/text-insert.js';
 
 const CODEX = unwrap(parseAgentKey('codex'));
 const codex = AGENT_READERS.find(reader => reader.agent === 'codex') as AgentReader;
-const TABLE = AGENT_TABLE.map(row => (row.key === 'codex' ? { ...row, active: true } : row));
+const TABLE = fixedTable('codex');
 const NOW = Date.parse('2026-12-29T12:00:00.000Z');
 const BEFORE = '2026-12-28T09:00:00.000Z';
 const AFTER = '2026-12-29T13:00:00.000Z';
@@ -358,7 +358,7 @@ describe('the wake flag', () => {
 
   it.each([
     ['no decision file', 'tool', TABLE],
-    ['no active agent', 'hook', AGENT_TABLE],
+    ['no active agent', 'hook', CLAUDE_ONLY],
   ])('is removed with no wait with %s', async (_name, reason, table) => {
     unwrap(repairAtStart(p));
     mine(1);
@@ -660,13 +660,13 @@ describe('a managed project', () => {
   });
 });
 
-describe('the real table', () => {
+describe('a table with no other agent', () => {
   it('gives a hook worker the decision file and nothing else of the scan', async () => {
     mine(1);
     const id = claude(1);
     const count = scans();
 
-    const report = unwrap(await runWorker(p, { now: () => clock, sleep }, env()));
+    const report = unwrap(await runWorker(p, { table: CLAUDE_ONLY, now: () => clock, sleep }, env()));
 
     expect([report.done, findHeader(p, id).ok, stored(1), count.all()]).toEqual([1, true, [false], 0]);
     expect([existsSync(file(AGENTS_PATH)), existsSync(file(AGENTS_CACHE_PATH))]).toEqual([true, false]);
@@ -691,7 +691,7 @@ describe('the machine list and the entries of other agents', () => {
     for (const path of [machineFolder(), kimiHome, join(homedir(), '.codex'), tool]) rmSync(path, { recursive: true, force: true });
   });
 
-  const WITH_KIMI = TABLE.map(row => (row.key === 'kimi-code' ? { ...row, active: true } : row));
+  const WITH_KIMI = fixedTable('codex', 'kimi-code');
   const environment = (reason = 'hook'): NodeJS.ProcessEnv => ({ ...env(reason), PATH: fakes.dir });
   /** A worker whose bin is a file, so that its entries can name it. */
   const work = (reason = 'hook', over: Partial<WorkerOptions> = {}) =>
@@ -737,6 +737,14 @@ describe('the machine list and the entries of other agents', () => {
     init();
     unwrap(await work(reason));
     expect([machine().projects.length === 1, existsSync(settings())]).toEqual([lists, changes]);
+  });
+
+  it('writes no machine list and starts no program with no other agent on the machine', async () => {
+    init();
+
+    unwrap(await worked({ entry: tool, spawn: spawned().spawn }, { ...environment(), CODEX_HOME: join(codexHome, 'none') }));
+
+    expect([existsSync(machineFolder()), fakes.calls()]).toEqual([false, []]);
   });
 
   it('changes settings for the reason server only for a project that is listed', async () => {
@@ -837,14 +845,14 @@ describe('the machine list and the entries of other agents', () => {
     expect([existsSync(machineFolder()), existsSync(settings()), fakes.calls()]).toEqual([false, false, []]);
   });
 
-  it('writes nothing into the home folder and reads no settings file with the real table', async () => {
+  it('writes nothing into the home folder and reads no settings file with no other agent active', async () => {
     mkdirSync(join(homedir(), '.codex'), { mode: 0o755 });
     mkdirSync(kimiHome, { mode: 0o755 });
     writeFileSync(join(kimiHome, 'mcp.json'), 'not JSON');
     const read = vi.spyOn(textModule, 'readGuarded');
     const count = vi.spyOn(entriesModule, 'setUpEntries');
 
-    unwrap(await runWorker(p, { entry: tool, spawn: spawned().spawn, now: () => clock, sleep }, environment()));
+    unwrap(await runWorker(p, { table: CLAUDE_ONLY, entry: tool, spawn: spawned().spawn, now: () => clock, sleep }, environment()));
 
     expect([existsSync(machineFolder()), fakes.calls(), read.mock.calls, count.mock.calls]).toEqual([false, [], [], []]);
     expect(readdirSync(join(homedir(), '.codex'))).toEqual([]);

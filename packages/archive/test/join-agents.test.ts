@@ -7,6 +7,7 @@ import { join, sep } from 'node:path';
 import { NAMES, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CLAUDE_ONLY, fixedTable as table } from '../../../tests/helpers/agent-table.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
@@ -14,7 +15,7 @@ import { writeCache } from '../src/agents/cache.js';
 import { coverNewAgents } from '../src/agents/decision.js';
 import { coverText, readDecision } from '../src/agents/decision-read.js';
 import { AGENT_TABLE, hasOtherAgent } from '../src/agents/table.js';
-import type { AgentRow, AgentTable } from '../src/agents/table.js';
+import type { AgentRow } from '../src/agents/table.js';
 import { archivePath } from '../src/guards.js';
 import { install } from '../src/install/install.js';
 import { agentFound, joinAgents } from '../src/install/join-agents.js';
@@ -51,7 +52,6 @@ const newProject = (): ProjectRef => {
   return p;
 };
 
-const table = (...keys: string[]): AgentTable => AGENT_TABLE.map(row => keys.includes(row.key) ? { ...row, active: true } : row);
 const TABLE = table('codex', 'pi');
 const present = (...folders: string[]): void => {
   for (const folder of folders) mkdirSync(join(home, folder), { recursive: true, mode: 0o755 });
@@ -103,14 +103,31 @@ afterEach(() => {
 
 describe('the gate', () => {
   it('holds only with an active agent other than Claude Code', () => {
-    expect([hasOtherAgent(AGENT_TABLE), hasOtherAgent(TABLE), hasOtherAgent([])]).toEqual([false, true, false]);
+    expect([hasOtherAgent(CLAUDE_ONLY), hasOtherAgent(TABLE), hasOtherAgent([])]).toEqual([false, true, false]);
   });
 
-  it('does nothing with the production table', () => {
+  it('records the yes in the project, and writes nothing else, with no other agent on the machine', () => {
+    const before = snapshot();
+
+    expect(joined()).toBeUndefined();
+
+    expect([existsSync(agentsFile()), fakes.calls(), snapshot()]).toEqual([true, [], before]);
+  });
+
+  it('takes an agent whose settings folder is there as on the machine, also before its first session', () => {
+    present('.codex');
+
+    expect(joined()).toMatchObject(
+      { found: [], changed: true, entries: [{ agent: 'codex', state: 'added' }, { agent: 'pi', state: 'no-folder' }] });
+
+    expect(listedRoots()).toEqual([project.root]);
+  });
+
+  it('does nothing with a table that has no other agent', () => {
     present('.codex');
     const before = snapshot();
 
-    expect(joinAgents(project, { env: { HOME: home, PATH: fakes.dir }, source: { node, entry } })).toBeUndefined();
+    expect(joinAgents(project, options({ table: CLAUDE_ONLY }))).toBeUndefined();
 
     expect([existsSync(agentsFile()), fakes.calls(), snapshot()]).toEqual([false, [], before]);
   });

@@ -320,6 +320,13 @@ function askProgram(call: Call, way: Way, folder?: string): Present {
 const succeeded = (run: ProgramRun): boolean => run.kind === 'ran' && run.status === 0;
 
 /** The active agents that have a way in. */
+/** Is the folder there that gets our entry of this agent? */
+export function hasEntryFolder(agent: AgentRow['key'], env: NodeJS.ProcessEnv, home: string): boolean {
+  const way = WAYS[agent];
+  const folder = way === undefined ? null : folderOf(way, env, home);
+  return folder !== null && realFolder(folder) !== undefined;
+}
+
 const activeAgents = (table: AgentTable): readonly (readonly [AgentRow, Way])[] => table.flatMap(row => {
   const way = WAYS[row.key];
   return row.active && way !== undefined ? [[row, way] as const] : [];

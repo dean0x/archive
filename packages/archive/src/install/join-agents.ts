@@ -8,7 +8,7 @@ import { AGENT_TABLE, hasOtherAgent, sessionPlaces, splitPlace } from '../agents
 import type { AgentRow, AgentTable } from '../agents/table.js';
 import { statPath } from '../fsx.js';
 import { isManagedOnDisk } from '../project.js';
-import { MADE, setUpEntries } from './agent-entries.js';
+import { MADE, hasEntryFolder, setUpEntries } from './agent-entries.js';
 import type { EntryOutcome } from './agent-entries.js';
 import type { HookCommandSource } from './hook-command.js';
 import { listProject } from './machine-file.js';
@@ -35,6 +35,17 @@ export function agentFound(row: AgentRow, env: NodeJS.ProcessEnv): AgentFound {
   }
   return found;
 }
+
+/** Are the sessions of this agent here, or the folder that gets our entry? A place that can not be checked counts. */
+export const agentHere = (row: AgentRow, env: NodeJS.ProcessEnv, home: string): boolean =>
+  agentFound(row, env) !== 'not-found' || hasEntryFolder(row.key, env, home);
+
+/**
+ * Is an active agent other than Claude Code on this machine? Without one, nothing of the other agents is written outside
+ * the project, and no line speaks of them.
+ */
+export const otherAgentHere = (table: AgentTable, env: NodeJS.ProcessEnv, home: string): boolean =>
+  table.some(row => row.active && row.key !== 'claude-code' && agentHere(row, env, home));
 
 export interface JoinOptions {
   /** The environment that finds the programs and holds HOME and the variables of the agents. */
@@ -77,8 +88,8 @@ function found(p: ProjectRef, table: AgentTable, env: NodeJS.ProcessEnv): readon
 /**
  * All sessions of each active agent join, the project goes on the list of this machine, and the entries are added. A
  * step that fails stops the steps after it, and a new run does them. A second run changes nothing. `undefined`: there
- * is nothing to do, so nothing is read or written: no other agent is active, the project is managed, or there is no
- * HOME.
+ * is nothing to say. No other agent is active, the project is managed, there is no HOME, or no other agent is on this
+ * machine. In the last case the project records the yes, so a later agent is covered, and nothing else is written.
  */
 export function joinAgents(p: ProjectRef, options: JoinOptions): Joined | undefined {
   const { env, source, table = AGENT_TABLE } = options;
@@ -86,14 +97,16 @@ export function joinAgents(p: ProjectRef, options: JoinOptions): Joined | undefi
   if (!hasOtherAgent(table) || home === undefined) return undefined;
   const managed = isManagedOnDisk(p);
   if (managed.ok && managed.value) return undefined;
+  const here = otherAgentHere(table, env, home);
 
   // Before the next write: a count ends when the entry of its agent changes.
-  const waiting = waitingSessions(p);
+  const waiting = here ? waitingSessions(p) : null;
   const report = (over: Partial<Joined>): Joined =>
     ({ found: found(p, table, env), waiting, entries: [], changed: false, ...over });
-  if (!managed.ok) return report({ failed: managed.error.code });
+  if (!managed.ok) return here ? report({ failed: managed.error.code }) : undefined;
 
   const covered = coverAllAgents(p, { table });
+  if (!here) return undefined;
   if (!covered.ok) return report({ failed: covered.error.code });
   const decision = covered.value;
   const decided = decision === 'written';
