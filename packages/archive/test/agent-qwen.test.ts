@@ -9,6 +9,8 @@ import { linearRunner, storedFiles, writtenSince } from '../../../tests/helpers/
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { batchesOf } from '../../../tests/helpers/form-batches.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
+import { KEPT_NOTHING, SPLIT_CASES, splitSteps, storeInSlices } from '../../../tests/helpers/split-call.js';
+import type { SplitStep } from '../../../tests/helpers/split-call.js';
 import { sourceFolder } from '../../../tests/helpers/transcript.js';
 import type { FormRow, FormSource } from '../src/agents/form.js';
 import { sessionIdFor } from '../src/agents/identity.js';
@@ -661,5 +663,22 @@ describe('the list of the Qwen Code sessions', () => {
     expect(listed().sessions).toEqual([]);
     expect(qwenSource({ file: join(chats(), `${SESSION}.jsonl`), key: key() }))
       .toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+  });
+});
+
+describe('a call and its result in two slices', () => {
+  /** Each step as one record of the chain, after the record before it. */
+  const row = (step: SplitStep, n: number): Raw => {
+    const uuid = `r${n}`;
+    const parent = `r${n - 1}`;
+    if (step.kind === 'say') return user(uuid, n === 0 ? null : parent, step.text);
+    if (step.kind === 'call') return assistant(uuid, parent, [call(step.id, 'read_file', { file_path: step.path })]);
+    return result(uuid, parent, step.id, step.output);
+  };
+
+  it.each(SPLIT_CASES)('keeps no listed text and no masked value with %i prompts between and slices of %i bytes', async (between, slice) => {
+    const file = write(splitSteps(between).map(row));
+
+    expect(await storeInSlices(p, sliceBytes => source(file, { sliceBytes }), slice)).toEqual(KEPT_NOTHING);
   });
 });

@@ -10,6 +10,8 @@ import { linearRunner, storedFiles, writtenSince } from '../../../tests/helpers/
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { batchesOf } from '../../../tests/helpers/form-batches.js';
 import { eventsFileText, storedEvents } from '../../../tests/helpers/session-capture.js';
+import { KEPT_NOTHING, SPLIT_CASES, splitSteps, storeInSlices } from '../../../tests/helpers/split-call.js';
+import type { SplitStep } from '../../../tests/helpers/split-call.js';
 import { sourceFolder } from '../../../tests/helpers/transcript.js';
 import type { FormRow, FormSource } from '../src/agents/form.js';
 import { geminiSource, readGeminiSession } from '../src/agents/gemini.js';
@@ -727,5 +729,20 @@ describe('the list of the Gemini CLI sessions', () => {
     expect(listed().sessions).toEqual([]);
     expect(geminiSource({ file: join(chats(), 'session-linked.jsonl'), key: key() }))
       .toMatchObject({ ok: false, error: { code: 'UNTRUSTED_FILE' } });
+  });
+});
+
+describe('a call and its result in two slices', () => {
+  const row = (step: SplitStep, n: number): Raw => {
+    const id = `m${n}`;
+    if (step.kind === 'say') return user(id, step.text);
+    if (step.kind === 'call') return gemini(id, '', { toolCalls: [toolCall(step.id, 'read_file', { file_path: step.path })] });
+    return returned(id, step.id, 'read_file', step.output);
+  };
+
+  it.each(SPLIT_CASES)('keeps no listed text and no masked value with %i prompts between and slices of %i bytes', async (between, slice) => {
+    const file = write([header(), ...splitSteps(between).map(row)]);
+
+    expect(await storeInSlices(p, sliceBytes => source(file, { sliceBytes }), slice)).toEqual(KEPT_NOTHING);
   });
 });
