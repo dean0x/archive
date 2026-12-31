@@ -38,8 +38,9 @@ it('keeps package imports in their allowed direction and uses public entry point
   const forbidden: string[] = [];
   const archiveSources = join(packages, NAMES.archiveDir, 'src');
   const sqliteWrapper = join(archiveSources, 'sqlite');
-  // The lock and the index database opener are the only files that use the wrapper.
-  const sqliteClients = new Set(['lock.ts', join('index', 'db.ts')].map(file => join(archiveSources, file)));
+  // The lock, the index database opener and the pages of another agent's database are the only files that use the wrapper.
+  const sqliteClients = new Set(['lock.ts', join('index', 'db.ts'), join('agents', 'database.ts')]
+    .map(file => join(archiveSources, file)));
   const packageNames = new Map(Object.keys(dependencies).map(folder => {
     const manifest: unknown = JSON.parse(readFileSync(join(packages, folder, 'package.json'), 'utf8'));
     if (typeof manifest !== 'object' || manifest === null || !('name' in manifest) || typeof manifest.name !== 'string') {
@@ -246,7 +247,7 @@ function walkHookPath(entry: string, limit: number, read: (file: string) => stri
     if (file === undefined) break;
     visited.add(file);
     const source = read(file);
-    const heavy = /^\/\/ .*archive\/src\/(?:redact\/|(?:sqlite|lock|index|mcp|recall)(?:[./-]|$)).*/gmu;
+    const heavy = /^\/\/ .*archive\/src\/(?:redact\/|(?:agents\/database|sqlite|lock|index|mcp|recall)(?:[./-]|$)).*/gmu;
     const curationGit = /^\/\/ .*curation\/src\/shell\/git\.ts$/gmu;
     forbidden.push(...(source.match(heavy) ?? []), ...(source.match(curationGit) ?? []));
     for (const edge of importEdges(source)) {
@@ -293,6 +294,12 @@ describe('the walk of the hook path', () => {
 
     expect(walked.skipped).toEqual([]);
     expect(walked.forbidden).toEqual(['// ../archive/src/sqlite.ts', 'node:sqlite']);
+  });
+
+  it('finds the pages of another database in a chunk of the hook path', () => {
+    const walked = walk(bundle('// ../archive/src/agents/database.ts\nconst page = 1;'));
+
+    expect(walked.forbidden).toEqual(['// ../archive/src/agents/database.ts']);
   });
 
   it('does not enter a chunk that a dynamic import loads at its first call', () => {
