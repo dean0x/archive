@@ -3,7 +3,7 @@ import { CLI_COMMAND_NAME, ERROR_MESSAGES, EVENT_KINDS, NAMES } from '@internal/
 /** The curation subcommands, in the order of docs/curation.md. A test compares them with the curation package. */
 const CURATION_SUBS = Object.freeze(['status', 'show', 'pin', 'unpin', 'retire', 'accept', 'restore', 'promote', 'purge', 'doctor']);
 
-/** The help text. It names only the commands for a person; the hook and the worker commands are for Claude Code and the archive. */
+/** The help text. It names only the commands for a person; the hook and the worker commands are for the agents and the archive. */
 export const USAGE_LINES: readonly string[] = Object.freeze([
   `Usage: ${CLI_COMMAND_NAME} <command> [arguments]`,
   '',
@@ -30,7 +30,7 @@ export const USAGE_LINES: readonly string[] = Object.freeze([
   '  reindex                   Build a new search index.',
   '  curation <sub>            Run a curation command. <sub> is one of:',
   `        ${CURATION_SUBS.join(', ')}`,
-  '  mcp                       Start the MCP server. Claude Code runs this command.',
+  '  mcp [--agent <name>]      Start the MCP server. Your agent runs this command.',
   '',
   'Options:',
   '  -h, --help                Print this help.',
@@ -61,13 +61,15 @@ const COMMAND_HELP = Object.freeze({
     'use claude-code. Omit the flag to keep the present one.',
     'In a Git project, use --curator-model <id> to set the model. Omit the flag to keep it.',
     'In a terminal, use --stand-alone to end managed mode. From then on the archive stores all sessions of',
-    'this project, also earlier ones that Claude Code still keeps, and also those from a time when storage was off.',
+    'this project, also earlier ones that your agents still keep, and also those from a time when storage was off.',
     'Register the MCP server and install curation.',
+    'In a project that is not managed, also add the server to each other agent on this machine.',
     'Run it again at any time. A second run changes nothing.',
   ]),
   doctor: commandHelp(['doctor'], ['Report the state of the install and the capture.']),
   uninstall: commandHelp(['uninstall [--purge]'], [
     'Remove the hook entries. Restore memory settings only for an older install. Keep the store.',
+    'With no other project on the list of this machine, also remove our entries from other agents.',
     '',
     'Options:',
     '  --purge       Also remove the store. Print its full path first. It does not ask.',
@@ -113,6 +115,7 @@ const COMMAND_HELP = Object.freeze({
   ]),
   forget: commandHelp(['forget <session id>...', 'forget --match <regex>'], [
     'Forget 1 to 1,000 sessions. A later capture of a forgotten session writes nothing.',
+    'Give the session id, or the id that another agent gave to its session.',
     'With --match, list the stored sessions and items whose text matches the regex. It prints ids only.',
   ]),
   redact: commandHelp(['redact --rerun'], ['Apply the current redaction rules again to every stored string.']),
@@ -122,8 +125,9 @@ const COMMAND_HELP = Object.freeze({
     `  ${CURATION_SUBS.join(', ')}`,
     'status and doctor take no item. Each other subcommand takes one item id.',
   ]),
-  mcp: commandHelp(['mcp'], [
-    'Start the MCP server on stdin and stdout. Claude Code runs this command. init registers it.',
+  mcp: commandHelp(['mcp', 'mcp --agent <name>'], [
+    'Start the MCP server on stdin and stdout. Your agent runs this command. init registers it.',
+    'With --agent, it is the server for another agent, such as codex or gemini-cli.',
   ]),
 } satisfies Record<string, readonly string[]>);
 

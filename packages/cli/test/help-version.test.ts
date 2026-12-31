@@ -97,6 +97,20 @@ it('lists every curation subcommand in the curation help', () => {
   expect(line?.trim().split(/,\s*/u).sort()).toEqual([...CURATION_SUBCOMMANDS].sort());
 });
 
+it.each([
+  ['the main help', ['--help'], 'Your agent runs this command.'],
+  ['the main help', ['--help'], 'mcp [--agent <name>]'],
+  ['the main help', ['--help'], '[--curator <name>]'],
+  ['the help of mcp', ['mcp', '--help'], 'Your agent runs this command.'],
+  ['the help of mcp', ['mcp', '--help'], `${CLI_COMMAND_NAME} mcp --agent <name>`],
+  ['the help of init', ['init', '--help'], 'each other agent on this machine'],
+  ['the help of init', ['init', '--help'], 'your agents still keep'],
+  ['the help of uninstall', ['uninstall', '--help'], 'our entries from other agents'],
+  ['the help of forget', ['forget', '--help'], 'the id that another agent gave'],
+])('%s %j says "%s"', (_name, args, words) => {
+  expect(cli(...args).stdout.replaceAll(/\n\s*/gu, ' ')).toContain(words);
+});
+
 it('treats a help flag at another place as an argument of the command', () => {
   // Recall refuses an option that it does not know. The refusal has no usage hint.
   const refusal = `BAD_INPUT: ${ERROR_MESSAGES.BAD_INPUT}\n`;
