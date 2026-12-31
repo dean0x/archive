@@ -379,7 +379,7 @@ describe('the scan of the Crush databases', () => {
     expect([texts(), undone()]).toEqual([['Invented request.', 'Invented later request.'], []]);
   });
 
-  it('keeps the counts of a database that was away, and reads its sessions again', async () => {
+  it('keeps the stored session of a database that is gone', async () => {
     database(own());
     await run();
     renameSync(join(own(), 'crush.db'), join(own(), 'away'));
