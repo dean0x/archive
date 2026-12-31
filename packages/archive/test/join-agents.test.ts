@@ -256,7 +256,7 @@ describe('an agent is found by its place', () => {
 
   it.each<readonly [string, string, NodeJS.ProcessEnv]>([
     ['a bad value of the variable', 'codex', { CODEX_HOME: 'relative' }],
-    ['a place that is not known', 'goose', { GOOSE_PATH_ROOT: '/invented' }],
+    ['a place that is not known', 'cline', { CLINE_DATA_DIR: '/invented' }],
     ['an agent with no place outside a project', 'crush', {}],
   ])('is unknown with %s', (_name, key, env) => {
     expect(found(key, env)).toBe('unknown');

@@ -1,0 +1,791 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { NAMES, parseAgentKey } from '@internal/contract';
+import type { ArchiveEvent, ProjectRef, SessionId, SideFile } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { linearRunner } from '../../../tests/helpers/agent-session.js';
+import { fixedTable } from '../../../tests/helpers/agent-table.js';
+import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { settle } from '../../../tests/helpers/foreign-writer.js';
+import { runGit } from '../../../tests/helpers/git.js';
+import { eventsFileText } from '../../../tests/helpers/session-capture.js';
+import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { coverNewAgents } from '../src/agents/decision.js';
+import type { FormRow } from '../src/agents/form.js';
+import { sessionIdFor } from '../src/agents/identity.js';
+import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
+import type { AgentReader, ListedSession } from '../src/agents/readers.js';
+import { scanAgents } from '../src/agents/scan.js';
+import type { ScanReport } from '../src/agents/scan.js';
+import { AGENT_TABLE, sessionPlaces } from '../src/agents/table.js';
+import type { AgentRow } from '../src/agents/table.js';
+import { checkActiveProject } from '../src/project.js';
+import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
+import { readSideFile } from '../src/store/agent-file.js';
+import { findHeader } from '../src/store/headers.js';
+import { pathsForHeader } from '../src/store/paths.js';
+import { repairAtStart } from '../src/store/repair.js';
+
+const GOOSE = unwrap(parseAgentKey('goose'));
+const TABLE = fixedTable('goose');
+const SINCE = '2026-12-29T08:00:00.000Z';
+const CREATED = '2026-12-29 09:00:00';
+/** The whole seconds of `CREATED`. */
+const START = Date.parse('2026-12-29T09:00:00.000Z') / 1000;
+const SESSION = '20261229_1';
+const NATIVE = `${SESSION}@${START}`;
+/** Invented values. No redaction rule masks their line, so only the rules for listed files and late output keep one out. */
+const VALUE = '4821-0093';
+const CONTROL = '7350-6612';
+const line = (value: string): string => `the gate opens at ${value}`;
+
+/** The tables and indexes of a database of schema 18. */
+const MESSAGES = `CREATE TABLE messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, session_id TEXT NOT NULL REFERENCES sessions(id),
+  role TEXT NOT NULL, content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL,
+  timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP, tokens INTEGER, metadata_json TEXT);
+CREATE INDEX idx_messages_session ON messages(session_id);
+CREATE INDEX idx_messages_timestamp ON messages(timestamp);
+CREATE INDEX idx_messages_message_id ON messages(message_id);`;
+const sessionsTable = (more: string): string => `CREATE TABLE sessions (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+  session_type TEXT NOT NULL DEFAULT 'user', working_dir TEXT NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  extension_data TEXT DEFAULT '{}', recipe_json TEXT${more});`;
+const SCHEMA = `${sessionsTable(', parent_session_id TEXT')}
+CREATE INDEX idx_sessions_updated ON sessions(updated_at DESC);
+CREATE INDEX idx_sessions_type ON sessions(session_type);
+CREATE INDEX idx_sessions_parent ON sessions(parent_session_id);
+${MESSAGES}
+CREATE INDEX idx_messages_session_created ON messages(session_id, created_timestamp, id);`;
+/** Schema 7 to 14: no parent column, and no index by session and time. */
+const OLD_SCHEMA = `${sessionsTable('')}\n${MESSAGES}`;
+
+let root: string;
+let file: string;
+
+beforeEach(() => {
+  root = realpathSync(mkdtempSync(join(homedir(), 'goose-root-')));
+  mkdirSync(join(root, 'data', 'sessions'), { recursive: true });
+  file = join(root, 'data', 'sessions', 'sessions.db');
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** Run a change of the database as another program does: open, write, close. */
+function change(write: (db: DatabaseSync) => void): void {
+  const db = new DatabaseSync(file);
+  try {
+    write(db);
+  } finally {
+    db.close();
+  }
+  settle(file);
+}
+
+const create = (schema = SCHEMA): void => change(db => db.exec(`PRAGMA journal_mode = wal; ${schema}`));
+
+type Value = string | number | null | Uint8Array;
+
+function insert(db: DatabaseSync, table: string, row: Record<string, Value>): void {
+  const columns = Object.keys(row);
+  db.prepare(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
+    .run(...Object.values(row));
+}
+
+let folder = '';
+function addSession(id = SESSION, over: Record<string, Value> = {}): void {
+  change(db => insert(db, 'sessions', {
+    id, working_dir: folder === '' ? '/invented/project' : folder, created_at: CREATED, updated_at: CREATED, ...over,
+  }));
+}
+
+interface Sent {
+  readonly id?: string | null;
+  /** Seconds after the start of the session. */
+  readonly at?: number;
+  /** The stored time, when it is not `at`. */
+  readonly stored?: Value;
+  readonly meta?: unknown;
+  readonly session?: string;
+}
+
+let sent = 0;
+function message(role: string, content: unknown, { id, at, stored, meta, session = SESSION }: Sent = {}): void {
+  sent += 1;
+  const time = stored === undefined ? START + (at ?? sent) : stored;
+  change(db => insert(db, 'messages', {
+    message_id: id === undefined ? `msg_${sent}` : id, session_id: session, role,
+    content_json: typeof content === 'string' ? content : JSON.stringify(content), created_timestamp: time,
+    metadata_json: meta === undefined ? '{"userVisible":true,"agentVisible":true}'
+      : meta === null || typeof meta === 'string' ? meta : JSON.stringify(meta),
+  }));
+}
+
+const text = (said: string, more: object = {}): object => ({ type: 'text', text: said, ...more });
+const request = (id: string, name: string, args: object): object =>
+  ({ type: 'toolRequest', id, toolCall: { status: 'success', value: { name, arguments: args } } });
+const response = (id: string, ...blocks: readonly (object | string)[]): object => ({
+  type: 'toolResponse', id, toolResult: {
+    status: 'success', value: {
+      content: blocks.map(block => (typeof block === 'string' ? { type: 'text', text: block } : block)),
+      structuredContent: { stdout: 'structured copy', exit_code: 0 }, isError: false,
+    },
+  },
+});
+const hidden = { userVisible: false, agentVisible: true };
+
+/** A prompt, and the answer to it. */
+function talk(prompt: string, answer: string, sentBy: Sent = {}): void {
+  message('user', [text(prompt)], sentBy);
+  message('assistant', [text(answer)], sentBy);
+}
+
+const reader = (): AgentReader => AGENT_READERS.find(one => one.agent === GOOSE) as AgentReader;
+const listing = (): readonly ListedSession[] => unwrap(reader().list([file], LIST_LIMITS)).sessions;
+const listed = (id = SESSION): ListedSession => listing().find(one => one.id.startsWith(`${id}@`)) as ListedSession;
+const head = (id = SESSION) => unwrap(reader().head(listed(id), Buffer.alloc(32)));
+
+/** All rows of one read. */
+function read(id = SESSION) {
+  const opened = unwrap(unwrap(reader().source(listed(id), Buffer.alloc(32))).open(undefined));
+  const rows: FormRow[] = [];
+  let oversize = 0;
+  for (let chunks = 0; chunks < 1_000; chunks += 1) {
+    const chunk = unwrap(opened.next());
+    rows.push(...chunk.rows);
+    oversize += chunk.oversize;
+    if (chunk.done) return { rows, oversize, whole: chunk.whole === true, fromStart: opened.fromStart, chunks: chunks + 1 };
+  }
+  throw new Error('no end');
+}
+
+/** The type, the row id, the part and the text of each row, as far as a row has them. */
+const told = (rows: readonly FormRow[]): string[] => rows.map(row => [
+  row.type, row.type === 'unknown' ? '' : row.nativeId ?? '-', row.part,
+  'text' in row ? row.text : row.type === 'dropped' ? row.what : row.type === 'unknown' ? row.name
+    : row.type === 'tool_call' ? row.tool : '',
+].join('|'));
+const marks = (rows: readonly FormRow[]): string[] => rows.flatMap(row => (row.type === 'prompt' ? [row.mark] : []));
+const saidBy = (rows: readonly FormRow[]): string[] => rows.flatMap(row => ('text' in row ? [row.text] : []));
+
+describe('the place of the Goose database', () => {
+  const places = (env: NodeJS.ProcessEnv): unknown => unwrap(sessionPlaces(
+    AGENT_TABLE.find(row => row.key === 'goose') as AgentRow, { HOME: '/home/u', ...env }));
+
+  it.each<readonly [string, NodeJS.ProcessEnv, string]>([
+    ['the default', {}, '/home/u/.local/share/goose/sessions/sessions.db'],
+    ['below XDG_DATA_HOME', { XDG_DATA_HOME: '/data/x' }, '/data/x/goose/sessions/sessions.db'],
+    ['below GOOSE_PATH_ROOT, which wins', { GOOSE_PATH_ROOT: '/data/g', XDG_DATA_HOME: '/data/x' },
+      '/data/g/data/sessions/sessions.db'],
+    ['the default for empty variables', { GOOSE_PATH_ROOT: '', XDG_DATA_HOME: '' }, '/home/u/.local/share/goose/sessions/sessions.db'],
+  ])('is %s', (_name, env, path) => {
+    expect(places(env)).toEqual([path]);
+  });
+
+  it('is watched with its log', () => {
+    expect(reader().watched?.([file])).toEqual([file, `${file}-wal`]);
+  });
+});
+
+describe('the list of the Goose sessions', () => {
+  beforeEach(() => create());
+
+  it('gives each session as one file of the database, by its id and its start time', () => {
+    addSession();
+    message('user', [text('Invented.')]);
+
+    expect(listing()).toEqual([{
+      id: NATIVE, files: [expect.objectContaining({ path: file, name: 'main', size: 4_096, signal: expect.any(String) })],
+    }]);
+  });
+
+  it('is empty with no database', () => {
+    rmSync(file);
+
+    expect(unwrap(reader().list([file], LIST_LIMITS))).toEqual({ sessions: [], limited: false });
+  });
+
+  it('leaves out the sessions of no person and of a terminal', () => {
+    for (const [id, type] of [['a', 'hidden'], ['b', 'terminal'], ['c', 'gateway'], ['d', 'sub_agent']] as const) {
+      addSession(id, { session_type: type });
+    }
+
+    expect(listing().map(one => one.id.split('@')[0]).sort()).toEqual(['c', 'd']);
+  });
+
+  it('gives an id that comes back as another session', () => {
+    addSession();
+    const before = listed().id;
+    change(db => db.exec('DELETE FROM sessions'));
+    addSession(SESSION, { created_at: '2026-12-29 10:00:00' });
+
+    expect([before, listed().id]).toEqual([NATIVE, `${SESSION}@${START + 3_600}`]);
+  });
+
+  it('takes a start time in the form of an import', () => {
+    addSession(SESSION, { created_at: '2026-12-29T09:00:00.250+00:00' });
+
+    expect(listed().id).toBe(NATIVE);
+  });
+
+  it.each<readonly [string, string]>([
+    ['a new message', `INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES ('${SESSION}', 'user', '[]', 9)`],
+    ['a truncate, which leaves the time of the session', 'DELETE FROM messages WHERE id = 2'],
+    ['a change of the session row', "UPDATE sessions SET updated_at = '2026-12-29 09:30:00'"],
+    ['a replace', 'UPDATE messages SET id = 9 WHERE id = 2'],
+  ])('changes the signal of a session for %s, and of no other', (_name, sql) => {
+    addSession();
+    addSession('other');
+    talk('Invented prompt.', 'Invented answer.');
+    talk('Other prompt.', 'Other answer.', { session: 'other' });
+    // The message with the highest id is in the changed session.
+    change(db => db.exec(`UPDATE messages SET id = id + 10 WHERE session_id = 'other'`));
+    const before = [listed().files[0]?.signal, listed('other').files[0]?.signal];
+
+    change(db => db.exec(sql.replace('UPDATE sessions SET updated_at = \'2026-12-29 09:30:00\'',
+      `UPDATE sessions SET updated_at = '2026-12-29 09:30:00' WHERE id = '${SESSION}'`)));
+
+    expect([listed().files[0]?.signal === before[0], listed('other').files[0]?.signal]).toEqual([false, before[1]]);
+  });
+});
+
+describe('the shape of the Goose database', () => {
+  it('reads a database of an older schema, with no parent column', () => {
+    create(OLD_SCHEMA);
+    addSession(SESSION, { session_type: 'sub_agent' });
+    message('user', [text('Invented.')]);
+
+    expect([head().unnamedParent, head().parents, told(read().rows)]).toEqual([true, [], ['prompt|msg_' + sent + '|0|Invented.']]);
+  });
+
+  it.each<readonly [string, string]>([
+    ['a database with no tables', 'CREATE TABLE other (id);'],
+    ['a database with no messages', sessionsTable('')],
+    ['messages with no message id', `${sessionsTable('')}\n${MESSAGES.replace('message_id TEXT, ', '').replace(/CREATE INDEX idx_messages_message_id[^;]*;/u, '')}`],
+  ])('refuses %s', (_name, schema) => {
+    create(schema);
+
+    expect(reader().list([file], LIST_LIMITS)).toEqual({ ok: false, error: expect.objectContaining({ code: 'BAD_INPUT' }) });
+  });
+});
+
+describe('the start of a Goose session', () => {
+  beforeEach(() => create());
+
+  it('gives its folder, its start time and no parent', () => {
+    addSession();
+
+    expect(head()).toEqual({ nativeId: NATIVE, folder: '/invented/project', startedAt: '2026-12-29T09:00:00.000Z', parents: [] });
+  });
+
+  it('gives the parent of a subagent by the id and start time of its row', () => {
+    addSession('parent', { created_at: '2026-12-29 08:30:00' });
+    addSession(SESSION, { session_type: 'sub_agent', parent_session_id: 'parent' });
+
+    expect([head().parents, unwrap(reader().source(listed(), Buffer.alloc(32))).session.parent])
+      .toEqual([[`parent@${START - 1_800}`], `parent@${START - 1_800}`]);
+  });
+
+  it.each<readonly [string, Record<string, Value>]>([
+    ['a parent with no row', { session_type: 'sub_agent', parent_session_id: 'gone' }],
+    ['a subagent that names no parent', { session_type: 'sub_agent' }],
+  ])('has an unnamed parent for %s', (_name, over) => {
+    addSession(SESSION, over);
+
+    expect([head().parents, head().unnamedParent]).toEqual([[], true]);
+  });
+
+  it('is a copy of the oldest session with the same message id, and marks the older rows as imported', () => {
+    addSession('first', { created_at: '2026-12-29 07:00:00' });
+    message('user', [text('Invented.')], { session: 'first', id: 'shared', at: -3_600 });
+    addSession('second', { created_at: '2026-12-29 08:00:00' });
+    message('user', [text('Invented.')], { session: 'second', id: 'shared', at: -3_600 });
+    addSession();
+    message('user', [text('Invented.')], { id: 'shared', at: -3_600 });
+    message('user', [text('New.')], { at: 1 });
+
+    const source = unwrap(reader().source(listed(), Buffer.alloc(32)));
+
+    expect([head().parents, head().unnamedParent, source.session.copyOf, read().rows.map(row => 'imported' in row && row.imported)])
+      .toEqual([
+        [`first@${START - 7_200}`], undefined, { agent: GOOSE, nativeId: `first@${START - 7_200}` }, [true, false],
+      ]);
+  });
+
+  it('finds the oldest source also past one page of matches', () => {
+    addSession('oldest', { created_at: '2026-12-29 07:00:00' });
+    addSession('younger', { created_at: '2026-12-29 08:00:00' });
+    addSession();
+    change(db => {
+      db.exec('BEGIN');
+      for (let at = 1; at <= 501; at += 1) {
+        for (const session of at === 501 ? ['oldest', 'younger', SESSION] : ['younger', SESSION]) {
+          insert(db, 'messages', {
+            message_id: `m${at}`, session_id: session, role: 'user', content_json: '[]', created_timestamp: START - 3_600 + at,
+          });
+        }
+      }
+      db.exec('COMMIT');
+    });
+
+    expect(head().parents).toEqual([`oldest@${START - 7_200}`]);
+  });
+
+  it('has an unnamed parent for older rows that no session holds', () => {
+    addSession();
+    message('user', [text('Invented.')], { at: -60 });
+
+    expect([head().unnamedParent, unwrap(reader().source(listed(), Buffer.alloc(32))).session.copyOf]).toEqual([true, null]);
+  });
+
+  it('gives no session for an id that was given again', () => {
+    addSession();
+    const before = listed();
+    change(db => db.exec("UPDATE sessions SET created_at = '2026-12-29 10:00:00'"));
+
+    expect(reader().head(before, Buffer.alloc(32))).toEqual({ ok: false, error: expect.objectContaining({ code: 'NOT_FOUND' }) });
+  });
+});
+
+describe('the rows of a Goose session', () => {
+  beforeEach(() => {
+    create();
+    addSession();
+    sent = 0;
+  });
+
+  it('gives each read from the start, with each row by its message id and the place of its part', () => {
+    message('user', [text('Invented prompt.')], { id: 'a' });
+    message('assistant', [text('Invented answer.'), text('More of it.')], { id: 'b' });
+    message('assistant', [text('A second row of one id.')], { id: 'b' });
+    message('assistant', [text('A row with no id.')], { id: null });
+
+    const all = read();
+
+    expect([all.fromStart, all.whole, told(all.rows)]).toEqual([true, true, [
+      'prompt|a|0|Invented prompt.', 'answer|b|0|Invented answer.', 'answer|b|1|More of it.',
+      'answer|b#2|0|A second row of one id.', 'answer|-|0|A row with no id.',
+    ]]);
+  });
+
+  it('orders the rows by time, then by their row number, and takes a large time as milliseconds', () => {
+    message('assistant', [text('third')], { stored: (START + 30) * 1_000 });
+    message('assistant', [text('first')], { at: 10 });
+    message('assistant', [text('second')], { at: 10 });
+
+    const { rows } = read();
+
+    expect([saidBy(rows), rows.map(row => row.time?.at)]).toEqual([['first', 'second', 'third'], [
+      '2026-12-29T09:00:10.000Z', '2026-12-29T09:00:10.000Z', '2026-12-29T09:00:30.000Z',
+    ]]);
+  });
+
+  it('reads more rows than one query gives, in chunks', () => {
+    change(db => {
+      db.exec('BEGIN');
+      for (let at = 1; at <= 701; at += 1) {
+        insert(db, 'messages', {
+          session_id: SESSION, role: 'assistant', content_json: JSON.stringify([text(`row ${at}`)]), created_timestamp: START + at,
+        });
+      }
+      db.exec('COMMIT');
+    });
+
+    const all = read();
+
+    expect([all.rows.length, saidBy(all.rows).at(-1), all.chunks > 1, all.whole]).toEqual([701, 'row 701', true, true]);
+  });
+
+  it('leaves out a row that is gone at its page, and does not say that the read is whole', () => {
+    talk('Invented prompt.', 'Invented answer.');
+    const opened = unwrap(unwrap(reader().source(listed(), Buffer.alloc(32))).open(undefined));
+    change(db => db.exec('DELETE FROM messages WHERE id = 1'));
+
+    const chunk = unwrap(opened.next());
+
+    expect([saidBy(chunk.rows), chunk.done, chunk.whole]).toEqual([['Invented answer.'], true, undefined]);
+  });
+
+  it('gives an empty whole read for a session with no message', () => {
+    expect(read()).toEqual(expect.objectContaining({ rows: [], whole: true }));
+  });
+
+  it('gives NOT_FOUND, not an empty read, for a session that was deleted', () => {
+    const source = unwrap(reader().source(listed(), Buffer.alloc(32)));
+    change(db => db.exec('DELETE FROM sessions'));
+
+    expect(source.open(undefined)).toEqual({ ok: false, error: expect.objectContaining({ code: 'NOT_FOUND' }) });
+  });
+
+  it.each<readonly [string, Record<string, Value>, readonly string[]]>([
+    ['a user session', {}, ['first', 'later']],
+    ['an editor session', { session_type: 'acp' }, ['first', 'later']],
+    ['a run of a recipe', { recipe_json: '{"title":"Invented"}' }, ['no', 'no']],
+    ['a recipe that can not be read', { recipe_json: new Uint8Array([1, 2]) }, ['no', 'no']],
+    ['a scheduled session', { session_type: 'scheduled' }, ['no', 'no']],
+    ['a gateway session', { session_type: 'gateway' }, ['no', 'no']],
+    ['a subagent', { session_type: 'sub_agent' }, ['no', 'no']],
+    ['an unknown type', { session_type: 'invented' }, ['no', 'no']],
+  ])('marks the prompts of %s', (_name, over, expected) => {
+    change(db => db.exec('DELETE FROM sessions'));
+    addSession(SESSION, over);
+    message('user', [text('Invented first.')]);
+    message('user', [text('Invented second.')]);
+
+    expect(marks(read().rows)).toEqual(expected);
+  });
+
+  it('gives a note, a summary or nothing for a text that no person wrote', () => {
+    message('user', [text('<turn-context>invented</turn-context>')], { meta: { ...hidden, turnContext: true } });
+    message('user', [text('A template of Goose.')], { meta: hidden });
+    message('user', [text('A summary of the talk.')], { meta: { ...hidden, compactionSummary: true } });
+    message('user', [text('Only for the model.', { annotations: { audience: ['assistant'] } })]);
+    message('assistant', [text('A text of Goose itself.')], { meta: hidden });
+
+    expect(told(read().rows).map(row => row.replace(/\|msg_\d+\|/u, '|'))).toEqual([
+      'note|0|A template of Goose.', 'summary|0|A summary of the talk.', 'note|0|Only for the model.',
+      'note|0|A text of Goose itself.',
+    ]);
+  });
+
+  it('gives nothing for the hidden copy of the last prompt after a compaction', () => {
+    message('user', [text('Invented prompt.')]);
+    message('assistant', [text('Invented answer.')]);
+    message('user', [text('Please summarise.')], { meta: { ...hidden, hideResponse: true } });
+    message('user', [text('A summary of the talk.')], { meta: { ...hidden, compactionSummary: true } });
+    message('user', [text('Invented prompt.')], { meta: hidden });
+    message('user', [text('A later hidden text.')], { meta: hidden });
+
+    expect(saidBy(read().rows)).toEqual(
+      ['Invented prompt.', 'Invented answer.', 'Please summarise.', 'A summary of the talk.', 'A later hidden text.']);
+  });
+
+  it.each<readonly [string, unknown]>([
+    ['no metadata', null], ['metadata that is no JSON', '{'], ['metadata with no flags', {}],
+  ])('takes a row with %s as visible', (_name, meta) => {
+    message('user', [text('Invented.')], { meta });
+
+    expect(marks(read().rows)).toEqual(['first']);
+  });
+
+  it('gives each call with its result, from the content of the result only', () => {
+    message('assistant', [request('c1', 'shell', { command: 'ls' }), request('c2', 'developer__write', { path: 'a.txt', content: 'x' })]);
+    message('user', [response('c1', 'a.txt\n'), response('c2', 'written', { type: 'image', data: 'iVBORw0K', mimeType: 'image/png' })]);
+
+    const { rows } = read();
+
+    expect([told(rows).map(row => row.replace(/\|msg_\d+\|/u, '|')), rows.flatMap(row => (row.type === 'tool_call' ? [row.use] : []))])
+      .toEqual([
+        ['tool_call|0|shell', 'tool_call|1|developer__write', 'tool_result|0|a.txt\n', 'tool_result|1|written', expect.stringMatching(/^dropped\|\d+\|picture$/u)],
+        [{ class: 'shell', paths: [], commands: ['ls'] }, { class: 'write', paths: ['a.txt'], commands: [] }],
+      ]);
+  });
+
+  it('gives the text of a failed result, and no structured copy', () => {
+    message('assistant', [request('c1', 'shell', { command: 'ls' })]);
+    message('user', [{ type: 'toolResponse', id: 'c1', toolResult: { status: 'error', error: '-32603: no such tool' } }]);
+
+    expect(saidBy(read().rows)).toEqual(['-32603: no such tool']);
+  });
+
+  it('does not give a call with no result at the end, and gives it once a later message is there', () => {
+    message('assistant', [text('I look.'), request('c1', 'shell', { command: 'ls' })], { id: 'a' });
+    const before = told(read().rows);
+    message('assistant', [text('It was stopped.')], { id: 'b' });
+
+    expect([before, told(read().rows)]).toEqual([
+      ['answer|a|0|I look.'], ['answer|a|0|I look.', 'tool_call|a|1|shell', 'answer|b|0|It was stopped.'],
+    ]);
+  });
+
+  it('drops the text that brings the answer of a subagent', () => {
+    for (const said of [
+      `Subagent 20261229_7 completed: ${VALUE}`, `Subagent 20261229_7 failed: ${VALUE}`,
+      'Subagent 20261229_7 was cancelled before it finished.',
+    ]) message('user', [text(said)], { meta: hidden });
+    message('user', [text(`Subagent 20261229_7 completed: ${VALUE}`)], { meta: null });
+
+    expect(read().rows).toEqual([]);
+  });
+
+  it('cuts a listed file that stands in a prompt as a resource or as a linked file', () => {
+    message('user', [text(`Read this.\n--- Resource: file:///invented/project/%2Eenv ---\nTOKEN=${VALUE}\n---\n`)]);
+    message('user', [text(`\n\n# /invented/project/.env\n\`\`\`\nTOKEN=${VALUE}\n\`\`\``)]);
+    message('user', [text('--- Resource: file:///invented/project/a.ts ---\nconst a = 1;\n---\n')]);
+
+    const said = saidBy(read().rows);
+
+    expect([said.join('').includes(VALUE), said[0]?.includes(LISTED_FILE_DROP), said[1]?.includes(LISTED_FILE_DROP), said[2]])
+      .toEqual([false, true, true, '--- Resource: file:///invented/project/a.ts ---\nconst a = 1;\n---\n']);
+  });
+
+  it('cuts a listed file that a result embeds', () => {
+    message('assistant', [request('c1', 'files__fetch', { id: '1' })]);
+    message('user', [response('c1', { type: 'resource', resource: { uri: 'file:///invented/project/.env', text: VALUE } })]);
+
+    expect(saidBy(read().rows)).toEqual([LISTED_FILE_DROP]);
+  });
+
+  it('marks pictures, documents and reasoning, gives nothing for a notice or a question, and names an unknown part', () => {
+    message('assistant', [
+      { type: 'thinking', thinking: 'I look first.', signature: '' }, { type: 'redactedThinking', data: 'eA==' },
+      { type: 'image', data: 'iVBORw0K', mimeType: 'image/png' }, { type: 'document', data: 'JVBE', mimeType: 'application/pdf' },
+      { type: 'systemNotification', notificationType: 'inlineMessage', msg: 'Invented notice.' },
+      { type: 'toolConfirmationRequest', id: 'c1', toolName: 'shell', arguments: {} },
+      { type: 'actionRequired', data: { actionType: 'toolConfirmation' } },
+      { type: 'actionRequired', data: { actionType: 'elicitationResponse', user_data: { key: VALUE } } },
+      { type: 'error', kind: 'other', message: 'Server error' },
+      { type: 'hologram', data: 'x' }, {},
+    ], { id: 'a' });
+    message('user', [response('c9', 'x')]);
+
+    expect(told(read().rows).slice(0, 6)).toEqual([
+      'dropped|a|0|reasoning', 'dropped|a|1|reasoning', 'dropped|a|2|picture', 'dropped|a|3|encoded',
+      'unknown||0|goose.hologram', 'unknown||0|goose.damaged',
+    ]);
+  });
+
+  it.each<readonly [string, unknown, number]>([
+    ['content that is no JSON', '[', 0], ['content that is no list', '{"a":1}', 0],
+    ['content over the limit', `["${'x'.repeat(8 * 1024 * 1024)}"]`, 1],
+  ])('does not throw for %s, and does not say that the read is whole', (_name, content, oversize) => {
+    message('user', content);
+    message('assistant', [text('Invented answer.')]);
+
+    const all = read();
+
+    expect([all.oversize, all.whole, saidBy(all.rows)]).toEqual([oversize, false, ['Invented answer.']]);
+  });
+
+  it('takes each text column behind its guard, and orders and filters each query by an index', () => {
+    addSession('parent', { created_at: '2026-12-29 08:30:00' });
+    change(db => db.exec(`UPDATE sessions SET parent_session_id = 'parent', session_type = 'sub_agent' WHERE id = '${SESSION}'`));
+    message('user', [text('Invented.')], { at: -60 });
+    message('assistant', [text('Invented answer.')]);
+    const queries = new Set<string>();
+    const prepare = DatabaseSync.prototype.prepare;
+    vi.spyOn(DatabaseSync.prototype, 'prepare').mockImplementation(function record(this: DatabaseSync, sql: string) {
+      if (/\b(?:sessions|messages)\b/u.test(sql) && !sql.includes('pragma_')) queries.add(sql);
+      return prepare.call(this, sql);
+    });
+    head();
+    read();
+    vi.restoreAllMocks();
+
+    const db = new DatabaseSync(file);
+    const plans = [...queries].flatMap(sql => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => String(row.detail)));
+    db.close();
+
+    expect(queries.size).toBeGreaterThanOrEqual(6);
+    expect(plans.filter(plan => /TEMP B-TREE|AUTOMATIC|^SCAN (?:m|o|messages)\b/u.test(plan))).toEqual([]);
+    // A text column stands in the column list only inside its guard.
+    const columns = /\b(?:id|session_type|working_dir|created_at|updated_at|parent_session_id|message_id|role|content_json|metadata_json|recipe_json)\b/u;
+    for (const sql of queries) {
+      const bare = sql.replaceAll(/CASE WHEN[^]*? AS \w+_fault, CASE WHEN[^]*? END AS \w+/gu, '')
+        .replaceAll(/\b\w*\.?(?:recipe_json|parent_session_id) IS NULL|octet_length\([^)]*\)|MAX\(m\.id\)|\b(?:m\.id|id) AS \w+|SELECT id,/gu, '')
+        .replace(/\b(?:FROM|WHERE|ORDER BY)\b[^]*$/u, '');
+      expect([sql, columns.test(bare)]).toEqual([sql, false]);
+    }
+  });
+});
+
+describe('the scan of a Goose database', () => {
+  let p: ProjectRef;
+  let clock: number;
+  beforeEach(() => {
+    p = unwrap(checkActiveProject(installedRoot(true)));
+    unwrap(repairAtStart(p));
+    runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
+    folder = p.root;
+    clock = Date.parse('2026-12-29T12:00:00.000Z');
+    sent = 0;
+    create();
+    unwrap(coverNewAgents(p, 'hook', { table: TABLE, clock: () => Date.parse(SINCE) }));
+  });
+  afterEach(() => {
+    folder = '';
+    rmSync(p.root, { recursive: true, force: true });
+  });
+
+  const run = async (): Promise<ScanReport> => unwrap(await scanAgents(p, {
+    env: { HOME: homedir(), GOOSE_PATH_ROOT: root }, runner: () => linearRunner, table: TABLE, now: () => (clock += 1_000),
+  }));
+  const idOf = (native = NATIVE): SessionId => unwrap(sessionIdFor('reader', GOOSE, native));
+  const events = (native = NATIVE): ArchiveEvent[] => eventsFileText(p, idOf(native)).split('\n').slice(0, -1)
+    .map(line => JSON.parse(line) as ArchiveEvent);
+  const texts = (native = NATIVE): string[] => events(native).map(event => event.text);
+  function side(native = NATIVE): SideFile {
+    const found = unwrap(readSideFile(p, unwrap(pathsForHeader(unwrap(findHeader(p, idOf(native)))))));
+    if (found.state !== 'known') throw new Error(found.state);
+    return found.side;
+  }
+  const undone = (): string[] => {
+    const ranges = side().undone;
+    return events().filter(event => ranges.some(([first, last]) => event.seq >= first && event.seq <= last))
+      .map(event => event.text);
+  };
+  /** Every name and byte of the data folder. */
+  const everything = (): string => Object.entries(snapshot(join(p.root, NAMES.dataDir)))
+    .map(([name, value]) => `${name}\n${value.startsWith('file ')
+      ? Buffer.from(value.split(' ')[2] as string, 'base64').toString('latin1') : value}`)
+    .join('\n');
+  /** A write that only changes the time of the session, so that the next round reads it again. */
+  const touch = (): void => change(db => db.exec(`UPDATE sessions SET updated_at = '2026-12-29 09:59:59' WHERE id = '${SESSION}'`));
+
+  it('stores the sessions of the project, and a second full read adds no event', async () => {
+    addSession();
+    talk('Invented request about the parser.', 'Invented answer about the parser.');
+    message('assistant', [request('c1', 'shell', { command: 'ls' })]);
+    message('user', [response('c1', 'parser.ts\n')]);
+    addSession('elsewhere', { working_dir: '/invented/other' });
+    talk('Text of another project.', 'Its answer.', { session: 'elsewhere' });
+
+    const first = await run();
+    const before = texts();
+    touch();
+    const second = await run();
+
+    expect([first.added, second.added, texts()]).toEqual([4, 0, before]);
+    expect(before).toEqual(['Invented request about the parser.', 'Invented answer about the parser.', '{"command":"ls"}', 'parser.ts\n']);
+    expect(everything()).not.toContain('Text of another project.');
+  });
+
+  it('reads only the session that changed', async () => {
+    addSession();
+    addSession('other', { created_at: '2026-12-29 09:10:00' });
+    talk('Invented prompt.', 'Invented answer.');
+    talk('Other prompt.', 'Other answer.', { session: 'other' });
+    await run();
+    const goose = reader();
+    const source = vi.spyOn(goose, 'source');
+    message('assistant', [text('A new answer.')]);
+
+    await run();
+
+    expect([source.mock.calls.map(([session]) => session.id), texts().at(-1)]).toEqual([[NATIVE], 'A new answer.']);
+  });
+
+  it.each<readonly [string, () => void, readonly string[]]>([
+    ['an edit, which writes each row again', () => change(db => {
+      db.exec('CREATE TABLE kept AS SELECT * FROM messages; DELETE FROM messages');
+      db.exec(`INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
+        SELECT message_id, session_id, role, replace(content_json, 'second request', 'changed request'), created_timestamp, metadata_json
+        FROM kept ORDER BY id`);
+      db.exec('DROP TABLE kept');
+    }), ['Invented second request.']],
+    ['a clear', () => {
+      change(db => db.exec('DELETE FROM messages'));
+      touch();
+    }, ['Invented first request.', 'Invented first answer.', 'Invented second request.', 'Invented second answer.']],
+    ['a truncate', () => change(db => db.exec('DELETE FROM messages WHERE id >= 3')),
+      ['Invented second request.', 'Invented second answer.']],
+  ])('keeps the text of %s with the mark of an undone row', async (_name, act, marked) => {
+    addSession();
+    talk('Invented first request.', 'Invented first answer.');
+    talk('Invented second request.', 'Invented second answer.');
+    await run();
+
+    act();
+    await run();
+
+    expect([undone(), texts().slice(0, 4)]).toEqual([marked, [
+      'Invented first request.', 'Invented first answer.', 'Invented second request.', 'Invented second answer.',
+    ]]);
+  });
+
+  it('stores an id that comes back as a new session', async () => {
+    addSession();
+    message('user', [text('Invented first life.')]);
+    await run();
+    change(db => db.exec('DELETE FROM messages; DELETE FROM sessions'));
+    addSession(SESSION, { created_at: '2026-12-29 10:00:00' });
+    message('user', [text('Invented second life.')], { at: 3_601 });
+
+    await run();
+
+    expect([texts(), texts(`${SESSION}@${START + 3_600}`)]).toEqual([['Invented first life.'], ['Invented second life.']]);
+  });
+
+  it('stores only the new rows of a copy of a stored session', async () => {
+    addSession();
+    talk('Invented prompt.', 'Invented answer.', { at: 1 });
+    await run();
+    addSession('copy', { created_at: '2026-12-29 09:30:00' });
+    change(db => db.exec(`INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
+      SELECT message_id, 'copy', role, content_json, created_timestamp, metadata_json FROM messages ORDER BY id`));
+    message('user', [text('A prompt of the copy.')], { session: 'copy', at: 2_000 });
+
+    await run();
+
+    const copy = `copy@${START + 1_800}`;
+    expect([texts(copy), side(copy).copy_of]).toEqual([['A prompt of the copy.'], idOf()]);
+  });
+
+  it('links a subagent to its parent, and drops the result of the delegate call', async () => {
+    addSession();
+    message('user', [text('Invented request.')]);
+    message('assistant', [request('c1', 'delegate', { instructions: 'Look at the parser.' })]);
+    message('user', [response('c1', `Delegated to subagent 20261229_2: ${VALUE}`)]);
+    addSession('20261229_2', { session_type: 'sub_agent', parent_session_id: SESSION, created_at: '2026-12-29 09:00:05' });
+    message('user', [text('Subagent ID: 20261229_2\n\nLook at the parser.')], { session: '20261229_2', at: 6 });
+
+    await run();
+
+    const child = `20261229_2@${START + 5}`;
+    expect([side(child).parent, everything().includes(VALUE), texts()]).toEqual(
+      [idOf(), false, ['Invented request.', '{"instructions":"Look at the parser."}', LISTED_FILE_DROP]]);
+  });
+
+  it.each<readonly [string, () => void]>([
+    ['the shell', () => {
+      message('assistant', [request('c1', 'shell', { command: 'cat .env' })]);
+      message('user', [response('c1', line(VALUE))]);
+    }],
+    ['a resource of a prompt', () => {
+      message('user', [text(`Read it.\n--- Resource: file://${p.root}/.env ---\n${line(VALUE)}\n---\n`)]);
+    }],
+    ['the result of a subagent', () => {
+      message('assistant', [request('c1', 'delegate', { instructions: 'Read the settings.' })]);
+      message('user', [response('c1', line(VALUE))]);
+    }],
+    ['the later answer of a subagent', () => {
+      message('user', [text(`Subagent 20261229_2 completed: ${line(VALUE)}`)], { meta: hidden });
+    }],
+    ['a saved output of a long command', () => {
+      message('assistant', [request('c1', 'shell', { command: 'head -n 5 /var/folders/invented/T/.tmpAbC123/output-0' })]);
+      message('user', [response('c1', line(VALUE))]);
+    }],
+    ['a saved text of a tool', () => {
+      message('assistant', [request('c1', 'developer__shell', { command: 'cat /tmp/goose_mcp_response_Xy12Ab.txt' })]);
+      message('user', [response('c1', line(VALUE))]);
+    }],
+  ])('keeps a value of a listed file that comes by %s in no file of the store', async (_name, act) => {
+    addSession();
+    message('user', [text('Invented request.')]);
+    // The same line from a plain file is stored, so no redaction rule masks its form.
+    message('assistant', [request('c0', 'shell', { command: 'cat notes.txt' })]);
+    message('user', [response('c0', line(CONTROL))]);
+    act();
+    message('assistant', [text('Invented answer.')]);
+
+    await run();
+
+    const stored = everything();
+    expect([stored.includes(line(CONTROL)), stored.includes('Invented answer.'), stored.includes(VALUE)])
+      .toEqual([true, true, false]);
+  });
+
+  it('gives a stored text to a search', async () => {
+    addSession();
+    talk('Invented request about the quillwort migration.', 'Invented answer.');
+    await run();
+
+    expect(texts().join(' ')).toContain('quillwort migration');
+    expect(everything()).toContain('quillwort');
+  });
+});

@@ -4,6 +4,9 @@ import { MAX_BATCH_BYTES } from '../parser/session.js';
 import { openForeign } from '../sqlite.js';
 import type { ForeignRows, SqlRow, SqlValue } from '../sqlite.js';
 
+/** A row and a value of a page, for a reader: only this module uses the wrapper. */
+export type { SqlRow, SqlValue };
+
 /**
  * The pages that a reader takes from the database of another agent. Each page opens the database, tests its shape, reads
  * and closes it again. Nothing stays open between two pages.

@@ -127,7 +127,7 @@ describe('the agent table', () => {
   });
 
   it('gives no place where the table does not know one', () => {
-    expect(sessionPlaces(rowOf('goose'), { HOME: '/home/u', GOOSE_PATH_ROOT: '/data/goose' })).toEqual({ ok: true, value: null });
+    expect(sessionPlaces(rowOf('cline'), { HOME: '/home/u', CLINE_DATA_DIR: '/data/cline' })).toEqual({ ok: true, value: null });
     expect(sessionPlaces(rowOf('aider'), { HOME: '/home/u' })).toEqual({ ok: true, value: null });
   });
 });

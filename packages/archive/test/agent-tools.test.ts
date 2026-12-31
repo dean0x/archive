@@ -141,6 +141,10 @@ describe('the tool tables', () => {
       pi: ['bash', 'read', 'write', 'edit', 'grep', 'find', 'ls'],
       'kimi-code': ['Bash', 'Read', 'Write', 'Edit', 'Grep', 'Glob', 'Agent'],
       cline: ['read_files', 'run_commands', 'file'],
+      goose: [
+        'shell', 'write', 'edit', 'tree', 'read_image', 'developer__shell', 'developer__write', 'developer__edit',
+        'developer__tree', 'developer__read_image',
+      ],
       'qwen-code': [
         'run_shell_command', 'monitor', 'read_file', 'zoom_image', 'write_file', 'edit', 'notebook_edit', 'grep_search',
         'glob', 'list_directory', 'advisor', 'agent', 'ask_user_question', 'ask_user_question_async', 'autofix_pr',
@@ -264,7 +268,17 @@ describe('the tool tables', () => {
           ),
         },
       },
-      goose: noTable, crush: noTable,
+      goose: {
+        version: '1',
+        tools: Object.fromEntries(['', 'developer__'].flatMap(prefix => [
+          [`${prefix}shell`, { class: 'shell', commands: 'command' }],
+          [`${prefix}write`, { class: 'write', paths: { field: 'path' } }],
+          [`${prefix}edit`, { class: 'write', paths: { field: 'path' } }],
+          [`${prefix}tree`, { class: 'other', paths: { field: 'path' } }],
+          [`${prefix}read_image`, { class: 'read', paths: { field: 'source' } }],
+        ])),
+      },
+      crush: noTable,
       aider: noTable, 'copilot-cli': noTable,
     };
 

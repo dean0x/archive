@@ -6,6 +6,7 @@ import { listSourceDir, readSourceFirstLine, statPath } from '../fsx.js';
 import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
 import type { FormSource } from './form.js';
 import { GEMINI_READER, geminiBesideFiles, geminiSource, readGeminiSession } from './gemini.js';
+import { GOOSE_READER, gooseSource, listGooseSessions, readGooseSession } from './goose.js';
 import { KIMI_READER, kimiBesideFiles, kimiFile, kimiSource, readKimiSession } from './kimi.js';
 import { PI_READER, piSessionId, piSource, readPiSession } from './pi.js';
 import { QWEN_READER, qwenFile, qwenSource, readQwenSession } from './qwen.js';
@@ -358,8 +359,40 @@ const geminiReader = (agent: AgentKey): AgentReader => ({
   tooLarge: () => undefined,
 });
 
+const gooseReader = (agent: AgentKey): AgentReader => ({
+  agent,
+  version: GOOSE_READER,
+  watched: places => places.flatMap(place => [place, `${place}-wal`]),
+  list(places, limits) {
+    const sessions: ListedSession[] = [];
+    let limited = false;
+    for (const path of places) {
+      const listed = listGooseSessions(path, limits.files - sessions.length);
+      if (!listed.ok) return listed;
+      sessions.push(...listed.value.sessions.map(({ id, signal, bytes, changedMs }) =>
+        ({ id, files: [{ path, name: 'main', place: path, size: bytes, mtimeMs: changedMs, signal }] })));
+      limited ||= listed.value.limited;
+    }
+    return ok({ sessions, limited });
+  },
+  head({ id, files: [file] }) {
+    if (file === undefined) return err('BAD_INPUT');
+    const session = readGooseSession(file.path, id);
+    if (!session.ok) return session;
+    const { nativeId, cwd, startedAt, parent, copyOf, unnamedParent } = session.value;
+    const parents = [...new Set([parent, copyOf])].flatMap(one => (one === null || one === nativeId ? [] : [one]));
+    return ok({ nativeId, folder: cwd, startedAt, parents, ...(unnamedParent ? { unnamedParent: true as const } : {}) });
+  },
+  source({ id, files: [file] }) {
+    return file === undefined ? err('BAD_INPUT') : gooseSource({ file: file.path, id });
+  },
+  // A database is not compressed, so no read refuses one for its size.
+  tooLarge: () => undefined,
+});
+
 const READERS = [
   ['codex', codexReader], ['pi', piReader], ['kimi-code', kimiReader], ['qwen-code', qwenReader], ['gemini-cli', geminiReader],
+  ['goose', gooseReader],
 ] as const;
 
 export const AGENT_READERS: readonly AgentReader[] = Object.freeze(READERS.flatMap(([name, make]) => {

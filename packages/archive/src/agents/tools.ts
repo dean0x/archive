@@ -127,6 +127,15 @@ const TABLES: ReadonlyMap<string, ToolTable> = new Map([
       'write_todos',
     ], { class: 'other' }),
   ])],
+  // The built-in tools, with and without the name of their extension, which older rows have. Each other tool stays
+  // `unknown`.
+  ['goose', table('1', ['', 'developer__'].flatMap((prefix): ReadonlyArray<readonly [string, ToolEntry]> => [
+    [`${prefix}shell`, { class: 'shell', commands: 'command' }],
+    ...entries([`${prefix}write`, `${prefix}edit`], { class: 'write', paths: { field: 'path' } }),
+    // A list of names reads no content.
+    [`${prefix}tree`, { class: 'other', paths: { field: 'path' } }],
+    [`${prefix}read_image`, { class: 'read', paths: { field: 'source' } }],
+  ]))],
   ['cline', table('1', [
     ['read_files', { class: 'read', paths: { field: 'files', of: 'path' } }],
     ['run_commands', { class: 'shell', commands: 'commands' }],

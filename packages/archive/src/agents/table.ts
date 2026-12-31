@@ -59,9 +59,10 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
     active: false,
   },
   {
-    key: 'goose', product: 'Goose', variables: [unknownLayout('GOOSE_PATH_ROOT')],
-    place: ['.local/share/goose/sessions/sessions.db'], class: 2, wayOut: 'instructions', mcp: 'insert', hook: 'none',
-    active: false,
+    key: 'goose', product: 'Goose',
+    variables: [at('GOOSE_PATH_ROOT', 'data/sessions/sessions.db'), at('XDG_DATA_HOME', 'goose/sessions/sessions.db')],
+    place: ['.local/share/goose/sessions/sessions.db'], emptyIsUnset: true, class: 2, wayOut: 'instructions', mcp: 'insert',
+    hook: 'none', active: false,
   },
   {
     key: 'pi', product: 'Pi',

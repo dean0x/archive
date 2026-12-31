@@ -44,6 +44,8 @@ const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
   ['codex', /(?:^|\.)(?:wait|wait_agent|close_agent|resume_agent)$/u],
   ['gemini-cli', /^read_background_output$/u],
   ['kimi-code', /^TaskOutput$/u],
+  // A subagent of Goose. Its answer comes in the result or in a later message.
+  ['goose', /(?:^|__)delegate$/u],
 ]);
 // The files and folders in which an agent saves the output of a tool or of a command, also the session files that a
 // program tells its model to read, which hold each output. No argument binds such a file to the call that made the
@@ -80,6 +82,15 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)\.qwen\/projects(?:\/[^/]+(?:\/(?:chats|subagents|[^/*?[{]*[*?[{][^/]*)(?:\/.*)?)?)?$/u,
     /(?:^|\/)projects\/(?:-|[a-z]--)[^/]*\/(?:chats|subagents)(?:\/|$)/u,
     /(?:^|\/)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl(?!\.?[\w-])/u,
+  ]],
+  ['goose', [
+    // `<temporary folder>/goose_mcp_response_<6 characters>.txt`: a text of a tool over the limit of Goose.
+    /(?:^|\/)goose_(?:mcp_response_|[^/*?[{]*[*?[{])/u,
+    // `<temporary folder>/.tmp<6 characters>/output-<number>`: the whole output of a long command.
+    /(?:^|\/)\.tmp(?:[0-9a-z]{6}|[^/*?[{]*[*?[{][^/]*)\/(?:output-|[^/*?[{]*[*?[{])/u,
+    /(?:^|\/)\.tmp[0-9a-z]{6}$/u,
+    // The folder of the database, which holds each output, and of the old session files.
+    /(?:^|\/)goose\/sessions(?:\/|$)/u,
   ]],
   ['gemini-cli', [
     // `.gemini/tmp/<project>/tool-outputs/session-<id>/<tool>_<call id>.txt`
