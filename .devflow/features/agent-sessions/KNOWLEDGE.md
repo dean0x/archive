@@ -200,7 +200,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 # <name>: codex, pi-kimi, qwen-gemini
 ```
 
-**Which rows are active**: `packages/archive/test/probe/results.json` has one entry for each agent with five checks (`form`, `typed`, `change`, `wake`, `wayOut`). Only a probe run with `ARCHIVE_PROOF_WRITE=1` writes it (`tests/helpers/probe-results.ts`). Never edit it by hand. A row is active only with five passes at the version in its `proof`, and `agent-decision.test.ts` compares both. To write it, run all six files on one day, one after the other, with no `-t`: a test that did not run is a `fail`.
+**Which rows are active**: `packages/archive/test/probe/results.json` has one entry for each agent with five checks (`form`, `typed`, `change`, `wake`, `wayOut`). Only a probe run with `ARCHIVE_PROOF_WRITE=1` writes it (`tests/helpers/probe-results.ts`). Never edit it by hand. A row is active only with five passes at the version in its `proof`, and `agent-decision.test.ts` compares both. A new entry names its reader code (`code`); run `npm run probes:check` before a release. To write it, run all six files on one day, one after the other, with no `-t`: a test that did not run is a `fail`.
 
 `ARCHIVE_PROOF_DIR=<folder>` keeps the run, with its session files and installed programs. A folder can be used again after a new build. `forms.probe.ts` holds the OpenCode and Cline facts. A server probe runs a copy of the built bin with one agent active (`tests/helpers/active-bin.ts`); `shop` in `tests/helpers/probe-shop.ts` sets up its projects for any agent. `tests/helpers/acp.ts`, `kimi-server.ts` and `pi-rpc.ts` drive the programs. One Codex probe test (injected messages) failed once in two runs because a sub-agent report came late.
 

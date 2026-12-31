@@ -39,6 +39,8 @@ A normal perf run asserts only a wide hang bound for the hook latency, redaction
 
 Each package has its own version and changelog. You can release either package first.
 
+Before a release, run `npm run probes:check` after `npm run build`. It reads the results of the probes of the real agent programs and prints two lists. The first list holds the agents whose reader code changed after their pass. If an active agent is in it, the command ends with exit code 1. Run the probes of that agent again before the release. The second list holds the agents whose pass names no reader code.
+
 1. Set the version in the package manifest and update `package-lock.json` in a release PR.
 2. Add a `## [X.Y.Z] - YYYY-MM-DD` section to that package's `CHANGELOG.md`. Keep `## [Unreleased]` empty.
 3. After the PR merges, tag the merged commit on `main` with `archive-vX.Y.Z` or `curation-vX.Y.Z`.

@@ -14,7 +14,8 @@
     "test:perf": "vitest run --config vitest.perf.config.ts",
     "pregen:rules": "npm run build --workspace @internal/contract",
     "gen:rules": "node packages/archive/scripts/port-gitleaks.ts",
-    "gen:rules:check": "npm run gen:rules -- --check"
+    "gen:rules:check": "npm run gen:rules -- --check",
+    "probes:check": "node scripts/probes-check.ts"
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "2.5.0",
