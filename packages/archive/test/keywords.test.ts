@@ -171,6 +171,31 @@ describe('the span finder with the keyword pass', () => {
     expect(agree(texts)).toBeGreaterThan(0);
   });
 
+  // The old search uses the same word lists, so only a span written here shows that a word is missing. In each text one
+  // word calls its step. 'api_key', 'apikey' and 'private_key' hold 'key', so none of them can call a step alone.
+  const token = 'Zq8vLm2Xr7Tn4Wc9Hd5Bj1Fs6Gp3Yk0U';
+  it.each([
+    ['-----begin ', '-----BEGIN PRIVATE KEY-----\nAAAA', 'private-key', 0, 32],
+    ['authorization', 'Authorization: abc123', 'auth-header', 15, 21],
+    ['x-api-key', 'x-api-key: abc123', 'auth-header', 11, 17],
+    ['cookie', 'Cookie: abc123', 'auth-header', 8, 14],
+    ['bearer', 'Bearer abc123', 'auth-header', 7, 13],
+    ['basic', 'Basic abc123', 'auth-header', 6, 12],
+    ['=', `value=${token}`, 'high-entropy', 6, 38],
+    [':', `value: ${token}`, 'high-entropy', 7, 39],
+    ['key', `key ${token}`, 'high-entropy', 4, 36],
+    ['secret', `secret ${token}`, 'high-entropy', 7, 39],
+    ['token', `token ${token}`, 'high-entropy', 6, 38],
+    ['password', `password ${token}`, 'high-entropy', 9, 41],
+    ['passwd', `passwd ${token}`, 'high-entropy', 7, 39],
+    ['credential', `credential ${token}`, 'high-entropy', 11, 43],
+    ['auth', `auth ${token}`, 'high-entropy', 5, 37],
+    ['://', 'https://user:pass@host.invalid', 'url-userinfo', 8, 17],
+    ['eyj', 'id eyJa.bcd.efg', 'jwt', 3, 15],
+  ])('runs the step that the word %j calls', (_word, text, ruleId, start, end) => {
+    expect(unwrap(LINEAR(text))).toEqual([{ ruleId, start, end }]);
+  });
+
   it('never runs a rule with no keyword', () => {
     const bare: GitleaksRule = {
       id: 'bare-rule', target: 'text', source: 'zzqq[0-9]{4}', keywords: [], secretGroup: 'first', entropy: 0,
