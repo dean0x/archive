@@ -43,14 +43,17 @@ function installed() {
   };
   const recorded = (): readonly string[] =>
     (existsSync(record) ? readFileSync(record, 'utf8').split('\n').filter(line => line !== '') : []);
-  /** The report of `doctor`, without the values that differ from one project to the next. */
+  /**
+   * The report of `doctor`, without the values that differ from one project to the next. The size is one of them: a
+   * lesson worker that starts before the capture worker has made the state of a new store logs one line.
+   */
   const doctor = async (): Promise<string> => {
     await workersEnded();
     const found = run(['doctor']);
     expect(found).toMatchObject({ status: 0, stderr: '' });
     return found.stdout.replaceAll(root, 'ROOT').replaceAll(home, 'HOME')
       .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gu, 'ID')
-      .replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/gu, 'TIME');
+      .replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/gu, 'TIME').replace(/"bytes": \d+/gu, '"bytes": SIZE');
   };
   return { run, store, hook, recorded, doctor };
 }
