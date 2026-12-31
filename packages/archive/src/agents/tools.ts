@@ -21,8 +21,11 @@ export interface ToolEntry {
   readonly paths?: { readonly field: string; readonly of?: string };
   /** The argument with a command or a list of commands. */
   readonly commands?: string;
-  /** The argument is a patch in free text, never JSON. Its header lines name the files. */
-  readonly patch?: true;
+  /**
+   * The argument is a patch in free text, never JSON, or with a name, the field that holds that text. Its header lines
+   * name the files.
+   */
+  readonly patch?: true | string;
 }
 
 export interface ToolTable {
@@ -66,9 +69,20 @@ const TABLES: ReadonlyMap<string, ToolTable> = new Map([
     ['exec_command', { class: 'shell', commands: 'cmd' }],
     ['apply_patch', { class: 'write', patch: true }],
   ])],
-  ['opencode', table('1', [
+  // The tools of the 1.x line. `lsp`, `execute` and each tool of an MCP server stay `unknown`.
+  ['opencode', table('2', [
     ['bash', { class: 'shell', commands: 'command' }],
     ['read', { class: 'read', paths: { field: 'filePath' } }],
+    ...entries(['write', 'edit'], { class: 'write', paths: { field: 'filePath' } }),
+    ['apply_patch', { class: 'write', patch: 'patchText' }],
+    // A search can leave out its path and its filter, and its filter can name a file too. With no filter, each text of
+    // the call is judged.
+    ['grep', { class: 'read', paths: { field: 'include' } }],
+    // A list of names reads no content.
+    ['glob', { class: 'other', paths: { field: 'path' } }],
+    ...entries(
+      ['invalid', 'plan_exit', 'question', 'skill', 'task', 'todowrite', 'webfetch', 'websearch'], { class: 'other' },
+    ),
   ])],
   ['pi', table('2', [
     ['bash', { class: 'shell', commands: 'command' }],
@@ -186,8 +200,8 @@ function argumentsOf(args: unknown): Fields | undefined {
 }
 
 function readUse(entry: ToolEntry, args: unknown): ToolUse | undefined {
-  if (entry.patch === true) {
-    const files = patchFiles(args);
+  if (entry.patch !== undefined) {
+    const files = patchFiles(entry.patch === true ? args : argumentsOf(args)?.[entry.patch]);
     return files === undefined ? undefined : { class: entry.class, paths: files, commands: [] };
   }
   const fields = argumentsOf(args);

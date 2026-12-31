@@ -46,6 +46,8 @@ const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
   ['kimi-code', /^TaskOutput$/u],
   // A subagent of Goose. Its answer comes in the result or in a later message.
   ['goose', /(?:^|__)delegate$/u],
+  // A subagent of OpenCode. Its answer comes in the result or, from the background, in a later message.
+  ['opencode', /^task$/u],
 ]);
 // The files and folders in which an agent saves the output of a tool or of a command, also the session files that a
 // program tells its model to read, which hold each output. No argument binds such a file to the call that made the
@@ -91,6 +93,17 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)\.tmp[0-9a-z]{6}$/u,
     // The folder of the database, which holds each output, and of the old session files.
     /(?:^|\/)goose\/sessions(?:\/|$)/u,
+  ]],
+  ['opencode', [
+    // The data folder: `tool-output/tool_<id>` holds the whole text of a long output, and `storage/` the old session files.
+    /(?:^|\/)opencode\/(?:tool-output|storage)(?:\/|$)/u,
+    /(?:^|\/)tool-output\/(?:tool_|[^/*?[{]*[*?[{])/u,
+    /(?:^|\/)tool_[0-9a-f]{12}[0-9a-z]{14}(?!\.?[\w-])/u,
+    // The database holds each output, and so does its log.
+    /(?:^|\/)opencode(?:-[\w.-]+)?\.db(?:-wal)?(?!\.?[\w-])/u,
+    /(?:^|\/)opencode[^/*?[{]*[*?[{][^/]*\.db/u,
+    // The data folder itself, and a glob in it.
+    /(?:^|\/)share\/opencode(?:\/[^/*?[{]*[*?[{].*)?$/u,
   ]],
   ['gemini-cli', [
     // `.gemini/tmp/<project>/tool-outputs/session-<id>/<tool>_<call id>.txt`

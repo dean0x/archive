@@ -63,7 +63,16 @@ const ENV_READS: ReadonlyArray<readonly [AgentKey, Readonly<Record<string, reado
       patch('*** Delete File: .env'), patch('*** Update File: notes.txt', '*** Move to: .env', '@@', ` KEY=${VALUE}`),
     ],
   }],
-  [OPENCODE, { bash: [{ command: 'cat .env', description: 'Show the file' }], read: [{ filePath: '/work/.env' }] }],
+  [OPENCODE, {
+    bash: [{ command: 'cat .env', description: 'Show the file' }],
+    read: [{ filePath: '/work/.env' }],
+    write: [{ filePath: '/work/.env', content: `KEY=${VALUE}` }],
+    edit: [{ filePath: '/work/.env', oldString: 'KEY=', newString: `KEY=${VALUE}` }],
+    apply_patch: [{ patchText: patch('*** Update File: app/.env', '@@', `-KEY=${VALUE}`, '+KEY=x') }],
+    grep: [{ pattern: 'KEY', include: '.env*' }, { pattern: 'KEY', path: '.env', include: '*.ts' }],
+    glob: [{ pattern: '*', path: '.env' }],
+    ...otherSamples('invalid', 'plan_exit', 'question', 'skill', 'task', 'todowrite', 'webfetch', 'websearch'),
+  }],
   [PI, {
     bash: [{ command: 'cat .env' }],
     read: [{ path: '/work/.env' }, { path: '@.env' }],
@@ -137,7 +146,11 @@ describe('the tool tables', () => {
       .map(key => [key, [...toolTableOf(agent(key)).tools.keys()]] as const)
       .filter(([, tools]) => tools.length > 0);
     expect(Object.fromEntries(rows)).toEqual({
-      codex: ['exec_command', 'apply_patch'], opencode: ['bash', 'read'],
+      codex: ['exec_command', 'apply_patch'],
+      opencode: [
+        'bash', 'read', 'write', 'edit', 'apply_patch', 'grep', 'glob', 'invalid', 'plan_exit', 'question', 'skill', 'task',
+        'todowrite', 'webfetch', 'websearch',
+      ],
       pi: ['bash', 'read', 'write', 'edit', 'grep', 'find', 'ls'],
       'kimi-code': ['Bash', 'Read', 'Write', 'Edit', 'Grep', 'Glob', 'Agent'],
       cline: ['read_files', 'run_commands', 'file'],
@@ -195,8 +208,19 @@ describe('the tool tables', () => {
         tools: { exec_command: { class: 'shell', commands: 'cmd' }, apply_patch: { class: 'write', patch: true } },
       },
       opencode: {
-        version: '1',
-        tools: { bash: { class: 'shell', commands: 'command' }, read: { class: 'read', paths: { field: 'filePath' } } },
+        version: '2',
+        tools: {
+          bash: { class: 'shell', commands: 'command' },
+          read: { class: 'read', paths: { field: 'filePath' } },
+          ...named({ class: 'write', paths: { field: 'filePath' } }, 'write', 'edit'),
+          apply_patch: { class: 'write', patch: 'patchText' },
+          grep: { class: 'read', paths: { field: 'include' } },
+          glob: { class: 'other', paths: { field: 'path' } },
+          ...named(
+            { class: 'other' },
+            'invalid', 'plan_exit', 'question', 'skill', 'task', 'todowrite', 'webfetch', 'websearch',
+          ),
+        },
       },
       pi: {
         version: '2',
