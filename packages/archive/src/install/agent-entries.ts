@@ -10,7 +10,9 @@ import type { AgentRow, AgentTable } from '../agents/table.js';
 import { statPath } from '../fsx.js';
 import { workFoldersOf } from '../git.js';
 import { isManagedOnDisk } from '../project.js';
-import { agentHookCommand, hookParts, insideRoot, shellQuote, storedAgentHookParts } from './hook-command.js';
+import {
+  AGENT_HOOK_TIMEOUT_MS, agentHookCommand, hookParts, insideRoot, shellQuote, storedAgentHookParts,
+} from './hook-command.js';
 import type { HookCommandParts, HookCommandSource } from './hook-command.js';
 import { isInstalled } from './install.js';
 import { hasLivingProject, isListed, readMachineFile, removeEntry, setEntry, unlistProject } from './machine-file.js';
@@ -146,7 +148,10 @@ const argsOf = (entry: string, agent: string): readonly string[] => [entry, 'mcp
 
 /** The exact text of our value, for an insert and for the machine file. */
 function ourText(kind: Kind, ours: Ours, agent: string): string {
-  if (kind === 'hook') return JSON.stringify({ hooks: [{ type: 'command', command: agentHookCommand(ours, agent) }] });
+  if (kind === 'hook') {
+    const hook = { type: 'command', command: agentHookCommand(ours, agent), timeout: AGENT_HOOK_TIMEOUT_MS };
+    return JSON.stringify({ hooks: [hook] });
+  }
   const env = isEmpty(ours.env) ? {} : { env: ours.env };
   return JSON.stringify({ command: ours.node, args: argsOf(ours.entry, agent), ...env });
 }

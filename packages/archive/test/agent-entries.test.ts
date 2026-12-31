@@ -102,8 +102,9 @@ const setUp = (over: Parameters<typeof options>[0] = {}, p = project) => states(
 
 const mcpValue = (key: string, nodePath = node) => ({ command: nodePath, args: [entry, 'mcp', '--agent', key] });
 const mcpText = (key: string, nodePath = node) => JSON.stringify(mcpValue(key, nodePath));
+/** The agents read `timeout` in milliseconds here, and we give a start hook five seconds. */
 const hookValue = (key: string, nodePath = node) =>
-  ({ hooks: [{ type: 'command', command: `'${nodePath}' '${entry}' hook SessionStart --agent ${key}` }] });
+  ({ hooks: [{ type: 'command', command: `'${nodePath}' '${entry}' hook SessionStart --agent ${key}`, timeout: 5_000 }] });
 /** Every file below the scratch home, with its bytes. */
 const snapshot = (): Record<string, string> => Object.fromEntries(
   readdirSync(home, { recursive: true, encoding: 'utf8', withFileTypes: true }).filter(found => !found.isDirectory())

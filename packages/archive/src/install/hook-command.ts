@@ -7,6 +7,12 @@ import { statPath } from '../fsx.js';
 /** The time limit of every hook entry, in seconds (Claude Code reads the field in seconds). */
 export const HOOK_TIMEOUT_SECONDS = 5;
 
+/**
+ * The same limit for the start hook in another agent, in milliseconds. Gemini CLI reads the field in milliseconds. Qwen
+ * Code reads it in seconds, but a value of 1,000 or more as milliseconds, which also older versions of it do.
+ */
+export const AGENT_HOOK_TIMEOUT_MS = HOOK_TIMEOUT_SECONDS * 1_000;
+
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const UNSAFE_DISPLAY = /[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 // The cache folder of `npx`. A path in it can vanish at any time.
