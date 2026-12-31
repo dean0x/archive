@@ -4,7 +4,9 @@ import type { BigIntStats } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
-import { descriptorStat, inspectPrivate, inspectSource, openFileDescriptors, readPrivateHead, sameFile } from './fsx.js';
+import {
+  descriptorStat, inspectPrivate, inspectSource, openFileDescriptors, readPrivateHead, readSourceHead, sameFile,
+} from './fsx.js';
 
 function sqliteError(cause: unknown): Result<never> {
   if (typeof cause === 'object' && cause !== null && 'errcode' in cause && typeof cause.errcode === 'number') {
@@ -198,6 +200,10 @@ export interface OpenOptions {
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0');
 const HEADER_BYTES = 20;
 
+/** True for the start of a database file, long enough to hold the write and read versions at bytes 18 and 19. */
+const hasHeader = (head: Buffer): boolean =>
+  head.length >= HEADER_BYTES && head.subarray(0, SQLITE_MAGIC.length).equals(SQLITE_MAGIC);
+
 function attempt<T>(run: () => Result<T>): Result<T> {
   try {
     return run();
@@ -355,13 +361,34 @@ export interface ForeignDatabase {
 }
 
 /**
+ * Only a database with a write-ahead log is read: its header has 2 as write and as read version. In another journal mode
+ * a program can write pages of an open transaction into the main file, also with no lock that a reader can see. An empty
+ * file has no header and no rows. The descriptor of this read is closed before SQLite opens the file, because a later
+ * close would drop the locks of the process on it.
+ */
+function writeAheadLogOnly(path: string): Result<void> {
+  const head = readSourceHead(path, HEADER_BYTES);
+  if (!head.ok) {
+    // The file passed its checks a moment ago, so a refusal here is a change under the read.
+    const { code } = head.error;
+    return code === 'UNTRUSTED_FILE' || code === 'NOT_FOUND' ? err('LOCK_BUSY') : head;
+  }
+  if (head.value.length === 0) return ok(undefined);
+  if (!hasHeader(head.value)) return err('BAD_INPUT');
+  return head.value[18] === 2 && head.value[19] === 2 ? ok(undefined) : err('UNTRUSTED_FILE');
+}
+
+/**
  * Open the database of another program for reading only. No file of its folder is made, changed or deleted. It must be a
  * file of this user with one link, and so must each of its `-wal`, `-shm` and `-journal` files that is there. A missing
- * database gives `NOT_FOUND`, and a database that can not be read now gives `LOCK_BUSY`.
+ * database gives `NOT_FOUND`, and a database that can not be read now gives `LOCK_BUSY`. A database in a journal mode
+ * without a write-ahead log gives `UNTRUSTED_FILE`, and no lock on it is asked for.
  */
 export function openForeign(path: string): Result<ForeignDatabase> {
   const before = foreignState(path);
   if (!before.ok) return before;
+  const mode = writeAheadLogOnly(path);
+  if (!mode.ok) return mode;
   const address = foreignAddress(path, before.value);
   if (!address.ok) return address;
   const { url, immutable } = address.value;
@@ -374,6 +401,12 @@ export function openForeign(path: string): Result<ForeignDatabase> {
   const close = (): Result<void> => attempt(() => { db.close(); return ok(undefined); });
   try {
     db.exec('PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY');
+    // The program can change its journal mode after the read of the header. `stillReadable` sees that for an immutable
+    // read, and the read with a log asks the connection.
+    if (!immutable && db.prepare('PRAGMA journal_mode').get()?.journal_mode !== 'wal') {
+      close();
+      return err('LOCK_BUSY');
+    }
   } catch (cause) {
     close();
     return foreignError(cause);
@@ -396,7 +429,7 @@ function rollbackJournalOnly(path: string): Result<void> {
   const head = readPrivateHead(path, HEADER_BYTES);
   if (!head.ok) return head;
   if (head.value.length === 0) return ok(undefined);
-  if (head.value.length < HEADER_BYTES || !head.value.subarray(0, SQLITE_MAGIC.length).equals(SQLITE_MAGIC)) return err('IO_ERROR');
+  if (!hasHeader(head.value)) return err('IO_ERROR');
   return head.value[18] === 1 && head.value[19] === 1 ? ok(undefined) : err('UNTRUSTED_FILE');
 }
 

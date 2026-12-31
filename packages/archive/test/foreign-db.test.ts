@@ -38,6 +38,8 @@ const SETS: readonly TableSet[] = [{ item: ['id', 'gen', 'body'] }];
 const items = (): PageQuery => ({ sql: 'SELECT id, gen, body FROM item ORDER BY id' });
 const folder = (name = 'foreign'): string => mkdtempSync(join(homedir(), `${name}-`));
 
+const wait = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+
 /** A closed database of another program, with a normal file mode. */
 function database(journal: 'wal' | 'delete', sql = `${TABLE}${ROWS(3)}`, dir = folder()): string {
   const path = join(dir, 'other.db');
@@ -47,6 +49,9 @@ function database(journal: 'wal' | 'delete', sql = `${TABLE}${ROWS(3)}`, dir = f
   settle(path);
   return path;
 }
+
+/** A database that has no write-ahead log: the form that is not read. */
+const rollbackDatabase = (sql?: string): string => database('delete', sql);
 
 const read = (path: string) => readDatabasePage(path, SETS, items);
 const ids = (path: string): number[] => unwrap(read(path)).rows.map(row => Number(row.id));
@@ -98,9 +103,94 @@ function readWithoutChange(path: string) {
 const idsOf = (result: ReturnType<typeof read>): number[] => unwrap(result).rows.map(row => Number(row.id));
 const sidecars = (path: string): string[] => readdirSync(join(path, '..')).sort();
 
+describe('only a database with a write-ahead log is read', () => {
+  it.each(['delete', 'truncate', 'persist', 'memory', 'off'])('gives no row of the open write in mode %s', mode => {
+    const path = rollbackDatabase(`${TABLE}BEGIN;${ROWS(2_000)}COMMIT;`);
+    const program = new DatabaseSync(path);
+    try {
+      program.exec(`PRAGMA journal_mode = ${mode}; PRAGMA cache_size = 1; BEGIN IMMEDIATE`);
+      program.exec('UPDATE item SET gen = 1');
+      // The program thinks for a moment inside its transaction, so its file is not new any more.
+      wait(120);
+      const query = vi.fn(items);
+
+      expect(readDatabasePage(path, SETS, query)).toEqual(err('UNTRUSTED_FILE'));
+
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      program.close();
+    }
+  });
+
+  it('gives the rows from before an open write of a database with a log', () => {
+    const path = database('wal');
+    const program = new DatabaseSync(path);
+    try {
+      program.exec('PRAGMA cache_size = 1; BEGIN IMMEDIATE; UPDATE item SET gen = 1');
+      wait(120);
+
+      expect(unwrap(read(path)).rows.map(row => Number(row.gen))).toEqual([0, 0, 0]);
+    } finally {
+      program.close();
+    }
+  });
+
+  it('asks for no lock on a database in another journal mode', () => {
+    const path = rollbackDatabase();
+    const program = new DatabaseSync(path);
+    try {
+      program.exec('BEGIN EXCLUSIVE');
+
+      expect(readWithoutChange(path)).toEqual(err('UNTRUSTED_FILE'));
+    } finally {
+      program.close();
+    }
+  });
+
+  it.each<readonly [string, number, number]>([
+    ['the write version of another mode', 1, 2],
+    ['the read version of another mode', 2, 1],
+    ['a later version', 3, 3],
+  ])('refuses a header with %s', (_name, write, readVersion) => {
+    const path = database('wal');
+    const bytes = readFileSync(path);
+    bytes.set([write, readVersion], 18);
+    writeFileSync(path, bytes);
+    settle(path);
+    expect(read(path)).toEqual(err('UNTRUSTED_FILE'));
+  });
+
+  it('gives BAD_INPUT for a header that is cut', () => {
+    const path = database('wal');
+    truncateSync(path, 19);
+    settle(path);
+    expect(read(path)).toEqual(err('BAD_INPUT'));
+  });
+
+  it('gives no row when the program leaves its log before the open', () => {
+    const path = database('wal');
+    const program = new DatabaseSync(path);
+    program.exec('PRAGMA wal_autocheckpoint = 0; UPDATE item SET gen = 1');
+    const real = DatabaseSync.prototype.exec;
+    const change = vi.spyOn(DatabaseSync.prototype, 'exec').mockImplementationOnce(function (this: DatabaseSync, sql) {
+      program.close();
+      const other = new DatabaseSync(path);
+      other.exec('PRAGMA journal_mode = delete');
+      other.close();
+      settle(path);
+      real.call(this, sql);
+    });
+    const query = vi.fn(items);
+
+    expect(readDatabasePage(path, SETS, query)).toEqual(err('LOCK_BUSY'));
+
+    expect([change.mock.calls.length > 0, query.mock.calls.length]).toEqual([true, 0]);
+  });
+});
+
 describe('a read changes no file of the other program', () => {
-  it.each(['wal', 'delete'] as const)('reads a closed database in %s mode', journal => {
-    const path = database(journal);
+  it('reads a closed database', () => {
+    const path = database('wal');
     expect(idsOf(readWithoutChange(path))).toEqual([1, 2, 3]);
     expect(sidecars(path)).toEqual(['other.db']);
   });
@@ -121,17 +211,25 @@ describe('a read changes no file of the other program', () => {
   });
 
   it('does not open a database with a journal that a killed writer left', () => {
-    const path = database('delete');
+    const path = rollbackDatabase();
     killed(path, 'crash-journal');
     expect(lstatSync(`${path}-journal`).size).toBeGreaterThan(0);
-    expect(readWithoutChange(path)).toEqual(err('LOCK_BUSY'));
+    expect(readWithoutChange(path)).toEqual(err('UNTRUSTED_FILE'));
+    const query = vi.fn(items);
+    expect(readDatabasePage(path, SETS, query)).toEqual(err('UNTRUSTED_FILE'));
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('does not open a database with a log that has a journal with content', () => {
+    const path = database('wal');
+    writeFileSync(`${path}-journal`, 'started');
     const query = vi.fn(items);
     expect(readDatabasePage(path, SETS, query)).toEqual(err('LOCK_BUSY'));
     expect(query).not.toHaveBeenCalled();
   });
 
   it('reads a database whose journal is empty', () => {
-    const path = database('delete');
+    const path = database('wal');
     writeFileSync(`${path}-journal`, '');
     expect(idsOf(readWithoutChange(path))).toEqual([1, 2, 3]);
   });
@@ -167,12 +265,12 @@ describe('a read drops its rows when the files change under it', () => {
     ['a log with content', (path: string) => writeFileSync(`${path}-wal`, 'started')],
     ['no main file', (path: string) => renameSync(path, `${path}.gone`)],
   ])('gives LOCK_BUSY for %s', (_, change) => {
-    const path = database('delete');
+    const path = database('wal');
     expect(during(path, () => change(path))).toEqual(err('LOCK_BUSY'));
   });
 
   it('gives LOCK_BUSY for a fault of a read of a file that changed', () => {
-    const path = database('delete');
+    const path = database('wal');
     const broken = (): PageQuery => ({ sql: 'SELECT nothing FROM item' });
     expect(during(path, () => writeFileSync(`${path}-journal`, 'started'), broken)).toEqual(err('LOCK_BUSY'));
   });
@@ -191,7 +289,7 @@ describe('a read drops its rows when the files change under it', () => {
   });
 
   it('does not read a database with no log that was written just now', () => {
-    const path = database('delete');
+    const path = database('wal');
     utimesSync(path, new Date(), new Date());
     const query = vi.fn(items);
     // Cut to whole milliseconds as the code does; the number stat can round up.
@@ -203,9 +301,9 @@ describe('a read drops its rows when the files change under it', () => {
     expect(ids(path)).toEqual([1, 2, 3]);
   });
 
-  it.each(['wal', 'delete'] as const)('gives no wrong row while a second process writes in %s mode', async journal => {
+  it('gives no wrong row while a second process writes', async () => {
     const count = 60;
-    const path = database(journal, `${TABLE}${ROWS(count)}`);
+    const path = database('wal', `${TABLE}${ROWS(count)}`);
     const churning = await writer(path, 'churn');
     const codes = new Set<string>();
     const writes = new Set<number>();
@@ -238,20 +336,20 @@ describe('the files that a read accepts', () => {
   });
 
   it('refuses a link to a database', () => {
-    const path = database('delete');
+    const path = database('wal');
     const link = join(folder(), 'other.db');
     symlinkSync(path, link);
     expect(read(link)).toEqual(err('UNTRUSTED_FILE'));
   });
 
   it('refuses a database with a second hard link', () => {
-    const path = database('delete');
+    const path = database('wal');
     linkSync(path, join(folder(), 'second.db'));
     expect(read(path)).toEqual(err('UNTRUSTED_FILE'));
   });
 
   it('refuses a database of another user', () => {
-    const path = database('delete');
+    const path = database('wal');
     const real = process.getuid?.() ?? 0;
     vi.spyOn(process, 'getuid').mockReturnValue(real + 1);
     expect(read(path)).toEqual(err('UNTRUSTED_FILE'));
@@ -259,7 +357,7 @@ describe('the files that a read accepts', () => {
 
   // macOS can give this state for a file that a writer removes at the moment of the `lstat`.
   it.each(['', '-journal', '-wal'])('gives LOCK_BUSY for a "%s" file that has no link any more', suffix => {
-    const path = database('delete');
+    const path = database('wal');
     if (suffix !== '') writeFileSync(`${path}${suffix}`, '');
     const real = fs.lstatSync;
     vi.spyOn(fs, 'lstatSync').mockImplementation(((name: string, options: { bigint: true }) => {
@@ -273,7 +371,7 @@ describe('the files that a read accepts', () => {
   });
 
   it.each(['-wal', '-shm', '-journal'])('refuses a link in the place of the %s file', suffix => {
-    const path = database('delete');
+    const path = database('wal');
     const target = join(folder(), 'target');
     writeFileSync(target, '');
     symlinkSync(target, `${path}${suffix}`);
@@ -281,7 +379,7 @@ describe('the files that a read accepts', () => {
   });
 
   it('refuses a folder in the place of the log', () => {
-    const path = database('delete');
+    const path = database('wal');
     mkdirSync(`${path}-wal`);
     expect(read(path)).toEqual(err('UNTRUSTED_FILE'));
   });
@@ -294,7 +392,7 @@ describe('the files that a read accepts', () => {
   });
 
   it('gives BAD_INPUT for a database that was cut', () => {
-    const path = database('delete', `${TABLE}${ROWS(100)}`);
+    const path = database('wal', `${TABLE}${ROWS(100)}`);
     truncateSync(path, 4096);
     settle(path);
     expect(read(path)).toEqual(err('BAD_INPUT'));
@@ -311,7 +409,7 @@ describe('the files that a read accepts', () => {
 
 describe('the shape of a database', () => {
   const shape = (sql: string, sets: readonly TableSet[] = SETS) =>
-    readDatabasePage(database('delete', sql), sets, () => undefined);
+    readDatabasePage(database('wal', sql), sets, () => undefined);
 
   it('refuses a view in the place of a table', () => {
     expect(shape('CREATE TABLE real (id, gen, body); CREATE VIEW item AS SELECT * FROM real;')).toEqual(err('BAD_INPUT'));
@@ -348,7 +446,7 @@ describe('the shape of a database', () => {
     ['no generated column as an optional one', 'CREATE TABLE item (id, up GENERATED ALWAYS AS (id) VIRTUAL, gen);', ['item.gen']],
   ])('gives the query %s', (_name, sql, columns) => {
     let given: readonly string[] = [];
-    const page = unwrap(readDatabasePage(database('delete', sql), optional, (_tables, there) => {
+    const page = unwrap(readDatabasePage(database('wal', sql), optional, (_tables, there) => {
       given = [...there];
       return undefined;
     }));
@@ -364,7 +462,7 @@ describe('one page', () => {
   const all = (path: string, query: PageQuery) => readDatabasePage(path, SETS, () => query);
 
   it('gives a fixed code for a bad value and goes on with the next row', () => {
-    const path = database('delete', `${TABLE}
+    const path = database('wal', `${TABLE}
       INSERT INTO item VALUES (1, 0, '{"a":1}');
       INSERT INTO item VALUES (2, 0, '{"a":');
       INSERT INTO item VALUES (3, 0, '"' || hex(zeroblob(4 * 1024 * 1024)) || '"');
@@ -381,7 +479,7 @@ describe('one page', () => {
   });
 
   it('gives more than 500 rows to a query that asks for them, and no more than it asks', () => {
-    const path = database('delete', `${TABLE}${ROWS(700)}`);
+    const path = database('wal', `${TABLE}${ROWS(700)}`);
     const sql = 'SELECT id FROM item ORDER BY id';
     const whole = unwrap(all(path, { sql, most: 1_000 }));
     const part = unwrap(all(path, { sql, most: 600 }));
@@ -389,7 +487,7 @@ describe('one page', () => {
   });
 
   it('has at most 500 rows', () => {
-    const path = database('delete', `${TABLE}${ROWS(501)}`);
+    const path = database('wal', `${TABLE}${ROWS(501)}`);
     const page = unwrap(read(path));
     expect([page.rows.length, page.more]).toEqual([500, true]);
     const rest = unwrap(all(path, { sql: 'SELECT id FROM item WHERE id > ? ORDER BY id', params: [500] }));
@@ -398,19 +496,19 @@ describe('one page', () => {
 
   it('adds no row above the byte limit of a page', () => {
     const big = 'hex(zeroblob(7 * 512 * 1024))';
-    const path = database('delete', `${TABLE}
+    const path = database('wal', `${TABLE}
       INSERT INTO item VALUES (1, 0, ${big}); INSERT INTO item VALUES (2, 0, ${big}); INSERT INTO item VALUES (3, 0, ${big});`);
     const page = unwrap(read(path));
     expect([page.rows.length, page.more]).toEqual([2, true]);
   });
 
   it('gives a large whole number without a fault', () => {
-    const path = database('delete', `${TABLE} INSERT INTO item VALUES (1, 1152921504606846976, 'x');`);
+    const path = database('wal', `${TABLE} INSERT INTO item VALUES (1, 1152921504606846976, 'x');`);
     expect(unwrap(read(path)).rows[0]?.gen).toBe(2n ** 60n);
   });
 
   it('reads with the safe settings and loads no extension', () => {
-    const path = database('delete');
+    const path = database('wal');
     const setting = (name: string): number =>
       Number(Object.values(unwrap(all(path, { sql: `SELECT * FROM pragma_${name}` })).rows[0] ?? {})[0]);
     expect([setting('query_only'), setting('trusted_schema'), setting('temp_store'), setting('busy_timeout')])
@@ -419,7 +517,7 @@ describe('one page', () => {
   });
 
   it('holds nothing open between two pages, also after a fault', () => {
-    const path = database('delete');
+    const path = database('wal');
     const close = vi.spyOn(DatabaseSync.prototype, 'close');
     expect(ids(path)).toEqual([1, 2, 3]);
     expect(close).toHaveBeenCalledTimes(1);
@@ -428,7 +526,7 @@ describe('one page', () => {
   });
 
   it('gives the new rows after a write', () => {
-    const path = database('delete');
+    const path = database('wal');
     expect(ids(path)).toEqual([1, 2, 3]);
     const db = new DatabaseSync(path);
     db.exec('DELETE FROM item WHERE id = 1');
