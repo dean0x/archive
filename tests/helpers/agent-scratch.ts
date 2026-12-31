@@ -82,8 +82,8 @@ export interface Scratch {
   /** Starts a child with a hard time limit. */
   readonly start: (file: string, args: readonly string[], options: RunOptions) => Running;
   readonly run: (file: string, args: readonly string[], options: RunOptions) => Promise<Exit>;
-  /** `pid elapsed command` of each process whose program lies below the root. */
-  readonly leftPrograms: () => string[];
+  /** `pid elapsed command` of each process whose program lies below the root, or below the given folder. */
+  readonly leftPrograms: (below?: string) => string[];
   /** Kills each child that still runs. */
   readonly close: () => void;
 }
@@ -197,10 +197,10 @@ export function createScratch(label: string): Scratch {
     return installed;
   };
 
-  const leftPrograms = (): string[] => {
+  const leftPrograms = (below: string = root): string[] => {
     const listed = spawnSync('/bin/ps', ['-axo', 'pid=,etime=,comm='], { encoding: 'utf8', timeout: 10_000 });
     if (listed.status !== 0) throw new Error('ps gave no list');
-    return listed.stdout.split('\n').filter(line => line.includes(root + sep));
+    return listed.stdout.split('\n').filter(line => line.includes(below + sep));
   };
 
   return {

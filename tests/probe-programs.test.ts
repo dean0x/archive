@@ -1,0 +1,92 @@
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createScratch } from './helpers/agent-scratch.js';
+import { probePrograms } from './helpers/probe-programs.js';
+
+const FILES = [
+  'oc1/node_modules/opencode-darwin-arm64/bin/opencode', 'oc2/node_modules/@opencode/cli-darwin-arm64/bin/opencode',
+  'goose/goose',
+] as const;
+
+describe('the programs of a probe of OpenCode and Goose', () => {
+  let folder = '';
+  beforeEach(() => {
+    folder = realpathSync(mkdtempSync(join(tmpdir(), 'archive-programs-')));
+  });
+  afterEach(() => rmSync(folder, { recursive: true, force: true }));
+
+  /** An invented program at each of these places. Nothing runs it. */
+  const invent = (...files: readonly string[]): void => {
+    for (const file of files) {
+      mkdirSync(dirname(join(folder, file)), { recursive: true });
+      writeFileSync(join(folder, file), 'invented\n');
+      chmodSync(join(folder, file), 0o700);
+    }
+  };
+  const refusal = (env: NodeJS.ProcessEnv): string => {
+    try {
+      probePrograms(env);
+    } catch (error) {
+      return (error as Error).message;
+    }
+    return 'no refusal';
+  };
+  const from = (value: string): string => refusal({ ARCHIVE_PROOF_DIR: value });
+
+  it('gives the three programs of the folder that the variable names', () => {
+    invent(...FILES);
+
+    expect(probePrograms({ ARCHIVE_PROOF_DIR: folder })).toEqual({
+      folder, opencode1: join(folder, FILES[0]), opencode2: join(folder, FILES[1]), goose: join(folder, FILES[2]),
+    });
+  });
+
+  it('says in one line that the variable is missing, also for an empty one', () => {
+    const line = 'Set ARCHIVE_PROOF_DIR to the folder that holds the OpenCode and Goose programs.';
+
+    expect([refusal({}), from('')]).toEqual([line, line]);
+  });
+
+  it('refuses a folder that is not a full path', () => {
+    expect(from('invented/programs')).toBe('ARCHIVE_PROOF_DIR must be a full path.');
+  });
+
+  it('names each file that an empty folder lacks, in one line', () => {
+    expect(from(folder)).toBe(`ARCHIVE_PROOF_DIR has no program file at: ${FILES.join(', ')}`);
+  });
+
+  it('names only the file that is missing', () => {
+    invent(FILES[0], FILES[2]);
+
+    expect(from(folder)).toBe(`ARCHIVE_PROOF_DIR has no program file at: ${FILES[1]}`);
+  });
+
+  it('takes a folder at the place of a program as no program', () => {
+    invent(FILES[0], FILES[1]);
+    mkdirSync(join(folder, FILES[2]), { recursive: true });
+
+    expect(from(folder)).toBe(`ARCHIVE_PROOF_DIR has no program file at: ${FILES[2]}`);
+  });
+
+  it('stops for a folder in the real home, before it looks for a program there', () => {
+    expect(from(userInfo().homedir)).toContain('is in the real home folder');
+  });
+});
+
+describe('the programs that a run left', () => {
+  it('lists a process of a program below the named folder, which is not below the scratch folder', async () => {
+    const scratch = createScratch('invented-left');
+    const running = scratch.start('/bin/sleep', ['20'], { env: scratch.env({}), cwd: scratch.work, timeoutMs: 30_000 });
+    try {
+      const listed = (below?: string): boolean => scratch.leftPrograms(below).some(line => line.endsWith('/bin/sleep'));
+
+      expect([listed('/bin'), listed()]).toEqual([true, false]);
+    } finally {
+      running.kill();
+      await running.exit;
+      scratch.close();
+    }
+  });
+});
