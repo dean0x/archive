@@ -212,50 +212,83 @@ describe.runIf(ACTIVE)(`kimi code ${KIMI_VERSION}`, () => {
     ]);
   });
 
-  it('gives the reader no unknown row, each invented text one time and no value of .env', async () => {
+  /** The three sessions of the run, read by the reader of the product into a new project. */
+  const readAll = async () => {
     const project = unwrap(checkActiveProject(initializedRoot()));
     unwrap(repairAtStart(project));
+    const key = Buffer.from(unwrap(readState(project)).hmac_key, 'hex');
+    const { reader, sessions } = listed();
+    const readInto = async (first: string) => {
+      const found = sessions.find(one => linesOf(one.files[0]?.path ?? '')
+        .some(row => JSON.stringify(row.message ?? '').includes(first)));
+      if (found === undefined) throw new Error(`no session with ${first}`);
+      const source = unwrap(reader.source(found, key));
+      const made = unwrap(await ingestSession(project, source, { runner: linearRunner }));
+      const paths = unwrap(pathsForHeader(unwrap(findHeader(project, made.sessionId))));
+      const side = unwrap(readSideFile(project, paths));
+      if (side.state !== 'known') throw new Error(`side file is ${side.state}`);
+      return { session: source.session, side: side.side, events: storedEvents(project, made.sessionId) };
+    };
+    // The fork holds the first prompt too, so the main session is read first.
+    const main = await readInto('Invented resumed prompt.');
+    const fork = await readInto('Invented fork prompt.');
+    const single = await readInto('Invented headless prompt.');
+    return { main, fork, single, remove: () => rmSync(project.root, { recursive: true }) };
+  };
+
+  it('gives the reader no unknown row, each invented text one time and no value of .env', async () => {
+    const { main, fork, single, remove } = await readAll();
     try {
-      const key = Buffer.from(unwrap(readState(project)).hmac_key, 'hex');
-      const { reader, sessions } = listed();
-      const readInto = async (first: string) => {
-        const found = sessions.find(one => linesOf(one.files[0]?.path ?? '')
-          .some(row => JSON.stringify(row.message ?? '').includes(first)));
-        if (found === undefined) throw new Error(`no session with ${first}`);
-        const source = unwrap(reader.source(found, key));
-        const made = unwrap(await ingestSession(project, source, { runner: linearRunner }));
-        const paths = unwrap(pathsForHeader(unwrap(findHeader(project, made.sessionId))));
-        const side = unwrap(readSideFile(project, paths));
-        if (side.state !== 'known') throw new Error(`side file is ${side.state}`);
-        return { session: source.session, side: side.side, events: storedEvents(project, made.sessionId) };
-      };
-      // The fork holds the first prompt too, so the main session is read first.
-      const main = await readInto('Invented resumed prompt.');
-      const fork = await readInto('Invented fork prompt.');
-      const single = await readInto('Invented headless prompt.');
-      type Read = typeof main;
-      const count = (read: Read, text: string) => read.events.filter(event => event.text === text).length;
+      const all = [main, fork, single].flatMap(read => read.events);
+      const count = (events: readonly (typeof all)[number][], text: string) => events.filter(event => event.text === text).length;
       const undone = main.events.filter(event => main.side.undone.some(([from, to]) => event.seq >= from && event.seq <= to));
 
       expect([main.side.unknown, fork.side.unknown, single.side.unknown]).toEqual([[], [], []]);
+      // All sessions of the run together: a copy in a second session would be a second time.
       for (const text of [
-        'Invented prompt one.', 'Invented answer one.', 'Invented answer two.', 'Invented undone prompt.',
-        'Invented prompt after the undo.', 'Invented subagent prompt.', 'Invented subagent task.',
-        'Invented answer after the subagent.', 'Invented skill answer.', 'Invented first part.Invented second part.',
-        'Invented picture answer.', 'Invented prompt after the compaction.', 'Invented resumed prompt.',
-      ]) expect(count(main, text), text).toBe(1);
+        'Invented prompt one.', 'Invented answer one.', 'Invented prompt two.', 'Invented answer two.',
+        'Invented undone prompt.', 'Invented undone answer.', 'Invented prompt after the undo.',
+        'Invented answer after the undo.', 'Invented subagent prompt.', 'Invented subagent task.',
+        'Invented subagent answer. '.repeat(20), 'Invented answer after the subagent.', 'Invented skill answer.',
+        'Invented first part.Invented second part.', 'Invented picture answer.',
+        'Invented prompt after the compaction.', 'Invented answer after the compaction.', 'Invented fork prompt.',
+        'Invented fork answer.', 'Invented resumed prompt.', 'Invented resumed answer.', 'Invented headless prompt.',
+        'Invented headless answer.',
+      ]) expect([text, count(all, text)]).toEqual([text, 1]);
       expect(undone.map(event => event.text)).toEqual(['Invented undone prompt.', 'Invented undone answer.']);
       expect(main.events.find(event => event.text === 'Invented subagent task.')?.agent).toBe('sub:agent-0');
       expect(main.events.filter(event => event.kind === 'summary')).toHaveLength(1);
       expect(fork.session.copyOf).toEqual({ agent: 'kimi-code', nativeId: main.session.nativeId });
-      expect(count(fork, 'Invented prompt one.')).toBe(0);
-      expect(count(fork, 'Invented fork prompt.')).toBe(1);
-      expect(main.side.prompts.map(([, , mark]) => mark)).toContain('later');
-      expect(main.side.prompts.map(([, , mark]) => mark)).not.toContain('typed');
-      expect(count(single, 'Invented headless prompt.')).toBe(1);
-      expect([main, fork, single].flatMap(read => read.events).filter(event => event.text.includes(ENV_VALUE))).toEqual([]);
+      expect(count(fork.events, 'Invented fork prompt.')).toBe(1);
+      expect(all.filter(event => event.text.includes(ENV_VALUE))).toEqual([]);
     } finally {
-      rmSync(project.root, { recursive: true });
+      remove();
+    }
+  });
+
+  it('marks as typed none of the prompts, as later the ones of a person, and as no the words of the program', async () => {
+    const { main, fork, single, remove } = await readAll();
+    try {
+      const marks = [main, fork, single].flatMap(read => read.side.prompts.map(([seq, , mark]) =>
+        `${mark} ${(read.events.find(event => event.seq === seq)?.text ?? '').split('\n')[0]?.slice(0, 50) ?? ''}`));
+      expect([...new Set(marks)].toSorted()).toEqual([
+        'later Invented first part.Invented second part.',
+        'later Invented fork prompt.',
+        // A headless run writes the same row as a person, so its prompt is not marked apart.
+        'later Invented headless prompt.',
+        'later Invented prompt after the compaction.',
+        'later Invented prompt after the undo.',
+        'later Invented prompt one.',
+        'later Invented prompt two.',
+        'later Invented resumed prompt.',
+        'later Invented subagent prompt.',
+        'later Invented undone prompt.',
+        'no <system-reminder>',
+        'no Invented subagent task.',
+        'no User activated the skill "invented". Follow the lo',
+      ]);
+    } finally {
+      remove();
     }
   });
 });
@@ -406,41 +439,77 @@ describe.runIf(ACTIVE)(`pi ${PI_VERSION}`, () => {
     expect(contents).toContainEqual([{ type: 'text', text: 'Invented first part.\nInvented second part.' }]);
   });
 
-  it('gives the reader no unknown row, each invented text one time and no value of .env', async () => {
+  /** The three sessions of the run, read by the reader of the product into a new project. */
+  const readAll = async () => {
     const project = unwrap(checkActiveProject(initializedRoot()));
     unwrap(repairAtStart(project));
+    const key = Buffer.from(unwrap(readState(project)).hmac_key, 'hex');
+    const readInto = async (file: string) => {
+      const source = unwrap(piSource({ file, key }));
+      const made = unwrap(await ingestSession(project, source, { runner: linearRunner }));
+      const paths = unwrap(pathsForHeader(unwrap(findHeader(project, made.sessionId))));
+      const side = unwrap(readSideFile(project, paths));
+      if (side.state !== 'known') throw new Error(`side file is ${side.state}`);
+      return { session: source.session, side: side.side, events: storedEvents(project, made.sessionId) };
+    };
+    const reads = [await readInto(main), await readInto(forked), await readInto(attached)] as const;
+    return { reads, remove: () => rmSync(project.root, { recursive: true }) };
+  };
+
+  it('marks as typed none of the prompts, as later the ones of a person, and as no the words of the program', async () => {
+    const { reads, remove } = await readAll();
     try {
-      const key = Buffer.from(unwrap(readState(project)).hmac_key, 'hex');
-      const readInto = async (file: string) => {
-        const source = unwrap(piSource({ file, key }));
-        const made = unwrap(await ingestSession(project, source, { runner: linearRunner }));
-        const paths = unwrap(pathsForHeader(unwrap(findHeader(project, made.sessionId))));
-        const side = unwrap(readSideFile(project, paths));
-        if (side.state !== 'known') throw new Error(`side file is ${side.state}`);
-        return { session: source.session, side: side.side, events: storedEvents(project, made.sessionId) };
-      };
-      const [first, second, third] = [await readInto(main), await readInto(forked), await readInto(attached)];
-      const count = (read: typeof first, text: string) => read.events.filter(event => event.text === text).length;
+      const marks = reads.flatMap(read => read.side.prompts.map(([seq, , mark]) => {
+        const line = (read.events.find(event => event.seq === seq)?.text ?? '').split('\n')[0] ?? '';
+        return `${mark} ${line.replaceAll(scratch.root, 'ROOT').slice(0, 30)}`;
+      }));
+      // Neither the injected note nor the command of the person is a prompt. A headless run has no mark of its own.
+      expect([...new Set(marks)].toSorted()).toEqual([
+        // The attached file of a headless run, whose text the reader dropped.
+        'later <file name="ROOT/work/.env">[D',
+        'later Invented branch prompt.',
+        'later Invented first part.',
+        'later Invented fork prompt.',
+        'later Invented picture prompt.',
+        'later Invented prompt after the comp',
+        'later Invented prompt one.',
+        'later Invented resumed prompt.',
+        'later Invented return prompt.',
+        'later Invented summed prompt.',
+        'no <skill name="invented" locatio',
+      ]);
+    } finally {
+      remove();
+    }
+  });
+
+  it('gives the reader no unknown row, each invented text one time and no value of .env', async () => {
+    const { reads: [first, second, third], remove } = await readAll();
+    try {
+      const all = [first, second, third].flatMap(read => read.events);
+      const count = (events: readonly (typeof all)[number][], text: string) => events.filter(event => event.text === text).length;
       const undone = first.events.filter(event => first.side.undone.some(([from, to]) => event.seq >= from && event.seq <= to));
 
       expect([first.side.unknown, second.side.unknown, third.side.unknown]).toEqual([[], [], []]);
+      // All sessions of the run together: a copy in a second session would be a second time.
       for (const text of [
         'Invented prompt one.', 'Invented answer one.', 'Invented first part.\nInvented second part.',
-        'Invented picture prompt.', 'Invented skill answer.', 'Invented branch prompt.', 'Invented return prompt.',
-        'Invented summed prompt.', 'Invented injected note.', 'Invented prompt after the compaction.',
-        'Invented resumed prompt.',
-      ]) expect(count(first, text), text).toBe(1);
+        'Invented answer two.', 'Invented picture prompt.', 'Invented answer three.', 'Invented skill answer.',
+        'Invented branch prompt.', 'Invented branch answer.', 'Invented return prompt.', 'Invented return answer.',
+        'Invented summed prompt.', 'Invented summed answer.', 'Invented injected note.',
+        'Invented prompt after the compaction.', 'Invented answer after the compaction.', 'Invented fork prompt.',
+        'Invented fork answer.', 'Invented resumed prompt.', 'Invented resumed answer.', 'Invented attached answer.',
+      ]) expect([text, count(all, text)]).toEqual([text, 1]);
       expect(undone.map(event => event.text)).toEqual(expect.arrayContaining(['Invented branch prompt.', 'Invented summed prompt.']));
       expect(undone.map(event => event.text)).not.toContain('Invented return prompt.');
       expect(first.events.filter(event => event.kind === 'summary').length).toBe(2);
       expect(second.session.copyOf).toEqual({ agent: 'pi', nativeId: first.session.nativeId });
-      expect(count(second, 'Invented prompt one.')).toBe(0);
-      expect(count(second, 'Invented fork prompt.')).toBe(1);
-      expect(first.side.prompts.map(([, , mark]) => mark)).toContain('later');
-      expect(count(third, `<file name="${join(scratch.work, '.env')}">${LISTED_FILE_DROP}</file>\nInvented attached prompt.`)).toBe(1);
-      expect([first, second, third].flatMap(read => read.events).filter(event => event.text.includes(ENV_VALUE))).toEqual([]);
+      expect(count(second.events, 'Invented prompt one.')).toBe(0);
+      expect(count(second.events, 'Invented fork prompt.')).toBe(1);
+      expect(count(third.events, `<file name="${join(scratch.work, '.env')}">${LISTED_FILE_DROP}</file>\nInvented attached prompt.`)).toBe(1);
+      expect(all.filter(event => event.text.includes(ENV_VALUE))).toEqual([]);
     } finally {
-      rmSync(project.root, { recursive: true });
+      remove();
     }
   });
 });

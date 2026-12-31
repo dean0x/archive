@@ -899,7 +899,8 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}`, () => {
   };
   const checkForm = (read: Read): void => {
     expect(read.side.unknown).toEqual([]);
-    expect(textsOf(read, 'system')).toEqual(expect.arrayContaining(PROMPTS));
+    expect(PROMPTS.map(prompt => textsOf(read, 'system').filter(text => text === prompt).length)).toEqual(PROMPTS.map(() => 1));
+    // Only the typed prompts have a mark: injected text and a tool result have none.
     expect(read.side.prompts.length).toBe(PROMPTS.length);
     expect(textsOf(read, 'assistant')).toEqual(ANSWERS);
     expect(textsOf(read, 'summary')).toEqual([expect.stringContaining('Invented summary one.')]);
@@ -938,6 +939,7 @@ describe.runIf(ACTIVE)(`codex app-server ${VERSION}`, () => {
       expect(files).toHaveLength(2);
       const read = await readInto(project, files);
       checkForm(read);
+      expect(marksOf(read)).toEqual(['first', ...PROMPTS.slice(1).map(() => 'later')]);
       expect(undoneOf(read)).toEqual(expect.arrayContaining(['Invented prompt to take back.', 'Invented answer to take back.']));
       expect(undoneOf(read)).not.toContain('Invented prompt after revert.');
       expect(await readInto(project, files)).toMatchObject({ result: { added: 0, fromStart: false } });
