@@ -268,10 +268,19 @@ export function removePrivate(path: string): Result<void> {
   }
 }
 
-export function atomicWrite(
+/** A temp file that holds the new bytes of a private file and is not yet in its place. */
+export interface StagedFile {
+  /** Check the target and the temp file, then rename. A refusal removes the temp file. */
+  readonly commit: () => Result<void>;
+  /** Remove the temp file. After a commit it does nothing. */
+  readonly discard: () => void;
+}
+
+/** The first half of `atomicWrite`: the temp file. The caller commits it or discards it. */
+export function stageWrite(
   path: string, bytes: string | Uint8Array, nameFor: (base: string) => Result<string> = stagingName,
   sync: boolean | 'through' = true,
-): Result<void> {
+): Result<StagedFile> {
   const before = inspectPrivate(path, 'file');
   if (!before.ok) return before;
   let temp: string;
@@ -286,35 +295,54 @@ export function atomicWrite(
     return err('IO_ERROR');
   }
   let created: BigIntStats | undefined;
-  try {
-    const write = withPrivateHandle(temp, 'exclusive', (fd, stat) => {
-      created = stat;
-      writeFileSync(fd, bytes);
-      if (sync === true) fsyncSync(fd);
-      return ok(undefined);
-    }, sync === 'through');
-    if (!write.ok) return write;
-    const after = inspectPrivate(path, 'file');
-    if (!after.ok) return after;
-    const old = before.value;
-    const current = after.value;
-    if (old?.dev !== current?.dev || old?.ino !== current?.ino) return err('CONCURRENT_CHANGE');
-    const staged = inspectPrivate(temp, 'file');
-    if (!staged.ok || created === undefined || staged.value?.dev !== created.dev || staged.value.ino !== created.ino) {
-      return err('UNTRUSTED_FILE');
-    }
-    renameSync(temp, path);
+  // Only the file that this call made is removed. A file of another writer at the temp name stays.
+  const discard = (): void => {
+    if (created === undefined) return;
+    const left = inspectPrivate(temp, 'file');
+    if (left.ok && left.value?.dev === created.dev && left.value.ino === created.ino) removePrivate(temp);
     created = undefined;
-    return ok(undefined);
-  } catch {
-    return err('IO_ERROR');
-  } finally {
-    if (created !== undefined) {
-      const left = inspectPrivate(temp, 'file');
-      if (left.ok && left.value?.dev === created.dev && left.value.ino === created.ino) removePrivate(temp);
+  };
+  const commit = (): Result<void> => {
+    try {
+      const after = inspectPrivate(path, 'file');
+      if (!after.ok) return after;
+      const old = before.value;
+      const current = after.value;
+      if (old?.dev !== current?.dev || old?.ino !== current?.ino) return err('CONCURRENT_CHANGE');
+      const staged = inspectPrivate(temp, 'file');
+      if (!staged.ok || created === undefined || staged.value?.dev !== created.dev || staged.value.ino !== created.ino) {
+        return err('UNTRUSTED_FILE');
+      }
+      renameSync(temp, path);
+      created = undefined;
+      return ok(undefined);
+    } catch {
+      return err('IO_ERROR');
+    } finally {
+      discard();
     }
-  }
+  };
+  const write = withPrivateHandle(temp, 'exclusive', (fd, stat) => {
+    created = stat;
+    writeFileSync(fd, bytes);
+    if (sync === true) fsyncSync(fd);
+    return ok(undefined);
+  }, sync === 'through');
+  if (write.ok) return ok({ commit, discard });
+  discard();
+  return write;
 }
+
+export function atomicWrite(
+  path: string, bytes: string | Uint8Array, nameFor: (base: string) => Result<string> = stagingName,
+  sync: boolean | 'through' = true,
+): Result<void> {
+  const staged = stageWrite(path, bytes, nameFor, sync);
+  return staged.ok ? staged.value.commit() : staged;
+}
+
+/** How the owner of a store file replaces it: at once, or as a temp file that its caller renames later. */
+export type ReplaceFile = typeof atomicWrite;
 
 export interface UserFile {
   readonly bytes: Buffer;

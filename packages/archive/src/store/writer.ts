@@ -5,8 +5,8 @@ import type {
 } from '@internal/contract';
 import { CAPTURE_HOLD_MS, LOCK_WAIT_MS } from '../deadline.js';
 import type { Deadline } from '../deadline.js';
-import { appendPrivate, phaseSync, syncDirectory, truncateToLastNewline } from '../fsx.js';
-import type { FileSync } from '../fsx.js';
+import { appendPrivate, atomicWrite, phaseSync, stageWrite, syncDirectory, truncateToLastNewline } from '../fsx.js';
+import type { FileSync, ReplaceFile, StagedFile } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { withLock } from '../lock.js';
 import type { LockOptions } from '../lock.js';
@@ -379,21 +379,51 @@ function unwritten(plan: Plan, consent?: () => boolean): BatchResult | undefined
   return plan.unchanged ? { ...NO_WRITE('nothing'), eventCount: plan.updated.event_count } : undefined;
 }
 
+/** How a step replaces its store files, and what runs once the last one of them is in its place. */
+interface Files {
+  readonly replace: ReplaceFile;
+  readonly onRename: (run: () => void) => void;
+}
+
+const AT_ONCE: Files = { replace: atomicWrite, onRename: run => run() };
+
+/** A temp file that waits for the flush of its bytes, and what runs after its rename. */
+interface Held {
+  readonly file: StagedFile;
+  readonly renamed?: () => void;
+}
+
+/** Files that only make their temp files: they collect in `held`, in the order of the renames to come. */
+function holding(held: Held[]): Files {
+  return {
+    replace: (path, bytes, nameFor, sync) => {
+      const staged = stageWrite(path, bytes, nameFor, sync);
+      if (!staged.ok) return staged;
+      held.push({ file: staged.value });
+      return ok(undefined);
+    },
+    onRename: run => {
+      const last = held.pop();
+      if (last !== undefined) held.push({ ...last, renamed: run });
+    },
+  };
+}
+
 /** Step 2 and 2a: the initial header of a new session, then the end of its events file. */
-function openRecord(p: ProjectRef, plan: Plan, step: Step, sync: FileSync): Result<void> {
+function openRecord(p: ProjectRef, plan: Plan, step: Step, sync: FileSync, files: Files = AT_ONCE): Result<void> {
   step('initial-header');
   if (plan.initial !== undefined) {
-    const written = writeHeader(p, plan.initial, sync);
+    const written = writeHeader(p, plan.initial, sync, files.replace);
     if (!written.ok) return written;
   }
   step('repair-tail');
   return repairTail(p, plan.paths);
 }
 
-function writeSide(p: ProjectRef, plan: Plan, step: Step, sync: FileSync): Result<void> {
+function writeSide(p: ProjectRef, plan: Plan, step: Step, sync: FileSync, files: Files = AT_ONCE): Result<void> {
   if (plan.side === undefined) return ok(undefined);
   step('side');
-  return writeSideFile(p, plan.paths, plan.side, sync);
+  return writeSideFile(p, plan.paths, plan.side, sync, files.replace);
 }
 
 /** Step 3. */
@@ -403,16 +433,18 @@ function writeEvents(p: ProjectRef, plan: Plan, step: Step, sync: FileSync): Res
 }
 
 /** Steps 4 and 5. */
-function closeRecord(p: ProjectRef, plan: Plan, header: SessionHeader, step: Step, sync: FileSync): Result<void> {
+function closeRecord(
+  p: ProjectRef, plan: Plan, header: SessionHeader, step: Step, sync: FileSync, files: Files = AT_ONCE,
+): Result<void> {
   step('source');
   if (plan.source !== undefined) {
-    const source = writeSource(p, plan.paths, plan.source, sync);
+    const source = writeSource(p, plan.paths, plan.source, sync, files.replace);
     if (!source.ok) return source;
   }
   step('header');
   if (plan.quiet) return ok(undefined);
-  const written = writeHeader(p, header, sync);
-  if (written.ok && plan.publishing) markUnpublished(p);
+  const written = writeHeader(p, header, sync, files.replace);
+  if (written.ok && plan.publishing) files.onRename(() => markUnpublished(p));
   return written;
 }
 
@@ -519,28 +551,62 @@ interface Planned {
   readonly step: Step;
 }
 
+function flushFolders(p: ProjectRef, members: readonly Planned[]): Result<void> {
+  for (const folder of new Set(members.map(({ plan }) => storePath(p, plan.paths.dir)))) {
+    const flushed = syncDirectory(folder);
+    if (!flushed.ok) return flushed;
+  }
+  return ok(undefined);
+}
+
+function renameHeld(held: readonly Held[]): Result<void> {
+  for (const { file, renamed } of held) {
+    const done = file.commit();
+    if (!done.ok) return done;
+    renamed?.();
+  }
+  return ok(undefined);
+}
+
 /**
  * One phase of a group write over its members, then the flush of their folders. It gives the members that go on. A
  * member that can not be written for a reason of its own leaves with that result, and a member that does not fit in
  * the hold time leaves with none, unless no member fits. An `IO_ERROR` can be a failed write to the disk, so it ends
  * the write for all members, as a failed flush does.
+ *
+ * With `through`, a file that is replaced is not renamed before its bytes are on the disk, as a power loss could keep
+ * the rename and lose them. The phase makes all temp files, flushes their folders, which there flushes the drive, and
+ * then renames. No temp file of the phase stays.
  */
 function writePhase<Member extends Planned>(
-  p: ProjectRef, members: readonly Member[], results: (Result<BatchResult> | undefined)[],
-  write: (member: Member) => Result<void>,
+  p: ProjectRef, members: readonly Member[], results: (Result<BatchResult> | undefined)[], sync: FileSync,
+  write: (member: Member, files: Files) => Result<void>,
 ): Result<readonly Member[]> {
-  const written: Member[] = [];
-  for (const member of members) {
-    const done = write(member);
-    if (done.ok) written.push(member);
-    else if (done.error.code === 'IO_ERROR') return done;
-    else if (done.error.code !== 'LOCK_BUSY' || written.length === 0) results[member.at] = done;
+  const temps: Held[][] = [];
+  try {
+    const written: { readonly member: Member; readonly held: readonly Held[] }[] = [];
+    for (const member of members) {
+      const held: Held[] = [];
+      temps.push(held);
+      const done = write(member, sync === 'through' ? holding(held) : AT_ONCE);
+      if (done.ok) written.push({ member, held });
+      else if (done.error.code === 'IO_ERROR') return done;
+      else if (done.error.code !== 'LOCK_BUSY' || written.length === 0) results[member.at] = done;
+    }
+    const covered = flushFolders(p, written.filter(({ held }) => held.length > 0).map(({ member }) => member));
+    if (!covered.ok) return covered;
+    const renamed: Member[] = [];
+    for (const { member, held } of written) {
+      const done = renameHeld(held);
+      if (done.ok) renamed.push(member);
+      else if (done.error.code === 'IO_ERROR') return done;
+      else results[member.at] = done;
+    }
+    const flushed = flushFolders(p, renamed);
+    return flushed.ok ? ok(renamed) : flushed;
+  } finally {
+    for (const { file } of temps.flat()) file.discard();
   }
-  for (const folder of new Set(written.map(({ plan }) => storePath(p, plan.paths.dir)))) {
-    const flushed = syncDirectory(folder);
-    if (!flushed.ok) return flushed;
-  }
-  return ok(written);
 }
 
 function captureGroup(
@@ -593,18 +659,20 @@ function captureGroup(
     { ...member, header: numbered(member.plan, member.plan.publishing ? ++captureSeq : captureSeq) }
   ));
   const sync = phaseSync(options.platform ?? process.platform);
-  const opened = writePhase(p, headed, results, ({ plan, step }) => {
+  const opened = writePhase(p, headed, results, sync, ({ plan, step }, files) => {
     const left = timeLeft(deadline);
     if (!left.ok) return left;
-    const record = openRecord(p, plan, step, sync);
-    return record.ok ? writeSide(p, plan, step, sync) : record;
+    const record = openRecord(p, plan, step, sync, files);
+    return record.ok ? writeSide(p, plan, step, sync, files) : record;
   });
   if (!opened.ok) return failed(opened);
   live = opened.value;
-  const appended = writePhase(p, opened.value, results, ({ plan, step }) => writeEvents(p, plan, step, sync));
+  const appended = writePhase(p, opened.value, results, sync, ({ plan, step }) => writeEvents(p, plan, step, sync));
   if (!appended.ok) return failed(appended);
   live = appended.value;
-  const closed = writePhase(p, appended.value, results, ({ plan, step, header }) => closeRecord(p, plan, header, step, sync));
+  const closed = writePhase(p, appended.value, results, sync, ({ plan, step, header }, files) => (
+    closeRecord(p, plan, header, step, sync, files)
+  ));
   if (!closed.ok) return failed(closed);
   live = closed.value;
 

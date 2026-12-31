@@ -1,7 +1,7 @@
 import { err, isSourceUid, ok, parseEvent, parseSrc } from '@internal/contract';
 import type { ProjectRef, Result, SourceOffsets } from '@internal/contract';
 import { atomicWrite } from '../fsx.js';
-import type { FileSync } from '../fsx.js';
+import type { FileSync, ReplaceFile } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { readJsonRecord, readTail, scanJsonl, scanLines } from './jsonl.js';
 import { createKeyTable } from './key-table.js';
@@ -20,7 +20,7 @@ export function readSource(p: ProjectRef, paths: SessionPaths): Result<SourceOff
 
 /** Replace the offsets under the main lock. The month folder exists once the header exists. */
 export function writeSource(
-  p: ProjectRef, paths: SessionPaths, input: SourceOffsets, sync: FileSync = 'flush',
+  p: ProjectRef, paths: SessionPaths, input: SourceOffsets, sync: FileSync = 'flush', replace: ReplaceFile = atomicWrite,
 ): Result<void> {
   const source = parseSrc(input);
   if (!source.ok) return source;
@@ -28,7 +28,7 @@ export function writeSource(
   if (!guard.ok) return guard;
   const bytes = `${JSON.stringify(source.value)}\n`;
   if (Buffer.byteLength(bytes) > MAX_SOURCE_BYTES) return err('INPUT_TOO_LARGE');
-  return atomicWrite(storePath(p, paths.source), bytes, undefined, sync === 'flush' ? true : sync);
+  return replace(storePath(p, paths.source), bytes, undefined, sync === 'flush' ? true : sync);
 }
 
 /**

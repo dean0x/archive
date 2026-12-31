@@ -1,5 +1,7 @@
-import { existsSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { err, ok } from '@internal/contract';
 import type { ProjectRef, SessionHeader, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,15 +13,24 @@ import { phaseSync } from '../src/fsx.js';
 import { createIndexer } from '../src/index/writer.js';
 import { checkActiveProject } from '../src/project.js';
 import { findHeader } from '../src/store/headers.js';
-import { SESSIONS_PATH, pathsForHeader } from '../src/store/paths.js';
+import { SESSIONS_PATH, STATE_PATH, pathsForHeader } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { readState } from '../src/store/state.js';
 import { refuseSession, writeBatch, writeGroup } from '../src/store/writer.js';
 import type { CaptureBatch, GroupMember, GroupOptions, Indexer, WriteStep } from '../src/store/writer.js';
 
-/** The calls of the file system that matter for the order of the writes, and a failure of a flush to come. */
+/**
+ * The calls of the file system that matter for the order of the writes, and a failure of a call to come. `before` and
+ * `after` see each change of a store file, for a test of a power loss.
+ */
 const disk = vi.hoisted(() => ({
-  calls: [] as string[], names: new Map<number, string>(), failNext: undefined as 'any' | 'folder' | undefined, commits: 0,
+  calls: [] as string[], names: new Map<number, string>(), paths: new Map<number, string>(), through: new Set<number>(),
+  /** The call to fail: `any` or a kind for a flush, `write <kind>` or `rename <kind>`. */
+  failNext: undefined as string | undefined,
+  /** How many calls that fit `failNext` pass before the failure. */
+  skip: 0, commits: 0, noFlush: false,
+  before: undefined as ((name: string) => void) | undefined,
+  after: undefined as ((op: 'create' | 'through' | 'fsync' | 'rename', path: string, to?: string) => void) | undefined,
 }));
 
 /** The kind of a store file, from its path. A temp file counts as the file that it becomes. */
@@ -34,29 +45,58 @@ const kindOf = vi.hoisted(() => (path: string): string => {
 
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  const openSync: typeof actual.openSync = (path, flags, mode) => {
-    const fd = actual.openSync(path, flags, mode);
-    const kind = kindOf(String(path));
-    disk.names.set(fd, kind);
-    const writes = typeof flags === 'number' && (flags & (actual.constants.O_WRONLY | actual.constants.O_RDWR)) !== 0;
-    if (writes && kind !== 'other') {
-      disk.calls.push(`open ${kind}${(flags & actual.constants.O_SYNC) === actual.constants.O_SYNC ? ' sync' : ''}`);
+  const inStore = (path: string): boolean => /\/sessions\/|state\.json/u.test(path);
+  const trips = (matches: boolean): void => {
+    if (!matches) return;
+    if (disk.skip > 0) {
+      disk.skip -= 1;
+      return;
     }
+    disk.failNext = undefined;
+    throw new Error('invented failure');
+  };
+  const openSync: typeof actual.openSync = (path, flags, mode) => {
+    const at = String(path);
+    const writes = typeof flags === 'number' && (flags & (actual.constants.O_WRONLY | actual.constants.O_RDWR)) !== 0;
+    if (writes && inStore(at)) disk.before?.(`open ${at}`);
+    const made = writes && !actual.existsSync(at);
+    const fd = actual.openSync(path, flags, mode);
+    const kind = kindOf(at);
+    disk.names.set(fd, kind);
+    disk.paths.set(fd, at);
+    disk.through.delete(fd);
+    const sync = writes && (flags & actual.constants.O_SYNC) === actual.constants.O_SYNC;
+    if (sync) disk.through.add(fd);
+    if (writes && kind !== 'other') disk.calls.push(`open ${kind}${sync ? ' sync' : ''}`);
+    if (made && inStore(at)) disk.after?.('create', at);
     return fd;
   };
+  const writeFileSync: typeof actual.writeFileSync = (file, data, options) => {
+    const at = typeof file === 'number' ? disk.paths.get(file) ?? '' : '';
+    if (typeof file !== 'number' || !inStore(at)) return actual.writeFileSync(file, data, options);
+    disk.before?.(`write ${at}`);
+    trips(disk.failNext === `write ${kindOf(at)}`);
+    actual.writeFileSync(file, data, options);
+    if (disk.through.has(file)) disk.after?.('through', at);
+  };
   const fsyncSync: typeof actual.fsyncSync = fd => {
-    if (disk.failNext === 'any' || (disk.failNext !== undefined && disk.failNext === disk.names.get(fd))) {
-      disk.failNext = undefined;
-      throw new Error('invented flush failure');
-    }
+    const at = disk.paths.get(fd) ?? '';
+    if (inStore(at)) disk.before?.(`fsync ${at}`);
+    trips(disk.failNext === 'any' || (disk.failNext !== undefined && disk.failNext === disk.names.get(fd)));
     disk.calls.push(`fsync ${disk.names.get(fd) ?? 'other'}`);
-    actual.fsyncSync(fd);
+    if (!disk.noFlush) actual.fsyncSync(fd);
+    if (inStore(at)) disk.after?.('fsync', at);
   };
   const renameSync: typeof actual.renameSync = (from, to) => {
-    disk.calls.push(`rename ${kindOf(String(to))}`);
+    const target = String(to);
+    if (inStore(target)) disk.before?.(`rename ${target}`);
+    trips(disk.failNext === `rename ${kindOf(target)}`);
+    disk.calls.push(`rename ${kindOf(target)}`);
     actual.renameSync(from, to);
+    if (inStore(target)) disk.after?.('rename', String(from), target);
   };
-  return { ...actual, default: { ...actual, openSync, fsyncSync, renameSync }, openSync, fsyncSync, renameSync };
+  const over = { openSync, writeFileSync, fsyncSync, renameSync };
+  return { ...actual, ...over, default: { ...actual, ...over } };
 });
 
 vi.mock('../src/index/db.js', async importOriginal => {
@@ -87,9 +127,14 @@ function project(): ProjectRef {
 beforeEach(() => {
   p = project();
   disk.calls.length = 0;
-  disk.failNext = undefined;
+  Object.assign(disk, { failNext: undefined, skip: 0, noFlush: false, before: undefined, after: undefined });
 });
 afterEach(() => rmSync(p.root, { recursive: true, force: true }));
+
+/** The temp files that are left in the folders of the sessions. */
+const leftTemps = (): string[] => (existsSync(join(p.root, SESSIONS_PATH))
+  ? readdirSync(join(p.root, SESSIONS_PATH), { recursive: true, encoding: 'utf8' }).filter(name => name.endsWith('.tmp'))
+  : []);
 
 const members = (ids: readonly SessionId[], events = 2): GroupMember[] =>
   ids.map(id => ({ batch: fixtureBatch(id, 0, events) }));
@@ -164,20 +209,34 @@ describe('a group write', () => {
   const STATE = ['open state', 'fsync state', 'rename state'];
   const twice = (calls: readonly string[]) => [...calls, ...calls];
 
-  it('writes through and ends each phase with one flush of the folder on macOS', () => {
-    const header = ['open header sync', 'rename header'];
-    const source = ['open source sync', 'rename source'];
-
+  it('writes through and flushes the folder before the renames of a phase and after them on macOS', () => {
     group([FIRST, SECOND], { platform: 'darwin', indexer: fakeIndexer() });
 
     expect(phaseSync('darwin')).toBe('through');
     expect(disk.calls).toEqual([
       ...STATE,
-      ...twice(header), 'fsync folder',
+      ...twice(['open header sync']), 'fsync folder', ...twice(['rename header']), 'fsync folder',
       ...twice(['open events sync']), 'fsync folder',
-      ...twice([...source, ...header]), 'fsync folder',
+      ...twice(['open source sync', 'open header sync']), 'fsync folder',
+      ...twice(['rename source', 'rename header']), 'fsync folder',
       ...STATE,
       'index', 'index',
+    ]);
+  });
+
+  it('adds no flush to a phase with no file to rename on macOS', () => {
+    group([FIRST, SECOND]);
+    disk.calls.length = 0;
+
+    unwrap(writeGroup(p, [FIRST, SECOND].map(id => ({ batch: fixtureBatch(id, 2, 4) })), { platform: 'darwin' }));
+
+    // The first phase of stored sessions has no temp file, so it has its one flush of the folder only.
+    expect(disk.calls.filter(call => !call.startsWith('open '))).toEqual([
+      'fsync state', 'rename state',
+      'fsync folder',
+      'fsync folder',
+      'fsync folder', ...twice(['rename source', 'rename header']), 'fsync folder',
+      'fsync state', 'rename state',
     ]);
   });
 
@@ -201,12 +260,17 @@ describe('a group write', () => {
   /** The first step of each phase that ends with a flush. A failure armed there fails a flush of that phase. */
   const PHASES = ['generation', 'initial-header', 'append', 'source', 'publish'] as const;
   // The flush of a file, or of the state, at the first and at the last member, and the flush of the folder of a phase.
-  const CASES = SYSTEMS.flatMap(platform => PHASES.flatMap(step => [
-    [platform, step, 1, 'any'] as const, [platform, step, 3, 'any'] as const,
-    ...(step === 'generation' || step === 'publish' ? [] : [[platform, step, 1, 'folder'] as const]),
-  ]));
+  // On macOS the first and third phase flush a folder before their renames too: `skip` 1 is the flush after them.
+  const CASES = [
+    ...SYSTEMS.flatMap(platform => PHASES.flatMap(step => [
+      [platform, step, 1, 'any', 0] as const, [platform, step, 3, 'any', 0] as const,
+      ...(step === 'generation' || step === 'publish' ? [] : [[platform, step, 1, 'folder', 0] as const]),
+    ])),
+    ['darwin', 'initial-header', 1, 'folder', 1] as const,
+    ['darwin', 'source', 1, 'folder', 1] as const,
+  ];
 
-  it.each(CASES)('stores no session after a failed flush on %s from the step %s of member %i (%s)', (platform, step, nth, kind) => {
+  it.each(CASES)('stores no session after a failed flush on %s from the step %s of member %i (%s, %i passed)', (platform, step, nth, kind, skip) => {
     const ids = [FIRST, SECOND, THIRD];
     const indexer = fakeIndexer();
     const steps: WriteStep[] = [];
@@ -216,11 +280,12 @@ describe('a group write', () => {
       platform, indexer,
       onStep: reached => {
         steps.push(reached);
-        if (reached === step && ++seen === nth) disk.failNext = kind;
+        if (reached === step && ++seen === nth) Object.assign(disk, { failNext: kind, skip });
       },
     });
 
     expect(disk.failNext).toBeUndefined();
+    expect(leftTemps()).toEqual([]);
     expect(written.failed).toBe(true);
     expect(written.results).toEqual(ids.map(() => err('IO_ERROR')));
     const later = PHASES.slice(PHASES.indexOf(step) + 1);
@@ -238,9 +303,14 @@ describe('a group write', () => {
 
   /** Each failure leaves at least one header above `published`. */
   const LEFT_ABOVE: readonly (readonly [string, readonly SessionId[], () => unknown])[] = [
-    ['a group write whose last flush of the folder fails', [FIRST, SECOND, THIRD], () => writeGroup(p, members([FIRST, SECOND, THIRD]), {
-      onStep: step => { if (step === 'source') disk.failNext = 'folder'; },
-    })],
+    ...SYSTEMS.map((platform): (typeof LEFT_ABOVE)[number] => [
+      `a group write whose last flush of the folder fails on ${platform}`, [FIRST, SECOND, THIRD],
+      () => writeGroup(p, members([FIRST, SECOND, THIRD]), {
+        platform,
+        // On macOS the flush before the renames passes first.
+        onStep: step => { if (step === 'source') Object.assign(disk, { failNext: 'folder', skip: platform === 'darwin' ? 1 : 0 }); },
+      }),
+    ]),
     ['a group write that can not publish', [FIRST, SECOND, THIRD], () => writeGroup(p, members([FIRST, SECOND, THIRD]), {
       onStep: step => { if (step === 'publish') disk.failNext = 'any'; },
     })],
@@ -263,6 +333,79 @@ describe('a group write', () => {
 
     nextRun([...ids, FOURTH]);
     expectWhole([...ids, FOURTH]);
+  });
+
+  it('leaves no mark for a header that was not renamed, so the next write goes on', () => {
+    const written = group([FIRST, SECOND], {
+      platform: 'darwin', onStep: step => { if (step === 'source') disk.failNext = 'folder'; },
+    });
+
+    expect(written.failed).toBe(true);
+    expect(writeBatch(p, fixtureBatch(FOURTH, 0, 2)).ok).toBe(true);
+  });
+
+  const atHeaderOfSecond = (run: (paths: string) => void): GroupOptions => ({
+    platform: 'darwin',
+    onStep: (step, id) => {
+      if (step === 'header' && id === SECOND) run(join(p.root, unwrap(pathsForHeader(header(SECOND))).header));
+    },
+  });
+  const codes = (written: ReturnType<typeof group>) =>
+    written.results.map(result => (result?.ok === true ? 'ok' : result?.error.code));
+
+  it('removes the temp files of a member that leaves a phase after a part of its files', () => {
+    const written = group([FIRST, SECOND, THIRD], atHeaderOfSecond(path => chmodSync(path, 0o644)));
+
+    expect(codes(written)).toEqual(['ok', 'UNTRUSTED_FILE', 'ok']);
+    expect(leftTemps()).toEqual([]);
+    expect(consumedEntries(p, FIRST)).toBe(2);
+  });
+
+  it.each([
+    ['its target changed', 'CONCURRENT_CHANGE', (path: string) => path],
+    ['its temp file changed', 'UNTRUSTED_FILE', (path: string) => {
+      const name = readdirSync(dirname(path)).find(one => one.startsWith(basename(path)) && one.endsWith('.tmp'));
+      return join(dirname(path), name ?? 'absent');
+    }],
+  ])('checks each file after the flush: a member where %s during it gets %s and the others are written', (_case, code, victim) => {
+    const written = group([FIRST, SECOND, THIRD], atHeaderOfSecond(path => {
+      // The next flush of a folder is the one before the renames. Another file takes the place during it.
+      let done = false;
+      disk.before = name => {
+        if (done || !name.startsWith('fsync ') || !name.endsWith(dirname(path))) return;
+        done = true;
+        const at = victim(path);
+        const bytes = readFileSync(at);
+        renameSync(at, `${at}.old`);
+        writeFileSync(at, bytes, { mode: 0o600 });
+        rmSync(`${at}.old`);
+      };
+    }));
+
+    expect(codes(written)).toEqual(['ok', code, 'ok']);
+    expect([FIRST, THIRD].map(id => consumedEntries(p, id))).toEqual([2, 2]);
+    // The file of the other writer stays. Each temp file of this write is gone.
+    expect(leftTemps().length).toBe(code === 'UNTRUSTED_FILE' ? 1 : 0);
+  });
+
+  it.each(SYSTEMS)('leaves no temp file after a failed write of one or a failed rename on %s', platform => {
+    for (const failNext of ['write header', 'rename header']) {
+      Object.assign(disk, { failNext, skip: 1 });
+
+      const written = group([FIRST, SECOND, THIRD], { platform });
+
+      expect(disk.failNext).toBeUndefined();
+      expect(codes(written)).toEqual(['IO_ERROR', 'IO_ERROR', 'IO_ERROR']);
+      expect(leftTemps()).toEqual([]);
+      unwrap(repairAtStart(p));
+    }
+  });
+
+  it('leaves no temp file when a step throws in a phase', () => {
+    const written = writeGroup(p, members([FIRST, SECOND]), atHeaderOfSecond(() => { throw new Error('invented'); }));
+
+    expect(written.ok).toBe(false);
+    expect(leftTemps()).toEqual([]);
   });
 
   it('gives a member that is tombstoned, refused or not planned its own result and writes the others', () => {
@@ -355,4 +498,100 @@ describe('a group write', () => {
     for (const id of [FIRST, SECOND, THIRD]) unwrap(indexer.indexSession(p, header(id), deadline));
     expect(disk.commits).toBe(0);
   });
+});
+
+describe('a power loss in a group write', () => {
+  const GROUP = [FIRST, SECOND, THIRD];
+  const TOTAL = 4;
+  /** `drive`: the bytes that the drive holds. `durable`: those that a power loss can not take. */
+  interface Inode { drive: Buffer; durable: Buffer }
+  interface Crash { readonly name: string; readonly files: ReadonlyMap<string, Buffer>; readonly state: Buffer }
+
+  it.each(SYSTEMS.flatMap(platform => [[platform, true] as const, [platform, false] as const]))(
+    'on %s (a stored session in the group: %s) loses no row that the offsets cover and doubles none, on a drive that keeps a rename and loses bytes',
+    (platform, existing) => {
+      if (existing) unwrap(writeBatch(p, fixtureBatch(FIRST, 0, 2)));
+      const month = join(p.root, SESSIONS_PATH, '2026', '12');
+      const statePath = join(p.root, STATE_PATH);
+      const inode = (bytes: Buffer): Inode => ({ drive: bytes, durable: bytes });
+      const live = new Map<string, Inode>(existsSync(month)
+        ? readdirSync(month).map(name => [name, inode(readFileSync(join(month, name)))]) : []);
+      let stored = new Map(live);
+      // The names that changed since the last flush of the folder.
+      let pending: [string, Inode][] = [];
+      const states = [readFileSync(statePath)];
+      const crashes: Crash[] = [];
+      const crash = (name: string): void => {
+        const variants: [string, readonly (readonly [string, Inode])[]][] = [['none', []], ['all', pending],
+          ...pending.map((one, at): [string, [string, Inode][]] => [`only ${at}`, [one]])];
+        for (const [variant, applied] of variants) {
+          const folder = new Map(stored);
+          for (const [file, node] of applied) folder.set(file, node);
+          const files = new Map([...folder].filter(([file]) => !file.endsWith('.tmp')).map(([file, node]) => [file, node.durable]));
+          for (const [at, value] of states.entries()) crashes.push({ name: `${name}, ${variant}, state ${at}`, files, state: value });
+        }
+      };
+      const track: NonNullable<typeof disk.after> = (op, path, to) => {
+        const name = basename(path);
+        if (path === month && op === 'fsync') {
+          // On macOS the flush is one of the drive: it covers the bytes that were written through.
+          if (platform === 'darwin') for (const node of live.values()) node.durable = node.drive;
+          stored = new Map(live);
+          pending = [];
+        } else if (/state\.json/u.test(path)) {
+          if (op === 'rename') states.push(readFileSync(String(to)));
+        } else if (op === 'create') {
+          const node = inode(Buffer.alloc(0));
+          live.set(name, node);
+          if (!name.endsWith('.tmp')) pending.push([name, node]);
+        } else if (op === 'rename') {
+          const node = live.get(name) as Inode;
+          live.delete(name);
+          live.set(basename(String(to)), node);
+          pending.push([basename(String(to)), node]);
+        } else {
+          const node = live.get(name) as Inode;
+          node.drive = readFileSync(path);
+          if (op === 'fsync') node.durable = node.drive;
+        }
+      };
+      Object.assign(disk, { noFlush: true, before: crash, after: track });
+
+      const written = unwrap(writeGroup(
+        p, GROUP.map((id, at) => ({ batch: fixtureBatch(id, existing && at === 0 ? 2 : 0, TOTAL) })), { platform },
+      ));
+      crash('end');
+      Object.assign(disk, { before: undefined, after: undefined });
+
+      expect(written.failed).toBe(false);
+      const bad: string[] = [];
+      for (const one of crashes) {
+        rmSync(month, { recursive: true, force: true });
+        mkdirSync(month, 0o700);
+        for (const [name, bytes] of one.files) writeFileSync(join(month, name), bytes, { mode: 0o600 });
+        writeFileSync(statePath, one.state, { mode: 0o600 });
+        const repaired = repairAtStart(p);
+        const faults: string[] = repaired.ok ? [] : [repaired.error.code];
+        for (const id of repaired.ok ? GROUP : []) {
+          const from = consumedEntries(p, id);
+          if (from < TOTAL) {
+            const done = writeBatch(p, fixtureBatch(id, from, TOTAL));
+            if (!done.ok) faults.push(done.error.code);
+          }
+          const read = readEvents(p, id, { limit: 100 });
+          const got = read.ok ? read.value.events.map(event => `${event.seq}:${event.source_uid}`) : [read.error.code];
+          const want = fixtureBatch(id, 0, TOTAL).events.map((event, at) => `${at + 1}:${event.source_uid}`);
+          if (got.join() !== want.join()) faults.push(`${id.at(-1)} has ${got.length} rows from ${from}`);
+        }
+        const numbers = GROUP.flatMap(id => {
+          const found = findHeader(p, id);
+          return found.ok ? [found.value.capture_seq] : [];
+        });
+        if (new Set(numbers).size !== GROUP.length) faults.push(`numbers ${numbers.join()}`);
+        if (faults.length > 0) bad.push(`${one.name}: ${faults.join('; ')}`);
+      }
+      expect(crashes.length).toBeGreaterThan(50);
+      expect({ states: bad.length, first: bad.slice(0, 4) }).toEqual({ states: 0, first: [] });
+    }, 300_000,
+  );
 });
