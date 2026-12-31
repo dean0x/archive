@@ -8,11 +8,14 @@ import { recheckProject } from './project.js';
 export const ERROR_LOG_CAP = 64 * 1024;
 const CODES: ReadonlySet<unknown> = new Set(ERROR_CODES);
 
-interface Entry {
+export interface ErrorLogEntry {
   readonly code: ErrorCode;
   readonly sessionId: SessionId | undefined;
   readonly seq: number | undefined;
 }
+
+/** The lines of the log, oldest first. */
+export type ErrorLogEntries = 'unreadable' | readonly ErrorLogEntry[];
 
 export type ErrorLogReport = 'unreadable' | {
   readonly lines: number;
@@ -20,9 +23,9 @@ export type ErrorLogReport = 'unreadable' | {
 };
 
 const knownCode = (code: unknown): code is ErrorCode => CODES.has(code);
-const encode = (entry: Entry): Buffer => Buffer.from(`${JSON.stringify(entry)}\n`);
+const encode = (entry: ErrorLogEntry): Buffer => Buffer.from(`${JSON.stringify(entry)}\n`);
 
-function parseEntry(input: unknown): Result<Entry> {
+function parseEntry(input: unknown): Result<ErrorLogEntry> {
   try {
     if (typeof input !== 'object' || input === null || !('code' in input)) return err('BAD_INPUT');
     const { code } = input;
@@ -40,9 +43,8 @@ function parseEntry(input: unknown): Result<Entry> {
 }
 
 /** Accept only complete lines in the same format the writer emits. */
-function knownLines(bytes: Buffer): ErrorLogReport {
-  let lines = 0;
-  let last: Entry | undefined;
+function knownLines(bytes: Buffer): ErrorLogEntries {
+  const entries: ErrorLogEntry[] = [];
   for (let start = 0; start < bytes.length;) {
     const end = bytes.indexOf(0x0a, start);
     if (end < 0) return 'unreadable';
@@ -50,20 +52,26 @@ function knownLines(bytes: Buffer): ErrorLogReport {
     if (!parsed.ok) return 'unreadable';
     const entry = parseEntry(parsed.value);
     if (!entry.ok || !encode(entry.value).equals(bytes.subarray(start, end + 1))) return 'unreadable';
-    last = entry.value;
-    lines += 1;
+    entries.push(entry.value);
     start = end + 1;
   }
-  return { lines, last: last === undefined ? null : { code: last.code, sessionId: last.sessionId ?? null } };
+  return entries;
 }
 
 /** Read without repair. An absent log holds zero lines. */
-export function readErrorLog(p: ProjectRef): ErrorLogReport {
+export function readErrorEntries(p: ProjectRef): ErrorLogEntries {
   const relative = join(NAMES.dataDir, NAMES.archiveDir, NAMES.errorLog);
   if (!recheckProject(p).ok || !guardPath(p, relative, 'read').ok) return 'unreadable';
   const bytes = readPrivate(storePath(p, relative), ERROR_LOG_CAP);
   if (bytes.ok) return knownLines(bytes.value);
-  return bytes.error.code === 'NOT_FOUND' ? { lines: 0, last: null } : 'unreadable';
+  return bytes.error.code === 'NOT_FOUND' ? [] : 'unreadable';
+}
+
+/** The count of the lines and the last one. A caller that already read the lines gives them, so the log is read once. */
+export function readErrorLog(p: ProjectRef, entries: ErrorLogEntries = readErrorEntries(p)): ErrorLogReport {
+  if (entries === 'unreadable') return entries;
+  const last = entries.at(-1);
+  return { lines: entries.length, last: last === undefined ? null : { code: last.code, sessionId: last.sessionId ?? null } };
 }
 
 export function logError(p: ProjectRef, input: unknown): Result<void> {

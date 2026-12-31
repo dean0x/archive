@@ -17,6 +17,9 @@ import { appendSourceFile, jsonl, userEntry } from '../../../tests/helpers/trans
 import { queue, runWorker, runWorkerOk, testSourceRoot, turn, workerEnv, writeSession } from '../../../tests/helpers/worker-fixture.js';
 import { fixtureState, writeFixtureState } from '../../../tests/helpers/record-fixture.js';
 import { knownSessions } from '../src/capture/catchup.js';
+import type { WorkerOptions } from '../src/capture/worker.js';
+import { CAPTURE_HOLD_MS } from '../src/deadline.js';
+import { logError } from '../src/errlog.js';
 import { archivePath } from '../src/guards.js';
 import { doctor } from '../src/install/doctor.js';
 import type { DoctorOptions } from '../src/install/doctor.js';
@@ -612,6 +615,104 @@ describe('the agents that are off in the project', () => {
     p = unwrap(checkActiveProject(p.root));
 
     expect(report().otherAgentsNotes).toBeUndefined();
+  });
+});
+
+describe('a session that waits because its write does not end in the hold time', () => {
+  const short = (id: SessionId): string => id.slice(0, 8);
+  const one = (id: SessionId): string => '1 session waits, because the store was busy or its write needs more than 2 seconds: ' +
+    `${short(id)}. The next capture tries it again.`;
+  const note = (): string | undefined => report().waitingNote;
+  const busy = (id: SessionId, lines: number): void => {
+    for (let line = 0; line < lines; line += 1) unwrap(logError(p, { code: 'LOCK_BUSY', sessionId: id }));
+  };
+  const cached = (id: SessionId, state: 'next-wake' | 'done'): void => {
+    const entry: CacheEntry = { kind: 'ours', id, start: '', from: [], state, sig: '', cover: '', pass: '' };
+    unwrap(writeCache(p, { sessions: new Map([['f'.repeat(32), entry]]), folders: [], stamp: null, listed: new Set() }));
+  };
+
+  /** A clock on which the plan of the write of one session takes longer than the hold time. */
+  function slowPlan(session: SessionId): WorkerOptions {
+    let now = 0;
+    return {
+      clock: () => now,
+      onStep: (step, id) => { if (step === 'tombstones' && id === session) now += CAPTURE_HOLD_MS + 1; },
+    };
+  }
+
+  it.each([['a single write', [SESSION]], ['a group write', [SESSION, OTHER_SESSION]]])(
+    'names it after three passes of %s, and gives no line after it is stored', async (_name, ids) => {
+      testSourceRoot();
+      for (const id of ids) {
+        writeSession(p.root, id, turn(p.root, 1));
+        queue(p, 'Stop', id);
+      }
+
+      for (let pass = 0; pass < 3; pass += 1) await runWorker(p, slowPlan(SESSION));
+      expect(note()).toBe(one(SESSION));
+
+      await runWorkerOk(p);
+      expect(note()).toBeUndefined();
+    },
+  );
+
+  it('gives no line with two lines of a busy write', () => {
+    queue(p, 'Stop', SESSION);
+    busy(SESSION, 2);
+
+    expect(note()).toBeUndefined();
+
+    busy(SESSION, 1);
+    expect(note()).toBe(one(SESSION));
+  });
+
+  it('gives no line for a session that does not wait', () => {
+    busy(SESSION, 3);
+    queue(p, 'Stop', OTHER_SESSION);
+
+    expect(note()).toBeUndefined();
+  });
+
+  it('names a session of another agent only while it waits for the next wake', () => {
+    busy(SESSION, 3);
+
+    cached(SESSION, 'next-wake');
+    expect(note()).toBe(one(SESSION));
+
+    cached(SESSION, 'done');
+    expect(note()).toBeUndefined();
+  });
+
+  it('names at most ten, and counts the others', () => {
+    const ids = Array.from({ length: 12 }, (_, at) => `${String(at + 10)}000000-0000-4000-8000-000000000000` as SessionId);
+    for (const id of ids) {
+      queue(p, 'Stop', id);
+      busy(id, 3);
+    }
+
+    expect(note()).toBe('12 sessions wait, because the store was busy or their writes need more than 2 seconds: ' +
+      `${ids.slice(0, 10).map(short).join(', ')}, and 2 more. The next capture tries them again.`);
+  });
+
+  it.each([
+    ['a damaged log', () => writeFileSync(archiveFile(NAMES.errorLog), 'invented\n', { flag: 'a' })],
+    ['a queue folder that fails its check', () => chmodSync(archiveFile(NAMES.queueDir), 0o755)],
+  ])('gives no line, and does not fail, with %s', (_name, damage) => {
+    queue(p, 'Stop', SESSION);
+    busy(SESSION, 3);
+
+    damage();
+
+    expect(note()).toBeUndefined();
+  });
+
+  it('gives no line, and does not fail, with a cache that fails its check', () => {
+    busy(SESSION, 3);
+    cached(SESSION, 'next-wake');
+
+    chmodSync(archiveFile(NAMES.agentsCache), 0o644);
+
+    expect(note()).toBeUndefined();
   });
 });
 

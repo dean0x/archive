@@ -16,6 +16,7 @@ import { coverAllAgents } from '../src/agents/decision.js';
 import { coverText, readDecision } from '../src/agents/decision-read.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { AGENT_TABLE } from '../src/agents/table.js';
+import { logError } from '../src/errlog.js';
 import { archivePath } from '../src/guards.js';
 import { setUpEntries } from '../src/install/agent-entries.js';
 import { doctor } from '../src/install/doctor.js';
@@ -26,6 +27,7 @@ import { writeProjectMode } from '../src/install/project-mode.js';
 import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
 import { appendHeld } from '../src/store/held.js';
+import { AGENTS_CACHE_PATH } from '../src/store/paths.js';
 
 // Each call goes to the real function, and its path stays on record.
 vi.mock('node:fs', { spy: true });
@@ -224,6 +226,21 @@ describe('the state of the project', () => {
     p = unwrap(checkActiveProject(p.root));
 
     expect([report().otherAgents, report().otherAgentsNotes]).toEqual([undefined, undefined]);
+  });
+
+  it('never opens the cache in a managed project for a session with busy writes in the log', () => {
+    join_();
+    cache({}, new Map([['0'.repeat(32), {
+      kind: 'ours', id: sessionId('one'), start: AT, from: [], state: 'next-wake', sig: '', cover: '', pass: '',
+    }]]));
+    for (let line = 0; line < 3; line += 1) unwrap(logError(p, { code: 'LOCK_BUSY', sessionId: sessionId('one') }));
+    expect(report().waitingNote).toContain(sessionId('one').slice(0, 8));
+    unwrap(withLock(p, 0, 2_000, () => writeProjectMode(p, true)));
+    p = unwrap(checkActiveProject(p.root));
+    forgetOpened();
+
+    expect(report().waitingNote).toBeUndefined();
+    expect(openedBelow(join(p.root, NAMES.dataDir)).filter(path => path === join(p.root, AGENTS_CACHE_PATH))).toEqual([]);
   });
 });
 

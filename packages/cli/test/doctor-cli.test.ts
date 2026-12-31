@@ -57,6 +57,14 @@ it('prints the note about sessions that share a number as a line', async () => {
   expect(result.stdout).toEqual([`${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, note]);
 });
 
+it('prints the note about a session that waits as a line', async () => {
+  const note = 'Invented line about a session that waits.';
+
+  const result = await doctorWith({ setup: 'ok', waitingNote: note });
+
+  expect(result.stdout).toEqual([`${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, note]);
+});
+
 it('prints no line for a report with no note', async () => {
   const result = await doctorWith({ setup: 'ok' });
 

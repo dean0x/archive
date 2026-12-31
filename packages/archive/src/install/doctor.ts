@@ -1,7 +1,7 @@
 import { accessSync, constants, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { HOOK_EVENTS, NAMES, ok, parseIndexName } from '@internal/contract';
-import type { ErrorCode, HookEvent, ProjectRef, Result } from '@internal/contract';
+import type { ErrorCode, HookEvent, ProjectRef, Result, SessionId } from '@internal/contract';
 import { readCache } from '../agents/cache.js';
 import type { AgentTable } from '../agents/table.js';
 import { acceptedSourceFolders } from '../capture/backfill.js';
@@ -11,8 +11,9 @@ import { isYoungerThan, listQueue, readQueueItem } from '../capture/queue.js';
 import { CWD_WAIT_MAX_MS, findSession, locateSession } from '../capture/session-source.js';
 import { sourceRoot } from '../capture/source-root.js';
 import type { RootCache } from '../capture/source-root.js';
-import { readErrorLog } from '../errlog.js';
-import type { ErrorLogReport } from '../errlog.js';
+import { CAPTURE_HOLD_MS } from '../deadline.js';
+import { readErrorEntries, readErrorLog } from '../errlog.js';
+import type { ErrorLogEntries, ErrorLogReport } from '../errlog.js';
 import { listPrivateDir, listSourceDir, statPath } from '../fsx.js';
 import { archivePath, guardPath, readProjectRecord, storePath } from '../guards.js';
 import type { ProjectLocation } from '../guards.js';
@@ -110,6 +111,8 @@ export interface DoctorReport {
   readonly storeWriteNote?: string;
   /** One line when two sessions or more share a number of the store. */
   readonly sharedNumberNote?: string;
+  /** One line when a session still waits after several busy writes. */
+  readonly waitingNote?: string;
   /**
    * One line for each finding about other agents: the count of the sessions that are not stored because their folder
    * is gone, each entry of theirs that a person has to know about, and what waits for the person.
@@ -408,6 +411,49 @@ function goneNote(p: ProjectRef): string | undefined {
   return `Other agents: ${count} ${sessions} not stored, because ${count === 1 ? 'its' : 'their'} folder is gone and its project is not known.`;
 }
 
+/** A session with fewer lines of a busy write may only have met a busy store. */
+const WAITING_FROM = 3;
+const WAITING_SHOWN = 10;
+
+/** The sessions of the queue. A queue or an item that can not be read names none. */
+function queuedSessions(p: ProjectRef): readonly SessionId[] {
+  const listing = listQueue(p);
+  return !listing.ok ? [] : listing.value.items.flatMap(name => {
+    const item = readQueueItem(p, name);
+    return item.ok ? [item.value.session_id] : [];
+  });
+}
+
+/** The sessions of other agents that wait for the next wake. A managed project never opens the cache. */
+function nextWakeSessions(p: ProjectRef): readonly SessionId[] {
+  const managed = isManagedOnDisk(p);
+  if (!managed.ok || managed.value) return [];
+  const cache = readCache(p);
+  return !cache.ok ? [] : [...cache.value.sessions.values()]
+    .flatMap(entry => (entry.kind === 'ours' && entry.state === 'next-wake' ? [entry.id] : []));
+}
+
+/**
+ * The sessions whose writes were busy several times and that still wait. A write is busy where another process holds
+ * the store, and also where the write does not end in the hold time, which stays so at each try.
+ */
+function waitingNote(p: ProjectRef, logged: ErrorLogEntries): string | undefined {
+  const lines = new Map<SessionId, number>();
+  for (const { code, sessionId } of logged === 'unreadable' ? [] : logged) {
+    if (code === 'LOCK_BUSY' && sessionId !== undefined) lines.set(sessionId, (lines.get(sessionId) ?? 0) + 1);
+  }
+  const often = new Set([...lines].filter(([, count]) => count >= WAITING_FROM).map(([id]) => id));
+  if (often.size === 0) return undefined;
+  const waiting = [...new Set([...queuedSessions(p), ...nextWakeSessions(p)])].filter(id => often.has(id)).toSorted();
+  if (waiting.length === 0) return undefined;
+  const [sessions, their, them] = waiting.length === 1
+    ? ['session waits', 'its write needs', 'it'] : ['sessions wait', 'their writes need', 'them'];
+  const others = waiting.length - WAITING_SHOWN;
+  const names = waiting.slice(0, WAITING_SHOWN).map(id => id.slice(0, 8)).join(', ');
+  return `${waiting.length} ${sessions}, because the store was busy or ${their} more than ${CAPTURE_HOLD_MS / 1000} seconds: ` +
+    `${names}${others > 0 ? `, and ${others} more` : ''}. The next capture tries ${them} again.`;
+}
+
 /**
  * The sessions that share a `capture_seq`, so the cursor list stops below them until the repair. A scan that fails
  * gives no line here, and a deleted session counts for none.
@@ -458,6 +504,8 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const gone = goneNote(p);
   const writeNote = storeWriteNote(p);
   const sharedNote = sharedNumberNote(p);
+  const logged = readErrorEntries(p);
+  const waiting = waitingNote(p, logged);
   const hookNote = hookMissNote(p);
   const skippedNote = skippedStartsNote(p);
   const table = options.table === undefined ? {} : { table: options.table };
@@ -478,6 +526,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     ...(storeNote === undefined ? {} : { storeNote }),
     ...(writeNote === undefined ? {} : { storeWriteNote: writeNote }),
     ...(sharedNote === undefined ? {} : { sharedNumberNote: sharedNote }),
+    ...(waiting === undefined ? {} : { waitingNote: waiting }),
     ...(otherAgentsNotes.length === 0 ? {} : { otherAgentsNotes }),
     ...(others === undefined ? {} : { otherAgents: others.field }),
     ...(hookNote === undefined ? {} : { hookNote }),
@@ -487,7 +536,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     hooks: reportHooks(p, node, entry),
     recall: reportRecall(p.root, node, entry, env),
     queue,
-    errorLog: readErrorLog(p),
+    errorLog: readErrorLog(p, logged),
     cleanup: reportCleanup(active.value),
     capture: {
       lastAt: stateStat.ok && stateStat.value !== undefined ? new Date(Number(stateStat.value.mtimeMs)).toISOString() : null,
