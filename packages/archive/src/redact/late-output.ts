@@ -64,6 +64,8 @@ const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
   ['codex', /(?:^|\.)(?:wait|wait_agent|close_agent|resume_agent)$/u],
   ['gemini-cli', /^read_background_output$/u],
   ['kimi-code', /^TaskOutput$/u],
+  // A helper or a team of Cline, whose answer comes in the result, and the tools of our server.
+  ['cline', /^(?:spawn_agent|ux_verifier|archive__(?:search|show))$|^(?:subagent|team)_/u],
   // A subagent of Goose, whose answer comes in the result or in a later message, and the tools that give the text of
   // other sessions.
   ['goose', /(?:^|__)(?:delegate|chatrecall|manage_schedule)$/u],
@@ -159,6 +161,20 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)share\/crush(?:\/|$)/u,
     /\$\{?crush_(?:data_dir|global_data)(?!\w)/u,
   ]],
+  ['cline', [
+    // `<temporary folder>/cline-command-<random>/`: the log of a command in the background, and the file beside it.
+    /(?:^|\/)cline-(?:command-|[^/*?[{]*[*?[{])/u,
+    // The folder of Cline, its data folder, a glob in them, and the sessions, databases and old tasks below.
+    /(?:^|\/)\.cline(?:\/data)?(?:$|\/[^/]*[*?[{])/u,
+    /(?:^|\/)\.cline\/data\/(?:sessions|db|tasks)(?:\/|$)/u,
+    // The session files in any folder, also with a glob at their end.
+    /\.(?:messages|compaction)\.(?:json(?!\.?[\w-])|[^/*?[{]{0,32}[*?[{])/u,
+    // The databases in any folder, and the list of sessions that stands for one of them.
+    /(?:^|\/)(?:sessions|session-search)\.db(?:-wal|-shm)?(?!\.?[\w-])/u,
+    /(?:^|\/)sessions\.index\.json(?!\.?[\w-])/u,
+    // The variables that name a folder of Cline.
+    /\$\{?cline_(?:dir|data_dir|session_data_dir|db_data_dir)(?!\w)/u,
+  ]],
   ['gemini-cli', [
     // `.gemini/tmp/<project>/tool-outputs/session-<id>/<tool>_<call id>.txt`
     /(?:^|\/)\.gemini\/tmp\/[^/]+\/tool-outputs(?:\/|$)/u,
@@ -183,6 +199,7 @@ const PRINTS_SESSIONS: ReadonlyMap<string, RegExp> = new Map([
   ['opencode', printCommand(String.raw`opencode(?:-ai)?(?:@[\w.-]+)?`, 'export|db|session')],
   ['goose', printCommand('goose', 'sessions?|schedule|chatrecall')],
   ['crush', printCommand('crush', 'sessions?|stats|projects|logs')],
+  ['cline', printCommand(String.raw`cline(?:@[\w.-]+)?`, 'history')],
 ]);
 // The escapes of a JSON text that change where a word or a command ends.
 const ESCAPES: ReadonlyMap<string, string> = new Map([['n', '\n'], ['r', '\r'], ['t', ' '], ['"', '"'], ['\\', '\\']]);

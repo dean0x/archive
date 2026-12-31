@@ -285,6 +285,48 @@ describe('a call that names a file in which an agent saves output', () => {
     expect([unbound.filter(name => !dropped(name)), bound.filter(dropped)]).toEqual([[], []]);
   });
 
+  it('drops the result of each Cline tool that brings the text of a helper, of a team or of another session', () => {
+    const dropped = (name: string): boolean => createRunningSessions('cline', {}).drops(name, '{}', false);
+    const unbound = [
+      'spawn_agent', 'subagent_reviewer', 'ux_verifier', 'team_run_task', 'team_read_outcome', 'archive__search',
+      'archive__show',
+    ];
+    const bound = ['read_files', 'run_commands', 'editor', 'spawn_agents_notes', 'archive__list', 'my_team_tool'];
+
+    expect([unbound.filter(name => !dropped(name)), bound.filter(dropped)]).toEqual([[], []]);
+  });
+
+  it.each([
+    'cat /invented/T/cline-command-Ab12Cd/output.log', 'cat /invented/T/cline-command-Ab12Cd/active-command.json',
+    'cat /invented/T/cline-command-*/output.log', 'cat /invented/T/cline-c*/output.log',
+    'grep -r gate ~/.cline', 'grep -r gate ~/.cline/*', 'grep -r gate /invented/.cline/data',
+    'grep -r gate /invented/.cline/data/*', 'ls .cline/data/sessions/1_a', 'cat .cline/data/db/x', 'cat .cline/data/tasks/1/x',
+    'cat 1_a/1_a.messages.json', 'cat /invented/*.messages.json', 'cat x.messages.*', 'cat 1_a.compaction.json',
+    'sqlite3 sessions.db .dump', 'strings sessions.db-wal', 'sqlite3 /invented/session-search.db .dump',
+    'cat /invented/sessions.index.json', 'ls $CLINE_DIR', 'ls "${CLINE_DATA_DIR}"/x', 'ls $CLINE_SESSION_DATA_DIR',
+    'ls $CLINE_DB_DATA_DIR', 'cline history', 'npx -y cline history export 1_a', 'cline@latest history --json',
+    '/usr/local/bin/cline --config /invented history',
+  ])('drops the result of the Cline command %j', command => {
+    expect(createRunningSessions('cline', {}).drops('run_commands', { commands: [command] }, false)).toBe(true);
+  });
+
+  it.each([
+    'ls .clinerules', 'cat .cline/skills/a/SKILL.md', 'cat _locales/en/messages.json', 'cat src/sessions.db.md',
+    'cat output.log', 'cline --version; echo history', 'git log -- cline.md', 'cat docs/cline-notes/a.md',
+    'export CLINE_DIR=/invented', 'echo $CLINE_DIRECTION',
+  ])('keeps the result of the command %j for Cline', command => {
+    expect(createRunningSessions('cline', {}).drops('run_commands', { commands: [command] }, false)).toBe(false);
+  });
+
+  it('judges a long input of Cline in a short time', () => {
+    const inputs = ['cline ', '.cline/', 'cline-', 'a.messages.', '$cline_', '*'].map(word => word.repeat(200_000));
+    const start = performance.now();
+
+    for (const input of inputs) createRunningSessions('cline', {}).drops('run_commands', { commands: [input] }, false);
+
+    expect(performance.now() - start).toBeLessThan(5_000);
+  });
+
   const gooseScript = (code: string, tool = 'execute_typescript'): boolean =>
     createRunningSessions('goose', {}).drops(tool, { code }, false);
 
