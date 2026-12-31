@@ -5,10 +5,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { NAMES, parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId, SideFile } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  COPIES, EVENTS, INDEXES, KV, MESSAGES, MESSAGES_2, PARTS, PARTS_2, SCHEMA, SESSIONS, SESSIONS_2, TABLES_2,
+  bumpSession as bump, changeDatabase, insertRow as insert,
+} from '../../../tests/helpers/agent-databases.js';
+import type { Value } from '../../../tests/helpers/agent-databases.js';
 import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { settle } from '../../../tests/helpers/foreign-writer.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { eventsFileText } from '../../../tests/helpers/session-capture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
@@ -40,19 +44,6 @@ const VALUE = '4821-0093';
 const CONTROL = '7350-6612';
 const line = (value: string): string => `the gate opens at ${value}`;
 
-/** The columns of the 1.x tables that the reader uses, and some that it does not. */
-const SESSIONS = `CREATE TABLE session (
-  id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT, title TEXT, version TEXT, revert TEXT,
-  permission TEXT, time_created INTEGER, time_updated INTEGER);`;
-const MESSAGES = 'CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);';
-const PARTS = `CREATE TABLE part (
-  id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);`;
-const EVENTS = 'CREATE TABLE event_sequence (aggregate_id text PRIMARY KEY NOT NULL, seq integer NOT NULL, owner_id text);';
-const INDEXES = 'CREATE INDEX message_of ON message(session_id); CREATE INDEX part_of ON part(session_id);';
-const COPIES = 'CREATE TABLE session_v2 (id TEXT PRIMARY KEY);';
-const KV = 'CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT, time_updated INTEGER);';
-const SCHEMA = `${SESSIONS}${MESSAGES}${PARTS}${EVENTS}`;
-
 let root: string;
 let file: string;
 let folder = '';
@@ -69,32 +60,9 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** Run a change of the database as another program does: open, write, close. */
-function change(write: (db: DatabaseSync) => void): void {
-  const db = new DatabaseSync(file);
-  try {
-    write(db);
-  } finally {
-    db.close();
-  }
-  settle(file);
-}
+const change = (write: (db: DatabaseSync) => void): void => changeDatabase(file, write);
 
 const create = (schema = SCHEMA): void => change(db => db.exec(`PRAGMA journal_mode = wal; ${schema}`));
-
-type Value = string | number | null | Uint8Array;
-
-function insert(db: DatabaseSync, table: string, row: Record<string, Value>): void {
-  const columns = Object.keys(row);
-  db.prepare(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
-    .run(...Object.values(row));
-}
-
-/** OpenCode raises the number of a session with each saved change. */
-function bump(db: DatabaseSync, session: string): void {
-  db.prepare('INSERT INTO event_sequence (aggregate_id, seq) VALUES (?, 0) ON CONFLICT (aggregate_id) DO UPDATE SET seq = seq + 1')
-    .run(session);
-}
 
 function addSession(id = SESSION, over: Record<string, Value> = {}): void {
   change(db => insert(db, 'session', {
@@ -156,17 +124,6 @@ function talk(prompt: string, answer: string, sentBy: Sent = {}): void {
   message('user', [text(prompt)], sentBy);
   message('assistant', [text(answer)], sentBy);
 }
-
-/** The columns of the 2.x tables that the reader uses, and some that it does not. */
-const SESSIONS_2 = `CREATE TABLE session_v2 (
-  id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT, title TEXT, version TEXT, metadata TEXT, revert TEXT,
-  fork_session_id TEXT, time_created INTEGER, time_updated INTEGER);`;
-const MESSAGES_2 = `CREATE TABLE session_message (
-  id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);`;
-const PARTS_2 = 'CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT);';
-const INDEXES_2 = `CREATE INDEX message_2_of ON session_message(session_id); CREATE INDEX part_2_of ON session_part(session_id);
-  CREATE UNIQUE INDEX part_2_at ON session_part(message_id, ordinal);`;
-const TABLES_2 = `${SESSIONS_2}${MESSAGES_2}${PARTS_2}${INDEXES_2}`;
 
 /** An id in the form of OpenCode: its first characters hold the time, here in seconds after the start of the session. */
 const msgId = (at: number, tail = 'AbCdEfGhIjKlMn'): string => `msg_${(START + at * 1000).toString(16).padStart(12, '0')}${tail}`;

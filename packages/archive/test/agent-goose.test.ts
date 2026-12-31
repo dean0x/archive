@@ -5,10 +5,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { NAMES, parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId, SideFile } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  GOOSE_MESSAGES, GOOSE_SCHEMA, changeDatabase, gooseSessionsTable, insertRow,
+} from '../../../tests/helpers/agent-databases.js';
+import type { Value } from '../../../tests/helpers/agent-databases.js';
 import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { settle } from '../../../tests/helpers/foreign-writer.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { eventsFileText } from '../../../tests/helpers/session-capture.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
@@ -41,27 +44,8 @@ const VALUE = '4821-0093';
 const CONTROL = '7350-6612';
 const line = (value: string): string => `the gate opens at ${value}`;
 
-/** The tables and indexes of a database of schema 18. */
-const MESSAGES = `CREATE TABLE messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, session_id TEXT NOT NULL REFERENCES sessions(id),
-  role TEXT NOT NULL, content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL,
-  timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP, tokens INTEGER, metadata_json TEXT);
-CREATE INDEX idx_messages_session ON messages(session_id);
-CREATE INDEX idx_messages_timestamp ON messages(timestamp);
-CREATE INDEX idx_messages_message_id ON messages(message_id);`;
-const sessionsTable = (more: string): string => `CREATE TABLE sessions (
-  id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
-  session_type TEXT NOT NULL DEFAULT 'user', working_dir TEXT NOT NULL,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  extension_data TEXT DEFAULT '{}', recipe_json TEXT${more});`;
-const SCHEMA = `${sessionsTable(', parent_session_id TEXT')}
-CREATE INDEX idx_sessions_updated ON sessions(updated_at DESC);
-CREATE INDEX idx_sessions_type ON sessions(session_type);
-CREATE INDEX idx_sessions_parent ON sessions(parent_session_id);
-${MESSAGES}
-CREATE INDEX idx_messages_session_created ON messages(session_id, created_timestamp, id);`;
 /** Schema 7 to 14: no parent column, and no index by session and time. */
-const OLD_SCHEMA = `${sessionsTable('')}\n${MESSAGES}`;
+const OLD_SCHEMA = `${gooseSessionsTable('')}\n${GOOSE_MESSAGES}`;
 
 let root: string;
 let file: string;
@@ -76,30 +60,13 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** Run a change of the database as another program does: open, write, close. */
-function change(write: (db: DatabaseSync) => void): void {
-  const db = new DatabaseSync(file);
-  try {
-    write(db);
-  } finally {
-    db.close();
-  }
-  settle(file);
-}
+const change = (write: (db: DatabaseSync) => void): void => changeDatabase(file, write);
 
-const create = (schema = SCHEMA): void => change(db => db.exec(`PRAGMA journal_mode = wal; ${schema}`));
-
-type Value = string | number | null | Uint8Array;
-
-function insert(db: DatabaseSync, table: string, row: Record<string, Value>): void {
-  const columns = Object.keys(row);
-  db.prepare(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
-    .run(...Object.values(row));
-}
+const create = (schema = GOOSE_SCHEMA): void => change(db => db.exec(`PRAGMA journal_mode = wal; ${schema}`));
 
 let folder = '';
 function addSession(id = SESSION, over: Record<string, Value> = {}): void {
-  change(db => insert(db, 'sessions', {
+  change(db => insertRow(db, 'sessions', {
     id, working_dir: folder === '' ? '/invented/project' : folder, created_at: CREATED, updated_at: CREATED, ...over,
   }));
 }
@@ -118,7 +85,7 @@ let sent = 0;
 function message(role: string, content: unknown, { id, at, stored, meta, session = SESSION }: Sent = {}): void {
   sent += 1;
   const time = stored === undefined ? START + (at ?? sent) : stored;
-  change(db => insert(db, 'messages', {
+  change(db => insertRow(db, 'messages', {
     message_id: id === undefined ? `msg_${sent}` : id, session_id: session, role,
     content_json: typeof content === 'string' ? content : JSON.stringify(content), created_timestamp: time,
     metadata_json: meta === undefined ? '{"userVisible":true,"agentVisible":true}'
@@ -265,8 +232,8 @@ describe('the shape of the Goose database', () => {
 
   it.each<readonly [string, string]>([
     ['a database with no tables', 'CREATE TABLE other (id);'],
-    ['a database with no messages', sessionsTable('')],
-    ['messages with no message id', `${sessionsTable('')}\n${MESSAGES.replace('message_id TEXT, ', '').replace(/CREATE INDEX idx_messages_message_id[^;]*;/u, '')}`],
+    ['a database with no messages', gooseSessionsTable('')],
+    ['messages with no message id', `${gooseSessionsTable('')}\n${GOOSE_MESSAGES.replace('message_id TEXT, ', '').replace(/CREATE INDEX idx_messages_message_id[^;]*;/u, '')}`],
   ])('refuses %s', (_name, schema) => {
     create(schema);
 
@@ -325,7 +292,7 @@ describe('the start of a Goose session', () => {
       db.exec('BEGIN');
       for (let at = 1; at <= 501; at += 1) {
         for (const session of at === 501 ? ['oldest', 'younger', SESSION] : ['younger', SESSION]) {
-          insert(db, 'messages', {
+          insertRow(db, 'messages', {
             message_id: `m${at}`, session_id: session, role: 'user', content_json: '[]', created_timestamp: START - 3_600 + at,
           });
         }
@@ -389,7 +356,7 @@ describe('the rows of a Goose session', () => {
     change(db => {
       db.exec('BEGIN');
       for (let at = 1; at <= 701; at += 1) {
-        insert(db, 'messages', {
+        insertRow(db, 'messages', {
           session_id: SESSION, role: 'assistant', content_json: JSON.stringify([text(`row ${at}`)]), created_timestamp: START + at,
         });
       }
