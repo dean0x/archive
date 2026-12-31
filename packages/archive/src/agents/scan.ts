@@ -6,6 +6,7 @@ import { BACKFILL_LIMITS } from '../capture/backfill.js';
 import { sessionFolderOwner } from '../capture/source-root.js';
 import type { RootCache, SessionFolderOwner } from '../capture/source-root.js';
 import { logError } from '../errlog.js';
+import { statPath } from '../fsx.js';
 import { gitTracked, gitWorktrees } from '../git.js';
 import { createIndexer } from '../index/writer.js';
 import { normalizeTime } from '../parser/map.js';
@@ -282,11 +283,28 @@ function unread(round: Round, found: Found, code: ErrorCode, known?: Ours): Cach
   return ours ? { kind: 'large', sig, name } : { kind: 'large', sig };
 }
 
-/** The entry of a session whose folder is not one of the project, or has no answer. */
-function notOurs(round: Round, key: string, owner: Result<SessionFolderOwner>): CacheEntry {
+/**
+ * The digest of the size and times of each file beside the session that its start is read from, or `undefined` for a
+ * reader with none. No content is read.
+ */
+function besideSig(round: Round, { agent, session }: Found): string | undefined {
+  const paths = agent.reader.besideFiles?.(session);
+  if (paths === undefined) return undefined;
+  return cacheDigest(round.hmac, ['beside', ...paths.map(path => {
+    const stat = statPath(path);
+    return stat.ok && stat.value !== undefined ? `${stat.value.size}:${stat.value.mtimeNs}:${stat.value.ctimeNs}` : '';
+  })]);
+}
+
+/**
+ * The entry of a session whose folder is not one of the project, or has no answer. `beside` is the signature of the files
+ * beside it before a read of one failed: a change of them starts the count of the tries again.
+ */
+function notOurs(round: Round, key: string, owner: Result<SessionFolderOwner>, beside?: string): CacheEntry {
   if (owner.ok) return owner.value === 'other' ? { kind: 'other' } : { kind: 'gone', day: round.day, folders: round.folders.length };
   const before = round.entries.get(key);
-  return { kind: 'open', tries: before?.kind === 'open' ? before.tries + 1 : 1, pass: round.pass };
+  const counted = before?.kind === 'open' && (before.beside === undefined || before.beside === beside) ? before.tries : 0;
+  return { kind: 'open', tries: counted + 1, pass: round.pass, ...(beside === undefined ? {} : { beside }) };
 }
 
 const ownerOf = (round: Round, folder: string): Result<SessionFolderOwner> =>
@@ -294,11 +312,12 @@ const ownerOf = (round: Round, folder: string): Result<SessionFolderOwner> =>
 
 /**
  * The entry of a session whose start gives a code that passes. A later pass checks it again, at most `MAX_GIT_TRIES`
- * times. The signature of a session does not hold the files beside it, so a mark as bad would stay after their repair.
+ * times, and again that often after a change of a file beside it. The signature of a session does not hold those files,
+ * so a mark as bad would stay after their repair.
  */
-function later(round: Round, found: Found, code: ErrorCode, id?: SessionId): CacheEntry {
+function later(round: Round, found: Found, code: ErrorCode, beside: string | undefined, id?: SessionId): CacheEntry {
   log(round, code, id);
-  return notOurs(round, found.key, err(code));
+  return notOurs(round, found.key, err(code), beside);
 }
 
 /** Read the start of a session, check its project and decide. Nothing else of the file is read. */
@@ -310,10 +329,12 @@ function checkSession(round: Round, found: Found): Result<void> {
     set(round, key, access === 'tracked' ? { kind: 'bad', sig: found.sig } : notOurs(round, key, err('GIT_FAILED')));
     return ok(undefined);
   }
+  // Taken before the read, so a repair during the read counts as a change.
+  const beside = besideSig(round, found);
   const head = agent.reader.head(session, round.hmac);
   if (!head.ok) {
     const { code } = head.error;
-    set(round, key, PASSING.has(code) ? later(round, found, code) : unread(round, found, code));
+    set(round, key, PASSING.has(code) ? later(round, found, code, beside) : unread(round, found, code));
     return ok(undefined);
   }
   const owner = ownerOf(round, head.value.folder);
@@ -347,13 +368,15 @@ function checkSession(round: Round, found: Found): Result<void> {
   return ok(undefined);
 }
 
-function needsCheck(round: Round, { agent, key, sig }: Found): boolean {
+function needsCheck(round: Round, found: Found): boolean {
+  const { agent, key, sig } = found;
   const entry = round.entries.get(key);
   if (entry === undefined) return true;
   switch (entry.kind) {
     case 'other': return false;
     case 'gone': return round.folders.length > entry.folders || round.day !== entry.day;
-    case 'open': return entry.tries < MAX_GIT_TRIES && entry.pass !== round.pass;
+    case 'open': return entry.pass !== round.pass &&
+      (entry.tries < MAX_GIT_TRIES || (entry.beside !== undefined && entry.beside !== besideSig(round, found)));
     case 'bad': case 'large': return entry.sig !== sig;
     case 'ours': return (entry.state === 'todo' || entry.state === 'waiting') && entry.cover !== agent.cover;
   }
@@ -531,12 +554,13 @@ async function readSession(
   round: Round, found: Found, entry: Ours, notes: 'yes' | 'skip', runner: RedactionRunner,
 ): Promise<Result<Read>> {
   const { p, options } = round;
+  const beside = besideSig(round, found);
   const source = found.agent.reader.source(found.session, round.hmac);
   if (!source.ok) {
     const { code } = source.error;
     // With a file beside the session, the next tries are checks of its start, which have an end.
-    const after = found.agent.reader.readsBeside === true && PASSING.has(code)
-      ? later(round, found, code, entry.id) : failed(round, found, entry, code);
+    const after = beside !== undefined && PASSING.has(code)
+      ? later(round, found, code, beside, entry.id) : failed(round, found, entry, code);
     return ok({ entry: after, added: 0, bytes: 0 });
   }
   // The files were checked by their start. The folder is checked again directly before the read of their rows.

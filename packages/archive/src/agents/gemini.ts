@@ -80,13 +80,21 @@ function geminiFile(path: string): { readonly data: string; readonly slug: strin
   return { data: dirname(dirname(project)), slug: basename(project), parent: nested ? basename(into) : null };
 }
 
+const mapPath = (data: string): string => join(data, 'projects.json');
+
+/** The file beside a session file that its folder is read from. */
+export function geminiBesideFiles(path: string): readonly string[] {
+  const file = geminiFile(path);
+  return file === undefined ? [] : [mapPath(file.data)];
+}
+
 /**
  * The folder of the project from `projects.json`, which names the project folder of each path. The header holds a hash
  * of the same path. A map and a header that do not agree give `BAD_INPUT`: the session is not ours. The path is never
  * opened.
  */
 function projectOf(data: string, slug: string, hash: string): Result<string> {
-  const map = readSideJson(join(data, 'projects.json'), MAX_MAP_BYTES);
+  const map = readSideJson(mapPath(data), MAX_MAP_BYTES);
   if (!map.ok) return map;
   const projects = fieldsOf(fieldsOf(map.value)?.['projects']);
   const found = Object.entries(projects ?? {}).filter(([, name]) => name === slug).map(([path]) => path);

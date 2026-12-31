@@ -98,6 +98,17 @@ export function kimiFile(path: string): KimiFile | undefined {
   return fits ? { sessionFolder, nativeId, agent } : undefined;
 }
 
+const statePath = ({ sessionFolder }: KimiFile): string => join(sessionFolder, 'state.json');
+
+/** The index is the one beside the sessions folder that is the place. */
+const indexPath = (place: string): string => join(dirname(place), 'session_index.jsonl');
+
+/** The files beside the session of a wire file that its facts are read from. */
+export function kimiBesideFiles(path: string, place: string): readonly string[] {
+  const file = kimiFile(path);
+  return file === undefined ? [] : [statePath(file), indexPath(place)];
+}
+
 const isoOf = (value: unknown): string | undefined => {
   if (typeof value !== 'number') return undefined;
   const date = new Date(value);
@@ -148,14 +159,14 @@ function isInPlace(sessionFolder: string, place: string): boolean {
 export function readKimiSession(path: string, key: Buffer, place: string): Result<KimiSession> {
   const file = kimiFile(path);
   if (file === undefined || file.agent !== 'main' || !isInPlace(file.sessionFolder, place)) return err('BAD_INPUT');
-  const json = readSideJson(join(file.sessionFolder, 'state.json'), MAX_STATE_BYTES);
+  const json = readSideJson(statePath(file), MAX_STATE_BYTES);
   if (!json.ok) return json;
   const state = fieldsOf(json.value);
   const startedAt = isoOf(state?.['createdAt']);
   if (state?.['id'] !== file.nativeId || state['version'] !== STATE_VERSION || startedAt === undefined) {
     return err('BAD_INPUT');
   }
-  const index = readIndex(join(dirname(place), 'session_index.jsonl'), key);
+  const index = readIndex(indexPath(place), key);
   if (!index.ok) return index;
   const folders = new Set(index.value.get(file.nativeId));
   const own = textOf(state['cwd']);

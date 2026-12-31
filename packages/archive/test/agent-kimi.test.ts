@@ -1,5 +1,5 @@
 import {
-  appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  appendFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { parseAgentKey } from '@internal/contract';
@@ -758,6 +758,16 @@ describe('the list of the Kimi Code sessions', () => {
     const [found] = sessions;
     expect(found && unwrap(reader().head(found, key()))).toEqual({ nativeId: SESSION, folder: p.root, startedAt: AT, parents: [] });
     expect(found && reader().source(found, key()).ok).toBe(true);
+  });
+
+  it('names the two files beside a session that its start is read from', () => {
+    session([user('Invented.')]);
+
+    const [found] = listed().sessions;
+
+    // A listed file has the real path of its place; the index is named from the place as it was given.
+    expect(found && reader().besideFiles?.(found))
+      .toEqual([join(realpathSync(sessionDir()), 'state.json'), join(home, 'session_index.jsonl')]);
   });
 
   it('names the original of a fork as its parent', () => {

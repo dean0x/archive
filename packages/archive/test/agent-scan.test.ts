@@ -5,7 +5,7 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
-import type { AgentKey, ProjectRef, SessionId } from '@internal/contract';
+import type { AgentKey, ProjectRef, Result, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSession, linearRunner, said } from '../../../tests/helpers/agent-session.js';
 import { addSession } from '../src/agents/add.js';
@@ -27,6 +27,7 @@ import type { AgentsCache, CacheChange, CacheEntry, SessionState } from '../src/
 import { coverAllAgents, coverNewAgents } from '../src/agents/decision.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { CODEX_READER } from '../src/agents/codex.js';
+import { readSideJson } from '../src/agents/files.js';
 import { KIMI_READER } from '../src/agents/kimi.js';
 import { GEMINI_READER } from '../src/agents/gemini.js';
 import { QWEN_READER } from '../src/agents/qwen.js';
@@ -120,6 +121,7 @@ describe('the cache of the scan', () => {
       [OTHER_HASH, { kind: 'other' }],
       ['c'.repeat(32), { kind: 'gone', day: '2026-12-29', folders: 2 }],
       ['d'.repeat(32), { kind: 'open', tries: 3, pass: AT }],
+      ['1'.repeat(32), { kind: 'open', tries: MAX_GIT_TRIES, pass: AT, beside: HASH }],
       ['e'.repeat(32), { kind: 'bad', sig: HASH }],
       ['f'.repeat(32), { kind: 'large', sig: HASH, name: 'rollout-invented.jsonl.zst' }],
       ['0'.repeat(32), { kind: 'large', sig: HASH }],
@@ -156,6 +158,8 @@ describe('the cache of the scan', () => {
     ['an entry of an unknown kind', { ...good, sessions: { [HASH]: { kind: 'new' } } }],
     ['an entry of another project with a field more', { ...good, sessions: { [HASH]: { kind: 'other', name: 'x' } } }],
     ['an entry with a wrong value', { ...good, sessions: { [HASH]: { ...ours('done'), state: 'gone' } } }],
+    ['a signature of the files beside a session that is no digest',
+      { ...good, sessions: { [HASH]: { kind: 'open', tries: 1, pass: '', beside: 'x' } } }],
     ['more bytes than the limit', `${JSON.stringify(good)}${' '.repeat(MAX_CACHE_BYTES)}`],
   ])('counts a file with %s as empty, and writes over it', (_name, content) => {
     put(content);
@@ -1594,30 +1598,45 @@ describe('the scan', () => {
         .toEqual([1, 'none']);
     });
 
-    /** A reader that reads a file beside each session too, which can be gone or half written while `broken` is true. */
-    function beside(version = '1') {
-      const reader = invented('codex', [{ id: thread(1), start: AFTER }], [], { version });
-      const state = { broken: true, heads: 0, sources: 0 };
+    /**
+     * A reader that reads a file beside each session too. The file starts half written. `write` changes it, and `repair`
+     * makes it whole.
+     */
+    function beside(version = '1', folder?: string) {
+      const session = { id: thread(1), start: AFTER, ...(folder === undefined ? {} : { folder }) };
+      const reader = invented('codex', [session], [], { version });
+      const file = join(outside, 'beside.json');
+      const write = (content: string): void => writeFileSync(file, content);
+      write('{');
+      const state = { heads: 0, sources: 0 };
+      const whole = <T>(then: () => Result<T>): Result<T> => {
+        const side = readSideJson(file, 1_000);
+        return side.ok ? then() : side;
+      };
       const made: AgentReader = {
-        ...reader, readsBeside: true,
+        ...reader, besideFiles: () => [file],
         head: (session, key) => {
           state.heads += 1;
-          return state.broken ? err('CONCURRENT_CHANGE') : reader.head(session, key);
+          return whole(() => reader.head(session, key));
         },
         source: (session, key) => {
           state.sources += 1;
-          return state.broken ? err('CONCURRENT_CHANGE') : reader.source(session, key);
+          return whole(() => reader.source(session, key));
         },
       };
-      return { state, readers: [made] };
+      return { state, readers: [made], file, write, repair: () => write('{"whole":true}') };
     }
+
+    const passes = async (count: number, readers: readonly AgentReader[]): Promise<void> => {
+      for (let pass = 0; pass < count; pass += 1) await run({ readers });
+    };
 
     it('takes a new session after the file beside it was broken in one pass', async () => {
       init();
-      const { state, readers } = beside();
+      const { readers, repair } = beside();
 
       await run({ readers });
-      state.broken = false;
+      repair();
       await run({ readers });
 
       expect(stored(1)).toEqual([true]);
@@ -1627,27 +1646,83 @@ describe('the scan', () => {
       init();
       const { state, readers } = beside();
 
-      for (let pass = 0; pass < MAX_GIT_TRIES + 3; pass += 1) await run({ readers });
+      await passes(MAX_GIT_TRIES + 3, readers);
 
       expect([state.heads, state.sources]).toEqual([MAX_GIT_TRIES, 0]);
+    });
+
+    it('reads a session at the next pass after its file beside it was repaired, also after 20 tries', async () => {
+      init();
+      const { state, readers, repair } = beside();
+      await passes(MAX_GIT_TRIES + 3, readers);
+
+      repair();
+      await run({ readers });
+
+      expect([state.heads, stored(1)]).toEqual([MAX_GIT_TRIES + 1, [true]]);
+    });
+
+    it.each([
+      ['changes and stays broken', (file: string) => writeFileSync(file, '{"cut":')],
+      ['is taken away', (file: string) => rmSync(file)],
+    ])('starts the 20 tries again when the broken file beside a session %s', async (_name, change) => {
+      init();
+      const { state, readers, file } = beside();
+      await passes(MAX_GIT_TRIES + 3, readers);
+
+      change(file);
+      await passes(MAX_GIT_TRIES + 3, readers);
+
+      expect([state.heads, state.sources]).toEqual([2 * MAX_GIT_TRIES, 0]);
+    });
+
+    it('tries no session again whose older entry holds no signature of the files beside it', async () => {
+      init();
+      const { state, readers, repair } = beside();
+      await passes(MAX_GIT_TRIES, readers);
+      const sessions = new Map([...cache().sessions].map(([key, entry]) =>
+        [key, entry.kind === 'open' ? { kind: entry.kind, tries: entry.tries, pass: entry.pass } : entry]));
+      unwrap(writeCache(p, { sessions, folders: [], stamp: null, listed: new Set() }));
+
+      repair();
+      await run({ readers });
+
+      expect([state.heads, stored(1)]).toEqual([MAX_GIT_TRIES, [false]]);
     });
 
     it('reads a stored session again after the file beside it was broken, and stops after 20 tries', async () => {
       init();
       const first = beside();
-      first.state.broken = false;
+      first.repair();
       await run({ readers: first.readers });
-      const { state, readers } = beside('2');
+      const { readers, repair } = beside('2');
 
       await run({ readers });
       await run({ readers });
-      state.broken = false;
+      repair();
       await run({ readers });
       expect(entries().map(entry => entry.kind === 'ours' && entry.state)).toEqual(['done']);
       const next = beside('3');
-      for (let pass = 0; pass < MAX_GIT_TRIES + 3; pass += 1) await run({ readers: next.readers });
-
+      await passes(MAX_GIT_TRIES + 3, next.readers);
       expect(next.state.sources + next.state.heads).toBe(MAX_GIT_TRIES);
+
+      next.repair();
+      await run({ readers: next.readers });
+
+      expect(entries().map(entry => entry.kind === 'ours' && entry.state)).toEqual(['done']);
+    });
+
+    it('stops after 20 tries, as before, for a session with a file beside it and no answer of Git', async () => {
+      const slow = join(outside, 'slow');
+      mkdirSync(slow);
+      init();
+      const { state, readers, repair } = beside('1', slow);
+      repair();
+      const roots = new Map([[slow, err('GIT_FAILED')]]);
+
+      for (let pass = 0; pass < MAX_GIT_TRIES + 3; pass += 1) await run({ readers, roots });
+
+      expect([state.heads, state.sources]).toEqual([MAX_GIT_TRIES, 0]);
     });
 
     it('keeps the unknown rows of a session after a read that failed', async () => {

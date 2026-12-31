@@ -5,8 +5,8 @@ import type { AgentKey, Result } from '@internal/contract';
 import { listSourceDir, readSourceFirstLine, statPath } from '../fsx.js';
 import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
 import type { FormSource } from './form.js';
-import { GEMINI_READER, geminiSource, readGeminiSession } from './gemini.js';
-import { KIMI_READER, kimiFile, kimiSource, readKimiSession } from './kimi.js';
+import { GEMINI_READER, geminiBesideFiles, geminiSource, readGeminiSession } from './gemini.js';
+import { KIMI_READER, kimiBesideFiles, kimiFile, kimiSource, readKimiSession } from './kimi.js';
 import { PI_READER, piSessionId, piSource, readPiSession } from './pi.js';
 import { QWEN_READER, qwenFile, qwenSource, readQwenSession } from './qwen.js';
 import { textOf } from './rows.js';
@@ -73,8 +73,8 @@ export interface AgentReader {
   source(session: ListedSession, key: Buffer): Result<FormSource>;
   /** The name of the file that made `head` or `source` give `INPUT_TOO_LARGE`, else `undefined`. */
   tooLarge(session: ListedSession, key: Buffer): string | undefined;
-  /** True if the start of a session is read from a file beside it too, which is not one of its `files`. */
-  readonly readsBeside?: boolean;
+  /** For a reader that reads the start of a session from files beside it too: those files, none of which is in `files`. */
+  readonly besideFiles?: (session: ListedSession) => readonly string[];
 }
 
 export interface FileList {
@@ -243,7 +243,9 @@ function kimiSessions(files: readonly ListedFile[]): readonly ListedSession[] {
 const kimiReader = (agent: AgentKey): AgentReader => ({
   agent,
   version: KIMI_READER,
-  readsBeside: true,
+  besideFiles({ files: [file] }) {
+    return file === undefined ? [] : kimiBesideFiles(file.path, file.place);
+  },
   list(places, limits) {
     const { files, limited } = listFiles(places, name => name === 'wire.jsonl', limits);
     return ok({ sessions: kimiSessions(files), limited });
@@ -317,7 +319,9 @@ function geminiSessionId(file: ListedFile): string | undefined {
 const geminiReader = (agent: AgentKey): AgentReader => ({
   agent,
   version: GEMINI_READER,
-  readsBeside: true,
+  besideFiles({ files: [file] }) {
+    return file === undefined ? [] : geminiBesideFiles(file.path);
+  },
   list(places, limits) {
     const { files, limited } = listFiles(places, name => name.endsWith('.jsonl'), limits);
     return ok({ sessions: eachFile(files, geminiSessionId), limited });
