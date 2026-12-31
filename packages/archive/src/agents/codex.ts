@@ -9,7 +9,7 @@ import type { FormRead, FormRow, FormSession, FormSource } from './form.js';
 import { fitsKeyDepth } from './identity.js';
 import { openLineFile } from './lines.js';
 import type { LineFile } from './lines.js';
-import { baseRow, contentOf, mediaRows, parsedLine, textOf, unknownRow } from './rows.js';
+import { baseRow, contentOf, mediaRows, parsedLine, textOf, unknownRow, withoutListedFiles } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf, toolUseOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -33,6 +33,11 @@ const TIMED_ID = /^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]
 const IMPORTED_TURN = 'external-import-turn-';
 /** Codex writes this message for a subagent. It is not a prompt of a person. */
 const SUBAGENT_REPORT = '<subagent_notification>';
+// Codex can put the context of the editor before the words of the person. The header of the selected text names the
+// active file, if there is one.
+const EDITOR_SELECTION =
+  /^# Context from my IDE setup:\n(?:\n## Active file: (.+)\n)?[\s\S]*?\n## Active selection of the file:\n/gu;
+const EDITOR_REQUEST = '\n## My request for Codex:';
 /** Rows that give nothing: facts of a turn, and second copies of what other rows hold. */
 const SILENT_ROWS: ReadonlySet<string> = new Set(['session_meta', 'turn_context', 'world_state', 'token_usage_record']);
 const SILENT_EVENTS: ReadonlySet<string> = new Set([
@@ -191,6 +196,17 @@ interface Line extends RowLine {
   readonly folder: string | undefined;
 }
 
+/**
+ * The message without the text that the editor had selected, if that is text of a listed file or of a file that the
+ * context does not name. The words of the person come after the last request heading. The selected text is free text
+ * and can hold each heading, so all of the context from the selection to that heading goes.
+ */
+function withoutListedSelection(said: string, folder: string): string {
+  const request = said.lastIndexOf(EDITOR_REQUEST);
+  const end = request < 0 ? said.length : request;
+  return `${withoutListedFiles(said.slice(0, end), folder, EDITOR_SELECTION)}${said.slice(end)}`;
+}
+
 function promptRows(
   state: ReadState, line: Line, said: string | undefined, pictures: number, encoded: number,
 ): readonly FormRow[] {
@@ -199,7 +215,8 @@ function promptRows(
   if (said === undefined || said === '') return rest;
   const mark = line.thread.headless ? 'no' : state.said ? 'later' : 'first';
   state.said = true;
-  return [{ ...baseRow(line, ''), type: 'prompt', text: said, mark, imported: line.imported }, ...rest];
+  const text = withoutListedSelection(said, line.folder ?? line.thread.cwd);
+  return [{ ...baseRow(line, ''), type: 'prompt', text, mark, imported: line.imported }, ...rest];
 }
 
 const answerRows = (line: Line, said: unknown): readonly FormRow[] =>

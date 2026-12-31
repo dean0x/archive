@@ -282,6 +282,58 @@ describe('the rows of a session file', () => {
   });
 });
 
+describe('the context of the editor in a prompt', () => {
+  const VALUE = '4821-0093';
+  const REQUEST = 'Invented request about the shop.';
+  const TABS = '\n## Open tabs:\n- notes.txt: notes.txt\n';
+  const RANGE = '\n## Active selection range:\n- Line 1, Column 1 to Line 4, Column 1\n';
+  const SELECTION = '\n## Active selection of the file:\n';
+  /** Selected text that holds each heading of the context itself. */
+  const HEADINGS = [
+    `CARD_PIN=${VALUE}`, '## Open tabs:', `- A=${VALUE}`, '## My request for Codex:', `B=${VALUE}`,
+    '## Active file: notes.txt', '', '## Active selection of the file:', `C=${VALUE}`, '',
+  ].join('\n');
+  const start = (file: string | undefined): string =>
+    `# Context from my IDE setup:\n${file === undefined ? '' : `\n## Active file: ${file}\n`}`;
+  /** A message in the form that Codex gives it: the parts of the editor, then what the person typed. */
+  const withEditor = (file: string | undefined, selected: string, typed = REQUEST): string =>
+    `${start(file)}${RANGE}${SELECTION}${selected}${TABS}\n## My request for Codex:\n${typed}`;
+  const dropped = (file: string | undefined): string =>
+    `${start(file)}${RANGE}${SELECTION}${LISTED_FILE_DROP}\n## My request for Codex:\n${REQUEST}`;
+
+  describe.each(['legacy', 'paginated'] as const)('of a %s file', mode => {
+    const said = async (message: string): Promise<readonly string[]> => {
+      await ingest([write(MAIN, [meta({ history_mode: mode }), prompt(mode, [message])])]);
+      return texts();
+    };
+
+    it.each(['.env', '/invented/shop/.env'])('drops the selected text of the listed file %s, not the request', async file => {
+      expect(await said(withEditor(file, HEADINGS))).toEqual([dropped(file)]);
+      expect(stored(VALUE)).toBe(false);
+    });
+
+    it('drops a selection that names no file', async () => {
+      expect(await said(withEditor(undefined, HEADINGS))).toEqual([dropped(undefined)]);
+      expect(stored(VALUE)).toBe(false);
+    });
+
+    it('keeps the selected text of another file, also one that quotes a listed file', async () => {
+      const selected = `Invented line.\n## Active file: .env\n${SELECTION}Invented quoted line.\n`;
+
+      expect(await said(withEditor('notes.txt', selected))).toEqual([withEditor('notes.txt', selected)]);
+    });
+
+    it.each([
+      ['a message that quotes the headings in its middle',
+        `Why does the log show this?\n${withEditor('.env', 'Invented quoted line.\n')}`],
+      ['a request that quotes the heading of a selection',
+        `${start('.env')}${TABS}\n## My request for Codex:\nExplain this.${SELECTION}Invented quoted line.\n`],
+    ])('does not change %s', async (_name, message) => {
+      expect(await said(message)).toEqual([message]);
+    });
+  });
+});
+
 describe('the session of a thread', () => {
   it('has the id of the thread, never the session id, which a subagent has from its parent', () => {
     const path = write(MAIN, [meta({ session_id: PARENT, parent_thread_id: PARENT })]);
