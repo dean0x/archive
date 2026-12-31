@@ -1,15 +1,18 @@
-import { appendFileSync, cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { ERROR_MESSAGES, NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { ErrorCode, ProjectRef } from '@internal/contract';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DATABASE_FORMS, inventedDatabase } from '../../../tests/helpers/agent-databases.js';
 import {
   activeTable, initialized, listTools, manualTimers, newHome, rootsChanged, rootsClient, rootsReply, rootsRequest, servedProject,
 } from '../../../tests/helpers/agent-server.js';
 import type { ServedProject } from '../../../tests/helpers/agent-server.js';
-import { CLAUDE_ONLY } from '../../../tests/helpers/agent-table.js';
+import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { OTHER_ID, initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { SESSION } from '../../../tests/helpers/capture-batch.js';
 import { MARKER, call, chunked, collect, converse, initialize, line, ping, toolResult, until } from '../../../tests/helpers/mcp-wire.js';
@@ -33,7 +36,8 @@ import { withLock } from '../src/lock.js';
 import { checkActiveProject } from '../src/project.js';
 import { search, show } from '../src/recall/engine.js';
 import { RESULT_CHARS } from '../src/recall/render.js';
-import { INSTRUCTIONS, TOOLS } from '../src/mcp/instructions.js';
+import { AGENT_INSTRUCTIONS, INSTRUCTIONS, TOOLS } from '../src/mcp/instructions.js';
+import { AGENT_TABLE } from '../src/agents/table.js';
 import { runAgentMcpServer, runMcpServer } from '../src/lookup.js';
 import { SUPPORTED_PROTOCOL_VERSIONS } from '../src/mcp/server.js';
 
@@ -300,13 +304,13 @@ it.each([
   expect(toolResult(live.replies()[1])).toEqual(refusal('NOT_ACTIVE'));
 });
 
-/** A server for Codex that a test talks to one message at a time. Each timer of the server waits for the test. */
-function liveServer(served: ServedProject, over: Partial<Options> = {}) {
+/** A server for an agent that a test talks to one message at a time. Each timer of the server waits for the test. */
+function liveServer(served: ServedProject, over: Partial<Options> = {}, agent = 'codex') {
   const input = new PassThrough();
   const output = new PassThrough();
   const replies = collect(output);
   const timers = manualTimers();
-  const done = runAgentMcpServer('codex', { input, output }, agentOptions(served, { after: timers.after, ...over }));
+  const done = runAgentMcpServer(agent, { input, output }, agentOptions(served, { after: timers.after, ...over }));
   let pings = 0;
   return {
     timers,
@@ -797,4 +801,89 @@ it.each([
   const served = servedHistory();
   const [searched] = (await agentReplies(served, [search2], make(served).over)).slice(1);
   expect(toolResult(searched)).toEqual({ text: found(served), isError: false });
+});
+
+// The agents whose sessions are in a database. Their lessons go out by the way of their row.
+
+describe.each(['opencode', 'goose'])('the server for %s', agent => {
+  const replies = (served: ServedProject, requests: readonly unknown[], over: Partial<Options> = {}, first: unknown = hello) =>
+    converse(streams => runAgentMcpServer(agent, streams, agentOptions(served, { table: fixedTable(agent), ...over })),
+      [line(first), ...requests.map(line)]);
+  const again = call(4, 'search', { query: 'migration step', limit: 1 });
+
+  it('serves the two tools, and gives the lessons in the instructions at the handshake, one time', async () => {
+    const served = servedHistory();
+    const lessons = vi.fn(() => LESSONS);
+
+    const [first, listed, searched, second] = await replies(served, [listTools(3), search2, again], { lessons });
+
+    expect(instructionsOf(first)).toBe(`${AGENT_INSTRUCTIONS}\n\n${LESSONS}`);
+    expect(listed).toEqual(allTools(3));
+    expect([toolResult(searched).text, toolResult(second).text]).toEqual([found(served), found(served)]);
+    expect(lessons).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives a client with roots the lessons with its first search that succeeds, and not before', async () => {
+    const served = servedHistory();
+    const lessons = vi.fn(() => LESSONS);
+    const [first, , refused, searched, second] = await replies(served, [
+      initialized, rootsReply(1, served.root), call(5, 'search', { query: '' }), search2, again,
+    ], { lessons }, withRoots);
+
+    expect(instructionsOf(first)).toBe(AGENT_INSTRUCTIONS);
+    expect(toolResult(refused)).toEqual(refusal('BAD_INPUT'));
+    expect([toolResult(searched).text, toolResult(second).text]).toEqual([`${LESSONS}\n\n${found(served)}`, found(served)]);
+    expect(lessons).toHaveBeenCalledTimes(1);
+  });
+
+  it('still asks to search with no lessons', async () => {
+    const [first] = await replies(servedHistory(), [], { lessons: () => undefined });
+
+    expect(instructionsOf(first)).toBe(AGENT_INSTRUCTIONS);
+    expect(instructionsOf(first).split('\n')[0]).toContain('call search first.');
+  });
+
+  it.each<readonly [string, (served: ServedProject) => Partial<Options>]>([
+    ['that is not active, as in the release table', () => ({ table: AGENT_TABLE })],
+    ['that the project names as off', served => { offInProject(served, agent); return {}; }],
+    ['in a managed project', served => { makeManaged(served); return {}; }],
+  ])('gives no tool and no text to an agent %s', async (_name, arrange) => {
+    const served = servedHistory();
+    const lessons = vi.fn(() => LESSONS);
+
+    const [first, listed] = await replies(served, [listTools(3), search2], { ...arrange(served), lessons });
+
+    expect((first as { result: object }).result).toMatchObject({ capabilities: {} });
+    expect(first).not.toHaveProperty('result.instructions');
+    expect(listed).toEqual(noTools(3));
+    expect(lessons).not.toHaveBeenCalled();
+  });
+});
+
+it.each(DATABASE_FORMS)('wakes the reader for a write that is only in the log of a %s database', async form => {
+  const served = servedHistory();
+  const root = realpathSync(mkdtempSync(join(homedir(), 'agent-database-')));
+  roots.push(root);
+  const db = inventedDatabase(form, root);
+  const made = starts();
+  const live = liveServer(served, { ...made.over, table: fixedTable(db.agent), env: { HOME: served.home, ...db.env } }, db.agent);
+  await live.say(hello);
+  const look = (): boolean => {
+    reset(served, made);
+    live.timers.fire(LOOK_MS);
+    return flag(served);
+  };
+  // With no new session in the store, the first quiet looks wake too. After them only a change does.
+  for (let quiet = 0; quiet < 6; quiet += 1) look();
+  expect(look()).toBe(false);
+
+  // The other program stays open, so its write is in the log and not yet in the main file.
+  const other = new DatabaseSync(db.file);
+  try {
+    other.exec('CREATE TABLE invented_write (id)');
+    expect(look()).toBe(true);
+  } finally {
+    other.close();
+  }
+  await live.end();
 });
