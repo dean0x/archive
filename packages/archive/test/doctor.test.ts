@@ -564,7 +564,8 @@ describe('the sessions of other agents whose folder is gone', () => {
     expect(report({ env: { HOME: home }, table }).otherAgentsNotes).toEqual([
       'Other agents: 1 session is not stored, because its folder is gone and its project is not known.',
       'Kimi Code has an MCP entry named archive that is not ours. It stays as it is.',
-      `A backup that no entry names stays: ${join(home, '.kimi-code', 'mcp.json.archive-backup')}`,
+      `A backup that no entry names stays, and it can stop a new entry. If you do not need it, move it away: ${
+        join(home, '.kimi-code', 'mcp.json.archive-backup')}`,
     ]);
     expect(report({ env: { HOME: home } }).otherAgentsNotes).toHaveLength(1);
   });

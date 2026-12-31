@@ -4,10 +4,13 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok } from '@internal/contract';
 import type { MachineEntry, ProjectRef } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OTHER_ID, initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
+import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
+import { spawnReadyChild } from '../../../tests/helpers/spawn.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
@@ -162,7 +165,7 @@ describe('an entry for an agent with a folder', () => {
     expect(rows()[0]?.file).toBe(join(elsewhere, 'config.toml'));
   });
 
-  it('is added by the command of an agent with a JSON file, and by an insert when the program is not found', () => {
+  it('is inserted for each agent with a JSON file, and no program of theirs starts', () => {
     present('pi', 'qwen-code', 'gemini-cli');
     expect(setUp()).toMatchObject({ 'pi:mcp': 'added', 'qwen-code:mcp': 'added', 'qwen-code:hook': 'added',
       'gemini-cli:mcp': 'added', 'gemini-cli:hook': 'added' });
@@ -171,14 +174,12 @@ describe('an entry for an agent with a folder', () => {
       hooks: { SessionStart: [hookValue('qwen-code')] } });
     expect(json('gemini-cli').hooks.SessionStart).toEqual([hookValue('gemini-cli')]);
     expect(rows().map(row => `${row.agent} ${row.kind} ${row.way}`)).toEqual([
-      'pi mcp command', 'qwen-code mcp command', 'qwen-code hook insert', 'gemini-cli mcp command', 'gemini-cli hook insert',
+      'pi mcp insert', 'qwen-code mcp insert', 'qwen-code hook insert', 'gemini-cli mcp insert', 'gemini-cli hook insert',
     ]);
     expect(rows()[2]?.text).toBe(JSON.stringify(hookValue('qwen-code')));
-    expect(fakes.calls().map(call => call.argv)).toEqual([
-      ['mcp', 'add', 'archive', '--', node, entry, 'mcp', '--agent', 'pi'],
-      ['mcp', 'add', 'archive', node, '--', entry, 'mcp', '--agent', 'qwen-code'],
-      ['mcp', 'add', '-s', 'user', 'archive', node, '--', entry, 'mcp', '--agent', 'gemini-cli'],
-    ]);
+    expect(fakes.calls()).toEqual([]);
+    const inserted = AGENT_TABLE.filter(row => ['pi', 'qwen-code', 'gemini-cli'].includes(row.key));
+    expect(inserted.map(row => row.mcp)).toEqual(['insert', 'insert', 'insert']);
   });
 
   it('is inserted for both places of one file, with one backup of the first state', () => {
@@ -270,9 +271,9 @@ describe('an entry named archive that is there', () => {
   });
 
   it('is not ours when the program adds a field to it, and no row is made', () => {
-    present('codex', 'pi');
+    present('codex');
     fakes.mode({ extra: { trust: true } });
-    expect(setUp()).toMatchObject({ 'codex:mcp': 'failed', 'pi:mcp': 'failed' });
+    expect(setUp()['codex:mcp']).toBe('failed');
     expect(rows()).toEqual([]);
   });
 
@@ -665,7 +666,20 @@ describe('a backup that no row names', () => {
   it('is named by doctor with its path', () => {
     present('kimi-code');
     writeFileSync(backupOf('kimi-code'), 'old', { mode: 0o600 });
-    expect(entryNotes(project, options())).toEqual([`A backup that no entry names stays: ${backupOf('kimi-code')}`]);
+    expect(entryNotes(project, options())).toEqual([
+      `A backup that no entry names stays, and it can stop a new entry. If you do not need it, move it away: ${
+        backupOf('kimi-code')}`,
+    ]);
+  });
+
+  it.each(['pi', 'qwen-code', 'gemini-cli'] as const)('stops a new entry of %s, and no byte changes', key => {
+    present(key);
+    writeFileSync(fileOf(key), '{}\n');
+    writeFileSync(backupOf(key), '{"theme":"older"}\n', { mode: 0o600 });
+    const before = snapshot();
+    expect(setUp()[`${key}:mcp`]).toBe('no-way');
+    expect(snapshot()).toEqual(before);
+    expect([rows(), fakes.calls()]).toEqual([[], []]);
   });
 
   it('gives no line for an agent that is not active', () => {
@@ -707,17 +721,6 @@ describe('an entry that the person took out, at init', () => {
     expect(putBack()['kimi-code:mcp']).toBe('added');
 
     expect(rows().filter(row => row.agent === 'kimi-code')).toEqual([expect.objectContaining({ backup: backupOf('kimi-code') })]);
-  });
-
-  it('keeps the name of the backup when the program of the agent adds the entry now', () => {
-    present('pi');
-    writeFileSync(fileOf('pi'), kimiBefore);
-    expect(putBack({ path: empty })['pi:mcp']).toBe('added');
-    writeFileSync(fileOf('pi'), kimiBefore);
-
-    expect(putBack()['pi:mcp']).toBe('added');
-
-    expect(rows()).toEqual([expect.objectContaining({ agent: 'pi', way: 'command', backup: backupOf('pi') })]);
   });
 
   it('puts the start hook back next to an MCP entry that was changed, which stays byte for byte', () => {
@@ -805,6 +808,60 @@ describe('an entry that the person took out, at init', () => {
     expect(setUp()).toMatchObject({ 'codex:mcp': 'kept', 'kimi-code:mcp': 'kept' });
 
     expect(snapshot()).toEqual(before);
+  });
+});
+
+describe('two runs of two projects at the same time', () => {
+  const child = fileURLToPath(new URL('../../../tests/helpers/entries-child.ts', import.meta.url));
+  /** The second run gets this long to finish while the first one is in its change. It is below the wait for the lock. */
+  const HELD_MS = 1_000;
+
+  it('hold no lock of the machine file while a program of an agent runs', () => {
+    present('codex');
+    const other = { agent: 'kimi-code', kind: 'mcp', way: 'insert', file: '/invented/a.json', text: '{}', backup: null } as const;
+    const writes: boolean[] = [];
+    // A write of another row needs the lock, so it fails when the run holds it.
+    expect(setUp({ onProgram: () => writes.push(setEntry(other, home).ok) })['codex:mcp']).toBe('added');
+    expect(writes).toEqual([true, true, true]);
+  });
+
+  it.each<[string, string | undefined]>([
+    ['a settings file that is there', '{"theme":"dark"}\n'],
+    ['no settings file', undefined],
+  ])('leave the MCP entry, the start hook and both rows, with %s', async (_name, before) => {
+    present('qwen-code');
+    if (before !== undefined) writeFileSync(fileOf('qwen-code'), before);
+    const other = newProject();
+    writeFileSync(join(other.root, NAMES.dataDir, NAMES.project), projectBytes(OTHER_ID));
+    const second = unwrap(checkActiveProject(other.root));
+    unwrap(coverNewAgents(second, 'hook', { table: ALL }));
+    unwrap(listProject(second, home));
+    const barrier = makeBarrier();
+    made.push(barrier);
+    const start = (name: string, root: string) => spawnReadyChild(
+      process.execPath, [child, home, root, node, entry, barrier, name], 'ready\n', home, BARRIER_CHILD_KILL_MS);
+
+    const one = start('first', project.root);
+    await waitForReach(barrier, 'first');
+    const two = start('second', other.root);
+    expect(await two.ready).toBe(true);
+    await Promise.race([two.exit, new Promise(done => setTimeout(done, HELD_MS))]);
+    release(barrier, 'first');
+    expect([await one.exit, await two.exit]).toEqual([0, 0]);
+
+    const outcomes = ['first', 'second']
+      .flatMap(name => JSON.parse(readFileSync(join(barrier, `${name}.json`), 'utf8')) as EntryOutcome[]);
+    expect(outcomes.filter(outcome => outcome.state !== 'added' && outcome.state !== 'kept')).toEqual([]);
+    expect(json('qwen-code')).toEqual({
+      ...(before === undefined ? {} : { theme: 'dark' }),
+      mcpServers: { archive: mcpValue('qwen-code') }, hooks: { SessionStart: [hookValue('qwen-code')] },
+    });
+    expect(rows().map(row => `${row.kind} ${row.text}`).sort()).toEqual(
+      [`hook ${JSON.stringify(hookValue('qwen-code'))}`, `mcp ${mcpText('qwen-code')}`]);
+    if (before !== undefined) {
+      expect(readFileSync(backupOf('qwen-code'), 'utf8')).toBe(before);
+      expect(rows().map(row => row.backup)).toEqual([backupOf('qwen-code'), backupOf('qwen-code')]);
+    }
   });
 });
 
@@ -1046,9 +1103,16 @@ describe('a project that stops being served during a set up', () => {
     expect([existsSync(fileOf(key)), rows()]).toEqual([false, []]);
   });
 
+  /** A person edits the machine file. Our own writers wait for the set up, so only such an edit can come here. */
+  const takenOffByHand = (): void => {
+    const path = join(home, NAMES.machineDir, NAMES.machineFile);
+    const machine = JSON.parse(readFileSync(path, 'utf8')) as object;
+    writeFileSync(path, `${JSON.stringify({ ...machine, projects: [] })}\n`, { mode: 0o600 });
+  };
+
   it.each([
     ['is uninstalled', (): void => { unwrap(uninstall(project)); }],
-    ['leaves the list', (): void => { unwrap(unlistProject(project, home)); }],
+    ['is taken off the list by hand', takenOffByHand],
   ])('writes no insert when the project %s before the rename, and keeps no backup', (_name, act) => {
     present('kimi-code');
     writeFileSync(fileOf('kimi-code'), '{"theme":"dark"}\n');

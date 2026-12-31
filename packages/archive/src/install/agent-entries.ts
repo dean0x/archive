@@ -15,7 +15,9 @@ import {
 } from './hook-command.js';
 import type { HookCommandParts, HookCommandSource } from './hook-command.js';
 import { isInstalled } from './install.js';
-import { hasLivingProject, isListed, readMachineFile, removeEntry, setEntry, unlistProject } from './machine-file.js';
+import {
+  hasLivingProject, holdingMachineFile, isListed, readMachineFile, removeEntry, setEntry, unlistProject,
+} from './machine-file.js';
 import { NOT_FOUND, runProgram } from './mcp-register.js';
 import type { ProgramRun } from './mcp-register.js';
 import {
@@ -43,11 +45,14 @@ interface Way {
   /** The folder below HOME without a variable. */
   readonly folder: string;
   readonly file: string;
-  /** `true`: the entry is a member of `mcpServers` in a JSON file. `false`: only the program reads and writes it. */
+  /**
+   * `true`: the entry is a member of `mcpServers` in a JSON file, and only our insert adds it. `false`: only the
+   * program reads and writes it.
+   */
   readonly json: boolean;
   /** The variables that the agent does not give to our server. Our entry carries each one that is set. */
   readonly carried?: readonly string[];
-  /** The program of the agent, and the words that add our server. */
+  /** The program of the agent, and the words that add our server. Only for a file that we do not write. */
   readonly command?: {
     readonly program: string;
     readonly add: (node: string, args: readonly string[], env: Variables) => readonly string[];
@@ -64,26 +69,22 @@ interface Ours extends HookCommandParts {
 }
 
 const server = NAMES.mcpServer;
-const separated = (node: string, args: readonly string[], env: Variables) => [
-  'mcp', 'add', server, ...Object.entries(env).flatMap(([name, value]) => ['--env', `${name}=${value}`]), '--', node, ...args,
-];
-
 /** The ways into each agent. An agent with no row here gets nothing. */
 const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.freeze<Partial<Record<AgentRow['key'], Way>>>({
   codex: {
     variable: NAMES.codexHomeEnv, carried: [NAMES.codexHomeEnv], folder: '.codex', file: 'config.toml', json: false,
-    command: { program: 'codex', add: separated },
+    command: {
+      program: 'codex',
+      add: (node, args, env) => [
+        'mcp', 'add', server, ...Object.entries(env).flatMap(([name, value]) => ['--env', `${name}=${value}`]), '--',
+        node, ...args,
+      ],
+    },
   },
-  pi: { variable: 'PI_CODING_AGENT_DIR', folder: '.pi/agent', file: 'mcp.json', json: true, command: { program: 'pi', add: separated } },
+  pi: { variable: 'PI_CODING_AGENT_DIR', folder: '.pi/agent', file: 'mcp.json', json: true },
   'kimi-code': { variable: 'KIMI_CODE_HOME', folder: '.kimi-code', file: 'mcp.json', json: true },
-  'qwen-code': {
-    variable: 'QWEN_HOME', folder: '.qwen', file: 'settings.json', json: true, startHook: true,
-    command: { program: 'qwen', add: (node, args) => ['mcp', 'add', server, node, '--', ...args] },
-  },
-  'gemini-cli': {
-    homeVariable: 'GEMINI_CLI_HOME', folder: '.gemini', file: 'settings.json', json: true, startHook: true,
-    command: { program: 'gemini', add: (node, args) => ['mcp', 'add', '-s', 'user', server, node, '--', ...args] },
-  },
+  'qwen-code': { variable: 'QWEN_HOME', folder: '.qwen', file: 'settings.json', json: true, startHook: true },
+  'gemini-cli': { homeVariable: 'GEMINI_CLI_HOME', folder: '.gemini', file: 'settings.json', json: true, startHook: true },
 });
 
 const MCP_PATH = ['mcpServers'];
@@ -331,6 +332,8 @@ interface Run extends Call {
   readonly mayAdd: () => boolean;
   /** Asked directly before each write into the settings of an agent: the project can still have entries there. */
   readonly mayWrite: (agent: string) => boolean;
+  /** Write a row of the machine file. */
+  readonly setRow: (entry: MachineEntry) => Result<unknown>;
 }
 
 /** One place of one agent. */
@@ -346,8 +349,14 @@ const state = (value: EntryState): Step => ({ state: value });
 const failed = (code: ErrorCode): Step => ({ state: 'failed', code });
 
 function keep(run: Run, entry: MachineEntry, done: EntryState): Step {
-  const saved = setEntry(entry, run.home);
+  const saved = run.setRow(entry);
   return saved.ok ? state(done) : failed(saved.error.code);
+}
+
+/** `step` with the machine file held: the look at a settings file, its change and the row are one step. */
+function holding(run: Run, step: (held: Run) => Step): Step {
+  const done = holdingMachineFile(run.home, setRow => step({ ...run, setRow }));
+  return done.ok ? done.value : failed(done.error.code);
 }
 
 /** The options of a change of a settings file of this agent. */
@@ -444,8 +453,9 @@ function makeByProgram(run: Run, slot: Slot, file: string, backup: string | null
 }
 
 /**
- * The program of the agent first, then an insert. `path` is the file below the folder as it was named, so that a
- * folder that is a link gets no insert. `old` is the backup name of the old row of this place.
+ * An insert into the JSON file of an agent, or the row of an entry that is there already. `path` is the file below the
+ * folder as it was named, so that a folder that is a link gets no insert. `old` is the backup name of the old row of
+ * this place.
  */
 function makeInFile(
   run: Run, slot: Slot, path: string, file: string, rows: readonly MachineEntry[], old: string | null,
@@ -461,20 +471,11 @@ function makeInFile(
     if (kind === 'mcp' && !countsAsOurs(present.value, ours, agent)) return state('not-ours');
     const own = named === null ? unnamedBackup(path, addition, now) : ok(null);
     if (!own.ok) return failed(own.error.code);
-    const by = own.value !== null || kind === 'hook' || way.command === undefined ? 'insert' : 'command';
-    return keep(run, { agent, kind, way: by, file, text: JSON.stringify(present.value), backup: own.value }, 'adopted');
+    const text = JSON.stringify(present.value);
+    return keep(run, { agent, kind, way: 'insert', file, text, backup: own.value }, 'adopted');
   }
   if (present.state !== 'none') return state('no-way');
 
-  if (kind === 'mcp' && way.command !== undefined) {
-    const added = addByProgram(run, slot, ours, undefined, () => presentAt(file, kind, value));
-    if (added === 'refused') return state('later');
-    if (added !== 'no-program') {
-      return added.ok
-        ? keep(run, { agent, kind, way: 'command', file, text: JSON.stringify(added.value), backup: old }, 'added')
-        : failed(added.error.code);
-    }
-  }
   const done = insertIntoFile(path, addition, { backup: named, create: true, ...now, ...fileChange(run, agent) });
   if (!done.ok) return failed(done.error.code);
   if (done.value.state === 'inserted') {
@@ -599,16 +600,19 @@ export function setUpEntries(p: ProjectRef, options: SetupOptions): Result<reado
   };
   const run: Run = {
     ...callOf(p.root, home, options), options, parts: parts.value, quiet, mayAdd: once(options.mayAdd ?? (() => true)),
-    mayWrite,
+    mayWrite, setRow: entry => setEntry(entry, home),
   };
   const { off } = allowed.value;
   return ok(agents.filter(([agent]) => !off.includes(agent.key)).flatMap(([agent, way]) => kindsOf(way).map(kind => {
     const slot = { agent: agent.key, way, kind };
-    const rows = entriesAt(home);
-    const row = rows.find(entry => entry.agent === agent.key && entry.kind === kind);
-    let step: Step;
-    if (row === undefined) step = make(run, slot, rows, null);
-    else step = options.putBack === true ? restore(run, slot, row, rows) : repair(run, slot, row);
+    const look = (held: Run): Step => {
+      const rows = entriesAt(home);
+      const row = rows.find(entry => entry.agent === agent.key && entry.kind === kind);
+      if (row === undefined) return make(held, slot, rows, null);
+      return options.putBack === true ? restore(held, slot, row, rows) : repair(held, slot, row);
+    };
+    // Two projects can set up one JSON file at the same time. No lock is held while a program of an agent runs.
+    const step = way.json ? holding(run, look) : look(run);
     return { agent: agent.key, kind, ...settled(p, run, step) };
   })));
 }
@@ -841,7 +845,8 @@ function agentFindings(
   const left = way.json && !isGonePath(backup) && !rows.some(row => row.backup === backup);
   return {
     words: Object.fromEntries(findings.map(([kind, finding]) => [kind, finding.word])),
-    notes: left ? [...notes, `A backup that no entry names stays: ${backup}`] : notes,
+    notes: left ? [...notes, 'A backup that no entry names stays, and it can stop a new entry. ' +
+      `If you do not need it, move it away: ${backup}`] : notes,
   };
 }
 

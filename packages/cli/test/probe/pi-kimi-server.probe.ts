@@ -204,18 +204,14 @@ describe.runIf(ACTIVE)('pi 1.12.0 with the archive server', () => {
       baseUrl: model.url, api: 'openai-completions', apiKey: 'invented-key', models: [{ id: 'invented-model' }],
     } } }));
     copyFileSync(join(home, 'models.json'), join(moved, 'models.json'));
-    // The product adds the entry with the program `pi` from the PATH, and the scratch PATH holds no Node.
-    const shims = scratch.folder('shims');
-    writeFileSync(join(shims, 'pi'), `#!/bin/sh\nexec '${process.execPath}' '${program}' "$@"\n`, { mode: 0o700 });
     shops = threeShops(scratch.home, 'pi');
     const { red, blue, green } = shops;
     // The run with a moved home has a project of its own: the worker of a project keeps the variables of its start.
     const fourth = shop('white', FOURTH_ID, scratch.home, 'pi');
     white = fourth;
     const env = scratch.env({ PI_OFFLINE: '1', PI_TELEMETRY: '0' });
-    const withPi = (over: NodeJS.ProcessEnv): NodeJS.ProcessEnv => ({ ...over, PATH: `${shims}:${String(over['PATH'])}` });
     const bin = activeBin(scratch.folder('bin'), 'pi');
-    added = addEntry(red, 'pi', withPi(env), bin);
+    added = addEntry(red, 'pi', env, bin);
     const movedEnv = { ...env, PI_CODING_AGENT_DIR: moved };
     const add = await scratch.run(process.execPath,
       [program, 'mcp', 'add', NAMES.mcpServer, '--', process.execPath, bin, 'mcp', '--agent', 'pi'],

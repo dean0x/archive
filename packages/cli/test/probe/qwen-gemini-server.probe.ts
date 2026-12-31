@@ -137,9 +137,6 @@ describe.runIf(ACTIVE).each(PROGRAMS)('$name $version with the archive server', 
     const program = join(installed, ...kind.entry);
     const home = scratch.folder('home', `.${kind.name}`);
     entryFile = join(home, 'settings.json');
-    // The product adds the entry with the program from the PATH, and the scratch PATH holds no Node.
-    const shims = scratch.folder('shims');
-    writeFileSync(join(shims, kind.name), `#!/bin/sh\nexec '${process.execPath}' '${program}' "$@"\n`, { mode: 0o700 });
     shops = {
       red: shop('red', PROJECT_ID, scratch.home, kind.agent), blue: shop('blue', OTHER_ID, scratch.home, kind.agent),
       // The run with a moved home has a project of its own: the worker of a project keeps the variables of its start.
@@ -148,8 +145,7 @@ describe.runIf(ACTIVE).each(PROGRAMS)('$name $version with the archive server', 
     const env = scratch.env(kind.env(model));
     const source = { node: process.execPath, entry: activeBin(scratch.folder('bin'), kind.agent) };
     const addEntry = (): readonly EntryOutcome[] => unwrap(setUpEntries(at('red').p, {
-      env: { ...env, PATH: `${shims}:${String(env['PATH'])}` }, source, table: activeTable(null, [kind.agent]),
-      noWait: true,
+      env, source, table: activeTable(null, [kind.agent]), noWait: true,
     }));
     writeFileSync(entryFile, commented(kind.settings));
     refused = addEntry();
