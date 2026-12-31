@@ -1,6 +1,23 @@
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, EventKind, PromptMark, SessionId } from '@internal/contract';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { DATABASE_FORMS, inventedDatabase } from '../../../tests/helpers/agent-databases.js';
+import { linearRunner } from '../../../tests/helpers/agent-session.js';
+import { fixedTable } from '../../../tests/helpers/agent-table.js';
+import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { runGit } from '../../../tests/helpers/git.js';
+import { coverAllAgents } from '../../archive/src/agents/decision.js';
+import { sessionIdFor } from '../../archive/src/agents/identity.js';
+import { sessionOrigins } from '../../archive/src/agents/origin.js';
+import { scanAgents } from '../../archive/src/agents/scan.js';
+import { readEvents } from '../../archive/src/api.js';
+import { storePath } from '../../archive/src/guards.js';
+import { checkActiveProject } from '../../archive/src/project.js';
+import { AGENTS_PATH } from '../../archive/src/store/paths.js';
+import { repairAtStart } from '../../archive/src/store/repair.js';
 import { promptSpans, sessionEntries } from '../src/core/session-entries.js';
 import type { OriginFacts, SessionRows } from '../src/core/session-entries.js';
 
@@ -163,5 +180,81 @@ describe('a prompt in more pieces', () => {
 
   it('does not count when one of its pieces is undone', () => {
     expect(promptSpans(codex({ prompts: [[2, 4, 'later']], undone: [[4, 4]] }), 6).size).toBe(0);
+  });
+});
+
+// The sessions of a database, as the archive stores them from its rows and says where they come from.
+
+describe.each(DATABASE_FORMS)('the stored sessions of a %s database', form => {
+  const made: string[] = [];
+  afterEach(() => {
+    for (const path of made.splice(0)) rmSync(path, { recursive: true, force: true });
+  });
+
+  /** A project with a stored session of a person, and a stored subagent of it. */
+  async function stored() {
+    const p = unwrap(checkActiveProject(installedRoot(true)));
+    const root = realpathSync(mkdtempSync(join(homedir(), 'agent-database-')));
+    made.push(p.root, root);
+    unwrap(repairAtStart(p));
+    runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
+    const db = inventedDatabase(form, root);
+    const table = fixedTable(db.agent);
+    const at = '2026-12-29T09:00:00.000Z';
+    const main = db.add('ses_1', { folder: p.root, at });
+    db.prompt('ses_1', 'Use tabs.');
+    db.answer('ses_1', 'I use tabs.');
+    db.shell('ses_1', 'ls marigold', 'fennel.ts');
+    db.note('ses_1', 'A notice of the program.');
+    db.dropped('ses_1', 'A text that the reader drops.');
+    db.prompt('ses_1', 'Run the check.');
+    const helper = db.add('ses_2', { folder: p.root, at: '2026-12-29T09:10:00.000Z', parent: 'ses_1' });
+    db.prompt('ses_2', 'Look at the parser.');
+    db.answer('ses_2', 'The parser is fine.');
+    unwrap(coverAllAgents(p, { table }));
+    unwrap(await scanAgents(p, { env: { HOME: homedir(), ...db.env }, runner: () => linearRunner, table }));
+    const ids = [main, helper].map(native => unwrap(sessionIdFor('reader', db.agent, native)));
+    return { p, agent: db.agent, ids };
+  }
+
+  /** What a pack may hold of the sessions, with each event that the store has of them. */
+  function packed({ p, ids }: Awaited<ReturnType<typeof stored>>) {
+    const origins = unwrap(sessionOrigins(p, ids));
+    return ids.map(id => {
+      const { events } = unwrap(readEvents(p, id, { limit: 1_000 }));
+      const origin = origins.get(id)!;
+      const entries = sessionEntries({ sessionId: id, origin, events, eventCount: events.at(-1)?.seq ?? 0, complete: true });
+      return {
+        stored: events.map(event => event.text), origin,
+        sent: entries.filter(entry => entry.excluded !== true)
+          .map(({ event, mark, trust, agent }) => [event.kind, event.text, mark ?? null, trust, agent]),
+      };
+    });
+  }
+
+  it('gives the curator the prompts and answers of a person in class 2, and no other row', async () => {
+    const project = await stored();
+
+    const [main, helper] = packed(project);
+
+    for (const text of ['{"command":"ls marigold"}', 'fennel.ts', 'A notice of the program.']) expect(main!.stored).toContain(text);
+    expect(main!.sent).toEqual([
+      ['user', 'Use tabs.', 'first', 2, project.agent],
+      ['assistant', 'I use tabs.', null, 2, project.agent],
+      ['user', 'Run the check.', 'later', 2, project.agent],
+    ]);
+    expect(helper!.stored).toEqual(['Look at the parser.', 'The parser is fine.']);
+    expect(helper!.sent).toEqual([]);
+  });
+
+  it('gives the curator nothing while the agent is off', async () => {
+    const project = await stored();
+    const file = storePath(project.p, AGENTS_PATH);
+    const decision = JSON.parse(readFileSync(file, 'utf8')) as object;
+    writeFileSync(file, JSON.stringify({ ...decision, off: [project.agent] }), { mode: 0o600 });
+
+    const sessions = packed(project);
+
+    expect(sessions.map(one => [one.origin.notes, one.sent])).toEqual([['skip', []], ['skip', []]]);
   });
 });
