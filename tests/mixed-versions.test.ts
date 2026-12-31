@@ -73,8 +73,10 @@ const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(r
  * After an interrupted write, and with a second worker, it can give two sessions one number.
  */
 interface Differences {
-  /** Its worker removes the wake flag of a hook of another agent. */
+  /** Its worker removes the wake flag of a hook of another agent, and can wait up to 60 s for its scan. */
   readonly usesWakeFlag: boolean;
+  /** Its `forget` adds a line to `held.jsonl` for a session with long prompts. */
+  readonly writesHeld: boolean;
   /** The side file of a thread of Codex stays when it forgets the thread. */
   readonly keepsSideFile: boolean;
   /** Its answer to the MCP entry that this build wrote for Codex. */
@@ -86,12 +88,12 @@ interface Differences {
 }
 const EXPECTED: Readonly<Record<OldArchive, Differences>> = {
   '0.2.5': {
-    usesWakeFlag: false, keepsSideFile: true,
+    usesWakeFlag: false, writesHeld: false, keepsSideFile: true,
     agentServer: { status: 1, stdout: '', stderr: 'BAD_INPUT' }, setsUpAgents: false, sharesNumbers: false,
   },
   '0.3.0': {
-    usesWakeFlag: true,
-    keepsSideFile: false, agentServer: { status: 0, stdout: '"protocolVersion":"2025-06-18"', stderr: '' },
+    usesWakeFlag: true, writesHeld: true,
+    keepsSideFile: false, agentServer: { status: 0, stdout: '"capabilities":{"tools":{}}', stderr: '' },
     setsUpAgents: true, sharesNumbers: true,
   },
 };
@@ -211,8 +213,11 @@ function createWorld() {
     [{ archive: 1, agent: 'my-agent', session: id, folder: root }, ...prompts.map(text => ({ kind: 'prompt', text }))]
       .map(row => `${JSON.stringify(row)}\n`).join('')).done;
   const rollout = (n: number, ...prompts: string[]): string => writeRollout(codexHome, thread(n), { cwd: root, prompts });
-  /** Without its cache, the next worker of this build reads the files of the other agents at once, not after 60 s. */
-  const readAgentsAgain = (): void => rmSync(join(archive, NAMES.agentsCache), { force: true });
+  /** The next worker scans the other agents at once, not after 60 s. The rest of the cache stays, for the other version. */
+  const readAgentsAgain = (): void => {
+    const cache = join(archive, NAMES.agentsCache);
+    if (existsSync(cache)) writeFileSync(cache, JSON.stringify({ ...readJson<object>(cache), stamp: null }));
+  };
 
   return {
     home, root, store, archive, codexHome, env, claude, start, cli, ok, sourcePath, write, writeListedCall, hook,
@@ -436,8 +441,9 @@ describe('old and new versions on one store', () => {
     released = await installReleased();
   }, INSTALL_LIMIT_MS);
   afterAll(() => released?.close());
-  // Also after a test that failed, no worker may still write when the next test starts.
-  afterEach(() => workersEndedWithin(SCAN_WAIT_LIMIT_MS), SCAN_WAIT_LIMIT_MS + 10_000);
+  // Also after a test that failed, no worker may still write when the next test starts. Only then can one still wait.
+  afterEach(({ task }) => (task.result?.state === 'pass' ? workersEnded() : workersEndedWithin(SCAN_WAIT_LIMIT_MS)),
+    SCAN_WAIT_LIMIT_MS + 10_000);
 
   it.each(OLD_ARCHIVES)('runs each command of %s on a store that this build wrote', async version => {
     const own = createWorld();
@@ -608,8 +614,16 @@ describe('old and new versions on one store', () => {
     const before = storedEvents(w);
     const forgottenThread = codexSession(w, 4);
 
+    const heldFile = join(w.archive, NAMES.heldFile);
+    const held = readFileSync(heldFile, 'utf8');
     install.old(version);
     await w.ok(install.bin, 'forget', claudeId(3), forgottenThread);
+    const heldNow = readFileSync(heldFile, 'utf8');
+    expect(heldNow.startsWith(held)).toBe(true);
+    // Only the thread has prompts that are long enough for a line.
+    expect(heldNow.slice(held.length).split('\n').filter(line => line !== '')
+      .map(line => (JSON.parse(line) as { session_id: string }).session_id))
+      .toEqual(EXPECTED[version].writesHeld ? [forgottenThread] : []);
     // The source files of the forgotten sessions are still there, and they grow.
     w.write(1, 'sigma question in the old version');
     w.write(3, 'tau question after the forget');
@@ -828,8 +842,8 @@ describe('old and new versions on one store', () => {
     install.old(version);
     const answer = EXPECTED[version].agentServer;
     const served = await w.start(args, line(initialize('2025-06-18'))).done;
-    // The server asks for a scan at its start and at its end.
-    await workersEndedWithin(SCAN_WAIT_LIMIT_MS);
+    // The server of 0.3.0 asks for a scan at its start and at its end. 0.2.5 starts no worker here.
+    await (EXPECTED[version].usesWakeFlag ? workersEndedWithin(SCAN_WAIT_LIMIT_MS) : workersEnded());
     expect(served.status).toBe(answer.status);
     expect(served.stdout).toEqual(answer.stdout === '' ? '' : expect.stringContaining(answer.stdout));
     expect(served.stderr).toEqual(answer.stderr === '' ? '' : expect.stringContaining(answer.stderr));
