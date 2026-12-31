@@ -854,7 +854,11 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   /** The session changed between its read and the group write: it is read again, alone. */
   const readAgain = async ({ found, entry, notes: noted, held }: Waiting): Promise<Result<void>> => {
     const runner = options.runner();
-    if (runner === undefined) return ok(undefined);
+    // The session still waits, so the round says that more is left.
+    if (runner === undefined) {
+      reached.add('round');
+      return ok(undefined);
+    }
     const read = await readOne(round, found, entry, noted, runner, { share: false, conflicts: held.conflicts });
     if (!read.ok) return read;
     if (!('settle' in read.value)) {

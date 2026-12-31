@@ -200,6 +200,26 @@ describe('the new sessions of a round', () => {
     expect([1, 3, 4].map(texts)).toEqual([1, 3, 4].map(promptsOf));
   });
 
+  it('say that more is left where a member has to be read again and no runner is left', async () => {
+    written(4);
+    let changed = false;
+    const reader: AgentReader = {
+      ...codex,
+      source: (session, key) => {
+        if (session.id === thread(4) && !changed) {
+          changed = true;
+          unwrap(writeBatch(p, fixtureBatch(idOf(2), 0, 1)));
+        }
+        return codex.source(session, key);
+      },
+    };
+
+    const report = await scan({ readers: [reader], runner: () => (changed ? undefined : linearRunner) });
+
+    expect(states().filter(one => one === 'todo')).toHaveLength(1);
+    expect(report.more).toBe(true);
+  });
+
   it('go into the next write where the hold time is over', async () => {
     const numbers = written(5);
     let now = 0;
