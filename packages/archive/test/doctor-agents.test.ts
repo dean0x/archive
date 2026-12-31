@@ -481,4 +481,16 @@ describe.each(DATABASE_FORMS)('the report for a %s database', form => {
     expect(item()).toMatchObject({ state: 'active', found: 'found' });
     expect(JSON.stringify(given())).not.toContain(PRIVATE);
   });
+
+  it('gives no counts after a list that failed, and gives them after the next good scan', async () => {
+    await scanned();
+    const reader = AGENT_READERS.find(one => one.agent === db.agent) as AgentReader;
+
+    await scan([{ ...reader, list: () => err('LOCK_BUSY') }]);
+
+    expect(item()).toMatchObject({ state: 'active', stored: null, waiting: null, tooLarge: null, unknownRows: null });
+    expect(given().otherAgentsNotes ?? []).toEqual([]);
+    await scan();
+    expect(item()).toMatchObject({ stored: 1, waiting: 0, tooLarge: 0, unknownRows: 0 });
+  });
 });

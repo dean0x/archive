@@ -1070,6 +1070,26 @@ describe('the scan', () => {
     });
   });
 
+  describe('a list of sessions that fails', () => {
+    const both = activeIn('codex', 'pi');
+    const failing: AgentReader = { ...codex, list: () => err('IO_ERROR') };
+    const kept = (): Readonly<Record<string, AgentSessionCounts>> => unwrap(agentSessionCounts(p));
+
+    it.each([false, true])('leaves the counts of that agent out, until a good scan, with knownOnly %s', async knownOnly => {
+      const pi = invented('pi', [{ id: 'one', start: AFTER }]);
+      mine(1);
+      init(both);
+      await run({ table: both, readers: [codex, pi] });
+      expect([kept()['codex']?.stored, kept()['pi']?.stored]).toEqual([1, 1]);
+
+      const report = await run({ table: both, readers: [failing, pi], knownOnly });
+
+      expect([Object.keys(kept()), kept()['pi']?.stored, Object.keys(report.agents)]).toEqual([['pi'], 1, ['pi']]);
+      await run({ table: both, readers: [codex, pi] });
+      expect([kept()['codex']?.stored, kept()['pi']?.stored]).toEqual([1, 1]);
+    });
+  });
+
   describe('the count of the sessions that wait', () => {
     const unread = (): number => cache().unread ?? 0;
     /** A reader that calls `before` at each check of a new session and `during` at each read of one. */

@@ -773,14 +773,21 @@ function countsOf(
 const keptCounts = (agent: Agent, { counts, unknownRows }: ReturnType<typeof countsOf>): KeptCounts =>
   ({ ...counts, cover: agent.cover, tooLarge: counts.tooLarge.count, unknownRows });
 
-/** List the sessions of each agent into the round. A file that changes during the round is read in the next one. */
-function list(round: Round, agents: readonly Agent[], limits: ListLimits): boolean {
+/**
+ * List the sessions of each agent into the round. A file that changes during the round is read in the next one. `failed`
+ * are the agents with no list: nothing is known of their sessions in this round.
+ */
+function list(
+  round: Round, agents: readonly Agent[], limits: ListLimits,
+): { readonly limited: boolean; readonly failed: ReadonlySet<Agent> } {
   let limited = false;
+  const failed = new Set<Agent>();
   for (const agent of agents) {
     const listing = agent.reader.list(agent.places, limits);
     if (!listing.ok) {
       log(round, listing.error.code);
       limited = true;
+      failed.add(agent);
       continue;
     }
     limited ||= listing.value.limited;
@@ -793,7 +800,7 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): boole
       round.listed.set(key, { agent, session, key, sig });
     }
   }
-  return limited;
+  return { limited, failed };
 }
 
 export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<Result<ScanReport>> {
@@ -827,7 +834,8 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     access: new Map(), busy: new Set(),
   };
   const reached = new Set<ScanLimit>();
-  if (list(round, agents, limits.list)) reached.add('listing');
+  const lists = list(round, agents, limits.list);
+  if (lists.limited) reached.add('listing');
   if (work.value.limited) reached.add('folders');
 
   const knownOnly = options.knownOnly === true;
@@ -1019,9 +1027,12 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
   const more = reached.has('checks') || reached.has('round');
   const stamp = more || knownOnly || tooFaulty() ? null : new Date(now()).toISOString();
   const unread = waitingCount(round, open, settled);
-  const totals = agents.map(agent => ({ agent, ...countsOf(round, agent, blocked, tombstoned) }));
+  // An agent with no list gets no counts, so that no report gives 0 for sessions that the round did not see.
+  const totals = agents.filter(agent => !lists.failed.has(agent))
+    .map(agent => ({ agent, ...countsOf(round, agent, blocked, tombstoned) }));
+  const outdated = [...lists.failed].some(({ reader }) => cache.value.counts?.[reader.agent] !== undefined);
   // A look that read nothing and counts as the cache does has nothing to keep.
-  const idle = knownOnly && round.changed.size === 0 && unread === (cache.value.unread ?? 0);
+  const idle = knownOnly && !outdated && round.changed.size === 0 && unread === (cache.value.unread ?? 0);
   const written = idle ? ok({ limited: false })
     : keep(stamp, unread, Object.fromEntries(totals.map(one => [one.agent.reader.agent, keptCounts(one.agent, one)])));
   if (!written.ok) return written;
