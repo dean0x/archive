@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
 import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
-import { MAX_BATCH_BYTES } from '../parser/session.js';
 import { LISTED_FILE_DROP } from '../redact/secret-files.js';
-import { guardedSql, readDatabasePage } from './database.js';
-import type { DatabasePage, PageQuery, SqlRow, SqlValue, TableSet } from './database.js';
-import type { FormChunk, FormFile, FormRead, FormRow, FormSession, FormSource } from './form.js';
+import {
+  DATABASE_FILES, MAX_ID_CHARS, MAX_LIST_ROWS, compareKeys, fetchByKey, groupsOf, guardedSql, listSessions,
+  readDatabasePage,
+} from './database.js';
+import type { DatabasePage, PageQuery, SessionList, SqlRow, SqlValue, TableSet } from './database.js';
+import type { FormChunk, FormRead, FormRow, FormSession, FormSource } from './form.js';
 import { baseRow, callRows, isListedAddress, resultRows, textOf, unknownRow, withoutListedFiles } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf } from './tools.js';
@@ -19,12 +21,6 @@ import type { Fields } from './tools.js';
 
 /** The version of this reader. A change of the rows that it gives needs a new one. */
 export const GOOSE_READER = '1';
-/** The most messages of one session. */
-const MAX_SESSION_ROWS = 200_000;
-/** The most messages of one query by id, and the most bytes of their content and metadata, except for the first one. */
-const CHUNK_ROWS = 200;
-const CHUNK_BYTES = MAX_BATCH_BYTES / 2;
-const MAX_ID_CHARS = 200;
 /** A time of a message above this number is in milliseconds. */
 const MAX_SECONDS = 10_000_000_000n;
 /** What a round counts for one message. The size of the database says nothing of one session. */
@@ -54,10 +50,6 @@ const UTC_TIME = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/u;
 const ZONED_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u;
 /** The id of a listed session: the id in the database, `@`, and the whole seconds of its start. */
 const LISTED_ID = /^(.*)@(\d+)$/su;
-const NO_HASH = '0'.repeat(64);
-/** A database read keeps no place in a file. */
-const FILES: Readonly<Record<string, FormFile>> =
-  Object.freeze({ main: { offset: 0, size: 0, mtime_ms: 0, head_fingerprint: NO_HASH, tail_fingerprint: NO_HASH } });
 
 /** Schema 7 up to 18. The parent column came with schema 15. */
 const SETS: readonly TableSet[] = [{
@@ -130,13 +122,8 @@ export interface GooseEntry {
   readonly changedMs: number;
 }
 
-export interface GooseList {
-  readonly sessions: readonly GooseEntry[];
-  /** True if a session was not listed: the limit was reached, or its row can not be read. */
-  readonly limited: boolean;
-}
-
-function entryOf({ id, type, created, updated, last, messages }: SqlRow): GooseEntry | undefined {
+function entryOf({ id, type, created, updated, last, messages }: SqlRow): GooseEntry | null | undefined {
+  if (UNLISTED_TYPES.has(type ?? null)) return null;
   // A type that can not be read can be one that is not listed.
   if (typeof id !== 'string' || id === '' || id.length > MAX_ID_CHARS || typeof type !== 'string') return undefined;
   const start = secondsOf(created);
@@ -151,26 +138,13 @@ function entryOf({ id, type, created, updated, last, messages }: SqlRow): GooseE
 }
 
 /** The newest sessions of the database, at most `most`. A database that is not there holds none. */
-export function listGooseSessions(path: string, most: number): Result<GooseList> {
-  const sessions: GooseEntry[] = [];
-  let below = MAX_ROWID;
-  let limited = false;
-  // Each page that has more gives at least one row.
-  for (let pages = 0; pages <= most; pages += 1) {
-    const given = rowsOf(path, LIST_SQL, [below]);
-    if (!given.ok) return given.error.code === 'NOT_FOUND' && pages === 0 ? ok({ sessions, limited }) : given;
-    for (const row of given.value.rows) {
-      if (UNLISTED_TYPES.has(row['type'] ?? null)) continue;
-      if (sessions.length >= most) return ok({ sessions, limited: true });
-      const entry = entryOf(row);
-      if (entry === undefined) limited = true;
-      else sessions.push(entry);
-    }
-    const last = given.value.rows.at(-1)?.['at'];
-    if (!given.value.more || typeof last !== 'bigint') break;
-    below = last - 1n;
-  }
-  return ok({ sessions, limited });
+export function listGooseSessions(path: string, most: number): Result<SessionList<GooseEntry>> {
+  return listSessions(most, {
+    first: MAX_ROWID,
+    page: below => rowsOf(path, LIST_SQL, [below]),
+    after: ({ at }) => (typeof at === 'bigint' ? at - 1n : undefined),
+    entryOf,
+  });
 }
 
 export interface GooseSession {
@@ -206,7 +180,7 @@ function copyOfSession(path: string, id: string, created: number): Result<{ copi
   if (!earlier.ok) return earlier;
   if (earlier.value.rows[0]?.['found'] !== 1n) return ok({ copied: false, copyOf: null });
   // A match for each old message and each session that holds it, so more than one page of them.
-  const given = rowsOf(path, SOURCES_SQL, [id, created], MAX_SESSION_ROWS);
+  const given = rowsOf(path, SOURCES_SQL, [id, created], MAX_LIST_ROWS);
   if (!given.ok) return given;
   let oldest: { readonly start: number; readonly id: string } | undefined;
   for (const row of given.value.rows) {
@@ -252,50 +226,16 @@ interface Listed {
   readonly bytes: number;
 }
 
-const compare = (a: bigint, b: bigint): number => (a < b ? -1 : Number(a > b));
-
 /** The messages of a session in the order in which Goose reads them: by time, then by row number. */
 function listMessages(path: string, session: GooseSession): Result<readonly Listed[]> {
-  const given = rowsOf(path, IDS_SQL, [session.id], MAX_SESSION_ROWS);
+  const given = rowsOf(path, IDS_SQL, [session.id], MAX_LIST_ROWS);
   if (!given.ok) return given;
   const [first] = given.value.rows;
   if (first === undefined || secondsOf(first['created']) !== session.created) return err('NOT_FOUND');
   if (given.value.more) return err('INPUT_TOO_LARGE');
   const listed = given.value.rows.flatMap(({ id, at, bytes }) => (typeof id === 'bigint'
     ? [{ id, at: typeof at === 'bigint' ? at : 0n, bytes: Number(bytes) }] : []));
-  return ok(listed.toSorted((a, b) => compare(a.at, b.at) || compare(a.id, b.id)));
-}
-
-/** The messages of each query, in order. */
-function groupsOf(listed: readonly Listed[]): readonly (readonly Listed[])[] {
-  const groups: Listed[][] = [];
-  let bytes = 0;
-  for (const one of listed) {
-    const group = groups.at(-1);
-    if (group === undefined || group.length >= CHUNK_ROWS || bytes + one.bytes > CHUNK_BYTES) {
-      groups.push([one]);
-      bytes = one.bytes;
-    } else {
-      group.push(one);
-      bytes += one.bytes;
-    }
-  }
-  return groups;
-}
-
-/** The rows of the messages of a group that are still there, by their row number. */
-function fetch(path: string, id: string, group: readonly Listed[]): Result<ReadonlyMap<SqlValue, SqlRow>> {
-  const found = new Map<SqlValue, SqlRow>();
-  let wanted = group.map(one => one.id);
-  // Each page that has more gives at least one row.
-  for (let pages = 0; pages < group.length && wanted.length > 0; pages += 1) {
-    const given = rowsOf(path, messagesSql(wanted.length), [...wanted, id]);
-    if (!given.ok) return given;
-    for (const row of given.value.rows) found.set(row['id'] ?? null, row);
-    if (!given.value.more) break;
-    wanted = wanted.filter(one => !found.has(one));
-  }
-  return ok(found);
+  return ok(listed.toSorted((a, b) => compareKeys(a.at, b.at) || compareKeys(a.id, b.id)));
 }
 
 /** What one read keeps of the messages before the present one. */
@@ -472,7 +412,8 @@ function reader(path: string, session: GooseSession, listed: readonly Listed[]):
   const next = (): Result<FormChunk> => {
     const wanted = groups[group] ?? [];
     group += 1;
-    const found = fetch(path, session.id, wanted);
+    const found = fetchByKey(wanted.map(one => one.id), ids =>
+      rowsOf(path, messagesSql(ids.length), [...ids, session.id]));
     if (!found.ok) return found;
     const rows: FormRow[] = [];
     let oversize = 0;
@@ -487,7 +428,7 @@ function reader(path: string, session: GooseSession, listed: readonly Listed[]):
       partial ||= made.partial;
     }
     const done = group >= groups.length;
-    return ok({ rows, files: FILES, oversize, done, ...(done && !partial ? { whole: true } : {}) });
+    return ok({ rows, files: DATABASE_FILES, oversize, done, ...(done && !partial ? { whole: true } : {}) });
   };
   return { fromStart: true, next };
 }
