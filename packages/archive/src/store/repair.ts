@@ -256,7 +256,7 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
 
   const numbered = renumberShared(p, live, deadline);
   if (!numbered.ok) return numbered;
-  const headers = repairHeaders(p, numbered.value.current, deadline);
+  const headers = repairHeaders(p, numbered.value.current, deadline, numbered.value.moved);
   if (!headers.ok) return headers;
   // A replacement index catches up by its own build, so rows that a rebuild will drop are not worth the time.
   const index: IndexCatchUp = indexError === null && !rebuild
@@ -272,6 +272,8 @@ function repairLocked(p: ProjectRef, options: CaptureOptions, deadline: Deadline
 interface Renumbered {
   /** Every live header after the step, in scan order. */
   readonly current: readonly SessionHeader[];
+  /** True if at least one session got a new number. */
+  readonly moved: boolean;
   readonly complete: boolean;
 }
 
@@ -279,7 +281,8 @@ interface Renumbered {
  * Give a number of its own to each session that shares its `capture_seq`, as a version that did not reserve the numbers
  * could leave it. The session with the earlier `last_event_at` keeps the number, then the one with the lower id. Each
  * other one takes the number of a raise. Its header and `published` are written before the next one, so a stop leaves a
- * store that the next repair completes. It stops at the deadline.
+ * store that the next repair completes. It tests the deadline from the second session on, so each call moves at least
+ * one where one has to move.
  */
 function renumberShared(p: ProjectRef, live: readonly SessionHeader[], deadline: Deadline): Result<Renumbered> {
   const oldestFirst = live.filter(header => header.capture_seq > 0).toSorted((a, b) =>
@@ -293,7 +296,7 @@ function renumberShared(p: ProjectRef, live: readonly SessionHeader[], deadline:
   const moved = new Map<SessionId, SessionHeader>();
   let complete = true;
   for (const header of moving) {
-    if (!timeLeft(deadline).ok) {
+    if (moved.size > 0 && !timeLeft(deadline).ok) {
       complete = false;
       break;
     }
@@ -306,7 +309,7 @@ function renumberShared(p: ProjectRef, live: readonly SessionHeader[], deadline:
     if (!publish.ok) return publish;
     moved.set(header.session_id, fixed);
   }
-  return ok({ current: live.map(header => moved.get(header.session_id) ?? header), complete });
+  return ok({ current: live.map(header => moved.get(header.session_id) ?? header), moved: moved.size > 0, complete });
 }
 
 interface HeaderRepair {
@@ -317,8 +320,13 @@ interface HeaderRepair {
   readonly complete: boolean;
 }
 
-/** Give a header to valid lines above `event_count`. Each fix takes its `capture_seq` from a raise of its own. */
-function repairHeaders(p: ProjectRef, live: readonly SessionHeader[], deadline: Deadline): Result<HeaderRepair> {
+/**
+ * Give a header to valid lines above `event_count`. Each fix takes its `capture_seq` from a raise of its own. It tests
+ * the deadline before each fix, but not before the first one of a run that moved no session (`movedOne`).
+ */
+function repairHeaders(
+  p: ProjectRef, live: readonly SessionHeader[], deadline: Deadline, movedOne: boolean,
+): Result<HeaderRepair> {
   let repaired = 0;
   let damaged = 0;
   let repairing = true;
@@ -335,7 +343,7 @@ function repairHeaders(p: ProjectRef, live: readonly SessionHeader[], deadline: 
       current.push(header);
       continue;
     }
-    if (!timeLeft(deadline).ok) {
+    if ((movedOne || repaired > 0) && !timeLeft(deadline).ok) {
       repairing = false;
       current.push(header);
       continue;
@@ -377,7 +385,8 @@ function catchUpIndex(p: ProjectRef, headers: readonly SessionHeader[], deadline
 /**
  * The first work of a capture worker, in one hold of the main lock (contract 5.4): make the state file, purge
  * tombstoned sessions, give headers to valid lines above `event_count`, raise `published` to the highest header
- * value and catch the index up. Call it again while `complete` is false, up to a fixed number of rounds.
+ * value and catch the index up. Call it again while `complete` is false, up to a fixed number of rounds. A call that
+ * has a session to move or a header to repair does at least one of them, also where the hold time is over before it.
  */
 export function repairAtStart(p: ProjectRef, options: CaptureOptions = {}, isCurrent?: () => boolean): Result<RepairResult> {
   return withLock(

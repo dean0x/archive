@@ -251,16 +251,54 @@ describe('a store where sessions share a number', () => {
     expectWhole(FIVE);
   });
 
+  /** A repair whose hold time is over right after its start, as a slow scan of the headers gives. */
+  function lateRepair() {
+    let calls = 0;
+    return unwrap(repairAtStart(p, { clock: () => (calls++ < 1 ? 0 : 60_000) }));
+  }
+
   it('is left for the next repair where the hold time ends', () => {
     share({ 2: 1, 3: 1 });
-    let calls = 0;
 
-    // The hold starts, one session moves, then the time is over.
-    expect(unwrap(repairAtStart(p, { clock: () => (calls++ < 2 ? 0 : 60_000) }))).toMatchObject({ complete: false });
+    expect(lateRepair()).toMatchObject({ complete: false });
 
     expect([2, 3].filter(n => numberOf(n) !== 1)).toHaveLength(1);
     expect(unwrap(repairAtStart(p))).toMatchObject({ complete: true });
     expectWhole(FIVE);
+  });
+
+  it('moves one session in each round where the hold time is over before the first one', () => {
+    share({ 2: 1, 3: 1 });
+
+    const moved = [1, 2].map(() => {
+      expect(lateRepair()).toMatchObject({ complete: false });
+      return [2, 3].filter(n => numberOf(n) !== 1).length;
+    });
+
+    expect(moved).toEqual([1, 2]);
+    expectWhole(FIVE);
+    expect(unwrap(repairAtStart(p))).toMatchObject({ complete: true });
+  });
+
+  it('repairs one header in each round where the hold time is over before the first one', () => {
+    for (const id of [S1, S2]) stopped(writeBatch(p, batch(id), { onStep: stopBefore('source') }));
+
+    expect([lateRepair().repaired, lateRepair().repaired]).toEqual([1, 1]);
+
+    expectWhole([S1, S2]);
+    expect(unwrap(repairAtStart(p))).toMatchObject({ complete: true, repaired: 0 });
+  });
+
+  it('leaves the header for the next round where a round that is out of time moved a session', () => {
+    share({ 2: 1 });
+    stopped(writeBatch(p, batch(S6), { onStep: stopBefore('source') }));
+
+    expect(lateRepair()).toMatchObject({ repaired: 0, complete: false });
+    expect(numberOf(2)).not.toBe(1);
+    expect(lateRepair()).toMatchObject({ repaired: 1 });
+
+    expectWhole([...FIVE, S6]);
+    expect(unwrap(repairAtStart(p))).toMatchObject({ complete: true, repaired: 0 });
   });
 
   it('works before the repair, and a page of the list stops below the pair', async () => {
