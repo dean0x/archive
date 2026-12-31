@@ -414,8 +414,8 @@ const opencodeReader = (agent: AgentKey): AgentReader => databaseReader(agent, {
   head(path, id) {
     const session = readOpencodeSession(path, id);
     if (!session.ok) return session;
-    const { cwd, startedAt, parent, unnamedParent } = session.value;
-    const parents = parent === null ? [] : [parent];
+    const { cwd, startedAt, parent, copyOf, unnamedParent } = session.value;
+    const parents = [...new Set([parent, copyOf])].flatMap(one => (one === null ? [] : [one]));
     return ok({ nativeId: id, folder: cwd, startedAt, parents, ...(unnamedParent ? { unnamedParent: true as const } : {}) });
   },
   source: (file, id) => opencodeSource({ file, id }),

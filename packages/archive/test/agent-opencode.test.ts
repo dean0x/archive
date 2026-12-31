@@ -22,6 +22,7 @@ import type { ScanReport } from '../src/agents/scan.js';
 import { AGENT_TABLE, sessionPlaces } from '../src/agents/table.js';
 import type { AgentRow } from '../src/agents/table.js';
 import { checkActiveProject } from '../src/project.js';
+import { search } from '../src/recall/engine.js';
 import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
 import { readSideFile } from '../src/store/agent-file.js';
 import { findHeader } from '../src/store/headers.js';
@@ -155,6 +156,70 @@ function talk(prompt: string, answer: string, sentBy: Sent = {}): void {
   message('user', [text(prompt)], sentBy);
   message('assistant', [text(answer)], sentBy);
 }
+
+/** The columns of the 2.x tables that the reader uses, and some that it does not. */
+const SESSIONS_2 = `CREATE TABLE session_v2 (
+  id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT, title TEXT, version TEXT, metadata TEXT, revert TEXT,
+  fork_session_id TEXT, time_created INTEGER, time_updated INTEGER);`;
+const MESSAGES_2 = `CREATE TABLE session_message (
+  id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);`;
+const PARTS_2 = 'CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT);';
+const INDEXES_2 = `CREATE INDEX message_2_of ON session_message(session_id); CREATE INDEX part_2_of ON session_part(session_id);
+  CREATE UNIQUE INDEX part_2_at ON session_part(message_id, ordinal);`;
+const TABLES_2 = `${SESSIONS_2}${MESSAGES_2}${PARTS_2}${INDEXES_2}`;
+
+/** An id in the form of OpenCode: its first characters hold the time, here in seconds after the start of the session. */
+const msgId = (at: number, tail = 'AbCdEfGhIjKlMn'): string => `msg_${(START + at * 1000).toString(16).padStart(12, '0')}${tail}`;
+
+function addSession2(id = SESSION, over: Record<string, Value> = {}): void {
+  change(db => insert(db, 'session_v2', {
+    id, directory: folder === '' ? '/invented/project' : folder, version: '2.7.0', time_created: START,
+    time_updated: START, ...over,
+  }));
+}
+
+/** One row of `session_message`. An answer is complete, unless `data` says other. */
+function row2(type: string, data: object | string, { id, session = SESSION, at }: Sent = {}): string {
+  const seq = made += 1;
+  const given = id ?? `msg_${String(seq).padStart(4, '0')}`;
+  const created = START + (at ?? seq) * 1000;
+  const times = { created, ...(type === 'assistant' ? { completed: created + 1 } : {}) };
+  change(db => {
+    insert(db, 'session_message', {
+      id: given, session_id: session, type, seq, time_created: created,
+      data: typeof data === 'string' ? data : JSON.stringify({ time: times, ...data }),
+    });
+    bump(db, session);
+  });
+  return given;
+}
+
+function addPart2(message: string, ordinal: number, item: object | string, session = SESSION): void {
+  change(db => {
+    insert(db, 'session_part', {
+      message_id: message, session_id: session, ordinal, data: typeof item === 'string' ? item : JSON.stringify(item),
+    });
+    bump(db, session);
+  });
+}
+
+const user2 = (words: string, more: object = {}, sent: Sent = {}): string => row2('user', { text: words, ...more }, sent);
+const answer2 = (content: readonly unknown[], sent: Sent = {}): string => row2('assistant', { content }, sent);
+const text2 = (words: string): object => ({ type: 'text', text: words });
+const tool2 = (id: string, name: string, state: object, time: object = { created: START, completed: START }): object =>
+  ({ type: 'tool', id, name, state, time });
+const done2 = (input: object, output: string): object => ({ status: 'completed', input, content: [{ type: 'text', text: output }] });
+const ran2 = (id: string, name: string, input: object, output: string): object => tool2(id, name, done2(input, output));
+/** A move of the session from one folder to another. */
+const moved2 = (from: string, to: string): string =>
+  row2('location-switched', { location: { directory: to }, previous: { location: { directory: from } } });
+
+/** The folder of each call, where it is not the folder of the session now. */
+const foldersOf = (rows: readonly FormRow[]): Array<string | undefined> =>
+  rows.flatMap(row => (row.type === 'tool_call' ? [row.folder] : []));
+/** The texts of the rows that an `undone` row covers. */
+const undoneOf = (rows: readonly FormRow[]): string[] => rows.flatMap(row =>
+  (row.type === 'undone' && 'row' in row.from ? saidBy(rows.slice(row.from.row)) : []));
 
 const reader = (): AgentReader => AGENT_READERS.find(one => one.agent === OPENCODE) as AgentReader;
 const listing = (): readonly ListedSession[] => unwrap(reader().list([file], LIST_LIMITS)).sessions;
@@ -799,6 +864,459 @@ describe('the rows of an OpenCode session', () => {
   });
 });
 
+describe('the tables of the 2.x line', () => {
+  it.each<readonly [string, string]>([
+    ['the columns of its sessions and no messages', `${SESSIONS_2}${EVENTS}`],
+    ['messages with no seq column', `${SESSIONS_2}${MESSAGES_2.replace('seq INTEGER, ', '')}${EVENTS}`],
+    ['parts with no ordinal column', `${SESSIONS_2}${MESSAGES_2}${PARTS_2.replace('ordinal INTEGER, ', '')}${EVENTS}`],
+    ['a part of the columns of its sessions', `${SESSIONS_2.replace('metadata TEXT, ', '')}${MESSAGES_2}${EVENTS}`],
+    ['its tables and no change numbers', TABLES_2],
+  ])('are refused with %s', (_name, schema) => {
+    create(schema);
+
+    expect(reader().list([file], LIST_LIMITS)).toEqual(fault('BAD_INPUT'));
+  });
+
+  it('can hold the sessions of 2.x and no messages in a 1.x file, whose sessions are read', () => {
+    create(`${SCHEMA}${SESSIONS_2}`);
+    addSession();
+    message('user', [text('Invented.')]);
+    addSession2();
+
+    expect([ids(), saidBy(read().rows)]).toEqual([[SESSION], ['Invented.']]);
+  });
+
+  it('can be there with no parts, which came later', () => {
+    create(`${SESSIONS_2}${MESSAGES_2}${EVENTS}`);
+    addSession2();
+    answer2([text2('Invented answer.')], { id: 'msg_a' });
+
+    expect(told(read().rows)).toEqual(['answer|msg_a|0|Invented answer.']);
+  });
+});
+
+describe('the list of the sessions of both lines', () => {
+  beforeEach(() => create(`${SCHEMA}${TABLES_2}${KV}`));
+
+  it('gives each id one time, over many pages of both tables', () => {
+    const one = Array.from({ length: 900 }, (_, at) => `ses_${String(at * 2).padStart(4, '0')}`);
+    const two = Array.from({ length: 900 }, (_, at) => `ses_${String(at * 3).padStart(4, '0')}`);
+    change(db => {
+      db.exec('BEGIN');
+      for (const id of one) insert(db, 'session', { id, directory: '/invented/project', time_created: START, time_updated: START });
+      for (const id of two) insert(db, 'session_v2', { id, directory: '/invented/project', time_created: START, time_updated: START });
+      db.exec('COMMIT');
+    });
+    const queries: string[] = [];
+    const prepare = DatabaseSync.prototype.prepare;
+    vi.spyOn(DatabaseSync.prototype, 'prepare').mockImplementation(function record(this: DatabaseSync, sql: string) {
+      queries.push(sql);
+      return prepare.call(this, sql);
+    });
+
+    const found = ids();
+
+    expect([found.length, new Set(found).size, ids().join() === found.join()])
+      .toEqual([new Set([...one, ...two]).size, new Set([...one, ...two]).size, true]);
+    expect(queries.filter(sql => /\b(?:message|part|session_message|session_part)\b/u.test(sql) && !sql.includes('pragma_')))
+      .toEqual([]);
+  });
+
+  it('changes the signal of a session with the number and the time of each table that holds it', () => {
+    addSession('ses_1');
+    addSession('ses_both');
+    addSession2('ses_both', { time_updated: START + 5 });
+    addSession2('ses_two', { time_updated: START + 7 });
+    change(db => bump(db, 'ses_two'));
+    const signals = (): string[] => listing().map(one => `${one.id} ${one.files[0]?.signal}`).toSorted();
+
+    expect(signals()).toEqual([
+      `ses_1 [null,"${START}"]`,
+      `ses_both [null,"${START}","${START + 5}"]`,
+      `ses_two ["0",null,"${START + 7}"]`,
+    ]);
+  });
+
+  it.each<readonly [string, Value]>([
+    ['the memory job', JSON.stringify({ homeMemoryMaintenance: true })],
+    ['a session with metadata that is no JSON', '{'],
+    ['a session with metadata that is no object', '[1]'],
+    ['a session with metadata that is no text', Buffer.from('{}')],
+  ])('does not list %s', (_name, metadata) => {
+    addSession();
+    addSession2(SESSION, { metadata });
+    addSession2('ses_two', { metadata });
+    addSession2('ses_plain', { metadata: '{"other":1}' });
+
+    expect(ids()).toEqual(['ses_plain']);
+  });
+
+  it('does not list a session that was deleted in 2.x, while its 1.x rows stay', () => {
+    addSession();
+    addSession('ses_kept');
+    addSession2('ses_kept');
+    change(db => insert(db, 'kv', { key: 'migration.v1-v2', value: '{"phase":"completed"}', time_updated: START + 1 }));
+
+    expect(ids()).toEqual(['ses_kept']);
+  });
+});
+
+describe('the rows of a 2.x session', () => {
+  beforeEach(() => {
+    create(`${TABLES_2}${EVENTS}`);
+    addSession2();
+  });
+
+  it('gives the facts of the session with no 1.x tables', () => {
+    user2('Invented.');
+
+    expect([ids(), head().folder, head().parents, head().unnamedParent]).toEqual([[SESSION], '/invented/project', [], undefined]);
+    expect(sourceOf().session).toMatchObject({ productVersion: '2.7.0', copyOf: null, parent: null });
+  });
+
+  it('gives each row with the id of its message and the place of its item', () => {
+    user2('Look at it.', { files: [{ mime: 'text/plain' }, { mime: 'image/png' }], agents: [{ name: 'x' }] }, { id: 'msg_u' });
+    answer2([text2('third'), ran2('c1', 'shell', { command: 'ls' }, 'a.ts')], { id: 'msg_a' });
+    addPart2('msg_a', 1, text2('second'));
+    addPart2('msg_a', 0, text2('first'));
+
+    const all = read();
+
+    expect(told(all.rows)).toEqual([
+      'prompt|msg_u|0|Look at it.', 'dropped|msg_u|1|picture', 'dropped|msg_u|2|encoded', 'answer|msg_a|0|first',
+      'answer|msg_a|1|second', 'answer|msg_a|2|third', 'tool_call|msg_a|3|shell', 'tool_result|msg_a|3|a.ts',
+    ]);
+    expect([all.whole, all.fromStart, all.rows.flatMap(row => (row.type === 'tool_call' ? [row.callId, row.folder] : []))])
+      .toEqual([true, true, ['c1', undefined]]);
+  });
+
+  it('gives the attachment of a result a part that no item can have', () => {
+    answer2([text2('x'), tool2('c1', 'read', {
+      status: 'completed', input: { path: 'a.png' },
+      content: [{ type: 'file', mime: 'image/png', uri: 'data:x' }, { type: 'text', text: 'one' }, { type: 'file', mime: 'audio/wav' }],
+    })], { id: 'msg_a' });
+
+    expect(told(read().rows).slice(2)).toEqual(['tool_result|msg_a|1|one', 'dropped|msg_a|1001001|picture', 'dropped|msg_a|1001002|encoded']);
+  });
+
+  it('keeps the place of each item when the items move to the parts', () => {
+    const content = [text2('second'), ran2('c1', 'shell', { command: 'ls' }, 'a.ts')];
+    answer2(content, { id: 'msg_a' });
+    addPart2('msg_a', 0, text2('first'));
+    const before = told(read().rows);
+
+    change(db => db.exec(`UPDATE session_message SET data = json_set(data, '$.content', json('[]'))`));
+    content.forEach((item, at) => addPart2('msg_a', at + 1, item));
+
+    expect(told(read().rows)).toEqual(before);
+    expect(before).toEqual([
+      'answer|msg_a|0|first', 'answer|msg_a|1|second', 'tool_call|msg_a|2|shell', 'tool_result|msg_a|2|a.ts',
+    ]);
+  });
+
+  it('gives the text of a failed tool and of its content', () => {
+    answer2([tool2('c1', 'shell', {
+      status: 'error', input: { command: 'ls' }, error: { type: 'x', message: 'It failed.' }, content: [{ type: 'text', text: 'half' }],
+    })], { id: 'msg_a' });
+
+    expect(told(read().rows).at(-1)).toBe('tool_result|msg_a|0|It failed.\nhalf');
+  });
+
+  const unfinished = (): void => {
+    answer2([
+      text2(''), { type: 'reasoning', text: 'Invented.', time: { created: START } },
+      tool2('c1', 'shell', { status: 'running', input: { command: 'sleep 1' } }, { created: START }),
+      tool2('c2', 'shell', { status: 'streaming', input: '{"com' }, { created: START }),
+      { type: 'reasoning', text: 'Invented.', time: { created: START, completed: START } },
+    ], { id: 'msg_a' });
+  };
+
+  it('gives no row of a part that can still change', () => {
+    unfinished();
+    row2('shell', { shellID: 'sh_1', command: 'npm test', status: 'running' }, { id: 'msg_b' });
+
+    expect(told(read().rows)).toEqual(['tool_call|msg_a|2|shell', 'tool_call|msg_a|3|shell', 'dropped|msg_a|4|reasoning']);
+
+    change(db => db.exec("DELETE FROM session_message WHERE id = 'msg_b'"));
+
+    expect(told(read().rows)).toEqual(['dropped|msg_a|4|reasoning']);
+  });
+
+  it('gives a text of an answer that a retry started again, and nothing of a compaction that did not end', () => {
+    row2('assistant', { content: [text2('Given.')], time: { created: START } }, { id: 'msg_a' });
+    row2('compaction', { status: 'running', reason: 'auto' }, { id: 'msg_b' });
+    row2('compaction', { status: 'failed', reason: 'auto' }, { id: 'msg_c' });
+
+    expect(told(read().rows)).toEqual(['answer|msg_a|0|Given.']);
+  });
+
+  it('gives a note, a summary or nothing for a row that no person wrote', () => {
+    const synthetic2 = (words: string, more: object = {}): string => row2('synthetic', { text: words, ...more });
+    synthetic2('A goal is set.', { metadata: { source: 'goal' } });
+    synthetic2('A notice with a description.', { description: 'Notice' });
+    synthetic2(`<background-result id="x">\n${line(VALUE)}`, { description: 'x' });
+    for (const source of ['shell', 'subagent', 'codemode', 'automation']) synthetic2(line(VALUE), { metadata: { source } });
+    synthetic2(line(VALUE), { metadata: { instruction: { paths: ['a.md'] } }, description: 'x' });
+    synthetic2(line(VALUE), { metadata: 'x', description: 'x' });
+    synthetic2(line(VALUE));
+    row2('system', { text: 'The date changed.' });
+    row2('skill', { name: 'x', text: line(VALUE) });
+    row2('agent-switched', { agent: 'build' });
+    row2('model-switched', { model: {} });
+    row2('idle', {});
+    row2('compaction', { status: 'completed', reason: 'auto', summary: 'A summary.', recent: line(VALUE) });
+    row2('marmalade', { text: line(VALUE) });
+    answer2([{ type: 'widget' }]);
+
+    const all = read();
+
+    expect(all.rows.map(row => ('text' in row ? row.text : row.type === 'unknown' ? row.name : row.type))).toEqual([
+      'A goal is set.', 'A notice with a description.', 'The date changed.', 'A summary.', 'opencode.marmalade', 'opencode.widget',
+    ]);
+    expect(all.rows.map(row => row.type)).toEqual(['note', 'note', 'note', 'summary', 'unknown', 'unknown']);
+  });
+
+  it('marks the prompts of a person, and none of a session or a sender that is no person', () => {
+    user2('one');
+    row2('synthetic', { text: 'A note.', description: 'x' });
+    user2('from another session', { metadata: { sessionOrigin: { sessionID: 'ses_9' } } });
+    user2('two', { metadata: { other: 1 } });
+    addSession2('ses_child', { parent_id: SESSION });
+    user2('task', {}, { session: 'ses_child' });
+
+    expect([marks(read().rows), marks(read('ses_child').rows)]).toEqual([['first', 'no', 'later'], ['no']]);
+    expect([head('ses_child').parents, sourceOf('ses_child').session.parent]).toEqual([[SESSION], SESSION]);
+  });
+
+  it('gives a command that the person typed as a call of the shell and its result', () => {
+    row2('shell', {
+      shellID: 'sh_1', command: 'cat notes.txt', status: 'exited', exit: 0,
+      output: { output: 'a line', cursor: 6, size: 6, truncated: false },
+    }, { id: 'msg_s' });
+    row2('shell', { command: 'sleep 9', status: 'timeout' }, { id: 'msg_t' });
+
+    const all = read();
+
+    expect(told(all.rows)).toEqual(['tool_call|msg_s|0|shell', 'tool_result|msg_s|0|a line', 'tool_call|msg_t|0|shell']);
+    expect(all.rows.flatMap(row => (row.type === 'tool_call' || row.type === 'tool_result' ? [row.callId] : [])))
+      .toEqual(['sh_1', 'sh_1', 'msg_t']);
+  });
+
+  it('judges each call in the folder that held at its place', () => {
+    const shell = (command: string, more: object = {}): string => answer2([ran2('c', 'shell', { command, ...more }, 'x')]);
+    shell('one');
+    shell('two', { workdir: 'sub' });
+    moved2('/invented/old', '/invented/project');
+    shell('three');
+    shell('four', { workdir: '/invented/else' });
+
+    expect(foldersOf(read().rows)).toEqual(['/invented/old', '/invented/old/sub', undefined, '/invented/else']);
+  });
+
+  const call = (name: string, input: object): string => answer2([ran2('c', name, input, 'x')]);
+
+  it.each<readonly [string, () => void]>([
+    ['a call of `cd`', () => call('cd', { path: '/invented/else' })],
+    ['a script that calls `cd`', () => call('execute', { code: 'await tools.cd({ path: "x" })' })],
+    ['a script that calls `cd` in brackets', () => call('execute', { code: 'await tools["cd"]({ path: "x" })' })],
+    ['a move to no folder', () => moved2('/invented/project', 'relative')],
+  ])('takes the strictest folder for the calls after %s', (_name, act) => {
+    call('shell', { command: 'before' });
+    act();
+    call('shell', { command: 'after' });
+
+    const folders = foldersOf(read().rows);
+
+    expect([folders[0], folders.at(-1)]).toEqual([undefined, '.docker']);
+  });
+
+  it('takes the strictest folder for each call of a session with a current folder of its own', () => {
+    change(db => db.exec(`UPDATE session_v2 SET metadata = '{"$opencode_experimental_cwd":"/invented/else"}'`));
+    call('shell', { command: 'ls' });
+
+    expect(foldersOf(read().rows)).toEqual(['.docker']);
+  });
+
+  it('marks the rows of an undo from its message on', () => {
+    answer2([text2('one')], { id: 'msg_a' });
+    answer2([text2('two')], { id: 'msg_b' });
+    answer2([text2('three')], { id: 'msg_c' });
+    const revert = (value: string | null): void => change(db => {
+      db.prepare('UPDATE session_v2 SET revert = ?').run(value);
+    });
+    revert('{"messageID":"msg_b","files":[]}');
+
+    const all = read();
+
+    expect([saidBy(all.rows), undoneOf(all.rows), all.whole]).toEqual([['one', 'two', 'three'], ['two', 'three'], true]);
+
+    revert('{"messageID":"msg_x"}');
+
+    expect(undoneOf(read().rows)).toEqual([]);
+  });
+
+  it('takes the source of a fork, and its copied messages as imported', () => {
+    addSession2('ses_fork', { time_created: START + 60_000, fork_session_id: SESSION });
+    user2('copied', {}, { session: 'ses_fork', at: 1 });
+    user2('new', {}, { session: 'ses_fork', at: 90 });
+    addSession2('ses_side', { metadata: '{"$opencode_experimental_side":true}' });
+    user2('side', {}, { session: 'ses_side' });
+
+    expect(read('ses_fork').rows.map(row => (row.type === 'prompt' ? row.imported : null))).toEqual([true, false]);
+    expect([head('ses_fork').parents, head('ses_fork').unnamedParent, head('ses_side').unnamedParent])
+      .toEqual([[SESSION], undefined, true]);
+    expect(sourceOf('ses_fork').session.copyOf).toEqual({ agent: OPENCODE, nativeId: SESSION });
+  });
+
+  it('gives NOT_FOUND, not an empty read, for a session that was deleted', () => {
+    user2('Invented.');
+    const source = sourceOf();
+    change(db => db.exec('DELETE FROM session_v2'));
+
+    expect(source.open(undefined)).toEqual(fault('NOT_FOUND'));
+  });
+
+  it.each<readonly [string, string, number]>([
+    ['no JSON', '{', 0], ['a list', '[]', 0], ['over the limit', `{"x":"${'x'.repeat(8 * 1024 * 1024)}"}`, 1],
+    ['an answer with no items', '{"content":7}', 0],
+  ])('does not throw for a message that is %s, and does not say that the read is whole', (_name, data, oversize) => {
+    row2('assistant', data);
+    answer2([text2('Invented.')]);
+
+    const all = read();
+
+    expect([all.oversize, all.whole, saidBy(all.rows)]).toEqual([oversize, false, ['Invented.']]);
+  });
+
+  it.each<readonly [string, () => void]>([
+    ['a part that is no JSON', () => addPart2('msg_a', 0, '{')],
+    ['a part with no place in the order', () => addPart2('msg_a', -1, text2('lost'))],
+    ['a tool with no state', () => addPart2('msg_a', 0, { type: 'tool', id: 'c', name: 'shell' })],
+    ['a row with no place in the order', () => change(db => insert(db, 'session_message', { id: 'msg_n', session_id: SESSION, type: 'user' }))],
+  ])('does not say that the read is whole with %s', (_name, act) => {
+    answer2([text2('Invented.')], { id: 'msg_a' });
+    act();
+
+    const all = read();
+
+    expect([all.whole, saidBy(all.rows)]).toEqual([false, ['Invented.']]);
+  });
+
+  it('takes each text column behind its guard, and orders and filters each query by an index', () => {
+    moved2('/invented/old', '/invented/project');
+    addPart2(answer2([text2('Invented.')]), 0, text2('Stored.'));
+    change(db => db.exec(`UPDATE session_v2 SET parent_id = 'ses_0', metadata = '{}', revert = '{}' WHERE id = '${SESSION}'`));
+    const queries = new Set<string>();
+    const prepare = DatabaseSync.prototype.prepare;
+    vi.spyOn(DatabaseSync.prototype, 'prepare').mockImplementation(function record(this: DatabaseSync, sql: string) {
+      if (/\b(?:session_v2|session_message|session_part)\b/u.test(sql) && !sql.includes('pragma_')) queries.add(sql);
+      return prepare.call(this, sql);
+    });
+    listing();
+    head();
+    read();
+    vi.restoreAllMocks();
+
+    const db = new DatabaseSync(file);
+    const plans = [...queries].flatMap(sql => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => String(row.detail)));
+    db.close();
+
+    expect(queries.size).toBeGreaterThanOrEqual(6);
+    expect(plans.filter(plan => /TEMP B-TREE|AUTOMATIC|^SCAN (?:e|k|v|m|p|session_message|session_part)\b/u.test(plan))).toEqual([]);
+    const columns = /\b(?:id|session_id|message_id|parent_id|directory|version|metadata|revert|fork_session_id|type|data)\b/u;
+    for (const sql of queries) {
+      const bare = sql.replaceAll(/CASE WHEN typeof\([\w.]+\) <> 'text'[^]*? AS \w+_fault, CASE WHEN[^]*? END AS \w+/gu, '')
+        .replaceAll(/CASE WHEN v\.metadata[^]*? END AS hidden|\(SELECT e\.seq[^)]*\)|\b[\w.]*_id IS NULL|octet_length\([^)]*\)/gu, '')
+        .replaceAll(/v\.id IS NOT NULL|w\.key AS id|^WITH [^]*?(?=SELECT )/gu, '')
+        .replace(/\b(?:FROM|WHERE|ORDER BY)\b[^]*$/u, '');
+      expect([sql, columns.test(bare)]).toEqual([sql, false]);
+    }
+  });
+});
+
+describe('a session in the 1.x and in the 2.x tables', () => {
+  /** The ids of the 1.x messages of the session. */
+  const ASKED = msgId(1);
+  const ANSWERED = msgId(2);
+
+  /** A session of 1.x, and the rows that the copy to 2.x made of it, with the rows that the copy adds. */
+  function copied(): void {
+    addSession(SESSION, { directory: '/invented/old', version: '1.19.6' });
+    message('user', [text('Old prompt.')], { id: ASKED, at: 1 });
+    message('assistant', [text('Old answer.'), ran('c1', 'bash', { command: 'ls' }, 'a.ts')], { id: ANSWERED, at: 2 });
+    addSession2(SESSION, { directory: '/invented/project', version: '2.7.0', time_updated: START + 9 });
+    user2('Old prompt.', {}, { id: ASKED, at: 1 });
+    answer2([text2('Old answer.'), ran2('c1', 'bash', { command: 'ls' }, 'a.ts')], { id: ANSWERED, at: 2 });
+    row2('synthetic', { text: 'Made of a part.', description: 'x' }, { id: msgId(1, 'zzzzzzzzzzzzzz'), at: 1 });
+    row2('system', { text: 'Made of a notice.' }, { id: msgId(2, 'yyyyyyyyyyyyyy'), at: 2 });
+  }
+  const later = (): void => {
+    user2('New prompt.', {}, { id: msgId(10), at: 10 });
+    answer2([text2('New answer.')], { id: msgId(11), at: 11 });
+    row2('system', { text: 'A new notice.' }, { id: msgId(12), at: 12 });
+  };
+  const revert = (table: string, value: object): void => change(db => {
+    db.prepare(`UPDATE ${table} SET revert = ?`).run(JSON.stringify(value));
+  });
+
+  beforeEach(() => create(`${SCHEMA}${TABLES_2}${KV}`));
+
+  it('gives the 1.x rows, and then only the 2.x rows that are later', () => {
+    copied();
+    const before = read();
+    later();
+
+    const all = read();
+
+    expect([saidBy(before.rows), saidBy(all.rows), marks(all.rows), all.whole]).toEqual([
+      ['Old prompt.', 'Old answer.', 'a.ts'],
+      ['Old prompt.', 'Old answer.', 'a.ts', 'New prompt.', 'New answer.', 'A new notice.'], ['first', 'later'], true,
+    ]);
+    expect(ids()).toEqual([SESSION]);
+  });
+
+  it('gives the 2.x rows alone when the 1.x tables hold no message of them', () => {
+    addSession(SESSION);
+    message('user', [text('Old prompt.')], { id: ASKED, at: 1 });
+    addSession2();
+    later();
+
+    expect(saidBy(read().rows)).toEqual(['Old prompt.', 'New prompt.', 'New answer.', 'A new notice.']);
+  });
+
+  it('takes the facts from the 1.x row, and the folder now from the 2.x row', () => {
+    copied();
+    change(db => db.exec("UPDATE session SET permission = '[]', parent_id = 'ses_0'"));
+    change(db => db.exec("UPDATE session_v2 SET parent_id = 'ses_9'"));
+
+    expect([sourceOf().session.folder, sourceOf().session.productVersion, head().parents])
+      .toEqual(['/invented/project', '1.19.6', ['ses_0']]);
+    // The 1.x calls ran in the folder of the 1.x row.
+    expect(foldersOf(read().rows)).toEqual(['/invented/old']);
+  });
+
+  it.each<readonly [string, string, readonly string[]]>([
+    ['of a 2.x row', msgId(11), ['New answer.', 'A new notice.']],
+    ['of a copied prompt', ASKED, ['Old prompt.', 'Old answer.', 'a.ts', 'New prompt.', 'New answer.', 'A new notice.']],
+    ['of a copied answer', ANSWERED, ['Old answer.', 'a.ts', 'New prompt.', 'New answer.', 'A new notice.']],
+    ['of a row that the copy made', msgId(1, 'zzzzzzzzzzzzzz'), ['New prompt.', 'New answer.', 'A new notice.']],
+  ])('marks the rows of an undo %s', (_name, messageID, expected) => {
+    copied();
+    later();
+    revert('session_v2', { messageID });
+
+    expect(undoneOf(read().rows)).toEqual(expected);
+  });
+
+  it('counts no 1.x undo for a session that the copy took', () => {
+    copied();
+    revert('session', { messageID: ASKED });
+    later();
+
+    expect(undoneOf(read().rows)).toEqual([]);
+  });
+});
+
 describe('the scan of an OpenCode database', () => {
   let p: ProjectRef;
   let clock: number;
@@ -1039,5 +1557,152 @@ describe('the scan of an OpenCode database', () => {
     await run();
 
     expect([texts().join(' ').includes('quillwort migration'), everything().includes('quillwort')]).toEqual([true, true]);
+  });
+
+  describe('with the 2.x tables', () => {
+    beforeEach(() => change(db => db.exec(`DROP TABLE session_v2; ${TABLES_2}`)));
+
+    it('stores a session, a second full read adds no event, and a search finds its words', async () => {
+      addSession2();
+      user2('Invented request about the quillwort migration.');
+      answer2([text2('Invented answer.'), ran2('c1', 'shell', { command: 'ls' }, 'parser.ts\n')]);
+
+      const first = await run();
+      const before = texts();
+      change(db => bump(db, SESSION));
+      const second = await run();
+
+      expect([first.added, second.added, texts()]).toEqual([4, 0, before]);
+      expect(before).toEqual([
+        'Invented request about the quillwort migration.', 'Invented answer.', '{"command":"ls"}', 'parser.ts\n',
+      ]);
+      expect(unwrap(search(p, { query: 'quillwort' }))).toContain('quillwort migration');
+    });
+
+    it.each<readonly [string, readonly string[]]>([
+      ['with no part before them', []],
+      ['after a part that was there', ['first']],
+    ])('adds no event when the items of a message move to the parts, %s', async (_name, parts) => {
+      addSession2();
+      user2('Invented request.');
+      const content = [text2('second'), ran2('c1', 'shell', { command: 'ls' }, 'a.ts')];
+      answer2(content, { id: 'msg_a' });
+      parts.forEach((one, at) => addPart2('msg_a', at, text2(one)));
+      await run();
+      const before = texts();
+
+      change(db => db.exec("UPDATE session_message SET data = json_set(data, '$.content', json('[]')) WHERE id = 'msg_a'"));
+      content.forEach((item, at) => addPart2('msg_a', parts.length + at, item));
+      const after = await run();
+
+      expect([after.added, texts()]).toEqual([0, before]);
+    });
+
+    it('adds no event twice when the copy joins a stored 1.x session, and then the later rows one time', async () => {
+      const asked = msgId(1);
+      const answered = msgId(2);
+      addSession();
+      message('user', [text('Old prompt.')], { id: asked, at: 1 });
+      message('assistant', [text('Old answer.'), ran('c1', 'bash', { command: 'ls' }, 'a.ts')], { id: answered, at: 2 });
+      await run();
+      const before = texts();
+
+      change(db => insert(db, 'kv', { key: 'migration.v1-v2', value: '{"phase":"completed"}', time_updated: START + 60_000 }));
+      addSession2();
+      user2('Old prompt.', {}, { id: asked, at: 1 });
+      answer2([text2('Old answer.'), ran2('c1', 'bash', { command: 'ls' }, 'a.ts')], { id: answered, at: 2 });
+      row2('synthetic', { text: 'Made of a part.', description: 'x' }, { id: msgId(1, 'zzzzzzzzzzzzzz'), at: 1 });
+      const copy = await run();
+
+      expect([copy.added, texts()]).toEqual([0, before]);
+
+      user2('New prompt.', {}, { id: msgId(100), at: 100 });
+      answer2([text2('New answer.')], { id: msgId(101), at: 101 });
+      const next = await run();
+      change(db => bump(db, SESSION));
+      const again = await run();
+
+      expect([next.added, again.added, texts()]).toEqual([2, 0, [...before, 'New prompt.', 'New answer.']]);
+    });
+
+    it('stores no event of a session that was deleted', async () => {
+      addSession();
+      talk('Invented and deleted.', 'Invented answer.');
+      change(db => insert(db, 'kv', { key: 'migration.v1-v2', value: '{"phase":"completed"}', time_updated: START + 60_000 }));
+
+      const report = await run();
+
+      expect([report.added, stored(SESSION), everything().includes('and deleted')]).toEqual([0, false, false]);
+    });
+
+    it('stores only the new rows of a fork', async () => {
+      addSession2();
+      user2('Invented prompt.', {}, { id: 'msg_a', at: 1 });
+      await run();
+      addSession2('ses_fork', { time_created: START + 60_000, fork_session_id: SESSION });
+      user2('Invented prompt.', {}, { session: 'ses_fork', id: 'msg_copy', at: 1 });
+      user2('A prompt of the fork.', {}, { session: 'ses_fork', at: 90 });
+
+      await run();
+
+      expect([texts('ses_fork'), side('ses_fork').copy_of]).toEqual([['A prompt of the fork.'], idOf()]);
+    });
+
+    it('keeps the memory job in no file of the store', async () => {
+      addSession2(SESSION, { metadata: '{"homeMemoryMaintenance":true}' });
+      user2('Text of other sessions.');
+      addSession2('ses_2');
+      user2('Invented prompt.', {}, { session: 'ses_2' });
+
+      await run();
+
+      expect([stored(SESSION), stored('ses_2'), everything().includes('Text of other sessions.')]).toEqual([false, true, false]);
+    });
+
+    const call = (name: string, input: object, words = line(VALUE)): string => answer2([ran2('c1', name, input, words)]);
+    const docker = (): string => `${folder}/.docker`;
+
+    it.each<readonly [string, () => void]>([
+      ['the read tool', () => call('read', { path: env() })],
+      ['the shell', () => call('shell', { command: 'cat .env' })],
+      ['a command that the person typed', () => row2('shell', {
+        shellID: 'sh_1', command: 'cat .env', status: 'exited', exit: 0, output: { output: line(VALUE) },
+      })],
+      ['a search of the folder', () => call('grep', { pattern: 'gate' }, `Found 1 matches\n${env()}:\n  Line 1: ${line(VALUE)}`)],
+      ['a background result', () => row2('synthetic', {
+        text: `<background-result id="x" source="shell">\n${line(VALUE)}`, metadata: { source: 'shell' },
+      })],
+      ['the answer of a subagent', () => call('subagent', { agent: 'explore', description: 'x', prompt: 'Read the settings.' })],
+      ['a saved output', () => call('shell', {
+        command: 'tail -n 5 /invented/data/opencode/tool-output/prj_1/sh_0123456789abQwErTyUiOpAsDf.out',
+      })],
+      ['a call before a move of the folder', () => {
+        call('shell', { command: 'cat config.json' });
+        moved2(docker(), folder);
+      }],
+      ['a call after a move of the folder', () => {
+        moved2(folder, docker());
+        call('shell', { command: 'cat config.json' });
+        moved2(docker(), folder);
+      }],
+      ['a 1.x call before the session moved', () => {
+        change(db => db.exec(`UPDATE session SET directory = '${docker()}'`));
+        message('assistant', [ran('c2', 'bash', { command: 'cat config.json' }, line(VALUE))], { id: msgId(1), at: 1 });
+      }],
+    ])('keeps a value that comes by %s in no file of the store', async (name, act) => {
+      // A session of both lines only for the case of the 1.x call.
+      if (name.startsWith('a 1.x')) addSession();
+      addSession2();
+      user2('Invented request.');
+      // The same line from a plain file is stored, so no redaction rule masks its form.
+      call('shell', { command: 'cat notes.txt' }, line(CONTROL));
+      act();
+      answer2([text2('Invented answer.')]);
+
+      await run();
+
+      const held = everything();
+      expect([held.includes(line(CONTROL)), held.includes('Invented answer.'), held.includes(VALUE)]).toEqual([true, true, false]);
+    });
   });
 });

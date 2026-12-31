@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
-import { err, ok, parseJson } from '@internal/contract';
+import { err, ok } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
-import { DATABASE_FILES, MAX_LIST_ROWS, compareKeys, fetchByKey, groupsOf, guardedSql } from './database.js';
-import type { DatabasePage, PageQuery, SqlRow, SqlValue } from './database.js';
-import type { FormChunk, FormRead, FormRow } from './form.js';
-import { baseRow, callRows, resultRows, textOf, undoneRow, unknownRow, withoutListedFiles } from './rows.js';
+import { MAX_LIST_ROWS, compareKeys, fetchByKey, groupsOf, guardedSql } from './database.js';
+import type { SqlRow, SqlValue } from './database.js';
+import { NOTHING, damaged, jsonFields, marksOf, millisOf, taken, text } from './opencode-read.js';
+import type { Line, Query, Said, Taken } from './opencode-read.js';
+import { baseRow, callRows, resultRows, textOf, unknownRow, withoutListedFiles } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -20,15 +21,15 @@ import type { Fields } from './tools.js';
 /** What these rows need of the row of their session. */
 export interface SessionFacts {
   readonly id: string;
+  /** The folder of the session in these tables, in which these rows ran. */
   readonly cwd: string;
+  /** The folder of the session now. It is another one after a move in 2.x. */
+  readonly now: string;
   /** The start of the session in milliseconds. A message from before it was copied from another session. */
   readonly created: number;
   /** True if the prompts of the session can be of a person: no subagent, and not the run command. */
   readonly byPerson: boolean;
 }
-
-/** One page of the database of the session. */
-export type Query = (query: PageQuery) => Result<DatabasePage>;
 
 /** The message and the part from which a session is undone. With no part, the whole message is. */
 export interface Revert {
@@ -46,14 +47,11 @@ const RESOURCE_READ = 'Reading MCP resource: ';
 /** The line of a search result that names the file of the lines after it. */
 const FOUND_FILE = /^((?:\/|[A-Za-z]:[\\/]).*):$/gmu;
 
-const text = (column: string, as: string): string => guardedSql(column, as, 'text');
-
 // From the session row, so that a session with no message gives a row and a deleted one gives none.
 const MESSAGE_IDS_SQL = `SELECT ${text('m.id', 'id')}, m.time_created AS at, octet_length(m.data) AS bytes ` +
   'FROM session s LEFT JOIN message m ON m.session_id = s.id WHERE s.id = ?';
 const PART_IDS_SQL = `SELECT ${text('p.id', 'id')}, ${text('p.message_id', 'message')}, octet_length(p.data) AS bytes ` +
   'FROM part p WHERE p.session_id = ?';
-const marksOf = (count: number): string => Array<string>(count).fill('?').join(', ');
 // `+session_id` keeps the search on the ids of the lists.
 const messagesSql = (count: number): string =>
   `SELECT ${text('id', 'id')}, ${guardedSql('data', 'data', 'json')} FROM message ` +
@@ -61,12 +59,6 @@ const messagesSql = (count: number): string =>
 const partsSql = (count: number): string =>
   `SELECT ${text('id', 'id')}, ${text('message_id', 'message')}, ${guardedSql('data', 'data', 'json')} FROM part ` +
   `WHERE id IN (${marksOf(count)}) AND +session_id = ?`;
-
-/** A time in milliseconds that is a date, else undefined. */
-export function millisOf(value: unknown): number | undefined {
-  const millis = typeof value === 'bigint' ? Number(value) : value;
-  return typeof millis === 'number' && millis >= 0 && !Number.isNaN(new Date(millis).getTime()) ? millis : undefined;
-}
 
 interface Listed {
   readonly id: string;
@@ -140,7 +132,7 @@ function boundaryOf(units: readonly Unit[], revert: Revert | undefined): { at: n
 
 /** What one read keeps of the messages before the present one. */
 interface ReadState {
-  said: boolean;
+  readonly said: Said;
   /** The digest of the last prompt, and that of the prompt that an overflow can write again. */
   prompt: string | undefined;
   copied: string | undefined;
@@ -159,18 +151,6 @@ interface Message {
   readonly position: number;
 }
 
-/** The rows of one part or message. `partial` is true if something of it is not in them. */
-interface Taken {
-  readonly rows: readonly FormRow[];
-  readonly oversize: number;
-  readonly partial: boolean;
-}
-
-const taken = (rows: readonly FormRow[], partial = false, oversize = 0): Taken => ({ rows, partial, oversize });
-const NOTHING = taken([]);
-
-const damaged = (line: RowLine): Taken => taken(unknownRow(line, 'opencode.damaged'), true);
-
 function textRows(
   session: SessionFacts, state: ReadState, message: Message, line: RowLine, part: Fields, id: string,
 ): Taken {
@@ -183,8 +163,8 @@ function textRows(
   }
   if (part['ignored'] === true) return taken([{ ...row, type: 'note' }]);
   if (!message.person) return taken([{ ...row, type: message.summary ? 'summary' : 'answer' }]);
-  const mark = !session.byPerson ? 'no' : state.said ? 'later' : 'first';
-  state.said = true;
+  const mark = !session.byPerson ? 'no' : state.said.said ? 'later' : 'first';
+  state.said.said = true;
   return taken([{ ...row, type: 'prompt', mark }]);
 }
 
@@ -216,8 +196,11 @@ function toolRows(session: SessionFacts, message: Message, line: RowLine, part: 
   const tool = textOf(part['tool']);
   const input = fieldsOf(state['input']);
   const workdir = tool === 'bash' ? textOf(input?.['workdir']) : undefined;
-  const call = callRows('opencode', line, callId, tool, input, id).map(row => (row.type !== 'tool_call' ||
-    workdir === undefined ? row : { ...row, folder: resolve(session.cwd, workdir) }));
+  const folder = workdir === undefined ? session.cwd : resolve(session.cwd, workdir);
+  // With no folder of its own, the rule takes the folder of the session, which can be another one after a move.
+  const own = workdir !== undefined || session.cwd !== session.now;
+  const call = callRows('opencode', line, callId, tool, input, id)
+    .map(row => (row.type !== 'tool_call' || !own ? row : { ...row, folder }));
   if (call.some(row => row.type === 'unknown')) return taken(call, true);
   if (!ended) return taken(call);
   const result = outputRows(session, line, state, callId, tool, id);
@@ -258,8 +241,7 @@ function partOf(found: ReadonlyMap<SqlValue, SqlRow>, message: string, id: strin
   const row = found.get(id);
   // A part that is not there any more, or is of another message now, is gone.
   if (row === undefined || row['message'] !== message) return { id, row: undefined, fields: undefined };
-  const parsed = typeof row['data'] === 'string' ? parseJson(row['data']) : undefined;
-  return { id, row, fields: parsed?.ok === true ? fieldsOf(parsed.value) : undefined };
+  return { id, row, fields: jsonFields(row['data']) };
 }
 
 const isMedia = (mime: string): boolean => mime.startsWith('image/') || mime === 'application/pdf';
@@ -310,8 +292,7 @@ function messageOf(
 ): Message | Taken {
   if (row === undefined) return taken([], true);
   if (row['data_fault'] === 'too_large') return taken([], true, 1);
-  const parsed = typeof row['data'] === 'string' ? parseJson(row['data']) : undefined;
-  const data = parsed?.ok === true ? fieldsOf(parsed.value) : undefined;
+  const data = jsonFields(row['data']);
   const role = data?.['role'];
   const times = fieldsOf(data?.['time']);
   const millis = millisOf(times?.['created']);
@@ -340,62 +321,67 @@ function messageRows(session: SessionFacts, state: ReadState, message: Message, 
   });
 }
 
-function reader(query: Query, session: SessionFacts, { units, partial: unlisted }: Units, revert: Revert | undefined): FormRead {
+/** The read of the messages of one session, in groups. `followed` is true if rows of the 2.x tables come after them. */
+function lineOf(
+  query: Query, session: SessionFacts, { units, partial }: Units, revert: Revert | undefined, followed: boolean, said: Said,
+): Line {
   const groups = groupsOf(units);
   const boundary = boundaryOf(units, revert);
-  const state: ReadState = { said: false, prompt: undefined, copied: undefined };
-  let group = 0;
+  const state: ReadState = { said, prompt: undefined, copied: undefined };
   let position = 0;
-  let given = 0;
-  let undoneFrom: number | undefined;
-  let partial = unlisted;
   const fetch = (sql: (count: number) => string, ids: readonly string[]): Result<ReadonlyMap<SqlValue, SqlRow>> =>
     fetchByKey(ids, wanted => query({ sql: sql(wanted.length), params: [...wanted, session.id] }));
 
-  const next = (): Result<FormChunk> => {
-    const wanted = groups[group] ?? [];
-    group += 1;
-    const messages = fetch(messagesSql, wanted.map(unit => unit.id));
-    if (!messages.ok) return messages;
-    const parts = fetch(partsSql, wanted.flatMap(unit => unit.parts));
-    if (!parts.ok) return parts;
-    const rows: FormRow[] = [];
-    let oversize = 0;
-    const take = (made: Taken): void => {
-      rows.push(...made.rows);
-      given += made.rows.length;
-      oversize += made.oversize;
-      partial ||= made.partial;
-    };
-    for (const unit of wanted) {
-      const held = unit.parts.map(id => partOf(parts.value, unit.id, id));
-      const message = messageOf(session, unit, messages.value.get(unit.id), held,
-        { position, later: position < units.length - 1 });
-      const made = 'rows' in message ? [message] : messageRows(session, state, message, held);
-      made.forEach((one, at) => {
-        const id = unit.parts[at];
-        // The rows from here on are undone: the boundary is this message, or a part of it that is this one or later.
-        if (boundary !== undefined && (position > boundary.at || (position === boundary.at &&
-          (boundary.part === undefined || (id !== undefined && compareKeys(id, boundary.part) >= 0))))) undoneFrom ??= given;
-        take(one);
-      });
-      if (unit.parts.length < unit.all.length) take(taken([], true, unit.all.length - unit.parts.length));
-      position += 1;
-    }
-    const done = group >= groups.length;
-    if (done && undoneFrom !== undefined) rows.push(undoneRow(undoneFrom));
-    return ok({ rows, files: DATABASE_FILES, oversize, done, ...(done && !partial ? { whole: true } : {}) });
+  return {
+    partial,
+    groups: groups.length,
+    read(group, into) {
+      const wanted = groups[group] ?? [];
+      const messages = fetch(messagesSql, wanted.map(unit => unit.id));
+      if (!messages.ok) return messages;
+      const parts = fetch(partsSql, wanted.flatMap(unit => unit.parts));
+      if (!parts.ok) return parts;
+      for (const unit of wanted) {
+        const held = unit.parts.map(id => partOf(parts.value, unit.id, id));
+        const message = messageOf(session, unit, messages.value.get(unit.id), held,
+          { position, later: followed || position < units.length - 1 });
+        const made = 'rows' in message ? [message] : messageRows(session, state, message, held);
+        made.forEach((one, at) => {
+          const id = unit.parts[at];
+          // The rows from here on are undone: the boundary is this message, or a part of it that is this one or later.
+          if (boundary !== undefined && (position > boundary.at || (position === boundary.at &&
+            (boundary.part === undefined || (id !== undefined && compareKeys(id, boundary.part) >= 0))))) into.undone();
+          into.take(one);
+        });
+        if (unit.parts.length < unit.all.length) into.take(taken([], true, unit.all.length - unit.parts.length));
+        position += 1;
+      }
+      return ok(undefined);
+    },
   };
-  return { fromStart: true, next };
 }
 
-/** The read of the 1.x rows of one session, from the list of its messages and the list of its parts. */
-export function openRowsV1(query: Query, session: SessionFacts, revert: Revert | undefined): Result<FormRead> {
+/** The messages of one session in the 1.x tables, listed. */
+export interface PlanV1 {
+  /** The ids of the messages, in the order of the read. */
+  readonly ids: readonly string[];
+  line(followed: boolean, said: Said): Line;
+}
+
+/**
+ * The read of the 1.x rows of one session, from the list of its messages and the list of its parts. `revertOf` names the
+ * point of an undo from the ids of the messages.
+ */
+export function planRowsV1(
+  query: Query, session: SessionFacts, revertOf: (ids: readonly string[]) => Revert | undefined,
+): Result<PlanV1> {
   const messages = query({ sql: MESSAGE_IDS_SQL, params: [session.id], most: MAX_LIST_ROWS });
   if (!messages.ok) return messages;
   if (messages.value.rows.length === 0) return err('NOT_FOUND');
   const parts = query({ sql: PART_IDS_SQL, params: [session.id], most: MAX_LIST_ROWS });
   if (!parts.ok) return parts;
   if (messages.value.more || parts.value.more) return err('INPUT_TOO_LARGE');
-  return ok(reader(query, session, unitsOf(messages.value.rows, parts.value.rows), revert));
+  const units = unitsOf(messages.value.rows, parts.value.rows);
+  const ids = units.units.map(unit => unit.id);
+  return ok({ ids, line: (followed, said) => lineOf(query, session, units, revertOf(ids), followed, said) });
 }
