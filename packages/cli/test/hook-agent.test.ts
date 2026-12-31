@@ -1,16 +1,18 @@
 // `hook SessionStart --agent <key>`: the start hook in another agent. The runs with a child use a copy of the built bin
 // with one agent active: run `npm run build` first. No real agent program starts.
+import { spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, realpathSync, symlinkSync, writeFileSync, mkdtempSync, existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AGENT_TABLE } from '../../archive/src/agents/table.js';
 import type { AgentTable } from '../../archive/src/agents/table.js';
 import { wakeRaised } from '../../archive/src/agents/wake.js';
+import { HOOK_TIMEOUT_SECONDS } from '../../archive/src/install/hook-command.js';
 import { listProject, unlistProject } from '../../archive/src/install/machine-file.js';
 import { writeProjectMode } from '../../archive/src/install/project-mode.js';
 import { withLock } from '../../archive/src/lock.js';
@@ -64,7 +66,8 @@ interface Start {
 /** Run the hook in this process. Each worker start is recorded, so no process starts. */
 async function start(at: ServedProject, options: Start = {}) {
   const made = workers();
-  const output = await runAgentHook(options.key ?? KEY, options.input ?? payload(), {
+  let output: string | undefined;
+  await runAgentHook(options.key ?? KEY, options.input ?? payload(), async text => { output = text; }, {
     env: { HOME: at.home, ...options.env },
     cwd: options.cwd ?? (() => at.root),
     table: options.table ?? TABLE,
@@ -291,6 +294,23 @@ it('gives the whole text when the worker can not start', async () => {
   expect(output).toBe(TEXT);
 });
 
+it('gives its text out before it starts the worker', async () => {
+  const served = noted();
+  const order: string[] = [];
+  const give = async (): Promise<void> => {
+    await new Promise(done => setImmediate(done));
+    order.push('text is out');
+  };
+  await runAgentHook(KEY, payload(), give, {
+    env: { HOME: served.home }, cwd: () => served.root, table: TABLE, entry: workers().context.entry,
+    spawn: () => {
+      order.push('worker starts');
+      throw new Error('no process');
+    },
+  });
+  expect(order).toEqual(['text is out', 'worker starts']);
+});
+
 it('gives the whole text when the wake flag can not be raised', async () => {
   const served = noted();
   mkdirSync(storePath(served.p, WAKE_PATH), { mode: 0o700 });
@@ -335,6 +355,35 @@ describe('the built bin', () => {
     const served = noted();
     const outcome = run(bin, form, served, { [NAMES.claudeProjectDirEnv]: emptyRoot(false) });
     expect(outcome).toMatchObject({ kind: 'clean', status: 0, stdout: TEXT, stderr: '' });
+  });
+
+  it('has its text on stdout when the start of the worker never comes back within the limit', () => {
+    const served = noted();
+    // A start of a process that blocks, so that the hook can only be stopped, as an agent does at its limit.
+    const blocked = join(served.home, 'blocked-start.mjs');
+    writeFileSync(blocked, [
+      "import childProcess from 'node:child_process';",
+      "import { syncBuiltinESMExports } from 'node:module';",
+      'childProcess.spawn = () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); };',
+      'syncBuiltinESMExports();', '',
+    ].join('\n'));
+    const outcome = spawnSync(process.execPath, ['--import', pathToFileURL(blocked).href, bin, ...form], {
+      input: unwrap(payload()), cwd: served.root, env: { HOME: served.home, PATH: `${fakes.dir}:/usr/bin:/bin` },
+      encoding: 'utf8', timeout: HOOK_TIMEOUT_SECONDS * 1_000, killSignal: 'SIGKILL',
+    });
+    expect([outcome.signal, outcome.stdout]).toEqual(['SIGKILL', TEXT]);
+    expect(raised(served.p)).toBe(true);
+  });
+
+  it('wakes the reader and writes nothing for a session that has the text', () => {
+    const served = noted();
+    liveWorker(served.p);
+    const outcome = spawnWithStdin(process.execPath, [bin, ...form], {
+      input: unwrap(payload({ source: 'resume' })), cwd: served.root,
+      env: { HOME: served.home, PATH: `${fakes.dir}:/usr/bin:/bin` },
+    });
+    expect(outcome).toMatchObject({ kind: 'clean', status: 0, stdout: '', stderr: '' });
+    expect(raised(served.p)).toBe(true);
   });
 
   it('gives the text when Git needs a moment for its first start', () => {
