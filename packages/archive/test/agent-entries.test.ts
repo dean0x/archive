@@ -1321,10 +1321,55 @@ describe('the entry of OpenCode', () => {
     expect(ocReport()).toEqual({ words: { opencode: { mcp: 'not-ours' } }, notes: [NOT_OURS] });
   });
 
-  it('is made next to other servers of the newer form', () => {
-    ocWrite('{"mcp":{"servers":{"other":{"type":"local","command":["x"]}}}}');
+  /** Our entry in the newer form, as a person adds it from the line of doctor. */
+  const atServers = (nodePath = node): string => JSON.stringify(
+    { mcp: { servers: { archive: { type: 'local', command: ocValue(nodePath).command } } } });
+  const serversLine = (file: string): string =>
+    `OpenCode has no entry of this tool. To add it, add this to ${file}: ${atServers()}`;
+  const OTHER_SERVER = '{"mcp":{"servers":{"other":{"type":"local","command":["x"]}}}}';
+
+  it.each([
+    ['config.json', '{"mcp":{"servers":{}}}'], ['opencode.json', '{"mcp":{"servers":{}}}'],
+    ['config.json', OTHER_SERVER], ['opencode.json', OTHER_SERVER], ['opencode.jsonc', OTHER_SERVER],
+  ])('is not made when %s has servers of the newer form: %s, and doctor gives that form', (name, content) => {
+    ocWrite(content, name);
+    const before = snapshot();
+    expect(ocRun({ putBack: true })).toEqual({ 'opencode:mcp': 'no-way' });
+    expect([snapshot(), rows()]).toEqual([before, []]);
+    expect(ocReport()).toEqual({ words: { opencode: { mcp: 'unknown' } }, notes: [serversLine(ocFile(name))] });
+  });
+
+  it('is ours in the newer form, as the line of doctor gives it, with no row and no line', () => {
+    ocWrite(atServers());
+    const before = snapshot();
+    expect(ocRun({ putBack: true })).toEqual({ 'opencode:mcp': 'kept' });
+    expect([snapshot(), rows()]).toEqual([before, []]);
+    expect(ocReport()).toEqual({ words: { opencode: { mcp: 'ours' } }, notes: [] });
+  });
+
+  it('stays next to servers of the newer form, and its paths are still repaired', () => {
+    mkdirSync(ocDir(), { recursive: true });
+    const old = goneNode();
+    expect(ocRun({ source: { node: old, entry } })).toEqual({ 'opencode:mcp': 'added' });
+    ocWrite(ocRead().replace(/"mcp":\s*\{/u, '$&"servers":{},'));
+    expect(JSON.parse(ocRead()).mcp.servers).toEqual({});
+    expect(ocRun({ source: { node: old, entry } })).toEqual({ 'opencode:mcp': 'kept' });
+    rmSync(old);
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'repaired' });
+    expect(JSON.parse(ocRead()).mcp).toEqual({ servers: {}, archive: ocValue() });
+  });
+
+  it('takes the row of our entry next to servers of the newer form', () => {
+    ocWrite(`{"mcp":{"servers":{},"archive":${ocText()}}}`);
+    expect(ocRun()).toEqual({ 'opencode:mcp': 'adopted' });
+  });
+
+  it('gives the newer form in the line about an entry that was taken out, which init does not put back', () => {
+    mkdirSync(ocDir(), { recursive: true });
     expect(ocRun()).toEqual({ 'opencode:mcp': 'added' });
-    expect(JSON.parse(ocRead()).mcp.archive).toEqual(ocValue());
+    ocWrite(OTHER_SERVER);
+    expect(ocRun({ putBack: true })).toEqual({ 'opencode:mcp': 'no-way' });
+    expect(ocReport()).toEqual({ words: { opencode: { mcp: 'taken-out' } }, notes: [serversLine(ocFile())] });
   });
 
   it.each([

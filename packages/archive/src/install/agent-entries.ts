@@ -243,8 +243,8 @@ function ourText(way: Way, kind: Kind, ours: Ours, agent: string): string {
 }
 
 /** A whole JSON text that holds only our member, with the text of its value. */
-const documentOfOurs = (way: Way, value: string): string =>
-  [...way.form.path, server].reduceRight((inner, name) => `{${JSON.stringify(name)}:${inner}}`, value);
+const documentOfOurs = (way: Way, value: string, path: readonly string[] = way.form.path): string =>
+  [...path, server].reduceRight((inner, name) => `{${JSON.stringify(name)}:${inner}}`, value);
 
 /** The variables that a new entry carries: each one of the way that is set to a home path. */
 const variablesOf = (way: Way, env: NodeJS.ProcessEnv): Variables => Object.fromEntries((way.carried ?? []).flatMap(name => {
@@ -349,22 +349,34 @@ function fileIn(way: Way, folder: string): string {
 interface Seen {
   /** The entries at our place, by the name of the file. */
   readonly entries: readonly { readonly name: string; readonly value: unknown }[];
-  /** A server of our name is at a place where we never write. */
-  readonly elsewhere: boolean;
+  /** What is under our name at a place where we never write. */
+  readonly elsewhere: readonly unknown[];
+  /** The first file with anything at such a place, also an empty object: the agent has servers there. */
+  readonly other: { readonly name: string; readonly path: readonly string[] } | undefined;
   /** The names of the files that can not be read or parsed. */
   readonly unreadable: readonly string[];
+}
+
+/** Is anything at this path of the file? A file that can not be read or parsed has a look that says so. */
+function isThere(file: string, syntax: Syntax | undefined, path: readonly string[]): boolean {
+  const read = readGuarded(file);
+  if (!read.ok || read.value.state !== 'read') return false;
+  const json = readValue(read.value.bytes, syntax);
+  return json.state === 'read' &&
+    path.reduce((at: unknown, name) => isFields(at) ? at[name] : undefined, json.value) !== undefined;
 }
 
 /** Look at each file of the folder that the agent merges. An absent file holds nothing. */
 function lookAcross(way: Way, kind: Kind, folder: string, value: string): Seen {
   const names = mergedOf(way);
   const looks = names.map(name => ({ name, present: presentAt(join(folder, name), way, kind, value) }));
-  const others = names.flatMap(name => (way.alsoAt ?? []).map(path =>
-    ({ name, present: presentAt(join(folder, name), way, kind, value, path) })));
+  const places = names.flatMap(name => (way.alsoAt ?? []).map(path => ({ name, path })));
+  const others = places.map(({ name, path }) => ({ name, present: presentAt(join(folder, name), way, kind, value, path) }));
   const unreadable = [...looks, ...others].filter(look => look.present.state === 'unreadable').map(look => look.name);
   return {
     entries: looks.flatMap(({ name, present }) => present.state === 'entry' ? [{ name, value: present.value }] : []),
-    elsewhere: others.some(look => look.present.state === 'entry'),
+    elsewhere: others.flatMap(({ present }) => present.state === 'entry' ? [present.value] : []),
+    other: places.find(({ name, path }) => isThere(join(folder, name), way.syntax, path)),
     unreadable: [...new Set(unreadable)],
   };
 }
@@ -687,7 +699,8 @@ function makeInFile(
   const addition = additionOf(way, kind, value);
   const now = run.options.now === undefined ? {} : { now: run.options.now };
   const seen = lookAcross(way, kind, folder, value);
-  if (kind === 'mcp' && (seen.elsewhere || seen.entries.some(one => !countsAsOurs(way, one.value, ours, agent)))) {
+  const isOurs = (present: unknown): boolean => countsAsOurs(way, present, ours, agent);
+  if (kind === 'mcp' && !(seen.elsewhere.every(isOurs) && seen.entries.every(one => isOurs(one.value)))) {
     return state('not-ours');
   }
   if (seen.unreadable.length > 0) return state('no-way');
@@ -704,6 +717,8 @@ function makeInFile(
     const text = JSON.stringify(held.value);
     return keep(run, { agent, kind, way: 'insert', file, text, backup: own.value }, 'adopted');
   }
+  // No new entry: it is not known if the agent reads this place together with the other one.
+  if (seen.other !== undefined) return state(seen.elsewhere.length > 0 ? 'kept' : 'no-way');
 
   const done = insertIntoFile(path, addition, { backup: named, create: true, ...now, ...fileChange(run, agent) });
   if (!done.ok) return failed(done.error.code);
@@ -1075,9 +1090,13 @@ function rowFinding(call: Call, way: Way, row: MachineEntry, product: string, pa
       : `${product} has a start hook of this tool that was changed. It stays as it is.`);
   }
   if (look === 'out') {
+    // The person can have gone over to another place that the agent has for its servers.
+    const moved = way.alsoAt === undefined ? undefined
+      : freeFinding(call, { agent: row.agent as AgentRow['key'], way, kind: row.kind }, dirname(row.file), parts, product);
+    if (moved?.word === 'ours') return moved;
     // Where `init` would not make it again, the line says why.
     const again = `The ${NAMED[row.kind]} of ${product} was taken out. To add it again, run: archive init`;
-    return found('taken-out', atRisk(call, row.agent, way)?.note ?? again);
+    return found('taken-out', ...(moved?.notes.length ? moved.notes : [atRisk(call, row.agent, way)?.note ?? again]));
   }
   const old = partsOf(way, row);
   if (old === undefined || !isGone(old)) return found(look === 'same' ? 'ours' : 'unknown');
@@ -1126,10 +1145,20 @@ function freeFinding(call: Call, slot: Slot, folder: string, parts: OwnParts, pr
     return found(known === undefined ? 'unknown' : 'ours');
   }
   const seen = lookAcross(way, kind, folder, value);
-  if (kind === 'mcp' && (seen.elsewhere || seen.entries.some(one => !isOurs(one.value)))) {
+  if (kind === 'mcp' && !(seen.elsewhere.every(isOurs) && seen.entries.every(one => isOurs(one.value)))) {
     return found('not-ours', notOursLine(product));
   }
-  if (seen.entries.length > 0) return found(known === undefined ? 'unknown' : 'ours');
+  if (seen.entries.length + seen.elsewhere.length > 0) return found(known === undefined ? 'unknown' : 'ours');
+  if (seen.other !== undefined) {
+    const named = parts.named(way);
+    if (named === undefined) return found('unknown');
+    // The form of that place, without the fields of ours that only say a default.
+    const fields = Object.entries(way.form.value(named.node, argsOf(named.entry, agent), env))
+      .filter(([field]) => !Object.hasOwn(way.form.silent, field));
+    const text = documentOfOurs(way, JSON.stringify(Object.fromEntries(fields)), seen.other.path);
+    return found('unknown',
+      `${product} has no entry of this tool. To add it, add this to ${join(folder, seen.other.name)}: ${text}`);
+  }
   return seen.unreadable.length > 0 ? toAdd(seen.unreadable.map(name => join(folder, name))) : found('none');
 }
 
