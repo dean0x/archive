@@ -11,9 +11,9 @@ Archive now works with more coding agents than Claude Code: Codex, Pi, Kimi Code
 
 **What an update does in a project that already uses Archive**
 
-- Installing the package changes nothing. The change starts in the background at the next session of Claude Code in the project, or at once when you run `archive init`.
+- Installing the package changes nothing. The change starts in the background at the next session of Claude Code in the project, or when you run `archive init`.
 - After an update without `init`, Archive stores only the sessions of these agents that start after that moment. It does not store their older ones.
-- `archive init` adds all their older sessions of the project, in the background. For the lessons, Archive takes the ten newest of the older sessions of each agent. Search finds all of them.
+- `archive init` also covers all their older sessions of the project. A background worker reads them at the next session of Claude Code, or when one of these agents starts. For the lessons, Archive takes the ten newest of the older sessions of each agent. Search finds all of them.
 - With one of these agents on your computer, the same first step also puts the project on a list in `~/.archive-machine/` and adds Archive to the settings of each agent that has its folder. For Codex it runs `codex mcp add`. For the others it adds to `~/.pi/agent/mcp.json`, `~/.kimi-code/mcp.json`, `~/.qwen/settings.json` or `~/.gemini/settings.json`. Qwen Code and Gemini CLI also get a start hook. Before Archive changes a settings file that is there, it keeps a copy with the end `.archive-backup`. An agent that you install later is added later.
 - With none of these agents on your computer, Archive writes nothing outside the project for them.
 
