@@ -3,10 +3,11 @@ import type { Result, SourceOffsets } from '@internal/contract';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
 import { readLineBefore } from '../parser/source-reader.js';
 import type { SourceLine } from '../parser/source-reader.js';
-import type { FormChunk, FormFile, FormRead, FormRow } from './form.js';
+import { fileChunks } from './files.js';
+import type { FormFile, FormRead, FormRow } from './form.js';
 import { openLineFile } from './lines.js';
 import type { LineFile } from './lines.js';
-import { parsedLine, placeOf, undoneRow } from './rows.js';
+import { parsedLine, undoneRow } from './rows.js';
 import type { Fields } from './tools.js';
 
 /**
@@ -28,8 +29,10 @@ export interface TreeFile {
   readonly file: string;
   /** The HMAC key from `state.json`, as bytes. */
   readonly key: Buffer;
-  /** The most source bytes of one chunk. A test passes less. */
+  /** The most source bytes of one batch. A test passes less. */
   readonly maxBytes?: number;
+  /** The most source bytes of one chunk of a read from the start. A test passes less. */
+  readonly sliceBytes?: number;
   /** The entry of a line, or undefined for a line that is not part of the tree. */
   entryOf(line: Fields): Entry | undefined;
   /** True for a line that stands before the root of the tree. */
@@ -127,9 +130,8 @@ interface Pass {
 }
 
 function reader(pass: Pass): FormRead {
-  const { tree, lines, branch } = pass;
+  const { tree, lines, previous, branch } = pass;
   const state: ReadState = { given: 0, before: undefined, off: undefined };
-  let place = pass.previous;
 
   const take = (line: SourceLine, rows: FormRow[]): Result<boolean> => {
     // A blank line is no entry.
@@ -165,22 +167,12 @@ function reader(pass: Pass): FormRead {
     return ok(true);
   };
 
-  const next = (): Result<FormChunk> => {
-    const rows: FormRow[] = [];
-    let ended = false;
-    const read = lines.read(place, tree.maxBytes ?? MAX_BATCH_BYTES, rewritten => (rewritten ? err('CONCURRENT_CHANGE') : ok(line => {
-      // Lines that were added after the first pass wait for the next read: their branch is not known.
-      if (branch !== undefined && line.start >= branch.end) {
-        ended = true;
-        return ok(false);
-      }
-      return take(line, rows);
-    })));
-    if (!read.ok) return read;
-    const { offsets, oversize, complete } = read.value;
-    place = placeOf(offsets);
-    return ok({ rows, files: { main: place }, oversize, done: complete || ended });
-  };
+  const next = fileChunks(
+    [{ file: { path: tree.file, name: 'main' }, lines, previous }], tree.maxBytes ?? MAX_BATCH_BYTES,
+    // Lines that were added after the first pass wait for the next read: their branch is not known.
+    (_opened, _first, rows) => line => (branch !== undefined && line.start >= branch.end ? ok(false) : take(line, rows)),
+    tree.sliceBytes,
+  );
   return { fromStart: branch !== undefined, next };
 }
 

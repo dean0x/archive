@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { parseAgentKey } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId, SideFile, SourceOffsets } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { linearRunner } from '../../../tests/helpers/agent-session.js';
+import { linearRunner, storedFiles, writtenSince } from '../../../tests/helpers/agent-session.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { batchesOf } from '../../../tests/helpers/form-batches.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { sourceFolder } from '../../../tests/helpers/transcript.js';
 import type { FormRow, FormSource } from '../src/agents/form.js';
@@ -308,6 +309,54 @@ describe('the branches of a session', () => {
     expect(await ingest(path)).toMatchObject({ added: 1, fromStart });
     expect(undone()).toEqual([]);
   });
+
+  it('gives the same batches of rows and places for each slice size', () => {
+    const path = write([...rewound(), user('r8', 'r2', 'Invented last.'), answer('r9', 'r8', 'Invented last answer.')]);
+    const sliced = (sliceBytes: number) => batchesOf(unwrap(source(path, { maxBytes: 700, sliceBytes }).open(undefined)));
+    const whole = sliced(700);
+
+    for (const slice of [1, 250, 500]) {
+      expect(JSON.stringify(sliced(slice).batches) === JSON.stringify(whole.batches), `slice of ${slice}`).toBe(true);
+    }
+    expect(sliced(1).chunks).toBeGreaterThan(whole.chunks);
+    expect(whole.batches.length).toBeGreaterThan(2);
+  });
+
+  it('writes no file when a stored session is read again from its start with one line in each chunk', async () => {
+    const path = write(rewound());
+    await ingest(path);
+    const before = storedFiles(p, idOf());
+    const made = source(path, { sliceBytes: 1 });
+
+    const again = unwrap(await ingestSession(p, { ...made, open: () => made.open(undefined) }, { runner: linearRunner }));
+
+    expect([again.fromStart, again.added, writtenSince(p, idOf(), before)]).toEqual([true, 0, []]);
+    expect(undone()).toEqual(['Invented two.', 'Invented answer two.']);
+  });
+
+  it('gives a normal read in one chunk, so a new branch is seen before the first write', async () => {
+    const path = write(rewound().slice(0, 4));
+    await ingest(path);
+    appendFileSync(path, text(rewound().slice(4)));
+
+    const chunk = unwrap(unwrap(source(path, { sliceBytes: 1 }).open(offsets())).next());
+
+    expect([chunk.done, chunk.batchGoesOn, chunk.rows.map(row => row.type)])
+      .toEqual([true, undefined, ['undone', 'prompt', 'answer']]);
+  });
+
+  it.each([['one chunk', {}], ['one line in each chunk', { sliceBytes: 1 }]])(
+    'leaves the lines that are added during a read from the start to the next read, with %s', (_name, over) => {
+      const first = rewound().slice(0, 4);
+      const path = write(first);
+      const opened = unwrap(source(path, over).open(undefined));
+      appendFileSync(path, text(rewound().slice(4)));
+
+      const { batches } = batchesOf(opened);
+
+      expect([batches.flatMap(batch => batch.rows).length, batches.at(-1)?.files['main']?.offset])
+        .toEqual([4, Buffer.byteLength(text(first))]);
+    });
 
   it('takes the rows of a copy as imported, and names the session that it is a copy of', async () => {
     const copy = (value: Raw): Raw => ({ ...value, sessionId: FORK, forkedFrom: { sessionId: SESSION, messageUuid: value['uuid'] } });
