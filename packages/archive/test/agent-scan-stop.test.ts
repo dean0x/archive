@@ -173,7 +173,8 @@ describe('a session that failed in each of its tries', () => {
     const { calls, readers } = watched();
     await pass(readers);
     const [key] = unwrap(readCache(p)).sessions.keys();
-    const open = { kind: 'open', tries: MAX_GIT_TRIES, pass: 'an older pass' } as const;
+    // The try of this entry was in an earlier pass, and it has no digest.
+    const open = { kind: 'open', tries: MAX_GIT_TRIES, pass: new Date(NOW - 1).toISOString() } as const;
     unwrap(writeCache(p, { sessions: new Map([[key as string, open]]), folders: [], stamp: null, listed: new Set([key as string]) }));
     calls.length = 0;
 
