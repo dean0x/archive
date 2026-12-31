@@ -44,7 +44,7 @@ export const rolloutName = (id: string, spec: Rollout): string =>
 const packed = (text: string): Buffer => zstdCompressSync(text, { params: { [constants.ZSTD_c_checksumFlag]: 1 } });
 
 /** The events that one cycle of work gives: a prompt, an answer, a tool call and its result. */
-export const EVENTS_PER_CYCLE = 4;
+const EVENTS_PER_CYCLE = 4;
 
 const WORDS = [
   'garden', 'lantern', 'report', 'check', 'harbor', 'window', 'ledger', 'river', 'signal', 'basket', 'copper', 'meadow',
@@ -68,7 +68,7 @@ const logLines = Array.from({ length: LOG_LINES }, (_, n) => `PASS test/${words(
  * About 8 KB of rows of one cycle. The prompt and the answer have no native id. The result is the bulk of the bytes,
  * as in a real session, and it holds an invented value that the redaction removes.
  */
-export function workCycle(n: number): string {
+function workCycle(n: number): string {
   const call = `call_${n}`;
   const lines = Array.from({ length: RESULT_LINES }, (_, line) => logLines[(n * 31 + line * 7) % LOG_LINES] as string);
   const output = `Authorization: Bearer ${['sample', 'value', n].join('-')}\n${lines.join('\n')}`;
