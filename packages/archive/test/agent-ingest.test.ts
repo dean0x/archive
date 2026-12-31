@@ -983,6 +983,28 @@ describe('an id that only a rule of the runner finds', () => {
     expect(events()[20]!.tool_use_id).toMatch(HASH);
   });
 
+  it('asks about the name of a tool one time for its many calls', async () => {
+    const rows = Array.from({ length: 20 }, (_, i) => call(`c${i}`, { cmd: 'ls' }));
+
+    await ingest(spec(rows), { runner: worker });
+
+    expect(asked.filter(text => text === 'exec_command')).toHaveLength(1);
+    expect(events().map(event => event.tool)).toEqual(rows.map(() => 'exec_command'));
+  });
+
+  it('asks about the name of a tool again where the runner dropped it', async () => {
+    let drops = 1;
+    const dropping: RedactionRunner = {
+      redact: (text, cap) =>
+        (text === 'exec_command' && drops-- > 0 ? Promise.resolve(ok(REDACTION_DROP)) : worker.redact(text, cap)),
+      close: () => undefined,
+    };
+
+    await ingest(spec([call('c1', { cmd: 'ls' }), call('c2', { cmd: 'ls' })]), { runner: dropping });
+
+    expect(events().map(event => event.tool)).toEqual([REDACTION_DROP.text, 'exec_command']);
+  });
+
   it('keeps at most as many types of unknown rows as the side file holds', async () => {
     const many = Array.from({ length: SIDE_LIST_MAX.unknown + 5 }, (_, i) => unknownRow(`type_${i}`, i, 1));
 

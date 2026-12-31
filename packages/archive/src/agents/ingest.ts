@@ -157,6 +157,8 @@ interface Context {
   readonly digests: Set<string>;
   /** For each id and type name that the runner saw: true if it found nothing in it. */
   readonly clean: Map<string, boolean>;
+  /** The redacted name of each tool that the runner saw. */
+  readonly names: Map<string, string>;
   /** True if the caller takes a session that can share a write. */
   readonly share: boolean;
   /** True from the first write of this ingest. A later batch of it is then written alone. */
@@ -521,12 +523,26 @@ function encodedIn({ value, fixed }: Draft): ReturnType<typeof stripEncoded> {
   return fixed ? { text, count: 0 } : stripEncoded(text);
 }
 
+/** The redacted name of a tool. `names` keeps each answer but a drop, as the answer depends only on the name. */
+async function toolName(redact: Redact, name: string, names?: Map<string, string>): Promise<Result<string>> {
+  const kept = names?.get(name);
+  if (kept !== undefined) return ok(kept);
+  const redacted = await redact(name, TOOL_CHARS);
+  if (!redacted.ok) return redacted;
+  const { text } = redacted.value;
+  if (names !== undefined && text !== REDACTION_DROP.text) {
+    if (names.size >= MAX_VETTED) names.clear();
+    names.set(name, text);
+  }
+  return ok(text);
+}
+
 /**
  * Strip and redact the text of a row, and the name of its tool. `known` holds the redacted text of prompts that were
  * redacted before.
  */
 async function prepare(
-  redact: Redact, draft: Draft, known?: ReadonlyMap<string, RedactedText>,
+  redact: Redact, draft: Draft, known?: ReadonlyMap<string, RedactedText>, names?: Map<string, string>,
 ): Promise<Result<Prepared>> {
   const clean = encodedIn(draft);
   // A prompt keeps the limit of a typed one, also when it is stored as `system`.
@@ -536,11 +552,11 @@ async function prepare(
     ? ok({ text: clean.text, redactions: 0, truncated: false })
     : tested === undefined ? await redact(clean.text, cap) : ok(tested);
   if (!redacted.ok) return redacted;
-  const tool = draft.tool === undefined ? undefined : await redact(draft.tool, TOOL_CHARS);
+  const tool = draft.tool === undefined ? undefined : await toolName(redact, draft.tool, names);
   if (tool !== undefined && !tool.ok) return tool;
   const whole = redacted.value;
   const texts = draft.rowType === 'prompt' && draft.kind === 'system' ? splitPrompt(whole.text) : [whole.text];
-  return ok({ texts, whole, tool: tool === undefined ? null : tool.value.text, encoded: clean.count });
+  return ok({ texts, whole, tool: tool === undefined ? null : tool.value, encoded: clean.count });
 }
 
 /** The keys of a row, or nothing for a row whose input can not be written. */
@@ -616,7 +632,7 @@ async function storedRow(context: Context, run: Run, keyed: Keyed, first: number
     else if (piece < declared) missing.push([piece, uid.value]);
   }
   if (missing.length > 0 && draft.kind === 'system') {
-    const made = await prepare(run.pending.redact, draft, run.redacted);
+    const made = await prepare(run.pending.redact, draft, run.redacted, context.names);
     if (!made.ok) return made;
     const added = missing.filter(([piece]) => piece < made.value.texts.length)
       .map(([piece, uid]) => addEvent(context, run, keyed, made.value, piece, uid));
@@ -638,7 +654,7 @@ async function storedRow(context: Context, run: Run, keyed: Keyed, first: number
 
 async function newRow(context: Context, run: Run, keyed: Keyed): Promise<Result<readonly number[]>> {
   const { draft } = keyed;
-  const made = await prepare(run.pending.redact, draft, run.redacted);
+  const made = await prepare(run.pending.redact, draft, run.redacted, context.names);
   if (!made.ok) return made;
   const seqs: number[] = [];
   for (let piece = 0; piece < made.value.texts.length; piece += 1) {
@@ -1130,6 +1146,7 @@ function contextOf(p: ProjectRef, source: FormSource, options: IngestOptions, sh
     copyOf: original?.ok === true && original.value !== sessionId.value ? original.value : null,
     parent: starter?.ok === true && starter.value !== sessionId.value ? starter.value : null,
     skipImported: false, maxKeys: options.maxKeys ?? 1_000_000, added: 0, fromStart: false, digests: new Set(), clean: new Map(),
+    names: new Map(),
     share, wrote: false, conflicts: options.conflicts ?? 0, held: undefined,
   });
 }
