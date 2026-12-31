@@ -453,6 +453,30 @@ describe('the notice of a task', () => {
   });
 });
 
+describe('the notice of a command of the person that moved to the background', () => {
+  const backgrounded = (value: string): Raw => user(value, { kind: 'injection', variant: 'shell_command_backgrounded' });
+  /** The notice as Kimi Code writes it: the facts of the task, then the output so far to the end of the text. */
+  const HEAD = 'task_id: bash-ab12cd34\nstatus: running\nautomatic_notification: true';
+  const MARK = '\n\nforeground_output:\n';
+
+  it.each(['cat .env && npm run dev', 'npm run dev'])('keeps no output of %s', async command => {
+    const output = `shop host is blue-horse${MARK}shop port is red-fox\n[foreground output truncated]`;
+
+    await ingest(session([shellInput(command), backgrounded(`${HEAD}${MARK}${output}`)]));
+
+    expect([stored('blue-horse'), stored('red-fox')]).toEqual([false, false]);
+    expect(texts()[1]).toBe(`${HEAD}${MARK}${NO_CALL_DROP}`);
+  });
+
+  it('keeps such a text in a prompt of the person', async () => {
+    const typed = `Why does the notice end so?${MARK}Invented typed text.`;
+
+    await ingest(session([user(typed)]));
+
+    expect(texts()).toEqual([typed]);
+  });
+});
+
 /** Two turns, with an injected message in the second one. */
 const twoTurns = (): Raw[] => [
   user('Invented one.'), answer('Invented answer one.'), user('Invented two.'), injection('Invented date.'),

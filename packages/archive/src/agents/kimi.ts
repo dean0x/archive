@@ -40,6 +40,8 @@ const WIRE = 'wire.jsonl';
 const SHELL = 'Bash';
 /** The start of a block of output in the notice of a task. */
 const OUTPUT_PREVIEW = /<output-preview\b[^>]*>/u;
+/** The start of the output so far of a command of the person that moved to the background. It has no end mark. */
+const FOREGROUND_OUTPUT = /\n\nforeground_output:\n/u;
 /** The start of a file that an editor puts into a prompt, with its address. */
 const RESOURCE = /<resource uri="([^"]*)">/gu;
 /** Records that say nothing for us: the copy of a prompt, the state of the program, costs, and marks of other records. */
@@ -236,8 +238,10 @@ function userRows(line: Line, message: Fields): readonly FormRow[] {
   const origin = originOf(message);
   if (origin?.['kind'] === 'shell_command') return shellRows(line, origin['phase'], whole);
   const attached = withoutListedFiles(whole, line.folder, RESOURCE, '</resource>');
-  // The notice of a task holds the output of a command or of a subagent. It does not say which.
-  const said = origin?.['kind'] === 'task' ? withoutBlock(attached, OUTPUT_PREVIEW, '</output-preview>') : attached;
+  // The notice of a task holds the output of a command or of a subagent. It does not say which. The notice of a command
+  // that moved to the background is no result of the call of that command, so its output is never stored.
+  const said = origin?.['kind'] === 'task' ? withoutBlock(attached, OUTPUT_PREVIEW, '</output-preview>')
+    : origin?.['variant'] === 'shell_command_backgrounded' ? withoutBlock(attached, FOREGROUND_OUTPUT) : attached;
   // A message with no origin is one that was imported from another program.
   const imported = line.imported || message['origin'] === undefined;
   const rest = mediaRows({ ...line, imported }, '', parts.pictures, parts.encoded);
