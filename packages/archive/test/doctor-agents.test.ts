@@ -3,11 +3,11 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
-import { NAMES, ok } from '@internal/contract';
+import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CLAUDE_ONLY, fixedTable as table } from '../../../tests/helpers/agent-table.js';
-import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { initializedRoot, installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { writeCache } from '../src/agents/cache.js';
@@ -16,6 +16,18 @@ import { coverAllAgents } from '../src/agents/decision.js';
 import { coverText, readDecision } from '../src/agents/decision-read.js';
 import { sessionIdFor } from '../src/agents/identity.js';
 import { AGENT_TABLE } from '../src/agents/table.js';
+import type { AgentTable } from '../src/agents/table.js';
+import { AGENT_READERS } from '../src/agents/readers.js';
+import type { AgentReader } from '../src/agents/readers.js';
+import { scanAgents } from '../src/agents/scan.js';
+import type { ScanReport } from '../src/agents/scan.js';
+import { repairAtStart } from '../src/store/repair.js';
+import { DatabaseSync } from 'node:sqlite';
+import { DATABASE_FORMS, inventedDatabase } from '../../../tests/helpers/agent-databases.js';
+import type { InventedDatabase } from '../../../tests/helpers/agent-databases.js';
+import { linearRunner } from '../../../tests/helpers/agent-session.js';
+import { settle } from '../../../tests/helpers/foreign-writer.js';
+import { runGit } from '../../../tests/helpers/git.js';
 import { logError } from '../src/errlog.js';
 import { archivePath } from '../src/guards.js';
 import { setUpEntries } from '../src/install/agent-entries.js';
@@ -379,5 +391,94 @@ describe('what the report never holds', () => {
     expect([text.includes(PRIVATE), text.includes(other), text.includes(home), text.includes(p.root)])
       .toEqual([false, false, false, false]);
     expect(snapshot(home, p.root)).toEqual(before);
+  });
+});
+
+// The agents whose sessions are in a database, with the counts and the faults of a real scan.
+
+describe.each(DATABASE_FORMS)('the report for a %s database', form => {
+  const PRIVATE = 'invented-private-words';
+  let db: InventedDatabase;
+  let clock: number;
+
+  beforeEach(() => {
+    db = inventedDatabase(form, scratch('agent-database-'));
+    const root = installedRoot(true);
+    made.push(root);
+    p = unwrap(checkActiveProject(root));
+    runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
+    clock = Date.parse('2026-12-29T12:00:00.000Z');
+  });
+
+  const env = (): NodeJS.ProcessEnv => ({ HOME: home, PATH: fakes.dir, ...db.env });
+  const only = (): AgentTable => table(db.agent);
+  const joined = (): void => {
+    unwrap(repairAtStart(p));
+    unwrap(coverAllAgents(p, { table: only() }));
+    unwrap(listProject(p, home));
+  };
+  /** Each scan is one hour after the one before. */
+  const scan = async (readers?: readonly AgentReader[]): Promise<ScanReport> => {
+    clock += 3_600_000;
+    return unwrap(await scanAgents(p, {
+      env: env(), runner: () => linearRunner, table: only(), now: () => clock,
+      ...(readers === undefined ? {} : { readers }),
+    }));
+  };
+  const given = () => report({ env: env(), table: only() });
+  const item = () => given().otherAgents?.agents.find(one => one.agent === db.agent);
+  /** A project with one stored session of the database. */
+  async function scanned(): Promise<string> {
+    const native = db.add('ses_1', { folder: p.root, at: AT });
+    db.prompt('ses_1', `An invented request of ${PRIVATE}.`);
+    joined();
+    await scan();
+    return unwrap(sessionIdFor('reader', db.agent, native));
+  }
+
+  it('gives the counts of the last scan', async () => {
+    await scanned();
+
+    expect(item()).toMatchObject({ state: 'active', found: 'found', stored: 1, waiting: 0, tooLarge: 0, unknownRows: 0 });
+    expect(given().otherAgents?.lastRead).toBe('2026-12-29T13:00:00.000Z');
+  });
+
+  it('names a session that waits after several reads found the database busy', async () => {
+    const id = await scanned();
+    db.prompt('ses_1', 'A later request.');
+    const reader = AGENT_READERS.find(one => one.agent === db.agent) as AgentReader;
+    const busy: readonly AgentReader[] = [{ ...reader, source: () => err('LOCK_BUSY') }];
+
+    for (let round = 0; round < 3; round += 1) await scan(busy);
+
+    expect(given().waitingNote).toMatch(new RegExp(
+      `^1 session waits, because the store or the database of its agent was busy, .*: ${id.slice(0, 8)}\\. The next capture tries it again\\.$`, 'u',
+    ));
+  });
+
+  it('gives the code of a database that another program holds, and no text of it', async () => {
+    await scanned();
+    const other = new DatabaseSync(db.file);
+    try {
+      other.exec('PRAGMA locking_mode = EXCLUSIVE; CREATE TABLE invented_lock (id)');
+      await scan();
+    } finally {
+      other.close();
+    }
+
+    expect(given().errorLog).toMatchObject({ last: { code: 'LOCK_BUSY' } });
+    expect(JSON.stringify(given())).not.toContain(PRIVATE);
+  });
+
+  it('gives the code of a database that can not be read, and no text of it', async () => {
+    await scanned();
+    writeFileSync(db.file, `not a database, only an invented line of ${PRIVATE}`);
+    settle(db.file);
+
+    await scan();
+
+    expect(given().errorLog).toMatchObject({ last: { code: 'BAD_INPUT' } });
+    expect(item()).toMatchObject({ state: 'active', found: 'found' });
+    expect(JSON.stringify(given())).not.toContain(PRIVATE);
   });
 });
