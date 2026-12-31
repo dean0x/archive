@@ -201,6 +201,18 @@ describe('a call that names a file in which an agent saves output', () => {
     expect(projectFiles.filter(path => drops(agent, cat(path)) || drops(agent, { path }))).toEqual([]);
   });
 
+  it.each([
+    ['kimi-code', `/invented/.kimi-code/sessions/${'**/'.repeat(26)}notes`],
+    ['kimi-code', `agents/a/${'*'.repeat(60_000)}`],
+    ['kimi-code', `tasks/${'*'.repeat(60_000)}`],
+    ['qwen-code', '*'.repeat(60_000)],
+    ['gemini-cli', `background-processes/background-${'*'.repeat(60_000)}`],
+  ])('judges a word with many glob marks in a short time for %s (case %#)', (agent, path) => {
+    const start = performance.now();
+    expect(drops(agent, { path })).toBe(false);
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+
   it('judges no such name for another agent', () => {
     expect([drops('codex', cat('/invented/T/pi-bash-0123456789abcdef.log')), drops('opencode', cat('shell-bg_1a2b3c4d.output'))])
       .toEqual([false, false]);

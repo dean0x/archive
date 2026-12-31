@@ -44,7 +44,7 @@ const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
 // The files and folders in which an agent saves the output of a tool or of a command, also the session files that a
 // program tells its model to read, which hold each output. No argument binds such a file to the call that made the
 // output, so a call that names one is dropped. Each pattern tests one word of the input in the form of `normalPath`. A
-// glob counts too.
+// glob counts too. The part before a glob mark holds no such mark, so a word with many of them has one way to match.
 const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
   ['pi', [
     // `<temporary folder>/pi-<kind>-<16 hex>.<extension>`
@@ -55,37 +55,37 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     // The whole result of a tool: `tool-results/<tool>-<call id>-<uuid>.txt`.
     /(?:^|\/)tool-results\/[^/]*-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.txt(?!\.?[\w-])/u,
     // The output of a task: `tasks/<task id>/output.log`.
-    /(?:^|\/)tasks\/(?:[a-z0-9-]*-[0-9a-z]{8}|[^/]*[*?[{][^/]*)\/output\.log(?!\.?[\w-])/u,
+    /(?:^|\/)tasks\/(?:[a-z0-9-]*-[0-9a-z]{8}|[^/*?[{]*[*?[{][^/]*)\/output\.log(?!\.?[\w-])/u,
     // Both folders, in the folder of a session or of one of its agents.
-    /(?:^|\/)sessions\/(?:wd_[^/]*|[^/]*[*?[{][^/]*)\/[^/]+(?:\/agents\/[^/]+)?\/(?:tasks|tool-results)(?:\/|$)/u,
+    /(?:^|\/)sessions\/(?:wd_[^/]*|[^/*?[{]*[*?[{][^/]*)\/[^/]+(?:\/agents\/[^/]+)?\/(?:tasks|tool-results)(?:\/|$)/u,
     // The output of a task in an environment that is not this machine: `<temporary folder>/kimi-code/task-output`.
     /(?:^|\/)kimi-code\/task-output(?:\/|$)/u,
     // The record of an agent, `<session>/agents/<agent>/wire.jsonl`, and the folders that hold it.
     /(?:^|\/)wire\.jsonl(?!\.?[\w-])/u,
-    /(?:^|\/)agents\/[^/]+\/[^/]*[*?[{][^/]*\.jsonl(?!\.?[\w-])/u,
+    /(?:^|\/)agents\/[^/]+\/[^/*?[{]*[*?[{][^/]*\.jsonl(?!\.?[\w-])/u,
     /(?:^|\/)sessions\/wd_[^/]*(?:\/[^/]+(?:\/agents(?:\/[^/]+)?)?)?$/u,
-    /(?:^|\/)\.kimi-code\/sessions(?:\/[^/]*[*?[{][^/]*)*$/u,
+    /(?:^|\/)\.kimi-code\/sessions(?:\/[^/*?[{]*[*?[{][^/]*)*$/u,
   ]],
   ['qwen-code', [
     // `shell-<id>.output` of a background command, `<tool>_<12 hex>.output` of a long output.
-    /(?:^|\/)(?:shell-bg_[0-9a-f]{8}|[^/]*_[0-9a-f]{12}|[^/]*[*?[{][^/]*)\.output(?!\.?[\w-])/u,
-    /(?:^|\/)shell-bg_[^/]*[*?[{]/u,
+    /(?:^|\/)(?:shell-bg_[0-9a-f]{8}|[^/]*_[0-9a-f]{12}|[^/*?[{]*[*?[{][^/]*)\.output(?!\.?[\w-])/u,
+    /(?:^|\/)shell-bg_[^/*?[{]*[*?[{]/u,
     // The temporary folder of a project, which is named by a hash: the folder itself, its folders of output and a glob.
-    /(?:^|\/)tmp\/[0-9a-f]{64}(?:$|\/(?:(?:tool-results|background-shells)(?:\/|$)|[^/]*[*?[{]))/u,
+    /(?:^|\/)tmp\/[0-9a-f]{64}(?:$|\/(?:(?:tool-results|background-shells)(?:\/|$)|[^/*?[{]*[*?[{]))/u,
     // The records of a session, `projects/<project>/chats/<id>.jsonl` and `.../subagents/`, and the folders above them.
-    /(?:^|\/)\.qwen\/projects(?:\/[^/]+(?:\/(?:chats|subagents|[^/]*[*?[{][^/]*)(?:\/.*)?)?)?$/u,
+    /(?:^|\/)\.qwen\/projects(?:\/[^/]+(?:\/(?:chats|subagents|[^/*?[{]*[*?[{][^/]*)(?:\/.*)?)?)?$/u,
     /(?:^|\/)projects\/(?:-|[a-z]--)[^/]*\/(?:chats|subagents)(?:\/|$)/u,
     /(?:^|\/)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl(?!\.?[\w-])/u,
   ]],
   ['gemini-cli', [
     // `.gemini/tmp/<project>/tool-outputs/session-<id>/<tool>_<call id>.txt`
     /(?:^|\/)\.gemini\/tmp\/[^/]+\/tool-outputs(?:\/|$)/u,
-    /(?:^|\/)tool-outputs\/session-(?:[0-9a-f]{8}-[0-9a-f]{4}-|[^/]*[*?[{])/u,
+    /(?:^|\/)tool-outputs\/session-(?:[0-9a-f]{8}-[0-9a-f]{4}-|[^/*?[{]*[*?[{])/u,
     // `.gemini/tmp/background-processes/background-<process id>.log`
     /(?:^|\/)\.gemini\/tmp\/background-processes(?:\/|$)/u,
-    /(?:^|\/)background-processes\/background-(?:\d+|[^/]*[*?[{][^/]*)\.log(?!\.?[\w-])/u,
+    /(?:^|\/)background-processes\/background-(?:\d+|[^/*?[{]*[*?[{][^/]*)\.log(?!\.?[\w-])/u,
     // The records of a session, `.gemini/tmp/<project>/chats/session-<time>-<id>.jsonl`, and the folders above them.
-    /(?:^|\/)\.gemini\/tmp(?:\/[^/]+(?:\/(?:chats|[^/]*[*?[{][^/]*)(?:\/.*)?)?)?$/u,
+    /(?:^|\/)\.gemini\/tmp(?:\/[^/]+(?:\/(?:chats|[^/*?[{]*[*?[{][^/]*)(?:\/.*)?)?)?$/u,
     /(?:^|\/)session-\d{4}-\d{2}-\d{2}t\d{2}-\d{2}-[0-9a-z-]*\.jsonl?(?!\.?[\w-])/u,
   ]],
 ]);
