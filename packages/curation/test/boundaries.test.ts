@@ -11,7 +11,7 @@ import {
   isPropertyAccessExpression, isStringLiteral, isVariableDeclaration, ScriptTarget, SyntaxKind,
 } from 'typescript';
 import type { Node } from 'typescript';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 import { CURATION_ERROR_CODES, curationErr, toContractResult } from '../src/core/errors.js';
 import type { ShellResult } from '../src/core/errors.js';
 import * as curation from '../src/index.js';
@@ -258,7 +258,10 @@ describe('the hook path imports', () => {
     const statics = [...source.matchAll(/^(?:import|export)\s(?!type\b)[^;]*?from\s'([^']+)';/gmu)].map(match => match[1]);
     const dynamics = [...source.matchAll(/\bimport\('([^']+)'\)/gu)].map(match => match[1]);
 
-    expect(statics.sort()).toEqual(['./core/model.js', './shell/hook-archive.js', './shell/hooks.js', './shell/launch.js', '@internal/contract', 'node:os']);
+    expect(statics.sort()).toEqual([
+      './core/model.js', './shell/hook-archive.js', './shell/hooks.js', './shell/launch.js', './shell/served-note-job.js',
+      '@internal/contract',
+    ]);
     expect(dynamics.sort()).toEqual(['./shell/cli.js', './shell/lifecycle.js', './shell/notes.js', './shell/worker.js']);
   });
 
@@ -566,6 +569,11 @@ describe('the package boundary: the activation sits in the cli, and the package 
       'missingRunnerNote', 'openRunnerNote', 'parseCuratorModel', 'purge', 'runCurationCommand', 'runCurationWorker', 'runNotesCommand',
       'sessionLessons', 'setCuratorModel', 'triggerNoteJob', 'uninstall', 'writerNote',
     ]);
+  });
+
+  it('gives the public note job no way to replace the start of a process', () => {
+    // `npm run check` reads this: the keys of the options are the whole public form.
+    expectTypeOf<keyof curation.NoteJobOptions>().toEqualTypeOf<'entry' | 'env'>();
   });
 
   // TP-163

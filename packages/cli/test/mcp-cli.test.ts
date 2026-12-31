@@ -349,6 +349,20 @@ it('wakes the reader and triggers the note job at the start and at the end of th
   expect(started).toEqual(['capture server', 'curation', 'capture server']);
 });
 
+it('starts the note job that its caller gives, with the entry and the environment of the command', async () => {
+  const served = listed();
+  const made = workers();
+  const jobs: unknown[] = [];
+  const env = { HOME: served.home, [NAMES.claudeProjectDirEnv]: served.root };
+
+  await agentCommand({
+    ...made.context, env, cwd: () => served.root, noteJob: (_p, event, options) => jobs.push([event, options]),
+  }, [hello]);
+
+  const options = { entry: made.context.entry, env: { HOME: served.home } };
+  expect(jobs).toEqual([['SessionStart', options], ['SessionEnd', options]]);
+});
+
 it('starts no note job worker and changes no settings file for one hundred searches', async () => {
   const searches = Array.from({ length: 100 }, (_, i) => call(10 + i, 'search', { query: 'migration' }));
   const { started, served } = await commandWithWorkers([hello, ...searches]);

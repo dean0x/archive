@@ -46,7 +46,7 @@ These entry points check the project and get its reference internally:
 Two entry points are for the MCP server and the start hook of another agent. They take a project reference, and they first appear in 0.3.0:
 
 - `sessionLessons(p, env)` returns the text of the active notes, or `undefined` when there is none to give.
-- `triggerNoteJob(p, event, { entry, env })` starts the curation worker if it is due. `event` is `SessionStart` or `SessionEnd`, and `entry` is the file that the worker runs. The option `spawn` replaces the start of the process, for tests.
+- `triggerNoteJob(p, event, { entry, env })` starts the curation worker if it is due. `event` is `SessionStart` or `SessionEnd`, and `entry` is the file that the worker runs.
 
 If the reader finds an unsupported `project.json` form, `status` reports `UNSUPPORTED_PROJECT_RECORD`. The notes call returns the same error code and gives the advice to the optional `report` callback. The record does not hold its archive version. The advice is to update to the latest version of the package that you use.
 

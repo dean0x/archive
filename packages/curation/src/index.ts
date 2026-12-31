@@ -1,24 +1,20 @@
-import { homedir, tmpdir } from 'node:os';
 import { err, ok } from '@internal/contract';
 import type { Doctor, ForgetParticipant, Install, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
 import type { CuratorModel } from './core/model.js';
 import type { CliContext, CliResult } from './shell/cli.js';
 import { hookArchive } from './shell/hook-archive.js';
-import { createCurationHandlers, lessonsText, startNoteJob } from './shell/hooks.js';
+import { createCurationHandlers, lessonsText } from './shell/hooks.js';
 import type { HookEnv } from './shell/hooks.js';
 import { createLauncher } from './shell/launch.js';
-import type { SpawnFunction } from './shell/launch.js';
 import type { Lifecycle } from './shell/lifecycle.js';
 import type { NotesContext } from './shell/notes.js';
+import { outsideFolders, startServedNoteJob } from './shell/served-note-job.js';
 
 export { parseCuratorModel } from './core/model.js';
 export type { CuratorModel } from './core/model.js';
 
 // The light entry of the package. The cli loads it on the hook path, so it loads no `node:sqlite`, no store and no
 // worker thread. Everything that needs them is a dynamic import, which only a command that needs it runs.
-
-/** The folders to try as the working directory of a worker. */
-const outsideFolders = (): readonly string[] => [tmpdir(), homedir(), '/'];
 
 /** Give the caller hook handlers that use its own worker entry. */
 export function createHandlers({ entry }: { readonly entry: string | undefined }) {
@@ -38,19 +34,14 @@ export interface NoteJobOptions {
   /** The bin that runs. The worker is the same file with an internal command. */
   readonly entry: string | undefined;
   readonly env: HookEnv;
-  /** A test passes its own, so that no process starts. */
-  readonly spawn?: SpawnFunction;
 }
 
 /**
  * Start the note job of the project for the server of another agent, as the hooks of Claude Code do at the start and
  * at the end of a session. A start that fails is left to the next one.
  */
-export function triggerNoteJob(p: ProjectRef, event: 'SessionStart' | 'SessionEnd', { entry, env, spawn }: NoteJobOptions): void {
-  startNoteJob(event, p, {
-    archive: hookArchive, launch: createLauncher({ entry, ...(spawn === undefined ? {} : { spawn }) }), entry,
-    outside: outsideFolders(), env: () => env,
-  });
+export function triggerNoteJob(p: ProjectRef, event: 'SessionStart' | 'SessionEnd', { entry, env }: NoteJobOptions): void {
+  startServedNoteJob(p, event, { entry, env });
 }
 
 let loaded: Lifecycle | undefined;

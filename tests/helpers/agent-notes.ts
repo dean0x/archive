@@ -3,12 +3,14 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { NAMES } from '@internal/contract';
 import type { SpawnFunction } from '../../packages/archive/src/capture/spawn.js';
+import type { McpContext } from '../../packages/cli/src/commands/mcp.js';
 import { encodeIndexFile } from '../../packages/curation/src/core/hook-files.js';
 import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../../packages/curation/src/core/install.js';
 import { CONTEXT_FRAME } from '../../packages/curation/src/core/render.js';
 import { RUNNER_RECORD_NAME, encodeRunnerRecord } from '../../packages/curation/src/core/runner-record.js';
 import { writeGuarded } from '../../packages/curation/src/shell/guarded-file.js';
 import { archive } from '../../packages/curation/src/shell/ports.js';
+import { startServedNoteJob } from '../../packages/curation/src/shell/served-note-job.js';
 import { itemId } from '../../packages/curation/test/fixtures/curation-store.js';
 import { unwrap } from './archive-project.js';
 
@@ -42,5 +44,7 @@ export function workers() {
     environments.push({ ...options.env });
     return { on: () => undefined, unref: () => undefined } as unknown as ReturnType<SpawnFunction>;
   };
-  return { started, environments, context: { spawn, entry: '/opt/archive/bin.js' } };
+  // The note job of the server, with the same start of a process as the capture worker.
+  const noteJob: NonNullable<McpContext['noteJob']> = (p, event, options) => startServedNoteJob(p, event, { ...options, spawn });
+  return { started, environments, context: { spawn, entry: '/opt/archive/bin.js', noteJob } };
 }
