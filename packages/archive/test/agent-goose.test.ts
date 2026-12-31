@@ -834,6 +834,18 @@ describe('the scan of a Goose database', () => {
       expect(texts(copy)).toEqual(['New row of B.']);
     });
 
+    it('stores a row one time when the copy came in the second of that row', async () => {
+      addSession();
+      say('Row of A.', 1);
+      say('Last row of A.', 10);
+      const copy = fork(SESSION, 'b', 10);
+      say('Row of B.', 20, 'b');
+
+      await run();
+
+      expect([texts(), texts(copy)]).toEqual([['Row of A.', 'Last row of A.'], ['Row of B.']]);
+    });
+
     it('keeps each row one time over later reads of the copy', async () => {
       addSession();
       say('Row 1.', 1);

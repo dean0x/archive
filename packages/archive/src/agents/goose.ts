@@ -86,10 +86,9 @@ const SOURCES_SQL = `SELECT ${text('s.id', 'id')}, ${text('s.created_at', 'creat
   'CROSS JOIN messages o ON o.message_id = m.message_id CROSS JOIN sessions s ON s.id = o.session_id ' +
   `WHERE m.session_id = ? AND ${seconds('m.created_timestamp')} < ? AND m.message_id <> '' ` +
   'AND o.session_id <> m.session_id';
-// The messages of a copy that its source holds now. With no message id, the time of a row alone decides.
-// `+o.session_id` keeps the search on the index of the message ids.
-const HELD_SQL = "SELECT m.id AS id FROM messages m WHERE m.session_id = ? AND (IFNULL(m.message_id, '') = '' " +
-  'OR EXISTS (SELECT 1 FROM messages o WHERE o.message_id = m.message_id AND +o.session_id = ?))';
+// The messages of a copy that its source holds now. `+o.session_id` keeps the search on the index of the message ids.
+const HELD_SQL = "SELECT m.id AS id FROM messages m WHERE m.session_id = ? AND m.message_id <> '' " +
+  'AND EXISTS (SELECT 1 FROM messages o WHERE o.message_id = m.message_id AND +o.session_id = ?)';
 // From the session row, so that a session with no message gives a row and a deleted one gives none.
 const IDS_SQL = `SELECT ${text('s.created_at', 'created')}, m.id AS id, m.created_timestamp AS at, ` +
   'IFNULL(octet_length(m.content_json), 0) + IFNULL(octet_length(m.metadata_json), 0) AS bytes ' +
@@ -386,17 +385,21 @@ function millisOf(value: SqlValue | undefined): number | undefined {
   return Number.isNaN(new Date(millis).getTime()) ? undefined : millis;
 }
 
-/** The rows of one message of a session. Nothing here throws for a form that the reader does not know. */
+/**
+ * The rows of one message of a session. `held` says if the source of a copy holds the message now. Nothing here throws
+ * for a form that the reader does not know.
+ */
 function messageRows(
-  session: GooseSession, state: ReadState, row: SqlRow, position: number, last: boolean,
+  session: GooseSession, state: ReadState, row: SqlRow, position: number, last: boolean, held: boolean | undefined,
 ): Taken {
   const nativeId = rowId(state, row['message']);
   const millis = millisOf(row['at']);
   const stored = typeof row['content'] === 'string' ? row['content'] : '';
   const line: RowLine = {
     time: millis === undefined ? null : { at: new Date(millis).toISOString(), exact: true },
-    // A copy and an import keep the times of their source.
-    imported: millis !== undefined && millis < session.created * 1000, start: position, bytes: Buffer.byteLength(stored),
+    // A copy and an import keep the times of their source. A row that the source holds can be of the second of the start.
+    imported: millis !== undefined && millis < (session.created + (held === true ? 1 : 0)) * 1000,
+    start: position, bytes: Buffer.byteLength(stored),
   };
   if (row['content_fault'] === 'too_large') return taken([], true, 1);
   const content = parseJson(stored);
@@ -444,11 +447,14 @@ function reader(
     let oversize = 0;
     for (const one of wanted) {
       const row = found.value.get(one.id);
+      // With no source or no message id, the time of a row alone decides.
+      const named = typeof row?.['message'] === 'string' && row['message'] !== '';
+      const holds = named ? held?.has(one.id) : undefined;
       // A message that went away since the list is left out, so the read is not whole.
       const made = row === undefined ? taken([], true)
-        : messageRows(session, state, row, position, position === listed.length - 1);
+        : messageRows(session, state, row, position, position === listed.length - 1, holds);
       position += 1;
-      rows.push(...(held?.has(one.id) === false ? made.rows.map(asOnlyHere) : made.rows));
+      rows.push(...(holds === false ? made.rows.map(asOnlyHere) : made.rows));
       oversize += made.oversize;
       partial ||= made.partial;
     }
