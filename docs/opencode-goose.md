@@ -59,6 +59,8 @@ Without the entry, the archive still reads the sessions of Goose, and the other 
 ## What the archive does not read
 
 - Goose: hidden sessions, sessions of the terminal helper, and system prompts.
+- Goose with an inner agent: the result of a call that shows no arguments.
+- OpenCode: system instructions, and the notes that the program adds, except a goal, the text after a compaction and the note for a tool that you ran.
 - OpenCode: the session of the memory job of 2.x, because its prompt holds text of other sessions.
 - OpenCode: a session with a relative folder, which some old versions wrote for editors.
 - OpenCode: a message or a part of more than 8 MiB, and the parts of one message above 16 MiB.
@@ -78,4 +80,4 @@ Without the entry, the archive still reads the sessions of Goose, and the other 
 
 ## Secrets
 
-The rules of [Secrets](privacy.md#secrets) hold. The archive also drops the answer of a subagent and the output of a background command that come later than their call. If you moved the database with `OPENCODE_DB`, the archive can store the output of a command that reads that file.
+The rules of [Secrets](privacy.md#secrets) hold. The archive also drops the answer of a subagent and the output of a background command that come later than their call. It does not keep the output of a command that prints sessions of the program. After a script whose result it drops, it also drops the results of later scripts of that session. If you moved the database with `OPENCODE_DB`, the archive can store the output of a command that reads that file by its path.
