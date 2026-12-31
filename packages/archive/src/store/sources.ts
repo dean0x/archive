@@ -3,6 +3,8 @@ import type { ProjectRef, Result, SourceOffsets } from '@internal/contract';
 import { atomicWrite } from '../fsx.js';
 import { guardPath, storePath } from '../guards.js';
 import { readJsonRecord, readTail, scanJsonl, scanLines } from './jsonl.js';
+import { createKeyTable } from './key-table.js';
+import type { KeyTable } from './key-table.js';
 import type { SessionPaths } from './paths.js';
 
 const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
@@ -50,7 +52,8 @@ export function coveredSeq(source: SourceOffsets | undefined): number {
 
 /** The keys of all stored events of a session, with their seq numbers. */
 export interface StoredKeys {
-  readonly keys: ReadonlyMap<string, number>;
+  /** A read of the session takes this table and adds its own keys. */
+  readonly keys: KeyTable;
   /** The count of complete lines, which is the seq of the newest event. */
   readonly lastSeq: number;
 }
@@ -66,7 +69,7 @@ const QUOTE = 0x22;
  */
 export function storedSourceKeys(p: ProjectRef, paths: SessionPaths, max: number = MAX_KNOWN_UIDS): Result<StoredKeys | 'over'> {
   const limit = Math.min(max, MAX_KNOWN_UIDS);
-  const keys = new Map<string, number>();
+  const keys = createKeyTable();
   let lastSeq = 0;
   let over = false;
   const scanned = scanLines(p, paths.events, line => {
