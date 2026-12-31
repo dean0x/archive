@@ -686,6 +686,27 @@ describe('a backup that no row names', () => {
   });
 });
 
+describe('a settings file with a comment', () => {
+  it.each([
+    ['pi', 'Pi', ['mcp']], ['kimi-code', 'Kimi Code', ['mcp']],
+    ['qwen-code', 'Qwen Code', ['mcp', 'hook']], ['gemini-cli', 'Gemini CLI', ['mcp', 'hook']],
+  ] as const)('gets no entry of %s, keeps each byte, and the person is told to add it', (key, product, kinds) => {
+    present(key);
+    writeFileSync(fileOf(key), '// Mine.\n{\n  "theme": "dark"\n}\n');
+    const before = snapshot();
+
+    const outcomes = setUp();
+
+    expect.soft(outcomes).toMatchObject(Object.fromEntries(kinds.map(kind => [`${key}:${kind}`, 'no-way'])));
+    // The snapshot holds each file of the home with its bytes, so a backup would be one more.
+    expect.soft([snapshot(), rows(), fakes.calls()]).toEqual([before, [], []]);
+    expect.soft(entryNotes(project, options())).toEqual(kinds.map(kind => (kind === 'mcp'
+      ? `${product} has no entry of this tool. To add it, add this to ${fileOf(key)}: {"mcpServers":{"archive":${mcpText(key)}}}`
+      : `${product} has no start hook of this tool. To add it, add this to hooks.SessionStart in ${fileOf(key)}: ${
+        JSON.stringify(hookValue(key))}`)));
+  });
+});
+
 describe('an entry that the person took out, at init', () => {
   const putBack = (over: Parameters<typeof options>[0] = {}) => setUp({ putBack: true, ...over });
   const kimiBefore = '{\n  "theme": "dark"\n}\n';
