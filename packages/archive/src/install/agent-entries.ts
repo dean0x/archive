@@ -144,7 +144,7 @@ export const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.free
     moves: [{ variable: 'GOOSE_PATH_ROOT', below: GOOSE_PLUGIN }], folder: GOOSE_PLUGIN, file: '.mcp.json',
     store: 'file', form: MCP_SERVERS,
   },
-  pi: { variable: 'PI_CODING_AGENT_DIR',folder: '.pi/agent', file: 'mcp.json', store: 'insert', form: MCP_SERVERS },
+  pi: { variable: 'PI_CODING_AGENT_DIR', folder: '.pi/agent', file: 'mcp.json', store: 'insert', form: MCP_SERVERS },
   'kimi-code': { variable: 'KIMI_CODE_HOME', folder: '.kimi-code', file: 'mcp.json', store: 'insert', form: MCP_SERVERS },
   'qwen-code': {
     variable: 'QWEN_HOME', folder: '.qwen', file: 'settings.json', store: 'insert', form: MCP_SERVERS, startHook: true,
