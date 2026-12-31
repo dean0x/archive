@@ -129,8 +129,13 @@ interface Found {
   readonly session: ListedSession;
   /** The digest that names the session in the cache. */
   readonly key: string;
-  /** The digest of the version of its reader and of the names, sizes and times of its files. */
+  /** The digest of the version of its reader, of `partial` and of the names, sizes and times of its files. */
   readonly sig: string;
+  /**
+   * True if a database that can hold the session is not in this round. No read of it is whole then, so no stored event
+   * is marked as gone. The session is read again when the database is back.
+   */
+  readonly partial: boolean;
 }
 
 type Ours = Extract<CacheEntry, { kind: 'ours' }>;
@@ -597,6 +602,25 @@ function withoutOtherProjects(round: Round, agent: Agent, source: FormSource): F
   };
 }
 
+/** The source, with no read that is whole: a stored event that it does not give is not marked as gone. */
+function neverWhole(source: FormSource): FormSource {
+  return {
+    ...source,
+    open(offsets) {
+      const read = source.open(offsets);
+      if (!read.ok) return read;
+      const { fromStart, next } = read.value;
+      return ok({
+        fromStart,
+        next: () => {
+          const chunk = next();
+          return chunk.ok ? ok({ ...chunk.value, whole: false }) : chunk;
+        },
+      });
+    },
+  };
+}
+
 /** The source, with a count of the plain bytes that are read and the last error that the source itself gave. */
 function counted(source: FormSource) {
   let bytes = 0;
@@ -770,7 +794,8 @@ async function readSession(
   if (!stays.value && (!owner.ok || owner.value !== 'this-project')) {
     return ok({ entry: notOurs(round, found.key, owner, tried), added: 0, bytes: 0 });
   }
-  const read = counted(withoutOtherProjects(round, found.agent, source.value));
+  const linked = withoutOtherProjects(round, found.agent, source.value);
+  const read = counted(found.partial ? neverWhole(linked) : linked);
   const { maxKeys } = options;
   let uncovered = false;
   const consent = (): boolean => {
@@ -893,13 +918,14 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): {
     const unread = own?.value.unread ?? listing.value.unread;
     if (unread !== undefined) fail(agent, unread);
     limited ||= listing.value.limited;
+    const partial = unread !== undefined || listing.value.partial === true;
     for (const session of listing.value.sessions) {
       const key = digestOf(round, agent, session.id);
       const files = session.files.toSorted((a, b) => (a.name < b.name ? -1 : 1));
       const parts = files.flatMap(file =>
         [file.name, String(file.size), String(file.mtimeMs), ...(file.signal === undefined ? [] : [file.signal])]);
-      const sig = cacheDigest(round.hmac, ['files', agent.reader.version, ...parts]);
-      round.listed.set(key, { agent, session, key, sig });
+      const sig = cacheDigest(round.hmac, ['files', agent.reader.version, ...(partial ? ['partial'] : []), ...parts]);
+      round.listed.set(key, { agent, session, key, sig, partial });
     }
   }
   return { limited, failed, refused };

@@ -67,6 +67,8 @@ export interface Listing {
   readonly limited: boolean;
   /** Set if a database of the places was not listed, with the code of why. The sessions of it are not known. */
   readonly unread?: ErrorCode;
+  /** True if a listed session can be missing one of the databases that hold it. */
+  readonly partial?: boolean;
 }
 
 /** What the start of a session says, and nothing else of it. */
@@ -413,9 +415,10 @@ const databaseReader = (agent: AgentKey, of: DatabaseSessions): AgentReader => (
     }
     if (failure !== undefined && !failure.ok) {
       if (!listedOne) return failure;
-      return ok({ sessions: [...sessions.values()], limited: true, unread: failure.error.code });
+      return ok({ sessions: [...sessions.values()], limited: true, unread: failure.error.code, partial: true });
     }
-    return ok({ sessions: [...sessions.values()], limited });
+    // Of more than one database, one with a part of its list can leave out a session that another one gives.
+    return ok({ sessions: [...sessions.values()], limited, ...(limited && places.length > 1 ? { partial: true } : {}) });
   },
   head({ id, files: [file] }) {
     return file === undefined ? err('BAD_INPUT') : of.head(file.path, id);
