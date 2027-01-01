@@ -48,8 +48,8 @@ export interface ListedFile {
   /** The place that the file was listed from, as it was given: the part before its first `*`. */
   readonly place: string;
   /**
-   * Set for a session in a database: a text that changes when the session changes. `path` is then the database, which
-   * other sessions share, and `size` and `mtimeMs` are measures of the session alone.
+   * Set for a session in a file that other sessions share, a database or a history file of Aider: a text that changes
+   * when the session changes. `path` is then that file, and `size` and `mtimeMs` are measures of the session alone.
    */
   readonly signal?: string;
 }
@@ -109,9 +109,9 @@ export interface AgentReader {
    */
   readonly inPlace?: true;
   /**
-   * For a reader of a database: the files that a write to it changes. A look for new work compares their size and times
-   * and opens no database. A reader with `projectPlaces` gets the places of the table and the known work folders, and
-   * asks Git nothing.
+   * For a reader of a database or of another shared file: the files that a write to it changes. A look for new work
+   * compares their size and times and opens none of them. A reader with `projectPlaces` gets the places of the table and
+   * the known work folders, and asks Git nothing.
    */
   readonly watched?: (places: readonly string[], folders: readonly string[]) => readonly string[];
   /**

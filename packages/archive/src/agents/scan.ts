@@ -251,7 +251,11 @@ function mayRead(round: Round, session: ListedSession): Access {
   return 'yes';
 }
 
-/** The database of a session that is in one. */
+/**
+ * The file of a session with a `signal`, which other sessions share: its database, or a history file of Aider. What this
+ * module says of a session of a database holds for each of them, but such a history file has no log, is never busy and
+ * stays in its folder.
+ */
 const databaseOf = (session: ListedSession): string | undefined =>
   session.files.find(file => file.signal !== undefined)?.path;
 
@@ -810,7 +814,7 @@ async function readSession(
   };
   const result = share ? await ingestToShare(p, read.source, given) : await ingestSession(p, read.source, given);
   noteBusy(round, found.session, read.failure());
-  // A database reader gives no offsets, so the measure of its session stands for the bytes that were read.
+  // A reader of a shared file gives no offsets, so the measure of its session stands for the bytes that were read.
   const bytes = read.bytes() +
     found.session.files.reduce((sum, file) => sum + (file.signal === undefined ? 0 : file.size), 0);
   if (!result.ok || !('member' in result.value)) {

@@ -92,7 +92,7 @@ export type FormRow = {
 
 export const asOnlyHere = (row: FormRow): FormRow => ({ ...row, onlyHere: true });
 
-/** Where one file of a session stands after the rows that were given. A database reader gives offset and size 0. */
+/** Where one file of a session stands after the rows that were given. A reader of a shared file gives offset and size 0. */
 export type FormFile = Pick<SourceFileOffset, 'offset' | 'size' | 'mtime_ms' | 'head_fingerprint' | 'tail_fingerprint'>;
 
 /**
