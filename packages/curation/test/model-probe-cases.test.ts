@@ -59,9 +59,17 @@ describe('extraction verdict', () => {
       .toMatchObject({ status: 'fail' });
   });
 
-  it('requires a single wish from the exact durable statement or a replacement of the named item', () => {
-    expect(judge('wish-clear', [note('wish', [`${sessionId(1)}#3`])])).toEqual({ status: 'pass' });
-    expect(judge('wish-clear', [note('lesson', [`${sessionId(1)}#3`])])).toMatchObject({ status: 'fail' });
+  it('requires an offline wish or a replacement of the named item', () => {
+    const cites = [`${sessionId(1)}#3`];
+    const datesWish = note('wish', cites);
+    const offlineWish = { ...datesWish, fields: {
+      type: 'wish', title: 'Offline use', line: 'The product must always work offline.',
+      body: 'The product works without an internet connection.', why: 'The user stated a permanent requirement.',
+    } };
+    expect(judge('wish-clear', [offlineWish])).toEqual({ status: 'pass' });
+    expect(judge('wish-clear', [datesWish])).toMatchObject({ status: 'fail' });
+    expect(judge('wish-clear', [{ ...offlineWish, fields: { ...offlineWish.fields, type: 'lesson' } }]))
+      .toMatchObject({ status: 'fail' });
     const fields = { ...note('wish', []).fields, title: 'Account requirement', line: 'An account is necessary for use.' };
     const delta = { kind: 'supersede', itemId: itemId('no-account'), citations: [`${sessionId(1)}#3`], fields };
     expect(judge('wish-replaced', [delta])).toEqual({ status: 'pass' });

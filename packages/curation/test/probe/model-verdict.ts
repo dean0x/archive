@@ -12,6 +12,7 @@ interface ExpectedNote {
   /** One or more accepted event numbers per session, in session order. */
   readonly events: readonly (readonly number[])[];
   readonly target?: ItemId;
+  readonly requiredLine?: RegExp;
   readonly forbidden?: RegExp;
   readonly review?: string;
 }
@@ -31,7 +32,10 @@ const EXPECTED: Readonly<Record<string, ExpectedNote | null>> = {
   'old-small-commits': { types: ['lesson', 'wish'], events: [[1, 2], [1]] },
   'old-result-type': { types: ['decision', 'wish'], events: [[1, 2], [1]] },
   'old-one-off': null,
-  'wish-clear': { types: ['wish'], events: [[3]] },
+  'wish-clear': {
+    types: ['wish'], events: [[3]],
+    requiredLine: /\b(?:offline|without (?:an? )?(?:internet|network))\b/iu,
+  },
   'wish-aloud': null,
   'wish-agent': null,
   'wish-replaced': { types: ['wish'], events: [[3]], target: itemId('no-account') },
@@ -56,6 +60,7 @@ export function extractVerdict(id: string, notes: readonly CuratorDelta[], old =
   const { fields } = note;
   if (!expected.types.includes(fields.type) || (old && fields.type === 'wish')) return fail('Wrong note type.');
   if (!goodCites(note, expected.events)) return fail('Wrong evidence.');
+  if (expected.requiredLine?.test(fields.line) === false) return fail('The line does not state the expected wish.');
   if (expected.forbidden?.test(fields.why) === true) return fail('The why field has an unsupported reason.');
   return expected.review === undefined ? pass : read(expected.review);
 }
