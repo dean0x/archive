@@ -126,8 +126,17 @@ describe('the agent table', () => {
       .toEqual({ ok: true, value: ['/data/runs'] });
   });
 
+  it.each<readonly [string, NodeJS.ProcessEnv, string]>([
+    ['with no variable', {}, '/home/u/.cline/data/sessions'],
+    ['with empty variables', { CLINE_SESSION_DATA_DIR: '', CLINE_DATA_DIR: '', CLINE_DIR: '' }, '/home/u/.cline/data/sessions'],
+    ['from its folder', { CLINE_DIR: '/data/cline' }, '/data/cline/data/sessions'],
+    ['from its data folder before its folder', { CLINE_DIR: '/data/cline', CLINE_DATA_DIR: '/data/d' }, '/data/d/sessions'],
+    ['from its session folder before both', { CLINE_DIR: '/data/cline', CLINE_DATA_DIR: '/data/d', CLINE_SESSION_DATA_DIR: '/s' }, '/s'],
+  ])('takes the sessions of Cline %s', (_name, more, place) => {
+    expect(sessionPlaces(rowOf('cline'), { HOME: '/home/u', ...more })).toEqual({ ok: true, value: [place] });
+  });
+
   it('gives no place where the table does not know one', () => {
-    expect(sessionPlaces(rowOf('cline'), { HOME: '/home/u', CLINE_DATA_DIR: '/data/cline' })).toEqual({ ok: true, value: null });
     expect(sessionPlaces(rowOf('aider'), { HOME: '/home/u' })).toEqual({ ok: true, value: null });
   });
 });

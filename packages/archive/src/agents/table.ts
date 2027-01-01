@@ -9,8 +9,8 @@ import type { Result, SOURCE_KEYS } from '@internal/contract';
 
 export interface AgentVariable {
   readonly name: string;
-  /** The session paths below what the variable names, `''` for itself. `null`: the layout there is not known. */
-  readonly below: readonly string[] | null;
+  /** The session paths below what the variable names, `''` for itself. */
+  readonly below: readonly string[];
 }
 
 export interface AgentRow {
@@ -42,7 +42,6 @@ export interface AgentRow {
 export type AgentTable = readonly AgentRow[];
 
 const at = (name: string, ...below: string[]): AgentVariable => ({ name, below });
-const unknownLayout = (name: string): AgentVariable => ({ name, below: null });
 const QWEN = ['projects/*/chats', 'projects/*/chats/archive'] as const;
 
 export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
@@ -99,8 +98,9 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
   },
   {
     key: 'cline', product: 'Cline',
-    variables: [at('CLINE_SESSION_DATA_DIR', ''), unknownLayout('CLINE_DATA_DIR'), unknownLayout('CLINE_DIR')],
-    place: ['.cline/data/sessions'], class: 2, wayOut: 'first-search', mcp: 'command', hook: 'none', active: false,
+    variables: [at('CLINE_SESSION_DATA_DIR', ''), at('CLINE_DATA_DIR', 'sessions'), at('CLINE_DIR', 'data/sessions')],
+    place: ['.cline/data/sessions'], emptyIsUnset: true, class: 2, wayOut: 'first-search', mcp: 'none', hook: 'none',
+    active: false,
   },
   {
     key: 'aider', product: 'Aider', variables: [],
@@ -150,7 +150,7 @@ export function sessionPlaces(row: AgentRow, env: NodeJS.ProcessEnv): Result<rea
     const value = env[name];
     if (value === undefined || (value === '' && row.emptyIsUnset)) continue;
     if (!isHomePath(value)) return err('BAD_INPUT');
-    return ok(below === null ? null : below.map(path => join(value, path)));
+    return ok(below.map(path => join(value, path)));
   }
   if (row.place === null) return ok(null);
   const home = env['HOME'];
