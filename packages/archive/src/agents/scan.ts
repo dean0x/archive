@@ -12,6 +12,7 @@ import { createIndexer } from '../index/writer.js';
 import { isInstalled } from '../install/install.js';
 import { normalizeTime } from '../parser/map.js';
 import { recheckProject } from '../project.js';
+import type { FormSourceLocator } from '../redact/rerun.js';
 import type { RedactionRunner } from '../redact/runner.js';
 import { findHeader } from '../store/headers.js';
 import { readHeld } from '../store/held.js';
@@ -163,6 +164,10 @@ interface Round {
   readonly busy: Set<string>;
 }
 
+/** What the list of the sessions and the checks of one of them read. A rerun has this much of a round. */
+type View = Pick<Round, 'p' | 'hmac' | 'folders' | 'roots' | 'listed' | 'access'>
+  & { readonly options: Pick<ScanOptions, 'now'> };
+
 /** A look at an origin that failed for a short time, so that there is no answer in this pass. */
 interface Retry {
   readonly retry: ErrorCode;
@@ -179,7 +184,7 @@ function set(round: Round, key: string, entry: CacheEntry): void {
   round.changed.set(key, entry);
 }
 
-function log(round: Round, code: ErrorCode, sessionId?: SessionId): void {
+function log(round: View, code: ErrorCode, sessionId?: SessionId): void {
   // Only a session of this project is named. A failed log never stops the scan.
   logError(round.p, sessionId === undefined ? { code } : { code, sessionId });
 }
@@ -210,7 +215,7 @@ function readableAgents(options: AgentChoice, decision: DecisionFile): readonly 
 
 /** The work folders of the cache and those that Git names now. A list with no answer stays as it was. */
 function workFolders(
-  p: ProjectRef, known: readonly string[], options: ScanOptions,
+  p: ProjectRef, known: readonly string[], options: Pick<ScanOptions, 'worktrees'>,
 ): Result<{ readonly folders: readonly string[]; readonly limited: boolean }> {
   const location = recheckProject(p);
   if (!location.ok) return location;
@@ -230,7 +235,7 @@ type Access = 'yes' | 'tracked' | 'unknown';
  * Git says that it is not tracked, so that no file of the project stands for a session. Git is asked in the folder of
  * the file, so the nearest repository answers.
  */
-function accessOf(round: Round, path: string): Access {
+function accessOf(round: View, path: string): Access {
   let real: string;
   try {
     real = realpathSync(path);
@@ -244,7 +249,7 @@ function accessOf(round: Round, path: string): Access {
 }
 
 /** Whether the files of the session may be read. */
-function mayRead(round: Round, session: ListedSession): Access {
+function mayRead(round: View, session: ListedSession): Access {
   for (const { path, signal } of session.files) {
     const access = (signal === undefined ? undefined : round.access.get(path)) ?? accessOf(round, path);
     if (signal !== undefined) round.access.set(path, access);
@@ -272,7 +277,7 @@ function noteBusy(round: Round, session: ListedSession, code: ErrorCode | undefi
   if (code === 'LOCK_BUSY' && database !== undefined) round.busy.add(database);
 }
 
-const digestOf = (round: Round, agent: Agent, nativeId: string): string =>
+const digestOf = (round: View, agent: Agent, nativeId: string): string =>
   cacheDigest(round.hmac, [agent.reader.agent, nativeId]);
 
 /** An origin from the store, or else from its own first row. */
@@ -394,7 +399,7 @@ function notOurs(round: Round, key: string, owner: Result<SessionFolderOwner>, t
   return { kind: 'open', tries: counted + 1, pass: round.pass, beside: tried };
 }
 
-const ownerOf = (round: Round, folder: string): Result<SessionFolderOwner> =>
+const ownerOf = (round: View, folder: string): Result<SessionFolderOwner> =>
   sessionFolderOwner(round.p, folder, round.folders, round.roots);
 
 // The first folder of a session file does not change. A session of a database can move to another folder. The two rules
@@ -407,7 +412,7 @@ const ownerOf = (round: Round, folder: string): Result<SessionFolderOwner> =>
  * the store is no answer for it.
  */
 function staysHere(
-  round: Round, session: ListedSession, owner: Result<SessionFolderOwner>, id: SessionId,
+  round: View, session: ListedSession, owner: Result<SessionFolderOwner>, id: SessionId,
 ): Result<boolean> {
   const moves = databaseOf(session) !== undefined;
   if (!owner.ok || owner.value === 'this-project' || (owner.value === 'other' && !moves)) return ok(false);
@@ -933,7 +938,7 @@ const keptCounts = (agent: Agent, { counts, unknownRows }: ReturnType<typeof cou
  * are the agents with no list or only a part of one: not each of their sessions is known in this round. `refused`
  * counts, for each agent, the files of this project that its reader does not take.
  */
-function list(round: Round, agents: readonly Agent[], limits: ListLimits): {
+function list(round: View, agents: readonly Agent[], limits: ListLimits): {
   readonly limited: boolean; readonly failed: ReadonlySet<Agent>; readonly refused: Readonly<Record<string, number>>;
   readonly shared: readonly SharedDatabase[];
 } {
@@ -1232,4 +1237,105 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     progress: round.changed.size > 0 && !reached.has('cache'),
     ...(Object.keys(lists.refused).length === 0 ? {} : { refused: lists.refused }),
   });
+}
+
+/** The listed sessions of the agents, by the id that the store knows each one by. */
+interface Listed {
+  readonly view: View;
+  readonly byId: ReadonlyMap<SessionId, readonly Found[]>;
+}
+
+/**
+ * List the sessions of the agents for a rerun. The note of the scan names the id of a session that it stored, also
+ * where the files give another one. Nothing is written but a line in the error log for a list that failed.
+ */
+function listStored(p: ProjectRef, options: AgentChoice): Result<Listed> {
+  // The managed check comes first in it, so a managed project lists and opens nothing.
+  const decision = readDecision(p);
+  if (decision.state !== 'valid' || !isInstalled(p)) return err('NOT_ACTIVE');
+  const state = readState(p);
+  if (!state.ok) return state;
+  const cache = readCache(p);
+  if (!cache.ok) return cache;
+  const work = workFolders(p, cache.value.folders, {});
+  if (!work.ok) return work;
+  const view: View = {
+    p, options: {}, hmac: Buffer.from(state.value.hmac_key, 'hex'), folders: work.value.folders, roots: new Map(),
+    listed: new Map(), access: new Map(),
+  };
+  for (const agent of readableAgents(options, decision.decision)) {
+    // One list for each agent, so that a throw of one reader leaves the others.
+    try {
+      list(view, [agent], SCAN_LIMITS.list);
+    } catch {
+      log(view, 'INTERNAL');
+    }
+  }
+  const byId = new Map<SessionId, Found[]>();
+  for (const found of view.listed.values()) {
+    const entry = cache.value.sessions.get(found.key);
+    const named = sessionIdFor('reader', found.agent.reader.agent, found.session.id);
+    const id = entry?.kind === 'ours' ? entry.id : named.ok ? named.value : undefined;
+    if (id !== undefined) byId.set(id, [...(byId.get(id) ?? []), found]);
+  }
+  return ok({ view, byId });
+}
+
+/** The source, read only while `covered` holds. A throw of its reader is a fault of this session only. */
+function guarded(source: FormSource, covered: () => boolean): FormSource {
+  const safely = <T>(read: () => Result<T>): Result<T> => {
+    if (!covered()) return err('NOT_ACTIVE');
+    try {
+      return read();
+    } catch {
+      return err('INTERNAL');
+    }
+  };
+  return {
+    ...source,
+    open(offsets) {
+      const read = safely(() => source.open(offsets));
+      if (!read.ok) return read;
+      const { fromStart, next } = read.value;
+      return ok({ fromStart, next: () => safely(next) });
+    },
+  };
+}
+
+/** The source of one listed session, after the checks that a scan makes before it reads the rows. */
+function checkedSource(view: View, { agent, session }: Found, id: SessionId): Result<FormSource> {
+  const covered = (): boolean => coverNow(view.p, agent) === 'yes';
+  if (!covered()) return err('NOT_ACTIVE');
+  const access = mayRead(view, session);
+  if (access !== 'yes') return err(access === 'tracked' ? 'NOT_ACTIVE' : 'GIT_FAILED');
+  const source = agent.reader.source(session, view.hmac, folder => ownerOf(view, folder));
+  if (!source.ok) return source;
+  const owner = ownerOf(view, source.value.session.folder);
+  const stays = staysHere(view, session, owner, id);
+  if (!stays.ok) return stays;
+  if (!stays.value && (!owner.ok || owner.value !== 'this-project')) return err('NOT_ACTIVE');
+  return ok(guarded(source.value, covered));
+}
+
+/**
+ * The sources of the sessions of other agents of this project, for a rerun. A source is given only where a scan would
+ * read the session, and the decision and the install record are asked again before each read of it. Nothing is listed
+ * before the first session asks, and the list is made one time.
+ */
+export function formSourceLocator(p: ProjectRef, options: AgentChoice): FormSourceLocator {
+  let listed: Result<Listed> | undefined;
+  return (sessionId, canRead) => {
+    if (canRead?.() === false) return err('NOT_ACTIVE');
+    try {
+      listed ??= listStored(p, options);
+      if (!listed.ok) return listed;
+      for (const found of listed.value.byId.get(sessionId) ?? []) {
+        const source = checkedSource(listed.value.view, found, sessionId);
+        if (source.ok) return source;
+      }
+      return err('NOT_FOUND');
+    } catch {
+      return err('INTERNAL');
+    }
+  };
 }

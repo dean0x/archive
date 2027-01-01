@@ -1,37 +1,53 @@
-import fs, { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import fs, {
+  appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { NAMES, err, ok } from '@internal/contract';
-import type { FeedbackInput, ProjectRef } from '@internal/contract';
+import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
+import type { AgentKey, FeedbackInput, ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { initializedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
+import { linearRunner } from '../../../tests/helpers/agent-session.js';
+import { fixedTable } from '../../../tests/helpers/agent-table.js';
+import { initializedRoot, installedRoot, projectBytes, unwrap } from '../../../tests/helpers/archive-project.js';
 import { BARRIER_CHILD_KILL_MS, makeBarrier, release, waitForReach } from '../../../tests/helpers/barrier.js';
 import { OTHER_SESSION, SESSION } from '../../../tests/helpers/capture-batch.js';
+import { rolloutLine, thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
+import { initGitRepo, runGit } from '../../../tests/helpers/git.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
 import { captureSession, storedEvents } from '../../../tests/helpers/session-capture.js';
 import { spawnReadyChild } from '../../../tests/helpers/spawn.js';
 import { summaryEntry, userEntry } from '../../../tests/helpers/transcript.js';
 import { queue, queueNames, runWorker, runWorkerOk, turn, workerEnv, writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { addSession } from '../src/agents/add.js';
+import { coverAllAgents } from '../src/agents/decision.js';
+import type { FormSource } from '../src/agents/form.js';
+import { sessionIdFor } from '../src/agents/identity.js';
+import { AGENT_READERS } from '../src/agents/readers.js';
+import type { AgentReader } from '../src/agents/readers.js';
+import { formSourceLocator, scanAgents } from '../src/agents/scan.js';
+import * as tools from '../src/agents/tools.js';
 import { writeConsentMark } from '../src/capture/consent.js';
 import { MAINTENANCE_HOLD_MS } from '../src/deadline.js';
 import { forgetSessions } from '../src/forget.js';
-import { archivePath } from '../src/guards.js';
 import { lockState } from '../src/lock.js';
 import { forget, reindex, rerunRedaction } from '../src/maintenance.js';
 import { checkActiveProject } from '../src/project.js';
 import { redactText } from '../src/redact/engine.js';
 import { rerunRedaction as rerunSessions } from '../src/redact/rerun.js';
 import { REDACTION_DROP, createRedactionRunner } from '../src/redact/runner.js';
-import type { ThreadRunner } from '../src/redact/runner.js';
+import type { RedactionRunner, ThreadRunner } from '../src/redact/runner.js';
+import { LISTED_FILE_DROP } from '../src/redact/secret-files.js';
 import { findHeader, writeHeader } from '../src/store/headers.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { MAX_BATCH_EVENTS } from '../src/store/writer.js';
 import { readState } from '../src/store/state.js';
 import { createFeedbackWriter } from '../src/store/feedback.js';
-import { FEEDBACK_PATH } from '../src/store/paths.js';
+import { AGENTS_PATH, FEEDBACK_PATH } from '../src/store/paths.js';
+import { archivePath, storePath } from '../src/guards.js';
 import { appendTombstone, readTombstones } from '../src/store/tombstones.js';
 
 // The children run the built package: run `npm run build` first.
@@ -365,5 +381,346 @@ describe('the hold deadline of a maintenance run', () => {
     expect(locks.length).toBeGreaterThan(0);
     expect(locks.every(state => state === 'free')).toBe(true);
     expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['wordone']);
+  });
+});
+
+describe('rerun with the sources of other agents', () => {
+  const codex = AGENT_READERS.find(reader => reader.agent === 'codex') as AgentReader;
+  const gemini = AGENT_READERS.find(reader => reader.agent === 'gemini-cli') as AgentReader;
+  const OTHERS = fixedTable('codex', 'gemini-cli');
+  const AT = '2026-12-29T09:00:00.000Z';
+  /** A command that names a listed file behind the size limit of a stored call. */
+  const HIDDEN = `echo ${'a '.repeat(1_200)}; cat .env`;
+  /** An invented value that no redaction rule masks, so only the rule for secret files keeps it out. */
+  const VALUE = '4821-0093';
+  const GEMINI_ID = '6f3fa78d-5ef3-4294-9c4e-b3a9a0f982cc';
+
+  let home: string;
+  let codexHome: string;
+  beforeEach(() => {
+    rmSync(p.root, { recursive: true });
+    p = unwrap(checkActiveProject(installedRoot(true)));
+    unwrap(repairAtStart(p));
+    runGit(p.root, ['commit', '--allow-empty', '-m', 'first']);
+    home = mkdtempSync(join(homedir(), 'rerun-agents-'));
+    codexHome = join(home, 'codex');
+    unwrap(coverAllAgents(p, { table: OTHERS, clock: () => Date.parse('2026-12-20T00:00:00.000Z') }));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const env = (): NodeJS.ProcessEnv => ({ HOME: homedir(), CODEX_HOME: codexHome, GEMINI_CLI_HOME: join(home, 'gemini') });
+
+  const codexRows = (command: string, output: string): string =>
+    rolloutLine(AT, 'response_item', {
+      type: 'function_call', call_id: 'c1', name: 'exec_command', arguments: JSON.stringify({ cmd: command }),
+    }) + rolloutLine(AT, 'response_item', { type: 'function_call_output', call_id: 'c1', output });
+
+  /** One Codex session of this project with one shell call. */
+  function codexFile(n: number, command = HIDDEN, output = `KEY ${VALUE}`, cwd = p.root): string {
+    const path = writeRollout(codexHome, thread(n), { cwd, at: AT });
+    appendFileSync(path, codexRows(command, output));
+    return path;
+  }
+
+  /** One Gemini CLI session of this project with one shell call. The reader reads its file from the start each time. */
+  function geminiFile(command = HIDDEN, output = `KEY ${VALUE}`, name = 'session-2026-12-29T09-00-6f3fa78d.jsonl'): string {
+    const data = join(home, 'gemini', '.gemini');
+    const chats = join(data, 'tmp', 'work', 'chats');
+    mkdirSync(chats, { recursive: true });
+    writeFileSync(join(data, 'projects.json'), JSON.stringify({ projects: { [p.root]: 'work' } }));
+    const path = join(chats, name);
+    const projectHash = createHash('sha256').update(p.root).digest('hex');
+    const call = {
+      id: 'c1', name: 'run_shell_command', args: { command }, status: 'success', timestamp: AT,
+      result: [{ functionResponse: { id: 'c1', name: 'run_shell_command', response: { output } } }],
+    };
+    writeFileSync(path, [
+      { sessionId: GEMINI_ID, projectHash, startTime: AT, lastUpdated: AT, kind: 'main' },
+      { id: 'm1', timestamp: AT, type: 'user', content: [{ text: 'Invented request.' }] },
+      { id: 'm2', timestamp: AT, type: 'gemini', content: '', toolCalls: [call] },
+    ].map(row => `${JSON.stringify(row)}\n`).join(''));
+    return path;
+  }
+
+  const idOf = (agent: 'codex' | 'gemini-cli', nativeId: string): SessionId =>
+    unwrap(sessionIdFor('reader', unwrap(parseAgentKey(agent)), nativeId));
+  const codexId = (n: number): SessionId => idOf('codex', thread(n));
+  const geminiId = (): SessionId => idOf('gemini-cli', GEMINI_ID);
+
+  /**
+   * Store the sessions as a version with an older tool table did: it read no command, so no rule for secret files found
+   * one. Their floor is below the present rules, so the rerun does them.
+   */
+  async function storeOld(ids: readonly SessionId[], runner: RedactionRunner = linearRunner): Promise<void> {
+    const older = vi.spyOn(tools, 'toolUseOf').mockReturnValue({ class: 'other', paths: [], commands: [] });
+    unwrap(await scanAgents(p, { env: env(), runner: () => runner }));
+    older.mockRestore();
+    for (const id of ids) {
+      const header = unwrap(findHeader(p, id));
+      unwrap(writeHeader(p, { ...header, redaction: { rules: 'fixture', version: 0 }, redaction_floor: 0 }));
+    }
+  }
+
+  const texts = (id: SessionId): string[] => storedEvents(p, id).map(event => event.text);
+  const resultOf = (id: SessionId): string | undefined =>
+    storedEvents(p, id).find(event => event.kind === 'tool_result')?.text;
+  const rerunAgents = async () => unwrap(await rerunRedaction(p, env(), { makeRunner: () => engine }));
+  const holds = (word: string): boolean => readdirSync(join(p.root, NAMES.dataDir), { recursive: true, withFileTypes: true })
+    .some(found => found.isFile() && readFileSync(join(found.parentPath, found.name)).includes(word));
+
+  /** Run with a spy on `openSync`, and say whether the run opened the file of `path`, by any way to its folder. */
+  async function opens(path: string, act: () => Promise<unknown>): Promise<boolean> {
+    const opened = vi.spyOn(fs, 'openSync');
+    syncBuiltinESMExports();
+    try {
+      await act();
+      return opened.mock.calls.some(([file]) => String(file).endsWith(basename(path)));
+    } finally {
+      opened.mockRestore();
+      syncBuiltinESMExports();
+    }
+  }
+
+  const decision = (): { agents: Record<string, unknown>; off: string[] } =>
+    JSON.parse(readFileSync(storePath(p, AGENTS_PATH), 'utf8')) as { agents: Record<string, unknown>; off: string[] };
+  const putDecision = (value: object): void => writeFileSync(storePath(p, AGENTS_PATH), JSON.stringify(value), { mode: 0o600 });
+  const turnOffCodex = (): void => putDecision({ ...decision(), off: ['codex'] });
+
+  /** The reader of Codex, with each source changed by `change`. */
+  function codexSources(change: (source: FormSource, call: number) => FormSource) {
+    const real = codex.source;
+    let calls = 0;
+    return vi.spyOn(codex, 'source').mockImplementation((session, key, owner) => {
+      const made = real(session, key, owner);
+      calls += 1;
+      return made.ok ? ok(change(made.value, calls)) : made;
+    });
+  }
+
+  it.each([
+    ['Codex', () => codexFile(1), () => codexId(1)],
+    ['Gemini CLI', () => geminiFile(), geminiId],
+  ])('judges a cut call of %s by the source of its session, so its result goes', async (_name, make, id) => {
+    const path = make();
+    await storeOld([id()]);
+    expect(resultOf(id())).toContain(VALUE);
+    let report: Awaited<ReturnType<typeof rerunAgents>> | undefined;
+
+    expect(await opens(path, async () => { report = await rerunAgents(); })).toBe(true);
+
+    expect(report).toMatchObject({ sessions: 1, sourceMode: 'source' });
+    expect(report).not.toHaveProperty('cut');
+    expect(resultOf(id())).toBe(LISTED_FILE_DROP);
+    expect(holds(VALUE)).toBe(false);
+  });
+
+  it.each([
+    ['Codex', (output: string) => codexFile(1, 'ls src', output), () => codexId(1)],
+    ['Gemini CLI', (output: string) => geminiFile('ls src', output), geminiId],
+  ])('leaves no part of a secret that the size limit of a stored result of %s split', async (_name, make, id) => {
+    const token = ['gh', 'p_', 'Ab1Cd2Ef3Gh4Ij5Kl6', 'Mn7Op8Qr9St0Uv1Wx2'].join('');
+    const full = `${'a '.repeat(990)}${token}`;
+    make(full);
+    const asIs: RedactionRunner = {
+      redact: (text, cap) => Promise.resolve(ok({ text: text.slice(0, cap), redactions: 0, truncated: text.length > cap })),
+      close: () => undefined,
+    };
+    await storeOld([id()], asIs);
+    expect(holds(token.slice(0, 16))).toBe(true);
+
+    await rerunAgents();
+
+    expect(resultOf(id()) === unwrap(redactText(full, 2_000)).text).toBe(true);
+    expect(holds(token.slice(0, 12))).toBe(false);
+  });
+
+  it.each([
+    'the agent off', 'no entry for the agent', 'a managed project', 'no install record', 'a file that Git tracks',
+    'a session of another project', 'no source file',
+  ] as const)('judges the stored text with %s', async mode => {
+    if (mode === 'a file that Git tracks') codexHome = join(p.root, 'codex-home');
+    const path = codexFile(1);
+    await storeOld([codexId(1)]);
+    const before = texts(codexId(1));
+    if (mode === 'the agent off') turnOffCodex();
+    if (mode === 'no entry for the agent') putDecision({ ...decision(), agents: {} });
+    if (mode === 'a managed project') {
+      const bytes = projectBytes().replace(/\}$/u, ',"managed":true}');
+      writeFileSync(join(p.root, NAMES.dataDir, NAMES.project), bytes, { mode: 0o600 });
+    }
+    if (mode === 'no install record') rmSync(join(p.root, NAMES.dataDir, NAMES.archiveDir, NAMES.install));
+    if (mode === 'a file that Git tracks') runGit(p.root, ['add', '-f', path]);
+    if (mode === 'a session of another project') {
+      const other = join(home, 'other');
+      mkdirSync(other);
+      initGitRepo(other);
+      codexFile(1, HIDDEN, `KEY ${VALUE}`, other);
+    }
+    if (mode === 'no source file') rmSync(path);
+
+    const opened = await opens(path, async () => {
+      expect(await rerunAgents()).toMatchObject({ sessions: 1, cut: [{ sessionId: codexId(1), calls: 1 }] });
+    });
+
+    expect(texts(codexId(1))).toEqual(before);
+    // The start of a session file says its folder, so that one is opened. Its rows are not used.
+    expect(opened).toBe(mode === 'a session of another project');
+  });
+
+  it('reads no further once the agent goes off after the first part of a source', async () => {
+    codexFile(1);
+    await storeOld([codexId(1)]);
+    const before = texts(codexId(1));
+    let reads = 0;
+    codexSources(source => ({
+      ...source,
+      open: offsets => {
+        const read = unwrap(source.open(offsets));
+        const whole = unwrap(read.next());
+        return ok({
+          fromStart: read.fromStart,
+          next: () => {
+            reads += 1;
+            if (reads > 1) return ok({ ...whole, rows: whole.rows.slice(1), done: true });
+            turnOffCodex();
+            return ok({ ...whole, rows: whole.rows.slice(0, 1), done: false });
+          },
+        });
+      },
+    }));
+
+    await rerunAgents();
+
+    expect(reads).toBe(1);
+    expect(texts(codexId(1))).toEqual(before);
+  });
+
+  it('opens no source of a later session once the agent is off', async () => {
+    codexFile(1);
+    codexFile(2);
+    await storeOld([codexId(1), codexId(2)]);
+    const made = codexSources(source => ({
+      ...source,
+      open: offsets => {
+        const read = unwrap(source.open(offsets));
+        return ok({ fromStart: read.fromStart, next: () => { const chunk = read.next(); turnOffCodex(); return chunk; } });
+      },
+    }));
+
+    await rerunAgents();
+
+    expect(made).toHaveBeenCalledTimes(1);
+    expect([resultOf(codexId(1)) === LISTED_FILE_DROP, resultOf(codexId(2)) === LISTED_FILE_DROP].toSorted())
+      .toEqual([false, true]);
+  });
+
+  it('lists the sessions of the agents one time for a run', async () => {
+    codexFile(1);
+    codexFile(2);
+    await storeOld([codexId(1), codexId(2)]);
+    const listed = vi.spyOn(codex, 'list');
+
+    expect(await rerunAgents()).toMatchObject({ sessions: 2 });
+
+    expect(listed).toHaveBeenCalledTimes(1);
+    expect([resultOf(codexId(1)), resultOf(codexId(2))]).toEqual([LISTED_FILE_DROP, LISTED_FILE_DROP]);
+  });
+
+  it('lists nothing for a store with sessions of Claude Code only', async () => {
+    codexFile(1);
+    captureIndexed(p, SESSION, ['forgetword one']);
+    const header = unwrap(findHeader(p, SESSION));
+    unwrap(writeHeader(p, { ...header, redaction: { rules: 'fixture', version: 0 }, redaction_floor: 0 }));
+    const listed = vi.spyOn(codex, 'list');
+
+    expect(await rerunAgents()).toMatchObject({ sessions: 1 });
+
+    expect(listed).not.toHaveBeenCalled();
+  });
+
+  it('lists nothing when the caller can not read', () => {
+    codexFile(1);
+    const listed = vi.spyOn(codex, 'list');
+
+    expect(formSourceLocator(p, { env: env() })(codexId(1), () => false).ok).toBe(false);
+    expect(listed).not.toHaveBeenCalled();
+    expect(formSourceLocator(p, { env: env() })(codexId(1), () => true).ok).toBe(true);
+    expect(listed).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['its reader throws', 'a read of it throws', 'its file is above a limit', 'its database is busy'] as const)(
+    'gives the next session its source when one session fails because %s', async fault => {
+      codexFile(1);
+      codexFile(2);
+      await storeOld([codexId(1), codexId(2)]);
+      const real = codex.source;
+      let calls = 0;
+      vi.spyOn(codex, 'source').mockImplementation((session, key, owner) => {
+        calls += 1;
+        const made = real(session, key, owner);
+        if (calls > 1 || !made.ok) return made;
+        if (fault === 'its reader throws') throw new Error('invented');
+        if (fault === 'its database is busy') return err('LOCK_BUSY');
+        if (fault === 'its file is above a limit') return err('INPUT_TOO_LARGE');
+        return ok({ ...made.value, open: () => { throw new Error('invented'); } });
+      });
+
+      expect(await rerunAgents()).toMatchObject({ sessions: 2, cut: [{ calls: 1 }] });
+
+      expect([resultOf(codexId(1)) === LISTED_FILE_DROP, resultOf(codexId(2)) === LISTED_FILE_DROP].toSorted())
+        .toEqual([false, true]);
+    });
+
+  it('gives the sessions of the other agents their source when the list of one agent fails', async () => {
+    codexFile(1);
+    geminiFile();
+    await storeOld([codexId(1), geminiId()]);
+    vi.spyOn(gemini, 'list').mockImplementation(() => { throw new Error('invented'); });
+
+    expect(await rerunAgents()).toMatchObject({ sessions: 2, cut: [{ sessionId: geminiId(), calls: 1 }] });
+
+    expect(resultOf(codexId(1))).toBe(LISTED_FILE_DROP);
+    expect(resultOf(geminiId())).toContain(VALUE);
+  });
+
+  it('finds a session whose files give it no id of its own, by the note of the scan', async () => {
+    geminiFile();
+    geminiFile(HIDDEN, `KEY ${VALUE}`, 'session-2026-12-29T09-01-6f3fa78d.jsonl');
+    await storeOld([geminiId()]);
+
+    await rerunAgents();
+
+    expect(resultOf(geminiId())).toBe(LISTED_FILE_DROP);
+  });
+
+  it('changes no stored text, no seq and no key when the source holds other text now', async () => {
+    const path = codexFile(1, 'ls src', 'the stored text');
+    await storeOld([codexId(1)]);
+    const rows = () => storedEvents(p, codexId(1)).map(event => [event.seq, event.source_uid, event.text]);
+    const before = rows();
+    writeFileSync(path, readFileSync(path, 'utf8').replaceAll('ls src', 'ls lib').replaceAll('the stored text', 'another text')
+      .replaceAll('Invented request.', 'Another request.'));
+
+    expect(await rerunAgents()).toMatchObject({ sessions: 1 });
+
+    expect(rows()).toEqual(before);
+  });
+
+  it('gives a session of `archive add` no source of a reader', async () => {
+    codexFile(1);
+    const sent = Buffer.from([
+      { archive: 1, agent: 'my-agent', session: thread(1), folder: p.root }, { kind: 'prompt', text: 'Invented request.' },
+    ].map(line => `${JSON.stringify(line)}\n`).join(''));
+    expect(await addSession(p, sent, { env: {}, makeRunner: () => engine })).toMatchObject({ outcome: 'stored' });
+    const added = unwrap(sessionIdFor('add', 'my-agent' as AgentKey, thread(1)));
+    const made = vi.spyOn(codex, 'source');
+    const locate = formSourceLocator(p, { env: env() });
+
+    expect(locate(added).ok).toBe(false);
+    expect(made).not.toHaveBeenCalled();
+    expect(locate(codexId(1)).ok).toBe(true);
   });
 });

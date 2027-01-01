@@ -43,7 +43,7 @@ updated: 2027-01-01
 ## Overview
 The archive stores sessions of agents other than Claude Code. A **reader** (or `archive add`) turns an agent's session into an internal **form**; `ingestSession` writes it to the store. Claude Code has its own parser, and the ingest refuses `claude-code`.
 
-`archive add` and the scan of the capture worker call the ingest. Active in `AGENT_TABLE`: Claude Code, Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. The other rows are `active: false`. `redact --rerun` accepts a `formSources` locator that nothing passes yet, so it judges a session of another agent from its stored text only. With no other agent on the machine (`otherAgentHere` in `install/join-agents.ts`), `init`, the worker and `doctor` write and say nothing about other agents; only `agents.json` in the project records the yes.
+`archive add` and the scan of the capture worker call the ingest. Active in `AGENT_TABLE`: Claude Code, Codex, Pi, Kimi Code, Qwen Code and Gemini CLI. The other rows are `active: false`. `redact --rerun` reads the source of such a session only in a stand-alone project (`formSourceLocator`, `scan.ts`), else its stored text. With no other agent on the machine (`otherAgentHere` in `install/join-agents.ts`), `init`, the worker and `doctor` write and say nothing about other agents; only `agents.json` in the project records the yes.
 
 ## System Context: from a row to the store
 Paths are under `packages/archive/src`.
@@ -256,7 +256,7 @@ ARCHIVE_PROOF=1 npx vitest run --config vitest.probe.config.ts packages/cli/test
 - **KB-AP-9**: with no known agent, rerun treats every call strictly and still applies the later-output rule.
 - **KB-AP-12**: an ingest error can also come from a damaged `held.jsonl`. `status` should count `held` and `over-limit`; `doctor` should name a damaged file and stored sessions that are likely copies (`planForget` gives `likely`).
 - For `add --held`: append `{v:1, let_in}` with `appendHeld` under the main lock, then read again.
-- For a scan: pass `runner` (replace a spent one), `consent`, `notes`, `indexer`; for rerun, pass `formSources` in `maintenance.ts` under `sourceGuard`; the source must yield the same session id.
+- For a scan: pass `runner` (replace a spent one), `consent`, `notes`, `indexer`; for rerun, `maintenance.ts` passes `formSourceLocator` under `sourceGuard`; the source must yield the same session id.
 - The docs do not yet tell of native ids, copy lines, the judgement of tool pairs, cut lines, or that Codex prompts are never `typed` and some outputs are always dropped.
 
 ## Key Files

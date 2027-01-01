@@ -2,6 +2,8 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
 import { addSession as send, letInSession as letIn } from './agents/add.js';
 import type { AddOptions, AddReport, LetInOptions, LetInReport } from './agents/add.js';
+import { formSourceLocator } from './agents/scan.js';
+import { activeVariables } from './agents/table.js';
 import { readConsent } from './capture/consent.js';
 import { forgetSessions } from './forget.js';
 import type { ForgetPlanned, ForgetReport } from './forget.js';
@@ -19,8 +21,8 @@ export interface ReindexReport {
   readonly generation: number;
 }
 
-/** The variables for source lookup and consent. */
-const ENV_KEYS = [NAMES.claudeConfigDirEnv, 'HOME', NAMES.consentFileEnv] as const;
+/** The variables for source lookup and consent, with the ones that move the sessions of another agent. */
+const ENV_KEYS: readonly string[] = [NAMES.claudeConfigDirEnv, 'HOME', NAMES.consentFileEnv, ...activeVariables()];
 
 /** Take only the values that the rerun reads. */
 function parseEnv(input: unknown): Result<NodeJS.ProcessEnv> {
@@ -53,7 +55,10 @@ export function reindex(p: ProjectRef): Result<ReindexReport> {
   return replaceIndex(p);
 }
 
-/** `redact --rerun` (contract 7.3). The sources are the Claude Code folder that `env` names. */
+/**
+ * `redact --rerun` (contract 7.3). The sources are the Claude Code folder that `env` names and, in a stand-alone
+ * project, the sessions of other agents that a scan would read. A managed project gets no source of another agent.
+ */
 export async function rerunRedaction(
   p: ProjectRef, env: unknown, options: Pick<RerunOptions, 'makeRunner'> = {},
 ): Promise<Result<RerunReport>> {
@@ -65,7 +70,7 @@ export async function rerunRedaction(
     const standalone = standaloneWorkerProject(p);
     if (!standalone.ok) return rerun(p, options);
     return rerun(p, {
-      ...options, sources: sourceLocator(p, parsed.value),
+      ...options, sources: sourceLocator(p, parsed.value), formSources: formSourceLocator(p, { env: parsed.value }),
       sourceGuard: { managed: false, current: () => recheckProject(standalone.value).ok },
     });
   }
