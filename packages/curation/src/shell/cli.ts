@@ -64,12 +64,12 @@ function refuse(p: ProjectRef | undefined, failed: Extract<ShellResult<never>, {
 
 function execute<Args, Report>(
   descriptor: CommandDescriptor<Args, Report>, rest: readonly string[], p: ProjectRef, options: CommandOptions | undefined,
-  print: (report: Report) => Printed,
+  print: (report: Report, args: Args) => Printed,
 ): ShellResult<Printed> {
   const args = descriptor.parse(rest);
   if (!args.ok) return args;
   const report = descriptor.run(p, args.value, options);
-  return report.ok ? { ok: true, value: print(report.value) } : report;
+  return report.ok ? { ok: true, value: print(report.value, args.value) } : report;
 }
 
 async function dispatch(sub: CurationSubcommand, rest: readonly string[], p: ProjectRef, deps: CliDeps): Promise<ShellResult<Printed>> {
@@ -79,7 +79,8 @@ async function dispatch(sub: CurationSubcommand, rest: readonly string[], p: Pro
       const notice = report.installed ? curatorNotice(p, deps.archive ?? realArchive) : undefined;
       return printed([formatStatus(report), notice].filter(Boolean).join('\n'));
     });
-    case 'list': return execute(commands.list, rest, p, options, report => printed(formatList(report)));
+    case 'list': return execute(commands.list, rest, p, options, (report, args) =>
+      printed(args.json ? JSON.stringify(report, null, 2) : formatList(report)));
     case 'show': return execute(commands.show, rest, p, options, report => printed(formatShow(report)));
     case 'purge': return execute(commands.purge, rest, p, options, report => printed(formatPurge(report)));
     case 'pin': return execute(commands.pin, rest, p, options, report => printed(formatMutation(report)));

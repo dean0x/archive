@@ -7,10 +7,10 @@ import {
 } from '../core/report.js';
 import type {
   CitationView, CuratorStatus, ForgetResume, ItemCitation, ListNote, Listing, ListReport, MutationName, MutationReport,
-  PromoteReport, PurgeCommandReport, ReviewDate, ShowReport, SourceSummary, StateCount, StatusReport, WaitReason,
+  PromoteReport, PurgeCommandReport, RemovedNote, ReviewDate, ShowReport, SourceSummary, StateCount, StatusReport, WaitingNote, WaitReason,
 } from '../core/report.js';
 import { freeActivePlace, isTyped, MAX_ACTIVE, MAX_ACTIVE_PER_TYPE } from '../core/rules.js';
-import type { ItemCounts } from '../core/rules.js';
+import type { ItemCounts, RuleItem } from '../core/rules.js';
 import type { Runner } from '../core/runners.js';
 import { nextReview } from '../core/schedule.js';
 import { parseItemId } from '../core/schema.js';
@@ -32,9 +32,9 @@ import { curatorStatus } from './runner-choice.js';
 import type { ReadArchive } from './runner-choice.js';
 import {
   applyUserMutation, countGoneSources, countReadyLooks, countReviewable, loadItems, readBudgets, readCitations, readCounts,
-  readIdentity, readNotices, readParked, readReviewChanges, readRunnerWait, readStateCounts, readWaitingText, replacementSourcesIn,
+  readGraves, readIdentity, readNotices, readParked, readReviewChanges, readRunnerWait, readStateCounts, readWaitingText, replacementSourcesIn,
 } from './store.js';
-import type { StoreBudgets, StoredItem } from './store.js';
+import type { Buried, StoreBudgets, StoredItem } from './store.js';
 import { readReplacementAge, storedEntry } from './worker-facts.js';
 
 /**
@@ -213,18 +213,39 @@ interface StoredView {
   readonly citations: Listing<ItemCitation>;
 }
 
+export interface ListArgs {
+  readonly part: 'default' | 'waiting' | 'removed';
+  readonly json: boolean;
+}
+
+const LIST_FLAGS = ['--waiting', '--removed', '--json'];
+
+function parseListArgs(input: unknown): ShellResult<ListArgs> {
+  if (!Array.isArray(input) || input.length > LIST_FLAGS.length) return err('BAD_INPUT');
+  const flags: readonly unknown[] = input;
+  if (flags.some(flag => !LIST_FLAGS.some(allowed => allowed === flag)) || new Set(flags).size !== flags.length) {
+    return err('BAD_INPUT');
+  }
+  const waiting = flags.includes('--waiting');
+  const removed = flags.includes('--removed');
+  if (waiting && removed) return err('BAD_INPUT');
+  const part = waiting ? 'waiting' : removed ? 'removed' : 'default';
+  return ok({ part, json: flags.includes('--json') });
+}
+
 interface ListSnapshot {
   readonly notes: readonly StoredView[];
+  readonly graves: readonly Buried[];
   readonly counts: ItemCounts;
 }
 
-function readList(store: Store, deadline: StoreDeadline): ShellResult<ListSnapshot> {
+function readList(store: Store, deadline: StoreDeadline, removed: boolean): ShellResult<ListSnapshot> {
   return withTx(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
     const counts = readCounts(tx);
     if (!counts.ok) return counts;
-    const loaded = loadItems(tx, "i.state IN ('active', 'candidate')", []);
+    const loaded = loadItems(tx, removed ? "i.state NOT IN ('active', 'candidate')" : "i.state IN ('active', 'candidate')", []);
     if (!loaded.ok) return loaded;
     const notes: StoredView[] = [];
     for (const item of loaded.value) {
@@ -232,16 +253,19 @@ function readList(store: Store, deadline: StoreDeadline): ShellResult<ListSnapsh
       if (!citations.ok) return citations;
       notes.push({ item, citations: citations.value });
     }
-    return ok({ notes, counts: counts.value });
+    const graves = removed ? readGraves(tx) : ok([]);
+    return graves.ok ? ok({ notes, graves: graves.value, counts: counts.value }) : graves;
   });
 }
 
-function listSources(p: ProjectRef, { item, citations }: StoredView, archive: CommandArchive): SourceSummary {
-  const ids = item.sources.filter(({ gone }) => !gone).map(({ sessionId }) => sessionId);
-  const origins = item.fields.type === 'wish' && ids.length > 0 ? archive.sessionOrigins(p, ids) : undefined;
+function listSources(
+  p: ProjectRef, { fields, sources }: Pick<RuleItem, 'fields' | 'sources'>, citations: readonly ItemCitation[], archive: CommandArchive,
+): SourceSummary {
+  const ids = sources.filter(({ gone }) => !gone).map(({ sessionId }) => sessionId);
+  const origins = fields.type === 'wish' && ids.length > 0 ? archive.sessionOrigins(p, ids) : undefined;
   let lastAtMs = -Infinity;
   let typedAtMs = -Infinity;
-  for (const link of citations.shown) {
+  for (const link of citations) {
     if (link.gone) continue;
     const resolved = archive.resolveCitation(p, citationOf(link));
     if (!resolved.ok || 'deleted' in resolved.value) continue;
@@ -269,24 +293,36 @@ function waitsFor(item: StoredItem, snapshot: ListSnapshot): WaitReason {
     ? 'a free place' : 'the second look';
 }
 
-function listReport(p: ProjectRef, snapshot: ListSnapshot, archive: CommandArchive): ListReport {
+function listReport(p: ProjectRef, snapshot: ListSnapshot, archive: CommandArchive, onlyWaiting: boolean): ListReport {
   const active: ListNote[] = [];
-  const waiting: ListReport['waiting'][number][] = [];
+  const waiting: WaitingNote[] = [];
   for (const note of snapshot.notes) {
-    const view = { item: viewItem(note.item), sources: listSources(p, note, archive) };
+    if (onlyWaiting && note.item.state === 'active') continue;
+    const view = { item: viewItem(note.item), sources: listSources(p, note.item, note.citations.shown, archive) };
     if (note.item.state === 'active') active.push(view);
     else waiting.push({ ...view, waitsFor: waitsFor(note.item, snapshot), replaces: note.item.replaces });
   }
-  return { active, waiting };
+  return onlyWaiting ? { waiting } : { active, waiting };
 }
 
-export const listCommand: CommandDescriptor<NoArgs, ListReport> = Object.freeze({
+function removedReport(p: ProjectRef, snapshot: ListSnapshot, archive: CommandArchive): ListReport {
+  const removed: RemovedNote[] = snapshot.notes.map(({ item, citations }) =>
+    ({ item: viewItem(item), sources: listSources(p, item, citations.shown, archive) }));
+  for (const { id, fields, sources, ...grave } of snapshot.graves) {
+    removed.push({ ...grave, item: { id, ...fields }, sources: listSources(p, { fields, sources }, grave.citations, archive) });
+  }
+  return { removed };
+}
+
+export const listCommand: CommandDescriptor<ListArgs, ListReport> = Object.freeze({
   name: 'list',
-  parse: parseNoArgs,
-  run: (p: ProjectRef, _args: NoArgs, options?: CommandOptions): ShellResult<ListReport> => {
+  parse: parseListArgs,
+  run: (p: ProjectRef, args: ListArgs, options?: CommandOptions): ShellResult<ListReport> => {
     const deps = depsOf(options);
-    const snapshot = withStore(p, deps, readList, 'read');
-    return snapshot.ok ? ok(listReport(p, snapshot.value, deps.archive)) : snapshot;
+    const snapshot = withStore(p, deps, (store, deadline) => readList(store, deadline, args.part === 'removed'), 'read');
+    if (!snapshot.ok) return snapshot;
+    return ok(args.part === 'removed' ? removedReport(p, snapshot.value, deps.archive)
+      : listReport(p, snapshot.value, deps.archive, args.part === 'waiting'));
   },
 });
 

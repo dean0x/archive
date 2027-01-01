@@ -4,10 +4,10 @@ import { DAILY_USAGE_UNAVAILABLE } from './daily-budget.js';
 import type { DailyUsage } from './daily-budget.js';
 import type { ConflictReason } from './promote.js';
 import { ITEM_STATES } from './rules.js';
-import type { ItemState, RuleItem } from './rules.js';
+import type { ItemLook, ItemSource, ItemState, RuleItem } from './rules.js';
 import { ITEM_LABELS, ITEM_TYPES, itemCountsByType } from './schema.js';
 import { EXTRACT_AGE_MS } from './schedule.js';
-import type { ItemType } from './schema.js';
+import type { ItemFields, ItemType } from './schema.js';
 import type { PendingText } from './session-entries.js';
 
 /** A bounded list: the newest entries and the size of the whole set. */
@@ -384,10 +384,21 @@ export interface WaitingNote extends ListNote {
   readonly replaces: string | null;
 }
 
-export interface ListReport {
+export type RemovedNote = ListNote | {
+  readonly item: { readonly id: string } & ItemFields;
+  readonly sources: SourceSummary;
+  readonly citations: readonly ItemCitation[];
+  readonly graveId: number;
+  readonly replaces: string | null;
+  readonly removedAtMs: number;
+  readonly reason: string;
+};
+
+export type ListReport = {
   readonly active: readonly ListNote[];
   readonly waiting: readonly WaitingNote[];
-}
+} | { readonly waiting: readonly WaitingNote[] }
+  | { readonly removed: readonly RemovedNote[] };
 
 function sourceSummary({ sessions, lastAtMs, typedAtMs }: SourceSummary): string {
   if (typedAtMs !== null) return `You said it on ${REVIEW_DATE.format(typedAtMs)}.`;
@@ -395,12 +406,20 @@ function sourceSummary({ sessions, lastAtMs, typedAtMs }: SourceSummary): string
   return lastAtMs === null ? `${count}.` : `${count}, last on ${REVIEW_DATE.format(lastAtMs)}.`;
 }
 
-const noteLine = ({ item }: ListNote, label = ''): string => `  ${itemCode(item.id)}  ${label}${item.line}`;
+const noteLine = ({ item }: ListNote | RemovedNote, label = ''): string => `  ${itemCode(item.id)}  ${label}${item.line}`;
 
 export function formatList(report: ListReport): string {
   const lines: string[] = [];
+  if ('removed' in report) {
+    if (report.removed.length === 0) return 'There are no removed curation notes.';
+    return ['Removed (not sent to sessions)', ...report.removed.flatMap(note => [
+      noteLine(note, `${ITEM_LABELS[note.item.type]}: `),
+      `        ${sourceSummary(note.sources)}`,
+    ])].join('\n');
+  }
+  const active = 'active' in report ? report.active : [];
   for (const type of ITEM_TYPES) {
-    const notes = report.active.filter(({ item }) => item.type === type);
+    const notes = active.filter(({ item }) => item.type === type);
     if (notes.length > 0) lines.push(ITEM_LABELS[type]);
     for (const note of notes) lines.push(noteLine(note), `        ${sourceSummary(note.sources)}`);
   }
@@ -411,8 +430,8 @@ export function formatList(report: ListReport): string {
       `        ${sourceSummary(note.sources)}${replace} Waits for ${note.waitsFor}. ` +
       `Send it to sessions: archive curation accept ${itemCode(note.item.id)}`);
   }
-  if (lines.length === 0) return 'There are no curation notes.';
-  const first = ITEM_TYPES.flatMap(type => report.active.filter(({ item }) => item.type === type))[0];
+  if (lines.length === 0) return 'active' in report ? 'There are no curation notes.' : 'There are no waiting curation notes.';
+  const first = ITEM_TYPES.flatMap(type => active.filter(({ item }) => item.type === type))[0];
   if (first !== undefined) {
     const code = itemCode(first.item.id);
     lines.push('', `Remove a note: archive curation retire ${code}     Details: archive curation show ${code}`);
@@ -445,6 +464,7 @@ export type StoredItemInput = RuleItem & {
   readonly revision: number;
   readonly updatedAtMs: number;
   readonly lastUsedAtMs: number | null;
+  readonly contradictionSessions?: readonly string[];
 };
 
 export interface ItemView {
@@ -461,6 +481,10 @@ export interface ItemView {
   readonly activeSinceMs: number | null;
   readonly updatedAtMs: number;
   readonly lastUsedAtMs: number | null;
+  readonly look: ItemLook;
+  readonly replaces: string | null;
+  readonly sources: readonly ItemSource[];
+  readonly contradictionSessions: readonly string[];
 }
 
 export interface ShowReport {
@@ -488,6 +512,8 @@ export function viewItem(item: StoredItemInput): ItemView {
     id: item.id, state: item.state, type: fields.type, pinned: item.pinned, title: fields.title, line: fields.line,
     body: fields.body, why: fields.why, revision: item.revision, createdAtMs: item.createdAtMs,
     activeSinceMs: item.activeSinceMs, updatedAtMs: item.updatedAtMs, lastUsedAtMs: item.lastUsedAtMs,
+    look: item.look ?? 'none', replaces: item.replaces ?? null, sources: item.sources,
+    contradictionSessions: item.contradictionSessions ?? [],
   });
 }
 

@@ -72,3 +72,29 @@ it('omits empty groups and describes each reason a note waits', async () => {
 it('prints one sentence for an empty store', async () => {
   expect(await list(createRig())).toEqual({ exitCode: 0, stderr: [], stdout: ['There are no curation notes.'] });
 });
+
+it('selects one part and preserves note fields and full ids in JSON', async () => {
+  const rig = createRig();
+  write(rig, [noSource('active', 'wish', 'Use a small box.'),
+    noSource('waiting', 'lesson', 'Use a blue box.', { state: 'candidate', activeSinceMs: null, look: 'wait' }),
+    noSource('removed', 'pitfall', 'Keep loose clips away.', { state: 'retired', activeSinceMs: null }),
+    noSource('buried', 'lesson', 'Use a top shelf.', { state: 'candidate', activeSinceMs: null })]);
+  write(rig, [{ kind: 'bury', itemId: itemId('buried'), reason: 'A free place was necessary.' }]);
+
+  expect((await list(rig, '--waiting')).stdout[0]).toContain('Waiting (not sent to sessions)');
+  expect((await list(rig, '--removed')).stdout[0]).toContain('Keep loose clips away.');
+  expect(await list(rig, '--waiting', '--removed')).toMatchObject({ exitCode: 1 });
+  const all = await list(rig, '--json');
+  expect(JSON.parse(all.stdout[0] ?? 'null')).toEqual({
+    active: [expect.objectContaining({ item: expect.objectContaining({ id: itemId('active'), look: 'none', body: 'Body active' }) })],
+    waiting: [expect.objectContaining({ item: expect.objectContaining({ id: itemId('waiting'), look: 'wait' }) })],
+  });
+  const waiting = await list(rig, '--json', '--waiting');
+  expect(JSON.parse(waiting.stdout[0] ?? 'null')).toEqual({ waiting: [expect.objectContaining({ waitsFor: 'a new event' })] });
+  const removed = await list(rig, '--removed', '--json');
+  expect(JSON.parse(removed.stdout[0] ?? 'null')).toEqual({ removed: expect.arrayContaining([
+    expect.objectContaining({ item: expect.objectContaining({ id: itemId('removed'), state: 'retired' }) }),
+    expect.objectContaining({ item: expect.objectContaining({ id: itemId('buried'), line: 'Use a top shelf.' }),
+      reason: 'A free place was necessary.', removedAtMs: rig.time.now }),
+  ]) });
+});

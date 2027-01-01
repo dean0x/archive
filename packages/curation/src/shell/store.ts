@@ -1282,39 +1282,59 @@ function restoreChain(tx: ReadTx, item: RuleItem, counts: ItemCounts, nowMs: num
     deprecated: active.value.map(other => ({ ...other, state: 'deprecated' as const })) }) : restored;
 }
 
-/** A buried item: the fields of its newest graveyard copy and the source links that the copy kept. */
-interface Buried {
+/** A graveyard copy with its source links. */
+export interface Buried {
+  readonly id: ItemId;
   readonly replaces: ItemId | null;
   readonly graveId: number;
   readonly fields: ItemFields;
   readonly sources: readonly ItemSource[];
-  readonly evidence: readonly Citation[];
+  readonly citations: readonly (Citation & { readonly gone: boolean })[];
+  readonly reason: string;
+  readonly removedAtMs: number;
 }
 
-function newestGrave(tx: ReadTx, itemId: ItemId): ShellResult<Buried | undefined> {
-  const row = tx.get(`SELECT id, type, title, line, body, why, replaces FROM graveyard WHERE item_id = ?
-    ORDER BY removed_ms DESC, id DESC LIMIT 1`, itemId);
-  if (row === undefined) return ok(undefined);
+function readGrave(tx: ReadTx, row: Row): ShellResult<Buried> {
+  const id = parseItemId(row.item_id);
   const graveId = int(row, 'id');
+  const removedAtMs = int(row, 'removed_ms');
+  const reason = text(row, 'reason');
   const fields = fieldsOf(row);
   const replaces = replacementOf(row);
-  if (graveId === undefined || replaces === undefined) return damaged();
+  if (!id.ok || graveId === undefined || removedAtMs === undefined || reason === undefined || replaces === undefined) return damaged();
   if (!fields.ok) return fields;
   const links = tx.all('SELECT session_id, seq, gone FROM graveyard_sources WHERE graveyard_id = ? ORDER BY session_id, seq LIMIT ?',
     graveId, MAX_DELTA_CITATIONS + 1);
   if (links.length > MAX_DELTA_CITATIONS) return curationErr('CURATION_LIMIT');
-  const gone = new Map<SessionId, boolean>();
-  const evidence: Citation[] = [];
+  const bySession = new Map<SessionId, boolean>();
+  const citations: Array<Citation & { readonly gone: boolean }> = [];
   for (const link of links) {
     const sessionId = sessionOf(link.session_id);
     const seq = int(link, 'seq');
-    const flagged = flag(link, 'gone');
-    if (sessionId === undefined || seq === undefined || flagged === undefined) return damaged();
-    gone.set(sessionId, (gone.get(sessionId) ?? false) || flagged);
-    evidence.push({ sessionId, seq });
+    const gone = flag(link, 'gone');
+    if (sessionId === undefined || seq === undefined || gone === undefined) return damaged();
+    bySession.set(sessionId, (bySession.get(sessionId) ?? false) || gone);
+    citations.push({ sessionId, seq, gone });
   }
-  const sources = [...gone].map(([sessionId, isGone]) => ({ sessionId, gone: isGone }));
-  return ok({ graveId, fields: fields.value, sources, evidence, replaces });
+  const sources = [...bySession].map(([sessionId, gone]) => ({ sessionId, gone }));
+  return ok({ id: id.value, graveId, fields: fields.value, sources, citations, replaces, removedAtMs, reason });
+}
+
+export function readGraves(tx: ReadTx): ShellResult<readonly Buried[]> {
+  const rows = tx.all('SELECT * FROM graveyard ORDER BY removed_ms DESC, id DESC LIMIT ?', MAX_GRAVEYARD_ROWS + 1);
+  if (rows.length > MAX_GRAVEYARD_ROWS) return curationErr('CURATION_LIMIT');
+  const graves: Buried[] = [];
+  for (const row of rows) {
+    const grave = readGrave(tx, row);
+    if (!grave.ok) return grave;
+    graves.push(grave.value);
+  }
+  return ok(graves);
+}
+
+export function newestGrave(tx: ReadTx, itemId: ItemId): ShellResult<Buried | undefined> {
+  const row = tx.get('SELECT * FROM graveyard WHERE item_id = ? ORDER BY removed_ms DESC, id DESC LIMIT 1', itemId);
+  return row === undefined ? ok(undefined) : readGrave(tx, row);
 }
 
 /**
@@ -1328,7 +1348,8 @@ function restoreBuried(
   const grave = newestGrave(tx, request.itemId);
   if (!grave.ok) return grave;
   if (grave.value === undefined) return err('NOT_FOUND');
-  const { graveId, fields, sources, evidence, replaces } = grave.value;
+  const { graveId, fields, sources, citations, replaces } = grave.value;
+  const evidence = citations.map(({ sessionId, seq }) => ({ sessionId, seq }));
   const buried: RuleItem = {
     id: request.itemId, state: 'retired', fields, pinned: false, createdAtMs: request.nowMs, activeSinceMs: null, sources, replaces,
   };
