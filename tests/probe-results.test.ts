@@ -169,11 +169,13 @@ describe('the reader code of a pass', () => {
   });
 
   it('fails for an agent with no reader', () => {
-    expect(() => readerCode('crush', src)).toThrow('crush has no reader module');
+    expect(() => readerCode('copilot-cli', src)).toThrow('copilot-cli has no reader module');
   });
 
-  it('reads the code of the readers of OpenCode and Goose, whose rows are not active yet', () => {
-    for (const key of ['opencode', 'goose'] as const) expect(readerCode(key)).toMatch(/^[0-9a-f]{64}$/u);
+  it('reads the code of the readers with a probe whose rows are not active yet', () => {
+    for (const key of ['opencode', 'goose', 'crush', 'cline', 'aider'] as const) {
+      expect(readerCode(key)).toMatch(/^[0-9a-f]{64}$/u);
+    }
   });
 
   it('reads the code of each active agent with a probe', () => {
