@@ -13,9 +13,9 @@ export type OldCuration = (typeof OLD_CURATIONS)[number];
 
 // A curation package is a library with no program. This one calls it: `<library> worker` runs the note worker,
 // `<library> notes` searches the notes for the word of the lesson of the tests, and `<library> <sub>` runs
-// `curation <sub>` in the folder of the process.
+// `curation <sub>` with the further arguments in the folder of the process.
 const CURATION_PROGRAM = `import { pathToFileURL } from 'node:url';
-const [library, verb] = process.argv.slice(2);
+const [library, verb, ...rest] = process.argv.slice(2);
 const curation = await import(pathToFileURL(library).href);
 if (verb === 'worker') {
   await curation.runCurationWorker();
@@ -24,7 +24,7 @@ if (verb === 'worker') {
   process.stdout.write((found.ok ? found.value : found.error) + '\\n');
   process.exitCode = found.ok ? 0 : 1;
 } else {
-  const result = await curation.runCurationCommand([verb], { cwd: process.cwd() });
+  const result = await curation.runCurationCommand([verb, ...rest], { cwd: process.cwd() });
   for (const line of result.stdout) process.stdout.write(line + '\\n');
   for (const line of result.stderr) process.stderr.write(line + '\\n');
   process.exitCode = result.exitCode;

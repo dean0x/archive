@@ -46,7 +46,8 @@ function installed() {
   /**
    * The report of `doctor`, without the values that differ from one project to the next. The workers of the two hooks
    * run at the same time, so one can log that it met the other. Such a line and the size of the store do not count.
-   * A last line with another code stays in the report.
+   * A last line with another code stays in the report. A lesson worker that looks before the capture worker has made the
+   * archive state ends without a write, so the revision of the note store does not count.
    */
   const doctor = async (): Promise<string> => {
     await workersEnded();
@@ -55,6 +56,7 @@ function installed() {
     return found.stdout.replaceAll(root, 'ROOT').replaceAll(home, 'HOME')
       .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gu, 'ID')
       .replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/gu, 'TIME').replace(/"bytes": \d+/gu, '"bytes": SIZE')
+      .replace(/"revision": \d+/gu, '"revision": COUNT')
       .replace(/"lines": \d+,\s*"last": (?:null|\{\s*"code": "(?:CONCURRENT_CHANGE|LOCK_BUSY)",\s*"sessionId": (?:null|"ID")\s*\})/u, 'QUIET');
   };
   return { run, store, hook, recorded, doctor };

@@ -428,6 +428,16 @@ async function noteWorker(w: World, args: readonly string[]): Promise<Run> {
   return run;
 }
 
+/** A new note waits for a second look, at least 30 minutes later. Here the person accepts it. Returns the notes before and after. */
+async function acceptNote(w: World, curation: readonly string[]): Promise<{ readonly waiting: Run; readonly accepted: Run }> {
+  const waiting = await w.start([...curation, 'notes']).done;
+  const listed = await w.start([...curation, 'list']).done;
+  expect(listed).toMatchObject({ status: 0, stderr: '', stdout: expect.stringContaining(LESSON.title) });
+  const code = /archive curation accept (\S+)/u.exec(listed.stdout)?.[1] ?? 'no code in the list';
+  expect(await w.start([...curation, 'accept', code]).done).toMatchObject({ status: 0, stderr: '' });
+  return { waiting, accepted: await w.start([...curation, 'notes']).done };
+}
+
 describe('old and new versions on one store', () => {
   let released: Released;
   beforeAll(async () => {
@@ -458,7 +468,7 @@ describe('old and new versions on one store', () => {
     const runs = await everyCommand(w, install.bin, codex, 'gamma');
 
     expect(outcomes(runs)).toEqual({ ...outcomes(expected),
-      list: { status: 1, stderr: 'not clean: the search did not finish' },
+      list: { status: 1, stderr: 'not clean: the search did not finish\n' },
       forget: { status: 1, stderr: expect.stringContaining('UNTRUSTED_FILE') },
     });
     expect(health(runs)).toEqual({ ...health(expected), notes: { state: 'refused', check: 'UNTRUSTED_FILE' } });
@@ -486,13 +496,15 @@ describe('old and new versions on one store', () => {
     const old = released.curation[library];
     const { status, stderr } = await w.start([...old, 'status']).done;
     expect(status).toBe(1);
-    expect(stderr).toContain('CURATION_STORE_FOREIGN');
+    expect(stderr).toContain('UNTRUSTED_FILE');
     await w.start([...old, 'worker'], '', {
       [NAMES.internalEnv]: '1', [NAMES.projectRootEnv]: w.root, [NAMES.claudeProjectDirEnv]: w.root,
     }, w.home).done;
     expect(await w.ok(install.bin, 'curation', 'status')).toContain('items: 0');
 
-    await noteWorker(w, [released.program, THIS_CURATION, 'worker']);
+    const curation = [released.program, THIS_CURATION];
+    await noteWorker(w, [...curation, 'worker']);
+    await acceptNote(w, curation);
 
     expect(await w.ok(install.bin, 'notes', 'lantern')).toContain(LESSON.title);
     expect(await w.ok(install.bin, 'curation', 'status')).toContain('items: 1');
@@ -516,11 +528,12 @@ describe('old and new versions on one store', () => {
     await noteWorker(w, [...curation, 'worker']);
 
     const after = await status();
-    const notes = await w.start([...curation, 'notes']).done;
-    expect([first.status, first.stderr, after.status, after.stderr, notes.status, notes.stderr]).toEqual([0, '', 0, '', 0, '']);
-    expect([first.stdout, after.stdout, notes.stdout]).toEqual([
-      expect.stringContaining('items: 0'), expect.stringContaining('items: 1'), expect.stringContaining(LESSON.title),
-    ]);
+    expect([first.status, first.stderr, after.status, after.stderr]).toEqual([0, '', 0, '']);
+    expect([first.stdout, after.stdout]).toEqual([expect.stringContaining('items: 0'), expect.stringContaining('items: 1')]);
+    const { waiting, accepted } = await acceptNote(w, curation);
+    expect([waiting.status, waiting.stderr, accepted.status, accepted.stderr]).toEqual([0, '', 0, '']);
+    expect(waiting.stdout).not.toContain(LESSON.title);
+    expect(accepted.stdout).toContain(LESSON.title);
     expect(damage(w)).toEqual([]);
   }, 120_000);
 
@@ -720,7 +733,7 @@ describe('old and new versions on one store', () => {
     const archive = report(doctor, NAMES.archiveDir);
     expect(health({ doctor: { status: 0, stdout: doctor, stderr: '' } })).toEqual({
       hooks: { missing: [], foreign: [], unresolvable: false }, recall: { mcp: 'registered', cliOnly: false },
-      errorLog: { lines: 0, last: null }, notes: { state: 'open', check: 'ok' },
+      errorLog: { lines: 0, last: null }, notes: { state: 'open', check: 'ok', upgradeNote: 'The store waits for the format 2 upgrade.' },
     });
     const agents = (archive['otherAgents'] as { agents: { agent: string; entry?: Record<string, string> }[] }).agents;
     const entries = agents.filter(one => one.entry !== undefined);
@@ -811,13 +824,12 @@ describe('old and new versions on one store', () => {
     for (const [id, events] of Object.entries(before)) expect(after[id]?.slice(0, events.length)).toEqual(events);
     expect(storedTexts(w)).toContain('rho question after the repair');
 
+    // A read of the notes does not upgrade their store, so 0.3.0 can still use it.
     await w.ok(install.bin, 'curation', 'status');
     install.old('0.3.0');
-    const listed = await w.cli(install.bin, 'forget', '--match', '.');
-    expect(listed).toMatchObject({ status: 1, stderr: 'not clean: the search did not finish' });
-    for (const id of sessionIds(w)) expect(listed.stdout).toContain(id);
+    const listed = await w.ok(install.bin, 'forget', '--match', '.');
+    for (const id of sessionIds(w)) expect(listed).toContain(id);
     expect(await w.add(install.bin, 'run-51', 'added request after the repair')).toMatchObject({ status: 0, stderr: '' });
-    install.update('codex');
     await w.ok(install.bin, 'forget', claudeId(3));
     await workersEnded();
     expect(storedTexts(w)).toContain('added request after the repair');
