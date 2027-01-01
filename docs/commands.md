@@ -118,6 +118,16 @@ Run these commands in the project folder, or in a subfolder of it. The project m
 - With OpenCode or Crush on your machine, the change also writes to the settings of that agent. In a project that used the archive with other agents before, a start of our server in one of them can write these entries too. Goose gets its entry only from `archive init`.
 - The notes and their store do not change.
 
+### Go back to 0.4.0
+
+1. Run `archive uninstall` of 0.5.0 in each project that uses the archive.
+2. Run `npm i -g @dean0x/archive@0.4.0`.
+3. Run `archive init` in each project.
+
+Your stored sessions and notes stay. Version 0.4.0 finds the stored sessions of OpenCode, Goose, Cline, Crush and Aider, but it stores no new session of them. Its curator can still send their stored text to Anthropic. To prevent this for an agent, keep its name in the field `off` of `agents.json`: version 0.4.0 reads that field.
+
+If you skip step 1, our entries stay in OpenCode, Crush and Goose. Their server then starts and offers no search, and `archive uninstall` of 0.4.0 does not remove the entries.
+
 ### From 0.3.x to 0.4.0
 
 - Update DevFlow and the `archive` command together on each machine that uses both.
