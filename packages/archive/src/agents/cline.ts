@@ -14,7 +14,8 @@ import type { FormRow, FormSession, FormSource } from './form.js';
 import { fitsKeyDepth, sessionIdFor } from './identity.js';
 import type { ListedFile, ListedSession, SessionHead } from './readers.js';
 import {
-  baseRow, callRows, isListedAddress, mediaRows, resultRows, summaryRows, unknownRow, withoutBlock, withoutListedFiles,
+  baseRow, callRows, isListedAddress, mediaRows, resultRows, summaryRows, unknownRow, withoutBlock, withoutListedFences,
+  withoutListedFiles,
 } from './rows.js';
 import type { RowLine } from './rows.js';
 import { isHomePath } from './table.js';
@@ -75,6 +76,8 @@ const NOTICE_END = '</mode_notice>';
 const ADDED = 'file_content|folder_content|url_content|workspace_diagnostics|terminal_output|git_working_state|git_commit';
 const ADDED_START = new RegExp(`^<(?:${ADDED})\\b`, 'u');
 const ADDED_ENDS = ADDED.split('|').map(name => `</${name}>`);
+/** Terminal text that the editor adds (tag cli-v3.0.77, `vscode/src/extension.ts`): `Terminal output:` and a fence. */
+const TERMINAL_TEXT = /^Terminal output:[ \t]*\r?\n```/mu;
 /** The blocks that can hold the text of any file, and name none. */
 const UNNAMED_BLOCK = /<(?:folder_content|terminal_output|git_working_state|git_commit|workspace_diagnostics)\b[^>]*>/u;
 const FILE_HEADER = /<file_content\b(?: path="([^"\n]*)"(?=[ >]))?[^>\n]*>/gu;
@@ -318,11 +321,15 @@ function typedOf(text: string): { readonly text: string; readonly mode?: string 
   return { text: after === '' ? inner : `${inner}\n\n${after}`, mode: tag[1]! };
 }
 
-/** The text without what Cline added that can hold the text of a listed file. */
+/**
+ * The text without what Cline added that can hold the text of a listed file. The editor selection of a file is its
+ * `@/path` and a fence, with no other mark.
+ */
 function withoutAdded(text: string, folder: string): string {
   const blocks = withoutBlock(text, UNNAMED_BLOCK, ...ADDED_ENDS);
   const files = withoutListedFiles(blocks, folder, FILE_HEADER, '</file_content>');
-  return withoutListedFiles(files, folder, URL_HEADER, '</url_content>');
+  const pages = withoutListedFiles(files, folder, URL_HEADER, '</url_content>');
+  return withoutListedFences(withoutBlock(pages, TERMINAL_TEXT, '\n```'), folder).text;
 }
 
 function userRows(reading: Reading, message: Message, text: string, part: number): readonly FormRow[] {

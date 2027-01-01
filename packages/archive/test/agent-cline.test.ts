@@ -395,6 +395,11 @@ describe('the text that the program adds to a prompt', () => {
     ['a block with no end tag', `<terminal_output>\n${env}`],
     ['a page of a listed file', block('url_content url="file:///invented/.env"', 'url_content')],
     ['a false start tag in a file that is not listed', block('file_content path="a.ts"', 'file_content', `<git_commit hash="x">\n${env}`)],
+    ['a selection of a listed file in the editor', `@/.env\n\`\`\`\n${env}\n\`\`\``],
+    ['a selection of a listed file with a space in its path', `@"/my files/.env"\n\`\`\`\n${env}\n\`\`\``],
+    ['terminal text that the editor adds', `Terminal output:\n\`\`\`\n$ cat .env\n${env}\n\`\`\``],
+    ['terminal text with a false fence in it', `Terminal output:\n\`\`\`\n\`\`\`\n${env}\n\`\`\``],
+    ['terminal text with no fence end', `Terminal output:\n\`\`\`\n${env}`],
   ])('leaves no value of %s in the store, and keeps the typed text', async (_name, added) => {
     save([clinePrompt('m01', `${typed}\n\n${added}`)]);
     await ingest();
