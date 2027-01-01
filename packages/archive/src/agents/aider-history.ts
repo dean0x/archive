@@ -341,9 +341,9 @@ interface Cut {
 }
 
 /**
- * Where the reasoning that starts in line `at` ends: at the first line that holds only its end tag. With no such line, at
- * the last end tag before a prompt block, else at the first one after it, as the reasoning can hold the marks of a
- * prompt. With no end tag before the next start of a reasoning, it goes to the next prompt block. `undefined` while the
+ * Where the reasoning that starts in line `at` ends: before a prompt block, at the first line that holds only its end
+ * tag, else at the last end tag. With none there, at the first one after the block, and a line with only the tag goes
+ * first, as the reasoning can hold the marks of a prompt. With no end tag before the next start of a reasoning, it goes to the next prompt block. `undefined` while the
  * answer can still be written.
  */
 function reasoningCut({ lines, closed }: State, at: number, name: string): Cut | undefined {
@@ -358,7 +358,11 @@ function reasoningCut({ lines, closed }: State, at: number, name: string): Cut |
       written = true;
       break;
     }
-    if (afterEmpty && isPrompt(line)) prompt ??= index;
+    if (afterEmpty && isPrompt(line)) {
+      prompt ??= index;
+      // The reasoning ended before the prompt, so a later end tag is of another answer.
+      if (found !== undefined && found.next <= prompt) break;
+    }
     if (line.trim() === tag) return { next: index + 1, rest: '' };
     const end = line.lastIndexOf(tag);
     if (end >= 0 && (prompt === undefined || found === undefined)) {

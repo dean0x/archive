@@ -576,6 +576,14 @@ describe('the answers and notices of an Aider session', () => {
       .toEqual([asked, 'dropped|reasoning', `answer|${plan}`]);
   });
 
+  it('keeps the next prompt when a reasoning ends inside a line and a later one has no start tag', () => {
+    expect(rowsOf([aiderTurn('Invented request.', '<think>Invented thought.</think>Invented answer.'),
+      aiderTurn('Invented next.', `Invented thought ${VALUE}.\n</think>\n\nInvented next answer.`)])).toEqual([
+      'prompt claimed|Invented request.', 'dropped|reasoning', 'answer|Invented answer.', 'prompt claimed|Invented next.',
+      'dropped|reasoning', 'answer|Invented next answer.',
+    ]);
+  });
+
   it('ends a reasoning at the first line that holds only its end tag, also with spaces around it', () => {
     const thought = `Invented thought </think> ${VALUE}.\n  </think>  `;
 
