@@ -7,7 +7,7 @@ import { isNextPiece, isOtherAgent, pieceSizes } from '../agents/copies.js';
 import type { FormSource } from '../agents/form.js';
 import { refitPieces, replayForm } from '../agents/ingest.js';
 import type { Replay, ReplayedRow } from '../agents/ingest.js';
-import { UNKNOWN_USE, toolTableOf, toolUseOf } from '../agents/tools.js';
+import { UNKNOWN_USE, toolUseOf } from '../agents/tools.js';
 import type { ToolUse } from '../agents/tools.js';
 import { acceptedSourceFolders } from '../capture/backfill.js';
 import { locateSession } from '../capture/session-source.js';
@@ -23,7 +23,7 @@ import { REMOTE_CAP } from '../install/data-folder.js';
 import { withLock } from '../lock.js';
 import { BRANCH_CAP, CONTROL, CWD_CAP, TITLE_CHARS, capFor, parseSession, redactorOf } from '../parser/session.js';
 import type { Redact, SessionSource } from '../parser/session.js';
-import { readSideFile, writeSideTools } from '../store/agent-file.js';
+import { writeSideTools } from '../store/agent-file.js';
 import { findHeader, scanAllHeaders, writeHeader } from '../store/headers.js';
 import { readJsonRecord, scanEventsFile, scanEventsFrom, scanJsonl } from '../store/jsonl.js';
 import { FEEDBACK_PATH, pathsForHeader } from '../store/paths.js';
@@ -33,6 +33,7 @@ import { readSource, writeSource } from '../store/sources.js';
 import { raiseRecordGeneration, readState, writeState } from '../store/state.js';
 import { readTombstones } from '../store/tombstones.js';
 import { LOCK_WAIT_MS } from '../store/writer.js';
+import { dueSessions, sideOfSession } from './due.js';
 import { createLateOutput, createRunningSessions } from './late-output.js';
 import type { LateOutput, RunningSessions } from './late-output.js';
 import { withoutListedParts } from './listed-parts.js';
@@ -436,12 +437,6 @@ async function claudePass(context: Context, sessionId: SessionId, target: string
   });
 }
 
-/** The side file of a session of another agent. A missing, damaged or later file gives nothing: no known agent. */
-function sideOfSession(p: ProjectRef, paths: SessionPaths): Result<SideFile | undefined> {
-  const record = readSideFile(p, paths);
-  return record.ok ? ok(record.value.state === 'known' ? record.value.side : undefined) : record;
-}
-
 /** The stored events of a session of another agent as its source gives them now, or nothing. */
 async function replaySource(
   context: Context, sessionId: SessionId, paths: SessionPaths, side: SideFile,
@@ -716,20 +711,6 @@ function updateHeader(context: Context, sessionId: SessionId, change: (found: Se
   });
 }
 
-/**
- * The present version of the tool table of a session of another agent whose side file holds another one, or nothing.
- * A session with no side file holds no version.
- */
-function staleTools(p: ProjectRef, header: SessionHeader): Result<string | undefined> {
-  if (!isOtherAgent(header.session_id)) return ok(undefined);
-  const paths = pathsForHeader(header);
-  if (!paths.ok) return paths;
-  const side = sideOfSession(p, paths.value);
-  if (!side.ok || side.value === undefined) return side.ok ? ok(undefined) : side;
-  const { version } = toolTableOf(side.value.agent);
-  return ok(side.value.tools === version ? undefined : version);
-}
-
 /** Say in the side file that the present tool table judged every stored row, under the main lock. */
 function storeTools(context: Context, header: SessionHeader, tools: string): Result<void> {
   const { p } = context;
@@ -740,25 +721,6 @@ function storeTools(context: Context, header: SessionHeader, tools: string): Res
     if (!raised.ok) return raised;
     return writeSideTools(p, paths.value, tools);
   });
-}
-
-/** A session that the pass rewrites. */
-interface Due {
-  readonly header: SessionHeader;
-  /** The tool table version to store at the end, or nothing. */
-  readonly tools: string | undefined;
-}
-
-/** A session whose floor is below the version of the rule set, or whose tool table is not the present one. */
-function dueSessions(p: ProjectRef, live: readonly SessionHeader[], ruleset: Ruleset): Result<readonly Due[]> {
-  const due: Due[] = [];
-  for (const header of live) {
-    const tools = staleTools(p, header);
-    if (!tools.ok) return tools;
-    if (header.redaction_floor < ruleset.version || tools.value !== undefined) due.push({ header, tools: tools.value });
-  }
-  return ok(due.toSorted(({ header: a }, { header: b }) =>
-    a.started_at.localeCompare(b.started_at) || a.session_id.localeCompare(b.session_id)));
 }
 
 /** The feedback log with each note redacted again, in a temp file. */
@@ -857,7 +819,7 @@ async function run(context: Context): Promise<Result<RerunReport>> {
   if (!headers.ok) return headers;
   const live = headers.value.filter(header => !dead.has(header.session_id));
   // A session that is due gets the whole pass again (the pass is idempotent).
-  const due = dueSessions(p, live, ruleset);
+  const due = dueSessions(p, live, ruleset.version);
   if (!due.ok) return due;
   const todo = due.value;
 

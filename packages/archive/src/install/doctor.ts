@@ -20,7 +20,9 @@ import type { ProjectLocation } from '../guards.js';
 import { readHookMisses } from '../hook-misses.js';
 import { lockState } from '../lock.js';
 import { isManagedOnDisk, recheckProject, unusedLegacyStoreNote } from '../project.js';
-import { scanHeaders, sharedNumbers } from '../store/headers.js';
+import { dueSessions } from '../redact/due.js';
+import { RULESET_VERSION } from '../redact/rules.js';
+import { scanAllHeaders, scanHeaders, sharedNumbers } from '../store/headers.js';
 import { readState } from '../store/state.js';
 import { readSource } from '../store/sources.js';
 import { readTombstones } from '../store/tombstones.js';
@@ -96,6 +98,8 @@ export interface DoctorReport {
   readonly storeWriteNote?: string;
   /** One line when two sessions or more share a number of the store. */
   readonly sharedNumberNote?: string;
+  /** One line when a rerun of the redaction has sessions to do. */
+  readonly olderRulesNote?: string;
   /** One line when a session still waits after several busy writes. */
   readonly waitingNote?: string;
   /**
@@ -457,6 +461,19 @@ function sharedNumberNote(p: ProjectRef): string | undefined {
     : `These sessions share a number in the store: ${ids.join(', ')}. No text is lost. The next stored prompt repairs it.`;
 }
 
+/** The sessions that `redact --rerun` would do. A scan that fails gives no line, and a deleted session does not count. */
+function olderRulesNote(p: ProjectRef): string | undefined {
+  const headers = scanAllHeaders(p);
+  const tombstones = readTombstones(p);
+  if (!headers.ok || !tombstones.ok) return undefined;
+  const deleted = new Set(tombstones.value.map(tombstone => tombstone.session_id));
+  const due = dueSessions(p, headers.value.filter(header => !deleted.has(header.session_id)), RULESET_VERSION);
+  if (!due.ok || due.value.length === 0) return undefined;
+  const count = due.value.length;
+  const sessions = count === 1 ? 'session was' : 'sessions were';
+  return `${count} ${sessions} stored with older rules for secrets. To apply the present rules, run: archive redact --rerun`;
+}
+
 /** A disk that is read-only, or a folder mode that refuses a write. A store that is not there gives no line. */
 function storeWriteNote(p: ProjectRef): string | undefined {
   try {
@@ -491,6 +508,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
   const gone = goneNote(p);
   const writeNote = storeWriteNote(p);
   const sharedNote = sharedNumberNote(p);
+  const rulesNote = olderRulesNote(p);
   const logged = readErrorEntries(p);
   const waiting = waitingNote(p, logged);
   const hookNote = hookMissNote(p);
@@ -512,6 +530,7 @@ export function doctor(p: ProjectRef, options: DoctorOptions = {}): Result<Docto
     ...(storeNote === undefined ? {} : { storeNote }),
     ...(writeNote === undefined ? {} : { storeWriteNote: writeNote }),
     ...(sharedNote === undefined ? {} : { sharedNumberNote: sharedNote }),
+    ...(rulesNote === undefined ? {} : { olderRulesNote: rulesNote }),
     ...(waiting === undefined ? {} : { waitingNote: waiting }),
     ...(otherAgentsNotes.length === 0 ? {} : { otherAgentsNotes }),
     ...(others === undefined ? {} : { otherAgents: others.field }),

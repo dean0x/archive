@@ -49,6 +49,15 @@ it('prints the note about sessions that share a number as a line', async () => {
   expect(result.stdout).toEqual([`${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, note]);
 });
 
+it('prints the note about older rules as a line, after the one about shared numbers', async () => {
+  const shared = 'Invented line about two sessions with one number.';
+  const older = 'Invented line about older rules.';
+
+  const result = await doctorWith({ setup: 'ok', olderRulesNote: older, sharedNumberNote: shared });
+
+  expect(result.stdout).toEqual([`${NAMES.archiveDir}: ${JSON.stringify({ setup: 'ok' }, null, 2)}`, shared, older]);
+});
+
 it('prints the note about a session that waits as a line', async () => {
   const note = 'Invented line about a session that waits.';
 

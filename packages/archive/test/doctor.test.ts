@@ -1,12 +1,17 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { HOOK_EVENTS, NAMES, err, ok } from '@internal/contract';
+import { HOOK_EVENTS, NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { OTHER_SESSION, SESSION, fixtureBatch } from '../../../tests/helpers/capture-batch.js';
+import { OTHER_SESSION, SESSION, fixtureBatch, sideBatch } from '../../../tests/helpers/capture-batch.js';
+import { sessionIdFor } from '../src/agents/identity.js';
+import { toolTableOf } from '../src/agents/tools.js';
+import { redactText } from '../src/redact/engine.js';
+import { rerunRedaction } from '../src/redact/rerun.js';
+import { RULESET_VERSION } from '../src/redact/rules.js';
 import { findHeader, writeHeader } from '../src/store/headers.js';
 import { pathsForHeader } from '../src/store/paths.js';
 import { appendTombstone } from '../src/store/tombstones.js';
@@ -737,6 +742,86 @@ describe('sessions that share a number of the store', () => {
   it('gives no line, and does not fail, with a header that can not be read', () => {
     share();
     writeFileSync(join(p.root, unwrap(pathsForHeader(unwrap(findHeader(p, TWIN)))).header), 'invented', { mode: 0o600 });
+
+    expect(note()).toBeUndefined();
+  });
+});
+
+describe('sessions that were stored with older rules for secrets', () => {
+  const THIRD = 'f7347f14-76b7-40cb-91da-193301d6afea' as SessionId;
+  const ONE = '1 session was';
+  const TAIL = 'stored with older rules for secrets. To apply the present rules, run: archive redact --rerun';
+  const note = (): string | undefined => report().olderRulesNote;
+  const store = (id: SessionId, redactionVersion: number): void => {
+    unwrap(writeBatch(p, fixtureBatch(id, 0, 1, { redactionVersion })));
+  };
+  const old = (id: SessionId): void => store(id, RULESET_VERSION - 1);
+  const present = (id: SessionId): void => store(id, RULESET_VERSION);
+  const remove = (id: SessionId): void => {
+    unwrap(appendTombstone(p, { sessionId: id, reason: 'forget', deletedAt: '2026-12-14T00:00:00Z' }));
+  };
+  /** A session of Codex with the present rules, whose stored calls the tool table `tools` judged. */
+  function agentSessionOf(tools: string): void {
+    const id = unwrap(sessionIdFor('reader', unwrap(parseAgentKey('codex')), 'rollout-0001'));
+    const batch = sideBatch(id);
+    unwrap(writeBatch(p, {
+      ...batch, redaction: { rules: 'fixture', version: RULESET_VERSION },
+      side: { ...(batch.side as NonNullable<typeof batch.side>), tools },
+    }));
+  }
+
+  it('gives no line where each session has the present rules', () => {
+    present(SESSION);
+    agentSessionOf(toolTableOf('codex').version);
+
+    expect(note()).toBeUndefined();
+  });
+
+  it('gives the line for one session, and writes nothing', () => {
+    old(SESSION);
+    present(OTHER_SESSION);
+    const before = snapshot(join(p.root, NAMES.dataDir));
+
+    expect(note()).toBe(`${ONE} ${TAIL}`);
+    expect(snapshot(join(p.root, NAMES.dataDir))).toEqual(before);
+  });
+
+  it('counts several sessions', () => {
+    for (const id of [SESSION, OTHER_SESSION, THIRD]) old(id);
+
+    expect(note()).toBe(`3 sessions were ${TAIL}`);
+  });
+
+  it('counts no deleted session', () => {
+    old(SESSION);
+    old(OTHER_SESSION);
+    remove(SESSION);
+    expect(note()).toBe(`${ONE} ${TAIL}`);
+
+    remove(OTHER_SESSION);
+    expect(note()).toBeUndefined();
+  });
+
+  it('counts a session of another agent whose tool table is not the present one', () => {
+    agentSessionOf('0');
+
+    expect(note()).toBe(`${ONE} ${TAIL}`);
+  });
+
+  it('gives no line after a run', async () => {
+    old(SESSION);
+    agentSessionOf('0');
+    const engine = { redact: (text: string, cap: number) => Promise.resolve(redactText(text, cap)), close: () => undefined, spent: () => false };
+
+    unwrap(await rerunRedaction(p, { makeRunner: () => engine }));
+
+    expect(note()).toBeUndefined();
+  });
+
+  it('gives no line, and does not fail, with a header that can not be read', () => {
+    old(SESSION);
+    old(OTHER_SESSION);
+    writeFileSync(join(p.root, unwrap(pathsForHeader(unwrap(findHeader(p, OTHER_SESSION)))).header), 'invented', { mode: 0o600 });
 
     expect(note()).toBeUndefined();
   });
