@@ -10,7 +10,6 @@ import { MAX_REASONS, refusal } from '../core/refusal.js';
 import type { Check, Refusal, Refusals } from '../core/refusal.js';
 import { MAX_CANDIDATES, REVIEW_OP_PREFIX, applyCuratorDelta, linksOf, maintainItem } from '../core/rules.js';
 import type { BatchEvidence, BoundCitation, ItemCounts, RuleItem, SourceGroup, SourceLink } from '../core/rules.js';
-import { crossedReviewThreshold } from '../core/schedule.js';
 import { generateItemId, itemCountsByType, linkFactsOf } from '../core/schema.js';
 import type { CuratorDelta, ItemFields, ItemId } from '../core/schema.js';
 import type { TrustClass } from '../core/session-entries.js';
@@ -65,8 +64,6 @@ export interface DeltaPlan {
   readonly items: readonly ItemWrite[];
   readonly signals: readonly SignalWrite[];
   readonly ops: readonly OpRecord[];
-  /** True when the set raised the active counts over the review threshold. */
-  readonly reviewCrossed: boolean;
   /** The notes that are not in the plan, and why. */
   readonly refusals: Refusals;
 }
@@ -150,7 +147,6 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
   for (const [index, delta] of input.deltas.entries()) {
     if (delta.kind !== 'add' && !out.refused.has(index) && !out.linked.has(index)) protectedIds.add(delta.itemId);
   }
-  const before = countsOf(known.values());
   // A later note of the set sees the source links that an earlier one added, except those of a contradiction.
   const links = new Map<ItemId, readonly SourceLink[]>(input.facts.links);
   const contradicting = new Map<ItemId, readonly SessionId[]>(live.map(item => [item.id, item.contradictionSessions]));
@@ -238,7 +234,7 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
     }
     signals.push(...signalsOf(delta, change.value.item.id, change.value.signalled));
   }
-  return ok({ kind: 'planned', items, signals, ops, reviewCrossed: crossedReviewThreshold(before, countsOf(known.values())) });
+  return ok({ kind: 'planned', items, signals, ops });
 }
 
 /** How many notes are out, and why, in the order of the notes. */
@@ -274,8 +270,8 @@ export function planDeltas(tx: WriteTx, input: DeltaPlanInput): ShellResult<Delt
     const failure = [...refused.values()].find(({ reason }) => !NO_FAULT.has(reason.check))?.code;
     const refusals = refusalsOf(input.deltas.length, out);
     if (failure !== undefined && refused.size + out.linked.size === input.deltas.length) return curationErr(failure, refusals);
-    const { items, signals, ops, reviewCrossed } = planned.value;
-    return ok({ items, signals, ops, reviewCrossed, refusals });
+    const { items, signals, ops } = planned.value;
+    return ok({ items, signals, ops, refusals });
   }
   // A pass refused a note that was already out.
   return curationErr('CURATION_SCHEMA');

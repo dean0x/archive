@@ -232,17 +232,27 @@ describe('maintenance and review rules', () => {
     expect(value(maintenanceDue(NOW + DAY, NOW))).toBe(false);
   });
 
-  const review = { nowMs: NOW, lastReviewMs: null, flagged: false, maintenanceDue: true, reviewable: 3 };
+  const review = { nowMs: NOW, lastReviewMs: null, clockMs: NOW, newActive: 0, flagged: false, reviewable: 3 };
 
-  test('AC-19 a review runs at the maintenance slot after seven days without one', () => {
-    expect(value(reviewDue(review))).toBe(true);
-    expect(value(reviewDue({ ...review, lastReviewMs: NOW - 7 * DAY + 1 }))).toBe(false);
-    expect(value(reviewDue({ ...review, lastReviewMs: NOW - 7 * DAY }))).toBe(true);
-    expect(value(reviewDue({ ...review, maintenanceDue: false }))).toBe(false);
+  test('AC-19 a review runs seven days after the start of its own clock', () => {
+    expect(value(reviewDue(review))).toBe(false);
+    expect(value(reviewDue({ ...review, clockMs: NOW - 7 * DAY + 1 }))).toBe(false);
+    expect(value(reviewDue({ ...review, clockMs: NOW - 7 * DAY }))).toBe(true);
   });
 
-  test('AC-19 a raised review flag makes a review due outside the maintenance slot', () => {
-    expect(value(reviewDue({ ...review, flagged: true, maintenanceDue: false, lastReviewMs: NOW - 1 }))).toBe(true);
+  test('AC-19 each round starts a new seven-day interval', () => {
+    const started = { ...review, clockMs: NOW - 14 * DAY };
+    expect(value(reviewDue({ ...started, lastReviewMs: NOW - 7 * DAY + 1 }))).toBe(false);
+    expect(value(reviewDue({ ...started, lastReviewMs: NOW - 7 * DAY }))).toBe(true);
+  });
+
+  test('AC-19 a review is due on the fifth new active note', () => {
+    expect(value(reviewDue({ ...review, newActive: 4 }))).toBe(false);
+    expect(value(reviewDue({ ...review, newActive: 5 }))).toBe(true);
+  });
+
+  test('AC-19 a raised review flag makes a review due', () => {
+    expect(value(reviewDue({ ...review, flagged: true }))).toBe(true);
   });
 
   test('AC-19 a store with no reviewable item never makes a review due', () => {
@@ -264,6 +274,8 @@ describe('maintenance and review rules', () => {
     expect(crossedReviewThreshold(counts(7, 0, 0), counts(8, 0, 0))).toBe(true);
     expect(crossedReviewThreshold(counts(7, 7, 7), counts(8, 7, 7))).toBe(true);
     expect(crossedReviewThreshold(counts(8, 0, 0), counts(9, 0, 0))).toBe(false);
+    expect(crossedReviewThreshold(counts(8, 7, 0), counts(8, 8, 0))).toBe(true);
+    expect(crossedReviewThreshold(counts(8, 8, 8), counts(9, 8, 8))).toBe(true);
     expect(crossedReviewThreshold(counts(7, 7, 7), counts(7, 7, 7))).toBe(false);
   });
 });

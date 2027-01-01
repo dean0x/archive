@@ -790,7 +790,7 @@ function insertItem(tx: WriteTx, item: RuleItem, look: ItemLook, replaces: ItemI
   item.id, type, item.state, title, line, body, why, item.pinned ? 1 : 0, item.createdAtMs, item.activeSinceMs, nowMs, look, replaces);
 }
 
-function putItem(tx: WriteTx, write: ItemPut, nowMs: number): ShellResult<void> {
+function putItem(tx: WriteTx, write: ItemPut, nowMs: number): ShellResult<boolean> {
   const { item, copySourcesFrom } = write;
   const look = write.look ?? item.look;
   const replaces = write.replaces === undefined ? item.replaces : write.replaces;
@@ -810,7 +810,7 @@ function putItem(tx: WriteTx, write: ItemPut, nowMs: number): ShellResult<void> 
         SELECT ?, session_id, seq, gone FROM item_sources WHERE item_id = ?`, item.id, copySourcesFrom);
     }
     const linked = linkSources(tx, item, evidence);
-    return linked.ok ? ok(undefined) : linked;
+    return linked.ok ? ok(item.state === 'active') : linked;
   }
   if (copySourcesFrom !== undefined) return schema();
   const from = ITEM_STATES.find(state => state === stored.state);
@@ -838,7 +838,7 @@ function putItem(tx: WriteTx, write: ItemPut, nowMs: number): ShellResult<void> 
     type, item.state, title, line, body, why, item.pinned ? 1 : 0, item.activeSinceMs, nowMs, look ?? null,
     replaces === undefined ? 0 : 1, replaces ?? null, item.id);
   }
-  return ok(undefined);
+  return ok(from !== 'active' && item.state === 'active');
 }
 
 function buryItem(tx: WriteTx, write: ItemBury, nowMs: number): ShellResult<void> {
@@ -874,17 +874,22 @@ function pruneGraveyard(tx: WriteTx): void {
 }
 
 export function clearReviewClockIfEmpty(tx: WriteTx): void {
-  tx.run(`UPDATE budgets SET review_clock_ms = NULL WHERE id = 1 AND review_clock_ms IS NOT NULL
+  tx.run(`UPDATE budgets SET review_clock_ms = NULL, review_new = 0, review_due = 0 WHERE id = 1
+    AND (review_clock_ms IS NOT NULL OR review_new > 0 OR review_due = 1)
     AND NOT EXISTS (SELECT 1 FROM items WHERE state = 'active')`);
 }
 
 function applyItems(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
   const writes = plan.items ?? [];
+  if (writes.length === 0) return ok(undefined);
+  const before = readCounts(tx);
+  if (!before.ok) return before;
+  let newActive = 0;
   for (const write of writes) {
     const done = write.kind === 'put' ? putItem(tx, write, plan.nowMs) : buryItem(tx, write, plan.nowMs);
     if (!done.ok) return done;
+    if (done.value === true) newActive += 1;
   }
-  if (writes.length === 0) return ok(undefined);
   tx.run(`UPDATE items SET replaces = NULL, look = 'wait', revision = revision + 1, updated_ms = ?
     WHERE state = 'candidate' AND replaces IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM items AS old WHERE old.id = items.replaces AND old.state = 'active')`, plan.nowMs);
@@ -893,7 +898,10 @@ function applyItems(tx: WriteTx, plan: CommitPlan): ShellResult<void> {
   if (!counts.ok) return counts;
   if (!withinCaps(counts.value)) return curationErr('CURATION_LIMIT');
   if (ITEM_TYPES.some(type => counts.value.active[type] > 0)) {
-    tx.run('UPDATE budgets SET review_clock_ms = ? WHERE id = 1 AND review_clock_ms IS NULL', plan.nowMs);
+    const crossed = crossedReviewThreshold(before.value, counts.value);
+    tx.run(`UPDATE budgets SET review_clock_ms = coalesce(review_clock_ms, ?), review_new = review_new + ?,
+      review_due = max(review_due, ?) WHERE id = 1 AND (review_clock_ms IS NULL OR ? > 0 OR ? = 1)`,
+    plan.nowMs, newActive, crossed ? 1 : 0, newActive, crossed ? 1 : 0);
   } else {
     clearReviewClockIfEmpty(tx);
   }
@@ -1109,14 +1117,6 @@ function approvalWrites({ item, deprecated, reason }: Approval): readonly ItemWr
   return [...(deprecated ?? []).map(previous => ({ kind: 'put', item: previous } as const)), next];
 }
 
-function approvalBudget(before: ItemCounts, from: ItemState, { item, deprecated }: Approval): Partial<CommitPlan> {
-  if (item.state !== 'active' || from === 'active') return {};
-  const active = { ...before.active };
-  for (const old of deprecated ?? []) active[old.fields.type] -= 1;
-  active[item.fields.type] += 1;
-  return crossedReviewThreshold(before, { ...before, active }) ? { budget: { reviewDue: true } } : {};
-}
-
 export interface LookChange {
   readonly itemId: ItemId;
   readonly verdict: LookVerdict;
@@ -1149,7 +1149,7 @@ function applyLookIn(
   if (!replacement.ok) return replacement;
   const result = applyLook(item, verdict, counts.value, stamp.nowMs, replacement.value);
   if (!result.ok) return result;
-  return applyPlan(tx, identity, { ...stamp, items: approvalWrites(result.value), ...approvalBudget(counts.value, item.state, result.value),
+  return applyPlan(tx, identity, { ...stamp, items: approvalWrites(result.value),
     ops: [{ op: `look-${verdict.kind}`, itemId, fromState: item.state, toState: result.value.item.state }] });
 }
 
@@ -1336,7 +1336,6 @@ function restoreBuried(
   const planned = applyPlan(tx, identity, {
     nowMs: request.nowMs, guard: { generation: request.generation },
     items: [...approvalWrites(restored.value).slice(0, -1), { kind: 'put', item: restored.value.item, evidence }],
-    ...approvalBudget(counts, 'retired', restored.value),
     ops: [{ op: request.mutation, itemId: request.itemId, toState: restored.value.item.state }],
   });
   if (!planned.ok) return planned;
@@ -1372,7 +1371,6 @@ export function userMutationIn(
   }
   const planned = applyPlan(tx, identity, {
     nowMs: request.nowMs, guard: { generation: request.generation }, items: approvalWrites({ ...changed.value, item: next }),
-    ...approvalBudget(counts.value, current.state, changed.value),
     ops: [{ op: request.mutation, itemId: current.id, fromState: current.state, toState: next.state }],
   });
   return planned.ok ? ok({ item: next, changed: true, revision: planned.value.revision }) : planned;

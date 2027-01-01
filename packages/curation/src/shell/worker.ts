@@ -340,7 +340,7 @@ function recordRunFailure(
   const budget: BudgetPatch = {
     failureCount: state.failureCount, failureKey: state.failureKey, backoffUntilMs: state.backoffUntilMs,
     // A failed review stays due, so that the next run after the back-off tries it again. A parked review ends the try.
-    ...(job?.mode === 'review' ? (park ? { lastReviewMs: nowMs, reviewDue: false } : { reviewDue: true }) : {}),
+    ...(job?.mode === 'review' ? (park ? { lastReviewMs: nowMs, reviewDue: false, reviewNew: 0 } : { reviewDue: true }) : {}),
   };
   const parking = park && job?.mode === 'extract' ? job : undefined;
   const plan: CommitPlan = {
@@ -524,13 +524,13 @@ async function commitReply(
           if (!cleared.ok) return cleared;
         }
       }
-      const { items, signals, ops, reviewCrossed } = planned.value;
+      const { items, signals, ops } = planned.value;
       refusals = planned.value.refusals;
       return ok<CommitPlan>({
         nowMs, guard, items, signals, ops, cursors: cursorsOf(job), ...(answered ? { runnerWait: null } : {}),
         budget: {
           failureCount: 0, failureKey: null, backoffUntilMs: 0,
-          ...(review ? { lastReviewMs: nowMs, reviewDue: false } : reviewCrossed ? { reviewDue: true } : {}),
+          ...(review ? { lastReviewMs: nowMs, reviewDue: false, reviewNew: 0 } : {}),
         },
       });
     });
@@ -788,14 +788,9 @@ function settleRunner(held: Held, review: boolean): WorkerOutcome | undefined {
 }
 
 async function modelStep(held: Held, snapshot: StoreSnapshot, nowMs: number): Promise<WorkerOutcome> {
-  const { budgets, items } = snapshot;
+  const { budgets } = snapshot;
   const maintenance = maintenanceDue(budgets.maintenanceMs, nowMs);
   if (!maintenance.ok) return recordRunFailure(held, snapshot, maintenance.error.code, undefined);
-  const reviewable = items.filter(item => item.state === 'active' && !item.pinned).length;
-  const review = reviewDue({
-    nowMs, lastReviewMs: budgets.lastReviewMs, flagged: budgets.reviewDue, maintenanceDue: maintenance.value, reviewable,
-  });
-  if (!review.ok) return recordRunFailure(held, snapshot, review.error.code, undefined);
   let current = snapshot;
   if (maintenance.value) {
     const { run } = held;
@@ -815,6 +810,10 @@ async function modelStep(held: Held, snapshot: StoreSnapshot, nowMs: number): Pr
     if (!reread.ok) return recordRunFailure(held, snapshot, reread.error.code, undefined);
     current = reread.value;
   }
+  const { lastReviewMs, reviewDue: flagged, reviewClockMs: clockMs, reviewNew: newActive } = current.budgets;
+  const reviewable = current.items.filter(item => item.state === 'active' && !item.pinned).length;
+  const review = reviewDue({ nowMs, lastReviewMs, flagged, clockMs, newActive, reviewable });
+  if (!review.ok) return recordRunFailure(held, current, review.error.code, undefined);
   const waiting = settleRunner(held, review.value);
   if (waiting !== undefined) return waiting;
   const { run } = held;

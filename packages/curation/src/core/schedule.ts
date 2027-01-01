@@ -27,6 +27,7 @@ export const MAINTENANCE_INTERVAL_MS = 7 * DAY_MS;
 export const REVIEW_INTERVAL_MS = 7 * DAY_MS;
 export const REVIEW_ACTIVE_TRIGGER = 25;
 export const REVIEW_TYPE_TRIGGER = 8;
+export const REVIEW_NEW_TRIGGER = 5;
 /** A check sends at most ten notes. */
 export const MAX_CHECK_ITEMS = 10;
 /** A review run resolves the two newest sources of each item, at most 60 calls. */
@@ -233,30 +234,36 @@ export function maintenanceDue(lastMs: number | null, nowMs: number): CurationRe
 export interface ReviewInput {
   readonly nowMs: number;
   readonly lastReviewMs: number | null;
-  /** The stored review flag, which rises when the active counts cross the threshold. */
+  readonly clockMs: number | null;
+  readonly newActive: number;
+  /** The stored review flag, which rises when the active counts cross a threshold. */
   readonly flagged: boolean;
-  readonly maintenanceDue: boolean;
   /** The active items that are not pinned. A review of none has nothing to do. */
   readonly reviewable: number;
 }
 
-/** A review is due at the weekly maintenance slot, or when the flag is raised. It never runs with nothing to review. */
+/** A review has its own interval and can start early when the active counts trigger it. */
 export function reviewDue(input: ReviewInput): CurationResult<boolean> {
-  const { nowMs, lastReviewMs, reviewable } = input;
-  if (!count(nowMs, reviewable) || (lastReviewMs !== null && !count(lastReviewMs))) return curationErr('CURATION_SCHEMA');
-  const weekly = input.maintenanceDue && (lastReviewMs === null || !within(nowMs, lastReviewMs, REVIEW_INTERVAL_MS));
-  return ok(reviewable > 0 && (input.flagged || weekly));
+  const { nowMs, lastReviewMs, clockMs, newActive, reviewable } = input;
+  if (!count(nowMs, newActive, reviewable) || (lastReviewMs !== null && !count(lastReviewMs)) ||
+    (clockMs !== null && !count(clockMs))) return curationErr('CURATION_SCHEMA');
+  const from = clockMs === null ? lastReviewMs : Math.max(clockMs, lastReviewMs ?? clockMs);
+  const weekly = from !== null && nowMs - from >= REVIEW_INTERVAL_MS;
+  return ok(reviewable > 0 && (input.flagged || newActive >= REVIEW_NEW_TRIGGER || weekly));
 }
+
+const activeTotal = ({ active }: ItemCounts): number => ITEM_TYPES.reduce((sum, type) => sum + active[type], 0);
 
 /** True at 25 active items, or at 8 active items of one type. */
-export function reviewThresholdReached({ active }: ItemCounts): boolean {
-  return ITEM_TYPES.reduce((sum, type) => sum + active[type], 0) >= REVIEW_ACTIVE_TRIGGER ||
-    ITEM_TYPES.some(type => active[type] >= REVIEW_TYPE_TRIGGER);
+export function reviewThresholdReached(counts: ItemCounts): boolean {
+  return activeTotal(counts) >= REVIEW_ACTIVE_TRIGGER || ITEM_TYPES.some(type => counts.active[type] >= REVIEW_TYPE_TRIGGER);
 }
 
-/** The flag rises on the step that crosses the threshold. A store that stays above it raises it once. */
+/** The total and each type raise the flag only when their own count crosses the threshold. */
 export function crossedReviewThreshold(before: ItemCounts, after: ItemCounts): boolean {
-  return !reviewThresholdReached(before) && reviewThresholdReached(after);
+  const crossed = (from: number, to: number, threshold: number) => from < threshold && to >= threshold;
+  return crossed(activeTotal(before), activeTotal(after), REVIEW_ACTIVE_TRIGGER) ||
+    ITEM_TYPES.some(type => crossed(before.active[type], after.active[type], REVIEW_TYPE_TRIGGER));
 }
 
 // ---- header scan, eligibility scan and delivery (AC-7) ----

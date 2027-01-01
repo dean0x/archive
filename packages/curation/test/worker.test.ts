@@ -1602,7 +1602,7 @@ describe('the commit of a model reply', () => {
     const ids = rig.seed(2, 3);
     storeWrites(rig, {
       items: Array.from({ length: 10 }, (_, index) => put(`lesson${index}`, 'lesson', `Line ${index}.`)),
-      budget: { maintenanceMs: T0, lastReviewMs: T0 },
+      budget: { maintenanceMs: T0, lastReviewMs: T0, reviewNew: 0, reviewDue: false },
     });
     rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Wait for space')]));
 
@@ -1737,7 +1737,7 @@ describe('the commit of a model reply', () => {
     const ids = rig.seed(2, 3);
     storeWrites(rig, {
       items: Array.from({ length: 7 }, (_, index) => put(`lesson${index}`, 'lesson', `Line ${index}.`)),
-      budget: { maintenanceMs: T0 - DAY, lastReviewMs: T0 - DAY },
+      budget: { maintenanceMs: T0 - DAY, lastReviewMs: T0 - DAY, reviewNew: 0 },
     });
     rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)])]));
 
@@ -2188,10 +2188,11 @@ describe('AC-19 the review run', () => {
   const alpha = (): ItemWrite => put('alpha', 'lesson', 'Alpha line.');
   const sessionOne = sessionId(1);
 
-  it('reviews at the weekly slot with the active index and the sources of each item, and names the ops review-patch', async () => {
+  it('reviews after the interval with the active index and the sources of each item, and names the ops review-patch', async () => {
     const rig = createRig();
     rig.seed(2, 3);
-    storeWrites(rig, { items: [alpha(), put('beta', 'pitfall', 'Beta line.'), put('gamma', 'decision', 'Gamma line.')] });
+    storeWrites(rig, { items: [alpha(), put('beta', 'pitfall', 'Beta line.'), put('gamma', 'decision', 'Gamma line.')],
+      budget: { maintenanceMs: T0, reviewClockMs: T0 - 7 * DAY } });
     rig.script(answer(() => [{ kind: 'patch', itemId: itemId('alpha'), citations: [cite(sessionOne, 1)], fields: { line: 'A better alpha line.' } }]));
 
     const outcome = await rig.go();
@@ -2267,7 +2268,7 @@ describe('AC-19 the review run', () => {
   it('parks no range when a review fails three times and starts the interval again', async () => {
     const rig = createRig();
     for (const n of [1, 2]) rig.writer.capture(sessionId(n), recentPrompts(rig, texts('Rule', 3)));
-    storeWrites(rig, { items: [alpha()] });
+    storeWrites(rig, { items: [alpha()], budget: { reviewDue: true } });
     rig.script(fail('CURATION_SCHEMA'), fail('CURATION_SCHEMA'), fail('CURATION_SCHEMA'));
 
     await rig.go();
