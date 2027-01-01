@@ -435,7 +435,8 @@ function waitingNote(p: ProjectRef, logged: ErrorLogEntries): string | undefined
     ? ['session waits', 'its', 'its write needs', 'it'] : ['sessions wait', 'their', 'their writes need', 'them'];
   const others = waiting.length - WAITING_SHOWN;
   const names = waiting.slice(0, WAITING_SHOWN).map(id => id.slice(0, 8)).join(', ');
-  return `${waiting.length} ${sessions}, because the store or the database of ${agent} agent was busy, or ${their} ` +
+  // A session of another agent can be in a database or in a plain file.
+  return `${waiting.length} ${sessions}, because the store or a file of ${agent} agent was busy, or ${their} ` +
     `more than ${CAPTURE_HOLD_MS / 1000} seconds: ` +
     `${names}${others > 0 ? `, and ${others} more` : ''}. The next capture tries ${them} again.`;
 }
