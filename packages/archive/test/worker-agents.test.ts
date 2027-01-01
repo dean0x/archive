@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { HISTORY_FILE } from '../../../tests/helpers/agent-aider.js';
 import { CLINE_SESSION, clinePrompt, writeCline } from '../../../tests/helpers/agent-cline.js';
 import { DATABASE_FORMS, inventedDatabase } from '../../../tests/helpers/agent-databases.js';
 import { servedProject } from '../../../tests/helpers/agent-server.js';
@@ -1095,7 +1096,7 @@ describe.each(AGENT_FORMS)('the whole way of a %s agent', form => {
   });
 });
 
-describe.each(['opencode-1', 'opencode-2'] as const)('the release table with a Goose database and a %s database', form => {
+describe.each(['opencode-1', 'opencode-2'] as const)('the release table with sessions of Goose, %s, Crush, Cline and Aider', form => {
   let root: string;
 
   beforeEach(() => { root = realpathSync(mkdtempSync(join(homedir(), 'agent-database-'))); });
@@ -1111,18 +1112,28 @@ describe.each(['opencode-1', 'opencode-2'] as const)('the release table with a G
     const cline = join(root, 'cline-sessions');
     writeCline(cline, { cwd: p.root, messages: [clinePrompt('m01', 'An invented request to cline.')] });
     sessions.push(unwrap(sessionIdFor('reader', unwrap(parseAgentKey('cline')), CLINE_SESSION)));
-    const before = snapshot(root);
+    // The database of Crush and the history of Aider are in the project.
+    const inProject = (['crush', 'aider'] as const).map(agent => inventedAgent(agent, root));
+    for (const one of inProject) {
+      const native = one.add('ses_1', { folder: p.root, at: AFTER });
+      one.prompt('ses_1', `An invented request to ${one.agent}.`);
+      one.answer('ses_1', 'An invented reply.');
+      sessions.push(unwrap(sessionIdFor('reader', one.agent, native)));
+    }
+    const beside = () => [snapshot(root), snapshot(join(p.root, '.crush')), readFileSync(join(p.root, HISTORY_FILE), 'utf8')];
+    const before = beside();
     unwrap(repairAtStart(p));
     unwrap(coverAllAgents(p, { table: AGENT_TABLE, clock: () => NOW }));
 
-    await run({ table: AGENT_TABLE },
-      { ...env(), ...databases[0]!.env, ...databases[1]!.env, CLINE_SESSION_DATA_DIR: cline });
+    await run({ table: AGENT_TABLE }, {
+      ...env(), ...databases[0]!.env, ...databases[1]!.env, ...inProject[0]!.env, CLINE_SESSION_DATA_DIR: cline,
+    });
 
     const decision = Object.keys((JSON.parse(readFileSync(file(AGENTS_PATH), 'utf8')) as { agents: object }).agents);
-    expect(sessions.map(id => findHeader(p, id).ok)).toEqual([false, false, false]);
-    expect(decision.filter(key => key === 'goose' || key === 'opencode' || key === 'cline')).toEqual([]);
+    expect(sessions.map(id => findHeader(p, id).ok)).toEqual([false, false, false, false, false]);
+    expect(decision.filter(key => ['goose', 'opencode', 'crush', 'cline', 'aider'].includes(key))).toEqual([]);
     expect(everything()).not.toContain('An invented request');
-    expect([errorCodes(p), snapshot(root)]).toEqual([[], before]);
+    expect([errorCodes(p), beside()]).toEqual([[], before]);
     expect(['.config/goose', '.config/opencode'].filter(folder => existsSync(join(homedir(), folder)))).toEqual([]);
   });
 });
