@@ -1,8 +1,8 @@
-import { ERROR_MESSAGES, NAMES } from '@internal/contract';
+import { ERROR_MESSAGES, NAMES, escapeTerminalJson } from '@internal/contract';
 import type { Doctor, ErrorCode, ProjectRef } from '@internal/contract';
 import { CURATION_ERROR_CODES, toContractResult } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { formatMutation, formatPromote, formatPurge, formatShow, formatStatus } from '../core/report.js';
+import { formatList, formatMutation, formatPromote, formatPurge, formatShow, formatStatus, terminalLine } from '../core/report.js';
 import { curatorNotice } from './call-history.js';
 import { commands } from './commands.js';
 import type { CommandDescriptor, CommandOptions } from './commands.js';
@@ -17,7 +17,7 @@ import { unsupportedRecordMessage } from './project-record.js';
 // mapped here, at the boundary, and the curation errors log keeps the curation code.
 
 export const CURATION_SUBCOMMANDS = Object.freeze([
-  'status', 'show', 'pin', 'unpin', 'retire', 'accept', 'restore', 'purge', 'promote', 'doctor',
+  'status', 'list', 'show', 'pin', 'unpin', 'retire', 'accept', 'restore', 'purge', 'promote', 'doctor',
 ] as const);
 export type CurationSubcommand = (typeof CURATION_SUBCOMMANDS)[number];
 
@@ -55,6 +55,10 @@ const isCurationCode = (code: string): boolean => (CURATION_ERROR_CODES as reado
 
 /** A failed command prints the contract code, and the log keeps the curation code that the contract code stands for. */
 function refuse(p: ProjectRef | undefined, failed: Extract<ShellResult<never>, { readonly ok: false }>, deps: CliDeps): CliResult {
+  const { error } = failed;
+  if ('matches' in error && error.matches !== undefined) {
+    return { exitCode: 1, stdout: [], stderr: [error.message, ...error.matches.map(({ id, line }) => `${id}  ${terminalLine(line)}`)] };
+  }
   const crossed = toContractResult(failed);
   if (p !== undefined && isCurationCode(failed.error.code)) {
     logCurationError(p, { code: failed.error.code }, { archive: deps.archive ?? realArchive });
@@ -64,12 +68,12 @@ function refuse(p: ProjectRef | undefined, failed: Extract<ShellResult<never>, {
 
 function execute<Args, Report>(
   descriptor: CommandDescriptor<Args, Report>, rest: readonly string[], p: ProjectRef, options: CommandOptions | undefined,
-  print: (report: Report) => Printed,
+  print: (report: Report, args: Args) => Printed,
 ): ShellResult<Printed> {
   const args = descriptor.parse(rest);
   if (!args.ok) return args;
   const report = descriptor.run(p, args.value, options);
-  return report.ok ? { ok: true, value: print(report.value) } : report;
+  return report.ok ? { ok: true, value: print(report.value, args.value) } : report;
 }
 
 async function dispatch(sub: CurationSubcommand, rest: readonly string[], p: ProjectRef, deps: CliDeps): Promise<ShellResult<Printed>> {
@@ -79,7 +83,10 @@ async function dispatch(sub: CurationSubcommand, rest: readonly string[], p: Pro
       const notice = report.installed ? curatorNotice(p, deps.archive ?? realArchive) : undefined;
       return printed([formatStatus(report), notice].filter(Boolean).join('\n'));
     });
-    case 'show': return execute(commands.show, rest, p, options, report => printed(formatShow(report)));
+    case 'list': return execute(commands.list, rest, p, options, (report, args) =>
+      printed(args.json ? escapeTerminalJson(JSON.stringify(report, null, 2)) : formatList(report)));
+    case 'show': return execute(commands.show, rest, p, options, (report, args) =>
+      printed(args.json ? escapeTerminalJson(JSON.stringify(report, null, 2)) : formatShow(report)));
     case 'purge': return execute(commands.purge, rest, p, options, report => printed(formatPurge(report)));
     case 'pin': return execute(commands.pin, rest, p, options, report => printed(formatMutation(report)));
     case 'unpin': return execute(commands.unpin, rest, p, options, report => printed(formatMutation(report)));

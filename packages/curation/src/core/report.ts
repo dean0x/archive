@@ -1,12 +1,14 @@
-import { CLI_COMMAND_NAME } from '@internal/contract';
+import { CLI_COMMAND_NAME, cleanTerminalText } from '@internal/contract';
 import type { ArchiveEvent, ErrorCode, Result } from '@internal/contract';
 import { DAILY_USAGE_UNAVAILABLE } from './daily-budget.js';
 import type { DailyUsage } from './daily-budget.js';
 import type { ConflictReason } from './promote.js';
 import { ITEM_STATES } from './rules.js';
-import type { ItemState, RuleItem } from './rules.js';
-import { ITEM_TYPES } from './schema.js';
-import type { ItemType } from './schema.js';
+import type { ItemLook, ItemSource, ItemState, RuleItem } from './rules.js';
+import { ITEM_LABELS, ITEM_TYPES, itemCode, itemCountsByType } from './schema.js';
+import { EXTRACT_AGE_MS } from './schedule.js';
+import type { ItemFields, ItemType } from './schema.js';
+import type { PendingText } from './session-entries.js';
 
 /** A bounded list: the newest entries and the size of the whole set. */
 export interface Listing<T> {
@@ -33,6 +35,9 @@ export interface ParkedView {
   readonly code: string;
 }
 
+export type ReviewDate = { readonly kind: 'date'; readonly atMs: number } |
+  { readonly kind: 'due' | 'in-progress' | 'disabled' | 'no-active' | 'all-pinned' | 'no-clock' };
+
 export interface StatusInput {
   readonly identity: {
     readonly enabled: boolean;
@@ -41,6 +46,7 @@ export interface StatusInput {
     readonly purgeDebt: boolean;
   };
   readonly counts: readonly StateCount[];
+  readonly readyForLook: number;
   readonly pending: readonly PendingRowView[];
   readonly goneSources: number;
   /** The skill paths of the promoted-skill notices. A notice holds no item text. */
@@ -49,6 +55,7 @@ export interface StatusInput {
   readonly review: {
     readonly lastReviewMs: number | null;
     readonly due: boolean;
+    readonly next: ReviewDate;
     /** The ids of the items that the last review changed. */
     readonly changedItems: Listing<string>;
   };
@@ -101,6 +108,7 @@ export interface InstalledStatus {
   readonly installed: true;
   readonly curator?: CuratorStatus;
   readonly dailyUsage?: DailyUsage | null;
+  readonly waitingText?: PendingText;
   /** Why today’s usage is unknown. Present only when `dailyUsage` is null. */
   readonly dailyUsageFault?: string;
   readonly enabled: boolean;
@@ -123,9 +131,11 @@ export interface InstalledStatus {
     readonly alsoIn?: readonly string[];
   };
   readonly parkedBatches: { readonly total: number; readonly recent: readonly ParkedView[] };
+  readonly readyForLook: number;
   readonly review: {
     readonly lastReviewMs: number | null;
     readonly due: boolean;
+    readonly next: ReviewDate;
     readonly changedItems: { readonly total: number; readonly ids: readonly string[] };
   };
 }
@@ -139,7 +149,7 @@ function tally(counts: readonly StateCount[]): InstalledStatus['items'] {
   const countOf = (state: ItemState, type: ItemType): number =>
     counts.filter(row => row.state === state && row.type === type).reduce((sum, row) => sum + row.count, 0);
   const perType = (state: ItemState): Record<ItemType, number> =>
-    ({ decision: countOf(state, 'decision'), pitfall: countOf(state, 'pitfall'), lesson: countOf(state, 'lesson') });
+    itemCountsByType(type => countOf(state, type));
   const byState: Record<ItemState, Record<ItemType, number>> = {
     candidate: perType('candidate'), active: perType('active'), deprecated: perType('deprecated'),
     retired: perType('retired'), promoted: perType('promoted'),
@@ -166,6 +176,7 @@ export function buildStatus(input: StatusInput): InstalledStatus {
     generation: identity.generation,
     revision: identity.revision,
     items: tally(input.counts),
+    readyForLook: input.readyForLook,
     pendingForgets: summarizePending(input.pending),
     purgeIncomplete: identity.purgeDebt,
     sourcesGone: input.goneSources,
@@ -174,13 +185,14 @@ export function buildStatus(input: StatusInput): InstalledStatus {
     review: Object.freeze({
       lastReviewMs: input.review.lastReviewMs,
       due: input.review.due,
+      next: input.review.next,
       changedItems: Object.freeze({ total: input.review.changedItems.total, ids: input.review.changedItems.shown }),
     }),
   });
 }
 
 function typeLine(counts: Readonly<Record<ItemType, number>>): string {
-  return ITEM_TYPES.map(type => `${type} ${counts[type]}`).join(', ');
+  return ITEM_TYPES.map(type => `${ITEM_LABELS[type]} ${counts[type]}`).join(', ');
 }
 
 /** A program that writes lessons, as a user reads it. */
@@ -286,6 +298,24 @@ function isoOrNever(ms: number | null, never: string): string {
   return Number.isNaN(date.getTime()) ? String(ms) : date.toISOString();
 }
 
+const REVIEW_DATE = new Intl.DateTimeFormat('en-GB', { dateStyle: 'long', timeZone: 'UTC' });
+
+function nextReviewLine(next: ReviewDate): string {
+  switch (next.kind) {
+    case 'date': {
+      const date = new Date(next.atMs);
+      return Number.isNaN(date.getTime()) ? 'date unavailable.' : `${REVIEW_DATE.format(date)} (UTC).`;
+    }
+    case 'due': return 'due now.';
+    case 'in-progress': return 'a review is in progress.';
+    case 'disabled': return 'curation is disabled.';
+    case 'no-active': return 'no active notes.';
+    case 'all-pinned': return 'all active notes are pinned.';
+    case 'no-clock': return 'the review clock has not started.';
+    default: return next satisfies never;
+  }
+}
+
 /** The terminal text of a status report. A category with no entry prints no line. */
 export function formatStatus(report: StatusReport): string {
   if (!report.installed) return 'curation: not installed';
@@ -293,9 +323,11 @@ export function formatStatus(report: StatusReport): string {
   if (report.curator !== undefined) lines.push(...curatorLines(report.curator));
   const daily = report.dailyUsage;
   if (daily === null) lines.push(report.dailyUsageFault ?? DAILY_USAGE_UNAVAILABLE);
-  if (daily !== undefined && daily !== null) {
-    lines.push(`UTC today: ${daily.calls}/${daily.callLimit} calls, ${daily.tokens}/${daily.tokenLimit} tokens`);
-    if (daily.notice !== null) lines.push(daily.notice);
+  if (daily !== undefined && daily !== null) lines.push(`UTC today: ${daily.calls} calls, ${daily.tokens} tokens`);
+  if (report.waitingText !== undefined) {
+    const { chars, oldestMs } = report.waitingText;
+    lines.push(`Next extract: ${chars} waiting characters.`);
+    if (oldestMs !== null) lines.push(`The oldest waiting message reaches 12 hours at ${isoOrNever(oldestMs + EXTRACT_AGE_MS, 'never')}.`);
   }
   lines.push(`items: ${report.items.total}`);
   for (const state of ITEM_STATES) {
@@ -318,13 +350,95 @@ export function formatStatus(report: StatusReport): string {
       lines.push(`  ${sessionId} #${fromSeq}-#${toSeq} ${code}`);
     }
   }
+  lines.push(`notes ready for the second look: ${report.readyForLook}`);
   const { lastReviewMs, due, changedItems } = report.review;
   lines.push(`last review: ${isoOrNever(lastReviewMs, 'never')}`);
   lines.push(`review due: ${due ? 'yes' : 'no'}`);
+  lines.push(`Next review: ${nextReviewLine(report.review.next)}`);
   const unlisted = changedItems.total - changedItems.ids.length;
   const more = unlisted > 0 ? ` and ${unlisted} more` : '';
   const listed = changedItems.ids.length === 0 ? '' : ` (${changedItems.ids.join(', ')}${more})`;
   lines.push(`items changed by the last review: ${changedItems.total}${listed}`);
+  return lines.join('\n');
+}
+
+/** Keep note text on one line. The report supplies the line breaks. */
+export const terminalLine = (text: string): string => cleanTerminalText(text).replace(/[\t\n]/gu, '');
+
+// ---- list ----
+
+export interface SourceSummary {
+  readonly sessions: number;
+  readonly lastAtMs: number | null;
+  readonly typedAtMs: number | null;
+}
+
+export interface ListNote {
+  readonly item: ItemView;
+  readonly sources: SourceSummary;
+}
+
+export type WaitReason = 'more support' | 'the second look' | 'a free place' | 'a new event';
+
+export interface WaitingNote extends ListNote {
+  readonly waitsFor: WaitReason;
+  readonly replaces: string | null;
+}
+
+export type BuriedItemView = { readonly id: string; readonly state: 'buried' } & ItemFields;
+
+export type RemovedNote = ListNote | {
+  readonly item: BuriedItemView;
+  readonly sources: SourceSummary;
+  readonly citations: readonly ItemCitation[];
+  readonly graveId: number;
+  readonly replaces: string | null;
+  readonly removedAtMs: number;
+  readonly reason: string;
+};
+
+export type ListReport = {
+  readonly active: readonly ListNote[];
+  readonly waiting: readonly WaitingNote[];
+} | { readonly waiting: readonly WaitingNote[] }
+  | { readonly removed: readonly RemovedNote[] };
+
+function sourceSummary({ sessions, lastAtMs, typedAtMs }: SourceSummary): string {
+  if (typedAtMs !== null) return `You said it on ${REVIEW_DATE.format(typedAtMs)}.`;
+  const count = `From ${sessions} session${sessions === 1 ? '' : 's'}`;
+  return lastAtMs === null ? `${count}.` : `${count}, last on ${REVIEW_DATE.format(lastAtMs)}.`;
+}
+
+const noteLine = ({ item }: ListNote | RemovedNote, label = ''): string => `  ${itemCode(item.id)}  ${label}${terminalLine(item.line)}`;
+
+export function formatList(report: ListReport): string {
+  const lines: string[] = [];
+  if ('removed' in report) {
+    if (report.removed.length === 0) return 'There are no removed curation notes.';
+    return ['Removed (not sent to sessions)', ...report.removed.flatMap(note => [
+      noteLine(note, `${ITEM_LABELS[note.item.type]}: `),
+      `        ${sourceSummary(note.sources)}`,
+    ])].join('\n');
+  }
+  const active = 'active' in report ? report.active : [];
+  for (const type of ITEM_TYPES) {
+    const notes = active.filter(({ item }) => item.type === type);
+    if (notes.length > 0) lines.push(ITEM_LABELS[type]);
+    for (const note of notes) lines.push(noteLine(note), `        ${sourceSummary(note.sources)}`);
+  }
+  if (report.waiting.length > 0) lines.push('Waiting (not sent to sessions)');
+  for (const note of report.waiting) {
+    const replace = note.replaces === null ? '' : ` Replaces ${itemCode(note.replaces)}.`;
+    lines.push(noteLine(note, `${ITEM_LABELS[note.item.type]}: `),
+      `        ${sourceSummary(note.sources)}${replace} Waits for ${note.waitsFor}. ` +
+      `Send it to sessions: archive curation accept ${itemCode(note.item.id)}`);
+  }
+  if (lines.length === 0) return 'active' in report ? 'There are no curation notes.' : 'There are no waiting curation notes.';
+  const first = ITEM_TYPES.flatMap(type => active.filter(({ item }) => item.type === type))[0];
+  if (first !== undefined) {
+    const code = itemCode(first.item.id);
+    lines.push('', `Remove a note: archive curation retire ${code}     Details: archive curation show ${code}`);
+  }
   return lines.join('\n');
 }
 
@@ -353,6 +467,7 @@ export type StoredItemInput = RuleItem & {
   readonly revision: number;
   readonly updatedAtMs: number;
   readonly lastUsedAtMs: number | null;
+  readonly contradictionSessions?: readonly string[];
 };
 
 export interface ItemView {
@@ -369,10 +484,15 @@ export interface ItemView {
   readonly activeSinceMs: number | null;
   readonly updatedAtMs: number;
   readonly lastUsedAtMs: number | null;
+  readonly look: ItemLook;
+  readonly replaces: string | null;
+  readonly sources: readonly ItemSource[];
+  readonly contradictionSessions: readonly string[];
 }
 
 export interface ShowReport {
-  readonly item: ItemView;
+  readonly item: ItemView | BuriedItemView;
+  readonly grave?: { readonly id: number; readonly removedAtMs: number; readonly reason: string; readonly replaces: string | null };
   readonly citations: readonly CitationView[];
   /** The citations that the report leaves out because the list is bounded. */
   readonly moreCitations: number;
@@ -390,14 +510,20 @@ export function viewSource(resolved: Result<ArchiveEvent | { readonly deleted: t
 export const citationOf = ({ sessionId, seq }: Pick<ItemCitation, 'sessionId' | 'seq'>): string => `${sessionId}#${seq}`;
 
 /** The item fields for the user's own terminal. This is the one report that carries stored item text. */
-export function buildShow(item: StoredItemInput, citations: Listing<CitationView>): ShowReport {
+export function viewItem(item: StoredItemInput): ItemView {
   const { fields } = item;
   return Object.freeze({
-    item: Object.freeze({
-      id: item.id, state: item.state, type: fields.type, pinned: item.pinned, title: fields.title, line: fields.line,
-      body: fields.body, why: fields.why, revision: item.revision, createdAtMs: item.createdAtMs,
-      activeSinceMs: item.activeSinceMs, updatedAtMs: item.updatedAtMs, lastUsedAtMs: item.lastUsedAtMs,
-    }),
+    id: item.id, state: item.state, type: fields.type, pinned: item.pinned, title: fields.title, line: fields.line,
+    body: fields.body, why: fields.why, revision: item.revision, createdAtMs: item.createdAtMs,
+    activeSinceMs: item.activeSinceMs, updatedAtMs: item.updatedAtMs, lastUsedAtMs: item.lastUsedAtMs,
+    look: item.look ?? 'none', replaces: item.replaces ?? null, sources: item.sources,
+    contradictionSessions: item.contradictionSessions ?? [],
+  });
+}
+
+export function buildShow(item: StoredItemInput, citations: Listing<CitationView>): ShowReport {
+  return Object.freeze({
+    item: viewItem(item),
     citations: citations.shown,
     moreCitations: citations.total - citations.shown.length,
   });
@@ -414,23 +540,27 @@ function sourceText(source: SourceView): string {
 
 /** The terminal text of a show report. */
 export function formatShow(report: ShowReport): string {
-  const { item } = report;
+  const { item, grave } = report;
+  const count = report.citations.length + report.moreCitations;
   const lines = [
-    `${item.id} (${item.type}, ${item.state}${item.pinned ? ', pinned' : ''})`,
-    `title: ${item.title}`,
-    `line: ${item.line}`,
-    `why: ${item.why}`,
-    'body:',
-    ...item.body.split('\n').map(line => `  ${line}`),
-    `created: ${isoOrNever(item.createdAtMs, '-')}`,
-    `active since: ${isoOrNever(item.activeSinceMs, '-')}`,
-    `updated: ${isoOrNever(item.updatedAtMs, '-')}`,
-    `last used: ${isoOrNever(item.lastUsedAtMs, 'never')}`,
-    `revision: ${item.revision}`,
-    `sources: ${report.citations.length + report.moreCitations}`,
+    `Do: ${terminalLine(item.line)}`,
+    'When:',
+    ...item.body.split('\n').map(line => `  ${terminalLine(line)}`),
+    `Why: ${terminalLine(item.why)}`,
+    `From: ${count} citation${count === 1 ? '' : 's'}`,
     ...report.citations.map(({ citation, source }) => `  ${citation} ${sourceText(source)}`),
   ];
   if (report.moreCitations > 0) lines.push(`  and ${report.moreCitations} more citation${report.moreCitations === 1 ? '' : 's'}`);
+  const pinned = item.state !== 'buried' && item.pinned ? ', pinned' : '';
+  lines.push('', `${item.id} (${ITEM_LABELS[item.type]}, ${item.state}${pinned})`, `title: ${terminalLine(item.title)}`);
+  if (item.state !== 'buried') {
+    lines.push(`created: ${isoOrNever(item.createdAtMs, '-')}`, `active since: ${isoOrNever(item.activeSinceMs, '-')}`,
+      `updated: ${isoOrNever(item.updatedAtMs, '-')}`, `last used: ${isoOrNever(item.lastUsedAtMs, 'never')}`,
+      `revision: ${item.revision}`, `look: ${item.look}`);
+  }
+  if (grave !== undefined) lines.push(`removed: ${isoOrNever(grave.removedAtMs, '-')}`, `reason: ${terminalLine(grave.reason)}`);
+  const replaces = item.state === 'buried' ? grave?.replaces : item.replaces;
+  if (replaces != null) lines.push(`replaces: ${replaces}`);
   return lines.join('\n');
 }
 
@@ -514,7 +644,7 @@ function secondLine(second: SecondSkill): string {
 export function formatPromote(report: PromoteReport): string {
   switch (report.kind) {
     case 'promoted':
-      return [`promoted ${report.itemId} as ${report.path}`, secondLine(report.second), '', report.text].join('\n');
+      return [`promoted ${report.itemId} as ${report.path}`, secondLine(report.second), '', cleanTerminalText(report.text)].join('\n');
     case 'conflict':
       return `promotion of ${report.itemId} cannot finish (${report.reason}): ${CONFLICT_TEXT[report.reason]}. ` +
         `Nothing was changed. Path: ${report.path}`;

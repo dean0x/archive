@@ -72,6 +72,7 @@ function digestOf(sha256: Sha256, bytes: Uint8Array): CurationResult<string> {
 export function planPromotion(
   item: PromotionItem, scanSecrets: SecretScan, sha256: Sha256,
 ): CurationResult<SkillPlan> {
+  if (item.fields.type === 'wish') return curationErr('CURATION_TRANSITION');
   const moved = checkTransition(item.state, 'promoted');
   if (!moved.ok) return moved;
   const title = parseTitle(item.fields.title);

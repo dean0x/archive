@@ -5,7 +5,7 @@ import type { CurationResult } from './errors.js';
 import { isEligibleUser } from './rules.js';
 import type { ItemCounts } from './rules.js';
 import { ITEM_TYPES } from './schema.js';
-import type { TrustClass } from './session-entries.js';
+import type { PendingText, TrustClass } from './session-entries.js';
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -14,13 +14,10 @@ const DAY_MS = 86_400_000;
 export const SPAWN_WINDOW_MS = 1_800_000;
 export const SLOT_DAY_MS = DAY_MS;
 export const MAX_SLOTS_PER_WINDOW = 1;
-export const MAX_SLOTS_PER_DAY = 10;
-/** The slots of the 24 hours that a pack of class 2 or 3 leaves free while a session of class 1 is there. */
-export const RESERVED_SLOTS_PER_DAY = 5;
 /** A Stop hook starts work when the published cursor moved by at least this many captures. */
 export const TRIGGER_GAP = 5;
-/** The curator makes no model call before this many eligible user events are counted. */
-export const MIN_USER_EVENTS = 5;
+export const EXTRACT_CHARS = 24_000;
+export const EXTRACT_AGE_MS = 12 * HOUR_MS;
 /** The back-off after the first, second and third failure in a row. */
 export const BACKOFF_MS: readonly [number, number, number] = Object.freeze([HOUR_MS, 6 * HOUR_MS, 24 * HOUR_MS] as const);
 const MAX_BACKOFF_MS = 24 * HOUR_MS;
@@ -30,6 +27,9 @@ export const MAINTENANCE_INTERVAL_MS = 7 * DAY_MS;
 export const REVIEW_INTERVAL_MS = 7 * DAY_MS;
 export const REVIEW_ACTIVE_TRIGGER = 25;
 export const REVIEW_TYPE_TRIGGER = 8;
+export const REVIEW_NEW_TRIGGER = 5;
+/** A check sends at most ten notes. */
+export const MAX_CHECK_ITEMS = 10;
 /** A review run resolves the two newest sources of each item, at most 60 calls. */
 export const REVIEW_SOURCES_PER_ITEM = 2;
 export const MAX_REVIEW_RESOLVES = 60;
@@ -108,39 +108,34 @@ export interface SlotUse {
 }
 
 /**
- * The limit of the claim transaction, on rows that the caller read: one model run per 30 minutes and ten per
- * day. A freed slot counts for nothing. The claim transaction stays the authority.
+ * One model run per 30 minutes. A freed slot counts for nothing. The claim transaction stays the authority.
  */
 export function slotCheck(slots: readonly SlotUse[], nowMs: number): CurationResult<void> {
   if (slots.length > MAX_SLOT_ROWS) return curationErr('CURATION_LIMIT');
   if (!count(nowMs) || !slots.every(slot => count(slot.reservedMs))) return curationErr('CURATION_SCHEMA');
-  const live = slots.filter(slot => slot.state !== 'freed');
-  const recent = live.filter(slot => within(nowMs, slot.reservedMs, SPAWN_WINDOW_MS)).length;
-  const day = live.filter(slot => within(nowMs, slot.reservedMs, SLOT_DAY_MS)).length;
-  return recent >= MAX_SLOTS_PER_WINDOW || day >= MAX_SLOTS_PER_DAY ? curationErr('CURATION_SLOT_LIMIT') : ok(undefined);
+  const recent = slots.some(slot => slot.state !== 'freed' && within(nowMs, slot.reservedMs, SPAWN_WINDOW_MS));
+  return recent ? curationErr('CURATION_SLOT_LIMIT') : ok(undefined);
 }
 
-export type GateDecision = 'run' | 'drain-only' | 'backoff' | 'slot-limit' | 'few-events';
+export type GateDecision = 'run' | 'drain-only' | 'backoff' | 'slot-limit';
 
 export interface GateInput {
   readonly nowMs: number;
   readonly pendingPurge: boolean;
   readonly backoffUntilMs: number;
-  /** The eligible user events that the scans counted and no pack delivered. A pack need not hold that many. */
-  readonly eligibleUserEvents: number;
   readonly slots: readonly SlotUse[];
 }
 
 /** The first reason that stops a model call. A pending purge comes first: deletions drain before every budget check. */
 export function modelGate(input: GateInput): CurationResult<GateDecision> {
-  const { nowMs, backoffUntilMs, eligibleUserEvents } = input;
-  if (!count(nowMs, backoffUntilMs, eligibleUserEvents)) return curationErr('CURATION_SCHEMA');
+  const { nowMs, backoffUntilMs } = input;
+  if (!count(nowMs, backoffUntilMs)) return curationErr('CURATION_SCHEMA');
   if (input.pendingPurge) return ok('drain-only');
   // A back-off longer than the longest step shows a clock that moved back, so it ends.
   if (backoffUntilMs > nowMs && backoffUntilMs - nowMs <= MAX_BACKOFF_MS) return ok('backoff');
   const slots = slotCheck(input.slots, nowMs);
   if (!slots.ok) return slots.error.code === 'CURATION_SLOT_LIMIT' ? ok('slot-limit') : slots;
-  return ok(eligibleUserEvents < MIN_USER_EVENTS ? 'few-events' : 'run');
+  return ok('run');
 }
 
 // ---- failures and back-off (AC-8) ----
@@ -191,6 +186,13 @@ function backoff(step: number, nowMs: number): number {
   return nowMs + (BACKOFF_MS[Math.min(step, BACKOFF_MS.length) - 1] ?? MAX_BACKOFF_MS);
 }
 
+/** Use the durable count for a failed model call. */
+export function recordPaidFailure(state: FailureState, key: string, tries: number, nowMs: number, weak: boolean): FailureOutcome {
+  if (weak) return { state, park: true };
+  if (tries >= PARK_AFTER_FAILURES) return { state: NO_FAILURE, park: true };
+  return { state: { failureKey: key, failureCount: tries, backoffUntilMs: backoff(tries, nowMs) }, park: false };
+}
+
 /**
  * Record one failed run. The step counts failures in a row of one class: an environment failure and a
  * failure of another batch each start the count again. The batch key names the first event of the batch,
@@ -232,30 +234,46 @@ export function maintenanceDue(lastMs: number | null, nowMs: number): CurationRe
 export interface ReviewInput {
   readonly nowMs: number;
   readonly lastReviewMs: number | null;
-  /** The stored review flag, which rises when the active counts cross the threshold. */
+  readonly clockMs: number | null;
+  readonly newActive: number;
+  /** The stored review flag, which rises when the active counts cross a threshold. */
   readonly flagged: boolean;
-  readonly maintenanceDue: boolean;
   /** The active items that are not pinned. A review of none has nothing to do. */
   readonly reviewable: number;
 }
 
-/** A review is due at the weekly maintenance slot, or when the flag is raised. It never runs with nothing to review. */
-export function reviewDue(input: ReviewInput): CurationResult<boolean> {
-  const { nowMs, lastReviewMs, reviewable } = input;
-  if (!count(nowMs, reviewable) || (lastReviewMs !== null && !count(lastReviewMs))) return curationErr('CURATION_SCHEMA');
-  const weekly = input.maintenanceDue && (lastReviewMs === null || !within(nowMs, lastReviewMs, REVIEW_INTERVAL_MS));
-  return ok(reviewable > 0 && (input.flagged || weekly));
+export type NextReview = { readonly kind: 'none' | 'due' } | { readonly kind: 'date'; readonly atMs: number };
+
+/** A review has its own interval and can start early when the active counts trigger it. */
+export function nextReview(input: ReviewInput): CurationResult<NextReview> {
+  const { nowMs, lastReviewMs, clockMs, newActive, reviewable } = input;
+  if (!count(nowMs, newActive, reviewable) || (lastReviewMs !== null && !count(lastReviewMs)) ||
+    (clockMs !== null && !count(clockMs))) return curationErr('CURATION_SCHEMA');
+  const from = clockMs === null ? lastReviewMs : Math.max(clockMs, lastReviewMs ?? clockMs);
+  if (reviewable === 0) return ok({ kind: 'none' });
+  if (input.flagged || newActive >= REVIEW_NEW_TRIGGER || (from !== null && nowMs - from >= REVIEW_INTERVAL_MS)) {
+    return ok({ kind: 'due' });
+  }
+  return ok(from === null ? { kind: 'none' } : { kind: 'date', atMs: from + REVIEW_INTERVAL_MS });
 }
+
+export function reviewDue(input: ReviewInput): CurationResult<boolean> {
+  const next = nextReview(input);
+  return next.ok ? ok(next.value.kind === 'due') : next;
+}
+
+const activeTotal = ({ active }: ItemCounts): number => ITEM_TYPES.reduce((sum, type) => sum + active[type], 0);
 
 /** True at 25 active items, or at 8 active items of one type. */
-export function reviewThresholdReached({ active }: ItemCounts): boolean {
-  return ITEM_TYPES.reduce((sum, type) => sum + active[type], 0) >= REVIEW_ACTIVE_TRIGGER ||
-    ITEM_TYPES.some(type => active[type] >= REVIEW_TYPE_TRIGGER);
+export function reviewThresholdReached(counts: ItemCounts): boolean {
+  return activeTotal(counts) >= REVIEW_ACTIVE_TRIGGER || ITEM_TYPES.some(type => counts.active[type] >= REVIEW_TYPE_TRIGGER);
 }
 
-/** The flag rises on the step that crosses the threshold. A store that stays above it raises it once. */
+/** The total and each type raise the flag only when their own count crosses the threshold. */
 export function crossedReviewThreshold(before: ItemCounts, after: ItemCounts): boolean {
-  return !reviewThresholdReached(before) && reviewThresholdReached(after);
+  const crossed = (from: number, to: number, threshold: number) => from < threshold && to >= threshold;
+  return crossed(activeTotal(before), activeTotal(after), REVIEW_ACTIVE_TRIGGER) ||
+    ITEM_TYPES.some(type => crossed(before.active[type], after.active[type], REVIEW_TYPE_TRIGGER));
 }
 
 // ---- header scan, eligibility scan and delivery (AC-7) ----
@@ -367,18 +385,24 @@ export function passedSessions(waiting: readonly WaitingSession[], olderHalfEnd:
   return passed;
 }
 
-/**
- * The trust class of a run: the strongest one with enough counted messages of its own, with that count. `null`: no
- * class has enough. One sum over all classes would start a model call for each single message of a strong class.
- */
+/** Pick the strongest class with enough text or an old enough user event. */
 export function classOfRun(
-  sessions: readonly { readonly trust: TrustClass; readonly count: number }[],
-): CurationResult<{ readonly trust: TrustClass; readonly count: number } | null> {
+  sessions: readonly (PendingText & { readonly trust: TrustClass })[], nowMs: number,
+): CurationResult<TrustClass | null> {
+  if (sessions.length > MAX_HEADERS) return curationErr('CURATION_LIMIT');
+  if (!count(nowMs) || sessions.some(({ chars, oldestMs }) => !count(chars) || (oldestMs !== null && !count(oldestMs)))) {
+    return curationErr('CURATION_SCHEMA');
+  }
   for (const trust of TRUST_CLASSES) {
-    const counted = countEligible(sessions.filter(session => session.trust === trust)
-      .map(session => ({ userEvents: session.count })));
-    if (!counted.ok) return counted;
-    if (counted.value >= MIN_USER_EVENTS) return ok({ trust, count: counted.value });
+    let chars = 0;
+    let oldestMs: number | null = null;
+    for (const session of sessions) {
+      if (session.trust !== trust) continue;
+      chars += session.chars;
+      if (session.oldestMs === null) continue;
+      oldestMs = oldestMs === null ? session.oldestMs : Math.min(oldestMs, session.oldestMs);
+    }
+    if (oldestMs !== null && (chars >= EXTRACT_CHARS || !within(nowMs, oldestMs, EXTRACT_AGE_MS))) return ok(trust);
   }
   return ok(null);
 }

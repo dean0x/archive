@@ -2,25 +2,27 @@ import { randomBytes } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { readConsent, recheckProject, standaloneWorkerProject } from '@internal/archive';
 import { NAMES, err, isOtherAgent, ok } from '@internal/contract';
-import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
+import type { ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
-import type { ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
+import type { CheckReply, ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
 import type { SourceGroup } from '../core/rules.js';
-import { estimateCallTokens, weakPackFits } from '../core/daily-budget.js';
+import { hasSecretText } from '../core/text.js';
+import type { SecretScan } from '../core/text.js';
 import { curationErr, refusalsIn } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { Refusals } from '../core/refusal.js';
 import type { Runner } from '../core/runners.js';
-import type { CuratorDelta } from '../core/schema.js';
+import { parseItemId } from '../core/schema.js';
+import type { CuratorDelta, ItemId } from '../core/schema.js';
 import {
-  MAX_REVIEW_RESOLVES, MIN_USER_EVENTS, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, isWeak, maintenanceDue,
-  modelGate, recordFailure, reviewDue,
+  MAX_CHECK_ITEMS, MAX_REVIEW_RESOLVES, REVIEW_SOURCES_PER_ITEM, advanceDelivery, decideTrigger, failureKindOf, isWeak, maintenanceDue,
+  modelGate, recordFailure, recordPaidFailure, reviewDue,
 } from '../core/schedule.js';
-import type { FailureKind, FailureState, SessionCursor } from '../core/schedule.js';
+import type { FailureKind, FailureOutcome, FailureState } from '../core/schedule.js';
 import type { CallCode } from './call-history.js';
-import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, readDayUse, releaseClaim } from './claims.js';
-import type { ClaimHandle } from './claims.js';
-import { closeStore, deadlineIn, openStore } from './db.js';
+import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, refundTry, releaseClaim, triesSpent } from './claims.js';
+import type { AttemptWork, ClaimHandle, TryCharge } from './claims.js';
+import { closeStore, deadlineIn, openStore, withTx } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import { disableDevflow } from './devflow-switch.js';
 import { logCurationError, logCuratorCommit } from './errlog.js';
@@ -35,24 +37,27 @@ import { archive as realArchive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
 import { DEFAULT_BUSY_MS, drainDeletions, failClosedChildren } from './purge.js';
 import type { PurgeDeps } from './purge.js';
+import { REVIEW_PART_CURSOR, finishReviewPart, queuedReviewIds, reserveReviewPart, reviewAttemptKey } from './review-store.js';
 import { readRunnerState } from './runner-choice.js';
 import { realTimers, runCurator } from './spawn.js';
 import type { CuratorRequest, CuratorRun, Timers } from './spawn.js';
 import {
-  commitBuiltPlan, commitPlan, readReviewSources, readSnapshot, readSourceLinks, syncFeedbackConsent,
+  commitBuiltPlan, commitLook, commitPlan, deleteAttempt, readReviewSources, readSnapshot, readSourceLinks, replacementSourcesIn, syncFeedbackConsent,
 } from './store.js';
 import type {
-  BudgetPatch, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, ParkedBatch, SessionMove, StoreSnapshot, StoredItem,
-  WriteGuard,
+  BudgetPatch, ChargedRange, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, LookChange, ParkedBatch, SessionMove, SessionPosition,
+  StoreSnapshot, StoredItem, WriteGuard,
 } from './store.js';
+import { prepareCheck } from './worker-check.js';
 import { planDeltas, planMaintenance } from './worker-commit.js';
-import { maintenanceSources, readMaintenanceGroups, readReplyFacts, storedEntry } from './worker-facts.js';
+import type { TrustClass } from '../core/session-entries.js';
+import { maintenanceSources, readCitationEntry, readMaintenanceGroups, readReplacementAge, readReplyFacts, readWaitingTrust } from './worker-facts.js';
 import type { ReplyFacts } from './worker-facts.js';
 import { deliverFeedback } from './worker-feedback.js';
 import { boundRunner, chooseProgram, writeChoice } from './worker-runner.js';
 import type { BoundRunner } from './worker-runner.js';
-import { DEFAULT_SCAN_LIMITS, DELIVERY_CURSOR, deliverArchive, hasClassOne, scanArchive } from './worker-scan.js';
-import type { ScanLimits, ScanOutcome, TrackedSession } from './worker-scan.js';
+import { DEFAULT_SCAN_LIMITS, DELIVERY_CURSOR, deliverArchive, scanArchive } from './worker-scan.js';
+import type { ScanLimits, ScanOutcome } from './worker-scan.js';
 
 // The detached curation worker (plan step 14). One run: check the project, switch devflow off for the checkout, drain
 // the deletions, claim the store and reserve a model slot, then scan, pack, call the model child, commit its reply
@@ -68,7 +73,7 @@ export const MAX_PURGE_POLLS = Math.ceil(WATCHDOG_MS / PURGE_POLL_MS) + 1;
 
 /** The archive calls of a worker run. */
 export type WorkerArchive = Pick<ArchivePort,
-  | 'appendFeedback' | 'checkActiveProject' | 'checkClaudeDir' | 'copyGroups' | 'guardPath' | 'listDeletions'
+  | 'appendFeedback' | 'checkActiveProject' | 'checkClaudeDir' | 'copyGroups' | 'currentCursor' | 'guardPath' | 'listDeletions'
   | 'listRecentSessions' | 'listSessions' | 'projectFolders' | 'readAnchorSibling' | 'readEvents' | 'removeAnchorSibling'
   | 'resolveCitation' | 'scanSecrets' | 'sessionOrigins' | 'writeAnchorSibling'>;
 
@@ -268,11 +273,10 @@ function refreshIndex(run: Run): void {
   if (!done.ok) logCode(run, done.error.code);
 }
 
-function positionsOf(run: Run, ids: readonly SessionId[]): ShellResult<ReadonlyMap<SessionId, SessionCursor>> {
+function positionsOf(run: Run, ids: readonly SessionId[]): ShellResult<ReadonlyMap<SessionId, SessionPosition>> {
   const snapshot = readSnapshot(run.store, { deadline: run.deadline(), states: [], sessions: ids });
   if (!snapshot.ok) return snapshot;
-  return ok(new Map(snapshot.value.sessions.map(({ sessionId, scanSeq, deliverSeq, userEvents }) =>
-    [sessionId, { scanSeq, deliverSeq, userEvents }])));
+  return ok(new Map(snapshot.value.sessions.map(position => [position.sessionId, position])));
 }
 
 /** Everything that a claimed step needs. */
@@ -283,6 +287,7 @@ interface Held {
   reserved: boolean;
   /** True once the model dispatch marked the slot as used. */
   used: boolean;
+  charge?: TryCharge & { readonly work: AttemptWork };
 }
 
 const guardOf = (held: Held, extra: Partial<WriteGuard> = {}): WriteGuard =>
@@ -305,50 +310,114 @@ interface Job {
   readonly delivery?: number;
   /** The store revision that the batch was packed at. */
   readonly revision: number;
+  readonly reviewPart?: number;
+  /** Review members settled by this part, including notes left out of the call. */
+  readonly reviewMembers?: ReadonlySet<string>;
 }
 
 function cursorsOf(job: Job): CursorMoves {
-  return job.mode === 'review' ? {} : {
+  return job.mode !== 'extract' ? {} : {
     sessions: job.moves, ...(job.delivery === undefined ? {} : { named: [{ name: DELIVERY_CURSOR, position: job.delivery }] }),
   };
 }
 
+function chargedRangesOf({ ranges, citations }: PackedBatch): readonly ChargedRange[] {
+  return ranges.map(({ sessionId, fromSeq, toSeq }) => ({
+    sessionId, fromSeq, toSeq,
+    userSeqs: citations.filter(sent => sent.sessionId === sessionId && sent.kind === 'user').map(({ seq }) => seq),
+  }));
+}
+
+/** Park and pass only the parts that still wait. A later scan measures text after these positions. */
+function passChargedRanges(
+  run: Run, plan: CommitPlan, key: string, ranges: readonly ChargedRange[], code: string,
+): ShellResult<CommitReceipt> {
+  const current = positionsOf(run, ranges.map(range => range.sessionId));
+  if (!current.ok) return current;
+  const sessions: SessionMove[] = [];
+  const parked: ParkedBatch[] = [];
+  for (const range of ranges) {
+    const { sessionId, toSeq } = range;
+    const position = current.value.get(sessionId) ?? { scanSeq: 0, deliverSeq: 0, userEvents: 0 };
+    if (position.deliverSeq >= toSeq) continue;
+    const fromSeq = Math.max(range.fromSeq, position.deliverSeq + 1);
+    const userEvents = range.userSeqs.filter(seq => seq >= fromSeq).length;
+    const next = advanceDelivery(position, { toSeq, userEvents });
+    if (!next.ok) return next;
+    sessions.push({ sessionId, ...next.value, chars: 0, oldestMs: null });
+    parked.push({ sessionId, fromSeq, toSeq, code });
+  }
+  return commitBuiltPlan(run.store, { deadline: run.deadline(), guard: plan.guard }, tx => {
+    const cleared = deleteAttempt(tx, 'extract', key);
+    return cleared.ok ? ok({ ...plan, cursors: { sessions }, parked: parked.slice(0, MAX_PARKED) }) : cleared;
+  });
+}
+
 /**
- * Record a failure of a claimed run. A busy or stale code records nothing. An environment failure backs off and
- * never parks. The third failure of one batch in a row parks the ranges of the batch and moves past them. A batch
- * failure of a weak pack parks at once. `ofRunner` says that the failure is of a try of the runner: an environment
- * code is then kept as the reason why the lessons wait, and another code removes that reason.
+ * An unpaid fault backs off without parking. A paid fault uses the work's durable count.
+ * A weak pack parks on its first paid fault. A busy or stale code records nothing.
  */
 function recordRunFailure(
-  held: Held, snapshot: StoreSnapshot, code: string, job: Job | undefined, ofRunner = false,
+  held: Held, snapshot: StoreSnapshot, code: string, job: Job | undefined,
+  { ofRunner = false, spent, freeUnpaidSlot }: {
+    readonly ofRunner?: boolean;
+    readonly spent?: { readonly count: number; readonly ranges?: readonly ChargedRange[] };
+    readonly freeUnpaidSlot?: boolean;
+  } = {},
 ): WorkerOutcome {
-  const { run } = held;
+  const { run, charge } = held;
   logCode(run, code);
   const kind: FailureKind | 'none' = failureKindOf(code);
-  if (kind === 'none') return outcome('stale', code);
-  if (kind === 'busy') return outcome('failed', code);
+  const status = kind === 'none' ? 'stale' : 'failed';
+  const record = kind !== 'none' && kind !== 'busy';
+  const refund = charge === undefined || freeUnpaidSlot === undefined ? undefined : { charge, freeUnpaidSlot };
+  if (!record && refund === undefined) return outcome(status, code);
   const nowMs = run.deps.now();
-  const key = job?.batch.key ?? (job?.mode === 'review' ? 'review' : null);
-  const next = recordFailure(failureState(snapshot), kind, key, nowMs, isWeak(job?.batch.class ?? null));
+  const prior = failureState(snapshot);
+  const part = job?.reviewPart;
+  const key = charge?.work.keys[0] ?? (part === undefined ? job?.batch.key ?? null : reviewAttemptKey(part));
+  const tries = freeUnpaidSlot === undefined ? spent?.count ?? charge?.count : undefined;
+  let next: ShellResult<FailureOutcome> = ok({ state: prior, park: false });
+  if (record) {
+    next = tries !== undefined && key !== null
+      ? ok(recordPaidFailure(prior, key, tries, nowMs, isWeak(job?.batch.class ?? null) && (ofRunner || spent !== undefined || kind === 'batch')))
+      : recordFailure(prior, 'environment', null, nowMs);
+  }
   if (!next.ok) return outcome('failed', code);
   const { state, park } = next.value;
   const budget: BudgetPatch = {
     failureCount: state.failureCount, failureKey: state.failureKey, backoffUntilMs: state.backoffUntilMs,
-    // A failed review stays due, so that the next run after the back-off tries it again. A parked review ends the try.
-    ...(job?.mode === 'review' ? (park ? { lastReviewMs: nowMs, reviewDue: false } : { reviewDue: true }) : {}),
   };
   const parking = park && job?.mode === 'extract' ? job : undefined;
+  const ranges = spent?.ranges;
   const plan: CommitPlan = {
-    nowMs, guard: guardOf(held), budget,
-    ...(ofRunner ? { runnerWait: kind === 'environment' ? code : null } : {}),
-    ...(parking === undefined ? {} : {
+    nowMs, guard: guardOf(held, job === undefined ? {} : { storeRevision: job.revision, noPendingPurge: ranges !== undefined }),
+    ...(record ? { budget } : {}),
+    ...(record && ofRunner ? { runnerWait: kind === 'environment' ? code : null } : {}),
+    ...(parking === undefined || ranges !== undefined ? {} : {
       cursors: cursorsOf(parking),
-      parked: parking.batch.ranges.slice(0, MAX_PARKED).map(({ sessionId, fromSeq, toSeq }) => ({ sessionId, fromSeq, toSeq, code })),
+      parked: parking.batch.ranges.slice(0, MAX_PARKED)
+        .map(({ sessionId, fromSeq, toSeq }) => ({ sessionId, fromSeq, toSeq, code })),
     }),
   };
-  const written = commitPlan(run.store, plan, run.deadline());
+  let written: ShellResult<CommitReceipt>;
+  if (refund !== undefined) {
+    written = commitBuiltPlan(run.store, { deadline: run.deadline(), guard: plan.guard }, tx => {
+      const returned = refundTry(tx, held.handle.token, refund.charge.work, nowMs, refund.charge, refund.freeUnpaidSlot);
+      return returned.ok ? ok(plan) : returned;
+    });
+  } else if (parking !== undefined && ranges !== undefined && key !== null) {
+    written = passChargedRanges(run, plan, key, ranges, code);
+  } else if (park && part !== undefined && job !== undefined) {
+    written = commitBuiltPlan(run.store, { deadline: run.deadline(), guard: { ...plan.guard, noPendingPurge: true } }, tx => {
+      const finished = finishReviewPart(tx, part, job.reviewMembers ?? job.batch.sentItemIds, nowMs);
+      return finished.ok ? ok({ ...plan, budget: { ...budget, ...finished.value } }) : finished;
+    });
+  } else {
+    written = commitPlan(run.store, plan, run.deadline());
+  }
   if (!written.ok) return outcome(failureKindOf(written.error.code) === 'none' ? 'stale' : 'failed', written.error.code);
-  return outcome('failed', code, { parked: park });
+  return outcome(status, code, { parked: park });
 }
 
 /** Free the slot of a run that made no model call. A slot that the dispatch used stays spent. */
@@ -392,30 +461,9 @@ function notStarted(held: Held, job: Job, reason: string): WorkerOutcome {
   return idle(reason);
 }
 
-/**
- * Why a weak pack does not start: `reserve` when the pack would take the part of the day that class 1 keeps and a
- * session of class 1 is there, or a usage that can not be read. Absent: the pack starts. The archive is read for
- * class 1 only when the pack does not fit.
- */
-function weakPackStop(
-  held: Held, { batch }: Job, tracked: readonly TrackedSession[],
-): ShellResult<'reserve' | 'daily-usage-unavailable' | undefined> {
-  const { run } = held;
-  if (!isWeak(batch.class)) return ok(undefined);
-  const use = readDayUse(run.store, held.handle, run.deps.now(), run.deadline());
-  if (!use.ok) return use.error.code === 'CURATION_DAILY_UNAVAILABLE' ? ok('daily-usage-unavailable') : use;
-  if (weakPackFits({ ...use.value, packChars: batch.stdin.length })) return ok(undefined);
-  const classOne = hasClassOne(run.p, run.deps.archive, tracked);
-  if (!classOne.ok) return classOne;
-  return ok(classOne.value ? 'reserve' : undefined);
-}
-
-/**
- * May each session of another agent whose text is in the pack still give notes? A person can take the agent back, or
- * delete a session, while the run goes on. A pack of Claude Code alone takes no read.
- */
-function sourcesStand(run: Run, { citations }: PackedBatch): ShellResult<boolean> {
-  const others = [...new Set(citations.map(sent => sent.sessionId))].filter(isOtherAgent);
+/** May each session that gives text or support still give notes? Claude Code alone takes no read. */
+function sourcesStand(run: Run, { citations, supportSessionIds = [] }: PackedBatch): ShellResult<boolean> {
+  const others = [...new Set([...citations.map(sent => sent.sessionId), ...supportSessionIds])].filter(isOtherAgent);
   if (others.length === 0) return ok(true);
   const origins = run.deps.archive.sessionOrigins(run.p, others);
   return origins.ok ? ok(others.every(id => origins.value.get(id)?.notes === 'yes')) : origins;
@@ -424,13 +472,23 @@ function sourcesStand(run: Run, { citations }: PackedBatch): ShellResult<boolean
 async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
   const { run } = held;
   const { deps, control, store } = run;
+  const key = job.reviewPart === undefined ? job.batch.key : reviewAttemptKey(job.reviewPart);
+  if (key === null) return recordRunFailure(held, snapshot, 'CURATION_SCHEMA', job);
+  const work: AttemptWork = {
+    mode: job.mode, keys: job.mode === 'check' ? [...job.batch.sentItemIds] : [key],
+    ...(job.mode === 'extract' ? { ranges: chargedRangesOf(job.batch) } : {}),
+  };
+  const spent = triesSpent(store, run.deadline(), work);
+  if (!spent.ok) return recordRunFailure(held, snapshot, spent.error.code, job);
+  if (spent.value !== null) return recordRunFailure(held, snapshot, 'CURATION_TRIES_SPENT', job, { spent: spent.value });
+  let freeUnpaidSlot: boolean | undefined;
   const bound = boundRunner(run.p, deps.archive, deps.runners);
-  if (!bound.ok) return recordRunFailure(held, snapshot, bound.error.code, job, true);
+  if (!bound.ok) return recordRunFailure(held, snapshot, bound.error.code, job, { ofRunner: true });
   if (bound.value === undefined) return notStarted(held, job, 'no-runner');
   let withdrawn = false;
   const child = deps.curator({
     p: run.p, batch: job.batch,
-    checkLaunch: form => {
+    checkLaunch: () => {
       // Before the slot, so that a call that must not start costs none.
       const stand = sourcesStand(run, job.batch);
       if (!stand.ok) return stand;
@@ -438,20 +496,17 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
       if (withdrawn) return curationErr('CURATION_STALE');
       const nowMs = deps.now();
       const marked = markSlotUsed(store, { ...held.handle, isCurrent: run.isCurrent }, run.deadline(), {
-        nowMs, estimate: estimateCallTokens(job.batch.stdin.length, form), storeRevision: job.revision,
+        nowMs, storeRevision: job.revision,
         ...(run.consentId === undefined ? {} : { consentId: run.consentId }),
-      });
+      }, work);
       if (!marked.ok) return marked;
-      if (marked.value.waiting === true) return curationErr('CURATION_DAILY_LIMIT');
       if (!marked.value.used) return curationErr('CURATION_STALE');
       held.used = true;
+      held.charge = { work, ...marked.value };
       return run.isCurrent() ? ok(new Date(nowMs).toISOString()) : err('NOT_ACTIVE');
     },
     canRecord: run.isCurrent,
-    refund: () => {
-      const freed = freeSlot(store, held.handle, run.deadline(), 'used');
-      if (!freed.ok) logCode(run, freed.error.code);
-    },
+    refund: (free = true) => { freeUnpaidSlot = free; },
   }, bound.value);
   control.track(child);
   const unwatch = control.watch(() => purgePending(run));
@@ -473,16 +528,19 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   if (!reply.ok) {
     if (withdrawn) return notStarted(held, job, 'sources-changed');
     const { code } = reply.error;
-    if (code !== 'CURATION_DAILY_LIMIT' && code !== 'CURATION_DAILY_UNAVAILABLE') {
-      return recordRunFailure(held, snapshot, code, job, true);
-    }
-    return notStarted(held, job, code === 'CURATION_DAILY_LIMIT' ? 'daily-limit' : 'daily-usage-unavailable');
+    return recordRunFailure(held, snapshot, code, job, {
+      ofRunner: true, ...(freeUnpaidSlot === undefined ? {} : { freeUnpaidSlot }),
+    });
   }
+  if (job.mode === 'check' && 'mode' in reply.value) return commitCheckReply(held, snapshot, job, reply.value);
+  if (job.mode === 'check' || 'mode' in reply.value) return recordRunFailure(held, snapshot, 'CURATION_SCHEMA', job);
   return commitReply(held, snapshot, job, reply.value, true);
 }
 
 /** The facts that the rules need for a reply. A reply with only signals of use needs none, so it takes no read. */
-async function factsForReply(run: Run, job: Job, deltas: readonly CuratorDelta[]): Promise<ShellResult<ReplyFacts>> {
+async function factsForReply(
+  run: Run, job: Job, deltas: readonly CuratorDelta[], items: readonly StoredItem[],
+): Promise<ShellResult<ReplyFacts>> {
   const judged = deltas.filter(delta => delta.kind !== 'applied');
   if (judged.length === 0) return ok({ sessions: new Map(), links: new Map() });
   const named = [...new Set(judged.flatMap(delta => (delta.kind === 'add' ? [] : [delta.itemId])))];
@@ -491,7 +549,8 @@ async function factsForReply(run: Run, job: Job, deltas: readonly CuratorDelta[]
   // A signal of use adds its sources too, so a later change of the reply must find their sessions.
   const cited = deltas.flatMap(delta => delta.citations
     .filter(({ sessionId, seq }) => job.batch.batch.has(`${sessionId}#${seq}`)).map(({ sessionId }) => sessionId));
-  return readReplyFacts(run.p, run.deps.archive, stored.value, cited, { mode: job.mode, deltas });
+  const waitingWishes = new Set(items.filter(item => item.fields.type === 'wish' && item.look === 'wait').map(item => item.id));
+  return readReplyFacts(run.p, run.deps.archive, stored.value, cited, { mode: job.mode, deltas, waitingWishes });
 }
 
 /** `answered` says that the runner gave this reply, so its commit removes the reason why the lessons waited. */
@@ -500,29 +559,47 @@ async function commitReply(
 ): Promise<WorkerOutcome> {
   const { run } = held;
   // The archive is read before the write transaction. The revision guard keeps the sources as they are read.
-  const facts = await run.control.until(factsForReply(run, job, deltas));
+  const facts = await run.control.until(factsForReply(run, job, deltas, snapshot.items));
   const ended = run.control.reason();
   if (facts === undefined || ended !== undefined) return endedOutcome(ended);
   if (!facts.ok) return recordRunFailure(held, snapshot, facts.error.code, job);
   const nowMs = run.deps.now();
   const guard = guardOf(held, { noPendingPurge: true, storeRevision: job.revision });
-  const review = job.mode === 'review';
   let refusals: Refusals = { leftOut: 0, reasons: [] };
-  const committed = commitBuiltPlan(run.store, { deadline: run.deadline(), guard }, tx => {
-    const planned = planDeltas(tx, {
-      mode: job.mode, deltas, batch: job.batch.batch, facts: facts.value, nowMs, suffix: run.deps.itemSuffix,
+  let needed: readonly SessionId[] | undefined;
+  const commit = (waitingTrust?: ReadonlyMap<SessionId, TrustClass>) =>
+    commitBuiltPlan(run.store, { deadline: run.deadline(), guard }, tx => {
+      const planned = planDeltas(tx, {
+        mode: job.mode, deltas, batch: job.batch.batch, facts: facts.value, nowMs, suffix: run.deps.itemSuffix,
+        ...(waitingTrust === undefined ? { onFull: sessions => { needed = sessions; } } : { waitingTrust }),
+      });
+      if (!planned.ok) return planned;
+      const work = held.charge?.work;
+      if (work !== undefined && work.mode !== 'review') {
+        for (const key of work.keys) {
+          const cleared = deleteAttempt(tx, work.mode, key);
+          if (!cleared.ok) return cleared;
+        }
+      }
+      const finished = job.reviewPart === undefined ? ok({})
+        : finishReviewPart(tx, job.reviewPart, job.reviewMembers ?? job.batch.sentItemIds, nowMs);
+      if (!finished.ok) return finished;
+      const { items, signals, ops } = planned.value;
+      refusals = planned.value.refusals;
+      return ok<CommitPlan>({
+        nowMs, guard, items, signals, ops, cursors: cursorsOf(job), ...(answered ? { runnerWait: null } : {}),
+        budget: {
+          failureCount: 0, failureKey: null, backoffUntilMs: 0,
+          ...finished.value,
+        },
+      });
     });
-    if (!planned.ok) return planned;
-    const { items, signals, ops, reviewCrossed } = planned.value;
-    refusals = planned.value.refusals;
-    return ok<CommitPlan>({
-      nowMs, guard, items, signals, ops, cursors: cursorsOf(job), ...(answered ? { runnerWait: null } : {}),
-      budget: {
-        failureCount: 0, failureKey: null, backoffUntilMs: 0,
-        ...(review ? { lastReviewMs: nowMs, reviewDue: false } : reviewCrossed ? { reviewDue: true } : {}),
-      },
-    });
-  });
+  let committed = commit();
+  if (!committed.ok && needed !== undefined) {
+    const trust = readWaitingTrust(run.p, run.deps.archive, needed);
+    if (!trust.ok) return recordRunFailure(held, snapshot, trust.error.code, job);
+    committed = commit(trust.value);
+  }
   if (!committed.ok) {
     // Only a plan that left out every note names its reasons. A store error has none.
     const refusedAll = refusalsIn(committed);
@@ -537,9 +614,10 @@ async function commitReply(
 // ---- extract mode ----
 
 /** The notes for the deduplication context: pinned first, then active, then candidates. */
-function contextItems(items: readonly StoredItem[]): readonly ContextItem[] {
+function contextItems(items: readonly StoredItem[], scan: SecretScan): readonly ContextItem[] {
   const rank = (item: StoredItem): number => (item.pinned ? 0 : item.state === 'active' ? 1 : 2);
-  return items.filter(item => item.state === 'active' || item.state === 'candidate')
+  return items.filter(({ state, fields }) =>
+    (state === 'active' || state === 'candidate') && !hasSecretText(scan, fields.title, fields.line))
     .toSorted((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id))
     .map(({ id, state, fields, pinned }) => ({ id, type: fields.type, state, title: fields.title, line: fields.line, pinned }));
 }
@@ -552,8 +630,9 @@ function scanStep(held: Held, snapshot: StoreSnapshot, storeRevision: number): S
   const { run } = held;
   const { deps, store, p } = run;
   const stored = snapshot.cursors.get(DELIVERY_CURSOR) ?? 0;
+  const nowMs = deps.now();
   const scanned = scanArchive(p, deps.archive, run.limits, {
-    header: snapshot.header, delivery: stored, positionsOf: ids => positionsOf(run, ids),
+    nowMs, header: snapshot.header, delivery: stored, positionsOf: ids => positionsOf(run, ids),
   });
   if (!scanned.ok) return { failed: scanned.error.code };
   const scan = scanned.value;
@@ -585,42 +664,70 @@ function passUnreadable(
   return written.ok ? ok(written.value.revision) : written;
 }
 
-/** Send the normal pack of a scan, when one class has enough messages. */
+/** Send the pack of the strongest class that is due. */
 async function sendPack(
   held: Held, snapshot: StoreSnapshot, { scan, revision }: Extract<Scanned, { readonly scan: ScanOutcome }>,
 ): Promise<WorkerOutcome> {
   const { run } = held;
   const { deps, store, p } = run;
   const nowMs = deps.now();
-  const gate = modelGate({ nowMs, pendingPurge: false, backoffUntilMs: 0, eligibleUserEvents: scan.eligible, slots: [] });
-  if (!gate.ok) return recordRunFailure(held, snapshot, gate.error.code, undefined);
-  if (gate.value === 'few-events' || scan.trust === null) return idle('few-events');
+  if (scan.trust === null) return idle('waiting-text');
 
   const delivered = deliverArchive(p, deps.archive, run.limits, {
-    mode: 'extract', items: contextItems(snapshot.items), tracked: scan.tracked, trust: scan.trust, use: scan.use,
-    delivery: scan.delivery,
+    nowMs, mode: 'extract', items: contextItems(snapshot.items, deps.archive.scanSecrets),
+    tracked: scan.tracked, trust: scan.trust, use: scan.use, delivery: scan.delivery,
   });
   if (!delivered.ok) return recordRunFailure(held, snapshot, delivered.error.code, undefined);
   const { batch, moves, delivery, fault, passed } = delivered.value;
   const kept = passUnreadable(held, moves, passed, revision);
   if (!kept.ok) return recordRunFailure(held, snapshot, kept.error.code, undefined);
   const job: Job = { mode: 'extract', batch, moves, delivery, revision: kept.value };
-  if (batch.citations.length > 0) {
+  if (batch.userEvents > 0) {
     // A read that failed after some pages still leaves a valid pack. The code goes to the log.
     if (fault !== null) logCode(run, fault);
-    const stop = weakPackStop(held, job, scan.tracked);
-    if (!stop.ok) return recordRunFailure(held, snapshot, stop.error.code, undefined);
-    return stop.value === undefined ? dispatch(held, snapshot, job) : notStarted(held, job, stop.value);
+    return dispatch(held, snapshot, job);
   }
-  // Nothing to send: the pack holds only events that are never eligible. The positions move without a model call.
+  // The consumed prefix has no user event. Pass it without a call and leave any later user event in place.
   const moved = commitPlan(store, { nowMs, guard: guardOf(held, { storeRevision: job.revision }), cursors: cursorsOf(job) }, run.deadline());
   if (!moved.ok) return recordRunFailure(held, snapshot, moved.error.code, undefined);
   return fault === null ? idle('no-events') : recordRunFailure(held, snapshot, fault, undefined);
 }
 
-async function extractRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOutcome> {
-  const scanned = scanStep(held, snapshot, snapshot.identity.revision);
-  return 'failed' in scanned ? recordRunFailure(held, snapshot, scanned.failed, undefined) : sendPack(held, snapshot, scanned);
+// ---- check mode ----
+
+function commitCheckReply(held: Held, snapshot: StoreSnapshot, job: Job, reply: CheckReply): WorkerOutcome {
+  const { run } = held;
+  const changes: LookChange[] = [];
+  // Follow pack order. Only a verdict that can activate a replacement needs its age.
+  for (const sent of job.batch.sentItemIds) {
+    const id = parseItemId(sent);
+    if (!id.ok) return recordRunFailure(held, snapshot, id.error.code, job);
+    const verdict = reply.verdicts.get(id.value) ?? { kind: 'wait' } as const;
+    const item = snapshot.items.find(note => note.id === id.value);
+    if (item?.replaces == null || (verdict.kind !== 'keep' && verdict.kind !== 'repair')) {
+      changes.push({ itemId: id.value, verdict });
+      continue;
+    }
+    const sources = withTx(run.store, { mode: 'read', deadline: run.deadline() }, tx => replacementSourcesIn(tx, id.value));
+    if (!sources.ok) return recordRunFailure(held, snapshot, sources.error.code, job);
+    if (sources.value === null) {
+      changes.push({ itemId: id.value, verdict });
+      continue;
+    }
+    const age = readReplacementAge(run.p, run.deps.archive, sources.value, job.revision);
+    if (!age.ok) return recordRunFailure(held, snapshot, age.error.code, job);
+    changes.push({ itemId: id.value, verdict, replacementAge: age.value });
+  }
+  const stand = sourcesStand(run, job.batch);
+  if (!stand.ok) return recordRunFailure(held, snapshot, stand.error.code, job);
+  if (!stand.value) return outcome('stale', 'sources-changed');
+  const guard = guardOf(held, { noPendingPurge: true, storeRevision: job.revision });
+  const nowMs = run.deps.now();
+  const saved = commitLook(run.store, { nowMs, guard, changes, answered: true }, run.deadline());
+  if (!saved.ok) return recordRunFailure(held, snapshot, saved.error.code, job);
+  logCommit(run, 'ok', { leftOut: 0, reasons: [] }, nowMs);
+  refreshIndex(run);
+  return outcome('committed', 'committed', { mode: 'check', deltas: changes.length });
 }
 
 // ---- review mode ----
@@ -630,37 +737,17 @@ interface Evidence {
   readonly entries: readonly PackEntry[];
 }
 
-interface Source {
-  readonly sessionId: SessionId;
-  readonly event: ArchiveEvent;
-}
-
-/**
- * The pack entries of the live sources, under the same rules as a delivery, with the strongest class first. A pack
- * holds one class, so it holds the strongest one that is there.
- */
-function sourceEntries(run: Run, sources: readonly Source[]): ShellResult<readonly PackEntry[]> {
-  const origins = run.deps.archive.sessionOrigins(run.p, sources.map(source => source.sessionId));
-  if (!origins.ok) return origins;
-  const entries: PackEntry[] = [];
-  for (const { sessionId, event } of sources) {
-    const origin = origins.value.get(sessionId);
-    if (origin === undefined) continue;
-    const entry = storedEntry(run.p, run.deps.archive, origin, sessionId, event);
-    if (!entry.ok) return entry;
-    if (entry.value !== undefined) entries.push(entry.value);
-  }
-  return ok(entries.toSorted((a, b) => a.trust - b.trust));
-}
-
-/** The active index with the two newest sources of each item, and the events of those sources through the archive. */
-function reviewEvidence(held: Held, snapshot: StoreSnapshot): ShellResult<Evidence> {
+/** Read the two newest sources of each note. Order the usable events by trust, strongest first. */
+function reviewEvidence(held: Held, reviewable: readonly StoredItem[]): ShellResult<Evidence> {
   const { run } = held;
-  const reviewable = snapshot.items.filter(item => item.state === 'active' && !item.pinned);
   const sources = readReviewSources(run.store, reviewable.map(item => item.id), REVIEW_SOURCES_PER_ITEM, run.deadline());
   if (!sources.ok) return sources;
-  const live: Source[] = [];
+  const ids = [...new Set([...sources.value.values()].flatMap(rows => rows.filter(row => !row.gone).map(row => row.sessionId)))];
+  const { p, deps: { archive } } = run;
+  const origins = archive.sessionOrigins(p, ids);
+  if (!origins.ok) return origins;
   const items: ContextItem[] = [];
+  const entries: PackEntry[] = [];
   let resolves = 0;
   for (const item of reviewable) {
     const resolved: { sessionId: SessionId; seq: number; gone: boolean }[] = [];
@@ -670,44 +757,88 @@ function reviewEvidence(held: Held, snapshot: StoreSnapshot): ShellResult<Eviden
         continue;
       }
       resolves += 1;
-      const found = run.deps.archive.resolveCitation(run.p, `${sessionId}#${seq}`);
-      if (!found.ok && found.error.code !== 'NOT_FOUND') return found;
-      const deleted = !found.ok || 'deleted' in found.value;
-      resolved.push({ sessionId, seq, gone: deleted });
-      if (found.ok && !('deleted' in found.value)) live.push({ sessionId, event: found.value });
+      const found = readCitationEntry(p, archive, origins.value.get(sessionId), sessionId, seq);
+      if (!found.ok) return found;
+      if (found.value === undefined) continue;
+      resolved.push({ sessionId, seq, gone: found.value === null });
+      if (found.value !== null) entries.push(found.value);
     }
     items.push({ id: item.id, type: item.fields.type, state: item.state, title: item.fields.title, line: item.fields.line, pinned: item.pinned, sources: resolved });
   }
-  const entries = sourceEntries(run, live);
-  return entries.ok ? ok({ items, entries: entries.value }) : entries;
+  return ok({ items, entries: entries.toSorted((a, b) => a.trust - b.trust) });
 }
 
-/**
- * A weak review gives way to class 1. It stays due, and then the scan runs. A pack of class 1 goes out in its place,
- * and so does the normal pack while the review has to leave the reserve. Each write is guarded with the revision of
- * the one before, so a change of a person after the evidence was read ends the run as stale.
- */
-async function weakReview(held: Held, snapshot: StoreSnapshot, job: Job): Promise<WorkerOutcome> {
-  const kept = keepReviewDue(held, job.revision);
-  if (!kept.ok) return recordRunFailure(held, snapshot, kept.error.code, undefined);
-  const scanned = scanStep(held, snapshot, kept.value.revision);
-  if ('failed' in scanned) return recordRunFailure(held, snapshot, scanned.failed, undefined);
-  if (scanned.scan.trust === 1) return sendPack(held, snapshot, scanned);
-  const stop = weakPackStop(held, job, scanned.scan.tracked);
-  if (!stop.ok) return recordRunFailure(held, snapshot, stop.error.code, undefined);
-  if (stop.value === 'reserve') return sendPack(held, snapshot, scanned);
-  return stop.value === undefined ? dispatch(held, snapshot, { ...job, revision: scanned.revision }) : idle(stop.value);
+const MAX_REVIEW_ITEMS = Math.floor(MAX_REVIEW_RESOLVES / REVIEW_SOURCES_PER_ITEM);
+
+/** Keep the notes of the strongest class in this part, and notes with no usable event. */
+function reviewPartItems({ items, entries }: Evidence): readonly ContextItem[] {
+  const trust = entries[0]?.trust;
+  const byCitation = new Map(entries.map(({ sessionId, event, trust }) => [`${sessionId}#${event.seq}`, trust]));
+  return items.flatMap(item => {
+    const sources = item.sources ?? [];
+    const classOf = ({ sessionId, seq }: typeof sources[number]) => byCitation.get(`${sessionId}#${seq}`);
+    const own = sources.filter(source => !source.gone && classOf(source) !== undefined);
+    if (own.length > 0 && !own.some(source => classOf(source) === trust)) return [];
+    return [{ ...item, sources: sources.filter(source => source.gone || (trust !== undefined && classOf(source) === trust)) }];
+  });
 }
 
-async function reviewRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOutcome> {
-  const evidence = reviewEvidence(held, snapshot);
+/** Keep only the sources of notes in this part. Shorten the part if its evidence does not fit. */
+function packReview(evidence: Evidence): ShellResult<PackedBatch> {
+  let items = reviewPartItems(evidence);
+  for (let pass = 0; pass <= MAX_REVIEW_ITEMS; pass += 1) {
+    const cited = new Set(items.flatMap(item => (item.sources ?? []).filter(source => !source.gone)
+      .map(source => `${source.sessionId}#${source.seq}`)));
+    const entries = evidence.entries.filter(({ sessionId, event }) => cited.has(`${sessionId}#${event.seq}`));
+    const packed = packBatch({ mode: 'review', items, entries });
+    if (!packed.ok) return packed;
+    if (packed.value.droppedItems > 0) {
+      items = items.slice(0, packed.value.sentItemIds.size);
+      if (items.length === 0) return curationErr('CURATION_LIMIT');
+      continue;
+    }
+    const next = entries[packed.value.consumed];
+    if (next === undefined || next.trust !== packed.value.class) return packed;
+    if (items.length <= 1) return curationErr('CURATION_LIMIT');
+    items = items.slice(0, Math.ceil(items.length / 2));
+  }
+  return curationErr('CURATION_LIMIT');
+}
+
+async function reviewRun(held: Held, snapshot: StoreSnapshot, revision: number): Promise<WorkerOutcome> {
+  const { run } = held;
+  const reviewable = snapshot.items.filter(item => item.state === 'active' && !item.pinned);
+  const part = snapshot.cursors.get(REVIEW_PART_CURSOR);
+  let items = reviewable.toSorted((a, b) => a.id < b.id ? -1 : Number(a.id !== b.id));
+  if (part !== undefined) {
+    const queued = queuedReviewIds(run.store, run.deadline(), part);
+    if (!queued.ok) return recordRunFailure(held, snapshot, queued.error.code, undefined);
+    const ids = new Set(queued.value);
+    items = items.filter(item => ids.has(item.id));
+  }
+  const skipped: ItemId[] = [];
+  const safe = items.slice(0, MAX_REVIEW_ITEMS).filter(({ id, fields: { title, line } }) => {
+    if (!hasSecretText(run.deps.archive.scanSecrets, title, line)) return true;
+    skipped.push(id);
+    return false;
+  });
+  const evidence = reviewEvidence(held, safe);
   if (!evidence.ok) return recordRunFailure(held, snapshot, evidence.error.code, undefined);
-  const packed = packBatch({ mode: 'review', items: evidence.value.items, entries: evidence.value.entries });
+  const packed = packReview(evidence.value);
   if (!packed.ok) return recordRunFailure(held, snapshot, packed.error.code, undefined);
-  const job: Job = { mode: 'review', batch: packed.value, moves: [], revision: snapshot.identity.revision };
-  // No live source is left: no delta can bind to evidence. The review ends with no model call.
+  const reviewMembers = new Set([...packed.value.sentItemIds, ...skipped]);
+  let reviewPart = part ?? 0;
+  if (reviewPart === 0 && reviewMembers.size > 0) {
+    const guard = guardOf(held, { storeRevision: revision, noPendingPurge: true });
+    const reserved = reserveReviewPart(run.store, { deadline: run.deadline(), guard }, part === undefined, reviewMembers);
+    if (!reserved.ok) return recordRunFailure(held, snapshot, reserved.error.code, undefined);
+    reviewPart = reserved.value;
+    revision = reviewPart;
+  }
+  const job: Job = { mode: 'review', batch: packed.value, moves: [], revision, reviewPart, reviewMembers };
+  // With no live source, no delta can bind to evidence.
   if (packed.value.citations.length === 0) return commitReply(held, snapshot, job, []);
-  return isWeak(packed.value.class) ? weakReview(held, snapshot, job) : dispatch(held, snapshot, job);
+  return dispatch(held, snapshot, job);
 }
 
 // ---- the claimed part of a run ----
@@ -759,14 +890,9 @@ function settleRunner(held: Held, review: boolean): WorkerOutcome | undefined {
 }
 
 async function modelStep(held: Held, snapshot: StoreSnapshot, nowMs: number): Promise<WorkerOutcome> {
-  const { budgets, items } = snapshot;
+  const { budgets } = snapshot;
   const maintenance = maintenanceDue(budgets.maintenanceMs, nowMs);
   if (!maintenance.ok) return recordRunFailure(held, snapshot, maintenance.error.code, undefined);
-  const reviewable = items.filter(item => item.state === 'active' && !item.pinned).length;
-  const review = reviewDue({
-    nowMs, lastReviewMs: budgets.lastReviewMs, flagged: budgets.reviewDue, maintenanceDue: maintenance.value, reviewable,
-  });
-  if (!review.ok) return recordRunFailure(held, snapshot, review.error.code, undefined);
   let current = snapshot;
   if (maintenance.value) {
     const { run } = held;
@@ -786,7 +912,39 @@ async function modelStep(held: Held, snapshot: StoreSnapshot, nowMs: number): Pr
     if (!reread.ok) return recordRunFailure(held, snapshot, reread.error.code, undefined);
     current = reread.value;
   }
-  return settleRunner(held, review.value) ?? (review.value ? reviewRun(held, current) : extractRun(held, current));
+  const { lastReviewMs, reviewDue: flagged, reviewClockMs: clockMs, reviewNew: newActive } = current.budgets;
+  const reviewable = current.items.filter(item => item.state === 'active' && !item.pinned).length;
+  const review = reviewDue({ nowMs, lastReviewMs, flagged, clockMs, newActive, reviewable });
+  if (!review.ok) return recordRunFailure(held, current, review.error.code, undefined);
+  const reviewPending = review.value || current.cursors.has(REVIEW_PART_CURSOR);
+  const waiting = settleRunner(held, reviewPending);
+  if (waiting !== undefined) return waiting;
+  const { run } = held;
+  let revision = current.identity.revision;
+  const scanned = current.budgets.sideRuns >= 2 ? scanStep(held, current, revision) : undefined;
+  if (scanned !== undefined) {
+    if ('failed' in scanned) return recordRunFailure(held, current, scanned.failed, undefined);
+    revision = scanned.revision;
+    if (scanned.scan.trust !== null) return sendPack(held, current, scanned);
+  }
+  const prepared = prepareCheck(run.p, run.deps.archive, run.store, current, run.deadline(), nowMs);
+  const check = prepared instanceof Promise ? await run.control.until(prepared) : prepared;
+  const ended = run.control.reason();
+  if (check === undefined || ended !== undefined) return endedOutcome(ended);
+  if (!check.ok) return recordRunFailure(held, current, check.error.code, undefined);
+  const { batch, wait } = check.value;
+  if (wait.length > 0) {
+    const guard = guardOf(held, { noPendingPurge: true, storeRevision: revision });
+    const changes = wait.slice(0, MAX_CHECK_ITEMS).map(itemId => ({ itemId, verdict: { kind: 'wait' } as const }));
+    const saved = commitLook(run.store, { nowMs, guard, changes }, run.deadline());
+    if (!saved.ok) return recordRunFailure(held, current, saved.error.code, undefined);
+    revision = saved.value.revision;
+  }
+  if (batch.sentItemIds.size > 0) return dispatch(held, current, { mode: 'check', batch, moves: [], revision });
+  if (reviewPending) return reviewRun(held, current, revision);
+  if (scanned !== undefined) return idle('waiting-text');
+  const next = scanStep(held, current, revision);
+  return 'failed' in next ? recordRunFailure(held, current, next.failed, undefined) : sendPack(held, current, next);
 }
 
 async function sendFeedback(held: Held, work: WorkerOutcome): Promise<WorkerOutcome> {
@@ -828,7 +986,7 @@ async function heldRun(held: Held, snapshot: StoreSnapshot, nowMs: number, model
 function refusal(snapshot: StoreSnapshot, nowMs: number): ShellResult<string | undefined> {
   const gate = modelGate({
     nowMs, pendingPurge: snapshot.pendingPurge, backoffUntilMs: snapshot.budgets.backoffUntilMs,
-    eligibleUserEvents: MIN_USER_EVENTS, slots: [],
+    slots: [],
   });
   if (!gate.ok) return gate;
   if (gate.value === 'drain-only') return ok('purge-pending');
@@ -846,6 +1004,10 @@ async function claimed(run: Run, snapshot: StoreSnapshot, nowMs: number): Promis
   const refused = refusal(snapshot, nowMs);
   if (!refused.ok) return refused;
   let reason = refused.value;
+  if (reason === undefined) {
+    const published = deps.archive.currentCursor(run.p);
+    if (!published.ok && published.error.code === 'NOT_FOUND') return ok(idle('no-archive-state'));
+  }
   const request = (reserveSlot: boolean) => ({ nowMs, pid: deps.pid, generation, reserveSlot, newToken: deps.newToken, isCurrent: run.isCurrent });
   let grant = claimStore(store, request(reason === undefined), run.deadline());
   if (!grant.ok && grant.error.code === 'CURATION_SLOT_LIMIT') {
@@ -929,7 +1091,7 @@ async function begin(deps: WorkerDeps, control: Control): Promise<ShellResult<Wo
   const p = worker.value;
   const isCurrent = consent?.isCurrent ?? (() => recheckProject(p).ok);
   const deadline = (): StoreDeadline => deadlineIn(deps.busyMs ?? DEFAULT_BUSY_MS, deps.clock);
-  const opened = openStore(p, { deadline: deadline(), archive: deps.archive, stages: deps.stages });
+  const opened = openStore(p, { deadline: deadline(), archive: deps.archive, stages: deps.stages, now: deps.now, env });
   if (!opened.ok) {
     if (opened.error.code === 'NO_ANCHOR') return ok(idle('no-anchor'));
     return opened.error.code === 'NOT_FOUND' ? ok(idle('no-store')) : opened;

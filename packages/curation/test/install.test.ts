@@ -139,7 +139,7 @@ function raw(env: Env, run: (db: DatabaseSync) => void): void {
 }
 
 const identityOf = (env: Env): Record<string, unknown> | undefined =>
-  rows(env, 'SELECT project, enabled, generation, revision FROM identity')[0];
+  rows(env, 'SELECT project, enabled, generation, store_revision AS revision FROM identity')[0];
 
 function recordOf(env: Env): Record<string, unknown> {
   return JSON.parse(readFileSync(env.recordPath, 'utf8')) as Record<string, unknown>;
@@ -795,7 +795,7 @@ it.each(['absent', 'version 1'])('rebuilds the %s notes index at init', state =>
   }
   good(install(env.project, deps));
   expect(existsSync(indexPathOf(env)) && JSON.parse(readFileSync(indexPathOf(env), 'utf8'))).toMatchObject({
-    v: 2, items: [expect.objectContaining({ body: expect.any(String) })],
+    v: 3, items: [expect.objectContaining({ body: expect.any(String) })],
   });
 });
 
@@ -1211,7 +1211,7 @@ describe('doctor', () => {
     const version = () => ok('2.1.300');
     expect(reportOf(env, doctorDeps(claude.dir, { version }))).toEqual({
       setup: 'ok', callLogCheck: 'ok', curator: 'ok', lastAnswer: null, days: [], damagedLogLines: 0, dailyUsageFault: null,
-      dailyUsage: { calls: 0, tokens: 0, callLimit: 10, tokenLimit: 150_000, waiting: false, notice: null },
+      dailyUsage: { calls: 0, tokens: 0 },
       anchor: 'present',
       guards: { project: 'ok', curationFolder: 'ok', database: 'ok', journal: 'ok', claudeFolder: 'ok' },
       store: { state: 'open', check: 'ok' },
@@ -1255,7 +1255,7 @@ describe('doctor', () => {
       .toMatchObject({ curator: 'CURATION_SCHEMA', lastAnswer: 'refused: the answer holds no complete JSON object' });
   });
 
-  it.each([['2.1.353', 'text'], ['2.1.354', 'structured']])('says that %s gets its answer the %s way', (number, answerForm) => {
+  it.each([['2.1.353', 'text'], ['2.1.354', 'text']])('says that %s gets its answer the %s way', (number, answerForm) => {
     const { env, claude } = installedProject();
 
     expect(reportOf(env, doctorDeps(claude.dir, { version: () => ok(number) }))).toMatchObject({ answerForm });

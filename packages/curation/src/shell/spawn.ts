@@ -3,16 +3,16 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ProjectRef, Result } from '@internal/contract';
-import { MAX_INPUT_CHARS, MAX_STDOUT_BYTES, parseCuratorOutput } from '../core/curator-io.js';
-import type { PackedBatch } from '../core/curator-io.js';
-import { costsNothing } from '../core/daily-budget.js';
+import { MAX_INPUT_CHARS, MAX_STDOUT_BYTES, parseCheckOutput, parseCuratorOutput } from '../core/curator-io.js';
+import type { CheckReply, PackedBatch } from '../core/curator-io.js';
+import { costsNoSlot, costsNothing } from '../core/daily-budget.js';
 import { UNKNOWN_USAGE } from '../core/envelope.js';
 import type { TokenUsage } from '../core/envelope.js';
 import { logCuratorCall } from './errlog.js';
 import { curationErr, refusalsIn, refused } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { versionAtLeast } from '../core/install.js';
-import type { AnswerForm, InstallRecord } from '../core/install.js';
+import type { InstallRecord } from '../core/install.js';
 import type { Refusals } from '../core/refusal.js';
 import { CLAUDE_CODE, CURATOR_ARGV } from '../core/runners.js';
 import type { Runner, RunnerCall, SignInCheck, StatusCommand } from '../core/runners.js';
@@ -197,18 +197,18 @@ export interface CuratorDeps {
 export interface CuratorRequest {
   readonly p: ProjectRef;
   /** Admit the call before spawn. A worker gives the same timestamp to the slot and the call log. */
-  readonly checkLaunch: (form: AnswerForm) => ShellResult<string | void>;
+  readonly checkLaunch: () => ShellResult<string | void>;
   /** Check the grant again just before the call log write. */
   readonly canRecord?: () => boolean;
-  /** Free the slot of a call that cost nothing. It runs after the call log line is written. */
-  readonly refund?: () => void;
+  /** Report an unpaid try after the call log write. Its slot counts only if `freeSlot` is false. */
+  readonly refund?: (freeSlot?: boolean) => void;
   readonly batch: Pick<PackedBatch, 'mode' | 'stdin' | 'batch' | 'sentItemIds'>;
 }
 
 /** One model call in flight. The caller waits on `result` or stops the child through `stop`. */
 export interface CuratorRun {
   /** Settles after the child has exited and its working folder is removed. A stopped call is `CURATION_STALE`. */
-  readonly result: Promise<ShellResult<readonly CuratorDelta[]>>;
+  readonly result: Promise<Reply>;
   /**
    * Send the termination signal, then the forced stop after the grace time, and resolve when the exit is confirmed.
    * It fails when the exit is not confirmed within the grace time after the forced stop. A call that ended is ok.
@@ -297,7 +297,7 @@ function launch(
   if (!args.ok) return args;
   if (runner.answerSchema !== null) {
     // The file goes away with the working folder, on every path.
-    const written = createWorkFile(folder.path, SCHEMA_FILE, Buffer.from(runner.answerSchema));
+    const written = createWorkFile(folder.path, SCHEMA_FILE, Buffer.from(runner.answerSchema(call.mode)));
     if (!written.ok) return written;
   }
   const signedIn = askSignIn(runner.signIn, path, env);
@@ -333,13 +333,11 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started & {
   const source = deps.env();
   const base = baseEnv(request.p, deps.archive, source, runner.env.configDirVariable);
   if (!base.ok) return base;
-  const form = runner.formOf(version);
   const asked = { model: model.value ?? runner.defaultModel ?? undefined, provider: deps.provider };
   return withUmask(PRIVATE_UMASK, () => {
     const folder = openFolder(request.p, source, deps);
     if (!folder.ok) return folder;
-    const call = { form, ...asked };
-    const started = launch(trusted.value.path, folder.value, base.value, call, deps, () => request.checkLaunch(form));
+    const started = launch(trusted.value.path, folder.value, base.value, { ...asked, mode: request.batch.mode }, deps, request.checkLaunch);
     if (!started.ok) {
       removeWorkFolder(folder.value.path, folder.value.identity);
       return started;
@@ -451,7 +449,7 @@ function decode(stdout: Buffer): ShellResult<string> {
   }
 }
 
-type Reply = ShellResult<readonly CuratorDelta[]>;
+type Reply = ShellResult<readonly CuratorDelta[] | CheckReply>;
 
 interface Answer {
   readonly reply: Reply;
@@ -477,11 +475,13 @@ function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Re
   const stopped = stoppedReply(reason);
   const text = decode(stdout);
   if (!text.ok) return { reply: stopped ?? text, usage: UNKNOWN_USAGE };
-  const { result, usage } = deps.runner.output.read(text.value, done.code, asked);
+  const { result, usage } = deps.runner.output.read(text.value, done.code, asked, request.batch.mode);
   if (stopped !== undefined) return { reply: stopped, usage };
   if (!result.ok) return { reply: result, usage };
   const { mode, batch, sentItemIds } = request.batch;
-  const parsed = parseCuratorOutput(result.value, { mode, batch, sentItemIds, scanSecrets: deps.archive.scanSecrets });
+  const scanSecrets = deps.archive.scanSecrets;
+  if (mode === 'check') return { reply: parseCheckOutput(result.value, { sentItemIds, scanSecrets }), usage };
+  const parsed = parseCuratorOutput(result.value, { mode, batch, sentItemIds, scanSecrets });
   return parsed.ok ? { reply: ok(parsed.value.deltas), usage, refusals: parsed.value.refusals } : { reply: parsed, usage };
 }
 
@@ -495,7 +495,10 @@ function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Re
 export function runCurator(request: CuratorRequest, deps: CuratorDeps): CuratorRun {
   const resolved = withDefaults(deps);
   const started = start(request, resolved);
-  if (!started.ok) return { result: Promise.resolve(started), stop: () => Promise.resolve(ok(undefined)) };
+  if (!started.ok) {
+    request.refund?.();
+    return { result: Promise.resolve(started), stop: () => Promise.resolve(ok(undefined)) };
+  }
   const { child, folder, dispatchAt, asked } = started.value;
   let at: string | undefined;
   child.on('spawn', () => { at = dispatchAt ?? new Date().toISOString(); });
@@ -506,7 +509,8 @@ export function runCurator(request: CuratorRequest, deps: CuratorDeps): CuratorR
     if (at !== undefined && request.canRecord?.() !== false) {
       logCuratorCall(request.p, { at, ...usage, code: reply.ok ? 'ok' : reply.error.code, ...refusals }, resolved.archive);
     }
-    if (!reply.ok && costsNothing(reply.error.code, usage)) request.refund?.();
+    if (at === undefined) request.refund?.();
+    else if (!reply.ok && costsNothing(reply.error.code, usage)) request.refund?.(costsNoSlot(reply.error.code, usage));
     return reply.ok && !removed.ok ? removed : reply;
   });
   return { result, stop: watched.stop };

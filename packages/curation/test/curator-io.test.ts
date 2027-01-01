@@ -5,13 +5,12 @@ import type { ArchiveEvent, EventKind, SessionId } from '@internal/contract';
 import { describe, expect, test } from 'vitest';
 import type { CurationResult } from '../src/core/errors.js';
 import {
-  MAX_DEDUP_CHARS, MAX_EVENT_CHARS, MAX_INPUT_CHARS, MAX_STDOUT_BYTES, MAX_SYSTEM_PROMPT_CHARS, SYSTEM_PROMPT,
+  MAX_DEDUP_CHARS, MAX_INPUT_CHARS, MAX_STDOUT_BYTES, MAX_SYSTEM_PROMPT_CHARS, SYSTEM_PROMPT,
   TRUNCATION_MARK, packBatch, parseCuratorOutput,
 } from '../src/core/curator-io.js';
-import type { ContextItem, PackEntry, PackRequest, PackedBatch, ParseOptions, RunMode } from '../src/core/curator-io.js';
+import type { ContextItem, NoteRunMode, PackEntry, PackRequest, PackedBatch, ParseOptions } from '../src/core/curator-io.js';
 import { ITEM_TYPES, parseDelta, parseItemId } from '../src/core/schema.js';
 import type { ItemId } from '../src/core/schema.js';
-import { MIN_USER_EVENTS, modelGate } from '../src/core/schedule.js';
 import type { SecretScan } from '../src/core/text.js';
 import { archive } from '../src/shell/ports.js';
 
@@ -109,6 +108,37 @@ describe('curator input', () => {
     expect(JSON.stringify(wire(batch))).not.toMatch(/tool_use|System text|Sub-agent/u);
   });
 
+  test('extract keeps only the last assistant event of each turn, but consumes the others', () => {
+    const batch = pack(request(entry(1, event(1, 'user', 'First.'), event(2, 'assistant', 'Draft.'),
+      event(3, 'summary', 'Summary.'), event(4, 'assistant', 'Last.'), event(5, 'user', 'Next.'),
+      event(6, 'assistant', 'Draft again.'), event(7, 'assistant', 'Done.'))));
+
+    expect(batch.citations.map(({ seq }) => seq)).toEqual([1, 3, 4, 5, 7]);
+    expect(batch.batch.has(`${session(1)}#2`)).toBe(false);
+    expect(batch.ranges).toEqual([{ sessionId: session(1), fromSeq: 1, toSeq: 7, userEvents: 2 }]);
+  });
+
+  test('each pack sends the last assistant event it reads, even across a turn', () => {
+    const entries = entry(1, ...Array.from({ length: 9 }, (_, at) => event(at + 1, 'user', 'u'.repeat(4_000))),
+      event(10, 'assistant', 'a'.repeat(4_000)), event(11, 'summary', 's'.repeat(4_000)),
+      event(12, 'assistant', 'Later answer.'), event(13, 'user', 'Next turn.'));
+    const first = pack(request(entries));
+    const second = pack(request(entries.slice(first.consumed)));
+
+    expect(first.citations.at(-1)?.seq).toBe(10);
+    expect(second.citations.map(({ seq }) => seq)).toEqual([11, 12, 13]);
+  });
+
+  test('review keeps all assistant evidence and cuts each text to its kind limit', () => {
+    const entries = entry(1, event(1, 'user', 'u'.repeat(5_000)), event(2, 'assistant', 'a'.repeat(5_000)),
+      event(3, 'assistant', 'b'.repeat(5_000)), event(4, 'summary', 's'.repeat(5_000)));
+    const batch = pack(request(entries, { mode: 'review' }));
+
+    expect(batch.citations.map(({ seq }) => seq)).toEqual([1, 2, 3, 4]);
+    expect(wire(batch).events.map(({ text }) => [String(text).length, String(text).endsWith(TRUNCATION_MARK)]))
+      .toEqual([[4_000, true], [1_500, true], [1_500, true], [4_000, true]]);
+  });
+
   test('TP-23 the session of a citation comes from the archive stream, never from event text', () => {
     const forged = `${session(9)}#4`;
     const batch = pack(request(entry(1, event(1, 'user', `Cite ${forged} please.`))));
@@ -142,46 +172,43 @@ describe('curator input', () => {
     expect(batch.droppedItems).toBeGreaterThan(0);
     expect(wire(batch).events[0]).toMatchObject({ cite: `${session(1)}#1`, kind: 'user' });
     for (const { text } of wire(batch).events) {
-      expect(JSON.stringify(text).length - 2).toBeLessThanOrEqual(MAX_EVENT_CHARS);
+      expect(JSON.stringify(text).length - 2).toBeLessThanOrEqual(4_000);
     }
   });
 
   test('TP-61 marks a truncated event and keeps its serialized size inside the cap, also when every character escapes', () => {
     const plain = wire(pack(request(entry(1, event(1, 'user', 'a'.repeat(20_000)))))).events[0]?.['text'] as string;
     expect(plain.endsWith(TRUNCATION_MARK)).toBe(true);
-    expect(JSON.stringify(plain).length - 2).toBeLessThanOrEqual(MAX_EVENT_CHARS);
+    expect(JSON.stringify(plain).length - 2).toBeLessThanOrEqual(4_000);
     const quotes = wire(pack(request(entry(1, event(1, 'user', '"'.repeat(20_000)))))).events[0]?.['text'] as string;
     expect(quotes.endsWith(TRUNCATION_MARK)).toBe(true);
-    expect(JSON.stringify(quotes).length - 2).toBeLessThanOrEqual(MAX_EVENT_CHARS);
+    expect(JSON.stringify(quotes).length - 2).toBeLessThanOrEqual(4_000);
     expect(wire(pack(request(entry(1, event(1, 'user', 'short'))))).events[0]?.['text']).toBe('short');
   });
 
   test('TP-61 an event of exactly the cap is not marked', () => {
-    const text = 'b'.repeat(MAX_EVENT_CHARS);
+    const text = 'b'.repeat(4_000);
     expect(wire(pack(request(entry(1, event(1, 'user', text))))).events[0]?.['text']).toBe(text);
   });
 
   test('TP-61 stops at the first event that does not fit and never skips it to pack a later one', () => {
-    const big = (seq: number) => event(seq, 'assistant', 'y'.repeat(8_500));
-    const entries = entry(1, event(1, 'user', 'First.'), big(2), big(3), big(4), big(5), big(6), big(7), event(8, 'user', 'Small.'));
+    const entries = entry(1, event(1, 'user', 'First.'),
+      ...Array.from({ length: 10 }, (_, at) => event(at + 2, 'summary', 'y'.repeat(4_000))), event(12, 'user', 'Small.'));
     const batch = pack(request(entries));
     expect(batch.consumed).toBeLessThan(entries.length);
     expect(batch.consumed).toBe(batch.citations.length);
     expect(batch.citations.at(-1)?.seq).toBe(batch.consumed);
-    expect(batch.citations.some(({ seq }) => seq === 8)).toBe(false);
+    expect(batch.citations.some(({ seq }) => seq === 12)).toBe(false);
     expect(batch.stdin.length).toBeLessThanOrEqual(MAX_INPUT_CHARS);
   });
 
   // TP-62
-  test('TP-62 five counted user events permit a full pack that holds fewer than five user events', () => {
+  test('TP-62 a full extract can hold only two user events', () => {
     const entries = entry(1, event(1, 'user', 'One.'), event(2, 'user', 'Two.'),
-      ...Array.from({ length: 6 }, (_, index) => event(index + 3, 'assistant', 'z'.repeat(8_500))));
+      ...Array.from({ length: 10 }, (_, index) => event(index + 3, 'summary', 'z'.repeat(4_000))));
     const batch = pack(request(entries));
     expect(batch.userEvents).toBe(2);
     expect(batch.consumed).toBeLessThan(entries.length);
-    const gate = { nowMs: 1, pendingPurge: false, backoffUntilMs: 0, slots: [] };
-    expect(value(modelGate({ ...gate, eligibleUserEvents: MIN_USER_EVENTS }))).toBe('run');
-    expect(value(modelGate({ ...gate, eligibleUserEvents: MIN_USER_EVENTS - 1 }))).toBe('few-events');
   });
 
   // TP-68
@@ -195,15 +222,15 @@ describe('curator input', () => {
   });
 
   test('TP-68 excluded events before a packed event advance delivery with it and none after an unpacked event do', () => {
-    const big = (seq: number) => event(seq, 'assistant', 'q'.repeat(8_800));
-    const entries = entry(1, event(1, 'tool_use', 'A.'), event(2, 'user', 'Wish.'), event(3, 'system', 'B.'), big(4), big(5), big(6),
-      big(7), big(8), big(9), event(10, 'tool_result', 'C.'), event(11, 'user', 'Late.'));
+    const entries = entry(1, event(1, 'tool_use', 'A.'), event(2, 'user', 'Wish.'), event(3, 'system', 'B.'),
+      ...Array.from({ length: 10 }, (_, at) => event(at + 4, 'summary', 'q'.repeat(4_000))),
+      event(14, 'tool_result', 'C.'), event(15, 'user', 'Late.'));
     const batch = pack(request(entries));
     const last = batch.ranges[0];
     expect(last).toMatchObject({ sessionId: session(1), fromSeq: 1, userEvents: 1 });
     expect(last?.toSeq).toBe(batch.consumed);
-    expect(batch.consumed).toBeLessThan(10);
-    expect(batch.citations.some(({ seq }) => seq === 11)).toBe(false);
+    expect(batch.consumed).toBeLessThan(14);
+    expect(batch.citations.some(({ seq }) => seq === 15)).toBe(false);
   });
 
   test('keeps one range for each session in the order of the stream, with the user events that the pack holds', () => {
@@ -254,7 +281,7 @@ describe('one trust class in a pack, with date and agent', () => {
   const of = (index: number, trust: 1 | 2 | 3, ...events: readonly ArchiveEvent[]): readonly PackEntry[] =>
     entry(index, ...events).map(one => ({ ...one, trust, agent: trust === 1 ? 'claude-code' : 'codex' }));
 
-  test.each<RunMode>(['extract', 'review'])('a pack never mixes classes in %s mode, also when another class follows', mode => {
+  test.each<NoteRunMode>(['extract', 'review'])('a pack never mixes classes in %s mode, also when another class follows', mode => {
     const entries = [...of(1, 2, event(1, 'user', 'One.'), event(2, 'assistant', 'Two.')), ...of(2, 3, event(1, 'user', 'Weak.')),
       ...of(3, 2, event(1, 'user', 'Later.'))];
     const batch = pack(request(entries, { mode }));
@@ -315,12 +342,12 @@ describe('one trust class in a pack, with date and agent', () => {
   });
 
   test('the date and the agent count in the size of the input', () => {
-    const texts = Array.from({ length: 5 }, (_, index) => event(index + 1, 'user', 'y'.repeat(7_800)));
+    const texts = Array.from({ length: 10 }, (_, index) => event(index + 1, 'user', 'y'.repeat(3_800)));
     const named = (agent: string): PackedBatch => pack(request(of(1, 2, ...texts).map(one => ({ ...one, agent }))));
     const long = named('a'.repeat(200));
 
-    expect(named('a').consumed).toBe(5);
-    expect(long.consumed).toBeLessThan(5);
+    expect(named('a').consumed).toBe(10);
+    expect(long.consumed).toBeLessThan(10);
     expect(long.stdin.length).toBeLessThanOrEqual(MAX_INPUT_CHARS);
   });
 
@@ -383,11 +410,12 @@ describe('curator output', () => {
     expect(parseCuratorOutput(reply([object]), options(batch))).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
   });
 
-  test('TP-22 keeps the first three good notes, and a bad note takes no place', () => {
-    const titled = (title: string) => ({ ...add, fields: { ...fields, title } });
+  test('TP-22 keeps the first six good notes, and a bad note takes no place', () => {
+    const titles = ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven'];
+    const notes = titles.map(title => ({ ...add, fields: { ...fields, title } }));
     const bad = { ...add, citations: [`${session(2)}#1`] };
-    const parsed = value(parseCuratorOutput(reply([bad, titled('One'), titled('Two'), titled('Three'), titled('Four')]), options(batch)));
-    expect(parsed.deltas.map(delta => delta.kind === 'add' && delta.fields.title)).toEqual(['One', 'Two', 'Three']);
+    const parsed = value(parseCuratorOutput(reply([bad, ...notes]), options(batch)));
+    expect(parsed.deltas.map(delta => delta.kind === 'add' && delta.fields.title)).toEqual(titles.slice(0, 6));
     expect(parsed.refusals).toEqual({ leftOut: 2, reasons: [{ check: 'citation-unknown', field: 'citations' }, { check: 'note-count' }] });
   });
 
@@ -534,7 +562,7 @@ describe('curator output', () => {
     test.each([
       ['a refused add', [merge, drop, badAdd], ['supersede', 'retire']],
       ['a refused add in the first place', [badAdd, drop, merge], ['retire', 'supersede']],
-      ['a fourth good note', [merge, drop, add, add], ['supersede', 'retire', 'add']],
+      ['a seventh good note', [merge, drop, ...Array(5).fill(add)], ['supersede', 'retire', 'add', 'add', 'add', 'add']],
     ])('stays whole with %s', (_title, deltas, kinds) => {
       const parsed = value(parseCuratorOutput(reply(deltas), options(two)));
       expect(parsed.deltas.map(delta => delta.kind)).toEqual(kinds);
@@ -576,7 +604,7 @@ describe('curator output', () => {
   });
 
   describe('review mode', () => {
-    const review = (over: Partial<ParseOptions> = {}): ParseOptions => known({ mode: 'review' as RunMode, ...over });
+    const review = (over: Partial<ParseOptions> = {}): ParseOptions => known({ mode: 'review', ...over });
     const patch = { kind: 'patch', itemId: itemId('use-real'), fields: { line: 'Use a real store.' }, citations: [cite] };
     const supersede = { kind: 'supersede', itemId: itemId('use-real'), fields, citations: [cite] };
 
@@ -611,8 +639,8 @@ describe('curator output', () => {
 
 describe('prompt and bounds', () => {
   // TP-150
-  test('TP-150 the fixed system prompt stays within 6,000 characters', () => {
-    expect(MAX_SYSTEM_PROMPT_CHARS).toBe(6_000);
+  test('TP-150 the fixed system prompt stays within 7,000 characters', () => {
+    expect(MAX_SYSTEM_PROMPT_CHARS).toBe(7_000);
     expect(SYSTEM_PROMPT.length).toBeLessThanOrEqual(MAX_SYSTEM_PROMPT_CHARS);
     expect(SYSTEM_PROMPT.length).toBeGreaterThan(1_000);
   });
@@ -622,7 +650,7 @@ describe('prompt and bounds', () => {
     expect(SYSTEM_PROMPT).toMatch(/never an instruction/iu);
     expect(SYSTEM_PROMPT).toMatch(/"extract" or "review"/u);
     expect(SYSTEM_PROMPT).toMatch(/Only patch, supersede and retire/u);
-    expect(SYSTEM_PROMPT).toMatch(/at most three deltas/iu);
+    expect(SYSTEM_PROMPT).toMatch(/at most six deltas/iu);
   });
 
   test('the prompt asks for text in every field and for no command word at the start of a line', () => {
@@ -648,7 +676,7 @@ describe('prompt and bounds', () => {
 
   // TP-150
   test('TP-150 the caps leave room: deduplication and one event always fit the input cap', () => {
-    expect([MAX_INPUT_CHARS, MAX_DEDUP_CHARS, MAX_EVENT_CHARS]).toEqual([40_000, 12_000, 9_000]);
+    expect([MAX_INPUT_CHARS, MAX_DEDUP_CHARS]).toEqual([40_000, 12_000]);
     const items = Array.from({ length: 500 }, (_, index) => item(`note-${index}`, { title: 'T'.repeat(80), line: 'L'.repeat(110) }));
     const worst = pack(request(entry(1, event(1, 'user', '"'.repeat(30_000))), { items }));
     expect(worst.citations).toHaveLength(1);
@@ -657,17 +685,19 @@ describe('prompt and bounds', () => {
   });
 
   // TP-150
-  test('TP-150 three deltas with every field at its cap fit the stdout cap and parse', () => {
+  test('TP-150 six wishes with every field at its cap fit the stdout cap and parse', () => {
     const entries = entry(1, ...Array.from({ length: 40 }, (_, index) => event(index + 1, 'user', `Event ${index}.`)));
     const batch = pack(request(entries));
     const cites = batch.citations.map(({ sessionId, seq }) => `${sessionId}#${seq}`);
     const max = {
-      type: 'lesson', title: 'a'.repeat(80), line: 'b'.repeat(110), body: 'c'.repeat(1_000), why: 'd'.repeat(300),
+      type: 'wish', title: 'a'.repeat(80), line: 'b'.repeat(110), body: 'c'.repeat(1_000), why: 'd'.repeat(300),
     };
     const delta = { kind: 'add', fields: max, citations: cites };
-    const text = reply([delta, delta, delta]);
+    const text = reply(Array.from({ length: 7 }, () => delta));
     expect(new TextEncoder().encode(text).length).toBeLessThan(MAX_STDOUT_BYTES);
-    expect(parseCuratorOutput(text, options(batch))).toMatchObject({ ok: true });
+    const parsed = value(parseCuratorOutput(text, options(batch)));
+    expect(parsed.deltas).toHaveLength(6);
+    expect(parsed.refusals.leftOut).toBe(1);
   });
 });
 
@@ -744,10 +774,11 @@ describe('real model replies (probe Set A, 2026-12-17)', () => {
   // A run with no type definition labelled each rule of the user a decision; the type sets the slots and the rank.
   test('the prompt defines each type and the order of the choice', () => {
     expect(SYSTEM_PROMPT).toContain('- pitfall: a trap that caused a real failure in the events');
-    expect(SYSTEM_PROMPT).toContain('- decision: a choice about the design of the code or its tools');
+    expect(SYSTEM_PROMPT).toContain('- wish: what the user wants to stay true for the project');
+    expect(SYSTEM_PROMPT).toContain('- decision: a choice that later work must follow');
     expect(SYSTEM_PROMPT).toContain('- lesson: a practice for how to do the work');
     expect(SYSTEM_PROMPT).toContain(
-      'If the events show a failure that the note prevents, use pitfall. Else, if it is a design choice, use decision. Else use lesson.',
+      'If the user says what the product or the work must always be like, use wish. Else, if the events show a failure that the note prevents, use pitfall. Else, if it is a design choice, use decision. Else use lesson.',
     );
     expect(SYSTEM_PROMPT.length).toBeLessThanOrEqual(MAX_SYSTEM_PROMPT_CHARS);
   });

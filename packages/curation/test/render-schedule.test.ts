@@ -1,7 +1,6 @@
 import { err, ok, parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, SessionId } from '@internal/contract';
 import { describe, expect, test } from 'vitest';
-import { DAILY_TOKEN_LIMIT, FULL_PACK_TOKEN_ESTIMATE, estimateCallTokens, weakPackFits } from '../src/core/daily-budget.js';
 import type { CurationResult } from '../src/core/errors.js';
 import {
   MAX_CONTEXT_CHARS, MAX_FRAME_CHARS, MAX_INDEX_CHARS, MAX_INDEX_LINES, MAX_LINE_CHARS, renderContext,
@@ -11,8 +10,8 @@ import type { ItemCounts } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemType } from '../src/core/schema.js';
 import {
-  BACKOFF_MS, DELIVERY_RESERVE_READS, MAX_EVENT_READS, MAX_HEADER_PAGES, MAX_SCAN_READS, MAX_SLOTS_PER_DAY, MIN_USER_EVENTS,
-  NO_FAILURE, RESERVED_SLOTS_PER_DAY, SLOT_DAY_MS, SPAWN_WINDOW_MS, advanceDelivery, advanceScan, canDeliver, canReadHeaderPage, canScan,
+  BACKOFF_MS, DELIVERY_RESERVE_READS, MAX_EVENT_READS, MAX_HEADER_PAGES, MAX_SCAN_READS, EXTRACT_AGE_MS, EXTRACT_CHARS,
+  NO_FAILURE, SPAWN_WINDOW_MS, advanceDelivery, advanceScan, canDeliver, canReadHeaderPage, canScan,
   classOfRun, countEligible, crossedReviewThreshold, decideTrigger, failureKindOf, maintenanceDue, modelGate,
   passedSessions, projectCursor, recordFailure, reviewDue, reviewThresholdReached, slotCheck,
 } from '../src/core/schedule.js';
@@ -96,14 +95,13 @@ describe('trigger rules', () => {
 describe('model slots and the model gate', () => {
   const used = (ms: number): SlotUse => ({ reservedMs: ms, state: 'used' });
 
-  test('allows one model run per 30 minutes and ten per day', () => {
+  test('allows one model run per 30 minutes with no other cap', () => {
     expect(slotCheck([], NOW)).toMatchObject({ ok: true });
     expect(slotCheck([used(NOW - SPAWN_WINDOW_MS + 1)], NOW)).toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
     expect(slotCheck([used(NOW - SPAWN_WINDOW_MS)], NOW)).toMatchObject({ ok: true });
     const nine = Array.from({ length: 9 }, (_, index) => used(NOW - SPAWN_WINDOW_MS * (index + 2)));
     expect(slotCheck(nine, NOW)).toMatchObject({ ok: true });
-    expect(slotCheck([...nine, used(NOW - SPAWN_WINDOW_MS * 11)], NOW)).toMatchObject({ ok: false });
-    expect(slotCheck([...nine, used(NOW - SLOT_DAY_MS)], NOW)).toMatchObject({ ok: true });
+    expect(slotCheck([...nine, used(NOW - SPAWN_WINDOW_MS * 11)], NOW)).toMatchObject({ ok: true });
   });
 
   test('a freed slot counts for nothing and a reserved slot counts', () => {
@@ -117,18 +115,13 @@ describe('model slots and the model gate', () => {
   });
 
   const gate: GateInput = {
-    nowMs: NOW, pendingPurge: false, backoffUntilMs: 0, eligibleUserEvents: MIN_USER_EVENTS, slots: [],
+    nowMs: NOW, pendingPurge: false, backoffUntilMs: 0, slots: [],
   };
 
   // TP-77 (pure rule), TP-78 (pure rule)
-  test('TP-77 a pending purge drains deletions before every budget and minimum-event check', () => {
-    expect(value(modelGate({ ...gate, pendingPurge: true, backoffUntilMs: NOW + HOUR, eligibleUserEvents: 0 })))
+  test('TP-77 a pending purge drains deletions before the pace and back-off checks', () => {
+    expect(value(modelGate({ ...gate, pendingPurge: true, backoffUntilMs: NOW + HOUR })))
       .toBe('drain-only');
-  });
-
-  test('TP-78 fewer than five counted user events make no model call', () => {
-    expect(value(modelGate({ ...gate, eligibleUserEvents: MIN_USER_EVENTS - 1 }))).toBe('few-events');
-    expect(value(modelGate(gate))).toBe('run');
   });
 
   test('a back-off that has not ended and a slot limit stop the model call', () => {
@@ -198,14 +191,6 @@ describe('failures and back-off', () => {
     expect(value(recordFailure(state, 'busy', null, NOW, true))).toEqual({ park: false, state });
   });
 
-  test('a pack of class 2 or 3 fits with four other slots and room for one full pack after it', () => {
-    const room = DAILY_TOKEN_LIMIT - FULL_PACK_TOKEN_ESTIMATE - estimateCallTokens(1_000, 'structured');
-    expect(MAX_SLOTS_PER_DAY - RESERVED_SLOTS_PER_DAY - 1).toBe(4);
-    expect(weakPackFits({ otherSlots: 4, tokens: room, packChars: 1_000 })).toBe(true);
-    expect(weakPackFits({ otherSlots: 5, tokens: 0, packChars: 1_000 })).toBe(false);
-    expect(weakPackFits({ otherSlots: 0, tokens: room + 1, packChars: 1_000 })).toBe(false);
-  });
-
   test('a batch failure needs a bounded batch key', () => {
     expect(recordFailure(NO_FAILURE, 'batch', null, NOW)).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
     expect(recordFailure(NO_FAILURE, 'batch', 'x'.repeat(129), NOW)).toMatchObject({ ok: false, error: { code: 'CURATION_LIMIT' } });
@@ -247,17 +232,27 @@ describe('maintenance and review rules', () => {
     expect(value(maintenanceDue(NOW + DAY, NOW))).toBe(false);
   });
 
-  const review = { nowMs: NOW, lastReviewMs: null, flagged: false, maintenanceDue: true, reviewable: 3 };
+  const review = { nowMs: NOW, lastReviewMs: null, clockMs: NOW, newActive: 0, flagged: false, reviewable: 3 };
 
-  test('AC-19 a review runs at the maintenance slot after seven days without one', () => {
-    expect(value(reviewDue(review))).toBe(true);
-    expect(value(reviewDue({ ...review, lastReviewMs: NOW - 7 * DAY + 1 }))).toBe(false);
-    expect(value(reviewDue({ ...review, lastReviewMs: NOW - 7 * DAY }))).toBe(true);
-    expect(value(reviewDue({ ...review, maintenanceDue: false }))).toBe(false);
+  test('AC-19 a review runs seven days after the start of its own clock', () => {
+    expect(value(reviewDue(review))).toBe(false);
+    expect(value(reviewDue({ ...review, clockMs: NOW - 7 * DAY + 1 }))).toBe(false);
+    expect(value(reviewDue({ ...review, clockMs: NOW - 7 * DAY }))).toBe(true);
   });
 
-  test('AC-19 a raised review flag makes a review due outside the maintenance slot', () => {
-    expect(value(reviewDue({ ...review, flagged: true, maintenanceDue: false, lastReviewMs: NOW - 1 }))).toBe(true);
+  test('AC-19 each round starts a new seven-day interval', () => {
+    const started = { ...review, clockMs: NOW - 14 * DAY };
+    expect(value(reviewDue({ ...started, lastReviewMs: NOW - 7 * DAY + 1 }))).toBe(false);
+    expect(value(reviewDue({ ...started, lastReviewMs: NOW - 7 * DAY }))).toBe(true);
+  });
+
+  test('AC-19 a review is due on the fifth new active note', () => {
+    expect(value(reviewDue({ ...review, newActive: 4 }))).toBe(false);
+    expect(value(reviewDue({ ...review, newActive: 5 }))).toBe(true);
+  });
+
+  test('AC-19 a raised review flag makes a review due', () => {
+    expect(value(reviewDue({ ...review, flagged: true }))).toBe(true);
   });
 
   test('AC-19 a store with no reviewable item never makes a review due', () => {
@@ -265,20 +260,22 @@ describe('maintenance and review rules', () => {
   });
 
   const counts = (decision: number, pitfall: number, lesson: number): ItemCounts =>
-    ({ active: { decision, pitfall, lesson }, candidates: 0 });
+    ({ active: { wish: 0, decision, pitfall, lesson }, candidates: 0 });
 
-  test('AC-19 the threshold is 25 of 30 active items or 8 of 10 of one type', () => {
+  test('AC-19 the threshold is 25 active items or 8 of 10 of one type', () => {
     expect(reviewThresholdReached(counts(7, 7, 7))).toBe(false);
     expect(reviewThresholdReached(counts(8, 0, 0))).toBe(true);
     expect(reviewThresholdReached(counts(0, 0, 8))).toBe(true);
     expect(reviewThresholdReached(counts(10, 10, 5))).toBe(true);
-    expect(reviewThresholdReached({ active: { decision: 7, pitfall: 7, lesson: 7 }, candidates: 50 })).toBe(false);
+    expect(reviewThresholdReached({ active: { wish: 0, decision:7, pitfall: 7, lesson: 7 }, candidates: 50 })).toBe(false);
   });
 
   test('AC-19 the review flag rises only when the counts cross the threshold, not while they stay above it', () => {
     expect(crossedReviewThreshold(counts(7, 0, 0), counts(8, 0, 0))).toBe(true);
     expect(crossedReviewThreshold(counts(7, 7, 7), counts(8, 7, 7))).toBe(true);
     expect(crossedReviewThreshold(counts(8, 0, 0), counts(9, 0, 0))).toBe(false);
+    expect(crossedReviewThreshold(counts(8, 7, 0), counts(8, 8, 0))).toBe(true);
+    expect(crossedReviewThreshold(counts(8, 8, 8), counts(9, 8, 8))).toBe(true);
     expect(crossedReviewThreshold(counts(7, 7, 7), counts(7, 7, 7))).toBe(false);
   });
 });
@@ -399,14 +396,17 @@ describe('trust classes', () => {
     expect(passed(sessions, 3)).toEqual([2, 3]);
   });
 
-  test('the run takes the strongest class with five counted messages of its own', () => {
-    const of = (trust: TrustClass, count: number) => ({ trust, count });
+  test('the run takes the strongest class due for its own waiting text', () => {
+    const of = (trust: TrustClass, chars: number, oldestMs: number | null = NOW) => ({ trust, chars, oldestMs });
+    const old = NOW - EXTRACT_AGE_MS;
 
-    expect(value(classOfRun([of(2, 9), of(1, 3), of(1, 2)]))).toEqual({ trust: 1, count: 5 });
-    expect(value(classOfRun([of(1, 1), of(3, 9), of(2, 5)]))).toEqual({ trust: 2, count: 5 });
-    expect(value(classOfRun([of(1, 4), of(2, 4), of(3, 4)]))).toBeNull();
-    expect(value(classOfRun([]))).toBeNull();
-    expect(classOfRun([of(1, -1)])).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
+    expect(value(classOfRun([of(2, EXTRACT_CHARS), of(1, 1, old)], NOW))).toBe(1);
+    expect(value(classOfRun([of(1, 1), of(3, 1, old), of(2, EXTRACT_CHARS)], NOW))).toBe(2);
+    expect(value(classOfRun([of(1, 0, NOW + EXTRACT_AGE_MS)], NOW))).toBe(1);
+    expect(value(classOfRun([of(1, EXTRACT_CHARS, null)], NOW))).toBeNull();
+    expect(value(classOfRun([of(1, EXTRACT_CHARS - 1, old + 1), of(2, 2)], NOW))).toBeNull();
+    expect(value(classOfRun([], NOW))).toBeNull();
+    expect(classOfRun([of(1, -1)], NOW)).toMatchObject({ ok: false, error: { code: 'CURATION_SCHEMA' } });
   });
 });
 
@@ -428,39 +428,39 @@ describe('rendered index', () => {
     return (text ?? '').split('\n').slice(1);
   }
 
-  test('the caps are 30 lines, 120 characters per line, 4,000 index characters, a 400-character frame and 4,400 in all', () => {
-    expect([MAX_INDEX_LINES, MAX_LINE_CHARS, MAX_INDEX_CHARS, MAX_FRAME_CHARS, MAX_CONTEXT_CHARS]).toEqual([30, 120, 4_000, 400, 4_400]);
+  test('the caps are 40 lines, 120 characters per stored line, 5,000 index characters and a 400-character frame', () => {
+    expect([MAX_INDEX_LINES, MAX_LINE_CHARS, MAX_INDEX_CHARS, MAX_FRAME_CHARS, MAX_CONTEXT_CHARS]).toEqual([40, 120, 5_000, 400, 5_400]);
   });
 
   // TP-35
-  test('TP-35 ranks pinned items, then decisions, pitfalls and lessons, then recent use, then the id', () => {
+  test('TP-35 orders wishes first, then notes by pin, then kind, then recent use, then id', () => {
     const items = [
       note('l-b', { lastUsedAtMs: NOW }), note('l-a', { lastUsedAtMs: NOW }), note('l-old', { lastUsedAtMs: NOW - DAY }),
       note('l-unused', { activeSinceMs: NOW - 2 * DAY }), note('p-one', { type: 'pitfall' }), note('d-one', { type: 'decision' }),
       note('pin-l', { pinned: true, activeSinceMs: NOW - 9 * DAY }), note('pin-p', { type: 'pitfall', pinned: true }),
-      note('pin-d', { type: 'decision', pinned: true }),
+      note('pin-d', { type: 'decision', pinned: true }), note('w-one', { type: 'wish' }),
     ];
     const frozen = Object.freeze([...items]);
     const rendered = renderContext(frozen, clean);
-    expect(rendered.shown.map(slug)).toEqual(['pin-d', 'pin-p', 'pin-l', 'd-one', 'p-one', 'l-a', 'l-b', 'l-old', 'l-unused']);
-    expect(indexLines(rendered.text)[0]).toBe('decision: Line of pin-d.');
+    expect(rendered.shown.map(slug)).toEqual(['w-one', 'pin-d', 'pin-p', 'pin-l', 'd-one', 'p-one', 'l-a', 'l-b', 'l-old', 'l-unused']);
+    expect(indexLines(rendered.text)[0]).toBe('wish: Line of w-one.');
     expect(frozen.map(({ id }) => slug(id))).toEqual(items.map(({ id }) => slug(id)));
   });
 
   // TP-35
-  test('TP-35 shows at most 30 lines of at most 120 characters and at most 4,000 index characters', () => {
+  test('TP-35 shows at most 40 lines of at most 120 characters and at most 5,000 index characters', () => {
     const types: readonly ItemType[] = ['decision', 'pitfall', 'lesson'];
     const items = Array.from({ length: 45 }, (_, index) => note(`item-${index}`, { type: types[index % 3] ?? 'lesson', line: 'x'.repeat(110) }));
     const rendered = renderContext(items, clean);
     const lines = indexLines(rendered.text);
-    expect(lines).toHaveLength(30);
-    expect(rendered.shown).toHaveLength(30);
+    expect(lines).toHaveLength(40);
+    expect(rendered.shown).toHaveLength(40);
     for (const line of lines) expect(Array.from(line).length).toBeLessThanOrEqual(120);
-    expect(Array.from(lines.join('\n')).length).toBeLessThanOrEqual(4_000);
+    expect(Array.from(lines.join('\n')).length).toBeLessThanOrEqual(5_000);
   });
 
   // TP-149
-  test('TP-149 the full loader context is at most 4,400 characters, also for the widest lines', () => {
+  test('TP-149 the full loader context fits its character limit, also for the widest lines', () => {
     const wide = '𐐀'.repeat(110);
     const items = Array.from({ length: 40 }, (_, index) => note(`wide-${index}`, { type: 'decision', line: wide }));
     const text = renderContext(items, clean).text ?? '';
@@ -500,12 +500,12 @@ describe('rendered index', () => {
     const items = [
       note('pin-a', { type: 'decision', pinned: true, line: 'See www.example.test' }),
       note('pin-b', { type: 'decision', pinned: true, line: 'See https://example.test' }),
-      ...Array.from({ length: 31 }, (_, index) => note(`item-${String(index).padStart(2, '0')}`)),
+      ...Array.from({ length: 41 }, (_, index) => note(`item-${String(index).padStart(2, '0')}`)),
     ];
     const rendered = renderContext(items, clean);
-    expect(rendered.shown).toHaveLength(30);
+    expect(rendered.shown).toHaveLength(40);
     expect(rendered.dropped).toHaveLength(2);
-    expect(rendered.shown.map(slug).at(-1)).toBe('item-29');
+    expect(rendered.shown.map(slug).at(-1)).toBe('item-39');
   });
 
   // TP-30

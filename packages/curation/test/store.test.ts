@@ -4,7 +4,7 @@ import { ok, parseSessionId } from '@internal/contract';
 import type { Citation, SessionId } from '@internal/contract';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ShellResult } from '../src/core/errors.js';
-import { MAX_OPS_ROWS, MAX_SIGNAL_KEYS, applyUserAction } from '../src/core/rules.js';
+import { MAX_GRAVEYARD_ROWS, MAX_OPS_ROWS, MAX_SIGNAL_KEYS, applyUserAction } from '../src/core/rules.js';
 import type { ItemState, RuleItem } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemId, ItemType } from '../src/core/schema.js';
@@ -12,7 +12,7 @@ import { closeStore, createStore, deadlineIn, openStore, withTx } from '../src/s
 import type { Store, StoreOptions } from '../src/shell/db.js';
 import {
   MAX_SNAPSHOT_ITEMS, MAX_SNAPSHOT_SESSIONS, applyUserMutation, commitPlan, readActiveIndex, readOutbox, readReviewSources,
-  readReviewState, readSnapshot, setReviewState, verifyGuard,
+  readReviewChanges, readReviewState, readSnapshot, setReviewState, verifyGuard,
 } from '../src/shell/store.js';
 import { SLOT_DAY_MS, SPAWN_WINDOW_MS } from '../src/core/schedule.js';
 import {
@@ -122,12 +122,12 @@ describe('readSnapshot', () => {
       project: store.project.projectId, enabled: true, generation: 1, revision: 0, purgeDebt: false,
     });
     expect(snapshot.pendingPurge).toBe(false);
-    expect(snapshot.counts).toEqual({ active: { decision: 0, pitfall: 0, lesson: 0 }, candidates: 0 });
+    expect(snapshot.counts).toEqual({ active: { wish: 0, decision: 0, pitfall: 0, lesson: 0 }, candidates: 0 });
     expect(snapshot.items).toEqual([]);
     expect(snapshot.header).toEqual({ position: 0, upper: null });
     expect(snapshot.budgets).toEqual({
       spawnStampMs: 0, failureCount: 0, failureKey: null, backoffUntilMs: 0, maintenanceMs: null,
-      lastReviewMs: null, reviewDue: false,
+      lastReviewMs: null, reviewDue: false, sideRuns: 0, reviewClockMs: null, reviewNew: 0,
     });
     expect(snapshot.claim).toBeNull();
   });
@@ -144,14 +144,14 @@ describe('readSnapshot', () => {
     ]);
     const snapshot = good(readSnapshot(env.store, { deadline: limit }));
 
-    expect(snapshot.counts).toEqual({ active: { decision: 1, pitfall: 1, lesson: 0 }, candidates: 1 });
+    expect(snapshot.counts).toEqual({ active: { wish: 0, decision: 1, pitfall: 1, lesson: 0 }, candidates: 1 });
     expect(snapshot.items.map(item => item.id).sort()).toEqual(['dec-a-abc123def456', 'les-a-abc123def456', 'les-b-abc123def456', 'pit-a-abc123def456']);
     const decision = snapshot.items.find(item => item.id === itemId('dec-a'));
     expect(decision).toEqual({
       id: itemId('dec-a'), state: 'active', pinned: false, createdAtMs: T0, activeSinceMs: T0 - 5,
       fields: { type: 'decision', title: 'Title dec-a', line: 'Line dec-a', body: 'Body text', why: 'Why text' },
       sources: [{ sessionId: sid(1), gone: false }, { sessionId: sid(2), gone: true }],
-      revision: 1, updatedAtMs: T0, lastUsedAtMs: T0 - 1, contradictionSessions: [sid(2)],
+      revision: 1, updatedAtMs: T0, lastUsedAtMs: T0 - 1, look: 'none', replaces: null, contradictionSessions: [sid(2)],
     });
     expect(snapshot.items.find(item => item.id === itemId('pit-a'))?.pinned).toBe(true);
   });
@@ -205,10 +205,10 @@ describe('readSnapshot', () => {
 
     expect([...snapshot.cursors]).toEqual([['delivered', 40], ['published', 41]]);
     expect(snapshot.header).toEqual({ position: 7, upper: 9 });
-    expect(snapshot.sessions).toEqual([{ sessionId: sid(1), scanSeq: 5, deliverSeq: 4, userEvents: 3, updatedAtMs: 99 }]);
+    expect(snapshot.sessions).toEqual([{ sessionId: sid(1), scanSeq: 5, deliverSeq: 4, userEvents: 3, updatedAtMs: 99, chars: 0, oldestMs: null }]);
     expect(snapshot.budgets).toEqual({
       spawnStampMs: 11, failureCount: 2, failureKey: 'range-a', backoffUntilMs: 12, maintenanceMs: 13,
-      lastReviewMs: 14, reviewDue: true,
+      lastReviewMs: 14, reviewDue: true, sideRuns: 0, reviewClockMs: null, reviewNew: 0,
     });
     expect(snapshot.claim).toEqual({ generation: 1, pid: 4242, claimedMs: 21, heartbeatMs: 22 });
     expect(JSON.stringify(snapshot)).not.toContain('claim-token');
@@ -234,9 +234,9 @@ describe('readSnapshot', () => {
       }));
 
       expect(snapshot.sessions).toEqual([
-        { sessionId: sid(7), scanSeq: 7, deliverSeq: 7, userEvents: 1, updatedAtMs: T0 + 7 },
+        { sessionId: sid(7), scanSeq: 7, deliverSeq: 7, userEvents: 1, updatedAtMs: T0 + 7, chars: 0, oldestMs: null },
         { sessionId: sid(MAX_SNAPSHOT_SESSIONS + 1), scanSeq: MAX_SNAPSHOT_SESSIONS + 1,
-          deliverSeq: MAX_SNAPSHOT_SESSIONS + 1, userEvents: 1, updatedAtMs: T0 + MAX_SNAPSHOT_SESSIONS + 1 },
+          deliverSeq: MAX_SNAPSHOT_SESSIONS + 1, userEvents: 1, updatedAtMs: T0 + MAX_SNAPSHOT_SESSIONS + 1, chars: 0, oldestMs: null },
       ]);
       expect(good(readSnapshot(env.store, { deadline: limit })).sessions).toEqual([]);
     });
@@ -295,6 +295,7 @@ describe('readActiveIndex', () => {
     { slug: 'les-old', type: 'lesson', createdMs: T0 - 900 },
     { slug: 'les-new', type: 'lesson', createdMs: T0 - 900, lastUsedMs: T0 + 5 },
     { slug: 'pit-a', type: 'pitfall', createdMs: T0 - 500 },
+    { slug: 'a-wish', type: 'wish' },
     { slug: 'dec-old', type: 'decision', createdMs: T0 - 800, lastUsedMs: T0 - 100 },
     { slug: 'dec-new', type: 'decision', createdMs: T0 - 800, activeSinceMs: T0 - 50 },
     { slug: 'pin-les', type: 'lesson', pinned: true, createdMs: T0 - 999 },
@@ -303,13 +304,13 @@ describe('readActiveIndex', () => {
     { slug: 'ret-a', type: 'decision', state: 'retired' },
   ];
 
-  it('returns only active items: pinned first, then decisions, pitfalls and lessons, newest use first', () => {
+  it('returns only active items, in order of kind, pin and newest use', () => {
     const env = setup();
     seed(env, ranked);
     const index = good(readActiveIndex(env.store, limit));
 
     expect(index.map(item => item.id)).toEqual([
-      itemId('pin-les'), itemId('dec-new'), itemId('dec-old'), itemId('pit-a'), itemId('les-new'), itemId('les-old'),
+      itemId('a-wish'), itemId('dec-new'), itemId('dec-old'), itemId('pit-a'), itemId('pin-les'), itemId('les-new'), itemId('les-old'),
     ]);
   });
 
@@ -394,7 +395,7 @@ function dump(env: Env): string {
 }
 
 function revision(env: Env): unknown {
-  return rows(env, 'SELECT revision FROM identity')[0]?.revision;
+  return rows(env, 'SELECT store_revision AS revision FROM identity')[0]?.revision;
 }
 
 function insertClaim(env: Env): void {
@@ -748,6 +749,51 @@ describe('history and graveyard (TP-9)', () => {
       expect(historyOf(env, 0)).toEqual([{ n: 0 }]);
       expect(historyOf(env, 1)).toEqual([{ n: 1 }]);
       expect(rows(env, 'SELECT count(*) AS n FROM history_sources')).toEqual([{ n: 1 }]);
+    });
+
+    it('clears references from kept rows when the last grave of a note goes', () => {
+      const env = setup();
+      const id = itemId(slug(0));
+      const kept = itemId(slug(1));
+      good(commit(env, { items: range(0, MAX_GRAVEYARD_ROWS + 2).map(n => retired(n)) }));
+      good(commit(env, { items: range(0, MAX_GRAVEYARD_ROWS).map(bury), budget: { failureKey: id } }));
+      raw(env, db => {
+        db.prepare('UPDATE items SET replaces = ?').run(id);
+        db.prepare('UPDATE graveyard SET replaces = ? WHERE item_id = ?').run(id, kept);
+        const attempt = db.prepare("INSERT INTO attempts (mode, key, count, updated_ms) VALUES ('check', ?, 1, ?)");
+        attempt.run(id, T0);
+        attempt.run(kept, T0);
+        db.prepare(`INSERT INTO outbox (kind, item_id, session_id, created_ms) VALUES ('item_applied', ?, ?, ?)`)
+          .run(id, sid(1), T0);
+        db.prepare(`INSERT INTO signal_keys (item_id, session_id, kind, created_ms) VALUES (?, ?, 'item_applied', ?)`)
+          .run(id, sid(1), T0);
+        db.prepare(`INSERT INTO promotion_intents (item_id, slug, folder_dev, folder_ino, item_revision, generation,
+          content_sha, created_ms) VALUES (?, 'box', '1', '2', 1, 1, ?, ?)`).run(id, 'a'.repeat(64), T0);
+      });
+
+      good(commit(env, { items: [bury(MAX_GRAVEYARD_ROWS)] }));
+
+      expect(rows(env, 'SELECT key FROM attempts')).toEqual([{ key: kept }]);
+      expect(rows(env, 'SELECT failure_key FROM budgets')).toEqual([{ failure_key: null }]);
+      expect(rows(env, 'SELECT replaces FROM items')).toEqual([{ replaces: null }]);
+      expect(rows(env, 'SELECT count(*) AS n FROM graveyard WHERE replaces IS NOT NULL')).toEqual([{ n: 0 }]);
+      for (const table of ['outbox', 'signal_keys', 'promotion_intents']) {
+        expect(rows(env, `SELECT item_id FROM ${table}`), table).toEqual([]);
+      }
+    });
+
+    it('reports one purged reference for old and new review changes to a pruned note', () => {
+      const env = setup();
+      const op = { op: 'review-update', itemId: itemId(slug(0)) };
+      good(commit(env, { items: range(0, MAX_GRAVEYARD_ROWS + 1).map(n => retired(n)), ops: [op] }));
+      good(commit(env, { items: range(1, MAX_GRAVEYARD_ROWS + 1).map(bury) }));
+
+      good(commit(env, { nowMs: T0 + 1, items: [bury(0)], ops: [op] }));
+
+      expect(good(withTx(env.store, { mode: 'read', deadline: limit }, tx =>
+        readReviewChanges(tx, T0, { start: null, before: null })))).toEqual({
+        total: 1, shown: [expect.stringMatching(/^purged-[a-f0-9]{16}$/)],
+      });
     });
 
     it('keeps the history of an item that still has a newer graveyard copy', () => {
@@ -1160,11 +1206,16 @@ describe('applyUserMutation', () => {
     good(run(env, 'accept'));
 
     expect(rows(env, 'SELECT active_since_ms FROM items')).toEqual([{ active_since_ms: T0 + 20 }]);
+    expect(good(readSnapshot(env.store, { deadline: limit })).budgets.reviewClockMs).toBe(T0 + 20);
+
+    good(run(env, 'retire'));
+    expect(good(readSnapshot(env.store, { deadline: limit })).budgets.reviewClockMs).toBeNull();
   });
 
   it('changes nothing and records no operation when the pin state already matches', () => {
     const env = setup();
     seed(env, [{ slug: 'les-a', state: 'active', pinned: true, sources: [[SESSION_A, false]] }]);
+    raw(env, db => db.prepare("UPDATE items SET look = 'kept' WHERE id = ?").run(itemId('les-a')));
     const before = dump(env);
 
     expect(good(run(env, 'pin'))).toMatchObject({ changed: false, revision: 0 });
@@ -1287,6 +1338,9 @@ describe('review sources (AC-19)', () => {
 const MIN = 60_000;
 const OWNER_A = 'owner-a-0123456789';
 const OWNER_B = 'owner-b-0123456789';
+const EXTRACT_WORK = { mode: 'extract', keys: [`${sid(1)}#1`],
+  ranges: [{ sessionId: sid(1), fromSeq: 1, toSeq: 1, userSeqs: [1] }] } as const;
+
 
 function claim(env: Env, over: Partial<ClaimRequest> = {}, store: Store = env.store) {
   return claimStore(store, {
@@ -1460,26 +1514,27 @@ describe('model slots (TP-76)', () => {
     expect(good(withSlot(env, T0 + SPAWN_WINDOW_MS, OWNER_B)).slotId).toBe(2);
   });
 
-  it('allows ten model runs per rolling day and drops slot rows older than a day', () => {
+  it('drops expired slot rows without a daily limit', () => {
     const env = setup();
     for (let n = 0; n < 10; n++) {
       good(releaseClaim(env.store, good(withSlot(env, T0 + n * 31 * MIN)), limit));
     }
 
-    expect(withSlot(env, T0 + 10 * 31 * MIN, OWNER_B)).toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
-    expect(rows(env, 'SELECT count(*) AS n FROM slots')).toEqual([{ n: 10 }]);
+    const eleventh = good(withSlot(env, T0 + 10 * 31 * MIN, OWNER_B));
+    expect(rows(env, 'SELECT count(*) AS n FROM slots')).toEqual([{ n: 11 }]);
+    good(releaseClaim(env.store, eleventh, limit));
     good(withSlot(env, T0 + SLOT_DAY_MS, OWNER_B));
-    expect(rows(env, 'SELECT count(*) AS n FROM slots')).toEqual([{ n: 10 }]);
+    expect(rows(env, 'SELECT count(*) AS n FROM slots')).toEqual([{ n: 11 }]);
     expect(rows(env, 'SELECT min(reserved_ms) AS first FROM slots')).toEqual([{ first: T0 + 31 * MIN }]);
   });
 
   it('does not use a reservation if the dispatch time falls inside a closed window', () => {
     const env = setup();
     const first = good(withSlot(env, T0));
-    good(markSlotUsed(env.store, first, limit, { nowMs: T0, estimate: 1 }));
+    good(markSlotUsed(env.store, first, limit, { nowMs: T0 }, EXTRACT_WORK));
     good(releaseClaim(env.store, first, limit));
     const next = good(withSlot(env, T0 + SPAWN_WINDOW_MS, OWNER_B));
-    expect(markSlotUsed(env.store, next, limit, { nowMs: T0 + MIN, estimate: 1 }))
+    expect(markSlotUsed(env.store, next, limit, { nowMs: T0 + MIN }, EXTRACT_WORK))
       .toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
   });
 
@@ -1497,7 +1552,7 @@ describe('model slots (TP-76)', () => {
     const env = setup();
     const grant = good(withSlot(env, T0));
 
-    expect(good(markSlotUsed(env.store, grant, limit, { nowMs: T0, estimate: 1 }))).toEqual({ used: true });
+    expect(good(markSlotUsed(env.store, grant, limit, { nowMs: T0 }, EXTRACT_WORK))).toMatchObject({ used: true, count: 1 });
     expect(good(freeSlot(env.store, grant, limit))).toEqual({ freed: false });
     good(releaseClaim(env.store, grant, limit));
     expect(withSlot(env, T0 + MIN, OWNER_B)).toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
@@ -1508,7 +1563,7 @@ describe('model slots (TP-76)', () => {
     good(withSlot(env, T0));
 
     expect(freeSlot(env.store, { token: OWNER_B, generation: 1 }, limit)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
-    expect(markSlotUsed(env.store, { token: OWNER_B, generation: 1 }, limit, { nowMs: T0, estimate: 1 })).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+    expect(markSlotUsed(env.store, { token: OWNER_B, generation: 1 }, limit, { nowMs: T0 }, EXTRACT_WORK)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
     expect(rows(env, 'SELECT state FROM slots')).toEqual([{ state: 'reserved' }]);
   });
 
@@ -1583,7 +1638,7 @@ describe('claim bookkeeping and the revision fence (TP-71)', () => {
     const grant = good(claim(env, { reserveSlot: true }));
     const packedAt = good(readSnapshot(env.store, { deadline: limit })).identity.revision;
     for (const step of [1, 2, 3]) good(beat(env, grant.token, T0 + step * 30_000));
-    good(markSlotUsed(env.store, grant, limit, { nowMs: T0, estimate: 1 }));
+    good(markSlotUsed(env.store, grant, limit, { nowMs: T0 }, EXTRACT_WORK));
     good(advanceSpawnStamp(second(env), { nowMs: T0 + 5, generation: 1, expectedStampMs: 0, bypassWindow: false }, limit));
     const guard: WriteGuard = { generation: 1, claimToken: grant.token, storeRevision: packedAt, noPendingPurge: true };
 
@@ -1601,4 +1656,74 @@ describe('claim bookkeeping and the revision fence (TP-71)', () => {
     expect(commit(env, { guard: { generation: 1, claimToken: grant.token, storeRevision: packedAt }, ops: [{ op: 'curate' }] }))
       .toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
   });
+});
+
+it('writes and reads the new fields without changes from a patch that omits them', () => {
+  const env = setup();
+  good(commit(env, { items: [put('old', { state: 'active', activeSinceMs: T0 })] }));
+  const move = { sessionId: sid(1), scanSeq: 2, deliverSeq: 1, userEvents: 1 };
+  good(commit(env, {
+    items: [{ ...put('new'), kind: 'put', item: ruleItem('new'), look: 'ready', replaces: itemId('old') }],
+    cursors: { sessions: [{ ...move, chars: 16, oldestMs: T0 }] },
+    budget: { sideRuns: 2, reviewClockMs: T0, reviewNew: 1 },
+  }));
+  good(commit(env, { items: [put('new')], cursors: { sessions: [move] }, budget: { reviewDue: true } }));
+  const snapshot = good(readSnapshot(env.store, { deadline: limit, sessions: [sid(1)] }));
+  expect(snapshot.items.find(({ id }) => id === itemId('new'))).toMatchObject({ look: 'ready', replaces: itemId('old') });
+  expect(snapshot.sessions[0]).toMatchObject({ chars: 16, oldestMs: T0 });
+  expect(snapshot.budgets).toMatchObject({ sideRuns: 2, reviewClockMs: T0, reviewNew: 1 });
+});
+
+it('counts, refunds and removes attempts without changing a different mode', async () => {
+  const storeFns = await import('../src/shell/store.js');
+  const { store } = setup();
+  const result = withTx(store, { mode: 'write', deadline: limit }, tx => {
+    expect(good(storeFns.readAttempt(tx, 'check', 'note'))).toBeNull();
+    good(storeFns.addAttempt(tx, 'review', 'note', T0));
+    good(storeFns.addAttempt(tx, 'check', 'note', T0));
+    good(storeFns.addAttempt(tx, 'check', 'note', T0 + 1));
+    expect(good(storeFns.readAttempt(tx, 'check', 'note'))).toEqual({ count: 2, updatedMs: T0 + 1 });
+    good(storeFns.takeBackAttempt(tx, 'check', 'note', T0 + 2));
+    expect(good(storeFns.readAttempt(tx, 'check', 'note'))).toEqual({ count: 1, updatedMs: T0 + 2 });
+    good(storeFns.takeBackAttempt(tx, 'check', 'note', T0 + 3));
+    expect(good(storeFns.readAttempt(tx, 'check', 'note'))).toBeNull();
+    good(storeFns.deleteAttempt(tx, 'review', 'note'));
+    return storeFns.readAttempt(tx, 'review', 'note');
+  });
+  expect(result).toEqual(ok(null));
+});
+
+it('saves the latest extract range and restores the previous range on refund', async () => {
+  const { addAttempt, readAttempt, takeBackAttempt } = await import('../src/shell/store.js');
+  const { store } = setup();
+  const key = `${sid(1)}#1`;
+  const first = [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userSeqs: [1] }];
+  const next = [{ sessionId: sid(1), fromSeq: 1, toSeq: 3, userSeqs: [1, 3] }];
+  good(withTx(store, { mode: 'write', deadline: limit }, tx => {
+    good(addAttempt(tx, 'extract', key, T0, first));
+    good(addAttempt(tx, 'extract', key, T0 + 1, next));
+    expect(good(readAttempt(tx, 'extract', key))).toMatchObject({ count: 2, ranges: next });
+    good(takeBackAttempt(tx, 'extract', key, T0 + 2, first));
+    expect(good(readAttempt(tx, 'extract', key))).toMatchObject({ count: 1, ranges: first });
+    return ok(undefined);
+  }));
+});
+
+it.each([
+  ['non-object entries', ['invalid']],
+  ['unknown fields', [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userSeqs: [1], extra: 'invalid' }]],
+  ['reversed bounds', [{ sessionId: sid(1), fromSeq: 2, toSeq: 1, userSeqs: [1] }]],
+  ['a duplicate session', Array.from({ length: 2 }, () => ({ sessionId: sid(1), fromSeq: 1, toSeq: 2, userSeqs: [1] }))],
+  ['a user sequence outside the range', [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userSeqs: [3] }]],
+  ['user sequences out of order', [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userSeqs: [2, 1] }]],
+  ['a duplicate user sequence', [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userSeqs: [1, 1] }]],
+])('refuses a stored attempt with %s', async (_, ranges) => {
+  const { readAttempt } = await import('../src/shell/store.js');
+  const { store } = setup();
+  const key = `${sid(1)}#1`;
+  const result = withTx(store, { mode: 'write', deadline: limit }, tx => {
+    tx.run("INSERT INTO attempts (mode, key, count, updated_ms, ranges) VALUES ('extract', ?, 1, ?, ?)", key, T0, JSON.stringify(ranges));
+    return readAttempt(tx, 'extract', key);
+  });
+  expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_STORE_FOREIGN' } });
 });

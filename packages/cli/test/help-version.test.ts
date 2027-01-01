@@ -143,3 +143,13 @@ describe('helpFor', () => {
     expect(helpFor(['hasOwnProperty', '-h'])).toBeUndefined();
   });
 });
+
+it('names the list and its note code in both help forms', () => {
+  const main = cli('--help').stdout;
+  expect(main).toContain('curation list');
+  expect(main).toContain('4-character code');
+  const detail = cli('curation', 'list', '--help').stdout;
+  expect(detail).toContain('curation list [--waiting | --removed] [--json]');
+  expect(detail).toContain('4-character code');
+  expect(detail).toContain('devflow archive curation list');
+});

@@ -182,7 +182,7 @@ if (help !== undefined) {
   }
   process.exit(0);
 } else if (command === 'curation') {
-  // The curation commands run in a terminal, like the lifecycle commands: fixed text, an exit code, never a throw.
+  // The curation commands supply terminal text and an exit code. The bin handles a failed import.
   try {
     const { runCurationCommand } = await import('@dean0x/curation');
     const outcome = await runCurationCommand(process.argv.slice(3), { cwd: process.cwd() });

@@ -1,5 +1,5 @@
 import { err, ok } from '@internal/contract';
-import type { Doctor, ForgetParticipant, Install, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
+import type { Doctor, ForgetParticipant, ProjectRef, PurgeParticipant, Result, Uninstall } from '@internal/contract';
 import type { CuratorModel } from './core/model.js';
 import type { CliContext, CliResult } from './shell/cli.js';
 import { hookArchive } from './shell/hook-archive.js';
@@ -12,6 +12,8 @@ import { outsideFolders, startServedNoteJob } from './shell/served-note-job.js';
 
 export { parseCuratorModel } from './core/model.js';
 export type { CuratorModel } from './core/model.js';
+export type { ListReport, ShowReport } from './core/report.js';
+export type { ListArgs, NoteCommandArgs, ShowArgs } from './shell/commands.js';
 
 // The light entry of the package. The cli loads it on the hook path, so it loads no `node:sqlite`, no store and no
 // worker thread. Everything that needs them is a dynamic import, which only a command that needs it runs.
@@ -82,7 +84,8 @@ export async function loadCuration(): Promise<Result<void>> {
 /** Run a step of the loaded lifecycle. A call before the load, or after a failed load, is `INTERNAL`. */
 const step = <T>(run: (lifecycle: Lifecycle) => Result<T>): Result<T> => (loaded === undefined ? err('INTERNAL') : run(loaded));
 
-export const install: Install = p => step(lifecycle => lifecycle.install(p));
+export const install: Lifecycle['install'] = (p, env) => step(lifecycle => lifecycle.install(p, env));
+export const checkUpgrade: Lifecycle['checkUpgrade'] = (p, env) => step(lifecycle => lifecycle.checkUpgrade(p, env));
 /** The line of `init` while no runner is set. A call before the load gives none. */
 export const openRunnerNote = (p: ProjectRef): string | undefined => loaded?.openRunnerNote(p);
 /** The line of `init` about the runner that is set. A call before the load gives none. */

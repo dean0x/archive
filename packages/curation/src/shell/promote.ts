@@ -10,7 +10,7 @@ import { STORED_SLUG, skillPathOf, slugOfSkillPath } from '../core/purge.js';
 import type { SkillBase } from '../core/purge.js';
 import type { SecondSkill } from '../core/report.js';
 import { parseItemId } from '../core/schema.js';
-import type { ItemId } from '../core/schema.js';
+import type { ItemId, ItemRef } from '../core/schema.js';
 import { withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline } from './db.js';
 import {
@@ -22,7 +22,7 @@ import type { ArchivePort } from './ports.js';
 import { withStore } from './purge.js';
 import type { PurgeEnv } from './purge-tx.js';
 import { damaged, int, text } from './rows.js';
-import { guardedWrite, hasPendingPurge, loadItems, readIdentity, userMutationIn } from './store.js';
+import { confirmItemRef, guardedWrite, hasPendingPurge, loadItems, readIdentity, userMutationIn } from './store.js';
 import type { StoredItem, WriteGuard } from './store.js';
 
 const SKILL_FILE = 'SKILL.md';
@@ -138,10 +138,12 @@ function makeParents(root: string, parts: readonly ChainPart[], found: readonly 
  * and the item revision are recorded before the transaction commits.
  */
 function recordFolder(
-  store: Store, p: ProjectRef, start: Start, plan: SkillPlan, env: PromoteEnv, deadline: StoreDeadline,
+  store: Store, p: ProjectRef, start: Start, plan: SkillPlan, env: PromoteEnv, deadline: StoreDeadline, ref: ItemRef,
 ): ShellResult<void> {
   const guard: WriteGuard = { generation: start.generation, noPendingPurge: true };
   return guardedWrite(store, { deadline, guard }, (tx, identity) => {
+    const confirmed = confirmItemRef(tx, ref, start.item.id);
+    if (!confirmed.ok) return confirmed;
     const item = loadItem(tx, start.item.id);
     if (!item.ok) return item;
     if (item.value === undefined) return err('NOT_FOUND');
@@ -327,10 +329,12 @@ export function secondSkillFiles(p: ProjectRef, keptPaths: readonly string[]): r
  * path, the folder that other agents read; what happens there is only a fact of the report.
  */
 function finishPromotion(
-  store: Store, p: ProjectRef, itemId: ItemId, env: PromoteEnv, deadline: StoreDeadline, generation: number,
+  store: Store, p: ProjectRef, itemId: ItemId, env: PromoteEnv, deadline: StoreDeadline, generation: number, ref: ItemRef,
 ): ShellResult<RecoveryOutcome> {
   const guard: WriteGuard = { generation, noPendingPurge: true };
   return guardedWrite<RecoveryOutcome>(store, { deadline, guard }, (tx, identity) => {
+    const confirmed = confirmItemRef(tx, ref, itemId);
+    if (!confirmed.ok) return confirmed;
     const intent = readIntent(tx, itemId);
     if (!intent.ok) return intent;
     const row = intent.value;
@@ -371,17 +375,19 @@ function finishPromotion(
  * purges again before it writes. An item that already has a recorded promotion resumes it as a recovery. The result
  * carries the full skill text for printing. The call runs no git command that changes the repository.
  */
-export function promoteItem(p: ProjectRef, itemId: ItemId, env: PromoteEnv): ShellResult<PromotionOutcome> {
+export function promoteItem(
+  p: ProjectRef, itemId: ItemId, env: PromoteEnv, ref: ItemRef = itemId,
+): ShellResult<PromotionOutcome> {
   return withStore(p, env, (store, deadline) => {
     const start = readStart(store, deadline, itemId);
     if (!start.ok) return start;
     if (!start.value.hasIntent) {
       const plan = planPromotion(start.value.item, env.archive.scanSecrets, env.sha256 ?? sha256Of);
       if (!plan.ok) return plan;
-      const recorded = recordFolder(store, p, start.value, plan.value, env, deadline);
+      const recorded = recordFolder(store, p, start.value, plan.value, env, deadline, ref);
       if (!recorded.ok) return recorded;
     }
-    const finished = finishPromotion(store, p, itemId, env, deadline, start.value.generation);
+    const finished = finishPromotion(store, p, itemId, env, deadline, start.value.generation, ref);
     if (!finished.ok) return finished;
     // No recorded promotion after hold 1 means that a purge or another run finished the item in between.
     return finished.value.kind === 'none' ? curationErr('CURATION_STALE') : ok(finished.value);
@@ -394,11 +400,13 @@ export function promoteItem(p: ProjectRef, itemId: ItemId, env: PromoteEnv): She
  * folder, an unrecorded folder, a partial file or a foreign entry is a conflict, even if some bytes match.
  * An item with no recorded promotion, or one that is already promoted, gives `none`.
  */
-export function recoverPromotion(p: ProjectRef, itemId: ItemId, env: PromoteEnv): ShellResult<RecoveryOutcome> {
+export function recoverPromotion(
+  p: ProjectRef, itemId: ItemId, env: PromoteEnv, ref: ItemRef = itemId,
+): ShellResult<RecoveryOutcome> {
   return withStore(p, env, (store, deadline) => {
     const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
     if (!state.ok) return state;
-    return finishPromotion(store, p, itemId, env, deadline, state.value.generation);
+    return finishPromotion(store, p, itemId, env, deadline, state.value.generation, ref);
   });
 }
 
@@ -408,12 +416,16 @@ export function recoverPromotion(p: ProjectRef, itemId: ItemId, env: PromoteEnv)
  * or a folder that exists, in any state, keeps the intent. The intent of a promoted item stays, because the
  * promotion notice of a later purge takes its slug from it. The result tells whether the row was removed.
  */
-export function dropAbsentIntent(p: ProjectRef, itemId: ItemId, env: PromoteEnv): ShellResult<boolean> {
+export function dropAbsentIntent(
+  p: ProjectRef, itemId: ItemId, env: PromoteEnv, ref: ItemRef = itemId,
+): ShellResult<boolean> {
   return withStore(p, env, (store, deadline) => {
     const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
     if (!state.ok) return state;
     const guard: WriteGuard = { generation: state.value.generation };
     return guardedWrite(store, { deadline, guard }, tx => {
+      const confirmed = confirmItemRef(tx, ref, itemId);
+      if (!confirmed.ok) return confirmed;
       const intent = readIntent(tx, itemId);
       if (!intent.ok) return intent;
       const item = loadItem(tx, itemId);

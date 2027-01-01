@@ -56,7 +56,9 @@ Main limits:
 
 - Curation does not start in a folder that is not a git project.
 - The database is `curation/curation.db` inside the archive store. It uses rollback-journal mode. The library refuses a database with a `-wal` or `-shm` file next to it.
-- After a purge, `status` shows "purge incomplete" until the cleanup is complete.
-- Before either extract or review, the worker checks the pack's estimated tokens against the daily allowance. If it must wait, it leaves the delivery position and failure count unchanged.
-- The curation doctor report adds `dailyUsage`. It gives the current UTC day's `calls`, `tokens`, `callLimit`, `tokenLimit`, `waiting` and `notice`. A `null` value means that the store is absent or its usage is unavailable. For unavailable usage, `dailyUsageFault` names the file and says what to do; else it is `null`. It also adds `damagedLogLines`, the count of damaged lines in the call log. The historical `days` field is unchanged.
+- Version 0.4.0 changes the curation database to format 2 on its first successful write open. Version 0.3 cannot read format 2. The upgrade keeps no copy of the old format.
+- A purge removes copies of a note from the active list, the waiting list, the removed list and note history. `status` shows "purge incomplete" until cleanup is complete.
+- Extract, second look and review share one call per 30 minutes for each project. There is no daily call or token limit.
+- Each trust class qualifies for an extract at 24,000 characters of new text or when its oldest new user message reaches 12 hours. An extract must include a user message. The [curation guide](curation.md#what-the-calls-cost) gives the input limits.
+- The curation doctor report adds `dailyUsage`. It gives the current UTC day's `calls` and `tokens`. A `null` value means that the store is absent or its usage is unavailable. For unavailable usage, `dailyUsageFault` names the file and says what to do; else it is `null`. It also adds `damagedLogLines`, the count of damaged lines in the call log. The historical `days` field is unchanged.
 

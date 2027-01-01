@@ -65,8 +65,7 @@ function call() {
       { type: 'turn.completed', usage: { input_tokens: 120, output_tokens: 30 } },
     ].map(event => JSON.stringify(event) + '\n').join(''), 0);
   }
-  const structured = argv.includes('--json-schema') ? { structured_output: JSON.parse(reply), num_turns: 2 } : { num_turns: 1 };
-  return end(process.stdout, JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: reply, ...structured }), 0);
+  return end(process.stdout, JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: reply, num_turns: 1 }), 0);
 }
 
 if (argv[0] === '--version') end(process.stdout, (config.version ?? versions[name]) + '\n', 0);

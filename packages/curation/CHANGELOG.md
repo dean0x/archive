@@ -5,6 +5,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+**Before you update:** Update DevFlow and the `archive` command together. The first run that can write the curation store changes its format. Version 0.3 cannot read the upgraded store. There is no way back to 0.3 with that store.
+
+`archive curation status`, `list`, `show`, and `archive doctor` read both store formats without an upgrade. Session start and `archive notes` read notes from the index. In a managed project, run a write that needs an upgrade with `devflow archive …`, or end managed mode with `archive init --stand-alone`.
+
+- Curation adds the `wish` note kind. One clear message that you type in Claude Code can qualify a wish for a second look.
+- New notes need a second look before automatic activation. A proposed replacement leaves the old note active until the replacement passes or you accept it.
+- The `list` subcommand shows active, waiting or removed notes. It supports `--waiting`, `--removed` and `--json`. Use a four-character code to show or manage a note.
+- Extracts use less session text. All curator calls share one call per 30 minutes for each project. There is no daily call or token limit.
+- `status` shows the next review date or state. A review can span multiple calls.
+- A purge removes note text from the active list, the waiting list, the removed list and note history.
+
 ## [0.3.0] - 2026-12-31
 
 This is the curation library of Archive 0.3.0. That version of the `archive` command works with Codex, Pi, Kimi Code, Qwen Code and Gemini CLI, and it stores their sessions. Only Claude Code writes the lessons. A person who uses only Codex gets history and search from `archive`, but no new lessons yet.

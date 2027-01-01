@@ -18,21 +18,28 @@ function input(over: Partial<StatusInput> = {}): StatusInput {
     counts: [{ state: 'active', type: 'lesson', count: 2 }, { state: 'candidate', type: 'pitfall', count: 1 }],
     pending: [],
     goneSources: 0,
+    readyForLook: 0,
     notices: { total: 0, shown: [] },
     parked: { total: 0, shown: [] },
-    review: { lastReviewMs: null, due: false, changedItems: { total: 0, shown: [] } },
+    review: { lastReviewMs: null, due: false, next: { kind: 'no-active' }, changedItems: { total: 0, shown: [] } },
     ...over,
   };
 }
 
 describe('status report', () => {
+  it('counts wishes and puts the four labels in type order', () => {
+    const report = buildStatus(input({ counts: [{ state: 'active', type: 'wish', count: 1 }] }));
+
+    expect(report.items.byState.active.wish).toBe(1);
+    expect(formatStatus(report)).toContain('active: What you want 1, Decision 0, Trap 0, Way to work 0');
+  });
   it('counts items by state and type, with zero for each combination that holds none', () => {
     const report = buildStatus(input());
 
     expect(report.items.total).toBe(3);
-    expect(report.items.byState.active).toEqual({ decision: 0, pitfall: 0, lesson: 2 });
-    expect(report.items.byState.candidate).toEqual({ decision: 0, pitfall: 1, lesson: 0 });
-    expect(report.items.byState.retired).toEqual({ decision: 0, pitfall: 0, lesson: 0 });
+    expect(report.items.byState.active).toEqual({ wish: 0, decision:0, pitfall: 0, lesson: 2 });
+    expect(report.items.byState.candidate).toEqual({ wish: 0, decision:0, pitfall: 1, lesson: 0 });
+    expect(report.items.byState.retired).toEqual({ wish: 0, decision:0, pitfall: 0, lesson: 0 });
   });
 
   it('groups pending rows by token and counts the forgets that have no confirmed outcome', () => {
@@ -52,14 +59,14 @@ describe('status report', () => {
       goneSources: 2,
       notices: { total: 1, shown: ['.claude/skills/a/SKILL.md'] },
       parked: { total: 1, shown: [{ sessionId: 's', fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, shown: ['a-abc123def456', 'b-abc123def456'] } },
+      review: { lastReviewMs: AT, due: true, next: { kind: 'due' }, changedItems: { total: 3, shown: ['a-abc123def456', 'b-abc123def456'] } },
     }));
 
     expect(report).toMatchObject({
       installed: true, enabled: false, generation: 3, revision: 4, purgeIncomplete: true, sourcesGone: 2,
       promotedNotices: { total: 1, paths: ['.claude/skills/a/SKILL.md'] },
       parkedBatches: { total: 1, recent: [{ sessionId: 's', fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, ids: ['a-abc123def456', 'b-abc123def456'] } },
+      review: { lastReviewMs: AT, due: true, next: { kind: 'due' }, changedItems: { total: 3, ids: ['a-abc123def456', 'b-abc123def456'] } },
     });
   });
 
@@ -75,11 +82,11 @@ describe('status report', () => {
       goneSources: 1,
       notices: { total: 1, shown: ['.claude/skills/a/SKILL.md'] },
       parked: { total: 1, shown: [{ sessionId: 's', fromSeq: 1, toSeq: 3, code: 'CURATION_TEXT' }] },
-      review: { lastReviewMs: AT, due: true, changedItems: { total: 3, shown: ['a-abc123def456', 'b-abc123def456'] } },
+      review: { lastReviewMs: AT, due: true, next: { kind: 'due' }, changedItems: { total: 3, shown: ['a-abc123def456', 'b-abc123def456'] } },
     })));
 
     expect(text).toContain('curation: enabled, generation 2, revision 9');
-    expect(text).toContain('active: decision 0, pitfall 0, lesson 2');
+    expect(text).toContain('active: What you want 0, Decision 0, Trap 0, Way to work 2');
     expect(text).toContain('purge incomplete');
     expect(text).toContain('unconfirmed forgets: 1 (run the archive forget again)');
     expect(text).toContain('recorded forgets waiting: 1 (run purge again later)');
@@ -195,7 +202,7 @@ describe('show report', () => {
     expect(report.item).toEqual({
       id: 'alpha-abc123def456', state: 'active', type: 'lesson', pinned: true, title: 'A title', line: 'A line',
       body: 'First line\nSecond line', why: 'A reason', revision: 3, createdAtMs: AT, activeSinceMs: AT + 1,
-      updatedAtMs: AT + 2, lastUsedAtMs: null,
+      updatedAtMs: AT + 2, lastUsedAtMs: null, look: 'none', replaces: null, sources: [], contradictionSessions: [],
     });
     expect(report.citations).toEqual(citations.shown);
     expect(report.moreCitations).toBe(1);
@@ -211,10 +218,11 @@ describe('show report', () => {
       ],
     }));
 
-    expect(text).toContain('alpha-abc123def456 (lesson, active, pinned)');
+    expect(text).toContain('alpha-abc123def456 (Way to work, active, pinned)');
     expect(text).toContain('title: A title');
-    expect(text).toContain('why: A reason');
-    expect(text).toContain('body:\n  First line\n  Second line');
+    expect(text.split('\n').slice(0, 6)).toEqual([
+      'Do: A line', 'When:', '  First line', '  Second line', 'Why: A reason', 'From: 4 citations',
+    ]);
     expect(text).toContain('last used: never');
     expect(text).toContain(`${SESSION}#1 head ${HEAD_SHA}`);
     expect(text).toContain(`${SESSION}#2 deleted`);
@@ -225,7 +233,7 @@ describe('show report', () => {
 
   it('names the citations that the listing leaves out', () => {
     expect(formatShow(buildShow(stored({ pinned: false }), citations))).toContain('and 1 more citation');
-    expect(formatShow(buildShow(stored({ pinned: false }), citations))).toContain('(lesson, active)');
+    expect(formatShow(buildShow(stored({ pinned: false }), citations))).toContain('(Way to work, active)');
   });
 });
 
@@ -235,7 +243,7 @@ describe('stored times outside the date range', () => {
 
   it('prints the number of a time that has no date, and never throws', () => {
     const status = formatStatus(buildStatus(input({
-      review: { lastReviewMs: FAR, due: false, changedItems: { total: 0, shown: [] } },
+      review: { lastReviewMs: FAR, due: false, next: { kind: 'no-active' }, changedItems: { total: 0, shown: [] } },
     })));
     const show = formatShow(buildShow(stored({ createdAtMs: FAR, lastUsedAtMs: FAR }), { total: 0, shown: [] }));
 

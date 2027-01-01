@@ -1,19 +1,21 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { storePath } from '@internal/archive';
 import { NAMES, err, ok } from '@internal/contract';
 import type { ErrorCode, FeedbackInput, SessionId } from '@internal/contract';
 import { describe, expect, it, vi } from 'vitest';
+import { AGENTS_PATH } from '../../archive/src/store/paths.js';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js';
-import { DAILY_TOKEN_LIMIT, FULL_PACK_TOKEN_ESTIMATE as FULL, estimateCallTokens } from '../src/core/daily-budget.js';
+import { FULL_PACK_TOKEN_ESTIMATE as FULL } from '../src/core/daily-budget.js';
 import type { PackedBatch } from '../src/core/curator-io.js';
-import { INDEX_FILE } from '../src/core/hook-files.js';
+import { INDEX_FILE, parseIndexFile } from '../src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { CuratorDelta, ItemId } from '../src/core/schema.js';
 import { claimStore } from '../src/shell/claims.js';
 import { curatorNotice } from '../src/shell/call-history.js';
-import { pinCommand } from '../src/shell/commands.js';
+import { acceptCommand, pinCommand } from '../src/shell/commands.js';
 import { closeStore, openStore } from '../src/shell/db.js';
 import { doctor } from '../src/shell/doctor.js';
 import { runCommand } from '../src/shell/cli.js';
@@ -23,7 +25,8 @@ import { archive, noStages } from '../src/shell/ports.js';
 import { realTimers } from '../src/shell/spawn.js';
 import type { CuratorRequest } from '../src/shell/spawn.js';
 import { commitPlan } from '../src/shell/store.js';
-import type { CommitPlan, ItemWrite } from '../src/shell/store.js';
+import type { CommitPlan, ItemPut, ItemWrite } from '../src/shell/store.js';
+import { DEFAULT_SCAN_LIMITS, deliverArchive, scanArchive } from '../src/shell/worker-scan.js';
 import { MAX_PURGE_POLLS, PURGE_POLL_MS, WATCHDOG_MS, createWorkerDeps, runWorkerProcess, stopOnSigterm } from '../src/shell/worker.js';
 import type { WorkerArchive } from '../src/shell/worker.js';
 import { stoppedClock } from './fixtures/busy.js';
@@ -42,18 +45,19 @@ useHomeTrap();
 
 const STAMP_WINDOW = 31 * MINUTE;
 
-it.each(['absent', 'version 1'])('rebuilds the %s notes index without a model call', async state => {
+it.each([undefined, 1, 2])('rebuilds a notes index with version %s without a model call', async v => {
   const rig = createRig();
   storeWrites(rig, { items: [put('window', 'lesson', 'Open the window.')] });
   const path = join(rig.project.curationDir, INDEX_FILE);
-  if (state === 'version 1') {
+  if (v !== undefined) {
     writeFileSync(path, JSON.stringify({
-      v: 1, project: rig.project.project.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}lesson: Earlier line`,
+      v, project: rig.project.project.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}lesson: Earlier line`,
+      ...(v === 2 ? { items: [{ id: itemId('old'), title: 'Old title', body: 'Old body', why: 'Old reason' }] } : {}),
     }), { mode: 0o600 });
   }
   await rig.go();
   expect(rig.requests).toHaveLength(0);
-  expect(existsSync(path) && JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ v: 2, items: [{ title: 'Title window' }] });
+  expect(existsSync(path) && JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ v: 3, items: [{ title: 'Title window' }] });
 });
 
 function rows(rig: Rig, text: string, ...params: Array<string | number>): Array<Record<string, unknown>> {
@@ -79,7 +83,12 @@ async function withLesson(rig: Rig): Promise<{ readonly ids: readonly SessionId[
   await rig.go();
   const [item] = rig.snapshot().items;
   if (item === undefined) throw new Error('The first run stored no item');
+  approve(rig, item.id);
   return { ids, itemId: item.id };
+}
+
+function approve(rig: Rig, id: ItemId): void {
+  good(acceptCommand.run(rig.project.project, { itemId: id }, { now: () => rig.time.now }));
 }
 
 function seedDevflow(root: string, text: string): string {
@@ -390,17 +399,16 @@ describe('TP-60 the batch holds only the eligible main-agent kinds', () => {
     for (const kept of ['zz-user-1', 'zz-assistant', 'zz-summary', 'zz-user-5']) expect(request?.batch.stdin).toContain(kept);
   });
 
-  it('does not count the user events of a subagent towards the five', async () => {
+  it('does not count the size or age of subagent prompts', async () => {
     const rig = createRig();
     rig.writer.capture(sessionId(1), [
-      'First rule from the user.', 'Second rule from the user.', 'Third rule from the user.', 'Fourth rule from the user.',
-      { text: 'Prompt one of a subagent.', kind: 'user', agent: SUBAGENT },
-      { text: 'Prompt two of a subagent.', kind: 'user', agent: SUBAGENT },
+      ...recentPrompts(rig, ['First rule from the user.']),
+      { text: 'Old prompt of a subagent.', kind: 'user', agent: SUBAGENT },
     ]);
 
     const outcome = await rig.go();
 
-    expect(outcome).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(outcome).toMatchObject({ status: 'idle', reason: 'waiting-text' });
     expect(rig.requests).toHaveLength(0);
   });
 });
@@ -490,29 +498,61 @@ const assistantOnly = (rig: Rig, from: number, to: number): void => {
   }
 };
 
-describe('TP-78 fewer than five eligible user events make no model call but keep safe scan progress', () => {
-  it('counts the events, keeps the scan position and frees the slot, then resumes after the fifth event', async () => {
+describe('TP-78 a short session keeps its progress until the age gate opens', () => {
+  it('keeps the scan position and frees the slot while it waits', async () => {
     const rig = createRig();
-    const [id] = rig.seed(1, 4);
+    const id = sessionId(1);
+    rig.writer.capture(id, recentPrompts(rig, texts('Rule', 4)));
 
     const first = await rig.go();
 
-    expect(first).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(first).toMatchObject({ status: 'idle', reason: 'waiting-text' });
     expect(rig.requests).toHaveLength(0);
-    expect(positions(rig, [id!])).toEqual([[4, 0, 4]]);
+    expect(positions(rig, [id])).toEqual([[4, 0, 4]]);
     expect(rows(rig, 'SELECT state FROM slots')).toEqual([{ state: 'freed' }]);
     expect(countOf(rig, 'claims')).toBe(0);
 
-    rig.writer.capture(id!, ['The fifth rule from the user.']);
-    rig.advance(STAMP_WINDOW);
-    const scansBefore = rig.tap.reads.length;
+    rig.advance(12 * HOUR);
     const second = await rig.go();
 
     expect(second.status).toBe('committed');
     expect(rig.requests).toHaveLength(1);
-    const scans = rig.tap.reads.slice(scansBefore).filter(read => read.kinds.length === 1);
-    expect(scans.map(read => read.afterSeq)).toEqual([4]);
-    expect([...rig.requests[0]!.batch.batch.keys()]).toHaveLength(5);
+    expect([...rig.requests[0]!.batch.batch.keys()]).toHaveLength(4);
+  });
+
+  it('sends a short message with an estimated date 12 hours after its first scan', async () => {
+    const rig = createRig();
+    const id = agentId(1);
+    rig.writer.capture(id, ['Keep the example short.']);
+    rig.writer.side(id, { prompts: [[1, 1, 'later']], estimated: [[1, 1]] });
+
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
+    rig.advance(12 * HOUR - STAMP_WINDOW);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
+    rig.advance(STAMP_WINDOW);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.requests.map(({ batch }) => [...batch.batch.keys()])).toEqual([[`${id}#1`]]);
+  });
+
+  it('starts a new 12-hour wait for later estimated text after a partial delivery', async () => {
+    const rig = createRig({ limits: { eventPage: 1 } });
+    const id = agentId(1);
+    const prompts = Array.from({ length: 20 }, (_, index) => [index + 1, 1, 'later'] as const);
+    rig.writer.capture(id, prompts.map(() => 'First text.'));
+    rig.writer.side(id, { prompts, estimated: [[1, 20]] });
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
+
+    rig.advance(12 * HOUR);
+    rig.writer.capture(id, ['Later text.']);
+    rig.writer.side(id, { prompts: [...prompts, [21, 1, 'later']], estimated: [[1, 21]] });
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.snapshot([id]).sessions).toMatchObject([{ deliverSeq: 20, oldestMs: rig.time.now }]);
+
+    rig.advance(12 * HOUR - STAMP_WINDOW);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
+    rig.advance(STAMP_WINDOW);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.requests.slice(1).map(({ batch }) => [...batch.batch.keys()])).toEqual([[`${id}#21`]]);
   });
 });
 
@@ -528,10 +568,10 @@ describe('TP-63 a scan that is cut off by the read limit resumes without skippin
     const before = readsOf(rig);
     const cut = await rig.go();
 
-    expect(cut).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(cut).toMatchObject({ status: 'idle', reason: 'waiting-text' });
     expect(readsOf(rig) - before).toBe(10);
     const scanned = Array.from({ length: 10 }, (_, index) => sessionId(index + 2));
-    expect(positions(rig, scanned)).toEqual(scanned.map(() => [1, 0, 0]));
+    expect(positions(rig, scanned)).toEqual(scanned.map(() => [1, 1, 0]));
     expect(rig.snapshot().header.position).toBe(11);
 
     rig.advance(STAMP_WINDOW);
@@ -560,13 +600,106 @@ describe('TP-64 the header cursor advances across runs on pages that hold no use
     for (const _run of [1, 2]) {
       rig.advance(STAMP_WINDOW);
       const calls = headerCallsOf(rig);
-      expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'few-events' });
+      expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
       expect(headerCallsOf(rig) - calls).toBeLessThanOrEqual(5);
       marks.push(rig.snapshot().header.position);
     }
 
     expect(marks).toEqual([9, 15]);
     expect(rig.requests).toHaveLength(1);
+  });
+});
+
+describe('extract text and scan totals', () => {
+  it('keeps the age and measured size when 30 open sessions exhaust the reads', () => {
+    const rig = createRig();
+    const ids = Array.from({ length: 30 }, (_, n) => sessionId(n + 1));
+    for (const id of ids) rig.writer.capture(id, [{ kind: 'user', text: 'Keep the example short.', at: new Date(T0).toISOString() }]);
+    const initial = { nowMs: T0, header: { position: 0, upper: 0 }, delivery: 0, positionsOf: () => ok(new Map()) };
+    const first = good(scanArchive(rig.project.project, rig.tap.archive, DEFAULT_SCAN_LIMITS, initial));
+    expect(first.tracked).toHaveLength(30);
+    expect(first.tracked.find(row => row.sessionId === ids[29])?.position.oldestMs).toBe(T0);
+
+    const stored = new Map(first.tracked.map(row => [row.sessionId, row.position]));
+    const second = good(scanArchive(rig.project.project, rig.tap.archive, DEFAULT_SCAN_LIMITS, {
+      ...initial, nowMs: T0 + MINUTE, header: first.header, positionsOf: () => ok(stored),
+    }));
+    expect(second.tracked.find(row => row.sessionId === ids[0])?.position).toMatchObject({ chars: 23, oldestMs: T0 });
+    expect(second.tracked.find(row => row.sessionId === ids[29])?.position.oldestMs).toBe(T0);
+  });
+
+  it('keeps the age but not the sent size after a partial delivery', () => {
+    const rig = createRig();
+    const id = sessionId(1);
+    rig.writer.capture(id, ['One.', 'Two.']);
+    const stored = { scanSeq: 2, deliverSeq: 0, userEvents: 2, chars: 8, oldestMs: T0 - HOUR };
+    const scanned = good(scanArchive(rig.project.project, rig.tap.archive, DEFAULT_SCAN_LIMITS, {
+      nowMs: T0, header: { position: 1, upper: 1 }, delivery: 0, positionsOf: () => ok(new Map([[id, stored]])),
+    }));
+    const delivery = good(deliverArchive(rig.project.project, rig.tap.archive, { ...DEFAULT_SCAN_LIMITS, eventPage: 1 }, {
+      nowMs: T0, mode: 'extract', items: [], tracked: scanned.tracked.map(({ text: _text, ...row }) => ({ ...row, position: stored })),
+      trust: 1, use: { headerPages: 1, scanReads: 10, deliveryReads: 9 }, delivery: 0,
+    }));
+    expect(delivery.moves).toMatchObject([{ sessionId: id, deliverSeq: 1, chars: 0, oldestMs: stored.oldestMs }]);
+  });
+
+  it('selects the last answer across scan and delivery pages, and keeps the summary', async () => {
+    const rig = createRig({ limits: { eventPage: 3 } });
+    const id = sessionId(1);
+    rig.writer.capture(id, ['First.', { kind: 'assistant', text: 'Draft.' }, { kind: 'summary', text: 'Summary.' },
+      { kind: 'assistant', text: 'Answer.' }, 'Next.', 'Third.', 'Fourth.', 'Fifth.']);
+
+    await rig.go();
+
+    expect(citesOf(rig, 0)).toEqual([1, 3, 4, 5, 6, 7, 8].map(seq => `${id}#${seq}`));
+    expect(positions(rig, [id])).toEqual([[8, 8, 0]]);
+  });
+
+  it('passes a tail of 200 assistant events without another call', async () => {
+    const rig = createRig();
+    const [id] = rig.seed(1, 5);
+    await rig.go();
+    rig.writer.capture(id!, Array.from({ length: 200 }, () => ({ kind: 'assistant', text: 'A reply.' })));
+    rig.writer.endSession(id!);
+
+    await runLater(rig);
+
+    expect(rig.requests).toHaveLength(1);
+    expect(rig.snapshot([id!]).sessions).toMatchObject([{ deliverSeq: 205, chars: 0, oldestMs: null }]);
+  });
+
+  it('stores the selected and cut text of a session of each class without a call', async () => {
+    const rig = createRig();
+    const [mine, other] = [sessionId(1), agentId(1)];
+    const at = '2026-12-14T01:00:00Z';
+    rig.time.now = Date.parse(at) + MINUTE;
+    rig.writer.capture(mine, [{ kind: 'user', text: 'u'.repeat(4_100), at }, { kind: 'assistant', text: 'Draft.' },
+      { kind: 'assistant', text: 'a'.repeat(1_600) }, { kind: 'summary', text: 'Summary.' }]);
+    rig.writer.capture(other, [{ kind: 'system', text: 'Joined ', at }, { kind: 'system', text: 'prompt.' },
+      { kind: 'assistant', text: 'Old.' }, { kind: 'assistant', text: 'Last.' }]);
+    rig.writer.side(other, { prompts: [[1, 2, 'later']], estimated: [[1, 1]] });
+
+    await rig.go();
+
+    expect(rig.requests).toHaveLength(0);
+    expect(rig.snapshot([mine, other]).sessions).toMatchObject([
+      { sessionId: mine, chars: 5_508, oldestMs: Date.parse(at) },
+      { sessionId: other, chars: 19, oldestMs: rig.time.now },
+    ]);
+  });
+
+  it('does not deliver text that a purge removes between scan and pack', async () => {
+    const id = sessionId(1);
+    const rig = createRig({ archive: { readEvents: (p, session, opts) => {
+      if (session === id && rig.snapshot([id]).sessions.some(row => row.scanSeq > 0)) rig.writer.remove(id, 'forget');
+      return archive.readEvents(p, session, opts);
+    } } });
+    rig.seed(1, 5);
+
+    await rig.go();
+
+    expect(rig.requests).toHaveLength(0);
+    expect(rig.snapshot([id]).sessions[0]?.deliverSeq).toBe(0);
   });
 });
 
@@ -585,6 +718,11 @@ describe('TP-65 a partial pack eventually advances without skipping an eligible 
     const [one, two] = positions(rig, [sessionId(1), sessionId(2)]);
     expect(one).toEqual([10, 10, 0]);
     expect(two?.[1]).toBe(first.length - 10);
+    const rest = Array.from({ length: 20 - first.length }, (_, at) => longText(first.length - 9 + at));
+    expect(rig.snapshot([sessionId(1), sessionId(2)]).sessions).toMatchObject([
+      { chars: 0, oldestMs: null },
+      { chars: rest.reduce((sum, text) => sum + text.length, 0), oldestMs: Date.parse('2026-12-14T00:00:00Z') },
+    ]);
     expect(deliveryCursor(rig)).toBe(1);
 
     rig.advance(STAMP_WINDOW);
@@ -625,6 +763,7 @@ describe('TP-66 a resumed session keeps its positions and the project cursor pas
 describe('TP-67 each run respects the header page and event read limits and keeps unfinished positions', () => {
   it('reads at most 20 event pages and five header pages, then resumes from the stored positions', async () => {
     const rig = createRig({ limits: { eventPage: 2 } });
+    rig.time.now = Date.parse('2026-12-15T00:00:00Z');
     const ids = rig.seed(3, 12);
 
     await rig.go();
@@ -657,10 +796,10 @@ const failureOf = (rig: Rig): { readonly count: number; readonly key: string | n
   return { count: failureCount, key: failureKey, backoffUntilMs };
 };
 
-describe('daily curator allowance', () => {
+describe('daily curator usage', () => {
   const midnight = Math.ceil(T0 / DAY) * DAY;
-  function atEndOfDay(): Rig {
-    const rig = createRig();
+  function atEndOfDay(options?: Parameters<typeof createRig>[0]): Rig {
+    const rig = createRig(options);
     rig.time.now = midnight - HOUR;
     rig.seed(2, 3);
     return rig;
@@ -670,80 +809,6 @@ describe('daily curator allowance', () => {
       at: new Date(rig.time.now + offset).toISOString(), code: 'ok', inputTokens, outputTokens,
     }, archive));
   }
-  it('waits when the next pack exceeds the allowance and sends the same events next UTC day', async () => {
-    const rig = atEndOfDay();
-    priorCall(rig, -HOUR, 131_000, 9_000);
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    expect(rig.requests).toHaveLength(0);
-    expect(failureOf(rig).count).toBe(0);
-    expect(countOf(rig, 'parked_batches')).toBe(0);
-    expect(rows(rig, 'SELECT state FROM slots')).toEqual([{ state: 'freed' }]);
-    rig.advance(HOUR);
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-    expect(sentSessions(rig.requests[0]!)).toEqual([sessionId(1), sessionId(2)]);
-  });
-  it('keeps charges after a clock rollback across midnight but ignores a date far ahead', async () => {
-    const rig = atEndOfDay();
-    priorCall(rig, 2 * HOUR, 140_000);
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    rig.advance(-2 * DAY);
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-  });
-  it('keeps a missing charge if the clock jumps far ahead and back', async () => {
-    const rig = createRig();
-    rig.time.now = midnight - HOUR;
-    priorCall(rig, -3 * HOUR, 95_000);
-    rig.raw(db => db.prepare(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'used')`)
-      .run(rig.time.now - HOUR, 'usedslot'.padEnd(24, 'x')));
-    rig.advance(2 * DAY);
-    expect(await rig.go()).toMatchObject({ reason: 'few-events' });
-    rig.advance(-2 * DAY);
-    rig.seed(2, 3);
-    expect(await rig.go()).toMatchObject({ reason: 'daily-limit' });
-  });
-  it.each(['unknown usage', 'missing log line'])('charges a full pack for %s', async kind => {
-    const rig = atEndOfDay();
-    priorCall(rig, -3 * HOUR, 95_000);
-    if (kind === 'unknown usage') priorCall(rig, -HOUR, null, null);
-    rig.raw(db => db.prepare(`INSERT INTO slots (reserved_ms, token, state) VALUES (?, ?, 'used')`)
-      .run(rig.time.now - HOUR, 'usedslot'.padEnd(24, 'x')));
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    expect(rig.requests).toHaveLength(0);
-  });
-  it('holds the dispatch charge if a competing worker runs after a crash', async () => {
-    const rig = atEndOfDay();
-    priorCall(rig, -HOUR, 118_000);
-    const model = hang();
-    rig.script(model.behaviour);
-    const stop = stopper();
-    const first = rig.go({ onStop: stop.onStop });
-    expect(await rig.go()).toMatchObject({ reason: 'claim-held' });
-    stop.trigger();
-    await first;
-    rig.advance(31 * MINUTE);
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    expect(rig.requests).toHaveLength(1);
-  });
-  it('does not clear a due review when its pack exceeds the remaining allowance', async () => {
-    const rig = atEndOfDay();
-    priorCall(rig, -HOUR, 140_000);
-    storeWrites(rig, { items: [put('review', 'lesson', 'Review this note.')], budget: { reviewDue: true } });
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    expect(rig.snapshot().budgets.reviewDue).toBe(true);
-  });
-  it('prints today’s counts, limits, and wait in status and doctor', async () => {
-    const rig = atEndOfDay();
-    priorCall(rig, -HOUR, 135_000, 5_000);
-    await rig.go();
-    const status = await runCommand(['status'], { cwd: rig.project.root }, { command: { now: () => rig.time.now } });
-    expect(status.stdout.join('\n')).toContain('UTC today: 1/10 calls, 140000/150000 tokens');
-    expect(status.stdout.join('\n')).toContain('The daily limit is reached. The curator goes on tomorrow (UTC).');
-    const report = doctor(rig.project.project, {
-      archive, stages: noStages, git, now: () => rig.time.now, busyMs: 500, env: () => ({}), version: () => ok('2.1.358'),
-    });
-    expect(report).toMatchObject({ ok: true, value: { dailyUsage: { calls: 1, tokens: 140_000, waiting: true } } });
-  });
-
   const logPath = (rig: Rig, suffix = ''): string => join(rig.project.curationDir, `${NAMES.curatorCallLog}${suffix}`);
   /** Set the time of the last change of a log on the clock of the rig. */
   const changedAt = (rig: Rig, atMs: number, suffix = ''): void => utimesSync(logPath(rig, suffix), atMs / 1_000, atMs / 1_000);
@@ -787,13 +852,6 @@ describe('daily curator allowance', () => {
     await runsNextDay(rig);
   });
 
-  it('waits one day when the damaged lines of today can fill the allowance', async () => {
-    const rig = atEndOfDay();
-    writeLog(rig, '{one\n{two\n{three\n');
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    await runsNextDay(rig);
-  });
-
   it.each<[string, (rig: Rig) => void]>([
     ['a later line of an earlier day in the same file', rig => writeLog(rig, `{broken\n${logLine(rig.time.now - DAY)}`)],
     ['a line of an earlier day in the newer file', rig => {
@@ -817,29 +875,28 @@ describe('daily curator allowance', () => {
     expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 2, tokens: 2 * FULL } } });
   });
 
-  it.each(['', '.1'])('names the call log that it cannot trust (suffix "%s") and goes on without it', async suffix => {
+  it('prints the daily counts in status and doctor', async () => {
     const rig = atEndOfDay();
+    priorCall(rig, -HOUR, 160_000);
+    expect(await statusOf(rig)).toContain('UTC today: 1 calls, 160000 tokens');
+    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 1, tokens: 160_000 } } });
+  });
+
+  it.each(['', '.1'])('names the call log that it cannot trust (suffix "%s") and goes on without it', async suffix => {
+    const rig = atEndOfDay({ recordUsage: false });
     writeLog(rig, logLine(rig.time.now - HOUR), rig.time.now, suffix);
     chmodSync(logPath(rig, suffix), 0o644);
-    const fault = `The curator makes no call, because it cannot read curation/calls.log${suffix} in the archive store. ` +
+    const fault = `The curator cannot read curation/calls.log${suffix} in the archive store. ` +
       'Delete that file. The curator then starts a new one.';
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-usage-unavailable' });
-    expect(rig.requests).toHaveLength(0);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.requests).toHaveLength(1);
     expect(failureOf(rig).count).toBe(0);
     expect(await statusOf(rig)).toContain(fault);
     expect(doctorOf(rig)).toMatchObject({ ok: true, value: {
       callLogCheck: 'UNTRUSTED_FILE', dailyUsage: null, dailyUsageFault: fault,
     } });
     rmSync(logPath(rig, suffix));
-    rig.advance(31 * MINUTE);
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-  });
-
-  it('goes on after a damaged wait value, because the value is only a notice', async () => {
-    const rig = atEndOfDay();
-    rig.raw(db => db.exec(`INSERT INTO config (key, value) VALUES ('curator_daily_wait_ms', 'x')`));
-    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false }, dailyUsageFault: null } });
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    await runsNextDay(rig);
   });
 
   it('shows the fault of the database in doctor when the log is not the cause', async () => {
@@ -847,77 +904,10 @@ describe('daily curator allowance', () => {
     // More used slots than a reader accepts.
     rig.raw(db => db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1001)
       INSERT INTO slots (reserved_ms, token, state) SELECT ?, printf('many-used-slots-%04d', i), 'used' FROM n`).run(rig.time.now - HOUR));
-    const fault = 'The curator makes no call, because it cannot read today’s usage from curation/curation.db ' +
+    const fault = 'The curator cannot read today’s usage from curation/curation.db ' +
       'in the archive store. Try again later. If this text stays, report it as a fault of the archive.';
     expect(await statusOf(rig)).toContain(fault);
     expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: null, dailyUsageFault: fault } });
-  });
-
-  it.each(['the wait', 'an unreadable count'])('keeps the weekly review due after %s', async kind => {
-    const rig = atEndOfDay();
-    storeWrites(rig, { items: [put('review', 'lesson', 'Review this note.')] });
-    expect(rig.snapshot().budgets).toMatchObject({ reviewDue: false, maintenanceMs: null });
-    if (kind === 'the wait') priorCall(rig, -HOUR, 140_000);
-    else {
-      writeLog(rig, logLine(rig.time.now - HOUR));
-      chmodSync(logPath(rig), 0o644);
-    }
-    expect(await rig.go()).toMatchObject({ status: 'idle' });
-    expect(rig.requests).toHaveLength(0);
-    expect(rig.snapshot().budgets.reviewDue).toBe(true);
-    if (kind !== 'the wait') rmSync(logPath(rig));
-    rig.advance(DAY);
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-    expect(rig.requests.map(request => request.batch.mode)).toEqual(['review']);
-    expect(rig.snapshot().budgets.reviewDue).toBe(false);
-  });
-
-  it('says that the 10 calls of the last 24 hours block, when the day itself has room', async () => {
-    const rig = createRig();
-    rig.time.now = midnight + HOUR;
-    for (let n = 0; n < 10; n += 1) usedSlot(rig, rig.time.now - 2 * HOUR - n * MINUTE, `slot${n}`);
-    const notice = 'The curator made 10 calls in the last 24 hours. It waits until the oldest of these calls is 24 hours old.';
-    expect(await statusOf(rig)).toContain(notice);
-    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls: 0, waiting: true, notice } } });
-    rig.advance(22 * HOUR);
-    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false, notice: null } } });
-  });
-
-  it('names the 24 hours, not the next day, when 10 calls of today block longer', async () => {
-    const rig = atEndOfDay();
-    for (let n = 0; n < 10; n += 1) {
-      usedSlot(rig, rig.time.now - HOUR - n * MINUTE, `today${n}`);
-      priorCall(rig, -HOUR - n * MINUTE, 100);
-    }
-    expect(await rig.go()).toMatchObject({ status: 'idle' });
-    const status = await statusOf(rig);
-    expect(status).toContain('It waits until the oldest of these calls is 24 hours old.');
-    expect(status).not.toContain('tomorrow');
-  });
-
-  it('makes no 11th call of the day when the log holds 10', async () => {
-    const rig = atEndOfDay();
-    for (let n = 0; n < 10; n += 1) priorCall(rig, -HOUR - n * MINUTE, 100);
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-limit' });
-    expect(rig.requests).toHaveLength(0);
-  });
-
-  it('checks the 10 calls of 24 hours again at dispatch', async () => {
-    let armed = true;
-    const holder: { rig?: Rig } = {};
-    const rig = createRig({ archive: { readEvents: (p, id, options) => {
-      if (armed) {
-        armed = false;
-        // Ten calls of the day before arrive after the claim. Only the check of 24 hours can see them.
-        for (let n = 0; n < 10; n += 1) usedSlot(holder.rig!, holder.rig!.time.now - 2 * HOUR - n * MINUTE, `late${n}`);
-      }
-      return archive.readEvents(p, id, options);
-    } } });
-    holder.rig = rig;
-    rig.time.now = midnight + HOUR;
-    rig.seed(2, 3);
-    expect(await rig.go()).toMatchObject({ reason: 'CURATION_SLOT_LIMIT' });
-    expect(rig.requests).toHaveLength(0);
   });
 
   it.each([[3, 1], [6, 2]])('matches a line %s minutes after its slot as %s call(s)', (minutes, calls) => {
@@ -927,16 +917,7 @@ describe('daily curator allowance', () => {
     expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { calls } } });
   });
 
-  it('clears the wait when a later pack of the same day is sent', async () => {
-    const rig = atEndOfDay();
-    rig.time.now = midnight - 3 * HOUR;
-    priorCall(rig, -HOUR, 140_000);
-    expect(await rig.go()).toMatchObject({ reason: 'daily-limit' });
-    rmSync(logPath(rig));
-    rig.advance(31 * MINUTE);
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-    expect(doctorOf(rig)).toMatchObject({ ok: true, value: { dailyUsage: { waiting: false, notice: null } } });
-  });
+
 });
 
 describe('TP-76 the claim rechecks the slot limits and unused slots are released', () => {
@@ -1069,7 +1050,7 @@ describe('TP-95 a pending purge blocks the dispatch', () => {
         readEvents: (p, id, options) => {
           if (armed) {
             armed = false;
-            holder.rig!.raw(db => db.exec('UPDATE identity SET revision = revision + 1'));
+            holder.rig!.raw(db => db.exec('UPDATE identity SET store_revision = store_revision + 1'));
           }
           return archive.readEvents(p, id, options);
         },
@@ -1263,12 +1244,15 @@ const FAILURES: ReadonlyArray<readonly [label: string, code: string, kind: Failu
   ['the archive is absent', 'NOT_FOUND', 'environment', () => createRig({ archive: { listSessions: () => err('NOT_FOUND') } })],
   ['an archive read fails', 'IO_ERROR', 'environment', () => createRig({ archive: { readEvents: () => err('IO_ERROR') } })],
   ['the store is busy', 'LOCK_BUSY', 'busy', failing(failArchive('LOCK_BUSY'))],
-  ['the CLI is missing', 'NOT_FOUND', 'environment', failing(failArchive('NOT_FOUND'))],
+  ['the program does not start', 'NOT_FOUND', 'environment', failing(request => {
+    request.refund?.();
+    return failArchive('NOT_FOUND')(request);
+  })],
   ['the CLI is signed out', 'CURATION_SIGNED_OUT', 'environment', failing(fail('CURATION_SIGNED_OUT'))],
   ['the usage limit is reached', 'CURATION_USAGE_LIMIT', 'environment', failing(fail('CURATION_USAGE_LIMIT'))],
   ['the content filter refuses the batch', 'CURATION_REFUSED', 'batch', failing(fail('CURATION_REFUSED'))],
   ['the turn limit is reached', 'CURATION_MAX_TURNS', 'batch', failing(fail('CURATION_MAX_TURNS'))],
-  ['the child times out', 'CURATION_TIMEOUT', 'environment', failing(fail('CURATION_TIMEOUT'))],
+  ['the child times out', 'CURATION_TIMEOUT', 'batch', failing(fail('CURATION_TIMEOUT'))],
 ];
 
 describe('TP-79 a failed run keeps the delivery positions, and a busy archive adds no failure', () => {
@@ -1334,12 +1318,16 @@ describe('TP-81 the third failure of one batch parks its range and moves past it
   it('never parks an environment failure and caps its back-off at 24 hours', async () => {
     const rig = createRig();
     const ids = rig.seed(2, 3);
-    rig.script(fail('CURATION_TIMEOUT'), fail('CURATION_TIMEOUT'), fail('CURATION_TIMEOUT'), fail('CURATION_TIMEOUT'));
+    const noStart: Behaviour = request => {
+      request.refund?.();
+      return failArchive('IO_ERROR')(request);
+    };
+    rig.script(noStart, noStart, noStart, noStart);
     const steps: number[] = [];
 
     for (const wait of [0, 2 * HOUR, 7 * HOUR, 25 * HOUR]) {
       rig.advance(wait);
-      expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'CURATION_TIMEOUT', parked: false });
+      expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'IO_ERROR', parked: false });
       steps.push(failureOf(rig).backoffUntilMs - rig.time.now);
     }
 
@@ -1362,7 +1350,7 @@ describe('TP-81 the third failure of one batch parks its range and moves past it
 });
 
 describe('TP-57 the cursor stays unchanged after a timed-out child', () => {
-  it('records one environment failure and keeps every position with the real child runner', async () => {
+  it('records one paid failure and keeps every position with the real child runner', async () => {
     const rig = createRig();
     const ids = rig.seed(2, 3);
     const model = installFakeModel(rig, { mode: 'slow' }, { runMs: 1_000, killMs: 1_000 });
@@ -1372,7 +1360,7 @@ describe('TP-57 the cursor stays unchanged after a timed-out child', () => {
     expect(outcome).toMatchObject({ status: 'failed', reason: 'CURATION_TIMEOUT' });
     expect(positions(rig, ids)).toEqual([[3, 0, 3], [3, 0, 3]]);
     expect(deliveryCursor(rig) ?? 0).toBe(0);
-    expect(failureOf(rig)).toEqual({ count: 1, key: null, backoffUntilMs: T0 + HOUR });
+    expect(failureOf(rig)).toEqual({ count: 1, key: `${sessionId(1)}#1`, backoffUntilMs: T0 + HOUR });
     expect(countOf(rig, 'claims')).toBe(0);
   });
 });
@@ -1438,7 +1426,7 @@ describe('AC-20 the known lessons are found and the one-off noise stays out of t
     }
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({
-      state: entry.expect.result === 'lesson' ? 'active' : 'candidate',
+      state: 'candidate', look: entry.expect.result === 'lesson' ? 'ready' : 'none',
       fields: { type: entry.expect.type, title: entry.reply[0]?.fields.title },
     });
   });
@@ -1504,7 +1492,7 @@ describe('TP-84 each item, session and signal kind has one durable key across th
     expect(sink.calls).toHaveLength(2);
     expect(countOf(rig, 'signal_keys')).toBe(2);
     expect(countOf(rig, 'outbox')).toBe(0);
-    expect(rows(rig, 'SELECT op FROM ops ORDER BY id').map(row => row.op)).toEqual(['add', 'applied', 'contradicted', 'applied']);
+    expect(rows(rig, 'SELECT op FROM ops ORDER BY id').map(row => row.op)).toEqual(['add', 'accept', 'applied', 'contradicted', 'applied']);
   });
 });
 
@@ -1627,9 +1615,9 @@ describe('the commit of a model reply', () => {
 
     expect(outcome).toMatchObject({ status: 'committed', mode: 'extract', deltas: 1 });
     const [item] = rig.snapshot().items;
-    expect(item).toMatchObject({ state: 'active', fields: { type: 'lesson', title: 'Use the real store' } });
+    expect(item).toMatchObject({ state: 'candidate', look: 'ready', fields: { type: 'lesson', title: 'Use the real store' } });
     expect(item?.id).toMatch(/^use-the-real-store-[a-z0-9]{12}$/);
-    expect(rows(rig, 'SELECT op, from_state, to_state FROM ops')).toEqual([{ op: 'add', from_state: null, to_state: 'active' }]);
+    expect(rows(rig, 'SELECT op, from_state, to_state FROM ops')).toEqual([{ op: 'add', from_state: null, to_state: 'candidate' }]);
     expect(rows(rig, 'SELECT session_id, seq FROM item_sources ORDER BY session_id')).toEqual([
       { session_id: ids[0], seq: 1 }, { session_id: ids[1], seq: 2 },
     ]);
@@ -1651,7 +1639,7 @@ describe('the commit of a model reply', () => {
     const ids = rig.seed(2, 3);
     storeWrites(rig, {
       items: Array.from({ length: 10 }, (_, index) => put(`lesson${index}`, 'lesson', `Line ${index}.`)),
-      budget: { maintenanceMs: T0, lastReviewMs: T0 },
+      budget: { maintenanceMs: T0, lastReviewMs: T0, reviewNew: 0, reviewDue: false },
     });
     rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Wait for space')]));
 
@@ -1659,7 +1647,7 @@ describe('the commit of a model reply', () => {
     expect(rig.snapshot().items.find(item => item.fields.title === 'Wait for space')?.state).toBe('candidate');
   });
 
-  it.each(['add', 'supersede'] as const)('skips a full candidate %s and commits the rest of the reply', async kind => {
+  it.each(['add', 'supersede'] as const)('makes room for a full-list %s and the rest of the reply', async kind => {
     const rig = createRig();
     const ids = rig.seed(2, 3);
     const original = put('original', 'lesson', 'Keep the original.');
@@ -1668,7 +1656,7 @@ describe('the commit of a model reply', () => {
         { state: 'candidate', activeSinceMs: null }))],
       budget: { maintenanceMs: T0, lastReviewMs: T0 },
     });
-    const skipped = addLesson([cite(ids[1]!, 1)], 'No candidate place');
+    const skipped = addLesson([cite(ids[1]!, 1)], 'Another new note');
     if (skipped.kind !== 'add') throw new Error('The helper makes an add delta');
     rig.script(answer(() => [
       kind === 'add' ? skipped : { ...skipped, kind, itemId: itemId('original') },
@@ -1677,21 +1665,23 @@ describe('the commit of a model reply', () => {
 
     expect(await rig.go()).toMatchObject({ status: 'committed', reason: 'committed' });
     const { items } = rig.snapshot();
-    expect(items).toHaveLength(52);
+    expect(items).toHaveLength(51);
     expect(items.find(item => item.id === itemId('original'))).toMatchObject({
       state: 'active', sources: [{ sessionId: ids[0], gone: false }],
     });
-    expect(items.find(item => item.fields.title === 'No candidate place')).toBeUndefined();
-    expect(items.find(item => item.fields.title === 'Still store this')?.state).toBe('active');
-    expect(rows(rig, 'SELECT op, item_id, to_state FROM ops ORDER BY id')).toEqual([
-      { op: 'candidate-full', item_id: null, to_state: null },
-      { op: 'add', item_id: expect.any(String), to_state: 'active' },
+    expect(items.find(item => item.fields.title === 'Another new note')?.state).toBe('candidate');
+    expect(items.find(item => item.fields.title === 'Still store this')).toMatchObject({ state: 'candidate', look: 'ready' });
+    expect(rows(rig, 'SELECT reason FROM graveyard ORDER BY id')).toEqual([
+      { reason: 'The waiting list is full.' }, { reason: 'The waiting list is full.' },
+    ]);
+    expect(rows(rig, 'SELECT op, to_state FROM ops ORDER BY id')).toEqual([
+      { op: kind, to_state: 'candidate' }, { op: 'add', to_state: 'candidate' },
     ]);
     expect(positions(rig, ids).map(([, delivered]) => delivered)).toEqual([3, 3]);
     expect(failureOf(rig).count).toBe(0);
   });
 
-  it('supersedes an active item with a replacement and records one op', async () => {
+  it('keeps the active item while a replacement waits and records one op', async () => {
     const rig = createRig();
     const { ids, itemId } = await withLesson(rig);
     for (const id of ids) rig.writer.capture(id, ['A new rule.', 'Another new rule.', 'A third new rule.']);
@@ -1703,9 +1693,15 @@ describe('the commit of a model reply', () => {
     await rig.go();
 
     const byState = Object.fromEntries(rig.snapshot().items.map(item => [item.state, item.fields.title]));
-    expect(byState).toEqual({ deprecated: expect.any(String), active: 'A better rule' });
+    expect(byState).toEqual({ active: expect.any(String), candidate: 'A better rule' });
     expect(rows(rig, 'SELECT op, from_state, to_state FROM ops ORDER BY id').at(-1))
-      .toEqual({ op: 'supersede', from_state: 'active', to_state: 'deprecated' });
+      .toEqual({ op: 'supersede', from_state: null, to_state: 'candidate' });
+    const ready = rig.snapshot().items.find(note => note.replaces === itemId);
+    expect(ready).toMatchObject({ look: 'ready' });
+
+    if (ready !== undefined) approve(rig, ready.id);
+
+    expect(rig.snapshot().items.filter(note => note.state === 'active').map(note => note.id)).toEqual([ready?.id]);
   });
 
   it('leaves out a note that the spawn step refuses, commits the others and logs the check', async () => {
@@ -1747,14 +1743,25 @@ describe('the commit of a model reply', () => {
     expect(failureOf(rig).count).toBe(1);
   });
 
-  it('writes the index file after a commit that changed items', async () => {
+  it('refreshes the index after extract commits a candidate that is not active', async () => {
     const rig = createRig();
     const ids = rig.seed(2, 3);
-    rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Show me in the index')]));
+    const indexPath = join(rig.project.curationDir, INDEX_FILE);
+    storeWrites(rig, { items: [put('existing', 'lesson', 'An active line.')], budget: { lastReviewMs: T0 } });
+    const index = () => good(parseIndexFile(readFileSync(indexPath)));
+    let startRevision = -1;
+    rig.script(answer(() => {
+      startRevision = index().revision;
+      return [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)], 'Wait for approval')];
+    }));
 
-    await rig.go();
+    expect(await rig.go()).toMatchObject({ status: 'committed', deltas: 1 });
 
-    expect(readFileSync(join(rig.project.curationDir, INDEX_FILE), 'utf8')).toContain('Show me in the index');
+    const refreshed = index();
+    expect(startRevision).toBeGreaterThanOrEqual(0);
+    expect(refreshed.revision).toBeGreaterThan(startRevision);
+    expect(refreshed.text).toContain('An active line.');
+    expect(refreshed.text).not.toContain('Wait for approval');
   });
 
   it('keeps the commit and logs a code when the index file cannot be written', async () => {
@@ -1775,11 +1782,15 @@ describe('the commit of a model reply', () => {
     const ids = rig.seed(2, 3);
     storeWrites(rig, {
       items: Array.from({ length: 7 }, (_, index) => put(`lesson${index}`, 'lesson', `Line ${index}.`)),
-      budget: { maintenanceMs: T0 - DAY, lastReviewMs: T0 - DAY },
+      budget: { maintenanceMs: T0 - DAY, lastReviewMs: T0 - DAY, reviewNew: 0 },
     });
     rig.script(answer(() => [addLesson([cite(ids[0]!, 1), cite(ids[1]!, 1)])]));
 
     await rig.go();
+    const ready = rig.snapshot().items.find(item => item.look === 'ready');
+    expect(ready).toBeDefined();
+    expect(rig.snapshot().budgets.reviewDue).toBe(false);
+    if (ready !== undefined) approve(rig, ready.id);
 
     expect(rig.snapshot().budgets.reviewDue).toBe(true);
   });
@@ -1812,8 +1823,8 @@ describe('a note that the commit step refuses', () => {
     if (added.kind !== 'add') throw new Error('The helper makes an add delta');
     return { kind: 'supersede', itemId: itemId(slug), citations: added.citations, fields: added.fields };
   };
-  const candidates = (count: number): ItemWrite[] => Array.from({ length: count }, (_, index) =>
-    put(`pending${index}`, 'lesson', `Line ${index}.`, { state: 'candidate', activeSinceMs: null }));
+  const candidates = (count: number, pinned = false): ItemWrite[] => Array.from({ length: count }, (_, index) =>
+    put(`pending${index}`, 'lesson', `Line ${index}.`, { state: 'candidate', activeSinceMs: null, pinned }));
   const active = (slug: string, over: Parameters<typeof put>[3] = {}): ItemWrite => put(slug, 'lesson', `Keep ${slug}.`, over);
 
   /** An item with 20 source sessions. It has room for the first session of the rig, but not for the second. */
@@ -1838,10 +1849,9 @@ describe('a note that the commit step refuses', () => {
       ids => applied(itemId('waiting'), [cite(ids[0]!, 1)])],
     ['CURATION_PINNED', 'rule-pinned', () => [active('fixed', { pinned: true })], ids => retire('fixed', ids)],
     ['CURATION_LIMIT', 'rule-limit', () => [wide()], ids => applied(itemId('wide'), [cite(ids[1]!, 1)])],
-    ['CURATION_CANDIDATE_FULL', 'rule-full', () => candidates(50), ids => oneSession(ids, 'No candidate place')],
   ];
 
-  it.each(CASES)('saves the good note beside a note with %s and logs %s', async (code, check, items, note) => {
+  it.each(CASES)('saves the good note beside a note with %s and logs %s', async (_code, check, items, note) => {
     const { rig, ids } = rigWith(items());
     const before = itemRows(rig);
     rig.script(answer(() => [note(ids), kept(ids)]));
@@ -1851,7 +1861,7 @@ describe('a note that the commit step refuses', () => {
     const after = itemRows(rig);
     expect(after).toHaveLength(before.length + 1);
     expect(after.filter(row => !row.startsWith('keep-this-one-')).join()).toBe(before.join());
-    expect(opNames(rig)).toEqual(code === 'CURATION_CANDIDATE_FULL' ? ['candidate-full', 'add'] : ['add']);
+    expect(opNames(rig)).toEqual(['add']);
     expect(callLog(rig)).toEqual([commitLine(1, check)]);
     expect(positions(rig, ids).map(([, delivered]) => delivered)).toEqual([3, 3]);
     expect(failureOf(rig).count).toBe(0);
@@ -1865,7 +1875,7 @@ describe('a note that the commit step refuses', () => {
 
     await rig.go();
 
-    expect(rig.requests).toHaveLength(1);
+    expect(rig.requests.map(({ batch }) => batch.mode)).toEqual(['extract', 'check']);
   });
 
   it('leaves out the retire of a merge whose replacement is refused, so a later note still fits the item', async () => {
@@ -1893,20 +1903,15 @@ describe('a note that the commit step refuses', () => {
     expect(callLog(rig)).toEqual([commitLine(2, 'rule-evidence', 'note-linked')]);
   });
 
-  it('saves a merge beside an add that finds no candidate place', async () => {
-    const { rig, ids } = rigWith([...candidates(50), active('first'), active('other')]);
-    const merge = kept(ids);
-    if (merge.kind !== 'add') throw new Error('The helper makes an add delta');
-    rig.script(answer(() => [
-      { kind: 'supersede', itemId: itemId('first'), citations: merge.citations, fields: merge.fields },
-      retire('other', ids), oneSession(ids, 'No candidate place'),
-    ]));
+  it('leaves out a linked merge when the full list has no place for its replacement', async () => {
+    const { rig, ids } = rigWith([...candidates(50, true), active('first'), active('other')]);
+    rig.script(answer(() => [replace('first', ids), retire('other', ids)]));
 
     expect(await rig.go()).toMatchObject({ status: 'committed' });
 
-    expect([stateOf(rig, 'first'), stateOf(rig, 'other')]).toEqual(['deprecated', 'retired']);
-    expect(rows(rig, "SELECT state FROM items WHERE title = 'Keep this one'")).toEqual([{ state: 'active' }]);
-    expect(callLog(rig)).toEqual([commitLine(1, 'rule-full')]);
+    expect([stateOf(rig, 'first'), stateOf(rig, 'other')]).toEqual(['active', 'active']);
+    expect(countOf(rig, 'graveyard')).toBe(0);
+    expect(callLog(rig)).toEqual([commitLine(2, 'rule-full', 'note-linked')]);
   });
 
   it('plans again from the start, so a note fits the candidate place of a note that was left out', async () => {
@@ -1928,7 +1933,7 @@ describe('a note that the commit step refuses', () => {
   const ALL_REFUSED: readonly Refused[] = [
     ['with the code of the first note', 'CURATION_PINNED', ['rule-pinned', 'rule-evidence'], () => [active('fixed', { pinned: true })],
       ids => [retire('fixed', ids), unsent(ids)]],
-    ['with the code of the first note that needed no place', 'CURATION_EVIDENCE', ['rule-full', 'rule-evidence'], () => candidates(50),
+    ['with the code of the first note that needed no place', 'CURATION_EVIDENCE', ['rule-full', 'rule-evidence'], () => candidates(50, true),
       ids => [oneSession(ids, 'No candidate place'), unsent(ids)]],
   ];
 
@@ -2004,7 +2009,7 @@ describe('a note that the commit step refuses', () => {
   });
 
   it('commits and logs when every note only needed a candidate place', async () => {
-    const { rig, ids } = rigWith(candidates(50));
+    const { rig, ids } = rigWith(candidates(50, true));
     rig.script(answer(() => [oneSession(ids, 'No place one'), oneSession(ids, 'No place two')]));
 
     expect(await rig.go()).toMatchObject({ status: 'committed' });
@@ -2034,7 +2039,7 @@ describe('a note that the commit step refuses', () => {
   it.each([
     ['and no other note', false],
     ['beside a good note', true],
-  ])('leaves out a change from an older message %s, with one call and no wait', async (_title, beside) => {
+  ])('leaves out a change from an older message %s, with one extract and no backoff', async (_title, beside) => {
     const { rig, ids, patch } = olderCase();
     rig.script(answer(() => (beside ? [patch, kept(ids)] : [patch])));
 
@@ -2048,7 +2053,7 @@ describe('a note that the commit step refuses', () => {
     expect(callLog(rig)).toEqual([commitLine(1, 'rule-older')]);
     rig.advance(DAY);
     await rig.go();
-    expect(rig.requests).toHaveLength(1);
+    expect(rig.requests.map(({ batch }) => batch.mode)).toEqual(beside ? ['extract', 'check'] : ['extract']);
   });
 
   it('says in the notice that the evidence of a left-out change is older than the note', async () => {
@@ -2228,10 +2233,11 @@ describe('AC-19 the review run', () => {
   const alpha = (): ItemWrite => put('alpha', 'lesson', 'Alpha line.');
   const sessionOne = sessionId(1);
 
-  it('reviews at the weekly slot with the active index and the sources of each item, and names the ops review-patch', async () => {
+  it('reviews after the interval with the active index and the sources of each item, and names the ops review-patch', async () => {
     const rig = createRig();
     rig.seed(2, 3);
-    storeWrites(rig, { items: [alpha(), put('beta', 'pitfall', 'Beta line.'), put('gamma', 'decision', 'Gamma line.')] });
+    storeWrites(rig, { items: [alpha(), put('beta', 'pitfall', 'Beta line.'), put('gamma', 'decision', 'Gamma line.')],
+      budget: { maintenanceMs: T0, reviewClockMs: T0 - 7 * DAY } });
     rig.script(answer(() => [{ kind: 'patch', itemId: itemId('alpha'), citations: [cite(sessionOne, 1)], fields: { line: 'A better alpha line.' } }]));
 
     const outcome = await rig.go();
@@ -2242,7 +2248,10 @@ describe('AC-19 the review run', () => {
     for (const title of ['Title alpha', 'Title beta', 'Title gamma']) expect(rig.requests[0]?.batch.stdin).toContain(title);
     expect(rig.requests[0]?.batch.batch.has(`${sessionOne}#1`)).toBe(true);
     expect(rig.tap.calls.resolveCitation).toBe(3);
-    expect(rig.snapshot().items.find(item => item.id === itemId('alpha'))?.fields.line).toBe('A better alpha line.');
+    expect(rig.snapshot().items.find(item => item.id === itemId('alpha'))?.fields.line).toBe('Alpha line.');
+    expect(rig.snapshot().items.find(item => item.replaces === itemId('alpha'))).toMatchObject({
+      state: 'candidate', look: 'none', fields: { line: 'A better alpha line.' },
+    });
     expect(rows(rig, 'SELECT op FROM ops ORDER BY id').map(row => row.op)).toEqual(['review-patch']);
     expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: T0, reviewDue: false });
     expect(deliveryCursor(rig) ?? 0).toBe(0);
@@ -2303,8 +2312,8 @@ describe('AC-19 the review run', () => {
 
   it('parks no range when a review fails three times and starts the interval again', async () => {
     const rig = createRig();
-    rig.seed(2, 3);
-    storeWrites(rig, { items: [alpha()] });
+    for (const n of [1, 2]) rig.writer.capture(sessionId(n), recentPrompts(rig, texts('Rule', 3)));
+    storeWrites(rig, { items: [alpha()], budget: { reviewDue: true } });
     rig.script(fail('CURATION_SCHEMA'), fail('CURATION_SCHEMA'), fail('CURATION_SCHEMA'));
 
     await rig.go();
@@ -2323,6 +2332,8 @@ describe('AC-19 the review run', () => {
 // ---- the sessions of all agents ----
 
 const texts = (label: string, count: number): string[] => Array.from({ length: count }, (_, at) => `${label} rule ${at + 1}.`);
+const recentPrompts = (rig: Rig, prompts: readonly string[]) =>
+  prompts.map(text => ({ kind: 'user' as const, text, at: new Date(rig.time.now).toISOString() }));
 const onePiece = (seqs: readonly number[]) => seqs.map(seq => [seq, 1, 'later'] as const);
 
 /** A captured session of another agent. Each text is a prompt of one piece, stored as a system row. */
@@ -2375,7 +2386,7 @@ describe('the first run takes the ten sessions that started last', () => {
 
     await rig.go();
     await runLater(rig);
-    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'waiting-text' });
 
     expect(classes(rig)).toEqual([1, 2]);
     expect(sentBy(rig, 0)).toEqual(new Set(many(1, 6, sessionId)));
@@ -2402,38 +2413,37 @@ describe('one trust class in each run', () => {
     expect(sentBy(rig, 1)).toEqual(new Set([agentId(1)]));
     expect(deliveryCursor(rig)).toBe(2);
     expect(readOf(rig, sessionId(1)).some(read => read.kinds.includes('system'))).toBe(false);
-    expect(readOf(rig, agentId(1)).map(read => read.kinds)).toEqual([['user', 'assistant', 'summary', 'system']]);
+    expect(readOf(rig, agentId(1)).map(read => read.kinds)).toEqual(
+      Array.from({ length: 2 }, () => ['user', 'assistant', 'summary', 'system']),
+    );
   });
 
-  it('sends class 2 while class 1 has one message, and that message waits', async () => {
+  it('sends class 2 while the recent text of class 1 waits', async () => {
     const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Mine', 1)));
     otherSession(rig, agentId(1), texts('Other', 5));
 
     await rig.go();
 
     expect(classes(rig)).toEqual([2]);
     expect(sentBy(rig, 0)).toEqual(new Set([agentId(1)]));
-    expect(readOf(rig, sessionId(1)).filter(read => read.kinds.length > 1)).toEqual([]);
-    expect(positions(rig, [sessionId(1)])).toEqual([[1, 0, 1]]);
-    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(rig.snapshot([sessionId(1)]).sessions).toMatchObject([{ scanSeq: 1, deliverSeq: 0, userEvents: 1, chars: 12 }]);
+    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'waiting-text' });
   });
 
-  it('makes no call when no class has five messages of its own', async () => {
+  it('does not add the waiting text of different trust classes', async () => {
     const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Mine', 4));
-    otherSession(rig, agentId(1), texts('Other', 4));
-    otherSession(rig, agentId(2), texts('Weak', 4), { agent: 'crush' });
-
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'few-events' });
-
+    const half = Array.from({ length: 3 }, () => 'x'.repeat(4_000));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, half));
+    rig.writer.capture(agentId(1), recentPrompts(rig, half));
+    rig.writer.side(agentId(1), { prompts: onePiece([1, 2, 3]) });
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
     expect(rig.requests).toHaveLength(0);
-    expect(positions(rig, [agentId(1), agentId(2)])).toEqual([]);
   });
 
   it('refuses the note of a class 3 pack that cites a session of class 1', async () => {
     const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Mine', 1)));
     otherSession(rig, agentId(1), texts('Weak', 5), { agent: 'crush' });
     rig.script(answer(() => [addLesson([cite(sessionId(1), 1), cite(agentId(1), 1)])]));
 
@@ -2454,8 +2464,9 @@ describe('one trust class in each run', () => {
 
     expect(classes(rig)).toEqual([1]);
     expect(positions(rig, many(1, 5, agentId))).toEqual(many(1, 5, () => [1, 1, 0]));
-    expect(positions(rig, many(6, 25, agentId))).toEqual([]);
-    await runLater(rig);
+    expect(positions(rig, many(6, 25, agentId))).toEqual(many(6, 25, () => [0, 0, 0]));
+    rig.advance(12 * HOUR);
+    await rig.go();
     expect(sentBy(rig, 1)).toEqual(new Set(many(6, 25, agentId)));
   });
 });
@@ -2463,12 +2474,12 @@ describe('one trust class in each run', () => {
 describe('old and weak sessions never hide a new one', () => {
   it('leaves 1,100 sessions with skip out of the list', async () => {
     const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Old', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Old', 1)));
     await rig.go();
     rig.writer.bare(many(1, 1_100, agentId), { notes: 'skip' });
     rig.writer.capture(sessionId(2), texts('New', 4));
-
-    await runLater(rig);
+    rig.advance(12 * HOUR);
+    await rig.go();
 
     expect(sentBy(rig, 0)).toEqual(new Set([sessionId(1), sessionId(2)]));
   }, 120_000);
@@ -2480,7 +2491,7 @@ describe('old and weak sessions never hide a new one', () => {
     rig.writer.bare(many(2, 1_001, agentId));
     rig.writer.capture(sessionId(1), texts('New', 5));
 
-    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'few-events' });
+    expect(await runLater(rig)).toMatchObject({ status: 'idle', reason: 'waiting-text' });
     expect(positions(rig, [agentId(1)])).toEqual([[1, 1, 0]]);
     expect(deliveryCursor(rig)).toBe(1_000);
     await runLater(rig);
@@ -2492,17 +2503,19 @@ describe('old and weak sessions never hide a new one', () => {
 describe('the prompts of another agent', () => {
   it('does not count or send a prompt that was undone after a run', async () => {
     const rig = createRig();
-    otherSession(rig, agentId(1), texts('Other', 4));
-    expect(await rig.go()).toMatchObject({ reason: 'few-events' });
+    rig.writer.capture(agentId(1), recentPrompts(rig, texts('Other', 4)));
+    rig.writer.side(agentId(1), { prompts: onePiece([1, 2, 3, 4]) });
+    expect(await rig.go()).toMatchObject({ reason: 'waiting-text' });
     const add = (seq: number): void => {
-      rig.writer.capture(agentId(1), [{ text: `Other rule ${seq}.`, kind: 'system' }]);
+      rig.writer.capture(agentId(1), recentPrompts(rig, [`Other rule ${seq}.`]));
       rig.writer.side(agentId(1), { prompts: onePiece(many(1, seq, at => at)), undone: [[2, 2]] });
     };
 
     add(5);
-    expect(await runLater(rig)).toMatchObject({ reason: 'few-events' });
+    expect(await runLater(rig)).toMatchObject({ reason: 'waiting-text' });
     add(6);
-    await runLater(rig);
+    rig.advance(12 * HOUR);
+    await rig.go();
 
     expect(citesOf(rig, 0)).toEqual([1, 3, 4, 5, 6].map(seq => `${agentId(1)}#${seq}`));
     expect(rig.requests[0]!.batch.stdin).not.toContain('Other rule 2.');
@@ -2522,7 +2535,7 @@ describe('the prompts of another agent', () => {
     });
 
     await rig.go();
-    expect(positions(rig, [agentId(1)])).toEqual([[38, 38, 0]]);
+    expect(positions(rig, [agentId(1)])).toEqual([[20, 20, 0]]);
     await runLater(rig);
 
     const [first, second] = rig.requests.map(request => request.batch.stdin);
@@ -2530,8 +2543,7 @@ describe('the prompts of another agent', () => {
     expect(first).not.toContain('Bravo');
     expect(second).toContain('Bravo in four parts.');
     const cites = [...citesOf(rig, 0), ...citesOf(rig, 1)];
-    expect(cites).toHaveLength(41);
-    expect(new Set(cites).size).toBe(41);
+    expect(cites).toEqual([1, 5, 6, 7, 8, 20, 38, 39, 43, 44, 45, 46, 47].map(seq => `${agentId(1)}#${seq}`));
   });
 
   it('leaves a session out of the run that the origins do not name, with no fault', async () => {
@@ -2565,7 +2577,7 @@ describe('the prompts of another agent', () => {
 });
 
 describe('a review of notes with sources of more than one class', () => {
-  const sourced = (slug: string, id: SessionId, seq: number): ItemWrite => ({
+  const sourced = (slug: string, id: SessionId, seq: number): ItemPut => ({
     kind: 'put', item: ruleItem(slug, 'lesson', `A line of ${slug}.`, { sources: [{ sessionId: id, gone: false }] }),
     evidence: [cite(id, seq)],
   });
@@ -2574,19 +2586,75 @@ describe('a review of notes with sources of more than one class', () => {
     return rig.go();
   };
 
-  it('sends only the sources of the strongest class that is there', async () => {
+  it('reviews notes of each class with their evidence in separate parts of one round', async () => {
     const rig = createRig();
-    otherSession(rig, agentId(1), texts('Other', 1));
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    const weak = agentId(1);
+    const strong = sessionId(1);
+    otherSession(rig, weak, texts('Other', 1));
+    rig.writer.capture(strong, recentPrompts(rig, texts('Mine', 1)));
+    const sources = [strong, weak].map(sessionId => ({ sessionId, gone: false }));
+    const mixed = { kind: 'put', item: ruleItem('zulu', 'lesson', 'A line of zulu.', { sources }),
+      evidence: [cite(strong, 1), cite(weak, 1)] } as const;
 
-    // The note of the weak source is first by its name, so only the class can put the other source first.
-    await review(rig, [sourced('alpha', agentId(1), 1), sourced('zulu', sessionId(1), 1)]);
+    await review(rig, [sourced('alpha', weak, 1), mixed]);
+    await runLater(rig);
 
-    expect(rig.requests[0]!.batch.mode).toBe('review');
-    expect(classes(rig)).toEqual([1]);
-    expect(citesOf(rig, 0)).toEqual([`${sessionId(1)}#1`]);
-    expect(rig.requests[0]!.batch.stdin).not.toContain('Other rule 1.');
-    expect([...rig.requests[0]!.batch.sentItemIds]).toHaveLength(2);
+    expect(rig.requests.map(({ batch }) => batch.mode)).toEqual(['review', 'review']);
+    expect(classes(rig)).toEqual([1, 2]);
+    expect(rig.requests.map(({ batch }) => [...batch.sentItemIds])).toEqual([[itemId('zulu')], [itemId('alpha')]]);
+    expect([citesOf(rig, 0), citesOf(rig, 1)]).toEqual([[`${strong}#1`], [`${weak}#1`]]);
+    expect(rig.requests[0]?.batch.stdin).not.toContain(weak);
+    expect(rig.snapshot().budgets).toMatchObject({ reviewDue: false, lastReviewMs: rig.time.now });
+  });
+
+  it.each(['off', 'citation', 'prompt'] as const)('reviews the live note when a second source is unavailable (%s)', async fault => {
+    const weak = agentId(1);
+    const strong = sessionId(1);
+    const weakCitation = `${weak}#1`;
+    const resolve = vi.fn<typeof archive.resolveCitation>((p, cite) =>
+      cite === weakCitation && fault !== 'prompt' ? err('IO_ERROR') : archive.resolveCitation(p, cite));
+    const rig = createRig({ archive: { resolveCitation: resolve, readEvents: (p, id, options) =>
+      id === weak && fault === 'prompt' ? err('IO_ERROR') : archive.readEvents(p, id, options) } });
+    rig.writer.capture(strong, recentPrompts(rig, texts('Mine', 1)));
+    otherSession(rig, weak, texts('Other', 2), { prompts: [[1, 2, 'later']] });
+    if (fault === 'off') {
+      writeFileSync(storePath(rig.project.project, AGENTS_PATH), JSON.stringify({ v: 1, agents: {}, off: ['codex'] }), { mode: 0o600 });
+    }
+
+    expect(await review(rig, [sourced('live', strong, 1), sourced('missing', weak, 1)]))
+      .toMatchObject({ status: 'committed', mode: 'review' });
+    expect(citesOf(rig, 0)).toEqual([`${strong}#1`]);
+    if (fault === 'off') expect(resolve).not.toHaveBeenCalledWith(rig.project.project, weakCitation);
+    expect(rig.snapshot().budgets.reviewDue).toBe(false);
+  });
+
+  it('omits a marked note from extract context', async () => {
+    const marked = 'A marked test phrase.';
+    const rig = createRig({ archive: { scanSecrets: text => ok({ hits: text === marked ? [{ ruleId: 'test', start: 0, end: text.length }] : [] }) } });
+    rig.seed(1, 1);
+    storeWrites(rig, { items: [put('flagged', 'lesson', marked), put('clean', 'lesson', 'Use a small box.')] });
+
+    expect(await rig.go()).toMatchObject({ mode: 'extract' });
+
+    expect([...rig.requests[0]?.batch.sentItemIds ?? []]).toEqual([itemId('clean')]);
+    expect(rig.requests[0]?.batch.stdin).not.toContain(marked);
+  });
+
+  it('omits a marked note from review context and ends the round', async () => {
+    const marked = 'A marked test phrase.';
+    const rig = createRig({ archive: { scanSecrets: text => ok({ hits: text === marked ? [{ ruleId: 'test', start: 0, end: text.length }] : [] }) } });
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Mine', 2)));
+    const clean = sourced('clean', sessionId(1), 1);
+    const flagged = sourced('flagged', sessionId(1), 2);
+    const item = ruleItem('flagged', 'lesson', marked);
+
+    await review(rig, [clean, { ...flagged, item }]);
+    await runLater(rig);
+
+    expect(rig.requests).toHaveLength(1);
+    expect([...rig.requests[0]?.batch.sentItemIds ?? []]).toEqual([itemId('clean')]);
+    expect(rig.requests[0]?.batch.stdin).not.toContain(marked);
+    expect(rig.snapshot().budgets.reviewDue).toBe(false);
   });
 
   it('sends a prompt source of class 2 whole, and nothing of a source that may not be sent', async () => {
@@ -2602,14 +2670,13 @@ describe('a review of notes with sources of more than one class', () => {
     expect(citesOf(rig, 0)).toEqual([`${agentId(1)}#1`]);
     expect(rig.requests[0]!.batch.stdin).toContain('"kind":"user"');
     expect(rig.requests[0]!.batch.stdin).toContain('Keep every test small.');
-    // One call for the sources of the review, one of the scan that looks for class 1 first, and one before the start of
-    // the model, because the pack holds a session of another agent.
-    expect(rig.tap.calls.sessionOrigins).toBe(3);
+    // Check the origin at the evidence read and again at launch.
+    expect(rig.tap.calls.sessionOrigins).toBe(2);
     expect(rig.tap.calls.readEvents).toBe(1);
   });
 });
 
-// ---- the reserve of class 1 ----
+// ---- weak packs ----
 
 /** A call in the log of this day that no slot holds. */
 function priorTokens(rig: Rig, inputTokens: number, atMs = rig.time.now - HOUR): void {
@@ -2625,169 +2692,6 @@ function otherCalls(rig: Rig, count: number): void {
     priorTokens(rig, 0, at);
   }
 }
-
-/** One message of class 1, which is too few for a pack of its own, beside five of class 2. */
-function weakBesideMine(rig: Rig): void {
-  rig.writer.capture(sessionId(1), texts('Mine', 1));
-  otherSession(rig, agentId(1), texts('Other', 5));
-}
-
-const heldBack = { status: 'idle', reason: 'reserve' } as const;
-
-/** A pack that did not start leaves no call, no failure, no wait and a free slot. */
-function expectNoTrace(rig: Rig): void {
-  expect(failureOf(rig)).toEqual({ count: 0, key: null, backoffUntilMs: 0 });
-  expect(countOf(rig, 'parked_batches')).toBe(0);
-  expect(rows(rig, `SELECT key FROM config WHERE key = 'curator_daily_wait_ms'`)).toEqual([]);
-  expect(rows(rig, `SELECT state FROM slots WHERE token LIKE 'token%'`)).toEqual([{ state: 'freed' }]);
-}
-
-/** `count` sessions of class 2 with a later start and a later capture than the sessions before. One has messages. */
-function newerOfClassTwo(rig: Rig, count: number): void {
-  const others = many(2, count, agentId);
-  others.forEach((id, at) => rig.writer.startAt(id, startedAt(2, at)));
-  rig.writer.bare(others);
-  rig.writer.startAt(agentId(1), startedAt(3, 0));
-  otherSession(rig, agentId(1), texts('Other', 5));
-}
-
-describe('a pack of class 2 leaves a reserve for class 1', () => {
-  it.each([
-    ['starts with four other calls in 24 hours', 4, 1],
-    ['does not start with five other calls in 24 hours', 5, 0],
-  ])('%s', async (_, others, calls) => {
-    const rig = createRig();
-    weakBesideMine(rig);
-    otherCalls(rig, others);
-
-    const outcome = await rig.go();
-
-    expect(rig.requests).toHaveLength(calls);
-    expect(outcome).toMatchObject(calls === 1 ? { status: 'committed' } : heldBack);
-  });
-
-  it.each([
-    ['starts at the last count of tokens that leaves a full pack', 0, 1],
-    ['does not start with one token more', 1, 0],
-  ])('%s', async (_, over, calls) => {
-    const probe = createRig();
-    weakBesideMine(probe);
-    await probe.go();
-    const estimate = estimateCallTokens(probe.requests[0]!.batch.stdin.length, 'structured');
-    const rig = createRig();
-    weakBesideMine(rig);
-    priorTokens(rig, DAILY_TOKEN_LIMIT - FULL - estimate + over);
-
-    const outcome = await rig.go();
-
-    expect(rig.requests).toHaveLength(calls);
-    expect(outcome).toMatchObject(calls === 1 ? { status: 'committed' } : heldBack);
-  });
-
-  it('leaves no trace of a pack that did not start, and sends class 1 in the next run', async () => {
-    const rig = createRig();
-    weakBesideMine(rig);
-    otherCalls(rig, 5);
-    expect(await rig.go()).toMatchObject(heldBack);
-    expectNoTrace(rig);
-    expect(positions(rig, [agentId(1)])).toEqual([]);
-
-    rig.writer.capture(sessionId(2), texts('More', 5));
-
-    expect(await runLater(rig)).toMatchObject({ status: 'committed' });
-    expect(classes(rig)).toEqual([1]);
-    expect(sentBy(rig, 0)).toEqual(new Set([sessionId(1), sessionId(2)]));
-  });
-
-  it('gives the whole day to class 2 when no session of class 1 is there', async () => {
-    const rig = createRig();
-    otherSession(rig, agentId(1), texts('Other', 5));
-    otherCalls(rig, 9);
-
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-
-    expect(classes(rig)).toEqual([2]);
-    expect(countOf(rig, `slots WHERE state = 'used'`)).toBe(10);
-    expect(rig.tap.calls.listRecentSessions).toBe(3);
-  });
-
-  it('holds for a session of class 1 that only waits for delivery, with no list read', async () => {
-    const rig = createRig();
-    await rig.go();
-    rig.writer.startAt(sessionId(1), startedAt(1, 0));
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
-    newerOfClassTwo(rig, 50);
-    rig.advance(STAMP_WINDOW);
-    otherCalls(rig, 5);
-
-    expect(await rig.go()).toMatchObject(heldBack);
-    expect(rig.tap.calls.listRecentSessions).toBe(1);
-  });
-
-  it('holds for a session of class 1 that only the newest captures show', async () => {
-    const rig = createRig();
-    newerOfClassTwo(rig, 50);
-    rig.writer.startAt(sessionId(1), startedAt(1, 0));
-    rig.writer.capture(sessionId(1), texts('Mine', 5));
-    otherCalls(rig, 5);
-
-    expect(await rig.go()).toMatchObject(heldBack);
-    expect(positions(rig, [sessionId(1)])).toEqual([[5, 5, 0]]);
-  });
-
-  it('holds for a session of class 1 that only the newest starts show', async () => {
-    const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Mine', 5));
-    expect(await rig.go()).toMatchObject({ status: 'committed' });
-    rig.writer.bare(many(1, 50, agentId), { notes: 'skip' });
-    otherSession(rig, agentId(60), texts('Other', 5));
-    rig.advance(STAMP_WINDOW);
-    otherCalls(rig, 4);
-
-    expect(await rig.go()).toMatchObject(heldBack);
-    expect(rig.requests).toHaveLength(1);
-  });
-
-  it.each([
-    ['holds with 49 newer sessions of class 2', 49, heldBack],
-    ['ends with 50 newer sessions of class 2', 50, { status: 'committed' }],
-  ])('%s', async (_, newer, expected) => {
-    const rig = createRig();
-    rig.writer.startAt(sessionId(1), startedAt(1, 0));
-    rig.writer.capture(sessionId(1), texts('Mine', 5));
-    await rig.go();
-    newerOfClassTwo(rig, newer);
-    rig.advance(STAMP_WINDOW);
-    otherCalls(rig, 4);
-
-    expect(await rig.go()).toMatchObject(expected);
-  });
-
-  it('ends the run when a list of the reserve can not be read', async () => {
-    const rig = createRig({
-      archive: { listRecentSessions: (p, opts) => (opts.forNotes === true ? archive.listRecentSessions(p, opts) : err('IO_ERROR')) },
-    });
-    otherSession(rig, agentId(1), texts('Other', 5));
-    otherCalls(rig, 5);
-
-    expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'IO_ERROR' });
-
-    expect(rig.requests).toHaveLength(0);
-    expect(failureOf(rig)).toMatchObject({ count: 1, key: null });
-  });
-
-  it('does not start when the usage can not be read', async () => {
-    const rig = createRig();
-    weakBesideMine(rig);
-    priorTokens(rig, 0);
-    chmodSync(join(rig.project.curationDir, NAMES.curatorCallLog), 0o644);
-
-    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'daily-usage-unavailable' });
-
-    expect(rig.requests).toHaveLength(0);
-    expectNoTrace(rig);
-  });
-});
 
 describe('a refused answer for a pack of class 2', () => {
   it('parks the range at once with no back-off, and the next run sends class 1', async () => {
@@ -2837,7 +2741,7 @@ describe('a refused answer for a pack of class 2', () => {
     expect(await rig.go()).toMatchObject({ status: 'failed', parked: false });
 
     expect(failureOf(rig)).toEqual({ count: 1, key: null, backoffUntilMs: rig.time.now + HOUR });
-    expect(positions(rig, [agentId(1)])).toEqual([]);
+    expect(positions(rig, [agentId(1)])).toEqual([[0, 0, 0]]);
   });
 });
 
@@ -2864,6 +2768,7 @@ describe('a weak session that cannot be read', () => {
     const rig = createRig();
     otherSession(rig, BROKEN, texts('Broken', 5), facts);
     otherSession(rig, GOOD, texts('Good', 5), facts);
+    rig.time.now = Date.parse('2026-12-15T00:00:00Z');
     rig.writer.rewriteEvents(BROKEN, damage);
 
     expect(await rig.go()).toMatchObject({ status: 'committed' });
@@ -2882,6 +2787,8 @@ describe('a weak session that cannot be read', () => {
   it('is passed also when no other session is left for the pack', async () => {
     const rig = createRig({ archive: failing(BROKEN, 'NOT_FOUND') });
     otherSession(rig, BROKEN, texts('Broken', 5));
+    expect(await rig.go()).toMatchObject({ reason: 'waiting-text' });
+    rig.advance(12 * HOUR);
 
     expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'no-events' });
 
@@ -2897,6 +2804,7 @@ describe('a weak session that cannot be read', () => {
     otherSession(rig, BROKEN, texts('Broken', 5));
     otherSession(rig, GOOD, texts('Good', 5));
     rig.script(fail('CURATION_SIGNED_OUT'));
+    rig.time.now = Date.parse('2026-12-15T00:00:00Z');
 
     expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'CURATION_SIGNED_OUT' });
     rig.advance(2 * HOUR);
@@ -2929,8 +2837,11 @@ describe('a weak session that cannot be read', () => {
           (session === id && read.kinds?.includes('assistant') === true ? err(code) : archive.readEvents(p, session, read)),
       },
     });
-    if (id === BROKEN) otherSession(rig, BROKEN, texts('Broken', 5));
-    else rig.writer.capture(sessionId(1), texts('Mine', 5));
+    if (id === BROKEN) {
+      otherSession(rig, BROKEN, texts('Broken', 5));
+      expect(await rig.go()).toMatchObject({ reason: 'waiting-text' });
+      rig.advance(12 * HOUR);
+    } else rig.writer.capture(sessionId(1), texts('Mine', 5));
 
     expect(await rig.go()).toMatchObject({ status: 'failed', reason: code });
 
@@ -2952,39 +2863,23 @@ describe('a review of class 2', () => {
     });
   }
 
-  it('gives way to a class 1 pack, also when it fits, and starts in a later run', async () => {
+  it('reviews first even when a class 1 extract is due', async () => {
     const rig = createRig();
     otherSession(rig, agentId(9), texts('Note', 1));
     rig.writer.capture(sessionId(1), texts('Mine', 5));
     weakNote(rig);
 
-    expect(await rig.go()).toMatchObject({ status: 'committed', mode: 'extract' });
-    expect(rig.snapshot().budgets.reviewDue).toBe(true);
-    expect(rig.tap.calls.listSessions).toBe(1);
-    expect(await runLater(rig)).toMatchObject({ status: 'committed', mode: 'review' });
-
-    expect(classes(rig)).toEqual([1, 2]);
+    expect(await rig.go()).toMatchObject({ status: 'committed', mode: 'review' });
     expect(rig.snapshot().budgets.reviewDue).toBe(false);
-  });
+    expect(rig.tap.calls.listSessions).toBe(0);
+    expect(await runLater(rig)).toMatchObject({ status: 'committed', mode: 'extract' });
 
-  it('stays due when the day has only the reserve left, with one scan in the run', async () => {
-    const rig = createRig();
-    otherSession(rig, agentId(9), texts('Note', 5));
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
-    weakNote(rig);
-    otherCalls(rig, 5);
-
-    expect(await rig.go()).toMatchObject(heldBack);
-
-    expect(rig.requests).toHaveLength(0);
-    expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: null, reviewDue: true });
-    expect(rig.tap.calls.listSessions).toBe(1);
-    expectNoTrace(rig);
+    expect(classes(rig)).toEqual([2, 1]);
+    expect(rig.snapshot().budgets.reviewDue).toBe(false);
   });
 
   it.each([
     ['while the evidence is read', 'resolveCitation', 0],
-    ['during the scan', 'listSessions', 0],
     ['while the model works', 'model', 1],
   ] as const)('ends as stale when the user pins a note %s', async (_, step, calls) => {
     let pin = (): void => undefined;
@@ -2993,10 +2888,6 @@ describe('a review of class 2', () => {
         resolveCitation: (p, citation) => {
           if (step === 'resolveCitation') pin();
           return archive.resolveCitation(p, citation);
-        },
-        listSessions: (p, opts) => {
-          if (step === 'listSessions') pin();
-          return archive.listSessions(p, opts);
         },
       },
     });
@@ -3013,29 +2904,6 @@ describe('a review of class 2', () => {
     expect(rig.requests).toHaveLength(calls);
     expect(rig.snapshot().items).toMatchObject([{ pinned: true }]);
     expect(rig.snapshot().budgets).toMatchObject({ lastReviewMs: null, reviewDue: true });
-  });
-
-  it('stays due when the scan can not read', async () => {
-    const rig = createRig({ archive: { listSessions: () => err('IO_ERROR') } });
-    otherSession(rig, agentId(9), texts('Note', 1));
-    weakNote(rig);
-
-    expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'IO_ERROR' });
-
-    expect(rig.requests).toHaveLength(0);
-    expect(rig.snapshot().budgets.reviewDue).toBe(true);
-  });
-
-  it('stays due and makes no call when a list of the reserve can not be read', async () => {
-    const rig = createRig({ archive: { listRecentSessions: () => err('IO_ERROR') } });
-    otherSession(rig, agentId(9), texts('Note', 1));
-    weakNote(rig);
-    otherCalls(rig, 5);
-
-    expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'IO_ERROR' });
-
-    expect(rig.requests).toHaveLength(0);
-    expect(rig.snapshot().budgets.reviewDue).toBe(true);
   });
 
   it('ends the try at once when its answer is refused, with no back-off', async () => {
@@ -3055,7 +2923,7 @@ describe('a review of class 2', () => {
 
   it('keeps a review of class 1 as before, also with nine other calls', async () => {
     const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Mine', 1)));
     storeWrites(rig, { items: [put('mine', 'lesson', 'A line.')], budget: { reviewDue: true } });
     otherCalls(rig, 9);
 
@@ -3070,7 +2938,7 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
    * pack that is late or lost after that shows as a difference too, so the rest of the day adds nothing.
    */
   const RUNS_AFTER = 5;
-  const MIDNIGHT = Math.ceil(T0 / DAY) * DAY;
+  const MIDNIGHT = Date.UTC(2026, 11, 15);
 
   interface Script {
     /** The runs before which a new session of class 1 arrives. */
@@ -3106,13 +2974,10 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
     const sent: Array<{ run: number; mode: string; cites: string[] }> = [];
     let run = 0;
     let weakCalls = 0;
-    let mineTokens = 0;
     const model: Behaviour = request => {
       const batch = request.batch as PackedBatch;
-      const tokens = estimateCallTokens(batch.stdin.length, 'text');
-      priorTokens(rig, tokens, rig.time.now);
+      priorTokens(rig, 0, rig.time.now);
       if (batch.class === 1) {
-        mineTokens += tokens;
         sent.push({ run, mode: batch.mode, cites: batch.citations.map(one => `${one.sessionId}#${one.seq}`) });
         return answer(() => [])(request);
       }
@@ -3138,7 +3003,7 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
       await rig.go();
       rig.advance(STAMP_WINDOW);
     }
-    return { sent, mineTokens, weakCalls, parked: countOf(rig, 'parked_batches') };
+    return { sent, weakCalls, parked: countOf(rig, 'parked_batches') };
   }
 
   it.each<[string, Script]>([
@@ -3151,33 +3016,32 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
     const without = await day(script, false);
     const with_ = await day(script, true);
 
-    // The script stays inside the reserve: five calls and the tokens of one full pack.
-    expect(without.sent.length).toBeLessThanOrEqual(5);
-    expect(without.mineTokens).toBeLessThanOrEqual(FULL);
     expect(without.sent.length).toBeGreaterThanOrEqual(script.mine.length);
     expect(with_.weakCalls).toBeGreaterThanOrEqual(3);
     expect(with_.parked).toBeGreaterThan(0);
     expect(with_.sent).toEqual(without.sent);
   }, 120_000);
 
-  it('a note of class 2 that is due for review', async () => {
+  it('a due review of class 2 runs first', async () => {
     const rig = createRig();
     otherSession(rig, agentId(1), texts('Other', 3));
     otherSession(rig, agentId(2), texts('Second', 2));
     rig.script(answer(() => [addLesson([cite(agentId(1), 1), cite(agentId(2), 1)])]));
     await rig.go();
-    expect(rig.snapshot().items.map(item => item.state)).toEqual(['active']);
+    const [ready] = rig.snapshot().items;
+    expect(ready).toMatchObject({ state: 'candidate', look: 'ready' });
+    if (ready !== undefined) approve(rig, ready.id);
     rig.advance(7 * DAY);
     rig.writer.capture(sessionId(1), texts('Mine', 5));
 
     await rig.go();
 
-    expect(rig.requests.map(request => [request.batch.mode, (request.batch as PackedBatch).class]).at(-1)).toEqual(['extract', 1]);
+    expect(rig.requests.map(request => [request.batch.mode, (request.batch as PackedBatch).class]).at(-1)).toEqual(['review', 2]);
   });
 });
 
 describe('a project with only Claude Code', () => {
-  it('makes the same calls of the archive port in each run as before the reserve, and reads the runner records', async () => {
+  it('uses bounded archive reads and checks the runner records', async () => {
     const rig = createRig();
     rig.seed(2, 3);
     const calls = (): Record<string, number> => Object.fromEntries(Object.entries(rig.tap.calls).filter(([, n]) => n > 0));
@@ -3195,14 +3059,14 @@ describe('a project with only Claude Code', () => {
     await oneRun();
 
     expect(rig.requests.map(request => request.batch.mode)).toEqual(['extract', 'review']);
-    const every = { checkActiveProject: 1, checkClaudeDir: 1, listDeletions: 1, sessionOrigins: 1 };
+    const every = { checkActiveProject: 1, checkClaudeDir: 1, currentCursor: 1, listDeletions: 1, sessionOrigins: 1 };
     expect(runs).toEqual([
       // A run reads the two records before the model step, and a run with a call reads them again for it.
-      { ...every, guardPath: 14, listRecentSessions: 1, listSessions: 1, readEvents: 4, readAnchorSibling: 4 },
+      { ...every, guardPath: 12, listRecentSessions: 1, listSessions: 1, readEvents: 4, readAnchorSibling: 4 },
       { ...every, guardPath: 9, listRecentSessions: 0, listSessions: 1, readEvents: 0, readAnchorSibling: 2 },
       {
-        ...every, guardPath: 15, listRecentSessions: 0, listSessions: 0, readEvents: 0, resolveCitation: 1,
-        scanSecrets: 2, readAnchorSibling: 4,
+        ...every, guardPath: 13, listRecentSessions: 0, listSessions: 0, readEvents: 0, resolveCitation: 1,
+        scanSecrets: 4, readAnchorSibling: 4,
       },
     ]);
   });
@@ -3244,9 +3108,9 @@ describe('what can support or change a note', () => {
   });
 
   it.each([
-    ['becomes active over two runs', {}, 'active'],
-    ['stays a candidate over two runs when the two sessions are copies', SAME_NATIVE, 'candidate'],
-  ] as const)('a note of class 2 %s', async (_, facts, state) => {
+    ['becomes ready over two runs', {}, 'ready'],
+    ['has no support over two runs when the two sessions are copies', SAME_NATIVE, 'none'],
+  ] as const)('a note of class 2 %s', async (_, facts, look) => {
     const rig = createRig();
     otherSession(rig, agentId(1), texts('One', 5), facts);
     rig.script(answer(() => [addLesson([cite(agentId(1), 1)], 'Shared')]));
@@ -3263,19 +3127,19 @@ describe('what can support or change a note', () => {
     await runLater(rig);
 
     expect(rig.requests).toHaveLength(2);
-    expect(rig.snapshot().items.map(item => item.state)).toEqual([state]);
+    expect(rig.snapshot().items).toMatchObject([{ state: 'candidate', look }]);
   });
 
   it.each([
-    ['of a session that is there', agentId(1), () => undefined, 'active'],
-    ['of another agent whose session was deleted', agentId(1), (rig: Rig) => { rig.writer.remove(agentId(1), 'forget'); }, 'candidate'],
-    ['of another agent whose side file is lost', agentId(1), (rig: Rig) => { rig.writer.loseSide(agentId(1)); }, 'candidate'],
-    ['of Claude Code whose session was deleted', sessionId(1), (rig: Rig) => { rig.writer.remove(sessionId(1), 'forget'); }, 'candidate'],
-  ] as const)('counts a stored source %s only when it can be read', async (_, source, lose, state) => {
+    ['of a session that is there', agentId(1), () => undefined, 'ready'],
+    ['of another agent whose session was deleted', agentId(1), (rig: Rig) => { rig.writer.remove(agentId(1), 'forget'); }, 'none'],
+    ['of another agent whose side file is lost', agentId(1), (rig: Rig) => { rig.writer.loseSide(agentId(1)); }, 'none'],
+    ['of Claude Code whose session was deleted', sessionId(1), (rig: Rig) => { rig.writer.remove(sessionId(1), 'forget'); }, 'none'],
+  ] as const)('counts a stored source %s only when it can be read', async (_, source, lose, look) => {
     const rig = createRig();
     await rig.go();
-    if (source === agentId(1)) otherSession(rig, source, texts('Old', 1));
-    else rig.writer.capture(source, ['An old rule.']);
+    rig.writer.capture(source, recentPrompts(rig, ['A recent rule.']));
+    if (source === agentId(1)) rig.writer.side(source, { prompts: onePiece([1]) });
     await runLater(rig);
     storeWrites(rig, { items: [noteOf('kept', 'candidate', [source])] });
     rig.writer.capture(sessionId(2), texts('New', 5));
@@ -3284,10 +3148,11 @@ describe('what can support or change a note', () => {
       return [reinforceOf('kept', sessionId(2))];
     }));
 
+    rig.advance(12 * HOUR);
     await runLater(rig);
 
     expect(classes(rig)).toEqual([1]);
-    expect(stateOf(rig, 'kept')).toBe(state);
+    expect(rig.snapshot().items.find(note => note.id === itemId('kept'))).toMatchObject({ state: 'candidate', look });
   });
 
   it('gives the second change of one reply the source that the first one added', async () => {
@@ -3377,7 +3242,7 @@ describe('what can support or change a note', () => {
 
   it('changes a note that is in the review pack, and not one with a live source outside it', async () => {
     const rig = createRig();
-    rig.writer.capture(sessionId(1), texts('Mine', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Mine', 1)));
     otherSession(rig, agentId(1), texts('Other', 1));
     storeWrites(rig, {
       items: [noteOf('seen', 'active', [sessionId(1)]), noteOf('unseen', 'active', [agentId(1)])], budget: { reviewDue: true },
@@ -3397,6 +3262,7 @@ describe('what can support or change a note', () => {
     rig.script(answer(request => [addLesson(userCitations(request, 6))]));
     await rig.go();
     const [note] = rig.snapshot().items;
+    if (note !== undefined) approve(rig, note.id);
     storeWrites(rig, { budget: { reviewDue: true } });
     rig.script(answer(() =>
       [{ kind: 'retire', itemId: note!.id, reason: 'Use another option.', citations: [cite(sessionId(1), 3)] }]));
@@ -3424,7 +3290,7 @@ describe('what can support or change a note', () => {
     async function retireRun(door: Door, code: ErrorCode) {
       const { rig, fault } = rigThatFails(door, code);
       storeWrites(rig, { items: [noteOf('kept', 'candidate', [sessionId(1)])] });
-      rig.writer.capture(sessionId(1), texts('Old', 1));
+      rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Old', 1)));
       otherSession(rig, agentId(1), texts('Other', 5));
       const reply = () => [retireOf('kept', agentId(1))];
       rig.script(answer(() => {
@@ -3497,7 +3363,7 @@ describe('what can support or change a note', () => {
       signals: [agentId(2), agentId(3)].map(id =>
         ({ itemId: itemId('twice'), sessionId: id, kind: 'contradicted', citation: `${id}#1`, note: '' })),
     });
-    rig.writer.capture(sessionId(1), texts('Old', 1));
+    rig.writer.capture(sessionId(1), recentPrompts(rig, texts('Old', 1)));
     otherSession(rig, agentId(1), texts('Other', 5));
     otherSession(rig, agentId(2), texts('Second', 1));
     otherSession(rig, agentId(3), texts('Third', 1));
@@ -3628,4 +3494,19 @@ describe('a signed-out answer is free', () => {
     expect(slotStates(rig)).toEqual(['used', 'freed']);
     expect(usageOf(rig).usage).toMatchObject({ calls: 1, tokens: FULL });
   });
+});
+
+it('doctor reports a format 1 store without an upgrade, and the worker upgrades it without a model call', async () => {
+  const rig = createRig({ format1: true });
+  const before = readFileSync(rig.dbPath);
+  const report = good(doctor(rig.project.project, {
+    archive, stages: noStages, git, now: () => T0, busyMs: 500, clock: stoppedClock,
+    env: () => startEnv(rig.project), version: () => ok('2.1.300'),
+  }));
+  expect(report.store).toEqual({ state: 'open', check: 'ok', upgradeNote: 'The store waits for the format 2 upgrade.' });
+  expect(readFileSync(rig.dbPath).equals(before)).toBe(true);
+
+  expect(await rig.go()).toMatchObject({ status: 'idle' });
+  expect(rig.raw(db => db.prepare('PRAGMA user_version').get())).toEqual({ user_version: 2 });
+  expect(rig.requests).toHaveLength(0);
 });

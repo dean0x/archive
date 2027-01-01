@@ -10,7 +10,7 @@ export type HookHandler = (
   policy?: 'read-only',
 ) => Result<{ additionalContext?: string }> | Promise<Result<{ additionalContext?: string }>>;
 
-export type Install = (p: ProjectRef) => Result<void>;
+export type Install = (p: ProjectRef, env?: Readonly<Record<string, string | undefined>>) => Result<void>;
 export type Uninstall = (p: ProjectRef) => Result<void>;
 // A doctor may probe the lock, so it may load its code at the first call and answer with a Promise.
 export type Doctor<Report = unknown> = (p: ProjectRef) => Result<Report> | Promise<Result<Report>>;

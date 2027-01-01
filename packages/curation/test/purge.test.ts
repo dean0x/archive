@@ -13,7 +13,7 @@ import { parseItemId } from '../src/core/schema.js';
 import type { ItemId } from '../src/core/schema.js';
 import { CLAIM_STALE_MS, claimStore } from '../src/shell/claims.js';
 import type { ClaimGrant } from '../src/shell/claims.js';
-import { closeStore, createStore, deadlineIn, openStore, openStoreReadOnly } from '../src/shell/db.js';
+import { closeStore, createStore, deadlineIn, openStore, openStoreReadOnly, withTx } from '../src/shell/db.js';
 import type { Store, StoreOptions } from '../src/shell/db.js';
 import { refreshIndexFile } from '../src/shell/index-file.js';
 import { archive } from '../src/shell/ports.js';
@@ -25,7 +25,7 @@ import { purgeItems, purgeSessions, settlePurgeDebt } from '../src/shell/purge-t
 import type { StagePort, StageText } from '../src/shell/ports.js';
 import { forgetPending } from '../src/shell/spawn-hint.js';
 import type { PurgeEnv } from '../src/shell/purge-tx.js';
-import { MAX_SNAPSHOT_SESSIONS, commitPlan, readActiveIndex, readSnapshot, verifyGuard } from '../src/shell/store.js';
+import { MAX_SNAPSHOT_SESSIONS, addAttempt, commitPlan, readActiveIndex, readSnapshot, verifyGuard } from '../src/shell/store.js';
 import type { ClaimInfo, CommitPlan, ItemWrite } from '../src/shell/store.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
 import { appendFixtureTombstone } from '../../../tests/helpers/record-fixture.js';
@@ -1998,4 +1998,75 @@ describe('purge residue in the database file', () => {
     for (const name of files) expect(readFileSync(join(env.curationDir, name)).includes(MARKER)).toBe(false);
     expect(readFileSync(env.dbPath).includes(KEEP)).toBe(true);
   });
+});
+
+it.each([itemId('alpha'), sid(S1), `${sid(S1)}#1`])('clears failure key %s on session purge', key => {
+  const env = setup();
+  seedWorld(env);
+  commit(env, { budget: { failureKey: key, failureCount: 2, backoffUntilMs: T0 + 1_000 } });
+
+  good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+  expect(good(readSnapshot(env.store, { deadline: limit })).budgets).toMatchObject({
+    failureKey: null, failureCount: 2, backoffUntilMs: T0 + 1_000,
+  });
+});
+
+it('clears the failure key on explicit note purge', () => {
+  const env = setup();
+  seedWorld(env);
+  commit(env, { budget: { failureKey: itemId('alpha') } });
+
+  good(purgeItems(env.store, envOf(), [itemId('alpha')]));
+
+  expect(good(readSnapshot(env.store, { deadline: limit })).budgets.failureKey).toBeNull();
+});
+
+it('keeps a failure key that names a note outside the purge', () => {
+  const env = setup();
+  seedWorld(env);
+  commit(env, { budget: { failureKey: itemId('keep') } });
+
+  good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+  expect(good(readSnapshot(env.store, { deadline: limit })).budgets.failureKey).toBe(itemId('keep'));
+});
+
+it('clears replacement links and attempts that name purged notes and sessions', () => {
+  const env = setup();
+  seedWorld(env);
+  raw(env, db => {
+    db.prepare('UPDATE items SET replaces = ? WHERE id = ?').run(itemId('alpha'), itemId('keep'));
+    db.prepare(`INSERT INTO graveyard (item_id, type, title, line, body, why, removed_ms, replaces)
+      VALUES (?, 'lesson', 't', 'l', 'b', 'w', 1, ?)`).run(itemId('buried-keep'), itemId('alpha'));
+    const add = db.prepare('INSERT INTO attempts (mode, key, count, updated_ms) VALUES (?, ?, 1, 1)');
+    add.run('check', itemId('alpha'));
+    add.run('check', itemId('keep'));
+    const ranges = JSON.stringify([{ sessionId: sid(S1), fromSeq: 1, toSeq: 1, userSeqs: [1] }]);
+    db.prepare("INSERT INTO attempts (mode, key, count, updated_ms, ranges) VALUES ('extract', ?, 1, 1, ?)")
+      .run(`${sid(S1)}#1`, ranges);
+  });
+
+  good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+  expect(rows(env, 'SELECT replaces FROM items')).toEqual([{ replaces: null }]);
+  expect(rows(env, 'SELECT replaces FROM graveyard')).toEqual([{ replaces: null }]);
+  expect(rows(env, 'SELECT mode, key FROM attempts')).toEqual([{ mode: 'check', key: itemId('keep') }]);
+});
+
+it('clears a paid batch when a saved range names a purged session outside its key', () => {
+  const env = setup();
+  const key = `${sid(S2)}#1`;
+  const keep = `${sid(S3)}#1`;
+  good(withTx(env.store, { mode: 'write', deadline: limit }, tx => {
+    good(addAttempt(tx, 'extract', key, T0, [
+      { sessionId: sid(S2), fromSeq: 1, toSeq: 2, userSeqs: [1, 2] },
+      { sessionId: sid(S1), fromSeq: 1, toSeq: 2, userSeqs: [1, 2] },
+    ]));
+    return addAttempt(tx, 'extract', keep, T0, [{ sessionId: sid(S3), fromSeq: 1, toSeq: 2, userSeqs: [1, 2] }]);
+  }));
+
+  good(purgeSessions(env.store, envOf(), [sid(S1)]));
+
+  expect(rows(env, 'SELECT key FROM attempts ORDER BY key')).toEqual([{ key: keep }]);
 });

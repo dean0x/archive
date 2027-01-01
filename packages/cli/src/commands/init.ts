@@ -1,5 +1,6 @@
 import { hookEntries, isManagedProject, loadLifecycle, preflightInit } from '@internal/archive';
 import { NAMES, err, ok, parseConsentPath } from '@internal/contract';
+import type { ProjectRef, Result } from '@internal/contract';
 import {
   chooseCurator, curatorNames, findCurator, missingRunnerNote, openRunnerNote, setCuratorModel, writerNote,
 } from '@dean0x/curation';
@@ -47,6 +48,14 @@ function curatorRefusal(p: Parameters<typeof findCurator>[0], agent: string, man
   if (found.ok) return undefined;
   return found.error.code === 'NOT_FOUND'
     ? refused('NOT_FOUND: The program of this curator is not on the search path.') : failure(found.error.code);
+}
+
+function installModules(p: ProjectRef, registry: CommandContext['registry'], env: NodeJS.ProcessEnv): Result<void> {
+  for (const registration of registry) {
+    const installed = registration.install(p, env);
+    if (!installed.ok) return installed;
+  }
+  return ok(undefined);
 }
 
 /**
@@ -132,50 +141,58 @@ export async function runInit(context: CommandContext, args: InitArgs = {}): Pro
     if (!project.ok) return project;
     // A store that another program made after the check above can lack the sign.
     if (managed && current === undefined && !isManagedProject(project.value)) return err('CONCURRENT_CHANGE');
+    let p = project.value;
+    const switching = standAlone && current !== undefined && isManagedProject(current);
+    if (switching) {
+      // Complete the archive setup and change the mode before curation can upgrade the store.
+      const archived = installModules(p, context.registry.filter(entry => entry.name !== NAMES.curationDir), env);
+      if (!archived.ok) return archived;
+      const merged = lifecycle.installHooks(p, hooks.value);
+      if (!merged.ok) return merged;
+      const switched = lifecycle.withInitMainLock(p, () => lifecycle.writeProjectMode(p, false));
+      if (!switched.ok) return switched;
+      const standalone = lifecycle.existingInitProject(plan.value);
+      if (!standalone.ok) return standalone;
+      if (standalone.value === undefined || isManagedProject(standalone.value)) return err('CONCURRENT_CHANGE');
+      p = standalone.value;
+      modeChanged = true;
+    }
     let curatorChanged = false;
     if (curator !== undefined) {
-      // Before the loop, so that the install of curation finds a fixed curator.
-      const chosen = chooseCurator(project.value, curator);
+      // The install of curation finds a fixed curator.
+      const chosen = chooseCurator(p, curator);
       if (!chosen.ok) return chosen;
       curatorChanged = chosen.value;
     }
-    for (const registration of context.registry) {
-      const installed = registration.install(project.value);
-      if (!installed.ok) return installed;
-    }
-    runnerNote = openRunnerNote(project.value);
-    missingNote = missingRunnerNote(project.value);
+    const registrations = switching ? context.registry.filter(entry => entry.name === NAMES.curationDir) : context.registry;
+    const installed = installModules(p, registrations, env);
+    if (!installed.ok) return installed;
+    runnerNote = openRunnerNote(p);
+    missingNote = missingRunnerNote(p);
     let modelChanged = false;
     if (model !== undefined) {
-      const configured = setCuratorModel(project.value, model);
+      const configured = setCuratorModel(p, model);
       if (!configured.ok) return configured;
       modelChanged = configured.value;
     }
-    const merged = lifecycle.installHooks(project.value, hooks.value);
-    if (!merged.ok) return merged;
-    // The registration is outside the project folder, so the fingerprint does not hold it.
-    const registered = lifecycle.registerMcp(
-      project.value.root, { node: context.node, entry: context.entry }, { env },
-    );
-    if (registered === 'foreign' || registered === 'unavailable') mcpState = registered;
-    if (standAlone && current !== undefined && isManagedProject(current)) {
-      const switched = lifecycle.withInitMainLock(project.value, () => lifecycle.writeProjectMode(project.value, false));
-      if (!switched.ok) return switched;
-      modeChanged = true;
+    if (!switching) {
+      const merged = lifecycle.installHooks(p, hooks.value);
+      if (!merged.ok) return merged;
     }
-    // A reference keeps the mode that it was made with, so a change of the mode needs a new one.
-    const switchedTo = modeChanged ? lifecycle.existingInitProject(plan.value) : undefined;
+    // The registration is outside the project folder, so the fingerprint does not hold it.
+    const registered = lifecycle.registerMcp(p.root, { node: context.node, entry: context.entry }, { env });
+    if (registered === 'foreign' || registered === 'unavailable') mcpState = registered;
     // The last step: a project goes to other agents only when all else of it is there.
-    joined = lifecycle.joinAgents((switchedTo?.ok ? switchedTo.value : undefined) ?? project.value, {
+    joined = lifecycle.joinAgents(p, {
       env, source: { node: context.node, entry: context.entry },
       ...(context.agents === undefined ? {} : { table: context.agents }),
     });
     // The line names the company that gets excerpts: once other agents add their sessions, and for a named curator.
-    if (runnerNote === undefined && (joined !== undefined || curator !== undefined)) runnerNote = writerNote(project.value);
+    if (runnerNote === undefined && (joined !== undefined || curator !== undefined)) runnerNote = writerNote(p);
     const after = lifecycle.installFingerprint(plan.value.root);
     if (!after.ok) return after;
     const unchanged = !curatorChanged && !modelChanged && joined?.changed !== true && after.value === before.value;
-    return ok({ unchanged, storeNote: lifecycle.unusedLegacyStoreNote(project.value) });
+    return ok({ unchanged, storeNote: lifecycle.unusedLegacyStoreNote(p) });
   });
   if (managedRefusal) return managedInitRefusal();
   if (!done.ok) return managed || standAlone ? waitFailure(done.error.code) : failure(done.error.code);

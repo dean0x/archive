@@ -5,11 +5,29 @@ import type { CurationResult } from './errors.js';
 import type { LinkFacts } from './links.js';
 import { parseBody, parseLine, parseReason, parseTitle, parseWhy } from './text.js';
 
-export const ITEM_TYPES = Object.freeze(['decision', 'pitfall', 'lesson'] as const);
+export const ITEM_TYPES = Object.freeze(['wish', 'decision', 'pitfall', 'lesson'] as const);
 export type ItemType = (typeof ITEM_TYPES)[number];
+
+export const ITEM_LABELS: Readonly<Record<ItemType, string>> = Object.freeze({
+  wish: 'What you want', decision: 'Decision', pitfall: 'Trap', lesson: 'Way to work',
+});
+
+export function itemCountsByType(count: (type: ItemType) => number = () => 0): Record<ItemType, number> {
+  return { wish: count('wish'), decision: count('decision'), pitfall: count('pitfall'), lesson: count('lesson') };
+}
 
 declare const itemIdBrand: unique symbol;
 export type ItemId = string & { readonly [itemIdBrand]: true };
+declare const itemCodeBrand: unique symbol;
+export type ItemCode = string & { readonly [itemCodeBrand]: true };
+export type ItemRef = ItemId | ItemCode;
+export const ITEM_CODE_LENGTH = 4;
+
+export function isItemCode(input: unknown): input is ItemCode {
+  return typeof input === 'string' && input.length === ITEM_CODE_LENGTH && !/[^a-z0-9]/u.test(input);
+}
+
+export const itemCode = (id: string): string => id.slice(-ITEM_CODE_LENGTH);
 
 export type ItemFields = {
   readonly type: ItemType;
@@ -49,7 +67,7 @@ const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const SUFFIX_LENGTH = 12;
 const SUFFIX = /^[a-z0-9]{12}$/;
 /** The notes of one reply that can pass. A later note is left out. */
-export const MAX_DELTAS = 3;
+export const MAX_DELTAS = 6;
 // A reply with more notes than this is not a list of notes.
 const MAX_REPLY_NOTES = 100;
 // No response within the stdout cap can hold more citations of the shortest archive form.
@@ -228,9 +246,9 @@ export function parseDelta(input: unknown): CurationResult<CuratorDelta> {
  * The notes of a reply, not checked yet: one object with the key `deltas` and no other key, so an error envelope never
  * passes. Each note then goes through `parseDelta` alone.
  */
-export function readReplyNotes(input: unknown): CurationResult<readonly unknown[]> {
-  const record = readObject(input, ['deltas']);
-  const notes = record?.size === 1 ? readArray(record.get('deltas'), MAX_REPLY_NOTES) : undefined;
+export function readReplyNotes(input: unknown, key: 'deltas' | 'answers' = 'deltas', cap = MAX_REPLY_NOTES): CurationResult<readonly unknown[]> {
+  const record = readObject(input, [key]);
+  const notes = record?.size === 1 ? readArray(record.get(key), cap) : undefined;
   return notes?.ok ? notes : refused('CURATION_SCHEMA', 'answer-shape');
 }
 

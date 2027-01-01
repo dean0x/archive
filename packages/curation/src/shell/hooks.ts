@@ -5,6 +5,7 @@ import type { HookEvent, HookHandler, HookPayload, ProjectRef, Result } from '@i
 import { toContractResult } from '../core/errors.js';
 import { HINT_WINDOW_MS, MARKER_WINDOW_MS } from '../core/hook-files.js';
 import { INSTALL_RECORD_NAME } from '../core/install.js';
+import { labelIndexText } from '../core/render.js';
 import { RUNNER_RECORD_NAME } from '../core/runner-record.js';
 import { decideTrigger, within } from '../core/schedule.js';
 import { curationFolderExists } from './guarded-file.js';
@@ -166,7 +167,9 @@ function enter(
 export function lessonsText(p: ProjectRef, deps: Pick<HookDeps, 'archive' | 'env'>): Result<string | undefined> {
   const entered = enter(p, envOf(deps), deps, false);
   if (!entered.ok) return entered;
-  return entered.value === undefined ? ok(undefined) : loadIndexText(p, deps.archive);
+  if (entered.value === undefined) return ok(undefined);
+  const text = loadIndexText(p, deps.archive);
+  return text.ok && text.value !== undefined ? ok(labelIndexText(text.value)) : text;
 }
 
 /**

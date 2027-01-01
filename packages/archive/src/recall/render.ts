@@ -1,3 +1,4 @@
+import { cleanTerminalText } from '@internal/contract';
 import type { EventKind } from '@internal/contract';
 
 /** One recalled event, as the renderer prints it. The caller has checked the id, the seq and the kind. */
@@ -41,19 +42,11 @@ const NATIVE_ID_CHARS = 200;
 const CUT = '...';
 const MARKER_REMOVED = '[envelope marker removed]';
 
-// C0 controls except tab and newline, DEL and the C1 controls.
-const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu;
-// Bidi marks and overrides, zero-width and other invisible characters, and the tag block that smuggles ASCII.
-const HIDDEN = /[\u061c\p{Default_Ignorable_Code_Point}]/gu;
 const MARKER = /<\s*(?:\/\s*)?recalled-text[^>\n]*>?/giu;
 // A line that opens with a bracket and holds the field separator could pass for the header of a result.
 const HEADER_FORM = /^\s*\[.*\|/u;
 const FIELD_UNSAFE = /[^A-Za-z0-9._/@+:#=-]/gu;
 const DATE = /^\d{4}-\d{2}-\d{2}$/u;
-
-function clean(text: string): string {
-  return text.replace(CONTROL, '').replace(HIDDEN, '');
-}
 
 function neutralize(text: string): string {
   return text.replace(MARKER, MARKER_REMOVED)
@@ -98,7 +91,7 @@ function header(entry: RecallEntry): string {
 }
 
 function block(entry: RecallEntry, terms: readonly string[]): string {
-  return [header(entry), OPEN, excerpt(neutralize(clean(entry.text)), terms), CLOSE].join('\n');
+  return [header(entry), OPEN, excerpt(neutralize(cleanTerminalText(entry.text)), terms), CLOSE].join('\n');
 }
 
 /** The last line of a search that did not see all text: sessions of other agents that are not read yet. */

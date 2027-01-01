@@ -14,7 +14,8 @@ import { startServedNoteJob } from '../../packages/curation/src/shell/served-not
 import { itemId } from '../../packages/curation/test/fixtures/curation-store.js';
 import { unwrap } from './archive-project.js';
 
-export const NOTE = 'lesson: Run the whole check before a commit.';
+const NOTE_LINE = 'Run the whole check before a commit.';
+export const NOTE = `lesson: ${NOTE_LINE}`;
 
 /**
  * Give the project the record of its runner and the index file that curation writes. With `codex`, the only record is
@@ -29,7 +30,7 @@ export function withNotes({ root }: { readonly root: string }, runner: 'claude-c
     : archive.writeAnchorSibling(p, INSTALL_RECORD_NAME, encodeInstallRecord(file)));
   mkdirSync(join(root, NAMES.dataDir, NAMES.curationDir), { recursive: true, mode: 0o700 });
   const items = [{ id: itemId('note'), title: 'Title', body: 'Body', why: 'Reason' }];
-  const bytes = encodeIndexFile({ project: p.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}${NOTE}`, items });
+  const bytes = encodeIndexFile({ project: p.projectId, generation: 1, revision: 1, text: `${CONTEXT_FRAME}lesson: ${NOTE_LINE}`, items });
   if (!bytes.ok) throw new Error(bytes.error.code);
   const written = writeGuarded(p, 'index.json', bytes.value, { archive });
   if (!written.ok) throw new Error(written.error.code);

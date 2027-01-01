@@ -8,11 +8,11 @@ import type { LinkFacts } from '../core/links.js';
 import { deriveSlug } from '../core/promote.js';
 import { MAX_REASONS, refusal } from '../core/refusal.js';
 import type { Check, Refusal, Refusals } from '../core/refusal.js';
-import { REVIEW_OP_PREFIX, applyCuratorDelta, linksOf, maintainItem } from '../core/rules.js';
+import { MAX_CANDIDATES, REVIEW_OP_PREFIX, applyCuratorDelta, linksOf, maintainItem } from '../core/rules.js';
 import type { BatchEvidence, BoundCitation, ItemCounts, RuleItem, SourceGroup, SourceLink } from '../core/rules.js';
-import { crossedReviewThreshold } from '../core/schedule.js';
-import { generateItemId, linkFactsOf } from '../core/schema.js';
-import type { CuratorDelta, ItemFields, ItemId, ItemType } from '../core/schema.js';
+import { generateItemId, itemCountsByType, linkFactsOf } from '../core/schema.js';
+import type { CuratorDelta, ItemFields, ItemId } from '../core/schema.js';
+import type { TrustClass } from '../core/session-entries.js';
 import type { ReadTx, WriteTx } from './db.js';
 import { loadItems } from './store.js';
 import type { ItemWrite, OpRecord, SignalWrite, StoredItem } from './store.js';
@@ -54,22 +54,22 @@ export interface DeltaPlanInput {
   /** What the archive says about the sources of the named notes and the cited sessions. */
   readonly facts: ReplyFacts;
   readonly nowMs: number;
-  /** Six lowercase letters or digits, the end of a new item id. */
+  /** Twelve lowercase letters or digits, the end of a new item id. */
   readonly suffix: () => string;
+  readonly waitingTrust?: ReadonlyMap<SessionId, TrustClass>;
+  readonly onFull?: (sessions: readonly SessionId[]) => void;
 }
 
 export interface DeltaPlan {
   readonly items: readonly ItemWrite[];
   readonly signals: readonly SignalWrite[];
   readonly ops: readonly OpRecord[];
-  /** True when the set raised the active counts over the review threshold. */
-  readonly reviewCrossed: boolean;
   /** The notes that are not in the plan, and why. */
   readonly refusals: Refusals;
 }
 
 function countsOf(items: Iterable<RuleItem>): ItemCounts {
-  const active: Record<ItemType, number> = { decision: 0, pitfall: 0, lesson: 0 };
+  const active = itemCountsByType();
   let candidates = 0;
   for (const item of items) {
     if (item.state === 'active') active[item.fields.type] += 1;
@@ -85,7 +85,8 @@ function newId(tx: ReadTx, known: ReadonlyMap<ItemId, RuleItem>, fields: ItemFie
   for (let attempt = 0; attempt < MAX_ID_ATTEMPTS; attempt += 1) {
     const id = generateItemId(base, suffix);
     if (!id.ok) return id;
-    if (!known.has(id.value) && tx.get('SELECT 1 AS taken FROM items WHERE id = ?', id.value) === undefined) return ok(id.value);
+    if (!known.has(id.value) && tx.get(`SELECT 1 AS taken WHERE EXISTS (SELECT 1 FROM items WHERE id = ?)
+      OR EXISTS (SELECT 1 FROM graveyard WHERE item_id = ?)`, id.value, id.value) === undefined) return ok(id.value);
   }
   return curationErr('CURATION_LIMIT');
 }
@@ -119,10 +120,33 @@ interface LeftOut {
   readonly linked: ReadonlySet<number>;
 }
 
+function waitingClass(item: RuleItem, input: DeltaPlanInput): number {
+  const live = item.sources.filter(source => !source.gone);
+  return Math.min(3, ...live.map(({ sessionId }) =>
+    input.facts.sessions.get(sessionId)?.trust ?? input.waitingTrust?.get(sessionId) ?? 1));
+}
+
+function waitingVictim(
+  known: ReadonlyMap<ItemId, RuleItem>, protectedIds: ReadonlySet<ItemId>, evidence: readonly BoundCitation[], input: DeltaPlanInput,
+) {
+  const waiting = [...known.values()].filter(item => item.state === 'candidate' && !item.pinned && !protectedIds.has(item.id));
+  if (waiting.length === 0) return { kind: 'ranked' as const, item: undefined };
+  if (input.waitingTrust === undefined) return { kind: 'need' as const,
+    sessions: [...new Set(waiting.flatMap(item => item.sources.filter(source => !source.gone).map(source => source.sessionId)))] };
+  const weak = evidence.some(cite => cite.trust !== 1);
+  const ordered = waiting.map(item => ({ item, trust: waitingClass(item, input) }))
+    .filter(({ trust }) => !weak || trust > 1)
+    .sort((a, b) => b.trust - a.trust || a.item.createdAtMs - b.item.createdAtMs);
+  return { kind: 'ranked' as const, item: ordered[0]?.item };
+}
+
 /** Apply the notes that stay, in order, from the live items of the start. Nothing is written here. */
 function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[], out: LeftOut): ShellResult<Pass> {
   const known = new Map<ItemId, RuleItem>(live.map(item => [item.id, item]));
-  const before = countsOf(known.values());
+  const protectedIds = new Set<ItemId>();
+  for (const [index, delta] of input.deltas.entries()) {
+    if (delta.kind !== 'add' && !out.refused.has(index) && !out.linked.has(index)) protectedIds.add(delta.itemId);
+  }
   // A later note of the set sees the source links that an earlier one added, except those of a contradiction.
   const links = new Map<ItemId, readonly SourceLink[]>(input.facts.links);
   const contradicting = new Map<ItemId, readonly SessionId[]>(live.map(item => [item.id, item.contradictionSessions]));
@@ -145,13 +169,23 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       }
     }
     let newItemId: ItemId | undefined;
-    if (delta.kind === 'add' || delta.kind === 'supersede') {
-      const made = newId(tx, known, delta.fields, input.suffix);
+    const patchActive = delta.kind === 'patch' && current?.state === 'active';
+    const fields = delta.kind === 'add' || delta.kind === 'supersede' ? delta.fields
+      : delta.kind === 'patch' && current?.state === 'active' ? { ...current.fields, ...delta.fields } : undefined;
+    const prior = current !== null && (patchActive || delta.kind === 'supersede')
+      ? [...known.values()].find(item => item.state === 'candidate' && item.replaces === current?.id)
+      : undefined;
+    const counts = countsOf(known.values());
+    const priorFreesPlace = prior !== undefined && !prior.pinned;
+    const full = fields !== undefined && counts.candidates === MAX_CANDIDATES && !priorFreesPlace;
+    if (fields !== undefined) {
+      const made = newId(tx, known, fields, input.suffix);
       if (!made.ok) return made;
       newItemId = made.value;
     }
     const change = applyCuratorDelta(delta, current, {
-      mode: input.mode, batch: input.batch, counts: countsOf(known.values()), nowMs: input.nowMs,
+      mode: input.mode, batch: input.batch, counts: priorFreesPlace || full
+        ? { ...counts, candidates: counts.candidates - 1 } : counts, nowMs: input.nowMs,
       sessions: input.facts.sessions, links: current === null ? [] : links.get(current.id) ?? [],
       contradicting: current === null ? [] : contradicting.get(current.id) ?? [],
       ...(newItemId === undefined ? {} : { newItemId }),
@@ -161,18 +195,46 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       if (!isRuleCode(code)) return change;
       return ok({ kind: 'refused', index, code, reason: refusalsIn(change)?.reasons[0] ?? RULE_REASONS[code] });
     }
+    if (prior?.pinned && change.value.replacement !== undefined) {
+      return ok({ kind: 'refused', index, code: 'CURATION_PINNED', reason: RULE_REASONS.CURATION_PINNED });
+    }
+    if (full) {
+      const victim = waitingVictim(known, protectedIds, change.value.evidence, input);
+      if (victim.kind === 'need' && input.onFull !== undefined) {
+        input.onFull(victim.sessions);
+        return curationErr('CURATION_CANDIDATE_FULL');
+      }
+      if (victim.kind !== 'ranked' || victim.item === undefined) {
+        return ok({ kind: 'refused', index, code: 'CURATION_CANDIDATE_FULL', reason: RULE_REASONS.CURATION_CANDIDATE_FULL });
+      }
+      known.set(victim.item.id, { ...victim.item, state: 'retired' });
+      items.push({ kind: 'bury', itemId: victim.item.id, reason: 'The waiting list is full.' });
+    }
     const evidence = change.value.evidence.map(({ sessionId, seq }) => ({ sessionId, seq }));
     const added = delta.kind === 'contradicted' ? [] : linksOf(change.value.evidence);
-    for (const item of [change.value.item, change.value.replacement]) {
-      if (item === undefined) continue;
+    const { item, replacement } = change.value;
+    if (replacement === undefined) {
       known.set(item.id, item);
+      protectedIds.add(item.id);
       links.set(item.id, [...(links.get(item.id) ?? []), ...added]);
       items.push({ kind: 'put', item, evidence });
+      ops.push(opOf(input.mode, delta, item.id, current, item));
+    } else {
+      if (prior !== undefined) {
+        const retired = { ...prior, state: 'retired' as const };
+        known.set(prior.id, retired);
+        items.push({ kind: 'put', item: retired });
+      }
+      known.set(replacement.id, replacement);
+      protectedIds.add(replacement.id);
+      const copied = patchActive ? links.get(item.id) ?? [] : [];
+      links.set(replacement.id, [...copied, ...added]);
+      items.push({ kind: 'put', item: replacement, evidence, ...(patchActive ? { copySourcesFrom: item.id } : {}) });
+      ops.push(opOf(input.mode, delta, replacement.id, null, replacement));
     }
-    ops.push(opOf(input.mode, delta, change.value.item.id, current, change.value.item));
     signals.push(...signalsOf(delta, change.value.item.id, change.value.signalled));
   }
-  return ok({ kind: 'planned', items, signals, ops, reviewCrossed: crossedReviewThreshold(before, countsOf(known.values())) });
+  return ok({ kind: 'planned', items, signals, ops });
 }
 
 /** How many notes are out, and why, in the order of the notes. */
@@ -208,8 +270,8 @@ export function planDeltas(tx: WriteTx, input: DeltaPlanInput): ShellResult<Delt
     const failure = [...refused.values()].find(({ reason }) => !NO_FAULT.has(reason.check))?.code;
     const refusals = refusalsOf(input.deltas.length, out);
     if (failure !== undefined && refused.size + out.linked.size === input.deltas.length) return curationErr(failure, refusals);
-    const { items, signals, ops, reviewCrossed } = planned.value;
-    return ok({ items, signals, ops, reviewCrossed, refusals });
+    const { items, signals, ops } = planned.value;
+    return ok({ items, signals, ops, refusals });
   }
   // A pass refused a note that was already out.
   return curationErr('CURATION_SCHEMA');

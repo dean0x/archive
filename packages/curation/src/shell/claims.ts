@@ -2,18 +2,17 @@ import { randomBytes } from 'node:crypto';
 import { err, ok } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { MAX_SLOTS_PER_DAY, MAX_SLOTS_PER_WINDOW, SLOT_DAY_MS, SPAWN_WINDOW_MS, within } from '../core/schedule.js';
-import { readDailyUsage, setDailyWait } from './daily-budget.js';
+import { MAX_SLOTS_PER_WINDOW, PARK_AFTER_FAILURES, SLOT_DAY_MS, SPAWN_WINDOW_MS, within } from '../core/schedule.js';
 import { withTx } from './db.js';
 import type { ReadTx, Row, Store, StoreDeadline, WriteTx } from './db.js';
 import { damaged, int } from './rows.js';
-import { guardedWrite, hasPendingPurge, readBudgets, readIdentity } from './store.js';
-import type { ClaimInfo, WriteGuard } from './store.js';
+import { addAttempt, guardedWrite, hasPendingPurge, readAttempt, readBudgets, readIdentity, takeBackAttempt } from './store.js';
+import type { AttemptMode, ChargedRange, WriteGuard } from './store.js';
+import { claimIsLive } from '../core/claim-lease.js';
+export { CLAIM_STALE_MS, claimIsLive } from '../core/claim-lease.js';
 
 /** The worker calls `heartbeatClaim` at this interval. */
 export const HEARTBEAT_INTERVAL_MS = 30_000;
-/** A claim whose last heartbeat is this old, or older, belongs to a dead owner. */
-export const CLAIM_STALE_MS = 900_000;
 
 const TOKEN = /^[A-Za-z0-9_-]{16,64}$/;
 
@@ -87,11 +86,6 @@ export function mintToken(newToken: () => string): ShellResult<string> {
   return isToken(token) ? ok(token) : err('BAD_INPUT');
 }
 
-/** A claim of an older install generation was revoked, whatever its heartbeat says. */
-export function claimIsLive(claim: Pick<ClaimInfo, 'generation' | 'heartbeatMs'>, generation: number, nowMs: number): boolean {
-  return claim.generation === generation && within(nowMs, claim.heartbeatMs, CLAIM_STALE_MS);
-}
-
 function isLive(claim: Row, generation: number, nowMs: number): boolean | undefined {
   const claimGeneration = int(claim, 'generation');
   const heartbeatMs = int(claim, 'heartbeat_ms');
@@ -115,15 +109,14 @@ function reservationOf(tx: ReadTx, token: string): ShellResult<number | null> {
 
 function checkSlotWindows(tx: WriteTx, nowMs: number, ownReservation: number | null): ShellResult<void> {
   const recent = countSlots(tx, nowMs, SPAWN_WINDOW_MS, ownReservation);
-  const day = countSlots(tx, nowMs, SLOT_DAY_MS, ownReservation);
-  if (recent === undefined || day === undefined) return damaged();
-  return recent >= MAX_SLOTS_PER_WINDOW || day >= MAX_SLOTS_PER_DAY ? curationErr('CURATION_SLOT_LIMIT') : ok(undefined);
+  if (recent === undefined) return damaged();
+  return recent >= MAX_SLOTS_PER_WINDOW ? curationErr('CURATION_SLOT_LIMIT') : ok(undefined);
 }
 
 // Keep recent dispatches even if the clock jumps ahead. A used slot can be the only record of a call.
 const RETAIN_USED_SLOTS = 100;
 
-/** Recheck both limits against the rows that this transaction holds, then reserve. */
+/** Recheck the pace against the rows that this transaction holds, then reserve. */
 function reserveModelSlot(tx: WriteTx, token: string, nowMs: number): ShellResult<number> {
   tx.run(`DELETE FROM slots WHERE ? - reserved_ms >= ? AND (state != 'used' OR id < (
     SELECT id FROM slots WHERE state = 'used' ORDER BY id DESC LIMIT 1 OFFSET ?
@@ -138,7 +131,7 @@ function reserveModelSlot(tx: WriteTx, token: string, nowMs: number): ShellResul
 /**
  * Claim the store for one worker. In one writer transaction it checks the project, the enabled state and
  * the generation, refuses a live claim of another owner, takes over a claim whose heartbeat is 900 seconds
- * old, and reserves a model slot after it rechecks the limits (one run per 30 minutes, ten per day).
+ * old, and reserves a model slot after it rechecks the pace of one run per 30 minutes.
  * A claim never raises the store revision. A slot reservation needs no pending purge.
  */
 export function claimStore(store: Store, request: ClaimRequest, deadline: StoreDeadline): ShellResult<ClaimGrant> {
@@ -204,57 +197,96 @@ export function freeSlot(
   }));
 }
 
+const MAX_WORK_KEYS = 40;
+
+export interface AttemptWork {
+  readonly mode: AttemptMode;
+  readonly keys: readonly string[];
+  readonly ranges?: readonly ChargedRange[];
+}
+
+type AttemptCount = { readonly count: number; readonly ranges?: readonly ChargedRange[] };
+
+export interface TryCharge {
+  readonly count: number;
+  readonly previousSideRuns: number;
+  readonly previousRanges?: readonly ChargedRange[];
+}
+
+function countAttempts(tx: ReadTx, { mode, keys }: AttemptWork): ShellResult<AttemptCount> {
+  if (keys.length < 1 || keys.length > MAX_WORK_KEYS || new Set(keys).size !== keys.length ||
+      (mode === 'extract' && keys.length !== 1)) return err('BAD_INPUT');
+  let max: AttemptCount = { count: 0 };
+  for (const key of keys) {
+    const found = readAttempt(tx, mode, key);
+    if (!found.ok) return found;
+    if (found.value !== null && found.value.count > max.count) max = found.value;
+  }
+  return ok(max);
+}
+
+export function triesSpent(store: Store, deadline: StoreDeadline, work: AttemptWork): ShellResult<AttemptCount | null> {
+  return withTx(store, { mode: 'read', deadline }, tx => {
+    const attempt = countAttempts(tx, work);
+    return attempt.ok ? ok(attempt.value.count >= PARK_AFTER_FAILURES ? attempt.value : null) : attempt;
+  });
+}
+
+/** Return a charge in the owner's write transaction. A used slot may still count in the daily report. */
+export function refundTry(
+  tx: WriteTx, token: ClaimHandle['token'], work: AttemptWork, nowMs: number, charge: TryCharge, freeSlot: boolean,
+): ShellResult<void> {
+  const count = countAttempts(tx, work);
+  if (!count.ok) return count;
+  for (const key of work.keys) {
+    const taken = takeBackAttempt(tx, work.mode, key, nowMs, charge.previousRanges);
+    if (!taken.ok) return taken;
+  }
+  tx.run('UPDATE budgets SET side_runs = ? WHERE id = 1', charge.previousSideRuns);
+  if (freeSlot) tx.run("UPDATE slots SET state = 'freed' WHERE token = ? AND state = 'used'", token);
+  return ok(undefined);
+}
+
 export interface DispatchBudget {
   readonly nowMs: number;
-  readonly estimate: number;
   readonly storeRevision?: number;
   readonly consentId?: string;
 }
 
-/** Check the allowance and charge the slot in one writer transaction. */
+/** Count a try and charge the slot in one writer transaction. */
 export function markSlotUsed(
-  store: Store, handle: ClaimHandle, deadline: StoreDeadline, { nowMs, estimate, storeRevision, consentId }: DispatchBudget,
-): ShellResult<{ readonly used: boolean; readonly waiting?: true }> {
-  if (!Number.isSafeInteger(estimate) || estimate <= 0) return err('BAD_INPUT');
+  store: Store, handle: ClaimHandle, deadline: StoreDeadline, { nowMs, storeRevision, consentId }: DispatchBudget,
+  work: AttemptWork,
+): ShellResult<{ readonly used: false } | ({ readonly used: true } & TryCharge)> {
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) return err('BAD_INPUT');
   const guard: WriteGuard = {
     ...workerGuard(handle), claimToken: handle.token, noPendingPurge: true,
     ...(storeRevision === undefined ? {} : { storeRevision }),
     ...(consentId === undefined ? {} : { consentId }),
   };
-  return guardedWrite(store, { deadline, guard, revision: 'keep' }, tx => {
+  return guardedWrite<{ readonly used: false } | ({ readonly used: true } & TryCharge)>(store, { deadline, guard, revision: 'keep' }, tx => {
     const id = reservationOf(tx, handle.token);
     if (!id.ok) return id;
     if (id.value === null) return ok({ used: false });
     const windows = checkSlotWindows(tx, nowMs, id.value);
     if (!windows.ok) return windows;
-    const usage = readDailyUsage(store, tx, nowMs);
-    if (!usage.ok) return curationErr('CURATION_DAILY_UNAVAILABLE');
-    const { calls, callLimit, tokens, tokenLimit } = usage.value;
-    if (calls >= callLimit || tokens + estimate > tokenLimit) {
-      setDailyWait(tx, nowMs, true);
-      return ok({ used: false, waiting: true as const });
-    }
+    const count = countAttempts(tx, work);
+    if (!count.ok) return count;
+    if (count.value.count >= PARK_AFTER_FAILURES) return curationErr('CURATION_TRIES_SPENT');
+    const budgets = readBudgets(tx);
+    if (!budgets.ok) return budgets;
     const used = tx.run(`UPDATE slots SET state = 'used', reserved_ms = ? WHERE token = ? AND state = 'reserved'`,
       nowMs, handle.token).changes === 1;
-    if (used) setDailyWait(tx, nowMs, false);
-    return ok({ used });
-  });
-}
-
-/**
- * What the day holds beside the slot of this claim: the other slots of the last 24 hours and the tokens of today.
- * The claim keeps other runs out, so no other slot comes before the dispatch of this one.
- */
-export function readDayUse(
-  store: Store, handle: ClaimHandle, nowMs: number, deadline: StoreDeadline,
-): ShellResult<{ readonly otherSlots: number; readonly tokens: number }> {
-  return withTx(store, { mode: 'read', deadline }, tx => {
-    const id = reservationOf(tx, handle.token);
-    if (!id.ok) return id;
-    const otherSlots = countSlots(tx, nowMs, SLOT_DAY_MS, id.value);
-    if (otherSlots === undefined) return damaged();
-    const usage = readDailyUsage(store, tx, nowMs);
-    return usage.ok ? ok({ otherSlots, tokens: usage.value.tokens }) : curationErr('CURATION_DAILY_UNAVAILABLE');
+    if (!used) return ok({ used: false });
+    for (const key of work.keys) {
+      const added = addAttempt(tx, work.mode, key, nowMs, work.ranges);
+      if (!added.ok) return added;
+    }
+    const previousSideRuns = budgets.value.sideRuns;
+    tx.run('UPDATE budgets SET side_runs = ? WHERE id = 1', work.mode === 'extract' ? 0 : Math.min(previousSideRuns + 1, 2));
+    const { ranges: previousRanges } = count.value;
+    return ok({ used: true, count: count.value.count + 1, previousSideRuns,
+      ...(previousRanges === undefined ? {} : { previousRanges }) });
   });
 }
 

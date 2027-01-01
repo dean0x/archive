@@ -28,7 +28,7 @@ async function addOne(rig: Rig): Promise<SessionId> {
   const { project } = rig.project;
   const lines = [
     { archive: 1, agent: AGENT, session: 'run-1', folder: project.root },
-    ...[1, 2, 3, 4, 5, 6].map(n => ({ kind: 'prompt', text: `${TEXT} number ${n}.` })),
+    ...[1, 2, 3, 4, 5, 6].map(n => ({ kind: 'prompt', text: `${TEXT} number ${n}. ${'Use a small box. '.repeat(250)}` })),
   ];
   const report = unwrap(await addSession(project, Buffer.from(lines.map(line => `${JSON.stringify(line)}\n`).join('')), { env: {} }));
   expect(report).toMatchObject({ outcome: 'stored', added: 6 });

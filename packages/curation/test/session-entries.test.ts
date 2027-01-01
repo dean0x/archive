@@ -1,7 +1,7 @@
 import { parseSessionId } from '@internal/contract';
 import type { ArchiveEvent, EventKind, PromptMark, SessionId } from '@internal/contract';
 import { describe, expect, it } from 'vitest';
-import { promptSpans, sessionEntries } from '../src/core/session-entries.js';
+import { pendingText, promptSpans, sessionEntries, textEntries } from '../src/core/session-entries.js';
 import type { OriginFacts, SessionRows } from '../src/core/session-entries.js';
 
 const parsed = parseSessionId('00000000-0000-8000-8000-000000000001');
@@ -126,6 +126,17 @@ describe('a session of another agent', () => {
     const events = [row(1, 'system'), row(2, 'assistant'), row(3, 'assistant')];
 
     expect(all(codex(), events, { eventCount: 2 })).toEqual([[1, 1, true], [2, 2, true]]);
+  });
+});
+
+describe('the age of waiting text', () => {
+  it('uses the first look for an estimated message even if an exact date is also in the window', () => {
+    const origin = codex({ prompts: [[1, 1, 'later'], [2, 1, 'later']], estimated: [[1, 1]] });
+    const text = textEntries(entries(origin, [row(1, 'system'), row(2, 'system')]));
+    const firstLook = Date.parse('2026-12-20T08:00:00Z');
+    const now = Date.parse('2026-12-20T10:00:00Z');
+
+    expect(pendingText(text, 0, now, firstLook).oldestMs).toBe(firstLook);
   });
 });
 

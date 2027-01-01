@@ -1,19 +1,23 @@
 import { err, ok } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
+import { factsOf } from '../core/curator-io.js';
 import type { ShellResult } from '../core/errors.js';
 import {
-  buildShow, buildStatus, citationOf, goneSource, notInstalled, sumOtherAgents, summarizePending, viewSource,
+  buildShow, buildStatus, citationOf, goneSource, notInstalled, sumOtherAgents, summarizePending, viewItem, viewSource,
 } from '../core/report.js';
 import type {
-  CitationView, CuratorStatus, ForgetResume, ItemCitation, Listing, MutationName, MutationReport, PromoteReport,
-  PurgeCommandReport, ShowReport, StatusReport,
+  CitationView, CuratorStatus, ForgetResume, ItemCitation, ListNote, Listing, ListReport, MutationName, MutationReport,
+  PromoteReport, PurgeCommandReport, RemovedNote, ReviewDate, ShowReport, SourceSummary, StateCount, StatusReport, WaitingNote, WaitReason,
 } from '../core/report.js';
+import { freeActivePlace, isTyped, MAX_ACTIVE, MAX_ACTIVE_PER_TYPE } from '../core/rules.js';
+import type { ItemCounts, RuleItem } from '../core/rules.js';
 import type { Runner } from '../core/runners.js';
-import { parseItemId } from '../core/schema.js';
-import type { ItemId } from '../core/schema.js';
+import { nextReview } from '../core/schedule.js';
+import { isItemCode, parseItemId } from '../core/schema.js';
+import type { ItemId, ItemRef } from '../core/schema.js';
 import { dailyUsageFault, readDailyUsage } from './daily-budget.js';
 import { withTx } from './db.js';
-import type { Store, StoreDeadline } from './db.js';
+import type { ReadTx, Store, StoreDeadline } from './db.js';
 import { refreshIndexFile } from './index-file.js';
 import { archive, noStages } from './ports.js';
 import type { ArchivePort, StagePort } from './ports.js';
@@ -23,23 +27,26 @@ import { DEFAULT_BUSY_MS, resumeRecorded, withStore } from './purge.js';
 import type { FinishArchive } from './purge.js';
 import { purgeItems, readPendingRows } from './purge-tx.js';
 import type { PendingRow } from './purge-tx.js';
+import { REVIEW_PART_CURSOR, reviewSpan } from './review-store.js';
 import { curatorStatus } from './runner-choice.js';
 import type { ReadArchive } from './runner-choice.js';
 import {
-  applyUserMutation, countGoneSources, loadItems, readBudgets, readCitations, readIdentity, readNotices, readParked,
-  readReviewChanges, readRunnerWait, readStateCounts,
+  applyUserMutation, countGoneSources, countReadyLooks, countReviewable, loadItems, readBudgets, readCitations, readCounts,
+  newestGrave, readGraves, readIdentity, readNotices, readParked, readReviewChanges, readRunnerWait, readStateCounts, readWaitingText, replacementSourcesIn, resolveItemRef,
 } from './store.js';
-import type { StoredItem } from './store.js';
+import type { Buried, StoreBudgets, StoredItem } from './store.js';
+import { readReplacementAge, storedEntry } from './worker-facts.js';
 
 /**
  * The library commands of the curation module. A descriptor has a name, a parse step for the arguments
  * at the boundary and a run function that returns a result with a plain data report. The module registers
  * no route, no registry entry and no hook: the CLI composes these descriptors.
  */
-export type CommandName = 'status' | 'show' | 'purge' | 'promote' | MutationName;
+export type CommandName = 'status' | 'list' | 'show' | 'purge' | 'promote' | MutationName;
 
 /** The archive calls that the commands use. The default is the bound public export. */
-export type CommandArchive = FinishArchive & PromoteEnv['archive'] & ReadArchive & Pick<ArchivePort, 'agentSessionCounts'>;
+export type CommandArchive = FinishArchive & PromoteEnv['archive'] & ReadArchive &
+  Pick<ArchivePort, 'agentSessionCounts' | 'readEvents' | 'sessionOrigins'>;
 
 export interface CommandOptions {
   readonly archive?: CommandArchive;
@@ -96,6 +103,23 @@ const parseNoArgs = (input: unknown): ShellResult<NoArgs> => {
   return args.ok ? ok(Object.freeze({})) : args;
 };
 
+function reviewDate(
+  tx: ReadTx, enabled: boolean, budgets: StoreBudgets, counts: readonly StateCount[], nowMs: number,
+): ShellResult<ReviewDate> {
+  if (!enabled) return ok({ kind: 'disabled' });
+  if (tx.get('SELECT 1 AS present FROM cursors WHERE name = ?', REVIEW_PART_CURSOR) !== undefined) {
+    return ok({ kind: 'in-progress' });
+  }
+  if (!counts.some(row => row.state === 'active' && row.count > 0)) return ok({ kind: 'no-active' });
+  const reviewable = countReviewable(tx);
+  if (!reviewable.ok) return reviewable;
+  if (reviewable.value === 0) return ok({ kind: 'all-pinned' });
+  const { lastReviewMs, reviewClockMs: clockMs, reviewNew: newActive, reviewDue: flagged } = budgets;
+  const next = nextReview({ nowMs, lastReviewMs, clockMs, newActive, flagged, reviewable: reviewable.value });
+  if (!next.ok) return next;
+  return ok(next.value.kind === 'date' ? next.value : { kind: next.value.kind === 'due' ? 'due' : 'no-clock' });
+}
+
 function readStatus(
   store: Store, deadline: StoreDeadline, nowMs: number, curator: (waitCode: string | null) => CuratorStatus,
 ): ShellResult<StatusReport> {
@@ -104,6 +128,8 @@ function readStatus(
     if (!identity.ok) return identity;
     const counts = readStateCounts(tx);
     if (!counts.ok) return counts;
+    const readyForLook = countReadyLooks(tx, store.version);
+    if (!readyForLook.ok) return readyForLook;
     const pending = readPendingRows(tx);
     if (!pending.ok) return pending;
     const goneSources = countGoneSources(tx);
@@ -114,14 +140,22 @@ function readStatus(
     if (!parked.ok) return parked;
     const budgets = readBudgets(tx);
     if (!budgets.ok) return budgets;
-    const changedItems = readReviewChanges(tx, budgets.value.lastReviewMs);
+    const next = reviewDate(tx, identity.value.enabled, budgets.value, counts.value, nowMs);
+    if (!next.ok) return next;
+    const span = reviewSpan(tx);
+    if (!span.ok) return span;
+    const changedItems = readReviewChanges(tx, budgets.value.lastReviewMs, span.value);
     if (!changedItems.ok) return changedItems;
+    const waiting = readWaitingText(tx, store.version);
+    if (!waiting.ok) return waiting;
     const daily = readDailyUsage(store, tx, nowMs);
     return ok(Object.freeze({ ...buildStatus({
       identity: identity.value, counts: counts.value, pending: pending.value, goneSources: goneSources.value,
+      readyForLook: readyForLook.value,
       notices: notices.value, parked: parked.value,
-      review: { lastReviewMs: budgets.value.lastReviewMs, due: budgets.value.reviewDue, changedItems: changedItems.value },
-    }), curator: curator(readRunnerWait(tx)),
+      review: { lastReviewMs: budgets.value.lastReviewMs, next: next.value, changedItems: changedItems.value,
+        due: next.value.kind === 'due' || next.value.kind === 'in-progress' },
+    }), waitingText: waiting.value, curator: curator(readRunnerWait(tx)),
     ...(daily.ok ? { dailyUsage: daily.value } : { dailyUsage: null, dailyUsageFault: dailyUsageFault(store) }) }));
   });
 }
@@ -143,7 +177,7 @@ function withFileFacts(p: ProjectRef, report: StatusReport, archive: CommandArch
 /**
  * Report the state of the store: counts by state and type, pending forgets, purge debt, sources gone,
  * promoted-skill notices, parked batches, the review state and what waits among the sessions of other agents. The
- * store opens read-only. A project without a store reports as not installed, in the data. The report holds counts,
+ * command upgrades an old store when it can. A project without a store reports as not installed. The report holds counts,
  * codes and paths and never item text.
  */
 export const statusCommand: CommandDescriptor<NoArgs, StatusReport> = Object.freeze({
@@ -174,20 +208,155 @@ const parseItemArgs = (input: unknown): ShellResult<ItemCommandArgs> => {
   return itemId.ok ? ok(Object.freeze({ itemId: itemId.value })) : err('BAD_INPUT');
 };
 
+export interface NoteCommandArgs {
+  readonly itemId: ItemRef;
+}
+
+const parseNoteArgs = (input: unknown): ShellResult<NoteCommandArgs> => {
+  const args = positional(input, 1);
+  if (!args.ok) return args;
+  const [ref] = args.value;
+  return isItemCode(ref) ? ok({ itemId: ref }) : parseItemArgs(input);
+};
+
 interface StoredView {
   readonly item: StoredItem;
   readonly citations: Listing<ItemCitation>;
 }
 
-function readItem(store: Store, itemId: ItemId, deadline: StoreDeadline): ShellResult<StoredView> {
+export interface ListArgs {
+  readonly part: 'default' | 'waiting' | 'removed';
+  readonly json: boolean;
+}
+
+const LIST_FLAGS = ['--waiting', '--removed', '--json'];
+
+function parseListArgs(input: unknown): ShellResult<ListArgs> {
+  if (!Array.isArray(input) || input.length > LIST_FLAGS.length) return err('BAD_INPUT');
+  const flags: readonly unknown[] = input;
+  if (flags.some(flag => !LIST_FLAGS.some(allowed => allowed === flag)) || new Set(flags).size !== flags.length) {
+    return err('BAD_INPUT');
+  }
+  const waiting = flags.includes('--waiting');
+  const removed = flags.includes('--removed');
+  if (waiting && removed) return err('BAD_INPUT');
+  const part = waiting ? 'waiting' : removed ? 'removed' : 'default';
+  return ok({ part, json: flags.includes('--json') });
+}
+
+interface ListSnapshot {
+  readonly notes: readonly StoredView[];
+  readonly graves: readonly Buried[];
+  readonly counts: ItemCounts;
+}
+
+function readList(store: Store, deadline: StoreDeadline, removed: boolean): ShellResult<ListSnapshot> {
   return withTx(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
-    const loaded = loadItems(tx, 'i.id = ?', [itemId]);
+    const counts = readCounts(tx);
+    if (!counts.ok) return counts;
+    const loaded = loadItems(tx, removed ? "i.state NOT IN ('active', 'candidate')" : "i.state IN ('active', 'candidate')", []);
     if (!loaded.ok) return loaded;
-    const item = loaded.value[0];
-    if (item === undefined) return err('NOT_FOUND');
-    const citations = readCitations(tx, itemId);
+    const notes: StoredView[] = [];
+    for (const item of loaded.value) {
+      const citations = readCitations(tx, item.id);
+      if (!citations.ok) return citations;
+      notes.push({ item, citations: citations.value });
+    }
+    const graves = removed ? readGraves(tx) : ok([]);
+    return graves.ok ? ok({ notes, graves: graves.value, counts: counts.value }) : graves;
+  });
+}
+
+function listSources(
+  p: ProjectRef, { fields, sources }: Pick<RuleItem, 'fields' | 'sources'>, citations: readonly ItemCitation[], archive: CommandArchive,
+): SourceSummary {
+  const ids = sources.filter(({ gone }) => !gone).map(({ sessionId }) => sessionId);
+  const origins = fields.type === 'wish' && ids.length > 0 ? archive.sessionOrigins(p, ids) : undefined;
+  let lastAtMs = -Infinity;
+  let typedAtMs = -Infinity;
+  for (const link of citations) {
+    if (link.gone) continue;
+    const resolved = archive.resolveCitation(p, citationOf(link));
+    if (!resolved.ok || 'deleted' in resolved.value) continue;
+    const atMs = Date.parse(resolved.value.ts);
+    if (Number.isFinite(atMs)) lastAtMs = Math.max(lastAtMs, atMs);
+    const sessionId = ids.find(id => id === link.sessionId);
+    const origin = sessionId === undefined || !origins?.ok ? undefined : origins.value.get(sessionId);
+    if (origin === undefined || sessionId === undefined || origin.class !== 1) continue;
+    const entry = storedEntry(p, archive, origin, sessionId, resolved.value);
+    if (!entry.ok || entry.value === undefined) continue;
+    const facts = factsOf(entry.value);
+    if (isTyped(facts) && facts.atMs !== null) typedAtMs = Math.max(typedAtMs, facts.atMs);
+  }
+  return { sessions: ids.length, lastAtMs: Number.isFinite(lastAtMs) ? lastAtMs : null,
+    typedAtMs: Number.isFinite(typedAtMs) ? typedAtMs : null };
+}
+
+function waitsFor(item: StoredItem, snapshot: ListSnapshot): WaitReason {
+  if (item.look === 'wait') return 'a new event';
+  if (item.look === 'none') return 'more support';
+  const replacing = snapshot.notes.find(({ item: note }) => note.id === item.replaces && note.state === 'active');
+  const counts = replacing === undefined ? ok(snapshot.counts) : freeActivePlace(snapshot.counts, replacing.item);
+  const active = counts.ok ? counts.value.active : snapshot.counts.active;
+  return active[item.fields.type] >= MAX_ACTIVE_PER_TYPE || Object.values(active).reduce((sum, n) => sum + n, 0) >= MAX_ACTIVE
+    ? 'a free place' : 'the second look';
+}
+
+function listReport(p: ProjectRef, snapshot: ListSnapshot, archive: CommandArchive, onlyWaiting: boolean): ListReport {
+  const active: ListNote[] = [];
+  const waiting: WaitingNote[] = [];
+  for (const note of snapshot.notes) {
+    if (onlyWaiting && note.item.state === 'active') continue;
+    const view = { item: viewItem(note.item), sources: listSources(p, note.item, note.citations.shown, archive) };
+    if (note.item.state === 'active') active.push(view);
+    else waiting.push({ ...view, waitsFor: waitsFor(note.item, snapshot), replaces: note.item.replaces });
+  }
+  return onlyWaiting ? { waiting } : { active, waiting };
+}
+
+function removedReport(p: ProjectRef, snapshot: ListSnapshot, archive: CommandArchive): ListReport {
+  const removed: RemovedNote[] = snapshot.notes.map(({ item, citations }) =>
+    ({ item: viewItem(item), sources: listSources(p, item, citations.shown, archive) }));
+  for (const { id, fields, sources, ...grave } of snapshot.graves) {
+    removed.push({ ...grave, item: { id, state: 'buried', ...fields }, sources: listSources(p, { fields, sources }, grave.citations, archive) });
+  }
+  return { removed };
+}
+
+function emptyList(part: ListArgs['part']): ListReport {
+  if (part === 'removed') return { removed: [] };
+  return part === 'waiting' ? { waiting: [] } : { active: [], waiting: [] };
+}
+
+export const listCommand: CommandDescriptor<ListArgs, ListReport> = Object.freeze({
+  name: 'list',
+  parse: parseListArgs,
+  run: (p: ProjectRef, args: ListArgs, options?: CommandOptions): ShellResult<ListReport> => {
+    const deps = depsOf(options);
+    const snapshot = withStore(p, deps, (store, deadline) => readList(store, deadline, args.part === 'removed'), 'read');
+    if (!snapshot.ok) return snapshot.error.code === 'NOT_FOUND' ? ok(emptyList(args.part)) : snapshot;
+    return ok(args.part === 'removed' ? removedReport(p, snapshot.value, deps.archive)
+      : listReport(p, snapshot.value, deps.archive, args.part === 'waiting'));
+  },
+});
+
+function readItem(store: Store, ref: ItemRef, deadline: StoreDeadline): ShellResult<StoredView | Buried> {
+  return withTx<StoredView | Buried>(store, { mode: 'read', deadline }, tx => {
+    const identity = readIdentity(tx, store);
+    if (!identity.ok) return identity;
+    const id = resolveItemRef(tx, ref, true);
+    if (!id.ok) return id;
+    const loaded = loadItems(tx, 'i.id = ?', [id.value]);
+    if (!loaded.ok) return loaded;
+    const [item] = loaded.value;
+    if (item === undefined) {
+      const grave = newestGrave(tx, id.value);
+      if (!grave.ok) return grave;
+      return grave.value === undefined ? err('NOT_FOUND') : ok(grave.value);
+    }
+    const citations = readCitations(tx, id.value);
     return citations.ok ? ok({ item, citations: citations.value }) : citations;
   });
 }
@@ -201,19 +370,35 @@ function resolveCitations(p: ProjectRef, listing: Listing<ItemCitation>, deps: C
   return Object.freeze({ total: listing.total, shown: Object.freeze(shown) });
 }
 
+export interface ShowArgs extends NoteCommandArgs {
+  readonly json?: true;
+}
+
+function parseShowArgs(input: unknown): ShellResult<ShowArgs> {
+  if (!Array.isArray(input) || input.length !== 2) return parseNoteArgs(input);
+  const args = positional(input, 2);
+  if (!args.ok) return args;
+  if (!args.value.includes('--json')) return err('BAD_INPUT');
+  const ref = parseNoteArgs(args.value.filter(arg => arg !== '--json'));
+  return ref.ok ? ok({ ...ref.value, json: true }) : ref;
+}
+
 /**
  * Show one item: its fields, its source citations and the head commit of each cited event that the archive
- * still holds. A deleted or unavailable source prints as such, with a code and never event text. This is the
- * one command that returns stored item text: it is data for the user's own terminal. The store opens
- * read-only, so an unknown item changes nothing. The archive is asked after the store is closed.
+ * still holds. A deleted or unavailable source prints as such, with a code and never event text.
+ * An unknown item changes nothing. The archive is asked after the store is closed.
  */
-export const showCommand: CommandDescriptor<ItemCommandArgs, ShowReport> = Object.freeze({
+export const showCommand: CommandDescriptor<ShowArgs, ShowReport> = Object.freeze({
   name: 'show',
-  parse: parseItemArgs,
-  run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<ShowReport> => {
+  parse: parseShowArgs,
+  run: (p: ProjectRef, args: ShowArgs, options?: CommandOptions): ShellResult<ShowReport> => {
     const deps = depsOf(options);
     const read = withStore(p, deps, (store, deadline) => readItem(store, args.itemId, deadline), 'read');
-    return read.ok ? ok(buildShow(read.value.item, resolveCitations(p, read.value.citations, deps))) : read;
+    if (!read.ok) return read;
+    if ('item' in read.value) return ok(buildShow(read.value.item, resolveCitations(p, read.value.citations, deps)));
+    const { id, fields, graveId, removedAtMs, reason, replaces, citations } = read.value;
+    return ok({ item: { id, state: 'buried', ...fields }, grave: { id: graveId, removedAtMs, reason, replaces },
+      citations: resolveCitations(p, { total: citations.length, shown: citations }, deps).shown, moreCitations: 0 });
   },
 });
 
@@ -272,17 +457,28 @@ export const purgeCommand: CommandDescriptor<ItemCommandArgs, PurgeCommandReport
 });
 
 function mutateItem(
-  store: Store, mutation: MutationName, itemId: ItemId, deps: CommandDeps, deadline: StoreDeadline,
+  p: ProjectRef, store: Store, mutation: MutationName, itemId: ItemRef, deps: CommandDeps, deadline: StoreDeadline,
 ): ShellResult<MutationReport> {
-  const state = withTx(store, { mode: 'read', deadline }, tx => readIdentity(tx, store));
+  const state = withTx(store, { mode: 'read', deadline }, tx => {
+    const identity = readIdentity(tx, store);
+    if (!identity.ok) return identity;
+    const ref = mutation === 'accept' && identity.value.enabled ? resolveItemRef(tx, itemId) : undefined;
+    const sources = ref?.ok === true ? replacementSourcesIn(tx, ref.value) : ok(null);
+    return sources.ok ? ok({ identity: identity.value, sources: sources.value, expectedItemId: ref?.ok ? ref.value : undefined }) : sources;
+  });
   if (!state.ok) return state;
-  const outcome = applyUserMutation(store, { mutation, itemId, nowMs: deps.now(), generation: state.value.generation }, deadline);
+  const { identity, sources, expectedItemId } = state.value;
+  const age = sources === null ? ok(undefined) : readReplacementAge(p, deps.archive, sources, identity.revision);
+  if (!age.ok) return age;
+  const outcome = applyUserMutation(store, { mutation, itemId, nowMs: deps.now(), generation: identity.generation,
+    ...(expectedItemId === undefined ? {} : { expectedItemId }),
+    ...(age.value === undefined ? {} : { replacementAge: age.value }) }, deadline);
   if (!outcome.ok) return outcome;
   // Also a mutation that found nothing to change brings the file in line, so a retry after a failed refresh repairs it.
   const refreshed = refreshIndexFile(store, deps, deadline);
   if (!refreshed.ok) return refreshed;
   const { item, changed, revision } = outcome.value;
-  return ok(Object.freeze({ itemId, mutation, state: item.state, pinned: item.pinned, changed, revision }));
+  return ok(Object.freeze({ itemId: item.id, mutation, state: item.state, pinned: item.pinned, changed, revision }));
 }
 
 /**
@@ -291,13 +487,13 @@ function mutateItem(
  * nothing. An unknown item is `NOT_FOUND`, a state that the rules do not allow is `CURATION_TRANSITION`, and a
  * disabled identity is `NOT_ACTIVE`: each changes nothing.
  */
-function mutationCommand(name: MutationName): CommandDescriptor<ItemCommandArgs, MutationReport> {
+function mutationCommand(name: MutationName): CommandDescriptor<NoteCommandArgs, MutationReport> {
   return Object.freeze({
     name,
-    parse: parseItemArgs,
-    run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<MutationReport> => {
+    parse: parseNoteArgs,
+    run: (p: ProjectRef, args: NoteCommandArgs, options?: CommandOptions): ShellResult<MutationReport> => {
       const deps = depsOf(options);
-      return withStore(p, deps, (store, deadline) => mutateItem(store, name, args.itemId, deps, deadline));
+      return withStore(p, deps, (store, deadline) => mutateItem(p, store, name, args.itemId, deps, deadline));
     },
   });
 }
@@ -321,33 +517,37 @@ export const restoreCommand = mutationCommand('restore');
  * that fails leaves the conflict as it is.
  */
 function conflictReport(
-  p: ProjectRef, itemId: ItemId, outcome: Extract<PromotionOutcome, { readonly kind: 'conflict' }>, deps: CommandDeps,
-): PromoteReport {
-  const dropped = dropAbsentIntent(p, itemId, deps);
-  return dropped.ok && dropped.value
+  p: ProjectRef, itemId: ItemId, outcome: Extract<PromotionOutcome, { readonly kind: 'conflict' }>, deps: CommandDeps, ref: ItemRef,
+): ShellResult<PromoteReport> {
+  const dropped = dropAbsentIntent(p, itemId, deps, ref);
+  if (!dropped.ok && dropped.error.code === 'CURATION_ITEM_AMBIGUOUS') return dropped;
+  return ok(dropped.ok && dropped.value
     ? Object.freeze({ kind: 'intent-dropped', itemId, path: outcome.path })
-    : Object.freeze({ kind: 'conflict', itemId, reason: outcome.reason, path: outcome.path });
+    : Object.freeze({ kind: 'conflict', itemId, reason: outcome.reason, path: outcome.path }));
 }
 
 function promoteReport(
-  p: ProjectRef, itemId: ItemId, outcome: PromotionOutcome, deps: CommandDeps,
-): PromoteReport {
+  p: ProjectRef, itemId: ItemId, outcome: PromotionOutcome, deps: CommandDeps, ref: ItemRef,
+): ShellResult<PromoteReport> {
   return outcome.kind === 'conflict'
-    ? conflictReport(p, itemId, outcome, deps)
-    : Object.freeze({ ...outcome, itemId });
+    ? conflictReport(p, itemId, outcome, deps, ref)
+    : ok(Object.freeze({ ...outcome, itemId }));
 }
 
-function promoteOnce(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<PromoteReport> {
-  const recovered: ShellResult<RecoveryOutcome> = recoverPromotion(p, itemId, deps);
+function promoteOnce(p: ProjectRef, itemId: ItemId, deps: CommandDeps, ref: ItemRef): ShellResult<PromoteReport> {
+  const recovered: ShellResult<RecoveryOutcome> = recoverPromotion(p, itemId, deps, ref);
   if (!recovered.ok) return recovered;
-  if (recovered.value.kind !== 'none') return ok(promoteReport(p, itemId, recovered.value, deps));
-  const promoted = promoteItem(p, itemId, deps);
-  return promoted.ok ? ok(promoteReport(p, itemId, promoted.value, deps)) : promoted;
+  if (recovered.value.kind !== 'none') return promoteReport(p, itemId, recovered.value, deps, ref);
+  const promoted = promoteItem(p, itemId, deps, ref);
+  return promoted.ok ? promoteReport(p, itemId, promoted.value, deps, ref) : promoted;
 }
 
 /** A promoted item leaves the index: the file follows the store once the promotion or its recovery ends. */
-function promote(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<PromoteReport> {
-  const report = promoteOnce(p, itemId, deps);
+function promote(p: ProjectRef, ref: ItemRef, deps: CommandDeps): ShellResult<PromoteReport> {
+  const id = isItemCode(ref) ? withStore(p, deps, (store, deadline) =>
+    withTx(store, { mode: 'read', deadline }, tx => resolveItemRef(tx, ref))) : ok(ref);
+  if (!id.ok) return id;
+  const report = promoteOnce(p, id.value, deps, ref);
   if (!report.ok) return report;
   const refreshed = withStore(p, deps, (store, deadline) => refreshIndexFile(store, deps, deadline));
   return refreshed.ok ? report : refreshed;
@@ -359,15 +559,15 @@ function promote(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<
  * that is gone is dropped (see `conflictReport`). Only an item with no recorded promotion starts a new one. The
  * report carries the full skill text. Nothing is staged in git.
  */
-export const promoteCommand: CommandDescriptor<ItemCommandArgs, PromoteReport> = Object.freeze({
+export const promoteCommand: CommandDescriptor<NoteCommandArgs, PromoteReport> = Object.freeze({
   name: 'promote',
-  parse: parseItemArgs,
-  run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<PromoteReport> =>
+  parse: parseNoteArgs,
+  run: (p: ProjectRef, args: NoteCommandArgs, options?: CommandOptions): ShellResult<PromoteReport> =>
     promote(p, args.itemId, depsOf(options)),
 });
 
 export const commands = Object.freeze({
-  status: statusCommand, show: showCommand, purge: purgeCommand,
+  status: statusCommand, list: listCommand, show: showCommand, purge: purgeCommand,
   pin: pinCommand, unpin: unpinCommand, retire: retireCommand, accept: acceptCommand, restore: restoreCommand,
   promote: promoteCommand,
 });

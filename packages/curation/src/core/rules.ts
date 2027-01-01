@@ -9,6 +9,8 @@ import type { TrustClass } from './session-entries.js';
 
 export const ITEM_STATES = Object.freeze(['candidate', 'active', 'deprecated', 'retired', 'promoted'] as const);
 export type ItemState = (typeof ITEM_STATES)[number];
+export const ITEM_LOOKS = ['none', 'ready', 'wait', 'kept'] as const;
+export type ItemLook = typeof ITEM_LOOKS[number];
 /** What the archive says about one event, beside its kind and agent. The model gives none of it. */
 export type EventFacts = {
   /** The trust class of its session. */
@@ -32,6 +34,8 @@ export type RuleItem = {
   readonly state: ItemState;
   readonly fields: ItemFields;
   readonly pinned: boolean;
+  readonly look?: ItemLook;
+  readonly replaces?: ItemId | null;
   readonly createdAtMs: number;
   readonly activeSinceMs: number | null;
   readonly sources: readonly ItemSource[];
@@ -72,12 +76,10 @@ const TRANSITIONS: Readonly<Record<ItemState, readonly ItemState[]>> = {
   retired: ['active'],
   promoted: [],
 };
-export const MAX_ACTIVE = 30;
+export const MAX_ACTIVE = 40;
 export const MAX_ACTIVE_PER_TYPE = 10;
 export const MAX_CANDIDATES = 50;
 export const MAX_SOURCE_SESSIONS = 20;
-/** The places that a pack of class 2 or 3 may fill. The rest stays for class 1. */
-export const MAX_WEAK_CANDIDATES = 25;
 export const MAX_WEAK_SOURCE_SESSIONS = 10;
 // Retention bounds of the store: versions per item, buried items, queued feedback rows, operation records
 // and the durable keys of sent signals.
@@ -125,7 +127,7 @@ function validCounts(counts: ItemCounts): boolean {
   return nonnegativeInteger(counts.candidates) && ITEM_TYPES.every(type => nonnegativeInteger(counts.active[type]));
 }
 
-/** True when the counts stay inside every cap: 30 active, 10 active per type and 50 candidates. */
+/** True when the counts stay inside the active and candidate caps. */
 export function withinCaps(counts: ItemCounts): boolean {
   return validCounts(counts) && counts.candidates <= MAX_CANDIDATES &&
     ITEM_TYPES.every(type => counts.active[type] <= MAX_ACTIVE_PER_TYPE) &&
@@ -175,10 +177,11 @@ export function isEligibleUser({ agent, kind }: Pick<ArchiveEvent, 'kind' | 'age
 }
 
 /** A message that the person typed: only a session of class 1 proves it. */
-const isTyped = ({ trust, mark }: EventFacts): boolean => trust === 1 && mark === 'typed';
+export const isTyped = ({ trust, mark }: Pick<EventFacts, 'trust' | 'mark'>): boolean => trust === 1 && mark === 'typed';
 
 /** A prompt that can speak for the person. A first prompt never does, and nothing of class 3. */
-const isStrong = ({ trust, mark }: EventFacts): boolean => trust !== 3 && (mark === 'typed' || mark === 'later');
+export const isStrong = ({ trust, mark }: Pick<EventFacts, 'trust' | 'mark'>): boolean =>
+  trust !== 3 && (mark === 'typed' || mark === 'later');
 
 /** The cited messages of a main user. The other cited events speak for no one. */
 const citedUsers = (evidence: readonly BoundCitation[]): readonly BoundCitation[] => evidence.filter(isEligibleUser);
@@ -207,15 +210,17 @@ export function linksOf(evidence: readonly BoundCitation[]): readonly SourceLink
     ({ sessionId, seq, facts: { trust, mark: isEligibleUser({ kind, agent }) ? mark : null, atMs } }));
 }
 
-/**
- * A change makes a note active in one of two cases. It cites strong prompts of two sources. Or it cites a typed
- * message and the note has two live sources, each of class 1 or with a stored strong prompt.
- */
-function canActivate(
-  sources: readonly ItemSource[], links: readonly SourceLink[], evidence: readonly BoundCitation[],
+/** A wish can use one typed message. Other notes need support from two sources. */
+export function hasSupport(
+  type: ItemType, sources: readonly ItemSource[], links: readonly SourceLink[], evidence: readonly BoundCitation[],
   sessions: ReadonlyMap<SessionId, SessionFacts>,
 ): boolean {
   const cited = citedUsers(evidence);
+  if (type === 'wish') {
+    const live = [...links, ...linksOf(evidence)].filter(({ sessionId }) => sessions.has(sessionId));
+    return live.some(({ facts }) => facts !== null && isTyped(facts)) ||
+      countSources(sessionsOf(live.filter(({ facts }) => facts !== null && isStrong(facts))), sessions) >= 2;
+  }
   if (countSources(sessionsOf(cited.filter(isStrong)), sessions) >= 2) return true;
   if (!cited.some(isTyped)) return false;
   const all = [...links, ...linksOf(evidence)];
@@ -262,33 +267,47 @@ function isOlder(
   return newest(strong.length > 0 ? strong : evidence) < newest(held);
 }
 
-function createItem(
-  id: ItemId, fields: ItemFields, evidence: readonly BoundCitation[], counts: ItemCounts, context: CuratorContext,
-): CurationResult<RuleItem> {
-  const sources = extendSources([], evidence);
-  if (!sources.ok) return sources;
-  const { nowMs, sessions } = context;
-  const state = canActivate(sources.value, [], evidence, sessions) && hasActivePlace(fields.type, counts)
-    ? 'active' : 'candidate';
-  const places = isWeakPack(evidence) ? MAX_WEAK_CANDIDATES : MAX_CANDIDATES;
-  if (state === 'candidate' && counts.candidates >= places) return curationErr('CURATION_CANDIDATE_FULL');
-  return ok({ id, fields: { ...fields }, sources: sources.value, state, pinned: false,
-    createdAtMs: nowMs, activeSinceMs: state === 'active' ? nowMs : null });
+/** Compare the newest support of each note. All live links of the replacement count. */
+export function replacementIsOlder(
+  previous: readonly SourceLink[], proposed: readonly SourceLink[], contradicting: readonly SessionId[],
+): boolean {
+  const against = new Set(contradicting);
+  const own = proposed.flatMap(({ facts }) => facts !== null && isStrong(facts) ? [facts] : []);
+  const supports = own.some(isTyped) ? isTyped : isStrong;
+  const held = previous.flatMap(({ sessionId, facts }) => !against.has(sessionId) && facts !== null && supports(facts) ? [facts] : []);
+  return newest(own) < newest(held);
 }
 
-function supersede(
-  item: RuleItem, fields: ItemFields, evidence: readonly BoundCitation[], context: CuratorContext,
+function createItem(
+  id: ItemId, fields: ItemFields, evidence: readonly BoundCitation[], context: CuratorContext,
+  original: RuleItem | null = null, copySources = false,
+): CurationResult<RuleItem> {
+  const copied = copySources ? original?.sources ?? [] : [];
+  const sources = extendSources(copied, evidence);
+  if (!sources.ok) return sources;
+  const { nowMs, sessions, counts } = context;
+  if (counts.candidates >= MAX_CANDIDATES) return curationErr('CURATION_CANDIDATE_FULL');
+  const ready = hasSupport(fields.type, sources.value, copySources ? context.links : [], evidence, sessions);
+  return ok({ id, fields: { ...fields }, sources: sources.value, state: 'candidate', pinned: false,
+    createdAtMs: nowMs, activeSinceMs: null, look: ready ? 'ready' : 'none', replaces: original?.id ?? null });
+}
+
+function proposeReplacement(
+  item: RuleItem, fields: ItemFields, evidence: readonly BoundCitation[], context: CuratorContext, copySources: boolean,
 ): CurationResult<CuratorChange> {
-  const { counts, newItemId, nowMs } = context;
+  const { newItemId } = context;
   if (newItemId === undefined || newItemId === item.id) return curationErr('CURATION_SCHEMA');
-  const original = move(item, 'deprecated', nowMs);
-  if (!original.ok) return original;
-  const type = item.fields.type;
-  if (counts.active[type] === 0) return curationErr('CURATION_SCHEMA');
-  const remaining = { ...counts, active: { ...counts.active, [type]: counts.active[type] - 1 } };
-  const replacement = createItem(newItemId, fields, evidence, remaining, context);
-  return replacement.ok
-    ? ok({ item: original.value, replacement: replacement.value, evidence, signalled: evidence }) : replacement;
+  const replacement = createItem(newItemId, fields, evidence, context, item, copySources);
+  return replacement.ok ? ok({ item, replacement: replacement.value, evidence, signalled: evidence }) : replacement;
+}
+
+function lookAfterEvidence(item: RuleItem, evidence: readonly BoundCitation[], context: CuratorContext): ItemLook {
+  const look = item.look ?? 'none';
+  if (item.state !== 'candidate' && (item.pinned || look !== 'wait')) return look;
+  if (look !== 'none' && look !== 'wait') return look;
+  if (look === 'wait' && !evidence.some(cite => !context.links.some(link =>
+    cite.sessionId === link.sessionId && cite.seq === link.seq))) return look;
+  return hasSupport(item.fields.type, item.sources, context.links, evidence, context.sessions) ? 'ready' : look;
 }
 
 function applyToItem(
@@ -319,25 +338,23 @@ function applyToItem(
   if (context.mode === 'extract' && (rewrite || kind === 'contradicted') && isOlder(item, evidence, context)) {
     return refused('CURATION_EVIDENCE', 'rule-older');
   }
+  if (delta.kind === 'supersede') return proposeReplacement(item, delta.fields, evidence, context, false);
+  if (delta.kind === 'patch' && item.state === 'active') {
+    return proposeReplacement(item, { ...item.fields, ...delta.fields }, evidence, context, true);
+  }
   const sources = extendSources(item.sources, evidence);
   if (!sources.ok) return sources;
   const updated = { ...item, sources: sources.value };
   const changed = (next: RuleItem): CurationResult<CuratorChange> => ok({ item: next, evidence, signalled });
   switch (delta.kind) {
-    case 'supersede':
-      return supersede(updated, delta.fields, evidence, context);
     case 'retire': {
       const retired = move(updated, 'retired', context.nowMs);
       return retired.ok ? changed(retired.value) : retired;
     }
     case 'patch':
-      return changed({ ...updated, fields: { ...item.fields, ...delta.fields } });
-    case 'reinforce': {
-      if (item.state === 'active' || !canActivate(sources.value, context.links, evidence, context.sessions) ||
-        !hasActivePlace(item.fields.type, context.counts)) return changed(updated);
-      const activated = move(updated, 'active', context.nowMs);
-      return activated.ok ? changed(activated.value) : activated;
-    }
+      return changed({ ...updated, fields: { ...item.fields, ...delta.fields }, look: lookAfterEvidence(updated, evidence, context) });
+    case 'reinforce':
+      return changed({ ...updated, look: lookAfterEvidence(updated, evidence, context) });
     case 'applied':
     case 'contradicted':
       return changed(updated);
@@ -356,7 +373,7 @@ export function applyCuratorDelta(
   if (!evidence.ok) return evidence;
   if (delta.kind === 'add') {
     if (item !== null || context.newItemId === undefined) return curationErr('CURATION_SCHEMA');
-    const created = createItem(context.newItemId, delta.fields, evidence.value, context.counts, context);
+    const created = createItem(context.newItemId, delta.fields, evidence.value, context);
     return created.ok ? ok({ item: created.value, evidence: evidence.value, signalled: evidence.value }) : created;
   }
   // A session that is not to be trusted can only add a note.
@@ -366,8 +383,70 @@ export function applyCuratorDelta(
   return applyToItem(delta, item, evidence.value, context);
 }
 
+export type LookVerdict =
+  | { readonly kind: 'keep' | 'wait' }
+  | { readonly kind: 'repair'; readonly fields: Partial<Omit<ItemFields, 'type'>> }
+  | { readonly kind: 'drop'; readonly reason: string };
+
+export interface Approval {
+  readonly item: RuleItem;
+  readonly deprecated?: readonly RuleItem[];
+  readonly reason?: string;
+}
+
+export interface ReplacementCheck {
+  readonly original: RuleItem | null;
+  readonly older: boolean | undefined;
+}
+
 function activate(item: RuleItem, counts: ItemCounts, nowMs: number): CurationResult<RuleItem> {
-  return hasActivePlace(item.fields.type, counts) ? move(item, 'active', nowMs) : curationErr('CURATION_LIMIT');
+  return hasActivePlace(item.fields.type, counts) ? move({ ...item, look: 'kept' }, 'active', nowMs) : curationErr('CURATION_LIMIT');
+}
+
+export function freeActivePlace(counts: ItemCounts, item: RuleItem): CurationResult<ItemCounts> {
+  const type = item.fields.type;
+  return item.state !== 'active' || counts.active[type] < 1 ? curationErr('CURATION_SCHEMA')
+    : ok({ ...counts, active: { ...counts.active, [type]: counts.active[type] - 1 } });
+}
+
+/** An approval checks the same place, pin and age for a look and for a person. */
+export function approveCandidate(
+  item: RuleItem, counts: ItemCounts, nowMs: number, replacement: ReplacementCheck,
+): CurationResult<Approval> {
+  if (!nonnegativeInteger(nowMs) || !validCounts(counts)) return curationErr('CURATION_SCHEMA');
+  if (item.state !== 'candidate') return curationErr('CURATION_TRANSITION');
+  if (item.replaces == null) {
+    const approved = activate(item, counts, nowMs);
+    return approved.ok ? ok({ item: approved.value }) : approved;
+  }
+  const { original, older } = replacement;
+  if (original === null || original.state !== 'active') return ok({ item: { ...item, replaces: null, look: 'wait' } });
+  if (original.id !== item.replaces) return curationErr('CURATION_SCHEMA');
+  if (original.pinned) return curationErr('CURATION_PINNED');
+  if (older !== false) return refused('CURATION_EVIDENCE', 'rule-older');
+  const room = freeActivePlace(counts, original);
+  if (!room.ok) return room;
+  const approved = activate(item, room.value, nowMs);
+  return approved.ok ? ok({ item: approved.value, deprecated: [{ ...original, state: 'deprecated' }] }) : approved;
+}
+
+export function applyLook(
+  item: RuleItem, verdict: LookVerdict, counts: ItemCounts, nowMs: number, replacement: ReplacementCheck,
+): CurationResult<Approval> {
+  if (!nonnegativeInteger(nowMs) || !validCounts(counts)) return curationErr('CURATION_SCHEMA');
+  if (item.pinned) return curationErr('CURATION_PINNED');
+  if ((item.state !== 'candidate' && item.state !== 'active') || item.look !== 'ready') {
+    return curationErr('CURATION_TRANSITION');
+  }
+  if (verdict.kind === 'wait') return ok({ item: { ...item, look: 'wait' } });
+  if (verdict.kind === 'drop') return ok({ item: { ...item, state: 'retired' }, reason: verdict.reason });
+  const changed = verdict.kind === 'repair' ? { ...item, fields: { ...item.fields, ...verdict.fields } } : item;
+  if (changed.state === 'active') return ok({ item: { ...changed, look: 'kept' } });
+  const approved = approveCandidate(changed, counts, nowMs, replacement);
+  if (!approved.ok && approved.error.code === 'CURATION_EVIDENCE' && replacement.older === true) {
+    return ok({ item: { ...item, look: 'wait' } });
+  }
+  return approved;
 }
 
 export function applyUserAction(
@@ -376,7 +455,8 @@ export function applyUserAction(
   if (!nonnegativeInteger(nowMs) || !validCounts(counts)) return curationErr('CURATION_SCHEMA');
   switch (action) {
     case 'accept':
-      return item.state === 'candidate' ? activate(item, counts, nowMs) : curationErr('CURATION_TRANSITION');
+      return item.state === 'candidate' && item.replaces == null
+        ? activate(item, counts, nowMs) : curationErr('CURATION_TRANSITION');
     case 'restore':
       return item.state === 'deprecated' || item.state === 'retired'
         ? activate(item, counts, nowMs) : curationErr('CURATION_TRANSITION');

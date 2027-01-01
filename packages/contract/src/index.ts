@@ -31,3 +31,4 @@ export {
   parseShowParams, parseSideFile, parseSrc, parseState, parseTombstone, parseWorkerPid,
 } from './parse.js';
 export type { Doctor, ForgetParticipant, HookHandler, Install, PurgeParticipant, Uninstall } from './lifecycle.js';
+export { cleanTerminalText, escapeTerminalJson } from './terminal.js';

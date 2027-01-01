@@ -8,8 +8,8 @@ Each agent can search the whole history of the project, also the sessions of oth
 
 In a Git project, `init` turns the curator on. One call sends at most 40,000 characters:
 
-- Your messages, the answers of the agent and the summaries of the main session. The curator sends no tool calls, no tool results and no events of subagents. Each excerpt also has its time and the name of the agent.
-- The type, title and one-line text of notes that exist.
+- For a new extract: your messages, summaries and the last available answer of each turn in the main session. The second look and review can read the cited evidence. The curator sends no tool calls, tool results or events of subagents.
+- Information about notes that exist, such as their kind, title and one-line text.
 
 Claude Code makes each call, so Anthropic gets the excerpts, also those of the other agents. The curator sends excerpts to no other company. To stop this for one agent in a project, see [Leave out an agent](#leave-out-an-agent).
 

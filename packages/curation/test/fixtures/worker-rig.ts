@@ -5,6 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { NAMES, err, ok, parseAgentId, parseCitation } from '@internal/contract';
 import type { Citation, ErrorCode, SessionId } from '@internal/contract';
+import { costsNoSlot, costsNothing } from '../../src/core/daily-budget.js';
+import { UNKNOWN_USAGE } from '../../src/core/envelope.js';
 import { curationErr } from '../../src/core/errors.js';
 import { INSTALL_RECORD_NAME, encodeInstallRecord } from '../../src/core/install.js';
 import type { CurationErrorCode, ShellResult } from '../../src/core/errors.js';
@@ -23,6 +25,7 @@ import { createWorkerDeps, runWorker } from '../../src/shell/worker.js';
 import type { WorkerArchive, WorkerDeps, WorkerOutcome } from '../../src/shell/worker.js';
 import type { ScanLimits } from '../../src/shell/worker-scan.js';
 import { stoppedClock } from './busy.js';
+import { makeFormat1 } from './schema-v1.js';
 import { createTestProject } from './env.js';
 import type { TestProject } from './env.js';
 import { createRecordWriter, sessionId } from './real-archive.js';
@@ -59,9 +62,11 @@ const stopped = async (): Promise<ShellResult<void>> => ok(undefined);
 export const answer = (make: (request: CuratorRequest) => readonly CuratorDelta[]): Behaviour =>
   request => ({ result: Promise.resolve(ok(make(request))), stop: stopped });
 
-/** A child that fails with `code`. */
-export const fail = (code: CurationErrorCode): Behaviour =>
-  () => ({ result: Promise.resolve(curationErr(code)), stop: stopped });
+/** A child that fails with `code` and has no token counts. */
+export const fail = (code: CurationErrorCode): Behaviour => request => {
+  if (costsNothing(code, UNKNOWN_USAGE)) request.refund?.(costsNoSlot(code, UNKNOWN_USAGE));
+  return { result: Promise.resolve(curationErr(code)), stop: stopped };
+};
 
 /** A child that fails with a code of the archive contract. */
 export const failArchive = (code: ErrorCode): Behaviour =>
@@ -160,7 +165,7 @@ export function contradicted(itemId: ItemId, citations: readonly Citation[]): Cu
 // ---- the archive port with counters ----
 
 const PORT_KEYS = [
-  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'copyGroups', 'guardPath', 'listDeletions',
+  'appendFeedback', 'checkActiveProject', 'checkClaudeDir', 'copyGroups', 'currentCursor', 'guardPath', 'listDeletions',
   'listRecentSessions', 'listSessions', 'projectFolders', 'readAnchorSibling', 'readEvents', 'removeAnchorSibling',
   'resolveCitation', 'scanSecrets', 'sessionOrigins', 'writeAnchorSibling',
 ] as const satisfies readonly (keyof WorkerArchive)[];
@@ -225,6 +230,7 @@ export function fakeTimers(): FakeTimers {
 }
 
 export interface RigOptions {
+  readonly format1?: boolean;
   readonly recordUsage?: false;
   readonly archive?: Partial<WorkerArchive>;
   readonly limits?: Partial<ScanLimits>;
@@ -268,8 +274,8 @@ const ALL_STATES = ['candidate', 'active', 'deprecated', 'retired', 'promoted'] 
 export function createRig(options: RigOptions = {}): Rig {
   const project = createTestProject();
   const writer = createRecordWriter(project.project);
-  const created = good(createStore(project.project, { deadline: LIMIT }));
-  closeStore(created);
+  if (options.format1 === true) makeFormat1(project.curationDir, project.project.projectId);
+  else closeStore(good(createStore(project.project, { deadline: LIMIT })));
   // The fake child starts no file, so the record names one that does not exist.
   if (options.runner !== false) {
     const record = encodeInstallRecord({ path: '/opt/tool/claude', dev: '1', ino: '1' });
@@ -286,10 +292,14 @@ export function createRig(options: RigOptions = {}): Rig {
   let suffixes = 0;
 
   const curator = (request: CuratorRequest): CuratorRun => {
-    const allowed = request.checkLaunch('structured');
+    const allowed = request.checkLaunch();
     if (!allowed.ok) return { result: Promise.resolve(allowed), stop: stopped };
     requests.push(request);
-    const child = (queue.shift() ?? answer(() => []))(request);
+    const scripted = queue.shift();
+    const child = scripted !== undefined ? scripted(request) : {
+      result: Promise.resolve(request.batch.mode === 'check' ? ok({ mode: 'check' as const, verdicts: new Map() }) : ok([])),
+      stop: stopped,
+    };
     const result = child.result.then(reply => {
       if (options.recordUsage !== false && allowed.value !== undefined && request.canRecord?.() !== false &&
           (reply.ok || reply.error.code !== 'CURATION_STALE')) {
