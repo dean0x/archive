@@ -97,9 +97,9 @@ The curator refuses a note for one of these reasons:
 
 The last reason is not a fault of the answer. Such a change stays out, and the rest of the answer is saved. The curator does not try it again, also when no other note stays.
 
-From Claude Code 2.1.354, the curator asks for its answer in a fixed JSON form, with up to three turns. With an older version, it reads the answer as text. It then accepts one JSON object, also in a code fence or with text on other lines.
+Claude Code reads the input once and gives a text answer in one turn. The curator accepts one JSON object, also in a code fence or with text on other lines. Codex uses its strict answer form.
 
-If all notes of an answer are refused, and one of them for another reason, the call counts as failed. The curator tries that part of the session again after one hour, and then after six hours. After the third refused answer in a row, it skips that part. A part of a session of [class 2 or 3](#sessions-of-other-agents) is skipped after the first refused answer.
+A failed paid try waits one hour, then six hours. After the third paid fault, the curator sets the work aside. A weak extract that gets a bad answer is set aside after the first paid fault. A sign-out or account usage limit does not use a try.
 
 To see the reason, run one of these commands:
 
@@ -117,18 +117,12 @@ The calls use your Claude Code account. `archive doctor` shows the calls and the
 |---|---|
 | Calls | One in 30 minutes for each project |
 | Input from your sessions and notes | 40,000 characters for each call |
-| Measured input for each call in the JSON form | 15,994 to 18,565 tokens |
-| Measured input for one call with a corrected form | 34,413 tokens |
 
 If usage is unknown or a used slot has no log entry, the report counts the estimate for a full pack. A sign-out with no token count or zero tokens uses no call and no tokens of the day.
 
 A damaged line in the call log does not stop the curator. It counts as a full pack for today only if it can be from today. It can not be from today if a later line has an earlier day, or if the file was last changed on another day. A damaged line and a used slot with no log entry can be the same call, so the worker counts the larger of the two numbers. If a log file cannot be read, `status` and `doctor` name the file.
 
-A call that fails to start after the worker marks its slot still counts as a full pack, because this is the careful side.
-
-The estimate counts one token per two characters of input, the system prompt and the reply schema, when applicable. It adds 6,000 output tokens per request. It counts two requests for a fixed JSON form and one for text. This is an estimate, not a cap on the model's actual output or turns.
-
-The measurements come from [pull request 25](https://github.com/dean0x/archive/pull/25), with `claude-haiku-5-5` and made-up sessions. The JSON form uses about 2,000 more input tokens than the text form, because most calls use two turns.
+The estimate counts one token per two characters of input and adds 6,000 output tokens. It is not a limit.
 
 ## Read the notes
 

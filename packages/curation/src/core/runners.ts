@@ -6,7 +6,7 @@ import type { ShellResult } from './errors.js';
 import { MIN_CLAUDE_VERSION, answerFormOf, parseVersion } from './install.js';
 import type { AnswerForm } from './install.js';
 import { parseCuratorModel } from './model.js';
-import { REPLY_SCHEMA, STRICT_REPLY_SCHEMA } from './reply-schema.js';
+import { STRICT_REPLY_SCHEMA } from './reply-schema.js';
 import type { RunnerAgent } from './runner-record.js';
 
 // The table of the programs that can write the lessons. A row holds every fact of one program that the model call
@@ -15,7 +15,6 @@ import type { RunnerAgent } from './runner-record.js';
 
 /** What the arguments of one model call are made of. */
 export interface RunnerCall {
-  readonly form: AnswerForm;
   /** The model of the project, else the default of the row. Absent: the program chooses. */
   readonly model: string | undefined;
   /** The provider of the model, for a program that asks for one. */
@@ -84,12 +83,13 @@ export interface Runner extends RunnerDraft {
 
 // ---- Claude Code ----
 
-const argvOf = (maxTurns: string): readonly string[] => [
+/** Claude reads its input on stdin and has one turn. */
+export const CURATOR_ARGV: readonly string[] = Object.freeze([
   '-p',
   '--system-prompt', SYSTEM_PROMPT,
   '--tools', '',
   '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-  '--max-turns', maxTurns,
+  '--max-turns', '1',
   '--settings', '{"disableAllHooks":true}',
   '--setting-sources', 'user',
   '--safe-mode',
@@ -98,24 +98,7 @@ const argvOf = (maxTurns: string): readonly string[] => [
   '--disable-slash-commands',
   '--no-session-persistence',
   '--output-format', 'json',
-];
-
-/**
- * The arguments of the model call of Claude Code on the `text` way. The fixed instructions are the system prompt; the
- * events of the archive reach the model only as JSON on stdin. No tool, a strict empty MCP config, one turn, no hook,
- * user settings only, every permission prompt denied, no slash command and no stored session. `--bare` is not used.
- */
-export const CURATOR_ARGV: readonly string[] = Object.freeze(argvOf('1'));
-
-/**
- * The arguments of each way. The `structured` way adds the form of the answer and allows three turns, so that `claude`
- * can ask the model to correct a refused form. There is no tool, so another turn can only be such a correction. A good
- * answer uses two turns. With a limit of two, one refused form fails the call, and the next call costs the same again.
- */
-const CLAUDE_ARGV: Readonly<Record<AnswerForm, readonly string[]>> = Object.freeze({
-  text: CURATOR_ARGV,
-  structured: Object.freeze([...argvOf('3'), '--json-schema', JSON.stringify(REPLY_SCHEMA)]),
-});
+]);
 
 /**
  * `claude auth status` prints JSON. Only exit 1 with `"loggedIn": false` says that no one is signed in. The output can
@@ -140,7 +123,7 @@ export const CLAUDE_CODE: Runner = Object.freeze({
   minVersion: MIN_CLAUDE_VERSION,
   versionOf: parseVersion,
   formOf: answerFormOf,
-  args: ({ form, model }: RunnerCall) => ok(model === undefined ? CLAUDE_ARGV[form] : [...CLAUDE_ARGV[form], '--model', model]),
+  args: ({ model }: RunnerCall) => ok(model === undefined ? CURATOR_ARGV : [...CURATOR_ARGV, '--model', model]),
   answerSchema: null,
   defaultModel: null,
   env: Object.freeze({
@@ -152,7 +135,6 @@ export const CLAUDE_CODE: Runner = Object.freeze({
   // A model call shows a sign-out in its answer. Only a choice asks first.
   choiceCheck: Object.freeze({ args: Object.freeze(['auth', 'status']), signedOut: claudeSignedOut }),
   output: Object.freeze({ isToolLine: () => false, read: readEnvelope }),
-  // The last day of the measured calls that the daily estimate comes from.
   liveTested: '2026-12-28',
 });
 

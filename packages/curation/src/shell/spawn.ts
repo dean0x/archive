@@ -12,7 +12,7 @@ import { logCuratorCall } from './errlog.js';
 import { curationErr, refusalsIn, refused } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { versionAtLeast } from '../core/install.js';
-import type { AnswerForm, InstallRecord } from '../core/install.js';
+import type { InstallRecord } from '../core/install.js';
 import type { Refusals } from '../core/refusal.js';
 import { CLAUDE_CODE, CURATOR_ARGV } from '../core/runners.js';
 import type { Runner, RunnerCall, SignInCheck, StatusCommand } from '../core/runners.js';
@@ -197,7 +197,7 @@ export interface CuratorDeps {
 export interface CuratorRequest {
   readonly p: ProjectRef;
   /** Admit the call before spawn. A worker gives the same timestamp to the slot and the call log. */
-  readonly checkLaunch: (form: AnswerForm) => ShellResult<string | void>;
+  readonly checkLaunch: () => ShellResult<string | void>;
   /** Check the grant again just before the call log write. */
   readonly canRecord?: () => boolean;
   /** Free the slot of a call that cost nothing. It runs after the call log line is written. */
@@ -333,13 +333,11 @@ function start(request: CuratorRequest, deps: Resolved): ShellResult<Started & {
   const source = deps.env();
   const base = baseEnv(request.p, deps.archive, source, runner.env.configDirVariable);
   if (!base.ok) return base;
-  const form = runner.formOf(version);
   const asked = { model: model.value ?? runner.defaultModel ?? undefined, provider: deps.provider };
   return withUmask(PRIVATE_UMASK, () => {
     const folder = openFolder(request.p, source, deps);
     if (!folder.ok) return folder;
-    const call = { form, ...asked };
-    const started = launch(trusted.value.path, folder.value, base.value, call, deps, () => request.checkLaunch(form));
+    const started = launch(trusted.value.path, folder.value, base.value, asked, deps, request.checkLaunch);
     if (!started.ok) {
       removeWorkFolder(folder.value.path, folder.value.identity);
       return started;

@@ -5,15 +5,11 @@ import { withoutOptionalNulls } from './reply-schema.js';
 
 // The readers of the output of each model program. They share the words of a failure and the token counts.
 
-// `claude -p --output-format json` prints one JSON object. The model text is its `result` field. A call with a fixed
-// answer form also has the answer as an object in `structured_output`. A failure shows as an error flag, an error
-// subtype, a refusal stop reason or a failing exit, and its words name the cause. The words are read only on a failure
-// path, so a lesson that mentions a limit or a login is never mistaken for one.
+// `claude -p --output-format json` prints one object. Its `result` field holds the model text.
+// Read failure words only when an error flag, subtype, refusal or exit code shows a failure.
 const SIGNED_OUT = /invalid api key|please run \/login|not (?:logged|signed) in|authentication_error|oauth token has expired/iu;
 const USAGE_LIMIT = /usage limit|hit your limit|limit reached|rate[ _]limit|too many requests/iu;
 const MAX_TURNS_SUBTYPE = 'error_max_turns';
-/** The model did not give an answer in the fixed form, after the corrections that `claude` asked for. */
-const FORM_RETRIES_SUBTYPE = 'error_max_structured_output_retries';
 const REFUSAL_STOP = 'refusal';
 
 const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
@@ -37,27 +33,14 @@ function failureOf(words: string): ShellResult<never> {
 
 const noAnswerText = (): ShellResult<never> => refused('CURATION_SCHEMA', 'answer-envelope');
 
-/**
- * The answer of a good call as one text, so the strict check is the same for both ways: the object of the fixed form
- * when there is one, else the model text. An object that cannot be written back is no answer.
- */
-function answerOf({ structured_output: form, result }: Readonly<Record<string, unknown>>): ShellResult<string> {
-  if (!isObject(form)) return typeof result === 'string' ? ok(result) : noAnswerText();
-  try {
-    return ok(JSON.stringify(form));
-  } catch {
-    return noAnswerText();
-  }
-}
-
 function resultOf(body: Readonly<Record<string, unknown>> | undefined, stdout: string, exitCode: number | null): ShellResult<string> {
   if (body === undefined) return exitCode === 0 ? noAnswerText() : failureOf(stdout);
   const { subtype, stop_reason: stopReason, is_error: isError, result } = body;
   if (stopReason === REFUSAL_STOP) return curationErr('CURATION_REFUSED');
   if (subtype === MAX_TURNS_SUBTYPE) return curationErr('CURATION_MAX_TURNS');
-  if (subtype === FORM_RETRIES_SUBTYPE) return refused('CURATION_SCHEMA', 'answer-retries');
   const failed = isError === true || exitCode !== 0 || (typeof subtype === 'string' && subtype.startsWith('error'));
-  return failed ? failureOf(typeof result === 'string' ? result : '') : answerOf(body);
+  if (failed) return failureOf(typeof result === 'string' ? result : '');
+  return typeof result === 'string' ? ok(result) : noAnswerText();
 }
 
 export interface TokenUsage {

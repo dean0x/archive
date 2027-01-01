@@ -159,6 +159,7 @@ describe('the status command', () => {
     expect(report).toEqual({
       installed: true, enabled: true, generation: 1, revision: expect.any(Number), curator: { state: 'none' },
       dailyUsage: { calls: 0, tokens: 0 },
+      waitingText: { chars: 0, oldestMs: null },
       items: {
         total: 4,
         byState: {

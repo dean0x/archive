@@ -5,7 +5,7 @@ import { NAMES, err, ok } from '@internal/contract';
 import type { ErrorCode, FeedbackInput, SessionId } from '@internal/contract';
 import { describe, expect, it, vi } from 'vitest';
 import { DEVFLOW_CONFIG_FILE, DEVFLOW_DIR } from '../src/core/devflow-config.js';
-import { FULL_PACK_TOKEN_ESTIMATE as FULL, estimateCallTokens } from '../src/core/daily-budget.js';
+import { FULL_PACK_TOKEN_ESTIMATE as FULL } from '../src/core/daily-budget.js';
 import type { PackedBatch } from '../src/core/curator-io.js';
 import { INDEX_FILE } from '../src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
@@ -2249,7 +2249,7 @@ describe('AC-19 the review run', () => {
 
   it('parks no range when a review fails three times and starts the interval again', async () => {
     const rig = createRig();
-    rig.seed(2, 3);
+    for (const n of [1, 2]) rig.writer.capture(sessionId(n), recentPrompts(rig, texts('Rule', 3)));
     storeWrites(rig, { items: [alpha()] });
     rig.script(fail('CURATION_SCHEMA'), fail('CURATION_SCHEMA'), fail('CURATION_SCHEMA'));
 
@@ -2857,8 +2857,7 @@ describe('class 1 goes out in the same run with and without sessions of class 2'
     let weakCalls = 0;
     const model: Behaviour = request => {
       const batch = request.batch as PackedBatch;
-      const tokens = estimateCallTokens(batch.stdin.length, 'text');
-      priorTokens(rig, tokens, rig.time.now);
+      priorTokens(rig, 0, rig.time.now);
       if (batch.class === 1) {
         sent.push({ run, mode: batch.mode, cites: batch.citations.map(one => `${one.sessionId}#${one.seq}`) });
         return answer(() => [])(request);

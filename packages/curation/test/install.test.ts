@@ -1255,7 +1255,7 @@ describe('doctor', () => {
       .toMatchObject({ curator: 'CURATION_SCHEMA', lastAnswer: 'refused: the answer holds no complete JSON object' });
   });
 
-  it.each([['2.1.353', 'text'], ['2.1.354', 'structured']])('says that %s gets its answer the %s way', (number, answerForm) => {
+  it.each([['2.1.353', 'text'], ['2.1.354', 'text']])('says that %s gets its answer the %s way', (number, answerForm) => {
     const { env, claude } = installedProject();
 
     expect(reportOf(env, doctorDeps(claude.dir, { version: () => ok(number) }))).toMatchObject({ answerForm });

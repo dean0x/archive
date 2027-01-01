@@ -102,17 +102,11 @@ export function parseVersion(output: string): string | undefined {
 /** The oldest `claude` that curation launches: the lowest version on which the whole argument list was measured. */
 export const MIN_CLAUDE_VERSION = '2.1.286';
 
-/**
- * The oldest `claude` that curation asks for an answer in a fixed JSON form. An earlier version can report a success
- * with no answer, or lose the answer.
- */
-export const MIN_FORM_VERSION = '2.1.354';
-
 /** How a call gets its answer: `structured` in the fixed JSON form, `text` as the text of the model. */
 export type AnswerForm = 'structured' | 'text';
 
-export function answerFormOf(version: string): AnswerForm {
-  return versionAtLeast(version, MIN_FORM_VERSION) ? 'structured' : 'text';
+export function answerFormOf(_version: string): AnswerForm {
+  return 'text';
 }
 
 /**

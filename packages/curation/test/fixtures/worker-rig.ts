@@ -288,7 +288,7 @@ export function createRig(options: RigOptions = {}): Rig {
   let suffixes = 0;
 
   const curator = (request: CuratorRequest): CuratorRun => {
-    const allowed = request.checkLaunch('structured');
+    const allowed = request.checkLaunch();
     if (!allowed.ok) return { result: Promise.resolve(allowed), stop: stopped };
     requests.push(request);
     const child = (queue.shift() ?? answer(() => []))(request);
