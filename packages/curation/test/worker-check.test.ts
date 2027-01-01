@@ -1,4 +1,6 @@
-import { ok } from '@internal/contract';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { NAMES, ok } from '@internal/contract';
 import { expect, it } from 'vitest';
 import { MAX_INPUT_CHARS, parseCheckOutput, TRUNCATION_MARK } from '../src/core/curator-io.js';
 import { pinCommand } from '../src/shell/commands.js';
@@ -9,7 +11,7 @@ import { WATCHDOG_MS } from '../src/shell/worker.js';
 import { itemId, ruleItem } from './fixtures/curation-store.js';
 import { useHomeTrap } from './fixtures/env.js';
 import { sessionId } from './fixtures/real-archive.js';
-import { HOUR, LIMIT, MINUTE, answer, cite, createRig, fail, good, hang } from './fixtures/worker-rig.js';
+import { HOUR, LIMIT, MINUTE, answer, cite, createRig, fail, good, hang, startEnv } from './fixtures/worker-rig.js';
 import type { Behaviour, Rig } from './fixtures/worker-rig.js';
 
 useHomeTrap();
@@ -169,6 +171,39 @@ it('does not apply any verdict if a person changes a note after the pack', async
   expect(await rig.go()).toMatchObject({ status: 'stale' });
 
   expect(notes(rig).filter(({ state }) => state === 'active').map(({ id }) => id)).toEqual([itemId('active')]);
+});
+
+it('does not activate a note when consent ends after the pack', async () => {
+  const rig = createRig();
+  rig.seed(1, 1);
+  write(rig, [note('box')]);
+  const path = join(rig.project.root, 'fixture-consent.json');
+  const consent = (state: 'on' | 'off'): void => writeFileSync(path, JSON.stringify({
+    v: 1, all: true, bundle: '1.0.0',
+    projects: { [join(rig.project.root, NAMES.gitDir)]: { id: 'a'.repeat(32), state, at: '2000-01-01T00:00:00.000Z' } },
+  }), { mode: 0o600 });
+  consent('on');
+  rig.script(request => {
+    consent('off');
+    return checkReply()(request);
+  });
+
+  expect(await rig.go({ env: () => ({ ...startEnv(rig.project), [NAMES.consentFileEnv]: path }) })).toMatchObject({ status: 'stale' });
+  expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'ready' }]);
+});
+
+it('does not activate a note when a purge starts after the pack', async () => {
+  const rig = createRig();
+  rig.seed(1, 1);
+  write(rig, [note('box')]);
+  rig.script(request => {
+    rig.raw(db => db.prepare('INSERT INTO pending_purges (token, session_id, created_ms, confirmed) VALUES (?, ?, ?, 0)')
+      .run('pendingtoken'.padEnd(24, 'x'), source, rig.time.now));
+    return checkReply()(request);
+  });
+
+  expect(await rig.go()).toMatchObject({ status: 'stale', reason: 'CURATION_PURGE_PENDING' });
+  expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'ready' }]);
 });
 
 it('charges each note before the child starts and does not pay a fourth try after a crash', async () => {
