@@ -98,9 +98,9 @@ describe('item transitions and evidence', () => {
     expect(apply(add, null)).toMatchObject({ ok: true, value: { item: { state: 'candidate', look: 'ready' } } });
     const same = citation(1, 2);
     expect(apply({ ...add, citations: [first, same] }, null, batch([first, mainUser], [same, assistant])))
-      .toMatchObject({ ok: true, value: { item: { state: 'candidate' } } });
+      .toMatchObject({ ok: true, value: { item: { state: 'candidate', look: 'none' } } });
     expect(apply(add, null, batch([first, subUser], [second, assistant])))
-      .toMatchObject({ ok: true, value: { item: { state: 'candidate' } } });
+      .toMatchObject({ ok: true, value: { item: { state: 'candidate', look: 'none' } } });
     expect(apply(add, null, batch([first, mainUser], [citation(2, 2), assistant])))
       .toMatchObject(error('CURATION_EVIDENCE'));
   });
