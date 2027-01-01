@@ -867,6 +867,36 @@ describe('a session that came from another program', () => {
     expect(texts()).toHaveLength(2);
     expect(side().imported).toEqual([[1, 1]]);
   });
+
+  it('keeps no result of a tool that the table of Cline does not know, and keeps its call', async () => {
+    save([
+      clinePrompt('m00', 'Invented prompt.'),
+      clineAnswer('m01', [clineCall('t1', 'Bash', { command: './invented.sh', run_in_background: true })]),
+      clineUser('m02', [clineResult('t1', 'Command running in background with ID: b1234abcd')]),
+      clineAnswer('m03', [clineCall('t2', 'BashOutput', { bash_id: 'b1234abcd' })]),
+      clineUser('m04', [clineResult('t2', `KEY=${VALUE}`)]),
+      clineAnswer('m05', [clineText('Invented answer.')], {
+        metadata: { modelToolActivities: [{ toolName: 'lookup', input: { q: 'x' }, output: `KEY=${VALUE}` }] },
+      }),
+      clineAnswer('m06', [clineCall('t3', 'read_files', { files: [{ path: 'a.ts' }] })]),
+      clineUser('m07', [clineResult('t3', 'Invented code.')]),
+    ], imported('claude-code'));
+    await ingest();
+
+    expect(stored(VALUE)).toBe(false);
+    expect(texts().filter(text => text === NO_CALL_DROP)).toHaveLength(3);
+    expect(events().filter(event => event.kind === 'tool_use')).toHaveLength(4);
+    expect(texts()).toContain('Invented code.');
+  });
+
+  it('keeps the result of a tool that it does not know in a message from after the import', () => {
+    const rows = rowsOf([
+      clineAnswer('m01', [clineCall('t1', 'lookup', { q: 'x' })], { ts: ms(6) }),
+      clineUser('m02', [clineResult('t1', 'Invented finding.')], { ts: ms(6) }),
+    ], imported('claude-code'));
+
+    expect(told(rows)).toContain('tool_result|t1|Invented finding.');
+  });
 });
 
 describe('the store of a session', () => {

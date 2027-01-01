@@ -19,7 +19,7 @@ import {
 } from './rows.js';
 import type { RowLine } from './rows.js';
 import { isHomePath } from './table.js';
-import { fieldsOf } from './tools.js';
+import { fieldsOf, toolTableOf } from './tools.js';
 import type { Fields } from './tools.js';
 
 /**
@@ -441,6 +441,12 @@ function judgedText(call: Call | undefined, content: unknown, text: string, fold
   return call?.tool === 'search_codebase' && searchedListed(content, folder) ? LISTED_FILE_DROP : text;
 }
 
+/**
+ * True for the result of a tool that the table of Cline does not know, in an imported message: it is a tool of the other
+ * program, whose output nothing here can judge, such as the later output of a command.
+ */
+const unjudged = (message: Message, tool: string): boolean => message.foreign && !toolTableOf('cline').tools.has(tool);
+
 /** A result goes to the call of its id that waits. With more than one there, it can not be known, so it has no call. */
 function resultPartRows(reading: Reading, message: Message, part: Fields): readonly FormRow[] {
   const { tool_use_id: id, content } = part;
@@ -452,7 +458,8 @@ function resultPartRows(reading: Reading, message: Message, part: Fields): reado
   const { cwd } = reading.manifest;
   const given = givenOf(content, cwd);
   if (given === undefined) return unknown(message, 'cline.damaged', part);
-  const text = judgedText(call, content, given.text, cwd);
+  const text = call !== undefined && unjudged(message, call.tool)
+    ? NO_CALL_DROP : judgedText(call, content, given.text, cwd);
   return [
     ...resultRows(message.line, key, text, key), ...mediaRows(message.line, key, given.pictures, given.encoded),
   ];
@@ -502,7 +509,8 @@ function activityRows(reading: Reading, message: Message): readonly FormRow[] {
     const key = `activity:${id}:${at}`;
     const call = callRows('cline', message.line, key, toolName, input ?? {}, key);
     const given = output === undefined ? undefined : givenOf(output, reading.manifest.cwd);
-    return given === undefined ? call : [...call, ...resultRows(message.line, key, given.text, key)];
+    if (given === undefined) return call;
+    return [...call, ...resultRows(message.line, key, unjudged(message, toolName) ? NO_CALL_DROP : given.text, key)];
   });
 }
 
