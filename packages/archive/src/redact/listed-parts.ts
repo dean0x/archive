@@ -1,3 +1,4 @@
+import { openKeyLabel } from './engine.js';
 import { SESSION_PROGRAMS, namesSessionFile } from './late-output.js';
 import { LISTED_FILE_DROP, LISTED_STEMS, PROSE_WORD, isSecretFilePath } from './secret-files.js';
 
@@ -175,6 +176,31 @@ function searchLine(line: string, listed: Listed): FoundLine | undefined {
   return undefined;
 }
 
+/** True if a line starts with the path and then `-` or `=`, as a context line and a function line of a search do. */
+const isLineOf = (line: string, path: string): boolean =>
+  line.startsWith(path) && (line[path.length] === '-' || line[path.length] === '=');
+
+/**
+ * For each line, the listed path of a found line that it touches: only lines of the same path stand between them. One
+ * pass goes down and one goes up, and each keeps one path.
+ */
+function touchedPaths(lines: readonly string[], reads: readonly (FoundLine | undefined)[]): (string | undefined)[] {
+  const paths = new Array<string | undefined>(lines.length);
+  const step = (open: string | undefined, at: number): string | undefined => {
+    if (open !== undefined && isLineOf(lineAt(lines, at), open)) {
+      paths[at] ??= open;
+      return open;
+    }
+    // A found line has `:` after its path.
+    return reads[at]?.place.endsWith(':') === true ? reads[at].path : undefined;
+  };
+  let open: string | undefined;
+  for (let at = 0; at < lines.length; at += 1) open = step(open, at);
+  open = undefined;
+  for (let at = lines.length - 1; at >= 0; at -= 1) open = step(open, at);
+  return paths;
+}
+
 /**
  * True if the line `at` is a path that stands alone, with numbered lines below it. `opens` is true if a block starts
  * there: at the first line, after an empty line and after a part.
@@ -196,9 +222,15 @@ export function withoutListedParts(text: string, folder: string): string {
   const listed = listedIn(folder);
   const raw = text.split('\n');
   const lines = raw.map(line => line.replaceAll(TERMINAL_CODES, '').replace(/\r$/u, ''));
+  // A line that the cut wrote has no text left: it is the marker, or a place and the marker. The marker alone is no
+  // search line, also in a folder where each short path is listed.
+  const reads = lines.map(line => line === LISTED_FILE_DROP ? undefined : searchLine(line, listed));
+  const touched = touchedPaths(lines, reads);
   const out: string[] = [];
   // The first line after the listed part that is open.
   let partEnd = 0;
+  // The label of a private-key block that the removed text opens and does not close.
+  let key: string | undefined;
   let inDiff = false;
   // The path of the search line that was cut last, if it is the last line of the output.
   let cutPath: string | undefined;
@@ -214,7 +246,11 @@ export function withoutListedParts(text: string, folder: string): string {
   };
 
   for (const [at, line] of lines.entries()) {
-    if (at < partEnd) continue;
+    // Without its first line a key has no form that the redaction finds, so the cut goes on to its last line.
+    if (at < partEnd || key !== undefined) {
+      key = openKeyLabel(line, key);
+      continue;
+    }
     if (DIFF_START.test(line)) {
       // The marker directly below says that the part of this diff is cut.
       const cutBefore = lines[at + 1] === LISTED_FILE_DROP;
@@ -243,15 +279,16 @@ export function withoutListedParts(text: string, folder: string): string {
       drop(findEnd(lines, at + 1, foundEnd));
       continue;
     }
-    // A line that the cut wrote has no text left: it is the marker, or a place and the marker. It stays as it is, also
-    // in a folder where each short path is listed.
-    const search = line === LISTED_FILE_DROP ? undefined : searchLine(line, listed);
+    const read = reads[at];
+    const near = touched[at];
+    const search = near === undefined || near === read?.path ? read : { path: near, place: `${near}:` };
     const opens = at === 0 || lines[at - 1] === '' || out.at(-1) === LISTED_FILE_DROP;
     const heading = isHeading(lines, at, opens, listed);
     if (search === undefined || line.slice(search.place.length) === LISTED_FILE_DROP) keep(at);
-    else if (search.path !== cutPath) {
-      out.push(`${search.place}${LISTED_FILE_DROP}`);
+    else {
+      if (search.path !== cutPath) out.push(`${search.place}${LISTED_FILE_DROP}`);
       cutPath = search.path;
+      key = openKeyLabel(line, undefined);
     }
     if (heading) drop(findEnd(lines, at + 1, headingEnd));
   }

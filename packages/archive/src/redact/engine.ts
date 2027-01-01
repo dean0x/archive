@@ -98,10 +98,27 @@ function endsKeyLine(text: string, offset: number): boolean {
   return offset === text.length || /[\r\n]/.test(text.charAt(offset));
 }
 
+// The label and the dashes that close the first and the last line of a private-key block.
+const KEY_LABEL = String.raw`([a-z0-9_ -]{0,100}PRIVATE KEY(?: BLOCK)?)-----`;
+
+/**
+ * The label of the private-key block that is open after `text`, in lower case. `open` is the one that is open before it.
+ * An end line counts at each place of a line, where a search or a diff can put text before it.
+ */
+export function openKeyLabel(text: string, open: string | undefined): string | undefined {
+  let after = open;
+  for (const [, side = '', found = ''] of text.matchAll(new RegExp(`-----(BEGIN|END) ${KEY_LABEL}`, 'gi'))) {
+    const label = found.toLowerCase();
+    if (side.toUpperCase() === 'BEGIN') after ??= label;
+    else if (label === after) after = undefined;
+  }
+  return after;
+}
+
 /** The first valid BEGIN owns the block until its matching END, even if another BEGIN occurs inside it. */
 function keyBlocks(text: string, hit: ReportHit): void {
-  const labelAt = /-----BEGIN ([a-z0-9_ -]{0,100}PRIVATE KEY(?: BLOCK)?)-----/iy;
-  const endAt = /-----END ([a-z0-9_ -]{0,100}PRIVATE KEY(?: BLOCK)?)-----/iy;
+  const labelAt = new RegExp(`-----BEGIN ${KEY_LABEL}`, 'iy');
+  const endAt = new RegExp(`-----END ${KEY_LABEL}`, 'iy');
   let open: { start: number; label: string; body: number } | undefined;
   for (let from = 0; from < text.length; ) {
     const start = text.indexOf('-----', from);

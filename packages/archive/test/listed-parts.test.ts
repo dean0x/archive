@@ -216,6 +216,38 @@ describe('a search with no line numbers', () => {
     stays(['1. Open the app.', '2. Read the credentials.', 'credentials:', '  user: someone', 'credentials: none',
       'kind: Config', '- name: first', 'port: 8080']);
   });
+
+  it.each<[string, readonly string[], readonly string[]]>([
+    ['a context line after the found line', ['.env:CARD_NAME=a', '.env-CARD_PIN=words'], [`.env:${DROP}`]],
+    ['context lines before it', ['.env-CARD_PIN=words', '.env-more', '.env:CARD_NAME=a'], [`.env:${DROP}`]],
+    ['a function line', ['prod.tfvars=resource {', 'prod.tfvars:words'], [`prod.tfvars:${DROP}`]],
+    ['a function line with a number', ['prod.tfvars=3=words', 'prod.tfvars:9:words'], [`prod.tfvars:${DROP}`]],
+    ['a line next to a numbered found line', ['.env:3:words', '.env-words'], [`.env:3:${DROP}`]],
+    ['two files, one after the other', ['a/.env:x', 'a/.env-y', 'b/id_rsa-z', 'b/id_rsa:w'], [`a/.env:${DROP}`, `b/id_rsa:${DROP}`]],
+    ['two groups', ['.env-a', '.env:b', '--', '.env:c', '.env-d'], [`.env:${DROP}`, '--', `.env:${DROP}`]],
+    ['a line with no found line in its group', ['.env-words', '--', '.env:a'], ['.env-words', '--', `.env:${DROP}`]],
+    ['a normal file next to a listed one', ['.env:x', 'a.ts-text', 'a.ts:words', 'id_rsa:y'],
+      [`.env:${DROP}`, 'a.ts-text', 'a.ts:words', `id_rsa:${DROP}`]],
+    ['a revision', ['HEAD:.env:a', 'HEAD:.env-b'], [`HEAD:.env:${DROP}`]],
+  ])('takes the lines with no number of the file that was found: %s', (_name, lines, kept) => {
+    expect(cut(lines)).toEqual(kept);
+  });
+
+  const KIND = ['PRIVATE', 'KEY'].join(' ');
+  const [BEGIN, END] = [`-----BEGIN ${KIND}-----`, `-----END ${KIND}-----`];
+
+  it.each<[string, readonly string[], readonly string[]]>([
+    ['the next lines have no path', [`.env:KEY="${BEGIN}`, 'InventedBody', `${END}"`, 'done'], [`.env:${DROP}`, 'done']],
+    ['the block does not end', [`.env:${BEGIN}`, 'InventedBody', 'more'], [`.env:${DROP}`]],
+    ['the block ends in the line', [`.env:KEY=${BEGIN}\\nbody\\n${END}`, 'done'], [`.env:${DROP}`, 'done']],
+    ['an end of another kind follows', [`.env:-----BEGIN RSA ${KIND}-----`, END, 'more'], [`.env:${DROP}`]],
+    ['a heading part ends inside the block', ['.env', `1:${BEGIN}`, '', 'InventedBody', END, 'done'], ['.env', DROP, 'done']],
+    ['a part holds the block and its end', ['.env', `1:${BEGIN}`, '2:body', `3:${END}`, '', 'done'], ['.env', DROP, '', 'done']],
+    ['a diff ends inside the block', [diffLine('server.key'), '@@ -1 +1 @@', '-old', `+${BEGIN}`, '', 'InventedBody', END, 'done'],
+      [diffLine('server.key'), DROP, 'done']],
+  ])('takes a private key block to its end where %s', (_name, lines, kept) => {
+    expect(cut(lines)).toEqual(kept);
+  });
 });
 
 describe('a search with the path as a heading', () => {
@@ -384,6 +416,16 @@ describe('the time of the cut', () => {
 
     expect(performance.now() - start).toBeLessThan(500);
   });
+
+  it('is linear for many lines of different listed paths', () => {
+    const text = Array.from({ length: 100_000 }, (_, at) => `d${at >> 1}/.env${at % 2 === 0 ? ':' : '-'}words`).join('\n');
+    const start = performance.now();
+
+    const once = listedParts.withoutListedParts(text, FOLDER);
+
+    expect(performance.now() - start).toBeLessThan(2_000);
+    expect(once.includes('words')).toBe(false);
+  });
 });
 
 describe('each user of the cut', () => {
@@ -445,6 +487,35 @@ describe('each user of the cut', () => {
       expect(report.ok ? ok(true) : err(report.error.code)).toEqual(ok(true));
       expect(storedEvents(p, sessionId).at(-1)?.text).toBe(KEPT);
       expect(holds(VALUE)).toBe(false);
+    },
+  );
+
+  const KIND = ['PRIVATE', 'KEY'].join(' ');
+  // `rg -A`: the found line has `:` after the path, and a context line has `-`.
+  const KEY_SEARCH = [`certs/server.key:-----BEGIN ${KIND}-----`,
+    ...Array.from({ length: 6 }, (_, at) => `certs/server.key-${`InventedKeyBody${at}x`.repeat(3)}`),
+    `certs/server.key:-----END ${KIND}-----`].join('\n');
+
+  it.each([['Claude Code', captureClaude], ['another agent', captureAgent]])(
+    'stores no line of a key that a search with context shows, at the capture of %s', async (_name, capture) => {
+      expect(await capture(KEY_SEARCH)).toBe(`certs/server.key:${DROP}`);
+      expect(holds('InventedKeyBody')).toBe(false);
+    },
+  );
+
+  it.each([['Claude Code', captureClaude, SESSION], ['another agent', captureAgent, AGENT_SESSION]])(
+    'brings no line of a key back into the stored text of %s in a rerun', async (_name, capture, sessionId) => {
+      const spy = vi.spyOn(listedParts, 'withoutListedParts').mockImplementation(text => text);
+      expect((await capture(KEY_SEARCH)).includes('InventedKeyBody')).toBe(false);
+      spy.mockRestore();
+
+      const report = await rerunRedaction(p, {
+        makeRunner: () => engine, ruleset: { rules: RULESET_ID, version: RULESET_VERSION + 1 },
+      });
+
+      expect(report.ok).toBe(true);
+      expect(storedEvents(p, sessionId).at(-1)?.text).toBe(`certs/server.key:${DROP}`);
+      expect(holds('InventedKeyBody')).toBe(false);
     },
   );
 
