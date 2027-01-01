@@ -13,10 +13,10 @@ import type { UserFile } from '../fsx.js';
 
 /**
  * Add, remove or replace one member or one list element of a JSON file that a person and another tool own. An addition
- * only adds bytes: one run, in the indent and with the line ends that are there. A removal takes out one run, and a
- * replacement changes the bytes of one value. A removal and a replacement need the old value, so that only that value
- * changes. A file that is not plain JSON is not repaired. This module knows no agent and no file name. No text of the
- * file goes out.
+ * only adds bytes, in the indent and with the line ends that are there. A removal takes out the item and one comma,
+ * and a replacement changes the bytes of one value. A removal and a replacement need the old value, so that only that
+ * value changes. A file that is not plain JSON is not repaired. A caller can say that a file may hold comments and
+ * commas after last items: those stay, and no change deletes a comment. This module knows no agent and no file name.
  */
 
 const MAX_DEPTH = 64;
@@ -26,6 +26,12 @@ const BACKUP_SUFFIX = '.archive-backup';
 const BACKUP_AGE_MS = 10 * 60 * 1000;
 const EMPTY_FILE = '{\n}\n';
 const SPACE = new Set([' ', '\t', '\n', '\r']);
+const LINE_END = new Set(['\n', '\r']);
+/** A comma after one of these has no value before it. */
+const NO_VALUE = new Set(['', '{', '[', ',', ':']);
+
+/** `jsonc`: the file may hold `//` and block comments, and one comma after the last item of an object or a list. */
+export type Syntax = 'json' | 'jsonc';
 
 export type InsertRefusal = 'unparsable' | 'duplicate' | 'shape' | 'too-deep';
 /** `missing`: there is no such value. `other`: the member has another value. */
@@ -33,8 +39,8 @@ export type ChangeRefusal = InsertRefusal | 'missing' | 'other';
 
 export type Insertion =
   | { readonly state: 'inserted'; readonly bytes: Buffer; readonly text: string }
-  /** `equal` is true if the value that is there is the same as ours, in any layout. */
-  | { readonly state: 'exists'; readonly equal: boolean }
+  /** `equal` is true if the value that is there is the same as ours, in any layout. `commented`: it holds a comment. */
+  | { readonly state: 'exists'; readonly equal: boolean; readonly commented?: true }
   | { readonly state: InsertRefusal };
 
 export type Removal =
@@ -69,12 +75,86 @@ interface Container {
   readonly items: readonly Item[];
 }
 
+/** A part of the text: from the first index to the one after the last. */
+type Span = readonly [number, number];
+
+/**
+ * The text of a file, and a second text of the same length that is plain JSON if the file is good: a space stands for
+ * each character of a comment, but a line end stays, and for each comma after a last item. Each place is found in the
+ * second text, and each change goes into the first one.
+ */
+interface Doc {
+  readonly text: string;
+  readonly plain: string;
+  /** In the order of the text. */
+  readonly comments: readonly Span[];
+}
+
 /** The index after the string that starts at `at`. The text is known to parse. */
 function stringEnd(text: string, at: number): number {
   let i = at + 1;
   while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1;
   return i + 1;
 }
+
+/** The index after the comment that starts at `at`, or `undefined` for a block comment with no end. */
+function commentEnd(text: string, at: number): number | undefined {
+  if (text[at + 1] === '*') {
+    const close = text.indexOf('*/', at + 2);
+    return close < 0 ? undefined : close + 2;
+  }
+  let i = at + 2;
+  while (i < text.length && !LINE_END.has(text[i] ?? '')) i += 1;
+  return i;
+}
+
+/** The text with a space for each character of the spans, but a line end stays. The spans are in order and apart. */
+function blank(text: string, spans: readonly Span[]): string {
+  let out = '';
+  let at = 0;
+  for (const [from, to] of spans) {
+    // No `u` flag: each code unit gets its space, so that each index stays.
+    out += text.slice(at, from) + text.slice(from, to).replace(/[^\r\n]/g, ' ');
+    at = to;
+  }
+  return out + text.slice(at);
+}
+
+/** Comments are found outside strings only. `undefined` for a block comment with no end. */
+function commented(text: string): Doc | undefined {
+  const comments: Span[] = [];
+  const commas: Span[] = [];
+  let before = '';
+  // The last comma, if it has a value before it and nothing but space and comments after it.
+  let comma = -1;
+  let i = 0;
+  while (i < text.length) {
+    const char = text[i] ?? '';
+    if (char === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) {
+      const end = commentEnd(text, i);
+      if (end === undefined) return undefined;
+      comments.push([i, end]);
+      i = end;
+    } else if (SPACE.has(char)) {
+      i += 1;
+    } else {
+      if (comma >= 0 && (char === '}' || char === ']')) commas.push([comma, comma + 1]);
+      comma = char === ',' && !NO_VALUE.has(before) ? i : -1;
+      before = char;
+      i = char === '"' ? stringEnd(text, i) : i + 1;
+    }
+  }
+  return { text, plain: blank(blank(text, comments), commas), comments };
+}
+
+const docOf = (text: string, syntax: Syntax): Doc | undefined =>
+  syntax === 'jsonc' ? commented(text) : { text, plain: text, comments: [] };
+
+const commentsOf = ({ text, comments }: Doc): readonly string[] => comments.map(([from, to]) => text.slice(from, to));
+
+/** Does a comment start in this part? */
+const holdsComment = ({ comments }: Doc, from: number, to: number): boolean =>
+  comments.some(([start]) => start >= from && start < to);
 
 /** Count the open brackets outside strings, before any parse, so that no depth of a file can exhaust the stack. */
 function depthOf(text: string): number {
@@ -135,12 +215,43 @@ function containerAt(text: string, open: number): Container {
   return { open, close: i, items };
 }
 
+const lineStart = (text: string, at: number): number => text.lastIndexOf('\n', at - 1) + 1;
+
 /** The indent of the line that holds the index. */
 function indentAt(text: string, at: number): string {
-  const start = text.lastIndexOf('\n', at - 1) + 1;
+  const start = lineStart(text, at);
   let end = start;
   while (text[end] === ' ' || text[end] === '\t') end += 1;
   return text.slice(start, end);
+}
+
+/** `indentAt`, but a line that starts inside a comment takes the indent of the line where the comment starts. */
+function lineIndent({ text, comments }: Doc, at: number): string {
+  let from = at;
+  let line = lineStart(text, from);
+  // From the last comment back to the first one, one time.
+  for (let k = comments.length - 1; k >= 0; k -= 1) {
+    const [start, end] = comments[k] ?? [0, 0];
+    if (end <= line) break;
+    if (start < line) {
+      from = start;
+      line = lineStart(text, from);
+    }
+  }
+  return indentAt(text, from);
+}
+
+/** The indent of the first indented line that is not inside a comment and does not start with one. */
+function unitOf({ text, comments }: Doc): string {
+  let k = 0;
+  for (const found of text.matchAll(/\n([ \t]+)/gu)) {
+    const start = found.index + 1;
+    const indent = found[1] ?? '';
+    while ((comments[k]?.[1] ?? Infinity) <= start) k += 1;
+    const comment = comments[k];
+    if (comment === undefined || (comment[0] >= start && comment[0] !== start + indent.length)) return indent;
+  }
+  return '  ';
 }
 
 /** The space between the item before and this item. */
@@ -150,10 +261,20 @@ function spaceBefore(text: string, item: Item): string {
   return text.slice(start, item.start);
 }
 
+/** The index of the first character at or after `at` that is no space and no part of a comment. */
+function nextToken({ text, comments }: Doc, at: number): number {
+  let i = skipSpace(text, at);
+  for (const [from, to] of comments) if (from === i) i = skipSpace(text, to);
+  return i;
+}
+
 interface Layout {
-  /** Where the run goes, and what stands before the new member or element. */
+  /** Where the new item goes, and what stands before and after it. */
   readonly at: number;
   readonly lead: string;
+  readonly tail: string;
+  /** Where the comma after the last item goes, or `null` if none is needed. */
+  readonly comma: number | null;
   readonly eol: string;
   /** The indent of the new item, or `null` when the container is on one line. */
   readonly indent: string | null;
@@ -161,38 +282,59 @@ interface Layout {
   readonly colon: string;
 }
 
-function colonOf(text: string, last: Item | undefined, lines: boolean): string {
+function colonOf({ text, plain }: Doc, last: Item | undefined, lines: boolean): string {
   if (last?.name !== undefined) {
     const colon = text.slice(last.nameEnd, last.valueStart);
-    if (!colon.includes('\n')) return colon;
+    // A comment between a name and its value is not copied.
+    if (!colon.includes('\n') && colon === plain.slice(last.nameEnd, last.valueStart)) return colon;
   }
   return lines ? ': ' : ':';
 }
 
-/** Read from the container how its new item is laid out. */
-function layoutOf(text: string, box: Container): Layout {
+/**
+ * Read from the container how its new item is laid out. The item goes after all that is inside: the last item, a comma
+ * after it and each comment.
+ */
+function layoutOf(doc: Doc, box: Container): Layout {
+  const { text, plain } = doc;
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
-  const fileUnit = /\n([ \t]+)/u.exec(text)?.[1] ?? '  ';
+  const fileUnit = unitOf(doc);
   const last = box.items.at(-1);
+
+  const comment = doc.comments.findLast(([from]) => from > box.open && from < box.close);
+  let at = box.close;
+  while (SPACE.has(text[at - 1] ?? '')) at -= 1;
+  // The spaces at the end of a `//` comment are part of it.
+  at = Math.max(at, comment?.[1] ?? 0);
+  const lineComment = comment !== undefined && comment[1] === at && text[comment[0] + 1] === '/';
+
   if (last === undefined) {
-    const inside = text.slice(box.open + 1, box.close);
-    const lines = inside.includes('\n');
-    const indent = lines ? indentAt(text, box.close) + fileUnit : null;
-    const lead = indent === null ? inside : eol + indent;
-    return { at: box.open + 1, lead, eol, indent, unit: fileUnit, colon: colonOf(text, last, lines) };
+    const lines = plain.slice(box.open + 1, box.close).includes('\n');
+    const indent = lines ? lineIndent(doc, box.close) + fileUnit : null;
+    const space = comment === undefined ? text.slice(box.open + 1, box.close) : ' ';
+    const lead = indent === null ? space : eol + indent;
+    return { at, lead, tail: '', comma: null, eol, indent, unit: fileUnit, colon: colonOf(doc, last, lines) };
   }
-  const space = spaceBefore(text, last);
-  const lines = space.includes('\n');
-  const colon = colonOf(text, last, lines);
-  if (!lines) {
-    // With one item only, the space before it is the space inside the brackets, not the space after a comma.
-    const between = box.items.length > 1 || space !== '' ? space : colon.endsWith(' ') ? ' ' : '';
-    return { at: last.end, lead: `,${between}`, eol, indent: null, unit: fileUnit, colon };
+
+  const lines = spaceBefore(plain, last).includes('\n');
+  const colon = colonOf(doc, last, lines);
+  const next = nextToken(doc, last.end);
+  const trailing = text[next] === ',';
+  const comma = trailing ? null : last.end;
+  const tail = trailing ? ',' : '';
+  const indent = lines ? lineIndent(doc, last.start) : null;
+  // With one item only, the space before it is the space inside the brackets, not the space after a comma.
+  const near = spaceBefore(text, last);
+  const between = box.items.length > 1 || near !== '' ? near : colon.endsWith(' ') ? ' ' : '';
+  const afterComment = at > (trailing ? next + 1 : last.end);
+  // After a `//` comment there is always a line end first.
+  const lead = lines || lineComment ? eol + (indent ?? lineIndent(doc, last.start)) : afterComment ? between || ' ' : between;
+  let unit = fileUnit;
+  if (indent !== null) {
+    const outer = lineIndent(doc, box.open);
+    if (indent.length > outer.length && indent.startsWith(outer)) unit = indent.slice(outer.length);
   }
-  const indent = space.slice(space.lastIndexOf('\n') + 1);
-  const outer = indentAt(text, box.open);
-  const unit = indent.length > outer.length && indent.startsWith(outer) ? indent.slice(outer.length) : fileUnit;
-  return { at: last.end, lead: `,${eol}${indent}`, eol, indent, unit, colon };
+  return { at, lead, tail, comma, eol, indent, unit, colon };
 }
 
 /**
@@ -271,47 +413,79 @@ function isValue(value: string): boolean {
     depthOf(value) <= MAX_DEPTH && parseJson(value).ok;
 }
 
-/** The text of a file that is plain JSON within the depth limit, or why it is not. */
-function plainJson(bytes: Buffer): string | { readonly state: InsertRefusal } {
+/** A file that is plain JSON within the depth limit after the named syntax is taken into account, or why it is not. */
+function documentOf(bytes: Buffer, syntax: Syntax): Doc | { readonly state: InsertRefusal } {
   if (!isUtf8(bytes)) return { state: 'unparsable' };
   // A byte order mark stays in this text, so the parse refuses it.
-  const text = bytes.toString('utf8');
-  if (depthOf(text) > MAX_DEPTH) return { state: 'too-deep' };
-  return parseJson(text).ok ? text : { state: 'unparsable' };
+  const doc = docOf(bytes.toString('utf8'), syntax);
+  if (doc === undefined) return { state: 'unparsable' };
+  if (depthOf(doc.plain) > MAX_DEPTH) return { state: 'too-deep' };
+  return parseJson(doc.plain).ok ? doc : { state: 'unparsable' };
 }
 
-function insert(bytes: Buffer, target: Target): Result<Insertion> {
-  if (!isValue(target.value) || target.path.length >= MAX_DEPTH) return err('BAD_INPUT');
-  const text = plainJson(bytes);
-  if (typeof text !== 'string') return ok(text);
+/** The value of a file, as a change reads it, or why no change is made. */
+export function readValue(
+  bytes: Buffer, syntax: Syntax = 'json',
+): { readonly state: 'read'; readonly value: unknown } | { readonly state: InsertRefusal } {
+  const doc = documentOf(bytes, syntax);
+  return 'state' in doc ? doc : { state: 'read', value: JSON.parse(doc.plain) as unknown };
+}
 
-  const place = locate(text, target);
+/**
+ * The new text, if it is within the depth limit, parses to the wanted value and holds the same comments in the same
+ * order. A new text that does not is a fault of this module, and nothing is written.
+ */
+function verified(before: Doc, next: string, syntax: Syntax, wanted: string): Result<Buffer | { readonly state: 'too-deep' }> {
+  const after = docOf(next, syntax);
+  if (after === undefined) return err('INTERNAL');
+  if (depthOf(after.plain) > MAX_DEPTH) return ok({ state: 'too-deep' });
+  const parsed = parseJson(after.plain);
+  const same = parsed.ok && JSON.stringify(parsed.value) === wanted && isDeepStrictEqual(commentsOf(after), commentsOf(before));
+  return same ? ok(Buffer.from(next)) : err('INTERNAL');
+}
+
+function insert(bytes: Buffer, target: Target, syntax: Syntax): Result<Insertion> {
+  if (!isValue(target.value) || target.path.length >= MAX_DEPTH) return err('BAD_INPUT');
+  const doc = documentOf(bytes, syntax);
+  if ('state' in doc) return ok(doc);
+  const { text, plain } = doc;
+
+  const place = locate(plain, target);
   if (!place.ok) return place;
   if ('state' in place.value) return ok(place.value);
   const { box, missing } = place.value;
   if (missing.length === 0) {
-    const equal = present(text, box, target);
-    if (equal !== undefined) return ok({ state: 'exists', equal });
+    const equal = present(plain, box, target);
+    if (equal !== undefined) {
+      const member = target.name === null ? undefined : box.items.find(item => item.name === target.name);
+      const commented = member !== undefined && holdsComment(doc, member.start, member.end);
+      return ok({ state: 'exists', equal, ...(commented ? { commented } : {}) });
+    }
   }
 
-  const layout = layoutOf(text, box);
+  const layout = layoutOf(doc, box);
   const names = target.name === null ? missing : [...missing, target.name];
   const item = render(layout, names, target.value, target.name === null);
-  const next = `${text.slice(0, layout.at)}${layout.lead}${item}${text.slice(layout.at)}`;
-  if (depthOf(next) > MAX_DEPTH) return ok({ state: 'too-deep' });
-  const after = parseJson(next);
-  if (!after.ok || JSON.stringify(after.value) !== expected(text, target)) return err('INTERNAL');
-  return ok({ state: 'inserted', bytes: Buffer.from(next), text: target.value });
+  const { at, lead, tail, comma } = layout;
+  const head = comma === null ? text.slice(0, at) : `${text.slice(0, comma)},${text.slice(comma, at)}`;
+  const done = verified(doc, `${head}${lead}${item}${tail}${text.slice(at)}`, syntax, expected(plain, target));
+  if (!done.ok) return done;
+  if ('state' in done.value) return ok(done.value);
+  return ok({ state: 'inserted', bytes: done.value, text: target.value });
 }
 
 /** Add the member `name` to the object that `path` names. Each missing object on the path is made. */
-export function insertMember(bytes: Buffer, path: readonly string[], name: string, value: string): Result<Insertion> {
-  return insert(bytes, { path, name, value });
+export function insertMember(
+  bytes: Buffer, path: readonly string[], name: string, value: string, syntax: Syntax = 'json',
+): Result<Insertion> {
+  return insert(bytes, { path, name, value }, syntax);
 }
 
 /** Add one element to the list that `path` names. An equal element that is there gives `exists`. */
-export function insertElement(bytes: Buffer, path: readonly string[], value: string): Result<Insertion> {
-  return path.length === 0 ? err('BAD_INPUT') : insert(bytes, { path, name: null, value });
+export function insertElement(
+  bytes: Buffer, path: readonly string[], value: string, syntax: Syntax = 'json',
+): Result<Insertion> {
+  return path.length === 0 ? err('BAD_INPUT') : insert(bytes, { path, name: null, value }, syntax);
 }
 
 /**
@@ -355,12 +529,48 @@ function findOld(text: string, target: Target): Result<Found | { readonly state:
   return ok(isOld(item) ? { box, at } : { state: 'other' });
 }
 
-/** The one run of an item with one comma. For the last item it is the run that an insert adds. */
-function removedRun(box: Container, at: number, item: Item): readonly [number, number] {
-  const next = box.items[at + 1];
-  if (next !== undefined) return [item.start, next.start];
-  return [box.items[at - 1]?.end ?? box.open + 1, item.end];
+/**
+ * Where the run of an item starts: with the space before it, but never in a comment. A `//` comment before it keeps its
+ * line end unless a line end comes directly at `rest`, the first index after the run: all else, a space too, would
+ * become a part of the comment.
+ */
+function runStart({ text, comments }: Doc, item: Item, rest: number): number {
+  let from = item.start;
+  while (SPACE.has(text[from - 1] ?? '')) from -= 1;
+  const comment = comments.findLast(([start]) => start < item.start);
+  if (comment === undefined || comment[1] < from) return from;
+  return text[comment[0] + 1] === '/' && !LINE_END.has(text[rest] ?? '') ? item.start : comment[1];
 }
+
+/**
+ * The runs that take out one item and one comma, in order. No comment is part of them. For the last item they are the
+ * runs that an insert adds.
+ */
+function removedRuns(doc: Doc, box: Container, at: number, item: Item): readonly Span[] {
+  const { text } = doc;
+  const next = box.items[at + 1];
+  const comma = nextToken(doc, item.end);
+  if (next !== undefined) {
+    if (!holdsComment(doc, item.end, next.start)) return [[item.start, next.start]];
+    let to = comma + 1;
+    while (text[to] === ' ' || text[to] === '\t') to += 1;
+    return [[item.start, item.end], [comma, to]];
+  }
+  if (text[comma] === ',') {
+    const from = runStart(doc, item, comma === item.end ? comma + 1 : item.end);
+    return [[from, item.end], [comma, comma + 1]];
+  }
+  const previous = box.items[at - 1];
+  if (previous !== undefined && !holdsComment(doc, previous.end, item.start)) return [[previous.end, item.end]];
+  const run: Span = [runStart(doc, item, item.end), item.end];
+  if (previous === undefined) return [run];
+  const before = nextToken(doc, previous.end);
+  return [[before, before + 1], run];
+}
+
+/** The text without the runs, which are in order and apart. */
+const cut = (text: string, runs: readonly Span[]): string =>
+  runs.reduceRight((out, [from, to]) => out.slice(0, from) + out.slice(to), text);
 
 /** The parsed old value without the item, or with `value` at its place. */
 function changedValue(text: string, target: Target, at: number, value: string | null): string {
@@ -381,58 +591,66 @@ function changedValue(text: string, target: Target, at: number, value: string | 
 
 /** The file without the old value, or with `value` at its place. Each other value and each other byte stays. */
 function change(
-  bytes: Buffer, target: Target, value: string | null,
+  bytes: Buffer, target: Target, value: string | null, syntax: Syntax,
 ): Result<{ readonly bytes: Buffer } | { readonly state: ChangeRefusal }> {
   if (!isValue(target.value) || comparable(target.value) === undefined || (value !== null && !isValue(value)) ||
       target.path.length >= MAX_DEPTH) return err('BAD_INPUT');
-  const text = plainJson(bytes);
-  if (typeof text !== 'string') return ok(text);
-  const found = findOld(text, target);
+  const doc = documentOf(bytes, syntax);
+  if ('state' in doc) return ok(doc);
+  const { text, plain } = doc;
+  const found = findOld(plain, target);
   if (!found.ok) return found;
   if ('state' in found.value) return ok(found.value);
   const { box, at } = found.value;
   const item = box.items[at];
   if (item === undefined) return err('INTERNAL');
-  const [from, to] = value === null ? removedRun(box, at, item) : [item.valueStart, item.end];
-  const next = `${text.slice(0, from)}${value ?? ''}${text.slice(to)}`;
-  if (depthOf(next) > MAX_DEPTH) return ok({ state: 'too-deep' });
-  const after = parseJson(next);
-  if (!after.ok || JSON.stringify(after.value) !== changedValue(text, target, at, value)) return err('INTERNAL');
-  return ok({ bytes: Buffer.from(next) });
+  // A removal takes the name too. A value with a comment in what a change would take is not the one that we wrote.
+  if (holdsComment(doc, value === null ? item.start : item.valueStart, item.end)) return ok({ state: 'other' });
+  const next = value === null ? cut(text, removedRuns(doc, box, at, item))
+    : `${text.slice(0, item.valueStart)}${value}${text.slice(item.end)}`;
+  const done = verified(doc, next, syntax, changedValue(plain, target, at, value));
+  if (!done.ok) return done;
+  return ok('state' in done.value ? done.value : { bytes: done.value });
 }
 
-function removal(bytes: Buffer, target: Target): Result<Removal> {
-  const done = change(bytes, target, null);
+function removal(bytes: Buffer, target: Target, syntax: Syntax): Result<Removal> {
+  const done = change(bytes, target, null, syntax);
   if (!done.ok) return done;
   return ok('bytes' in done.value ? { state: 'removed', bytes: done.value.bytes } : done.value);
 }
 
-function replacement(bytes: Buffer, target: Target, value: string): Result<Replacement> {
-  const done = change(bytes, target, value);
+function replacement(bytes: Buffer, target: Target, value: string, syntax: Syntax): Result<Replacement> {
+  const done = change(bytes, target, value, syntax);
   if (!done.ok) return done;
   return ok('bytes' in done.value ? { state: 'replaced', bytes: done.value.bytes, text: value } : done.value);
 }
 
 /** Take out the member `name` if its value is `old`. The objects on the path stay. */
-export function removeMember(bytes: Buffer, path: readonly string[], name: string, old: string): Result<Removal> {
-  return removal(bytes, { path, name, value: old });
+export function removeMember(
+  bytes: Buffer, path: readonly string[], name: string, old: string, syntax: Syntax = 'json',
+): Result<Removal> {
+  return removal(bytes, { path, name, value: old }, syntax);
 }
 
 /** Take out the one element that is equal to `old`. */
-export function removeElement(bytes: Buffer, path: readonly string[], old: string): Result<Removal> {
-  return path.length === 0 ? err('BAD_INPUT') : removal(bytes, { path, name: null, value: old });
+export function removeElement(
+  bytes: Buffer, path: readonly string[], old: string, syntax: Syntax = 'json',
+): Result<Removal> {
+  return path.length === 0 ? err('BAD_INPUT') : removal(bytes, { path, name: null, value: old }, syntax);
 }
 
 /** Put `value` where the member `name` has the value `old`. */
 export function replaceMember(
-  bytes: Buffer, path: readonly string[], name: string, old: string, value: string,
+  bytes: Buffer, path: readonly string[], name: string, old: string, value: string, syntax: Syntax = 'json',
 ): Result<Replacement> {
-  return replacement(bytes, { path, name, value: old }, value);
+  return replacement(bytes, { path, name, value: old }, value, syntax);
 }
 
 /** Put `value` in the place of the one element that is equal to `old`. */
-export function replaceElement(bytes: Buffer, path: readonly string[], old: string, value: string): Result<Replacement> {
-  return path.length === 0 ? err('BAD_INPUT') : replacement(bytes, { path, name: null, value: old }, value);
+export function replaceElement(
+  bytes: Buffer, path: readonly string[], old: string, value: string, syntax: Syntax = 'json',
+): Result<Replacement> {
+  return path.length === 0 ? err('BAD_INPUT') : replacement(bytes, { path, name: null, value: old }, value, syntax);
 }
 
 /** Why a file is not changed: it is not there, it fails a guard, it is too large, or another writer changed it. */
@@ -466,7 +684,7 @@ export interface FileInsertOptions extends FileChangeOptions {
 }
 
 /** A real folder of this user that others can not write, or `undefined` when there is none. */
-function ownFolder(folder: string): Result<BigIntStats | undefined> {
+export function ownFolder(folder: string): Result<BigIntStats | undefined> {
   const stat = statPath(folder);
   if (!stat.ok || stat.value === undefined) return stat;
   const own = stat.value.isDirectory() && stat.value.uid === BigInt(process.getuid?.() ?? -1) &&
@@ -719,16 +937,18 @@ export function replaceInFile(
 
 /**
  * Remove the backup of a settings file. It goes only if it is a private file of this user, and only after the settings
- * file was read, parsed, and holds nothing of ours. So a person whose settings file is gone or broken keeps the backup.
+ * file was read, parsed, and holds nothing of ours. So a person whose settings file is gone, broken or can not be read
+ * keeps the backup.
  */
-export function removeBackup(path: string, holdsOurs: (bytes: Buffer) => boolean): Result<'removed' | 'absent' | 'kept'> {
+export function removeBackup(
+  path: string, holdsOurs: (bytes: Buffer) => boolean, syntax: Syntax = 'json',
+): Result<'removed' | 'absent' | 'kept'> {
   const present = statPath(`${path}${BACKUP_SUFFIX}`);
   if (present.ok && present.value === undefined) return ok('absent');
   const opened = openFile(path);
-  if (!opened.ok) return opened;
-  if ('state' in opened.value) return ok('kept');
+  if (!opened.ok || 'state' in opened.value) return ok('kept');
   const { target, file } = opened.value;
-  if (file === undefined || typeof plainJson(file.bytes) !== 'string' || holdsOurs(file.bytes)) return ok('kept');
+  if (file === undefined || 'state' in documentOf(file.bytes, syntax) || holdsOurs(file.bytes)) return ok('kept');
   const backup = `${target}${BACKUP_SUFFIX}`;
   if (!inspectPrivate(backup, 'file').ok) return ok('kept');
   const removed = removePrivate(backup);

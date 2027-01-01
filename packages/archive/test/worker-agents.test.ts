@@ -4,15 +4,25 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { HISTORY_FILE } from '../../../tests/helpers/agent-aider.js';
+import { CLINE_SESSION, clinePrompt, writeCline } from '../../../tests/helpers/agent-cline.js';
+import { DATABASE_FORMS, inventedDatabase } from '../../../tests/helpers/agent-databases.js';
+import { servedProject } from '../../../tests/helpers/agent-server.js';
 import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
+import { call, converse, initialize, line } from '../../../tests/helpers/mcp-wire.js';
+import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { initializedRoot, installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { AGENT_FORMS, inventedAgent, nativeIdOf } from '../../../tests/helpers/invented-agents.js';
+import type { InventedAgent } from '../../../tests/helpers/invented-agents.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
 import { rolloutLine, thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
 import type { Rollout } from '../../../tests/helpers/codex-rollout.js';
 import { captureIndexed } from '../../../tests/helpers/recall-fixture.js';
+import { settle } from '../../../tests/helpers/foreign-writer.js';
 import { storedEvents } from '../../../tests/helpers/session-capture.js';
 import { uuid } from '../../../tests/helpers/transcript.js';
 import {
@@ -36,6 +46,7 @@ import { redactText } from '../src/redact/engine.js';
 import { REDACTION_DROP } from '../src/redact/runner.js';
 import type { ThreadRunner } from '../src/redact/runner.js';
 import { findHeader } from '../src/store/headers.js';
+import { appendHeld } from '../src/store/held.js';
 import { AGENTS_CACHE_PATH, AGENTS_PATH } from '../src/store/paths.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { readState } from '../src/store/state.js';
@@ -49,6 +60,11 @@ import { install, uninstall } from '../src/install/install.js';
 import * as machineModule from '../src/install/machine-file.js';
 import { listProject, readMachineFile } from '../src/install/machine-file.js';
 import * as textModule from '../src/install/text-insert.js';
+import { AGENT_TABLE } from '../src/agents/table.js';
+import { forgetSessions } from '../src/forget.js';
+import { runAgentMcpServer } from '../src/lookup.js';
+import { SUPPORTED_PROTOCOL_VERSIONS } from '../src/mcp/server.js';
+import { search, show } from '../src/recall/engine.js';
 
 const CODEX = unwrap(parseAgentKey('codex'));
 const codex = AGENT_READERS.find(reader => reader.agent === 'codex') as AgentReader;
@@ -270,6 +286,226 @@ describe('the time of a scan', () => {
     const report = await run({ scanLimits: { files: 1 } });
 
     expect([stored(1, 2, 3), report.rounds, count.full(), sleeps]).toEqual([[true, true, true], 3, 3, 0]);
+  });
+});
+
+describe('a watch start', () => {
+  it.each([
+    ['watch', 2, [true, true], 60_000],
+    ['server', 1, [true, false], 0],
+  ] as const)('with reason %s scans the expected number of times, then ends', async (reason, full, saved, delay) => {
+    init();
+    mine(1);
+    const count = scans();
+    during = () => { if (sleeps === 1) mine(2); };
+
+    const report = await run({}, env(reason));
+
+    expect([report.rounds, count.full(), stored(1, 2), clock - NOW, flagged()]).toEqual([full, full, saved, delay, false]);
+  });
+
+  it('raises no flag until the full scan is complete', async () => {
+    init();
+    mine(1);
+    mine(2);
+    const flags: boolean[] = [];
+
+    await run({ scanLimits: { files: 1 }, between: step => {
+      if (step === 'before-pid-release') flags.push(flagged());
+    } }, env('watch'));
+
+    expect(flags).toEqual([false, true, false]);
+  });
+
+  it('raises no flag after a failed full scan', async () => {
+    init();
+    vi.spyOn(scanModule, 'scanAgents').mockResolvedValue(err('IO_ERROR'));
+
+    const report = await run({}, env('watch'));
+
+    expect([report.rounds, flagged(), sleeps, errorCodes(p)]).toEqual([1, false, 0, ['IO_ERROR']]);
+  });
+});
+
+describe('a busy session', () => {
+  const busyReader = (busy: () => boolean): AgentReader => ({
+    ...codex,
+    source: (session, key) => busy() ? err('LOCK_BUSY') : codex.source(session, key),
+  });
+
+  it.each(['server', 'watch'])('stores the session after one extra scan with reason %s', async reason => {
+    init();
+    mine(1);
+    let busy = true;
+    during = () => { busy = false; };
+    const count = scans();
+    const { calls, spawn } = spawned();
+
+    const report = await run({ readers: [busyReader(() => busy)], entry: ENTRY, spawn }, env(reason));
+
+    expect([report.rounds, count.full(), stored(1), clock - NOW, flagged(), calls.length])
+      .toEqual([2, 2, [true], 60_000, false, 0]);
+  });
+
+  it.each(['server', 'watch'])('ends after one extra scan if the session stays busy with reason %s', async reason => {
+    init();
+    mine(1);
+    const count = scans();
+    const { calls, spawn } = spawned();
+
+    const report = await run({ readers: [busyReader(() => true)], entry: ENTRY, spawn }, env(reason));
+
+    expect([report.rounds, count.full(), stored(1), clock - NOW, flagged(), calls.length])
+      .toEqual([2, 2, [false], 60_000, false, 0]);
+  });
+
+  it('tries the session in a full scan after both earlier reads found it busy', async () => {
+    init();
+    const path = mine(1);
+    const attempts: number[] = [];
+    const reader = busyReader(() => {
+      attempts.push(clock - NOW);
+      return clock === NOW;
+    });
+    const count = scans();
+
+    const report = await run({ readers: [reader], between: step => {
+      if (step === 'before-pid-release' && attempts.length === 1) say(path, 'An invented later request.');
+    } }, env('server'));
+
+    expect([attempts, report.rounds, count.full(), count.all(), stored(1), flagged()])
+      .toEqual([[0, 0, 60_000], 2, 2, 3, [true], false]);
+  });
+
+  it('stores a session whose start was busy in the first full scan', async () => {
+    init();
+    mine(1);
+    const reader: AgentReader = { ...codex, head: (session, key) => clock === NOW ? err('LOCK_BUSY') : codex.head(session, key) };
+    const count = scans();
+
+    const report = await run({ readers: [reader] }, env('server'));
+
+    expect([report.rounds, count.full(), clock - NOW, stored(1), flagged()]).toEqual([2, 2, 60_000, [true], false]);
+  });
+
+  it('stores a busy start from the first round even if the next round does not list it', async () => {
+    init();
+    mine(1);
+    mine(2);
+    let firstRound = true;
+    const reader: AgentReader = {
+      ...codex,
+      head: (session, key) => session.id === thread(1) && clock === NOW ? err('LOCK_BUSY') : codex.head(session, key),
+      list: (at, limits, key) => {
+        const listed = codex.list(at, limits, key);
+        if (!listed.ok) return listed;
+        const sessions = listed.value.sessions.filter(session => firstRound || clock !== NOW || session.id !== thread(1));
+        return ok({ ...listed.value, sessions: sessions.toSorted((a, b) => a.id.localeCompare(b.id)) });
+      },
+    };
+    const count = scans();
+
+    await run({ readers: [reader], scanLimits: { checks: 1 }, between: step => {
+      if (step === 'after-pid-release') firstRound = false;
+    } }, env('server'));
+
+    expect([count.full(), stored(1, 2), clock - NOW, flagged()]).toEqual([3, [true, true], 60_000, false]);
+  });
+
+  it.each(['watch', 'server'])('carries one extra scan across two successors of a %s start', async reason => {
+    init();
+    mine(1, { at: '2026-12-29T14:00:00.000Z' });
+    mine(2);
+    let hideBusy = false;
+    const reader: AgentReader = {
+      ...codex,
+      source: (session, key) => reason === 'server' && session.id === thread(1) && clock === NOW
+        ? err('LOCK_BUSY') : codex.source(session, key),
+      head: (session, key) => session.id === thread(3) ? err('LOCK_BUSY') : codex.head(session, key),
+      list: (at, limits, key) => {
+        const listed = codex.list(at, limits, key);
+        if (!listed.ok || !hideBusy) return listed;
+        return ok({ ...listed.value, sessions: listed.value.sessions.filter(session => session.id !== thread(1)) });
+      },
+    };
+    const { calls, spawn } = spawned();
+    const over = { readers: [reader], entry: ENTRY, spawn, maxRounds: 1, scanLimits: { files: 1 } };
+    const count = scans();
+    during = () => { if (sleeps === 1) mine(3); };
+
+    await run(over, env(reason));
+    expect([calls.length, flagged()]).toEqual([1, false]);
+    hideBusy = reason === 'server';
+    await run(over, calls[0]?.env);
+    expect([calls.map(call => call.env[NAMES.startReasonEnv]), flagged()]).toEqual([['server', 'server'], true]);
+    hideBusy = false;
+    await run(over, calls[1]?.env);
+
+    expect([count.full(), calls.length, clock - NOW, stored(1, 2, 3), flagged()])
+      .toEqual([3, 2, 60_000, [true, true, false], false]);
+  });
+
+  it('does not start another successor for the same busy session', async () => {
+    init();
+    mine(1);
+    const count = scans();
+    const { calls, spawn } = spawned();
+    const over = { readers: [busyReader(() => true)], entry: ENTRY, spawn, maxRounds: 1 };
+
+    await run(over, env('server'));
+    expect(calls.map(call => call.env[NAMES.startReasonEnv])).toEqual(['server']);
+    await run(over, calls[0]?.env);
+
+    expect([calls.length, count.full(), clock - NOW, flagged()]).toEqual([1, 2, 60_000, false]);
+  });
+});
+
+describe('a failed session list', () => {
+  it('stores an OpenCode 2 session when its database opens after the first full scan', async () => {
+    const table = fixedTable('opencode');
+    unwrap(repairAtStart(p));
+    unwrap(coverAllAgents(p, { table, clock: () => NOW }));
+    const db = inventedDatabase('opencode-2', codexHome);
+    const native = db.add('ses_1', { folder: p.root, at: AFTER });
+    const id = unwrap(sessionIdFor('reader', db.agent, native));
+    db.prompt('ses_1', 'An invented request.');
+    const writer = new DatabaseSync(db.file);
+    let closed = false;
+    const release = () => {
+      if (closed) return;
+      writer.close();
+      closed = true;
+      settle(db.file);
+    };
+    during = release;
+    const count = scans();
+    const { calls, spawn } = spawned();
+
+    try {
+      writer.exec('PRAGMA locking_mode = EXCLUSIVE; CREATE TABLE invented_lock (id)');
+      const report = await run({ table, entry: ENTRY, spawn }, { ...env('server'), ...db.env });
+
+      const log = readFileSync(join(p.root, archivePath(NAMES.errorLog)), 'utf8').split('\n');
+      expect(log).toContain('{"code":"LOCK_BUSY"}');
+      expect([report.rounds, count.full(), findHeader(p, id).ok, clock - NOW, flagged(), calls.length])
+        .toEqual([2, 2, true, 60_000, false, 0]);
+    } finally {
+      release();
+    }
+  });
+
+  it.each([
+    ['LOCK_BUSY', 2, 60_000],
+    ['BAD_INPUT', 1, 0],
+  ] as const)('ends after %s with the expected number of full scans', async (code, full, delay) => {
+    init();
+    const readers: readonly AgentReader[] = [{ ...codex, list: () => err(code) }];
+    const count = scans();
+    const { calls, spawn } = spawned();
+
+    const report = await run({ readers, entry: ENTRY, spawn }, env('server'));
+
+    expect([report.rounds, count.full(), clock - NOW, flagged(), calls.length]).toEqual([full, full, delay, false, 0]);
   });
 });
 
@@ -570,10 +806,19 @@ describe('the next worker', () => {
     expect([calls.length, flagged()]).toEqual([1, true]);
   });
 
+  it('continues a watch wake with server rights and no new watch', async () => {
+    init();
+    const { calls, spawn } = spawned();
+
+    await run({ entry: ENTRY, spawn, maxRounds: 1 }, env('watch'));
+
+    expect([flagged(), calls.map(call => call.env[NAMES.startReasonEnv])]).toEqual([true, ['server']]);
+  });
+
   it('is not started with no progress and no flag', async () => {
     init();
     vi.spyOn(scanModule, 'scanAgents').mockResolvedValue(ok({
-      outcome: 'ran', agents: {}, added: 0, more: true, progress: false, stamp: null, limits: ['checks'],
+      outcome: 'ran', agents: {}, added: 0, more: true, nextWake: false, progress: false, stamp: null, limits: ['checks'],
     }));
 
     const { calls, report } = await next({ maxRounds: 3 });
@@ -739,6 +984,43 @@ describe('the machine list and the entries of other agents', () => {
     expect([machine().projects.length === 1, existsSync(settings())]).toEqual([lists, changes]);
   });
 
+  describe('with Goose on the machine, and a settings file that it can write new', () => {
+    const GOOSE = fixedTable('goose');
+    const pluginFile = (): string => join(homedir(), '.agents/plugins/archive/.mcp.json');
+    const ours = (): string => `${JSON.stringify({ mcpServers: {
+      archive: { command: process.execPath, args: [tool, 'mcp', '--agent', 'goose'] },
+    } })}\n`;
+    const made = ['.agents', '.local/share/goose', '.config/goose'].map(path => join(homedir(), path));
+    beforeEach(() => {
+      for (const [folder, name, text] of [
+        ['.local/share/goose/sessions', 'sessions.db', ''], ['.config/goose', 'config.yaml', 'GOOSE_MODE: auto\n'],
+      ] as const) {
+        mkdirSync(join(homedir(), folder), { recursive: true, mode: 0o755 });
+        writeFileSync(join(homedir(), folder, name), text);
+      }
+      init();
+    });
+    afterEach(() => { for (const path of made) rmSync(path, { recursive: true, force: true }); });
+
+    it('makes no file of Goose, which only init does', async () => {
+      unwrap(await work('hook', { table: GOOSE }));
+
+      expect([existsSync(join(homedir(), '.agents')), machine().entries]).toEqual([false, []]);
+    });
+
+    it('takes the row of a file that holds our bytes', async () => {
+      mkdirSync(join(homedir(), '.agents/plugins/archive'), { recursive: true, mode: 0o700 });
+      writeFileSync(pluginFile(), ours(), { mode: 0o600 });
+      // A file that changed just now waits.
+      utimesSync(pluginFile(), new Date(BEFORE), new Date(BEFORE));
+
+      unwrap(await work('hook', { table: GOOSE }));
+
+      expect(machine().entries.map(entry => [entry.agent, entry.file])).toEqual([['goose', realpathSync(pluginFile())]]);
+      expect(readFileSync(pluginFile(), 'utf8')).toBe(ours());
+    });
+  });
+
   it('writes no machine list and starts no program with no other agent on the machine', async () => {
     init();
 
@@ -856,5 +1138,233 @@ describe('the machine list and the entries of other agents', () => {
 
     expect([existsSync(machineFolder()), fakes.calls(), read.mock.calls, count.mock.calls]).toEqual([false, [], [], []]);
     expect(readdirSync(join(homedir(), '.codex'))).toEqual([]);
+  });
+});
+
+/** Every name and byte of the data folder of the project: events, headers, indexes and logs. */
+const everything = (): string => Object.entries(snapshot(join(p.root, NAMES.dataDir)))
+  .map(([name, value]) => `${name}\n${value.startsWith('file ')
+    ? Buffer.from(value.split(' ')[2] as string, 'base64').toString('latin1') : value}`)
+  .join('\n');
+/** The header lines of the hits of a search. */
+const hitsOf = (query: string): string[] =>
+  unwrap(search(p, { query })).split('\n').filter(line => line.startsWith('[') && line.endsWith(']') && line.includes('|'));
+
+describe.each(AGENT_FORMS)('the whole way of a %s agent', form => {
+  let root: string;
+  let db: InventedAgent;
+  let zone: string | undefined;
+
+  beforeEach(() => {
+    // The start lines of Aider are a local time.
+    zone = process.env['TZ'];
+    process.env['TZ'] = 'UTC';
+    root = realpathSync(mkdtempSync(join(homedir(), 'agent-database-')));
+    db = inventedAgent(form, root);
+  });
+  afterEach(() => {
+    if (zone === undefined) delete process.env['TZ'];
+    else process.env['TZ'] = zone;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const table = () => fixedTable(db.agent);
+  /** A store as `init` sets it up, with the decision for each session of the project. */
+  const joined = (): void => {
+    unwrap(repairAtStart(p));
+    unwrap(coverAllAgents(p, { table: table(), clock: () => NOW }));
+  };
+  const work = () => run({ table: table() }, { ...env(), ...db.env });
+  const sessionOf = (added: string): SessionId => unwrap(sessionIdFor('reader', db.agent, nativeIdOf(p, db, added)));
+  const known =(native: string): boolean => findHeader(p, sessionOf(native)).ok;
+  const texts = (native: string): string[] => (known(native) ? storedEvents(p, sessionOf(native)).map(event => event.text) : []);
+  const add = (name: string, at = AFTER, folder = p.root): string => db.add(name, { folder, at });
+  const talk = (name: string, words: string): void => {
+    db.prompt(name, `${words} request.`);
+    db.answer(name, `${words} reply.`);
+  };
+
+  it('stores each session of the project after init, also an older one, none of another project, and nothing twice', async () => {
+    joined();
+    const older = add('ses_old', BEFORE);
+    talk('ses_old', 'Older');
+    const newer = add('ses_new');
+    talk('ses_new', 'Newer');
+    const other = join(root, 'other');
+    mkdirSync(other);
+    runGit(other, ['init', '-q']);
+    const elsewhere = add('ses_other', AFTER, other);
+    talk('ses_other', 'Elsewhere');
+
+    await work();
+    const first = [texts(older), texts(newer), known(elsewhere)];
+    clock += 3_600_000;
+    await work();
+
+    expect(first).toEqual([['Older request.', 'Older reply.'], ['Newer request.', 'Newer reply.'], false]);
+    expect([texts(older), texts(newer), known(elsewhere)]).toEqual(first);
+    expect(everything()).not.toContain('Elsewhere');
+  });
+
+  it('stores only a session that starts after the decision, with no init', async () => {
+    const older = add('ses_old', BEFORE);
+    talk('ses_old', 'Older');
+    const newer = add('ses_new');
+    talk('ses_new', 'Newer');
+
+    await work();
+
+    expect([known(older), texts(newer)]).toEqual([false, ['Newer request.', 'Newer reply.']]);
+  });
+
+  // Cline and Aider have no server.
+  it.runIf(form !== 'cline' && form !== 'aider')(
+    'takes in new rows of a stored session in the round that the wake flag of its MCP server gives', async () => {
+    joined();
+    const session = add('ses_1');
+    db.prompt('ses_1', 'First request.');
+    await work();
+    db.prompt('ses_1', 'Second request.');
+    clock += 10_000;
+    await work();
+    const unwoken = texts(session);
+    const served = servedProject(p.root);
+    await converse(streams => runAgentMcpServer(db.agent, streams, {
+      cwd: () => p.root, env: { HOME: served.home, ...db.env }, table: table(),
+    }), [line(initialize(SUPPORTED_PROTOCOL_VERSIONS[0])), line(call(2, 'search', { query: 'request' }))]);
+    const raised = flagged();
+
+    await work();
+    rmSync(served.home, { recursive: true, force: true });
+
+    expect([unwoken, raised, texts(session)]).toEqual([['First request.'], true, ['First request.', 'Second request.']]);
+  });
+
+  // Aider has no tool call.
+  it('gives a prompt, an answer and a tool call to a search that names the agent, and to a show with its context', async () => {
+    joined();
+    const session = add('ses_1');
+    db.prompt('ses_1', 'Rename the quillwort module.');
+    db.answer('ses_1', 'The zebrawood export is done.');
+    db.shell?.('ses_1', 'ls marigold', 'fennel.ts');
+    const words = ['quillwort', 'zebrawood', ...(db.shell === undefined ? [] : ['marigold', 'fennel'])];
+
+    await work();
+
+    for (const word of words) {
+      const headers = hitsOf(word);
+      expect([word, headers.length, headers[0]?.endsWith(`| ${db.agent}]`)]).toEqual([word, 1, true]);
+    }
+    const shown = unwrap(show(p, { citation: `${sessionOf(session).slice(0, 8)}#2`, context: 10 }));
+    for (const word of words) expect(shown).toContain(word);
+  });
+
+  it('stores no new session and no new row while the agent is off', async () => {
+    joined();
+    const session = add('ses_1');
+    talk('ses_1', 'First');
+    await work();
+    const decision = JSON.parse(readFileSync(file(AGENTS_PATH), 'utf8')) as object;
+    writeFileSync(file(AGENTS_PATH), JSON.stringify({ ...decision, off: [db.agent] }), { mode: 0o600 });
+    talk('ses_1', 'Second');
+    const later = add('ses_2');
+    talk('ses_2', 'Third');
+    clock += 3_600_000;
+
+    await work();
+
+    expect([texts(session), known(later)]).toEqual([['First request.', 'First reply.'], false]);
+  });
+
+  // Crush and Aider have their test of a forgotten session beside their readers, with a copy in their own form.
+  it.runIf(DATABASE_FORMS.some(one => one === form))('does not store a forgotten session again, also not as a copy in the same database', async () => {
+    joined();
+    const session = add('ses_1');
+    db.prompt('ses_1', 'Keep the secret lighthouse plan.');
+    db.answer('ses_1', 'The lighthouse plan is kept.');
+    db.prompt('ses_1', 'Add the harbor step to it.');
+    await work();
+    expect(texts(session)).toHaveLength(3);
+    unwrap(forgetSessions(p, [sessionOf(session)]));
+    db.prompt('ses_1', 'A later row of the lighthouse session.');
+    const copy = db.copy!('ses_1', 'ses_2', { folder: p.root, at: '2026-12-29T14:00:00.000Z' });
+    db.prompt('ses_2', 'A request of the fork alone.');
+    clock = Date.parse('2026-12-29T15:00:00.000Z');
+
+    await work();
+
+    const stored = everything();
+    expect([texts(session), known(copy), ['lighthouse', 'harbor'].filter(word => stored.includes(word)), hitsOf('lighthouse')])
+      .toEqual([[], false, [], []]);
+    // The copy is held for the forgotten text in it, not lost: a person can let it in, and then it is stored.
+    unwrap(appendHeld(p, [{ v: 1, let_in: sessionOf(copy) }]));
+    clock += 3_600_000;
+    await work();
+    expect([texts(session), texts(copy).at(-1)]).toEqual([[], 'A request of the fork alone.']);
+  });
+
+  // For Aider the text of the file is in an edit block of an answer.
+  it('keeps a value of .env from a file that the agent reads in no file of the store, no search result and no log', async () => {
+    const value = '4821-0093';
+    const control = '7350-6612';
+    const opens = (code: string): string => `the gate opens at ${code}`;
+    joined();
+    add('ses_1');
+    db.prompt('ses_1', 'Read the gate notes.');
+    // The same line from a plain file is stored, so no redaction rule masks its form.
+    db.readFile('ses_1', 'notes.txt', opens(control));
+    db.prompt('ses_1', 'Read the env file.');
+    db.readFile('ses_1', '.env', opens(value));
+    db.prompt('ses_1', 'Say when both files are read.');
+    db.answer('ses_1', 'Both files are read.');
+
+    await work();
+    const found = unwrap(search(p, { query: 'gate opens' }));
+    const held = everything();
+
+    expect([found.includes(opens(control)), found.includes(value), hitsOf(value)]).toEqual([true, false, []]);
+    expect([held.includes(opens(control)), held.includes(value)]).toEqual([true, false]);
+  });
+});
+
+describe.each(['opencode-1', 'opencode-2'] as const)('the release table with sessions of Goose, %s, Crush, Cline and Aider', form => {
+  let root: string;
+
+  beforeEach(() => { root = realpathSync(mkdtempSync(join(homedir(), 'agent-database-'))); });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it('stores each of them, changes nothing beside them, and logs nothing', async () => {
+    const databases = [inventedDatabase('goose', root), inventedDatabase(form, root)];
+    const sessions = databases.map(db => {
+      const native = db.add('ses_1', { folder: p.root, at: AFTER });
+      db.prompt('ses_1', `An invented request to ${db.agent}.`);
+      return unwrap(sessionIdFor('reader', db.agent, native));
+    });
+    const cline = join(root, 'cline-sessions');
+    writeCline(cline, { cwd: p.root, messages: [clinePrompt('m01', 'An invented request to cline.')] });
+    sessions.push(unwrap(sessionIdFor('reader', unwrap(parseAgentKey('cline')), CLINE_SESSION)));
+    // The database of Crush and the history of Aider are in the project.
+    const inProject = (['crush', 'aider'] as const).map(agent => inventedAgent(agent, root));
+    const added = inProject.map(one => {
+      const id = one.add('ses_1', { folder: p.root, at: AFTER });
+      one.prompt('ses_1', `An invented request to ${one.agent}.`);
+      one.answer('ses_1', 'An invented reply.');
+      return [one, id] as const;
+    });
+    const beside = () => [snapshot(root), snapshot(join(p.root, '.crush')), readFileSync(join(p.root, HISTORY_FILE), 'utf8')];
+    const before = beside();
+    unwrap(repairAtStart(p));
+    sessions.push(...added.map(([one, id]) => unwrap(sessionIdFor('reader', one.agent, nativeIdOf(p, one, id)))));
+    unwrap(coverAllAgents(p, { table: AGENT_TABLE, clock: () => NOW }));
+
+    await run({ table: AGENT_TABLE }, {
+      ...env(), ...databases[0]!.env, ...databases[1]!.env, ...inProject[0]!.env, CLINE_SESSION_DATA_DIR: cline,
+    });
+
+    const decision = Object.keys((JSON.parse(readFileSync(file(AGENTS_PATH), 'utf8')) as { agents: object }).agents);
+    expect(sessions.map(id => findHeader(p, id).ok)).toEqual([true, true, true, true, true]);
+    expect(decision).toEqual(expect.arrayContaining(['goose', 'opencode', 'crush', 'cline', 'aider']));
+    expect([errorCodes(p), beside()]).toEqual([[], before]);
+    expect(['.config/goose', '.config/opencode'].filter(folder => existsSync(join(homedir(), folder)))).toEqual([]);
   });
 });

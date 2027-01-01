@@ -237,11 +237,13 @@ async function sendChat(response: ServerResponse, reply: Reply, count: number, s
   if (reply.reasoning !== undefined) delta({ reasoning_content: reply.reasoning });
   const [first = '', second = ''] = halves(reply.text ?? '');
   if (first !== '') delta({ content: first });
+  // A model ends its text before its calls. Goose drops a text that comes after the start of a call.
+  if (calls.length > 0 && second !== '') delta({ content: second });
   for (const call of calls) {
     delta({ tool_calls: [{ ...call, function: { name: call.function.name, arguments: halves(call.function.arguments)[0] } }] });
   }
   await reply.midway?.();
-  if (second !== '') delta({ content: second });
+  if (calls.length === 0 && second !== '') delta({ content: second });
   for (const call of calls) {
     delta({ tool_calls: [{ index: call.index, function: { arguments: halves(call.function.arguments)[1] } }] });
   }

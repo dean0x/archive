@@ -2471,6 +2471,30 @@ describe('one trust class in each run', () => {
   });
 });
 
+// The history file of Aider and the database of Crush are in the project, so two of their sessions make no note active.
+// Each prompt here has the mark `later`, so only the class keeps a note a candidate.
+describe('a wish that two sessions of another agent repeat', () => {
+  const wish = (label: string): string[] => ['Always indent with tabs.', ...texts(label, 4)];
+
+  it.each([
+    ['two sessions of Aider', 'aider', 'aider', 3, 'candidate'],
+    ['two sessions of Crush', 'crush', 'crush', 3, 'candidate'],
+    ['one session of Aider and one of Crush', 'aider', 'crush', 3, 'candidate'],
+    // The control: an agent with no file of its own in the project.
+    ['two sessions of Codex', 'codex', 'codex', 2, 'active'],
+  ])('gives the note of %s the state that the class of the sessions allows', async (_name, one, two, trust, state) => {
+    const rig = createRig();
+    otherSession(rig, agentId(1), wish('First'), { agent: one });
+    otherSession(rig, agentId(2), wish('Second'), { agent: two });
+    rig.script(answer(() => [addLesson([cite(agentId(1), 1), cite(agentId(2), 1)])]));
+
+    await rig.go();
+
+    expect(classes(rig)).toEqual([trust]);
+    expect(rig.snapshot().items.map(item => item.state)).toEqual([state]);
+  });
+});
+
 describe('old and weak sessions never hide a new one', () => {
   it('leaves 1,100 sessions with skip out of the list', async () => {
     const rig = createRig();

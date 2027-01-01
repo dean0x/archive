@@ -1,5 +1,6 @@
 import { NAMES } from '@internal/contract';
 import type { ProjectRef } from '@internal/contract';
+import { readCache } from '../agents/cache-read.js';
 import { sideOf } from '../agents/copies.js';
 import { AGENT_READERS, LIST_LIMITS } from '../agents/readers.js';
 import type { AgentReader } from '../agents/readers.js';
@@ -7,6 +8,7 @@ import { sessionPlaces } from '../agents/table.js';
 import type { AgentRow, AgentTable } from '../agents/table.js';
 import { wakeReader } from '../capture/spawn.js';
 import type { SpawnFunction, StartReason } from '../capture/spawn.js';
+import { statPath } from '../fsx.js';
 import { scanAllHeaders } from '../store/headers.js';
 import type { Timer } from './rpc.js';
 
@@ -59,6 +61,7 @@ export interface AgentWork {
 
 export function createAgentWork(context: WorkContext, options: WorkOptions): AgentWork {
   const { p, row, table, served, after } = context;
+  const serverReason = row.endsHard ? 'watch' : 'server';
   const internal = options.env[NAMES.internalEnv] !== undefined;
   const began = (options.now ?? Date.now)();
   let started = false;
@@ -74,12 +77,27 @@ export function createAgentWork(context: WorkContext, options: WorkOptions): Age
     });
   }
 
+  /** The root, and the work folders that a scan kept. A look asks Git nothing. */
+  function knownFolders(): readonly string[] {
+    const cache = readCache(p);
+    return [...new Set([p.root, ...(cache.ok ? cache.value.folders : [])])];
+  }
+
   /** Size and time of the newest source files of the agent. No content is read. */
   function sources(): string {
     const reader = (options.readers ?? AGENT_READERS).find(one => one.agent === row.key);
     const places = sessionPlaces(row, options.env);
-    if (reader === undefined || !places.ok || places.value === null) return '';
-    const listed = reader.list(places.value, LIST_LIMITS);
+    if (reader === undefined || !places.ok) return '';
+    const given = places.value ?? (reader.projectPlaces === undefined ? undefined : []);
+    if (given === undefined) return '';
+    // A database is not opened here. A write that is only in its log changes the log, not the main file.
+    if (reader.watched !== undefined) {
+      return reader.watched(given, reader.projectPlaces === undefined ? [] : knownFolders()).map(path => {
+        const stat = statPath(path);
+        return stat.ok && stat.value !== undefined ? `${path}\0${stat.value.size}\0${stat.value.mtimeNs}` : '';
+      }).join('\0');
+    }
+    const listed = reader.list(given, LIST_LIMITS);
     if (!listed.ok) return '';
     return listed.value.sessions.flatMap(session => session.files)
       .toSorted((a, b) => b.mtimeMs - a.mtimeMs)
@@ -105,7 +123,7 @@ export function createAgentWork(context: WorkContext, options: WorkOptions): Age
       quietLooks = changed ? 0 : Math.min(quietLooks + 1, QUIET_WAKES + 1);
       // An agent can make its session file after the start of the server, where no look has seen it yet. The looks
       // go on, so a file that comes later is a change.
-      if (changed || (quietLooks <= QUIET_WAKES && !newSessionKnown())) wake('server');
+      if (changed || (quietLooks <= QUIET_WAKES && !newSessionKnown())) wake(serverReason);
     }
     stopLook = after(LOOK_MS, look);
   }
@@ -123,7 +141,7 @@ export function createAgentWork(context: WorkContext, options: WorkOptions): Age
       if (internal || started || ended || !served()) return;
       started = true;
       seen = sources();
-      wake('server');
+      wake(serverReason);
       note('SessionStart');
       stopLook = after(LOOK_MS, look);
     },
@@ -135,7 +153,7 @@ export function createAgentWork(context: WorkContext, options: WorkOptions): Age
       ended = true;
       stopLook?.();
       if (internal || !served()) return;
-      wake('server');
+      wake(serverReason);
       note('SessionEnd');
     },
   };

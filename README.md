@@ -31,6 +31,13 @@ The `archive` command works with Claude Code 2.1.286 or later. It also works wit
 - Kimi Code 2.11.0
 - Qwen Code 0.35.0
 - Gemini CLI 0.74.1
+- OpenCode 1.19.6 and 2.7.0
+- Goose 1.64.0
+- Crush 1.2.1
+- Cline 3.0.77
+- Aider 0.86.2
+
+[OpenCode and Goose](https://github.com/dean0x/archive/blob/main/docs/opencode-goose.md) and [Cline, Crush and Aider](https://github.com/dean0x/archive/blob/main/docs/cline-crush-aider.md) have limits of their own. Cline and Aider have no search inside the agent: run `archive recall search` in the project folder.
 
 A search in one agent finds the work of all of them. The last field of each header line names the agent. Here a search finds what you told Codex:
 
@@ -63,7 +70,7 @@ Always run integration tests against the real database, never a mock.
 
 That's our test project: two Claude Code sessions, one search. Each hit has its date, its branch and a citation. Open the moment around it with `archive recall show 0b7c2f1e#3 --context 5`.
 
-You rarely type this yourself. `init` gives each agent two search tools over MCP, and tells it that the archive is there. With its default settings, a print run of Gemini CLI (`gemini -p`) offers the model no search tool.
+You rarely type this yourself. `init` gives each agent except Cline and Aider two search tools over MCP, and tells it that the archive is there. With its default settings, a print run of Gemini CLI (`gemini -p`) offers the model no search tool.
 
 ## Keep the rules that matter
 
@@ -76,7 +83,7 @@ What you want: Setup needs no manual step except sign-in.
 The curator sends selected redacted excerpts to Claude Code. It sorts notes by kind: **what you want, decision, trap and way to work**. Each project can make one curator call in 30 minutes. There is no daily project cap. `archive doctor` shows the calls and tokens for each UTC day.
 
 - **A second look checks each new note before it goes to sessions.** Notes other than wishes need support from two sessions. [Messages to other agents count differently.](https://github.com/dean0x/archive/blob/main/docs/curation.md#sessions-of-other-agents)
-- **The notes reach your agents.** Claude Code, Qwen Code and Gemini CLI get them at session start. Codex, Pi and Kimi Code get them with their first search. Gemini CLI gets none while an editor controls it.
+- **The notes reach your agents.** Claude Code, Qwen Code and Gemini CLI get them at session start. OpenCode, Goose and Crush get them then or with their first search. Codex, Pi and Kimi Code get them with their first search. Cline and Aider get none, and Gemini CLI gets none while an editor controls it.
 - **A review checks active notes.** The clock starts with the first active note. A review is due after seven days, or sooner if enough notes become active.
 - **You can manage each note.** List the notes, then use a short code to show, accept, pin or retire one.
 

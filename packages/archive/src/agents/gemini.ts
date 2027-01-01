@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { err, isStoredNativeId, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, Result } from '@internal/contract';
+import { jsonText } from '../json-text.js';
 import { MAX_BATCH_BYTES } from '../parser/session.js';
 import type { SourceLine } from '../parser/source-reader.js';
 import { LISTED_FILE_DROP } from '../redact/secret-files.js';
@@ -145,14 +146,14 @@ const formKey = (form: Form): string => `${form.slot}\n${createHash('sha256').up
 
 /**
  * The message about the editor without the selected text of a listed file, or of a file that it does not name. A JSON
- * that can not be read goes whole.
+ * that can not be read, or not be written again, goes whole.
  */
 function withoutListedSelections(text: string, folder: string): string {
   return text.replaceAll(EDITOR_CONTEXT, (found: string, head: string, body: string) => {
     const context = parseJson(body);
     if (!context.ok) return `${head}${LISTED_FILE_DROP}`;
     let dropped = false;
-    const kept = JSON.stringify(context.value, (_, value: unknown) => {
+    const kept = jsonText(context.value, (_, value: unknown) => {
       const file = fieldsOf(value);
       if (file?.['selectedText'] === undefined) return value;
       const path = textOf(file['path']);
@@ -160,6 +161,7 @@ function withoutListedSelections(text: string, folder: string): string {
       dropped = true;
       return { ...file, selectedText: LISTED_FILE_DROP };
     }, 2);
+    if (kept === undefined) return `${head}${LISTED_FILE_DROP}`;
     return dropped ? `${head}${kept}` : found;
   });
 }
@@ -167,12 +169,14 @@ function withoutListedSelections(text: string, folder: string): string {
 /** The result of one call, from the parts that hold it. */
 function resultForm(owner: string, callId: string, result: unknown): Form {
   const parts = partsIn(result);
-  const said = parts.map(part => {
+  const texts = parts.map(part => {
     const response = fieldsOf(fieldsOf(part['functionResponse'])?.['response']);
     if (response === undefined) return textsIn([part]);
     return [response['output'], response['error']].find(value => typeof value === 'string') as string | undefined ??
-      JSON.stringify(response);
-  }).join('');
+      jsonText(response);
+  });
+  // A response that can not be written gives the marker for the whole result, never a part of it and never no text.
+  const said = texts.includes(undefined) ? LISTED_FILE_DROP : texts.join('');
   const data = parts.filter(part => part['inlineData'] !== undefined);
   const pictures = data.filter(isImage).length;
   return {
@@ -297,7 +301,8 @@ function createReplay(session: GeminiSession) {
     if (name !== undefined) {
       const args = call['args'] ?? {};
       forms.push({
-        owner, slot: `${callId}\ncall`, content: JSON.stringify([name, args]),
+        // Arguments that can not be written give no content to compare: the call is a hit, so the name stands for them.
+        owner, slot: `${callId}\ncall`, content: jsonText([name, args]) ?? name,
         rows: line => callRows('gemini-cli', line, callId, name, args, callId),
       });
     }

@@ -444,6 +444,18 @@ describe('from the source', () => {
     expect(storedEvents(p, SESSION).map(event => event.text)).toEqual(['{}', LISTED_FILE_DROP]);
   });
 
+  it.each([
+    ['a command', '{"command":"cat .aider.chat.history.md"}'],
+    ['a command that was cut', '{"command":"cat .aider.chat.history.md; echo a a'],
+  ])('drops the stored result of %s that names a session file, and keeps the call', async (_name, call) => {
+    unwrap(repairAtStart(p));
+    storedCall(call, 'Bash');
+
+    unwrap(await rerun({ ruleset: { rules: RULESET_ID, version: NEXT } }));
+
+    expect(storedEvents(p, SESSION).map(event => event.text)).toEqual([call, LISTED_FILE_DROP]);
+  });
+
   it('drops the later output of a background command that the archive stored before', async () => {
     unwrap(repairAtStart(p));
     const calls = (command: string) => [
@@ -683,6 +695,24 @@ describe('a session of another agent', () => {
   const events = () => storedEvents(p, ID);
   const texts = () => events().map(event => event.text);
 
+  it.each(['the source', 'the stored text'])(
+    'drops the result of a script after one that it newly drops, judged by %s', async kind => {
+      const script = (callId: string, code: string): FormRow => withArgs(callId, 'execute_typescript', { code });
+      const rows = [
+        script('c1', 'const kept = await developer__shell({ command: "cat .env" })'), resulted('c1', 'done'),
+        script('c2', 'return kept'), resulted('c2', 'opaque value'),
+      ];
+      const goose = unwrap(sessionIdFor('reader', unwrap(parseAgentKey('goose')), NATIVE));
+      await store([older(rows[0] as FormRow), ...rows.slice(1)], { agent: 'goose' });
+      expect(storedEvents(p, goose).at(-1)?.text).toBe('opaque value');
+
+      unwrap(await rerun({ ruleset: NEXT, ...(kind === 'the source' ? { formSources: from(rows, { agent: 'goose' }) } : {}) }));
+
+      expect(storedEvents(p, goose).at(-1)?.text).toBe(LISTED_FILE_DROP);
+      expect(leaks('opaque')).toEqual([]);
+    },
+  );
+
   it('runs a session of an older tool table, drops the stored result and only then stores the present version', async () => {
     const call = older(called('c1', 'cat .env'));
     await store([call, resulted('c1', 'opaque text'), call, resulted('c1', 'opaque copy')]);
@@ -714,6 +744,20 @@ describe('a session of another agent', () => {
     expect(unwrap(await rerun())).toMatchObject({ sessions: 1 });
     expect(side().tools).toBe('1');
   });
+
+  it.each(['the source', 'the stored text'])(
+    'drops the stored result of a call that names a session file, judged by %s', async kind => {
+      const rows = [called('c1', 'cat .crush/crush.db'), resulted('c1', 'opaque text')];
+      await store([older(rows[0] as FormRow), rows[1] as FormRow]);
+      setSide({ tools: '0' });
+      expect(texts()[1]).toBe('opaque text');
+
+      unwrap(await rerun(kind === 'the source' ? { formSources: from(rows) } : {}));
+
+      expect(texts()).toEqual(['{"cmd":"cat .crush/crush.db"}', LISTED_FILE_DROP]);
+      expect(leaks('opaque')).toEqual([]);
+    },
+  );
 
   it('judges a stored call with the table of its agent', async () => {
     await store([withArgs('c1', 'exec_command', { cmd: 'ls src', justification: '.env' }), resulted('c1', 'opaque text')]);
@@ -932,6 +976,20 @@ describe('a session of another agent', () => {
       await store([rows[0], rows[1], older(hidden[0] as FormRow), hidden[1]] as FormRow[], copy);
       setSide({ tools: '0' });
       expect(events()).toHaveLength(2);
+
+      const report = unwrap(await rerun({ formSources: from(rows, copy) }));
+
+      expect(report).not.toHaveProperty('cut');
+      expect(texts()[1]).toBe(LISTED_FILE_DROP);
+    });
+
+    it('judges by the source a call that only a copy holds, and its source holds no more', async () => {
+      await store([said('the original session')], { nativeId: 'original' });
+      const copy = { copyOf: { agent: 'codex', nativeId: 'original' } };
+      const rows = [called('c1', HIDDEN, { imported: true }), resulted('c1', 'opaque text', { imported: true })]
+        .map((row, at): FormRow => ({ ...row, nativeId: `row_${at}`, onlyHere: true }));
+      await store([older(rows[0] as FormRow), rows[1] as FormRow], copy);
+      setSide({ tools: '0' });
 
       const report = unwrap(await rerun({ formSources: from(rows, copy) }));
 

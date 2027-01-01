@@ -3,10 +3,10 @@ import { agentSessionCounts } from '../agents/counts.js';
 import { coverAllAgents } from '../agents/decision.js';
 import type { DecisionWrite } from '../agents/decision.js';
 import { readDecision } from '../agents/decision-read.js';
+import { agentFound } from '../agents/found.js';
 import { homeOf } from '../agents/served.js';
-import { AGENT_TABLE, hasOtherAgent, sessionPlaces, splitPlace } from '../agents/table.js';
+import { AGENT_TABLE, hasOtherAgent } from '../agents/table.js';
 import type { AgentRow, AgentTable } from '../agents/table.js';
-import { statPath } from '../fsx.js';
 import { isManagedOnDisk } from '../project.js';
 import { MADE, hasEntryFolder, setUpEntries } from './agent-entries.js';
 import type { EntryOutcome } from './agent-entries.js';
@@ -18,27 +18,12 @@ import { listProject } from './machine-file.js';
  * fails `init`. A hook process never loads this module.
  */
 
-export type AgentFound = 'found' | 'not-found' | 'unknown';
-
 /**
- * Is the agent on this machine? It looks only if a folder or file is there: the part of each place before its first
- * `*`. It reads no content and lists no folder. A bad variable or a place that is not known gives `unknown`.
+ * Are the sessions of this agent here, or the folder that gets our entry? A place that can not be checked counts. An
+ * agent with no place keeps its file in the project, so it is not one that the machine shows.
  */
-export function agentFound(row: AgentRow, env: NodeJS.ProcessEnv): AgentFound {
-  const places = sessionPlaces(row, env);
-  if (!places.ok || places.value === null) return 'unknown';
-  let found: AgentFound = 'not-found';
-  for (const place of places.value) {
-    const there = statPath(splitPlace(place).folder);
-    if (!there.ok) found = 'unknown';
-    else if (there.value !== undefined) return 'found';
-  }
-  return found;
-}
-
-/** Are the sessions of this agent here, or the folder that gets our entry? A place that can not be checked counts. */
 export const agentHere = (row: AgentRow, env: NodeJS.ProcessEnv, home: string): boolean =>
-  agentFound(row, env) !== 'not-found' || hasEntryFolder(row.key, env, home);
+  row.place !== null && (agentFound(row, env) !== 'not-found' || hasEntryFolder(row.key, env, home));
 
 /**
  * Is an active agent other than Claude Code on this machine? Without one, nothing of the other agents is written outside
@@ -53,6 +38,8 @@ export interface JoinOptions {
   /** The node binary and the cli entry that our entries name. */
   readonly source: HookCommandSource;
   readonly table?: AgentTable;
+  /** The agent that `init --add-entry` names. */
+  readonly addEntry?: string;
 }
 
 export interface Joined {
@@ -92,7 +79,7 @@ function found(p: ProjectRef, table: AgentTable, env: NodeJS.ProcessEnv): readon
  * machine. In the last case the project records the yes, so a later agent is covered, and nothing else is written.
  */
 export function joinAgents(p: ProjectRef, options: JoinOptions): Joined | undefined {
-  const { env, source, table = AGENT_TABLE } = options;
+  const { env, source, table = AGENT_TABLE, addEntry } = options;
   const home = homeOf(env);
   if (!hasOtherAgent(table) || home === undefined) return undefined;
   const managed = isManagedOnDisk(p);
@@ -117,7 +104,9 @@ export function joinAgents(p: ProjectRef, options: JoinOptions): Joined | undefi
   if (listed.value === 'taken') return report({ decision, failed: 'taken', changed: decided });
   const joined = decided || listed.value === 'written';
 
-  const entries = setUpEntries(p, { env, source, table, noWait: true, putBack: true });
+  const entries = setUpEntries(p, {
+    env, source, table, noWait: true, putBack: true, ...(addEntry === undefined ? {} : { addEntry }),
+  });
   if (!entries.ok) return report({ decision, failed: entries.error.code, changed: joined });
   const made = entries.value.some(entry => MADE.has(entry.state));
   return report({ decision, entries: entries.value, changed: joined || made });

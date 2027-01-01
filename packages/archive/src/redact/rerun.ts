@@ -38,7 +38,7 @@ import type { LateOutput, RunningSessions } from './late-output.js';
 import { RULESET_ID, RULESET_VERSION } from './rules.js';
 import { REDACTION_DROP, createRedactionRunner, runnerPool } from './runner.js';
 import type { RedactedText, Runners, ThreadRunner } from './runner.js';
-import { LISTED_FILE_DROP, judgeStoredAgentUse, judgeStoredToolUse } from './secret-files.js';
+import { LISTED_FILE_DROP, dropsResult, judgeStoredAgentUse, judgeStoredToolUse } from './secret-files.js';
 
 /** Events or feedback lines that are read, redacted and written in one step. */
 export const RERUN_PAGE = 500;
@@ -337,7 +337,7 @@ function judgeStored({ calls, tasks, dropped: hits }: StoredRule, event: Archive
   const key = `${event.agent}:${event.tool_use_id}`;
   if (event.kind === 'tool_use' && event.tool !== null) {
     const verdict = judgeStoredToolUse(event.tool, event.text);
-    const hit = verdict.hit || late.isDropped(event.tool, event.text) || calls.get(key) === true;
+    const hit = dropsResult(verdict) || late.isDropped(event.tool, event.text) || calls.get(key) === true;
     calls.set(key, hit);
     if (hit) hits.add(event.tool_use_id);
     return verdict.hit ? { ...event, text: JSON.stringify(verdict.input) } : event;
@@ -487,7 +487,7 @@ function judgeAgentStored(
     return kept;
   }
   const verdict = judgeStoredAgentUse(input => useOf(tool, input), event.text);
-  const closes = running.drops(tool, event.text, verdict.hit);
+  const closes = running.drops(tool, event.text, dropsResult(verdict));
   if (closes && id !== null) hits.add(id);
   if (!verdict.hit) return { event, fresh: undefined, cut: !closes && event.truncated };
   const text = typeof verdict.input === 'string' ? verdict.input : JSON.stringify(verdict.input);

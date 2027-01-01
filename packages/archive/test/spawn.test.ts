@@ -62,7 +62,7 @@ describe('spawnWorker', () => {
     });
   });
 
-  it.each(['hook', 'command', 'server', 'tool'] as const)('tells the worker that a %s started it, not the caller', reason => {
+  it.each(['hook', 'command', 'server', 'watch', 'tool'] as const)('tells the worker that a %s started it, not the caller', reason => {
     const { calls, spawn } = recorder();
     const inherited = reason === 'hook' ? 'tool' : 'hook';
     unwrap(spawnWorker(p, { entry: ENTRY, env: { [NAMES.startReasonEnv]: inherited }, reason, spawn }));
@@ -139,7 +139,7 @@ describe('spawnWorker', () => {
 });
 
 describe('the start reason', () => {
-  it.each(['hook', 'command', 'server', 'tool'])('reads the word %s', word => {
+  it.each(['hook', 'command', 'server', 'watch', 'tool'])('reads the word %s', word => {
     expect(parseStartReason(word)).toBe(word);
   });
 
@@ -151,6 +151,7 @@ describe('the start reason', () => {
     ['hook', true, true, true],
     ['command', true, true, true],
     ['server', true, true, false],
+    ['watch', true, true, false],
     ['tool', true, false, false],
   ] as const)('gives a %s start its rights', (reason, readsSessions, changesSettings, writesDecision) => {
     expect(startRights(reason)).toEqual({ readsSessions, changesSettings, writesDecision });

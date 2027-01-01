@@ -10,8 +10,8 @@ import { err, ok } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { unwrap } from '../../../tests/helpers/archive-project.js';
 import {
-  insertElement, insertIntoFile, insertMember, removeBackup, removeElement, removeFromFile, removeMember, replaceElement,
-  replaceInFile, replaceMember, unnamedBackup,
+  insertElement, insertIntoFile, insertMember, readValue, removeBackup, removeElement, removeFromFile, removeMember,
+  replaceElement, replaceInFile, replaceMember, unnamedBackup,
 } from '../src/install/text-insert.js';
 import type { Insertion, Removal, Replacement } from '../src/install/text-insert.js';
 
@@ -718,6 +718,7 @@ describe('a change of the file', () => {
     ['the folder is open to others', () => chmodSync(folder, 0o777)],
     ['the backup is open to others', () => chmodSync(backup, 0o644)],
     ['the backup has a second name', () => linkSync(backup, join(home, 'second'))],
+    ['the settings file can not be opened', () => chmodSync(file, 0o000)],
   ])('keeps the backup when %s', (_name, damage) => {
     plant(BEFORE);
     plantBackup('the first state');
@@ -725,4 +726,233 @@ describe('a change of the file', () => {
     expect(removeBackup(file, holds)).toEqual(ok('kept'));
     expect(readFileSync(backup, 'utf8')).toBe('the first state');
   });
+});
+
+describe('a file with comments and trailing commas', () => {
+  const jsonc = (text: string, path = PATH) => unwrap(insertMember(Buffer.from(text), path, 'archive', VALUE, 'jsonc'));
+  const without = (text: string, path = PATH) => unwrap(removeMember(Buffer.from(text), path, 'archive', VALUE, 'jsonc'));
+  const crlf = (text: string) => text.replaceAll('\n', '\r\n');
+  const bothEnds = (cases: readonly (readonly [string, string, string])[]): readonly [string, string, string, string][] =>
+    cases.flatMap(([name, before, after]): [string, string, string, string][] => [
+      [name, 'LF', before, after], [name, 'CRLF', crlf(before), crlf(after)],
+    ]);
+  /** A file whose object `mcpServers` holds these lines. */
+  const held = (lines: string) => `{\n  "mcpServers": {\n${lines}\n  }\n}\n`;
+
+  // The object of our member is there before, so a removal gives the same bytes back.
+  it.each(bothEnds([
+    ['a line comment after the last member', held('    "a": 1 // why'), held(`    "a": 1, // why\n    "archive": ${VALUE}`)],
+    ['a comma after the last member', held('    "a": 1,'), held(`    "a": 1,\n    "archive": ${VALUE},`)],
+    ['a comma and a comment', held('    "a": 1, // why'), held(`    "a": 1, // why\n    "archive": ${VALUE},`)],
+    ['a comment before the comma', held('    "a": 1 /* why */,'), held(`    "a": 1 /* why */,\n    "archive": ${VALUE},`)],
+    ['a line comment alone in the object', held('    // none yet'), held(`    // none yet\n    "archive": ${VALUE}`)],
+    ['a block comment alone on one line', '{"mcpServers":{/* none */}}', `{"mcpServers":{/* none */ "archive":${VALUE}}}`],
+    ['a comment in front of the name, which is no indent', held('    /* one */ "a": 1'),
+      held(`    /* one */ "a": 1,\n    "archive": ${VALUE}`)],
+    ['a block comment over lines that ends in front of the name', held('    /* one\n           two */ "a": 1'),
+      held(`    /* one\n           two */ "a": 1,\n    "archive": ${VALUE}`)],
+    ['a member that is a comment', held('    "a": 1\n    // "b": 2'), held(`    "a": 1,\n    // "b": 2\n    "archive": ${VALUE}`)],
+    ['a block comment over lines after the value', held('    "a": 1 /* x\n    y */'),
+      held(`    "a": 1, /* x\n    y */\n    "archive": ${VALUE}`)],
+    ['a comment between the name and the value', held('    "a" /* c */ : 1'),
+      held(`    "a" /* c */ : 1,\n    "archive": ${VALUE}`)],
+    ['tabs', '{\n\t"mcpServers": {\n\t\t"a": 1 // why\n\t}\n}\n', `{\n\t"mcpServers": {\n\t\t"a": 1, // why\n\t\t"archive": ${VALUE}\n\t}\n}\n`],
+    ['one line with a comma', '{"mcpServers":{"a":1,},}', `{"mcpServers":{"a":1,"archive":${VALUE},},}`],
+    ['one line with a comma and a space', '{"mcpServers": {"a": 1, }}', `{"mcpServers": {"a": 1, "archive": ${VALUE}, }}`],
+    ['one line with a block comment', '{"mcpServers":{"a":1 /* x */}}', `{"mcpServers":{"a":1, /* x */ "archive":${VALUE}}}`],
+    ['one line with a line comment, which needs a line end', '{"mcpServers":{"a":1 // x\n}}',
+      `{"mcpServers":{"a":1, // x\n"archive":${VALUE}\n}}`],
+    ['comments around the object', `// head\n{\n  /* a */ "x": 1,\n  // between\n  "mcpServers": {}\n}\n// tail\n`,
+      `// head\n{\n  /* a */ "x": 1,\n  // between\n  "mcpServers": {"archive":${VALUE}}\n}\n// tail\n`],
+    ['comment marks in strings', held('    "u": "https://x", "q": "/* no", "r": "*/ no //"'),
+      held(`    "u": "https://x", "q": "/* no", "r": "*/ no //", "archive": ${VALUE}`)],
+    ['quotes and brackets in comments', held('    // "}{][ \\" ,\n    "a": 1 /* "}, */'),
+      held(`    // "}{][ \\" ,\n    "a": 1, /* "}, */\n    "archive": ${VALUE}`)],
+    ['a character of two code units in a comment', held('    "a": 1 // \u{1d11e} ok'),
+      held(`    "a": 1, // \u{1d11e} ok\n    "archive": ${VALUE}`)],
+    ['spaces at the end of a line comment', held('    "a": 1 // why   '), held(`    "a": 1, // why   \n    "archive": ${VALUE}`)],
+  ]))('adds next to %s (%s), and a removal gives the same bytes', (_name, _eol, before, after) => {
+    expect(textOf(jsonc(before))).toBe(after);
+    expect(bytesOf(without(after))).toBe(before);
+  });
+
+  it.each(bothEnds([
+    ['a new object after a commented member', '{\n  "theme": "x" // t\n}\n',
+      `{\n  "theme": "x", // t\n  "mcpServers": {\n    "archive": ${VALUE}\n  }\n}\n`],
+    ['a new object in a one-line file with a line comment', '{"a":1 // x\n}',
+      `{"a":1, // x\n"mcpServers":{"archive":${VALUE}}\n}`],
+  ]))('adds %s (%s)', (_name, _eol, before, after) => {
+    expect(textOf(jsonc(before))).toBe(after);
+  });
+
+  it.each(bothEnds([
+    ['a first member with a comment behind it', held(`    "archive": ${VALUE}, // mine\n    "b": 1`),
+      held('    // mine\n    "b": 1')],
+    ['a last member with a comment before it', held(`    "a": 1, // c\n    "archive": ${VALUE}`), held('    "a": 1 // c')],
+    ['a last member with a comment behind it', held(`    "a": 1,\n    "archive": ${VALUE} // mine`), held('    "a": 1 // mine')],
+    ['an only member between comments', held(`    // one\n    "archive": ${VALUE}\n    // two`), held('    // one\n    // two')],
+    ['an only member with a comma', held(`    "archive": ${VALUE},`), '{\n  "mcpServers": {\n  }\n}\n'],
+    ['a line comment before it and the bracket on its line', `{"mcpServers":{"a":1, // c\n"archive":${VALUE}}}`,
+      '{"mcpServers":{"a":1 // c\n}}'],
+    ['a line comment before an only member and the bracket on its line', `{"mcpServers":{ // c\n"archive":${VALUE}}}`,
+      '{"mcpServers":{ // c\n}}'],
+    // A space or a tab that stays behind the cut must not become a part of the comment.
+    ['a line comment before an only member and a space behind it', held(`    // c\n    "archive": ${VALUE} `),
+      held('    // c\n     ')],
+    ['a line comment before it and a comma and a space behind it', held(`    // c\n    "archive": ${VALUE}, `),
+      held('    // c\n     ')],
+    ['a line comment before a last member and a tab behind it', held(`    "a": 1, // c\n    "archive": ${VALUE}\t`),
+      held('    "a": 1 // c\n    \t')],
+  ]))('takes out %s (%s), and keeps each comment', (_name, _eol, before, after) => {
+    expect(bytesOf(without(before))).toBe(after);
+  });
+
+  it.each([
+    ['in the value', held('    "archive": {"command":"/n/node",/* mine */"args":["/e/bin.js","mcp"]}')],
+    ['between the name and the value', held(`    "archive" /* mine */: ${VALUE}`)],
+  ])('does not take out a member with a comment %s', (_name, text) => {
+    expect(without(text)).toEqual({ state: 'other' });
+  });
+
+  it('replaces only the value, keeps each comment, and refuses a value that holds one', () => {
+    const before = held(`    // one\n    "archive" /* two */: ${VALUE}, // three`);
+    const replaced = unwrap(replaceMember(Buffer.from(before), PATH, 'archive', VALUE, NEW, 'jsonc'));
+    expect(bytesOf(replaced)).toBe(before.replace(VALUE, NEW));
+    const changed = held('    "archive": {"command":"/n/node","args":["/e/bin.js","mcp"] // mine\n    }');
+    expect(unwrap(replaceMember(Buffer.from(changed), PATH, 'archive', VALUE, NEW, 'jsonc'))).toEqual({ state: 'other' });
+  });
+
+  it.each([
+    ['a block comment with no end', '{"a":1} /* open'],
+    ['a block comment that is the whole value', '/* open'],
+    ['a comma in an empty list', '{"a":[,]}'],
+    ['a comma in an empty object', '{,}'],
+    ['two commas at the end', '{"a":[1,,]}'],
+    ['a comma with no value', '{"a":,}'],
+    ['a comma before the file', ',{}'],
+    ['a comma after the file', '{},'],
+    ['a comma before a comment and a comma', '{"a":1,/* x */,}'],
+    ['a lone slash', '{"a":1}/'],
+    ['single quotes', "{'a':1}"],
+    ['a name with no quotes', '{a:1}'],
+    ['a byte order mark', '\ufeff{}'],
+    ['a comment that joins two words', '{"a":tr/**/ue}'],
+  ])('refuses %s', (_name, text) => {
+    expect(jsonc(text)).toEqual({ state: 'unparsable' });
+    expect(without(text)).toEqual({ state: 'unparsable' });
+  });
+
+  it('counts the depth outside comments only', () => {
+    expect(jsonc(`{"a":1 /* ${'['.repeat(200)} */}`).state).toBe('inserted');
+    expect(jsonc(`{"a":${'['.repeat(65)}${']'.repeat(65)}, // x\n}`)).toEqual({ state: 'too-deep' });
+  });
+
+  it('reads a large file of comments and commas', () => {
+    const text = `{"a":[${'1,/*x*/\n//y\n'.repeat(20_000)}],}`;
+    expect(jsonc(text).state).toBe('inserted');
+  });
+
+  it.each(['{\n  // mine\n  "a": 1\n}\n', '{"a":1,}', '{"a":1 /* mine */}'])('refuses %j without the word', text => {
+    const bytes = Buffer.from(text);
+    const refused = { state: 'unparsable' };
+    expect(unwrap(insertMember(bytes, PATH, 'archive', VALUE))).toEqual(refused);
+    expect(unwrap(insertElement(bytes, PATH, VALUE))).toEqual(refused);
+    expect(unwrap(removeMember(bytes, [], 'a', '1'))).toEqual(refused);
+    expect(unwrap(removeElement(bytes, PATH, VALUE))).toEqual(refused);
+    expect(unwrap(replaceMember(bytes, [], 'a', '1', '2'))).toEqual(refused);
+    expect(unwrap(replaceElement(bytes, PATH, VALUE, NEW))).toEqual(refused);
+  });
+
+  it('gives the value of a file in the syntax that is named', () => {
+    const bytes = Buffer.from('{"a":[1,], // x\n}');
+    expect(readValue(bytes, 'jsonc')).toEqual({ state: 'read', value: { a: [1] } });
+    expect(readValue(bytes)).toEqual({ state: 'unparsable' });
+  });
+});
+
+/** One invented file with comments and commas after last items. `mcp`, if it is there, is an object. */
+function commented(random: (below: number) => number, style: Style, depth: number): string {
+  const note = (): string => {
+    if (random(4) !== 0) return '';
+    const kind = ['// why', '/* a */', '/* "}{][ , */', '// "x": 1,', '/* two\n lines */', '//', '/**/', '// */ /*'];
+    const text = (kind[random(kind.length)] ?? '//').replace('\n', style.eol);
+    return ` ${text}${text.startsWith('//') ? style.eol : ''}`;
+  };
+  const list = depth > 0 && random(3) === 0;
+  const names = ['mcp', 'a', 'b', 'u', 'brace{', '//no', '/*no'].sort(() => random(3) - 1).slice(0, random(4));
+  const scalar = () => ['1', 'true', 'null', '"https://x"', '"/* no"', '"a, ]"'][random(6)] ?? '1';
+  const items = names.map(name => {
+    const nested = name === 'mcp' && !list;
+    const value = depth < 2 && (nested || random(3) === 0) ? commented(random, style, depth + 1) : scalar();
+    const object = nested && !value.trimStart().startsWith('{') ? `{${note()}}` : value;
+    const head = list ? '' : `${JSON.stringify(name)}${note()}${style.colon}`;
+    return `${note()}${head}${object}${note()}`;
+  });
+  const [open, close] = list ? ['[', ']'] : ['{', '}'];
+  const pad = style.indent === null ? '' : style.eol + style.indent.repeat(depth + 1);
+  const tail = items.length > 0 && random(3) === 0 ? ',' : '';
+  const end = style.indent === null ? '' : style.eol + style.indent.repeat(depth);
+  return `${open}${items.map(item => `${pad}${item}`).join(style.indent === null ? style.comma : ',')}${tail}${note()}${end}${close}`;
+}
+
+it('keeps each comment and each byte, and gives the file back, on many invented files with comments', () => {
+  const random = chance(23);
+  const TOKEN = /"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//gu;
+  const notes = (text: string) => [...text.matchAll(TOKEN)].map(found => found[0]).filter(token => token.startsWith('/'));
+  const parsed = (text: string) => JSON.parse(text.replace(TOKEN, token => (token.startsWith('/') ? ' ' : token))
+    .replace(/"(?:\\.|[^"\\])*"|,(?=\s*[\]}])/gu, token => (token === ',' ? '' : token))) as Record<string, any>;
+  const inOrder = (old: string, next: string): boolean => {
+    let found = 0;
+    for (let at = 0; at < next.length; at += 1) if (next[at] === old[found]) found += 1;
+    return found === old.length;
+  };
+  let back = 0;
+  for (let round = 0; round < 2_000; round += 1) {
+    const indent = [null, '  ', '\t'][random(3)] ?? null;
+    const style: Style = {
+      indent, eol: random(2) === 0 ? '\n' : '\r\n', colon: indent === null && random(2) === 0 ? ':' : ': ',
+      comma: random(2) === 0 ? ',' : ', ',
+    };
+    const before = commented(random, style, 0);
+    const added = unwrap(insertMember(Buffer.from(before), ['mcp'], 'archive', VALUE, 'jsonc'));
+    const context = `round ${round}: ${JSON.stringify(before)}`;
+    expect(added.state, context).toBe('inserted');
+    const after = textOf(added);
+    expect(inOrder(before, after), context).toBe(true);
+    expect(notes(after), context).toEqual(notes(before));
+    const expected = parsed(before);
+    const present = Object.hasOwn(expected, 'mcp');
+    expected['mcp'] ??= {};
+    expected['mcp']['archive'] = JSON.parse(VALUE);
+    expect(JSON.stringify(parsed(after)), context).toBe(JSON.stringify(expected));
+    const removed = bytesOf(unwrap(removeMember(Buffer.from(after), ['mcp'], 'archive', VALUE, 'jsonc')));
+    expect(notes(removed), context).toEqual(notes(before));
+    if (present) {
+      expect(removed, context).toBe(before);
+      back += 1;
+    }
+  }
+  expect(back).toBeGreaterThan(400);
+});
+
+it('takes our member out after edits of a person around it, on many invented files with comments', () => {
+  const random = chance(41);
+  const pick = (all: readonly string[]): string => all[random(all.length)] ?? '';
+  const COMMENTS = ['// a "b" } , /* x\n', '/* , ] " */', '/**/', '// c\r\n', '//\n'];
+  const gap = (): string => pick(['', ' ', '\n', '\n  ', '\t', '\r\n  ', ...COMMENTS, ...COMMENTS.map(one => ` ${one} `)]);
+  const wrong: string[] = [];
+  for (let round = 0; round < 3_000; round += 1) {
+    const others = Array.from({ length: random(3) }, (_, at) => `${gap()}"s${at}":${gap()}${pick(['1', '[1,2]', '"/*"'])}${gap()}`);
+    const added = textOf(unwrap(insertMember(
+      Buffer.from(`{"mcp":{${others.join(',')}${gap()}}}`), ['mcp'], 'archive', VALUE, 'jsonc',
+    )));
+    const start = added.lastIndexOf('"archive"');
+    const end = added.indexOf(VALUE, start) + VALUE.length;
+    const before = pick(['', gap(), `${gap()}"new":1${gap()},${gap()}`]);
+    const after = pick(['', gap(), `${gap()},${gap()}"late":1${gap()}`]);
+    const edited = `${added.slice(0, start)}${before}${added.slice(start, end)}${after}${added.slice(end)}`;
+    const gone = removeMember(Buffer.from(edited), ['mcp'], 'archive', VALUE, 'jsonc');
+    if (!gone.ok || gone.value.state !== 'removed') wrong.push(`${gone.ok ? gone.value.state : gone.error.code}: ${edited}`);
+  }
+  expect([wrong.length, wrong[0]]).toEqual([0, undefined]);
 });

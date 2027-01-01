@@ -14,7 +14,7 @@ import { toolTableOf, toolUseOf } from '../src/agents/tools.js';
 import { checkActiveProject } from '../src/project.js';
 import {
   LISTED_FILE_DROP, MAX_OPEN_SECRET_PAIRS, MAX_PATH_VALUES, MAX_UNKNOWN_DEPTH, MAX_UNKNOWN_TEXTS, NO_CALL_DROP,
-  agentResultDrop, judgeAgentUse, openAgentCall, restoreOpenPairs, snapshotOpenPairs,
+  agentResultDrop, judgeAgentUse, judgeStoredAgentUse, openAgentCall, restoreOpenPairs, snapshotOpenPairs,
 } from '../src/redact/secret-files.js';
 import type { OpenPairs } from '../src/redact/secret-files.js';
 import { repairAtStart } from '../src/store/repair.js';
@@ -24,6 +24,7 @@ const CODEX = agent('codex');
 const OPENCODE = agent('opencode');
 const PI = agent('pi');
 const CLINE = agent('cline');
+const CRUSH = agent('crush');
 const KIMI = agent('kimi-code');
 const QWEN = agent('qwen-code');
 const GEMINI = agent('gemini-cli');
@@ -63,7 +64,20 @@ const ENV_READS: ReadonlyArray<readonly [AgentKey, Readonly<Record<string, reado
       patch('*** Delete File: .env'), patch('*** Update File: notes.txt', '*** Move to: .env', '@@', ` KEY=${VALUE}`),
     ],
   }],
-  [OPENCODE, { bash: [{ command: 'cat .env', description: 'Show the file' }], read: [{ filePath: '/work/.env' }] }],
+  [OPENCODE, {
+    bash: [{ command: 'cat .env', description: 'Show the file' }],
+    shell: [{ command: 'cat .env' }],
+    read: [{ filePath: '/work/.env' }, { path: '/work/.env' }],
+    write: [{ filePath: '/work/.env', content: `KEY=${VALUE}` }, { path: '.env', content: `KEY=${VALUE}` }],
+    edit: [{ filePath: '/work/.env', oldString: 'KEY=', newString: `KEY=${VALUE}` }, { path: '.env', newString: VALUE }],
+    apply_patch: [{ patchText: patch('*** Update File: app/.env', '@@', `-KEY=${VALUE}`, '+KEY=x') }],
+    patch: [{ patchText: patch('*** Update File: app/.env', '@@', `-KEY=${VALUE}`, '+KEY=x') }],
+    grep: [{ pattern: 'KEY', include: '.env*' }, { pattern: 'KEY', path: '.env', include: '*.ts' }],
+    glob: [{ pattern: '*', path: '.env' }],
+    ...otherSamples(
+      'invalid', 'plan_exit', 'question', 'skill', 'subagent', 'task', 'todowrite', 'webfetch', 'websearch',
+    ),
+  }],
   [PI, {
     bash: [{ command: 'cat .env' }],
     read: [{ path: '/work/.env' }, { path: '@.env' }],
@@ -120,10 +134,40 @@ const ENV_READS: ReadonlyArray<readonly [AgentKey, Readonly<Record<string, reado
       'write_todos',
     ),
   }],
+  [CRUSH, {
+    bash: [{ command: 'cat .env' }, { command: 'cat config.json', working_dir: '.docker' }],
+    shell_command: [{ command: 'cat .env' }],
+    view: [{ file_path: '/work/.env' }],
+    write: [{ file_path: '/work/.env', content: `KEY=${VALUE}` }],
+    edit: [{ file_path: '.env', old_string: 'KEY=', new_string: `KEY=${VALUE}` }],
+    multiedit: [{ file_path: '.env', edits: [{ old_string: 'KEY=', new_string: `KEY=${VALUE}` }] }],
+    download: [{ url: 'https://example.invalid/env', file_path: '.env' }],
+    grep: [{ pattern: 'KEY', path: '.env' }, { pattern: 'KEY', include: '.env*' }],
+    glob: [{ pattern: '*', path: '.env' }],
+    ls: [{ path: '.env' }],
+    fetch: [{ url: 'https://example.invalid/env', file_path: '.env' }],
+    ...otherSamples(
+      'agent', 'agent_dispatch', 'agent_send', 'agent_status', 'agent_stop', 'agentic_fetch', 'crush_info', 'job_kill',
+      'job_list', 'job_output', 'list_mcp_resources', 'question', 'recall', 'sourcegraph', 'todos', 'web_fetch',
+      'web_search', 'mcp__archive__search', 'mcp__archive__show', 'mcp_archive_search', 'mcp_archive_show',
+    ),
+  }],
   [CLINE, {
-    read_files: [{ files: [{ path: '/work/a.ts' }, { path: '/work/.env' }] }],
-    run_commands: [{ commands: ['ls', 'cat .env'] }],
+    read_files: [
+      { files: [{ path: '/work/a.ts' }, { path: '/work/.env' }] }, { paths: ['a.ts', '.env'] }, { file_path: '.env' },
+      { files: '.env' }, { files: { path: '.env' } }, '/work/.env', '"/work/.env"',
+    ],
+    run_commands: [
+      { commands: ['ls', 'cat .env'] }, { commands: 'cat .env' }, { command: 'cat .env' }, { cmd: 'cat .env' },
+      'cat .env', { command: 'cat', args: ['.env'] }, { commands: [{ command: 'cat', args: ['.env'] }] },
+    ],
     file: [{ type: 'file', path: '/work/.env', content: `KEY=${VALUE}` }],
+    editor: [{ path: '/work/.env', old_text: 'KEY=', new_text: `KEY=${VALUE}` }],
+    apply_patch: [
+      { input: patch('*** Update File: .env', '@@', `+KEY=${VALUE}`) }, patch('*** Add File: .env', `+KEY=${VALUE}`),
+    ],
+    search_codebase: [{ queries: ['KEY'], path: '.env' }],
+    ...otherSamples('ask_question', 'fetch_web_content', 'skills', 'submit_and_exit', 'switch_to_act_mode'),
   }],
 ];
 
@@ -137,10 +181,28 @@ describe('the tool tables', () => {
       .map(key => [key, [...toolTableOf(agent(key)).tools.keys()]] as const)
       .filter(([, tools]) => tools.length > 0);
     expect(Object.fromEntries(rows)).toEqual({
-      codex: ['exec_command', 'apply_patch'], opencode: ['bash', 'read'],
+      codex: ['exec_command', 'apply_patch'],
+      opencode: [
+        'bash', 'shell', 'read', 'write', 'edit', 'apply_patch', 'patch', 'grep', 'glob', 'invalid', 'plan_exit',
+        'question', 'skill', 'subagent', 'task', 'todowrite', 'webfetch', 'websearch',
+      ],
       pi: ['bash', 'read', 'write', 'edit', 'grep', 'find', 'ls'],
       'kimi-code': ['Bash', 'Read', 'Write', 'Edit', 'Grep', 'Glob', 'Agent'],
-      cline: ['read_files', 'run_commands', 'file'],
+      cline: [
+        'read_files', 'run_commands', 'file', 'editor', 'apply_patch', 'search_codebase', 'ask_question',
+        'fetch_web_content', 'skills', 'submit_and_exit', 'switch_to_act_mode',
+      ],
+      crush: [
+        'bash', 'shell_command', 'view', 'write', 'edit', 'multiedit', 'download', 'grep', 'glob', 'ls', 'fetch',
+        'agent', 'agent_dispatch', 'agent_send', 'agent_status', 'agent_stop', 'agentic_fetch', 'crush_info',
+        'job_kill', 'job_list', 'job_output', 'list_mcp_resources', 'question', 'recall', 'sourcegraph', 'todos',
+        'web_fetch', 'web_search', 'mcp__archive__search', 'mcp__archive__show', 'mcp_archive_search',
+        'mcp_archive_show',
+      ],
+      goose: [
+        'shell', 'write', 'edit', 'tree', 'read_image', 'developer__shell', 'developer__write', 'developer__edit',
+        'developer__tree', 'developer__read_image',
+      ],
       'qwen-code': [
         'run_shell_command', 'monitor', 'read_file', 'zoom_image', 'write_file', 'edit', 'notebook_edit', 'grep_search',
         'glob', 'list_directory', 'advisor', 'agent', 'ask_user_question', 'ask_user_question_async', 'autofix_pr',
@@ -191,8 +253,19 @@ describe('the tool tables', () => {
         tools: { exec_command: { class: 'shell', commands: 'cmd' }, apply_patch: { class: 'write', patch: true } },
       },
       opencode: {
-        version: '1',
-        tools: { bash: { class: 'shell', commands: 'command' }, read: { class: 'read', paths: { field: 'filePath' } } },
+        version: '3',
+        tools: {
+          ...named({ class: 'shell', commands: 'command' }, 'bash', 'shell'),
+          read: { class: 'read', paths: { field: ['filePath', 'path'] } },
+          ...named({ class: 'write', paths: { field: ['filePath', 'path'] } }, 'write', 'edit'),
+          ...named({ class: 'write', patch: 'patchText' }, 'apply_patch', 'patch'),
+          grep: { class: 'read', paths: { field: 'include' } },
+          glob: { class: 'other', paths: { field: 'path' } },
+          ...named(
+            { class: 'other' },
+            'invalid', 'plan_exit', 'question', 'skill', 'subagent', 'task', 'todowrite', 'webfetch', 'websearch',
+          ),
+        },
       },
       pi: {
         version: '2',
@@ -205,11 +278,17 @@ describe('the tool tables', () => {
         },
       },
       cline: {
-        version: '1',
+        version: '2',
         tools: {
-          read_files: { class: 'read', paths: { field: 'files', of: 'path' } },
-          run_commands: { class: 'shell', commands: 'commands' },
+          read_files: { class: 'read', paths: { field: ['files', 'paths', 'file_path'], of: 'path' }, plain: true },
+          run_commands: { class: 'shell', commands: ['commands', 'command', 'cmd'], words: 'args', plain: true },
           file: { class: 'read', paths: { field: 'path' } },
+          editor: { class: 'write', paths: { field: 'path' } },
+          apply_patch: { class: 'write', patch: 'input', plain: true },
+          search_codebase: { class: 'read', paths: { field: 'path' } },
+          ...named(
+            { class: 'other' }, 'ask_question', 'fetch_web_content', 'skills', 'submit_and_exit', 'switch_to_act_mode',
+          ),
         },
       },
       'kimi-code': {
@@ -264,7 +343,38 @@ describe('the tool tables', () => {
           ),
         },
       },
-      goose: noTable, crush: noTable,
+      goose: {
+        version: '1',
+        tools: Object.fromEntries(['', 'developer__'].flatMap(prefix => [
+          [`${prefix}shell`, { class: 'shell', commands: 'command' }],
+          [`${prefix}write`, { class: 'write', paths: { field: 'path' } }],
+          [`${prefix}edit`, { class: 'write', paths: { field: 'path' } }],
+          [`${prefix}tree`, { class: 'other', paths: { field: 'path' } }],
+          [`${prefix}read_image`, { class: 'read', paths: { field: 'source' } }],
+        ])),
+      },
+      crush: {
+        version: '1',
+        tools: {
+          bash: { class: 'shell', commands: 'command' },
+          shell_command: { class: 'shell', commands: 'command' },
+          view: { class: 'read', paths: { field: 'file_path' } },
+          write: { class: 'write', paths: { field: 'file_path' } },
+          edit: { class: 'write', paths: { field: 'file_path' } },
+          multiedit: { class: 'write', paths: { field: 'file_path' } },
+          download: { class: 'write', paths: { field: 'file_path' } },
+          grep: { class: 'read', paths: { field: ['path', 'include'] } },
+          glob: { class: 'other', paths: { field: 'path' } },
+          ls: { class: 'other', paths: { field: 'path' } },
+          fetch: { class: 'other', paths: { field: ['file_path'] } },
+          ...Object.fromEntries([
+            'agent', 'agent_dispatch', 'agent_send', 'agent_status', 'agent_stop', 'agentic_fetch', 'crush_info',
+            'job_kill', 'job_list', 'job_output', 'list_mcp_resources', 'question', 'recall', 'sourcegraph', 'todos',
+            'web_fetch', 'web_search', 'mcp__archive__search', 'mcp__archive__show', 'mcp_archive_search',
+            'mcp_archive_show',
+          ].map(name => [name, { class: 'other' }])),
+        },
+      },
       aider: noTable, 'copilot-cli': noTable,
     };
 
@@ -294,6 +404,8 @@ describe('the tool tables', () => {
     [CODEX, 'apply_patch', patch('*** Add File: a.ts', '+x', '*** Delete File: b.ts'),
       { class: 'write', paths: ['a.ts', 'b.ts'], commands: [] }],
     [OPENCODE, 'read', { filePath: '/work/a.ts' }, { class: 'read', paths: ['/work/a.ts'], commands: [] }],
+    [OPENCODE, 'read', { path: 'a.ts' }, { class: 'read', paths: ['a.ts'], commands: [] }],
+    [OPENCODE, 'write', { path: 'a.ts', content: 'x' }, { class: 'write', paths: ['a.ts'], commands: [] }],
     [PI, 'bash', { command: 'ls' }, { class: 'shell', paths: [], commands: ['ls'] }],
     [CLINE, 'read_files', { files: [{ path: 'a.ts' }, { path: 'b.ts' }] }, { class: 'read', paths: ['a.ts', 'b.ts'], commands: [] }],
     [CLINE, 'run_commands', '{"commands": ["ls"]}', { class: 'shell', paths: [], commands: ['ls'] }],
@@ -307,14 +419,30 @@ describe('the tool tables', () => {
     [CODEX, 'exec_command', '"ls"'], [CODEX, 'exec_command', '{"command": "ls"}'], [CODEX, 'exec_command', '{"cmd": 7}'],
     [CODEX, 'exec_command', '{"cmd": []}'], [CODEX, 'exec_command', '{"cmd": ["ls", 7]}'], [CODEX, 'exec_command', null],
     [CLINE, 'read_files', { files: [] }], [CLINE, 'read_files', { files: [{ name: 'a.ts' }] }],
-    [CLINE, 'read_files', { files: 'a.ts' }], [OPENCODE, 'read', {}], [CODEX, 'view_image', { path: 'a.png' }],
-    [CODEX, 'constructor', {}], [agent('crush'), 'bash', '{"command": "ls"}'], [unwrap(parseAddedAgent('my-agent')), 'bash', {}],
+    [CLINE, 'read_files', {}], [OPENCODE, 'read', {}], [CODEX, 'view_image', { path: 'a.png' }],
+    [CLINE, 'read_files', { paths: 7 }], [CLINE, 'read_files', '{"files": [{"path": ".env"'], [CLINE, 'read_files', '["a.ts"]'],
+    [CLINE, 'run_commands', {}], [CLINE, 'run_commands', { command: 'ls', args: '-l' }],
+    [CLINE, 'run_commands', { commands: [{ command: 7 }] }], [CLINE, 'run_commands', '["ls"]'],
+    [CLINE, 'search_codebase', { queries: ['KEY'] }], [CLINE, 'apply_patch', { input: 7 }],
+    [CLINE, 'apply_patch', 'no patch'], [CLINE, 'team_run_task', { task: 'x' }],
+    [OPENCODE, 'read', { path: 7 }], [OPENCODE, 'edit', { filePath: 'a.ts', path: { name: '.env' } }],
+    [CODEX, 'constructor', {}], [agent('aider'), 'bash', '{"command": "ls"}'], [unwrap(parseAddedAgent('my-agent')), 'bash', {}],
   ])('gives the class unknown to a call that the table of %s can not read: %s %j', (from, tool, args) => {
     expect(toolUseOf(from, tool, args)).toEqual({ class: 'unknown', paths: [], commands: [] });
   });
 
   it('tests an argument that is no JSON as a text', () => {
     expect(ruled(CODEX, 'exec_command', 'cat .env')).toMatchObject({ hit: true, input: LISTED_FILE_DROP });
+  });
+
+  it.each<readonly [string, unknown, readonly string[], readonly string[]]>([
+    ['read_files', { files: [{ path: 'a.ts' }], paths: ['b.ts'], file_path: 'c.ts' }, ['a.ts', 'b.ts', 'c.ts'], []],
+    ['read_files', 'a.ts', ['a.ts'], []],
+    ['run_commands', 'npm test', [], ['npm test']],
+    ['run_commands', { command: 'ls', args: ['-l', 'src'] }, [], ['ls -l src']],
+    ['run_commands', { commands: ['ls', { command: 'cat', args: ['a.ts'] }], cmd: 'pwd' }, [], ['ls', 'cat a.ts', 'pwd']],
+  ])('reads the loose form of %s of Cline: %j', (tool, args, paths, commands) => {
+    expect(toolUseOf(CLINE, tool, args)).toMatchObject({ paths, commands });
   });
 });
 
@@ -399,11 +527,40 @@ describe('the judgement of a call of another agent', () => {
   });
 
   it('judges a path field that the table does not read', () => {
-    expect(ruled(CLINE, 'read_files', { files: [{ path: 'a.ts' }], paths: ['.env'] }).hit).toBe(true);
+    expect(ruled(CLINE, 'read_files', { files: [{ path: 'a.ts' }], path: '.env' }).hit).toBe(true);
   });
 
   it.each(['read', 'write', 'shell'] as const)('counts a %s use with nothing to judge as a hit', toolClass => {
     expect(judgeAgentUse({ class: toolClass, paths: [], commands: [] }, {}).hit).toBe(true);
+  });
+});
+
+describe('a call of an agent that names a session file of Cline, Crush or Aider', () => {
+  const judged = (from: typeof CODEX, tool: string, input: unknown, cwd?: string) =>
+    judgeAgentUse(toolUseOf(from, tool, input), input, cwd);
+
+  it.each([
+    [CODEX, 'exec_command', '{"cmd": "cat .aider.chat.history.md"}'],
+    [CODEX, 'apply_patch', patch('*** Update File: .crush/a', '@@', '+x')],
+    [OPENCODE, 'bash', { command: 'sqlite3 .crush/crush.db .dump' }],
+    [CLINE, 'run_commands', { commands: ['ls', 'cat ~/.cline/data/db/a'] }],
+    [PI, 'read', { path: '/work/app/.aider.input.history' }],
+    [PI, 'some_tool', { note: ['see .aider.llm.history'] }],
+  ])('drops only the result for %s and its tool %s, and keeps the call whole', (from, tool, input) => {
+    expect(judged(from, tool, input)).toEqual({ hit: false, input, resultOnly: true });
+  });
+
+  it('judges the current folder, and no text that names no place', () => {
+    expect(judged(OPENCODE, 'bash', { command: 'ls' }, '/work/app/.crush').resultOnly).toBe(true);
+    expect(judged(OPENCODE, 'task', { prompt: 'Read .crush/crush.db' }).resultOnly).toBeUndefined();
+    expect(judged(OPENCODE, 'write', { filePath: '.gitignore', content: '.crush/' }).resultOnly).toBeUndefined();
+  });
+
+  it('judges a stored call again', () => {
+    const text = '{"cmd":"cat .aider.chat.history.md"}';
+
+    expect(judgeStoredAgentUse(input => toolUseOf(CODEX, 'exec_command', input), text))
+      .toEqual({ hit: false, input: JSON.parse(text), resultOnly: true });
   });
 });
 
@@ -432,7 +589,7 @@ describe('the listed file of the Docker folder', () => {
 });
 
 describe('a file that the person attaches in Cline', () => {
-  // The reader gives the block as a call of class `read` with the path, and the content as its result.
+  // The reader gives the block as a call of class `read` with the path only. The rule drops the content also with it.
   const attached = (path: string, content: string) => {
     const block = { type: 'file', path, content };
     return ruled(CLINE, 'file', { path: block.path }, [block.content]);

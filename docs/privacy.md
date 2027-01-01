@@ -19,6 +19,8 @@ The call runs with no tools, no hooks and no MCP servers, and Claude Code stores
 
 - The archive replaces a secret with `[REDACTED:<rule>]` before it writes the text of a session to a file. It replaces the result of a read of a secret file, such as `.env`, with `[DROPPED:secret-file]`, also when a tool of a connected server or a background command reads the file. It also drops the output of a background command that it does not know.
 - This rule does not find a file that the call does not name. For example, `git diff` with no file name can show lines of such a file, and Gemini CLI can read a whole folder in one call. Keep such files out of Git and out of folders that an agent reads whole. To remove a session that holds such text, use `archive forget <session id>`.
+- The session files of Aider, Crush and Cline hold text that the archive leaves out. So, in a session of any agent, the archive drops the result of a call that names one of them, and keeps the call. Such a name is an Aider history file (`.aider.chat.history.md`, `.aider.input.history`, `.aider.llm.history`), a glob that starts with `.aider`, a `.crush` folder, `crush.db`, `share/crush`, the folder `.cline` or `.cline/data` with the sessions in it, or a variable that names such a file or folder.
+- Limits of that rule: it reads only names. A command that names such a file to leave it out of a search also loses its result. The result stays for a search of a whole folder that does not name the file, and for a command that prints sessions, such as `crush sessions` or `cline history`, in another agent. The rule does not cover the session files of other agents. A result that is already stored stays until the next update of the rules, when `archive redact --rerun` drops it. A stored command of Claude Code that was cut is judged only by the part that is left.
 - Redaction cannot find every secret. Do not use it as your only control.
 - The rules come from [Gitleaks](https://github.com/gitleaks/gitleaks) v8.30.1. After an update of the rules, `archive redact --rerun` applies them to the stored text. See [Maintenance](commands.md#maintenance).
 
@@ -28,6 +30,7 @@ The call runs with no tools, no hooks and no MCP servers, and Claude Code stores
 - Of the other agents, it also replaces a long block of encoded data with a marker.
 - Of the other agents, it drops a tool result with no known call. It also drops the output that a tool brings back from an earlier command, if it can not tie the output to that command.
 - Of Codex, it does not store the output of a script that can bring back earlier output. Of Kimi Code, it does not store the output of a `!` command that moved to the background.
+- If a stored session of Goose or OpenCode 1.x moves to another project, the archive goes on to store it in the first project, also the text from the other project. `archive forget <session id>` removes it.
 - A Codex message can hold the text that you selected in an editor. If that text is of a secret file, or of a file that the message does not name, the archive drops it, with the list of open tabs. Your own words stay.
 - The text of each event has a limit. See [What the archive stores of each event](recall.md#what-the-archive-stores-of-each-event).
 - The archive keeps every session until you remove it. To expire sessions older than a number of days, set `retention_days` in `archive/config.json` inside the store. The capture worker checks once a day. A value of 0 or no value keeps every session.
@@ -60,18 +63,26 @@ In a project that is not [managed](#managed-mode), the archive reads the session
 | Kimi Code | `~/.kimi-code/sessions` | `KIMI_CODE_HOME` |
 | Qwen Code | `~/.qwen/projects/*/chats` | `QWEN_RUNTIME_DIR`, `QWEN_HOME` |
 | Gemini CLI | `~/.gemini/tmp/*/chats` | `GEMINI_CLI_HOME` |
+| OpenCode | The database `~/.local/share/opencode/opencode.db` | `OPENCODE_DB`, `XDG_DATA_HOME` |
+| Goose | The database `~/.local/share/goose/sessions/sessions.db` | `GOOSE_PATH_ROOT`, `XDG_DATA_HOME` |
+| Cline | `~/.cline/data/sessions` | `CLINE_SESSION_DATA_DIR`, `CLINE_DATA_DIR`, `CLINE_DIR` |
+| Crush | The database `crush.db` of the project, which `~/.local/share/crush/projects.json` names | `CRUSH_GLOBAL_DATA`, `XDG_DATA_HOME` |
+| Aider | `.aider.chat.history.md` in the project | none |
 
-To find the sessions of this project, it reads the start of each session file. Of a session of another project, it keeps only a keyed digest. A program that sends its sessions with [`archive add`](commands.md#add-a-session) needs no place here.
+Each of the last five has limits of its own: see [OpenCode and Goose](opencode-goose.md) and [Cline, Crush and Aider](cline-crush-aider.md).
 
-For each of these agents that is on the machine, `init` and the background worker also write outside the project:
+To find the sessions of this project, it reads the start of each session file, or the list of sessions in a database. Of a session of another project, it keeps only a keyed digest. A program that sends its sessions with [`archive add`](commands.md#add-a-session) needs no place here.
+
+Cline and Aider get no entry of ours. For each other one of these agents that is on the machine, `init` and the background worker also write outside the project:
 
 - A list of projects and of our entries in `~/.archive-machine/`.
-- An entry for our MCP server in the user settings of the agent. For Codex, the archive runs `codex mcp add`. For the others, it adds to `~/.pi/agent/mcp.json`, `~/.kimi-code/mcp.json`, `~/.qwen/settings.json` or `~/.gemini/settings.json`. Qwen Code and Gemini CLI also get a start hook.
-- Before the archive adds to one of these four JSON files, it keeps a copy of the whole file with the end `.archive-backup`. The copy holds all that the file holds. For Codex, the `codex` program changes `config.toml`, and the archive keeps no copy of that file.
+- An entry for our MCP server in the user settings of the agent. For Codex, the archive runs `codex mcp add`. For Goose, it makes a file of its own, `~/.agents/plugins/archive/.mcp.json`. For the others, it adds to `~/.pi/agent/mcp.json`, `~/.kimi-code/mcp.json`, `~/.qwen/settings.json`, `~/.gemini/settings.json`, `~/.config/opencode/opencode.json` (or `opencode.jsonc`) or `~/.config/crush/crush.json`. Qwen Code and Gemini CLI also get a start hook.
+- When Goose finds our file for the first time, Goose itself writes its `config.yaml` new. The archive makes the file only if that loses nothing. See [Our entry in Goose](opencode-goose.md#our-entry-in-goose).
+- Before the archive adds to one of these JSON files, it keeps a copy of the whole file with the end `.archive-backup`. The copy holds all that the file holds. For Codex, the `codex` program changes `config.toml`, and the archive keeps no copy of that file.
 
-`CODEX_HOME`, `PI_CODING_AGENT_DIR`, `KIMI_CODE_HOME`, `QWEN_HOME` and `GEMINI_CLI_HOME` also move the settings file that gets the entry, and its copy. A JSON settings file with comments, or with other text that is not JSON, gets no entry and stays as it is. `archive doctor` prints the lines that you can add.
+`CODEX_HOME`, `PI_CODING_AGENT_DIR`, `KIMI_CODE_HOME`, `QWEN_HOME` and `GEMINI_CLI_HOME` also move the settings file that gets the entry, and its copy. The pages of OpenCode, Goose and Crush name the variables of those three. A JSON settings file with comments, or with other text that is not JSON, gets no entry and stays as it is. Only the settings file of OpenCode can have comments. `archive doctor` prints the lines that you can add.
 
-An agent that you install later is added later. With none of these agents on the machine, the archive writes nothing outside the project for them.
+An agent that you install later is added later, except Goose: run `archive init` again for it. With none of these agents on the machine, the archive writes nothing outside the project for them.
 
 ## Leave out an agent
 
@@ -100,7 +111,7 @@ In a new project, the file counts only when the store is there:
 
 The entry that `init` added to the settings of the agent stays until `uninstall`, and it gives the agent nothing. Do not make a store folder by hand: `init` then stops, and an older store in `.archive/` can go out of use.
 
-The names are `codex`, `pi`, `kimi-code`, `qwen-code` and `gemini-cli`. For a program that sends with `archive add`, use the name that you gave there. `archive doctor` prints a line for each of the five agents that is off, such as `Gemini CLI is off in this project`.
+The names are `codex`, `opencode`, `goose`, `pi`, `kimi-code`, `qwen-code`, `gemini-cli`, `crush`, `cline` and `aider`. For a program that sends with `archive add`, use the name that you gave there. `archive doctor` prints a line for each of these ten agents that is off, such as `Gemini CLI is off in this project`.
 
 Off means off. The archive stores no new session of this agent, makes no entry in its settings and gives it nothing, also no search. An entry that is there stays until `uninstall`, and it gives the agent nothing. The curator sends no text of the stored sessions of this agent. While an agent is on the list, the curator can pass its sessions for good. Stored sessions and notes that exist stay.
 
@@ -112,7 +123,7 @@ If the file is damaged, or its mode is not 600, the archive stores no session of
 
 The archive uses Claude Code hooks to capture Claude Code sessions. In stand-alone mode, the first session start after `init` also starts capture of earlier sessions. One start loads up to 20 rounds of 25 files or 256 MB. Later starts load the rest.
 
-For the other agents, a background worker reads their session files. The hooks of Claude Code start it, and so do our MCP server and our start hook in those agents.
+For the other agents, a background worker reads their session files. The hooks of Claude Code start it, and so do our MCP server and our start hook in those agents. Cline and Aider have neither, so their new text waits for the next start from another agent.
 
 The start of a session waits in the queue until Claude Code writes the folder of the session, for one day at most. If Git does not answer, a queued capture waits up to 30 days.
 

@@ -14,11 +14,12 @@ import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { writeCache } from '../src/agents/cache.js';
 import { coverNewAgents } from '../src/agents/decision.js';
 import { coverText, readDecision } from '../src/agents/decision-read.js';
+import { agentFound } from '../src/agents/found.js';
 import { AGENT_TABLE, hasOtherAgent } from '../src/agents/table.js';
 import type { AgentRow } from '../src/agents/table.js';
 import { archivePath } from '../src/guards.js';
 import { install } from '../src/install/install.js';
-import { agentFound, joinAgents } from '../src/install/join-agents.js';
+import { joinAgents, otherAgentHere } from '../src/install/join-agents.js';
 import type { JoinOptions } from '../src/install/join-agents.js';
 import { listProject, readMachineFile } from '../src/install/machine-file.js';
 import { writeProjectMode } from '../src/install/project-mode.js';
@@ -113,6 +114,15 @@ describe('the gate', () => {
 
     expect([existsSync(agentsFile()), fakes.calls(), snapshot()]).toEqual([true, [], before]);
   });
+
+  it.each([['beside an agent that is not here', table('codex', 'aider')], ['alone', table('aider')]])(
+    'does not count an agent with no place as one on the machine, %s', (_how, rows) => {
+      const before = snapshot();
+
+      expect(joined({ table: rows })).toBeUndefined();
+
+      expect([existsSync(agentsFile()), otherAgentHere(rows, { HOME: home }, home), snapshot()]).toEqual([true, false, before]);
+    });
 
   it('takes an agent whose settings folder is there as on the machine, also before its first session', () => {
     present('.codex');
@@ -256,8 +266,7 @@ describe('an agent is found by its place', () => {
 
   it.each<readonly [string, string, NodeJS.ProcessEnv]>([
     ['a bad value of the variable', 'codex', { CODEX_HOME: 'relative' }],
-    ['a place that is not known', 'goose', { GOOSE_PATH_ROOT: '/invented' }],
-    ['an agent with no place outside a project', 'crush', {}],
+    ['an agent with no place outside a project', 'aider', {}],
   ])('is unknown with %s', (_name, key, env) => {
     expect(found(key, env)).toBe('unknown');
   });

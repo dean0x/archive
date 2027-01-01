@@ -13,6 +13,14 @@ import { workerPidState } from './pid.js';
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const COPIED = ['PATH', 'HOME', 'TMPDIR', 'LANG', NAMES.claudeProjectDirEnv, NAMES.claudeConfigDirEnv] as const;
 
+/** Only a worker that starts a successor can pass this state. */
+export const EXTRA_WAKE_ENV = 'ARCHIVE_EXTRA_WAKE';
+export type ExtraWake = 'free' | 'owed' | 'used';
+
+export function parseExtraWake(word: unknown): ExtraWake {
+  return word === 'owed' || word === 'used' ? word : 'free';
+}
+
 export type SpawnFunction = (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
 
 /** What a worker may do for the reason of its start. Only an active agent is read or changed. */
@@ -23,14 +31,16 @@ export interface StartRights {
   readonly writesDecision: boolean;
 }
 
+const SERVER_RIGHTS = Object.freeze({ readsSessions: true, changesSettings: true, writesDecision: false });
 const RIGHTS = Object.freeze({
   hook: Object.freeze({ readsSessions: true, changesSettings: true, writesDecision: true }),
   command: Object.freeze({ readsSessions: true, changesSettings: true, writesDecision: true }),
-  server: Object.freeze({ readsSessions: true, changesSettings: true, writesDecision: false }),
+  server: SERVER_RIGHTS,
+  watch: SERVER_RIGHTS,
   tool: Object.freeze({ readsSessions: true, changesSettings: false, writesDecision: false }),
 }) satisfies Readonly<Record<string, StartRights>>;
 
-/** Who started a worker: a hook of Claude Code, an `archive` command, the MCP server, or anything else. */
+/** Who started a worker. An MCP server can request one extra scan with `watch`. */
 export type StartReason = keyof typeof RIGHTS;
 
 /** The reason in the variable of a worker. A missing or unknown word is `tool`, which has the least rights. */
@@ -48,6 +58,7 @@ export interface SpawnWorkerOptions {
   /** The environment of the hook parent. Only the allow list is copied. */
   readonly env: NodeJS.ProcessEnv;
   readonly reason: StartReason;
+  readonly extraWake?: ExtraWake;
   readonly execPath?: string;
   readonly spawn?: SpawnFunction;
   readonly table?: AgentTable;
@@ -106,10 +117,12 @@ export function spawnWorker(p: ProjectRef, options: SpawnWorkerOptions): Result<
   if (cwd === undefined) return err('IO_ERROR');
   try {
     const run: SpawnFunction = options.spawn ?? ((command, args, spawnOptions) => nodeSpawn(command, [...args], spawnOptions));
+    const env = workerEnv(options.env, p.root, options.reason, options.table);
+    if (options.extraWake === 'owed' || options.extraWake === 'used') env[EXTRA_WAKE_ENV] = options.extraWake;
     const child = run(
       options.execPath ?? process.execPath,
       ['--disable-warning=ExperimentalWarning', entry, NAMES.captureWorkerCommand],
-      { shell: false, detached: true, stdio: 'ignore', cwd, env: workerEnv(options.env, p.root, options.reason, options.table) },
+      { shell: false, detached: true, stdio: 'ignore', cwd, env },
     );
     // A start that fails later must not raise an unhandled error in the hook parent.
     child.on('error', () => undefined);

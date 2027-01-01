@@ -14,10 +14,13 @@ import { isHomePath } from './table.js';
 export const MAX_CACHE_BYTES = 32 * 1024 * 1024;
 export const MAX_CACHE_SESSIONS = 40_000;
 export const MAX_CACHE_FOLDERS = 1_000;
+export const MAX_SHARED_DATABASES = 200;
 const MAX_PATH_CHARS = 4_096;
 const MAX_TEXT_CHARS = 200;
 const MAX_NAME_CHARS = 255;
 const MAX_FROM = 8;
+/** The last second that a date can hold. */
+const MAX_SECOND = 8_640_000_000_000;
 const DIGEST = /^[0-9a-f]{32}$/u;
 const DAY = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/u;
 const FILE_NAME = /^[^/\u0000-\u001f\u007f-\u009f]+$/u;
@@ -31,8 +34,8 @@ export type CacheEntry =
   /** The first folder is not there and is no folder of the project. `folders` is the length of the list then. */
   | { readonly kind: 'gone'; readonly day: string; readonly folders: number }
   /**
-   * Git gave no answer, or a read gave a code that passes. `pass` is the stamp of the pass of the last try. `beside` says
-   * that the files of the try, its own and those beside it, are as they were then: a change of one starts the tries again.
+   * Git gave no answer, or a read gave a code that passes.
+   * `pass` names the last try, or `known-only` for a look. A change of the files in `beside` starts the tries again.
    */
   | { readonly kind: 'open'; readonly tries: number; readonly pass: string; readonly beside?: string }
   /** The start of the session could not be read. `sig` says when a file changed. */
@@ -51,7 +54,7 @@ export type CacheEntry =
     readonly sig: string;
     /** For a waiting session, the entry of its agent in the decision file, else `''`. */
     readonly cover: string;
-    /** The stamp of the pass of the last read. */
+    /** The stamp of the pass of the last read, or `known-only` for a look. */
     readonly pass: string;
     /** The added agent of a held session of `add`. No reader has such a session. */
     readonly agent?: string;
@@ -66,6 +69,17 @@ export interface AddCount {
   readonly bytes: number;
 }
 
+/** A database that another project used too, by keyed digests of its path and of its file. */
+export interface SharedDatabase {
+  readonly path: string;
+  readonly file: string;
+  /**
+   * The second since 1970 in which a scan first saw it with this project only. Of its sessions, those that start in a
+   * later second are read. Without it, none is read.
+   */
+  readonly since?: number;
+}
+
 /** What the last scan counted for one agent. It holds no name of a file. */
 export interface KeptCounts {
   /** The entry of the agent in the decision file at that scan, as text. */
@@ -78,6 +92,8 @@ export interface KeptCounts {
   readonly overLimit: number;
   readonly tooLarge: number;
   readonly unknownRows: number;
+  /** The sessions that a scan saw first in another folder and whose folder is now in this project. None is 0. */
+  readonly startedElsewhere?: number;
 }
 
 export interface AgentsCache {
@@ -94,6 +110,8 @@ export interface AgentsCache {
   readonly tried?: number;
   /** The counts of each agent that the last scan covered, by its key. */
   readonly counts?: Readonly<Record<string, KeptCounts>>;
+  /** The databases that are not read, or only in part, the oldest first. */
+  readonly shared?: readonly SharedDatabase[];
 }
 
 export const emptyCache = (): AgentsCache => ({ sessions: new Map(), folders: [], stamp: null });
@@ -142,10 +160,15 @@ const ENTRIES: Readonly<Record<CacheEntry['kind'], Readonly<Record<string, Check
 };
 
 const isAddCount: Check = value => exact(value, { day: matching(DAY), sessions: count, bytes: count });
+/** A second since 1970 that is a time. */
+const isSecond: Check = value => count(value) && Number(value) <= MAX_SECOND;
+const isShared: Check = value => exact(value, { path: digest, file: digest, 'since?': isSecond });
 
-const KEPT_COUNTS: Readonly<Record<keyof KeptCounts, Check>> = {
+type RequiredCount = Exclude<keyof KeptCounts, 'startedElsewhere'>;
+
+const KEPT_COUNTS: Readonly<Record<RequiredCount | 'startedElsewhere?', Check>> = {
   cover: text(MAX_TEXT_CHARS), stored: count, waiting: count, folderGone: count, noAnswer: count, held: count,
-  overLimit: count, tooLarge: count, unknownRows: count,
+  overLimit: count, tooLarge: count, unknownRows: count, 'startedElsewhere?': count,
 };
 
 function isCounts(value: unknown): boolean {
@@ -179,12 +202,14 @@ function decode(bytes: Buffer): AgentsCache | undefined {
     'add?': isAddCount,
     'tried?': count,
     'counts?': isCounts,
+    'shared?': listOf(isShared, MAX_SHARED_DATABASES),
   })) return undefined;
   const file = json.value;
   const unread = file['unread'] as number | undefined;
   const add = file['add'] as AddCount | undefined;
   const tried = file['tried'] as number | undefined;
   const counts = file['counts'] as AgentsCache['counts'];
+  const shared = file['shared'] as AgentsCache['shared'];
   return {
     sessions: new Map(Object.entries(file['sessions'] as Readonly<Record<string, CacheEntry>>)),
     folders: file['folders'] as readonly string[],
@@ -193,6 +218,7 @@ function decode(bytes: Buffer): AgentsCache | undefined {
     ...(add === undefined ? {} : { add }),
     ...(tried === undefined ? {} : { tried }),
     ...(counts === undefined ? {} : { counts }),
+    ...(shared === undefined ? {} : { shared }),
   };
 }
 

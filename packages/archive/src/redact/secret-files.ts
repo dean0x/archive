@@ -2,6 +2,7 @@ import { err, ok, parseJson } from '@internal/contract';
 import type { Result } from '@internal/contract';
 import { CLAUDE_CODE_TOOLS, UNKNOWN_USE, fieldsOf } from '../agents/tools.js';
 import type { Fields, ToolClass, ToolUse } from '../agents/tools.js';
+import { namesSessionFile } from './late-output.js';
 import { createGlobTest, normalPath, withoutJsonEscapes } from './secret-glob.js';
 
 /**
@@ -104,7 +105,24 @@ export interface ToolUseJudgement {
   readonly hit: boolean;
   /** The input that the archive keeps as the text of the event. */
   readonly input: unknown;
+  /** Set if the call is no hit and names a session file of another program: only its result is dropped. */
+  readonly resultOnly?: true;
 }
+
+/** True if the result of the judged call must be dropped. */
+export const dropsResult = (verdict: ToolUseJudgement): boolean => verdict.hit || verdict.resultOnly === true;
+
+/** True if a text of the places of a call, at any depth, names a session file. A deeper value counts as one. */
+function namesSessionPlace(value: unknown, depth = 0): boolean {
+  if (depth > MAX_INPUT_DEPTH) return true;
+  if (typeof value === 'string') return namesSessionFile(withoutPercentForms(value));
+  if (Array.isArray(value)) return value.some(item => namesSessionPlace(item, depth + 1));
+  return Object.entries(fieldsOf(value) ?? {}).some(([key, item]) =>
+    namesSessionPlace(key, depth + 1) || namesSessionPlace(item, depth + 1));
+}
+
+const withSessionFiles = (verdict: ToolUseJudgement, places: unknown): ToolUseJudgement =>
+  (!verdict.hit && namesSessionPlace(places) ? { ...verdict, resultOnly: true } : verdict);
 
 const claudeClassOf = (name: string): ToolClass => CLAUDE_CODE_TOOLS.tools.get(name)?.class ?? 'unknown';
 
@@ -211,9 +229,15 @@ function pathOnly(input: Fields): Fields {
  * judged, so a read or write tool fails closed on it. `cwd` is the current folder of the call, if it is known.
  */
 export function judgeToolUse(name: string, input: unknown, cwd = ''): ToolUseJudgement {
-  const fields = fieldsOf(input);
   const toolClass = claudeClassOf(name);
-  const inDockerDir = () => namesDockerParts(placesText(placesOf(toolClass, input), cwd));
+  const places = placesOf(toolClass, input);
+  const inDockerDir = () => namesDockerParts(placesText(places, cwd));
+  return withSessionFiles(judgeListedUse(toolClass, input, inDockerDir), [cwd, places]);
+}
+
+/** `judgeToolUse` for the listed files alone. */
+function judgeListedUse(toolClass: ToolClass, input: unknown, inDockerDir: () => boolean): ToolUseJudgement {
+  const fields = fieldsOf(input);
   if (toolClass === 'read') return { hit: fields === undefined || namesListedPath(fields) || inDockerDir(), input };
   if (toolClass === 'shell') {
     const command = fields?.['command'];
@@ -227,11 +251,15 @@ export function judgeToolUse(name: string, input: unknown, cwd = ''): ToolUseJud
 /**
  * Judge the stored text of a tool use again. A text that was cut is no JSON. For a tool of the lists above, the capture
  * judged the whole input with the same rules, so a cut text gives no hit. For any other tool, the text itself is judged.
+ * A cut command is also judged for the session files, because its result can be stored from before that rule.
  */
 export function judgeStoredToolUse(name: string, text: string): ToolUseJudgement {
   const parsed = parseJson(text);
   if (parsed.ok) return judgeToolUse(name, parsed.value);
-  return claudeClassOf(name) === 'unknown' ? judgeToolUse(name, text) : { hit: false, input: text };
+  const toolClass = claudeClassOf(name);
+  if (toolClass === 'unknown') return judgeToolUse(name, text);
+  const verdict = { hit: false, input: text };
+  return toolClass === 'shell' ? withSessionFiles(verdict, withoutJsonEscapes(text)) : verdict;
 }
 
 /** The judged tool uses that wait for their result, by id. The value is true if the result must be dropped. */
@@ -258,7 +286,7 @@ export function snapshotOpenPairs(open: ReadonlyMap<string, boolean>): Result<Re
 export const NO_CALL_DROP = '[DROPPED:no-call]';
 
 /** The agents that keep the call id as the model gives it, so two calls of one session can have the same one. */
-const REPEATS_CALL_IDS: ReadonlySet<string> = new Set(['pi', 'kimi-code', 'qwen-code']);
+const REPEATS_CALL_IDS: ReadonlySet<string> = new Set(['pi', 'kimi-code', 'qwen-code', 'opencode', 'goose', 'crush']);
 
 /** A tool of the class `unknown` with more texts than this is not judged. It counts as a hit. */
 export const MAX_UNKNOWN_TEXTS = 256;
@@ -312,16 +340,16 @@ function namesListedUse({ class: toolClass, paths, commands }: ToolUse, input: u
  * keeps nothing of the input. `cwd` is the current folder of the call, if it is known.
  */
 export function judgeAgentUse(use: ToolUse, input: unknown, cwd = ''): ToolUseJudgement {
+  const places = agentPlacesOf(use, input);
   // The text of the places is made by a recursive call, so a deep value is a hit before that call.
-  const inDockerDir = () => {
-    const places = agentPlacesOf(use, input);
-    return nestsTooDeep(places) || namesDockerParts(placesText(places, cwd));
-  };
+  const inDockerDir = () => nestsTooDeep(places) || namesDockerParts(placesText(places, cwd));
+  const done = (verdict: ToolUseJudgement) => withSessionFiles(verdict, [cwd, places, use.commands]);
   if (use.class === 'unknown') {
-    return namesListedInEachText(input) || inDockerDir() ? { hit: true, input: LISTED_FILE_DROP } : { hit: false, input };
+    const listed = namesListedInEachText(input) || inDockerDir();
+    return done(listed ? { hit: true, input: LISTED_FILE_DROP } : { hit: false, input });
   }
   const hit = namesListedUse(use, input) || inDockerDir();
-  return { hit, input: hit ? { paths: use.paths, commands: use.commands } : input };
+  return done({ hit, input: hit ? { paths: use.paths, commands: use.commands } : input });
 }
 
 /** The values of a call that can name a file. A shell call can also name its folder in a field of its own. */

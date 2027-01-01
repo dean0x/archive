@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync,
   symlinkSync, truncateSync, writeFileSync,
@@ -5,7 +6,7 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
-import type { AgentKey, ProjectRef, Result, SessionId } from '@internal/contract';
+import type { AgentKey, ErrorCode, ProjectRef, Result, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSession, linearRunner, said } from '../../../tests/helpers/agent-session.js';
 import { CLAUDE_ONLY, fixedTable as activeIn } from '../../../tests/helpers/agent-table.js';
@@ -21,6 +22,8 @@ import type { Rollout } from '../../../tests/helpers/codex-rollout.js';
 import { formSource } from '../../../tests/helpers/form-source.js';
 import { initGitRepo, runGit } from '../../../tests/helpers/git.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { storedEvents } from '../../../tests/helpers/session-capture.js';
+import * as fsx from '../src/fsx.js';
 import {
   MAX_CACHE_BYTES, MAX_CACHE_FOLDERS, MAX_CACHE_SESSIONS, readCache, updateCache, writeCache,
 } from '../src/agents/cache.js';
@@ -31,6 +34,11 @@ import { CODEX_READER } from '../src/agents/codex.js';
 import { readSideJson } from '../src/agents/files.js';
 import { KIMI_READER } from '../src/agents/kimi.js';
 import { GEMINI_READER } from '../src/agents/gemini.js';
+import { AIDER_READER } from '../src/agents/aider.js';
+import { CLINE_READER } from '../src/agents/cline.js';
+import { CRUSH_READER } from '../src/agents/crush.js';
+import { GOOSE_READER } from '../src/agents/goose.js';
+import { OPENCODE_READER } from '../src/agents/opencode.js';
 import { QWEN_READER } from '../src/agents/qwen.js';
 import { PI_READER } from '../src/agents/pi.js';
 import type { FormRow } from '../src/agents/form.js';
@@ -196,7 +204,16 @@ describe('the cache of the scan', () => {
     expect(stored().counts).toEqual({ opencode: COUNTS });
   });
 
+  it('keeps the count of the sessions that began in another folder, which can be left out', () => {
+    const counts = { goose: { ...COUNTS, startedElsewhere: 2 }, codex: COUNTS };
+
+    unwrap(writeCache(p, change({ counts })));
+
+    expect(stored().counts).toEqual(counts);
+  });
+
   it.each([
+    ['a count of sessions begun elsewhere that is no count', { codex: { ...COUNTS, startedElsewhere: -1 } }],
     ['a count that is below 0', { codex: { ...COUNTS, stored: -1 } }],
     ['a count that is no whole number', { codex: { ...COUNTS, unknownRows: 1.5 } }],
     ['a count that is missing', { codex: { cover: '', stored: 1 } }],
@@ -450,7 +467,7 @@ describe('the scan', () => {
     it.each([
       ['a home variable that is not absolute', { CODEX_HOME: 'codex' }, both],
       ['a place that the table does not have', {},
-        both.map(row => (row.key === 'codex' ? { ...row, variables: [{ name: 'CODEX_HOME', below: null }] } : row))],
+        both.map(row => (row.key === 'codex' ? { ...row, variables: [], place: null } : row))],
     ])('does not read an agent with %s, and reads the others', async (_name, over, table) => {
       mine(1);
       init(both);
@@ -730,8 +747,8 @@ describe('the scan', () => {
 
       const report = await run();
 
-      expect([stored(1), entries(), counts(report)?.noAnswer])
-        .toEqual([[false], [{ kind: 'open', tries: 1, pass: '', beside: expect.any(String) }], 1]);
+      expect([stored(1), entries(), counts(report)?.noAnswer, report.nextWake])
+        .toEqual([[false], [{ kind: 'open', tries: 1, pass: '', beside: expect.any(String) }], 1, false]);
       rmSync(root, { recursive: true });
     });
 
@@ -1068,6 +1085,140 @@ describe('the scan', () => {
     });
   });
 
+  describe('a list of sessions that fails', () => {
+    const both = activeIn('codex', 'pi');
+    const failing: AgentReader = { ...codex, list: () => err('IO_ERROR') };
+    const kept = (): Readonly<Record<string, AgentSessionCounts>> => unwrap(agentSessionCounts(p));
+
+    it.each([false, true])('leaves the counts of that agent out, until a good scan, with knownOnly %s', async knownOnly => {
+      const pi = invented('pi', [{ id: 'one', start: AFTER }]);
+      mine(1);
+      init(both);
+      await run({ table: both, readers: [codex, pi] });
+      expect([kept()['codex']?.stored, kept()['pi']?.stored]).toEqual([1, 1]);
+
+      const report = await run({ table: both, readers: [failing, pi], knownOnly });
+
+      expect([Object.keys(kept()), kept()['pi']?.stored, Object.keys(report.agents)]).toEqual([['pi'], 1, ['pi']]);
+      await run({ table: both, readers: [codex, pi] });
+      expect([kept()['codex']?.stored, kept()['pi']?.stored]).toEqual([1, 1]);
+    });
+  });
+
+  describe('a folder that can not be read', () => {
+    const LATER = 'sessions/2026/12/30';
+    const closed = (): string => join(codexHome, LATER);
+    const whileClosed = async <T>(folder: string, work: () => Promise<T>): Promise<T> => {
+      chmodSync(folder, 0o000);
+      try {
+        return await work();
+      } finally {
+        chmodSync(folder, 0o700);
+      }
+    };
+    const textsOf = (n: number): string[] => storedEvents(p, idOf(thread(n))).map(event => event.text);
+    const undoneOf = (n: number): unknown => {
+      const record = unwrap(readSideFile(p, unwrap(pathsForHeader(unwrap(header(n))))));
+      return record.state === 'known' ? record.side.undone : record.state;
+    };
+    const lines = (): number => log().split('\n').length - 1;
+
+    it('gives no counts of that agent, stores what it can read and gives the counts back', async () => {
+      mine(1);
+      mine(2, { below: LATER });
+      init();
+      expect(counts(await run())?.stored).toBe(2);
+      const before = cache().sessions.size;
+      mine(3);
+      const logged = lines();
+
+      const report = await whileClosed(closed(), () => run());
+
+      expect([counts(report), stored(3), lines() - logged, cache().sessions.size]).toEqual([undefined, [true], 1, before + 1]);
+      expect([textsOf(2), undoneOf(2)]).toEqual([['Invented request.'], []]);
+      const after = await run();
+      expect([counts(after)?.stored, textsOf(1), textsOf(2), textsOf(3)])
+        .toEqual([3, ['Invented request.'], ['Invented request.'], ['Invented request.']]);
+    });
+
+    // A reader of files never says that a read is whole, so a list with a part missing marks nothing. A thread that
+    // lost a file of the list has a new digest of its files, so it needs no other reason to be read again.
+    it('reads again only the Codex thread that lost a file of its list, and marks nothing', async () => {
+      const path = mine(1, { prompts: ['Invented request.', 'Invented old wish.'] });
+      mine(1, { below: LATER, revert: thread(9), prompts: ['Invented new wish.'] });
+      mine(2);
+      mine(3, { below: LATER });
+      init();
+      const { calls, readers } = spied();
+      await run({ readers });
+      const first = textsOf(1);
+      expect(first).toContain('Invented new wish.');
+      say(path, 'Invented late wish.');
+      calls.source.length = 0;
+
+      const report = await whileClosed(closed(), () => run({ readers }));
+
+      expect([counts(report), calls.source, undoneOf(1)]).toEqual([undefined, [thread(1)], []]);
+      calls.source.length = 0;
+      expect(counts(await run({ readers }))?.stored).toBe(3);
+      expect(calls.source).toEqual([thread(1)]);
+      expect(textsOf(1).slice(0, first.length)).toEqual(first);
+      expect(textsOf(1).filter(text => text === 'Invented new wish.')).toHaveLength(1);
+    });
+
+    it('stores nothing two times when the first file of a Codex thread is in that folder', async () => {
+      mine(1, { below: LATER });
+      mine(1, { revert: thread(9), prompts: ['Invented new wish.'] });
+      init();
+      await run();
+      const first = textsOf(1);
+
+      const report = await whileClosed(closed(), () => run());
+
+      expect([counts(report), textsOf(1), undoneOf(1)]).toEqual([undefined, first, []]);
+      expect(counts(await run())?.stored).toBe(1);
+      expect([textsOf(1), undoneOf(1)]).toEqual([first, []]);
+    });
+
+    it('does not read a Pi session again, which has one file', async () => {
+      const home = join(outside, 'pi');
+      const both = activeIn('pi');
+      const piFile = (folder: string, id: string): void => {
+        mkdirSync(join(home, 'sessions', folder), { recursive: true });
+        writeFileSync(join(home, 'sessions', folder, `2026-12-21T09-00-00-000Z_${id}.jsonl`), [
+          { type: 'session', version: 3, id, timestamp: AFTER, cwd: p.root },
+          { type: 'message', id: 'a1', parentId: null, timestamp: AFTER, message: { role: 'user', content: `Invented ${id}.` } },
+        ].map(row => `${JSON.stringify(row)}\n`).join(''));
+      };
+      piFile('open', 'one');
+      piFile('shut', 'two');
+      const { calls, readers } = spied(AGENT_READERS.find(reader => reader.agent === 'pi') as AgentReader);
+      const over = { table: both, readers, env: { HOME: homedir(), PI_CODING_AGENT_DIR: home } };
+      init(both);
+      expect(counts(await run(over), 'pi')?.stored).toBe(2);
+      calls.source.length = 0;
+
+      const report = await whileClosed(join(home, 'sessions', 'shut'), () => run(over));
+
+      expect([counts(report, 'pi'), calls.source]).toEqual([undefined, []]);
+      expect([counts(await run(over), 'pi')?.stored, calls.source]).toEqual([2, []]);
+    });
+
+    it('keeps the counts of a folder with too many entries', async () => {
+      mine(1);
+      mine(2, { below: LATER });
+      init();
+      const list = fsx.listSourceDir;
+      vi.spyOn(fsx, 'listSourceDir').mockImplementation((path, most) =>
+        (path.endsWith('30') ? err('INPUT_TOO_LARGE') : list(path, most)));
+
+      const report = await run();
+      vi.restoreAllMocks();
+
+      expect([counts(report)?.stored, report.limits]).toEqual([1, ['listing']]);
+    });
+  });
+
   describe('the count of the sessions that wait', () => {
     const unread = (): number => cache().unread ?? 0;
     /** A reader that calls `before` at each check of a new session and `during` at each read of one. */
@@ -1120,14 +1271,78 @@ describe('the scan', () => {
       mine(4, { at: BEFORE });
       const changed = mine(5);
       firstWorker();
-      await run();
+      const first = await run();
       unwrap(forgetSessions(p, [idOf(thread(5))]));
       say(changed, 'Invented next request.');
       const seen: number[] = [];
 
       await run({ readers: hooked(() => seen.push(unread())) });
 
-      expect([unread(), seen, stored(1, 2, 3, 4, 5)]).toEqual([0, [], [false, false, false, false, false]]);
+      expect([unread(), seen, stored(1, 2, 3, 4, 5), first.nextWake]).toEqual([0, [], [false, false, false, false, false], false]);
+    });
+
+    it('reports a session that waits for the next wake only in a full scan', async () => {
+      mine(1);
+      init();
+      const readers: readonly AgentReader[] = [{ ...codex, source: () => err('LOCK_BUSY') }];
+
+      const busy = await run({ readers });
+      const known = await run({ knownOnly: true });
+      const storedNow = await run();
+
+      expect([busy.nextWake, known.nextWake, storedNow.nextWake, stored(1)]).toEqual([true, false, false, [true]]);
+    });
+
+    it.each([
+      ['an incomplete list', undefined, 'IO_ERROR', true],
+      ['incomplete project places', 'CONCURRENT_CHANGE', undefined, true],
+      ['an incomplete list after a permanent place error', 'BAD_INPUT', 'LOCK_BUSY', true],
+      ['a permanent error in both results', 'BAD_INPUT', 'BAD_INPUT', false],
+    ] as const)('reports another wake for %s only if the error can pass', async (_name, placeError, listError, nextWake) => {
+      init();
+      const readers: readonly AgentReader[] = [{
+        ...codex,
+        projectPlaces: places => ok({ places, refused: [], ...(placeError === undefined ? {} : { unread: placeError }) }),
+        list: () => ok({ sessions: [], limited: true, ...(listError === undefined ? {} : { unread: listError }) }),
+      }];
+
+      const full = await run({ readers });
+      const known = await run({ readers, knownOnly: true });
+
+      expect([full.nextWake, known.nextWake]).toEqual([nextWake, false]);
+    });
+
+    it('keeps only the release cache fields when a session start is busy', async () => {
+      mine(1);
+      init();
+      const readers: readonly AgentReader[] = [{ ...codex, head: () => err('LOCK_BUSY') }];
+
+      await run({ readers });
+
+      const { sessions } = JSON.parse(readFileSync(storePath(p, AGENTS_CACHE_PATH), 'utf8'));
+      expect(Object.values(sessions)).toEqual([{ kind: 'open', tries: 1, pass: '', beside: expect.any(String) }]);
+    });
+
+    it.each(['head', 'source'] as const)('reports a busy %s only in the round that tried it', async where => {
+      init();
+      mine(1);
+      mine(2);
+      const attempts: string[] = [];
+      const busy = (id: string): boolean => attempts.push(id) === 1;
+      const reader: AgentReader = {
+        ...codex,
+        ...(where === 'head' ? { head: (session, key) => busy(session.id) ? err('LOCK_BUSY') : codex.head(session, key) }
+          : { source: (session, key) => busy(session.id) ? err('LOCK_BUSY') : codex.source(session, key) }),
+      };
+      const limits = where === 'head' ? { checks: 1 } : { files: 1 };
+
+      const first = await run({ readers: [reader], limits });
+      const second = await run({ readers: [reader], limits });
+
+      expect([first.more, first.nextWake, second.more, second.nextWake, new Set(attempts).size, attempts.length])
+        .toEqual([true, true, false, false, 2, 2]);
+      await run({ readers: [reader] });
+      expect([attempts.at(-1), stored(1, 2)]).toEqual([attempts[0], [true, true]]);
     });
 
     it('counts a session whose read has to be tried again', async () => {
@@ -1271,6 +1486,35 @@ describe('the scan', () => {
 
       expect([look.added > 0, calls.head, calls.source]).toEqual([true, [], [thread(1)]]);
       expect([look.stamp, cache().stamp, stored(2)]).toEqual([first.stamp, first.stamp, [false]]);
+    });
+
+    it.each([
+      ['a busy source', 'source', 'ours', 0],
+      ['a busy side file', 'beside', 'open', 0],
+      ['four read conflicts', 'conflict', 'ours', 4],
+    ] as const)('leaves the next full pass free to read after %s', async (_name, failure, kind, opens) => {
+      const path = mine(1);
+      init();
+      await run();
+      say(path, 'An invented later request.');
+      let opened = 0;
+      const reader: AgentReader = {
+        ...codex,
+        ...(failure === 'beside' ? { besideFiles: () => [] } : {}),
+        source: (session, key) => {
+          if (failure !== 'conflict') return err('LOCK_BUSY');
+          const form = unwrap(codex.source(session, key));
+          return ok({ ...form, open: () => {
+            opened += 1;
+            return ok({ fromStart: true, next: () => err('CONCURRENT_CHANGE') });
+          } });
+        },
+      };
+
+      const look = await run({ readers: [reader], knownOnly: true });
+      expect([look.nextWake, entries().map(entry => entry.kind), opened]).toEqual([false, [kind], opens]);
+
+      expect((await run()).added).toBe(1);
     });
 
     it('writes nothing when no known session changed', async () => {
@@ -1746,6 +1990,30 @@ describe('the scan', () => {
       expect([state.heads, stored(1)]).toEqual([MAX_GIT_TRIES, [false]]);
     });
 
+    it('takes no try in a look when the Gemini CLI project map is busy', async () => {
+      const table = activeIn('gemini-cli');
+      const options = { table, env: { ...env(), GEMINI_CLI_HOME: outside } };
+      const chats = join(outside, '.gemini', 'tmp', 'work', 'chats');
+      const map = join(outside, '.gemini', 'projects.json');
+      const source = join(chats, 'session-invented.jsonl');
+      const hash = createHash('sha256').update(p.root).digest('hex');
+      const prompt = (id: string): string => JSON.stringify({ id, type: 'user', timestamp: AFTER, content: [{ text: id }] });
+      mkdirSync(chats, { recursive: true });
+      writeFileSync(map, JSON.stringify({ projects: { [p.root]: 'work' } }));
+      writeFileSync(source, `${JSON.stringify({ sessionId: thread(1), projectHash: hash, startTime: AFTER })}\n${prompt('first')}\n`);
+      init(table);
+      await run(options);
+      writeFileSync(map, '{');
+      appendFileSync(source, `${prompt('second')}\n`);
+      const tries = () => entries().map(entry => entry.kind === 'open' ? entry.tries : entry.kind);
+
+      const look = await run({ ...options, knownOnly: true });
+      const afterLook = tries();
+      const full = await run(options);
+
+      expect([look.nextWake, afterLook, full.nextWake, tries()]).toEqual([false, [0], true, [1]]);
+    });
+
     it('reads a stored session again after the file beside it was broken, and stops after 20 tries', async () => {
       init();
       const first = beside();
@@ -1955,8 +2223,57 @@ describe('the scan', () => {
       expect(AGENT_READERS.map(reader => [reader.agent, reader.version]))
         .toEqual([
           ['codex', CODEX_READER], ['pi', PI_READER], ['kimi-code', KIMI_READER], ['qwen-code', QWEN_READER],
-          ['gemini-cli', GEMINI_READER],
+          ['gemini-cli', GEMINI_READER], ['goose', GOOSE_READER], ['opencode', OPENCODE_READER], ['crush', CRUSH_READER],
+          ['cline', CLINE_READER], ['aider', AIDER_READER],
         ]);
+    });
+  });
+
+  describe('a session that failed before an update', () => {
+    /** Codex, where the source of each session gives `code`. It records each try. */
+    const failing = (code: ErrorCode, tries: string[]): readonly AgentReader[] => [{
+      ...codex,
+      source: session => {
+        tries.push(session.id);
+        return err(code);
+      },
+    }];
+    /** Session 1, with one row that is not stored, and the entry that an older version left of it. Gives its file. */
+    async function failedBefore(): Promise<string> {
+      const path = mine(1);
+      init();
+      await run();
+      say(path, 'Invented next request.');
+      // This code leaves the plain digest of the files, which is what an older version kept for a failed session.
+      await run({ readers: failing('IO_ERROR', []) });
+      const sessions = new Map([...cache().sessions].map(([key, entry]) =>
+        [key, entry.kind === 'ours' ? { ...entry, state: 'failed' as const } : entry]));
+      unwrap(writeCache(p, { sessions, folders: [], stamp: null, listed: new Set(sessions.keys()) }));
+      return path;
+    }
+
+    it('stores what is not stored yet, with no change of its file, and no event two times', async () => {
+      await failedBefore();
+      const before = unwrap(header(1)).event_count;
+
+      const second = await run();
+      const third = await run();
+
+      expect([second.added, third.added, unwrap(header(1)).event_count]).toEqual([1, 0, before + 1]);
+      expect(entries()).toEqual([expect.objectContaining({ state: 'done' })]);
+    });
+
+    it('is tried one time only when it fails again, until its file changes', async () => {
+      const path = await failedBefore();
+      const tries: string[] = [];
+      const readers = failing('BAD_INPUT', tries);
+
+      for (let pass = 0; pass < 3; pass += 1) await run({ readers });
+      expect([tries.length, entries()]).toEqual([1, [expect.objectContaining({ state: 'failed' })]]);
+
+      say(path, 'Invented last request.');
+      for (let pass = 0; pass < 3; pass += 1) await run({ readers });
+      expect(tries.length).toBe(2);
     });
   });
 
@@ -2059,6 +2376,22 @@ describe('the scan', () => {
       expect([4, 3, 2, 1].map(n => log().includes(idOf(thread(n))))).toEqual([true, true, true, false]);
       const second = await run();
       expect([second.added > 0, stored(5), log().includes(idOf(thread(1)))]).toEqual([true, [true], true]);
+    });
+
+    it('requests no extra scan for a damaged stored file and reads it again after repair', async () => {
+      const source = mine(1);
+      init();
+      await run();
+      const file = storedFile(1, 'events');
+      chmodSync(file, 0o644);
+      say(source, 'Invented next request.');
+
+      const damaged = await run();
+      const states = entries().map(entry => entry.kind === 'ours' && entry.state);
+      chmodSync(file, 0o600);
+      const repaired = await run();
+
+      expect([damaged.nextWake, states, repaired.added]).toEqual([false, ['next-wake'], 1]);
     });
 
     it('reads it again in a later pass after the mode is repaired, with no change of its source', async () => {
@@ -2194,9 +2527,73 @@ describe('a place with `*`', () => {
   });
 });
 
+describe('the list of a reader of files with a folder that it can not read', () => {
+  const jsonl = (name: string) => name.endsWith('.jsonl');
+  const shut = <T>(folder: string, mode: number, work: () => T): T => {
+    chmodSync(folder, mode);
+    try {
+      return work();
+    } finally {
+      chmodSync(folder, 0o700);
+    }
+  };
+  /** A folder `place/shut` with one file, beside a file that can be read. */
+  const filled = (): string => {
+    const place = join(outside, 'place');
+    mkdirSync(join(place, 'shut'), { recursive: true });
+    writeFileSync(join(place, 'a.jsonl'), '{}\n');
+    writeFileSync(join(place, 'shut', 'b.jsonl'), '{}\n');
+    return place;
+  };
+
+  it.each([
+    ['a folder that can not be listed', 'shut', 0o000],
+    ['a name with no status, in a folder with no search permission', 'shut', 0o600],
+  ])('gives the code of %s, and the files that it read', (_name, below, mode) => {
+    const place = filled();
+
+    const found = shut(join(place, below), mode, () => listFiles([place], jsonl, LIST_LIMITS));
+
+    expect([found.files.map(one => one.name), found.limited, found.unread === undefined]).toEqual([['a.jsonl'], true, false]);
+  });
+
+  it('gives the code of a place whose real path can not be read', () => {
+    const place = filled();
+
+    const found = shut(place, 0o000, () => listFiles([join(place, 'shut')], jsonl, LIST_LIMITS));
+
+    expect([found.files, found.limited, found.unread]).toEqual([[], true, 'IO_ERROR']);
+  });
+
+  it('gives no code for a place that is not there, also below a file', () => {
+    const place = filled();
+
+    const found = listFiles([join(place, 'none'), join(place, 'a.jsonl', 'below')], jsonl, LIST_LIMITS);
+
+    expect([found.files, found.limited, found.unread]).toEqual([[], false, undefined]);
+  });
+
+  it('gives no code for a name that no status is asked for', () => {
+    const place = filled();
+    writeFileSync(join(place, 'c\u0001.jsonl'), '{}\n');
+
+    expect(listFiles([place], jsonl, LIST_LIMITS).unread).toBeUndefined();
+  });
+
+  it.each(['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli', 'cline'])('is handed on by the reader of %s', name => {
+    const place = filled();
+    const reader = AGENT_READERS.find(one => one.agent === name) as AgentReader;
+
+    const listing = unwrap(shut(join(place, 'shut'), 0o000, () => reader.list([place], LIST_LIMITS)));
+
+    expect([listing.unread, listing.limited, listing.partial]).toEqual(['IO_ERROR', true, undefined]);
+  });
+});
+
 describe('the list of the readers', () => {
-  it('holds Codex, Pi, Kimi Code, Qwen Code and Gemini CLI', () => {
-    expect(AGENT_READERS.map(reader => reader.agent)).toEqual(['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli']);
+  it('holds one reader for each agent that has one', () => {
+    expect(AGENT_READERS.map(reader => reader.agent))
+      .toEqual(['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli', 'goose', 'opencode', 'crush', 'cline', 'aider']);
   });
 
   it('is not loaded by the modules that start the worker', () => {

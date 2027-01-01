@@ -111,6 +111,16 @@ it('distinguishes no repository, an empty tracked set and a tracked path', () =>
   expect(gitTracked(root, NAMES.dataDir)).toEqual(ok(true));
 });
 
+it('says in one call whether Git tracks any of the files that it is asked about', () => {
+  const root = emptyRoot(true);
+  writeFileSync(join(root, 'kept'), 'x');
+  runGit(root, ['add', '--', 'kept']);
+  gitCalls.mockClear();
+
+  expect([gitTracked(root, 'one', 'kept'), gitTracked(root, 'one', 'two')]).toEqual([ok(true), ok(false)]);
+  expect(gitCalls).toHaveBeenCalledTimes(2);
+});
+
 it('does not let inherited Git routing select another repository', () => {
   const root = realpathSync(mkdtempSync(join(homedir(), 'git-')));
   initGitRepo(root);

@@ -1,4 +1,5 @@
 import { parseJson } from '@internal/contract';
+import { jsonText } from '../json-text.js';
 import { normalPath, withoutJsonEscapes } from './secret-glob.js';
 
 /**
@@ -34,17 +35,77 @@ const WORD_SEPARATORS = /[\s;&|<>()`"'=\\]+/u;
 const COMPLETED_NAME = /[^\w-]/u;
 // The tool of Codex that brings back the later output of a command, and the forms of the session id.
 const SESSION_OUTPUT_TOOL = 'write_stdin';
-// The tool of Codex that runs a script. A script that takes a stored value, or that calls the tool above, can bring back
-// the output of an earlier call, and no argument names that call.
-const SCRIPT_TOOL = /(?:^|\.)exec$/u;
-const EARLIER_OUTPUT = /\bload\s*\(|write_stdin/u;
+// The plain name of a tool after the list of the tools, as `.name` or `["name"]`, but not the subagent tool of OpenCode
+// 1.x. In the JSON form of a script a quote can have a backslash.
+const PLAIN_TOOL = String.raw`\s*(?:\??\.\s*(?!task\b)[A-Za-z_]|(?:\?\.\s*)?\[\s*(\\?["'])(?!task\b)[\w-]+\1\s*\])`;
+// The same for Goose: the plain name of a tool, or a call of `call` with the whole name as one text.
+const GOOSE_TOOL = String.raw`\s*\??\.\s*(?:(?!call(?![\w$]))[A-Za-z_$]|call\s*\(\s*(\\?["'\x60])[\w-]+\1\s*[,)])`;
+// The tool of an agent that runs a script, and the texts of a script that can bring back output which no argument binds to
+// the call that made it.
+const SCRIPTS: ReadonlyMap<string, { readonly tool: RegExp; readonly earlier: RegExp }> = new Map([
+  // A script that takes a stored value, or that calls the tool above.
+  ['codex', { tool: /(?:^|\.)exec$/u, earlier: /\bload\s*\(|write_stdin/u }],
+  // A script that names a subagent or the tools for other sessions, or that uses the list of the tools in another way
+  // than with the plain name of a tool. A word in a path does not count.
+  ['opencode', {
+    tool: /^execute$/u,
+    earlier: new RegExp(String.raw`(?<![\w/-])(?:(?:sub)?agent|opencode|tools(?!${PLAIN_TOOL}))(?![\w/-])`, 'u'),
+  }],
+  // A script that names a tool for a subagent or for other sessions, in any case, or that uses the list of the tools in
+  // another way.
+  ['goose', {
+    tool: /(?:^|__)execute(?:_javascript|_typescript|_code)?$/u,
+    earlier: new RegExp(
+      String.raw`chat_?recall|manage_?schedule|delegate|(?<![\w/-])tools(?![\w/-])(?!${GOOSE_TOOL})`, 'iu'),
+  }],
+]);
 // The tools of an agent that bring the output of a command, a script or a subagent, which no argument binds to the call
 // that started it.
 const UNBOUND_OUTPUT_TOOLS: ReadonlyMap<string, RegExp> = new Map([
   ['codex', /(?:^|\.)(?:wait|wait_agent|close_agent|resume_agent)$/u],
   ['gemini-cli', /^read_background_output$/u],
   ['kimi-code', /^TaskOutput$/u],
+  // A helper or a team of Cline, whose answer comes in the result, and the tools of our server.
+  ['cline', /^(?:spawn_agent|ux_verifier|archive__(?:search|show))$|^(?:subagent|team)_/u],
+  // A subagent of Goose, whose answer comes in the result or in a later message, and the tools that give the text of
+  // other sessions.
+  ['goose', /(?:^|__)(?:delegate|chatrecall|manage_schedule)$/u],
+  // A subagent of OpenCode, `task` in 1.x. Its answer comes in the result or, from the background, in a later message.
+  // The others give the text of another session or of an MCP server, which no argument names.
+  ['opencode', /^(?:task|subagent|opencode_session_(?:read|search)|opencode_artifact_read|opencode_read_mcp_resource)$/u],
+  // A subagent of Crush, a job that goes on, a terminal that stays open, and the tools that give the text of sessions or
+  // of the log, also those of our server.
+  ['crush', /^(?:agent(?:_dispatch|_send|_status|_stop)?|agentic_fetch|job_(?:output|kill|list)|terminal|recall|crush_info|mcp_{1,2}archive_{1,2}\w+)$/u],
 ]);
+// The session files of Aider, Crush and Cline hold what their readers leave out, and a person can keep two of them in
+// the project. So the result of a call of any agent that names one is dropped, and the call stays. A name that a normal
+// project can have is not here. Each pattern tests one word in the form of `normalPath`.
+const AIDER_SESSION_FILES: readonly RegExp[] = [
+  /(?:^|\/)\.aider\.(?:chat\.history\.md|input\.history|llm\.history)(?!\.?[\w-])/u,
+  /(?:^|\/)\.aider[^/*?[{]*[*?[{]/u,
+  /\$\{?aider_(?:chat|input|llm)_history_file(?!\w)/u,
+];
+const CRUSH_SESSION_FILES: readonly RegExp[] = [
+  // The data folder of a project: the database, the copies of old messages, the log and the files of long outputs.
+  /(?:^|\/)\.crush(?:\/|$)/u,
+  // The database and the copies in a data folder with another name.
+  /(?:^|\/)crush\.db(?:-wal|-shm)?(?!\.?[\w-])/u,
+  // The global data folder, and the variables that name a data folder.
+  /(?:^|\/)share\/crush(?:\/|$)/u,
+  /\$\{?crush_(?:data_dir|global_data)(?!\w)/u,
+];
+const CLINE_SESSION_FILES: readonly RegExp[] = [
+  // The folder of Cline, its data folder, a glob in them, and the sessions, databases and old tasks below.
+  /(?:^|\/)\.cline(?:\/data)?(?:$|\/[^/]*[*?[{])/u,
+  /(?:^|\/)\.cline\/data\/(?:sessions|db|tasks)(?:\/|$)/u,
+  // The variables that name a folder of Cline.
+  /\$\{?cline_(?:dir|data_dir|session_data_dir|db_data_dir)(?!\w)/u,
+];
+const SESSION_FILES: readonly RegExp[] = [...AIDER_SESSION_FILES, ...CRUSH_SESSION_FILES, ...CLINE_SESSION_FILES];
+// A word with none of these names no file of the lists above, so it is not parsed.
+const SESSION_PROGRAMS = /aider|crush|cline/iu;
+// Not the backslash, which separates the parts of a Windows path.
+const PLACE_SEPARATORS = /[\s;&|<>()`"'=:]+/u;
 // The files and folders in which an agent saves the output of a tool or of a command, also the session files that a
 // program tells its model to read, which hold each output. No argument binds such a file to the call that made the
 // output, so a call that names one is dropped. Each pattern tests one word of the input in the form of `normalPath`. A
@@ -81,6 +142,64 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)projects\/(?:-|[a-z]--)[^/]*\/(?:chats|subagents)(?:\/|$)/u,
     /(?:^|\/)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl(?!\.?[\w-])/u,
   ]],
+  ['goose', [
+    // `<temporary folder>/goose_mcp_response_<6 characters>.txt`: a text of a tool over the limit of Goose.
+    /(?:^|\/)goose_(?:mcp_response_|[^/*?[{]*[*?[{])/u,
+    // `<temporary folder>/.tmp<6 characters>/output-<number>`: the whole output of a long command.
+    /(?:^|\/)\.tmp(?:[0-9a-z]{6}|[^/*?[{]*[*?[{][^/]*)\/(?:output-|[^/*?[{]*[*?[{])/u,
+    /(?:^|\/)\.tmp[0-9a-z]{6}$/u,
+    // The folder of the database, which holds each output, and of the old session files.
+    /(?:^|\/)goose\/sessions(?:\/|$)/u,
+    // The database itself in any folder, and a glob for it in a folder of sessions.
+    /(?:^|\/)sessions\.db(?:-wal|-shm)?(?!\.?[\w-])/u,
+    /(?:^|\/)sessions\/(?=[^/]*[*?[{])(?:[^/]*[*?\]}]|[^/]*(?:db|wal|shm))$/u,
+    // The data folder itself, a glob in it, and a path below the variable that names its root.
+    /(?:^|\/)share\/goose(?:\/[^/*?[{]*[*?[{].*)?$/u,
+    /\$\{?goose_path_root(?!\w)/u,
+  ]],
+  ['opencode', [
+    // The data folder: `tool-output/tool_<id>` holds the whole text of a long output, and `storage/` the old session files.
+    /(?:^|\/)opencode\/(?:tool-output|storage)(?:\/|$)/u,
+    /(?:^|\/)tool-output\/(?:tool_|[^/*?[{]*[*?[{])/u,
+    /(?:^|\/)tool_[0-9a-f]{12}[0-9a-z]{14}(?!\.?[\w-])/u,
+    // 2.x: `tool-output/<project id>/sh_<id>.out` holds the whole output of a command.
+    /(?:^|\/)tool-output\/[^/]+\/(?:sh_|[^/*?[{]*[*?[{])/u,
+    /(?:^|\/)sh_[0-9a-f]{12}[0-9a-z]*\.out(?!\.?[\w-])/u,
+    // The same in an environment that is not this machine: `<temporary folder>/opencode-shell` or the cache folder.
+    /(?:^|\/)opencode-shell(?:-[^/]*)?\/(?:sh_|[^/*?[{]*[*?[{])/u,
+    /(?:^|\/)(?:tmp|temp|t)\/opencode-shell(?:$|[-/*?[{])/u,
+    /(?:^|\/)\.cache\/opencode\/shell(?:\/|$)/u,
+    // The store of the data that a message is too small for: `blobs/<SHA-256>`.
+    /(?:^|\/)opencode\/blobs(?:\/|$)/u,
+    /(?:^|\/)blobs\/[0-9a-f]{64}(?!\.?[\w-])/u,
+    // The database holds each output, and so does its log.
+    /(?:^|\/)opencode(?:-[\w.-]+)?\.db(?:-wal)?(?!\.?[\w-])/u,
+    /(?:^|\/)opencode[^/*?[{]*[*?[{][^/]*\.db/u,
+    // The data folder itself, and a glob in it.
+    /(?:^|\/)share\/opencode(?:\/[^/*?[{]*[*?[{].*)?$/u,
+    // The variable that names the database.
+    /\$\{?opencode_db(?!\w)/u,
+  ]],
+  ['crush', [
+    ...CRUSH_SESSION_FILES,
+    /(?:^|\/)crush(?:\.[a-z-]{0,8})?[*?[{][^/]*$/u,
+    // A long output that Crush saved, `output-<digits>.log`: in `shell-output/` of the data folder, or else in the
+    // temporary folder.
+    /(?:^|\/)shell-output(?:\/(?:output-|[^/*?[{]*[*?[{])|$)/u,
+    /(?:^|\/)output-(?:\d{1,10}\.log(?!\.?[\w-])|\d{0,10}[*?[{])/u,
+    /(?:^|\/)compaction\/[^/]+\/[^/]*\.txt(?!\.?[\w-])/u,
+    /(?:^|\/)crush\.log(?!\.?[\w-])/u,
+  ]],
+  ['cline', [
+    ...CLINE_SESSION_FILES,
+    // `<temporary folder>/cline-command-<random>/`: the log of a command in the background, and the file beside it.
+    /(?:^|\/)cline-(?:command-|[^/*?[{]*[*?[{])/u,
+    // The session files in any folder, also with a glob at their end.
+    /\.(?:messages|compaction)\.(?:json(?!\.?[\w-])|[^/*?[{]{0,32}[*?[{])/u,
+    // The databases in any folder, and the list of sessions that stands for one of them.
+    /(?:^|\/)(?:sessions|session-search)\.db(?:-wal|-shm)?(?!\.?[\w-])/u,
+    /(?:^|\/)sessions\.index\.json(?!\.?[\w-])/u,
+  ]],
   ['gemini-cli', [
     // `.gemini/tmp/<project>/tool-outputs/session-<id>/<tool>_<call id>.txt`
     /(?:^|\/)\.gemini\/tmp\/[^/]+\/tool-outputs(?:\/|$)/u,
@@ -93,9 +212,36 @@ const SAVED_OUTPUT: ReadonlyMap<string, readonly RegExp[]> = new Map([
     /(?:^|\/)session-\d{4}-\d{2}-\d{2}t\d{2}-\d{2}-[0-9a-z-]*\.jsonl?(?!\.?[\w-])/u,
   ]],
 ]);
+/**
+ * The own program of an agent and, later in the same command, a word with which it prints sessions. A path can stand
+ * before the program, but the program is not a folder of a path. `;`, `&`, `|` and a line end stop the command, and at
+ * most 200 characters stand between, so the time is linear.
+ */
+const printCommand = (program: string, words: string): RegExp => new RegExp(
+  String.raw`(?<![\w.-])${program}(?:\.exe)?(?![\w./-]|\\[\w.-])[^;&|\n\r]{0,200}?(?<![\w./\\-])(?:${words})(?![\w./-])`,
+  'iu');
+const PRINTS_SESSIONS: ReadonlyMap<string, RegExp> = new Map([
+  ['opencode', printCommand(String.raw`opencode(?:-ai)?(?:@[\w.-]+)?`, 'export|db|session')],
+  ['goose', printCommand('goose', 'sessions?|schedule|chatrecall')],
+  ['crush', printCommand('crush', 'sessions?|stats|projects|logs')],
+  ['cline', printCommand(String.raw`cline(?:@[\w.-]+)?`, 'history')],
+]);
+// The escapes of a JSON text that change where a word or a command ends.
+const ESCAPES: ReadonlyMap<string, string> = new Map([['n', '\n'], ['r', '\r'], ['t', ' '], ['"', '"'], ['\\', '\\']]);
+// The entry of the tasks that says that a script of this session lost its result. No program gives this id.
+const DROPPED_SCRIPT = '*script';
 const SESSION_ID = /^\d{1,19}$/u;
 const RUNNING_SESSION = /^Process running with session ID (\d{1,19})$/mu;
 const OUTPUT_MARK = '\nOutput:\n';
+
+/** True if a word of a text that names a place is a session file of Aider, Crush or Cline. */
+export function namesSessionFile(text: string): boolean {
+  return SESSION_PROGRAMS.test(text) && text.split(PLACE_SEPARATORS).some(word => {
+    if (!SESSION_PROGRAMS.test(word)) return false;
+    const path = normalPath(word);
+    return SESSION_FILES.some(pattern => pattern.test(path));
+  });
+}
 
 export interface LateOutput {
   /** Take the task that a tool result starts. `taskId` is the id that the entry holds apart from the text. */
@@ -184,7 +330,10 @@ export function createLateOutput(stored: Readonly<Record<string, boolean>>): Lat
 }
 
 export interface RunningSessions {
-  /** True if the output of this call must be dropped. `hit` is the verdict of the rule on its own arguments. */
+  /**
+   * True if the output of this call must be dropped. `hit` is the verdict of the rule on its own arguments. An input
+   * that can not be written counts as a hit.
+   */
   drops(tool: string, input: unknown, hit: boolean): boolean;
   /** Bind the session that the header of a result names to the verdict of the call of that result. */
   learn(text: string, hit: boolean): void;
@@ -201,32 +350,54 @@ function sessionOf(input: unknown): string | undefined {
   return SESSION_ID.test(text) ? text : undefined;
 }
 
-/** Each text of an input, at any depth, as one text. */
-const inputText = (input: unknown): string =>
-  withoutJsonEscapes(typeof input === 'string' ? input : JSON.stringify(input) ?? '');
+/**
+ * An input as one text: a text as it is, else its JSON, which holds each text of it at any depth. Undefined for an input
+ * that nests too deep to be written.
+ */
+const writtenInput = (input: unknown): string | undefined =>
+  (typeof input === 'string' ? input : input === undefined ? '' : jsonText(input));
 
-/** True if a text of an input, at any depth, names a file or a folder in which the agent saves output. */
-function namesSavedOutput(saved: readonly RegExp[], input: unknown): boolean {
-  return inputText(input).split(WORD_SEPARATORS).some(word => {
+/** True if a text of a written input names a file or a folder in which the agent saves output. */
+function namesSavedOutput(saved: readonly RegExp[], written: string): boolean {
+  return withoutJsonEscapes(written).split(WORD_SEPARATORS).some(word => {
     const path = normalPath(word);
     return saved.some(pattern => pattern.test(path));
   });
 }
 
+/** True if a written input holds a command of the pattern. A backslash at a line end joins lines. */
+function namesPrintingCommand(pattern: RegExp | undefined, written: string): boolean {
+  if (pattern === undefined) return false;
+  const commands = written.replaceAll(/\\([nrt"\\])/gu, (_, escaped: string) => ESCAPES.get(escaped) ?? ' ');
+  return pattern.test(commands.replaceAll(/\\\r?\n/gu, ' '));
+}
+
 /**
  * The running sessions of a session of another agent. `stored` is its `open_tool_pairs`. Only Codex names the session
  * that a tool brings back output of, so only for it are sessions kept. For each agent, the output of a tool that no
- * argument binds to a command is dropped, and so is the result of a call that names a file of saved output.
+ * argument binds to a command is dropped, and so is the result of a call that names a file of saved output. A script of
+ * Goose or OpenCode can keep a value, so after one whose result is dropped, the result of each later one is dropped too.
  */
 export function createRunningSessions(agent: string, stored: Readonly<Record<string, boolean>>): RunningSessions {
   const tasks = taskVerdicts(stored);
   const applies = agent === 'codex';
   const unbound = UNBOUND_OUTPUT_TOOLS.get(agent);
+  const script = SCRIPTS.get(agent);
   const saved = SAVED_OUTPUT.get(agent) ?? [];
+  const prints = PRINTS_SESSIONS.get(agent);
   return {
-    drops(tool, input, hit) {
-      if (unbound?.test(tool) === true || namesSavedOutput(saved, input)) return true;
-      if (applies && SCRIPT_TOOL.test(tool) && EARLIER_OUTPUT.test(inputText(input))) return true;
+    drops(tool, input, judged) {
+      // An input that can not be written can name any file and any command, so it is a hit.
+      const written = writtenInput(input);
+      const hit = judged || written === undefined;
+      const text = written ?? '';
+      const unseen = unbound?.test(tool) === true || namesSavedOutput(saved, text) || namesPrintingCommand(prints, text);
+      if (script?.tool.test(tool) === true) {
+        const dropped = hit || unseen || tasks.isHit(DROPPED_SCRIPT) || script.earlier.test(withoutJsonEscapes(text));
+        if (dropped && !applies) tasks.add(DROPPED_SCRIPT, true);
+        return dropped;
+      }
+      if (unseen) return true;
       if (!applies || tool !== SESSION_OUTPUT_TOOL) return hit;
       const id = sessionOf(input);
       if (id === undefined) return true;

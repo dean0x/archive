@@ -14,6 +14,8 @@ export interface FormSpec {
   readonly slice?: number;
   /** True for a source that reads each time from the start, like a database. */
   readonly always?: boolean;
+  /** True if the last chunk says that the read gave every row of the source. */
+  readonly whole?: boolean;
 }
 
 export interface FormHooks {
@@ -66,7 +68,8 @@ export function formSource(spec: FormSpec, hooks: FormHooks = {}): FormSource {
             const chunk = chunks[call];
             call += 1;
             if (chunk === undefined) throw new Error('The ingest asked for a chunk after the last one');
-            return { ok: true, value: { ...chunk, done: call === chunks.length } };
+            const done = call === chunks.length;
+            return { ok: true, value: { ...chunk, done, ...(done && spec.whole === true ? { whole: true } : {}) } };
           },
         },
       };

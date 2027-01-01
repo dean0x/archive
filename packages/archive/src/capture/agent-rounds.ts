@@ -3,11 +3,12 @@ import type { ErrorCode, ProjectRef, Result } from '@internal/contract';
 import { readCache } from '../agents/cache.js';
 import { canScan, scanAgents } from '../agents/scan.js';
 import type { ScanOptions, ScanReport } from '../agents/scan.js';
-import { SCAN_INTERVAL_MS, clearWake, scanDueIn, wakeRaised } from '../agents/wake.js';
+import { SCAN_INTERVAL_MS, clearWake, raiseWake, scanDueIn, wakeRaised } from '../agents/wake.js';
 import { logError } from '../errlog.js';
 import { recheckProject } from '../project.js';
 import { touchWorkerPid } from './pid.js';
 import type { PidOptions } from './pid.js';
+import type { ExtraWake } from './spawn.js';
 
 /**
  * The part of a worker round for the sessions of other agents. It runs after the captures of Claude Code. A failure
@@ -23,11 +24,13 @@ export interface AgentRounds {
   more: boolean;
   /** A scan or the flag failed. This worker tries no other one. */
   failed: boolean;
+  /** One extra wake shared by this worker and its successors. */
+  extraWake: ExtraWake;
   /** The new events of the scans. */
   added: number;
 }
 
-export const newAgentRounds = (): AgentRounds => ({ more: false, failed: false, added: 0 });
+export const newAgentRounds = (extraWake: ExtraWake): AgentRounds => ({ more: false, failed: false, extraWake, added: 0 });
 
 export interface AgentHost {
   readonly p: ProjectRef;
@@ -149,6 +152,14 @@ export async function runAgentRound(host: AgentHost, state: AgentRounds): Promis
   if (!scanned.ok) return scanned;
   // With no progress, a next round would do the same.
   state.more = scanned.value !== undefined && scanned.value.more && scanned.value.progress;
+  if (scanned.value?.outcome === 'ran') {
+    if (scanned.value.nextWake && state.extraWake === 'free') state.extraWake = 'owed';
+    if (!scanned.value.more && state.extraWake === 'owed') {
+      state.extraWake = 'used';
+      const raisedAgain = raiseWake(host.p);
+      if (!raisedAgain.ok) fail(host, state, raisedAgain.error.code);
+    }
+  }
   return ok(undefined);
 }
 

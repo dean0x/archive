@@ -9,8 +9,8 @@ import type { Result, SOURCE_KEYS } from '@internal/contract';
 
 export interface AgentVariable {
   readonly name: string;
-  /** The session paths below what the variable names, `''` for itself. `null`: the layout there is not known. */
-  readonly below: readonly string[] | null;
+  /** The session paths below what the variable names, `''` for itself. */
+  readonly below: readonly string[];
 }
 
 export interface AgentRow {
@@ -18,7 +18,10 @@ export interface AgentRow {
   readonly product: string;
   /** The variables that move the sessions of the agent. The first one that is set wins. */
   readonly variables: readonly AgentVariable[];
-  /** The session paths below HOME with no variable, `*` for one name. `null`: the sessions are in the project. */
+  /**
+   * The session paths below HOME with no variable, `*` for one name. `null`: the sessions are in the project. For a
+   * reader with places of a project, these paths say where it finds them.
+   */
   readonly place: readonly string[] | null;
   /** An empty variable counts as not set. Without this, an empty variable is a bad value. */
   readonly emptyIsUnset?: true;
@@ -26,19 +29,23 @@ export interface AgentRow {
   readonly class: 1 | 2 | 3;
   /** How lessons reach the agent. `null`: not decided yet. */
   readonly wayOut: 'start-hook' | 'instructions' | 'first-search' | 'none' | null;
-  readonly mcp: 'command' | 'insert' | 'none' | null;
+  /** `file`: our entry is a file of our own. */
+  readonly mcp: 'command' | 'insert' | 'file' | 'none' | null;
   /** Our hook in the agent. `present`: the hooks that `init` installs in Claude Code. */
   readonly hook: 'present' | 'insert' | 'file' | 'none' | null;
+  /** The agent stops its servers without a warning. */
+  readonly endsHard?: true;
   /** Only an active agent is read and set up. */
   readonly active: boolean;
   /** The version of the agent that passed the checks. Absent: none did yet. */
   readonly proof?: string;
+  /** Why the agent has no search of the archive, as the end of a line of `doctor`. */
+  readonly noSearch?: string;
 }
 
 export type AgentTable = readonly AgentRow[];
 
 const at = (name: string, ...below: string[]): AgentVariable => ({ name, below });
-const unknownLayout = (name: string): AgentVariable => ({ name, below: null });
 const QWEN = ['projects/*/chats', 'projects/*/chats/archive'] as const;
 
 export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
@@ -55,13 +62,14 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
   {
     key: 'opencode', product: 'OpenCode',
     variables: [at('OPENCODE_DB', ''), at('XDG_DATA_HOME', 'opencode/opencode.db')],
-    place: ['.local/share/opencode/opencode.db'], class: 2, wayOut: 'instructions', mcp: 'command', hook: 'none',
-    active: false,
+    place: ['.local/share/opencode/opencode.db'], emptyIsUnset: true, class: 2, wayOut: 'instructions', mcp: 'insert',
+    hook: 'none', active: true, proof: '2.7.0',
   },
   {
-    key: 'goose', product: 'Goose', variables: [unknownLayout('GOOSE_PATH_ROOT')],
-    place: ['.local/share/goose/sessions/sessions.db'], class: 2, wayOut: 'instructions', mcp: 'insert', hook: 'none',
-    active: false,
+    key: 'goose', product: 'Goose',
+    variables: [at('GOOSE_PATH_ROOT', 'data/sessions/sessions.db'), at('XDG_DATA_HOME', 'goose/sessions/sessions.db')],
+    place: ['.local/share/goose/sessions/sessions.db'], emptyIsUnset: true, class: 2, wayOut: 'instructions', mcp: 'file',
+    hook: 'none', active: true, proof: '1.64.0',
   },
   {
     key: 'pi', product: 'Pi',
@@ -86,17 +94,21 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
     active: true, proof: '0.74.1',
   },
   {
-    key: 'crush', product: 'Crush', variables: [unknownLayout('CRUSH_GLOBAL_DATA'), unknownLayout('XDG_DATA_HOME')],
-    place: null, class: 3, wayOut: 'instructions', mcp: 'insert', hook: 'none', active: false,
+    // The project list of Crush. Each project has its own database, which the reader finds by this list.
+    key: 'crush', product: 'Crush',
+    variables: [at('CRUSH_GLOBAL_DATA', 'projects.json'), at('XDG_DATA_HOME', 'crush/projects.json')],
+    place: ['.local/share/crush/projects.json'], emptyIsUnset: true, class: 3, wayOut: 'instructions', mcp: 'insert',
+    hook: 'none', endsHard: true, active: true, proof: '1.2.1',
   },
   {
     key: 'cline', product: 'Cline',
-    variables: [at('CLINE_SESSION_DATA_DIR', ''), unknownLayout('CLINE_DATA_DIR'), unknownLayout('CLINE_DIR')],
-    place: ['.cline/data/sessions'], class: 2, wayOut: 'first-search', mcp: 'command', hook: 'none', active: false,
+    variables: [at('CLINE_SESSION_DATA_DIR', ''), at('CLINE_DATA_DIR', 'sessions'), at('CLINE_DIR', 'data/sessions')],
+    place: ['.cline/data/sessions'], emptyIsUnset: true, class: 2, wayOut: 'first-search', mcp: 'none', hook: 'none',
+    active: true, proof: '3.0.77', noSearch: 'it starts one server for all projects',
   },
   {
     key: 'aider', product: 'Aider', variables: [],
-    place: null, class: 3, wayOut: 'none', mcp: 'none', hook: 'none', active: false,
+    place: null, class: 3, wayOut: 'none', mcp: 'none', hook: 'none', active: true, proof: '0.86.2',
   },
   {
     key: 'copilot-cli', product: 'Copilot CLI', variables: [at('COPILOT_HOME', 'session-state/*/events.jsonl')],
@@ -142,7 +154,7 @@ export function sessionPlaces(row: AgentRow, env: NodeJS.ProcessEnv): Result<rea
     const value = env[name];
     if (value === undefined || (value === '' && row.emptyIsUnset)) continue;
     if (!isHomePath(value)) return err('BAD_INPUT');
-    return ok(below === null ? null : below.map(path => join(value, path)));
+    return ok(below.map(path => join(value, path)));
   }
   if (row.place === null) return ok(null);
   const home = env['HOME'];

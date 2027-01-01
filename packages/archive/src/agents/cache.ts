@@ -6,12 +6,12 @@ import { guardPath, storePath } from '../guards.js';
 import { withLock } from '../lock.js';
 import { AGENTS_CACHE_PATH } from '../store/paths.js';
 import {
-  MAX_CACHE_BYTES, MAX_CACHE_FOLDERS, MAX_CACHE_SESSIONS, isCacheFolder, readCache,
+  MAX_CACHE_BYTES, MAX_CACHE_FOLDERS, MAX_CACHE_SESSIONS, MAX_SHARED_DATABASES, isCacheFolder, readCache,
 } from './cache-read.js';
-import type { AgentsCache, CacheEntry } from './cache-read.js';
+import type { AgentsCache, CacheEntry, SharedDatabase } from './cache-read.js';
 
 export { MAX_CACHE_BYTES, MAX_CACHE_FOLDERS, MAX_CACHE_SESSIONS, readCache };
-export type { AddCount, AgentsCache, CacheEntry, KeptCounts, SessionState } from './cache-read.js';
+export type { AddCount, AgentsCache, CacheEntry, KeptCounts, SessionState, SharedDatabase } from './cache-read.js';
 
 /**
  * `agents-cache.json`: what the scan already knows, so that it does not read a file two times. It can be deleted. It
@@ -32,11 +32,15 @@ export interface CacheWriteOptions {
 const isHeldEntry = (entry: CacheEntry | undefined): boolean => entry?.kind === 'ours' && entry.state === 'held';
 
 /** The held list is the sessions of this project that wait for `add --held`. */
-function encode({ sessions, folders, stamp, unread, add, tried, counts }: AgentsCache): string {
+function encode({ sessions, folders, stamp, unread, add, tried, counts, shared }: AgentsCache): string {
   const held = [...sessions.values()].flatMap(entry => entry.kind === 'ours' && entry.state === 'held' ? [entry.id] : []);
-  const file = { v: 1, stamp, folders, sessions: Object.fromEntries(sessions), held, unread, add, tried, counts };
+  const file = { v: 1, stamp, folders, sessions: Object.fromEntries(sessions), held, unread, add, tried, counts, shared };
   return `${JSON.stringify(file)}\n`;
 }
+
+/** The present shared databases with those of a change, which win. With too many, the oldest go first. */
+const sharedOf = (present: readonly SharedDatabase[], change: readonly SharedDatabase[]): readonly SharedDatabase[] =>
+  [...new Map([...present, ...change].map(one => [`${one.path} ${one.file}`, one])).values()].slice(-MAX_SHARED_DATABASES);
 
 /** The present cache and the change. `limited` is true if a folder or a session was left out. */
 function merge(present: AgentsCache, change: CacheChange): { readonly cache: AgentsCache; readonly limited: boolean } {
@@ -56,12 +60,14 @@ function merge(present: AgentsCache, change: CacheChange): { readonly cache: Age
   }
   const unread = change.unread ?? present.unread;
   const counts = change.counts ?? present.counts;
+  const shared = sharedOf(present.shared ?? [], change.shared ?? []);
   return {
     cache: {
       sessions, folders: folders.slice(0, MAX_CACHE_FOLDERS), stamp: change.stamp ?? present.stamp,
       // Only a scan gives the count of the sessions that wait, and the counts of the agents.
       ...(unread === undefined ? {} : { unread }),
       ...(counts === undefined ? {} : { counts }),
+      ...(shared.length === 0 ? {} : { shared }),
       // Only `add` changes its count, and only the worker the time of a try for an entry.
       ...(present.add === undefined ? {} : { add: present.add }),
       ...(present.tried === undefined ? {} : { tried: present.tried }),

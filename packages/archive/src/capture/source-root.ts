@@ -102,7 +102,7 @@ export type SessionFolderOwner = 'this-project' | 'other' | 'gone';
 
 const MAX_ANCESTORS = 256;
 
-const isWithin = (path: string, folder: string): boolean => path === folder || path.startsWith(`${folder}${sep}`);
+export const isWithin = (path: string, folder: string): boolean => path === folder || path.startsWith(`${folder}${sep}`);
 
 /** The nearest folder of a path that is there, by its real path, and the rest of the path below it. */
 function nearestFolder(path: string): { readonly real: string; readonly rest: string } | undefined {

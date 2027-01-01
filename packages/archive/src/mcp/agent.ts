@@ -54,7 +54,9 @@ export function openAgentSession(
   const table = options.table ?? AGENT_TABLE;
   const row = table.find(one => one.key === agent);
   if (row === undefined) return err('BAD_INPUT');
-  const served = row.active ? servedProject(row.key, options.cwd, options.env, checkActiveProject) : undefined;
+  // An agent with no entry of ours can start one server for more than one project, so it gets no text of any.
+  const mayServe = row.active && row.mcp !== 'none';
+  const served = mayServe ? servedProject(row.key, options.cwd, options.env, checkActiveProject) : undefined;
   let quiet = served === undefined;
 
   /** True until the first search that succeeds has taken the lessons. `initialize` decides it one time. */

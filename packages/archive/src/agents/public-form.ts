@@ -92,7 +92,7 @@ const NEEDED: Readonly<Record<Kind, readonly Field[]>> = {
 };
 
 // Control, format, line and paragraph separator, and a lone surrogate.
-const NOT_PRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/u;
+export const NOT_PRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/u;
 const LONE_SURROGATE = /\p{Cs}/u;
 const UTC_TIME = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?Z$/u;
 const LINE_FEED = 0x0a;

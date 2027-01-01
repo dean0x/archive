@@ -20,6 +20,7 @@ import { repairAtStart } from '../../archive/src/store/repair.js';
 import { withLock } from '../../archive/src/lock.js';
 import { activeBin } from '../../../tests/helpers/active-bin.js';
 import { NOTE, withNotes, workers } from '../../../tests/helpers/agent-notes.js';
+import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installFakeAgents } from '../../../tests/helpers/fake-agent.js';
 import type { FakeAgents } from '../../../tests/helpers/fake-agent.js';
 import { agentSession, replied } from '../../../tests/helpers/agent-session.js';
@@ -420,6 +421,24 @@ it.each([
     [hello, search2, call(3, 'search', { query: 'rollback' }), call(4, 'show', { citation: `${SESSION.slice(0, 8)}#1` })],
   );
   expect(JSON.stringify(replies).split(NOTE).length - 1).toBe(times);
+});
+
+it.each(['opencode', 'goose'])('serves %s the two tools, with the lessons in the instructions at the handshake', async agent => {
+  const served = listed();
+  withNotes(served);
+  const output = new PassThrough();
+  const written = collect(output);
+
+  const outcome = await runMcpCommand(['--agent', agent], {
+    ...workers().context, env: { HOME: served.home }, cwd: () => served.root, table: fixedTable(agent),
+    input: chunked([hello, listTools(3), search2].map(line)), output,
+  });
+
+  const [first, listedTools, searched] = written();
+  expect(outcome).toEqual(quietDone);
+  expect((first as { result: { instructions: string } }).result.instructions.split(NOTE)).toHaveLength(2);
+  expect(listedTools).toEqual({ jsonrpc: '2.0', id: 3, result: { tools: JSON.parse(JSON.stringify(TOOLS)) as unknown } });
+  expect(toolResult(searched).text).not.toContain(NOTE);
 });
 
 it('gives Claude Code a sentence of another agent, with the agent in the header line', async () => {

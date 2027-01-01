@@ -5,9 +5,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { AGENT_TABLE } from '../packages/archive/src/agents/table.js';
+import type { AgentRow } from '../packages/archive/src/agents/table.js';
 import { probesReport } from '../scripts/probes-check.ts';
 import {
-  codeDrift, isProven, parseResults, readerCode, readResults, recordProof, startProof, tableMismatches,
+  NOT_APPLICABLE, codeDrift, isProven, parseResults, readerCode, readResults, recordProof, startProof, tableMismatches,
 } from './helpers/probe-results.js';
 import type { AgentClaim, ProofEntry, TaskLike } from './helpers/probe-results.js';
 
@@ -40,10 +41,10 @@ describe('the comparison of the table and the results', () => {
     agent: 'codex', version: '1.2.3', date: '2030-01-02', archive: '0.3.0', signedIn: false, checks: five,
   };
   const row = (key: 'claude-code' | 'codex', active: boolean, proof?: string) =>
-    ({ key, active, ...(proof === undefined ? {} : { proof }) });
+    ({ key, active, mcp: 'command' as const, hook: 'none' as const, ...(proof === undefined ? {} : { proof }) });
   const claude = row('claude-code', true);
-  const NOT_PROVEN = 'codex is active with no five passes at its version';
-  const NOT_ACTIVE = 'codex has five passes and is not active';
+  const NOT_PROVEN = 'codex is active with no proof at its version';
+  const NOT_ACTIVE = 'codex is proven and is not active';
 
   it('accepts an active row with five passes at its version, and an inactive row with fewer', () => {
     expect(tableMismatches([claude, row('codex', true, '1.2.3')], [entry], {})).toEqual([]);
@@ -74,6 +75,121 @@ describe('the comparison of the table and the results', () => {
 
   it('takes Claude Code as the one row with no probe', () => {
     expect(tableMismatches([claude], [], {})).toEqual([]);
+  });
+});
+
+/** The claim of an agent that can get no entry and no hook of ours: the last two checks have no test to name. */
+const NO_WAY: AgentClaim = {
+  agent: 'cline', version: '1.2.3', signedIn: false,
+  checks: { ...READS.checks, wake: NOT_APPLICABLE, wayOut: NOT_APPLICABLE },
+};
+const MARKED = { form: 'pass', typed: 'pass', change: 'pass', wake: NOT_APPLICABLE, wayOut: NOT_APPLICABLE } as const;
+
+describe('a check that can not apply to an agent', () => {
+  let folder = '';
+  let path = '';
+  beforeEach(() => {
+    folder = mkdtempSync(join(tmpdir(), 'archive-marked-'));
+    path = join(folder, 'results.json');
+  });
+  afterEach(() => rmSync(folder, { recursive: true, force: true }));
+
+  const entry: ProofEntry = {
+    agent: 'cline', version: '1.2.3', date: '2030-01-02', archive: '0.3.0', signedIn: false, checks: MARKED,
+  };
+  type Ways = Pick<AgentRow, 'mcp' | 'hook'>;
+  const row = (ways: Ways, active: boolean) => ({ key: 'cline' as const, active, proof: '1.2.3', ...ways });
+  const none: Ways = { mcp: 'none', hook: 'none' };
+  const WRONG = 'cline has a check marked not applicable, but its row can have an entry or a hook';
+  const checks = () => readResults(path).map(one => one.checks);
+
+  it('proves an agent with no entry and no hook by its three other checks', () => {
+    expect(isProven(entry, none)).toBe(true);
+    expect(tableMismatches([row(none, true)], [entry], {})).toEqual([]);
+    expect(tableMismatches([row(none, false)], [entry], {})).toEqual(['cline is proven and is not active']);
+    expect(isProven({ ...entry, checks: { ...MARKED, change: 'fail' } }, none)).toBe(false);
+  });
+
+  it.each<readonly [string, Ways]>([
+    ['an entry', { mcp: 'insert', hook: 'none' }], ['a hook', { mcp: 'none', hook: 'present' }],
+    ['an entry that is not known', { mcp: null, hook: 'none' }], ['a hook that is not known', { mcp: 'none', hook: null }],
+  ])('does not count for a row with %s, which is an error of its own', (_name, ways) => {
+    expect(isProven(entry, ways)).toBe(false);
+    expect(tableMismatches([row(ways, false)], [entry], {})).toEqual([WRONG]);
+    expect(tableMismatches([row(ways, true)], [entry], {})).toEqual(['cline is active with no proof at its version', WRONG]);
+  });
+
+  it('does not count for an agent with no row', () => {
+    expect(isProven(entry, undefined)).toBe(false);
+  });
+
+  it('is in the results only as its fixed text, and only for the last two checks', () => {
+    const with_ = (over: object) => JSON.stringify([{ ...entry, checks: { ...MARKED, ...over } }]);
+    const { wake: _gone, ...missing } = MARKED;
+
+    expect(parseResults(JSON.stringify([entry]))).toEqual([entry]);
+    for (const text of [
+      with_({ form: NOT_APPLICABLE }), with_({ typed: NOT_APPLICABLE }), with_({ change: NOT_APPLICABLE }),
+      with_({ wake: 'not applicable' }), with_({ wake: `${NOT_APPLICABLE} at all` }),
+      JSON.stringify([{ ...entry, checks: missing }]),
+    ]) expect(() => parseResults(text)).toThrow('results.json');
+  });
+
+  it('is written for a row with no entry and no hook, after a run that passed', () => {
+    recordProof([NO_WAY], fileOf(...passed(READ_TESTS)), WRITE, path);
+
+    expect(checks()).toEqual([MARKED]);
+    expect(isProven(readResults(path)[0], AGENT_TABLE.find(one => one.key === 'cline'))).toBe(true);
+  });
+
+  it.each<readonly [string, TaskLike]>([
+    ['broke', fileOf(...passed(READ_TESTS), test('ends each run', 'fail'))],
+    ['skipped each test', fileOf(...READ_TESTS.map(name => test(name, 'skip')))],
+  ])('is not written for a run that %s', (_name, file) => {
+    recordProof([NO_WAY], fileOf(...passed(READ_TESTS)), WRITE, path);
+
+    recordProof([NO_WAY], file, WRITE, path);
+
+    expect(checks()).toEqual([NONE]);
+  });
+
+  it('is not written at the start of a run', () => {
+    startProof([NO_WAY], WRITE, path);
+
+    expect(checks()).toEqual([NONE]);
+  });
+
+  it('is refused by the recorder for a row with an entry or a hook, which then writes nothing', () => {
+    const claim: AgentClaim = { ...NO_WAY, agent: 'codex' };
+    const refusal = 'codex can not mark a check as not applicable: its row can have an entry or a hook';
+
+    expect(() => startProof([NO_WAY, claim], WRITE, path)).toThrow(refusal);
+    expect(() => recordProof([claim], fileOf(...passed(READ_TESTS)), WRITE, path)).toThrow(refusal);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('counts in the check of the reader code as a pass does', () => {
+    const named = { ...entry, code: 'a'.repeat(64) };
+
+    expect(codeDrift([named], () => 'b'.repeat(64))).toEqual({ changed: ['cline'], unnamed: [] });
+    expect(codeDrift([{ ...named, agent: 'codex' }], () => 'b'.repeat(64))).toEqual({ changed: [], unnamed: [] });
+  });
+
+  // The claims are in the probe files, which are not loaded here: they start the real programs.
+  const PROBES = [
+    '../packages/archive/test/probe/cline-crush-aider.probe.ts',
+    '../packages/cli/test/probe/cline-crush-aider-server.probe.ts',
+  ].map(name => readFileSync(new URL(name, import.meta.url), 'utf8'));
+
+  it.each(['crush', 'cline', 'aider'] as const)('is marked by the claims of %s for just the checks that its row can not pass', agent => {
+    const claims = PROBES.map(text => text.split(`agent: '${agent}', version:`)[1]?.split('\n}')[0] ?? '').join('\n');
+    const ways = AGENT_TABLE.find(one => one.key === agent)!;
+    const cannot = ways.mcp === 'none' && ways.hook === 'none' ? ['wake', 'wayOut'] : [];
+    const names = Object.keys(MARKED);
+
+    expect(names.filter(name => claims.includes(`${name}: NOT_APPLICABLE`))).toEqual(cannot);
+    // No silent gap: each of the five checks has tests, or the mark.
+    expect(names.filter(name => new RegExp(`\\b${name}: `, 'u').test(claims))).toEqual(names);
   });
 });
 
@@ -169,7 +285,13 @@ describe('the reader code of a pass', () => {
   });
 
   it('fails for an agent with no reader', () => {
-    expect(() => readerCode('opencode', src)).toThrow('opencode has no reader module');
+    expect(() => readerCode('copilot-cli', src)).toThrow('copilot-cli has no reader module');
+  });
+
+  it('reads the code of the readers with a probe whose rows are not active yet', () => {
+    for (const key of ['opencode', 'goose', 'crush', 'cline', 'aider'] as const) {
+      expect(readerCode(key)).toMatch(/^[0-9a-f]{64}$/u);
+    }
   });
 
   it('reads the code of each active agent with a probe', () => {
@@ -284,14 +406,14 @@ describe('the results of the probes', () => {
       signedIn: false, code: readerCode('codex'),
       checks: { form: 'pass', typed: 'pass', change: 'pass', wake: 'pass', wayOut: 'pass' },
     }]);
-    expect(isProven(readResults(path)[0])).toBe(true);
+    expect(isProven(readResults(path)[0], AGENT_TABLE.find(one => one.key === 'codex'))).toBe(true);
   });
 
   it.each(['skip', 'run'])('gives no pass to a check with a test in the state %s', state => {
     recordProof([READS], fileOf(test('reads', 'pass'), test('marks', state), test('undoes', 'pass')), WRITE, path);
 
     expect(checks()).toEqual([{ ...NONE, form: 'pass', change: 'pass' }]);
-    expect(isProven(readResults(path)[0])).toBe(false);
+    expect(isProven(readResults(path)[0], AGENT_TABLE.find(one => one.key === 'codex'))).toBe(false);
   });
 
   it('gives no pass to a check with a missing test, or with no test', () => {

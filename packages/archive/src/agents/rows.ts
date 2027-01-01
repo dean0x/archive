@@ -1,5 +1,5 @@
 import { parseJson } from '@internal/contract';
-import { LISTED_FILE_DROP, NO_CALL_DROP, judgeAgentUse } from '../redact/secret-files.js';
+import { LISTED_FILE_DROP, NO_CALL_DROP, dropsResult, judgeAgentUse } from '../redact/secret-files.js';
 import type { FormFile, FormRow, FormTime } from './form.js';
 import { fieldsOf, toolUseOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -96,8 +96,9 @@ export function withoutBlock(text: string, start: RegExp, ...ends: readonly stri
 }
 
 /**
- * True for the path or the address of a listed file. A `file:` address is judged with its `%` codes decoded, and one
- * that can not be decoded counts as listed.
+ * True for the path or the address of a listed file, or of a session file of another program, whose text goes like a
+ * result that names it. A `file:` address is judged with its `%` codes decoded, and one that can not be decoded counts
+ * as listed.
  */
 export function isListedAddress(address: string, folder: string): boolean {
   let path = address;
@@ -108,7 +109,7 @@ export function isListedAddress(address: string, folder: string): boolean {
       return true;
     }
   }
-  return judgeAgentUse({ class: 'read', paths: [path], commands: [] }, { path }, folder).hit;
+  return dropsResult(judgeAgentUse({ class: 'read', paths: [path], commands: [] }, { path }, folder));
 }
 
 /**
@@ -125,6 +126,42 @@ export function withoutListedFiles(text: string, folder: string, header: RegExp,
     return cutToLast(text, found.index + found[0].length, LISTED_FILE_DROP, end === undefined ? [] : [end]);
   }
   return text;
+}
+
+/** The start of the text of a file in an answer: a fence, an edit block, or a header of a patch or of a diff. */
+const FENCE = /^[ \t>]*(?:`{3,}|~{3,})|<(?:source|code|pre|codeblock|sourcecode)\b|^<{5,9} SEARCH\b|^\*\*\* (?:Begin Patch|(?:Update|Add|Delete) File:)|^(?:---|\+\+\+) \S/u;
+const FENCE_END = /^[ \t>]*(?:`{3,}|~{3,})[ \t]*$|<\/(?:source|code|pre|codeblock|sourcecode)>|^>{5,9} REPLACE\b|^\*\*\* End Patch\b/u;
+/** The lines before a fence, and the first ones in it, that can name its file. */
+const FENCE_NEAR = 3;
+const HEADER_PREFIX = /^\s*(?:--- a\/|\+\+\+ b\/|\*\*\* (?:Update|Add|Delete) File:)/u;
+const HEADER_MARKS = /[#*`:"'\u2018\u2019\u201c\u201d]/gu;
+/** A longer line is judged by its end, where the name of a file stands. */
+const MAX_HEADER_CHARS = 2_048;
+
+function namesListedHeader(line: string, folder: string): boolean {
+  const name = line.slice(-MAX_HEADER_CHARS).replace(HEADER_PREFIX, '').replaceAll(HEADER_MARKS, ' ').trim();
+  return name !== '' && isListedAddress(name, folder);
+}
+
+/**
+ * A model quotes a file between fences, or writes an edit of it, with its name next to it. For a listed file the text is
+ * cut from the fence to the last end mark of the text, or to its end where none is there: `open` says that. The cut goes
+ * to the last mark, because the text of the file can hold the mark. More fences than the limit count as listed.
+ */
+export function withoutListedFences(text: string, folder: string): { readonly text: string; readonly open: boolean } {
+  const lines = text.split('\n');
+  let judged = 0;
+  for (const [at, line] of lines.entries()) {
+    if (!FENCE.test(line)) continue;
+    judged += 1;
+    const near = lines.slice(Math.max(0, at - FENCE_NEAR), at + FENCE_NEAR + 1);
+    if (judged <= MAX_ATTACHED && !near.some(one => namesListedHeader(one, folder))) continue;
+    let end = lines.length - 1;
+    while (end > at && !FENCE_END.test(lines[end] as string)) end -= 1;
+    const rest = end > at ? lines.slice(end) : [];
+    return { text: [...lines.slice(0, at), LISTED_FILE_DROP, ...rest].join('\n'), open: rest.length === 0 };
+  }
+  return { text, open: false };
 }
 
 /** The mark that the rows from the position `from` up to here are not part of the present conversation. */

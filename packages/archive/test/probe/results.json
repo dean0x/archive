@@ -14,6 +14,36 @@
     }
   },
   {
+    "agent": "opencode",
+    "version": "2.7.0",
+    "date": "2027-01-01",
+    "archive": "0.3.1",
+    "signedIn": false,
+    "checks": {
+      "form": "pass",
+      "typed": "pass",
+      "change": "pass",
+      "wake": "pass",
+      "wayOut": "pass"
+    },
+    "code": "1b8c64cc6f6d6b502ab34436f3cbd86fca3112bf7724a02a651f25a8fd4c1480"
+  },
+  {
+    "agent": "goose",
+    "version": "1.64.0",
+    "date": "2027-01-01",
+    "archive": "0.3.1",
+    "signedIn": false,
+    "checks": {
+      "form": "pass",
+      "typed": "pass",
+      "change": "pass",
+      "wake": "pass",
+      "wayOut": "pass"
+    },
+    "code": "9f16fb65fca6c995c4b59f677a1e726d43b0cde7e331cf16e1abe33b91e51580"
+  },
+  {
     "agent": "pi",
     "version": "1.12.0",
     "date": "2027-01-01",
@@ -72,5 +102,50 @@
       "wayOut": "pass"
     },
     "code": "9e74db4c22ebea2b46d26302b588e2ad883eaa76a87ac0e19f5b41b196fc6a57"
+  },
+  {
+    "agent": "crush",
+    "version": "1.2.1",
+    "date": "2027-01-01",
+    "archive": "0.3.1",
+    "signedIn": false,
+    "checks": {
+      "form": "pass",
+      "typed": "pass",
+      "change": "pass",
+      "wake": "pass",
+      "wayOut": "pass"
+    },
+    "code": "d055f380253004f7c1bfee3d977705d2520644311d03ff43e6ff2ebad564da79"
+  },
+  {
+    "agent": "cline",
+    "version": "3.0.77",
+    "date": "2027-01-01",
+    "archive": "0.3.1",
+    "signedIn": false,
+    "checks": {
+      "form": "pass",
+      "typed": "pass",
+      "change": "pass",
+      "wake": "not applicable: no entry and no hook",
+      "wayOut": "not applicable: no entry and no hook"
+    },
+    "code": "8a0b9a238abd012fa9b2cc4c60630a6879f17f4fcd32e1f5fce5b5243202f8ad"
+  },
+  {
+    "agent": "aider",
+    "version": "0.86.2",
+    "date": "2027-01-01",
+    "archive": "0.3.1",
+    "signedIn": false,
+    "checks": {
+      "form": "pass",
+      "typed": "pass",
+      "change": "pass",
+      "wake": "not applicable: no entry and no hook",
+      "wayOut": "not applicable: no entry and no hook"
+    },
+    "code": "8a0b9a238abd012fa9b2cc4c60630a6879f17f4fcd32e1f5fce5b5243202f8ad"
   }
 ]

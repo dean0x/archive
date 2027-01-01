@@ -5,6 +5,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-02
+
+Archive now also reads the sessions of OpenCode, Goose, Cline, Crush and Aider. So one search finds the work of eleven coding agents. OpenCode, Goose and Crush can search the history of the project, and they get its notes. Cline and Aider have no search of their own: run `archive recall search` in the project folder.
+
+We tested with the real programs: OpenCode 1.19.6 and 2.7.0, Goose 1.64.0, Cline 3.0.77, Crush 1.2.1 and Aider 0.86.2. Each of them has limits: see [OpenCode and Goose](https://github.com/dean0x/archive/blob/main/docs/opencode-goose.md) and [Cline, Crush and Aider](https://github.com/dean0x/archive/blob/main/docs/cline-crush-aider.md).
+
+**Before you update**
+
+To leave one of these agents out of a project, add its name to `off` in `archive/agents.json` in the store **before** you update. The names are `opencode`, `goose`, `cline`, `crush` and `aider`. See [Leave out an agent](https://github.com/dean0x/archive/blob/main/docs/privacy.md#leave-out-an-agent). The curator sends excerpts of the sessions that are stored to Anthropic, through Claude Code.
+
+### Added
+
+- The capture worker reads the sessions of OpenCode, Goose, Cline, Crush and Aider, for the sessions of the project only. It reads the files of Crush and Aider only in a Git project, and only if Git does not track them.
+- `archive init` adds our search to the settings of OpenCode and Crush, and makes a file of its own for Goose. It adds no entry to Goose if Goose would then lose comments or settings, and says why. `archive init --add-entry goose` adds it anyway.
+- `archive doctor` names the files of Crush and Aider in the project that the archive does not read, and says why.
+
+### Changed
+
+- In a session of any agent, the archive drops the result of a call that names a session file of Aider, Crush or Cline.
+
 ## [0.4.0] - 2027-01-01
 
 **Before you update:** Update DevFlow and the `archive` command together. The first run that can write the curation store changes its format. Version 0.3 cannot read the upgraded store. There is no way back to 0.3 with that store.

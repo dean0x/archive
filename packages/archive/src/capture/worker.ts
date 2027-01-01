@@ -51,7 +51,7 @@ import type { Consent } from './consent.js';
 import { CWD_WAIT_MAX_MS, findSession, locateSession } from './session-source.js';
 import { sourceRoot } from './source-root.js';
 import type { RootCache } from './source-root.js';
-import { parseStartReason, spawnWorker, startRights } from './spawn.js';
+import { EXTRA_WAKE_ENV, parseExtraWake, parseStartReason, spawnWorker, startRights } from './spawn.js';
 import type { SpawnFunction, StartReason } from './spawn.js';
 import { hookFileSync } from './sync-hook.js';
 import type { HookPathSync } from './sync-hook.js';
@@ -831,12 +831,13 @@ function machineWork(context: Context): void {
   }
 }
 
-/** A worker that ends at its round limit with more to scan starts the next one, with its own reason. */
+/** A successor can finish the extra wake, but it shares the same limit of one. */
 function startNext(context: Context, host: AgentHost): void {
-  const { p, options } = context;
+  const { p, options, reason } = context;
   if (options.entry === undefined || !needsNextWorker(host, context.agents)) return;
   const started = spawnWorker(p, {
-    entry: options.entry, env: context.input, reason: context.reason,
+    entry: options.entry, env: context.input, reason: reason === 'watch' ? 'server' : reason,
+    extraWake: context.agents.extraWake,
     ...(options.spawn === undefined ? {} : { spawn: options.spawn }),
     ...(options.table === undefined ? {} : { table: options.table }),
   });
@@ -932,7 +933,7 @@ async function work(context: Context): Promise<Result<WorkerReport>> {
 const ENV_KEYS = [
   // PATH, TMPDIR and LANG are for the programs of other agents.
   'HOME', 'PATH', 'TMPDIR', 'LANG', NAMES.claudeConfigDirEnv, NAMES.claudeProjectDirEnv, NAMES.internalEnv, NAMES.projectRootEnv,
-  NAMES.consentFileEnv, NAMES.startReasonEnv,
+  NAMES.consentFileEnv, NAMES.startReasonEnv, EXTRA_WAKE_ENV,
 ] as const;
 
 /**
@@ -987,10 +988,12 @@ export async function runCaptureWorker(input: NodeJS.ProcessEnv, given: WorkerOp
   const tally = { done: 0, refused: 0, tombstoned: 0, invalid: 0, skippedSummaries: 0 };
   if (acquired.value === 'busy') return ok({ outcome: 'busy', rounds: 0, ...tally });
 
+  const reason = parseStartReason(env[NAMES.startReasonEnv]);
+  const extraWake = parseExtraWake(env[EXTRA_WAKE_ENV]);
   const context: Context = {
     p, options, consent, given: options.runner, made: undefined, runnersLeft: MAX_RUNNERS,
     scanRunners: runnerPool(options.makeRunner ?? (() => createRedactionRunner())),
-    env, input, reason: parseStartReason(env[NAMES.startReasonEnv]), agents: newAgentRounds(),
+    env, input, reason, agents: newAgentRounds(reason === 'watch' && extraWake === 'free' ? 'owed' : extraWake),
     root: sourceRoot(env), cache: new Map(), bound: options.queueBound ?? QUEUE_BOUND,
     folders: undefined, stuck: new Set(), later: new Set(), catchUpDue: false, catchUpAfter: null, backfillDue: false,
     passStuck: false, sync: hookFileSync(p, code => logCode(p, code), options.syncHookPath),

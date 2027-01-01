@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -96,5 +96,17 @@ describe('uninstall in one of two projects', () => {
 
     expect(listed()).toEqual([two]);
     expect(read(join(home, NAMES.machineDir, NAMES.machineFile))).not.toContain(one);
+  });
+
+  it('ends with --purge when a settings file can not be opened, and names it', async () => {
+    await uninstall(one);
+    chmodSync(piConfig(), 0o000);
+
+    const result = await uninstall(two, '--purge');
+    chmodSync(piConfig(), 0o600);
+
+    expect(result.exitCode).toBe(0);
+    expect([...result.stdout, ...result.stderr].join('\n')).toContain(`${piConfig()} can not be removed now, so it stays.`);
+    expect(hasEntry()).toEqual([false, true]);
   });
 });

@@ -1,4 +1,8 @@
-import type { AddedAgent, AgentKey, AgentWay, PromptMark, Result, SourceFileOffset, SourceOffsets } from '@internal/contract';
+import type {
+  AddedAgent, AgentKey, AgentWay, ErrorCode, ProjectRef, PromptMark, Result, SourceFileOffset, SourceOffsets,
+} from '@internal/contract';
+import type { RootCache, SessionFolderOwner } from '../capture/source-root.js';
+import type { SharedDatabase } from './cache-read.js';
 import type { ToolUse } from './tools.js';
 
 /**
@@ -11,6 +15,36 @@ export interface FormTime {
   readonly at: string;
   /** False for a time that the reader estimated. */
   readonly exact: boolean;
+}
+
+/** The owner of a folder for the project that reads, for a session that ran in more than one folder. */
+export type FolderOwner = (folder: string) => Result<SessionFolderOwner>;
+
+/** The project for which a reader of the files or databases of each project takes its places. */
+export interface ProjectScope {
+  readonly p: ProjectRef;
+  /** The work folders of the project that are known, also ones that are gone. */
+  readonly folders: readonly string[];
+  readonly roots?: RootCache;
+  /** The wall clock, in milliseconds since the epoch. */
+  readonly now?: () => number;
+}
+
+/** Why a reader does not take a database or file of a project. */
+export type Refusal =
+  'outside' | 'shared' | 'shared-before' | 'linked' | 'tracked' | 'no-answer' | 'unlisted' | 'no-list';
+
+export interface ProjectPlaces {
+  /** The files of this project that the reader takes, each real file one time. */
+  readonly places: readonly string[];
+  /** The folders of the ones that it does not take. A path is for a report to the person, never for a log. */
+  readonly refused: readonly { readonly folder: string; readonly reason: Refusal }[];
+  /** Set if a file of this project can be missing from `places`, with the code of why. */
+  readonly unread?: ErrorCode;
+  /** Of these places, only the sessions that start after this second since 1970 are read. */
+  readonly since?: ReadonlyMap<string, number>;
+  /** The databases that another project used, as the cache does not hold them yet. A scan keeps them there. */
+  readonly shared?: readonly SharedDatabase[];
 }
 
 export interface FormSession {
@@ -40,6 +74,10 @@ export type FormRow = {
   readonly sub: string | null;
   /** The native id of an older row that this row replaces. It asks for a read from the start. */
   readonly replaces: string | null;
+  /** Set on a row of a copy whose source does not hold it now. It is never stored. */
+  readonly onlyHere?: true;
+  /** Set on a row that ran in another project. It is not stored, and the rule for secret files still sees it. */
+  readonly away?: true;
 } & (
   | { readonly type: 'prompt'; readonly text: string; readonly mark: PromptMark; readonly imported: boolean }
   | { readonly type: 'answer' | 'summary' | 'note'; readonly text: string; readonly imported: boolean }
@@ -48,6 +86,10 @@ export type FormRow = {
     readonly imported: boolean;
     /** The current folder of the call for the rule for secret files, else the folder of the session. It is never stored. */
     readonly folder?: string;
+    /** True if `tool` is a title, which can name a file. The rules then judge it with the input. It is never stored. */
+    readonly titled?: true;
+    /** True if the call can not be judged, so its result is dropped. The call stays. It is never stored. */
+    readonly withheld?: true;
   }
   | { readonly type: 'tool_result'; readonly callId: string; readonly text: string; readonly imported: boolean }
   | { readonly type: 'dropped'; readonly what: 'picture' | 'encoded' | 'reasoning'; readonly imported: boolean }
@@ -56,7 +98,9 @@ export type FormRow = {
   | { readonly type: 'unknown'; readonly name: string; readonly position: number; readonly bytes: number }
 );
 
-/** Where one file of a session stands after the rows that were given. A database reader gives offset and size 0. */
+export const asOnlyHere = (row: FormRow): FormRow => ({ ...row, onlyHere: true });
+
+/** Where one file of a session stands after the rows that were given. A reader of a shared file gives offset and size 0. */
 export type FormFile = Pick<SourceFileOffset, 'offset' | 'size' | 'mtime_ms' | 'head_fingerprint' | 'tail_fingerprint'>;
 
 /**
@@ -74,6 +118,11 @@ export interface FormChunk {
    * chunks only in a read from the start.
    */
   readonly batchGoesOn?: boolean;
+  /**
+   * Set on the last chunk of a read from the start that gave every row that the source holds now. A stored event that
+   * no row of such a read gave is then marked `undone`. Its text stays. A source that can not say this leaves it out.
+   */
+  readonly whole?: boolean;
 }
 
 export interface FormRead {
