@@ -14,6 +14,7 @@ const NO_FOLLOW = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const CREATE = constants.O_CREAT | constants.O_EXCL | NO_FOLLOW;
 const BLOCK_BYTES = 64 * 1024;
 const REPAIR_BLOCKS = 256;
+const LOOKS_AGAIN = 3;
 const INVALID_PATH = /[\u0000-\u001f\u007f]/;
 
 process.umask(0o077);
@@ -42,25 +43,32 @@ function errorCode(cause: unknown): unknown {
   return typeof cause === 'object' && cause !== null && 'code' in cause ? cause.code : undefined;
 }
 
+/**
+ * The status of a path, never through a link. While a rename puts a new file over an old one, the path can still give
+ * the old file, with a link count of 0. Only then it looks again, a few times. The caller judges what the last look gave.
+ */
 export function statPath(path: string, stat: PathStat = p => lstatSync(p, { bigint: true })): Result<BigIntStats | undefined> {
   if (!isAbsolute(path) || INVALID_PATH.test(path)) return err('UNTRUSTED_FILE');
   try {
-    return ok(stat(path));
+    let found = stat(path);
+    for (let again = 0; again < LOOKS_AGAIN && found.nlink === 0n && found.isFile(); again += 1) found = stat(path);
+    return ok(found);
   } catch (cause) {
     return errorCode(cause) === 'ENOENT' ? ok(undefined) : err('UNTRUSTED_FILE');
   }
 }
 
-function isPrivate(stat: BigIntStats, kind?: PathKind): boolean {
+function isPrivate(stat: BigIntStats, kind?: PathKind, links = 1n): boolean {
   if (stat.uid !== BigInt(process.getuid?.() ?? -1)) return false;
   if (stat.isDirectory()) return kind !== 'file' && (stat.mode & 0o7777n) === BigInt(DIR_MODE);
-  return kind !== 'directory' && stat.isFile() && stat.nlink === 1n && (stat.mode & 0o7777n) === BigInt(FILE_MODE);
+  return kind !== 'directory' && stat.isFile() && stat.nlink === links && (stat.mode & 0o7777n) === BigInt(FILE_MODE);
 }
 
 export function inspectPrivate(path: string, kind?: PathKind, stat?: PathStat): Result<BigIntStats | undefined> {
   const current = statPath(path, stat);
   if (!current.ok || current.value === undefined) return current;
-  return isPrivate(current.value, kind) ? current : err('UNTRUSTED_FILE');
+  if (isPrivate(current.value, kind)) return current;
+  return err(isPrivate(current.value, kind, 0n) ? 'CONCURRENT_CHANGE' : 'UNTRUSTED_FILE');
 }
 
 export function sameFile(a: BigIntStats | undefined, b: BigIntStats | undefined) {

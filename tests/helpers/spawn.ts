@@ -58,7 +58,11 @@ export function spawnWithStdin(file: string, args: readonly string[], options: S
 export interface ReadyChild {
   readonly ready: Promise<boolean>;
   readonly exit: Promise<number | null>;
+  /** What the child wrote after its ready line, at most the first 1,000 characters. Complete when `exit` resolves. */
+  readonly rest: () => string;
 }
+
+const REST_CHARS = 1_000;
 
 export function spawnReadyChild(
   file: string, args: readonly string[], readyLine: string, cwd: string, timeoutMs = SPAWN_KILL_MS,
@@ -66,11 +70,14 @@ export function spawnReadyChild(
   const child = spawn(file, args, {
     cwd, shell: false, stdio: ['ignore', 'pipe', 'ignore'], timeout: timeoutMs, killSignal: 'SIGKILL',
   });
+  let rest = '';
   const ready = new Promise<boolean>(resolve => {
     let prefix = '';
     child.stdout.on('data', (chunk: Buffer) => {
-      if (prefix.length >= readyLine.length) return;
-      prefix += chunk.subarray(0, readyLine.length - prefix.length).toString('utf8');
+      const wanted = readyLine.length - prefix.length;
+      rest = (rest + chunk.subarray(wanted).toString('utf8')).slice(0, REST_CHARS);
+      if (wanted === 0) return;
+      prefix += chunk.subarray(0, wanted).toString('utf8');
       if (prefix.length === readyLine.length) resolve(prefix === readyLine);
     });
     child.once('error', () => resolve(false));
@@ -80,5 +87,5 @@ export function spawnReadyChild(
     child.once('close', resolve);
     child.once('error', () => resolve(null));
   });
-  return { ready, exit };
+  return { ready, exit, rest: () => rest };
 }
