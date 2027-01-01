@@ -5,7 +5,7 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
-import type { AgentKey, ProjectRef, Result, SessionId } from '@internal/contract';
+import type { AgentKey, ErrorCode, ProjectRef, Result, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSession, linearRunner, said } from '../../../tests/helpers/agent-session.js';
 import { CLAUDE_ONLY, fixedTable as activeIn } from '../../../tests/helpers/agent-table.js';
@@ -1992,6 +1992,54 @@ describe('the scan', () => {
           ['gemini-cli', GEMINI_READER], ['goose', GOOSE_READER], ['opencode', OPENCODE_READER], ['crush', CRUSH_READER],
           ['cline', CLINE_READER], ['aider', AIDER_READER],
         ]);
+    });
+  });
+
+  describe('a session that failed before an update', () => {
+    /** Codex, where the source of each session gives `code`. It records each try. */
+    const failing = (code: ErrorCode, tries: string[]): readonly AgentReader[] => [{
+      ...codex,
+      source: session => {
+        tries.push(session.id);
+        return err(code);
+      },
+    }];
+    /** Session 1, with one row that is not stored, and the entry that an older version left of it. Gives its file. */
+    async function failedBefore(): Promise<string> {
+      const path = mine(1);
+      init();
+      await run();
+      say(path, 'Invented next request.');
+      // This code leaves the plain digest of the files, which is what an older version kept for a failed session.
+      await run({ readers: failing('IO_ERROR', []) });
+      const sessions = new Map([...cache().sessions].map(([key, entry]) =>
+        [key, entry.kind === 'ours' ? { ...entry, state: 'failed' as const } : entry]));
+      unwrap(writeCache(p, { sessions, folders: [], stamp: null, listed: new Set(sessions.keys()) }));
+      return path;
+    }
+
+    it('stores what is not stored yet, with no change of its file, and no event two times', async () => {
+      await failedBefore();
+      const before = unwrap(header(1)).event_count;
+
+      const second = await run();
+      const third = await run();
+
+      expect([second.added, third.added, unwrap(header(1)).event_count]).toEqual([1, 0, before + 1]);
+      expect(entries()).toEqual([expect.objectContaining({ state: 'done' })]);
+    });
+
+    it('is tried one time only when it fails again, until its file changes', async () => {
+      const path = await failedBefore();
+      const tries: string[] = [];
+      const readers = failing('BAD_INPUT', tries);
+
+      for (let pass = 0; pass < 3; pass += 1) await run({ readers });
+      expect([tries.length, entries()]).toEqual([1, [expect.objectContaining({ state: 'failed' })]]);
+
+      say(path, 'Invented last request.');
+      for (let pass = 0; pass < 3; pass += 1) await run({ readers });
+      expect(tries.length).toBe(2);
     });
   });
 

@@ -60,6 +60,8 @@ const MAX_NAMES = 100;
 const MAX_FAULTY_SESSIONS = 3;
 /** A read that failed with one of these is tried again in the next pass, also with no change of its files. */
 const PASSING: ReadonlySet<ErrorCode> = new Set<ErrorCode>(['LOCK_BUSY', 'IO_ERROR', 'CONCURRENT_CHANGE']);
+/** Raise the number when a repair lets sessions be read that failed before. */
+const FAILED_MARK = 'failed 1';
 
 export interface ScanOptions extends CaptureOptions {
   readonly env: NodeJS.ProcessEnv;
@@ -375,6 +377,13 @@ function markOf(round: Round, found: Found, tried?: string): string {
 }
 
 /**
+ * The mark of a session with the state `failed`. A new value of `FAILED_MARK` changes the mark of each one, so a session
+ * that failed before the update is tried one more time with no change of its files.
+ */
+const failedMarkOf = (round: Round, found: Found, tried?: string): string =>
+  cacheDigest(round.hmac, [FAILED_MARK, markOf(round, found, tried)]);
+
+/**
  * The entry of a session whose folder is not one of the project, or has no answer. `tried` is the `trySig` from before
  * this try: a change of it starts the count of the tries again.
  */
@@ -516,7 +525,7 @@ function needsCheck(round: Round, found: Found): boolean {
 
 /** True if the session is not as the entry of its last read holds it. */
 const isChanged = (round: Round, entry: Ours, found: Found): boolean =>
-  entry.sig !== (entry.state === 'failed' ? markOf(round, found) : found.sig);
+  entry.sig !== (entry.state === 'failed' ? failedMarkOf(round, found) : found.sig);
 
 function needsRead(round: Round, entry: Ours, found: Found, letIn: ReadonlySet<string>): boolean {
   switch (entry.state) {
@@ -742,7 +751,8 @@ function failed(
     return { ...entry, state: 'next-wake', sig: found.sig, pass: round.pass };
   }
   const without = unread(round, found, code, tried, entry);
-  return without.kind === 'large' ? without : { ...entry, state: 'failed', sig: markOf(round, found, tried), pass: round.pass };
+  return without.kind === 'large' ? without
+    : { ...entry, state: 'failed', sig: failedMarkOf(round, found, tried), pass: round.pass };
 }
 
 /** What a read gives, from the outcome of its ingest, after a write of its own or after a group write. */
@@ -769,8 +779,9 @@ function readOf(
   const { unknownRows: kept, ...rest } = entry;
   // With no side file to read, such as for a held session, the count of the last read stays.
   const unknown = unknownRowsOf(round.p, entry.id) ?? kept ?? 0;
+  const sig = state === 'failed' ? failedMarkOf(round, found, tried) : found.sig;
   return ok({
-    entry: { ...rest, state, sig: found.sig, pass: round.pass, ...(unknown > 0 ? { unknownRows: unknown } : {}) },
+    entry: { ...rest, state, sig, pass: round.pass, ...(unknown > 0 ? { unknownRows: unknown } : {}) },
     added, bytes,
   });
 }
