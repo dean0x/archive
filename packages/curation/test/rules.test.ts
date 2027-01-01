@@ -94,8 +94,8 @@ describe('item transitions and evidence', () => {
       ? { ok: true } : error('CURATION_TRANSITION'));
   });
 
-  test('activates only with distinct live sessions and a bound main user', () => {
-    expect(apply(add, null)).toMatchObject({ ok: true, value: { item: { state: 'active' } } });
+  test('sets ready only with distinct live sessions and a bound main user', () => {
+    expect(apply(add, null)).toMatchObject({ ok: true, value: { item: { state: 'candidate', look: 'ready' } } });
     const same = citation(1, 2);
     expect(apply({ ...add, citations: [first, same] }, null, batch([first, mainUser], [same, assistant])))
       .toMatchObject({ ok: true, value: { item: { state: 'candidate' } } });
@@ -116,10 +116,10 @@ describe('item transitions and evidence', () => {
       .toMatchObject(error('CURATION_EVIDENCE'));
   });
 
-  test('reinforcement activates a candidate with a second live session', () => {
+  test('reinforcement sets ready with a second live session', () => {
     const pending = value(apply({ ...add, citations: [second] }, null)).item;
     expect(apply({ kind: 'reinforce', itemId: pending.id, citations: [first] }, pending))
-      .toMatchObject({ ok: true, value: { item: { state: 'active' } } });
+      .toMatchObject({ ok: true, value: { item: { state: 'candidate', look: 'ready' } } });
   });
 
   test('keeps assistant evidence in a candidate until the user accepts it', () => {
@@ -134,12 +134,11 @@ describe('item transitions and evidence', () => {
     },
   );
 
-  test('supersede returns the deprecated original and a separate replacement', () => {
+  test.each([changes[1], changes[2]])('$kind leaves the active note and proposes a ready replacement', delta => {
     const original = item('active');
-    expect(apply(changes[2], original)).toMatchObject({
-      ok: true, value: { item: { id, state: 'deprecated' }, replacement: { id: newItemId, state: 'candidate' } },
+    expect(apply(delta, original)).toMatchObject({
+      ok: true, value: { item: original, replacement: { id: newItemId, state: 'candidate', look: 'ready', replaces: id } },
     });
-    expect(original.state).toBe('active');
   });
 });
 
@@ -293,14 +292,14 @@ const contradict = (...sessions: readonly number[]) =>
 const reinforce = (...sessions: readonly number[]) =>
   ({ kind: 'reinforce', itemId: id, citations: citing(...sessions) }) as const;
 
-const stateOf = (result: ReturnType<typeof apply>) => value(result).item.state;
+const lookOf = (result: ReturnType<typeof apply>) => value(result).item.look;
 
 describe('a class 3 pack', () => {
   const weak = pack([1, said('typed', 3)], [2, said('typed', 3)]);
   const sessions = world(otherSession(1, 3), otherSession(2, 3));
 
   test('adds a candidate and no active note', () => {
-    expect(stateOf(apply(addOf(1, 2), null, weak, none, { sessions }))).toBe('candidate');
+    expect(lookOf(apply(addOf(1, 2), null, weak, none, { sessions }))).toBe('none');
   });
 
   test.each([reinforce(1), patch(1), replace(1), retire(1), contradict(1), { ...contradict(1), kind: 'applied' as const }])(
@@ -311,14 +310,29 @@ describe('a class 3 pack', () => {
   );
 });
 
-describe('what makes a note active', () => {
+describe('what makes a note ready', () => {
+  test('a wish needs one typed message of class 1 or two strong sources', () => {
+    const wish = { ...addOf(1), fields: { ...fields, type: 'wish' as const } };
+    expect(lookOf(apply(wish, null, pack([1, said('typed')])))).toBe('ready');
+    expect(lookOf(apply(wish, null, pack([1, said('later', 2)]), none,
+      { sessions: world(otherSession(1)) }))).toBe('none');
+    expect(lookOf(apply({ ...wish, citations: citing(1, 2) }, null, pack([1, said('later', 2)], [2, said('later', 2)]),
+      none, { sessions: world(otherSession(1), otherSession(2)) }))).toBe('ready');
+  });
+
+  test('only a new event can set a waiting note ready again', () => {
+    const wish = item('candidate', { fields: { ...fields, type: 'wish' }, look: 'wait' });
+    const links = [linkTo(1, said('typed'), 1)];
+    expect(lookOf(apply(reinforce(1), wish, pack([1, said('typed')]), counts, { links }))).toBe('wait');
+    expect(lookOf(apply(reinforce(2), wish, pack([2, said('typed')]), counts, { links }))).toBe('ready');
+  });
   test('first messages of five sessions activate nothing, and later messages of two sessions do', () => {
     const sessions = world(...[1, 2, 3, 4, 5].map(index => otherSession(index)));
     const firsts = pack(...[1, 2, 3, 4, 5].map(index => [index, said('first', 2)] as const));
     const laters = pack([1, said('later', 2)], [2, said('later', 2)]);
 
-    expect(stateOf(apply(addOf(1, 2, 3, 4, 5), null, firsts, none, { sessions }))).toBe('candidate');
-    expect(stateOf(apply(addOf(1, 2), null, laters, none, { sessions }))).toBe('active');
+    expect(lookOf(apply(addOf(1, 2, 3, 4, 5), null, firsts, none, { sessions }))).toBe('none');
+    expect(lookOf(apply(addOf(1, 2), null, laters, none, { sessions }))).toBe('ready');
   });
 
   test('a typed message does not activate with a second source of first messages only', () => {
@@ -326,23 +340,23 @@ describe('what makes a note active', () => {
     const current = item('candidate', { sources: sourcesOf(2) });
     const sent = pack([1, said('typed')]);
 
-    expect(stateOf(apply(reinforce(1), current, sent, counts, { sessions, links: [linkTo(2, said('first', 2))] }))).toBe('candidate');
-    expect(stateOf(apply(reinforce(1), current, sent, counts, { sessions, links: [linkTo(2, said('later', 2))] }))).toBe('active');
-    expect(stateOf(apply(reinforce(1), current, sent, counts, { sessions, links: [linkTo(2, null)] }))).toBe('candidate');
+    expect(lookOf(apply(reinforce(1), current, sent, counts, { sessions, links: [linkTo(2, said('first', 2))] }))).toBe('none');
+    expect(lookOf(apply(reinforce(1), current, sent, counts, { sessions, links: [linkTo(2, said('later', 2))] }))).toBe('ready');
+    expect(lookOf(apply(reinforce(1), current, sent, counts, { sessions, links: [linkTo(2, null)] }))).toBe('none');
   });
 
   test('a session of class 1 counts beside a typed message, whatever its stored rows say', () => {
     const current = item('candidate', { sources: sourcesOf(2) });
-    expect(stateOf(apply(reinforce(1), current, pack([1, said('typed')]), counts))).toBe('active');
+    expect(lookOf(apply(reinforce(1), current, pack([1, said('typed')]), counts))).toBe('ready');
   });
 
   test('typed in class 2 counts as later', () => {
     const sessions = world(claudeSession(1), otherSession(2));
     const current = item('candidate', { sources: sourcesOf(1) });
 
-    expect(stateOf(apply(reinforce(2), current, pack([2, said('typed', 2)]), counts, { sessions }))).toBe('candidate');
-    expect(stateOf(apply(addOf(2, 3), null, pack([2, said('typed', 2)], [3, said('typed', 2)]), none,
-      { sessions: world(otherSession(2), otherSession(3)) }))).toBe('active');
+    expect(lookOf(apply(reinforce(2), current, pack([2, said('typed', 2)]), counts, { sessions }))).toBe('none');
+    expect(lookOf(apply(addOf(2, 3), null, pack([2, said('typed', 2)], [3, said('typed', 2)]), none,
+      { sessions: world(otherSession(2), otherSession(3)) }))).toBe('ready');
   });
 
   test('two sessions of one copy group are one source', () => {
@@ -351,8 +365,8 @@ describe('what makes a note active', () => {
     const typedCopies = world(otherSession(1, 1, 1), otherSession(2, 1, 1));
     const typed = pack([1, said('typed')], [2, said('typed')]);
 
-    expect(stateOf(apply(addOf(1, 2), null, laters, none, { sessions: copies }))).toBe('candidate');
-    expect(stateOf(apply(addOf(1, 2), null, typed, none, { sessions: typedCopies }))).toBe('candidate');
+    expect(lookOf(apply(addOf(1, 2), null, laters, none, { sessions: copies }))).toBe('none');
+    expect(lookOf(apply(addOf(1, 2), null, typed, none, { sessions: typedCopies }))).toBe('none');
   });
 
   test('two sessions of Claude Code are two sources, also in one group, and a session and its copy are one', () => {
@@ -362,13 +376,13 @@ describe('what makes a note active', () => {
     const current = item('candidate', { sources: sourcesOf(3) });
     const links = [linkTo(3, said('later', 2))];
 
-    expect(stateOf(apply(addOf(1, 2), null, typed, none, { sessions: oneGroup }))).toBe('active');
-    expect(stateOf(apply(reinforce(1), current, typed, counts, { sessions: oneGroup, links }))).toBe('candidate');
+    expect(lookOf(apply(addOf(1, 2), null, typed, none, { sessions: oneGroup }))).toBe('ready');
+    expect(lookOf(apply(reinforce(1), current, typed, counts, { sessions: oneGroup, links }))).toBe('none');
   });
 
   test('a session that can not be read does not count', () => {
-    expect(stateOf(apply(addOf(1, 2), null, pack([1, said('typed')], [2, said('typed')]), none,
-      { sessions: world(claudeSession(1)) }))).toBe('candidate');
+    expect(lookOf(apply(addOf(1, 2), null, pack([1, said('typed')], [2, said('typed')]), none,
+      { sessions: world(claudeSession(1)) }))).toBe('none');
   });
 });
 
@@ -541,5 +555,5 @@ test('a second change of one reply sees the source that the first one added', ()
   const two = apply(reinforce(1), one.item, pack([1, said('typed')]), counts, { sessions, links: after });
 
   expect(one.item.state).toBe('candidate');
-  expect(stateOf(two)).toBe('active');
+  expect(lookOf(two)).toBe('ready');
 });
