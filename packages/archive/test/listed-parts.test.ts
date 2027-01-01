@@ -156,6 +156,17 @@ describe('a diff', () => {
     stays([...dropped('.env'), ' Tests  12 passed (12)', 'done']);
   });
 
+  it.each([
+    ['in the first line', ['diff --git "a/credentials-\\303\\251t\\303\\251.json" "b/credentials-\\303\\251t\\303\\251.json"']],
+    ['after a dot', ['diff --git "a/.env.caf\\303\\251" "b/.env.caf\\303\\251"']],
+    ['next to a name with no quotes', ['diff --git a/x "b/.env.caf\\303\\251"']],
+    ['in the lines `---` and `+++`', ['diff --git a/x b/y', '--- "a/.env.\\303\\251"\t', '+++ /dev/null']],
+    ['in a rename', ['diff --git a/x b/y', 'rename from x', 'rename to "my \\"old\\" keys\\\\\\t/.env.\\303\\251"']],
+    ['in a copy', ['diff --git a/x b/y', 'copy from "id_rsa.\\303\\251"', 'copy to y']],
+  ])('reads a name that Git writes with quotes %s', (_name, headers) => {
+    expect(cut([...headers, '@@ -1 +1 @@', '+words'])).toEqual([headers[0], DROP]);
+  });
+
   it('reads a line that starts with one `@` after a diff as no diff text', () => {
     expect(cut([...B, '@shop/api/.env:3:words'])).toEqual([...B, `@shop/api/.env:3:${DROP}`]);
   });
@@ -195,6 +206,15 @@ describe('a search with line numbers', () => {
     ['my key.pem:3:words', 'my key.pem:3:'], ['credentials old.json:3:words', 'credentials old.json:3:'],
     ['my app/.env-4-words', 'my app/.env-4-'],
   ])('takes a name with a space and a dot in its last word: `%s`', (line, place) => {
+    expect(cut([line])).toEqual([`${place}${DROP}`]);
+  });
+
+  it.each([
+    ['"caf\\303\\251/.env":3:words', '"caf\\303\\251/.env":3:'],
+    ['"caf\\303\\251/server.pem"-3-words', '"caf\\303\\251/server.pem"-3-'],
+    ['HEAD:"caf\\303\\251/.env":3:words', 'HEAD:"caf\\303\\251/.env":3:'],
+    ['"caf\\303\\251/.env"=3=words', '"caf\\303\\251/.env"=3='],
+  ])('reads a name that Git writes with quotes in `%s`', (line, place) => {
     expect(cut([line])).toEqual([`${place}${DROP}`]);
   });
 });
@@ -248,6 +268,16 @@ describe('a search with no line numbers', () => {
   ])('takes a private key block to its end where %s', (_name, lines, kept) => {
     expect(cut(lines)).toEqual(kept);
   });
+
+  it.each([
+    ['"caf\\303\\251/.env":words', '"caf\\303\\251/.env":'], ['".env.\\t":words', '".env.\\t":'],
+  ])('reads a name that Git writes with quotes in `%s`', (line, place) => {
+    expect(cut([line])).toEqual([`${place}${DROP}`]);
+  });
+
+  it('keeps a line with a quoted word that Git did not write', () => {
+    stays(['"credentials": "none",', '"server.key": "words"', '"say \\"no\\"": "see .env"']);
+  });
 });
 
 describe('a search with the path as a heading', () => {
@@ -283,6 +313,7 @@ describe('a search with the path as a heading', () => {
     ['a path with a space follows an empty line', ['words', '', 'my app/.env']],
     ['a path with a space follows a numbered line', ['src/a.ts', '3:words', 'my app/.env']],
     ['a path starts with digits and `-`', ['words', '', '12-old/.env']],
+    ['Git writes the name with quotes', ['"caf\\303\\251/.env"']],
   ])('is a heading where %s', (_name, lines) => {
     expect(cut([...lines, '1:words'])).toEqual([...lines, DROP]);
   });

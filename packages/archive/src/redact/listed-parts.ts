@@ -27,6 +27,14 @@ const HUNK = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/u;
 const CUT_OUT = /\b(?:truncated|omitted)\b/iu;
 const COMMIT = /^commit (?:[0-9a-f]{64}|[0-9a-f]{40})(?![0-9a-f])/u;
 
+// Git writes a name in quotes if it has a character that needs an escape. A quoted word with no escape is none of these.
+const QUOTED = /"([^"\\]*(?:\\.[^"\\]*)*)("?)/gu;
+const WHOLE_QUOTED = /^"[^"\\]*(?:\\.[^"\\]*)*"$/u;
+const QUOTED_SEARCH = /^((?:[^\s:"]+:)?"[^"\\]*(?:\\.[^"\\]*)*")(?::\d+:|-\d+-|=\d+=|[:=-])/u;
+const ESCAPE = /((?:\\[0-7]{3})+)|\\(.)/gu;
+const ESCAPED: ReadonlyMap<string, string> = new Map(
+  [['a', '\u0007'], ['b', '\b'], ['f', '\f'], ['n', '\n'], ['r', '\r'], ['t', '\t'], ['v', '\v']]);
+
 const COLON_NUMBER = /:\d+:/u;
 const DASH_NUMBER = /-\d+(?=-)/gu;
 /** The most places of one line that can be the end of a path before `-<line>-`. */
@@ -110,6 +118,16 @@ function folderFile(line: string): string | undefined {
 const folderEnd: PartEnd = (lines, at) =>
   lineAt(lines, at) === FOLDER_END || folderFile(lineAt(lines, at)) !== undefined;
 
+/** The names that Git wrote with quotes in a text, as they are. The bytes of `\303\251` are UTF-8. */
+function gitNames(text: string): string[] {
+  return [...text.matchAll(QUOTED)]
+    .filter(([, body = '', quote]) => quote !== '' && body.includes('\\'))
+    .map(([, body = '']) => body.replaceAll(ESCAPE, (_escape, octal: string | undefined, letter: string) =>
+      octal === undefined
+        ? ESCAPED.get(letter) ?? letter
+        : Buffer.from(octal.split('\\').slice(1).map(byte => Number.parseInt(byte, 8))).toString('utf8')));
+}
+
 type Listed = (path: string) => boolean;
 
 /** The test of a path as it stands, and below the folder of the call, which a short path of a search stands in. */
@@ -133,13 +151,16 @@ function diffNamesListed(lines: readonly string[], at: number, listed: Listed): 
   const half = (rest.length - 1) / 2;
   // A name with a space stands two times in the line with no mark between, so both halves are names too.
   const names = [rest, ...rest.split(/\s+/u), ...(rest[half] === ' ' ? [rest.slice(0, half), rest.slice(half + 1)] : [])];
+  const quoted = gitNames(rest);
   for (let next = at + 1; next < lines.length; next += 1) {
     const line = lineAt(lines, next);
     if (line.startsWith('@@') || diffBoundary(lines, next)) break;
     const name = DIFF_NAME_LINE.exec(line)?.[1];
-    if (name !== undefined) names.push(name.split('\t')[0] ?? '');
+    if (name === undefined) continue;
+    names.push(name.split('\t')[0] ?? '');
+    quoted.push(...gitNames(name));
   }
-  return names.map(name => name.replaceAll('"', '')).some(name => name !== '/dev/null' && listed(name));
+  return [...names.map(name => name.replaceAll('"', '')), ...quoted].some(name => name !== '/dev/null' && listed(name));
 }
 
 interface FoundLine {
@@ -153,6 +174,9 @@ function searchLine(line: string, listed: Listed): FoundLine | undefined {
   // `git grep` puts the revision before the path.
   const named = (path: string): boolean =>
     canBeName(path) && (listed(path) || listed(path.slice(path.lastIndexOf(':') + 1)));
+  const quoted = QUOTED_SEARCH.exec(line);
+  const path = quoted?.[1] ?? '';
+  if (quoted !== null && line.length > quoted[0].length && gitNames(path).some(listed)) return { path, place: quoted[0] };
   const numbered = COLON_NUMBER.exec(line);
   if (numbered !== null) {
     const before = line.slice(0, numbered.index);
@@ -210,6 +234,7 @@ function isHeading(lines: readonly string[], at: number, opens: boolean, listed:
   const isNumbered = (text: string): boolean => NUMBERED.test(text) && !DATED.test(text);
   // A line that ends with the marker is none.
   if (line.endsWith(LISTED_FILE_DROP) || !isNumbered(lineAt(lines, at + 1))) return false;
+  if (WHOLE_QUOTED.test(line) && gitNames(line).some(listed)) return true;
   if (/^\d+:/u.test(line) || !canBeName(line) || !listed(line)) return false;
   if (/^\d+-/u.test(line)) return opens && !/\s/u.test(line);
   // `git grep --heading` puts no empty line between two files.
