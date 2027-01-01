@@ -56,7 +56,7 @@ export async function runNotes(args: readonly string[], { cwd, env, report }: No
   const ledger = readLegacyLedger(p, cwd, { git, timeoutMs: GIT_TIMEOUT_MS });
   if (!ledger.ok) return ok(UNREADABLE_NOTES);
   const old = ledger.value.kind === 'readable' ? await checkedLedgerNotes(ledger.value.files) : [];
-  const active = index.value?.v === 2 ? index.value.items.map(activeNote) : [];
+  const active = index.value !== undefined && 'items' in index.value ? index.value.items.map(activeNote) : [];
   const text = renderNotes([...old, ...active], query.value);
   return consent?.isCurrent() === false ? refuse() : ok(text);
 }

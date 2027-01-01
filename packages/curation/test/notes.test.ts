@@ -9,6 +9,8 @@ import { runGit } from '../../../tests/helpers/git.js';
 import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
 import { CONTEXT_FRAME } from '../src/core/render.js';
 import { runNotes } from '../src/shell/notes.js';
+import { makeFormat1 } from './fixtures/schema-v1.js';
+
 
 vi.mock('@internal/archive', { spy: true });
 
@@ -39,11 +41,11 @@ function ledger(root: string, text: string, dir = 'curation', name = 'decisions.
   return path;
 }
 
-function renderIndex(root: string): void {
+function renderIndex(root: string, version: 2 | 3 = 2, hasStore = false): void {
   const dir = join(root, NAMES.dataDir, NAMES.curationDir);
-  mkdirSync(dir, { mode: 0o700 });
+  if (!hasStore) mkdirSync(dir, { mode: 0o700 });
   writeFileSync(join(dir, 'index.json'), JSON.stringify({
-    v: 2, project: PROJECT_ID, generation: 1, revision: 1,
+    v: version, project: PROJECT_ID, generation: 1, revision: 1,
     text: `${CONTEXT_FRAME}lesson: Water the seedlings`,
     items: [{ id: NOTE_ID, title: 'Garden 027', body: 'Use a watering can.', why: 'Protect the roots.' }],
   }), { mode: 0o600 });
@@ -306,4 +308,18 @@ it('refuses the ledger when Git cannot establish whether it is tracked', () => {
   renameSync(join(root, NAMES.dataDir), join(common, NAMES.gitStoreDir));
   writeFileSync(join(common, 'index'), 'Not a Git index');
   expect(notes(root)).toBe(REFUSED);
+});
+
+it.each([2, 3] as const)('searches active notes from index version %i without a store write', async version => {
+  const root = project();
+  const dir = join(root, NAMES.dataDir, NAMES.curationDir);
+  makeFormat1(dir, PROJECT_ID);
+  renderIndex(root, version, true);
+  const path = join(dir, 'curation.db');
+  const before = readFileSync(path);
+
+  expect(await runNotes(['watering'], { cwd: root, env: {} })).toMatchObject({
+    ok: true, value: expect.stringContaining(NOTE_ID),
+  });
+  expect(readFileSync(path).equals(before)).toBe(true);
 });
