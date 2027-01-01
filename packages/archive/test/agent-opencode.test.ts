@@ -23,7 +23,7 @@ import { sessionIdFor } from '../src/agents/identity.js';
 import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
 import type { AgentReader, ListedSession } from '../src/agents/readers.js';
 import { scanAgents } from '../src/agents/scan.js';
-import type { ScanReport } from '../src/agents/scan.js';
+import type { ScanOptions, ScanReport } from '../src/agents/scan.js';
 import { AGENT_TABLE, sessionPlaces } from '../src/agents/table.js';
 import type { AgentRow } from '../src/agents/table.js';
 import { checkActiveProject } from '../src/project.js';
@@ -1421,8 +1421,9 @@ describe('the scan of an OpenCode database', () => {
     rmSync(p.root, { recursive: true, force: true });
   });
 
-  const run = async (): Promise<ScanReport> => unwrap(await scanAgents(p, {
+  const run = async (roots?: ScanOptions['roots']): Promise<ScanReport> => unwrap(await scanAgents(p, {
     env: { HOME: homedir(), XDG_DATA_HOME: root }, runner: () => linearRunner, table: TABLE, now: () => (clock += 1_000),
+    ...(roots === undefined ? {} : { roots }),
   }));
   const idOf = (native = SESSION): SessionId => unwrap(sessionIdFor('reader', OPENCODE, native));
   const stored = (native: string): boolean => findHeader(p, idOf(native)).ok;
@@ -1993,6 +1994,22 @@ describe('the scan of an OpenCode database', () => {
         await run();
 
         expect(texts()).toEqual(['At the root.', 'In the subfolder.', 'In the linked worktree.']);
+      });
+
+      it('reads both folders on the next pass if Git gives no answer for the former folder', async () => {
+        const former = join(folder, 'former');
+        mkdirSync(former);
+        addSession2(SESSION, { directory: former });
+        user2('In the former folder.');
+        moveTo(former, folder);
+        user2('In the current folder.');
+
+        const first = await run(new Map([[former, err('GIT_FAILED')]]));
+        const storedFirst = stored(SESSION);
+        const next = await run();
+
+        expect([first.nextWake, storedFirst, next.added]).toEqual([false, false, 2]);
+        expect(texts()).toEqual(['In the former folder.', 'In the current folder.']);
       });
 
       it('leaves out the rows of a missing folder that the project does not know, and marks no stored event', async () => {

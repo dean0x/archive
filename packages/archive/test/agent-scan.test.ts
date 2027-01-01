@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync,
   symlinkSync, truncateSync, writeFileSync,
@@ -1987,6 +1988,30 @@ describe('the scan', () => {
       await run({ readers });
 
       expect([state.heads, stored(1)]).toEqual([MAX_GIT_TRIES, [false]]);
+    });
+
+    it('takes no try in a look when the Gemini CLI project map is busy', async () => {
+      const table = activeIn('gemini-cli');
+      const options = { table, env: { ...env(), GEMINI_CLI_HOME: outside } };
+      const chats = join(outside, '.gemini', 'tmp', 'work', 'chats');
+      const map = join(outside, '.gemini', 'projects.json');
+      const source = join(chats, 'session-invented.jsonl');
+      const hash = createHash('sha256').update(p.root).digest('hex');
+      const prompt = (id: string): string => JSON.stringify({ id, type: 'user', timestamp: AFTER, content: [{ text: id }] });
+      mkdirSync(chats, { recursive: true });
+      writeFileSync(map, JSON.stringify({ projects: { [p.root]: 'work' } }));
+      writeFileSync(source, `${JSON.stringify({ sessionId: thread(1), projectHash: hash, startTime: AFTER })}\n${prompt('first')}\n`);
+      init(table);
+      await run(options);
+      writeFileSync(map, '{');
+      appendFileSync(source, `${prompt('second')}\n`);
+      const tries = () => entries().map(entry => entry.kind === 'open' ? entry.tries : entry.kind);
+
+      const look = await run({ ...options, knownOnly: true });
+      const afterLook = tries();
+      const full = await run(options);
+
+      expect([look.nextWake, afterLook, full.nextWake, tries()]).toEqual([false, [0], true, [1]]);
     });
 
     it('reads a stored session again after the file beside it was broken, and stops after 20 tries', async () => {

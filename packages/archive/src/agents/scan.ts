@@ -396,7 +396,7 @@ function notOurs(round: Round, key: string, owner: Result<SessionFolderOwner>, t
   if (owner.ok) return owner.value === 'other' ? { kind: 'other' } : { kind: 'gone', day: round.day, folders: round.folders.length };
   const before = round.entries.get(key);
   const counted = before?.kind === 'open' && (before.beside === undefined || before.beside === tried) ? before.tries : 0;
-  const tries = counted + 1;
+  const tries = round.pass === LOOK_PASS ? counted : counted + 1;
   if (tries < MAX_GIT_TRIES && PASSING.has(owner.error.code)) round.nextWake = true;
   return { kind: 'open', tries, pass: round.pass, beside: tried };
 }
@@ -767,10 +767,11 @@ function writeOptions({ options }: Round): CaptureOptions {
  * `tried` is the `trySig` from before the read.
  */
 function failed(
-  round: Round, found: Found, entry: Ours, code: ErrorCode, tried: string, again: boolean = PASSING.has(code),
+  round: Round, found: Found, entry: Ours, code: ErrorCode, tried: string, again = false,
 ): CacheEntry {
-  if (again) {
-    if (PASSING.has(code)) round.nextWake = true;
+  const passing = PASSING.has(code);
+  if (passing) round.nextWake = true;
+  if (passing || again) {
     log(round, code, entry.id);
     return { ...entry, state: 'next-wake', sig: found.sig, pass: round.pass };
   }
@@ -792,7 +793,7 @@ function readOf(
     // From the source, this code is a bad file of the agent, which a change of it can repair. From the store, it is a
     // stored file of this session, which the person repairs.
     const stored = code === 'UNTRUSTED_FILE' && failure !== code;
-    const again = stored || PASSING.has(code);
+    const again = stored || (code === 'GIT_FAILED' && failure === code);
     return ok({ entry: failed(round, found, entry, code, tried, again), added: 0, bytes, faulty: stored });
   }
   const { outcome, added } = result.value;
@@ -822,7 +823,8 @@ async function readSession(
     // With a file beside the session, the next tries are checks of its start, which have an end.
     const { besideFiles, inPlace } = found.agent.reader;
     const recheck = besideFiles !== undefined && PASSING.has(code) && !(inPlace && findHeader(p, entry.id).ok);
-    const after = recheck ? later(round, found, code, tried, entry.id) : failed(round, found, entry, code, tried);
+    const after = recheck ? later(round, found, code, tried, entry.id)
+      : failed(round, found, entry, code, tried, code === 'GIT_FAILED');
     return ok({ entry: after, added: 0, bytes: 0 });
   }
   // The files were checked by their start. The folder is checked again directly before the read of their rows.
