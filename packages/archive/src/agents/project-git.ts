@@ -11,8 +11,10 @@ import type { ProjectScope } from './form.js';
 const MAX_ASKED_FOLDERS = 100;
 const MAX_ASKED_PLACES = 100;
 /**
- * The time for all questions of one call. After it, there is no answer. Crush and Aider ask one after the other, and
- * the last call of each can take 10 s more: 2 × (15 s + 10 s) = 50 s, below the 60 s after which `worker.pid` is stale.
+ * The time for all questions of one call. After it, there is no answer. Crush and Aider ask one after the other. With
+ * one last Git command of 10 s each, that is 2 × (15 s + 10 s) = 50 s, below the 60 s after which `worker.pid` is stale.
+ * A question about a folder can run a second command and so take longer. That costs at most one extra worker, which the
+ * lock makes safe.
  */
 const MAX_ASKING_MS = 15_000;
 
