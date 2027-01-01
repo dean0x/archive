@@ -15,7 +15,7 @@ Both programs keep all sessions in one SQLite database. The archive opens it for
 
 - If the program writes at that moment, the archive reads the session at a later scan.
 - The archive reads only a database with a write-ahead log, the journal mode `wal`. For a database in another journal mode, `archive doctor` shows `UNTRUSTED_FILE`.
-- If the program closes during a read, SQLite can leave an empty file with the end `-wal` next to the database. The archive changes no other file there.
+- If the program closes during a read, its files with the ends `-wal` and `-shm` can stay next to the database. The last changes can then be only in the `-wal` file. So copy that file together with the database. The archive changes no other file there.
 - The archive does not read a database `opencode-<channel>.db`.
 - If the archive can not list the sessions of a database, `archive doctor` shows only the error code, such as `LOCK_BUSY` or `BAD_INPUT`, and no counts of that agent until the next good scan. The stored sessions stay.
 - A Goose or OpenCode 1.x session that began in another folder is not stored, also after it moves to this project. `archive doctor` then counts it. The archive can not see a move that such a session made before the first scan of it, so it stores that session whole.

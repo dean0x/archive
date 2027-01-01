@@ -22,9 +22,16 @@ The files of Crush and Aider are usually in your project. The archive reads such
 - The file is no link.
 - The file belongs to this project only. If a setting puts the sessions of all projects into one Crush database, the archive reads none of them, because Crush does not name the project of a session.
 - For Crush, the archive can use the list `projects.json`, and the list names the database for this project. If the list does not name it, for example after you move the project or after a last use before Crush 0.25.0, start Crush one time in the project.
-- For Crush, the archive saw no other project use the database before. If it did, and a later scan sees that only this project uses the database, the archive keeps the time of that scan. From then on, it reads only the sessions that start after that time. The older sessions stay out, also those of this project. `archive doctor` gives the time. If another project uses the database again, the archive reads nothing from it until a scan again sees only this project. A database in another folder of the project is read. A run of version 0.3.0 or a damaged private file of the archive forgets which databases were shared. If another project uses a database only between two scans, no scan sees it.
+- For Crush, the archive saw no other project use the database before. If it did, and a later scan sees that only this project uses the database, the archive keeps the time of that scan. From then on, it reads only the sessions that start after that time. The older sessions stay out, also those of this project. `archive doctor` gives the time. If another project uses the database again, the archive reads nothing from it until a scan again sees only this project. A database in another folder of the project is read. A run of version 0.3.0 or a damaged private file of the archive forgets which databases were shared. If another project uses a database only between two scans, no scan sees it. The same is true if the other project is only in another list, for example because it ran with another `CRUSH_GLOBAL_DATA`.
 
-`archive doctor` names each file that it does not read for one of these reasons. In a project without Git, it gives one line for each of the two programs that it finds.
+`archive doctor` names the files that it does not read for one of these reasons, at most 10 lines for each agent. In a project without Git, it gives one line for each of the two programs that it finds.
+
+The reads have these effects:
+
+- If Crush ends during a read, its files `crush.db-wal` and `crush.db-shm` can stay next to the database. The last changes can then be only in `crush.db-wal`. So copy that file together with `crush.db`.
+- When Crush makes its `-wal` file empty, for example after it deletes a session, it waits for a read of the archive to end. That was about 0.1 seconds in a test with 100,000 messages.
+- Each scan reads the whole Aider history, also if nothing changed. That was about 1 second for 52 MiB.
+- If you copy a project folder, you also copy its Crush and Aider files. The archive can then store the old sessions in the copy too.
 
 ## Search and lessons
 
@@ -36,7 +43,7 @@ The files of Crush and Aider are usually in your project. The archive reads such
 
 - **Cline gets no entry.** It starts one MCP server for all your projects, so a session could get the text of another project. To search, run `archive recall search <words>` in the project folder.
 - **Aider has no MCP server and no hook.** To search, run the same command.
-- **Text of Cline and Aider comes later.** Neither program wakes the archive. Their new text comes in when another agent or an `archive` command does.
+- **Text of Cline and Aider comes later.** Neither program wakes the archive. Their new text comes in when a hook of Claude Code, or our hook or MCP server in another agent, starts the background worker. `archive recall search` does not start it.
 - The other agents find the sessions of all three.
 
 ## Our entry in Crush
@@ -45,7 +52,11 @@ The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOB
 
 - The archive never writes `crushrc`, because it is a script. If `crushrc` already adds a server with the name `archive`, or if the archive can not read it, the archive adds no entry.
 - If the path of Node or of the archive has a `\`, a `$` or a backtick, Crush changes it. So there is no entry then, also not on Windows.
-- Crush asks you before each search. To stop that, you can add the tools to `permissions.allowed_tools` yourself. The archive never does this.
+- Crush asks you before each search, but not in `crush run` or with `-y` or `-yy`. To stop the question, you can add the tools to `permissions.allowed_tools` yourself. The archive never does this.
+- The archive looks for a server with the name `archive` only in `crush.json` and `crushrc` of this folder. Crush also reads other files, such as a `crush.json` in the project. If one of them has a server with that name, Crush can mix its values with our entry. Give your server another name.
+- Before the archive changes a file that is there, it keeps a copy with the end `.archive-backup`.
+- After `uninstall`, an empty `mcp` object can stay.
+- A change puts a new file in the place of the old one. Its mode stays. Its group and its extended attributes, for example Finder tags, can be lost.
 
 ## What the archive does not read
 
@@ -71,12 +82,16 @@ The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOB
 
 ## What can be wrong
 
-- **Typed or not:** some text that a program wrote looks like text that you typed. Examples are text from an editor or a pipe in Cline, a custom command in Crush, and `AIDER_MESSAGE` in Aider.
+- **Typed or not:** some text that a program wrote looks like text that you typed. Examples:
+  - Cline: text from an editor or a pipe, and the template of a workflow. They count as words that you typed.
+  - Crush: a custom command, and text from a pipe in `crush run`.
+  - Aider: `AIDER_MESSAGE`, and in the browser mode also web pages and the errors of a linter or a test.
 - **Cline, original gone:** if Cline deletes an original before the archive stored text of its copy, the archive stores the whole copy. Then text can be there two times, and forgotten text can come back.
 - **Cline, copy first:** if the archive stores a copy before its original, the shared text is there two times.
 - **Crush:** if two databases hold the same session and one of them goes away, messages can get the mark "undone". Their text stays.
 - **Aider, reasoning:** if an end tag stands inside a line and a later answer has one too, the text between them can be lost.
 - **Aider, output of a command:** after an output line that ends with two spaces, a later line that starts with `####` can count as your prompt.
+- **Aider, after a crash:** if Aider stops in the middle of a line, the next session counts as a part of the old one.
 - **Aider, two at a time:** two Aider programs in one folder write into one file. Their text can then mix.
 - **Aider, times:** the history has only the start time of a session, with no time zone. Each message gets that time.
 - **Aider, after an update:** west of UTC, a session from the first hours after the update can wait until you run `archive init`.
@@ -85,7 +100,7 @@ The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOB
 
 The rules of [Secrets](privacy.md#secrets) hold. Two limits are special to Aider:
 
-- If an answer quotes a file such as `.env` and does not name it near the quote, the archive stores the quote.
+- If an answer quotes a file such as `.env`, the archive drops the quote only if it is in a code fence or an edit block with the file name near it. It stores a quote with no name near it. It also stores a quote in inline code, in a block with an indent of four spaces, or in a JSON answer, also with the name.
 - A commit message is stored as it is, except for the values that the rules know.
 
 In a session of any agent, the archive also drops the result of a call that names a session file of these three programs. A search of a whole folder that does not name the file keeps its result. [Secrets](privacy.md#secrets) gives the names and the other limits.
