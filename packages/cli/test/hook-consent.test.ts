@@ -1,15 +1,25 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOOK_EVENTS, NAMES } from '@internal/contract';
 import type { HookEvent } from '@internal/contract';
 import { afterAll, expect, it } from 'vitest';
-import { initializedRoot, OTHER_ID, PROJECT_ID } from '../../../tests/helpers/archive-project.js';
-import { recordWorkersUrl, reportSync, workersEnded } from '../../../tests/helpers/built-bin.js';
+import { fixedTable } from '../../../tests/helpers/agent-table.js';
+import { initializedRoot, installedRoot, OTHER_ID, PROJECT_ID, unwrap } from '../../../tests/helpers/archive-project.js';
+import { recordWorkersUrl, reportSync, waitFor, workersEnded } from '../../../tests/helpers/built-bin.js';
 import { transcriptPath } from '../../../tests/helpers/claude-payload.js';
 import { useFakeClaude } from '../../../tests/helpers/fake-claude.js';
 import { runGit } from '../../../tests/helpers/git.js';
-import { spawnWithStdin } from '../../../tests/helpers/spawn.js';
+import { SPAWN_KILL_MS, spawnWithStdin } from '../../../tests/helpers/spawn.js';
+import { queue, turn, workerEnv, writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { writeCache } from '../../archive/src/agents/cache.js';
+import { coverAllAgents } from '../../archive/src/agents/decision.js';
+import { raiseWake } from '../../archive/src/agents/wake.js';
+import { checkActiveProject } from '../../archive/src/project.js';
+import { findHeader } from '../../archive/src/store/headers.js';
+import { repairAtStart } from '../../archive/src/store/repair.js';
 import { HINT_FILE, INDEX_FILE, parseHint } from '../../curation/src/core/hook-files.js';
 import { CONTEXT_FRAME } from '../../curation/src/core/render.js';
 
@@ -85,6 +95,36 @@ it.each([false, true])('stops hooks and workers with a bad project record (manag
     }
     expect(existsSync(join(archive, NAMES.queueDir))).toBe(false);
     expect(existsSync(join(archive, NAMES.workerPid))).toBe(false);
+  }
+});
+
+it('captures after the first SIGTERM and stops on the second', async () => {
+  const p = unwrap(checkActiveProject(installedRoot(true)));
+  unwrap(repairAtStart(p));
+  unwrap(coverAllAgents(p, { table: fixedTable('codex') }));
+  unwrap(writeCache(p, { sessions: new Map(), folders: [], stamp: new Date().toISOString(), listed: new Set() }));
+  unwrap(raiseWake(p));
+  writeSession(p.root, PROJECT_ID, turn(p.root, 1));
+
+  const pid = join(p.storeDir, NAMES.archiveDir, NAMES.workerPid);
+  const touched = () => statSync(pid, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', bin, NAMES.captureWorkerCommand], {
+    stdio: 'ignore', timeout: SPAWN_KILL_MS, killSignal: 'SIGKILL',
+    env: { ...process.env, ...workerEnv(p), [NAMES.startReasonEnv]: 'tool' },
+  });
+  const ended = once(child, 'exit');
+  try {
+    expect(await Promise.race([ended, waitFor(() => touched() !== 0, 3_000)])).toBe(true);
+    const first = touched();
+    expect(await Promise.race([ended, waitFor(() => touched() > first, 3_000)])).toBe(true);
+    expect(child.kill('SIGTERM')).toBe(true);
+    queue(p, 'Stop', PROJECT_ID);
+    expect(await Promise.race([ended, waitFor(() => findHeader(p, PROJECT_ID).ok, 3_000)])).toBe(true);
+    expect(child.kill('SIGTERM')).toBe(true);
+    expect(await ended).toEqual([null, 'SIGTERM']);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await ended;
   }
 });
 
