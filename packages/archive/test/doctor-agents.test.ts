@@ -1,5 +1,6 @@
 import {
-  chmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
+  chmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
@@ -23,12 +24,15 @@ import { scanAgents } from '../src/agents/scan.js';
 import type { ScanReport } from '../src/agents/scan.js';
 import { repairAtStart } from '../src/store/repair.js';
 import { DatabaseSync } from 'node:sqlite';
-import { DATABASE_FORMS, inventedDatabase } from '../../../tests/helpers/agent-databases.js';
+import { HISTORY_FILE, aiderPrompt, aiderSession } from '../../../tests/helpers/agent-aider.js';
+import { DATABASE_FORMS, crushList, inventedCrush, inventedDatabase } from '../../../tests/helpers/agent-databases.js';
 import type { InventedDatabase } from '../../../tests/helpers/agent-databases.js';
 import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { settle } from '../../../tests/helpers/foreign-writer.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { logError } from '../src/errlog.js';
+import { gitTracked } from '../src/git.js';
+import { openForeign } from '../src/sqlite.js';
 import { archivePath } from '../src/guards.js';
 import { setUpEntries } from '../src/install/agent-entries.js';
 import { doctor } from '../src/install/doctor.js';
@@ -43,6 +47,8 @@ import { AGENTS_CACHE_PATH } from '../src/store/paths.js';
 
 // Each call goes to the real function, and its path stays on record.
 vi.mock('node:fs', { spy: true });
+vi.mock('../src/git.js', { spy: true });
+vi.mock('../src/sqlite.js', { spy: true });
 const forgetOpened = (): void => { vi.mocked(openSync).mockClear(); vi.mocked(readFileSync).mockClear(); };
 /** The paths below `folder` that were opened or read since the last `forgetOpened`. */
 const openedBelow = (folder: string): readonly string[] =>
@@ -527,5 +533,181 @@ describe.each(DATABASE_FORMS)('the report for a %s database', form => {
       .toEqual(db.agent === 'goose' ? ['Goose has no search entry. To add it, run: archive init'] : []);
     await scan();
     expect(item()).toMatchObject({ stored: 1, waiting: 0, tooLarge: 0, unknownRows: 0 });
+  });
+});
+
+/** The lines about the files that an agent keeps in each project. */
+const placeLines = (over: Partial<DoctorOptions> = {}): readonly string[] =>
+  notes(over).filter(line => /^The archive (?:does not read|reads no)|^and \d+ more$/u.test(line));
+
+describe('the files that an agent keeps in each project', () => {
+  const PLACED = table('crush', 'aider');
+  const over = { table: PLACED };
+  let outside: string;
+
+  beforeEach(() => {
+    const root = initializedRoot(true);
+    made.push(root);
+    runGit(root, ['commit', '--allow-empty', '-m', 'first']);
+    p = unwrap(checkActiveProject(root));
+    unwrap(install(p));
+    outside = scratch('agents-outside-');
+  });
+
+  const listCrush = (...data: readonly string[]): void => {
+    crushList(join(home, '.local/share/crush'), data.map(data_dir => ({ path: p.root, data_dir })));
+  };
+  const crushIn = (folder: string): string => {
+    inventedCrush(folder);
+    return folder;
+  };
+  const history = (folder: string, words = 'Invented request.'): void =>
+    writeFileSync(join(folder, HISTORY_FILE), aiderSession([aiderPrompt(words)]));
+  const tracked = (folder: string, name: string): void => void runGit(folder, ['add', '--force', name]);
+  const line = (product: string, where: string, why: string): string =>
+    `The archive does not read the ${product} sessions ${where}: ${why}.`;
+
+  it('gives one line for each place that is not read, with the reason, and counts them in the field', () => {
+    crushIn(join(p.root, '.crush'));
+    tracked(p.root, '.crush/crush.db');
+    const shared = crushIn(join(p.root, '.shared'));
+    const away = crushIn(join(outside, 'data'));
+    mkdirSync(join(p.root, '.linked'));
+    symlinkSync(join(away, 'crush.db'), join(p.root, '.linked', 'crush.db'));
+    const closed = crushIn(join(p.root, '.closed'));
+    const other = scratch('agents-other-');
+    crushList(join(home, '.local/share/crush'), [
+      ...[shared, away, join(p.root, '.linked'), closed].map(data_dir => ({ path: p.root, data_dir })),
+      { path: other, data_dir: shared },
+    ]);
+    history(p.root);
+    tracked(p.root, HISTORY_FILE);
+    chmodSync(closed, 0o000);
+
+    const given = report(over);
+    chmodSync(closed, 0o700);
+
+    expect((given.otherAgentsNotes ?? []).filter(note => note.startsWith('The archive does not read')).toSorted()).toEqual([
+      line('Aider', 'in the project folder', 'Git tracks it'),
+      line('Crush', 'in .closed of the project folder', 'Git or the disk gave no answer about it'),
+      line('Crush', 'in .crush of the project folder', 'Git tracks it'),
+      line('Crush', 'in .linked of the project folder', 'it is a link'),
+      line('Crush', 'in .shared of the project folder', 'more than one project uses it'),
+      line('Crush', 'in a folder outside the project', 'it is not in this project'),
+    ]);
+    expect(given.otherAgents?.agents.flatMap(one => (one.refused === undefined ? [] : [[one.agent, one.refused]])))
+      .toEqual([['crush', 5], ['aider', 1]]);
+    const said = JSON.stringify(given);
+    expect([p.root, outside, other, home].map(path => said.includes(path))).toEqual([false, false, false, false]);
+  });
+
+  it('names a place of a work folder as a path below it', () => {
+    const tree = scratch('agents-tree-');
+    runGit(p.root, ['worktree', 'add', '--detach', tree]);
+    history(tree);
+    tracked(tree, HISTORY_FILE);
+    crushIn(join(tree, '.crush'));
+    tracked(tree, '.crush/crush.db');
+
+    expect(placeLines(over).toSorted()).toEqual([
+      line('Aider', 'in a work folder', 'Git tracks it'),
+      line('Crush', 'in .crush of a work folder', 'Git tracks it'),
+    ]);
+  });
+
+  it('gives at most 10 lines for an agent and then the count of the rest', () => {
+    listCrush(...Array.from({ length: 12 }, (_, at) => crushIn(join(outside, `data${at}`))));
+
+    expect(placeLines(over)).toEqual([
+      ...Array<string>(10).fill(line('Crush', 'in a folder outside the project', 'it is not in this project')), 'and 2 more',
+    ]);
+    expect(agent('crush', over)?.refused).toBe(12);
+  });
+
+  it('gives no line for a file that is read, and no text of a file', () => {
+    listCrush(crushIn(join(p.root, '.crush')));
+    history(p.root, 'invented-private-words');
+
+    const given = report(over);
+
+    expect(placeLines(over)).toEqual([]);
+    expect([agent('crush', over)?.refused, agent('aider', over)?.refused]).toEqual([0, 0]);
+    expect(JSON.stringify(given)).not.toContain('invented-private-words');
+  });
+
+  it('opens no history file and no database', () => {
+    listCrush(crushIn(join(p.root, '.crush')));
+    history(p.root);
+    forgetOpened();
+    vi.mocked(openForeign).mockClear();
+
+    report(over);
+
+    expect(openedBelow(p.root).filter(path => /crush\.db|\.aider\./u.test(path))).toEqual([]);
+    expect(vi.mocked(openForeign).mock.calls).toEqual([]);
+  });
+
+  it.each<readonly [string, AgentTable, () => void]>([
+    ['not active', CLAUDE_ONLY, () => undefined],
+    ['off', PLACED, () => { unwrap(coverAllAgents(p, { table: PLACED })); turnOff('crush', 'aider'); }],
+  ])('gives no line and asks Git nothing about a file of an agent that is %s', (_name, rows, set) => {
+    crushIn(join(p.root, '.crush'));
+    tracked(p.root, '.crush/crush.db');
+    history(p.root);
+    tracked(p.root, HISTORY_FILE);
+    set();
+    vi.mocked(gitTracked).mockClear();
+
+    expect(placeLines({ table: rows })).toEqual([]);
+    const asked = vi.mocked(gitTracked).mock.calls.map(call => call[1]);
+    expect(asked.filter(name => name === 'crush.db' || name === HISTORY_FILE)).toEqual([]);
+  });
+});
+
+describe('a project with no Git', () => {
+  const PLACED = table('crush', 'aider');
+  const noGit = (product: string): string =>
+    `The archive reads no ${product} sessions here, because it can not ask Git if their file belongs to this project.`;
+
+  it('says for each agent on this machine that no session of it is read', () => {
+    crushList(join(home, '.local/share/crush'), []);
+    writeFileSync(join(p.root, HISTORY_FILE), aiderSession([aiderPrompt('Invented request.')]));
+    vi.mocked(gitTracked).mockClear();
+
+    expect(placeLines({ table: PLACED })).toEqual([noGit('Crush'), noGit('Aider')]);
+    expect(agent('crush', { table: PLACED })?.refused).toBeUndefined();
+    expect(vi.mocked(gitTracked).mock.calls.filter(call => call[1] === HISTORY_FILE)).toEqual([]);
+  });
+
+  it('says nothing of an agent that is not here', () => {
+    expect(placeLines({ table: PLACED })).toEqual([]);
+  });
+});
+
+describe('an agent that has no search of the archive', () => {
+  const ROWS = table('cline', 'aider');
+  const LINE = 'Cline has no search of the archive, because it starts one server for all projects. '
+    + 'In the project folder, run: archive recall search <words>';
+  const searchLines = (rows: AgentTable = ROWS): readonly string[] =>
+    notes({ table: rows }).filter(note => note.includes('has no search of the archive'));
+
+  beforeEach(() => writeFileSync(join(p.root, HISTORY_FILE), aiderSession([aiderPrompt('Invented request.')])));
+
+  it('has one line with the command, and an agent that names no reason has none', () => {
+    present('.cline/data/sessions');
+
+    expect(searchLines()).toEqual([LINE]);
+  });
+
+  it('has none when it is not on this machine', () => {
+    expect(searchLines()).toEqual([]);
+  });
+
+  it('has none when it is off, or not active', () => {
+    present('.cline/data/sessions');
+    unwrap(coverAllAgents(p, { table: ROWS }));
+    turnOff('cline');
+
+    expect([searchLines(), searchLines(CLAUDE_ONLY)]).toEqual([[], []]);
   });
 });

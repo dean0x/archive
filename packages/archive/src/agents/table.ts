@@ -37,6 +37,8 @@ export interface AgentRow {
   readonly active: boolean;
   /** The version of the agent that passed the checks. Absent: none did yet. */
   readonly proof?: string;
+  /** Why the agent has no search of the archive, as the end of a line of `doctor`. */
+  readonly noSearch?: string;
 }
 
 export type AgentTable = readonly AgentRow[];
@@ -100,7 +102,7 @@ export const AGENT_TABLE: AgentTable = Object.freeze<AgentRow[]>([
     key: 'cline', product: 'Cline',
     variables: [at('CLINE_SESSION_DATA_DIR', ''), at('CLINE_DATA_DIR', 'sessions'), at('CLINE_DIR', 'data/sessions')],
     place: ['.cline/data/sessions'], emptyIsUnset: true, class: 2, wayOut: 'first-search', mcp: 'none', hook: 'none',
-    active: false,
+    active: false, noSearch: 'it starts one server for all projects',
   },
   {
     key: 'aider', product: 'Aider', variables: [],
