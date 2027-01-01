@@ -69,12 +69,18 @@ it('stores a patch as a ready replacement with the live links of the original', 
   ]));
 });
 
-it('leaves one waiting replacement when a newer proposal names the same note', () => {
+it('keeps a retired proposal in the chain when a newer one takes its place', () => {
   const env = fixture();
   good(reply(env, [supersede], 'aaaaaa'));
+  const earlier = waiting(env);
   good(reply(env, [supersede], 'bbbbbb'));
+  const later = waiting(env);
 
-  expect(notes(env).filter(note => note.state === 'candidate').map(note => note.id.at(-1))).toEqual(['b']);
+  expect(notes(env).filter(note => note.state === 'candidate').map(note => note.id)).toEqual([later.id]);
+  good(mutate(env, 'accept', later.id));
+  good(mutate(env, 'restore', earlier.id));
+
+  expect(notes(env).filter(note => note.state === 'active').map(note => note.id)).toEqual([earlier.id]);
 });
 
 it('detaches a replacement when the original leaves the active list', () => {

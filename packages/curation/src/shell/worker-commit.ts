@@ -217,7 +217,7 @@ function planPass(tx: WriteTx, input: DeltaPlanInput, live: readonly StoredItem[
       ops.push(opOf(input.mode, delta, item.id, current, item));
     } else {
       if (prior !== undefined) {
-        const retired = { ...prior, state: 'retired' as const, replaces: null };
+        const retired = { ...prior, state: 'retired' as const };
         known.set(prior.id, retired);
         items.push({ kind: 'put', item: retired });
       }
