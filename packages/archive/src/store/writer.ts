@@ -61,16 +61,17 @@ export interface IndexStep {
 
 /** Step 7. The index (`index/writer.ts`) supplies it. It reads the record, never the batch. */
 export interface Indexer {
-  /** Index the visible range of one session above its watermark, in transactions of at most 1,000 rows. */
-  indexSession(p: ProjectRef, header: SessionHeader, deadline: Deadline): Result<IndexStep>;
-  /** As `indexSession` for several sessions, where one transaction can hold rows of more than one. */
-  indexSessions?(p: ProjectRef, headers: readonly SessionHeader[], deadline: Deadline): Result<IndexStep>;
+  /**
+   * Index the visible range of each session above its watermark, in transactions of at most 1,000 rows. One
+   * transaction can hold rows of more than one session.
+   */
+  indexSessions(p: ProjectRef, headers: readonly SessionHeader[], deadline: Deadline): Result<IndexStep>;
   /** Ask for a new generation (`rebuild`) when a listed session still has rows. It deletes no row in place. */
   removeSessions(p: ProjectRef, sessionIds: readonly SessionId[], deadline: Deadline): Result<IndexStep>;
 }
 
 export const NO_INDEXER: Indexer = Object.freeze({
-  indexSession: () => ok({ complete: true }),
+  indexSessions: () => ok({ complete: true }),
   removeSessions: () => ok({ complete: true }),
 });
 
@@ -332,18 +333,6 @@ type IndexOutcome = { readonly indexed: boolean; readonly indexError: ErrorCode 
 
 const NOTHING_TO_INDEX: IndexOutcome = { indexed: true, indexError: null };
 
-/** With no `indexSessions`, one call for each session. */
-function indexAll(p: ProjectRef, headers: readonly SessionHeader[], deadline: Deadline, indexer: Indexer): Result<IndexStep> {
-  if (headers.length > 1 && indexer.indexSessions !== undefined) return indexer.indexSessions(p, headers, deadline);
-  let complete = true;
-  for (const header of headers) {
-    const indexed = indexer.indexSession(p, header, deadline);
-    if (!indexed.ok) return indexed;
-    complete &&= indexed.value.complete;
-  }
-  return ok({ complete });
-}
-
 /** Step 7. A failure here never undoes steps 1 to 6: the next lock hold catches up. */
 function indexPublished(p: ProjectRef, headers: readonly SessionHeader[], deadline: Deadline, indexer: Indexer): IndexOutcome {
   const expired = deadline.expired();
@@ -354,7 +343,7 @@ function indexPublished(p: ProjectRef, headers: readonly SessionHeader[], deadli
   const dead = new Set(tombstones.value.map(tombstone => tombstone.session_id));
   const live = headers.filter(header => !dead.has(header.session_id));
   if (live.length === 0) return { indexed: false, indexError: null };
-  const result = runIndexer(() => indexAll(p, live, deadline, indexer));
+  const result = runIndexer(() => indexer.indexSessions(p, live, deadline));
   return result.ok ? { indexed: result.value.complete, indexError: null } : { indexed: false, indexError: result.error.code };
 }
 

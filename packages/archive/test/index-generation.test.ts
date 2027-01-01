@@ -297,7 +297,7 @@ describe('reading the current index', () => {
 
     expect(openReader(p)).toEqual(err('LOCK_BUSY'));
     expect(existsSync(`${named(0)}${NAMES.journalSuffix}`)).toBe(true);
-    expect(unwrap(indexer.indexSession(p, unwrap(findHeader(p, SESSION)), unwrap(Deadline.start(2_000))))).toEqual({ complete: true });
+    expect(unwrap(indexer.indexSessions(p, [unwrap(findHeader(p, SESSION))], unwrap(Deadline.start(2_000))))).toEqual({ complete: true });
 
     expect(existsSync(`${named(0)}${NAMES.journalSuffix}`)).toBe(false);
     expect(readFileSync(named(0)).length).toBe(original.length);

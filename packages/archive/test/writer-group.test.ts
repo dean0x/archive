@@ -153,9 +153,11 @@ const fakeIndexer = (): Indexer & { readonly ids: string[] } => {
   const ids: string[] = [];
   return {
     ids,
-    indexSession: (_p, h) => {
-      ids.push(h.session_id);
-      disk.calls.push('index');
+    indexSessions: (_p, headers) => {
+      for (const h of headers) {
+        ids.push(h.session_id);
+        disk.calls.push('index');
+      }
       return ok({ complete: true });
     },
     removeSessions: () => ok({ complete: true }),
@@ -545,7 +547,7 @@ describe('a group write', () => {
     // A second run of the index finds nothing to add, so each watermark is at the last row of its session.
     disk.commits = 0;
     const deadline = unwrap(Deadline.start(2_000));
-    for (const id of [FIRST, SECOND, THIRD]) unwrap(indexer.indexSession(p, header(id), deadline));
+    for (const id of [FIRST, SECOND, THIRD]) unwrap(indexer.indexSessions(p, [header(id)], deadline));
     expect(disk.commits).toBe(0);
   });
 });

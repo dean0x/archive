@@ -367,26 +367,24 @@ function repairHeaders(
 type IndexCatchUp = { readonly complete: boolean; readonly indexError: ErrorCode | null; readonly rebuild: boolean };
 
 /**
- * Step 7 for every header with events. It stops at the deadline, at an index run that is not done, at a failure, or
- * at an index that asks for a new generation.
+ * Step 7 for all headers, in one call of the indexer, so the index opens once. There is no deadline test before the
+ * call: the indexer tests it only after each full transaction, so each round moves the index forward, also where the
+ * work before it took the whole hold time. The hold can go over its limit by one transaction and the reads for it.
+ * `complete` is false where the deadline stopped the indexer with a session left.
  */
 function catchUpIndex(p: ProjectRef, headers: readonly SessionHeader[], deadline: Deadline, indexer: Indexer): IndexCatchUp {
-  for (const header of headers) {
-    if (header.event_count === 0) continue;
-    if (!timeLeft(deadline).ok) return { complete: false, indexError: null, rebuild: false };
-    const indexed = runIndexer(() => indexer.indexSession(p, header, deadline));
-    if (!indexed.ok) return { complete: true, indexError: indexed.error.code, rebuild: false };
-    if (indexed.value.rebuild === true) return { complete: true, indexError: null, rebuild: true };
-    if (!indexed.value.complete) return { complete: false, indexError: null, rebuild: false };
-  }
-  return { complete: true, indexError: null, rebuild: false };
+  const indexed = runIndexer(() => indexer.indexSessions(p, headers, deadline));
+  if (!indexed.ok) return { complete: true, indexError: indexed.error.code, rebuild: false };
+  if (indexed.value.rebuild === true) return { complete: true, indexError: null, rebuild: true };
+  return { complete: indexed.value.complete, indexError: null, rebuild: false };
 }
 
 /**
  * The first work of a capture worker, in one hold of the main lock (contract 5.4): make the state file, purge
  * tombstoned sessions, give headers to valid lines above `event_count`, raise `published` to the highest header
  * value and catch the index up. Call it again while `complete` is false, up to a fixed number of rounds. A call that
- * has a session to move or a header to repair does at least one of them, also where the hold time is over before it.
+ * has a session to move or a header to repair does at least one of them, and a call that has a session behind in the
+ * index writes at least one transaction of it, also where the hold time is over before that work.
  */
 export function repairAtStart(p: ProjectRef, options: CaptureOptions = {}, isCurrent?: () => boolean): Result<RepairResult> {
   return withLock(

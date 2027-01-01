@@ -78,8 +78,10 @@ function rowQueue(db: Database, deadline?: Deadline) {
   let parts: Part[] = [];
   let count = 0;
   let stopped = false;
+  let broken = false;
   const commit = (): Result<void> => {
     const done = commitRows(db, statements.value, parts);
+    broken = !done.ok;
     if (!done.ok) return done;
     parts = [];
     count = 0;
@@ -95,11 +97,13 @@ function rowQueue(db: Database, deadline?: Deadline) {
     if (!done.ok) return done;
     if (deadline === undefined) return ok(true);
     const expired = deadline.expired();
+    broken = !expired.ok;
     if (!expired.ok) return expired;
     stopped = expired.value;
     return ok(!stopped);
   };
-  return ok({ add, commit, stopped: () => stopped });
+  // `broken` is true after a commit or a clock reading failed: the fault is not one of the events that came in.
+  return ok({ add, commit, stopped: () => stopped, broken: () => broken });
 }
 
 type RowQueue = Extract<ReturnType<typeof rowQueue>, { readonly ok: true }>['value'];
@@ -128,10 +132,8 @@ export function eventSink(db: Database, header: SessionHeader, after: number, de
   return queue.ok ? ok(queueSink(queue.value, header, after)) : queue;
 }
 
-function watermark(db: Database, sessionId: string): Result<number> {
-  const statement = db.prepare('SELECT indexed_seq FROM sessions WHERE session_id = ?');
-  if (!statement.ok) return statement;
-  const row = statement.value.get(sessionId);
+function watermark(statement: Statement, sessionId: string): Result<number> {
+  const row = statement.get(sessionId);
   if (!row.ok) return row;
   if (row.value === undefined) return ok(0);
   const mark = row.value['indexed_seq'];
@@ -163,24 +165,59 @@ export function feedEvents(p: ProjectRef, header: SessionHeader, after: number, 
   });
 }
 
+interface Behind {
+  readonly header: SessionHeader;
+  /** The watermark, below `event_count`. */
+  readonly after: number;
+}
+
+/** The sessions with events above their watermark, in order. `undefined` if the index is ahead of one of them. */
+function sessionsBehind(db: Database, headers: readonly SessionHeader[]): Result<readonly Behind[] | undefined> {
+  const statement = db.prepare('SELECT indexed_seq FROM sessions WHERE session_id = ?');
+  if (!statement.ok) return statement;
+  const behind: Behind[] = [];
+  for (const header of headers) {
+    const mark = watermark(statement.value, header.session_id);
+    if (!mark.ok) return mark;
+    // An index ahead of the record belongs to another record: only a new generation fixes it.
+    if (mark.value > header.event_count) return ok(undefined);
+    if (mark.value < header.event_count) behind.push({ header, after: mark.value });
+  }
+  return ok(behind);
+}
+
+/**
+ * Find all sessions that are behind before any row is written, then feed only them. The deadline is tested only after
+ * each full transaction, so a call with a session behind writes at least one, also after the deadline: the hold can go
+ * over its limit by that transaction and the reads for it. An events file that can not be read does not hold back the
+ * other sessions: its code is the answer after the last commit, the first one if there are more. A fault of the index
+ * ends the call at once.
+ */
 function indexRanges(p: ProjectRef, db: Database, headers: readonly SessionHeader[], deadline: Deadline): Result<IndexStep> {
+  const behind = sessionsBehind(db, headers);
+  if (!behind.ok) return behind;
+  if (behind.value === undefined) return ok({ complete: false, rebuild: true });
   const queue = rowQueue(db, deadline);
   if (!queue.ok) return queue;
   let complete = true;
-  for (const header of headers) {
-    const mark = watermark(db, header.session_id);
-    if (!mark.ok) return mark;
-    // An index ahead of the record belongs to another record: only a new generation fixes it.
-    if (mark.value > header.event_count) return ok({ complete: false, rebuild: true });
-    if (mark.value === header.event_count) continue;
-    const sink = queueSink(queue.value, header, mark.value);
-    const fed = feedEvents(p, header, mark.value, sink);
-    // A session whose events file is gone has nothing to index. Repair reports the session as damaged.
-    if (!fed.ok && fed.error.code !== 'NOT_FOUND') return fed;
+  let unread: Result<IndexStep> | undefined;
+  for (const { header, after } of behind.value) {
+    if (queue.value.stopped()) {
+      complete = false;
+      break;
+    }
+    const sink = queueSink(queue.value, header, after);
+    const fed = feedEvents(p, header, after, sink);
+    if (!fed.ok) {
+      if (queue.value.broken()) return fed;
+      // A session whose events file is gone has nothing to index. Repair reports the session as damaged.
+      if (fed.error.code !== 'NOT_FOUND') unread ??= fed;
+    }
     complete &&= !sink.short();
   }
   const done = queue.value.commit();
-  return done.ok ? ok({ complete }) : done;
+  if (!done.ok) return done;
+  return unread ?? ok({ complete });
 }
 
 function hasRows(db: Database, sessionId: string): Result<boolean> {
@@ -241,7 +278,6 @@ export function createIndexer(options: IndexerOptions = {}): Indexer {
     ));
   };
   return {
-    indexSession: (p, header, deadline) => indexSessions(p, [header], deadline),
     indexSessions,
     removeSessions: (p, sessionIds) => {
       if (sessionIds.length === 0) return ok({ complete: true });

@@ -41,7 +41,7 @@ const fakeIndexer = (overrides: Partial<Indexer> = {}): Indexer & { calls: Sessi
   const calls: SessionHeader[] = [];
   return {
     calls,
-    indexSession: (_p, h) => { calls.push(h); return ok({ complete: true }); },
+    indexSessions: (_p, headers) => { calls.push(...headers); return ok({ complete: true }); },
     removeSessions: () => ok({ complete: true }),
     ...overrides,
   };
@@ -202,10 +202,10 @@ it('keeps what is published and skips the index step when the deadline ends afte
 it('indexes the published session after the state shows publication, with the deadline of the hold', () => {
   let published = -1;
   const indexer = fakeIndexer({
-    indexSession: (_p, h, deadline) => {
+    indexSessions: (_p, headers, deadline) => {
       published = state().published;
       expect(deadline.expired()).toEqual(ok(false));
-      expect(h.event_count).toBe(2);
+      expect(headers.map(h => h.event_count)).toEqual([2]);
       return ok({ complete: false });
     },
   });
@@ -216,8 +216,8 @@ it('indexes the published session after the state shows publication, with the de
 it.each([
   ['a failed index step', () => err('IO_ERROR'), 'IO_ERROR'],
   ['an index step that throws', () => { throw new Error('boom'); }, 'INTERNAL'],
-])('never undoes the published record after %s', (_name, indexSession, code) => {
-  const indexer = fakeIndexer({ indexSession: indexSession as Indexer['indexSession'] });
+])('never undoes the published record after %s', (_name, indexSessions, code) => {
+  const indexer = fakeIndexer({ indexSessions: indexSessions as Indexer['indexSessions'] });
   expect(capture(0, 2, { indexer })).toMatchObject({ outcome: 'published', indexed: false, indexError: code });
   expect(seqs()).toEqual([1, 2]);
   expect(state().published).toBe(1);
@@ -325,7 +325,7 @@ it('purges a tombstoned session: its files and its index rows, and nothing of an
   capture(0, 2, {}, SESSION);
   capture(0, 2, {}, OTHER_SESSION);
   const removed: string[] = [];
-  const indexer: Indexer = { indexSession: () => ok({ complete: true }), removeSessions: (_p, ids) => { removed.push(...ids); return ok({ complete: true }); } };
+  const indexer: Indexer = { indexSessions: () => ok({ complete: true }), removeSessions: (_p, ids) => { removed.push(...ids); return ok({ complete: true }); } };
   const gone = paths();
   unwrap(appendFixtureTombstone(p, { n: 1, session_id: SESSION, deleted_at: STARTED_AT, reason: 'forget' }));
   expect(repair({ indexer })).toMatchObject({ purged: 1 });
@@ -372,22 +372,23 @@ it('removes leftover temp files of header, offsets and state writes and no other
 it('catches the index up for each session with events and reports an index failure without failing', () => {
   capture(0, 2, {}, SESSION);
   capture(0, 1, {}, OTHER_SESSION);
-  const seen: string[] = [];
-  const indexer: Indexer = { indexSession: (_p, h) => { seen.push(h.session_id); return ok({ complete: true }); }, removeSessions: () => ok({ complete: true }) };
+  const indexer = fakeIndexer();
   expect(repair({ indexer })).toMatchObject({ complete: true, indexError: null });
-  expect(seen.toSorted()).toEqual([OTHER_SESSION, SESSION].toSorted());
-  const failing: Indexer = { ...indexer, indexSession: () => err('IO_ERROR') };
+  expect(indexer.calls.map(h => h.session_id).toSorted()).toEqual([OTHER_SESSION, SESSION].toSorted());
+  const failing = fakeIndexer({ indexSessions: () => err('IO_ERROR') });
   expect(repair({ indexer: failing })).toMatchObject({ complete: true, indexError: 'IO_ERROR' });
 });
 
-it('stops at the hold deadline with what it did and reports that it is not complete', () => {
+it('gives the index its sessions also after the hold deadline, and reports its stop as not complete', () => {
   capture(0, 2);
   let calls = 0;
   const seen: string[] = [];
-  const indexer: Indexer = { indexSession: (_p, h) => { seen.push(h.session_id); return ok({ complete: true }); }, removeSessions: () => ok({ complete: true }) };
+  const indexer = fakeIndexer({
+    indexSessions: (_p, headers) => { seen.push(...headers.map(h => h.session_id)); return ok({ complete: false }); },
+  });
   const result = repair({ indexer, clock: () => (calls++ === 0 ? 0 : 5_000) });
   expect(result).toMatchObject({ complete: false });
-  expect(seen).toEqual([]);
+  expect(seen).toEqual([SESSION]);
 });
 
 it('counts a session whose header is ahead of its events and goes on with the others', () => {

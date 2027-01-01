@@ -457,12 +457,12 @@ describe('a store where sessions share a number', () => {
   it('moves one session in each round where the hold time is over before the first one', () => {
     share({ 2: 1, 3: 1 });
 
-    const moved = [1, 2].map(() => {
-      expect(lateRepair()).toMatchObject({ complete: false });
-      return [2, 3].filter(n => numberOf(n) !== 1).length;
+    const rounds = [1, 2].map(() => {
+      const { complete } = lateRepair();
+      return [[2, 3].filter(n => numberOf(n) !== 1).length, complete];
     });
 
-    expect(moved).toEqual([1, 2]);
+    expect(rounds).toEqual([[1, false], [2, true]]);
     expectWhole(FIVE);
     expect(unwrap(repairAtStart(p))).toMatchObject({ complete: true });
   });
