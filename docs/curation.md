@@ -33,7 +33,7 @@ In a Git project, use `archive init --curator-model <id>` to set the curator mod
 ## How a correction becomes a lesson
 
 1. A hook of Claude Code starts the worker at the start or end of a session, after a compact, or during a session after five captures. In another agent, our MCP server starts it when the server starts and when it ends.
-2. An extract is due at 24,000 characters of new text or when the oldest new user message reaches 12 hours. The worker checks each [class](#sessions-of-other-agents) on its own. An extract must include a user message.
+2. An extract is due at 24,000 characters of new text or when the oldest new user message reaches 12 hours. For a user message with no exact date, the wait starts at the first scan. If an extract sends some user messages, the rest with no exact date get a new wait. The worker checks each [class](#sessions-of-other-agents) on its own. An extract must include a user message.
 3. The model proposes changes. The curator checks each one alone and keeps at most six.
 4. When a candidate has enough support, it waits for the [second look](#the-second-look). The note becomes active if it passes that check and there is room.
 5. A later session gets the active notes. See [what an agent gets](recall.md#what-an-agent-gets-at-a-session-start).

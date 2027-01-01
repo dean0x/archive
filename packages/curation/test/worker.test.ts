@@ -517,6 +517,41 @@ describe('TP-78 a short session keeps its progress until the age gate opens', ()
     expect(rig.requests).toHaveLength(1);
     expect([...rig.requests[0]!.batch.batch.keys()]).toHaveLength(4);
   });
+
+  it('sends a short message with an estimated date 12 hours after its first scan', async () => {
+    const rig = createRig();
+    const id = agentId(1);
+    rig.writer.capture(id, ['Keep the example short.']);
+    rig.writer.side(id, { prompts: [[1, 1, 'later']], estimated: [[1, 1]] });
+
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
+    rig.advance(12 * HOUR - STAMP_WINDOW);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
+    rig.advance(STAMP_WINDOW);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.requests.map(({ batch }) => [...batch.batch.keys()])).toEqual([[`${id}#1`]]);
+  });
+
+  it('starts a new 12-hour wait for later estimated text after a partial delivery', async () => {
+    const rig = createRig({ limits: { eventPage: 1 } });
+    const id = agentId(1);
+    const prompts = Array.from({ length: 20 }, (_, index) => [index + 1, 1, 'later'] as const);
+    rig.writer.capture(id, prompts.map(() => 'First text.'));
+    rig.writer.side(id, { prompts, estimated: [[1, 20]] });
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
+
+    rig.advance(12 * HOUR);
+    rig.writer.capture(id, ['Later text.']);
+    rig.writer.side(id, { prompts: [...prompts, [21, 1, 'later']], estimated: [[1, 21]] });
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.snapshot([id]).sessions).toMatchObject([{ deliverSeq: 20, oldestMs: rig.time.now }]);
+
+    rig.advance(12 * HOUR - STAMP_WINDOW);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
+    rig.advance(STAMP_WINDOW);
+    expect(await rig.go()).toMatchObject({ status: 'committed' });
+    expect(rig.requests.slice(1).map(({ batch }) => [...batch.batch.keys()])).toEqual([[`${id}#21`]]);
+  });
 });
 
 describe('TP-63 a scan that is cut off by the read limit resumes without skipping delivery', () => {

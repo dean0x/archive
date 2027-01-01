@@ -179,7 +179,7 @@ function textWindowOf(
 function measuredAt(session: TrackedSession, text: TextWindow | undefined, nowMs: number): PendingText {
   const { position, eventCount } = session;
   if (position.deliverSeq >= eventCount) return NO_TEXT;
-  const measured = pendingText(text?.entries ?? [], position.deliverSeq, nowMs);
+  const measured = pendingText(text?.entries ?? [], position.deliverSeq, nowMs, position.oldestMs);
   if (text?.complete === true) return measured;
   const mayHaveUser = countedOf(session) > 0 || (session.origin.prompts === null && position.scanSeq < eventCount);
   return {
@@ -429,9 +429,13 @@ export function deliverArchive(
     const end = ends.get(sessionId);
     const toSeq = Math.max(range?.toSeq ?? 0, unconsumed.has(sessionId) ? 0 : end ?? 0);
     if (toSeq <= session.position.deliverSeq) continue;
-    const next = advanceDelivery(session.position, { toSeq, userEvents: range?.userEvents ?? 0 });
+    const userEvents = range?.userEvents ?? 0;
+    const next = advanceDelivery(session.position, { toSeq, userEvents });
     if (!next.ok) return next;
-    const delivered = { ...session, position: { ...next.value, chars: 0, oldestMs: session.position.oldestMs } };
+    // A delivery of user text resets estimates. Keep the scan age for an unread tail with only exact dates.
+    const hasEstimate = session.origin.estimated.some(([, last]) => last > session.position.deliverSeq);
+    const oldestMs = userEvents > 0 && hasEstimate ? null : session.position.oldestMs;
+    const delivered = { ...session, position: { ...next.value, chars: 0, oldestMs } };
     const window = end === undefined && session.text?.complete === true ? session.text : {
       entries: textEntries(entries.filter(entry => entry.sessionId === sessionId)), complete: end !== undefined,
     };

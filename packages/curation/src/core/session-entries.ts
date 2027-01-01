@@ -124,8 +124,11 @@ export interface PendingText {
   readonly oldestMs: number | null;
 }
 
-/** Count the text of one session after a position. One answer counts for each turn in the window. */
-export function pendingText(entries: readonly TextEntry[], afterSeq: number, nowMs: number): PendingText {
+/** Count text after the cut. An estimated date uses the first scan time of the waiting text. */
+export function pendingText(
+  entries: readonly TextEntry[], afterSeq: number, nowMs: number, firstSeenMs: number | null,
+): PendingText {
+  const estimatedMs = firstSeenMs ?? nowMs;
   let chars = 0;
   let answer = 0;
   let oldestMs: number | null = null;
@@ -139,7 +142,7 @@ export function pendingText(entries: readonly TextEntry[], afterSeq: number, now
     if (entry.kind === 'user') {
       chars += answer;
       answer = 0;
-      const time = entry.atMs ?? nowMs;
+      const time = entry.atMs ?? estimatedMs;
       oldestMs = oldestMs === null ? time : Math.min(oldestMs, time);
     }
   }

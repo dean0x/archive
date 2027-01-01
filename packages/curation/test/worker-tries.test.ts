@@ -4,7 +4,7 @@ import { commitPlan } from '../src/shell/store.js';
 import { WATCHDOG_MS } from '../src/shell/worker.js';
 import { put } from './fixtures/curation-store.js';
 import { useHomeTrap } from './fixtures/env.js';
-import { sessionId } from './fixtures/real-archive.js';
+import { agentId, sessionId } from './fixtures/real-archive.js';
 import { HOUR, LIMIT, MINUTE, createRig, fail, failArchive, good, hang, installFakeModel } from './fixtures/worker-rig.js';
 import type { Rig } from './fixtures/worker-rig.js';
 
@@ -155,10 +155,12 @@ it('refunds a charge when the program does not start', async () => {
   expect(rig.raw(db => db.prepare('SELECT state FROM slots').all())).toEqual([{ state: 'freed' }]);
 });
 
-it('parks only the last charged range after a crash and sends new events on the next try', async () => {
+it.each(['exact', 'estimated'] as const)('parks only the charged range after a crash with a new %s date', async date => {
   const rig = createRig();
-  rig.seed(1, 6);
-  const session = sessionId(1);
+  const session = date === 'exact' ? sessionId(1) : agentId(1);
+  const prompts = Array.from({ length: 6 }, (_, index) => [index + 1, 1, 'later'] as const);
+  rig.writer.capture(session, prompts.map(() => 'Remember the first rule.'));
+  if (date === 'estimated') rig.writer.side(session, { prompts });
   for (const count of [1, 2, 3]) {
     rig.script(hang().behaviour);
     const pending = rig.go();
@@ -168,10 +170,23 @@ it('parks only the last charged range after a crash and sends new events on the 
     rig.advance(HOUR);
   }
   rig.writer.capture(session, ['Remember the new rule.']);
+  if (date === 'estimated') rig.writer.side(session, { prompts: [...prompts, [7, 1, 'later']], estimated: [[7, 7]] });
 
   expect(await rig.go()).toMatchObject({ reason: 'CURATION_TRIES_SPENT', parked: true });
   expect(rig.raw(db => db.prepare('SELECT from_seq, to_seq FROM parked_batches').all())).toEqual([{ from_seq: 1, to_seq: 6 }]);
-  rig.advance(13 * HOUR);
+  if (date === 'estimated') {
+    rig.advance(HOUR);
+    const firstLook = rig.time.now;
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
+    expect(rig.snapshot([session]).sessions).toMatchObject([{ deliverSeq: 6, oldestMs: firstLook }]);
+    const stampWindow = 31 * MINUTE;
+    rig.advance(12 * HOUR - stampWindow);
+    expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
+    expect(rig.snapshot([session]).sessions).toMatchObject([{ deliverSeq: 6, oldestMs: firstLook }]);
+    rig.advance(stampWindow);
+  } else {
+    rig.advance(13 * HOUR);
+  }
   expect(await rig.go()).toMatchObject({ status: 'committed' });
   expect(rig.requests.slice(3).map(request => [...request.batch.batch.keys()])).toEqual([[`${session}#7`]]);
 });
