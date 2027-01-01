@@ -1167,7 +1167,7 @@ describe('the package exports', () => {
 
   it('holds the command descriptors in their own module, each with a name, a parse step and a run step', () => {
     expect(Object.keys(commands).sort()).toEqual([
-      'accept', 'pin', 'promote', 'purge', 'restore', 'retire', 'show', 'status', 'unpin',
+      'accept', 'list', 'pin', 'promote', 'purge', 'restore', 'retire', 'show', 'status', 'unpin',
     ]);
     for (const [name, descriptor] of Object.entries(commands)) {
       expect(descriptor.name).toBe(name);

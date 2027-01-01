@@ -55,6 +55,10 @@ const isCurationCode = (code: string): boolean => (CURATION_ERROR_CODES as reado
 
 /** A failed command prints the contract code, and the log keeps the curation code that the contract code stands for. */
 function refuse(p: ProjectRef | undefined, failed: Extract<ShellResult<never>, { readonly ok: false }>, deps: CliDeps): CliResult {
+  const { error } = failed;
+  if ('matches' in error && error.matches !== undefined) {
+    return { exitCode: 1, stdout: [], stderr: [error.message, ...error.matches.map(({ id, line }) => `${id}  ${line}`)] };
+  }
   const crossed = toContractResult(failed);
   if (p !== undefined && isCurationCode(failed.error.code)) {
     logCurationError(p, { code: failed.error.code }, { archive: deps.archive ?? realArchive });

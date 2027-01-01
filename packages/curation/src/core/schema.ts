@@ -18,6 +18,16 @@ export function itemCountsByType(count: (type: ItemType) => number = () => 0): R
 
 declare const itemIdBrand: unique symbol;
 export type ItemId = string & { readonly [itemIdBrand]: true };
+declare const itemCodeBrand: unique symbol;
+export type ItemCode = string & { readonly [itemCodeBrand]: true };
+export type ItemRef = ItemId | ItemCode;
+export const ITEM_CODE_LENGTH = 4;
+
+export function isItemCode(input: unknown): input is ItemCode {
+  return typeof input === 'string' && input.length === ITEM_CODE_LENGTH && !/[^a-z0-9]/u.test(input);
+}
+
+export const itemCode = (id: string): string => id.slice(-ITEM_CODE_LENGTH);
 
 export type ItemFields = {
   readonly type: ItemType;

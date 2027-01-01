@@ -13,8 +13,8 @@ import { freeActivePlace, isTyped, MAX_ACTIVE, MAX_ACTIVE_PER_TYPE } from '../co
 import type { ItemCounts, RuleItem } from '../core/rules.js';
 import type { Runner } from '../core/runners.js';
 import { nextReview } from '../core/schedule.js';
-import { parseItemId } from '../core/schema.js';
-import type { ItemId } from '../core/schema.js';
+import { isItemCode, parseItemId } from '../core/schema.js';
+import type { ItemId, ItemRef } from '../core/schema.js';
 import { dailyUsageFault, readDailyUsage } from './daily-budget.js';
 import { withTx } from './db.js';
 import type { ReadTx, Store, StoreDeadline } from './db.js';
@@ -32,7 +32,7 @@ import { curatorStatus } from './runner-choice.js';
 import type { ReadArchive } from './runner-choice.js';
 import {
   applyUserMutation, countGoneSources, countReadyLooks, countReviewable, loadItems, readBudgets, readCitations, readCounts,
-  readGraves, readIdentity, readNotices, readParked, readReviewChanges, readRunnerWait, readStateCounts, readWaitingText, replacementSourcesIn,
+  newestGrave, readGraves, readIdentity, readNotices, readParked, readReviewChanges, readRunnerWait, readStateCounts, readWaitingText, replacementSourcesIn, resolveItemRef,
 } from './store.js';
 import type { Buried, StoreBudgets, StoredItem } from './store.js';
 import { readReplacementAge, storedEntry } from './worker-facts.js';
@@ -208,6 +208,17 @@ const parseItemArgs = (input: unknown): ShellResult<ItemCommandArgs> => {
   return itemId.ok ? ok(Object.freeze({ itemId: itemId.value })) : err('BAD_INPUT');
 };
 
+export interface NoteCommandArgs {
+  readonly itemId: ItemRef;
+}
+
+const parseNoteArgs = (input: unknown): ShellResult<NoteCommandArgs> => {
+  const args = positional(input, 1);
+  if (!args.ok) return args;
+  const [ref] = args.value;
+  return isItemCode(ref) ? ok({ itemId: ref }) : parseItemArgs(input);
+};
+
 interface StoredView {
   readonly item: StoredItem;
   readonly citations: Listing<ItemCitation>;
@@ -309,7 +320,7 @@ function removedReport(p: ProjectRef, snapshot: ListSnapshot, archive: CommandAr
   const removed: RemovedNote[] = snapshot.notes.map(({ item, citations }) =>
     ({ item: viewItem(item), sources: listSources(p, item, citations.shown, archive) }));
   for (const { id, fields, sources, ...grave } of snapshot.graves) {
-    removed.push({ ...grave, item: { id, ...fields }, sources: listSources(p, { fields, sources }, grave.citations, archive) });
+    removed.push({ ...grave, item: { id, state: 'buried', ...fields }, sources: listSources(p, { fields, sources }, grave.citations, archive) });
   }
   return { removed };
 }
@@ -326,15 +337,21 @@ export const listCommand: CommandDescriptor<ListArgs, ListReport> = Object.freez
   },
 });
 
-function readItem(store: Store, itemId: ItemId, deadline: StoreDeadline): ShellResult<StoredView> {
-  return withTx(store, { mode: 'read', deadline }, tx => {
+function readItem(store: Store, ref: ItemRef, deadline: StoreDeadline): ShellResult<StoredView | Buried> {
+  return withTx<StoredView | Buried>(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
-    const loaded = loadItems(tx, 'i.id = ?', [itemId]);
+    const id = resolveItemRef(tx, ref, true);
+    if (!id.ok) return id;
+    const loaded = loadItems(tx, 'i.id = ?', [id.value]);
     if (!loaded.ok) return loaded;
-    const item = loaded.value[0];
-    if (item === undefined) return err('NOT_FOUND');
-    const citations = readCitations(tx, itemId);
+    const [item] = loaded.value;
+    if (item === undefined) {
+      const grave = newestGrave(tx, id.value);
+      if (!grave.ok) return grave;
+      return grave.value === undefined ? err('NOT_FOUND') : ok(grave.value);
+    }
+    const citations = readCitations(tx, id.value);
     return citations.ok ? ok({ item, citations: citations.value }) : citations;
   });
 }
@@ -350,17 +367,20 @@ function resolveCitations(p: ProjectRef, listing: Listing<ItemCitation>, deps: C
 
 /**
  * Show one item: its fields, its source citations and the head commit of each cited event that the archive
- * still holds. A deleted or unavailable source prints as such, with a code and never event text. This is the
- * one command that returns stored item text: it is data for the user's own terminal. The store opens
- * read-only, so an unknown item changes nothing. The archive is asked after the store is closed.
+ * still holds. A deleted or unavailable source prints as such, with a code and never event text.
+ * An unknown item changes nothing. The archive is asked after the store is closed.
  */
-export const showCommand: CommandDescriptor<ItemCommandArgs, ShowReport> = Object.freeze({
+export const showCommand: CommandDescriptor<NoteCommandArgs, ShowReport> = Object.freeze({
   name: 'show',
-  parse: parseItemArgs,
-  run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<ShowReport> => {
+  parse: parseNoteArgs,
+  run: (p: ProjectRef, args: NoteCommandArgs, options?: CommandOptions): ShellResult<ShowReport> => {
     const deps = depsOf(options);
     const read = withStore(p, deps, (store, deadline) => readItem(store, args.itemId, deadline), 'command');
-    return read.ok ? ok(buildShow(read.value.item, resolveCitations(p, read.value.citations, deps))) : read;
+    if (!read.ok) return read;
+    if ('item' in read.value) return ok(buildShow(read.value.item, resolveCitations(p, read.value.citations, deps)));
+    const { id, fields, graveId, removedAtMs, reason, replaces, citations } = read.value;
+    return ok({ item: { id, state: 'buried', ...fields }, grave: { id: graveId, removedAtMs, reason, replaces },
+      citations: resolveCitations(p, { total: citations.length, shown: citations }, deps).shown, moreCitations: 0 });
   },
 });
 
@@ -419,26 +439,28 @@ export const purgeCommand: CommandDescriptor<ItemCommandArgs, PurgeCommandReport
 });
 
 function mutateItem(
-  p: ProjectRef, store: Store, mutation: MutationName, itemId: ItemId, deps: CommandDeps, deadline: StoreDeadline,
+  p: ProjectRef, store: Store, mutation: MutationName, itemId: ItemRef, deps: CommandDeps, deadline: StoreDeadline,
 ): ShellResult<MutationReport> {
   const state = withTx(store, { mode: 'read', deadline }, tx => {
     const identity = readIdentity(tx, store);
     if (!identity.ok) return identity;
-    const sources = mutation === 'accept' && identity.value.enabled ? replacementSourcesIn(tx, itemId) : ok(null);
-    return sources.ok ? ok({ identity: identity.value, sources: sources.value }) : sources;
+    const ref = mutation === 'accept' && identity.value.enabled ? resolveItemRef(tx, itemId) : undefined;
+    const sources = ref?.ok === true ? replacementSourcesIn(tx, ref.value) : ok(null);
+    return sources.ok ? ok({ identity: identity.value, sources: sources.value, expectedItemId: ref?.ok ? ref.value : undefined }) : sources;
   });
   if (!state.ok) return state;
-  const { identity, sources } = state.value;
+  const { identity, sources, expectedItemId } = state.value;
   const age = sources === null ? ok(undefined) : readReplacementAge(p, deps.archive, sources, identity.revision);
   if (!age.ok) return age;
   const outcome = applyUserMutation(store, { mutation, itemId, nowMs: deps.now(), generation: identity.generation,
+    ...(expectedItemId === undefined ? {} : { expectedItemId }),
     ...(age.value === undefined ? {} : { replacementAge: age.value }) }, deadline);
   if (!outcome.ok) return outcome;
   // Also a mutation that found nothing to change brings the file in line, so a retry after a failed refresh repairs it.
   const refreshed = refreshIndexFile(store, deps, deadline);
   if (!refreshed.ok) return refreshed;
   const { item, changed, revision } = outcome.value;
-  return ok(Object.freeze({ itemId, mutation, state: item.state, pinned: item.pinned, changed, revision }));
+  return ok(Object.freeze({ itemId: item.id, mutation, state: item.state, pinned: item.pinned, changed, revision }));
 }
 
 /**
@@ -447,11 +469,11 @@ function mutateItem(
  * nothing. An unknown item is `NOT_FOUND`, a state that the rules do not allow is `CURATION_TRANSITION`, and a
  * disabled identity is `NOT_ACTIVE`: each changes nothing.
  */
-function mutationCommand(name: MutationName): CommandDescriptor<ItemCommandArgs, MutationReport> {
+function mutationCommand(name: MutationName): CommandDescriptor<NoteCommandArgs, MutationReport> {
   return Object.freeze({
     name,
-    parse: parseItemArgs,
-    run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<MutationReport> => {
+    parse: parseNoteArgs,
+    run: (p: ProjectRef, args: NoteCommandArgs, options?: CommandOptions): ShellResult<MutationReport> => {
       const deps = depsOf(options);
       return withStore(p, deps, (store, deadline) => mutateItem(p, store, name, args.itemId, deps, deadline));
     },
@@ -477,33 +499,37 @@ export const restoreCommand = mutationCommand('restore');
  * that fails leaves the conflict as it is.
  */
 function conflictReport(
-  p: ProjectRef, itemId: ItemId, outcome: Extract<PromotionOutcome, { readonly kind: 'conflict' }>, deps: CommandDeps,
-): PromoteReport {
-  const dropped = dropAbsentIntent(p, itemId, deps);
-  return dropped.ok && dropped.value
+  p: ProjectRef, itemId: ItemId, outcome: Extract<PromotionOutcome, { readonly kind: 'conflict' }>, deps: CommandDeps, ref: ItemRef,
+): ShellResult<PromoteReport> {
+  const dropped = dropAbsentIntent(p, itemId, deps, ref);
+  if (!dropped.ok && dropped.error.code === 'CURATION_ITEM_AMBIGUOUS') return dropped;
+  return ok(dropped.ok && dropped.value
     ? Object.freeze({ kind: 'intent-dropped', itemId, path: outcome.path })
-    : Object.freeze({ kind: 'conflict', itemId, reason: outcome.reason, path: outcome.path });
+    : Object.freeze({ kind: 'conflict', itemId, reason: outcome.reason, path: outcome.path }));
 }
 
 function promoteReport(
-  p: ProjectRef, itemId: ItemId, outcome: PromotionOutcome, deps: CommandDeps,
-): PromoteReport {
+  p: ProjectRef, itemId: ItemId, outcome: PromotionOutcome, deps: CommandDeps, ref: ItemRef,
+): ShellResult<PromoteReport> {
   return outcome.kind === 'conflict'
-    ? conflictReport(p, itemId, outcome, deps)
-    : Object.freeze({ ...outcome, itemId });
+    ? conflictReport(p, itemId, outcome, deps, ref)
+    : ok(Object.freeze({ ...outcome, itemId }));
 }
 
-function promoteOnce(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<PromoteReport> {
-  const recovered: ShellResult<RecoveryOutcome> = recoverPromotion(p, itemId, deps);
+function promoteOnce(p: ProjectRef, itemId: ItemId, deps: CommandDeps, ref: ItemRef): ShellResult<PromoteReport> {
+  const recovered: ShellResult<RecoveryOutcome> = recoverPromotion(p, itemId, deps, ref);
   if (!recovered.ok) return recovered;
-  if (recovered.value.kind !== 'none') return ok(promoteReport(p, itemId, recovered.value, deps));
-  const promoted = promoteItem(p, itemId, deps);
-  return promoted.ok ? ok(promoteReport(p, itemId, promoted.value, deps)) : promoted;
+  if (recovered.value.kind !== 'none') return promoteReport(p, itemId, recovered.value, deps, ref);
+  const promoted = promoteItem(p, itemId, deps, ref);
+  return promoted.ok ? promoteReport(p, itemId, promoted.value, deps, ref) : promoted;
 }
 
 /** A promoted item leaves the index: the file follows the store once the promotion or its recovery ends. */
-function promote(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<PromoteReport> {
-  const report = promoteOnce(p, itemId, deps);
+function promote(p: ProjectRef, ref: ItemRef, deps: CommandDeps): ShellResult<PromoteReport> {
+  const id = isItemCode(ref) ? withStore(p, deps, (store, deadline) =>
+    withTx(store, { mode: 'read', deadline }, tx => resolveItemRef(tx, ref))) : ok(ref);
+  if (!id.ok) return id;
+  const report = promoteOnce(p, id.value, deps, ref);
   if (!report.ok) return report;
   const refreshed = withStore(p, deps, (store, deadline) => refreshIndexFile(store, deps, deadline));
   return refreshed.ok ? report : refreshed;
@@ -515,10 +541,10 @@ function promote(p: ProjectRef, itemId: ItemId, deps: CommandDeps): ShellResult<
  * that is gone is dropped (see `conflictReport`). Only an item with no recorded promotion starts a new one. The
  * report carries the full skill text. Nothing is staged in git.
  */
-export const promoteCommand: CommandDescriptor<ItemCommandArgs, PromoteReport> = Object.freeze({
+export const promoteCommand: CommandDescriptor<NoteCommandArgs, PromoteReport> = Object.freeze({
   name: 'promote',
-  parse: parseItemArgs,
-  run: (p: ProjectRef, args: ItemCommandArgs, options?: CommandOptions): ShellResult<PromoteReport> =>
+  parse: parseNoteArgs,
+  run: (p: ProjectRef, args: NoteCommandArgs, options?: CommandOptions): ShellResult<PromoteReport> =>
     promote(p, args.itemId, depsOf(options)),
 });
 

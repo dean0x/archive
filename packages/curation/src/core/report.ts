@@ -5,7 +5,7 @@ import type { DailyUsage } from './daily-budget.js';
 import type { ConflictReason } from './promote.js';
 import { ITEM_STATES } from './rules.js';
 import type { ItemLook, ItemSource, ItemState, RuleItem } from './rules.js';
-import { ITEM_LABELS, ITEM_TYPES, itemCountsByType } from './schema.js';
+import { ITEM_LABELS, ITEM_TYPES, itemCode, itemCountsByType } from './schema.js';
 import { EXTRACT_AGE_MS } from './schedule.js';
 import type { ItemFields, ItemType } from './schema.js';
 import type { PendingText } from './session-entries.js';
@@ -364,8 +364,6 @@ export function formatStatus(report: StatusReport): string {
 
 // ---- list ----
 
-export const itemCode = (id: string): string => id.slice(-4);
-
 export interface SourceSummary {
   readonly sessions: number;
   readonly lastAtMs: number | null;
@@ -384,8 +382,10 @@ export interface WaitingNote extends ListNote {
   readonly replaces: string | null;
 }
 
+export type BuriedItemView = { readonly id: string; readonly state: 'buried' } & ItemFields;
+
 export type RemovedNote = ListNote | {
-  readonly item: { readonly id: string } & ItemFields;
+  readonly item: BuriedItemView;
   readonly sources: SourceSummary;
   readonly citations: readonly ItemCitation[];
   readonly graveId: number;
@@ -488,7 +488,8 @@ export interface ItemView {
 }
 
 export interface ShowReport {
-  readonly item: ItemView;
+  readonly item: ItemView | BuriedItemView;
+  readonly grave?: { readonly id: number; readonly removedAtMs: number; readonly reason: string; readonly replaces: string | null };
   readonly citations: readonly CitationView[];
   /** The citations that the report leaves out because the list is bounded. */
   readonly moreCitations: number;
@@ -537,6 +538,9 @@ function sourceText(source: SourceView): string {
 /** The terminal text of a show report. */
 export function formatShow(report: ShowReport): string {
   const { item } = report;
+  if (item.state === 'buried') {
+    return [item.id, item.title, item.line, item.body, item.why].join('\n');
+  }
   const lines = [
     `${item.id} (${ITEM_LABELS[item.type]}, ${item.state}${item.pinned ? ', pinned' : ''})`,
     `title: ${item.title}`,

@@ -3,7 +3,7 @@ import type { Consent } from '@internal/archive';
 import { join } from 'node:path';
 import { ERROR_CODES, NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, ProjectId, SessionId } from '@internal/contract';
-import { CURATION_ERROR_CODES, curationErr } from '../core/errors.js';
+import { CURATION_ERROR_CODES, ambiguousItem, curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { ItemCitation, Listing, ParkedView, StateCount } from '../core/report.js';
 import {
@@ -12,8 +12,8 @@ import {
 } from '../core/rules.js';
 import type { Approval, ItemCounts, ItemLook, ItemSource, ItemState, LookVerdict, ReplacementCheck, RuleItem } from '../core/rules.js';
 import { MAX_CHECK_ITEMS, crossedReviewThreshold } from '../core/schedule.js';
-import { ITEM_TYPES, MAX_DELTA_CITATIONS, itemCountsByType, parseItemId } from '../core/schema.js';
-import type { ItemFields, ItemId, ItemType } from '../core/schema.js';
+import { ITEM_CODE_LENGTH, ITEM_TYPES, MAX_DELTA_CITATIONS, isItemCode, itemCountsByType, parseItemId } from '../core/schema.js';
+import type { ItemFields, ItemId, ItemRef, ItemType } from '../core/schema.js';
 import type { PendingText } from '../core/session-entries.js';
 import { STORE_FILE, withTx } from './db.js';
 import { inspectLeaf } from './fsguard.js';
@@ -563,6 +563,11 @@ export interface UserMutationRequest {
   readonly expectedRevision?: number;
   readonly replacementAge?: ReplacementAge;
 }
+
+type UserMutationTarget = Omit<UserMutationRequest, 'itemId'> & {
+  readonly itemId: ItemRef;
+  readonly expectedItemId?: ItemId;
+};
 
 export interface ReplacementAge {
   readonly revision: number;
@@ -1365,14 +1370,48 @@ function restoreBuried(
   return ok({ item: restored.value.item, changed: true, revision: planned.value.revision });
 }
 
+/** Resolve a code over the notes reachable in this transaction. A live row takes precedence over its grave. */
+export function resolveItemRef(tx: ReadTx, ref: ItemRef, includeGraves = false): ShellResult<ItemId> {
+  if (!isItemCode(ref)) return ok(ref);
+  const limit = MAX_SNAPSHOT_ITEMS + MAX_GRAVEYARD_ROWS;
+  const rows = tx.all(`SELECT id, line FROM items WHERE substr(id, ?) = ?
+    UNION ALL
+    SELECT g.item_id, g.line FROM graveyard AS g
+    WHERE ? AND substr(g.item_id, ?) = ? AND NOT EXISTS (SELECT 1 FROM items WHERE id = g.item_id)
+    AND g.id = (SELECT id FROM graveyard WHERE item_id = g.item_id ORDER BY removed_ms DESC, id DESC LIMIT 1)
+    ORDER BY 1 LIMIT ?`, -ITEM_CODE_LENGTH, ref, Number(includeGraves), -ITEM_CODE_LENGTH, ref, limit + 1);
+  if (rows.length > limit) return curationErr('CURATION_LIMIT');
+  const matches: { readonly id: ItemId; readonly line: string }[] = [];
+  for (const row of rows) {
+    const id = parseItemId(row.id);
+    const line = text(row, 'line');
+    if (!id.ok || line === undefined) return damaged();
+    matches.push({ id: id.value, line });
+  }
+  const [first] = matches;
+  if (first === undefined) return err('NOT_FOUND');
+  return matches.length === 1 ? ok(first.id) : ambiguousItem(matches);
+}
+
+/** Recheck the exact note used for work outside the current writer transaction. */
+export function confirmItemRef(tx: ReadTx, ref: ItemRef, id: ItemId): ShellResult<void> {
+  const resolved = resolveItemRef(tx, ref);
+  if (!resolved.ok) return resolved;
+  return resolved.value === id ? ok(undefined) : stale();
+}
+
 /**
  * The body of a user mutation. The caller holds the writer transaction and has passed the guard. The item is
  * read here, so a mutation never acts on a stale copy. One text-free operation records the change.
  * A pin that already holds, or an unpin of an unpinned item, changes nothing and records nothing.
  */
 export function userMutationIn(
-  tx: WriteTx, identity: StoreIdentity, request: UserMutationRequest,
+  tx: WriteTx, identity: StoreIdentity, target: UserMutationTarget,
 ): ShellResult<MutationOutcome> {
+  const id = resolveItemRef(tx, target.itemId, target.mutation === 'restore');
+  if (!id.ok) return id;
+  if (target.expectedItemId !== undefined && id.value !== target.expectedItemId) return stale();
+  const request: UserMutationRequest = { ...target, itemId: id.value };
   const loaded = loadItems(tx, 'i.id = ?', [request.itemId]);
   if (!loaded.ok) return loaded;
   const current = loaded.value[0];
@@ -1403,7 +1442,7 @@ export function userMutationIn(
  * it needs the skill folder that only the promotion steps create, so this entry refuses it.
  */
 export function applyUserMutation(
-  store: Store, request: UserMutationRequest, deadline: StoreDeadline,
+  store: Store, request: UserMutationTarget, deadline: StoreDeadline,
 ): ShellResult<MutationOutcome> {
   if (request.mutation === 'promote') return err('BAD_INPUT');
   const guard: WriteGuard = { generation: request.generation };
