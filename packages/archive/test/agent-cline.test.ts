@@ -405,6 +405,8 @@ describe('the text that the program adds to a prompt', () => {
     ['a selection with words before the mention', `Fix @/.env please\n\`\`\`\n${env}\n\`\`\``],
     ['a selection of a listed file in a folder', `'deploy/prod.tfvars' (see below for file content)\n\`\`\`\n${env}\n\`\`\``],
     ['a selection of a listed file with words after the mention', `@/deploy/prod.tfvars why\n\`\`\`\n${env}\n\`\`\``],
+    ['terminal text that holds a start tag', `Terminal output:\n\`\`\`\n<file_content path="a.ts">\n${env}\n\`\`\``],
+    ['a selection of a listed file that holds a start tag', `@/.env\n\`\`\`\n<file_content path="a.ts">\n${env}\n\`\`\``],
   ])('leaves no value of %s in the store, and keeps the typed text', async (_name, added) => {
     save([clinePrompt('m01', `${typed}\n\n${added}`)]);
     await ingest();
@@ -698,6 +700,7 @@ describe('a copy of a session', () => {
   const O = '1798534800000_orig1';
   const A = '1798534860000_copyA';
   const B = '1798534920000_copyB';
+  const C = '1798534980000_copyC';
   /** A message of a copy, with a time after the start of the copy. */
   const fresh = (id: string, text: string, minutes: number): Raw => clinePrompt(id, text, { ts: ms(minutes) + 1_000 });
   const original = (): void => { save([u1, a1, u2, a2], { id: O }); };
@@ -792,6 +795,23 @@ describe('a copy of a session', () => {
     expect((await ingest(A)).added).toBe(0);
   });
 
+  it('keeps its stored original when the reader names a session that is not stored', async () => {
+    original();
+    undo();
+    await ingest(O);
+    await ingest(A);
+    rmSync(sessionFolder(sessions, O), { recursive: true });
+    save([u1, a1, u2, a2], { id: C });
+    save([u1, a1, fresh('m05', 'Invented prompt after the undo.', 1), fresh('m06', 'Invented later prompt.', 3)],
+      { id: A, startedAt: at(1) });
+
+    expect(source(A).session.copyOf).toEqual({ agent: CLINE, nativeId: C });
+    await ingest(A);
+
+    expect(texts(A)).toEqual(['Invented prompt after the undo.', 'Invented later prompt.']);
+    expect(side(A).copy_of).toBe(idOf(O));
+  });
+
   it('keeps a row that the original does not hold now, also with the same id', async () => {
     original();
     save([clinePrompt('m01', 'Invented first prompt, edited.'), a1], { id: A, startedAt: at(1) });
@@ -833,8 +853,6 @@ describe('a copy of a session', () => {
     await ingest(A);
     expect(texts(A)).toHaveLength(3);
   });
-
-  const C = '1798534980000_copyC';
 
   it('goes on from a fork with no message of its own to its original', () => {
     original();

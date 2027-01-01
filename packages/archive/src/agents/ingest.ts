@@ -153,7 +153,7 @@ interface Context {
   readonly key: Buffer;
   readonly startedAt: string;
   copyOf: SessionId | null;
-  /** True if the reader names no original and `copyOf` is the one of the side file. */
+  /** True if the reader names no stored original and `copyOf` is the one of the side file. */
   recalled: boolean;
   /** The session that started this one as a subagent. */
   readonly parent: SessionId | null;
@@ -1281,15 +1281,23 @@ function holdsNoImported(context: Context): Result<boolean> {
 }
 
 /**
- * A reader can lose the original of a copy: its agent deleted it, or it can not be read. Then the one that the side
- * file of the session holds stays, and the rules for copies work with it. A session from `add` names none.
+ * A reader can lose the original of a copy: its agent deleted it, or it can not be read. Then it names none, or another
+ * copy, which can be one that the store does not know. Then the one that the side file of the session holds stays, and
+ * the rules for copies work with it. A session from `add` names none.
  */
-async function recallOriginal(context: Context): Promise<Result<void>> {
-  if (context.copyOf !== null || context.source.session.way === 'add') return ok(undefined);
+async function recallOriginal(context: Context, tombstones: readonly Tombstone[]): Promise<Result<void>> {
+  const { p, copyOf, source } = context;
+  if (source.session.way === 'add') return ok(undefined);
+  if (copyOf !== null) {
+    if (wasForgotten(tombstones, copyOf)) return ok(undefined);
+    const header = findHeader(p, copyOf);
+    if (header.ok) return ok(undefined);
+    if (header.error.code !== 'NOT_FOUND') return header;
+  }
   const side = storedSide(context);
   if (!side.ok) return side;
   const original = side.value?.copy_of ?? null;
-  if (original === null || original === context.sessionId) return ok(undefined);
+  if (original === null || original === copyOf || original === context.sessionId) return ok(undefined);
   context.copyOf = original;
   context.recalled = true;
   return await context.options.beforeTests?.([original]) ?? ok(undefined);
@@ -1335,7 +1343,7 @@ async function ingest(
     const stop = refuse(context);
     return stop.ok ? result(stop.value) : stop;
   }
-  const recalled = await recallOriginal(context);
+  const recalled = await recallOriginal(context, tombstones.value);
   if (!recalled.ok) return recalled;
   const rule = importRule(context, tombstones.value);
   if (!rule.ok) return rule;

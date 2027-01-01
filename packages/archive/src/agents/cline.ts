@@ -348,9 +348,11 @@ function userRows(reading: Reading, message: Message, text: string, part: number
   // The added blocks are a note, so that the text of a file or of a web page is never taken as words of the person.
   const start = team < 0 ? ADDED_LINE.exec(typed.text)?.index : undefined;
   const words = start === undefined ? typed.text : typed.text.slice(0, start).trimEnd();
-  const added = start === undefined ? '' : withoutAdded(typed.text.slice(start), cwd);
   const said = team < 0
     ? withoutAdded(words, cwd) : `${withoutAdded(words.slice(0, team), cwd)}${TEAM}\n${NO_CALL_DROP}`;
+  const addedText = start === undefined ? '' : withoutAdded(typed.text.slice(start), cwd);
+  // With a cut in the words, the start tag can stand in the text that was cut, so what follows is not kept.
+  const added = addedText !== '' && said !== words ? LISTED_FILE_DROP : addedText;
   const rowOf = (held: string, number: number) =>
     ({ ...baseRow(message.line, message.id ?? '', number), text: held, imported: message.line.imported });
   const notes: readonly FormRow[] = added === '' ? [] : [{ ...rowOf(added, NOTE_PARTS + part), type: 'note' }];
