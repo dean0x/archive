@@ -311,6 +311,28 @@ describe('a copy of a Cline session', () => {
         .toEqual([['Invented new wish.', 'Invented later answer.'], false]);
     });
 
+  it.each<readonly [string, boolean]>([['is stored', false], ['is forgotten', true]])(
+    'stores each text one time for a fork of a fork with no message of its own, when the first one %s',
+    async (_name, forgotten) => {
+      const MIDDLE = '1798534860000_middl';
+      const LAST = '1798534920000_lastf';
+      const old = [clinePrompt('m01', line(VALUE)), clineAnswer('m02', [clineText('Invented first answer.')])];
+      const fresh = clinePrompt('m05', 'Invented new wish.', { ts: Date.parse('2026-12-29T09:05:00.000Z') });
+      original();
+      if (forgotten) {
+        await run();
+        unwrap(forgetSessions(p, [idOf(ORIGINAL)]));
+      }
+      save(old, { id: MIDDLE, startedAt: '2026-12-29T09:01:00.000Z', ...forkOf(ORIGINAL) });
+      save([...old, fresh], { id: LAST, startedAt: '2026-12-29T09:02:00.000Z', ...forkOf(MIDDLE) });
+
+      await run();
+      await run();
+
+      expect([stored(MIDDLE), texts(LAST)]).toEqual([false, ['Invented new wish.']]);
+      expect(everything().includes(VALUE)).toBe(!forgotten);
+    });
+
   it('reads a copy after its original, also when the original has to be read again', async () => {
     original();
     copy();

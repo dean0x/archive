@@ -26,7 +26,7 @@ import type { Fields } from './tools.js';
  * manifest `<id>/<id>.json` beside it. Each helper of the session is one more document in that folder. No database, no
  * compaction file and no log of Cline is opened.
  */
-export const CLINE_READER = '1';
+export const CLINE_READER = '2';
 
 const DOCUMENT_END = '.messages.json';
 const SESSION_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}$/u;
@@ -37,6 +37,8 @@ const HEAD_BYTES = 16 * 1024;
 const SETTLE_MS = 60_000;
 /** The most other sessions that are read in full to find the original of a copy. */
 const MAX_CANDIDATES = 16;
+/** The most forks with no message of their own that are passed to find the original. */
+const MAX_FORK_STEPS = 16;
 const MAX_ID_LENGTH = 512;
 /** The most parts of one run, so that the number of a part also holds the number of its run. */
 const RUN_PARTS = 4096;
@@ -157,6 +159,8 @@ const NO_ORIGINAL: Original = Object.freeze({ held: new Set<string>() });
 interface Index {
   readonly ids: ReadonlySet<string>;
   readonly keys: ReadonlySet<string>;
+  /** True if a row is from after the start of the session: a fork with nothing typed in it has none. */
+  readonly own: boolean;
 }
 
 interface Member {
@@ -608,12 +612,16 @@ function readIndex(member: Member, manifest: Manifest): Result<Index> {
   const reading = readingOf(messages.value, manifest, false, NO_ORIGINAL);
   const ids = new Set<string>();
   const keys = new Set<string>();
+  let own = false;
   messages.value.forEach((value, position) => {
     const taken = messageRows(reading, value, position);
     if (taken.id !== undefined) ids.add(taken.id);
-    for (const row of taken.rows) keys.add(rowKey(row));
+    for (const row of taken.rows) {
+      keys.add(rowKey(row));
+      own ||= row.time !== null && row.time.at >= manifest.startedAt;
+    }
   });
-  return ok({ ids, keys });
+  return ok({ ids, keys, own });
 }
 
 /** The index of another session, undefined if it can not be read, or a code that passes if Cline can write it now. */
@@ -684,15 +692,40 @@ function bySharedIds(member: Member, manifest: Manifest, first: string): Result<
   return ok(best === undefined ? undefined : { copyOf: best.id, parent: best.id, held: best.keys });
 }
 
-/** The session that a fork names, if it is there and can be read. */
+/** The name of the original of another session: the one of its fork, else the one with its messages. */
+function originalName(member: Member, manifest: Manifest): Result<string | undefined> {
+  if (manifest.fork !== undefined && manifest.fork !== member.id) return ok(manifest.fork);
+  const first = firstIdOf(member, startOf(member.document));
+  if (!first.ok || first.value === undefined) return first.ok ? ok(undefined) : first;
+  const found = bySharedIds(member, manifest, first.value);
+  return found.ok ? ok(found.value?.copyOf) : found;
+}
+
+/**
+ * The session that a fork names, if it is there and can be read. A named session with no message of its own is never
+ * stored, so the search goes on to its original. The held rows stay those of the named session.
+ */
 function byName(member: Member, name: string): Result<Original | undefined> {
-  const other = member.family.roots.get(name);
-  if (other === undefined) return ok(undefined);
-  const manifest = otherManifest(other);
-  if (!manifest.ok || manifest.value === undefined) return manifest.ok ? ok(undefined) : manifest;
-  const index = otherIndex(other, manifest.value);
-  if (!index.ok || index.value === undefined) return index.ok ? ok(undefined) : index;
-  return ok({ copyOf: name, parent: name, held: index.value.keys });
+  const seen = new Set([member.id]);
+  let found: Original | undefined;
+  let next: string | undefined = name;
+  for (let step = 0; step <= MAX_FORK_STEPS && next !== undefined && !seen.has(next); step += 1) {
+    seen.add(next);
+    const other = member.family.roots.get(next);
+    const manifest = other === undefined ? ok(undefined) : otherManifest(other);
+    if (!manifest.ok) return manifest;
+    const index = other === undefined || manifest.value === undefined ? ok(undefined) : otherIndex(other, manifest.value);
+    if (!index.ok) return index;
+    // A name that is not there, further on, is kept: a forgotten original stays forgotten.
+    if (other === undefined || manifest.value === undefined || index.value === undefined) {
+      return ok(found === undefined ? undefined : { ...found, copyOf: next });
+    }
+    found = { copyOf: next, parent: next, held: found?.held ?? index.value.keys };
+    const on = index.value.own ? ok(undefined) : originalName(other, manifest.value);
+    if (!on.ok) return on;
+    next = on.value;
+  }
+  return ok(found);
 }
 
 function originalOf(member: Member, manifest: Manifest, first: string | undefined): Result<Original> {

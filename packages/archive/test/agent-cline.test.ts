@@ -745,6 +745,25 @@ describe('a copy of a session', () => {
     expect(texts(A)).toHaveLength(3);
   });
 
+  const C = '1798534980000_copyC';
+
+  it('goes on from a fork with no message of its own to its original', () => {
+    original();
+    save([u1, a1, u2, a2], { id: A, startedAt: at(1), ...forkOf(O) });
+    save([u1, a1, u2, a2], { id: B, startedAt: at(2), ...forkOf(A) });
+    save([u1, a1, u2, a2, fresh('m08', 'Invented new wish.', 3)], { id: C, startedAt: at(3), ...forkOf(B) });
+
+    expect([unwrap(head(C)).parents, source(C).session.copyOf]).toEqual([[O], { agent: CLINE, nativeId: O }]);
+  });
+
+  it('ends at a circle of forks with no message of their own', () => {
+    save([u1, a1], { id: A, startedAt: at(1), ...forkOf(B) });
+    save([u1, a1], { id: B, startedAt: at(2), ...forkOf(A) });
+    save([u1, a1, fresh('m08', 'Invented new wish.', 3)], { id: C, startedAt: at(3), ...forkOf(B) });
+
+    expect(source(C).session.copyOf).toEqual({ agent: CLINE, nativeId: A });
+  });
+
   it('reads at most 16 candidates, the earliest one and the latest ones', () => {
     save([u1, a1, u2, a2], { id: O });
     for (let n = 1; n <= 18; n += 1) {
