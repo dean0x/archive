@@ -364,6 +364,7 @@ describe('format 1 upgrade', () => {
       expect(db.prepare('SELECT side_runs, review_clock_ms, review_new FROM budgets').get())
         .toEqual({ side_runs: 0, review_clock_ms: NOW, review_new: 0 });
       expect(db.prepare('SELECT count(*) AS n FROM attempts').get()).toEqual({ n: 0 });
+      expect(db.prepare("SELECT type FROM pragma_table_info('attempts') WHERE name = 'ranges'").get()).toEqual({ type: 'TEXT' });
       expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     });
   });

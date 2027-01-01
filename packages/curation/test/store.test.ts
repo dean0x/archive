@@ -1338,6 +1338,9 @@ describe('review sources (AC-19)', () => {
 const MIN = 60_000;
 const OWNER_A = 'owner-a-0123456789';
 const OWNER_B = 'owner-b-0123456789';
+const EXTRACT_WORK = { mode: 'extract', keys: [`${sid(1)}#1`],
+  ranges: [{ sessionId: sid(1), fromSeq: 1, toSeq: 1, userEvents: 1 }] } as const;
+
 
 function claim(env: Env, over: Partial<ClaimRequest> = {}, store: Store = env.store) {
   return claimStore(store, {
@@ -1528,10 +1531,10 @@ describe('model slots (TP-76)', () => {
   it('does not use a reservation if the dispatch time falls inside a closed window', () => {
     const env = setup();
     const first = good(withSlot(env, T0));
-    good(markSlotUsed(env.store, first, limit, { nowMs: T0 }, { mode: 'extract', keys: ['a-batch'] }));
+    good(markSlotUsed(env.store, first, limit, { nowMs: T0 }, EXTRACT_WORK));
     good(releaseClaim(env.store, first, limit));
     const next = good(withSlot(env, T0 + SPAWN_WINDOW_MS, OWNER_B));
-    expect(markSlotUsed(env.store, next, limit, { nowMs: T0 + MIN }, { mode: 'extract', keys: ['a-batch'] }))
+    expect(markSlotUsed(env.store, next, limit, { nowMs: T0 + MIN }, EXTRACT_WORK))
       .toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
   });
 
@@ -1549,7 +1552,7 @@ describe('model slots (TP-76)', () => {
     const env = setup();
     const grant = good(withSlot(env, T0));
 
-    expect(good(markSlotUsed(env.store, grant, limit, { nowMs: T0 }, { mode: 'extract', keys: ['a-batch'] }))).toMatchObject({ used: true, count: 1 });
+    expect(good(markSlotUsed(env.store, grant, limit, { nowMs: T0 }, EXTRACT_WORK))).toMatchObject({ used: true, count: 1 });
     expect(good(freeSlot(env.store, grant, limit))).toEqual({ freed: false });
     good(releaseClaim(env.store, grant, limit));
     expect(withSlot(env, T0 + MIN, OWNER_B)).toMatchObject({ ok: false, error: { code: 'CURATION_SLOT_LIMIT' } });
@@ -1560,7 +1563,7 @@ describe('model slots (TP-76)', () => {
     good(withSlot(env, T0));
 
     expect(freeSlot(env.store, { token: OWNER_B, generation: 1 }, limit)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
-    expect(markSlotUsed(env.store, { token: OWNER_B, generation: 1 }, limit, { nowMs: T0 }, { mode: 'extract', keys: ['a-batch'] })).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
+    expect(markSlotUsed(env.store, { token: OWNER_B, generation: 1 }, limit, { nowMs: T0 }, EXTRACT_WORK)).toMatchObject({ ok: false, error: { code: 'CURATION_STALE' } });
     expect(rows(env, 'SELECT state FROM slots')).toEqual([{ state: 'reserved' }]);
   });
 
@@ -1635,7 +1638,7 @@ describe('claim bookkeeping and the revision fence (TP-71)', () => {
     const grant = good(claim(env, { reserveSlot: true }));
     const packedAt = good(readSnapshot(env.store, { deadline: limit })).identity.revision;
     for (const step of [1, 2, 3]) good(beat(env, grant.token, T0 + step * 30_000));
-    good(markSlotUsed(env.store, grant, limit, { nowMs: T0 }, { mode: 'extract', keys: ['a-batch'] }));
+    good(markSlotUsed(env.store, grant, limit, { nowMs: T0 }, EXTRACT_WORK));
     good(advanceSpawnStamp(second(env), { nowMs: T0 + 5, generation: 1, expectedStampMs: 0, bypassWindow: false }, limit));
     const guard: WriteGuard = { generation: 1, claimToken: grant.token, storeRevision: packedAt, noPendingPurge: true };
 
@@ -1688,4 +1691,36 @@ it('counts, refunds and removes attempts without changing a different mode', asy
     return storeFns.readAttempt(tx, 'review', 'note');
   });
   expect(result).toEqual(ok(null));
+});
+
+it('saves the latest extract range and restores the previous range on refund', async () => {
+  const { addAttempt, readAttempt, takeBackAttempt } = await import('../src/shell/store.js');
+  const { store } = setup();
+  const key = `${sid(1)}#1`;
+  const first = [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userEvents: 2 }];
+  const next = [{ sessionId: sid(1), fromSeq: 1, toSeq: 3, userEvents: 3 }];
+  good(withTx(store, { mode: 'write', deadline: limit }, tx => {
+    good(addAttempt(tx, 'extract', key, T0, first));
+    good(addAttempt(tx, 'extract', key, T0 + 1, next));
+    expect(good(readAttempt(tx, 'extract', key))).toMatchObject({ count: 2, ranges: next });
+    good(takeBackAttempt(tx, 'extract', key, T0 + 2, first));
+    expect(good(readAttempt(tx, 'extract', key))).toMatchObject({ count: 1, ranges: first });
+    return ok(undefined);
+  }));
+});
+
+it.each([
+  ['non-object entries', ['invalid']],
+  ['unknown fields', [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userEvents: 1, extra: 'invalid' }]],
+  ['reversed bounds', [{ sessionId: sid(1), fromSeq: 2, toSeq: 1, userEvents: 1 }]],
+  ['a duplicate session', Array.from({ length: 2 }, () => ({ sessionId: sid(1), fromSeq: 1, toSeq: 2, userEvents: 1 }))],
+])('refuses a stored attempt with %s', async (_, ranges) => {
+  const { readAttempt } = await import('../src/shell/store.js');
+  const { store } = setup();
+  const key = `${sid(1)}#1`;
+  const result = withTx(store, { mode: 'write', deadline: limit }, tx => {
+    tx.run("INSERT INTO attempts (mode, key, count, updated_ms, ranges) VALUES ('extract', ?, 1, ?, ?)", key, T0, JSON.stringify(ranges));
+    return readAttempt(tx, 'extract', key);
+  });
+  expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_STORE_FOREIGN' } });
 });

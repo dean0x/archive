@@ -4,7 +4,7 @@ import { readConsent, recheckProject, standaloneWorkerProject } from '@internal/
 import { NAMES, err, isOtherAgent, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
-import type { CheckReply, ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
+import type { CheckReply, ContextItem, PackEntry, PackedBatch, RunMode, SessionRange } from '../core/curator-io.js';
 import { isEligible } from '../core/rules.js';
 import type { SourceGroup } from '../core/rules.js';
 import { hasSecretText } from '../core/text.js';
@@ -16,8 +16,8 @@ import type { Runner } from '../core/runners.js';
 import { parseItemId } from '../core/schema.js';
 import type { CuratorDelta, ItemId } from '../core/schema.js';
 import {
-  MAX_CHECK_ITEMS, MAX_REVIEW_RESOLVES, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, isWeak, maintenanceDue,
-  modelGate, PARK_AFTER_FAILURES, recordFailure, recordPaidFailure, reviewDue,
+  MAX_CHECK_ITEMS, MAX_REVIEW_RESOLVES, REVIEW_SOURCES_PER_ITEM, advanceDelivery, decideTrigger, failureKindOf, isWeak, maintenanceDue,
+  modelGate, recordFailure, recordPaidFailure, reviewDue,
 } from '../core/schedule.js';
 import type { FailureKind, FailureState } from '../core/schedule.js';
 import type { CallCode } from './call-history.js';
@@ -322,12 +322,29 @@ function cursorsOf(job: Job): CursorMoves {
   };
 }
 
+/** Pass only the last charged ranges. A later scan measures text after these positions. */
+function passChargedRanges(run: Run, ranges: readonly SessionRange[]): ShellResult<CursorMoves> {
+  const current = positionsOf(run, ranges.map(range => range.sessionId));
+  if (!current.ok) return current;
+  const sessions: SessionMove[] = [];
+  for (const range of ranges) {
+    const position = current.value.get(range.sessionId) ?? { scanSeq: 0, deliverSeq: 0, userEvents: 0 };
+    if (position.deliverSeq >= range.toSeq) continue;
+    if (position.deliverSeq >= range.fromSeq) return curationErr('CURATION_CURSOR');
+    const next = advanceDelivery(position, range);
+    if (!next.ok) return next;
+    sessions.push({ sessionId: range.sessionId, ...next.value, chars: 0, oldestMs: null });
+  }
+  return ok({ sessions });
+}
+
 /**
  * An unpaid fault backs off without parking. A paid fault uses the work's durable count.
  * A weak pack parks on its first paid fault. A busy or stale code records nothing.
  */
 function recordRunFailure(
-  held: Held, snapshot: StoreSnapshot, code: string, job: Job | undefined, ofRunner = false, spent = false,
+  held: Held, snapshot: StoreSnapshot, code: string, job: Job | undefined, ofRunner = false,
+  spent?: { readonly count: number; readonly ranges?: readonly SessionRange[] },
 ): WorkerOutcome {
   const { run } = held;
   logCode(run, code);
@@ -338,9 +355,9 @@ function recordRunFailure(
   const prior = failureState(snapshot);
   const part = job?.reviewPart;
   const key = held.charge?.work.keys[0] ?? (part === undefined ? job?.batch.key ?? null : reviewAttemptKey(part));
-  const tries = spent ? PARK_AFTER_FAILURES : held.charge?.count;
+  const tries = spent?.count ?? held.charge?.count;
   const next = tries !== undefined && key !== null
-    ? ok(recordPaidFailure(prior, key, tries, nowMs, isWeak(job?.batch.class ?? null) && (ofRunner || spent || kind === 'batch')))
+    ? ok(recordPaidFailure(prior, key, tries, nowMs, isWeak(job?.batch.class ?? null) && (ofRunner || spent !== undefined || kind === 'batch')))
     : recordFailure(prior, 'environment', null, nowMs);
   if (!next.ok) return outcome('failed', code);
   const { state, park } = next.value;
@@ -348,12 +365,16 @@ function recordRunFailure(
     failureCount: state.failureCount, failureKey: state.failureKey, backoffUntilMs: state.backoffUntilMs,
   };
   const parking = park && job?.mode === 'extract' ? job : undefined;
+  const ranges = spent?.ranges;
+  const cursors = ranges === undefined ? ok(parking === undefined ? {} : cursorsOf(parking)) : passChargedRanges(run, ranges);
+  if (!cursors.ok) return outcome('failed', cursors.error.code);
   const plan: CommitPlan = {
-    nowMs, guard: guardOf(held, job === undefined ? {} : { storeRevision: job.revision }), budget,
+    nowMs, guard: guardOf(held, job === undefined ? {} : { storeRevision: job.revision, noPendingPurge: ranges !== undefined }), budget,
     ...(ofRunner ? { runnerWait: kind === 'environment' ? code : null } : {}),
     ...(parking === undefined ? {} : {
-      cursors: cursorsOf(parking),
-      parked: parking.batch.ranges.slice(0, MAX_PARKED).map(({ sessionId, fromSeq, toSeq }) => ({ sessionId, fromSeq, toSeq, code })),
+      cursors: cursors.value,
+      parked: (ranges ?? parking.batch.ranges).slice(0, MAX_PARKED)
+        .map(({ sessionId, fromSeq, toSeq }) => ({ sessionId, fromSeq, toSeq, code })),
     }),
   };
   const written = park && part !== undefined && job !== undefined
@@ -423,14 +444,16 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   const { deps, control, store } = run;
   const key = job.reviewPart === undefined ? job.batch.key : reviewAttemptKey(job.reviewPart);
   if (key === null) return recordRunFailure(held, snapshot, 'CURATION_SCHEMA', job);
-  const work = { mode: job.mode, keys: job.mode === 'check' ? [...job.batch.sentItemIds] : [key] } as const;
+  const work: AttemptWork = {
+    mode: job.mode, keys: job.mode === 'check' ? [...job.batch.sentItemIds] : [key],
+    ...(job.mode === 'extract' ? { ranges: job.batch.ranges } : {}),
+  };
   const spent = triesSpent(store, run.deadline(), work);
   if (!spent.ok) return recordRunFailure(held, snapshot, spent.error.code, job);
-  if (spent.value) return recordRunFailure(held, snapshot, 'CURATION_TRIES_SPENT', job, false, true);
+  if (spent.value !== null) return recordRunFailure(held, snapshot, 'CURATION_TRIES_SPENT', job, false, spent.value);
   const refund = (free = true): void => {
     if (held.charge === undefined) return;
-    const { previousSideRuns } = held.charge;
-    const returned = refundTry(store, { ...held.handle, isCurrent: run.isCurrent }, run.deadline(), work, deps.now(), previousSideRuns, free);
+    const returned = refundTry(store, { ...held.handle, isCurrent: run.isCurrent }, run.deadline(), work, deps.now(), held.charge, free);
     if (returned.ok) delete held.charge;
     else logCode(run, returned.error.code);
   };
@@ -454,7 +477,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
       if (!marked.ok) return marked;
       if (!marked.value.used) return curationErr('CURATION_STALE');
       held.used = true;
-      held.charge = { work, count: marked.value.count, previousSideRuns: marked.value.previousSideRuns };
+      held.charge = { work, ...marked.value };
       return run.isCurrent() ? ok(new Date(nowMs).toISOString()) : err('NOT_ACTIVE');
     },
     canRecord: run.isCurrent,
@@ -480,7 +503,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   if (!reply.ok) {
     if (withdrawn) return notStarted(held, job, 'sources-changed');
     const { code } = reply.error;
-    return recordRunFailure(held, snapshot, code, job, true, code === 'CURATION_TRIES_SPENT');
+    return recordRunFailure(held, snapshot, code, job, true);
   }
   if (job.mode === 'check' && 'mode' in reply.value) return commitCheckReply(held, snapshot, job, reply.value);
   if (job.mode === 'check' || 'mode' in reply.value) return recordRunFailure(held, snapshot, 'CURATION_SCHEMA', job);

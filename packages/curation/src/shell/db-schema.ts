@@ -15,6 +15,8 @@ const SOURCE = `
   seq INTEGER NOT NULL CHECK (seq >= 0),
   gone INTEGER NOT NULL DEFAULT 0 CHECK (gone IN (0, 1))`;
 
+export const MAX_ATTEMPT_RANGES_JSON = 3_200;
+
 export const SCHEMA_1: readonly string[] = [
   `CREATE TABLE identity (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -221,6 +223,8 @@ export const SCHEMA_2: readonly string[] = [
   key TEXT NOT NULL CHECK (length(key) BETWEEN 1 AND 128),
   count INTEGER NOT NULL CHECK (count >= 1),
   updated_ms INTEGER NOT NULL CHECK (updated_ms >= 0),
+  ranges TEXT CHECK (ranges IS NULL OR (length(ranges) <= ${MAX_ATTEMPT_RANGES_JSON} AND json_valid(ranges))),
+  CHECK ((mode = 'extract') = (ranges IS NOT NULL)),
   PRIMARY KEY (mode, key)
 ) STRICT, WITHOUT ROWID`,
 ];

@@ -229,6 +229,10 @@ export function purgeCopies(
     tx.run('DELETE FROM signal_keys WHERE session_id = ?', session);
     tx.run('DELETE FROM signals WHERE session_id = ?', session);
     clearWorkKeys(tx, session);
+    // The batch key may name a different session.
+    tx.run(`DELETE FROM attempts WHERE ranges IS NOT NULL AND EXISTS (
+      SELECT 1 FROM json_each(attempts.ranges) AS range WHERE CASE range.type WHEN 'object' THEN range.value ->> '$.sessionId' END = ?
+    )`, session);
     tx.run('DELETE FROM session_scan WHERE session_id = ?', session);
     tx.run('DELETE FROM parked_batches WHERE session_id = ?', session);
   }

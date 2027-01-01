@@ -3,6 +3,7 @@ import type { Consent } from '@internal/archive';
 import { join } from 'node:path';
 import { ERROR_CODES, NAMES, err, ok, parseSessionId } from '@internal/contract';
 import type { Citation, ProjectId, SessionId } from '@internal/contract';
+import type { SessionRange } from '../core/curator-io.js';
 import { CURATION_ERROR_CODES, ambiguousItem, curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { ItemCitation, Listing, ParkedView, StateCount } from '../core/report.js';
@@ -11,10 +12,11 @@ import {
   MAX_SOURCE_SESSIONS, REVIEW_OP_PREFIX, applyLook, applyUserAction, approveCandidate, checkTransition, freeActivePlace, withinCaps,
 } from '../core/rules.js';
 import type { Approval, ItemCounts, ItemLook, ItemSource, ItemState, LookVerdict, ReplacementCheck, RuleItem } from '../core/rules.js';
-import { MAX_CHECK_ITEMS, crossedReviewThreshold } from '../core/schedule.js';
+import { MAX_CHECK_ITEMS, MAX_EVENT_READS, crossedReviewThreshold } from '../core/schedule.js';
 import { ITEM_CODE_LENGTH, ITEM_TYPES, MAX_DELTA_CITATIONS, isItemCode, itemCountsByType, parseItemId } from '../core/schema.js';
 import type { ItemFields, ItemId, ItemRef, ItemType } from '../core/schema.js';
 import type { PendingText } from '../core/session-entries.js';
+import { MAX_ATTEMPT_RANGES_JSON } from './db-schema.js';
 import { STORE_FILE, withTx } from './db.js';
 import { inspectLeaf } from './fsguard.js';
 import { clearKeptRows } from './kept-rows.js';
@@ -315,33 +317,84 @@ const MAX_ATTEMPT_KEY = 128;
 interface Attempt {
   readonly count: number;
   readonly updatedMs: number;
+  readonly ranges?: readonly SessionRange[];
 }
 
 function validAttemptKey(mode: AttemptMode, key: string): boolean {
   return ATTEMPT_MODES.includes(mode) && key.length > 0 && key.length <= MAX_ATTEMPT_KEY && !key.includes('\0');
 }
 
+function isNonnegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function attemptRanges(value: unknown): readonly SessionRange[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_EVENT_READS) return undefined;
+  const ranges: SessionRange[] = [];
+  const seen = new Set<SessionId>();
+  for (const range of value as readonly unknown[]) {
+    if (typeof range !== 'object' || range === null || Object.keys(range).length !== 4 ||
+      !('sessionId' in range && 'fromSeq' in range && 'toSeq' in range && 'userEvents' in range)) return undefined;
+    const { sessionId, fromSeq, toSeq, userEvents } = range;
+    const id = parseSessionId(sessionId);
+    if (!id.ok || seen.has(id.value) || !isNonnegativeInt(fromSeq) || !isNonnegativeInt(toSeq) || fromSeq > toSeq ||
+      !isNonnegativeInt(userEvents) || userEvents - 1 > toSeq - fromSeq) return undefined;
+    seen.add(id.value);
+    ranges.push({ sessionId: id.value, fromSeq, toSeq, userEvents });
+  }
+  return ranges;
+}
+
+function readAttemptRanges(json: string): readonly SessionRange[] | undefined {
+  if (json.length > MAX_ATTEMPT_RANGES_JSON) return undefined;
+  try {
+    return attemptRanges(JSON.parse(json));
+  } catch {
+    return undefined;
+  }
+}
+
+function writeAttemptRanges(mode: AttemptMode, ranges: readonly SessionRange[] | undefined): ShellResult<string | null> {
+  if (mode !== 'extract') return ranges === undefined ? ok(null) : err('BAD_INPUT');
+  const valid = attemptRanges(ranges);
+  if (valid === undefined) return err('BAD_INPUT');
+  const json = JSON.stringify(valid);
+  return json.length <= MAX_ATTEMPT_RANGES_JSON ? ok(json) : err('BAD_INPUT');
+}
+
 export function readAttempt(tx: ReadTx, mode: AttemptMode, key: string): ShellResult<Attempt | null> {
   if (!validAttemptKey(mode, key)) return err('BAD_INPUT');
-  const row = tx.get('SELECT count, updated_ms FROM attempts WHERE mode = ? AND key = ?', mode, key);
+  const row = tx.get('SELECT count, updated_ms, ranges FROM attempts WHERE mode = ? AND key = ?', mode, key);
   if (row === undefined) return ok(null);
   const count = int(row, 'count');
   const updatedMs = int(row, 'updated_ms');
-  return count === undefined || count < 1 || updatedMs === undefined ? damaged() : ok(Object.freeze({ count, updatedMs }));
+  if (count === undefined || count < 1 || updatedMs === undefined) return damaged();
+  if (mode !== 'extract') return row.ranges === null ? ok(Object.freeze({ count, updatedMs })) : damaged();
+  const ranges = typeof row.ranges === 'string' ? readAttemptRanges(row.ranges) : undefined;
+  return ranges === undefined ? damaged() : ok(Object.freeze({ count, updatedMs, ranges }));
 }
 
-export function addAttempt(tx: WriteTx, mode: AttemptMode, key: string, nowMs: number): ShellResult<void> {
+export function addAttempt(
+  tx: WriteTx, mode: AttemptMode, key: string, nowMs: number, ranges?: readonly SessionRange[],
+): ShellResult<void> {
   if (!validAttemptKey(mode, key) || !Number.isSafeInteger(nowMs) || nowMs < 0) return err('BAD_INPUT');
-  tx.run(`INSERT INTO attempts (mode, key, count, updated_ms) VALUES (?, ?, 1, ?)
-    ON CONFLICT (mode, key) DO UPDATE SET count = attempts.count + 1, updated_ms = excluded.updated_ms`, mode, key, nowMs);
+  const json = writeAttemptRanges(mode, ranges);
+  if (!json.ok) return json;
+  tx.run(`INSERT INTO attempts (mode, key, count, updated_ms, ranges) VALUES (?, ?, 1, ?, ?)
+    ON CONFLICT (mode, key) DO UPDATE SET count = attempts.count + 1, updated_ms = excluded.updated_ms,
+      ranges = excluded.ranges`, mode, key, nowMs, json.value);
   return ok(undefined);
 }
 
-export function takeBackAttempt(tx: WriteTx, mode: AttemptMode, key: string, nowMs: number): ShellResult<void> {
+export function takeBackAttempt(
+  tx: WriteTx, mode: AttemptMode, key: string, nowMs: number, previousRanges?: readonly SessionRange[],
+): ShellResult<void> {
   if (!validAttemptKey(mode, key) || !Number.isSafeInteger(nowMs) || nowMs < 0) return err('BAD_INPUT');
-  if (tx.run('DELETE FROM attempts WHERE mode = ? AND key = ? AND count = 1', mode, key).changes === 0) {
-    tx.run('UPDATE attempts SET count = count - 1, updated_ms = ? WHERE mode = ? AND key = ?', nowMs, mode, key);
-  }
+  if (tx.run('DELETE FROM attempts WHERE mode = ? AND key = ? AND count = 1', mode, key).changes !== 0) return ok(undefined);
+  const json = writeAttemptRanges(mode, previousRanges);
+  if (!json.ok) return json;
+  tx.run('UPDATE attempts SET count = count - 1, updated_ms = ?, ranges = ? WHERE mode = ? AND key = ?',
+    nowMs, json.value, mode, key);
   return ok(undefined);
 }
 

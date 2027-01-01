@@ -154,3 +154,24 @@ it('refunds a charge when the program does not start', async () => {
   expect(rig.snapshot().budgets.failureKey).toBeNull();
   expect(rig.raw(db => db.prepare('SELECT state FROM slots').all())).toEqual([{ state: 'freed' }]);
 });
+
+it('parks only the last charged range after a crash and sends new events on the next try', async () => {
+  const rig = createRig();
+  rig.seed(1, 6);
+  const session = sessionId(1);
+  for (const count of [1, 2, 3]) {
+    rig.script(hang().behaviour);
+    const pending = rig.go();
+    expect(attempts(rig)).toMatchObject([{ count }]);
+    rig.timers.fire(WATCHDOG_MS);
+    expect(await pending).toMatchObject({ status: 'watchdog' });
+    rig.advance(HOUR);
+  }
+  rig.writer.capture(session, ['Remember the new rule.']);
+
+  expect(await rig.go()).toMatchObject({ reason: 'CURATION_TRIES_SPENT', parked: true });
+  expect(rig.raw(db => db.prepare('SELECT from_seq, to_seq FROM parked_batches').all())).toEqual([{ from_seq: 1, to_seq: 6 }]);
+  rig.advance(13 * HOUR);
+  expect(await rig.go()).toMatchObject({ status: 'committed' });
+  expect(rig.requests.slice(3).map(request => [...request.batch.batch.keys()])).toEqual([[`${session}#7`]]);
+});

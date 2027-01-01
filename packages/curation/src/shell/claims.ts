@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { err, ok } from '@internal/contract';
+import type { SessionRange } from '../core/curator-io.js';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { MAX_SLOTS_PER_WINDOW, PARK_AFTER_FAILURES, SLOT_DAY_MS, SPAWN_WINDOW_MS, within } from '../core/schedule.js';
@@ -202,44 +203,49 @@ const MAX_WORK_KEYS = 40;
 export interface AttemptWork {
   readonly mode: AttemptMode;
   readonly keys: readonly string[];
+  readonly ranges?: readonly SessionRange[];
 }
+
+type AttemptCount = { readonly count: number; readonly ranges?: readonly SessionRange[] };
 
 export interface TryCharge {
   readonly count: number;
   readonly previousSideRuns: number;
+  readonly previousRanges?: readonly SessionRange[];
 }
 
-function countAttempts(tx: ReadTx, { mode, keys }: AttemptWork): ShellResult<number> {
-  if (keys.length < 1 || keys.length > MAX_WORK_KEYS || new Set(keys).size !== keys.length) return err('BAD_INPUT');
-  let max = 0;
+function countAttempts(tx: ReadTx, { mode, keys }: AttemptWork): ShellResult<AttemptCount> {
+  if (keys.length < 1 || keys.length > MAX_WORK_KEYS || new Set(keys).size !== keys.length ||
+      (mode === 'extract' && keys.length !== 1)) return err('BAD_INPUT');
+  let max: AttemptCount = { count: 0 };
   for (const key of keys) {
     const found = readAttempt(tx, mode, key);
     if (!found.ok) return found;
-    max = Math.max(max, found.value?.count ?? 0);
+    if (found.value !== null && found.value.count > max.count) max = found.value;
   }
   return ok(max);
 }
 
-export function triesSpent(store: Store, deadline: StoreDeadline, work: AttemptWork): ShellResult<boolean> {
+export function triesSpent(store: Store, deadline: StoreDeadline, work: AttemptWork): ShellResult<AttemptCount | null> {
   return withTx(store, { mode: 'read', deadline }, tx => {
-    const count = countAttempts(tx, work);
-    return count.ok ? ok(count.value >= PARK_AFTER_FAILURES) : count;
+    const attempt = countAttempts(tx, work);
+    return attempt.ok ? ok(attempt.value.count >= PARK_AFTER_FAILURES ? attempt.value : null) : attempt;
   });
 }
 
 /** Return a charge once. A used slot may still count in the daily report. */
 export function refundTry(
   store: Store, handle: ClaimHandle, deadline: StoreDeadline,
-  work: AttemptWork, nowMs: number, previousSideRuns: number, free: boolean,
+  work: AttemptWork, nowMs: number, charge: TryCharge, free: boolean,
 ): ShellResult<void> {
   return asOwner(store, handle, deadline, tx => {
     const count = countAttempts(tx, work);
     if (!count.ok) return count;
     for (const key of work.keys) {
-      const taken = takeBackAttempt(tx, work.mode, key, nowMs);
+      const taken = takeBackAttempt(tx, work.mode, key, nowMs, charge.previousRanges);
       if (!taken.ok) return taken;
     }
-    tx.run('UPDATE budgets SET side_runs = ? WHERE id = 1', previousSideRuns);
+    tx.run('UPDATE budgets SET side_runs = ? WHERE id = 1', charge.previousSideRuns);
     if (free) tx.run("UPDATE slots SET state = 'freed' WHERE token = ? AND state = 'used'", handle.token);
     return ok(undefined);
   });
@@ -270,19 +276,21 @@ export function markSlotUsed(
     if (!windows.ok) return windows;
     const count = countAttempts(tx, work);
     if (!count.ok) return count;
-    if (count.value >= PARK_AFTER_FAILURES) return curationErr('CURATION_TRIES_SPENT');
+    if (count.value.count >= PARK_AFTER_FAILURES) return curationErr('CURATION_TRIES_SPENT');
     const budgets = readBudgets(tx);
     if (!budgets.ok) return budgets;
     const used = tx.run(`UPDATE slots SET state = 'used', reserved_ms = ? WHERE token = ? AND state = 'reserved'`,
       nowMs, handle.token).changes === 1;
     if (!used) return ok({ used: false });
     for (const key of work.keys) {
-      const added = addAttempt(tx, work.mode, key, nowMs);
+      const added = addAttempt(tx, work.mode, key, nowMs, work.ranges);
       if (!added.ok) return added;
     }
     const previousSideRuns = budgets.value.sideRuns;
     tx.run('UPDATE budgets SET side_runs = ? WHERE id = 1', work.mode === 'extract' ? 0 : Math.min(previousSideRuns + 1, 2));
-    return ok({ used: true, count: count.value + 1, previousSideRuns });
+    const { ranges: previousRanges } = count.value;
+    return ok({ used: true, count: count.value.count + 1, previousSideRuns,
+      ...(previousRanges === undefined ? {} : { previousRanges }) });
   });
 }
 
