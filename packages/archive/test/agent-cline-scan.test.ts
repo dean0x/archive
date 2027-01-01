@@ -333,27 +333,30 @@ describe('a copy of a Cline session', () => {
       expect(everything().includes(VALUE)).toBe(!forgotten);
     });
 
-  it('reads a copy after its original, also when the original has to be read again', async () => {
-    original();
-    copy();
-    let failures = 1;
-    const once_: AgentReader = {
-      ...reader(),
-      source: (session, key, owner) => {
-        if (session.id !== ORIGINAL || failures === 0) return reader().source(session, key, owner);
-        failures -= 1;
-        return err('CONCURRENT_CHANGE');
-      },
-    };
+  it.each<readonly [string, 'source' | 'rows']>([['source', 'source'], ['rows', 'rows']])(
+    'reads a copy after its original, also when the %s of the original have to be read again', async (_name, fails) => {
+      original();
+      copy();
+      let failures = 1;
+      const failingOnce: AgentReader = {
+        ...reader(),
+        source: (session, key, owner) => {
+          const made = reader().source(session, key, owner);
+          if (session.id !== ORIGINAL || failures === 0 || !made.ok) return made;
+          failures -= 1;
+          return fails === 'source' ? err('CONCURRENT_CHANGE')
+            : { ...made, value: { ...made.value, open: () => err('CONCURRENT_CHANGE') } };
+        },
+      };
 
-    await run({ readers: [once_] });
-    const early = stored(COPY);
-    await run({ readers: [once_] });
-    await run({ readers: [once_] });
+      await run({ readers: [failingOnce] });
+      const early = stored(COPY);
+      await run({ readers: [failingOnce] });
+      await run({ readers: [failingOnce] });
 
-    expect([early, texts(ORIGINAL).length, texts(COPY)])
-      .toEqual([false, 2, ['Invented prompt after the undo.']]);
-  });
+      expect([early, texts(ORIGINAL).length, texts(COPY)])
+        .toEqual([false, 2, ['Invented prompt after the undo.']]);
+    });
 
   it('loses no row when the original is read after the copy', async () => {
     copy();
