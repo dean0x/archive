@@ -11,6 +11,7 @@ This is the curation library of Archive 0.5.0. That version of the `archive` com
 
 - If `archive` stored sessions of these agents in the project, the curator also sends excerpts of them to the model through Claude Code. To leave an agent out, add its name to the field `off` in the file `archive/agents.json` in the store.
 - No message to these agents counts as typed by you. A message to OpenCode, Goose or Cline can support a note together with a second source. A message to Crush or Aider never does.
+- Curation does not log a missing capture record before the first capture.
 
 ## [0.4.0] - 2027-01-01
 

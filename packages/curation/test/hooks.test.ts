@@ -203,6 +203,20 @@ describe('the worker start', () => {
     });
   });
 
+  it.each([['Stop', TRIGGER_GAP], ['PostCompact', 1]] as const)(
+    'leaves %s quiet before the first capture and starts the worker after capture', (event, published) => {
+      const rig = makeRig();
+
+      expect.soft(rig.call(event)).toEqual(ok({}));
+      expect(rig.launches).toHaveLength(0);
+      expect(existsSync(hintPath(rig))).toBe(false);
+
+      setPublished(rig.project, published);
+      expect(rig.call(event)).toEqual(ok({}));
+      expect(rig.launches).toHaveLength(1);
+      expect(hintOf(rig)).toEqual({ v: 1, startedMs: T0, cursor: published });
+    });
+
   // TP-73
   describe('TP-73 starts a stop only at the cursor gap, and only outside the hint window', () => {
     it('does not start below the gap of five and writes no hint', () => {
@@ -278,10 +292,10 @@ describe('the worker start', () => {
       expect(rig.launches).toEqual([]);
     });
 
-    it('gives a code and starts nothing when the cursor cannot be read', () => {
+    it.each(['Stop', 'PostCompact'] as const)('gives a code at %s when the cursor cannot be read', event => {
       const rig = ready(TRIGGER_GAP, { archive: { ...hookArchive, currentCursor: () => err('IO_ERROR') } });
 
-      expect(rig.call('Stop')).toMatchObject({ ok: false, error: { code: 'IO_ERROR' } });
+      expect(rig.call(event)).toMatchObject({ ok: false, error: { code: 'IO_ERROR' } });
 
       expect(rig.launches).toEqual([]);
       expect(existsSync(hintPath(rig))).toBe(false);
