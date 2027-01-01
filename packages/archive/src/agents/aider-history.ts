@@ -42,8 +42,6 @@ const REASONING = /^\s*<(thinking-content-[0-9a-f]{1,64}|think)>/u;
 export interface SessionRange {
   /** The time of the start line, local and with no zone. */
   readonly stamp: string;
-  /** The count of the start lines with this time before this one. */
-  readonly occurrence: number;
   /** The bytes from the start line to the next one, or to the end of the file. */
   readonly from: number;
   readonly to: number;
@@ -70,13 +68,32 @@ export function sessionRanges(bytes: Buffer): readonly SessionRange[] {
     blank = empty;
     at = end + 1;
   }
-  const seen = new Map<string, number>();
   return starts.map(({ stamp, from }, at) => {
-    const occurrence = seen.get(stamp) ?? 0;
-    seen.set(stamp, occurrence + 1);
     const next = starts[at + 1];
-    return { stamp, occurrence, from, to: next?.from ?? bytes.length, closed: next !== undefined };
+    return { stamp, from, to: next?.from ?? bytes.length, closed: next !== undefined };
   });
+}
+
+/**
+ * The bytes of a session that name it: from its start line to the end of its first prompt block, or of the notice of a
+ * wish from a watched file, whichever comes first. `undefined` while the session has neither, or while the prompt block
+ * can still grow. It looks at the form of the lines only, never at the blocks of `readBlocks`: an id is stored, so a
+ * later change of the parser must not move this end.
+ */
+export function sessionHead(bytes: Buffer, closed: boolean): Buffer | undefined {
+  let blank = false;
+  let prompt: number | undefined;
+  for (let at = 0; at < bytes.length;) {
+    const end = bytes.indexOf(10, at);
+    if (end < 0) break;
+    const line = bytes.toString('utf8', at, end).replace(/\r$/u, '');
+    if (prompt !== undefined && !isPrompt(line)) return bytes.subarray(0, prompt);
+    if (prompt !== undefined || (blank && isPrompt(line))) prompt = end + 1;
+    else if (ends(line) && line.trimEnd() === WATCHED_WISH) return bytes.subarray(0, end + 1);
+    blank = line === '';
+    at = end + 1;
+  }
+  return closed && prompt !== undefined ? bytes.subarray(0, prompt) : undefined;
 }
 
 /** One block of a session that is kept. `turn` counts the prompt blocks before it, also the ones that are dropped. */

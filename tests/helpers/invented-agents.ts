@@ -3,7 +3,9 @@
 import { join } from 'node:path';
 import { parseAgentKey } from '@internal/contract';
 import type { AgentKey } from '@internal/contract';
-import { aiderAnswer, aiderNotice, aiderPrompt, aiderSession, aiderTokens, writeHistory } from './agent-aider.js';
+import {
+  HISTORY_FILE, aiderAnswer, aiderNotice, aiderPrompt, aiderSession, aiderTokens, writeHistory,
+} from './agent-aider.js';
 import {
   clineAnswer, clineCall, clinePrompt, clineResult, clineText, writeCline, writeDocument,
 } from './agent-cline.js';
@@ -21,8 +23,13 @@ export interface InventedAgent {
   readonly agent: AgentKey;
   /** The variables that point the reader at the sessions. */
   readonly env: Readonly<Record<string, string>>;
-  /** Add a session of the work folder and give the id that the archive knows it by. Aider has no subagent. */
+  /**
+   * Add a session of the work folder and give the id that the archive knows it by. Aider has no subagent, and its id
+   * comes with its first prompt, so it gives the start time, which its id begins with.
+   */
   add(session: string, start: Start): string;
+  /** For Aider: the history files that hold the added sessions, from which the reader gives the ids. */
+  readonly histories?: () => readonly string[];
   /** A prompt of the person. */
   prompt(session: string, words: string): void;
   answer(session: string, words: string): void;
@@ -169,8 +176,9 @@ function aiderAgent(): InventedAgent {
       folders.set(session, folder);
       latest.set(folder, session);
       writeHistory(folder, aiderSession([], stamp));
-      return `/${stamp}/0`;
+      return stamp;
     },
+    histories: () => [...latest.keys()].map(folder => join(folder, HISTORY_FILE)),
     prompt: (session, words) => write(session, aiderPrompt(words)),
     answer,
     readFile: (session, file, text) => answer(session, `${file}\n\`\`\`\n${text}\n\`\`\``),

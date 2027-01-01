@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
-  existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync,
-  utimesSync, writeFileSync,
+  chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync,
+  truncateSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -166,8 +166,15 @@ describe('a key in a line that the reader keeps', () => {
   });
 });
 
-const idOf = (native = '/2026-12-29 09:00:00/0'): SessionId => unwrap(sessionIdFor('reader', AIDER, native));
-const stored = (native?: string): boolean => findHeader(p, idOf(native)).ok;
+/** The stored session that started at this local time, or an id that no session has. A native id needs the store key. */
+const idOf = (time = AIDER_TIME): SessionId => {
+  const startedAt = new Date(time.replace(' ', 'T')).toISOString();
+  return unwrap(scanAllHeaders(p)).find(header => header.started_at === startedAt)?.session_id ??
+    unwrap(sessionIdFor('reader', AIDER, 'not stored'));
+};
+/** The stored session that holds this text. */
+const holding = (text: string): SessionId => ids().find(id => said(id).includes(text)) as SessionId;
+const stored = (time?: string): boolean => findHeader(p, idOf(time)).ok;
 const events = (id = idOf()): ArchiveEvent[] => (findHeader(p, id).ok
   ? eventsFileText(p, id).split('\n').slice(0, -1).map(line => JSON.parse(line) as ArchiveEvent) : []);
 const said = (id = idOf()): string[] => events(id).map(event => event.text);
@@ -202,14 +209,15 @@ describe('the scan of an Aider history', () => {
     const one = await run({ readers: [watched()] });
     const two = await run({ readers: [watched()] });
 
-    expect([one.added, two.added, asked]).toEqual([4, 0, ['/2026-12-29 09:10:00/0', '/2026-12-29 09:00:00/0']]);
+    const times = (): string[] => asked.map(id => id.slice(0, AIDER_TIME.length));
+    expect([one.added, two.added, times()]).toEqual([4, 0, ['2026-12-29 09:10:00', '2026-12-29 09:00:00']]);
     // The archive writes nothing to the file.
     expect([statSync(history()).mtimeMs, readFileSync(history(), 'utf8')]).toEqual([0, first + next]);
 
     asked = [];
     writeHistory(p.root, aiderTurn('Invented third.', 'Invented third answer.'));
 
-    expect([(await run({ readers: [watched()] })).added, asked]).toEqual([2, ['/2026-12-29 09:10:00/0']]);
+    expect([(await run({ readers: [watched()] })).added, times()]).toEqual([2, ['2026-12-29 09:10:00']]);
     expect([side().undone, one.agents['aider']?.stored]).toEqual([[], 2]);
   });
 
@@ -243,7 +251,11 @@ describe('the scan of an Aider history', () => {
     ]) + aiderSession([aiderTurn('/ask why', 'Four.')], '2026-12-29 09:10:00'));
     writeFileSync(history(), whole);
     await run();
-    const once = held();
+    // Each store has a key of its own, so the ids of two stores differ.
+    const content = (): string[] => (held() as { id: string }[]).map(({ id: _, ...rest }) => JSON.stringify(rest)).toSorted();
+    const once = content();
+    const marks = (): unknown => ids().map(id => side(id).undone);
+    expect(marks()).toEqual([[], []]);
     rmSync(p.root, { recursive: true, force: true });
     p = unwrap(checkActiveProject(installedRoot(true)));
     unwrap(repairAtStart(p));
@@ -255,8 +267,8 @@ describe('the scan of an Aider history', () => {
       await run();
     }
 
-    expect(held()).toEqual(once);
-    expect((once as { undone: unknown[] }[]).map(session => session.undone)).toEqual([[], []]);
+    expect(content()).toEqual(once);
+    expect(marks()).toEqual([[], []]);
     expect(said().length).toBeGreaterThan(4);
   });
 
@@ -298,7 +310,7 @@ describe('the scan of an Aider history', () => {
     await run();
 
     expect(said()).toEqual(['Invented request.', 'Invented answer.', 'Invented other answer.']);
-    expect([side().undone, said(idOf('/2026-12-29 09:10:00/0')), side(idOf('/2026-12-29 09:10:00/0')).undone])
+    expect([side().undone, said(idOf('2026-12-29 09:10:00')), side(idOf('2026-12-29 09:10:00')).undone])
       .toEqual([[[2, 2]], ['Invented next.', 'Invented next answer.'], []]);
   });
 
@@ -329,7 +341,7 @@ describe('the scan of an Aider history', () => {
 
     await run();
 
-    expect([stored(), said(idOf('/2026-12-29 09:10:00/0')).length]).toEqual([false, 4]);
+    expect([stored(), said(idOf('2026-12-29 09:10:00')).length]).toEqual([false, 4]);
   });
 
   it('stores no value of the env file from an answer', async () => {
@@ -368,7 +380,7 @@ describe('the work folders of an Aider project', () => {
     runGit(p.root, ['worktree', 'remove', '--force', tree]);
     const after = await run();
 
-    expect([(before as unknown[]).length, after.added, said(idOf('tree/2026-12-29 09:00:00/0'))])
+    expect([(before as unknown[]).length, after.added, said(holding('Invented other.'))])
       .toEqual([2, 0, ['Invented other.', 'Invented other answer.']]);
     expect(held()).toEqual(before);
   });
@@ -384,29 +396,122 @@ describe('the work folders of an Aider project', () => {
     expect([ids(), report.agents['aider']?.stored]).toEqual([[idOf()], 1]);
   });
 
-  // With the main file gone, the copy has an id of its own. Then the held list of `forget` stops it, which knows a
-  // session by two prompts in a row, each of 20 characters or more.
-  it.each<readonly [string, () => void]>([
-    ['beside the file of the main checkout', () => undefined],
-    ['with the file of the main checkout gone', () => rmSync(history())],
-  ])('does not bring a forgotten session back from a copy of the file in another work folder, %s', async (_name, then) => {
-    const two = aiderSession([
-      aiderTurn('Invented first long request.', 'Invented first answer.'),
-      aiderTurn('Invented second long request.', 'Invented second answer.'),
-    ]);
-    writeHistory(p.root, two);
+  const long = aiderSession([
+    aiderTurn('Invented first long request.', 'Invented first answer.'),
+    aiderTurn('Invented second long request.', 'Invented second answer.'),
+  ]);
+  /** Fewer than two long prompts, so the held list of `forget` can not know it: only its id stops it. */
+  const short = aiderSession([aiderTurn('Invented first.', 'Invented second answer.')]);
+  const gone = (): void => rmSync(history());
+
+  it.each<readonly [string, string, () => void]>([
+    ['beside the file of the main checkout', long, () => undefined],
+    ['with the file of the main checkout gone', long, gone],
+    ['with one short prompt and the file of the main checkout gone', short, gone],
+  ])('does not bring a forgotten session back from a copy of the file in another work folder, %s', async (_name, text, then) => {
+    writeHistory(p.root, text);
     await run();
-    expect(said()).toHaveLength(4);
+    expect(ids()).toHaveLength(1);
     unwrap(forgetSessions(p, [idOf()]));
     const tree = join(outside, 'tree');
     runGit(p.root, ['worktree', 'add', '--detach', tree]);
-    writeHistory(tree, two);
+    writeHistory(tree, text);
     then();
 
     await run();
 
     expect([ids(), everything().includes('Invented first'), everything().includes('Invented second')])
       .toEqual([[], false, false]);
+  });
+
+  const addTree = (name = 'tree'): string => {
+    const tree = join(outside, name);
+    runGit(p.root, ['worktree', 'add', '--detach', tree]);
+    return tree;
+  };
+  const times = (words: string): number => ids().flatMap(id => said(id)).filter(text => text === words).length;
+  const marks = (): unknown[] => ids().flatMap(id => side(id).undone);
+
+  it('stores nothing a second time after a move of a linked work folder', async () => {
+    const tree = addTree();
+    writeHistory(tree, first);
+    await run();
+    runGit(p.root, ['worktree', 'move', tree, join(outside, 'moved')]);
+
+    await run();
+
+    expect([times('Invented request.'), times('Invented answer.'), ids().length]).toEqual([1, 1, 1]);
+  });
+
+  it('does not bring a forgotten session back after a move of a linked work folder', async () => {
+    const tree = addTree();
+    writeHistory(tree, first);
+    await run();
+    unwrap(forgetSessions(p, ids()));
+    runGit(p.root, ['worktree', 'move', tree, join(outside, 'moved')]);
+
+    await run();
+
+    expect(ids()).toEqual([]);
+  });
+
+  it('stores nothing a second time when the main file goes and a work folder has a copy of it', async () => {
+    const tree = addTree();
+    writeHistory(p.root, first);
+    writeHistory(tree, first);
+    await run();
+    expect(times('Invented request.')).toBe(1);
+    gone();
+
+    await run();
+
+    expect([times('Invented request.'), times('Invented answer.'), ids().length]).toEqual([1, 1, 1]);
+  });
+
+  it('stores a copy in two linked work folders one time', async () => {
+    writeHistory(addTree(), first);
+    writeHistory(addTree('second'), first);
+
+    await run();
+
+    expect([times('Invented request.'), times('Invented answer.'), ids().length]).toEqual([1, 1, 1]);
+  });
+
+  it('keeps two sessions of one second apart when a hand removes the first one', async () => {
+    const second = aiderSession([aiderTurn('Invented second request.', 'Invented second answer.')]);
+    writeHistory(p.root, first, second);
+    await run();
+    writeFileSync(history(), second);
+
+    await run();
+
+    expect([times('Invented second request.'), marks(), ids().length]).toEqual([1, [], 2]);
+  });
+
+  /** Store the main file and the file of a work folder, then look again while the main file can not be read. */
+  async function withoutMain(main: string, copy: string): Promise<void> {
+    const tree = addTree();
+    writeHistory(p.root, main);
+    writeHistory(tree, copy);
+    await run();
+    chmodSync(history(), 0o000);
+    // A changed copy gives a read of the session that it holds.
+    utimesSync(join(tree, HISTORY_FILE), new Date(), new Date());
+    await run();
+    chmodSync(history(), 0o600);
+    await run();
+  }
+
+  it('marks nothing and stores no row two times while the main file can not be read, with an older copy', async () => {
+    await withoutMain(aiderSession([turn, aiderTurn('Invented later.', 'Invented later answer.')]), first);
+
+    expect([times('Invented request.'), times('Invented later.'), marks(), ids().length]).toEqual([1, 1, [], 1]);
+  });
+
+  it('stores no row two times while the main file can not be read, with another text of the same second', async () => {
+    await withoutMain(first, aiderSession([aiderTurn('Invented request.', 'Invented other answer.')]));
+
+    expect([times('Invented answer.'), times('Invented other answer.'), marks(), ids().length]).toEqual([1, 1, [], 2]);
   });
 
   it('adds nothing after the main checkout got a new name', async () => {
@@ -495,7 +600,7 @@ describe('a history file that is not read', () => {
     let looked = 0;
     const spy: AgentReader = {
       ...reader,
-      list: (places, limits) => { looked += 1; return reader.list(places, limits); },
+      list: (places, limits, key) => { looked += 1; return reader.list(places, limits, key); },
       projectPlaces: (places, scope) => { looked += 1; return reader.projectPlaces!(places, scope); },
     };
     unwrap(coverNewAgents(p, 'hook', { table: AGENT_TABLE, clock: () => Date.parse(SINCE) }));
@@ -520,6 +625,6 @@ describe('the start of an Aider session and the decision', () => {
 
     const report = await run();
 
-    expect([stored(`/${older}/0`), stored(`/${newer}/0`), report.agents['aider']?.waiting]).toEqual([false, true, 1]);
+    expect([stored(older), stored(newer), report.agents['aider']?.waiting]).toEqual([false, true, 1]);
   });
 });

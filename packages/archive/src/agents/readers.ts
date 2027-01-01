@@ -97,7 +97,8 @@ export interface AgentReader {
   readonly agent: AgentKey;
   /** The `reader` of each source of this reader. A scan reads a stored session again when it changes. */
   readonly version: string;
-  list(places: readonly string[], limits: ListLimits): Result<Listing>;
+  /** `key` is the key of the store, for a reader whose ids hold a keyed digest. */
+  list(places: readonly string[], limits: ListLimits, key?: Buffer): Result<Listing>;
   head(session: ListedSession, key: Buffer): Result<SessionHead>;
   /** With `owner`, a reader of sessions that name their moves gives the rows of the project that reads. */
   source(session: ListedSession, key: Buffer, owner?: FolderOwner): Result<FormSource>;

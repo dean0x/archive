@@ -29,7 +29,7 @@ import {
 import { readCache, writeCache } from '../src/agents/cache.js';
 import { coverAllAgents } from '../src/agents/decision.js';
 import { sessionIdFor } from '../src/agents/identity.js';
-import { AGENT_READERS } from '../src/agents/readers.js';
+import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
 import type { AgentReader } from '../src/agents/readers.js';
 import * as scanModule from '../src/agents/scan.js';
 import { raiseWake, wakeRaised } from '../src/agents/wake.js';
@@ -915,6 +915,14 @@ const everything = (): string => Object.entries(snapshot(join(p.root, NAMES.data
   .map(([name, value]) => `${name}\n${value.startsWith('file ')
     ? Buffer.from(value.split(' ')[2] as string, 'base64').toString('latin1') : value}`)
   .join('\n');
+/** The native id of an added session now. An id of Aider needs the first prompt and the key of the store. */
+const nativeOf = (db: InventedAgent, added: string): string => {
+  if (db.histories === undefined) return added;
+  const reader = AGENT_READERS.find(one => one.agent === db.agent) as AgentReader;
+  const key = Buffer.from(unwrap(readState(p)).hmac_key, 'hex');
+  const { sessions } = unwrap(reader.list(db.histories(), LIST_LIMITS, key));
+  return sessions.find(session => session.id.startsWith(`${added}/`))?.id ?? added;
+};
 /** The header lines of the hits of a search. */
 const hitsOf = (query: string): string[] =>
   unwrap(search(p, { query })).split('\n').filter(line => line.startsWith('[') && line.endsWith(']') && line.includes('|'));
@@ -944,8 +952,8 @@ describe.each(AGENT_FORMS)('the whole way of a %s agent', form => {
     unwrap(coverAllAgents(p, { table: table(), clock: () => NOW }));
   };
   const work = () => run({ table: table() }, { ...env(), ...db.env });
-  const sessionOf = (native: string): SessionId => unwrap(sessionIdFor('reader', db.agent, native));
-  const known = (native: string): boolean => findHeader(p, sessionOf(native)).ok;
+  const sessionOf = (added: string): SessionId => unwrap(sessionIdFor('reader', db.agent, nativeOf(db, added)));
+  const known =(native: string): boolean => findHeader(p, sessionOf(native)).ok;
   const texts = (native: string): string[] => (known(native) ? storedEvents(p, sessionOf(native)).map(event => event.text) : []);
   const add = (name: string, at = AFTER, folder = p.root): string => db.add(name, { folder, at });
   const talk = (name: string, words: string): void => {
@@ -1114,15 +1122,16 @@ describe.each(['opencode-1', 'opencode-2'] as const)('the release table with ses
     sessions.push(unwrap(sessionIdFor('reader', unwrap(parseAgentKey('cline')), CLINE_SESSION)));
     // The database of Crush and the history of Aider are in the project.
     const inProject = (['crush', 'aider'] as const).map(agent => inventedAgent(agent, root));
-    for (const one of inProject) {
-      const native = one.add('ses_1', { folder: p.root, at: AFTER });
+    const added = inProject.map(one => {
+      const id = one.add('ses_1', { folder: p.root, at: AFTER });
       one.prompt('ses_1', `An invented request to ${one.agent}.`);
       one.answer('ses_1', 'An invented reply.');
-      sessions.push(unwrap(sessionIdFor('reader', one.agent, native)));
-    }
+      return [one, id] as const;
+    });
     const beside = () => [snapshot(root), snapshot(join(p.root, '.crush')), readFileSync(join(p.root, HISTORY_FILE), 'utf8')];
     const before = beside();
     unwrap(repairAtStart(p));
+    sessions.push(...added.map(([one, id]) => unwrap(sessionIdFor('reader', one.agent, nativeOf(one, id)))));
     unwrap(coverAllAgents(p, { table: AGENT_TABLE, clock: () => NOW }));
 
     await run({ table: AGENT_TABLE }, {

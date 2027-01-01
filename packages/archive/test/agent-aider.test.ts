@@ -48,11 +48,14 @@ function tree(name: string): string {
   writeFileSync(join(folder, '.git'), 'gitdir: invented\n');
   return folder;
 }
-const listing = (folders: readonly string[] = [root]): Listing =>
-  unwrap(reader().list(folders.map(history), LIST_LIMITS));
+const listing = (folders: readonly string[] = [root], key: Buffer = KEY): Listing =>
+  unwrap(reader().list(folders.map(history), LIST_LIMITS, key));
 const listed = (folders?: readonly string[]): readonly ListedSession[] =>
   listing(folders).sessions.toSorted((a, b) => (a.id < b.id ? -1 : 1));
 const ids = (folders?: readonly string[]): string[] => listed(folders).map(session => session.id);
+/** The time of each id, which is its part before the digest. */
+const stamps = (folders?: readonly string[]): string[] => ids(folders).map(id => id.slice(0, AIDER_TIME.length));
+const ID = /^2026-12-29 09:00:00\/[0-9a-f]{32}$/u;
 
 function read(session: ListedSession) {
   const source = unwrap(reader().source(session, KEY));
@@ -91,8 +94,7 @@ describe('the sessions of a history file', () => {
 
     const sessions = listed();
 
-    expect(sessions.map(session => session.id))
-      .toEqual(['/2026-12-29 09:00:00/0', '/2026-12-29 09:10:00/0']);
+    expect(stamps()).toEqual(['2026-12-29 09:00:00', '2026-12-29 09:10:00']);
     expect(textOf(told(read(sessions[0] as ListedSession).rows))).not.toContain('before the first start line');
     expect(told(read(sessions[1] as ListedSession).rows))
       .toEqual(['prompt claimed|Invented next request.', 'answer|Invented next answer.']);
@@ -106,25 +108,104 @@ describe('the sessions of a history file', () => {
       .toEqual(['prompt claimed|Invented request.\nAnd its second line.', 'answer|Invented answer.']);
   });
 
-  it('counts each start line of one time, also of a session that it does not list', () => {
-    const turn = [aiderTurn('Invented request.', 'Invented answer.')];
-    writeHistory(root, aiderSession(turn), aiderSession([]), aiderSession(turn));
+  const turn = aiderTurn('Invented request.', 'Invented answer.');
+  const one = aiderSession([turn]);
+  const otherAnswer = aiderSession([aiderTurn('Invented request.', 'Invented other answer.')]);
+  const longer = aiderSession([turn, aiderTurn('Invented more.', 'Invented more answer.')]);
 
-    expect(ids()).toEqual(['/2026-12-29 09:00:00/0', '/2026-12-29 09:00:00/2']);
+  it('names a session by its start time and a keyed digest, with no folder and no count', () => {
+    writeHistory(root, aiderSession([]), one);
+    const [id = ''] = ids();
+
+    expect(id).toMatch(ID);
+    expect(listing([root], Buffer.alloc(32, 1)).sessions[0]?.id).not.toBe(id);
+    expect(id).not.toContain('Invented');
   });
 
-  it('names a session of another work folder by its folder, and keeps each id when the main checkout moves', () => {
+  it('lists nothing with no key', () => {
+    writeHistory(root, one);
+
+    expect(reader().list([history()], LIST_LIMITS)).toEqual({ ok: false, error: expect.objectContaining({ code: 'BAD_INPUT' }) });
+  });
+
+  it('keeps each id when the main checkout and a work folder get another name', () => {
     const other = tree('feature-tree');
-    writeHistory(root, aiderSession([aiderTurn('Invented request.', 'Invented answer.')]));
+    writeHistory(root, one);
     writeHistory(other, aiderSession([aiderTurn('Invented other request.', 'Invented other answer.')]));
     const before = ids([other, root]);
 
     const moved = `${root}-renamed`;
     renameSync(root, moved);
     root = moved;
+    const renamed = join(outside, 'FEATURE-TREE');
+    renameSync(other, renamed);
 
-    expect(before).toEqual(['/2026-12-29 09:00:00/0', 'feature-tree/2026-12-29 09:00:00/0']);
-    expect(ids([root, other])).toEqual(before);
+    expect(before).toHaveLength(2);
+    expect(ids([root, renamed])).toEqual(before);
+  });
+
+  it.each([
+    ['a prompt', [aiderPrompt('Invented request.\nAnd its second line.'), aiderAnswer('Invented answer.'), aiderTokens()]],
+    ['a wish from a watched file', [aiderNotice('Processing your request...'), aiderAnswer('Invented answer.'), aiderTokens()]],
+  ])('keeps one id at each length of a file that grows, from %s', (_first, parts) => {
+    const whole = Buffer.from(aiderSession([...parts, aiderTurn('Invented next.', 'Invented next answer.')]));
+    const seen = new Set<string>();
+
+    for (let length = 1; length <= whole.length; length += 1) {
+      writeFileSync(history(), whole.subarray(0, length));
+      for (const id of ids()) seen.add(id);
+    }
+
+    expect([...seen]).toEqual(ids());
+    expect(seen.size).toBe(1);
+  });
+
+  it('gives two ids to two sessions of one second with one first prompt and other answers, in one file or two', () => {
+    const other = tree('feature-tree');
+    writeHistory(root, one);
+    const [first = ''] = ids();
+    writeHistory(other, otherAnswer);
+    const apart = ids([other, root]);
+
+    writeFileSync(history(), one + otherAnswer);
+
+    expect(new Set(apart).size).toBe(2);
+    expect(apart).toContain(first);
+    expect(ids()).toEqual(apart);
+  });
+
+  it('gives the id with no number to the session of the main checkout, then by the place in the file', () => {
+    const other = tree('feature-tree');
+    writeHistory(other, otherAnswer);
+    const [alone = ''] = ids([other]);
+    writeHistory(root, one);
+
+    const main = listing([other, root]).sessions.find(session => session.id === alone)?.files[0]?.path;
+
+    expect(main).toBe(history());
+  });
+
+  it.each([
+    ['in one file', one + longer, null],
+    ['with the longer one first', longer + one, null],
+    ['with empty lines at the end of the shorter one', `${one}\n\n\n${longer}`, null],
+    ['in two files, the shorter one in the main checkout', one, longer],
+    ['in two files, the longer one in the main checkout', longer, one],
+    ['with a cut last line in the shorter one', longer, one.slice(0, -20)],
+  ])('lists one session, the longer one, for a text that is the start of another one, %s', (_how, own, copy) => {
+    const other = tree('feature-tree');
+    writeHistory(root, own);
+    if (copy !== null) writeHistory(other, copy);
+    const alone = ((): string[] => {
+      const path = tree('alone-tree');
+      writeHistory(path, longer);
+      return ids([path]);
+    })();
+
+    const sessions = listed([root, other]);
+
+    expect(sessions.map(session => session.id)).toEqual(alone);
+    expect(told(read(sessions[0] as ListedSession).rows)).toContain('answer|Invented more answer.');
   });
 
   it('lists no session with no prompt and no answer', () => {
@@ -145,7 +226,7 @@ describe('the sessions of a history file', () => {
     writeHistory(root, own);
     writeHistory(other, copy);
 
-    expect(ids([root, other])).toEqual(['/2026-12-29 09:00:00/0']);
+    expect(stamps([root, other])).toEqual(['2026-12-29 09:00:00']);
   });
 
   it('lists both sessions of one second whose texts differ', () => {
@@ -188,7 +269,7 @@ describe('the sessions of a history file', () => {
     const source = read(session as ListedSession);
 
     expect(head).toEqual({
-      nativeId: '/2026-12-29 09:00:00/0', folder: root, startedAt: '2026-12-29T09:00:00.000Z', parents: [],
+      nativeId: expect.stringMatching(ID), folder: root, startedAt: '2026-12-29T09:00:00.000Z', parents: [],
     });
     expect(source.session).toMatchObject({
       folder: root, productVersion: '0.86.2', gitBranch: null, parent: null, copyOf: null,
@@ -243,8 +324,8 @@ describe('the sessions of a history file', () => {
 
     const found = listing([root, other]);
 
-    expect([found.unread, found.sessions.map(session => session.id)])
-      .toEqual(['INPUT_TOO_LARGE', ['feature-tree/2026-12-29 09:00:00/0']]);
+    expect([found.unread, found.sessions.map(session => session.files[0]?.path)])
+      .toEqual(['INPUT_TOO_LARGE', [history(other)]]);
   });
 
   it('lists nothing of another work folder while the file of the main checkout can not be read', () => {
@@ -262,9 +343,10 @@ describe('the sessions of a history file', () => {
     const turn = [aiderTurn('Invented request.', 'Invented answer.')];
     writeHistory(root, aiderSession(turn), aiderSession(turn, '2026-12-29 09:10:00'));
 
-    const found = unwrap(reader().list([history()], { ...LIST_LIMITS, files: 1 }));
+    const found = unwrap(reader().list([history()], { ...LIST_LIMITS, files: 1 }, KEY));
 
-    expect([found.limited, found.sessions.map(session => session.id)]).toEqual([true, ['/2026-12-29 09:10:00/0']]);
+    expect([found.limited, found.sessions.map(session => session.id.slice(0, AIDER_TIME.length))])
+      .toEqual([true, ['2026-12-29 09:10:00']]);
   });
 });
 

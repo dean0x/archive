@@ -74,7 +74,6 @@ The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOB
 - **Cline, original gone:** if Cline deletes an original before the archive stored text of its copy, the archive stores the whole copy. Then text can be there two times, and forgotten text can come back.
 - **Cline, copy first:** if the archive stores a copy before its original, the shared text is there two times.
 - **Crush:** if two databases hold the same session and one of them goes away, messages can get the mark "undone". Their text stays.
-- **Aider, after `archive forget`:** a forgotten session can come back if it has fewer than two long messages, if the history file of the main folder is gone, and if another worktree has a copy of it.
 - **Aider, two at a time:** two Aider programs in one folder write into one file. Their text can then mix.
 - **Aider, times:** the history has only the start time of a session, with no time zone. Each message gets that time.
 - **Aider, after an update:** west of UTC, a session from the first hours after the update can wait until you run `archive init`.

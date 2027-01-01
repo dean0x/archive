@@ -1,14 +1,15 @@
 import { createHash } from 'node:crypto';
 import { readSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { NAMES, err, ok } from '@internal/contract';
 import type { AgentKey, ErrorCode, Result } from '@internal/contract';
 import { statPath, withSourceHandle } from '../fsx.js';
-import { readBlocks, sessionRanges } from './aider-history.js';
+import { readBlocks, sessionHead, sessionRanges } from './aider-history.js';
 import type { AiderBlocks, SessionRange } from './aider-history.js';
 import { MAX_DOCUMENT_BYTES, documentRead, readStable } from './document.js';
 import type { FormRow, FormSource, ProjectPlaces, ProjectScope, Refusal } from './form.js';
+import { cacheDigest } from './identity.js';
 import { gitQuestions, realFolders } from './project-git.js';
 import type { GitQuestions } from './project-git.js';
 import type { ListLimits, ListedSession, Listing, SessionHead } from './readers.js';
@@ -21,10 +22,11 @@ import { withoutListedFences } from './rows.js';
  * file of another repository are not read, because anyone could give them to the person.
  */
 
-export const AIDER_READER = 'aider-1';
+export const AIDER_READER = 'aider-2';
 export const AIDER_HISTORY = '.aider.chat.history.md';
 /** A file that Aider writes during a read is read again at most this often. */
 const READ_TRIES = 3;
+const ID_LABEL = 'aider-session';
 
 const historyOf = (folder: string): string => join(folder, AIDER_HISTORY);
 
@@ -109,29 +111,55 @@ const startsWith = (bytes: Buffer, start: Buffer): boolean =>
 interface History {
   readonly path: string;
   readonly folder: string;
-  /** Empty for the main checkout, else the name of the work folder. A move of the main checkout changes no id. */
-  readonly label: string;
+  /** True for the main checkout. It only sets the order of the files: no id holds a folder. */
+  readonly main: boolean;
 }
 
 /** The main checkout holds the Git folder of the project. A linked work folder has a file in that place. */
 function historyAt(path: string): History {
   const folder = dirname(path);
   const git = statPath(join(folder, NAMES.gitDir));
-  return { path, folder, label: git.ok && git.value?.isDirectory() === true ? '' : basename(folder) };
+  return { path, folder, main: git.ok && git.value?.isDirectory() === true };
 }
 
 /** The main checkout first, then by path. */
-const inOrder = (a: History, b: History): number =>
-  Number(a.label !== '') - Number(b.label !== '') || (a.path < b.path ? -1 : 1);
+const inOrder = (a: History, b: History): number => Number(b.main) - Number(a.main) || (a.path < b.path ? -1 : 1);
 
-function sessionOf(file: History, range: SessionRange, bytes: Buffer): AiderSession | undefined {
+/** The text of one session where it was found. */
+interface Found {
+  readonly file: History;
+  readonly range: SessionRange;
+  readonly bytes: Buffer;
+}
+
+/** The text without the line ends after its last line. */
+function bare(bytes: Buffer): Buffer {
+  let end = bytes.length;
+  while (end > 0 && (bytes[end - 1] === 10 || bytes[end - 1] === 13)) end -= 1;
+  return bytes.subarray(0, end);
+}
+
+/** One text is the start of the other one: a copy, or the same session before it grew. */
+const isOneSession = (a: Buffer, b: Buffer): boolean => startsWith(a, bare(b)) || startsWith(b, bare(a));
+
+/**
+ * The id of a session: its start time and a keyed digest of the text that names it. It holds no folder and no place in
+ * a file, so a copy and a moved work folder give the same id. Only a text that differs from an earlier one with the
+ * same digest has its number in the digest too.
+ */
+function idOf(key: Buffer, stamp: string, head: Buffer, number: number): string {
+  const parts = [ID_LABEL, head.toString('base64'), ...(number === 0 ? [] : [String(number + 1)])];
+  return `${stamp}/${cacheDigest(key, parts)}`;
+}
+
+function sessionOf(id: string, { file, range, bytes }: Found): AiderSession | undefined {
   const times = startTimes(range.stamp);
   if (times === undefined) return undefined;
   const blocks = readBlocks(bytes, range.closed);
   if (!blocks.items.some(item => item.type === 'prompt' || item.type === 'answer')) return undefined;
   const digest = digestOf(bytes);
   return {
-    id: `${file.label}/${range.stamp}/${range.occurrence}`,
+    id,
     // A later start line closes the session, which gives its last blocks.
     files: [{
       path: file.path, name: 'main', place: file.path, size: bytes.length, mtimeMs: Date.parse(times.startedAt),
@@ -145,38 +173,43 @@ function sessionOf(file: History, range: SessionRange, bytes: Buffer): AiderSess
 }
 
 /**
- * The sessions of the history files, each file read one time. A copy of a session of the main checkout in another work
- * folder is not listed. A file that can not be read leaves the list with a part missing.
+ * The sessions of the history files, each file read one time. Texts with one id of which one is the start of the other
+ * are one session, and the longer one is listed. Texts that differ are each listed, in the order of their files and of
+ * their places in a file. A file that can not be read leaves the list with a part missing.
  */
-export function listAiderSessions(places: readonly string[], limits: ListLimits): Result<Listing> {
-  const sessions = new Map<string, AiderSession>();
-  /** The texts of the listed sessions of the main checkout, by the time of their start line. */
-  const main = new Map<string, Buffer[]>();
+export function listAiderSessions(places: readonly string[], limits: ListLimits, key?: Buffer): Result<Listing> {
+  if (key === undefined) return err('BAD_INPUT');
+  /** For each id of a first text: the texts that differ, in the order of their numbers. */
+  const named = new Map<string, { readonly head: Buffer; readonly texts: Found[] }>();
   let unread: ErrorCode | undefined;
   for (const file of places.map(historyAt).toSorted(inOrder)) {
     const read = readHistory(file.path);
     if (!read.ok) {
       unread = read.error.code;
-      // Without the file of the main checkout, a copy of it elsewhere can not be seen. A later round reads it, unless
-      // it is too large for each round.
-      if (file.label === '' && unread !== 'INPUT_TOO_LARGE') break;
+      // Without the file of the main checkout, another text of the same second would take the id of its session. A
+      // later round reads it, unless it is too large for each round.
+      if (file.main && unread !== 'INPUT_TOO_LARGE') break;
       continue;
     }
     const { bytes } = read.value;
     for (const range of sessionRanges(bytes)) {
-      const text = bytes.subarray(range.from, range.to);
-      const copied = file.label !== '' &&
-        main.get(range.stamp)?.some(held => startsWith(held, text) || startsWith(text, held)) === true;
-      const session = copied ? undefined : sessionOf(file, range, text);
-      if (session === undefined || sessions.has(session.id)) continue;
-      sessions.set(session.id, session);
-      if (file.label !== '') continue;
-      const held = main.get(range.stamp);
-      if (held === undefined) main.set(range.stamp, [text]);
-      else held.push(text);
+      const found: Found = { file, range, bytes: bytes.subarray(range.from, range.to) };
+      const head = sessionHead(found.bytes, range.closed);
+      if (head === undefined) continue;
+      const first = idOf(key, range.stamp, head, 0);
+      const held = named.get(first);
+      if (held === undefined) {
+        named.set(first, { head, texts: [found] });
+        continue;
+      }
+      const at = held.texts.findIndex(one => isOneSession(one.bytes, found.bytes));
+      if (at < 0) held.texts.push(found);
+      else if (found.bytes.length > (held.texts[at] as Found).bytes.length) held.texts[at] = found;
     }
   }
-  const latest = [...sessions.values()].toSorted((a, b) => (b.files[0]?.mtimeMs ?? 0) - (a.files[0]?.mtimeMs ?? 0));
+  const sessions = [...named.values()].flatMap(({ head, texts }) =>
+    texts.flatMap((found, number) => sessionOf(idOf(key, found.range.stamp, head, number), found) ?? []));
+  const latest = sessions.toSorted((a, b) => (b.files[0]?.mtimeMs ?? 0) - (a.files[0]?.mtimeMs ?? 0));
   return ok({
     sessions: latest.slice(0, limits.files), limited: latest.length > limits.files,
     ...(unread === undefined ? {} : { unread }),

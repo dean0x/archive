@@ -956,7 +956,8 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): {
     }
     shared.push(...own?.value.shared ?? []);
     const since = own?.value.since;
-    const listing = agent.reader.list(own?.value.places ?? agent.places, since === undefined ? limits : { ...limits, since });
+    const listing = agent.reader.list(
+      own?.value.places ?? agent.places, since === undefined ? limits : { ...limits, since }, round.hmac);
     if (own !== undefined && own.value.refused.length > 0) refused[agent.reader.agent] = own.value.refused.length;
     if (!listing.ok) {
       fail(agent, listing.error.code);
