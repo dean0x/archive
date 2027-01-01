@@ -1,5 +1,9 @@
 import { afterEach, expect, it } from 'vitest';
-import type { SessionId } from '@internal/contract';
+import { ok } from '@internal/contract';
+import type { ArchiveEvent, SessionId } from '@internal/contract';
+import { acceptCommand } from '../src/shell/commands.js';
+import { withTx } from '../src/shell/db.js';
+import { readReplacementAge } from '../src/shell/worker-facts.js';
 import type { ItemId } from '../src/core/schema.js';
 import type { Store } from '../src/shell/db.js';
 import * as store from '../src/shell/store.js';
@@ -113,20 +117,66 @@ it('refuses to exchange notes when the user pins the original after the proposal
   expect(notes(env).find(note => note.id === original)?.state).toBe('active');
 });
 
-it('refuses older evidence and keeps both states unchanged', () => {
-  const env = fixture();
-  good(reply(env, [supersede], 'aaaaaa'));
-  const snapshot = good(store.readSnapshot(env.store, { deadline: LIMIT }));
-  const next = snapshot.items.find(note => note.state === 'candidate');
-  expect(next).toBeDefined();
-  if (next === undefined) return;
+const datedArchive: typeof archive = {
+  ...archive,
+  sessionOrigins: (_, ids) => ok(new Map(ids.map(id => [id, { agent: 'claude-code', class: 1, notes: 'yes',
+    prompts: null, imported: [], undone: [], estimated: [], replaced: [] }]))),
+  readEvents: (_, id, { afterSeq }) => {
+    const seq = (afterSeq ?? 0) + 1;
+    const event: ArchiveEvent = { seq, ts: new Date(T0 + Number(id.slice(-4)) * 100 + seq).toISOString(),
+      kind: 'user', agent: 'main', tool: null, tool_use_id: null, head: null, text: 'Use a box.',
+      truncated: false, redactions: 0, source_uid: `h:${'0'.repeat(32)}` };
+    return ok({ events: [event], lastSeq: seq });
+  },
+};
 
-  const result = store.commitLook(env.store, { itemId: next.id, nowMs: T0 + 30, guard: { generation: 1 },
-    replacementAge: { revision: snapshot.identity.revision, older: true }, verdict: { kind: 'keep' } }, LIMIT);
+function waiting(env: StoreEnv) {
+  const candidate = notes(env).find(note => note.state === 'candidate');
+  if (candidate === undefined) throw new Error('No waiting replacement');
+  return candidate;
+}
 
-  expect(result).toMatchObject({ ok: false, error: { code: 'CURATION_EVIDENCE' } });
-  expect(notes(env).map(note => note.state).sort()).toEqual(['active', 'candidate']);
-});
+function propose(env: StoreEnv, kind: 'patch' | 'supersede', session: SessionId) {
+  const citations = [{ sessionId: session, seq: 1 }];
+  good(reply(env, [kind === 'patch' ? { kind, itemId: original, fields: { line: fields.line }, citations }
+    : { ...supersede, citations }], 'aaaaaa', session));
+  return waiting(env);
+}
+
+function exchange(env: StoreEnv, id: ItemId, action: 'accept' | 'keep') {
+  if (action === 'accept') return acceptCommand.run(env.project, { itemId: id }, { archive: datedArchive });
+  const sources = good(withTx(env.store, { mode: 'read', deadline: LIMIT }, tx => store.replacementSourcesIn(tx, id)));
+  if (sources === null) throw new Error('No replacement sources');
+  const { identity } = good(store.readSnapshot(env.store, { deadline: LIMIT }));
+  const replacementAge = good(readReplacementAge(env.project, datedArchive, sources, identity.revision));
+  return store.commitLook(env.store, { itemId: id, nowMs: T0 + 30, guard: { generation: 1 },
+    replacementAge, verdict: { kind: 'keep' } }, LIMIT);
+}
+
+it.each([['patch', 'accept'], ['patch', 'keep'], ['supersede', 'accept'], ['supersede', 'keep']] as const)(
+  'exchanges a %s with %s when its support is as new as the original', (kind, action) => {
+    const env = fixture();
+    const next = propose(env, kind, sessionId(1));
+
+    expect(exchange(env, next.id, action)).toMatchObject({ ok: true });
+
+    expect(notes(env).filter(note => note.state === 'active').map(note => note.id)).toEqual([next.id]);
+  },
+);
+
+it.each([['patch', 'accept'], ['patch', 'keep'], ['supersede', 'accept'], ['supersede', 'keep']] as const)(
+  'does not exchange a %s with %s after a newer typed reinforcement', (kind, action) => {
+    const env = fixture();
+    const next = propose(env, kind, sessionId(1));
+    good(reply(env, [{ kind: 'reinforce', itemId: original, citations: supersede.citations }], 'bbbbbb'));
+
+    expect(exchange(env, next.id, action)).toMatchObject(action === 'keep' ? { ok: true }
+      : { ok: false, error: { code: 'CURATION_EVIDENCE' } });
+
+    expect(notes(env).filter(note => note.state === 'active').map(note => note.id)).toEqual([original]);
+    expect(waiting(env)).toMatchObject({ id: next.id, look: action === 'keep' ? 'wait' : 'ready' });
+  },
+);
 
 it('repairs active text in place and lets a person restore its last text', () => {
   const env = fixture();

@@ -266,18 +266,13 @@ function isOlder(
   return newest(strong.length > 0 ? strong : evidence) < newest(held);
 }
 
-/** A copied link does not prove the date of a proposal. Compare its own strong links with live support. */
+/** Compare the newest support of each note. All live links of the replacement count. */
 export function replacementIsOlder(
   previous: readonly SourceLink[], proposed: readonly SourceLink[], contradicting: readonly SessionId[],
 ): boolean {
-  const key = ({ sessionId, seq }: SourceLink): string => `${sessionId}#${seq}`;
-  const copied = new Set(previous.map(key));
-  const own = proposed.flatMap(link => !copied.has(key(link)) && link.facts !== null && isStrong(link.facts)
-    ? [link.facts] : []);
-  const weak = !own.some(isTyped);
   const against = new Set(contradicting);
-  const held = previous.flatMap(({ sessionId, facts }) => !against.has(sessionId) && facts !== null &&
-    (isTyped(facts) || (weak && isStrong(facts))) ? [facts] : []);
+  const held = previous.flatMap(({ sessionId, facts }) => !against.has(sessionId) && facts !== null && isStrong(facts) ? [facts] : []);
+  const own = proposed.flatMap(({ facts }) => facts !== null && isStrong(facts) ? [facts] : []);
   return newest(own) < newest(held);
 }
 
@@ -443,8 +438,12 @@ export function applyLook(
   if (verdict.kind === 'wait') return ok({ item: { ...item, look: 'wait' } });
   if (verdict.kind === 'drop') return ok({ item: { ...item, state: 'retired' }, reason: verdict.reason });
   const changed = verdict.kind === 'repair' ? { ...item, fields: { ...item.fields, ...verdict.fields } } : item;
-  return changed.state === 'active' ? ok({ item: { ...changed, look: 'kept' } })
-    : approveCandidate(changed, counts, nowMs, replacement);
+  if (changed.state === 'active') return ok({ item: { ...changed, look: 'kept' } });
+  const approved = approveCandidate(changed, counts, nowMs, replacement);
+  if (!approved.ok && approved.error.code === 'CURATION_EVIDENCE' && replacement.older === true) {
+    return ok({ item: { ...item, look: 'wait' } });
+  }
+  return approved;
 }
 
 export function applyUserAction(
