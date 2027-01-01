@@ -4,7 +4,7 @@ import { readConsent, recheckProject, standaloneWorkerProject } from '@internal/
 import { NAMES, err, isOtherAgent, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
-import type { CheckReply, ContextItem, PackEntry, PackedBatch, RunMode, SessionRange } from '../core/curator-io.js';
+import type { CheckReply, ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
 import { isEligible } from '../core/rules.js';
 import type { SourceGroup } from '../core/rules.js';
 import { hasSecretText } from '../core/text.js';
@@ -46,7 +46,7 @@ import {
   commitBuiltPlan, commitLook, commitPlan, deleteAttempt, readReviewSources, readSnapshot, readSourceLinks, replacementSourcesIn, syncFeedbackConsent,
 } from './store.js';
 import type {
-  BudgetPatch, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, LookChange, ParkedBatch, SessionMove, SessionPosition,
+  BudgetPatch, ChargedRange, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, LookChange, ParkedBatch, SessionMove, SessionPosition,
   StoreSnapshot, StoredItem, WriteGuard,
 } from './store.js';
 import { prepareCheck } from './worker-check.js';
@@ -322,20 +322,36 @@ function cursorsOf(job: Job): CursorMoves {
   };
 }
 
-/** Pass only the last charged ranges. A later scan measures text after these positions. */
-function passChargedRanges(run: Run, ranges: readonly SessionRange[]): ShellResult<CursorMoves> {
+function chargedRangesOf({ ranges, citations }: PackedBatch): readonly ChargedRange[] {
+  return ranges.map(({ sessionId, fromSeq, toSeq }) => ({
+    sessionId, fromSeq, toSeq,
+    userSeqs: citations.filter(sent => sent.sessionId === sessionId && sent.kind === 'user').map(({ seq }) => seq),
+  }));
+}
+
+/** Park and pass only the parts that still wait. A later scan measures text after these positions. */
+function passChargedRanges(
+  run: Run, plan: CommitPlan, key: string, ranges: readonly ChargedRange[], code: string,
+): ShellResult<CommitReceipt> {
   const current = positionsOf(run, ranges.map(range => range.sessionId));
   if (!current.ok) return current;
   const sessions: SessionMove[] = [];
+  const parked: ParkedBatch[] = [];
   for (const range of ranges) {
-    const position = current.value.get(range.sessionId) ?? { scanSeq: 0, deliverSeq: 0, userEvents: 0 };
-    if (position.deliverSeq >= range.toSeq) continue;
-    if (position.deliverSeq >= range.fromSeq) return curationErr('CURATION_CURSOR');
-    const next = advanceDelivery(position, range);
+    const { sessionId, toSeq } = range;
+    const position = current.value.get(sessionId) ?? { scanSeq: 0, deliverSeq: 0, userEvents: 0 };
+    if (position.deliverSeq >= toSeq) continue;
+    const fromSeq = Math.max(range.fromSeq, position.deliverSeq + 1);
+    const userEvents = range.userSeqs.filter(seq => seq >= fromSeq).length;
+    const next = advanceDelivery(position, { toSeq, userEvents });
     if (!next.ok) return next;
-    sessions.push({ sessionId: range.sessionId, ...next.value, chars: 0, oldestMs: null });
+    sessions.push({ sessionId, ...next.value, chars: 0, oldestMs: null });
+    parked.push({ sessionId, fromSeq, toSeq, code });
   }
-  return ok({ sessions });
+  return commitBuiltPlan(run.store, { deadline: run.deadline(), guard: plan.guard }, tx => {
+    const cleared = deleteAttempt(tx, 'extract', key);
+    return cleared.ok ? ok({ ...plan, cursors: { sessions }, parked: parked.slice(0, MAX_PARKED) }) : cleared;
+  });
 }
 
 /**
@@ -344,7 +360,7 @@ function passChargedRanges(run: Run, ranges: readonly SessionRange[]): ShellResu
  */
 function recordRunFailure(
   held: Held, snapshot: StoreSnapshot, code: string, job: Job | undefined, ofRunner = false,
-  spent?: { readonly count: number; readonly ranges?: readonly SessionRange[] },
+  spent?: { readonly count: number; readonly ranges?: readonly ChargedRange[] },
 ): WorkerOutcome {
   const { run } = held;
   logCode(run, code);
@@ -366,23 +382,26 @@ function recordRunFailure(
   };
   const parking = park && job?.mode === 'extract' ? job : undefined;
   const ranges = spent?.ranges;
-  const cursors = ranges === undefined ? ok(parking === undefined ? {} : cursorsOf(parking)) : passChargedRanges(run, ranges);
-  if (!cursors.ok) return outcome('failed', cursors.error.code);
   const plan: CommitPlan = {
     nowMs, guard: guardOf(held, job === undefined ? {} : { storeRevision: job.revision, noPendingPurge: ranges !== undefined }), budget,
     ...(ofRunner ? { runnerWait: kind === 'environment' ? code : null } : {}),
-    ...(parking === undefined ? {} : {
-      cursors: cursors.value,
-      parked: (ranges ?? parking.batch.ranges).slice(0, MAX_PARKED)
+    ...(parking === undefined || ranges !== undefined ? {} : {
+      cursors: cursorsOf(parking),
+      parked: parking.batch.ranges.slice(0, MAX_PARKED)
         .map(({ sessionId, fromSeq, toSeq }) => ({ sessionId, fromSeq, toSeq, code })),
     }),
   };
-  const written = park && part !== undefined && job !== undefined
-    ? commitBuiltPlan(run.store, { deadline: run.deadline(), guard: { ...plan.guard, noPendingPurge: true } }, tx => {
+  let written: ShellResult<CommitReceipt>;
+  if (parking !== undefined && ranges !== undefined && key !== null) {
+    written = passChargedRanges(run, plan, key, ranges, code);
+  } else if (park && part !== undefined && job !== undefined) {
+    written = commitBuiltPlan(run.store, { deadline: run.deadline(), guard: { ...plan.guard, noPendingPurge: true } }, tx => {
       const finished = finishReviewPart(tx, part, job.reviewMembers ?? job.batch.sentItemIds, nowMs);
       return finished.ok ? ok({ ...plan, budget: { ...budget, ...finished.value } }) : finished;
-    })
-    : commitPlan(run.store, plan, run.deadline());
+    });
+  } else {
+    written = commitPlan(run.store, plan, run.deadline());
+  }
   if (!written.ok) return outcome(failureKindOf(written.error.code) === 'none' ? 'stale' : 'failed', written.error.code);
   return outcome('failed', code, { parked: park });
 }
@@ -446,7 +465,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   if (key === null) return recordRunFailure(held, snapshot, 'CURATION_SCHEMA', job);
   const work: AttemptWork = {
     mode: job.mode, keys: job.mode === 'check' ? [...job.batch.sentItemIds] : [key],
-    ...(job.mode === 'extract' ? { ranges: job.batch.ranges } : {}),
+    ...(job.mode === 'extract' ? { ranges: chargedRangesOf(job.batch) } : {}),
   };
   const spent = triesSpent(store, run.deadline(), work);
   if (!spent.ok) return recordRunFailure(held, snapshot, spent.error.code, job);

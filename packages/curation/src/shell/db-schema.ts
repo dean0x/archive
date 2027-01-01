@@ -15,7 +15,8 @@ const SOURCE = `
   seq INTEGER NOT NULL CHECK (seq >= 0),
   gone INTEGER NOT NULL DEFAULT 0 CHECK (gone IN (0, 1))`;
 
-export const MAX_ATTEMPT_RANGES_JSON = 3_200;
+// Each user sequence takes less than a third of its citation size. The pack has at most 40,000 characters.
+export const MAX_ATTEMPT_RANGES_JSON = 16_000;
 
 export const SCHEMA_1: readonly string[] = [
   `CREATE TABLE identity (

@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
 import { err, ok } from '@internal/contract';
-import type { SessionRange } from '../core/curator-io.js';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import { MAX_SLOTS_PER_WINDOW, PARK_AFTER_FAILURES, SLOT_DAY_MS, SPAWN_WINDOW_MS, within } from '../core/schedule.js';
@@ -8,7 +7,7 @@ import { withTx } from './db.js';
 import type { ReadTx, Row, Store, StoreDeadline, WriteTx } from './db.js';
 import { damaged, int } from './rows.js';
 import { addAttempt, guardedWrite, hasPendingPurge, readAttempt, readBudgets, readIdentity, takeBackAttempt } from './store.js';
-import type { AttemptMode, WriteGuard } from './store.js';
+import type { AttemptMode, ChargedRange, WriteGuard } from './store.js';
 import { claimIsLive } from '../core/claim-lease.js';
 export { CLAIM_STALE_MS, claimIsLive } from '../core/claim-lease.js';
 
@@ -203,15 +202,15 @@ const MAX_WORK_KEYS = 40;
 export interface AttemptWork {
   readonly mode: AttemptMode;
   readonly keys: readonly string[];
-  readonly ranges?: readonly SessionRange[];
+  readonly ranges?: readonly ChargedRange[];
 }
 
-type AttemptCount = { readonly count: number; readonly ranges?: readonly SessionRange[] };
+type AttemptCount = { readonly count: number; readonly ranges?: readonly ChargedRange[] };
 
 export interface TryCharge {
   readonly count: number;
   readonly previousSideRuns: number;
-  readonly previousRanges?: readonly SessionRange[];
+  readonly previousRanges?: readonly ChargedRange[];
 }
 
 function countAttempts(tx: ReadTx, { mode, keys }: AttemptWork): ShellResult<AttemptCount> {

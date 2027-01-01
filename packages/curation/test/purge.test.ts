@@ -2042,7 +2042,7 @@ it('clears replacement links and attempts that name purged notes and sessions', 
     const add = db.prepare('INSERT INTO attempts (mode, key, count, updated_ms) VALUES (?, ?, 1, 1)');
     add.run('check', itemId('alpha'));
     add.run('check', itemId('keep'));
-    const ranges = JSON.stringify([{ sessionId: sid(S1), fromSeq: 1, toSeq: 1, userEvents: 1 }]);
+    const ranges = JSON.stringify([{ sessionId: sid(S1), fromSeq: 1, toSeq: 1, userSeqs: [1] }]);
     db.prepare("INSERT INTO attempts (mode, key, count, updated_ms, ranges) VALUES ('extract', ?, 1, 1, ?)")
       .run(`${sid(S1)}#1`, ranges);
   });
@@ -2060,10 +2060,10 @@ it('clears a paid batch when a saved range names a purged session outside its ke
   const keep = `${sid(S3)}#1`;
   good(withTx(env.store, { mode: 'write', deadline: limit }, tx => {
     good(addAttempt(tx, 'extract', key, T0, [
-      { sessionId: sid(S2), fromSeq: 1, toSeq: 2, userEvents: 2 },
-      { sessionId: sid(S1), fromSeq: 1, toSeq: 2, userEvents: 2 },
+      { sessionId: sid(S2), fromSeq: 1, toSeq: 2, userSeqs: [1, 2] },
+      { sessionId: sid(S1), fromSeq: 1, toSeq: 2, userSeqs: [1, 2] },
     ]));
-    return addAttempt(tx, 'extract', keep, T0, [{ sessionId: sid(S3), fromSeq: 1, toSeq: 2, userEvents: 2 }]);
+    return addAttempt(tx, 'extract', keep, T0, [{ sessionId: sid(S3), fromSeq: 1, toSeq: 2, userSeqs: [1, 2] }]);
   }));
 
   good(purgeSessions(env.store, envOf(), [sid(S1)]));

@@ -1339,7 +1339,7 @@ const MIN = 60_000;
 const OWNER_A = 'owner-a-0123456789';
 const OWNER_B = 'owner-b-0123456789';
 const EXTRACT_WORK = { mode: 'extract', keys: [`${sid(1)}#1`],
-  ranges: [{ sessionId: sid(1), fromSeq: 1, toSeq: 1, userEvents: 1 }] } as const;
+  ranges: [{ sessionId: sid(1), fromSeq: 1, toSeq: 1, userSeqs: [1] }] } as const;
 
 
 function claim(env: Env, over: Partial<ClaimRequest> = {}, store: Store = env.store) {
@@ -1697,8 +1697,8 @@ it('saves the latest extract range and restores the previous range on refund', a
   const { addAttempt, readAttempt, takeBackAttempt } = await import('../src/shell/store.js');
   const { store } = setup();
   const key = `${sid(1)}#1`;
-  const first = [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userEvents: 2 }];
-  const next = [{ sessionId: sid(1), fromSeq: 1, toSeq: 3, userEvents: 3 }];
+  const first = [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userSeqs: [1] }];
+  const next = [{ sessionId: sid(1), fromSeq: 1, toSeq: 3, userSeqs: [1, 3] }];
   good(withTx(store, { mode: 'write', deadline: limit }, tx => {
     good(addAttempt(tx, 'extract', key, T0, first));
     good(addAttempt(tx, 'extract', key, T0 + 1, next));
@@ -1711,9 +1711,12 @@ it('saves the latest extract range and restores the previous range on refund', a
 
 it.each([
   ['non-object entries', ['invalid']],
-  ['unknown fields', [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userEvents: 1, extra: 'invalid' }]],
-  ['reversed bounds', [{ sessionId: sid(1), fromSeq: 2, toSeq: 1, userEvents: 1 }]],
-  ['a duplicate session', Array.from({ length: 2 }, () => ({ sessionId: sid(1), fromSeq: 1, toSeq: 2, userEvents: 1 }))],
+  ['unknown fields', [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userSeqs: [1], extra: 'invalid' }]],
+  ['reversed bounds', [{ sessionId: sid(1), fromSeq: 2, toSeq: 1, userSeqs: [1] }]],
+  ['a duplicate session', Array.from({ length: 2 }, () => ({ sessionId: sid(1), fromSeq: 1, toSeq: 2, userSeqs: [1] }))],
+  ['a user sequence outside the range', [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userSeqs: [3] }]],
+  ['user sequences out of order', [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userSeqs: [2, 1] }]],
+  ['a duplicate user sequence', [{ sessionId: sid(1), fromSeq: 1, toSeq: 2, userSeqs: [1, 1] }]],
 ])('refuses a stored attempt with %s', async (_, ranges) => {
   const { readAttempt } = await import('../src/shell/store.js');
   const { store } = setup();

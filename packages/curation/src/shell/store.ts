@@ -314,10 +314,13 @@ const ATTEMPT_MODES = ['extract', 'check', 'review'] as const;
 export type AttemptMode = typeof ATTEMPT_MODES[number];
 const MAX_ATTEMPT_KEY = 128;
 
+/** The user positions let a spent extract pass only the part of each range that still waits. */
+export type ChargedRange = Pick<SessionRange, 'sessionId' | 'fromSeq' | 'toSeq'> & { readonly userSeqs: readonly number[] };
+
 interface Attempt {
   readonly count: number;
   readonly updatedMs: number;
-  readonly ranges?: readonly SessionRange[];
+  readonly ranges?: readonly ChargedRange[];
 }
 
 function validAttemptKey(mode: AttemptMode, key: string): boolean {
@@ -328,24 +331,37 @@ function isNonnegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-function attemptRanges(value: unknown): readonly SessionRange[] | undefined {
+function attemptUserSeqs(value: unknown, fromSeq: number, toSeq: number): readonly number[] | undefined {
+  if (!Array.isArray(value) || value.length > MAX_ATTEMPT_RANGES_JSON / 2) return undefined;
+  const seqs: number[] = [];
+  let previous = fromSeq - 1;
+  for (const seq of value as readonly unknown[]) {
+    if (!isNonnegativeInt(seq) || seq <= previous || seq > toSeq) return undefined;
+    previous = seq;
+    seqs.push(seq);
+  }
+  return seqs;
+}
+
+function attemptRanges(value: unknown): readonly ChargedRange[] | undefined {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_EVENT_READS) return undefined;
-  const ranges: SessionRange[] = [];
+  const ranges: ChargedRange[] = [];
   const seen = new Set<SessionId>();
   for (const range of value as readonly unknown[]) {
     if (typeof range !== 'object' || range === null || Object.keys(range).length !== 4 ||
-      !('sessionId' in range && 'fromSeq' in range && 'toSeq' in range && 'userEvents' in range)) return undefined;
-    const { sessionId, fromSeq, toSeq, userEvents } = range;
+      !('sessionId' in range && 'fromSeq' in range && 'toSeq' in range && 'userSeqs' in range)) return undefined;
+    const { sessionId, fromSeq, toSeq } = range;
     const id = parseSessionId(sessionId);
-    if (!id.ok || seen.has(id.value) || !isNonnegativeInt(fromSeq) || !isNonnegativeInt(toSeq) || fromSeq > toSeq ||
-      !isNonnegativeInt(userEvents) || userEvents - 1 > toSeq - fromSeq) return undefined;
+    if (!id.ok || seen.has(id.value) || !isNonnegativeInt(fromSeq) || !isNonnegativeInt(toSeq) || fromSeq > toSeq) return undefined;
+    const userSeqs = attemptUserSeqs(range.userSeqs, fromSeq, toSeq);
+    if (userSeqs === undefined) return undefined;
     seen.add(id.value);
-    ranges.push({ sessionId: id.value, fromSeq, toSeq, userEvents });
+    ranges.push({ sessionId: id.value, fromSeq, toSeq, userSeqs });
   }
   return ranges;
 }
 
-function readAttemptRanges(json: string): readonly SessionRange[] | undefined {
+function readAttemptRanges(json: string): readonly ChargedRange[] | undefined {
   if (json.length > MAX_ATTEMPT_RANGES_JSON) return undefined;
   try {
     return attemptRanges(JSON.parse(json));
@@ -354,7 +370,7 @@ function readAttemptRanges(json: string): readonly SessionRange[] | undefined {
   }
 }
 
-function writeAttemptRanges(mode: AttemptMode, ranges: readonly SessionRange[] | undefined): ShellResult<string | null> {
+function writeAttemptRanges(mode: AttemptMode, ranges: readonly ChargedRange[] | undefined): ShellResult<string | null> {
   if (mode !== 'extract') return ranges === undefined ? ok(null) : err('BAD_INPUT');
   const valid = attemptRanges(ranges);
   if (valid === undefined) return err('BAD_INPUT');
@@ -375,7 +391,7 @@ export function readAttempt(tx: ReadTx, mode: AttemptMode, key: string): ShellRe
 }
 
 export function addAttempt(
-  tx: WriteTx, mode: AttemptMode, key: string, nowMs: number, ranges?: readonly SessionRange[],
+  tx: WriteTx, mode: AttemptMode, key: string, nowMs: number, ranges?: readonly ChargedRange[],
 ): ShellResult<void> {
   if (!validAttemptKey(mode, key) || !Number.isSafeInteger(nowMs) || nowMs < 0) return err('BAD_INPUT');
   const json = writeAttemptRanges(mode, ranges);
@@ -387,7 +403,7 @@ export function addAttempt(
 }
 
 export function takeBackAttempt(
-  tx: WriteTx, mode: AttemptMode, key: string, nowMs: number, previousRanges?: readonly SessionRange[],
+  tx: WriteTx, mode: AttemptMode, key: string, nowMs: number, previousRanges?: readonly ChargedRange[],
 ): ShellResult<void> {
   if (!validAttemptKey(mode, key) || !Number.isSafeInteger(nowMs) || nowMs < 0) return err('BAD_INPUT');
   if (tx.run('DELETE FROM attempts WHERE mode = ? AND key = ? AND count = 1', mode, key).changes !== 0) return ok(undefined);

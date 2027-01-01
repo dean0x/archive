@@ -190,3 +190,56 @@ it.each(['exact', 'estimated'] as const)('parks only the charged range after a c
   expect(await rig.go()).toMatchObject({ status: 'committed' });
   expect(rig.requests.slice(3).map(request => [...request.batch.batch.keys()])).toEqual([[`${session}#7`]]);
 });
+
+it('parks only the parts of saved ranges that no pack passed', async () => {
+  const rig = createRig();
+  const [first, passed, partial] = [sessionId(1), sessionId(2), sessionId(3)];
+  const at = new Date(rig.time.now).toISOString();
+  rig.writer.capture(first, [{ kind: 'user', text: 'Remember the first rule.', at }]);
+  rig.writer.capture(passed, [{ kind: 'user', text: 'Remember the second rule.', at }]);
+  rig.writer.capture(partial, Array.from({ length: 34 }, (_, index) => index === 5 || index === 22
+    ? { kind: 'assistant', text: 'I will use this rule.', at }
+    : { kind: 'user', text: 'Keep this rule. '.repeat(65), at }));
+
+  for (const count of [1, 2, 3]) {
+    rig.script(hang().behaviour);
+    const pending = rig.go();
+    expect(attempts(rig)).toEqual([{ mode: 'extract', key: `${first}#1`, count }]);
+    rig.timers.fire(WATCHDOG_MS);
+    expect(await pending).toMatchObject({ status: 'watchdog' });
+    rig.advance(HOUR);
+  }
+  expect(rig.requests[2]?.batch.batch.has(`${partial}#34`)).toBe(true);
+
+  const newAt = new Date(rig.time.now).toISOString();
+  rig.writer.capture(first, [{ kind: 'user', text: 'Remember a new rule.', at: newAt }]);
+  expect(await rig.go({ limits: { eventPage: 1 } })).toMatchObject({ status: 'committed' });
+  expect(rig.requests[3]?.batch.batch.keys().next().value).toBe(`${passed}#1`);
+  const passedTo = 18;
+  expect(rig.snapshot([passed, partial]).sessions).toMatchObject([
+    { sessionId: passed, deliverSeq: 1, userEvents: 0 },
+    { sessionId: partial, deliverSeq: passedTo, userEvents: 15 },
+  ]);
+
+  rig.advance(HOUR);
+  rig.writer.capture(partial, [{ kind: 'user', text: 'Remember one more rule.', at: newAt }]);
+  expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
+  rig.advance(8 * HOUR);
+  expect(await rig.go()).toMatchObject({ reason: 'CURATION_TRIES_SPENT', parked: true });
+  expect(attempts(rig)).toEqual([]);
+  expect(rig.requests).toHaveLength(4);
+  expect(rig.raw(db => db.prepare('SELECT session_id, from_seq, to_seq FROM parked_batches ORDER BY session_id').all())).toEqual([
+    { session_id: first, from_seq: 1, to_seq: 1 },
+    { session_id: partial, from_seq: passedTo + 1, to_seq: 34 },
+  ]);
+  expect(rig.snapshot([first, partial]).sessions).toMatchObject([
+    { sessionId: first, deliverSeq: 1, userEvents: 1 },
+    { sessionId: partial, deliverSeq: 34, userEvents: 1 },
+  ]);
+  const stampWindow = 31 * MINUTE;
+  rig.advance(3 * HOUR - stampWindow);
+  expect(await rig.go()).toMatchObject({ status: 'idle', reason: 'waiting-text' });
+  rig.advance(stampWindow);
+  expect(await rig.go()).toMatchObject({ status: 'committed' });
+  expect(rig.requests.slice(4).map(request => [...request.batch.batch.keys()])).toEqual([[`${first}#2`, `${partial}#35`]]);
+});
