@@ -81,7 +81,7 @@ In a stand-alone project, the field `otherAgents` says for each other agent if i
 
 After an interrupted write of version 0.3.0 or older, two sessions can share a number in the store. `doctor` names these sessions. No text is lost, and the next stored prompt repairs it.
 
-A capture holds the store for at most 2 seconds. If the write of a session was busy three times and the session still waits, `doctor` names it. The store or the database of its agent was busy, or the write needs more than 2 seconds. The next capture tries it again.
+A capture holds the store for at most 2 seconds. If the write of a session was busy three times and the session still waits, `doctor` names it. The store or a file of its agent was busy, or the write needs more than 2 seconds. The next capture tries it again.
 
 `doctor` also reports `curator` as the last curator call result. `lastAnswer` says why the curator refused the last answer, or how many notes it left out. It is `null` if there is nothing to say. `answerForm` is `structured` for Claude Code 2.1.354 or later and `text` for an older version. It is `null` if the version is not known. `doctor` also shows daily call counts and token totals. Its `dailyUsage` field shows the current UTC day, the limits and any wait. If that field is `null` for a fault, `dailyUsageFault` names the file and says what to do. `damagedLogLines` counts the damaged lines of the curator call log. In a Git project, it tells you if the store is still in `.archive/`.
 

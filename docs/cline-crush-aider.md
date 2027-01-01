@@ -1,0 +1,84 @@
+# Cline, Crush and Aider
+
+**This version does not use Cline, Crush and Aider yet.** The code is there, but it is not tested with the real programs. Until then the archive reads no session of them and adds no entry to them. This page tells you what holds when a later version turns them on.
+
+What [Your data](privacy.md#other-agents) says about the other agents also holds for these three. This page has only the differences.
+
+## Where the sessions are
+
+| Agent | Sessions | Variables that move them |
+|---|---|---|
+| Cline | `~/.cline/data/sessions` | `CLINE_SESSION_DATA_DIR`, `CLINE_DATA_DIR`, `CLINE_DIR` |
+| Crush | One database `crush.db` for each project. The list `~/.local/share/crush/projects.json` names its folder. | `CRUSH_GLOBAL_DATA`, `XDG_DATA_HOME` |
+| Aider | `.aider.chat.history.md` in the top folder of the project or of a worktree | none |
+
+The archive opens all of these for reading only.
+
+### Crush and Aider: files in your project
+
+The files of Crush and Aider are usually in your project. The archive reads such a file only if all of this is true:
+
+- The project uses Git, and Git says that the file is not tracked. In a project without Git, the archive reads no session of Crush or Aider.
+- The file is no link.
+- The file belongs to this project only. If a setting puts the sessions of all projects into one Crush database, the archive reads none of them, because Crush does not name the project of a session.
+
+`archive doctor` names each file that it does not read for one of these reasons. In a project without Git, it gives one line for each of the two programs that it finds.
+
+## Search and lessons
+
+| Agent | Search inside the agent | Its sessions count as |
+|---|---|---|
+| Cline | no | [class 2](curation.md#sessions-of-other-agents) |
+| Crush | yes | class 3: candidates only |
+| Aider | no | class 3: candidates only |
+
+- **Cline gets no entry.** It starts one MCP server for all your projects, so a session could get the text of another project. To search, run `archive recall search <words>` in the project folder.
+- **Aider has no MCP server and no hook.** To search, run the same command.
+- **Text of Cline and Aider comes later.** Neither program wakes the archive. Their new text comes in when another agent or an `archive` command does.
+- The other agents find the sessions of all three.
+
+## Our entry in Crush
+
+The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOBAL_CONFIG` or `XDG_CONFIG_HOME` moves the folder.
+
+- The archive never writes `crushrc`, because it is a script. If `crushrc` already adds a server with the name `archive`, or if the archive can not read it, the archive adds no entry.
+- If the path of Node or of the archive has a `\`, a `$` or a backtick, Crush changes it. So there is no entry then, also not on Windows.
+- Crush asks you before each search. To stop that, you can add the tools to `permissions.allowed_tools` yourself. The archive never does this.
+
+## What the archive does not read
+
+**Cline**
+- Tasks from the old `tasks` folder, and the part of a continued session that is only there.
+- A session document of more than 64 MiB.
+- Sessions in a place that you gave with `--config`, `--data-dir` or `CLINE_SANDBOX`.
+- The system prompt, the reasoning and the content of files that you attach.
+
+**Crush**
+- The last answer, if it never ended. It is stored when it ends or a later message comes.
+- A message of more than 8 MiB.
+- All sessions, while `projects.json` has more than 100 start folders in this project that the archive can not check.
+
+**Aider**
+- A history file in another place or with another name, such as one from `--chat-history-file`, `.env` or `.aider.conf.yml`. The archive does not read these settings.
+- A history file of more than 64 MiB.
+- The command line of Aider and its notices, except the name of an edited file and a commit with the first line of its message.
+- The output of commands such as `/run`, `/git`, `/map` and `/settings`.
+- An answer after `/paste`, after `/editor`, or after output of more than one line.
+- The last answer, until Aider writes the next line.
+
+## What can be wrong
+
+- **Typed or not:** some text that a program wrote looks like text that you typed. Examples are text from an editor or a pipe in Cline, a custom command in Crush, and `AIDER_MESSAGE` in Aider.
+- **Cline:** if the original of a copied session is gone from the disk, the archive stores the whole copy.
+- **Crush:** if two databases hold the same session and one of them goes away, messages can get the mark "undone". Their text stays.
+- **Aider, after `archive forget`:** a forgotten session can come back if it has fewer than two long messages, if the history file of the main folder is gone, and if another worktree has a copy of it.
+- **Aider, two at a time:** two Aider programs in one folder write into one file. Their text can then mix.
+- **Aider, times:** the history has only the start time of a session, with no time zone. Each message gets that time.
+- **Aider, after an update:** west of UTC, a session from the first hours after the update can wait until you run `archive init`.
+
+## Secrets
+
+The rules of [Secrets](privacy.md#secrets) hold. Two limits are special to Aider:
+
+- If an answer quotes a file such as `.env` and does not name it near the quote, the archive stores the quote.
+- A commit message is stored as it is, except for the values that the rules know.

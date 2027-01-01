@@ -74,7 +74,7 @@ For each of these agents that is on the machine, `init` and the background worke
 
 An agent that you install later is added later. With none of these agents on the machine, the archive writes nothing outside the project for them.
 
-This version does not use OpenCode and Goose yet. [OpenCode and Goose](opencode-goose.md) tells you what a later version does with them.
+This version does not use OpenCode and Goose yet. [OpenCode and Goose](opencode-goose.md) tells you what a later version does with them. The same is true for [Cline, Crush and Aider](cline-crush-aider.md).
 
 ## Leave out an agent
 
