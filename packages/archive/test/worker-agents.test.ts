@@ -9,12 +9,13 @@ import type { ProjectRef, SessionId } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CLINE_SESSION, clinePrompt, writeCline } from '../../../tests/helpers/agent-cline.js';
 import { DATABASE_FORMS, inventedDatabase } from '../../../tests/helpers/agent-databases.js';
-import type { InventedDatabase } from '../../../tests/helpers/agent-databases.js';
 import { servedProject } from '../../../tests/helpers/agent-server.js';
 import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { call, converse, initialize, line } from '../../../tests/helpers/mcp-wire.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { initializedRoot, installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { AGENT_FORMS, inventedAgent } from '../../../tests/helpers/invented-agents.js';
+import type { InventedAgent } from '../../../tests/helpers/invented-agents.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
 import { rolloutLine, thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
 import type { Rollout } from '../../../tests/helpers/codex-rollout.js';
@@ -917,15 +918,23 @@ const everything = (): string => Object.entries(snapshot(join(p.root, NAMES.data
 const hitsOf = (query: string): string[] =>
   unwrap(search(p, { query })).split('\n').filter(line => line.startsWith('[') && line.endsWith(']') && line.includes('|'));
 
-describe.each(DATABASE_FORMS)('the whole way of a %s database', form => {
+describe.each(AGENT_FORMS)('the whole way of a %s agent', form => {
   let root: string;
-  let db: InventedDatabase;
+  let db: InventedAgent;
+  let zone: string | undefined;
 
   beforeEach(() => {
+    // The start lines of Aider are a local time.
+    zone = process.env['TZ'];
+    process.env['TZ'] = 'UTC';
     root = realpathSync(mkdtempSync(join(homedir(), 'agent-database-')));
-    db = inventedDatabase(form, root);
+    db = inventedAgent(form, root);
   });
-  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  afterEach(() => {
+    if (zone === undefined) delete process.env['TZ'];
+    else process.env['TZ'] = zone;
+    rmSync(root, { recursive: true, force: true });
+  });
 
   const table = () => fixedTable(db.agent);
   /** A store as `init` sets it up, with the decision for each session of the project. */
@@ -949,7 +958,10 @@ describe.each(DATABASE_FORMS)('the whole way of a %s database', form => {
     talk('ses_old', 'Older');
     const newer = add('ses_new');
     talk('ses_new', 'Newer');
-    const elsewhere = add('ses_other', AFTER, '/invented/other');
+    const other = join(root, 'other');
+    mkdirSync(other);
+    runGit(other, ['init', '-q']);
+    const elsewhere = add('ses_other', AFTER, other);
     talk('ses_other', 'Elsewhere');
 
     await work();
@@ -973,7 +985,9 @@ describe.each(DATABASE_FORMS)('the whole way of a %s database', form => {
     expect([known(older), texts(newer)]).toEqual([false, ['Newer request.', 'Newer reply.']]);
   });
 
-  it('takes in new rows of a stored session in the round that the wake flag of its MCP server gives', async () => {
+  // Cline and Aider have no server.
+  it.runIf(form !== 'cline' && form !== 'aider')(
+    'takes in new rows of a stored session in the round that the wake flag of its MCP server gives', async () => {
     joined();
     const session = add('ses_1');
     db.prompt('ses_1', 'First request.');
@@ -994,41 +1008,44 @@ describe.each(DATABASE_FORMS)('the whole way of a %s database', form => {
     expect([unwoken, raised, texts(session)]).toEqual([['First request.'], true, ['First request.', 'Second request.']]);
   });
 
+  // Aider has no tool call.
   it('gives a prompt, an answer and a tool call to a search that names the agent, and to a show with its context', async () => {
     joined();
     const session = add('ses_1');
     db.prompt('ses_1', 'Rename the quillwort module.');
     db.answer('ses_1', 'The zebrawood export is done.');
-    db.shell('ses_1', 'ls marigold', 'fennel.ts');
+    db.shell?.('ses_1', 'ls marigold', 'fennel.ts');
+    const words = ['quillwort', 'zebrawood', ...(db.shell === undefined ? [] : ['marigold', 'fennel'])];
 
     await work();
 
-    for (const word of ['quillwort', 'zebrawood', 'marigold', 'fennel']) {
+    for (const word of words) {
       const headers = hitsOf(word);
       expect([word, headers.length, headers[0]?.endsWith(`| ${db.agent}]`)]).toEqual([word, 1, true]);
     }
     const shown = unwrap(show(p, { citation: `${sessionOf(session).slice(0, 8)}#2`, context: 10 }));
-    for (const word of ['quillwort', 'zebrawood', 'marigold', 'fennel']) expect(shown).toContain(word);
+    for (const word of words) expect(shown).toContain(word);
   });
 
   it('stores no new session and no new row while the agent is off', async () => {
     joined();
     const session = add('ses_1');
-    db.prompt('ses_1', 'First request.');
+    talk('ses_1', 'First');
     await work();
     const decision = JSON.parse(readFileSync(file(AGENTS_PATH), 'utf8')) as object;
     writeFileSync(file(AGENTS_PATH), JSON.stringify({ ...decision, off: [db.agent] }), { mode: 0o600 });
-    db.prompt('ses_1', 'Second request.');
+    talk('ses_1', 'Second');
     const later = add('ses_2');
-    db.prompt('ses_2', 'A request while off.');
+    talk('ses_2', 'Third');
     clock += 3_600_000;
 
     await work();
 
-    expect([texts(session), known(later)]).toEqual([['First request.'], false]);
+    expect([texts(session), known(later)]).toEqual([['First request.', 'First reply.'], false]);
   });
 
-  it('does not store a forgotten session again, also not as a copy in the same database', async () => {
+  // Crush and Aider have their test of a forgotten session beside their readers, with a copy in their own form.
+  it.runIf(DATABASE_FORMS.some(one => one === form))('does not store a forgotten session again, also not as a copy in the same database', async () => {
     joined();
     const session = add('ses_1');
     db.prompt('ses_1', 'Keep the secret lighthouse plan.');
@@ -1038,7 +1055,7 @@ describe.each(DATABASE_FORMS)('the whole way of a %s database', form => {
     expect(texts(session)).toHaveLength(3);
     unwrap(forgetSessions(p, [sessionOf(session)]));
     db.prompt('ses_1', 'A later row of the lighthouse session.');
-    const copy = db.copy('ses_1', 'ses_2', { folder: p.root, at: '2026-12-29T14:00:00.000Z' });
+    const copy = db.copy!('ses_1', 'ses_2', { folder: p.root, at: '2026-12-29T14:00:00.000Z' });
     db.prompt('ses_2', 'A request of the fork alone.');
     clock = Date.parse('2026-12-29T15:00:00.000Z');
 
@@ -1054,7 +1071,8 @@ describe.each(DATABASE_FORMS)('the whole way of a %s database', form => {
     expect([texts(session), texts(copy).at(-1)]).toEqual([[], 'A request of the fork alone.']);
   });
 
-  it('keeps a value of .env from a tool result in no file of the store, no search result and no log', async () => {
+  // For Aider the text of the file is in an edit block of an answer.
+  it('keeps a value of .env from a file that the agent reads in no file of the store, no search result and no log', async () => {
     const value = '4821-0093';
     const control = '7350-6612';
     const opens = (code: string): string => `the gate opens at ${code}`;
@@ -1062,8 +1080,10 @@ describe.each(DATABASE_FORMS)('the whole way of a %s database', form => {
     add('ses_1');
     db.prompt('ses_1', 'Read the gate notes.');
     // The same line from a plain file is stored, so no redaction rule masks its form.
-    db.shell('ses_1', 'cat notes.txt', opens(control));
-    db.shell('ses_1', 'cat .env', opens(value));
+    db.readFile('ses_1', 'notes.txt', opens(control));
+    db.prompt('ses_1', 'Read the env file.');
+    db.readFile('ses_1', '.env', opens(value));
+    db.prompt('ses_1', 'Say when both files are read.');
     db.answer('ses_1', 'Both files are read.');
 
     await work();

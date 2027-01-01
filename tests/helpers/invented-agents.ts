@@ -1,0 +1,148 @@
+// One form for the invented sessions of each agent that is read from files of its own, so that one test can go the
+// whole way for all of them: a database of Goose, OpenCode or Crush, the documents of Cline and the history of Aider.
+import { join } from 'node:path';
+import { parseAgentKey } from '@internal/contract';
+import type { AgentKey } from '@internal/contract';
+import { aiderAnswer, aiderPrompt, aiderSession, aiderTokens, writeHistory } from './agent-aider.js';
+import { clineAnswer, clineCall, clinePrompt, clineResult, clineText, writeCline } from './agent-cline.js';
+import type { Raw } from './agent-cline.js';
+import {
+  DATABASE_FORMS, crushCall, crushFinish, crushList, crushResult, crushText, inventedCrush, inventedDatabase,
+} from './agent-databases.js';
+import type { DatabaseForm, InventedCrush, InventedDatabase, Start } from './agent-databases.js';
+import { unwrap } from './archive-project.js';
+
+export const AGENT_FORMS = [...DATABASE_FORMS, 'crush', 'cline', 'aider'] as const;
+export type AgentForm = (typeof AGENT_FORMS)[number];
+
+export interface InventedAgent {
+  readonly agent: AgentKey;
+  /** The variables that point the reader at the sessions. */
+  readonly env: Readonly<Record<string, string>>;
+  /** Add a session of the work folder and give the id that the archive knows it by. */
+  add(session: string, start: Start): string;
+  /** A prompt of the person. */
+  prompt(session: string, words: string): void;
+  answer(session: string, words: string): void;
+  /** The agent reads a file and holds its text: in a tool result, and for Aider in an edit block of an answer. */
+  readFile(session: string, file: string, text: string): void;
+  /** A shell call with its result. Absent for Aider, which has no tool call. */
+  readonly shell?: (session: string, command: string, output: string) => void;
+  /** A fork inside one database, as Goose and OpenCode make it. */
+  readonly copy?: InventedDatabase['copy'];
+}
+
+const key = (name: string): AgentKey => unwrap(parseAgentKey(name));
+
+function withReads(db: InventedDatabase): InventedAgent {
+  return { ...db, readFile: (session, file, text) => db.shell(session, `cat ${file}`, text) };
+}
+
+/** Each work folder has its own database, and the project list of Crush names them. */
+function crushAgent(root: string): InventedAgent {
+  const global = join(root, 'global');
+  const databases = new Map<string, InventedCrush>();
+  const homes = new Map<string, InventedCrush>();
+  let calls = 0;
+  const of = (session: string): InventedCrush => {
+    const found = homes.get(session);
+    if (found === undefined) throw new Error('no session');
+    return found;
+  };
+  const shell = (session: string, command: string, output: string): void => {
+    const call = `call_${(calls += 1)}`;
+    of(session).message(session, 'assistant', [crushCall(call, 'bash', { command }), crushFinish('tool_use')]);
+    of(session).message(session, 'tool', [crushResult(call, output)]);
+  };
+  return {
+    agent: key('crush'),
+    env: { CRUSH_GLOBAL_DATA: global },
+    add(session, { folder, at }) {
+      const db = databases.get(folder) ?? inventedCrush(join(folder, '.crush'));
+      databases.set(folder, db);
+      homes.set(session, db);
+      crushList(global, [...databases.keys()].map(path => ({ path, data_dir: join(path, '.crush') })));
+      db.session(session, Date.parse(at) / 1000);
+      return session;
+    },
+    prompt(session, words) {
+      of(session).message(session, 'user', [crushText(words), crushFinish('stop')]);
+    },
+    answer(session, words) {
+      of(session).message(session, 'assistant', [crushText(words), crushFinish('end_turn')]);
+    },
+    shell,
+    readFile: (session, file, text) => shell(session, `cat ${file}`, text),
+  };
+}
+
+/** Each session has its own folder. Two sessions with the same first message id would be copies of each other. */
+function clineAgent(root: string): InventedAgent {
+  const sessions = join(root, 'cline-sessions');
+  const made = new Map<string, { readonly id: string; readonly start: Start; readonly messages: Raw[] }>();
+  function add(session: string, say: (id: string, more: Raw) => readonly Raw[]): void {
+    const held = made.get(session);
+    if (held === undefined) throw new Error('no session');
+    const { id, start, messages } = held;
+    const ts = Date.parse(start.at) + (messages.length + 1) * 1_000;
+    messages.push(...say(`${session}-${messages.length + 1}`, { ts }));
+    writeCline(sessions, { id, cwd: start.folder, startedAt: start.at, messages });
+  }
+  const shell = (session: string, command: string, output: string): void => add(session, (id, more) => [
+    clineAnswer(id, [clineCall(`call-${id}`, 'run_commands', { commands: [command] })], more),
+    { ...more, id: `${id}-result`, role: 'user', content: [clineResult(`call-${id}`, output)] },
+  ]);
+  return {
+    agent: key('cline'),
+    env: { CLINE_SESSION_DATA_DIR: sessions },
+    add(session, start) {
+      const id = `${Date.parse(start.at)}_${session.replaceAll('_', '')}`;
+      made.set(session, { id, start, messages: [] });
+      return id;
+    },
+    prompt: (session, words) => add(session, (id, more) => [clinePrompt(id, words, more)]),
+    answer: (session, words) => add(session, (id, more) => [clineAnswer(id, [clineText(words)], more)]),
+    shell,
+    readFile: (session, file, text) => shell(session, `cat ${file}`, text),
+  };
+}
+
+/**
+ * Each work folder has one history file, which only grows, so only its latest session takes new text. A start line has
+ * no zone: a test that uses it sets `TZ` to UTC. Each session starts one second later than the one before it.
+ */
+function aiderAgent(): InventedAgent {
+  const folders = new Map<string, string>();
+  const latest = new Map<string, string>();
+  let started = 0;
+  const write = (session: string, text: string): void => {
+    const folder = folders.get(session);
+    if (folder === undefined || latest.get(folder) !== session) throw new Error('not the latest session of its file');
+    writeHistory(folder, text);
+  };
+  const answer = (session: string, words: string): void => write(session, `${aiderAnswer(words)}${aiderTokens()}`);
+  return {
+    agent: key('aider'),
+    env: {},
+    add(session, { folder, at }) {
+      const stamp = new Date(Date.parse(at) + (started += 1) * 1_000).toISOString().slice(0, 19).replace('T', ' ');
+      folders.set(session, folder);
+      latest.set(folder, session);
+      writeHistory(folder, aiderSession([], stamp));
+      return `/${stamp}/0`;
+    },
+    prompt: (session, words) => write(session, aiderPrompt(words)),
+    answer,
+    readFile: (session, file, text) => answer(session, `${file}\n\`\`\`\n${text}\n\`\`\``),
+  };
+}
+
+/** The sessions of one agent, with none yet. `root` is a folder outside the project. */
+export function inventedAgent(form: AgentForm, root: string): InventedAgent {
+  switch (form) {
+    case 'crush': return crushAgent(root);
+    case 'cline': return clineAgent(root);
+    case 'aider': return aiderAgent();
+    default: return withReads(inventedDatabase(form satisfies DatabaseForm, root));
+  }
+}
