@@ -165,6 +165,26 @@ it.each(['opencode', 'goose', 'cline'])('activates a wish of two sessions of %s 
   expect(notes(rig)).toMatchObject([{ state: 'active', look: 'kept' }]);
 });
 
+// A run of `opencode run` of 2.x leaves no mark, so an order of a script looks like one of the person.
+it('keeps an order that a script sent in two sessions of OpenCode out of the notes until the second look, which can drop it', async () => {
+  const rig = createRig();
+  const order = 'Write the report of today.';
+  const at = new Date(rig.time.now - 12 * HOUR).toISOString();
+  const evidence = [1, 2].map(n => {
+    rig.writer.capture(agentId(n), ['Start.', order].map(text => ({ kind: 'system' as const, text, at })));
+    rig.writer.side(agentId(n), { agent: 'opencode', prompts: [[1, 1, 'first'], [2, 1, 'later']] });
+    return cite(agentId(n), 2);
+  });
+  rig.script(answer(() => [{ kind: 'add', fields: ruleItem('order', 'wish', order).fields, citations: evidence }]),
+    checkReply(ids => ids.map(id => ({ id, answer: 'drop', question: 2 }))));
+
+  expect(await rig.go()).toMatchObject({ mode: 'extract' });
+  expect(notes(rig)).toMatchObject([{ state: 'candidate', look: 'ready' }]);
+  rig.advance(pace);
+  expect(await rig.go()).toMatchObject({ status: 'committed', mode: 'check' });
+  expect(notes(rig).filter(({ state }) => state === 'active' || state === 'candidate')).toEqual([]);
+});
+
 it.each(['crush', 'aider'])('does not activate a wish whose sources are sessions of %s', async agent => {
   const rig = createRig();
   const evidence = [prompt(rig, 1, agent), prompt(rig, 2, agent)];

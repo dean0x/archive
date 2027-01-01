@@ -17,7 +17,7 @@
     "agent": "opencode",
     "version": "2.7.0",
     "date": "2027-01-01",
-    "archive": "0.3.1",
+    "archive": "0.5.0",
     "signedIn": false,
     "checks": {
       "form": "pass",
@@ -26,13 +26,13 @@
       "wake": "pass",
       "wayOut": "pass"
     },
-    "code": "1b8c64cc6f6d6b502ab34436f3cbd86fca3112bf7724a02a651f25a8fd4c1480"
+    "code": "97c2967327fbaa1a20dccd1f030b1f34a7ec59ab996910fb7f515e2c56610b0c"
   },
   {
     "agent": "goose",
     "version": "1.64.0",
     "date": "2027-01-01",
-    "archive": "0.3.1",
+    "archive": "0.5.0",
     "signedIn": false,
     "checks": {
       "form": "pass",
@@ -41,7 +41,7 @@
       "wake": "pass",
       "wayOut": "pass"
     },
-    "code": "9f16fb65fca6c995c4b59f677a1e726d43b0cde7e331cf16e1abe33b91e51580"
+    "code": "9c4c778ddef6c2d23a31edce6e2a8f34c03873ddda65c5f5abce5d56adda0fb2"
   },
   {
     "agent": "pi",
@@ -107,7 +107,7 @@
     "agent": "crush",
     "version": "1.2.1",
     "date": "2027-01-01",
-    "archive": "0.3.1",
+    "archive": "0.5.0",
     "signedIn": false,
     "checks": {
       "form": "pass",
@@ -116,13 +116,13 @@
       "wake": "pass",
       "wayOut": "pass"
     },
-    "code": "d055f380253004f7c1bfee3d977705d2520644311d03ff43e6ff2ebad564da79"
+    "code": "694a72e4f60200d52765c576ada21831ae8666e7ab2b5444b61115fee7626ed8"
   },
   {
     "agent": "cline",
     "version": "3.0.77",
     "date": "2027-01-01",
-    "archive": "0.3.1",
+    "archive": "0.5.0",
     "signedIn": false,
     "checks": {
       "form": "pass",
@@ -131,13 +131,13 @@
       "wake": "not applicable: no entry and no hook",
       "wayOut": "not applicable: no entry and no hook"
     },
-    "code": "8a0b9a238abd012fa9b2cc4c60630a6879f17f4fcd32e1f5fce5b5243202f8ad"
+    "code": "3bed17cda32c711059392d46d549200ee71d0273e781dd2e2658939cf55453f7"
   },
   {
     "agent": "aider",
     "version": "0.86.2",
     "date": "2027-01-01",
-    "archive": "0.3.1",
+    "archive": "0.5.0",
     "signedIn": false,
     "checks": {
       "form": "pass",
@@ -146,6 +146,6 @@
       "wake": "not applicable: no entry and no hook",
       "wayOut": "not applicable: no entry and no hook"
     },
-    "code": "8a0b9a238abd012fa9b2cc4c60630a6879f17f4fcd32e1f5fce5b5243202f8ad"
+    "code": "3bed17cda32c711059392d46d549200ee71d0273e781dd2e2658939cf55453f7"
   }
 ]
