@@ -6,6 +6,7 @@ import type {
 import { jsonText } from '../json-text.js';
 import { createLateOutput, isTaskKey } from '../redact/late-output.js';
 import type { LateOutput } from '../redact/late-output.js';
+import { withoutListedParts } from '../redact/listed-parts.js';
 import { RULESET_ID, RULESET_VERSION } from '../redact/rules.js';
 import { REDACTION_DROP } from '../redact/runner.js';
 import type { RedactedText, RedactionRunner } from '../redact/runner.js';
@@ -179,7 +180,7 @@ function blockDraft(ctx: FileContext, block: MappedBlock, uid: string, ts: strin
       open.delete(block.id);
       return {
         ...base, kind: 'tool_result', tool: names.get(block.id) ?? null, toolUseId: block.id,
-        text: dropped ? LISTED_FILE_DROP : block.text, fixed: dropped,
+        text: dropped ? LISTED_FILE_DROP : withoutListedParts(block.text, cwd ?? ''), fixed: dropped,
       };
     }
     default: {

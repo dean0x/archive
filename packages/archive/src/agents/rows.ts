@@ -128,6 +128,30 @@ export function withoutListedFiles(text: string, folder: string, header: RegExp,
   return text;
 }
 
+/**
+ * A search of OpenCode or Crush names each file in a heading line, with the found lines below it. The lines of a listed
+ * file are cut, up to the next heading of a file that is not listed. `heading` takes a whole line, with the path as its
+ * first group. Only `\n` ends a line, so that a `\r` inside a found line makes no heading. More headings than the limit
+ * count as listed.
+ */
+export function withoutListedSearch(text: string, folder: string, heading: RegExp): string {
+  const kept: string[] = [];
+  let judged = 0;
+  let listed = false;
+  for (const line of text.split('\n')) {
+    const whole = line.endsWith('\r') ? line.slice(0, -1) : line;
+    const path = heading.exec(whole)?.[1];
+    if (path !== undefined) {
+      judged += 1;
+      const hit = judged > MAX_ATTACHED || isListedAddress(path, folder);
+      if (hit && !listed) kept.push(`${whole}${LISTED_FILE_DROP}`);
+      listed = hit;
+    }
+    if (!listed) kept.push(line);
+  }
+  return kept.join('\n');
+}
+
 /** The start of the text of a file in an answer: a fence, an edit block, or a header of a patch or of a diff. */
 const FENCE = /^[ \t>]*(?:`{3,}|~{3,})|<(?:source|code|pre|codeblock|sourcecode)\b|^<{5,9} SEARCH\b|^\*\*\* (?:Begin Patch|(?:Update|Add|Delete) File:)|^(?:---|\+\+\+) \S/u;
 const FENCE_END = /^[ \t>]*(?:`{3,}|~{3,})[ \t]*$|<\/(?:source|code|pre|codeblock|sourcecode)>|^>{5,9} REPLACE\b|^\*\*\* End Patch\b/u;

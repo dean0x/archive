@@ -630,6 +630,19 @@ describe('the scan of the Crush databases', () => {
       expect([all.includes(VALUE), all.includes(LISTED_FILE_DROP), all.includes(CONTROL)]).toEqual([false, true, true]);
     });
 
+  it('ends the cut of a listed file at the next file that is not listed, and not at a `\\r` in a found line', async () => {
+    const db = database(own());
+    // The first found line of the listed file holds what would name a next file, if `\r` ended a line.
+    const listed = `/w/.env:\n  Line 1, Char 1: x\r/w/b.ts:\n  Line 2, Char 1: ${line(VALUE)}\n`;
+    db.message(SESSION, 'assistant', [crushCall('g', 'grep', { pattern: 'gate', path: '.' }), crushFinish('tool_use')]);
+    db.message(SESSION, 'tool', [crushResult('g', `${found(['/w/parser.ts', 'kept'])}\n${listed}\n${found(['/w/c.ts', CONTROL])}`)]);
+
+    await run();
+
+    const all = everything();
+    expect([all.includes(VALUE), all.includes(LISTED_FILE_DROP), all.includes(CONTROL)]).toEqual([false, true, true]);
+  });
+
   it.each([
     ['one long line that ends as a file line', `${'a:'.repeat(500_000)}`],
     ['many lines', `${'/w/a.ts:\n  Line 1: x\n'.repeat(50_000)}`],

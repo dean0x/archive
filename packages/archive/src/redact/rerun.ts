@@ -35,6 +35,7 @@ import { readTombstones } from '../store/tombstones.js';
 import { LOCK_WAIT_MS } from '../store/writer.js';
 import { createLateOutput, createRunningSessions } from './late-output.js';
 import type { LateOutput, RunningSessions } from './late-output.js';
+import { withoutListedParts } from './listed-parts.js';
 import { RULESET_ID, RULESET_VERSION } from './rules.js';
 import { REDACTION_DROP, createRedactionRunner, runnerPool } from './runner.js';
 import type { RedactedText, Runners, ThreadRunner } from './runner.js';
@@ -327,13 +328,23 @@ interface StoredRule {
   readonly dropped: Set<string>;
 }
 
+/**
+ * A stored result with each part of a listed file as the marker. The folder of its call is not known here. Each other
+ * event stays.
+ */
+function withoutParts(event: ArchiveEvent): ArchiveEvent {
+  if (event.kind !== 'tool_result') return event;
+  const text = withoutListedParts(event.text, '');
+  return text === event.text ? event : { ...event, text };
+}
+
 /** Apply rule 7 to a stored event. The events come in their order, so a tool use comes before its result. */
 function judgeStored({ calls, tasks, dropped: hits }: StoredRule, event: ArchiveEvent): ArchiveEvent {
   const late = tasks.get(event.agent) ?? createLateOutput({});
   tasks.set(event.agent, late);
   const dropped: ArchiveEvent = { ...event, text: LISTED_FILE_DROP, truncated: false };
   if (event.kind === 'system') return late.isDroppedNotice(event.text) ? dropped : event;
-  if (event.tool_use_id === null) return event;
+  if (event.tool_use_id === null) return withoutParts(event);
   const key = `${event.agent}:${event.tool_use_id}`;
   if (event.kind === 'tool_use' && event.tool !== null) {
     const verdict = judgeStoredToolUse(event.tool, event.text);
@@ -349,7 +360,7 @@ function judgeStored({ calls, tasks, dropped: hits }: StoredRule, event: Archive
     late.learn(event.text, undefined, hit);
     if (hit) for (const id of hitsOf(late.snapshot())) hits.add(id);
   }
-  return hit === true ? dropped : event;
+  return hit === true ? dropped : withoutParts(event);
 }
 
 /** One event with its text as the replay or the stored text, redacted again, gives it. Seq, time and links stay. */
@@ -471,7 +482,7 @@ function judgeAgentStored(
 ): Judged {
   const id = event.tool_use_id;
   const fresh = row === undefined || row.split ? undefined : row.fresh;
-  const kept = { event, fresh, cut: false };
+  const kept = { event: withoutParts(event), fresh, cut: false };
   if (row?.hit === true && id !== null) hits.add(id);
   if (event.kind === 'tool_result') {
     if (id === null) return kept;

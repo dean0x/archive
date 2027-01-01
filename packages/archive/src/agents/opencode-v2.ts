@@ -8,7 +8,7 @@ import { asOnlyHere } from './form.js';
 import type { FormRow } from './form.js';
 import { NOTHING, damaged, jsonFields, marksOf, millisOf, taken, text, withoutEmbeddedFiles } from './opencode-read.js';
 import type { Line, Place, Query, Said, Taken } from './opencode-read.js';
-import { baseRow, callRows, mediaRows, resultRows, summaryRows, textOf, unknownRow, withoutListedFiles } from './rows.js';
+import { baseRow, callRows, mediaRows, resultRows, summaryRows, textOf, unknownRow, withoutListedSearch } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -57,7 +57,7 @@ const UNKNOWN_FOLDER = '.docker';
 /** A script that calls the tool which changes the current folder. */
 const CD_IN_SCRIPT = /(?:\.\s*cd|\[\s*["'`]cd["'`]\s*\])\s*\(/u;
 /** The line of a search result that names the file of the lines after it: the other lines of a file start with a space. */
-const FOUND_FILE = /^(?! )(.+):$/gmu;
+const FOUND_FILE = /^(?! )(.+):$/su;
 /** The sources of a synthetic text that stays. Another one can hold output or the content of a file. */
 const KEPT_SOURCES: ReadonlySet<unknown> = new Set(['goal']);
 
@@ -244,7 +244,7 @@ function outputRows(
   const fault = failed ? textOf(fieldsOf(state?.['error'])?.['message']) : undefined;
   const output = [...(fault === undefined ? [] : [fault]), ...texts].join('\n');
   // A search gives lines of the files that it finds, so no argument of the call names them.
-  const kept = call['name'] === 'grep' ? withoutListedFiles(output, folder, FOUND_FILE) : output;
+  const kept = call['name'] === 'grep' ? withoutListedSearch(output, folder, FOUND_FILE) : output;
   const media = blocks.flatMap(block => (block?.['type'] === 'file'
     ? [{ type: textOf(block['mime'])?.startsWith('image/') === true ? 'image' : 'audio' }] : []));
   const rows = resultRows(line, callId, [{ type: 'text', text: kept }, ...media], context.id).map(row => {

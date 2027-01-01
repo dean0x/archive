@@ -804,14 +804,16 @@ describe('the rows of an OpenCode session', () => {
       .toEqual(['/invented/project/deep', '/other', undefined]);
   });
 
-  it('cuts a search result from the first file of the secret list', () => {
-    const found = `Found 3 matches\n/invented/project/a.ts:\n  Line 1: kept\n\n/invented/project/.env:\n  Line 1: ${VALUE}`;
+  it('cuts the found lines of a listed file from a search result, up to the next file that is not listed', () => {
+    const listed = `/invented/project/.env:\n  Line 1: x\r/invented/project/b.ts:\n  Line 2: ${VALUE}\n` +
+      `/invented/project/id_rsa:\n  Line 1: ${VALUE}`;
+    const found = `Found 4 matches\n/invented/project/a.ts:\n  Line 1: kept\n${listed}\n/invented/project/c.ts:\n  Line 1: too`;
     message('assistant', [ran('c1', 'grep', { pattern: 'e' }, found)]);
 
     const [result] = saidBy(read().rows);
 
-    expect([result?.includes('Line 1: kept'), result?.includes(VALUE), result?.includes(LISTED_FILE_DROP)])
-      .toEqual([true, false, true]);
+    expect(result).toBe('Found 4 matches\n/invented/project/a.ts:\n  Line 1: kept\n' +
+      `/invented/project/.env:${LISTED_FILE_DROP}\n/invented/project/c.ts:\n  Line 1: too`);
   });
 
   const revert = (value: unknown): void => change(db => {

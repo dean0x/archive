@@ -8,7 +8,7 @@ import {
 } from './database.js';
 import type { DatabasePage, PageQuery, SessionList, SqlRow, SqlValue, TableSet } from './database.js';
 import type { FormChunk, FormRead, FormRow, FormSession, FormSource } from './form.js';
-import { baseRow, callRows, resultRows, textOf, unknownRow, withoutListedFiles } from './rows.js';
+import { baseRow, callRows, resultRows, textOf, unknownRow, withoutListedSearch } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -29,7 +29,7 @@ const MAX_ROWID = 9_223_372_036_854_775_807n;
  * The line of a search result that names the file of the lines after it: `<path>:`. Each line of a found text starts
  * with two spaces.
  */
-const FOUND_FILE = /^(?! {2})(.+):$/gmu;
+const FOUND_FILE = /^(?! {2})(.+):$/su;
 /** The roles of the rows that Crush writes. */
 const ROLES: ReadonlySet<unknown> = new Set(['user', 'assistant', 'tool']);
 /** The starts of the texts that the program writes as a prompt and does not hide. */
@@ -324,7 +324,7 @@ function resultOf(session: CrushSession, state: ReadState, message: Message, dat
   const rowId = callId && callRowId(callId, state.calls.get(callId) ?? 1);
   // A search gives lines of the files that it finds, so no argument of the call names them.
   const searched = rowId !== undefined && state.searches.has(rowId);
-  const kept = searched ? withoutListedFiles(content, session.folder, FOUND_FILE) : content;
+  const kept = searched ? withoutListedSearch(content, session.folder, FOUND_FILE) : content;
   return resultRows(message.line, callId, [{ type: 'text', text: kept }, ...media], rowId);
 }
 

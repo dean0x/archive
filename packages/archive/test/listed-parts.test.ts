@@ -1,0 +1,335 @@
+import { readFileSync, readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { err, ok, parseAgentKey } from '@internal/contract';
+import type { ProjectRef } from '@internal/contract';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { agentSession, called, resulted } from '../../../tests/helpers/agent-session.js';
+import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { SESSION } from '../../../tests/helpers/capture-batch.js';
+import { captureSession, storedEvents } from '../../../tests/helpers/session-capture.js';
+import { assistantEntry, resultEntry, toolUse, userEntry } from '../../../tests/helpers/transcript.js';
+import { writeSession } from '../../../tests/helpers/worker-fixture.js';
+import { sessionIdFor } from '../src/agents/identity.js';
+import { checkActiveProject } from '../src/project.js';
+import { redactText } from '../src/redact/engine.js';
+import * as listedParts from '../src/redact/listed-parts.js';
+import { rerunRedaction } from '../src/redact/rerun.js';
+import { RULESET_ID, RULESET_VERSION } from '../src/redact/rules.js';
+import type { ThreadRunner } from '../src/redact/runner.js';
+import { LISTED_FILE_DROP as DROP } from '../src/redact/secret-files.js';
+import { repairAtStart } from '../src/store/repair.js';
+
+const FOLDER = '/work/shop';
+
+/** The lines after the cut. The cut text is cut no further, and a text with nothing listed comes back as it is. */
+function cut(lines: readonly string[], folder = FOLDER): string[] {
+  const once = listedParts.withoutListedParts(lines.join('\n'), folder);
+  expect(listedParts.withoutListedParts(once, folder)).toBe(once);
+  return once.split('\n');
+}
+
+const stays = (lines: readonly string[], folder = FOLDER): void => {
+  expect(cut(lines, folder)).toEqual([...lines]);
+};
+
+const diffLine = (name: string): string => `diff --git a/${name} b/${name}`;
+const diffOf = (name: string): string[] => [
+  diffLine(name), 'index 1a2b3c4..5d6e7f8 100644', `--- a/${name}`, `+++ b/${name}`, '@@ -1 +1 @@',
+  `-old words of ${name}`, `+new words of ${name}`, ' kept context',
+];
+const dropped = (name: string): string[] => [diffLine(name), DROP];
+const HASH = 'b'.repeat(40);
+
+describe('a diff', () => {
+  const [A, B, C] = [diffOf('.env'), diffOf('src/a.ts'), diffOf('src/b.ts')];
+
+  it.each([
+    ['first', [A, B, C], [dropped('.env'), B, C]],
+    ['in the middle', [B, A, C], [B, dropped('.env'), C]],
+    ['last', [B, C, A], [B, C, dropped('.env')]],
+    ['twice in turn', [A, diffOf('keys/id_rsa'), B], [dropped('.env'), dropped('keys/id_rsa'), B]],
+  ])('loses the part of a listed file that stands %s', (_name, parts, kept) => {
+    expect(cut(parts.flat())).toEqual(kept.flat());
+  });
+
+  it.each([`commit ${HASH}`, `commit ${'c'.repeat(64)} (HEAD -> main)`])(
+    'ends a listed part at `%s`, and keeps the next message', commit => {
+      const next = [commit, 'Author: A <a@example.test>', '', '    the next message', ''];
+      expect(cut([...A, ...next, ...B])).toEqual([...dropped('.env'), ...next, ...B]);
+    },
+  );
+
+  it('ends no listed part at a line that only starts like a commit', () => {
+    expect(cut([...A, 'commit to this later', `commit ${'d'.repeat(39)}`])).toEqual(dropped('.env'));
+  });
+
+  it.each(['diff --cc .env', 'diff --combined config/prod.tfvars'])('reads the name of `%s`', line => {
+    const merged = [line, 'index 1a2b3c4,5d6e7f8..9a9a9a9', '@@@ -1,1 -1,1 +1,1 @@@', '- words', ' +words'];
+    expect(cut([...B, ...merged, ...C])).toEqual([...B, line, DROP, ...C]);
+  });
+
+  it.each([
+    ['no prefix', 'diff --git .env .env'],
+    ['no prefix and a path with a space', 'diff --git my keys/server.pem my keys/server.pem'],
+    ['a path with a space', 'diff --git a/my config/.env b/my config/.env'],
+    ['quoted names', 'diff --git "a/caf\\303\\251/.env" "b/caf\\303\\251/.env"'],
+    ['a path of Windows', 'diff --git a/conf\\.env b/conf\\.env'],
+  ])('reads a diff line with %s', (_name, line) => {
+    expect(cut([line, '@@ -1 +1 @@', '+words'])).toEqual([line, DROP]);
+  });
+
+  it.each([
+    ['from a listed name', 'diff --git a/.env b/settings.txt', ['rename from .env', 'rename to settings.txt']],
+    ['to a listed name', 'diff --git a/x b/y', ['rename from x', 'rename to .env']],
+    ['copied from a listed name', 'diff --git a/x b/y', ['copy from .env', 'copy to y']],
+    ['with the name below it only', 'diff --git a/x b/y', ['--- a/.env\t2026-01-01', '+++ /dev/null']],
+  ])('drops a renamed file %s', (_name, line, headers) => {
+    expect(cut([line, 'similarity index 90%', ...headers, '@@ -1 +1 @@', '+words'])).toEqual([line, DROP]);
+  });
+
+  it('takes no name from the lines below the first `@@`', () => {
+    stays([...B, '--- a/.env', '+++ b/.env', '-.env:3:words', '\\ No newline at end of file']);
+  });
+
+  it('keeps the lines of a diff that is not listed, also where they look like a search', () => {
+    stays([...diffOf('notes.md'), '+.env:1:words', ' .env:2:words', '-id_rsa:words', '@@ -9 +9 @@ .env:1:x']);
+  });
+
+  it('tests the lines of a search after the diff', () => {
+    expect(cut([...B, '.env:3:words'])).toEqual([...B, `.env:3:${DROP}`]);
+  });
+
+  it('reads the lines through color codes, and keeps the bytes of the lines that stay', () => {
+    const colored = (line: string) => `\u001b[1m${line}\u001b[m\u001b[K`;
+    const kept = [colored(diffLine('src/a.ts')), '\u001b[32m+words\u001b[m'];
+    expect(cut([colored(diffLine('.env')), '\u001b[32m+words\u001b[m', ...kept]))
+      .toEqual([colored(diffLine('.env')), DROP, ...kept]);
+  });
+
+  it('reads the lines of a text with `\\r\\n`', () => {
+    const text = [...A, ...B].map(line => `${line}\r`);
+    expect(cut(text)).toEqual([`${diffLine('.env')}\r`, DROP, ...B.map(line => `${line}\r`)]);
+  });
+});
+
+describe('a search with line numbers', () => {
+  it.each([
+    ['.env:3:words', '.env:3:'], ['config/.env-4-words', 'config/.env-4-'], ['C:\\work\\.env:3:words', 'C:\\work\\.env:3:'],
+    ['HEAD:.env:3:words', 'HEAD:.env:3:'], ['HEAD:.env-3-words', 'HEAD:.env-3-'], ['keys/server.pem:3:5:words', 'keys/server.pem:3:'],
+    ['run-1-of/.env-12-words', 'run-1-of/.env-12-'], ['.env-3-see http://host:80:words', '.env-3-'],
+    ['\u001b[35m.env\u001b[m\u001b[36m:\u001b[m\u001b[32m3\u001b[m\u001b[36m:\u001b[mwords', '.env:3:'],
+  ])('keeps the place of `%j` and drops its text', (line, place) => {
+    expect(cut([line])).toEqual([`${place}${DROP}`]);
+  });
+
+  it('makes one line of the lines of one listed file that follow each other', () => {
+    expect(cut(['.env:1:a', '.env:2:b', '.env-3-c', 'src/a.ts:1:d', '.env:9:e', 'id_rsa:1:f', '--', 'id_rsa:5:g']))
+      .toEqual([`.env:1:${DROP}`, 'src/a.ts:1:d', `.env:9:${DROP}`, `id_rsa:1:${DROP}`, '--', `id_rsa:5:${DROP}`]);
+  });
+
+  it('keeps the lines of other files', () => {
+    stays(['src/env.ts:3:const a = 1', 'src/a.ts-4-// .env', '2026-01-01 12:30:45 started', 'a.ts:12:5 - error']);
+  });
+});
+
+describe('a search with no line numbers', () => {
+  it.each([
+    ['.env:KEY=words', '.env:'], ['config/server.pem:words', 'config/server.pem:'], ['D:\\keys\\id_rsa:words', 'D:\\keys\\id_rsa:'],
+    ['HEAD:.env:KEY=words', 'HEAD:.env:'], ['credentials:words', 'credentials:'], ['src/credentials: words', 'src/credentials:'],
+  ])('keeps the path of `%j` and drops its text', (line, place) => {
+    expect(cut([line])).toEqual([`${place}${DROP}`]);
+  });
+
+  it('keeps a text that only speaks of a listed file', () => {
+    stays(['Copy .env.example to .env before you start.', 'The file .env holds settings.', 'see .env: it is read',
+      'open the key: server.key', '.env:', 'credentials:']);
+  });
+
+  it('keeps a numbered list and a YAML file', () => {
+    stays(['1. Open the app.', '2. Read the credentials.', 'credentials:', '  user: someone', 'credentials: none',
+      'kind: Config', '- name: first', 'port: 8080']);
+  });
+});
+
+describe('a search with the path as a heading', () => {
+  const listed = ['.env', '1:KEY=words', '2-context', '--', '9:KEY=more'];
+  const other = ['src/a.ts', '3:const a = 1'];
+
+  it.each([
+    ['first', [listed, [''], other], [['.env', DROP], [''], other]],
+    ['in the middle', [other, [''], listed, [''], other], [other, [''], ['.env', DROP], [''], other]],
+    ['last', [other, [''], listed], [other, [''], ['.env', DROP]]],
+    ['with no empty line after it', [listed, other], [['.env', DROP], other]],
+    ['twice in turn', [listed, ['id_rsa', '1:words'], other], [['.env', DROP], ['id_rsa', DROP], other]],
+  ])('loses the lines of a listed file that stands %s', (_name, parts, kept) => {
+    expect(cut(parts.flat())).toEqual(kept.flat());
+  });
+
+  it('keeps a line in the part that has no numbered line after it', () => {
+    expect(cut(['.env', '1:words', 'a wrapped rest', '', 'done'])).toEqual(['.env', DROP, '', 'done']);
+  });
+
+  it('is no heading with no numbered line below it', () => {
+    stays(['.env', 'src/a.ts', '.env.example', 'README.md']);
+  });
+
+  it('drops the lines below a path that also reads as a search line', () => {
+    expect(cut(['credentials-2024-old.txt', '1:words'])).toEqual([`credentials-2024-${DROP}`, DROP]);
+  });
+});
+
+describe('a search of Gemini CLI', () => {
+  const listed = ['File: .env', 'L1: KEY=words', 'L2: more', '---', 'still words'];
+  const other = ['File: src/a.ts', 'L2: const a = 1'];
+  const head = ['Found 3 matches for pattern "KEY":', '---'];
+
+  it.each([
+    ['first', [listed, other], [['File: .env', DROP], other]],
+    ['in the middle', [other, listed, other], [other, ['File: .env', DROP], other]],
+    ['last', [other, listed], [other, ['File: .env', DROP]]],
+  ])('loses the lines of a listed file that stands %s', (_name, parts, kept) => {
+    const joined = (blocks: readonly string[][]) => [...head, ...blocks.flatMap((block, at) => (at === 0 ? block : ['---', ...block]))];
+    expect(cut(joined(parts))).toEqual(joined(kept));
+  });
+});
+
+describe('a folder read of Gemini CLI', () => {
+  const END = '--- End of content ---';
+  const file = (path: string, ...body: string[]) => [`--- ${path} ---`, '', ...body, ''];
+  const listed = file('/work/shop/.env', 'KEY=words', '--- notes ---', 'more words', '--- relative/a.ts ---');
+  const other = file('/work/shop/a.ts', 'const a = 1');
+  const gone = ['--- /work/shop/.env ---', DROP];
+
+  it.each([
+    ['first', [listed, other, other], [gone, other, other]],
+    ['in the middle', [other, listed, other], [other, gone, other]],
+    ['last', [other, other, listed], [other, other, gone]],
+    ['twice in turn', [listed, file('/work/id_rsa', 'words'), other], [gone, ['--- /work/id_rsa ---', DROP], other]],
+  ])('loses the text of a listed file that stands %s', (_name, parts, kept) => {
+    expect(cut([...parts.flat(), END])).toEqual([...kept.flat(), END]);
+  });
+
+  it.each(['C:\\work\\.env', '\\\\host\\share\\.env', 'D:/work/.env'])('takes `%s` as a full path', path => {
+    expect(cut([...file(path, 'words'), ...other])).toEqual([`--- ${path} ---`, DROP, ...other]);
+  });
+
+  it('is found after a diff in the same result', () => {
+    expect(cut([...diffOf('notes.patch'), ...listed])).toEqual([...diffOf('notes.patch'), ...gone]);
+  });
+
+  it('keeps a heading of a relative path', () => {
+    stays(['--- .env ---', 'words', END]);
+  });
+});
+
+describe('the folder of the search', () => {
+  it.each([
+    ['/home/a/.docker', ['config.json:3:"auth": "words"'], [`config.json:3:${DROP}`]],
+    ['/home/a/.docker', ['config.json', '3:"auth": "words"'], ['config.json', DROP]],
+    ['/home/a/project/.crush', ['logs/a.txt:2:words'], [`logs/a.txt:2:${DROP}`]],
+  ])('makes a short path in %s listed', (folder, lines, kept) => {
+    expect(cut(lines, folder)).toEqual(kept);
+    stays(lines);
+  });
+
+  it('cuts neither a marker line nor a cut line a second time', () => {
+    const heading = ['notes.txt', '1:words'];
+    expect(cut(heading, '/home/a/project/.crush')).toEqual(['notes.txt', DROP]);
+    // The first cut line reads as a listed path, and a numbered line stands below it after the merge.
+    expect(cut(['id_rsa:1:words', 'id_rsa:2:see a/b', '12:words'])).toEqual([`id_rsa:1:${DROP}`, '12:words']);
+  });
+
+  it('is not put before a full path', () => {
+    stays(['/work/a.ts:3:words'], '/home/a/project/.crush');
+  });
+});
+
+describe('the time of the cut', () => {
+  it.each(['-1', ':1', '.env ', '--- /a ---\n', 'diff --git a b\n', 'x'])('is linear for many of `%j`', unit => {
+    // The listed name at the end keeps the fast way out away.
+    const text = `${unit.repeat(Math.ceil(1_000_000 / unit.length))}\n.env`;
+    const start = performance.now();
+
+    listedParts.withoutListedParts(text, FOLDER);
+
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+});
+
+describe('each user of the cut', () => {
+  const NATIVE = '0199a213-81c0-7800-8aa1-bbab2a035a53';
+  const AGENT_SESSION = unwrap(sessionIdFor('reader', unwrap(parseAgentKey('codex')), NATIVE));
+  const VALUE = 'plainlistedwords';
+  const OUTPUT = [...diffOf('.env'), ...diffOf('src/a.ts')].join('\n').replace('old words of .env', VALUE);
+  const KEPT = [...dropped('.env'), ...diffOf('src/a.ts')].join('\n');
+  const engine: ThreadRunner = {
+    redact: (text, cap) => Promise.resolve(redactText(text, cap)), close: () => undefined, spent: () => false,
+  };
+  let p: ProjectRef;
+
+  beforeEach(() => {
+    p = unwrap(checkActiveProject(initializedRoot()));
+    unwrap(repairAtStart(p));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(p.root, { recursive: true });
+  });
+
+  const holds = (word: string): boolean => readdirSync(p.root, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .some(entry => readFileSync(join(entry.parentPath, entry.name)).includes(word));
+
+  async function captureClaude(output: string): Promise<string> {
+    const path = writeSession(p.root, SESSION, [
+      userEntry(1, 'show the change', {}, p.root),
+      assistantEntry(2, [toolUse('t1', 'Bash', { command: 'git diff' })], {}, p.root),
+      resultEntry(3, 't1', output, p.root),
+    ]);
+    await captureSession(p, SESSION, { sources: [{ key: 'main', path }] });
+    return storedEvents(p, SESSION).at(-1)?.text ?? '';
+  }
+
+  async function captureAgent(output: string): Promise<string> {
+    await agentSession(p, { agent: 'codex', nativeId: NATIVE, rows: [called('c1', 'git diff'), resulted('c1', output)] });
+    return storedEvents(p, AGENT_SESSION).at(-1)?.text ?? '';
+  }
+
+  it.each([['Claude Code', captureClaude], ['another agent', captureAgent]])(
+    'stores no listed part at the capture of %s', async (_name, capture) => {
+      expect(await capture(OUTPUT)).toBe(KEPT);
+      expect(holds(VALUE)).toBe(false);
+    },
+  );
+
+  it.each([['Claude Code', captureClaude, SESSION], ['another agent', captureAgent, AGENT_SESSION]])(
+    'drops the part from the stored text of %s in a rerun', async (_name, capture, sessionId) => {
+      const spy = vi.spyOn(listedParts, 'withoutListedParts').mockImplementation(text => text);
+      expect(await capture(OUTPUT)).toBe(OUTPUT);
+      spy.mockRestore();
+
+      const report = await rerunRedaction(p, {
+        makeRunner: () => engine, ruleset: { rules: RULESET_ID, version: RULESET_VERSION + 1 },
+      });
+
+      expect(report.ok ? ok(true) : err(report.error.code)).toEqual(ok(true));
+      expect(storedEvents(p, sessionId).at(-1)?.text).toBe(KEPT);
+      expect(holds(VALUE)).toBe(false);
+    },
+  );
+
+  it('keeps the text after a listed part of more than 2,000 characters', async () => {
+    const long = [diffLine('.env'), '@@ -1 +1 @@', `+${'word '.repeat(600)}`];
+    const stored = await captureAgent([...long, ...diffOf('src/a.ts'), ...long].join('\n'));
+
+    expect(stored).toBe([...dropped('.env'), ...diffOf('src/a.ts'), ...dropped('.env')].join('\n'));
+  });
+
+  it('stores no piece of a listed value that the size cut would split', async () => {
+    const head = `${diffLine('.env')}\n@@ -1 +1 @@\n+`;
+    const stored = await captureClaude(`${head}${'a '.repeat((1_990 - head.length) / 2 | 0)}${VALUE}`);
+
+    expect(stored).toBe(dropped('.env').join('\n'));
+    expect(holds(VALUE.slice(0, 5))).toBe(false);
+  });
+});

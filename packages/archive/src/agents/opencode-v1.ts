@@ -7,7 +7,7 @@ import { MAX_LIST_ROWS, compareKeys, fetchByKey, groupsOf, guardedSql } from './
 import type { SqlRow, SqlValue } from './database.js';
 import { NOTHING, damaged, jsonFields, marksOf, millisOf, taken, text, withoutEmbeddedFiles } from './opencode-read.js';
 import type { Line, Query, Said, Taken } from './opencode-read.js';
-import { baseRow, callRows, resultRows, textOf, unknownRow, withoutListedFiles } from './rows.js';
+import { baseRow, callRows, resultRows, textOf, unknownRow, withoutListedSearch } from './rows.js';
 import type { RowLine } from './rows.js';
 import { fieldsOf } from './tools.js';
 import type { Fields } from './tools.js';
@@ -43,7 +43,7 @@ const SILENT_PARTS: ReadonlySet<string> =
 /** The whole text of the note for a tool that the person ran. */
 const RAN_BY_PERSON = 'The following tool was executed by the user';
 /** The line of a search result that names the file of the lines after it. */
-const FOUND_FILE = /^((?:\/|[A-Za-z]:[\\/]).*):$/gmu;
+const FOUND_FILE = /^((?:\/|[A-Za-z]:[\\/]).*):$/su;
 
 // From the session row, so that a session with no message gives a row and a deleted one gives none.
 const MESSAGE_IDS_SQL = `SELECT ${text('m.id', 'id')}, m.time_created AS at, octet_length(m.data) AS bytes ` +
@@ -177,7 +177,7 @@ function outputRows(
   const output = failed ? textOf(state['error']) ?? '' : state['output'];
   if (typeof output !== 'string') return damaged(line);
   // A search gives lines of the files that it finds, so no argument of the call names them.
-  const kept = tool === 'grep' ? withoutListedFiles(output, session.cwd, FOUND_FILE) : output;
+  const kept = tool === 'grep' ? withoutListedSearch(output, session.cwd, FOUND_FILE) : output;
   return taken(resultRows(line, callId, [{ type: 'text', text: kept }, ...mediaBlocks(state['attachments'])], id));
 }
 

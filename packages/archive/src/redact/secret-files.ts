@@ -34,6 +34,9 @@ const [DOCKER_DIR = '', DOCKER_FILE = ''] = DOCKER_CONFIG.split('/');
 // A shell does not match the dot of a name with a glob, so a glob for the Docker folder starts with a part of its name.
 const DOCKER_DIR_GLOB = /^\.do/u;
 
+/** A text with none of these stems names no file of the list. */
+export const LISTED_STEMS: readonly string[] = [...EXACT_NAMES, ...NAME_PREFIXES, ...NAME_SUFFIXES, DOCKER_FILE];
+
 // The fields that name a file or a glob of files, in any tool. A field name is compared in lower case, without `_` and `-`.
 const PATH_FIELDS: ReadonlySet<string> =
   new Set(['filepath', 'notebookpath', 'path', 'paths', 'filename', 'file', 'glob', 'includepattern']);
@@ -42,7 +45,7 @@ const COMMAND_FIELDS: ReadonlySet<string> = new Set([
   'cmd', 'script', 'shell', 'run', 'input', 'keys', 'args', 'argv', 'arguments',
 ]);
 // The one name of the list that also starts common words. With no dot or folder, in a sentence, it names no file.
-const PROSE_WORD = /^credentials[\w-]*$/iu;
+export const PROSE_WORD = /^credentials[\w-]*$/iu;
 const WEB_ADDRESS = /^\s*https?:\/\//iu;
 // Marks that can touch a name in a sentence.
 const EDGE_MARKS = '.@\u2018\u2019\u201c\u201d';

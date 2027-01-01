@@ -102,8 +102,8 @@ const CLINE_SESSION_FILES: readonly RegExp[] = [
   /\$\{?cline_(?:dir|data_dir|session_data_dir|db_data_dir)(?!\w)/u,
 ];
 const SESSION_FILES: readonly RegExp[] = [...AIDER_SESSION_FILES, ...CRUSH_SESSION_FILES, ...CLINE_SESSION_FILES];
-// A word with none of these names no file of the lists above, so it is not parsed.
-const SESSION_PROGRAMS = /aider|crush|cline/iu;
+/** A word with none of these names no file of the lists above, so it is not parsed. */
+export const SESSION_PROGRAMS = /aider|crush|cline/iu;
 // Not the backslash, which separates the parts of a Windows path.
 const PLACE_SEPARATORS = /[\s;&|<>()`"'=:]+/u;
 // The files and folders in which an agent saves the output of a tool or of a command, also the session files that a
