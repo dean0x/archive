@@ -566,7 +566,10 @@ describe('old and new versions on one store', () => {
       status: 0, stderr: '', stdout: expect.stringContaining('items: 0'),
     });
     await noteWorker(w, [...old, 'worker']);
-    await acceptNote(w, old);
+    const { waiting, accepted } = await acceptNote(w, old);
+    expect([waiting.status, waiting.stderr, accepted.status, accepted.stderr]).toEqual([0, '', 0, '']);
+    expect(waiting.stdout).not.toContain(LESSON.title);
+    expect(accepted.stdout).toContain(LESSON.title);
 
     expect(await w.ok(install.bin, 'notes', 'lantern')).toContain(LESSON.title);
     expect(await w.ok(install.bin, 'curation', 'status')).toContain('items: 1');
