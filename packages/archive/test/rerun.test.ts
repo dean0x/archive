@@ -734,6 +734,36 @@ describe('a session of another agent', () => {
     expect(texts()).toEqual(judged);
   });
 
+  const open = unwrap(parseAgentKey('opencode'));
+  const openId = unwrap(sessionIdFor('reader', open, NATIVE));
+  const openCall = (tool: string, input: unknown): FormRow => {
+    const callId = 'same-call';
+    return { ...called(callId, ''), type: 'tool_call', callId, tool, input,
+      use: toolUseOf(open, tool, input), imported: false };
+  };
+  const openResults = () => storedEvents(p, openId).filter(event => event.kind === 'tool_result').map(event => event.text);
+
+  it.each(['stored text', 'source'])('keeps the later clean OpenCode result by %s when its call id repeats', async mode => {
+    const call = openCall('bash', { command: 'cat .env' });
+    const rows = [call, resulted('same-call', 'opaque text'),
+      openCall('bash', { command: 'ls src' }), resulted('same-call', 'clean result')];
+    await store([older(call), ...rows.slice(1)], { agent: 'opencode' });
+    expect(openResults()).toEqual(['opaque text', 'clean result']);
+
+    unwrap(await rerun({ ruleset: NEXT, ...(mode === 'source' ? { formSources: from(rows, { agent: 'opencode' }) } : {}) }));
+
+    expect(openResults()).toEqual([LISTED_FILE_DROP, 'clean result']);
+  });
+
+  it('does not clear a hit when the later OpenCode call with the same id is cut', async () => {
+    const call = older(openCall('bash', { command: 'cat .env' }));
+    await store([call, resulted('same-call', 'opaque text'),
+      openCall('unknown', { pad: LONG }), resulted('same-call', 'another result')], { agent: 'opencode' }, asIs);
+
+    expect(unwrap(await rerun({ ruleset: NEXT }))).toMatchObject({ cut: [{ sessionId: openId, calls: 1 }] });
+    expect(openResults()).toEqual([LISTED_FILE_DROP, LISTED_FILE_DROP]);
+  });
+
   it('keeps the older version when the run stops before its end, and runs the session again', async () => {
     await store([older(called('c1', 'cat .env')), resulted('c1', 'opaque text')]);
     setSide({ tools: '0' });

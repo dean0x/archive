@@ -286,7 +286,7 @@ export function snapshotOpenPairs(open: ReadonlyMap<string, boolean>): Result<Re
 export const NO_CALL_DROP = '[DROPPED:no-call]';
 
 /** The agents that keep the call id as the model gives it, so two calls of one session can have the same one. */
-const REPEATS_CALL_IDS: ReadonlySet<string> = new Set(['pi', 'kimi-code', 'qwen-code', 'opencode', 'goose', 'crush']);
+export const REPEATS_CALL_IDS: ReadonlySet<string> = new Set(['pi', 'kimi-code', 'qwen-code', 'opencode', 'goose', 'crush']);
 
 /** A tool of the class `unknown` with more texts than this is not judged. It counts as a hit. */
 export const MAX_UNKNOWN_TEXTS = 256;
