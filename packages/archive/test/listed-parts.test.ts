@@ -204,8 +204,9 @@ describe('a search with line numbers', () => {
 
   it.each([
     ['my key.pem:3:words', 'my key.pem:3:'], ['credentials old.json:3:words', 'credentials old.json:3:'],
-    ['my app/.env-4-words', 'my app/.env-4-'],
-  ])('takes a name with a space and a dot in its last word: `%s`', (line, place) => {
+    ['my app/.env-4-words', 'my app/.env-4-'], ['  .env:3:words', '  .env:3:'], ['id_rsa copy:3:words', 'id_rsa copy:3:'],
+    ['id_rsa copy 2-3-words', 'id_rsa copy 2-3-'],
+  ])('takes a name with white space that can be a file name: `%s`', (line, place) => {
     expect(cut([line])).toEqual([`${place}${DROP}`]);
   });
 
@@ -328,6 +329,10 @@ describe('a search with the path as a heading', () => {
     ['Git writes the name with quotes', ['"caf\\303\\251/.env"']],
   ])('is a heading where %s', (_name, lines) => {
     expect(cut([...lines, '1:words'])).toEqual([...lines, DROP]);
+  });
+
+  it('takes the function lines of `git grep -p` below a heading', () => {
+    expect(cut(['prod.tfvars', '3=words', '9:words', '--', '12=more', '14:more', '', 'done'])).toEqual(['prod.tfvars', DROP, '', 'done']);
   });
 
   it.each([

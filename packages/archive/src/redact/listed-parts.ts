@@ -44,7 +44,8 @@ const MAX_DASH_PLACES = 16;
 // `<path>:<text>`, and `<revision>:<path>:<text>`, where a line number is no path. A path has no white space here, and
 // a drive letter is a part of it.
 const BARE_PATHS: readonly RegExp[] = [/^((?:[A-Za-z]:)?[^\s:]*):/u, /^([^\s:]+:(?!\d+:)[^\s:]+):/u];
-const NUMBERED = /^\d+[:-]/u;
+/** A line below a heading: a found line, a context line, or a function line of `git grep -p`. */
+const NUMBERED = /^\d+[:=-]/u;
 /** A date or a time, which starts like a numbered line. */
 const DATED = /^(?:\d{4}-\d\d-\d\d(?=[\sT:,]|$)|\d\d:\d\d(?::\d\d)?(?=[\s.,\]]))/u;
 /** A path that starts after white space, so the line is a sentence. */
@@ -142,9 +143,11 @@ function listedIn(folder: string): Listed {
 
 /** True if the last component of a path can be a file name, so that words before a number are none. */
 function canBeName(path: string): boolean {
-  const name = path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1).trimEnd();
+  const start = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1;
+  // White space before a path with no folder is the indent of the line.
+  const name = (start === 0 ? path.trimStart() : path.slice(start)).trimEnd();
   if (/^\s|["`|]/u.test(name)) return false;
-  return !/\s/u.test(name) || /\.\p{L}/u.test(name.split(/\s/u).at(-1) ?? '');
+  return !/\s/u.test(name) || /\.\p{L}/u.test(name.split(/\s/u).at(-1) ?? '') || /\scopy(?:\s\d+)?$/u.test(name);
 }
 
 /** True if the diff that starts at the line `at` names a listed file, in its first line or in a line above its text. */
