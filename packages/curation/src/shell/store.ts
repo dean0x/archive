@@ -1447,27 +1447,28 @@ function restoreBuried(
   return ok({ item: restored.value.item, changed: true, revision: planned.value.revision });
 }
 
-/** Resolve a code over the notes reachable in this transaction. A live row takes precedence over its grave. */
-export function resolveItemRef(tx: ReadTx, ref: ItemRef, includeGraves = false): ShellResult<ItemId> {
+/** A code must identify one note across live rows and graves. A live row takes precedence over its grave. */
+export function resolveItemRef(tx: ReadTx, ref: ItemRef, allowGraves = false): ShellResult<ItemId> {
   if (!isItemCode(ref)) return ok(ref);
   const limit = MAX_SNAPSHOT_ITEMS + MAX_GRAVEYARD_ROWS;
-  const rows = tx.all(`SELECT id, line FROM items WHERE substr(id, ?) = ?
+  const rows = tx.all(`SELECT id, line, 0 AS buried FROM items WHERE substr(id, ?) = ?
     UNION ALL
-    SELECT g.item_id, g.line FROM graveyard AS g
-    WHERE ? AND substr(g.item_id, ?) = ? AND NOT EXISTS (SELECT 1 FROM items WHERE id = g.item_id)
+    SELECT g.item_id, g.line, 1 FROM graveyard AS g
+    WHERE substr(g.item_id, ?) = ? AND NOT EXISTS (SELECT 1 FROM items WHERE id = g.item_id)
     AND g.id = (SELECT id FROM graveyard WHERE item_id = g.item_id ORDER BY removed_ms DESC, id DESC LIMIT 1)
-    ORDER BY 1 LIMIT ?`, -ITEM_CODE_LENGTH, ref, Number(includeGraves), -ITEM_CODE_LENGTH, ref, limit + 1);
+    ORDER BY 1 LIMIT ?`, -ITEM_CODE_LENGTH, ref, -ITEM_CODE_LENGTH, ref, limit + 1);
   if (rows.length > limit) return curationErr('CURATION_LIMIT');
-  const matches: { readonly id: ItemId; readonly line: string }[] = [];
+  const matches: { readonly id: ItemId; readonly line: string; readonly buried: boolean }[] = [];
   for (const row of rows) {
     const id = parseItemId(row.id);
     const line = text(row, 'line');
-    if (!id.ok || line === undefined) return damaged();
-    matches.push({ id: id.value, line });
+    const buried = flag(row, 'buried');
+    if (!id.ok || line === undefined || buried === undefined) return damaged();
+    matches.push({ id: id.value, line, buried });
   }
+  if (matches.length > 1) return ambiguousItem(matches.map(({ id, line }) => ({ id, line })));
   const [first] = matches;
-  if (first === undefined) return err('NOT_FOUND');
-  return matches.length === 1 ? ok(first.id) : ambiguousItem(matches);
+  return first === undefined || (first.buried && !allowGraves) ? err('NOT_FOUND') : ok(first.id);
 }
 
 /** Recheck the exact note used for work outside the current writer transaction. */

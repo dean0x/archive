@@ -183,7 +183,7 @@ Run `archive curation <sub>` in the project folder. `<sub>` is one of these subc
 - `purge <item>` deletes the note text and its copies from the curation store. This includes text in waiting notes, removed notes and note history. The skill files that you made with `promote` stay, and `status` names them.
 - `doctor` reports the state of the curation install in fixed fields.
 
-Use the full item ID or its last four characters with `show`, `pin`, `unpin`, `retire`, `accept`, `restore` or `promote`. Use the full ID with `purge`. If a short code matches more than one note, the command lists the matches and stops. Use the full ID to select one.
+Use the full item ID or its last four characters with `show`, `pin`, `unpin`, `retire`, `accept`, `restore` or `promote`. Use the full ID with `purge`. Each command checks a short code against live and buried notes. If more than one note matches, the command lists the matches and stops. Use the full ID to select one.
 
 Each command prints its result and sets the exit code. A failed command prints an error code and a message. It does not repeat the text of an argument.
 

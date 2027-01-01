@@ -67,18 +67,25 @@ it('prints each full id and line on a collision and leaves the note and files un
   expect(await run(rig, 'pin', itemId('box'))).toMatchObject({ exitCode: 0 });
 });
 
-it('checks graveyard collisions for show and restore, but not for pin', async () => {
+it.each(['show', 'pin', 'unpin', 'retire', 'accept', 'restore', 'promote'])(
+  'refuses %s when a live note and a buried note share a code', async name => {
+    const rig = createRig();
+    write(rig, put('box', 'lesson', 'Use a small box.'), put('tray', 'lesson', 'Use a flat tray.'),
+      { kind: 'bury', itemId: itemId('tray'), reason: 'A place was needed.' });
+    const revision = rig.snapshot().identity.revision;
+
+    expect(await run(rig, name)).toMatchObject({ exitCode: 1, stderr: expect.arrayContaining([
+      `${itemId('box')}  Use a small box.`, `${itemId('tray')}  Use a flat tray.`,
+    ]) });
+    expect(rig.snapshot().identity.revision).toBe(revision);
+  },
+);
+
+it.each(['pin', 'unpin', 'retire', 'accept', 'promote'])('reports a buried note as not found for %s', async name => {
   const rig = createRig();
-  write(rig, put('box', 'lesson', 'Use a small box.'), put('tray', 'lesson', 'Use a flat tray.'),
-    { kind: 'bury', itemId: itemId('tray'), reason: 'A place was needed.' });
-  const revision = rig.snapshot().identity.revision;
-  for (const name of ['show', 'restore']) {
-    const result = await run(rig, name);
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr.join('\n')).toContain(`${itemId('tray')}  Use a flat tray.`);
-  }
-  expect(rig.snapshot().identity.revision).toBe(revision);
-  expect(await run(rig, 'pin')).toMatchObject({ exitCode: 0 });
+  write(rig, put('box', 'lesson', 'Use a small box.'), { kind: 'bury', itemId: itemId('box'), reason: 'A place was needed.' });
+
+  expect(await run(rig, name)).toMatchObject({ exitCode: 1, stderr: [expect.stringMatching(/^NOT_FOUND:/u)] });
 });
 
 it('does not accept the wrong length or characters as a code', async () => {
