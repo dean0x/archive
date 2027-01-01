@@ -5,6 +5,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+**Before you update:** Update DevFlow and the `archive` command together. The first run that can write the curation store changes its format. Version 0.3 cannot read the upgraded store. There is no way back to 0.3 with that store.
+
+**Unified long-term memory.** One memory for all your coding agents.
+
+- A new note kind records what you want. One clear message that you type in Claude Code can qualify it for a second look.
+- A second look checks the evidence and value of new notes before they go to sessions. A proposed replacement waits while the old note stays active.
+- `archive curation list` shows active and waiting notes with four-character codes. Use `--waiting` or `--removed` to select a list. Add `--json` for JSON with full IDs.
+- Extracts send less text. A project can make one curator call in 30 minutes, with no daily call or token limit.
+- A review is due after seven days or sooner if enough notes become active. `archive curation status` shows when the next review is due.
+- A purge removes note text from the active list, the waiting list, the removed list and note history.
+
 ## [0.3.1] - 2027-01-01
 
 This version repairs a fault that could stop the archive of a project after an interrupted write. An update needs no other step: the stored files keep their form.
