@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, ErrorCode, Result } from '@internal/contract';
 import { listSourceDir, readSourceFirstLine, statPath } from '../fsx.js';
+import { AIDER_READER, aiderPlaces, aiderSource, aiderWatched, listAiderSessions, readAiderHead } from './aider.js';
 import {
   CLINE_READER, clineBeside, clineSessions, clineSource, clineTooLarge, isClineDocument, readClineHead,
 } from './cline.js';
@@ -499,9 +500,22 @@ const clineReader = (agent: AgentKey): AgentReader => ({
   besideFiles: clineBeside,
 });
 
+/** Each work folder of a project has its own history file of Aider. */
+const aiderReader = (agent: AgentKey): AgentReader => ({
+  agent,
+  version: AIDER_READER,
+  list: listAiderSessions,
+  head: readAiderHead,
+  source: session => aiderSource(agent, session),
+  // A file over the limit is not listed, so no session of it is read.
+  tooLarge: () => undefined,
+  projectPlaces: aiderPlaces,
+  watched: aiderWatched,
+});
+
 const READERS = [
   ['codex', codexReader], ['pi', piReader], ['kimi-code', kimiReader], ['qwen-code', qwenReader], ['gemini-cli', geminiReader],
-  ['goose', gooseReader], ['opencode', opencodeReader], ['crush', crushReader], ['cline', clineReader],
+  ['goose', gooseReader], ['opencode', opencodeReader], ['crush', crushReader], ['cline', clineReader], ['aider', aiderReader],
 ] as const;
 
 export const AGENT_READERS: readonly AgentReader[] = Object.freeze(READERS.flatMap(([name, make]) => {
