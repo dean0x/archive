@@ -51,7 +51,7 @@ The archive adds `mcp.archive` to `crush.json` in `~/.config/crush`. `CRUSH_GLOB
 - Tasks from the old `tasks` folder, and the part of a continued session that is only there.
 - A session document of more than 64 MiB.
 - Sessions in a place that you gave with `--config`, `--data-dir` or `CLINE_SANDBOX`.
-- The system prompt, the reasoning and the content of files that you attach.
+- The system prompt, the reasoning and the content of files that you attach in the CLI. What the VS Code extension puts into a prompt after your words (a file or a web page) is a note, not your prompt. The text of a listed file is cut.
 
 **Crush**
 - The last answer, if it never ended. It is stored when it ends or a later message comes.
