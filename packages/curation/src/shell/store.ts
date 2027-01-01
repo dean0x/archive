@@ -1315,14 +1315,19 @@ function restoreLive(tx: ReadTx, item: StoredItem): ShellResult<RuleItem> {
   if (item.state !== 'candidate' && item.state !== 'active') return curationErr('CURATION_TRANSITION');
   const fields = lastHistoryFields(tx, item.id);
   if (!fields.ok) return fields;
-  return fields.value === undefined ? curationErr('CURATION_TRANSITION') : ok({ ...item, fields: fields.value, look: 'kept' });
+  if (fields.value === undefined) return curationErr('CURATION_TRANSITION');
+  const restored = { ...item, fields: fields.value };
+  if (item.state === 'active') return ok({ ...restored, look: 'kept' });
+  return ok({ ...restored, look: item.look === 'none' ? 'none' : 'ready' });
 }
 
 function changeFor(tx: ReadTx, item: StoredItem, request: UserMutationRequest, counts: ItemCounts): ShellResult<RuleItem> {
   const { mutation, nowMs } = request;
   if (mutation === 'pin' || mutation === 'unpin') {
     if (item.state === 'retired' || item.state === 'promoted') return curationErr('CURATION_TRANSITION');
-    return ok(mutation === 'pin' ? { ...item, pinned: true, look: 'kept' } : { ...item, pinned: false });
+    const pinned = mutation === 'pin';
+    const look = pinned && item.state !== 'candidate' ? 'kept' : item.look;
+    return ok({ ...item, pinned, look });
   }
   return mutation === 'restore' ? restoreLive(tx, item) : applyUserAction(item, mutation, counts, nowMs);
 }

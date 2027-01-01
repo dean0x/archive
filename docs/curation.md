@@ -175,10 +175,10 @@ Run `archive curation <sub>` in the project folder. `<sub>` is one of these subc
 - `status` shows the store state, item counts, how many notes are ready for the second look, and the review state. It prints `curation: not installed` when the project has no store. If the last recorded curator call failed, `status` shows its code. If the curator refused the answer, `status` also says why. If a good call left out notes, `status` says how many and why.
 - `list [--waiting | --removed] [--json]` shows active notes by kind, followed by candidates that wait. `--waiting` shows only candidates. `--removed` shows only removed notes. Add `--json` to any of these views for JSON with full item IDs.
 - `show <item> [--json]` starts with Do, When, Why and From. It then shows the note ID and details. Use `--json` for the report fields.
-- `pin <item>` keeps the item as it is, so the curator cannot change it. `unpin <item>` removes that protection.
+- `pin <item>` protects the note text and state and keeps the note out of checks. New evidence can still qualify a pinned candidate for a check after `unpin <item>`.
 - `retire <item>` retires an item.
 - `accept <item>` makes a candidate active if the active list has room.
-- `restore <item>` brings back a removed item if the active list has room.
+- `restore <item>` brings back a removed item if the active list has room. For a live note, it restores the last copy of the text.
 - `promote <item>` makes an active item a skill in `.claude/skills`. It writes the same file to `.agents/skills`, the folder that other agents read. If something else is there, it stays as it is, and `promote` says so. The item is promoted also then. `promote` does not touch `AGENTS.md`, `CLAUDE.md`, your home folder or Git.
 - `purge <item>` deletes the note text and its copies from the curation store. This includes text in waiting notes, removed notes and note history. The skill files that you made with `promote` stay, and `status` names them.
 - `doctor` reports the state of the curation install in fixed fields.

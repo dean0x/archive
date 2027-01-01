@@ -4,6 +4,7 @@ import type { ArchiveEvent, SessionId } from '@internal/contract';
 import { acceptCommand } from '../src/shell/commands.js';
 import { withTx } from '../src/shell/db.js';
 import { readReplacementAge } from '../src/shell/worker-facts.js';
+import { readyChecks } from '../src/core/check-pack.js';
 import { ITEM_STATES } from '../src/core/rules.js';
 import { parseItemId } from '../src/core/schema.js';
 import type { ItemId } from '../src/core/schema.js';
@@ -140,6 +141,37 @@ it('keeps a decision of the user on accept and pin', () => {
   good(mutate(env, 'pin', original));
 
   expect(notes(env).map(note => note.look)).toEqual(['kept', 'kept']);
+});
+
+it.each(['none', 'ready', 'wait'] as const)('keeps a candidate look of %s on pin and unpin', look => {
+  const env = fixture();
+  const id = itemId('waiting');
+  commitItems(env, [put('waiting', 'wish', 'Use a flat box.', { state: 'candidate', activeSinceMs: null, look })]);
+
+  expect(good(mutate(env, 'pin', id)).item).toMatchObject({ look, pinned: true });
+  expect(good(mutate(env, 'unpin', id)).item).toMatchObject({ look, pinned: false });
+});
+
+it.each(['none', 'wait'] as const)('makes a pinned candidate with look %s ready after new support', look => {
+  const env = fixture();
+  const id = itemId('waiting');
+  commitItems(env, [put('waiting', 'wish', 'Use a flat box.', { state: 'candidate', activeSinceMs: null, look, pinned: true })]);
+  good(reply(env, [{ kind: 'reinforce', itemId: id, citations: supersede.citations }], 'aaaaaa'));
+
+  expect(waiting(env)).toMatchObject({ id, look: 'ready', pinned: true });
+});
+
+it('excludes a ready pinned candidate from the second look', () => {
+  const env = fixture();
+  const id = itemId('waiting');
+  commitItems(env, [put('waiting', 'wish', 'Use a flat box.', {
+    state: 'candidate', activeSinceMs: null, look: 'ready', pinned: true,
+  })]);
+  const counts = { active: { wish: 1, lesson: 0, pitfall: 0, decision: 0 }, candidates: 1 };
+
+  expect(readyChecks(notes(env), counts, T0 + 30).map(item => item.id)).not.toContain(id);
+  good(mutate(env, 'unpin', id));
+  expect(readyChecks(notes(env), counts, T0 + 30).map(item => item.id)).toContain(id);
 });
 
 it('exchanges notes on accept and uses the active place of the original', () => {
@@ -297,6 +329,20 @@ it('repairs active text in place and lets a person restore its last text', () =>
   expect(notes(env)[0]).toMatchObject({ id: original, look: 'kept', fields: { line: fields.line } });
   good(mutate(env, 'restore', original));
   expect(notes(env)[0]).toMatchObject({ id: original, look: 'kept', fields: { line: 'Use a large box.' } });
+});
+
+it.each([
+  { look: 'ready', restored: 'ready' }, { look: 'wait', restored: 'ready' }, { look: 'none', restored: 'none' },
+] as const)('restores candidate text with look $look as $restored', ({ look, restored }) => {
+  const env = fixture();
+  const id = itemId('waiting');
+  const candidate = { state: 'candidate', activeSinceMs: null } as const;
+  commitItems(env, [put('waiting', 'wish', 'Use a marked box.', { ...candidate, look })]);
+  commitItems(env, [put('waiting', 'wish', 'Use a flat box.', { ...candidate, look })]);
+
+  expect(good(mutate(env, 'restore', id)).item).toMatchObject({
+    state: 'candidate', look: restored, fields: { line: 'Use a marked box.' },
+  });
 });
 
 it('restores each note through the middle link, also when that link is in the graveyard', () => {

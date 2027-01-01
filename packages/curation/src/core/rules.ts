@@ -303,7 +303,8 @@ function proposeReplacement(
 
 function lookAfterEvidence(item: RuleItem, evidence: readonly BoundCitation[], context: CuratorContext): ItemLook {
   const look = item.look ?? 'none';
-  if (item.pinned || (look !== 'none' && look !== 'wait') || (item.state !== 'candidate' && look !== 'wait')) return look;
+  if (item.state !== 'candidate' && (item.pinned || look !== 'wait')) return look;
+  if (look !== 'none' && look !== 'wait') return look;
   if (look === 'wait' && !evidence.some(cite => !context.links.some(link =>
     cite.sessionId === link.sessionId && cite.seq === link.seq))) return look;
   return hasSupport(item.fields.type, item.sources, context.links, evidence, context.sessions) ? 'ready' : look;
