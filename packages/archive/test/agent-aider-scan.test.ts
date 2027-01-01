@@ -14,7 +14,7 @@ import {
   AIDER_TIME, HISTORY_FILE, aiderAnswer, aiderCommand, aiderNotice, aiderPrompt, aiderSession, aiderStart, aiderTokens,
   aiderTurn, writeHistory,
 } from '../../../tests/helpers/agent-aider.js';
-import { fixedTable } from '../../../tests/helpers/agent-table.js';
+import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { runGit } from '../../../tests/helpers/git.js';
 import { eventsFileText } from '../../../tests/helpers/session-capture.js';
@@ -26,7 +26,6 @@ import { AGENT_READERS } from '../src/agents/readers.js';
 import type { AgentReader } from '../src/agents/readers.js';
 import { scanAgents } from '../src/agents/scan.js';
 import type { ScanOptions, ScanReport } from '../src/agents/scan.js';
-import { AGENT_TABLE } from '../src/agents/table.js';
 import { forgetSessions } from '../src/forget.js';
 import { checkActiveProject } from '../src/project.js';
 import { readSideFile } from '../src/store/agent-file.js';
@@ -607,7 +606,7 @@ describe('a history file that is not read', () => {
     expect([report.added, ids(), report.agents['aider']]).toEqual([0, [], undefined]);
   });
 
-  it('gets no read, no write and no line with the table of the release', async () => {
+  it('gets no read, no write and no line while Aider is not active', async () => {
     writeHistory(p.root, first);
     utimesSync(history(), new Date(0), new Date(0));
     const reader = AGENT_READERS.find(one => one.agent === AIDER) as AgentReader;
@@ -617,9 +616,9 @@ describe('a history file that is not read', () => {
       list: (places, limits, key) => { looked += 1; return reader.list(places, limits, key); },
       projectPlaces: (places, scope) => { looked += 1; return reader.projectPlaces!(places, scope); },
     };
-    unwrap(coverNewAgents(p, 'hook', { table: AGENT_TABLE, clock: () => Date.parse(SINCE) }));
+    unwrap(coverNewAgents(p, 'hook', { table: CLAUDE_ONLY, clock: () => Date.parse(SINCE) }));
 
-    const report = await run({ table: AGENT_TABLE, readers: [spy] });
+    const report = await run({ table: CLAUDE_ONLY, readers: [spy] });
 
     expect([looked, report.added, ids(), existsSync(join(p.root, '.archive', 'archive', 'errors.log'))])
       .toEqual([0, 0, [], false]);
