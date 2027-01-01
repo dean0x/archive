@@ -21,7 +21,7 @@ import {
   newProject, readFresh, removeProjects, sessionsIn, times, written,
 } from '../../../../tests/helpers/probe-reads.js';
 import type { Place, Read } from '../../../../tests/helpers/probe-reads.js';
-import { inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
+import { NOT_APPLICABLE, inSuite, recordProof, startProof } from '../../../../tests/helpers/probe-results.js';
 import type { AgentClaim } from '../../../../tests/helpers/probe-results.js';
 import { sessionRanges } from '../../src/agents/aider-history.js';
 
@@ -91,7 +91,10 @@ const STOP_TEST = 'keeps each text that the program kept one time, after a stop 
 const UNCHANGED_TEST = 'changes no byte and no size of a file of the program with its read';
 const BUSY_TEST = 'reads the database while a run is at work, and the run ends normally';
 
-/** The tests of this file that prove a check of each agent. The server probe proves the other checks. */
+/**
+ * The tests of this file that prove a check of each agent. The server probe proves the other checks of Crush. Cline and
+ * Aider get no entry and no hook of ours, so those checks do not apply to them.
+ */
 const CLAIMS: readonly AgentClaim[] = [{
   agent: 'crush', version: CRUSH, signedIn: false,
   checks: {
@@ -105,6 +108,7 @@ const CLAIMS: readonly AgentClaim[] = [{
     form: inSuite(CLINE_SUITE, VERSION_TEST, MANIFEST_TEST, FORM_TEST, UNCHANGED_TEST),
     typed: inSuite(CLINE_SUITE, CLINE_TYPED_TEST),
     change: inSuite(CLINE_SUITE, SECOND_TEST, STOP_TEST),
+    wake: NOT_APPLICABLE, wayOut: NOT_APPLICABLE,
   },
 }, {
   agent: 'aider', version: AIDER, signedIn: false,
@@ -112,6 +116,7 @@ const CLAIMS: readonly AgentClaim[] = [{
     form: inSuite(AIDER_SUITE, VERSION_TEST, HISTORY_TEST, EDIT_TEST, UNCHANGED_TEST),
     typed: inSuite(AIDER_SUITE, AIDER_TYPED_TEST),
     change: inSuite(AIDER_SUITE, CHANGE_TEST, STOP_TEST),
+    wake: NOT_APPLICABLE, wayOut: NOT_APPLICABLE,
   },
 }];
 startProof(CLAIMS);
