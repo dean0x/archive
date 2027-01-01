@@ -183,6 +183,13 @@ function backoff(step: number, nowMs: number): number {
   return nowMs + (BACKOFF_MS[Math.min(step, BACKOFF_MS.length) - 1] ?? MAX_BACKOFF_MS);
 }
 
+/** Use the durable count for a failed model call. */
+export function recordPaidFailure(state: FailureState, key: string, tries: number, nowMs: number, weak: boolean): FailureOutcome {
+  if (weak) return { state, park: true };
+  if (tries >= PARK_AFTER_FAILURES) return { state: NO_FAILURE, park: true };
+  return { state: { failureKey: key, failureCount: tries, backoffUntilMs: backoff(tries, nowMs) }, park: false };
+}
+
 /**
  * Record one failed run. The step counts failures in a row of one class: an environment failure and a
  * failure of another batch each start the count again. The batch key names the first event of the batch,

@@ -137,7 +137,7 @@ function clearKeptRows(tx: WriteTx, itemId: string): void {
   if (holdsCopy(tx, itemId)) return;
   tx.run('UPDATE items SET replaces = NULL WHERE replaces = ?', itemId);
   tx.run('UPDATE graveyard SET replaces = NULL WHERE replaces = ?', itemId);
-  tx.run('DELETE FROM attempts WHERE key = ?', itemId);
+  tx.run('DELETE FROM attempts WHERE key = ? OR key GLOB ?', itemId, `${itemId}#*`);
   tx.run('UPDATE ops SET item_id = ? WHERE item_id = ?', purgedReference(itemId), itemId);
   for (const table of ['outbox', 'signal_keys', 'promotion_intents']) {
     tx.run(`DELETE FROM ${table} WHERE item_id = ?`, itemId);

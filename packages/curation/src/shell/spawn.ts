@@ -495,7 +495,10 @@ function replyOf(done: Exit, watched: Watched, request: CuratorRequest, deps: Re
 export function runCurator(request: CuratorRequest, deps: CuratorDeps): CuratorRun {
   const resolved = withDefaults(deps);
   const started = start(request, resolved);
-  if (!started.ok) return { result: Promise.resolve(started), stop: () => Promise.resolve(ok(undefined)) };
+  if (!started.ok) {
+    request.refund?.();
+    return { result: Promise.resolve(started), stop: () => Promise.resolve(ok(undefined)) };
+  }
   const { child, folder, dispatchAt, asked } = started.value;
   let at: string | undefined;
   child.on('spawn', () => { at = dispatchAt ?? new Date().toISOString(); });
@@ -506,7 +509,7 @@ export function runCurator(request: CuratorRequest, deps: CuratorDeps): CuratorR
     if (at !== undefined && request.canRecord?.() !== false) {
       logCuratorCall(request.p, { at, ...usage, code: reply.ok ? 'ok' : reply.error.code, ...refusals }, resolved.archive);
     }
-    if (!reply.ok && costsNothing(reply.error.code, usage)) request.refund?.();
+    if (at === undefined || (!reply.ok && costsNothing(reply.error.code, usage))) request.refund?.();
     return reply.ok && !removed.ok ? removed : reply;
   });
   return { result, stop: watched.stop };

@@ -2,12 +2,12 @@ import { randomBytes } from 'node:crypto';
 import { err, ok } from '@internal/contract';
 import { curationErr } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
-import { MAX_SLOTS_PER_WINDOW, SLOT_DAY_MS, SPAWN_WINDOW_MS, within } from '../core/schedule.js';
+import { MAX_SLOTS_PER_WINDOW, PARK_AFTER_FAILURES, SLOT_DAY_MS, SPAWN_WINDOW_MS, within } from '../core/schedule.js';
 import { withTx } from './db.js';
 import type { ReadTx, Row, Store, StoreDeadline, WriteTx } from './db.js';
 import { damaged, int } from './rows.js';
-import { guardedWrite, hasPendingPurge, readBudgets, readIdentity } from './store.js';
-import type { WriteGuard } from './store.js';
+import { addAttempt, guardedWrite, hasPendingPurge, readAttempt, readBudgets, readIdentity, takeBackAttempt } from './store.js';
+import type { AttemptMode, WriteGuard } from './store.js';
 import { claimIsLive } from '../core/claim-lease.js';
 export { CLAIM_STALE_MS, claimIsLive } from '../core/claim-lease.js';
 
@@ -197,31 +197,92 @@ export function freeSlot(
   }));
 }
 
+const MAX_WORK_KEYS = 40;
+
+export interface AttemptWork {
+  readonly mode: AttemptMode;
+  readonly keys: readonly string[];
+}
+
+export interface TryCharge {
+  readonly count: number;
+  readonly previousSideRuns: number;
+}
+
+function countAttempts(tx: ReadTx, { mode, keys }: AttemptWork): ShellResult<number> {
+  if (keys.length < 1 || keys.length > MAX_WORK_KEYS || new Set(keys).size !== keys.length) return err('BAD_INPUT');
+  let max = 0;
+  for (const key of keys) {
+    const found = readAttempt(tx, mode, key);
+    if (!found.ok) return found;
+    max = Math.max(max, found.value?.count ?? 0);
+  }
+  return ok(max);
+}
+
+export function triesSpent(store: Store, deadline: StoreDeadline, work: AttemptWork): ShellResult<boolean> {
+  return withTx(store, { mode: 'read', deadline }, tx => {
+    const count = countAttempts(tx, work);
+    return count.ok ? ok(count.value >= PARK_AFTER_FAILURES) : count;
+  });
+}
+
+/** Return a charge once. A used slot may still count in the daily report. */
+export function refundTry(
+  store: Store, handle: ClaimHandle, deadline: StoreDeadline,
+  work: AttemptWork, nowMs: number, previousSideRuns: number, free: boolean,
+): ShellResult<void> {
+  return asOwner(store, handle, deadline, tx => {
+    const count = countAttempts(tx, work);
+    if (!count.ok) return count;
+    for (const key of work.keys) {
+      const taken = takeBackAttempt(tx, work.mode, key, nowMs);
+      if (!taken.ok) return taken;
+    }
+    tx.run('UPDATE budgets SET side_runs = ? WHERE id = 1', previousSideRuns);
+    if (free) tx.run("UPDATE slots SET state = 'freed' WHERE token = ? AND state = 'used'", handle.token);
+    return ok(undefined);
+  });
+}
+
 export interface DispatchBudget {
   readonly nowMs: number;
   readonly storeRevision?: number;
   readonly consentId?: string;
 }
 
-/** Check the allowance and charge the slot in one writer transaction. */
+/** Count a try and charge the slot in one writer transaction. */
 export function markSlotUsed(
   store: Store, handle: ClaimHandle, deadline: StoreDeadline, { nowMs, storeRevision, consentId }: DispatchBudget,
-): ShellResult<{ readonly used: boolean }> {
+  work: AttemptWork,
+): ShellResult<{ readonly used: false } | ({ readonly used: true } & TryCharge)> {
   if (!Number.isSafeInteger(nowMs) || nowMs < 0) return err('BAD_INPUT');
   const guard: WriteGuard = {
     ...workerGuard(handle), claimToken: handle.token, noPendingPurge: true,
     ...(storeRevision === undefined ? {} : { storeRevision }),
     ...(consentId === undefined ? {} : { consentId }),
   };
-  return guardedWrite(store, { deadline, guard, revision: 'keep' }, tx => {
+  return guardedWrite<{ readonly used: false } | ({ readonly used: true } & TryCharge)>(store, { deadline, guard, revision: 'keep' }, tx => {
     const id = reservationOf(tx, handle.token);
     if (!id.ok) return id;
     if (id.value === null) return ok({ used: false });
     const windows = checkSlotWindows(tx, nowMs, id.value);
     if (!windows.ok) return windows;
+    const count = countAttempts(tx, work);
+    if (!count.ok) return count;
+    if (count.value >= PARK_AFTER_FAILURES) return curationErr('CURATION_TRIES_SPENT');
+    const budgets = readBudgets(tx);
+    if (!budgets.ok) return budgets;
     const used = tx.run(`UPDATE slots SET state = 'used', reserved_ms = ? WHERE token = ? AND state = 'reserved'`,
       nowMs, handle.token).changes === 1;
-    return ok({ used });
+    if (!used) return ok({ used: false });
+    for (const key of work.keys) {
+      const added = addAttempt(tx, work.mode, key, nowMs);
+      if (!added.ok) return added;
+    }
+    const previousSideRuns = budgets.value.sideRuns;
+    tx.run('UPDATE budgets SET side_runs = ? WHERE id = 1', work.mode === 'extract' ? 0 : Math.min(previousSideRuns + 1, 2));
+    return ok({ used: true, count: count.value + 1, previousSideRuns });
   });
 }
 

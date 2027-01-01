@@ -1,0 +1,127 @@
+import { expect, it } from 'vitest';
+import { closeStore, openStore } from '../src/shell/db.js';
+import { commitPlan } from '../src/shell/store.js';
+import { WATCHDOG_MS } from '../src/shell/worker.js';
+import { put } from './fixtures/curation-store.js';
+import { useHomeTrap } from './fixtures/env.js';
+import { sessionId } from './fixtures/real-archive.js';
+import { HOUR, LIMIT, MINUTE, createRig, fail, failArchive, good, hang } from './fixtures/worker-rig.js';
+import type { Rig } from './fixtures/worker-rig.js';
+
+useHomeTrap();
+
+const attempts = (rig: Rig) => rig.raw(db => db.prepare('SELECT mode, key, count FROM attempts').all());
+
+it.each([
+  ['bad answers', ['CURATION_SCHEMA', 'CURATION_SCHEMA', 'CURATION_SCHEMA']],
+  ['timeouts', ['CURATION_TIMEOUT', 'CURATION_TIMEOUT', 'CURATION_TIMEOUT']],
+  ['program errors', ['IO_ERROR', 'IO_ERROR', 'IO_ERROR']],
+  ['different faults', ['CURATION_SCHEMA', 'CURATION_TIMEOUT', 'IO_ERROR']],
+] as const)('parks after three paid tries with %s', async (_, codes) => {
+  const rig = createRig();
+  rig.seed(1, 6);
+  rig.script(...codes.map(code => code === 'IO_ERROR' ? failArchive(code) : fail(code)));
+  for (const [index, code] of codes.entries()) {
+    const third = index === 2;
+    const backoff = index === 0 ? HOUR : 6 * HOUR;
+    expect(await rig.go()).toMatchObject({ status: 'failed', reason: code, parked: third });
+    expect(attempts(rig)).toMatchObject([{ mode: 'extract', count: index + 1 }]);
+    expect(rig.snapshot().budgets.backoffUntilMs).toBe(third ? 0 : rig.time.now + backoff);
+    rig.advance(third ? 31 * MINUTE : backoff);
+  }
+  await rig.go();
+  expect(rig.requests).toHaveLength(3);
+  expect(rig.raw(db => db.prepare('SELECT count(*) AS n FROM parked_batches').get())).toEqual({ n: 1 });
+});
+
+it('parks without calling after three workers end between charge and answer', async () => {
+  const rig = createRig();
+  rig.seed(1, 6);
+  for (const count of [1, 2, 3]) {
+    rig.script(hang().behaviour);
+    const pending = rig.go();
+    expect(attempts(rig)).toMatchObject([{ mode: 'extract', count }]);
+    rig.timers.fire(WATCHDOG_MS);
+    expect(await pending).toMatchObject({ status: 'watchdog' });
+    rig.advance(HOUR);
+  }
+  expect(await rig.go()).toMatchObject({ parked: true });
+  expect(rig.requests).toHaveLength(3);
+});
+
+it.each(['CURATION_USAGE_LIMIT', 'CURATION_SIGNED_OUT'] as const)('does not charge a try for %s', async code => {
+  const rig = createRig();
+  rig.seed(1, 6);
+  rig.script(fail(code), fail(code), fail(code), fail(code));
+  for (const _ of [1, 2, 3, 4]) {
+    expect(await rig.go()).toMatchObject({ reason: code, parked: false });
+    expect(attempts(rig)).toEqual([]);
+    rig.advance(24 * HOUR);
+  }
+  expect(rig.requests).toHaveLength(4);
+});
+
+it('clears a paid try when the same work succeeds', async () => {
+  const rig = createRig();
+  rig.seed(1, 6);
+  rig.script(fail('CURATION_TIMEOUT'));
+  await rig.go();
+  expect(attempts(rig)).toMatchObject([{ mode: 'extract', count: 1 }]);
+  rig.advance(HOUR);
+  expect(await rig.go()).toMatchObject({ status: 'committed' });
+  expect(attempts(rig)).toEqual([]);
+});
+
+function addDueReview(rig: Rig): void {
+  const store = good(openStore(rig.project.project, { deadline: LIMIT }));
+  try {
+    good(commitPlan(store, {
+      nowMs: rig.time.now, guard: { generation: 1 }, budget: { reviewDue: true },
+      items: [put('reviewed', 'lesson', 'Review this rule.')],
+    }, LIMIT));
+  } finally {
+    closeStore(store);
+  }
+}
+
+it('ends a review part after three paid faults', async () => {
+  const rig = createRig();
+  rig.writer.capture(sessionId(1), [{ kind: 'user', text: 'A recent rule.', at: new Date(rig.time.now).toISOString() }]);
+  addDueReview(rig);
+  rig.script(fail('CURATION_SCHEMA'), fail('CURATION_TIMEOUT'), failArchive('IO_ERROR'));
+  for (const [index, wait] of [HOUR, 6 * HOUR, 31 * MINUTE].entries()) {
+    expect(await rig.go()).toMatchObject({ parked: index === 2 });
+    expect(attempts(rig)).toMatchObject([{ mode: 'review', count: index + 1 }]);
+    rig.advance(wait);
+  }
+  expect(rig.snapshot().budgets.reviewDue).toBe(false);
+  expect(rig.requests.map(({ batch }) => batch.mode)).toEqual(['review', 'review', 'review']);
+});
+
+it('runs a due extract first after two paid reviews', async () => {
+  const rig = createRig();
+  rig.seed(1, 1);
+  addDueReview(rig);
+  for (const count of [1, 2]) {
+    await rig.go();
+    expect(rig.snapshot().budgets.sideRuns).toBe(count);
+    rig.advance(31 * MINUTE);
+    rig.raw(db => db.exec('UPDATE budgets SET review_due = 1 WHERE id = 1'));
+  }
+  await rig.go();
+  expect(rig.requests.map(({ batch }) => batch.mode)).toEqual(['review', 'review', 'extract']);
+  expect(rig.snapshot().budgets).toMatchObject({ sideRuns: 0, reviewDue: true });
+});
+
+it('refunds a charge when the program does not start', async () => {
+  const rig = createRig({ recordUsage: false });
+  rig.seed(1, 1);
+  rig.script(request => {
+    request.refund?.();
+    return failArchive('IO_ERROR')(request);
+  });
+  expect(await rig.go()).toMatchObject({ reason: 'IO_ERROR', parked: false });
+  expect(attempts(rig)).toEqual([]);
+  expect(rig.snapshot().budgets.failureKey).toBeNull();
+  expect(rig.raw(db => db.prepare('SELECT state FROM slots').all())).toEqual([{ state: 'freed' }]);
+});

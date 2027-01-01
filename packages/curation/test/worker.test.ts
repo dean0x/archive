@@ -1202,12 +1202,15 @@ const FAILURES: ReadonlyArray<readonly [label: string, code: string, kind: Failu
   ['the archive is absent', 'NOT_FOUND', 'environment', () => createRig({ archive: { listSessions: () => err('NOT_FOUND') } })],
   ['an archive read fails', 'IO_ERROR', 'environment', () => createRig({ archive: { readEvents: () => err('IO_ERROR') } })],
   ['the store is busy', 'LOCK_BUSY', 'busy', failing(failArchive('LOCK_BUSY'))],
-  ['the CLI is missing', 'NOT_FOUND', 'environment', failing(failArchive('NOT_FOUND'))],
+  ['the program does not start', 'NOT_FOUND', 'environment', failing(request => {
+    request.refund?.();
+    return failArchive('NOT_FOUND')(request);
+  })],
   ['the CLI is signed out', 'CURATION_SIGNED_OUT', 'environment', failing(fail('CURATION_SIGNED_OUT'))],
   ['the usage limit is reached', 'CURATION_USAGE_LIMIT', 'environment', failing(fail('CURATION_USAGE_LIMIT'))],
   ['the content filter refuses the batch', 'CURATION_REFUSED', 'batch', failing(fail('CURATION_REFUSED'))],
   ['the turn limit is reached', 'CURATION_MAX_TURNS', 'batch', failing(fail('CURATION_MAX_TURNS'))],
-  ['the child times out', 'CURATION_TIMEOUT', 'environment', failing(fail('CURATION_TIMEOUT'))],
+  ['the child times out', 'CURATION_TIMEOUT', 'batch', failing(fail('CURATION_TIMEOUT'))],
 ];
 
 describe('TP-79 a failed run keeps the delivery positions, and a busy archive adds no failure', () => {
@@ -1273,12 +1276,16 @@ describe('TP-81 the third failure of one batch parks its range and moves past it
   it('never parks an environment failure and caps its back-off at 24 hours', async () => {
     const rig = createRig();
     const ids = rig.seed(2, 3);
-    rig.script(fail('CURATION_TIMEOUT'), fail('CURATION_TIMEOUT'), fail('CURATION_TIMEOUT'), fail('CURATION_TIMEOUT'));
+    const noStart: Behaviour = request => {
+      request.refund?.();
+      return failArchive('IO_ERROR')(request);
+    };
+    rig.script(noStart, noStart, noStart, noStart);
     const steps: number[] = [];
 
     for (const wait of [0, 2 * HOUR, 7 * HOUR, 25 * HOUR]) {
       rig.advance(wait);
-      expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'CURATION_TIMEOUT', parked: false });
+      expect(await rig.go()).toMatchObject({ status: 'failed', reason: 'IO_ERROR', parked: false });
       steps.push(failureOf(rig).backoffUntilMs - rig.time.now);
     }
 
@@ -1301,7 +1308,7 @@ describe('TP-81 the third failure of one batch parks its range and moves past it
 });
 
 describe('TP-57 the cursor stays unchanged after a timed-out child', () => {
-  it('records one environment failure and keeps every position with the real child runner', async () => {
+  it('records one paid failure and keeps every position with the real child runner', async () => {
     const rig = createRig();
     const ids = rig.seed(2, 3);
     const model = installFakeModel(rig, { mode: 'slow' }, { runMs: 1_000, killMs: 1_000 });
@@ -1311,7 +1318,7 @@ describe('TP-57 the cursor stays unchanged after a timed-out child', () => {
     expect(outcome).toMatchObject({ status: 'failed', reason: 'CURATION_TIMEOUT' });
     expect(positions(rig, ids)).toEqual([[3, 0, 3], [3, 0, 3]]);
     expect(deliveryCursor(rig) ?? 0).toBe(0);
-    expect(failureOf(rig)).toEqual({ count: 1, key: null, backoffUntilMs: T0 + HOUR });
+    expect(failureOf(rig)).toEqual({ count: 1, key: `${sessionId(1)}#1`, backoffUntilMs: T0 + HOUR });
     expect(countOf(rig, 'claims')).toBe(0);
   });
 });

@@ -9,7 +9,7 @@ export const CURATION_ERROR_CODES = Object.freeze([
   'CURATION_STORE_JOURNAL', 'CURATION_PURGE_PENDING', 'CURATION_STALE', 'CURATION_CURSOR',
   'CURATION_OUTBOX_FULL', 'CURATION_CLAIM_HELD', 'CURATION_SLOT_LIMIT', 'CURATION_PURGE_INCOMPLETE',
   'CURATION_SIGNED_OUT', 'CURATION_USAGE_LIMIT', 'CURATION_REFUSED', 'CURATION_MAX_TURNS',
-  'CURATION_TIMEOUT', 'CURATION_VERSION',
+  'CURATION_TIMEOUT', 'CURATION_VERSION', 'CURATION_TRIES_SPENT',
 ] as const);
 
 export type CurationErrorCode = (typeof CURATION_ERROR_CODES)[number];
@@ -37,6 +37,7 @@ const MESSAGES = {
   CURATION_REFUSED: 'The model refused the input.',
   CURATION_MAX_TURNS: 'The model did not answer within its turn limit.',
   CURATION_TIMEOUT: 'The model run took too long.',
+  CURATION_TRIES_SPENT: 'This work used all three paid tries.',
   CURATION_VERSION: 'The model command or its version is not supported.',
 } as const satisfies Record<CurationErrorCode, string>;
 
@@ -93,6 +94,7 @@ const CONTRACT_CODES = {
   CURATION_REFUSED: 'BAD_INPUT',
   CURATION_MAX_TURNS: 'IO_ERROR',
   CURATION_TIMEOUT: 'IO_ERROR',
+  CURATION_TRIES_SPENT: 'LIMIT_TOO_LARGE',
   CURATION_VERSION: 'BAD_INPUT',
 } as const satisfies Record<CurationErrorCode, ErrorCode>;
 
