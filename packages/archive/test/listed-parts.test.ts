@@ -110,6 +110,55 @@ describe('a diff', () => {
     const text = [...A, ...B].map(line => `${line}\r`);
     expect(cut(text)).toEqual([`${diffLine('.env')}\r`, DROP, ...B.map(line => `${line}\r`)]);
   });
+
+  const COUNTED = [diffLine('.env'), '--- a/.env', '+++ b/.env', '@@ -1 +1 @@', '-PORT=1', '+PORT=2'];
+
+  it.each([
+    ['a report after `git diff; npm test`', ['', '> shop@1.0.0 test', ' Tests  12 passed (12)']],
+    ['the text after an example in a fence', ['```', '', '## Next steps', 'Start the server.']],
+    ['the next subject of `git log -p --oneline`', ['1a2b3c4 feat: add the cart', ...diffOf('src/a.ts')]],
+  ])('ends a listed part where its counts end, and keeps %s', (_name, after) => {
+    expect(cut([...COUNTED, ...after])).toEqual([...dropped('.env'), ...after]);
+  });
+
+  it('counts each hunk, with an empty line and a file with no last newline', () => {
+    const hunks = [diffLine('.env'), '@@ -1,2 +1,3 @@ title', ' a', '', '+b', '@@ -9 +10,0 @@', '-c', '\\ No newline at end of file'];
+    expect(cut([...hunks, 'done'])).toEqual([...dropped('.env'), 'done']);
+  });
+
+  it.each([
+    ['a context line after the counts', ['@@ -1 +1 @@', '-a', '+b', ' more']],
+    ['a removed line after the counts', ['@@ -1 +1 @@', '-a', '+b', '-more']],
+    ['an added line after the counts', ['@@ -1 +1 @@', '-a', '+b', '+more']],
+    ['a line of `@` after the counts', ['@@ -1 +1 @@', '-a', '+b', '@ more']],
+    ['a hunk header after the counts that can not be read', ['@@ -1 +1 @@', '-a', '+b', '@@ -x +1 @@']],
+    ['a line of a backslash after the counts', ['@@ -1 +1 @@', '-a', '+b', '\\ other']],
+    ['no hunk', ['Binary files a/.env and b/.env differ']],
+    ['a first hunk header that can not be read', ['@@ -1 @@']],
+    ['another first character in a hunk', ['@@ -2 +2 @@', 'words']],
+    ['a count below 0', ['@@ -1,0 +1 @@', '-a']],
+    ['a cut in the middle of a line', ['@@ -1 +1 @@', '-a', '+b ... [42 chars truncated] ...']],
+    ['lines that are left out after the counts', ['@@ -1 +1 @@', '-a', '+b', '... 9 lines omitted ...']],
+  ])('keeps the end at the next diff where a hunk is not clear: %s', (_name, body) => {
+    expect(cut([diffLine('.env'), ...body, 'done', ...diffOf('src/a.ts')])).toEqual([...dropped('.env'), ...diffOf('src/a.ts')]);
+  });
+
+  it('keeps the end at the next diff for a merge diff', () => {
+    expect(cut(['diff --cc .env', '@@@ -1 -1 +1 @@@', '- a', ' +b', 'words', '', 'more'])).toEqual(['diff --cc .env', DROP]);
+  });
+
+  it.each([diffLine('src/a.ts'), `commit ${HASH}`])('ends a listed part inside a count at `%s`', line => {
+    const after = [line, '', 'words'];
+    expect(cut([diffLine('.env'), '@@ -1,9 +1,9 @@', ' a', ...after])).toEqual([...dropped('.env'), ...after]);
+  });
+
+  it('keeps the text after a marker that stands directly below a diff line', () => {
+    stays([...dropped('.env'), ' Tests  12 passed (12)', 'done']);
+  });
+
+  it('reads a line that starts with one `@` after a diff as no diff text', () => {
+    expect(cut([...B, '@shop/api/.env:3:words'])).toEqual([...B, `@shop/api/.env:3:${DROP}`]);
+  });
 });
 
 describe('a search with line numbers', () => {
@@ -129,6 +178,24 @@ describe('a search with line numbers', () => {
 
   it('keeps the lines of other files', () => {
     stays(['src/env.ts:3:const a = 1', 'src/a.ts-4-// .env', '2026-01-01 12:30:45 started', 'a.ts:12:5 - error']);
+  });
+
+  it.each([
+    'Credentials expire at 12:30:45 and the job starts again.',
+    '    Credentials moved on 2026-01-02, see the release notes.',
+    '| /credentials | 2026-01-02 | gives the account of the user |',
+    'GET /v1/credentials at 2026-01-02 took 30 ms and gave 500',
+    '{"path":"src/credentials.ts","changed":"2026-01-02T12:30:45Z"}',
+    'see `credentials` at 12:30:45',
+  ])('keeps words before a number that can be no file name: %j', line => {
+    stays([line]);
+  });
+
+  it.each([
+    ['my key.pem:3:words', 'my key.pem:3:'], ['credentials old.json:3:words', 'credentials old.json:3:'],
+    ['my app/.env-4-words', 'my app/.env-4-'],
+  ])('takes a name with a space and a dot in its last word: `%s`', (line, place) => {
+    expect(cut([line])).toEqual([`${place}${DROP}`]);
   });
 });
 
@@ -175,6 +242,47 @@ describe('a search with the path as a heading', () => {
 
   it('drops the lines below a path that also reads as a search line', () => {
     expect(cut(['credentials-2024-old.txt', '1:words'])).toEqual([`credentials-2024-${DROP}`, DROP]);
+  });
+
+  it.each([
+    ['`git grep --heading` puts no empty line between files', ['src/a.ts', '3:const a = 1', '.env']],
+    ['a report stands before the search', [' Tests  2 passed', '.env']],
+    ['a path with a space is the first line', ['my app/.env']],
+    ['a path with a space follows an empty line', ['words', '', 'my app/.env']],
+    ['a path with a space follows a numbered line', ['src/a.ts', '3:words', 'my app/.env']],
+    ['a path starts with digits and `-`', ['words', '', '12-old/.env']],
+  ])('is a heading where %s', (_name, lines) => {
+    expect(cut([...lines, '1:words'])).toEqual([...lines, DROP]);
+  });
+
+  it.each([
+    ['a time follows', ['.env', '12:30:45 started']],
+    ['a date follows', ['Credentials', '2026-01-01: asked for an account', '2026-01-02: got it']],
+    ['the line starts with a number and `:`', ['3:/app/.env', '4:words']],
+    ['a full path stands in a sentence', ['reading /etc/ssl/server.key', '4:words']],
+    ['a log with dates names a file', ['2026-01-01 12:00:00 reading /etc/ssl/server.key', '2026-01-01 12:00:01 done']],
+    ['a log with dates has a request', ['2026-01-01 12:00:00 GET /api/credentials 200', '2026-01-01 12:00:01 done']],
+    ['dated lines of `git log` follow a subject', ['2026-01-03 fix: read src/credentials.ts', '2026-01-02 feat: add']],
+    ['a path with a space stands inside a block', ['words', 'the app/.env', '4:words']],
+    ['a number and `-` follow a numbered line', ['1:words', '2-old/.env', '3:words']],
+    ['the last word can be no file name', ['Credentials of the team', '1:words']],
+  ])('is no heading where %s', (_name, lines) => {
+    stays(lines);
+  });
+
+  it.each([
+    ['a source file', ['import { load } from \'./credentials\';', 'import { tax } from \'./tax\';', '', 'export const price = () => {',
+      '  const keys = load();', '  if (keys === undefined) {', '    return 0;', '  }', '  // The job starts at 10:30.',
+      '  return tax(keys);', '};', 'export default price;']],
+    ['a document', ['# Setup', '', 'Copy the example to /app/.env', 'Old sessions are in ~/.codex/sessions', 'Then start it.',
+      'The limit of a search is 20.', '', '## Keys', 'Put server.key in the folder', '1. Run it.', '2. Run it again.', 'Done.',
+      'See the notes.']],
+    ['a log', ['2026-01-01 12:00:00 INFO reading /etc/ssl/server.key', ...Array.from(
+      { length: 10 }, (_, at) => `2026-01-01 12:00:0${at} INFO listening on ${8080 + at}`)]],
+    ['a page with a table', ['The file `.env` and the file `id_rsa`', '', '| File | Use |', '|---|---|', '| `.env` | settings |',
+      '| `id_rsa` | a key |', '| /credentials | 2026-01-02 |', '', '## Notes', 'Updated at 12:30:45.', 'The end.', '', 'More.']],
+  ])('keeps each line of %s with its number', (_name, text) => {
+    for (const mark of [':', ': ', '-', '\t']) stays(text.map((line, at) => `${at + 1}${mark}${line}`));
   });
 });
 
