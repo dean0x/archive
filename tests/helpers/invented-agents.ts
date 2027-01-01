@@ -2,7 +2,10 @@
 // whole way for all of them: a database of Goose, OpenCode or Crush, the documents of Cline and the history of Aider.
 import { join } from 'node:path';
 import { parseAgentKey } from '@internal/contract';
-import type { AgentKey } from '@internal/contract';
+import type { AgentKey, ProjectRef } from '@internal/contract';
+import { AGENT_READERS, LIST_LIMITS } from '../../packages/archive/src/agents/readers.js';
+import type { AgentReader } from '../../packages/archive/src/agents/readers.js';
+import { readState } from '../../packages/archive/src/store/state.js';
 import {
   HISTORY_FILE, aiderAnswer, aiderNotice, aiderPrompt, aiderSession, aiderTokens, writeHistory,
 } from './agent-aider.js';
@@ -43,6 +46,15 @@ export interface InventedAgent {
   readonly shell?: (session: string, command: string, output: string) => void;
   /** A fork inside one database, as Goose and OpenCode make it. */
   readonly copy?: InventedDatabase['copy'];
+}
+
+/** The native id of an added session now. An id of Aider needs the first prompt and the key of the store. */
+export function nativeIdOf(p: ProjectRef, db: InventedAgent, added: string): string {
+  if (db.histories === undefined) return added;
+  const reader = AGENT_READERS.find(one => one.agent === db.agent) as AgentReader;
+  const storeKey = Buffer.from(unwrap(readState(p)).hmac_key, 'hex');
+  const { sessions } = unwrap(reader.list(db.histories(), LIST_LIMITS, storeKey));
+  return sessions.find(session => session.id.startsWith(`${added}/`))?.id ?? added;
 }
 
 const key = (name: string): AgentKey => unwrap(parseAgentKey(name));

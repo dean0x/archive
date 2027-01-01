@@ -15,7 +15,7 @@ import { CLAUDE_ONLY, fixedTable } from '../../../tests/helpers/agent-table.js';
 import { call, converse, initialize, line } from '../../../tests/helpers/mcp-wire.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
 import { initializedRoot, installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
-import { AGENT_FORMS, inventedAgent } from '../../../tests/helpers/invented-agents.js';
+import { AGENT_FORMS, inventedAgent, nativeIdOf } from '../../../tests/helpers/invented-agents.js';
 import type { InventedAgent } from '../../../tests/helpers/invented-agents.js';
 import { bestOf } from '../../../tests/helpers/best-of.js';
 import { rolloutLine, thread, writeRollout } from '../../../tests/helpers/codex-rollout.js';
@@ -29,7 +29,7 @@ import {
 import { readCache, writeCache } from '../src/agents/cache.js';
 import { coverAllAgents } from '../src/agents/decision.js';
 import { sessionIdFor } from '../src/agents/identity.js';
-import { AGENT_READERS, LIST_LIMITS } from '../src/agents/readers.js';
+import { AGENT_READERS } from '../src/agents/readers.js';
 import type { AgentReader } from '../src/agents/readers.js';
 import * as scanModule from '../src/agents/scan.js';
 import { raiseWake, wakeRaised } from '../src/agents/wake.js';
@@ -915,14 +915,6 @@ const everything = (): string => Object.entries(snapshot(join(p.root, NAMES.data
   .map(([name, value]) => `${name}\n${value.startsWith('file ')
     ? Buffer.from(value.split(' ')[2] as string, 'base64').toString('latin1') : value}`)
   .join('\n');
-/** The native id of an added session now. An id of Aider needs the first prompt and the key of the store. */
-const nativeOf = (db: InventedAgent, added: string): string => {
-  if (db.histories === undefined) return added;
-  const reader = AGENT_READERS.find(one => one.agent === db.agent) as AgentReader;
-  const key = Buffer.from(unwrap(readState(p)).hmac_key, 'hex');
-  const { sessions } = unwrap(reader.list(db.histories(), LIST_LIMITS, key));
-  return sessions.find(session => session.id.startsWith(`${added}/`))?.id ?? added;
-};
 /** The header lines of the hits of a search. */
 const hitsOf = (query: string): string[] =>
   unwrap(search(p, { query })).split('\n').filter(line => line.startsWith('[') && line.endsWith(']') && line.includes('|'));
@@ -952,7 +944,7 @@ describe.each(AGENT_FORMS)('the whole way of a %s agent', form => {
     unwrap(coverAllAgents(p, { table: table(), clock: () => NOW }));
   };
   const work = () => run({ table: table() }, { ...env(), ...db.env });
-  const sessionOf = (added: string): SessionId => unwrap(sessionIdFor('reader', db.agent, nativeOf(db, added)));
+  const sessionOf = (added: string): SessionId => unwrap(sessionIdFor('reader', db.agent, nativeIdOf(p, db, added)));
   const known =(native: string): boolean => findHeader(p, sessionOf(native)).ok;
   const texts = (native: string): string[] => (known(native) ? storedEvents(p, sessionOf(native)).map(event => event.text) : []);
   const add = (name: string, at = AFTER, folder = p.root): string => db.add(name, { folder, at });
@@ -1131,7 +1123,7 @@ describe.each(['opencode-1', 'opencode-2'] as const)('the release table with ses
     const beside = () => [snapshot(root), snapshot(join(p.root, '.crush')), readFileSync(join(p.root, HISTORY_FILE), 'utf8')];
     const before = beside();
     unwrap(repairAtStart(p));
-    sessions.push(...added.map(([one, id]) => unwrap(sessionIdFor('reader', one.agent, nativeOf(one, id)))));
+    sessions.push(...added.map(([one, id]) => unwrap(sessionIdFor('reader', one.agent, nativeIdOf(p, one, id)))));
     unwrap(coverAllAgents(p, { table: AGENT_TABLE, clock: () => NOW }));
 
     await run({ table: AGENT_TABLE }, {

@@ -8,7 +8,7 @@ import { linearRunner } from '../../../tests/helpers/agent-session.js';
 import { fixedTable } from '../../../tests/helpers/agent-table.js';
 import { installedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
 import { runGit } from '../../../tests/helpers/git.js';
-import { AGENT_FORMS, inventedAgent } from '../../../tests/helpers/invented-agents.js';
+import { AGENT_FORMS, inventedAgent, nativeIdOf } from '../../../tests/helpers/invented-agents.js';
 import { coverAllAgents } from '../../archive/src/agents/decision.js';
 import { sessionIdFor } from '../../archive/src/agents/identity.js';
 import { sessionOrigins } from '../../archive/src/agents/origin.js';
@@ -221,7 +221,7 @@ describe.each(AGENT_FORMS)('the stored sessions of a %s agent', form => {
     }
     unwrap(coverAllAgents(p, { table }));
     unwrap(await scanAgents(p, { env: { HOME: homedir(), ...db.env }, runner: () => linearRunner, table }));
-    const ids = natives.map(native => unwrap(sessionIdFor('reader', db.agent, native)));
+    const ids = natives.map(native => unwrap(sessionIdFor('reader', db.agent, nativeIdOf(p, db, native))));
     return { p, agent: db.agent, shell: db.shell !== undefined, ids };
   }
 
