@@ -132,6 +132,58 @@ describe('a look at a file in the moment of its replacement', () => {
   });
 });
 
+describe('a file that is replaced while a process opens it', () => {
+  const plant = (): string => {
+    const file = join(root, NAMES.state);
+    writeFileSync(file, 'old', { mode: 0o600 });
+    return file;
+  };
+  /** Another writer replaces the file directly after this call on it, this many times. */
+  const replaceAfter = (call: 'lstatSync' | 'openSync', file: string, times: number, mode = 0o600) => {
+    const real = fs[call] as (...args: unknown[]) => unknown;
+    let left = times;
+    const spy = vi.spyOn(fs, call as 'openSync').mockImplementation(((...args: unknown[]) => {
+      const result = real(...args);
+      if (args[0] === file && left > 0) {
+        left -= 1;
+        writeFileSync(`${file}.next`, `new ${times - left}`);
+        chmodSync(`${file}.next`, mode);
+        fs.renameSync(`${file}.next`, file);
+      }
+      return result;
+    }) as typeof openSync);
+    syncBuiltinESMExports();
+    return () => spy.mock.calls.filter(([path]) => path === file).length;
+  };
+
+  it.each(['lstatSync', 'openSync'] as const)('reads the new file after a change behind %s', call => {
+    const file = plant();
+    replaceAfter(call, file, 3);
+    expect(readPrivate(file, 10)).toEqual(ok(Buffer.from('new 3')));
+  });
+
+  it('stops after three more tries with the code of a change', () => {
+    const file = plant();
+    const opens = replaceAfter('openSync', file, 100);
+    expect(readPrivate(file, 10)).toEqual(err('CONCURRENT_CHANGE'));
+    expect(opens()).toBe(4);
+  });
+
+  it('holds the new file to the full check', () => {
+    const file = plant();
+    replaceAfter('openSync', file, 1, 0o644);
+    expect(readPrivate(file, 10)).toEqual(err('UNTRUSTED_FILE'));
+  });
+
+  it('writes nothing to a file that took the place of the checked one', () => {
+    const file = plant();
+    const opens = replaceAfter('openSync', file, 1);
+    expect(appendPrivate(file, 'more').ok).toBe(false);
+    expect(opens()).toBe(1);
+    expect(readFileSync(file, 'utf8')).toBe('new 1');
+  });
+});
+
 it('keeps only complete lines and bounds reads', () => {
   const file = join(root, NAMES.feedback);
   expect(appendPrivate(file, 'one\ntwo\npartial')).toEqual(ok(undefined));

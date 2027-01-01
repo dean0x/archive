@@ -102,8 +102,20 @@ interface OpenPrivate {
   readonly stat: BigIntStats;
 }
 
-/** Open the leaf and check it again on its open handle. A refused handle is closed here. The caller closes an accepted one. */
+/**
+ * Open the leaf. Another process can replace the file while a read opens it: the read then opens the new one, which
+ * passes the full check, and a few changes in a row give `CONCURRENT_CHANGE`. A write never moves on to another file.
+ */
 function openPrivate(path: string, access: FileAccess, through = false): Result<OpenPrivate> {
+  let opened = openOnce(path, access, through);
+  for (let again = 0; again < LOOKS_AGAIN && access === 'read' && !opened.ok && opened.error.code === 'CONCURRENT_CHANGE'; again += 1) {
+    opened = openOnce(path, access, through);
+  }
+  return opened;
+}
+
+/** Open the leaf and check it again on its open handle. A refused handle is closed here. The caller closes an accepted one. */
+function openOnce(path: string, access: FileAccess, through: boolean): Result<OpenPrivate> {
   const before = inspectPrivate(path, 'file');
   if (!before.ok) return before;
   const missing = before.value === undefined;

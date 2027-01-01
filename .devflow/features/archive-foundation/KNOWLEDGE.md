@@ -90,7 +90,7 @@ Capture works in two processes. The hook parent writes one work item and may sta
 - The anchor lives in the Git common directory. A non-Git root must have no `.git` marker. `anchor.ts` reads and writes the anchor sibling files by parsed name.
 - `recheckProject` validates an issued reference against current disk data without Git. Lock code calls it before and inside a hold.
 - `guardPath` takes a root-relative path that starts with the data folder name. It allows an absent path. Use the operation result to tell absence from a valid file. `checkWriterFiles` checks the lock, its journal, the state and the queue before a write.
-- `fsx.ts` opens files with private modes and checks the leaf again with `fstat`. The caller checks ancestors. A link count of 0 means that a rename replaces the file now: `statPath` looks again, at most 3 times, and then `inspectPrivate` gives `CONCURRENT_CHANGE`.
+- `fsx.ts` opens files with private modes and checks the leaf again with `fstat`. The caller checks ancestors. A link count of 0 means that a rename replaces the file now: `statPath` looks again, at most 3 times, and then `inspectPrivate` gives `CONCURRENT_CHANGE`. A read whose file is replaced between the look and the open opens the new file, with the same bound. A write never does.
 
 ### Lock (`lock.ts`, `sqlite.ts`, `deadline.ts`)
 
