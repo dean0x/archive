@@ -1418,7 +1418,7 @@ describe('the entry of OpenCode', () => {
     expect(ocRun({ source })).toEqual({ 'opencode:mcp': 'no-way' });
     expect([readdirSync(ocDir()), rows()]).toEqual([[], []]);
     ocWrite('{');
-    expect(ocReport({ source }).notes).toEqual([]);
+    expect(ocReport({ source }).notes).toEqual([expect.stringMatching(/, so OpenCode gets no entry of this tool\.$/u)]);
   });
 
   it('is repaired after its program is gone, and keeps the comments', () => {
@@ -2214,11 +2214,13 @@ describe('the entry of Crush', () => {
     const source = { node: file(join(folder, 'node')), entry };
     expect(crRun({ source })).toEqual({ 'crush:mcp': 'no-way' });
     expect([readdirSync(crDir()), rows()]).toEqual([[], []]);
-    expect(crReport({ source })).toEqual({ words: { crush: { mcp: 'none' } }, notes: [] });
+    expect(crReport({ source })).toEqual({
+      words: { crush: { mcp: 'none' } }, notes: [expect.stringMatching(/, so Crush gets no entry of this tool\.$/u)],
+    });
   });
 
   it.each([
-    ['a comment', '{\n  // mine\n  "options": {}\n}\n'],
+    ['a comment','{\n  // mine\n  "options": {}\n}\n'],
     ['a comma after the last item', '{ "options": {}, }\n'],
   ])('is not made in a file with %s, which stays, and doctor gives the file and the JSON', (_name, content) => {
     crWrite(content);
@@ -2432,5 +2434,55 @@ describe('the release table', () => {
       .toEqual([false, [], ['crushrc'], []]);
     expect(snapshot()).toMatchObject(before);
     expect(fakes.calls()).toEqual([]);
+  });
+});
+
+describe.each([
+  ['crush', 'Crush', 'a \\, a $ or a backtick', 'a$b'],
+  ['opencode', 'OpenCode', '{env: or {file:', '{env:x}'],
+] as const)('a program path that %s changes', (key, product, changed, mark) => {
+  const table = fixedTable(key);
+  const there = (): void => { CASES[key].there(); };
+  const moved = (): { node: string; entry: string } => {
+    const folder = join(scratch('tool-'), mark);
+    mkdirSync(folder);
+    return { node: file(join(folder, 'node')), entry };
+  };
+  const report = (source: { node: string; entry: string }) => entryReport(project, options({ table, source }));
+  const why = `${product} changes ${changed} in a path of its settings, and the path of Node or of this tool holds one`;
+
+  it('has one line that says why there is no entry, and no command', () => {
+    there();
+    expect(report(moved())).toEqual({
+      words: { [key]: { mcp: 'none' } }, notes: [`${why}, so ${product} gets no entry of this tool.`],
+    });
+  });
+
+  it('has that line also for a settings file that can not be read', () => {
+    there();
+    writeFileSync(CASES[key].at(), '{');
+    expect(report(moved()).notes).toEqual([`${why}, so ${product} gets no entry of this tool.`]);
+  });
+
+  it('is not said to repair an entry whose program is gone', () => {
+    there();
+    const old = goneNode();
+    expect(setUp({ table, source: { node: old, entry } })).toEqual({ [`${key}:mcp`]: 'added' });
+    rmSync(old);
+    const source = moved();
+
+    expect(setUp({ table, source })).toEqual({ [`${key}:mcp`]: 'no-way' });
+    expect(report(source)).toEqual({
+      words: { [key]: { mcp: 'program-gone' } },
+      notes: [`The MCP entry of ${product} names a program that is gone. It is not repaired: ${why}.`],
+    });
+  });
+
+  it('is not sent to init for an entry that the person took out', () => {
+    there();
+    expect(setUp({ table })).toEqual({ [`${key}:mcp`]: 'added' });
+    writeFileSync(CASES[key].at(), '{}\n');
+
+    expect(report(moved()).notes).toEqual([`The MCP entry of ${product} was taken out. ${why}, so it gets no new one.`]);
   });
 });

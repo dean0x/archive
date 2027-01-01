@@ -108,8 +108,11 @@ interface Way {
   readonly form: Form;
   /** How the agent reads its file, when that is not plain JSON. */
   readonly syntax?: Syntax;
-  /** The agent replaces such a text in its settings, so a path that holds it gets no entry. */
-  readonly replaces?: RegExp;
+  /**
+   * The agent replaces such a text in its settings, so a path that holds it gets no entry. `named` says in a line what
+   * the text is.
+   */
+  readonly replaces?: { readonly text: RegExp; readonly named: string };
   /**
    * A settings file of the person that the program of the agent writes new when it finds our folder. No new entry is
    * made when `check` says that this write can cost the person something. `file` names the file in a line.
@@ -165,7 +168,8 @@ export const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.free
   opencode: {
     moves: [{ variable: 'OPENCODE_CONFIG_DIR', below: '' }, { variable: 'XDG_CONFIG_HOME', below: 'opencode' }],
     folder: '.config/opencode', file: 'opencode.json', otherFile: 'opencode.jsonc', alsoMerged: ['config.json'],
-    alsoAt: [['mcp', 'servers']], store: 'insert', form: OPENCODE, syntax: 'jsonc', replaces: /\{(?:env|file):/u,
+    alsoAt: [['mcp', 'servers']], store: 'insert', form: OPENCODE, syntax: 'jsonc',
+    replaces: { text: /\{(?:env|file):/u, named: '{env: or {file:' },
   },
   goose: {
     moves: [{ variable: 'GOOSE_PATH_ROOT', below: GOOSE_PLUGIN }], folder: GOOSE_PLUGIN, file: '.mcp.json',
@@ -184,7 +188,7 @@ export const WAYS: Readonly<Partial<Record<AgentRow['key'], Way>>> = Object.free
     moves: [{ variable: 'CRUSH_GLOBAL_CONFIG', below: '' }, { variable: 'XDG_CONFIG_HOME', below: 'crush' }],
     folder: '.config/crush', file: 'crush.json', script: { file: 'crushrc', adds: scriptAddsServer },
     // Crush reads `command` and `args` as a shell does.
-    store: 'insert', form: CRUSH, replaces: /[\\$`]/u, sortsNames: true,
+    store: 'insert', form: CRUSH, replaces: { text: /[\\$`]/u, named: 'a \\, a $ or a backtick' }, sortsNames: true,
   },
 });
 
@@ -696,7 +700,13 @@ function repairByProgram(run: Run, slot: Slot, row: MachineEntry, old: Ours, our
 
 /** Would the agent change one of these paths in its settings, so that the entry names another program? */
 const isReplaced = ({ replaces }: Way, parts: HookCommandParts): boolean =>
-  replaces !== undefined && [parts.node, parts.entry].some(path => replaces.test(path));
+  replaces !== undefined && [parts.node, parts.entry].some(path => replaces.text.test(path));
+
+/** Why the agent gets no entry that names these paths, as the start of a line, or `undefined` when it can get one. */
+function whyReplaced(way: Way, product: string, parts: HookCommandParts | undefined): string | undefined {
+  if (parts === undefined || way.replaces === undefined || !isReplaced(way, parts)) return undefined;
+  return `${product} changes ${way.replaces.named} in a path of its settings, and the path of Node or of this tool holds one`;
+}
 
 /** Why our paths can not go into an entry now, or `undefined` when they can: they stay outside the project. */
 function noPaths(run: Run, way: Way): Step | undefined {
@@ -1176,7 +1186,9 @@ function rowFinding(call: Call, way: Way, row: MachineEntry, product: string, pa
       : freeFinding(call, { agent: row.agent as AgentRow['key'], way, kind: row.kind }, dirname(row.file), parts, product);
     if (moved?.word === 'ours') return moved;
     // Where `init` would not make it again, the line says why.
-    const again = `The ${NAMED[row.kind]} of ${product} was taken out. To add it again, run: archive init`;
+    const why = whyReplaced(way, product, parts.known);
+    const again = `The ${NAMED[row.kind]} of ${product} was taken out. ` +
+      (why === undefined ? 'To add it again, run: archive init' : `${why}, so it gets no new one.`);
     return found('taken-out', ...(moved?.notes.length ? moved.notes : [atRisk(call, row.agent, way)?.note ?? again]));
   }
   const script = scriptIn(way, dirname(row.file));
@@ -1184,6 +1196,8 @@ function rowFinding(call: Call, way: Way, row: MachineEntry, product: string, pa
   const old = partsOf(way, row);
   if (old === undefined || !isGone(old)) return found(look === 'same' ? 'ours' : 'unknown');
   const gone = `The ${NAMED[row.kind]} of ${product} names a program that is gone`;
+  const why = whyReplaced(way, product, parts.known);
+  if (why !== undefined) return found('program-gone', `${gone}. It is not repaired: ${why}.`);
   // A file that we can not read gets no repair, so the person gets the line.
   if (look !== 'unknown' || way.store === 'command') return found('program-gone', `${gone}. The next capture repairs it.`);
   const named = parts.named(way);
@@ -1268,13 +1282,15 @@ function agentFindings(
   call: Call, agent: AgentRow, way: Way, rows: readonly MachineEntry[], parts: OwnParts,
 ): AgentFindings {
   const { product, key } = agent;
+  const why = whyReplaced(way, product, parts.known);
+  const noEntry = why === undefined ? [] : [`${why}, so ${product} gets no entry of this tool.`];
   const folder = folderOf(way, call.options.env, call.home);
   if (folder === null) {
     const named = parts.named(way);
     const warning = atRisk(call, key, way)?.byHand ?? '';
     return {
       words: eachKind(way, 'unknown'),
-      notes: named === undefined ? [] : [
+      notes: named === undefined ? noEntry : [
         `${product} has no known settings place, so it gets no entry. ${warning}To add it, ` +
         addLines(way, 'mcp', { ...named, env: variablesOf(way, call.options.env) }, key, `its ${way.file}`),
       ],
@@ -1283,10 +1299,14 @@ function agentFindings(
   const real = realFolder(folder);
   // The folder of a file of our own need not be there.
   if (real === undefined && way.store !== 'file') return { words: eachKind(way, 'none'), notes: [] };
+  // A place with no entry that can get none says why, as `init` would add nothing there.
+  const free = (kind: Kind): Finding => {
+    const made = freeFinding(call, { agent: key, way, kind }, folder, parts, product);
+    return made.word === 'none' || made.word === 'unknown' ? found(made.word, ...made.notes, ...noEntry) : made;
+  };
   const findings = kindsOf(way).map(kind => {
     const row = rows.find(entry => entry.agent === key && entry.kind === kind);
-    return [kind, row === undefined ? freeFinding(call, { agent: key, way, kind }, folder, parts, product)
-      : rowFinding(call, way, row, product, parts)] as const;
+    return [kind, row === undefined ? free(kind) : rowFinding(call, way, row, product, parts)] as const;
   });
   const notes = findings.flatMap(([, finding]) => finding.notes);
   const backups = way.store !== 'insert' || real === undefined ? []
