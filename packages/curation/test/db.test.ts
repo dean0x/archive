@@ -368,14 +368,15 @@ describe('format 1 upgrade', () => {
     });
   });
 
-  it.each([null, 20])('uses the last review time %s with no active items', lastReview => {
+  it.each([null, 20])('does not start a review clock for an empty old store with last review %s', lastReview => {
     const env = legacy();
-    if (lastReview !== null) raw(env.dbPath, `UPDATE budgets SET last_review_ms = ${lastReview}`);
+    raw(env.dbPath, 'UPDATE budgets SET maintenance_ms = 10');
+    if (lastReview !== null) raw(env.dbPath, 'UPDATE budgets SET last_review_ms = 20');
     const upgraded = openStore(env.project, migrationOptions);
     expect(upgraded.ok).toBe(true);
     closeStore(unwrapStore(upgraded));
-    expect(rawRead(env.dbPath, db => db.prepare('SELECT review_clock_ms FROM budgets').get()))
-      .toEqual({ review_clock_ms: lastReview });
+    expect(rawRead(env.dbPath, db => db.prepare('SELECT review_clock_ms, last_review_ms FROM budgets').get()))
+      .toEqual({ review_clock_ms: null, last_review_ms: lastReview });
   });
 
   it('opens a format 1 store read-only and changes no file', () => {

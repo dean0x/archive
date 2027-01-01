@@ -157,3 +157,35 @@ it('status gives the next review date or why it has no date', () => {
   rig.advance(7 * DAY);
   expect(status()).toContain('Next review: due now.');
 });
+
+it('starts a fresh clock on activation in an old empty store', async () => {
+  const rig = createRig({ format1: true });
+  rig.raw(db => db.prepare('UPDATE budgets SET maintenance_ms = ?, last_review_ms = ?')
+    .run(rig.time.now - 30 * DAY, rig.time.now - 30 * DAY));
+  rig.seed(1, 1);
+  await rig.go();
+  expect(rig.snapshot().budgets.reviewClockMs).toBeNull();
+
+  rig.advance(pace);
+  write(rig, [put('first', 'lesson', 'Use a small box.')]);
+  await rig.go();
+  expect(rig.snapshot().budgets.reviewClockMs).toBe(rig.time.now);
+  expect(requestModes(rig)).not.toContain('review');
+});
+
+it('reviews once at eight active notes and not on later runs at the same count', async () => {
+  const rig = createRig();
+  rig.seed(1, 1);
+  write(rig, Array.from({ length: 7 }, (_, n) => put(`box-${n}`, 'lesson', `Use box ${n}.`)), { reviewNew: 0 });
+  write(rig, [put('eighth', 'lesson', 'Use box eight.')]);
+  expect(await rig.go()).toMatchObject({ status: 'committed', mode: 'review' });
+  const lastReview = rig.time.now;
+
+  for (const _ of [1, 2, 3, 4, 5]) {
+    rig.advance(pace);
+    await rig.go();
+  }
+
+  expect(rig.snapshot().budgets.lastReviewMs).toBe(lastReview);
+  expect(requestModes(rig).filter(mode => mode === 'review')).toHaveLength(1);
+});

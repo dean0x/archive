@@ -272,7 +272,7 @@ const REBUILDS = [
   ['history', '*'],
   ['graveyard', '*, NULL'],
   ['session_scan', '*, 0, CASE WHEN user_events > 0 THEN updated_ms END'],
-  ['budgets', `*, 0, coalesce(last_review_ms, CASE WHEN EXISTS (SELECT 1 FROM items WHERE state = 'active') THEN ? END), 0`],
+  ['budgets', `*, 0, CASE WHEN EXISTS (SELECT 1 FROM items WHERE state = 'active') THEN coalesce(last_review_ms, ?) END, 0`],
 ] as const;
 
 function tableCounts(db: DatabaseSync, schema: readonly SchemaEntry[]): readonly unknown[] {
