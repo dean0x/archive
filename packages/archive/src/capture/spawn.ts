@@ -78,10 +78,12 @@ export function workerEnv(
     const value = source[key];
     if (typeof value === 'string' && value !== '' && !value.includes('\0')) env[key] = value;
   }
-  // A bad value goes on as an empty text. With no variable, the worker would read the default place.
+  // A bad value must not select the default place. Only a real empty value can do that.
   for (const name of activeVariables(table)) {
     const value = source[name];
-    if (value !== undefined && !COPIED.some(key => key === name)) env[name] = isHomePath(value) ? value : '';
+    if (value !== undefined && !COPIED.some(key => key === name)) {
+      env[name] = value === '' || isHomePath(value) ? value : 'invalid-path';
+    }
   }
   const consentPath = source[NAMES.consentFileEnv];
   if (consentPath !== undefined) env[NAMES.consentFileEnv] = consentPath.includes('\0') ? '' : consentPath;

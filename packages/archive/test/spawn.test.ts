@@ -6,6 +6,7 @@ import type { ProjectRef } from '@internal/contract';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { initializedRoot, unwrap } from '../../../tests/helpers/archive-project.js';
+import { AGENT_TABLE, sessionPlaces } from '../src/agents/table.js';
 import { archivePath } from '../src/guards.js';
 import { checkActiveProject } from '../src/project.js';
 import { acquireWorkerPid, releaseWorkerPid, touchWorkerPid, workerPidState } from '../src/capture/pid.js';
@@ -74,11 +75,23 @@ describe('spawnWorker', () => {
     expect(workerEnv({}, p.root, 'hook', WITH_CODEX)).not.toHaveProperty('CODEX_HOME');
   });
 
-  it.each(['', 'relative/codex', '/data/../codex', '/data/co\ndex', '/data/co\0dex'])(
-    'passes a bad home value %j on as an empty text, so that the worker does not read the default place', value => {
-      expect(workerEnv({ CODEX_HOME: value }, p.root, 'hook', WITH_CODEX).CODEX_HOME).toBe('');
+  it.each(['relative/codex', '/data/../codex', '/data/co\ndex', '/data/co\0dex'])(
+    'does not pass the bad home value %j or turn it into an empty value', value => {
+      expect(workerEnv({ CODEX_HOME: value }, p.root, 'hook', WITH_CODEX).CODEX_HOME)
+        .not.toEqual(expect.stringMatching(/^$|[/\u0000-\u001f]/u));
     },
   );
+
+  const activeRows = AGENT_TABLE.filter(row => row.active && row.variables.length > 0);
+  it.each(activeRows)('keeps the session places of $product in the worker', row => {
+    for (const { name } of row.variables) {
+      for (const value of ['relative.db', ':memory:', '', '/invented/data', undefined]) {
+        const env = { HOME: '/invented/home', ...(value === undefined ? {} : { [name]: value }) };
+        expect(sessionPlaces(row, workerEnv(env, p.root, 'hook')), `${name}=${value}`)
+          .toEqual(sessionPlaces(row, env));
+      }
+    }
+  });
 
   it.each(['relative/claude', '/data/../claude'])('copies the Claude Code folder variable %j as before', value => {
     expect(workerEnv({ [NAMES.claudeConfigDirEnv]: value }, p.root, 'hook')[NAMES.claudeConfigDirEnv]).toBe(value);

@@ -937,8 +937,8 @@ const ENV_KEYS = [
 ] as const;
 
 /**
- * Copy the settings that the worker reads, and the variables that move the sessions of the active agents. A bad value
- * of one of those arrives as an empty text and stays so.
+ * Copy the settings that the worker reads and the variables that move the sessions of the active agents.
+ * Keep empty values and invalid paths distinct.
  */
 function copyEnv(input: unknown, table: AgentTable): Result<NodeJS.ProcessEnv> {
   try {
