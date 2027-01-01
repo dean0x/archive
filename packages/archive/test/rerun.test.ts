@@ -2,7 +2,7 @@ import { appendFileSync, chmodSync, existsSync, readFileSync, readdirSync, rmSyn
 import { join } from 'node:path';
 import { NAMES, err, ok, parseAgentKey } from '@internal/contract';
 import type { FeedbackEvent, ProjectRef, SessionId } from '@internal/contract';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   agentSession, agentSource, called, polled, replied, resulted, running, said,
 } from '../../../tests/helpers/agent-session.js';
@@ -21,6 +21,7 @@ import { createIndexer } from '../src/index/writer.js';
 import { parseSession } from '../src/parser/session.js';
 import { checkActiveProject } from '../src/project.js';
 import { redactText } from '../src/redact/engine.js';
+import * as listedParts from '../src/redact/listed-parts.js';
 import { RULESET_ID, RULESET_VERSION } from '../src/redact/rules.js';
 import { REDACTION_DROP } from '../src/redact/runner.js';
 import type { ThreadRunner } from '../src/redact/runner.js';
@@ -901,6 +902,21 @@ describe('a session of another agent', () => {
       await store([older(hidden[0] as FormRow), hidden[1] as FormRow]);
       setSide({ tools: '0' });
     };
+
+    it('drops the part of a listed file from a stored row, which keeps its seq and its key', async () => {
+      const rows = [called('c1', 'rg -n KEY'), resulted('c1', '.env:3:opaque words\nsrc/app.ts:1:KEY')];
+      const spy = vi.spyOn(listedParts, 'withoutListedParts').mockImplementation(text => text);
+      await store(rows);
+      spy.mockRestore();
+      const before = events();
+      expect(before[1]?.text).toContain('opaque words');
+
+      unwrap(await rerun({ ruleset: NEXT, formSources: from(rows) }));
+
+      expect(texts()[1]).toBe(`.env:3:${LISTED_FILE_DROP}\nsrc/app.ts:1:KEY`);
+      expect(events().map(event => [event.seq, event.source_uid])).toEqual(before.map(event => [event.seq, event.source_uid]));
+      expect(leaks('opaque words')).toEqual([]);
+    });
 
     it('judges a cut call by the uncut call of the source', async () => {
       await storeHidden();

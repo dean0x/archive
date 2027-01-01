@@ -19,7 +19,7 @@ import { firstDigests } from '../src/agents/copies.js';
 import type { FormRow, FormSession } from '../src/agents/form.js';
 import { eventHash, promptDigest } from '../src/agents/identity.js';
 import type { EventRow } from '../src/agents/identity.js';
-import { OWN_FRAMES, ingestSession } from '../src/agents/ingest.js';
+import { OWN_FRAMES, ingestSession, replayForm } from '../src/agents/ingest.js';
 import type { IngestOptions, IngestResult } from '../src/agents/ingest.js';
 import { toolUseOf } from '../src/agents/tools.js';
 import { storePath } from '../src/guards.js';
@@ -27,6 +27,7 @@ import { createIndexer } from '../src/index/writer.js';
 import { checkActiveProject } from '../src/project.js';
 import { renderEntries } from '../src/recall/render.js';
 import { createSpanFinder, makeRedactionWindow, redactText, redactWindow } from '../src/redact/engine.js';
+import * as listedParts from '../src/redact/listed-parts.js';
 import { RUNNER_ONLY_GITLEAKS_RULES } from '../src/redact/rules.js';
 import { REDACTION_DROP } from '../src/redact/runner.js';
 import type { RedactionRunner } from '../src/redact/runner.js';
@@ -1280,5 +1281,139 @@ describe('a read from the start of a session that did not change', () => {
     const result = await ingest(whole(rows()), { consent: () => false });
 
     expect([result.outcome, writtenSince(p, SESSION, before)]).toEqual(['refused', []]);
+  });
+});
+
+describe('a row that a version without the part rule stored whole', () => {
+  const value = `the listed words ${made('part', 12)}`;
+  const WHOLE = `.env:3:KEY ${value}\nsrc/app.ts:1:KEY`;
+  const CUT = `.env:3:${LISTED_FILE_DROP}\nsrc/app.ts:1:KEY`;
+  const RESULT = { rowType: 'tool_result' } as const;
+
+  /** A clean search and its result, which has no id of its own unless `nativeId` gives one. */
+  const found = (callId: string, text = WHOLE, nativeId: string | null = null): FormRow[] =>
+    [call(callId, { cmd: 'rg -n KEY' }), resultOf(callId, text, { nativeId })];
+  const resultEvents = () => events().filter(event => event.kind === 'tool_result');
+  const resultUids = () => resultEvents().map(event => event.source_uid);
+  const whole = (rows: readonly FormRow[], over: Partial<FormSpec> = {}): FormSpec => spec(rows, { always: true, ...over });
+
+  /** As a version with no rule for the parts: the key and the stored text hold the whole result. */
+  async function ingestAsBefore(input: FormSpec): Promise<IngestResult> {
+    const spy = vi.spyOn(listedParts, 'withoutListedParts').mockImplementation(text => text);
+    try {
+      return await ingest(input);
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it.each(['from the offset', 'from the start'])(
+    'counts equal rows with no id, and stores a fourth one read %s one time', async how => {
+      const two = [...found('c1'), ...found('c2')];
+      await ingestAsBefore(whole(two));
+      const old = [uid(WHOLE, 0, RESULT), uid(WHOLE, 1, RESULT)];
+      expect(resultUids()).toEqual(old);
+
+      const three = [...two, ...found('c3')];
+      expect(await ingest(whole(three))).toMatchObject({ added: 2 });
+      expect(resultUids()).toEqual([...old, uid(CUT, 0, RESULT)]);
+      expect(resultEvents().at(-1)?.text).toBe(CUT);
+      expect(await ingest(whole(three))).toMatchObject({ added: 0 });
+
+      const four = [...three, ...found('c4')];
+      const fourth = await ingest(how === 'from the offset' ? spec(four) : whole(four));
+
+      expect(fourth).toMatchObject({ added: 2, fromStart: how === 'from the start' });
+      expect(resultUids()).toEqual([...old, uid(CUT, 0, RESULT), uid(CUT, 1, RESULT)]);
+      expect(await ingest(whole(four))).toMatchObject({ added: 0 });
+    },
+  );
+
+  it('stores two new rows that are equal only after the cut, and neither a second time', async () => {
+    const rows = [...found('c1', '.env:3:one\nsrc/app.ts:1:KEY'), ...found('c2', '.env:3:two\nsrc/app.ts:1:KEY')];
+
+    await ingest(whole(rows));
+
+    expect(resultUids()).toEqual([uid(CUT, 0, RESULT), uid(CUT, 1, RESULT)]);
+    expect(await ingest(whole(rows))).toMatchObject({ added: 0 });
+  });
+
+  /** As a version that had no rule for the call: it read no command in it. */
+  const unjudged = (row: FormRow): FormRow =>
+    (row.type === 'tool_call' ? { ...row, use: { class: 'other', paths: [], commands: [] } } : row);
+
+  it.each([
+    ['cat .aider.chat.history.md', 's1'], ['cat .aider.chat.history.md', null], ['cat .env', 's1'], ['cat .env', null],
+  ])('adds no row for `%s` and its result with id %s, which were stored whole', async (cmd, nativeId) => {
+    const rows = [call('s1', { cmd }), resultOf('s1', value, { nativeId })];
+    await ingest(whole(rows.map(unjudged)));
+    expect(texts()).toEqual([`{"cmd":"${cmd}"}`, value]);
+
+    expect(await ingest(whole(rows))).toMatchObject({ outcome: 'done', added: 0 });
+    expect(texts()).toEqual([`{"cmd":"${cmd}"}`, value]);
+  });
+
+  it.each([['no id', null, null], ['an id', 'c1', 'c2']])(
+    'takes a row with %s that both versions stored, and stores one more equal row one time', async (_name, id, next) => {
+      const one = found('c1', WHOLE, id);
+      await ingest(whole(one));
+      await ingestAsBefore(whole(one));
+      const both = resultUids();
+      expect(resultEvents().map(event => event.text)).toEqual([CUT, WHOLE]);
+
+      expect(await ingest(whole(one))).toMatchObject({ added: 0 });
+
+      const two = [...one, ...found('c2', WHOLE, next)];
+      expect(await ingest(whole(two))).toMatchObject({ added: 2 });
+      const added = next === null ? uid(CUT, 1, RESULT) : uid(CUT, 0, { ...RESULT, nativeId: next });
+      expect(resultUids()).toEqual([...both, added]);
+      expect(await ingest(whole(two))).toMatchObject({ added: 0 });
+      expect(await ingest(spec([...two, ...found('c3', 'no part', null)]))).toMatchObject({ added: 2 });
+    },
+  );
+
+  it('counts a row of a copy as held by an original that has the old key', async () => {
+    const copy = session({
+      agent: unwrap(parseAgentKey('pi')), nativeId: 'copy', copyOf: { agent: CODEX, nativeId: NATIVE },
+    });
+    await ingestAsBefore(whole([prompt('the original'), ...found('c1')]));
+    const taken = found('c1').map((row): FormRow => ({ ...row, imported: true, onlyHere: true } as FormRow));
+
+    const result = await ingest(whole([...taken, prompt('a prompt of the copy')], { session: copy }));
+
+    expect(result).toMatchObject({ outcome: 'done', added: 1 });
+  });
+
+  it('adds only the new line of a send that holds an old row', async () => {
+    const mine = session({ way: 'add', agent: unwrap(parseAddedAgent('my-agent')) });
+    const sent = (rows: readonly FormRow[]) => whole(rows, { session: mine, reader: null });
+    const admit = vi.fn(() => ok(true));
+    await ingestAsBefore(sent(found('c1')));
+
+    expect(await ingest(sent(found('c1')), { admit })).toMatchObject({ outcome: 'done', added: 0 });
+    expect(admit).toHaveBeenLastCalledWith({ newRows: false, newSession: false });
+    expect(await ingest(sent([...found('c1'), prompt('one new line')]))).toMatchObject({ outcome: 'done', added: 1 });
+  });
+
+  it('gives each stored row of a result the cut text in a replay', async () => {
+    const one = found('c1');
+    await ingest(whole(one));
+    await ingestAsBefore(whole(one));
+
+    const replay = await replayForm(p, {
+      paths: paths(), sessionId: SESSION, source: formSource(whole(one)), skipImported: false, redact: runner.redact,
+      canRead: () => true, maxChars: 10_000, maxChunks: 1,
+    });
+
+    const results = resultUids().map(id => replay?.rows.get(id)?.fresh.text);
+    expect([resultUids(), results]).toEqual([[uid(CUT, 0, RESULT), uid(WHOLE, 0, RESULT)], [CUT, CUT]]);
+  });
+
+  it('stores a new row with no listed text in any file, and with the key of the cut text', async () => {
+    await ingest(spec(found('c1')));
+
+    expect(texts()[1]).toBe(CUT);
+    expect(resultUids()).toEqual([uid(CUT, 0, RESULT)]);
+    expect(allFiles().some(bytes => bytes.includes(value))).toBe(false);
   });
 });

@@ -14,6 +14,7 @@ import { RULESET_ID, RULESET_VERSION } from '../redact/rules.js';
 import { REDACTION_DROP } from '../redact/runner.js';
 import type { RedactedText, RedactionRunner } from '../redact/runner.js';
 import { createRunningSessions, isTaskKey } from '../redact/late-output.js';
+import { withoutListedParts } from '../redact/listed-parts.js';
 import type { RunningSessions } from '../redact/late-output.js';
 import {
   LISTED_FILE_DROP, NO_CALL_DROP, agentResultDrop, dropsResult, judgeAgentUse, openAgentCall, restoreOpenPairs,
@@ -479,7 +480,11 @@ function draftOf(
       const { agent, way } = context.source.session;
       const marker = agentResultDrop(open, callId, way === 'reader' ? agent : undefined);
       const base = { ...plain, rowType: 'tool_result', kind: 'tool_result', callId, tool: run.tools.get(callId) } as const;
-      if (marker === undefined) return { ...base, input: row.text, value: row.text };
+      if (marker === undefined) {
+        // The parts of listed files go before the redaction and the size cut, and the key holds none of them.
+        const text = withoutListedParts(row.text, context.source.session.folder);
+        return { ...base, input: text, value: text };
+      }
       return {
         ...base, input: `${row.callId}\n${marker}`, value: marker, fixed: true, hit: marker === LISTED_FILE_DROP,
         drop: marker === NO_CALL_DROP ? 'results_without_call' : undefined,
@@ -579,28 +584,66 @@ async function prepare(
   return ok({ texts, whole, tool: tool === undefined ? null : tool.value, encoded: clean.count });
 }
 
-/** The keys of a row, or nothing for a row whose input can not be written. */
-function keyOf(
-  context: Pick<Context, 'key' | 'sessionId'>, run: Pick<Run, 'occurrences'>, row: ContentRow, draft: Draft,
-): Pick<Keyed, 'uid' | 'pieceUid'> | undefined {
+/**
+ * The key of a row over one input, and the step that counts the row among the equal rows with no native id. Nothing for
+ * an input that can not be written.
+ */
+function formKey(
+  context: Pick<Context, 'key' | 'sessionId'>, occurrences: KeyTable, row: ContentRow, draft: Draft, input: unknown,
+): (Pick<Keyed, 'uid' | 'pieceUid'> & { readonly count: () => void }) | undefined {
   const nativeId = row.nativeId ?? '';
   const hashOf = (piece: number): Result<string> => eventHash(context.key, {
-    sessionId: context.sessionId, nativeId, part: row.part, piece, rowType: draft.rowType, input: draft.input,
+    sessionId: context.sessionId, nativeId, part: row.part, piece, rowType: draft.rowType, input,
   });
   const hash = hashOf(0);
   if (!hash.ok) return undefined;
-  let occurrence = 0;
-  if (nativeId === '') {
-    occurrence = run.occurrences.get(hash.value) ?? 0;
-    run.occurrences.set(hash.value, occurrence + 1);
-  }
+  const occurrence = nativeId === '' ? occurrences.get(hash.value) ?? 0 : 0;
   // The hash of the first piece is made one time: the input of a row can be large.
   const pieceUid = (piece: number): Result<string> => {
     const found = piece === 0 ? hash : hashOf(piece);
     return found.ok ? eventKey(found.value, occurrence) : found;
   };
   const uid = pieceUid(0);
-  return uid.ok ? { uid: uid.value, pieceUid } : undefined;
+  if (!uid.ok) return undefined;
+  const count = (): void => {
+    if (nativeId === '') occurrences.set(hash.value, occurrence + 1);
+  };
+  return { uid: uid.value, pieceUid, count };
+}
+
+/** The source value of a tool row. A version with no rule for the text that is dropped made the key from it. */
+const sourceInput = (row: ContentRow): unknown =>
+  (row.type === 'tool_call' ? row.input : row.type === 'tool_result' ? row.text : undefined);
+
+/** The keys of a row. `again` is the key of its source value, if that one and the key of its present input are stored. */
+type RowKeys = Pick<Keyed, 'uid' | 'pieceUid'> & { readonly again?: string };
+
+/**
+ * The keys of a row, or nothing for a row whose input can not be written. A new row has the key of its present input.
+ * The key of the source value counts only if `stored` holds it, so that such a row is not stored a second time. If both
+ * are stored, the key with the lower seq counts. A lower key of the present input says that a version with no rule for
+ * the dropped text stored the same row again, so the row counts for both. A higher one is the key of a later equal row.
+ */
+function keyOf(
+  context: Pick<Context, 'key' | 'sessionId'>, occurrences: KeyTable, stored: Pick<KeyTable, 'get'>, row: ContentRow,
+  draft: Draft,
+): RowKeys | undefined {
+  const present = formKey(context, occurrences, row, draft, draft.input);
+  if (present === undefined) return undefined;
+  const source = sourceInput(row);
+  // A row that loses nothing has one input, so it costs no second digest.
+  const old = source === undefined || source === draft.input
+    ? undefined : formKey(context, occurrences, row, draft, source);
+  const oldSeq = old === undefined ? undefined : stored.get(old.uid);
+  if (old === undefined || oldSeq === undefined) {
+    present.count();
+    return present;
+  }
+  old.count();
+  const seq = stored.get(present.uid);
+  if (seq === undefined || seq > oldSeq) return old;
+  present.count();
+  return { ...present, again: old.uid };
 }
 
 function count(counts: Counts, draft: Draft, encoded: number): void {
@@ -717,7 +760,7 @@ function originalHolds(context: Context, run: Run, row: ContentRow, draft: Draft
     if (!keys.ok) return keys;
     run.originalKeys = keys.value;
   }
-  const uid = keyOf({ key, sessionId }, { occurrences: run.originalOccurrences }, row, draft)?.uid;
+  const uid = keyOf({ key, sessionId }, run.originalOccurrences, run.originalKeys, row, draft)?.uid;
   return ok(uid !== undefined && run.originalKeys.get(uid) !== undefined);
 }
 
@@ -753,7 +796,8 @@ function isOwn(context: Context, run: Run, row: ContentRow, { draft, onlyHere }:
   if (context.imports !== 'not-held' || !draft.imported) return false;
   if (onlyHere) return true;
   // The key of a row with a native id does not depend on the rows before it.
-  return (row.nativeId ?? '') !== '' && run.keys.get(keyOf(context, run, row, draft)?.uid ?? '') !== undefined;
+  if ((row.nativeId ?? '') === '') return false;
+  return run.keys.get(keyOf(context, run.occurrences, run.keys, row, draft)?.uid ?? '') !== undefined;
 }
 
 /** Take one row into the batch. */
@@ -773,7 +817,7 @@ async function takeRow(context: Context, run: Run, row: FormRow): Promise<Result
     const draft = isOwn(context, run, row, compared.value) ? { ...made, imported: false } : made;
     // A skipped row gets no key, so it does not count for the equal rows of the session itself.
     if (row.away !== true && (!draft.imported || context.imports === 'all')) {
-      const keys = keyOf(context, run, row, draft);
+      const keys = keyOf(context, run.occurrences, run.keys, row, draft);
       if (keys === undefined) countUnknown(run, 'unwritable-input', run.rows.length, 0);
       else {
         const keyed: Keyed = { ...keys, ...time, row, draft };
@@ -1151,7 +1195,7 @@ async function keysOfSend(
     if (!vetted.ok) return vetted;
     for (const row of chunk.value.rows) {
       if (row.type === 'undone' || row.type === 'unknown') continue;
-      const uid = keyOf(context, run, row, draftOf(context, run, row))?.uid;
+      const uid = keyOf(context, run.occurrences, run.keys, row, draftOf(context, run, row))?.uid;
       if (uid === undefined) continue;
       const seq = stored.known.keys.get(uid);
       first ??= seq === 1;
@@ -1452,10 +1496,8 @@ export async function replayForm(p: ProjectRef, request: ReplayRequest): Promise
       const draft = draftOf(context, run, row);
       // A row with a native id can be one that only this copy holds, and its key alone says if it is stored.
       if (draft.imported && request.skipImported && (row.nativeId ?? '') === '') continue;
-      // A row that the rule drops now can be stored with its whole text, under the key of its source value.
-      const sourceValue = row.type === 'tool_call' ? row.input : row.type === 'tool_result' ? row.text : undefined;
-      const forms = draft.hit ? [draft, { ...draft, input: sourceValue }] : [draft];
-      const stored = forms.flatMap(form => keyOf(context, run, row, form)?.uid ?? []).filter(uid => keys.has(uid));
+      const found = keyOf(context, run.occurrences, keys, row, draft);
+      const stored = [found?.uid, found?.again].filter(uid => uid !== undefined && keys.has(uid)) as string[];
       if (stored.length === 0) continue;
       const made = await prepare(request.redact, draft);
       if (!made.ok) return undefined;
