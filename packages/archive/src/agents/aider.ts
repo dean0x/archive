@@ -243,11 +243,15 @@ function rowsOf({ items }: AiderBlocks, folder: string, startedAt: string): read
   const base = {
     nativeId: null, part: 0, time: { at: startedAt, exact: false }, sub: null, replaces: null, imported: false,
   } as const;
-  /** The turn in which a cut of the text of a listed file found no end. Its later text is a part of it. */
+  /**
+   * The turn in which a cut of the text of a listed file found no end. Its later text is a part of it, also a line with
+   * the mark of a prompt and what follows it, until a notice of the program stands before a prompt.
+   */
   let cut: number | undefined;
   return items.flatMap((item): readonly FormRow[] => {
     switch (item.type) {
-      case 'prompt': return [{ ...base, type: 'prompt', text: item.text, mark: item.mark }];
+      case 'prompt':
+        return item.turn === cut ? [] : [{ ...base, type: 'prompt', text: item.text, mark: item.mark }];
       case 'note': return [{ ...base, type: 'note', text: item.text }];
       case 'reasoning': return [{ ...base, type: 'dropped', what: 'reasoning' }];
       case 'answer': {

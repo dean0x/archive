@@ -660,6 +660,28 @@ describe('the text of a listed file in an answer', () => {
     expect(rows).not.toContain(VALUE);
     expect(rows).toContain('Invented next answer');
   });
+
+  it.each([
+    ['a heading', 'Database'],
+    ['a text that Aider writes, which gives no row', 'Ok, please go ahead and make those changes.'],
+    ['a command', '/Database'],
+  ])('keeps a line of the file with the mark of a prompt in the cut, %s, and all after it', (_what, line) => {
+    const rows = textOf(rowsOf([aiderTurn('Invented request.',
+      `.env\n\`\`\`\nA=1\n\n#### ${line}  \n${env}\n\n#### Second  \n${env}\n\n${env}\n\`\`\``)]));
+
+    expect(rows).not.toContain(VALUE);
+    expect(rows).not.toContain('Database');
+    expect(rows).not.toContain('Second');
+    expect(rows).toContain(LISTED_FILE_DROP);
+  });
+
+  it('stores the next prompt that follows the token report, after a cut with no end', () => {
+    const rows = rowsOf([
+      aiderTurn('Invented request.', '.env\n```\nA=1'), aiderTurn('Invented next.', 'Invented next answer.'),
+    ]);
+
+    expect(rows.slice(-2)).toEqual(['prompt claimed|Invented next.', 'answer|Invented next answer.']);
+  });
 });
 
 describe('the end of a history file', () => {

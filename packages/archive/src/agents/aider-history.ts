@@ -97,7 +97,11 @@ export function sessionHead(bytes: Buffer, closed: boolean): Buffer | undefined 
   return closed && prompt !== undefined ? bytes.subarray(0, prompt) : undefined;
 }
 
-/** One block of a session that is kept. `turn` counts the prompt blocks before it, also the ones that are dropped. */
+/**
+ * One block of a session that is kept. `turn` counts the prompt blocks before it that a notice of the program stands
+ * before, also the ones that are dropped. A prompt block with no notice between it and the answer before it is of the
+ * turn of that answer: Aider writes no prompt so, and the text of a file can hold one.
+ */
 export type AiderItem = { readonly turn: number } & (
   | { readonly type: 'prompt'; readonly text: string; readonly mark: PromptMark }
   | { readonly type: 'answer' | 'note'; readonly text: string }
@@ -116,6 +120,8 @@ interface State {
   readonly closed: boolean;
   readonly items: AiderItem[];
   turn: number;
+  /** True if a notice of the program came after the last answer text and the last prompt block. */
+  noticed: boolean;
   /** True where an answer can come. */
   answers: boolean;
   /** True after the first line of a notice of several lines, up to the line that ends with two spaces. */
@@ -171,6 +177,7 @@ function note(state: State, line: string): void {
 function say(state: State, line: string): void {
   state.chunk.push(line);
   state.said.push(line);
+  state.noticed = false;
 }
 
 /** The second copy of the text of a command such as `/ask`, which Aider writes as a prompt of its own. */
@@ -213,7 +220,8 @@ const isProgramText = (text: string): boolean => FIXED.includes(text) || text.st
 function takePromptBlock(state: State, text: string): void {
   // A line that Aider adds to a turn changes nothing of it.
   if (text === '' || text === NO_TEXT || (text.length <= MAX_GROUP_ANSWER_CHARS && GROUP_ANSWER.test(text))) return;
-  state.turn += 1;
+  if (state.noticed) state.turn += 1;
+  state.noticed = false;
   const written = isProgramText(text) || isAskCopy(state.block, text) || isAnswerCopy(state, text);
   const command = !written && COMMAND.test(text);
   if (!written) {
@@ -265,6 +273,8 @@ function takeMarked(state: State, at: number): number {
     if (!ends(line)) say(state, line);
     return at + 1;
   }
+  // Each other line with this mark is a notice, or the start of one.
+  state.noticed = true;
   if (!ends(line) && TOKENS.test(line) && COST.test(state.lines[at + 1] ?? '')) {
     flush(state);
     state.last = 'notice';
@@ -398,7 +408,7 @@ export function readBlocks(bytes: Buffer, closed: boolean): AiderBlocks {
   const cut = parts.pop() !== '';
   const state: State = {
     lines: parts.map(line => (line.endsWith('\r') ? line.slice(0, -1) : line)), closed, items: [], turn: 0,
-    answers: false, open: false, last: 'other', chunk: [], said: [], region: [], block: '', prompted: false,
+    noticed: false, answers: false, open: false, last: 'other', chunk: [], said: [], region: [], block: '', prompted: false,
     scripted: false, version: null, pending: cut && !closed,
   };
   // The first line is the start line.
