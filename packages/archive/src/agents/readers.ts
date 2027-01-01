@@ -2,7 +2,7 @@ import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, ErrorCode, Result } from '@internal/contract';
-import { listSourceDir, readSourceFirstLine, statPath } from '../fsx.js';
+import { isPlainPath, listSourceDir, readSourceFirstLine, statPath } from '../fsx.js';
 import { AIDER_READER, aiderPlaces, aiderSource, aiderWatched, listAiderSessions, readAiderHead } from './aider.js';
 import {
   CLINE_READER, clineBeside, clineSessions, clineSource, clineTooLarge, isClineDocument, readClineHead,
@@ -71,9 +71,9 @@ export interface Listing {
   readonly sessions: readonly ListedSession[];
   /** True if something was not listed: a limit was reached, or a folder could not be read. */
   readonly limited: boolean;
-  /** Set if a database of the places was not listed, with the code of why. The sessions of it are not known. */
+  /** Set if a database, a file or a folder of the places was not read, with the code of why. Its sessions are not known. */
   readonly unread?: ErrorCode;
-  /** True if a listed session can be missing one of the databases that hold it. */
+  /** True if a listed session can be missing one of the databases or files that hold it. */
   readonly partial?: boolean;
 }
 
@@ -126,8 +126,18 @@ export interface AgentReader {
 
 export interface FileList {
   readonly files: readonly ListedFile[];
+  /** True if something was not listed: a limit was reached, or a folder could not be read. */
   readonly limited: boolean;
+  /** Set if a place, a folder or a name is there and could not be read, with the code of why. A limit sets none. */
+  readonly unread?: ErrorCode;
 }
+
+const isAbsent = (cause: unknown): boolean =>
+  cause instanceof Error && 'code' in cause && (cause.code === 'ENOENT' || cause.code === 'ENOTDIR');
+
+/** The list of a reader of files. Its reads are never whole, so a part that is missing marks nothing. */
+const fileListing = ({ limited, unread }: FileList, sessions: readonly ListedSession[]): Result<Listing> =>
+  ok({ sessions, limited, ...(unread === undefined ? {} : { unread }) });
 
 /**
  * The regular files below the places that `matches` accepts. A place itself may be a link, as the config folder of
@@ -138,6 +148,11 @@ export function listFiles(places: readonly string[], matches: (name: string) => 
   const files: ListedFile[] = [];
   let folders = 0;
   let limited = false;
+  let unread: ErrorCode | undefined;
+  const fault = (code: ErrorCode): void => {
+    limited = true;
+    unread ??= code;
+  };
   const walk = (place: string, folder: string, depth: number, below: readonly string[]): void => {
     if (folders >= limits.folders) {
       limited = true;
@@ -146,7 +161,9 @@ export function listFiles(places: readonly string[], matches: (name: string) => 
     folders += 1;
     const names = listSourceDir(folder, MAX_FOLDER_ENTRIES);
     if (!names.ok) {
-      limited ||= names.error.code !== 'NOT_FOUND';
+      // Too many entries is a limit, and a folder that went away holds nothing.
+      if (names.error.code === 'INPUT_TOO_LARGE') limited = true;
+      else if (names.error.code !== 'NOT_FOUND') fault(names.error.code);
       return;
     }
     const [next, ...rest] = below;
@@ -154,6 +171,8 @@ export function listFiles(places: readonly string[], matches: (name: string) => 
       if (next !== undefined && next !== '*' && next !== name) continue;
       const path = join(folder, name);
       const stat = statPath(path);
+      // A name that no status is asked for, such as one with a line break, is skipped: no later read would differ.
+      if (!stat.ok && isPlainPath(path)) fault(stat.error.code);
       if (!stat.ok || stat.value === undefined) continue;
       if (stat.value.isDirectory()) {
         if (depth + 1 < limits.depth) walk(place, path, depth + 1, rest);
@@ -172,12 +191,13 @@ export function listFiles(places: readonly string[], matches: (name: string) => 
     let real: string;
     try {
       real = realpathSync(folder);
-    } catch {
+    } catch (cause) {
+      if (!isAbsent(cause)) fault('IO_ERROR');
       continue;
     }
     walk(folder, real, 0, below);
   }
-  return { files, limited };
+  return { files, limited, ...(unread === undefined ? {} : { unread }) };
 }
 
 const ROLLOUT = /^rollout-.*\.jsonl(?:\.zst)?$/u;
@@ -207,8 +227,8 @@ const codexReader = (agent: AgentKey): AgentReader => ({
   agent,
   version: CODEX_READER,
   list(places, limits) {
-    const { files, limited } = listFiles(places, name => ROLLOUT.test(name), limits);
-    return ok({ sessions: threads(files), limited });
+    const found = listFiles(places, name => ROLLOUT.test(name), limits);
+    return fileListing(found, threads(found.files));
   },
   head(session, key) {
     const [first] = session.files;
@@ -249,8 +269,8 @@ const piReader = (agent: AgentKey): AgentReader => ({
   agent,
   version: PI_READER,
   list(places, limits) {
-    const { files, limited } = listFiles(places, name => name.endsWith('.jsonl'), limits);
-    return ok({ sessions: eachFile(files, file => piSessionId(file.name)), limited });
+    const found = listFiles(places, name => name.endsWith('.jsonl'), limits);
+    return fileListing(found, eachFile(found.files, file => piSessionId(file.name)));
   },
   head(session, key) {
     const [file] = session.files;
@@ -294,8 +314,8 @@ const kimiReader = (agent: AgentKey): AgentReader => ({
     return file === undefined ? [] : kimiBesideFiles(file.path, file.place);
   },
   list(places, limits) {
-    const { files, limited } = listFiles(places, name => name === 'wire.jsonl', limits);
-    return ok({ sessions: kimiSessions(files), limited });
+    const found = listFiles(places, name => name === 'wire.jsonl', limits);
+    return fileListing(found, kimiSessions(found.files));
   },
   head(session, key) {
     const [file] = session.files;
@@ -337,8 +357,8 @@ const qwenReader = (agent: AgentKey): AgentReader => ({
   agent,
   version: QWEN_READER,
   list(places, limits) {
-    const { files, limited } = listFiles(places, name => name.endsWith('.jsonl'), limits);
-    return ok({ sessions: qwenSessions(files), limited });
+    const found = listFiles(places, name => name.endsWith('.jsonl'), limits);
+    return fileListing(found, qwenSessions(found.files));
   },
   head(session, key) {
     const [file] = session.files;
@@ -370,8 +390,8 @@ const geminiReader = (agent: AgentKey): AgentReader => ({
     return file === undefined ? [] : geminiBesideFiles(file.path);
   },
   list(places, limits) {
-    const { files, limited } = listFiles(places, name => name.endsWith('.jsonl'), limits);
-    return ok({ sessions: eachFile(files, geminiSessionId), limited });
+    const found = listFiles(places, name => name.endsWith('.jsonl'), limits);
+    return fileListing(found, eachFile(found.files, geminiSessionId));
   },
   head(session, key) {
     const [file] = session.files;
@@ -495,8 +515,8 @@ const clineReader = (agent: AgentKey): AgentReader => ({
   version: CLINE_READER,
   inPlace: true,
   list(places, limits) {
-    const { files, limited } = listFiles(places, isClineDocument, limits);
-    return ok({ sessions: clineSessions(files), limited });
+    const found = listFiles(places, isClineDocument, limits);
+    return fileListing(found, clineSessions(found.files));
   },
   head: readClineHead,
   source: clineSource,

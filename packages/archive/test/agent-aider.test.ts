@@ -324,8 +324,9 @@ describe('the sessions of a history file', () => {
 
     const found = listing([root, other]);
 
-    expect([found.unread, found.sessions.map(session => session.files[0]?.path)])
-      .toEqual(['INPUT_TOO_LARGE', [history(other)]]);
+    // A text of one id can be in the file that was not read, so no listed session is whole.
+    expect([found.unread, found.partial, found.sessions.map(session => session.files[0]?.path)])
+      .toEqual(['INPUT_TOO_LARGE', true, [history(other)]]);
   });
 
   it('lists nothing of another work folder while the file of the main checkout can not be read', () => {

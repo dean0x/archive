@@ -212,7 +212,8 @@ export function listAiderSessions(places: readonly string[], limits: ListLimits,
   const latest = sessions.toSorted((a, b) => (b.files[0]?.mtimeMs ?? 0) - (a.files[0]?.mtimeMs ?? 0));
   return ok({
     sessions: latest.slice(0, limits.files), limited: latest.length > limits.files,
-    ...(unread === undefined ? {} : { unread }),
+    // A text of one id can be in a file that was not read, so no listed session is then whole.
+    ...(unread === undefined ? {} : { unread, partial: true }),
   });
 }
 

@@ -21,6 +21,8 @@ import type { Rollout } from '../../../tests/helpers/codex-rollout.js';
 import { formSource } from '../../../tests/helpers/form-source.js';
 import { initGitRepo, runGit } from '../../../tests/helpers/git.js';
 import { snapshot } from '../../../tests/helpers/tree-snapshot.js';
+import { storedEvents } from '../../../tests/helpers/session-capture.js';
+import * as fsx from '../src/fsx.js';
 import {
   MAX_CACHE_BYTES, MAX_CACHE_FOLDERS, MAX_CACHE_SESSIONS, readCache, updateCache, writeCache,
 } from '../src/agents/cache.js';
@@ -1099,6 +1101,120 @@ describe('the scan', () => {
       expect([Object.keys(kept()), kept()['pi']?.stored, Object.keys(report.agents)]).toEqual([['pi'], 1, ['pi']]);
       await run({ table: both, readers: [codex, pi] });
       expect([kept()['codex']?.stored, kept()['pi']?.stored]).toEqual([1, 1]);
+    });
+  });
+
+  describe('a folder that can not be read', () => {
+    const LATER = 'sessions/2026/12/30';
+    const closed = (): string => join(codexHome, LATER);
+    const whileClosed = async <T>(folder: string, work: () => Promise<T>): Promise<T> => {
+      chmodSync(folder, 0o000);
+      try {
+        return await work();
+      } finally {
+        chmodSync(folder, 0o700);
+      }
+    };
+    const textsOf = (n: number): string[] => storedEvents(p, idOf(thread(n))).map(event => event.text);
+    const undoneOf = (n: number): unknown => {
+      const record = unwrap(readSideFile(p, unwrap(pathsForHeader(unwrap(header(n))))));
+      return record.state === 'known' ? record.side.undone : record.state;
+    };
+    const lines = (): number => log().split('\n').length - 1;
+
+    it('gives no counts of that agent, stores what it can read and gives the counts back', async () => {
+      mine(1);
+      mine(2, { below: LATER });
+      init();
+      expect(counts(await run())?.stored).toBe(2);
+      const before = cache().sessions.size;
+      mine(3);
+      const logged = lines();
+
+      const report = await whileClosed(closed(), () => run());
+
+      expect([counts(report), stored(3), lines() - logged, cache().sessions.size]).toEqual([undefined, [true], 1, before + 1]);
+      expect([textsOf(2), undoneOf(2)]).toEqual([['Invented request.'], []]);
+      const after = await run();
+      expect([counts(after)?.stored, textsOf(1), textsOf(2), textsOf(3)])
+        .toEqual([3, ['Invented request.'], ['Invented request.'], ['Invented request.']]);
+    });
+
+    // A reader of files never says that a read is whole, so a list with a part missing marks nothing. A thread that
+    // lost a file of the list has a new digest of its files, so it needs no other reason to be read again.
+    it('reads again only the Codex thread that lost a file of its list, and marks nothing', async () => {
+      const path = mine(1, { prompts: ['Invented request.', 'Invented old wish.'] });
+      mine(1, { below: LATER, revert: thread(9), prompts: ['Invented new wish.'] });
+      mine(2);
+      mine(3, { below: LATER });
+      init();
+      const { calls, readers } = spied();
+      await run({ readers });
+      const first = textsOf(1);
+      expect(first).toContain('Invented new wish.');
+      say(path, 'Invented late wish.');
+      calls.source.length = 0;
+
+      const report = await whileClosed(closed(), () => run({ readers }));
+
+      expect([counts(report), calls.source, undoneOf(1)]).toEqual([undefined, [thread(1)], []]);
+      calls.source.length = 0;
+      expect(counts(await run({ readers }))?.stored).toBe(3);
+      expect(calls.source).toEqual([thread(1)]);
+      expect(textsOf(1).slice(0, first.length)).toEqual(first);
+      expect(textsOf(1).filter(text => text === 'Invented new wish.')).toHaveLength(1);
+    });
+
+    it('stores nothing two times when the first file of a Codex thread is in that folder', async () => {
+      mine(1, { below: LATER });
+      mine(1, { revert: thread(9), prompts: ['Invented new wish.'] });
+      init();
+      await run();
+      const first = textsOf(1);
+
+      const report = await whileClosed(closed(), () => run());
+
+      expect([counts(report), textsOf(1), undoneOf(1)]).toEqual([undefined, first, []]);
+      expect(counts(await run())?.stored).toBe(1);
+      expect([textsOf(1), undoneOf(1)]).toEqual([first, []]);
+    });
+
+    it('does not read a Pi session again, which has one file', async () => {
+      const home = join(outside, 'pi');
+      const both = activeIn('pi');
+      const piFile = (folder: string, id: string): void => {
+        mkdirSync(join(home, 'sessions', folder), { recursive: true });
+        writeFileSync(join(home, 'sessions', folder, `2026-12-21T09-00-00-000Z_${id}.jsonl`), [
+          { type: 'session', version: 3, id, timestamp: AFTER, cwd: p.root },
+          { type: 'message', id: 'a1', parentId: null, timestamp: AFTER, message: { role: 'user', content: `Invented ${id}.` } },
+        ].map(row => `${JSON.stringify(row)}\n`).join(''));
+      };
+      piFile('open', 'one');
+      piFile('shut', 'two');
+      const { calls, readers } = spied(AGENT_READERS.find(reader => reader.agent === 'pi') as AgentReader);
+      const over = { table: both, readers, env: { HOME: homedir(), PI_CODING_AGENT_DIR: home } };
+      init(both);
+      expect(counts(await run(over), 'pi')?.stored).toBe(2);
+      calls.source.length = 0;
+
+      const report = await whileClosed(join(home, 'sessions', 'shut'), () => run(over));
+
+      expect([counts(report, 'pi'), calls.source]).toEqual([undefined, []]);
+      expect([counts(await run(over), 'pi')?.stored, calls.source]).toEqual([2, []]);
+    });
+
+    it('keeps the counts of a folder with too many entries', async () => {
+      mine(1);
+      mine(2, { below: LATER });
+      init();
+      const list = fsx.listSourceDir;
+      vi.spyOn(fsx, 'listSourceDir').mockImplementation((path, most) =>
+        (path.endsWith('30') ? err('INPUT_TOO_LARGE') : list(path, most)));
+
+      const report = await run();
+      vi.restoreAllMocks();
+
+      expect([counts(report)?.stored, report.limits]).toEqual([1, ['listing']]);
     });
   });
 
@@ -2274,6 +2390,69 @@ describe('a place with `*`', () => {
 
   it('gives nothing, and no limit, when the part before the first `*` is not there', () => {
     expect(found('projects/*/chats')).toEqual({ paths: [], limited: false });
+  });
+});
+
+describe('the list of a reader of files with a folder that it can not read', () => {
+  const jsonl = (name: string) => name.endsWith('.jsonl');
+  const shut = <T>(folder: string, mode: number, work: () => T): T => {
+    chmodSync(folder, mode);
+    try {
+      return work();
+    } finally {
+      chmodSync(folder, 0o700);
+    }
+  };
+  /** A folder `place/shut` with one file, beside a file that can be read. */
+  const filled = (): string => {
+    const place = join(outside, 'place');
+    mkdirSync(join(place, 'shut'), { recursive: true });
+    writeFileSync(join(place, 'a.jsonl'), '{}\n');
+    writeFileSync(join(place, 'shut', 'b.jsonl'), '{}\n');
+    return place;
+  };
+
+  it.each([
+    ['a folder that can not be listed', 'shut', 0o000],
+    ['a name with no status, in a folder with no search permission', 'shut', 0o600],
+  ])('gives the code of %s, and the files that it read', (_name, below, mode) => {
+    const place = filled();
+
+    const found = shut(join(place, below), mode, () => listFiles([place], jsonl, LIST_LIMITS));
+
+    expect([found.files.map(one => one.name), found.limited, found.unread === undefined]).toEqual([['a.jsonl'], true, false]);
+  });
+
+  it('gives the code of a place whose real path can not be read', () => {
+    const place = filled();
+
+    const found = shut(place, 0o000, () => listFiles([join(place, 'shut')], jsonl, LIST_LIMITS));
+
+    expect([found.files, found.limited, found.unread]).toEqual([[], true, 'IO_ERROR']);
+  });
+
+  it('gives no code for a place that is not there, also below a file', () => {
+    const place = filled();
+
+    const found = listFiles([join(place, 'none'), join(place, 'a.jsonl', 'below')], jsonl, LIST_LIMITS);
+
+    expect([found.files, found.limited, found.unread]).toEqual([[], false, undefined]);
+  });
+
+  it('gives no code for a name that no status is asked for', () => {
+    const place = filled();
+    writeFileSync(join(place, 'c\u0001.jsonl'), '{}\n');
+
+    expect(listFiles([place], jsonl, LIST_LIMITS).unread).toBeUndefined();
+  });
+
+  it.each(['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli', 'cline'])('is handed on by the reader of %s', name => {
+    const place = filled();
+    const reader = AGENT_READERS.find(one => one.agent === name) as AgentReader;
+
+    const listing = unwrap(shut(join(place, 'shut'), 0o000, () => reader.list([place], LIST_LIMITS)));
+
+    expect([listing.unread, listing.limited, listing.partial]).toEqual(['IO_ERROR', true, undefined]);
   });
 });
 

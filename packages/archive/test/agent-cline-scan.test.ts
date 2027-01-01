@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,7 @@ import type { ProjectRef, SessionId, SideFile } from '@internal/contract';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   CLINE_SESSION, age, clineAnswer, clineCall, clinePrompt, clineResult, clineText, documentPath, documentText,
-  writeCline, writeDocument,
+  sessionFolder, writeCline, writeDocument,
 } from '../../../tests/helpers/agent-cline.js';
 import type { ClineSpec, Raw } from '../../../tests/helpers/agent-cline.js';
 import { linearRunner } from '../../../tests/helpers/agent-session.js';
@@ -183,6 +183,46 @@ describe('the scan of the Cline sessions', () => {
     await run();
 
     expect([seen.size > 0, texts(), side().undone]).toEqual([true, whole, []]);
+  });
+
+  const lines = (): number => {
+    const path = join(p.root, NAMES.dataDir, NAMES.archiveDir, NAMES.errorLog);
+    return existsSync(path) ? readFileSync(path, 'utf8').split('\n').length - 1 : 0;
+  };
+  const whileClosed = async (folder: string): Promise<ScanReport> => {
+    chmodSync(folder, 0o000);
+    try {
+      return await run();
+    } finally {
+      chmodSync(folder, 0o700);
+    }
+  };
+
+  it('gives no count of 0 when the folder of the sessions can not be read', async () => {
+    save([request]);
+    expect((await run()).agents['cline']?.stored).toBe(1);
+    const logged = lines();
+
+    const report = await whileClosed(sessions);
+
+    expect([report.agents['cline'], lines() - logged]).toEqual([undefined, 1]);
+    const after = await run();
+    expect([after.agents['cline']?.stored, after.added, asked.length, texts()]).toEqual([1, 0, 1, ['Invented request.']]);
+  });
+
+  it('gives no lower count when the folder of one session can not be read, and reads the others', async () => {
+    const other = '1798534860000_bbbbb';
+    save([request]);
+    await run();
+    save([clinePrompt('m01', 'Invented other request.')], { id: other });
+
+    const report = await whileClosed(sessionFolder(sessions, CLINE_SESSION));
+
+    expect([report.agents['cline'], stored(other), side().undone]).toEqual([undefined, true, []]);
+    const after = await run();
+    // A session of Cline has one document, so neither one is read again.
+    expect([after.agents['cline']?.stored, asked, texts()])
+      .toEqual([2, [CLINE_SESSION, other], ['Invented request.']]);
   });
 
   it('stores no value of the env file from any place of a session', async () => {

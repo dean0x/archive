@@ -966,7 +966,8 @@ function list(round: Round, agents: readonly Agent[], limits: ListLimits): {
     const unread = own?.value.unread ?? listing.value.unread;
     if (unread !== undefined) fail(agent, unread);
     limited ||= listing.value.limited;
-    const partial = unread !== undefined || listing.value.partial === true;
+    // A place that was not looked at can hold a database of any session. A reader says by itself if its own list can.
+    const partial = own?.value.unread !== undefined || listing.value.partial === true;
     for (const session of listing.value.sessions) {
       const key = digestOf(round, agent, session.id);
       const files = session.files.toSorted((a, b) => (a.name < b.name ? -1 : 1));
