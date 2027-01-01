@@ -3,6 +3,9 @@ import { join } from 'node:path';
 import { err, ok, parseAgentKey, parseJson } from '@internal/contract';
 import type { AgentKey, ErrorCode, Result } from '@internal/contract';
 import { listSourceDir, readSourceFirstLine, statPath } from '../fsx.js';
+import {
+  CLINE_READER, clineBeside, clineSessions, clineSource, clineTooLarge, isClineDocument, readClineHead,
+} from './cline.js';
 import { CODEX_READER, codexSource, readCodexThread } from './codex.js';
 import { crushPlaces, crushWatched } from './crush-places.js';
 import { CRUSH_READER, crushSource, listCrushSessions, readCrushSession } from './crush.js';
@@ -99,6 +102,11 @@ export interface AgentReader {
   tooLarge(session: ListedSession, key: Buffer): string | undefined;
   /** For a reader that reads the start of a session from files beside it too: those files, none of which is in `files`. */
   readonly besideFiles?: (session: ListedSession) => readonly string[];
+  /**
+   * For a reader of documents that their program writes again in place. Each read is from the start, so a look for new
+   * work between the full scans reads none of them. A stored session that can not be read now stays counted as stored.
+   */
+  readonly inPlace?: true;
   /**
    * For a reader of a database: the files that a write to it changes. A look for new work compares their size and times
    * and opens no database. A reader with `projectPlaces` gets the places of the table and the known work folders, and
@@ -477,9 +485,23 @@ const crushReader = (agent: AgentKey): AgentReader => ({
   watched: crushWatched,
 });
 
+const clineReader = (agent: AgentKey): AgentReader => ({
+  agent,
+  version: CLINE_READER,
+  inPlace: true,
+  list(places, limits) {
+    const { files, limited } = listFiles(places, isClineDocument, limits);
+    return ok({ sessions: clineSessions(files), limited });
+  },
+  head: readClineHead,
+  source: clineSource,
+  tooLarge: clineTooLarge,
+  besideFiles: clineBeside,
+});
+
 const READERS = [
   ['codex', codexReader], ['pi', piReader], ['kimi-code', kimiReader], ['qwen-code', qwenReader], ['gemini-cli', geminiReader],
-  ['goose', gooseReader], ['opencode', opencodeReader], ['crush', crushReader],
+  ['goose', gooseReader], ['opencode', opencodeReader], ['crush', crushReader], ['cline', clineReader],
 ] as const;
 
 export const AGENT_READERS: readonly AgentReader[] = Object.freeze(READERS.flatMap(([name, make]) => {

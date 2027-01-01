@@ -781,8 +781,9 @@ async function readSession(
     const { code } = source.error;
     noteBusy(round, found.session, code);
     // With a file beside the session, the next tries are checks of its start, which have an end.
-    const after = found.agent.reader.besideFiles !== undefined && PASSING.has(code)
-      ? later(round, found, code, tried, entry.id) : failed(round, found, entry, code, tried);
+    const { besideFiles, inPlace } = found.agent.reader;
+    const recheck = besideFiles !== undefined && PASSING.has(code) && !(inPlace && findHeader(p, entry.id).ok);
+    const after = recheck ? later(round, found, code, tried, entry.id) : failed(round, found, entry, code, tried);
     return ok({ entry: after, added: 0, bytes: 0 });
   }
   // The files were checked by their start. The folder is checked again directly before the read of their rows.
@@ -849,6 +850,12 @@ async function readOne(
   }
 }
 
+function isStored(round: Round, agent: Agent, { state, id }: Ours): boolean {
+  if (state === 'done') return true;
+  // A document that is written in place can be cut or change now. What was stored from it is still there.
+  return agent.reader.inPlace === true && (state === 'failed' || state === 'next-wake') && findHeader(round.p, id).ok;
+}
+
 function countsOf(
   round: Round, agent: Agent, blocked: ReadonlySet<string>, tombstoned: ReadonlySet<string>,
 ): { readonly counts: AgentCounts; readonly unknownRows: number; readonly limited: boolean } {
@@ -871,7 +878,7 @@ function countsOf(
       if (blocked.has(found.key) || entry.state === 'held') counts.held += 1;
       else if (entry.state === 'waiting') counts.waiting += 1;
       else if (entry.state === 'over-limit') counts.overLimit += 1;
-      else if (entry.state === 'done' && !tombstoned.has(entry.id)) counts.stored += 1;
+      else if (!tombstoned.has(entry.id) && isStored(round, agent, entry)) counts.stored += 1;
     }
   }
   return {
@@ -996,8 +1003,9 @@ export async function scanAgents(p: ProjectRef, options: ScanOptions): Promise<R
     const entry = round.entries.get(found.key);
     return entry?.kind === 'ours' ? [{ found, entry }] : [];
   });
-  const wanted = mine.filter(({ found, entry }) =>
-    (!knownOnly || (entry.sig !== '' && isChanged(round, entry, found))) && needsRead(round, entry, found, letIn));
+  const looks = ({ found, entry }: Candidate): boolean =>
+    !found.agent.reader.inPlace && entry.sig !== '' && isChanged(round, entry, found);
+  const wanted = mine.filter(one => (!knownOnly || looks(one)) && needsRead(round, one.entry, one.found, letIn));
   // With a session that is not checked yet, the order and the notes are not known, so the round reads none.
   const queue = reached.has('checks') || tooFaulty() ? [] : inOrder(wanted);
   const notes = withNotes(agents, mine);

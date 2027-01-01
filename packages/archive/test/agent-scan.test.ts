@@ -31,6 +31,7 @@ import { CODEX_READER } from '../src/agents/codex.js';
 import { readSideJson } from '../src/agents/files.js';
 import { KIMI_READER } from '../src/agents/kimi.js';
 import { GEMINI_READER } from '../src/agents/gemini.js';
+import { CLINE_READER } from '../src/agents/cline.js';
 import { CRUSH_READER } from '../src/agents/crush.js';
 import { GOOSE_READER } from '../src/agents/goose.js';
 import { OPENCODE_READER } from '../src/agents/opencode.js';
@@ -462,7 +463,7 @@ describe('the scan', () => {
     it.each([
       ['a home variable that is not absolute', { CODEX_HOME: 'codex' }, both],
       ['a place that the table does not have', {},
-        both.map(row => (row.key === 'codex' ? { ...row, variables: [{ name: 'CODEX_HOME', below: null }] } : row))],
+        both.map(row => (row.key === 'codex' ? { ...row, variables: [], place: null } : row))],
     ])('does not read an agent with %s, and reads the others', async (_name, over, table) => {
       mine(1);
       init(both);
@@ -1988,6 +1989,7 @@ describe('the scan', () => {
         .toEqual([
           ['codex', CODEX_READER], ['pi', PI_READER], ['kimi-code', KIMI_READER], ['qwen-code', QWEN_READER],
           ['gemini-cli', GEMINI_READER], ['goose', GOOSE_READER], ['opencode', OPENCODE_READER], ['crush', CRUSH_READER],
+          ['cline', CLINE_READER],
         ]);
     });
   });
@@ -2227,9 +2229,9 @@ describe('a place with `*`', () => {
 });
 
 describe('the list of the readers', () => {
-  it('holds Codex, Pi, Kimi Code, Qwen Code, Gemini CLI, Goose and OpenCode', () => {
+  it('holds one reader for each agent that has one', () => {
     expect(AGENT_READERS.map(reader => reader.agent))
-      .toEqual(['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli', 'goose', 'opencode', 'crush']);
+      .toEqual(['codex', 'pi', 'kimi-code', 'qwen-code', 'gemini-cli', 'goose', 'opencode', 'crush', 'cline']);
   });
 
   it('is not loaded by the modules that start the worker', () => {

@@ -104,9 +104,18 @@ interface Held {
   readonly mtimeMs: number;
 }
 
+/** A value of a document as JSON, or undefined for one that nests too deep to be written. */
+export function jsonText(value: unknown, replacer?: (key: string, value: unknown) => unknown): string | undefined {
+  try {
+    return JSON.stringify(value, replacer);
+  } catch {
+    return undefined;
+  }
+}
+
 const bytesOfRow = (row: FormRow): number => {
   if ('text' in row) return ROW_BYTES + Buffer.byteLength(row.text);
-  return row.type === 'tool_call' ? ROW_BYTES + Buffer.byteLength(JSON.stringify(row.input) ?? '') : ROW_BYTES;
+  return row.type === 'tool_call' ? ROW_BYTES + Buffer.byteLength(jsonText(row.input) ?? '') : ROW_BYTES;
 };
 
 /**
