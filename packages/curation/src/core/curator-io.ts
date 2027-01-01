@@ -149,7 +149,7 @@ function checkRequest(request: PackRequest): CurationResult<void> {
 }
 
 /** The UTC time of an event to the minute, or null when it can not be parsed. */
-function minuteOf(ts: string): string | null {
+export function minuteOf(ts: string): string | null {
   const time = Date.parse(ts);
   return Number.isNaN(time) ? null : `${new Date(time).toISOString().slice(0, 16)}Z`;
 }

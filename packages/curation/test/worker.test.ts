@@ -1830,7 +1830,7 @@ describe('a note that the commit step refuses', () => {
 
     await rig.go();
 
-    expect(rig.requests).toHaveLength(1);
+    expect(rig.requests.map(({ batch }) => batch.mode)).toEqual(['extract', 'check']);
   });
 
   it('leaves out the retire of a merge whose replacement is refused, so a later note still fits the item', async () => {
@@ -1994,7 +1994,7 @@ describe('a note that the commit step refuses', () => {
   it.each([
     ['and no other note', false],
     ['beside a good note', true],
-  ])('leaves out a change from an older message %s, with one call and no wait', async (_title, beside) => {
+  ])('leaves out a change from an older message %s, with one extract and no backoff', async (_title, beside) => {
     const { rig, ids, patch } = olderCase();
     rig.script(answer(() => (beside ? [patch, kept(ids)] : [patch])));
 
@@ -2008,7 +2008,7 @@ describe('a note that the commit step refuses', () => {
     expect(callLog(rig)).toEqual([commitLine(1, 'rule-older')]);
     rig.advance(DAY);
     await rig.go();
-    expect(rig.requests).toHaveLength(1);
+    expect(rig.requests.map(({ batch }) => batch.mode)).toEqual(beside ? ['extract', 'check'] : ['extract']);
   });
 
   it('says in the notice that the evidence of a left-out change is older than the note', async () => {

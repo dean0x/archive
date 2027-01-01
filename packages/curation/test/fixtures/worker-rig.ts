@@ -291,7 +291,11 @@ export function createRig(options: RigOptions = {}): Rig {
     const allowed = request.checkLaunch();
     if (!allowed.ok) return { result: Promise.resolve(allowed), stop: stopped };
     requests.push(request);
-    const child = (queue.shift() ?? answer(() => []))(request);
+    const scripted = queue.shift();
+    const child = scripted !== undefined ? scripted(request) : {
+      result: Promise.resolve(request.batch.mode === 'check' ? ok({ mode: 'check' as const, verdicts: new Map() }) : ok([])),
+      stop: stopped,
+    };
     const result = child.result.then(reply => {
       if (options.recordUsage !== false && allowed.value !== undefined && request.canRecord?.() !== false &&
           (reply.ok || reply.error.code !== 'CURATION_STALE')) {

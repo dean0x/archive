@@ -11,7 +11,7 @@ import {
   MAX_SOURCE_SESSIONS, REVIEW_OP_PREFIX, applyLook, applyUserAction, approveCandidate, checkTransition, freeActivePlace, withinCaps,
 } from '../core/rules.js';
 import type { Approval, ItemCounts, ItemLook, ItemSource, ItemState, LookVerdict, ReplacementCheck, RuleItem } from '../core/rules.js';
-import { crossedReviewThreshold } from '../core/schedule.js';
+import { MAX_CHECK_ITEMS, crossedReviewThreshold } from '../core/schedule.js';
 import { ITEM_TYPES, MAX_DELTA_CITATIONS, itemCountsByType, parseItemId } from '../core/schema.js';
 import type { ItemFields, ItemId, ItemType } from '../core/schema.js';
 import type { PendingText } from '../core/session-entries.js';
@@ -1106,30 +1106,64 @@ function approvalBudget(before: ItemCounts, from: ItemState, { item, deprecated 
   return crossedReviewThreshold(before, { ...before, active }) ? { budget: { reviewDue: true } } : {};
 }
 
-export interface LookCommit {
+export interface LookChange {
   readonly itemId: ItemId;
   readonly verdict: LookVerdict;
-  readonly nowMs: number;
-  readonly guard: WriteGuard;
   readonly replacementAge?: ReplacementAge;
 }
 
-/** Commit a verdict with the exact note and counts in the writer transaction. */
-export function commitLook(store: Store, request: LookCommit, deadline: StoreDeadline): ShellResult<CommitReceipt> {
-  const { guard, nowMs, itemId, verdict } = request;
+interface LookStamp {
+  readonly nowMs: number;
+  readonly guard: WriteGuard;
+}
+
+export interface LookCommit extends LookStamp, LookChange {}
+
+interface LookBatchCommit extends LookStamp {
+  readonly changes: readonly LookChange[];
+  /** A successful model reply clears the paid try of each note it saw. */
+  readonly answered?: true;
+}
+
+function applyLookIn(
+  tx: WriteTx, identity: StoreIdentity, stamp: LookStamp, { itemId, verdict, replacementAge }: LookChange,
+): ShellResult<CommitReceipt> {
+  const loaded = loadItems(tx, 'i.id = ?', [itemId]);
+  if (!loaded.ok) return loaded;
+  const [item] = loaded.value;
+  if (item === undefined) return err('NOT_FOUND');
+  const counts = readCounts(tx);
+  if (!counts.ok) return counts;
+  const replacement = replacementCheck(tx, identity, item, replacementAge);
+  if (!replacement.ok) return replacement;
+  const result = applyLook(item, verdict, counts.value, stamp.nowMs, replacement.value);
+  if (!result.ok) return result;
+  return applyPlan(tx, identity, { ...stamp, items: approvalWrites(result.value), ...approvalBudget(counts.value, item.state, result.value),
+    ops: [{ op: `look-${verdict.kind}`, itemId, fromState: item.state, toState: result.value.item.state }] });
+}
+
+/** Commit all verdicts with the exact notes and counts in one guarded transaction. */
+export function commitLook(store: Store, request: LookCommit | LookBatchCommit, deadline: StoreDeadline): ShellResult<CommitReceipt> {
+  const { guard, nowMs } = request;
+  const changes = 'changes' in request ? request.changes : [request];
+  if (changes.length > MAX_CHECK_ITEMS || new Set(changes.map(({ itemId }) => itemId)).size !== changes.length) return schema();
   return guardedWrite(store, { deadline, guard }, (tx, identity) => {
-    const loaded = loadItems(tx, 'i.id = ?', [itemId]);
-    if (!loaded.ok) return loaded;
-    const [item] = loaded.value;
-    if (item === undefined) return err('NOT_FOUND');
-    const counts = readCounts(tx);
-    if (!counts.ok) return counts;
-    const replacement = replacementCheck(tx, identity, item, request.replacementAge);
-    if (!replacement.ok) return replacement;
-    const result = applyLook(item, verdict, counts.value, nowMs, replacement.value);
-    if (!result.ok) return result;
-    return applyPlan(tx, identity, { nowMs, guard, items: approvalWrites(result.value), ...approvalBudget(counts.value, item.state, result.value),
-      ops: [{ op: `look-${verdict.kind}`, itemId, fromState: item.state, toState: result.value.item.state }] });
+    const before = totalChanges(tx);
+    for (const change of changes) {
+      const applied = applyLookIn(tx, identity, { nowMs, guard }, change);
+      if (!applied.ok) return applied;
+      if ('answered' in request) {
+        const cleared = deleteAttempt(tx, 'check', change.itemId);
+        if (!cleared.ok) return cleared;
+      }
+    }
+    if ('answered' in request) {
+      const reset = applyPlan(tx, identity, { nowMs, guard, runnerWait: null,
+        budget: { failureCount: 0, failureKey: null, backoffUntilMs: 0 } });
+      if (!reset.ok) return reset;
+    }
+    const changed = totalChanges(tx) > before;
+    return ok({ revision: changed ? identity.revision + 1 : identity.revision, changed });
   });
 }
 

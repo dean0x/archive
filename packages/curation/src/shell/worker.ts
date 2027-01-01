@@ -4,22 +4,23 @@ import { readConsent, recheckProject, standaloneWorkerProject } from '@internal/
 import { NAMES, err, isOtherAgent, ok } from '@internal/contract';
 import type { ArchiveEvent, ProjectRef, SessionId } from '@internal/contract';
 import { packBatch } from '../core/curator-io.js';
-import type { ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
+import type { CheckReply, ContextItem, PackEntry, PackedBatch, RunMode } from '../core/curator-io.js';
 import type { SourceGroup } from '../core/rules.js';
 import { curationErr, refusalsIn } from '../core/errors.js';
 import type { ShellResult } from '../core/errors.js';
 import type { Refusals } from '../core/refusal.js';
 import type { Runner } from '../core/runners.js';
+import { parseItemId } from '../core/schema.js';
 import type { CuratorDelta } from '../core/schema.js';
 import {
-  MAX_REVIEW_RESOLVES, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, isWeak, maintenanceDue,
+  MAX_CHECK_ITEMS, MAX_REVIEW_RESOLVES, REVIEW_SOURCES_PER_ITEM, decideTrigger, failureKindOf, isWeak, maintenanceDue,
   modelGate, PARK_AFTER_FAILURES, recordFailure, recordPaidFailure, reviewDue,
 } from '../core/schedule.js';
 import type { FailureKind, FailureState } from '../core/schedule.js';
 import type { CallCode } from './call-history.js';
 import { advanceSpawnStamp, claimStore, freeSlot, markSlotUsed, randomToken, refundTry, releaseClaim, triesSpent } from './claims.js';
 import type { AttemptWork, ClaimHandle, TryCharge } from './claims.js';
-import { closeStore, deadlineIn, openStore } from './db.js';
+import { closeStore, deadlineIn, openStore, withTx } from './db.js';
 import type { Store, StoreDeadline } from './db.js';
 import { disableDevflow } from './devflow-switch.js';
 import { logCurationError, logCuratorCommit } from './errlog.js';
@@ -38,15 +39,16 @@ import { readRunnerState } from './runner-choice.js';
 import { realTimers, runCurator } from './spawn.js';
 import type { CuratorRequest, CuratorRun, Timers } from './spawn.js';
 import {
-  commitBuiltPlan, commitPlan, deleteAttempt, readReviewSources, readSnapshot, readSourceLinks, syncFeedbackConsent,
+  commitBuiltPlan, commitLook, commitPlan, deleteAttempt, readReviewSources, readSnapshot, readSourceLinks, replacementSourcesIn, syncFeedbackConsent,
 } from './store.js';
 import type {
-  BudgetPatch, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, ParkedBatch, SessionMove, SessionPosition,
+  BudgetPatch, CommitPlan, CommitReceipt, CursorMoves, ItemWrite, LookChange, ParkedBatch, SessionMove, SessionPosition,
   StoreSnapshot, StoredItem, WriteGuard,
 } from './store.js';
+import { prepareCheck } from './worker-check.js';
 import { planDeltas, planMaintenance } from './worker-commit.js';
 import type { TrustClass } from '../core/session-entries.js';
-import { maintenanceSources, readMaintenanceGroups, readReplyFacts, readWaitingTrust, storedEntry } from './worker-facts.js';
+import { maintenanceSources, readMaintenanceGroups, readReplacementAge, readReplyFacts, readWaitingTrust, storedEntry } from './worker-facts.js';
 import type { ReplyFacts } from './worker-facts.js';
 import { deliverFeedback } from './worker-feedback.js';
 import { boundRunner, chooseProgram, writeChoice } from './worker-runner.js';
@@ -308,7 +310,7 @@ interface Job {
 }
 
 function cursorsOf(job: Job): CursorMoves {
-  return job.mode === 'review' ? {} : {
+  return job.mode !== 'extract' ? {} : {
     sessions: job.moves, ...(job.delivery === undefined ? {} : { named: [{ name: DELIVERY_CURSOR, position: job.delivery }] }),
   };
 }
@@ -412,7 +414,7 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
   const firstItem = job.batch.sentItemIds.values().next().value;
   const key = job.mode === 'review' && firstItem !== undefined ? `${firstItem}#${snapshot.budgets.lastReviewMs ?? 0}` : job.batch.key;
   if (key === null) return recordRunFailure(held, snapshot, 'CURATION_SCHEMA', job);
-  const work = { mode: job.mode, keys: [key] } as const;
+  const work = { mode: job.mode, keys: job.mode === 'check' ? [...job.batch.sentItemIds] : [key] } as const;
   const spent = triesSpent(store, run.deadline(), work);
   if (!spent.ok) return recordRunFailure(held, snapshot, spent.error.code, job);
   if (spent.value) return recordRunFailure(held, snapshot, 'CURATION_TRIES_SPENT', job, false, true);
@@ -472,7 +474,8 @@ async function dispatch(held: Held, snapshot: StoreSnapshot, job: Job): Promise<
     if (code === 'CURATION_SIGNED_OUT' || code === 'CURATION_USAGE_LIMIT') refund(false);
     return recordRunFailure(held, snapshot, code, job, true, code === 'CURATION_TRIES_SPENT');
   }
-  if ('mode' in reply.value) return recordRunFailure(held, snapshot, 'CURATION_SCHEMA', job);
+  if (job.mode === 'check' && 'mode' in reply.value) return commitCheckReply(held, snapshot, job, reply.value);
+  if (job.mode === 'check' || 'mode' in reply.value) return recordRunFailure(held, snapshot, 'CURATION_SCHEMA', job);
   return commitReply(held, snapshot, job, reply.value, true);
 }
 
@@ -629,9 +632,41 @@ async function sendPack(
   return fault === null ? idle('no-events') : recordRunFailure(held, snapshot, fault, undefined);
 }
 
-async function extractRun(held: Held, snapshot: StoreSnapshot): Promise<WorkerOutcome> {
-  const scanned = scanStep(held, snapshot, snapshot.identity.revision);
-  return 'failed' in scanned ? recordRunFailure(held, snapshot, scanned.failed, undefined) : sendPack(held, snapshot, scanned);
+// ---- check mode ----
+
+function commitCheckReply(held: Held, snapshot: StoreSnapshot, job: Job, reply: CheckReply): WorkerOutcome {
+  const { run } = held;
+  const stand = sourcesStand(run, job.batch);
+  if (!stand.ok) return recordRunFailure(held, snapshot, stand.error.code, job);
+  if (!stand.value) return outcome('stale', 'sources-changed');
+  const changes: LookChange[] = [];
+  // Follow pack order. Only a verdict that can activate a replacement needs its age.
+  for (const sent of job.batch.sentItemIds) {
+    const id = parseItemId(sent);
+    if (!id.ok) return recordRunFailure(held, snapshot, id.error.code, job);
+    const verdict = reply.verdicts.get(id.value) ?? { kind: 'wait' } as const;
+    const item = snapshot.items.find(note => note.id === id.value);
+    if (item?.replaces == null || (verdict.kind !== 'keep' && verdict.kind !== 'repair')) {
+      changes.push({ itemId: id.value, verdict });
+      continue;
+    }
+    const sources = withTx(run.store, { mode: 'read', deadline: run.deadline() }, tx => replacementSourcesIn(tx, id.value));
+    if (!sources.ok) return recordRunFailure(held, snapshot, sources.error.code, job);
+    if (sources.value === null) {
+      changes.push({ itemId: id.value, verdict });
+      continue;
+    }
+    const age = readReplacementAge(run.p, run.deps.archive, sources.value, job.revision);
+    if (!age.ok) return recordRunFailure(held, snapshot, age.error.code, job);
+    changes.push({ itemId: id.value, verdict, replacementAge: age.value });
+  }
+  const guard = guardOf(held, { noPendingPurge: true, storeRevision: job.revision });
+  const nowMs = run.deps.now();
+  const saved = commitLook(run.store, { nowMs, guard, changes, answered: true }, run.deadline());
+  if (!saved.ok) return recordRunFailure(held, snapshot, saved.error.code, job);
+  logCommit(run, 'ok', { leftOut: 0, reasons: [] }, nowMs);
+  refreshIndex(run);
+  return outcome('committed', 'committed', { mode: 'check', deltas: changes.length });
 }
 
 // ---- review mode ----
@@ -782,11 +817,29 @@ async function modelStep(held: Held, snapshot: StoreSnapshot, nowMs: number): Pr
   }
   const waiting = settleRunner(held, review.value);
   if (waiting !== undefined) return waiting;
-  if (!review.value) return extractRun(held, current);
-  if (current.budgets.sideRuns < 2) return reviewRun(held, current);
-  const scanned = scanStep(held, current, current.identity.revision);
-  if ('failed' in scanned) return recordRunFailure(held, current, scanned.failed, undefined);
-  return scanned.scan.trust === null ? reviewRun(held, current, scanned.revision) : sendPack(held, current, scanned);
+  const { run } = held;
+  let revision = current.identity.revision;
+  const scanned = current.budgets.sideRuns >= 2 ? scanStep(held, current, revision) : undefined;
+  if (scanned !== undefined) {
+    if ('failed' in scanned) return recordRunFailure(held, current, scanned.failed, undefined);
+    revision = scanned.revision;
+    if (scanned.scan.trust !== null) return sendPack(held, current, scanned);
+  }
+  const check = prepareCheck(run.p, run.deps.archive, run.store, current, run.deadline(), nowMs);
+  if (!check.ok) return recordRunFailure(held, current, check.error.code, undefined);
+  const { batch, wait } = check.value;
+  if (wait.length > 0) {
+    const guard = guardOf(held, { noPendingPurge: true, storeRevision: revision });
+    const changes = wait.slice(0, MAX_CHECK_ITEMS).map(itemId => ({ itemId, verdict: { kind: 'wait' } as const }));
+    const saved = commitLook(run.store, { nowMs, guard, changes }, run.deadline());
+    if (!saved.ok) return recordRunFailure(held, current, saved.error.code, undefined);
+    revision = saved.value.revision;
+  }
+  if (batch.sentItemIds.size > 0) return dispatch(held, current, { mode: 'check', batch, moves: [], revision });
+  if (review.value) return reviewRun(held, current, revision);
+  if (scanned !== undefined) return idle('waiting-text');
+  const next = scanStep(held, current, revision);
+  return 'failed' in next ? recordRunFailure(held, current, next.failed, undefined) : sendPack(held, current, next);
 }
 
 async function sendFeedback(held: Held, work: WorkerOutcome): Promise<WorkerOutcome> {
